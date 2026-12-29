@@ -130,7 +130,8 @@ including responses without CORS grants. `app::with_overload_layers(router, over
 uses default reflection only for responses that did not reach an inner CORS layer
 (such as rate-limit, timeout, or body-limit rejections). Pass the router's policy to
 `app::with_overload_layers_and_cors(router, overload, policy)` to apply it to those
-responses too.
+responses too, or to `app::with_overload_layers_over_store(router, overload, policy,
+store.lifecycle())` so that `/readyz` also reports a store that has stopped.
 
 Browser scripts can read `Link`, `ETag`, `Location`,
 `WWW-Authenticate`, `Accept-Patch`, `Allow`, `Retry-After`, and `Preference-Applied`
@@ -669,7 +670,8 @@ proof fails because its `jti` is replay-protected. A valid token proves identity
 but does not bypass WAC; the applicable resource or inherited container ACL
 must grant the requested `acl:Read`, `acl:Write`, `acl:Append`, or
 `acl:Control` mode. An N3 `PATCH` with a `solid:where` or `solid:deletes` reads the target, so
-it needs `acl:Read` too (`acl:Control` for an `.acl`). A `PUT`'s or `PATCH`'s response carries
+it needs `acl:Read` too (`acl:Control` for an `.acl`). The patch must have the type
+`solid:InsertDeletePatch`; without it the answer is `422`. A `PUT`'s or `PATCH`'s response carries
 the new `ETag` only to a writer that may read the target. An insert-only `PATCH` by a writer
 without `acl:Read` stores N-Triples lines beside the document, without reading or rewriting
 its bytes. Readers see those lines in its Turtle, N-Triples or N-Quads representation,
@@ -1922,7 +1924,10 @@ reconstructed from the code and cites it line by line; it also maps the source-r
 
 ## Operational checks and boundaries
 
-- `GET /livez` and `GET /readyz` are unauthenticated probes.
+- `GET /livez` and `GET /readyz` are unauthenticated probes. `/readyz` answers `503` once the
+  embedded store has stopped serving until the process restarts (a failed durable write, or a
+  compaction whose directory swap could not be recovered); `/livez` still answers `200`. A resource whose graph cannot be opened from disk fails only
+  the requests that need it, with a `5xx`, and does not change readiness.
 - Do not expose the development seed modes or loopback auth escape hatch in
   production.
 - Scale authenticated instances with a shared replay store only via the

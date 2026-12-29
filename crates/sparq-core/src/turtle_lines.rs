@@ -411,10 +411,12 @@ mod tests {
         ] {
             for (n, ending) in [(2, ""), (9, "\n"), (17, "\r\n"), (32, " \t")] {
                 let mut doc = header.to_owned();
+                // One long literal is enough for Miri, which is slow to scan it.
+                let long = !cfg!(miri) || (n == 9 && !header.is_empty());
                 for i in 0..n {
                     let row = if i == 1 {
                         // Cross several count blocks, including one with no newline.
-                        format!("<urn:s> a \"{}\" .", "x".repeat(140_000))
+                        format!("<urn:s> a \"{}\" .", "x".repeat(if long { 140_000 } else { 9 }))
                     } else if i == 8 {
                         // This group needs the general parser even with a short header.
                         r#"<urn:s> <urn:p> "text"@en ."#.to_owned()
@@ -453,6 +455,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "counts scans of 64 KiB blocks; its neighbours run the grouped parse")]
     fn late_changes_to_line_structure_do_not_reparse_earlier_groups() {
         // Keep the thread-local split counter on one worker while forcing
         // multiple groups. The language tag sends each group to the full parser.
@@ -815,7 +818,7 @@ mod tests {
 
     #[test]
     fn late_language_tags_and_escapes_skip_the_entire_attempt() {
-        let body = ":s :p :o .\n".repeat(1024);
+        let body = ":s :p :o .\n".repeat(crate::miri_n(1024));
         for tail in [
             r#":s :p "bonjour"@fr ."#,
             r#":s :p "escaped\nline" ."#,

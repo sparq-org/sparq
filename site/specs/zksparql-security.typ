@@ -266,6 +266,12 @@ Under #mreq("VCQ-MTH-11"), the request determines contexts, types, purpose, meth
 
 A cut result can reveal the order of private rows. EXACT-46 and EXACT-47 admit it only when the query fixes a complete order through row values or the position in a VALUES table, so the rows and positions in R follow from Q and D. The second condition of EXACT-47 serves privacy alone, because the complete order already determines R. It refuses pages whose order is constant by accident, which would release a member that storage order chooses, but not ties within the data of one holder. A released product or resolved IRI (EXACT-48) binds the set of operands or references that give the public result. It reveals nothing about the operand beyond membership in that set, which can have a single member.
 
+*Signed status.* Under CA6 and CR-P2 a list that passes EXACT-54 comes from the holder of the row's key. The relation then shows only that each credential has clear entries in some lists of its issuer. The request discloses the eligible lists, so the holder hides among their clear entries that belong to issued credentials. An issuer that signs a list for one holder, or different lists for one instant, can shrink this set. A revocation takes effect with the first list that V requires after it.
+
+*Pseudonyms.* The equation of EXACT-55 fixes n from key, scope and use number, so under STORE one key gets at most `uses` acceptances per scope. A limit per person also needs issuers that sign one holder key per person. Pseudonyms for different scopes or use numbers are unlinkable to each other if P with secret first argument a is a pseudorandom function and a has high entropy. This is assumed and holds only against classical adversaries, because a discrete logarithm of the holder key gives a. Two equal pseudonyms link their presentations, also across issuers and verifiers with the same domain. Proving needs a itself, so the use of the key cannot be delegated without it. Request binding then rests on WSE-G16 alone, without a holder signature.
+
+An entry with `dataConditions` also shows that the operands read in the credentials met these conditions (EXACT-53).
+
 Privacy covers openings, selected rows, directory groups, holder keys and status paths subject to the result. It excludes selection, approvals, query history, refusals, timing, transport and remote prover access.
 
 = Post-quantum exact method <sec-sec-pqx>

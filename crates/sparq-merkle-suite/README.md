@@ -13,6 +13,8 @@ Build every proof configuration with `configuration(suite, &method, created)`. I
 and verification of every member accept only its members (MRK-29, MRK-30) and enforce `CANONICALIZATION_LIMITS`
 (MRK-28). The two original members also refuse the literal code points of MRK-62.
 
+Use `configuration(indexed::NAME, &method, created)` with `indexed::issue` and `indexed::verify` for the [indexed member](../../skills/merkle-credentials/SKILL.md#the-indexed-member), which signs a second tree in predicate-object-subject order.
+
 Enable the default-off `sha256-salted` feature and use
 `sha256_salted::{issue, verify}` for the native Ed25519/SHA-256 successor.
 Supply a fresh, uniformly random 32-byte salt at issuance and treat the resulting
@@ -45,23 +47,23 @@ assert!(poseidon::verify(&credential, &key.public_key()));
 ```
 
 The deterministic entry point is safe only if a salt seed is never reused across
-different content. Keep key and salt seeds private. Key derivation hashes the
-keypair label and the full seed with SHA-512, reduces into the existing scalar
-field, and maps zero to one. Salt derivation uses its own label, seed, signer
-coordinates and length-framed canonical document/configuration bytes. Existing
-`sig::sign_deterministic` derives its nonce from the secret key and signed message.
+different content. Keep key and salt seeds private. Key derivation hashes the keypair
+label and the full seed with SHA-512, reduces into the existing scalar field, and maps
+zero to one. Salt derivation uses its own label, seed, signer coordinates and
+length-framed canonical document/configuration bytes. Existing `sig::sign_deterministic`
+derives its nonce from the secret key and signed message.
 
-The default-on `os-random` feature exposes `random::issue(document, config, &key)`
-for fresh platform entropy, with uniform field rejection sampling. It is separate
-from the pure seeded core. Build that core for the WebAssembly package with:
+The default-on `os-random` feature exposes `random::{issue, issue_indexed}` for fresh
+platform entropy with uniform field rejection sampling, separate from the pure seeded
+core. Build that core for the WebAssembly package with:
 
 ```sh
 cargo build -p sparq-merkle-suite --target wasm32-unknown-unknown --no-default-features
 ```
 
-Target-specific backend features select JavaScript entropy support required by
-the existing RDF/curve dependencies. The seeded functions never call those
-backends, a clock or file APIs. No dependency primitive is copied or changed.
+Target-specific backend features select JavaScript entropy support required by the
+existing RDF/curve dependencies. The seeded functions never call those backends, a
+clock or file APIs, and no dependency primitive is copied or changed.
 
 `poseidon::term_identity(&term)` returns the key-independent RDF identity also
 exposed by Noir's sealed `TermCell::identity()`. Scan, join, DISTINCT, sameTerm,
@@ -70,14 +72,13 @@ parameters and released terms use identity, with credential scope for blank node
 
 ## ✨ Features
 
-Poseidon2 and the SHA successor validate built-in integer subtypes, preserve the
-existing key payloads, and support timezone-free `xsd:date`. Valid timezoned dates
-retain the unrepresentable class because a calendar-day ordinal cannot preserve timezone offsets and the
-engine's partial order when timezone presence differs. Unrepresentable and no-key classes
-never establish an order. Equal string prefixes also establish no order.
-`comparison_key` returns the Poseidon2 key. The SHA successor enforces the
-XSD timezone syntax for dates and date-times. Poseidon2 retains its original
-timezone encoding.
+Poseidon2 and the SHA successor validate built-in integer subtypes, preserve the existing key
+payloads, and support timezone-free `xsd:date`. Valid timezoned dates retain the unrepresentable
+class because a calendar-day ordinal cannot preserve timezone offsets and the engine's partial
+order when timezone presence differs. The unrepresentable and no-key classes never establish an
+order, and neither do equal string prefixes. `comparison_key` returns the Poseidon2 key. The SHA
+successor enforces the XSD timezone syntax for dates and date-times; Poseidon2 retains its
+original timezone encoding.
 
 The Poseidon2 member uses length-bound byte packing, strict private quad-hash
 ordering, index-derived leaf salts, minimal binary trees with zero padding, and
@@ -92,8 +93,8 @@ original RDF term along with its comparison key. The successor's quad encoder ac
 term profile, which excludes triple terms and directional language-tagged literals.
 
 `tests/sha_parity.rs` checks the actual model source against this crate over fixed
-vectors and generated data, including issuance and verification. It runs in the
-required `ci-fast` job. Consolidation is tracked by
+vectors and generated data, including issuance and verification, in the required
+`ci-fast` job. Consolidation is tracked by
 [#7391](https://github.com/sparq-org/sparq/issues/7391) at the next guest re-freeze.
 The model, guests, detached lockfiles and evidence remain untouched.
 

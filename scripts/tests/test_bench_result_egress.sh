@@ -285,7 +285,7 @@ for g in canonical-materialize-gather-instance.sh canonical-beir-gather-instance
   fi
 done
 HTTPG="$ROOT/scripts/bench/canonical-http-gather-instance.sh"
-if awk '/^run_suite_http\(\)/,/^}$/' "$HTTPG" | grep -q 'bench_egress_push'; then
+if awk '/^run_suite_http\(\)/,/^}$/' "$HTTPG" | grep 'bench_egress_push' >/dev/null; then
   ok "canonical-http-gather-instance.sh uploads each suite envelope as it is written"
 else
   bad "canonical-http-gather-instance.sh does not upload from inside run_suite_http"

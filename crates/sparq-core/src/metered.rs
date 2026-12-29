@@ -48,10 +48,13 @@ impl Graph {
     /// Project an already admitted dataset into one metered union graph.
     /// Charges retained terms and auxiliary rows, without charging source bytes or
     /// facts already admitted during ingestion. Named graph labels are omitted, as for a folded load.
+    ///
+    /// # Panics
+    /// When a store's named graph cannot be opened ([`Self::open_all_named`] reports that).
     pub fn union_metered(&self, ledger: &mut Ledger) -> Result<Self, LoadError> {
         let mut dict = Dict::new();
         let mut rows = Vec::new();
-        for graph in std::iter::once(self).chain(self.named().iter().map(|(_, graph)| graph)) {
+        for graph in std::iter::once(self).chain(self.named().iter().map(|(_, graph)| &**graph)) {
             for row in graph.iter_ids() {
                 for id in row {
                     ledger.stored_term(graph.dict(), id)?;
@@ -493,7 +496,7 @@ fn finish_serial(groups: Groups, ledger: &mut Ledger) -> Result<Graph, LoadError
         let part = Graph::from_parts(dict, rows);
         if let Some(name) = name {
             ledger.reserve(&mut named, 1, Dim::Nodes)?;
-            named.push((name, part));
+            named.push((name, part.into()));
         } else {
             graph = Some(part);
         }
@@ -792,6 +795,7 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
+    #[cfg_attr(miri, ignore = "`bulk_term_sizes_and_depth_refusals_match_streaming` loads as many rows")]
     fn dataset_loader_uses_the_existing_row_cutoff() {
         for (n, paths) in [(3071, (1, 0)), (3072, (0, 1))] {
             let source = (0..n)
@@ -833,6 +837,7 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
+    #[cfg_attr(miri, ignore = "`bulk_term_sizes_and_depth_refusals_match_streaming` loads as many rows")]
     fn parallel_admission_keeps_streaming_boundaries_and_duplicates() {
         for duplicates in [false, true] {
             let source = (0..3200)
@@ -880,6 +885,7 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
+    #[cfg_attr(miri, ignore = "`bulk_term_sizes_and_depth_refusals_match_streaming` loads as many rows")]
     fn parallel_occurrences_and_error_suffix_match_streaming_without_reparse() {
         for newline in ["\n", "\r\n", "\r"] {
             let prefix = (0..3200)
@@ -942,7 +948,9 @@ mod tests {
             "<urn:s> <http://ex/%zz> _:b _:g .",
             "VERSION \"1.2\"",
         ];
-        for n in [4, 3200] {
+        // Under Miri, `bulk_term_sizes_and_depth_refusals_match_streaming` covers the parallel side.
+        let sizes: &[usize] = if cfg!(miri) { &[4] } else { &[4, 3200] };
+        for &n in sizes {
             for newline in ["\n", "\r\n", "\r"] {
                 let mut lines: Vec<_> = (0..n).map(row).collect();
                 for (i, line) in native_only.iter().enumerate() {
@@ -1047,6 +1055,9 @@ mod tests {
         for (first, second) in lines
             .iter()
             .flat_map(|first| lines.iter().map(move |second| (first, second)))
+            // Under Miri, each step moves the first line by two and the second by one, so the
+            // second lines come from the start of the list, where the accepted ones are.
+            .step_by(if cfg!(miri) { 2 * lines.len() + 1 } else { 1 })
         {
             for newline in ["\n", "\r\n", "\r"] {
                 let source = format!("{first}{newline}{second}{newline}<urn:z> <urn:p> <urn:o> .");
@@ -1173,10 +1184,12 @@ mod tests {
     #[cfg(feature = "parallel")]
     #[test]
     fn bulk_term_sizes_and_depth_refusals_match_streaming() {
+        // Under Miri, as many rows but few distinct ones.
+        let subjects = if cfg!(miri) { 7 } else { 3200 };
         let prefix = (0..3200)
-            .map(|i| format!("<urn:s{i}> <urn:p> <urn:o> <urn:g> .\n"))
+            .map(|i| format!("<urn:s{}> <urn:p> <urn:o> <urn:g> .\n", i % subjects))
             .collect::<String>();
-        for depth in [3, 65] {
+        for depth in [3, 65].into_iter().take(if cfg!(miri) { 1 } else { 2 }) {
             let mut object = "\"bonjour\"@fr".to_owned();
             for _ in 0..depth {
                 object = format!("<<( <urn:a> <urn:b> {object} )>>");

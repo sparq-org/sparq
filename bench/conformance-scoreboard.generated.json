@@ -394,6 +394,51 @@
     },
     {
       "ci_job": "solid-conformance",
+      "command": "cargo test -p sparq-solid --test conformance_solid_specification_tests",
+      "family": "Solid WAC",
+      "floor_basis": "case",
+      "is_extension": false,
+      "label": "Solid WAC upstream tests",
+      "note": "access decisions under the requests of the upstream Solid WAC suites; not an HTTP conformance run",
+      "ratchet_floor": 631,
+      "runner": {
+        "crate": "sparq-solid",
+        "kind": "crate-test",
+        "target": "conformance_solid_specification_tests"
+      }
+    },
+    {
+      "ci_job": "solid-conformance",
+      "command": "cargo test -p sparq-solid --test conformance_solid_specification_tests",
+      "family": "Solid ACP",
+      "floor_basis": "case",
+      "is_extension": false,
+      "label": "Solid WAC upstream tests, as ACP",
+      "note": "the same requests against the ACRs the upstream harness writes for an ACP server",
+      "ratchet_floor": 607,
+      "runner": {
+        "crate": "sparq-solid",
+        "kind": "crate-test",
+        "target": "conformance_solid_specification_tests"
+      }
+    },
+    {
+      "ci_job": "solid-conformance",
+      "command": "cargo test -p sparq-solid --test conformance_solid_acp",
+      "family": "Solid ACP",
+      "floor_basis": "case",
+      "is_extension": false,
+      "label": "Solid ACP upstream examples",
+      "note": "the reference implementation's unit tests and the ACP draft's examples",
+      "ratchet_floor": 126,
+      "runner": {
+        "crate": "sparq-solid",
+        "kind": "crate-test",
+        "target": "conformance_solid_acp"
+      }
+    },
+    {
+      "ci_job": "solid-conformance",
       "command": "cargo test -p sparq-solid --test differential_oracle",
       "family": "Solid WAC",
       "floor_basis": "0 divergences",

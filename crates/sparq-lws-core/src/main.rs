@@ -95,7 +95,7 @@ use solid_oidc_verifier::verifier::Verifier;
 use solid_oidc_verifier::webid::{BidirectionalMode, NetworkWebIdResolver};
 use sparq_lws_core::acl_cache::{AclCache, DEFAULT_ACL_CACHE_CAPACITY};
 use sparq_lws_core::app::{
-    build_router_with_overload, with_overload_layers_and_cors, AppState, OverloadConfig,
+    build_router_with_overload, with_overload_layers_over_store, AppState, OverloadConfig,
 };
 use sparq_lws_core::auth::AuthContext;
 use sparq_lws_core::auth_cache::{
@@ -1317,6 +1317,7 @@ where
         let _ = (issuer, jwks_cache_ttl, auth, identity);
         // The same overload stack the Solid router carries: the per-IP rate limiter, admission
         // control, the request timeout and the body ceiling, with /livez and /readyz outside it.
+        let lifecycle = store.lifecycle();
         let lws = sparq_lws_core::lws::router(store, cfg).await?;
         let query_path = if cfg!(feature = "sparql-endpoint") {
             let prefix = if mount_base_path {
@@ -1328,7 +1329,8 @@ where
         } else {
             None
         };
-        let app = with_overload_layers_and_cors(mount(lws), overload_config, cors.clone());
+        let app =
+            with_overload_layers_over_store(mount(lws), overload_config, cors.clone(), lifecycle);
         return Ok(NativeApp { app, cors, query_path });
     }
     resume_reclaims(&store).await;

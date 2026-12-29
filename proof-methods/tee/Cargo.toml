@@ -43,8 +43,6 @@ x509-cert = { version = "0.2.5", features = ["builder", "hazmat"] }
 p384 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 sha2 = { version = "0.10", features = ["oid"] }
-# azure-vbs tests: a test certificate authority with RSA keys, as MAA's has.
-rsa = { version = "0.9", features = ["sha2"] }
 
 [[bin]]
 name = "sparq-vcq-tee-enclave"

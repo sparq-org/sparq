@@ -136,7 +136,7 @@ if want jena; then
   log "compiling jena_reason_adapter against $JENA_HOME/lib"
   javac -proc:none -cp "$JENA_HOME/lib/*" -d "$TMP/jena-classes" \
     "$ROOT/scripts/bench-adapters/jena_reason_adapter.java"
-  JENA_VER="$(java -cp "$JENA_HOME/lib/*" org.apache.jena.riot.riotcmd.riot --version 2>/dev/null | head -1 || echo "apache-jena-$JENA_VERSION")"
+  JENA_VER="$(java -cp "$JENA_HOME/lib/*" org.apache.jena.riot.riotcmd.riot --version 2>/dev/null | sed -n '1p' || echo "apache-jena-$JENA_VERSION")"
 fi
 
 GIT_COMMIT="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"

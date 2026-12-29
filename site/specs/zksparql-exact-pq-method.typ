@@ -82,6 +82,7 @@ Notation follows #exact("EXACT-4") and #cite("ZKSPARQL-ANSWERS") (Answers). In a
   [#exact("EXACT-21")],[Import],[Replaced],[#rref("PQX-8")],
   [#exact("EXACT-24"), #exact("EXACT-25"), #exact("EXACT-50")],[Signature, times, scopes],[Amended],[#rref("PQX-24")],
   [#exact("EXACT-26")],[Holder secret],[Replaced],[#rref("PQX-24")],
+  [#exact("EXACT-53")–#exact("EXACT-55")],[Data conditions, signed status, pseudonyms],[Not applicable],[#rref("PQX-11")],
   [#exact("EXACT-28")],[Hash commitment],[Replaced],[#rref("PQX-25")],
   [#exact("EXACT-40")–#exact("EXACT-42")],[Statement, public inputs],[Amended],[#rref("PQX-26")],
   [#exact("EXACT-43")],[Prove],[Replaced],[#rref("PQX-27")],
@@ -201,7 +202,7 @@ Under this suite #col("COL-13") step 2 and #col("COL-39") admit only this encodi
 
 == Proof method entry <sec-pqx-entry>
 
-#rid("PQX-11") The entry MUST carry the method IRI, the `parameters` of #exact("EXACT-3") with the profile `algebra-bn254-v14` and as `verificationKey` the 32-byte key digest of #rref("PQX-17") for the shape of the request. The method IRI distinguishes the relations.
+#rid("PQX-11") The entry MUST carry the method IRI, the `parameters` of #exact("EXACT-3") with the profile `algebra-bn254-v14` and as `verificationKey` the 32-byte key digest of #rref("PQX-17") for the shape of the request. It MUST omit `pseudonym`, `signedStatus` and `dataConditions`. The method IRI distinguishes the relations.
 
 == Issuer keys in requests <sec-pqx-keys>
 

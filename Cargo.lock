@@ -6387,6 +6387,7 @@ dependencies = [
  "sparq-lws-blob-object",
  "sparq-lws-crypt",
  "sparq-lws-ysync",
+ "sparq-n3-patch",
  "sparq-policy",
  "sparq-shacl",
  "sparq-solid",
@@ -6531,6 +6532,15 @@ dependencies = [
  "sparq-trust",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "sparq-n3-patch"
+version = "0.1.10"
+dependencies = [
+ "oxrdf 0.3.3",
+ "oxttl 0.2.3",
+ "sparq-jsonld",
 ]
 
 [[package]]
@@ -6771,6 +6781,7 @@ dependencies = [
  "sparq-geo",
  "sparq-http3",
  "sparq-introspect",
+ "sparq-n3-patch",
  "sparq-policy",
  "sparq-serve",
  "sparq-shacl",

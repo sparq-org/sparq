@@ -738,8 +738,7 @@ pub struct ServerConfig {
     pub shacl_shapes: Option<ShaclShapes>,
     /// (sq-hj4n, gh-916) OPT-IN Solid-style **N3-Patch** (`text/n3`) dialect for the
     /// Graph-Store-Protocol `PATCH` method. When `true`, a `PATCH` whose body is `text/n3` (a
-    /// `solid:InsertDeletePatch`) is parsed into its `solid:deletes` / `solid:inserts` /
-    /// `solid:where` formulas and applied as ONE atomic graph-scoped SPARQL Update through the same
+    /// `solid:InsertDeletePatch`) is applied to the addressed graph as ONE write through the same
     /// sequenced writer the always-on `application/sparql-update` `PATCH` body uses. `false` (the
     /// default) leaves it off: a `text/n3` `PATCH` body is `415` (the always-on
     /// `application/sparql-update` `PATCH` dialect is unaffected — it never depends on this flag).
@@ -2124,14 +2123,17 @@ impl TouchedPods {
 /// "Existing store" is keyed on the dictionary file the engine's [`Graph::open`] requires
 /// (`dict-meta.bin`, or the legacy `dict.bin`). A directory that exists but is empty (or holds
 /// only an unrelated file) is treated as fresh — we create the store from `seed`. A directory
-/// that holds a store but fails to open (corruption) surfaces the open error rather than
-/// silently clobbering it.
+/// that holds a store but fails to open (corruption), or one of whose named graphs does,
+/// surfaces the open error rather than silently clobbering it.
 ///
 /// The check, the seed's save and the open happen under one hold of the directory's lock
 /// ([`Graph::open_or_create`]), kept while the returned graph lives: a second server (or any
 /// other writer) over the same directory is refused.
 fn open_or_create_durable(dir: &std::path::Path, seed: Graph) -> Result<Graph, String> {
+    // The server serves a snapshot of the whole store, so every named graph is opened here,
+    // where a damaged one is still an error to report.
     Graph::open_or_create(dir, &seed)
+        .and_then(|graph| graph.open_all_named().map(|()| graph))
         .map_err(|e| format!("opening persist dir {}: {e}", dir.display()))
 }
 
@@ -2150,6 +2152,32 @@ const SHACL_GUARD_REJECTED_PREFIX: &str = "\u{1}shacl-guard-rejected\u{1}";
 /// operator-side guard misconfiguration, not a client error). Never leaves the process.
 #[cfg(feature = "shacl")]
 const SHACL_GUARD_UNEVALUABLE_PREFIX: &str = "\u{1}shacl-guard-unevaluable\u{1}";
+
+/// One submission to the sequenced writer.
+pub(crate) enum WriteOp {
+    /// SPARQL Update text.
+    Sparql(String),
+    /// A Solid N3 Patch, resolved against the store when the writer gets to it.
+    #[cfg(feature = "n3-patch")]
+    N3Patch(Box<crate::n3_patch::GraphPatch>),
+}
+
+impl WriteOp {
+    /// The request text, for the running-query list and the slow-query log.
+    fn text(&self) -> &str {
+        match self {
+            WriteOp::Sparql(update) => update,
+            #[cfg(feature = "n3-patch")]
+            WriteOp::N3Patch(patch) => &patch.text,
+        }
+    }
+}
+
+/// Why writes are refused after a restore whose snapshot could not be built (see
+/// [`DurableStore::restored_unserved`]).
+const RESTORED_UNSERVED: &str = "the persist directory holds the restored data, but it could not \
+    be opened for serving, so the data from before the restore is still served and updates and \
+    compaction are refused: restore again, or restart the server to serve the restored data";
 
 struct ServerApplier {
     inner: GraphApplier,
@@ -2195,6 +2223,13 @@ struct ServerApplier {
 struct DurableStore {
     graph: Graph,
     batch: Vec<sparq_engine::UpdateEffect>,
+    /// A restore replaced the store on disk, but its snapshot could not be built, so the ring
+    /// still serves the data from before it. Updates are evaluated on what the ring serves, so
+    /// until a restore succeeds (or a restart opens the restored store) none may be written.
+    restored_unserved: bool,
+    /// TEST SEAM: runs between the swap of a restore and the build of its snapshot.
+    #[cfg(all(test, feature = "backup"))]
+    after_restore_swap: Option<Box<dyn FnMut() + Send>>,
     /// (sq-vpx4) TEST SEAM for injecting durable-write I/O failures into the
     /// seal path. In production this is `None` and the real [`sparq_engine::apply_effects`]
     /// runs. A test can install a hook that fails the durable commit (e.g. once with a
@@ -2211,6 +2246,9 @@ impl DurableStore {
         DurableStore {
             graph,
             batch: Vec::new(),
+            restored_unserved: false,
+            #[cfg(all(test, feature = "backup"))]
+            after_restore_swap: None,
             #[cfg(any(test, feature = "test-seams"))]
             fail_seal: None,
         }
@@ -2222,6 +2260,7 @@ impl DurableStore {
     /// acking, so a write that didn't durably commit is never observed.
     fn commit_batch(&mut self) -> Result<(), String> {
         let batch = std::mem::take(&mut self.batch);
+        self.refuse_restored_unserved()?;
         #[cfg(any(test, feature = "test-seams"))]
         if let Some(hook) = self.fail_seal.as_mut() {
             if let Some(e) = hook() {
@@ -2229,6 +2268,32 @@ impl DurableStore {
             }
         }
         sparq_engine::apply_effects(&mut self.graph, &batch)
+    }
+
+    /// `Err` while the store on disk is not the one being served (see `restored_unserved`).
+    fn refuse_restored_unserved(&self) -> Result<(), String> {
+        if self.restored_unserved {
+            return Err(RESTORED_UNSERVED.to_string());
+        }
+        Ok(())
+    }
+
+    /// Replace the store with `fresh`, returning the snapshot to serve.
+    fn restore(&mut self, fresh: Graph) -> Result<Graph, String> {
+        // The swap targets the directory the durable graph is backed by, under the lock it holds:
+        // its WAL handle is released first (its `wal.log` is renamed away with the directory),
+        // and the graph becomes the restored one, so subsequent updates WAL-append to it.
+        self.graph
+            .restore_in_place(fresh)
+            .map_err(|e| format!("restore-into-durable swap failed: {e}"))?;
+        #[cfg(all(test, feature = "backup"))]
+        if let Some(hook) = self.after_restore_swap.as_mut() {
+            hook();
+        }
+        // The restored named graphs are unopened, and this opens them all.
+        let served = self.graph.try_fork();
+        self.restored_unserved = served.is_err();
+        served.map_err(|e| format!("{RESTORED_UNSERVED}: {e}"))
     }
 
     /// (sq-x32t) WAL COMPACTION / VACUUM for erasure-completeness. Rewrites the
@@ -2253,6 +2318,7 @@ impl DurableStore {
             self.batch.is_empty(),
             "compaction must run between batches (the durable batch buffer must be drained by seal)"
         );
+        self.refuse_restored_unserved()?;
         // (sq-x32t) Use the ERASURE-GRADE `vacuum`, not the serving-path `compact`:
         // vacuum re-interns into a fresh dictionary so a term VALUE orphaned by a DELETE / DROP
         // GRAPH (e.g. a personal-data literal) is physically purged from the on-disk dict blob,
@@ -2309,7 +2375,7 @@ impl ServerApplier {
 impl ApplyUpdates for ServerApplier {
     type Snapshot = Graph;
     type Working = Graph;
-    type Update = String;
+    type Update = WriteOp;
 
     fn fork(&mut self, base: &Graph) -> Result<Graph, String> {
         // (sq-7cxr) A fresh attempt (first fork of a batch OR a re-fork during the
@@ -2322,7 +2388,7 @@ impl ApplyUpdates for ServerApplier {
         with_engine_scope(&self.config, || self.inner.fork(base))
     }
 
-    fn apply(&mut self, working: &mut Graph, update: &String) -> Result<(), String> {
+    fn apply(&mut self, working: &mut Graph, update: &WriteOp) -> Result<(), String> {
         // sq-ebii: run the update under the SAME cooperative QueryBudget the read
         // paths use — the memory cap (`max_query_rows`) bounds a `DELETE/INSERT … WHERE`
         // whose WHERE blows up (cross-product alloc capped + abort at the row cap), and the
@@ -2345,28 +2411,40 @@ impl ApplyUpdates for ServerApplier {
         // (the writer skips it), so its cancellation is not silently undone.
         #[cfg(feature = "query-registry")]
         let (budget, _qr_guard) = {
-            let (cancel, guard) = self.running_queries.register_update(update);
+            let (cancel, guard) = self.running_queries.register_update(update.text());
             (update_budget(&self.config).with_cancel(cancel), guard)
         };
         #[cfg(not(feature = "query-registry"))]
         let budget = update_budget(&self.config);
         // Records on drop: a failed update is not replayed.
-        let slow = self.slow_queries.get().map(|log| log.time_update(update));
-        // (Copilot PR#80) When mirroring durably, CAPTURE the resolved effect log of
-        // the in-memory application so the durable graph can replay the EXACT committed delta —
-        // never re-executing the (possibly non-deterministic / side-effecting) update text. With
-        // no durable mirror this is `update_in_place_with_budget` exactly as before (no capture).
-        if let Some(d) = &mut self.durable {
-            let effects = with_engine_scope(&self.config, || {
-                sparq_engine::update_in_place_capturing(working, update, &budget)
-            })?;
-            // Record for the durable mirror ONLY after it applied cleanly in memory — a rejected
-            // update is never persisted (it is not published either).
-            d.batch.extend(effects);
-        } else {
-            with_engine_scope(&self.config, || {
-                sparq_engine::update_in_place_with_budget(working, update, &budget)
-            })?;
+        let slow = self.slow_queries.get().map(|log| log.time_update(update.text()));
+        match update {
+            // (Copilot PR#80) When mirroring durably, CAPTURE the resolved effect log of
+            // the in-memory application so the durable graph can replay the EXACT committed delta —
+            // never re-executing the (possibly non-deterministic / side-effecting) update text. With
+            // no durable mirror this is `update_in_place_with_budget` exactly as before (no capture).
+            WriteOp::Sparql(update) => {
+                if let Some(d) = &mut self.durable {
+                    let effects = with_engine_scope(&self.config, || {
+                        sparq_engine::update_in_place_capturing(working, update, &budget)
+                    })?;
+                    // Record for the durable mirror ONLY after it applied cleanly in memory — a
+                    // rejected update is never persisted (it is not published either).
+                    d.batch.extend(effects);
+                } else {
+                    with_engine_scope(&self.config, || {
+                        sparq_engine::update_in_place_with_budget(working, update, &budget)
+                    })?;
+                }
+            }
+            #[cfg(feature = "n3-patch")]
+            WriteOp::N3Patch(patch) => {
+                let effects = patch.effects(working, &budget)?;
+                sparq_engine::apply_effects(working, &effects)?;
+                if let Some(d) = &mut self.durable {
+                    d.batch.extend(effects);
+                }
+            }
         }
         // sq-lsp7k.2.4: validate the private candidate before seal/publish.
         //
@@ -2473,22 +2551,17 @@ impl ApplyUpdates for ServerApplier {
     /// is recovered at once: completed (the restore succeeded) or rolled back (an error; the old
     /// store is intact and the durable graph keeps writing to it). When neither works the
     /// durable graph is frozen and refuses every later update until the server re-opens the
-    /// directory; a crash mid-swap heals to old-or-new on the next open. An in-memory applier
+    /// directory; a crash mid-swap heals to old-or-new on the next open. When the swap succeeds but
+    /// a restored named graph cannot be opened for the snapshot, that is an error too: the
+    /// directory holds the restored data, readers keep the last published snapshot, and updates
+    /// and compaction are refused until a restore succeeds or a restart. An in-memory applier
     /// (no durable store) is a clean `Err` — there is no durable dir to write through, so the
     /// in-memory restore path (the ring/writer swap) is used instead.
     fn restore_durable(&mut self, fresh: Graph) -> Result<Graph, String> {
         let durable = self.durable.as_mut().ok_or_else(|| {
             "restore-into-durable requested on an applier with no --persist store".to_string()
         })?;
-        // The swap targets the directory the durable graph is backed by, under the lock it holds:
-        // its WAL handle is released first (its `wal.log` is renamed away with the directory),
-        // and the graph becomes the restored one, so subsequent updates WAL-append to it.
-        durable
-            .graph
-            .restore_in_place(fresh)
-            .map_err(|e| format!("restore-into-durable swap failed: {e}"))?;
-        // The published snapshot is an independent in-memory image of the restored content.
-        Ok(durable.graph.snapshot().into_graph())
+        durable.restore(fresh)
     }
 }
 
@@ -2527,7 +2600,7 @@ pub(crate) struct ServingCore {
     /// The single sequenced writer (Wave A2): the sole publisher of generations.
     /// `submit` blocks for the group-commit window + batch application, so update
     /// handlers call it on the blocking pool.
-    writer: Arc<Writer<String, Graph>>,
+    writer: Arc<Writer<WriteOp, Graph>>,
 }
 
 /// (sq-kqofk) The opt-in server adapter around the writer-thread CDC hook. The
@@ -2668,7 +2741,7 @@ fn spawn_server_writer(
     applier: ServerApplier,
     config: WriterConfig,
     #[cfg(feature = "change-stream")] change_stream: Option<&ChangeStreamState>,
-) -> Arc<Writer<String, Graph>> {
+) -> Arc<Writer<WriteOp, Graph>> {
     #[cfg(feature = "change-stream")]
     if let Some(change_stream) = change_stream {
         return Arc::new(Writer::spawn_with_commit_hook(
@@ -2702,7 +2775,7 @@ pub struct AppState {
     /// `submit` blocks for the group-commit window + batch application, so update
     /// handlers call it on the blocking pool.
     #[cfg(not(feature = "backup"))]
-    writer: Arc<Writer<String, Graph>>,
+    writer: Arc<Writer<WriteOp, Graph>>,
     /// (sq-o5bi, sq-0g6g) `backup`-only: the swappable serving core (ring + writer).
     /// See [`ServingCore`]. Loaded lock-free on every read/update; replaced atomically only by an
     /// online restore. This `ArcSwap` indirection exists solely to enable that atomic swap and is
@@ -2980,6 +3053,17 @@ fn registry_fingerprint(sparql: &str) -> String {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("{:016x}", hash)
+}
+
+/// Why [`AppState::restore`] failed.
+#[cfg(feature = "backup")]
+#[derive(Debug)]
+enum RestoreError {
+    /// The request: a corrupt or incompatible artifact, or a restore this server does not take.
+    /// Nothing was changed.
+    Refused(String),
+    /// The durable store failed; the message says what its directory holds now.
+    Durable(String),
 }
 
 /// (sq-fy8ci) RAII permit for the SINGLE-FLIGHT restore guard: while one of these is
@@ -3415,14 +3499,14 @@ impl AppState {
     /// [`ServingCore`] (one atomic refcount bump) so the handle outlives the load guard.
     #[cfg(not(feature = "backup"))]
     #[inline(always)]
-    fn writer(&self) -> &Writer<String, Graph> {
+    fn writer(&self) -> &Writer<WriteOp, Graph> {
         &self.writer
     }
 
     /// (sq-o5bi, sq-0g6g) `backup`-only writer accessor (see [`ring`](Self::ring)).
     #[cfg(feature = "backup")]
     #[inline(always)]
-    fn writer(&self) -> Arc<Writer<String, Graph>> {
+    fn writer(&self) -> Arc<Writer<WriteOp, Graph>> {
         self.core.load().writer.clone()
     }
 
@@ -3455,10 +3539,23 @@ impl AppState {
         // default-graph / dynamically-scoped writes still fall back to the global pod
         // (conservative, never under-invalidating). See [`touched_pods`].
         let touched = touched_pods(sparql);
+        self.submit_write(WriteOp::Sparql(sparql.to_string()), touched)
+    }
+
+    /// Applies a Solid N3 Patch through the sequenced writer, which solves its conditions and
+    /// applies its changes in one step. Blocks and acknowledges as
+    /// [`apply_update`](Self::apply_update) does.
+    #[cfg(feature = "n3-patch")]
+    fn apply_n3_patch(&self, patch: crate::n3_patch::GraphPatch) -> Result<u64, String> {
+        let pod = PodId::new(patch.target().map_or(GLOBAL_POD, |iri| iri.as_str()));
+        self.submit_write(WriteOp::N3Patch(Box::new(patch)), vec![pod])
+    }
+
+    fn submit_write(&self, write: WriteOp, touched: Vec<PodId>) -> Result<u64, String> {
         // (sq-kqofk) CDC recording now happens inside the writer's commit hook, once per
         // published generation and before its acknowledgements. Concurrent submitters can join the
         // same group-commit batch; there is no caller-side change-log lock on this path.
-        let result = self.writer().submit(sparql.to_string(), touched);
+        let result = self.writer().submit(write, touched);
         match result {
             Ok(number) => {
                 // Monotonic max: batch-mates share a generation number and may ack in
@@ -3561,25 +3658,33 @@ impl AppState {
 
     #[cfg(feature = "backup")]
     pub fn restore_from<R: std::io::Read>(&self, input: R, persist: bool) -> Result<u64, String> {
+        self.restore(input, persist).map_err(|e| match e {
+            RestoreError::Refused(e) | RestoreError::Durable(e) => e,
+        })
+    }
+
+    /// [`restore_from`](Self::restore_from), saying whether the request or the store failed.
+    #[cfg(feature = "backup")]
+    fn restore<R: std::io::Read>(&self, input: R, persist: bool) -> Result<u64, RestoreError> {
         match (self.config.persist_dir.is_some(), persist) {
             // Durable server + persist opt-in: write the restore THROUGH to the durable store.
             (true, true) => self.restore_into_durable_through(input),
             // Durable server WITHOUT the opt-in: refuse (an in-memory swap would be lost on
             // restart — a footgun). The route maps this `Err` to 409.
-            (true, false) => Err(
+            (true, false) => Err(RestoreError::Refused(
                 "this is a --persist (durable) server: a restore must opt in to write-through \
                  (?persist=true / --restore-persist) so it survives a restart; an in-memory-only \
                  restore would be silently lost on the next restart and is refused"
                     .to_string(),
-            ),
+            )),
             // In-memory server + persist opt-in: there is no durable dir to write through.
-            (false, true) => Err(
+            (false, true) => Err(RestoreError::Refused(
                 "restore ?persist=true requires a --persist (durable) server; this server is \
                  in-memory (no durable directory to write the restore through to)"
                     .to_string(),
-            ),
+            )),
             // In-memory server, in-memory restore: the historical ring/writer core swap.
-            (false, false) => self.restore_in_memory(input),
+            (false, false) => self.restore_in_memory(input).map_err(RestoreError::Refused),
         }
     }
 
@@ -3752,12 +3857,18 @@ impl AppState {
     /// durable store is untouched. A swap I/O error is recovered at once: rolled back, the OLD
     /// durable store is intact and the writer alive; if even that fails the durable graph is
     /// frozen (every later update refused) until a restart re-opens the directory, which heals
-    /// it to old-or-new. Reads keep flowing from the last published snapshot either way.
+    /// it to old-or-new. A swap that completed but whose snapshot could not be built is an error
+    /// too, with updates refused until a restore succeeds or a restart. Reads keep flowing from
+    /// the last published snapshot in every case.
     /// Returns the artifact's source generation (for operator correlation), as the in-memory path.
     #[cfg(feature = "backup")]
-    fn restore_into_durable_through<R: std::io::Read>(&self, input: R) -> Result<u64, String> {
+    fn restore_into_durable_through<R: std::io::Read>(
+        &self,
+        input: R,
+    ) -> Result<u64, RestoreError> {
         // Import + FULLY validate the artifact first (fail-closed — nothing on disk is touched yet).
-        let (graph, meta) = sparq_serve::backup_import(input).map_err(|e| e.to_string())?;
+        let (graph, meta) = sparq_serve::backup_import(input)
+            .map_err(|e| RestoreError::Refused(e.to_string()))?;
         // Route the crash-safe durable swap through the existing writer thread (sequenced with
         // updates; no concurrent durable mutation possible). It publishes the restored snapshot.
         match self.writer().restore(graph) {
@@ -3775,9 +3886,15 @@ impl AppState {
             }
             // A durable-swap failure: rolled back (the old store intact, the writer appending to
             // it) or, when that failed too, the durable graph frozen until a restart re-opens
-            // the directory. The error says which; never claim more here.
-            Ok(Err(e)) => Err(format!("restore-into-durable failed: {}", e)),
-            Err(e) => Err(format!("restore-into-durable: update writer unavailable: {}", e)),
+            // the directory; or a completed swap whose snapshot could not be built
+            // ([`RESTORED_UNSERVED`]). The error says which; never claim more here.
+            Ok(Err(e)) => {
+                Err(RestoreError::Durable(format!("restore-into-durable failed: {}", e)))
+            }
+            Err(e) => Err(RestoreError::Durable(format!(
+                "restore-into-durable: update writer unavailable: {}",
+                e
+            ))),
         }
     }
 
@@ -6549,8 +6666,9 @@ async fn admin_backup(State(state): State<AppState>, headers: HeaderMap) -> Resp
 ///
 /// **Fail-closed.** A corrupt/mismatched/non-artifact body is rejected (400) and the live store is
 /// left UNTOUCHED — the artifact is imported + validated fully before anything is swapped, and the
-/// durable swap itself is rollback-safe. **Gated** behind the WRITE auth token (the existing admin
-/// gate); POST-only.
+/// durable swap itself is rollback-safe. A durable-store failure is a 503: reads continue from the
+/// last published snapshot, and the server log says what the directory holds. **Gated** behind the
+/// WRITE auth token (the existing admin gate); POST-only.
 #[cfg(feature = "backup")]
 async fn admin_restore(
     State(state): State<AppState>,
@@ -6567,7 +6685,7 @@ async fn admin_restore(
     let persist = params.get("persist").map(|v| env_truthy(v)).unwrap_or(false);
     let durable = state.config().persist_dir.is_some();
     // 409 cases (the request is incompatible with the server's durability posture) are decided
-    // HERE so any `Err` from `restore_from` below is unambiguously a corrupt/import problem (400).
+    // HERE, so `RestoreError::Refused` below is unambiguously a corrupt/import problem (400).
     if durable && !persist {
         return json_error(
             StatusCode::CONFLICT,
@@ -6599,7 +6717,7 @@ async fn admin_restore(
     let st = state.clone();
     let task = tokio::task::spawn_blocking(move || {
         let _permit = restore_permit;
-        st.restore_from(&body[..], persist)
+        st.restore(&body[..], persist)
     });
     match task.await {
         Ok(Ok(source_generation)) => text_response(
@@ -6615,12 +6733,21 @@ async fn admin_restore(
         // unchanged. It is a client-supplied-body problem, so a 400. The detail is withheld
         // from the body (it may quote artifact internals, the uploaded data's terms among them),
         // and redacted in the log unless the server logs full requests.
-        Ok(Err(e)) => content_error(
+        Ok(Err(RestoreError::Refused(e))) => content_error(
             StatusCode::BAD_REQUEST,
             "restore",
             "restore rejected (corrupt or incompatible backup artifact)",
             &e,
             state.config().redact_logs,
+        ),
+        // The artifact was valid and the durable store failed. The detail (a persist path, an I/O
+        // error) says what the directory holds now; as for a failed compaction, only the log has it.
+        Ok(Err(RestoreError::Durable(e))) => sanitized_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "restore-durable",
+            "restore into the durable store failed; the data from before it is still served; see \
+             server logs for recovery status",
+            &e,
         ),
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "restore worker panicked"),
     }
@@ -6707,8 +6834,16 @@ async fn admin_backup_delta(
 }
 
 pub(crate) async fn run_update(state: &AppState, update: String) -> Response {
+    run_write(state, move |st| st.apply_update(&update)).await
+}
+
+/// Runs a blocking write off the async workers and answers `204` or its error.
+async fn run_write(
+    state: &AppState,
+    write: impl FnOnce(&AppState) -> Result<u64, String> + Send + 'static,
+) -> Response {
     let st = state.clone();
-    let task = tokio::task::spawn_blocking(move || st.apply_update(&update));
+    let task = tokio::task::spawn_blocking(move || write(&st));
     match await_update_worker(task, &state.config).await {
         UpdateOutcome::Ok(number) => {
             state.metrics().inc_updates();
@@ -9060,6 +9195,10 @@ pub(crate) fn engine_error_response(e: &str, config: &ServerConfig, apply_max_re
 /// hit (the memory cap / deadline tripped inside a `DELETE/INSERT … WHERE`) is a 413 / 503,
 /// exactly like a query; any other rejection (parse / semantic error) is the client's 400.
 fn update_rejection_response(e: &str, config: &ServerConfig) -> Response {
+    #[cfg(feature = "n3-patch")]
+    if let Some(response) = crate::n3_patch::rejection(e) {
+        return response;
+    }
     #[cfg(feature = "shacl")]
     if let Some(report_json) = e.strip_prefix(SHACL_GUARD_REJECTED_PREFIX) {
         return text_response(StatusCode::UNPROCESSABLE_ENTITY, "application/json; charset=utf-8", report_json.to_string(), false);
@@ -9641,10 +9780,10 @@ async fn gsp_delete(state: &AppState, graph: GraphRef) -> Response {
 ///     already the WHERE default). Success → `204`.
 ///
 ///   * **`text/n3`** (OPT-IN, behind the `n3-patch` cargo feature AND the `--n3-patch` runtime
-///     flag) — a Solid-style N3-Patch (`solid:InsertDeletePatch`). Parsed into its
-///     `solid:deletes` / `solid:inserts` / `solid:where` formulas and translated into ONE atomic
-///     graph-scoped SPARQL Update (every block wrapped in `GRAPH <g> { … }` for a named graph),
-///     submitted through the same writer. Success → `204`. With the feature OFF this arm is
+///     flag) — a Solid N3 Patch (`solid:InsertDeletePatch`) of the addressed graph, submitted
+///     through the same writer as ONE write (`crate::n3_patch`). Success → `204`; an invalid patch
+///     → `422`; no or several `solid:where` solutions, or an absent `solid:deletes` triple →
+///     `409`. With the feature OFF this arm is
 ///     `#[cfg]`-stripped entirely, so a `text/n3` body is a plain `415`. With the feature ON but
 ///     the runtime flag OFF it is also `415` (double-opt-in, mirroring `tpf`/`shacl`).
 ///
@@ -9716,14 +9855,11 @@ fn n3_patch_unsupported_media_msg() -> &'static str {
     "PATCH body must be a graph patch: Content-Type 'application/sparql-update'"
 }
 
-/// (sq-hj4n, gh-916) Applies a Solid N3-Patch (`text/n3`) body to the addressed graph.
-/// Compiled ONLY behind the `n3-patch` feature. Honours the `--n3-patch` runtime flag: with it off
-/// the dialect is `415` even though the feature is compiled in (the double-opt-in posture). Parses
-/// the body, builds ONE atomic graph-scoped SPARQL Update, and submits it through the shared
-/// writer (atomic, 204 on success).
+/// (sq-hj4n, gh-916) Applies a Solid N3 Patch (`text/n3`) body to the addressed graph, as one write.
+/// Honours the `--n3-patch` runtime flag: with it off the dialect is `415` even though the feature
+/// is compiled in (the double-opt-in posture).
 #[cfg(feature = "n3-patch")]
 async fn gsp_patch_n3(state: &AppState, graph: GraphRef, body: &Bytes) -> Response {
-    // Double-opt-in: the feature is compiled in, but the operator must also flip the runtime flag.
     if !state.config().n3_patch {
         return json_error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -9731,80 +9867,17 @@ async fn gsp_patch_n3(state: &AppState, graph: GraphRef, body: &Bytes) -> Respon
              --n3-patch / SPARQ_N3_PATCH=1, or send an 'application/sparql-update' PATCH body",
         );
     }
-    // The base IRI relative references resolve against — the addressed named graph's IRI (or None
-    // for the default graph), exactly as the GSP RDF-body write path does (`base_iri`).
-    let base = base_iri(&graph);
-    let patch = match crate::n3_patch::parse(body, base) {
-        Ok(p) => p,
-        // (sq-cz89/sq-j9zs) The parse error can quote the offending body token —
-        // withhold it from the client (the operator gets the detail in the server log) via the
-        // same sanitized-error discipline the other body-parse paths use.
-        Err(e) => {
-            return content_error(
-                StatusCode::BAD_REQUEST,
-                "n3-patch-parse",
-                &e.to_string(),
-                &e.detail(),
-                state.config().redact_logs,
-            )
-        }
+    let target = match &graph {
+        GraphRef::Default => None,
+        // The name the other GSP writes store the graph under.
+        GraphRef::Named(iri) => match oxrdf::NamedNode::new(escape_iri(iri)) {
+            Ok(name) => Some(name),
+            Err(_) => return bad_request("the graph is not named by an absolute IRI"),
+        },
     };
-    // Build ONE atomic SPARQL Update from the parsed formulas, graph-scoped via the exact
-    // `graph_data_block` helper the rest of the GSP write path uses (so a named-graph patch wraps
-    // each block in `GRAPH <g> { … }`, the default graph is bare).
-    let update = build_n3_patch_update(&graph, &patch);
-    // Submit through the shared writer: atomic group-commit, 204 on success, the same
-    // budget/timeout/sanitized-rejection discipline as every other update entry point.
-    run_update(state, update).await
-}
-
-/// (sq-hj4n) Assembles the ATOMIC, graph-scoped SPARQL Update for a parsed N3-Patch.
-///
-/// * With a `solid:where` clause → a single pattern-based `DELETE { … } INSERT { … } WHERE { … }`
-///   (one atomic modify; the empty blocks are omitted). The `WHERE` block reads the addressed
-///   graph (`GRAPH <g> { … }` for a named graph), so the variables bind against that graph only.
-/// * Without a `where` clause (ground triples) → `DELETE DATA { … } ; INSERT DATA { … }` (the
-///   DATA-form the GSP write path already uses for concrete triples), the two ops in ONE update so
-///   they commit in ONE generation. The delete runs before the insert (an N3-Patch that deletes a
-///   triple and re-inserts a changed one is then correct).
-///
-/// Each block is wrapped in `GRAPH <g> { … }` for a named graph, or left bare for the default
-/// graph — reusing [`graph_data_block`], the exact helper `gsp_put`/`gsp_post` use.
-#[cfg(feature = "n3-patch")]
-fn build_n3_patch_update(graph: &GraphRef, patch: &crate::n3_patch::N3Patch) -> String {
-    if patch.has_where {
-        // Pattern-based modify: DELETE { … } INSERT { … } WHERE { … }. Omit empty templates.
-        let mut update = String::new();
-        if !patch.deletes.is_empty() {
-            update.push_str("DELETE { ");
-            update.push_str(&graph_data_block(graph, &patch.deletes));
-            update.push_str(" }\n");
-        }
-        if !patch.inserts.is_empty() {
-            update.push_str("INSERT { ");
-            update.push_str(&graph_data_block(graph, &patch.inserts));
-            update.push_str(" }\n");
-        }
-        update.push_str("WHERE { ");
-        update.push_str(&graph_data_block(graph, &patch.conditions));
-        update.push_str(" }");
-        update
-    } else {
-        // Ground DATA-form: DELETE DATA { … } ; INSERT DATA { … } — both in one atomic update.
-        let mut ops: Vec<String> = Vec::new();
-        if !patch.deletes.is_empty() {
-            ops.push(format!(
-                "DELETE DATA {{ {} }}",
-                graph_data_block(graph, &patch.deletes)
-            ));
-        }
-        if !patch.inserts.is_empty() {
-            ops.push(format!(
-                "INSERT DATA {{ {} }}",
-                graph_data_block(graph, &patch.inserts)
-            ));
-        }
-        ops.join(" ;\n")
+    match crate::n3_patch::GraphPatch::parse(body, target, state.config().redact_logs) {
+        Ok(patch) => run_write(state, move |st| st.apply_n3_patch(patch)).await,
+        Err(response) => response,
     }
 }
 
@@ -10686,7 +10759,7 @@ fn rdf_error<'a>(detail: &'a str, malformed: &'a str) -> &'a str {
 /// default) the log records only its [`crate::redact::placeholder`], the length and fingerprint
 /// the request log uses. Operator detail (a persist path, an I/O error) stays with
 /// [`sanitized_error`], in full.
-fn content_error(
+pub(crate) fn content_error(
     status: StatusCode,
     class: &str,
     safe_msg: &str,
@@ -10778,6 +10851,32 @@ mod touched_pods_tests {
 
     fn is_global(update: &str) -> bool {
         has(update, GLOBAL_POD)
+    }
+
+    /// An N3 Patch writes the addressed graph alone, so it invalidates that one, or for the default
+    /// graph everything.
+    #[cfg(feature = "n3-patch")]
+    #[test]
+    fn an_n3_patch_touches_the_addressed_graph() {
+        use super::{AppState, PodId, ServerConfig};
+        const PODS: [&str; 3] = ["http://ex/a", "http://ex/b", GLOBAL_POD];
+        let state = AppState::with_config(Default::default(), ServerConfig::default());
+        let epochs = || PODS.map(|pod| state.current().epochs().epoch(&PodId::new(pod)));
+        let before = epochs();
+        let patch = |target: Option<&str>| {
+            let body = b"@prefix solid: <http://www.w3.org/ns/solid/terms#>.
+                _:p a solid:InsertDeletePatch; solid:inserts { <http://ex/s> <http://ex/p> 1 }.";
+            let target = target.map(oxrdf::NamedNode::new_unchecked);
+            let Ok(patch) = crate::n3_patch::GraphPatch::parse(body, target, false) else {
+                panic!("a valid patch was refused");
+            };
+            state.apply_n3_patch(patch).unwrap();
+        };
+        patch(Some("http://ex/a"));
+        let [a, b, global] = before;
+        assert_eq!(epochs(), [a + 1, b, global]);
+        patch(None);
+        assert_eq!(epochs(), [a + 1, b, global + 1]);
     }
 
     /// A GRAPH-scoped INSERT/DELETE DATA touches exactly that named graph — never global,
@@ -13613,6 +13712,114 @@ mod apply_update_mvcc_tests {
     }
 }
 
+/// A durable restore whose swap succeeds but whose restored store cannot be opened for serving.
+#[cfg(all(test, feature = "backup"))]
+mod unserved_restore_tests {
+    use super::*;
+
+    /// The number of `<http://ex/p>` triples served, default and named graphs together.
+    fn served(state: &AppState) -> usize {
+        let q = "SELECT * WHERE { { ?s <http://ex/p> ?o } UNION { GRAPH ?g { ?s <http://ex/p> ?o } } }";
+        sparq_engine::query(state.current().snapshot(), q).unwrap().rows.len()
+    }
+
+    #[tokio::test]
+    async fn an_unserved_restore_refuses_writes_until_it_is_served() {
+        use tower::ServiceExt;
+
+        let scratch = std::env::temp_dir().join(format!("sparq-unserved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir(&scratch).unwrap();
+        let dir = scratch.join("store");
+        let source = AppState::new(
+            Graph::load_dataset(
+                "<http://ex/a> <http://ex/p> <http://ex/o> .\n\
+                 <http://ex/b> <http://ex/p> <http://ex/o> <http://ex/g0> .\n\
+                 <http://ex/c> <http://ex/p> <http://ex/o> <http://ex/g1> .\n",
+                "nquads",
+            )
+            .unwrap(),
+        );
+        let mut artifact = Vec::new();
+        source.export_backup(&mut artifact).unwrap();
+
+        // The served data has one triple. Once the swap is done, one restored slot is moved away.
+        let seed = Graph::load_str("<http://ex/old> <http://ex/p> <http://ex/o> .", "turtle").unwrap();
+        let config = ServerConfig { persist_dir: Some(dir.clone()), ..ServerConfig::default() };
+        let mut state = AppState::new(Graph::new());
+        state.config = Arc::new(config.clone());
+        let durable = open_or_create_durable(&dir, seed).unwrap();
+        let ring = Arc::new(GenerationRing::new(durable.fork()));
+        let mut applier = ServerApplier::with_durable(state.config.clone(), durable);
+        let slot = dir.join("named").join("1");
+        let aside = scratch.join("aside");
+        let damage = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (from, to, armed) = (slot.clone(), aside.clone(), damage.clone());
+        applier.durable.as_mut().unwrap().after_restore_swap = Some(Box::new(move || {
+            if armed.load(std::sync::atomic::Ordering::SeqCst) {
+                std::fs::rename(&from, &to).unwrap();
+            }
+        }));
+        let writer = spawn_server_writer(
+            ring.clone(),
+            applier,
+            writer_config(&config),
+            #[cfg(feature = "change-stream")]
+            None,
+        );
+        state.core.store(Arc::new(ServingCore { ring, writer }));
+
+        let app = router(state.clone());
+        let post = |uri: &str, kind: &str, body: Vec<u8>| {
+            let request = axum::http::Request::post(uri)
+                .header(header::CONTENT_TYPE, kind)
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let answer = app.clone().oneshot(request);
+            async { answer.await.unwrap().status() }
+        };
+        let restore = || post("/admin/restore?persist=true", "application/octet-stream", artifact.clone());
+        let insert = |s: &str| {
+            let update = format!("INSERT DATA {{ <http://ex/{s}> <http://ex/p> <http://ex/o> }}");
+            post("/sparql", "application/sparql-update", update.into_bytes())
+        };
+
+        // Twice: a restore that fails in the same way again changes nothing for the callers.
+        for _ in 0..2 {
+            let _ = std::fs::remove_dir_all(&aside);
+            assert_eq!(restore().await, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(served(&state), 1, "the data from before the restore is served");
+            assert_eq!(insert("refused").await, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(post("/admin/compact", "text/plain", vec![]).await, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(served(&state), 1);
+        }
+        let error = state.compact().unwrap_err();
+        assert!(error.contains("holds the restored data"), "{error}");
+        // Files that are readable again do not make the two agree: updates stay refused.
+        std::fs::rename(&aside, &slot).unwrap();
+        assert_eq!(insert("refused").await, StatusCode::SERVICE_UNAVAILABLE);
+
+        // A restore that is served ends it, and updates reach the restored store.
+        damage.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(restore().await, StatusCode::OK);
+        assert_eq!(served(&state), 3);
+        assert_eq!(insert("accepted").await, StatusCode::NO_CONTENT);
+        assert_eq!(served(&state), 4);
+
+        // So does a restart, which serves the restored data without the refused update.
+        damage.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(restore().await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(insert("refused").await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(served(&state), 4);
+        std::fs::rename(&aside, &slot).unwrap();
+        drop((app, state));
+        let state = AppState::try_with_config(Graph::new(), config).unwrap();
+        assert_eq!(served(&state), 3);
+        drop(state);
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+}
+
 #[cfg(all(test, feature = "explain-json"))]
 mod slow_update_tests {
     use super::*;
@@ -13625,7 +13832,8 @@ mod slow_update_tests {
         let mut applier = ServerApplier::new(Arc::new(ServerConfig::default()))
             .with_slow_queries(state.slow_queries.clone());
         let base = Graph::default();
-        let insert = |i: u8| format!("INSERT DATA {{ <http://ex/{i}> <http://ex/p> 1 }}");
+        let insert =
+            |i: u8| WriteOp::Sparql(format!("INSERT DATA {{ <http://ex/{i}> <http://ex/p> 1 }}"));
         let recorded = || {
             let mut out = String::new();
             state.slow_queries().unwrap().render_metrics(&mut out);
@@ -13634,7 +13842,7 @@ mod slow_update_tests {
 
         let mut working = applier.fork(&base).unwrap();
         applier.apply(&mut working, &insert(1)).unwrap();
-        applier.apply(&mut working, &"nonsense".to_owned()).unwrap_err();
+        applier.apply(&mut working, &WriteOp::Sparql("nonsense".to_owned())).unwrap_err();
         assert_eq!(recorded(), "sparq_slow_queries_total 1", "the failed one");
         let mut working = applier.fork(&base).unwrap();
         applier.apply(&mut working, &insert(1)).unwrap();
@@ -13650,7 +13858,7 @@ mod slow_update_tests {
 /// the log empty, while changing the expected record/generation count makes the test fail.
 #[cfg(all(test, feature = "change-stream"))]
 mod change_stream_commit_hook_tests {
-    use super::{spawn_server_writer, ChangeStreamState, ServerApplier, ServerConfig};
+    use super::{spawn_server_writer, ChangeStreamState, ServerApplier, ServerConfig, WriteOp};
     use sparq_core::Graph;
     use sparq_serve::{GenerationRing, PodId, WriterConfig};
     use std::sync::{Arc, Barrier};
@@ -13689,9 +13897,9 @@ mod change_stream_commit_hook_tests {
                 barrier.wait();
                 writer
                     .submit(
-                        format!(
+                        WriteOp::Sparql(format!(
                             "INSERT DATA {{ <http://ex/s{i}> <http://ex/p> <http://ex/o{i}> }}"
-                        ),
+                        )),
                         [PodId::new("http://ex/g")],
                     )
                     .expect("concurrent update commits")
@@ -13754,7 +13962,9 @@ mod change_stream_commit_hook_tests {
         );
         writer
             .submit(
-                "INSERT DATA { <http://ex/s1> <http://ex/p> <http://ex/o1> }".to_string(),
+                WriteOp::Sparql(
+                    "INSERT DATA { <http://ex/s1> <http://ex/p> <http://ex/o1> }".to_string(),
+                ),
                 [PodId::new("http://ex/g")],
             )
             .expect("first update commits");
@@ -13773,7 +13983,9 @@ mod change_stream_commit_hook_tests {
         );
         writer
             .submit(
-                "INSERT DATA { <http://ex/s2> <http://ex/p> <http://ex/o2> }".to_string(),
+                WriteOp::Sparql(
+                    "INSERT DATA { <http://ex/s2> <http://ex/p> <http://ex/o2> }".to_string(),
+                ),
                 [PodId::new("http://ex/g")],
             )
             .expect("the update itself commits; only the record is dropped");
@@ -13790,7 +14002,9 @@ mod change_stream_commit_hook_tests {
         // Recording resumes gapless from the restarted baseline — the recorder never stopped.
         writer
             .submit(
-                "INSERT DATA { <http://ex/s3> <http://ex/p> <http://ex/o3> }".to_string(),
+                WriteOp::Sparql(
+                    "INSERT DATA { <http://ex/s3> <http://ex/p> <http://ex/o3> }".to_string(),
+                ),
                 [PodId::new("http://ex/g")],
             )
             .expect("post-rebase update commits");
