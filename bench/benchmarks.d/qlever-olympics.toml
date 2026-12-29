@@ -1,0 +1,12 @@
+[[benchmark]]
+id          = "qlever-olympics"
+name        = "sparq vs QLever — Olympics (real skewed data)"
+category    = "query"
+measures    = "min-of-N COLD per-query time; endtoend (compute+SPARQL-JSON) and compute (count) passes; result-size/count correctness cross-check"
+invoke      = "../../.qlever-venv/bin/python compare.py 5 endtoend   # (run from bench/qlever-olympics; also: compare.py 5 compute). Setup: qlever setup-config olympics / get-data / index / start"
+source      = "bench/qlever-olympics/{compare.py,README.md,Qleverfile}, queries/, queries-count/"
+dataset     = "Olympics (DBpedia/Wallscope), ~1.78M triples (~323 MB); fetched via qlever get-data (gitignored)"
+quiet_box_sensitive = true
+pinning     = "QLever version + dataset version (note date/commit on re-measure); QLever cache cleared each cold run; PORT 7019"
+records_to  = "stdout; results in research/BENCHMARKS.md + bench/qlever-baselines.md"
+status      = "ok"

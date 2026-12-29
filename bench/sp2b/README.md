@@ -5,7 +5,7 @@ The most operator-focused, deterministic of the well-known SPARQL suites: a DBLP
 generator plus 17 canonical queries (Q1-Q12 with the Q3/Q5/Q12 a/b/c variants) that exercise
 long path joins, OPTIONAL-heavy left joins, UNION, FILTER, negation-by-`OPTIONAL`+`!bound`,
 DISTINCT, ORDER BY, LIMIT/OFFSET, and ASK. Registry entry: `sp2b` in
-[`bench/benchmarks.toml`](../benchmarks.toml).
+[`bench/benchmarks.d/sp2b.toml`](../benchmarks.d/sp2b.toml).
 
 > **Attribution.** Generator + queries are from the Freiburg University Database Group
 > (DBIS), Michael Schmidt et al., *"SP²Bench: A SPARQL Performance Benchmark"* (ICDE 2009,

@@ -1,0 +1,12 @@
+[[benchmark]]
+id          = "sparql-conformance"
+name        = "W3C SPARQL 1.0/1.1/1.2 + syntax conformance scoreboard"
+category    = "conformance"
+measures    = "per-suite pass/fail/skip pass-rate; --strict exits 1 on any FAIL (ratchet)"
+invoke      = "scripts/fetch-conformance.sh && cargo run -p sparq-conformance [-- --strict]"
+source      = "crates/sparq-conformance/src/main.rs; scripts/fetch-conformance.sh"
+dataset     = "w3c/rdf-tests SPARQL suites, fetched to tests/w3c/ (gitignored)"
+quiet_box_sensitive = false  # correctness, not timing
+pinning     = "w3c/rdf-tests PINNED commit f25dbc092c654d792974848e81bb519d7328f0e8 (pass-rates only comparable at a fixed suite rev)"
+records_to  = "stdout + conformance-report.md"
+status      = "ok"

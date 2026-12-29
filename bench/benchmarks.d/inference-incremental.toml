@@ -1,0 +1,15 @@
+[[benchmark]]
+id          = "inference-incremental"
+name        = "Incremental inference maintenance (insert/delete deltas)"
+category    = "inference"
+measures    = "per-delta insert/delete time (us/ms) vs full re-materialization, RDFS / OWL-RL CountingMono+Fixpoint / N3 WAC; full_rebuilds() == 0 invariant"
+invoke      = "cargo run -p sparq-reason --example incremental_olympics_bench --release [bench/qlever-olympics/olympics.nt]"
+source      = "crates/sparq-reason/examples/{incremental_olympics_bench.rs,incremental_bench.rs}; bench/inference/incremental-bench.md"
+dataset     = "bench/qlever-olympics/olympics.nt (1.78M triples, gitignored — fetch via qlever-olympics harness) + synthesized TBox + synthetic 1k-doc WAC pod"
+quiet_box_sensitive = true  # single-shot timings (not best-of-N); orders of magnitude are stable
+pinning     = "olympics dataset version; synthesized TBox defined in olympics_tbox"
+records_to  = "stdout; bench/inference/incremental-bench.md"
+# sq-5o5.2: trend-only incremental-maintenance coverage, not a head-to-head competitor
+# card — featured = false is a dashboard DISPOSITION (no perf claim). Promotion deferred to a maintainer.
+featured    = false
+status      = "ok"

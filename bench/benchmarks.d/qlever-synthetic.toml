@@ -1,0 +1,25 @@
+[[benchmark]]
+id          = "qlever-synthetic-10m"
+name        = "sparq vs QLever — 10M synthetic"
+category    = "query"
+measures    = "min-of-N cold compute (QLever query-time-ms vs sparq count us) on 10M synthetic; endtoend + compute passes"
+invoke      = "./target/release/sparq-bench dump 1250000 bench/qlever-synthetic/synthetic.nt   # 10M triples; then (from bench/qlever-synthetic) ../../.qlever-venv/bin/python compare.py 5 compute"
+source      = "bench/qlever-synthetic/{compare.py,Qleverfile,synthetic.settings.json}, queries/, queries-count/"
+dataset     = "sparq-bench synthetic dump, 1.25M entities x8 = 10M triples; QLever index built from synthetic.nt; PORT 7029"
+quiet_box_sensitive = true
+pinning     = "scale (1.25M entities), QLever version; stored QLever reference in bench/qlever-baselines.md (M1, QLever 0.5.47)"
+records_to  = "stdout; bench/qlever-baselines.md"
+status      = "ok"
+
+[[benchmark]]
+id          = "qlever-synthetic-100m"
+name        = "sparq vs QLever — 100M synthetic (in-mem + mmap)"
+category    = "query"
+measures    = "compute latency in-memory and via bench-mmap; external-build wall + peak RAM + on-disk index size; vs stored QLever baselines"
+invoke      = "./target/release/sparq-bench dump 12500000 bench/qlever-100m/synthetic100m.nt   # 100M triples; then sparq-cli bench (count) and/or save+bench-mmap; compare to bench/qlever-baselines.md"
+source      = "bench/qlever-100m/{compare.py,Qleverfile}, queries/, queries-count/; bench/qlever-baselines.md"
+dataset     = "sparq-bench synthetic dump, 12.5M entities x8 = 100M triples (~10.8GB in-mem store+dict; ~7.9GB on-disk uncompressed perms); PORT 7030"
+quiet_box_sensitive = true
+pinning     = "scale (12.5M entities); QLever 100M baselines recorded 2026-06-08/09 in bench/qlever-baselines.md"
+records_to  = "stdout; bench/qlever-baselines.md (incl. mmap-vs-QLever table)"
+status      = "ok"

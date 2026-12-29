@@ -156,7 +156,7 @@ on trend-improve-or-neutral + the cleanliness of unblocking item 8.
 **Measurement plan.** Canonical: EC2 run of the trend-only series
 `op_filter-string` / `op_filter-in` / `op_filter-exists` / `op_bind` (+ SP2B
 FILTER/OPTIONAL queries), min-of-iters us, before/after on the pinned corpus
-(`sparq-cli bench` per `benchmarks.toml`). Correctness: full W3C + differential suites
+(`sparq-cli bench` per `bench/benchmarks.d/`). Correctness: full W3C + differential suites
 unchanged.
 
 ### 5. Canonical loopback HTTP throughput harness (P2, http — prerequisite)

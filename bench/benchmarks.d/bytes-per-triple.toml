@@ -1,0 +1,16 @@
+# sq-7d3dj.32.2.2 — bytes-per-triple: deterministic B/triple footprint at scale
+# in BOTH in-RAM storage modes (raw six-permutation + block-compressed), plus on-disk indexes
+# and bounded-RAM external-build peak RSS. Canonical runs: dedicated quiet EC2 (sq-7d3dj.32.2.3).
+[[benchmark]]
+id          = "bytes-per-triple"
+name        = "Bytes-per-triple footprint (in-RAM raw vs compressed, on-disk, external-build)"
+category    = "compression"
+measures    = "heap B/triple (store / dict / caches / rss / hwm) for raw and SPARQ_STORE_PROFILE=compressed in-RAM modes; on-disk index file bytes per distinct triple raw + compressed (save); bounded-RAM external-build peak RSS B/triple; all at scale (1M/10M/50M triples via WatDiv SF)"
+invoke      = "scripts/bench/bytes-per-triple.sh [out.json]   # env: SCALES='1000000 10000000 50000000' SKIP_EXTERNAL=0"
+source      = "scripts/bench/bytes-per-triple.sh; scripts/lib/bench-resources.sh; crates/sparq-cli/src/main.rs (memstat, save, build); bench/watdiv/gen.sh"
+dataset     = "REAL WatDiv v0.6 generator at SF=SCALE/100000 (same sha256-pinned tarball as the watdiv suite); bench/watdiv/gen.sh deterministic seed-1; disk discipline: corpus cleaned per-scale unless KEEP_CORPUS=1"
+quiet_box_sensitive = false  # byte-counts (B/triple) are deterministic; timing arms (load_s) are not; the canonical series separates these axes
+pinning     = "watdiv tarball sha256 + seed-1 RNG PIN (same as watdiv suite); SCALES env pins the target triple counts"
+records_to  = "stdout (MEMBPT lines + MEMBPT_JSON single-line envelope); optional [out.json] arg; canonical EC2 numbers in sq-7d3dj.32.2.3 envelope"
+featured    = false  # internal footprint measurement for the compression programme; not a head-to-head competitor card
+status      = "ok"

@@ -13,7 +13,7 @@ in **beads** (see `bd list -l area:bench` / `-l area:test`).
 ## 1. Benchmark coverage
 
 ### 1.1 Package coverage — already strong
-Of 31 crates, ~20 have a perf bench (registered in `bench/benchmarks.toml` or an `examples/`
+Of 31 crates, ~20 have a perf bench (registered in `bench/benchmarks.d/` or an `examples/`
 harness). Genuine gaps / actions:
 
 - **sparq-vectors** — has `tests/throughput.rs` (HNSW build + exact-vs-HNSW query) but it is

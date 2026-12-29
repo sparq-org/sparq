@@ -1,0 +1,13 @@
+[[benchmark]]
+id          = "lws-core-readpath"
+name        = "lws-core read-response allocation-path harness"
+category    = "query"
+measures    = "deterministic before/after heap allocation-or-reallocation operation counts and saved/percent-fewer delta after byte-identical header-set assertion"
+invoke      = "bash bench/lws-core-readpath/run.sh --smoke   # --release for the optimized profile"
+source      = "bench/lws-core-readpath/{run.sh,emit_envelope.py,README.md}; crates/sparq-lws-core example read_response_alloc_microbench"
+dataset     = "fixed in-example read-response/header fixture; no external data"
+quiet_box_sensitive = false
+pinning     = "source revision, rustc version, and profile are recorded; envelope validation rejects missing or inconsistent deltas"
+records_to  = "git-ignored bench/lws-core-readpath/results/*.json envelope + stdout"
+status      = "ok"
+featured    = false  # internal allocation instrument, not a capability comparison card
