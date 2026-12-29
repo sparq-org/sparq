@@ -277,28 +277,49 @@ class TestReleaseWorkflowStructure(unittest.TestCase):
     def test_release_job_tags_the_workspace_version_commit(self) -> None:
         # The concurrency group can replace the version commit's run with a later push's,
         # so the job must move HEAD to the version commit before anything guards or tags.
+        #
+        # Two steps, not one: the target is WORKED OUT first, so that the green-main gate can
+        # be handed that commit while still running from this push's tree (the tag target's
+        # tree need not contain scripts/main_health.py at all), and the detach happens after
+        # the gate. Both halves are pinned here, and so is their order.
         def runs(step: dict) -> str:
             return str(step.get("run") or "")
 
-        matches = [
+        found = [
             i
             for i, step in enumerate(self.steps)
             if "-G'^version = \"' -- Cargo.toml" in runs(step)
-            and 'git checkout --detach "$target"' in runs(step)
+            and 'echo "sha=$target" >> "$GITHUB_OUTPUT"' in runs(step)
         ]
-        self.assertEqual(len(matches), 1, "no single tag-target checkout step in the release job")
-        step = self.steps[matches[0]]
+        self.assertEqual(len(found), 1, "no single tag-target step in the release job")
+        target = self.steps[found[0]]
+        self.assertEqual(target.get("id"), "target", "the tag target must be addressable")
+        self.assertNotIn("if", target, "working out the tag target must be unconditional")
+        self.assertNotIn("continue-on-error", target, "a failed tag-target step must fail the job")
+        self.assertIn("set -euo pipefail", runs(target))
+
+        detached = [
+            i
+            for i, step in enumerate(self.steps)
+            if 'git checkout --detach "${{ steps.target.outputs.sha }}"' in runs(step)
+        ]
+        self.assertEqual(len(detached), 1, "no single tag-target checkout step")
+        step = self.steps[detached[0]]
         self.assertNotIn("if", step, "the tag-target checkout must be unconditional")
         self.assertNotIn("continue-on-error", step, "a failed tag-target checkout must fail the job")
         self.assertIn("set -euo pipefail", runs(step))
-        self.assertLess(matches[0], _guard_step_index(self.steps))
-        self.assertLess(matches[0], _release_plz_step_index(self.steps))
+        self.assertLess(found[0], detached[0], "the target must be known before the detach")
+        self.assertLess(detached[0], _guard_step_index(self.steps))
+        self.assertLess(detached[0], _release_plz_step_index(self.steps))
+        # Nothing may re-derive the target from HEAD: that is the bug this shape prevents.
+        for step in self.steps:
+            self.assertNotIn("git checkout --detach \"$target\"", runs(step))
         checkout = [
             i
             for i, s in enumerate(self.steps)
             if str(s.get("uses") or "").startswith("actions/checkout@")
         ]
-        self.assertTrue(checkout and checkout[0] < matches[0], "tag-target step runs before checkout")
+        self.assertTrue(checkout and checkout[0] < found[0], "tag-target step runs before checkout")
         self.assertEqual(
             self.steps[checkout[0]]["with"]["fetch-depth"], 0,
             "the tag-target `git log` needs full history",

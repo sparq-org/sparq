@@ -92,3 +92,14 @@ test("withPrefixes prepends only the missing prefixes and is a no-op when none a
     out,
   );
 });
+
+test("reading prefixes takes linear time on long text", () => {
+  const names = "a.".repeat(100_000);
+  const declarations = " PREFIX a: <".repeat(20_000);
+  const start = performance.now();
+  assert.deepEqual([...usedPrefixes(`${names} foaf:name x.ex:y`)], ["foaf", "x.ex"]);
+  assert.equal(declaredPrefixes(`${declarations}http://e.org/>`).size, 1);
+  assert.equal(declaredPrefixBindings(`${declarations}http://e.org/>`).length, 1);
+  // Quadratic scanning takes many times longer than this on any machine.
+  assert.ok(performance.now() - start < 2000);
+});

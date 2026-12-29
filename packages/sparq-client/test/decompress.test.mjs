@@ -1,4 +1,4 @@
-// CI coverage (#3006): this suite runs in the GATING gui.yml `shared TS client typecheck`
+// CI coverage (#3006): this suite runs in the GATING gui.yml `gui-app`
 // job (`npm test` in packages/sparq-client), NOT in js.yml — js.yml runs the js/,
 // rdfjs-conformance, eyereasoner-compat and solid-server suites only, so its verdict says
 // nothing about the codec paths below. A green js.yml is not evidence that these pass.
@@ -364,4 +364,16 @@ test("zstd decodes concatenated frames and skips a leading skippable frame", asy
 test("corrupt zstd bytes reject instead of mis-decoding", async () => {
   const corrupt = new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0xff, 0xff, 0xff, 0xff]);
   await assert.rejects(decompressDatasetBytes(corrupt, "bad.nt.zst"));
+});
+
+test("onProgress counts the compressed bytes taken in, for the native codecs only", async () => {
+  const gzip = await compressNative(SAMPLE.repeat(1000), "gzip");
+  const reports = [];
+  const onProgress = (done, total) => reports.push([done, total]);
+  await decompressDatasetBytes(gzip, "sample.nt.gz", undefined, onProgress);
+  assert.deepEqual(reports.at(-1), [gzip.length, gzip.length]);
+
+  reports.length = 0;
+  await decompressDatasetBytes(ZSTD_SAMPLE, "sample.nt.zst", undefined, onProgress);
+  assert.deepEqual(reports, []);
 });

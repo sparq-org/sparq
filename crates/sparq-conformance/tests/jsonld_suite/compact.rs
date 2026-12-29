@@ -235,6 +235,7 @@ pub fn run_compact(root: &Path) -> CompactScores {
                 continue;
             }
         };
+        record_for_pyld("compact", e, &got, &opts, &loader);
         let expect_path = root.join(expect_rel);
         let exp_text = match std::fs::read_to_string(&expect_path) {
             Ok(t) => t,

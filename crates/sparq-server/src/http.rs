@@ -63,6 +63,7 @@ use crate::negotiate::{
     negotiate_graph, negotiate_graph_or_406, negotiate_or_406, Format, GraphFormat,
 };
 use crate::results;
+use crate::slow_query::{Held, Queued, SlowQueries, Timer};
 
 // ---------------------------------------------------------------------------
 // SPARQL extension functions (opt-in `geo` cargo feature)
@@ -2126,6 +2127,10 @@ struct ServerApplier {
     /// applier has no extra field and the write path is byte-identical to before.
     #[cfg(feature = "query-registry")]
     running_queries: Arc<QueryRegistry>,
+    /// The [`AppState`]'s slow-query log.
+    slow_queries: SlowQueries,
+    /// The slow updates of this batch, recorded when it is sealed: a replay repeats them.
+    slow_batch: Vec<Held>,
 }
 
 /// (sq-7cxr, gh-44) The writer-thread-owned durable store: the on-disk [`Graph`]
@@ -2224,6 +2229,8 @@ impl ServerApplier {
             durable: None,
             #[cfg(feature = "query-registry")]
             running_queries: Arc::new(QueryRegistry::default()),
+            slow_queries: SlowQueries::default(),
+            slow_batch: Vec::new(),
         }
     }
 
@@ -2237,6 +2244,11 @@ impl ServerApplier {
         self
     }
 
+    fn with_slow_queries(mut self, log: SlowQueries) -> Self {
+        self.slow_queries = log;
+        self
+    }
+
     /// (sq-7cxr, gh-44) An applier whose committed batches are also mirrored to
     /// `graph` — a directory-backed [`Graph`] opened/created at `--persist <DIR>`. Every
     /// committed batch is re-applied to it WAL-durably in [`seal`] before publish.
@@ -2247,6 +2259,8 @@ impl ServerApplier {
             durable: Some(DurableStore::new(graph)),
             #[cfg(feature = "query-registry")]
             running_queries: Arc::new(QueryRegistry::default()),
+            slow_queries: SlowQueries::default(),
+            slow_batch: Vec::new(),
         }
     }
 }
@@ -2263,6 +2277,7 @@ impl ApplyUpdates for ServerApplier {
         if let Some(d) = &mut self.durable {
             d.batch.clear();
         }
+        self.slow_batch.clear();
         with_engine_scope(&self.config, || self.inner.fork(base))
     }
 
@@ -2294,6 +2309,8 @@ impl ApplyUpdates for ServerApplier {
         };
         #[cfg(not(feature = "query-registry"))]
         let budget = update_budget(&self.config);
+        // Records on drop: a failed update is not replayed.
+        let slow = self.slow_queries.get().map(|log| log.time_update(update));
         // (Copilot PR#80) When mirroring durably, CAPTURE the resolved effect log of
         // the in-memory application so the durable graph can replay the EXACT committed delta —
         // never re-executing the (possibly non-deterministic / side-effecting) update text. With
@@ -2343,10 +2360,12 @@ impl ApplyUpdates for ServerApplier {
                 return Err(format!("{SHACL_GUARD_REJECTED_PREFIX}{}", shacl_report_to_json(&report)));
             }
         }
+        self.slow_batch.extend(slow.and_then(Timer::hold));
         Ok(())
     }
 
     fn seal(&mut self, working: Graph) -> Result<Graph, String> {
+        self.slow_batch.drain(..).for_each(Held::record);
         // (sq-7cxr, gh-44) Persist the committed batch to the durable graph BEFORE
         // returning — `seal` runs on the writer thread immediately before `publish`, so the
         // batch is WAL-durable (fsync'd by `Graph::apply_delta`) before the generation is
@@ -2651,12 +2670,14 @@ pub struct AppState {
     pub(crate) subs: Arc<crate::subscriptions::SubscriptionCounters>,
     /// Prometheus metrics (T22), exposed at `GET /metrics`.
     metrics: Arc<crate::metrics::Metrics>,
+    /// Set by `with_slow_query_log`.
+    slow_queries: SlowQueries,
     /// (sq-lsp7k.9.3) Lazily-built prefix-completion index, paired with the immutable
     /// graph generation it represents. A matching generation reuses the index; a newer pinned
     /// generation rebuilds it on the blocking pool before replacing this entry. The whole cache
     /// is feature-gated so the default AppState layout and request path remain unchanged.
     #[cfg(feature = "complete")]
-    completion_index: Arc<std::sync::RwLock<Option<(u64, sparq_text::CompletionIndex)>>>,
+    completion_index: Arc<CompletionCache>,
     /// (sq-gos8) The opt-in structured access-audit sink. `None` unless the operator
     /// configured one (`--access-audit` / `SPARQ_ACCESS_AUDIT`); shared across handlers.
     #[cfg(feature = "access-audit")]
@@ -3067,6 +3088,8 @@ impl AppState {
         // (sq-m9prn) Share the one registry with the writer thread.
         #[cfg(feature = "query-registry")]
         let applier = applier.with_registry(Arc::clone(&running_queries));
+        let slow_queries = SlowQueries::default();
+        let applier = applier.with_slow_queries(slow_queries.clone());
         // (sq-kqofk) Open the CDC state before spawning the writer so the append log can
         // be consumed into its commit hook. A corrupt log remains a clean startup failure.
         #[cfg(feature = "change-stream")]
@@ -3124,8 +3147,9 @@ impl AppState {
             commits: Arc::new(tokio::sync::watch::channel(0).0),
             subs: Arc::new(crate::subscriptions::SubscriptionCounters::default()),
             metrics: Arc::new(crate::metrics::Metrics::default()),
+            slow_queries,
             #[cfg(feature = "complete")]
-            completion_index: Arc::new(std::sync::RwLock::new(None)),
+            completion_index: Arc::default(),
             #[cfg(feature = "access-audit")]
             access_audit_sink,
             #[cfg(feature = "change-stream")]
@@ -3165,6 +3189,28 @@ impl AppState {
     /// The server's Prometheus metrics (T22).
     pub(crate) fn metrics(&self) -> &crate::metrics::Metrics {
         &self.metrics
+    }
+
+    #[cfg(feature = "explain-json")]
+    pub(crate) fn slow_queries(&self) -> Option<&Arc<crate::slow_query::SlowQueryLog>> {
+        self.slow_queries.get()
+    }
+
+    /// Turns on the slow-query log: every query and update that takes at least `threshold` is
+    /// counted in `sparq_slow_queries_total`, and the slowest `capacity` of them (clamped to
+    /// 1 ..= 1024) are listed at the write-gated `GET /admin/slow-queries`, which is a 404
+    /// without this. The time is evaluation and serialisation: it leaves out the wait for a
+    /// worker or for the write queue, and the time a streamed response waits for its client.
+    /// Applies to every clone of this state; a second call changes nothing.
+    ///
+    /// An entry holds the query text and full plan labels only with
+    /// [`ServerConfig::redact_logs`] off; otherwise a length and fingerprint, and operator names.
+    #[cfg(feature = "explain-json")]
+    pub fn with_slow_query_log(self, threshold: Duration, capacity: usize) -> Self {
+        self.slow_queries.get_or_init(|| {
+            crate::slow_query::SlowQueryLog::new(threshold, capacity, self.config.redact_logs)
+        });
+        self
     }
 
     /// (sq-t1isr) Test-only: returns the current count of registered queries.
@@ -3554,6 +3600,7 @@ impl AppState {
         // registry the HTTP handlers read, so an update on a restored core is still visible.
         #[cfg(feature = "query-registry")]
         let applier = applier.with_registry(Arc::clone(&self.running_queries));
+        let applier = applier.with_slow_queries(self.slow_queries.clone());
         // (sq-kqofk) A restored writer retains the same single CDC hook. The hook's
         // same-lineage guard reports the documented restore discontinuity instead of diffing it.
         let writer = spawn_server_writer(
@@ -3585,14 +3632,14 @@ impl AppState {
                 }
             }
         }
-        // sq-lsp7k.9.3: a restored ring restarts at generation zero. Clear a cached
-        // generation-zero index from the prior lineage so equality on the numeric generation
-        // cannot reuse completion data from the replaced graph.
+        // sq-lsp7k.9.3: free the completion index of the replaced graph now, not at the next
+        // request. It is matched by the store version it was built from, not by number, so
+        // this is not needed for correctness.
         #[cfg(feature = "complete")]
         {
             *self
                 .completion_index
-                .write()
+                .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         }
         // Advance the commit watch so active subscriptions re-evaluate against the restored store.
@@ -3754,6 +3801,12 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/compact", post(admin_compact))
         // Prometheus metrics (T22).
         .route("/metrics", get(metrics_endpoint));
+    // The slow-query log. 404 unless a threshold is configured.
+    #[cfg(feature = "explain-json")]
+    let routes = routes.route(
+        "/admin/slow-queries",
+        get(crate::slow_query::list).delete(crate::slow_query::clear),
+    );
     // sq-o5bi: OPT-IN online consistent-snapshot backup/restore admin routes.
     // Compiled only with the `backup` feature; both are POST-only + WRITE/admin-gated.
     // `/admin/backup` streams a self-describing artifact of the live store WITHOUT stopping
@@ -3922,7 +3975,10 @@ async fn metrics_endpoint(State(state): State<AppState>, headers: HeaderMap) -> 
     }
     let triples = state.current().snapshot().len();
     let subs = state.subs.active_count();
-    let body = state.metrics().render(subs, triples);
+    let mut body = state.metrics().render(subs, triples);
+    if let Some(log) = state.slow_queries.get() {
+        log.render_metrics(&mut body);
+    }
     text_response(
         StatusCode::OK,
         "text/plain; version=0.0.4; charset=utf-8",
@@ -4332,43 +4388,83 @@ const COMPLETION_DEFAULT_LIMIT: usize = 20;
 #[cfg(feature = "complete")]
 const COMPLETION_MAX_LIMIT: usize = 100;
 
-/// sq-lsp7k.9.3: stable wire names for `sparq_text::CandidateKind`.
+/// One generation's completion index and importance scores. Each is computed by the first request
+/// that needs it; requests that arrive meanwhile wait for that result.
 #[cfg(feature = "complete")]
-fn completion_kind_name(kind: sparq_text::CandidateKind) -> &'static str {
-    match kind {
-        sparq_text::CandidateKind::Iri => "iri",
-        sparq_text::CandidateKind::LocalName => "localName",
-        sparq_text::CandidateKind::Label(_) => "label",
+#[derive(Default)]
+struct CachedCompletion {
+    index: std::sync::OnceLock<sparq_text::CompletionIndex>,
+    #[cfg(feature = "complete-rank")]
+    importance: std::sync::OnceLock<sparq_text::Scores>,
+}
+
+#[cfg(feature = "complete")]
+impl CachedCompletion {
+    /// Every candidate, by importance when `ranked` (a request that `complete-rank` allows).
+    fn candidates(&self, graph: &Graph, prefix: &str, ranked: bool) -> Vec<sparq_text::Candidate> {
+        #[cfg(feature = "complete-rank")]
+        let scores = ranked.then(|| {
+            self.importance
+                .get_or_init(|| sparq_text::importance(graph))
+        });
+        #[cfg(not(feature = "complete-rank"))]
+        let (scores, _) = (None, ranked);
+        self.index
+            .get_or_init(|| sparq_text::CompletionIndex::build(graph))
+            .complete(prefix, usize::MAX, scores)
+    }
+}
+
+/// The latest generation asked for, and its entry. A `Weak` identifies the generation without
+/// keeping its graph alive: a number would not do, because a restore starts again at zero.
+#[cfg(feature = "complete")]
+type CompletionCache =
+    std::sync::Mutex<Option<(std::sync::Weak<Generation<Graph>>, Arc<CachedCompletion>)>>;
+
+/// The entry for `pin`, replacing one for another generation. The lock is not held while the
+/// caller computes, and each response reads its own pin, so a racing older request can cost an
+/// extra rebuild but never a wrong answer.
+#[cfg(feature = "complete")]
+fn cached_completion(cache: &CompletionCache, pin: &PinnedGen) -> Arc<CachedCompletion> {
+    let mut cached = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match &*cached {
+        Some((generation, entry)) if generation.as_ptr() == Arc::as_ptr(pin) => entry.clone(),
+        _ => {
+            let entry = Arc::<CachedCompletion>::default();
+            *cached = Some((Arc::downgrade(pin), entry.clone()));
+            entry
+        }
     }
 }
 
 /// sq-lsp7k.9.3: materialises completion candidates into the endpoint's compact JSON
 /// array. Entity ids are resolved through the same pinned snapshot dictionary that the index was
-/// built against; IRI terms use their raw IRI string, while the defensive non-IRI fallback uses
-/// the term's N-Triples display form.
+/// built against. A labelled blank node is left out: its label means nothing to the client.
 #[cfg(feature = "complete")]
 fn completion_json(
     graph: &Graph,
-    index: &sparq_text::CompletionIndex,
+    completion: &CachedCompletion,
     prefix: &str,
     limit: usize,
+    ranked: bool,
 ) -> String {
-    let candidates: Vec<serde_json::Value> = index
-        .complete(prefix, limit, None)
+    let candidates: Vec<serde_json::Value> = completion
+        .candidates(graph, prefix, ranked)
         .into_iter()
-        .map(|candidate| {
-            let term = graph.dict().term(candidate.id);
-            let iri = match &term {
-                oxrdf::Term::NamedNode(node) => node.as_str().to_string(),
-                _ => term.to_string(),
+        .filter_map(|candidate| {
+            let oxrdf::Term::NamedNode(iri) = graph.dict().term(candidate.id) else {
+                return None;
             };
-            serde_json::json!({
-                "iri": iri,
+            Some(serde_json::json!({
+                "iri": iri.as_str(),
                 "key": candidate.key,
-                "kind": completion_kind_name(candidate.kind),
+                "kind": candidate.kind.name(),
                 "score": candidate.score,
-            })
+            }))
         })
+        .take(limit)
         .collect();
     serde_json::to_string(&candidates).expect("completion candidates are JSON-serializable")
 }
@@ -4376,11 +4472,15 @@ fn completion_json(
 /// sq-lsp7k.9.3: `GET /complete?q=<prefix>&limit=<k>` — case-insensitive prefix
 /// completion over graph IRIs, local names, and `rdfs:label`/`skos:prefLabel` values.
 ///
-/// The handler pins one immutable graph generation. A generation-matched AppState cache answers
-/// directly; otherwise `CompletionIndex::build` runs on the blocking pool and the resulting
-/// `(generation, index)` replaces the stale entry. Scores are intentionally `None` in v1 (wire
-/// score `0.0`); rank injection and incremental reconciliation are follow-ups. `limit` defaults to
-/// 20 and is capped at 100. Missing `q` or a malformed `limit` is `400`.
+/// The handler pins one immutable graph generation. The AppState cache holds one generation's
+/// entry; a request for another generation replaces it. The index is built on the blocking pool,
+/// once per entry and without holding the cache lock; incremental reconciliation is a follow-up.
+/// The dictionary keeps deleted terms, so a candidate may no longer occur in any triple.
+/// `limit` defaults to 20 and is capped at 100. Missing `q` or a malformed `limit` is `400`.
+///
+/// `rank=importance` (feature `complete-rank`) orders candidates by PageRank, computed on the
+/// first such request of a generation. Otherwise every score is `0.0`. Any other `rank`, or
+/// this one without the feature, is `400`.
 ///
 /// Double opt-in: the route is compiled only with `complete` and returns `404` unless
 /// [`ServerConfig::complete`] is set (`--complete` / `SPARQ_COMPLETE=1`). It is a read surface,
@@ -4407,37 +4507,17 @@ async fn complete_endpoint(
         },
         None => COMPLETION_DEFAULT_LIMIT,
     };
+    let ranked = match params.get("rank").map(String::as_str) {
+        None => false,
+        Some("importance") if cfg!(feature = "complete-rank") => true,
+        Some(_) => return json_error(StatusCode::BAD_REQUEST, "unsupported completion rank"),
+    };
 
     let pin = state.current();
-    let generation = pin.number();
     let cache = state.completion_index.clone();
     let task = tokio::task::spawn_blocking(move || {
-        {
-            let cached = cache
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some((cached_generation, index)) = &*cached {
-                if *cached_generation == generation {
-                    return text_response(
-                        StatusCode::OK,
-                        "application/json; charset=utf-8",
-                        completion_json(pin.snapshot(), index, &prefix, limit),
-                        false,
-                    );
-                }
-            }
-        }
-
-        let rebuilt = sparq_text::CompletionIndex::build(pin.snapshot());
-        let body = completion_json(pin.snapshot(), &rebuilt, &prefix, limit);
-        let mut cached = cache
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Always replace a mismatched entry. Generations are monotonic within a ring, but an
-        // online restore starts a new lineage at zero; numeric ordering is therefore not a safe
-        // cross-lineage recency test. A racing older request can cause one extra rebuild, never a
-        // wrong response (each response uses its own pin).
-        *cached = Some((generation, rebuilt));
+        let completion = cached_completion(&cache, &pin);
+        let body = completion_json(pin.snapshot(), &completion, &prefix, limit, ranked);
         text_response(
             StatusCode::OK,
             "application/json; charset=utf-8",
@@ -4699,11 +4779,11 @@ fn parse_shapes_graph(body: &Bytes, content_type: &str, redact: bool) -> Result<
         Some(BodyFormat::Core(format)) => {
             let text = std::str::from_utf8(body)
                 .map_err(|_| bad_request("shapes body is not valid UTF-8"))?;
-            Graph::load_str(text, format).map_err(|e| {
+            load_untrusted(text, format).map_err(|e| {
                 content_error(
                     StatusCode::BAD_REQUEST,
                     "shacl-shapes-parse",
-                    "malformed RDF shapes body",
+                    rdf_error(&e, "malformed RDF shapes body"),
                     &e,
                     redact,
                 )
@@ -4714,7 +4794,7 @@ fn parse_shapes_graph(body: &Bytes, content_type: &str, redact: bool) -> Result<
                 content_error(
                     StatusCode::BAD_REQUEST,
                     "shacl-shapes-rdfxml-parse",
-                    "malformed RDF/XML shapes body",
+                    rdf_error(&e, "malformed RDF/XML shapes body"),
                     &e,
                     redact,
                 )
@@ -6729,7 +6809,7 @@ pub(crate) async fn run_update(state: &AppState, update: String) -> Response {
 /// `time-travel` feature.
 ///
 /// All engine calls use a cooperative [`QueryBudget`] (deadline + SELECT row cap).
-/// Only bounded point lookups and empty-star checks run on the request thread.
+/// Only point lookups and joins with a hard cost cap run on the request thread.
 /// The wait for a worker is hard-capped at `timeout + TIMEOUT_GRACE` so even an
 /// uninstrumented stretch gets a 503 on time.
 async fn run_query(
@@ -6777,118 +6857,8 @@ fn can_inline_ask(graph: &Graph, query: &sparq_engine::PreparedQuery) -> bool {
     else {
         return false;
     };
-    [s, p, o].iter().all(|iri| iri.as_str().len() <= 1024) && can_probe_inline(graph, query)
-}
-
-fn can_probe_inline(graph: &Graph, query: &sparq_engine::PreparedQuery) -> bool {
-    query.versions().is_empty()
-        // The worker would not inherit a caller's thread-local empty default.
-        && !sparq_engine::view_empties_default_graph()
-        && !graph.store().has_overlay()
-        && graph.has_raw_memory_indexes()
-}
-
-/// A constant subject and predicate can fix the centre of a required
-/// star. Only prove misses here. Never expand a posting or run a join
-/// on the request thread, even when a predicate has many matches.
-#[inline(never)]
-fn empty_star_json(
-    graph: &Graph,
-    query: &sparq_engine::PreparedQuery,
-    budget: &QueryBudget,
-) -> Option<String> {
-    use spargebra::algebra::GraphPattern;
-    use spargebra::term::{NamedNodePattern, TermPattern};
-
-    let spargebra::Query::Select {
-        dataset: None,
-        pattern: GraphPattern::Project { inner, variables },
-        base_iri: None,
-    } = query.query()
-    else {
-        return None;
-    };
-    let GraphPattern::Bgp { patterns } = inner.as_ref() else {
-        return None;
-    };
-    // Working-set limits can refuse intermediate results even when
-    // nothing survives the join. Leave cancellation to the worker too.
-    if !(2..=8).contains(&patterns.len())
-        || variables.len() > 8
-        || budget.max_rows.is_some()
-        || budget.max_bytes.is_some()
-        || budget.cancel.is_some()
-    {
-        return None;
-    }
-    let mut seed = None;
-    let mut key = None;
-    for triple in patterns {
-        let (NamedNodePattern::NamedNode(p), TermPattern::Variable(o)) =
-            (&triple.predicate, &triple.object)
-        else {
-            return None;
-        };
-        if p.as_str().len() > 1024 || o.as_str().len() > 256 {
-            return None;
-        }
-        // The anchor's object must be the subject of every other triple.
-        let centre = match &triple.subject {
-            TermPattern::NamedNode(s) if seed.is_none() && s.as_str().len() <= 1024 => {
-                seed = Some((s, p));
-                o
-            }
-            TermPattern::Variable(v) if v.as_str().len() <= 256 => v,
-            _ => return None,
-        };
-        if key
-            .replace(centre)
-            .is_some_and(|previous| previous != centre)
-        {
-            return None;
-        }
-    }
-    let (s, p) = seed?;
-    if !can_probe_inline(graph, query) || variables.iter().any(|v| v.as_str().len() > 256) {
-        return None;
-    }
-    let id = |iri: &oxrdf::NamedNode| graph.id_of(&oxrdf::Term::NamedNode(iri.clone()));
-    // With raw indexes and no overlay these are exact borrowed SPO slices.
-    let scan = |subject, predicate: &oxrdf::NamedNode| {
-        graph.store().scan_perm(
-            &[Some(subject), Some(id(predicate)?), None],
-            sparq_core::store::Perm::Spo,
-        )
-    };
-    match scan(id(s)?, p)?.rows.as_ref() {
-        [] => {}
-        [[_, _, k]] if *k != sparq_core::dict::NO_ID => {
-            let mut miss = false;
-            for triple in patterns {
-                if let (TermPattern::Variable(_), NamedNodePattern::NamedNode(p)) =
-                    (&triple.subject, &triple.predicate)
-                {
-                    if scan(*k, p)?.rows.is_empty() {
-                        miss = true;
-                        break;
-                    }
-                }
-            }
-            if !miss {
-                return None;
-            }
-        }
-        _ => return None,
-    }
-    let body = sparq_engine::json::to_sparql_json_rows(variables, &[]);
-    // A late result must go through the normal budget error mapping.
-    if budget
-        .deadline
-        .is_some_and(|end| std::time::Instant::now() >= end)
-    {
-        return None;
-    }
-    Some(body)
+    [s, p, o].iter().all(|iri| iri.as_str().len() <= 1024)
+        && crate::small_query::can_probe_inline(graph, query)
 }
 
 // Keep the synchronous engine call out of the shared request future.
@@ -7040,6 +7010,11 @@ async fn run_query_pinned(
     // `service_allow` unless a per-request override hook is installed). Resolved here while the
     // request headers are still in scope, then moved into the per-form worker closure.
     let allow = config.resolve_service_allow(headers);
+    // Records on drop, so it also covers an answer returned below without a worker.
+    let mut slow = state
+        .slow_queries
+        .get()
+        .map(|log| log.time_query(sparql, prepared.query.query().dataset().is_some(), &gen));
 
     match prepared.form {
         QueryForm::Select | QueryForm::Ask => {
@@ -7074,12 +7049,15 @@ async fn run_query_pinned(
                 let Some(slot) = state.try_stream_worker() else {
                     return stream_workers_exhausted();
                 };
-                let held = StreamHeld { qr_guard, slot };
+                let mut held = StreamHeld { qr_guard, slot, slow: None };
                 if let Some(select) = select {
+                    held.slow = slow.map(Timer::hand_off);
                     return stream_select_rendered(gen, select, fmt, budget, allow, held, &config)
                         .await;
                 }
-                if let Some(body) = empty_star_json(gen.snapshot(), &prepared.query, &budget) {
+                if let Some(body) =
+                    crate::small_query::select_json(gen.snapshot(), &prepared.query, &budget)
+                {
                     return text_response(StatusCode::OK, fmt.select_content_type(), body, head_only);
                 }
                 let shape = StreamShape {
@@ -7087,23 +7065,36 @@ async fn run_query_pinned(
                     trailers_ok: client_accepts_trailers(headers),
                 };
                 let query = prepared.query;
+                held.slow = slow.map(Timer::hand_off);
                 return stream_select_json(gen, query, budget, shape, allow, held, &config).await;
             }
             let cfg = config.clone();
             let pquery = prepared.query;
-            let inline = is_ask && can_inline_ask(gen.snapshot(), &pquery);
+            let small = if is_ask {
+                crate::small_query::ask(gen.snapshot(), &pquery, &budget)
+            } else {
+                None
+            };
+            let inline = small.is_some() || (is_ask && can_inline_ask(gen.snapshot(), &pquery));
+            // The inline case stays on the request's own timer.
+            let queued = if inline { None } else { slow.take().map(Timer::hand_off) };
             let execute = move || {
                 // Hold qr_guard alive for the duration of the engine call.
                 let _guard = qr_guard;
+                let _slow = queued.map(Queued::start);
                 with_engine_scope_allow(&allow, || {
                     if let Some(select) = select {
                         render_select(&gen, &select, fmt, head_only, &budget, &cfg)
                     } else {
-                        match sparq_engine::ask_prepared_with_budget(
-                            gen.snapshot(),
-                            &pquery,
-                            &budget,
-                        ) {
+                        let answer = match small {
+                            Some(value) => Ok(value),
+                            None => sparq_engine::ask_prepared_with_budget(
+                                gen.snapshot(),
+                                &pquery,
+                                &budget,
+                            ),
+                        };
+                        match answer {
                             Ok(value) => {
                                 let (body, ct) = match fmt {
                                     Format::Xml => {
@@ -7161,13 +7152,15 @@ async fn run_query_pinned(
                 let Some(slot) = state.try_stream_worker() else {
                     return stream_workers_exhausted();
                 };
-                let held = StreamHeld { qr_guard, slot };
+                let held = StreamHeld { qr_guard, slot, slow: slow.map(Timer::hand_off) };
                 return stream_graph_result(gen, query, gfmt, budget, allow, held, &config)
                     .await;
             }
             let cfg = config.clone();
+            let queued = slow.map(Timer::hand_off);
             let task = tokio::task::spawn_blocking(move || {
                 let _guard = qr_guard;
+                let _slow = queued.map(Queued::start);
                 // sq-rt6v: produce the triple list once, then serialise it in the
                 // negotiated graph syntax — N-Triples (default), prefix-compacting Turtle, or
                 // RDF/XML — rather than always emitting N-Triples.
@@ -7508,11 +7501,18 @@ impl StreamOutcome {
 struct SendLimits {
     deadline: Option<std::time::Instant>,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// With the slow-query log on: the nanoseconds spent in [`SendLimits::send`], which is
+    /// time the client took, not the query.
+    stalled: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl SendLimits {
     fn for_budget(budget: &QueryBudget) -> Self {
-        Self { deadline: budget.deadline.map(|d| d + TIMEOUT_GRACE), cancel: budget.cancel.clone() }
+        Self {
+            deadline: budget.deadline.map(|d| d + TIMEOUT_GRACE),
+            cancel: budget.cancel.clone(),
+            stalled: None,
+        }
     }
 
     /// The stop that applies right now, if any: the query was cancelled, or the deadline has
@@ -7544,6 +7544,16 @@ impl SendLimits {
     /// works: with no cancel flag either it is a plain `blocking_send`; with a cancel flag it
     /// polls `try_reserve` with a short `std::thread::sleep` backoff.
     fn send<T>(&self, tx: &tokio::sync::mpsc::Sender<T>, item: T) -> Result<(), SendStop> {
+        let Some(stalled) = &self.stalled else {
+            return self.send_untimed(tx, item);
+        };
+        let start = std::time::Instant::now();
+        let sent = self.send_untimed(tx, item);
+        stalled.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        sent
+    }
+
+    fn send_untimed<T>(&self, tx: &tokio::sync::mpsc::Sender<T>, item: T) -> Result<(), SendStop> {
         use tokio::sync::mpsc::error::TrySendError;
         if self.deadline.is_none() && self.cancel.is_none() {
             return tx.blocking_send(item).map_err(|_| SendStop::Closed);
@@ -7892,6 +7902,8 @@ struct StreamHeld {
     qr_guard: Option<Box<dyn std::any::Any + Send>>,
     #[allow(dead_code)] // held for its Drop only
     slot: tokio::sync::OwnedSemaphorePermit,
+    /// The slow-query timer, started when the worker runs.
+    slow: Option<Queued>,
 }
 
 /// Every query-worker slot is still held: shed the request exactly as the
@@ -7940,7 +7952,7 @@ async fn stream_select_json(
     config: &ServerConfig,
 ) -> Response {
     let StreamShape { head_only, trailers_ok } = shape;
-    let limits = SendLimits::for_budget(&budget);
+    let mut limits = SendLimits::for_budget(&budget);
     let read_deadline = limits.deadline;
     let outcome = Arc::new(StreamOutcome::default());
     let worker_outcome = Arc::clone(&outcome);
@@ -7948,7 +7960,9 @@ async fn stream_select_json(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<StreamItem>(STREAM_CHANNEL_CAP);
     tokio::task::spawn_blocking(move || {
         // Hold the registry guard and the worker slot for the entire streaming evaluation.
-        let _held = held;
+        let mut held = held;
+        let mut slow = held.slow.take().map(Queued::start);
+        limits.stalled = slow.as_mut().map(Timer::stall_counter);
         with_engine_scope_allow(&allow, || {
             let graph = gen.snapshot();
             let mut stopped = false;
@@ -8307,7 +8321,7 @@ where
     W: FnOnce(&R, &mut ChunkSink) -> std::io::Result<()> + Send + 'static,
 {
     let MaterialisedStream { ct, eval, render } = job;
-    let limits = SendLimits::for_budget(&budget);
+    let mut limits = SendLimits::for_budget(&budget);
     let read_deadline = limits.deadline;
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, String>>(STREAM_CHANNEL_CAP);
     // Set by the worker only once the whole document has been handed over. The channel closes
@@ -8316,7 +8330,9 @@ where
     let outcome = Arc::new(StreamOutcome::default());
     let worker_outcome = Arc::clone(&outcome);
     tokio::task::spawn_blocking(move || {
-        let _held = held;
+        let mut held = held;
+        let mut slow = held.slow.take().map(Queued::start);
+        limits.stalled = slow.as_mut().map(Timer::stall_counter);
         with_engine_scope_allow(&allow, || {
             match eval(gen.snapshot(), &budget) {
                 // Nothing has been rendered yet, so this still maps to the right status.
@@ -8537,6 +8553,7 @@ mod chunk_sink_tests {
         let limits = SendLimits {
             deadline: Some(std::time::Instant::now() + Duration::from_millis(30)),
             cancel: None,
+            ..SendLimits::default()
         };
         let started = std::time::Instant::now();
         assert_eq!(limits.send(&tx, 1), Err(SendStop::Deadline));
@@ -8549,7 +8566,7 @@ mod chunk_sink_tests {
         let (tx, _rx) = tokio::sync::mpsc::channel::<u8>(1);
         tx.try_send(0).unwrap();
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let limits = SendLimits { deadline: None, cancel: Some(cancel) };
+        let limits = SendLimits { cancel: Some(cancel), ..SendLimits::default() };
         assert_eq!(limits.send(&tx, 1), Err(SendStop::Cancelled));
     }
 
@@ -8559,7 +8576,7 @@ mod chunk_sink_tests {
     fn a_cancelled_query_stops_a_send_even_with_room() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<u8>(4);
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let limits = SendLimits { deadline: None, cancel: Some(cancel) };
+        let limits = SendLimits { cancel: Some(cancel), ..SendLimits::default() };
         assert_eq!(limits.send(&tx, 1), Err(SendStop::Cancelled));
         assert!(rx.try_recv().is_err(), "nothing may be handed over after the cancel");
     }
@@ -8568,7 +8585,7 @@ mod chunk_sink_tests {
     #[test]
     fn a_send_past_the_deadline_fails_even_with_room() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<u8>(4);
-        let limits = SendLimits { deadline: Some(std::time::Instant::now()), cancel: None };
+        let limits = SendLimits { deadline: Some(std::time::Instant::now()), ..SendLimits::default() };
         assert_eq!(limits.send(&tx, 1), Err(SendStop::Deadline));
         assert!(rx.try_recv().is_err(), "nothing may be handed over past the deadline");
     }
@@ -9350,11 +9367,11 @@ fn body_to_ntriples(
             // (sq-cz89/sq-j9zs) `oxttl` echoes the offending body token verbatim
             // (e.g. an invalid subject quotes the loaded term) — withhold it; the operator
             // gets the full parse error in the server log.
-            let graph = Graph::load_str(text, format).map_err(|e| {
+            let graph = load_untrusted(text, format).map_err(|e| {
                 content_error(
                     StatusCode::BAD_REQUEST,
                     "rdf-body-parse",
-                    "malformed RDF body",
+                    rdf_error(&e, "malformed RDF body"),
                     &e,
                     redact,
                 )
@@ -9372,7 +9389,7 @@ fn body_to_ntriples(
                 content_error(
                     StatusCode::BAD_REQUEST,
                     "rdfxml-body-parse",
-                    "malformed RDF/XML body",
+                    rdf_error(&e, "malformed RDF/XML body"),
                     &e,
                     redact,
                 )
@@ -10534,6 +10551,19 @@ fn sanitized_error(status: StatusCode, class: &str, safe_msg: &str, detail: &str
     // operator's opt-in subscriber — never into the response body.
     tracing::warn!(target: "sparq_server", class = class, detail = %detail, "request error (detail withheld from client)");
     json_error(status, safe_msg)
+}
+
+/// Parses an RDF body in a `sparq-core` format, refusing one that would take memory out of proportion
+/// to its size, or overflow the stack, before it is parsed.
+fn load_untrusted(text: &str, format: &str) -> Result<Graph, String> {
+    sparq_core::untrusted::check_untrusted(text.as_bytes(), format, None)?;
+    Graph::load_str(text, format)
+}
+
+/// What a client is told about a refused RDF body. A limit is named, since the document may be well
+/// formed. Any other parser message can quote the body, so `malformed` replaces it.
+fn rdf_error<'a>(detail: &'a str, malformed: &'a str) -> &'a str {
+    if sparq_core::untrusted::is_limit(detail) { detail } else { malformed }
 }
 
 /// [`sanitized_error`] for a detail drawn from the request or the data (a query, a term, a body,
@@ -12292,19 +12322,30 @@ mod inline_probe_tests {
     const HIT: &str = "PREFIX ex: <urn:> ASK { ex:s ex:p ex:o }";
 
     // The query registry installs a cancellation token, forcing the worker.
-    async fn check_star_dispatch(
-        request: impl std::future::Future<Output = Response>,
-        proven_empty: bool,
-    ) -> Response {
-        if proven_empty && !cfg!(feature = "query-registry") {
-            request.now_or_never().expect("admitted empty star yielded")
-        } else {
+    async fn check_inline(request: impl std::future::Future<Output = Response>) -> Response {
+        if cfg!(feature = "query-registry") {
             request.await
+        } else {
+            request.now_or_never().expect("admitted small join yielded")
         }
     }
 
+    /// The document with its rows sorted. A join without ORDER BY may return
+    /// them in any order.
+    async fn rows_sorted(response: Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        if bytes.is_empty() {
+            return String::new();
+        }
+        let mut document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        if let Some(rows) = document["results"]["bindings"].as_array_mut() {
+            rows.sort_by_key(|row| row.to_string());
+        }
+        document.to_string()
+    }
+
     #[tokio::test]
-    async fn empty_star_matches_worker_for_misses_and_declines_live_joins() {
+    async fn small_joins_answer_on_first_poll_and_match_the_worker() {
         let mut ttl = String::from("@prefix : <urn:> . :other :p :x ; :q :y ; :r :z .");
         // Exercise every combination of empty, singleton and larger ranges.
         for n in 0..27 {
@@ -12340,20 +12381,12 @@ mod inline_probe_tests {
         for n in 0..27 {
             let seed = format!(":s{n} :p ?c .");
             let edges = "?c :q ?a . ?c :r ?b .";
-            let empty = n % 3 == 0 || (n % 3 == 1 && (n / 3 % 3 == 0 || n / 9 == 0));
             for body in [
                 format!("{seed} {edges}"),
                 format!("{edges} {seed}"),
                 format!("?c :q {} . {seed} ?c :r {} .", variable(), variable()),
             ] {
                 let text = format!("PREFIX : <urn:> SELECT ?b ?missing ?c ?a WHERE {{ {body} }}");
-                let query = crate::exec::prepare(&text).unwrap().query;
-                let budget = make_budget(&raw.config, true);
-                assert_eq!(
-                    empty_star_json(raw.current().snapshot(), &query, &budget).is_some(),
-                    empty,
-                    "{text}"
-                );
                 for head_only in [false, true] {
                     let run = run_query_pinned(
                         &raw,
@@ -12364,7 +12397,7 @@ mod inline_probe_tests {
                         raw.current(),
                         &dataset,
                     );
-                    let got = check_star_dispatch(run, empty).await;
+                    let got = check_inline(run).await;
                     // Invoke the regular worker directly on the same snapshot and budget.
                     let expected = stream_select_json(
                         raw.current(),
@@ -12378,6 +12411,7 @@ mod inline_probe_tests {
                         StreamHeld {
                             qr_guard: None,
                             slot: raw.try_stream_worker().unwrap(),
+                            slow: None,
                         },
                         &raw.config,
                     )
@@ -12385,19 +12419,16 @@ mod inline_probe_tests {
                     assert_eq!(expected.status(), StatusCode::OK);
                     assert_eq!(got.status(), expected.status());
                     assert_eq!(got.headers(), expected.headers());
-                    let bytes = |r: Response| axum::body::to_bytes(r.into_body(), 4096);
-                    assert_eq!(
-                        bytes(got).await.unwrap(),
-                        bytes(expected).await.unwrap(),
-                        "{text}"
-                    );
+                    let got = rows_sorted(got).await;
+                    assert_eq!(got.is_empty(), head_only);
+                    assert_eq!(got, rows_sorted(expected).await, "{text}");
                 }
             }
         }
     }
 
     #[tokio::test]
-    async fn empty_star_still_requires_admission_and_a_live_budget() {
+    async fn small_joins_still_require_admission_and_a_live_budget() {
         let graph = Graph::load_str(DATA, "nt").unwrap();
         let config = ServerConfig {
             max_concurrent: 1,
@@ -12429,74 +12460,58 @@ mod inline_probe_tests {
         let slot = state.try_stream_worker().unwrap();
         assert_eq!(run(&state).await.status(), StatusCode::TOO_MANY_REQUESTS);
         drop(slot);
-        let response = check_star_dispatch(run(&state), true).await;
+        let response = check_inline(run(&state)).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(run(&expired).await.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
-    #[test]
-    fn empty_star_respects_limits_and_dataset_scope() {
-        let mut graph = Graph::load_str(DATA, "nt").unwrap();
-        let star = "<urn:o> <urn:p> ?k . ?k <urn:p> ?v";
-        let prepare = |text: &str| crate::exec::prepare(text).unwrap().query;
-        let query = prepare(&format!("SELECT * WHERE {{ {star} }}"));
-        let unlimited = QueryBudget::default();
-        assert!(empty_star_json(&graph, &query, &unlimited).is_some());
-        let compressed = graph.fork().into_compressed();
-        assert!(empty_star_json(&compressed, &query, &unlimited).is_none());
-        for budget in [
-            QueryBudget {
-                max_rows: Some(1),
-                ..Default::default()
-            },
-            QueryBudget {
-                max_bytes: Some(1),
-                ..Default::default()
-            },
-            QueryBudget {
-                deadline: Some(std::time::Instant::now()),
-                ..Default::default()
-            },
-            QueryBudget::cancelled_by(Default::default()),
+    #[tokio::test]
+    async fn small_join_asks_match_worker_responses() {
+        let ttl = "@prefix : <urn:> . :s :p :o, :q ; :r 1 . :o :p :s . :q :r 2 .";
+        let graph = Graph::load_str(ttl, "turtle").unwrap();
+        let worker = AppState::new(graph.fork().into_compressed());
+        let raw = AppState::new(graph);
+        let dataset = DatasetOverride::default();
+        for (body, value) in [
+            ("?s :p :o", true),
+            ("?s :p ?o . ?o :p ?s", true),
+            (":s :p ?o . ?o :r 2", true),
+            (":s :p ?o . ?o :r 1", false),
+            (":s :absent ?o", false),
         ] {
-            assert!(empty_star_json(&graph, &query, &budget).is_none());
+            let text = format!("PREFIX : <urn:> ASK {{ {body} }}");
+            for (accept, head) in [
+                ("application/sparql-results+json", false),
+                ("application/sparql-results+xml", false),
+                ("application/sparql-results+json", true),
+            ] {
+                let mut headers = HeaderMap::new();
+                headers.insert(header::ACCEPT, accept.parse().unwrap());
+                let run = |state| {
+                    run_query(
+                        state,
+                        ParsedQuery::parse(&text),
+                        &headers,
+                        head,
+                        ExplainMode::Off,
+                        state.current(),
+                        &dataset,
+                    )
+                };
+                let got = check_inline(run(&raw)).await;
+                let expected = run(&worker).await;
+                assert_eq!(got.status(), StatusCode::OK);
+                assert_eq!(got.headers(), expected.headers());
+                let bytes = |r: Response| axum::body::to_bytes(r.into_body(), 4096);
+                let got = bytes(got).await.unwrap();
+                assert_eq!(got, bytes(expected).await.unwrap(), "{text}");
+                assert_eq!(got.is_empty(), head);
+                if !head {
+                    let text = std::str::from_utf8(&got).unwrap();
+                    assert!(text.contains(&value.to_string()));
+                }
+            }
         }
-        for text in [
-            format!("SELECT * FROM <urn:g> WHERE {{ {star} }}"),
-            format!("SELECT * WHERE {{ {star} }} LIMIT 1"),
-            format!("SELECT * WHERE {{ {{ {star} }} UNION {{ ?s ?p ?o }} }}"),
-            "SELECT * WHERE { <urn:o> <urn:p> ?k . ?other <urn:p> ?v }".into(),
-            "SELECT * WHERE { <urn:o> <urn:p> ?k . ?k ?p ?v }".into(),
-            "SELECT * WHERE { <urn:o> <urn:p> ?k OPTIONAL { ?k <urn:p> ?v } }".into(),
-            format!("SELECT ?{} WHERE {{ {star} }}", "x".repeat(257)),
-            format!(
-                "SELECT * WHERE {{ {star} . {} }}",
-                "?k <urn:p> ?v . ".repeat(7)
-            ),
-            "SELECT * WHERE { <urn:o> <urn:p> ?k . <urn:s> <urn:p> ?k }".into(),
-            "SELECT * WHERE { <urn:s> <urn:p> ?k . ?x <urn:p> ?v }".into(),
-        ] {
-            assert!(
-                empty_star_json(&graph, &prepare(&text), &unlimited).is_none(),
-                "{text}"
-            );
-        }
-        let view = sparq_engine::DatasetView {
-            base: &graph,
-            named: Default::default(),
-            default: sparq_engine::DefaultGraphMode::Empty,
-        };
-        assert!(
-            sparq_engine::with_view(&view, || empty_star_json(&graph, &query, &unlimited))
-                .is_none()
-        );
-        let [s, p, o] = graph
-            .iter_ids()
-            .next()
-            .unwrap()
-            .map(|id| graph.dict().term(id));
-        graph.remove_triple(s, p, o).unwrap();
-        assert!(empty_star_json(&graph, &query, &unlimited).is_none());
     }
 
     #[tokio::test]
@@ -13421,6 +13436,37 @@ mod apply_update_mvcc_tests {
     }
 }
 
+#[cfg(all(test, feature = "explain-json"))]
+mod slow_update_tests {
+    use super::*;
+
+    /// The writer's calls for a batch whose second update fails: fork, apply, apply, then fork
+    /// again, replay the first, apply the third and seal.
+    #[test]
+    fn a_replayed_update_is_recorded_once() {
+        let state = AppState::new(Graph::default()).with_slow_query_log(Duration::from_nanos(1), 8);
+        let mut applier = ServerApplier::new(Arc::new(ServerConfig::default()))
+            .with_slow_queries(state.slow_queries.clone());
+        let base = Graph::default();
+        let insert = |i: u8| format!("INSERT DATA {{ <http://ex/{i}> <http://ex/p> 1 }}");
+        let recorded = || {
+            let mut out = String::new();
+            state.slow_queries().unwrap().render_metrics(&mut out);
+            out.lines().last().unwrap().to_owned()
+        };
+
+        let mut working = applier.fork(&base).unwrap();
+        applier.apply(&mut working, &insert(1)).unwrap();
+        applier.apply(&mut working, &"nonsense".to_owned()).unwrap_err();
+        assert_eq!(recorded(), "sparq_slow_queries_total 1", "the failed one");
+        let mut working = applier.fork(&base).unwrap();
+        applier.apply(&mut working, &insert(1)).unwrap();
+        applier.apply(&mut working, &insert(3)).unwrap();
+        applier.seal(working).unwrap();
+        assert_eq!(recorded(), "sparq_slow_queries_total 3");
+    }
+}
+
 /// (sq-kqofk) Server-adapter coverage for writer-thread CDC recording. This uses a
 /// deliberately wide group-commit window so concurrent submitters deterministically share one
 /// published generation. Mutation witness: replacing `spawn_with_commit_hook` with `spawn` makes
@@ -14206,18 +14252,23 @@ mod from_env_tests {
 
     #[cfg(feature = "complete")]
     #[test]
-    fn completion_candidate_kinds_have_stable_wire_names() {
-        assert_eq!(
-            super::completion_kind_name(sparq_text::CandidateKind::Iri),
-            "iri"
-        );
-        assert_eq!(
-            super::completion_kind_name(sparq_text::CandidateKind::LocalName),
-            "localName"
-        );
-        assert_eq!(
-            super::completion_kind_name(sparq_text::CandidateKind::Label(1_u32)),
-            "label"
-        );
+    fn requests_for_one_generation_share_a_completion_entry() {
+        use super::*;
+        let ring = || sparq_serve::GenerationRing::new(Graph::load_str("", "turtle").unwrap());
+        let (before, restored) = (ring(), ring());
+        let cache = CompletionCache::default();
+        // The entry is shared before anything is computed, so concurrent requests compute once.
+        let first = cached_completion(&cache, &before.current());
+        assert!(first.index.get().is_none());
+        assert!(Arc::ptr_eq(
+            &first,
+            &cached_completion(&cache, &before.current())
+        ));
+        // A restored store has the same generation number but not the same data.
+        assert_eq!(before.current().number(), restored.current().number());
+        assert!(!Arc::ptr_eq(
+            &first,
+            &cached_completion(&cache, &restored.current())
+        ));
     }
 }

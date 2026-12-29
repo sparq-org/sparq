@@ -51,6 +51,9 @@ let src = SourceDescriptor::builder(SourceId::new("https://a.example/sparql"))
 let parsed = SourceDescriptor::from_void_nt(SourceId::new("https://b.example/sparql"), nt)?;
 ```
 
+Read the partitions back with `predicate(iri)` / `class(iri)`, or all of them with `predicates()` /
+`classes()`, which iterate in no particular order.
+
 A descriptor **parsed from VoID partitions is authority-incomplete** (it sees only
 predicate/class authorities, never subject/object instance authorities), so
 subject/object authority-pruning is disabled for it — recall-safe by construction. To

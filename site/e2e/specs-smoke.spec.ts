@@ -5,13 +5,14 @@
 //
 // NO WASM NEEDED. The /specs index and each per-spec page are fully server-rendered static
 // content (the ReSpec HTML fragment is injected at build time — no engine, no client JS), so
-// this spec runs on EVERY lane, including the light site-e2e CI lane that builds no wasm
+// this spec runs on EVERY lane, and locally without a wasm
 // bundle. It is a CORRECTNESS smoke test (DOM + console), never a wall-clock threshold.
 //
 // EMPIRICAL HONESTY. The load-bearing assertion is that the per-spec page states plainly it is
 // an Unofficial Proposal Draft with NO W3C standing — the honesty invariant this section MUST
 // preserve.
 import { test, expect, type Page, type ConsoleMessage } from "@playwright/test";
+import { waitForCoiReload } from "./support";
 
 const BENIGN_RESOURCE_404 = /Failed to load resource:.*\b404\b/i;
 
@@ -20,23 +21,19 @@ function trackConsoleErrors(page: Page): string[] {
   page.on("console", (msg: ConsoleMessage) => {
     if (msg.type() !== "error") return;
     const text = msg.text();
-    if (BENIGN_RESOURCE_404.test(text)) return; // optional wasm bundle absent on the light lane
+    if (BENIGN_RESOURCE_404.test(text)) return; // optional wasm bundle absent locally
     errors.push(text);
   });
   page.on("pageerror", (err) => errors.push(String(err)));
   return errors;
 }
 
-// The coi-serviceworker shim reloads the tab ONCE on a fresh visit; wait until the SW is
-// controlling the page before asserting (the deterministic "reload already fired" signal).
+// The coi-serviceworker shim reloads the tab ONCE on a fresh visit; wait until that is over before
+// asserting.
 async function gotoSettled(page: Page, route: string): Promise<void> {
   await page.goto(route, { waitUntil: "domcontentloaded" });
   await page.waitForLoadState("networkidle").catch(() => {});
-  await page
-    .waitForFunction(() => navigator.serviceWorker?.controller != null, undefined, {
-      timeout: 10_000,
-    })
-    .catch(() => {});
+  await waitForCoiReload(page);
 }
 
 test("the /specs index renders the section header and the template draft card", async ({

@@ -1,10 +1,23 @@
 //! Bounded RDF ingestion with streaming or bulk admission before exposing a graph.
 use crate::dict::Dict;
 use crate::meter::{Dim, Ledger, LoadError, TermRef};
+#[cfg(any(feature = "jsonld", feature = "untrusted-rdf"))]
+use sparq_jsonld::rdf_text::TextBudget;
 use crate::Graph;
 use oxrdf::{GraphName, Term};
 use oxttl::{NQuadsParser, NTriplesParser, TriGParser, TurtleParser};
 use std::collections::{HashMap, HashSet};
+
+/// Never made: without the features there is no check to ask for one.
+#[cfg(not(any(feature = "jsonld", feature = "untrusted-rdf")))]
+enum TextBudget {}
+
+#[cfg(not(any(feature = "jsonld", feature = "untrusted-rdf")))]
+impl TextBudget {
+    fn count(&mut self, _: &impl std::fmt::Display) -> Result<(), &'static str> {
+        match *self {}
+    }
+}
 
 impl Graph {
     /// Load a dataset under `ledger`, preserving named graphs.
@@ -80,6 +93,32 @@ fn load(
     if dataset {
         ledger.close_document();
     }
+    // Reading a document can overflow the stack, or make one term far larger than the document,
+    // before the ledger is charged for any of it.
+    #[cfg(feature = "untrusted-rdf")]
+    let budget = crate::untrusted::check_shape(text.as_bytes(), format, base)
+        .map_err(|e| LoadError::Parse(e.to_owned()))?;
+    #[cfg(not(feature = "untrusted-rdf"))]
+    let budget: Option<TextBudget> = None;
+    #[cfg(feature = "jsonld")]
+    if crate::is_jsonld_format(format) {
+        crate::check_untrusted_jsonld(text.as_bytes(), base.map_or(0, str::len))
+            .map_err(LoadError::Parse)?;
+    }
+    #[cfg(feature = "rdfxml")]
+    if crate::is_rdfxml_format(format) {
+        crate::untrusted::rdfxml::check_rdfxml(text.as_bytes(), base.map_or(0, str::len))
+            .map_err(|e| LoadError::Parse(e.to_owned()))?;
+    }
+    #[cfg(any(feature = "jsonld", feature = "rdfxml"))]
+    let budget = budget.or_else(|| {
+        let compact = false;
+        #[cfg(feature = "jsonld")]
+        let compact = compact || crate::is_jsonld_format(format);
+        #[cfg(feature = "rdfxml")]
+        let compact = compact || crate::is_rdfxml_format(format);
+        compact.then(|| TextBudget::for_document(text.len()))
+    });
     #[cfg(feature = "parallel")]
     if dataset && crate::is_nquads_format(format) && parallel_budget_covers(text, ledger) {
         let source_rows = text
@@ -94,9 +133,10 @@ fn load(
             return finish_parallel(text, chunks, ledger);
         }
     }
-    load_serial(text, format, base, dataset, ledger)
+    load_counted(text, format, base, dataset, ledger, budget)
 }
 
+#[cfg(any(test, feature = "parallel"))]
 fn load_serial(
     text: &str,
     format: &str,
@@ -104,12 +144,24 @@ fn load_serial(
     dataset: bool,
     ledger: &mut Ledger,
 ) -> Result<Graph, LoadError> {
+    load_counted(text, format, base, dataset, ledger, None)
+}
+
+/// `budget` counts the text of the terms, if they could expand too far.
+fn load_counted(
+    text: &str,
+    format: &str,
+    base: Option<&str>,
+    dataset: bool,
+    ledger: &mut Ledger,
+    budget: Option<TextBudget>,
+) -> Result<Graph, LoadError> {
     #[cfg(test)]
     LOAD_PATHS.with(|paths| {
         let (serial, parallel) = paths.get();
         paths.set((serial + 1, parallel));
     });
-    let (groups, _) = load_serial_parts(text, 0, format, base, dataset, ledger, HashMap::new())?;
+    let (groups, _) = load_serial_parts(text, 0, format, base, dataset, ledger, HashMap::new(), budget)?;
     finish_serial(groups, ledger)
 }
 
@@ -195,6 +247,7 @@ fn load_serial_parts(
     dataset: bool,
     ledger: &mut Ledger,
     mut index: GroupIndex,
+    mut budget: Option<TextBudget>,
 ) -> Result<(Groups, GroupIndex), LoadError> {
     let text = &source[offset..];
     #[cfg(test)]
@@ -263,7 +316,9 @@ fn load_serial_parts(
         ($parser:expr) => {
             for quad in $parser.for_slice(text.as_bytes()) {
                 let quad = quad.map_err(|e| LoadError::Parse(e.to_string()))?;
+                let counted = count(&mut budget, &quad);
                 push(quad_row(quad))?;
+                counted?;
             }
         };
     }
@@ -271,7 +326,9 @@ fn load_serial_parts(
         ($parser:expr) => {
             for triple in $parser.for_slice(text.as_bytes()) {
                 let triple = triple.map_err(|e| LoadError::Parse(e.to_string()))?;
+                let counted = count(&mut budget, &triple);
                 push(triple_row(triple))?;
+                counted?;
             }
         };
     }
@@ -349,6 +406,18 @@ fn load_serial_parts(
         _ => return Err(LoadError::Parse(crate::unknown_format_err(format))),
     }
     Ok((groups, index))
+}
+
+fn count(
+    budget: &mut Option<TextBudget>,
+    statement: &impl std::fmt::Display,
+) -> Result<(), LoadError> {
+    match budget {
+        Some(budget) => budget
+            .count(statement)
+            .map_err(|e| LoadError::Parse(e.to_owned())),
+        None => Ok(()),
+    }
 }
 
 fn triple_row(triple: oxrdf::Triple) -> Row {
@@ -546,7 +615,7 @@ fn finish_parallel(
             .rposition(|b| matches!(b, b'\n' | b'\r'))
             .map_or(0, |i| i + 1);
         let (groups, complete_index) =
-            load_serial_parts(text, offset, "nquads", None, true, ledger, index)?;
+            load_serial_parts(text, offset, "nquads", None, true, ledger, index, None)?;
         index = complete_index;
         ledger.charge(Dim::Nodes, index.keys().filter(|key| key.is_some()).count())?;
         let buckets = groups
@@ -1080,6 +1149,83 @@ mod tests {
                     .unwrap()
             )
         );
+    }
+
+    /// The parsers would overflow the stack, or expand the entity, before the ledger sees a term.
+    #[cfg(feature = "untrusted-rdf")]
+    #[test]
+    fn documents_past_a_limit_are_refused_before_parsing() {
+        let refuse = |text: &str, format: &str| {
+            let mut ledger = Ledger::new(Limits::default());
+            match Graph::load_metered(text, format, &mut ledger) {
+                Err(LoadError::Parse(error)) => assert!(crate::untrusted::is_limit(&error), "{format}: {error}"),
+                other => panic!("{format}: {:?}", other.map(|graph| graph.len())),
+            }
+            let mut ledger = Ledger::new(Limits::default());
+            ledger.open_document();
+            assert!(Graph::load_metered_with_base(text, format, "http://ex/", &mut ledger).is_err());
+        };
+        let nested = format!("{}<http://ex/o>{} .", "<http://ex/s> <http://ex/p> <<( ".repeat(20_000) + "<http://ex/s> <http://ex/p> ", " )>>".repeat(20_000));
+        for format in ["ntriples", "nquads", "turtle", "trig"] {
+            refuse(&nested, format);
+        }
+        #[cfg(feature = "jsonld")]
+        refuse(&format!("{}1{}", "{\"http://ex/p\":".repeat(20_000), "}".repeat(20_000)), "jsonld");
+        #[cfg(feature = "rdfxml")]
+        refuse(
+            &format!(
+                "<!DOCTYPE r [<!ENTITY a \"{}\"><!ENTITY b \"{}\">]><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:e=\"http://ex/\"><rdf:Description e:p=\"{}\"/></rdf:RDF>",
+                "x".repeat(1_000), "&a;".repeat(1_000), "&b;".repeat(1_000)
+            ),
+            "rdfxml",
+        );
+    }
+
+    /// A document whose terms have to be counted is still charged as it is read.
+    #[cfg(feature = "untrusted-rdf")]
+    #[test]
+    fn counting_terms_does_not_put_a_later_error_before_a_ledger_refusal() {
+        let limits = Limits {
+            facts: 1,
+            ..Limits::default()
+        };
+        let annotated = "<urn:s> <urn:p> 1 {| <urn:q> 2 |} . <urn:s> <urn:p> 3 .\ninvalid";
+        let long = format!(
+            "@prefix q: <urn:{}> . q:s <urn:p> {} 3 .",
+            "x".repeat(20_000),
+            "1, 2, ".repeat(10_000)
+        );
+        for format in ["turtle", "trig"] {
+            for text in [annotated, &long] {
+                let load = |limits| Graph::load_metered(text, format, &mut Ledger::new(limits));
+                let refused = load(limits).err().unwrap();
+                assert!(matches!(refused, LoadError::Ledger(e) if e.dim == Dim::Facts));
+                assert!(matches!(load(Limits::default()), Err(LoadError::Parse(_))));
+            }
+            let mut ledger = Ledger::new(Limits::default());
+            match Graph::load_metered(&long, format, &mut ledger) {
+                Err(LoadError::Parse(e)) => assert!(crate::untrusted::is_limit(&e), "{e}"),
+                _ => panic!("{format}"),
+            }
+        }
+    }
+
+    /// The parser yields these one at a time, each with the whole namespace.
+    #[cfg(feature = "rdfxml")]
+    #[test]
+    fn rdfxml_that_expands_as_it_is_read_is_refused() {
+        let load = |namespace: &str| {
+            let text = format!(
+                "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:x=\"u:{namespace}\">{}</rdf:RDF>",
+                "<rdf:Description><x:p>1</x:p></rdf:Description>".repeat(5_000)
+            );
+            Graph::load_metered(&text, "rdfxml", &mut Ledger::new(Limits::default()))
+        };
+        assert_eq!(load("x").unwrap().len(), 5_000);
+        match load(&"x".repeat(20_000)) {
+            Err(LoadError::Parse(e)) => assert_eq!(e, sparq_jsonld::rdf_text::EXPANDS_TOO_FAR),
+            _ => panic!("the namespace is repeated 5,000 times"),
+        }
     }
 
     #[test]

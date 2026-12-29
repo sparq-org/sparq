@@ -81,6 +81,14 @@ const DEMOS = {
     () => import("@/components/federation-playground").then((m) => m.FederationPlayground),
     { ssr: false, loading: () => <DemoSkeleton label="federation" /> },
   ),
+  cli: dynamic(
+    () => import("@/components/terminal-walkthrough").then((m) => m.CliWalkthrough),
+    { ssr: false, loading: () => <DemoSkeleton label="CLI" /> },
+  ),
+  python: dynamic(
+    () => import("@/components/terminal-walkthrough").then((m) => m.PythonWalkthrough),
+    { ssr: false, loading: () => <DemoSkeleton label="Python" /> },
+  ),
   zk: dynamic(
     () => import("@/components/zk-car-hire").then((m) => m.ZkCarHire),
     { ssr: false, loading: () => <DemoSkeleton label="ZK query proofs" /> },
