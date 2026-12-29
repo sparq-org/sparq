@@ -52,7 +52,7 @@
 //
 // SHACL GUARD.  The __wbg_ptr regression guard lives in shacl-validator.spec.ts; this
 // sweep does not duplicate it.
-import { test, expect, gotoAppReady } from "./support";
+import { test, expect, gotoAppReady, type HermeticController } from "./support";
 import type { Page, ConsoleMessage } from "@playwright/test";
 import * as fs from "fs";
 import * as path from "path";
@@ -137,13 +137,20 @@ const SHOWCASE_SLUGS = [
 // home-smoke.spec.ts). All other errors fail the sweep immediately.
 const BENIGN_RESOURCE_404 = /Failed to load resource:.*\b404\b/i;
 
-function trackErrors(page: Page): string[] {
+// The ZK prover warms up by downloading its proving parameters from these hosts, which the hermetic
+// layer blocks (a request the service worker re-issues escapes it: see hermetic-net.ts). That abort
+// is the harness's own; zk-prewarm.spec.ts covers the prover with the network open.
+const PROVER_DOWNLOAD = /^https:\/\/crs\.aztec-(cdn\.foundation|labs\.com)\//;
+
+function trackErrors(page: Page, hermetic: HermeticController): string[] {
   const errors: string[] = [];
   page.on("console", (msg: ConsoleMessage) => {
     if (msg.type() !== "error") return;
     const text = msg.text();
     if (BENIGN_RESOURCE_404.test(text)) return;
-    errors.push(text);
+    const { url } = msg.location();
+    if (PROVER_DOWNLOAD.test(url) && hermetic.externalRequests.includes(url)) return;
+    errors.push(`${text} ${url}`);
   });
   page.on("pageerror", (err: Error) => errors.push(String(err)));
   return errors;
@@ -493,11 +500,27 @@ test("non-vacuity: injected console.error is caught by the sweep error tracker",
   expect(errors).toContain("__sq-ymr2e-8-non-vacuity-sentinel__");
 });
 
+test("non-vacuity: a request that fails while the page loads is caught by the sweep", async ({
+  page,
+  hermetic,
+}) => {
+  const errors = trackErrors(page, hermetic);
+  // Nothing listens on the first; the hermetic layer or the missing host fails the second.
+  const failing = ["http://127.0.0.1:1/", "https://sweep.invalid/"];
+  await page.addInitScript((urls) => {
+    for (const url of urls) void fetch(url).catch(() => {});
+  }, failing);
+
+  await gotoAppReady(page, "");
+
+  for (const url of failing) await expect.poll(() => errors.join("\n")).toContain(url);
+});
+
 // ── Parametrized render sweep ──────────────────────────────────────────────────────────
 
 for (const entry of ALL_ROUTES) {
-  test(`[sweep] ${entry.name} — zero console errors + main + artifact`, async ({ page }) => {
-    const errors = trackErrors(page);
+  test(`[sweep] ${entry.name} — zero console errors + main + artifact`, async ({ page, hermetic }) => {
+    const errors = trackErrors(page, hermetic);
 
     await gotoAppReady(page, entry.path);
 

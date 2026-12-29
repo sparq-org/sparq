@@ -77,4 +77,4 @@ jobs:
       # e: hand off to /app), five times each with no retry, so one intermittent failure is red.
       # A separate single run with a retry allowed could fail on nothing this does not.
       - name: Home hero-runner E2E journeys (--repeat-each=5 --retries=0)
-        run: npm run test:e2e:stress -- home-runner.spec.ts --fully-parallel --workers=100%
+        run: npm run test:e2e:stress -- home-runner.spec.ts

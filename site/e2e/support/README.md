@@ -65,7 +65,7 @@ Importing this `test` gives you, with no boilerplate:
 | `fixtures.ts` | the extended `test`/`expect` (hermetic + determinism auto-fixtures + `github`/`allowHosts` options) |
 | `determinism.ts` | frozen clock, seeded PRNG, animations-off; `applyDeterminism(page)` |
 | `hermetic-net.ts` | request classifier + block/route policy + `HermeticController` |
-| `app-ready.ts` | `waitForAppReady` / `gotoAppReady` (SW-reload + hydration barrier, no sleep) |
+| `app-ready.ts` | `waitForAppReady` / `gotoAppReady` / `waitForCoiReload` (SW-reload + hydration barrier, no sleep) |
 | `runner-state.ts` | `RunnerState` × surface → stable-locator map; `expectRunnerState` |
 | `page-objects/base-page.ts` | `BasePage` (nav + ⌘K palette + runner-state); subclass per surface |
 | `test-data/github.ts` + `fixtures/*.json` | the checked-in releases/latest fixtures + matcher |

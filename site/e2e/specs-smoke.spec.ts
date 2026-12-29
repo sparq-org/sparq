@@ -12,6 +12,7 @@
 // an Unofficial Proposal Draft with NO W3C standing — the honesty invariant this section MUST
 // preserve.
 import { test, expect, type Page, type ConsoleMessage } from "@playwright/test";
+import { waitForCoiReload } from "./support";
 
 const BENIGN_RESOURCE_404 = /Failed to load resource:.*\b404\b/i;
 
@@ -27,16 +28,12 @@ function trackConsoleErrors(page: Page): string[] {
   return errors;
 }
 
-// The coi-serviceworker shim reloads the tab ONCE on a fresh visit; wait until the SW is
-// controlling the page before asserting (the deterministic "reload already fired" signal).
+// The coi-serviceworker shim reloads the tab ONCE on a fresh visit; wait until that is over before
+// asserting.
 async function gotoSettled(page: Page, route: string): Promise<void> {
   await page.goto(route, { waitUntil: "domcontentloaded" });
   await page.waitForLoadState("networkidle").catch(() => {});
-  await page
-    .waitForFunction(() => navigator.serviceWorker?.controller != null, undefined, {
-      timeout: 10_000,
-    })
-    .catch(() => {});
+  await waitForCoiReload(page);
 }
 
 test("the /specs index renders the section header and the template draft card", async ({
