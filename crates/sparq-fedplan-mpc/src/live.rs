@@ -163,7 +163,7 @@ pub fn route_live_combinations(
 }
 
 /// Refuse an operator that names a predicate which no pattern of `bgp` can bind.
-fn require_operands_in(bgp: &Bgp, operators: &[QueryOperator]) -> Result<(), SeamError> {
+pub(crate) fn require_operands_in(bgp: &Bgp, operators: &[QueryOperator]) -> Result<(), SeamError> {
     let mut predicates = BTreeSet::new();
     for pattern in &bgp.patterns {
         match &pattern.predicate {
@@ -624,7 +624,7 @@ mod tests {
         let routing = out.routing.unwrap();
         let envelope = assemble_leakage_envelope(&routing, &operators(), &out.selected).unwrap();
         assert!(ratify_envelope(&envelope, &privacy, Some(1)).is_ratified());
-        commit_plan(&out.selected, &routing, &envelope).unwrap();
+        commit_plan(&out.selected, &operators(), &routing, &envelope).unwrap();
 
         selected.per_pattern.reverse();
         let reordered = plan(&selected);

@@ -230,32 +230,36 @@ criteria = "safe-to-deploy"
 notes = "Fixed-size slice macros used by bls12_381_plus in opt-in, unpublished sparq-zkrdf. Exact-version research exemption pending source review. No matching imported audit."
 
 [[exemptions.arrow-array]]
-version = "60.2.0"
+version = "60.3.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.arrow-bit-utils]]
+version = "60.3.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.arrow-buffer]]
-version = "60.2.0"
+version = "60.3.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.arrow-cmp]]
-version = "60.2.0"
+version = "60.3.0"
 criteria = "safe-to-deploy"
 notes = "Comparison kernels required by arrow-select for the optional Arrow 60 projection."
 
 [[exemptions.arrow-data]]
-version = "60.2.0"
+version = "60.3.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.arrow-ipc]]
-version = "60.2.0"
+version = "60.3.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.arrow-schema]]
-version = "60.2.0"
+version = "60.3.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.arrow-select]]
-version = "60.2.0"
+version = "60.3.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.asn1-rs]]
@@ -920,7 +924,7 @@ criteria = "safe-to-deploy"
 notes = "Detached proof-methods workspace (publish=false research crates: TEE attestation verifier, CBOR/COSE and X.509 parsing, Nitro Secure Module and vsock on the enclave side); no trusted-import audit available upstream."
 
 [[exemptions.flatbuffers]]
-version = "25.12.19"
+version = "26.12.11"
 criteria = "safe-to-deploy"
 notes = "Opt-in sparq-arrow Parquet dependency closure; explicit review backlog exemption for PR #2196 [GPT-5.6]"
 
@@ -1407,7 +1411,7 @@ criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2. Raw operating-system ABI bindings and platform build detection are runtime FFI boundaries. Keep target conditions; a build-script cohort does not make libc build-only. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
 
 [[exemptions.libc]]
-version = "0.2.191"
+version = "0.2.192"
 criteria = "safe-to-deploy"
 
 [[exemptions.libloading]]
@@ -1537,7 +1541,7 @@ version = "0.9.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.mio]]
-version = "1.2.1"
+version = "1.2.6"
 criteria = "safe-to-deploy"
 
 [[exemptions.ml-dsa]]
@@ -1756,7 +1760,7 @@ version = "0.9.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.parquet]]
-version = "60.2.0"
+version = "60.3.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.paste]]
@@ -2607,7 +2611,7 @@ criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 ec86235f5fcc2a73650310756d2ac5b138a5780bbbdfae3eeccec992c435ba4f. Error facade/build detection and generated Error implementations are separate surfaces. Diagnostic formatting can propagate application data; no privacy claim follows from this exact-version exception. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
 
 [[exemptions.thiserror]]
-version = "2.0.21"
+version = "2.0.24"
 criteria = "safe-to-deploy"
 
 [[exemptions.thiserror-impl]]
@@ -2616,7 +2620,7 @@ criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 bc04cd3e1236dd4a98afca4569f2deb3f120e5422a4023be2cb683f8486292af. Error derive macro expansion supplies runtime conversions and formatting. Review emitted behavior and compiler-host execution, separately from thiserror facade coverage. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
 
 [[exemptions.thiserror-impl]]
-version = "2.0.21"
+version = "2.0.24"
 criteria = "safe-to-deploy"
 
 [[exemptions.time]]
@@ -2669,7 +2673,7 @@ criteria = "safe-to-deploy"
 notes = "Detached proof-methods workspace (publish=false research crates: TEE attestation verifier, CBOR/COSE and X.509 parsing, Nitro Secure Module and vsock on the enclave side); no trusted-import audit available upstream."
 
 [[exemptions.tokio]]
-version = "1.54.2"
+version = "1.55.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.tokio-macros]]
@@ -3258,13 +3262,13 @@ criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b. Floating-point-to-decimal formatting affects serialized JSON values and includes build detection. Runtime rounding/lexical correctness and memory bounds matter despite its build cohort. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
 
 [[exemptions.zstd]]
-version = "0.14.5"
+version = "0.14.6"
 criteria = "safe-to-deploy"
 
 [[exemptions.zstd-safe]]
-version = "8.4.0"
+version = "8.5.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.zstd-sys]]
-version = "2.2.0+zstd.1.6.0"
+version = "2.2.1+zstd.1.6.0"
 criteria = "safe-to-deploy"

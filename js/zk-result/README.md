@@ -353,7 +353,7 @@ repository's pinned circuit toolchain, then rerun the host step. It refreshes th
 committed ACIR, canonical keys and circuit provenance, rejecting any generated
 key that differs from the native canonical key pin. Consumers use the shipped
 artifacts. Run `npm test` for behavioral tests. On Linux,
-`python3 scripts/offline.py node --test --test-concurrency=1 test/*.test.js`
+`python3 scripts/offline.py node --test --test-concurrency=4 test/*.test.js`
 enforces network isolation using the system seccomp library. CI builds the host
 and runs these tests offline. The proof exchange example in
 `crates/sparq-zk-result-wasm/examples/crosscheck.rs` is separate manual evidence.
