@@ -474,8 +474,8 @@ fn structurally_equal_programs_can_have_different_parameters() {
 struct Compiler<'a> {
     report: &'a mut ResourceReport,
     conditional: bool,
-    /// Whether subjects sort by the signed words of their tables.
-    signed_subjects: bool,
+    /// Whether an order over subjects has to name `short-iri`.
+    subject_condition: bool,
     profile: u64,
     slots: usize,
     vars: BTreeMap<String, Var>,
@@ -585,10 +585,10 @@ impl<'a> Compiler<'a> {
         profile: u64,
         slots: u8,
         conditional: bool,
-        signed_subjects: bool,
+        subject_condition: bool,
     ) -> Self {
         Self {
-            signed_subjects,
+            subject_condition,
             conditional,
             work: report.work,
             validation_work: 0,
@@ -2158,8 +2158,10 @@ impl Program {
         report: &mut ResourceReport,
         conditional: bool,
     ) -> Result<Self> {
-        // Registry issuers sign subject keys that sort terms of all of them.
-        let signed_subjects = slots == 1 || registry;
+        // One credential sorts by its signed subject words. Over several, the
+        // sort key refuses an IRI above 30 bytes. The post-quantum method has
+        // no condition to name, so there the holder just refuses the subject.
+        let subject_condition = slots > 1 && !registry;
         if !(1..=4).contains(&slots) || max == 0 {
             return Err(NO);
         }
@@ -2191,7 +2193,7 @@ impl Program {
                     source,
                     core,
                     max,
-                    Compiler::new(&mut trial, profile, slots, conditional, signed_subjects),
+                    Compiler::new(&mut trial, profile, slots, conditional, subject_condition),
                     None,
                     None,
                     Some(tail),
@@ -2221,7 +2223,7 @@ impl Program {
                 max,
                 Compiler {
                     inspected_closed: true,
-                    ..Compiler::new(&mut ordinary, profile, slots, false, signed_subjects)
+                    ..Compiler::new(&mut ordinary, profile, slots, false, subject_condition)
                 },
                 public_order,
                 None,
@@ -2250,7 +2252,7 @@ impl Program {
             source,
             query,
             max,
-            Compiler::new(report, profile, slots, conditional, signed_subjects),
+            Compiler::new(report, profile, slots, conditional, subject_condition),
             closed.as_ref().map_or(public_order, |n| n.order),
             original_rows
                 .as_ref()
@@ -2584,7 +2586,7 @@ impl Program {
             compiler.report,
             is_folded,
             compiler.conditional && !public,
-            compiler.signed_subjects,
+            compiler.subject_condition,
         )?;
         program.conditions.clone_from(&compiler.report.conditions);
         program.object_tie = object_tie;

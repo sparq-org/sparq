@@ -298,8 +298,9 @@ fn registry_admission() {
     });
     let mut conditioned = r.clone();
     conditioned.checks.conditions = vec![crate::Condition::ShortText];
-    // Issuers of this method sign subject keys that sort across credentials,
-    // so a query over them needs no condition. Others stay refused.
+    // An order over subjects of several credentials is admitted as it is, and
+    // the holder refuses subjects above 30 bytes. A query that needs any other
+    // condition stays refused.
     let two = |schema| {
         let docs = [(1, amount(1)), (2, amount(2))];
         let mut r = pq_request(wallet(schema, &docs).0, "");
@@ -752,6 +753,35 @@ impl crate::service::AcceptOnce for Once {
 fn keyed(mut r: Request) -> Request {
     r.verification_key = crate::pq::verification_key(&r).unwrap();
     r
+}
+
+// The plan names no condition for this order, so the holder has to refuse.
+#[test]
+fn registry_order_over_several_credentials_refuses_long_subjects() {
+    let doc = |i: u8, subject: &str| {
+        age(i, &["2009-05-23"])
+            + &amount(i)
+                .lines()
+                .last()
+                .unwrap()
+                .replace(&format!("urn:s{i}"), subject)
+            + "\n"
+    };
+    // One IRI of 30 bytes, one of 31.
+    for (length, shown) in [(26, true), (27, false)] {
+        let subject = format!("urn:{}", "s".repeat(length));
+        let docs = [(1, doc(1, &subject)), (2, doc(2, "urn:t"))];
+        let (issuers, wallet) = wallet(columns::NUMERIC_SCHEMA, &docs);
+        let mut r = pq_request(
+            issuers,
+            "PREFIX : <urn:payments:> SELECT ?s { ?s :amount ?x } ORDER BY ?s LIMIT 1",
+        );
+        r.max_credentials = 2;
+        let plan = r.admit(r.verification_key).unwrap();
+        let slots = [&wallet[0], &wallet[1]];
+        let relation = Relation::select(&r, &plan, &slots, &chosen());
+        assert_eq!(relation.is_ok_and(satisfied_pq), shown, "{length}");
+    }
 }
 
 #[test]
