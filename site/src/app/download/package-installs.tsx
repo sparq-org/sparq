@@ -8,7 +8,7 @@ const PACKAGES = [
     command: "cargo install sparq-cli\ncargo add sparq-core sparq-engine",
     links: [
       ["sparq-cli on crates.io", "https://crates.io/crates/sparq-cli"],
-      ["Browse the sparq crate family", "https://crates.io/search?q=sparq-"],
+      ["What each published crate does", "/guide/getting-started/rust-crates.html"],
     ],
   },
   {

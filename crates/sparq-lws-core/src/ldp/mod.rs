@@ -25,3 +25,4 @@ pub mod patch;
 pub mod public_read_skip;
 pub mod range;
 pub mod target;
+pub(crate) mod write_gate;
