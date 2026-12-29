@@ -147,14 +147,18 @@ scans, joins, projections, VALUES, comparisons and absence checks. The checker
 trusts the plan export and gadget implementations.
 
 Smoke also exercises two changed releases, a private payload change, an
-unused index, a changed public result and a changed request digest. It
-compares the ground ASK controls under two edits of a temporary library copy.
-The full run checks 21 recomputed releases and 95 private perturbations,
+unused index and a changed public result. It compares the ground ASK
+controls under two edits of a temporary library copy. The circuit makes no
+assertion about the request digest. Proof verification refuses a changed one,
+as `every_public_word_is_bound_by_the_proof` in
+`crates/sparq-zk-acir/tests/direct.rs` checks for every public input.
+
+The full run checks 21 recomputed releases and 97 private perturbations,
 including permitted changes to unused indices. It deletes and conditionally
-weakens each of eight scan and join assertions. Each edit must preserve the
+weakens each of nine scan and join assertions. Each edit must preserve the
 honest input. A control distinguishes the edit when its previously rejected
 assignment executes. Two different vectors exercise the same scan site, so
-the 18 comparisons cover 16 unique edits. A tool failure never counts as an
+the 20 comparisons cover 18 unique edits. A tool failure never counts as an
 expected assertion. These observations are specific to the chosen vectors.
 
 For a separate compiler comparison, use Node 24, bb 5.0.0-nightly.20260324

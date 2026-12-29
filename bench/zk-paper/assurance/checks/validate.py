@@ -227,7 +227,6 @@ def public_types(p):
     if p["mode"] == "CanonicalEnvelope":
         types.update(result_digest="[u8;32]")
         types.update(POLICY, credential_quad_bounds="[u32;1]", **DISCLOSURE)
-    types["statement_binding"] = "Field"
     return types
 
 
@@ -486,18 +485,7 @@ def obligations(p):
     form = p["form"].lower()
     check(core + form, f"t{p['result']}", *labels, "result")
     if auth:
-        check(st + "envelope_words", *POLICY, lhs="envelope")
-        check(
-            st + "bind_" + form + "_authenticated_modes",
-            "envelope",
-            "credential_quad_bounds",
-            *PUBLIC,
-            "result_digest",
-            *DISCLOSURE,
-            "statement_binding",
-        )
-    else:
-        check(st + "bind_" + form, *PUBLIC, "statement_binding")
+        check(st + "check_policy", *(k for k in POLICY if k not in ("issuer_root", "issuer_depth")))
     for i, n in enumerate(nodes):
         if n["op"][0] == "join":
             private(f"closed_pairs_{i}", f"[[u32;2];{r}]")
@@ -528,9 +516,9 @@ def controls():
     yield "signed", "graph-view", "named(dataset_0, 0, 4)", "named(dataset_0, 0, 5)"
     yield (
         "signed",
-        "binding",
-        "credential_quad_bounds, request_digest, input_commitment",
-        "credential_quad_bounds, input_commitment, request_digest",
+        "policy-order",
+        "check_policy(holder_required, holder_issuers_present,",
+        "check_policy(holder_issuers_present, holder_required,",
     )
     yield "signed", "visibility", "issuer_root: pub Field", "issuer_root: Field"
     yield "signed", "policy", "select_policy::<0,0,0,0>", "select_policy::<0,1,0,0>"

@@ -22,13 +22,13 @@ freshness, release vocabulary, answer encoding and single-use challenge stay in
 
 The direct public parameter vector is the flattened authenticated layout in declaration
 order. It contains the request digest, dataset commitment, mode and bounds, term and
-index parameters, result, policy, slot bounds, disclosures and final binding.
+index parameters, result, policy, slot bounds and disclosures.
 The authenticated verifier independently reconstructs the entire vector, including
-constant encodings, policy roots, canonical padding, result metadata and the binding.
+constant encodings, policy roots, canonical padding and result metadata.
 The circuit requires a positive credential bound within the plan capacity. It checks
 the kind, bound flag and scope of each term parameter. Unused term and index slots
 must be zero, including the placeholder entries for empty arrays.
-The circuit recomputes the Poseidon2 fold over all preceding words. A verifier must
+Proof verification with that vector refuses a proof made for any other. A verifier must
 use the high-level driver. Low-level `emit` accepts witness inputs for tests and
 measurements and cannot establish that a request was authorized.
 
@@ -234,9 +234,8 @@ trace statement. The campaign records these checks and reconstruction in
 `answer_verify_s`, excluding holder-side release. Each proof job checks the
 verifier-derived key and public bytes and times bb verification separately in
 `verify_s` before appending a record. The first repetition
-also runs four common negative controls per implementation. The result control
-changes the public answer and recomputes its binding with all operator tables
-unchanged. It requires rejection at the answer comparison. For the cases
+also runs three common negative controls per implementation. The result control
+changes the public answer with all operator tables unchanged. It requires rejection at the answer comparison. For the cases
 marked in the inventory, the driver additionally changes the operator output
 and checks which assertion rejects it. It substitutes another decimal for AVG,
 tests SAMPLE with distinct candidates and removes a required endpoint from

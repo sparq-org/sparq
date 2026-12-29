@@ -485,7 +485,7 @@ checks that labels and blank nodes correspond one to one.
 
 The ABI also carries `revealed_count: u32` and the blocks `revealed_messages`,
 `revealed_keys`, `revealed_methods` and `revealed_issuers`, each `[Field; C]`, after the
-ordered quad bounds and before the statement binding (item 10). Hidden mode requires
+ordered quad bounds. They are the last public inputs. Hidden mode requires
 zero words there. Revealed mode binds each active credential's message, suite Multikey
 encoding, covered verification method and checked issuer to the same slot of each block
 and requires inactive slots to be zero. `RevealedSignature` is

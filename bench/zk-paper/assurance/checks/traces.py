@@ -1,7 +1,6 @@
 """Independent tiny bag evaluator, typed public flattening, and trace transformations."""
 
 import json
-import subprocess
 from copy import deepcopy
 from functools import cache
 
@@ -12,7 +11,6 @@ from common import record as journal
 
 from .validate import FIX, eq, public_types, require
 
-BIN = None
 CELL = list(EMPTY)
 SCAN = "scan completeness or capacity"
 LENGTH = "operator length"
@@ -163,16 +161,6 @@ def public(p, t):
     return {name: t[name] for name in public_types(p)}
 
 
-def binding(p, t):
-    words = [
-        list(n.to_bytes(32, "big"))
-        for k, v in public(p, t).items()
-        if k != "statement_binding"
-        for n in flatten(v)
-    ]
-    return subprocess.check_output([BIN, "bind"], input=json.dumps(words), text=True).strip()
-
-
 def check_abi(p, t, artifact):
     data = read(artifact)
     abi = data["abi"]["parameters"]
@@ -203,7 +191,6 @@ def load(case):
         vocab = subjects(p)
         want = table([[vocab["<urn:" + s + ">"]] for s in want], 1, p["bounds"][2])
     eq(t["result"], want, case + " direct answer")
-    eq(t["statement_binding"], binding(p, t), case + " statement")
     return p, t
 
 
@@ -244,17 +231,18 @@ def wrong(p, t, i, action):
         if action == "duplicate":
             src[old_len] = src[old_len - 1]
         src[len(vals) :] = [0] * (len(src) - len(vals))
+    elif node["op"][0] == "join":
+        # Row r names its pair of input rows in slot r, and an unused slot holds zeros.
+        old = t[f"t{i}"]["len"]
+        pairs = alt[f"closed_pairs_{i}"][:old]
+        pairs = (pairs + pairs[-1:] * (len(vals) - old))[: len(vals)]
+        alt[f"closed_pairs_{i}"] = pairs + [[0, 0]] * (node["capacity"] - len(vals))
     require(alt["result"] != t["result"], "unchanged release")
-    alt["statement_binding"] = binding(p, alt)
-    eq(
-        set(changes(public(p, t), public(p, alt))),
-        {"statement_binding", "result"},
-        "changed public words",
-    )
+    eq(changes(public(p, t), public(p, alt)), ["result"], "changed public words")
     eq(model(p, alt, (i, active(alt[f"t{i}"]))), alt, "downstream consistency")
     require(
         all(
-            k in ("statement_binding", "result", f"target_{i}", f"source_{i}")
+            k in ("result", f"target_{i}", f"source_{i}", f"closed_pairs_{i}")
             or (k.startswith("t") and k[1:].isdigit() and int(k[1:]) >= i)
             for k in changes(t, alt)
         ),
@@ -321,17 +309,13 @@ def record(run, case, name, expected, t, alt, meta):
         public_words_sha256=check_abi(p, alt, artifact),
         honest_answer=summarize(t["result"]),
         claimed_answer=summarize(alt["result"]),
-        binding=alt["statement_binding"],
         commitment=bytes(alt["input_commitment"]).hex(),
     )
 
 
 def statement_controls():
-    p, t = load("ground")
-    alt = dict(t, result=False)
-    alt["statement_binding"] = binding(p, alt)
-    yield "ground", "ground-result", "ASK result", alt, {}
-    yield "ground", "ground-request", "statement binding", dict(t, request_digest=[8] * 32), {}
+    _, t = load("ground")
+    yield "ground", "ground-result", "ASK result", dict(t, result=False), {}
 
 
 def campaign(run, group, stream, count):

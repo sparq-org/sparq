@@ -472,7 +472,7 @@ or `Request::new_authenticated` to supply the authoritative issuer root.
 For distinct public quad limits per credential slot, use
 `prepare_with_credential_quad_bounds` and
 `Request::new_authenticated_with_quad_bounds`. The default-off `ordered-json` test feature exercises request canonicalization
-with the insertion-order JSON backend. The statement binds the issuer root
+with the insertion-order JSON backend. The public inputs carry the issuer root
 and ordered quad limits as well as the request, commitment and result. The statement
 lane supplies the protocol adapter and holder, status and validity envelope.
 Verification derives its plan and result encoding from the stored request and RDF

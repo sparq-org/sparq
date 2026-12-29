@@ -59,7 +59,7 @@ test('verification replays the released expressions, order and uniqueness before
 });
 
 // Exercise the exact boundary. Both set inclusions hold if every binding
-// occurs twice. Rebind the public table and verify that raw proof separately.
+// occurs twice. Encode the public table and verify that raw proof separately.
 async function repeatedBindings(stored, credential) {
   const host = createRequire(import.meta.url)('../wasm/sparq_zk_query_wasm.cjs');
   const fixture = JSON.parse(host.hostCall('prepareProof', JSON.stringify({
@@ -82,16 +82,6 @@ async function repeatedBindings(stored, credential) {
   const publicInputs = words();
   const crsDirectory = new URL('crs/', assets), crsPins = read('crs.pins.json');
   const expectedKey = Buffer.from(stored.verificationKey, 'hex');
-  const api = await createBackend(crsDirectory, crsPins, 'verify');
-  try {
-    const field = x => Buffer.from(BigInt(x).toString(16).padStart(64, '0'), 'hex');
-    let state = field(0x4e5153544d5431n);
-    for (const word of publicInputs.slice(0, -1)) {
-      state = api.poseidon2Hash({ inputs: [state, field(word)] }).hash;
-    }
-    inputs.statement_binding = '0x' + Buffer.from(state).toString('hex');
-    publicInputs[publicInputs.length - 1] = inputs.statement_binding;
-  } finally { api.destroy(); }
   const raw = await proveCircuit({ program }, { json: inputs }, {
     expectedKey, publicInputs, crsDirectory, crsPins,
   });

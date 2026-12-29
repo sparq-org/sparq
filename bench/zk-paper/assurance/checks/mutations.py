@@ -1,29 +1,34 @@
-"""Paired one-site edits of a copy of ops_core.nr. Keep the whole original main."""
+"""Paired one-site edits of a copy of the operator library. Keep the whole original main."""
 
-from common import OPS, ROOT, digest, record, sha
+from common import CORE, ROOT, digest, record, sha
 
 from .traces import render, variants
 from .validate import FIX, eq, require
-from .witness import payload_cases
+from .witness import join_map_cases, payload_cases
 
 # Anchor edits to unique assertion text, never to a line number.
+SCAN = "ops_core.nr"
+JOIN = "ops_closed_join.nr"
+ORDER = "!active|!same_row(out.rows[r-1],out.rows[r])|(previous<current)"
 SITES = [
-    ("!matches|same_row(row,out.rows[r])", "join-t0-omit", 1),
-    ("(r>=out.len)|!same_row(out.rows[r],out.rows[r-1])", "pair-t0-duplicate", 2),
-    ("found==compatible", "multiplicity-t2-omit", 1),
-    ("(r>=out.len)|seen[r]", "multiplicity-t2-duplicate", 3),
-    ("!live | (matched[i] & same_row(row, out.rows[r]))", "empty-t0-extra", 1),
-    ("!live|crate::table::equal_row(row,out.rows[r])", "single-private-payload", 1),
-    ("!compatible|(metadata[v]==crate::table::metadata_fields(row[v]))", "pair-private-payload", 1),
-    ("!matches|(target[i]<out.len)", "single-t0-omit", 0),
-    ("!matches|(target[i]<out.len)", "ground-t0-omit", 0),
+    (SCAN, "!matches|same_row(row,out.rows[r])", "join-t0-omit", 1),
+    (SCAN, "(r>=out.len)|!same_row(out.rows[r],out.rows[r-1])", "pair-t0-duplicate", 2),
+    (SCAN, "!live | (matched[i] & same_row(row, out.rows[r]))", "empty-t0-extra", 1),
+    (SCAN, "!live|crate::table::equal_row(row,out.rows[r])", "single-private-payload", 1),
+    (SCAN, "!matches|(target[i]<out.len)", "single-t0-omit", 0),
+    (SCAN, "!matches|(target[i]<out.len)", "ground-t0-omit", 0),
+    (JOIN, "out.len==count", "multiplicity-t2-omit", 1),
+    (JOIN, "!active|valid", "multiplicity-private-pair-padding-row", 2),
+    (JOIN, "!active | equal_row(row, out.rows[r])", "pair-private-payload", 1),
+    (JOIN, ORDER, "multiplicity-private-pair-repeat", 2),
 ]
 
 
-def edits(src, smoke):
-    for cond, vector, size in SITES:
+def edits(sources, smoke):
+    for file, cond, vector, size in SITES:
         if smoke and vector != "ground-t0-omit":
             continue
+        src = sources[file]
         start = "assert(" + cond + ","
         eq(src.count(start), 1, "assertion site")
         index = src.index(start)
@@ -37,21 +42,22 @@ def edits(src, smoke):
             yield (
                 {
                     "id": name,
+                    "file": file,
                     "line": line,
                     "mode": mode,
                     "vector": vector,
                     "before": before,
                     "after": after,
                 },
-                src.replace(before, after),
+                (file, src.replace(before, after)),
             )
 
 
 def main(run, smoke):
-    vectors = {v[1]: v for v in [*variants(), *payload_cases()]}
-    baseline = (ROOT / OPS).read_text()
+    vectors = {v[1]: v for v in [*variants(), *payload_cases(), *join_map_cases()]}
+    baseline = {name: (ROOT / CORE / name).read_text() for name in (SCAN, JOIN)}
     changes = list(edits(baseline, smoke))
-    eq(len({edited for _, edited in changes}), 2 if smoke else 16, "mutant inventory")
+    eq(len({edited for _, edited in changes}), 2 if smoke else 18, "mutant inventory")
     for item, edited in changes:
         name = item["id"]
         case, vector, expected, alt, _ = vectors[item["vector"]]
@@ -62,7 +68,7 @@ def main(run, smoke):
         eq(base["status"], "accepted", "baseline")
         eq((unchanged["status"], unchanged["assertion"]), ("assertion", expected), "negative control")
         require(
-            any(x.startswith(f"ops_core.nr:{item['line']}:") for x in unchanged["location"]),
+            any(x.startswith(f"{item['file']}:{item['line']}:") for x in unchanged["location"]),
             "site not reached",
         )
         good = run.execute(case, name + "-honest", honest_data, edit=edited)
@@ -89,4 +95,5 @@ def main(run, smoke):
         record("mutants", item)
         # The original variable-binding vector is a masking control.
         eq(killed, vector != "single-t0-omit", name)
-    eq(digest(ROOT / OPS), sha(baseline), "unchanged library")
+    for name, src in baseline.items():
+        eq(digest(ROOT / CORE / name), sha(src), "unchanged library")

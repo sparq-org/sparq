@@ -57,8 +57,21 @@ def payload_cases():
         )
 
 
+def join_map_cases():
+    # The join has one left row, which matches both equal right rows. Its table and the
+    # public result stay as they are, and only the private map of the rows changes.
+    _, t = load("multiplicity")
+    pairs = t["closed_pairs_2"]
+    eq(pairs, [[0, 0], [0, 1], [0, 0], [0, 0]], "honest join map")
+    slot = ["closed_pairs_2", 1]
+    yield mutate("multiplicity", "pair-repeat", "join pair order", (slot, pairs[0]))
+    # An unused right row is unbound, so it is compatible with every left row.
+    yield mutate("multiplicity", "pair-padding-row", "join pair index", (slot, [0, t["t1"]["len"]]))
+
+
 def sweep():
     yield from payload_cases()
+    yield from join_map_cases()
     for case in (
         "single",
         "ask",

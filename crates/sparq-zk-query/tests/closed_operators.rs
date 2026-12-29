@@ -1048,15 +1048,6 @@ fn closed_positive_corpus_executes_with_expected_engine_result_and_controls() {
             driver.execute(&changed, "corpus_closed_result").is_err(),
             "{id}"
         );
-        assert!(
-            driver
-                .execute(
-                    &input.replace("request_digest = [7,", "request_digest = [8,"),
-                    "corpus_closed_public"
-                )
-                .is_err(),
-            "{id}"
-        );
         executed.push(id);
     }
     std::fs::write(
