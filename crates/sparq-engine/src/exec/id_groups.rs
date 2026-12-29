@@ -108,7 +108,7 @@ enum Groups {
 }
 
 impl Groups {
-    fn new<R: IdRows + ?Sized>(rows: &R, keys: &[usize]) -> Result<Self, String> {
+    fn new<R: IdRows + ?Sized>(rows: &R, keys: &[usize], charge_scan: bool) -> Result<Self, String> {
         Ok(match keys {
             [] => Groups::One,
             [col] => {
@@ -118,9 +118,14 @@ impl Groups {
                         lo = lo.min(id);
                         hi = hi.max(id);
                     }
+                    Ok(())
                 })?;
                 let span = (hi as usize + 1).saturating_sub(lo as usize);
                 if span <= rows.len().saturating_mul(2).saturating_add(1024) {
+                    if charge_scan {
+                        budget::charge_scratch(span * size_of::<u32>());
+                        budget::check(0)?;
+                    }
                     Groups::Dense { base: lo, slots: vec![0; span] }
                 } else {
                     Groups::Single(FxHashMap::default())
@@ -129,6 +134,16 @@ impl Groups {
             [_, _] => Groups::Pair(FxHashMap::default()),
             _ => Groups::Wide(FxHashMap::default()),
         })
+    }
+
+    fn lookup_bytes(&self) -> usize {
+        match self {
+            Groups::One => 0,
+            Groups::Dense { slots, .. } => std::mem::size_of_val(slots.as_slice()),
+            Groups::Single(map) => map.len() * size_of::<(Id, u32)>(),
+            Groups::Pair(map) => map.len() * size_of::<((Id, Id), u32)>(),
+            Groups::Wide(map) => map.len() * size_of::<(Key, u32)>(),
+        }
     }
 
     /// Writes each row's group number to `out`, and the row number of every new group's
@@ -179,7 +194,7 @@ impl Groups {
 fn blocks<R: IdRows + ?Sized>(
     rows: &R,
     cols: &[Option<usize>],
-    mut visit: impl FnMut(usize, &[Vec<Id>]),
+    mut visit: impl FnMut(usize, &[Vec<Id>]) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut data = vec![vec![NO_ID; BLOCK.min(rows.len())]; cols.len()];
     for (n, start) in (0..rows.len()).step_by(BLOCK).enumerate() {
@@ -193,7 +208,7 @@ fn blocks<R: IdRows + ?Sized>(
                 rows.read(*col, start, out);
             }
         }
-        visit(start, &data);
+        visit(start, &data)?;
     }
     Ok(())
 }
@@ -222,6 +237,16 @@ impl Acc {
             Fold::Min | Fold::Max | Fold::Sample => Acc::Pick(Vec::new()),
             Fold::Sum | Fold::Avg | Fold::Concat(_) => return None,
         })
+    }
+
+    fn bytes_per_group(&self) -> usize {
+        match self {
+            Acc::Count(_) => size_of::<u32>(),
+            Acc::Rising { .. } => size_of::<Id>() + size_of::<u32>(),
+            Acc::Sum(_) => size_of::<i64>(),
+            Acc::Avg(..) => size_of::<i64>() + size_of::<u32>(),
+            Acc::Pick(_) => size_of::<Id>(),
+        }
     }
 
     fn grow(&mut self, groups: usize) {
@@ -564,6 +589,7 @@ fn members<R: IdRows + ?Sized>(
             members[*slot as usize] = id;
             *slot += 1;
         }
+        Ok(())
     })?;
     Ok((members, ends))
 }
@@ -644,10 +670,11 @@ fn fold_rows<R: IdRows + ?Sized>(
     rows: &R,
     keys: &[Option<usize>],
     plans: &[Plan],
+    charge_scan: bool,
 ) -> Result<Vec<Row>, String> {
     // A key variable that is never bound gives every row the same (unbound) key.
     let bound_keys: Vec<usize> = keys.iter().flatten().copied().collect();
-    let mut groups = Groups::new(rows, &bound_keys)?;
+    let mut groups = Groups::new(rows, &bound_keys, charge_scan)?;
     // An aggregate repeated in HAVING or ORDER BY is folded once.
     let mut folds: Vec<Plan> = Vec::new();
     let slots: Vec<usize> = plans
@@ -663,16 +690,30 @@ fn fold_rows<R: IdRows + ?Sized>(
     let mut first: Vec<u32> = Vec::new();
     // Laying out a group's members takes every row's group number.
     let keep = folds.iter().any(|p| p.col.is_some() && !matches!(p.fold, Fold::Count | Fold::Sample));
-    let mut numbers: Vec<u32> = Vec::with_capacity(if keep { rows.len() } else { 0 });
+    let number_count = if keep { rows.len() } else { 0 };
+    let number_bytes = number_count * size_of::<u32>();
+    let capacity = if charge_scan { budget::cap_alloc(number_count) } else { number_count };
+    let mut numbers: Vec<u32> = Vec::with_capacity(capacity);
 
     let mut cols: Vec<Option<usize>> = bound_keys.iter().map(|&c| Some(c)).collect();
     cols.extend(folds.iter().zip(&accs).map(|(p, acc)| acc.as_ref().and(p.col)));
+    let width = keys.len() + plans.len();
+    let charge = |groups: &Groups, count: usize, accs: &[Option<Acc>]| {
+        // Each group holds its first row number and one state per distinct
+        // fold. The lookup and any member numbers live alongside.
+        let state = size_of::<u32>() + accs.iter().flatten().map(Acc::bytes_per_group).sum::<usize>();
+        budget::charge_scratch(number_bytes + groups.lookup_bytes() + count * state);
+        budget::check_with_width(count, width)
+    };
     let mut block = vec![0; BLOCK];
     blocks(rows, &cols, |start, cols| {
         let (keys, args) = cols.split_at(bound_keys.len());
         let len = BLOCK.min(rows.len() - start);
         let block = &mut block[..len];
         groups.assign(start, keys, block, &mut first);
+        if charge_scan {
+            charge(&groups, first.len(), &accs)?;
+        }
         if keep {
             numbers.extend_from_slice(block);
         }
@@ -688,14 +729,18 @@ fn fold_rows<R: IdRows + ?Sized>(
                 *slot = None;
             }
         }
+        Ok(())
     })?;
-    drop(groups);
 
     // Without GROUP BY an empty input still forms one group.
     if keys.is_empty() && first.is_empty() {
         first.push(0);
+        if charge_scan {
+            charge(&groups, 1, &accs)?;
+        }
         accs.iter_mut().flatten().for_each(|acc| acc.grow(1));
     }
+    drop(groups);
     #[cfg(feature = "parallel")]
     let parallel = rows.len() >= PAR_THRESHOLD && first.len() > 1;
     #[cfg(not(feature = "parallel"))]
@@ -709,6 +754,15 @@ fn fold_rows<R: IdRows + ?Sized>(
                 resolve(graph, local, first.len(), parallel, |_, _, g| Ok(acc.finish(g)))?
             }
             None => {
+                if charge_scan {
+                    // The column is laid out alongside its group numbers,
+                    // with a start row and an end offset for each group.
+                    let cells = if plan.col.is_some() { rows.len() } else { 0 };
+                    budget::check_with_width(cells, 1)?;
+                    let offsets = first.len() * 2 * size_of::<u32>();
+                    budget::charge_scratch(number_bytes + cells * size_of::<Id>() + offsets);
+                    budget::check(0)?;
+                }
                 let (members, ends) = members(rows, plan.col, &numbers, first.len())?;
                 resolve(graph, local, first.len(), parallel, |work, local, g| {
                     let start = g.checked_sub(1).map_or(0, |before| ends[before]);
@@ -762,7 +816,7 @@ pub(super) fn try_group_rows(
     }
     let Some(plans) = plans(aggregates, |v| b.col(v)) else { return Ok(None) };
     let keys: Vec<Option<usize>> = group_vars.iter().map(|v| b.col(v)).collect();
-    fold_rows(graph, local, b.rows.as_slice(), &keys, &plans).map(Some)
+    fold_rows(graph, local, b.rows.as_slice(), &keys, &plans, false).map(Some)
 }
 
 /// Folds a single triple pattern from its index range, in the order the pattern's solutions
@@ -783,7 +837,6 @@ pub(super) fn try_group_scan(
     if local.substitute_exists_domains
         || trace::enabled()
         || view::default_is_empty()
-        || budget::working_set_limited()
         || has_quoted_triple_term(tp)
         || !allowed(local, 0)
     {
@@ -804,8 +857,15 @@ pub(super) fn try_group_scan(
     let order = scan.perm.order();
     let col = |v: &Variable| position(v).and_then(|p| order.iter().position(|&c| c == p));
     let plans = plans(aggregates, col).expect("the same aggregates");
+    if budget::working_set_limited() && plans.iter().any(|p| matches!(p.fold, Fold::Concat(_))) {
+        return Ok(None);
+    }
     let keys: Vec<Option<usize>> = group_vars.iter().map(col).collect();
-    let rows = fold_rows(graph, local, scan.rows.as_ref(), &keys, &plans)?;
+    if budget::keep_ordinary_plan() {
+        return Ok(None);
+    }
+    let rows = fold_rows(graph, local, scan.rows.as_ref(), &keys, &plans, budget::replanned())?;
+    budget::check_with_width(rows.len(), keys.len() + plans.len())?;
     let vars = group_vars.iter().chain(aggregates.iter().map(|(v, _)| v)).cloned().collect();
     Ok(Some(Bindings::unsorted(vars, rows)))
 }
@@ -814,4 +874,17 @@ pub(super) fn try_group_scan(
 thread_local! {
     /// The terms built on this thread.
     pub(super) static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[test]
+fn dense_group_table_checks_its_size_before_allocation() {
+    let rows = [[1, 1, 1], [8, 2, 2]];
+    let budget = crate::QueryBudget { max_bytes: Some(31), ..Default::default() };
+    budget::with_query_budget(&budget, Default::default(), true, || {
+        if !budget::keep_ordinary_plan() {
+            let result = Groups::new(&rows[..], &[0], true);
+            assert!(matches!(result, Err(e) if e.contains("max-bytes")));
+        }
+    });
 }

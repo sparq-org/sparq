@@ -38,6 +38,7 @@
 #   VIRTUOSO_QUERY_TIMEOUT per-HTTP-query cap, s       (default 60)
 #   VIRTUOSO_MIN_FREE_GB  abort load if free disk <    (default 10)
 #   VIRTUOSO_NAME         container name               (default virtuoso-srv-$$)
+#   SAME_BOX_MEMORY_MAX   Docker memory limit, no swap (default unset)
 #
 # OUTPUT TSV FORMAT (matches the harness's <name>\t<rows>\t<best_us>, like sparq/oxigraph):
 #   q01<TAB>1<TAB>4567.8          — rows + best wall micros over <iters> runs
@@ -74,14 +75,24 @@ CORPUS_FILE="$(basename "$CORPUS")"
 ENDPOINT="http://localhost:${VIRTUOSO_HTTP_PORT}/sparql"
 
 # ---- 0. pull the image (bounded) -------------------------------------------------------
-log "pulling $VIRTUOSO_IMAGE (<= ${VIRTUOSO_PULL_TIMEOUT}s)"
-sb_timed "$VIRTUOSO_PULL_TIMEOUT" docker pull -q "$VIRTUOSO_IMAGE" >/dev/null \
-  || log "pull failed/slow — continuing with any locally cached image"
+if [ "${SAME_BOX_PREPULLED:-0}" != 1 ]; then
+  log "pulling $VIRTUOSO_IMAGE (<= ${VIRTUOSO_PULL_TIMEOUT}s)"
+  sb_timed "$VIRTUOSO_PULL_TIMEOUT" docker pull -q "$VIRTUOSO_IMAGE" >/dev/null \
+    || log "pull failed/slow — continuing with any locally cached image"
+fi
 
 # ---- 1. START the server (mount the corpus dir read-only under /data) ------------------
 # DirsAllowed must include /data for the isql bulk loader (ld_dir) to read the corpus.
 log "starting Virtuoso container '$VIRTUOSO_NAME' (HTTP :$VIRTUOSO_HTTP_PORT, isql :$VIRTUOSO_ISQL_PORT)"
-sb_detach "$VIRTUOSO_PULL_TIMEOUT" rm --name "$VIRTUOSO_NAME" \
+server_options=()
+if [ -n "${SAME_BOX_MEMORY_MAX:-}" ]; then
+  server_options+=("--memory=$SAME_BOX_MEMORY_MAX" "--memory-swap=$SAME_BOX_MEMORY_MAX")
+fi
+if [ -n "${VIRTUOSO_SERVER_TIMEOUT:-}" ]; then
+  server_options+=(-e "VIRT_SPARQL_MaxQueryExecutionTime=$VIRTUOSO_SERVER_TIMEOUT"
+                   -e VIRT_SPARQL_ResultSetMaxRows=0 -e VIRT_SPARQL_HTTPAnytimeStatus=206)
+fi
+sb_detach "$VIRTUOSO_PULL_TIMEOUT" rm --name "$VIRTUOSO_NAME" "${server_options[@]}" \
   -p "${VIRTUOSO_HTTP_PORT}:8890" -p "${VIRTUOSO_ISQL_PORT}:1111" \
   -e "DBA_PASSWORD=$VIRTUOSO_PASSWORD" \
   -e "VIRT_Parameters_DirsAllowed=., /data, /opt/virtuoso-opensource/vad, /database" \
@@ -105,6 +116,7 @@ sb_timed "$VIRTUOSO_LOAD_TIMEOUT" "${ISQL[@]}" exec="$LOAD_SQL" >&2 || {
   [ "$rc" = 124 ] && die "bulk load hit the ${VIRTUOSO_LOAD_TIMEOUT}s timeout"
   die "bulk load failed (rc=$rc)"
 }
+sb_client "$ENDPOINT" "$VIRTUOSO_NAME"
 # sanity: the graph must have triples (a silent empty load would make every query 0)
 sb_timed "$VIRTUOSO_LOAD_TIMEOUT" "${ISQL[@]}" \
   exec="SPARQL SELECT COUNT(*) WHERE { GRAPH <${VIRTUOSO_GRAPH}> { ?s ?p ?o } };" \

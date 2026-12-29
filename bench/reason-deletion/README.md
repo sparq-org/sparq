@@ -37,7 +37,7 @@ REASONDEL_TIERS="small medium large" bash bench/reason-deletion/run.sh   # + nig
 1. `gen.sh <units>` → a deterministic LUBM-class synthetic ABox (`gen_reason_deletion.py`;
    1 unit = 1 athlete + 1 result = 8 triples; shared teams/games/events scale
    sub-linearly, like LUBM's departments-per-university).
-2. The **existing, unmodified** driver
+2. The benchmark driver
    `crates/sparq-reason/examples/incremental_olympics_bench.rs` runs on that corpus. The
    driver itself performs the randomized (fixed-seed xorshift) insert/delete batches over
    three workloads — RDFS (`MaterializedGraph`), OWL 2 RL mono + fixpoint
@@ -71,13 +71,10 @@ geometry (fixture constants), not measured performance.
   domain/range/subPropertyOf/inverseOf-typed properties) bound to the vocabulary the
   driver's TBox actually ranges over, so the closure is materially larger than the ABox
   and deletion has real re-derivation work.
-- **Round tier sizes (`sq-x58ow` fixed):** the driver's delete-sampler now mirrors
-  `MaterializedOwlGraph::triggers_rebuild` — it excludes the six TBox *predicates* AND
-  axiom-typing triples (`p == rdf:type` && an axiom-class object such as
-  `owl:TransitiveProperty`) AND occurrence-guarded ids — so no ABox delta can ever
-  spuriously take the rebuild path. Tier unit counts are therefore round (`3000`, not the
-  old draw-safe `3020`); the closure fixtures in `expected.tsv` are re-validated for the
-  new sizes.
+- **ABox sampling.** Before timing a batch, the driver deletes each candidate from
+  a separate single-triple OWL graph. It skips any deletion that increments the
+  reasoner's rebuild counter. The same rule applies to both workloads, including
+  axiom declarations and guarded identifiers in any triple position.
 - **Timing scope:** delta timings are single-shot (the driver measures one batch per
   size) and machine-dependent — comparative claims belong in envelope-carrying gathers
   on a quiet box, per `bench/CATALOG.md`. The RDFox/GraphDB competitor comparison is the

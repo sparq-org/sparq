@@ -60,6 +60,8 @@ let result = origin.query("SELECT * { ?s ?p ?o }", &QueryBudget::unlimited())?;
 
 - A request is one envelope: all its operations take effect or none. `None` means it had no effect
   and there is nothing to send. With a key, a request without effect still commits an empty envelope.
+- The origin resolves `IRI("x")` and `URI("x")` using the base in scope for each operation.
+  A `BASE` after `;` applies from that point onward.
 - The **key** makes a retry safe: the same request under it returns the first envelope, byte for byte,
   also after a restart or when history was pruned. Another request under it is
   `UpdateError::KeyReused`. Keys are kept until `retain_keys` drops them.

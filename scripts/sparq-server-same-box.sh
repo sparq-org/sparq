@@ -63,6 +63,7 @@ T_START=$(date +%s.%N)
 SRV_PID=$!
 
 sb_defer sb_stop_pid "$SRV_PID"
+sb_client "$ENDPOINT" "$SRV_PID"
 sb_wait_ready "$SPARQ_READY_TIMEOUT" 0.5 sb_pid_alive "$SRV_PID" "$SRV_LOG" sb_sparql_probe "$ENDPOINT"
 LOAD_S=$(awk "BEGIN{printf \"%.3f\", $(date +%s.%N) - $T_START}")
 printf '%s\n' "$LOAD_S" > "${OUT_TSV}.load_s"
