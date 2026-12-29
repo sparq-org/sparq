@@ -581,6 +581,11 @@ def zkrdf(specs):
         }
 
 
+def required(facts):
+    """The members without the optional ones, which only the hidden Groth16 method takes."""
+    return {m: need for m, need in facts["members"].items() if need}
+
+
 def exact(specs):
     src, col = specs["zksparql-exact-method"], specs["zk-columnar-credentials"]
     entry = src.requirement("EXACT-2")
@@ -602,7 +607,7 @@ def exact(specs):
         "salt": salted(src.requirement("EXACT-28")),
         "unmet": unmet(src),
         "hashes": {SHA256},
-        "members": {r[0]: True for r in table.rows},
+        "members": {r[0]: "Omitted if" not in r[1] for r in table.rows},
         "ranges": {"maxCredentials": (low, high)},
         "words": schema_words,
         "sources": [src, col],
@@ -620,6 +625,7 @@ def exact(specs):
         yield iri, facts | {
             "suites": {(profile, r[0], None): (checks, {("IssuerKeys", "revealed")}) for r in suites.rows},
             "words": [linkable_words],
+            "members": required(facts),
             "unmet": unmet(col),
             "sources": [src, col],
         }
@@ -637,6 +643,7 @@ def exact_pq(specs):
     checks = next(iter(base["suites"].values()))[0]
     yield IRI.search(entry).group(), base | {
         "suites": {k: (checks, m) for k, (_, m) in compatibility(src, "Columns").items()},
+        "members": required(base),
         "agreed": "For an agreed k" in commit,
         "salt": "fresh uniform field element b" in commit,
         "unmet": unmet(src),
@@ -924,19 +931,24 @@ def samples():
         change(columns, allowedTypes=[kind_iri, kind_iri]),
         change(columns, profile="algebra-bn254-v12"),
         change(columns, inProofHash=SHA256),
+        change(columns, pseudonym={"label": "", "uses": 1}),
+        change(columns, signedStatus={"maxAgeSeconds": 60, "lists": []}),
     ]
+    status = {"issuer": 0, "url": "https://issuer.example/status/1", "purpose": "revocation", "bits": 131072,
+              "asOf": 0, "expires": 1, "roots": "A" * 299, "signature": "0" * 128}
+    pseudonym = {"label": "vote 2027-03", "uses": 1}
     yield "exact-g16", (
-        [columns, change(columns, minCredentials=0, columnSchema=list(b"TEXTMAP1")), change(columns, maxCredentials=1)],
-        common + [change(columns, maxCredentials=0, minCredentials=0),
+        [columns, change(columns, minCredentials=0, columnSchema=list(b"TEXTMAP1")), change(columns, maxCredentials=1),
+         change(columns, pseudonym=pseudonym, signedStatus={"maxAgeSeconds": 60, "lists": [status]})],
+        common + [change(columns, pseudonym=change(pseudonym, uses=256)),
+                  change(columns, signedStatus={"maxAgeSeconds": 60, "lists": [change(status, purpose="message")]}),
+                  change(columns, maxCredentials=0, minCredentials=0),
                   change(columns, maxCredentials=3, minCredentials=4)],
     )
-    # The post-quantum method still names the previous profile of the exact method.
-    whir = change(columns, profile="algebra-bn254-v13")
     yield "exact-whir", (
-        [whir, change(whir, minCredentials=0, columnSchema=list(b"IRIPATH2")), change(whir, maxCredentials=4)],
-        [change(bad, profile=whir["profile"]) for bad in common if bad["profile"] == columns["profile"]]
-        + [columns, change(whir, maxCredentials=0, minCredentials=0),
-           change(whir, maxCredentials=3, minCredentials=4)],
+        [columns, change(columns, minCredentials=0, columnSchema=list(b"IRIPATH2")), change(columns, maxCredentials=4)],
+        common + [change(columns, maxCredentials=0, minCredentials=0),
+                  change(columns, maxCredentials=3, minCredentials=4)],
     )
     yield "exact-g16-linkable:compact", (
         [change(columns, minCredentials=2)],

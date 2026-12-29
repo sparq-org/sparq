@@ -474,7 +474,7 @@ orphan-proof self-terminate.
 - **Conclave (EuroSys'19):** N-party semi-honest hybrid MPC+cleartext; STP/hybrid
   annotations trade a *quantified* leak for ≥7× (often orders-of-magnitude); full TPC-H
   SF-10. Lesson: leakage-for-speed is real but must be a DECLARED bounded leak (RQ2a).
-- **Senate (USENIX'21):** N-party MALICIOUSLY secure (the standout); MPC-decomposition +
+- **Senate (USENIX'21):** N-party MPC with a malicious adversary. Decomposition +
   a planner that runs sub-circuits on party-subsets in parallel; up to 145× over prior
   malicious MPC. Lesson: malicious N-party relational analytics IS achievable, and
   decomposition+planning is what makes it tractable — directly relevant to sparq's
@@ -515,9 +515,8 @@ orphan-proof self-terminate.
 
 ### 6.3 The verdict (the realistic envelope of MPC+SPARQL)
 
-**Every published graph/SPARQL crypto system is semi-honest AND/OR confidentiality-only
-AND/OR conjunctive-only. Malicious-secure, attested-input, full-SPARQL federation has
-ZERO published instances.** The relational line (Senate/Secrecy/ORQ) shows malicious +
+**None of the graph/SPARQL systems reviewed here combines protection against malicious
+parties, attested inputs and full SPARQL federation.** The relational line (Senate/Secrecy/ORQ) shows malicious +
 multi-operator IS possible but at minutes-per-query on LAN with joins as the dominant
 cost, and it carries neither attestation (guarantee C) nor global-IRI keys. sparq's
 distinguishing bets — global IRIs as cross-credential join keys (vs node-local ids in

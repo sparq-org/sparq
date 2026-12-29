@@ -64,8 +64,8 @@ git_only = true
 
 # --- The locked version_group: the crates.io publish set ---------------------------
 # Every crates/* package without `publish = false` belongs here, and that is deliberately
-# the focused core (12 crates): the engine stack, reasoner, SHACL, HDT, the server and the
-# CLI. Every other workspace crate is `publish = false`. Optional features of these crates
+# the focused core (13 crates): the engine stack, reasoner, SHACL, HDT, the codec layer, the
+# server and the CLI. Every other workspace crate is `publish = false`. Optional features of these crates
 # that reach an unpublished crate (ZK, trust, policy, Solid authz, terse, ...) are removed
 # from the packaged manifests by `scripts/publish-strip.py`, so they are available from a
 # git build only. `scripts/release-interval-guard.py` derives and verifies the set and
@@ -84,6 +84,11 @@ changelog_path = "CHANGELOG.md"
 # [GPT-5.6] Exactly one tag for the locked workspace release; every other crate
 # inherits workspace.git_tag_enable = false.
 git_tag_enable = true
+
+[[package]]
+name = "sparq-codec"
+version_group = "sparq"
+changelog_path = "CHANGELOG.md"
 
 [[package]]
 name = "sparq-core"

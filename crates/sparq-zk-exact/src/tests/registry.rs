@@ -282,6 +282,15 @@ fn registry_admission() {
         label: "vote".into(),
         uses: 1,
     });
+    let shape = r.shape().unwrap();
+    for (pseudonym, signed) in [(true, false), (false, true)] {
+        let wrong = crate::admission::Shape {
+            pseudonym,
+            signed,
+            ..shape.clone()
+        };
+        assert!(matches!(wrong.check(), Err(Error::Capacity)));
+    }
     let mut listed = r.clone();
     listed.checks.signed_status = Some(crate::SignedStatus {
         max_age_seconds: 1,
@@ -797,6 +806,9 @@ fn registry_proofs_verify_and_bind_everything() {
     later.query = later.query.replace("2009-05-23", "2009-05-24");
     let later = keyed(later);
     assert!(verify(&later, &yes).is_err());
+    let mut extra = yes.clone();
+    extra.pseudonym = Some([0; 32]);
+    assert!(matches!(verify(&r, &extra), Err(Error::Encoding)));
     // A verifier that lists only the other issuer rejects; so does one that
     // lists a different root of the same issuer.
     let only_two = keyed(pq_request(vec![issuers[1].clone()], QUERY));
@@ -1084,9 +1096,6 @@ fn registry_bench() {
             prove_ms.push(t.elapsed().as_secs_f64() * 1e3);
             let t = Instant::now();
             crate::pq::verify(&r, &e).unwrap();
-            let mut extra = e.clone();
-            extra.pseudonym = Some([0; 32]);
-            assert_eq!(crate::pq::verify(&r, &extra), Err(Error::Encoding));
             verify_ms.push(t.elapsed().as_secs_f64() * 1e3);
             bytes = e.proof.len();
         }

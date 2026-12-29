@@ -30,38 +30,6 @@ use sparq_core::Graph;
 use std::io::Write;
 use std::path::Path;
 
-/// The compression container to wrap the written `.hdt` bytes in, chosen by the
-/// OUTPUT path's extension (the write side, unlike the read side, cannot sniff
-/// content that does not exist yet — so it honours the file name the caller chose).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OutContainer {
-    /// `.hdt.gz`
-    Gzip,
-    /// `.hdt.zst`
-    Zstd,
-    /// `.hdt.bz2`
-    Bzip2,
-    /// bare `.hdt` (any other extension)
-    None,
-}
-
-/// Picks the output container from the path's final extension. Recognises the same
-/// `.gz` / `.zst` / `.bz2` suffixes the reader sniffs by magic bytes; anything else
-/// (including a bare `.hdt`) writes an uncompressed archive.
-fn out_container(path: &Path) -> OutContainer {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("gz") => OutContainer::Gzip,
-        Some("zst") | Some("zstd") => OutContainer::Zstd,
-        Some("bz2") => OutContainer::Bzip2,
-        _ => OutContainer::None,
-    }
-}
-
 /// Saves a sparq [`Graph`] as an HDT archive at `path`.
 ///
 /// The on-disk layout is the standard HDT v1.0 (FourSectionDictionary with Plain
@@ -81,29 +49,8 @@ fn out_container(path: &Path) -> OutContainer {
 pub fn save(graph: &Graph, path: impl AsRef<Path>) -> Result<(), Error> {
     let path = path.as_ref();
     let file = std::io::BufWriter::new(std::fs::File::create(path)?);
-    match out_container(path) {
-        OutContainer::None => {
-            let mut w = file;
-            crate::encode::write_hdt(graph, &mut w)?;
-            w.flush()?;
-        }
-        OutContainer::Gzip => {
-            let mut w = flate2::write::GzEncoder::new(file, flate2::Compression::default());
-            crate::encode::write_hdt(graph, &mut w)?;
-            w.finish()?.flush()?;
-        }
-        OutContainer::Zstd => {
-            let mut w = zstd::stream::write::Encoder::new(file, 3)
-                .map_err(Error::Io)?
-                .auto_finish();
-            crate::encode::write_hdt(graph, &mut w)?;
-            w.flush()?;
-        }
-        OutContainer::Bzip2 => {
-            let mut w = bzip2::write::BzEncoder::new(file, bzip2::Compression::default());
-            crate::encode::write_hdt(graph, &mut w)?;
-            w.finish()?.flush()?;
-        }
-    }
+    let mut w = sparq_codec::Writer::new(file, sparq_codec::Codec::from_path(path))?;
+    crate::encode::write_hdt(graph, &mut w)?;
+    w.finish()?.flush()?;
     Ok(())
 }
