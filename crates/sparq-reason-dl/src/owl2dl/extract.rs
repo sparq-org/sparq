@@ -1879,8 +1879,14 @@ impl<'a> Extractor<'a> {
         }
         for (i, &[s, p, o]) in self.triples.iter().enumerate() {
             if all.contains(&o) && !(p == v.annotated_source && nested_ids.contains(&s)) {
+                // Table 10 rules this out for `owl:Annotation` nodes only.
+                let kind = if nested_ids.contains(&o) {
+                    ExtractErrorKind::Malformed
+                } else {
+                    ExtractErrorKind::Unsupported
+                };
                 return Err(self.err(
-                    ExtractErrorKind::Malformed,
+                    kind,
                     "a reification node is referenced outside its annotations",
                     &[i],
                 ));
@@ -2172,6 +2178,8 @@ impl<'a> Extractor<'a> {
     fn deprecated(&mut self, s: Id, i: usize) {
         let p = self.v.owl_deprecated;
         if p == NO_ID {
+            // Still the main triple of an axiom, so a reification may annotate it.
+            self.mains.insert(i);
             self.consume(i);
             let source = self.src(&[i]);
             self.out.unrepresented.push(ExtractNote {

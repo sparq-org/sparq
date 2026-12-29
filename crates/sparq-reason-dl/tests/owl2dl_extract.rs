@@ -1465,7 +1465,7 @@ fn reification_nodes_are_blank_and_isolated() {
         :a a owl:NamedIndividual ; :p _:r .
     "#,
     ));
-    assert_eq!(e.kind, ExtractErrorKind::Malformed);
+    assert_eq!(e.kind, ExtractErrorKind::Unsupported);
     // A nested annotation may name the reification node as its source.
     ok(&with_decls(
         r#"
@@ -1773,4 +1773,18 @@ fn overlapping_mapping_patterns_are_not_evidence_against_membership() {
     ] {
         assert_eq!(err(body).kind, ExtractErrorKind::Unsupported, "{body}");
     }
+}
+
+#[test]
+fn an_annotated_deprecation_reads_the_same_with_and_without_the_property_in_the_dictionary() {
+    let body = ":A a owl:Class, owl:DeprecatedClass . [ a owl:Axiom ; owl:annotatedSource :A ; owl:annotatedProperty rdf:type ; owl:annotatedTarget owl:DeprecatedClass ; rdfs:comment \"c\" ] .";
+    let (_, _, o) = ok(body);
+    assert_eq!(o.unrepresented.len(), 1);
+    assert_eq!(o.annotations.len(), 1);
+    let (_, _, o) = ok(&format!("{body} :B owl:deprecated true ."));
+    assert!(o.unrepresented.is_empty());
+    assert_eq!(o.annotations.len(), 1);
+    // A reification of an owl:Annotation node still cannot be referenced elsewhere.
+    let nested = ":o a owl:Ontology ; rdfs:label \"l\" . _:x a owl:Annotation ; owl:annotatedSource :o ; owl:annotatedProperty rdfs:label ; owl:annotatedTarget \"l\" ; rdfs:comment \"c\" . :i rdfs:seeAlso _:x .";
+    assert_eq!(err(nested).kind, ExtractErrorKind::Malformed);
 }
