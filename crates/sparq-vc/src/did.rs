@@ -29,10 +29,10 @@
 //! - **`did:web`** (`DidWebResolver`, `did-web` feature) — **document-fetched,
 //!   host-rooted.** The DID maps to an `https://` URL serving a DID document; the key
 //!   is read from a verification method. The root of trust is **whoever controls the
-//!   host + its TLS**. The HTTP fetch is **not** performed here — the caller supplies
-//!   a `DidDocumentFetcher` (a `did-web`-feature item), so this crate ships no HTTP
-//!   client and stays
-//!   offline-testable.
+//!   host + its TLS**. The key must belong to the exact verification method named, listed
+//!   by the document for the proof's purpose. The HTTP fetch is **not** performed here —
+//!   the caller supplies a `DidDocumentFetcher` (a `did-web`-feature item), so this crate
+//!   ships no HTTP client and stays offline-testable.
 
 use ed25519_dalek::VerifyingKey;
 
@@ -54,13 +54,15 @@ pub struct Did {
 impl Did {
     /// Parse a DID string or a `verificationMethod` IRI. A trailing `#fragment`
     /// (the verification-method id) is stripped — the DID it refers to is what
-    /// resolves. Returns `None` if the string is not `did:<method>:<id>`.
+    /// resolves. Returns `None` if the string is not `did:<method>:<id>` with a
+    /// lowercase or numeric method name.
     pub fn parse(s: &str) -> Option<Did> {
         let rest = s.strip_prefix("did:")?;
         // Strip a verificationMethod fragment if present.
         let rest = rest.split('#').next().unwrap_or(rest);
         let (method, id) = rest.split_once(':')?;
-        if method.is_empty() || id.is_empty() {
+        let method_char = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        if method.is_empty() || id.is_empty() || !method.bytes().all(method_char) {
             return None;
         }
         Some(Did {
@@ -88,7 +90,8 @@ pub enum DidError {
     BadKeyMaterial(String),
     /// A `did:web` document fetch failed (the pluggable fetcher returned an error).
     FetchFailed(String),
-    /// A `did:web` document carried no usable Ed25519 verification method.
+    /// A `did:web` document carried no usable key for the named verification method and
+    /// proof purpose. Carries the DID and the reason.
     NoIssuerKey(String),
 }
 
@@ -99,23 +102,29 @@ impl std::fmt::Display for DidError {
             DidError::UnsupportedMethod(m) => write!(f, "unsupported DID method: {}", m),
             DidError::BadKeyMaterial(s) => write!(f, "bad key material: {}", s),
             DidError::FetchFailed(e) => write!(f, "did:web document fetch failed: {}", e),
-            DidError::NoIssuerKey(s) => write!(f, "no usable Ed25519 verification method: {}", s),
+            DidError::NoIssuerKey(s) => write!(f, "no usable verification method: {}", s),
         }
     }
 }
 
 impl std::error::Error for DidError {}
 
-/// A pluggable DID resolver: map a DID to the Ed25519 [`VerifyingKey`] the
-/// `eddsa-rdfc-2022` verify checks against.
+/// A pluggable DID resolver: map a verification method to the Ed25519 [`VerifyingKey`]
+/// the `eddsa-rdfc-2022` verify checks against.
 pub trait DidResolver {
-    /// Resolve a parsed [`Did`] to its Ed25519 verifying key.
-    fn resolve(&self, did: &Did) -> Result<VerifyingKey, DidError>;
+    /// Resolve the complete `verificationMethod` IRI, including any fragment, for a proof
+    /// whose `proofPurpose` is `proof_purpose` (a compact term such as `assertionMethod`,
+    /// or its absolute IRI). An implementation backed by a DID document or a key table
+    /// must refuse a method its controller has not authorized for that purpose.
+    fn resolve_method(
+        &self,
+        verification_method: &str,
+        proof_purpose: &str,
+    ) -> Result<VerifyingKey, DidError>;
 
-    /// Resolve a DID string or `verificationMethod` IRI directly.
-    fn resolve_str(&self, s: &str) -> Result<VerifyingKey, DidError> {
-        let did = Did::parse(s).ok_or_else(|| DidError::Malformed(s.to_string()))?;
-        self.resolve(&did)
+    /// [`resolve_method`](Self::resolve_method) for the `assertionMethod` purpose.
+    fn resolve_str(&self, verification_method: &str) -> Result<VerifyingKey, DidError> {
+        self.resolve_method(verification_method, "assertionMethod")
     }
 }
 
@@ -152,31 +161,43 @@ pub fn decode_mldsa44_multikey(value: &str) -> Result<[u8; crate::mldsa::KEY_BYT
         .map_err(|_| bad())
 }
 
+/// The method-specific id of a bare `did:key`, or of a `did:key` URL whose fragment
+/// repeats that id. The did:key document names no other signature verification method.
+///
+/// The caller decodes the id with the key encoding of its own suite.
+pub fn did_key_method_id(method: &str) -> Result<String, DidError> {
+    let did = Did::parse(method).ok_or_else(|| DidError::Malformed(method.into()))?;
+    if did.method != "key" {
+        return Err(DidError::UnsupportedMethod(did.method));
+    }
+    if method
+        .split_once('#')
+        .is_some_and(|(_, id)| id != did.method_specific_id)
+    {
+        return Err(DidError::BadKeyMaterial(
+            "mismatched did:key fragment".into(),
+        ));
+    }
+    Ok(did.method_specific_id)
+}
+
 impl MlDsa44Resolver for DidKeyResolver {
     /// Resolve the FPWD bare `did:key` or its matching Multikey fragment offline.
     fn resolve_mldsa44(&self, method: &str) -> Result<[u8; crate::mldsa::KEY_BYTES], DidError> {
-        let did = Did::parse(method).ok_or_else(|| DidError::Malformed(method.into()))?;
-        if did.method != "key" {
-            return Err(DidError::UnsupportedMethod(did.method));
-        }
-        if method
-            .split_once('#')
-            .is_some_and(|(_, id)| id != did.method_specific_id)
-        {
-            return Err(DidError::BadKeyMaterial(
-                "mismatched did:key fragment".into(),
-            ));
-        }
-        decode_mldsa44_multikey(&did.method_specific_id)
+        decode_mldsa44_multikey(&did_key_method_id(method)?)
     }
 }
 
 impl DidResolver for DidKeyResolver {
-    fn resolve(&self, did: &Did) -> Result<VerifyingKey, DidError> {
-        if did.method != "key" {
-            return Err(DidError::UnsupportedMethod(did.method.clone()));
-        }
-        decode_did_key_id(&did.method_specific_id)
+    /// Resolve a bare `did:key` or its matching fragment offline. A `did:key` document
+    /// lists its one signature key for every signing relationship, so the purpose does
+    /// not select a key.
+    fn resolve_method(
+        &self,
+        verification_method: &str,
+        _proof_purpose: &str,
+    ) -> Result<VerifyingKey, DidError> {
+        decode_did_key_id(&did_key_method_id(verification_method)?)
     }
 }
 
@@ -233,19 +254,30 @@ pub trait DidDocumentFetcher {
 }
 
 /// The `did:web` resolver over a pluggable [`DidDocumentFetcher`]. Maps the DID to
-/// its `https://` document URL (W3C `did:web` method), fetches it, and extracts the
-/// first standard Ed25519 verification method.
+/// its `https://` document URL (W3C `did:web` method), fetches it, and reads the one
+/// verification method that the proof names.
+///
+/// See [`verification_method`](Self::verification_method) for the checks.
 #[cfg(feature = "did-web")]
 #[cfg_attr(docsrs, doc(cfg(feature = "did-web")))]
 pub struct DidWebResolver<F: DidDocumentFetcher> {
     fetcher: F,
+    now: Option<String>,
 }
 
 #[cfg(feature = "did-web")]
 impl<F: DidDocumentFetcher> DidWebResolver<F> {
-    /// Build a `did:web` resolver over the given fetcher.
+    /// Build a `did:web` resolver over the given fetcher. It compares the `expires` and
+    /// `revoked` times of a verification method with the system clock.
     pub fn new(fetcher: F) -> Self {
-        DidWebResolver { fetcher }
+        DidWebResolver { fetcher, now: None }
+    }
+
+    /// Compare `expires` and `revoked` with this `xsd:dateTimeStamp` instead of the system
+    /// clock. Needed on targets without a clock, where such a method is otherwise refused.
+    pub fn at(mut self, now: impl Into<String>) -> Self {
+        self.now = Some(now.into());
+        self
     }
 
     /// Map a `did:web` method-specific id to its document URL per the method spec:
@@ -253,84 +285,181 @@ impl<F: DidDocumentFetcher> DidWebResolver<F> {
     /// segments become a `/`-separated path. A bare-host DID (`did:web:example.com`)
     /// resolves to `https://example.com/.well-known/did.json`; a pathful DID
     /// (`did:web:example.com:user:alice`) resolves to
-    /// `https://example.com/user/alice/did.json`. Returns `None` for an
-    /// empty/invalid id.
+    /// `https://example.com/user/alice/did.json`.
+    ///
+    /// Returns `None` for an invalid id. The authority must be a domain name (not an IP
+    /// address) and an optional port, whose separator may be spelled `%3A` or `%3a`. A path
+    /// segment may use only DID identifier characters, and must not decode to a dot segment
+    /// or contain an encoded `/`, `\`, `?`, `#`, `@` or control character.
     pub fn document_url(id: &str) -> Option<String> {
-        if id.is_empty() {
-            return None;
-        }
         let mut parts = id.split(':');
-        let authority = parts.next()?;
-        if authority.is_empty() {
-            return None;
-        }
-        // `%3A` in the authority is a port separator per the spec.
-        let authority = authority.replace("%3A", ":");
-        let path_segments: Vec<&str> = parts.collect();
-        if path_segments.iter().any(|s| s.is_empty()) {
-            return None; // a `::` empty path segment is malformed
-        }
-        if path_segments.is_empty() {
-            // Positional args (CodeQL rust/unused-variable false-positive avoidance).
-            Some(format!("https://{}/.well-known/did.json", authority))
+        let authority = did_web_authority(parts.next()?)?;
+        let path = parts
+            .map(|segment| did_web_segment(segment).then_some(segment))
+            .collect::<Option<Vec<_>>>()?;
+        // Positional args (CodeQL rust/unused-variable false-positive avoidance).
+        Some(if path.is_empty() {
+            format!("https://{}/.well-known/did.json", authority)
         } else {
-            Some(format!(
-                "https://{}/{}/did.json",
-                authority,
-                path_segments.join("/")
-            ))
-        }
+            format!("https://{}/{}/did.json", authority, path.join("/"))
+        })
     }
+
+    /// Fetch the DID document and return the JSON object of the verification method that
+    /// `method` names, once it is authorized for `proof_purpose`. Callers read the key
+    /// material of their own suite from it.
+    ///
+    /// `method` must be a `did:web` URL with a fragment. The document's `id` must be the
+    /// DID, and its relationship for the purpose must list the method, by reference or
+    /// embedded. Exactly one method object may carry that id, its `controller` must be the
+    /// DID, and the clock must be before its `expires` and `revoked` times, if any.
+    pub fn verification_method(
+        &self,
+        method: &str,
+        proof_purpose: &str,
+    ) -> Result<serde_json::Value, DidError> {
+        use serde_json::Value;
+        let did = Did::parse(method).ok_or_else(|| DidError::Malformed(method.into()))?;
+        if did.method != "web" {
+            return Err(DidError::UnsupportedMethod(did.method));
+        }
+        let url = Self::document_url(&did.method_specific_id)
+            .ok_or_else(|| DidError::Malformed(did.to_did_string()))?;
+        let did = did.to_did_string();
+        let refuse = |reason: &str| DidError::NoIssuerKey(format!("{}: {}", did, reason));
+        if !method.split_once('#').is_some_and(|(_, id)| !id.is_empty()) {
+            return Err(refuse("the DID URL names no verification method"));
+        }
+        let relationship = crate::proof_options::purpose_term(proof_purpose)
+            .ok_or_else(|| refuse("the proof purpose is not a verification relationship"))?;
+
+        let document = self.fetcher.fetch(&url).map_err(DidError::FetchFailed)?;
+        let document: Value =
+            serde_json::from_str(&document).map_err(|e| refuse(&e.to_string()))?;
+        if document["id"] != did {
+            return Err(refuse("the document id is not the DID"));
+        }
+        // A method or reference may be spelled relative to the document id.
+        let names_method = |entry: &&Value| {
+            entry.as_str().or(entry["id"].as_str()).is_some_and(|id| {
+                id == method || (id.starts_with('#') && method.strip_prefix(&did) == Some(id))
+            })
+        };
+        let entries = |key: &str| document[key].as_array().into_iter().flatten();
+        if !entries(relationship).any(|entry| names_method(&entry)) {
+            return Err(refuse("the method is not listed for the proof purpose"));
+        }
+        let mut methods = entries("verificationMethod")
+            .chain(entries(relationship))
+            .filter(|entry| entry.is_object())
+            .filter(names_method);
+        let (Some(found), None) = (methods.next(), methods.next()) else {
+            return Err(refuse("expected one object for the method"));
+        };
+        if found["controller"] != did {
+            return Err(refuse("the method controller is not the DID"));
+        }
+        for end in ["expires", "revoked"] {
+            let Some(until) = found.get(end) else {
+                continue;
+            };
+            let now = self.now.clone().or_else(system_now);
+            let current = until.as_str().zip(now).is_some_and(|(until, now)| {
+                crate::proof_options::check_validity(&now, None, Some(until)).is_ok()
+            });
+            if !current {
+                return Err(refuse("the method is expired or revoked"));
+            }
+        }
+        Ok(found.clone())
+    }
+}
+
+/// The system time as an `xsd:dateTimeStamp`, or `None` on a target without a clock.
+#[cfg(feature = "did-web")]
+fn system_now() -> Option<String> {
+    // `SystemTime::now` panics on wasm32-unknown-unknown.
+    if cfg!(all(target_family = "wasm", target_os = "unknown")) {
+        return None;
+    }
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let seconds = i64::try_from(since.ok()?.as_secs()).ok()?;
+    Some(sparq_core::civil::format_utc(seconds))
+}
+
+/// The URL authority of a `did:web` id: a domain name and an optional encoded port.
+#[cfg(feature = "did-web")]
+fn did_web_authority(encoded: &str) -> Option<String> {
+    let (host, port) = match encoded.split_once('%') {
+        Some((host, rest)) => (
+            host,
+            Some(rest.strip_prefix("3A").or(rest.strip_prefix("3a"))?),
+        ),
+        None => (encoded, None),
+    };
+    let label = |l: &str| {
+        !l.is_empty()
+            && l.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    };
+    // A numeric last label makes the host an IPv4 address in URL parsing.
+    let last = host.rsplit('.').next()?;
+    let numeric = last.bytes().all(|b| b.is_ascii_digit())
+        || last
+            .strip_prefix("0x")
+            .or(last.strip_prefix("0X"))
+            .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    if numeric || !host.split('.').all(label) {
+        return None;
+    }
+    let Some(port) = port else {
+        return Some(host.to_string());
+    };
+    if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().ok()? == 0 {
+        return None;
+    }
+    Some(format!("{}:{}", host, port))
+}
+
+/// Whether a `did:web` path segment is safe to place between `/` separators.
+#[cfg(feature = "did-web")]
+fn did_web_segment(segment: &str) -> bool {
+    let mut decoded = Vec::new();
+    let mut bytes = segment.bytes();
+    while let Some(b) = bytes.next() {
+        decoded.push(match b {
+            b'%' => {
+                let mut digit = || (bytes.next()? as char).to_digit(16);
+                let (Some(hi), Some(lo)) = (digit(), digit()) else {
+                    return false;
+                };
+                let b = (hi * 16 + lo) as u8;
+                if b.is_ascii_control() || br"/\?#@".contains(&b) {
+                    return false;
+                }
+                b
+            }
+            b if b.is_ascii_alphanumeric() || b"-._".contains(&b) => b,
+            _ => return false,
+        });
+    }
+    !matches!(decoded.as_slice(), b"" | b"." | b"..")
 }
 
 #[cfg(feature = "did-web")]
 impl<F: DidDocumentFetcher> DidResolver for DidWebResolver<F> {
-    fn resolve(&self, did: &Did) -> Result<VerifyingKey, DidError> {
-        if did.method != "web" {
-            return Err(DidError::UnsupportedMethod(did.method.clone()));
-        }
-        let url = Self::document_url(&did.method_specific_id)
-            .ok_or_else(|| DidError::Malformed(did.to_did_string()))?;
-        let doc = self.fetcher.fetch(&url).map_err(DidError::FetchFailed)?;
-        extract_ed25519_key_from_doc(&doc, &did.to_did_string())
+    /// The standard Ed25519 `publicKeyMultibase` (`z`-base58btc over `0xed01`) of the
+    /// [`verification_method`](Self::verification_method).
+    fn resolve_method(
+        &self,
+        verification_method: &str,
+        proof_purpose: &str,
+    ) -> Result<VerifyingKey, DidError> {
+        let found = self.verification_method(verification_method, proof_purpose)?;
+        let key = found["publicKeyMultibase"].as_str().unwrap_or_default();
+        decode_did_key_id(key)
+            .map_err(|e| DidError::NoIssuerKey(format!("{}: {}", verification_method, e)))
     }
-}
-
-/// Extract the first standard Ed25519 [`VerifyingKey`] from a `did:web` DID
-/// document (JSON). The document must carry a verification method whose
-/// `publicKeyMultibase` is the standard `did:key`-style `z`-base58btc/`0xed01`
-/// encoding. The first verification method that decodes to a valid Ed25519 key
-/// wins; if none do, this fails closed with [`DidError::NoIssuerKey`].
-#[cfg(feature = "did-web")]
-fn extract_ed25519_key_from_doc(doc: &str, did: &str) -> Result<VerifyingKey, DidError> {
-    let value: serde_json::Value =
-        serde_json::from_str(doc).map_err(|e| DidError::NoIssuerKey(format!("{}: {}", did, e)))?;
-    for m in collect_verification_methods(&value) {
-        if let Some(mb) = m.get("publicKeyMultibase").and_then(|v| v.as_str()) {
-            if let Ok(vk) = decode_did_key_id(mb) {
-                return Ok(vk);
-            }
-        }
-    }
-    Err(DidError::NoIssuerKey(did.to_string()))
-}
-
-/// Collect candidate verification-method JSON objects from a DID document: the
-/// embedded objects under `verificationMethod` plus any embedded under
-/// `assertionMethod`.
-#[cfg(feature = "did-web")]
-fn collect_verification_methods(doc: &serde_json::Value) -> Vec<&serde_json::Value> {
-    let mut out = Vec::new();
-    for key in ["verificationMethod", "assertionMethod"] {
-        if let Some(arr) = doc.get(key).and_then(|v| v.as_array()) {
-            for m in arr {
-                if m.is_object() {
-                    out.push(m);
-                }
-            }
-        }
-    }
-    out
 }
 
 // --- minimal multicodec varint (no extra deps — lean-core rule) -------------
@@ -392,7 +521,7 @@ mod tests {
         );
         let parsed = Did::parse(&did).unwrap();
         assert_eq!(parsed.method, "key");
-        let resolved = DidKeyResolver.resolve(&parsed).unwrap();
+        let resolved = DidKeyResolver.resolve_str(&did).unwrap();
         assert_eq!(resolved.as_bytes(), vk.as_bytes());
     }
 
@@ -418,6 +547,19 @@ mod tests {
     }
 
     #[test]
+    fn did_key_fragment_must_repeat_the_key() {
+        let did = did_key_for(&test_vk());
+        let other = did_key_for(&DalekSigningKey::from_bytes(&[8; 32]).verifying_key());
+        for fragment in ["", "key-1", other.strip_prefix("did:key:").unwrap()] {
+            assert!(matches!(
+                DidKeyResolver.resolve_str(&format!("{did}#{fragment}")),
+                Err(DidError::BadKeyMaterial(_))
+            ));
+        }
+        assert!(DidKeyResolver.resolve_str(&did).is_ok());
+    }
+
+    #[test]
     fn rejects_non_ed25519_multicodec() {
         // 0xec01 is X25519 (a key-agreement key), not Ed25519 — must fail closed.
         let mut payload = encode_varint(0xec);
@@ -432,6 +574,7 @@ mod tests {
         assert!(Did::parse("not-a-did").is_none());
         assert!(Did::parse("did:key:").is_none());
         assert!(Did::parse("did::z6Mk").is_none());
+        assert!(Did::parse("did:KEY:z6Mk").is_none());
     }
 
     #[cfg(feature = "did-web")]
@@ -449,7 +592,46 @@ mod tests {
             DidWebResolver::<DummyFetcher>::document_url("example.com%3A8443").unwrap(),
             "https://example.com:8443/.well-known/did.json"
         );
-        assert!(DidWebResolver::<DummyFetcher>::document_url("example.com::x").is_none());
+        assert_eq!(
+            DidWebResolver::<DummyFetcher>::document_url("example.com%3a8443:a%20b").unwrap(),
+            "https://example.com:8443/a%20b/did.json"
+        );
+        for id in [
+            "",
+            "example.com::x",
+            "example.com:",
+            "a@example.com",
+            "a%40example.com",
+            "example.com/x",
+            "example.com%2Fx",
+            "example.com?x",
+            "example.com%3Fx",
+            "example.com%23x",
+            "example.com%5Cx",
+            "example.com%3A",
+            "example.com%3A0",
+            "example.com%3A65536",
+            "example.com%3A+80",
+            "example.com%3A80%3A80",
+            "example.com%3A80@other.example",
+            "example..com",
+            "127.0.0.1",
+            "0x7f000001",
+            "example.com:..",
+            "example.com:%2e%2E",
+            "example.com:a%2Fb",
+            "example.com:a/b",
+            "example.com:a?b",
+            "example.com:a%3Fb",
+            "example.com:a%0Ab",
+            "example.com:a%2",
+        ] {
+            assert_eq!(
+                DidWebResolver::<DummyFetcher>::document_url(id),
+                None,
+                "{id}"
+            );
+        }
     }
 
     #[cfg(feature = "did-web")]
@@ -462,33 +644,127 @@ mod tests {
     }
 
     #[cfg(feature = "did-web")]
-    #[test]
-    fn did_web_extracts_ed25519_multibase() {
-        let vk = test_vk();
-        let mb = did_key_for(&vk)
-            .strip_prefix("did:key:")
-            .unwrap()
-            .to_string();
-        let doc = format!(
-            r#"{{"id":"did:web:example.com","verificationMethod":[
-                {{"id":"did:web:example.com#k","type":"Ed25519VerificationKey2020",
-                  "publicKeyMultibase":"{mb}"}}]}}"#
-        );
-        let resolver = DidWebResolver::new(DummyFetcher(doc));
-        let did = Did::parse("did:web:example.com").unwrap();
-        let resolved = resolver.resolve(&did).unwrap();
-        assert_eq!(resolved.as_bytes(), vk.as_bytes());
+    const WEB: &str = "did:web:example.com";
+
+    /// A document listing `#other` before `#k`, with `#k` for assertions only.
+    #[cfg(feature = "did-web")]
+    fn web_document() -> serde_json::Value {
+        let method = |id: &str, seed: u8| {
+            let did = did_key_for(&DalekSigningKey::from_bytes(&[seed; 32]).verifying_key());
+            serde_json::json!({
+                "id": format!("{WEB}#{id}"), "type": "Multikey", "controller": WEB,
+                "publicKeyMultibase": did.strip_prefix("did:key:").unwrap()
+            })
+        };
+        serde_json::json!({
+            "id": WEB,
+            "verificationMethod": [method("other", 8), method("k", 7)],
+            "authentication": [format!("{WEB}#other")],
+            "assertionMethod": [format!("{WEB}#k")]
+        })
+    }
+
+    #[cfg(feature = "did-web")]
+    fn resolve_web(
+        document: &serde_json::Value,
+        method: &str,
+        purpose: &str,
+    ) -> Result<VerifyingKey, DidError> {
+        DidWebResolver::new(DummyFetcher(document.to_string()))
+            .at("2026-01-01T00:00:00Z")
+            .resolve_method(method, purpose)
     }
 
     #[cfg(feature = "did-web")]
     #[test]
-    fn did_web_no_key_fails_closed() {
-        let doc = r#"{"id":"did:web:example.com","verificationMethod":[]}"#.to_string();
-        let resolver = DidWebResolver::new(DummyFetcher(doc));
-        let did = Did::parse("did:web:example.com").unwrap();
-        assert!(matches!(
-            resolver.resolve(&did),
-            Err(DidError::NoIssuerKey(_))
-        ));
+    fn did_web_selects_the_named_method_for_the_purpose() {
+        let doc = web_document();
+        let k = format!("{WEB}#k");
+        for purpose in [
+            "assertionMethod",
+            "https://w3id.org/security#assertionMethod",
+        ] {
+            assert_eq!(resolve_web(&doc, &k, purpose).unwrap(), test_vk());
+        }
+        assert_ne!(
+            resolve_web(&doc, &format!("{WEB}#other"), "authentication").unwrap(),
+            test_vk()
+        );
+        // Relative ids and an embedded method are equivalent spellings.
+        let mut relative = doc.clone();
+        relative["verificationMethod"][1]["id"] = "#k".into();
+        relative["assertionMethod"][0] = "#k".into();
+        assert_eq!(
+            resolve_web(&relative, &k, "assertionMethod").unwrap(),
+            test_vk()
+        );
+        let mut embedded = doc.clone();
+        embedded["assertionMethod"][0] = doc["verificationMethod"][1].clone();
+        embedded["verificationMethod"] = serde_json::json!([]);
+        assert_eq!(
+            resolve_web(&embedded, &k, "assertionMethod").unwrap(),
+            test_vk()
+        );
+    }
+
+    #[cfg(feature = "did-web")]
+    #[test]
+    fn did_web_refuses_a_method_not_authorized_for_the_purpose() {
+        let doc = web_document();
+        for (method, purpose) in [
+            ("did:web:example.com", "assertionMethod"),
+            ("did:web:example.com#", "assertionMethod"),
+            ("did:web:example.com#other", "assertionMethod"),
+            ("did:web:example.com#missing", "assertionMethod"),
+            ("did:web:example.com#k", "authentication"),
+            ("did:web:example.com#k", "keyAgreement"),
+            ("did:web:example.com#k", "urn:purpose"),
+            ("did:web:other.example#k", "assertionMethod"),
+        ] {
+            assert!(
+                matches!(
+                    resolve_web(&doc, method, purpose),
+                    Err(DidError::NoIssuerKey(_))
+                ),
+                "{method} {purpose}"
+            );
+        }
+    }
+
+    #[cfg(feature = "did-web")]
+    #[test]
+    fn did_web_refuses_an_unusable_method_object() {
+        let refused = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut doc = web_document();
+            change(&mut doc);
+            assert!(
+                matches!(
+                    resolve_web(&doc, &format!("{WEB}#k"), "assertionMethod"),
+                    Err(DidError::NoIssuerKey(_))
+                ),
+                "{doc}"
+            );
+        };
+        refused(&|d| d["id"] = "did:web:other.example".into());
+        refused(&|d| d["id"] = serde_json::Value::Null);
+        refused(&|d| d["verificationMethod"] = serde_json::json!([]));
+        refused(&|d| d["verificationMethod"][0]["id"] = format!("{WEB}#k").into());
+        refused(&|d| d["verificationMethod"][1]["controller"] = "did:web:other.example".into());
+        refused(&|d| d["verificationMethod"][1]["controller"] = serde_json::Value::Null);
+        refused(&|d| d["verificationMethod"][1]["publicKeyMultibase"] = "z6Mk".into());
+        for end in ["expires", "revoked"] {
+            for time in ["2025-12-31T23:59:59Z", "2026-01-01T00:00:00Z", "2027-01-01"] {
+                refused(&|d| d["verificationMethod"][1][end] = time.into());
+            }
+            refused(&|d| d["verificationMethod"][1][end] = serde_json::Value::Null);
+            let mut later = web_document();
+            later["verificationMethod"][1][end] = "2026-01-01T00:00:00.1Z".into();
+            assert!(resolve_web(&later, &format!("{WEB}#k"), "assertionMethod").is_ok());
+        }
+        // Without an explicit time the system clock applies.
+        let mut past = web_document();
+        past["verificationMethod"][1]["expires"] = "2020-01-01T00:00:00Z".into();
+        let resolver = DidWebResolver::new(DummyFetcher(past.to_string()));
+        assert!(resolver.resolve_str(&format!("{WEB}#k")).is_err());
     }
 }

@@ -1,5 +1,6 @@
 //! The privacy budget of each relying party. See the parent module.
 
+use super::composition::FixedReleases;
 use super::noise::{DpParams, Ratio};
 use crate::partial::{HolderId, MpcError};
 use std::collections::BTreeMap;
@@ -12,6 +13,7 @@ pub struct BudgetAccount {
     epsilon_spent: Ratio,
     delta_spent: Ratio,
     releases: u64,
+    fixed: Option<FixedReleases>,
 }
 
 impl BudgetAccount {
@@ -21,6 +23,10 @@ impl BudgetAccount {
     }
 
     /// The exact sums of the `(epsilon, delta)` charged so far.
+    ///
+    /// An account for [fixed releases](Self::fixed_releases) charges the fixed parameters for each
+    /// release. Its sums can go above the budget, because there the number of releases is what
+    /// keeps the total within it.
     pub fn spent(&self) -> (Ratio, Ratio) {
         (self.epsilon_spent, self.delta_spent)
     }
@@ -29,9 +35,21 @@ impl BudgetAccount {
     pub fn releases(&self) -> u64 {
         self.releases
     }
+
+    /// The releases that the account is limited to, if it was opened with
+    /// [`BudgetLedger::open_fixed_account`].
+    pub fn fixed_releases(&self) -> Option<FixedReleases> {
+        self.fixed
+    }
 }
 
-/// One account for each relying party, with exact sums and basic composition.
+/// One account for each relying party.
+///
+/// There are two kinds. The usual one ([`Self::open_account`]) uses exact sums and basic composition.
+/// The other one ([`Self::open_fixed_account`]) is for releases whose number and parameters are
+/// fixed in advance. It allows more of them for the same budget.
+///
+/// # Basic composition
 ///
 /// The rule "stop when a sum would exceed the budget" also holds when the parameters of a release
 /// depend on earlier released sizes. It does not cover parameters that depend on the received
@@ -43,6 +61,11 @@ impl BudgetAccount {
 /// `P[S_o | o] <= min(1, e^(E-x) P'[S_o | o]) + (F - y)`. Now average over `o`. The `min` lies
 /// between 0 and 1, so by the guarantee of the first release its average under `P` is at most
 /// `e^x` times its average under `P'`, plus `y`. Together, `P[S] <= e^E P'[S] + F`.
+///
+/// The budgets of several accounts add up in the same way, in whatever order their releases are
+/// mixed. All releases of a fixed account can be produced from draws that are made when it is
+/// opened ([`FixedReleases`] says why). So such an account counts as one release that costs its
+/// whole budget.
 ///
 /// It is not `Clone`, because a copy would allow the same budget to be spent twice. There is no
 /// way to refund a charge or to reset an account.
@@ -64,6 +87,55 @@ impl BudgetLedger {
         epsilon: Ratio,
         delta: Ratio,
     ) -> Result<(), MpcError> {
+        self.insert(party, epsilon, delta, None)
+    }
+
+    /// Give `party` a total budget that is spent on at most `releases.count()` releases, each within
+    /// `releases.epsilon()` and `releases.delta()`.
+    ///
+    /// Refuses when the optimal composition theorem does not show that all of them together stay
+    /// within the budget ([`FixedReleases::total_delta`]), and a party that already has an
+    /// account. Later, a release above the fixed parameters is refused. A release below them
+    /// counts like any other.
+    ///
+    /// ```
+    /// use sparq_mpc::{BudgetLedger, FixedReleases, HolderId, Ratio};
+    ///
+    /// let ratio = |num, den| Ratio::new(num, den).unwrap();
+    /// // 100 releases at epsilon 1/10. Basic composition needs a budget of epsilon 10 for them.
+    /// let releases = FixedReleases::new(ratio(1, 10), ratio(1, 1 << 30), 100).unwrap();
+    /// let (epsilon, delta) = (ratio(5, 1), ratio(1, 1_000_000));
+    /// assert!(releases.total_delta(epsilon).unwrap() <= delta);
+    /// let mut ledger = BudgetLedger::new();
+    /// ledger.open_fixed_account(HolderId::new("clinic"), epsilon, delta, releases).unwrap();
+    /// ```
+    pub fn open_fixed_account(
+        &mut self,
+        party: HolderId,
+        epsilon: Ratio,
+        delta: Ratio,
+        releases: FixedReleases,
+    ) -> Result<(), MpcError> {
+        let needed = releases.total_delta(epsilon)?;
+        if needed > delta {
+            return Err(MpcError::Protocol(format!(
+                "privacy budget: {} releases at epsilon {} and delta {} need delta {needed} for a \
+                 total epsilon of {epsilon}, above the budget {delta}",
+                releases.count(),
+                releases.epsilon(),
+                releases.delta(),
+            )));
+        }
+        self.insert(party, epsilon, delta, Some(releases))
+    }
+
+    fn insert(
+        &mut self,
+        party: HolderId,
+        epsilon: Ratio,
+        delta: Ratio,
+        fixed: Option<FixedReleases>,
+    ) -> Result<(), MpcError> {
         if self.accounts.contains_key(&party) {
             return Err(MpcError::Protocol(format!(
                 "privacy budget: {party} already has an account"
@@ -77,6 +149,7 @@ impl BudgetLedger {
                 epsilon_spent: Ratio::ZERO,
                 delta_spent: Ratio::ZERO,
                 releases: 0,
+                fixed,
             },
         );
         Ok(())
@@ -88,18 +161,42 @@ impl BudgetLedger {
     }
 
     /// Record one release. Refuses, without recording anything, when there is no account, when a
-    /// sum would exceed the budget, or when an exact sum needs more than 128 bits.
+    /// sum would exceed the budget, or when an exact sum needs more than 128 bits. For a fixed
+    /// account the second reason is a release above its parameters, or one too many.
     pub(super) fn charge(&mut self, party: &HolderId, params: &DpParams) -> Result<(), MpcError> {
         let account = self
             .accounts
             .get_mut(party)
             .ok_or_else(|| MpcError::Protocol(format!("privacy budget: {party} has no account")))?;
-        let epsilon = account.epsilon_spent.checked_add(&params.epsilon());
-        let delta = account.delta_spent.checked_add(&params.delta());
+        let cost = match &account.fixed {
+            None => (params.epsilon(), params.delta()),
+            Some(fixed) => {
+                if params.epsilon() > fixed.epsilon()
+                    || params.delta() > fixed.delta()
+                    || account.releases >= fixed.count()
+                {
+                    return Err(MpcError::Protocol(format!(
+                        "privacy budget: {party} has made {} of {} releases of at most epsilon {} \
+                         and delta {}, so a release at epsilon {} and delta {} is refused",
+                        account.releases,
+                        fixed.count(),
+                        fixed.epsilon(),
+                        fixed.delta(),
+                        params.epsilon(),
+                        params.delta(),
+                    )));
+                }
+                (fixed.epsilon(), fixed.delta())
+            }
+        };
+        let epsilon = account.epsilon_spent.checked_add(&cost.0);
+        let delta = account.delta_spent.checked_add(&cost.1);
+        let within = |epsilon: &Ratio, delta: &Ratio| {
+            account.fixed.is_some()
+                || (*epsilon <= account.epsilon_budget && *delta <= account.delta_budget)
+        };
         match (epsilon, delta) {
-            (Some(epsilon), Some(delta))
-                if epsilon <= account.epsilon_budget && delta <= account.delta_budget =>
-            {
+            (Some(epsilon), Some(delta)) if within(&epsilon, &delta) => {
                 account.epsilon_spent = epsilon;
                 account.delta_spent = delta;
                 account.releases += 1;
@@ -201,5 +298,72 @@ mod tests {
             }
         }
         assert!(refused);
+    }
+
+    fn fixed(count: u64) -> FixedReleases {
+        FixedReleases::new(ratio(1, 10), ratio(1, 1 << 30), count).unwrap()
+    }
+
+    #[test]
+    fn a_fixed_account_allows_its_count_and_no_more() {
+        let party = HolderId::new("a");
+        let (epsilon, delta) = (ratio(5, 1), ratio(1, 1_000_000));
+        let mut ledger = BudgetLedger::new();
+        ledger
+            .open_fixed_account(party.clone(), epsilon, delta, fixed(100))
+            .unwrap();
+        let release = params((1, 10), (1, 1 << 30));
+        // Above the fixed parameters, although the budget is far from spent.
+        for above in [
+            params((11, 100), (1, 1 << 30)),
+            params((1, 10), (1, 1 << 29)),
+        ] {
+            assert!(ledger.charge(&party, &above).is_err());
+            assert_eq!(ledger.account(&party).unwrap().releases(), 0);
+        }
+        // A release below them counts as much as any other.
+        ledger
+            .charge(&party, &params((1, 20), (1, 1 << 31)))
+            .unwrap();
+        for _ in 1..100 {
+            ledger.charge(&party, &release).unwrap();
+        }
+        let full = *ledger.account(&party).unwrap();
+        assert_eq!(full.budget(), (epsilon, delta));
+        assert_eq!(full.spent(), (ratio(10, 1), ratio(100, 1 << 30)));
+        assert_eq!(full.fixed_releases(), Some(fixed(100)));
+        assert!(ledger.charge(&party, &release).is_err());
+        assert_eq!(ledger.account(&party), Some(&full));
+
+        // The same budget with basic composition stops at half as many.
+        let basic = HolderId::new("b");
+        ledger.open_account(basic.clone(), epsilon, delta).unwrap();
+        while ledger.charge(&basic, &release).is_ok() {}
+        assert_eq!(ledger.account(&basic).unwrap().releases(), 50);
+        assert_eq!(ledger.account(&basic).unwrap().fixed_releases(), None);
+    }
+
+    #[test]
+    fn a_fixed_account_must_fit_its_budget() {
+        let party = HolderId::new("a");
+        let mut ledger = BudgetLedger::new();
+        let needed = fixed(100).total_delta(ratio(4, 1)).unwrap();
+        let mut open =
+            |delta| ledger.open_fixed_account(party.clone(), ratio(4, 1), delta, fixed(100));
+        // One step of the fixed point below what is needed.
+        let less = ratio(
+            needed.numerator() * ((1 << 62) / needed.denominator()) - 1,
+            1 << 62,
+        );
+        assert!(open(less)
+            .unwrap_err()
+            .to_string()
+            .contains("above the budget"));
+        open(needed).unwrap();
+        // A second account of either kind is refused.
+        assert!(open(ratio(1, 2)).is_err());
+        assert!(ledger
+            .open_account(party, ratio(1, 1), ratio(1, 2))
+            .is_err());
     }
 }
