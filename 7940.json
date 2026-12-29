@@ -1,0 +1,14 @@
+{
+ "pr": 7940,
+ "sha": "a8a2c12f39ee7484aa4abccab21725299d357bf2",
+ "title": "feat(e2ee-sync): sync without blocking",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGWKrJjpdwEfL8jZHyRJ3CRG",
+ "joined": "2026-12-29T21:39:58.274719+00:00",
+ "hold_from": "2026-12-29T21:39:58.274719+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
