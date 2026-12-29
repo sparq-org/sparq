@@ -72,8 +72,8 @@ in the inner class from the outer one.
 The flags `s`, `m`, `i`, `x` and `q` may repeat. By default `.` excludes LF
 and CR. With `s` it matches both. With `m` only LF separates lines. At a
 final LF, `$` matches immediately before it and neither anchor matches
-after it. Simple case folding with `i` expands characters and ranges
-before negation and subtraction. Category escapes such as
+after it. With `i`, characters and ranges gain the characters that share
+their lower or upper case, before negation and subtraction. Category escapes such as
 `\p{Lu}` keep their meaning. The `x` flag removes space, tab, LF and CR
 outside character classes. The `q` flag treats the pattern and replacement
 literally and leaves only `i` in effect. Otherwise `\\` and `\$` in the
@@ -86,7 +86,9 @@ capture such as `$0` or `$1` gives `Unsupported("regular expression arguments")`
 Nonliteral public operands are refused.
 
 Lowering allows 64 levels of nested groups and class subtraction. Repetition
-counts must fit in an unsigned 32-bit integer. The Thompson NFA has a 1 MiB
+counts must fit in an unsigned 32-bit integer. The
+character classes of a pattern may hold 1,048,576 ranges in total, with their
+case variants. The Thompson NFA has a 1 MiB
 construction limit. Determinization counts active threads copied, NFA states
 visited and entries in sparse transition and alternative lists against a
 budget of 4,194,304. The DFA allows 4,096 reachable states and 262,144

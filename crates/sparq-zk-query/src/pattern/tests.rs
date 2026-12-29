@@ -25,6 +25,14 @@ fn xpath_character_sets_and_flags() {
         ("^[-0-9]+$", "", "-12", "ab"),
         ("^[a-]+$", "", "a-", "b"),
         ("^[a--[a]]$", "", "-", "a"),
+        ("^[a-k-z]+$", "", "a-kz", "y"),
+        ("^[a-k-m-z]+$", "", "k-mz", "l"),
+        ("^[a-k--[b]]+$", "", "a-k", "b"),
+        (r"^[\d-z]+$", "", "1-z", "a"),
+        (r"^[\w-.]+$", "", "a-b.c", "_"),
+        (r"^[\d-[1]]+$", "", "2", "1"),
+        ("^[--]$", "", "-", "a"),
+        (r"^[a\--c]$", "", "b", "d"),
         (r"^[\[\]\\]+$", "", "[]\\", "-"),
         (r"^\w+$", "", "C++", "a_b"),
         (r"^\W+$", "", "_\u{a0}\0", "+"),
@@ -55,6 +63,14 @@ fn xpath_character_sets_and_flags() {
         ("k", "i", "K", "q"),
         ("^[A-Z-[IO]]$", "i", "K", "o"),
         ("^[^Q]$", "i", "r", "q"),
+        // Case variants share a lower or an upper case, in one step only.
+        ("^[a-z]+$", "i", "ıſ\u{212a}", "é"),
+        ("^[^a-z]$", "i", "é", "ı"),
+        ("^ı$", "i", "i", "İ"),
+        ("^ϑ$", "i", "θ", "ϴ"),
+        ("^θ+$", "i", "ϑϴΘ", "o"),
+        ("^\u{390}$", "i", "\u{1fd3}", "ι"),
+        ("^ß$", "i", "ẞ", "s"),
         ("^(?:ab|c){2,3}?$", "", "abc", "ab"),
         ("^(ab)?c{2,}$", "", "abccc", "abc"),
         ("^a{2}$", "", "aa", "a"),
@@ -74,6 +90,49 @@ fn xpath_character_sets_and_flags() {
         assert!(dfa.valid, "{pattern:?} {flags}");
         assert!(dfa.search(yes), "{pattern:?} {flags} on {yes:?}");
         assert!(!dfa.search(no), "{pattern:?} {flags} on {no:?}");
+    }
+}
+
+#[test]
+fn case_variants_follow_the_definition() {
+    let table = xpath::case_variants();
+    assert!(table.windows(2).all(|w| w[0] < w[1]));
+    let same = |a: char, b: char| {
+        a.to_lowercase().eq(b.to_lowercase()) || a.to_uppercase().eq(b.to_uppercase())
+    };
+    let cased: std::collections::BTreeSet<_> = table.iter().map(|&(a, _)| a).collect();
+    // Every character outside the table is its own only variant.
+    let mut images = std::collections::HashSet::new();
+    for c in ('\0'..=char::MAX).filter(|c| !cased.contains(c)) {
+        for (upper, image) in [
+            (false, c.to_lowercase().collect::<String>()),
+            (true, c.to_uppercase().collect()),
+        ] {
+            assert!(images.insert((upper, image)), "{c:?}");
+        }
+    }
+    for &a in &cased {
+        let expected = cased.iter().filter(|&&b| a != b && same(a, b));
+        let first = table.partition_point(|&(c, _)| c < a);
+        let actual = table[first..].iter().take_while(|&&(c, _)| c == a);
+        assert!(actual.map(|(_, b)| b).eq(expected), "{a:?}");
+    }
+}
+
+#[test]
+fn classes_are_charged_before_the_automaton_is_built() {
+    for (piece, count, flags) in [
+        ("[ -\u{10ffff}]", 80_000, "i"),
+        (r"\w", 500_000, ""),
+        (r"[^\w]", 200_000, "i"),
+        ("a", 1_000_000, "iq"),
+        ("a", 1_000_000, "i"),
+    ] {
+        let pattern = piece.repeat(count);
+        assert!(
+            matches!(xpath::parse(&pattern, flags), Err(Error::Capacity(_))),
+            "{piece:?}"
+        );
     }
 }
 
@@ -189,12 +248,13 @@ fn xpath_errors_are_row_errors() {
         "[[]",
         "[a[b]",
         "[b-a]",
-        "[a-z-X]",
         "[--z]",
+        "[a-k--z]",
+        "[a--]",
+        r"[\d--z]",
         "[a--z]",
         "[a-[b]c]",
         r"[a-\d]",
-        r"[\d-z]",
         r"[\1]",
         r"\1",
         r"(a)\2",

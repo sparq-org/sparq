@@ -981,6 +981,7 @@ fn resource_digest(term: Option<&oxrdf::Term>) -> Result<serde_json::Value, Erro
         .map_err(|_| Error::Invalid("credential resource digest".into()))?;
     Ok(serde_json::json!({"kind":kind,"framed":sparq_zk::field::field_to_hex(&framed)}))
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn resource_opening(
     term: Option<&oxrdf::Term>,
     capacity: usize,
@@ -999,6 +1000,7 @@ fn resource_opening(
     }
     Ok(raw)
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn metadata_opening(
     term: Option<&oxrdf::Term>,
     capacity: usize,
@@ -1028,6 +1030,7 @@ fn lexical_read(
     )))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn term_opening_with_capacity(
     term: Option<&oxrdf::Term>,
     capacity: usize,

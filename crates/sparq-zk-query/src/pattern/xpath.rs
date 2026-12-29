@@ -1,5 +1,5 @@
 //! XSD 1.1 Part 2, Appendix G, with the changes in XPath F&O 3.1 §5.6.
-//! Only the Unicode tables and simple case folding come from regex-syntax.
+//! Only the Unicode category tables come from regex-syntax.
 //! No part of the pattern is parsed as a Rust regular expression.
 use super::{capacity, Error};
 use regex_syntax::{
@@ -9,10 +9,17 @@ use regex_syntax::{
         Repetition,
     },
 };
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+};
 
 // Bound both recursive descents (groups and class subtraction), including
 // the subsequent traversal of nested repetitions by the Thompson compiler.
 const MAX_DEPTH: usize = 64;
+// Character ranges that the classes of one pattern may hold, with their case
+// variants. This bounds the work before the Thompson compiler's own limit.
+const MAX_RANGES: usize = 1 << 20;
 
 enum Problem {
     Malformed,
@@ -60,6 +67,7 @@ struct Parser<'a> {
     closed: Vec<bool>,
     // Check the entire grammar before refusing a well-formed construct.
     refusal: Option<Error>,
+    remaining: usize,
 }
 
 pub(super) fn parse(pattern: &str, flags: &str) -> Result<Option<Hir>, Error> {
@@ -84,12 +92,16 @@ pub(super) fn parse(pattern: &str, flags: &str) -> Result<Option<Hir>, Error> {
         dot_all: flags.contains('s'),
         closed: vec![false],
         refusal: None,
+        remaining: MAX_RANGES,
     };
-    if quoted {
-        let literal = pattern.chars().map(|c| parser.literal(c)).collect();
-        return Ok(Some(Ast::Sequence(literal).hir()));
-    }
-    match parser.expression(0) {
+    let tree = if quoted {
+        parser.rest = "";
+        let literal: Parsed<_> = pattern.chars().map(|c| parser.literal(c)).collect();
+        literal.map(Ast::Sequence)
+    } else {
+        parser.expression(0)
+    };
+    match tree {
         Err(Limit) => Err(capacity()),
         Err(Malformed) => Ok(None),
         Ok(_) if !parser.rest.is_empty() => Ok(None),
@@ -140,6 +152,13 @@ impl Parser<'_> {
         let c = chars.next().ok_or(Malformed)?;
         self.rest = chars.as_str();
         Ok(c)
+    }
+
+    // Charge a class for its size when it is built.
+    fn spend(&mut self, set: ClassUnicode) -> Parsed<ClassUnicode> {
+        let size = set.ranges().len() + 1;
+        self.remaining = self.remaining.checked_sub(size).ok_or(Limit)?;
+        Ok(set)
     }
 
     fn expression(&mut self, depth: usize) -> Parsed<Ast> {
@@ -220,7 +239,7 @@ impl Parser<'_> {
             }
             '[' => Ast::Set(self.group(depth + 1)?),
             '\\' => match self.escape(false)? {
-                Item::Single(c) => self.literal(c),
+                Item::Single(c) => self.literal(c)?,
                 Item::Set(set) => Ast::Set(set),
             },
             '.' => {
@@ -242,20 +261,34 @@ impl Parser<'_> {
                 Look::End
             }),
             '?' | '*' | '+' | '{' | '}' | ']' => return Err(Malformed),
-            c => self.literal(c),
+            c => self.literal(c)?,
         })
     }
 
-    fn literal(&self, c: char) -> Ast {
-        Ast::Set(self.characters(vec![Range::new(c, c)]))
+    fn literal(&mut self, c: char) -> Parsed<Ast> {
+        Ok(Ast::Set(self.characters(vec![Range::new(c, c)])?))
     }
 
-    fn characters(&self, ranges: Vec<Range>) -> ClassUnicode {
-        let mut set = ClassUnicode::new(ranges);
+    // §5.6.2 adds the case variants of each character once. The relation is
+    // not transitive, so the variants of a variant do not follow.
+    fn characters(&mut self, mut ranges: Vec<Range>) -> Parsed<ClassUnicode> {
         if self.insensitive {
-            set.case_fold_simple();
+            let table = case_variants();
+            for i in 0..ranges.len() {
+                let range = ranges[i];
+                let first = table.partition_point(|&(c, _)| c < range.start());
+                let variants = table[first..]
+                    .iter()
+                    .take_while(|&&(c, _)| c <= range.end())
+                    .map(|&(_, c)| Range::new(c, c));
+                ranges.extend(variants);
+                if ranges.len() > self.remaining {
+                    return Err(Limit);
+                }
+            }
         }
-        set
+        self.remaining = self.remaining.checked_sub(ranges.len()).ok_or(Limit)?;
+        Ok(ClassUnicode::new(ranges))
     }
 
     fn item(&mut self) -> Parsed<Item> {
@@ -266,6 +299,8 @@ impl Parser<'_> {
         }
     }
 
+    // The rules for a hyphen in Appendix G apply to a part that starts with
+    // a single character, so a hyphen after a range or an escape is literal.
     // Keep category escapes out of the case expansion. Negate the whole
     // union before applying the (itself possibly negated) subtraction.
     fn group(&mut self, depth: usize) -> Parsed<ClassUnicode> {
@@ -278,7 +313,11 @@ impl Parser<'_> {
         let mut first = true;
         while !self.rest.starts_with(']') && !self.rest.starts_with("-[") {
             if self.take("-") {
-                if !first && !self.rest.starts_with(']') && !self.rest.starts_with("-[") {
+                // A hyphen cannot start a range.
+                if self.rest.starts_with('-')
+                    && !self.rest.starts_with("-[")
+                    && !self.rest.starts_with("-]")
+                {
                     return Err(Malformed);
                 }
                 singles.push(Range::new('-', '-'));
@@ -311,7 +350,7 @@ impl Parser<'_> {
         if first {
             return Err(Malformed);
         }
-        set.union(&self.characters(singles));
+        set.union(&self.characters(singles)?);
         if negative {
             set.negate();
         }
@@ -368,7 +407,7 @@ impl Parser<'_> {
         if c.is_ascii_uppercase() {
             set.negate();
         }
-        Ok(Item::Set(set))
+        Ok(Item::Set(self.spend(set)?))
     }
 
     fn property(&mut self) -> Parsed<ClassUnicode> {
@@ -397,6 +436,38 @@ impl Parser<'_> {
             _ => Err(Malformed),
         }
     }
+}
+
+/// Ordered pairs of distinct characters whose `fn:lower-case` or
+/// `fn:upper-case` results are equal, from the standard library's mappings as
+/// for `UCASE` and `LCASE`.
+pub(super) fn case_variants() -> &'static [(char, char)] {
+    static PAIRS: OnceLock<Vec<(char, char)>> = OnceLock::new();
+    PAIRS.get_or_init(|| {
+        let mut pairs = BTreeSet::new();
+        for map in [
+            |c: char| c.to_lowercase().collect::<Vec<_>>(),
+            |c: char| c.to_uppercase().collect(),
+        ] {
+            let mut classes = BTreeMap::<Vec<char>, BTreeSet<char>>::new();
+            for c in '\0'..=char::MAX {
+                let image = map(c);
+                if image != [c] {
+                    // Characters that map to themselves join when another one
+                    // maps to them.
+                    let fixed = image.iter().copied().filter(|&k| image == map(k));
+                    let members: Vec<_> = fixed.chain([c]).collect();
+                    classes.entry(image).or_default().extend(members);
+                }
+            }
+            for class in classes.values() {
+                for &a in class {
+                    pairs.extend(class.iter().filter(|&&b| a != b).map(|&b| (a, b)));
+                }
+            }
+        }
+        pairs.into_iter().collect()
+    })
 }
 
 // Ask for the general category explicitly, without accepting aliases,

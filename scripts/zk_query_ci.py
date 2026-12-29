@@ -197,7 +197,7 @@ NOIR_FILTERS = tuple(operator_contract(f"{op}_") for op in OPERATORS) + (
     "ops_core_tests::expression_temporal_key_",
     "ops_core_tests::expression_same_type_strings_compare_authenticated_identity",
     "ops_core_tests::expression_string_ordering_keeps_checked_payloads",
-    "ops_core_envelope::",
+    "ops_core_envelope::", "ops_pattern::", "ops_concat::", "ops_closed_group_plan::",
 ) + REPEATED_SCAN_CONTRACTS + OPENING_AND_EXPRESSION_CONTRACTS
 
 

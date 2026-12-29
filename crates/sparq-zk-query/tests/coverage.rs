@@ -1643,7 +1643,7 @@ fn the_representative_programs_are_few_and_call_every_operator_family() {
     for id in representatives::PINNED_CASES {
         assert!(cases.iter().any(|case| case == id), "{id} is not passing");
     }
-    // A pull request compiles each of them twice with both compilers.
+    // A nightly run compiles each of them twice with both compilers.
     assert!(chosen.len() <= 60, "{} programs", chosen.len());
 }
 

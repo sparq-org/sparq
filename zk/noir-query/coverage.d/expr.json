@@ -3452,7 +3452,7 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#expressions"
     },
     {
-      "dataset": "<urn:a> <urn:p> \"-12.300\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n<urn:a> <urn:q> \" 42\\t\" .\n<urn:b> <urn:p> \" 7 \" .\n<urn:b> <urn:q> \"x\" .\n",
+      "dataset": "<urn:a> <urn:p> \"-12.300\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n<urn:a> <urn:q> \" 42\\n\" .\n<urn:b> <urn:p> \" 7 \" .\n<urn:b> <urn:q> \"x\" .\n",
       "expected": {
         "kind": "result",
         "result": {
@@ -5031,7 +5031,7 @@
       "rows_per_table": 2
     },
     {
-      "dataset": "<urn:a> <urn:p> \" 1.5\" .\n<urn:b> <urn:p> \"\\t1.50\\r\" .\n",
+      "dataset": "<urn:a> <urn:p> \" 1.5\" .\n<urn:b> <urn:p> \"\\n1.50\\r\" .\n",
       "expected": {
         "kind": "result",
         "result": {

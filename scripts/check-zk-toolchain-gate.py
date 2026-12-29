@@ -56,7 +56,7 @@ QUERY EXECUTION PROFILES
     skipped. No job may set the case selection variables, and no ledger verifies
     while they are set.
 
-    Pull requests run `query-agreement-shard`, the `query-representative` profile:
+    Nightly runs start `query-agreement-shard`, the `query-representative` profile:
     both compiler agreement drivers over one program per operator family. Its work
     units and evidence are named `representative`, so the `query-full` profile
     rejects them, and both of its jobs must call themselves a subset.
