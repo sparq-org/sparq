@@ -21,8 +21,9 @@ SPEC = importlib.util.spec_from_file_location(
 selector = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(selector)
 BASE, HEAD = "a" * 40, "b" * 40
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
 from _workflow_trigger_paths import classifier_globs, suite_paths, trigger_paths  # noqa: E402
+from workspace_members import workspace_members  # noqa: E402
 EXACT_INPUTS = ["zk/sparql-evaluator/fixtures/case.json", "crates/sparq-engine/src/exec.rs",
                 "crates/sparq-core/Cargo.toml", "crates/sparq-substrate/src/lib.rs",
                 "crates/sparq-vc/src/ecdsa.rs",
@@ -68,14 +69,6 @@ def _owning_workspace(crate: Path, data: dict):
     return None
 
 
-def _members(crate: Path, data: dict):
-    for pattern in data.get("workspace", {}).get("members", []):
-        matches = sorted(p for p in crate.glob(pattern) if (p / "Cargo.toml").is_file())
-        if not matches:
-            raise AssertionError(f"workspace member {pattern!r} in {crate} matches no crate")
-        yield from matches
-
-
 def _path_deps(crate: Path, data: dict):
     """Yield every local crate one manifest can build, resolving `workspace = true`."""
     tables = [(data.get(k, {}), crate) for k in DEP_KINDS]
@@ -107,7 +100,9 @@ def path_closure(seeds):
             continue
         seen.add(crate)
         data = _manifest(crate)
-        todo += list(_members(crate, data))
+        # A standalone guest has [package] and [workspace] but no other members.
+        if "workspace" in data and ("members" in data["workspace"] or "package" not in data):
+            todo.extend(crate / m for m in workspace_members(crate, data["workspace"]))
         todo += [crate / m for m in data.get("package", {}).get("metadata", {})
                  .get("risc0", {}).get("methods", [])]
         todo += list(_path_deps(crate, data))

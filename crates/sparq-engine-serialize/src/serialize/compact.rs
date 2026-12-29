@@ -256,7 +256,7 @@ pub fn write_jsonld_compact(graphs: &[NamedGraph<'_>], context: &Json) -> String
 }
 
 /// `None` when every `@type` map in `out` holds only node references. Otherwise a copy of
-/// `context` without `@type` containers: oxjsonld (sparq's JSON-LD reader) cannot read a
+/// `context` without `@type` containers: some processors, such as oxjsonld, cannot read a
 /// node object inside a type map, so such output is redone with plain properties.
 fn readable_type_maps(out: &Json, context: &Json) -> Option<Json> {
     if !has_type_container(context) {

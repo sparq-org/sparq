@@ -852,25 +852,24 @@
       "id": "rsp4j-yasper",
       "name": "RSP4J / YASPER (RSP engines)",
       "kind": "binary",
-      "role": "[SONNET-4.6 sq-hmd7l.1] RSP4J is a Java reference RSP (RDF Stream Processing) framework; YASPER is its early predecessor. The bounded count-matched-replay RSP comparison (design record sec 5.2) drives RSP4J with the SAME timestamped replay as sparq's clock-free oracle, requiring per-window result-count agreement before reporting sustained triples/s. Apache-2.0 -> numbers are publishable. HONESTY: the time-model caveat (clock-based service vs sparq's clock-free watermark) travels in every envelope row.",
-      "pinned_version": "RSP4J (pin the exact Maven artifact version / jar release at gather time)",
-      "version_source": "the RSP4J jar version (from the jar manifest or Maven coordinates), recorded in the gather results file",
-      "install_recipe": "download from https://github.com/riccardotommasini/rsp4j/releases (Apache-2.0). gather-only — NOT a committed dependency.",
-      "run_recipe": "scripts/bench-adapters/rsp4j_adapter.sh --input <replay.ts.nq> --window <range/step>; drive RSP4J with the SAME pinned timestamped replay as sparq's rsp_oracle. Require per-window result-count agreement FIRST (exit if mismatch); then report sustained triples/s. Per design record sec 5.2: windows that cannot be count-matched are excluded and the exclusion reported.",
+      "role": "Bounded RSP replay against the clock-free sparq-rsp oracle. The recorded srbench_join run matched all four window counts. Its envelope marks timings as non-canonical.",
+      "pinned_version": "1.0.1 (commit c46e0f674fb740b85543e73d8013196b18763abd)",
+      "version_source": "RSP4J_VERSION and RSP4J_COMMIT in bench/rsp/gather-rsp4j.sh, confirmed by bench/canonical-competitor-results/2026-07-11/rsp4j-yasper-count-match-20260711T104021Z.json",
+      "install_recipe": "With JDK 16+ and Maven, bench/rsp/gather-rsp4j.sh checks out https://github.com/streamreasoning/rsp4j at the pinned commit and builds RSP4J/YASPER (Apache-2.0).",
+      "run_recipe": "bash bench/rsp/gather-rsp4j.sh runs bench/rsp/rsp4j/Rsp4jReplayRunner.java over bench/rsp/replay/srbench.ts.tsv. bench/rsp/rsp4j_compare.py count-match checks each window against bench/rsp/expected.tsv before admitting timing rows.",
       "adapter": {
-        "kind_note": "clock-based Java RSP service driven with the identical timestamped replay as sparq's clock-free oracle. Per-window result-count agreement is the PRIMARY gate (cross-check before any timing). Time-model caveat: RSP4J processes real-clock windows; sparq's watermark model is clock-free. The caveat travels in every envelope row (`time_model_caveat: true`). Use `--replay-delay-ms 0` to minimize real-clock drift in the replay."
+        "kind_note": "YASPER runs in event time (TimeImpl) with boundary heartbeats. The oracle uses a clock-free watermark. Each row carries time_model_caveat=true."
       },
       "comparable_suites": [
         {
           "sparq_suite": "rsp-throughput",
-          "note": "bounded count-matched-replay: same pinned timestamped input stream, per-window result-count agreement required first, then sustained triples/s side-by-side. Time-model caveat on every row (design record sec 5.2). Windows that cannot be count-matched are excluded and reported. NOT a raw wall-clock head-to-head"
+          "note": "The default replay checks counts, treating a missing empty report as zero. Use SCALED=1 for the separate matched-workload throughput run. The time models differ."
         }
       ],
-      "version_env_metadata": "gather records the RSP4J jar version, java -version, the replay checksum, and the host env block",
+      "version_env_metadata": "The envelope records engine version and commit, Java version, replay checksum, window policies and time model.",
       "quiet_box_sensitive": true,
-      "dashboard_engine_id": "rsp4j",
-      "unverified_pin": true,
-      "honesty_caveat": "Jar version is unverified and TBD; to be pinned to a real Maven artifact version at the first gather run."
+      "dashboard_engine_id": "rsp4j-yasper",
+      "unverified_pin": false
     },
     {
       "id": "igraph",
