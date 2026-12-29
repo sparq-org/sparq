@@ -983,7 +983,9 @@ Rules that follow:
   `restore_into_durable` into a directory is then refused when it holds another root store, a
   store without a marker, a marker that cannot be read, or a held lock file, and only after
   those checks recovers an interrupted swap of it. A store saved before markers counts as a
-  root by its dictionary or manifest file and is marked on its next writable open. These
+  root by its dictionary or manifest file and is marked on its next writable open. A saved
+  named graph's directory copied out of its store is an ordinary store too, and is marked
+  `root` then. These
   checks see what is on disk when they run; they reserve nothing. Separate processes creating
   nested stores (one inside the other's directory) at the same time are not supported.
 - **Recovery touches only its own staging.** A swap (`compact`, `vacuum`, the restores, a

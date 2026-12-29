@@ -142,8 +142,8 @@ impl Graph {
             .map_err(|e| (false, e))?;
         // An unreadable slot refuses the update before any frame is appended.
         self.open_for_write(ops.iter().chain(suffix).filter_map(|op| match op {
-            TxnOp::Insert { slot, .. } | TxnOp::Delete { slot, .. } => slot.as_ref(),
-            TxnOp::Drop(name) => Some(name),
+            TxnOp::Insert { slot, .. } | TxnOp::Delete { slot, .. } => Some((slot.as_ref()?, false)),
+            TxnOp::Drop(name) => Some((name, true)),
             TxnOp::Create(_) => None,
         }))
         .map_err(|e| (false, format!("txn journal commit refused: {e}")))?;

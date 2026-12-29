@@ -831,7 +831,15 @@ fn journal_and_position_redo_run_without_the_writer_mutex() {
 
 #[test]
 fn restart_cuts_at_a_damaged_interior_envelope() {
-    for damage in ["length", "checksum", "sequence", "first frame", "last frame"] {
+    for damage in [
+        "length",
+        "checksum",
+        "sequence",
+        "first frame",
+        "last frame",
+        "first record",
+        "last record",
+    ] {
         let tmp = TempDir::new();
         let mut g = writer(&tmp);
         let start = at(&g);
@@ -842,8 +850,8 @@ fn restart_cuts_at_a_damaged_interior_envelope() {
         let mut bytes = fs::read(&path).unwrap();
         let mut rest = &bytes[format::HEADER..];
         let skip = match damage {
-            "first frame" => 0,
-            "last frame" => 4,
+            "first frame" | "first record" => 0,
+            "last frame" | "last record" => 4,
             _ => 2,
         };
         for _ in 0..skip {
@@ -858,6 +866,13 @@ fn restart_cuts_at_a_damaged_interior_envelope() {
             other => {
                 if other == "sequence" {
                     entry[..8].copy_from_slice(&3u64.to_le_bytes());
+                } else if other.ends_with("record") {
+                    // A sound frame around a record that this build cannot read.
+                    let frame = &mut entry[format::PREFIX..len - 8];
+                    let body_end = frame.len() - 12;
+                    frame[12] = 9;
+                    let sum = Wal::checksum(&frame[..body_end]);
+                    frame[body_end..body_end + 8].copy_from_slice(&sum.to_le_bytes());
                 } else {
                     // A sound envelope around a frame that this build cannot read.
                     entry[format::PREFIX..format::PREFIX + 4].copy_from_slice(b"WTX9");

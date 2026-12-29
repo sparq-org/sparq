@@ -2042,17 +2042,21 @@ impl Graph {
     }
 
     /// Opens every existing named graph in `names` for writing, so a write that touches several
-    /// graphs is refused before any of it is logged or applied. That includes each slot of a
-    /// repeated name: once a drop removes the first, later operations reach the next.
-    fn open_for_write<'a>(&mut self, names: impl Iterator<Item = &'a Term>) -> Result<(), String> {
+    /// graphs is refused before any of it is logged or applied. A name that the write drops
+    /// (`true`) opens each slot of a repeated name: once the drop removes the first, later
+    /// operations reach the next.
+    fn open_for_write<'a>(
+        &mut self,
+        names: impl Iterator<Item = (&'a Term, bool)>,
+    ) -> Result<(), String> {
         let mut last = None;
-        for name in names {
-            if last == Some(name) {
+        for (name, dropped) in names {
+            if last == Some((name, dropped)) {
                 continue;
             }
-            last = Some(name);
+            last = Some((name, dropped));
             if let Some(slots) = self.named_index.positions(&self.named, name) {
-                let repeated = slots.duplicates.clone();
+                let repeated = if dropped { slots.duplicates.clone() } else { Vec::new() };
                 self.named_mut(slots.first)?;
                 for i in repeated {
                     self.named_mut(i)?;
@@ -4786,7 +4790,7 @@ impl Graph {
         for (slot, _, _) in &slots {
             self.require_frame(slot.as_ref())?;
         }
-        self.open_for_write(slots.iter().filter_map(|(slot, _, _)| slot.as_ref()))?;
+        self.open_for_write(slots.iter().filter_map(|(slot, _, _)| Some((slot.as_ref()?, false))))?;
         for (slot, ins, del) in slots {
             match slot {
                 None => self.apply_delta(&ins, &del)?,
@@ -7187,7 +7191,15 @@ fn claim_store(
         refuse_legacy_staging(&resolved)?;
     }
     lock.lock_inside()?;
-    let role = claim.check(&resolved)?;
+    let mut role = claim.check(&resolved)?;
+    if role == Role::Child
+        && matches!(claim, Claim::Open | Claim::OpenOrCreate)
+        && read_marker(&resolved)?.is_some_and(|m| m.base == ChildBase::Full)
+    {
+        // Compaction writes the base of a child in a form that only its parent opens.
+        write_store_marker(&resolved, Role::Root)?;
+        role = Role::Root;
+    }
     if claim == Claim::Write {
         check_store_internals(&resolved)?;
         refuse_foreign_descendants(&resolved)?;
@@ -8940,11 +8952,14 @@ fn reserve_replay_output<T>(
 /// Reports a committed frame that cannot be decoded.
 #[cfg(feature = "mmap")]
 fn committed_body_error(path: &std::path::Path, why: &str) -> std::io::Error {
-    std::io::Error::other(format!(
-        "{}: a committed frame cannot be read back ({}); it was written by a different build and is not replayed",
-        path.display(),
-        why
-    ))
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "{}: a committed frame cannot be read back ({}); it was written by a different build and is not replayed",
+            path.display(),
+            why
+        ),
+    )
 }
 
 /// How log replay handles an absent file and whether it may truncate a torn tail.

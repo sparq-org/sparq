@@ -75,14 +75,13 @@ impl Claim {
             _ => {}
         }
         let role = read_store_marker(dir)?.unwrap_or(Role::Root);
+        // A named graph's directory that was copied or moved out of its store is an ordinary
+        // store. One that is still inside is refused before this check.
+        let ordinary = matches!(role, Role::Root | Role::Child);
         let allowed = match self {
-            Self::Open | Self::OpenOrCreate => role == Role::Root,
-            Self::ReadOnly => {
-                role == Role::Root || (cfg!(feature = "log-shipping") && role.is_root())
-            }
-            Self::Write => {
-                role == Role::Root || (cfg!(feature = "log-shipping") && role == Role::Writer)
-            }
+            Self::Open | Self::OpenOrCreate => ordinary,
+            Self::ReadOnly => ordinary || cfg!(feature = "log-shipping"),
+            Self::Write => ordinary || (cfg!(feature = "log-shipping") && role == Role::Writer),
             #[cfg(feature = "log-shipping")]
             Self::Writer | Self::DisableShipping => matches!(role, Role::Root | Role::Writer),
             #[cfg(feature = "log-shipping")]

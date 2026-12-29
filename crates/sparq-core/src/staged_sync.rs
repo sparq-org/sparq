@@ -356,7 +356,6 @@ mod tests {
         dir
     }
 
-    #[cfg(target_os = "linux")]
     /// The check of [`StagedSync::finish`] sees a helper thread's files, and nothing of an
     /// earlier swap at the same path.
     #[test]
@@ -381,6 +380,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn only_kernels_that_report_writeback_errors_use_syncfs() {
         for release in ["5.8.0", "5.10.0-28-amd64", "6.1", "6.18.44-custom", "10.0"] {

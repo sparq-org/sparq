@@ -1617,6 +1617,45 @@ fn declared_nested_swaps_remain_recoverable_during_container_recovery() {
     }
 }
 
+/// A named graph's directory copied out of its store is an ordinary store: it opens, is written
+/// and compacted, and can be saved over.
+#[test]
+fn a_named_graph_copied_out_of_its_store_is_an_ordinary_store() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("store");
+    let saved = tmp.path().join("saved");
+    store(&path, 1).save(&saved).unwrap();
+    let slot = saved.join("named/0");
+    assert_eq!(read_store_marker(&slot).unwrap(), Some(Role::Child));
+    let copy = |to: &str| {
+        let to = tmp.path().join(to);
+        std::fs::create_dir(&to).unwrap();
+        for entry in std::fs::read_dir(&slot).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        }
+        to
+    };
+
+    let opened = copy("opened");
+    let len = Graph::open_read_only(&opened).unwrap().len();
+    assert_eq!(read_store_marker(&opened).unwrap(), Some(Role::Child));
+    let mut graph = Graph::open(&opened).unwrap();
+    assert_eq!(read_store_marker(&opened).unwrap(), Some(Role::Root));
+    let added = [name("added"), name("p"), name("o")];
+    graph.apply_delta(&[added], &[]).unwrap();
+    graph.compact().unwrap();
+    drop(graph);
+    assert_eq!(Graph::open(&opened).unwrap().len(), len + 1);
+
+    let replaced = copy("replaced");
+    Graph::new().save(&replaced).unwrap();
+    assert_eq!(read_store_marker(&replaced).unwrap(), Some(Role::Root));
+    assert_eq!(Graph::open(&replaced).unwrap().len(), 0);
+}
+
 #[test]
 fn undeclared_slot_with_a_held_lock_is_preserved_until_released() {
     let tmp = tempdir().unwrap();

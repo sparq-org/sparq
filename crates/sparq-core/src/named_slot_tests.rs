@@ -405,6 +405,8 @@ fn a_frame_opens_every_slot_of_a_repeated_name_before_it_is_written() {
         assert!(!written && !graph.is_frozen());
     }
     assert_eq!(graph.named().len(), 2);
+    // Without a drop only the first slot is written, so the damaged one is not in the way.
+    graph.commit_txn_ops_checked(&[insert(0, 4)]).unwrap();
     drop(graph);
     drop(damaged);
     assert_eq!(Graph::open(&tmp.0).unwrap().named().len(), 2);
