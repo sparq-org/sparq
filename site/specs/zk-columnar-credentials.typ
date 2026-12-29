@@ -46,7 +46,7 @@
 #sotd()
 
 This research prototype has had no external security audit. It depends on
-four drafts, #cite("ZKSPARQL-ANSWERS") (“main”) for profiles, modes and
+four drafts, #cite("ZKSPARQL-ANSWERS") (“Answers”) for profiles, modes and
 premises, #cite("ZK-TERM-ENCODINGS") (“ENC”) for keys, Poseidon2 and labels,
 #cite("ZK-SIGNATURE-ALGORITHMS") (“SIG”) for signatures and
 #cite("ZKSPARQL-EXACT-METHOD") (“EXACT”) for proof methods (§§3.7–3.8)
@@ -70,7 +70,7 @@ This section is non-normative except for §§1.1–1.3.
 The `vcq:Columns` issuance profile signs RDF with `whole` coverage.
 Issuer policy (#msec("sec-issuer-auth")) admits the signing key.
 
-#tab((1fr,4fr),[Where main calls this suite's algorithms],([Role],[Operation]),
+#tab((1fr,4fr),[Where Answers calls this suite's algorithms],([Role],[Operation]),
   [Issuer],[Create Proof],
   [Holder service],[Verify Proof during Obtain Credential Graph #msec("sec-profile-columns"), then #rref("COL-33")],
   [Proof method],[Column opening (§3.7) in hidden and revealed modes],
@@ -721,11 +721,11 @@ For `NUMERIC4` keys, require all-zero words at every all-zero row.
 position up to the page-0 capacity, including padding.
 Require each nonzero code to precede position
 `n` and represent a valid proleptic Gregorian `YYYYMMDD` with year 1–9999.
-Recompute the #rref("COL-12") digest.
+Recompute the #rref("COL-12") digest. The exact method replaces the second sentence by #exact("EXACT-50").
 
 #rid("COL-28") O combining rows across credentials MUST hash signed rows
 before adding `j+1` to every blank-node identity in credential slot `j`
-(#enc("ENC-8")). O MUST NOT admit more than 15 slots.
+(#enc("ENC-8")), or the scope of #exact("EXACT-50"). O MUST NOT admit more than 15 slots.
 
 #rid("COL-29") O MUST use identities after the #rref("COL-28") slot
 addition for term equality (#enc("ENC-8")) and read values only as Table 7 permits.
@@ -788,6 +788,8 @@ Projection and verify the signature.
   [`ed25519-columns-link-v3`],[Strict Ed25519 (#enc("ENC-13")) with #enc("ENC-12") keys],[32/64],
   [`mldsa44-columns-link-v3`],[Pure ML-DSA-44, `ML-DSA.Verify` with an empty context string #cite("FIPS204")],[1312/2420])
 
+The #dfn[linkable method] `urn:sparq:vcq:method:exact-g16-linkable:compact:v3` builds on the exact method (#exact("EXACT-42")). It supports these two suites with listed keys in revealed mode and no other row of #msec("sec-profile-registry") (#mreq("VCQ-MTH-8")).
+
 #rid("COL-43") The typed key selects the suite. I/V/O MUST use its
 identifier as `suite` in #rref("COL-15") and below.
 
@@ -800,15 +802,13 @@ identifier as `suite` in #rref("COL-15") and below.
 #rid("COL-44") H/V MUST accept a request for a native suite only under
 all three conditions. H/V MUST NOT fall back to the hidden method.
 
-+ The request names `urn:sparq:vcq:method:exact-g16-linkable:compact:v2` and mode `revealed`.
++ The request names mode `revealed` and
+  `urn:sparq:vcq:method:exact-g16-linkable:compact:v3`.
 + It pins one issuer, one verification method IRI and one valid
-  issuer key of the provisional type `NativeIssuerKey` for that suite. The key uses
+  issuer key of type `NativeIssuerKey` (#mreq("VCQ-REQ-10")) for that suite, which `cryptosuite` lists. The key uses
   `publicKeyMultibase="u"||base64url(rawKey)` without padding.
 + It omits trust lists and sets the #exact("EXACT-3") parameters to
   satisfy `1≤minCredentials=maxCredentials≤4`.
-
-The published context and shapes do not define `NativeIssuerKey` yet, so Validate
-(#mreq("VCQ-ALG-3")) refuses such a request.
 
 #rid("COL-45") H MUST refuse a native-suite presentation unless the user
 explicitly consents to that request.
@@ -827,7 +827,7 @@ Let `pairs` be their concatenation.
 + Compute the #exact("EXACT-40") context digest `Ctx` with the selected
   method, suite, profile and `revealed` mode. Replace it with
   `SHA-256("LINKCTX1"||fieldBytes(Ctx_hi)||fieldBytes(Ctx_lo)||frame(pairs))`.
-+ In the #exact("EXACT-42") public input, use the new digest halves,
++ In the #exact("EXACT-42") binding word, use the new digest halves,
   replace `EXACTST2` with `LINKSTM1` and insert each recomputed `m` in
   order before the release words.
 
@@ -842,6 +842,8 @@ for §3.8 as its second argument.
 
 This section is non-normative.
 
+The linkable method (@sec-col-link) makes no claim under #mreq("VCQ-STM-1"), #mreq("VCQ-STM-2") or #mreq("VCQ-STM-4").
+
 All Schnorr premises and inferences are assumed (#mreq("VCQ-MTH-6")).
 #cite("ZKSPARQL-SECURITY"), section “Columnar credentials”, defines CA2–CA7 and
 states the classical and quantum verdict for each property. A classical opening ties
@@ -851,7 +853,7 @@ alone, while digests and roots confirm guesses and some cells reveal terms. Only
 ML-DSA-44 issuer signature is post-quantum.
 
 Sharing Schnorr keys across suites such as #cite("ZK-MERKLE-CRYPTOSUITE")
-relies on domain separation and collision resistance #cite("ZKSPARQL-SECURITY").
+relies on domain separation and on P as a random oracle (RF-P2) #cite("ZKSPARQL-SECURITY").
 
 = Privacy considerations <sec-col-privacy>
 
@@ -1177,11 +1179,11 @@ key halves      16e9b30888bc33301c2f6ecbdd17e566 1dcd2ddca6a7c11ba82477962b1e5b8
 m               05878319fd82ff0b595b39a978b8852adcf36084f7756e05cb334d3cf326160c
 signature       5e286099a85bcf67f48cca186c4fed962e31224b4afc99214bcad2fc88d1eb57
                 9601edd013ffe4caf25d5c26b9da77814f90fdea3c6671505ac952ad3588ca03
-Ctx             f74db7f1238327c1d99b37d0c2c82e7084d4ce7625d578dd8744aeba6125d69a
-replaced Ctx    4b2bfc817cd988983c43213f115fb1f940b0f9d75769a48242aaed21b0acaed8
-auth_0          1e65110131f441df90b67db389236db840f7b946906bbe4f4518d10291ec3bdf
+Ctx             62bfe799e980a3ead4a5f75f215985e07ab44301656bdef4715fa54fd2bb5600
+replaced Ctx    99a069eb652656258122bf71a129e8d23b4bccafdb463aeb951179f5dcebaeb4
+auth_0          2d2aa9308c5d9007c4ab752119ea9865ae3f9285088bb5a1bf7c1dcda1bdb690
 k               385b7865580fd09f3080ede6d2699166d88adfcc80cf52472c3042bf69a16711
-u               2879b6cfbc2c666dbe8f3f549e7ac72b585c07a743fed77d437ebf011d8e121f
+b               07ebef378cf9e481f3114a27666cdbc1d6b921d4d8c613654faebbf56dfe6a2c
 ```
 
 #cite("ZKSPARQL-IMPL") tracks repository tests and planned vectors.
@@ -1207,6 +1209,9 @@ This section is non-normative.
   [`schnorr-poseidon2-columns-v3`],[Replaces v2. Adds pages 5–10, the subject date, five schemas and #rref("COL-48")–#rref("COL-53"). Changes numeric and date-time identities, the message label and the native suites.])
 
 Credentials issued under an earlier suite need reissue.
+`urn:sparq:vcq:method:exact-g16-linkable:compact:v3` replaces
+`urn:sparq:vcq:method:exact-g16-linkable:compact:v2`, which is reserved and defined by
+this document at commit `3814be124c271c41cb33ac539ebf4fdb53679ad3`.
 
 = References <sec-col-refs>
 

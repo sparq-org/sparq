@@ -61,8 +61,8 @@ let g = Graph::from_parts(dict, triples);
   rejected). **Body `Equal` resolved at compile time** (substitution/unification, not
   `owl:sameAs` triples); Equal in heads rejected. Distinct ground constants fail-closed
   pending value-space comparator. SPARQL-RIF entailment and larger RIF dialects deferred.
-- **Incremental maintenance** — `MaterializedGraph` keeps the closure current under
-  inserts/deletes by exact derivation counting; cost scales with the change, not a re-run.
+- **Incremental maintenance** — `MaterializedGraph` (and `MaterializedN3Graph` for stratified
+  N3 rules, negation included) follows inserts/deletes; cost scales with the change.
 - **Stratified Datalog** (opt-in `datalog`) — a small native rule dialect (RDFox-parity
   track): single or grouped `NOT { atom, atom }` (negation as failure), `AGGREGATE … BIND
   COUNT(DISTINCT ?v)/SUM/MIN/MAX/AVG(?v) AS ?c`, variable predicates, and numeric `FILTER`
@@ -81,7 +81,7 @@ let g = Graph::from_parts(dict, triples);
   STRICT opacity (batch, or `MaterializedOwlGraph::with_reify_mode`). Off by default — a
   deliberate, non-normative extension; plain `Profile::OwlRl` closures are unchanged.
 - **Proof trees** (`explain` feature) — `why(triple)` returns which rule fired from which
-  premises, recursively down to asserted facts (a flat, ZK-witness-friendly shape).
+  premises, recursively down to asserted facts (a flat, ZK-witness-friendly shape). **Rule costs** (`profile` feature) — `materialize_profiled` reports the time, conclusions and new facts of each RDFS / OWL-RL rule.
 - **RIF/XML importer** (opt-in `rif-xml`) — parse the W3C RIF-Core XML presentation
   syntax into a `rif::Document` with Or-split and Exists-flatten desugaring; fail-closed
   taxonomy rejects `Import` directives, non-Core elements, unknown builtins, non-RIF

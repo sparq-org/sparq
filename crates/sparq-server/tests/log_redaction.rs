@@ -144,6 +144,13 @@ async fn verbose_log_redacts_query_by_default_and_logs_full_when_opted_out() {
         "redacted placeholder should be present in the request log:\n{joined}"
     );
 
+    // Content that travels in a body: refused ones are logged with their parse error.
+    seen.lock().unwrap().clear();
+    post_refused_bodies(&client, &base).await;
+    let joined = seen.lock().unwrap().join("\n");
+    assert!(joined.contains("detail withheld"), "the refusals should be logged:\n{joined}");
+    assert!(!joined.contains(PII), "a request body reached the redacted log:\n{joined}");
+
     // --- Case 2: redaction OFF (--log-full-requests) ----------------------------------------
     seen.lock().unwrap().clear();
     let base = spawn(ServerConfig {
@@ -171,4 +178,32 @@ async fn verbose_log_redacts_query_by_default_and_logs_full_when_opted_out() {
         joined.contains("query=") || joined.contains("SELECT") || joined.contains("alice"),
         "with --log-full-requests the request URI/query should be logged verbatim:\n{joined}"
     );
+
+    // The same refusals do carry the body's text now, so the check above can fail.
+    seen.lock().unwrap().clear();
+    post_refused_bodies(&client, &base).await;
+    let joined = seen.lock().unwrap().join("\n");
+    assert!(joined.contains(PII), "no refusal quotes its body:\n{joined}");
+}
+
+/// Sends one malformed body, naming [`PII`], in each form that carries content.
+async fn post_refused_bodies(client: &reqwest::Client, base: &str) {
+    for (path, content_type, body) in [
+        ("sparql", "application/sparql-query", format!("SELECT * WHERE {{ {PII}")),
+        ("sparql", "application/sparql-update", format!("INSERT DATA {{ {PII}")),
+        ("sparql", "application/x-www-form-urlencoded", format!("query=SELECT {PII}")),
+        ("sparql", "application/x-www-form-urlencoded", format!("update=INSERT {PII}")),
+        ("sparql/graph?default", "text/turtle", format!("<http://ex/s> {PII}:p 1 .")),
+        ("sparql/graph?default", "application/n-triples", format!("<http://ex/s> <{PII}> 1 .")),
+    ] {
+        let resp = client
+            .post(format!("{base}/{path}"))
+            .header("content-type", content_type)
+            .body(body)
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(resp.status(), 400, "{path} {content_type}");
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 }

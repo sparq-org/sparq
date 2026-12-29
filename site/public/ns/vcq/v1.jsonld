@@ -32,6 +32,24 @@
     "TrustListReference": "vcq:TrustListReference",
     "OpenIssuers": "vcq:OpenIssuers",
     "Multikey": "sec:Multikey",
+    "NativeIssuerKey": "vcq:NativeIssuerKey",
+    "RegistryIssuerKey": "vcq:RegistryIssuerKey",
+    "registryRoot": {
+      "@id": "vcq:registryRoot",
+      "@type": "sec:multibase"
+    },
+    "registryEpoch": {
+      "@id": "vcq:registryEpoch",
+      "@type": "xsd:nonNegativeInteger"
+    },
+    "registrySize": {
+      "@id": "vcq:registrySize",
+      "@type": "xsd:nonNegativeInteger"
+    },
+    "registrySignature": {
+      "@id": "vcq:registrySignature",
+      "@type": "sec:multibase"
+    },
     "hidden": "vcq:hidden",
     "revealed": "vcq:revealed",
     "disclosed": "vcq:disclosed",
@@ -132,6 +150,10 @@
     },
     "signatureValue": {
       "@id": "vcq:signatureValue",
+      "@type": "sec:multibase"
+    },
+    "publicKey": {
+      "@id": "vcq:publicKey",
       "@type": "sec:multibase"
     },
     "result": {

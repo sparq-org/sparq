@@ -44,11 +44,13 @@
 //!   aggregate is `0` mult rounds `+ 1` open. Each `secure_equal` is `1` mult round
 //!   `+ 1` open. An all-pairs join is `|L|·|R|` such tests. (Independent tests can
 //!   batch into the same round on a real network — the harness records BOTH the
-//!   sequential round count and a batched lower bound so neither over- nor
+//!   sequential round count and the batched logical rounds so neither over- nor
 //!   under-states the round structure.)
-//! - **`field_elements_reshared`** and **`coin_tosses`** — what only the operations with
-//!   IT-MACs record: the re-sharings of their degree reductions, and the public coin of each
-//!   batched check. See "The checked recorders" below.
+//! - **`field_elements_reshared`** — the re-sharings of degree reductions, recorded by the
+//!   operations with IT-MACs, by [`CommCounter::record_parallel_round`] and by
+//!   [`crate::shared_table::TableCircuit`].
+//! - **`coin_tosses`** — the public coin of each batched MAC check. See "The checked
+//!   recorders" below.
 //!
 //! ## Bytes-per-party derivation
 //!
@@ -171,11 +173,12 @@ pub struct CommCounter {
     pub open_rounds: u64,
     /// Independent operations that COULD be batched into a single network round on
     /// a real deployment (e.g. the `|L|·|R|` equality tests of an all-pairs join
-    /// are mutually independent). Used to derive a batched round LOWER bound so the
+    /// are mutually independent). Used to derive the batched logical rounds so the
     /// round structure is not over-stated.
     pub batchable_ops: u64,
-    /// Field elements re-shared by the degree reductions of authenticated
-    /// multiplications. No other operation records its re-sharings here.
+    /// Field elements re-shared by degree reductions: those of authenticated multiplications, of
+    /// [`Self::record_parallel_round`] and of [`crate::shared_table::TableCircuit`]. No other
+    /// operation records its re-sharings here.
     pub field_elements_reshared: u64,
     /// Public coins tossed, one per batched MAC check. Each takes two rounds, commit and
     /// reveal, and [`COIN_BYTES_PER_PARTY`] bytes from every party.
@@ -278,7 +281,7 @@ impl CommCounter {
     /// So this adds `k` multiplications / opens / deals to the on-wire totals; the
     /// sequential round counters grow by `k` (the upper bound), while
     /// `batchable_ops` grows by `k` so [`Self::batched_rounds`] can report the
-    /// round LOWER bound.
+    /// batched logical rounds.
     ///
     /// Every counter is LINEAR in `k`, so this is computed in CLOSED FORM (`O(1)`),
     /// not by looping `record_deal`/`record_mult`/`record_open` `k` times — the
@@ -386,6 +389,82 @@ impl CommCounter {
         Ok(())
     }
 
+    /// Record ONE round in which `opens` values are opened and `reductions` products are
+    /// reduced to degree `threshold`, all independent of each other. A sum of products is
+    /// reduced once and counts as one multiplication. The round counts as a multiplication
+    /// round if it reduces anything and as an open round otherwise. Nothing to send is no
+    /// round.
+    pub fn record_parallel_round(
+        &mut self,
+        opens: u64,
+        reductions: u64,
+        threshold: usize,
+    ) -> Result<(), MpcError> {
+        let mut next = *self;
+        next.field_elements_opened = next
+            .field_elements_opened
+            .checked_add(opens)
+            .ok_or_else(|| overflowed("the opened-element total"))?;
+        next.multiplications = next
+            .multiplications
+            .checked_add(reductions)
+            .ok_or_else(|| overflowed("the multiplication total"))?;
+        next.record_reductions(reductions, threshold)?;
+        let rounds = if reductions > 0 {
+            Some(&mut next.mult_rounds)
+        } else if opens > 0 {
+            Some(&mut next.open_rounds)
+        } else {
+            None
+        };
+        if let Some(rounds) = rounds {
+            *rounds = rounds
+                .checked_add(1)
+                .ok_or_else(|| overflowed("the round total"))?;
+        }
+        *self = next;
+        Ok(())
+    }
+
+    /// Record `k` independent multiplications that run in one round, with their re-sharings.
+    pub(crate) fn record_mult_round(&mut self, k: u64, threshold: usize) -> Result<(), MpcError> {
+        let mut next = *self;
+        next.record_modelled_mults(k, 1)?;
+        next.record_reductions(k, threshold)?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Record `k` multiplications in `rounds` rounds, without their re-sharings.
+    pub(crate) fn record_modelled_mults(&mut self, k: u64, rounds: u64) -> Result<(), MpcError> {
+        let mults = self
+            .multiplications
+            .checked_add(k)
+            .ok_or_else(|| overflowed("the multiplication total"))?;
+        let rounds = self
+            .mult_rounds
+            .checked_add(rounds)
+            .ok_or_else(|| overflowed("the mult-round total"))?;
+        self.multiplications = mults;
+        self.mult_rounds = rounds;
+        Ok(())
+    }
+
+    /// Record `k` values opened together in one round.
+    pub(crate) fn record_open_round(&mut self, k: u64) -> Result<(), MpcError> {
+        let opened = self
+            .field_elements_opened
+            .checked_add(k)
+            .ok_or_else(|| overflowed("the opened-element total"))?;
+        let rounds = self
+            .open_rounds
+            .checked_add(1)
+            .ok_or_else(|| overflowed("the open-round total"))?;
+        self.field_elements_opened = opened;
+        self.open_rounds = rounds;
+        Ok(())
+    }
+
     /// The re-sharings of `k` degree reductions: `2t + 1` parties each share one element
     /// with all `n`.
     fn record_reductions(&mut self, k: u64, threshold: usize) -> Result<(), MpcError> {
@@ -448,11 +527,11 @@ impl CommCounter {
             .ok_or_else(|| overflowed("the sequential round total"))
     }
 
-    /// Lower-bound round count assuming all mutually-independent operations batch
-    /// into ONE round each (the optimistic real-network figure). When every op is
+    /// Logical rounds if all mutually-independent operations batch into ONE round each. A local
+    /// product counts as a round here although it sends nothing. When every op is
     /// independent (the all-pairs join), this collapses to a small constant; when
     /// ops are dependency-chained (a sort network's layers), it equals the
-    /// sequential count. Reported alongside [`Self::total_rounds`] so neither bound
+    /// sequential count. Reported alongside [`Self::total_rounds`] so neither
     /// is mistaken for the other.
     pub fn batched_rounds(&self) -> Result<u64, MpcError> {
         let sequential = self.total_rounds()?;
@@ -552,6 +631,38 @@ mod tests {
         assert_eq!(small.open_rounds, 4);
     }
 
+    #[test]
+    fn a_parallel_round_is_one_round_whatever_it_carries() {
+        use super::*;
+        let recorded = |opens, reductions| {
+            let mut c = CommCounter::new(5);
+            c.record_parallel_round(opens, reductions, 2).unwrap();
+            c
+        };
+        assert_eq!(recorded(0, 0), CommCounter::new(5));
+        assert_eq!(
+            recorded(3, 0),
+            CommCounter {
+                parties: 5,
+                field_elements_opened: 3,
+                open_rounds: 1,
+                ..Default::default()
+            }
+        );
+        // Each reduction re-shares 2t + 1 = 5 elements with 5 parties.
+        assert_eq!(
+            recorded(3, 4),
+            CommCounter {
+                parties: 5,
+                field_elements_opened: 3,
+                multiplications: 4,
+                mult_rounds: 1,
+                field_elements_reshared: 100,
+                ..Default::default()
+            }
+        );
+    }
+
     /// A REFUSED recorder leaves every counter exactly as it was.
     ///
     /// Each of these touches several counters, and assigning as it went left the
@@ -579,6 +690,13 @@ mod tests {
         let mut c = primed();
         assert!(c.record_mults(1).is_err());
         assert_eq!(c, before, "record_mults must commit all fields or none");
+
+        let mut c = primed();
+        assert!(c.record_parallel_round(1, 1, 2).is_err());
+        assert_eq!(
+            c, before,
+            "record_parallel_round must commit all fields or none"
+        );
 
         let mut c = primed();
         assert!(c.record_opens(1).is_err());
@@ -721,13 +839,13 @@ mod tests {
     #[test]
     fn batched_rounds_collapses_independent_ops() {
         // All-pairs join: many independent equalities → sequential rounds grow as
-        // 2·k, but the batched lower bound collapses to ~2 (one mult + one open
+        // 2·k, but the batched logical rounds collapse to ~2 (one mult + one open
         // round) because the tests share no data dependency.
         let mut c = CommCounter::new(3);
         let k = 16;
         c.record_independent_equalities(k).unwrap();
         assert_eq!(c.total_rounds().unwrap(), 2 * k); // sequential upper bound
-        assert_eq!(c.batched_rounds().unwrap(), 2); // batched lower bound
+        assert_eq!(c.batched_rounds().unwrap(), 2); // batched logical rounds
         assert!(c.batched_rounds().unwrap() < c.total_rounds().unwrap());
     }
 

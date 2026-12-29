@@ -185,6 +185,19 @@ impl Reasoner {
         budget: Budget,
         map: DatatypeMap,
     ) -> Result<Reasoner, UnknownReason> {
+        Self::prepare(dict, onto, profile, budget, map, &Cell::new(0))
+    }
+
+    /// As [`Self::with_profile`]. The budget steps spent on the translation are left in
+    /// `work`, whether or not it is refused.
+    pub(crate) fn prepare(
+        dict: &Dict,
+        onto: &Ontology,
+        profile: &DlProfileReport,
+        budget: Budget,
+        map: DatatypeMap,
+        work: &Cell<u64>,
+    ) -> Result<Reasoner, UnknownReason> {
         let blocking: Vec<Violation> = profile.blocking().cloned().collect();
         if !blocking.is_empty() {
             return Err(UnknownReason::NotInDl(blocking));
@@ -207,7 +220,7 @@ impl Reasoner {
                 steps: Cell::new(0),
             });
         }
-        let clauses = clausify(dict, onto, budget.max_steps, map).map_err(|u| {
+        let clauses = clausify(dict, onto, budget.max_steps, map, work).map_err(|u| {
             let source = onto.axioms[u.axiom].source.clone();
             match u.kind {
                 Refusal::Datatype => UnknownReason::DatatypeUnknown { source },
@@ -238,11 +251,10 @@ impl Reasoner {
         })
     }
 
-    /// The budget steps spent on preparing the ontology (one per clause and what the
-    /// clausifier counts) and on deciding its consistency.
+    /// The budget steps spent on indexing the clauses (one per clause) and on deciding
+    /// consistency.
     pub(crate) fn work(&self) -> u64 {
-        let clauses = self.clauses.clauses.len() as u64;
-        (self.clauses.work.saturating_add(self.steps.get())).saturating_add(clauses)
+        (self.clauses.clauses.len() as u64).saturating_add(self.steps.get())
     }
 
     /// Consistency of the whole ontology (TBox and ABox).

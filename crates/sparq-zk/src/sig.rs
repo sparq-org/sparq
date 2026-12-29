@@ -1791,10 +1791,10 @@ pub fn public_key_to_hex(pk: &PublicKey) -> String {
     to_hex(&bytes)
 }
 
-/// Parse a public key from hex. `None` on malformed/odd hex or a point that is
-/// not a valid compressed Baby-JubJub point (fail-closed).
+/// Parse a public key from the hex of exactly 32 bytes. `None` on malformed hex, any
+/// other length or a point that is not a valid compressed Baby-JubJub point (fail-closed).
 pub fn public_key_from_hex(s: &str) -> Option<PublicKey> {
-    let bytes = from_hex(s)?;
+    let bytes: [u8; 32] = from_hex(s)?.try_into().ok()?;
     let pt = Affine::<EdwardsConfig>::deserialize_compressed(&bytes[..]).ok()?;
     let pk = PublicKey(pt);
     // codex #3 + sq-l15mi (audit H-1): fail-closed unless the key is a
@@ -1826,14 +1826,11 @@ pub fn signature_to_hex(sig: &Signature) -> String {
     to_hex(&bytes)
 }
 
-/// Parse a signature from hex (`compressed(R) ‖ scalar(s)`). `None` on any
+/// Parse a signature from hex (`compressed(R) ‖ scalar(s)`, exactly 64 bytes). `None` on any
 /// malformed input (fail-closed — prover-controlled bytes never panic).
 pub fn signature_from_hex(s: &str) -> Option<Signature> {
-    let bytes = from_hex(s)?;
-    // The compressed Edwards point is 32 bytes; the scalar is the remainder.
-    if bytes.len() < 32 {
-        return None;
-    }
+    let bytes: [u8; 64] = from_hex(s)?.try_into().ok()?;
+    // The compressed Edwards point, then the scalar.
     let (r_bytes, s_bytes) = bytes.split_at(32);
     let r = Affine::<EdwardsConfig>::deserialize_compressed(r_bytes).ok()?;
     let s_scalar = JjScalar::deserialize_compressed(s_bytes).ok()?;
@@ -2374,6 +2371,9 @@ mod tests {
         assert_eq!(public_key_from_hex(&format!("0x{h}")), Some(pk));
         assert!(public_key_from_hex("zz").is_none());
         assert!(public_key_from_hex("abc").is_none()); // odd length
+        for other in [format!("{h}00"), h[..62].to_string(), format!("{h}{h}")] {
+            assert!(public_key_from_hex(&other).is_none(), "{other}");
+        }
     }
 
     #[test]
@@ -2386,6 +2386,9 @@ mod tests {
         assert!(verify(&pk, &m, &back), "deserialized sig verifies");
         assert!(signature_from_hex("zz").is_none());
         assert!(signature_from_hex("00").is_none()); // too short for R
+        for other in [format!("{h}00"), h[..126].to_string(), format!("{h}{h}")] {
+            assert!(signature_from_hex(&other).is_none(), "{other}");
+        }
     }
 
     #[test]

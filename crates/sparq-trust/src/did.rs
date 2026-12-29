@@ -24,7 +24,8 @@
 //!   policy could equally put a forged `did:key`).
 //! - **`did:web`** ([`DidWebResolver`]) — **document-fetched, network/host-rooted.** The
 //!   DID maps to an `https://` URL (per the W3C `did:web` method) serving a DID document;
-//!   the issuer key is read from that document's verification method. The root of trust is
+//!   the issuer key is read from the one verification method that `trust:issuerDid` names
+//!   by fragment, which the document must list for assertions. The root of trust is
 //!   **whoever controls the host + its TLS** — a genuine improvement over an operator
 //!   pasting hex, but only as strong as that host's control. The HTTP fetch is **not**
 //!   performed by this crate (keeping the default build dependency-light): the caller
@@ -61,6 +62,8 @@
 //! re-review when Fable returns. 🤖 SPARQ agent — trust-graph authorisation PoC.
 
 use sparq_core::baseenc::{base58btc_decode, base58btc_encode};
+use sparq_vc::did::did_key_method_id;
+pub use sparq_vc::did::{Did, DidDocumentFetcher, DidError};
 use sparq_zk::sig::{public_key_from_hex, public_key_to_hex, PublicKey};
 
 /// The multibase prefix for **base58btc** (`z`), the encoding `did:key` mandates for
@@ -75,103 +78,31 @@ pub const MULTIBASE_BASE58BTC: char = 'z';
 /// replace with a registered code.
 pub const MULTICODEC_BABYJUBJUB_PUB: u64 = 0x30_0100;
 
-/// A parsed Decentralised Identifier: the method name and the method-specific id. Only
-/// the syntactic shape is parsed here; method semantics live in the resolvers. Parsing
-/// is fail-closed — a string that is not a syntactically valid `did:<method>:<id>`
-/// yields `None`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Did {
-    /// The DID method (e.g. `"key"`, `"web"`), lowercased per the spec's method-name rule.
-    pub method: String,
-    /// The method-specific identifier (everything after `did:<method>:`).
-    pub method_specific_id: String,
-}
-
-impl Did {
-    /// Parse a `did:<method>:<method-specific-id>` string. Fail-closed: returns `None`
-    /// for anything not matching the generic DID syntax (missing `did:` scheme, empty
-    /// method, empty id). The method name must be lowercase-or-digit (method names are
-    /// case-insensitive per the DID-Core ABNF; an uppercase method is rejected here).
-    pub fn parse(s: &str) -> Option<Did> {
-        let rest = s.strip_prefix("did:")?;
-        let (method, id) = rest.split_once(':')?;
-        if method.is_empty() || id.is_empty() {
-            return None;
-        }
-        // Method name is `1*method-char` of lowercase-or-digit; reject anything else so a
-        // malformed method can never reach a resolver.
-        if !method
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-        {
-            return None;
-        }
-        Some(Did {
-            method: method.to_string(),
-            method_specific_id: id.to_string(),
-        })
-    }
-
-    /// Render the DID back to its canonical `did:<method>:<id>` string.
-    pub fn to_did_string(&self) -> String {
-        format!("did:{}:{}", self.method, self.method_specific_id)
-    }
-}
-
-/// Why a DID could not be resolved to an issuer key. Every variant is a **fail-closed**
-/// outcome: the admission gate admits nothing for a rule whose issuer DID does not
-/// resolve.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DidError {
-    /// The string was not a syntactically valid DID.
-    Malformed(String),
-    /// The DID method is not supported by this resolver (only `key` / `web` are).
-    UnsupportedMethod(String),
-    /// A `did:key` identifier did not decode to a valid sparq issuer key (bad multibase,
-    /// wrong multicodec, or not a valid compressed Baby-JubJub point).
-    BadKeyMaterial(String),
-    /// A `did:web` DID document could not be fetched (the fetcher returned an error).
-    FetchFailed(String),
-    /// A fetched `did:web` document had no usable sparq issuer verification method.
-    NoIssuerKey(String),
-}
-
-impl std::fmt::Display for DidError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            // Positional `format!` args (CodeQL rust/unused-variable false-positive avoidance).
-            DidError::Malformed(s) => write!(f, "malformed DID: {}", s),
-            DidError::UnsupportedMethod(m) => write!(f, "unsupported DID method: {}", m),
-            DidError::BadKeyMaterial(s) => write!(f, "did:key material did not decode: {}", s),
-            DidError::FetchFailed(s) => write!(f, "did:web document fetch failed: {}", s),
-            DidError::NoIssuerKey(s) => {
-                write!(f, "did:web document has no sparq issuer key: {}", s)
-            }
-        }
-    }
-}
-
-impl std::error::Error for DidError {}
-
-/// A pluggable DID resolver: map a DID to the issuer [`PublicKey`] the admission gate
-/// verifies signatures against. Implementations MUST be fail-closed (return
-/// `Err(DidError::…)` rather than a wrong key) so an unresolvable DID admits nothing.
+/// A pluggable DID resolver: map a verification method to the issuer [`PublicKey`] the
+/// admission gate verifies signatures against. Implementations MUST be fail-closed
+/// (return `Err(DidError::…)` rather than a wrong key) so an unresolvable method admits
+/// nothing.
 pub trait DidResolver {
-    /// Resolve a parsed DID to its issuer verifying key.
-    fn resolve(&self, did: &Did) -> Result<PublicKey, DidError>;
+    /// Resolve the complete verification method URL, including any fragment, for a
+    /// signature made for `proof_purpose` (such as `assertionMethod`).
+    fn resolve_method(
+        &self,
+        verification_method: &str,
+        proof_purpose: &str,
+    ) -> Result<PublicKey, DidError>;
 
-    /// Convenience: parse `s` then [`resolve`](DidResolver::resolve). Returns
-    /// [`DidError::Malformed`] if `s` is not a syntactically valid DID.
-    fn resolve_str(&self, s: &str) -> Result<PublicKey, DidError> {
-        let did = Did::parse(s).ok_or_else(|| DidError::Malformed(s.to_string()))?;
-        self.resolve(&did)
+    /// [`resolve_method`](Self::resolve_method) for the `assertionMethod` purpose, which
+    /// is the purpose of an issuer's and a status authority's signature.
+    fn resolve_str(&self, verification_method: &str) -> Result<PublicKey, DidError> {
+        self.resolve_method(verification_method, "assertionMethod")
     }
 }
 
 // --- did:key (offline, self-certifying) -----------------------------------
 
 /// The offline `did:key` resolver: decode the multibase/multicodec key material in the
-/// DID identifier to a [`PublicKey`]. No network, no document — the DID *is* the key.
+/// DID identifier to a [`PublicKey`]. No network, no document — the DID *is* the key. A
+/// fragment must repeat the identifier.
 ///
 /// Only the sparq Baby-JubJub multicodec ([`MULTICODEC_BABYJUBJUB_PUB`]) is accepted;
 /// any other codec (e.g. the standard Ed25519 `z6Mk…`) fails closed with
@@ -180,17 +111,18 @@ pub trait DidResolver {
 pub struct DidKeyResolver;
 
 impl DidResolver for DidKeyResolver {
-    fn resolve(&self, did: &Did) -> Result<PublicKey, DidError> {
-        if did.method != "key" {
-            return Err(DidError::UnsupportedMethod(did.method.clone()));
-        }
-        decode_did_key_id(&did.method_specific_id)
+    fn resolve_method(
+        &self,
+        verification_method: &str,
+        _proof_purpose: &str,
+    ) -> Result<PublicKey, DidError> {
+        decode_did_key_id(&did_key_method_id(verification_method)?)
     }
 }
 
 /// Mint the canonical `did:key` string for a sparq issuer [`PublicKey`]: multibase
 /// (`z`-base58btc) over the multicodec-prefixed compressed Baby-JubJub point. Round-trips
-/// with [`DidKeyResolver`]: `resolve(parse(did_key_for(pk))) == pk`.
+/// with [`DidKeyResolver`].
 pub fn did_key_for(pk: &PublicKey) -> String {
     // Compressed point bytes (the same 32-byte image `public_key_to_hex` encodes).
     let point = from_hex(&public_key_to_hex(pk)).expect("hex from public_key_to_hex is valid");
@@ -233,121 +165,61 @@ fn decode_did_key_id(id: &str) -> Result<PublicKey, DidError> {
 
 // --- did:web (document-fetched, pluggable fetcher) ------------------------
 
-/// A pluggable fetcher for a `did:web` DID document. The resolver hands it the resolved
-/// `https://…/did.json` URL; the implementation returns the document bytes (UTF-8 JSON)
-/// or an error. This is the **network seam** — the crate ships no HTTP client of its own,
-/// so the default build forces no `reqwest`/`ureq` onto anyone, and the resolver stays
-/// offline-testable (an in-memory map is a perfectly valid fetcher for tests / a
-/// pre-cached registry).
-pub trait DidDocumentFetcher {
-    /// Fetch the DID document at `url` (always an `https://` URL ending in `did.json`).
-    /// Return the raw UTF-8 JSON, or a human-readable error string (mapped to
-    /// [`DidError::FetchFailed`]).
-    fn fetch(&self, url: &str) -> Result<String, String>;
-}
-
-/// The `did:web` resolver over a pluggable [`DidDocumentFetcher`]. Maps the DID to its
-/// `https://` document URL (W3C `did:web` §3.2), fetches it, and extracts the sparq
-/// issuer key from the document's verification method.
-pub struct DidWebResolver<F: DidDocumentFetcher> {
-    fetcher: F,
-}
+/// The `did:web` resolver over a pluggable [`DidDocumentFetcher`]. It reads the one
+/// verification method that the DID URL names, under the document checks of
+/// [`sparq_vc::did::DidWebResolver::verification_method`].
+///
+/// A bare `did:web` DID names no key and is refused.
+pub struct DidWebResolver<F: DidDocumentFetcher>(sparq_vc::did::DidWebResolver<F>);
 
 impl<F: DidDocumentFetcher> DidWebResolver<F> {
-    /// Build a `did:web` resolver over the given fetcher.
+    /// Build a `did:web` resolver over the given fetcher. It compares the `expires` and
+    /// `revoked` times of a verification method with the system clock.
     pub fn new(fetcher: F) -> Self {
-        DidWebResolver { fetcher }
+        DidWebResolver(sparq_vc::did::DidWebResolver::new(fetcher))
     }
 
-    /// Map a `did:web` method-specific id to its document URL per the method spec:
-    /// the authority (with an optional `%3A`-encoded port) and `:`-separated path
-    /// segments become a `/`-separated path. A bare-host DID (`did:web:example.com`)
-    /// resolves to `https://example.com/.well-known/did.json`; a pathful DID
-    /// (`did:web:example.com:user:alice`) resolves to
-    /// `https://example.com/user/alice/did.json`. Returns `None` for an empty/invalid id.
+    /// Compare `expires` and `revoked` with this `xsd:dateTimeStamp` instead of the system
+    /// clock.
+    pub fn at(self, now: impl Into<String>) -> Self {
+        DidWebResolver(self.0.at(now))
+    }
+
+    /// The document URL of a `did:web` method-specific id, as
+    /// [`sparq_vc::did::DidWebResolver::document_url`].
     pub fn document_url(id: &str) -> Option<String> {
-        if id.is_empty() {
-            return None;
-        }
-        let mut parts = id.split(':');
-        let authority = parts.next()?;
-        if authority.is_empty() {
-            return None;
-        }
-        // `%3A` in the authority is a port separator per the spec.
-        let authority = authority.replace("%3A", ":");
-        let path_segments: Vec<&str> = parts.collect();
-        if path_segments.iter().any(|s| s.is_empty()) {
-            return None; // a `::` empty path segment is malformed
-        }
-        if path_segments.is_empty() {
-            Some(format!("https://{}/.well-known/did.json", authority))
-        } else {
-            Some(format!(
-                "https://{}/{}/did.json",
-                authority,
-                path_segments.join("/")
-            ))
-        }
+        sparq_vc::did::DidWebResolver::<F>::document_url(id)
     }
 }
 
 impl<F: DidDocumentFetcher> DidResolver for DidWebResolver<F> {
-    fn resolve(&self, did: &Did) -> Result<PublicKey, DidError> {
-        if did.method != "web" {
-            return Err(DidError::UnsupportedMethod(did.method.clone()));
+    /// The key of the method as `publicKeyMultibase` (the encoding of [`did_key_for`]) or
+    /// as `publicKeyHex` (the compressed point). A method carrying both is refused unless
+    /// they agree.
+    fn resolve_method(
+        &self,
+        verification_method: &str,
+        proof_purpose: &str,
+    ) -> Result<PublicKey, DidError> {
+        let found = self
+            .0
+            .verification_method(verification_method, proof_purpose)?;
+        let refuse = || DidError::NoIssuerKey(verification_method.to_string());
+        let mut keys = Vec::new();
+        if let Some(value) = found.get("publicKeyMultibase") {
+            let id = value.as_str().ok_or_else(refuse)?;
+            keys.push(decode_did_key_id(id).map_err(|_| refuse())?);
         }
-        let url = Self::document_url(&did.method_specific_id)
-            .ok_or_else(|| DidError::Malformed(did.to_did_string()))?;
-        let doc = self.fetcher.fetch(&url).map_err(DidError::FetchFailed)?;
-        extract_issuer_key_from_doc(&doc, &did.to_did_string())
-    }
-}
-
-/// Extract the sparq issuer [`PublicKey`] from a `did:web` DID document (JSON).
-///
-/// The document must carry a verification method whose `publicKeyMultibase` is the SAME
-/// multibase/multicodec encoding `did:key` uses (so a `did:web` document and a `did:key`
-/// agree on the curve tag), OR a `publicKeyHex` carrying the raw compressed point hex.
-/// The first verification method that decodes to a valid sparq key wins; if none do, this
-/// fails closed with [`DidError::NoIssuerKey`].
-fn extract_issuer_key_from_doc(doc: &str, did: &str) -> Result<PublicKey, DidError> {
-    let value: serde_json::Value =
-        serde_json::from_str(doc).map_err(|e| DidError::NoIssuerKey(format!("{}: {}", did, e)))?;
-    let methods = collect_verification_methods(&value);
-    for m in methods {
-        // `publicKeyMultibase` (preferred — same encoding as did:key).
-        if let Some(mb) = m.get("publicKeyMultibase").and_then(|v| v.as_str()) {
-            if let Ok(pk) = decode_did_key_id(mb) {
-                return Ok(pk);
-            }
+        if let Some(value) = found.get("publicKeyHex") {
+            let key = value.as_str().and_then(public_key_from_hex);
+            keys.push(key.ok_or_else(refuse)?);
         }
-        // `publicKeyHex` (raw compressed Baby-JubJub point hex — sparq-zk's native form).
-        if let Some(hex) = m.get("publicKeyHex").and_then(|v| v.as_str()) {
-            if let Some(pk) = public_key_from_hex(hex) {
-                return Ok(pk);
-            }
+        match keys[..] {
+            [key] => Ok(key),
+            [key, other] if key == other => Ok(key),
+            _ => Err(refuse()),
         }
     }
-    Err(DidError::NoIssuerKey(did.to_string()))
-}
-
-/// Collect candidate verification-method JSON objects from a DID document: the
-/// embedded objects under `verificationMethod` plus any embedded under `assertionMethod`.
-/// (A production resolver would also honour bare relationship references; the PoC scans
-/// the embedded methods, which is sufficient for the issuer-key binding.)
-fn collect_verification_methods(doc: &serde_json::Value) -> Vec<&serde_json::Value> {
-    let mut out = Vec::new();
-    for key in ["verificationMethod", "assertionMethod"] {
-        if let Some(arr) = doc.get(key).and_then(|v| v.as_array()) {
-            for m in arr {
-                if m.is_object() {
-                    out.push(m);
-                }
-            }
-        }
-    }
-    out
 }
 
 // --- minimal multibase / multicodec / hex (no extra deps — lean-core rule) -----
@@ -406,19 +278,6 @@ mod tests {
     }
 
     #[test]
-    fn did_parse_round_trips() {
-        let d = Did::parse("did:key:zABC").unwrap();
-        assert_eq!(d.method, "key");
-        assert_eq!(d.method_specific_id, "zABC");
-        assert_eq!(d.to_did_string(), "did:key:zABC");
-        // Fail-closed shapes.
-        assert!(Did::parse("did:key:").is_none());
-        assert!(Did::parse("did::id").is_none());
-        assert!(Did::parse("notadid").is_none());
-        assert!(Did::parse("did:KEY:x").is_none()); // uppercase method rejected
-    }
-
-    #[test]
     fn base58_round_trips() {
         let cases: Vec<Vec<u8>> = vec![
             vec![0u8],
@@ -459,9 +318,8 @@ mod tests {
     fn did_key_fails_closed_on_wrong_method_and_bad_material() {
         let resolver = DidKeyResolver;
         // Wrong method.
-        let web = Did::parse("did:web:example.com").unwrap();
         assert!(matches!(
-            resolver.resolve(&web),
+            resolver.resolve_str("did:web:example.com#k"),
             Err(DidError::UnsupportedMethod(_))
         ));
         // Bad multibase prefix.
@@ -480,91 +338,128 @@ mod tests {
     }
 
     #[test]
-    fn did_web_document_url_mapping() {
-        type R = DidWebResolver<NullFetcher>;
+    fn did_key_fragment_must_repeat_the_key() {
+        let did = did_key_for(&test_pk());
+        let id = did.strip_prefix("did:key:").unwrap();
         assert_eq!(
-            R::document_url("example.com"),
-            Some("https://example.com/.well-known/did.json".to_string())
+            DidKeyResolver.resolve_str(&format!("{did}#{id}")),
+            Ok(test_pk())
         );
-        assert_eq!(
-            R::document_url("example.com:user:alice"),
-            Some("https://example.com/user/alice/did.json".to_string())
-        );
-        assert_eq!(
-            R::document_url("example.com%3A3000:u"),
-            Some("https://example.com:3000/u/did.json".to_string())
-        );
-        assert_eq!(R::document_url(""), None);
-        assert_eq!(R::document_url("example.com::x"), None); // empty segment
-    }
-
-    /// A fetcher that always errors (for the URL-mapping type alias only).
-    struct NullFetcher;
-    impl DidDocumentFetcher for NullFetcher {
-        fn fetch(&self, _url: &str) -> Result<String, String> {
-            Err("null".to_string())
+        for fragment in ["", "k1"] {
+            assert!(matches!(
+                DidKeyResolver.resolve_str(&format!("{did}#{fragment}")),
+                Err(DidError::BadKeyMaterial(_))
+            ));
         }
     }
 
-    #[cfg(feature = "did")]
-    #[test]
-    fn did_web_resolves_from_an_in_memory_document() {
-        use std::collections::HashMap;
+    const WEB: &str = "did:web:issuer.example:gov";
 
-        let pk = test_pk();
-        // Same multibase/multicodec encoding as did:key (strip the `did:key:` head).
-        let mb = did_key_for(&pk)
-            .strip_prefix("did:key:")
-            .unwrap()
-            .to_string();
-        let did = "did:web:issuer.example:gov";
-        let url = DidWebResolver::<MapFetcher>::document_url("issuer.example:gov").unwrap();
-        let doc = format!(
-            r#"{{
-              "id": "{did}",
-              "verificationMethod": [
-                {{ "id": "{did}#k1", "type": "Multikey", "publicKeyMultibase": "{mb}" }}
-              ],
-              "assertionMethod": ["{did}#k1"]
-            }}"#
-        );
-        let mut map = HashMap::new();
-        map.insert(url, doc);
-        let resolver = DidWebResolver::new(MapFetcher(map));
-        let resolved = resolver.resolve_str(did).unwrap();
-        assert_eq!(resolved, pk, "did:web resolves the document's issuer key");
+    /// Serves one document at the URL of [`WEB`].
+    struct OneDocument(String);
+    impl DidDocumentFetcher for OneDocument {
+        fn fetch(&self, url: &str) -> Result<String, String> {
+            if url != "https://issuer.example/gov/did.json" {
+                return Err(format!("no document at {}", url));
+            }
+            Ok(self.0.clone())
+        }
     }
 
-    #[cfg(feature = "did")]
+    fn resolve_web(keys: &str, method: &str) -> Result<PublicKey, DidError> {
+        let other = did_key_for(&SecretKey::from_seed(9).public_key());
+        let other = other.strip_prefix("did:key:").unwrap();
+        let document = format!(
+            r##"{{
+              "id": "{WEB}",
+              "verificationMethod": [
+                {{ "id": "{WEB}#other", "controller": "{WEB}", "publicKeyMultibase": "{other}" }},
+                {{ "id": "{WEB}#k1", "controller": "{WEB}", {keys} }}
+              ],
+              "assertionMethod": ["#k1"]
+            }}"##
+        );
+        DidWebResolver::new(OneDocument(document)).resolve_str(method)
+    }
+
     #[test]
-    fn did_web_fails_closed_on_missing_or_keyless_document() {
-        use std::collections::HashMap;
-        // Empty registry → fetch fails → FetchFailed.
-        let resolver = DidWebResolver::new(MapFetcher(HashMap::new()));
+    fn did_web_resolves_the_named_method() {
+        let pk = test_pk();
+        let did = did_key_for(&pk);
+        let multibase = format!(
+            r#""publicKeyMultibase": "{}""#,
+            did.strip_prefix("did:key:").unwrap()
+        );
+        let hex = format!(r#""publicKeyHex": "{}""#, public_key_to_hex(&pk));
+        let method = format!("{WEB}#k1");
+        for keys in [
+            multibase.clone(),
+            hex.clone(),
+            format!("{multibase}, {hex}"),
+        ] {
+            assert_eq!(resolve_web(&keys, &method), Ok(pk), "{keys}");
+        }
+        // The document lists the other method for no purpose, and a bare DID names none.
+        for refused in [format!("{WEB}#other"), WEB.to_string()] {
+            assert!(
+                matches!(
+                    resolve_web(&multibase, &refused),
+                    Err(DidError::NoIssuerKey(_))
+                ),
+                "{refused}"
+            );
+        }
+        let other_hex = public_key_to_hex(&SecretKey::from_seed(9).public_key());
+        for keys in [
+            r#""type": "Multikey""#.to_string(),
+            r#""publicKeyHex": "00""#.to_string(),
+            r#""publicKeyMultibase": "z6Mk""#.to_string(),
+            format!(r#"{multibase}, "publicKeyHex": "{other_hex}""#),
+        ] {
+            assert!(
+                matches!(resolve_web(&keys, &method), Err(DidError::NoIssuerKey(_))),
+                "{keys}"
+            );
+        }
         assert!(matches!(
-            resolver.resolve_str("did:web:issuer.example"),
+            resolve_web(&multibase, "did:web:elsewhere.example#k1"),
             Err(DidError::FetchFailed(_))
         ));
-        // Present but keyless document → NoIssuerKey.
-        let url = DidWebResolver::<MapFetcher>::document_url("issuer.example").unwrap();
-        let mut map = HashMap::new();
-        map.insert(url, r#"{"id":"did:web:issuer.example"}"#.to_string());
-        let resolver = DidWebResolver::new(MapFetcher(map));
+    }
+
+    #[test]
+    fn did_web_fails_closed_on_a_missing_or_keyless_document() {
+        let resolver = DidWebResolver::new(OneDocument(format!(r#"{{ "id": "{WEB}" }}"#)));
         assert!(matches!(
-            resolver.resolve_str("did:web:issuer.example"),
+            resolver.resolve_str("did:web:issuer.example#k1"),
+            Err(DidError::FetchFailed(_))
+        ));
+        assert!(matches!(
+            resolver.resolve_str(&format!("{WEB}#k1")),
             Err(DidError::NoIssuerKey(_))
         ));
     }
 
-    #[cfg(feature = "did")]
-    struct MapFetcher(std::collections::HashMap<String, String>);
-    #[cfg(feature = "did")]
-    impl DidDocumentFetcher for MapFetcher {
-        fn fetch(&self, url: &str) -> Result<String, String> {
-            self.0
-                .get(url)
-                .cloned()
-                .ok_or_else(|| format!("no document at {}", url))
+    #[test]
+    fn did_web_document_url_mapping() {
+        let url = DidWebResolver::<OneDocument>::document_url;
+        for (id, expected) in [
+            (
+                "example.com",
+                Some("https://example.com/.well-known/did.json"),
+            ),
+            (
+                "example.com:user:alice",
+                Some("https://example.com/user/alice/did.json"),
+            ),
+            (
+                "example.com%3A3000:u",
+                Some("https://example.com:3000/u/did.json"),
+            ),
+            ("", None),
+            ("example.com::x", None), // empty segment
+        ] {
+            assert_eq!(url(id).as_deref(), expected, "{id}");
         }
     }
 }
