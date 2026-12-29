@@ -280,7 +280,7 @@
       "is_extension": false,
       "label": "Inference (rdf-mt / OWL 2 RL / N3 / entailment / rdf-turtle)",
       "note": "reasoning suites run against sparq-reason, plus the Turtle oracle",
-      "ratchet_floor": 1967,
+      "ratchet_floor": 1969,
       "runner": {
         "kind": "inference-binary"
       }
@@ -806,8 +806,8 @@
       "floor_basis": "pass — classifier + ABox realiser compute the expected outcome (sparq EXTENSION over the EL fragment implemented, NOT a full-OWL-2-EL-conformance claim)",
       "is_extension": true,
       "label": "OWL 2 EL classification (sparq-reason-el)",
-      "note": "EXTENSION ratchet — the W3C OWL 2 EL suite checks classification/subsumption semantics and this runner compares against what sparq-reason-el's classifier + ABox realiser compute over the EL fragment (CR1–CR6 + rbox + cdomain + abox): each premise classified through classify_graph (TBox closure) then realize_graph (ABox rows + inconsistency verdict), then consistency / inconsistency / positive- / negative-entailment via the shared bnode-homomorphism check (output-vocabulary completions: datatypes + equivalentClass + equivalentProperty); the 11 audited permanent divergences (property-chain ABox / reflexive property / annotation propagation / equivalentProperty extraction / unionOf / bottomDataProperty / FunctionalProperty) are reported separately, never faked as passes",
-      "ratchet_floor": 67,
+      "note": "EXTENSION ratchet — the W3C OWL 2 EL suite checks classification/subsumption semantics and this runner compares against what sparq-reason-el's classifier + ABox realiser compute over the EL fragment (CR1–CR6 + rbox + cdomain + abox): each premise classified through classify_graph (TBox closure) then realize_graph (ABox rows + inconsistency verdict), then consistency / inconsistency / positive- / negative-entailment via the shared bnode-homomorphism check (output-vocabulary completions: datatypes + equivalentClass + equivalentProperty); the 15 audited permanent divergences (property-chain ABox / reflexive property / annotation propagation / equivalentProperty extraction / unionOf / anonymous individuals / bottomDataProperty / FunctionalProperty) are reported separately, never faked as passes",
+      "ratchet_floor": 72,
       "runner": {
         "crate": "sparq-conformance",
         "feature": "el-suite",
@@ -819,11 +819,11 @@
       "ci_job": "inference-conformance",
       "command": "cargo test -p sparq-conformance --features dl-direct --test dl_suite",
       "family": "sparq extension",
-      "floor_basis": "positive-tag membership passes, EXACT-pinned (sparq EXTENSION over the L1/L2 ALCH-fragment checker — scoped fragment, NOT full OWL 2 DL and NOT a W3C ProfileIdentificationTest conformance claim); re-pinned by sq-pbz04.4.16 (M7 singleton-intersection normalization: +27, 68 -> 95); re-pinned by sq-pbz04.4.9 (L1 datatype-map-IRI refusal: -1, 95 -> 94 — the WebOnt-I5.3-015 EL profile row whose premise carries xsd:integer/xsd:string ranges now refuses extraction and honestly abstains, was a pass under the old opaque-datatype reading); re-pinned by sq-pbz04.4.8 (L1 built-in fixed-extension property refusal: -1, 94 -> 93 — the New-Feature-BottomObjectProperty-001 EL profile row, whose premise uses owl:bottomObjectProperty, now refuses extraction and honestly abstains)",
+      "floor_basis": "positive-tag membership passes, EXACT-pinned (sparq EXTENSION over the L1/L2 ALCH-fragment checker — scoped fragment, NOT full OWL 2 DL and NOT a W3C ProfileIdentificationTest conformance claim); re-pinned by sq-pbz04.4.16 (M7 singleton-intersection normalization: +27, 68 -> 95); re-pinned by sq-pbz04.4.9 (L1 datatype-map-IRI refusal: -1, 95 -> 94 — the WebOnt-I5.3-015 EL profile row whose premise carries xsd:integer/xsd:string ranges now refuses extraction and honestly abstains, was a pass under the old opaque-datatype reading); re-pinned by sq-pbz04.4.8 (L1 built-in fixed-extension property refusal: -1, 94 -> 93 — the New-Feature-BottomObjectProperty-001 EL profile row, whose premise uses owl:bottomObjectProperty, now refuses extraction and honestly abstains); re-pinned to 101 when the corpus pin moved to the W3C-hosted export (no checker change)",
       "is_extension": true,
       "label": "OWL 2 DL profile identification (Direct arm)",
-      "note": "EXTENSION ratchet — the DIRECT-arm ProfileIdentificationTest cases whose POSITIVE test:profile tags the L2 syntactic checker reproduces through the REAL fail-closed L1 extraction + grammar walk; abstentions are never passes. The 27 singleton-intersection (M7) divergences are FIXED by sq-pbz04.4.16 (L1 normalizes a 1-ary owl:intersectionOf to its member) and now pass; the positive PROFILE_DIVERGENCES pin is empty. The EXPLICIT-NEGATIVE direction is a SEPARATE lane (sq-pbz04.4.16): the export's owl:NegativePropertyAssertion profile negations refuted where L2 can (134 after sq-pbz04.4.8 moved four built-in-property rows out of the checkable set into honest extraction abstention), with an honest measured In-gap (181 of 315 checkable) where axiom-grammar membership over the ALCH shadow cannot refute full-profile membership (deferred restrictions); species assertions remain unchecked (documented)",
-      "ratchet_floor": 93,
+      "note": "EXTENSION ratchet — the DIRECT-arm ProfileIdentificationTest cases whose POSITIVE test:profile tags the L2 syntactic checker reproduces through the REAL fail-closed L1 extraction + grammar walk; abstentions are never passes. The 27 singleton-intersection (M7) divergences are FIXED by sq-pbz04.4.16 (L1 normalizes a 1-ary owl:intersectionOf to its member) and now pass; the positive PROFILE_DIVERGENCES pin is empty. The EXPLICIT-NEGATIVE direction is a SEPARATE lane (sq-pbz04.4.16): the export's owl:NegativePropertyAssertion profile negations refuted where L2 can (134 after sq-pbz04.4.8 moved four built-in-property rows out of the checkable set into honest extraction abstention), with an honest measured In-gap (173 of 307 checkable) where axiom-grammar membership over the ALCH shadow cannot refute full-profile membership (deferred restrictions); species assertions remain unchecked (documented)",
+      "ratchet_floor": 101,
       "runner": {
         "crate": "sparq-conformance",
         "feature": "dl-direct",

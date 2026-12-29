@@ -116,7 +116,7 @@ mod gated {
     /// fragment the classifier + realiser implement, NOT a full-OWL-2-EL-conformance
     /// claim.
     ///
-    /// FLOOR COMPOSITION (67 total): 45 consistency / 8 inconsistency /
+    /// FLOOR COMPOSITION (the first 67, on the earlier corpus pin): 45 consistency / 8 inconsistency /
     /// 11 positive-entailment / 3 negative-entailment.
     ///
     /// The 8 inconsistency passes are ABox-driven inconsistencies newly detected via
@@ -142,7 +142,9 @@ mod gated {
     /// (RAISED 51→67: ABox graduation — 8 inconsistency + 8 positive-entailment new
     /// passes via abox+realize_graph; equivalentProperty augmentation graduates
     /// WebOnt-equivalentProperty-003)
-    pub const EL_SUITE_FLOOR: usize = 67;
+    /// 67→72 when the corpus pin moved to the W3C-hosted export: no classifier change, that
+    /// export selects 114 check rows instead of 111.
+    pub const EL_SUITE_FLOOR: usize = 72;
 
     const T: &str = "http://www.w3.org/2007/OWL/testOntology#";
     const OWL_ONTOLOGY: &str = "http://www.w3.org/2002/07/owl#Ontology";
@@ -261,6 +263,30 @@ mod gated {
             "PERMANENT — conclusion asserts the existence of an anonymous `[ owl:unionOf (a) ]` \
              class; owl:unionOf is outside EL (recorded as a skipped axiom) and no EL rule emits \
              union / rdf:List cells",
+        ),
+        (
+            "WebOnt-I5.26-010",
+            "PERMANENT — conclusion asserts only the existence of an anonymous owl:Restriction \
+             with owl:minCardinality 1, a class expression in no axiom; cardinality restrictions \
+             are outside EL (Profiles §2.1) and the lane's output holds no class expressions",
+        ),
+        // --- positive-entailment: anonymous individuals, which EL excludes (Profiles §2.2.1) ---
+        (
+            "bnode2somevaluesfrom",
+            "PERMANENT — the premise's only fact is `a p _:x`; anonymous individuals are outside \
+             EL, and the conclusion types `a` with an anonymous ∃p.⊤, a class expression the \
+             realiser never emits (its rdf:type rows name classes)",
+        ),
+        (
+            "somevaluesfrom2bnode",
+            "PERMANENT — conclusion is `a p _:x` with an anonymous individual, outside EL; the \
+             realiser emits no property assertion to an invented successor of `a : ∃p.⊤`",
+        ),
+        (
+            "WebOnt-someValuesFrom-003",
+            "PERMANENT — conclusion is a parent chain through two anonymous individuals, outside \
+             EL; the realiser emits no property assertions to the invented successors that \
+             person ≡ ∃parent.person requires",
         ),
         // --- inconsistency: ABox clash not covered by the realiser ---
         (
