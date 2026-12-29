@@ -6,7 +6,7 @@ A zero-download, fully-deterministic micro-benchmark that gates the OWL-RL **equ
 [Deep Taxonomy](../deep-taxonomy/README.md) (subclass/transitivity): a structurally-trivial corpus
 whose OWL-RL closure size is a **closed form**, so a single deterministic assertion catches any
 under- or over-derivation in the `sameAs` path. Registry entry: `owl-sameas` in
-[`bench/benchmarks.toml`](../benchmarks.toml).
+[`bench/benchmarks.d/owl-sameas.toml`](../benchmarks.d/owl-sameas.toml).
 
 > **Why a new suite (not a query bolt-on).** No existing reasoning suite exercises `owl:sameAs`
 > equality closure: LUBM's entailed tier is subClassOf / restriction / `TransitiveProperty` /

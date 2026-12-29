@@ -225,7 +225,7 @@ See [`AGENTS.md`](AGENTS.md) for the full crate map and what each one does.
   notes and measured verdicts for the engine internals.
 - **Performance** — numbers are **not baked into the docs** (they drift). Live per-commit metrics
   are at the [benchmarks dashboard](https://sparq.jeswr.org/dev/bench); the registry and
-  exact invocations are in [`bench/benchmarks.toml`](bench/benchmarks.toml) and
+  exact invocations are in [`bench/benchmarks.d/`](bench/benchmarks.d/) and
   [`bench/CATALOG.md`](bench/CATALOG.md). The QLever comparison methodology is in
   [`bench/qlever-baselines.md`](bench/qlever-baselines.md) and the continuous Oxigraph
   differential harness in [`research/BENCHMARKS.md`](research/BENCHMARKS.md).

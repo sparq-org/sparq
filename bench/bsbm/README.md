@@ -7,7 +7,7 @@ Business Intelligence). This directory wires the **Explore** mix at CI scale. Th
 exercises navigational lookups, DISTINCT + ORDER BY + LIMIT/OFFSET, UNION, OPTIONAL-heavy left
 joins, negation-by-`OPTIONAL`+`!bound`, numeric-range and `langMatches` FILTERs, a self-join
 similarity query, a `DESCRIBE`, and a `CONSTRUCT` export. Registry entry: `bsbm` in
-[`bench/benchmarks.toml`](../benchmarks.toml).
+[`bench/benchmarks.d/bsbm.toml`](../benchmarks.d/bsbm.toml).
 
 > **Attribution.** BSBM and the `bsbmtools` generator are by Christian Bizer and Andreas
 > Schultz (Freie Universität Berlin), *"The Berlin SPARQL Benchmark"* (IJSWIS 2009). The

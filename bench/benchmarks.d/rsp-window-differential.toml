@@ -1,0 +1,12 @@
+[[benchmark]]
+id          = "rsp-window-differential"
+name        = "RSP event-time window-content differential vs RSP4J/YASPER"
+category    = "query"
+measures    = "complete canonical solution multiset equality at every report timestamp against a pinned RSP4J/YASPER capture, plus advisory sparq-rsp emit latency per window; a mutation witness proves content differences are rejected"
+invoke      = "bench/rsp-window-differential/run.sh"
+source      = "bench/rsp-window-differential/{run.sh,compare.py,README.md,Cargo.toml,Cargo.lock,src/main.rs,fixtures/*.tsv}"
+dataset     = "fixed timestamped SRBench-shaped stream + committed RSP4J/YASPER event-time golden capture"
+quiet_box_sensitive = true
+pinning     = "fixtures/srbench.ts.tsv + fixtures/rsp4j.golden.tsv + standalone Cargo.lock; comparison is timestamped canonical-multiset equality"
+records_to  = "stdout equality/mutation-witness verdicts + optional RSP_WINDOW_ENVELOPE JSON with per-window emit_latency_ns"
+status      = "ok"

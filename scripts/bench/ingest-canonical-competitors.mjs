@@ -2,9 +2,10 @@
 //
 // PURPOSE. Turn the raw canonical "sparql-same-box-comparison" gather envelopes
 // (bench/canonical-competitor-results/<date>/canonical-<suite>-<ts>.json — the exact
-// output of the dedicated quiet-box gather) into the `same_box_comparisons` array that
-// bench/dashboard/competitors.json carries and that site/scripts/sync-benchmarks.mjs then
-// copies into site/src/data/benchmarks.generated.json. This is the established data flow;
+// output of the dedicated quiet-box gather) into bench/dashboard/competitors.d/<suite>.same-box.json.
+// scripts/lib/bench_registry.py joins those files into the `same_box_comparisons` array that the
+// dashboard is published with and that site/scripts/sync-benchmarks.mjs copies into
+// site/src/data/benchmarks.generated.json. This is the established data flow;
 // before this script the same_box_comparisons rows were hand-transcribed. Committing the
 // raw envelopes + this transform makes a canonical ingest reproducible + reviewable.
 //
@@ -30,8 +31,8 @@
 //   (sq-7d3dj.34: the HTTP/TTFB panel lands in a sibling dated dir, e.g.
 //   2026-07-07-http/, whose envelopes carry DISTINCT suite ids like "sp2b-http" — so
 //   multiple dirs combine into one same_box_comparisons array without collisions).
-// It rewrites ONLY the `same_box_comparisons` key of bench/dashboard/competitors.json;
-// every other key (schema_version, engines, values, references, …) is preserved verbatim.
+// It owns every *.same-box.json there: it writes one per suite and removes the others. The files
+// written by hand (schema_version, engines, values, references, …) are not touched.
 // Re-run site/scripts/sync-benchmarks.mjs afterwards to refresh the site JSON.
 //
 // sq-7d3dj.34 — 6-col HTTP-profile envelopes: when an envelope's TSVs carry the
@@ -40,7 +41,7 @@
 // ADDITIONALLY carries values_ttfb / values_fresh / values_fresh_ttfb; the envelope's
 // `connection` note (keep-alive vs fresh-connect semantics) is carried onto the entry.
 // Engine measurement MODE is preferred from the envelope's engines map when present.
-import { readFileSync, writeFileSync, readdirSync, statSync } from "node:fs";
+import { readFileSync, writeFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -53,7 +54,8 @@ const resultsDirs = process.argv.length > 2
       .map((d) => join(resultsRoot, d))
       .filter((p) => statSync(p).isDirectory())
       .sort();
-const competitorsPath = join(repoRoot, "bench", "dashboard", "competitors.json");
+const competitorsDir = join(repoRoot, "bench", "dashboard", "competitors.d");
+const SAME_BOX = ".same-box.json";
 
 // Human labels + measurement MODE for each engine id (the CLI-vs-HTTP asymmetry the site
 // must label). Digests come from the envelope; we keep them on the engine for provenance.
@@ -483,16 +485,11 @@ for (const [suite, gathers] of bySuite) {
   }
 }
 
-// Deterministic suite order: sp2b-ish first, then the rest alphabetically.
-const suiteOrder = [...bySuite.keys()].sort((a, b) => {
-  const rank = (s) => (/sp2b/i.test(s) ? 0 : /watdiv/i.test(s) ? 1 : 2);
-  return rank(a) - rank(b) || (a < b ? -1 : 1);
-});
 // sq-hmd7l.28 — dispatch each suite to its bespoke adapter or the generic query-row
 // buildEntry. A defensive adapter that returns null (an unfinalised gather shape) is skipped
 // with a warning so the ingest never crashes and never fabricates a row.
 const sameBox = [];
-for (const s of suiteOrder) {
+for (const s of bySuite.keys()) {
   const gathers = bySuite.get(s);
   const adapter = BESPOKE_ADAPTERS[s];
   const entry = adapter ? adapter(gathers[gathers.length - 1], gathers) : buildEntry(gathers);
@@ -500,11 +497,14 @@ for (const s of suiteOrder) {
   else console.warn(`[ingest-canonical] suite '${s}': adapter produced no comparable rows (unfinalised gather shape) — skipped, not fabricated.`);
 }
 
-// ---- rewrite ONLY same_box_comparisons in competitors.json --------------------------
-const competitors = JSON.parse(readFileSync(competitorsPath, "utf8"));
-competitors.same_box_comparisons = sameBox;
-writeFileSync(competitorsPath, JSON.stringify(competitors, null, 2) + "\n");
+// ---- one file per suite; the loader puts them in display order -----------------------
+for (const f of readdirSync(competitorsDir).filter((x) => x.endsWith(SAME_BOX))) {
+  rmSync(join(competitorsDir, f));
+}
+for (const entry of sameBox) {
+  writeFileSync(join(competitorsDir, entry.suite + SAME_BOX), JSON.stringify(entry, null, 2) + "\n");
+}
 console.log(
   `[ingest-canonical] wrote ${sameBox.length} canonical same_box_comparisons ` +
-    `(${sameBox.map((c) => `${c.suite}:${c.rows.length}q`).join(", ")}) → bench/dashboard/competitors.json`,
+    `(${sameBox.map((c) => `${c.suite}:${c.rows.length}q`).join(", ")}) → bench/dashboard/competitors.d/`,
 );

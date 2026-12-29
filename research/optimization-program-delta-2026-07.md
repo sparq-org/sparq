@@ -50,7 +50,7 @@ Adjacent context that changes wave composition:
 
 | Axis | Canonical instrument today | Open beads covering it | Genuinely-new gap found |
 |---|---|---|---|
-| Query perf | deterministic ratchets are byte-only; wall-clock = `op_*`/SP2B trend series on the EC2 rig (`bench/benchmarks.toml`, `sparq-cli bench`) | .4, .7, .11, .19, .20 (+ M4 sq-pntvh, DPccp sq-iywur — owned elsewhere) | none — held on the EC2-quota constraint (§4) |
+| Query perf | deterministic ratchets are byte-only; wall-clock = `op_*`/SP2B trend series on the EC2 rig (`bench/benchmarks.d/`, `sparq-cli bench`) | .4, .7, .11, .19, .20 (+ M4 sq-pntvh, DPccp sq-iywur — owned elsewhere) | none — held on the EC2-quota constraint (§4) |
 | Memory | `store_bytes_per_triple[_small]`, `dict_bytes_per_term` ratchets; `Graph::heap_bytes` accessor; **no allocation-count instrument anywhere** (verified: no counting `GlobalAlloc`/dhat/stats_alloc in `bench/` or any bench harness) | .8, .16 (+ .6 alloc-removal, .19/.7 alloc claims) | **YES — sq-7d3dj.22**: the plans of .6/.7/.16/.19 all cite "allocation counts" against an instrument that does not exist |
 | HTTP throughput | `bench/serve-throughput/` harness (req/s, p50/p99, peak RSS) — landed by .5; canonical numbers EC2-only | .12, .13 (both unblocked by .5) | **YES — sq-7d3dj.23**: the harness has **no TTFB metric** (verified by inspection), yet TTFB is Wave D's declared win metric |
 | Ingest time | `parse_ns_per_byte` (advisory, pinned corpus) + byte-identity differential suites | .6, .9, .21, sq-dzfzq | none |

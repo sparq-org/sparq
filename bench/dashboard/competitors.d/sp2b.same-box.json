@@ -1,0 +1,241 @@
+{
+  "suite": "sp2b",
+  "scale": "SP2Bench 250000 triples (real Freiburg sp2b_gen, deterministic)",
+  "iters": 5,
+  "git_commit": "0ab87b2a",
+  "gathered_at_utc": "2026-07-07T01:11:26Z",
+  "canonical": true,
+  "combine": "best-of the 2 back-to-back canonical gathers (20260707T015305Z + 20260707T015316Z): per-engine per-query MIN best_us; solution COUNTS are identical across the gathers. best-of = min-of-2×5, the least-contended estimate; it also removes transient contention spikes (e.g. a virtuoso q09 blip) uniformly for every engine.",
+  "source": "canonical gather 'sparql-same-box-comparison' (canonical-competitor-matrix (sq-1sa9r)) — raw envelopes committed at bench/canonical-competitor-results/2026-07-07/, ingested by scripts/bench/ingest-canonical-competitors.mjs",
+  "count_crosscheck_note": "all_agree = every engine that produced a (non-ERROR) count agrees. matches_expected = those counts equal bench/<suite>/expected-rows.tsv. A disagreement is recorded HONESTLY (never adjusted); this is why COUNT is checked before trusting any timing.",
+  "env": {
+    "host_class": "dedicated-quiet-ec2-c6i.4xlarge (CANONICAL 16 vCPU / 32 GiB x86_64)",
+    "quiet_box": true,
+    "gathered_at_utc": "2026-07-07T01:11:26Z",
+    "cpu_model": "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
+    "kernel": "6.17.0-1019-aws",
+    "note": "sparq/oxigraph = pure load seconds; fuseki/virtuoso/qlever = whole-recipe wall (image-cached pull+load+query+teardown)"
+  },
+  "engines": [
+    {
+      "id": "sparq",
+      "label": "sparq",
+      "version": "0ab87b2a",
+      "mode": "CLI in-process (sparq-cli bench, COUNT mode)",
+      "status": "ok"
+    },
+    {
+      "id": "oxigraph",
+      "label": "Oxigraph",
+      "version": "0.5.9",
+      "mode": "CLI in-process (prebuilt on-disk store, sha256-pinned)",
+      "status": "ok"
+    },
+    {
+      "id": "fuseki",
+      "label": "Apache Jena Fuseki",
+      "version": "apache-jena-fuseki (docker) (sha256:b1d0c96f19ad…)",
+      "mode": "HTTP SPARQL adapter (tdb2.tdbloader → fuseki-server)",
+      "status": "failed",
+      "failure": "engine run failed (~1800.7s wall) — no query timings captured; shown as failed, not blank"
+    },
+    {
+      "id": "virtuoso",
+      "label": "Virtuoso Open-Source 7",
+      "version": "openlink/virtuoso-opensource-7 (sha256:2a9914b95f8a…)",
+      "mode": "HTTP SPARQL adapter (isql ld_dir)",
+      "status": "ok"
+    },
+    {
+      "id": "qlever",
+      "label": "QLever",
+      "version": "adfreiburg/qlever (sha256:2cc33823e65a…)",
+      "mode": "HTTP SPARQL adapter (qlever-index → qlever-server)",
+      "status": "ok"
+    }
+  ],
+  "rows": [
+    {
+      "query": "q01",
+      "unit": "µs",
+      "rows": 1,
+      "values": {
+        "sparq": 10.5,
+        "oxigraph": 14296.3,
+        "fuseki": null,
+        "virtuoso": 743,
+        "qlever": 2946.9
+      },
+      "count_match": true
+    },
+    {
+      "query": "q02",
+      "unit": "µs",
+      "rows": 6067,
+      "values": {
+        "sparq": 6183.8,
+        "oxigraph": 524517.7,
+        "fuseki": null,
+        "virtuoso": 340770,
+        "qlever": 276392.4
+      },
+      "count_match": true
+    },
+    {
+      "query": "q03a",
+      "unit": "µs",
+      "rows": 15823,
+      "values": {
+        "sparq": 11804,
+        "oxigraph": 218440.3,
+        "fuseki": null,
+        "virtuoso": 95121,
+        "qlever": 46230.5
+      },
+      "count_match": true
+    },
+    {
+      "query": "q03b",
+      "unit": "µs",
+      "rows": 114,
+      "values": {
+        "sparq": 11315.9,
+        "oxigraph": 128549.8,
+        "fuseki": null,
+        "virtuoso": 1378,
+        "qlever": 1576.4
+      },
+      "count_match": true
+    },
+    {
+      "query": "q03c",
+      "unit": "µs",
+      "rows": 0,
+      "values": {
+        "sparq": 11393.2,
+        "oxigraph": 126918.1,
+        "fuseki": null,
+        "virtuoso": 613,
+        "qlever": 1246.6
+      },
+      "count_match": true
+    },
+    {
+      "query": "q04",
+      "unit": "µs",
+      "rows": 541911,
+      "values": {
+        "sparq": 347814.3,
+        "oxigraph": 19702535.7,
+        "fuseki": null,
+        "virtuoso": 8220214,
+        "qlever": 2900056.2
+      },
+      "count_match": true
+    },
+    {
+      "query": "q05b",
+      "unit": "µs",
+      "rows": 6933,
+      "values": {
+        "sparq": 15409.2,
+        "oxigraph": 612795.9,
+        "fuseki": null,
+        "virtuoso": 109939,
+        "qlever": 31787.2
+      },
+      "count_match": true
+    },
+    {
+      "query": "q07",
+      "unit": "µs",
+      "rows": 48,
+      "values": {
+        "sparq": 20378.9,
+        "oxigraph": null,
+        "fuseki": null,
+        "virtuoso": 508290,
+        "qlever": 8031.1
+      },
+      "count_match": true
+    },
+    {
+      "query": "q08",
+      "unit": "µs",
+      "rows": 358,
+      "values": {
+        "sparq": 153318,
+        "oxigraph": null,
+        "fuseki": null,
+        "virtuoso": 12809,
+        "qlever": 8567.8
+      },
+      "count_match": false
+    },
+    {
+      "query": "q09",
+      "unit": "µs",
+      "rows": 4,
+      "values": {
+        "sparq": 20488.4,
+        "oxigraph": 185741.3,
+        "fuseki": null,
+        "virtuoso": 13417,
+        "qlever": 1343.6
+      },
+      "count_match": true
+    },
+    {
+      "query": "q10",
+      "unit": "µs",
+      "rows": 452,
+      "values": {
+        "sparq": 3.7,
+        "oxigraph": 16483.8,
+        "fuseki": null,
+        "virtuoso": 5523,
+        "qlever": 4521.1
+      },
+      "count_match": true
+    },
+    {
+      "query": "q11",
+      "unit": "µs",
+      "rows": 10,
+      "values": {
+        "sparq": 24552.2,
+        "oxigraph": 742647.9,
+        "fuseki": null,
+        "virtuoso": 13407,
+        "qlever": 1925.2
+      },
+      "count_match": true
+    },
+    {
+      "query": "q12b",
+      "unit": "µs",
+      "rows": 1,
+      "values": {
+        "sparq": 153496.5,
+        "oxigraph": 49991323.8,
+        "fuseki": null,
+        "virtuoso": 9003,
+        "qlever": 7218.5
+      },
+      "count_match": false
+    },
+    {
+      "query": "q12c",
+      "unit": "µs",
+      "rows": 0,
+      "values": {
+        "sparq": 5.2,
+        "oxigraph": 10764.2,
+        "fuseki": null,
+        "virtuoso": 573,
+        "qlever": 1389.6
+      },
+      "count_match": true
+    }
+  ]
+}

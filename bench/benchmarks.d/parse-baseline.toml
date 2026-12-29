@@ -1,0 +1,12 @@
+[[benchmark]]
+id          = "parse-baseline"
+name        = "Custom-parsers BASELINE harness (NT/TTL/compressed)"
+category    = "parse"
+measures    = "MB/s over decompressed bytes: memscan ceiling, oxttl parse-only/parse+intern/full Graph, incumbent NT parser serial+all-cores, gzip/zstd decode-only, streaming-vs-two-stage; median of 3 wall"
+invoke      = "cd bench/parse && cargo build --release && ./target/release/parse-baseline bench-nt <data.nt>   # also bench-ttl, bench-zip; gen/to-ttl/compress prepare datasets"
+source      = "bench/parse/{README.md,Cargo.toml}, parse-baseline bin"
+dataset     = "data/ (gitignored): Wikidata truthy first 1.5M lines (~173MB) and synthetic (gen 320000 ~162MB NT/~57MB TTL); + compressed variants"
+quiet_box_sensitive = true
+pinning     = "dataset slice size; mimalloc + fat LTO build to match shipped ingest"
+records_to  = "stdout; analysis research/custom-parsers-baseline.md"
+status      = "ok"

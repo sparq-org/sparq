@@ -6,7 +6,7 @@ ontology plus 14 queries that, unlike the operator-focused suites (SP2Bench, Wat
 designed so that **several queries only return their complete answer once OWL/RDFS entailment
 has been applied**. That makes LUBM the suite that exercises sparq's reasoner
 (`sparq-cli reason rdfs|owl`) end-to-end, not just its query engine. Registry entry: `lubm` in
-[`bench/benchmarks.toml`](../benchmarks.toml).
+[`bench/benchmarks.d/lubm.toml`](../benchmarks.d/lubm.toml).
 
 > **Attribution.** Data + queries are the Lehigh University Benchmark, Yuanbo Guo, Zhengxiang
 > Pan, Jeff Heflin, *"LUBM: A Benchmark for OWL Knowledge Base Systems"* (Journal of Web
