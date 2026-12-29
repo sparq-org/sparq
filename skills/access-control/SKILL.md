@@ -116,7 +116,9 @@ Materialize the authorization view from the access-control documents, then enfor
   enumeration before it), `reason_millis` (the fixpoint) and `install_millis` (filtering and
   installing the view); `index_millis`, outside `millis`, is the time the `PodStore` methods
   then spend pruning provenance, recording static coverage, replaying bridged grants and
-  rebuilding the session index (`0.0` from the free functions). `store.last_rebuild() ->
+  rebuilding the session index (`0.0` from the free functions). After an access-control write
+  the store may re-derive only a part of the view (`scoped_origins`, `fallback`; see
+  `put_acl`), and `strata_facts` is then the sum over the parts. `store.last_rebuild() ->
   Option<&MaterializeStats>` returns the timings of the last successful WAC/ACP rebuild,
   including one a `put_acl`/`delete_acl` or an update that rebuilds the view ran. An update
   that changes rules also materializes them on a fork first; that check is not recorded, so
@@ -403,18 +405,27 @@ Materialize the authorization view from the access-control documents, then enfor
   authorization** — the server authorizes the request itself (e.g. `decide(.., Mode::Control)`)
   and `update_as` remains the session-checked write path. Always-present API (no cargo gate;
   mirrors `update_as`/`decide` — adds no dependency).
-  **Scale (issue #1571, sq-b7k7u):** an atomic single-`.acl`/`.acr` write still
-  re-materializes the whole auth view (the incremental materializer is deferred), but the
-  session-cache invalidation is **diff-based** (sq-b7k7u fix): `reindex_with`
-  diffs old vs new `AuthIndex` per-origin and invalidates exactly the origins whose (allow,
-  deny, cond) buckets changed — so a write to one pod does **not** cold-start every other
-  pod's cached view, and cross-origin dependencies (WAC `acl:agentGroup` membership hosted on
-  a different pod, foreign-subject grant triples, ACP cross-document policy/matcher
-  indirection) are caught automatically: if a write at origin A changes B's effective grants,
-  B's new index buckets differ → B is invalidated too. If the matcher maps change (not
-  origin-bucketed), it falls back to a full cache clear. A differential property test asserts
-  the scoped-cache state equals a from-scratch rebuild after every write (incl. the
-  fail-open-critical revoke direction and cross-origin agentGroup revoke).
+  **Scale (issues #1571, #5579):** the first write to an access-control or group document
+  after a `materialize_*` call rebuilds the whole auth view, and keeps what it needs for the
+  next ones: they re-derive only the origins (`scheme://authority`) the write affects, being
+  the written document's and those of every document that uses it (an `acl:agentGroup`
+  document, an ACP policy or matcher document), and invalidate only their slices of the
+  cached sessions. The view, index and stored provenance are exactly those of a full rebuild
+  (a property test compares them after every write of random sequences). Where that cannot be
+  shown the store falls back to a full rebuild, with the same result:
+  `last_rebuild()` gives `scoped_origins` (how many origins were re-derived, `None` for a
+  full run), `fallback: Option<ScopeFallback>` (why a write's rebuild was a full one), and
+  the running totals `scoped_rebuilds` / `fallback_rebuilds`. The reasons are
+  `NoRetainedState` (that first write; also after `graph_unchecked_mut`, a changed
+  allowance or budget, a failed commit or a wildcard `CLEAR`/`DROP`), `SharedDocument` (more
+  than one origin uses the written document), `SharedMatcher` (an exception matcher of an
+  unaffected origin would accept someone else), `RejectionMarks` (the store's first rejected
+  `.acl` appears or its last one goes), `OpaqueOrigin` (a `urn:` name), `ManyOrigins` (over a
+  quarter of them), `Allowance` (the store is near its allowance or budget, which only a full
+  run may refuse) and `RunFailed`. A store whose rules are written keeps a second copy of the
+  view in memory. With a bridged ODRL or trust grant installed, the view graph and index are
+  rebuilt whole (no reasoning), and with `odrl-bridge` compiled in each write also copies the
+  view as the refresh baseline. `rematerialize_after_edit` always rebuilds in full.
   The same origin-partitioned index makes `decide` cost one pod's grants, not the whole store.
 - `store.accessible(&Session, Mode) -> Arc<Vec<NamedNode>>` /
   `store.accessible_set(...)` / `store.view_for(...) -> DatasetView` /
@@ -477,15 +488,16 @@ Materialize the authorization view from the access-control documents, then enfor
   principal, `Control` holders included (the legitimate route to author an ACL is a
   `Control`-gated write of the governed resource's own ACL, never a child mint — so the
   create path stays uniformly closed). The guard is deliberately broader than the exact-case
-  suffix the resolver derives: case variants (`secret.ACL`), the container-child trailing
-  slash (`secret.acl/`), the bare `.acl`/`.acr`, and percent-encoded spellings (`secret%2Eacl`,
+  suffix the resolver derives: case variants (`secret.ACL`), trailing slashes and dots
+  (`secret.acl/`, `secret.acl.`), the bare `.acl`/`.acr`, and percent-encoded spellings (`secret%2Eacl`,
   `secret.ac%6C`, double-encoded, or a smuggled `%2F`) are all refused; a mid-path `.acl`
   (`x.acl/child`) and a name that merely contains `acl` are not. Unusable child names (empty,
   `.`/`..`, any decoded path separator) and a non-slash-terminated `container` are refused
   the same way. **The refusal is DEFINITIVE (`Resolved` ⇒ 403), never retryable** — it does
   not depend on the ACL state, so a transient/`Unloaded` condition can never downgrade it to
   "try again". When the name is benign the decision is exactly `decide(container, mode)`,
-  fail-closed contract unchanged. `mode` is what the create verb requires on the CONTAINER
+  fail-closed contract unchanged. The predicate lives in the dependency-free `sparq-control-name`
+  crate, which the LWS server's create paths use too. `mode` is what the create verb requires on the CONTAINER
   (`Append` for POST, `Write` for a PUT-create); this crate's rules do not materialize WAC's
   `Write` ⇒ `Append` subsumption, so ask for the mode you mean. `is_control_document_name`
   is public so a resource server applies the SAME predicate at its own mint chokepoint and
@@ -1474,13 +1486,23 @@ worked example is the golden test: empty under Alice's strict preference, non-em
 chains — `secx:AdversaryModel` (`Malicious ⊐ Covert ⊐ SemiHonest`) and `secx:CorruptionThreshold`
 (`DishonestMajority ⊐ HonestMajority ⊐ SuperHonestMajority`, ordered by how much corruption is
 *tolerated*) — with `secx:requiresAdversaryModel` / `secx:requiresCorruptionThreshold` as their
-leftOperands. `secx:assumption` stays human-facing PROVENANCE: this reasoner keys only on
-`(dimension, level)`, so an `secx:assumption secx:SemiHonest` triple alone can never be discharged.
+leftOperands.
 `sparq-mpc` ships its per-protocol levels as `crates/sparq-mpc/ontologies/secprop-mpc-methods.ttl`
 (behind its default-OFF `secprop-annotations` feature, surfaced as `sparq_mpc::secprop::annotations_n3()`),
 so `requiresAdversaryModel gteq secx:Malicious` mechanically excludes **every** `sparq-mpc` protocol
 while `gteq secx:SemiHonest` admits them — the exclusion is computed by THIS reasoner, not by a
 crate-local predicate (end-to-end test `crates/sparq-mpc/tests/secprop_admissibility.rs`).
+
+**Forbidding an assumption (#3610).** `secx:forbidsAssumption odrl:eq X` requires that the method does
+not rest on assumption `X` (`secx:SemiHonest`, `secx:HonestMajority`, `secx:IssuerHonesty`, …); write one
+constraint per assumption. It is met only if the annotations state `M secx:doesNotAssume X` and no
+assertion of `M` records `secx:assumption X`. `admissible` also refuses any constraint that has more
+than one left operand, operator or right operand. A method that says nothing about `X` is refused, because a
+missing annotation does not show that the assumption is absent; so is one whose annotations contradict
+each other. Any operator but `odrl:eq` is refused. The rules are `ASSUMPTION_RULES`. No method in the
+bundled sparq-zk and `sparq-mpc` graphs states `secx:doesNotAssume` yet, so such a constraint excludes
+all of them. The dual-leaf methods record `secx:IssuerHonesty`, and every `sparq-mpc` protocol records `secx:SemiHonest` and
+`secx:HonestMajority`. These are recorded claims, not proofs.
 
 ### Property-admissibility PRE-CHECK in the admission gate — opt-in `secprop-precheck` (sq-dt5hv Phase 5 + sq-nrwqs Phase 5.1, design §5b)
 
@@ -1489,8 +1511,9 @@ crate-local predicate (end-to-end test `crates/sparq-mpc/tests/secprop_admissibi
 wires the admissibility reduction above into the REAL admission path as an **optional pre-admission check**.
 The `preference: Option<&AdmissibilityPreference>` carries the requester's machine-reasonable **ODRL privacy
 preference** — the presented proof's `method_iri` (the `zk:scheme`/`zk:cryptosuite` the registry records)
-and a `constraints: Vec<AdmissibilityConstraint>`, each a **structured** `gteq` constraint of two validated
-IRIs (`left_operand` = a `secx:requires…` operand, `right_operand` = the required level).
+and a `constraints: Vec<AdmissibilityConstraint>`, each a **structured** constraint of two validated
+IRIs (`left_operand` = a `secx:requires…` operand, `right_operand` = the required level, compared with
+`gteq`; or `left_operand` = `secx:forbidsAssumption`, `right_operand` = the assumption, with `eq`).
 
 **Phase 5.1 (sq-nrwqs) — bundled annotations + structured policy = tamper-resistant.** The caller supplies
 **no raw N3 at all**: the method's `secprop` property annotations are resolved from the bundled, drift-pinned

@@ -64,7 +64,12 @@ pub(crate) fn render(
             pruned: (0..sources)
                 .filter(|s| p.candidates.iter().all(|c| c.source != *s))
                 .collect(),
-            total: p.total_cardinality(),
+            // An empty floating-point sum would display as -0 rows.
+            total: if p.candidates.is_empty() {
+                0.0
+            } else {
+                p.total_cardinality()
+            },
         })
         .collect();
     let mut steps = Vec::new();
