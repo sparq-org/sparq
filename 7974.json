@@ -1,0 +1,14 @@
+{
+ "pr": 7974,
+ "sha": "48a0386f47fdcca346d25df1ccc43150865f90ca",
+ "title": "feat(introspect): faster facet counts, measured against SPARQL",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
+ "joined": "2026-12-29T23:43:46.373672+00:00",
+ "hold_from": "2026-12-29T23:43:46.373672+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
