@@ -174,6 +174,9 @@ What the description carries (all serde `Serialize + Deserialize`):
   carries the source-component IRI, selected shape message (or generated
   fallback), optional offending value, severity and suggestions. Plain
   `derive_form` and `derive_form_with_model` leave these vectors empty.
+  Forms enable `sparq-shacl/query-budget`. The row cap includes validation results.
+  On exhaustion, `derive_form_validated` adds a form-level `urn:sparq:forms:QueryBudget`
+  violation. Both review functions return a refusal with `query budget exceeded (…)`.
 - **`values[].nested`** — `sh:node` values recurse into nested sub-forms
   (`dash:DetailsEditor`), `max_depth`-limited and cycle-safe. Parts that link to each
   other can still multiply, so there is a total limit too; `sub_forms_cut` on the

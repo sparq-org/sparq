@@ -7,15 +7,18 @@
 mod eval;
 mod expansion;
 mod functions;
-pub use functions::with_query_budget;
 // (sq-uz0) sh:shapesGraph / owl:imports shapes-graph ASSEMBLY
 // (W3C SHACL §§3.1/3.3 (shapes-graph)) — OPT-IN behind the `imports` cargo feature so the base
 // validation path carries zero assembly code when off. Zero new dependencies:
 // a pure traversal over `GraphView` + `Dict` the crate already uses.
 #[cfg(feature = "imports")]
 pub mod imports;
+mod limits;
+#[cfg(feature = "query-budget")]
+pub use limits::with_query_budget;
 pub mod model;
 mod node_expr;
+mod parameters;
 pub mod path;
 mod prebound_update;
 pub use prebound_update::{prebound_update_changes, UpdateChanges};
@@ -23,9 +26,10 @@ mod report;
 #[cfg(any(feature = "shacl-af", feature = "sparql-rl"))]
 mod rule_schedule;
 pub use node_expr::{
-    eval_node_expression, eval_node_expression_result, eval_node_expression_with_scope,
-    NodeExpressions, Scope,
+    eval_node_expression, eval_node_expression_result, eval_node_expression_with_scope, Scope,
 };
+#[cfg(feature = "query-budget")]
+pub use node_expr::NodeExpressions;
 // (sq-d1dw) SHACL-AF rules (`sh:rule`) — OPT-IN behind the `shacl-af`
 // cargo feature so the base validation path carries zero rule code when off.
 #[cfg(feature = "shacl-af")]
@@ -37,6 +41,9 @@ pub mod rules12;
 // (and the default + wasm bundles) carry zero parser code when off.
 #[cfg(feature = "scs")]
 pub mod scs;
+// (sq-lsp7k.2.3) Validation results as query rows, behind `validate-service`.
+#[cfg(feature = "validate-service")]
+pub mod service;
 mod sparql;
 #[cfg(feature = "sparql-rl")]
 pub mod sparql_rl;
@@ -320,7 +327,7 @@ pub fn validate_strict_shacl10(
     data: &Graph,
     shapes: &Graph,
 ) -> Result<ValidationReport, ShaclFailure> {
-    let mut model = ShapesModel::parse(shapes);
+    let mut model = ShapesModel::parse_as(shapes, report::SeverityPolicy::Shacl10);
     model
         .pre_binding_failures
         .extend(sparql::legacy_failures(&model));

@@ -4,7 +4,7 @@
 # Preserve target_features for wasm-opt, which strips the symbols afterwards.
 strip = false
 
-# Keep the full SDK within its size budget. SPARQL execution and storage
+# Keep the full SDK within its size budget. Storage and join kernels
 # keep their workspace settings.
 [profile.release-wasm.package.oxjsonld]
 opt-level = "z"
@@ -29,9 +29,10 @@ opt-level = "z"
 
 # Only the form bridge uses serde_json here. The SPARQL result writer lives
 # in the engine and shares its string escaping with sparq-core.
-[profile.release-wasm.package.sparq-forms]
-opt-level = "z"
 [profile.release-wasm.package.serde_json]
 opt-level = "z"
 [profile.release-wasm.package.sparq-wasm]
 opt-level = "z"
+
+[profile.release-wasm.package.sparq-engine]
+opt-level = "s"

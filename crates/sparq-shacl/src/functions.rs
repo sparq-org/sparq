@@ -1,12 +1,12 @@
 //! Query-local SHACL function definitions and processing failures.
+use crate::limits::Limits;
 use crate::model::sh;
+use crate::parameters::is_optional;
 use crate::report::SeverityPolicy;
 use crate::view::GraphView;
 use oxrdf::{NamedNode, Term};
 use sparq_core::Graph;
-use sparq_engine::{
-    BudgetExceeded, FunctionRegistry, PreparedQuery, QueryBudget, QueryFailure, QueryResult,
-};
+use sparq_engine::{FunctionRegistry, PreparedQuery, QueryResult};
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
@@ -16,6 +16,7 @@ const SHNEX: &str = "http://www.w3.org/ns/shacl-node-expr#";
 struct Context {
     source: Arc<Graph>,
     severity: SeverityPolicy,
+    limits: Limits,
     graph_name: Term,
     messages: rustc_hash::FxHashMap<Term, Vec<Term>>,
     data: Option<Arc<Graph>>,
@@ -25,8 +26,6 @@ struct Context {
     model: std::sync::OnceLock<Arc<crate::ShapesModel>>,
 }
 thread_local! {
-    static BUDGET: RefCell<Option<QueryBudget>> = const { RefCell::new(None) };
-    static EXHAUSTED: Cell<Option<BudgetExceeded>> = const { Cell::new(None) };
     static BINDING_TOKEN: String = oxrdf::BlankNode::default().as_str().to_string();
     static FUNCTION_DEPTH: Cell<usize> = const { Cell::new(0) };
     static CONTEXT: RefCell<Vec<Arc<Context>>> = const { RefCell::new(Vec::new()) };
@@ -67,7 +66,12 @@ fn with_context<T>(context: &Arc<Context>, f: impl FnOnce() -> T) -> T {
     }
     CONTEXT.with(|c| c.borrow_mut().push(context.clone()));
     let _guard = Guard;
-    f()
+    context.limits.scope(f)
+}
+
+/// The limits of the enclosing validation, also on an engine worker thread.
+pub(crate) fn limits() -> Limits {
+    Limits::current()
 }
 
 pub(crate) fn with_validation<T>(
@@ -86,6 +90,7 @@ pub(crate) fn with_validation<T>(
     let context = Arc::new(Context {
         source,
         severity,
+        limits: limits(),
         messages,
         graph_name: oxrdf::BlankNode::default().into(),
         data: (!functions.is_empty()).then(|| Arc::new(fork_data(data))),
@@ -207,90 +212,16 @@ fn with_dataset<T>(data: &Graph, shapes_graph: bool, f: impl FnOnce(&Graph) -> T
     }
 }
 
-/// Bounds SHACL-SPARQL queries on this thread, including nested node expressions.
-/// The closure receives the effective limits for any previews it evaluates itself.
-/// Nested calls can tighten the row, memory and deadline limits.
-///
-/// # Errors
-/// Reports a budget failure even when a lenient validator would skip the query.
-pub fn with_query_budget<T>(
-    mut budget: QueryBudget,
-    run: impl FnOnce(&QueryBudget) -> T,
-) -> Result<T, String> {
-    struct Restore(Option<QueryBudget>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            if self.0.is_none() {
-                EXHAUSTED.set(None);
-            }
-            BUDGET.set(self.0.take());
-        }
-    }
-    let _restore = BUDGET.with_borrow_mut(|current| {
-        if let Some(outer) = current {
-            budget.max_rows = budget.max_rows.into_iter().chain(outer.max_rows).min();
-            budget.max_bytes = budget.max_bytes.into_iter().chain(outer.max_bytes).min();
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                budget.deadline = budget.deadline.into_iter().chain(outer.deadline).min();
-            }
-            if budget.cancel.is_none() {
-                budget.cancel.clone_from(&outer.cancel);
-            }
-        }
-        Restore(current.replace(budget.clone()))
-    });
-    let check = || {
-        if budget
-            .cancel
-            .as_ref()
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
-        {
-            EXHAUSTED.set(Some(BudgetExceeded::Cancelled));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if budget
-            .deadline
-            .is_some_and(|end| std::time::Instant::now() >= end)
-        {
-            EXHAUSTED.set(Some(BudgetExceeded::Deadline));
-        }
-        match EXHAUSTED.get() {
-            Some(cause) => Err(QueryFailure::Budget(cause).to_string()),
-            None => Ok(()),
-        }
-    };
-    check()?;
-    let result = run(&budget);
-    check()?;
-    Ok(result)
-}
-
 pub(crate) fn query(
     data: &Graph,
     query: &PreparedQuery,
     shapes_graph: bool,
 ) -> Result<QueryResult, String> {
-    with_dataset(data, shapes_graph, |data| {
-        let budget = BUDGET.with_borrow(Clone::clone);
-        let Some(budget) = budget else {
-            return sparq_engine::query_prepared(data, query);
-        };
-        if let Some(cause) = EXHAUSTED.get() {
-            return Err(QueryFailure::Budget(cause).to_string());
-        }
-        sparq_engine::query_prepared_with_budget_detailed(data, query, &budget).map_err(|error| {
-            if let QueryFailure::Budget(cause) = error {
-                EXHAUSTED.set(Some(cause));
-            }
-            error.to_string()
-        })
-    })
+    with_dataset(data, shapes_graph, |data| limits().query(data, query))
 }
 
-pub(crate) fn ask(data: &Graph, prepared: &PreparedQuery) -> Result<bool, String> {
-    // The typed query entry point encodes a true ASK as one empty row.
-    query(data, prepared, false).map(|result| !result.rows.is_empty())
+pub(crate) fn ask(data: &Graph, query: &PreparedQuery) -> Result<bool, String> {
+    with_dataset(data, false, |data| limits().ask(data, query))
 }
 
 #[cfg(feature = "sparql-rl")]
@@ -349,15 +280,14 @@ fn build_registry(context: Option<&Arc<Context>>, functions: Vec<Term>) -> Funct
                         Term::NamedNode(n) => n.as_str().strip_prefix(&format!("{SHNEX}arg")).and_then(|s| s.parse::<usize>().ok()),
                         _ => None,
                     });
-                    let optional = matches!(shapes.object(&p, &sh("optional")), Some(Term::Literal(l)) if matches!(l.value(), "true" | "1"));
-                    if !optional && index.is_some_and(|i| i >= args.len()) {
+                    if !is_optional(&shapes, &p) && index.is_some_and(|i| i >= args.len()) {
                         return Err("Missing mandatory function argument".into());
                     }
                 }
                 let body = shapes.object(&function, &sh("bodyExpression")).ok_or("Missing function body")?;
                 let result = with_context(&context, || {
                     let model = context.model.get_or_init(|| {
-                        Arc::new(crate::ShapesModel::parse(&context.source))
+                        Arc::new(crate::ShapesModel::parse_as(&context.source, context.severity))
                     });
                     let parsed = parsed_body.get_or_init(|| crate::node_expr::parse_node_expr(&shapes, model, &body));
                     crate::node_expr::eval_function_body(
@@ -382,6 +312,42 @@ fn build_registry(context: Option<&Arc<Context>>, functions: Vec<Term>) -> Funct
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "query-budget")]
+    #[test]
+    fn worker_function_query_stops_the_callers_validation() {
+        let data = Graph::load_str("<urn:a> <urn:p> 1, 2 .", "turtle").unwrap();
+        let shapes = Graph::load_str(
+            r#"@prefix sh: <http://www.w3.org/ns/shacl#> .
+               <urn:read> a sh:ListParameterExpressionFunction ;
+                 sh:bodyExpression [ sh:select "SELECT ?x { ?s ?p ?x }" ] ."#,
+            "turtle",
+        )
+        .unwrap();
+        let budget = sparq_engine::QueryBudget {
+            max_rows: Some(1),
+            ..Default::default()
+        };
+        let result = crate::with_query_budget(budget, |_| {
+            with_validation(&data, &shapes, SeverityPolicy::Shacl12, || {
+                // Dispatch the registered function on a fresh thread, independent
+                // of how many workers the engine chooses for a small query.
+                let registry = CONTEXT
+                    .with_borrow(|stack| stack.last().unwrap().registry.get().unwrap().clone());
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        let _ = sparq_engine::query_with_functions(
+                            &data,
+                            "SELECT (<urn:read>() AS ?x) WHERE {}",
+                            &registry,
+                        )
+                        .unwrap();
+                    });
+                });
+            });
+        });
+        assert_eq!(result.unwrap_err(), "query budget exceeded (max-rows)");
+    }
 
     #[test]
     #[cfg(feature = "shacl-af")]

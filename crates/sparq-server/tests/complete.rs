@@ -168,10 +168,15 @@ async fn only_the_default_graph_is_covered() {
 async fn malformed_parameters_are_400() {
     let base = spawn(true).await;
     let long = "x".repeat(1025);
+    let ranges = ["en"; 17].join(",");
     for (params, message) in [
         (&[][..], "missing 'q' parameter"),
         (&[("q", long.as_str())], "completion text too long"),
         (&[("q", "a"), ("limit", "-1")], "malformed completion limit"),
+        (
+            &[("q", "a"), ("lang", ranges.as_str())],
+            "too many language ranges",
+        ),
         (
             &[("q", "a"), ("fuzzy", "3")],
             "malformed 'fuzzy' parameter: expected 0, 1 or 2",
@@ -186,6 +191,9 @@ async fn malformed_parameters_are_400() {
         let body: Value = response.json().await.unwrap();
         assert_eq!(body, json!({ "error": message }));
     }
+    let allowed = ["en"; 16].join(",");
+    let response = get(&base, &[("q", "a"), ("lang", allowed.as_str())]).await;
+    assert_eq!(response.status(), 200);
 }
 
 #[tokio::test]

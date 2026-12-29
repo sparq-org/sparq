@@ -158,7 +158,7 @@ sparq-solid = { path = "../sparq-solid", version = "0.1.10", optional = true }
 # engine rewrite seam, no rayon), so the default build never compiles it.
 sparq-text = { path = "../sparq-text", version = "0.1.10", optional = true, default-features = false }
 # sq-lsp7k.22: optional validator behind the `shacl` tool feature.
-sparq-shacl = { path = "../sparq-shacl", version = "0.1.10", optional = true }
+sparq-shacl = { path = "../sparq-shacl", features = ["query-budget"], version = "0.1.10", optional = true }
 # sq-lsp7k.1.6: headless FormDescription derivation behind the SAME `shacl`
 # feature (the `describe_form` tool). OPTIONAL — the default build never compiles it.
 sparq-forms = { path = "../sparq-forms", version = "0.1.10", optional = true }

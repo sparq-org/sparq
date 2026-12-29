@@ -73,6 +73,8 @@ For manual edits, `changes` has two arrays, `added` and `removed`. Each entry ha
 `subject` and `object` term references and a bare predicate IRI string in `predicate`.
 Reuse blank-node labels from the description. The server checks the current form under
 its query budget and sends only the generated update through its atomic update path.
+The row cap includes validation results. A limit hit returns a tool error
+(`query budget exceeded (…)`) and leaves the graph unchanged.
 The pod server omits this tool because form edits lack per-resource permission checks.
 
 - `violations` lists blocking results after the edit. With `guard: true` (default),

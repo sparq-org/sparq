@@ -7,6 +7,7 @@ use crate::view::GraphView;
 use oxrdf::Term;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::Graph;
+#[cfg(feature = "query-budget")]
 use sparq_engine::QueryBudget;
 const SHNEX: &str = "http://www.w3.org/ns/shacl-node-expr#";
 #[path = "func.rs"]
@@ -188,7 +189,7 @@ pub(super) fn conforms(
     node: &Term,
     severity: SeverityPolicy,
 ) -> Result<bool, String> {
-    if !model.ill_formed.is_empty() || !model.pre_binding_failures.is_empty() {
+    if model.has_unreliable_shapes() {
         return Err("Shape validation failed".into());
     }
     crate::functions::check_failures(|| {
@@ -370,6 +371,7 @@ pub fn eval_node_expression_result(
 pub struct NodeExpressions<'a> {
     shapes: &'a Graph,
     model: ShapesModel,
+    #[cfg(feature = "query-budget")]
     budget: QueryBudget,
 }
 
@@ -378,10 +380,12 @@ impl<'a> NodeExpressions<'a> {
         NodeExpressions {
             shapes,
             model: ShapesModel::parse(shapes),
+            #[cfg(feature = "query-budget")]
             budget: QueryBudget::default(),
         }
     }
 
+    #[cfg(feature = "query-budget")]
     /// Bounds each SPARQL query of an expression, for a shapes graph that is not
     /// trusted. One that exceeds the budget is an error of its evaluation.
     pub fn with_budget(mut self, budget: QueryBudget) -> Self {
@@ -409,13 +413,17 @@ impl<'a> NodeExpressions<'a> {
             variables: scope.clone(),
             ..Default::default()
         };
-        crate::with_query_budget(self.budget.clone(), |_| {
+        let evaluate = || {
             crate::functions::with_validation(data, self.shapes, severity, || {
                 let view = GraphView::new(data);
                 parsed.try_eval(data, &view, &self.model, focus, &scope, severity)
             })
-        })?
-        .0
+            .0
+        };
+        #[cfg(feature = "query-budget")]
+        return crate::with_query_budget(self.budget.clone(), |_| evaluate())?;
+        #[cfg(not(feature = "query-budget"))]
+        evaluate()
     }
 }
 

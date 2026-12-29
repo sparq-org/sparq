@@ -1,8 +1,11 @@
 //! Behavioral guards independent of the fetched W3C manifests.
 use oxrdf::{Literal, NamedNode, Term};
 use sparq_core::Graph;
+#[cfg(feature = "query-budget")]
 use sparq_engine::QueryBudget;
-use sparq_shacl::{eval_node_expression_result, view::GraphView, NodeExpressions, Scope};
+#[cfg(feature = "query-budget")]
+use sparq_shacl::NodeExpressions;
+use sparq_shacl::{eval_node_expression_result, view::GraphView, Scope};
 
 const PREFIXES: &str = r#"
 @prefix ex: <urn:ex:> .
@@ -726,6 +729,7 @@ fn review_conformance_does_not_promote_prefix_metadata_to_a_shape() {
     assert!(run(&graph(""), &shapes, &Scope::default()).is_err());
 }
 
+#[cfg(feature = "query-budget")]
 #[test]
 fn one_shapes_graph_evaluates_many_expressions_under_a_budget() {
     let shapes = graph(
@@ -762,6 +766,7 @@ fn one_shapes_graph_evaluates_many_expressions_under_a_budget() {
     );
 }
 
+#[cfg(feature = "query-budget")]
 #[test]
 fn a_host_limit_survives_nested_calls_and_ends_with_the_review() {
     use sparq_shacl::with_query_budget;
@@ -795,12 +800,12 @@ fn a_host_limit_survives_nested_calls_and_ends_with_the_review() {
             assert!(with_query_budget(QueryBudget::default(), |_| ()).is_err());
         })
         .unwrap_err();
-        assert!(error.contains(expected), "{error}");
+        assert_eq!(error, format!("query budget exceeded ({expected})"));
         assert_eq!(read().unwrap().len(), 3);
     }
 
     let cancelled = QueryBudget::cancelled_by(Arc::new(AtomicBool::new(true)));
     let error = with_query_budget(cancelled, |_| panic!("cancelled before review")).unwrap_err();
-    assert!(error.contains("cancelled"), "{error}");
+    assert_eq!(error, "query budget exceeded (cancelled)");
     assert_eq!(read().unwrap().len(), 3);
 }

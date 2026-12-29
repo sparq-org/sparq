@@ -345,13 +345,14 @@ fn server_query_limits_also_bound_review() {
     };
     let mut server = McpServer::with_config(Graph::load_str(DATA, "turtle").unwrap(), config);
     for constraint in [
+        "sh:class <urn:Missing> ; sh:nodeKind sh:Literal",
         r#"sh:property [ sh:path <urn:all> ; sh:values [ sh:select "SELECT ?o { ?s ?p ?o }" ] ]"#,
         r#"sh:sparql [ sh:select "SELECT $this WHERE { $this ?p ?o }" ]"#,
     ] {
         let mut args = edit(&[name("Anna")]);
         args["shapes"] = json!(format!("{SHAPES} <urn:S> {constraint} ."));
         args["dry_run"] = json!(true);
-        refused(&mut server, args, "budget");
+        refused(&mut server, args, "query budget exceeded (max-rows)");
     }
     let mut expired = McpServer::with_config(
         Graph::load_str(DATA, "turtle").unwrap(),
@@ -361,7 +362,11 @@ fn server_query_limits_also_bound_review() {
             ..ServerConfig::default()
         },
     );
-    refused(&mut expired, edit(&[name("Anna")]), "timeout");
+    refused(
+        &mut expired,
+        edit(&[name("Anna")]),
+        "query budget exceeded (timeout)",
+    );
 }
 
 #[test]

@@ -1109,7 +1109,7 @@ pub(crate) fn construct_bound(
             )
         },
     };
-    sparq_engine::construct(data, &bound.to_string())
+    crate::functions::limits().construct(data, &bound.to_string())
 }
 
 /// Even a host with federation enabled must keep shapes queries local.

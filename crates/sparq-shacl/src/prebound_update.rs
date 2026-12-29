@@ -70,12 +70,17 @@ pub fn prebound_update_changes(
     let values = pre_bind_values(bindings).ok_or("A pre-bound value has no SPARQL form")?;
     **pattern = inject_values(pattern, values, names.into_iter());
 
-    let effects =
+    let preview = |effective: &QueryBudget| {
         crate::functions::with_validation(data, &model.source, SeverityPolicy::Shacl12, || {
-            sparq_engine::where_update_effects(data, &update, None, budget)
+            sparq_engine::where_update_effects(data, &update, None, effective)
         })
-        .0?
-        .ok_or("The update has no resolvable changes")?;
+        .0
+    };
+    #[cfg(feature = "query-budget")]
+    let effects = crate::limits::with_budget(budget.clone(), preview)?;
+    #[cfg(not(feature = "query-budget"))]
+    let effects = preview(budget)?;
+    let effects = effects.ok_or("The update has no resolvable changes")?;
     let mut changes = UpdateChanges::default();
     for effect in effects {
         match effect {
@@ -196,7 +201,17 @@ mod tests {
     fn work_is_bounded() {
         let rows: String = (0..200).map(|i| format!("<urn:s> <urn:p> {i} .")).collect();
         let cross = "INSERT { ex:a ex:p ?x } WHERE { ?a ?b ?x . ?c ?d ?y . ?e ?f ?z }";
-        assert!(run(&rows, cross, &[]).unwrap_err().contains("budget"));
+        assert_eq!(
+            run(&rows, cross, &[]).unwrap_err(),
+            "query budget exceeded (max-rows)"
+        );
+        #[cfg(feature = "query-budget")]
+        {
+            let result = crate::with_query_budget(QueryBudget::default(), |_| {
+                let _ = run(&rows, cross, &[]);
+            });
+            assert_eq!(result.unwrap_err(), "query budget exceeded (max-rows)");
+        }
 
         // Doubling one string per BIND must trip the byte limit, not memory.
         let mut binds = String::from("BIND(\"0123456789\" AS ?v0) ");
@@ -204,6 +219,9 @@ mod tests {
             binds += &format!("BIND(CONCAT(?v{i}, ?v{i}) AS ?v{}) ", i + 1);
         }
         let doubling = format!("INSERT {{ ex:a ex:p ?v48 }} WHERE {{ {binds} }}");
-        assert!(run(&rows, &doubling, &[]).unwrap_err().contains("budget"));
+        assert_eq!(
+            run(&rows, &doubling, &[]).unwrap_err(),
+            "query budget exceeded (max-bytes)"
+        );
     }
 }

@@ -53,8 +53,9 @@
 //! obligations and cannot interfere with the zk trace even if it were armed (which it
 //! cannot be, by I2).
 //!
-//! This module is only compiled when `feature = "vectorized"` is active
-//! (registered in `lib.rs` under the same gate). When the feature is OFF, zero code
+//! Only compiled with the `vectorized` feature.
+//!
+//! It is registered in `lib.rs` under that gate. When the feature is OFF, zero code
 //! from here compiles and the default native + wasm builds are byte-identical.
 
 use crate::chunk::VecCmp;

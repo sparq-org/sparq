@@ -24,7 +24,7 @@ import {
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
 import {
   DEFAULT_OPTIONS,
@@ -120,6 +120,7 @@ function RemoveButton({ label, onClick }: { label: string; onClick: () => void }
     <button
       type="button"
       aria-label={label}
+      data-fed-remove
       title={label}
       onClick={onClick}
       className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
@@ -143,6 +144,24 @@ function SourceCard({
   source: FedSource;
   onChange: (source: FedSource) => void;
 }) {
+  const card = React.useRef<HTMLDivElement>(null);
+  const pendingFocus = React.useRef<number | "added" | null>(null);
+
+  // Removing a predicate can also remove several sets. Find the next button
+  // in the updated card, where it takes the removed button's place.
+  React.useLayoutEffect(() => {
+    const target = pendingFocus.current;
+    if (target === null || !card.current) return;
+    pendingFocus.current = null;
+    const next =
+      target === "added"
+        ? card.current.querySelector<HTMLInputElement>(
+            `[data-fed-partition="${source.partitions.length - 1}"] input`,
+          )
+        : card.current.querySelectorAll<HTMLButtonElement>("[data-fed-remove]")[target];
+    (next ?? card.current.querySelector("h3"))?.focus();
+  }, [source]);
+
   const setPartition = (i: number, patch: Partial<PredPartition>) =>
     onChange({
       ...source,
@@ -154,6 +173,7 @@ function SourceCard({
       charSets: source.charSets.map((c, j) => (j === i ? { ...c, ...patch } : c)),
     });
   const addPredicate = (predicate: string) => {
+    pendingFocus.current = "added";
     const declared = SOURCES.find((s) => s.endpoint === source.endpoint)?.partitions.find(
       (p) => p.predicate === predicate,
     );
@@ -172,27 +192,30 @@ function SourceCard({
   };
 
   return (
-    <Card data-fed-source={source.label}>
+    <Card ref={card} data-fed-source={source.label}>
       <CardHeader className="flex-row items-center gap-2 space-y-0 pb-2">
         <Database className="size-4 shrink-0 text-primary" aria-hidden="true" />
-        <CardTitle className="min-w-0 text-sm">
+        <h3 tabIndex={-1} className="min-w-0 text-sm leading-none font-semibold tracking-tight">
           <span className="font-mono">{source.label}</span>
           <span className="ml-2 break-all font-mono text-[11px] font-normal text-muted-foreground">
             {source.endpoint}
           </span>
-        </CardTitle>
+        </h3>
       </CardHeader>
       <CardContent className="space-y-3 text-[12px]">
         <div className="font-mono text-muted-foreground">
           void:triples {fmt(source.totalTriples)}
         </div>
         {source.partitions.map((p, i) => (
-          <div key={p.predicate} className="space-y-1">
+          <div key={p.predicate} data-fed-partition={i} className="space-y-1">
             <div className="flex items-center justify-between gap-2">
               <span className="font-mono">{p.predicate}</span>
               <RemoveButton
                 label={`Remove ${p.predicate} from ${source.label}`}
-                onClick={() => onChange(withoutPredicate(source, p.predicate))}
+                onClick={() => {
+                  pendingFocus.current = i;
+                  onChange(withoutPredicate(source, p.predicate));
+                }}
               />
             </div>
             <div className="grid grid-cols-3 gap-1.5">
@@ -222,12 +245,13 @@ function SourceCard({
                 </span>
                 <RemoveButton
                   label={`Remove characteristic set ${set} from ${source.label}`}
-                  onClick={() =>
+                  onClick={() => {
+                    pendingFocus.current = source.partitions.length + i;
                     onChange({
                       ...source,
                       charSets: source.charSets.filter((_, j) => j !== i),
-                    })
-                  }
+                    });
+                  }}
                 />
               </div>
               <div className="grid grid-cols-3 gap-1.5">
@@ -294,7 +318,12 @@ function SelectionTable({
   selection: Explanation["selection"];
 }) {
   return (
-    <div className="overflow-x-auto rounded-lg border">
+    <div
+      role="region"
+      aria-label="Endpoints kept for each pattern"
+      tabIndex={0}
+      className="overflow-x-auto rounded-lg border"
+    >
       <table className="w-full border-collapse text-[12px]">
         <thead>
           <tr className="border-b bg-muted/60 text-left">
@@ -322,7 +351,7 @@ function SelectionTable({
                 ))}
                 {sel.retained.length === 0 && (
                   <span className="font-sans text-muted-foreground">
-                    none: the query has no results
+                    none
                   </span>
                 )}
               </td>
@@ -346,6 +375,14 @@ function SelectionTable({
 
 /** The left-deep join plan, one line per join. */
 function PlanView({ selection, plan }: Explanation) {
+  if (selection.some((pattern) => pattern.retained.length === 0)) {
+    return (
+      <p role="status" className="text-sm">
+        No endpoint matches one of the required patterns. The query has no results, so
+        nothing would be sent to any endpoint.
+      </p>
+    );
+  }
   const [start] = plan.joinOrder;
   return (
     <div className="space-y-3">
@@ -392,14 +429,26 @@ function PlanView({ selection, plan }: Explanation) {
   );
 }
 
-function PlannerBadge({ state }: { state: PlannerState["kind"] }) {
+function PlannerBadge({
+  state,
+  ref,
+}: {
+  state: PlannerState["kind"];
+  ref: React.Ref<HTMLSpanElement>;
+}) {
   const badge = {
     loading: { variant: "muted", text: "Planner loading, captured output shown" },
     live: { variant: "success", text: "Planner running in this tab" },
     captured: { variant: "warning", text: "Captured output" },
   } as const;
   return (
-    <Badge role="status" variant={badge[state].variant} data-fed-state={state}>
+    <Badge
+      ref={ref}
+      tabIndex={-1}
+      role="status"
+      variant={badge[state].variant}
+      data-fed-state={state}
+    >
       {state === "loading" && (
         <Loader2 className="size-3 animate-spin" aria-hidden="true" />
       )}
@@ -409,6 +458,7 @@ function PlannerBadge({ state }: { state: PlannerState["kind"] }) {
 }
 
 export function FederationPlayground() {
+  const status = React.useRef<HTMLSpanElement>(null);
   const [state, setState] = React.useState<PlannerState>({ kind: "loading" });
   const [sources, setSources] = React.useState(SOURCES);
   const [options, setOptions] = React.useState(DEFAULT_OPTIONS);
@@ -437,13 +487,14 @@ export function FederationPlayground() {
         <div className="flex flex-wrap items-center gap-2">
           <Database className="size-5 text-primary" aria-hidden="true" />
           <h2 className="text-xl font-semibold">Three endpoints, one query</h2>
-          <PlannerBadge state={state.kind} />
+          <PlannerBadge ref={status} state={state.kind} />
           <Button
             size="sm"
             variant="outline"
             className="ml-auto"
             disabled={!edited}
             onClick={() => {
+              status.current?.focus();
               setSources(SOURCES);
               setOptions(DEFAULT_OPTIONS);
             }}
@@ -454,7 +505,7 @@ export function FederationPlayground() {
         </div>
         {state.kind === "captured" && (
           <div className="flex flex-wrap items-center gap-3 rounded-lg border bg-muted/40 p-3 text-sm">
-            <p className="min-w-0 flex-1">
+            <p className="min-w-0 flex-1 [overflow-wrap:anywhere]">
               The planner bundle did not load ({state.reason}). This is its captured output for
               the sample below, so the descriptors cannot be edited.
             </p>
@@ -462,6 +513,7 @@ export function FederationPlayground() {
               size="sm"
               variant="outline"
               onClick={() => {
+                status.current?.focus();
                 setState({ kind: "loading" });
                 load();
               }}
@@ -471,10 +523,8 @@ export function FederationPlayground() {
           </div>
         )}
         <p className="measure text-sm text-muted-foreground">
-          <code className="font-mono">sparq-fedplan</code> plans from what each endpoint{" "}
-          <strong className="text-foreground">declares about itself</strong>: VoID counts per
-          predicate, and characteristic sets (how many subjects share a set of predicates). Change
-          a number, or remove a predicate from an endpoint, and the plan below follows.
+          By default, this query uses the triple counts for creator, name and knows, plus the
+          numbers in the characteristic set that pairs name with knows.
         </p>
         <pre
           tabIndex={0}

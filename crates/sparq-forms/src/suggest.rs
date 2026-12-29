@@ -102,6 +102,10 @@ impl<'a> Suggester<'a> {
         result: &ValidationResult,
         field: Option<&FormField>,
     ) -> Vec<Suggestion> {
+        // Keep reporting violations after the form has all its suggestions.
+        if self.offered == MAX_PER_FORM {
+            return Vec::new();
+        }
         let mut drafts = self.declared(result);
         if let Some(predicate) = field.and_then(writable_predicate) {
             let predicate = NamedNode::new_unchecked(predicate);
@@ -334,12 +338,14 @@ impl<'a> Suggester<'a> {
         }
         self.generator_runs += 1;
         let bound: Vec<(&str, &Term)> = bindings.iter().map(|(n, t)| (n.as_str(), t)).collect();
-        let changes = sparq_shacl::with_query_budget(self.budget(), |budget| {
-            sparq_shacl::prebound_update_changes(
-                self.graph, self.model, generator, &text, &bound, budget,
-            )
-        })
-        .ok()?
+        let changes = sparq_shacl::prebound_update_changes(
+            self.graph,
+            self.model,
+            generator,
+            &text,
+            &bound,
+            &self.budget(),
+        )
         .ok()?;
         if changes
             .added

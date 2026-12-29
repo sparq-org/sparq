@@ -185,8 +185,9 @@ option is chosen. In forms, Tab moves to the next field when no option is chosen
 `lib/sparql-completion.ts` decides what fits at the caret, `lib/dataset-terms.ts` keeps one
 completion index per state of the store, and the index itself is `TermCompletion` in the text wasm
 bundle, fetched by the first lookup. Both hosts use the same path, because both query the same
-in-tab store. Indexing runs on the page's own thread, so it is off above `MAX_INDEXED_QUADS`, and
-the popup says so.
+in-tab store. The index covers the data as loaded: a term that occurs only in triples added by
+inference is not offered. Indexing runs on the page's own thread, so it is off above
+`MAX_INDEXED_QUADS`. Ctrl+Space and Alt+Down then say so.
 
 ## Reading an imported file again (`lib/local-files.ts`)
 

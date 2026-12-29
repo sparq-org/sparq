@@ -64,7 +64,7 @@ impl Interner {
 /// DECLARE the public node domain as every subject/object term of those triples —
 /// which is exactly the active graph's node domain here, so the zero-length arm of a
 /// `{0,k}` form matches the oracle's diagonal (SPARQL 1.1 §18.4).
-fn predicated_edges(triples: &[(&str, &str, &str)]) -> PredicatedEdges {
+pub(super) fn predicated_edges(triples: &[(&str, &str, &str)]) -> PredicatedEdges {
     let mut interner = Interner::new();
     let mut edges: Vec<PredicatedEdge> = Vec::new();
     for (p, s, o) in triples {
@@ -87,7 +87,7 @@ fn predicated_edges(triples: &[(&str, &str, &str)]) -> PredicatedEdges {
 /// bounded path `(alternatives){min,max}` over the labelled edge set, with NO MPC.
 /// A hop of length-ℓ chain may use ANY of `alternatives` at each position; the
 /// reflexive `(x,x)` diagonal is added when `min == 0` over the node domain.
-fn plaintext_bounded(
+pub(super) fn plaintext_bounded(
     triples: &[(&str, &str, &str)],
     alternatives: &[&str],
     min: usize,

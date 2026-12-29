@@ -148,9 +148,9 @@ pub struct Review {
 /// label the data does not have is a new node.
 ///
 /// # Errors
-/// Returns a refusal only when there is no form to return, because `edit` is
-/// about another focus node or the working copy cannot be read. Every other
-/// problem is in [`Review::refusals`], next to the validated form.
+/// Returns a refusal if the focus differs, the working copy cannot be read or
+/// the query budget runs out. Other problems appear in [`Review::refusals`]
+/// beside the validated form.
 pub fn review(
     data: &Graph,
     shapes: &Graph,

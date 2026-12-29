@@ -274,8 +274,8 @@ Pad short payloads on the right with zeros to reach 30 bytes.
 ),caption: [Extended profile in priority order]) <tab-classes>
 
 #rid("ENC-4") For hashing (#mrksec("sec-mrk-hashing")), P and C MUST use the
-#dfn[legacy timezone reading] only for `eddsa-sha256-merkle-2026` and
-`schnorr-poseidon2-merkle-2026`. All other members use the XSD timezone grammar.
+#dfn[legacy timezone reading] only for `eddsa-sha256-merkle-2026`,
+`schnorr-poseidon2-merkle-2026` and `mldsa44-poseidon2-merkle-2026`. All other members use the XSD timezone grammar.
 The legacy reading applies these steps to an `xsd:dateTime` or `xsd:date`
 whose lexical form ends in `Z` followed by `hh:mm`.
 
@@ -460,6 +460,7 @@ Field constructions of methods outside the specification set have no row.
   [`MS26SUIT`],[`0x4d53323653554954`],[`B`],[#mrk("MRK-22")],[Suite value for the member identifier],
   [`MS26META`],[`0x4d5332364d455441`],[`P`],[#mrk("MRK-22")],[Proof configuration digest],
   [`MS26MESG`],[`0x4d5332364d455347`],[`P`],[#mrk("MRK-22"), #mrk("MRK-53")],[Signed message],
+  [`MS26MLDK`],[`0x4d5332364d4c444b`],[`B`],[#mrk("MRK-65")],[ML-DSA-44 key digest],
   [`ZKSIG_C1`],[`0x5a4b5349475f4331`],[`P`],[#sig("SIG-1")],[Baby Jubjub Schnorr challenge],
   [`VCQDIGST`],[`0x5643514449475354`],[`B`],[#msec("sec-in-proof-hash"), #mreq("VCQ-HASH-1"), Circuit Table 2],[Poseidon2-BN254 in-proof byte hash],
   [`NQP2DSET`],[`0x4e51503244534554`],[`P`],[Circuit Table 2],[Poseidon2-BN254 dataset commitment],
@@ -494,26 +495,20 @@ Field constructions of methods outside the specification set have no row.
   [`EXACTHL1`],[`0x4558414354484c31`],[`P`],[COL-41, EXACT-26],[Holder message for the request],
   [`EXACTHN1`],[`0x4558414354484e31`],[`P`],[COL-41, EXACT-26],[Holder Schnorr nonce],
   [`EXACTHC1`],[`0x4558414354484331`],[`P`],[COL-41, EXACT-26],[Holder Schnorr challenge],
-  [`EXACTSL1`],[`0x4558414354534c31`],[`P`],[EXACT-51],[Leaf for a status bit of exact version 1],
-  [`EXACTSP1`],[`0x4558414354535031`],[`P`],[EXACT-51],[Empty leaf for snapshot padding of exact version 1],
-  [`EXACTSN2`],[`0x4558414354534e32`],[`P`],[EXACT-51],[Internal node of a status snapshot of exact version 1],
-  [`EXACTSH1`],[`0x4558414354534831`],[`P`],[EXACT-51],[Status snapshot header digest of exact version 1],
-  [`EXACTSH3`],[`0x4558414354534833`],[`pi`, capacity word `label·2⁸+mask`],[EXACT-27],[Status snapshot digest of exact version 2],
+  [`EXACTSH3`],[`0x4558414354534833`],[`pi`, capacity word `label·2⁸+mask`],[EXACT-27],[Status snapshot digest],
   [`EXACTDS1`],[`0x4558414354445331`],[`P`],[COL-32, EXACT-28, PQX-25],[Dataset digest for the commitment],
   [`EXACTX02`],[`0x4558414354583032`],[`SHA-256`],[COL-47, EXACT-40, PQX-26],[Request and result context],
-  [`EXACTAU1`],[`0x4558414354415531`],[`P`],[EXACT-51, PQX-26],[Issuer authorization row digest of exact version 1],
-  [`EXACTAU2`],[`0x4558414354415532`],[`P`],[EXACT-41],[High bits of the first word of an issuer authorization row digest],
+  [`EXACTAU2`],[`0x4558414354415532`],[`P`],[EXACT-41, PQX-26],[High bits of the first word of an issuer authorization row digest],
   [`EXACTST2`],[`0x4558414354535432`],[`P`],[EXACT-42],[Binding word of the hidden statement],
-  [`EXACTPI1`],[`0x4558414354504931`],[`P`],[EXACT-42],[Folded public input],
+  [`EXACTPI2`],[`0x4558414354504932`],[`P`],[EXACT-42],[Last public input, over the words past the 255th],
   [`LINKHDR1`],[`0x4c494e4b48445231`],[`SHA-256`],[COL-43, PQX-3],[Header digest, separated by the framed suite],
   [`LINKKEY1`],[`0x4c494e4b4b455931`],[`SHA-256`],[COL-43],[Native issuer key digest],
   [`LINKMSG2`],[`0x4c494e4b4d534732`],[`P`],[COL-32, COL-43],[Message digest for native signatures],
   [`LINKCTX1`],[`0x4c494e4b43545831`],[`SHA-256`],[COL-47],[Context with ordered digest and signature pairs],
-  [`LINKSTM1`],[`0x4c494e4b53544d31`],[`P`],[COL-47],[Public input for the revealed statement],
+  [`LINKSTM1`],[`0x4c494e4b53544d31`],[`P`],[COL-47],[Binding word of the revealed statement],
   [`REGKEY01`],[`0x5245474b45593031`],[`SHA-256`],[PQX-3],[Registry issuer key digest],
-  [`REGKEYW1`],[`0x5245474b45595731`],[`P`],[PQX-3, PQX-24],[Issuer key word],
-  [`REGMSG01`],[`0x5245474d53473031`],[`P`],[PQX-3, PQX-25],[Signed message of a registry credential],
-  [`REGNODE1`],[`0x5245474e4f444531`],[`P`],[PQX-5],[Inner node of a registry],
+  [`REGKEYW1`],[`0x5245474b45595731`],[`P`],[PQX-3],[Issuer key word],
+  [`REGMSG01`],[`0x5245474d53473031`],[`P`],[PQX-3, PQX-25],[High bits of the first word of a registry credential’s signed message],
   [`REGROOT1`],[`0x524547524f4f5431`],[`SHA-256`],[PQX-7],[Signed registry state],
   [`REGHSEC1`],[`0x5245474853454331`],[`SHA-256`],[PQX-9],[First half of the holder secret input],
   [`REGHSEC2`],[`0x5245474853454332`],[`SHA-256`],[PQX-9],[Second half of the holder secret input],
@@ -532,8 +527,8 @@ outside this registry.]
   table.header([Prefix],[Hash],[Construction]),
   [`sparq/exact-g16/commit/v1`],[`SHA-256`],[Commitment bases (EXACT-28)],
   [`sparq/exact-g16/matrices/v2`],[`SHA-256`],[Matrix digest (EXACT-18)],
-  [`sparq/exact-g16/matrices/v1`],[`SHA-256`],[Matrix digest of exact version 1 (EXACT-51)],
   [`sparq/exact-g16/blinding/v3`],[`SHAKE256`],[Prover-local randomness (EXACT-43)],
+  [Every other prefix that starts with `sparq/exact-g16/`],[Any],[Reserved],
   [`sparq-whir/circuit/v2`],[`SHA-256`],[Circuit hash (PQX-16)],
   [`sparq-whir/key`, zero byte],[`SHA-256`],[Key digest (PQX-17)],
   [`sparq-whir/instance`, zero byte],[`SHA-256`],[Instance value (PQX-18)],
@@ -680,13 +675,13 @@ For this literal, `schnorr-poseidon2-merkle-2026` and
 The date in `"2001-02-29T00:00:00Z05:30"^^xsd:dateTime` is invalid under
 both readings (`0x00`).
 
-For `"1970-01-01Z05:30"^^xsd:date` both legacy members preserve
+For `"1970-01-01Z05:30"^^xsd:date` all legacy members preserve
 `1970-01-01Z05:30` in `enc(t)`. The temporary form `1970-01-01+05:30` is a valid zoned date.
 
 #table(columns: (3fr,2fr),
   table.header([Member],[Outcome]),
-  [`schnorr-poseidon2-merkle-2026`],[The extended profile gives `0x7F` under the legacy reading.],
-  [`eddsa-sha256-merkle-2026`, `mldsa44-sha256-merkle-2026`],[The base profile assigns the all-zero key.],
+  [`schnorr-poseidon2-merkle-2026`, `mldsa44-poseidon2-merkle-2026`],[The extended profile gives `0x7F` under the legacy reading.],
+  [`eddsa-sha256-merkle-2026`],[The base profile assigns the all-zero key.],
   [`eddsa-sha256-merkle-salted-2026`, `lms-poseidon2-merkle-2026`,
    `schnorr-poseidon2-merkle-pos-2026`],[The form is invalid under XSD, giving `0x00`.],
 )
@@ -727,7 +722,9 @@ identifier of the key leaf and took the scalar names, encoding and verification 
 #rref("ENC-14") from #cite("RFC4754"), #cite("SEC1") and #cite("FIPS186-5"). Columnar
 suite v3 replaced `EXACTMS4` and `LINKMSG1`, added seven labels and reserved the
 remaining labels with the same prefixes. Exact method version 2 (24 December 2026)
-added `EXACTAU2`, `EXACTSH3`, `EXACTPI1` and the prefix `sparq/exact-g16/matrices/v2`.
+added `EXACTAU2`, `EXACTSH3`, `EXACTPI2` (replacing `EXACTPI1` on 28 December 2026) and the prefix `sparq/exact-g16/matrices/v2`.
+The labels and the prefix that only version 1 used became reserved on 28 December 2026.
+On that day the ML-DSA-44 Merkle member took the Poseidon2 profile and added `MS26MLDK`.
 
 = References <sec-enc-refs>
 
