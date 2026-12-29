@@ -2886,8 +2886,11 @@ fn with_query_services(g: sparq_core::Graph, shapes: Option<String>, f: impl FnO
     let mut service = sparq_shacl::service::ValidateService::new(g.clone());
     if let Some(path) = shapes {
         // The file name selects the format, as the data's format argument does not apply.
-        let format = split_compression(&path).0.rsplit('.').next().unwrap_or_default();
-        let format = if is_known_format(format) { format } else { "turtle" };
+        let format = match split_compression(&path).0.rsplit('.').next() {
+            Some("rdf" | "owl") => "rdfxml",
+            Some(format) if is_known_format(format) => format,
+            _ => "turtle",
+        };
         service = service.with_shapes(Arc::new(load_quiet_raw(&path, format)));
     }
     let mut services = sparq_engine::LocalServiceRegistry::new();
