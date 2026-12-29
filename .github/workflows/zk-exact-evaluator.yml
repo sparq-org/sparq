@@ -5,8 +5,8 @@ on:
   workflow_dispatch:
   # Only `evaluator-guards` (Python harness guards) and `verifier-tests` (the host receipt
   # verifier's Rust tests, no proving, on a narrower path filter of its own) run here;
-  # genuine proving (`exact-evaluator`, `guest-reproducibility`) is post-merge, on the `push`
-  # leg below, which keeps the full input set. These paths are what those two jobs read —
+  # genuine proving (`exact-evaluator`, `guest-reproducibility`) runs on main after
+  # merges, for the full input set in ci/post-merge.toml. These paths are what those two jobs read —
   # PR_PREFIXES / PR_FILES in scripts/ci_exact_evaluator_paths.py no longer drive a
   # pull_request run and are gone with it.
   pull_request:
@@ -25,46 +25,6 @@ on:
       - 'scripts/tests/test_ci_exact_evaluator_paths.py'
   merge_group:
     types: [checks_requested]
-  push:
-    branches: [main]
-    # A superset of relevant_path() (EXACT_PREFIXES / EXACT_FILES; a test keeps the two
-    # equal): every evaluator input, engine crates included, so no main push that can change
-    # this lane's answer is filtered out. The concurrency group below collapses a burst of
-    # merges into one run, and that run classifies nothing — see requires_execution().
-    paths:
-      - 'zk/sparql-evaluator/**'
-      - 'bench/zk-bindings/**'
-      - 'crates/sparq-core/**'
-      - 'crates/sparq-engine/**'
-      - 'crates/sparq-substrate/**'
-      - 'crates/sparq-canon/**'
-      - 'crates/sparq-query-protocol/**'
-      - 'crates/sparq-engine-serialize/**'
-      - 'crates/sparq-engine-service/**'
-      - 'crates/sparq-introspect/**'
-      - 'crates/sparq-jsonld/**'
-      - 'crates/sparq-vc/**'
-      - 'crates/sparq-zkrdf/**'
-      - 'vendor/i_overlay/**'
-      - 'vendor/smallstr-shim/**'
-      - 'vendor/spargebra/**'
-      - 'vendor/spargebra-shim/**'
-      - 'vendor/zk-sdk/**'
-      - '.cargo/**'
-      - 'rust-toolchain*'
-      - '.github/actions/zk-exact-setup/**'
-      - '.github/workflows/zk-exact-evaluator.yml'
-      - '.github/workflows/zk-toolchain.yml'
-      - 'Cargo.lock'
-      - 'Cargo.toml'
-      - 'bench/differential-divergences.json'
-      - 'crates/sparq-bench/src/fuzz.rs'
-      - 'crates/sparq-conformance/examples/proof_corpus.rs'
-      - 'scripts/ci_exact_evaluator_evidence.py'
-      - 'scripts/ci_exact_evaluator_paths.py'
-      - 'scripts/tests/_workflow_trigger_paths.py'
-      - 'scripts/tests/test_ci_exact_evaluator_evidence.py'
-      - 'scripts/tests/test_ci_exact_evaluator_paths.py'
 
 permissions:
   contents: read
@@ -168,7 +128,7 @@ jobs:
     name: real exact-dataset guest and proof
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-2' || format('{0}-exact-evaluator', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-2' || format('{0}-exact-evaluator', github.run_id) }}
       queue: max
     # Genuine proving dominates this job and its time varies with the hosted runner.
     timeout-minutes: 180
@@ -300,7 +260,7 @@ jobs:
     name: guest execution reproducibility
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-7' || format('{0}-guest-reproducibility', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-7' || format('{0}-guest-reproducibility', github.run_id) }}
       queue: max
     timeout-minutes: 90
     steps:
