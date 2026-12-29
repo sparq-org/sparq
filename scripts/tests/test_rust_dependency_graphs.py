@@ -3,6 +3,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -179,7 +180,31 @@ class GraphCoverage(unittest.TestCase):
         self.assertIn('sbom-paths > "$RUNNER_TEMP/rust-sbom-paths"', workflow)
         self.assertNotIn("<(python3 scripts/rust-dependency-graphs.py", workflow)
         watchdog = (REPO / ".github/workflows/dependency-monitoring.yml").read_text()
-        self.assertIn("scripts/rust-dependency-graphs.py deny-advisories", watchdog)
+        self.assertIn("scripts/rust-dependency-graphs.py watch-advisories", watchdog)
+
+    def test_every_tracked_lock_is_watched_or_recorded(self):
+        # Locks of vendored packages are upstream files that no build here resolves.
+        # The native composition workspace is pinned and reviewed with its proofs.
+        unwatched = ("vendor/", "zk/native-composition/")
+        tracked = subprocess.run(["git", "-C", str(REPO), "ls-files", "--", "*Cargo.lock"],
+                                 check=True, capture_output=True, text=True).stdout.split()
+        self.assertIn("Cargo.lock", tracked)
+        watched = {str(m.with_name("Cargo.lock")) for m in gate.MANIFESTS + gate.STANDALONE}
+        self.assertEqual({lock for lock in tracked if not lock.startswith(unwatched)}, watched)
+        self.assertFalse(set(gate.MANIFESTS) & set(gate.STANDALONE))
+
+    def test_only_the_watch_reads_the_standalone_locks(self):
+        for manifest in gate.STANDALONE:
+            (self.root / manifest).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / manifest).write_text("[workspace]\n")
+            (self.root / manifest.with_name("Cargo.lock")).write_text("version = 4\n")
+        for action in ("deny-advisories", "watch-advisories"):
+            with patch.object(gate.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+                self.assertEqual(gate.run_graphs(action, self.root), 0)
+            read = [Path(call.args[0][call.args[0].index("--manifest-path") + 1]) for call in run.call_args_list]
+            standalone = gate.STANDALONE if action == "watch-advisories" else ()
+            self.assertEqual(read, [*gate.MANIFESTS, *standalone])
+            self.assertTrue(all(call.args[0][-2:] == ["check", "advisories"] for call in run.call_args_list))
 
 
 if __name__ == "__main__":
