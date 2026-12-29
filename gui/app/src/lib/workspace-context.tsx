@@ -38,7 +38,10 @@ import {
   type WorkspaceSummary,
 } from "@sparq/client";
 
-import { useEngine } from "@/lib/engine-context";
+import { useEngine, type ImportRequest } from "@/lib/engine-context";
+import { canReadFilesAgain, type LocalFileHandle } from "@/lib/file-ingest";
+import type { LocalFiles, TrackedImport } from "@/lib/local-files";
+import { hasNativeLoader } from "@/lib/tauri-ipc";
 import { loadTauriFs } from "@/lib/tauri-fs";
 import { upsertSource } from "@/lib/workspace-sources";
 import { DEFAULT_QUERY } from "@/data/sample-graph";
@@ -77,15 +80,35 @@ export interface WorkspaceContextValue {
    * itself already succeeded in-memory).
    *
    * The source list is UPSERTED by {@link upsertSource}: a `url` source re-fetched from the rail
-   * updates its existing entry in place rather than appending a duplicate.
+   * updates its existing entry in place rather than appending a duplicate. Resolves to whether the
+   * workspace was saved.
    */
-  recordImport: (source: WorkspaceSourceMeta, snapshot: string | null) => Promise<void>;
+  recordImport: (source: WorkspaceSourceMeta, snapshot: string | null) => Promise<boolean>;
+  /**
+   * Import RDF into the live store. Every import of the UI goes through here, because it may
+   * supply quads that so far belonged to a file that can be read again (lib/local-files.ts).
+   * With a `handle`, the document is that file, and the result carries the `fileId` to record.
+   */
+  importRdf: (req: ImportRequest, handle?: LocalFileHandle | null) => Promise<TrackedImport>;
+  /**
+   * Read a source with a `fileId` from disk again, replace the quads that belong to it, and save.
+   * Call it from a click, since the browser may ask for permission. Rejects with a message for
+   * the user, and then nothing has changed.
+   */
+  rereadFile: (source: WorkspaceSourceMeta) => Promise<{ added: number; removed: number }>;
+  /** Give up the access to a source's file. Its data stays. */
+  forgetFile: (source: WorkspaceSourceMeta) => Promise<void>;
   /**
    * [OPUS-4.8] sq-lcd6e — persist the SPARQL editor text for the active workspace (best-effort,
    * debounced by the Query tool) so the editor round-trips across a reload. Only the query text
    * is updated; the other editor fields are preserved.
    */
   setEditorQuery: (query: string) => Promise<void>;
+  /**
+   * (#2700) Persist the query builder's draft (undefined clears it) in the workspace `id`, also
+   * when another one has become active since the draft was edited.
+   */
+  setBuilderDraft: (id: string, draft: string | undefined) => Promise<void>;
   /**
    * [OPUS-4.8] sq-lcd6e — create a new, empty workspace and make it active. It seeds NO sample
    * data (an explicitly-created workspace stays empty); the engine store is hydrated empty.
@@ -148,6 +171,10 @@ export interface WorkspaceContextValue {
    * is excluded from the N3 closure (its cache-key hash changes, triggering a rebuild).
    */
   setRulesDocEnabled: (addedAt: number, enabled: boolean) => Promise<void>;
+  /** The active workspace's saved graph lenses as stored; `lib/graph-lens.ts` reads them. */
+  graphLenses: readonly unknown[] | undefined;
+  /** Replace the saved graph lenses of the active workspace (best-effort, like the others). */
+  setGraphLenses: (lenses: unknown[]) => Promise<void>;
   /**
    * (sq-7gdfp) Persist a snapshot of the live store into the active workspace after a
    * successful SPARQL UPDATE (INSERT/DELETE). Best-effort: a write failure never breaks the
@@ -277,7 +304,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   );
 
   const recordImport = React.useCallback(
-    async (source: WorkspaceSourceMeta, snapshot: string | null): Promise<void> => {
+    async (source: WorkspaceSourceMeta, snapshot: string | null): Promise<boolean> => {
       const base = workspaceRef.current ?? newWorkspace("default workspace", STARTER_QUERY);
       const next: Workspace = {
         ...base,
@@ -289,9 +316,96 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         updatedAt: Date.now(),
       };
       applyWorkspace(next);
-      await persist(next);
+      return persist(next);
     },
     [applyWorkspace, persist],
+  );
+
+  // Loaded by the first import of a file with a handle, or by a workspace that has one.
+  const localFilesRef = React.useRef<Promise<LocalFiles> | null>(null);
+  const localFiles = React.useCallback(
+    () =>
+      (localFilesRef.current ??= import("@/lib/local-files")
+        .then(
+          ({ LocalFiles, browserFileStore }) =>
+            new LocalFiles(browserFileStore(), {
+              importRdf: (req, combine) => engineRef.current.importRdf(req, combine),
+              trackIngest: (label, work) => engineRef.current.trackIngest(label, work),
+              openWorkspaceId: () => workspaceRef.current?.id ?? null,
+            }),
+        )
+        .catch((err: unknown) => {
+          localFilesRef.current = null; // try the download again next time
+          throw err;
+        })),
+    [],
+  );
+
+  // One import at a time: each reads which quads belong to which file, then writes that back.
+  const importQueueRef = React.useRef<Promise<unknown>>(Promise.resolve());
+  const enqueueImport = React.useCallback(<T,>(work: () => Promise<T>): Promise<T> => {
+    const done = importQueueRef.current.then(work);
+    importQueueRef.current = done.catch(() => {});
+    return done;
+  }, []);
+
+  const importRdf = React.useCallback(
+    (req: ImportRequest, given: LocalFileHandle | null = null) =>
+      enqueueImport<TrackedImport>(async () => {
+        const open = workspaceRef.current;
+        // The desktop app reads files through its native loader, whatever its webview offers.
+        const handle = hasNativeLoader() ? null : given;
+        if (!open || (!handle && !open.sources.some((source) => source.fileId))) {
+          return engineRef.current.importRdf(req);
+        }
+        return (await localFiles()).importDocument(req, open.id, handle);
+      }),
+    [enqueueImport, localFiles],
+  );
+
+  const rereadFile = React.useCallback(
+    async (source: WorkspaceSourceMeta) => {
+      const open = workspaceRef.current;
+      const { fileId } = source;
+      if (!open || !fileId) throw new Error("This source has no file to read again.");
+      const files = await localFiles();
+      // Not in the queue: behind a long import, the click would have expired.
+      await files.requestAccess(open.id, fileId);
+      return enqueueImport(async () => {
+        const { result, added, removed, onSaved } = await files.reread(
+          open.id,
+          fileId,
+          source.label,
+        );
+        if (workspaceRef.current?.id === open.id) {
+          const { format, bytes } = result;
+          const saved = await recordImport(
+            { ...source, format, bytes, importedAt: Date.now() },
+            engineRef.current.snapshotStore(),
+          );
+          if (saved) await onSaved();
+        }
+        return { added, removed };
+      });
+    },
+    [enqueueImport, localFiles, recordImport],
+  );
+
+  const forgetFile = React.useCallback(
+    (source: WorkspaceSourceMeta) =>
+      enqueueImport(async () => {
+        const open = workspaceRef.current;
+        if (!open || !source.fileId) return;
+        const sources = open.sources.map((other) =>
+          other.fileId === source.fileId ? { ...other, fileId: undefined } : other,
+        );
+        const next: Workspace = { ...open, sources, updatedAt: Date.now() };
+        applyWorkspace(next);
+        await persist(next);
+        const kept = sources.flatMap(({ fileId }) => fileId ?? []);
+        await (await localFiles()).keepOnly(open.id, kept);
+      }),
+    [enqueueImport, localFiles, applyWorkspace, persist],
   );
 
   const setEditorQuery = React.useCallback(
@@ -303,6 +417,29 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         editor: { ...base.editor, query },
         updatedAt: Date.now(),
       };
+      applyWorkspace(next);
+      await persist(next);
+    },
+    [applyWorkspace, persist],
+  );
+
+  const setBuilderDraft = React.useCallback(
+    async (id: string, draft: string | undefined): Promise<void> => {
+      const withDraft = (base: Workspace): Workspace => ({ ...base, builderDraft: draft, updatedAt: Date.now() });
+      if (workspaceRef.current?.id !== id) {
+        try {
+          const left = await storeRef.current?.load(id);
+          // Null: deleted meanwhile, and a late draft must not bring it back.
+          if (!left) return;
+          // Opened again while it loaded: the branch below knows its newest state.
+          if (workspaceRef.current?.id !== id) return await saverRef.current?.save(withDraft(left));
+        } catch {
+          return; // best-effort, like every save of a workspace that is not open
+        }
+      }
+      const base = workspaceRef.current;
+      if (!base || base.builderDraft === draft) return;
+      const next = withDraft(base);
       applyWorkspace(next);
       await persist(next);
     },
@@ -334,6 +471,16 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       const next: Workspace = { ...base, serviceAllowlist: cleaned, updatedAt: Date.now() };
       applyWorkspace(next);
       engineRef.current.setServiceAllowlist(cleaned);
+      await persist(next);
+    },
+    [applyWorkspace, persist],
+  );
+
+  const setGraphLenses = React.useCallback(
+    async (graphLenses: unknown[]): Promise<void> => {
+      const base = workspaceRef.current ?? newWorkspace("default workspace", STARTER_QUERY);
+      const next: Workspace = { ...base, graphLenses, updatedAt: Date.now() };
+      applyWorkspace(next);
       await persist(next);
     },
     [applyWorkspace, persist],
@@ -544,6 +691,11 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       } catch {
         /* best-effort idempotent remove */
       }
+      if (canReadFilesAgain() && !hasNativeLoader()) {
+        void localFiles()
+          .then((files) => files.keepOnly(id, []))
+          .catch((err: unknown) => console.error("could not forget the workspace's files", err));
+      }
       const active = workspaceRef.current;
       if (active && active.id === id) {
         // The active workspace was deleted: switch to the most recent remaining, else fresh.
@@ -579,7 +731,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       }
       void refreshList();
     },
-    [activate, applyWorkspace, persist, refreshList],
+    [activate, applyWorkspace, localFiles, persist, refreshList],
   );
 
   const value = React.useMemo<WorkspaceContextValue>(
@@ -590,7 +742,11 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       sources: workspace?.sources ?? [],
       workspaces,
       recordImport,
+      importRdf,
+      rereadFile,
+      forgetFile,
       setEditorQuery,
+      setBuilderDraft,
       createWorkspace,
       renameWorkspace,
       deleteWorkspace,
@@ -603,6 +759,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       addRulesDocs,
       removeRulesDoc,
       setRulesDocEnabled,
+      graphLenses: workspace?.graphLenses,
+      setGraphLenses,
       recordUpdateSnapshot,
     }),
     [
@@ -611,7 +769,11 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       saveError,
       workspaces,
       recordImport,
+      importRdf,
+      rereadFile,
+      forgetFile,
       setEditorQuery,
+      setBuilderDraft,
       createWorkspace,
       renameWorkspace,
       deleteWorkspace,
@@ -621,6 +783,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       addRulesDocs,
       removeRulesDoc,
       setRulesDocEnabled,
+      setGraphLenses,
       recordUpdateSnapshot,
     ],
   );

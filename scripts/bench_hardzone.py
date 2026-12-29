@@ -250,6 +250,13 @@ RESOLUTION_QUANTA: dict[str, float] = {"s": 0.001, "milli": 1.0}
 DETERMINISTIC_UNITS = {"bytes", "count", "chars", "fixtures", "gates", "rows", "triples"}
 DETERMINISTIC_NAME_RE = re.compile(r"(_bytes|_count|_chars|_deficit|_gates|_rows|_triples)$")
 
+# These resources share units with hard-gated metrics. Exclude only their
+# specific names from both history comparisons and the missing-suite census.
+RESOURCE_TREND = re.compile(
+    r"(?:load_peak_rss_bytes|build_peak_rss_bytes|cli_binary_bytes|op_peak_heap_bytes"
+    r"|op_q[0-9]+_[a-z0-9_]+_(?:allocs|peak_heap_bytes))"
+)
+
 # Direction: `*_per_s` metrics store raw throughput => LARGER is better (ratio = median/current).
 LARGER_IS_BETTER_RE = re.compile(r"_per_s$")
 
@@ -305,6 +312,8 @@ def history_values(series: list[dict], window: int = HISTORY_WINDOW) -> dict[str
 
 
 def is_deterministic(name: str, unit: str) -> bool:
+    if RESOURCE_TREND.fullmatch(name):
+        return False
     if unit:
         return unit in DETERMINISTIC_UNITS
     return bool(DETERMINISTIC_NAME_RE.search(name))
@@ -640,7 +649,8 @@ def evaluate(current: list[dict], hist: dict[str, list]) -> tuple[int, dict]:
         if name is not None:
             current_by_name[name] = row
 
-    gateable = {n for n, pts in hist.items() if len(pts) >= MIN_HISTORY}
+    gateable = {n for n, pts in hist.items()
+                if len(pts) >= MIN_HISTORY and not RESOURCE_TREND.fullmatch(n)}
     disappeared = sorted(n for n in gateable if n not in current_by_name)
     disappeared_frac = (len(disappeared) / len(gateable)) if gateable else 0.0
 
@@ -657,6 +667,8 @@ def evaluate(current: list[dict], hist: dict[str, list]) -> tuple[int, dict]:
         val = float(val)
         if val < 0:
             invalid.append((name, f"negative current measurement ({val:g}) — fail-closed"))
+            continue
+        if RESOURCE_TREND.fullmatch(name):
             continue
         pts = hist.get(name)
         if not pts:

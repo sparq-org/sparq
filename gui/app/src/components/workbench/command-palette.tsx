@@ -23,6 +23,7 @@ import { Search, CornerDownLeft } from "lucide-react";
 import { selectedOptionStore } from "@sparq/client";
 
 import { focusSelectedTab } from "@/components/workbench/tab-strip";
+import { useDialogEscape } from "@/lib/use-dialog-escape";
 import { cn } from "@/lib/utils";
 import {
   groupPaletteCommands,
@@ -227,6 +228,10 @@ function CommandPaletteDialog({
   const commands = usePaletteCommands();
   const [optionList, setOptionList] = React.useState<HTMLDivElement | null>(null);
   const groups = React.useMemo(() => groupPaletteCommands(commands), [commands]);
+  const escape = useDialogEscape(
+    open,
+    React.useCallback(() => onOpenChange(false), [onOpenChange]),
+  );
 
   // Run a command, then close. The command's own handler does the work.
   const runCommand = React.useCallback(
@@ -247,6 +252,7 @@ function CommandPaletteDialog({
           )}
         />
         <DialogPrimitive.Content
+          {...escape}
           onCloseAutoFocus={onClosed}
           className={cn(
             "bg-card text-card-foreground fixed left-1/2 top-[12vh] z-50 w-[min(38rem,calc(100vw-2rem))] -translate-x-1/2",

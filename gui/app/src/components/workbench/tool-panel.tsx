@@ -27,6 +27,7 @@ import { STREAMING_TOOL_OVERRIDE } from "@/components/workbench/streaming-tool.m
 import { SERVER_TOOL_OVERRIDE } from "@/components/workbench/server-tool.meta";
 import { ODRL_TOOL_OVERRIDE } from "@/components/workbench/odrl-tool.meta";
 import { PLAN_TOOL_OVERRIDE } from "@/components/workbench/plan-explorer.meta";
+import { BUILDER_TOOL_OVERRIDE } from "@/components/workbench/builder-tool.meta";
 import { ToolStub } from "@/components/workbench/tool-stub";
 import { applyToolOverride, toolById, type ToolDef, type ToolOverride } from "@/data/tools";
 
@@ -77,6 +78,15 @@ const OdrlTool = lazyPanel(() =>
 const PlanExplorer = lazyPanel(() =>
   import("@/components/workbench/plan-explorer").then((m) => ({ default: m.PlanExplorer })),
 );
+const BuilderTool = lazyPanel(() =>
+  import("@/components/workbench/builder-tool").then((m) => ({ default: m.BuilderTool })),
+);
+const OverviewTool = lazyPanel(() =>
+  import("@/components/workbench/overview-tool").then((m) => ({ default: m.OverviewTool })),
+);
+const BrowseTool = lazyPanel(() =>
+  import("@/components/workbench/browse-tool").then((m) => ({ default: m.BrowseTool })),
+);
 
 interface ToolPanelEntry {
   Component: ComponentType;
@@ -94,6 +104,9 @@ const TOOL_PANELS: Record<string, ToolPanelEntry> = {
   // (native engine on desktop, allowlist-gated fail-closed; honestly native-only in the browser).
   // STATIC import: the default tab paints on first render, never behind a chunk fetch.
   query: { Component: QueryWorkbench, override: QUERY_TOOL_OVERRIDE },
+  builder: { Component: BuilderTool, override: BUILDER_TOOL_OVERRIDE },
+  overview: { Component: OverviewTool },
+  browse: { Component: BrowseTool },
   shacl: { Component: ShaclTool },
   // [GPT-5.6] sq-lsp7k.1.2 — invocation-only chunk shared by desktop and hosted web.
   forms: { Component: FormsTool },

@@ -619,7 +619,7 @@ def _local_commands(values: dict[str, str]) -> list[str]:
         out.append("cargo nextest run -p sparq-lws-core --features authn-saml "
                    f"--profile {values['profile']} --no-fail-fast -E \"not ({values['slow']})\"")
     if values["durable"] == "true":
-        out.append("cargo test -p sparq-lws-core --test durable_restart --test backup_restore"
+        out.append("cargo test -p sparq-lws-core --test durable_restart --test backup_restore --test lockdown"
                    " --no-fail-fast -- --test-threads=1")
     if values["merkle"] == "true":
         out.append("cargo test -p sparq-merkle-suite --locked --test sha_parity")

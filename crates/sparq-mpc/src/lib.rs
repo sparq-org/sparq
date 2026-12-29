@@ -173,6 +173,9 @@ pub mod auth_disclose;
 // covered it and both operands of every multiplication so far. Trusted-dealer model, not
 // externally reviewed: see the module docs' "Security tier".
 pub mod auth_join;
+// The MAC session without a trusted dealer: joint key, masks and shuffle, and inputs shared by
+// their owners (sq-km34, #3534). Not externally reviewed: see the module docs.
+pub mod joint_mac;
 // sq-sxm: the (security model × N × query class) benchmark MATRIX
 // harness + its deterministic communication/round/multiplication counter — the
 // IN-PROCESS counting tier (Tier 1). New modules, isolated from the protocol
@@ -421,17 +424,23 @@ pub use compare::{
 // The names do not claim the malicious tier: the guarantee is stated in the
 // trusted-dealer model and is not externally reviewed (see the module docs).
 pub use auth_compare::{
-    experimental_tamper_evident_greater_than, experimental_tamper_evident_threshold,
+    experimental_tamper_evident_greater_than, experimental_tamper_evident_greater_than_through,
+    experimental_tamper_evident_threshold, experimental_tamper_evident_threshold_through,
     open_auth_verdict,
 };
 // sq-6fv7: the IT-MAC-hardened disclose path over an EXISTING sum — the
 // three decomposition opens (a², c=sum+r, verdict) routed through the MAC-check.
 // Named like the `auth_compare` pair, for the same reason.
-pub use auth_disclose::experimental_tamper_evident_disclose_threshold_verdict;
+pub use auth_disclose::{
+    experimental_tamper_evident_disclose_threshold_verdict,
+    experimental_tamper_evident_disclose_threshold_verdict_through,
+};
 // The checked equality test and hidden-value joins, named for the same reason.
 pub use auth_join::{
-    experimental_tamper_evident_batched_join, experimental_tamper_evident_equal,
+    experimental_tamper_evident_batched_join, experimental_tamper_evident_batched_join_through,
+    experimental_tamper_evident_equal, experimental_tamper_evident_equal_through,
     experimental_tamper_evident_fully_oblivious_batched_join,
+    experimental_tamper_evident_fully_oblivious_batched_join_through,
 };
 pub use field::Fp;
 pub use holder::{Holder, HolderResult};
