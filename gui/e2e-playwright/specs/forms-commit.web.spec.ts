@@ -1,7 +1,7 @@
 // Editing journeys over the real in-tab engine: validate, repair, commit, conflicts and working
 // copies. The workspace is seeded with shapes and data by SPARQL UPDATE from the Query tab, and
 // every write is checked by asking the store.
-import type { Locator } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import { ask, EX, openForm, PREFIXES, runInEditor } from "../support/forms-journey.ts";
 import { webTest as test, webExpect as expect, waitForEngineReady } from "../support/index.ts";
 
@@ -208,4 +208,99 @@ test("leaving an edited form asks first", async ({ page }) => {
   await panel.locator("[data-form-leave-discard]").click();
   await expect(nameOf(panel)).toHaveValue("Z");
   await expect(nameOf(panel)).toHaveAttribute("aria-invalid", "true");
+});
+
+// Delay just the review IPC call so the pending state lasts until the test releases it.
+async function holdReview(page: Page) {
+  await page.evaluate(() => {
+    const host = window as Window & { __TAURI__?: unknown };
+    host.__TAURI__ = { core: { invoke: (command: string) => {
+      if (command !== "review_form") throw new Error("Unexpected command " + command);
+      return new Promise((_, reject) => {
+        window.addEventListener("fail-review", () => {
+          delete host.__TAURI__;
+          reject(new Error("Review interrupted"));
+        }, { once: true });
+        document.body.dataset.reviewPending = "true";
+      });
+    } } };
+  });
+  return async () => {
+    await expect(page.locator("body")).toHaveAttribute("data-review-pending", "true");
+    await page.evaluate(() => window.dispatchEvent(new Event("fail-review")));
+    await expect(page.locator("[data-form-notice]")).toContainText("Review interrupted");
+  };
+}
+
+test("reapplying edits locks the fields and draft actions until review returns", async ({ page }) => {
+  const panel = await openForm(page, "nora");
+  await nameOf(panel).fill("Nora K");
+  await runInEditor(page, `${PREFIXES} DELETE DATA { ex:nora ex:status "active" }`, "update");
+  await page.locator('[data-tool="forms"]').click();
+  const keep = panel.locator("[data-form-keep-edits]");
+  await expect(keep).toBeVisible();
+  const fail = await holdReview(page);
+  await keep.click();
+  await expect(nameOf(panel)).toBeDisabled();
+  await expect(keep).toBeDisabled();
+  await expect(panel.getByRole("button", { name: "Discard my edits" })).toBeDisabled();
+  await fail();
+  await expect(keep).toBeEnabled();
+  await expect(nameOf(panel)).toBeEnabled();
+  await keep.click();
+  await expect(keep).toHaveCount(0);
+  await expect(nameOf(panel)).toBeEnabled();
+  await expect(nameOf(panel)).toHaveValue("Nora K");
+  await expect(panel.locator("[data-form-discard]")).toBeEnabled();
+});
+
+test("a repair from an earlier value cannot be applied during review", async ({ page }) => {
+  const panel = await openForm(page, "nora");
+  const name = nameOf(panel);
+  await name.fill("Nora the Great");
+  const repair = panel.locator('[data-form-suggestion="sparql-update"]');
+  await repair.click();
+  const apply = panel.locator("[data-form-suggestion-apply]");
+  const fail = await holdReview(page);
+  await name.fill("Nora the Greater");
+  await expect(apply).toHaveAttribute("aria-disabled", "true");
+  await apply.focus();
+  await apply.press("Enter");
+  await expect(apply).toBeFocused();
+  await fail();
+  await expect(apply).toBeDisabled();
+  await expect(name).toHaveValue("Nora the Greater");
+  await name.fill("Nora the Greatest");
+  await expect(apply).toHaveCount(0);
+  await repair.click();
+  await expect(apply).toBeEnabled();
+  await expect(panel.locator('[data-form-suggestion-preview] [data-form-change="removed"]')).toContainText("Nora the Greatest");
+});
+
+test("closing a dirty Forms tab asks before discarding by every route", async ({ page }) => {
+  const panel = await openForm(page, "nora");
+  await nameOf(panel).fill("Nora K");
+  const tab = page.getByRole("tab", { name: /Forms/ });
+  for (const close of [
+    () => tab.press("Delete"),
+    async () => {
+      await page.locator('[data-tool="query"]').click();
+      await tab.hover();
+      await page.locator('[data-close-tab="forms"]').click();
+    },
+    async () => {
+      await page.keyboard.press("Control+k");
+      await page.getByRole("dialog").getByRole("combobox").fill("Close the active tab");
+      await page.keyboard.press("Enter");
+    },
+  ]) {
+    await close();
+    await expect(panel.locator("[data-form-leave]")).toContainText("This form has unsaved edits.");
+    await panel.getByRole("button", { name: "Keep editing" }).click();
+    await expect(nameOf(panel)).toHaveValue("Nora K");
+  }
+  await tab.press("Delete");
+  await panel.getByRole("button", { name: "Discard edits and continue" }).click();
+  await expect(tab).toHaveCount(0);
+  await expect(nameOf(await openForm(page, "nora"))).toHaveValue("Nora");
 });

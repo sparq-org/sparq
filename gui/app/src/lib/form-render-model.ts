@@ -97,12 +97,13 @@ export function isWritable(field: FormField): boolean {
 
 /**
  * The `xsd:dateTime` for a `datetime-local` control's value, which has no seconds and no
- * time zone. Keeps the zone of the value being edited, so editing never moves the instant.
+ * time zone. Keep the components the control cannot edit.
  */
 export function dateTimeLexical(control: string, previous: string): string {
   if (control === "") return "";
   const zone = /(Z|[+-]\d{2}:\d{2})$/.exec(previous)?.[1] ?? "";
-  return `${/T\d{2}:\d{2}$/.test(control) ? `${control}:00` : control}${zone}`;
+  const seconds = /T\d{2}:\d{2}(:\d{2}(?:\.\d+)?)(?:Z|[+-]\d{2}:\d{2})?$/.exec(previous)?.[1] ?? ":00";
+  return control + (/T\d{2}:\d{2}$/.test(control) ? seconds : "") + zone;
 }
 
 /** `term` with a language tag, or without one where the field also takes plain text. */

@@ -696,7 +696,14 @@ fn replacing_an_unasserted_value_cannot_attach_its_annotations() {
                 <urn:source> "HR" .
     "#,
     );
-    let result = payload(&mut server, EDIT, edit(&[name("Anna")]));
+    let mut args = edit(&[name("Anna")]);
+    let before = snapshot(&server);
+    let stale = payload(&mut server, EDIT, args.clone());
+    assert_eq!(stale["stale"], true);
+    assert_eq!(stale["applied"], false);
+    assert_eq!(snapshot(&server), before);
+    args["changes"]["removed"] = json!([]);
+    let result = payload(&mut server, EDIT, args);
     assert_eq!(result["applied"], true, "{result}");
     assert_eq!(server.graph().len(), 3);
     assert!(sparq_engine::ask(server.graph(), r#"ASK {
@@ -766,4 +773,40 @@ fn a_repair_resolves_display_labels_inside_reified_triples() {
     }"#
     )
     .unwrap());
+}
+
+#[test]
+fn missing_removal_is_stale_without_a_baseline() {
+    let mut server = writable(&DATA.replace("Ann", "Carl"));
+    let before = snapshot(&server);
+    let result = payload(&mut server, EDIT, edit(&[name("Bob")]));
+    assert_eq!(result["stale"], true);
+    assert_eq!(result["applied"], false);
+    assert!(result["update"].is_null());
+    assert_eq!(result["form"], describe(&mut server, SHAPES));
+    assert_eq!(snapshot(&server), before);
+}
+
+#[test]
+fn optional_guard_reports_an_incomplete_check_and_commits() {
+    let mut server = McpServer::with_config(
+        Graph::load_str(DATA, "turtle").unwrap(),
+        ServerConfig {
+            allow_update: true,
+            max_rows: Some(2),
+            ..ServerConfig::default()
+        },
+    );
+    let mut args = edit(&[name("Anna")]);
+    args["shapes"] = json!(format!(
+        "{SHAPES} <urn:S> sh:targetNode <urn:b>, <urn:c>, <urn:d> ."
+    ));
+    refused(&mut server, args.clone(), "query budget exceeded");
+    args["guard"] = json!(false);
+    let result = payload(&mut server, EDIT, args);
+    assert_eq!(result["applied"], true);
+    assert!(result["notes"]
+        .to_string()
+        .contains("query budget exceeded"));
+    assert!(snapshot(&server).contains("Anna"));
 }

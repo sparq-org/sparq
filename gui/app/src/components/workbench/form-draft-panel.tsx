@@ -24,7 +24,7 @@ export function FormDraftPanel({ form, savedCopies }: {
   const { review, conflict, workingCopy } = session;
   const changes = dirty ? review?.changes : undefined;
   const changed = (changes?.added.length ?? 0) + (changes?.removed.length ?? 0);
-  const refusals = dirty ? (review?.refusals ?? []).filter((refusal) => refusal.reason !== "stale") : [];
+  const refusals = dirty ? (review?.refusals ?? []) : [];
   const failed = dirty && review?.guard && !review.guard.passes ? review.guard : null;
   const others = savedCopies.filter((graph) => graph !== workingCopy);
 
@@ -34,10 +34,10 @@ export function FormDraftPanel({ form, savedCopies }: {
         <div role="alert" className="space-y-2 rounded-md border border-warning/40 bg-warning/5 p-2 text-xs" data-form-conflict>
           <p>The data of this resource changed while you were editing. Your edits are not lost.</p>
           <div className="flex flex-wrap gap-1.5">
-            <Button type="button" size="sm" onClick={form.keepEdits} data-form-keep-edits>
+            <Button type="button" size="sm" disabled={busy} onClick={form.keepEdits} data-form-keep-edits>
               Apply my edits to the new data
             </Button>
-            <Button type="button" size="sm" variant="outline" onClick={form.discard}>
+            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={form.discard}>
               Discard my edits
             </Button>
           </div>
@@ -83,6 +83,7 @@ export function FormDraftPanel({ form, savedCopies }: {
         <input
           type="checkbox"
           checked={guard}
+          disabled={busy}
           onChange={(event) => setGuard(event.currentTarget.checked)}
           data-form-guard
         />

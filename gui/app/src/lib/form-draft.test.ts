@@ -334,3 +334,26 @@ test("a new named part needs the fields of its shape too", () => {
   assert.equal(needsRederive(draft({ ...part, nested: form("urn:new") })), false);
   assert.equal(needsRederive(draft({ term: iri("urn:existing") })), false);
 });
+
+test("editing minutes keeps the hidden seconds, fractions and zone", () => {
+  for (const suffix of [":35.5Z", ":03.1200-07:30", ":52"]) {
+    assert.equal(dateTimeLexical("2026-01-03T11:20", "2026-01-02T10:20" + suffix), "2026-01-03T11:20" + suffix);
+  }
+});
+
+test("typing the original IRI back restores its sub-form and clears the edit", () => {
+  const home = { term: iri("urn:home"), label: "Home", nested: form("urn:home", field("<urn:city>", [{ term: text("Oslo") }])) };
+  const stored = form("urn:a", field("<urn:p>", [home]));
+  const changed = withTerm(withTerm(home, iri("urn:hom")), iri("urn:house"));
+  const draft = form("urn:a", field("<urn:p>", [changed]));
+  const checked = withValidation(draft, structuredClone(draft));
+  const restored = withTerm(checked.groups[0].fields[0].values[0], home.term);
+  assert.deepEqual(restored, home);
+  assert.equal(isDirty(stored, form("urn:a", field("<urn:p>", [restored])), NO_CHANGES), false);
+});
+
+test("a repair that cancels a draft addition does not ask to delete it from the store", () => {
+  const first = { added: [triple("draft")], removed: [triple("stored")] };
+  const repair = { added: [triple("fixed")], removed: [triple("draft")] };
+  assert.deepEqual(composeChanges(first, repair, true), { added: [triple("fixed")], removed: [triple("stored")] });
+});

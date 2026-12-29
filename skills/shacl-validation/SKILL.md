@@ -638,8 +638,9 @@ Enable **`query-budget`** (also enabled by `validate-service`) for
 The former parses the shapes once for repeated `eval(data, expr, focus, &scope)` calls.
 Its `with_budget(QueryBudget)` bounds each evaluation. Wrap validation or a form review
 in `with_query_budget` to share cancellation and the tighter row and byte caps and native
-deadline. Rows include nested validation results. Every enclosing scope returns
-`Err("query budget exceeded (…)")` on exhaustion, even if validation skips the query.
+deadline. Rows include nested validation results. A limit returns
+`Err("query budget exceeded (…)")` in each scope that shares it, even if validation
+skips the query. A tighter inner limit stops only the inner scope.
 
 The existing `eval_node_expression` and
 `eval_node_expression_with_scope` wrappers return `None` on failure. Output lists

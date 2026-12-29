@@ -296,3 +296,42 @@ test("a slow load drops superseded focus and workspace requests", async () => {
   ]);
   assert.deepEqual(parsed, ["new"]);
 });
+
+test("a failed free releases the snapshot and reloads the module", async () => {
+  const { Workspace } = fixture();
+  let loads = 0;
+  class Broken extends Workspace {
+    free() { throw new Error("free failed"); }
+  }
+  const cache = createFormCache(async () => ++loads === 1 ? Broken : Workspace);
+  await derive(cache, "first");
+  assert.equal(await derive(cache, "second"), "urn:a");
+  assert.equal(loads, 2);
+  cache.free();
+});
+
+test("a wasm trap invalidates both the workspace and its module", async () => {
+  const { Workspace } = fixture();
+  for (const step of ["constructor", "derive", "review", "free"]) {
+    let loads = 0;
+    const trap = (at: string) => {
+      if (step === at) throw new WebAssembly.RuntimeError("trap");
+    };
+    class Broken extends Workspace {
+      constructor(data: string) { super(data); trap("constructor"); }
+      deriveForm() { trap("derive"); return ""; }
+      reviewForm() { trap("review"); return ""; }
+      free() { trap("free"); }
+    }
+    const cache = createFormCache(async () => ++loads === 1 ? Broken : Workspace);
+    if (step === "review" || step === "free") {
+      await derive(cache, "first");
+      if (step === "review") assert.throws(() => cache.review("", "first"), /trap/);
+      else cache.free();
+    } else {
+      await assert.rejects(derive(cache, "first"), /trap/);
+    }
+    assert.equal(await derive(cache, "first"), "urn:a", step);
+    assert.equal(loads, 2);
+  }
+});

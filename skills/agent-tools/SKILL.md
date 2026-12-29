@@ -71,17 +71,24 @@ if (repair) {
 
 For manual edits, `changes` has two arrays, `added` and `removed`. Each entry has
 `subject` and `object` term references and a bare predicate IRI string in `predicate`.
-Reuse blank-node labels from the description. The server checks the current form under
-its query budget and sends only the generated update through its atomic update path.
-The row cap includes validation results. A limit hit returns a tool error
-(`query budget exceeded (…)`) and leaves the graph unchanged.
+Reuse blank-node labels from the description. Every other label denotes a fresh node
+throughout the edit, including inside triple terms. Only the generated update goes
+through the atomic update path.
+
+Both whole-graph checks always run, before and after the proposed edit, within the
+form's fixed budget. Server limits can tighten these bounds. The row cap includes
+validation results. Exhausting the budget during preparation or a required guard
+returns a tool error and leaves the graph unchanged.
 The pod server omits this tool because form edits lack per-resource permission checks.
 
 - `violations` lists blocking results after the edit. With `guard: true` (default),
   only `new_violations` block the write. `guard: false` still reports both lists.
+  If that optional guard runs out of budget, the write may proceed and `notes`
+  reports the incomplete check. Both lists are then empty.
 - `applied` records a write. `dry_run: true` (default false) previews the same `form`,
   `notes` and `update`. An unchanged graph needs no update (`null`).
-- Optional `based_on` detects changed values. Expect `stale: true`, `applied: false`
+- Optional `based_on` detects changed values. A missing removal is always stale.
+  Expect `stale: true`, `applied: false`
   and the current form. Refresh the edit before trying again.
 - Invalid terms, ambiguous blank nodes, read-only fields and excessive edits are tool
   errors. The request byte limit covers all inputs. Shapes have RDF expansion and

@@ -28,6 +28,10 @@ fn term(local: &str) -> NamedNode {
     NamedNode::new_unchecked(format!("{NAMESPACE}{local}"))
 }
 
+pub(crate) fn is_working_copy(name: &Term, graph: &Graph) -> bool {
+    GraphView::new(graph).contains(name, RDF_TYPE, &term("WorkingCopy").into())
+}
+
 /// The triples that record `changes` to `focus` in the working copy `graph`.
 pub(crate) fn record(graph: &NamedNode, focus: &Term, changes: &Changes) -> Vec<Triple> {
     let rdf_type = NamedNode::new_unchecked(RDF_TYPE);

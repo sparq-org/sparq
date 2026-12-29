@@ -94,9 +94,10 @@ Without `review`, requesting `"validate": true` is an error.
   changes, with explicit refusals for what cannot be written. Guard mode blocks
   only violations the edit adds; `dash:composite` parts are deleted with their
   whole; an edit of data that changed since is reported as stale, or rebased.
-- **Standalone changes** — `review_changes` accepts a suggestion's `ChangeSet`, checks
-  the current fields and optional starting form, and returns a review and all blocking
-  results. This powers the writable MCP tool `apply_form_edit`. `MAX_CHANGES` bounds one edit.
+- **Standalone changes** — `review_changes` checks a `ChangeSet` against the current form.
+  Unknown display labels create new nodes. A missing removal makes the edit stale.
+  `review_changes_with_optional_guard` takes a query budget and reports an incomplete
+  guard in the notes on exhaustion. Both power `apply_form_edit` and enforce `MAX_CHANGES`.
 - **Working copies** — keep edits in a named graph as unasserted triple terms until
   they are applied or discarded.
 - **Pure edit diff** — `FormDiff::between` lists added and removed values.

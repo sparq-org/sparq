@@ -94,7 +94,9 @@ export function useFormDraft(stored: StoredForm | null, deriving: boolean, wasmR
   const [session, setSession] = React.useState<Session | null>(stored && startSession(stored));
   const [checking, setChecking] = React.useState(false);
   const [writing, setWriting] = React.useState(false);
-  const busy = writing || deriving;
+  const busy = writing || deriving || (checking && !!session?.conflict);
+  const canRepair = !busy && !checking && !!session && !session.conflict &&
+    (session.review !== null || session.draft === session.baseline.description);
   const [notice, setNotice] = React.useState<FormNotice>(null);
 
   const dirty = session !== null &&
@@ -129,6 +131,10 @@ export function useFormDraft(stored: StoredForm | null, deriving: boolean, wasmR
         return;
       }
       const review = result.output;
+      if (input.request.options?.rebase && review.refusals?.length) {
+        setNotice({ kind: "blocked", message: review.refusals[0].message });
+        return;
+      }
       setSession((current) => current && {
         ...current,
         ...input.then,
@@ -169,7 +175,7 @@ export function useFormDraft(stored: StoredForm | null, deriving: boolean, wasmR
   }, [stored, deriving]);
 
   const change = (draft: FormDescription) => {
-    if (!session) return;
+    if (!session || busy) return;
     setNotice(null);
     const next = { ...session, draft, review: null };
     setSession(next);
@@ -179,12 +185,12 @@ export function useFormDraft(stored: StoredForm | null, deriving: boolean, wasmR
   };
 
   const applySuggestion = (suggestion: Suggestion) => {
-    if (!session) return;
+    if (!session || !canRepair) return;
     setNotice(null);
     check({
       request: {
         ...base(session),
-        patch: composeChanges(session.patch, suggestion.changes),
+        patch: composeChanges(session.patch, suggestion.changes, true),
         options: { rederive: true },
       },
       replace: true,
@@ -312,7 +318,7 @@ export function useFormDraft(stored: StoredForm | null, deriving: boolean, wasmR
   });
 
   return {
-    session, dirty, checking, busy, notice,
+    session, dirty, checking, busy, canRepair, notice,
     summary: session ? validationSummary(session.draft) : "",
     change, applySuggestion, discard, keepEdits, openWorkingCopy,
     commit, saveWorkingCopy, discardWorkingCopy,

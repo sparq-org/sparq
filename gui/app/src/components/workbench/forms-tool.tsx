@@ -13,7 +13,7 @@ import { ApplySuggestionContext } from "@/components/workbench/form-hints";
 import { FormRenderer } from "@/components/workbench/form-renderer";
 import { useFormDraft, type StoredForm } from "@/components/workbench/use-form-draft";
 import { useKeptFocus } from "@/components/workbench/use-kept-focus";
-import { useHandoff } from "@/components/workbench/workbench-context";
+import { useHandoff, useWorkbench } from "@/components/workbench/workbench-context";
 import { createFormCache } from "@/lib/forms-wasm";
 import { formLeaveDecision } from "@/lib/form-draft";
 import { FORM_RESOURCE_LIMIT, useEngine, type FormResource } from "@/lib/engine-context";
@@ -129,6 +129,10 @@ export function FormsTool() {
   const form = useFormDraft(stored, deriveState.kind !== "ready", web.review);
   const dirty = manual ? manual.edited : form.dirty;
   if (leave && !dirty) setLeave(null);
+  const beforeClose = useWorkbench()?.beforeClose;
+  React.useLayoutEffect(() => {
+    if (dirty) return beforeClose?.("forms", (go) => setLeave({ go }));
+  }, [beforeClose, dirty]);
 
   /** Runs `go` now, or after the person has agreed to discard unsaved edits. */
   const leaving = (go: () => void, target?: string | { iri: string }) => {
@@ -440,7 +444,7 @@ export function FormsTool() {
                 ) : null}
                 {/* Nothing may be typed into a form that is being written, or derived again after that. */}
                 <fieldset disabled={form.busy} className="min-w-0">
-                  <ApplySuggestionContext value={form.applySuggestion}>
+                  <ApplySuggestionContext value={{ apply: form.applySuggestion, enabled: form.canRepair }}>
                     <FormRenderer
                       description={form.session.draft}
                       onDescriptionChange={form.change}

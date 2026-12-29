@@ -38,6 +38,7 @@ pub(crate) struct Suggester<'a> {
     shapes: GraphView<'a>,
     model: &'a ShapesModel,
     composite: Composite,
+    focus: Option<Term>,
     read_only: std::collections::HashSet<(Term, Term)>,
     offered: usize,
     generator_runs: usize,
@@ -88,6 +89,7 @@ impl<'a> Suggester<'a> {
             shapes: GraphView::new(shapes),
             model,
             composite,
+            focus: form.focus.to_term().ok(),
             read_only,
             offered: 0,
             generator_runs: 0,
@@ -112,6 +114,9 @@ impl<'a> Suggester<'a> {
             let predicate = NamedNode::new_unchecked(predicate);
             drafts.extend(self.built_in(result, &predicate));
         }
+        let Some(focus) = &self.focus else {
+            return Vec::new();
+        };
         let mut out: Vec<Suggestion> = Vec::new();
         for draft in drafts {
             if out.len() == MAX_PER_RESULT || self.offered == MAX_PER_FORM {
@@ -126,6 +131,7 @@ impl<'a> Suggester<'a> {
             let mut changes = changes.effective(&self.data);
             // The preview shows what applying it deletes, also the parts of a value.
             let (parts, _) = cascade(
+                focus,
                 &changes,
                 &self.composite,
                 &self.data,

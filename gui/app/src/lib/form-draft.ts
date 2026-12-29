@@ -115,16 +115,28 @@ function mapSubForms(
   };
 }
 
+// Object spreads keep this during validation, but JSON sent to the host omits it.
+const original = Symbol("original form value");
+type DraftValue = FormValue & { [original]?: FormValue };
+
 /**
  * A value whose control holds nothing. Clearing a control means "no value", as in other DASH
  * editors, rather than an empty string or an invalid empty IRI.
  */
-export function withTerm(value: FormValue | undefined, term: TermRef): FormValue {
-  const next: FormValue = { ...value, term };
+export function withTerm(value: DraftValue | undefined, term: TermRef): FormValue {
+  const next: DraftValue = { ...value, term };
   delete next.placeholder;
   // What describes the old node goes with it. Annotations stay: they are shown at this
   // value, and the host makes them annotate whatever it is when the form is committed.
   if (value && termKey(value.term) !== termKey(term)) {
+    const prior = value[original] ?? value;
+    if (termKey(prior.term) === termKey(term)) {
+      const restored = { ...prior };
+      if (value.annotations) restored.annotations = value.annotations;
+      else delete restored.annotations;
+      return restored;
+    }
+    if (prior.nested || prior.label || prior.instance_of) next[original] = prior;
     delete next.nested;
     delete next.label;
     delete next.instance_of;
@@ -260,16 +272,19 @@ function tripleKey(triple: TripleRef): string {
 }
 
 /** `first` followed by `next`: where the two disagree, `next` decides. */
-export function composeChanges(first: ChangeSet, next: ChangeSet): ChangeSet {
+export function composeChanges(first: ChangeSet, next: ChangeSet, firstIsDelta = false): ChangeSet {
   const merge = (own: TripleRef[], undone: TripleRef[], more: TripleRef[]) => {
     const drop = new Set(undone.map(tripleKey));
     const out = new Map(own.filter((t) => !drop.has(tripleKey(t))).map((t) => [tripleKey(t), t]));
     for (const triple of more) out.set(tripleKey(triple), triple);
     return [...out.values()];
   };
+  // The host's outside changes are relative to the store. Cancelling one
+  // of those additions must not request removal of a nonexistent triple.
+  const added = new Set(firstIsDelta ? first.added.map(tripleKey) : []);
   return {
     added: merge(first.added, next.removed, next.added),
-    removed: merge(first.removed, next.added, next.removed),
+    removed: merge(first.removed, next.added, next.removed.filter((t) => !added.has(tripleKey(t)))),
   };
 }
 

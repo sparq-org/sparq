@@ -45,8 +45,8 @@ pub use description::{Refusal, RefusalReason};
 pub use diff::{to_sparql_update, try_sparql_update, FieldValueDiff, FormDiff};
 #[cfg(feature = "review")]
 pub use review::{
-    review, review_changes, FormEdit, GuardReport, Review, ReviewOptions, Violation,
-    WorkingCopyUpdates, INVALID_VALUE,
+    review, review_changes, review_changes_with_optional_guard, FormEdit, GuardReport, Review,
+    ReviewOptions, Violation, WorkingCopyUpdates, INVALID_VALUE,
 };
 pub use widgets::{Resolution, Scorer, Suitability, WidgetContext, WidgetRegistry, DASH};
 

@@ -74,7 +74,7 @@ Run `cargo run -p sparq-shacl --example validate -- data.ttl shapes.ttl [--turtl
   `sparql:encode-for-uri` and its earlier name `sparql:encode` both use `ENCODE_FOR_URI`.
 - **`query-budget`** (opt-in, implied by `validate-service`) adds `NodeExpressions` to reuse a parsed
   shapes graph and `with_query_budget` to bound validation and nested queries. Rows include validation
-  results. A limit hit fails every enclosing scope, even if validation skips the query.
+  results. Only scopes sharing the exhausted limit stop, even if validation skips the query.
 - **SHACL Advanced Features (opt-in `shacl-af`)** — `sh:TripleRule`, `sh:SPARQLRule`, value rules,
   `sh:expression` and `sh:nodeByExpression`. `apply_rules` and standalone `conforms` use SHACL 1.0
   result semantics. Use `conforms_shacl12` for SHACL 1.2 standalone shape checks.

@@ -619,7 +619,10 @@ pub const DESCRIBE_FORM: ToolSpec = ToolSpec {
 pub const APPLY_FORM_EDIT: ToolSpec = ToolSpec {
     name: "apply_form_edit",
     description: "Review and commit added and removed triples for a form. Pass the changes \
-                  of a describe_form suggestion directly. Returns applied, violations, \
+                  of a describe_form suggestion directly. Both whole-graph checks always run \
+                  before and after the edit within the fixed form budget and any tighter server \
+                  limits. With guard false, an exhausted guard is reported in notes and the \
+                  write can proceed. A missing removal returns stale. Returns applied, violations, \
                   new_violations, notes, update and the resulting form.",
     input_schema: || {
         let describe = (DESCRIBE_FORM.input_schema)();

@@ -43,17 +43,31 @@ impl McpServer {
         };
         let budget = self.budget();
         let shapes = load_shapes(edit.shapes, edit.format.unwrap_or("turtle"))?;
-        let (mut review, violations) = sparq_shacl::with_query_budget(budget.clone(), |_| {
-            sparq_forms::review_changes(
+        let enforce = edit.guard.unwrap_or(true);
+        let (mut review, violations) = if enforce {
+            sparq_shacl::with_query_budget(budget.clone(), |_| {
+                sparq_forms::review_changes(
+                    self.graph(),
+                    &shapes,
+                    &focus,
+                    &opts,
+                    edit.based_on.as_ref(),
+                    edit.changes,
+                )
+                .map_err(|refusal| refusal.message)
+            })??
+        } else {
+            sparq_forms::review_changes_with_optional_guard(
                 self.graph(),
                 &shapes,
                 &focus,
                 &opts,
                 edit.based_on.as_ref(),
                 edit.changes,
+                budget.clone(),
             )
-            .map_err(|refusal| refusal.message)
-        })??;
+            .map_err(|refusal| refusal.message)?
+        };
         if let Some(refusal) = review
             .refusals
             .iter()
@@ -63,11 +77,10 @@ impl McpServer {
         }
 
         let stale = !review.refusals.is_empty();
-        let guard = review.guard.ok_or("Missing form guard report")?;
+        let guard = review.guard.unwrap_or_default();
         review.notes.extend(guard.unchecked);
         let mut applied = false;
-        if !stale && !edit.dry_run.unwrap_or(false) && (!edit.guard.unwrap_or(true) || guard.passes)
-        {
+        if !stale && !edit.dry_run.unwrap_or(false) && (!enforce || guard.passes) {
             if let Some(update) = &review.update {
                 self.apply_update(update, &budget)?;
                 applied = true;

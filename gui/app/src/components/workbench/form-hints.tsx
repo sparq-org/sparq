@@ -12,7 +12,7 @@ import { cn } from "@/lib/utils";
 
 /** Applies a repair to the draft. Absent where a form is only displayed. */
 export const ApplySuggestionContext =
-  React.createContext<((suggestion: Suggestion) => void) | null>(null);
+  React.createContext<{ apply: (suggestion: Suggestion) => void; enabled: boolean } | null>(null);
 
 export function FormHints({ id, hints }: { id?: string; hints: ValidationHint[] }) {
   if (hints.length === 0) return null;
@@ -24,9 +24,9 @@ export function FormHints({ id, hints }: { id?: string; hints: ValidationHint[] 
 }
 
 function Hint({ hint }: { hint: ValidationHint }) {
-  const apply = React.useContext(ApplySuggestionContext);
+  const repairs = React.useContext(ApplySuggestionContext);
   const [open, setOpen] = React.useState<Suggestion | null>(null);
-  const suggestions = apply ? hint.suggestions ?? [] : [];
+  const suggestions = repairs ? hint.suggestions ?? [] : [];
   // A new review replaces the hints; a preview of the old one is about old values.
   const shown = open && suggestions.includes(open) ? open : null;
   const severity = isViolation(hint) ? "violation" : "advice";
@@ -47,7 +47,8 @@ function Hint({ hint }: { hint: ValidationHint }) {
               size="sm"
               className="h-auto min-h-6 whitespace-normal px-2 py-0.5 text-left text-[11px]"
               aria-expanded={shown === suggestion}
-              onClick={() => setOpen(shown === suggestion ? null : suggestion)}
+              aria-disabled={!repairs?.enabled}
+              onClick={() => repairs?.enabled && setOpen(shown === suggestion ? null : suggestion)}
               data-form-suggestion={suggestion.kind}
             >
               {suggestion.message}
@@ -59,7 +60,8 @@ function Hint({ hint }: { hint: ValidationHint }) {
         <div className="mt-1.5 space-y-2 rounded-md border bg-background p-2" data-form-suggestion-preview>
           <FormChanges changes={shown.changes} />
           <div className="flex gap-1.5">
-            <Button type="button" size="sm" onClick={() => apply?.(shown)} data-form-suggestion-apply>
+            <Button type="button" size="sm" aria-disabled={!repairs?.enabled}
+              onClick={() => repairs?.enabled && repairs.apply(shown)} data-form-suggestion-apply>
               Apply to draft
             </Button>
             <Button type="button" size="sm" variant="ghost" onClick={() => setOpen(null)}>

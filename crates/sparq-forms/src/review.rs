@@ -12,9 +12,10 @@ use crate::{decorate, validate, working_copy, BlankNodeLabels, FormOptions, Widg
 use oxrdf::{NamedNode, Term};
 use serde::{Deserialize, Serialize};
 use sparq_core::Graph;
+use sparq_engine::QueryBudget;
 use sparq_shacl::view::GraphView;
 use sparq_shacl::{validate_with_model, ShapesModel, ValidationReport, ValidationResult};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// `source_component` of the hint a field gets for a value that is no RDF term.
 pub const INVALID_VALUE: &str = "urn:sparq:forms:InvalidValue";
@@ -165,7 +166,7 @@ pub fn review(
         if edit.before.is_some() && !opts.rebase {
             decorate::attach(&mut baseline, &context.data, shapes, &context.model);
         }
-        review_inner(&context, baseline, edit, opts, Input::Draft)
+        review_inner(&context, baseline, edit, opts, Input::Draft).map(|(result, _)| result)
     })
     .map_err(|message| Refusal::new(RefusalReason::TooLarge, message))?
 }
@@ -187,77 +188,179 @@ pub fn review_changes(
     focus: &Term,
     form: &FormOptions,
     based_on: Option<&FormDescription>,
-    mut changes: ChangeSet,
+    changes: ChangeSet,
 ) -> Result<(Review, Vec<Violation>), Refusal> {
-    sparq_shacl::with_query_budget(decorate::budget(), |_| {
-        let context = Context::new(data, shapes, focus, form);
-        let baseline = context.derive(&context.data);
-        let mut current = baseline.clone();
-        decorate::attach(&mut current, &context.data, shapes, &context.model);
-        validate::attach(&mut current, &context.data, shapes, &context.model);
-        let renamed = form.blank_nodes == BlankNodeLabels::Renamed;
-        let names = if renamed {
-            crate::derive::rename_blank_nodes(&mut current)
-        } else {
-            HashMap::new()
-        };
-        if based_on.is_some_and(|before| before.focus != current.focus) {
-            return Err(focus_mismatch());
-        }
-        let stale = based_on.is_some_and(|before| !same_values(before, &current));
-        let suggested = offered(&current, &changes);
-        if stale {
-            Changes::from_set(&changes)?;
-            changes = ChangeSet::default();
-        } else if renamed {
-            let source: HashMap<_, _> = names.into_iter().map(|(a, b)| (b, a)).collect();
-            for term in changes.refs_mut() {
-                term.map_blank_nodes(|label| {
-                    source.get(label).cloned().unwrap_or_else(|| label.into())
-                });
+    review_patch(data, shapes, focus, form, based_on, changes, None)
+}
+
+/// Like [`review_changes`], with the caller's additional limits and a nonblocking
+/// guard. If whole-graph validation exceeds the budget, [`Review::guard`] is
+/// absent, [`Review::notes`] explains why and no partial results are returned.
+///
+/// # Errors
+/// As for [`review_changes`] until the guard starts.
+pub fn review_changes_with_optional_guard(
+    data: &Graph,
+    shapes: &Graph,
+    focus: &Term,
+    form: &FormOptions,
+    based_on: Option<&FormDescription>,
+    changes: ChangeSet,
+    budget: QueryBudget,
+) -> Result<(Review, Vec<Violation>), Refusal> {
+    review_patch(data, shapes, focus, form, based_on, changes, Some(budget))
+}
+
+fn review_patch(
+    data: &Graph,
+    shapes: &Graph,
+    focus: &Term,
+    form: &FormOptions,
+    based_on: Option<&FormDescription>,
+    mut changes: ChangeSet,
+    optional: Option<QueryBudget>,
+) -> Result<(Review, Vec<Violation>), Refusal> {
+    let renamed = form.blank_nodes == BlankNodeLabels::Renamed;
+    let prepare =
+        |limits: &QueryBudget| {
+            let context = Context::new(data, shapes, focus, form);
+            let baseline = context.derive(&context.data);
+            let mut current = baseline.clone();
+            decorate::attach(&mut current, &context.data, shapes, &context.model);
+            validate::attach(&mut current, &context.data, shapes, &context.model);
+            let names = if renamed {
+                crate::derive::rename_blank_nodes(&mut current)
+            } else {
+                HashMap::new()
+            };
+            if based_on.is_some_and(|before| before.focus != current.focus) {
+                return Err(focus_mismatch());
             }
-        }
-        let edit = FormEdit {
-            patch: changes,
-            ..FormEdit::default()
-        };
-        let opts = ReviewOptions {
-            guard: true,
-            rederive: true,
-            ..ReviewOptions::default()
-        };
-        let mut all = Vec::new();
-        let mut result = review_inner(&context, baseline, &edit, &opts, Input::Patch(&mut all))?;
-        if stale {
-            result.refusals.push(stale_edit());
-        } else if result.refusals.is_empty()
-            && !suggested
-            && (!result.outside.removed.is_empty()
-                || result
-                    .outside
-                    .added
-                    .iter()
-                    .any(|triple| created_value(data, &mut result.description, triple).is_none()))
-        {
-            return Err(Refusal::new(
-                RefusalReason::UnwritableField,
-                "A read-only field or a triple outside this form cannot be edited",
-            ));
-        }
-        if renamed {
-            let mut names = crate::derive::rename_blank_nodes(&mut result.description);
-            let new = result.guard.iter_mut().flat_map(|guard| &mut guard.new);
-            for violation in all.iter_mut().chain(new) {
-                crate::derive::normalize_ref(&mut violation.focus, &mut names);
-                crate::derive::normalize_ref(&mut violation.source_shape, &mut names);
-                if let Some(term) = &mut violation.value {
-                    crate::derive::normalize_ref(term, &mut names);
+            let mut stale = based_on.is_some_and(|before| !same_values(before, &current));
+            let suggested = offered(&current, &changes);
+            let parsed = Changes::from_set(&changes)?;
+            if !stale && renamed {
+                resolve_labels(&mut changes, &parsed, names, data, shapes);
+            }
+            let view = GraphView::new(data);
+            for triple in &changes.removed {
+                if stale {
+                    break;
                 }
+                let triple = crate::changes::to_triple(triple)?;
+                stale = !view.contains(
+                    &triple.subject.into(),
+                    triple.predicate.as_str(),
+                    &triple.object,
+                );
+            }
+            if stale {
+                changes = ChangeSet::default();
+            }
+            let edit = FormEdit {
+                patch: changes,
+                ..FormEdit::default()
+            };
+            let opts = ReviewOptions {
+                rederive: true,
+                ..ReviewOptions::default()
+            };
+            let (mut result, after) = review_inner(&context, baseline, &edit, &opts, Input::Patch)?;
+            if stale {
+                result.refusals.push(stale_edit());
+            } else if result.refusals.is_empty()
+                && !suggested
+                && (!result.outside.removed.is_empty()
+                    || result.outside.added.iter().any(|triple| {
+                        created_value(data, &mut result.description, triple).is_none()
+                    }))
+            {
+                return Err(Refusal::new(
+                    RefusalReason::UnwritableField,
+                    "A read-only field or a triple outside this form cannot be edited",
+                ));
+            }
+            Ok((result, context.model, after, limits.clone()))
+        };
+    // Both phases use the same deadline. A guard failure must never mask a
+    // failure of the edit itself or leave a partial list of violations.
+    let exhausted = |message| Refusal::new(RefusalReason::TooLarge, message);
+    let prepare_form = || sparq_shacl::with_query_budget(decorate::budget(), prepare);
+    let prepared = match &optional {
+        Some(budget) => {
+            sparq_shacl::with_query_budget(budget.clone(), |_| prepare_form()).map_err(exhausted)?
+        }
+        None => prepare_form(),
+    };
+    let (mut result, model, after, budget) = prepared.map_err(exhausted)??;
+    let mut all = Vec::new();
+    match sparq_shacl::with_query_budget(budget, |_| {
+        guard(
+            &model,
+            &validate_with_model(data, &model),
+            &validate_with_model(&after, &model),
+            Some(&mut all),
+        )
+    }) {
+        Ok(report) => result.guard = Some(report),
+        Err(message) if optional.is_some() => {
+            all.clear();
+            result
+                .notes
+                .push(format!("Guard check could not be completed: {message}"));
+        }
+        Err(message) => return Err(exhausted(message)),
+    }
+    if renamed {
+        let mut names = crate::derive::rename_blank_nodes(&mut result.description);
+        let new = result.guard.iter_mut().flat_map(|guard| &mut guard.new);
+        for violation in all.iter_mut().chain(new) {
+            crate::derive::normalize_ref(&mut violation.focus, &mut names);
+            crate::derive::normalize_ref(&mut violation.source_shape, &mut names);
+            if let Some(term) = &mut violation.value {
+                crate::derive::normalize_ref(term, &mut names);
             }
         }
-        Ok((result, all))
-    })
-    .map_err(|message| Refusal::new(RefusalReason::TooLarge, message))?
+    }
+    Ok((result, all))
+}
+
+/// Only labels in the description can name existing nodes.
+fn resolve_labels(
+    changes: &mut ChangeSet,
+    parsed: &Changes,
+    names: HashMap<String, String>,
+    data: &Graph,
+    shapes: &Graph,
+) {
+    let mut source: HashMap<_, _> = names.into_iter().map(|(a, b)| (b, a)).collect();
+    let reserved: HashSet<_> = parsed.blank_nodes().into_iter().collect();
+    let mut next = 0;
+    let mut fresh = || loop {
+        let blank = oxrdf::BlankNode::new_unchecked(format!("new{next}"));
+        next += 1;
+        if reserved.contains(&blank) {
+            continue;
+        }
+        let node = Term::BlankNode(blank.clone());
+        if [data, shapes].iter().all(|graph| {
+            graph.id_of(&node).is_none()
+                && graph
+                    .named()
+                    .iter()
+                    .all(|(name, g)| name != &node && g.id_of(&node).is_none())
+        }) {
+            break blank.into_string();
+        }
+    };
+    for term in changes.refs_mut() {
+        term.map_blank_nodes(|label| {
+            source
+                .entry(label.to_owned())
+                .or_insert_with(&mut fresh)
+                .clone()
+        });
+    }
 }
 
 /// A declared repair can include changes outside the fields. Only the server's
@@ -352,10 +455,9 @@ impl<'a> Context<'a> {
     }
 }
 
-enum Input<'a> {
+enum Input {
     Draft,
-    /// A standalone patch also needs every blocking result after the edit.
-    Patch(&'a mut Vec<Violation>),
+    Patch,
 }
 
 fn review_inner(
@@ -364,7 +466,7 @@ fn review_inner(
     edit: &FormEdit,
     opts: &ReviewOptions,
     input: Input,
-) -> Result<Review, Refusal> {
+) -> Result<(Review, Graph), Refusal> {
     let data = &context.data;
     let (shapes, focus, model) = (context.shapes, context.focus, &context.model);
     let view = GraphView::new(data);
@@ -389,7 +491,7 @@ fn review_inner(
     }
     refusals.extend(check_paths(edited).err());
     let start = rebase.unwrap_or(&baseline);
-    refusals.extend(unwritable_edits(start, edited, Some(data)));
+    refusals.extend(unwritable_edits(start, edited, Some(data), Some(&baseline)));
 
     // ---- the triples the edit changes ----
     let diff = FormDiff::between(start, edited);
@@ -443,8 +545,18 @@ fn review_inner(
     }
     match Changes::from_set(&edit.patch) {
         Ok(mut patch) => {
-            if matches!(input, Input::Patch(_)) {
+            if matches!(input, Input::Patch) {
                 crate::cascade::move_annotations(&mut patch, &view)?;
+            } else if patch.removed.iter().any(|triple| {
+                !changes.added.contains(triple)
+                    && !view.contains(
+                        &triple.subject.clone().into(),
+                        triple.predicate.as_str(),
+                        &triple.object,
+                    )
+            }) {
+                // An outside repair can go stale without any visible field changing.
+                refusals.push(stale_edit());
             }
             changes = changes.then(patch);
         }
@@ -457,7 +569,7 @@ fn review_inner(
     }
     let mut composite = Composite::new();
     composite_fields(&baseline, &mut composite);
-    let (parts, part_notes) = cascade(&direct, &composite, &view, &shapes_view, model);
+    let (parts, part_notes) = cascade(focus, &direct, &composite, &view, &shapes_view, model);
     notes.extend(part_notes);
     let mut removed = direct.removed.clone();
     removed.extend(parts);
@@ -483,7 +595,7 @@ fn review_inner(
         let fields = Changes::new(carried(&diff.added), carried(&diff.removed));
         // What follows from the fields need not be carried either, and must not be:
         // it would still apply after the person has undone the edit.
-        let (implied, _) = cascade(&fields, &composite, &view, &shapes_view, model);
+        let (implied, _) = cascade(focus, &fields, &composite, &view, &shapes_view, model);
         let rest = Changes {
             added: without(&direct.added, &fields.added),
             removed: without(&without(&direct.removed, &fields.removed), &implied),
@@ -545,22 +657,22 @@ fn review_inner(
             model,
             &validate_with_model(data, model),
             &validate_with_model(&after, model),
-            match input {
-                Input::Draft => None,
-                Input::Patch(violations) => Some(violations),
-            },
+            None,
         )
     });
-    Ok(Review {
-        description,
-        changes: changes.to_set(),
-        outside,
-        update,
-        refusals,
-        notes,
-        guard,
-        working_copy,
-    })
+    Ok((
+        Review {
+            description,
+            changes: changes.to_set(),
+            outside,
+            update,
+            refusals,
+            notes,
+            guard,
+            working_copy,
+        },
+        after,
+    ))
 }
 
 /// Drops the class of a new unnamed node that no longer has a place: once a created

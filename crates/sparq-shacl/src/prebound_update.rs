@@ -207,10 +207,23 @@ mod tests {
         );
         #[cfg(feature = "query-budget")]
         {
-            let result = crate::with_query_budget(QueryBudget::default(), |_| {
-                let _ = run(&rows, cross, &[]);
-            });
-            assert_eq!(result.unwrap_err(), "query budget exceeded (max-rows)");
+            for max_rows in [None, Some(1000)] {
+                let budget = QueryBudget {
+                    max_rows,
+                    ..QueryBudget::default()
+                };
+                let result = crate::with_query_budget(budget, |_| {
+                    assert_eq!(
+                        run(&rows, cross, &[]).unwrap_err(),
+                        "query budget exceeded (max-rows)"
+                    );
+                });
+                if max_rows.is_some() {
+                    assert_eq!(result.unwrap_err(), "query budget exceeded (max-rows)");
+                } else {
+                    result.unwrap();
+                }
+            }
         }
 
         // Doubling one string per BIND must trip the byte limit, not memory.

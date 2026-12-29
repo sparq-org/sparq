@@ -6,12 +6,14 @@ use crate::derive::{bool_object, dash, sh, RDF_REIFIES};
 use crate::description::{FormDescription, FormValue};
 use crate::diff::fields;
 use oxrdf::{NamedNode, Term, Triple};
+use sparq_core::dict::{Id, TermParts};
 use sparq_shacl::view::GraphView;
 use sparq_shacl::{Path, ShapesModel, Target};
 use std::collections::{HashMap, HashSet};
 
-/// `(node, predicate)` of the composite fields a form shows.
-pub(crate) type Composite = HashSet<(Term, NamedNode)>;
+/// The composite fields a form shows, as `(node, predicate)`, and the `sh:node`
+/// shapes of their values.
+pub(crate) type Composite = HashMap<(Term, NamedNode), Vec<Term>>;
 
 /// A patch has no value rows to pair up. Only infer a replacement for one
 /// removal and one addition at the same field. An explicit removal wins.
@@ -73,6 +75,7 @@ pub(crate) fn move_annotations(
 /// reifies nothing, its own triples. A node that anything else still refers to is
 /// kept: deleting it would break that other reference.
 pub(crate) fn cascade(
+    focus: &Term,
     changes: &Changes,
     composite: &Composite,
     data: &GraphView,
@@ -80,6 +83,8 @@ pub(crate) fn cascade(
     model: &ShapesModel,
 ) -> (Vec<Triple>, Vec<String>) {
     let mut cascade = Cascade {
+        focus,
+        mentions: None,
         changes,
         data,
         shapes,
@@ -90,22 +95,27 @@ pub(crate) fn cascade(
             .iter()
             .map(|triple| {
                 let field = (triple.subject.clone().into(), triple.predicate.clone());
-                (triple.clone(), composite.contains(&field))
+                let shapes = composite.get(&field);
+                let part = shapes.map(|named| {
+                    let shapes = named.iter().filter_map(|shape| model.by_node(shape));
+                    shapes.collect()
+                });
+                (triple.clone(), part)
             })
             .collect(),
         out: Vec::new(),
         kept: Vec::new(),
     };
-    while let Some((triple, is_part)) = cascade.pending.pop() {
+    while let Some((triple, part)) = cascade.pending.pop() {
         if cascade.out.len() > MAX_CHANGES {
             break; // the caller refuses an edit this large
         }
-        cascade.follow(&triple, is_part);
+        cascade.follow(&triple, part);
     }
     let notes = cascade
         .kept
         .iter()
-        .map(|node| {
+        .map(|(node, _)| {
             format!(
                 "{node} loses its place in this resource, but something else still refers to it, \
                  so its own triples are kept"
@@ -116,33 +126,42 @@ pub(crate) fn cascade(
 }
 
 struct Cascade<'a> {
+    focus: &'a Term,
+    mentions: Option<HashMap<Id, Vec<[Id; 3]>>>,
     changes: &'a Changes,
     data: &'a GraphView<'a>,
     shapes: &'a GraphView<'a>,
     model: &'a ShapesModel,
     /// Every triple removed so far.
     gone: HashSet<Triple>,
-    /// Removed triples whose consequences are still to be followed, and whether
-    /// each led to a composite part.
-    pending: Vec<(Triple, bool)>,
+    /// Removed triples whose consequences are still to be followed. One that led to
+    /// a composite part has the shapes its field gives that part.
+    pending: Vec<(Triple, Option<PartShapes>)>,
     out: Vec<Triple>,
-    kept: Vec<Term>,
+    kept: Vec<(Term, PartShapes)>,
 }
 
+/// Shapes a composite part has because of the field that holds it, as indexes
+/// into the model.
+type PartShapes = Vec<usize>;
+
 impl Cascade<'_> {
-    fn remove(&mut self, triple: Triple, is_part: bool) {
+    fn remove(&mut self, triple: Triple, part: Option<PartShapes>) {
         if self.gone.insert(triple.clone()) {
             self.out.push(triple.clone());
         }
-        self.pending.push((triple, is_part));
+        self.pending.push((triple, part));
     }
 
-    fn follow(&mut self, triple: &Triple, is_part: bool) {
+    fn follow(&mut self, triple: &Triple, part: Option<PartShapes>) {
         for reifier in self.data.subjects(RDF_REIFIES, &triple.clone().into()) {
+            if &reifier == self.focus {
+                continue;
+            }
             let reifies = Term::from(NamedNode::new_unchecked(RDF_REIFIES));
             if let Some(annotation) = triple_from_terms([reifier, reifies, triple.clone().into()]) {
                 if !self.gone.contains(&annotation) {
-                    self.remove(annotation, false);
+                    self.remove(annotation, None);
                 }
             }
         }
@@ -155,12 +174,13 @@ impl Cascade<'_> {
                 .iter()
                 .any(|own| own.predicate == triple.predicate);
             if !used {
-                self.delete(&reifier);
+                self.delete(&reifier, Vec::new());
             }
         }
         // The removed triple may have been the last reference to a node kept so far.
-        if is_part || self.kept.contains(&triple.object) {
-            self.delete(&triple.object);
+        let kept = self.kept.iter().any(|(node, _)| *node == triple.object);
+        if part.is_some() || kept {
+            self.delete(&triple.object, part.unwrap_or_default());
         }
     }
 
@@ -174,20 +194,77 @@ impl Cascade<'_> {
             .collect()
     }
 
-    fn delete(&mut self, node: &Term) {
-        if matches!(node, Term::Literal(_) | Term::Triple(_)) {
+    fn other_references(&mut self, node: &Term) -> bool {
+        let graph = self.data.graph();
+        // Index triple terms once, only if a deletion needs this check.
+        let mentions = self.mentions.get_or_insert_with(|| {
+            let dict = graph.dict();
+            let mut refs = HashMap::<_, Vec<_>>::new();
+            for row @ [_, _, mut object] in graph.iter_ids() {
+                while let TermParts::Triple(parts) = dict.term_parts(object) {
+                    for id in parts {
+                        refs.entry(id).or_default().push(row);
+                    }
+                    object = parts[2];
+                }
+            }
+            refs
+        });
+        let links = graph.id_of(node).and_then(|id| mentions.get(&id));
+        if let Some(links) = links {
+            for row in links {
+                let Some(link) = triple_from_terms(row.map(|id| graph.dict().term(id))) else {
+                    continue;
+                };
+                if self.gone.contains(&link) {
+                    continue;
+                }
+                // An annotation of a part's own assertion goes with that assertion.
+                if link.predicate.as_str() == RDF_REIFIES {
+                    if let Term::Triple(t) = &link.object {
+                        if self.gone.contains(t.as_ref())
+                            || (Term::from(t.subject.clone()) == *node
+                                && self.data.contains(node, t.predicate.as_str(), &t.object))
+                        {
+                            continue;
+                        }
+                    }
+                }
+                return true;
+            }
+        }
+        graph.named().iter().any(|(name, named)| {
+            if crate::working_copy::is_working_copy(name, named) {
+                return false;
+            }
+            name == node
+                || named.id_of(node).is_some_and(|id| {
+                    named.iter_ids().any(|row| {
+                        row.contains(&id)
+                            || (matches!(named.dict().term_parts(row[2]), TermParts::Triple(_))
+                                && mentions_term(&named.dict().term(row[2]), node))
+                    })
+                })
+        })
+    }
+
+    fn delete(&mut self, node: &Term, mut from: PartShapes) {
+        if node == self.focus || matches!(node, Term::Literal(_) | Term::Triple(_)) {
             return;
         }
         let own = self.own(node);
         if own.is_empty() {
             return;
         }
-        self.kept.retain(|kept| kept != node);
+        if let Some(at) = self.kept.iter().position(|(kept, _)| kept == node) {
+            from.extend(self.kept.swap_remove(at).1);
+        }
         let referenced = self
             .changes
             .added
             .iter()
-            .any(|triple| triple.object == *node)
+            .any(|triple| mentions_term(&triple.object, node))
+            || self.other_references(node)
             || self
                 .data
                 .triples(None, None, Some(node))
@@ -197,15 +274,27 @@ impl Cascade<'_> {
                     Term::from(triple.subject.clone()) != *node && !self.gone.contains(&triple)
                 });
         if referenced {
-            self.kept.push(node.clone());
+            self.kept.push((node.clone(), from));
             return;
         }
-        let parts = composite_predicates(node, self.data, self.shapes, self.model);
+        let parts = composite_predicates(node, from, self.data, self.shapes, self.model);
         for triple in own {
-            let is_part = parts.contains(&triple.predicate);
-            self.remove(triple, is_part);
+            let part = parts.get(&triple.predicate).cloned();
+            self.remove(triple, part);
         }
     }
+}
+
+fn mentions_term(mut term: &Term, node: &Term) -> bool {
+    while let Term::Triple(triple) = term {
+        if Term::from(triple.subject.clone()) == *node
+            || Term::from(triple.predicate.clone()) == *node
+        {
+            return true;
+        }
+        term = &triple.object;
+    }
+    term == node
 }
 
 /// Every composite forward field in the form, including its nested forms.
@@ -215,7 +304,9 @@ pub(crate) fn composite_fields(form: &FormDescription, out: &mut Composite) {
             if let Some(predicate) =
                 crate::diff::bare_predicate(&field.path).and_then(|iri| NamedNode::new(iri).ok())
             {
-                out.insert((node.clone(), predicate));
+                let shapes = out.entry((node.clone(), predicate)).or_default();
+                let named = field.constraints.node_shape.as_ref();
+                shapes.extend(named.and_then(|shape| shape.to_term().ok()));
             }
         }
     }
@@ -227,23 +318,17 @@ pub(crate) fn composite_fields(form: &FormDescription, out: &mut Composite) {
     }
 }
 
-/// The composite predicates of the shapes that apply to `node`: those targeting
-/// it, and those a `sh:node` on a property leading to it names.
+/// The composite predicates of `node` and the shapes of their values. `applicable`
+/// are the shapes the field that leads to `node` gives it; those targeting it are
+/// added. A shape some other property with the same predicate names does not count:
+/// it would delete what that shape alone calls a part.
 fn composite_predicates(
     node: &Term,
+    mut applicable: PartShapes,
     data: &GraphView,
     shapes: &GraphView,
     model: &ShapesModel,
-) -> HashSet<NamedNode> {
-    let incoming: HashSet<String> = data
-        .triples(None, None, Some(node))
-        .into_iter()
-        .filter_map(|[_, predicate, _]| match predicate {
-            Term::NamedNode(iri) => Some(iri.into_string()),
-            _ => None,
-        })
-        .collect();
-    let mut applicable: Vec<usize> = Vec::new();
+) -> HashMap<NamedNode, PartShapes> {
     for (index, shape) in model.shapes.iter().enumerate() {
         let targeted = shape.targets.iter().any(|target| match target {
             Target::Node(target) => target == node,
@@ -253,20 +338,21 @@ fn composite_predicates(
         if targeted {
             applicable.push(index);
         }
-        if matches!(&shape.path, Some(Path::Predicate(path)) if incoming.contains(path)) {
-            for named in shapes.objects(&shape.node, &sh("node")) {
-                applicable.extend(model.by_node(&named));
-            }
-        }
     }
-    applicable
+    let mut parts = HashMap::<_, PartShapes>::new();
+    for property in applicable
         .into_iter()
         .flat_map(|index| &model.shapes[index].property_children)
         .map(|&child| &model.shapes[child])
         .filter(|property| bool_object(shapes, &property.node, &dash("composite")))
-        .filter_map(|property| match &property.path {
-            Some(Path::Predicate(path)) => NamedNode::new(path).ok(),
-            _ => None,
-        })
-        .collect()
+    {
+        if let Some(Path::Predicate(path)) = &property.path {
+            if let Ok(predicate) = NamedNode::new(path) {
+                let named = shapes.objects(&property.node, &sh("node"));
+                let named = named.iter().filter_map(|shape| model.by_node(shape));
+                parts.entry(predicate).or_default().extend(named);
+            }
+        }
+    }
+    parts
 }

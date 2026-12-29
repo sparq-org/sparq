@@ -18,7 +18,7 @@ use {
 struct Active {
     budget: QueryBudget,
     /// Why validation stopped. Once set, its results are incomplete.
-    stopped: Arc<OnceLock<String>>,
+    stopped: OnceLock<&'static str>,
 }
 
 #[cfg(feature = "query-budget")]
@@ -38,7 +38,7 @@ pub(crate) struct Limits {
 /// results, even those of nested checks.
 ///
 /// # Errors
-/// A limit hit fails every enclosing scope, even if validation skips the query.
+/// A limit hit fails scopes that share that limit, even if validation skips the query.
 #[cfg(feature = "query-budget")]
 pub fn with_query_budget<T>(
     budget: QueryBudget,
@@ -52,7 +52,11 @@ pub(crate) fn with_budget<T>(
     mut budget: QueryBudget,
     run: impl FnOnce(&QueryBudget) -> Result<T, String>,
 ) -> Result<T, String> {
-    let stopped = if let Some(outer) = Limits::current().active {
+    let outer = Limits::current().active;
+    if let Some(outer) = &outer {
+        if let Some(reason) = outer.stopped.get() {
+            return Err((*reason).into());
+        }
         let parent = &outer.budget;
         budget.max_rows = budget.max_rows.into_iter().chain(parent.max_rows).min();
         budget.max_bytes = budget.max_bytes.into_iter().chain(parent.max_bytes).min();
@@ -63,15 +67,30 @@ pub(crate) fn with_budget<T>(
         if parent.cancel.is_some() {
             budget.cancel.clone_from(&parent.cancel);
         }
-        outer.stopped.clone()
-    } else {
-        Arc::default()
-    };
-    let active = Arc::new(Active { budget, stopped });
+    }
+    let active = Arc::new(Active {
+        budget,
+        stopped: OnceLock::new(),
+    });
     let limits = Limits {
         active: Some(active.clone()),
     };
-    limits.scope(|| active.run(run))
+    let result = limits.scope(|| active.run(run));
+    if let (Some(parent), Some(reason)) = (outer, active.stopped.get()) {
+        // A tighter local cap can fail a preview without failing validation.
+        // Each scope polls its own clock and cancellation flag on return.
+        let shared = match *reason {
+            Active::ROWS => active.budget.max_rows == parent.budget.max_rows,
+            Active::BYTES => active.budget.max_bytes == parent.budget.max_bytes,
+            _ => false,
+        };
+        if shared {
+            let _ = parent.stopped.set(reason);
+        } else {
+            parent.poll(0);
+        }
+    }
+    result
 }
 
 impl Limits {
@@ -149,6 +168,11 @@ impl Limits {
 
 #[cfg(feature = "query-budget")]
 impl Active {
+    const ROWS: &'static str = "query budget exceeded (max-rows)";
+    const BYTES: &'static str = "query budget exceeded (max-bytes)";
+    const TIMEOUT: &'static str = "query budget exceeded (timeout)";
+    const CANCELLED: &'static str = "query budget exceeded (cancelled)";
+
     fn poll(&self, results: usize) -> bool {
         if self.stopped.get().is_some() {
             return true;
@@ -156,37 +180,40 @@ impl Active {
         let budget = &self.budget;
         let cancelled = |c: &Arc<std::sync::atomic::AtomicBool>| c.load(Ordering::Relaxed);
         let why = if budget.cancel.as_ref().is_some_and(cancelled) {
-            "cancelled"
+            Self::CANCELLED
         } else if budget.max_rows.is_some_and(|max| results > max) {
-            "max-rows"
+            Self::ROWS
         } else {
             #[cfg(not(target_arch = "wasm32"))]
             if budget
                 .deadline
                 .is_some_and(|d| std::time::Instant::now() >= d)
             {
-                let _ = self.stopped.set("query budget exceeded (timeout)".into());
+                let _ = self.stopped.set(Self::TIMEOUT);
                 return true;
             }
             return false;
         };
-        let _ = self.stopped.set(format!("query budget exceeded ({why})"));
+        let _ = self.stopped.set(why);
         true
     }
 
     /// Validation skips a constraint whose query fails, so record a budget failure.
     fn run<T>(&self, f: impl FnOnce(&QueryBudget) -> Result<T, String>) -> Result<T, String> {
         if self.poll(0) {
-            return Err(self.stopped.get().cloned().unwrap_or_default());
+            return Err(self.stopped.get().copied().unwrap_or_default().into());
         }
         let result = f(&self.budget).inspect_err(|e| {
-            if e.starts_with("query budget exceeded") {
-                let _ = self.stopped.set(e.clone());
+            for reason in [Self::ROWS, Self::BYTES, Self::TIMEOUT, Self::CANCELLED] {
+                if e == reason {
+                    let _ = self.stopped.set(reason);
+                    break;
+                }
             }
         });
         // A nested query may have failed even when its caller returned success.
         if self.poll(0) {
-            return Err(self.stopped.get().cloned().unwrap_or_default());
+            return Err(self.stopped.get().copied().unwrap_or_default().into());
         }
         result
     }
@@ -199,6 +226,52 @@ mod tests {
 
     const TTL: &str = "@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex.org/> . ";
     const NODES: usize = 3000;
+
+    #[test]
+    fn a_stopped_parent_cannot_run_another_preview() {
+        let outer = QueryBudget {
+            max_rows: Some(1),
+            ..QueryBudget::default()
+        };
+        let result = with_query_budget(outer, |_| {
+            assert!(Limits::current().stopped(2));
+            let mut ran = false;
+            let nested = with_query_budget(QueryBudget::default(), |_| ran = true);
+            assert!(!ran);
+            assert!(nested.is_err());
+        });
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn only_exhausted_scopes_stop() {
+        for reason in ["max-rows", "max-bytes"] {
+            for cap in [1, 2] {
+                let budget = |n| QueryBudget {
+                    max_rows: Some(n),
+                    max_bytes: Some(n),
+                    ..QueryBudget::default()
+                };
+                let outer = with_query_budget(budget(cap), |_| {
+                    let inner = with_budget(budget(1), |_| {
+                        Err::<(), _>(format!("query budget exceeded ({reason})"))
+                    });
+                    assert!(inner.is_err());
+                    assert_eq!(Limits::current().stopped(0), cap == 1);
+                });
+                assert_eq!(outer.is_err(), cap == 1);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        with_query_budget(QueryBudget::default(), |_| {
+            let expired = QueryBudget {
+                deadline: Some(std::time::Instant::now()),
+                ..QueryBudget::default()
+            };
+            assert!(with_query_budget(expired, |_| ()).is_err());
+        })
+        .unwrap();
+    }
 
     #[test]
     fn nested_limits_tighten_and_share_cancellation() {
@@ -244,7 +317,7 @@ mod tests {
             max_rows: Some(1),
             ..QueryBudget::default()
         };
-        let result = with_query_budget(QueryBudget::default(), |_| {
+        let result = with_query_budget(inner.clone(), |_| {
             let nested = with_query_budget(inner, |_| {
                 crate::validate_focus_nodes(&data, &model, &[focus], &[])
             });

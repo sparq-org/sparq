@@ -244,7 +244,10 @@ pub fn try_sparql_update(
     }
     check_paths(before)?;
     check_paths(after)?;
-    if let Some(refusal) = unwritable_edits(before, after, None).into_iter().next() {
+    if let Some(refusal) = unwritable_edits(before, after, None, None)
+        .into_iter()
+        .next()
+    {
         return Err(refusal);
     }
     if let Some(refusal) = dropped_annotation(before, after) {
@@ -340,12 +343,19 @@ pub(crate) fn unwritable_edits(
     before: &FormDescription,
     after: &FormDescription,
     data: Option<&Graph>,
+    fresh: Option<&FormDescription>,
 ) -> Vec<Refusal> {
     let mut out = Vec::new();
     for field in fields(after) {
         let same_path = |old: &&FormField| old.path == field.path;
         let writable = writable_predicate(field).is_some()
-            && (data.is_none() || fields(before).filter(same_path).any(|old| old.editable));
+            && (data.is_none() || fields(before).filter(same_path).any(|old| old.editable))
+            && (data.is_none()
+                || fresh
+                    .into_iter()
+                    .flat_map(fields)
+                    .filter(same_path)
+                    .any(|current| writable_predicate(current).is_some()));
         let before_values = || {
             fields(before)
                 .filter(same_path)
@@ -384,6 +394,12 @@ pub(crate) fn unwritable_edits(
             if value.instance_of.as_ref().is_some_and(|class| {
                 prior.is_some()
                     || data.is_some_and(|data| !new_resource(data, &value.term))
+                    || (data.is_some()
+                        && !fresh
+                            .into_iter()
+                            .flat_map(fields)
+                            .filter(same_path)
+                            .any(|current| offers_class(current, class)))
                     || !fields(before)
                         .filter(same_path)
                         .any(|old| offers_class(old, class))
@@ -403,14 +419,20 @@ pub(crate) fn unwritable_edits(
             }
             let nested = prior.and_then(|old| old.nested.as_deref());
             if let (Some(prior), Some(nested)) = (nested, value.nested.as_deref()) {
-                out.extend(unwritable_edits(prior, nested, data));
+                let current = values_at(fresh, &field.path)
+                    .find(|old| old.term == value.term)
+                    .and_then(|old| old.nested.as_deref());
+                out.extend(unwritable_edits(prior, nested, data, current));
             }
             for annotation in &value.annotations {
                 let prior = values_at(Some(before), &field.path)
                     .flat_map(|old| &old.annotations)
                     .find(|old| old.focus == annotation.focus);
                 if let Some(prior) = prior {
-                    out.extend(unwritable_edits(prior, annotation, data));
+                    let current = values_at(fresh, &field.path)
+                        .flat_map(|old| &old.annotations)
+                        .find(|old| old.focus == annotation.focus);
+                    out.extend(unwritable_edits(prior, annotation, data, current));
                 }
             }
         }

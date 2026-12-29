@@ -712,6 +712,27 @@ mod random {
             ..ProptestConfig::default()
         })]
 
+        #[test]
+        fn composite_cycles_keep_untouched_focus_triples(depth in 1..9usize, siblings in 0..4usize) {
+            let mut ttl = String::from("ex:alice a ex:Folder ; ex:name 'Alice' ; ex:child ex:n0 . ");
+            let mut keep = Vec::new();
+            for i in 0..siblings {
+                ttl += &format!("ex:alice ex:child ex:s{i} . ");
+                keep.push(iri(&format!("s{i}")));
+            }
+            for i in 1..depth {
+                ttl += &format!("ex:n{} ex:child ex:n{i} . ", i - 1);
+            }
+            ttl += &format!("ex:n{} ex:child ex:alice .", depth - 1);
+            let data = graph(&ttl);
+            let result = edit(&data, &graph(TREE), |form| set(form, "Child", &keep));
+            let after = apply(&data, &result.update.unwrap());
+            let query = "SELECT ?p ?o { <http://example.org/alice> ?p ?o }";
+            let mut expected = rows(&data, query);
+            expected.remove("<http://example.org/child> <http://example.org/n0>");
+            prop_assert_eq!(rows(&after, query), expected);
+        }
+
         /// Whatever the edit, a review either says why it cannot be written or
         /// returns an update whose effect is the overlay it validated.
         #[test]
@@ -776,4 +797,316 @@ mod random {
             .rows
             .len()
     }
+}
+
+const TREE: &str = r#"
+    ex:F a sh:NodeShape ; sh:targetClass ex:Folder ;
+        sh:property [ sh:path ex:child ; sh:name "Child" ; sh:node ex:F ; dash:composite true ] .
+"#;
+
+#[test]
+fn removing_a_back_link_keeps_both_branches() {
+    let data = graph(
+        r#"
+        ex:alice a ex:Folder ; ex:name "root" ; ex:child ex:x, ex:y .
+        ex:x a ex:Folder ; ex:name "X" ; ex:child ex:alice .
+        ex:y a ex:Folder ; ex:name "Y" .
+    "#,
+    );
+    let result = edit(&data, &graph(TREE), |form| {
+        let x = field(form, "Child")
+            .values
+            .iter_mut()
+            .find(|v| v.term == iri("x"))
+            .unwrap();
+        set(x.nested.as_deref_mut().unwrap(), "Child", &[]);
+    });
+    assert_eq!(result.changes.removed.len(), 1);
+    assert!(result.notes.is_empty());
+    assert_eq!(apply(&data, result.update.as_ref().unwrap()).len(), 8);
+}
+
+fn cut_child(extra: &str, keep: &[TermRef], expected: &str) {
+    let root = r#"ex:alice a ex:Folder ; ex:name "Alice" ."#;
+    let data = graph(&format!("{root} {extra}"));
+    let result = edit(&data, &graph(TREE), |form| set(form, "Child", keep));
+    assert!(result.notes.is_empty());
+    assert_eq!(
+        triples(&apply(&data, &result.update.unwrap())),
+        triples(&graph(&format!("{root} {expected}")))
+    );
+}
+
+#[test]
+fn two_node_cycle_spares_the_focus() {
+    cut_child("ex:alice ex:child ex:b . ex:b ex:child ex:alice .", &[], "");
+}
+
+#[test]
+fn longer_cycle_spares_the_focus() {
+    cut_child(
+        "ex:alice ex:child ex:b . ex:b ex:child ex:c . ex:c ex:child ex:alice .",
+        &[],
+        "",
+    );
+}
+
+#[test]
+fn removing_a_self_link_keeps_the_other_child() {
+    cut_child(
+        "ex:alice ex:child ex:alice, ex:b . ex:b a ex:Folder .",
+        &[iri("b")],
+        "ex:alice ex:child ex:b . ex:b a ex:Folder .",
+    );
+}
+
+#[test]
+fn the_focus_can_reify_a_removed_link() {
+    cut_child(
+        "ex:alice ex:child ex:b ; rdf:reifies <<( ex:alice ex:child ex:b )>> .",
+        &[],
+        "ex:alice rdf:reifies <<( ex:alice ex:child ex:b )>> .",
+    );
+}
+
+#[test]
+fn other_triple_terms_and_named_graphs_keep_a_part() {
+    for extra in [
+        "ex:bob ex:claim <<( ex:a ex:p <<( ex:home ex:p ex:b )>> )>> .",
+        "ex:g { ex:bob ex:address ex:home . }",
+        "ex:g { ex:home ex:number 1 . }",
+        "ex:g { ex:bob ex:claim <<( ex:a ex:p ex:home )>> . }",
+    ] {
+        let data = graph(&format!("{HOUSE} {extra}"));
+        let result = edit(&data, &graph(SHAPES), |form| set(form, "Address", &[]));
+        assert_eq!(result.changes.removed.len(), 1, "{extra}");
+        assert_eq!(result.notes.len(), 1);
+    }
+}
+
+#[test]
+fn a_draft_and_the_links_own_annotation_do_not_keep_a_part() {
+    let data = graph(&format!(
+        "{HOUSE}
+        ex:r rdf:reifies <<( ex:alice ex:address ex:home )>> .
+        ex:g {{ ex:g a <urn:sparq:working-copy#WorkingCopy> .
+            ex:change rdf:reifies <<( ex:alice ex:address ex:home )>> . }}"
+    ));
+    let result = edit(&data, &graph(SHAPES), |form| set(form, "Address", &[]));
+    assert_eq!(result.changes.removed.len(), 5);
+    assert!(result.notes.is_empty());
+}
+
+#[test]
+fn rebasing_checks_the_fresh_fields() {
+    let data = graph(ALICE);
+    let before = form(&data, &graph(SHAPES));
+    let mut edited = before.clone();
+    set(&mut edited, "Name", &[text("Al")]);
+    let shapes = graph(&SHAPES.replace("sh:path ex:name", "sh:path ex:name ; dash:readOnly true"));
+    let result = review(
+        &data,
+        &shapes,
+        &node("alice"),
+        &options(),
+        &FormEdit {
+            before: Some(before),
+            edited: Some(edited),
+            ..Default::default()
+        },
+        &ReviewOptions {
+            rebase: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(result.update.is_none());
+    assert_eq!(result.refusals[0].reason, RefusalReason::UnwritableField);
+}
+
+#[test]
+fn unknown_display_labels_are_fresh_even_inside_triple_terms() {
+    let data = graph(&format!(
+        "{ALICE} ex:bob ex:address _:addr1 . _:addr1 ex:city \"Rome\" .
+        ex:g {{ _:addr2 ex:city \"Paris\" . }}"
+    ));
+    let blank = |s: &str| TermRef {
+        kind: "bnode".into(),
+        value: s.into(),
+        ..Default::default()
+    };
+    let add = |subject, path, object| TripleRef {
+        subject,
+        predicate: iri(path).value,
+        object,
+    };
+    let changes = ChangeSet {
+        added: vec![
+            add(iri("alice"), "address", blank("addr1")),
+            add(blank("addr1"), "city", text("Oslo")),
+            add(
+                iri("alice"),
+                "homepage",
+                TermRef {
+                    kind: "triple".into(),
+                    value: "<<( _:addr1 <urn:p> _:addr2 )>>".into(),
+                    ..Default::default()
+                },
+            ),
+        ],
+        removed: vec![],
+    };
+    let (result, _) = sparq_forms::review_changes(
+        &data,
+        &graph(SHAPES),
+        &node("alice"),
+        &Default::default(),
+        None,
+        changes,
+    )
+    .unwrap();
+    let added = &result.changes.added;
+    let find = |p| added.iter().find(|t| t.predicate == iri(p).value).unwrap();
+    let new = &find("address").object;
+    assert_ne!(new, &blank("addr1"));
+    assert_eq!(new, &find("city").subject);
+    let triple = &find("homepage").object.value;
+    assert!(triple.contains(&format!("_:{}", new.value)));
+    assert!(!triple.contains("_:addr2"));
+    let after = apply(&data, result.update.as_ref().unwrap());
+    assert!(!sparq_engine::ask(
+        &after,
+        "ASK { <http://example.org/bob> ?p ?a . ?a ?q \"Oslo\" }"
+    )
+    .unwrap());
+}
+
+#[test]
+fn a_generator_over_its_own_limit_leaves_the_review_usable() {
+    let data = graph(&format!(
+        "{ALICE} {}",
+        (0..101)
+            .map(|i| format!("ex:x ex:n {i} . "))
+            .collect::<String>()
+    ));
+    let shapes = graph(&format!(
+        r#"{SHAPES}
+        sh:MinLengthConstraintComponent dash:suggestionGenerator ex:G .
+        ex:G a dash:SPARQLUpdateSuggestionGenerator ;
+        sh:update """INSERT {{ $focusNode $predicate "Long" }}
+            WHERE {{ ?x <http://example.org/n> ?a, ?b }}""" ."#
+    ));
+    let result = edit(&data, &shapes, |form| set(form, "Name", &[text("A")]));
+    assert!(result.update.is_some());
+    let hint = hints(&result.description).next().unwrap();
+    assert!(hint
+        .suggestions
+        .iter()
+        .all(|s| s.kind != SuggestionKind::SparqlUpdate));
+}
+
+#[test]
+fn a_carried_repair_cannot_replace_a_missing_value_outside_the_form() {
+    let shapes = graph(SHAPES);
+    let data = graph(&format!(r#"{ALICE} ex:bob ex:name "Carl" ."#));
+    let name = |value| TripleRef {
+        subject: iri("bob"),
+        predicate: iri("name").value,
+        object: text(value),
+    };
+    let request = FormEdit {
+        before: Some(form(&data, &shapes)),
+        patch: ChangeSet {
+            added: vec![name("Bob")],
+            removed: vec![name("Ann")],
+        },
+        ..Default::default()
+    };
+    let result = review(
+        &data,
+        &shapes,
+        &node("alice"),
+        &options(),
+        &request,
+        &guarded(),
+    )
+    .unwrap();
+    assert!(result.update.is_none());
+    assert_eq!(result.refusals[0].reason, RefusalReason::Stale);
+}
+
+#[test]
+fn an_annotation_of_a_nested_link_does_not_keep_a_part() {
+    let data = graph(&format!(
+        "{HOUSE} ex:r rdf:reifies <<( ex:home ex:geo ex:point )>> ."
+    ));
+    let result = edit(&data, &graph(SHAPES), |form| set(form, "Address", &[]));
+    assert!(result.notes.is_empty());
+    assert_eq!(result.changes.removed.len(), 5);
+}
+
+#[test]
+fn optional_guard_never_reports_partial_violations() {
+    let data = graph(ALICE);
+    let shapes = graph("ex:S sh:targetNode ex:b, ex:c ; sh:class ex:Required .");
+    let budget = sparq_engine::QueryBudget {
+        max_rows: Some(1),
+        ..Default::default()
+    };
+    let (review, violations) = sparq_forms::review_changes_with_optional_guard(
+        &data,
+        &shapes,
+        &node("alice"),
+        &options(),
+        None,
+        ChangeSet::default(),
+        budget,
+    )
+    .unwrap();
+    assert!(review.guard.is_none());
+    assert!(review.notes[0].contains("max-rows"));
+    assert!(violations.is_empty());
+}
+
+/// Another shape that uses the same predicate says nothing about this part.
+#[test]
+fn a_shape_of_another_field_does_not_make_a_link_a_part() {
+    let shapes = graph(&format!(
+        r#"{SHAPES}
+        ex:Club a sh:NodeShape ; sh:targetClass ex:Club ;
+            sh:property [ sh:path ex:address ; sh:node ex:Venue ] .
+        ex:Venue a sh:NodeShape ;
+            sh:property [ sh:path ex:friend ; dash:composite true ] ."#
+    ));
+    let bob = r#"ex:bob ex:name "Bob" ."#;
+    let data = graph(&format!("{HOUSE} {bob} ex:home ex:friend ex:bob ."));
+    let result = edit(&data, &shapes, |form| set(form, "Address", &[]));
+    let after = apply(&data, &result.update.unwrap());
+    let rest = graph(&format!(
+        r#"ex:alice a ex:Person ; ex:name "Alice" . {bob}"#
+    ));
+    assert_eq!(triples(&after), triples(&rest));
+}
+
+/// The shape of each part comes from the field above it, at every level.
+#[test]
+fn nested_parts_follow_the_shapes_of_their_own_fields() {
+    let shapes = graph(
+        r#"ex:A a sh:NodeShape ; sh:targetClass ex:Person ;
+            sh:property [ sh:path ex:part ; sh:name "Part" ; sh:node ex:B ; dash:composite true ] .
+        ex:B a sh:NodeShape ;
+            sh:property [ sh:path ex:part ; sh:node ex:C ; dash:composite true ] .
+        ex:C a sh:NodeShape ;
+            sh:property [ sh:path ex:leaf ; dash:composite true ] ;
+            sh:property [ sh:path ex:part ] ."#,
+    );
+    let person = "ex:alice a ex:Person .";
+    let kept = r#"ex:other ex:name "Other" ."#;
+    let data = graph(&format!(
+        "{person} ex:alice ex:part ex:b . ex:b ex:part ex:c .
+        ex:c ex:leaf ex:d ; ex:part ex:other . ex:d ex:n 1 . {kept}"
+    ));
+    let result = edit(&data, &shapes, |form| set(form, "Part", &[]));
+    let after = apply(&data, &result.update.unwrap());
+    assert_eq!(triples(&after), triples(&graph(&format!("{person} {kept}"))));
 }

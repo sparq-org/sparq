@@ -29,9 +29,29 @@ export function createFormCache(load = loadForms) {
   let current: { data: string; format: string; workspace: Workspace } | undefined;
   let generation = 0;
 
-  function release() {
-    current?.workspace.free();
+  function invalidate() {
     current = undefined;
+    loading = undefined;
+    attempt++; // The glue caches the wasm instance by module URL.
+  }
+
+  function release() {
+    const old = current;
+    current = undefined;
+    try {
+      old?.workspace.free();
+    } catch {
+      invalidate();
+    }
+  }
+
+  function invoke<T>(call: () => T): T {
+    try {
+      return call();
+    } catch (cause) {
+      if (cause instanceof WebAssembly.RuntimeError) invalidate();
+      throw cause;
+    }
   }
 
   return {
@@ -44,12 +64,15 @@ export function createFormCache(load = loadForms) {
       });
       const FormWorkspace = await loading;
       if (ticket !== generation) throw new Error("Form request superseded.");
-      current ??= { data, format, workspace: new FormWorkspace(data, format) };
-      return current.workspace.deriveForm(focus, options, shapes === data ? undefined : shapes);
+      return invoke(() => {
+        current ??= { data, format, workspace: new FormWorkspace(data, format) };
+        return current.workspace.deriveForm(focus, options, shapes === data ? undefined : shapes);
+      });
     },
     review(request: string, data: string) {
       if (!current || current.data !== data) throw new Error("The form workspace changed.");
-      return current.workspace.reviewForm(request);
+      const { workspace } = current;
+      return invoke(() => workspace.reviewForm(request));
     },
     free() {
       generation++;

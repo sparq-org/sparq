@@ -68,7 +68,8 @@ if !review.refusals.is_empty() {
   `source_component` = `sparq_forms::INVALID_VALUE`.
 - **Stale edits**: with `before` set, an edit is refused when the data no longer
   derives those values. `rebase: true` instead carries what the person changed
-  over to the data as it is now. A change the form does not show is not stale.
+  over to the data as it is now. Changed fields must still be writable.
+  A carried repair is stale if a triple it needs to remove has disappeared.
 - **Guard mode** validates the whole graph before and after against all shapes.
   Only a *new* result blocks: focus, path, value, shape, constraint and severity
   together identify one. Blocking severities are those of
@@ -76,8 +77,11 @@ if !review.refusals.is_empty() {
   none. `remaining`, `resolved` and `unchecked` (constraints the validator had
   to skip) are reported beside `new`.
 - **`dash:composite true`**: removing such a value also deletes the triples of
-  the part, and in turn of its composite parts. A part something else refers to
-  is kept, and `review.notes` says so.
+  the part, and in turn of its composite parts. Which links lead to parts comes from
+  the `sh:node` shape of the field above and from targets. The cascade always spares the
+  form's focus. It keeps a part with other references, including mentions in
+  triple terms or named graphs, and reports this in `review.notes`. Working copies
+  and the removed link's own annotations do not count as other references.
 - **Annotations** are edited in place in `values[].annotations`: add a form with a new
   blank node (`{focus, mode, shapes: [], groups: []}`; `rederive` gives it the fields of
   its shape), or drop one. A value whose `term` is replaced keeps its annotations, which
@@ -237,8 +241,16 @@ against the current form. Pass the original description as `Some(&before)` to de
 changed values. The function understands the display labels from `Renamed` as well as
 `Source`, according to `opts`. It returns a `Review` with guard enabled and the list of
 blocking results after the edit. Check both the returned `Result` and `review.refusals`.
-A stale review carries the current description and no update. `MAX_CHANGES` limits the
-edit to 10,000 triples including cascades.
+In renamed mode each unknown label denotes a fresh node throughout the edit,
+including inside triple terms. A missing removal makes the edit stale even without
+`based_on`. A stale review carries the current description and no update.
+`MAX_CHANGES` limits the edit to 10,000 triples including cascades.
+
+`review_changes_with_optional_guard` takes the same arguments plus a caller's
+`QueryBudget`. It still checks the whole graph before and after the edit under
+the tighter of the form and caller limits. If the guard exhausts its budget,
+`review.guard` is absent, `review.notes` explains the incomplete check and the
+violation list is empty. Errors during preparation still refuse the edit.
 
 With `sparq-mcp` feature `shacl`, call `describe_form` with `validate: true`, then send a
 suggestion's `changes` to `apply_form_edit` on a write-enabled server. The tool accepts

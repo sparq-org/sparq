@@ -139,7 +139,7 @@ impl Changes {
     }
 }
 
-fn to_triple(reference: &TripleRef) -> Result<Triple, Refusal> {
+pub(crate) fn to_triple(reference: &TripleRef) -> Result<Triple, Refusal> {
     let refuse = |message: String| Refusal {
         subject: Some(reference.subject.clone()),
         path: Some(format!("<{}>", reference.predicate)),
