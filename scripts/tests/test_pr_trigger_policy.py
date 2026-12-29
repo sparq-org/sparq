@@ -169,6 +169,7 @@ OUTSIDE_THE_LANES = {
     "pages.yml:deploy": "short, and the workflow's own `pages` group already runs one at a time",
     "nightly-alerts.yml:alert": "seconds long, and it reports the suites that have finished",
     "post-merge.yml:start": "short, one at a time, and it starts the suites",
+    "post-merge.yml:retry": "short, one at a time, and it repeats only jobs no runner took",
     "post-merge.yml:alerts": "short, and it reports the suites that have finished",
     "feature-matrix-report.yml:report": "short, and it reports a run that has finished",
     # It would hold a lane for days. `max-parallel` limits it instead: MUTANT_RUNNERS.
@@ -895,6 +896,8 @@ class Starter(unittest.TestCase):
         jobs = self.doc["jobs"]
         self.assertEqual({job_id: job["permissions"] for job_id, job in jobs.items()}, {
             "start": {"contents": "read", "actions": "write", "checks": "read"},
+            "retry": {"contents": "read", "actions": "write", "checks": "read",
+                      "pull-requests": "read"},
             "alerts": {"contents": "read", "actions": "read", "checks": "read",
                        "issues": "write"}})
         self.assertEqual(jobs["start"]["if"], "github.ref == 'refs/heads/main'")
@@ -904,6 +907,18 @@ class Starter(unittest.TestCase):
         # work of one that waits.
         self.assertEqual(jobs["alerts"]["concurrency"], {
             "group": "post-merge-alerts-${{ github.ref }}", "cancel-in-progress": False})
+        retry = jobs["retry"]
+        self.assertEqual(retry["if"], "github.ref == 'refs/heads/main'")
+        self.assertEqual(retry["concurrency"], {
+            "group": "post-merge-retry-${{ github.ref }}", "cancel-in-progress": False})
+        self.assertNotIn("continue-on-error", retry)
+        self.assertNotIn("needs", retry)
+        checkout, step = retry["steps"]
+        self.assertRegex(checkout["uses"], r"^actions/checkout@[0-9a-f]{40}$")
+        self.assertEqual(checkout["with"]["sparse-checkout"], "scripts")
+        self.assertNotIn("if", step)
+        self.assertEqual(step["env"], {"GH_TOKEN": "${{ github.token }}"})
+        self.assertEqual(step["run"], "python3 scripts/retry_unstarted.py")
         # The whole history, or no commit is an ancestor; and never two at once.
         self.assertEqual(jobs["start"]["steps"][0]["with"]["fetch-depth"], 0)
         self.assertEqual(jobs["start"]["concurrency"], {
