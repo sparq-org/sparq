@@ -13,6 +13,7 @@ use super::model::{
 use super::vocab::{iri_of, render_term, Vocab};
 use rustc_hash::FxHashMap;
 use sparq_core::dict::{Dict, Id};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 /// The rule behind one profile violation.
@@ -34,7 +35,8 @@ pub enum ProfileViolationKind {
     BuiltinProperty,
     /// An anonymous individual in EL or QL.
     AnonymousIndividual,
-    /// The last property of a chain lacks a range required by EL §2.2.6.
+    /// The last property lacks a range required by EL §2.2.6. Report only the
+    /// first missing range in axiom order for each chain axiom.
     ChainRange,
 }
 
@@ -45,14 +47,16 @@ pub struct ProfileViolation {
     pub kind: ProfileViolationKind,
     /// An explanation naming the construct.
     pub message: String,
-    /// Source triples shared by violations of the same axiom.
+    /// Source triples shared by violations of the same axiom. A chain range
+    /// violation cites the chain and the first source index of the range axiom.
     pub source: Arc<[usize]>,
 }
 
 /// Membership of one profile, including the OWL 2 DL prerequisites.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProfileCheck {
-    /// All definite violations, even if another rule could not be checked.
+    /// Definite violations, even if another rule could not be checked.
+    /// EL reports at most one missing range per chain axiom.
     pub violations: Vec<ProfileViolation>,
     /// Outstanding checks inherited from [`super::check_dl`].
     pub unchecked: Vec<Unchecked>,
@@ -76,7 +80,7 @@ impl ProfileCheck {
 /// The three independent results of [`check_profiles`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProfileReport {
-    /// OWL 2 EL (§2).
+    /// OWL 2 EL (§2), with the first missing range per chain in axiom order.
     pub el: ProfileCheck,
     /// OWL 2 QL (§3).
     pub ql: ProfileCheck,
@@ -89,6 +93,8 @@ pub struct ProfileReport {
 #[must_use]
 pub fn check_profiles(dict: &Dict, onto: &Ontology, dl: &DlProfileReport) -> ProfileReport {
     let v = Vocab::intern(dict);
+    // Several DL violations may cite the same long axiom.
+    let mut sources = FxHashMap::default();
     let base = ProfileCheck {
         violations: dl
             .violations
@@ -96,7 +102,11 @@ pub fn check_profiles(dict: &Dict, onto: &Ontology, dl: &DlProfileReport) -> Pro
             .map(|violation| ProfileViolation {
                 kind: ProfileViolationKind::Dl(violation.kind),
                 message: violation.message.clone(),
-                source: Arc::from(violation.source.as_slice()),
+                source: Arc::clone(
+                    sources
+                        .entry(violation.source.as_slice())
+                        .or_insert_with(|| Arc::from(violation.source.as_slice())),
+                ),
             })
             .collect(),
         unchecked: dl.unchecked.clone(),
@@ -601,78 +611,126 @@ fn datatypes(dt: Option<Builtin>) -> [bool; 3] {
     }
 }
 
-// §2.2.6 uses only explicit, single-property inclusions. In particular neither
-// EquivalentObjectProperties nor a chain is itself a step in a range witness.
+// One bit per chain. Follow only explicit, single-property inclusions (§2.2.6)
+// upwards from its head or last property. New bits re-open a node even in a cycle.
+fn ancestors(
+    supers: &FxHashMap<Id, Vec<Id>>,
+    starts: impl Iterator<Item = Id>,
+) -> FxHashMap<Id, u64> {
+    let mut reached = FxHashMap::default();
+    let mut work = VecDeque::new();
+    for (i, p) in starts.enumerate() {
+        let mask = reached.entry(p).or_insert(0);
+        if *mask == 0 {
+            work.push_back(p);
+        }
+        *mask |= 1u64 << i;
+    }
+    while let Some(p) = work.pop_front() {
+        let bits = reached[&p];
+        if let Some(parents) = supers.get(&p) {
+            for &parent in parents {
+                let mask = reached.entry(parent).or_default();
+                if bits & !*mask != 0 {
+                    *mask |= bits;
+                    work.push_back(parent);
+                }
+            }
+        }
+    }
+    reached
+}
+
 fn check_chain_ranges(dict: &Dict, onto: &Ontology, el: &mut ProfileCheck) {
     use ObjectProperty::Named;
-    let mut subs: FxHashMap<Id, Vec<(Id, usize)>> = FxHashMap::default();
-    let mut chains: FxHashMap<Id, Vec<(Id, usize)>> = FxHashMap::default();
-    for (i, rec) in onto.axioms.iter().enumerate() {
-        if let Axiom::SubObjectPropertyOf(chain, Named(sup)) = &rec.axiom {
+    let mut supers: FxHashMap<Id, Vec<Id>> = FxHashMap::default();
+    let mut chains = Vec::new();
+    for rec in &onto.axioms {
+        if let Axiom::SubObjectPropertyOf(chain, Named(head)) = &rec.axiom {
             if let [Named(sub)] = chain.as_slice() {
-                subs.entry(*sup).or_default().push((*sub, i));
+                supers.entry(*sub).or_default().push(*head);
             } else if let [_, .., Named(last)] = chain.as_slice() {
-                chains.entry(*sup).or_default().push((*last, i));
+                chains.push((*head, *last, rec));
             }
         }
     }
     if chains.is_empty() {
         return;
     }
-    let mut ranges: FxHashMap<ClassExpression, Vec<(Id, usize)>> = FxHashMap::default();
+    // Keep axiom order for witnesses, but compare ranges by structural equivalence.
+    let mut classes = FxHashMap::default();
+    let mut ranges = Vec::new();
     for (i, rec) in onto.axioms.iter().enumerate() {
         if let Axiom::ObjectPropertyRange(Named(p), c) = &rec.axiom {
-            ranges.entry(canonical_class(c)).or_default().push((*p, i));
+            let next = classes.len();
+            let class = *classes.entry(canonical_class(c)).or_insert(next);
+            ranges.push((*p, class, i, c));
         }
     }
-    // Propagate each distinct range downwards once. An edge records how we reached
-    // the property so a missing range can cite the chain and a complete witness.
-    for roots in ranges.into_values() {
-        let mut reached = FxHashMap::default();
-        let mut work = Vec::new();
-        for (p, i) in roots {
-            reached.insert(p, (p, i));
-            work.push(p);
-        }
-        while let Some(p) = work.pop() {
-            if let Some(children) = subs.get(&p) {
-                for &(sub, i) in children {
-                    reached.entry(sub).or_insert_with(|| {
-                        work.push(sub);
-                        (p, i)
-                    });
-                }
+    if ranges.is_empty() {
+        return;
+    }
+
+    // Within a batch, each set of chains fits in one word. A class is
+    // supplied if any of its range axioms is reachable from the last property.
+    for batch in chains.chunks(u64::BITS as usize) {
+        let heads = ancestors(&supers, batch.iter().map(|&(head, _, _)| head));
+        let lasts = ancestors(&supers, batch.iter().map(|&(_, last, _)| last));
+        let mut supplied = vec![0; classes.len()];
+        for &(p, class, _, _) in &ranges {
+            if let Some(bits) = lasts.get(&p) {
+                supplied[class] |= bits;
             }
         }
-        for &sup in reached.keys() {
-            let Some(required) = chains.get(&sup) else {
+
+        let mut first = [None; u64::BITS as usize];
+        let mut reported = 0;
+        for &(p, class, i, c) in &ranges {
+            let Some(&required) = heads.get(&p) else {
                 continue;
             };
-            for &(last, i) in required {
-                if reached.contains_key(&last) {
-                    continue;
-                }
-                let mut witness = vec![&onto.axioms[i]];
-                let mut p = sup;
-                loop {
-                    let (next, ai) = reached[&p];
-                    witness.push(&onto.axioms[ai]);
-                    if next == p {
-                        break;
-                    }
-                    p = next;
-                }
-                el.violations.push(ProfileViolation {
-                    kind: Kind::ChainRange,
-                    message: format!(
-                        "ObjectPropertyChain ends in {}, which lacks an ObjectPropertyRange \
-                         imposed on {} (§2.2.6)",
-                        render_term(dict, last),
-                        render_term(dict, sup)
-                    ),
-                    source: sources_of(&witness).into(),
-                });
+            let mut missing = required & !supplied[class] & !reported;
+            reported |= missing;
+            while missing != 0 {
+                first[missing.trailing_zeros() as usize] = Some((p, i, c));
+                missing &= missing - 1;
             }
+            if reported.count_ones() as usize == batch.len() {
+                break;
+            }
+        }
+        for (&(head, last, chain), found) in batch.iter().zip(first) {
+            let Some((carrier, i, class)) = found else {
+                continue;
+            };
+            let range = if let ClassExpression::Class(id) = class {
+                render_term(dict, *id)
+            } else if class == &ClassExpression::Thing {
+                "owl:Thing".into()
+            } else if class == &ClassExpression::Nothing {
+                "owl:Nothing".into()
+            } else {
+                format!("the class expression in axiom {i}")
+            };
+            // A single large range can be cited by every chain. Identify it by
+            // axiom index and one source triple instead of repeating its tree.
+            let mut source = sources_of(&[chain]);
+            if let Some(&at) = onto.axioms[i].source.first() {
+                if let Err(pos) = source.binary_search(&at) {
+                    source.insert(pos, at);
+                }
+            }
+            el.violations.push(ProfileViolation {
+                kind: Kind::ChainRange,
+                message: format!(
+                    "ObjectPropertyChain for {} ends in {}, which lacks the range {range} \
+                     imposed by ObjectPropertyRange on {} (§2.2.6)",
+                    render_term(dict, head),
+                    render_term(dict, last),
+                    render_term(dict, carrier)
+                ),
+                source: source.into(),
+            });
         }
     }
 }

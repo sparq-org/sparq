@@ -785,7 +785,9 @@ for (name, profile) in [("EL", report.el), ("QL", report.ql), ("RL", report.rl)]
 `unchecked` list gives `Some(true)` and any open check gives `None`. Source indices
 refer to the original triples. EL also checks that each range imposed on the head
 of a property chain applies to its last property, following explicit subproperty
-axioms. An unloaded import can supply a missing range. The checker never fetches it.
+axioms. Each failing chain gets one diagnostic for the first missing range in axiom
+order. It cites the chain triples and the first source index of the range axiom.
+An unloaded import can supply a missing range. The checker never fetches it.
 
 **ALCH extraction (L1)**
 

@@ -309,18 +309,20 @@ mod gated {
     // Positive tags contradicted by the input. Pin the rule too, so a different
     // rejection (including a pipeline error) cannot take the place of this one.
     const PROFILE_DIVERGENCES: &[(&str, &[&str], &str)] = &[
-        // Data property ranges require a data range (§9.3.5). The DL checker
-        // applies §5.8.1 to the classes and the ontology annotation properties.
+        // Data property ranges require a data range (§9.3.5).
         (
             "FS2RDF-domain-range-simple-ar",
             &["EL", "QL", "RL"],
             "used where a data range is required",
         ),
+        // Classes in EquivalentClasses must be declared (§5.8.1).
         (
             "FS2RDF-equivalent-classes-3-annotation-ar",
             &["EL", "QL", "RL"],
             "used as a class but not declared",
         ),
+        // OWL 2 Mapping to RDF Graphs §3.2.2, Table 10 requires AP(*:y) ≠ ε.
+        // Undeclared annotation properties leave triples in G, which must end empty.
         (
             "FS2RDF-ontology-annotation-annotation-ar",
             &["EL", "QL", "RL"],

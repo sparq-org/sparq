@@ -611,26 +611,113 @@ fn el_range_equality_is_structural() {
 }
 
 #[test]
-fn el_reports_each_missing_range_with_the_whole_witness() {
-    let chain =
-        ":r owl:propertyChainAxiom (:p :q) . :r rdfs:subPropertyOf :s . :s rdfs:subPropertyOf :t .";
-    let body = format!("{chain} :t rdfs:range :A, :B . :p rdfs:range :C .");
-    let report = grammar(&body, "--R");
+fn el_reports_first_missing_range_without_the_hierarchy_path() {
+    let chain = ":r owl:propertyChainAxiom (:p :q) .";
+    let path = ":r rdfs:subPropertyOf :s . :s rdfs:subPropertyOf :t .";
+    // :A occurs first on an unrelated property. The first applicable range
+    // is inherited from :t even though :r also has a direct range.
+    let body = format!("{chain} {path} :p rdfs:range :A . :t rdfs:range :B . :r rdfs:range :A .");
     let base = parse("").1.len();
     let end = parse(chain).1.len();
-    let mut expected: Vec<Vec<_>> = [end, end + 1]
-        .iter()
-        .map(|&i| (base..end).chain([i]).collect())
-        .collect();
-    let mut observed = Vec::new();
-    for v in report.el.violations {
+    for (extra, offset, carrier, class) in [("", 0, "t", "B"), (":q rdfs:range :B .", 1, "r", "A")]
+    {
+        let report = grammar(&format!("{body} {extra}"), "--R");
+        let [v] = report.el.violations.as_slice() else {
+            panic!("expected one missing range: {:?}", report.el);
+        };
         assert_eq!(v.kind, Kind::ChainRange);
-        assert!(v.message.contains("ObjectPropertyChain") && v.message.contains("http://ex/q"));
-        observed.push(v.source.to_vec());
+        assert!(v.message.contains("ObjectPropertyChain"));
+        let expected: Vec<_> = (base..end).chain([end + 3 + offset]).collect();
+        assert_eq!(v.source.as_ref(), expected);
+        for name in ["q", "r", carrier, class] {
+            assert!(
+                v.message.contains(&format!("<http://ex/{name}>")),
+                "{}",
+                v.message
+            );
+        }
     }
-    expected.sort();
-    observed.sort();
-    assert_eq!(observed, expected);
+}
+
+#[test]
+fn el_many_ranges_and_chains_have_linear_diagnostics() {
+    use std::fmt::Write;
+    // Cross two full batches and a partial one. Each chain has its own last property.
+    const N: usize = 130;
+    let mut body = String::from(":h0 a owl:ObjectProperty .");
+    for i in 0..N {
+        writeln!(
+            body,
+            ":h{i} rdfs:subPropertyOf :h{j} . :h{j} a owl:ObjectProperty .
+            :R{i} a owl:Class . :l{i} a owl:ObjectProperty .",
+            j = i + 1
+        )
+        .unwrap();
+    }
+    let first_range = parse(&body).1.len();
+    for i in 0..N {
+        writeln!(body, ":h{N} rdfs:range :R{i} .").unwrap();
+    }
+    for i in 0..N {
+        writeln!(body, ":h0 owl:propertyChainAxiom (:p :l{i}) .").unwrap();
+    }
+    let report = grammar(&body, "--R");
+    let violations = &report.el.violations;
+    assert_eq!(violations.len(), N);
+    // One chain triple, two list cells of two triples each and one range triple.
+    assert_eq!(
+        violations.iter().map(|v| v.source.len()).sum::<usize>(),
+        6 * N
+    );
+    for (i, v) in violations.iter().enumerate() {
+        assert_eq!(v.kind, Kind::ChainRange);
+        assert_eq!(v.source[0], first_range);
+        assert!(v.message.contains(&format!("<http://ex/l{i}>")));
+    }
+}
+
+#[test]
+fn el_each_chain_selects_its_own_range() {
+    let chains = ":r owl:propertyChainAxiom (:p :q), (:p :s), (:p :t) .";
+    let body = format!(
+        "{chains}
+         :r rdfs:range owl:Thing, owl:Nothing, [ owl:intersectionOf (:A :B :C) ] .
+         :s rdfs:range owl:Thing . :t rdfs:range owl:Thing, owl:Nothing ."
+    );
+    let report = grammar(&body, "---");
+    let first_range = parse(chains).1.len();
+    let violations = &report.el.violations;
+    assert_eq!(violations.len(), 3);
+    for (i, name) in ["owl:Thing", "owl:Nothing", "class expression in axiom"]
+        .iter()
+        .enumerate()
+    {
+        let v = &violations[i];
+        assert_eq!(v.source.len(), 6);
+        assert_eq!(v.source.last(), Some(&(first_range + i)));
+        assert!(v.message.contains(name), "{}", v.message);
+    }
+}
+
+#[test]
+fn repeated_violations_share_the_source_of_a_long_axiom() {
+    let names = (0..64)
+        .map(|i| format!(":C{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let body = format!(":A rdfs:subClassOf [ owl:unionOf ({names}) ] .");
+    let report = check(&body, Some(false), "---");
+    for p in [&report.el, &report.ql, &report.rl] {
+        let dl: Vec<_> = p
+            .violations
+            .iter()
+            .filter(|v| matches!(v.kind, Kind::Dl(_)))
+            .collect();
+        assert_eq!(dl.len(), 64);
+        assert!(dl
+            .iter()
+            .all(|v| std::sync::Arc::ptr_eq(&v.source, &dl[0].source)));
+    }
 }
 
 #[test]

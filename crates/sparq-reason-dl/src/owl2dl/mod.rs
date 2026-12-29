@@ -8,7 +8,8 @@
 //! Pass the same ontology and DL report to [`check_profiles`] for the EL, QL
 //! and RL grammars and the EL property chain rule. Each [`ProfileCheck::verdict`]
 //! requires a complete DL check for membership. Any definite violation rules
-//! out the profile even if another check remains open.
+//! out the profile even if another check remains open. For each chain missing
+//! required ranges, EL reports the first such range in axiom order.
 //!
 //! ```rust
 //! use sparq_core::Graph;
