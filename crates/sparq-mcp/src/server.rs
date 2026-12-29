@@ -720,20 +720,19 @@ impl McpServer {
         let index = self
             .completion_index
             .get_or_insert_with(|| sparq_text::CompletionIndex::build(&self.graph));
-        let mut candidates: Vec<Value> = index
-            .complete(prefix, usize::MAX, None)
+        let query = sparq_text::CompletionQuery::new(prefix, limit + 1);
+        let matches = index.complete(&self.graph, &query);
+        let truncated = matches.len() > limit;
+        let candidates: Vec<Value> = matches
             .into_iter()
-            .filter_map(|c| match self.graph.dict().term(c.id) {
-                oxrdf::Term::NamedNode(iri) => {
-                    Some(json!({ "iri": iri.as_str(), "key": c.key, "kind": c.kind.name() }))
-                }
-                // A blank node label would be a variable in a query.
-                _ => None,
+            .take(limit)
+            .map(|c| {
+                let oxrdf::Term::NamedNode(iri) = self.graph.dict().term(c.id) else {
+                    unreachable!("completion candidates are IRIs")
+                };
+                json!({ "iri": iri.as_str(), "key": c.key, "kind": c.kind.name() })
             })
-            .take(limit + 1)
             .collect();
-        let truncated = candidates.len() > limit;
-        candidates.truncate(limit);
         let out = json!({ "candidates": candidates, "truncated": truncated });
         Ok(serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string()))
     }
