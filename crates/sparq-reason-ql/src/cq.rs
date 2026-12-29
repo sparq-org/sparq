@@ -26,23 +26,19 @@
 //
 // B3. FILTER on distinguished-only variables: For q'(x) = q(x) ∧ F(x) with vars(F) ⊆
 //     distinguished, certain answers are ground bindings of the answer vars, and F reads only
-//     those. The rewriter passes F through unmodified — SPARQL evaluation semantics apply on
-//     both sides of the rewrite. FAIL-CLOSED: a FILTER mentioning any non-distinguished
-//     variable is rejected (its value on an anonymous witness is undefined).
+//     those. Each filter must be stable on an answer tuple and refer only to variables
+//     bound in its own scope. EXISTS would require rewriting a second graph pattern.
 //
 // B4. Constant-only VALUES over distinguished vars: A VALUES block whose vars are all
 //     distinguished and whose rows are fully bound constants is equivalent to a disjunction
 //     of equality filters over answer variables. B3's argument applies verbatim. FAIL-CLOSED:
 //     UNDEF cells or non-distinguished variables → rejected.
 //
-// B6. Intensional-atom guard (a deliberate NARROWING): the gate currently admits role atoms
-//     whose predicate is semantics-bearing schema vocabulary (rdfs:subClassOf,
-//     rdfs:subPropertyOf, rdfs:domain, rdfs:range, and the owl: axiom vocabulary). The
-//     rewriter evaluates those over ABox triples only — silently MISSING TBox-entailed schema
-//     facts (reflexivity, transitive closure, entailed subsumptions). That violates the
-//     completeness half of the certain-answer contract. Fix: such atoms are now REJECTED as
-//     `OutOfScope("intensional/schema-vocabulary atom")`. Annotation predicates
-//     (rdfs:label/comment/seeAlso/isDefinedBy) remain admitted as plain role atoms.
+// The gate removes owl:Thing only when the same individual occurs in a
+// remaining atom of the branch. Its subject restriction survives removal.
+//
+// B6. Schema predicates query the ontology itself, outside ABox rewriting. Annotation
+//     predicates (rdfs:label/comment/seeAlso/isDefinedBy) remain ordinary role atoms.
 //
 // B5. Non-recursive property-path desugaring (sq-pbz04.3.2, design record §5 B5). The three
 //     recursion-free path constructors are SPARQL-1.1-algebra query equivalences, applied to the
@@ -78,19 +74,27 @@ use spargebra::term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern, 
 use spargebra::Query;
 use std::collections::HashSet;
 
-/// Why a query is not a conjunctive query the QL rewriter may soundly handle. Carries a
-/// human-readable reason naming the offending construct, so a caller (or the conformance
-/// harness) can surface an honest `OutOfScope(reason)` rather than a misleading wrong answer.
+/// Maximum number of distinct CQs in one saturation, across all query branches
+/// and before minimisation or data pruning. Each violation query has its own limit.
+pub const MAX_REWRITING_CQS: usize = 100_000;
+
+/// Why the gate or saturation could not produce a complete rewriting.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CqError {
     /// The query is outside the conjunctive-query fragment the rewriter is sound for. The
     /// string names the disqualifying construct (e.g. `"OPTIONAL (LeftJoin)"`).
     OutOfScope(String),
+    /// Saturation would exceed [`MAX_REWRITING_CQS`].
+    TooLarge,
 }
 
 impl std::fmt::Display for CqError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            CqError::TooLarge => write!(
+                f,
+                "QL rewriting exceeds the limit of {MAX_REWRITING_CQS} distinct CQs"
+            ),
             // Positional `format!` arg (NOT `{reason}`) — avoids the CodeQL
             // rust/unused-variable false positive flagged in the shared contract.
             CqError::OutOfScope(reason) => write!(f, "query out of QL rewriting scope: {}", reason),
@@ -116,18 +120,13 @@ pub struct ConjunctiveQuery {
     pub distinguished: Vec<Variable>,
     /// The body: a conjunction of triple patterns.
     pub atoms: Vec<TriplePattern>,
-    /// Whether the original query was DISTINCT (preserved so the rewriter can re-wrap).
+    /// Subjects of redundant owl:Thing atoms still have to be resources.
+    pub thing_subjects: Vec<TermPattern>,
+    /// Whether the input requested duplicate elimination. QL answers always form a set.
     pub distinct: bool,
     /// Whether the original query was an ASK (boolean CQ — `distinguished` is then empty).
     pub ask: bool,
-    /// SPARQL filter expressions from the CQ body that mention ONLY distinguished variables
-    /// (B3: passed through unmodified, applied post-rewrite). Empty when no FILTER was present.
-    ///
-    /// These are `spargebra::algebra::Expression` values, but to keep the type opaque in the
-    /// public surface (and avoid an implicit spargebra dep in downstream code that only calls
-    /// `as_conjunctive_query`) we store them as opaque `GraphPattern::Filter` wrappers that
-    /// the emitter unwraps. Stored here as the raw `spargebra::algebra::Expression` string for
-    /// now; the emitter re-applies them by wrapping the UCQ body in `Filter { expr, inner }`.
+    /// Stable filters reapplied after this branch restores its projected columns.
     pub filter_exprs: Vec<spargebra::algebra::Expression>,
     /// Constant-only VALUES bindings over distinguished variables (B4: passed through
     /// unmodified, semantically equivalent to equality filters, applied post-rewrite).
@@ -173,13 +172,13 @@ pub struct Ucq {
 /// triple patterns [, FILTER over distinguished-only vars] [, VALUES over distinguished vars
 /// with constant rows] }`, or the same body under `ASK`. The body may be a single `Bgp` or a
 /// tree of `Join`s whose leaves are all `Bgp`s — both reduce to one flat conjunction. Also
-/// accepted (B3): a `Filter` wrapping a CQ body, when the filter expression mentions only
-/// distinguished variables. Also accepted (B4): a `Values` block over distinguished variables
-/// with fully-bound rows. Everything else is out:
+/// accepted are stable filters over locally bound distinguished variables and
+/// fully bound VALUES over distinguished variables. See [`as_ucq`] for UNION and
+/// non-recursive property paths. The gate rejects unsupported constructs including
 ///
 /// - `LeftJoin` (OPTIONAL), `Minus`, `Union`, `Lateral`, `Group`/aggregation,
-///   `Service`, `Graph`, `Extend` (BIND), `OrderBy`, `Slice`, `Path` (property paths) — none
-///   has a certain-answer-preserving UCQ rewriting;
+///   `Service`, `Graph`, `Extend` (BIND), `OrderBy`, `Slice`, FROM, EXISTS and
+///   recursive, zero-length or negated property paths,
 /// - CONSTRUCT / DESCRIBE — not a CQ-answering shape;
 /// - a triple pattern whose predicate is a VARIABLE, or any RDF-star quoted-triple term — both
 ///   outside DL-Lite atom shape;
@@ -203,7 +202,8 @@ pub fn as_conjunctive_query(query: &Query) -> Result<ConjunctiveQuery, CqError> 
 }
 
 /// Classify `query` into a [`Ucq`] — a union of conjunctive queries. A plain CQ yields a
-/// one-branch UCQ. FAIL-CLOSED: every branch must independently pass the CQ gate (including
+/// one-branch UCQ. The default graph is the sole dataset. Sequences, inverses and
+/// alternations expand to conjunctions and unions. Each branch must pass the gate (including
 /// the B6 intensional-atom guard) and must bind every distinguished variable (uniform arity).
 ///
 /// Soundness argument (B1): PerfectRef is defined over UCQs (Calvanese et al., JAR 2007).
@@ -213,6 +213,11 @@ pub fn as_conjunctive_query(query: &Query) -> Result<ConjunctiveQuery, CqError> 
 /// This is the primary gate the rewriter calls. `as_conjunctive_query` is a convenience
 /// wrapper that additionally enforces the single-branch restriction.
 pub fn as_ucq(query: &Query) -> Result<Ucq, CqError> {
+    if query.dataset().is_some() {
+        return Err(CqError::OutOfScope(
+            "FROM and FROM NAMED can change the asserted graph used for rewriting".into(),
+        ));
+    }
     let (pattern, ask) = match query {
         Query::Select { pattern, .. } => (pattern, false),
         Query::Ask { pattern, .. } => (pattern, true),
@@ -230,10 +235,8 @@ pub fn as_ucq(query: &Query) -> Result<Ucq, CqError> {
     let mut body = pattern;
     loop {
         match body {
-            GraphPattern::Project { inner, variables } => {
-                if distinguished.is_none() {
-                    distinguished = Some(variables.clone());
-                }
+            GraphPattern::Project { inner, variables } if distinguished.is_none() => {
+                distinguished = Some(variables.clone());
                 body = inner;
             }
             GraphPattern::Distinct { inner } => {
@@ -266,7 +269,14 @@ pub fn as_ucq(query: &Query) -> Result<Ucq, CqError> {
     // shapes are preserved exactly. Recursive/zero-length/negated path forms are REJECTED
     // fail-closed here. Non-conjunctive operators (OPTIONAL/MINUS/GRAPH/…) pass through unchanged
     // and are rejected downstream by `collect_conjunction` with their precise reason strings.
-    let mut fresh = FreshVars::new(collect_body_var_names_owned(body));
+    let mut names: HashSet<_> = distinguished
+        .iter()
+        .map(|v| v.as_str().to_owned())
+        .collect();
+    body.on_in_scope_variable(|v| {
+        names.insert(v.as_str().to_owned());
+    });
+    let mut fresh = FreshVars::new(names);
     let disjuncts = desugar_paths_dnf(body, &mut fresh)?;
 
     let mut branches: Vec<ConjunctiveQuery> = Vec::with_capacity(disjuncts.len());
@@ -319,81 +329,6 @@ impl FreshVars {
             }
         }
     }
-}
-
-/// Collect every variable NAME appearing anywhere in `p` (all triple/path/values positions and
-/// filter expressions), recursing through the whole pattern tree, so [`FreshVars`] can avoid
-/// capturing any of them. Best-effort-thorough: an unrecognised operator is still traversed via
-/// its child patterns where the shape is known. sq-pbz04.3.2
-fn collect_body_var_names(p: &GraphPattern, out: &mut HashSet<String>) {
-    let push_term = |t: &TermPattern, out: &mut HashSet<String>| {
-        if let TermPattern::Variable(v) = t {
-            out.insert(v.as_str().to_string());
-        }
-    };
-    match p {
-        GraphPattern::Bgp { patterns } => {
-            for tp in patterns {
-                push_term(&tp.subject, out);
-                if let NamedNodePattern::Variable(v) = &tp.predicate {
-                    out.insert(v.as_str().to_string());
-                }
-                push_term(&tp.object, out);
-            }
-        }
-        GraphPattern::Path { subject, object, .. } => {
-            push_term(subject, out);
-            push_term(object, out);
-        }
-        GraphPattern::Join { left, right }
-        | GraphPattern::Union { left, right }
-        | GraphPattern::Minus { left, right }
-        | GraphPattern::LeftJoin { left, right, .. }
-        | GraphPattern::Lateral { left, right } => {
-            collect_body_var_names(left, out);
-            collect_body_var_names(right, out);
-        }
-        GraphPattern::Filter { expr, inner } => {
-            for v in expression_vars(expr) {
-                out.insert(v.as_str().to_string());
-            }
-            collect_body_var_names(inner, out);
-        }
-        GraphPattern::Extend { inner, variable, expression } => {
-            out.insert(variable.as_str().to_string());
-            for v in expression_vars(expression) {
-                out.insert(v.as_str().to_string());
-            }
-            collect_body_var_names(inner, out);
-        }
-        GraphPattern::Values { variables, .. } => {
-            for v in variables {
-                out.insert(v.as_str().to_string());
-            }
-        }
-        GraphPattern::Project { inner, variables } => {
-            for v in variables {
-                out.insert(v.as_str().to_string());
-            }
-            collect_body_var_names(inner, out);
-        }
-        GraphPattern::Distinct { inner }
-        | GraphPattern::Reduced { inner }
-        | GraphPattern::OrderBy { inner, .. }
-        | GraphPattern::Slice { inner, .. }
-        | GraphPattern::Graph { inner, .. }
-        | GraphPattern::Group { inner, .. }
-        | GraphPattern::Service { inner, .. } => {
-            collect_body_var_names(inner, out);
-        }
-    }
-}
-
-/// Convenience wrapper for [`FreshVars::new`] that first collects the query's variable names.
-fn collect_body_var_names_owned(p: &GraphPattern) -> HashSet<String> {
-    let mut out = HashSet::new();
-    collect_body_var_names(p, &mut out);
-    out
 }
 
 /// Desugar all non-recursive property paths in `body` and split the top-level `UNION` tree, in
@@ -583,6 +518,29 @@ fn parse_cq_body(
         return Err(CqError::OutOfScope("empty query body (no triple patterns)".into()));
     }
 
+    // An existential witness can satisfy Thing without an asserted type triple.
+    let mut thing_subjects = Vec::new();
+    let is_type = |tp: &TriplePattern| matches!(&tp.predicate, NamedNodePattern::NamedNode(p) if *p == oxrdf::vocab::rdf::TYPE);
+    const THING: &str = "http://www.w3.org/2002/07/owl#Thing";
+    atoms.retain(|tp| {
+        if is_type(tp) && matches!(&tp.object, TermPattern::NamedNode(c) if c.as_str() == THING) {
+            thing_subjects.push(tp.subject.clone());
+            false
+        } else {
+            true
+        }
+    });
+    for term in &thing_subjects {
+        if !atoms
+            .iter()
+            .any(|tp| &tp.subject == term || (!is_type(tp) && &tp.object == term))
+        {
+            return Err(CqError::OutOfScope(
+                "owl:Thing requires another atom on the same term in this branch because individuals are not enumerated".into(),
+            ));
+        }
+    }
+
     // B1 uniform-arity check: every projected variable must appear in this branch.
     // An ASK has no projection, so the check is vacuous.
     if !ask {
@@ -602,6 +560,7 @@ fn parse_cq_body(
     Ok(ConjunctiveQuery {
         distinguished: top_distinguished.to_vec(),
         atoms,
+        thing_subjects,
         distinct,
         ask,
         filter_exprs,
@@ -639,22 +598,15 @@ fn collect_conjunction(
             collect_conjunction(left, distinguished, atoms, filter_exprs, values_blocks)?;
             collect_conjunction(right, distinguished, atoms, filter_exprs, values_blocks)
         }
-        // B3: FILTER — accept iff ALL variables in the expression are distinguished.
+        // Reapplying a local filter cannot give it variables from a later join.
         GraphPattern::Filter { expr, inner } => {
             // First collect the inner CQ body.
             collect_conjunction(inner, distinguished, atoms, filter_exprs, values_blocks)?;
-            // Check that every variable in expr is a distinguished variable.
-            let expr_vars = expression_vars(expr);
-            for v in &expr_vars {
-                if !distinguished.iter().any(|d| d == v) {
-                    return Err(CqError::OutOfScope(format!(
-                        "FILTER expression mentions non-distinguished variable ?{} \
-                         (value on an anonymous witness is undefined — fail-closed B3)",
-                        v.as_str()
-                    )));
-                }
-            }
-            // Pass-through: store the expression for the emitter.
+            let mut scope = HashSet::new();
+            inner.on_in_scope_variable(|v| {
+                scope.insert(v);
+            });
+            check_filter(expr, distinguished, &scope)?;
             filter_exprs.push(expr.clone());
             Ok(())
         }
@@ -815,92 +767,71 @@ fn is_quoted_triple(t: &TermPattern) -> bool {
     matches!(t, TermPattern::Triple(_))
 }
 
-/// Collect all `Variable`s mentioned in a SPARQL expression (shallow recursive walk). Used by
-/// the B3 FILTER guard to verify the filter only mentions distinguished variables.
-fn expression_vars(expr: &spargebra::algebra::Expression) -> Vec<Variable> {
-    let mut out = Vec::new();
-    collect_expr_vars(expr, &mut out);
-    out
-}
-
-fn collect_expr_vars(expr: &spargebra::algebra::Expression, out: &mut Vec<Variable>) {
-    use spargebra::algebra::Expression;
+/// Reapplying a filter to a union is valid only if the expression depends on
+/// the projected tuple, independent of the proof and of any other graph pattern.
+fn check_filter(
+    expr: &spargebra::algebra::Expression,
+    distinguished: &[Variable],
+    scope: &HashSet<&Variable>,
+) -> Result<(), CqError> {
+    use spargebra::algebra::{Expression::*, Function};
+    let check = |e| check_filter(e, distinguished, scope);
     match expr {
-        Expression::Variable(v) => out.push(v.clone()),
-        Expression::Or(a, b) | Expression::And(a, b) | Expression::Equal(a, b)
-        | Expression::SameTerm(a, b) | Expression::Greater(a, b)
-        | Expression::GreaterOrEqual(a, b) | Expression::Less(a, b)
-        | Expression::LessOrEqual(a, b) | Expression::Add(a, b) | Expression::Subtract(a, b)
-        | Expression::Multiply(a, b) | Expression::Divide(a, b) => {
-            collect_expr_vars(a, out);
-            collect_expr_vars(b, out);
-        }
-        Expression::UnaryPlus(a) | Expression::UnaryMinus(a) | Expression::Not(a) => {
-            collect_expr_vars(a, out);
-        }
-        Expression::FunctionCall(_, args) => {
-            for arg in args {
-                collect_expr_vars(arg, out);
+        Variable(v) | Bound(v) => {
+            if !distinguished.contains(v) {
+                return Err(CqError::OutOfScope(format!(
+                    "FILTER expression mentions non-distinguished variable {v}"
+                )));
+            }
+            if !scope.contains(v) {
+                return Err(CqError::OutOfScope(format!(
+                    "FILTER variable {v} is outside its binding scope"
+                )));
             }
         }
-        Expression::In(e, es) => {
-            collect_expr_vars(e, out);
-            for sub in es {
-                collect_expr_vars(sub, out);
-            }
+        Exists(_) => {
+            return Err(CqError::OutOfScope(
+                "FILTER EXISTS requires a subquery".into(),
+            ))
         }
-        Expression::Bound(v) => {
-            out.push(v.clone());
+        FunctionCall(
+            f @ (Function::Rand | Function::Uuid | Function::StrUuid | Function::BNode),
+            _,
+        ) => {
+            return Err(CqError::OutOfScope(format!(
+                "FILTER {f} can vary between proofs"
+            )));
         }
-        Expression::Exists(p) => {
-            // Exists sub-pattern — collect vars from it. This is not a CQ shape and will have
-            // been rejected at the body-walk level, but we walk it defensively.
-            collect_pattern_vars(p, out);
+        Or(a, b)
+        | And(a, b)
+        | Equal(a, b)
+        | SameTerm(a, b)
+        | Greater(a, b)
+        | GreaterOrEqual(a, b)
+        | Less(a, b)
+        | LessOrEqual(a, b)
+        | Add(a, b)
+        | Subtract(a, b)
+        | Multiply(a, b)
+        | Divide(a, b) => {
+            check(a)?;
+            check(b)?;
         }
-        Expression::If(cond, then_, else_) => {
-            collect_expr_vars(cond, out);
-            collect_expr_vars(then_, out);
-            collect_expr_vars(else_, out);
+        UnaryPlus(a) | UnaryMinus(a) | Not(a) => check(a)?,
+        FunctionCall(_, args) | Coalesce(args) => args.iter().try_for_each(check)?,
+        In(e, args) => {
+            check(e)?;
+            args.iter().try_for_each(check)?;
         }
-        Expression::Coalesce(es) => {
-            for sub in es {
-                collect_expr_vars(sub, out);
-            }
+        If(cond, a, b) => {
+            check(cond)?;
+            check(a)?;
+            check(b)?;
         }
-        // Literals, named nodes — no variables.
-        Expression::NamedNode(_) | Expression::Literal(_) => {}
+        NamedNode(_) | Literal(_) => {}
     }
+    Ok(())
 }
-
-/// Collect variables mentioned at the top level of a `GraphPattern` (not recursive into
-/// sub-selects). Used only by the `Exists` arm of `collect_expr_vars` as a defensive walk.
-fn collect_pattern_vars(p: &GraphPattern, out: &mut Vec<Variable>) {
-    match p {
-        GraphPattern::Bgp { patterns } => {
-            for tp in patterns {
-                if let TermPattern::Variable(v) = &tp.subject {
-                    out.push(v.clone());
-                }
-                if let NamedNodePattern::Variable(v) = &tp.predicate {
-                    out.push(v.clone());
-                }
-                if let TermPattern::Variable(v) = &tp.object {
-                    out.push(v.clone());
-                }
-            }
-        }
-        GraphPattern::Join { left, right } => {
-            collect_pattern_vars(left, out);
-            collect_pattern_vars(right, out);
-        }
-        _ => {} // defensive: don't recurse into sub-selects / aggregations
-    }
-}
-
-// Convenience: check whether `query` is a single conjunctive query (not a UCQ).
-// Does NOT reject UCQs — callers that need to distinguish should use `as_ucq`.
-// This is the original public entry point; it now returns `OutOfScope` for multi-branch UCQs.
-// NOTE: this is re-exported as `crate::as_conjunctive_query` from lib.rs.
 
 #[cfg(test)]
 mod tests {
@@ -922,18 +853,42 @@ mod tests {
     fn rejects(q: &str) -> String {
         match as_conjunctive_query(&parse(q)) {
             Err(CqError::OutOfScope(r)) => r,
-            Ok(_) => panic!("expected OutOfScope rejection for: {}", q),
+            _ => panic!("expected OutOfScope rejection for: {}", q),
         }
     }
 
     fn rejects_ucq(q: &str) -> String {
         match as_ucq(&parse(q)) {
             Err(CqError::OutOfScope(r)) => r,
-            Ok(_) => panic!("expected UCQ OutOfScope rejection for: {}", q),
+            _ => panic!("expected UCQ OutOfScope rejection for: {}", q),
         }
     }
 
     const PRE: &str = "PREFIX : <http://ex/> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>";
+
+    #[test]
+    fn thing_requires_an_individual_in_the_same_branch() {
+        let prefix = format!("{PRE} PREFIX owl: <http://www.w3.org/2002/07/owl#>");
+        for body in [
+            "?x a owl:Thing",
+            "?x a owl:Thing, owl:Thing VALUES ?x { :a }",
+            "{ ?x a :A } UNION { ?x a owl:Thing }",
+            "?x a :A . :b a owl:Thing",
+        ] {
+            let q = parse(&format!("{prefix} SELECT ?x {{ {body} }}"));
+            let err = as_ucq(&q).unwrap_err();
+            assert!(
+                matches!(&err, CqError::OutOfScope(r) if r.contains("individuals are not enumerated"))
+            );
+            assert_eq!(as_conjunctive_query(&q).unwrap_err(), err);
+            #[cfg(feature = "experimental")]
+            assert_eq!(crate::rewrite_production(&q, &[]).unwrap_err(), err);
+        }
+        let q = parse(&format!("{prefix} SELECT ?x {{ ?x a owl:Thing, :A }}"));
+        let cq = as_conjunctive_query(&q).unwrap();
+        assert_eq!(cq.atoms.len(), 1);
+        assert_eq!(as_ucq(&q).unwrap().branches, [cq]);
+    }
 
     // ---- existing acceptance cases (must not regress) ----
 
@@ -1068,7 +1023,7 @@ mod tests {
             Err(CqError::OutOfScope(r)) => {
                 assert!(r.contains("UCQ") || r.contains("UNION"), "expected UCQ rejection, got: {}", r);
             }
-            Ok(_) => panic!("as_conjunctive_query must reject a multi-branch UCQ"),
+            _ => panic!("as_conjunctive_query must reject a multi-branch UCQ"),
         }
     }
 

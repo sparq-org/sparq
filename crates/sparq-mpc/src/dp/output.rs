@@ -2,6 +2,7 @@
 
 use super::ledger::BudgetLedger;
 use super::noise::DpParams;
+use super::padding::{self, BitProofCost};
 use crate::field::Fp;
 use crate::join::{BatchedHiddenInput, HiddenValueJoin};
 use crate::oblivious::{SecretColumn, ShuffleCost};
@@ -44,10 +45,14 @@ pub struct DpOutputCost {
     /// The padding slots that were shared: `2k` for each of the `t + 1` draws. They enter the
     /// second shuffle, if there is one.
     pub padding_slots: usize,
+    /// The proofs that the padding bits are bits, or `None` when the entry point takes no source
+    /// and so runs without them.
+    pub bit_proofs: Option<BitProofCost>,
     /// The second shuffle, or `None` when all `B` slots were released.
     pub resize_shuffle: Option<ShuffleCost>,
     /// The values that the compute parties opened in the output stage: the noised size, and one
-    /// bit for each slot of the second shuffle. The equality tests of a join are not included.
+    /// bit for each slot of the second shuffle. The equality tests of a join and the openings of
+    /// [`bit_proofs`](Self::bit_proofs) are not included.
     pub opens: usize,
 }
 
@@ -79,6 +84,42 @@ pub fn dp_set_output_to_recipient(
     candidates: &[Candidate],
     release: &DpRelease,
 ) -> Result<(RecipientOutputShares, DpOutputCost), MpcError> {
+    set_output(None, backend, ledger, candidates, release)
+}
+
+/// [`dp_set_output_to_recipient`] with every sharing, mask and shuffle taken from `source`.
+///
+/// With [`crate::coin_toss::CoinTossRandomness`] no dealer takes part: each of the `t + 1` parties
+/// shares its own padding, and the others check that its shares are consistent. The parent module
+/// says who learns what, and what a party that deviates can do.
+///
+/// There is one more step after step 3: each of these parties proves that the values it shared
+/// are bits. A proof that fails stops the release before the size is opened, and the error names
+/// the party.
+///
+/// # Refusals
+///
+/// Those of [`dp_set_output_to_recipient`]. A source for another `(n, t)` than the backend's is
+/// refused before the charge. A source that cannot share a party's own value, such as
+/// [`crate::prss::PrssRandomness`], fails after the charge.
+pub fn dp_set_output_to_recipient_through(
+    source: &mut dyn DistributedRandomness,
+    backend: &ShamirBackend,
+    ledger: &mut BudgetLedger,
+    candidates: &[Candidate],
+    release: &DpRelease,
+) -> Result<(RecipientOutputShares, DpOutputCost), MpcError> {
+    set_output(Some(source), backend, ledger, candidates, release)
+}
+
+/// Without a `source`, the simulated dealer shares everything, and there are no bit proofs.
+fn set_output(
+    source: Option<&mut dyn DistributedRandomness>,
+    backend: &ShamirBackend,
+    ledger: &mut BudgetLedger,
+    candidates: &[Candidate],
+    release: &DpRelease,
+) -> Result<(RecipientOutputShares, DpOutputCost), MpcError> {
     if candidates
         .iter()
         .any(|c| matches!(c.matched, MatchBit::Public(_)))
@@ -88,15 +129,18 @@ pub fn dp_set_output_to_recipient(
         ));
     }
     check_plan(backend, release, candidates.len())?;
+    if let Some(source) = &source {
+        require_source_matches(&**source, backend)?;
+    }
     ledger.charge(&release.relying_party, &release.params)?;
     let padding = draw_padding(backend, &release.params);
-    release_through(
-        &mut backend.dealer(),
-        backend,
-        candidates,
-        release,
-        &padding,
-    )
+    match source {
+        Some(source) => release_through(source, backend, candidates, release, &padding, true),
+        None => {
+            let dealer = &mut backend.dealer();
+            release_through(dealer, backend, candidates, release, &padding, false)
+        }
+    }
 }
 
 /// [`dp_set_output_to_recipient`], followed by the work of the relying party: open the slots, drop
@@ -117,6 +161,22 @@ pub fn dp_join_output(
     Ok((shares.reconstruct_partial_result(out_vars)?, cost))
 }
 
+/// [`dp_join_output`] with every sharing, mask and shuffle taken from `source`, as in
+/// [`dp_set_output_to_recipient_through`].
+pub fn dp_join_output_through(
+    source: &mut dyn DistributedRandomness,
+    backend: &ShamirBackend,
+    ledger: &mut BudgetLedger,
+    candidates: &[Candidate],
+    release: &DpRelease,
+    out_vars: Vec<Variable>,
+) -> Result<(PartialResult, DpOutputCost), MpcError> {
+    check_columns(release, out_vars.len())?;
+    let (shares, cost) =
+        dp_set_output_to_recipient_through(source, backend, ledger, candidates, release)?;
+    Ok((shares.reconstruct_partial_result(out_vars)?, cost))
+}
+
 impl HiddenValueJoin {
     /// [`Self::fully_oblivious_batched_join`] with a noised output size. No match bit is opened,
     /// and the compute parties see the noised size in place of the true one. See [`crate::dp`]
@@ -132,18 +192,51 @@ impl HiddenValueJoin {
         right: &BatchedHiddenInput,
         release: &DpRelease,
     ) -> Result<(PartialResult, DpOutputCost), MpcError> {
+        self.dp_join(None, ledger, left, right, release)
+    }
+
+    /// [`Self::dp_batched_join`] with every sharing, mask and shuffle taken from `source`, the
+    /// equality tests included. See [`dp_set_output_to_recipient_through`].
+    pub fn dp_batched_join_through(
+        &self,
+        source: &mut dyn DistributedRandomness,
+        ledger: &mut BudgetLedger,
+        left: &BatchedHiddenInput,
+        right: &BatchedHiddenInput,
+        release: &DpRelease,
+    ) -> Result<(PartialResult, DpOutputCost), MpcError> {
+        self.dp_join(Some(source), ledger, left, right, release)
+    }
+
+    fn dp_join(
+        &self,
+        source: Option<&mut dyn DistributedRandomness>,
+        ledger: &mut BudgetLedger,
+        left: &BatchedHiddenInput,
+        right: &BatchedHiddenInput,
+        release: &DpRelease,
+    ) -> Result<(PartialResult, DpOutputCost), MpcError> {
         let mut out_vars = left.payload_vars.clone();
         out_vars.extend(right.payload_vars.iter().cloned());
         check_columns(release, out_vars.len())?;
         let backend = self.backend();
         let candidates = self.preflight_candidate_bound(left, right, release.bound)?;
         check_plan(backend, release, candidates)?;
+        if let Some(source) = &source {
+            require_source_matches(&**source, backend)?;
+        }
         // Charged here and not after the comparisons, so that an empty budget costs nothing.
         ledger.charge(&release.relying_party, &release.params)?;
         let padding = draw_padding(backend, &release.params);
-        let source = &mut backend.dealer();
+        let proved = source.is_some();
+        let mut dealer = None;
+        let source = match source {
+            Some(source) => source,
+            None => dealer.insert(backend.dealer()) as &mut dyn DistributedRandomness,
+        };
         let candidates = self.fully_oblivious_candidates(source, left, right)?;
-        let (shares, cost) = release_through(source, backend, &candidates, release, &padding)?;
+        let (shares, cost) =
+            release_through(source, backend, &candidates, release, &padding, proved)?;
         Ok((shares.reconstruct_partial_result(out_vars)?, cost))
     }
 }
@@ -216,6 +309,12 @@ fn draw_padding(backend: &ShamirBackend, params: &DpParams) -> Zeroizing<Vec<u64
     )
 }
 
+/// The bits that one party shares: `2k` of them, and `draw` of these are 1.
+fn padding_bits_of(draw: u64, params: &DpParams) -> Zeroizing<Vec<Fp>> {
+    let slots = 0..2 * params.shift();
+    Zeroizing::new(slots.map(|i| Fp::new(u64::from(i < draw))).collect())
+}
+
 /// The size to release, from the noised size and the public bound.
 pub(super) fn released_size(noised: u64, bound: usize) -> usize {
     usize::try_from(noised).map_or(bound, |noised| noised.min(bound))
@@ -225,13 +324,15 @@ pub(super) fn released_size(noised: u64, bound: usize) -> usize {
 type SlotShares = (Vec<Share>, Vec<Vec<Share>>);
 
 /// Steps 2 to 6 of [`dp_set_output_to_recipient`]. The caller has checked the plan and charged
-/// the budget. `padding` holds one draw for each of the `t + 1` parties.
+/// the budget. `padding` holds one draw for each of the `t + 1` parties, and `proved` says whether
+/// they prove that their padding bits are bits.
 fn release_through(
     source: &mut dyn DistributedRandomness,
     backend: &ShamirBackend,
     candidates: &[Candidate],
     release: &DpRelease,
     padding: &[u64],
+    proved: bool,
 ) -> Result<(RecipientOutputShares, DpOutputCost), MpcError> {
     let (n, t) = (backend.parties(), backend.threshold());
     require_source_matches(source, backend)?;
@@ -245,13 +346,20 @@ fn release_through(
     // Nobody opens a tag before the relying party does.
     stage.opens = 0;
 
-    let mut padding_bits: SecretColumn = Vec::new();
-    for &draw in padding {
-        for slot in 0..2 * release.params.shift() {
-            let bit = if slot < draw { Fp::one() } else { Fp::zero() };
-            padding_bits.push(checked_vss_own_input(source, n, bit)?);
-        }
-    }
+    let drawers: Vec<_> = padding
+        .iter()
+        .map(|&draw| padding_bits_of(draw, &release.params))
+        .collect();
+    let (padding_bits, bit_proofs) = if proved {
+        let (bits, cost) = padding::share_proved_bits(source, &drawers)?;
+        (bits, Some(cost))
+    } else {
+        let bits = drawers.iter().flat_map(|bits| bits.iter());
+        let shared: Result<SecretColumn, _> = bits
+            .map(|&bit| checked_vss_own_input(source, n, bit))
+            .collect();
+        (shared?, None)
+    };
 
     // A tag is the match bit itself: 1 for a match and 0 for a dummy. The padding bits are fresh
     // sharings, so opening the sum shows nothing about the summands but their sum.
@@ -282,6 +390,7 @@ fn release_through(
         stage,
         released,
         padding_slots,
+        bit_proofs,
         resize_shuffle,
         opens: 1 + bits_opened,
     };
@@ -368,10 +477,13 @@ fn resize(
 mod tests {
     use super::*;
     use crate::batched::RowBinding;
+    use crate::coin_toss::CoinTossRandomness;
     use crate::dp::noise::draws;
     use crate::dp::Ratio;
     use crate::oblivious_join::{tag_opens, OutputSlot, MAX_PAYLOAD_TERM_BYTES};
-    use crate::randomness::test_sources::{ShuffleTampering, TamperingShuffleSource};
+    use crate::randomness::test_sources::{
+        DrawCountingSource, ShuffleTampering, TamperingShuffleSource,
+    };
     use crate::shamir::dealer_mints;
     use oxrdf::{Literal, Term};
 
@@ -448,9 +560,15 @@ mod tests {
                 vec![most; n / 2 + 1],
             ] {
                 tag_opens::reset();
-                let (shares, cost) =
-                    release_through(&mut backend.dealer(), &backend, &input, &release, &draws)
-                        .unwrap();
+                let (shares, cost) = release_through(
+                    &mut backend.dealer(),
+                    &backend,
+                    &input,
+                    &release,
+                    &draws,
+                    false,
+                )
+                .unwrap();
                 assert_eq!(tag_opens::count(), 0, "no compute party opens a tag");
                 let wanted = (4 + draws.iter().sum::<u64>() as usize).min(bound);
                 assert_eq!((shares.bound(), cost.released), (wanted, wanted));
@@ -486,8 +604,15 @@ mod tests {
         let input = candidates(&backend, 6);
         // One below the bound, at the bound, and above it. There are two matches.
         for (draws, wanted) in [([2, 1], 5), ([2, 2], 6), ([most, most], 6)] {
-            let (shares, cost) =
-                release_through(&mut backend.dealer(), &backend, &input, &release, &draws).unwrap();
+            let (shares, cost) = release_through(
+                &mut backend.dealer(),
+                &backend,
+                &input,
+                &release,
+                &draws,
+                false,
+            )
+            .unwrap();
             assert_eq!((shares.bound(), cost.released), (wanted, wanted));
             assert_eq!(cost.resize_shuffle.is_none(), wanted == 6);
             assert_eq!(rows_of(&shares), expected_rows(6));
@@ -525,8 +650,15 @@ mod tests {
         let backend = ShamirBackend::new_seeded(3, 11).unwrap();
         let release = release(24);
         let input = candidates(&backend, 12);
-        let (shares, _) =
-            release_through(&mut backend.dealer(), &backend, &input, &release, &[3, 4]).unwrap();
+        let (shares, _) = release_through(
+            &mut backend.dealer(),
+            &backend,
+            &input,
+            &release,
+            &[3, 4],
+            false,
+        )
+        .unwrap();
         for (tag, limbs) in shares.slots() {
             for element in std::iter::once(tag).chain(limbs) {
                 assert!(element.windows(2).any(|pair| pair[0].y != pair[1].y));
@@ -719,6 +851,7 @@ mod tests {
             &input,
             &release(24),
             &[1, 1],
+            false,
         )
         .unwrap_err();
         assert!(err.to_string().contains("neither 0 nor 1"), "{err}");
@@ -735,8 +868,160 @@ mod tests {
         };
         let mut source = TamperingShuffleSource::new(backend.dealer(), tampering);
         let input = candidates(&backend, 6);
-        let err =
-            release_through(&mut source, &backend, &input, &release(24), &[1, 2]).unwrap_err();
+        let err = release_through(&mut source, &backend, &input, &release(24), &[1, 2], false)
+            .unwrap_err();
         assert!(err.to_string().contains("do not add up"), "{err}");
+    }
+
+    #[test]
+    fn a_dealer_free_release_creates_no_dealer_and_adds_every_draw() {
+        for n in [3usize, 5] {
+            let (join, [left, right], mut plan) = join_case(n);
+            plan.widths = PayloadWidths::declare(2, 5).unwrap();
+            let (padded, _) = join.fully_oblivious_batched_join(&left, &right, 9).unwrap();
+            let mut ledger = ledger(1);
+            let mut source = CoinTossRandomness::new(n).unwrap();
+            dealer_mints::reset();
+            draws::take();
+            let (noised, cost) = join
+                .dp_batched_join_through(&mut source, &mut ledger, &left, &right, &plan)
+                .unwrap();
+            assert_eq!(dealer_mints::count(), 0);
+            assert_eq!(noised, padded);
+            let drawn = draws::take();
+            assert_eq!(drawn.len(), n / 2 + 1);
+            assert_eq!(cost.released as u64, 2 + drawn.iter().sum::<u64>());
+            let proofs = cost.bit_proofs.unwrap();
+            assert_eq!(proofs.sharings, cost.padding_slots + 2 * drawn.len());
+            assert_eq!(proofs.opens, 1 + 2 * drawn.len());
+            // An empty budget stops this variant too, before anything is drawn.
+            let mut counting = DrawCountingSource::new(&mut source);
+            let refused =
+                join.dp_batched_join_through(&mut counting, &mut ledger, &left, &right, &plan);
+            assert!(refused.unwrap_err().to_string().contains("privacy budget"));
+            assert_eq!((counting.draws(), draws::take().len()), (0, 0));
+        }
+    }
+
+    #[test]
+    fn own_candidates_can_be_released_through_a_source() {
+        let backend = ShamirBackend::new_seeded(3, 9).unwrap();
+        let input = candidates(&backend, 6);
+        let mut plan = release(14);
+        plan.widths = PayloadWidths::declare(1, 6).unwrap();
+        let mut ledger = ledger(2);
+        let mut source = CoinTossRandomness::new(3).unwrap();
+        let vars = vec![Variable::new_unchecked("x")];
+        dealer_mints::reset();
+        let (result, cost) =
+            dp_join_output_through(&mut source, &backend, &mut ledger, &input, &plan, vars)
+                .unwrap();
+        assert_eq!(dealer_mints::count(), 0);
+        assert_eq!(result.rows, expected_rows(6));
+        assert!(cost.bit_proofs.is_some());
+        assert_eq!(charged(&ledger), 1);
+        // The entry point without a source stays as it was: no proofs.
+        let (_, cost) = dp_set_output_to_recipient(&backend, &mut ledger, &input, &plan).unwrap();
+        assert_eq!(cost.bit_proofs, None);
+    }
+
+    #[test]
+    fn a_source_for_another_federation_is_refused_free_of_charge() {
+        let (join, [left, right], plan) = join_case(3);
+        let mut ledger = ledger(1);
+        let mut other = CoinTossRandomness::new(5).unwrap();
+        draws::take();
+        let input = candidates(join.backend(), 6);
+        let errors = [
+            join.dp_batched_join_through(&mut other, &mut ledger, &left, &right, &plan)
+                .map(|_| ()),
+            dp_set_output_to_recipient_through(
+                &mut other,
+                join.backend(),
+                &mut ledger,
+                &input,
+                &release(9),
+            )
+            .map(|_| ()),
+        ];
+        for error in errors {
+            let error = error.unwrap_err().to_string();
+            assert!(error.contains("the randomness source reports"), "{error}");
+        }
+        assert_eq!((charged(&ledger), draws::take().len()), (0, 0));
+    }
+
+    #[test]
+    fn a_source_that_cannot_share_own_values_fails_after_the_charge() {
+        let backend = ShamirBackend::new_seeded(3, 9).unwrap();
+        let input = candidates(&backend, 3);
+        let mut ledger = ledger(1);
+        let mut prss = crate::prss::PrssRandomness::with_simulated_setup(3).unwrap();
+        let plan = release(9);
+        let result =
+            dp_set_output_to_recipient_through(&mut prss, &backend, &mut ledger, &input, &plan);
+        assert!(matches!(result, Err(MpcError::NotYetImplemented { .. })));
+        assert_eq!(charged(&ledger), 1);
+    }
+
+    #[test]
+    fn a_padding_value_that_is_not_a_bit_stops_the_release_before_the_size_is_opened() {
+        // The sharing of the first padding bit is moved by 1. The bound is small enough that the
+        // size would be clamped, so no slot bit would ever be opened.
+        struct Wrong {
+            inner: crate::shamir::ShamirDealer,
+            shuffles: usize,
+            shuffled: bool,
+        }
+        impl DistributedRandomness for Wrong {
+            fn randomness_model(&self) -> crate::randomness::RandomnessModel {
+                self.inner.randomness_model()
+            }
+            fn parties(&self) -> usize {
+                self.inner.parties()
+            }
+            fn threshold(&self) -> usize {
+                self.inner.threshold()
+            }
+            fn shared_mask(&mut self) -> Result<Vec<Share>, MpcError> {
+                self.inner.shared_mask()
+            }
+            fn shared_nonzero_mask(&mut self) -> Result<Vec<Share>, MpcError> {
+                self.inner.shared_nonzero_mask()
+            }
+            fn vss_own_input(&mut self, secret: Fp) -> Result<Vec<Share>, MpcError> {
+                let shares = self.inner.vss_own_input(secret)?;
+                if std::mem::take(&mut self.shuffled) {
+                    // Every draw is at least 1 in this test, so the first bit is 1.
+                    return Ok(shamir::add_constant(&shares, Fp::one()));
+                }
+                Ok(shares)
+            }
+            fn oblivious_shuffle(
+                &mut self,
+                col: SecretColumn,
+            ) -> Result<(SecretColumn, ShuffleCost), MpcError> {
+                self.shuffles += 1;
+                self.shuffled = self.shuffles == 1;
+                self.inner.oblivious_shuffle(col)
+            }
+        }
+        let backend = ShamirBackend::new_seeded(3, 9).unwrap();
+        let input = candidates(&backend, 3);
+        let plan = release(3);
+        let run = |proved| {
+            let mut source = Wrong {
+                inner: backend.dealer(),
+                shuffles: 0,
+                shuffled: false,
+            };
+            release_through(&mut source, &backend, &input, &plan, &[2, 2], proved)
+        };
+        // Without the proofs nobody notices.
+        assert_eq!(run(false).unwrap().1.released, 3);
+        match run(true) {
+            Err(MpcError::Tampered { cheaters, .. }) => assert_eq!(cheaters, [1]),
+            other => panic!("{:?}", other.map(|_| ())),
+        }
     }
 }

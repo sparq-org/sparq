@@ -80,6 +80,21 @@ fn native_boot_refuses_invalid_lock_wait_values() {
     }
 }
 
+#[cfg(feature = "sparql-endpoint")]
+#[test]
+fn native_boot_refuses_an_out_of_range_query_barrier() {
+    for (value, refusal) in [
+        ("0", "must be a positive integer"),
+        ("2000", "must be positive and less than 2000 ms"),
+    ] {
+        Process::start(
+            env!("CARGO_BIN_EXE_sparq-lws-core"),
+            &[("SOLID_SERVER_LWS_SPARQL_BARRIER_MS", value)],
+        )
+        .assert_boot_refusal(format!("SOLID_SERVER_LWS_SPARQL_BARRIER_MS {refusal}"));
+    }
+}
+
 #[cfg(not(feature = "blob-object"))]
 #[test]
 fn native_boot_refuses_object_url_without_feature_before_creating_data() {
@@ -231,6 +246,54 @@ fn native_server_drains_on_terminate_and_interrupt() {
         assert!(dir.0.join("index").is_dir());
         for path in ["blobs/objects", "blobs/pool", "blobs/tmp"] {
             assert!(dir.0.join(path).is_dir(), "missing {path}");
+        }
+    }
+}
+
+/// Other users' access to an existing data directory is reported once and left as it is; group
+/// access (a Kubernetes volume root with `fsGroup`) is not reported.
+#[cfg(all(target_os = "linux", feature = "embedded-sparq", feature = "blob-fs"))]
+#[test]
+fn boot_warns_when_other_users_can_access_an_existing_data_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Directory::new();
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    for (existing, expected, warnings) in [
+        (None, 0o700, 0),
+        (Some(0o700), 0o700, 0),
+        (Some(0o2770), 0o2770, 0),
+        (Some(0o755), 0o755, 1),
+        (Some(0o701), 0o701, 1),
+    ] {
+        let data = dir
+            .0
+            .join(format!("parent-{expected:o}-{}/data", existing.is_some()));
+        if let Some(bits) = existing {
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::set_permissions(&data, std::fs::Permissions::from_mode(bits)).unwrap();
+        }
+        let mut process = Process::start(
+            env!("CARGO_BIN_EXE_sparq-lws-core"),
+            &[("SOLID_SERVER_DATA_DIR", data.to_str().unwrap())],
+        );
+        process.wait_signal_handlers();
+        process.signal("-TERM");
+        let output = process.finish();
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(0), "{log}");
+        assert_eq!(
+            log.matches("is accessible by other users").count(),
+            warnings,
+            "{existing:?}: {log}"
+        );
+        assert_eq!(mode(&data), expected);
+        if existing.is_none() {
+            assert_eq!(mode(data.parent().unwrap()), 0o700, "missing parent");
+        }
+        // Shutdown compacted the index into a new directory.
+        for plane in ["index", "blobs"] {
+            assert_eq!(mode(&data.join(plane)) & 0o777, 0o700, "{plane}");
         }
     }
 }

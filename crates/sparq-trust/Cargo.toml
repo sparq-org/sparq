@@ -35,15 +35,13 @@ rustdoc-args = ["--cfg", "docsrs"]
 # property G6 of research/solid-trust-graph-authz-design.md §2.2). It depends only on
 # what the admission gate needs — RDFC-1.0 canon, the issuer-sig primitive, the SHACL
 # validator, the N3 reasoner, and the shipped sparq-solid materialiser.
-# DEFAULT-OFF features. The crate stays lean by default; `did` pulls the only extra
-# dependency (`serde_json`, used solely to parse a fetched `did:web` DID document) and
-# is OFF unless a caller explicitly opts in (sq-pfae.3). The `did:key`/`did:web` self-
-# certifying decode (multibase/multicodec/base58/varint) is dependency-free hand-rolled,
-# so the feature's whole cost is the JSON parser for the optional `did:web` path.
+# DEFAULT-OFF features. The crate stays lean by default; `did` pulls `sparq-vc`,
+# whose `did:web` resolver checks the fetched DID document, and is OFF unless a caller
+# explicitly opts in (sq-pfae.3).
 [features]
 default = []
 # DID resolution + issuer-key binding (`did:key` offline self-cert + pluggable `did:web`).
-did = ["dep:serde_json"]
+did = ["dep:sparq-vc"]
 # sq-pfae.5 — the trust-document STORAGE/AUTHORING model: server-wide vs
 # per-`.acr` documents (per-`.acr` NARROWS, never broadens), monotone document
 # versioning + revocation, and the admission cache key (evidence hash + policy version)
@@ -162,9 +160,9 @@ sparq-zk = { path = "../sparq-zk", version = "0.1.10" }
 # The `forShape` statement-type primitive (forPredicate desugars to it; step 3).
 sparq-shacl = { path = "../sparq-shacl", version = "0.1.10", default-features = false }
 oxrdf.workspace = true
-# OPTIONAL — `did` feature only. Parses a fetched `did:web` DID document (JSON). The
-# `did:key` path needs no JSON; the default build pulls neither.
-serde_json = { version = "1", optional = true }
+# OPTIONAL — `did` feature only. DID URL syntax and the `did:web` document checks, shared
+# with the W3C Data Integrity suites.
+sparq-vc = { path = "../sparq-vc", version = "0.1.10", optional = true, features = ["did-web"] }
 # OPTIONAL — `status-list-flate2` feature only. The built-in GZIP decoder for the
 # spec-mandated GZIP `encodedList` payload (`sq-pfae.7`). The plain `status-list` feature is
 # dependency-free over a caller-supplied decoder; the default build pulls neither.

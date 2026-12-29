@@ -10,9 +10,10 @@
 //   R1 ⊑ ¬R2  ⇒  violation CQ   q() ← R1(x,y), R2(x,y)  (some pair in both R1 and R2)
 //
 // each violation CQ is rewritten with the EXISTING PerfectRef saturation (`perfect_ref`) under
-// the captured POSITIVE inclusions, and the resulting boolean UCQ is evaluated over the given
+// the captured POSITIVE inclusions. All completed UCQs share one hash index over the given
 // triples (the ABox read off the data — an `rdf:type` triple is a class assertion, any other
-// triple a role assertion). The KB is INCONSISTENT iff some violation UCQ has a nonempty answer.
+// triple a role assertion). A match proves inconsistency. Exceeding MAX_REWRITING_CQS
+// leaves that axiom undecided, so the sweep continues to check the others.
 //
 // # Soundness of `Inconsistent` (holds at ANY capture level)
 //
@@ -65,8 +66,9 @@
 // in db(A), and the canonical model of the positive inclusions is a model of the whole captured
 // KB — `Consistent`. That argument needs EVERY axiom captured: `fully_captured()` must hold
 // (nothing skipped or unrecognised) AND every negative axiom must be structurally in `neg_incl`
-// (`consistency_uncaptured == 0`). A KB failing either stays `Unknown` — fail-closed, NEVER
-// silently assumed consistent.
+// (`consistency_uncaptured == 0`). The queries compare literals as terms, so literals must also
+// be known to have values, and different ones where that matters (`literals_may_clash`). A KB
+// failing any of these stays `Unknown` — fail-closed, NEVER silently assumed consistent.
 //
 // (DL-Lite_F/A functionality assertions — not in OWL 2 QL — reach neither bucket: extraction
 // counts `owl:FunctionalProperty` typings in `unrecognised_schema`, blocking `fully_captured()`.)
@@ -83,7 +85,9 @@
 
 use crate::dllite::{Basic, NegativeInclusion, Role, TBox};
 use crate::perfectref::{perfect_ref, Atom, Cq, Term};
-use oxrdf::{NamedOrBlankNode, Term as RdfTerm, Triple};
+use crate::MAX_REWRITING_CQS;
+use oxrdf::vocab::{rdf, xsd};
+use oxrdf::{Literal, NamedNodeRef, NamedOrBlankNode, Term as RdfTerm, TermRef, Triple};
 use rustc_hash::FxHashMap;
 
 /// The verdict of [`check_consistency`]: definitive where the captured fragment supports it,
@@ -92,14 +96,15 @@ use rustc_hash::FxHashMap;
 pub enum QlConsistency {
     /// The KB is satisfiable. Returned ONLY when the TBox is `fully_captured()` AND every
     /// negative axiom was structurally captured (`consistency_uncaptured == 0`) AND no
-    /// violation query matched — the completeness argument in the module header applies.
+    /// violation query matched AND no literal is left unchecked — the completeness argument in
+    /// the module header applies. The KB must follow the rule of OWL 2 DL that classes contain
+    /// individuals only: literals that a class axiom puts in a class are compared as terms.
     Consistent,
     /// The KB is unsatisfiable: the carried negative inclusion's violation query (rewritten
     /// under the positive inclusions) matched the data. Sound at ANY capture level
     /// (monotonicity). Everything is entailed from an inconsistent KB.
     Inconsistent(QlViolation),
-    /// No violation was found, but the captured fragment cannot support a `Consistent` claim.
-    /// Fail-closed: an uncaptured axiom could make the KB inconsistent.
+    /// No violation was found, but incomplete capture or checking prevents a verdict.
     Unknown(QlConsistencyGap),
 }
 
@@ -124,12 +129,18 @@ pub enum QlConsistencyGap {
         unrecognised_schema: usize,
     },
     /// Some consistency-relevant axiom was not structurally captured into `TBox::neg_incl`
-    /// (a NAMED-subject `owl:complementOf`, or a disjointness / subClassOf-complement with a
-    /// non-basic operand) — its violations are not covered by the composed queries.
+    /// (a NAMED-subject `owl:complementOf`, a disjointness / subClassOf-complement with a
+    /// non-basic operand, a datatype as a range) — its violations are not covered by the
+    /// composed queries.
     UncapturedNegativeAxioms {
         /// `TBox::consistency_uncaptured`.
         uncaptured: usize,
     },
+    /// A literal may be ill-typed, or a subject has two literals that may be one value while
+    /// some properties are disjoint. The violation queries compare literals as terms only.
+    UncheckedLiterals,
+    /// At least one violation query exceeded [`MAX_REWRITING_CQS`].
+    RewritingTooLarge,
 }
 
 /// Check DL-Lite_R KB consistency over `kb` (schema + data triples together, as extraction
@@ -140,15 +151,30 @@ pub fn check_consistency(kb: &[Triple]) -> QlConsistency {
 
 /// Check DL-Lite_R KB consistency with an already-extracted `tbox` (which MUST come from
 /// `TBox::extract` over the same `kb` — the verdict is only meaningful for the extraction's
-/// own accounting). See the module header for the soundness/completeness argument.
+/// own accounting). Each violation query gets its own [`MAX_REWRITING_CQS`] budget.
+/// If any exceeds it, the verdict is unknown unless another violation is found.
 pub fn check_consistency_with(tbox: &TBox, kb: &[Triple]) -> QlConsistency {
+    check_with_limit(tbox, kb, MAX_REWRITING_CQS)
+}
+
+fn check_with_limit(tbox: &TBox, kb: &[Triple], limit: usize) -> QlConsistency {
+    let mut too_large = false;
+    let mut index = None;
     // Violation sweep FIRST: `Inconsistent` is sound at any capture level (monotonicity), so
     // a partially-captured KB can still get a definitive INCONSISTENT verdict.
     for ni in &tbox.neg_incl {
-        let ucq = perfect_ref(violation_atoms(ni), Vec::new(), tbox);
-        if ucq.iter().any(|cq| cq_nonempty(cq, kb)) {
+        let start = Cq::new(violation_atoms(ni), Vec::new());
+        let Ok(ucq) = perfect_ref([start], tbox, limit) else {
+            too_large = true;
+            continue;
+        };
+        let index = index.get_or_insert_with(|| Index::new(kb));
+        if ucq.iter().any(|cq| index.nonempty(cq)) {
             return QlConsistency::Inconsistent(QlViolation { axiom: ni.clone() });
         }
+    }
+    if too_large {
+        return QlConsistency::Unknown(QlConsistencyGap::RewritingTooLarge);
     }
     // No violation found. `Consistent` needs the completeness argument, which needs total
     // capture — otherwise fail-closed `Unknown`.
@@ -163,7 +189,71 @@ pub fn check_consistency_with(tbox: &TBox, kb: &[Triple]) -> QlConsistency {
             uncaptured: tbox.consistency_uncaptured,
         });
     }
+    if literals_may_clash(tbox, kb) {
+        return QlConsistency::Unknown(QlConsistencyGap::UncheckedLiterals);
+    }
     QlConsistency::Consistent
+}
+
+/// Whether a literal may be ill-typed, or disjoint properties may give a subject one value
+/// under two spellings. The violation queries compare literals as terms and see neither.
+fn literals_may_clash(tbox: &TBox, kb: &[Triple]) -> bool {
+    let disjoint_roles = tbox
+        .neg_incl
+        .iter()
+        .any(|ni| matches!(ni, NegativeInclusion::Role(a, b) if a != b));
+    // Different terms have different values if they are all strings or language-tagged.
+    let plain = |l: &Literal| l.language().is_some() || l.datatype() == xsd::STRING;
+    let mut seen: FxHashMap<&NamedOrBlankNode, (&Literal, bool)> = FxHashMap::default();
+    kb.iter().any(|t| {
+        let RdfTerm::Literal(l) = &t.object else {
+            return false;
+        };
+        let has_value = if plain(l) {
+            l.value().chars().all(is_xml_char)
+        } else {
+            is_well_typed(l)
+        };
+        if !has_value {
+            return true;
+        }
+        let (first, all_plain) = seen.entry(&t.subject).or_insert((l, true));
+        *all_plain &= plain(l);
+        disjoint_roles && *first != l && !*all_plain
+    })
+}
+
+/// Whether XSD allows a character in a string.
+fn is_xml_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | ' '..='\u{FFFD}' | '\u{10000}'..)
+}
+
+/// Whether a typed literal is known to have a value. Datatypes that are not listed are not
+/// checked.
+fn is_well_typed(l: &Literal) -> bool {
+    let value = l.value();
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let unsigned = |s: &'_ str| s.strip_prefix(['+', '-']).unwrap_or(s).to_owned();
+    let decimal = |s: &str| {
+        let (whole, fraction) = s.split_once('.').unwrap_or((s, ""));
+        digits(whole) && digits(fraction) && !(whole.is_empty() && fraction.is_empty())
+    };
+    let datatype = l.datatype();
+    if datatype == xsd::INTEGER {
+        let number = unsigned(value);
+        !number.is_empty() && digits(&number)
+    } else if datatype == xsd::DECIMAL {
+        decimal(&unsigned(value))
+    } else if datatype == xsd::DOUBLE || datatype == xsd::FLOAT {
+        let (mantissa, exponent) = value.split_once(['e', 'E']).unwrap_or((value, "0"));
+        let exponent = unsigned(exponent);
+        matches!(value, "INF" | "-INF" | "NaN")
+            || (decimal(&unsigned(mantissa)) && !exponent.is_empty() && digits(&exponent))
+    } else if datatype == xsd::BOOLEAN {
+        matches!(value, "true" | "false" | "1" | "0")
+    } else {
+        false
+    }
 }
 
 /// The violation CQ body of one negative inclusion (boolean query — empty answer tuple).
@@ -224,6 +314,108 @@ fn role_atom_forward(r: &Role, s: Term, o: Term) -> Atom {
     }
 }
 
+// Class membership is a predicate/object lookup on rdf:type. Keeping the full
+// pair key also avoids scanning a high-degree subject for every role join.
+type Key<'a> = (&'a str, Option<TermRef<'a>>, Option<TermRef<'a>>);
+struct Index<'a>(FxHashMap<Key<'a>, Vec<&'a Triple>>);
+
+impl<'a> Index<'a> {
+    fn new(kb: &'a [Triple]) -> Self {
+        let mut index = Self(FxHashMap::default());
+        for t in kb {
+            for s in [None, Some(TermRef::from(t.subject.as_ref()))] {
+                for o in [None, Some(t.object.as_ref())] {
+                    index
+                        .0
+                        .entry((t.predicate.as_str(), s, o))
+                        .or_default()
+                        .push(t);
+                }
+            }
+        }
+        index
+    }
+
+    fn nonempty(&self, cq: &Cq) -> bool {
+        self.sat(
+            &mut cq.atoms.iter().collect::<Vec<_>>(),
+            &mut FxHashMap::default(),
+        )
+    }
+
+    fn sat<'q>(
+        &self,
+        atoms: &mut [&'q Atom],
+        bindings: &mut FxHashMap<&'q Term, TermRef<'a>>,
+    ) -> bool {
+        let bound = |term: &'q Term| term.constant().or_else(|| bindings.get(term).copied());
+        let Some((i, _, rows)) = atoms
+            .iter()
+            .enumerate()
+            .map(|(i, atom)| {
+                let (p, s, o, unbound) = match atom {
+                    Atom::Class { class, arg } => {
+                        let s = bound(arg);
+                        (
+                            rdf::TYPE.as_str(),
+                            s,
+                            Some(NamedNodeRef::new_unchecked(class).into()),
+                            s.is_none(),
+                        )
+                    }
+                    Atom::Role { role, s, o } => {
+                        let (s, o) = if role.inverse {
+                            (bound(o), bound(s))
+                        } else {
+                            (bound(s), bound(o))
+                        };
+                        (role.iri.as_str(), s, o, s.is_none() && o.is_none())
+                    }
+                };
+                let rows = self.0.get(&(p, s, o)).map_or(&[][..], Vec::as_slice);
+                (i, unbound, rows)
+            })
+            .min_by_key(|(_, unbound, rows)| (*unbound, rows.len()))
+        else {
+            return true;
+        };
+
+        atoms.swap(0, i);
+        let atom = atoms[0];
+        for t in rows {
+            let mut values = [TermRef::from(t.subject.as_ref()), t.object.as_ref()];
+            if matches!(atom, Atom::Role { role, .. } if role.inverse) {
+                values.swap(0, 1);
+            }
+            let mut undo = [None; 2];
+            let matched = atom
+                .terms()
+                .zip(values)
+                .zip(&mut undo)
+                .all(|((term, value), slot)| {
+                    if term.constant().is_some() {
+                        return true; // already matched by the index
+                    }
+                    if let Some(previous) = bindings.get(term) {
+                        return *previous == value;
+                    }
+                    bindings.insert(term, value);
+                    *slot = Some(term);
+                    true
+                });
+            if matched && self.sat(&mut atoms[1..], bindings) {
+                return true;
+            }
+            for key in undo.into_iter().flatten() {
+                bindings.remove(key);
+            }
+        }
+        false
+    }
+}
+
+// Reference scan retained for the indexed evaluator differential.
+#[cfg(test)]
 /// A binding key: named variables and `Unbound` ids are BOTH joinable positions (an `Unbound`
 /// id can be shared after emit-side blank-node lifting or a reduce unification, so repeated
 /// ids must bind consistently — mirroring `emit::cq_to_bgp`'s one-variable-per-id rule).
@@ -233,6 +425,7 @@ enum BindKey {
     Unbound(u32),
 }
 
+#[cfg(test)]
 /// Boolean evaluation: does `cq` (all variables existential) have a match in `kb`? Plain
 /// backtracking join, linear scan per atom — violation CQs have ≤ 2 atoms and this runs on
 /// consistency checks, not the query hot path.
@@ -241,6 +434,7 @@ fn cq_nonempty(cq: &Cq, kb: &[Triple]) -> bool {
     sat(&cq.atoms, 0, kb, &mut binding)
 }
 
+#[cfg(test)]
 fn sat(atoms: &[Atom], i: usize, kb: &[Triple], binding: &mut FxHashMap<BindKey, RdfTerm>) -> bool {
     let Some(atom) = atoms.get(i) else {
         return true; // every atom matched
@@ -283,6 +477,7 @@ fn sat(atoms: &[Atom], i: usize, kb: &[Triple], binding: &mut FxHashMap<BindKey,
     false
 }
 
+#[cfg(test)]
 fn subject_term(s: &NamedOrBlankNode) -> RdfTerm {
     match s {
         NamedOrBlankNode::NamedNode(n) => RdfTerm::NamedNode(n.clone()),
@@ -290,6 +485,7 @@ fn subject_term(s: &NamedOrBlankNode) -> RdfTerm {
     }
 }
 
+#[cfg(test)]
 /// Match one atom-term against one data term, extending `binding` (recording insertions in
 /// `undo` so the caller can backtrack). Constants/literals are rigid; variables and `Unbound`
 /// ids bind-or-compare.
@@ -303,12 +499,7 @@ fn match_term(
         Term::Const(iri) => {
             return matches!(val, RdfTerm::NamedNode(n) if n.as_str() == iri);
         }
-        Term::Lit(lv, ld, lang) => {
-            return matches!(val, RdfTerm::Literal(l)
-                if l.value() == lv
-                    && l.datatype().as_str() == ld
-                    && l.language() == lang.as_deref());
-        }
+        Term::Lit(lit) => return matches!(val, RdfTerm::Literal(l) if l == &lit.0),
         Term::Var(v) => BindKey::Var(v.clone()),
         Term::Unbound(id) => BindKey::Unbound(*id),
     };
@@ -340,6 +531,91 @@ mod tests {
     const DISJOINT: &str = "http://www.w3.org/2002/07/owl#disjointWith";
     const PROP_DISJOINT: &str = "http://www.w3.org/2002/07/owl#propertyDisjointWith";
     const COMPLEMENT: &str = "http://www.w3.org/2002/07/owl#complementOf";
+
+    #[test]
+    fn violation_limit_is_unknown_unless_a_different_axiom_is_violated() {
+        let mut kb = vec![
+            triple("urn:A", DISJOINT, "urn:B"),
+            triple("urn:C", SUBCLASS, "urn:A"),
+            triple("urn:p", PROP_DISJOINT, "urn:q"),
+            triple("urn:x", "urn:p", "urn:y"),
+        ];
+        assert_eq!(
+            check_with_limit(&TBox::extract(&kb), &kb, 1),
+            QlConsistency::Unknown(QlConsistencyGap::RewritingTooLarge)
+        );
+        kb.push(triple("urn:x", "urn:q", "urn:y"));
+        let tbox = TBox::extract(&kb);
+        assert_eq!(
+            check_with_limit(&tbox, &kb, 1),
+            QlConsistency::Inconsistent(QlViolation {
+                axiom: tbox.neg_incl[1].clone()
+            })
+        );
+    }
+
+    #[test]
+    fn large_disjoint_classes_and_roles_with_one_high_degree_subject() {
+        let mut kb = vec![
+            triple("urn:A", DISJOINT, "urn:B"),
+            triple("urn:p", PROP_DISJOINT, "urn:q"),
+        ];
+        for i in 0..40_000 {
+            for (class, p) in [("urn:A", "urn:p"), ("urn:B", "urn:q")] {
+                let id = format!("{class}{i}");
+                kb.push(triple(&id, RDF_TYPE, class));
+                kb.push(Triple::new(
+                    iri("urn:s"),
+                    iri(p),
+                    Literal::new_simple_literal(id),
+                ));
+            }
+        }
+        assert_eq!(check_consistency(&kb), QlConsistency::Consistent);
+    }
+
+    #[test]
+    fn indexed_joins_agree_with_scan_on_small_random_graphs() {
+        let mut seed = 0x2057u32;
+        let mut pick = |n| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) as usize % n
+        };
+        let roles = [Role::named("urn:p"), Role::named("urn:q").inv()];
+        let concepts = [
+            Basic::Class("urn:A".into()),
+            Basic::Class("urn:B".into()),
+            Basic::Exists(roles[0].clone()),
+            Basic::Exists(roles[1].clone()),
+        ];
+        for _ in 0..128 {
+            let mut kb = vec![
+                triple("urn:p", DOMAIN, "urn:A"),
+                triple("urn:q", SUBPROP, "urn:p"),
+            ];
+            for _ in 0..pick(16) {
+                let s = format!("urn:{}", pick(5));
+                let p = [RDF_TYPE, "urn:p", "urn:q"][pick(3)];
+                let o = if p == RDF_TYPE {
+                    ["urn:A", "urn:B"][pick(2)].to_owned()
+                } else {
+                    format!("urn:{}", pick(5))
+                };
+                kb.push(triple(&s, p, &o));
+            }
+            let index = Index::new(&kb);
+            let tbox = TBox::extract(&kb);
+            for ni in [
+                NegativeInclusion::Concept(concepts[pick(4)].clone(), concepts[pick(4)].clone()),
+                NegativeInclusion::Role(roles[pick(2)].clone(), roles[pick(2)].clone()),
+            ] {
+                let start = Cq::new(violation_atoms(&ni), vec![]);
+                for cq in perfect_ref([start], &tbox, MAX_REWRITING_CQS).unwrap() {
+                    assert_eq!(index.nonempty(&cq), cq_nonempty(&cq, &kb), "{cq:?} {kb:?}");
+                }
+            }
+        }
+    }
 
     // Direct violation: an individual asserted into two disjoint classes.
     #[test]

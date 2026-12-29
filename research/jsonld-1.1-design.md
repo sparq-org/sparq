@@ -250,8 +250,9 @@ ratcheted lane when this lands.
 5. **Differential lane** oxjsonld ↔ native toRdf (§3.3).
 6. **pyld faithfulness lane**: CI job (python, pinned pyld) re-expands sparq's
    compacted/framed outputs for the whole corpus and diffs against sparq's own expansion
-   — catches self-reparse blind spots by construction. Advisory first, ratcheted once
-   stable. Local `cargo test` stays hermetic (lane is CI-only, env-gated).
+   — catches self-reparse blind spots by construction. Ratcheted against a list of known
+   differences, each with its reason. Local `cargo test` stays hermetic (lane is CI-only:
+   ci.yml `jsonld-conformance`, `crates/sparq-jsonld/tests/pyld/`).
 7. Feature `jsonld-suite` grows forwards to `sparq-jsonld` + its `html` feature; skip
    accounting stays honest (per-reason skip counts printed by the runner).
 

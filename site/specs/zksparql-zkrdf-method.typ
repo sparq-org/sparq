@@ -356,6 +356,7 @@ of solutions at every point of an evaluation, whatever the join order.
 - An integer operand or result of arithmetic or of a function, or the result of a cast to `xsd:integer`, leaves −2^63…2^63−1, or the
   digits of a decimal operand or result, read as one integer without the point, leave −2^127…2^127−1.
 V MUST complete Evaluate View in every other case, except at a limit of the implementation on working memory or on the nesting depth of the algebra, which its implementation report states.
+A limit that depends on the query alone MAY also make `Supports` fail with this error.
 
 #rid("ZKRDF-44") P SHOULD output only proofs whose masked views have an evaluation size of at most 100,000 and, in compact matches, meet none of the cases of #rref("ZKRDF-43").
 
@@ -568,7 +569,7 @@ span    ::= plain "-" plain
   #dfn[range comparison].
 - An `Extend` of an IRI or a literal binds this constant. Every other expression of an `Extend` is a visible expression. Admit has to succeed for it with
   R={S} or with R={}. If only the second succeeds, the `Extend` is #dfn[numeric].
-- A query with a visible expression has no `HAVING` clause, and each `VERSION` that it declares is `"1.2"` or `"1.2-basic"`.
+- A query with a visible expression has no `HAVING` clause.
 
 A query IRI, or a query literal, whose IRI or lexical form has n bytes has the #dfn[size] `1+floor(n/128)`. A variable has the greatest
 size of its values from `Values` cells, taking a term form of n bytes as above and `UNDEF` as 1, and from `Extend` expressions, or 1 if
@@ -576,7 +577,7 @@ there is none. `IF` has the greater size of its branches. `STR`, `LANG`, `DATATY
 `SUBSTR` have the size of their first argument, `CONCAT` 1 plus the sum of the sizes of its arguments, `ENCODE_FOR_URI(e)` three times
 the size of e, and `REPLACE(e,p,l)` the size of e times the larger of 1 and the byte length of l. Every other expression has size 1. The
 #dfn[work] of a query is the sum of the sizes of its visible expressions and all their subexpressions, except the literals p and l of
-`REGEX`, `REPLACE` and `LANGMATCHES`, plus for each `REGEX(e,p)` the size of e times the byte length of p.
+`REGEX`, `REPLACE` and `LANGMATCHES`, plus for each `REGEX(e,p)` the size of e times the byte length of p. Here `a != b` stands for `!(a = b)` and `NOT IN` for the negation of `IN`.
 
 Compute Intervals and range keys take only range comparisons. In the other sections a compared variable of compact matches is the
 variable of a range comparison.
@@ -584,7 +585,7 @@ variable of a range comparison.
 Evaluate View step 1 evaluates each visible expression where it occurs, by Definition 2 of #cite("ZKSPARQL-ANSWERS") and with the
 extension of #mreq("VCQ-ANS-7") that compares `xsd:dateTimeStamp` as `xsd:dateTime`. A placeholder is a blank node there. Language tags
 of query constants are lowercased first. A cast to `xsd:boolean` or `xsd:integer` returns the canonical lexical form #cite("XMLSCHEMA11-2")
-of its value, after leading and trailing white space is removed from an `xsd:string` argument. The comparisons E1 and E2 raise errors.
+of its value, after leading and trailing white space is removed from an `xsd:string` argument. E1 and E2 raise errors.
 
 - *E1.* `=`, `!=`, `IN` or `NOT IN` compares two literals that belong to two different groups. The groups are the numeric datatypes that
   #mreq("VCQ-ANS-7") recognizes, `xsd:string`, `xsd:boolean`, and the times `xsd:dateTime`, `xsd:dateTimeStamp` and `xsd:date`. A literal
@@ -1453,7 +1454,7 @@ precedes `frame(gdst)`.
 = Appendix B. Implementation status <sec-zkrdf-status>
 
 This section is non-normative. The crate `crates/sparq-zkrdf` and the adapter `proof-methods/answers` of the sparq repository
-implement ASK v1, ASK v3 and ordered matches at sparq main revision `73fa7e891`. Typed and compact matches are under development. #cite("ZKSPARQL-IMPL") records entry points and tests.
+implement the methods of Table 2 that are not superseded at sparq revision `8a2cd2a91`, which has not merged. The main branch has all of them except compact matches. #cite("ZKSPARQL-IMPL") records entry points and tests.
 
 = Appendix C. Requirement index <sec-zkrdf-req-index>
 

@@ -231,6 +231,7 @@ pub async fn admission_middleware(
     // stays taken while that work runs even after the request itself has timed out or gone away.
     let mut req = req;
     let slot = AdmissionSlot {
+        _drain: req.extensions().get().cloned(),
         _permit: Arc::new(permit),
     };
     req.extensions_mut().insert(slot.clone());
@@ -246,6 +247,7 @@ pub async fn admission_middleware(
 /// it finishes.
 #[derive(Clone)]
 pub struct AdmissionSlot {
+    _drain: Option<crate::drain::InFlight>,
     _permit: Arc<OwnedSemaphorePermit>,
 }
 

@@ -6,15 +6,13 @@
 // al., JAIR 2009; W3C OWL 2 Profiles §3). The POSITIVE inclusions PerfectRef rewrites with are:
 //
 //   B ⊑ A            a "basic concept" B on the left of a named class A
-//   R ⊑ S            role inclusion (incl. inverses, R ⊑ S⁻ etc.)
+//   B ⊑ ∃R           existential generator
+//   R ⊑ S            role inclusion (including inverses)
 //
-// where a basic concept B is one of:  A (named class) | ∃R | ∃R⁻  and a basic role R is a named
-// property P or its inverse P⁻. NEGATIVE inclusions (B1 ⊑ ¬B2, disjointness, R1 ⊑ ¬R2) and
-// functionality do NOT contribute to the certain-answer REWRITING of a positive CQ — they only
-// affect consistency — so they are extracted but recorded as ignored-for-rewriting, never
-// silently treated as positive (which would be unsound). The REWRITER never applies them; the
-// opt-in `ql-consistency` check (sq-p6yb7, src/consistency.rs) consumes the structurally
-// captured ones (`neg_incl`) to decide KB satisfiability by violation-query composition.
+// A basic concept B is a named class or an unqualified existential over a named role or
+// its inverse. Negative inclusions never generate answers. The consistency checker uses
+// them to test for violations. Only after a positive consistency verdict may a data-aware
+// rewrite discard bodies that require a violation.
 //
 // Extraction reads OWL axioms out of an RDF graph given as oxrdf triples. Only the QL fragment
 // is recognised; an axiom using a non-QL construct is COUNTED in `TBox::skipped` (the honest
@@ -78,6 +76,22 @@ const OWL_CHARACTERISTIC_TYPES: &[&str] = &[
     "IrreflexiveProperty",
 ];
 
+/// The built-in properties that hold between everything, and those that hold of nothing.
+const TOP_ROLES: [&str; 2] = ["topObjectProperty", "topDataProperty"];
+const BOTTOM_ROLES: [&str; 2] = ["bottomObjectProperty", "bottomDataProperty"];
+
+/// Whether an IRI names a datatype of the OWL 2 datatype map or `rdfs:Literal`.
+fn is_datatype(iri: &str) -> bool {
+    iri.starts_with("http://www.w3.org/2001/XMLSchema#")
+        || iri.strip_prefix(RDFS) == Some("Literal")
+        || iri
+            .strip_prefix(OWL)
+            .is_some_and(|n| matches!(n, "real" | "rational"))
+        || iri
+            .strip_prefix("http://www.w3.org/1999/02/22-rdf-syntax-ns#")
+            .is_some_and(|n| matches!(n, "langString" | "PlainLiteral" | "XMLLiteral"))
+}
+
 /// OWL 2 QL-legal `rdf:type` objects — entity-kind declarations that are metadata, not axioms.
 /// These are silently ignored (not counted in any tally). A purely QL-legal TBox that carries
 /// only these declarations (plus the recognised schema predicates) still yields
@@ -86,9 +100,34 @@ const OWL_LEGAL_DECL_TYPES: &[&str] = &[
     "Class",
     "ObjectProperty",
     "DatatypeProperty",
+    "AnnotationProperty",
     "NamedIndividual",
     "Ontology",
 ];
+
+// Declarations can follow their uses. A logical declaration takes precedence.
+fn annotation_only(triples: &[Triple]) -> FxHashSet<&str> {
+    let mut annotations = FxHashSet::default();
+    let mut logical = FxHashSet::default();
+    for t in triples {
+        if t.predicate.as_str() != rdf_type_str() {
+            continue;
+        }
+        if let (NamedOrBlankNode::NamedNode(p), Term::NamedNode(kind)) = (&t.subject, &t.object) {
+            match kind.as_str().strip_prefix(OWL) {
+                Some("AnnotationProperty") => {
+                    annotations.insert(p.as_str());
+                }
+                Some("ObjectProperty" | "DatatypeProperty") => {
+                    logical.insert(p.as_str());
+                }
+                _ => {}
+            }
+        }
+    }
+    annotations.retain(|p| !logical.contains(p));
+    annotations
+}
 
 /// A basic role: a named property, or its inverse. Equality/ordering is by IRI + direction so
 /// roles intern cleanly into the rewrite's working sets.
@@ -206,7 +245,8 @@ pub struct TBox {
     /// Count of axioms that used a construct OUTSIDE DL-Lite_R (and were therefore IGNORED for
     /// rewriting): qualified existentials, unionOf/intersection on the wrong side, cardinality,
     /// nominals, datatype constructs, `owl:equivalentClass` / `owl:equivalentProperty` with a
-    /// complex-expression object (not a named class/property), … Surfaced so a caller can report
+    /// complex-expression object (not a named class/property), an axiom about every individual
+    /// (`owl:Thing` or a top property on the left), an individual with an anonymous type, … Surfaced so a caller can report
     /// "n axioms outside the QL fragment were ignored". Never counts annotation triples or
     /// restriction sub-predicate triples (those are silently ignored as expected). See also
     /// `consistency_relevant` and `unrecognised_schema`.
@@ -217,13 +257,10 @@ pub struct TBox {
     /// a complement blank node shared by two subClassOf triples counts TWICE and its defining
     /// `owl:complementOf` triple counts zero), and one per `owl:complementOf` triple that does
     /// NOT define a consumed complement node (a named-subject `A owl:complementOf B`, an orphan,
-    /// or a malformed complement blank node). These do NOT contribute to the certain-answer
-    /// rewriting but ARE consistency-relevant. The REWRITER never applies them;
-    /// a non-zero count signals that the UCQ answers may under-approximate the certain answers
-    /// when the KB is inconsistent (an inconsistent KB certain-answers everything) — unless the
-    /// opt-in `ql-consistency` check (`check_consistency`, sq-p6yb7) proves the KB consistent.
-    /// Surfaced SEPARATELY from `skipped` so callers can reason about the consistency gap
-    /// independently of the "axiom outside QL" gap.
+    /// or a malformed complement blank node). `owl:Nothing` and the bottom properties count one
+    /// each if the graph mentions them, because each is disjoint with itself. A datatype
+    /// as a range counts one, uncaptured. Check consistency separately from positive
+    /// rewriting. An inconsistent graph entails every tuple.
     ///
     /// INVARIANT (sq-p6yb7): `consistency_relevant == neg_incl.len() + consistency_uncaptured`
     /// — every tallied negative axiom is either structurally captured or counted uncaptured.
@@ -232,7 +269,7 @@ pub struct TBox {
     /// resolved to basic concepts), `owl:propertyDisjointWith` (both operands named
     /// properties), and the subClassOf-complement shape `B1 rdfs:subClassOf [ owl:complementOf
     /// B2 ]` (both operands resolved to basic concepts). Input to the opt-in `ql-consistency`
-    /// violation-query composition; never applied by the rewriter. sq-p6yb7
+    /// violation queries and to disjointness pruning on a confirmed consistent graph.
     pub neg_incl: Vec<NegativeInclusion>,
     /// Count of consistency-relevant axioms that could NOT be structurally captured into
     /// `neg_incl`: every NAMED-subject `owl:complementOf` triple (an
@@ -267,6 +304,10 @@ impl TBox {
     /// - `A rdfs:subClassOf [ owl:onProperty R ; owl:someValuesFrom owl:Thing ]` → `A ⊑ ∃R`
     ///   (UNqualified existential — a QL-legal range generator);
     /// - `[ owl:onProperty R ; owl:someValuesFrom owl:Thing ] rdfs:subClassOf A` → `∃R ⊑ A`.
+    ///
+    /// Domain, range and subproperty axioms on annotation-only properties have no
+    /// logical effect. Distinct values for one restriction field invalidate every
+    /// axiom using that restriction. Each such axiom counts once in `skipped`.
     ///
     /// `owl:disjointWith`, `owl:propertyDisjointWith`, and `owl:complementOf` are counted in
     /// `consistency_relevant` (QL-legal but not used for rewriting — see `TBox::consistency_relevant`).
@@ -305,9 +346,17 @@ impl TBox {
         // `rdfs:subClassOf` RHS are here (see `index_complements`), which is exactly the set whose
         // tally moves from the `owl:complementOf` triple to the consuming subClassOf axiom.
         let complements = index_complements(triples);
+        let annotations = annotation_only(triples);
 
         for t in triples {
             let p = t.predicate.as_str();
+            if (p == domain() || p == range() || p == sub_property_of())
+                && (matches!(&t.subject, NamedOrBlankNode::NamedNode(n) if annotations.contains(n.as_str()))
+                    || (p == sub_property_of()
+                        && matches!(&t.object, Term::NamedNode(n) if annotations.contains(n.as_str()))))
+            {
+                continue;
+            }
             match p {
                 _ if p == sub_class_of() => {
                     tbox.add_subclass(&t.subject, &t.object, &restrictions, &complements);
@@ -393,24 +442,21 @@ impl TBox {
                     }
                 }
                 // sq-pbz04.3.3 — negative/disjointness axioms: QL-legal but
-                // consistency-relevant. Counted separately (never applied to the rewrite).
+                // consistency-relevant. Counted separately from positive inclusions.
                 // sq-p6yb7 — additionally STRUCTURALLY captured where both operands
                 // resolve to QL basic shapes, so the opt-in `ql-consistency` check can compose
                 // a violation query per axiom; unresolvable shapes go to
                 // `consistency_uncaptured` (fail-closed for CONSISTENT verdicts).
                 _ if p == disjoint_with() => {
-                    tbox.consistency_relevant += 1;
-                    let b1 = basic_of(&NodeKind::from_subject(&t.subject), &restrictions);
-                    let b2 =
-                        NodeKind::from_object(&t.object).and_then(|n| basic_of(&n, &restrictions));
-                    match (b1, b2) {
-                        (Some(b1), Some(b2)) => {
-                            tbox.neg_incl.push(NegativeInclusion::Concept(b1, b2));
-                        }
-                        _ => tbox.consistency_uncaptured += 1,
-                    }
+                    let lhs = NodeKind::from_subject(&t.subject);
+                    let rhs = NodeKind::from_object(&t.object);
+                    tbox.add_disjoint(&lhs, rhs.as_ref(), &restrictions);
                 }
                 _ if p == property_disjoint_with() => {
+                    if restrictions.uses_malformed(t) {
+                        tbox.skipped += 1;
+                        continue;
+                    }
                     tbox.consistency_relevant += 1;
                     match (role_of_subject(&t.subject), role_of_object(&t.object)) {
                         (Some(r1), Some(r2)) => {
@@ -438,6 +484,10 @@ impl TBox {
                         NodeKind::Blank(bn) if complements.contains_key(&bn)
                     );
                     if !consumed {
+                        if restrictions.uses_malformed(t) {
+                            tbox.skipped += 1;
+                            continue;
+                        }
                         tbox.consistency_relevant += 1;
                         tbox.consistency_uncaptured += 1;
                     }
@@ -459,6 +509,12 @@ impl TBox {
                             if OWL_CHARACTERISTIC_TYPES.contains(&local) {
                                 // Non-QL property characteristic: not applicable for rewriting.
                                 tbox.unrecognised_schema += 1;
+                            } else if local == "Restriction"
+                                && matches!(NodeKind::from_subject(&t.subject), NodeKind::Blank(_))
+                            {
+                                // The type of a class expression. Each axiom that uses the
+                                // expression decides whether it is captured. A named
+                                // restriction is never read, so it stays unrecognised.
                             } else if !OWL_LEGAL_DECL_TYPES.contains(&local) {
                                 // Unknown owl: object in rdf:type: count as unrecognised.
                                 tbox.unrecognised_schema += 1;
@@ -474,7 +530,10 @@ impl TBox {
                         }
                         // else: non-owl/rdfs object (custom class or rdf: vocab) — ignore.
                     }
-                    // Literal or blank-node rdf:type objects are not TBox targets — ignore.
+                    // OWL 2 QL asserts named classes only, so an anonymous type is not applied.
+                    if matches!(&t.object, Term::BlankNode(_)) {
+                        tbox.skipped += 1;
+                    }
                 }
                 _ => {
                     // Not a TBox-shaping predicate recognised above. If the predicate is in the
@@ -489,7 +548,101 @@ impl TBox {
                 }
             }
         }
+        tbox.account_for_built_ins(triples);
         tbox
+    }
+
+    /// The rest of the TBox reads `owl:Thing`, `owl:Nothing` and the top and bottom properties
+    /// as ordinary names. This adds what they mean, or counts the axioms where a rewriting
+    /// cannot express it.
+    ///
+    /// `owl:Nothing` and the bottom properties are empty: `⊥ ⊑ ¬⊥` says so, and every
+    /// inclusion into them then rewrites to a violation. `owl:Thing` and the existentials of
+    /// the top properties hold of everything: `B ⊑ ¬⊤` is `B ⊑ ¬B`, and an axiom about all
+    /// individuals is counted as skipped, although its inclusion stays for asserted types.
+    fn account_for_built_ins(&mut self, triples: &[Triple]) {
+        let universal_role = |r: &Role| {
+            r.iri
+                .strip_prefix(OWL)
+                .is_some_and(|n| TOP_ROLES.contains(&n))
+        };
+        let universal = |b: &Basic| match b {
+            Basic::Class(c) => c.strip_prefix(OWL) == Some("Thing"),
+            Basic::Exists(r) => universal_role(r),
+        };
+        for ni in std::mem::take(&mut self.neg_incl) {
+            let ni = match ni {
+                NegativeInclusion::Concept(b, top) | NegativeInclusion::Concept(top, b)
+                    if universal(&top) =>
+                {
+                    Some(b)
+                        .filter(|b| !universal(b))
+                        .map(|b| NegativeInclusion::Concept(b.clone(), b))
+                }
+                NegativeInclusion::Role(r, top) | NegativeInclusion::Role(top, r)
+                    if universal_role(&top) =>
+                {
+                    Some(r)
+                        .filter(|r| !universal_role(r))
+                        .map(|r| NegativeInclusion::Role(r.clone(), r))
+                }
+                ni => Some(ni),
+            };
+            match ni {
+                Some(ni) => self.neg_incl.push(ni),
+                None => self.consistency_uncaptured += 1,
+            }
+        }
+        // Whether literals are in the range of their property is not checked.
+        let datatype_ranges = self
+            .concept_incl
+            .iter()
+            .filter(|i| is_datatype(&i.sup))
+            .count();
+        self.consistency_relevant += datatype_ranges;
+        self.consistency_uncaptured += datatype_ranges;
+
+        let trivial = |sup: &str| sup.strip_prefix(OWL) == Some("Thing");
+        self.skipped += self
+            .concept_incl
+            .iter()
+            .filter(|i| universal(&i.sub) && !trivial(&i.sup))
+            .count();
+        self.skipped += self
+            .exists_super
+            .iter()
+            .filter(|(sub, role)| universal(sub) && !universal_role(role))
+            .count();
+        self.skipped += self
+            .role_incl
+            .iter()
+            .filter(|(sub, sup)| universal_role(sub) && !universal_role(sup))
+            .count();
+
+        let mentioned = |iri: &str| {
+            triples.iter().any(|t| {
+                t.predicate.as_str() == iri
+                    || matches!(&t.subject, NamedOrBlankNode::NamedNode(s) if s.as_str() == iri)
+                    || matches!(&t.object, Term::NamedNode(o) if o.as_str() == iri)
+            })
+        };
+        let nothing = format!("{OWL}Nothing");
+        let mut empty = Vec::new();
+        if mentioned(&nothing) {
+            empty.push(Basic::Class(nothing));
+        }
+        for local in BOTTOM_ROLES {
+            let iri = format!("{OWL}{local}");
+            if mentioned(&iri) {
+                empty.push(Basic::Exists(Role::named(iri)));
+            }
+        }
+        self.consistency_relevant += empty.len();
+        self.neg_incl.extend(
+            empty
+                .into_iter()
+                .map(|b| NegativeInclusion::Concept(b.clone(), b)),
+        );
     }
 
     /// Returns `true` if and only if `self.skipped == 0 && self.unrecognised_schema == 0`.
@@ -497,65 +650,60 @@ impl TBox {
     /// OWL/RDFS construct the extractor did not classify — whether expressed as an
     /// `rdfs:`/`owl:`-predicate triple or as an `rdf:type` declaration of unmodelled schema
     /// vocabulary (e.g. `:p rdf:type owl:FunctionalProperty`). Consistency-relevant axioms
-    /// (`owl:disjointWith` etc.) are NOT counted against full capture — they are QL-legal;
-    /// the crate's documented boundary is that it does not CHECK consistency, not that it
-    /// misses their presence.
+    /// such as well-formed disjointness are checked separately by the optional checker.
     pub fn fully_captured(&self) -> bool {
         self.skipped == 0 && self.unrecognised_schema == 0
     }
 
-    /// Add an `A ⊑ B`-derived inclusion, resolving restriction blank-nodes on either side into
-    /// the QL basic-concept forms. Non-QL shapes are skipped + counted. A complement blank node
-    /// on the RHS is the QL NEGATIVE inclusion `B1 ⊑ ¬B2` — captured into `neg_incl`, never a
-    /// positive inclusion, and tallied in `consistency_relevant` (never in `skipped`: the shape
-    /// is QL-legal).
+    // Both disjointWith and a subclass of a complement use this resolution.
+    fn add_disjoint(
+        &mut self,
+        lhs: &NodeKind,
+        rhs: Option<&NodeKind>,
+        restrictions: &Restrictions<'_>,
+    ) {
+        if restrictions.malformed(lhs) || rhs.is_some_and(|n| restrictions.malformed(n)) {
+            self.skipped += 1;
+            return;
+        }
+        self.consistency_relevant += 1;
+        match (
+            restrictions.basic(lhs),
+            rhs.and_then(|n| restrictions.basic(n)),
+        ) {
+            (Some(a), Some(b)) => self.neg_incl.push(NegativeInclusion::Concept(a, b)),
+            _ => self.consistency_uncaptured += 1,
+        }
+    }
+
     fn add_subclass(
         &mut self,
         sub: &NamedOrBlankNode,
         sup: &Term,
-        restrictions: &FxHashMap<String, Restriction>,
+        restrictions: &Restrictions<'_>,
         complements: &FxHashMap<String, NodeKind>,
     ) {
-        let sub_b = basic_of(&NodeKind::from_subject(sub), restrictions);
+        let lhs = NodeKind::from_subject(sub);
         // Right side: a named class A (the PerfectRef class-atom rewrite target), an
         // unqualified ∃R (range generator → exists_super), or ¬B (negative inclusion).
         match NodeKind::from_object(sup) {
             Some(NodeKind::Iri(a)) => {
-                if let Some(b) = sub_b {
+                if let Some(b) = restrictions.basic(&lhs) {
                     self.concept_incl.push(ConceptInclusion { sub: b, sup: a });
                 } else {
                     self.skipped += 1;
                 }
             }
             Some(NodeKind::Blank(bn)) => {
-                // `B1 ⊑ ¬B2` — QL-legal negative inclusion, so it is consistency-relevant, never
-                // `skipped`. `index_complements` guarantees a complement node is not also a
-                // restriction node, so this arm and the restriction arm below are disjoint.
                 if let Some(complemented) = complements.get(&bn) {
-                    self.consistency_relevant += 1;
-                    match (sub_b, basic_of(complemented, restrictions)) {
-                        (Some(b1), Some(b2)) => {
-                            self.neg_incl.push(NegativeInclusion::Concept(b1, b2));
-                        }
-                        _ => self.consistency_uncaptured += 1,
-                    }
-                    return;
-                }
-                match restrictions.get(&bn) {
-                    Some(Restriction {
-                        on_property,
-                        some_values_thing: true,
-                    }) => {
-                        // B ⊑ ∃R (unqualified existential on the RHS).
-                        if let Some(b) = sub_b {
-                            self.exists_super
-                                .push((b, Role::named(on_property.clone())));
-                        } else {
-                            self.skipped += 1;
-                        }
-                    }
-                    // Qualified RHS existential or non-someValues restriction: outside QL rewriting.
-                    _ => self.skipped += 1,
+                    self.add_disjoint(&lhs, Some(complemented), restrictions);
+                } else if let (Some(sub), Some(&property)) = (
+                    restrictions.basic(&lhs),
+                    restrictions.valid.get(bn.as_str()),
+                ) {
+                    self.exists_super.push((sub, Role::named(property)));
+                } else {
+                    self.skipped += 1;
                 }
             }
             None => self.skipped += 1,
@@ -563,88 +711,72 @@ impl TBox {
     }
 }
 
-/// Map a subclass-side node to a basic concept, resolving a restriction blank-node into `∃R`.
-/// Returns `None` (→ skip) for any non-QL shape.
-fn basic_of(t: &NodeKind, restrictions: &FxHashMap<String, Restriction>) -> Option<Basic> {
-    match t {
-        NodeKind::Iri(a) => Some(Basic::Class(a.clone())),
-        NodeKind::Blank(bn) => match restrictions.get(bn) {
-            // ∃R on the LEFT requires the UNQUALIFIED form (someValuesFrom owl:Thing). A
-            // QUALIFIED ∃R.C on the left is NOT equivalent to ∃R ⊑ … (weakening it would be
-            // unsound), so it is skipped.
-            Some(Restriction {
-                on_property,
-                some_values_thing: true,
-            }) => Some(Basic::Exists(Role::named(on_property.clone()))),
-            _ => None,
-        },
+#[derive(Default)]
+struct Restrictions<'a> {
+    // Only unqualified existentials can be read as basic concepts.
+    valid: FxHashMap<&'a str, &'a str>,
+    malformed: FxHashSet<&'a str>,
+}
+
+impl Restrictions<'_> {
+    fn malformed(&self, node: &NodeKind) -> bool {
+        matches!(node, NodeKind::Blank(b) if self.malformed.contains(b.as_str()))
+    }
+
+    fn uses_malformed(&self, t: &Triple) -> bool {
+        matches!(&t.subject, NamedOrBlankNode::BlankNode(b) if self.malformed.contains(b.as_str()))
+            || matches!(&t.object, Term::BlankNode(b) if self.malformed.contains(b.as_str()))
+    }
+
+    fn basic(&self, node: &NodeKind) -> Option<Basic> {
+        match node {
+            NodeKind::Iri(a) => Some(Basic::Class(a.clone())),
+            NodeKind::Blank(b) => self
+                .valid
+                .get(b.as_str())
+                .map(|&r| Basic::Exists(Role::named(r))),
+        }
     }
 }
 
-/// A parsed owl:Restriction blank-node: `[ owl:onProperty R ; owl:someValuesFrom F ]`.
-struct Restriction {
-    on_property: String,
-    /// True iff the someValuesFrom filler is exactly `owl:Thing` (the UNqualified existential).
-    some_values_thing: bool,
-}
-
-/// Index every owl:Restriction-shaped blank node by its id. We only retain `onProperty` +
-/// whether `someValuesFrom` is `owl:Thing`; any restriction lacking a single onProperty, or
-/// carrying a non-QL restriction predicate, is simply not indexed (callers then skip it).
-fn index_restrictions(triples: &[Triple]) -> FxHashMap<String, Restriction> {
-    let mut on_property: FxHashMap<String, String> = FxHashMap::default();
-    let mut some_values: FxHashMap<String, bool> = FxHashMap::default();
-    // A restriction node carrying any of these predicates is NON-QL — mark it poisoned so it is
-    // never resolved into a basic concept even if it also has onProperty.
-    let mut poisoned: FxHashSet<String> = FxHashSet::default();
-    let owl_thing = format!("{OWL}Thing");
-
+fn index_restrictions(triples: &[Triple]) -> Restrictions<'_> {
+    let mut index = Restrictions::default();
+    let mut fields = FxHashMap::default();
+    let mut unsupported = FxHashSet::default();
     for t in triples {
-        let NamedOrBlankNode::BlankNode(s) = &t.subject else {
+        let NamedOrBlankNode::BlankNode(b) = &t.subject else {
             continue;
         };
-        let s = s.as_str().to_string();
-        let p = t.predicate.as_str();
-        if p == format!("{OWL}onProperty") {
-            if let Term::NamedNode(r) = &t.object {
-                on_property.insert(s, r.as_str().to_string());
-            } else {
-                poisoned.insert(s);
-            }
-        } else if p == format!("{OWL}someValuesFrom") {
-            match &t.object {
-                Term::NamedNode(f) => {
-                    some_values.insert(s, f.as_str() == owl_thing);
-                }
-                _ => {
-                    poisoned.insert(s);
-                }
-            }
-        } else if NON_QL_RESTRICTION.iter().any(|m| p == format!("{OWL}{m}")) {
-            poisoned.insert(s);
-        }
-    }
-
-    let mut out = FxHashMap::default();
-    for (bn, prop) in on_property {
-        if poisoned.contains(&bn) {
+        let Some(field) = t.predicate.as_str().strip_prefix(OWL) else {
+            continue;
+        };
+        let id = b.as_str();
+        if NON_QL_RESTRICTION.contains(&field) || field == "onDataRange" {
+            unsupported.insert(id);
+        } else if !matches!(field, "onProperty" | "someValuesFrom") {
             continue;
         }
-        // someValuesFrom present? record whether it is owl:Thing. Absent → not a someValues
-        // restriction we rewrite (could be allValues/cardinality already poisoned, or a bare
-        // onProperty) → treat as NON-unqualified-existential (some_values_thing = false), which
-        // makes both the LHS ∃R and the RHS ∃R resolution skip it (sound: we only generate/
-        // consume UNqualified existentials).
-        let some_values_thing = some_values.get(&bn).copied().unwrap_or(false);
-        out.insert(
-            bn,
-            Restriction {
-                on_property: prop,
-                some_values_thing,
-            },
-        );
+        // Duplicate triples are harmless. Compare full terms before interpreting fillers.
+        if fields
+            .insert((id, field), &t.object)
+            .is_some_and(|prev| prev != &t.object)
+        {
+            index.malformed.insert(id);
+        }
     }
-    out
+    for (&(id, field), value) in &fields {
+        if field != "onProperty" || unsupported.contains(id) || index.malformed.contains(id) {
+            continue;
+        }
+        if let (Term::NamedNode(p), Some(Term::NamedNode(f))) =
+            (value, fields.get(&(id, "someValuesFrom")))
+        {
+            if f.as_str().strip_prefix(OWL) == Some("Thing") {
+                index.valid.insert(id, p.as_str());
+            }
+        }
+    }
+    index
 }
 
 /// Index the complement blank-nodes that an `rdfs:subClassOf` RHS CONSUMES: `bn -> B` for

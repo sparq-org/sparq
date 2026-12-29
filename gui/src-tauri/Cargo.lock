@@ -3592,17 +3592,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-control-name"
+version = "0.1.0"
+
+[[package]]
 name = "sparq-core"
 version = "0.1.10"
 dependencies = [
  "hashbrown 0.17.1",
  "memchr",
+ "oxiri",
  "oxjsonld",
  "oxrdf",
  "oxttl",
  "rayon",
  "rustc-hash",
  "sparq-jsonld",
+ "sparq-spargebra",
 ]
 
 [[package]]
@@ -3742,6 +3748,7 @@ version = "0.1.10"
 dependencies = [
  "oxrdf",
  "rustc-hash",
+ "sparq-control-name",
  "sparq-core",
  "sparq-engine",
  "sparq-reason",
@@ -3750,7 +3757,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-spargebra"
-version = "0.4.6"
+version = "0.4.8"
 dependencies = [
  "oxilangtag",
  "oxiri",

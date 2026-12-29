@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "scripts" / "tests")]
 import main_health  # noqa: E402
 from _yaml_seam import yaml_or_local_skip  # noqa: E402
+from lib import post_merge  # noqa: E402
 from lib.run_outcomes import NO_RUNNER, STOPPED, TIMED_OUT  # noqa: E402
 
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -37,6 +38,7 @@ class GitHub:
         self.jobs: dict[int, list[dict]] = {}
         self.notes: dict[int, list[str]] = {}
         self.history: list[dict] = []
+        self.files = [{"filename": "a"}]  # what every comparison says has changed
         self.broken: set[str] = set()
 
     def run(self, workflow, run_id, conclusion, sha, *, event="push", status="completed",
@@ -124,11 +126,13 @@ class GitHub:
             case ["compare", pair]:
                 base, head = pair.split("...")
                 shas = [c["sha"] for c in self.history]
+                head = shas[0] if head == "main" and shas else head
                 if base not in shas or head not in shas:
                     raise subprocess.CalledProcessError(404, "gh")
                 between = self.history[shas.index(head):shas.index(base)]
                 return json.dumps({"commits": list(reversed(between)),
-                                   "total_commits": len(between)})
+                                   "total_commits": len(between), "files": self.files if between else [],
+                                   "status": "ahead" if between else "identical"})
         raise AssertionError(path)
 
     @staticmethod
@@ -144,7 +148,8 @@ class HealthCase(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         # The forge reads are cached per process; each test gets its own forge.
-        for cached in (main_health.run_jobs, main_health.job_notes, main_health.repository):
+        for cached in (main_health.run_jobs, main_health.job_notes, main_health.repository,
+                       main_health.merged_since):
             cached.cache_clear()
             self.addCleanup(cached.cache_clear)
 
@@ -271,6 +276,12 @@ class OneRunsState(HealthCase):
         self.github.replaced("js.yml", 1, A)
         self.assertFalse(main_health.needs_a_rerun(self.github.runs["js.yml"][0]))
 
+    def test_an_annotation_without_a_message_hides_nothing(self):
+        self.github.run("gui.yml", 9, "cancelled", "a", jobs=[
+            ("cancelled", "runner-1", None, f"The job has {TIMED_OUT} of 360 minutes")])
+        [run] = self.github.runs["gui.yml"]
+        self.assertEqual(main_health.job_summary(run)["timed_out"], ["job 0"])
+
     def test_a_timed_out_run_does_not_ask_for_a_rerun(self):
         self.github.timed_out("js.yml", 1, A)
         self.assertFalse(main_health.needs_a_rerun(self.github.runs["js.yml"][0]))
@@ -359,6 +370,7 @@ class Health(HealthCase):
     """No `--commit`: the newest run on main itself, whatever its status."""
 
     def test_a_passing_suite_reports_its_commit_and_exits_zero(self):
+        self.github.commits(A)
         self.github.run("js.yml", 7, "success", A)
         code, out = self.cli("--workflow", "js.yml")
         self.assertEqual(code, 0, out)
@@ -686,6 +698,29 @@ class Suspects(HealthCase):
         self.assertIn("RED  js.yml", out)
 
 
+    def test_a_pass_from_before_the_newest_merges_says_so(self):
+        self.github.commits(C, B, A)
+        self.github.run("js.yml", 1, "success", A)
+        self.github.run("gui.yml", 1, "success", A)
+        self.github.run("python.yml", 1, "success", C)
+        argv = ("--workflow", "js.yml", "--workflow", "gui.yml", "--workflow", "python.yml")
+        code, out = self.cli(*argv)
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"PASS js.yml at {A[:12]} — not run yet on what the 2 merge(s)", out)
+        # gui does not read the file that changed, and python has run on the newest commit.
+        self.assertTrue(out.endswith("newest merges: js.yml.\n"), out)
+        # A rename away from a path it reads, more files than a comparison lists, no answer.
+        for files, broken in (([{"filename": "x", "previous_filename": "gui/package.json"}], None),
+                              ([{"filename": "x"}] * 300, None), ([], "compare/")):
+            with self.subTest(files=len(files), broken=broken):
+                main_health.merged_since.cache_clear()
+                self.github.files = files
+                self.github.broken = {broken} - {None}
+                code, out = self.cli(*argv)
+                self.assertEqual(code, 0, out)
+                self.assertIn(" gui.yml", out.splitlines()[-1])
+
+
 # ------------------------------------------------------------------ the real workflows
 
 
@@ -729,15 +764,13 @@ class Wiring(unittest.TestCase):
         document = self.yaml.safe_load((WORKFLOWS / workflow).read_text(encoding="utf-8"))
         return document
 
-    def test_every_suite_exists_and_runs_on_a_push_to_main(self):
+    def test_every_suite_exists_and_runs_on_main_after_merges(self):
         self.assertGreater(len(main_health.SUITES), 10)
         self.assertEqual(len(set(main_health.SUITES)), len(main_health.SUITES))
         for workflow in main_health.SUITES:
             with self.subTest(workflow=workflow):
                 self.assertTrue((WORKFLOWS / workflow).is_file(), workflow)
-                document = self.doc(workflow)
-                on = document.get("on", document.get(True))
-                self.assertEqual(on["push"]["branches"], ["main"], workflow)
+                self.assertIn(workflow, post_merge.suites())
 
     def test_every_suite_accepts_a_dispatch(self):
         # Without this a commit with no run could never be made releasable, and the blunt
@@ -748,16 +781,16 @@ class Wiring(unittest.TestCase):
                 on = document.get("on", document.get(True))
                 self.assertIn("workflow_dispatch", on, workflow)
 
-    def test_a_dispatch_runs_at_least_what_a_push_to_main_runs(self):
-        # The release rule treats a dispatch's pass exactly as a push's pass, so a
-        # dispatch that quietly skipped a job would launder a gap into a green tag.
+    def test_a_dispatch_runs_every_job_that_no_event_or_input_reserves(self):
+        # The release rule believes a dispatch's pass, so a dispatch that quietly skipped a job
+        # that any other event on main runs would launder a gap into a green tag.
         for workflow in main_health.SUITES:
             document = self.doc(workflow)
             for job_id, job in (document.get("jobs") or {}).items():
                 with self.subTest(workflow=workflow, job=job_id):
                     if event_condition(job.get("if"), "push"):
                         self.assertTrue(event_condition(job.get("if"), "workflow_dispatch"),
-                                        f"{workflow}:{job_id} runs on a push but not on a "
+                                        f"{workflow}:{job_id} would run on a push but not on a "
                                         f"dispatch: {job.get('if')!r}")
 
     def test_a_dispatch_on_a_branch_does_not_queue_behind_mains_runs(self):

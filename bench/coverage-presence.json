@@ -43,6 +43,10 @@
       "had_integration_dir": true,
       "min_tests": 67
     },
+    "sparq-control-name": {
+      "had_integration_dir": false,
+      "min_tests": 4
+    },
     "sparq-crdt": {
       "had_integration_dir": false,
       "min_tests": 84
@@ -57,7 +61,15 @@
     },
     "sparq-e2ee-ng": {
       "had_integration_dir": true,
-      "min_tests": 90
+      "min_tests": 257
+    },
+    "sparq-e2ee-ng-broker": {
+      "had_integration_dir": true,
+      "min_tests": 62
+    },
+    "sparq-e2ee-sync": {
+      "had_integration_dir": true,
+      "min_tests": 67
     },
     "sparq-engine": {
       "had_integration_dir": true,
@@ -84,6 +96,10 @@
     "sparq-fedplan-mpc": {
       "had_integration_dir": false,
       "min_tests": 115
+    },
+    "sparq-fedplan-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 6
     },
     "sparq-forms": {
       "had_integration_dir": true,
@@ -193,6 +209,10 @@
     "sparq-policy": {
       "had_integration_dir": true,
       "min_tests": 130
+    },
+    "sparq-policy-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 2
     },
     "sparq-prov": {
       "had_integration_dir": true,
@@ -325,6 +345,10 @@
     "sparq-zk-compose": {
       "had_integration_dir": true,
       "min_tests": 147
+    },
+    "sparq-zk-exact": {
+      "had_integration_dir": true,
+      "min_tests": 396
     },
     "sparq-zk-query": {
       "had_integration_dir": true,

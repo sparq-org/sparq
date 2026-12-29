@@ -15,6 +15,13 @@ The emitted tree is based on [SPARQL 1.1 Query Algebra](https://www.w3.org/TR/sp
 
 The API entry point for SPARQL queries is the [`Query`] struct and the API entry point for SPARQL updates is the [`Update`] struct.
 
+In an update, `PREFIX` and `BASE` declarations after an operation's `;` apply from
+that point on. `Update::base_iri` holds the final base, even for a trailing
+declaration. Use `update.base_of(index)` for an operation's base. When building
+an update, leave `operation_bases` empty for a shared base or give one entry
+per operation. Empty templates print as `INSERT { }` before the dataset and
+`WHERE` clauses. Only the initial prologue accepts `VERSION`.
+
 Query consumers that lower property paths themselves can use
 `SparqlParser::with_preserved_path_sequences()` to retain sequence expressions
 in the algebra. The standard parser expands top-level sequences into graph patterns.

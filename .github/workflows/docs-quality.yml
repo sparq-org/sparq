@@ -146,8 +146,8 @@ on:
   # `github.event.pull_request.number || github.ref`, which falls back to the unique
   # merge_group ref — no cross-event collision.
   merge_group:
-  push:
-    branches: [main]
+  # Started on main after merges by post-merge.yml (ci/post-merge.toml).
+  workflow_dispatch:
 
 # Read-only: every job only reads the checked-out tree.
 permissions:
@@ -170,7 +170,7 @@ jobs:
     name: docs-quality quick-gates
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-7' || format('{0}-quick-gates', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-7' || format('{0}-quick-gates', github.run_id) }}
       queue: max
     # `dorny/paths-filter` lists a pull request's files through the API, which needs
     # `pull-requests: read`; a job-level block replaces the workflow's, so repeat `contents`.
@@ -184,7 +184,7 @@ jobs:
           persist-credentials: false
       # Which EXPENSIVE checker suites this pull request can still change the verdict of.
       # This is a cost filter, never a gate relaxation: the step runs ONLY on a pull request,
-      # so on a push to main and on a merge_group every suite below runs regardless (the
+      # so on main and on a merge_group every suite below runs regardless (the
       # outputs are empty there and the `if:` disjunct is satisfied by the event name).
       # The gates themselves — markdownlint, typos, links, privacy-claims, terminology,
       # no-perf-numbers, readme-template and the rest — stay unconditional.
@@ -266,6 +266,11 @@ jobs:
       # job so an allow-list over- or under-reach also fails it.
       - name: Self-test the typos allow-list (both directions)
         run: bash scripts/tests/test_typos_allowlist.sh
+
+      # The site's unit tests only run on site changes, but renaming a skill or a crate is what
+      # breaks these links. Needs no npm install.
+      - name: Site links to files in this repository
+        run: node --test site/test/repo-links.test.mjs
 
       # ---- former job: internal-links (lychee --offline) ----
       - name: "internal-links (lychee --offline: relative links + anchors)"
@@ -471,7 +476,7 @@ jobs:
       # minutes, and it was paid on every pull request, including the ones that touch no ZK
       # file and no checker. The three steps below now run on a pull request only when the
       # `zk_gate` filter above matches — every file these checks read — and they run
-      # unconditionally on a push to main and on a merge_group, where `steps.changes` is
+      # unconditionally on main and on a merge_group, where `steps.changes` is
       # empty and the event-name disjunct is true.
       - name: Self-test the zk-toolchain live-gate checks (pure logic)
         if: github.event_name != 'pull_request' || steps.changes.outputs.zk_gate == 'true'
@@ -644,6 +649,8 @@ jobs:
           python3 scripts/coverage-presence.py --check
       - name: Coverage shard wiring (scripts/coverage.sh against the ci.yml matrices)
         run: python3 scripts/tests/test_coverage_shards.py
+      - name: Test which suites are started on main after merges
+        run: python3 scripts/tests/test_post_merge_batch.py
       # The scripts that tell someone about a red nightly run only fire on a failure, so
       # their logic is tested here, along with the rule that every `schedule:` workflow is
       # on the nightly-alerts.yml list. Hermetic: the GitHub API is faked.
@@ -987,6 +994,8 @@ jobs:
         run: python3 scripts/tests/test_ci_fast_scope.py
       - name: ci-fast replaces superseded runs without waiting for them
         run: python3 scripts/tests/test_ci_fast_concurrency.py
+      - name: Test that ci-fast's lock and count steps stop only new faults
+        run: python3 scripts/tests/test_ci_new_failure.py
       # ci-fast's quick tier leaves the `[sparq.slow-tests]` list out. This proves the
       # list, the `quick` nextest profile and the ci-fast step that still runs every
       # entry on main cannot drift apart, so nothing on the list can quietly stop being
@@ -1000,6 +1009,8 @@ jobs:
       # the pull-request one, and that this lane's own cost filter narrows only self-tests.
       - name: Pull-request trigger policy (the queue cannot grow back unnoticed)
         run: python3 scripts/tests/test_pr_trigger_policy.py
+      - name: Check issue links in PR descriptions and commits
+        run: python3 scripts/tests/test_check_issue_links.py
       # Is main green, and may this commit be released? The report the merge script reads and
       # the gate both release paths run, with a hermetic forge in place of `gh`.
       - name: Main health report + release coverage (unknown is never green)
@@ -1071,10 +1082,8 @@ jobs:
       # (installed in the shared setup above).
       - name: Hosted-runner reservation for the miri/kani nightly lanes (issue 6349)
         run: python3 scripts/tests/test_nightly_runner_reservation.py
-      # #6436: exercise the actual nightly admission helper and
-      # mutation evidence producer offline, including green skipped follow-ups.
-      - name: Heavy nightly completion freshness (issue 6436)
-        run: python3 scripts/tests/test_ci_nightly_freshness.py
+      - name: Mutation sweep covers every shard
+        run: python3 scripts/tests/test_mutation_sweep.py
       # test_feature_matrix_tiers.py (50 tests) — the feature-matrix tier
       # detector (scripts/feature-matrix-tiers.py): cfg expression parser
       # (feature/test/not/any/all/other nodes + balanced-paren error), all
@@ -1163,6 +1172,10 @@ jobs:
           python3 scripts/tests/test_xpath_parser_pin.py
           python3 scripts/bench-adapters/test_adapters.py
           python3 scripts/agent-telemetry/tests/test_metrics_row.py
+      - name: Check shared same-box runners and exercise teardown with local stand-ins
+        run: python3 scripts/tests/test_same_box.py
+      - name: Self-test the resource paper's gather and summary
+        run: python3 scripts/tests/test_resource_paper.py
       - name: shellcheck the reason-dl same-box key self-test
         run: shellcheck scripts/tests/test_reason_dl_same_box_keys.sh
       - name: Self-test reason-dl-same-box.sh (one conversion and envelope per input path)
@@ -1210,7 +1223,7 @@ jobs:
     name: docs-quality quick-advisory (advisory)
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-5' || format('{0}-quick-advisory', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-5' || format('{0}-quick-advisory', github.run_id) }}
       queue: max
     continue-on-error: true
     steps:
@@ -1281,7 +1294,7 @@ jobs:
           # computed from, at target/jscpd/jscpd-report.json (under the gitignored /target), whose
           # directory jscpd creates itself. `|| true` swallows the threshold reporter exit 1.
           npx --yes jscpd@5.0.12 --config .jscpd.json --no-colors || true
-          node -e '
+          node - <<'JS' >> "$GITHUB_STEP_SUMMARY" || echo "⚠️ docs-duplication: summary generation failed — see the step log." >> "$GITHUB_STEP_SUMMARY"
             const fs = require("fs");
             const P = "target/jscpd/jscpd-report.json";
             let r = null;
@@ -1334,8 +1347,7 @@ jobs:
             console.log("Reproduce locally: `npx jscpd@5.0.12` — the repo-root `.jscpd.json` is picked");
             console.log("up automatically. Add `--reporters console-full` to print the matched snippets");
             console.log("and judge a finding for yourself.");
-          ' >> "$GITHUB_STEP_SUMMARY" \
-            || echo "⚠️ docs-duplication: summary generation failed — see the step log." >> "$GITHUB_STEP_SUMMARY"
+          JS
 
       # ---- former job: vale (prose, advisory) ----
       - name: vale (prose, advisory) — vendored styles, no network

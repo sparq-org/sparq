@@ -84,6 +84,14 @@ gui/
   of the app-data `workspaces/` dir in the desktop shell (a recursive native `stat()` via the
   `disk_usage` command, `sq-cno90`) and falls back to the **snapshot-bytes estimate** on the web
   target — always labelled which of the two it is (`disk` vs `≈disk`), never a fabricated figure.
+  While the Streaming tool feeds workspace updates to a registered query, a **stream chip** shows
+  how much it has read and can stop it.
+
+The **Streaming tool**'s registered query belongs to the workspace, not to the tab
+(`lib/rsp-session.ts`, held by `lib/stream-store.ts`): it keeps consuming after its tab is closed,
+until it is stopped, another workspace is opened, or the page is closed. Every workspace update is
+one tick. Large updates are pushed in slices that let the browser work in between, and updates
+that arrive meanwhile wait their turn in order.
 
 ## The direct native engine link (desktop)
 
@@ -105,10 +113,16 @@ behind the crate's opt-in `hdt` feature) — is decoded by the native engine (th
 wasm-tab ceiling) and handed back as N-Quads for the in-tab store to merge (named-graph-
 preserving). On the hosted web target, the drawer parses paste, file uploads, and URL responses in
 the in-tab WASM engine; compressed uploads and URL responses (`.gz` / `.zip` / `.zst` / `.bz2`)
-are decoded in the browser before parsing, while HDT remains native-only. A successful import
-records a `WorkspaceSourceMeta` + a workspace snapshot (the `sq-atb0` save/open cache). The full
-on-disk workspace persistence path activates once the shell grants the `fs` capability
-(`sq-ixc3.6`).
+are decoded in the browser before parsing, while HDT remains native-only. An import is
+described by the ingest meter (`lib/ingest-progress.ts`) while it runs: the current step, the
+measured time so far, and, only for a step with a known total, a percentage and a time left.
+Those steps are a file read or a same-origin download, gzip/ZIP decompression, an N-Triples /
+N-Quads parse in the tab (cut into slices of whole lines), and the native loader's file read,
+which it reports over a Tauri IPC channel. A Turtle, TriG or JSON-LD parse, a cross-origin
+download, zstd/bzip2 decompression and the merge into the store have no such total and stay
+indeterminate. A successful import records a `WorkspaceSourceMeta` + a workspace snapshot (the
+`sq-atb0` save/open cache). The full on-disk workspace persistence path activates once the shell
+grants the `fs` capability (`sq-ixc3.6`).
 
 For **federation** (`sq-ixc3.14`), a SERVICE-bearing SELECT/ASK in the Query tool routes to the
 native `query_service` command (behind the crate's opt-in `federation` feature, which forwards to
@@ -117,6 +131,9 @@ SPARQL endpoints under the engine's **strict fail-closed egress allowlist** — 
 dial ONLY the per-workspace `Federation` control's entries (host / host:port / `*.suffix`, the
 same grammar as sparq-server's `--service-allow`); everything else, including public hosts, is
 refused pre-HTTP. The browser build labels SERVICE **native-only** (CORS) instead of pretending.
+CONSTRUCT and DESCRIBE take the same path, also from the Graph view tool. **Stop** ends the wait at
+once (`cancel_service_query`); a request already sent cannot be recalled, so the native run ends
+when it returns or times out and the late answer is dropped.
 
 For **usage control** (`sq-ixc3.15`), the **Policies (ODRL) tool** runs its whole round-trip in
 one native command (`odrl_preview`, behind the crate's opt-in `odrl` feature, pulling the
@@ -131,13 +148,74 @@ the parser's verbatim reason — and an `odrl:prohibition` visibly flips a previ
 graph to hidden in that requester's pane. The browser build labels the tool **native-only** (the ODRL stack is not
 in the wasm bundle) instead of pretending.
 
+For **graph exploration**, the Graph view tool has two sides. *One query* draws a CONSTRUCT / DESCRIBE
+answer. *Lens* starts from a **graph lens** and opens it node by node: up to five SPARQL queries for the
+start graph, expanding a node (`?node` is set), node style (`?type`, `?label`, `?rank`), link style and the
+side panel. Lenses are saved in the workspace record and shared as JSON files. A lens can come from
+someone else, so `lib/graph-lens.ts` accepts read-only forms only, writes terms into a `VALUES` block with the
+shared term writer, and a `SERVICE` clause takes the same allowlisted native path as any other query. An
+RDF 1.2 annotation (`rdf:reifies`) is a badge on the link it describes (`lib/graph-model.ts`), on both sides.
+
+For **problem reports**, the title bar's "Report a problem" (also in Cmd-K) shows the exact text
+that would be shared, for the user to edit, copy, or open as a prefilled GitHub issue form. The app
+sends nothing itself. `lib/app-errors.ts` keeps the most recent errors in memory only, reduced to a
+vocabulary of common words and to the position phrases the engine writes: a new error text reads as
+`[removed]` until its words are added there. Ordinary words from the user's data can be in the
+vocabulary too, so the dialog asks for the text to be read before it is shared. On desktop,
+`open_project_page` hands the link to the system browser and refuses any address but this
+repository's issue form and `SECURITY.md`.
+
 ## File ingest library (`lib/file-ingest.ts`, sq-vnh1v)
 
 The **file ingest library** is a shared zero-server multi-file upload harness for the RDF import (sq-eydh9), SHACL shapes (sq-txrui), and N3 rules (sq-glo5r) surfaces. It operates on a single `IngestResult` contract: every file is `accepted[]` (name, text, bytes) or `rejected[]` (name, reason) — **no silent drops**. 
 
-**Entry points** — `pickTextFiles(opts)` opens a file picker using File System Access `showOpenFilePicker` where available, falling back to `<input type="file" multiple>` for browser parity (the floor); `readDroppedFiles(dataTransfer, opts)` extracts files from a drop event (must be called synchronously from the drop handler). Both work in the static `/app` export with no server and no Tauri global.
+**Entry points** — `pickFiles(opts)` opens a file picker using File System Access `showOpenFilePicker` where available, falling back to `<input type="file" multiple>` for browser parity (the floor); `collectDroppedFiles(dataTransfer)` extracts files from a drop event (must be called synchronously from the drop handler). Both return each `File` with its `FileSystemFileHandle`, or `null` where the browser has none. `pickTextFiles` and `readDroppedFiles` add the reading as text. All work in the static `/app` export with no server and no Tauri global.
 
 **UI layer** — `<Dropzone>` (standalone dashed panel + keyboard-accessible button), `<DropTarget>` (wraps children as a drop surface with a hover overlay), and `useFileDrop` (raw drag/drop wiring for custom affordances). All three consume the same `IngestResult` contract, so callers surface accepted and rejected files identically.
+
+## Completion in the SPARQL editor
+
+`WorkbenchSparqlEditor` offers variables of the query, prefixes, and the dataset's IRIs, found by
+IRI, local name or label. This works in Query, Plan, Graph view, the query builder, lens editors
+and the policy editor. The popup opens while a variable, prefixed name or IRI is being typed.
+Ctrl+Space or Alt+Down opens it to look up a term by the start of its label. Arrow keys
+choose, Enter or Tab inserts, Escape closes. Tab and Enter keep their editing meaning until an
+option is chosen. In forms, Tab moves to the next field when no option is chosen.
+
+`lib/sparql-completion.ts` decides what fits at the caret, `lib/dataset-terms.ts` keeps one
+completion index per state of the store, and the index itself is `TermCompletion` in the text wasm
+bundle, fetched by the first lookup. Both hosts use the same path, because both query the same
+in-tab store. The index covers the data as loaded: a term that occurs only in triples added by
+inference is not offered. Indexing runs on the page's own thread, so it is off above
+`MAX_INDEXED_QUADS`. Ctrl+Space and Alt+Down then say so.
+
+## Reading an imported file again (`lib/local-files.ts`)
+
+The **workspace snapshot is the durable copy** of imported data in every browser. Where the browser
+has the File System Access API (Chromium), a file that was picked or dropped, compressed or not,
+also gets a **Re-read from disk** button on its row in the rail. The app keeps the file's handle in
+IndexedDB, next to the workspace, and the browser may ask for permission again when the button is
+pressed. Firefox and Safari show no such button. The desktop app reads files through its native
+loader and does not offer it either.
+
+The store does not know where a quad came from, so for each such file the app also keeps the quads
+that the file **added**. A re-read:
+
+- removes the quads that belong to the file and are no longer in it, and adds what is new;
+- keeps a quad that another import supplied as well, even if every file later drops it. A triple
+  added by a SPARQL UPDATE counts as the file's own if the file had already added the same one;
+- puts back what the file contains, including triples that were deleted by an UPDATE;
+- changes nothing at all if the file is missing, unreadable, not permitted or not valid RDF;
+- gives the unnamed nodes of a file that **changed** new labels. A triple that an UPDATE added to
+  such a node stays in the store, but is no longer connected to the node from the file.
+
+Picking the same file again updates its row instead of adding one. The handle is dropped when the
+user gives up the access (the button next to Re-read) or deletes the workspace.
+
+Blank nodes that a parser generates (`[]` in Turtle) get labels of their own per import
+(`lib/source-quads.ts`), so nodes of two imports are never taken for one. Labels written in a
+document are kept, also if they look generated, and equal labels in two documents still mean the
+same node: fetching an unchanged N-Quads dump again adds nothing.
 
 ## Inference (per-workspace entailment) — `sq-tp1m`, `sq-glo5r`
 
@@ -165,6 +243,20 @@ or removed independently. At query time the engine combines the enabled rules wi
 snapshot of the asserted store and runs `reasonN3`; derived ground triples are loaded into the
 query-time closure. [SONNET-4.6] This is the honest live-wasm boundary: formula and quoted-graph
 conclusions are not inserted because the in-tab store represents ground triples only.
+
+## Query builder
+
+The **Builder tool** draws a query pattern and always shows the SPARQL it stands for; that text is
+what runs. Three rules keep it honest:
+
+- Anything on the canvas that cannot be written is left out of the query and named under it.
+- Typed SPARQL is shown on the canvas only when the canvas can hold all of it. Otherwise the canvas
+  is frozen and the text stays as typed.
+- Pickers list what occurs in the store, with counts. Entries that only a SHACL shape declares are
+  marked.
+
+The draft is saved with the workspace (`Workspace.builderDraft`). The workspace record treats it as
+opaque text; its format and version belong to `app/src/lib/builder-draft.ts`.
 
 ## Shared TS client
 

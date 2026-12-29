@@ -64,15 +64,26 @@ mod filter_probe;
 #[cfg(feature = "value-join")]
 pub(crate) use eqjoin::{component_join_plan, literal_seed_plan};
 
-/// Filter pushdown can change intermediate sizes and which operands are
-/// evaluated. Retain the original plan when either is observable.
+/// The first ordered read can sort all pending changes without polling.
+#[cfg(any(
+    feature = "dp-planner",
+    feature = "algebra-rewrite",
+    feature = "value-join"
+))]
+fn ordered_reads_allowed(graph: &Graph) -> bool {
+    const MAX_PENDING: usize = 65_536;
+    !budget::active() || graph.store().overlay_len() <= MAX_PENDING
+}
+
+/// Filter pushdown can change which operands are evaluated. Each caller
+/// checks the working-set policy once it has a plan.
 #[cfg(any(feature = "algebra-rewrite", feature = "value-join"))]
 fn filter_reordering_allowed() -> bool {
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
         return false;
     }
-    !budget::working_set_limited() && !budget::evaluation_capacity_active()
+    !budget::evaluation_capacity_active()
 }
 
 #[path = "numeric_capacity.rs"]
@@ -175,14 +186,6 @@ pub(crate) mod theta_antijoin;
 /// equivalence with the pushdown on vs off; the stats below back the anti-vacuity
 /// acceptance test (the produced/scanned rows must COLLAPSE vs the full join size).
 pub(crate) mod distinct_pushdown;
-
-/// (sq-jnb1e) Runtime toggle + telemetry for the OPT-IN characteristic-set
-/// anchor-incidence prune (the `cs-anchor-incidence` feature). Lets the differential
-/// acceptance test compare the incidence-pruned block scan against the exact scan WITHIN one
-/// feature-ON binary, and read whether the prune fired plus how many candidate predicates it
-/// eliminated. Enabled by default when the feature is compiled in.
-#[cfg(feature = "cs-anchor-incidence")]
-pub(crate) mod anchor_incidence;
 
 mod sip_rewrite;
 use self::sip_rewrite::*;
@@ -676,6 +679,10 @@ pub(crate) use self::aggregation::*;
 mod id_groups;
 #[cfg(all(test, not(any(target_arch = "wasm32", feature = "vectorized"))))]
 mod id_groups_tests;
+#[cfg(not(target_arch = "wasm32"))]
+mod order_keys;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod order_keys_tests;
 
 mod modifiers;
 use self::modifiers::*;
@@ -705,6 +712,11 @@ mod lazy_strkey_differential;
 
 mod expr;
 use self::expr::*;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod borrowed;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod borrowed_tests;
 
 mod compiled;
 pub(crate) use self::compiled::*;
@@ -960,6 +972,17 @@ mod order_bindings_worker_reinstall;
 #[cfg(test)]
 mod capped_rhs_tests;
 
+// Row and byte caps around what each plan holds.
+#[cfg(all(
+    test,
+    feature = "algebra-rewrite",
+    feature = "dp-planner",
+    feature = "value-join",
+    not(feature = "yannakakis"),
+    not(target_arch = "wasm32")
+))]
+mod limited_plans_tests;
+
 // Nullable path semantics have an independent bottom-up test oracle.
 #[cfg(test)]
 #[path = "nullable_path_tests.rs"]
@@ -980,3 +1003,32 @@ mod scalar_program;
 use self::scalar_program::eval_scalar;
 #[cfg(not(feature = "scalar-program"))]
 use self::compiled::eval_compiled as eval_scalar;
+
+/// Rebuild the indexes with the same dictionary so tests can compare ID
+/// bags directly, including blank nodes and duplicate join bindings.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn pending_cases<'a>(
+    base: &'a Graph,
+    insert: &'a str,
+    delete: &'a str,
+) -> impl Iterator<Item = (Graph, Graph, bool)> + 'a {
+    [
+        ("<urn:unused> <urn:unrelated> <urn:unused> .", "", false),
+        (insert, "", true),
+        ("", delete, true),
+        (insert, delete, true),
+    ]
+    .into_iter()
+    .map(|(add, del, related)| {
+        let mut pending = base.fork();
+        pending.apply_delta_nquads(add, del).unwrap();
+        assert_eq!(
+            pending.store().overlay_len(),
+            add.lines().count() + del.lines().count()
+        );
+        let mut fresh = pending.fork();
+        fresh.compact().unwrap();
+        assert!(!fresh.store().has_overlay());
+        (pending, fresh, related)
+    })
+}

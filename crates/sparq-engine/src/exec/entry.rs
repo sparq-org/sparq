@@ -97,19 +97,17 @@ fn select_bindings(
         if let GraphPattern::Bgp { patterns } = inner.as_ref() {
             if patterns.len() >= 3
                 // Deadlines and cancellation allow indexed joins. Keep the
-                // original intermediates for working-set and capacity checks.
-                && !budget::working_set_limited()
+                // original intermediates for capacity checks.
                 && !budget::evaluation_capacity_active()
-                // An ordered scan can sort the entire overlay even for a
-                // narrow range. Keep interruptible reads on the ordinary plan.
-                && (!budget::active() || !graph.store().has_overlay())
+                && ordered_reads_allowed(graph)
                 && flat_dp_candidate(patterns)
                 && bgp_uses_binary(patterns)
+                && !budget::ordinary_plan_required()
             {
                 // The flat path can still fall back to an ordinary parallel scan.
                 budget::check(0)?;
                 let b = eval_flat_select(graph, patterns, &[], BgpOutput::PlainSelect(variables))?;
-                budget::check(b.rows.len())?;
+                budget::check_with_width(b.rows.len(), b.vars.len())?;
                 return Ok(project_bindings(b, variables));
             }
         }
@@ -117,6 +115,7 @@ fn select_bindings(
     #[cfg(feature = "algebra-rewrite")]
     if let GraphPattern::Project { inner, variables } = pattern {
         if let Some(b) = predicate_bind_filter(graph, inner)? {
+            budget::check_with_width(b.rows.len(), b.vars.len())?;
             #[cfg(test)]
             IRI_FILTER_USED.set(true);
             return Ok(project_bindings(b, variables));
@@ -283,7 +282,7 @@ fn predicate_bind_filter(graph: &Graph, inner: &GraphPattern) -> Result<Option<B
         || trace::enabled()
         || view::default_is_empty()
         || !filter_reordering_allowed()
-        || graph.store().has_overlay()
+        || !ordered_reads_allowed(graph)
     {
         return Ok(None);
     }
@@ -313,7 +312,10 @@ fn predicate_bind_filter(graph: &Graph, inner: &GraphPattern) -> Result<Option<B
     if prepared[seed].est == 0 {
         return Ok(Some(Bindings::unsorted(collect_vars(patterns), vec![])));
     }
-    if goo_seed(&prepared) != seed || !prepared[i].prefer_bind(prepared[seed].est) {
+    if goo_seed(&prepared) != seed
+        || !prepared[i].prefer_bind(prepared[seed].est)
+        || budget::keep_ordinary_plan()
+    {
         return Ok(None);
     }
     let id = graph.id_of(&Term::NamedNode(iri.clone())).unwrap_or(NO_ID);
@@ -349,19 +351,20 @@ fn seek_predicate(
     scan_limit: usize,
 ) -> Result<Option<Vec<Row>>, String> {
     use sparq_core::store::Perm;
-    let Some(matches) = graph.store().scan_perm(&[None, Some(id), None], Perm::Pso) else {
+    let pattern = [None, Some(id), None];
+    if graph.store().estimate(&pattern) > scan_limit {
+        return Ok(None);
+    }
+    let Some(matches) = graph.store().scan_perm(&pattern, Perm::Pso) else {
         return Ok(None);
     };
     #[cfg(test)]
     bind_join_run_grouping::observe_scan(matches.perm);
-    if matches.rows.len() > scan_limit {
-        return Ok(None);
-    }
     let subjects = graph.store().scan(&anchor.id_pat);
     let mut rest = subjects.rows.as_ref();
     let mut rows = Vec::new();
     'blocks: for block in matches.rows.chunks(1024) {
-        budget::check(0)?;
+        budget::check_with_width(rows.len(), 3)?;
         #[cfg(all(
             feature = "dp-planner",
             feature = "parallel",
@@ -405,6 +408,7 @@ pub(super) fn flat_dp_candidate(patterns: &[TriplePattern]) -> bool {
         && !trace::enabled()
         && !view::default_is_empty()
         && !patterns.iter().any(has_quoted_triple_term)
+        && (!budget::working_set_limited() || pattern_components(patterns, |_| false).1 == 1)
 }
 
 #[cfg(feature = "dp-planner")]
@@ -1665,7 +1669,7 @@ fn prepared_predicate_filters_keep_the_bound_subject_and_projected_bag() {
     let g = Graph::load_str(
         r#"<urn:a> a <urn:T> ; <urn:p> 1, 2 ; <urn:q> 3 .
            <urn:b> a <urn:T> ; <urn:q> 1 .
-           <urn:x> <urn:extra> <urn:y> ; <urn:q> 1,2,3,4,5,6,7,8,9,10 ."#,
+           <urn:x> <urn:extra> <urn:y> ; <urn:q> 1,2,3,4,5,6,7,8,9,10,11 ."#,
         "turtle",
     )
     .unwrap();
@@ -1713,13 +1717,17 @@ fn prepared_predicate_filters_keep_the_bound_subject_and_projected_bag() {
             };
             let expected = bag(expected);
             assert_eq!(bag(actual), expected, "{q}");
-            // An unrelated deletion leaves the answers unchanged, but the
-            // same prepared query must keep the original join on this graph.
+            // An unrelated deletion preserves the same plan and bag.
             let pending = crate::query_prepared(&updated, &prepared).unwrap();
-            assert!(!IRI_FILTER_USED.take(), "{q}");
-            let lookups = bind_join_run_grouping::take_observed();
-            crate::query_prepared_with_budget(&updated, &prepared, &general).unwrap();
-            assert_eq!(lookups, bind_join_run_grouping::take_observed(), "{q}");
+            assert_eq!(
+                IRI_FILTER_USED.take(),
+                fires && !cfg!(feature = "yannakakis"),
+                "{q}"
+            );
+            assert_eq!(
+                bag(crate::query_prepared_with_budget(&updated, &prepared, &general).unwrap()),
+                expected
+            );
             assert_eq!(bag(pending), expected, "{q}");
         }
     }
@@ -1899,5 +1907,149 @@ mod parallel_json_tests {
                 assert_eq!(calls, 1);
             });
         }
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "dp-planner",
+    feature = "algebra-rewrite",
+    feature = "value-join",
+    not(feature = "yannakakis"),
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn pending_filter_and_ask_plans_respect_interruptible_sort_limit() {
+    let mut g = Graph::load_str(
+        "@prefix : <urn:> . :s :type :T ; :id :one ; :p :k . :a :name :k .
+         :d :by :s, :a ; :ed :s, :a . :b :type :U ; :link :t . :t :name :k .
+         :s :link :a . :pad :q 1,2,3,4,5,6,7,8,9,10 .",
+        "turtle",
+    )
+    .unwrap();
+    let prepare = |body: &str| {
+        prepare_without_rewrite(&format!("PREFIX : <urn:> SELECT * WHERE {{ {body} }}"))
+    };
+    let predicate = prepare("?s :type :T . ?s ?p ?o FILTER(?p = :p)");
+    let union = prepare(
+        "?s :type :T ; :id :one .
+        { ?d :by ?s, ?a . ?a :name ?n FILTER(?s != ?a) }
+        UNION { ?d :ed ?s, ?a . ?a :name ?n FILTER(?s != ?a) }",
+    );
+    let paths = prepare(
+        "?s :type :T ; :link ?x . ?b :type :U ; :link ?y .
+        ?x :name ?i . ?y :name ?j FILTER(?i = ?j)",
+    );
+    let pattern = |q: &crate::PreparedQuery| {
+        let spargebra::Query::Select { pattern, .. } = q.query() else {
+            panic!()
+        };
+        pattern.clone()
+    };
+    let (arms, ask) = (pattern(&union), pattern(&paths));
+    let live = crate::QueryBudget::cancelled_by(Default::default());
+    let check = |g: &Graph, budget: &crate::QueryBudget, accept| {
+        IRI_FILTER_USED.take();
+        let got = crate::query_prepared_with_budget(g, &predicate, budget).unwrap();
+        assert_eq!(IRI_FILTER_USED.take(), accept);
+        budget::with_budget(budget, || {
+            let mut local = LocalVocab::for_dataset(g);
+            filter_probe::ARM_PLANS.take();
+            let bindings = filter_probe::try_root(g, &mut local, &arms, false).unwrap();
+            assert_eq!(bindings.is_some(), accept);
+            assert_eq!(filter_probe::ARM_PLANS.take(), if accept { 2 } else { 0 });
+            assert_eq!(
+                eqjoin::try_ask(g, &mut local, &ask).unwrap().is_some(),
+                accept
+            );
+        });
+        got
+    };
+    for (pending, fresh, _) in pending_cases(
+        &g,
+        "<urn:a> <urn:name> <urn:other> .",
+        "<urn:a> <urn:name> <urn:k> .",
+    ) {
+        check(&pending, &live, true);
+        let mut expected = crate::query_prepared(&fresh, &union).unwrap().rows;
+        let mut got = crate::query_prepared_with_budget(&pending, &union, &live)
+            .unwrap()
+            .rows;
+        let key = |row: &Vec<Option<Term>>| format!("{row:?}");
+        got.sort_by_key(key);
+        expected.sort_by_key(key);
+        assert_eq!(got, expected);
+        assert_eq!(
+            eval_ask(&pending, &ask).unwrap(),
+            !crate::query_prepared(&fresh, &paths).unwrap().is_empty()
+        );
+    }
+    for (pending, fresh, _) in pending_cases(
+        &g,
+        "<urn:s> <urn:p> <urn:new> .",
+        "<urn:s> <urn:p> <urn:k> .",
+    ) {
+        assert_eq!(
+            check(&pending, &live, true).rows,
+            crate::query_prepared(&fresh, &predicate).unwrap().rows
+        );
+    }
+    let data: String = (0..65_536)
+        .map(|i| format!("<urn:x{i}> <urn:other> <urn:y> .\n"))
+        .collect();
+    g.apply_delta_nquads(&data, "").unwrap();
+    let expected = check(&g, &live, true);
+    g.apply_delta_nquads("<urn:last> <urn:other> <urn:y> .", "")
+        .unwrap();
+    assert_eq!(g.store().overlay_len(), 65_537);
+    assert_eq!(check(&g, &live, false).rows, expected.rows);
+    assert_eq!(
+        check(&g, &crate::QueryBudget::unlimited(), true).rows,
+        expected.rows
+    );
+}
+
+#[cfg(all(
+    test,
+    feature = "algebra-rewrite",
+    not(feature = "yannakakis"),
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn pending_predicate_seek_checks_live_count_before_opening_pso() {
+    use sparq_core::store::Perm;
+    let mut data = String::from("@prefix : <urn:> .");
+    for i in 0..1024 {
+        data.push_str(&format!(" :s{i} :type :T ; :p :v,1,2,3,4,5,6,7 ."));
+    }
+    let base = Graph::load_str(&data, "turtle").unwrap();
+    let q = prepare_without_rewrite(
+        "PREFIX : <urn:> SELECT ?s ?p ?o WHERE { ?s :type :T . ?s ?p ?o FILTER(?p = :p) }",
+    );
+    let live = crate::QueryBudget::cancelled_by(Default::default());
+    let general = crate::QueryBudget {
+        strict_numeric_capacity: true,
+        ..Default::default()
+    };
+    for (pending, fresh, _) in pending_cases(
+        &base,
+        "<urn:s1023> <urn:p> <urn:new> .",
+        "<urn:s1022> <urn:p> <urn:v> .",
+    ) {
+        let expected = crate::query_prepared_with_budget(&fresh, &q, &general).unwrap();
+        bind_join_run_grouping::take_observed();
+        IRI_FILTER_USED.take();
+        let actual = crate::query_prepared_with_budget(&pending, &q, &live).unwrap();
+        assert!(IRI_FILTER_USED.take());
+        assert_eq!(actual.rows, expected.rows);
+        // The saved count is exactly at the crossover. Only the insertion
+        // alone makes it too large. The fallback must probe each subject.
+        // Compact indexes lack PSO and the whole SPO range has changes.
+        let scans = if expected.len() <= 8192 && base.store().has_perm(Perm::Pso) {
+            1
+        } else {
+            1024
+        };
+        assert_eq!(bind_join_run_grouping::take_observed().1, scans);
     }
 }

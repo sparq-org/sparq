@@ -7,6 +7,9 @@ pub mod exec;
 /// surface. Pure (no async), like [`results`].
 pub mod graph;
 pub mod negotiate;
+/// JSON-LD document forms by `Accept` profile, with contexts and frames the operator supplies.
+#[cfg(feature = "jsonld")]
+pub mod jsonld;
 
 /// (sq-toze.36, cert gap GX-13) **In-binary container HEALTHCHECK probe** — the
 /// `--health-probe` subcommand the Dockerfile's `HEALTHCHECK` runs. The runtime image is
@@ -45,6 +48,8 @@ pub mod redact;
 
 #[cfg(feature = "server")]
 pub mod http;
+#[cfg(feature = "jsonld")]
+pub use jsonld::JsonLdDocuments;
 #[cfg(feature = "server")]
 mod small_query;
 
@@ -58,6 +63,11 @@ mod slow_query;
 /// `server` because it describes the [`http`] surface. See the module docs.
 #[cfg(feature = "server")]
 pub mod status_contract;
+
+/// OPT-IN IRI and label completion (`GET /complete`). Compiled only behind the `complete`
+/// feature and served only when [`ServerConfig::complete`] is also set.
+#[cfg(feature = "complete")]
+mod complete;
 
 /// (sq-0bxp) OPT-IN per-query access audit log (CDMC CD-2 / ISO 27001 A.8.15 /
 /// EU CRA logging). Compiled only behind the `audit-log` feature, and emitted only when
@@ -151,6 +161,14 @@ pub mod solid_authz;
 /// before. See the module docs.
 #[cfg(feature = "templates")]
 pub mod templates;
+
+/// Whether the client of a streamed response is still accepting it.
+#[cfg(feature = "server")]
+mod client_progress;
+
+/// Limits on streamed SELECTs that hold a superseded store generation for a slow client.
+#[cfg(feature = "server")]
+mod stream_pin;
 
 /// Prometheus metrics — hand-rolled text exposition at `GET /metrics` (T22).
 #[cfg(feature = "server")]

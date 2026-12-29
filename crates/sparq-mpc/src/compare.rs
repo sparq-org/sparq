@@ -1233,6 +1233,7 @@ pub(crate) fn secure_greater_than_through(
 /// Secret-shared ordering of canonical `Fp` keys for oblivious sorting.
 /// The bit circuit orders the representatives directly, so a key difference
 /// never needs to fit in the field as a signed integer.
+#[cfg(test)]
 pub(crate) fn secure_key_greater_than_through(
     source: &mut dyn DistributedRandomness,
     a: Fp,

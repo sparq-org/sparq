@@ -170,13 +170,11 @@ fn interruptible_indexed_star_finishes_while_the_pool_is_busy() {
         };
         let broad = format!("{star} }}");
         let indexed = format!("{star} {filter} }}");
-        let expected = bag(
-            &broad,
-            &QueryBudget {
-                max_rows: Some(100_000),
-                ..Default::default()
-            },
-        );
+        let capped = QueryBudget {
+            max_rows: Some(100_000),
+            ..Default::default()
+        };
+        let expected = sparq_engine::with_ordinary_plans(|| bag(&broad, &capped));
         assert_eq!(expected.len(), follows);
         for budget in [live_budget(), QueryBudget::cancelled_by(Arc::default())] {
             if !filter.is_empty() {
