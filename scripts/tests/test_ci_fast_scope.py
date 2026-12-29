@@ -199,6 +199,7 @@ class Plan(unittest.TestCase):
             "crates/sparq-jsonld/src/lib.rs", "crates/sparq-shaclc/src/lib.rs",
             "crates/sparq-terse/src/lib.rs", "crates/sparq-http3/src/lib.rs",
             "crates/sparq-fedclient/src/lib.rs", "crates/sparq-serve/src/lib.rs",
+            "crates/sparq-engine-service/src/service.rs",
             "crates/sparq-mcp/src/lib.rs",
         }
         for path in sorted(samples):
