@@ -358,7 +358,7 @@ and the per-operator **q-error** = `max(est/actual, actual/est)`; 1.0 is a perfe
 worse in either direction). `PlanNode::to_json()` emits a hand-written JSON projection (no serde dep);
 `PlanNode::max_q_error()` is the whole-plan worst. `SlowQueryRing::new(n)` is a bounded ring keeping the
 N worst-by-wall-time analyzed plans (`record` / `push` / `slowest` / `to_json`) for an ops slow-query
-view. Honest boundaries: only BGP nodes carry an estimate (the only operators the planner sizes);
+view; `slowest_with_time` adds when each was pushed. Honest boundaries: only BGP nodes carry an estimate (the only operators the planner sizes);
 q-error is `None` when either side is 0; `nanos` are always 0 on wasm32.
 
 Under the same `explain-json` feature, `plan.to_mermaid()` and `plan.to_dot()` return
@@ -1409,7 +1409,8 @@ SPARQL Update `USING` identity behavior.
   constant INTO those patterns (turning a post-join FILTER over every enumerated row into a
   constant-seeded indexed scan; `?v` is re-bound via `Extend` so it stays in scope), and **(b)
   anti-join** — `FILTER(!bound(?v), LeftJoin(A, B))` becomes `Minus(A, B)` when `?v` is certain in `B`,
-  absent from `A`, and `A`/`B` share a certain variable. **IRI-only:** rewrite (a) fires ONLY for
+  absent from `A`, and `A`/`B` share a certain variable (no variable of a `SERVICE` is certain: its
+  solutions may omit a binding). **IRI-only:** rewrite (a) fires ONLY for
   `NamedNode` constants (`=` on IRIs is term-identity, so the substitution is exact); a **literal**
   equality (`?v = 1`, `?v = "1"^^xsd:decimal`) is NEVER rewritten — this is the deliberate avoidance
   contract for the open value-equality/decimal bug `sq-lr2ii`. Every rewrite is **bag-result-equivalent**

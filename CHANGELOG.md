@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **sparq-reason (N3):** a rule premise's own `@forAll` is supported in more places. Its
+  atoms can be proved by separately quantified statements, its predicate can be a
+  variable, `rdf:first` or `rdf:rest`, and backward rules are allowed when they conclude
+  none of the premise's predicates. The refusals that remain (builtin operands, quoted
+  values, scoped clauses, blank constants) are unchanged. (#6882)
+
+### Changed
+
+- **sparq-reason:** `MaterializedN3Graph` maintains stratified `log:notIncludes`
+  incrementally: negation over derived predicates no longer runs in fallback mode, and a
+  change to a negated predicate no longer rebuilds the closure. Recursive rules are
+  maintained by delete-and-rederive, and recomputed only when a change takes out a
+  large share of their facts. A rule that reads an unbound builtin input now runs in
+  fallback mode. (#2895)
+
+### Fixed
+
+- **sparq-reason:** `MaterializedN3Graph` agreed with a fresh run only for some insert
+  orders when a premise joined on the subject of a `log:uri` over a literal that is not a
+  plain `xsd:string`, or read a variable written inside a triple term in a builtin
+  operand. (#2895)
+
+## [0.1.10] - 2026-12-28
+
+A patch release that limits what untrusted RDF, SPARQL, SHACL, N3 and geometry input can
+cost, applies query limits on every worker thread, and closes gaps in the ACP, ODRL and MCP
+access checks. Read the ACP and MCP entries before upgrading. It also carries every change
+merged since 0.1.9: the main ones are below, and the compare link at the end of this file
+shows them all. This entry does not mean the release is published: verify the tagged run
+and every registry and release artifact. crates.io publication still waits on the bootstrap.
+
 ### Changed
 
 - **SPARQL:** a query or update is a syntax error if its operators nest more than 512
@@ -2313,7 +2346,8 @@ reproduce):
   single-pattern/FILTER comparisons short-circuit via index range-counting and are excluded
   from the claims above.
 
-[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.1.9...HEAD
+[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.1.10...HEAD
+[0.1.10]: https://github.com/sparq-org/sparq/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/sparq-org/sparq/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/sparq-org/sparq/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/sparq-org/sparq/compare/v0.1.6...v0.1.7
