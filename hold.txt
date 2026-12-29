@@ -1,1 +1,1 @@
-release 0.2.0 is being prepared, merges resume right after it
+main is not broken: version 0.2.0 is being prepared from bacc0d9b4, wait for it
