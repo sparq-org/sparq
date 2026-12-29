@@ -49,16 +49,20 @@ design: a larger-is-better score expressed as a deficit, zero `perf-gate.py` cha
 hand-curated topology ratchet lives in `crates/sparq-geo/tests/ogc_compliance_ratchet.rs`
 (`OGC_RATCHET_FLOOR`, asserted by `cargo test`).
 
-**Timing is ADVISORY** (trend-only, **never hard-gated** — and this dev box is non-canonical, so its
-timings are advisory only): the ci-bench hook harvests `geo_<name>_us` (best-of-iters query time)
-into the dashboard; it is **not** in `scripts/perf-gate.py`. The only hard `perf-gate` metric is the
-integer, runner-immune `geo_compliance_deficit`.
+`bench_geo join-checks` builds a separate grid of points and diagonal lines.
+Each box contains a matching endpoint and a point off the line. The runner
+compares every returned subject pair against that construction and counts
+calls to the registered `geof:sfIntersects`. The GeoSPARQL step in
+`scripts/ci-bench.sh` gates `geo_join_exact_checks` against
+[`perf-baseline.json`](../perf-baseline.json) alongside the compliance deficit.
+The dashboard timings (`geo_<name>_us`) remain advisory.
 
 ## Running it
 
 ```sh
 cargo build --release -p sparq-geo --example bench_geo
-bench/geo/run.sh                         # self-asserting: exit 1 on any count drift
+bench/geo/run.sh                         # exit 1 on any count drift
+target/release/examples/bench_geo join-checks
 ```
 
 `bench_geo bench <corpus.nt> [iters]` emits, per workload, the `name<TAB>count<TAB>us` contract the
@@ -101,19 +105,17 @@ reviewer-recognised real-world GeoSPARQL suite).
   rendering (`spatialF:nearby`) because standard `geof:distance`+`uom:metre` is non-executable on
   jena 5.4.0 (`research/gap-geo-2026-07.md` §6d). Non-topological queries count `COUNT(?ret)` over a
   `BIND`, so only rows where the function **evaluated** count — a real function-evaluation oracle.
-- **Oracle** — `queries-geographica/expected-geographica.tsv`: counts **derived by running BOTH
-  engines** on the pinned corpus (exact agreement on every bounded workload at pin time). The family
-  envelope (`geo-geographica-<ts>.json`) withholds a sparq timing unless sparq == expected and a
-  jena timing unless jena == sparq — same counts-before-timing invariant as the base family.
-- **sparq runner** — `bench_geo query <corpus.nt> <query.rq> [iters]` (needs the crate's default
-  `engine` feature): in-process load + `geof:` registry + full SPARQL eval, emitting the same
-  `name\tcount\tus` contract; the COUNT scalar convention matches `http_sparql_adapter.py`.
-- **q19 join** — the ~22k×12k naive cross-product spatial join has **no indexed path on either
-  engine**; at default caps it records honest `ERROR(timeout)` rows on BOTH sides. That absence is
-  the recorded comparative result, not a bug in the harness.
-
-This family is comparison-only (opt-in, no CI cost); the per-commit HARD gate stays `run.sh` +
-`expected.tsv` above, unchanged.
+- **Oracle** — Both engines agreed on the selection and buffer counts in
+  `queries-geographica/expected-geographica.tsv`. The q19 count comes from the
+  original sparq cross-product run alone (issue #2756). The comparison withholds
+  a sparq timing on a pin mismatch and a comparator timing on a live disagreement.
+- **sparq runner** — `bench_geo query <corpus.nt> <query.rq> [iters]` loads the
+  unchanged corpus and builds a `GeoIndex` for the two layer predicates before
+  timing SPARQL evaluation. It emits `name\tcount\tus` using the COUNT scalar.
+- **q19 join** — The runner installs the index and the `geof:` registry. The
+  engine probes the R-tree for intersecting boxes and rechecks the candidate
+  pairs with `geof:sfIntersects`. The synthetic join gate runs independently
+  of the optional Geographica download.
 
 ## GeoSPARQL Compliance Benchmark family (opt-in) <!-- [SONNET-4.6] sq-ql2iy -->
 

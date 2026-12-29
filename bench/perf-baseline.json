@@ -191,6 +191,11 @@
       "floor": 0,
       "threshold": 0.02,
       "mode": "auto"
+    },
+    "geo_join_exact_checks": {
+      "floor": 512,
+      "threshold": 0,
+      "mode": "auto"
     }
   }
 }

@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Indexed GeoSPARQL joins** use an installed spatial provider for common-point
+  relations and bounded metric distances between disconnected groups. The provider
+  bounds its tree walk by the target layer size. If the provider declines after
+  evaluation, the join reuses the groups it already scanned. Mandatory
+  filters can prune rows as soon as their variables are bound. The exact
+  spatial predicate checks surviving candidates, including pairs with
+  unindexed values.
+  `GeoIndex::build_with_predicates` lets layers keep their own serialization
+  predicates. Existing providers can decline the new operation by default (#2756).
+
 - **OWL 2 QL query rewriting** is available in workspace builds of `sparq-cli` with
   `--features ql`. Use `query <file> <format> --reason ql '<sparql>'` for conjunctive
   SELECT and ASK queries, including unions. The CLI checks consistency and runs the

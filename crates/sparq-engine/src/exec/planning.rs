@@ -125,6 +125,28 @@ pub(crate) fn bgp_estimate(
     let mut patterns = Vec::new();
     let mut filters = Vec::new();
     flatten_conjunction(p, &mut patterns, &mut filters);
+    if seeds.is_empty() {
+        if let Some(plan) = spatial::active()
+            .and_then(|index| spatial_join::plan(graph, index.as_ref(), &patterns, &filters))
+        {
+            let mut label = _dry_label;
+            if let Some(text) = label.as_deref_mut() {
+                *text = format!("BGP [{}]", plan.label());
+            }
+            let mut total = 1.0;
+            for component in plan.groups {
+                total *= estimate_flat(
+                    graph,
+                    &component.patterns,
+                    &component.filters,
+                    &[],
+                    false,
+                    label.as_deref_mut(),
+                )?;
+            }
+            return Ok(total);
+        }
+    }
     #[cfg(feature = "value-join")]
     if seeds.is_empty() {
         if let Some(plan) = component_join_plan(&patterns, &filters) {
@@ -1438,6 +1460,128 @@ pub(crate) fn collect_vars(patterns: &[TriplePattern]) -> Vec<Variable> {
         }
     }
     vars
+}
+
+/// Flattens a top-level `&&` tree into its conjuncts (left-to-right); a non-`And`
+/// expression is a single conjunct. A surviving FILTER row needs EVERY conjunct
+/// TRUE (false and type-error both eliminate), which is what licenses treating one
+/// mandatory conjunct as a join key.
+pub(super) fn top_conjuncts(e: &Expression) -> Vec<&Expression> {
+    match e {
+        Expression::And(a, b) => {
+            let mut v = top_conjuncts(a);
+            v.extend(top_conjuncts(b));
+            v
+        }
+        other => vec![other],
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Component {
+    pub(crate) patterns: Vec<TriplePattern>,
+    pub(crate) filters: Vec<Expression>,
+}
+
+/// The same partition drives both value and spatial joins.
+pub(super) struct ComponentLayout {
+    comp_of_pattern: Vec<usize>,
+    comp_vars: Vec<FxHashSet<Variable>>,
+    pub(super) var_comp: FxHashMap<Variable, usize>,
+}
+
+impl ComponentLayout {
+    /// Push whole local filters only. A mixed filter or a filter with no
+    /// variables stays residual. The caller must establish reorder safety.
+    pub(super) fn split(
+        &self,
+        patterns: &[TriplePattern],
+        filters: &[Expression],
+    ) -> (Vec<Component>, Vec<Expression>) {
+        let n_comps = self.comp_vars.len();
+        let mut components: Vec<_> = (0..n_comps).map(|_| Component::default()).collect();
+        for (tp, ci) in patterns.iter().zip(self.comp_of_pattern.iter().copied()) {
+            components[ci].patterns.push(tp.clone());
+        }
+        let mut residual: Vec<Expression> = Vec::new();
+        for f in filters {
+            let mut vs = FxHashSet::default();
+            expr_vars(f, &mut vs);
+            match (0..n_comps).find(|&i| !vs.is_empty() && vs.is_subset(&self.comp_vars[i])) {
+                Some(ci) => components[ci].filters.push(f.clone()),
+                None => residual.push(f.clone()),
+            }
+        }
+        (components, residual)
+    }
+}
+
+/// Collect every variable an expression reads, including `BOUND`.
+pub(super) fn expr_vars(e: &Expression, out: &mut FxHashSet<Variable>) {
+    use Expression::*;
+    match e {
+        Variable(v) | Bound(v) => {
+            out.insert(v.clone());
+        }
+        NamedNode(_) | Literal(_) => {}
+        And(a, b)
+        | Or(a, b)
+        | Equal(a, b)
+        | SameTerm(a, b)
+        | Greater(a, b)
+        | GreaterOrEqual(a, b)
+        | Less(a, b)
+        | LessOrEqual(a, b)
+        | Add(a, b)
+        | Subtract(a, b)
+        | Multiply(a, b)
+        | Divide(a, b) => {
+            expr_vars(a, out);
+            expr_vars(b, out);
+        }
+        UnaryPlus(a) | UnaryMinus(a) | Not(a) => expr_vars(a, out),
+        In(a, list) => {
+            expr_vars(a, out);
+            for x in list {
+                expr_vars(x, out);
+            }
+        }
+        If(c, t, f) => {
+            expr_vars(c, out);
+            expr_vars(t, out);
+            expr_vars(f, out);
+        }
+        Coalesce(list) | FunctionCall(_, list) => {
+            for x in list {
+                expr_vars(x, out);
+            }
+        }
+        Exists(p) => {
+            let mut vs = FxHashSet::default();
+            collect_pattern_vars(p, &mut vs);
+            out.extend(vs);
+        }
+    }
+}
+
+pub(super) fn component_layout(patterns: &[TriplePattern]) -> Option<ComponentLayout> {
+    let (comp_of_pattern, n_comps) = pattern_components(patterns, |_| false);
+    if n_comps < 2 {
+        return None;
+    }
+    let mut comp_vars: Vec<FxHashSet<Variable>> = vec![FxHashSet::default(); n_comps];
+    let mut var_comp: FxHashMap<Variable, usize> = FxHashMap::default();
+    for (i, tp) in patterns.iter().enumerate() {
+        for v in collect_vars(std::slice::from_ref(tp)) {
+            var_comp.insert(v.clone(), comp_of_pattern[i]);
+            comp_vars[comp_of_pattern[i]].insert(v);
+        }
+    }
+    Some(ComponentLayout {
+        comp_of_pattern,
+        comp_vars,
+        var_comp,
+    })
 }
 
 /// Group patterns connected by unseeded variables. Return the dense component

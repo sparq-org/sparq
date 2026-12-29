@@ -84,12 +84,6 @@ pub(super) fn eligible(patterns: &[TriplePattern], filters: &[Expression]) -> bo
         && filters.iter().all(expr_total)
 }
 
-#[derive(Default)]
-pub(crate) struct Component {
-    pub(crate) patterns: Vec<TriplePattern>,
-    pub(crate) filters: Vec<Expression>,
-}
-
 pub(crate) struct ComponentJoin {
     pub(crate) components: Vec<Component>,
     pub(crate) residual: Vec<Expression>,
@@ -107,61 +101,19 @@ pub(crate) fn component_join_plan(
         return None;
     }
 
-    // Connected components of the pattern set (patterns sharing a variable join
-    // anyway; only DISCONNECTED components cross-product today).
-    let (comp_of_pattern, n_comps) = pattern_components(patterns, |_| false);
-    if n_comps < 2 {
-        return None;
-    }
-    let mut comp_vars: Vec<FxHashSet<Variable>> = vec![FxHashSet::default(); n_comps];
-    let mut var_comp: FxHashMap<Variable, usize> = FxHashMap::default();
-    for (i, tp) in patterns.iter().enumerate() {
-        for v in collect_vars(std::slice::from_ref(tp)) {
-            var_comp.insert(v.clone(), comp_of_pattern[i]);
-            comp_vars[comp_of_pattern[i]].insert(v);
-        }
-    }
-
-    // Join edges: top-level `?a = ?b` conjuncts whose variables are pattern
-    // variables of two different components.
-    let mut edges: Vec<(Variable, Variable)> = Vec::new();
-    for f in filters {
-        for c in top_conjuncts(f) {
-            if let Some((a, b)) = as_var_eq(c) {
-                match (var_comp.get(a), var_comp.get(b)) {
-                    (Some(ca), Some(cb)) if ca != cb => edges.push((a.clone(), b.clone())),
-                    _ => {}
-                }
-            }
-        }
-    }
+    let layout = component_layout(patterns)?;
+    let edges: Vec<_> = component_equalities(&layout, filters)
+        .map(|(_, a, b)| (a.clone(), b.clone()))
+        .collect();
     if edges.is_empty() || budget::keep_ordinary_plan() {
         return None;
     }
 
-    // Split the filters: a filter whose variables all live in one component is
-    // evaluated WITH that component (sargable pushdown included); everything else —
-    // the join equalities, cross-component filters, variable-free filters and
-    // filters over variables bound nowhere — stays residual. Totality (checked
-    // above) makes this split order-invariant.
-    let mut components: Vec<_> = (0..n_comps).map(|_| Component::default()).collect();
-    for (tp, ci) in patterns.iter().zip(comp_of_pattern) {
-        components[ci].patterns.push(tp.clone());
-    }
-    let mut residual: Vec<Expression> = Vec::new();
-    for f in filters {
-        let mut vs = FxHashSet::default();
-        expr_vars(f, &mut vs);
-        match (0..n_comps).find(|&i| !vs.is_empty() && vs.is_subset(&comp_vars[i])) {
-            Some(ci) => components[ci].filters.push(f.clone()),
-            None => residual.push(f.clone()),
-        }
-    }
-
+    let (components, residual) = layout.split(patterns, filters);
     Some(ComponentJoin {
         components,
         residual,
-        var_comp,
+        var_comp: layout.var_comp,
         edges,
     })
 }
@@ -648,21 +600,6 @@ fn expr_total(e: &Expression) -> bool {
     }
 }
 
-/// Flattens a top-level `&&` tree into its conjuncts (left-to-right); a non-`And`
-/// expression is a single conjunct. A surviving FILTER row needs EVERY conjunct
-/// TRUE (false and type-error both eliminate), which is what licenses treating one
-/// equality conjunct as a join key.
-fn top_conjuncts(e: &Expression) -> Vec<&Expression> {
-    match e {
-        Expression::And(a, b) => {
-            let mut v = top_conjuncts(a);
-            v.extend(top_conjuncts(b));
-            v
-        }
-        other => vec![other],
-    }
-}
-
 /// `Some((a, b))` iff `e` is exactly `?a = ?b` for two distinct variables.
 pub(super) fn as_var_eq(e: &Expression) -> Option<(&Variable, &Variable)> {
     if let Expression::Equal(x, y) = e {
@@ -675,46 +612,16 @@ pub(super) fn as_var_eq(e: &Expression) -> Option<(&Variable, &Variable)> {
     None
 }
 
-/// Collects every variable an expression reads (including `BOUND`). Only called on
-/// [`expr_total`] shapes, so `EXISTS` / `FunctionCall` are unreachable — handled
-/// conservatively anyway (their variables are collected, keeping the ⊆-component
-/// check safe if the whitelist ever widens).
-fn expr_vars(e: &Expression, out: &mut FxHashSet<Variable>) {
-    use Expression::*;
-    match e {
-        Variable(v) | Bound(v) => {
-            out.insert(v.clone());
-        }
-        NamedNode(_) | Literal(_) => {}
-        And(a, b) | Or(a, b) | Equal(a, b) | SameTerm(a, b) | Greater(a, b)
-        | GreaterOrEqual(a, b) | Less(a, b) | LessOrEqual(a, b) | Add(a, b)
-        | Subtract(a, b) | Multiply(a, b) | Divide(a, b) => {
-            expr_vars(a, out);
-            expr_vars(b, out);
-        }
-        UnaryPlus(a) | UnaryMinus(a) | Not(a) => expr_vars(a, out),
-        In(a, list) => {
-            expr_vars(a, out);
-            for x in list {
-                expr_vars(x, out);
-            }
-        }
-        If(c, t, f) => {
-            expr_vars(c, out);
-            expr_vars(t, out);
-            expr_vars(f, out);
-        }
-        Coalesce(list) | FunctionCall(_, list) => {
-            for x in list {
-                expr_vars(x, out);
-            }
-        }
-        Exists(p) => {
-            let mut vs = FxHashSet::default();
-            collect_pattern_vars(p, &mut vs);
-            out.extend(vs);
-        }
-    }
+/// Both plans give the value join priority for a mandatory equality
+/// between two pattern components.
+pub(super) fn component_equalities<'a>(
+    layout: &'a ComponentLayout,
+    filters: &'a [Expression],
+) -> impl Iterator<Item = (&'a Expression, &'a Variable, &'a Variable)> {
+    filters.iter().flat_map(top_conjuncts).filter_map(|c| {
+        let (a, b) = as_var_eq(c)?;
+        (layout.var_comp.get(a)? != layout.var_comp.get(b)?).then_some((c, a, b))
+    })
 }
 
 /// Hash hits are candidates. The residual filters always decide equality.
