@@ -155,12 +155,15 @@ impl Routes {
             return code.into_response();
         }
         let target = self.target.read().unwrap().clone();
-        let request = self
+        let mut request = self
             .http
             .post(format!("{target}{path}"))
             .header("authorization", req.headers()["authorization"].clone())
-            .header("content-type", "application/json")
-            .body(to_bytes(req.into_body(), 4096).await.unwrap());
+            .header("content-type", "application/json");
+        if let Some(name) = req.headers().get("x-sparq-replica") {
+            request = request.header("x-sparq-replica", name.clone());
+        }
+        let request = request.body(to_bytes(req.into_body(), 4096).await.unwrap());
         let Ok(reply) = request.send().await else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };

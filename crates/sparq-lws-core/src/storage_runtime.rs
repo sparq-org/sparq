@@ -30,6 +30,7 @@ const ENV_RECLAIM_DELAY: &str = "SOLID_SERVER_RECLAIM_DELAY_SECS";
 const ENV_REPLICA_OF: &str = "SOLID_SERVER_REPLICA_OF";
 const ENV_REPLICA_CA_FILE: &str = "SOLID_SERVER_REPLICA_CA_FILE";
 const ENV_REPLICA_WAIT: &str = "SOLID_SERVER_REPLICA_WAIT_MS";
+const ENV_REPLICA_NAME: &str = "SOLID_SERVER_REPLICA_NAME";
 const SHIPPING_SETTINGS: &[&str] = &[
     ENV_SHIP_TOKEN,
     ENV_SHIP_MAX_BYTES,
@@ -37,6 +38,7 @@ const SHIPPING_SETTINGS: &[&str] = &[
     ENV_REPLICA_OF,
     ENV_REPLICA_CA_FILE,
     ENV_REPLICA_WAIT,
+    ENV_REPLICA_NAME,
 ];
 
 const ENV_SNAPSHOT_TOKEN: &str = "SOLID_SERVER_SNAPSHOT_TOKEN";
@@ -647,10 +649,19 @@ impl StorageConfig {
                     .serve_replica(native, index, access, _base_url, drain.clone())
                     .await;
             }
-            native.app = self.with_shipping_routes(native.app, &index, _base_url)?;
+            let followers = std::sync::Arc::new(shipping::wire::Followers::default());
+            native.app = self.with_snapshot_route(native.app, index.clone());
+            // The feed only reads the log, and replicas need it while changes are refused. Its
+            // `POST` would count as a change behind the drain.
+            let app = native.behind(drain);
+            let app = self.with_shipping_routes(app, &index, _base_url, followers.clone())?;
+            Ok(self.with_handover_route(app, index, followers, drain.clone()))
         }
-        native.app = self.with_snapshot_route(native.app, index);
-        Ok(native.behind(drain))
+        #[cfg(not(feature = "log-shipping"))]
+        {
+            native.app = self.with_snapshot_route(native.app, index);
+            Ok(native.behind(drain))
+        }
     }
 
     /// Open the configured native byte plane while retaining the data-directory index.
@@ -1334,6 +1345,11 @@ impl StorageShutdown {
             sparq_lws_core::store::SparqClient::lifecycle(&client)
                 .stop_crypt()
                 .await;
+            // Another directory may already go on from here, and this one is checkpointed.
+            #[cfg(feature = "log-shipping")]
+            if client.handed_over() {
+                return Ok(());
+            }
             // Graph::compact checkpoints and fsyncs the image and parent directory under
             // the index lock. The last handle (including any serving reads) joins the actor.
             let result = client.compact().await;

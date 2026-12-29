@@ -12,12 +12,18 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sparq_core::shipping::{Inclusion, Position, ReadError, ShipReader};
 use sparq_lws_core::{operator::OperatorToken, store::EmbeddedSparqClient};
-use std::{sync::Arc, time::Duration};
-use tokio::time::{sleep, timeout, Instant};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use tokio::{
+    sync::watch,
+    time::{sleep, timeout, Instant},
+};
 
 pub(crate) const HEAD: &str = "/admin/ship/head";
 pub(crate) const FEED: &str = "/admin/ship";
 pub(crate) const FINGERPRINT: &str = "x-sparq-store";
+/// The configured name of the replica that asks. A header, because the body refuses fields
+/// that an older writer does not know.
+pub(crate) const REPLICA: &str = "x-sparq-replica";
 const BATCH_BYTES: usize = 4 << 20;
 const LONG_POLL: Duration = Duration::from_millis(500);
 
@@ -55,9 +61,69 @@ pub(crate) struct Image {
     pub resumable: bool,
 }
 
+/// Where each named replica stands. It asks for the entries after a position only once all
+/// before are durable in its index, so its last question says what it has applied.
+pub(crate) struct Followers(watch::Sender<BTreeMap<String, Position>>);
+
+/// Only holders of the feed token are recorded. This bounds what a misconfigured one can add.
+const MAX_FOLLOWERS: usize = 1024;
+
+impl Default for Followers {
+    fn default() -> Self {
+        Self(watch::channel(BTreeMap::new()).0)
+    }
+}
+
+impl Followers {
+    pub(crate) fn asked(&self, name: &str, after: Position) {
+        self.0.send_if_modified(|known| {
+            if let Some(last) = known.get_mut(name) {
+                return std::mem::replace(last, after) != after;
+            }
+            let room = known.len() < MAX_FOLLOWERS;
+            if room {
+                known.insert(name.to_owned(), after);
+            }
+            room
+        });
+    }
+
+    /// Wait until each of `names` has every commit, and return the last one's position. A commit
+    /// can come in between, and a replica that takes it together with the one before never asks
+    /// from there, so this compares with the newest position each time.
+    pub(crate) async fn caught_up(
+        &self,
+        names: &[String],
+        reader: &ShipReader,
+    ) -> Result<Position, ReadError> {
+        let mut asked = self.0.subscribe();
+        loop {
+            // Marked as seen first, so that a question asked from here on wakes this up.
+            asked.borrow_and_update();
+            let position = reader.head()?.history.position();
+            if self.missing(names, position).is_empty() {
+                return Ok(position);
+            }
+            if asked.changed().await.is_err() {
+                return Err(ReadError::Closed);
+            }
+        }
+    }
+
+    pub(crate) fn missing(&self, names: &[String], position: Position) -> Vec<String> {
+        let known = self.0.borrow();
+        names
+            .iter()
+            .filter(|name| known.get(*name) != Some(&position))
+            .cloned()
+            .collect()
+    }
+}
+
 pub(crate) struct Writer {
     pub token: OperatorToken,
     pub reader: ShipReader,
+    pub followers: Arc<Followers>,
     pub images: EmbeddedSparqClient,
     pub fingerprint: String,
     pub replay_id: Option<String>,
@@ -117,6 +183,11 @@ impl Writer {
     }
 
     async fn feed(&self, request: Request) -> Response {
+        let name = match request.headers().get(REPLICA).map(HeaderValue::to_str) {
+            None => None,
+            Some(Ok(name)) if super::config::is_name(name) => Some(name.to_owned()),
+            Some(_) => return StatusCode::BAD_REQUEST.into_response(),
+        };
         let bytes = match timeout(Duration::from_secs(2), to_bytes(request.into_body(), 1024)).await
         {
             Ok(Ok(bytes)) => bytes,
@@ -129,6 +200,9 @@ impl Writer {
         let Ok(after) = format!("{}.{}", cursor.timeline, cursor.after).parse::<Position>() else {
             return StatusCode::BAD_REQUEST.into_response();
         };
+        if let Some(name) = &name {
+            self.followers.asked(name, after);
+        }
         let until = Instant::now() + LONG_POLL;
         // Poll only the in-memory publication while caught up. Never occupy
         // a blocking worker or hold an index lock across the wait.

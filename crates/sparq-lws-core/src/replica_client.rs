@@ -27,6 +27,7 @@ pub(super) struct Writer {
     http: Client,
     origin: Url,
     token: String,
+    name: Option<String>,
     fingerprint: String,
     replay: String,
     wait: Duration,
@@ -60,6 +61,7 @@ impl Writer {
             http,
             origin: replica.origin.clone(),
             token: settings.token.clone(),
+            name: replica.name.clone(),
             fingerprint,
             replay: replay.clone(),
             wait: replica.wait,
@@ -100,11 +102,11 @@ impl Writer {
     }
 
     pub(super) async fn pull(&self, after: Position) -> Result<Option<Vec<u8>>, Failure> {
-        let reply = self
-            .request(wire::FEED)
-            .json(&wire::Cursor::from(after))
-            .send()
-            .await?;
+        let mut request = self.request(wire::FEED).json(&wire::Cursor::from(after));
+        if let Some(name) = &self.name {
+            request = request.header(wire::REPLICA, name);
+        }
+        let reply = request.send().await?;
         match reply.status() {
             StatusCode::NO_CONTENT => return Ok(None),
             StatusCode::OK => {}

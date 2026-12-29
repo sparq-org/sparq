@@ -14,6 +14,11 @@ use super::{
     refuse_frozen, EmbeddedSparqClient, Graph, SparqError,
 };
 
+#[cfg(feature = "log-shipping")]
+mod handover;
+#[cfg(feature = "log-shipping")]
+pub use handover::HandoverToken;
+
 #[derive(Debug)]
 pub(in crate::store) struct Snapshots {
     data: PathBuf,
@@ -572,46 +577,78 @@ impl Snapshots {
         &self,
         lists: &sparq_lws_blob_object::ObjectBlobStore,
     ) -> io::Result<Vec<String>> {
-        let failed = |id: &str, e: &dyn std::fmt::Display| {
-            io::Error::other(format!("the stored key list of snapshot {id}: {e}"))
-        };
-        let mut stored = lists
-            .key_list_ids()
-            .await
-            .map_err(|e| io::Error::other(format!("the stored snapshot key lists: {e}")))?;
-        stored.sort_unstable_by(|a, b| (a.len(), a).cmp(&(b.len(), b)));
+        let stored = stored_ids(lists).await?;
         let mut elsewhere = Vec::new();
         for id in &stored {
-            let list = lists.key_list(id).await.map_err(|e| failed(id, &e))?;
-            let manifest = decode_list(&list).map_err(|e| failed(id, &e))?;
-            let local = self.root().join(id);
-            if !local.try_exists()? {
+            let (manifest, local) = self.stored_list(lists, id).await?;
+            if !local {
                 elsewhere.push(id.clone());
-            } else if fs::read_to_string(local.join("blob-keys.txt"))? != manifest {
-                return Err(failed(id, &"differs from the snapshot in this directory"));
             }
             let mut pins = self.pins.write().expect("snapshot pins");
             pins.retained.extend(manifest.lines().map(str::to_owned));
         }
-        let root = self.root();
-        if root.try_exists()? {
-            for entry in fs::read_dir(root)? {
-                let name = entry?.file_name();
-                let Some(id) = name.to_str().filter(|name| timestamp(name)) else {
-                    continue;
-                };
-                if stored.iter().any(|known| known == id) {
-                    continue;
-                }
-                let manifest = fs::read_to_string(self.root().join(id).join("blob-keys.txt"))?;
-                lists
-                    .put_key_list(id, encode_list(&manifest))
-                    .await
-                    .map_err(|e| failed(id, &e))?;
+        for id in self.published()? {
+            if stored.contains(&id) {
+                continue;
             }
+            let manifest = fs::read_to_string(self.root().join(&id).join("blob-keys.txt"))?;
+            lists
+                .put_key_list(&id, encode_list(&manifest))
+                .await
+                .map_err(|e| list_error(&id, &e))?;
         }
         Ok(elsewhere)
     }
+
+    /// The lines of a stored list, and whether the snapshot is in this directory too. Fails
+    /// when the two differ.
+    #[cfg(feature = "blob-object")]
+    async fn stored_list(
+        &self,
+        lists: &sparq_lws_blob_object::ObjectBlobStore,
+        id: &str,
+    ) -> io::Result<(String, bool)> {
+        let list = lists.key_list(id).await.map_err(|e| list_error(id, &e))?;
+        let manifest = decode_list(&list).map_err(|e| list_error(id, &e))?;
+        let dir = self.root().join(id);
+        let local = dir.try_exists()?;
+        if local && fs::read_to_string(dir.join("blob-keys.txt"))? != manifest {
+            return Err(list_error(id, &"differs from the snapshot in this directory"));
+        }
+        Ok((manifest.to_owned(), local))
+    }
+
+    /// The timestamps of the snapshots in this directory.
+    #[cfg(feature = "blob-object")]
+    fn published(&self) -> io::Result<Vec<String>> {
+        let root = self.root();
+        if !root.try_exists()? {
+            return Ok(Vec::new());
+        }
+        let mut found = Vec::new();
+        for entry in fs::read_dir(root)? {
+            if let Some(id) = entry?.file_name().to_str().filter(|name| timestamp(name)) {
+                found.push(id.to_owned());
+            }
+        }
+        Ok(found)
+    }
+}
+
+#[cfg(feature = "blob-object")]
+fn list_error(id: &str, e: &dyn std::fmt::Display) -> io::Error {
+    io::Error::other(format!("the stored key list of snapshot {id}: {e}"))
+}
+
+/// The timestamps of all stored lists, oldest first.
+#[cfg(feature = "blob-object")]
+async fn stored_ids(lists: &sparq_lws_blob_object::ObjectBlobStore) -> io::Result<Vec<String>> {
+    let mut stored = lists
+        .key_list_ids()
+        .await
+        .map_err(|e| io::Error::other(format!("the stored snapshot key lists: {e}")))?;
+    stored.sort_unstable_by(|a, b| (a.len(), a).cmp(&(b.len(), b)));
+    Ok(stored)
 }
 
 /// Whether the timestamp `id` is later than `other`.

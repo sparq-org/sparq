@@ -1,8 +1,8 @@
 //! Startup checks and offline installation of a copied online snapshot.
 
 use super::super::{
-    invalid, validate_format, write_format, StorageConfig, ENV_REPLICA_CA_FILE, ENV_REPLICA_OF,
-    ENV_REPLICA_WAIT,
+    invalid, validate_format, write_format, StorageConfig, ENV_REPLICA_CA_FILE, ENV_REPLICA_NAME,
+    ENV_REPLICA_OF, ENV_REPLICA_WAIT,
 };
 use super::positive;
 use sparq_lws_core::store::EmbeddedSparqClient;
@@ -13,6 +13,16 @@ pub(super) struct ReplicaConfig {
     pub origin: Url,
     pub roots: Vec<reqwest::Certificate>,
     pub wait: Duration,
+    /// What the writer calls this replica in a handover.
+    pub name: Option<String>,
+}
+
+/// Whether `name` can name a replica, in the settings, the feed and a handover.
+pub(super) fn is_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 impl ReplicaConfig {
@@ -20,7 +30,13 @@ impl ReplicaConfig {
         origin: String,
         wait: Option<String>,
         ca: Option<String>,
+        name: Option<String>,
     ) -> io::Result<Self> {
+        if name.as_deref().is_some_and(|name| !is_name(name)) {
+            return Err(invalid(format!(
+                "{ENV_REPLICA_NAME} must be 1 to 64 letters, digits, dots, dashes or underscores"
+            )));
+        }
         let origin =
             Url::parse(&origin).map_err(|_| invalid(format!("invalid {ENV_REPLICA_OF}")))?;
         let local = match origin.host() {
@@ -49,6 +65,7 @@ impl ReplicaConfig {
             origin,
             roots,
             wait,
+            name,
         })
     }
 }
@@ -77,11 +94,11 @@ fn load_roots(file: String) -> io::Result<Vec<reqwest::Certificate>> {
     Ok(roots)
 }
 
-fn format(dir: &Path, encrypted: bool, url: Option<&str>) -> io::Result<Vec<u8>> {
+pub(super) fn format(dir: &Path, encrypted: bool, url: Option<&str>) -> io::Result<Vec<u8>> {
     let bytes = fs::read(dir.join("format.json"))?;
     let major = validate_format(&bytes, encrypted, url)?;
     if (major == 2) != encrypted {
-        return Err(invalid("replica encryption must match the image"));
+        return Err(invalid("the encryption setting must match format.json"));
     }
     Ok(bytes)
 }

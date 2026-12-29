@@ -311,6 +311,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if !args.is_empty() {
+        #[cfg(feature = "log-shipping")]
+        match args.as_slice() {
+            [command] if command == "handover-token" => {
+                let (token, changed) = StorageConfig::from_env()?.handover_token().await?;
+                if changed {
+                    eprintln!("WARNING: the stored snapshot key lists have changed since the handover. This token names them as they are now.");
+                }
+                println!("{token}");
+                return Ok(());
+            }
+            [command, at, token] if command == "promote" && at == "--at" => {
+                let token = token.to_str().ok_or("expected a handover token")?.parse()?;
+                StorageConfig::from_env()?.promote(&token).await?;
+                eprintln!("Promoted. Start this data directory as the writer.");
+                return Ok(());
+            }
+            _ => {}
+        }
         #[cfg(feature = "embedded-sparq")]
         if let [command, id] = args.as_slice() {
             #[cfg(feature = "log-shipping")]
@@ -336,7 +354,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         #[cfg(feature = "log-shipping")]
-        return Err("usage: sparq-lws-core [restore-snapshot <timestamp> | forget-snapshot <timestamp> | bootstrap-replica <image-directory>]".into());
+        return Err("usage: sparq-lws-core [restore-snapshot <timestamp> | forget-snapshot <timestamp> | bootstrap-replica <image-directory> | handover-token | promote --at <token>]".into());
         #[cfg(not(feature = "log-shipping"))]
         return Err("usage: sparq-lws-core [restore-snapshot <timestamp> | forget-snapshot <timestamp> (requires blob-object)] (requires embedded-sparq)".into());
     }
@@ -1160,7 +1178,7 @@ impl NativeApp {
     }
 }
 
-type StartReconciler = Box<dyn FnOnce() -> Option<tokio::task::JoinHandle<()>> + Send>;
+type StartReconciler = Box<dyn Fn() -> Option<tokio::task::JoinHandle<()>> + Send + Sync>;
 
 /// Build one selected backend in one of two shapes: the original direct store when reconciliation is
 /// OFF, or shared handles owned by both the request path and one periodic task when it is ON. Keeping
@@ -1271,7 +1289,9 @@ where
             identity,
         )
         .await?;
-        let start = move || spawn_periodic_if_configured(sparq, blob, reconcile_interval);
+        let start = move || {
+            spawn_periodic_if_configured(sparq.clone(), blob.clone(), reconcile_interval)
+        };
         Ok((app, Box::new(start)))
     } else {
         let store = CompositeStore::with_body_cache(sparq, blob, body_cache_from_env())

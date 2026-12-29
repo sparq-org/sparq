@@ -219,6 +219,8 @@ fn revocation_is_immediate_on_every_replica_including_warm_acl_caches() {
     });
 }
 
+#[path = "handover_tests.rs"]
+mod handover;
 #[path = "replica_wire.rs"]
 mod wire;
 use wire::{Mode, Relay};

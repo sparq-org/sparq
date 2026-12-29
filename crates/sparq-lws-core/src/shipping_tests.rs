@@ -28,6 +28,7 @@ use std::{future::Future, io::Write, net::SocketAddr, path::Path, sync::Arc};
 
 const SECRET: &str = "private-feed-credential-01234567";
 const SNAP: &str = "snapshot-only";
+const DRAINER: &str = "ends-the-server-0123456789abcdef";
 const ITEM: &str = "https://pod.example/item";
 
 fn run(test: impl Future<Output = ()>) {
@@ -211,7 +212,7 @@ impl Site {
             SharedReplay::new(Arc::new(backend)),
         )
         .unwrap();
-        let drain = Drain::new(None).unwrap();
+        let drain = Drain::new(Some(DRAINER)).unwrap();
         let (native, start) = crate::build_app_for_backend(
             index.clone(),
             blobs,
@@ -752,6 +753,7 @@ fn http_feed_stops_at_the_published_offset_during_and_after_failed_checkpoint() 
         let writer = shipping::wire::Writer {
             token: sparq_lws_core::operator::OperatorToken::new(SECRET),
             reader: graph.ship_reader().unwrap(),
+            followers: Default::default(),
             // This test controls the graph's transaction boundary directly.
             // There are no retained snapshots.
             images: EmbeddedSparqClient::in_memory().unwrap(),

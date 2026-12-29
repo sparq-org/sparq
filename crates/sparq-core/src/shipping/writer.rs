@@ -1,5 +1,6 @@
 //! Writer lifecycle and the three journal barriers (finish, clear and group).
 
+use super::handover::require_index_name;
 use super::log::ShipLog;
 use super::{format, invalid, position, History, Position, Session, ShipConfig, ShipReader};
 use crate::{
@@ -24,9 +25,27 @@ pub(super) struct Writer {
     history: History,
     published: Position,
     pending: Option<Pending>,
+    /// Another directory may continue this history: nothing more is committed here.
+    handed_over: bool,
 }
 
 impl Writer {
+    pub(super) fn refuse_handed_over(&self) -> Result<(), &'static str> {
+        if self.handed_over {
+            return Err("this writer was handed over");
+        }
+        Ok(())
+    }
+
+    /// Whether `at` is the last commit, and is published.
+    pub(super) fn is_at(&self, at: Position) -> bool {
+        self.pending.is_none() && self.published == at && self.history.position() == at
+    }
+
+    pub(super) fn hand_over(&mut self) {
+        self.handed_over = true;
+    }
+
     fn append(&mut self, mut bytes: &[u8]) -> io::Result<()> {
         let tip = self.history.position();
         let mut before = self.published;
@@ -57,7 +76,7 @@ impl Session {
     // For writes, take the tree permit first. Checkpoint flush may take
     // this mutex to sync the ship log. Never enter journal, redo or
     // checkpoint code with it held. The permit serializes the whole update.
-    fn writer(&self) -> Option<MutexGuard<'_, Writer>> {
+    pub(super) fn writer(&self) -> Option<MutexGuard<'_, Writer>> {
         self.writer
             .as_ref()
             .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
@@ -76,16 +95,7 @@ impl Graph {
     /// durable commit requires dropping and reopening the graph.
     pub fn open_writer(index: &Path, config: ShipConfig) -> io::Result<Graph> {
         config.validate()?;
-        let owned = claim_store(index, Claim::Writer, |dir, _| {
-            if dir.file_name().is_some_and(|name| name == "index") {
-                Ok(())
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "expected <data>/index beside <data>/ship",
-                ))
-            }
-        })?;
+        let owned = claim_store(index, Claim::Writer, |dir, _| require_index_name(dir))?;
         let dir = owned.dir;
         check_store_internals(&dir)?;
         let role = owned.role;
@@ -143,6 +153,7 @@ impl Graph {
                 history,
                 published,
                 pending: None,
+                handed_over: false,
             }),
         );
         if restart {
@@ -190,6 +201,9 @@ impl Graph {
         let writer = session
             .writer()
             .ok_or_else(|| (false, "only a shipping writer accepts local commits".into()))?;
+        writer
+            .refuse_handed_over()
+            .map_err(|e| (false, e.into()))?;
         if self.txn.as_ref().is_none_or(|j| j.dir != session.index) || tree.materializing() {
             return Err((
                 false,

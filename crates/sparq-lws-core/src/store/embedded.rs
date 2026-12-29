@@ -96,6 +96,8 @@ mod replica_index;
 #[cfg(feature = "log-shipping")]
 pub use replica_index::ReplicaAccess;
 mod snapshot;
+#[cfg(feature = "log-shipping")]
+pub use snapshot::HandoverToken;
 pub(super) use snapshot::Snapshots;
 
 /// The OS-thread name the [`Graph`]-owning actor runs under. Named so a `ps`/profiler/crash dump

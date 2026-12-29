@@ -9,7 +9,9 @@
 //! Seed a replica with [`Graph::save_shipping_image`] and [`Graph::bootstrap_replica`],
 //! then pass successive [`ShipReader::read_after`] results to [`Graph::apply_shipped`].
 //! The feed includes the entire dataset. Checksums detect damage only. Authenticate
-//! the source and protect the transport. A replica cannot be promoted to a writer.
+//! the source and protect the transport. To move the writer to a replica, stop the commits,
+//! let the replica apply the last one, then call [`Graph::hand_over_writer`] on the writer and
+//! [`Graph::promote_replica`] on the replica, both with that position.
 //!
 //! ```
 //! use oxrdf::{NamedNode, Term};
@@ -42,6 +44,7 @@
 //! ```
 
 mod format;
+mod handover;
 mod log;
 mod position;
 mod reader;

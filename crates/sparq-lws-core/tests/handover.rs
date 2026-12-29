@@ -350,8 +350,10 @@ mod durable {
     }
 
     fn ready(drain: &Drain) -> oneshot::Receiver<()> {
-        let (gc, stopped) = oneshot::channel();
-        drain.ready(|| {
+        let (gc, stopped) = oneshot::channel::<()>();
+        let gc = std::sync::Mutex::new(Some(gc));
+        drain.ready(move || {
+            let gc = gc.lock().unwrap().take();
             Some(tokio::spawn(async move {
                 let _gc = gc;
                 pending::<()>().await

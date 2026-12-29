@@ -253,7 +253,7 @@ mod delayed {
                 let run = async {
                     while let Some((due, claim)) = recv.recv().await {
                         tokio::time::sleep_until(due).await;
-                        let Some(_guard) = crate::drain::background(Some(&drain)) else {
+                        let Some(_guard) = crate::drain::background_after_pause(&drain).await else {
                             break;
                         };
                         let (Some(sparq), Some(blob)) = (index.upgrade(), blobs.upgrade()) else {

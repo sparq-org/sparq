@@ -3,20 +3,28 @@
 
 use super::{
     invalid, validate_format, StorageConfig, ENV_BLOB_URL, ENV_RECLAIM_DELAY, ENV_REPLICA_CA_FILE,
-    ENV_REPLICA_OF, ENV_REPLICA_WAIT, ENV_SHIP_MAX_BYTES, ENV_SHIP_TOKEN,
+    ENV_REPLICA_NAME, ENV_REPLICA_OF, ENV_REPLICA_WAIT, ENV_SHIP_MAX_BYTES, ENV_SHIP_TOKEN,
 };
 use axum::Router;
 use sha2::{Digest, Sha256};
 use sparq_core::shipping::ShipConfig;
 use sparq_lws_core::{
-    operator::OperatorToken, redis_replay::BackendReplay, store::EmbeddedSparqClient,
+    drain::Drain, operator::OperatorToken, redis_replay::BackendReplay, store::EmbeddedSparqClient,
 };
-use std::{io, sync::OnceLock, time::Duration};
+use std::{
+    io,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 #[path = "replica_client.rs"]
 mod client;
 #[path = "replica_config.rs"]
 pub(super) mod config;
+#[path = "handover_routes.rs"]
+pub(super) mod handover;
+#[path = "handover_runtime.rs"]
+mod offline;
 #[path = "replica_runtime.rs"]
 mod replica;
 #[path = "ship_routes.rs"]
@@ -55,10 +63,11 @@ impl Shipping {
         let origin = var(ENV_REPLICA_OF);
         let wait = var(ENV_REPLICA_WAIT);
         let ca = var(ENV_REPLICA_CA_FILE);
-        if ca.is_some() && origin.is_none() {
-            return Err(invalid(format!(
-                "{ENV_REPLICA_CA_FILE} requires {ENV_REPLICA_OF}"
-            )));
+        let name = var(ENV_REPLICA_NAME);
+        for (key, set) in [(ENV_REPLICA_CA_FILE, &ca), (ENV_REPLICA_NAME, &name)] {
+            if set.is_some() && origin.is_none() {
+                return Err(invalid(format!("{key} requires {ENV_REPLICA_OF}")));
+            }
         }
         let Some(token) = var(ENV_SHIP_TOKEN) else {
             if cap.is_some() || delay.is_some() || origin.is_some() || wait.is_some() {
@@ -112,7 +121,7 @@ impl Shipping {
                     "replicas cannot configure snapshots, admin drain, log retention or reclaim",
                 ));
             }
-            Some(config::ReplicaConfig::read(origin, wait, ca)?)
+            Some(config::ReplicaConfig::read(origin, wait, ca, name)?)
         } else {
             if wait.is_some() {
                 return Err(invalid(format!(
@@ -198,6 +207,7 @@ impl StorageConfig {
         app: Router,
         client: &EmbeddedSparqClient,
         base_url: &str,
+        followers: Arc<wire::Followers>,
     ) -> io::Result<Router> {
         let Some(settings) = &self.shipping else {
             return Ok(app);
@@ -208,6 +218,7 @@ impl StorageConfig {
         let writer = wire::Writer {
             token: OperatorToken::new(&settings.token),
             reader,
+            followers,
             images: client.clone(),
             fingerprint: self.fingerprint(base_url)?,
             replay_id: settings.replay_id.get().cloned(),
@@ -215,5 +226,26 @@ impl StorageConfig {
             max_bytes: settings.log.max_bytes,
         };
         Ok(writer.routes(app))
+    }
+
+    /// Serve the handover around `app`, which is already behind `drain`.
+    pub(crate) fn with_handover_route(
+        &self,
+        app: Router,
+        index: EmbeddedSparqClient,
+        followers: Arc<wire::Followers>,
+        drain: Drain,
+    ) -> Router {
+        // Only a shipping writer has replicas that could go on.
+        let Some(reader) = index.ship_reader() else {
+            return app;
+        };
+        let handover = handover::Handover {
+            drain,
+            index,
+            reader,
+            followers,
+        };
+        handover.route(app)
     }
 }
