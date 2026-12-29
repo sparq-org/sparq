@@ -461,9 +461,11 @@ name = "sparq-core"
 version = "0.1.10"
 dependencies = [
  "hashbrown",
+ "oxiri",
  "oxrdf",
  "oxttl",
  "rustc-hash",
+ "sparq-spargebra",
 ]
 
 [[package]]
@@ -520,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-spargebra"
-version = "0.4.6"
+version = "0.4.8"
 dependencies = [
  "oxilangtag",
  "oxiri",

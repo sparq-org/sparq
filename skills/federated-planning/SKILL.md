@@ -494,10 +494,15 @@ since:
     mapping binds, so a position term carries **no** name bytes (the header bit IS the name),
     and a 1-byte kind tag distinguishes IRI / blank / literal so the bare lexical bytes follow
     length-prefixed with **no** `<>`/`""` framing. A binding over an arbitrary (non-position)
-    variable name still round-trips losslessly via an overflow EXTRA section, and the binary
-    wire carries literals with embedded `=`, whitespace, or newlines that the one-mapping-
-    per-line text wire cannot represent (the text writer drops a non-position variable — it
-    has no brTPF slot). The container leads with a 4-byte magic (`BINARY_MAGIC`, ASCII `bTPF`)
+    variable name still round-trips losslessly via an overflow EXTRA section. The text writer
+    takes the `FragPattern` too: a binding maps variable names to terms, and the pattern says
+    which positions those variables hold. It returns an empty block when a binding shares no
+    variable with the pattern, because such a block does not restrict the fragment.
+    For such bindings `BrTpfSource::solutions` sends one unbound request. It leaves out
+    bindings that give the predicate a literal or a blank node, sends nothing when none is
+    left, and always returns each distinct match once. The text
+    grammar itself is `sparq_engine::brtpf`, which the server's parser also uses. The binary
+    container leads with a 4-byte magic (`BINARY_MAGIC`, ASCII `bTPF`)
     + a 1-byte `BINARY_VERSION` so a future revision is detectable, and `decode_bindings`
     validates every length against the remaining input, so a truncated / bad-magic / bad-
     version / bad-kind / varint-overflow buffer is a clean `WireError`, never a panic or OOB
