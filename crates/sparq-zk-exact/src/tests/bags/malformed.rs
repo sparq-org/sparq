@@ -516,4 +516,19 @@ fn no_signed_tagged_string_takes_the_value_of_another() {
     let value = honest.table().pages[CATEGORY][0][5];
     let odd = forge(2, &fact(1, "\"b\"@en"), |t| t.pages[CATEGORY][0][5] = value);
     stays(&q, &honest, &odd);
+    // The tie also holds inside one credential.
+    let both = fact(9, "\"a\"@en") + &fact(1, "\"b\"@en");
+    let one = |edit: &dyn Fn(&mut Table)| {
+        let wallet = forge(1, &both, edit);
+        let r = req(&q, 1);
+        let plan = r.admit(r.verification_key).unwrap();
+        Relation::select(&r, &plan, &[&wallet], &Inputs::default())
+            .is_ok_and(|p| valid(&local(r.shape().unwrap()), p))
+    };
+    assert!(one(&|_| ()));
+    assert!(!one(&|t| {
+        for row in 0..2 {
+            t.pages[CATEGORY][row][5] = value;
+        }
+    }));
 }

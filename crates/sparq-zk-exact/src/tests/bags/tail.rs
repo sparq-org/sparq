@@ -292,6 +292,23 @@ fn an_unread_blank_column_survives_a_public_projection() {
 }
 
 #[test]
+fn the_tail_charges_the_length_of_a_typed_constant() {
+    let work = |len: usize| {
+        let constant = "x".repeat(len);
+        let q = format!(
+            "SELECT ?v ?c (BOUND(?c) AS ?out) {{ \
+             VALUES ?c {{ \"{constant}\"^^<urn:t> }} ?s schema:name ?v }}"
+        );
+        let report = request_for(&q, 1, columns::SCHEMA).explain();
+        assert!(report.public_tail, "{report:?}");
+        report.work
+    };
+    // Every literal column pays for the longest signed one, 128 bytes.
+    assert_eq!(work(1), work(100));
+    assert!(work(400) > work(200) && work(200) > work(100));
+}
+
+#[test]
 fn numeric_spelling_ties_keep_the_proven_order() {
     let doc = windows::issue(1, &[("s", "1", "integer"), ("s", "01", "integer")]);
     let r = request_for(

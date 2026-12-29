@@ -21,6 +21,52 @@ fn the_network_sorts_every_zero_one_prefix() {
     }
 }
 
+// The admitted work bounds the switches. This bounds the matrix by the work.
+#[test]
+fn a_switch_adds_a_bounded_number_of_matrix_entries() {
+    for n in [2usize, 3, 128, 1000, 1024, 4096, 8192] {
+        for limit in [1, 2, 3, 7, 20, 30, 256] {
+            let mut terms = vec![1usize; n];
+            for (i, j) in network(n, limit) {
+                terms[i] += 1;
+                terms[j] += 1;
+            }
+            let longest = terms.into_iter().max().unwrap();
+            assert!(longest <= 96, "{n} rows, {limit} released: {longest}");
+        }
+    }
+}
+
+#[test]
+fn a_short_release_has_a_matrix_linear_in_the_rows() {
+    let entries = |n: usize| {
+        use ark_relations::gr1cs::{ConstraintSystem, SynthesisMode};
+        let cs = ConstraintSystem::new_ref();
+        cs.set_mode(SynthesisMode::Setup);
+        let row = |words: usize| -> Vec<Wire> {
+            (0..words)
+                .map(|_| alloc(&cs, 0u64.into()).unwrap())
+                .collect()
+        };
+        let rows = (0..n).map(|_| row(3)).collect();
+        let targets = (0..7)
+            .map(|_| Target {
+                words: row(3),
+                strict: Bit::FALSE,
+            })
+            .collect::<Vec<_>>();
+        align(&cs, rows, &targets, false).unwrap();
+        cs.finalize();
+        let matrices = cs.to_matrices().unwrap();
+        let entries = matrices.values().flatten().flatten();
+        entries.map(Vec::len).sum::<usize>()
+    };
+    let [small, large] = [256, 1024].map(entries);
+    assert!(large < 5 * small, "{small} {large}");
+    // Every switch moves three words.
+    assert!(large < network(1024, 7).len() * 3 * 96);
+}
+
 // Rows are (identity, rank), targets (identity, step). Zero is padding.
 // All inputs, including ranks and step decompositions, are allocated.
 fn accepts(rows: &[(u64, u64)], targets: &[(u64, u64)], ordered: bool, route: bool) -> bool {
