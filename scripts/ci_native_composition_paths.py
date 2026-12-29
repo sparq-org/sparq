@@ -31,7 +31,11 @@ def relevant_path(path: str) -> bool:
 
 def requires_execution(event: str, base: str, head: str) -> bool:
     """Only a successful, explicit irrelevant diff permits skipping execution."""
-    if event not in {"pull_request", "merge_group", "push"}:
+    # A push to main is NEVER narrowed by a diff. The post-merge concurrency group keeps only
+    # the newest waiting run, so a replaced run's commits are covered by the run that takes its
+    # place — but `github.event.before` is the PREVIOUS PUSH, not the previous RUN, so a
+    # diff-narrowed batch would classify only the last push and drop the rest. Run in full.
+    if event not in {"pull_request", "merge_group"}:
         return True
     if not all(re.fullmatch(r"[0-9a-fA-F]{40}", sha) and set(sha) != {"0"}
                for sha in (base, head)):

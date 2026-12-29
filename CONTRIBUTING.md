@@ -171,7 +171,8 @@ reproducible between CI and a local checkout even while it is non-blocking.
 Security-specific lanes also run: **CodeQL** SAST
 ([`codeql.yml`](./.github/workflows/codeql.yml), `security-and-quality` queries), **miri**,
 **fuzz**, **supply-chain**, and the **OpenSSF Scorecard** analysis
-([`scorecard.yml`](./.github/workflows/scorecard.yml)). The one required check is `ci-fast`;
+([`scorecard.yml`](./.github/workflows/scorecard.yml)). The one required check is `ci-fast` (one job,
+`ci-fast.yml`; the same suite runs again after the merge as `ci-main`);
 the heavy suites run nightly and on `workflow_dispatch` (see
 [`docs/branch-protection.md`](./docs/branch-protection.md)).
 

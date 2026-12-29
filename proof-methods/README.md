@@ -19,6 +19,7 @@ request digest and consume the challenge.
 | `disclosed` | `urn:sparq:vcq:method:disclosed-reevaluation:v2` | disclosed credentials |
 | `vole` (scripts, not a crate) | prototype for `urn:sparq:vcq:method:vole-designated-verifier` | zero-knowledge proof, interactive, designated verifier |
 | [`aggregate`](aggregate/README.md) | joint count, sum and comparison with signed commitments | publicly verifiable release, verdict or refusal |
+| [`mpc-input`](../zk/sparql-evaluator/mpc-input/README.md) | what a holder of a three-party MPC run proves about its input | zero-knowledge proof that the shared input follows from signed credentials |
 | `tee` | `urn:sparq:vcq:method:tee-attestation:v2`, platforms `aws-nitro` and `gcp-confidential-space` | attestation |
 
 ## One driving licence across issuance methods

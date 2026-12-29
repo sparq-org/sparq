@@ -28,6 +28,7 @@
 //! substitution. The fixpoint is SEMI-NAIVE: the recursive rules (RDFS transitivity + prp-trp)
 //! derive only from the previous round's new facts against incrementally-maintained indexes.
 
+use crate::trace::{DeltaRule, Trace, EQ, PRP_TRP, SCM_DOM_RNG};
 use crate::{RdfsIndex, Schema, Vocab};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{Dict, Id};
@@ -729,6 +730,15 @@ fn monotone_only(triples: &[[Id; 3]], v: &Vocab, o: &Owl) -> Option<crate::rdfs:
 
 /// Expand `triples` in place with the OWL 2 RL (+ RDFS) closure. Returns NEW triple count.
 pub fn materialize_owl_rl(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
+    materialize_owl_rl_traced(dict, triples, &mut Trace::off())
+}
+
+/// [`materialize_owl_rl`], reporting each rule's cost to `trace`.
+pub(crate) fn materialize_owl_rl_traced(
+    dict: &mut Dict,
+    triples: &mut Vec<[Id; 3]>,
+    trace: &mut Trace,
+) -> usize {
     // Monotone single-shot layers around the core fixpoint:
     // - pre: `owl:differentFrom` symmetry + the XSD datatype hierarchy (subClassOf
     //   edges for the numeric tower of every datatype IRI that occurs), so the
@@ -738,14 +748,14 @@ pub fn materialize_owl_rl(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize 
     //   already-mutual pairs feed no OWL/RDFS rule anything new (both subsumptions
     //   already hold). (They CAN feed reif-ctr — a reifier can name an equivalence
     //   triple — which is why the reify loop below re-runs it after each round.)
-    let pre = pre_monotone(dict, triples);
-    let mut added = owl_rl_closure(dict, triples);
-    added += post_equivalences(dict, triples);
+    let pre = pre_monotone(dict, triples, trace);
+    let mut added = owl_rl_closure(dict, triples, trace);
+    added += post_equivalences(dict, triples, trace);
     // [Kern] Quoted-triple (RDF 1.2 reifier) rules — the full bridge (reif-dtr +
     // reif-ctr); see `reify_fixpoint` below and the `reify` module docs.
     #[cfg(feature = "quoted-triples")]
     {
-        added += reify_fixpoint(dict, triples, crate::reify::ReifyMode::Bridge);
+        added += reify_fixpoint(dict, triples, crate::reify::ReifyMode::Bridge, trace);
     }
     pre + added
 }
@@ -768,10 +778,11 @@ pub fn materialize_owl_rl_reify(
     triples: &mut Vec<[Id; 3]>,
     mode: crate::reify::ReifyMode,
 ) -> usize {
-    let pre = pre_monotone(dict, triples);
-    let mut added = owl_rl_closure(dict, triples);
-    added += post_equivalences(dict, triples);
-    added += reify_fixpoint(dict, triples, mode);
+    let trace = &mut Trace::off();
+    let pre = pre_monotone(dict, triples, trace);
+    let mut added = owl_rl_closure(dict, triples, trace);
+    added += post_equivalences(dict, triples, trace);
+    added += reify_fixpoint(dict, triples, mode, trace);
     pre + added
 }
 
@@ -794,15 +805,19 @@ fn reify_fixpoint(
     dict: &mut Dict,
     triples: &mut Vec<[Id; 3]>,
     mode: crate::reify::ReifyMode,
+    trace: &mut Trace,
 ) -> usize {
     let mut added = 0;
     if crate::reify::occurs(dict, triples) {
         loop {
+            trace.start();
             let n = crate::reify::step(dict, triples, mode);
+            trace.record("reif-dtr, reif-ctr", n, n);
             if n == 0 {
                 break;
             }
-            added += n + owl_rl_closure(dict, triples) + post_equivalences(dict, triples);
+            added +=
+                n + owl_rl_closure(dict, triples, trace) + post_equivalences(dict, triples, trace);
         }
     }
     added
@@ -834,7 +849,8 @@ pub(crate) const XSD_HIERARCHY: &[(&str, &str)] = &[
 /// for whichever of the two terms actually occurs (the rules are premise-free;
 /// the occurrence guard keeps closures of data that never mentions Thing/Nothing
 /// free of injected vocabulary, the same discipline as the XSD chain).
-fn pre_monotone(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
+fn pre_monotone(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace) -> usize {
+    trace.start();
     const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
     let set: FxHashSet<[Id; 3]> = triples.iter().copied().collect();
     let occurring: FxHashSet<Id> = triples.iter().flat_map(|t| t.iter().copied()).collect();
@@ -888,12 +904,18 @@ fn pre_monotone(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
             added += 1;
         }
     }
+    trace.record(
+        "differentFrom symmetry, cls-thing, cls-nothing1, XSD hierarchy",
+        added,
+        added,
+    );
     added
 }
 
 /// Post-closure scm-eqc2 / scm-eqp2: mutual `rdfs:subClassOf` ⊢
 /// `owl:equivalentClass` (and the property analogue), both orientations.
-fn post_equivalences(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
+fn post_equivalences(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace) -> usize {
+    trace.start();
     let v = Vocab::intern(dict);
     let equiv_class = dict.intern_iri(&format!("{OWL}equivalentClass"));
     let equiv_prop = dict.intern_iri(&format!("{OWL}equivalentProperty"));
@@ -926,11 +948,12 @@ fn post_equivalences(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
     };
     emit(&sc, equiv_class, &mut set, triples, &mut added);
     emit(&sp, equiv_prop, &mut set, triples, &mut added);
+    trace.record("scm-eqc2, scm-eqp2", added, added);
     added
 }
 
 /// The OWL 2 RL fixpoint core (see [`materialize_owl_rl`]).
-fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
+fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace) -> usize {
     let v = Vocab::intern(dict);
     let o = Owl::intern(dict);
 
@@ -939,7 +962,13 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
     // (parallel, no fixpoint) materializer instead of the OWL fixpoint. The common "OWL profile
     // but really just classes/properties/domains" case then reasons ~as fast as RDFS.
     if !owl_uses_features(triples, &v, &o) {
-        return crate::rdfs::rdfs_closure(dict, triples, true, &crate::rdfs::MonoOwl::default());
+        return crate::rdfs::rdfs_closure(
+            dict,
+            triples,
+            true,
+            &crate::rdfs::MonoOwl::default(),
+            trace,
+        );
     }
 
     // Fast path 2: the ontology uses ONLY the MONOTONE / non-recursive OWL-RL subset —
@@ -951,7 +980,7 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
     // This is byte-identical to the fixpoint on this subset (asserted in tests) and skips the
     // semi-naive loop entirely.
     if let Some(mono) = monotone_only(triples, &v, &o) {
-        return crate::rdfs::rdfs_closure(dict, triples, true, &mono);
+        return crate::rdfs::rdfs_closure(dict, triples, true, &mono, trace);
     }
 
     let mut all: FxHashSet<[Id; 3]> = triples.iter().copied().collect();
@@ -1035,6 +1064,7 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
     let (mut t_schema, mut t_gen, mut t_scm, mut t_fpifp, mut t_class, mut t_commit, mut t_merge) =
         (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
     let mut rounds = 0usize;
+    let mut committed = 0usize;
     let now = std::time::Instant::now;
 
     loop {
@@ -1075,35 +1105,42 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
         //    the nonlinear Δ⋈full join derived each closure pair once per intermediate node
         //    (O(N³) candidates on an N-chain); the linear form derives it once per incoming
         //    generator edge (O(N²) total).
-        let emit_delta = |[s, p, obj]: [Id; 3], cand: &mut Vec<[Id; 3]>, trp: &mut Vec<[Id; 3]>| {
-            rdfs_idx.derive([s, p, obj], &v, cand);
+        // `only` selects one rule (a traced run); it is always `None` without the `profile`
+        // feature, where `fires` is then a constant.
+        let emit_delta = |[s, p, obj]: [Id; 3],
+                          only: Option<DeltaRule>,
+                          cand: &mut Vec<[Id; 3]>,
+                          trp: &mut Vec<[Id; 3]>| {
+            let fires =
+                |rule: DeltaRule| !cfg!(feature = "profile") || only.is_none_or(|o| o == rule);
+            rdfs_idx.derive_where([s, p, obj], &v, fires, cand);
             // (eq-sym / eq-rep are handled by the union-find, not as rules.)
             // --- property axioms on assertion (s p obj) ------------------------------
-            if let Some(invs) = ax.inverse.get(&p) {
+            if let Some(invs) = ax.inverse.get(&p).filter(|_| fires(DeltaRule::PrpInv)) {
                 cand.extend(invs.iter().map(|&q| [obj, q, s])); // prp-inv1/2
             }
-            if ax.symmetric.contains(&p) {
+            if ax.symmetric.contains(&p) && fires(DeltaRule::PrpSymp) {
                 cand.push([obj, p, s]); // prp-symp
             }
-            if let Some(eqp) = ax.equiv_prop.get(&p) {
+            if let Some(eqp) = ax.equiv_prop.get(&p).filter(|_| fires(DeltaRule::PrpEqp)) {
                 cand.extend(eqp.iter().map(|&q| [s, q, obj])); // prp-eqp1/2
             }
             // --- class equivalence on type assertion ---------------------------------
-            if p == v.ty {
+            if p == v.ty && fires(DeltaRule::CaxEqc) {
                 if let Some(eqc) = ax.equiv_class.get(&obj) {
                     cand.extend(eqc.iter().map(|&d| [s, v.ty, d])); // cax-eqc1/2
                 }
             }
             // --- scm-eqc/eqp: equivalence ⊢ subClassOf/subPropertyOf both ways ---------
-            if p == o.equiv_class {
+            if p == o.equiv_class && fires(DeltaRule::ScmEqc) {
                 cand.push([s, v.sub_class, obj]);
                 cand.push([obj, v.sub_class, s]);
-            } else if p == o.equiv_prop {
+            } else if p == o.equiv_prop && fires(DeltaRule::ScmEqc) {
                 cand.push([s, v.sub_prop, obj]);
                 cand.push([obj, v.sub_prop, s]);
             }
             // --- prp-fp / prp-ifp (delta-driven; see the block comment above) --------
-            if ax.functional.contains(&p) {
+            if ax.functional.contains(&p) && fires(DeltaRule::PrpFp) {
                 // sq-qonbz.2: under `substrate-join` probe through DeltaAdj
                 // (persistent build-side table, keyed on [p, s]); default: plain FxHashMap.
                 #[cfg(not(feature = "substrate-join"))]
@@ -1117,7 +1154,7 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
                     }
                 });
             }
-            if ax.inv_functional.contains(&p) {
+            if ax.inv_functional.contains(&p) && fires(DeltaRule::PrpIfp) {
                 // sq-qonbz.2: under `substrate-join` probe through DeltaAdj
                 // (persistent build-side table, keyed on [p, o]); default: plain FxHashMap.
                 #[cfg(not(feature = "substrate-join"))]
@@ -1132,7 +1169,7 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
                 });
             }
             // --- prp-trp, linearized against the generator edges ---------------------
-            if ax.transitive.contains(&p) {
+            if ax.transitive.contains(&p) && fires(DeltaRule::PrpTrp) {
                 // forward: Δ ⋈ GEN — extend the new path by the generator edges at its end.
                 if let Some(zs) = gen.out.get(&p).and_then(|m| m.get(&obj)) {
                     trp.extend(zs.iter().map(|&z| [s, p, z]));
@@ -1151,6 +1188,22 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
                 }
             }
         };
+        // A traced run sweeps once per rule and leaves nothing for the fused sweep below.
+        let mut fused: &[[Id; 3]] = &delta;
+        if trace.on() {
+            fused = &[];
+            trace.start();
+            for (rule, name) in DeltaRule::ALL {
+                for &t in &delta {
+                    emit_delta(t, Some(rule), &mut cand, &mut trp_cand);
+                }
+                if rule == DeltaRule::PrpTrp {
+                    trace.record(name, trp_cand.len(), 0);
+                } else {
+                    trace.mark(name, cand.len());
+                }
+            }
+        }
         // With rayon the sweep yields PER-CHUNK candidate Vecs that flow straight into the
         // parallel commit (never concatenated — at tens of millions of candidates per round the
         // reduce-tree memcpy is itself a major cost). Serial-rule candidates stay in `cand`.
@@ -1159,28 +1212,28 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
         #[cfg(feature = "parallel")]
         let mut trp_chunks: Vec<Vec<[Id; 3]>> = Vec::new();
         #[cfg(feature = "parallel")]
-        if delta.len() >= PAR_THRESHOLD {
+        if fused.len() >= PAR_THRESHOLD {
             use rayon::prelude::*;
-            let chunk = (delta.len() / (rayon::current_num_threads() * 8)).max(1024);
-            (cand_chunks, trp_chunks) = delta
+            let chunk = (fused.len() / (rayon::current_num_threads() * 8)).max(1024);
+            (cand_chunks, trp_chunks) = fused
                 .par_chunks(chunk)
                 .map(|ch| {
                     let mut acc = Vec::new();
                     let mut acc_trp = Vec::new();
                     for &t in ch {
-                        emit_delta(t, &mut acc, &mut acc_trp);
+                        emit_delta(t, None, &mut acc, &mut acc_trp);
                     }
                     (acc, acc_trp)
                 })
                 .unzip();
         } else {
-            for &t in &delta {
-                emit_delta(t, &mut cand, &mut trp_cand);
+            for &t in fused {
+                emit_delta(t, None, &mut cand, &mut trp_cand);
             }
         }
         #[cfg(not(feature = "parallel"))]
-        for &t in &delta {
-            emit_delta(t, &mut cand, &mut trp_cand);
+        for &t in fused {
+            emit_delta(t, None, &mut cand, &mut trp_cand);
         }
         t_gen += __t.elapsed().as_secs_f64();
         let __t = now();
@@ -1222,6 +1275,7 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
                     }
                 }
             }
+            trace.mark(SCM_DOM_RNG, cand.len());
         }
 
         t_scm += __t.elapsed().as_secs_f64();
@@ -1242,6 +1296,7 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
                 cf.insert(t, &v, &o, dict);
             }
             cf.refresh_lists(&o);
+            trace.start();
             let ClassFeatureIdx {
                 on_prop,
                 svf,
@@ -1280,6 +1335,7 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
                     }
                 }
             }
+            trace.mark("cls-maxc2", cand.len());
             // cls-maxqc3/4 — maxQualifiedCardinality 1 onClass c: the (≤1) c-typed values are sameAs.
             for (&r, &n) in max_qcard {
                 if n == 1 {
@@ -1305,6 +1361,7 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
                     }
                 }
             }
+            trace.mark("cls-maxqc3/4", cand.len());
             // prp-key — owl:hasKey: individuals of a class agreeing on all key-property values are
             // the same. (Single-value-per-key common case: group by the key-value tuple.)
             for (&c, kprops) in keys {
@@ -1339,6 +1396,7 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
                     }
                 }
             }
+            trace.mark("prp-key", cand.len());
 
             // prp-spo2 — property chain: (x p1 y1)…(y_{n-1} pn z) ⊢ (x p z).
             for (&p, chain) in chains {
@@ -1367,6 +1425,7 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
                 }
                 cand.extend(paths.into_iter().map(|(x, z)| [x, p, z]));
             }
+            trace.mark("prp-spo2", cand.len());
 
             // cls-svf1 — someValuesFrom: (x p u),(u type c) ⊢ (x type R)   [c = owl:Thing ⇒ any u]
             for (&r, &c) in svf {
@@ -1380,6 +1439,7 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
                     }
                 }
             }
+            trace.mark("cls-svf1/2", cand.len());
             // cls-avf1 — allValuesFrom: (x type R),(x p u) ⊢ (u type c)
             for (&r, &c) in avf {
                 if let (Some(&p), Some(xs)) = (on_prop.get(&r), type_subj.get(&r)) {
@@ -1392,6 +1452,7 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
                     }
                 }
             }
+            trace.mark("cls-avf", cand.len());
             // cls-hv1/hv2 — hasValue: (x type R) ⊢ (x p w) and (x p w) ⊢ (x type R)
             for (&r, &w) in hv {
                 if let Some(&p) = on_prop.get(&r) {
@@ -1407,6 +1468,7 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
                     }
                 }
             }
+            trace.mark("cls-hv1/2", cand.len());
             // cls-int1/int2 — intersectionOf: x type all members ⇔ x type c.
             for (&c, members) in inters {
                 if members.is_empty() {
@@ -1425,6 +1487,7 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
                     }
                 }
             }
+            trace.mark("cls-int1/2", cand.len());
             // scm-uni — unionOf: x type member ⊢ x type c.
             for (&c, members) in unions {
                 for &m in members {
@@ -1433,6 +1496,7 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
                     }
                 }
             }
+            trace.mark("cls-uni", cand.len());
             // scm-int / scm-uni (schema level): intersectionOf c ⊢ c subClassOf each member;
             // unionOf c ⊢ each member subClassOf c. Makes the class hierarchy explicit (queryable),
             // complementing the type-level cls-int2/scm-uni rules above.
@@ -1442,12 +1506,14 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
             for (&c, members) in unions {
                 cand.extend(members.iter().map(|&m| [m, v.sub_class, c]));
             }
+            trace.mark("scm-int, scm-uni", cand.len());
             // cls-oo — oneOf: `T(?c, owl:oneOf, ?x), LIST[?x, ?y1…?yn] ⊢ T(?yi, rdf:type, ?c)`
             // (every enumerated individual is an instance of the enumeration class). Linear in
             // the total oneOf list length (the lists are decoded once by `refresh_lists`).
             for (&c, members) in oneofs {
                 cand.extend(members.iter().map(|&y| [y, v.ty, c]));
             }
+            trace.mark("cls-oo", cand.len());
             // scm-hv / scm-svf1/2 / scm-avf1/2 — schema-level restriction subsumption
             // (Profiles §4.3 Table 9):
             //   scm-svf1: (c1 svf y1; onProp p) (c2 svf y2; onProp p) (y1 ⊑c y2) ⊢ c1 ⊑c c2
@@ -1526,11 +1592,41 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
                     }
                 }
             }
+            trace.mark("scm-hv, scm-svf1/2, scm-avf1/2", cand.len());
         } // uses_class_features
         t_class += __t.elapsed().as_secs_f64();
         let __t = now();
 
         let mut new_delta: Vec<[Id; 3]> = Vec::new();
+        // A traced run commits each rule's conclusions separately, to credit the new facts.
+        let mut traced_merge = false;
+        if trace.on() {
+            trace.start();
+            let mut batches: Vec<_> = trace
+                .take_marks()
+                .into_iter()
+                .map(|(rule, range)| (rule, cand[range].to_vec()))
+                .collect();
+            batches.push((PRP_TRP, std::mem::take(&mut trp_cand)));
+            cand.clear();
+            for (rule, batch) in batches {
+                let before = new_delta.len();
+                traced_merge |= commit_serial(
+                    batch,
+                    o.same_as,
+                    &v,
+                    &mut uf,
+                    &mut all,
+                    &mut rdfs_idx,
+                    &need,
+                    &mut out,
+                    &mut inc,
+                    &mut new_delta,
+                    (rule != PRP_TRP).then_some((&mut gen, &ax.transitive)),
+                );
+                trace.record(rule, 0, new_delta.len() - before);
+            }
+        }
         #[cfg(feature = "parallel")]
         let merged = commit_candidates(
             cand,
@@ -1579,6 +1675,9 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
             );
             m
         };
+        let merged = merged | traced_merge;
+        committed += new_delta.len();
+        trace.round(new_delta.len());
         t_commit += __t.elapsed().as_secs_f64();
         // sq-qonbz.2 — extend DeltaAdj with the newly-committed facts whose
         // predicate is in `need`. This mirrors the `or_default().push()` updates that
@@ -1670,6 +1769,7 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
     }
     let __t = now();
 
+    trace.start();
     // EXPAND the owl:sameAs equivalence classes back into the full closure: every canonical
     // triple is re-emitted for each member combination, plus the full sameAs relation. (The
     // memory-efficient canonical form would need a sameAs-aware query engine; we expand so the
@@ -1789,6 +1889,11 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
     triples.extend(derived);
     if prof {
         eprintln!("OWL-PROF finalsort={:.3}", __t.elapsed().as_secs_f64());
+    }
+    if !classes.is_empty() {
+        // Every committed fact is in the closure; the expansion derived the rest.
+        let expanded = added.saturating_sub(committed);
+        trace.record(EQ, expanded, expanded);
     }
     // NOT `triples.len() - before`: duplicate input triples dedup away in the
     // rebuild and the subtraction underflows (see rdfs_closure).

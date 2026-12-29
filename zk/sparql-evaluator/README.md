@@ -167,6 +167,8 @@ The production exact image also executes both its original and named-dataset
 entries repeatedly, comparing their journals with native evaluation. The same
 check executes the published P-256 alumni credential on the production V5
 image in hidden mode, independently of the Ed25519 paper measurements.
+Independent corpus commands run concurrently, one per CPU, each with its own
+observer; their evidence is then merged in a fixed corpus order.
 
 The observer permits exactly the SDK's guest-start entropy request, varies its
 reply between samples, checks the reply by reading its buffer back, and stops
@@ -397,7 +399,6 @@ expected policy. Rebuild and independently approve the image for this journal
 format. The receipt helper requests a succinct STARK with no wrapper.
 All RDFC suites use Appendix A for blank-node hashing and signature
 input. Reissue signatures made with unescaped U+FFFE or U+FFFF in literals.
-The V5 commitment and query mapping retain their original encoding.
 The issuer must match the method's table entry. All proof configuration triples
 must share one blank node as subject. Each credential has exactly one
 `VerifiableCredential` node with one issuer IRI and at least one
@@ -526,10 +527,11 @@ sentinel request. It also binds the suite, mapping, linking and relation
 identifiers and every fixed capacity. Table order is not significant, and an
 invalid policy is rejected.
 
-The six tuples are bag SELECT, boolean ASK and CONSTRUCT graphs, each under
-holder-declared or verifier-agreed authority. Source evidence is
+The twelve tuples are bag SELECT, boolean ASK and CONSTRUCT graphs, each under
+holder-declared or verifier-agreed authority and with assembly `UnionDefaultGraph`
+or `CredentialNamedGraphs`. Source evidence is
 `IssuerAuthenticated` with the bounded canonical RDF `eddsa-rdfc-2022` or `mldsa44-rdfc-2024` suite
-profile, assembly is `UnionDefaultGraph`, status is `NotRequested`, and the
+profile, status is `NotRequested`, and the
 holder is bearer only. The adapter rejects every other source evidence, suite,
 mapping, linking profile, stronger status or holder policy, named-graph or
 exact-source assembly, SELECT sequence, DESCRIBE and base IRI. It does so at

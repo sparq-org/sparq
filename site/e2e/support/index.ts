@@ -7,7 +7,7 @@
 export { test, expect } from "./fixtures";
 export type { HermeticController } from "./fixtures";
 
-export { waitForAppReady, gotoAppReady } from "./app-ready";
+export { waitForAppReady, gotoAppReady, waitForCoiReload } from "./app-ready";
 
 export {
   expectRunnerState,

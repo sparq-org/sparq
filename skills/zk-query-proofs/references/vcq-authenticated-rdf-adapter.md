@@ -410,7 +410,7 @@ kept outside this repository. Host timings and memory are non-canonical and are 
   doubles, not production durability or concurrency evidence.
 - **Scope.** `all_defined_cases_run` is false. The driver emitted no guest cycle metric.
 
-This is one tested fixture for one of six tuples. The other five tuples
+This is one tested fixture for one of the six tuples of the earlier union mapping. The other five
 (`select-bag-holder-declared`, `ask-true-verifier-agreed`, `ask-false-holder-declared`,
 `construct-verifier-agreed`, `construct-holder-declared`) and the genuine `select-bag-row-bound`
 rejection case have not run, and the registry keeps `adapter_available` false. It is not a broad
@@ -424,7 +424,7 @@ combines with theirs.
 - no credential status, holder binding, validity period, clock or DID or controller resolution;
 - no JSON-LD, full Data Integrity or other-suite processing;
 - no wallet or world completeness under either authority;
-- no genuine receipt for five of the six tuples or for the row-bound case, and no result beyond
-  one public synthetic fixture;
+- no genuine receipt for the current mapping and guest image, and no result for the earlier one
+  beyond one public synthetic fixture;
 - no general SPARQL conformance, benchmark or performance figure;
 - no external audit, and no soundness or privacy claim.
