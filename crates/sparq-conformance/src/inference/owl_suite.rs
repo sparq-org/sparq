@@ -45,7 +45,7 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// (DifferentIndividuals conclusions are outside PR1 entirely). Criterion: if
 /// the RL/RDF rules genuinely derive the expected conclusion, FIX the reasoner
 /// and drop the entry; otherwise the divergence is PERMANENT with its
-/// rule-level grounding below. Result: 13/13 PERMANENT — no rule head emits
+/// rule-level grounding below. Result: 14/14 PERMANENT — no rule head emits
 /// owl:TransitiveProperty, owl:complementOf, owl:unionOf, list cells, or a
 /// reified owl:AllDifferent; the only differentFrom-emitting rule is dt-diff
 /// (unequal-value LITERAL pairs, never individuals); ReflexiveObjectProperty
@@ -142,6 +142,12 @@ const DOCUMENTED_DIVERGENCES: &[(&str, &str)] = &[
         "PERMANENT — as WebOnt-I5.8-008 with xsd:nonNegativeInteger ∩ \
          xsd:nonPositiveInteger = {0} ⊑ xsd:short: datatype-range intersection is beyond \
          the RL/RDF dt-* rules, and the rdfs:range conclusion is a TBox axiom outside PR1",
+    ),
+    (
+        "WebOnt-I5.26-010",
+        "PERMANENT — conclusion asserts only the EXISTENCE of an anonymous owl:Restriction \
+         (minCardinality 1 on p), a class expression in no axiom; no rule head in the scm-/cls- \
+         tables constructs a restriction, and PR1 is assertion-only",
     ),
 ];
 
@@ -524,7 +530,7 @@ mod tests {
     fn divergence_dispositions_are_permanent_and_rule_grounded() {
         assert_eq!(
             DOCUMENTED_DIVERGENCES.len(),
-            13,
+            14,
             "the divergence list changes only via a reviewed disposition pass"
         );
         let mut seen = std::collections::BTreeSet::new();
