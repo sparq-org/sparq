@@ -177,16 +177,20 @@ impl TestNitro {
     }
 
     pub fn sign(&self, payload: &Value, algorithm: i64) -> Vec<u8> {
-        let encode = |v: &Value| {
-            let mut out = Vec::new();
-            ciborium::into_writer(v, &mut out).unwrap();
-            out
-        };
         let protected = encode(&Value::Map(vec![(
             Value::Integer(1.into()),
             Value::Integer(algorithm.into()),
         )]));
-        let payload = encode(payload);
+        self.sign_parts(protected, Vec::new(), encode(payload))
+    }
+
+    /// Signs exactly these header and payload bytes.
+    pub fn sign_parts(
+        &self,
+        protected: Vec<u8>,
+        unprotected: Vec<(Value, Value)>,
+        payload: Vec<u8>,
+    ) -> Vec<u8> {
         let tbs = encode(&Value::Array(vec![
             Value::Text("Signature1".into()),
             Value::Bytes(protected.clone()),
@@ -198,12 +202,18 @@ impl TestNitro {
             18,
             Box::new(Value::Array(vec![
                 Value::Bytes(protected),
-                Value::Map(Vec::new()),
+                Value::Map(unprotected),
                 Value::Bytes(payload),
                 Value::Bytes(signature.to_bytes().to_vec()),
             ])),
         ))
     }
+}
+
+pub fn encode(value: &Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    ciborium::into_writer(value, &mut out).unwrap();
+    out
 }
 
 impl Attester for TestNitro {

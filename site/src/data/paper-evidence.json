@@ -92,6 +92,45 @@
       },
       "note": "Deterministic decision rule (not a measured latency): pre-filter is chosen iff m*scatter_penalty <= n, i.e. with the default scatter_penalty 2.0, iff the mask admits <= half the store. Whichever branch is picked the returned top-k is identical, so a mis-estimate costs throughput, never correctness."
     },
+    "engine.wasm_bundle_bytes": {
+      "value": 1680545,
+      "unit": "bytes",
+      "environment": "canonical",
+      "kind": "deterministic-floor",
+      "source": "bench/perf-baseline.json /metrics/wasm_bundle_bytes/floor",
+      "binding": {
+        "kind": "json-pointer",
+        "file": "bench/perf-baseline.json",
+        "pointer": "/metrics/wasm_bundle_bytes/floor"
+      },
+      "note": "Size of the stripped sparq-wasm release-wasm module before binding generation or post-processing. The reference floor and its permitted regression band are separate."
+    },
+    "engine.store_bytes_per_triple": {
+      "value": 92,
+      "unit": "bytes/triple",
+      "environment": "canonical",
+      "kind": "deterministic-floor",
+      "source": "bench/perf-baseline.json /metrics/store_bytes_per_triple/floor",
+      "binding": {
+        "kind": "json-pointer",
+        "file": "bench/perf-baseline.json",
+        "pointer": "/metrics/store_bytes_per_triple/floor"
+      },
+      "note": "Rounded in-memory store bytes per triple in the CI synthetic graph load summary. The reference floor and its permitted regression band are separate."
+    },
+    "engine.dict_bytes_per_term": {
+      "value": 53,
+      "unit": "bytes/term",
+      "environment": "canonical",
+      "kind": "deterministic-floor",
+      "source": "bench/perf-baseline.json /metrics/dict_bytes_per_term/floor",
+      "binding": {
+        "kind": "json-pointer",
+        "file": "bench/perf-baseline.json",
+        "pointer": "/metrics/dict_bytes_per_term/floor"
+      },
+      "note": "Rounded in-memory dictionary bytes per term in the same CI load summary. The reference floor and its permitted regression band are separate."
+    },
     "conformance.geosparql_topology_floor": {
       "value": 197,
       "unit": "passing-assertions",
@@ -183,7 +222,7 @@
       "note": "Solid Access Control Policy (ACP) library-level decision-parity ratchet floor: a monotone lower bound on the number of minimal per-construct ACR scenarios whose (agent, client, mode, resource) allow/deny decisions all match the ACP spec semantics, run through materialize_acp + AuthIndex::accessible. Deterministic and machine-independent (a const a test asserts over a fixed scenario table), not a timing; CI-enforced; may only rise."
     },
     "conformance.cross_family_total": {
-      "value": 8507,
+      "value": 8084,
       "unit": "passing-assertions",
       "environment": "canonical",
       "kind": "conformance-ratchet-floor",
@@ -197,7 +236,7 @@
       "note": "Sum of the ratchet floors of every standards-conformance suite on the central scoreboard; the project's own extension ratchets are listed there too but are never summed in. A deterministic, CI-enforced, monotone index across crates that moves whenever any floor rises or a suite is added. It is NOT the sum of the individual floors recorded in this file: those cover only some of the suites, so a table that lists them must not present this as its column total."
     },
     "conformance.suite_count": {
-      "value": 47,
+      "value": 46,
       "unit": "suites",
       "environment": "canonical",
       "kind": "conformance-ratchet-floor",
@@ -211,7 +250,7 @@
       "note": "Number of standards-conformance suites the central scoreboard registers and ratchets across crates, excluding the project's own extension ratchets. Only some of them have an individual floor record in this file."
     },
     "memsafety.unsafe_sites_total": {
-      "value": 127,
+      "value": 128,
       "unit": "unsafe-sites",
       "environment": "canonical",
       "kind": "unsafe-count-ratchet-ceiling",
@@ -238,35 +277,8 @@
       },
       "note": "Number of first-party crates carrying at least one counted unsafe site in bench/unsafe-snapshot.json. Five of them (sparq-py, sparq-lws-core, sparq-reason, sparq-solid and sparq-mpc) ALSO carry a source forbid(unsafe_code): sparq-py's is conditional on the arrow feature being off, and the counted sites of the other four are allocators in tests or examples, outside the crate root the attribute covers. A machine-independent partition of the workspace, not a measurement. See compliance/memsafety/evidence.md MS-1 for the per-crate accounting."
     },
-    "memsafety.forbid_crates": {
-      "value": 63,
-      "unit": "crates",
-      "environment": "canonical",
-      "kind": "unsafe-surface-partition",
-      "family": "memory-safety attestation",
-      "source": "compliance/memsafety/evidence.md MS-1 (grep -rlE '^\\s*#!?\\[[^]]*forbid\\(unsafe_code\\)' crates/ --include='*.rs' | sed 's#crates/##;s#/.*##' | sort -u | wc -l); 63 of 85 workspace crates",
-      "binding": {
-        "kind": "doc-anchor",
-        "file": "compliance/memsafety/evidence.md",
-        "quote": "→ **63 crates** carry a `forbid(unsafe_code)` attribute in their source"
-      },
-      "note": "Number of first-party crates carrying a source forbid(unsafe_code) attribute; sparq-py is conditional — forbid without the arrow feature, deny-level with it. Deterministic and machine-independent (a de-duplicated attribute grep over committed code). The forbid set (63) and the unsafe-bearing set (12) OVERLAP on five crates: sparq-py, sparq-lws-core, sparq-reason, sparq-solid and sparq-mpc, so they do NOT sum to the 85 total — see evidence.md MS-1. The binding checks the number stated in evidence.md; the grep in `source` is what regenerates it."
-    },
-    "memsafety.total_crates": {
-      "value": 85,
-      "unit": "crates",
-      "environment": "canonical",
-      "kind": "unsafe-surface-partition",
-      "family": "memory-safety attestation",
-      "source": "crates/*/Cargo.toml (one manifest per first-party crate); accounting in compliance/memsafety/evidence.md MS-1",
-      "binding": {
-        "kind": "path-count",
-        "file": "crates/*/Cargo.toml"
-      },
-      "note": "Total first-party crates in the workspace. Deterministic structural count. The forbid-in-src set (63) and the unsafe-bearing set (12) overlap on five crates: sparq-py, sparq-lws-core, sparq-reason, sparq-solid and sparq-mpc, and 15 crates carry neither, so the two do NOT partition the 85 cleanly — see evidence.md MS-1. The binding counts the crate manifests themselves; evidence.md states the same total."
-    },
     "memsafety.unsafe_sites_core": {
-      "value": 49,
+      "value": 50,
       "unit": "unsafe-sites",
       "environment": "canonical",
       "kind": "unsafe-count-ratchet-ceiling",
@@ -277,7 +289,7 @@
         "file": "bench/unsafe-snapshot.json",
         "pointer": "/crates/sparq-core"
       },
-      "note": "Unsafe sites in sparq-core, the single crate concentrating the storage/dictionary/mmap/parallel-scatter/SIMD unsafe (threat-model boundary B5). The largest share of the 126-site total; ratchet-enforced per-crate. Deterministic source scan, not a measurement."
+      "note": "Unsafe sites in sparq-core, the single crate concentrating the storage/dictionary/mmap/parallel-scatter/SIMD unsafe (threat-model boundary B5). The largest share of the total; ratchet-enforced per-crate. Deterministic source scan, not a measurement."
     },
     "cozk.reaudit_lenses": {
       "value": 4,

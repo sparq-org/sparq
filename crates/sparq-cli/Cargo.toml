@@ -46,10 +46,10 @@ mimalloc = ["dep:mimalloc"]
 spqcprm2 = ["sparq-core/spqcprm2"]
 # (sq-oy1f.4, epic sq-oy1f) `jsonld` — JSON-LD ingest + re-serialisation, DEFAULT ON
 # (maintainer-directed exception to opt-in-by-default; see `default` above). Forwards
-# `sparq-core/jsonld` (the `oxjsonld` parser `dump <file> jsonld …` / `load <file> jsonld` use to
+# `sparq-core/jsonld` (the JSON-LD parser `dump <file> jsonld …` / `load <file> jsonld` use to
 # READ a JSON-LD document) and implies `serialize-rdf` (the engine's hand-rolled JSON-LD WRITER, so
 # `dump … jsonld[-…]` EMITS one). Toggleable: drop it via `--no-default-features` to omit the
-# `oxjsonld` parser. Native-only; the lean wasm bundle keeps JSON-LD opt-in (sparq-wasm/jsonld).
+# JSON-LD parser. Native-only; the lean wasm bundle keeps JSON-LD opt-in (sparq-wasm/jsonld).
 jsonld = ["sparq-core/jsonld", "serialize-rdf"]
 # RDF/XML input (`rdfxml`, `.rdf` / `.owl` in `diff`), DEFAULT ON. Forwards the oxrdfxml parser of
 # `sparq-core/rdfxml`. Without it an RDF/XML format is an exit-2 usage error.
@@ -157,6 +157,10 @@ diff = []
 # No new third-party dependency: sparq-reason-el rides sparq-core + oxrdf + rustc-hash, all
 # already in the CLI's tree. Enable with `cargo build -p sparq-cli --features el`.
 el = ["dep:sparq-reason-el", "sparq-reason-el/rbox"]
+# OWL 2 QL certain answers for `query --reason ql`. The consistency check
+# enables the experimental rewriter. Off by default, with no closure profile
+# or fallback. Build from the workspace with `cargo build -p sparq-cli --features ql`.
+ql = ["dep:sparq-reason-ql", "sparq-reason-ql/ql-consistency"]
 # (sq-p4zci, design record research/stratified-datalog-rules.md §6 item 6)
 # `datalog` — the STRATIFIED DATALOG surface: `--reason datalog:<rules.dlog>` on `query` and
 # `reason <f> <fmt> datalog:<rules.dlog>`. Forwards the already-present `sparq-reason` dep's
@@ -220,6 +224,8 @@ sparq-reason = { path = "../sparq-reason", version = "0.1.10" }
 # default — a build without the feature links none of it. Adds no third-party dependency
 # (sparq-core + oxrdf + rustc-hash are all already in the CLI's tree).
 sparq-reason-el = { path = "../sparq-reason-el", version = "0.1.10", optional = true }
+# Workspace only. scripts/publish-strip.py removes this unpublished dependency and its feature.
+sparq-reason-ql = { path = "../sparq-reason-ql", optional = true }
 # Opt-in HDT ingestion (the `hdt` feature; see [features] for why it is not default).
 sparq-hdt = { path = "../sparq-hdt", version = "0.1.10", optional = true }
 # (sq-vczh2) Behind the opt-in `terse` feature only: the verifiable LLM-ergonomic

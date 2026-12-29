@@ -366,9 +366,13 @@ blocking worker feeds a bounded channel so headers and early solutions can arriv
 serialisation. After admission, a plain `SELECT` or `ASK` over one basic graph pattern whose
 join fits a small fixed work cap skips the worker and is answered from the in-memory indexes with
 the same buffered response. Without `ORDER BY` its rows can come in another order than the
-worker's. Filters, modifiers, datasets, triple terms, pending updates and mapped or compressed
-indexes always use the worker. Row or byte limits do too, except that an `ASK` for one triple of
-IRIs is a plain lookup under any limit. The streamed body is
+worker's. Filters, modifiers, datasets, triple terms and mapped or compressed indexes always
+use the worker. With a small pending update set, an inline join can still use unchanged
+predicates if all required ranges are borrowed. Variable predicates require a clean store.
+With a row or byte limit, the inline join checks each step's row count and the bytes of its
+full ID table, including the final step. If either limit is exceeded, the engine evaluates the
+query under the same limits and decides the response. An `ASK` for one triple of IRIs remains
+a plain lookup under any limit. The streamed body is
 **byte-identical** to the single materialised JSON string (same solution order, same escaping) —
 `query_json_stream_with_budget` shares one emit core with the buffered serialiser. Two response
 shapes: a **single-chunk** (small, ≤ one 64 KiB chunk) result is returned buffered with a
@@ -581,8 +585,8 @@ curl -G http://127.0.0.1:3030/sparql \
 > read with `Accept: application/ld+json` is served as the engine's *flattened* JSON-LD (a
 > `{"@graph": […]}` node-object document that `toRdf`-round-trips to the same graph), and a GSP
 > `PUT`/`POST` with `Content-Type: application/ld+json` is parsed into the store via the engine's
-> JSON-LD parser (a body nesting arrays and objects more than 128 levels deep, or chaining `@context` term
-> definitions more than 128 long, is a `400`). Toggleable off via `--no-default-features --features server`: then
+> JSON-LD parser (a body nesting arrays and objects about 128 levels deep, or chaining `@context` term
+> definitions that long, is a `400`). Toggleable off via `--no-default-features --features server`: then
 > `application/ld+json` is unrecognised — a Graph Store read that accepts only it falls back to a
 > supported graph format, a CONSTRUCT/DESCRIBE is a `406`, and a write body in it is a plain `415`
 > — byte-identical to a JSON-LD-disabled build. The service description lists JSON-LD as a result
@@ -636,8 +640,9 @@ curl -G http://127.0.0.1:3030/sparql \
 > **Default-on equality value join (`value-join` feature).** The server's default set also
 > lights sparq-engine's equality value join: `FILTER(?a = ?b)` across otherwise disconnected
 > pattern groups runs as a hash join instead of a cross product, under the query deadline and
-> for ASK and LIMIT too. It declines to the original plan under `--max-query-rows` /
-> `--max-query-bytes`, and the original FILTER rechecks every joined row.
+> for ASK and LIMIT too. `--max-query-rows` and `--max-query-bytes` count its inputs, keys and
+> output. If they exceed a cap, eligible queries retry once with the original plan.
+> The original FILTER rechecks every joined row.
 
 **2. EXPLAIN a query plan (no execution) or analyze (execute + per-operator trace).**
 `text/plain` response. Use `explain` / `explain=plan` (or `Accept: text/x-sparq-explain`)
@@ -1836,6 +1841,13 @@ quota:
    and more width/literal-aware than the row cap, but still a coarse circuit-breaker, **not**
    an exact RSS quota. Composes with (2) and `--max-results`: whichever ceiling trips first
    aborts.
+   Both caps measure the plan that runs. If a faster plan exceeds one, the query is evaluated
+   once more with a more conservative plan, and only that outcome is final. The query timeout
+   spans both attempts. A limited query can do its work twice, so a query that previously
+   finished close to its deadline can time out. Queries containing SERVICE or calls to
+   registered functions or aggregates start with the conservative plan to avoid
+   repeating external calls.
+   A query cannot start over once part of its response has been sent.
 3. **Decompression-ratio cap** (`--max-decompress-ratio`, `SPARQ_MAX_DECOMPRESS_RATIO`,
    default `20`×, `0`=refuse gzip). When a GSP write body arrives `Content-Encoding: gzip`
    the server inflates it with a hard ceiling of
@@ -2130,7 +2142,8 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   (DEFAULT / named / ALL), `LOAD`, and `DELETE/INSERT … WHERE` — over the default graph AND
   named graphs. After an operation's `;`, `PREFIX` and `BASE` can change for later operations.
   The `using-graph-uri` and `using-named-graph-uri` parameters preserve each operation's
-  resolved IRIs. They apply to `WHERE` clauses, so together with `ADD`, `COPY` or `MOVE` the answer
+  resolved IRIs and base for `IRI()` and `URI()`. Empty templates such as `DELETE WHERE {}`
+  also accept a dataset override. These parameters apply to `WHERE` clauses, so together with `ADD`, `COPY` or `MOVE` the answer
   is `400`; the same holds for a graph-store `PATCH` of a named graph. Put `VERSION` only in the initial prologue.
   A failing operation is refused with `400`, atomically (no partial effect
   published). `apply_update` **blocks** (group-commit + O(graph) fork) — never call it on the

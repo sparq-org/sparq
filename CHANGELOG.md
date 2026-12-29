@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **OWL 2 QL query rewriting** is available in workspace builds of `sparq-cli` with
+  `--features ql`. Use `query <file> <format> --reason ql '<sparql>'` for conjunctive
+  SELECT and ASK queries, including unions. The CLI checks consistency and runs the
+  rewriting over the asserted graph. Rust callers can use `rewrite_with_data` and
+  `DataFacts` to prune impossible or redundant disjuncts and inspect the counts.
+  QL requires another atom on each `owl:Thing` subject in its branch, ignores annotation-only
+  domain, range and subproperty axioms, and skips axioms using ambiguous restrictions.
+  Rewriting stops at 100,000 distinct CQs per query. Indexed consistency checks apply
+  that limit separately to each violation query.
+
 - **sparq-server:** a CONSTRUCT or DESCRIBE result and a Graph Store read follow the
   `profile` of an `Accept: application/ld+json` range (`expanded`, `flattened`,
   `compacted`, `framed`). `--jsonld-document IRI PATH` gives the contexts and frames
@@ -28,6 +38,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   variable, `rdf:first` or `rdf:rest`, and backward rules are allowed when they conclude
   none of the premise's predicates. The refusals that remain (builtin operands, quoted
   values, scoped clauses, blank constants) are unchanged. (#6882)
+- **sparq-core:** `Graph::load_jsonld_with_loader` loads JSON-LD whose contexts
+  are given by URL, from a caller's `DocumentLoader`.
+- **sparq-jsonld:** `JsonLdError::limit_message` names the processor limit that a document
+  passed.
+- **sparq-jsonld:** `to_rdf::to_rdf_sink_str` hands the quads of a document to an
+  `RdfSink` from its text, one item at a time of
+  a top-level array or of a `@graph` that has only a `@context` before it, and
+  `ToRdfLimits::for_input_len` gives limits that grow with the document. The new
+  `ToRdfLimits::max_memory` bounds what an item of the document and its expansion take.
+  A definition now counts four units of `max_context_work`, whose default is higher.
+  A sink that keeps each term once sets `RdfSink::INTERNS`, so that `max_bytes` does not count
+  the terms of every quad, and `RdfSink::stopped` ends a conversion early. A
+  conversion applies a context that many nodes share only once.
 
 - **Python:** the `%%sparq` notebook magic queries a graph in the notebook or a SPARQL
   endpoint, and `Term.n3()` returns a term in N-Triples syntax.
@@ -52,6 +75,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **sparq-cli, sparq-server:** default builds read RDF/XML files. The streaming and external
   loaders of `sparq-core` read it too, where they took such a file for N-Triples.
+- **sparq-cli:** `--shapes` reads files named `.rdf` and `.owl` as RDF/XML.
 - **sparq-cli:** `dump` exits 2 for an unknown option, and for one without an
   effect on the chosen format. It ignored them.
 - **sparq-reason:** `MaterializedN3Graph` maintains stratified `log:notIncludes`
@@ -60,12 +84,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   maintained by delete-and-rederive, and recomputed only when a change takes out a
   large share of their facts. A rule that reads an unbound builtin input now runs in
   fallback mode. (#2895)
+- **JSON-LD loading (minor release):** every loader now uses sparq's own JSON-LD 1.1
+  processor: `Graph::load_str`, `load_file`, `load_dataset`, `load_reader`, `load_metered` and their variants with a base, and with them the CLI, the server, Python, MCP and wasm.
+  Valid documents that lost or misread statements, such as node objects in `@type`
+  maps, now load in full. Documents that are invalid JSON-LD and used to load can now
+  fail, for example those with an invalid term definition or conflicting indexes. So do
+  those nested about 128 or more levels deep, where a chain of term definitions that
+  each need the next counts as nesting, and those with a number beyond the range of a
+  double. A document reaches a work limit if its contexts or base IRI expand it to far
+  more text than it has, or if a large context, or the scoped contexts of its terms, apply
+  in very many different ways, and a large document one of memory if it is little else
+  than tiny values or named graphs. Error messages differ.
+  Also different: the last of two equal keys in a JSON object counts; an integer below
+  10^21 is an `xsd:integer` in any notation; an `xsd:double` keeps 15 fraction digits;
+  a term is a prefix only if its definition is simple and ends in a delimiter, or has
+  `@prefix`; and named graphs come in the order of the document.
+  Contexts with a keyword-like term, an `@import` that the caller's `DocumentLoader`
+  loads, and a list directly in a graph container are valid again. `sparq-core` no
+  longer depends on `oxjsonld`.
 
 - **Python:** `repr()` of a triple term is now `Term(<<( s p o )>>)` instead of the bare
   `Term(s p o)`, and carriage returns in literals are escaped.
 
 ### Fixed
 
+- **sparq-reason-ql** now returns answers that require two projected variables to
+  agree or a projected variable to equal a constant. Branch filters and VALUES see
+  the restored bindings. SELECT counts each projected tuple once. Inverse and range
+  rewrites preserve the RDF subject restriction on literals.
 - **sparq-server, sparq-cli:** XML and TSV results keep the base direction of a literal
   (`its:dir` and `@en--rtl`). They dropped it.
 

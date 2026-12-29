@@ -30,11 +30,11 @@ parallel = ["dep:rayon", "dep:memchr"]
 # pattern is still answered by one of them, but some merge joins fall back to hashing.
 # ~halves index memory (36 vs 72 B/triple) — for the memory-constrained browser target.
 compact-index = []
-# Experimental lazy tombstone projections. OFF by default: cold
-# reads sort and allocate; forks copy retained projections. See the crate README.
+# Cache sorted deletions on first use of an order. By default, cache on
+# a merge covering all deletions or after the work threshold in the README.
 overlay-deleted-projections = []
 # Out-of-core querying: persist the indexes and memory-map them (native only).
-mmap = ["dep:memmap2", "dep:fs4", "dep:same-file", "dep:winapi-util", "dep:windows-sys"]
+mmap = ["dep:memmap2", "dep:fs4", "dep:same-file", "dep:winapi-util", "dep:windows-sys", "dep:rustix", "dep:libc"]
 # sq-wihld (survey §A1): OPT-IN per-block Bloom filters on the high-NDV
 # (subject/object) leading column of a BLOCK-COMPRESSED permutation. The directory's
 # first-triple already gives an implicit min/max zone map that prunes RANGE scans, but for
@@ -84,10 +84,10 @@ spqcprm2 = ["mmap"]
 # sq-dvyi: JSON-LD ingest for the in-memory loaders (`load_str` /
 # `load_dataset` / `load_reader`). OPT-IN and OFF by default so the DEFAULT lean wasm
 # bundle (which the perf-gate tracks via `cargo build -p sparq-wasm`, no features) does
-# NOT link `oxjsonld` and stays under the wasm_bundle_bytes floor. JSON-LD is a
+# NOT link a JSON-LD parser and stays under the wasm_bundle_bytes floor. JSON-LD is a
 # whole-document JSON parse (not chunkable), so it has no parallel/streaming variant to
 # gate further. Consumers that want JSON-LD (the site REPL upload/URL path) enable this.
-jsonld = ["dep:oxjsonld", "dep:sparq-jsonld"]
+jsonld = ["dep:sparq-jsonld"]
 # sq-f47w1 (survey §B1): RDF/XML ingest for the in-memory loaders
 # (`load_str` / `load_str_with_base` / `parse_to_triples`). OPT-IN and OFF by default,
 # mirroring `jsonld`, so the DEFAULT lean wasm bundle (which the perf-gate tracks via
@@ -144,9 +144,6 @@ oxiri = { version = "=0.2.11", optional = true }
 # `load_dataset` / `load_reader`). Pure-Rust + wasm-portable, but OPT-IN behind the
 # `jsonld` feature (OFF by default) so the tracked lean wasm bundle never links it and
 # stays under the wasm_bundle_bytes perf floor — the site REPL enables the feature.
-oxjsonld = { workspace = true, optional = true }
-# The dependency-free JSON-LD crate, only for its iterative nesting check: `oxjsonld` recurses
-# per nesting level, so every JSON-LD loader bounds the depth before parsing. Same feature.
 sparq-jsonld = { path = "../sparq-jsonld", version = "0.1.10", optional = true, default-features = false }
 # sq-f47w1 (survey §B1): RDF/XML ingest for the in-memory loaders. Same
 # oxigraph family as oxrdf/oxttl, OPT-IN behind the `rdfxml` feature (OFF by default) so
@@ -173,6 +170,12 @@ libc = { workspace = true, optional = true }
 [target.'cfg(windows)'.dependencies]
 winapi-util = { version = "0.1.11", optional = true }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"], optional = true }
+
+# Linux, for the `mmap` feature: `syncfs`, which makes a staged base durable in one call, and
+# the kernel version and filesystem type that decide whether it is enough (through rustix,
+# already in the lockfile via `fs4`). It has no `sync_file_range`, for which `mmap` uses `libc`.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["fs", "system"], optional = true }
 
 # sq-3dyje.2: property-based testing harness — DEV/TEST ONLY (does NOT appear
 # in [dependencies] or in any feature, so it is never pulled into the shipped crate or wasm

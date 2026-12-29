@@ -15,9 +15,7 @@
 //! `TORDF_FLOOR` etc. unchanged while reading the ONE compile-time source the
 //! scoreboard registry also imports (no textual drift).
 
-use oxrdf::Dataset;
 use serde_json::Value;
-use sparq_core::Graph;
 use std::path::{Path, PathBuf};
 
 // sq-hmd7l.15 — the document-level comparator, the AST bridge, and the
@@ -35,8 +33,8 @@ use std::path::{Path, PathBuf};
 // module references it; the `bench_jsonld` example still imports it from the lib
 // directly. It stays defined LIB-SIDE for that bench consumer.
 pub use sparq_conformance::jsonld_bench::{
-    json_ld_equal, json_ld_output_equal, jsonld_to_canonical_dataset, nquads_to_canonical_dataset,
-    sparq_json_to_serde,
+    as_ox_quad, json_ld_equal, json_ld_output_equal, jsonld_to_canonical_dataset, native_dataset,
+    nquads_to_canonical_dataset, sparq_json_to_serde,
 };
 
 // sq-oy1f.40 — the six ratchet floors, re-exported from the LIB-SIDE
@@ -274,20 +272,6 @@ pub fn frame_doc_base(e: &Entry) -> String {
     e.base_override
         .clone()
         .unwrap_or_else(|| format!("{}{}", FRAME_SUITE_BASE, e.input))
-}
-
-/// Parse a JSON-LD document through the REAL sparq-core ingest path (oxjsonld
-/// behind the `jsonld` feature) into a canonicalized dataset. Uses
-/// `oxjsonld` directly here (the same parser sparq-core calls) with the test's
-/// base so the comparison is base-faithful.
-pub fn parse_jsonld_dataset(text: &str, base: &str) -> Result<Dataset, String> {
-    // Round-trip through sparq-core to exercise its wiring, THEN canonicalize
-    // via the dataset path. sparq-core's loader is the user-facing entry; we
-    // assert it accepts the document, and use oxjsonld for the quad-level
-    // dataset (which preserves named graphs) used in the comparison.
-    let _accepted = Graph::load_str_with_base(text, "jsonld", base)
-        .or_else(|_| Graph::load_dataset(text, "jsonld"))?;
-    jsonld_to_canonical_dataset(text, base)
 }
 
 // sq-hmd7l.15 — the `json_ld_equal` comparator unit tests moved to the

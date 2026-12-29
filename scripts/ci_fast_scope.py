@@ -68,7 +68,16 @@ EVERYTHING = sorted({*NEXTEST_TODAY, *DEDICATED, "sparq-conformance"})
 #: Members with no doctestable library: `cargo test -p <them> --doc` exits non-zero with
 #: "no library targets found in package", so they are never on the `--doc` command line.
 #: test_ci_fast_scope.py derives this from the crate tree, so it cannot drift.
-NO_DOCTESTS = {"sparq-bench", "sparq-cli", "sparq-py"}
+NO_DOCTESTS = {
+    "sparq-bench",
+    "sparq-cli",
+    "sparq-py",
+}
+#: The LWS server is linted and tested WITH its opt-in SAML suite: the released binary has
+#: it, it only adds code, and one build then runs every test of the crate, a new SAML test
+#: included. Every command line that names the crate takes the feature, or it would build
+#: the crate again. ci-main.yml runs the whole suite both with and without it.
+_TEST_FEATURES = {"sparq-lws-core": "sparq-lws-core/authn-saml"}
 #: The guard suites this job runs itself, and what they read. Python only and no
 #: cargo, so they can run on a tier that promises no toolchain — and they must, because
 #: they are what stands between a mistake in the tables here and a check that narrows
@@ -77,6 +86,9 @@ GUARD_SUITES = ("scripts.tests.test_ci_fast_scope", "scripts.tests.test_path_own
                 "scripts.tests.test_ci_exact_evaluator_paths",
                 "scripts.tests.test_ci_new_failure")
 _GUARD_INPUTS = ("scripts/", ".github/workflows/", ".github/actions/")
+#: A crate joins the workspace by its directory alone. Its manifest runs the guards, so a
+#: new sensitive crate that is missing from `_FULL_TIER` turns this check red.
+_CRATE_MANIFEST = re.compile(r"crates/[^/]+/Cargo\.toml")
 #: What the unsafe register and its count ratchet are derived from. Checked from the
 #: diff this selector already has, rather than from a second path filter reading a capped
 #: file list out of the API.
@@ -148,7 +160,11 @@ _FULL_TIER: list[tuple[str, str]] = [
     # surface and the room relay. Every one of them is auth, crypto, storage or network.
     ("crates/sparq-lws-*/**", "the Linked Web Storage estate: authn, blob storage, keys"),
     ("crates/sparq-e2ee-ng/**", "the opt-in end-to-end-encryption profile's primitives"),
+    ("crates/sparq-e2ee-ng-broker/**", "the encrypted-block broker: its network protocol and store"),
+    ("crates/sparq-e2ee-sync/**", "the encrypted sync client: keys, stored bytes and its broker link"),
+    ("crates/sparq-crdt/**", "the replication journal and the decoder of peers' envelopes"),
     ("crates/sparq-policy/**", "the policy engine"),
+    ("crates/sparq-policy-wasm/**", "the policy engine as a browser module"),
     ("crates/sparq-trust/**", "the trust graph that admits principals"),
     ("crates/sparq-wac-oracle/**", "the Web Access Control decision oracle"),
     ("crates/sparq-control-name/**",
@@ -489,6 +505,8 @@ def plan(root: Path = ROOT, base: str | None = None) -> Plan:
                 return everything(f"{path}: {why}", paths, root, base_rev)
         ownership = ci_select.load_ownership_map(str(root / "ci/path-ownership.toml"))
         members = _members(root)
+        if not members:
+            raise ci_select.SelectorError("no readable workspace members under crates/")
         changed = _changed_crates(paths, members, ownership)
         if "Cargo.lock" in paths:
             moved, same_externals = _lock_changes(root, base_rev)
@@ -530,6 +548,12 @@ def _filterset(crates: list[str]) -> str:
     return " + ".join(f"package(={crate})" for crate in crates)
 
 
+def _features(crates: list[str]) -> str:
+    """The `--features` a command line naming `crates` needs, or nothing."""
+    features = ",".join(_TEST_FEATURES[c] for c in crates if c in _TEST_FEATURES)
+    return f"--features {features}" if features else ""
+
+
 def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
     """Every step output ci-fast.yml's single `ci-fast` job reads.
 
@@ -547,6 +571,8 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
     # runs). Every workspace member does build on a plain Linux runner with its default
     # features — that is what ci.yml's `clippy --workspace --all-targets` is.
     clippy = sorted((set(p.affected) & NEXTEST_TODAY) | set(p.changed)) if p.rust else []
+    if p.tier == "full" and "sparq-zkrdf" in p.affected:
+        clippy = sorted({*clippy, "sparq-zkrdf"})  # its tests stay off below: at least compile it
     # nextest: the closure within today's set on `full`, the changed crates on `quick`.
     # The crates with a command line of their own are left off both.
     tested = set(p.changed) - DEDICATED
@@ -555,15 +581,17 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
     packages = sorted(tested)
     if p.tier == "full" and packages:
         # `--profile ci` runs the slow list; those binaries fork real processes and have
-        # a single-threaded step of their own below, so they come off this leg by name.
+        # a step of their own that never retries, so they come off this leg by name.
         expression = f"({_filterset(packages)}) and not ({slow_filterset(root)})"
     else:
         expression = _filterset(packages)  # profile.quick's default-filter drops the list
     merkle = "sparq-merkle-suite" in scope
-    zkrdf = "sparq-zkrdf" in scope
-    # Dependency changes reach the full proof suites after the merge. A fallback
-    # uses the whole set, which also accounts for a removed or renamed crate.
-    zk_exact = "sparq-zk-exact" in (p.affected if p.fallback else p.changed)
+    # Both build the store or the curves on their own, with features no other step uses. A
+    # change to a dependency reaches them after the merge (ci-main.yml, zk-exact-engine.yml).
+    # A fallback uses the whole set, which also accounts for a removed or renamed crate.
+    alone = p.affected if p.fallback else p.changed
+    zkrdf = "sparq-zkrdf" in alone
+    zk_exact = "sparq-zk-exact" in alone
     # The W3C ratchet keys on the REVERSE CLOSURE in both tiers, exactly as this check
     # does today, so an engine change still runs it in the quick tier.
     conformance = "sparq-conformance" in set(p.affected)
@@ -578,20 +606,19 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
         "profile": "ci" if p.tier == "full" else "quick",
         "clippy": _packages(clippy),
         "clippy_any": str(bool(clippy)).lower(),
+        "clippy_features": _features(clippy),
         "packages": _packages(packages),
         # `cargo test --doc` needs a library to have doctests in: naming a member without
         # one exits non-zero with "no library targets found in package".
         "doc_packages": _packages([c for c in packages if c not in NO_DOCTESTS]),
         "filterset": expression,
         "tests_any": str(bool(packages)).lower(),
-        # The slow list as a filterset, for a leg that has no `filterset` of its own.
+        "features": _features(packages),
+        # The slow list as a filterset, for the step that runs it.
         "slow": slow_filterset(root),
         # Legs with their own command line, each keyed on one crate as today.
-        # The SAML CLIPPY leg builds the second feature set on either tier; the SAML TEST
-        # leg repeats the whole sparq-lws-core suite under it and is full-tier only —
-        # every path the SAML suite is about is itself on the full-tier list.
-        "lws_saml": str("sparq-lws-core" in scope).lower(),
-        "lws_saml_tests": str(p.tier == "full" and "sparq-lws-core" in scope).lower(),
+        # Clippy above has the LWS server's SAML suite built in; this one lints it without.
+        "lws_default": str("sparq-lws-core" in scope).lower(),
         "durable": str(p.tier == "full" and "sparq-lws-core" in scope).lower(),
         "merkle": str(merkle).lower(),
         "zkrdf": str(zkrdf).lower(),
@@ -599,7 +626,8 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
         "conformance": str(conformance).lower(),
         # The unsafe register's own inputs, from this diff rather than a second filter.
         "unsafe_register": str(p.touches(_UNSAFE_INPUTS)).lower(),
-        "guards": str(p.tier == "full" or p.touches(_GUARD_INPUTS)).lower(),
+        "guards": str(p.tier == "full" or p.touches(_GUARD_INPUTS)
+                      or any(map(_CRATE_MANIFEST.fullmatch, p.paths))).lower(),
         # The input audit shells out to `cargo metadata`, which with a pinned
         # rust-toolchain.toml is itself a toolchain install — exactly what a diff with no
         # Rust effect may not pay for. It keys on `rust` alone, which costs nothing: the
@@ -614,23 +642,20 @@ def _local_commands(values: dict[str, str]) -> list[str]:
     out = ["python3 scripts/verify-paper-evidence.py",
            "python3 scripts/rust-dependency-graphs.py locks  # if a Cargo.toml or Cargo.lock changed"]
     if values["clippy_any"] == "true":
-        out.append(f"cargo clippy {values['clippy']} --all-targets -- -D warnings")
-    if values["lws_saml"] == "true":
-        out.append("cargo clippy -p sparq-lws-core --features authn-saml --all-targets -- -D warnings")
+        out.append(f"cargo clippy {values['clippy']} {values['clippy_features']} "
+                   "--all-targets -- -D warnings")
+    if values["lws_default"] == "true":
+        out.append(f"cargo clippy {values['clippy']} --lib --bins --test storage_boot -- -D warnings")
+    tests = f"cargo nextest run {values['packages']} {values['features']} --tests --no-fail-fast"
     if values["tests_any"] == "true":
-        out.append(f"cargo nextest run {values['packages']} --profile {values['profile']} "
-                   f"--no-fail-fast -E \"{values['filterset']}\"")
+        out.append(f"{tests} --profile {values['profile']} -E \"{values['filterset']}\"")
     if values["zk_exact"] == "true":
         out.append("filterset=$(python3 scripts/check-exact-tests.py pr-filter) && "
                    'cargo nextest run --locked -p sparq-zk-exact --profile ci --retries 0 --no-fail-fast -E "$filterset"')
-    if values["doc_packages"]:
-        out.append(f"cargo test {values['doc_packages']} --doc")
-    if values["lws_saml_tests"] == "true":
-        out.append("cargo nextest run -p sparq-lws-core --features authn-saml "
-                   f"--profile {values['profile']} --no-fail-fast -E \"not ({values['slow']})\"")
     if values["durable"] == "true":
-        out.append("cargo test -p sparq-lws-core --test durable_restart --test backup_restore --test lockdown"
-                   " --no-fail-fast -- --test-threads=1")
+        out.append(f"{tests} --profile ci --retries 0 -E \"{values['slow']}\"")
+    if values["doc_packages"]:
+        out.append(f"cargo test {values['doc_packages']} {values['features']} --doc")
     if values["merkle"] == "true":
         out.append("cargo test -p sparq-merkle-suite --locked --test sha_parity")
     if values["zkrdf"] == "true":

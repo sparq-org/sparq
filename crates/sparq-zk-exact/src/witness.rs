@@ -67,6 +67,33 @@ impl Imported {
             native: c.signature.clone(),
         })
     }
+
+    fn repeats(&self, other: &Self) -> bool {
+        let (a, b) = (&self.opening, &other.opening);
+        a.issuer == b.issuer && a.graph_digest == b.graph_digest
+    }
+
+    /// The conditions on one credential that need no proof to refuse.
+    pub(crate) fn fits(&self, checks: &crate::Checks) -> bool {
+        let o = &self.opening;
+        let [from, until, created, expires] = o.times;
+        checks
+            .earliest_created
+            .is_none_or(|t| created.is_some_and(|v| v >= t))
+            && checks.validity_time.is_none_or(|t| {
+                from.or(created).is_some_and(|v| v <= t)
+                    && until.is_none_or(|v| v >= t)
+                    && expires.is_none_or(|v| v > t)
+            })
+            && checks
+                .status
+                .as_ref()
+                .is_none_or(|p| p.allow_missing || !o.entries.is_empty())
+    }
+
+    pub(crate) fn message(&self) -> Fr {
+        self.message
+    }
 }
 
 #[cfg(test)]
@@ -76,6 +103,10 @@ impl Imported {
     }
     pub(crate) fn commits_to(&self, other: &Self) -> bool {
         self.message == other.message && self.table().roots == other.table().roots
+    }
+    /// Change the rows and keep the signature.
+    pub(crate) fn alter(&mut self, edit: impl FnOnce(&mut columns::table::Table)) {
+        edit(&mut self.opening.table);
     }
     /// Sign tables that no regular credential has.
     pub(crate) fn forge(
@@ -148,10 +179,7 @@ impl Agreement {
             return Err(Error::Capacity);
         }
         for (i, c) in selection.iter().enumerate() {
-            if selection[..i].iter().any(|p| {
-                p.opening.issuer == c.opening.issuer
-                    && p.opening.graph_digest == c.opening.graph_digest
-            }) {
+            if selection[..i].iter().any(|p| p.repeats(c)) {
                 return Err(Error::Credential);
             }
         }
@@ -207,6 +235,101 @@ pub struct Inputs<'a> {
     pub agreement: Option<&'a Agreement>,
 }
 
+impl Slot {
+    /// Open one credential into this blank slot.
+    pub(crate) fn fill(
+        &mut self,
+        req: &Request,
+        plan: &Plan,
+        c: &Imported,
+        inputs: &Inputs<'_>,
+        signed: &mut Vec<sig::PublicKey>,
+        answer: &mut bool,
+    ) -> Result<()> {
+        let o = &c.opening;
+        self.selected = true;
+        self.index = req
+            .issuers
+            .iter()
+            .position(|k| {
+                k.schema == o.schema && k.iri == o.issuer && k.method == c.method && k.key == c.key
+            })
+            .ok_or(Error::Issuer)?;
+        self.subject_date = o.subject_date;
+        if matches!(plan.view, crate::admission::View::Subject) {
+            if o.subject_date == 0 {
+                return Err(Error::Credential);
+            }
+            *answer = o.subject_date <= plan.cutoff;
+            self.date_digest = c.date_digest;
+            self.table = o.table.roots_only();
+        } else if plan.program.is_some() {
+            self.table = o.table.clone();
+            self.date_digest = c.date_digest;
+            self.authorization[7] = crate::statement::issuer_id(&o.issuer);
+        } else {
+            let hit = o
+                .dates
+                .iter()
+                .fold(false, |acc, &d| acc | ((d != 0) & (d <= plan.cutoff)));
+            *answer |= plan.accepts(&o.issuer) & (plan.issuer_only() | hit);
+            self.table = o.table.roots_only();
+            self.dates = o.dates;
+        }
+        self.schema = o.schema;
+        self.salt = c.salt;
+        self.header = o.header;
+        self.graph = o.graph_digest;
+        self.count = o.count;
+        if let IssuerKey::Hidden(pk) = &c.key {
+            self.issuer = pk.0;
+            self.signature = c.signature.clone();
+        }
+        self.times = o.times.map(columns::time_code);
+        if let Some(k) = o.holder {
+            self.holder = [k.0.x, k.0.y];
+        }
+        if req.checks.binds(&o.issuer) {
+            let pk = o.holder.ok_or(Error::Credential)?;
+            if !signed.contains(&pk) {
+                let key = inputs
+                    .keys
+                    .iter()
+                    .find(|k| k.public_key() == pk)
+                    .ok_or(Error::Credential)?;
+                let [hi, lo] = columns::limbs(&req.digest);
+                let holder_message =
+                    sparq_zk::poseidon2::hash(&[crate::statement::HOLDER.into(), hi, lo]);
+                let sig = sig::columns_holder::sign(key, &holder_message);
+                let challenge = sig::columns_holder::witness(&pk, &holder_message, &sig)
+                    .ok_or(Error::Credential)?;
+                self.signer = pk.0;
+                self.binding = Signature {
+                    e: challenge.e,
+                    quotient: challenge.e_k,
+                    nonce: sig.r,
+                    response: sig.s,
+                };
+                signed.push(pk);
+            }
+        }
+        if let Some(policy) = &req.checks.status {
+            for (i, e) in o.entries.iter().enumerate() {
+                self.entries[i] = Some(*e);
+                self.paths[i] = inputs
+                    .snapshots
+                    .iter()
+                    .filter(|s| policy.accepted.contains(&s.digest()))
+                    .find_map(|s| s.path(e))
+                    .ok_or(Error::Credential)?;
+            }
+        } else {
+            self.status_digest = columns::entries_digest(&o.entries);
+        }
+        Ok(())
+    }
+}
+
 impl Relation {
     #[cfg(test)]
     pub(crate) fn prepare(req: &Request, plan: &Plan, c: &Imported) -> Result<Self> {
@@ -224,92 +347,11 @@ impl Relation {
         }
         let mut slots = vec![Slot::blank(); req.max_credentials as usize];
         let mut answer = false;
-        let [hi, lo] = columns::limbs(&req.digest);
-        let holder_message = sparq_zk::poseidon2::hash(&[crate::statement::HOLDER.into(), hi, lo]);
         let mut signed = vec![];
         let mut messages = vec![];
         for (slot, c) in slots.iter_mut().zip(selected) {
-            let o = &c.opening;
-            slot.selected = true;
-            slot.index = req
-                .issuers
-                .iter()
-                .position(|k| {
-                    k.schema == o.schema
-                        && k.iri == o.issuer
-                        && k.method == c.method
-                        && k.key == c.key
-                })
-                .ok_or(Error::Issuer)?;
+            slot.fill(req, plan, c, inputs, &mut signed, &mut answer)?;
             messages.push(c.message);
-            slot.subject_date = o.subject_date;
-            if matches!(plan.view, crate::admission::View::Subject) {
-                if o.subject_date == 0 {
-                    return Err(Error::Credential);
-                }
-                answer = o.subject_date <= plan.cutoff;
-                slot.date_digest = c.date_digest;
-                slot.table = o.table.roots_only();
-            } else if plan.program.is_some() {
-                slot.table = o.table.clone();
-                slot.date_digest = c.date_digest;
-                slot.authorization[7] = crate::statement::issuer_id(&o.issuer);
-            } else {
-                let hit = o
-                    .dates
-                    .iter()
-                    .fold(false, |acc, &d| acc | ((d != 0) & (d <= plan.cutoff)));
-                answer |= plan.accepts(&o.issuer) & (plan.issuer_only() | hit);
-                slot.table = o.table.roots_only();
-                slot.dates = o.dates;
-            }
-            slot.schema = o.schema;
-            slot.salt = c.salt;
-            slot.header = o.header;
-            slot.graph = o.graph_digest;
-            slot.count = o.count;
-            if let IssuerKey::Hidden(pk) = &c.key {
-                slot.issuer = pk.0;
-                slot.signature = c.signature.clone();
-            }
-            slot.times = o.times.map(columns::time_code);
-            if let Some(k) = o.holder {
-                slot.holder = [k.0.x, k.0.y];
-            }
-            if req.checks.binds(&o.issuer) {
-                let pk = o.holder.ok_or(Error::Credential)?;
-                if !signed.contains(&pk) {
-                    let key = inputs
-                        .keys
-                        .iter()
-                        .find(|k| k.public_key() == pk)
-                        .ok_or(Error::Credential)?;
-                    let sig = sig::columns_holder::sign(key, &holder_message);
-                    let challenge = sig::columns_holder::witness(&pk, &holder_message, &sig)
-                        .ok_or(Error::Credential)?;
-                    slot.signer = pk.0;
-                    slot.binding = Signature {
-                        e: challenge.e,
-                        quotient: challenge.e_k,
-                        nonce: sig.r,
-                        response: sig.s,
-                    };
-                    signed.push(pk);
-                }
-            }
-            if let Some(policy) = &req.checks.status {
-                for (i, e) in o.entries.iter().enumerate() {
-                    slot.entries[i] = Some(*e);
-                    slot.paths[i] = inputs
-                        .snapshots
-                        .iter()
-                        .filter(|s| policy.accepted.contains(&s.digest()))
-                        .find_map(|s| s.path(e))
-                        .ok_or(Error::Credential)?;
-                }
-            } else {
-                slot.status_digest = columns::entries_digest(&o.entries);
-            }
         }
         let digest = crate::statement::dataset(&messages, req.shape_for(plan).message_domain());
         let blinder = match (req.input_commitment, inputs.agreement) {
@@ -342,6 +384,7 @@ impl Relation {
             statement,
             slots,
             blinder,
+            agreed: None,
         })
     }
     #[cfg(test)]
@@ -366,10 +409,23 @@ impl Relation {
         }
         Ok([public, private].concat())
     }
+    /// The assignment and where each part of it begins.
+    pub(crate) fn assign_parts(self) -> Result<(zeroize::Zeroizing<Vec<Fr>>, Parts)> {
+        let cs = ConstraintSystem::new_ref();
+        crate::joint::tape::watch(&cs);
+        let cs = AssignmentCs(cs).synthesize(self, cfg!(feature = "fast-prover"))?;
+        let parts = crate::joint::tape::marks(&cs.0).parts;
+        let system = cs.0.borrow().ok_or(Error::Plan)?;
+        let public = system.instance_assignment()?;
+        let private = system.witness_assignment()?;
+        Ok((zeroize::Zeroizing::new([public, private].concat()), parts))
+    }
     fn assignment_cs(self, hints: bool) -> Result<AssignmentCs> {
         AssignmentCs(ConstraintSystem::new_ref()).synthesize(self, hints)
     }
 }
+
+type Parts = Vec<(usize, crate::joint::tape::Part)>;
 
 // Own one assignment's scratch space, including on synthesis failure.
 struct AssignmentCs(crate::r1cs::Cs);
@@ -554,26 +610,7 @@ impl Approved {
     ) -> Result<Evidence> {
         // Check the same signed fields locally before running the prover.
         for (i, c) in selected.iter().enumerate() {
-            let o = &c.opening;
-            let [from, until, created, expires] = o.times;
-            if selected[..i]
-                .iter()
-                .any(|p| p.opening.issuer == o.issuer && p.opening.graph_digest == o.graph_digest)
-                || req
-                    .checks
-                    .earliest_created
-                    .is_some_and(|t| created.is_none_or(|v| v < t))
-                || req.checks.validity_time.is_some_and(|t| {
-                    from.or(created).is_none_or(|v| v > t)
-                        || until.is_some_and(|v| v < t)
-                        || expires.is_some_and(|v| v <= t)
-                })
-                || req
-                    .checks
-                    .status
-                    .as_ref()
-                    .is_some_and(|p| !p.allow_missing && o.entries.is_empty())
-            {
+            if selected[..i].iter().any(|p| p.repeats(c)) || !c.fits(&req.checks) {
                 return Err(Error::Credential);
             }
         }
