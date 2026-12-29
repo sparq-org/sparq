@@ -1787,6 +1787,7 @@ version = "0.1.10"
 dependencies = [
  "fs4",
  "hashbrown 0.17.1",
+ "libc",
  "memchr",
  "memmap2",
  "oxiri",
@@ -1794,6 +1795,7 @@ dependencies = [
  "oxttl 0.2.3",
  "rayon",
  "rustc-hash",
+ "rustix",
  "same-file",
  "sparq-jsonld",
  "sparq-spargebra",

@@ -114,7 +114,7 @@ sparq-engine = { path = "../sparq-engine", features = ["service"] }
 # in-memory `Transport` seam. TEST-ONLY: dev-deps add NO edge to the shipped crate and are
 # EXCLUDED from the boundary guard (`cargo tree -e no-dev`), so the one-way
 # core <- engine <- client arrow is unaffected (`sparq-server` never depends on `sparq-fedclient`).
-# `server` (not `service`) is all the loopback needs — it just answers `/sparql`; the fedclient
+# `server` (not `service`) answers `/sparql`, and `brtpf` answers `/tpf`; the fedclient
 # does its own outbound HTTP. `tokio` runs the loopback accept loop on a background thread.
-sparq-server = { path = "../sparq-server", default-features = false, features = ["server"] }
+sparq-server = { path = "../sparq-server", default-features = false, features = ["server", "brtpf"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync"] }

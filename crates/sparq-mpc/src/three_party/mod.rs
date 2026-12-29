@@ -4,22 +4,31 @@
 //! `SUM(weight · value)` over a fact table, where the weight of a row comes from joins with register
 //! tables. All tables may be split over any number of holders. The parties open the total or only
 //! whether it is above a threshold, for each group if there are groups. With the totals of several
-//! groups they also open which groups have a row that counts. Each fact row belongs to one holder.
-//! Duplicate copies at different holders count separately.
+//! groups they also open which groups have a row that counts.
+//!
+//! [`Weight::Pairs`] sums matching register amounts. [`Weight::Once`] counts a row
+//! once for any match and [`Weight::Absent`] counts it once for no match. For absence
+//! both sides flip the masked match bit after the lookup. The messages are unchanged.
+//! Repeats across holders count separately by default. With [`Query::distinct`] every
+//! fact row carries an extra identity key. Each holder rejects local repeats and the
+//! parties trust equal identities to determine the same keys, group and value.
+//! With several fact holders a final `Absent` step tests each holder against earlier
+//! ones. Only the first copy counts. No duplicate or absence flags are opened.
 //!
 //! Each key has two candidate buckets. Each bucket has four or eight bins
 //! sharing one store window. [`Layout`] controls the choice of columns or individual rows.
 //! With individual rows a fact holder shares one table or three smaller ones, whichever
 //! spreads the work better over the parties. The plan fixes this number for all holders.
 //! A fact [`Opening`] includes its private placement of keys in bins.
-//! The parties test all fact and register holder pairs
+//! For explicit joins the parties test all fact and register holder pairs
 //! except a holder against itself when the join has several register holders. A sole
 //! register holder is always tested. [`Plan::tested`] lists these pairs.
 //! [`Plan::shares_register`] says which holders send binary stores.
-//! Each fact holder shares its chosen row per key. For [`Weight::Once`] it substitutes
+//! Each fact holder shares its chosen row per key. For `Once` and `Absent` it substitutes
 //! zero for a local match when the parties skip that pair. For [`Weight::Pairs`] it
 //! shares the skipped amounts per bin or their contributions to the totals.
 //! The parties evaluate stores locally and test for zero in three rounds.
+//! A table with no factors has constant weight one. It skips the test and maps.
 //! [`store_bound`] describes the failure model.
 //!
 //! A SPARQL plan binds the original query bytes and the ordered list of group terms
