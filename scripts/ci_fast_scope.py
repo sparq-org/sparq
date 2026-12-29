@@ -620,7 +620,7 @@ def _local_commands(values: dict[str, str]) -> list[str]:
                    f"--no-fail-fast -E \"{values['filterset']}\"")
     if values["zk_exact"] == "true":
         out.append("filterset=$(python3 scripts/check-exact-tests.py pr-filter) && "
-                   'cargo nextest run --locked -p sparq-zk-exact --profile ci --no-fail-fast -E "$filterset"')
+                   'cargo nextest run --locked -p sparq-zk-exact --profile ci --retries 0 --no-fail-fast -E "$filterset"')
     if values["doc_packages"]:
         out.append(f"cargo test {values['doc_packages']} --doc")
     if values["lws_saml_tests"] == "true":

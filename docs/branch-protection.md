@@ -129,7 +129,7 @@ missing or unreadable is not a crate that nothing reads.
 
 ### What the quick tier gives up
 
-Honestly, and only on the quick tier. The **full tier** runs all of it in the one job; the
+Honestly, and only on the quick tier unless an entry says otherwise. The **full tier** runs the rest of it in the one job; the
 push to `main` runs the per-job layout over the same core set *plus* the storage backings
 and the slow list. Neither is the whole workspace: `cargo test --workspace`,
 `clippy --workspace --all-features` and the other ratchets are `ci.yml`, nightly.
@@ -176,6 +176,12 @@ and the slow list. Neither is the whole workspace: `cargo test --workspace`,
   is set wherever the suites run after a merge and deliberately **not** in the gate, on
   either tier: without it `crates/sparq-engine/src/exec/id_groups_tests.rs` walks every
   pair of its three axes but not the three-way corners.
+- **The exact proofs behind a dependency, and their second backend.** `sparq-zk-exact` is
+  not part of the reverse closure on either tier. A change to `sparq-core`, `sparq-engine`,
+  `sparq-zk` or `sparq-canon` neither tests nor compiles it here, unless the check falls
+  back to everything. A change to the crate itself runs its short suite with the default
+  prover; the Arkworks prover (`--no-default-features`) is not built before the merge.
+  `zk-exact-engine.yml` runs the complete suites on both after it.
 - **The live Noir tests,** on either tier. The gate installs neither `nargo` nor `bb` and
   declares that with `SPARQ_ZK_ALLOW_MISSING_TOOLCHAIN`, so the tests of `sparq-zk*` that
   need them print a named skip. `zk-toolchain.yml` installs both and runs them.
