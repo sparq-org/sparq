@@ -5,11 +5,19 @@
  "message": "",
  "thread": "cmsg_013ZakhZjfHXV6BnBpD3Dh8pR18iorzfUf7ZKtFd38ndtE",
  "joined": "2026-12-29T21:12:04.144898+00:00",
- "hold_from": "2026-12-29T21:12:04.144898+00:00",
- "reruns": 0,
+ "hold_from": "2026-12-29T21:37:57.541717+00:00",
+ "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
+ "note": "main changed scripts/tests/test_ci_fast_scope.py since the green run, so ci-fast and docs-quality were started again.",
  "side_check_ok": "",
- "state": "waiting"
+ "state": "waiting",
+ "requested": [
+  52614799594,
+  1
+ ],
+ "requested_docs": [
+  52614799622,
+  1
+ ]
 }
