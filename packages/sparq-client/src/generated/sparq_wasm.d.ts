@@ -715,8 +715,8 @@ export interface InitOutput {
     readonly storeloader_finish: (a: number) => [number, number, number];
     readonly storeloader_new: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly storeloader_push: (a: number, b: number, c: number) => [number, number];
-    readonly __wbg_querychunks_free: (a: number, b: number) => void;
     readonly querychunks_next: (a: number) => [number, number];
+    readonly __wbg_querychunks_free: (a: number, b: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;
