@@ -338,6 +338,10 @@
       "had_integration_dir": true,
       "min_tests": 147
     },
+    "sparq-zk-exact": {
+      "had_integration_dir": true,
+      "min_tests": 396
+    },
     "sparq-zk-query": {
       "had_integration_dir": true,
       "min_tests": 414

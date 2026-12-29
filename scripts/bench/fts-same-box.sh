@@ -68,6 +68,9 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 cd "$ROOT"
+# shellcheck source=scripts/lib/same-box.sh
+source "$HERE/../lib/same-box.sh"
+sb_init fts-same-box
 
 FTS_SMOKE="${FTS_SMOKE:-0}"
 if [ "$FTS_SMOKE" = 1 ]; then
@@ -90,20 +93,8 @@ BENCH_TEXT="${BENCH_TEXT:-$ROOT/target/release/examples/bench_text}"
 CORPUS_GEN="$ROOT/scripts/bench/fts-corpus-gen/target/release/fts-corpus-gen"
 QUERIES_DIR="$ROOT/bench/fts/queries-jena-text"
 
-log() { printf '[fts-same-box] %s\n' "$*" >&2; }
-want() { [[ " $ONLY " == *" $1 "* ]]; }
-
 mkdir -p "$OUT_DIR"
-TMP="$(mktemp -d /tmp/fts-same-box.XXXXXX)"
-FUSEKI_PID=""
-cleanup() {
-  if [ -n "$FUSEKI_PID" ] && kill -0 "$FUSEKI_PID" 2>/dev/null; then
-    kill "$FUSEKI_PID" 2>/dev/null || true
-    wait "$FUSEKI_PID" 2>/dev/null || true
-  fi
-  rm -rf "$TMP"
-}
-trap cleanup EXIT
+sb_scratch fts-same-box
 
 GIT_COMMIT="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 SPARQ_STATUS="not-requested (ONLY)"
@@ -123,7 +114,7 @@ if want sparq; then
     cargo build --release -p sparq-text --example bench_text
   fi
   log "sparq: bench_text N=$FTS_N seed=$FTS_SEED iters=$FTS_ITERS"
-  if timeout "$((TIMEOUT_S * 6))" "$BENCH_TEXT" "$FTS_N" "$FTS_SEED" "$FTS_ITERS" \
+  if sb_timed "$((TIMEOUT_S * 6))" "$BENCH_TEXT" "$FTS_N" "$FTS_SEED" "$FTS_ITERS" \
       > "$TMP/sparq.tsv" 2> "$TMP/sparq.err"; then
     SPARQ_STATUS="ok"
   else
@@ -184,14 +175,9 @@ if want jena-text; then
         --config="$QUERIES_DIR/fuseki-config.ttl" --port="$JENA_TEXT_PORT" \
         > "$TMP/fuseki.log" 2>&1 &
       FUSEKI_PID=$!
-      up=""
-      for _ in $(seq 1 60); do
-        if curl -sf "http://127.0.0.1:${JENA_TEXT_PORT}/\$/ping" >/dev/null 2>&1; then
-          up=1; break
-        fi
-        sleep 1
-      done
-      if [ -z "$up" ]; then
+      sb_defer sb_stop_pid "$FUSEKI_PID"
+      if ! sb_wait_ready 60 1 sb_pid_alive "$FUSEKI_PID" "$TMP/fuseki.log" \
+          sb_timed curl -sf "http://127.0.0.1:${JENA_TEXT_PORT}/\$/ping"; then
         JENA_SKIP="fuseki failed to start (see $TMP/fuseki.log)"
       else
         EP="http://127.0.0.1:${JENA_TEXT_PORT}/fts/query"
@@ -200,7 +186,7 @@ if want jena-text; then
         log "generating + loading corpus (N=$FTS_N seed=$FTS_SEED) via GSP"
         "$CORPUS_GEN" corpus "$FTS_N" "$FTS_SEED" > "$TMP/corpus.nt"
         t0=$(date +%s.%N)
-        if curl -sSf -o /dev/null -X POST -H 'Content-Type: application/n-triples' \
+        if sb_timed "$TIMEOUT_S" curl -sSf -o /dev/null -X POST -H 'Content-Type: application/n-triples' \
             --data-binary @"$TMP/corpus.nt" \
             --max-time "$TIMEOUT_S" \
             "http://127.0.0.1:${JENA_TEXT_PORT}/fts/data?default"; then
@@ -219,13 +205,17 @@ if want jena-text; then
 
   # 2e. doc-count oracle: the loaded store must hold exactly FTS_N triples.
   if [ -z "$JENA_SKIP" ]; then
-    got="$(python3 -c '
+    if sb_timed 300 python3 -c '
 import sys
 sys.path.insert(0, "scripts/bench-adapters")
 from http_sparql_adapter import do_query, parse_sparql_json
 r = parse_sparql_json(do_query(sys.argv[1], "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }"))
 print(r["count_value"])
-' "$EP" 2>/dev/null || echo ERROR)"
+' "$EP" >"$TMP/docs" 2>/dev/null; then
+      got=$(<"$TMP/docs")
+    else
+      got=ERROR
+    fi
     if [ "$got" = "$FTS_N" ]; then
       DOC_COUNT_CHECK="ok (store holds $got triples == N)"
     else
@@ -237,7 +227,8 @@ print(r["count_value"])
   # 2f. the pinned-translation query run (3-col TSV; ERROR rows are honest results).
   if [ -z "$JENA_SKIP" ]; then
     log "jena-text: driver x$FTS_ITERS (per-workload cap ${TIMEOUT_S}s)"
-    if python3 "$HERE/jena-text-fts-driver.py" "$EP" "$QUERIES_DIR" \
+    # The driver owns each workload deadline. Keep the process interruptible.
+    if sb_timed 0 python3 "$HERE/jena-text-fts-driver.py" "$EP" "$QUERIES_DIR" \
         "$QUERIES_DIR/pairs.tsv" "$FTS_ITERS" "$TIMEOUT_S" \
         > "$TMP/jena-text.tsv" 2> "$TMP/jena-text.err"; then
       JENA_STATUS="ok"
