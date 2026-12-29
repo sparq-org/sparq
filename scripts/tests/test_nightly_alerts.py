@@ -581,6 +581,17 @@ class Finding(unittest.TestCase):
             self.assertIn("t\n2 failing seed(s): 42, 57\nReplay: run 42 1\n" + prefix, text)
             self.assertIn(self.CASE, text)
 
+    def test_report_finding_for_an_unreviewed_split_or_dead_oracle(self):
+        for marker, bucket in (("UNREVIEWED-SPLIT", "unreviewed_split"),
+                               ("ENGINE-FAILURE", "jena_failed")):
+            summary = f"fuzz[ask] seeds 40..50 : checked=10 full_mismatch=0 count_mismatch=0 {bucket}=1"
+            log = f"{marker} seed=42\n{summary}\nFIRST FAILING CASE:\n{self.CASE}\n"
+            report = self.report(log, "fuzz {seed} {count} ask --jena")
+            self.assertIn("1 failing seed(s): 42", report)
+            self.assertIn("Replay: fuzz 42 1 ask --jena", report)
+            self.assertIn(summary, report)
+            self.assertIn(self.CASE, report)
+
     def test_replay_follows_the_lane(self):
         self.assertIn("Replay: update-fuzz --seed-start 42 --seed-count 1", self.report(
             self.LOG, "update-fuzz --seed-start {seed} --seed-count {count}"))
@@ -684,14 +695,14 @@ class Wiring(unittest.TestCase):
         self.assertNotIn("continue-on-error", step)
 
     def test_moving_lanes_report_what_they_write_without_a_write_token(self):
-        reporting = {}
+        reporting = []
         for name, doc in WORKFLOWS.items():
             for lane_job in doc["jobs"].values():
                 for step in lane_job.get("steps", []):
                     if "ci_report_finding.py" in step.get("run", ""):
-                        reporting[name] = step
-        self.assertEqual(set(reporting), nightly_alert.MOVING)
-        for name, step in reporting.items():
+                        reporting.append((name, step))
+        self.assertEqual({name for name, _ in reporting}, nightly_alert.MOVING)
+        for name, step in reporting:
             self.assertEqual(step["if"], "failure()", name)
             text = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
             self.assertNotRegex(text, r"(?m)^\s+(issues|contents): write", name)
@@ -742,7 +753,7 @@ class Wiring(unittest.TestCase):
              "cargo run -p sparq-bench --release -- update-fuzz --seed-start 42 --seed-count 1"),
             ("metamorph", {}, "cargo run -p sparq-metamorph --bin metamorph-driver -- 42 1"),
         ):
-            [step] = [s for j in WORKFLOWS[f"{name}.yml"]["jobs"].values() for s in j["steps"]
+            [step] = [s for s in WORKFLOWS[f"{name}.yml"]["jobs"][name]["steps"]
                       if "ci_report_finding.py" in s.get("run", "")]
             with tempfile.TemporaryDirectory() as tmp:
                 [log] = re.findall(r'--log "\$RUNNER_TEMP/(\S+)"', step["run"])
@@ -753,6 +764,64 @@ class Wiring(unittest.TestCase):
                                     "COUNT": "9", "GITHUB_STEP_SUMMARY": f"{tmp}/summary", **env},
                 ).stdout
             self.assertIn(f"%0AReplay: {replay}%0A", out, name)
+
+    def test_differential_workflow_runs_every_category_and_reports_each_failure(self):
+        workflow = WORKFLOWS["differential.yml"]
+        self.assertEqual(set(workflow.get("on", workflow.get(True))), {"schedule", "workflow_dispatch"})
+        job = workflow["jobs"]["jena"]
+        self.assertNotIn("strategy", job)
+        self.assertLessEqual(job["timeout-minutes"], 30)
+        shacl = WORKFLOWS["shacl-diff-fuzz.yml"]
+        for key in ("JENA_VERSION", "JENA_SHA512"):
+            self.assertEqual(job["env"][key], shacl["env"][key])
+        steps = job["steps"]
+        [window] = [s for s in steps if s.get("id") == "window"]
+        [sweep] = [s for s in steps if s.get("id") == "sweep"]
+        [report] = [s for s in steps if "ci_report_finding.py" in s.get("run", "")]
+        self.assertEqual(report["env"]["FAILED"], "${{ steps.sweep.outputs.failed }}")
+        matrix = workflow["jobs"]["differential"]["strategy"]["matrix"]["include"]
+        categories = [s["category"] for s in matrix if not s["mode"]]
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "scripts").symlink_to(ROOT / "scripts")
+            bench = Path(tmp, "target/release-fast/sparq-bench")
+            bench.parent.mkdir(parents=True)
+            bench.write_text(
+                '#!/bin/bash\necho "$*" >> calls\n'
+                'case "$4" in\n'
+                '  bgp) echo "UNREVIEWED-SPLIT seed=42"; exit 1;;\n'
+                '  ask) echo "ENGINE-FAILURE seed=43 oracle=jena"; exit 1;;\n'
+                'esac\n', encoding="utf-8")
+            bench.chmod(0o755)
+            outputs = Path(tmp, "outputs")
+            env = {**os.environ, "WINDOW_STRIDE": workflow["env"]["WINDOW_STRIDE"],
+                   "CATEGORY_CAP": job["env"]["CATEGORY_CAP"], "RUNNER_TEMP": tmp,
+                   "GITHUB_OUTPUT": str(outputs), "GITHUB_STEP_SUMMARY": f"{tmp}/summary"}
+
+            def run(step, **inputs):
+                return subprocess.run(["bash", "-euc", step["run"]], cwd=tmp,
+                                      env={**env, **inputs}, capture_output=True, text=True)
+
+            done = run(window, INPUT_SEED_START="", INPUT_COUNT="")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            nightly = dict(line.split("=") for line in outputs.read_text().splitlines())
+            self.assertEqual(nightly["count"], env["CATEGORY_CAP"])
+            self.assertGreater(int(nightly["start"]), 0)
+            self.assertEqual(int(nightly["start"]) % int(env["WINDOW_STRIDE"]), 0)
+            outputs.unlink()
+            done = run(window, INPUT_SEED_START="40", INPUT_COUNT="9")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(outputs.read_text(), "start=40\ncount=9\n")
+            done = run(sweep, START="40", COUNT="9")
+            self.assertEqual(done.returncode, 1, done.stderr)
+            calls = Path(tmp, "calls").read_text().splitlines()
+            self.assertCountEqual(calls, [f"fuzz 40 9 {c} --jena" for c in categories])
+            self.assertIn("failed=bgp ask\n", outputs.read_text())
+            done = run(report, START="40", COUNT="9", FAILED="bgp ask")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(done.stdout.count("::error title="), 2)
+            for seed, category in ((42, "bgp"), (43, "ask")):
+                self.assertIn(f"Replay: cargo run -p sparq-bench --release -- fuzz "
+                              f"{seed} 1 {category} --jena%0A", done.stdout)
 
 
 if __name__ == "__main__":
