@@ -600,7 +600,8 @@ impl Plan {
     /// Empty lines and lines that start with `#` are skipped. `groups` is 1 if it is left out.
     ///
     /// The text has no version. A text from an older build is read and gets the sizes of this
-    /// build. Programs of different builds then have different digests and do not start.
+    /// build. If two builds pick other sizes or use another version of the digest, their
+    /// programs have different digests and do not start.
     pub fn from_text(text: &str) -> Result<Plan, MpcError> {
         let mut layout = None;
         let (mut fact, mut joins, mut groups) = (None, vec![], None);
