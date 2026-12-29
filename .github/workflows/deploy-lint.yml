@@ -23,6 +23,25 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  confidential-space-recipe:
+    name: Confidential Space recipe (offline)
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-6' || format('{0}-confidential-space-recipe', github.run_id) }}
+      queue: max
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Lint scripts
+        run: shellcheck deploy/gcp/confidential-space/*.sh
+
+      - name: Test release shim
+        run: python3 deploy/gcp/confidential-space/test_attested_kek.py
+
+      - name: Test scripts
+        run: python3 deploy/gcp/confidential-space/test_scripts.py
+
   helm-validate:
     name: Helm lint, render, and schema validation (advisory)
     runs-on: ubuntu-latest
