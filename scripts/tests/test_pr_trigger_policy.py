@@ -39,7 +39,9 @@ ALLOWED_ON_PULL_REQUEST = {
     "site-preview.yml": "publishes the preview a reviewer opens",
     "bench.yml": "no-ops unless the pull request carries the `bench` label",
     "zk-toolchain.yml": "the forge suite: a wrongly ACCEPTED proof must not merge",
-    "zk-exact-evaluator.yml": "the short evaluator-guards job only",
+    "zk-exact-evaluator.yml": "the harness guards, and the receipt verifier's tests when it changes",
+    "js.yml": "the ZK packages' own tests when one changes: ci-fast runs no JavaScript",
+    "proof-methods.yml": "its own workspace only, which ci-fast does not build",
     # Kept on pull requests deliberately, each for a reason that is not queue time:
     "codeql.yml": "operationally disabled (docs/branch-protection.md): it claims no runner "
                   "on any trigger today, and PR code scanning is the posture the ruleset's "
@@ -55,7 +57,7 @@ MOVED_TO_MAIN = (
     # backings and the slow list. ci-fast.yml keeps the pull-request and merge-queue legs
     # and is ONE job, so neither file can produce a skippable `ci-fast` check-run.
     "ci-main.yml",
-    "proof-methods.yml", "gui.yml", "js.yml", "python.yml", "site-e2e.yml",
+    "gui.yml", "python.yml", "site-e2e.yml",
     "site-e2e-hero.yml", "site-visual.yml", "windows-store.yml", "lws-conformance.yml",
     "vectors-aarch64.yml", "xpath-differential.yml", "notation3tests.yml", "docs.yml",
     "sparql-crdt-lean.yml", "zk-sparql-lean.yml", "vc-api-interop.yml",
@@ -130,7 +132,8 @@ class PostMergeLanes(unittest.TestCase):
         # These still run on pull requests, where a new push SHOULD supersede the old run, so
         # the flag is an expression rather than a constant.
         docs = documents()
-        for name in ("zk-toolchain.yml", "zk-exact-evaluator.yml"):
+        for name in ("zk-toolchain.yml", "zk-exact-evaluator.yml", "js.yml",
+                     "proof-methods.yml"):
             with self.subTest(workflow=name):
                 concurrency = docs[name]["concurrency"]
                 self.assertEqual(concurrency["cancel-in-progress"],
@@ -141,7 +144,8 @@ class PostMergeLanes(unittest.TestCase):
     def test_the_release_gate_watches_the_lanes_that_moved(self):
         # scripts/main_health.py's SUITES is what a release tag is checked against; it must
         # not name a lane that no longer runs post-merge, nor drift from this policy.
-        both_legs = {"zk-toolchain.yml", "zk-exact-evaluator.yml"}
+        both_legs = {"zk-toolchain.yml", "zk-exact-evaluator.yml", "js.yml",
+                     "proof-methods.yml"}
         extra = set(main_health.SUITES) - set(MOVED_TO_MAIN) - both_legs
         self.assertEqual(sorted(extra), [])
         # The advisory lanes are deliberately out: their findings are swallowed by design.

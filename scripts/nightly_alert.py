@@ -117,8 +117,8 @@ def read_run(run: dict) -> tuple[dict, dict]:
                 # the same annotation and asks for the same thing.
                 errors[WHOLE_RUN] = [
                     "No runner accepted " + ", ".join(sorted(unacquired))
-                    + ". Nothing here is a verdict on the code — start the run again: "
-                    f"gh api -X POST repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run['id']}/rerun"]
+                    + ". Nothing here is a verdict on the code — start those jobs again: "
+                    f"gh api -X POST repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run['id']}/rerun-failed-jobs"]
     return verdicts, errors
 
 

@@ -43,6 +43,18 @@ def labels_in(expression: str) -> set[str]:
     return set(re.findall(r"matrix\.label == '([^']+)'", expression))
 
 
+class AdvisorySiteSuites(unittest.TestCase):
+    def test_a_failure_reaches_the_job_so_it_can_open_an_issue(self):
+        # A step-level `continue-on-error` records the job as passed, and
+        # scripts/nightly_alert.py reads job conclusions.
+        for name in ("site-visual", "site-e2e-hero"):
+            with self.subTest(name):
+                path = ROOT / f".github/workflows/{name}.yml"
+                (lane,) = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"].values()
+                self.assertIs(lane["continue-on-error"], True)
+                self.assertEqual([s for s in lane["steps"] if "continue-on-error" in s], [])
+
+
 class AdvisoryRows(unittest.TestCase):
     def test_the_matrix_holds_exactly_the_rows_this_file_classifies(self):
         rows = {row["label"] for row in job()["strategy"]["matrix"]["include"]}

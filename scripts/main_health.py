@@ -83,7 +83,10 @@ WORKFLOWS = ROOT / ".github/workflows"
 # after the merge, over the per-job layout: a merge that reds it is the same emergency.
 # (`ci-fast.yml` itself runs on pull requests and in the merge queue only, so it has no run
 # on main to read.) Advisory lanes (deploy-lint, deploy-terraform-lint) are deliberately
-# absent: their findings are swallowed by design, so they cannot be red.
+# absent: their findings are swallowed by design, so they cannot be red. Three suites below
+# still pass when part of what they run fails: `site-visual` and `site-e2e-hero` are advisory
+# (their failures open an issue instead), and `notation3tests` only reports its score. The
+# same holds for the advisory macOS rows and the desktop end-to-end job of `gui`.
 # scripts/tests/test_pr_trigger_policy.py keeps this list inside the set of workflows that
 # run post-merge, and scripts/tests/test_main_health.py requires every one of them to accept
 # a `workflow_dispatch`: without that, a commit with no run could never be made releasable.
@@ -447,6 +450,8 @@ def release_state(workflow: str, commit: str) -> dict:
     report.update(run=newest["html_url"], state=run_state(newest), note=describe(newest))
     if report["state"] == UNKNOWN and needs_a_rerun(newest):
         report["rerun"] = newest["id"]
+    elif report["state"] == UNKNOWN and newest.get("status") == "completed":
+        report["missing"] = True  # finished without judging: only a fresh run can answer
     return report
 
 
@@ -469,19 +474,15 @@ def named_repository() -> str:
         return "<owner/repo>"
 
 
-def rerun_command(run_id: str | None = None) -> str:
-    """The call that runs a run's failed jobs again."""
+def rerun_command(run_id: int | str | None = None) -> str:
+    """The call that runs a run's failed jobs again.
+
+    It takes the `cancelled` ones too, so it also restarts a job no runner ever took, and
+    leaves what already finished alone. A whole-run `/rerun` would repeat everything, which
+    for a release run means pushing the container image a second time.
+    """
     target = run_id or os.environ.get("GITHUB_RUN_ID") or "<run id>"
     return f"gh api -X POST repos/{named_repository()}/actions/runs/{target}/rerun-failed-jobs"
-
-
-def rerun_whole_command(run_id: int | str) -> str:
-    """The call that starts a whole run again.
-
-    Not `rerun-failed-jobs`: a job no runner ever took is `cancelled`, not failed, so the
-    failed-jobs endpoint has nothing to re-run and the lane would stay silent.
-    """
-    return f"gh api -X POST repos/{named_repository()}/actions/runs/{run_id}/rerun"
 
 
 def dispatch_commands(workflows: list[str], commit: str) -> list[str]:
@@ -493,7 +494,8 @@ def dispatch_commands(workflows: list[str], commit: str) -> list[str]:
     repo = named_repository()
     if main_is_at(commit):
         return [f"gh api -X POST repos/{repo}/actions/workflows/{w}/dispatches -f ref=main"
-                for w in workflows]
+                for w in workflows] + [
+                    "# when they have all passed, run the tag job again:", rerun_command()]
     branch = f"release-check-{commit[:12]}"
     return (
         [f"# main has moved on, so point a branch at {commit[:12]} and dispatch there:",
@@ -501,7 +503,8 @@ def dispatch_commands(workflows: list[str], commit: str) -> list[str]:
          f"-f sha={commit}"]
         + [f"gh api -X POST repos/{repo}/actions/workflows/{w}/dispatches -f ref={branch}"
            for w in workflows]
-        + [f"# then, once they have all passed and the tag job has run again:",
+        + ["# when they have all passed, run the tag job again:", rerun_command(),
+           "# and then delete the branch:",
            f"gh api -X DELETE repos/{repo}/git/refs/heads/{branch}"]
     )
 
@@ -537,8 +540,8 @@ def render(reports: list[dict], commit: str | None) -> str:
                      f"`gh api -X POST repos/{named_repository()}/actions/workflows/"
                      "<workflow>/dispatches -f ref=main`.")
         for report in (r for r in unknown if r.get("rerun")):
-            lines.append(f"  {report['workflow']} only needs its run started again: "
-                         f"{rerun_whole_command(report['rerun'])}")
+            lines.append(f"  {report['workflow']} only needs those jobs started again: "
+                         f"{rerun_command(report['rerun'])}")
         return "\n".join(lines)
     if red:
         lines.append("RED AT THIS COMMIT: "
@@ -559,19 +562,19 @@ def render(reports: list[dict], commit: str | None) -> str:
         lines.append("NOT READY YET: " + ", ".join(r["workflow"] for r in unknown) + ".")
         if restart:
             lines.append("  No runner ever took a job of these, so they never judged "
-                         "the commit. Start each run again, then run the tag job again:")
+                         "the commit. Start those jobs again, then run the tag job again:")
             for report in restart:
                 lines.append(f"    {report['workflow']}: "
-                             f"{rerun_whole_command(report['rerun'])}")
+                             f"{rerun_command(report['rerun'])}")
             lines.append(f"    {rerun_command()}")
         if waiting:
-            lines.append("  Running or without a verdict (each suite's state is above): "
+            lines.append("  Still running, or unreadable (each suite's state is above): "
                          + ", ".join(waiting) + " — wait, then run the tag job again:")
             lines.append(f"    {rerun_command()}")
         if gone:
-            lines.append("  No run at all on this commit: " + ", ".join(gone) + ".")
+            lines.append("  No verdict on this commit and none on its way (no run, or one that "
+                         "was replaced), so waiting will not help: " + ", ".join(gone) + ".")
             lines += [f"    {line}" for line in dispatch_commands(gone, commit)]
-            lines.append(f"    {rerun_command()}")
     if not red:
         lines.append(f"Refusing to treat {commit[:12]} as a release source until then.")
     return "\n".join(lines)

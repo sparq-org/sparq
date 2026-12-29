@@ -421,9 +421,8 @@ class Health(HealthCase):
         code, out = self.cli("--workflow", "gui.yml")
         self.assertEqual(code, 2, out)
         self.assertIn("no runner ever took job 1", out)
-        self.assertIn("gui.yml only needs its run started again", out)
-        self.assertIn(f"repos/{REPO}/actions/runs/42/rerun", out)
-        self.assertNotIn("rerun-failed-jobs", out)
+        self.assertIn("gui.yml only needs those jobs started again", out)
+        self.assertIn(f"repos/{REPO}/actions/runs/42/rerun-failed-jobs", out)
 
     def test_json_carries_the_same_verdicts(self):
         self.github.run("js.yml", 1, "success", A)
@@ -520,17 +519,20 @@ class ReleaseRule(HealthCase):
         code, out = self.cli("--workflow", "gui.yml", "--commit", B)
         self.assertEqual(code, 2, out)
         self.assertIn("No runner ever took a job of these", out)
-        self.assertIn(f"gui.yml: gh api -X POST repos/{REPO}/actions/runs/77/rerun", out)
-        self.assertNotIn("Running or without a verdict", out)
-        self.assertNotIn("No run at all on this commit", out)
+        self.assertIn(f"gui.yml: gh api -X POST repos/{REPO}/actions/runs/77/rerun-failed-jobs", out)
+        self.assertNotIn("Still running", out)
+        self.assertNotIn("No verdict on this commit", out)
 
-    def test_a_replaced_run_at_the_commit_is_waited_on_not_restarted(self):
+    def test_a_replaced_run_at_the_commit_needs_a_fresh_run_not_patience(self):
+        # Nothing is running, so "wait" would have the operator re-run the tag job for ever.
         self.github.commits(B)
         self.github.replaced("js.yml", 5, B)
         code, out = self.cli("--workflow", "js.yml", "--commit", B)
         self.assertEqual(code, 2, out)
-        self.assertIn("Running or without a verdict", out)
-        self.assertNotIn("/actions/runs/5/rerun\n", out)
+        self.assertNotIn("Still running", out)
+        self.assertNotIn("/actions/runs/5/", out)
+        self.assertIn("waiting will not help: js.yml", out)
+        self.assertIn("workflows/js.yml/dispatches", out)
 
     def test_a_red_and_an_unknown_are_both_reported(self):
         self.github.commits(B)
@@ -556,7 +558,7 @@ class DispatchCommands(HealthCase):
         self.github.commits(B)
         code, out = self.cli("--workflow", "js.yml", "--commit", B)
         self.assertEqual(code, 2, out)
-        self.assertIn("No run at all on this commit: js.yml.", out)
+        self.assertIn("waiting will not help: js.yml.", out)
         self.assertIn(f"workflows/js.yml/dispatches -f ref=main", out)
         self.assertNotIn("git/refs", out)
 

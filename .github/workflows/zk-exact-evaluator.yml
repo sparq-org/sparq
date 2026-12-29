@@ -99,27 +99,17 @@ jobs:
           python3 -m unittest discover -s bench/zk-bindings -p 'test_*.py'
           python3 -m unittest discover -s zk/sparql-evaluator/scripts -p 'test_paper_executor_audit.py'
 
-  # THE RECEIPT VERIFIER, BEFORE THE MERGE. A pull request changing `verify_answer` or
-  # `verify_hidden` in zk/sparql-evaluator/host used to reach `main` with no Rust test of
-  # the verifier run at all: the guards above are Python, ci-fast only builds this
-  # workspace's documentation, and zk-toolchain's forge suite does not watch this tree. A
-  # wrongly accepted proof has to be caught before merging, so this job exists.
+  # THE RECEIPT VERIFIER, BEFORE THE MERGE: the host verifier's own Rust tests and the model's
+  # authenticated-RDF tests, with no proving. The host targets construct receipts in-process
+  # and verify them against a pinned image; the genuine-proof drivers
+  # (`authenticated_rdf_genuine.rs`, `vcq_authenticated_genuine.rs`, `real_proof.rs`) are
+  # separate targets that run on main.
   #
-  # WHAT IT COVERS: the host verifier's own tests and the model's authenticated-RDF tests,
-  # with NO proving. The four selected host targets construct receipts in-process
-  # (tests/support/authenticated_rdf.rs) and verify them; none of them reaches `prove` or
-  # `r0vm`, and the genuine-proof drivers live in separate targets
-  # (`authenticated_rdf_genuine.rs`, `vcq_authenticated_genuine.rs`, `real_proof.rs`) that
-  # are NOT selected here. Acceptance and rejection of a receipt against a pinned image is
-  # therefore exercised; the cost of a real proof is not paid.
+  # `vcq-authenticated` turns on `vcq` and `authenticated-rdf` too. Without it the two vcq
+  # targets compile to nothing and pass, so each step fails if any target ran no test.
   #
-  # WHAT IT COSTS, HONESTLY: the host crate depends on `sparq-proved-evaluator-methods`,
-  # whose build script refuses to be skipped (`RISC0_SKIP_BUILD` is asserted unset), and with
-  # `authenticated-rdf` that script compiles BOTH the exact and the V5 guest. So two guests
-  # are built even though nothing is proved; there is no cheaper way to make these tests
-  # link. The model half needs no guest and runs first, so a model-level regression fails
-  # before the expensive half starts. The guest build dominates and has not been measured
-  # here — documented-untested; read the first run's timing before widening the filter.
+  # The host crate's build script insists on compiling both guests, which dominates the job.
+  # The model half needs no guest and runs first.
   verifier-tests:
     if: github.event_name == 'pull_request' && github.event.pull_request.draft != true
     name: receipt verifier tests (no proving)
@@ -157,10 +147,16 @@ jobs:
           cache-key: zk-verifier-tests-risc0-3.0.6-rust-1.97.0
       - name: Relation tests (no guest, so a model regression fails first)
         if: steps.changes.outputs.verifier == 'true'
-        run: cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator-model --features authenticated-rdf --test authenticated_rdf --test merkle_suite --test issuance
+        shell: bash
+        run: |
+          cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator-model --features authenticated-rdf --test authenticated_rdf --test merkle_suite --test issuance | tee "$RUNNER_TEMP/tests.log"
+          ! grep -q '^running 0 tests' "$RUNNER_TEMP/tests.log" || { echo "::error::a selected target ran no test"; exit 1; }
       - name: Host receipt verifier tests
         if: steps.changes.outputs.verifier == 'true'
-        run: cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator --features authenticated-rdf --lib --test authenticated_rdf --test artifacts --test vcq_adapter --test vcq_authenticated
+        shell: bash
+        run: |
+          cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator --features vcq-authenticated --lib --test authenticated_rdf --test artifacts --test vcq_adapter --test vcq_authenticated | tee "$RUNNER_TEMP/tests.log"
+          ! grep -q '^running 0 tests' "$RUNNER_TEMP/tests.log" || { echo "::error::a selected target ran no test"; exit 1; }
 
   exact-evaluator:
     # Post-merge only: genuine proving dominates this job. Pre-merge, soundness is covered by

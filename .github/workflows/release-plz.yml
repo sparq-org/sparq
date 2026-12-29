@@ -330,6 +330,7 @@ jobs:
     permissions:
       contents: write  # create + push the v<version> git tag
       actions: read # scripts/main_health.py reads this repository's workflow runs
+      checks: read # ...and the annotations of their jobs
       # [OPUS-4.8] sq-v286.11 — crates.io TRUSTED-PUBLISHING FLIP (step b of release-plz.toml's
       # `publish` note). UNCOMMENT the next line together with the auth-action step + the
       # CARGO_REGISTRY_TOKEN env below, and set `publish = true` in release-plz.toml:
