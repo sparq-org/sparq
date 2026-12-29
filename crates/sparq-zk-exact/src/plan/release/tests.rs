@@ -22,10 +22,11 @@ fn the_network_sorts_every_zero_one_prefix() {
 }
 
 // The admitted work bounds the switches. This bounds the matrix by the work.
+// Admission allows at most 8192 rows.
 #[test]
 fn a_switch_adds_a_bounded_number_of_matrix_entries() {
     for n in [2usize, 3, 128, 1000, 1024, 4096, 8192] {
-        for limit in [1, 2, 3, 7, 20, 30, 256] {
+        for limit in (1..=48).chain([256]) {
             let mut terms = vec![1usize; n];
             for (i, j) in network(n, limit) {
                 terms[i] += 1;
