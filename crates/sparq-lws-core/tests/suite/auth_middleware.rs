@@ -5,7 +5,7 @@
 //! Covers both the `AuthContext::authenticate` seam directly and the full axum middleware via an
 //! end-to-end `oneshot` request through the router.
 
-mod common;
+use crate::common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};

@@ -11,7 +11,7 @@
 //! Each request carries a fresh, well-formed DPoP-bound token + a per-request proof (a new jti) so
 //! the verifier's single-use replay protection never rejects a follow-up request.
 
-mod common;
+use crate::common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};

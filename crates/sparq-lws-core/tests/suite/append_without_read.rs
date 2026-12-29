@@ -1,5 +1,5 @@
 //! Request-only insert storage through the real authenticated LDP router.
-mod common;
+use crate::common;
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},

@@ -1343,7 +1343,7 @@ let decision = union_trust_grants(wac_decision, verdict.as_ref(), Some(&session.
 e.g. `{ ?x schema:age ?y . ?y math:greaterThan 18 } => { ?x auth:read <https://pod.ex/resourceX> } .`
 
 Load-bearing behaviour, each adversarially tested in
-`crates/sparq-lws-core/tests/lws_trust_admit.rs`:
+`crates/sparq-lws-core/tests/suite/lws_trust_admit.rs`:
 
 - **NOT handler-wired — enabling the feature changes no request's outcome.** `trust_admit_verdict`
   is a pure function; `ldp::handler`'s `authorize_read`/`authorize_mode` call sites are untouched,

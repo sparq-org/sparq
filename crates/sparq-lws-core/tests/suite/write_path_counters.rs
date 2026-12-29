@@ -45,7 +45,7 @@
 //!
 //! `max_in_flight == 1` in every scenario is the await-depth witness (strictly sequential).
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

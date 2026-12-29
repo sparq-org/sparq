@@ -1,7 +1,7 @@
 // AUTHORED-BY GPT-5.6
 //! Focused acceptance tests for provider WebID content negotiation.
 
-mod common;
+use crate::common;
 
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};

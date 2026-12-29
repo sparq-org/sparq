@@ -1,7 +1,7 @@
 // sq-r1ei8: adversarial WAC-scoped dataset tests.
 #![cfg(feature = "sparql-endpoint")]
 
-mod common;
+use crate::common;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;

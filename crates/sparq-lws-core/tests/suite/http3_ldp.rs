@@ -10,7 +10,7 @@
 
 #![cfg(feature = "http3")]
 
-mod common;
+use crate::common;
 
 use std::{error::Error, future::poll_fn, sync::Arc, time::Duration};
 

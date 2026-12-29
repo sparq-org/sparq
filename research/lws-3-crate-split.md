@@ -163,7 +163,7 @@ The bead scope reads as one crate; the change is not confined to one crate.
   crates need the equivalent assertions or the "core stays lean" property is unpoliced.
 - **Wasm.** `sparq-lws-wasm` depends on `sparq-lws-core` with `default-features = false,
   features = ["wasm"]`, and `authz` / `identity` / `seed` are declared **unconditionally**
-  in `lib.rs` (no `cfg(not(wasm32))`). `tests/wasm_dependency_boundary.rs` polices that
+  in `lib.rs` (no `cfg(not(wasm32))`). `tests/suite/wasm_dependency_boundary.rs` polices that
   boundary. Moving `authz` out of core therefore changes what the wasm pod can decide, and
   `sparq-lws-wasm` seeds an owner ACL itself (`lib.rs:384 seed_owner_acl`).
 - **Per-crate gate cost.** Each new crate owes: a ≤120-line README with the

@@ -1,6 +1,6 @@
 //! Origin policy through both protocol routers and the production overload stack.
 
-mod common;
+use crate::common;
 
 use std::net::SocketAddr;
 use std::process::{Command, Stdio};

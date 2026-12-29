@@ -2,7 +2,7 @@
 //! P1.6 (beyond-50k — `research/lws-design-records.md` §7; RSS
 //! `docs/design/beyond-50k-throughput.md` §4) — the **embedded-sparq benchmark config that
 //! exercises the backend round-trip counters** on the READ path. The seam-level counters
-//! (`research/lws-design-records.md` §7, `tests/read_path_counters.rs`) are re-proven here against
+//! (`research/lws-design-records.md` §7, `tests/suite/read_path_counters.rs`) are re-proven here against
 //! the REAL in-process `EmbeddedSparqClient` engine — so the deterministic per-operation backend
 //! round-trip counts are the observability the NEXT phase (round-trip reduction) targets, and a
 //! regression that adds a round-trip on the embedded path fails.
@@ -34,7 +34,7 @@
 
 #![cfg(feature = "embedded-sparq")]
 
-mod common;
+use crate::common;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -9,7 +9,7 @@
 //! still rejects a replayed proof on a hit (a replay store shared with the verifier), and never turns
 //! a would-be-401 into a 200.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

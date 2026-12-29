@@ -15,7 +15,7 @@
 //! admission middleware shares the SAME semaphore — so it observes "at capacity" and sheds, with no
 //! need for real concurrent socket I/O. A clone of `AdmissionControl` shares the inner `Arc<Semaphore>`.
 
-mod common;
+use crate::common;
 
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};

@@ -1489,7 +1489,7 @@ fn _assert_infallible_is_used() -> Result<(), Infallible> {
 
 /// End-to-end against a REAL SPARQ `/sparql` endpoint. `#[ignore]` + env-gated: provide
 /// `PSS_LIVE_SPARQ_URL` (e.g. `http://localhost:8080/sparql`) and run with
-/// `cargo test --test http_sparq_client -- --ignored`. Standing up a SPARQ instance is a
+/// `cargo test --test suite http_sparq_client:: -- --ignored`. Standing up a SPARQ instance is a
 /// `needs:user` item, so this never runs in the standard `cargo test` gate.
 #[tokio::test]
 #[ignore = "needs a live SPARQ instance (set PSS_LIVE_SPARQ_URL); needs:user"]

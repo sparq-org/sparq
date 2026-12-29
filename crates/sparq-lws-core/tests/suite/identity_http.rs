@@ -11,7 +11,7 @@
 //!   never a 401 challenge), %-encoded forms too, and REGARDLESS of whether the identity feature
 //!   is enabled (flag-independent).
 
-mod common;
+use crate::common;
 
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};

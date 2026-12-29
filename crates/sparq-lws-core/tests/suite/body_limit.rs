@@ -10,7 +10,7 @@
 //! per-request proof) because the body extractor runs INSIDE the auth-gated handler — the point of the
 //! bound is to cap an AUTHENTICATED oversized upload (an anonymous one is 401'd before any body read).
 
-mod common;
+use crate::common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};

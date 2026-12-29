@@ -25,7 +25,7 @@
 //!   multi-binding token (both `cnf.jkt` + `cnf.x5t#S256`) is refused even with a matching cert + proof;
 //! - the DPoP path is UNCHANGED when the flag is on (cert ignored) AND when off (no dispatch at all).
 
-mod common;
+use crate::common;
 
 use common::{
     cert_x5t_s256, jwks_provider, mint_access_token, mint_cert_bound_access_token, mint_dpop_proof,

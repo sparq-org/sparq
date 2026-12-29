@@ -10,7 +10,7 @@
 //! engine, not assumed from a double. Under `--no-default-features` (the engine-free profile) it
 //! falls back to the in-memory double, keeping that profile's LDP surface covered too.
 
-mod common;
+use crate::common;
 
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};

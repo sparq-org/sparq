@@ -19,7 +19,7 @@
 //! - Appendix-A byte-for-byte reproduction lives in the unit suites (`pop::sk::derive` /
 //!   `pop::sk::sig` / `pop::sk::verify` — published vectors asserted against the real code paths).
 
-mod common;
+use crate::common;
 
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};

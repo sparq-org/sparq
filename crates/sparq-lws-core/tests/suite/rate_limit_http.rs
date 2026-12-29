@@ -18,7 +18,7 @@
 //! exactly the extension the live serve path populates. The limiter is built with a TIGHT capacity so a
 //! couple of requests trip it, proving the short-circuit BEFORE auth.
 
-mod common;
+use crate::common;
 
 use std::net::SocketAddr;
 
