@@ -1,0 +1,14 @@
+{
+ "pr": 7970,
+ "sha": "27be5eef1a10165da6ce61030f2ffa1b12ec1657",
+ "title": "feat(engine): stream ORDER BY when the join already gives the order",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
+ "joined": "2026-12-29T23:27:43.925281+00:00",
+ "hold_from": "2026-12-29T23:27:43.925281+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
