@@ -27,6 +27,7 @@ default-members = [
     "crates/sparq-reason",
     "crates/sparq-shacl",
     "crates/sparq-hdt",
+    "crates/sparq-codec",
     "crates/sparq-conformance",
     "crates/sparq-conformance-floors",
     "crates/sparq-bench",
@@ -173,6 +174,10 @@ opt-level = 3
 # setup. Optimise the prover and its arithmetic and constraint code while
 # keeping debug assertions and overflow checks enabled.
 [profile.dev.package.sparq-zk-exact]
+opt-level = 3
+[profile.dev.package.sparq-whir]
+opt-level = 3
+[profile.dev.package.provekit-whir]
 opt-level = 3
 [profile.dev.package.ark-bn254]
 opt-level = 3

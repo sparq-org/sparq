@@ -120,6 +120,13 @@ impl<'a> ExactTimeline<'a> {
             .then(self.has_timezone.cmp(&other.has_timezone))
     }
 
+    /// Equality key within one temporal family. The fields are timezone
+    /// presence, whole seconds adjusted for any offset, and fractional digits
+    /// without trailing zeros. Use `ExactTemporal::kind` to distinguish families.
+    pub fn equality_key(self) -> (bool, i128, &'a str) {
+        (self.has_timezone, self.seconds, self.fraction)
+    }
+
     fn compare_instant(self, other: Self) -> Ordering {
         // Valid digit strings stripped of trailing zeros compare lexically as
         // decimal fractions. A remaining suffix after an equal prefix is positive.
