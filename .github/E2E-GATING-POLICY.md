@@ -58,9 +58,8 @@ ratcheted, and none of them is declared in the registry):
 - The nightly full-sweep lane (`sq-ymr2e.11`: cross-browser, full-surface axe/visual,
   the per-platform tauri matrix) — **nightlies stay advisory**.
 
-> The per-platform Tauri **build + clippy** matrix (`gui.yml` · `tauri-build`) is a separate
-> question governed by its own bead (`sq-var9`): it is a compile lane, not an e2e lane, and
-> may earn gating once the macOS/Windows rows are proven — out of scope for *this* policy.
+> The per-platform Tauri **build + clippy** matrix (`gui.yml` · `tauri-build`) is a compile
+> lane, not an e2e lane, so *this* policy doesn't cover it. All its rows gate.
 
 ## 3. The probation bar (identical for every promotable lane)
 
