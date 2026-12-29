@@ -2136,12 +2136,10 @@ impl Program {
         let source = parsed.source;
         // The post-quantum method defines no data conditions.
         let retried = !parsed.inspect && !registry;
-        let ordinary = Self::compile_once(parsed, slots, max, profile, registry, report, false);
+        let ordinary = Self::compile_once(parsed, slots, max, profile, report, false);
         if retried && matches!(ordinary, Err(NO)) {
             let parsed = ExactQuery::parse_for(source, profile)?;
-            if let Ok(program) =
-                Self::compile_once(parsed, slots, max, profile, false, &mut retry, true)
-            {
+            if let Ok(program) = Self::compile_once(parsed, slots, max, profile, &mut retry, true) {
                 *report = retry;
                 return Ok(program);
             }
@@ -2154,14 +2152,12 @@ impl Program {
         slots: u8,
         max: u32,
         profile: u64,
-        registry: bool,
         report: &mut ResourceReport,
         conditional: bool,
     ) -> Result<Self> {
         // One credential sorts by its signed subject words. Over several, the
-        // sort key refuses an IRI above 30 bytes. The post-quantum method has
-        // no condition to name, so there the holder just refuses the subject.
-        let subject_condition = slots > 1 && !registry;
+        // sort key refuses an IRI above 30 bytes.
+        let subject_condition = slots > 1;
         if !(1..=4).contains(&slots) || max == 0 {
             return Err(NO);
         }

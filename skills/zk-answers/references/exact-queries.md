@@ -100,7 +100,7 @@ array extends the current presentation draft.
 
 ## Data conditions
 
-Use the query, maximum credentials, result limit and issuer schema from the request. Plan the query before choosing a setup. The post-quantum method `exact-whir` defines no conditions: it refuses requests that name one, and queries that need one. The one exception is an order over [subjects of several credentials](exact-order.md#ordering-and-aggregates), which it admits and where the holder refuses a subject above 30 bytes. The following verifier code assumes a single schema shared by all issuers.
+Use the query, maximum credentials, result limit and issuer schema from the request. Plan the query before choosing a setup. The post-quantum method `exact-whir` defines no conditions: it refuses requests that name one, and queries that need one. The following verifier code assumes a single schema shared by all issuers.
 
 ```rust
 let plan = sparq_zk_exact::Plan::with_schema(

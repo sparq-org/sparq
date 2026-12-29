@@ -77,7 +77,6 @@ Notation follows #exact("EXACT-4") and #cite("ZKSPARQL-ANSWERS") (Answers). In a
   [#exact("EXACT-7"), last row],[Agreed k],[Replaced],[#rref("PQX-25")],
   [#exact("EXACT-8")],[Key derivation, registry sizes],[Amended],[#rref("PQX-23")],
   [#exact("EXACT-12"), Artifact row],[Shape limits],[Amended],[#rref("PQX-14")],
-  [#exact("EXACT-15"), Order row, #exact("EXACT-39")],[Subjects as sort keys, S>1],[Amended],[#rref("PQX-14")],
   [#exact("EXACT-17")],[Proof bytes],[Replaced],[#rref("PQX-22")],
   [#exact("EXACT-18")–#exact("EXACT-20")],[Constraint system, verification key],[Replaced],[#rref("PQX-15")–#rref("PQX-17"), #rref("PQX-23"), #rref("PQX-30")],
   [#exact("EXACT-21")],[Import],[Replaced],[#rref("PQX-8")],
@@ -239,7 +238,6 @@ Both parties MUST resolve 1–16 rows in stored order and check for each the can
   table.header([Input],[Limit]),
   [QR],[131,072 bytes overall. Canonicalization of QR accepts 524,288 bytes each way and 320 quads. #exact("EXACT-4") otherwise applies.],
   [Constraint system (#rref("PQX-15"))],[The artifact of #exact("EXACT-18") for these matrices with ℓ inputs is at most 128 MiB: `479+queryBytes+160v+64·2^k≤2²⁷`, with queryBytes from the header of the shape and 2^k the least power of two not below n+ℓ+1.],
-  [Subjects as sort keys, S>1],[The exception of #exact("EXACT-15") for `NUMERIC4` subjects as ORDER BY keys holds for every S. With S>1 H MUST refuse such a key above 30 bytes in a live row at Create 8 (values) (#exact("EXACT-39")).],
   [Proof (#rref("PQX-22"))],[327,680 bytes],
   [`maxPresentationBytes`],[The preflight counts a `proofValue` that encodes 327,680 bytes (436,908 characters with the prefix `u`) and a 32-byte commitment.],
 )

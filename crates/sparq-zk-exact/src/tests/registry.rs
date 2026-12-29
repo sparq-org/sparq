@@ -202,17 +202,20 @@ fn registry_tables_are_bound() {
         |s: &str| age(1, &["2009-05-23"]) + &format!("<urn:{s}> <urn:payments:amount> {five} .\n");
     let amounts = PAGES.iter().position(|(p, _)| *p == "urn:payments:amount");
     let amounts = amounts.unwrap();
-    let least = "SELECT ?s { ?s :amount ?v } ORDER BY ?s LIMIT 1";
+    // Signed subject keys order the subjects of one credential only.
+    let first = "SELECT ?s { ?s :amount ?v } ORDER BY ?s LIMIT 1";
+    let least = "SELECT ?v { ?s :amount ?v } ORDER BY ?v LIMIT 1";
     let lookup = "SELECT ?v { <urn:a> !:returned ?v }";
-    for (schema, query, page) in [
-        (columns::SCHEMA, "SELECT ?s { ?s :amount ?v }", amounts),
-        (columns::SCHEMA, "SELECT ?v { <urn:a> ?p ?v }", 0),
-        (columns::INDEXED_SCHEMA, lookup, PAGES.len()),
-        (columns::NUMERIC_SCHEMA, least, amounts),
+    for (schema, slots, query, page) in [
+        (columns::SCHEMA, 2, "SELECT ?s { ?s :amount ?v }", amounts),
+        (columns::SCHEMA, 2, "SELECT ?v { <urn:a> ?p ?v }", 0),
+        (columns::INDEXED_SCHEMA, 2, lookup, PAGES.len()),
+        (columns::NUMERIC_SCHEMA, 2, least, amounts),
+        (columns::NUMERIC_SCHEMA, 1, first, amounts),
     ] {
         let (issuers, wallet) = wallet(schema, &[(1, doc("a")), (1, doc("b"))]);
         let mut r = pq_request(issuers, &format!("PREFIX : <urn:payments:> {query}"));
-        r.max_credentials = 2;
+        r.max_credentials = slots;
         r.max_results = 256;
         let plan = r.admit(r.verification_key).unwrap();
         let [rel, other] = [0, 1].map(|i| Relation::prepare(&r, &plan, &wallet[i]).unwrap());
@@ -223,6 +226,7 @@ fn registry_tables_are_bound() {
             .map(|r| &r.slots[0].table)
             .into_iter()
             .enumerate()
+            .take(slots.into())
         {
             let mut wrong = rel.clone();
             let table = &mut wrong.slots[slot].table;
@@ -298,9 +302,8 @@ fn registry_admission() {
     });
     let mut conditioned = r.clone();
     conditioned.checks.conditions = vec![crate::Condition::ShortText];
-    // An order over subjects of several credentials is admitted as it is, and
-    // the holder refuses subjects above 30 bytes. A query that needs any other
-    // condition stays refused.
+    // A query that needs a condition is refused, whether or not the request
+    // names it.
     let two = |schema| {
         let docs = [(1, amount(1)), (2, amount(2))];
         let mut r = pq_request(wallet(schema, &docs).0, "");
@@ -316,7 +319,6 @@ fn registry_admission() {
             .to_vec()
     };
     assert_eq!(need(&unnamed), [crate::Condition::ShortIri]);
-    unnamed.admit(r.verification_key).unwrap();
     let mut named = unnamed.clone();
     named.checks.conditions = need(&unnamed);
     let mut total = two(columns::NUMERIC_SCHEMA);
@@ -326,7 +328,7 @@ fn registry_admission() {
     assert_eq!(need(&total), [crate::Condition::TotalRange]);
     assert!(total.admit(r.verification_key).is_err());
     total.checks.conditions = need(&total);
-    for bad in [pseudonym, listed, conditioned, named, total] {
+    for bad in [pseudonym, listed, conditioned, unnamed, named, total] {
         assert!(bad.admit(r.verification_key).is_err());
         assert!(bad.explain().first_failure.is_some());
         assert!(crate::pq::prove(
@@ -753,35 +755,6 @@ impl crate::service::AcceptOnce for Once {
 fn keyed(mut r: Request) -> Request {
     r.verification_key = crate::pq::verification_key(&r).unwrap();
     r
-}
-
-// The plan names no condition for this order, so the holder has to refuse.
-#[test]
-fn registry_order_over_several_credentials_refuses_long_subjects() {
-    let doc = |i: u8, subject: &str| {
-        age(i, &["2009-05-23"])
-            + &amount(i)
-                .lines()
-                .last()
-                .unwrap()
-                .replace(&format!("urn:s{i}"), subject)
-            + "\n"
-    };
-    // One IRI of 30 bytes, one of 31.
-    for (length, shown) in [(26, true), (27, false)] {
-        let subject = format!("urn:{}", "s".repeat(length));
-        let docs = [(1, doc(1, &subject)), (2, doc(2, "urn:t"))];
-        let (issuers, wallet) = wallet(columns::NUMERIC_SCHEMA, &docs);
-        let mut r = pq_request(
-            issuers,
-            "PREFIX : <urn:payments:> SELECT ?s { ?s :amount ?x } ORDER BY ?s LIMIT 1",
-        );
-        r.max_credentials = 2;
-        let plan = r.admit(r.verification_key).unwrap();
-        let slots = [&wallet[0], &wallet[1]];
-        let relation = Relation::select(&r, &plan, &slots, &chosen());
-        assert_eq!(relation.is_ok_and(satisfied_pq), shown, "{length}");
-    }
 }
 
 #[test]
