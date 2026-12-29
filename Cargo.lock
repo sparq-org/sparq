@@ -5720,7 +5720,6 @@ dependencies = [
 name = "sparq-lws-core"
 version = "0.1.0"
 dependencies = [
- "async-lock",
  "async-trait",
  "aws-lc-rs",
  "axum",
