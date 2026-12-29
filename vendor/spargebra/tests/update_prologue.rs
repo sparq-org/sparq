@@ -1,12 +1,15 @@
 //! `Update ::= Prologue ( Update1 ( ';' Update )? )?`: each operation may have its own prologue.
 
-use spargebra::SparqlParser;
+#![cfg(test)]
 
-fn algebra(update: &str) -> String {
-    let parsed = SparqlParser::new()
-        .parse_update(update)
-        .unwrap_or_else(|e| panic!("{update}: {e}"));
-    format!("{:?}", parsed.operations)
+use spargebra::{GraphUpdateOperation, SparqlParser, Update};
+
+fn parse(update: &str) -> Update {
+    SparqlParser::new().parse_update(update).unwrap()
+}
+
+fn algebra(update: &str) -> Vec<GraphUpdateOperation> {
+    parse(update).operations
 }
 
 #[test]
@@ -42,8 +45,66 @@ fn a_request_may_end_in_a_prologue() {
 }
 
 #[test]
+fn trailing_base_is_resolved_once() {
+    let parsed = parse("BASE <http://a/> CLEAR ALL ; BASE <b/>");
+    assert_eq!(parsed.base_iri.unwrap().as_str(), "http://a/b/");
+}
+
+#[test]
+fn trailing_bases_cost_the_same_as_leading_bases() {
+    let bases = "BASE <a/>\n".repeat(3_000);
+    assert_eq!(
+        parse(&format!("BASE <http://h/> CLEAR ALL ; {bases}")),
+        parse(&format!("BASE <http://h/> {bases} CLEAR ALL")),
+    );
+}
+
+#[test]
+fn successive_bases_round_trip() {
+    let parsed = parse(
+        "BASE <http://a/> INSERT DATA { <s> <p> <o> } ; BASE <b/> CLEAR GRAPH <g> ; BASE <c/>",
+    );
+    assert_eq!(parsed.base_iri.as_ref().unwrap().as_str(), "http://a/b/c/");
+    assert_eq!(parse(&parsed.to_string()), parsed);
+}
+
+#[test]
+fn later_declarations_apply_to_every_operation_kind() {
+    for op in [
+        "LOAD <doc> INTO GRAPH x:g",
+        "CREATE GRAPH x:g",
+        "DROP GRAPH x:g",
+        "MOVE <src> TO x:g",
+        "COPY x:g TO <dst>",
+        "DELETE DATA { x:s <p> 1 }",
+        "DELETE WHERE { ?s x:p ?o }",
+        "WITH x:g DELETE { ?s <p> ?o } WHERE { ?s <p> ?o }",
+        "INSERT { ?s <p> ?o } USING x:g USING NAMED <n> WHERE { ?s <p> ?o }",
+    ] {
+        let decl = "BASE <http://a/> PREFIX x: <b/>";
+        assert_eq!(
+            algebra(&format!("CLEAR ALL ; {decl} {op}")),
+            algebra(&format!("{decl} CLEAR ALL ; {op}")),
+            "{op}",
+        );
+    }
+}
+
+#[test]
+fn insert_data_labels_cannot_be_reused_across_prologues() {
+    let text = "INSERT DATA { _:a <urn:p> 1 } ; PREFIX x: <urn:x:> INSERT DATA { _:b x:p 2 }";
+    assert_eq!(algebra(text).len(), 2);
+    SparqlParser::new()
+        .parse_update(&text.replace("_:b", "_:a"))
+        .unwrap_err();
+}
+
+#[test]
 fn malformed_sequences_are_still_errors() {
     for update in [
+        ";",
+        "; PREFIX a: <http://a/>",
+        "PREFIX a: <http://a/> ;",
         "; CLEAR ALL",
         "CLEAR ALL ;; CLEAR ALL",
         "CLEAR ALL PREFIX a: <http://a/> CLEAR ALL",
@@ -52,7 +113,7 @@ fn malformed_sequences_are_still_errors() {
         "INSERT DATA { b:s b:p 1 } ; PREFIX b: <http://b/> CLEAR ALL",
         "CLEAR ALL ; VERSION \"1.2\" CLEAR ALL",
     ] {
-        assert!(SparqlParser::new().parse_update(update).is_err(), "{update}");
+        SparqlParser::new().parse_update(update).unwrap_err();
     }
 }
 
@@ -63,6 +124,6 @@ fn a_long_request_may_repeat_its_prologue() {
         item.repeat(20_000),
         format!("CLEAR ALL ;{}", "PREFIX a: <http://a/>\n".repeat(20_000)),
     ] {
-        assert!(SparqlParser::new().parse_update(&update).is_ok());
+        parse(&update);
     }
 }

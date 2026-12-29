@@ -264,6 +264,13 @@ Graph-valued forms (return `Vec<oxrdf::Triple>`; `*_ntriples` returns a serialis
 
 Update (data lives in the default + named graphs):
 
+An operation can end with `;` followed by new `PREFIX` or `BASE` declarations.
+For example, `BASE <http://a/> CLEAR GRAPH <g> ; BASE <b/> CLEAR GRAPH <g>`
+addresses `http://a/g` then `http://a/b/g`. Declarations stay in force until
+replaced. A trailing prologue is valid. A leading `;` or a later `VERSION` is
+a syntax error. Use absolute strings in update expressions such as `IRI("urn:o")`
+and `URI("urn:o")`.
+
 - `update(&Graph, &str) -> Result<Graph, String>` — returns a NEW graph (O(n) rebuild).
 - `update_in_place(&mut Graph, &str) -> Result<(), String>` — incremental delta-overlay, O(batch);
   WAL-durable for directory-backed graphs. NON-atomic on error: a failing op leaves the earlier

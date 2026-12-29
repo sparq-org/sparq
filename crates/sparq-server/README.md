@@ -28,7 +28,7 @@ curl -G http://127.0.0.1:3030/sparql --data-urlencode 'query=SELECT * WHERE { ?s
 ## ✨ Features
 
 - **SPARQL 1.1 Protocol** — `query` (GET / POST / HEAD / the query-only HTTP `QUERY` method, for
-  Oxigraph interop) and `update` (`application/sparql-update` → `204`, atomic) + dataset overrides.
+  Oxigraph interop) and `update` (`application/sparql-update` → `204`, atomic) + dataset overrides. Updates accept `PREFIX` and `BASE` after an operation's `;`. Overrides preserve each operation's resolved IRIs.
 - **Named graphs + Graph Store Protocol** — a full RDF dataset (`GRAPH` patterns, cross-graph
   joins, `FROM`/`FROM NAMED`, graph-scoped updates through the same writer) plus GSP `GET`/`HEAD`
   read and `PUT`/`POST`/`DELETE`/`PATCH` write (indirect `?graph=`/`?default` or direct request-URI).

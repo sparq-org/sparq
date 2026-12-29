@@ -21,9 +21,11 @@ dependency is `spargebra = { package = "sparq-spargebra", version = "0.4.6", pat
 "vendor/spargebra", .. }`. Third-party crates that name upstream `spargebra` (oxigraph and
 friends in the bench/differential harnesses) reach it through the unpublished re-export shim
 `vendor/spargebra-shim`, which the root `[patch.crates-io]` points at. The fork is versioned
-independently of the workspace: bump its version for any change here and publish it by hand
-(docs/release.md §4) before the release that needs it. The detached bench/* and zk/xpath
-workspaces point their own `[patch.crates-io] spargebra` at the same shim.
+independently of the workspace. Changes can share an unpublished fork version.
+For changes after publication, bump the fork version and workspace requirement, then
+publish the fork by hand (docs/release.md §4) before the release that needs it.
+The detached bench/* and zk/xpath workspaces point their own `[patch.crates-io] spargebra`
+at the same shim.
 
 ## Upstream release watch (bead `sq-98w7z.8`)
 
@@ -483,7 +485,8 @@ must still parse.
 `Update ::= Prologue ( Update1 ( ';' Update )? )?` ([SPARQL 1.1, rule 29](https://www.w3.org/TR/sparql11-query/#rUpdate))
 is recursive, so `PREFIX` and `BASE` may come before every operation and after
 the last `;`. Upstream reads one prologue, at the start of the request. A later
-declaration adds to the earlier ones or replaces them. A later `VERSION`
-(SPARQL 1.2) is still a syntax error: `sparq-engine` checks the labels of the
-first prologue only, and must not run a request whose version it has not seen.
-`tests/update_prologue.rs` covers it.
+declaration adds to the earlier ones or replaces them. Each operation consumes
+its own optional separator and the declarations that follow it, so a trailing
+relative `BASE` resolves once. A separator requires a preceding operation.
+A later `VERSION` (SPARQL 1.2) is still a syntax error because the engine
+checks version labels only in the initial prologue. See `tests/update_prologue.rs`.

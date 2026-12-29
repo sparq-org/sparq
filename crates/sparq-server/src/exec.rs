@@ -319,6 +319,8 @@ pub fn apply_update_dataset(
             *using = Some(dataset.clone());
         }
     }
+    // IRI references are already absolute. The last BASE need not apply to earlier operations.
+    parsed.base_iri = None;
     Ok(parsed.to_string())
 }
 
@@ -598,6 +600,36 @@ mod tests {
             assert!(sparq_engine::parse_update_rec2013(&retained).is_err());
         }
         assert!(apply_update_dataset("VERSION '1.1' INSERT {?s <urn:q> ?o} WHERE {?s <urn:p> ?o}", &over).is_ok());
+    }
+
+    #[test]
+    fn using_override_preserves_iris_across_bases() {
+        let over = UsingOverride {
+            default: vec!["http://e/g".into()],
+            named: vec![],
+        };
+        let text = r#"INSERT { <http://e/a/../b> <http://e/p> ?o } WHERE { ?s <http://e/p> ?o } ;
+            BASE <http://e/> INSERT { <s> <p> ?x } WHERE { BIND(IRI(<o>) AS ?x) } ;
+            BASE <sub/> INSERT { <s> <p> ?y } WHERE { BIND(URI("http://e/o") AS ?y) }"#;
+        let rewritten = apply_update_dataset(text, &over).unwrap();
+        let mut graph = Graph::new();
+        sparq_engine::update_in_place(
+            &mut graph,
+            "INSERT DATA { GRAPH <http://e/g> { <urn:s> <http://e/p> <urn:o> } }",
+        )
+        .unwrap();
+        sparq_engine::update_in_place(&mut graph, &rewritten).unwrap();
+        assert!(sparq_engine::ask(
+            &graph,
+            "ASK { <http://e/a/../b> <http://e/p> <urn:o> .
+                   <http://e/s> <http://e/p> <http://e/o> .
+                   <http://e/sub/s> <http://e/sub/p> <http://e/o> }"
+        )
+        .unwrap());
+        assert!(sparq_engine::parse_update_rec2013(&rewritten)
+            .unwrap()
+            .base_iri
+            .is_none());
     }
 
     #[test]

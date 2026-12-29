@@ -2051,7 +2051,10 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   read/write and subscriptions always operate on current).
 - **Update operations.** Engine handles `INSERT DATA`, `DELETE DATA`, `CLEAR`/`DROP`/`CREATE`
   (DEFAULT / named / ALL), `LOAD`, and `DELETE/INSERT … WHERE` — over the default graph AND
-  named graphs. A failing operation is refused with `400`, atomically (no partial effect
+  named graphs. After an operation's `;`, `PREFIX` and `BASE` can change for later operations.
+  The `using-graph-uri` and `using-named-graph-uri` parameters preserve each operation's
+  resolved IRIs. Put `VERSION` only in the initial prologue.
+  A failing operation is refused with `400`, atomically (no partial effect
   published). `apply_update` **blocks** (group-commit + O(graph) fork) — never call it on the
   async runtime directly; the HTTP handler (and the GSP write verbs) already use
   `spawn_blocking`.
