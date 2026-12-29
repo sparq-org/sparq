@@ -22,6 +22,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "scripts" / "tests")]
 import ci_report_finding  # noqa: E402
+import main_health  # noqa: E402
 import nightly_alert  # noqa: E402
 from _yaml_seam import yaml_or_local_skip  # noqa: E402
 from lib import bot_issues  # noqa: E402
@@ -50,9 +51,10 @@ class GitHub:
         self.refuse = set()  # path suffixes of writes that fail
         self.commenter = bot_issues.BOT
 
-    def run(self, run_id, conclusion, *jobs, attempt=1, lane="kani.yml", listed=True):
+    def run(self, run_id, conclusion, *jobs, attempt=1, lane="kani.yml", listed=True,
+            event="schedule"):
         self.jobs[run_id] = jobs
-        run = {"id": run_id, "run_attempt": attempt, "conclusion": conclusion,
+        run = {"id": run_id, "run_attempt": attempt, "conclusion": conclusion, "event": event,
                "path": f".github/workflows/{lane}", "workflow_id": lane.split(".")[0],
                "created_at": f"2026-12-{run_id:02}T03:17:00Z", "head_sha": "0" * 40,
                "html_url": f"https://x.test/{run_id}"}
@@ -98,7 +100,10 @@ class GitHub:
                 return [{"user": {"login": self.commenter}, "body": body}
                         for n, body in self.comments if n == int(number)]
             case ["actions", "workflows", lane, "runs"]:
-                assert "event=schedule&branch=main&status=completed" in query
+                # The event is filtered in the script, not in the query: one lane keeps one
+                # issue across both watched events.
+                assert "event=" not in query, query
+                assert "branch=main&status=completed" in query
                 since = query.split("created=%3E%3D")[1].split("&")[0]
                 return [r for r in reversed(self.runs.values())
                         if r["workflow_id"] == lane and r["created_at"] >= since]
@@ -205,11 +210,49 @@ class Lifecycle(AlertCase):
         self.handle(4, "success", job("mutants", "success"))
         self.assertIn("passes again", self.body)
 
-    def test_a_job_that_cannot_fail_the_run_does_not_block_recovery(self):
+    def test_a_job_that_cannot_fail_the_run_is_still_reported(self):
+        # These lanes no longer run on pull requests, so a `continue-on-error` job that
+        # fails on main is seen by nobody: the run is green and the health report says
+        # PASS. The issue is the only place it can be heard.
         advisory = job("advisory", "failure", "red but tolerated")
         self.handle(1, "failure", advisory, job("gate", "failure"))
         self.handle(2, "success", advisory, job("gate", "success"))
+        self.assertNotIn("passes again", self.body)
+        self.assertIn("ADVISORY jobs only", self.body)
+        self.assertIn("advisory: the run stayed green", self.body)
+        self.assertIn("red but tolerated", self.body)
+
+    def test_an_advisory_failure_opens_the_issue_on_its_own(self):
+        # The run concluded success, so the old code returned before reading any job.
+        self.handle(1, "success", job("advisory", "failure", "red but tolerated"),
+                    job("gate", "success"))
+        self.assertEqual(len(self.github.issues), 1, self.github.issues)
+        self.assertIn("ADVISORY jobs only", self.body)
+
+    def test_an_advisory_job_leaves_the_list_by_passing(self):
+        advisory = job("advisory", "failure", "red but tolerated")
+        self.handle(1, "success", advisory, job("gate", "success"))
+        self.handle(2, "success", job("advisory", "success"), job("gate", "success"))
         self.assertIn("passes again", self.body)
+
+    def test_a_cancelled_job_inside_a_green_run_is_not_news(self):
+        # A matrix row that was never scheduled, inside a run the other rows carried to
+        # green: there is no failure to report, and saying so every run would be noise.
+        self.handle(1, "success", job("never-scheduled", "cancelled"), job("gate", "success"))
+        self.assertEqual(len(self.github.issues), 0, self.github.issues)
+
+    def test_a_run_nobody_took_says_so_instead_of_linking_a_blank_failure(self):
+        # The v0.1.10 shape: the RUN concluded `failure` while its only trouble was a job
+        # no runner accepted. No job reached a verdict and no step failed, so without this
+        # the issue is a bare link to a run with nothing in it.
+        self.handle(1, "failure",
+                    job("macos thing", "cancelled",
+                        "The job was not acquired by Runner of type hosted even after "
+                        "multiple attempts"),
+                    job("gate", "success"))
+        self.assertIn("No runner accepted macos thing", self.body)
+        self.assertIn("Nothing here is a verdict on the code", self.body)
+        self.assertIn("/actions/runs/1/rerun", self.body)
 
     def test_a_rerun_that_passes_is_a_recovery(self):
         self.handle(1, "failure", job("a", "failure"))
@@ -336,6 +379,38 @@ class Cancelled(AlertCase):
         self.handle(3, "cancelled", job("a", "cancelled"))
         self.assertEqual(self.github.issues, [])
 
+    def test_a_failed_push_run_on_main_files_the_lane_s_issue(self):
+        self.handle(1, "failure", job("site-e2e", "failure", "axe found a violation"),
+                    lane="site-e2e.yml", event="push")
+        [issue] = self.github.issues
+        self.assertEqual(issue["title"], "[nightly] site-e2e.yml failures on main")
+        self.assertIn("`site-e2e.yml` is failing on `main`.", self.body)
+        self.assertIn("on `push`", self.body)
+        self.assertIn("axe found a violation", self.body)
+
+    def test_a_push_run_replaced_while_it_waited_files_nothing(self):
+        # The post-merge groups keep only the newest waiting run: the replaced one concludes
+        # cancelled with no job of its own, and says nothing about the tree.
+        self.handle(1, "cancelled", lane="site-e2e.yml", event="push")
+        self.handle(2, "cancelled", job("site-e2e", "cancelled", self.SUPERSEDED),
+                    lane="site-e2e.yml", event="push")
+        self.assertEqual(self.github.issues, [])
+
+    def test_a_passing_run_of_either_event_clears_the_lane(self):
+        self.handle(1, "failure", job("forge", "failure", "a forged proof verified"),
+                    lane="zk-toolchain.yml", event="schedule")
+        self.assertIn("is failing on `main`", self.body)
+        self.handle(2, "success", job("forge", "success"), lane="zk-toolchain.yml", event="push")
+        self.assertIn("passes again", self.body)
+        self.assertEqual(len(self.github.issues), 1)
+
+    def test_a_run_of_an_unwatched_event_never_judges_a_failing_job(self):
+        self.handle(1, "failure", job("a", "failure"), lane="kani.yml")
+        self.github.run(2, "success", job("a", "success"), lane="kani.yml",
+                        event="workflow_dispatch")
+        self.handle(1, "failure", job("a", "failure"), lane="kani.yml")
+        self.assertIn("is failing on `main`", self.body)
+
     def test_a_job_timeout_is_a_failure_although_github_says_cancelled(self):
         self.handle(1, "cancelled", job("slow", "cancelled", self.TIMEOUT))
         self.assertIn("exceeded the maximum execution time", self.body)
@@ -351,6 +426,11 @@ class Cancelled(AlertCase):
         self.assertIn("[`(the run itself)`](https://x.test/1) failed", self.body)
         self.handle(2, "success", job("a", "success"))
         self.assertIn("passes again", self.body)
+
+    def test_a_run_with_a_job_still_waiting_for_a_runner_lane_files_nothing(self):
+        # `gh run rerun` can reopen a run between its completion event and this read.
+        self.handle(1, None, job("done", "failure", "boom"), job("waiting", None))
+        self.assertEqual(self.github.issues, [])
 
     def test_other_conclusions(self):
         self.handle(1, "timed_out", job("a", "timed_out"))
@@ -535,20 +615,46 @@ class Finding(unittest.TestCase):
 
 class Wiring(unittest.TestCase):
     OWN_ISSUE = {"dependency-monitoring"}  # keeps its advisories in an issue it maintains
+    # Watched although they are neither scheduled nor one of the release suites: each runs
+    # on a push to main, can fail there, and reaches nobody otherwise. A reason per entry,
+    # so the list cannot grow by accident.
+    ALSO_WATCHED = {
+        "docs-quality": "holds the checker tests for the release gate itself, and three of "
+                        "them now run unconditionally only on main",
+        "vectorized-feature-off": "a feature-off build break on main is invisible otherwise",
+        "actionlint": "a workflow this lane edits can only be linted on main after a merge",
+        "pages": "a failed site publish on main is otherwise silent",
+    }
 
-    def test_every_scheduled_workflow_is_watched(self):
+    def test_every_scheduled_workflow_and_main_suite_is_watched(self):
         scheduled = {doc["name"] for doc in WORKFLOWS.values() if "schedule" in triggers(doc)}
         self.assertLessEqual(self.OWN_ISSUE, scheduled)
         for name in self.OWN_ISSUE:
             self.assertIn({"contents": "read", "issues": "write"}, [
                 j.get("permissions") for j in WORKFLOWS[f"{name}.yml"]["jobs"].values()])
-        scheduled -= self.OWN_ISSUE
+        # The full suites moved off pull requests, so a red main push must reach an issue too.
+        suites = {WORKFLOWS[f]["name"] for f in main_health.SUITES}
+        self.assertGreater(len(suites), 10)
+        expected = (scheduled | suites | set(self.ALSO_WATCHED)) - self.OWN_ISSUE
         watched = triggers(ALERTS)["workflow_run"]["workflows"]
-        self.assertEqual(scheduled - set(watched), set(),
-                         "a scheduled workflow is silent when it fails: add its name to the "
+        self.assertEqual(expected - set(watched), set(),
+                         "a workflow is silent when it fails on main: add its name to the "
                          "list in .github/workflows/nightly-alerts.yml")
-        self.assertEqual(set(watched) - scheduled, set(), "listed, but no longer scheduled")
-        self.assertGreater(len(scheduled), 10)
+        self.assertEqual(set(watched) - expected, set(),
+                         "listed, but neither scheduled nor a main suite")
+        self.assertGreater(len(expected), 10)
+
+    def test_every_extra_watched_workflow_exists_and_runs_on_main(self):
+        for name, reason in self.ALSO_WATCHED.items():
+            with self.subTest(workflow=name):
+                self.assertTrue(reason.strip(), name)
+                doc = WORKFLOWS.get(f"{name}.yml")
+                self.assertIsNotNone(doc, f"{name}.yml does not exist")
+                self.assertEqual(doc["name"], name)
+                push = triggers(doc).get("push") or {}
+                self.assertIn("main", push.get("branches", []),
+                              f"{name} does not run on a push to main, so watching it is "
+                              f"pointless")
 
     def test_workflow_names_are_unique(self):
         names = [doc["name"] for doc in WORKFLOWS.values()]
@@ -559,16 +665,21 @@ class Wiring(unittest.TestCase):
         self.assertEqual(triggers(ALERTS)["workflow_run"]["types"], ["completed"])
         self.assertEqual(triggers(ALERTS)["workflow_run"]["branches"], ["main"])
         [alert] = ALERTS["jobs"].values()
-        self.assertEqual(alert["if"], "github.event.workflow_run.event == 'schedule'")
+        self.assertEqual(
+            alert["if"],
+            'contains(fromJSON(\'["schedule", "push"]\'), github.event.workflow_run.event)')
         self.assertEqual(alert["permissions"], {
             "contents": "read", "actions": "read", "checks": "read", "issues": "write"})
         checkout, step = alert["steps"]
         self.assertFalse({"ref", "repository"} & set(checkout["with"]))
         self.assertIs(checkout["with"]["persist-credentials"], False)
         self.assertEqual(step["env"]["RUN_ID"], "${{ github.event.workflow_run.id }}")
+        # One group per lane, so two alerts of one lane never race and a burst of runs of the
+        # other lanes cannot fill its queue. `queue: max` keeps those that wait; the default
+        # would cancel all but the newest and lose their failures.
         self.assertEqual(alert["concurrency"], {
             "group": "nightly-alerts-${{ github.event.workflow_run.workflow_id }}",
-            "cancel-in-progress": False})
+            "queue": "max"})
         self.assertNotIn("${{", step["run"])
         self.assertNotIn("continue-on-error", step)
 

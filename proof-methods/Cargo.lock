@@ -371,13 +371,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "chacha20"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+ "rand_core 0.10.1",
+ "zeroize",
+]
+
+[[package]]
 name = "chacha20poly1305"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "10cd79432192d1c0f4e1a0fef9527696cc039165d729fb41b3f4f4f354c2dc35"
 dependencies = [
  "aead",
- "chacha20",
+ "chacha20 0.9.1",
  "cipher",
  "poly1305",
  "zeroize",
@@ -1457,6 +1469,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rand_core"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
+
+[[package]]
 name = "rayon"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1582,9 +1600,9 @@ dependencies = [
 
 [[package]]
 name = "rustls-webpki"
-version = "0.103.15"
+version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3c3cf1d8b1e7d4927e2d154c3fcb02979afb9939629c62cd9048d4f07b60ac2"
+checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
  "ring",
  "rustls-pki-types",
@@ -1797,7 +1815,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-canon"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "base16ct 1.0.0",
  "digest 0.10.7",
@@ -1813,7 +1831,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-core"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "hashbrown",
  "memchr",
@@ -1825,7 +1843,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "md-5",
  "oxiri",
@@ -1844,11 +1862,11 @@ dependencies = [
 
 [[package]]
 name = "sparq-jsonld"
-version = "0.1.9"
+version = "0.1.10"
 
 [[package]]
 name = "sparq-merkle-suite"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "ark-ff",
  "ed25519-dalek",
@@ -1861,6 +1879,51 @@ dependencies = [
  "sha2 0.10.9",
  "sparq-canon",
  "sparq-zk",
+]
+
+[[package]]
+name = "sparq-mpc"
+version = "0.1.10"
+dependencies = [
+ "chacha20 0.10.2",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "oxrdf 0.3.3",
+ "rayon",
+ "sha2 0.11.0",
+ "sparq-core",
+ "sparq-engine",
+ "sparq-spargebra",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "sparq-mpc-input"
+version = "0.1.0"
+dependencies = [
+ "chacha20 0.10.2",
+ "oxrdf 0.3.3",
+ "serde",
+ "sha2 0.10.9",
+ "sparq-proved-evaluator-model",
+]
+
+[[package]]
+name = "sparq-mpc-proved-input"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "oxrdf 0.3.3",
+ "serde_json",
+ "sha2 0.10.9",
+ "spargebra",
+ "sparq-canon",
+ "sparq-core",
+ "sparq-mpc",
+ "sparq-mpc-input",
+ "sparq-proved-evaluator-model",
 ]
 
 [[package]]
@@ -1889,7 +1952,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-query-protocol"
-version = "0.1.9"
+version = "0.1.10"
 
 [[package]]
 name = "sparq-spargebra"
@@ -1905,7 +1968,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-substrate"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "hashbrown",
  "oxrdf 0.3.3",
@@ -1916,7 +1979,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-vc"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "base64",
  "bs58",
@@ -1991,7 +2054,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -2058,7 +2121,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk-compose"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "blake3",
  "libc",
@@ -2071,7 +2134,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk-query"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "base64",
  "blake3",
@@ -2097,7 +2160,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zkrdf"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "bls12_381",
  "bls12_381_plus",
