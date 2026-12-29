@@ -350,8 +350,8 @@ Materialize the authorization view from the access-control documents, then enfor
     default-graph choice changes what the *default graph* sees, never *which* graphs are
     readable, so it cannot widen the readable set.
   - **legacy escape hatch:** the opt-in `legacy-union-default-graph` feature (OFF by default)
-    makes `PodStore` reads use a union default and leaves the reserved IRI uninterpreted.
-    Direct calls to `wrap_for_view_opt_in` still interpret it.
+    makes `PodStore` reads use a union default for queries without the reserved IRI too. A
+    query with the IRI gets the same answer in both modes, so clients can add it first.
   - The query-semantics runner in `crates/sparq-solid/tests/conformance_solid_sparql_query.rs`
     runs all 15 vendored cases and passes them.
 - `store.query_as_rewrite(&Session, Mode, sparql)` — the v1 **`FROM NAMED` rewrite**
