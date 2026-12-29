@@ -1,0 +1,14 @@
+{
+ "pr": 7961,
+ "sha": "b6ed4fe31e6c78d631b25ec306733cbf135a62eb",
+ "title": "ci(gui): make the macOS builds of the desktop app count",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
+ "joined": "2026-12-29T23:01:23.212216+00:00",
+ "hold_from": "2026-12-29T23:01:23.212216+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
