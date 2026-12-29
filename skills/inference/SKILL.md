@@ -783,9 +783,12 @@ hypertableau (`Branch::OwlDlHypertableau`; the caller's budget times ten), which
 inverses, cardinalities, nominals, data properties, chains and the top and bottom properties,
 and rolls up shared or named-successor blank nodes. The original abstention comes back when it
 gives no verdict either. **Punned IRIs** (class, object property and individual at once, legal
-in OWL 2 DL) are decided with each use on its own (#4588). `owl2dl` gives no verdict on reserved
-vocabulary used as an entity or on the puns OWL 2 DL forbids; the ALCH layers do not detect them
-everywhere (#7691). **`owl:imports`** is never followed: an importing premise gets only `Inconsistent` and `Entailed`, an importing conclusion only
+in OWL 2 DL) are decided with each use on its own (#4588). **A graph that is not an OWL 2 DL
+ontology** gets no verdict from any layer (#7691): an IRI that is both a class and a datatype or
+two kinds of property, reserved vocabulary used as an entity, a triple no rule of the RDF mapping
+reads (`rdf:first` outside a list of an axiom, a blank node only typed `owl:Class`). Neither does
+one with RDF 1.2 triple terms. This holds for premise and conclusion, which must also agree on the kinds of the names they share. Missing
+declarations are tolerated. **`owl:imports`** is never followed: an importing premise gets only `Inconsistent` and `Entailed`, an importing conclusion only
 `NotEntailed`, and the rest is `Unknown(ImportsNotLoaded)`.
 
 **L5 — the conformance DIRECT-arm (`sparq-conformance`, opt-in `dl-direct` feature, bead
@@ -808,7 +811,7 @@ semantics). Functional-syntax-only inputs (27 cases) and `owl:imports` are OutOf
 
 **Scoped-fragment decision table — NOT full OWL 2 DL (grounded in code).** Deferral ledger
 (live source of truth): `sparq-conformance/tests/dl_suite.rs` — `DOCUMENTED_DIVERGENCES`
-(5 named rows; audited mechanisms M3/M5/M6; M1/M2/M4 FIXED and removed from the pin),
+(2 named rows; audited mechanisms M5/M6; M1–M4 FIXED and removed from the pin),
 abstention counters `DL_DIRECT_ABSTAINED` / `DL_PROFILE_ABSTAINED`, pass floors
 `DL_DIRECT_FLOOR` / `DL_PROFILE_FLOOR` — all EXACT-pinned (`==` not `>=`; both inflation and
 regression fail CI). Design record: `research/owl2-direct-semantics-scoping.md`.
@@ -885,7 +888,10 @@ unchecked rather than definite.
 `Ontology::imports`, never dereferenced.
 `owl2dl::check(&dict, &onto, Budget::default())` is the reasoner: a hypertableau (Motik,
 Shearer and Horrocks) over DL-clauses, with pairwise anywhere blocking, merging and
-dependency-directed backjumping. It returns a `DlReport` with the profile report,
+dependency-directed backjumping; an at-most restriction counts the neighbours it applies to
+rather than listing their subsets. `Budget` bounds the work deterministically: the same input
+and budget give the same answer, though the steps an input takes may change between versions.
+It returns a `DlReport` with the profile report,
 `consistency` (`Consistent`, `Inconsistent`, or `Unknown(reason)`) and, when consistent, a
 `Classification` (unsatisfiable named classes, every entailed named subsumption, and the
 `inferred` ones not asserted; `classification_unknown` says why a consistent ontology has
@@ -925,8 +931,8 @@ datatype map (datatypes, facet restrictions, `DataOneOf`, `DataIntersectionOf`,
 `DataUnionOf`, `DataComplementOf`, and named datatypes with one acyclic
 `DatatypeDefinition`, which is expanded). Data edges end in concrete nodes; a datatype
 check over the graph of value inequalities (per node, peeling, exact search over
-enumerated `DataOneOf` nodes, and clique counting) decides the labels with
-`owl2dl::data_ranges`. Literals are compared by value (`"1"^^xsd:int` and
+enumerated `DataOneOf` nodes and small integer ranges, and clique counting) decides the
+labels with `owl2dl::data_ranges`. Literals are compared by value (`"1"^^xsd:int` and
 `"01"^^xsd:integer` are one value; float `-0` and `+0` are two), and an ill-typed literal
 in an assertion, `DataHasValue` or `DataOneOf` (e.g. `"sixteen"^^xsd:nonNegativeInteger`)
 makes the ontology `Inconsistent`. Literal policies that decide verdicts: lexical forms
