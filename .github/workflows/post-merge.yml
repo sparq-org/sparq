@@ -3,7 +3,8 @@
 # A merge starts this short workflow and not the suites. scripts/post_merge_batch.py reads
 # ci/post-merge.toml and starts, on main's newest commit, each suite whose inputs changed since
 # the commit it last ran on, and not more often than the table says. One run of a suite so
-# covers several merges. The hourly run starts what was not due yet at the last merge.
+# covers several merges. The hourly run, which GitHub may start late or skip,
+# starts what was not due yet at the last merge.
 #
 # Start every suite that has not run on main's newest commit, whatever changed:
 #   gh workflow run post-merge.yml --ref main -f all=true

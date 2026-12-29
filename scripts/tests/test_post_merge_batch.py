@@ -360,6 +360,19 @@ class Batch(unittest.TestCase):
             self.assertEqual(started, ["js.yml"])
             self.assertIn("::error::pages.yml: could not read", log)
 
+    def test_an_unexpected_answer_about_one_suite_leaves_the_others_alone(self):
+        self.quiet("gui.yml")
+        decide = batch.decide
+
+        def broken(entries, *rest):
+            if "gui" in str(entries):
+                raise TypeError("a null message")
+            return decide(entries, *rest)
+        with mock.patch.object(batch, "decide", broken):
+            started, log = self.tick(code=1)
+        self.assertEqual(sorted(started), ["js.yml", "pages.yml"])
+        self.assertIn("::error::gui.yml: cannot tell whether it is due", log)
+
     def test_an_unknown_base_counts_as_a_change(self):
         # Rewritten history: the commit exists but is no ancestor, or is gone altogether.
         self.git("checkout", "-q", "-b", "side")

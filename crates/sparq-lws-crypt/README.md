@@ -68,12 +68,13 @@ prefixes prevent field ambiguity.
 `LP` is `u32BE(byte length) || bytes`. Identifiers are UTF-8 and the payload is opaque; parsing
 rejects invalid UTF-8, truncated/oversized fields, unknown versions and trailing bytes. Local
 `provider_id` is `local`, its payload is `nonce(12) || encrypted DEK(32) || tag(16)` under
-AES-256-GCM with a fresh random nonce and canonical context AAD, and its `kek_id` is lowercase hex of the first 16 bytes of `SHA-256("sparq-lws-crypt/local-kek-id/v1\0" || KEK)` (`\0` is one zero byte). Every provider rejects a wrapped key naming another KEK before attempting an unwrap; a matching id with an invalid tag or context returns `AuthenticationFailed`.
+AES-256-GCM with a fresh random nonce and canonical context AAD, and its `kek_id` is lowercase hex of the first 16 bytes of `SHA-256("sparq-lws-crypt/local-kek-id/v1\0" || KEK)` (`\0` is one zero byte). Every provider rejects a wrapped key naming a KEK it is not configured with before attempting an unwrap; a matching id with an invalid tag or context returns `AuthenticationFailed`.
+`LocalKeyProvider::with_previous_file(path)` adds an unwrap-only KEK with the same file checks. `KeyProvider::check_kek` compares a record's KEK id with the configured ones without unwrapping. `rewrap` authenticates the context and wraps the same DEK with the active KEK, leaving active wraps unchanged. The cloud providers take the key being replaced as `previous_key_id` / `previous_key_url`.
 
 ### Cloud key providers (default-off)
 
-`--features aws-kms` adds `AwsKmsKeyProvider`: KMS `GenerateDataKey`/`Decrypt` under an `EncryptionContext` of `{pod, scheme}`, signed with SigV4 from the workload identity's credentials.
-`--features azure-kv` adds `AzureKeyVaultKeyProvider`: Key Vault / Managed HSM `wrapKey`/`unwrapKey` over a managed identity. Those operations take no additional authenticated data, so the provider wraps an unkeyed commitment to the `KeyContext` with the data key and compares it after unwrapping. A wrapped key it issued fails closed under any other pod or scheme, but only `A256KW` also shows who made one (see the threat model).
+`--features aws-kms` adds `AwsKmsKeyProvider`: KMS `GenerateDataKey`/`Decrypt` under an `EncryptionContext` of `{pod, scheme}`, signed with SigV4 from the workload identity's credentials. KMS rotation keeps the key id, so `rewrap` only checks such records; one under the previous key moves through `ReEncrypt`, which needs its own grants.
+`--features azure-kv` adds `AzureKeyVaultKeyProvider`: Key Vault / Managed HSM `wrapKey`/`unwrapKey` over a managed identity. Those operations take no additional authenticated data, so the provider wraps an unkeyed commitment to the `KeyContext` with the data key and compares it after unwrapping. A wrapped key it issued fails closed under any other pod or scheme, but only `A256KW` also shows who made one (see the threat model). `rewrap` unwraps and wraps again, so a record moves to the current key version or, from the previous key, to another key or vault.
 
 Each provider's `kek_id`, payload framing and refusal rules are on its type. Requests go through the `HttpTransport` seam; the default client follows no redirects and caps response bodies. A refused request logs its status and the service's error code through `tracing`, never its message, URL, credentials or key. Throttling, request timeouts, server errors and lost connections are tried again a few times after short jittered waits. The whole operation ends within twice the per-request `timeout`, and any other answer is final. These calls need a Tokio runtime with its timer enabled.
 
@@ -87,13 +88,13 @@ The hard limit is **2^32 seal attempts per DEK**, using random 96-bit nonces; ro
 past the limit across callers sharing a `Dek`. Import a conservative lifetime count with `Dek::new`;
 persist reservations before use or rotate on restart. Independently imported copies have separate counters, exhausted keys stay readable, and a heavily used KEK must be rotated too.
 
-### How P1-2 uses this
+### Server integration and KEK rotation
 
 The native `sparq-lws-core/crypt` decorator stores wrapped DEKs in reserved index records
 outside HTTP and blob GC: `WrappedKey::to_bytes()`, random `dek_id`, pod, scheme (`lws`/`solid`),
 creation time, current flag and `reserved_seals`. It durably reserves `2^16` attempts before use;
 restart/expiry skips unused attempts, rotation starts a fresh key at `2^31`, and per-pod reservations
-and per-id unwraps share one TTL policy. Boot validates keys (a cloud provider with no key records yet must first wrap and unwrap a throwaway key), then upgrades blobs to major 2, which provider `none` cannot reopen. Back up index, blobs and key material together.
+and per-id unwraps share one TTL policy. Boot checks which KEK every record names and unwraps the newest (`local`: also every current key; a cloud provider with no key records yet must first wrap and unwrap a throwaway key), then upgrades blobs to major 2, which provider `none` cannot reopen. Back up index, blobs and key material together. For a KEK change, set the provider's previous-key setting (`SOLID_SERVER_CRYPT_LOCAL_PREVIOUS_KEK_FILE` for `local`, default unset) until the [rewrap](../../skills/solid-lws-server/references/blob-encryption.md#rotation-and-recovery) succeeds.
 
 ### Threat model
 
@@ -105,15 +106,14 @@ protect against a root admin dumping process memory or reading the mmap'd index 
 confidentiality and binding of genuine records but **not** authenticity: an index writer who also holds
 the RSA public key can choose the key that protects a pod's new bodies. **The sparq index directory holds the RDF graph in plaintext on
 disk; P1 requires it to sit on a CMK-encrypted block volume (EBS/Azure Disk/dm-crypt).** Application-level index encryption
-is research tracked in [#2567](https://github.com/sparq-org/sparq/issues/2567). ETags derive from
-plaintext, so equal bodies get equal ETags across pods.
+is research tracked in [#2567](https://github.com/sparq-org/sparq/issues/2567). Equal plaintext bodies and media types can yield equal ETags across pods. Stored inserts use opaque tags.
 
 ## 📚 Learn more
 
 [Solid/LWS server skill](../../skills/solid-lws-server/SKILL.md): server integration status.
 Run `cargo test -p sparq-lws-crypt` (add `--features aws-kms,azure-kv` for the provider contract
 tests) for vectors, tampering, parser properties, nonce uniqueness and key-file permissions.
-`tests/vectors/e1.json` holds public test-only keys and deterministic vectors checked through private nonce hooks and cross-checked with an independent AES-GCM implementation.
+`tests/vectors/e1.json` holds public test-only keys and deterministic vectors checked through private nonce hooks and cross-checked with an independent AES-GCM implementation. Deterministic nonces are absent from the public API.
 
 ## License
 

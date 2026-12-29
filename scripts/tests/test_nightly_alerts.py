@@ -477,8 +477,13 @@ class Cancelled(AlertCase):
 
     def test_the_catch_up_leaves_fresh_and_old_runs_alone(self):
         self.assertEqual(self.catch_up((29, "failure", 10)), "")
-        self.assertEqual(self.catch_up((29, "failure", 3 * 60)), "")
+        self.assertEqual(self.catch_up((29, "failure", 25 * 60)), "")
+        self.assertEqual(self.catch_up((29, "success", 3 * 60)), "")
         self.assertEqual(self.github.issues, [])
+
+    def test_the_catch_up_records_a_failure_after_hours_without_a_scheduled_run(self):
+        self.catch_up((29, "failure", 23 * 60))
+        self.assertIn("`ci-main.yml` is failing on `main`.", self.body)
 
     def test_the_catch_up_does_not_reopen_a_closed_issue(self):
         self.catch_up((29, "failure", 45))

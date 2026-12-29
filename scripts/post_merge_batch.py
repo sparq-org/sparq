@@ -196,8 +196,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  -     {workflow}: its runs could not be read; the next hourly run tries again")
             missed.append(workflow)
             continue
-        due, why = decide(entries, listings[workflow], head, now,
-                          release if workflow in main_health.SUITES else None, args.all)
+        try:
+            due, why = decide(entries, listings[workflow], head, now,
+                              release if workflow in main_health.SUITES else None, args.all)
+        except (main_health.Unreadable, OSError, subprocess.SubprocessError,
+                AttributeError, KeyError, TypeError, ValueError) as error:
+            print(f"::error::{workflow}: cannot tell whether it is due: {error!r}")
+            missed.append(workflow)
+            continue
         print(f"  {'START' if due else 'wait '} {workflow}: {why}")
         if due and not args.dry_run:
             try:

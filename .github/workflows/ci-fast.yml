@@ -286,10 +286,10 @@ jobs:
       # These are the `[sparq.slow-tests]` list, so the quick tier leaves them out and
       # only the full tier and main run them. The shared boot helpers stay covered by
       # storage_boot in the nextest steps above.
-      - name: Durable restart, SIGKILL and offline restore (Solid and LWS)
+      - name: Durable restart, SIGKILL, offline restore and lockdown (Solid and LWS)
         if: steps.plan.outputs.durable == 'true'
         timeout-minutes: 15
-        run: cargo test -p sparq-lws-core --test durable_restart --test backup_restore --no-fail-fast -- --test-threads=1
+        run: cargo test -p sparq-lws-core --test durable_restart --test backup_restore --test lockdown --no-fail-fast -- --test-threads=1
       # `doc_packages` and not `packages`: a command line of ONLY lib-less members exits
       # 101 with "no library targets found in package", and the quick tier's set is
       # whatever the diff touched — sparq-cli, sparq-bench and sparq-py have no library.

@@ -138,8 +138,8 @@ and the slow list. Neither is the whole workspace: `cargo test --workspace`,
   crate that depends on them. A `sparq-engine` change runs the engine's own tests and the
   1229-test W3C ratchet, but not `sparq-server`'s or `sparq-solid`'s suites.
 - **The `[sparq.slow-tests]` list** in [`.config/nextest.toml`](../.config/nextest.toml) —
-  today the `durable_restart` and `backup_restore` binaries, which fork real servers,
-  SIGKILL them and restore backups single-threaded. Each filter names its exact package
+  today the `durable_restart`, `backup_restore` and `lockdown` binaries, which fork real
+  servers, restart or SIGKILL them and restore backups single-threaded. Each filter names its exact package
   AND its exact binary (`package(=p) & binary(=b)`), because nextest's bare `binary(x)` is
   a substring match over every crate's test binaries. Each entry carries its reason and the
   `ci-main.yml` step that still runs it after the merge;
@@ -287,8 +287,8 @@ so none can shadow `ci-fast`.
 ### Suites on `main` run once for several merges
 
 A merge does not start the suites themselves. It starts
-[`post-merge.yml`](../.github/workflows/post-merge.yml), which also runs once an hour and whose
-script, `scripts/post_merge_batch.py`, starts the suites listed in
+[`post-merge.yml`](../.github/workflows/post-merge.yml), which also has an hourly schedule
+(GitHub may start such a run late or skip it) and whose script, `scripts/post_merge_batch.py`, starts the suites listed in
 [`ci/post-merge.toml`](../ci/post-merge.toml) on `main`'s newest commit. The table gives each
 suite the paths it reads and the shortest time between two runs. A suite starts when both hold:
 
