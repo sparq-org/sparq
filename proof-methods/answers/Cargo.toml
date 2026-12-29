@@ -27,7 +27,10 @@ base64 = "0.22"
 bs58 = "0.5"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 ciborium = "0.2"
-p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+# Keep the original digest input to deterministic ES256 signing.
+ecdsa = { version = "0.17", default-features = false, features = ["algorithm"] }
+rfc6979 = "0.4"
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "getrandom"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.129"
@@ -52,9 +55,10 @@ required-features = ["confidential-space"]
 sparq-vcq-disclosed = { path = "../disclosed", features = ["fixtures"] }
 # The test certificate authority and launcher shared with proof-methods/tee/tests/support.
 der = "0.7"
-p384 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+p384 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
 ring = "0.17.14"
-sha2 = { version = "0.10", features = ["oid"] }
+# The test certificate builder still uses the signature 2 key traits.
+signature = "2"
 x509-cert = { version = "0.2.5", features = ["builder", "hazmat"] }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["rand_core"] }
 tempfile = "3"

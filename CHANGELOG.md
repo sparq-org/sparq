@@ -57,6 +57,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Workspace Rust callers** now use `p256` 0.14. The JOSE, SAML and SSI helpers
+  in `sparq-lws-authn` and its suites use `p256::PublicKey`. The ECDSA helpers in
+  `sparq-vc` and `sparq-zk-answers` use `p256::ecdsa::VerifyingKey` and
+  `p256::ecdsa::SigningKey` respectively. These crates are unpublished. Existing
+  keys, signatures and proofs keep their byte formats.
+  `sparq_lws_authn::jose::sign_es256` takes a `p256::ecdsa::SigningKey` and
+  produces the same deterministic signature as `EcKey::sign`.
 - **zk/sparql-evaluator:** the RISC Zero SDK moves to 3.2.0, with `risc0-build` 3.0.8 and the
   matching circuit crates. Some of the versions used before are yanked from crates.io. The guest images
   have new identities, the backend identifiers of the zkVM methods name 3.2.0, and `r0vm` 3.2.0 is

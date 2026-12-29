@@ -234,7 +234,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 # Linked Web Storage (`src/lws/`): ES256 access tokens, did:key / CID / OpenID Connect subject
 # tokens and RFC 9421 notification signatures. p256 and reqwest are already in the resolved graph
 # (p256 as a dev-dependency, reqwest via solid-oidc-verifier), so these entries add no new crate.
-p256 = { version = "0.13", features = ["ecdsa", "jwk", "std"] }
+p256 = { version = "0.14", features = ["ecdsa", "std"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 # The authentication suite interface and the JOSE helpers the suites share (`sparq-lws-authn`),
 # and the suites kept in their own packages, each behind its `authn-*` feature.
@@ -327,8 +327,7 @@ sparq-shacl = { path = "../sparq-shacl" }
 sparq-core = { path = "../sparq-core" }
 # Mint test JWS access tokens + DPoP proofs for the auth-middleware unit tests (mirrors the
 # verifier crate's own test helpers — ES256 keys + RFC 7638 thumbprint).
-p256 = { version = "0.13", features = ["ecdsa", "jwk", "pem", "std"] }
-rand_core = { version = "0.6", features = ["getrandom"] }
+p256 = { version = "0.14", features = ["ecdsa", "pem", "std"] }
 # (`serde_json` is a non-dev, non-optional [dependencies] entry above — the LDP/notifications/PoP
 # handlers name it unconditionally — so the test + example targets already resolve it; a duplicate
 # dev entry adds nothing to the graph. Same reasoning as `tokio-rustls` below.)

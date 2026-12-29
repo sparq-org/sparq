@@ -1,3 +1,4 @@
+use p256::elliptic_curve::Generate;
 use rand_core::{OsRng, RngCore};
 use sparq_zk_answers::*;
 use sparq_zk_query::{
@@ -77,7 +78,7 @@ pub fn now() -> u64 {
 }
 
 pub fn bank() -> (Wallet, Vec<IssuerKey>) {
-    bank_with_p256(&p256::ecdsa::SigningKey::random(&mut OsRng))
+    bank_with_p256(&p256::ecdsa::SigningKey::generate())
 }
 
 pub fn bank_with_p256(ecdsa: &p256::ecdsa::SigningKey) -> (Wallet, Vec<IssuerKey>) {
@@ -89,7 +90,7 @@ pub fn bank_with_p256(ecdsa: &p256::ecdsa::SigningKey) -> (Wallet, Vec<IssuerKey
     let mldsa = sparq_vc::MlDsa44SigningKey::generate();
     let merkle = ed25519_dalek::SigningKey::generate(&mut OsRng);
     let bbs_di = sparq_zkrdf::bbs::SecretKey::generate();
-    let sd = p256::ecdsa::SigningKey::random(&mut OsRng);
+    let sd = p256::ecdsa::SigningKey::generate();
     let bbs = sparq_zkrdf::bbs::SecretKey::generate();
     let schnorr = sparq_zk::sig::SecretKey::generate().unwrap();
     let config = sparq_merkle_suite::configuration(
@@ -138,7 +139,7 @@ pub fn bank_with_p256(ecdsa: &p256::ecdsa::SigningKey) -> (Wallet, Vec<IssuerKey
     };
     let compressed = |key: &p256::ecdsa::SigningKey| {
         key.verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .try_into()
             .unwrap()

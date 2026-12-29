@@ -440,6 +440,10 @@ version = "0.8.18"
 criteria = "safe-to-deploy"
 notes = "BLS12-381 pairings and hash-to-curve for BBS, using the existing ff and elliptic-curve versions in opt-in, unpublished sparq-zkrdf. Exact-version research exemption pending source review. No matching imported audit."
 
+[[exemptions.bls12_381_plus]]
+version = "0.10.1"
+criteria = "safe-to-deploy"
+
 [[exemptions.blst]]
 version = "0.3.17"
 criteria = "safe-to-deploy"
@@ -665,6 +669,10 @@ criteria = "safe-to-deploy"
 version = "0.10.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.cpubits]]
+version = "0.1.1"
+criteria = "safe-to-deploy"
+
 [[exemptions.cpufeatures]]
 version = "0.2.17"
 criteria = "safe-to-deploy"
@@ -725,6 +733,10 @@ criteria = "safe-to-deploy"
 version = "0.5.5"
 criteria = "safe-to-deploy"
 notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (p256 path); no upstream audit covers this exact version [OPUS-4.8]"
+
+[[exemptions.crypto-bigint]]
+version = "0.7.12"
+criteria = "safe-to-deploy"
 
 [[exemptions.crypto-common]]
 version = "0.1.7"
@@ -905,6 +917,10 @@ version = "0.16.9"
 criteria = "safe-to-deploy"
 notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (p256 path); no upstream audit covers this exact version [OPUS-4.8]"
 
+[[exemptions.ecdsa]]
+version = "0.17.1"
+criteria = "safe-to-deploy"
+
 [[exemptions.ed25519]]
 version = "2.2.3"
 criteria = "safe-to-deploy"
@@ -926,6 +942,10 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 version = "0.13.8"
 criteria = "safe-to-deploy"
 notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (p256 path); no upstream audit covers this exact version [OPUS-4.8]"
+
+[[exemptions.elliptic-curve]]
+version = "0.14.3"
+criteria = "safe-to-deploy"
 
 [[exemptions.enum-ordinalize]]
 version = "4.3.2"
@@ -978,6 +998,10 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 version = "0.13.1"
 criteria = "safe-to-deploy"
 notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (p256 path); no upstream audit covers this exact version [OPUS-4.8]"
+
+[[exemptions.ff]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
 
 [[exemptions.find-msvc-tools]]
 version = "0.1.9"
@@ -1139,6 +1163,10 @@ version = "0.13.0"
 criteria = "safe-to-deploy"
 notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (p256 path); no upstream audit covers this exact version [OPUS-4.8]"
 
+[[exemptions.group]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.h2]]
 version = "0.4.21"
 criteria = "safe-to-deploy"
@@ -1158,6 +1186,10 @@ notes = "Detached proof-methods workspace (publish=false research crates: TEE at
 
 [[exemptions.half]]
 version = "2.7.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.hash2curve]]
+version = "0.14.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.hash32]]
@@ -1215,6 +1247,10 @@ notes = "solid-server-rs import pre-flight (sq-gg0qq.1): transitive of solid-oid
 version = "0.12.4"
 criteria = "safe-to-deploy"
 notes = "Detached proof-methods workspace (publish=false research crates: TEE attestation verifier, CBOR/COSE and X.509 parsing, Nitro Secure Module and vsock on the enclave side); no trusted-import audit available upstream."
+
+[[exemptions.hmac]]
+version = "0.13.0"
+criteria = "safe-to-deploy"
 
 [[exemptions.html5ever]]
 version = "0.40.1"
@@ -1882,10 +1918,18 @@ version = "0.13.2"
 criteria = "safe-to-deploy"
 notes = "RustCrypto-org crate; direct dep of the OFF-by-default vc-bridge feature (needs safe-to-deploy — subsumes the solid-server-rs sq-gg0qq.1 DEV-ONLY ES256 test-token usage which only needs safe-to-run); no upstream audit covers this exact version [OPUS-4.8]"
 
+[[exemptions.p256]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.p384]]
 version = "0.13.1"
 criteria = "safe-to-deploy"
 notes = "RustCrypto-org crate; direct dep of the OFF-by-default vc-bridge feature (the ecdsa-rdfc-2019 P-384/SHA-384 profile, sq-txg1y). Deliberately the 0.13 line so it shares the already-exempted ecdsa/elliptic-curve/primeorder/sha2 with p256 — it adds NO other package to the lockfile. No upstream audit covers this exact version [OPUS-5]"
+
+[[exemptions.p384]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
 
 [[exemptions.pairing]]
 version = "0.23.0"
@@ -1935,6 +1979,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.pem-rfc7468]]
 version = "0.7.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.pem-rfc7468]]
+version = "1.0.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.phf]]
@@ -2051,10 +2099,18 @@ criteria = "safe-to-deploy"
 version = "0.2.37"
 criteria = "safe-to-deploy"
 
+[[exemptions.primefield]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.primeorder]]
 version = "0.13.6"
 criteria = "safe-to-deploy"
 notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (p256 path); no upstream audit covers this exact version [OPUS-4.8]"
+
+[[exemptions.primeorder]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
 
 [[exemptions.proc-macro-crate]]
 version = "3.5.0"
@@ -2271,6 +2327,10 @@ version = "0.4.0"
 criteria = "safe-to-deploy"
 notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (ecdsa path); no upstream audit covers this exact version [OPUS-4.8]"
 
+[[exemptions.rfc6979]]
+version = "0.6.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.ring]]
 version = "0.17.14"
 criteria = "safe-to-deploy"
@@ -2477,6 +2537,10 @@ version = "0.7.3"
 criteria = "safe-to-deploy"
 notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (p256 path); no upstream audit covers this exact version [OPUS-4.8]"
 
+[[exemptions.sec1]]
+version = "0.8.1"
+criteria = "safe-to-deploy"
+
 [[exemptions.security-framework]]
 version = "3.7.0"
 criteria = "safe-to-deploy"
@@ -2577,6 +2641,10 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 version = "0.2.0"
 criteria = "safe-to-deploy"
 notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge feature (p256 path); no upstream audit covers this exact version [OPUS-4.8]"
+
+[[exemptions.serdect]]
+version = "0.4.3"
+criteria = "safe-to-deploy"
 
 [[exemptions.sha1]]
 version = "0.10.7"
@@ -3357,6 +3425,10 @@ criteria = "safe-to-run"
 
 [[exemptions.wkt]]
 version = "0.15.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.wnaf]]
+version = "0.14.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.writeable]]

@@ -9,7 +9,8 @@ use super::*;
 use crate::disclosure::{configuration, credential_root};
 use ciborium::Value as Cbor;
 use oxrdf::{Term, Triple};
-use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+use p256::ecdsa::SigningKey;
+use p256::elliptic_curve::Generate;
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest as _, Sha256};
 use sparq_proved_evaluator_model::authenticated_rdf::RDFC_LIMITS;
@@ -100,7 +101,7 @@ fn derived(
 }
 
 fn sign(key: &SigningKey, bytes: &[u8]) -> Cbor {
-    let sig: Signature = key.sign(bytes);
+    let sig = crate::es256::sign(key, bytes);
     Cbor::Bytes(sig.to_bytes().to_vec())
 }
 
@@ -112,11 +113,11 @@ pub fn issue(
     key: &SigningKey,
 ) -> Outcome<BaseCredential> {
     let config = configuration(method, SUITE, created)?;
-    let scoped = SigningKey::random(&mut OsRng);
+    let scoped = SigningKey::generate();
     let mut hmac_key = [0; 32];
     OsRng.fill_bytes(&mut hmac_key);
     let mut public = P256.to_vec();
-    public.extend_from_slice(scoped.verifying_key().to_encoded_point(true).as_bytes());
+    public.extend_from_slice(scoped.verifying_key().to_sec1_point(true).as_bytes());
     let labels = pseudonyms(doc, &hmac_key)?;
     let is_mandatory = mandatory(doc)?;
     let mut required = String::new();
@@ -280,13 +281,25 @@ mod tests {
     }
 
     #[test]
+    fn scoped_statement_signature_bytes() {
+        let key = SigningKey::from_slice(&[7; 32]).unwrap();
+        let line = b"<urn:vc> <urn:extra> \"disclosed\" .\n";
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&sign(&key, line), &mut bytes).unwrap();
+        assert_eq!(
+            multibase(&bytes),
+            "uWEDx0W6IWfQ6jcvH2IU7k6FaNbhW6x3cyYyI-zmFoYES1lTvc57qrjkyxY41SIru-IDL19sJ-QW5wdR5JQu4dbZ7"
+        );
+    }
+
+    #[test]
     fn derived_ecdsa_checks_both_compressed_keys_and_signed_mandatory_indexes() {
         // The generator has the smaller y, so the compact encoding decodes
         // to the same point as the compressed encoding.
         let mut scalar = [0; 32];
         scalar[31] = 1;
         let key = SigningKey::from_slice(&scalar).unwrap();
-        let point = key.verifying_key().to_encoded_point(true);
+        let point = key.verifying_key().to_sec1_point(true);
         let mut compact = point.as_bytes().to_vec();
         compact[0] = 5;
         assert_eq!(
@@ -335,7 +348,7 @@ mod tests {
         base.proof_value = multibase(&encode(BASE, parts).unwrap());
         assert!(matches!(base.derive(|_| true), Err(INVALID)));
 
-        let raw = key.verifying_key().to_encoded_point(false);
+        let raw = key.verifying_key().to_sec1_point(false);
         for other in [&compact[..], raw.as_bytes()] {
             assert_eq!(check(other, point.as_bytes()), Err(INVALID));
             assert_eq!(check(point.as_bytes(), other), Err(INVALID));

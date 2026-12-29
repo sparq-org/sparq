@@ -504,6 +504,7 @@ pub fn verify_ecdsa_hash_data(
             verify_p256(&key, hash_data, signature)
         }
         49 | 97 if matches!(key[0], 0x02..=0x04) => {
+            use p384::ecdsa::signature::Verifier as _;
             let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(key)
                 .map_err(|_| Error::MalformedPublicKey)?;
             let sig = p384::ecdsa::Signature::from_slice(signature)
