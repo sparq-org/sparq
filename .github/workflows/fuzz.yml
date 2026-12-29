@@ -134,7 +134,7 @@ jobs:
           # unreachable from main and only churns the shared 10 GB Actions-cache budget.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-fuzz
-        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-fuzz
       # sq-0iqzw: persistent corpus. Without this, every run — including

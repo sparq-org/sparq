@@ -462,7 +462,7 @@ jobs:
           # Save on main only (canonical note on the `build-archive` cache step in ci.yml).
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-mutants
-        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # cargo-mutants
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # cargo-mutants
         with:
           tool: cargo-mutants@25.3.1
       - name: Run cargo-mutants for this crate + ratchet against the baseline

@@ -244,7 +244,7 @@ jobs:
       # lanes are only equivalent if they build with the same renderer, and
       # scripts/check-guide-publish-wiring.py fails the build if they diverge.
       - name: Install mdbook (pinned)
-        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: mdbook@0.4.40
       # Shared with docs.yml so the validate lane and the publish lane cannot drift. The script
@@ -324,7 +324,7 @@ jobs:
       # 0.23.0 is the version lycheeverse/lychee-action@v2.8.0 ships, so behaviour matches the
       # markdown gate.
       - name: Install lychee
-        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: lychee@0.23.0
       - name: Link-check the static-export HTML (lychee --offline)

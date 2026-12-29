@@ -133,7 +133,7 @@ jobs:
           shared-key: ci-fast-gate
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: nextest@0.9.108
       - name: Tests (nextest)
@@ -259,7 +259,7 @@ jobs:
       - name: Free runner disk
         run: ./scripts/ci-free-disk.sh
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: nextest@0.9.108
       - name: Tests (nextest)

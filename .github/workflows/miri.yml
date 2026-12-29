@@ -203,7 +203,7 @@ jobs:
       # nextest = the process-per-test runner (see THE FIX above). Same pinned installer
       # action + tool the ci.yml test shards use.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: nextest
       - name: Cache cargo + target

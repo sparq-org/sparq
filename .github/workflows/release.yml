@@ -292,7 +292,7 @@ jobs:
           rustup default stable
           rustup show active-toolchain
       - name: Install cargo-cyclonedx
-        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-cyclonedx
       # sq-toze.27 (GS-3): Node for the JS/npm SBOM of the published WASM client.
@@ -570,7 +570,7 @@ jobs:
       # a sha256 per platform. Held to the other lanes' version by
       # scripts/tests/test_js_wasm_pack_install.py.
       - name: Install wasm-pack
-        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: wasm-pack@0.15.0
           fallback: none

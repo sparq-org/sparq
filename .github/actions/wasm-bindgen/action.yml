@@ -17,7 +17,7 @@ runs:
         echo "version=$version" >> "$GITHUB_OUTPUT"
     # Checks a sha256 per platform. A version newer than the action's manifest is compiled from
     # crates.io, so a Cargo.lock bump does not have to wait for an install-action bump.
-    - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+    - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
       with:
         tool: wasm-bindgen@${{ steps.lock.outputs.version }}
         fallback: cargo-install
