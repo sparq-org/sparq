@@ -52,9 +52,10 @@ operand-domain checks remain circuit constraints.
 
 V1 integer, boolean, double, decimal (all admitted scales), date and dateTime
 value members remain refused at stage 0 with `LegacyV1ValueMember`.
-`admit_legacy_dual_leaf_v1` preserves V1 string-lane verification only. The INV-VL
-issuer-honesty assumption applies to V1 only. V2 lanes remain research-grade,
-not externally audited; this change makes no external assurance claim.
+`admit_legacy_dual_leaf_v1` preserves V1 string-lane verification only. V2 value
+members rest on the INV-VL assumption, as V1 did: the issuer is trusted to commit
+a value that matches the lexical form, and no proof checks it. V2 lanes remain
+research-grade and not externally audited.
 
 Extended verification (`verify_fragment_manifest` / `skip_query_binding`) keeps
 refusing every value member by name with `ValueLaneSubProofNotAccepted` (or

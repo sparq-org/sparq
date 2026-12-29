@@ -319,9 +319,10 @@ coverage is refused; string-plus-value coverage of one obligation is refused.
 `prefilter_manifest_structure` checks structure only.
 
 `value_obligation::{derive, discharge}` remains a value-only diagnostic API;
-its per-edge predicate is also used by flat acceptance. The INV-VL issuer-honesty
-assumption applies to V1 only; V1 value members remain refused. V2 remains
-research-grade, not externally audited. See the
+its per-edge predicate is also used by flat acceptance. In V1 and V2 no proof
+checks that a leaf's value matches its lexical form. Value FILTERs trust the
+issuer for that (the INV-VL assumption). V1 value members remain refused. V2
+remains research-grade, not externally audited. See the
 [typed obligation API, edge schema and lane refusals](references/value-obligations.md).
 `verify::query_filter_u64(&TypedQueryFilter)` exposes the same canonical integer
 reduction as `fragment_filters`, without parsing the query again.
