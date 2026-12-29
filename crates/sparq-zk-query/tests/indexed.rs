@@ -465,7 +465,7 @@ fn indexed_execution_and_controls() {
 
         // Both signature modes bind the whole canonical result. Check each
         // revealed block on the path, range and full-opening programs.
-        let public = sparq_zk_query::envelope_policy::derive(&policy)
+        let public = sparq_zk_query::envelope_policy::derive_for(&policy, profile(run, presence))
             .unwrap()
             .into();
         let revealed = sparq_zk_query::witness::prover_toml_revealed(
@@ -562,6 +562,21 @@ fn indexed_execution_and_controls() {
                 },
             );
         }
+        // One listed key gives a one-leaf set, so the root is the leaf itself. The
+        // same key authorized for the ordinary member is refused.
+        let indexed_root =
+            sparq_zk_query::envelope_policy::derive_for(&policy, plan.opening_profile())
+                .unwrap()
+                .issuer_root;
+        let ordinary_root = sparq_zk_query::envelope_policy::derive(&policy)
+            .unwrap()
+            .issuer_root;
+        let changed = {
+            use sparq_zk_query::statement::hex;
+            honest.replacen(&hex(indexed_root), &hex(ordinary_root), 1)
+        };
+        assert_ne!(changed, honest);
+        assert_execution_refused(&prover, &changed, "trust", "issuer authorization set");
         if !opened {
             continue;
         }
@@ -1173,7 +1188,9 @@ fn indexed_fallback_executes_content_comparison() {
         &sparq_zk_query::answer::Answer::Ask(true),
     )
     .unwrap();
-    let envelope = envelope_policy::derive(&policy).unwrap().into();
+    let envelope = envelope_policy::derive_for(&policy, plan.opening_profile())
+        .unwrap()
+        .into();
     let words = Layout::new(&plan)
         .reconstruct_authenticated_with_envelope(&plan, &statement, &envelope)
         .unwrap();

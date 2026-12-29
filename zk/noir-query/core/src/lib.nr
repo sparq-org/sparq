@@ -114,6 +114,12 @@ pub mod indexed {
         crate::suite::signed_message_for_suite(INDEXED_SUITE_ID,proof.salt,count,roots,proof.config,metadata)
     }
 
+    /// The issuer trust leaf names the indexed member, as the signed message does,
+    /// so a key authorized for the ordinary member is not authorized here.
+    pub(crate) fn trusted_key_leaf(issuer:crate::term::TermCell,method:crate::term::TermCell,pk:crate::envelope::Point) -> Field {
+        crate::envelope::trust_leaf(issuer,method,Poseidon2::hash([INDEXED_SUITE_ID,pk.x,pk.y],3))
+    }
+
     fn check_count(count:u32, bound:u32, capacity:u32, active:bool) {
         assert((count <= bound) & (bound <= capacity) & ((count > 0) == active), "indexed count");
     }
@@ -140,7 +146,7 @@ pub mod indexed {
             verify_indexed_mode(proof,mode,revealed,signed,pk.enc(),vm.enc());
             // The signed key cell above is constructed directly from the trust leaf's key.
             assert((issuer.kind()==1) & vm.bound() & (vm.kind()==1),"issuer identity kind");
-            let leaf = crate::envelope::trusted_key_leaf(issuer,vm,proof.pk);
+            let leaf = trusted_key_leaf(issuer,vm,proof.pk);
             let member = Membership {index:proof.issuer_index,siblings:proof.issuer_siblings};
             assert(crate::envelope::set_merkle_root(leaf,member,policy.issuer_depth)==policy.issuer_root,
                 "issuer authorization set");

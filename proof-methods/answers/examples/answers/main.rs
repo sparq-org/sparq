@@ -112,6 +112,10 @@ fn main() {
                                 Disclosure::Signatures => "R and signatures",
                                 Disclosure::MatchingStatements => "disclosed statements",
                                 Disclosure::MaskedStatements => "masked statements and bounds",
+                                Disclosure::OpenedScans => "R, distinct issuers, run limit",
+                                Disclosure::SignaturesAndOpenedScans => {
+                                    "R, signatures, distinct issuers, run limit"
+                                }
                             };
                             (format!("{:?}", p.result), decision, encoded.len(), learned)
                         }

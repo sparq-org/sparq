@@ -866,8 +866,6 @@ pub(crate) fn read_opening(plan: &Plan) -> ReadOpening {
     }
 }
 
-// Identity-only source terms do not need the narrower scalar parser profile.
-// Admit those bounds only when a private lexical opening is consumed as a value.
 /// A filter read under an indexed opening. The circuit reads as values the
 /// `xsd:string` literals and the literals whose comparison key carries the
 /// decimal, date, date-time or boolean class, so a literal outside those is
@@ -893,6 +891,8 @@ pub(crate) fn indexed_read_opening(
     term_opening_with_capacity(term, capacity)
 }
 
+// Identity-only source terms do not need the narrower scalar parser profile.
+// Admit those bounds only when a private lexical opening is consumed as a value.
 pub(crate) fn value_read_opening(
     term: Option<&oxrdf::Term>,
     capacity: usize,
@@ -915,8 +915,6 @@ pub(crate) fn value_read_opening(
     term_opening_with_capacity(term, capacity)
 }
 
-/// A credential subject or predicate as `{kind, framed}`: the suite's framed term
-/// digest, which the signed root binds; padding is all zero.
 fn quad_opening(quad: Option<&oxrdf::Quad>, size: usize) -> Result<serde_json::Value, Error> {
     let mut object = term_opening_with_capacity(quad.map(|q| &q.object), size)?;
     object.as_object_mut().unwrap().remove("bound");
@@ -927,6 +925,8 @@ fn quad_opening(quad: Option<&oxrdf::Quad>, size: usize) -> Result<serde_json::V
     }))
 }
 
+/// A credential subject or predicate as `{kind, framed}`: the suite's framed term
+/// digest, which the signed root binds; padding is all zero.
 fn resource_digest(term: Option<&oxrdf::Term>) -> Result<serde_json::Value, Error> {
     let Some(term) = term else {
         return Ok(serde_json::json!({"kind":0,"framed":"0"}));

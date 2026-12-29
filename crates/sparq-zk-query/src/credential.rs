@@ -188,14 +188,32 @@ impl Credential {
         &self,
         trust_members: &[crate::envelope_policy::TrustMember],
     ) -> Result<(crate::envelope_policy::CanonicalSet, u32, Vec<Word>), Error> {
-        Self::authorization_path_for_member(&self.trust_member()?, trust_members)
+        Self::authorization_path_for_member(&self.trust_member()?, trust_members, self.suite_id())
     }
 
-    pub(crate) fn authorization_path_for_member(
+    /// The member identifier that this credential's trust leaf carries.
+    fn suite_id(&self) -> Fr {
+        if self.is_indexed() {
+            sparq_merkle_suite::indexed::suite_id()
+        } else {
+            sparq_merkle_suite::poseidon::suite_id()
+        }
+    }
+
+    pub(crate) fn authorize(
+        &self,
         member: &crate::envelope_policy::TrustMember,
         trust_members: &[crate::envelope_policy::TrustMember],
     ) -> Result<(crate::envelope_policy::CanonicalSet, u32, Vec<Word>), Error> {
-        use crate::envelope_policy::{canonical_set_membership, trust_member_digest};
+        Self::authorization_path_for_member(member, trust_members, self.suite_id())
+    }
+
+    fn authorization_path_for_member(
+        member: &crate::envelope_policy::TrustMember,
+        trust_members: &[crate::envelope_policy::TrustMember],
+        suite_id: Fr,
+    ) -> Result<(crate::envelope_policy::CanonicalSet, u32, Vec<Word>), Error> {
+        use crate::envelope_policy::{canonical_set_membership, member_digest};
         if !trust_members.iter().any(|m| {
             m.issuer == member.issuer
                 && m.verification_method == member.verification_method
@@ -205,9 +223,9 @@ impl Credential {
         }
         let leaves = trust_members
             .iter()
-            .map(trust_member_digest)
+            .map(|m| member_digest(m, suite_id))
             .collect::<Result<Vec<_>, _>>()?;
-        let result = canonical_set_membership(&leaves, trust_member_digest(member)?)?;
+        let result = canonical_set_membership(&leaves, member_digest(member, suite_id)?)?;
         if result.0.depth > ISSUER_DEPTH {
             return Err(Error::Capacity("issuer set depth".into()));
         }
@@ -243,7 +261,10 @@ impl Credential {
             return Err(Error::Invalid("issuer membership shape".into()));
         }
         let member = self.trust_member()?;
-        let mut node = field(crate::envelope_policy::trust_member_digest(&member)?)?;
+        let mut node = field(crate::envelope_policy::member_digest(
+            &member,
+            self.suite_id(),
+        )?)?;
         for (i, sibling) in self.issuer_siblings.iter().enumerate() {
             node = if (self.issuer_index >> i) & 1 == 0 {
                 sparq_zk::poseidon2::hash(&[node, *sibling])
@@ -583,7 +604,7 @@ pub fn assemble_issuer_dataset(
         let index = u32::try_from(index).map_err(|_| Error::Capacity("credential scope".into()))?;
         opened.push(credential.cells(index)?);
         let member = credential.trust_member()?;
-        Credential::authorization_path_for_member(&member, trust_members)?;
+        credential.authorize(&member, trust_members)?;
         issuers.push(SuiteEncoder.encode(&Term::NamedNode(member.issuer))?);
     }
     assemble_dataset(&opened, &issuers, request_digest)

@@ -283,8 +283,17 @@ pub(crate) fn consume_indexed<let N:u32,let C:u32,let H:u32,let S:u32,let V:u32,
     mode:u8,revealed:crate::ops_core_suite::RevealedWords,
 ) -> (crate::term::TermCell,[bool;C]) {
     let mut used=[false;C];
-    let issuer=crate::envelope::check_issuer(c,policy.issuer_root,policy.issuer_depth,proof.pk,
-        Membership{index:proof.issuer_index,siblings:proof.issuer_siblings});
+    // `envelope::check_issuer` with the indexed member's own trust leaf.
+    crate::envelope::check_credential(c);
+    let issuer=crate::envelope::required_property(c,c.credential_subject(),crate::term::iri_issuer());
+    let method=c.verification_method();
+    assert((issuer.kind()==1)&method.bound()&(method.kind()==1),"issuer identity kind");
+    let key=crate::suite_metadata::multikey_cell(proof.pk);
+    assert(crate::term::same_term(c.verification_key(),key)&(c.verification_key().enc()==key.enc()),
+        "verification key opening differs");
+    let leaf=crate::indexed::trusted_key_leaf(issuer,method,proof.pk);
+    assert(crate::envelope::set_merkle_root(leaf,Membership{index:proof.issuer_index,siblings:proof.issuer_siblings},
+        policy.issuer_depth)==policy.issuer_root,"issuer authorization set");
     crate::ops_core_suite::check_revealed_issuer(mode,true,issuer.enc(),revealed[3]);
     if (H==1)&crate::envelope::holder_applies(issuer,policy) {
         assert(evidence.holder_slot<C,"holder evidence slot");

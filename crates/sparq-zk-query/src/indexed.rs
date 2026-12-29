@@ -146,6 +146,14 @@ impl Plan {
                 Operator::Scan(pattern) => pattern,
                 _ => continue,
             };
+            // CIRC-38: a path opening admits no constant subject beside a
+            // variable predicate or object.
+            if presence
+                && matches!(pattern[0], Slot::Parameter(_))
+                && pattern[1..].iter().any(|s| matches!(s, Slot::Variable(_)))
+            {
+                return full;
+            }
             if !presence
                 && !matches!(
                     pattern,

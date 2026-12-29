@@ -164,7 +164,11 @@ evidence hooks on the trait alone do not implement the protocol checks.
   `Wallet::indexed` and authorize the issuer with `Key::IndexedSchnorr`.
   Its method offer uses `sparq_zk_query::request::INDEXED_METHOD`.
   Opened scans admit one credential per issuer and map a repeated issuer to
-  `Rejection::InvalidProof`. Full indexed openings map duplicate pairs of issuer
+  `Rejection::InvalidProof`. Even in hidden mode an accepted opened proof shows
+  that the credentials have different issuers and that no scan selected more than
+  `run` statements of one credential. The declaration says so with
+  `Disclosure::OpenedScans` (revealed mode: `SignaturesAndOpenedScans`). Show
+  this to the holder before asking for consent. Full indexed openings map duplicate pairs of issuer
   and unsalted content to `Rejection::Credential` regardless of tree salt. See the
   [query skill](../zk-query-proofs/SKILL.md) for profile and run selection.
 - `SelectiveDisclosure` reads `Wallet::selective`. Use `sd::issue` with a P-256 key

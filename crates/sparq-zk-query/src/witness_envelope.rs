@@ -224,12 +224,12 @@ pub(crate) fn authorize(
     policy: &PolicyInput,
     envelope: &EnvelopeInputs,
 ) -> Result<(Vec<Credential>, Vec<Cell>), Error> {
+    crate::credential::require_one_member(credentials.iter().map(Credential::is_indexed))?;
     credentials
         .iter()
         .map(|credential| {
             let member = credential.trust_member()?;
-            let (set, index, path) =
-                Credential::authorization_path_for_member(&member, &policy.trust_members)?;
+            let (set, index, path) = credential.authorize(&member, &policy.trust_members)?;
             if set.root != envelope.issuer_root || set.depth != envelope.issuer_depth {
                 return Err(Error::Invalid("issuer membership root".into()));
             }
@@ -255,7 +255,8 @@ pub fn prover_toml_enveloped(
         evidence,
         revealed,
     } = input;
-    let envelope: EnvelopeInputs = envelope_policy::derive(policy)?.into();
+    let envelope: EnvelopeInputs =
+        envelope_policy::derive_for(policy, plan.opening_profile())?.into();
     envelope.validate()?;
     let (credentials, _) = authorize(credentials, policy, &envelope)?;
     render_authorized(

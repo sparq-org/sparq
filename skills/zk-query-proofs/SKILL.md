@@ -429,7 +429,8 @@ binding use `LongObjects` with the original Poseidon2 Merkle member.
   and proves absence with an empty run. Other eligible indexed plans use
   full recomputation under the same indexed profile.
 - **Presence** (`presence: true`) requires a positive `ASK` without
-  `LIMIT` or `OFFSET`. Scan patterns are unrestricted. The circuit checks
+  `LIMIT` or `OFFSET`. No scan pattern may combine a constant subject with a
+  variable predicate or object. The circuit checks
   the paths of the selected quads and requires a true result.
 
 `bounds.openedRun` publishes `run`, a capacity of 1 through 64 per scan per
@@ -443,6 +444,13 @@ Indexed plans require the canonical envelope. Both signature modes return
 `Error::Unsupported("indexed opening requires canonical envelope")` for suite fixtures.
 Presence and range openings admit one credential per issuer. A repeated issuer
 returns `Error::Invalid("indexed issuer repeated")` even with different claims.
+An accepted opened proof thus shows, also in hidden mode, that the issuers differ
+and that no scan selected more than `run` quads of one credential. Tell the
+holder before asking for consent.
+The issuer trust leaf names the member that the profile opens. Build the policy
+with `envelope_policy::derive_for(&policy, profile)`. A root from `derive`
+authorizes keys for the ordinary member only, and an indexed request refuses it
+with `issuer authorization set`.
 Whole indexed openings and graph assembly return `Error::DuplicateCredential`
 for the same issuer and content across salts. The content value consists of the quad count and the unsalted quad
 hashes in increasing order. The host applies `indexed::check_admission` before

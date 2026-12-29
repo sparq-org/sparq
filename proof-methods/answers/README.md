@@ -24,7 +24,7 @@ and pass both byte limits to `Circuit::prepare_ecdsa`. The adapter resolves the 
 and recovers Appendix A signing bytes from the same credential used by full
 disclosure and the guest. Revealed mode exposes unsalted hashes.
 For the indexed member the lender uses presence for the positive ASK and exact ranges for Q1 and SELECT.
-Both scan modes require one credential per issuer (`Rejection::InvalidProof` for a repeat). Whole indexed openings require distinct pairs of issuer and unsalted content (`Rejection::Credential` for a repeat).
+Both scan modes require one credential per issuer (`Rejection::InvalidProof` for a repeat). An accepted proof therefore also shows that the issuers differ and that each scan stayed within `run`, which the method declares as `Disclosure::OpenedScans`. Whole indexed openings require distinct pairs of issuer and unsalted content (`Rejection::Credential` for a repeat).
 Q1 asks whether **any** payment was returned. It yields false for June–August 2026.
 The bank asserts completeness separately. The numeric ASK yields true and SELECT returns the amount.
 The zkRDF row refuses Q1 with `ZkRdf(ResultNotProvable)` because a disclosed view cannot

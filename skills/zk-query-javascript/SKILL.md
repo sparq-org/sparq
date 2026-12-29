@@ -149,8 +149,9 @@ the same query are different plans. The two have separate admission rules.
 subject, or three constants, in a plan with no closed-graph operator and no
 envelope consumer beyond issuer authorization; `SELECT` and `LIMIT`/`OFFSET` are
 both eligible. Any other plan or pattern falls back to full recomputation and
-still answers exactly. `'indexed-presence'` opens any scan pattern but only in
-such a plan that is an `ASK` with no `LIMIT`/`OFFSET`, and refuses anything else
+still answers exactly. `'indexed-presence'` opens every scan pattern except
+a constant subject with a variable predicate or object, but only in such a plan
+that is an `ASK` with no `LIMIT`/`OFFSET`, and refuses anything else
 with `presence requires positive ASK` when the request is created. Neither
 profile admits `holderBinding` — that pair rejects with `indexed holder
 binding`, so a holder-bound request keeps `openingProfile: 'long-objects'`. An
@@ -165,6 +166,9 @@ any `LIMIT`/`OFFSET` slices it, so the same two triples refuse with
 `opened run`.
 Where a plan opens its scans, the presented credentials must come from pairwise
 different issuers; a repeated issuer rejects with `indexed issuer repeated`.
+An accepted proof thus shows, also in hidden mode, that the issuers differ and
+that no scan selected more than `openedRun` triples of one credential. Tell the
+holder before asking for consent.
 Where an indexed plan falls back to full recomputation, two credentials are
 admitted only when their issuers or their unsalted content (the quad count and
 the sorted quad hashes) differ; the same quads issued twice by one issuer reject

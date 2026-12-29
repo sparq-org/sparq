@@ -408,7 +408,7 @@ impl Request {
         if profile.ecdsa_bounds().is_some() {
             return Err(Error::Invalid("use Request::new_ecdsa".into()));
         }
-        let envelope = crate::envelope_policy::derive(&policy)?.into();
+        let envelope = crate::envelope_policy::derive_for(&policy, profile)?.into();
         let mut request = Self::new_inner_with_profile(
             stored,
             bounds,
@@ -744,7 +744,7 @@ impl Request {
                 // No active slot can use this root: revealed_count is bound to zero.
                 envelope_policy::derive_with_root(input, crate::statement::number(1), 0)?.into()
             } else {
-                envelope_policy::derive(input)?.into()
+                envelope_policy::derive_for(input, self.opening_profile)?.into()
             }
         } else {
             self.envelope

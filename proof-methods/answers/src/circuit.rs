@@ -28,6 +28,8 @@ pub struct Circuit<'a> {
     key: Vec<u8>,
     mode: SignatureMode,
     profile: OpeningProfile,
+    // The plan opens scans by index, which discloses more than the result.
+    opened: bool,
 }
 
 fn refusal(e: Error) -> Rejection {
@@ -83,6 +85,7 @@ impl<'a> Circuit<'a> {
             .map_err(refusal)?;
         Ok(Self {
             compiler,
+            opened: prepared.plan.opens_scans_by_index(),
             bounds,
             descriptor: prepared.descriptor,
             query: query.into(),
@@ -284,12 +287,20 @@ impl SignatureRecord {
     }
 }
 
+/// What a presentation shows, given the signature mode and whether the plan
+/// opens its scans by index.
+fn disclosure(mode: SignatureMode, opened: bool) -> (Mode, Disclosure) {
+    match (mode, opened) {
+        (SignatureMode::Hidden, false) => (Mode::Hidden, Disclosure::OnlyResult),
+        (SignatureMode::Hidden, true) => (Mode::Hidden, Disclosure::OpenedScans),
+        (SignatureMode::Revealed, false) => (Mode::Revealed, Disclosure::Signatures),
+        (SignatureMode::Revealed, true) => (Mode::Revealed, Disclosure::SignaturesAndOpenedScans),
+    }
+}
+
 impl ProofMethod for Circuit<'_> {
     fn declaration(&self) -> Declaration {
-        let (mode, disclosure) = match self.mode {
-            SignatureMode::Hidden => (Mode::Hidden, Disclosure::OnlyResult),
-            SignatureMode::Revealed => (Mode::Revealed, Disclosure::Signatures),
-        };
+        let (mode, disclosure) = disclosure(self.mode, self.opened);
         // One identifier per profile, shared with the request descriptor and
         // the request's canonical RDF.
         let iri = request::method(self.profile);
@@ -501,5 +512,17 @@ mod tests {
             Rejection::InvalidProof
         );
         assert_eq!(refusal(Error::DuplicateCredential), Rejection::Credential);
+    }
+
+    #[test]
+    fn opened_scans_change_only_what_the_declaration_discloses() {
+        for (mode, whole) in [
+            (SignatureMode::Hidden, Disclosure::OnlyResult),
+            (SignatureMode::Revealed, Disclosure::Signatures),
+        ] {
+            let (declared, scans) = disclosure(mode, true);
+            assert_eq!(disclosure(mode, false), (declared, whole));
+            assert_ne!(scans, whole);
+        }
     }
 }
