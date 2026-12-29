@@ -1,4 +1,4 @@
-//! The bounded program selection of a nightly run.
+//! The bounded program selection of the CI runs after merges.
 //!
 //! An operator family is one library function that generated programs call. The
 //! selection holds a program for every family, so a new operator joins it as

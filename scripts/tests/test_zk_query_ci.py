@@ -311,11 +311,6 @@ class QueryProfiles(unittest.TestCase):
             run=step(job, "Run query shard")["run"].replace(" full ", " representative ")))
         mutate("records that reach the sweep", "query-agreement-shard", lambda _, job: step(
             job, "Upload query shard evidence")["with"].update(name="zk-query-evidence-${{ matrix.shard }}"))
-        for label, crons in (("no weekly sweep", ["23 4 * * *"]), ("no schedule", [])):
-            changed = copy.deepcopy(document)
-            changed.get("on", changed.get(True))["schedule"] = [{"cron": cron} for cron in crons]
-            with self.subTest(label):
-                self.assertTrue(gate.check_query_workflow(ROOT, changed))
         mutate("a selection reported as full", "query-full", lambda jobs, _: jobs.update({"query-full": {
             **jobs["query-partial"], "name": "Noir query full contracts"}}))
         mutate("a partial run that hides it", "query-partial", lambda _, job: job.update(name="Noir query full contracts"))

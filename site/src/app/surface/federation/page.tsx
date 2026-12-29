@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 
 // [FABLE-5] sq-vw3ax.13 — the federation surface lives in the /capabilities gallery
-// (its captured-output walkthrough lazily mounts in-place there, under "Serve & embed").
+// (its live planner demo lazily mounts in-place there, under "Serve & embed").
 // Static export cannot 301 (research §7), so — like every other demo surface — the
 // /surface/federation route is a CLIENT REDIRECT STUB, giving inbound links a real page.
 import { RedirectStub } from "@/components/redirect-stub";

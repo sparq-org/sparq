@@ -34,7 +34,7 @@ WHY
 QUERY EXECUTION PROFILES
     The estate job covers non-query sites. A hosted query job runs the declared
     small live contracts and all operator contract cases. The full query sweep
-    runs weekly and on explicit workflow dispatch. Their ledger profiles partition
+    runs on explicit workflow dispatch. Their ledger profiles partition
     the inventory; profile selection never removes sites from that inventory.
     Each job requires its own complete entry/completion ledger.
 
@@ -56,7 +56,7 @@ QUERY EXECUTION PROFILES
     skipped. No job may set the case selection variables, and no ledger verifies
     while they are set.
 
-    Nightly runs start `query-agreement-shard`, the `query-representative` profile:
+    Runs after merges and by hand start `query-agreement-shard`, the `query-representative` profile:
     both compiler agreement drivers over one program per operator family. Its work
     units and evidence are named `representative`, so the `query-full` profile
     rejects them, and both of its jobs must call themselves a subset.
@@ -1957,14 +1957,12 @@ def check_hosted_job(doc: dict, job: object) -> list[Finding]:
     return findings
 
 
-QUERY_SWEEP_CRON = "41 7 * * 6"
 # A pull request pays for forge-suite alone, the one leg whose failure means a forged proof
-# verified. The hosted and package profiles also run after a merge. The agreement subset and
-# the complete sweep are scheduled or dispatched only. See zk-toolchain.yml's header.
+# verified. The hosted and package profiles and the agreement subset also run after merges.
+# The complete sweep is started by hand only. See zk-toolchain.yml's header.
 QUERY_POST_MERGE = "needs.forge-suite.outputs.zk == 'true' && github.event_name != 'pull_request'"
-QUERY_SWEEP = ("github.event_name != 'push' && ((github.event_name == 'workflow_dispatch' && inputs.full_query_proofs) "
-               f"|| github.event.schedule == '{QUERY_SWEEP_CRON}')")
-QUERY_ADMISSION = "github.event_name != 'push' && github.event_name != 'pull_request'"
+QUERY_SWEEP = "github.event_name == 'workflow_dispatch' && inputs.full_query_proofs"
+QUERY_ADMISSION = "github.event_name != 'pull_request'"
 QUERY_EVIDENCE = "${{ github.workspace }}/.zk-query-evidence"
 PINNED_ARTIFACT = re.compile(r"actions/(upload|download)-artifact@[0-9a-f]{40}")
 
@@ -2054,17 +2052,13 @@ def check_full_jobs(policy: dict, doc: dict, jobs: dict) -> list[Finding]:
         findings += check_aggregate_job(jid, doc, job, "full", shards, "query-shard", "", selection, label, condition, artifact)
         if isinstance(job, dict) and ("partial" in str(job.get("name", "")).lower()) != bool(selection):
             findings.append(Finding(jid, "D", "only a partial run may, and must, call itself partial"))
-    events = doc.get("on", doc.get(True)) or {}
-    crons = [row.get("cron") for row in (events.get("schedule") or []) if isinstance(row, dict)]
-    if crons.count(QUERY_SWEEP_CRON) != 1:
-        findings.append(Finding(WORKFLOW_REL, "D", "the complete query sweep must keep its schedule"))
     if any(name in str(doc) for name in policy["CASE_ENV"]):
         findings.append(Finding(WORKFLOW_REL, "D", "the workflow may not select the cases of a live test"))
     return findings
 
 
 def check_representative_jobs(policy: dict, doc: dict, jobs: dict) -> list[Finding]:
-    """The bounded compiler agreement of the nightly and dispatched runs. Both jobs must say
+    """The bounded compiler agreement of the runs after merges and by hand. Both jobs must say
     that they cover a subset, and neither may share records with the sweep."""
     profile, shards = policy["REPRESENTATIVE"], policy["REPRESENTATIVE_SHARDS"]
     matrix, aggregate, artifact = "query-agreement-shard", "query-agreement", "zk-query-agreement-evidence"

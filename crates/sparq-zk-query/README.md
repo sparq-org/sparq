@@ -103,7 +103,7 @@ Run `cargo test -p sparq-zk-query --test coverage -- --include-ignored` for the 
 `SPARQ_NOIR_QUERY_PROOF_PROFILE` selects `full` (default) or `smoke` for the
 native proof sweep. Hosted CI runs small authenticated and operator controls.
 Pull requests check agreement on a representative selection of the passing plans.
-The weekly run, and workflow dispatch with `full_query_proofs`, run the complete core, corpus, agreement and proof sweep in shards.
+Workflow dispatch with `full_query_proofs` runs the complete core, corpus, agreement and proof sweep in shards.
 `SPARQ_NOIR_QUERY_EVIDENCE`, unset by default, accepts an external JSONL output path
 for native proof-test plans and measurements. Keep the output outside the repository.
 

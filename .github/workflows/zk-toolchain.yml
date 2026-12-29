@@ -27,13 +27,11 @@
 #
 # TRIGGER (deliberately OFF the fast per-PR critical path — the toolchain install +
 # real proving is slow):
-#   • schedule (nightly 04:23 UTC)  — the standing safety net.
-#   • schedule (weekly, Saturday)   — the complete query sweep (`query-shard`).
-#   • workflow_dispatch             — on demand.
-#   • pull_request / push to main RESTRICTED by a path filter to ZK-touching paths
-#     (crates/sparq-zk*/**, zk/compose/**, this workflow) — so a ZK change DOES get the forge
-#     suite run, while a non-ZK PR never triggers this workflow at all (it stays a nightly
-#     safety net, not a per-PR tax).
+#   • workflow_dispatch — on demand, and on main after merges that touch its inputs or any
+#     crate it builds, once a day at most (ci/post-merge.toml).
+#   • pull_request RESTRICTED by a path filter to ZK-touching paths (crates/sparq-zk*/**,
+#     zk/compose/**, this workflow) — so a ZK change DOES get the forge suite run before it
+#     merges, while a non-ZK PR never triggers this workflow at all.
 #
 # TOOLCHAIN PINNING (supply-chain): the Noir/Barretenberg toolchain is version-managed
 # by `noirup` / `bbup` (there is no published GitHub Action for it). The bootstrappers
@@ -54,13 +52,6 @@
 name: zk-toolchain
 
 on:
-  schedule:
-    # Nightly safety net at 04:23 UTC (offset from ci.yml's 03:17 coverage tier so
-    # the two heavy nightly lanes don't contend for the same runner window).
-    - cron: "23 4 * * *"
-    # The complete query sweep, weekly. The nightly run covers the representative
-    # programs only.
-    - cron: "41 7 * * 6"
   workflow_dispatch:
     inputs:
       full_query_proofs:
@@ -68,9 +59,9 @@ on:
         type: boolean
         default: false
       full_query_parallel:
-        description: Shards of the complete sweep to run at once
-        type: number
-        default: 8
+        description: Shards of the complete sweep to run at once (8 when empty)
+        type: string
+        default: ''
       full_query_only:
         description: Re-run only the work units matching this regular expression (a partial run, never full evidence)
         type: string
@@ -79,8 +70,9 @@ on:
   # CIRCUITS it proves: a forged proof that verifies must be caught BEFORE it merges, because
   # no post-merge revert un-publishes a soundness claim. `forge-suite` is the only job that
   # runs here (see its `if:` and the two query jobs' `if:`), and the paths below are narrowed
-  # to the verifier crates and the in-tree Noir trees. The `push` leg keeps the FULL input
-  # set, so every input this filter drops is still covered on main.
+  # to the verifier crates and the in-tree Noir trees. ci/post-merge.toml keeps the FULL input
+  # set, so every input this filter drops is still covered on main. There is no `merge_group`
+  # leg; the `detect zk changes` step in `forge-suite` still has the branch for one.
   pull_request:
     # + ready_for_review so the un-draft moment re-runs this lane.
     types: [opened, synchronize, reopened, ready_for_review]
@@ -99,46 +91,6 @@ on:
       - "zk/dual-leaf-v2/**"
       - ".github/workflows/zk-toolchain.yml"
       - ".github/actions/noir-toolchain/**"
-  # (2026-07-18 maintainer directive, merge-queue subset) merge_group
-  # REMOVED: the forge suite already ran + gated on any zk-touching PR (paths filter
-  # above), re-runs on zk-touching push-to-main below (post-merge detection), and
-  # the daily schedule is the standing backstop. The sq-9jnj
-  # `detect zk changes` step in `forge-suite` stays — it short-circuits to zk=true
-  # on every remaining event, so paths-filtered behaviour is unchanged and the
-  # merge_group branch is dead code kept for a cheap revert.
-  # The FULL input set: every path the pull_request leg above drops is covered here, so
-  # nothing this workflow can catch is lost by narrowing that leg. The `query-package` and
-  # `query-hosted` jobs run only on this leg (and on dispatch).
-  push:
-    branches: [main]
-    paths:
-      - "crates/sparq-merkle-suite/**"
-      - "crates/sparq-zk/**"
-      - "crates/sparq-zk-compose/**"
-      - "crates/sparq-zk-acir/**"
-      - "bench/zk-paper/assurance/**"
-      - "crates/sparq-zk-query/**"
-      - "crates/sparq-zk-query-wasm/**"
-      - "js/zk-query/**"
-      - "js/zk-shared/**"
-      - "zk/noir-query/**"
-      # sq-5reoy: narrowed from zk/** to zk/compose/** (see the pull_request
-      # paths note above — the ieee754/xpath trees moved to their face repos, #1599).
-      - "zk/compose/**"
-      - "zk/dual-leaf-v2/**"
-      - "bench/zk-compose/campaigns/**"
-      - "bench/zk-bindings/**"
-      - "crates/sparq-conformance/examples/proof_corpus.rs"
-      - "zk/sparql-evaluator/model/**"
-      - ".github/workflows/zk-toolchain.yml"
-      - ".github/actions/noir-toolchain/**"
-      - ".github/actions/wasm-bindgen/**"
-      - "scripts/zk_query_ci.py"
-      - "scripts/check-zk-toolchain-gate.py"
-      - "scripts/check-noir-dependency-aliases.py"
-      - "scripts/tests/test_zk_query_ci.py"
-      - "scripts/tests/test_zk_query_package_ci.py"
-      - "scripts/tests/test_zk_toolchain_gate.py"
 
 # Least-privilege: this lane only reads the repo + runs tests.
 permissions:
@@ -147,7 +99,7 @@ permissions:
 concurrency:
   # A complete query sweep lasts for hours, so it has a group of its own: no other run
   # waits behind it, and no newer run takes its place.
-  group: zk-toolchain-${{ github.ref }}${{ (inputs.full_query_proofs || github.event.schedule == '41 7 * * 6') && format('-{0}', github.run_id) || '' }}
+  group: zk-toolchain-${{ github.ref }}${{ inputs.full_query_proofs && format('-{0}', github.run_id) || '' }}
   # On main: one run at a time, only the newest waiting run kept, and never cancel the run
   # that is already proving. On a pull request a new push still supersedes the old run.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -192,7 +144,7 @@ jobs:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-1' || format('{0}-query-package', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-1' || format('{0}-query-package', github.run_id) }}
       queue: max
     # Rebuilds the whole catalogue (including the Solid targets) against its pins, then
     # runs every live Node contract and the WebAssembly proofs a few at a time. Compiler
@@ -251,7 +203,7 @@ jobs:
     if: needs.forge-suite.outputs.zk == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-4' || format('{0}-query-hosted', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-4' || format('{0}-query-hosted', github.run_id) }}
       queue: max
     timeout-minutes: 180
     env:
@@ -290,12 +242,15 @@ jobs:
       - name: Verify hosted query ledger
         run: python3 scripts/check-zk-toolchain-gate.py --verify-ledger "${{ github.workspace }}/.zk-query-hosted-${{ github.run_id }}-${{ github.run_attempt }}.txt" --profile query-hosted
 
-  # The bounded compiler agreement of the nightly and dispatched runs: both agreement
-  # drivers over one corpus program per operator family. A merge does not start it. scripts/zk_query_ci.py names its
+  # The bounded compiler agreement of the runs after merges and by hand: both agreement
+  # drivers over one corpus program per operator family. scripts/zk_query_ci.py names its
   # units and records `representative`, so they never count towards the full sweep.
   query-agreement-shard:
     name: Noir query agreement SUBSET ${{ matrix.shard }}/3 (not full evidence)
-    if: github.event_name != 'push' && github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request'
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-4' || format('{0}-query-agreement-shard-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     strategy:
       fail-fast: false
       matrix:
@@ -351,8 +306,11 @@ jobs:
   query-agreement:
     name: Noir query agreement SUBSET (not full evidence)
     needs: query-agreement-shard
-    if: always() && github.event_name != 'push' && github.event_name != 'pull_request'
+    if: always() && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-4' || format('{0}-query-agreement', github.run_id) }}
+      queue: max
     timeout-minutes: 30
     env:
       SPARQ_ZK_LIVE_LEDGER: ${{ github.workspace }}/.zk-query-representative-${{ github.run_id }}-${{ github.run_attempt }}.txt
@@ -370,14 +328,14 @@ jobs:
       - name: Verify representative query ledger
         run: python3 scripts/check-zk-toolchain-gate.py --verify-ledger "${{ github.workspace }}/.zk-query-representative-${{ github.run_id }}-${{ github.run_attempt }}.txt" --profile query-representative --evidence "${{ github.workspace }}/.zk-query-evidence"
 
-  # The complete sweep, weekly and on dispatch: the whole Noir core suite, every live and host
+  # The complete sweep, started by hand with `full_query_proofs`: the whole Noir core suite, every live and host
   # Rust test, and both compiler agreement drivers. scripts/zk_query_ci.py assigns each
   # work unit to one shard and records its evidence. "Re-run failed jobs" keeps
   # the units that already passed in this run. `query-full` accepts the run only
   # when the merged records equal the complete inventory.
   query-shard:
     name: Noir query shard ${{ matrix.shard }}/24
-    if: github.event_name != 'push' && ((github.event_name == 'workflow_dispatch' && inputs.full_query_proofs) || github.event.schedule == '41 7 * * 6')
+    if: github.event_name == 'workflow_dispatch' && inputs.full_query_proofs
     strategy:
       fail-fast: false
       max-parallel: ${{ fromJSON(inputs.full_query_parallel || '8') }}
@@ -435,7 +393,7 @@ jobs:
   query-full:
     name: Noir query full contracts
     needs: query-shard
-    if: always() && github.event_name != 'push' && ((github.event_name == 'workflow_dispatch' && inputs.full_query_proofs) || github.event.schedule == '41 7 * * 6') && inputs.full_query_only == ''
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.full_query_proofs && inputs.full_query_only == ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -457,7 +415,7 @@ jobs:
   query-partial:
     name: Noir query PARTIAL selection (not full evidence)
     needs: query-shard
-    if: always() && github.event_name != 'push' && ((github.event_name == 'workflow_dispatch' && inputs.full_query_proofs) || github.event.schedule == '41 7 * * 6') && inputs.full_query_only != ''
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.full_query_proofs && inputs.full_query_only != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -483,7 +441,7 @@ jobs:
     name: zk forge + anchor suite (nargo/bb)
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-3' || format('{0}-forge-suite', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-3' || format('{0}-forge-suite', github.run_id) }}
       queue: max
     # The estate proof sweep retains its independent timeout.
     timeout-minutes: 360
@@ -507,12 +465,12 @@ jobs:
       # on EVERY queue enqueue. This cheap step decides whether the queued batch touched
       # any ZK-relevant path; the heavy steps below are gated on its `zk` output.
       #
-      # The path set MUST stay in lock-step with the `pull_request`/`push` paths filter
-      # above (crates/sparq-zk/**, crates/sparq-zk-compose/**, zk/compose/**, zk/dual-leaf-v2/**, this workflow).
+      # The path set MUST stay in lock-step with this workflow's own inputs in
+      # ci/post-merge.toml (crates/sparq-zk/**, crates/sparq-zk-compose/**, zk/compose/**, zk/dual-leaf-v2/**, this workflow).
       #
       # SAFE-BY-DEFAULT: zk defaults to "true". Only the `merge_group` branch can flip it
       # to "false", and only after a SUCCESSFUL diff that found no ZK paths. So:
-      #   • every non-merge_group event (pull_request / push / schedule / dispatch) →
+      #   • every non-merge_group event (pull_request / dispatch) →
       #     zk=true → full suite, behaviour UNCHANGED (those events are already
       #     paths-gated, so the workflow only triggers when zk paths changed anyway);
       #   • merge_group + zk paths changed → zk=true → full suite GATES (soundness kept);

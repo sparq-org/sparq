@@ -173,7 +173,7 @@ export function corpusPrograms(root) {
 
 // Keep every n-th program in plan hash order, with all of its claims. The scope
 // lists every program, so an aggregate can check that the parts add up to it.
-// A `representative:i/n` part divides the bounded selection of a nightly run.
+// A `representative:i/n` part divides the bounded selection of the runs after merges.
 // That scope lists only those programs and is never evidence for the full sweep.
 export function selectPrograms(claims, planHash, part, representative) {
   const [, bounded, index, parts] = /^(representative:)?([1-9]\d*)\/([1-9]\d*)$/.exec(part) ?? [];

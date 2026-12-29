@@ -459,8 +459,8 @@ to string functions.
 
 The query proof tests default to `SPARQ_NOIR_QUERY_PROOF_PROFILE=full`.
 `smoke` selects a small authenticated ASK sample for hosted CI. Unknown values
-are refused; the weekly run and the workflow dispatch input `full_query_proofs`
-run the complete acceptance sweep. Each selected proof still checks its engine result and refuses
+are refused; the workflow dispatch input `full_query_proofs`
+runs the complete acceptance sweep. Each selected proof still checks its engine result and refuses
 an altered answer. Local completion requires the full profile.
 
 The shared Noir bridge exposes `ops_core_expr::temporal_payload(key: Field) ->
@@ -571,7 +571,7 @@ For toolchain CI, `python3 scripts/zk_query_ci.py hosted` loads and tests the
 committed Noir manifests unchanged, runs the operator contracts, portable host
 checks and small live controls. `representative` checks compiler agreement on a
 bounded selection of corpus programs. `full` runs the complete core, corpus,
-expressions, agreement and proof sweep, weekly and by explicit workflow dispatch.
+expressions, agreement and proof sweep, by explicit workflow dispatch.
 All three require the real pinned tools.
 `--list` prints commands or work units and `--root` selects a frozen checkout.
 

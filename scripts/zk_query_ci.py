@@ -12,7 +12,7 @@ passing manifest case, every Noir core test and every host test.
 
 A run with `--only` is partial and its aggregate never reports a full result.
 
-`representative` is the bounded part of the sweep that the nightly run covers: both
+`representative` is the bounded part of the sweep that the runs after merges cover: both
 compiler agreement drivers over one program per operator family. The selection
 is computed from the generated programs (tests/support/representatives.rs). Its
 units, records and summaries carry their own names, so they never complete a

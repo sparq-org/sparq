@@ -7,7 +7,7 @@
 //! test only when the parts recorded there add up to the whole scope.
 //!
 //! `SPARQ_QUERY_CASE_PART=representative:i/n` selects from the bounded program
-//! selection of a nightly run instead. The evidence repeats that word, so it
+//! selection of the runs after merges instead. The evidence repeats that word, so it
 //! never counts towards the complete sweep. A test without such a selection
 //! refuses the value.
 use std::{fs::File, io::Write};

@@ -259,8 +259,8 @@ bound below. A larger program is recorded separately, and a live check retains
 its native key. Above that bound, a program on which the WebAssembly compiler
 traps for memory keeps its native key with no agreement claim, and a program
 beyond the bundled CRS is counted with no claim at all. The evidence summary
-counts both. The check runs apart from the package's live suite: a nightly run
-checks a bounded selection with at least one program for each circuit operator
+counts both. The check runs apart from the package's live suite: the CI run
+after merges checks a bounded selection with at least one program for each circuit operator
 function, and the full sweep checks every program. A local run can reuse completed checks by
 setting `SPARQ_QUERY_AGREEMENT_CACHE` to a directory, where entries bind the
 program contents, toolchain versions and native binary pins, bundled CRS pins,
