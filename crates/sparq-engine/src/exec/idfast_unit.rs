@@ -765,3 +765,18 @@ fn mutation_wrong_shortcircuit_would_be_caught() {
         "an inverted equal-id verdict must disagree with the oracle"
     );
 }
+
+#[test]
+fn triple_term_objects_compare_by_value() {
+    let graph = Graph::load_str(
+        "@prefix : <http://e/> . :s :p <<( :x :r 1 )>> ; :q <<( :x :r 1.0 )>> .",
+        "turtle",
+    )
+    .unwrap();
+    for (op, count) in [("=", 1), ("!=", 0)] {
+        let query = format!(
+            "PREFIX : <http://e/> SELECT * WHERE {{ ?s :p ?x ; :q ?y FILTER(?x {op} ?y) }}"
+        );
+        assert_eq!(crate::count(&graph, &query).unwrap(), count);
+    }
+}
