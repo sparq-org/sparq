@@ -11,7 +11,8 @@ it describes cannot be checked: run `cargo metadata` on that manifest and commit
 
 `locks` checks only that: every lock still fits its manifests. A new dependency of a crate
 under crates/ also changes the lock of each workspace that uses the crate by path. ci-fast
-runs it when a Cargo.toml or Cargo.lock changes. It reads the index and downloads no crate.
+runs it when a Cargo.toml or Cargo.lock changes. It reads the crates.io index and the git
+dependencies and downloads no crate archive.
 """
 from __future__ import annotations
 
@@ -156,9 +157,10 @@ def run_graphs(action: str, root: Path = ROOT) -> int:
             if result.returncode != 0:
                 failed = True
                 if action == "locks":
-                    print(f"::error file={lock.relative_to(root)}::this lock no longer fits its manifests: "
-                          f"run `cargo metadata --format-version 1 --manifest-path {manifest} > /dev/null` "
-                          f"and commit the lock", flush=True)
+                    print(f"::error file={lock.relative_to(root)}::Cargo did not accept this lock (its reason "
+                          "is above). If the lock is out of date, run "
+                          f"`cargo metadata --format-version 1 --manifest-path {manifest} > /dev/null` "
+                          "and commit it", flush=True)
             if lock.read_bytes() != before:
                 raise ValueError(f"dependency operation changed {lock.relative_to(root)}")
         except (OSError, ValueError) as error:

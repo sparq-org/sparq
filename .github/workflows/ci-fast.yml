@@ -153,7 +153,7 @@ jobs:
       - name: The selection's own guards
         if: steps.plan.outputs.guards == 'true'
         run: |
-          python3 -m unittest scripts.tests.test_ci_fast_scope scripts.tests.test_path_ownership scripts.tests.test_ci_exact_evaluator_paths
+          python3 -m unittest scripts.tests.test_ci_fast_scope scripts.tests.test_path_ownership scripts.tests.test_ci_exact_evaluator_paths scripts.tests.test_ci_new_failure
           python3 scripts/check-nextest-slow-list.py --self-test
           python3 scripts/check-nextest-slow-list.py
       # The selection in this job is only as sound as the ownership map. `!cancelled()`
@@ -177,16 +177,16 @@ jobs:
       - name: Every Cargo.lock fits its manifests
         run: |
           set -euo pipefail
-          changed=$(git diff --name-only HEAD^1 HEAD) || changed=Cargo.lock
-          if grep -qE '(^|/)Cargo\.(toml|lock)$|^scripts/rust-dependency-graphs\.py$' <<<"$changed"; then
-            python3 scripts/rust-dependency-graphs.py locks
+          changed=$(git diff --no-renames --name-only HEAD^1 HEAD) || changed=Cargo.lock
+          if grep -qE '(^|/)Cargo\.(toml|lock)$|^scripts/(rust-dependency-graphs\.py|ci-new-failure\.sh)$' <<<"$changed"; then
+            scripts/ci-new-failure.sh python3 scripts/rust-dependency-graphs.py locks
           else
             echo "no manifest, no lock and not the check itself changed"
           fi
       # Counts that any new crate, attribute or test moves. A stale one fails the site build
       # and the documentation checks of every later change. Reads files only.
       - name: The recorded counts match their sources
-        run: python3 scripts/verify-paper-evidence.py
+        run: scripts/ci-new-failure.sh python3 scripts/verify-paper-evidence.py
       # `shared-key` and not the job id: a key with the job id in it could only ever be
       # written by a job called `ci-fast`, and nothing on main is called that. ci-main.yml's
       # `test` job saves THIS key and warms it for the legs this job runs most.

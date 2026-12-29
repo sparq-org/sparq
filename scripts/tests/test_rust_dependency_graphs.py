@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Detached graph coverage and failure propagation, without Cargo/network."""
+import contextlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -249,21 +251,19 @@ class GraphCoverage(unittest.TestCase):
         package("used", 'extra = { path = "../extra" }\n')
         self.assertNotEqual(check(), 0)
 
-    def test_ci_fast_checks_the_locks_whenever_a_manifest_or_a_lock_changes(self):
-        workflow = (REPO / ".github/workflows/ci-fast.yml").read_text()
-        step = workflow.split("- name: Every Cargo.lock fits its manifests\n")[1].split("\n      - ")[0]
-        self.assertNotIn("        if:", step)
-        script = "\n".join(line[10:] for line in step.split("run: |\n")[1].splitlines()
-                           if line.startswith(" " * 10))
-        for listed, checked in [("crates/a/Cargo.toml", True), ("proof-methods/Cargo.lock", True),
-                                ("Cargo.toml", True), ("docs/a.md\ncrates/a/Cargo.toml", True),
-                                (None, True), ("scripts/rust-dependency-graphs.py", True), ("docs/a.md", False), ("docs/Cargo.toml.md", False)]:
-            with self.subTest(listed=listed):
-                git = "return 1" if listed is None else f"printf '%s\\n' '{listed}'"
-                out = subprocess.run(
-                    ["bash", "-c", f"git() {{ {git}; }}\npython3() {{ echo \"RAN $*\"; }}\n{script}"],
-                    capture_output=True, text=True, check=True).stdout
-                self.assertEqual("RAN scripts/rust-dependency-graphs.py locks" in out, checked)
+    def test_a_lock_that_cargo_refuses_fails_the_run_and_is_named(self):
+        for manifest in (*gate.STANDALONE, gate.NATIVE_COMPOSITION):
+            (self.root / manifest).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / manifest).write_text("[workspace]\n")
+            (self.root / manifest.with_name("Cargo.lock")).write_text("version = 4\n")
+
+        def refuse_one(args, **kwargs):
+            return SimpleNamespace(returncode=101 if "proof-methods/Cargo.toml" in args else 0)
+        out = io.StringIO()
+        with patch.object(gate.subprocess, "run", side_effect=refuse_one), contextlib.redirect_stdout(out):
+            self.assertEqual(gate.run_graphs("locks", self.root), 1)
+        self.assertEqual(out.getvalue().count("::error"), 1)
+        self.assertIn("::error file=proof-methods/Cargo.lock::", out.getvalue())
 
 
 if __name__ == "__main__":
