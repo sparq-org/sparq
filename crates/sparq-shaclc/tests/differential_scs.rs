@@ -64,7 +64,7 @@ fn generated_parser_matches_the_hand_rolled_scs_parser_on_the_shared_corpus() {
     );
 }
 
-/// Both parsers resolve every reference to the same IRI, whatever the base.
+/// Both parsers resolve every reference to the same IRI, for any absolute base.
 #[test]
 fn both_parsers_resolve_iris_alike() {
     const BASES: &[&str] = &[

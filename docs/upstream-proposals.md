@@ -386,9 +386,11 @@ same name in `jeswr/rdf-shuttle` (`89bbe6d`). The changes marked D6 to D9 in its
 header concern the datatype registry, the empty array, `IMPORTS` and the
 parameters of node shapes. One range of `PN_CHARS_BASE` began at U+8C48 where
 U+F900 is meant, because a normalisation had replaced the literal character; the
-class now uses escapes. The recursive productions carry `@maxdepth` guards, and
-`crates/sparq-shaclc/grammar/gen-rs.patch` changes the generator for those guards
-and for the resolution of IRIs. The rules are in `site/specs/shacl-compact-extended.typ`.
+class now uses escapes. The recursive productions carry `@maxdepth` guards.
+`crates/sparq-shaclc/grammar/gen-rs.patch` changes the generator: the printer has a
+depth limit, an escape cannot bring an excluded character into an IRI, and an
+absolute IRI loses its dot segments in every position. The rules are in
+`site/specs/shacl-compact-extended.typ`.
 
 ### Why the LICENSE PR gates downstream work
 

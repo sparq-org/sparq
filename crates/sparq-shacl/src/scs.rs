@@ -1605,8 +1605,15 @@ fn is_scheme(s: &str) -> bool {
 
 /// RFC 3986 section 5.2.4.
 fn remove_dot_segments(path: &str) -> String {
-    let mut input = path;
+    // Everything before the first segment that starts with a dot stays as it is.
+    let kept = if path.starts_with('.') {
+        0
+    } else {
+        path.find("/.").unwrap_or(path.len())
+    };
+    let mut input = &path[kept..];
     let mut out = String::with_capacity(path.len());
+    out.push_str(&path[..kept]);
     while !input.is_empty() {
         if let Some(rest) = input
             .strip_prefix("../")
