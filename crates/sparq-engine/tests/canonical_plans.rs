@@ -5,6 +5,12 @@
 use sparq_core::Graph;
 use sparq_engine::{query_with_budget, QueryBudget};
 
+/// `SPARQ_FULL_DIFFERENTIALS` runs every combination of the large data. The suites after a merge
+/// set it. Without it the combinations take turns there; the small data always runs all of them.
+fn full_differentials() -> bool {
+    std::env::var_os("SPARQ_FULL_DIFFERENTIALS").is_some_and(|v| !v.is_empty())
+}
+
 fn data(subjects: usize, explicit: bool) -> Graph {
     let mut state: u64 = 88172645463325252;
     let mut next = |bound: u64| {
@@ -88,8 +94,11 @@ fn every_plan_reads_a_missing_timezone_as_utc() {
     let mut default_rules_differ = 0;
     for subjects in [40, 300] {
         let (mixed, explicit) = (data(subjects, false), data(subjects, true));
-        for (p, q, constants, offset, datatype) in cases {
-            for shape in SHAPES {
+        for (case, (p, q, constants, offset, datatype)) in cases.into_iter().enumerate() {
+            for (i, shape) in SHAPES.iter().enumerate() {
+                if subjects > 40 && i % cases.len() != case && !full_differentials() {
+                    continue;
+                }
                 let text = |offset: &str| {
                     let constant = |i: usize| format!("\"{}{offset}\"^^x:{datatype}", constants[i]);
                     let body = shape

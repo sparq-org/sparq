@@ -2794,7 +2794,9 @@ mod tests {
     }
 
     /// Every class of term that `=` treats differently, against the evaluator over
-    /// the plain product, with and without a cap and a budget.
+    /// the plain product, with and without a cap and a budget. The graph with every pair of
+    /// terms is nearly all of the cost. Without `SPARQ_FULL_DIFFERENTIALS` it runs each query
+    /// either with the budget or without, and with two of the caps.
     #[test]
     fn randomized_joins_match_the_product_under_caps_and_budgets() {
         let terms = [
@@ -2902,7 +2904,8 @@ mod tests {
             } else {
                 g
             };
-            for body in [
+            let sample = trial == 0 && !super::super::id_groups_tests::full_differential_grid();
+            for (shape, body) in [
                 TWO_SIDES.to_owned(),
                 "?a ex:p ?x ; ex:t ?t . ?b ex:q ?y FILTER(?y = ?x && ?a != ex:l3)".to_owned(),
                 "?a ex:p ?x . ?b ex:q ?y . ?c ex:r ?z FILTER(?x = ?y) FILTER(?z = ?y)".to_owned(),
@@ -2917,17 +2920,24 @@ mod tests {
                 format!("{{ SELECT ?a ?b {{ {TWO_SIDES} }} ORDER BY ?a }}"),
                 "?a ex:p ?v FILTER EXISTS { ?c ex:p ?x . ?b ex:q ?y FILTER(?x = ?y && ?x = ?v) }".to_owned(),
                 "?a ex:p ?x FILTER EXISTS { { ?c ex:p ?x . ?b ex:q ?y FILTER(?x = ?y) } UNION { ?a ex:none ?b } }".to_owned(),
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let q = format!("{PFX} SELECT * WHERE {{ {body} }}");
                 let full = general_bag(&g, &q);
                 let budget = rows_budget(200_000);
                 let before = fired();
-                for budget in [&QueryBudget::default(), &budget] {
+                for (i, budget) in [&QueryBudget::default(), &budget].into_iter().enumerate() {
+                    if sample && i != shape % 2 {
+                        continue;
+                    }
                     assert_eq!(result_bag(query_with_budget(&g, &q, budget).unwrap()), full, "{q}\n{ttl}");
                     let ask = q.replace("SELECT * WHERE", "ASK");
                     assert_eq!(crate::ask_with_budget(&g, &ask, budget).unwrap(), !full.is_empty(), "{ask}\n{ttl}");
-                    for cap in [0, 1, 3, full.len(), full.len() + 1] {
-                        assert_limit(&g, &q, budget, cap, &full);
+                    let caps = [3, full.len(), 0, 1, full.len() + 1];
+                    for cap in &caps[..if sample { 2 } else { caps.len() }] {
+                        assert_limit(&g, &q, budget, *cap, &full);
                     }
                 }
                 assert!(fired() > before || body.contains("EXISTS"), "{q}");
