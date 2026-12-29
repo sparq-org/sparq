@@ -49,7 +49,7 @@
 
 #sotd()
 
-This Community Group draft proposes product classes, a registry and test vectors for standardization. It relies on drafts for the issuance profile and signature modes (#cite("ZKSPARQL-ANSWERS")), term encodings, comparison keys and Poseidon2 (#cite("ZK-TERM-ENCODINGS")) and two signature algorithms (#cite("ZK-SIGNATURE-ALGORITHMS")). The research prototypes lack an external security audit. See @sec-mrk-status and #cite("ZKSPARQL-IMPL") for each cryptosuite's status.
+This draft proposes product classes, a registry and test vectors for standardization. It relies on drafts for the issuance profile and signature modes (#cite("ZKSPARQL-ANSWERS")), term encodings, comparison keys and Poseidon2 (#cite("ZK-TERM-ENCODINGS")) and two signature algorithms (#cite("ZK-SIGNATURE-ALGORITHMS")). The research prototypes lack an external security audit. See @sec-mrk-status and #cite("ZKSPARQL-IMPL") for each cryptosuite's status.
 
 = Introduction <sec-mrk-intro>
 
@@ -144,7 +144,7 @@ Conformance requires meeting all requirements assigned to the class for the impl
 
 A member identifier fixes all of that member's encodings (#rref("MRK-57")). The hash profile determines whether a member is a SHA-256 or Poseidon2 member.
 
-Credentials exist for E, ES and PS. These members retain their term encodings, hash profiles and message formats but accept only configurations satisfying #rref("MRK-29") and #rref("MRK-30"). E and PS also apply #rref("MRK-62"). E uses the legacy timezone reading and ML uses the XML Schema grammar (#enc("ENC-4")). Their leaves differ for the first date-time in #esec("sec-enc-vec-keys") and agree for the second.
+E, ES and PS accept only configurations satisfying #rref("MRK-29") and #rref("MRK-30"). E and PS also apply #rref("MRK-62"). E uses the legacy timezone reading and ML uses the XML Schema grammar (#enc("ENC-4")). Their leaves differ for the first date-time in #esec("sec-enc-vec-keys") and agree for the second.
 
 #rid("MRK-2") Processors MUST use the algorithms of the member named by the issuer proof's `cryptosuite` and MUST refuse issuer proofs naming unsupported members.
 
@@ -534,7 +534,7 @@ With a fixed construction, salt and count, different leaf rows can share a root 
 
 Table 5 rates cryptosuites against classical (C) and quantum (Q) adversaries (#msec("sec-adversaries")). Proof systems add method-specific premises. Implications from primitives are assumed (#mreq("VCQ-MTH-6")) unless proved or direct consequences of an algorithm. MA5 applies to every Q cell.
 
-#msec("sec-premises") defines CR-SHA256, CR-P2 (#enc("ENC-9") `P`), MLD, RF-SHA256 and RF-P2. DLE assumes Ed25519 unforgeability under DL-Ed25519 with a SHA-512 random oracle. DLB (Schnorr) and HBP (hash-based) follow #ssec("sec-sig-premises"), SA1–SA3. Under ISW the verifier trusts the issuer for index order, identical quad sets and #rref("MRK-58"). KCS requires method soundness against the column's adversary and enforcement of #enc("ENC-5").
+#msec("sec-premises") defines CR-SHA256, CR-P2 (#enc("ENC-9") `P`), MLD, RF-SHA256 and RF-P2. DLE assumes Ed25519 unforgeability under DL-Ed25519 with a SHA-512 random oracle. DLB (Schnorr) and HBP (hash-based) follow #ssec("sec-sig-premises"). Under ISW the verifier trusts the issuer for index order, identical quad sets and #rref("MRK-58"). KCS requires method soundness against the column's adversary and enforcement of #enc("ENC-5").
 
 Shor defeats Ed25519 and Baby Jubjub authentication, including PI issuer attestation #cite("SHOR") #cite("ZKSPARQL-SECURITY"). The `≈` figures estimate quantum search work for a uniform salt alone, assuming independent tests per guess #cite("GROVER") #cite("ZKSPARQL-SECURITY").
 
@@ -585,7 +585,7 @@ MA1–MA5 lack cited proofs. A conditional proof could show only that the primit
 
 #table(columns: (auto,1fr),
   [*MA1*],[DLE's SHA-512 random oracle applies and #enc("ENC-13") acceptance falls among the variants in #cite("BCJZ-2021").],
-  [*MA2*],[SA3 (#ssec("sec-sig-premises")) holds for keys generated under #sig("SIG-5") and covers every `P` input of a Table 2 member.],
+  [*MA2*],[DPI (#ssec("sec-sig-premises")) holds for keys generated under #sig("SIG-5") and covers every `P` input of a Table 2 member.],
   [*MA3*],[The signed message hides quads under RF-SHA256 or RF-P2 given a secret uniform tree salt. No hiding bound is cited.],
   [*MA4*],[The collision premises in Table 5 imply binding, message separation and key agreement. CR-P2 and #rref("MRK-55") path, order and boundary checks give PI completeness on a correctly ordered index of identical quads. Verifiers additionally need DLB and ISW.],
   [*MA5*],[Quantum attacks on these primitives do no better than the generic bounds in #cite("ZKSPARQL-SECURITY") (#section("ZKSPARQL-SECURITY", "sec-sec-hash", bare: true)).],

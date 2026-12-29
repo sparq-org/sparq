@@ -6,7 +6,7 @@
 === From Appendix C, Test-vector index (#link("../zksparql-answers/#sec-vectors")[sec-vectors])
 
 Test vectors are files, each keyed to the requirement identifiers that it exercises.
-The SHACL shapes of the main specification
+The SHACL shapes of Answers
 (#link("../zksparql-answers/#sec-shapes")[A.6 Shapes]), with the vocabulary, are normative
 for the structure of the nodes of type `vcq:QueryRequest` and `vcq:QueryAnswerPresentation`,
 and vector files that contain requests or presentations exercise those shapes. An
