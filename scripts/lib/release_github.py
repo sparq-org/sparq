@@ -118,7 +118,6 @@ def proposal(head):
 class Review:
     login: str
     state: str
-    commit: str
     submitted: datetime
     id: int
 
@@ -133,18 +132,30 @@ def reviews(number):
         login, sha = row["user"]["login"], row["commit_id"]
         submitted = datetime.fromisoformat(row["submitted_at"])
         require(
-            login and SHA.fullmatch(sha) and submitted.tzinfo and type(row["id"]) is int, "malformed review"
+            isinstance(login, str)
+            and login
+            and SHA.fullmatch(sha)
+            and submitted.tzinfo
+            and type(row["id"]) is int,
+            "malformed review",
         )
-        result.append(Review(login, state, sha, submitted, row["id"]))
+        result.append(Review(login, state, submitted, row["id"]))
     return tuple(result)
 
 
-def latest_review(rows, maintainer):
-    return max(
-        (row for row in rows if row.login.casefold() == maintainer.casefold() and row.state != "DISMISSED"),
+def vetoed(rows, maintainer):
+    """A comment alone cannot withdraw a change request on the open PR."""
+    require(rows is not None, "unreadable reviews")
+    latest = max(
+        (
+            row
+            for row in rows
+            if row.login.casefold() == maintainer.casefold() and row.state not in ("DISMISSED", "COMMENTED")
+        ),
         key=lambda r: (r.submitted, r.id),
         default=None,
     )
+    return latest is not None and latest.state == "CHANGES_REQUESTED"
 
 
 def ci_fast(number, head):
@@ -246,36 +257,24 @@ def retry_tag():
     )
 
 
-def marker(version):
-    return f"<!-- release-train:requested-v{version} -->"
-
-
-def requested(pr, version):
-    return marker(version) in (pr["body"] or "").splitlines()
-
-
-def body(version, reason=""):
-    text = (
+def body(version):
+    return (
         f"Automated release train proposal for v{version}.\n\n"
-        "Review the version records, changelog and guest pin. The release train "
-        "rechecks this head and main before squash-merging."
+        "The train squash-merges this PR once 24 hours have passed since the last tag "
+        "and all checks pass. No review is required. Do not approve or merge it by hand.\n\n"
+        "To hold this PR, the release maintainer can request changes. "
+        'To pause scheduled releases, set `state = "paused"` in `ci/release-train.toml` '
+        "or set `RELEASE_TRAIN` to `paused`."
     )
-    if reason:
-        text += f"\n\n{marker(version)}\n{reason}"
-    return text
 
 
 def propose(pr, version):
+    fields = {"title": title(version), "body": body(version)}
     if pr is None:
-        created = bot_issues.api(
-            "pulls", "POST", title=title(version), body=body(version), head=BRANCH, base="main"
-        )
+        created = bot_issues.api("pulls", "POST", **fields, head=BRANCH, base="main")
         require(created["user"]["login"] == APP, "unexpected release PR author")
-    else:
-        # Keep the once-per-version request marker and its reason across refreshes.
-        content = pr["body"] if requested(pr, version) else body(version)
-        if pr["title"] != title(version) or pr["body"] != content:
-            bot_issues.api(f"pulls/{pr['number']}", "PATCH", title=title(version), body=content)
+    elif pr["title"] != fields["title"] or pr["body"] != fields["body"]:
+        bot_issues.api(f"pulls/{pr['number']}", "PATCH", **fields)
 
 
 def landing(number, enable):
@@ -295,17 +294,6 @@ def landing(number, enable):
         bot_issues.api(path + "/" + quote(LABEL, safe=""), "DELETE")
 
 
-def ask(pr, version, maintainer, reason):
-    path = f"pulls/{pr['number']}"
-    if not any(user["login"].casefold() == maintainer.casefold() for user in pr["requested_reviewers"]):
-        response = bot_issues.api(path + "/requested_reviewers", "POST", reviewers=[maintainer])
-        require(
-            any(u["login"].casefold() == maintainer.casefold() for u in response["requested_reviewers"]),
-            "review request was not accepted",
-        )
-    bot_issues.api(path, "PATCH", body=body(version, reason))
-
-
 def merge(pr):
     result = bot_issues.api(
         f"pulls/{pr.number}/merge",
@@ -314,4 +302,4 @@ def merge(pr):
         commit_title=f"{title(pr.version)} (#{pr.number})",
         sha=pr.head,
     )
-    require(result["merged"] is True, "GitHub did not merge the approved head")
+    require(result["merged"] is True, "GitHub did not merge the verified head")
