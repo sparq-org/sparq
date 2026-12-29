@@ -90,8 +90,8 @@ evidence hooks on the trait alone do not implement the protocol checks.
 Full disclosure, disclosed re-evaluation, TEE and zkVM share
 [canonical SELECT answers](../zk-query-proofs/references/authenticated-rdf-model.md#select-results).
 An absent time zone means UTC. Bags sort by projected terms and use bounded
-RDFC-1.0 for blank-node ties where the order could show. Read `_:b0`, `_:b1`, … as first occurrences
-in final row and column order. With `ORDER BY` in the underlying evaluator,
+RDFC-1.0 for blank-node ties that the positions of the nodes leave open. Read
+`_:b0`, `_:b1`, … as first occurrences in final row and column order. With `ORDER BY` in the underlying evaluator,
 rows tied on every key and differing only in blank nodes reveal the order of
 the credential's own labels. `verify` rejects malformed tables with
 `Rejection::ResultForm`. The exact method and compact zkRDF matches use the same row

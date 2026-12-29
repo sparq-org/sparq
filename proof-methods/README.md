@@ -97,8 +97,8 @@ anyone holding the request can check it, so it is transferable.
 
 The V5 methods and full disclosure use [canonical answers](../skills/zk-query-proofs/references/authenticated-rdf-model.md#select-results).
 A missing time zone means UTC. Unordered SELECT bags use term order and
-break blank-node ties with whole-table RDFC-1.0 labels where the order
-could show. With `ORDER BY`, rows
+break blank-node ties by where the nodes occur in the table, then with
+whole-table RDFC-1.0 labels. With `ORDER BY`, rows
 tied on every key that differ only in blank nodes follow the credential's
 own label order. That order is visible. Both forms number blank nodes from
 `_:b0` on first use in the final table.

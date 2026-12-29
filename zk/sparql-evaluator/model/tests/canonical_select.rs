@@ -108,98 +108,108 @@ fn every_row_has_a_cell_for_each_variable() {
     );
 }
 
+fn blank(name: impl Into<String>) -> Option<Term> {
+    Some(BlankNode::new(name).unwrap().into())
+}
+
+fn text(value: impl Into<String>) -> Option<Term> {
+    Some(Literal::new_simple_literal(value).into())
+}
+
+fn encode(
+    vars: &[&str],
+    rows: Vec<Vec<Option<Term>>>,
+    policy: &CanonicalizationPolicy,
+) -> Result<Vec<Vec<Option<String>>>, Rejected> {
+    let table = QueryResult {
+        vars: vars.iter().map(|v| Variable::new(*v).unwrap()).collect(),
+        rows,
+    };
+    canonical_select(table, &GraphPattern::default(), policy).map(|result| {
+        let CanonicalResult::Select { order, rows, .. } = result else {
+            panic!("expected SELECT")
+        };
+        assert_eq!(order, RowOrder::Bag);
+        rows
+    })
+}
+
+// Each capacity is too small for any table that needs the RDFC-1.0 issuer.
+fn tight() -> [CanonicalizationPolicy; 4] {
+    [(); 4].map(|()| CanonicalizationPolicy::default()).map({
+        let mut i = 0;
+        move |mut policy| {
+            let limit = match i {
+                0 => &mut policy.max_quads,
+                1 => &mut policy.max_input_bytes,
+                2 => &mut policy.max_hndq_calls,
+                _ => &mut policy.max_permutation_steps,
+            };
+            *limit = 1;
+            i += 1;
+            policy
+        }
+    })
+}
+
 #[test]
-fn only_ties_with_a_repeated_blank_node_require_rdfc_capacity() {
-    let encode = |second: &str, last: Option<&str>, policy: CanonicalizationPolicy| {
-        let row = |node: &str, text: &str| {
-            vec![
-                Some(Term::BlankNode(BlankNode::new(node).unwrap())),
-                Some(Term::Literal(Literal::new_simple_literal(text))),
-            ]
-        };
-        let table = QueryResult {
-            vars: ["x", "y"].map(|v| Variable::new(v).unwrap()).into(),
-            // A string sort of the intermediate RDFC table puts the IRI first.
-            rows: vec![
-                row("z", second),
-                vec![
-                    Some("<urn:i>".parse().unwrap()),
-                    last.map(|node| Term::BlankNode(BlankNode::new(node).unwrap())),
-                ],
-                row("a", "x"),
-            ],
-        };
-        canonical_select(table, &GraphPattern::default(), &policy)
+fn only_ties_that_positions_leave_open_require_rdfc_capacity() {
+    let encode = |second: &str, links: &[&str], policy: &CanonicalizationPolicy| {
+        // The IRI rows come last in canonical order and first in a string sort.
+        let mut rows = vec![vec![blank("z"), text(second)]];
+        for node in links {
+            rows.push(vec![Some("<urn:i>".parse().unwrap()), blank(*node)]);
+        }
+        rows.push(vec![blank("a"), text("x")]);
+        encode(&["x", "y"], rows, policy)
     };
-    let expected = |second: &str| CanonicalResult::Select {
-        variables: vec!["x".into(), "y".into()],
-        order: RowOrder::Bag,
-        rows: vec![
-            vec![Some("_:b0".into()), Some("\"x\"".into())],
-            vec![Some("_:b1".into()), Some(format!("\"{second}\""))],
-            vec![Some("<urn:i>".into()), None],
-        ],
+    let table = |rows: &[[&str; 2]]| {
+        rows.iter()
+            .map(|row| row.map(|cell| Some(cell.to_owned())).to_vec())
+            .collect::<Vec<_>>()
     };
-    // The two tied nodes differ: one occurs again in the last row. Renaming
-    // the nodes does not change the table.
-    let repeated = encode("x", Some("a"), Default::default()).unwrap();
-    assert_eq!(
-        encode("x", Some("z"), Default::default()),
-        Ok(repeated.clone())
-    );
-    assert_ne!(repeated, expected("x"));
-    for policy in [
-        CanonicalizationPolicy {
-            max_quads: 1,
-            ..Default::default()
-        },
-        CanonicalizationPolicy {
-            max_input_bytes: 1,
-            ..Default::default()
-        },
-        CanonicalizationPolicy {
-            max_hndq_calls: 1,
-            ..Default::default()
-        },
-        CanonicalizationPolicy {
-            max_permutation_steps: 1,
-            ..Default::default()
-        },
-    ] {
-        // Neither different rows nor ties between nodes that occur only once
-        // require the issuer.
-        assert_eq!(encode("y", None, policy.clone()), Ok(expected("y")));
-        assert_eq!(encode("x", None, policy.clone()), Ok(expected("x")));
-        assert!(
-            encode("x", Some("a"), policy.clone()).is_err(),
-            "{policy:?}"
-        );
+    let untied = table(&[["_:b0", "\"x\""], ["_:b1", "\"y\""]]);
+    let once = table(&[["_:b0", "\"x\""], ["_:b1", "\"x\""]]);
+    let one_link = table(&[["_:b0", "\"x\""], ["_:b1", "\"x\""], ["<urn:i>", "_:b1"]]);
+    for policy in &tight() {
+        assert_eq!(encode("y", &[], policy).as_ref(), Ok(&untied));
+        assert_eq!(encode("x", &[], policy).as_ref(), Ok(&once));
+        // The link tells the tied nodes apart, whichever label it has.
+        assert_eq!(encode("x", &["a"], policy).as_ref(), Ok(&one_link));
+        assert_eq!(encode("x", &["z"], policy).as_ref(), Ok(&one_link));
+        assert!(encode("x", &["a", "z"], policy).is_err(), "{policy:?}");
     }
+    let issued = encode("x", &["a", "z"], &Default::default());
+    assert!(issued.is_ok());
+    assert_eq!(issued, encode("x", &["z", "a"], &Default::default()));
 }
 
 #[test]
 fn many_unnamed_subjects_do_not_exhaust_the_issuer() {
-    let rows = |names: &mut dyn Iterator<Item = usize>| QueryResult {
-        vars: [Variable::new("x").unwrap()].into(),
-        rows: names
-            .map(|i| {
-                vec![Some(Term::BlankNode(
-                    BlankNode::new(format!("n{i}")).unwrap(),
-                ))]
-            })
-            .collect(),
+    // Each subject has the same type and address and its own name.
+    let subjects = |label: fn(usize) -> usize| {
+        let mut rows = Vec::new();
+        for i in 0..200 {
+            let subject = || blank(format!("n{}", label(i)));
+            rows.push(vec![subject(), text("type"), text("Person")]);
+            rows.push(vec![subject(), text("name"), text(format!("{i:03}"))]);
+            rows.push(vec![subject(), text("address"), blank("shared")]);
+        }
+        rows
     };
-    let encode =
-        |table| canonical_select(table, &GraphPattern::default(), &Default::default()).unwrap();
-    let CanonicalResult::Select { rows: cells, .. } = encode(rows(&mut (0..500))) else {
-        panic!("expected SELECT")
-    };
-    assert_eq!(cells.len(), 500);
-    assert_eq!(cells[499], [Some("_:b499".into())]);
-    assert_eq!(
-        encode(rows(&mut (0..500))),
-        encode(rows(&mut (0..500).rev()))
-    );
+    let vars = ["s", "p", "o"];
+    for policy in &tight() {
+        let expected = encode(&vars, subjects(|i| i), policy).unwrap();
+        assert_eq!(expected.len(), 600);
+        let mut rows = subjects(|i| 199 - i);
+        rows.reverse();
+        assert_eq!(encode(&vars, rows, policy), Ok(expected));
+
+        // Subjects that occur only once need no other row.
+        let once = |i: usize| vec![blank(format!("n{i}"))];
+        let rows = encode(&["s"], (0..500).map(once).collect(), policy).unwrap();
+        assert_eq!(rows[499], [Some("_:b499".to_owned())]);
+    }
 }
 
 #[test]

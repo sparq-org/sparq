@@ -268,8 +268,8 @@ paths.
 A receipt binds the pinned evaluator's result. V5 uses UTC when a date or
 dateTime has no time zone. An unordered SELECT keeps duplicates and sorts
 rows in [canonical term order](authenticated-rdf-model.md#select-results).
-Ties that differ solely in blank nodes need whole-table RDFC-1.0 if one of
-those nodes occurs more than once in the table.
+Where the nodes occur in the table orders rows that differ solely in blank
+nodes. Ties that this leaves between repeated nodes need whole-table RDFC-1.0.
 With `ORDER BY`, the guest compares key values, then projected terms. If
 all keys tie and only blank nodes differ, the credential's own labels decide
 the order. That order is visible in the journal. In both cases the guest

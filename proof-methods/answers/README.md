@@ -195,11 +195,12 @@ Full disclosure, disclosed re-evaluation, TEE and zkVM use the same
 [canonical results](../../skills/zk-query-proofs/references/authenticated-rdf-model.md#select-results).
 A missing time zone means UTC. Compare cells in projection order, with
 unbound first, then blank nodes, IRIs and literals. Compare N-Triples text
-within a kind, leaving blank labels empty. Ties that differ solely
-in blank nodes need the bounded RDFC-1.0 table encoding if one of those nodes
-occurs more than once in the table. A table beyond its limits is refused with
-`Rejection::Capacity`. In final row and
-column order, name each new blank node `_:b0`, `_:b1`, … and reuse that name.
+within a kind, leaving blank labels empty. Rows that differ solely
+in blank nodes are ordered by where those nodes occur in the table. Ties that
+this leaves between repeated nodes need the bounded RDFC-1.0 table encoding.
+A table beyond its limits is refused, with `Rejection::Capacity` by full
+disclosure and `Rejection::Credential` by the others. In final row and column
+order, name each new blank node `_:b0`, `_:b1`, … and reuse that name.
 The underlying evaluator also supports `ORDER BY`. If all keys tie and only
 blank nodes differ, the credential's own label order is visible.
 
