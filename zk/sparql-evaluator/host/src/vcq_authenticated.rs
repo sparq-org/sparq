@@ -174,7 +174,7 @@ pub const PARAMETER_SET: &str = "urn:sparq:vcq:params:risc0-authenticated-rdf:v5
 ///
 /// Declared separately from the V3 adapter's pin. Both guests use the same SDK
 /// and receipt kind; the method id, version and artifact pin tell them apart.
-pub const BACKEND_PIN: &str = "urn:sparq:vcq:backend:risc0-zkvm:3.0.6:succinct";
+pub const BACKEND_PIN: &str = "urn:sparq:vcq:backend:risc0-zkvm:3.2.0:succinct";
 /// Query dialect: SPARQL 1.2 under the pinned V5 engine snapshot.
 pub const QUERY_DIALECT: &str = "urn:sparq:vcq:dialect:sparq-sparql12-graph-results:v5";
 /// Query fragment; queries that the V3 static admission and

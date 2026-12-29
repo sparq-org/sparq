@@ -127,7 +127,7 @@ sparq-solid = { path = "../../crates/sparq-solid", optional = true }
 # Tauri boundary validates the serialized focus/shape nodes into typed RDF terms before it
 # calls sparq_forms::derive_form; neither dependency enters the default desktop build.
 oxrdf = { version = "0.3", features = ["rdf-12"], optional = true }
-sparq-forms = { path = "../../crates/sparq-forms", optional = true }
+sparq-forms = { path = "../../crates/sparq-forms", features = ["host"], optional = true }
 
 # [OPUS-4.8] sq-ixc3.13 — streaming decompression for the native disk loader: gzip + bzip2 +
 # zstd, the SAME codec matrix the CLI's `open_reader` handles (crates/sparq-cli/src/main.rs).
