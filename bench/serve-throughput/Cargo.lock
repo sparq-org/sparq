@@ -668,6 +668,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxrdfio"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "696223589ecbcab06b1a5df9b527dc25b0c656160cca38752fdb3878a5d3dd03"
+dependencies = [
+ "oxjsonld",
+ "oxrdf",
+ "oxrdfxml",
+ "oxttl",
+ "thiserror",
+]
+
+[[package]]
 name = "oxrdfxml"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -973,9 +986,16 @@ dependencies = [
 name = "serve-throughput-bench"
 version = "0.0.0"
 dependencies = [
+ "axum",
+ "oxrdf",
+ "oxrdfio",
+ "serde_json",
+ "sparesults",
  "sparq-core",
+ "sparq-engine",
  "sparq-server",
  "tokio",
+ "tower",
 ]
 
 [[package]]
@@ -1065,6 +1085,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparesults"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e13362decdcbeb3fefadff1631238c835c112027221e83d217cc5779f5a81c2"
+dependencies = [
+ "json-event-parser",
+ "memchr",
+ "oxrdf",
+ "quick-xml",
+ "thiserror",
+]
+
+[[package]]
 name = "sparq-core"
 version = "0.1.10"
 dependencies = [
@@ -1072,6 +1105,7 @@ dependencies = [
  "hashbrown",
  "memchr",
  "memmap2",
+ "oxiri",
  "oxjsonld",
  "oxrdf",
  "oxrdfxml",
@@ -1081,6 +1115,7 @@ dependencies = [
  "rustc-hash",
  "same-file",
  "sparq-jsonld",
+ "sparq-spargebra",
  "winapi-util",
  "windows-sys",
 ]
@@ -1159,7 +1194,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-spargebra"
-version = "0.4.6"
+version = "0.4.8"
 dependencies = [
  "oxilangtag",
  "oxiri",

@@ -77,6 +77,7 @@ All features are **off by default**. The crate is `forbid(unsafe_code)`.
 - `crates/sparq-fedclient` — the streaming federation client (epic sq-dnko) that
   discovers remote source capabilities, calls `select_sources` + `plan_bgp`, and
   streams results back over the HTTP transport.
+- `crates/sparq-fedplan-wasm` — the planner in the browser: JSON in, JSON out.
 - `AGENTS.md` — contributing guidelines.
 
 ## License

@@ -494,10 +494,15 @@ since:
     mapping binds, so a position term carries **no** name bytes (the header bit IS the name),
     and a 1-byte kind tag distinguishes IRI / blank / literal so the bare lexical bytes follow
     length-prefixed with **no** `<>`/`""` framing. A binding over an arbitrary (non-position)
-    variable name still round-trips losslessly via an overflow EXTRA section, and the binary
-    wire carries literals with embedded `=`, whitespace, or newlines that the one-mapping-
-    per-line text wire cannot represent (the text writer drops a non-position variable — it
-    has no brTPF slot). The container leads with a 4-byte magic (`BINARY_MAGIC`, ASCII `bTPF`)
+    variable name still round-trips losslessly via an overflow EXTRA section. The text writer
+    takes the `FragPattern` too: a binding maps variable names to terms, and the pattern says
+    which positions those variables hold. It returns an empty block when a binding shares no
+    variable with the pattern, because such a block does not restrict the fragment.
+    For such bindings `BrTpfSource::solutions` sends one unbound request. It leaves out
+    bindings that give the predicate a literal or a blank node, sends nothing when none is
+    left, and always returns each distinct match once. The text
+    grammar itself is `sparq_engine::brtpf`, which the server's parser also uses. The binary
+    container leads with a 4-byte magic (`BINARY_MAGIC`, ASCII `bTPF`)
     + a 1-byte `BINARY_VERSION` so a future revision is detectable, and `decode_bindings`
     validates every length against the remaining input, so a truncated / bad-magic / bad-
     version / bad-kind / varint-overflow buffer is a clean `WireError`, never a panic or OOB
@@ -575,6 +580,16 @@ blocking drain is killed by `scatter_pool_join_blocks_until_all_jobs_complete`.)
 equivalents are noted, not asserted on — a test that "kills" an equivalent mutant would be vacuous.
 
 **Test-quality note — the mutation ratchet for `sparq-fedplan` is measured features-ON (`sq-3dyje.7`).** The entire `sparq-fedplan` surface (and every `#[cfg(test)]` block) is `#[cfg(feature = "fedplan")]`-gated, so `cargo-mutants` MUST run with `--features fedplan,adaptive-replan` — a features-off run builds an empty crate and every mutant trivially survives (the committed 534-surviving / 0-caught baseline was this feature-OFF artefact, mirroring the `sparq-fedclient` / `sparq-canon` / `sparq-prov` quirk). Six externally-authored tests in `crates/sparq-fedplan/tests/mutation_kill_assertions.rs` pin additional observable decisions: `plan_bgp` refuses an empty BGP with a non-empty selection slice (`pattern.rs:114`); `diverges()` requires STRICTLY greater than `k × estimate` in both directions — `o == k*e` and `e == k*o.max(1)` do NOT trigger (two `>=` mutants killed via `AdaptiveExecutor::maybe_replan` on a 3-arm star BGP after one `advance()`, ensuring `remaining.len() >= 2` so the short-circuit guard is not hit); `evict_stale(0.0)` evicts sources with age > 0 without short-circuiting (`< 0.0` guard fires only for negative max_age, killed by `<= 0.0` mutant); and `iri_eq` correctly excludes non-`scs:CharacteristicSet` rdf:type triples from the char-set classification (`descriptor.rs:431`, killed by `→ true` mutant). The spill budget and victim choice of `StreamJoin`, the key and spill-line formats, and the greedy order, hysteresis and re-plan budget of the planners are pinned in the modules' own tests. Loops that take one step per pattern are counted `for` loops, so a wrong step cannot make them endless. One known equivalent mutant is left: `cand < *bp` → `cand <= *bp` in `plan_suffix_greedy`, where the two indices are never equal. Run a sweep under a memory limit (`ulimit -d`, as the nightly job does): a mutant of `AdaptiveExecutor::advance` can make a caller's loop allocate without end.
+
+## In the browser
+
+`crates/sparq-fedplan-wasm` compiles `select_sources` + `plan_bgp` to a separate WebAssembly
+bundle with one stateless call, `FederationPlanner.explain(requestJson)`. It takes declared
+descriptors, triple patterns and plan options as JSON, and returns the selection and the join
+plan as JSON. It never contacts an endpoint or executes a plan. Its
+[README](../../crates/sparq-fedplan-wasm/README.md) lists the fields and limits; the federation
+demo on the site's `/capabilities` page runs it. Build it with `npm run build:fedplan-wasm` in
+`js/`.
 
 ## Deferred (NOT here)
 

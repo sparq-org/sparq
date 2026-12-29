@@ -121,6 +121,21 @@
       "threshold": 0.02,
       "mode": "auto"
     },
+    "disk_index_bytes_per_triple": {
+      "floor": 86,
+      "threshold": 0.0,
+      "mode": "auto"
+    },
+    "comp_disk_index_bytes_per_triple": {
+      "floor": 46,
+      "threshold": 0.0,
+      "mode": "auto"
+    },
+    "op_allocs_total": {
+      "floor": 77526,
+      "threshold": 0.01,
+      "mode": "auto"
+    },
     "wasm_bundle_bytes": {
       "floor": 1680545,
       "threshold": 0.02,

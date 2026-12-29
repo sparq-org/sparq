@@ -45,7 +45,7 @@ const { docs, tokens, heapBytes, hasPositions } =
 
 ## ✨ Features
 
-- **Stateless one-shot entry points.** Each call parses the document, builds the
+- **Stateless one-shot search.** Each `TextSearch` call parses the document, builds the
   index over it, runs the request, and returns a string — the JS side never holds a
   long-lived index handle. `format` is one of `"turtle"`, `"ntriples"`, `"nquads"`,
   `"trig"` (named graphs folded into the default graph, so the index covers every
@@ -62,6 +62,11 @@ const { docs, tokens, heapBytes, hasPositions } =
   bundle can reuse the same engine the lean bundle ships. Output for `query` is
   canonical SPARQL 1.1 JSON via the engine's tested `to_sparql_json` path; this bundle
   owns no result-serialisation code of its own.
+- **Editor completion.** `new TermCompletion(data, format)` indexes a document's IRIs and
+  labels and keeps the index; `complete(prefix, limit, languages, maxEdits)` returns the
+  entities the document uses most as JSON
+  `[{"iri","kind","label"?,"lang"?,"edits"}]`, one row each. Call `free()` when the
+  document changes. The workbench's SPARQL editor uses it.
 - **Single-threaded + pure-Rust.** No `rayon`. The tokenizer's `unicode-segmentation`
   dependency (UAX #29 word segmentation) compiles to `wasm32-unknown-unknown` with
   zero transitive deps. The **index-build memory** is the consideration the design
@@ -84,7 +89,7 @@ const { docs, tokens, heapBytes, hasPositions } =
   ```
 
 - **Status** — this crate delivers the wasm-compatibility changes, the `TextSearch`
-  entry points (`query` + `indexStats`), and a headless `wasm-pack test --node` smoke
+  entry points (`query` + `indexStats`), `TermCompletion`, and a headless `wasm-pack test --node` smoke
   suite. The Pages workflow builds it (`npm run build:text-wasm`) and the site's
   `sync-wasm` script serves it on `/surface/full-text`; it has no npm package of its own.
 - **Contribute** — [`AGENTS.md`](../../AGENTS.md).
