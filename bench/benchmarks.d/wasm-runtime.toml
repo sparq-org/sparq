@@ -1,0 +1,13 @@
+[[benchmark]]
+id          = "wasm-runtime"
+name        = "WebAssembly load and query under Node"
+category    = "query"
+measures    = "wasm_load_<format>_ns_per_triple for N-Triples and Turtle, wasm_query_<shape>_us for a three-pattern star and an age filter"
+invoke      = "bash scripts/ci-bench.sh"
+source      = "bench/wasm-compare/series.mjs, bench/wasm-compare/browser/workload.mjs, scripts/ci-bench.sh"
+dataset     = "5,000 generated entities per format. Queries use the Turtle store. Every load and answer is checked for exact cardinality."
+quiet_box_sensitive = true
+pinning     = "The stripped release-wasm size artifact, one Node client, one warmup and median of five runs. Missing Node or wasm32-unknown-unknown skips the timings with a diagnostic."
+records_to  = "bench-results.json via scripts/ci-bench.sh (full run, trend only)"
+featured    = false
+status      = "ok"

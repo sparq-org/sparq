@@ -26,7 +26,7 @@ bench/ac/run.sh --sf 10
 The runner streams a per-suite TSV table (`suite<TAB>lane<TAB>model<TAB>status<TAB>detail`)
 plus a pass/fail/skip summary, and is **fail-closed**: any W1/W2/W3 mismatch against the
 by-construction oracle makes the driver exit non-zero, and `run.sh` propagates that exit.
-It is also registered as the `ac-oracle` suite in `bench/benchmarks.toml` and runs under
+It is also registered as the `ac-oracle` suite (`bench/benchmarks.d/ac-oracle.toml`) and runs under
 `scripts/bench/run-all-benchmarks.sh --only ac-oracle`.
 
 ## Lanes

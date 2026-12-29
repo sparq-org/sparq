@@ -1,0 +1,103 @@
+[[benchmark]]
+id          = "cli-bench-suite"
+name        = "CLI query-suite runner (count/materialize/json)"
+category    = "query"
+measures    = "per-query rows + min-of-iters latency (microseconds); TSV name<TAB>rows<TAB>micros"
+invoke      = "cargo build -p sparq-cli --release && ./target/release/sparq-cli bench <data-file> <turtle|ntriples|nquads|trig> <queries-dir> [iters=5] [count|materialize|json]"
+source      = "crates/sparq-cli/src/main.rs (cmd_bench, run_query_suite)"
+dataset     = "any RDF file + a directory of *.rq; used by the QLever/selective/u64 harnesses"
+quiet_box_sensitive = true
+pinning     = "dataset + query dir; mode (count vs materialize vs json) must match when comparing"
+records_to  = "stdout (TSV)"
+status      = "ok"
+
+[[benchmark]]
+id          = "cli-bench-mmap"
+name        = "Out-of-core (mmap) query-suite runner"
+category    = "query"
+measures    = "open time, committed heap, per-query min-of-iters latency over a memory-mapped on-disk index"
+invoke      = "./target/release/sparq-cli bench-mmap <index-dir> <queries-dir> [iters=5] [count|materialize|json] [decompress]"
+source      = "crates/sparq-cli/src/main.rs (cmd_bench_mmap)"
+dataset     = "an index dir built by `save`/`build` (see ingest entries); query dir of *.rq"
+quiet_box_sensitive = true
+pinning     = "index dir + query dir; OS page cache state affects cold/warm — run cold for first-touch numbers"
+records_to  = "stdout (TSV); used in bench/qlever-baselines.md mmap comparison"
+status      = "ok"
+
+[[benchmark]]
+id          = "cli-ingest"
+name        = "Ingestion throughput probe (parse|intern|full)"
+category    = "ingest"
+measures    = "M triples/s for decompress+parse (parse), +dict intern (intern), +6-permutation build (full); extrapolation to full Wikidata truthy (~8B)"
+invoke      = "./target/release/sparq-cli ingest <file[.gz|.bz2|.zst]> [parse|intern|full] [max_millions]"
+source      = "crates/sparq-cli/src/main.rs (cmd_ingest)"
+dataset     = "any N-Triples (optionally gz/bz2/zst); typically a Wikidata truthy slice (gitignored)"
+quiet_box_sensitive = true
+pinning     = "input file + mode + cap; codec (zstd ~12x faster decode than bz2)"
+records_to  = "stdout summary; analysis research/fast-ingestion.md, research/wikidata-ingestion-benchmark.md"
+status      = "ok"
+
+[[benchmark]]
+id          = "cli-save-build"
+name        = "Index persist (save) + external-memory build"
+category    = "ingest"
+measures    = "build/persist wall-clock; external-memory build bounds peak RSS for >RAM datasets (dict-spill optional)"
+invoke      = "./target/release/sparq-cli save <data> <format> <dir> [compressed]   # in-RAM build+persist\n./target/release/sparq-cli build <file[.gz|.bz2|.zst]> <format> <dir> [chunk_millions=16]   # external-memory"
+source      = "crates/sparq-cli/src/main.rs (cmd_save, cmd_build, cmd_recompress)"
+dataset     = "any RDF file; output is an on-disk index dir queryable via query-mmap/bench-mmap"
+quiet_box_sensitive = true
+pinning     = "chunk_millions (run size); SPARQ_DICT_SPILL=1 + SPARQ_DICT_SPILL_BUDGET_MB for spill; output is byte-identical regardless of chunk"
+records_to  = "stderr timing; research/external-dictionary.md"
+status      = "ok"
+
+[[benchmark]]
+id          = "cli-bench-remap"
+name        = "Dict-remap gather micro-benchmark (per-ISA prefetch)"
+category    = "ingest"
+measures    = "M triples/s for the latency-bound dictionary-id remap gather; prefetch on vs off delta"
+invoke      = "./target/release/sparq-cli bench-remap [n_triples=20000000] [dict_size=50000000] [iters=5]   # run again with SPARQ_NO_PREFETCH=1 for the delta"
+source      = "crates/sparq-cli/src/main.rs (cmd_bench_remap); sparq_core::bench_remap"
+dataset     = "synthesized id arrays (no file); sizes are the args"
+quiet_box_sensitive = true
+pinning     = "n_triples, dict_size, iters; SPARQ_NO_PREFETCH toggles the variable under test"
+records_to  = "stdout (TSV line); per-ISA validation feeds research/hw-bench-results.md"
+status      = "ok"
+
+[[benchmark]]
+id          = "cli-probe-compress"
+name        = "Permutation-index compression probe (measure-first)"
+category    = "compression"
+measures    = "B/triple: raw vs lexicographic-delta+LEB128-varint vs gzip; +block-directory random-access overhead; decode-cost M/s"
+invoke      = "./target/release/sparq-cli probe-compress <perm-file>"
+source      = "crates/sparq-cli/src/main.rs (cmd_probe_compress)"
+dataset     = "a single saved permutation index file (12 B/row [u32;3]); from a `save` dir"
+quiet_box_sensitive = false  # byte-counts are deterministic; the M/s scan figures are not
+pinning     = "the perm file is the pin"
+records_to  = "stdout; research/compressed-perms-verdict.md, research/term-index-compression.md"
+status      = "ok"
+
+[[benchmark]]
+id          = "cli-compare-compress"
+name        = "Raw vs block-compressed index footprint + query latency"
+category    = "compression"
+measures    = "in-RAM index footprint raw vs compressed (MB, B/triple, % of raw), encode time; optional query latency raw vs compressed"
+invoke      = "./target/release/sparq-cli compare-compress <data-file> <format> [<sparql>]"
+source      = "crates/sparq-cli/src/main.rs (cmd_compare_compress)"
+dataset     = "any RDF file (loaded raw then re-encoded compressed in-process)"
+quiet_box_sensitive = true  # footprint is deterministic; query latency arm is quiet-box-sensitive
+pinning     = "dataset + optional query"
+records_to  = "stdout; research/compressed-perms-verdict.md, research/dict-compression-measured.md"
+status      = "ok"
+
+[[benchmark]]
+id          = "cli-scaling"
+name        = "Per-subsystem parallel scaling sweep"
+category    = "scaling"
+measures    = "best ms, speedup, parallel efficiency (speedup / thread-ratio) per subsystem (load + each query) across a thread-count sweep"
+invoke      = "./target/release/sparq-cli scaling <data-file> <format> <queries-dir> [threads=1,2,4,8,...] [iters=3]   # many-core box: 1,2,4,8,16,32,64,128,192"
+source      = "crates/sparq-cli/src/main.rs (cmd_scaling)"
+dataset     = "any RDF file + query dir; rayon pool sized per sweep point"
+quiet_box_sensitive = true
+pinning     = "dataset + query dir + thread list; must be the ONLY load on the box (it owns all cores)"
+records_to  = "stdout (TSV subsystem/threads/best_ms/speedup/efficiency)"
+status      = "ok"

@@ -68,6 +68,7 @@ pub struct Lifecycle {
     pub(crate) crypt_stop: std::sync::atomic::AtomicBool,
     held: std::sync::atomic::AtomicBool,
     /// The backend has stopped for good: every later operation fails until the process restarts.
+    #[cfg(not(target_arch = "wasm32"))]
     stopped: std::sync::atomic::AtomicBool,
     /// Keys owned by an in-flight write or by the sweep, one at a time. A leaf
     /// lock: taken for one set operation, never across an await or with the
@@ -171,6 +172,7 @@ impl Lifecycle {
 
     /// Whether the backend has stopped for good: readiness then reports 503, so an operator or
     /// load balancer replaces the instance.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn has_stopped(&self) -> bool {
         self.stopped.load(std::sync::atomic::Ordering::Acquire)
     }

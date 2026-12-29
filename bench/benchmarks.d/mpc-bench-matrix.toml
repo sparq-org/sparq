@@ -1,0 +1,30 @@
+# sq-ncvq.12 (drift catch-up A) — sparq-mpc in-process counting-tier
+# bench matrix. Closes the bench-missing drift item for sparq-mpc by registering
+# the EXISTING example harness (it pre-dated the registry). HONESTY: this is the
+# single-process counting tier — MODELLED communication (bytes/party, rounds,
+# multiplications) + the per-cell ACTUAL security guarantee, NOT measured network
+# cost (the multi-process transport is examples/mpc_net_bench.rs; LAN/WAN netem +
+# EC2 scale-out are separate beads sq-tg6b / sq-hoaj). The correctness gates that
+# co-run the REAL primitives need the seedable simulation RNG (insecure-test-rng,
+# OFF by default — the feature name is the warning; it only makes the SIMULATION
+# reproducible, never a production claim).
+[[benchmark]]
+id          = "mpc-bench-matrix"
+name        = "sparq-mpc (security-model × N × query-class) modelled-cost matrix"
+category    = "query"
+measures    = "Modelled bytes, rounds, multiplications and openings for sums, hidden equi-joins, shuffles, sorts and bounded paths. The sum and join include checked variants and modelled times per network profile. The table and JSON report the backend security descriptor for each operator."
+invoke      = "cargo run -p sparq-mpc --example mpc_bench_matrix [--features insecure-test-rng] [-- --json]   # The feature adds correctness checks for sums, joins, shuffles and sorts unless --json is set."
+source      = "crates/sparq-mpc/examples/mpc_bench_matrix.rs (in-process counting tier); crates/sparq-mpc/examples/mpc_net_bench.rs (multi-process MEASURED network tier, driver for the sibling mpc_party); crates/sparq-mpc/src/bench.rs (run_matrix + correctness gates)"
+dataset     = "synthetic in-process (capped scales: join_scale=6, shuffle_scale=16) — the counting tier needs no external data"
+quiet_box_sensitive = false  # modelled bytes/rounds/mults are DETERMINISTIC (counting tier); only mpc_net_bench's wall-clock is timing
+pinning     = "DEFAULT_PARTIES {2,3,5,7}, join/shuffle scales fixed in the example; correctness-gate seed 0x5347585140D5043... fixed under insecure-test-rng (simulation reproducibility only, NEVER a production claim)"
+records_to  = "stdout (human table + JSON schema); research/mpc design record §5"
+status      = "ok"
+# sq-5o5.8: trend-only DISPOSITION (featured = false). This is a
+# DETERMINISTIC MODELLED-cost counting tier (bytes/rounds/mults), NOT a measured
+# wall-clock competitor card — promoting a head-to-head perf card would be
+# inappropriate (modelled, not measured). The mpc metrics route to the MPC capability
+# family on the dashboard as a trend row. HONESTY: MPC here is semi-honest-only and
+# the ZK estate is NOT externally audited — any dashboard text stays caveated and the
+# privacy-claims CI gate must pass. `featured = false` is the documented escape hatch.
+featured    = false

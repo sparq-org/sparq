@@ -11,7 +11,7 @@ repository.workspace = true
 homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Native, dependency-free W3C JSON-LD 1.1 document pipeline for sparq (Json AST + error registry + processing options + deny-by-default document loader)"
+description = "Native W3C JSON-LD 1.1 document pipeline for sparq, dependency-free by default, with optional HTML input and oxrdf quad output"
 readme = "README.md"
 # Native document algorithms are implemented; only the high-level `api` facade
 # remains a documented placeholder. Publication is required by
@@ -33,12 +33,14 @@ test = true
 
 [features]
 default = []
+oxrdf = ["dep:oxrdf"]
 # Reuse self-contained local and scoped contexts applied to a populated active context.
 context-cache = []
 # HTML script extraction is opt-in; native JSON processing and lean wasm stay dependency-free.
 html = ["dep:html5ever", "dep:quick-xml"]
 
 [dependencies]
+oxrdf = { workspace = true, optional = true }
 html5ever = { version = "0.40.1", optional = true }
 quick-xml = { version = "0.41", default-features = false, optional = true }
 

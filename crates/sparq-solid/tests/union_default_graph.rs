@@ -2,11 +2,10 @@
 //! empty-default + union-default-graph opt-in** through the REAL `PodStore` read path, per
 //! the *Access-Controlled SPARQL Query over a Solid Pod* Editor's Draft (`jeswr/solid-sparql-query`).
 //!
-//! This is the DEFAULT behaviour (issue #1546: "spec compliant - empty by default"), so this
-//! suite runs on the default build. It is gated OFF only under the `legacy-union-default-graph`
-//! escape hatch, whose mirror-image union-always behaviour is asserted by the legacy-gated
-//! tests in `tests/e2e.rs` and `tests/hardening.rs`.
-#![cfg(not(feature = "legacy-union-default-graph"))]
+//! This is the DEFAULT behaviour (issue #1546: "spec compliant - empty by default"). A query
+//! that asks for the union gets the same answer under the `legacy-union-default-graph` escape
+//! hatch, so only the tests of a query that does not ask are gated off there. Their union-always
+//! mirror image is in the legacy-gated tests of `tests/e2e.rs` and `tests/hardening.rs`.
 
 use sparq_core::Graph;
 use sparq_solid::fixture::{wac_fixture, ALICE, CAROL};
@@ -28,6 +27,7 @@ fn carol() -> Session<'static> {
 
 // The bare default-graph title probe; the hand-computed union counts (matching tests/e2e.rs)
 // are alice=599, carol=407, anon=144.
+#[cfg(not(feature = "legacy-union-default-graph"))]
 const BARE: &str = "SELECT ?title WHERE { ?s <https://ex.dev/ns#title> ?title }";
 
 /// Opt into the union default graph: `FROM <reserved>` on an otherwise-bare query.
@@ -37,6 +37,7 @@ fn opt_in(body: &str) -> String {
 
 /// Draft §4: "default graph: empty, always, unless the query explicitly requests otherwise".
 /// A bare default-graph pattern with NO opt-in matches nothing — for every session.
+#[cfg(not(feature = "legacy-union-default-graph"))]
 #[test]
 fn bare_default_graph_pattern_is_empty_without_opt_in() {
     let s = store();
@@ -63,6 +64,7 @@ fn union_default_opt_in_reproduces_authorized_union() {
 /// The opt-in is PER-REQUEST: it is a pure function of the query's dataset clause and leaves
 /// no state on the store/session. Interleaving opt-in and bare queries on the SAME store and
 /// session never leaks the union view into a subsequent bare request.
+#[cfg(not(feature = "legacy-union-default-graph"))]
 #[test]
 fn opt_in_is_per_request_with_no_state_leak() {
     let s = store();
@@ -158,6 +160,7 @@ fn near_miss_iri_does_not_enable_union_fail_closed() {
 /// The opt-in is honoured on ALL read entry points, and the empty-default is a genuine
 /// non-disclosure property at the aggregate level too (draft §5): a COUNT over a bare
 /// pattern is 0 without the opt-in.
+#[cfg(not(feature = "legacy-union-default-graph"))]
 #[test]
 fn ask_json_and_aggregate_honour_opt_in() {
     let s = store();
@@ -349,6 +352,7 @@ fn union_reaches_exists_in_every_expression_position() {
 }
 
 /// Without the reserved IRI, dataset clauses keep their SPARQL 1.1 meaning.
+#[cfg(not(feature = "legacy-union-default-graph"))]
 #[test]
 fn dataset_clauses_without_the_reserved_iri_are_unchanged() {
     let s = small_store();

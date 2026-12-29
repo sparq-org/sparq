@@ -640,7 +640,8 @@ fn is_canonical_integer(raw: &str) -> bool {
 }
 
 fn double(number: f64) -> String {
-    let scientific = format!("{number:.15E}");
+    // Zero has no sign here: only a value below 0 gets one.
+    let scientific = format!("{:.15E}", number + 0.0);
     let (mantissa, exponent) = scientific.split_once('E').unwrap();
     let mantissa = mantissa.trim_end_matches('0');
     let mantissa = if mantissa.ends_with('.') {

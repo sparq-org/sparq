@@ -113,21 +113,16 @@ tower = "0.5"
 # on-disk indexes); without it only the in-memory path is available. The default `parallel` feature
 # rides along (parallel index build).
 # Declared for native targets below; the wasm profile uses the in-memory store doubles.
-# RDF parse/serialise: oxttl (Turtle/N-Triples) + oxjsonld (JSON-LD ↔ RDF), via oxrdf model (spike §4).
-# The WORKSPACE dep set (which enables `rdf-12`): the sparq workspace unifies `rdf-12` into oxrdf/
-# oxttl in any `--workspace` build anyway, so this crate takes it unconditionally and handles the
-# quoted-triple variants explicitly (rejected fail-closed in the N3 Patch surface, `sparq-n3-patch`).
+# RDF 1.2 terms and Turtle/N-Triples parsing and writing. The WORKSPACE dep set enables `rdf-12`;
+# the N3 Patch surface (`sparq-n3-patch`) rejects quoted triples fail-closed.
 oxrdf.workspace = true
 oxttl.workspace = true
 # The Solid N3 Patch parser and `solid:where` solver sparq-server also uses. Its own
 # dependencies are the two crates above and `sparq-jsonld`, which this crate already has, so it adds
 # no other crate to the native or the wasm graph.
 sparq-n3-patch = { path = "../sparq-n3-patch" }
-oxjsonld.workspace = true
-# Dependency-free JSON-LD crate, on every target: `check_untrusted_jsonld` bounds a JSON-LD
-# body's recursion before `oxjsonld` parses it, and the native storage description frames its
-# output with it.
-sparq-jsonld = { path = "../sparq-jsonld" }
+# JSON-LD input checks and quad conversion on every target, plus storage description framing.
+sparq-jsonld = { path = "../sparq-jsonld", features = ["oxrdf"] }
 # Async trait support for the Store / SparqClient / BlobStore seams.
 async-trait = "0.1"
 bytes = "1"

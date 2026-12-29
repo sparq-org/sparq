@@ -1,0 +1,15 @@
+# sq-7iai (design research/capability-benchmark-program.md §3.1) — the SHACL VALIDATION
+# suite: the cleanest competitor surface (Jena-SHACL / pySHACL run the identical data x shapes pair).
+[[benchmark]]
+id          = "shacl-validate-bench"
+crates      = ["sparq-shacl"]
+name        = "SHACL validation — LUBM ABox x 5 hand-authored shape graphs"
+category    = "query"
+measures    = "per-workload validate time (us) for the 5 committed shape graphs (cardinality, datatype_range, class_nodekind, node_paths, sparql_constraint) over the LUBM(1) ABox. run.sh carries a HARD self-asserting gate on each workload's violations (report.results.len()), conforms (0/1) and focus_nodes vs expected.tsv (deterministic at the pinned corpus+shapes; exit 1 on drift). The W3C core pass-count ratchet (98/98) lives in crates/sparq-shacl/tests/w3c_core.rs (BASELINE_PASS, only-tightens). Timing is ADVISORY (mode:noise, trend-only)"
+invoke      = "cargo build --release -p sparq-shacl --example bench_shacl && bench/shacl/run.sh   # self-contained: reuse the LUBM(1) ABox (bench/shacl/gen.sh -> bench/lubm/gen.sh), validate x shapes/*.ttl, assert expected.tsv; CI runs it via scripts/ci-bench.sh -> shacl_<workload>_validate_us"
+source      = "bench/shacl/{gen.sh,run.sh,shapes/*.ttl,expected.tsv,README.md}; crates/sparq-shacl/examples/bench_shacl.rs (the G1 TSV-emitting runner); scripts/ci-bench.sh (shacl hook); competitors bench/competitors.json (jena-shacl/pyshacl/rdf-validate-shacl via scripts/bench-adapters/) + the same-box comparison harness scripts/bench/shacl-same-box.sh (sq-7d3dj.33; canonical-competitor-results-shaped envelopes; first read research/shacl-baseline-2026-07.md)"
+dataset     = "REUSES the LUBM(1) ABox (-univ 1 -seed 0, ~103k N-Triples, sha256-pinned UBA generator; see the lubm entry) as the SHACL data graph, x 5 hand-authored shape graphs committed under bench/shacl/shapes/. The shapes' violation counts are deterministic constants at the pinned corpus (each independently cross-checked against the raw ABox; see bench/shacl/expected.tsv). gitignored+regenerable corpus (/tmp/lubm); shapes are committed"
+quiet_box_sensitive = true  # wall-clock validate/load time trend-only, NOT in scripts/perf-gate.py; the violations/conforms/focus_nodes diff IS a hard correctness gate (deterministic, load-robust)
+pinning     = "LUBM(1) -univ 1 -seed 0 (the ABox PIN; shapes + expected.tsv bind to it); shapes/*.ttl committed verbatim; sparq-shacl does NOT dedup results across traversal routes, so cross-engine #violations comparison uses PER-ENGINE expected counts (scripts/bench-adapters/cross_check_shacl.sh), not the single sparq constant"
+records_to  = "stdout (TSV); CI emits shacl_<workload>_validate_us into benchmark-data (dev/bench) via scripts/ci-bench.sh; deterministic gates in bench/shacl/expected.tsv"
+status      = "ok"

@@ -1,0 +1,12 @@
+[[benchmark]]
+id          = "zk-trace-overhead"
+name        = "zk-trace per-operator capture overhead criterion bench"
+category    = "zk"
+measures    = "traced (recorder armed+drained) vs untraced latency + overhead ratio, per plan shape (bgp star/chain/triangle, filter, optional, union, distinct, count)"
+invoke      = "cd bench/zk-trace && cargo bench"
+source      = "bench/zk-trace/{Cargo.toml,README.md}, benches/trace_overhead.rs (group trace/<n>entities)"
+dataset     = "synthetic social graph, 100 and 1000 entities (~9 triples/entity), generated in-bench"
+quiet_box_sensitive = true
+pinning     = "standalone cargo project; sparq-engine built WITH the non-default `zk` feature; baseline 2026-06-13 M-series"
+records_to  = "criterion output; baseline table in bench/zk-trace/README.md"
+status      = "ok"

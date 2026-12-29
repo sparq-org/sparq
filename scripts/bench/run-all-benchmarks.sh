@@ -8,7 +8,7 @@
 # finished is on disk for the next session.
 #
 # Catalog: every suite is enumerated in the CATALOG table below (--list prints it), each
-# mapped to its bench/benchmarks.toml registry id(s). Suites whose external dependency is
+# mapped to its bench/benchmarks.d/ registry id(s). Suites whose external dependency is
 # missing (QLever, EYE, nargo/bb, a GPU, an EC2 budget, an LLM agent) are SKIPPED with a
 # recorded reason, never silently dropped. One red suite never kills the run.
 #
@@ -60,7 +60,7 @@ export ROOT CLI GEN
 #   tier: fast (< ~2 min each once built) | standard | heavy | external
 #   external = cannot run unattended on this box; ALWAYS skipped with a recorded
 #   reason (the reason documents how to run it manually).
-# Registry ids reference bench/benchmarks.toml (the machine-readable catalog).
+# Registry ids reference bench/benchmarks.d/ (the machine-readable catalog).
 # ---------------------------------------------------------------------------
 CATALOG=(
   "build-core|fast|5400|8|-|release build of sparq-cli + sparq-bench (prerequisite for most suites)"
@@ -452,7 +452,7 @@ list_catalog() {
     [ "$registry" != "-" ] && printf '%-24s %-9s %8s %7s    registry: %s\n' "" "" "" "" "$registry"
   done
   echo
-  echo "catalog: ${#CATALOG[@]} suites; registry: bench/benchmarks.toml (75 entries); human guide: bench/CATALOG.md"
+  echo "catalog: ${#CATALOG[@]} suites; registry: bench/benchmarks.d/; human guide: bench/CATALOG.md"
 }
 
 # ---------------------------------------------------------------------------

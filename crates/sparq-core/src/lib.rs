@@ -66,6 +66,8 @@ mod metered;
 mod named_index;
 #[cfg(test)]
 mod named_index_tests;
+#[cfg(test)]
+mod numeric_gate_tests;
 mod named_slot;
 pub use named_slot::NamedGraph;
 #[cfg(all(test, feature = "mmap"))]
@@ -148,16 +150,14 @@ pub struct Graph {
     exact_temporals: std::sync::OnceLock<rustc_hash::FxHashMap<Id, temporal::ExactCacheCell>>,
     /// (sq-lr2ii) Memoised guard against the engine's f64 sargable-FILTER fast
     /// path deciding a comparison wrongly for an f64-inexact decimal or an uncached
-    /// valid exact numeric. The low two bits encode `0` = not computed, `1` = safe,
-    /// `2` = unsafe (decline pushdown). The upper bits hold the highest dictionary ID
-    /// proved safe. Packing both into one atomic gives forks a consistent snapshot,
-    /// even while another reader initializes the memo. A safe memo checks only appended
-    /// IDs on growth; an unsafe verdict is sticky because terms are never removed.
-    /// Interior-mutable so a shared `&Graph` can populate this correctness gate.
-    decimal_needs_exact_comparison: std::sync::atomic::AtomicU64,
-    /// Whether the graph holds any `xsd:float` literal (`0` = not computed,
-    /// `1` = absent, `2` = present); reset on dictionary growth. Filled lazily by
-    /// [`has_float_literal`](Self::has_float_literal).
+    /// valid exact numeric. `0` = not computed, `1` = safe, `2` = unsafe (decline
+    /// pushdown). Known from construction ([`gate_memo`]) unless the numeric cache was
+    /// read from a file that does not record it; then the first use scans, through a
+    /// shared `&Graph`. A known verdict always covers the whole dictionary: growth checks
+    /// the appended IDs, and an unsafe verdict is sticky because terms are never removed.
+    decimal_needs_exact_comparison: std::sync::atomic::AtomicU8,
+    /// Whether the graph holds any cached `xsd:float` literal, encoded and maintained
+    /// like `decimal_needs_exact_comparison`.
     float_literal: std::sync::atomic::AtomicU8,
     /// Named graphs (each a self-contained `Graph`), keyed by their name term. Empty for the
     /// usual single-default-graph load; populated by [`load_dataset`](Self::load_dataset) from
@@ -481,7 +481,7 @@ impl NumData {
             NumData::Owned(v) => v,
             #[cfg(feature = "mmap")]
             NumData::Mapped(m, _) => {
-                // `Graph::open` maps only a file that is the 8-byte `NUMERICS_MAGIC` header
+                // `Graph::open` maps only a file that is an 8-byte current header
                 // followed by a whole number of f64 (it recomputes anything else).
                 let body = &m[NUMERICS_MAGIC.len()..];
                 let n = body.len() / std::mem::size_of::<f64>();
@@ -987,6 +987,30 @@ pub fn numeric_cache_value(value: &str, datatype: &str) -> Option<f64> {
 #[inline]
 pub(crate) fn cached_numeric_f64(value: &str, datatype: &str) -> f64 {
     numeric_cache_value(value, datatype).unwrap_or(f64::NAN)
+}
+
+/// A valid integer or decimal has no cached image
+/// ([`Graph::has_decimal_needing_exact_comparison`]).
+const GATE_UNCACHED_EXACT: u8 = 1;
+/// An `xsd:float` has a cached image ([`Graph::has_float_literal`]).
+const GATE_FLOAT: u8 = 2;
+
+/// The gate one untagged literal sets, given whether the numeric cache holds its image.
+#[inline]
+pub(crate) fn numeric_gate_of(value: &str, datatype: &str, cached: bool) -> u8 {
+    if cached {
+        if datatype == xsd::FLOAT.as_str() { GATE_FLOAT } else { 0 }
+    } else if exact_numeric_literal_valid(value, datatype) {
+        GATE_UNCACHED_EXACT
+    } else {
+        0
+    }
+}
+
+/// The initial memo of one gate: decided when `gates` is known, otherwise left for the
+/// first use to scan.
+fn gate_memo(gates: Option<u8>, gate: u8) -> std::sync::atomic::AtomicU8 {
+    std::sync::atomic::AtomicU8::new(gates.map_or(0, |gates| if gates & gate != 0 { 2 } else { 1 }))
 }
 
 fn numeric_of(term: &Term) -> f64 {
@@ -2270,7 +2294,8 @@ impl Graph {
     /// string and streaming loaders).
     fn build(dict: Dict, triples: Vec<[Id; 3]>) -> Graph {
         let store = TripleStore::from_triples(triples);
-        let numerics = NumData::Owned(numerics_of(&dict, CacheBuild::Pooled));
+        let (numerics, gates) = numerics_of(&dict, CacheBuild::Pooled);
+        let numerics = NumData::Owned(numerics);
         // Unlike the numerics cache (dense f64 = 8 B/term), the dense temporal cells
         // are 16 B/term — go sparse straight away when temporals are rare (usually:
         // none at all -> an empty map, zero memory), keeping the load-time memory
@@ -2283,8 +2308,8 @@ impl Graph {
             numerics,
             temporals,
             exact_temporals: std::sync::OnceLock::new(),
-            decimal_needs_exact_comparison: std::sync::atomic::AtomicU64::new(0),
-            float_literal: std::sync::atomic::AtomicU8::new(0),
+            decimal_needs_exact_comparison: gate_memo(Some(gates), GATE_UNCACHED_EXACT),
+            float_literal: gate_memo(Some(gates), GATE_FLOAT),
             named: Vec::new(),
             named_index: named_index::NamedIndex::default(),
             graph_prefix_index: std::sync::Mutex::new(None),
@@ -2331,10 +2356,10 @@ impl Graph {
             // numeric literals when sparse, freeing the dense f64-per-term Vec.
             numerics: self.numerics.into_sparse_if_worthwhile(),
             temporals: self.temporals.into_sparse_if_worthwhile(),
-            // sq-lr2ii: re-encoding keeps the same values; recompute the guard lazily.
+            // sq-lr2ii: re-encoding keeps the same IDs and values, so the guards still hold.
             exact_temporals: std::sync::OnceLock::new(),
-            decimal_needs_exact_comparison: std::sync::atomic::AtomicU64::new(0),
-            float_literal: std::sync::atomic::AtomicU8::new(0),
+            decimal_needs_exact_comparison: self.decimal_needs_exact_comparison,
+            float_literal: self.float_literal,
             named: self.named,
             named_index: self.named_index,
             graph_prefix_index: std::sync::Mutex::new(None),
@@ -2420,7 +2445,9 @@ impl Graph {
         // (`dense_numerics`/`dense_temporals`) first — bounding the finalize RSS peak for a
         // SPARSE/FORKED cache (the common non-numeric/non-temporal case).
         let n = self.dict.len();
-        stream_write_numerics(&dir.join(NUMERIC_CACHE_FILE), n, &self.numerics)?;
+        let gates = if self.has_decimal_needing_exact_comparison() { GATE_UNCACHED_EXACT } else { 0 }
+            | if self.has_float_literal() { GATE_FLOAT } else { 0 };
+        stream_write_numerics(&dir.join(NUMERIC_CACHE_FILE), n, &self.numerics, gates)?;
         stream_write_temporals(&dir.join(TEMPORAL_CACHE_FILE), n, &self.temporals)?;
         self.save_named(dir, layout)
     }
@@ -2797,16 +2824,16 @@ impl Graph {
             Role::Root => CacheBuild::Pooled,
             Role::Child => CacheBuild::Serial,
         };
-        let (dict, store, numerics, temporals) = match base {
+        let (dict, store, (numerics, gates), temporals) = match base {
             ChildBase::Wal => (
                 Dict::new(),
                 TripleStore::from_triples(Vec::new()),
-                NumData::Owned(Vec::new()),
+                (NumData::Owned(Vec::new()), Some(0)),
                 TempData::Owned(Vec::new()),
             ),
             ChildBase::Packed => {
                 let (dict, store) = child_base::open(dir)?;
-                let numerics = NumData::Owned(numerics_of(&dict, build));
+                let numerics = computed_numerics(&dict, build);
                 let temporals = TempData::Owned(temporals_of(&dict, build));
                 (dict, store, numerics, temporals)
             }
@@ -2820,8 +2847,8 @@ impl Graph {
             numerics,
             temporals,
             exact_temporals: std::sync::OnceLock::new(),
-            decimal_needs_exact_comparison: std::sync::atomic::AtomicU64::new(0),
-            float_literal: std::sync::atomic::AtomicU8::new(0),
+            decimal_needs_exact_comparison: gate_memo(gates, GATE_UNCACHED_EXACT),
+            float_literal: gate_memo(gates, GATE_FLOAT),
             named_index: named_index::NamedIndex::from_named(&named),
             named,
             graph_prefix_index: std::sync::Mutex::new(None),
@@ -2879,7 +2906,7 @@ impl Graph {
         dir: &std::path::Path,
         lock: &Option<std::sync::Arc<dir_lock::DirLock>>,
         build: CacheBuild,
-    ) -> std::io::Result<(Dict, TripleStore, NumData, TempData)> {
+    ) -> std::io::Result<(Dict, TripleStore, OpenedNumerics, TempData)> {
         let store = TripleStore::open(dir, lock.clone())?;
         // (review 1325, sub-finding 2) Prefer the mmap dictionary format
         // (`dict-meta.bin`, written by `save_mmap`); fall back to the LEGACY single-file
@@ -2908,17 +2935,17 @@ impl Graph {
                 == NUMERICS_MAGIC.len() + dict.len() * std::mem::size_of::<f64>() =>
             {
                 let m = backing::Backing::open_file(f, (NUMERICS_MAGIC.len() + dict.len() * std::mem::size_of::<f64>()) as u64)?;
-                if m[..NUMERICS_MAGIC.len()] == NUMERICS_MAGIC {
-                    match m {
+                if let Some(gates) = numerics_header_gates(&m[..NUMERICS_MAGIC.len()]) {
+                    (match m {
                         backing::Backing::Owned(bytes) => NumData::Owned(bytes[NUMERICS_MAGIC.len()..]
                             .chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().unwrap())).collect()),
                         backing::Backing::Mapped(m) => NumData::Mapped(m, rustc_hash::FxHashMap::default()),
-                    }
+                    }, gates)
                 } else {
-                    NumData::Owned(numerics_of(&dict, build))
+                    computed_numerics(&dict, build)
                 }
             }
-            _ => NumData::Owned(numerics_of(&dict, build)),
+            _ => computed_numerics(&dict, build),
         };
         let tp = dir.join(TEMPORAL_CACHE_FILE);
         let temporals = match std::fs::File::open(&tp) {
@@ -3240,11 +3267,9 @@ impl Graph {
             let dict_ref = &dict;
             let finalize = scope.spawn(move || -> Result<(), String> {
                 dict_ref.save_mmap(dir).map_err(|e| e.to_string())?;
-                write_numerics(
-                    &dir.join(NUMERIC_CACHE_FILE),
-                    &numerics_of(dict_ref, CacheBuild::Pooled),
-                )
-                .map_err(|e| e.to_string())?;
+                let (nums, gates) = numerics_of(dict_ref, CacheBuild::Pooled);
+                write_numerics(&dir.join(NUMERIC_CACHE_FILE), &nums, gates).map_err(|e| e.to_string())?;
+                drop(nums);
                 let (tf, ti) = {
                     let cells = temporals_of(dict_ref, CacheBuild::Pooled);
                     (cells.iter().map(|c| c.flag).collect::<Vec<u8>>(), cells.iter().map(|c| c.instant).collect::<Vec<f64>>())
@@ -3715,7 +3740,11 @@ impl Graph {
             return None;
         }
         let cells = self.exact_temporals.get_or_init(|| {
+            // Sized up front: rehashing while growing costs about as much as the parsing.
+            let mut count = 0;
+            self.temporals.for_each_id(&mut |_| count += 1);
             let mut cells = rustc_hash::FxHashMap::default();
+            cells.reserve(count);
             self.temporals.for_each_id(&mut |id| {
                 if let dict::TermParts::Lit { value, datatype, lang: None } = self.dict.term_parts(id) {
                     if let Some(cell) = temporal::ExactCacheCell::of_lit(value, datatype) {
@@ -3760,19 +3789,14 @@ impl Graph {
     /// exclude these terms before the exact evaluator can compare them.
     /// Ill-typed literals and float/double values do not set the guard.
     ///
-    /// The packed atomic holds both the verdict and the scanned dictionary prefix.
-    /// Forks inherit one consistent snapshot. A safe graph eagerly checks only new
-    /// dictionary IDs after a write. Unknown verdicts stay lazy. A single
+    /// Forks inherit the verdict. A safe graph eagerly checks only new
+    /// dictionary IDs after a write. The verdict is known once the numeric cache is
+    /// built, and saved with it; one missing from an older cache file stays lazy. A single
     /// uncached exact term disables numeric pushdown for the whole graph.
     /// Warm reads load one atomic without inspecting the dictionary.
     #[inline]
     pub fn has_decimal_needing_exact_comparison(&self) -> bool {
-        use std::sync::atomic::Ordering::Relaxed;
-        match self.decimal_needs_exact_comparison.load(Relaxed) & 3 {
-            2 => true,
-            1 => false,
-            _ => self.compute_decimal_needing_exact_comparison(),
-        }
+        self.numeric_gate(&self.decimal_needs_exact_comparison, GATE_UNCACHED_EXACT)
     }
 
     /// Deprecated alias for [`Self::has_decimal_needing_exact_comparison`].
@@ -3781,25 +3805,65 @@ impl Graph {
         self.has_decimal_needing_exact_comparison()
     }
 
+    #[inline]
+    fn numeric_gate(&self, memo: &std::sync::atomic::AtomicU8, gate: u8) -> bool {
+        match memo.load(std::sync::atomic::Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => self.scan_numeric_gate(memo, gate),
+        }
+    }
+
     // Keep dictionary inspection out of the warmed numeric scan eligibility path.
     #[cold]
-    fn compute_decimal_needing_exact_comparison(&self) -> bool {
-        use std::sync::atomic::Ordering::Relaxed;
-        let scanned = (self.decimal_needs_exact_comparison.load(Relaxed) >> 2) as Id;
-        let len = self.dict.len() as Id;
-        let found = (scanned + 1..=len).any(|id| {
+    fn scan_numeric_gate(&self, memo: &std::sync::atomic::AtomicU8, gate: u8) -> bool {
+        // The datatype table covers every literal, so it can rule the scan out.
+        let possible = self.dict.datatypes().iter().any(|dt| match gate {
+            GATE_FLOAT => dt.as_ref() == xsd::FLOAT,
+            _ => dt.as_ref() == xsd::DECIMAL || is_integer_datatype(dt.as_str()),
+        });
+        let hit = |id: Id| {
+            // Decide on the cache first: it spares most terms a dictionary read.
+            self.numerics.lookup(id).is_some() == (gate == GATE_FLOAT)
+                && matches!(self.dict.term_parts(id),
+                    dict::TermParts::Lit { value, datatype, lang: None }
+                        if numeric_gate_of(value, datatype, gate == GATE_FLOAT) == gate)
+        };
+        let ids = 1..=self.dict.len() as Id;
+        #[cfg(test)]
+        precision_gate_cost::SCANNED.with(|count| count.set(count.get() + if possible { self.dict.len() } else { 0 }));
+        #[cfg(feature = "parallel")]
+        let found = possible && {
+            use rayon::prelude::*;
+            ids.into_par_iter().any(hit)
+        };
+        #[cfg(not(feature = "parallel"))]
+        let found = possible && ids.into_iter().any(hit);
+        memo.store(if found { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        found
+    }
+
+    /// Keeps the safe numeric gates true of a dictionary that grew from `old_len` terms.
+    /// Unknown memos stay lazy; unsafe verdicts stay sticky even after deletion.
+    fn extend_numeric_gates(&mut self, old_len: usize) {
+        let (exact, float) = (*self.decimal_needs_exact_comparison.get_mut(), *self.float_literal.get_mut());
+        if exact != 1 && float != 1 {
+            return;
+        }
+        let mut gates = 0;
+        for id in old_len as Id + 1..=self.dict.len() as Id {
             #[cfg(test)]
             precision_gate_cost::SCANNED.with(|count| count.set(count.get() + 1));
-            if self.numerics.lookup(id).is_some() {
-                return false;
+            if let dict::TermParts::Lit { value, datatype, lang: None } = self.dict.term_parts(id) {
+                gates |= numeric_gate_of(value, datatype, self.numerics.lookup(id).is_some());
             }
-            matches!(self.dict.term_parts(id),
-                dict::TermParts::Lit { value, datatype, lang: None }
-                    if exact_numeric_literal_valid(value, datatype))
-        });
-        self.decimal_needs_exact_comparison
-            .store(if found { 2 } else { (u64::from(len) << 2) | 1 }, Relaxed);
-        found
+        }
+        if exact == 1 && gates & GATE_UNCACHED_EXACT != 0 {
+            *self.decimal_needs_exact_comparison.get_mut() = 2;
+        }
+        if float == 1 && gates & GATE_FLOAT != 0 {
+            *self.float_literal.get_mut() = 2;
+        }
     }
 
     /// `true` if the graph holds any `xsd:float` literal. The engine's f64 sargable-FILTER
@@ -3807,24 +3871,10 @@ impl Graph {
     /// compares an `xs:float` against an integer/decimal constant in the FLOAT tier (the
     /// constant rounded to `f32`): `"0.1"^^xsd:float = 0.1` is true although the two `f64`
     /// images differ. The engine consults this to decline that fast path for a constant the
-    /// float tier would round (one not exactly an `f32`). Memoised and reset when the
-    /// dictionary grows; unlike [`has_decimal_needing_exact_comparison`](Self::has_decimal_needing_exact_comparison),
-    /// this guard recomputes over the whole dictionary.
+    /// float tier would round (one not exactly an `f32`). Memoised and maintained like
+    /// [`has_decimal_needing_exact_comparison`](Self::has_decimal_needing_exact_comparison).
     pub fn has_float_literal(&self) -> bool {
-        use std::sync::atomic::Ordering::Relaxed;
-        match self.float_literal.load(Relaxed) {
-            2 => true,
-            1 => false,
-            _ => {
-                let found = (1..=self.dict.len() as Id).any(|id| {
-                    self.numerics.lookup(id).is_some()
-                        && matches!(self.dict.term_parts(id),
-                            dict::TermParts::Lit { datatype, lang: None, .. } if datatype == xsd::FLOAT.as_str())
-                });
-                self.float_literal.store(if found { 2 } else { 1 }, Relaxed);
-                found
-            }
-        }
+        self.numeric_gate(&self.float_literal, GATE_FLOAT)
     }
 
     pub fn len(&self) -> usize {
@@ -4034,12 +4084,14 @@ impl Graph {
             store: self.store.fork(),
             numerics: self.numerics.fork(),
             temporals: self.temporals.fork(),
-            // The fork shares values and the precision memo; exact temporal keys stay lazy.
+            // The fork shares values and the numeric gates; exact temporal keys stay lazy.
             exact_temporals: std::sync::OnceLock::new(),
-            decimal_needs_exact_comparison: std::sync::atomic::AtomicU64::new(
+            decimal_needs_exact_comparison: std::sync::atomic::AtomicU8::new(
                 self.decimal_needs_exact_comparison.load(std::sync::atomic::Ordering::Relaxed),
             ),
-            float_literal: std::sync::atomic::AtomicU8::new(0),
+            float_literal: std::sync::atomic::AtomicU8::new(
+                self.float_literal.load(std::sync::atomic::Ordering::Relaxed),
+            ),
             named_index: named_index::NamedIndex::from_named(&named),
             named,
             // A fork is a fresh logical copy; rebuild the prefix index lazily on first use.
@@ -4985,21 +5037,10 @@ impl Graph {
                 }
             }
         }
-        // Interning and cache extension leave existing IDs unchanged. A safe precision
-        // memo therefore needs to inspect only the suffix after its watermark. The
-        // exclusive Graph borrow prevents queries from observing a stale safe verdict.
-        // Unknown memos stay lazy; unsafe verdicts stay sticky even after deletion.
-        if self.dict.len() != old_len {
-            if self.decimal_needs_exact_comparison.load(std::sync::atomic::Ordering::Relaxed) & 3 == 1 {
-                self.compute_decimal_needing_exact_comparison();
-            }
-            let _ = self.float_literal.compare_exchange(
-                1,
-                0,
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
+        // Interning and cache extension leave existing IDs unchanged, so a safe gate needs
+        // only the new ones checked. The exclusive Graph borrow prevents queries from
+        // observing a stale safe verdict.
+        self.extend_numeric_gates(old_len);
         self.store.apply_delta(&ins_ids, &del_ids);
     }
 
@@ -5872,6 +5913,13 @@ impl std::io::Write for FreshFile {
 }
 
 #[cfg(feature = "mmap")]
+impl std::io::Seek for FreshFile {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.file.as_mut().expect("written before commit").seek(pos)
+    }
+}
+
+#[cfg(feature = "mmap")]
 impl Drop for FreshFile {
     fn drop(&mut self) {
         if self.file.take().is_some() {
@@ -5956,6 +6004,23 @@ fn fsync_dir(dir: &std::path::Path) -> std::io::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// Durably empties the caches derived from the dictionary in `dir`, before another dictionary
+/// is written over it: a save stopped in between leaves nothing usable in them, so
+/// [`Graph::open`] rebuilds them, and never the old dictionary's values and gates beside the
+/// new one. Replaced rather than removed, so that the next cache keeps their permissions.
+#[cfg(feature = "mmap")]
+pub(crate) fn empty_derived_caches(dir: &std::path::Path) -> std::io::Result<()> {
+    for name in [NUMERIC_CACHE_FILE, TEMPORAL_CACHE_FILE] {
+        let path = dir.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => write_fresh(&path, b"")?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Removes a directory tree and propagates cleanup errors.
@@ -9659,26 +9724,46 @@ fn parse_nt_record(bytes: &[u8]) -> Option<[Term; 3]> {
     ])
 }
 
-/// The numeric-value cache for a dictionary. Each cell holds the cached image
-/// or NaN for a miss.
+/// The numeric-value cache for a dictionary, and the gates ([`numeric_gate_of`]) its
+/// literals set. Each cell holds the cached image or NaN for a miss.
 ///
 /// (sq-7d3dj.6) Rebuilt from borrowed `TermParts` — no per-id owned `Term`
 /// allocation. Uses the `is_numeric_datatype_str` borrowed-component path already proven
 /// by the spill build (`dictspill.rs`), removing O(distinct-terms) allocations from
 /// `Graph::build`.
-fn numerics_of(dict: &Dict, build: CacheBuild) -> Vec<f64> {
+fn numerics_of(dict: &Dict, build: CacheBuild) -> (Vec<f64>, u8) {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
     let n = dict.len();
+    let gates = AtomicU8::new(0);
     let numeric_of_parts = |i: usize| -> f64 {
         match dict.term_parts(i as Id + 1) {
             // Cache only raw lexical/facet-valid values within the numeric
             // representation lane; invalid raw whitespace remains a cache miss.
             dict::TermParts::Lit { value, datatype, lang: None } if is_numeric_datatype_str(datatype) => {
-                cached_numeric_f64(value, datatype)
+                let cell = cached_numeric_f64(value, datatype);
+                let gate = numeric_gate_of(value, datatype, !cell.is_nan());
+                // Write each gate once, so workers do not contend for it.
+                if gate & !gates.load(Relaxed) != 0 {
+                    gates.fetch_or(gate, Relaxed);
+                }
+                cell
             }
             _ => f64::NAN,
         }
     };
-    cells_of(n, build, numeric_of_parts)
+    let cells = cells_of(n, build, numeric_of_parts);
+    (cells, gates.into_inner())
+}
+
+/// An opened graph's numeric cache, and its gates if they are known.
+#[cfg(feature = "mmap")]
+type OpenedNumerics = (NumData, Option<u8>);
+
+/// [`numerics_of`] as an opened graph's cache.
+#[cfg(feature = "mmap")]
+fn computed_numerics(dict: &Dict, build: CacheBuild) -> OpenedNumerics {
+    let (cells, gates) = numerics_of(dict, build);
+    (NumData::Owned(cells), Some(gates))
 }
 
 /// The 8-byte header of `numerics-v3.bin`, naming the cache's VALUE semantics. Bump it whenever
@@ -9690,15 +9775,35 @@ fn numerics_of(dict: &Dict, build: CacheBuild) -> Vec<f64> {
 #[cfg_attr(not(feature = "mmap"), allow(dead_code))]
 pub(crate) const NUMERICS_MAGIC: [u8; 8] = *b"SPQNUM03";
 
-/// Writes the numeric-value cache to disk (the [`NUMERICS_MAGIC`] header, then raw f64) so it
+/// The header of a cache with the [`NUMERICS_MAGIC`] value semantics that also records the
+/// gates ([`numeric_gate_of`]) of the dictionary it covers: `SPQNUM3a` plus the gate bits in
+/// the last byte (bump the digit with the magic). The gates share the cells' file, so they are
+/// published together. A reader that knows only `SPQNUM03` recomputes the cache in memory.
+#[cfg(feature = "mmap")]
+pub(crate) fn numerics_header(gates: u8) -> [u8; 8] {
+    let mut header = *b"SPQNUM3a";
+    header[7] += gates;
+    header
+}
+
+/// Whether `header` marks a cache with the current value semantics, and the gates it records.
+#[cfg(feature = "mmap")]
+fn numerics_header_gates(header: &[u8]) -> Option<Option<u8>> {
+    if *header == NUMERICS_MAGIC {
+        return Some(None);
+    }
+    (0..=GATE_UNCACHED_EXACT | GATE_FLOAT).find(|&gates| *header == numerics_header(gates)).map(Some)
+}
+
+/// Writes the numeric-value cache to disk (the [`numerics_header`], then raw f64) so it
 /// can be memory-mapped on open instead of recomputed.
 #[cfg(feature = "mmap")]
-fn write_numerics(path: &std::path::Path, nums: &[f64]) -> std::io::Result<()> {
+fn write_numerics(path: &std::path::Path, nums: &[f64], gates: u8) -> std::io::Result<()> {
     use std::io::Write;
     // SAFETY: reinterpret the contiguous f64 cache as bytes for writing.
     let bytes = unsafe { std::slice::from_raw_parts(nums.as_ptr().cast::<u8>(), std::mem::size_of_val(nums)) };
     let mut w = std::io::BufWriter::new(FreshFile::create(path)?);
-    w.write_all(&NUMERICS_MAGIC)?;
+    w.write_all(&numerics_header(gates))?;
     w.write_all(bytes)?;
     commit_fresh(w)
 }
@@ -9714,10 +9819,10 @@ fn write_numerics(path: &std::path::Path, nums: &[f64]) -> std::io::Result<()> {
 /// same bounded-write discipline the dict-spill path (`dictspill.rs`) already uses. The bytes
 /// written are identical: NaN for non-numeric ids, the cached f64 otherwise.
 #[cfg(feature = "mmap")]
-fn stream_write_numerics(path: &std::path::Path, n: usize, num: &NumData) -> std::io::Result<()> {
+fn stream_write_numerics(path: &std::path::Path, n: usize, num: &NumData, gates: u8) -> std::io::Result<()> {
     use std::io::Write;
     let mut w = std::io::BufWriter::new(FreshFile::create(path)?);
-    w.write_all(&NUMERICS_MAGIC)?;
+    w.write_all(&numerics_header(gates))?;
     const BLOCK: usize = 1 << 16; // ids per flush (512 KiB of f64)
     let mut buf: Vec<f64> = Vec::with_capacity(BLOCK.min(n));
     let flush = |w: &mut std::io::BufWriter<FreshFile>,
@@ -16088,8 +16193,8 @@ mod tests {
             assert!(!parent.has_decimal_needing_exact_comparison());
             assert_eq!(
                 precision_gate_cost::SCANNED.with(|count| count.replace(0)),
-                parent.dict.len(),
-                "initial scan: {storage}"
+                0,
+                "known from the build: {storage}"
             );
             let mut child = parent.fork();
             assert!(!child.has_decimal_needing_exact_comparison());
@@ -16229,7 +16334,7 @@ mod tests {
         assert_eq!(g.numeric_value(g.id_of(&inexact[2]).unwrap()), None);
         drop(g); // Reopen must obtain the new term and numeric cache through WAL replay.
         let mut reopened = Graph::open(&dir).unwrap();
-        assert_eq!(reopened.decimal_needs_exact_comparison.load(Relaxed) & 3, 0);
+        assert_eq!(reopened.decimal_needs_exact_comparison.load(Relaxed) & 3, 2);
         assert!(reopened.has_decimal_needing_exact_comparison());
         reopened.apply_delta(&[], &[inexact]).unwrap();
         assert_eq!(reopened.decimal_needs_exact_comparison.load(Relaxed) & 3, 2);
@@ -20350,7 +20455,8 @@ mod tests {
         // `n` LE f64 numerics; then `n` LE f64 temporal instants followed by `n` flag bytes.
         let reference = |dict: &Dict| -> (Vec<u8>, Vec<u8>) {
             let n = dict.len();
-            let mut num = NUMERICS_MAGIC.to_vec();
+            // The last header byte records the gates: this data sets none.
+            let mut num = b"SPQNUM3a".to_vec();
             let mut inst = Vec::new();
             let mut flags = Vec::new();
             for id in 1..=n as Id {
@@ -20467,7 +20573,7 @@ mod tests {
         // Owned-path reference: the old `numerics_of` logic byte-for-byte.
         let owned: Vec<f64> = (0..n).map(|i| numeric_of(&dict.term(i as Id + 1))).collect();
         // Borrowed-path: current `numerics_of`.
-        let borrowed = numerics_of(dict, CacheBuild::Pooled);
+        let (borrowed, _) = numerics_of(dict, CacheBuild::Pooled);
         assert_eq!(owned.len(), borrowed.len(), "length mismatch");
         for (idx, (a, b)) in owned.iter().zip(borrowed.iter()).enumerate() {
             let id = idx as Id + 1;

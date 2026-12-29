@@ -68,7 +68,7 @@ secprop-annotations = ["dep:oxttl", "dep:sparq-secprop-vocab"]
 # (`eddsa-rdfc-2022` / `ecdsa-rdfc-2019`) at the HOST (off-circuit, fail-closed),
 # then re-commit under sparq's commitment pipeline and record the
 # `zk:sourceCryptosuite` provenance. OFF by default: a normal build does NOT pull
-# ed25519/p256/p384/sha2/serde_json/oxjsonld/bs58 and the `vc_bridge` /
+# ed25519/p256/p384/sha2/serde_json/sparq-jsonld/bs58 and the `vc_bridge` /
 # `vc_bridge_json` modules are compiled out — the default
 # `commit`/`ingest`/`registry`/`sig` surface is byte-unchanged. The
 # `zk:sourceCryptosuite` registry SLOT (the provenance field + IRI const +
@@ -86,7 +86,7 @@ secprop-annotations = ["dep:oxttl", "dep:sparq-secprop-vocab"]
 #   * an ADDITIVE **JSON-LD VC envelope** entry point (`vc_bridge_json`) layered on
 #     top of the RDF-native `verify_source_proof` -> `serde_json` (envelope split),
 #     `sparq-vc/jsonld` (expansion, refusing members that would not reach RDF),
-#     `oxjsonld` (expanded JSON-LD -> RDF), `bs58` (the `z` multibase `proofValue`/key decode, the same
+#     `sparq-jsonld` (expanded JSON-LD -> RDF), `bs58` (the `z` multibase `proofValue`/key decode, the same
 #     crate `sparq-vc` uses).
 # The RDF-native core is UNCHANGED by the envelope layer: it still takes triples +
 # raw key/signature bytes, so a caller that already has the credential's RDF never
@@ -105,8 +105,8 @@ vc-bridge = [
     "dep:p384",
     "dep:sha2",
     "dep:serde_json",
-    "dep:oxjsonld",
     "dep:sparq-jsonld",
+    "sparq-jsonld/oxrdf",
     "dep:bs58",
 ]
 
@@ -196,15 +196,11 @@ sha2 = { version = "0.10", default-features = false, optional = true }
 # (`vc_bridge_json`). Same OFF-by-default `vc-bridge` gate as the crypto above.
 #   * serde_json — split a DI-secured VC into (unsecured document, proof config)
 #     and read `proof.cryptosuite` / `proof.verificationMethod` / `proof.proofValue`.
-#   * oxjsonld   — convert the expanded form of both halves to RDF. That form has
+#   * sparq-jsonld   — convert the expanded form of both halves to RDF. That form has
 #     no `@context`, so the parser loads nothing.
 #   * bs58       — decode the `z` (base58-btc) multibase `proofValue`. Same crate
 #     and major as `sparq-vc`'s.
 serde_json = { version = "1", optional = true }
-oxjsonld = { workspace = true, optional = true }
-#   * sparq-jsonld — only its iterative bounds, run on the expanded text before `oxjsonld`
-#     (which recurses per nesting level) parses it. `sparq-vc` applies them to the
-#     document and its contexts.
 sparq-jsonld = { path = "../sparq-jsonld", version = "0.1.10", optional = true, default-features = false }
 bs58 = { version = "0.5", default-features = false, features = ["alloc"], optional = true }
 
