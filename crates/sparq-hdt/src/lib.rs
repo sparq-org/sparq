@@ -4,7 +4,7 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)] // sq-emay: crate has zero `unsafe`
 
-use sparq_core::dict::{Dict, Id};
+use sparq_core::dict::{split_lang_dir, Dict, Id};
 use sparq_core::Graph;
 
 use hdt::containers::ControlInfo;
@@ -428,6 +428,7 @@ fn translate(dict: &mut Dict, hdt: &Hdt, id: usize, kind: IdKind) -> Result<Id, 
 
 const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
 const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
+const RDF_DIR_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString";
 
 /// Interns an HDT dictionary string as a sparq term.
 ///
@@ -453,7 +454,11 @@ pub(crate) fn intern_hdt_term(dict: &mut Dict, s: &str) -> Result<Id, Error> {
             // BCP47 tags are case-insensitive; oxrdf (and thus every other sparq
             // loader) normalizes to lowercase, so do the same for round-trip equality.
             let tag = tag.to_ascii_lowercase();
-            return Ok(dict.intern_lit(lex, RDF_LANG_STRING, Some(&tag)));
+            let datatype = match split_lang_dir(&tag).1 {
+                Some(_) => RDF_DIR_LANG_STRING,
+                None => RDF_LANG_STRING,
+            };
+            return Ok(dict.intern_lit(lex, datatype, Some(&tag)));
         }
         if let Some(dt) = suffix.strip_prefix("^^") {
             // hdt-cpp / hdt-java / the hdt crate store the datatype as <iri>;

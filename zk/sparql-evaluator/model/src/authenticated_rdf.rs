@@ -667,6 +667,11 @@ fn inner_request(request: &Request) -> v3::Request {
 /// Rejects other versions, V3 query/nonce/policy violations, and tables that are
 /// empty, oversized, hold invalid IRIs or keys, or repeat a verification method.
 pub fn validate_request(request: &Request) -> Result<(), Rejected> {
+    checked_request(request).map(drop)
+}
+
+// Decoding the keys is a large part of a small proof, so pass the table on.
+fn checked_request(request: &Request) -> Result<Vec<Entry<'_>>, Rejected> {
     if request.version != VERSION {
         return Err(Rejected("unsupported authenticated RDF version"));
     }
@@ -674,7 +679,7 @@ pub fn validate_request(request: &Request) -> Result<(), Rejected> {
     if request.policy.cryptosuite == Cryptosuite::EcdsaSd2023 {
         sd::check_query(&request.query)?;
     }
-    checked_table(&request.policy).map(drop)
+    checked_table(&request.policy)
 }
 
 /// Hashes every request and policy field under a framed version-5 domain.
@@ -684,12 +689,14 @@ pub fn validate_request(request: &Request) -> Result<(), Rejected> {
 /// # Errors
 /// Rejects requests that fail [`validate_request`].
 pub fn request_digest(request: &Request) -> Result<[u8; 32], Rejected> {
-    validate_request(request)?;
-    let table = checked_table(&request.policy)?;
+    digest_checked(request, &checked_request(request)?)
+}
+
+fn digest_checked(request: &Request, table: &[Entry<'_>]) -> Result<[u8; 32], Rejected> {
     let mut hash = Sha256::new();
     hash.update(b"sparq:proved-evaluator:authenticated-rdf:request:v5\0");
     hash.update(request.version.to_le_bytes());
-    hash.update(policy_digest(&request.policy, &table)?);
+    hash.update(policy_digest(&request.policy, table)?);
     frame(&mut hash, request.query.as_bytes());
     match &request.authority {
         DatasetAuthority::HolderDeclared => hash.update([0u8]),
@@ -760,7 +767,8 @@ pub enum Phase {
     /// One document: RDFC-1.0 and SHA-256 for `eddsa-rdfc-2022`, or leaves, root
     /// and signed message for the Merkle suite, then the issuer check.
     Document,
-    /// One issuer proof verification (hidden mode only).
+    /// One issuer proof verification (hidden mode only). For `bbs-2023` the
+    /// pairing check follows once for all documents, as a part of `Mapping`.
     Signature,
     /// Sorting, the dataset commitment and the credential and issuer graphs.
     Mapping,
@@ -786,8 +794,9 @@ fn evaluate_inner(
     observe: &mut dyn FnMut(Phase),
 ) -> Result<Journal, Rejected> {
     let request = &witness.request;
-    validate_request(request)?;
-    let authenticated = authenticate(&witness.dataset, &request.policy, disclosure, observe)?;
+    let table = checked_request(request)?;
+    let authenticated =
+        authenticate_checked(&witness.dataset, &request.policy, &table, disclosure, observe)?;
     let provenance = match &request.authority {
         DatasetAuthority::VerifierAgreed { commitment } if *commitment == authenticated.commitment => {
             Provenance::VerifierAgreedAuthenticated
@@ -807,7 +816,7 @@ fn evaluate_inner(
     let journal = Journal {
         version: VERSION,
         cryptosuite: request.policy.cryptosuite.name().into(),
-        request_digest: request_digest(request)?,
+        request_digest: digest_checked(request, &table)?,
         dataset_commitment: authenticated.commitment,
         provenance,
         result,
@@ -934,7 +943,17 @@ fn authenticate(
     // Same V3 program ceilings as `validate_request`, before any source work.
     v3::validate_policy(&policy.evaluation)?;
     let table = checked_table(policy)?;
-    let policy_digest = policy_digest(policy, &table)?;
+    authenticate_checked(dataset, policy, &table, disclosure, observe)
+}
+
+fn authenticate_checked(
+    dataset: &PrivateCredentials,
+    policy: &Policy,
+    table: &[Entry<'_>],
+    disclosure: Option<&[u8; 32]>,
+    observe: &mut dyn FnMut(Phase),
+) -> Result<Authenticated, Rejected> {
+    let policy_digest = policy_digest(policy, table)?;
     if dataset.salt == [0; 32] {
         return Err(Rejected("authenticated dataset blinding rejected"));
     }
@@ -944,20 +963,21 @@ fn authenticate(
         policy.signature_mode,
     )?;
     observe(Phase::Request);
-    let mut verified = dataset
-        .credentials
-        .iter()
-        .map(|credential| {
+    let mut verified = sd::check(|pairings| {
+        let credentials = dataset.credentials.iter();
+        let checked = credentials.map(|credential| {
             verify(
                 credential,
-                &table,
+                table,
                 policy.cryptosuite,
                 policy.signature_mode,
                 disclosure,
+                pairings,
                 observe,
             )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+        });
+        checked.collect::<Result<Vec<_>, _>>()
+    })?;
     if verified.iter().map(|v| v.quads.len()).sum::<usize>() > MAX_TOTAL_QUADS {
         return Err(Rejected("expanded document statement capacity"));
     }
@@ -990,7 +1010,7 @@ fn authenticate(
         hash.update(credential.config_hash);
         graphs.push(CredentialGraph {
             quads: credential.quads,
-            issuer: lookup(&table, &credential.method)?.0.issuer.clone(),
+            issuer: lookup(table, &credential.method)?.0.issuer.clone(),
         });
         if policy.signature_mode == SignatureMode::Revealed {
             signed_messages.push(SignedMessage {
@@ -1151,6 +1171,7 @@ fn verify(
     suite: Cryptosuite,
     mode: SignatureMode,
     disclosure: Option<&[u8; 32]>,
+    pairings: &mut sd::Pairings,
     observe: &mut dyn FnMut(Phase),
 ) -> Result<Verified, Rejected> {
     if suite == Cryptosuite::VcJwtEs256 {
@@ -1174,6 +1195,7 @@ fn verify(
                 key,
                 root,
                 disclosure,
+                pairings,
             )?;
             observe(Phase::Signature);
             return Ok(Verified {

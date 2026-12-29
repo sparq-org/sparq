@@ -56,7 +56,8 @@ Replicas and relays that never evaluate a request use `Replica`, without the fea
 - **`OriginEvaluator`** (`origin-update`, off by default) — a `Replica` that takes SPARQL 1.1 Update.
   `INSERT DATA`, `DELETE DATA` and `DELETE`/`INSERT … WHERE` become one atomic envelope per request.
   Blank nodes become skolem IRIs. A request repeated under its idempotency key returns the first
-  envelope, also after a restart. `graph()` is a `sparq_core::Graph` that follows every change.
+  envelope, also after a restart. `graph()` is a `sparq_core::Graph` that follows every change, and
+  `query` evaluates on it without ever contacting another endpoint.
   `QueryView` and `LocalDelta::seal` are the same without a `Replica`, for other kinds of storage.
 - **`DeltaEnvelope`** — the wire form: canonical JSON with one byte representation, and a decoder that
   checks sizes, dataset, epoch and dots, and rejects rather than repairs.
@@ -65,7 +66,7 @@ Replicas and relays that never evaluate a request use `Replica`, without the fea
 
 ### Limits
 
-- `LOAD`, `CLEAR`, `DROP`, `CREATE`, `ADD`, `COPY`, `MOVE` and RDF 1.2 terms are refused. To empty a
+- `LOAD`, `CLEAR`, `DROP`, `CREATE`, `ADD`, `COPY`, `MOVE`, `SERVICE` and RDF 1.2 terms are refused. To empty a
   graph, use `DELETE WHERE { GRAPH <g> { ?s ?p ?o } }`, which removes the quads this replica sees.
 - An envelope has to fit `Limits`, and so does a request's effect. Give all replicas the same ones,
   and split a bulk load into several requests.

@@ -31,8 +31,6 @@ name: ci-main
 # CORE CRATES: kept in ONE env var below, mirrored by scripts/ci_fast_scope.py
 # `CORE_CRATES` and pinned against it by scripts/tests/test_ci_fast_scope.py.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -41,9 +39,9 @@ permissions:
 # One run at a time per ref, the running one always finishes, and only the newest waiting
 # run is kept — so a burst of merges collapses into one run without killing the one that
 # is already reporting. scripts/tests/test_pr_trigger_policy.py pins this shape for every
-# post-merge lane.
+# post-merge lane. ci/post-merge.toml says how often merges start it.
 #
-# On a push the `test` job has a runner of its own and the short jobs take turns in two
+# On main the `test` job has a runner of its own and the short jobs take turns in two
 # groups, `ci-main-short-1` and `-2`, so this run holds three runners and not one per job.
 # Keep them balanced, so that both end before `test` does. The same test checks that every
 # job names one of them or is listed there.
@@ -76,7 +74,7 @@ jobs:
     name: lint (clippy core crates; fmt non-blocking)
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'ci-main-short-2' || format('{0}-lint', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'ci-main-short-2' || format('{0}-lint', github.run_id) }}
       queue: max
     timeout-minutes: 25
     permissions:
@@ -172,7 +170,7 @@ jobs:
     name: test (zkRDF and published ASK exchange)
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'ci-main-short-1' || format('{0}-test-zkrdf', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'ci-main-short-1' || format('{0}-test-zkrdf', github.run_id) }}
       queue: max
     timeout-minutes: 35
     steps:
@@ -186,6 +184,16 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run the zkRDF unit, integration and documentation tests
         run: cargo test --locked -p sparq-zkrdf
+      - name: Count the instructions of products with private scalars
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends valgrind
+          test_name=curve::tests::secret_products_take_the_same_instructions_for_every_scalar
+          cargo test --locked -p sparq-zkrdf --lib -- \
+            --ignored --exact "$test_name" --format pretty --color never | tee "$RUNNER_TEMP/zkrdf-count.log"
+          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/zkrdf-count.log"
       - name: Exchange zkRDF ASK proofs with the published verifier
         shell: bash
         run: |
@@ -207,7 +215,7 @@ jobs:
     name: storage backing (${{ matrix.backing }})
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'ci-main-short-2' || format('{0}-test-backing-{1}', github.run_id, strategy.job-index) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'ci-main-short-2' || format('{0}-test-backing-{1}', github.run_id, strategy.job-index) }}
       queue: max
     timeout-minutes: 35
     strategy:
@@ -236,7 +244,7 @@ jobs:
     name: test (sparq-reason, default features)
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'ci-main-short-2' || format('{0}-test-reason', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'ci-main-short-2' || format('{0}-test-reason', github.run_id) }}
       queue: max
     timeout-minutes: 20
     steps:
@@ -263,7 +271,7 @@ jobs:
     name: W3C SPARQL conformance (ratchet >= 1229 pass+divergence)
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'ci-main-short-2' || format('{0}-conformance', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'ci-main-short-2' || format('{0}-conformance', github.run_id) }}
       queue: max
     timeout-minutes: 30
     steps:
@@ -317,7 +325,7 @@ jobs:
     name: Detached evaluator documentation
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'ci-main-short-1' || format('{0}-evaluator-docs', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'ci-main-short-1' || format('{0}-evaluator-docs', github.run_id) }}
       queue: max
     timeout-minutes: 45
     env:

@@ -61,7 +61,15 @@
     },
     "sparq-e2ee-ng": {
       "had_integration_dir": true,
-      "min_tests": 90
+      "min_tests": 257
+    },
+    "sparq-e2ee-ng-broker": {
+      "had_integration_dir": true,
+      "min_tests": 62
+    },
+    "sparq-e2ee-sync": {
+      "had_integration_dir": true,
+      "min_tests": 67
     },
     "sparq-engine": {
       "had_integration_dir": true,
@@ -333,6 +341,10 @@
     "sparq-zk-compose": {
       "had_integration_dir": true,
       "min_tests": 147
+    },
+    "sparq-zk-exact": {
+      "had_integration_dir": true,
+      "min_tests": 396
     },
     "sparq-zk-query": {
       "had_integration_dir": true,
