@@ -302,7 +302,7 @@ fn the_wallet_opts_in_before_selection_and_consent_sees_the_proved_list() {
         .unwrap();
     let bytes = service::presentation(r, &evidence);
     let json: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(json["dataConditions"], json!(["total-range"]));
+    assert!(json.get("dataConditions").is_none());
     let once = Once(Default::default());
     let needed = Error::NeededConditions(ConditionSet::new(&[TotalRange]));
     for list in [
@@ -343,27 +343,30 @@ fn the_wallet_opts_in_before_selection_and_consent_sees_the_proved_list() {
         );
         let mut edited = evidence.clone();
         edited.conditions = list;
-        assert_eq!(
-            stored.verify(&owner, &service::presentation(r, &edited), &r.domain, &once),
-            Err(needed)
-        );
+        assert_eq!(owner.verify(r, &edited), Err(needed));
     }
     for value in [
         json!([]),
         json!(null),
         json!("total-range"),
         json!(["other"]),
+        json!(["total-range"]),
     ] {
+        // Even the right list is an extra member of a presentation.
+        let mut changed = json.clone();
+        changed["dataConditions"] = value.clone();
+        assert_eq!(
+            stored.verify(&owner, compact_json(&changed).as_bytes(), &r.domain, &once),
+            Err(Error::Encoding)
+        );
+        if value == json!(["total-range"]) {
+            continue;
+        }
         let mut doc = req_json.clone();
-        doc["proofMethod"][0]["parameters"]["dataConditions"] = value.clone();
+        doc["proofMethod"][0]["parameters"]["dataConditions"] = value;
         assert!(
             StoredRequest::read(compact_json(&doc).as_bytes(), r.issuers.clone(), &key).is_err()
         );
-        let mut changed = json.clone();
-        changed["dataConditions"] = value;
-        assert!(stored
-            .verify(&owner, compact_json(&changed).as_bytes(), &r.domain, &once)
-            .is_err());
     }
     let accepted = stored.verify(&owner, &bytes, &r.domain, &once).unwrap();
     assert!(accepted.answer);

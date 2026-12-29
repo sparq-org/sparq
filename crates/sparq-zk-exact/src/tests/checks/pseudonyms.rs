@@ -9,6 +9,7 @@ use ark_ed_on_bn254::Fr as Scalar;
 use ark_ff::{BigInteger, PrimeField};
 use ark_r1cs_std::prelude::*;
 use ark_relations::gr1cs::ConstraintSystem;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
 use sparq_merkle_suite::poseidon::field_bytes;
 use sparq_zk::sig::SecretKey;
@@ -471,9 +472,7 @@ fn exchange_disclosure_and_differential() {
                 assert_ne!(doc["proof"]["proofValue"], prior["proof"]["proofValue"]);
                 assert_ne!(doc["inputCommitment"], prior["inputCommitment"]);
                 doc["proof"]["proofValue"] = prior["proof"]["proofValue"].clone();
-                for field in ["inputCommitment", "pseudonym"] {
-                    doc[field] = prior[field].clone();
-                }
+                doc["inputCommitment"] = prior["inputCommitment"].clone();
                 assert_eq!(&doc, prior);
             }
         } else {
@@ -490,16 +489,31 @@ fn exchange_disclosure_and_differential() {
         stored.verify(&v, &bytes, &r.domain, &ChallengeOnly),
         Err(Error::UnsupportedChecks)
     );
-    let mut bad: Value = serde_json::from_slice(&bytes).unwrap();
-    bad["pseudonym"] = json!(format!("u{}", "A".repeat(43)));
-    assert_eq!(
-        stored.verify(&v, crate::compact_json(&bad).as_bytes(), &r.domain, &store),
-        Err(Error::Proof)
-    );
-    bad.as_object_mut().unwrap().remove("pseudonym");
-    assert!(stored
-        .verify(&v, crate::compact_json(&bad).as_bytes(), &r.domain, &store)
-        .is_err());
+    let original: Value = serde_json::from_slice(&bytes).unwrap();
+    // The value leads the proof value, and no other member carries it.
+    assert!(original.get("pseudonym").is_none());
+    let value = URL_SAFE_NO_PAD
+        .decode(&original["proof"]["proofValue"].as_str().unwrap()[1..])
+        .unwrap();
+    assert_eq!(value.len(), 32 + 128);
+    let check = |doc: &Value| {
+        let bytes = crate::compact_json(doc);
+        stored.verify(&v, bytes.as_bytes(), &r.domain, &store)
+    };
+    for (value, error) in [
+        ([&[0; 32], &value[32..]].concat(), Error::Proof),
+        ([&[255; 32], &value[32..]].concat(), Error::Encoding),
+        (value[32..].to_vec(), Error::Encoding),
+        (value[..20].to_vec(), Error::Encoding),
+        ([&value[..], &[0]].concat(), Error::Encoding),
+    ] {
+        let mut bad = original.clone();
+        bad["proof"]["proofValue"] = json!(format!("u{}", URL_SAFE_NO_PAD.encode(value)));
+        assert_eq!(check(&bad), Err(error));
+    }
+    let mut bad = original.clone();
+    bad["pseudonym"] = json!(format!("u{}", URL_SAFE_NO_PAD.encode(&value[..32])));
+    assert_eq!(check(&bad), Err(Error::Encoding));
     let first = stored.verify(&v, &bytes, &r.domain, &store).unwrap();
     assert_eq!(
         stored.verify(&v, &bytes, &r.domain, &store),

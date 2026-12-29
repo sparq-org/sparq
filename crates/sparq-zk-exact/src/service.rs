@@ -272,16 +272,15 @@ pub(crate) fn envelope_bytes(r: &Request) -> usize {
     .len()
 }
 pub(super) fn presentation(r: &Request, e: &Evidence) -> Vec<u8> {
+    // The method defines the proof value. A pseudonym leads it, because
+    // a presentation admits no member outside its published context.
+    let value = [e.pseudonym.as_ref().map_or(&[][..], |n| n), &e.proof].concat();
     let mut doc = json!({"@context":["https://www.w3.org/ns/credentials/v2",CTX],
         "type":["VerifiablePresentation","QueryAnswerPresentation"],
         "requestDigest":mb(&r.digest),"inputCommitment":mb(&e.commitment),"signatureMode":r.mode(),
         "result":{"head":{},"boolean":e.answer},
         "proof":{"type":"QueryAnswerProof","proofPurpose":"queryAnswer","proofMethod":r.method(),
-        "challenge":mb(&r.challenge),"domain":r.domain,"proofValue":mb(&e.proof)}});
-    put_conditions(&mut doc, &e.conditions);
-    if let Some(n) = &e.pseudonym {
-        doc["pseudonym"] = mb(n).into();
-    }
+        "challenge":mb(&r.challenge),"domain":r.domain,"proofValue":mb(&value)}});
     if let Some(g) = &e.graph {
         doc.as_object_mut().unwrap().remove("result");
         doc["resultGraph"] = g.json();
@@ -746,8 +745,17 @@ impl StoredRequest {
             .get("resultGraph")
             .map(crate::Construct::read)
             .transpose()?;
+        let mut proof = raw(&p["proof"]["proofValue"])?;
+        let pseudonym = if r.checks.pseudonym.is_some() {
+            let rest = proof.split_off(proof.len().min(32));
+            let lead = std::mem::replace(&mut proof, rest);
+            Some(lead.try_into().map_err(|_| Error::Encoding)?)
+        } else {
+            None
+        };
         let e = Evidence {
-            conditions: conditions(&p)?,
+            // The request names them. A presentation doesn't repeat the list.
+            conditions: r.checks.conditions.clone(),
             answer: if let Some(g) = &graph {
                 !g.is_empty()
             } else if let Some(s) = &select {
@@ -757,9 +765,9 @@ impl StoredRequest {
             },
             select,
             graph,
-            proof: raw(&p["proof"]["proofValue"])?,
+            proof,
             commitment: digest(&p["inputCommitment"])?,
-            pseudonym: p.get("pseudonym").map(digest).transpose()?,
+            pseudonym,
         };
         if presentation(r, &e) != bytes {
             return Err(Error::Encoding);
