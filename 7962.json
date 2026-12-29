@@ -1,15 +1,14 @@
 {
  "pr": 7962,
- "sha": "6670c7dd612e8aad80a8cfd1db9637364461b372",
+ "sha": "c144cadfd033eee9cbe4e3c22d3382db98f6341d",
  "title": "feat(reason): a second N3 parser, generated from a grammar",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG71WpuZrJZ52kpFLFf7DRoX",
  "joined": "2026-12-29T22:51:23.091232+00:00",
- "hold_from": "2026-12-29T22:51:23.091232+00:00",
+ "hold_from": "2026-12-29T23:12:18.030927+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "ci-fast ended as failure, inspect the run and fix it. If main caused it and main is fixed, re-run the failed job, which tests current main.",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
