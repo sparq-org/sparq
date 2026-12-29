@@ -48,8 +48,11 @@ permissions:
   contents: read
 
 concurrency:
+  # Each run compares one merge with its parent and no later run repeats that, so on main
+  # none may be cancelled, running or waiting.
   group: vectorized-feature-off-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
+  queue: max
 
 env:
   CARGO_TERM_COLOR: always
@@ -60,8 +63,11 @@ jobs:
   quick-gates:
     name: vectorized-feature-off quick-gates (feature-resolution + cfg-audit)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-3' || format('{0}-quick-gates', github.run_id) }}
+      queue: max
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -101,10 +107,13 @@ jobs:
   artifact-exact-equality:
     name: artifact-exact-equality (wasm bundle feature-OFF)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-artifact-exact-equality', github.run_id) }}
+      queue: max
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           # Full history so the base SHA (merge-base / target-branch tip) is resolvable and
@@ -149,7 +158,7 @@ jobs:
       # Second checkout of the base tree (only on cache miss and when a base SHA exists).
       - name: Checkout base tree
         if: steps.base.outputs.base_sha != '' && steps.base-cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.base.outputs.base_sha }}
           path: base-tree

@@ -42,6 +42,11 @@ permissions:
 # run is kept — so a burst of merges collapses into one run without killing the one that
 # is already reporting. scripts/tests/test_pr_trigger_policy.py pins this shape for every
 # post-merge lane.
+#
+# On a push the `test` job has a runner of its own and the short jobs take turns in two
+# groups, `ci-main-short-1` and `-2`, so this run holds three runners and not one per job.
+# Keep them balanced, so that both end before `test` does. The same test checks that every
+# job names one of them or is listed there.
 concurrency:
   group: ci-main-${{ github.ref }}
   cancel-in-progress: false
@@ -70,11 +75,14 @@ jobs:
   lint:
     name: lint (clippy core crates; fmt non-blocking)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'ci-main-short-2' || format('{0}-lint', github.run_id) }}
+      queue: max
     timeout-minutes: 25
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
       - name: Verify unsafe register and count ratchet
@@ -111,7 +119,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
       - name: Free runner disk
@@ -127,7 +135,7 @@ jobs:
           shared-key: ci-fast-gate
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: nextest@0.9.108
       - name: Tests (nextest)
@@ -163,9 +171,12 @@ jobs:
   test-zkrdf:
     name: test (zkRDF and published ASK exchange)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'ci-main-short-1' || format('{0}-test-zkrdf', github.run_id) }}
+      queue: max
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
       - name: Rust (pinned by rust-toolchain.toml)
@@ -195,6 +206,9 @@ jobs:
   test-backing:
     name: storage backing (${{ matrix.backing }})
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'ci-main-short-2' || format('{0}-test-backing-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     timeout-minutes: 35
     strategy:
       fail-fast: false
@@ -203,7 +217,7 @@ jobs:
     env:
       RUSTFLAGS: '--cfg sparq_backing="${{ matrix.backing }}"'
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
       - name: Rust (pinned by rust-toolchain.toml)
@@ -221,9 +235,12 @@ jobs:
   test-reason:
     name: test (sparq-reason, default features)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'ci-main-short-2' || format('{0}-test-reason', github.run_id) }}
+      queue: max
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
       - name: Rust (pinned by rust-toolchain.toml)
@@ -234,7 +251,7 @@ jobs:
       - name: Free runner disk
         run: ./scripts/ci-free-disk.sh
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: nextest@0.9.108
       - name: Tests (nextest)
@@ -245,9 +262,12 @@ jobs:
   conformance:
     name: W3C SPARQL conformance (ratchet >= 1229 pass+divergence)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'ci-main-short-2' || format('{0}-conformance', github.run_id) }}
+      queue: max
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
       - name: Rust (pinned by rust-toolchain.toml)
@@ -296,13 +316,16 @@ jobs:
   evaluator-docs:
     name: Detached evaluator documentation
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'ci-main-short-1' || format('{0}-evaluator-docs', github.run_id) }}
+      queue: max
     timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: 2
       CARGO_TARGET_DIR: ${{ github.workspace }}/zk/sparql-evaluator/target
       RISC0_BUILD_LOCKED: 1
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 2

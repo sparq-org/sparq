@@ -176,6 +176,9 @@ jobs:
     # regression in them cannot accept a forged proof. forge-suite is the pre-merge leg.
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-1' || format('{0}-query-package', github.run_id) }}
+      queue: max
     # Rebuilds the whole catalogue (including the Solid targets), then runs every live
     # Node contract and the WebAssembly proofs a few at a time, then compiler agreement serially.
     timeout-minutes: 240
@@ -187,7 +190,7 @@ jobs:
       CARGO_INCREMENTAL: "0"
       SPARQ_ZK_LIVE_LEDGER: ${{ github.workspace }}/.zk-query-package-${{ github.run_id }}-${{ github.run_attempt }}.txt
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
@@ -253,6 +256,9 @@ jobs:
     # Post-merge only, for the same reason as query-package.
     if: needs.forge-suite.outputs.zk == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-4' || format('{0}-query-hosted', github.run_id) }}
+      queue: max
     timeout-minutes: 180
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -260,7 +266,7 @@ jobs:
       CARGO_INCREMENTAL: "0"
       SPARQ_ZK_LIVE_LEDGER: ${{ github.workspace }}/.zk-query-hosted-${{ github.run_id }}-${{ github.run_attempt }}.txt
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install query gate dependencies
         run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
       - name: Restore query build cache
@@ -303,7 +309,7 @@ jobs:
       CARGO_INCREMENTAL: "0"
       SPARQ_ZK_LIVE_LEDGER: ${{ github.workspace }}/.zk-query-full-${{ github.run_id }}-${{ github.run_attempt }}.txt
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install query gate dependencies
         run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
       - name: Restore query build cache
@@ -331,6 +337,9 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: zk forge + anchor suite (nargo/bb)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-3' || format('{0}-forge-suite', github.run_id) }}
+      queue: max
     # The estate proof sweep retains its independent timeout.
     timeout-minutes: 360
     outputs:
@@ -346,7 +355,7 @@ jobs:
       # This records accidental omissions; test code shares access to the path.
       SPARQ_ZK_LIVE_LEDGER: ${{ github.workspace }}/.zk-live-ledger-${{ github.run_id }}-${{ github.run_attempt }}.txt
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # sq-9jnj — changed-files gate for the merge queue. The `merge_group`
       # event ignores `paths` filters, so without this the ~60min forge suite would run

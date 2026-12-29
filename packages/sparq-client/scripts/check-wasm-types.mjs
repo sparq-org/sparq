@@ -14,7 +14,7 @@
 // CI-safe: where the wasm bundle has NOT been built (a bare checkout or its
 // typecheck), `js/wasm/sparq_wasm.d.ts` is absent — the guard then SKIPS with a clear message and
 // exit 0, exactly as the old conformance guard ran only in the bundle-building job. The
-// `site-with-shared-client` job (which runs `js/npm run build:wasm`) runs it for real.
+// js.yml `js` job (which has the bundle) runs it for real.
 
 import { readFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";

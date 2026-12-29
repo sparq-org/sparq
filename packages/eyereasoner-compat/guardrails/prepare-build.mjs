@@ -19,6 +19,14 @@ const sourceCrate = resolve(pkgDir, '..', '..', 'crates', 'sparq-reason-wasm', '
 if (existsSync(wasmArtifact) && existsSync(distEntry)) process.exit(0); // already built
 if (!existsSync(sourceCrate)) process.exit(0); // not a source/git checkout — nothing to build
 
+// CI puts the bundle in place before the install (.github/actions/wasm-bundle); a git-pinned
+// install never has it, so it builds everything.
+if (existsSync(wasmArtifact)) {
+  console.error('prepare: wasm bundle present; building dist/ only...');
+  execFileSync('npm', ['run', 'build:js'], { cwd: pkgDir, stdio: 'inherit', shell: true });
+  process.exit(0);
+}
+
 const hasWasmPack = spawnSync('wasm-pack', ['--version'], { stdio: 'ignore' }).status === 0;
 if (!hasWasmPack) {
   console.error(

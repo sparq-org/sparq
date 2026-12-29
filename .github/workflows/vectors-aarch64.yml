@@ -91,11 +91,14 @@ jobs:
     # release tier and gui.yml's `arm64-linux` row already use, so this lane cannot drift onto
     # a runner class the repo does not otherwise prove available.
     runs-on: ubuntu-24.04-arm
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-5' || format('{0}-neon', github.run_id) }}
+      queue: max
     # Generous ceiling: a cold arm build of the sparq-vectors test binaries plus the crate's two
     # heavy 50k recall tests. A hang fails with a clear timeout rather than running away.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # ---- NON-VACUITY GUARD 1: the host really is aarch64 with NEON ----
       # The whole value of this lane is the HOST. If the runner label is ever changed, aliased,
@@ -144,7 +147,7 @@ jobs:
       # SHA-pinned install-action MUST carry an explicit `with: tool:` — the SHA pin drops the
       # `@<tool>` ref selector and the action would install NOTHING (scripts/check-install-action-tool.py).
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: nextest
 

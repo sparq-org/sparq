@@ -1,6 +1,6 @@
 # Detached, opt-in full-evaluation research backend.
 [workspace]
-members = ["model", "host", "methods"]
+members = ["model", "host", "methods", "mpc-input"]
 default-members = ["model"]
 resolver = "2"
 

@@ -90,7 +90,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Evidence export guard regressions
@@ -121,7 +121,7 @@ jobs:
       pull-requests: read
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # Narrower than the workflow's own pull-request paths: only a change to the verifier,
@@ -165,10 +165,13 @@ jobs:
     if: github.event_name != 'pull_request'
     name: real exact-dataset guest and proof
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-2' || format('{0}-exact-evaluator', github.run_id) }}
+      queue: max
     # Genuine proving dominates this job and its time varies with the hosted runner.
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           # Two commits: a pull_request checkout is GitHub's test merge, whose
@@ -241,6 +244,13 @@ jobs:
         # checks that say the bridge refuses a wrong image — still run on every commit.
         run: cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator --features authenticated-rdf --example answer_receipt -- --skip answer_fixture_matches_the_embedded_guest
 
+      - name: Lint the MPC input proof and execute its guest
+        if: steps.changes.outputs.proof_required == 'true'
+        # Runs the guest in the executor; this step makes no proof.
+        run: |
+          cargo clippy --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator -p sparq-mpc-input --features sparq-proved-evaluator/mpc-input --all-targets -- -D warnings
+          cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator --features mpc-input --test actual_mpc_input -- --include-ignored
+
       - name: Export source-bound actual guest and genuine proof evidence
         if: steps.changes.outputs.proof_required == 'true'
         # Executes native regressions, every real guest/proof test, and Clippy.
@@ -287,9 +297,12 @@ jobs:
     if: github.event_name != 'pull_request'
     name: guest execution reproducibility
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-7' || format('{0}-guest-reproducibility', github.run_id) }}
+      queue: max
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           # Two commits: a pull_request checkout is GitHub's test merge, whose

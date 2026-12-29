@@ -86,16 +86,18 @@ jobs:
     timeout-minutes: 10
     # On the job, so that skipped runs never enter the group. One group per lane: two runs
     # of one lane cannot race to open its issue, and lanes do not displace each other.
+    # `queue: max` lets up to 100 alerts of a lane wait; the default would keep only the
+    # newest. One group for all lanes would reach that limit in a burst of merges.
     concurrency:
       group: nightly-alerts-${{ github.event.workflow_run.workflow_id }}
-      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read # the script
       actions: read # the run and its jobs
       checks: read # the jobs' error annotations
       issues: write # the lane's issue
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: scripts
           persist-credentials: false

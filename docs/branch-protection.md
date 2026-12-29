@@ -284,6 +284,25 @@ merging: `gui`, the rest of `js`, `python`, the site suites, `windows-store`, `l
 and native-composition lanes, the deploy lints and the proving jobs. None of them is required,
 so none can shadow `ci-fast`.
 
+**Runner lanes.** A push to `main` starts many jobs at once, and GitHub gives runners to the
+oldest job first. So that a new pull request does not wait behind them, each of those jobs
+waits its turn in one of a fixed set of lanes: a job-level concurrency group
+`post-merge-lane-<n>` that all workflows share. A lane holds one runner, and `queue: max`
+keeps the jobs of a lane from cancelling each other. The Mac jobs have a lane to themselves,
+because they can wait long for a machine. A new run of the same workflow still
+cancels a waiting job where the workflow itself sets `cancel-in-progress`. A job waiting for
+a lane has no verdict yet. `ci-main` does not wait behind the other suites: its `test` job has
+its own runner and its short jobs take turns in groups of their own, `ci-main-short-<n>`. A few
+other short jobs stay outside. `scripts/tests/test_pr_trigger_policy.py` declares how many of
+each group there are, lists the exceptions, and fails when a new post-merge job names no group.
+
+On other events the lanes add no wait of their own. But most workflows run once at a time per
+branch, so a schedule or a dispatch on `main` waits behind a push run of the same workflow,
+which may be waiting for a lane, and the next merge can replace it while it waits. For a commit
+you want to release, dispatch on a branch at that commit: the release gate accepts a run on any
+branch. That does not clear a red suite on `main`, because plain `scripts/main_health.py` reads
+only runs on `main`: dispatch on `main` and let the run wait its turn.
+
 A pull request therefore no longer shows what only those suites catch: a crate change that
 breaks the receipt verifier, `proof-methods` or a JavaScript package it feeds, the Solid
 conformance scores, and the Windows, mapped and owned storage backings. Dispatch the suite on

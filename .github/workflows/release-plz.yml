@@ -133,12 +133,12 @@ jobs:
       - name: Mint the sparq-orchestrator App token (bypasses the PR-creation setting)
         id: app-token
         if: env.ORCHESTRATOR_APP_ID != ''
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ secrets.ORCHESTRATOR_APP_ID }}
           private-key: ${{ secrets.ORCHESTRATOR_APP_PRIVATE_KEY }}
       - name: Checkout (full history for changelog generation)
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # release-plz / git-cliff walk the full commit history to build the changelog.
           fetch-depth: 0
@@ -188,7 +188,7 @@ jobs:
       # `release` job below still uses the pinned release-plz/action (no containment needed there).
       - name: Install release-plz + cargo-semver-checks (pinned)
         if: steps.bootstrap.outputs.ready == 'true'
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: release-plz@0.3.160,cargo-semver-checks@0.48
       - name: Run release-plz release-pr (output captured for failure classification)
@@ -348,12 +348,12 @@ jobs:
       - name: Mint the sparq-orchestrator App token (tag push must fire release.yml)
         id: app-token
         if: env.ORCHESTRATOR_APP_ID != ''
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ secrets.ORCHESTRATOR_APP_ID }}
           private-key: ${{ secrets.ORCHESTRATOR_APP_PRIVATE_KEY }}
       - name: Checkout (full history for tag detection)
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false

@@ -169,6 +169,9 @@ jobs:
   quick-gates:
     name: docs-quality quick-gates
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-7' || format('{0}-quick-gates', github.run_id) }}
+      queue: max
     # `dorny/paths-filter` lists a pull request's files through the API, which needs
     # `pull-requests: read`; a job-level block replaces the workflow's, so repeat `contents`.
     permissions:
@@ -176,7 +179,7 @@ jobs:
       pull-requests: read
     steps:
       # ---- shared setup ----
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # Which EXPENSIVE checker suites this pull request can still change the verdict of.
@@ -222,11 +225,11 @@ jobs:
           python3 -m pip install --require-hashes
           -r .github/requirements/docs-quality.txt -r .github/requirements/publish-strip.txt
       - name: Install typos
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: typos@1.47.2
       - name: Install lychee (for the site-links self-test)
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: lychee@0.23.0
 
@@ -1049,6 +1052,10 @@ jobs:
       # (The name is quoted: unquoted, YAML would truncate it at the first ` #`.)
       - name: "wasm-pack install posture (prebuilt + pinned + one version + hints — sq-khm3f, #5771, #5776, #5777)"
         run: python3 scripts/tests/test_js_wasm_pack_install.py
+      # The browser lanes reuse a built bundle under an exact content key. A key that misses an
+      # input would serve a stale engine and hide a failure.
+      - name: "wasm bundle cache is keyed on everything the build reads"
+        run: python3 scripts/tests/test_wasm_bundle.py
       # issue #6349 — HOSTED-RUNNER RESERVATION for the scheduled safety lanes.
       # miri.yml (24 shards + a doctest job) and kani.yml (per-suite proofs) used to admit
       # their WHOLE matrices at once, and their jobs are long-lived by construction, so a
@@ -1202,9 +1209,12 @@ jobs:
   quick-advisory:
     name: docs-quality quick-advisory (advisory)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-5' || format('{0}-quick-advisory', github.run_id) }}
+      queue: max
     continue-on-error: true
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0

@@ -115,7 +115,7 @@ def path_closure(seeds):
 
 def evaluator_path_closure():
     """Every local crate the evaluator workspace and guest workspaces can build."""
-    guests = ("guest", "guest-authrdf", "guest-canon")
+    guests = ("guest", "guest-authrdf", "guest-canon", "guest-mpc-input")
     return path_closure([EVALUATOR, *(EVALUATOR / "methods" / guest for guest in guests)])
 
 
@@ -372,7 +372,7 @@ class ExactEvaluatorSelection(unittest.TestCase):
                           if line.strip()], ["rustup show active-toolchain", 'if [ "$INSTALL_CLIPPY" = true ]; then',
                                              "rustup component add clippy", "fi"])
         self.assertEqual([line.strip() for line in steps[2].splitlines() if line.strip()], [
-            "uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2",
+            "uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2",
             "with:", "key: ${{ inputs.cache-key }}-2", "workspaces: zk/sparql-evaluator",
             "save-if: ${{ github.ref == 'refs/heads/main' }}",
         ])
@@ -519,6 +519,13 @@ class ExactEvaluatorSelection(unittest.TestCase):
         self.assertEqual([path for path in paths if path.startswith("!")], [])
         self.assertIn(f"{native.relative_to(ROOT).as_posix()}/**", paths)
         self.assertIn("proof-methods/**", paths)
+
+    def test_engine_changes_on_main_run_the_mpc_input_tests(self):
+        paths = trigger_paths(ROOT / ".github/workflows/proof-methods.yml", "push")
+        closure = path_closure([ROOT / "proof-methods/mpc-input"])
+        for crate in ("crates/sparq-core", "crates/sparq-engine", "crates/sparq-substrate"):
+            self.assertIn((ROOT / crate).resolve(), closure)
+            self.assertIn(f"{crate}/**", paths)
 
     def test_trigger_paths_never_returns_a_partial_list(self):
         with tempfile.TemporaryDirectory() as tmp:

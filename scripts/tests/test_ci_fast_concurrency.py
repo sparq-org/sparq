@@ -64,9 +64,14 @@ class PostMergeConcurrency(unittest.TestCase):
             "cancel-in-progress": False})
 
     def test_no_job_of_the_post_merge_file_cancels_anything(self):
+        """The short jobs take turns; test_pr_trigger_policy.py checks their groups. The
+        `test` job saves the cache pull requests restore, so it waits for nothing."""
+        self.assertNotIn("concurrency", self.workflow["jobs"]["test"])
         for name, job in self.workflow["jobs"].items():
-            with self.subTest(name):
-                self.assertNotIn("concurrency", job)
+            if name != "test":
+                with self.subTest(name):
+                    self.assertEqual(set(job["concurrency"]), {"group", "queue"})
+                    self.assertEqual(job["concurrency"]["queue"], "max")
 
 
 if __name__ == "__main__":

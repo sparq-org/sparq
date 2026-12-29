@@ -21,7 +21,7 @@ environment-coupled and **advisory forever** (it never gates).
 # From the repo root — build the engine + the frontend the export serves, then test.
 cd js && npm install && npm run build:wasm && npm run build:reason-wasm
 cd ../gui/app && npm install && npm run build:tauri     # → gui/app/out
-cd ../e2e-playwright && npx playwright install --with-deps chromium && npm test
+cd ../e2e-playwright && npx playwright install chromium && npm test
 ```
 
 Determinism gate (no `waitForTimeout`): `bash support/no-timeout-gate.sh` (hard step in CI).

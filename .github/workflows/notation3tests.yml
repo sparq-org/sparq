@@ -64,12 +64,15 @@ jobs:
   notation3tests:
     name: notation3tests (advisory)
     runs-on: ubuntu-24.04
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-notation3tests', github.run_id) }}
+      queue: max
     timeout-minutes: 60
     # A broken build must fail the weekly run and the main-push run, or nightly-alerts.yml
     # cannot see it. The run STEP already swallows test outcomes and an unreachable host.
     continue-on-error: false
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
