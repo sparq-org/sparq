@@ -45,8 +45,8 @@
 //! Registers are numbered in text order, but those of EXISTS and NOT EXISTS come after
 //! all others, because a FILTER applies to its whole group. [`SumQuery::table`] shows them.
 //!
-//! Filters take the effective boolean value of SPARQL 1.2, as the proof of a holder's input does. A
-//! `VERSION` other than "1.2" is refused.
+//! Filters take the effective boolean value of SPARQL 1.2 and read a date or dateTime without a time
+//! zone as UTC, as the proof of a holder's input does. A `VERSION` other than "1.2" is refused.
 
 use std::collections::{HashMap, HashSet};
 
@@ -541,6 +541,7 @@ fn select(
 fn evaluate(graph: &Graph, query: &Sparql) -> Result<QueryResult, MpcError> {
     let budget = QueryBudget {
         ebv_semantics: Some(EbvSemantics::Draft20260912),
+        canonical_answers: true,
         ..QueryBudget::default()
     };
     query_prepared_with_budget(graph, &PreparedQuery::from(query.clone()), &budget)

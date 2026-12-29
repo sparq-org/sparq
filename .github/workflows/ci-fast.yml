@@ -179,14 +179,12 @@ jobs:
             complete || { echo "::error::ci_fast_scope.py does not write every output ci-fast.yml reads"; exit 1; }
           fi
           cat "$plan" >> "$GITHUB_OUTPUT"
-      # The unsafe register and its count ratchet, keyed on the plan's own diff rather
-      # than on a second path filter reading a file list the API caps. After the merge the
-      # `lint` job of ci-main.yml runs the same three checks.
-      - name: Verify unsafe register and count ratchet
+      # The register sets the per-crate ceilings. Use the planner's full diff to
+      # select this step. The lint job in ci-main.yml repeats it after the merge.
+      - name: Match unsafe sites to register rows and report counts
         if: steps.plan.outputs.unsafe_register == 'true'
         run: |
           python3 scripts/unsafe-gate.py --self-test
-          python3 scripts/unsafe-gate.py --verify-register
           python3 scripts/unsafe-gate.py --check
       # THE GUARDS ON THIS SELECTION, inside the required check rather than beside it:
       # the planner's own suite, the ownership map's, the wiring test for the detached

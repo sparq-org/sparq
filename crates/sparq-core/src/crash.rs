@@ -80,6 +80,8 @@ pub(super) fn crash(root: &Path, mut seed: u64) {
     let images = IMAGES.with(|state| state.borrow_mut().take().unwrap());
     let mut paths = Vec::new();
     logs(root, &mut paths);
+    // The seed advances per file, so a listing order would make the outcome depend on the filesystem.
+    paths.sort();
     for path in paths {
         let stable = images.stable.get(&path).map(Vec::as_slice).unwrap_or(&[]);
         let bytes = std::fs::read(&path).unwrap();

@@ -91,11 +91,11 @@ _GUARD_INPUTS = ("scripts/", ".github/workflows/", ".github/actions/")
 #: A crate joins the workspace by its directory alone. Its manifest runs the guards, so a
 #: new sensitive crate that is missing from `_FULL_TIER` turns this check red.
 _CRATE_MANIFEST = re.compile(r"crates/[^/]+/Cargo\.toml")
-#: What the unsafe register and its count ratchet are derived from. Checked from the
+#: Inputs to the unsafe site check. Checked from the
 #: diff this selector already has, rather than from a second path filter reading a capped
 #: file list out of the API.
 _UNSAFE_INPUTS = ("crates/", "compliance/memsafety/unsafe-register.md",
-                  "bench/unsafe-snapshot.json", "scripts/unsafe-gate.py",
+                  "scripts/unsafe-gate.py", "scripts/lib/unsafe_register.py", "scripts/lib/ratchet.py",
                   ".github/workflows/ci-fast.yml", ".github/workflows/ci-main.yml")
 
 

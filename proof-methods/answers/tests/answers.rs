@@ -869,7 +869,8 @@ _:x <urn:record> <urn:item{i}> .
 }
 
 #[test]
-fn full_disclosure_numbers_credentials_in_commitment_order() {
+fn full_disclosure_numbers_graphs_in_result_order_after_authentication() {
+    use sparq_proved_evaluator_model::authenticated_rdf as auth;
     let key = sparq_vc::SigningKey::generate();
     let keys = [IssuerKey {
         issuer: ISSUER.into(),
@@ -893,6 +894,7 @@ fn full_disclosure_numbers_credentials_in_commitment_order() {
         let wallet = Wallet {
             ed25519: documents
                 .iter()
+                .rev()
                 .map(|(_, _, doc)| credential(doc, &key, "urn:key"))
                 .collect(),
             ..Default::default()
@@ -902,21 +904,43 @@ fn full_disclosure_numbers_credentials_in_commitment_order() {
             &keys,
             &[&FullDisclosure],
         );
-        let p = prove(&FullDisclosure, &req, &wallet, &options()).unwrap();
-        let Answer::Select { mut rows, .. } = p.result else {
+        // Check the commitment order on the authenticated documents. The
+        // public graph labels no longer expose those internal positions.
+        let data = auth::PrivateCredentials {
+            credentials: wallet.ed25519.clone(),
+            salt: [7; 32],
+        };
+        let (commitment, graphs) = auth::disclosed_documents(
+            &data,
+            &req.issuer_policy(VmSuite::EddsaRdfc2022),
+            &req.digest().unwrap(),
+        )
+        .unwrap();
+        let values: Vec<_> = graphs
+            .iter()
+            .flatten()
+            .filter(|q| q.predicate.as_str() == "urn:v")
+            .map(|q| q.object.to_string())
+            .collect();
+        assert_eq!(
+            values,
+            documents.each_ref().map(|(_, value, _)| value.clone())
+        );
+        let options = Options {
+            salt: Some(data.salt),
+            ..options()
+        };
+        let p = prove(&FullDisclosure, &req, &wallet, &options).unwrap();
+        assert_eq!(p.commitment, commitment);
+        let Answer::Select { rows, .. } = p.result else {
             panic!("SELECT expected")
         };
-        let digest = req.digest().unwrap();
-        let mut expected: Vec<_> = (0..)
-            .zip(&documents)
-            .map(|(i, (_, value, _))| {
-                let graph = sparq_zk_query::credential::credential_graph(digest, i).unwrap();
-                let name = format!("_:gu{}", URL_SAFE_NO_PAD.encode(graph.enc));
-                vec![Some(value.clone()), Some(name)]
-            })
-            .collect();
-        rows.sort();
-        expected.sort();
+        let expected = [0, 1].map(|i| {
+            [
+                Some(format!("\"{trial}{i}\\uFFFE\"")),
+                Some(format!("_:b{i}")),
+            ]
+        });
         assert_eq!(rows, expected, "{trial}");
     }
 }
@@ -1079,7 +1103,7 @@ fn full_disclosure_rows_follow_the_canonical_order() {
     };
     let cell = |row: usize| rows[row][0].as_deref();
     assert_eq!(rows[0], [None, Some("\"q\"".into())]);
-    assert!(cell(1).unwrap().starts_with("_:"));
+    assert_eq!(cell(1), Some("_:b0"));
     assert_eq!(
         [cell(2), cell(3), cell(4), cell(5)],
         [
@@ -1102,7 +1126,7 @@ fn full_disclosure_rows_follow_the_canonical_order() {
             &reordered.encode(),
             &verifier(&store)
         ),
-        Err(Rejection::ResultMismatch)
+        Err(Rejection::ResultForm)
     );
     assert_eq!(
         verify(&FullDisclosure, &req, &p.encode(), &verifier(&store)),
