@@ -226,7 +226,7 @@ authorization. `prepare` then requires the credentials to open an agreed anchor 
 8. anchor or provenance: `VerifierAgreedAuthenticated` plus an equal commitment, or
    `HolderSelectedAuthenticated`;
 9. the result contract, the [canonical bag form](authenticated-rdf-model.md#select-results)
-   for SELECT and the released-row bound.
+   for SELECT and the released-row bound;
 10. the claim.
 
 Only then does the reused crate-private bridge consume the ORIGINAL challenge once through the

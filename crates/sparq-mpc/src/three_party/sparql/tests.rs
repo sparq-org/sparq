@@ -475,6 +475,17 @@ fn the_base_of_the_query_holds_for_every_table() {
 }
 
 #[test]
+fn filters_read_a_missing_time_zone_as_utc() {
+    let graph = load(
+        "<urn:a> <urn:x> \"2025-01-01T00:00:00\"^^<http://www.w3.org/2001/XMLSchema#dateTime> <urn:g> .\n",
+    );
+    let text = "SELECT ?p WHERE { GRAPH ?m { ?p <urn:x> ?x FILTER(?x =
+        \"2024-12-31T19:00:00-05:00\"^^<http://www.w3.org/2001/XMLSchema#dateTime>) } }";
+    let query = SparqlParser::new().parse_query(text).unwrap();
+    assert_eq!(evaluate(&graph, &query).unwrap().rows.len(), 1);
+}
+
+#[test]
 fn filters_follow_the_boolean_rules_of_sparql_1_2() {
     let graph = load(
         "<urn:a> <urn:x> \"ok\"@en <urn:g> .
