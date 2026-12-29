@@ -5288,6 +5288,7 @@ dependencies = [
  "sparq-hdt",
  "sparq-reason",
  "sparq-reason-el",
+ "sparq-reason-ql",
  "sparq-server",
  "sparq-spargebra",
  "sparq-terse",

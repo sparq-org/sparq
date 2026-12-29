@@ -6,15 +6,13 @@
 // al., JAIR 2009; W3C OWL 2 Profiles §3). The POSITIVE inclusions PerfectRef rewrites with are:
 //
 //   B ⊑ A            a "basic concept" B on the left of a named class A
-//   R ⊑ S            role inclusion (incl. inverses, R ⊑ S⁻ etc.)
+//   B ⊑ ∃R           existential generator
+//   R ⊑ S            role inclusion (including inverses)
 //
-// where a basic concept B is one of:  A (named class) | ∃R | ∃R⁻  and a basic role R is a named
-// property P or its inverse P⁻. NEGATIVE inclusions (B1 ⊑ ¬B2, disjointness, R1 ⊑ ¬R2) and
-// functionality do NOT contribute to the certain-answer REWRITING of a positive CQ — they only
-// affect consistency — so they are extracted but recorded as ignored-for-rewriting, never
-// silently treated as positive (which would be unsound). The REWRITER never applies them; the
-// opt-in `ql-consistency` check (sq-p6yb7, src/consistency.rs) consumes the structurally
-// captured ones (`neg_incl`) to decide KB satisfiability by violation-query composition.
+// A basic concept B is a named class or an unqualified existential over a named role or
+// its inverse. Negative inclusions never generate answers. The consistency checker uses
+// them to test for violations. Only after a positive consistency verdict may a data-aware
+// rewrite discard bodies that require a violation.
 //
 // Extraction reads OWL axioms out of an RDF graph given as oxrdf triples. Only the QL fragment
 // is recognised; an axiom using a non-QL construct is COUNTED in `TBox::skipped` (the honest
@@ -102,6 +100,7 @@ const OWL_LEGAL_DECL_TYPES: &[&str] = &[
     "Class",
     "ObjectProperty",
     "DatatypeProperty",
+    "AnnotationProperty",
     "NamedIndividual",
     "Ontology",
 ];
@@ -235,13 +234,9 @@ pub struct TBox {
     /// `owl:complementOf` triple counts zero), and one per `owl:complementOf` triple that does
     /// NOT define a consumed complement node (a named-subject `A owl:complementOf B`, an orphan,
     /// or a malformed complement blank node). `owl:Nothing` and the bottom properties count one
-    /// each if the graph mentions them, because each is disjoint with itself. A datatype as a range counts one, uncaptured. These do NOT contribute to the certain-answer
-    /// rewriting but ARE consistency-relevant. The REWRITER never applies them;
-    /// a non-zero count signals that the UCQ answers may under-approximate the certain answers
-    /// when the KB is inconsistent (an inconsistent KB certain-answers everything) — unless the
-    /// opt-in `ql-consistency` check (`check_consistency`, sq-p6yb7) proves the KB consistent.
-    /// Surfaced SEPARATELY from `skipped` so callers can reason about the consistency gap
-    /// independently of the "axiom outside QL" gap.
+    /// each if the graph mentions them, because each is disjoint with itself. A datatype
+    /// as a range counts one, uncaptured. Check consistency separately from positive
+    /// rewriting. An inconsistent graph entails every tuple.
     ///
     /// INVARIANT (sq-p6yb7): `consistency_relevant == neg_incl.len() + consistency_uncaptured`
     /// — every tallied negative axiom is either structurally captured or counted uncaptured.
@@ -250,7 +245,7 @@ pub struct TBox {
     /// resolved to basic concepts), `owl:propertyDisjointWith` (both operands named
     /// properties), and the subClassOf-complement shape `B1 rdfs:subClassOf [ owl:complementOf
     /// B2 ]` (both operands resolved to basic concepts). Input to the opt-in `ql-consistency`
-    /// violation-query composition; never applied by the rewriter. sq-p6yb7
+    /// violation queries and to disjointness pruning on a confirmed consistent graph.
     pub neg_incl: Vec<NegativeInclusion>,
     /// Count of consistency-relevant axioms that could NOT be structurally captured into
     /// `neg_incl`: every NAMED-subject `owl:complementOf` triple (an
@@ -411,7 +406,7 @@ impl TBox {
                     }
                 }
                 // sq-pbz04.3.3 — negative/disjointness axioms: QL-legal but
-                // consistency-relevant. Counted separately (never applied to the rewrite).
+                // consistency-relevant. Counted separately from positive inclusions.
                 // sq-p6yb7 — additionally STRUCTURALLY captured where both operands
                 // resolve to QL basic shapes, so the opt-in `ql-consistency` check can compose
                 // a violation query per axiom; unresolvable shapes go to
@@ -477,6 +472,12 @@ impl TBox {
                             if OWL_CHARACTERISTIC_TYPES.contains(&local) {
                                 // Non-QL property characteristic: not applicable for rewriting.
                                 tbox.unrecognised_schema += 1;
+                            } else if local == "Restriction"
+                                && matches!(NodeKind::from_subject(&t.subject), NodeKind::Blank(_))
+                            {
+                                // The type of a class expression. Each axiom that uses the
+                                // expression decides whether it is captured. A named
+                                // restriction is never read, so it stays unrecognised.
                             } else if !OWL_LEGAL_DECL_TYPES.contains(&local) {
                                 // Unknown owl: object in rdf:type: count as unrecognised.
                                 tbox.unrecognised_schema += 1;

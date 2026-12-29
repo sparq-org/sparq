@@ -572,3 +572,28 @@ fn ontology_metadata_predicates_not_counted_as_unrecognised() {
         "the Manager subClassOf Employee axiom must be captured"
     );
 }
+
+/// Typing the blank node of a class expression adds no axiom. The axiom using the
+/// expression decides. Nothing reads a named restriction, so it stays unrecognised.
+#[test]
+fn restriction_typing_does_not_hide_the_verdict() {
+    let shape = |node: &str, filler: &str| {
+        [
+            format!("{node} <{RDF_TYPE}> <{OWL}Restriction> ."),
+            format!("{node} <{OWL}onProperty> <{EX}p> ."),
+            format!("{node} <{OWL}{filler}> <{OWL}Thing> ."),
+            format!("<{EX}A> <{RDFS}subClassOf> {node} ."),
+        ]
+    };
+    let captured = |node: &str, filler: &str| {
+        let lines = shape(node, filler);
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        TBox::extract(&triples(&lines)).fully_captured()
+    };
+    assert!(captured("_:r", "someValuesFrom"));
+    assert!(!captured("_:r", "allValuesFrom"));
+    assert!(!captured(&format!("<{EX}R>"), "someValuesFrom"));
+
+    let annotation = format!("<{EX}note> <{RDF_TYPE}> <{OWL}AnnotationProperty> .");
+    assert!(TBox::extract(&triples(&[&annotation])).fully_captured());
+}

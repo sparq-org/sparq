@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **OWL 2 QL query rewriting** is available in workspace builds of `sparq-cli` with
+  `--features ql`. Use `query <file> <format> --reason ql '<sparql>'` for conjunctive
+  SELECT and ASK queries, including unions. The CLI checks consistency and runs the
+  rewriting over the asserted graph. Rust callers can use `rewrite_with_data` and
+  `DataFacts` to prune impossible or redundant disjuncts and inspect the counts.
+
 - **sparq-reason (N3):** a rule premise's own `@forAll` is supported in more places. Its
   atoms can be proved by separately quantified statements, its predicate can be a
   variable, `rdf:first` or `rdf:rest`, and backward rules are allowed when they conclude
@@ -25,6 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fallback mode. (#2895)
 
 ### Fixed
+
+- **sparq-reason-ql** now returns answers that require two projected variables to
+  agree or a projected variable to equal a constant. Branch filters and VALUES see
+  the restored bindings. SELECT counts each projected tuple once. Inverse and range
+  rewrites preserve the RDF subject restriction on literals.
 
 - **sparq-reason:** `MaterializedN3Graph` agreed with a fresh run only for some insert
   orders when a premise joined on the subject of a `log:uri` over a literal that is not a

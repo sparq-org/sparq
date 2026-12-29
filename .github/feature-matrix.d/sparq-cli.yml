@@ -104,6 +104,12 @@
   features: "el"
   test: true
 
+# Exercise the query rewriter against the built CLI. The default job tests the missing feature.
+- name: "sparq-cli (ql — OWL 2 QL query rewriting)"
+  crate: "sparq-cli"
+  features: "ql"
+  test: true
+
 # sq-p4zci: the stratified-Datalog surface — `--reason datalog:<rules.dlog>` on
 # `query` and `reason <f> <fmt> datalog:<rules.dlog>` (forwards `sparq-reason/datalog`). Same
 # gap as the legs above: `load_datalog` and the whole `tests/datalog_cli.rs` suite are

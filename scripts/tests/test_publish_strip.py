@@ -116,6 +116,8 @@ class PublishStripTest(unittest.TestCase):
         members = strip.load_workspace(REPO_ROOT)
         removed_deps, _, removed_feats = strip.plan(members)
         published = {n for n, (_, _, pub) in members.items() if pub}
+        self.assertIn("sparq-reason-ql", removed_deps["sparq-cli"])
+        self.assertIn("ql", removed_feats["sparq-cli"])
         for name in published:
             self.assertNotIn("default", removed_feats[name], name)
             for dep in removed_deps[name]:

@@ -6,12 +6,9 @@
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
 </p>
 
-The **command-line interface** to the [sparq](../../README.md) RDF triplestore.
-
-Load and query RDF files, build on-disk indexes once and query them memory-mapped
-(out-of-core, near-zero heap), benchmark queries, and run RDFS / OWL-RL / N3 reasoning —
-all from one binary. Input is any RDF text format with transparent `.gz` / `.bz2` / `.zst`
-decompression; SELECT/ASK results render as a table, TSV, CSV, XML or JSON.
+The [sparq](../../README.md) CLI loads RDF files, builds and queries memory-mapped
+indexes, benchmarks queries and runs reasoners. It reads `.gz`, `.bz2` and `.zst`
+files transparently. SELECT and ASK support table, TSV, CSV, XML and JSON output.
 
 ## 🚀 Quickstart
 
@@ -26,6 +23,10 @@ cargo run --release -p sparq-cli -- query-mmap ./idx 'SELECT (COUNT(*) AS ?n) WH
 
 # Materialize RDFS/OWL-RL/N3 inference before querying
 cargo run --release -p sparq-cli -- query data.ttl turtle 'SELECT * WHERE { ?s ?p ?o }' --reason rdfs
+
+# Answer an OWL 2 QL query from a workspace checkout, with schema and data together
+cargo run --release -p sparq-cli --features ql -- query data.ttl turtle --reason ql \
+  'PREFIX : <urn:ex:> SELECT ?x ?y { ?x :p ?z . ?y :p ?z }' --format tsv
 ```
 
 ## ✨ Features
@@ -62,19 +63,19 @@ cargo run --release -p sparq-cli -- query data.ttl turtle 'SELECT * WHERE { ?s ?
 - **`--reason datalog:<rules.dlog>`** *(opt-in `datalog`; sq-p4zci)* — run a **stratified Datalog** program
   over the parsed triples, then query the closure: negation as failure + `AGGREGATE`/`FILTER`, which monotone RDFS/OWL-RL
   cannot express. Loud exit-1 outside the fragment or on a `NOT`/`AGGREGATE` cycle; exit 2, no fall-back, when off.
-- **`classify <file> <format> [out.nt]` / `--reason el`** *(opt-in `el` feature; sq-2ch27)* —
-  run the **OWL 2 EL** consequence-based classifier (`sparq-reason-el`, pulled with its `rbox` role
-  automaton) and materialize the class-subsumption lattice as `rdfs:subClassOf` triples (plus the
-  role-inclusion closure as `rdfs:subPropertyOf`) — complete for the **E1+E2 fragment** (CR1–CR6
-  class saturation + the CR10/CR11 role automaton), **not** for OWL 2 EL as a whole: the CLI does
-  **not** enable `cdomain`, so concrete-domain axioms (faceted `owl:onDatatype`, literal
-  `owl:hasValue`/`owl:oneOf`) are counted in `skipped_axioms` and **not applied**, and on such an
-  ontology the hierarchy can be incomplete. `classify` prints the report as `name<TAB>value` lines;
-  `--reason el` on `query` (and `reason <f> <fmt> el`) classifies then hands the augmented graph to
-  the ordinary query path. **OWL 2 RL is sound but *incomplete* for class classification** — use
-  `el`, not `--reason owl`, when you need the EL class hierarchy. Honest incompleteness (skipped
-  axioms, a non-regular RBox, unsatisfiable classes) is reported on stderr, never swallowed;
-  without the feature `--reason el` exits 2 naming it rather than silently downgrading to RL.
+- **`classify <file> <format> [out.nt]` / `--reason el`** (opt-in `el`) materialises the
+  OWL 2 EL class and role hierarchies. The CLI enables `rbox` for E1+E2 coverage and omits
+  `cdomain`. Concrete-domain axioms count as `skipped_axioms` and may leave the hierarchy
+  incomplete. `classify` prints a tab-separated report. Skipped axioms, non-regular role
+  hierarchies and unsatisfiable classes are reported on stderr. Without `el`, exit 2.
+- **`query … --reason ql`** requires `--features ql` in a workspace build (off by default,
+  stripped from crates.io). The [OWL 2 QL rewriter](../sparq-reason-ql/README.md) checks
+  the loaded default graph for consistency, prunes against its indexes and runs conjunctive
+  SELECT or ASK queries including UNION. SELECT returns distinct answers. The graph stays
+  unchanged and `--format` and `--count` still work. A violation names the axiom and exits 1.
+  Unknown consistency or incomplete capture gives one stderr note with counts and answers
+  from captured axioms. An unsupported query, missing feature or `reason <file> <format> ql`
+  exits 2. QL produces no closure.
 - **`tabular <csv[.gz|.zst|.bz2]> …`** *(opt-in `tabular` feature; sq-lsp7k.8)* —
   **materializing tabular→RDF import**: stream CSV rows through a direct mapping (subject IRI
   template `{col}`/`{_row}` via `--template`, per-column predicates, `xsd` datatype inference,
@@ -108,11 +109,9 @@ cargo run --release -p sparq-cli -- query data.ttl turtle 'SELECT * WHERE { ?s ?
 
 - **How-to** — [`skills/cli/SKILL.md`](../../skills/cli/SKILL.md) (full subcommand reference)
   and [`skills/inference/SKILL.md`](../../skills/inference/SKILL.md) (reasoning).
-- **API reference** — run `cargo run -p sparq-cli` with no arguments for the usage block; rustdoc at
-  [docs.rs/sparq-cli](https://docs.rs/sparq-cli).
+- **API reference** — `cargo run -p sparq-cli` prints usage. See [rustdoc](https://docs.rs/sparq-cli).
 - **Design** — [`research/ARCHITECTURE.md`](../../research/ARCHITECTURE.md).
-- **Performance** — see the [benchmarks dashboard](https://sparq.jeswr.org/dev/bench);
-  numbers are not baked into docs.
+- **Performance** — see the [benchmarks dashboard](https://sparq.jeswr.org/dev/bench).
 - **Contribute** — [`AGENTS.md`](../../AGENTS.md) and [`CONTRIBUTING.md`](../../CONTRIBUTING.md).
 
 ## License

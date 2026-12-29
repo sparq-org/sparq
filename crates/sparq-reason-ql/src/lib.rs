@@ -1,36 +1,13 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)] // sq-t5bne: crate has zero `unsafe`.
 
-//! See the crate README (rendered above) for the capability overview and the honest scope.
-//!
-//! The load-bearing entry points are [`as_conjunctive_query`] and [`as_ucq`] (the always-present,
-//! fail-closed **CQ/UCQ-shape gates**) and, behind the off-by-default `experimental` feature,
-//! `rewrite` (the baseline PerfectRef DL-Lite_R query rewriter) and `rewrite_production` (the
-//! production path: PerfectRef + tree-witness folding + UCQ-containment minimisation). Behind the
-//! off-by-default `ql-consistency` feature (which pulls `experimental`), `check_consistency` /
-//! `check_consistency_with` decide DL-Lite_R KB consistency by violation-query composition
-//! (sq-p6yb7). All are plain code spans here, not intra-doc links, since those items are absent
-//! from the default-feature doc surface. The algorithm lives in six modules: `cq` (the gate),
-//! `dllite` (TBox extraction), `perfectref` (the rewrite/reduce saturation), `treewitness`
-//! (bounded existential-witness folding), `minimise` (UCQ-containment minimisation by
-//! homomorphism), and `consistency` (the violation-query satisfiability check).
-//!
-//! The rewriter is validated two independent ways: syntactically against a hand-checked DL-Lite_R
-//! oracle, and executably against an OWL 2 RL materialise-then-query baseline
-//! (`tests/rl_baseline_differential.rs`, sq-wxaas) — on fixtures inside the RL ∩ QL overlap the
-//! rewrite-the-query and close-the-data strategies must return identical answers, while an
-//! existential-generating axiom (which has no OWL 2 RL superclass form) pins the direction of the
-//! profiles' legitimate divergence: QL strictly richer, never poorer. On the FORMAL DL-Lite_R
-//! suite (the hand-derived certain-answer oracle from sq-g19x0) the rewrite is sound AND complete
-//! case by case — that has GRADUATED to a pinned floor (sq-qo1a9): `sparq-conformance`'s
-//! `ql_dllite_suite` runner rewrites each case and asserts its UCQ, evaluated over the unmodified
-//! ABox, returns exactly the hand-derived certain answers; it is a `sparq extension` row in the
-//! central scoreboard (tallied separately, NOT a full-OWL-2-QL-conformance claim, since no runnable
-//! normative W3C QL certain-answer suite exists). The BROADER `pr:QL` `sparql11/entailment` arm
-//! (sq-kuvu3, opt-in `sparq-conformance/ql-experimental`) stays experimental / OutOfScope — it
-//! mixes intensional cases outside sound rewriting, so the harness reports honestly what it
-//! computes (fail-closed abstain / computed-equivalent evidence / computed-divergent gap), never a
-//! graduated conformance pass — see the README.
+//! The `cq` gate and `dllite` ontology extractor are always available. With
+//! `experimental`, PerfectRef carries answer tuples through saturation. The
+//! same worklist folds tree witnesses. Production adds bounded containment. A caller
+//! can supply `DataFacts` to prune that union for one asserted snapshot.
+//! The emitter restores all answer columns before applying branch modifiers.
+//! The optional `ql-consistency` checker reuses PerfectRef on boolean violation
+//! queries. It must run separately when consistency is in question.
 
 #[cfg(feature = "ql-consistency")]
 mod consistency;
@@ -43,6 +20,8 @@ mod minimise;
 #[cfg(feature = "experimental")]
 mod perfectref;
 #[cfg(feature = "experimental")]
+mod prune;
+#[cfg(feature = "experimental")]
 mod treewitness;
 
 #[cfg(feature = "ql-consistency")]
@@ -51,6 +30,8 @@ pub use consistency::{
 };
 pub use cq::{as_conjunctive_query, as_ucq, ConjunctiveQuery, CqError, Ucq, ValuesBlock};
 pub use dllite::{Basic, ConceptInclusion, NegativeInclusion, Role, TBox};
+#[cfg(feature = "experimental")]
+pub use prune::DataFacts;
 
 #[cfg(feature = "experimental")]
 use spargebra::algebra::GraphPattern;
@@ -62,8 +43,8 @@ use spargebra::Query;
 #[cfg(feature = "experimental")]
 #[derive(Clone, Debug)]
 pub struct Rewritten {
-    /// The rewritten SPARQL query — a union of conjunctive queries under the original
-    /// projection/distinct — ready to run UNCHANGED through the engine's query path.
+    /// Ready to evaluate over the asserted graph. SELECT returns distinct projected
+    /// tuples, even when several proofs yield the same answer.
     pub query: Query,
     /// What the TBox extraction and rewrite produced (disjunct count, skipped non-QL axioms).
     pub report: RewriteReport,
@@ -73,64 +54,34 @@ pub struct Rewritten {
 #[cfg(feature = "experimental")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RewriteReport {
-    /// Number of conjunctive queries in the emitted UCQ. For [`rewrite`] this is the raw
-    /// PerfectRef UCQ size (1 = the TBox added nothing); for [`rewrite_production`] this is the
-    /// MINIMISED UCQ size (the count actually emitted into the query).
+    /// Number of disjuncts emitted, possibly zero after data-aware pruning.
     pub disjuncts: usize,
-    /// TBox axioms outside the DL-Lite_R (OWL 2 QL) fragment that were IGNORED for rewriting
-    /// (never silently applied). See [`TBox::skipped`].
+    /// TBox axioms outside the rewriting fragment. See [`TBox::skipped`].
     pub skipped_axioms: usize,
-    /// The UCQ size BEFORE containment minimisation (PerfectRef + tree-witness foldings). For
-    /// [`rewrite`] this equals `disjuncts` (no minimisation is applied); for [`rewrite_production`]
-    /// it is the pre-minimisation count, so `disjuncts_before_minimisation - disjuncts` is the
-    /// number of redundant disjuncts dropped. Never below `disjuncts` (minimisation only removes).
+    /// Number of disjuncts before containment and data-aware pruning.
     pub disjuncts_before_minimisation: usize,
+    /// Dropped because an asserted triple pattern cannot match.
+    pub pruned_empty: usize,
+    /// Dropped by containment using verified data inclusions.
+    pub pruned_inclusion: usize,
+    /// Dropped because a match would contradict a confirmed consistency verdict.
+    pub pruned_disjoint: usize,
 }
 
-/// Rewrite a conjunctive SPARQL query into the **union of conjunctive queries** whose evaluation
-/// over the **unmodified data** returns the **certain answers** under the DL-Lite_R (OWL 2 QL)
-/// TBox extracted from `tbox` (a slice of RDF triples carrying the schema). EXPERIMENTAL.
+/// Rewrite a conjunctive SELECT or ASK, including a union of such queries, under
+/// the positive DL-Lite_R inclusions extracted from `tbox`. Run the resulting query
+/// over the unmodified default graph. Check consistency separately, since an
+/// inconsistent graph entails every tuple.
 ///
-/// **UCQ input (B1):** a top-level `UNION` of CQ branches is also accepted; each branch is
-/// rewritten independently and the results unioned (certain answers distribute over union in
-/// DL-Lite_R). Use `rewrite` directly; the gate classifies the input via `as_ucq`.
+/// The [gate](as_ucq) rejects unsupported queries with [`CqError::OutOfScope`].
+/// Each branch can have its own fully bound VALUES and stable FILTERs over projected
+/// variables. Reduction may bind two columns to the same term or to a constant.
+/// The emitter restores the original bindings before applying those modifiers and
+/// deduplicates SELECT rows after projection.
 ///
-/// **Literal-object atoms (B2):** role atoms with literal constants in the object position are
-/// now accepted (e.g. `?x foaf:name "Alice"@en`). A literal is never an unbound position, so
-/// the applicability condition is untouched; role inclusions carry it unchanged.
-///
-/// **FILTER on distinguished-only variables (B3):** a `FILTER(expr)` that mentions only
-/// projected (answer) variables is passed through unmodified and re-applied after rewriting.
-///
-/// **Constant-only VALUES over distinguished variables (B4):** a `VALUES` block whose
-/// variables are all distinguished and whose rows are fully bound constants is passed through
-/// and re-applied after rewriting. `UNDEF` cells or non-distinguished variables → rejected.
-///
-/// **Per-branch FILTER/VALUES in a multi-branch UCQ (sq-sg542):** when the UCQ has more than one
-/// branch and a branch carries its own FILTER/VALUES — e.g. an alternation path under a FILTER
-/// (`?x :p1|:p2 ?y FILTER(?x != :Bad)`, whose desugaring distributes the FILTER into every
-/// branch), or a hand-written `{ … FILTER } UNION { … }` — each branch emits ITS OWN modifiers
-/// over ITS OWN sub-union, so a branch's FILTER constrains only that branch (never hoisted over
-/// the whole union, never dropped). Each branch's modifier still obeys the B3/B4 distinguished-only
-/// discipline. This shape was previously rejected fail-closed; it is now soundly answered.
-///
-/// **Intensional-atom guard (B6):** a role atom whose predicate is semantics-bearing schema
-/// vocabulary (`rdfs:subClassOf`, `rdfs:subPropertyOf`, `rdfs:domain`, `rdfs:range`, any
-/// `owl:` predicate) is **rejected** as `OutOfScope` — the rewriter evaluates over ABox data
-/// only and would silently under-answer such a query. Annotation predicates (`rdfs:label`,
-/// `rdfs:comment`, `rdfs:seeAlso`, `rdfs:isDefinedBy`) remain admitted as plain role atoms.
-///
-/// FAIL-CLOSED: if `query` is not a (union of) conjunctive quer(y/ies) the rewriter is sound
-/// for, this returns [`CqError::OutOfScope`] naming the construct — it NEVER silently mis-answers
-/// a non-CQ/UCQ query. The gate ([`as_ucq`]) runs first and unconditionally.
-///
-/// The returned [`Rewritten::query`] runs unchanged through the engine (the spargebra
-/// rewrite seam): a UCQ folds to a `Union` tree of `Bgp`s under the original projection.
-///
-/// Scope (honest): the rewriter handles the POSITIVE DL-Lite_R inclusions
-/// (`rdfs:subClassOf`/`subPropertyOf`/`domain`/`range`, `owl:inverseOf`, unqualified `∃R`
-/// restrictions). It does NOT minimise the UCQ (no containment check — the deferred production
-/// path) and does NOT check consistency. See the crate README for the full boundary.
+/// The PerfectRef worklist folds unshared existential witnesses. It never consumes
+/// an answer or a shared join. For bounded containment use [`rewrite_production`].
+/// For a specific asserted snapshot see [`rewrite_with_data`].
 ///
 /// ```
 /// # #[cfg(feature = "experimental")] {
@@ -153,99 +104,12 @@ pub struct RewriteReport {
 /// ```
 #[cfg(feature = "experimental")]
 pub fn rewrite(query: &Query, tbox: &[oxrdf::Triple]) -> Result<Rewritten, CqError> {
-    // 1. FAIL-CLOSED UCQ-shape gate (the soundness keystone — always first).
-    let ucq = as_ucq(query)?;
-    // 2. Extract the DL-Lite_R TBox once (shared across branches).
-    let tbox_model = TBox::extract(tbox);
-    // 3. Fold each branch's PerfectRef UCQ back into a spargebra body.
-    //
-    //    BRANCH-AWARE emission (sq-sg542): when the UCQ has MORE THAN ONE branch AND at least one
-    //    branch carries a per-branch FILTER/VALUES — e.g. `?x :p1|:p2 ?y FILTER(?x != :Bad)`, whose
-    //    #1671 alternation desugaring distributes the top-level FILTER into EACH branch, or a
-    //    hand-written `{ ?x a :A FILTER(...) } UNION { ?x a :B }` — each branch emits ITS OWN
-    //    modifiers over ITS OWN sub-union (`emit::ucq_to_pattern_per_branch`). A branch's FILTER
-    //    then constrains only that branch, never hoisted over the whole union (the old
-    //    single-passthrough emitter would have applied branch[0]'s filter to every branch AND
-    //    dropped later branches' filters — the unsoundness this bead closes, formerly rejected
-    //    fail-closed here). The gate enforces the distinguished-only B3/B4 discipline PER BRANCH,
-    //    so every such multi-branch-modifier UCQ is now soundly ANSWERED rather than abstained.
-    if ucq.branches.len() > 1 && any_branch_has_modifier(&ucq) {
-        let mut per_branch: Vec<(Vec<perfectref::Cq>, &ConjunctiveQuery)> =
-            Vec::with_capacity(ucq.branches.len());
-        let mut disjuncts = 0usize;
-        for branch in &ucq.branches {
-            let (atoms, answer) = emit::cq_to_atoms(branch)?;
-            let branch_ucq = perfectref::perfect_ref(atoms, answer, &tbox_model);
-            disjuncts += branch_ucq.len();
-            per_branch.push((branch_ucq, branch));
-        }
-        let body = emit::ucq_to_pattern_per_branch(per_branch);
-        let rewritten = rewrap(query, &ucq, body);
-        return Ok(Rewritten {
-            query: rewritten,
-            report: RewriteReport {
-                disjuncts,
-                skipped_axioms: tbox_model.skipped,
-                disjuncts_before_minimisation: disjuncts,
-            },
-        });
-    }
-
-    //    FLAT path — a single-branch UCQ (the one branch IS the whole query, so its own
-    //    filter_exprs/values_blocks are re-applied soundly by `ucq_to_pattern`) OR a multi-branch
-    //    UCQ with NO per-branch modifier (branch[0] carries nothing to hoist). Byte-identical to
-    //    the pre-sq-sg542 emission for every previously-accepted shape.
-    let mut all_disjuncts: Vec<perfectref::Cq> = Vec::new();
-    for branch in &ucq.branches {
-        let (atoms, answer) = emit::cq_to_atoms(branch)?;
-        let branch_ucq = perfectref::perfect_ref(atoms, answer, &tbox_model);
-        all_disjuncts.extend(branch_ucq);
-    }
-    let disjuncts = all_disjuncts.len();
-    let cq_for_passthrough = &ucq.branches[0];
-    let body = emit::ucq_to_pattern(all_disjuncts, cq_for_passthrough);
-    let rewritten = rewrap(query, &ucq, body);
-    Ok(Rewritten {
-        query: rewritten,
-        report: RewriteReport {
-            disjuncts,
-            skipped_axioms: tbox_model.skipped,
-            disjuncts_before_minimisation: disjuncts,
-        },
-    })
+    rewrite_ucq(query, as_ucq(query)?, &TBox::extract(tbox), Mode::Baseline)
 }
 
-/// Whether any branch of `ucq` carries a per-branch FILTER or VALUES — the condition that
-/// selects the BRANCH-AWARE emitter (`emit::ucq_to_pattern_per_branch`, sq-sg542) over the flat
-/// single-passthrough fold. A single-branch UCQ never needs it (the branch IS the whole query).
-#[cfg(feature = "experimental")]
-fn any_branch_has_modifier(ucq: &Ucq) -> bool {
-    ucq.branches
-        .iter()
-        .any(|b| !b.filter_exprs.is_empty() || !b.values_blocks.is_empty())
-}
-
-/// Rewrite a conjunctive SPARQL query into the **minimised** union of conjunctive queries via the
-/// PRODUCTION path: baseline PerfectRef saturation, **augmented** with bounded **tree-witness**
-/// folding (existential witnesses captured without an unbounded chase), then **UCQ-containment
-/// minimisation** (redundant disjuncts dropped by the homomorphism containment test). EXPERIMENTAL.
-///
-/// All broadened shapes from [`rewrite`] (B1 UCQ, B2 literal atoms, B3 FILTER, B4 VALUES, B6
-/// intensional-atom guard) apply here as well.
-///
-/// SOUNDNESS — the certain-answer set is IDENTICAL to [`rewrite`]'s. PerfectRef is sound +
-/// complete, so the augmented pre-minimisation UCQ has at least PerfectRef's answers; tree-witness
-/// folding only adds disjuncts that are themselves PerfectRef-derivable (so it adds no NEW
-/// answers); and minimisation drops only a disjunct **contained** in a retained one (so it removes
-/// no answers). The net result has the same answers in a SMALLER UCQ. As in [`rewrite`], answers that
-/// need two answer variables, or an answer variable and a constant, to be the same term are
-/// missing, because the rewriting never makes two answer columns equal. The
-/// containment check is NP-complete and **fail-closed**: when containment cannot be decided within
-/// the search budget the disjunct is KEPT (never dropped on uncertainty) — an over-aggressive
-/// minimisation that dropped a non-contained disjunct would be an unsoundness bug.
-///
-/// FAIL-CLOSED CQ/UCQ-shape gate as in [`rewrite`]: a non-CQ/UCQ query is rejected as
-/// [`CqError::OutOfScope`], never mis-answered.
+/// As [`rewrite`], with bounded containment minimisation after saturation.
+/// A disjunct can be removed only when a homomorphism proves that another live
+/// disjunct supplies all of its answer tuples. An undecided comparison keeps it.
 ///
 /// ```
 /// # #[cfg(feature = "experimental")] {
@@ -269,121 +133,113 @@ fn any_branch_has_modifier(ucq: &Ucq) -> bool {
 /// ```
 #[cfg(feature = "experimental")]
 pub fn rewrite_production(query: &Query, tbox: &[oxrdf::Triple]) -> Result<Rewritten, CqError> {
-    // 1. FAIL-CLOSED UCQ-shape gate (the soundness keystone — always first).
-    let ucq = as_ucq(query)?;
-    // 2. Extract the DL-Lite_R TBox once (shared across branches).
-    let tbox_model = TBox::extract(tbox);
-    let answer_for_minimise: Vec<String> = ucq
-        .distinguished
-        .iter()
-        .map(|v| v.as_str().to_string())
-        .collect();
+    rewrite_ucq(
+        query,
+        as_ucq(query)?,
+        &TBox::extract(tbox),
+        Mode::Production,
+    )
+}
 
-    // 3. BRANCH-AWARE production path (sq-sg542): a multi-branch UCQ where any branch carries a
-    //    per-branch FILTER/VALUES is minimised PER BRANCH — cross-branch minimisation would be
-    //    unsound here, since a disjunct in branch i carries branch i's modifier and is NOT
-    //    interchangeable with a disjunct in branch j — then each branch's minimal UCQ is wrapped in
-    //    ITS OWN modifier and the branches are top-unioned. Same per-branch-isolation soundness as
-    //    `rewrite`; minimisation stays fail-closed (a disjunct is dropped only when PROVEN contained
-    //    in a RETAINED disjunct of the SAME branch, so no answer of any branch is removed).
-    if ucq.branches.len() > 1 && any_branch_has_modifier(&ucq) {
-        let mut per_branch: Vec<(Vec<perfectref::Cq>, &ConjunctiveQuery)> =
-            Vec::with_capacity(ucq.branches.len());
-        let mut before = 0usize;
-        let mut disjuncts = 0usize;
-        for branch in &ucq.branches {
-            let (atoms, answer) = emit::cq_to_atoms(branch)?;
-            let perfect = perfectref::perfect_ref(atoms, answer.clone(), &tbox_model);
-            let mut augmented: Vec<perfectref::Cq> = Vec::new();
-            for disjunct in perfect {
-                for folded in treewitness::tree_witness_ucq(disjunct, &tbox_model) {
-                    augmented.push(folded);
-                }
-            }
-            // De-duplicate structurally WITHIN the branch (honest pre-minimisation tally).
-            let mut seen = rustc_hash::FxHashSet::default();
-            augmented.retain(|c| seen.insert(c.clone()));
-            before += augmented.len();
-            let minimal = minimise::minimise_ucq(augmented, &answer_for_minimise);
-            disjuncts += minimal.len();
-            per_branch.push((minimal, branch));
-        }
-        let body = emit::ucq_to_pattern_per_branch(per_branch);
-        let rewritten = rewrap(query, &ucq, body);
-        return Ok(Rewritten {
-            query: rewritten,
-            report: RewriteReport {
-                disjuncts,
-                skipped_axioms: tbox_model.skipped,
-                disjuncts_before_minimisation: before,
-            },
-        });
-    }
+/// As [`rewrite_production`], specialised to the asserted snapshot described by
+/// `data`. Reuse the [`TBox`] extracted for the consistency check. Only the
+/// caller can vouch for the [`DataFacts`]. Recompute the rewriting if they change.
+///
+/// A graph found inconsistent entails everything and should be reported as
+/// such instead of running a positive rewriting. If consistency is unknown,
+/// leave [`DataFacts::is_consistent`] at its default.
+#[cfg(feature = "experimental")]
+pub fn rewrite_with_data(
+    query: &Query,
+    tbox: &TBox,
+    data: &dyn DataFacts,
+) -> Result<Rewritten, CqError> {
+    rewrite_ucq(
+        query,
+        as_ucq(query)?,
+        tbox,
+        Mode::Data(prune::Pruner::new(data)),
+    )
+}
 
-    // 4. FLAT path (unchanged): cross-branch dedup + containment minimisation for a single-branch
-    //    UCQ or a multi-branch UCQ with NO per-branch modifier. Byte-identical to the pre-sq-sg542
-    //    emission for every previously-accepted shape.
-    let mut augmented: Vec<perfectref::Cq> = Vec::new();
-    for branch in &ucq.branches {
-        let (atoms, answer) = emit::cq_to_atoms(branch)?;
-        let perfect = perfectref::perfect_ref(atoms, answer.clone(), &tbox_model);
-        for disjunct in perfect {
-            for folded in treewitness::tree_witness_ucq(disjunct, &tbox_model) {
-                augmented.push(folded);
-            }
-        }
-    }
-    let before = {
-        // De-duplicate structurally for the honest "before minimisation" tally.
-        let mut seen = rustc_hash::FxHashSet::default();
-        augmented.retain(|c| seen.insert(c.clone()));
-        augmented.len()
+#[cfg(feature = "experimental")]
+enum Mode<'a> {
+    Baseline,
+    Production,
+    Data(prune::Pruner<'a>),
+}
+
+#[cfg(feature = "experimental")]
+fn rewrite_ucq(
+    query: &Query,
+    ucq: Ucq,
+    tbox: &TBox,
+    mut mode: Mode<'_>,
+) -> Result<Rewritten, CqError> {
+    let mut report = RewriteReport {
+        skipped_axioms: tbox.skipped,
+        ..RewriteReport::default()
     };
-    let minimal = minimise::minimise_ucq(augmented, &answer_for_minimise);
-    let disjuncts = minimal.len();
-    let cq_for_passthrough = &ucq.branches[0];
-    let body = emit::ucq_to_pattern(minimal, cq_for_passthrough);
-    let rewritten = rewrap(query, &ucq, body);
+    // Cross-branch containment is valid only for interchangeable modifiers.
+    let separate = ucq
+        .branches
+        .iter()
+        .any(|b| !b.filter_exprs.is_empty() || !b.values_blocks.is_empty());
+    let group_size = if separate { 1 } else { ucq.branches.len() };
+    let mut groups = Vec::new();
+    for group in ucq.branches.chunks(group_size) {
+        let mut disjuncts = Vec::new();
+        for branch in group {
+            let (atoms, answer) = emit::cq_to_atoms(branch)?;
+            // An inverse path can put a literal constant in subject position.
+            if atoms
+                .iter()
+                .any(|a| matches!(a.subject(), perfectref::Term::Lit(_)))
+            {
+                continue;
+            }
+            disjuncts.extend(perfectref::perfect_ref(atoms, answer, tbox));
+        }
+        disjuncts.sort_unstable();
+        disjuncts.dedup();
+        report.disjuncts_before_minimisation += disjuncts.len();
+        if !matches!(mode, Mode::Baseline) {
+            disjuncts = minimise::minimise_ucq(disjuncts);
+        }
+        if let Mode::Data(pruner) = &mut mode {
+            pruner.prune(&mut disjuncts, tbox, &mut report);
+        }
+        report.disjuncts += disjuncts.len();
+        groups.push((disjuncts, &group[0]));
+    }
+    let body = emit::ucq_to_pattern_per_branch(groups);
     Ok(Rewritten {
-        query: rewritten,
-        report: RewriteReport {
-            disjuncts,
-            skipped_axioms: tbox_model.skipped,
-            disjuncts_before_minimisation: before,
-        },
+        query: rewrap(query, &ucq, body),
+        report,
     })
 }
 
-/// Re-wrap a rewritten UCQ `body` in the original query's projection + DISTINCT, preserving
-/// SELECT-vs-ASK and the projected variables. The dataset/base-IRI are dropped (a rewritten UCQ
-/// runs against the same default dataset; carrying a custom dataset through is out of MVP scope
-/// — the gate accepts only default-dataset CQs implicitly, since GRAPH is rejected).
+/// Certain answers form a set. Project away witnesses before deduplicating
+/// so overlapping disjuncts and multiple proofs never multiply an answer.
 #[cfg(feature = "experimental")]
 fn rewrap(original: &Query, ucq: &Ucq, body: GraphPattern) -> Query {
-    use spargebra::term::Variable;
-    let projected: Vec<Variable> = ucq.distinguished.clone();
-    // Apply DISTINCT first (innermost), then Project — matching spargebra's nesting.
-    let inner = if ucq.distinct {
-        GraphPattern::Distinct {
-            inner: Box::new(body),
-        }
-    } else {
-        body
-    };
     match original {
-        Query::Ask { .. } => Query::Ask {
+        Query::Ask { base_iri, .. } => Query::Ask {
             dataset: None,
-            pattern: inner,
-            base_iri: None,
+            pattern: body,
+            base_iri: base_iri.clone(),
         },
-        _ => Query::Select {
+        Query::Select { base_iri, .. } => Query::Select {
             dataset: None,
-            pattern: GraphPattern::Project {
-                inner: Box::new(inner),
-                variables: projected,
+            pattern: GraphPattern::Distinct {
+                inner: Box::new(GraphPattern::Project {
+                    inner: Box::new(body),
+                    variables: ucq.distinguished.clone(),
+                }),
             },
-            base_iri: None,
+            base_iri: base_iri.clone(),
         },
+        _ => unreachable!("only SELECT and ASK pass the UCQ gate"),
     }
 }
 

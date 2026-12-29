@@ -375,12 +375,7 @@ fn match_term(
         Term::Const(iri) => {
             return matches!(val, RdfTerm::NamedNode(n) if n.as_str() == iri);
         }
-        Term::Lit(lv, ld, lang) => {
-            return matches!(val, RdfTerm::Literal(l)
-                if l.value() == lv
-                    && l.datatype().as_str() == ld
-                    && l.language() == lang.as_deref());
-        }
+        Term::Lit(lit) => return matches!(val, RdfTerm::Literal(l) if l == &lit.0),
         Term::Var(v) => BindKey::Var(v.clone()),
         Term::Unbound(id) => BindKey::Unbound(*id),
     };
