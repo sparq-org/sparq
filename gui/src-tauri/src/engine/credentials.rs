@@ -212,7 +212,8 @@ mod tests {
             }
             let mut lines: Vec<_> = result.lines().collect();
             lines.sort();
-            assert_eq!(lines.join("\n"), expected.trim());
+            // By line, because a Windows checkout ends them with CRLF.
+            assert_eq!(lines, expected.lines().collect::<Vec<_>>());
         }
     }
 
