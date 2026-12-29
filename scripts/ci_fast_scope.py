@@ -22,14 +22,12 @@ ONE place decides two things, in this order:
 EVERY UNCERTAINTY TAKES `everything()`: a constant set that needs no cargo metadata — a
 set narrowed through a dependency graph we have just said we do not trust would be a check
 that goes green having run nothing — UNION every workspace member the diff touches, so the
-widest answer can never run less than a narrow one. `outputs()` raises rather than return
+widest answer never runs less than a narrow one would. `outputs()` raises rather than return
 a full tier with nothing at all to run.
 
 THE PLAN IS MADE BY THE BASE COMMIT'S COPY of this file and of `ci_select.py`, against the
 merged tree (ci-fast.yml): the rules that decide what a pull request must run are not the
-pull request's own to rewrite. Rewriting ci-fast.yml itself is outside what this can
-reach; only review or a ruleset-level required workflow covers that
-(docs/branch-protection.md).
+pull request's own to rewrite (docs/branch-protection.md).
 """
 
 from __future__ import annotations
@@ -95,6 +93,8 @@ _EVERYTHING_PATHS: list[tuple[str, str]] = [
     ("rust-toolchain", "the compiler pin affects all codegen"),
     ("rust-toolchain.toml", "the compiler pin affects all codegen"),
     (".cargo/**", "global rustflags, registries and build config"),
+    ("clippy.toml", "what the lint step enforces in every crate"),
+    (".clippy.toml", "what the lint step enforces in every crate"),
     ("vendor/**", "a vendored crate is built into the graph the whole workspace resolves"),
     # The gate's own definition, the files the plan is made from, and the tables they
     # read. A diff that reaches one of them changes the deciding, not just the decided.
@@ -223,9 +223,10 @@ def _members(root: Path) -> dict[str, str]:
     """`crates/<dir>` -> package name, read from the manifests of the tree being planned.
 
     The directory is what attributes a path to a crate; the name is what `-p` takes. A
-    manifest this cannot read is skipped, because every cargo command in the job reds on
-    one. Empty for a tree with no crates at all, and `everything()` then keeps its whole
-    constant set rather than filtering it against nothing.
+    manifest this cannot read is left out, and `_changed_crates` then raises for any path
+    in that directory: the check widens and cargo reports the manifest. Empty for a tree
+    with no crates at all, and `everything()` then keeps its whole constant set rather
+    than filtering it against nothing.
     """
     out: dict[str, str] = {}
     for manifest in sorted((root / "crates").glob("*/Cargo.toml")):
@@ -239,26 +240,56 @@ def _members(root: Path) -> dict[str, str]:
     return out
 
 
-def _lock_externals(text: str) -> set[tuple]:
-    """Every EXTERNAL package a Cargo.lock resolves, as (name, version, source, checksum).
+def _lock_records(text: str) -> tuple[dict[tuple, tuple], dict[str, tuple]]:
+    """What a Cargo.lock resolves: (external packages, the packages with no source).
 
-    A first-party member carries no `source`, so what is left is exactly the part of the
-    lock that no crate of this repo owns.
+    Each maps to everything the lock says of it, its dependency edges included. An edge is
+    written as short as the lock allows (`foo`, `foo 1.2.3` once there are two versions,
+    then the source as well), so each is resolved to the package it names before it is
+    compared; otherwise a second version of `foo` would look like a change to every
+    package that uses the first. An edge to a package of this repo is its name alone.
     """
-    return {(p.get("name"), p.get("version"), p.get("source"), p.get("checksum"))
-            for p in tomllib.loads(text).get("package", []) if p.get("source")}
+    packages = tomllib.loads(text).get("package", [])
+    by_name: dict[str, list[dict]] = {}
+    for package in packages:
+        by_name.setdefault(package["name"], []).append(package)
+
+    def edge(entry: str) -> tuple:
+        name, version, source = (entry.split(" ", 2) + [None, None])[:3]
+        source = source.strip("()") if source else None
+        found = [p for p in by_name.get(name, [])
+                 if version in (None, p["version"])
+                 and (source is None or p.get("source", "").split("#")[0] == source.split("#")[0])]
+        if len(found) != 1:
+            raise ci_select.SelectorError(f"Cargo.lock: {entry!r} names {len(found)} packages")
+        target = found[0]
+        return (name, target["version"], target["source"]) if target.get("source") else (name,)
+
+    externals, local = {}, {}
+    for p in packages:
+        edges = frozenset(edge(entry) for entry in p.get("dependencies", []))
+        if p.get("source"):
+            externals[p["name"], p["version"], p["source"]] = (p.get("checksum"), edges)
+        else:
+            local[p["name"]] = (p["version"], edges)
+    return externals, local
 
 
-def _lock_is_covered(root: Path, base: str) -> bool:
-    """Does the merged Cargo.lock still resolve every external package the base did?
+def _lock_changes(root: Path, base: str) -> set[str] | None:
+    """The packages of this repo whose own Cargo.lock record this change edits, or None
+    when an EXTERNAL package the base resolved is gone or differs in anything.
 
-    Then the diff only ADDS packages or edits first-party member records, and what it can
-    change is reachable through the crates the diff changes. A version, a source, a
-    checksum or a package GONE is attributable to no crate and takes the whole set. A lock
-    that cannot be parsed raises, which is itself an uncertainty.
+    None is attributable to no crate and takes the whole set. Otherwise every external
+    package is as it was, the diff only ADDS some, and what it can change is reachable
+    through the crates whose records or files it edits. A lock that cannot be read raises,
+    which is itself an uncertainty.
     """
-    before = _lock_externals(_git(root, "show", f"{base}:Cargo.lock"))
-    return before <= _lock_externals((root / "Cargo.lock").read_text(encoding="utf-8"))
+    before, ours_before = _lock_records(_git(root, "show", f"{base}:Cargo.lock"))
+    after, ours = _lock_records((root / "Cargo.lock").read_text(encoding="utf-8"))
+    if any(after.get(key) != record for key, record in before.items()):
+        return None
+    return {name for name in ours_before.keys() | ours.keys()
+            if ours_before.get(name) != ours.get(name)}
 
 
 # ---------------------------------------------------------------------------
@@ -325,7 +356,10 @@ class Plan:
 
 def everything(reason: str, paths: list[str] | None = None, root: Path = ROOT) -> Plan:
     """The whole set: every crate this check can run anything for, PLUS every workspace
-    member the diff touches, so the widest answer can never run less than a narrow one.
+    member `paths` touches, so the widest answer never runs less than a narrow one would.
+
+    `paths` only ever ADDS crates here, so a best-effort list is welcome (`_touched`). The
+    plan itself carries no diff, and every step keyed on one runs.
 
     Derived from NO cargo metadata: a fallback is exactly the case where the dependency
     graph is what cannot be trusted. A listed crate with no manifest in the tree being
@@ -340,7 +374,7 @@ def everything(reason: str, paths: list[str] | None = None, root: Path = ROOT) -
     def keep(crates: set[str] | list[str]) -> list[str]:
         return sorted((set(crates) & names if names else set(crates)) | touched)
 
-    return Plan("full", True, reason, keep(NEXTEST_TODAY), keep(EVERYTHING), paths)
+    return Plan("full", True, reason, keep(NEXTEST_TODAY), keep(EVERYTHING))
 
 
 def _diff(root: Path, base: str | None = None) -> tuple[str, list[str]]:
@@ -360,6 +394,18 @@ def _diff(root: Path, base: str | None = None) -> tuple[str, list[str]]:
     return line[1], ci_select.git_changed_paths(line[1], "HEAD", str(root))
 
 
+def _touched(root: Path) -> list[str] | None:
+    """What HEAD brings to its first parent, or None: the best effort for `everything()`.
+
+    Right for the test merge of a pull request and for a merge queue's commit alike. It is
+    never what a NARROW answer rests on; that is `_diff`, which checks the checkout first.
+    """
+    try:
+        return ci_select.git_changed_paths("HEAD^1", "HEAD", str(root))
+    except Exception:
+        return None
+
+
 def _changed_crates(paths: list[str], members: dict[str, str],
                     ownership: list[dict]) -> set[str]:
     """The workspace members this diff changes.
@@ -369,7 +415,9 @@ def _changed_crates(paths: list[str], members: dict[str, str],
     add. The crate DIRECTORY the path sits in counts too, and is dropped only for a
     `safe = true` path — the map's own proof that nothing reads it. A name the map gives
     that is no member of the tree raises, because an attribution this cannot honour has to
-    widen the check rather than shrink it.
+    widen the check rather than shrink it. So does a path under `crates/` that nothing
+    accounts for: its crate's manifest is missing or unreadable, and "no crate reads it"
+    is then the one thing this cannot say.
     """
     names = set(members.values())
     out: set[str] = set()
@@ -382,6 +430,9 @@ def _changed_crates(paths: list[str], members: dict[str, str],
                           if _under(path, directory)), None)
             if owner is not None:
                 out.add(owner)
+            elif verdict is None and not declared and _under(path, "crates"):
+                raise ci_select.SelectorError(
+                    f"{path} is in no crate this tree has a readable manifest for")
         for crate in declared:
             if crate not in names:
                 raise ci_select.SelectorError(
@@ -395,14 +446,15 @@ def plan(root: Path = ROOT, base: str | None = None) -> Plan:
     event = os.environ.get("GITHUB_EVENT_NAME", "")
     if base is None and event != "pull_request":
         # merge_group is the queue's own ref, whose diff is not this selector's shape:
-        # the constant whole set runs there, every time. Any other event is not a shape
-        # it knows at all, which is itself an uncertainty.
-        return everything(f"{event or 'unknown'} event: the whole set runs", None, root)
+        # the whole set runs there, every time. Any other event is not a shape it knows at
+        # all, which is itself an uncertainty.
+        return everything(f"{event or 'unknown'} event: the whole set runs",
+                          _touched(root), root)
+    if base is None and os.environ.get("GITHUB_BASE_REF") != "main":
+        return everything("not a pull request into main: its result would stay on the "
+                          "commit after a retarget", _touched(root), root)
     paths: list[str] | None = None
     try:
-        if base is None and os.environ.get("GITHUB_BASE_REF") != "main":
-            return everything("not a pull request into main: its result would stay on the "
-                              "commit after a retarget", None, root)
         base_rev, paths = _diff(root, base)
         if not paths:
             return everything("empty diff", paths, root)
@@ -411,11 +463,15 @@ def plan(root: Path = ROOT, base: str | None = None) -> Plan:
         for path in paths:
             if (why := everything_match(path)) is not None:
                 return everything(f"{path}: {why}", paths, root)
-        if "Cargo.lock" in paths and not _lock_is_covered(root, base_rev):
-            return everything("Cargo.lock: an external package's version, source or "
-                              "checksum changed, or one went away", paths, root)
         ownership = ci_select.load_ownership_map(str(root / "ci/path-ownership.toml"))
-        changed = _changed_crates(paths, _members(root), ownership)
+        members = _members(root)
+        changed = _changed_crates(paths, members, ownership)
+        if "Cargo.lock" in paths:
+            edited = _lock_changes(root, base_rev)
+            if edited is None:
+                return everything("Cargo.lock: an external package the base resolved is "
+                                  "gone or differs", paths, root)
+            changed |= edited  # one that is no member raises below
         if not changed:
             # No crate reads any of it, so no Rust build or test here can see it: no
             # toolchain, no cache, no cargo. Not even `cargo metadata`, which under a
@@ -429,14 +485,17 @@ def plan(root: Path = ROOT, base: str | None = None) -> Plan:
                 f"not workspace members: {sorted(changed - workspace.members)}")
         affected = sorted(set().union(*(ci_select.reverse_closure(crate, workspace.reverse_adj)
                                         for crate in changed)) & workspace.members)
-        forced = next(((p, why) for p in paths if (why := full_tier_match(p))), None)
+        # By CRATE and not only by path: a file the ownership map gives to a listed crate
+        # sits outside that crate's directory, and so does its Cargo.lock record.
+        homes = [directory for directory, name in members.items() if name in changed]
+        forced = next(((p, why) for p in [*paths, *homes] if (why := full_tier_match(p))), None)
         if forced:
             return Plan("full", True, f"{forced[0]} is on the full-tier list ({forced[1]})",
                         sorted(changed), affected, paths)
         return Plan("quick", True, f"quick tier: {' '.join(sorted(changed))} changed",
                     sorted(changed), affected, paths)
     except Exception as exc:  # fail closed: an error never narrows the check
-        return everything(f"selection failed: {exc}", paths, root)
+        return everything(f"selection failed: {exc}", paths or _touched(root), root)
 
 
 def _packages(crates: list[str]) -> str:
@@ -565,21 +624,21 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--repo-root", metavar="DIR", default=None,
                         help="the working tree to plan (default: this file's own repo), so "
                              "ci-fast.yml can run the base commit's copy against the merge")
+    parser.add_argument("--tables-root", metavar="DIR", default=None,
+                        help="read the slow list from DIR instead of --repo-root, for a "
+                             "rerun after the merged tree's own copy could not be used")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     root = Path(args.repo_root).resolve() if args.repo_root else ROOT
+    tables = Path(args.tables_root).resolve() if args.tables_root else root
     if args.everything:
-        try:  # the members the diff touches, where the diff can still be read here
-            touched = _diff(root)[1]
-        except Exception:
-            touched = None
-        p = everything(args.everything, touched, root)
+        p = everything(args.everything, _touched(root), root)
     else:
         p = plan(root, args.base)
-    values = outputs(p, root)
+    values = outputs(p, tables)
     print(f"{p.reason}\ntier={p.tier} rust={p.rust}")
     print(f"directly changed: {' '.join(p.changed) or 'none'}")
     print(f"affected: {' '.join(p.affected) or 'none'}")

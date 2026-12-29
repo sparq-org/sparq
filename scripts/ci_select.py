@@ -817,12 +817,14 @@ def _run(cmd: list[str], cwd: str | None = None) -> str:
 
 def git_changed_paths(base: str, head: str, repo_root: str | None) -> list[str]:
     # Three-dot = diff against the merge-base; --no-renames reports a move as
-    # delete+add so BOTH crate dirs are attributed (design §3.1).
+    # delete+add so BOTH crate dirs are attributed (design §3.1). `-z` because the plain
+    # form QUOTES a name holding a quote, a control character or any non-ASCII byte, and a
+    # quoted name sits in no crate directory, so its change would be attributed to nothing.
     out = _run(
-        ["git", "diff", "--name-only", "--no-renames", f"{base}...{head}"],
+        ["git", "diff", "-z", "--name-only", "--no-renames", f"{base}...{head}"],
         cwd=repo_root,
     )
-    return [ln for ln in out.splitlines() if ln.strip()]
+    return [path for path in out.split("\0") if path]
 
 
 def load_metadata(metadata_file: str | None, repo_root: str | None) -> dict:

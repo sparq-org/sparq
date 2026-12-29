@@ -500,7 +500,7 @@ class ReleaseRule(HealthCase):
 
     def test_an_unfinished_suite_reads_as_not_ready_rather_than_broken(self):
         # The ordinary release shape: the version commit lands, the tag job starts at
-        # once, the suites need an hour. Nothing is red; the answer is simply not in.
+        # once, long before the suites finish. Nothing is red; the answer is simply not in.
         self.github.commits(B)
         self.github.run("js.yml", 1, None, B, status="in_progress")
         with mock.patch.dict(os.environ, {"GITHUB_RUN_ID": "987654"}):

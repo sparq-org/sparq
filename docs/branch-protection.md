@@ -55,7 +55,7 @@ path list, each entry with the reason it may never be narrowed.
 | Tier | When | What runs |
 |---|---|---|
 | **none** | **No crate reads anything in the diff** (below). Decided from PATHS ONLY, before `cargo metadata` is ever called. | The unsafe register and the selection's guards where their own inputs changed — Python only. No toolchain, no cache restore, no cargo. |
-| **full** | Any audited full-tier crate path, **and every uncertainty** — a path that redefines the build for every crate, a `Cargo.lock` whose external packages moved, an attribution naming no member, a stacked pull request, an empty diff, a planner error, the merge queue. | The reverse closure of the changed crates within what this check tests, in the one job, ordered cheapest-first so a defect reds early, plus — where that closure reaches the crate they belong to — the `[sparq.slow-tests]` binaries and the SAML feature set. An uncertainty takes a fixed **everything** set that needs no dependency graph at all — narrowing through the graph is exactly what must not happen when the graph is what changed or could not be read — **union the members the diff touches**, so the widest answer can never run less than the narrowest. A full tier with nothing at all to run is an **error**, not a pass. |
+| **full** | Any change to an audited full-tier crate, by its own files or by one the ownership map gives it, **and every uncertainty** — a path that redefines the build for every crate, a `Cargo.lock` whose external packages moved, an attribution naming no member, a stacked pull request, an empty diff, a planner error, the merge queue. | The reverse closure of the changed crates within what this check tests, in the one job, ordered cheapest-first so a defect reds early, plus — where that closure reaches the crate they belong to — the `[sparq.slow-tests]` binaries and the SAML feature set. An uncertainty takes a fixed **everything** set that needs no dependency graph at all — narrowing through the graph is exactly what must not happen when the graph is what changed or could not be read — **union the members the diff touches**, so the widest answer never runs less than a narrower one would. A full tier with nothing at all to run is an **error**, not a pass. |
 | **quick** | Everything else. | The static checks; clippy `-D warnings` on the affected crates among this check's own set plus every directly changed workspace member; the W3C ratchet when the closure reaches `sparq-conformance`; and the tests of the **directly changed** crates under the `quick` nextest profile. |
 
 The full-tier list is: `crates/sparq-core`, `crates/sparq-substrate`; every
@@ -72,21 +72,22 @@ selects at least the crate it names.
 
 A second, shorter list is **not** a tier but the whole set: files that belong to no crate,
 so no closure can report what they reach. A diff touching any of them runs everything —
-the workspace `Cargo.toml`, `rust-toolchain*`, `.cargo/**`, `vendor/**`, both workflow
-files, the two files the plan is made from (`ci_fast_scope.py`, `ci_select.py`),
-`ci/path-ownership.toml`, `.config/nextest.toml`, `ci_audit_inputs.py`, and the scripts
-this job's own steps run (`fetch-conformance.sh`, `lib/fetch-retry.sh`, `ci-free-disk.sh`).
+the workspace `Cargo.toml`, `rust-toolchain*`, `.cargo/**`, a root `clippy.toml`,
+`vendor/**`, both workflow files, the two files the plan is made from
+(`ci_fast_scope.py`, `ci_select.py`), `ci/path-ownership.toml`, `.config/nextest.toml`,
+`ci_audit_inputs.py`, and the scripts this job's own steps run (`fetch-conformance.sh`,
+`lib/fetch-retry.sh`, `ci-free-disk.sh`).
 Every path of the diff is checked against it, not just the first that matches something.
 
 **A crate's own `Cargo.toml`** is a change to that crate, in that crate's tier; feature
 unification over the whole build is checked after the merge (below). **`Cargo.lock`** is
 compared, base against merged, with `tomllib`: if every external package the base resolved
-(name, version, source, checksum) is still resolved, the diff only added packages or edited
-first-party member records and what it can change is reachable through the crates it
-changes. A version, a source, a checksum or a package *gone* is attributable to no crate
-and takes the whole set, and so does a lock the planner cannot parse. A lock-only diff that
-only adds packages therefore runs **nothing** in the gate: what `cargo --locked` would
-reject is caught by the push to `main`.
+is still resolved with the same version, source, checksum and dependency edges, the diff
+only added packages or edited first-party records, and a crate whose record it edited
+counts as changed. An external package that differs in any of those, or is *gone*, is
+attributable to no crate and takes the whole set, and so does a lock the planner cannot
+parse. A lock-only diff that only adds packages therefore runs **nothing** in the gate:
+what `cargo --locked` would reject is caught by the push to `main`.
 
 Those crates are listed **whole** rather than by their auth modules because a module list
 is only as right as the last person to read all of them, and a *new* file in one would
@@ -122,7 +123,9 @@ audit runs in the gate whenever the tier is not `none`, and after every merge.
 
 A path the map gives to a crate counts for that crate wherever it sits, and a `safe = true`
 verdict is the map's own proof that nothing reads it. An attribution naming a crate that is
-no longer a workspace member widens the check to everything rather than quietly dropping.
+no longer a workspace member widens the check to everything rather than quietly dropping,
+and so does a path under `crates/` that nothing accounts for: a crate whose manifest is
+missing or unreadable is not a crate that nothing reads.
 
 ### What the quick tier gives up
 
@@ -173,6 +176,9 @@ and the slow list. Neither is the whole workspace: `cargo test --workspace`,
   is set wherever the suites run after a merge and deliberately **not** in the gate, on
   either tier: without it `crates/sparq-engine/src/exec/id_groups_tests.rs` walks every
   pair of its three axes but not the three-way corners.
+- **The live Noir tests,** on either tier. The gate installs neither `nargo` nor `bb` and
+  declares that with `SPARQ_ZK_ALLOW_MISSING_TOOLCHAIN`, so the tests of `sparq-zk*` that
+  need them print a named skip. `zk-toolchain.yml` installs both and runs them.
 - **The W3C suites it has not fetched.** A crate whose conformance tests need a fetched
   suite reports those cases as skipped when the gate has not fetched one; the ratchet leg
   itself fetches the pinned suites and is unchanged in both shapes.
@@ -226,9 +232,8 @@ non-blocking lane:
   refused whole — an unset output silently skips its step — and then this branch's copy
   emits the **everything** set, which is the only way a pull request that *adds* an output
   can be green. A base copy that cannot plan the change is a failure, not a finding of
-  nothing to do: it is rerun with `--everything` against its own tables, and if that fails
-  too the job fails. Rewriting `ci-fast.yml` itself is outside what a planner can see; only
-  review covers that.
+  nothing to do: it is rerun with `--everything` and its own tables, for the whole set and the
+  crates the change touches, and if that fails too the job fails.
 - **An author can get the same answer.** `python3 scripts/ci_fast_scope.py --base
   origin/main` prints the tier, the reason for it, the crates it selected, and the exact
   commands the job would run.
@@ -274,7 +279,7 @@ receipt verifier tests, `js`'s ZK package tests for a change to those packages, 
 `scripts/tests/test_pr_trigger_policy.py`, which holds the complete list with the reason for
 each entry and fails if any other workflow gains one.) Every other informational suite runs on
 the push to `main` and on `workflow_dispatch`, so an author can run one on a branch before
-merging: `gui`, `js`, `python`, the site suites, `windows-store`, `lws-conformance`,
+merging: `gui`, the rest of `js`, `python`, the site suites, `windows-store`, `lws-conformance`,
 `vectors-aarch64`, `xpath-differential`, `notation3tests`, `docs`, `vc-api-interop`, the Lean
 and native-composition lanes, the deploy lints and the proving jobs. None of them is required,
 so none can shadow `ci-fast`.

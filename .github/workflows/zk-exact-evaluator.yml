@@ -82,7 +82,7 @@ env:
 
 jobs:
   # The whole of this lane that a pull request pays for: the harness regressions that keep
-  # the evidence exporter and the original-fixture replay honest. Seconds, no toolchain.
+  # the evidence exporter and the original-fixture replay honest. No toolchain.
   # Everything they guard still runs in full on main, in the two jobs below.
   evaluator-guards:
     if: github.event_name == 'pull_request' && github.event.pull_request.draft != true

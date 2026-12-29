@@ -141,10 +141,9 @@ class Residual:
 KNOWN_RESIDUALS: tuple[Residual, ...] = ()
 
 # --- roots a full-run trigger no longer proves -------------------------------
-# The required check's own selector (scripts/ci_fast_scope.py `_CI_ONLY_ROOTS`) may
-# now treat a path under these roots as having no Rust effect, because that check
-# runs no cargo-deny and no cargo-vet and reads only the handful of workflow,
-# action and script paths its own audited list names. So "it is a §4.1 full-run
+# The required check's own selector (scripts/ci_fast_scope.py) treats a path under these
+# roots as having no Rust effect, because that check runs no cargo-deny and no cargo-vet
+# and reads only the handful of workflow, action and script paths its own table names. So "it is a §4.1 full-run
 # trigger" has stopped being a PROOF that a crate read of such a path is covered:
 # the trigger still forces the full matrix in ci_select (every other workflow), but
 # ci-fast would skip the reading crate's tests. A read under these roots must
@@ -152,7 +151,7 @@ KNOWN_RESIDUALS: tuple[Residual, ...] = ()
 # input, which is what ci_fast_scope then reads to keep the path out of its inert
 # set. Everything else in the trigger table (Cargo.lock, Cargo.toml,
 # rust-toolchain*, .cargo/, ci/path-ownership.toml) is still a proof: those are on
-# ci_fast_scope's full-tier list too.
+# ci_fast_scope's own everything table too, or it compares them itself (Cargo.lock).
 _TRIGGER_IS_NOT_A_PROOF: tuple[str, ...] = ("deny.toml", "supply-chain/", ".github/", "scripts/")
 
 

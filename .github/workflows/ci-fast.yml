@@ -60,12 +60,18 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+  # This job tests whichever crate a pull request changes, the Noir ones included, and
+  # installs neither nargo nor bb. Their live tests FAIL without the tools unless the
+  # workflow declares that, and then each prints a named skip. zk-toolchain.yml, which
+  # installs both, is where they run.
+  SPARQ_ZK_ALLOW_MISSING_TOOLCHAIN: "1"
 
 jobs:
   ci-fast:
     name: ci-fast
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Room for a cold cache together with a change to every crate, as a version bump is.
+    timeout-minutes: 120
     permissions:
       contents: read
     steps:
@@ -80,9 +86,8 @@ jobs:
       # tree, under `python3 -I`: the rules that decide what a pull request must run are
       # not the pull request's own to rewrite. `git archive` of the first parent extracts
       # THE PLANNER FILES BY NAME plus `ci/` and `.config/` (fetch-depth 2 has that
-      # commit), and `-I` keeps the working tree off the import path. Rewriting THIS FILE
-      # is outside what the planner can see; only review or a ruleset-level required
-      # workflow covers that (docs/branch-protection.md).
+      # commit), and `-I` keeps the working tree off the import path
+      # (docs/branch-protection.md).
       #
       # A STEP WHOSE OUTPUT IS UNSET IS SKIPPED, so a plan that predates an output this
       # file reads would report green with nothing run: every `steps.plan.outputs` name in
@@ -90,7 +95,7 @@ jobs:
       #   * base copy absent, or its plan missing a name  -> this branch's copy, whole set
       #     (the only way a pull request that ADDS an output can ever be green);
       #   * base copy cannot plan this change             -> the base copy again, whole
-      #     set, reading the base's own tables;
+      #     set and the crates this change touches, reading the base's own tables;
       #   * that fails too                                -> the job fails.
       - name: What must this change run?
         id: plan
@@ -121,7 +126,7 @@ jobs:
           if [ -z "$dir" ]; then
             planned_by "$planner" --everything "the base commit has no planner this workflow can use"
           elif ! planned_by "$dir/$planner" --repo-root "$PWD"; then
-            planned_by "$dir/$planner" --repo-root "$dir" \
+            planned_by "$dir/$planner" --repo-root "$PWD" --tables-root "$dir" \
               --everything "the base commit's planner could not plan this change" \
               || { echo "::error::the base planner cannot plan even the whole set"; exit 1; }
           fi

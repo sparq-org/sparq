@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Which workflows may run on a pull request, and what the rest must do instead.
 
-A pull request should merge in about a minute. The org has a fixed pool of runners, and the
+A pull request should merge quickly. The org has a fixed pool of runners, and the
 ONE required check is `ci-fast`: every other workflow is informational, so running it before
 the merge buys queue time, not a gate. The heavy informational lanes therefore run on the
 push to main, and this file is the policy that stops that queue growing back unnoticed:

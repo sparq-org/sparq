@@ -24,6 +24,7 @@ so nothing here may shell out to cargo: the workspace facts are read off the tre
 
 import contextlib
 import io
+import json
 import os
 import re
 import shutil
@@ -136,12 +137,15 @@ class Plan(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-q", "--allow-empty", "-m", name)
 
-    def make_merge(self, *paths: str, files: dict[str, str] | None = None) -> None:
+    def make_merge(self, *paths: str, files: dict[str, str] | None = None,
+                   removed: str | None = None) -> None:
         """Check out the merge GitHub tests: main moved on, the branch changed `paths`."""
         self.git("checkout", "-q", "-b", "pr")
         for path, text in [*((p, "change\n") for p in paths), *(files or {}).items()]:
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             (self.root / path).write_text(text)
+        if removed:
+            (self.root / removed).unlink()
         self.commit("change")
         self.git("checkout", "-q", "main")
         (self.root / "crates/core/moved_on_main.rs").write_text("")
@@ -171,7 +175,7 @@ class Plan(unittest.TestCase):
             with self.subTest(event):
                 p = self.plan(event)
                 self.assertEqual((p.tier, p.rust), ("full", True))
-                self.assertEqual(p.affected, ci_fast_scope.EVERYTHING)
+                self.assertEqual(p.affected, sorted({"engine", *ci_fast_scope.EVERYTHING}))
 
     # -- tier -----------------------------------------------------------------
     def test_every_audited_full_tier_path_takes_the_full_tier(self):
@@ -210,7 +214,7 @@ class Plan(unittest.TestCase):
         reach. Each entry needs a case here, and the samples must all match."""
         samples = {
             "Cargo.toml", "rust-toolchain", "rust-toolchain.toml", ".cargo/config.toml",
-            "vendor/spargebra/src/lib.rs",
+            "vendor/spargebra/src/lib.rs", "clippy.toml", ".clippy.toml",
             ".github/workflows/ci-fast.yml", ".github/workflows/ci-main.yml",
             "scripts/ci_fast_scope.py", "scripts/ci_select.py",
             "scripts/ci_audit_inputs.py", "ci/path-ownership.toml",
@@ -256,12 +260,64 @@ class Plan(unittest.TestCase):
         self.assertEqual((manifest.tier, manifest.changed), ("full", ["core"]))
         self.assertEqual(self.plan_for("crates/leaf/Cargo.toml").changed, ["leaf"])
 
+    def test_a_file_the_map_gives_to_a_listed_crate_takes_that_crates_tier(self):
+        """The tier goes by CRATE: the file sits outside the listed directory, and it is
+        an input of the listed crate all the same."""
+        (self.root / "ci/path-ownership.toml").write_text(
+            '[[map]]\npattern = "circuits/**"\ncrates = ["core"]\nreason = "x"\n'
+            '[[map]]\npattern = "notes/**"\ncrates = ["leaf"]\nreason = "x"\n')
+        with patch.object(ci_fast_scope, "_FULL_TIER", [("crates/core/**", "the substrate")]):
+            listed, other = self.plan_for("circuits/a.nr"), self.plan_for("notes/a.md")
+        self.assertEqual((listed.tier, listed.scope), ("full", ["core", "engine", "server"]))
+        self.assertEqual((other.tier, other.scope), ("quick", ["leaf"]))
+
+    # -- a path the planner must not lose ---------------------------------------
+    def test_a_name_git_would_quote_is_still_attributed_to_its_crate(self):
+        """Through the real `git diff`, whose plain output quotes such a name. A quoted
+        name is in no crate directory, so it would read as a path nothing depends on."""
+        for name in ("é.rs", 'a"b.rs', "a\\b.rs", "a\tb.rs", "a\nb.rs", " a.rs"):
+            for path, tier, changed in ((f"crates/leaf/src/{name}", "quick", "leaf"),
+                                        (f"vendor/shim/src/{name}", "full", "sparq-core")):
+                with self.subTest(path):
+                    self.setUp()
+                    self.make_merge(path)
+                    p = self.plan()
+                    self.assertEqual(p.tier, tier)
+                    self.assertIn(changed, p.changed)
+
+    def test_a_crate_whose_manifest_cannot_be_read_is_not_a_path_nobody_reads(self):
+        """With no readable manifest the directory has no crate, and "no crate reads it"
+        would skip every cargo step — the ones that would have reported the manifest."""
+        manifest = "crates/leaf/Cargo.toml"
+        source = "crates/leaf/src/lib.rs"
+        for label, files, removed in (
+                ("broken", {manifest: "[package\nname ="}, None),
+                ("broken, with a source change", {manifest: "<<<<<<<\n", source: "x"}, None),
+                ("no package name", {manifest: "[lib]\n"}, None),
+                ("deleted", {}, manifest),
+                ("deleted, with a source change", {source: "x"}, manifest),
+                ("a directory that never had one", {"crates/new/src/lib.rs": "x"}, None)):
+            with self.subTest(label):
+                self.setUp()
+                self.make_merge(files=files, removed=removed)
+                p = self.plan()
+                self.assertEqual((p.tier, p.rust), ("full", True))
+                self.assertLessEqual(set(ci_fast_scope.EVERYTHING), set(p.affected))
+        self.assertEqual(self.plan_for("crates/README.md").tier, "full")
+
+    def test_a_verdict_of_the_map_still_accounts_for_a_path_outside_every_crate(self):
+        (self.root / "ci/path-ownership.toml").write_text(
+            '[[map]]\npattern = "crates/README.md"\nsafe = true\nreason = "prose"\n')
+        self.assertEqual(self.plan_for("crates/README.md").tier, "none")
+
     # -- Cargo.lock ------------------------------------------------------------
-    def _lock(self, *packages: tuple[str, str, str | None]) -> str:
+    def _lock(self, *packages: tuple) -> str:
+        """`(name, version, source)`, and optionally the dependency entries as written."""
         out = []
-        for name, version, source in packages:
+        for name, version, source, *needs in packages:
             out.append(f'[[package]]\nname = "{name}"\nversion = "{version}"\n'
-                       + (f'source = "{source}"\nchecksum = "ab"\n' if source else ""))
+                       + (f'source = "{source}"\nchecksum = "ab"\n' if source else "")
+                       + (f"dependencies = {json.dumps(needs)}\n" if needs else ""))
         return "\n".join(out)
 
     REG = "registry+https://github.com/rust-lang/crates.io-index"
@@ -300,6 +356,46 @@ class Plan(unittest.TestCase):
                 p = self._lock_merge(merged)
                 self.assertEqual(p.tier, "full")
                 self.assertEqual(p.affected, ci_fast_scope.EVERYTHING)
+
+    def _lock_plan(self, before: str, after: str) -> ci_fast_scope.Plan:
+        (self.root / "Cargo.lock").write_text(before)
+        self.commit("lock")
+        self.make_merge(files={"Cargo.lock": after})
+        return self.plan()
+
+    def test_a_dependency_edge_that_moved_is_seen(self):
+        """`cargo --locked` accepts an external package pointed at another version already
+        in the lock, and every crate above it is then built differently."""
+        two = [("dep", "1.0.0", self.REG), ("dep", "2.0.0", self.REG)]
+        leaf = ("leaf", "0.1.0", None, "user")
+        p = self._lock_plan(
+            self._lock(leaf, *two, ("user", "1.0.0", self.REG, "dep 2.0.0")),
+            self._lock(leaf, *two, ("user", "1.0.0", self.REG, "dep 1.0.0")))
+        self.assertEqual(p.tier, "full")
+        self.assertIn("Cargo.lock", p.reason)
+
+    def test_a_crate_whose_own_lock_record_moved_is_a_changed_crate(self):
+        one = ("dep", "1.0.0", self.REG)
+        p = self._lock_plan(self._lock(("core", "0.1.0", None), ("leaf", "0.1.0", None, "dep"), one),
+                            self._lock(("core", "0.1.0", None), ("leaf", "0.1.0", None), one))
+        self.assertEqual((p.tier, p.changed), ("quick", ["leaf"]))
+
+    def test_an_edge_that_is_only_written_longer_has_not_moved(self):
+        """A second version of `dep` makes cargo spell every edge to the first one out."""
+        one, two = ("dep", "1.0.0", self.REG), ("dep", "2.0.0", self.REG)
+        core, leaf = ("core", "0.1.0", None, "dep"), ("leaf", "0.1.0", None)
+        user = ("user", "1.0.0", self.REG, "dep")
+        p = self._lock_plan(
+            self._lock(core, leaf, one, user),
+            self._lock(("core", "0.1.0", None, "dep 1.0.0"), (*leaf, "dep 2.0.0"), one, two,
+                       ("user", "1.0.0", self.REG, f"dep 1.0.0 ({self.REG})")))
+        self.assertEqual((p.tier, p.changed), ("quick", ["leaf"]))
+
+    def test_an_edge_to_a_package_that_is_not_there_is_an_uncertainty(self):
+        p = self._lock_plan(self._lock(("leaf", "0.1.0", None)),
+                            self._lock(("leaf", "0.1.0", None, "ghost")))
+        self.assertEqual(p.tier, "full")
+        self.assertIn("ghost", p.reason)
 
     # -- the fallbacks, through the real step conditions -----------------------
     def _fallbacks(self) -> dict[str, ci_fast_scope.Plan]:
@@ -348,6 +444,21 @@ class Plan(unittest.TestCase):
         values = ci_fast_scope.outputs(p)
         self.assertIn("-p leaf", values["clippy"])
         self.assertIn("-p leaf", values["packages"])
+
+    def test_no_answer_leaves_out_the_crates_the_diff_changed(self):
+        """The three that are reached before a diff is asked for: a stacked pull request
+        merges after a retarget with the check it already has, the merge queue's commit is
+        what lands, and a checkout this does not recognise may be either."""
+        self.make_merge("crates/leaf/src/lib.rs")
+        self.assertNotIn("leaf", ci_fast_scope.EVERYTHING)
+        for label, p in (("stacked", self.plan(base="claude/parent")),
+                         ("merge queue", self.plan("merge_group")),
+                         ("unknown checkout", self.plan(sha="0" * 40))):
+            with self.subTest(label):
+                self.assertIn("leaf", p.changed)
+                values = ci_fast_scope.outputs(p)
+                self.assertIn("-p leaf", values["clippy"])
+                self.assertIn("-p leaf", values["packages"])
 
     def test_a_listed_crate_with_no_manifest_is_dropped_from_the_whole_set(self):
         """m1: `-p <renamed crate>` exits 101 and says nothing about the change, so a
@@ -819,10 +930,11 @@ class Wiring(unittest.TestCase):
         self.assertIn("scripts/ci_fast_scope.py", archived)
 
     def _run_plan_step(self, base_planner: str | None,
-                       reads_absent: bool = False) -> tuple[int, dict[str, str]]:
+                       reads_absent: bool = False, change=None) -> tuple[int, dict[str, str]]:
         """Execute the real plan step on a two-parent merge whose base has `base_planner`.
 
         With `reads_absent`, the copied workflow also reads an output no planner writes.
+        `change` edits the branch's tree before it is committed.
         """
         run = next(s for s in self.gate["steps"] if s.get("id") == "plan")["run"]
         with tempfile.TemporaryDirectory() as tmp:
@@ -855,6 +967,8 @@ class Wiring(unittest.TestCase):
             git("checkout", "-qb", "change")
             tree("")
             (repo / "note.md").write_text("x")
+            if change:
+                change(repo)
             git("add", "-A")
             git("commit", "-qm", "change")
             git("checkout", "-q", "main")
@@ -906,6 +1020,44 @@ class Wiring(unittest.TestCase):
                 self.assertNotIn("any", values, "nothing of a refused plan may leak")
                 ran = {s.get("name") for s in self.gate["steps"] if would_run(s, values)}
                 self.assertEqual(set(REAL_WORK) - ran, set())
+
+    def test_the_rerun_uses_the_bases_tables_and_the_changes_crates(self):
+        """The base planner's second attempt: the merged slow list is what it could not
+        read, so that comes from the base, and the crates come from the merge."""
+        def change(repo: Path) -> None:
+            (repo / ".config/nextest.toml").write_text("[sparq.slow-tests]\n")
+            (repo / "crates/sparq-policy").mkdir(parents=True)
+            (repo / "crates/sparq-policy/Cargo.toml").write_text(
+                '[package]\nname = "sparq-policy"\n')
+        self.assertNotIn("sparq-policy", ci_fast_scope.EVERYTHING)
+        code, values = self._run_plan_step(self._marked(), change=change)
+        self.assertEqual((code, values.get("from_base")), (0, "yes"))
+        self.assertIn("-p sparq-policy", values["packages"])
+        self.assertEqual(values["slow"], ci_fast_scope.slow_filterset())
+
+    def test_a_job_that_may_test_the_noir_crates_has_the_tools_or_says_it_does_not(self):
+        """Their live tests fail without nargo and bb unless the workflow declares that.
+        This job tests whichever crate a pull request changes, so it reaches them."""
+        self.assertEqual(ci_fast_scope.EVERYTHING, sorted(
+            {c for c in ci_fast_scope.EVERYTHING if not re.match(r"sparq-zk(-|$)", c)}))
+        name = "SPARQ_ZK_ALLOW_MISSING_TOOLCHAIN"
+        reaches = re.compile(r"cargo (?:nextest run|test)\b[^\n]*"
+                             r"(?:--workspace|-p sparq-zk(?:-compose|-query)?\s|"
+                             r"steps\.plan\.outputs\.packages|matrix\.)")
+        found = set()
+        for path in sorted(GATE_FILE.parent.glob("*.yml")):
+            text = path.read_text()
+            joined = re.sub(r"\\\n\s*", " ", text)
+            lines = "\n".join(line for line in joined.splitlines()
+                              if not line.lstrip().startswith("#"))
+            if not reaches.search(lines):
+                continue
+            found.add(path.name)
+            with self.subTest(path.name):
+                declared = str((yaml.safe_load(text).get("env") or {}).get(name)) == "1"
+                self.assertNotEqual(declared, "noirup" in lines,
+                                    "exactly one of: install the tools, declare them missing")
+        self.assertLessEqual({"ci-fast.yml", "ci.yml", "zk-toolchain.yml"}, found)
 
     def test_an_output_no_planner_writes_fails_the_job(self):
         """The belt to that test's braces: when even this branch's copy leaves out a name
