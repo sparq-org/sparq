@@ -907,6 +907,7 @@ fn compaction_syncs(graphs: usize) -> usize {
     g.compact().unwrap();
     g.apply_delta_to_named(0, &[triple("changed")], &[])
         .unwrap();
+    g.tree.removal.wait(); // else the walk meets the tree that the first compaction replaced
     crash::start(&root);
     g.compact().unwrap();
     let syncs = crash::syncs();

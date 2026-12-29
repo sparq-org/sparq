@@ -1369,3 +1369,261 @@ fn successful_groups_share_the_completed_entry_barrier() {
     graph.close().unwrap();
     assert_eq!(state(&Graph::open(&tmp.0).unwrap()), expected(&model));
 }
+
+/// Every named graph with its triples, in no particular order.
+fn inventory(graph: &Graph) -> Vec<(String, Vec<String>)> {
+    let rows = |g: &Graph| {
+        let mut rows: Vec<_> = g
+            .iter_ids()
+            .map(|ids| ids.map(|id| g.dict.term(id).to_string()).join(" "))
+            .collect();
+        rows.sort();
+        rows
+    };
+    let mut all: Vec<_> = graph
+        .named()
+        .iter()
+        .map(|(name, child)| (name.to_string(), rows(child)))
+        .collect();
+    all.push((String::new(), rows(graph)));
+    all.sort();
+    all
+}
+
+/// A store in `dir` for the frames below.
+fn multi_operation_store(dir: &Path) {
+    let mut seed = Graph::new();
+    for (name_id, value) in [(1, 0), (2, 0), (3, 0)] {
+        let mut child = Graph::new();
+        child.apply_delta(&[triple(value)], &[]).unwrap();
+        seed.add_named(name(name_id), child).unwrap();
+    }
+    seed.save(dir).unwrap();
+}
+
+/// A frame that is still in the journal when the request below commits.
+fn earlier_frame() -> [TxnOp; 2] {
+    [1, 4].map(|i| TxnOp::Insert { slot: slot(i), triple: triple(1) })
+}
+
+/// A request that empties a graph, replaces another, removes and creates others,
+/// and ends with writes to graphs its earlier operations created.
+fn multi_operation_request() -> Vec<TxnOp> {
+    let insert = |i, value| TxnOp::Insert { slot: slot(i), triple: triple(value) };
+    vec![
+        insert(0, 2),
+        TxnOp::Delete { slot: slot(2), triple: triple(0) },
+        TxnOp::Drop(name(1)),
+        TxnOp::Create(name(1)),
+        TxnOp::Drop(name(3)),
+        TxnOp::Create(name(5)),
+        insert(6, 1),
+        TxnOp::Drop(name(6)),
+        insert(1, 7),
+        insert(4, 7),
+    ]
+}
+
+/// Stops the process at every storage step of a multi-operation request and its checkpoint,
+/// losing or keeping the unsynced log tails, and then at every step of a recovery.
+#[test]
+fn multi_operation_request_is_atomic_at_every_storage_step() {
+    struct Outcome {
+        committed: bool,
+        recovered: Vec<(String, Vec<String>)>,
+        // Whether the request, and the recovery stopped after it, ran without a stop.
+        ran: (bool, bool),
+    }
+    fn stop_after(mut steps: usize) {
+        fault::crash_at(move |_, _| {
+            let stop = steps == 0;
+            steps = steps.saturating_sub(1);
+            stop
+        });
+    }
+    fn stopped(base: &Path, step: usize, recovery: Option<usize>, tails: u64) -> Outcome {
+        let label = format!("step {step}, recovery {recovery:?}, tails {tails}");
+        let tmp = TempDir::new();
+        let dir = tmp.0.join("store");
+        tests::copy_tree(base, &dir).unwrap();
+        let mut graph = Graph::open(&dir).unwrap();
+        commit(&mut graph, &earlier_frame());
+        let request = multi_operation_request();
+        crash::start(&dir);
+        stop_after(step);
+        let committed = graph.commit_txn_ops(&request).is_ok();
+        if committed {
+            let _ = (|| {
+                for op in request {
+                    graph.redo_txn_op(op)?;
+                }
+                graph.finish_txn()?;
+                graph.clear_txn()
+            })();
+        }
+        let completed = fault::disarm() == 0;
+        graph.poison_txn();
+        drop(graph);
+        crash::crash(&dir, tails);
+        let mut recovered = true;
+        if let Some(steps) = recovery {
+            crash::start(&dir);
+            stop_after(steps);
+            if let Ok(mut graph) = Graph::open(&dir) {
+                graph.poison_txn();
+            }
+            recovered = fault::disarm() == 0;
+            crash::crash(&dir, tails);
+        }
+        // An interrupted removal needs a writable open first. Otherwise both opens agree.
+        let reader = Graph::open_read_only(&dir).ok().map(|g| inventory(&g));
+        let state = inventory(&Graph::open(&dir).unwrap());
+        assert!(reader.is_none_or(|r| r == state), "read-only open: {label}");
+        if recovery.is_some() {
+            assert_eq!(inventory(&Graph::open(&dir).unwrap()), state, "second open: {label}");
+        }
+        Outcome { committed, recovered: state, ran: (completed, recovered) }
+    }
+
+    let tmp = TempDir::new();
+    let base = tmp.0.join("base");
+    multi_operation_store(&base);
+    let before = {
+        let dir = tmp.0.join("before");
+        tests::copy_tree(&base, &dir).unwrap();
+        let mut graph = Graph::open(&dir).unwrap();
+        commit(&mut graph, &earlier_frame());
+        inventory(&graph)
+    };
+    let after = stopped(&base, usize::MAX, None, 1).recovered;
+    let rows = |i: u8, values: &[u8]| {
+        let rows = values.iter().map(|v| triple(*v).map(|t| t.to_string()).join(" "));
+        (slot(i).map_or(String::new(), |n| n.to_string()), rows.collect::<Vec<_>>())
+    };
+    let expected = [
+        rows(0, &[2]),
+        rows(1, &[7]),
+        rows(2, &[]),
+        rows(4, &[1, 7]),
+        rows(5, &[]),
+    ];
+    assert_eq!(after, expected);
+    assert_ne!(before, after);
+
+    let check = |outcome: &Outcome, label: &str| {
+        if outcome.committed {
+            assert_eq!(outcome.recovered, after, "acknowledged: {label}");
+        } else {
+            let whole = outcome.recovered == before || outcome.recovered == after;
+            assert!(whole, "partial, {label}: {:?}", outcome.recovered);
+        }
+    };
+    let mut committed_from = None;
+    // Whether the unsynced frame was lost and kept, across the tail patterns.
+    let mut unsynced = (false, false);
+    let mut step = 0;
+    loop {
+        let mut done = false;
+        for tails in 1..=6 {
+            let outcome = stopped(&base, step, None, tails);
+            check(&outcome, &format!("step {step}, tails {tails}"));
+            if outcome.committed {
+                committed_from.get_or_insert(step);
+            } else {
+                unsynced.0 |= outcome.recovered == before;
+                unsynced.1 |= outcome.recovered == after;
+            }
+            done = outcome.ran.0;
+            // Only an unsynced frame needs the further patterns.
+            if outcome.committed && tails == 2 {
+                break;
+            }
+        }
+        if done {
+            break;
+        }
+        step += 1;
+    }
+    assert_eq!(unsynced, (true, true), "the tail patterns lose and keep the frame");
+    // Recover from the frame alone, from a partial checkpoint, and from a complete one
+    // whose journal is still there.
+    let first = committed_from.expect("the request commits");
+    assert!(first > 0 && first + 2 < step, "{first} of {step}");
+    for step in [first, (first + step) / 2, step - 1] {
+        for stop in 0.. {
+            let outcome = stopped(&base, step, Some(stop), 2);
+            check(&outcome, &format!("step {step}, recovery stop {stop}"));
+            if outcome.ran.1 {
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unfinished_frame_refuses_the_next_commit() {
+    let tmp = TempDir::new();
+    let (mut graph, mut model) = seed(&tmp.0);
+    let ops = resolve(&mut model, &[(0, 1, 1), (3, 2, 0), (4, 4, 0)]);
+    graph.commit_txn_ops(&ops).unwrap();
+    let journal = std::fs::read(TxnJournal::path(&tmp.0)).unwrap();
+    assert!(graph.check_writable().is_err());
+    assert!(graph.named[2].1.check_writable().is_err());
+    for ops in [&ops[..], &[]] {
+        assert!(!graph.commit_txn_ops_checked(ops).unwrap_err().0);
+    }
+    assert_eq!(std::fs::read(TxnJournal::path(&tmp.0)).unwrap(), journal);
+    drop(graph);
+    assert_eq!(state(&Graph::open(&tmp.0).unwrap()), expected(&model));
+}
+
+#[test]
+fn frames_that_create_graphs_stop_short_of_the_last_slot() {
+    let tmp = TempDir::new();
+    let (graph, mut model) = seed(&tmp.0);
+    graph.close().unwrap();
+    let entries = read_named_manifest(&tmp.0).unwrap().unwrap().entries;
+    write_named_manifest(&tmp.0, &entries, u32::MAX - SLOT_HEADROOM).unwrap();
+    let mut graph = Graph::open(&tmp.0).unwrap();
+    let before = state(&graph);
+    let insert = |i| TxnOp::Insert { slot: slot(i), triple: triple(3) };
+    for ops in [
+        vec![insert(0), TxnOp::Create(name(5))],
+        vec![insert(0), insert(5)],
+        vec![TxnOp::Drop(name(1)), insert(1)],
+    ] {
+        let (written, message) = graph.commit_txn_ops_checked(&ops).unwrap_err();
+        assert!(!written && message.contains("slot"), "{message}");
+    }
+    assert_eq!(state(&graph), before);
+    assert_eq!(TxnJournal::path(&tmp.0).metadata().unwrap().len(), 0);
+    // A frame that allocates nothing still commits.
+    commit(&mut graph, &resolve(&mut model, &[(0, 1, 3), (3, 2, 0)]));
+    drop(graph);
+    assert_eq!(state(&Graph::open(&tmp.0).unwrap()), expected(&model));
+}
+
+#[test]
+fn replacing_a_closed_store_drops_its_old_wal() {
+    type Write = fn(&Graph, &Path);
+    let writes: [Write; 3] = [
+        |g, dir| g.save(dir).unwrap(),
+        |g, dir| g.save_compressed(dir).unwrap(),
+        |_, dir| {
+            let text = triple(9).map(|t| t.to_string()).join(" ") + " .\n";
+            Graph::build_external(text.as_bytes(), "nt", dir, 16).unwrap();
+        },
+    ];
+    for write in writes {
+        let tmp = TempDir::new();
+        let (mut graph, mut model) = seed(&tmp.0);
+        commit(&mut graph, &resolve(&mut model, &[(0, 0, 1), (0, 1, 1)]));
+        graph.close().unwrap();
+        assert_ne!(Wal::path(&tmp.0).metadata().unwrap().len(), 0);
+        let mut replacement = Graph::new();
+        replacement.apply_delta(&[triple(9)], &[]).unwrap();
+        write(&replacement, &tmp.0);
+        let reopened = Graph::open(&tmp.0).unwrap();
+        assert_eq!(state(&reopened)[""], state(&replacement)[""]);
+    }
+}

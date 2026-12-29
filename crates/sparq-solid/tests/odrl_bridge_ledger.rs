@@ -517,6 +517,13 @@ impl Live {
 
 type Triples = BTreeSet<String>;
 
+/// The provenance mirror, without the records of which rule each statement came from.
+fn mirror(dataset: &Graph) -> Triples {
+    let mut all = triples(dataset, AUTH_BRIDGED_GRAPH);
+    all.retain(|t| !t.starts_with("[Some(NamedNode(NamedNode { iri: \"urn:sparq:odrl-origin?"));
+    all
+}
+
 fn triples(dataset: &Graph, graph: &str) -> Triples {
     let q = format!("SELECT ?s ?p ?o WHERE {{ GRAPH <{graph}> {{ ?s ?p ?o }} }}");
     let rows = sparq_engine::query(dataset, &q).unwrap().rows;
@@ -545,7 +552,7 @@ fn evaluated(l: &Live) -> (Triples, bool) {
     }
     .unwrap();
     let view = triples(&graph, AUTH_GRAPH);
-    assert_eq!(view, triples(&graph, AUTH_BRIDGED_GRAPH));
+    assert_eq!(view, mirror(&graph));
     (view, out.prohibited)
 }
 
@@ -906,7 +913,7 @@ fn a_refresh_matches_evaluating_every_live_request() {
                     .collect();
                 assert_eq!(view, want, "{case}");
                 assert_eq!(
-                    triples(store.graph(), AUTH_BRIDGED_GRAPH),
+                    mirror(store.graph()),
                     bridged,
                     "{case}"
                 );

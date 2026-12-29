@@ -3,6 +3,7 @@ use super::party::Round;
 use super::*;
 
 mod absent;
+pub(super) mod checked;
 mod compatibility;
 mod encoding;
 
@@ -300,6 +301,16 @@ fn intercept(
     fixed: bool,
     change: &(impl Fn((usize, usize), usize, &mut Vec<u64>) + Sync),
 ) -> Vec<Result<Outcome, MpcError>> {
+    intercept_with(plan, holders, fixed, &|_| {}, change)
+}
+
+fn intercept_with(
+    plan: &Plan,
+    holders: &[HolderRows],
+    fixed: bool,
+    setup: &(impl Fn(usize) + Sync),
+    change: &(impl Fn((usize, usize), usize, &mut Vec<u64>) + Sync),
+) -> Vec<Result<Outcome, MpcError>> {
     std::thread::scope(|scope| {
         let link = |a: usize, b: usize| {
             let (end_a, mut at_a) = Link::pair();
@@ -340,6 +351,7 @@ fn intercept(
             .map(|(id, ((next, previous), mut links))| {
                 scope.spawn(move || {
                     SEED.set(fixed.then_some(1 + id as u64));
+                    setup(id);
                     let mut party = Party::connect(id, next, previous, plan.digest())?;
                     run(&mut party, plan, &mut links)
                 })
@@ -801,12 +813,16 @@ fn programs_find_each_other_over_tcp() {
     let query = tables.query(&[Weight::Once], 1, Output::Total);
     let expected = Answer::Totals(tables.totals(&query));
     let plan = Plan::new(query, [2; 32]).unwrap();
+    check_tcp(&plan, &tables, &expected);
+}
+
+fn check_tcp(plan: &Plan, tables: &Tables, expected: &Answer) {
     let listeners = [0; 3].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
     let addresses: Vec<String> = listeners
         .iter()
         .map(|l| l.local_addr().unwrap().to_string())
         .collect();
-    let (plan, addresses) = (&plan, &addresses);
+    let addresses = &addresses;
     std::thread::scope(|scope| {
         for (holder, rows) in tables.rows().into_iter().enumerate() {
             scope.spawn(move || {
@@ -821,7 +837,7 @@ fn programs_find_each_other_over_tcp() {
             .map(|(id, listener)| {
                 scope.spawn(move || {
                     let next = &addresses[(id + 1) % 3];
-                    let mut links = connect_party(id, listener, next, 2, SOON).unwrap();
+                    let mut links = connect_party(id, listener, next, plan.holders(), SOON).unwrap();
                     let mut party =
                         Party::connect(id, links.next, links.previous, plan.digest()).unwrap();
                     let outcome = run(&mut party, plan, &mut links.holders).unwrap();
@@ -833,7 +849,7 @@ fn programs_find_each_other_over_tcp() {
             })
             .collect();
         for party in parties {
-            assert_eq!(party.join().unwrap(), expected);
+            assert_eq!(&party.join().unwrap(), expected);
         }
     });
 }

@@ -2456,6 +2456,11 @@ version = "0.6.1"
 criteria = "safe-to-deploy"
 notes = "RISC Zero SDK 3.2.0 dependency of the detached evaluator and its guests, replacing the exempted 0.5.2 under the same policy. Used through the vendored copy in vendor/zk-sdk, whose patch was carried over by hand and replayed against this archive. This is not a recorded audit. Registry archive SHA256 01f82c8e0b93a6f1fc3be9b5668bbd8a39d73435514ee1fffbe2ae1332cd1e5e. No matching imported audit."
 
+[[exemptions.safe_arch]]
+version = "0.7.4"
+criteria = "safe-to-deploy"
+notes = "Safe wrappers around stable x86 intrinsics, used by the binary-field arithmetic of the three-party MPC proof. Read for this entry: Cargo.toml, the module gates in lib.rs, the carry-less multiplication module and the 128-bit integer conversions, shifts and unpack functions that sparq calls. Each module compiles only when the build target enables its instruction set, so an unsupported instruction is not reachable through it. No build script, procedural macro, required dependency, file or network access. The remaining SSE and AVX wrappers were not read, so this is not a full audit. No matching imported audit."
+
 [[exemptions.same-file]]
 version = "1.0.6"
 criteria = "safe-to-deploy"

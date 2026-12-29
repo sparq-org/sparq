@@ -383,8 +383,10 @@ fn assert_equals_fresh(store: &PodStore, acp: bool, what: &str) {
     }
     .expect("materializes from scratch");
     let mut view = triples(&fresh, AUTH_GRAPH);
-    // The bridged grants are mirrored in their own graph, and replayed over the static view.
-    view.extend(triples(&store.graph, AUTH_BRIDGED_GRAPH));
+    // The bridged grants are mirrored in their own graph, next to records of the rules they
+    // came from, and replayed over the static view.
+    let bridged = triples(&store.graph, AUTH_BRIDGED_GRAPH).into_iter();
+    view.extend(bridged.filter(|t| !t.contains("<urn:sparq:odrl-origin?")));
     let installed = triples(&store.graph, AUTH_GRAPH);
     let (missing, extra): (Vec<_>, Vec<_>) = (
         view.difference(&installed).collect(),
