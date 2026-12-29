@@ -434,6 +434,11 @@ readers = ["sparq-conformance"]
 pattern = "crates/sparq-jsonld-registry/contexts/**"
 readers = ["sparq-conformance"]
 
+# The scan and federated encoders check the same public-input words.
+[[map]]
+pattern = "crates/sparq-mpc/tests/data/scan-public-inputs.txt"
+readers = ["sparq-zk-compose"]
+
 # sparq-vc's published vc-di-ecdsa vector test reads sparq-zk's W3C credential
 # fixture. sparq-zk DEPENDS ON sparq-vc (optional), so the reverse dev-dep would be
 # a cycle: additional-readers instead.

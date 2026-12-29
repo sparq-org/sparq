@@ -218,7 +218,7 @@ oxigraph_version() {
   [ -n "$v" ] || v="$(have jq && jq -r '.competitors[]|select(.id=="oxigraph").pinned_version' "$REGISTRY" || echo unknown)"
   printf '%s' "$v"
 }
-eye_version() { "$EYE_BIN" --version 2>/dev/null | head -1 || echo "not-installed"; }
+eye_version() { "$EYE_BIN" --version 2>/dev/null | sed -n '1p' || echo "not-installed"; }
 qlever_image_digest() {
   have docker || { echo "docker-not-installed"; return; }
   docker inspect --format '{{index .RepoDigests 0}}' docker.io/adfreiburg/qlever:latest 2>/dev/null \

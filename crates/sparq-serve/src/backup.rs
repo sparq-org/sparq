@@ -151,6 +151,7 @@ pub(crate) fn body_digest(bytes: &[u8]) -> u64 {
 /// generation/writer-seq, the per-pod epoch vectors, the triple count and the body digest.
 pub fn export<W: Write>(generation: &Generation<Graph>, out: &mut W) -> Result<(), BackupError> {
     let graph = generation.snapshot();
+    graph.open_all_named()?;
     let body = graph_to_nquads(graph);
     let body_bytes = body.as_bytes();
     let digest = body_digest(body_bytes);
