@@ -262,7 +262,7 @@
 //! `C` of a `∀`-member of `sub(O)`, so `|sub⁺(O)| ≤ |sub(O)| · (1 + |{T : Trans(T)}|)`;
 //! chained generation closes after one round because `T' ⊑* T` and `T ⊑* R` give
 //! `T' ⊑* R` (`⊑*` is transitive), so the `∀T'.C` a generated `∀T.C` would demand was
-//! already generated from the original `∀R.C`. [`Preprocessor::finish`] pre-interns `sub⁺(O)` (the
+//! already generated from the original `∀R.C`. `Preprocessor::finish` pre-interns `sub⁺(O)` (the
 //! §3-step-1 debug assertion is extended by the same seeds) and expansion still moves only
 //! table indices — no rule can mint a concept outside `sub⁺(O)`. The ∀₊-rule is monotone
 //! and self-extinguishing exactly like the ∀-rule, so §3 steps 2–4 go through verbatim with
