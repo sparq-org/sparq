@@ -94,8 +94,8 @@ RDFC-1.0 only for blank-node ties. Read `_:b0`, `_:b1`, … as first occurrences
 in final row and column order. With `ORDER BY` in the underlying evaluator,
 rows tied on every key and differing only in blank nodes reveal the order of
 the credential's own labels. `verify` rejects malformed tables with
-`Rejection::ResultForm`. The circuit keeps its own blank numbering and both
-zkRDF matches profiles keep their N-Triples string order.
+`Rejection::ResultForm`. The circuit keeps its own blank numbering. The exact
+method and both zkRDF matches profiles keep their N-Triples string order.
 
 - `FullDisclosure` and `ZkVm::new` read `Wallet::ed25519`. Use `sign_ed25519` on
    RDF triples with a `sparq_vc::SigningKey`. Full disclosure needs at least one
