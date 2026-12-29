@@ -7,7 +7,7 @@
 //! sparq's commitment pipeline:
 //!
 //! ```text
-//! VC (issuer-signed under eddsa-rdfc-2022 / ecdsa-rdfc-2019)
+//! VC (issuer-signed under eddsa-rdfc-2022 / ecdsa-rdfc-2019 / mldsa44-rdfc-2024)
 //!    │
 //!    ├─ verify the VC's Data-Integrity proof OFF-circuit (host), under the named
 //!    │   cryptosuite, against the issuer's published key.            [fail closed]
@@ -25,18 +25,18 @@
 //! a query circuit.
 //!
 //! # The two distinct signatures (design §5.1) — DO NOT conflate
-//! 1. **The VC's own Data-Integrity proof** — Ed25519 / ECDSA under a W3C
+//! 1. **The VC's own Data-Integrity proof** — Ed25519 / ML-DSA-44 / ECDSA under a W3C
 //!    cryptosuite. Checked HERE, off-circuit, at ingest **only**.
 //! 2. **sparq's commitment signature** — `Poseidon2SchnorrV1` over `C(G)`
 //!    ([`crate::sig`]) — what the in-circuit / verifier-side query proof binds to.
 //!
 //! These are **not the same** and the query proof does **NOT** re-verify the VC's
-//! Ed25519/ECDSA proof in-circuit (§5.3). `zk:sourceCryptosuite` is **provenance,
+//! issuer proof in-circuit (§5.3). `zk:sourceCryptosuite` is **provenance,
 //! not a re-verifiable in-proof property**.
 //!
 //! # Honest scope boundary (load-bearing)
 //! - **In scope:** the off-circuit DI verification for the *whole-credential*
-//!   `rdfc` suites `eddsa-rdfc-2022` (Ed25519) + `ecdsa-rdfc-2019` (ECDSA, **both**
+//!   `rdfc` suites `mldsa44-rdfc-2024`, `eddsa-rdfc-2022` (Ed25519) and `ecdsa-rdfc-2019` (ECDSA, **both**
 //!   published profiles — P-256/SHA-256 and P-384/SHA-384), then re-commit +
 //!   record provenance.
 //! - [`crate::vc_bridge_sd`] delegates selective disclosure to the verifier
@@ -77,7 +77,7 @@
 use crate::commit::{commit_triples, CommitError, GraphCommitment};
 use crate::field::Fr;
 use crate::registry::RegistryEntry;
-use oxrdf::{NamedNode, Triple};
+use oxrdf::{NamedNode, Term, Triple};
 use sha2::{Digest, Sha256, Sha384};
 
 /// The W3C Data-Integrity cryptosuites this bridge verifies off-circuit **itself**.
@@ -96,6 +96,8 @@ pub enum VcCryptosuite {
     /// token**: a P-256 key selects SHA-256 and a P-384 key selects SHA-384, and
     /// the bridge resolves which from the issuer key ([`EcdsaProfile`]).
     EcdsaRdfc2019,
+    /// ML-DSA-44 over the RDFC-1.0 SHA-256 digest pair.
+    Mldsa44Rdfc2024,
 }
 
 /// The curve profile an [`VcCryptosuite::EcdsaRdfc2019`] proof was created under,
@@ -149,6 +151,7 @@ impl VcCryptosuite {
     /// records and what appears in a VC's `proof`).
     pub const fn token(self) -> &'static str {
         match self {
+            VcCryptosuite::Mldsa44Rdfc2024 => sparq_vc::MLDSA44_RDFC_2024,
             VcCryptosuite::EddsaRdfc2022 => "eddsa-rdfc-2022",
             VcCryptosuite::EcdsaRdfc2019 => "ecdsa-rdfc-2019",
         }
@@ -158,9 +161,10 @@ impl VcCryptosuite {
     /// returns `None`, never a default. The selective-disclosure tokens
     /// (`bbs-2023`, `ecdsa-sd-2023`) are out of scope HERE and stay so — they
     /// resolve only through [`crate::vc_bridge_sd::SdCryptosuite::from_token`], so
-    /// an SD credential can never reach this module's Ed25519/ECDSA paths.
+    /// an SD credential can never reach this module's whole-credential paths.
     pub fn from_token(token: &str) -> Option<Self> {
         match token {
+            sparq_vc::MLDSA44_RDFC_2024 => Some(VcCryptosuite::Mldsa44Rdfc2024),
             "eddsa-rdfc-2022" => Some(VcCryptosuite::EddsaRdfc2022),
             "ecdsa-rdfc-2019" => Some(VcCryptosuite::EcdsaRdfc2019),
             _ => None,
@@ -198,7 +202,7 @@ pub enum VcBridgeError {
     /// could not decompose the document into a DI-secured VC: bad JSON, a missing
     /// or non-object `proof`, a proof set/chain, a missing `cryptosuite` /
     /// `verificationMethod` / `proofValue`, or a `proofValue` that is not a
-    /// decodable `z` (base58-btc) multibase. Carries the specific reason.
+    /// decodable Multibase value for its suite. Carries the specific reason.
     MalformedVcJson(String),
     /// sq-txg1y — expanding the JSON-LD document to RDF failed. The
     /// commonest cause by far is a remote `@context` the caller did not supply:
@@ -292,7 +296,7 @@ pub(crate) fn canonical_nquads(
 /// Build the signed **hashData** from the credential + proof-config **triples**:
 /// RDFC10-canonicalise each (the DI suites canonicalise before hashing), then
 /// `proofConfigHash || documentHash`. This is the **SHA-256** derivation, shared by
-/// `eddsa-rdfc-2022` and the `ecdsa-rdfc-2019` **P-256** profile — the suites
+/// `mldsa44-rdfc-2024`, `eddsa-rdfc-2022` and the `ecdsa-rdfc-2019` **P-256** profile — the suites
 /// differ only in the SIGNATURE check over this 64-byte hashData.
 ///
 /// The `ecdsa-rdfc-2019` **P-384** profile hashes with SHA-384 instead — see
@@ -343,22 +347,43 @@ fn verify_ecdsa(key: &[u8], signature: &[u8], data: &[u8]) -> Result<(), VcBridg
     })
 }
 
+fn single_option<'a>(
+    config: &'a [Triple],
+    predicate: &str,
+) -> Result<Option<&'a Term>, VcBridgeError> {
+    let mut values = config.iter().filter(|t| t.predicate.as_str() == predicate);
+    let object = values.next().map(|t| &t.object);
+    if values.next().is_some() {
+        return Err(VcBridgeError::VerificationFailed);
+    }
+    Ok(object)
+}
+
+pub(crate) fn proof_iri<'a>(
+    config: &'a [Triple],
+    predicate: &str,
+) -> Result<&'a str, VcBridgeError> {
+    match single_option(config, predicate)? {
+        Some(Term::NamedNode(iri)) => Ok(iri.as_str()),
+        _ => Err(VcBridgeError::VerificationFailed),
+    }
+}
+
 fn check_proof_config(config: &[Triple], suite: VcCryptosuite) -> Result<(), VcBridgeError> {
-    use oxrdf::{vocab::rdf, Term};
+    use oxrdf::vocab::rdf;
     let proof = config.first().ok_or(VcBridgeError::VerificationFailed)?;
     if config.iter().any(|t| t.subject != proof.subject) {
         return Err(VcBridgeError::VerificationFailed);
     }
-    let single = |predicate: &str| {
-        let mut values = config.iter().filter(|t| t.predicate.as_str() == predicate);
-        let object = values.next().map(|t| &t.object);
-        if values.next().is_some() {
-            return Err(VcBridgeError::VerificationFailed);
-        }
-        Ok(object)
-    };
-    if let Some(created) = single("http://purl.org/dc/terms/created")? {
-        let Term::Literal(value) = created else {
+    proof_iri(config, "https://w3id.org/security#proofPurpose")?;
+    for predicate in [
+        "http://purl.org/dc/terms/created",
+        "https://w3id.org/security#expiration",
+    ] {
+        let Some(time) = single_option(config, predicate)? else {
+            continue;
+        };
+        let Term::Literal(value) = time else {
             return Err(VcBridgeError::VerificationFailed);
         };
         if value.datatype() != oxrdf::vocab::xsd::DATE_TIME {
@@ -367,8 +392,8 @@ fn check_proof_config(config: &[Triple], suite: VcCryptosuite) -> Result<(), VcB
         sparq_vc::validate_created(value.value()).map_err(|_| VcBridgeError::VerificationFailed)?;
     }
     match (
-        single(rdf::TYPE.as_str())?,
-        single("https://w3id.org/security#cryptosuite")?,
+        single_option(config, rdf::TYPE.as_str())?,
+        single_option(config, "https://w3id.org/security#cryptosuite")?,
     ) {
         (Some(Term::NamedNode(kind)), Some(Term::Literal(token)))
             if kind.as_str() == "https://w3id.org/security#DataIntegrityProof"
@@ -390,14 +415,17 @@ fn check_proof_config(config: &[Triple], suite: VcCryptosuite) -> Result<(), VcB
 ///   excluded, per the DI transform; the caller separates them).
 /// - `proof_config` — the proof's triples WITHOUT `proofValue` (the proof
 ///   options the suite canonicalises). Supply a single DataIntegrityProof node
-///   with one typed `sec:cryptosuite` matching `suite`. An optional
-///   `dcterms:created` must be one valid `xsd:dateTime`, hashed verbatim.
+///   with one typed `sec:cryptosuite` matching `suite` and one IRI-valued
+///   `sec:proofPurpose`. The caller chooses the allowed purposes. Optional
+///   `dcterms:created` and `sec:expiration` each require a single valid
+///   `xsd:dateTime`, hashed verbatim.
 /// - `suite` — the W3C cryptosuite.
-/// - `issuer_pk` — the resolved issuer verification key bytes (Ed25519 32B; ECDSA
+/// - `issuer_pk` — the resolved issuer verification key bytes (Ed25519 32B, ML-DSA-44 1312B, ECDSA
 ///   SEC1 — P-256 33B/65B or P-384 49B/97B). The host does NOT dereference a
 ///   `did:`/URL — supply the bytes.
 /// - `signature` — the proof's signature bytes (`proofValue`, decoded to raw
-///   bytes: Ed25519 64B; ECDSA-P256 64B, ECDSA-P384 96B, both fixed-width `r‖s`).
+///   bytes of size 64B for Ed25519 or 2420B for ML-DSA-44. ECDSA uses fixed-width
+///   `r‖s` of size 64B for P-256 and 96B for P-384).
 ///
 /// For `ecdsa-rdfc-2019` the **curve profile is resolved from `issuer_pk` first**
 /// ([`EcdsaProfile::from_sec1_key`]), because the DI hash depends on it: P-256
@@ -420,6 +448,19 @@ pub fn verify_source_proof(
         VcCryptosuite::EddsaRdfc2022 => {
             let hd = hash_data_from_triples(credential, proof_config)?;
             verify_eddsa(issuer_pk, signature, &hd)
+        }
+        VcCryptosuite::Mldsa44Rdfc2024 => {
+            use sparq_vc::mldsa;
+            if issuer_pk.len() != mldsa::KEY_BYTES {
+                return Err(VcBridgeError::MalformedPublicKey);
+            }
+            if signature.len() != mldsa::SIGNATURE_BYTES {
+                return Err(VcBridgeError::MalformedSignature);
+            }
+            let data = hash_data_from_triples(credential, proof_config)?;
+            mldsa::verify(issuer_pk, &data, signature)
+                .then_some(())
+                .ok_or(VcBridgeError::VerificationFailed)
         }
         // Resolve the curve profile BEFORE hashing — see the module docs' profile
         // table. A rejected key never reaches the (comparatively expensive)
@@ -555,7 +596,11 @@ mod tests {
 
     #[test]
     fn cryptosuite_token_round_trips() {
-        for suite in [VcCryptosuite::EddsaRdfc2022, VcCryptosuite::EcdsaRdfc2019] {
+        for suite in [
+            VcCryptosuite::EddsaRdfc2022,
+            VcCryptosuite::EcdsaRdfc2019,
+            VcCryptosuite::Mldsa44Rdfc2024,
+        ] {
             assert_eq!(VcCryptosuite::from_token(suite.token()), Some(suite));
         }
     }
@@ -792,6 +837,7 @@ mod tests {
         for pred in [
             oxrdf::vocab::rdf::TYPE.as_str(),
             "https://w3id.org/security#cryptosuite",
+            "https://w3id.org/security#proofPurpose",
         ] {
             let i = cfg
                 .iter()
@@ -1022,7 +1068,9 @@ mod tests {
         assert_ne!(&hd384[..64], &hd256[..], "profiles must not collide");
         // Same construction, wider digest: the proof-config half comes FIRST in
         // both, so a transposed SHA-384 concatenation would fail here.
-        let cfg_nquads = crate::canon::canonicalize_triples(&cfg).unwrap().to_nquads();
+        let cfg_nquads = crate::canon::canonicalize_triples(&cfg)
+            .unwrap()
+            .to_nquads();
         let cfg_hash = Sha384::digest(cfg_nquads.as_bytes());
         assert_eq!(&hd384[..48], &cfg_hash[..]);
     }

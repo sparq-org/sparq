@@ -12,13 +12,12 @@ EXACT_PREFIXES = (
     "zk/sparql-evaluator/", "bench/zk-bindings/", "crates/sparq-core/", "crates/sparq-engine/",
     "crates/sparq-substrate/", "crates/sparq-canon/", "crates/sparq-query-protocol/",
     "crates/sparq-engine-serialize/", "crates/sparq-engine-service/", "crates/sparq-introspect/",
-    "crates/sparq-jsonld/",
+    "crates/sparq-jsonld/", "crates/sparq-vc/",
     "vendor/smallstr-shim/", "vendor/spargebra/", "vendor/spargebra-shim/", "vendor/zk-sdk/", ".cargo/",
     "rust-toolchain",
     ".github/actions/zk-exact-setup/",
 )
 EXACT_FILES = {
-    "crates/sparq-vc/src/ecdsa.rs",
     "Cargo.toml", "Cargo.lock", ".github/workflows/zk-exact-evaluator.yml",
     "scripts/ci_exact_evaluator_paths.py",
     "scripts/ci_exact_evaluator_evidence.py",
@@ -36,8 +35,8 @@ EXACT_FILES = {
 PR_PREFIXES = (
     "zk/sparql-evaluator/", "bench/zk-bindings/", "crates/sparq-canon/",
     "crates/sparq-engine/", "crates/sparq-core/", "crates/sparq-substrate/",
-    "crates/sparq-query-protocol/", "vendor/spargebra/", "vendor/spargebra-shim/",
-    "vendor/zk-sdk/", ".cargo/", "rust-toolchain", ".github/actions/zk-exact-setup/",
+    "crates/sparq-query-protocol/", "crates/sparq-vc/", "vendor/spargebra/",
+    "vendor/spargebra-shim/", "vendor/zk-sdk/", ".cargo/", "rust-toolchain", ".github/actions/zk-exact-setup/",
 )
 PR_FILES = (EXACT_FILES - {"Cargo.toml", "Cargo.lock"}) | {
     "crates/sparq-engine/tests/fixtures/builtin_edges.json",

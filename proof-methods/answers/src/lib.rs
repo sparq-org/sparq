@@ -12,8 +12,8 @@ mod zkrdf;
 pub use circuit::Circuit;
 pub use disclosure::{
     FULL_DISCLOSURE as FullDisclosure, FULL_DISCLOSURE_ECDSA as FullDisclosureEcdsa,
-    SELECTIVE_DISCLOSURE as SelectiveDisclosure,
-    SELECTIVE_DISCLOSURE_BBS as SelectiveDisclosureBbs, sign_ed25519, sign_p256,
+    FULL_DISCLOSURE_MLDSA44 as FullDisclosureMlDsa44, SELECTIVE_DISCLOSURE as SelectiveDisclosure,
+    SELECTIVE_DISCLOSURE_BBS as SelectiveDisclosureBbs, sign_ed25519, sign_mldsa44, sign_p256,
 };
 pub use request::{IssuerKey, Key, Request};
 pub use sparq_proved_evaluator_model::authenticated_rdf::{
@@ -120,6 +120,7 @@ impl Declaration {
 pub struct Wallet {
     pub ed25519: Vec<SignedCredential>,
     pub ecdsa: Vec<SignedCredential>,
+    pub mldsa44: Vec<SignedCredential>,
     pub merkle: Vec<SignedCredential>,
     pub bbs: Vec<sd::BaseCredential>,
     pub selective: Vec<sd::BaseCredential>,

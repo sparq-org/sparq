@@ -8,7 +8,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "W3C Data Integrity over RDFC-1.0 with Ed25519 signing, Ed25519 and ECDSA verification, and Ed25519 did:key/did:web resolution"
+description = "W3C Data Integrity over RDFC-1.0 with Ed25519 and ML-DSA-44 signing and verification, and ECDSA verification"
 repository.workspace = true
 homepage.workspace = true
 keywords.workspace = true
@@ -53,6 +53,8 @@ bs58 = "0.5"
 # SHA-256 for the eddsa-rdfc-2022 hashData (proof-config-hash || transformed-doc-hash).
 # Pinned to 0.10 to match the sha2 already in the tree (sparq-canon / the W3C suite).
 sha2 = "0.10"
+base64 = "0.22"
+ml-dsa = { version = "=0.1.3", default-features = false, features = ["alloc", "zeroize"] }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 p384 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 
@@ -66,17 +68,16 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net"], optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
-base64 = { version = "0.22", optional = true }
 tiny-keccak = { version = "2", features = ["sha3"], optional = true }
 
 [features]
-# Lean default: did:key (offline self-certifying), eddsa-rdfc-2022 verify + sign over RDF.
+# Lean default: offline did:key, RDF signing and verification.
 default = []
 # did:web DID-document resolution. Adds the JSON parser for the fetched
 # document; the HTTP fetch itself is a PLUGGABLE `DidDocumentFetcher` seam (this crate
 # ships NO HTTP client, so it forces no reqwest/ureq onto anyone and stays offline-testable).
 did-web = ["dep:serde_json"]
-vc-api = ["dep:serde_json", "dep:sparq-jsonld", "dep:oxjsonld", "dep:axum", "dep:tokio", "dep:tower", "dep:chrono", "dep:base64", "dep:tiny-keccak"]
+vc-api = ["dep:serde_json", "dep:sparq-jsonld", "dep:oxjsonld", "dep:axum", "dep:tokio", "dep:tower", "dep:chrono", "dep:tiny-keccak"]
 
 [[bin]]
 name = "sparq-vc-api"

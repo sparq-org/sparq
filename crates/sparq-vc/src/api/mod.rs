@@ -170,7 +170,7 @@ impl Service {
                 proof[field] = value.clone();
             }
         }
-        validate_proof(&proof, "assertionMethod")?;
+        validate_proof(&proof, "assertionMethod", true)?;
         let hash_data = self.hash_data(&vc, &proof)?;
         let signature = self.key.inner.sign(&hash_data);
         proof["proofValue"] = super::encode_proof_value(&signature).into();
@@ -565,7 +565,7 @@ fn options(request: &Value, issue: bool, purpose: &str) -> Result<Value, ApiErro
     Ok(options)
 }
 
-fn validate_proof(proof: &Value, purpose: &str) -> Result<(), ApiError> {
+fn validate_proof(proof: &Value, purpose: &str, issuing: bool) -> Result<(), ApiError> {
     let object = proof
         .as_object()
         .ok_or_else(|| ApiError::new("proof must be an object"))?;
@@ -619,10 +619,12 @@ fn validate_proof(proof: &Value, purpose: &str) -> Result<(), ApiError> {
         .get("created")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    config
-        .validate()
-        .map_err(|_| ApiError::new("invalid proof options"))?;
-    Ok(())
+    if issuing {
+        crate::proof_options::check_for_issuance(&config).map(|_| ())
+    } else {
+        config.validate()
+    }
+    .map_err(|_| ApiError::new("invalid proof options"))
 }
 
 type RequestJson = Result<Json<Value>, JsonRejection>;

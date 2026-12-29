@@ -30,7 +30,8 @@ pub struct EnclaveRequest {
 #[serde(deny_unknown_fields)]
 pub enum EnclaveResponse {
     Presentation {
-        statement: Statement,
+        /// Boxed: the journal dwarfs the rejection variant.
+        statement: Box<Statement>,
         proof: TeeProof,
     },
     Rejected(String),
@@ -55,7 +56,7 @@ pub fn handle(message: &[u8], attester: &mut impl Attester) -> EnclaveResponse {
             let attestation =
                 attester.attest(&statement_digest(&statement), &request.request.nonce)?;
             Ok(EnclaveResponse::Presentation {
-                statement,
+                statement: Box::new(statement),
                 proof: TeeProof {
                     version: METHOD_VERSION,
                     platform: PLATFORM.into(),

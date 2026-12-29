@@ -2,8 +2,8 @@
 //! Published W3C vector: vc-di-eddsa Recommendation 2025-05-15, the
 //! `eddsa-rdfc-2022` representation, examples 7, 9, 10, 12, 13 and 15
 //! (<https://www.w3.org/TR/vc-di-eddsa/>). The bytes, public key and signature
-//! equal those in `model/tests/authenticated_rdf.rs`. Data only: no secret key is
-//! involved, and nothing here signs.
+//! equal those in `model/tests/authenticated_rdf.rs`. The separate Solid insurance
+//! fixture signs synthetic credentials with deterministic test keys.
 // `expect` would be unfulfilled in whichever test crate uses every item.
 #![allow(dead_code, reason = "each including test crate uses a different subset")]
 
@@ -463,4 +463,82 @@ pub fn other_p256_encodings() -> [(&'static str, Vec<u8>); 2] {
         ("compact", [&[5][..], &x].concat()),
         ("uncompressed", [&[4][..], &x, &y].concat()),
     ]
+}
+
+// Solid target 1a. Only the relation writes the issuer graph.
+pub fn insurance(points: u8, nonce: [u8; 32]) -> Witness {
+    use sparq_vc::{MlDsa44SigningKey, ProofConfig, decode_mldsa44_proof_value, sign_mldsa44};
+    let mut witness = witness(
+        include_str!(
+            "../../../../../crates/sparq-zk-query/tests/fixtures/solid_paths/insurance-count.rq"
+        ),
+        DatasetAuthority::HolderDeclared,
+        nonce,
+    );
+    let policy = &mut witness.request.policy;
+    policy.cryptosuite = auth::Cryptosuite::Mldsa44Rdfc2024;
+    policy.mapping = auth::Mapping::VerifiedIssuerGraphs;
+    policy.authorization.clear();
+    witness.dataset.credentials.clear();
+    let integer = |name: &str, value: u8| {
+        format!(
+            "<urn:subject> <urn:claim:{name}> \"{value}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
+        )
+    };
+    for (seed, role, claims) in [
+        (
+            1,
+            "licensing",
+            integer("licence.years", 5) + &integer("licence.points", points),
+        ),
+        (
+            2,
+            "claims-register",
+            integer("claims.five-year-count", 0)
+                + "<urn:subject> <urn:claim:claims.five-year-complete> \"true\"^^<http://www.w3.org/2001/XMLSchema#boolean> .\n",
+        ),
+    ] {
+        let issuer = format!("urn:fictional:insurance-quote:{role}");
+        let document = format!(
+            "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
+             <urn:vc> <https://www.w3.org/2018/credentials#issuer> <{issuer}> .\n{claims}"
+        );
+        let triples = oxttl::NTriplesParser::new()
+            .for_slice(document.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = MlDsa44SigningKey::from_seed(&[seed; 32]);
+        let method = format!("urn:method:{role}");
+        let proof = sign_mldsa44(&triples, &key, &ProofConfig::new(&method)).unwrap();
+        let config = proof.config.to_triples(&proof.cryptosuite).unwrap();
+        policy.authorization.push(AuthorizedKey {
+            issuer,
+            verification_method: method,
+            public_key: key.verifying_key().to_vec(),
+        });
+        witness.dataset.credentials.push(SignedCredential {
+            document,
+            proof_config: sparq_canon::canonicalize_triples(&config)
+                .unwrap()
+                .to_nquads(),
+            signature: decode_mldsa44_proof_value(&proof.proof_value).unwrap(),
+        });
+    }
+    witness
+}
+
+pub fn check_insurance(witness: &Witness, journal: &auth::Journal, value: bool) {
+    auth::bind_journal(journal, &witness.request).unwrap();
+    assert_eq!(journal.cryptosuite, "mldsa44-rdfc-2024");
+    assert!(journal.signed_messages.is_empty());
+    assert_eq!(
+        journal.result,
+        v3::CanonicalResult::Select {
+            variables: vec!["result".into()],
+            order: RowOrder::Bag,
+            rows: vec![vec![Some(format!(
+                "\"{value}\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+            ))]],
+        }
+    );
 }
