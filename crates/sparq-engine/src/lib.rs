@@ -7,7 +7,12 @@
 #[cfg(feature = "result-cache")]
 pub mod cache;
 pub mod brtpf;
+#[cfg(feature = "canonical-answers")]
 pub mod canonical;
+// The executor still names these comparisons, on branches this build never takes.
+#[cfg(not(feature = "canonical-answers"))]
+#[allow(dead_code)]
+mod canonical;
 // [FABLE-5] (sq-7d3dj.30.14) Membership-cluster pre-materialisation for the greedy BGP
 // planner (SP2Bench q07). NON-DEFAULT `cluster-materialize` feature — when off, zero of
 // this code compiles and the default native + wasm builds are byte-identical. Pure
@@ -358,7 +363,9 @@ pub struct QueryBudget {
     /// is refused even if a later operator (e.g. LIMIT) would have shrunk it.
     /// If a faster plan exceeds this or `max_bytes`, a repeatable query retries
     /// once with the ordinary plan before emitting output. Queries containing
-    /// SERVICE or calls to registered functions or aggregates start with that plan.
+    /// SERVICE or calls to registered functions or aggregates run only once.
+    /// An installed spatial provider may prune geometry pairs in that attempt.
+    /// A spatial join charges candidate rows before applying its exact FILTER.
     pub max_rows: Option<usize>,
     /// [OPUS-4.8] (sq-s5is) Upper bound, in BYTES, on the estimated working-set size of
     /// any materialised (intermediate or final) result — the byte-accounted twin of
@@ -395,6 +402,8 @@ pub struct QueryBudget {
     /// strings. Well-typed literals of two of these kinds are unequal. Distinct
     /// literals of any other datatype cannot be compared. Defaults to false.
     /// RDF term identity and the lexical forms of results are unchanged.
+    /// Needs the default feature `canonical-answers`.
+    #[cfg(feature = "canonical-answers")]
     pub canonical_answers: bool,
     /// Cross-thread cooperative cancellation flag. The executor observes `true`
     /// at the same coarse polling sites as the other limits and aborts with
@@ -405,6 +414,16 @@ pub struct QueryBudget {
 }
 
 impl QueryBudget {
+    /// Whether this budget asks for canonical answers. A constant without the feature, so
+    /// that their code is left out of the build.
+    #[inline(always)]
+    pub(crate) fn wants_canonical_answers(&self) -> bool {
+        #[cfg(feature = "canonical-answers")]
+        return self.canonical_answers;
+        #[cfg(not(feature = "canonical-answers"))]
+        false
+    }
+
     /// The do-nothing budget every non-budgeted entry point uses.
     pub fn unlimited() -> Self {
         Self::default()
@@ -668,6 +687,26 @@ pub enum SpatialQuery<'a> {
     BboxIntersects { arg_wkt: &'a str },
 }
 
+/// A necessary condition for two geometry bindings to pass a spatial FILTER.
+/// The original expression decides the operand order and any strict boundary.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SpatialJoinRelation<'a> {
+    /// A topology relation requiring a common point between non-empty geometries.
+    CommonPoint,
+    /// A metric distance at most `radius` in the given unit.
+    DistanceWithin { radius: f64, unit_iri: &'a str },
+}
+
+/// The two distinct sets of indexed literal IDs for one join. The smaller set
+/// supplies the probes. Both sets and the dictionary stay fixed across batches.
+/// The engine sorts the target IDs once so providers can test membership.
+pub struct SpatialJoinQuery<'a> {
+    pub dict: &'a sparq_core::dict::Dict,
+    pub relation: SpatialJoinRelation<'a>,
+    pub probes: &'a [sparq_core::dict::Id],
+    pub targets: &'a [sparq_core::dict::Id],
+}
+
 /// A request for an EXACT-certified candidate set — see
 /// [`SpatialProvider::candidates_exact`]. Separate from [`SpatialQuery`] on
 /// purpose: a `SpatialQuery` names a WINDOW the provider may over-approximate,
@@ -747,6 +786,27 @@ pub trait SpatialProvider: Send + Sync {
         None
     }
 
+    /// For each ID in `query.probes[batch]`, in order, return a superset of its
+    /// matching indexed targets. Return each candidate at most once and only
+    /// if it is in `query.targets`. The engine expands IDs to rows, pairs
+    /// unindexed rows with the entire other side, and applies the original
+    /// FILTER to every candidate.
+    ///
+    /// A range of `0..0` asks whether the provider can serve the relation.
+    /// Return `Some(vec![])` to proceed or `None` to decline. The engine first
+    /// supplies empty ID lists before scanning. For distance it may also
+    /// supply a sample pair to detect two non-point layers before grouping.
+    /// Real batches start at zero and run in order. Decline on a stale or different
+    /// dictionary, unsupported relation, or any doubt. Serving a join assumes
+    /// the registered functions are deterministic and agree with this index.
+    fn join_candidates(
+        &self,
+        _query: &SpatialJoinQuery<'_>,
+        _batch: std::ops::Range<usize>,
+    ) -> Option<Vec<Vec<sparq_core::dict::Id>>> {
+        None
+    }
+
     /// An EXACT-certified candidate set, or `None` for "no exact certification"
     /// (the default — the engine then uses the superset [`candidates`](Self::candidates)
     /// + residual-FILTER path, always correct). [FABLE-5] (sq-lk3aw.4)
@@ -791,8 +851,9 @@ pub trait SpatialProvider: Send + Sync {
 /// want BOTH: the registry does the exact refinement, the index the pushdown) in
 /// either nesting order. [OPUS-4.8]
 ///
-/// If the `geof:` function is not registered, a query that evaluates its FILTER fails.
-/// When the index leaves no row to evaluate, the result is empty instead.
+/// A join between geometry variables requires a registered function. This preserves
+/// the query error from evaluating an unknown function, even if no boxes overlap.
+/// A constant window can still leave no rows on which to evaluate its FILTER.
 pub fn with_spatial_index<T>(idx: std::sync::Arc<dyn SpatialProvider>, f: impl FnOnce() -> T) -> T {
     let _guard = exec::spatial::install(idx);
     f()
@@ -1120,7 +1181,7 @@ impl PreparedQuery {
     // preserve those failures or the canonical order of ties.
     fn query_for_budget(&self, _budget: &QueryBudget) -> &Query {
         #[cfg(feature = "algebra-rewrite")]
-        if _budget.strict_numeric_capacity || _budget.temporal_year_range.is_some() || _budget.canonical_answers {
+        if _budget.strict_numeric_capacity || _budget.temporal_year_range.is_some() || _budget.wants_canonical_answers() {
             return self.source_query();
         }
         &self.query

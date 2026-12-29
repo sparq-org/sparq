@@ -77,7 +77,6 @@ fn ordered_reads_allowed(graph: &Graph) -> bool {
 
 /// Filter pushdown can change which operands are evaluated. Each caller
 /// checks the working-set policy once it has a plan.
-#[cfg(any(feature = "algebra-rewrite", feature = "value-join"))]
 fn filter_reordering_allowed() -> bool {
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
@@ -617,6 +616,7 @@ pub(crate) mod service_reader_transport;
 mod sargable;
 pub(crate) use self::sargable::*;
 
+pub(crate) mod spatial_join;
 mod spatial_pushdown;
 use self::spatial_pushdown::*;
 
@@ -983,14 +983,9 @@ mod order_bindings_worker_reinstall;
 mod capped_rhs_tests;
 
 // Row and byte caps around what each plan holds.
-#[cfg(all(
-    test,
-    feature = "algebra-rewrite",
-    feature = "dp-planner",
-    feature = "value-join",
-    not(feature = "yannakakis"),
-    not(target_arch = "wasm32")
-))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(feature = "algebra-rewrite", feature = "value-join"))]
+#[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
 mod limited_plans_tests;
 
 // Nullable path semantics have an independent bottom-up test oracle.

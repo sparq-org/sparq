@@ -2063,7 +2063,7 @@ fn load(path: &str, format: &str) -> sparq_core::Graph {
 /// `scripts/bench/bytes-per-triple.sh` (bench id `bytes-per-triple`).
 ///
 /// The trailing literal `compressed` (or `SPARQ_STORE_PROFILE=compressed`) re-encodes into the
-/// memory-bound in-RAM mode (block-compressed permutations + blob dictionary,
+/// memory-bound in-RAM mode (block-compressed permutations,
 /// `Graph::into_compressed`) before reporting — the same graph, the other end of the in-memory
 /// footprint/latency trade, so the two framings come from one instrument. The reported `mode`
 /// line says which. Resolve the profile once and include the shared post-load

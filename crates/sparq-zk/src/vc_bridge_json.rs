@@ -25,7 +25,7 @@
 //!    ├─ multibase       → proofValue (`z` or `u` by suite) → raw signature bytes
 //!    ├─ expand (sparq-jsonld, caller-supplied contexts, NO network), refusing JSON
 //!    │  members that would not reach the signed RDF
-//!    ├─ expanded form (oxjsonld) → RDF triples
+//!    ├─ expanded form (sparq-jsonld) → RDF triples
 //!    └─ verify_source_proof_by_token(credential, proof_config, cryptosuite, pk, sig)
 //! ```
 //!
@@ -329,13 +329,16 @@ fn expand_to_triples(
     sparq_jsonld::untrusted::check_untrusted_jsonld(expanded.as_bytes()).map_err(|e| {
         VcBridgeError::JsonLdExpansion(format!("the expanded {what} is refused: {e}"))
     })?;
-    let parser = oxjsonld::JsonLdParser::new().for_slice(expanded.as_bytes());
+    let quads = sparq_jsonld::quads::to_quads(
+        &expanded,
+        None,
+        &sparq_jsonld::NoopLoader,
+        sparq_jsonld::to_rdf::ToRdfLimits::for_input_len(expanded.len()),
+    )
+    .map_err(|e| VcBridgeError::JsonLdExpansion(format!("expanding the {what}: {e}")))?;
 
-    let mut triples = Vec::new();
-    for quad in sparq_jsonld::untrusted::limited(expanded.len(), parser) {
-        let quad = quad.map_err(|e| {
-            VcBridgeError::JsonLdExpansion(format!("expanding the {}: {}", what, e))
-        })?;
+    let mut triples = Vec::with_capacity(quads.len());
+    for quad in quads {
         // Flattening a named graph into the default graph would change the very
         // N-Quads the DI hash covers, so refuse instead.
         if quad.graph_name != GraphName::DefaultGraph {

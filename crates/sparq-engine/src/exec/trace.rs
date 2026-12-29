@@ -80,6 +80,23 @@ pub(crate) fn exit(idx: usize, rows: usize, nanos: u64) {
     });
 }
 
+/// Name the plan only after the provider has accepted it. Geometry paths
+/// can already have added child nodes below this FILTER.
+pub(super) fn component_join(kind: &str) {
+    if enabled() {
+        let depth = DEPTH.with(Cell::get);
+        NODES.with_borrow_mut(|nodes| {
+            if let Some(node) = nodes.iter_mut().rev().find(|n| n.depth + 1 == depth) {
+                if node.label.starts_with("BGP") {
+                    node.label = format!("BGP [component {kind} join]");
+                } else {
+                    node.label.push_str(&format!(" [component {kind} join]"));
+                }
+            }
+        });
+    }
+}
+
 /// Attach the resolved probes to the current BGP in both ANALYZE formats.
 #[cfg(feature = "value-join")]
 pub(super) fn literal_seed(graph: &super::Graph, plan: &super::eqjoin::LiteralSeed) {

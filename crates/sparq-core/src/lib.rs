@@ -2330,7 +2330,7 @@ impl Graph {
     }
 
     /// Re-encodes into the memory-bound storage mode: the permutations BLOCK-COMPRESSED and
-    /// the dictionary's id→term storage compacted to a single BLOB (no per-term `Box<str>`).
+    /// the dictionary's spare capacity released (its terms are packed in every mode).
     /// Keeps the numeric cache and term ids. The browser/RAM-constrained path; identical
     /// query results, a small per-scan decode.
     pub fn into_compressed(self) -> Graph {

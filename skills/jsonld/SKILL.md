@@ -43,7 +43,24 @@ JSON-LD document processing, RDF writing and Graph ingest are distinct surfaces:
 is published to crates.io as part of `sparq-engine`'s dependency closure.
 Its `html` feature is **off by default** and adds HTML/XHTML script extraction using
 html5ever and quick-xml. JSON document processing has no mandatory dependencies.
-Consumer features below control whether they link this crate.
+Enable the default-off `oxrdf` feature to collect checked RDF 1.2 quads.
+Supply an absolute base IRI or `None`. The loader controls all remote access.
+
+```rust
+use sparq_jsonld::{quads::to_quads, to_rdf::ToRdfLimits, NoopLoader};
+
+let text = r#"{"@id":"card","urn:name":"Alice"}"#;
+let quads = to_quads(text, Some("https://pod.example/"), &NoopLoader,
+                     ToRdfLimits::for_input_len(text.len()))?;
+assert_eq!(quads[0].subject.to_string(), "<https://pod.example/card>");
+# Ok::<(), sparq_jsonld::JsonLdError>(())
+```
+
+The result preserves graph names and traversal order. Quads can repeat. Valid blank
+node labels survive. Each other label gets one fresh blank node per document. Language
+and direction together give an RDF 1.2 directional string. Invalid resource IRIs and
+language tags drop affected statements. An invalid base or literal datatype aborts
+conversion. The sink also bounds the text of the emitted quads.
 
 For documents that share a vocabulary and repeat nested or scoped contexts,
 enable `sparq-jsonld`'s `context-cache` Cargo feature (off by default).
@@ -75,7 +92,9 @@ TriG, N-Triples, N-Quads and N3. The check returns a `RecursionCost`; when remot
 check each and add their `total()`s, and check the document with
 `check_untrusted_jsonld_with_contexts`, which takes the context documents too.
 `json::check_nesting` / `json::NestingCheck` check nesting alone, the latter over input that
-arrives in pieces. The Solid/LWS server runs it on every JSON-LD document. The
+arrives in pieces. The Solid/LWS server runs the check on every JSON-LD document, ahead of this crate's
+processor, and `untrusted::check_unique_keys(bytes)`, which refuses an object with the same key twice
+(`Json::parse` keeps the last one). The
 `sparq-core` loaders, and with them the wasm ones, use this crate's processor and its limits instead.
 
 ### The four operations
@@ -341,9 +360,9 @@ from the request's `Link` headers and resolve only to files the operator supplie
 
 ### Solid/LWS server (`sparq-lws-core`, experimental)
 
-The experimental Solid/LDP server serialises RDF resource reads through the
-vendored oxjsonld writer (neither the native pipeline nor the engine writer) and —
-like `sparq-server` — honours the JSON-LD `profile` media-type parameter on
+The experimental Solid/LDP server reads JSON-LD through `quads::to_quads` with
+`NoopLoader` after the iterative untrusted-input check. Its local writer groups
+consecutive triples by subject and predicate. It honours the JSON-LD `profile` media-type parameter on
 an explicit `Accept: application/ld+json;profile="…"` range, for the LDP and identity
 read paths. The honoured profile is echoed back quoted in the response `Content-Type`
 (`NegotiatedFormat::content_type`; `JsonLdProfileParam::iri` pins the canonical IRIs).

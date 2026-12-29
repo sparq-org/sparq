@@ -1456,6 +1456,18 @@ pub(super) fn try_capped(
             if !bgp_uses_binary(&patterns) || !extract_quoted_constraints(&patterns).1.is_empty() {
                 return Ok(None); // Cycles and triple-term decomposition need a different plan.
             }
+            if let Some(index) = spatial::active() {
+                if let Some(b) = spatial_join::try_join(
+                    graph,
+                    local,
+                    &patterns,
+                    &filters,
+                    index.as_ref(),
+                    Some((p, cap)),
+                )? {
+                    return Ok(Some(b));
+                }
+            }
             let prepared = prepare_bgp(graph, &patterns)?;
             eval_bgp_binary_capped(graph, local, &patterns, &filters, cap, prepared, sink).map(Some)
         }
@@ -2706,6 +2718,8 @@ fn eval_graph_pattern_traced(
 /// seeded evaluations bypass the component-join dispatch.
 pub(crate) fn trace_label(p: &GraphPattern, _allow_components: bool) -> String {
     if is_conjunctive(p) {
+        // Spatial joins can also serve capped queries. Only the provider
+        // can confirm the plan, so the join updates this label at execution.
         let mut patterns = Vec::new();
         let mut filters = Vec::new();
         flatten_conjunction(p, &mut patterns, &mut filters);
@@ -2788,6 +2802,13 @@ pub(super) fn eval_pattern_to(
         if let Some(b) = eqjoin::try_eq_component_join(graph, local, &patterns, &filters)? {
             return Ok(b);
         }
+        if let Some(index) = spatial::active() {
+            if let Some(b) =
+                spatial_join::try_join(graph, local, &patterns, &filters, index.as_ref(), None)?
+            {
+                return Ok(b);
+            }
+        }
         return eval_conjunctive_to(graph, local, &patterns, filters, projection, sink);
     }
     match p {
@@ -2833,6 +2854,12 @@ pub(super) fn eval_pattern_to(
             // `None` and falls through to the identical cold `Filter{LeftJoin}` plan below.
             if let Some(b) = try_theta_antijoin(graph, local, expr, inner)? {
                 return Ok(b);
+            }
+            if let Some(index) = spatial::active() {
+                if let Some(b) = spatial_join::try_paths(graph, local, inner, expr, index.as_ref())?
+                {
+                    return Ok(b);
+                }
             }
             let mut b = eval_filter_input(graph, local, inner, expr)?;
             filter_solutions(graph, local, inner, &mut b, expr)?;

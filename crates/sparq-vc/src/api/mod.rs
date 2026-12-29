@@ -326,16 +326,15 @@ impl Service {
         model::expanded_types(&expanded)?;
         i18n_datatypes(&mut expanded);
         let expanded = expanded.to_string();
-        // sparq-jsonld's native toRdf is a stub. Convert its expanded output
-        // with oxjsonld, which receives no remote contexts or network loader.
         let failed = "JSON-LD to RDF conversion failed";
         sparq_jsonld::untrusted::check_untrusted_jsonld(expanded.as_bytes())
             .map_err(|_| ApiError::new(failed))?;
-        let quads = sparq_jsonld::untrusted::limited(
-            expanded.len(),
-            oxjsonld::JsonLdParser::new().for_slice(expanded.as_bytes()),
+        let quads = sparq_jsonld::quads::to_quads(
+            &expanded,
+            None,
+            &sparq_jsonld::NoopLoader,
+            sparq_jsonld::to_rdf::ToRdfLimits::for_input_len(expanded.len()),
         )
-        .collect::<Result<Vec<_>, _>>()
         .map_err(|_| ApiError::new(failed))?;
         sparq_canon::canonicalize_quads_appendix_a_with::<Sha256>(
             &quads,

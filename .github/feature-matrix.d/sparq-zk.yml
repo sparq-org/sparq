@@ -72,10 +72,9 @@
 # default-feature lane, i.e. the same silent-skip gap. The vendored P-384 W3C
 # vector rides the same `vc_bridge_w3c_vectors.rs` suite.
 # The feature pulls ed25519-dalek/p256/p384/sha2 (verify primitives) plus
-# serde_json/oxjsonld/bs58 (the envelope layer: JSON split, JSON-LD -> RDF
+# serde_json/sparq-jsonld/bs58 (the envelope layer: JSON split, JSON-LD -> RDF
 # expansion against a caller-supplied context allowlist, `z` multibase decode).
-# NO network: `oxjsonld` is driven with a caller-supplied allowlist and no
-# fallback loader. Off-circuit, ingest-time host verification; asserts no
+# The expanded halves use NoopLoader. Off-circuit host verification asserts no
 # in-circuit or query-soundness property and is NOT externally audited (sq-qhy4).
 - name: "sparq-zk (vc-bridge — W3C Data-Integrity ingest bridge + canonical interop vectors)"
   crate: "sparq-zk"

@@ -763,6 +763,10 @@ elif selected geo && command -v cargo >/dev/null 2>&1 && [ -x "$GEO_RUN" ]; then
     echo "ERROR: bench_geo example failed to build" >&2
     exit 1
   fi
+  # The runner checks the full answer before reporting exact predicate calls.
+  checks="$("$GEO_BIN" join-checks)"
+  positive_reading geo_join_exact_checks "$checks"
+  add geo_join_exact_checks checks "$checks"
   if BENCH_GEO="$GEO_BIN" ITERS=3 bash "$GEO_RUN" > "$TMP/geo.tsv" 2>"$TMP/geo.err"; then
     while IFS=$'\t' read -r name count us; do
       [ "${count:-}" = "ERROR" ] && continue
