@@ -55,7 +55,7 @@ path list, each entry with the reason it may never be narrowed.
 | Tier | When | What runs |
 |---|---|---|
 | **none** | **No crate reads anything in the diff** (below). Decided from PATHS ONLY, before `cargo metadata` is ever called. | The recorded counts, and the unsafe register and the selection's guards where their own inputs changed — Python only. No toolchain, no cache restore, no cargo, except that a changed `Cargo.toml` or `Cargo.lock` has Cargo check every lock (in every tier). |
-| **full** | Any change to an audited full-tier crate, by its own files or by one the ownership map gives it, **and every uncertainty** — a path that redefines the build for every crate, a `Cargo.lock` whose external packages moved, an attribution naming no member, a stacked pull request, an empty diff, a planner error, the merge queue. | The reverse closure of the changed crates within what this check tests, in the one job, ordered cheapest-first so a defect reds early, plus — where that closure reaches the crate they belong to — the `[sparq.slow-tests]` binaries and the SAML feature set. An uncertainty takes a fixed **everything** set that needs no dependency graph at all — narrowing through the graph is exactly what must not happen when the graph is what changed or could not be read — **union the members the diff changes** — by their own files, by a mapped file or by a direct dependency `Cargo.lock` moved — so the widest answer never runs less than a narrower one would. A full tier with nothing at all to run is an **error**, not a pass. |
+| **full** | Any change to an audited full-tier crate, by its own files or by one the ownership map gives it, **and every uncertainty** — a path that redefines the build for every crate, a `Cargo.lock` whose external packages moved, an attribution naming no member, a stacked pull request, an empty diff, a planner error, the merge queue. | The reverse closure of the changed crates within what this check tests, in the one job, ordered cheapest-first so a defect reds early, plus — where that closure reaches the crate they belong to — the `[sparq.slow-tests]` binaries. `sparq-lws-core` is built with its SAML suite. An uncertainty takes a fixed **everything** set that needs no dependency graph at all — narrowing through the graph is exactly what must not happen when the graph is what changed or could not be read — **union the members the diff changes** — by their own files, by a mapped file or by a direct dependency `Cargo.lock` moved — so the widest answer never runs less than a narrower one would. A full tier with nothing at all to run is an **error**, not a pass. |
 | **quick** | Everything else. | The static checks; clippy `-D warnings` on the affected crates among this check's own set plus every directly changed workspace member; the W3C ratchet when the closure reaches `sparq-conformance`; and the tests of the **directly changed** crates under the `quick` nextest profile. |
 
 The full-tier list is: `crates/sparq-core`, `crates/sparq-substrate`; every
@@ -139,7 +139,7 @@ and the slow list. Neither is the whole workspace: `cargo test --workspace`,
   1229-test W3C ratchet, but not `sparq-server`'s or `sparq-solid`'s suites.
 - **The `[sparq.slow-tests]` list** in [`.config/nextest.toml`](../.config/nextest.toml) —
   today the `durable_restart`, `backup_restore` and `lockdown` binaries, which fork real
-  servers, restart or SIGKILL them and restore backups single-threaded. Each filter names its exact package
+  servers, restart or SIGKILL them and restore backups, and are never retried. Each filter names its exact package
   AND its exact binary (`package(=p) & binary(=b)`), because nextest's bare `binary(x)` is
   a substring match over every crate's test binaries. Each entry carries its reason and the
   `ci-main.yml` step that still runs it after the merge;
@@ -159,13 +159,16 @@ and the slow list. Neither is the whole workspace: `cargo test --workspace`,
   built around — running both legs there would rebuild the dependency graph twice over
   and thrash the shared cache. It runs in `ci-main.yml`, so a backing regression is
   found on `main` rather than before the merge.
-- **The SAML suite's second test pass.** `cargo nextest run -p sparq-lws-core --features
-  authn-saml` recompiles that crate under a second feature set and repeats its whole
-  suite; every path the SAML suite is about — authentication, authorisation, access
-  control, policy — is on the full-tier list, so a quick-tier diff cannot reach one. The
-  quick tier therefore keeps only the **clippy** pass over that feature set, which still
-  catches a non-auth change that fails to build under `authn-saml`; it gives up that
-  feature set's *test* outcome, which the full tier and `ci-main.yml` still run.
+- **The LWS server's tests without its SAML suite,** on either tier. The gate lints and
+  tests `sparq-lws-core` with `authn-saml` switched on, as the released binary is built, so
+  one build runs every test of the crate, and a new SAML test needs no list. Without the
+  feature the gate only lints the library and the server. `ci-main.yml` runs the crate's
+  whole suite both ways, so a test that fails only without it reds `main`, not the pull
+  request.
+- **A real disk under the tests,** on either tier. The gate's test steps set `TMPDIR` to
+  memory, because the journal and durability suites mostly wait for file syncs.
+  `ci-main.yml` runs the same suites on the runner's disk, so a test that fails only there
+  reds `main`. Neither can lose power, so neither tests that a sync reaches the disk.
 - **Clippy outside the workspace.** A changed path that is no workspace member
   (`vendor/**`, `fuzz/`, `gui/src-tauri/`, `zk/**`) cannot be named with `-p`, and the
   non-host feature legs (the wasm32-target clippy runs) stay in `ci.yml`. `vendor/**` runs
