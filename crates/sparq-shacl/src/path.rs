@@ -1,11 +1,13 @@
 //! SHACL property paths: the parsed form, evaluation by direct graph walks, and
 //! serialisation back to a Turtle path expression for validation reports.
 
-use crate::expansion::MAX_DEPTH;
 use crate::view::{dedup, dedup_ids, GraphView, PredicateRanges, RDF_FIRST};
 use oxrdf::Term;
 use rustc_hash::FxHashSet;
 use sparq_core::dict::Id;
+
+/// Maximum nesting of path operators accepted by [`Path::parse`].
+pub const MAX_DEPTH: usize = crate::expansion::MAX_DEPTH;
 
 const SH: &str = "http://www.w3.org/ns/shacl#";
 
