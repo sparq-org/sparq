@@ -6,7 +6,7 @@
 //!     e >= 0:  n * 5^e  * 2^B - r = v * 2^(B + s - e)
 //! where r is below the divisor. Both sides are integers in 120-bit limbs.
 //! B is a whole number of limbs that keeps every honest power nonnegative.
-use crate::ops_sequence_numeric::interval;
+use crate::term_number::FIELD_DIGITS;
 
 global RADIX: Field = 0x1000000000000000000000000000000;
 global INVERSE: Field = 1 / RADIX;
@@ -136,6 +136,32 @@ fn power5(exponent: u32) -> Field {
     powers[exponent]
 }
 
+// Midpoints in quarter ulps for a nonnegative candidate. At the origin
+// the upper midpoint is half the smallest subnormal. Overflow uses the
+// virtual successor of the largest finite value with an even significand.
+struct Interval {
+    lower: u64, upper: u64, center: u64,
+    shift: i32, even: bool, infinite: bool,
+}
+
+fn interval(bits: u64, single: bool) -> Interval {
+    let infinity: u64 = if single { 0x7f800000 } else { 0x7ff0000000000000 };
+    assert(bits <= infinity, "positive IEEE image");
+    let width: u64 = if single { 23 } else { 52 };
+    let leading = 1_u64 << width;
+    let max: u32 = if single { 255 } else { 2047 };
+    let exponent = (bits >> width) as u32;
+    let fraction = bits & (leading - 1);
+    let infinite = exponent == max;
+    let m = if infinite { 2 * leading }
+        else if exponent == 0 { fraction } else { leading + fraction };
+    let e = if infinite { max - 1 } else if exponent == 0 { 1 } else { exponent };
+    let shift = e as i32 - if single { 152 } else { 1077 };
+    let narrow = (fraction == 0) & (exponent > 1) & !infinite;
+    let lower = if m == 0 { 0 } else { 4 * m - if narrow { 1 } else { 2 } };
+    Interval { lower, center: 4 * m, upper: 4 * m + 2, shift, even: (m & 1) == 0, infinite }
+}
+
 // n holds N limbs of 120 bits and is not zero. The caller bounds n * 10^e
 // so that every honest product fits in K limbs. Any other candidate can
 // only fail. Returns the side of the image: 0 below, 1 equal, 2 above.
@@ -244,17 +270,20 @@ pub(crate) fn decimal_position(n: u128, scale: u32, bits: u64, single: bool) -> 
 // exact expansion of a finite binary64 value has fewer than 310 whole digits.
 pub(crate) global MAX_DIGITS: u32 = 512;
 
+// A nonzero mantissa of at most FIELD_DIGITS digits.
+pub(crate) fn mantissa_position(mantissa: Field, e: i32, bits: u64, single: bool) -> u8 {
+    let table = comptime { power_table::<13, 8>(152587890625) };
+    let (low, high) = split::<120>(mantissa);
+    position::<2, 10, 13, 8, 2>([low, high], e, bits, single, table)
+}
+
 // The mantissa of L decimal digits, with unused trailing digits zero.
 // The value one replaces them where the caller decides the image directly.
 pub(crate) fn digits_position<let L: u32>(
     digits: [u8; L], one: bool, e: i32, bits: u64, single: bool,
 ) -> u8 {
-    std::static_assert(L <= MAX_DIGITS, "decimal digits");
-    if L <= 72 {
-        let table = comptime { power_table::<13, 8>(152587890625) };
-        let (low, high) = split::<120>(if one { 1 } else { chunk(digits, 0, 72) });
-        position::<2, 10, 13, 8, 2>([low, high], e, bits, single, table)
-    } else if L <= 160 {
+    std::static_assert((L > FIELD_DIGITS) & (L <= MAX_DIGITS), "decimal digits");
+    if L <= 160 {
         let table = comptime { power_table::<16, 10>(152587890625) };
         let chunks = comptime { power_table::<8, 8>(1000000000000000000) };
         position::<5, 14, 16, 10, 4>(mantissa(digits, one, chunks), e, bits, single, table)

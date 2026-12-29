@@ -3,11 +3,8 @@
 use crate::table::{TermCell, Table, check_table, same_row, empty, append, unbound};
 use crate::suite_entry::BoundedTermOpening;
 use crate::ops_core_suite::table_cell;
-use crate::ops_term_order::{Split, canonical, plain, split_lexical, tags, valid_string};
-use crate::suite_constants::{DT_DECIMAL, DT_DATE, DT_DATETIME, DT_BOOLEAN, DT_STRING, DT_LANGSTRING};
-use crate::suite_constants::{DT_FLOAT, DT_DOUBLE, CLASS_NONE, KIND_BLANK_NODE};
-use crate::ops_closed_numeric::PREFIX;
-use crate::ops_sequence_numeric as numeric;
+use crate::ops_order_key::{canonical_words, compare, reversed, spelling, Spelling, value_words};
+use crate::suite_constants::{DT_BOOLEAN, DT_STRING, KIND_BLANK_NODE};
 use std::collections::bounded_vec::BoundedVec;
 
 /// A sort key over one of the opened columns, or past the last of them for a
@@ -16,86 +13,6 @@ pub struct Key {
     pub column: u32,
     pub absolute: bool,
     pub descending: bool,
-}
-
-// Value order: unbound, blank nodes, IRIs, then literals. These are numbers
-// except NaN, valid strings, booleans, dateTimes, dates and language-tagged
-// strings. All others follow in canonical term order. Scalar keys are derived
-// from preimages. No ordering decision trusts an issuer-supplied key alone.
-pub(crate) struct Scalar {
-    rank: u8,
-    pub(crate) cell: TermCell,
-    value: Field,
-    fraction: u32,
-    digits: u32,
-    number: numeric::Number,
-    /// A valid date or dateTime outside the timeline, which has no position.
-    pub(crate) beyond: bool,
-}
-
-global NUMBER: u8 = 3;
-global STRING: u8 = 4;
-global DATETIME: u8 = 6;
-global TAGGED: u8 = 8;
-global OTHER: u8 = 9;
-
-pub(crate) fn scalar<let L: u32, let D: u32, let G: u32>(
-    c: TermCell, raw: BoundedTermOpening<L, D, G>, absolute: bool,
-) -> Scalar {
-    let text = BoundedVec::from_parts_unchecked(raw.lexical, raw.lexical_len);
-    let integer = crate::term_key::integer_datatype(c.dt);
-    let decimal = integer | (c.dt == DT_DECIMAL);
-    let date = c.dt == DT_DATE;
-    let mut fraction = 0;
-    let mut digits = 0;
-    let mut valid_time = false;
-    let mut beyond = false;
-    let mut class: u8 = 0;
-    let mut value: Field = 0;
-    if date | (c.dt == DT_DATETIME) {
-        let time = crate::ops_calendar::moment(text, date, false);
-        // ABS ignores a calendar value. Any other key needs its instant.
-        beyond = time.beyond & !absolute;
-        valid_time = time.valid;
-        value = time.second as Field;
-        fraction = time.fraction;
-        digits = if time.end > time.fraction {time.end - time.fraction} else {0};
-    } else if decimal | (c.dt == DT_BOOLEAN) {
-        let (tag, key) = if decimal {
-            crate::term_key::decimal(text, c.dt, integer)
-        } else {
-            crate::term_key::recompute(text, DT_BOOLEAN)
-        };
-        if decimal {
-            assert(key == c.key, "numeric key differs from lexical form");
-        } else {
-            assert(key == c.key, "boolean key differs from lexical form");
-        }
-        class = tag;
-        value = key - tag as Field * PREFIX;
-    }
-    let floating = (c.dt == DT_FLOAT) | (c.dt == DT_DOUBLE);
-    let (is_numeric, nan, number) = if floating | (decimal & (class != CLASS_NONE)) {
-        let parts = crate::term_float::parts(text);
-        numeric::parse(parts, floating, c.dt == DT_FLOAT, absolute, c.key_class, c.key)
-    } else { (false, false, numeric::empty()) };
-    let rank: u8 = if !c.bound | beyond | (absolute & !is_numeric & !nan) { 0 }
-        else if c.kind == KIND_BLANK_NODE { 1 }
-        else if c.kind == 1 { 2 } else if is_numeric { NUMBER }
-        else if (c.dt == DT_STRING) & valid_string(raw.lexical, raw.lexical_len) { STRING }
-        else if (c.dt == DT_BOOLEAN) & (class != CLASS_NONE) { 5 }
-        else if valid_time & !date { DATETIME }
-        else if valid_time { 7 }
-        else if c.dt == DT_LANGSTRING { TAGGED } else { OTHER };
-    Scalar { rank, cell: c, value, number, fraction, digits, beyond }
-}
-
-fn fractional_digit<let L: u32, let D: u32, let G: u32>(s: Scalar, raw: BoundedTermOpening<L, D, G>, i: u32) -> u8 {
-    if i < s.digits {
-        let index = s.fraction + i;
-        assert((index < raw.lexical_len) & (index < L), "fraction index");
-        raw.lexical[index]
-    } else { 48 }
 }
 
 pub(crate) fn lexical_order<let L: u32, let D: u32, let G: u32>(
@@ -107,67 +24,33 @@ pub(crate) fn lexical_order<let L: u32, let D: u32, let G: u32>(
     )
 }
 
-// Bind each active occurrence exactly once, with identity on the padding.
-pub(crate) fn check_permutation<let A: u32>(len: u32, permutation: [u32; A]) {
+/// Bind each active occurrence exactly once, with identity on the padding. The
+/// result holds the position of every index in the permutation.
+pub(crate) fn check_permutation<let A: u32>(len: u32, permutation: [u32; A]) -> [u16; A] {
     assert(len <= A, "sequence length");
-    let mut seen = [false; A];
+    // Safety: an index that occurs twice would need two positions.
+    let inverse = unsafe { inverted(permutation) };
     for i in 0..A {
         let index = permutation[i];
         assert(index < A, "sequence index");
         assert(if i < len { index < len } else { index == i }, "sequence domain");
-        assert(!seen[index], "sequence duplicate index");
-        seen[index] = true;
+        assert(inverse[index] == i as u16, "sequence duplicate index");
     }
+    inverse
+}
+
+unconstrained fn inverted<let A: u32>(permutation: [u32; A]) -> [u16; A] {
+    let mut out = [0; A];
+    for i in 0..A { if permutation[i] < A { out[permutation[i]] = i as u16; } }
+    out
 }
 
 pub(crate) fn permuted<let A: u32, let V: u32>(
     input: Table<A,V>, permutation: [u32; A],
 ) -> Table<A,V> {
-    check_permutation(input.len, permutation);
-    let mut result = input;
-    for i in 0..A { result.rows[i] = input.rows[permutation[i]]; }
-    result
-}
-
-/// Value order of two keys whose lexical forms `s` splits.
-pub(crate) fn compare<let L: u32, let D: u32, let G: u32>(a: Scalar, b: Scalar, x: BoundedTermOpening<L, D, G>,
-    y: BoundedTermOpening<L, D, G>, s: Split) -> (bool, bool) {
-    let mut before = a.rank < b.rank;
-    let mut tied = a.rank == b.rank;
-    // Neither blank labels nor their scopes have an order.
-    if tied & (a.rank > 1) {
-        if a.rank == NUMBER {
-            let (lt, eq) = numeric::compare(a.number, b.number);
-            before = lt;
-            tied = eq;
-        } else if a.rank == OTHER {
-            let (lt, eq) = canonical(a.cell, b.cell, x, y, s);
-            before = lt;
-            tied = eq;
-        } else if (a.rank == 2) | (a.rank == STRING) | (a.rank == TAGGED) {
-            let (lt, eq) = plain(s);
-            before = lt;
-            tied = eq;
-            if eq & (a.rank == TAGGED) {
-                let (lt, eq) = tags(x, y);
-                before = lt;
-                tied = eq;
-            }
-        } else {
-            before = a.value.lt(b.value);
-            tied = a.value == b.value;
-            if a.rank == DATETIME {
-                // Compare decimal fractions padded on the right with zeroes.
-                for i in 0..L {
-                    let u = fractional_digit(a, x, i);
-                    let v = fractional_digit(b, y, i);
-                    before = before | (tied & (u < v));
-                    tied = tied & (u == v);
-                }
-            }
-        }
-    }
-    (before, tied)
+    let _ = check_permutation(input.len, permutation);
+    let at = crate::table::positions(permutation.map(|i: u32| i as u16));
+    Table { len: input.len, rows: crate::table::rows_at(input.rows, at) }
 }
 
 // A blank node has no spelling in any order.
@@ -186,9 +69,8 @@ pub fn ordered<let A: u32, let V: u32, let R: u32, let W: u32, let L: u32, let K
 ) {
     check_table(input);
     let sorted = permuted(input, permutation);
-    let mut last_cells = [unbound(); C];
-    let mut last_keys: [Scalar; K] = std::mem::zeroed();
     let mut projected = [[unbound(); W]; A];
+    let mut previous = [0; K * (L / 27 + (D + G) / 27 + 3) + W * (L / 27 + (D + G) / 27 + 2)];
     let mut position: u32 = 0;
     let mut take = [false; A];
     let mut taken: u32 = 0;
@@ -196,47 +78,45 @@ pub fn ordered<let A: u32, let V: u32, let R: u32, let W: u32, let L: u32, let K
         let index = permutation[i];
         let active = i < input.len;
         let cells = crate::ops_closed_common::project_row(sorted.rows[i], opened);
-        let mut splits: [Split; C] = std::mem::zeroed();
+        let mut spellings: [Spelling<L / 27 + 1, (D + G) / 27 + 1>; C] = std::mem::zeroed();
         for c in 0..C {
             crate::ops_lexical::check_read(spelled(cells[c]), reads[i][c]);
-            if i > 0 { splits[c] = split_lexical(reads[i-1][c], reads[i][c]); }
+            spellings[c] = spelling(cells[c], reads[i][c]);
         }
-        let mut tied = true;
-        let mut before = false;
-        for k in 0..K {
-            let key = keys[k];
-            assert(key.column <= C, "sequence key");
-            if key.column < C {
-                let c = key.column;
-                let current = scalar(cells[c], reads[i][c], key.absolute);
+        // The keys and then the projected columns, as one list of words.
+        let mut place = [0; K * (L / 27 + (D + G) / 27 + 3) + W * (L / 27 + (D + G) / 27 + 2)];
+        let mut at = 0;
+        for key in keys {
+            let c = key.column;
+            assert(c <= C, "sequence key");
+            if c < C {
+                let current = value_words(cells[c], reads[i][c], spellings[c], key.absolute);
                 assert(!current.beyond, "calendar range");
-                if i > 0 {
-                    let (lt, eq) = compare(last_keys[k], current, reads[i-1][c], reads[i][c], splits[c]);
-                    before = before | (tied & if key.descending { !lt & !eq } else { lt });
-                    tied = tied & eq;
+                for word in current.words {
+                    place[at] = if key.descending { reversed(word) } else { word };
+                    at += 1;
                 }
-                last_keys[k] = current;
             }
         }
         for w in 0..W {
             let c = columns[w];
             assert(c <= C, "sequence column");
             if c < C {
-                if i > 0 {
-                    let (lt, eq) = canonical(last_cells[c], cells[c], reads[i-1][c], reads[i][c], splits[c]);
-                    before = before | (tied & lt);
-                    tied = tied & eq;
+                for word in canonical_words(cells[c], spellings[c]) {
+                    place[at] = word;
+                    at += 1;
                 }
                 projected[i][w] = cells[c];
             }
         }
-        last_cells = cells;
         if i > 0 {
+            let (before, tied) = compare(previous, place);
             // What is left differs in blank nodes only.
             let identity = crate::table::row_less(projected[i-1], projected[i])
                 | (same_row(projected[i-1], projected[i]) & (permutation[i-1] < index));
             assert(!active | before | (tied & identity), "sequence inversion");
         }
+        previous = place;
         let mut keep = active;
         if distinct {
             for j in 0..A {
@@ -314,7 +194,7 @@ fn order_profile_reject_duplicate() { private_pair([0,0], [97,97]); }
 #[test(should_fail_with = "lexical opening differs from input cell")]
 fn order_profile_reject_substituted_key() { private_pair([1,0], [97,98]); }
 
-fn test_opening<let L: u32, let D: u32>(
+pub(crate) fn test_opening<let L: u32, let D: u32>(
     lexical: [u8; L], len: u32, datatype: [u8; D], dt: Field,
 ) -> BoundedTermOpening<L, 64, 16> {
     let (_, key) = crate::term_key::recompute(BoundedVec::from_parts_unchecked(lexical, len), dt);
@@ -386,57 +266,6 @@ fn order_review_reject_hidden_member_order() {
     crate::ops_concat::concat(input, unit, [], 1, false, [32], false, [0,1], [z,a], unit);
 }
 
-fn typed<let L: u32, let D: u32>(lexical: [u8; L], datatype: [u8; D], dt: Field, absolute: bool) -> (Scalar, BoundedTermOpening<L, 64, 16>) {
-    let raw = test_opening(lexical, L, datatype, dt);
-    (scalar(table_cell(crate::suite_entry::open_bounded_cell(raw, 0)), raw, absolute), raw)
-}
-
-#[test]
-fn order_profile_numeric_and_time() {
-    let (minimum, _) = typed("-9223372036854775808".as_bytes(), "http://www.w3.org/2001/XMLSchema#integer".as_bytes(),
-        crate::suite_constants::DT_INTEGER, true);
-    let (fraction, _) = typed("123456789.123456789".as_bytes(), "http://www.w3.org/2001/XMLSchema#decimal".as_bytes(),
-        DT_DECIMAL, false);
-    let (neighbour, _) = typed("123456789.123456788".as_bytes(), "http://www.w3.org/2001/XMLSchema#decimal".as_bytes(),
-        DT_DECIMAL, false);
-    assert((minimum.rank == NUMBER) & (fraction.rank == NUMBER) & (neighbour.rank == NUMBER));
-    assert(numeric::compare(fraction.number, minimum.number).0);
-    assert(numeric::compare(neighbour.number, fraction.number).0);
-    let dt = "http://www.w3.org/2001/XMLSchema#dateTime".as_bytes();
-    let (zoned, a) = typed("2024-01-02T05:45:00.001+05:45".as_bytes(), dt, DT_DATETIME, false);
-    let (utc, b) = typed("2024-01-02T00:00:00.002+00:00".as_bytes(), dt, DT_DATETIME, false);
-    assert((zoned.rank == DATETIME) & (zoned.value == utc.value));
-    assert(compare(zoned, utc, a, b, split_lexical(a, b)).0, "fractional time order");
-    // A dateTime without a timezone is read in UTC.
-    let (local, a) = typed("2024-01-02T00:00:00.0020".as_bytes(), dt, DT_DATETIME, false);
-    let (utc, b) = typed("2024-01-02T00:00:00.002Z".as_bytes(), dt, DT_DATETIME, false);
-    assert(compare(local, utc, a, b, split_lexical(a, b)).1, "UTC by default");
-    // A dateTimeStamp is ordered by its spelling, whatever its year.
-    let stamp = "http://www.w3.org/2001/XMLSchema#dateTimeStamp".as_bytes();
-    let name = crate::term_ids::datatype(BoundedVec::<u8, 46>::from_array(stamp));
-    let (far, _) = typed("999999999999-01-01T00:00:00Z".as_bytes(), stamp, name, false);
-    assert(far.rank == OTHER);
-}
-
-#[test]
-fn order_profile_time_boundaries() {
-    let instant = |s: [u8; 28]| crate::ops_calendar::moment(BoundedVec::<u8, 64>::from_array(s), false, false);
-    let last = instant("292277026596-12-04T15:30:07Z".as_bytes());
-    assert(last.valid & (last.second == 0xffffffffffffffff));
-    let late = instant("292277026596-12-04T15:30:08Z".as_bytes());
-    assert(!late.valid & late.beyond & !last.beyond);
-    let bad = instant("292277026596-13-04T15:30:08Z".as_bytes());
-    assert(!bad.valid & !bad.beyond);
-    // Whole seconds must fit before AND after applying the timezone.
-    let overflow = "292277026596-12-04T15:30:07-00:01".as_bytes();
-    assert(!crate::ops_calendar::moment(BoundedVec::<u8, 64>::from_array(overflow), false, false).valid);
-    let early = "-292277022657-01-27T08:29:52Z".as_bytes();
-    assert(!crate::ops_calendar::moment(BoundedVec::<u8, 64>::from_array(early), false, false).valid);
-    let first = "-292277022657-01-28T00:00:00Z".as_bytes();
-    let next = crate::ops_calendar::moment(BoundedVec::<u8, 64>::from_array(first), false, false);
-    assert(next.valid & (next.second == 55808));
-}
-
 fn joined_numbers(second: u32) {
     let dt = "http://www.w3.org/2001/XMLSchema#integer".as_bytes();
     let raw = |digit: u8| {
@@ -463,70 +292,3 @@ fn order_review_joined_operands_preserve_multiplicity() { joined_numbers(0); }
 fn order_review_joined_operand_index() { joined_numbers(2); }
 #[test(should_fail_with = "numeric join operand")]
 fn order_review_joined_operand_substitution() { joined_numbers(1); }
-
-#[test]
-fn order_review_extreme_exponents_and_invalid_ieee() {
-    let dt = "http://www.w3.org/2001/XMLSchema#double".as_bytes();
-    let (huge, _) = typed("1E+99999".as_bytes(), dt, DT_DOUBLE, false);
-    let (tiny, _) = typed("-1e-9999".as_bytes(), dt, DT_DOUBLE, false);
-    let (one, _) = typed("1.0e+000".as_bytes(), dt, DT_DOUBLE, false);
-    let (bad, _) = typed("-1E++020".as_bytes(), dt, DT_DOUBLE, false);
-    assert((huge.rank == NUMBER) & (tiny.rank == NUMBER) & (one.rank == NUMBER) & (bad.rank == OTHER));
-    let (nan, _) = typed("NaN".as_bytes(), dt, DT_DOUBLE, false);
-    let (absolute, _) = typed("NaN".as_bytes(), dt, DT_DOUBLE, true);
-    assert((nan.rank == OTHER) & (absolute.rank == OTHER));
-    assert(numeric::compare(tiny.number, one.number).0);
-    assert(numeric::compare(one.number, huge.number).0);
-}
-
-pub(crate) fn far_key(absolute: bool) -> Scalar {
-    let dt = "http://www.w3.org/2001/XMLSchema#date".as_bytes();
-    let text = "999999999999-01-01".as_bytes();
-    let mut raw = crate::ops_core_profile::empty::<65>();
-    raw.bound = true;
-    raw.kind = 3;
-    for i in 0..text.len() { raw.lexical[i] = text[i]; }
-    raw.lexical_len = text.len();
-    for i in 0..dt.len() { raw.datatype[i] = dt[i]; }
-    raw.datatype_len = dt.len();
-    raw.key[0] = crate::suite_constants::CLASS_UNREPRESENTABLE;
-    let cell = table_cell(crate::suite_entry::open_bounded_cell(raw, 0));
-    scalar(cell, raw, absolute)
-}
-
-#[test]
-fn absolute_order_ignores_a_date_outside_the_timeline() {
-    assert(far_key(true).rank == 0);
-    assert(!far_key(true).beyond & far_key(false).beyond);
-}
-
-#[test(should_fail_with="exact number range")]
-fn absolute_order_refuses_an_integer_outside_128_bits() {
-    let _key = typed("170141183460469231731687303715884105728".as_bytes(),
-        "http://www.w3.org/2001/XMLSchema#integer".as_bytes(), crate::suite_constants::DT_INTEGER, true);
-}
-
-#[test]
-fn absolute_order_admits_every_integer_whose_result_fits() {
-    let (least, _) = typed("-170141183460469231731687303715884105727".as_bytes(),
-        "http://www.w3.org/2001/XMLSchema#integer".as_bytes(), crate::suite_constants::DT_INTEGER, true);
-    assert(least.rank == NUMBER);
-}
-
-#[test(should_fail_with="exact number range")]
-fn absolute_order_refuses_the_least_integer() {
-    let _key = typed("-170141183460469231731687303715884105728".as_bytes(),
-        "http://www.w3.org/2001/XMLSchema#integer".as_bytes(), crate::suite_constants::DT_INTEGER, true);
-}
-
-#[test]
-fn order_puts_strings_before_booleans_and_malformed_literals_last() {
-    let string = "http://www.w3.org/2001/XMLSchema#string".as_bytes();
-    let boolean = "http://www.w3.org/2001/XMLSchema#boolean".as_bytes();
-    let (text, _) = typed("yes".as_bytes(), string, DT_STRING, false);
-    let (truth, _) = typed("true".as_bytes(), boolean, DT_BOOLEAN, false);
-    let (malformed, _) = typed("yes".as_bytes(), boolean, DT_BOOLEAN, false);
-    let (nul, _) = typed([121, 0], string, DT_STRING, false);
-    assert((text.rank == STRING) & (truth.rank == 5));
-    assert((malformed.rank == OTHER) & (nul.rank == OTHER));
-}

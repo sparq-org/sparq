@@ -452,7 +452,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         writeln!(
             source,
             "    let scales: core::ops_number_format::Scales = {:?};",
-            crate::float_output::scales()
+            crate::float_output::packed()
         )
         .unwrap();
     }

@@ -108,13 +108,13 @@ fn packed(cell: TermCell) -> [Field; 5] {
 /// For each output row the position of an input row, or A for none.
 /// A small table compares every position. A larger one is a memory with an
 /// empty entry at its end, so that its cost grows with A + R and not with A * R.
-struct Positions<let A: u32, let R: u32> {
+pub(crate) struct Positions<let A: u32, let R: u32> {
     at: [u16; R],
     hits: [[bool; A]; R],
 }
 fn small<let A: u32, let R: u32>() -> bool { A * R <= 3 * (A + R) }
 
-fn positions<let A: u32, let R: u32>(at: [u16; R]) -> Positions<A, R> {
+pub(crate) fn positions<let A: u32, let R: u32>(at: [u16; R]) -> Positions<A, R> {
     std::static_assert(A < 0x4000, "table positions");
     let mut hits = [[false; A]; R];
     if small::<A, R>() {
@@ -124,7 +124,7 @@ fn positions<let A: u32, let R: u32>(at: [u16; R]) -> Positions<A, R> {
 }
 
 impl<let A: u32, let R: u32> Positions<A, R> {
-    fn read(self, values: [Field; A]) -> [Field; R] {
+    pub(crate) fn read(self, values: [Field; A]) -> [Field; R] {
         let mut result = [0; R];
         if small::<A, R>() {
             for r in 0..R { for i in 0..A { result[r] += self.hits[r][i] as Field * values[i]; } }
@@ -144,6 +144,13 @@ fn assert_rows_at<let A: u32, let R: u32, let V: u32>(
 ) {
     let live = at.read(taken);
     for r in 0..R { assert(live[r] == (r < out.len) as Field, "canonical permutation"); }
+    // Storage checks leave empty cells after the last live row.
+    assert_payload(rows, out.rows, at);
+}
+
+fn assert_payload<let A: u32, let R: u32, let V: u32>(
+    rows: [[TermCell; V]; A], out: [[TermCell; V]; R], at: Positions<A, R>,
+) {
     for v in 0..V {
         let mut columns = [[0; A]; 5];
         for i in 0..A {
@@ -152,11 +159,24 @@ fn assert_rows_at<let A: u32, let R: u32, let V: u32>(
         }
         for f in 0..5 {
             let read = at.read(columns[f]);
-            // Storage checks leave empty cells after the last live row.
-            for r in 0..R { assert(read[r] == packed(out.rows[r][v])[f], "canonical payload"); }
+            for r in 0..R { assert(read[r] == packed(out[r][v])[f], "canonical payload"); }
         }
     }
 }
+
+/// The rows at the given positions, all of which are below A.
+pub(crate) fn rows_at<let A: u32, let R: u32, let V: u32>(
+    rows: [[TermCell; V]; A], at: Positions<A, R>,
+) -> [[TermCell; V]; R] {
+    // Safety: the packed cells determine the cells.
+    let out = unsafe { gather(rows, at.at) };
+    assert_payload(rows, out, at);
+    out
+}
+
+unconstrained fn gather<let A: u32, let R: u32, let V: u32>(
+    rows: [[TermCell; V]; A], at: [u16; R],
+) -> [[TermCell; V]; R] { at.map(|i: u16| rows[i as u32]) }
 
 // Refuse unless a < b for two positions, where required.
 fn assert_rising(a: u16, b: u16, required: bool) {

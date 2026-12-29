@@ -2,9 +2,8 @@
 //! and denominator arithmetic outside the circuit supplies a candidate image.
 //! term_image proves that the decimal lies in its rounding interval.
 use std::collections::bounded_vec::BoundedVec;
-use crate::term_image::{digits_position, MAX_DIGITS};
-use crate::term_key::equals;
-use crate::term_number::Number;
+use crate::term_image::{digits_position, mantissa_position, MAX_DIGITS};
+use crate::term_number::{decimal_digits, FIELD_DIGITS, Number};
 
 // Base 2^32 limbs times a u64 factor, with at most a u64 carry.
 // The wide intermediate fits in 96 bits. No high limb may be lost.
@@ -155,6 +154,9 @@ fn power10(exponent: u32) -> u64 {
 pub(crate) struct Parts<let L: u32> {
     pub negative: bool,
     pub valid: bool,
+    // The digits as an integer for a text of at most FIELD_DIGITS bytes, and
+    // one by one for a longer text. A leading sign counts as a zero digit.
+    pub mantissa: Field,
     pub digits: [u8; L],
     pub count: u32,
     pub significant: u32,
@@ -170,30 +172,35 @@ pub(crate) fn parts<let L: u32>(text: BoundedVec<u8, L>) -> Parts<L> {
 }
 
 pub(crate) fn number_parts<let L: u32>(text: BoundedVec<u8, L>, n: Number<L>) -> Parts<L> {
-    let cap = L + 400;
-    let mut exp: Field = 0;
-    // A leading sign counts as a zero digit. Only the point is removed.
     let mut digits: [u8; L] = [0; L];
-    for i in 0..L {
-        let next = if i + 1 < L { n.places[i + 1] } else { 0 };
-        digits[i] = if n.pointed[i] { next } else { n.places[i] };
-        // An exponent digit replaces exp by 10 * exp + digit.
-        exp = exp + n.is_power[i] as Field * (exp * 9 + text.get_unchecked(i) as Field - 48);
-        // Twenty-eight more digits stay below 2^128. A value beyond the
-        // cap cannot return below it.
-        if ((i + 1) % 28 == 0) | (i + 1 == L) {
-            let value = exp as u128;
-            exp = if value > cap as u128 { cap as Field } else { exp };
+    if L > FIELD_DIGITS {
+        // Only the point is removed.
+        for i in 0..L {
+            let next = if i + 1 < L { n.places[i + 1] } else { 0 };
+            digits[i] = if n.pointed[i] { next } else { n.places[i] };
         }
     }
-    let effective = (if n.exponent_negative { -exp } else { exp }) - n.fraction;
-    let inf = equals(text, "INF".as_bytes()) | equals(text, "+INF".as_bytes()) | equals(text, "-INF".as_bytes());
-    let nan = equals(text, "NaN".as_bytes());
+    let effective = (if n.exponent_negative { -n.power } else { n.power }) - n.fraction;
+    let (inf, nan) = special_name(text);
     Parts {
-        negative: n.negative, valid: n.valid, point: n.point, exponent: n.exponent, digits,
+        negative: n.negative, valid: n.valid, point: n.point, exponent: n.exponent,
+        mantissa: n.mantissa, digits,
         count: (n.digits + n.signed as Field) as u32, significant: n.significant as u32,
         effective: signed_word(effective), inf, nan,
     }
+}
+
+// Whether the text names an infinity, and whether it is NaN.
+fn special_name<let L: u32>(text: BoundedVec<u8, L>) -> (bool, bool) {
+    // The first four bytes and the length fit in one field.
+    let mut word = text.len() as Field;
+    for i in 0..4 { word = word * 256 + if i < L { text.get_unchecked(i) as Field } else { 0 }; }
+    let is = |name: [u8; 4], len: Field| {
+        let mut wanted = len;
+        for b in name { wanted = wanted * 256 + b as Field; }
+        word == wanted
+    };
+    (is([73, 78, 70, 0], 3) | is("+INF".as_bytes(), 4) | is("-INF".as_bytes(), 4), is([78, 97, 78, 0], 3))
 }
 
 // The exponent and the fraction stay within 2 * L + 400 of zero.
@@ -227,9 +234,11 @@ unconstrained fn rational_image<let L: u32>(parts: Parts<L>, single: bool) -> u6
     let mut n: [u32; (4 * L + 1280) / 32] = [0; (4 * L + 1280) / 32];
     let mut chunk: u64 = 0;
     let mut multiplier: u64 = 1;
+    let digits = decimal_digits(parts.mantissa);
     for i in 0..L {
         if i < parts.count {
-            chunk = chunk * 10 + parts.digits[i] as u64;
+            let digit = if L > FIELD_DIGITS { parts.digits[i] } else { digits[parts.count - 1 - i] };
+            chunk = chunk * 10 + digit as u64;
             multiplier = multiplier * 10;
         }
         if ((i + 1) % 18 == 0) | (i + 1 == L) {
@@ -270,10 +279,10 @@ pub(crate) fn checked_image<let L: u32>(p: Parts<L>, bits: u64, single: bool) ->
     let huge = !empty & (order > if single { 39 } else { 309 });
     let direct = empty | tiny | huge;
     if direct { assert(bits == if huge { infinity } else { 0 }, "extreme IEEE image"); }
-    // The digits after p.count are zero. Read all places as one mantissa. Its
-    // significant digits are then at most their count, so 10^-order bounds e.
     let checked = if direct { one } else { bits };
-    let side = if L > MAX_DIGITS {
+    let side = if L <= FIELD_DIGITS {
+        mantissa_position(if direct { 1 } else { p.mantissa }, if direct { 0 } else { p.effective }, checked, single)
+    } else if L > MAX_DIGITS {
         // The holder refuses such a number.
         assert(direct | (p.count <= MAX_DIGITS), "decimal digits");
         let mut digits: [u8; MAX_DIGITS] = [0; MAX_DIGITS];
@@ -281,6 +290,8 @@ pub(crate) fn checked_image<let L: u32>(p: Parts<L>, bits: u64, single: bool) ->
         let e = if direct { 0 } else { p.effective - (MAX_DIGITS - p.count) as i32 };
         digits_position(digits, direct, e, checked, single)
     } else {
+        // The digits after p.count are zero. Read all places as one mantissa. Its
+        // significant digits are then at most their count, so 10^-order bounds e.
         let e = if direct { 0 } else { p.effective - (L - p.count) as i32 };
         digits_position(p.digits, direct, e, checked, single)
     };
@@ -546,9 +557,30 @@ fn numeric_grammar_accounts_for_every_byte() {
 
 #[test]
 fn numeric_digits_skip_the_point() {
-    let p = parts(BoundedVec::<u8, 12>::from_array("-003.0405E-2".as_bytes()));
+    let text = "-003.0405E-2".as_bytes();
+    let p = parts(BoundedVec::<u8, 12>::from_array(text));
+    assert(p.valid & p.negative & p.point & p.exponent);
+    assert_eq((p.mantissa, p.count, p.significant, p.effective), (30405, 8, 5, -6));
+    let p = parts(BoundedVec::<u8, 73>::from_array(text));
     assert(p.valid & p.negative & p.point & p.exponent);
     // The sign is a leading zero. Unused places are zero.
-    assert_eq(p.digits, [0, 0, 0, 3, 0, 4, 0, 5, 0, 0, 0, 0]);
+    let expected = [0, 0, 0, 3, 0, 4, 0, 5];
+    for i in 0..73 { assert_eq(p.digits[i], if i < 8 { expected[i] } else { 0 }); }
     assert_eq((p.count, p.significant, p.effective), (8, 5, -6));
+}
+
+#[test]
+fn names_of_the_infinities_and_nan() {
+    let name = |text: BoundedVec<u8, 6>| special_name(text);
+    assert_eq(name(BoundedVec::from_array("INF".as_bytes())), (true, false));
+    assert_eq(name(BoundedVec::from_array("+INF".as_bytes())), (true, false));
+    assert_eq(name(BoundedVec::from_array("-INF".as_bytes())), (true, false));
+    assert_eq(name(BoundedVec::from_array("NaN".as_bytes())), (false, true));
+    assert_eq(name(BoundedVec::from_array("INFx".as_bytes())), (false, false));
+    assert_eq(name(BoundedVec::from_array("-INFx".as_bytes())), (false, false));
+    assert_eq(name(BoundedVec::from_array([73, 78, 70, 0])), (false, false));
+    assert_eq(name(BoundedVec::from_array("-NaN".as_bytes())), (false, false));
+    assert_eq(name(BoundedVec::from_array("NAN".as_bytes())), (false, false));
+    assert_eq(name(BoundedVec::new()), (false, false));
+    assert_eq(special_name(BoundedVec::<u8, 3>::from_array("INF".as_bytes())), (true, false));
 }

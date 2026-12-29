@@ -59,6 +59,20 @@ pub(crate) fn scales() -> &'static [[u64; 3]] {
     TABLE.get_or_init(|| (-1022..=1023).map(scale).collect())
 }
 
+/// The table of the circuit: the scales of two exponents in each field, with
+/// 62 bits for a numerator, 57 for a denominator and one for an exact scale.
+/// The circuit computes the decimal grid from the exponent.
+pub(crate) fn packed() -> Vec<BigUint> {
+    let one = |[p, q, tag]: [u64; 3]| {
+        assert!(p < 1 << 62 && q < 1 << 57);
+        BigUint::from(p) + ((BigUint::from(q) + (BigUint::from(tag & 1) << 57u32)) << 62u32)
+    };
+    let pairs = scales().chunks_exact(2);
+    pairs
+        .map(|pair| one(pair[0]) + (one(pair[1]) << 120u32))
+        .collect()
+}
+
 pub(crate) fn digest() -> [u8; 32] {
     static HASH: OnceLock<[u8; 32]> = OnceLock::new();
     *HASH.get_or_init(|| {
@@ -101,6 +115,47 @@ mod tests {
             }
         }
         panic!("no integer in the rounding interval");
+    }
+
+    // The circuit checks that the last grid step succeeds and that the next
+    // one fails. This decides the fewest digits if the successful steps are
+    // the first ones, which only the uneven interval of a power of two could break.
+    #[test]
+    fn the_successful_steps_of_a_power_of_two_come_first() {
+        for (first, single) in [(2, false), (2 + 896, true)] {
+            let last = if single { 254 + 896 } else { 2046 };
+            for biased in first..=last {
+                let [p, q, tag] = scales()[biased - 1];
+                let step = if single { 1u64 << 29 } else { 1 };
+                let mul = |m: u64| {
+                    let product = u128::from(m) * u128::from(p);
+                    let divisor = u128::from(q);
+                    (product / divisor, tag & 1 != 0 && product % divisor == 0)
+                };
+                let (a, exact) = mul((1 << 54) - step);
+                let low = a + u128::from(!exact);
+                let high = mul((1 << 54) + 2 * step).0;
+                let twice = mul(1 << 55).0;
+                let works: Vec<bool> = (0..20)
+                    .map(|digits| {
+                        let unit = 10u128.pow(digits);
+                        let near = (twice / unit).div_ceil(2) * unit;
+                        (low..=high).contains(&near)
+                    })
+                    .collect();
+                assert!(works[0] && !works[19]);
+                assert!(works.is_sorted_by(|a, b| a >= b), "exponent {biased}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_circuit_computes_the_grid_of_every_exponent() {
+        for (i, [_, _, tag]) in scales().iter().enumerate() {
+            let biased = i as u64 + 1;
+            assert_eq!((biased * 78913 + 12353) >> 18, tag / 2);
+        }
+        assert_eq!(packed().len(), 1023);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! XSD decimal and double forms, without INF and NaN: an optional sign, digits
 //! with at most one point, and an optional exponent with its own sign.
 //! Each byte costs a few table reads. Its role follows from the state behind it.
+//! A text of at most FIELD_DIGITS bytes also yields its digits as integers.
 use std::collections::bounded_vec::BoundedVec;
 
 // Byte classes. Text ends at its first padding byte, which is zero.
@@ -42,6 +43,84 @@ global IS_DIGIT: [bool; STATES] = members([WHOLE_ZERO, WHOLE, FRACTION_ZERO, FRA
 global IS_POINTED: [bool; STATES] = members([BARE_POINT, POINT_ZERO, POINT_DIGIT, FRACTION_ZERO, FRACTION]);
 global IS_POWER: [bool; STATES] = members([EXPONENT_DIGIT]);
 global COUNTS: [Field; STATES] = counts();
+
+// Ten for a fractional digit, because its point takes a place in the text.
+global WEIGHTS: [Field; STATES] = {
+    let mut out = [0; STATES];
+    for i in 0..STATES { out[i] = IS_DIGIT[i] as Field * if IS_POINTED[i] { 10 } else { 1 }; }
+    out
+};
+
+/// So many decimal digits fit in a field element, with room for a few more.
+pub(crate) global FIELD_DIGITS: u32 = 72;
+global POWERS_OF_TEN: [Field; FIELD_DIGITS + 1] = {
+    let mut out = [1; FIELD_DIGITS + 1];
+    for i in 0..FIELD_DIGITS { out[i + 1] = out[i] * 10; }
+    out
+};
+
+/// 10^k for k up to FIELD_DIGITS.
+pub(crate) fn power_of_ten(k: u32) -> Field { POWERS_OF_TEN[k] }
+
+/// A nonnegative number in units of 10^-18.
+pub(crate) struct Units {
+    /// The whole units, or zero for a number that is too large for them.
+    pub count: Field,
+    /// The number has more than 54 whole digits.
+    pub large: bool,
+    /// Part of a unit is left.
+    pub rest: bool,
+}
+
+/// The units of mantissa / 10^scale. The mantissa has at most FIELD_DIGITS
+/// digits and `significant` ones without its leading zeros.
+pub(crate) fn units(mantissa: Field, significant: u32, scale: u32) -> Units {
+    let large = significant + 18 > FIELD_DIGITS + scale;
+    let cut = scale > 18;
+    let value = if large { 0 } else { mantissa } * power_of_ten(if cut { 0 } else { 18 - scale });
+    let dropped = if cut { scale - 18 } else { 0 };
+    let divisor = power_of_ten(dropped);
+    let bound = power_of_ten(FIELD_DIGITS) / divisor;
+    // Safety: the remainder is below the divisor, and the quotient below 10^72
+    // divided by it. So their identity with the value, which is below 10^72,
+    // holds for integers and fixes both.
+    let count = unsafe { drop_digits(value, dropped) };
+    let rest = value - count * divisor;
+    rest.assert_max_bit_size::<240>();
+    (divisor - 1 - rest).assert_max_bit_size::<240>();
+    count.assert_max_bit_size::<240>();
+    (bound - 1 - count).assert_max_bit_size::<240>();
+    Units { count, large, rest: rest != 0 }
+}
+
+unconstrained fn drop_digits(value: Field, dropped: u32) -> Field {
+    let digits = decimal_digits(value);
+    let mut result: Field = 0;
+    for i in dropped..77 { result = result * 10 + digits[76 + dropped - i] as Field; }
+    result
+}
+
+// The decimal digits of a field, the last one first. The modulus is below 10^77.
+pub(crate) unconstrained fn decimal_digits(value: Field) -> [u8; 77] {
+    let (low, high) = std::field::bn254::decompose(value);
+    let base: u128 = 0x10000000000000000;
+    let mut limbs = [high as u128 / base, high as u128 % base, low as u128 / base, low as u128 % base];
+    let mut digits = [0; 77];
+    for part in 0..5 {
+        let mut rest: u128 = 0;
+        for i in 0..4 {
+            let next = rest * base + limbs[i];
+            limbs[i] = next / 1000000000000000000;
+            rest = next % 1000000000000000000;
+        }
+        let mut chunk = rest as u64;
+        for i in 0..18 {
+            if part * 18 + i < 77 { digits[part * 18 + i] = (chunk % 10) as u8; }
+            chunk = chunk / 10;
+        }
+    }
+    digits
+}
 
 // Lanes of the running count. Below 2^16 bytes no lane carries into the next.
 global LANE: Field = 0x10000;
@@ -121,12 +200,35 @@ pub(crate) struct Number<let L: u32> {
     pub digits: Field,
     pub fraction: Field,
     pub significant: Field,
-    // Per byte: its value as a mantissa digit or zero, whether it is a mantissa
-    // digit, whether the mantissa has its point by then, and exponent digits.
+    // The digits after the exponent marker, or L + 400 if that is less. No
+    // number has more than L places to move back below the finite range.
+    pub power: Field,
+    // All mantissa digits, for a text of at most FIELD_DIGITS bytes. Zero for
+    // a longer text, and for one that is no number.
+    pub mantissa: Field,
+    // For a longer text, per byte: its value as a mantissa digit or zero,
+    // whether it is a mantissa digit, and whether the mantissa has its point.
     pub places: [u8; L],
     pub is_digit: [bool; L],
     pub pointed: [bool; L],
-    pub is_power: [bool; L],
+}
+
+// The digits of the mantissa and of the exponent. Both sums weigh a byte by its
+// distance from the end of the capacity. The number of bytes behind the last
+// digit then gives one power of ten to divide by, which is exact.
+fn digits_of<let L: u32>(text: BoundedVec<u8, L>, states: [u32; L], valid: bool, mantissa_end: Field) -> (Field, Field) {
+    let mut mantissa: Field = 0;
+    let mut power: Field = 0;
+    for i in 0..L {
+        let weight = POWERS_OF_TEN[L - 1 - i];
+        let digit = text.get_unchecked(i) as Field - 48;
+        mantissa = mantissa + WEIGHTS[states[i]] * digit * weight;
+        power = power + IS_POWER[states[i]] as Field * digit * weight;
+    }
+    let behind = |end: Field| if valid { (L as Field - end) as u32 } else { 0 };
+    let mantissa = mantissa / power_of_ten(behind(mantissa_end));
+    let power = power / power_of_ten(behind(text.len() as Field));
+    if valid { (mantissa, power) } else { (0, 0) }
 }
 
 /// `text` has zero padding, as every opened or constructed string.
@@ -139,30 +241,53 @@ pub(crate) fn read<let L: u32>(text: BoundedVec<u8, L>) -> Number<L> {
     let mut places: [u8; L] = [0; L];
     let mut is_digit: [bool; L] = [false; L];
     let mut pointed: [bool; L] = [false; L];
-    let mut is_power: [bool; L] = [false; L];
+    let mut states: [u32; L] = [0; L];
     for i in 0..L {
         let byte = text.get_unchecked(i);
         state = NEXT[state as u32 * CLASSES + CLASS[byte as u32] as u32];
         let at = state as u32;
+        states[i] = at;
         total = total + COUNTS[at];
-        is_digit[i] = IS_DIGIT[at];
-        pointed[i] = IS_POINTED[at];
-        is_power[i] = IS_POWER[at];
-        places[i] = if is_digit[i] { byte - 48 } else { 0 };
+        if L > FIELD_DIGITS {
+            is_digit[i] = IS_DIGIT[at];
+            pointed[i] = IS_POINTED[at];
+            places[i] = if is_digit[i] { byte - 48 } else { 0 };
+        }
     }
     // No walk passes a point, a marker or an exponent minus twice, so each
     // lane and bit of the total stays in its range.
     let bytes = total.to_le_bytes::<9>();
     let lane = |i: u32| bytes[2 * i] as Field + 256 * bytes[2 * i + 1] as Field;
     let bits = (bytes[8] as Field).to_le_bits::<3>();
+    // An interior zero byte leaves fewer bytes read than the text has.
+    let valid = ACCEPTS[state as u32] & (lane(0) == text.len() as Field);
+    let signed = negative | (first == 43);
+    let cap = L as Field + 400;
+    let (mantissa, power) = if L <= FIELD_DIGITS {
+        let (mantissa, power) = digits_of(text, states, valid, lane(1) + signed as Field);
+        (mantissa, if crate::term::bounded_lt::<240>(cap, power) { cap } else { power })
+    } else { (0, long_power(text, states, cap)) };
     Number {
-        // An interior zero byte leaves fewer bytes read than the text has.
-        valid: ACCEPTS[state as u32] & (lane(0) == text.len() as Field),
-        signed: negative | (first == 43), negative,
+        valid, signed, negative,
         point: bits[0], exponent: bits[1], exponent_negative: bits[2],
         digits: lane(1), fraction: lane(2), significant: lane(3),
-        places, is_digit, pointed, is_power,
+        power, mantissa, places, is_digit, pointed,
     }
+}
+
+fn long_power<let L: u32>(text: BoundedVec<u8, L>, states: [u32; L], cap: Field) -> Field {
+    let mut power: Field = 0;
+    for i in 0..L {
+        // An exponent digit replaces the power by 10 * power + digit.
+        power = power + IS_POWER[states[i]] as Field * (power * 9 + text.get_unchecked(i) as Field - 48);
+        // Twenty-eight more digits stay below 2^128. A value beyond the
+        // cap cannot return below it.
+        if ((i + 1) % 28 == 0) | (i + 1 == L) {
+            let value = power as u128;
+            power = if value > cap as u128 { cap } else { power };
+        }
+    }
+    power
 }
 
 // The grammar in order, without states: sign, digits, point, digits, exponent.
@@ -222,14 +347,37 @@ unconstrained fn every_byte_has_one_class() {
 
 #[test]
 fn walk_places_the_digits_and_counts_them() {
-    let n = read(BoundedVec::<u8, 14>::from_array("-00.3050E-27".as_bytes()));
+    let text = "-00.3050E-27".as_bytes();
+    let n = read(BoundedVec::<u8, 14>::from_array(text));
     assert(n.valid & n.signed & n.negative & n.point & n.exponent & n.exponent_negative);
     assert((n.digits == 6) & (n.fraction == 4) & (n.significant == 4));
-    assert_eq(n.places, [0, 0, 0, 0, 3, 0, 5, 0, 0, 0, 0, 0, 0, 0]);
-    let mut powers = [false; 14];
-    powers[10] = true;
-    powers[11] = true;
-    assert_eq(n.is_power, powers);
+    assert_eq((n.mantissa, n.power), (3050, 27));
+    let n = read(BoundedVec::<u8, 73>::from_array(text));
+    assert((n.digits == 6) & (n.fraction == 4) & (n.significant == 4) & (n.power == 27));
+    for i in 0..73 { assert_eq(n.places[i], if i == 4 { 3 } else if i == 6 { 5 } else { 0 }); }
+}
+
+#[test]
+fn digits_are_read_at_every_length() {
+    let integers = |text: BoundedVec<u8, 9>| {
+        let n = read(text);
+        assert(n.valid);
+        (n.mantissa, n.power)
+    };
+    assert_eq(integers(BoundedVec::from_array("7".as_bytes())), (7, 0));
+    assert_eq(integers(BoundedVec::from_array("+.5".as_bytes())), (5, 0));
+    assert_eq(integers(BoundedVec::from_array("50.".as_bytes())), (50, 0));
+    assert_eq(integers(BoundedVec::from_array("123456789".as_bytes())), (123456789, 0));
+    assert_eq(integers(BoundedVec::from_array("-1234567.".as_bytes())), (1234567, 0));
+    assert_eq(integers(BoundedVec::from_array("9.8e00076".as_bytes())), (98, 76));
+    // The power stops at the capacity and 400 more.
+    assert_eq(integers(BoundedVec::from_array("1e+000409".as_bytes())), (1, 409));
+    assert_eq(integers(BoundedVec::from_array("1e+000410".as_bytes())), (1, 409));
+    assert_eq(integers(BoundedVec::from_array("1e9999999".as_bytes())), (1, 409));
+    let full = read(BoundedVec::<u8, FIELD_DIGITS>::from_array([57; FIELD_DIGITS]));
+    assert(full.valid & (full.mantissa + 1 == power_of_ten(FIELD_DIGITS)));
+    let none = read(BoundedVec::<u8, 9>::from_array("12e".as_bytes()));
+    assert(!none.valid & (none.mantissa == 0) & (none.power == 0));
 }
 
 #[test]

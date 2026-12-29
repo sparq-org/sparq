@@ -128,14 +128,9 @@ pub struct LexicalOpening<let L: u32, let D: u32, let G: u32> {
 pub trait CheckedLexicalOpening<let L: u32, let D: u32, let G: u32> {
     fn open_lexical(self) -> LexicalOpening<L, D, G>;
 }
-pub fn check_bytes<let L: u32>(bytes: BoundedVec<u8, L>) {
-    assert(bytes.len() <= L, "opening capacity");
-    for i in 0..L {
-        if i >= bytes.len() {
-            assert(bytes.get_unchecked(i) == 0, "opening padding");
-        }
-    }
-}
+// Zero padding, as the check of an opened term states it. A second check of the
+// same bytes adds nothing to the circuit.
+pub fn check_bytes<let L: u32>(bytes: BoundedVec<u8, L>) { crate::term_bytes::check_bytes(bytes) }
 pub fn read<T, let L: u32, let D: u32, let G: u32>(value: T) -> LexicalOpening<L, D, G>
 where
     T: CheckedLexicalOpening<L, D, G>,

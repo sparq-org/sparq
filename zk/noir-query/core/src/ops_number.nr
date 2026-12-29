@@ -3,7 +3,7 @@
 use crate::expr_core::{lane, Numeric, FLOAT, DOUBLE, floating};
 use crate::ops_decimal as fixed;
 use crate::expr_arith as arithmetic;
-use crate::ops_number_format::{Scales, render};
+use crate::ops_number_format::{Scales, digits, plain as decimal_spelling, scientific, special, spell};
 use crate::ops_lexical::{Opened, literal};
 use crate::suite_constants::{
     DT_FLOAT, DT_DOUBLE, DT_INTEGER, DT_DECIMAL,
@@ -103,9 +103,13 @@ pub(crate) fn interpret<let L: u32, let D: u32, let G: u32>(
 }
 
 pub(crate) fn ieee_key(valid: bool, single: bool, bits: u64) -> Field {
+    ieee_class_key(valid, single, bits).1
+}
+
+fn ieee_class_key(valid: bool, single: bool, bits: u64) -> (u8, Field) {
     let wide = if single { arithmetic::widen_float(bits) } else { bits };
     let nan = (wide & 0x7fffffffffffffff) > 0x7ff0000000000000;
-    crate::term_key::float_key(valid, nan, wide).1
+    crate::term_key::float_key(valid, nan, wide)
 }
 
 pub(crate) fn ieee_literal<let L: u32>(text: BoundedVec<u8, L>, single: bool, key: Field) -> TermCell {
@@ -114,12 +118,6 @@ pub(crate) fn ieee_literal<let L: u32>(text: BoundedVec<u8, L>, single: bool, ke
     } else {
         literal(text, "http://www.w3.org/2001/XMLSchema#double".as_bytes(), key)
     }
-}
-
-fn ieee_result(value: Numeric, scales: Scales) -> TermCell {
-    let single = value.ty == FLOAT;
-    let text = crate::ops_number_format::floating::<32>(value.bits, single, scales);
-    ieee_literal(text, single, ieee_key(true, single, value.bits))
 }
 
 unconstrained fn trailing_zeros(n: fixed::Value) -> u32 {
@@ -149,13 +147,40 @@ pub(crate) fn trimmed(mut n: fixed::Value) -> fixed::Value {
     n
 }
 
-fn exact_result<let L: u32>(value: fixed::Value) -> TermCell {
-    let n = trimmed(value);
+// A computed number is exact or an IEEE value. Both have one text, one hash
+// and one key, which all are computed for zero if the value is an error.
+fn cell<let W: u32>(v: Amount, scales: Scales) -> TermCell {
+    let exact = v.valid & v.exact;
+    let real = v.valid & !v.exact;
+    let n = trimmed(if exact { v.number } else { fixed::zero() });
     assert(!n.integer | (n.scale == 0), "fractional computed integer");
-    let text = render::<L>(n.negative, n.magnitude, -(n.scale as i32), !n.integer, false);
-    let dt = if n.integer { "http://www.w3.org/2001/XMLSchema#integer".as_bytes() }
-        else { "http://www.w3.org/2001/XMLSchema#decimal".as_bytes() };
-    literal(text, dt, crate::term_key::computed_key(n.negative, n.magnitude, n.scale))
+    let single = real & (v.ieee.ty == FLOAT);
+    let bits = if real { v.ieee.bits } else { 0 };
+    let own = digits(bits, single, scales);
+    let spelling = if exact { decimal_spelling(n.negative, n.magnitude as Field, n.scale, !n.integer) }
+        else { scientific(own.negative, own.mantissa, own.exponent) };
+    let text: BoundedVec<u8, W> = if own.special { special(own) } else { spell(spelling) };
+    let (name, dt) = if exact {
+        if n.integer { ("integer".as_bytes(), DT_INTEGER) } else { ("decimal".as_bytes(), DT_DECIMAL) }
+    } else if single { ("float\0\0".as_bytes(), DT_FLOAT) } else { ("double\0".as_bytes(), DT_DOUBLE) };
+    let mut datatype = [0; 40];
+    let space = "http://www.w3.org/2001/XMLSchema#".as_bytes();
+    for i in 0..33 { datatype[i] = space[i]; }
+    for i in 0..7 { datatype[33 + i] = name[i]; }
+    let width = if exact { 40 } else if single { 38 } else { 39 };
+    let key = if exact { crate::term_key::computed_key(n.negative, n.magnitude, n.scale) }
+        else { ieee_class_key(true, single, bits) };
+    let result = crate::term::computed_literal(
+        text, BoundedVec::from_parts_unchecked(datatype, width), dt, key,
+    );
+    if v.valid { result } else { unbound() }
+}
+
+// An exact value has at most 39 digits. S bounds its decimal places, and
+// both forms have at most two more bytes than digits. The scientific form of
+// an IEEE value has at most 24 bytes.
+fn computed<let S: u32>(v: Amount, scales: Scales) -> TermCell {
+    if S > 40 { cell::<S + 2>(v, scales) } else { cell::<42>(v, scales) }
 }
 
 fn unary<let L: u32>(input: Parsed<L>, op: u8, scales: Scales) -> TermCell {
@@ -163,13 +188,13 @@ fn unary<let L: u32>(input: Parsed<L>, op: u8, scales: Scales) -> TermCell {
     else {
         let (value, overflow) = fixed::unary(input.number, op);
         assert(!input.exact | !overflow, "exact number range");
-        if input.exact { exact_result::<L + 42>(value) }
-        else {
-            let operand = (lane(input.ieee), false);
-            let (result, _) = if op == 77 { arithmetic::unary(operand, true) }
-                else { crate::expr_numeric::numeric(operand, op - 78) };
-            ieee_result(result.value, scales)
-        }
+        let operand = (lane(input.ieee), false);
+        let (result, _) = if op == 77 { arithmetic::unary(operand, true) }
+            else { crate::expr_numeric::numeric(operand, op - 78) };
+        let mut computed_value = amount(input);
+        computed_value.number = value;
+        computed_value.ieee = result.value;
+        computed::<L>(computed_value, scales)
     }
 }
 
@@ -386,9 +411,11 @@ fn binary_one<let L: u32, let M: u32>(
     let v = if (L <= 72) & (M <= 72) { calculate_bounded::<72>(x, y, operation) }
         else { calculate(x, y, operation) };
     assert(!v.beyond, "exact number range");
-    if !v.valid { unbound() }
-    else if v.exact { exact_result::<L + M + 42>(v.number) }
-    else { ieee_result(v.ieee, scales) }
+    // A product can add the places of its factors. A quotient has at most 18.
+    if operation == arithmetic::DIV { computed::<0>(v, scales) }
+    else if operation == arithmetic::MUL { computed::<L + M>(v, scales) }
+    else if L > M { computed::<L>(v, scales) }
+    else { computed::<M>(v, scales) }
 }
 
 pub fn binary<let R: u32, let L: u32, let M: u32>(
@@ -454,6 +481,12 @@ fn decimal_term<let L: u32>(text: BoundedVec<u8, L>) -> TermCell {
     literal(text, "http://www.w3.org/2001/XMLSchema#decimal".as_bytes(), key)
 }
 
+fn exact_amount(number: fixed::Value) -> Amount {
+    let mut value = counter(0);
+    value.number = number;
+    value
+}
+
 #[test]
 fn decimal_product_keeps_digits_beyond_key_precision() {
     let (tiny, valid) = fixed::parse(
@@ -462,12 +495,12 @@ fn decimal_product_keeps_digits_beyond_key_precision() {
     let (result, failed) = fixed::binary(tiny, tiny, arithmetic::MUL);
     assert(valid & !failed);
     let text = BoundedVec::<u8, 38>::from_array("0.000000000000000000000000000000000001".as_bytes());
-    assert(crate::table::equal_cell(exact_result::<64>(result), decimal_term(text)));
+    assert(crate::table::equal_cell(computed::<64>(exact_amount(result), no_scales()), decimal_term(text)));
     let (two, _) = fixed::parse(BoundedVec::<u8, 1>::from_array([50]), DT_INTEGER);
     let (three, _) = fixed::parse(BoundedVec::<u8, 1>::from_array([51]), DT_INTEGER);
     let (third, _) = fixed::binary(two, three, arithmetic::DIV);
     let expected = BoundedVec::<u8, 20>::from_array("0.666666666666666667".as_bytes());
-    assert(crate::table::equal_cell(exact_result::<64>(third), decimal_term(expected)));
+    assert(crate::table::equal_cell(computed::<64>(exact_amount(third), no_scales()), decimal_term(expected)));
 }
 
 #[test]
@@ -607,9 +640,7 @@ pub fn aggregate<let L: u32>(total: Total, average: bool, scales: Scales) -> Ter
         calculate_bounded::<L>(total.value, counter(total.count), arithmetic::DIV)
     } else { total.value };
     assert(!v.beyond, "exact number range");
-    if !v.valid { unbound() }
-    else if v.exact { exact_result::<L + 42>(v.number) }
-    else { ieee_result(v.ieee, scales) }
+    computed::<L>(v, scales)
 }
 
 #[test]
@@ -639,7 +670,7 @@ fn private_total_separates_missing_and_failed_members() {
         selected: [true], errors: [true],
     }, [[true]])[0];
     assert(!failed.value.valid & (failed.count == 0));
-    let scales: Scales = [[0; 3]; 2046];
+    let scales = no_scales();
     let zero = aggregate::<1>(failed, true, scales);
     assert(crate::table::same_term(zero, crate::ops_lexical::integer(false, 0)));
     assert(!aggregate::<1>(failed, false, scales).bound);
@@ -702,7 +733,11 @@ fn long_integer<let N: u32>(text: [u8; N]) -> [Parsed<65>; 1] {
     read([crate::ops_lexical::constant(cell, raw)])
 }
 
-fn no_scales() -> Scales { [[762939453125, 137438953472, 617]; 2046] }
+fn no_scales() -> Scales {
+    // The scale of one, which also serves zero and special values.
+    let one = crate::ops_number_format::pack_scale(762939453125, 137438953472, true);
+    [one * (1 + 0x1000000000000000000000000000000); 1023]
+}
 
 #[test]
 fn integer_results_keep_their_type_beyond_64_bits() {
@@ -741,4 +776,44 @@ fn total_beyond_the_exact_range_is_refused() {
     let members = crate::ops_closed_group_plan::Members { selected: [true; 2], errors: [false; 2] };
     let total = accumulate([last, last], members, [[true, true]])[0];
     let _sum = aggregate::<65>(total, false, no_scales());
+}
+
+#[test]
+fn computed_cells_match_their_literals() {
+    let xsd = |v: Amount, text: BoundedVec<u8, 24>| {
+        let cell = computed::<1>(v, no_scales());
+        let expected = if v.exact {
+            if v.number.integer { crate::ops_lexical::integer(v.number.negative, v.number.magnitude as Field) }
+            else { decimal_term(text) }
+        } else { ieee_literal(text, v.ieee.ty == FLOAT, ieee_key(true, v.ieee.ty == FLOAT, v.ieee.bits)) };
+        assert(crate::table::equal_cell(cell, expected));
+        let mut lost = v;
+        lost.valid = false;
+        assert(crate::table::equal_cell(computed::<1>(lost, no_scales()), unbound()));
+    };
+    let real = |ty: u8, bits: u64| {
+        let mut v = counter(0);
+        v.exact = false;
+        v.ieee = floating(ty, bits);
+        v
+    };
+    let mut half = counter(5);
+    half.number.integer = false;
+    half.number.scale = 1;
+    half.number.negative = true;
+    let mut whole = half;
+    whole.number.magnitude = 50;
+    xsd(counter(120), BoundedVec::new());
+    xsd(half, BoundedVec::from_parts([45, 48, 46, 53, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
+    xsd(whole, BoundedVec::from_parts([45, 53, 46, 48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4));
+    let text = |bytes: [u8; 6], len: u32| {
+        let mut out = [0; 24];
+        for i in 0..6 { out[i] = bytes[i]; }
+        BoundedVec::from_parts(out, len)
+    };
+    xsd(real(DOUBLE, 0x3ff0000000000000), text("1.0E0\0".as_bytes(), 5));
+    xsd(real(FLOAT, 0x3f800000), text("1.0E0\0".as_bytes(), 5));
+    xsd(real(DOUBLE, 0x8000000000000000), text("-0.0E0".as_bytes(), 6));
+    xsd(real(FLOAT, 0xff800000), text("-INF\0\0".as_bytes(), 4));
+    xsd(real(DOUBLE, 0x7ff8000000000000), text("NaN\0\0\0".as_bytes(), 3));
 }

@@ -3,8 +3,8 @@
 use crate::ops_decimal::lexical_relation;
 use std::collections::bounded_vec::BoundedVec;
 use crate::ops_lexical::Opened;
-use crate::ops_sequence::{Scalar, scalar, compare, check_permutation};
-use crate::ops_term_order::split_lexical;
+use crate::ops_order_key::{compare, value};
+use crate::ops_sequence::check_permutation;
 use crate::suite_entry::BoundedTermOpening;
 use crate::table::{TermCell, unbound};
 
@@ -14,31 +14,37 @@ pub struct Candidate {
     beyond: bool,
 }
 
-// Check a private permutation of the source with ORDER BY's comparator.
+// Check a private permutation of the source with the keys of ORDER BY.
 // Equal keys receive the same rank. Repeated joined occurrences can then
 // compare the ranks in their original order, including complete ties. Only
 // an occurrence that a group aggregates can refuse.
 pub fn read<let A: u32, let L: u32, let D: u32, let G: u32>(
     opened: [Opened<L, D, G>; A], order: [u32; A], len: u32,
 ) -> [Candidate; A] {
-    check_permutation(len, order);
+    let ranked = crate::table::positions(check_permutation(len, order));
+    let at = crate::table::positions(order.map(|i: u32| i as u16));
     let mut result = [Candidate { cell: unbound(), rank: 0, beyond: false }; A];
-    let mut previous: Scalar = std::mem::zeroed();
-    let mut raw = opened[0].raw;
-    let mut rank = 0_u32;
+    let mut words = [[0; A]; L / 27 + (D + G) / 27 + 3];
     for i in 0..A {
-        let index = order[i];
-        let entry = opened[index];
-        let current = scalar(entry.original, entry.raw, false);
-        if i > 0 {
-            let (before, tied) = compare(previous, current, raw, entry.raw, split_lexical(raw, entry.raw));
-            assert((i >= len) | before | tied, "extremum inversion");
-            rank = rank + before as u32;
-        }
-        result[index] = Candidate { cell: entry.original, rank, beyond: current.beyond };
-        previous = current;
-        raw = entry.raw;
+        let entry = opened[i];
+        let own = value(entry.original, entry.raw, false);
+        for w in 0..L / 27 + (D + G) / 27 + 3 { words[w][i] = own.words[w]; }
+        result[i].cell = entry.original;
+        result[i].beyond = own.beyond;
     }
+    let mut sorted = [[0; L / 27 + (D + G) / 27 + 3]; A];
+    for w in 0..L / 27 + (D + G) / 27 + 3 {
+        let column = at.read(words[w]);
+        for i in 0..A { sorted[i][w] = column[i]; }
+    }
+    let mut ranks = [0; A];
+    for i in 1..A {
+        let (before, tied) = compare(sorted[i - 1], sorted[i]);
+        assert((i >= len) | before | tied, "extremum inversion");
+        ranks[i] = ranks[i - 1] + before as Field;
+    }
+    let ranks = ranked.read(ranks);
+    for i in 0..A { result[i].rank = ranks[i] as u32; }
     result
 }
 
@@ -155,10 +161,10 @@ fn extrema_reject_reversed_hint() {
 
 fn beside_a_far_date(selected: bool) -> [TermCell; 1] {
     let cell = crate::ops_core_suite::table_cell(crate::suite_entry::open_bounded_cell(crate::ops_core_reads::integer(1), 0));
-    let far = crate::ops_sequence::far_key(false);
+    let far = crate::ops_order_key_tests::far_date(false);
     let values = [
         Candidate { cell, rank: 1, beyond: false },
-        Candidate { cell: far.cell, rank: 0, beyond: far.beyond },
+        Candidate { cell: far.0, rank: 0, beyond: far.1 },
     ];
     let members = crate::ops_closed_group_plan::Members { selected: [true, selected], errors: [false; 2] };
     let result = extremum(values, members, [[true, selected]], true);

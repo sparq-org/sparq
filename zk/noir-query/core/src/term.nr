@@ -111,6 +111,23 @@ pub(crate) fn open_framed_term<let L: u32, let D: u32, let G: u32>(
         credential: if kind == KIND_BLANK_NODE { credential } else { 0 } }, framed)
 }
 
+/// The literal cell of a computed value without a language. The caller
+/// computed the key and its class, and knows the identifier of the datatype.
+pub(crate) fn computed_literal<let L: u32, let D: u32>(
+    lexical: BoundedVec<u8, L>, datatype: BoundedVec<u8, D>, dt: Field, key: (u8, Field),
+) -> crate::table::TermCell {
+    let length = 13 + lexical.len() + datatype.len();
+    let mut encoded: BytePacker<L + D + 13> = BytePacker::framed_prefix(KIND_LITERAL, lexical, length);
+    encoded.framed(datatype);
+    encoded.framed(BoundedVec::<u8, 0>::new());
+    crate::table::TermCell {
+        bound: true, kind: KIND_LITERAL,
+        // A table holds the identity, which has no key.
+        enc: Poseidon2::hash([KIND_LITERAL as Field, encoded.finish()], 2),
+        key_class: key.0, key: key.1, dt, lang: crate::suite_constants::LANG_EMPTY, scope: 0,
+    }
+}
+
 /// Bind optional lexical bytes and metadata to a cell's term identity.
 pub fn open_lexical<let L: u32, let D: u32, let G: u32>(
     cell: TermCell, lexical: BoundedVec<u8, L>, datatype: BoundedVec<u8, D>, language: BoundedVec<u8, G>,

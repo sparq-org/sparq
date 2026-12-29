@@ -2,7 +2,7 @@
 use std::collections::bounded_vec::BoundedVec;
 use crate::suite_constants::{CLASS_NONE, CLASS_DECIMAL, CLASS_DOUBLE, CLASS_DATE_TIME, CLASS_LOCAL_DATE_TIME, CLASS_BOOLEAN, CLASS_STRING, CLASS_STRING_PREFIX, CLASS_DATE, CLASS_UNREPRESENTABLE, DT_INTEGER, DT_DECIMAL, DT_DOUBLE, DT_FLOAT, DT_DATETIME, DT_BOOLEAN, DT_STRING, DT_DATE, DT_NONPOSITIVEINTEGER, DT_NEGATIVEINTEGER, DT_LONG, DT_INT, DT_SHORT, DT_BYTE, DT_NONNEGATIVEINTEGER, DT_UNSIGNEDLONG, DT_UNSIGNEDINT, DT_UNSIGNEDSHORT, DT_UNSIGNEDBYTE, DT_POSITIVEINTEGER};
 use crate::term::bounded_lt;
-use crate::term_number::Number;
+use crate::term_number::{FIELD_DIGITS, Number, power_of_ten, Units, units};
 
 pub(crate) fn at<let L: u32>(text: BoundedVec<u8, L>, i: u32) -> u8 {
     if i < text.len() { text.get_unchecked(i) } else { 0 }
@@ -108,13 +108,13 @@ pub(crate) fn equals<let L: u32, let N: u32>(text: BoundedVec<u8, L>, expected: 
 // A generated canonical mantissa has no nonzero digits past scale
 // 18 exactly when its trimmed scale is at most 18. A u128 scaled by
 // at most 10^18 is strictly smaller than the comparison-key offset.
-pub(crate) fn computed_key(negative: bool, magnitude: u128, scale: u32) -> Field {
-    if scale > 18 { class_key(CLASS_UNREPRESENTABLE, 0).1 }
+pub(crate) fn computed_key(negative: bool, magnitude: u128, scale: u32) -> (u8, Field) {
+    if scale > 18 { class_key(CLASS_UNREPRESENTABLE, 0) }
     else {
         let mut scaled = magnitude as Field;
         for i in 0..18 { if i >= scale { scaled = scaled * 10; } }
         let offset = crate::ops_closed_numeric::OFFSET;
-        class_key(CLASS_DECIMAL, if negative { offset - scaled } else { offset + scaled }).1
+        class_key(CLASS_DECIMAL, if negative { offset - scaled } else { offset + scaled })
     }
 }
 
@@ -130,12 +130,21 @@ pub(crate) fn decimal_order<let L: u32>(
     decimal_number(crate::term_number::read(text), dt, integer)
 }
 
-fn decimal_number<let L: u32>(n: Number<L>, dt: Field, integer: bool) -> ((u8, Field), Field, bool) {
+pub(crate) fn decimal_number<let L: u32>(n: Number<L>, dt: Field, integer: bool) -> ((u8, Field), Field, bool) {
     let valid = n.valid & !n.exponent & (!integer | !n.point);
+    let limit = crate::ops_closed_numeric::OFFSET;
+    let units = if L <= FIELD_DIGITS { units(n.mantissa, n.significant as u32, n.fraction as u32) }
+        else { long_units(n) };
+    let large = units.large | !bounded_lt::<240>(units.count, limit);
+    finish_decimal(dt, n.negative, valid, large | units.rest | (units.count != 0),
+        if large { limit } else { units.count }, large | units.rest)
+}
+
+fn long_units<let L: u32>(n: Number<L>) -> Units {
     // At scale 18 the largest key has 54 whole digits. Keep the last 54
     // whole digits and the first 18 fractional ones, which stay below
     // 10^72 with their padding. Sum the digits on either side of them.
-    let mut magnitude: Field = 0;
+    let mut count: Field = 0;
     let mut leading: Field = 0;
     let mut trailing: Field = 0;
     let mut places: Field = 0;
@@ -144,21 +153,14 @@ fn decimal_number<let L: u32>(n: Number<L>, dt: Field, integer: bool) -> ((u8, F
         let late = if i >= 19 { n.pointed[i - 19] } else { false };
         let d = n.places[i] as Field;
         let kept = n.is_digit[i] & !early & !late;
-        magnitude = magnitude * if kept { 10 } else { 1 } + if early | late { 0 } else { d };
+        count = count * if kept { 10 } else { 1 } + if early | late { 0 } else { d };
         leading = leading + if early { d } else { 0 };
         trailing = trailing + if late { d } else { 0 };
         places = places + (kept & n.pointed[i]) as Field;
     }
-    let padding = (18 - places).to_le_bits::<5>();
-    let mut factor: Field = 10;
-    for i in 0..5 {
-        magnitude = magnitude * if padding[i] { factor } else { 1 };
-        factor = factor * factor;
+    Units {
+        count: count * power_of_ten((18 - places) as u32), large: leading != 0, rest: trailing != 0,
     }
-    let limit = crate::ops_closed_numeric::OFFSET;
-    let large = (leading != 0) | !bounded_lt::<240>(magnitude, limit);
-    finish_decimal(dt, n.negative, valid, (magnitude != 0) | (leading != 0) | (trailing != 0),
-        if large { limit } else { magnitude }, large | (trailing != 0))
 }
 
 pub(crate) fn finish_decimal(

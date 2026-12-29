@@ -45,8 +45,8 @@ pub mod ops_closed_extend;
 pub mod ops_closed_substitute;
 mod ops_closed_tests;
 pub mod ops_closed_graph;
-mod ops_term_order;
-mod ops_sequence_numeric;
+mod ops_order_key;
+mod ops_order_key_tests;
 pub mod ops_sequence;
 pub mod ops_concat;
 

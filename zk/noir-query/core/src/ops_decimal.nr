@@ -4,7 +4,9 @@
 //! operation reports a result outside that range, and no caller promotes it.
 use crate::expr_arith::{ADD, SUB, MUL};
 use crate::suite_constants::{CLASS_NONE, DT_DECIMAL};
+use crate::term::bounded_lt;
 use crate::term_key::{at, decimal, digit};
+use crate::term_number::{FIELD_DIGITS, units};
 use std::collections::bounded_vec::BoundedVec;
 use std::ops::{WrappingAdd, WrappingMul};
 
@@ -48,47 +50,35 @@ pub(crate) fn parse_keyed<let L: u32>(
     (n, valid, key, class != CLASS_NONE)
 }
 
-// For an operand of at most 72 bytes, both its complete mantissa and
-// any comparison prefix of at most 72 decimal digits fit in the field.
-// Use the same checked digits as the IEEE conversion. The comparison
-// key truncates after 18 fractional places, the arithmetic value never does.
+// For an operand of at most FIELD_DIGITS bytes. Use the same checked digits as
+// the IEEE conversion. The comparison key truncates after 18 fractional
+// places, the arithmetic value never does.
 pub(crate) fn from_parts<let L: u32>(
     p: crate::term_float::Parts<L>, dt: Field,
 ) -> (Value, bool, Field, bool) {
-    std::static_assert(L <= 72, "decimal field width");
+    std::static_assert(L <= FIELD_DIGITS, "decimal field width");
     let integer = dt != DT_DECIMAL;
     let decimal = p.valid & !p.exponent & (!integer | !p.point);
+    let full = if decimal { p.mantissa } else { 0 };
     let scale = if decimal { (-p.effective) as u32 } else { 0 };
-    assert(scale <= p.count);
-    let skip = if scale > 18 { scale - 18 } else { 0 };
-    let mut full: Field = 0;
-    let mut prefix: Field = 0;
-    let mut overflow = false;
-    for i in 0..L {
-        if i < p.count {
-            let d = p.digits[i] as Field;
-            full = full * 10 + d;
-            if i < p.count - skip { prefix = prefix * 10 + d; }
-            else { overflow = overflow | (d != 0); }
-        }
-    }
-    // At 73 significant digits even the smallest scaled magnitude
-    // exceeds the key offset. Test the digit count before multiplying.
-    let large = p.significant + 18 > 72 + scale;
-    let mut scaled: Field = if large { 0 } else { prefix };
-    for i in 0..18 { if i >= scale { scaled = scaled * 10; } }
-    let limit_key = crate::ops_closed_numeric::OFFSET;
-    overflow = overflow | large | !scaled.lt(limit_key);
+    let units = units(full, if decimal { p.significant } else { 0 }, scale);
+    let overflow = units.large | units.rest
+        | !bounded_lt::<240>(units.count, crate::ops_closed_numeric::OFFSET);
     let (class, key) = crate::term_key::finish_decimal(
-        dt, p.negative, decimal, full != 0, scaled, overflow,
+        dt, p.negative, decimal, full != 0, units.count, overflow,
     ).0;
-    let good = (class != CLASS_NONE) & full.lt(limit(p.negative) as Field + 1);
-    let magnitude = if good { full as u128 } else { 0 };
+    let good = (class != CLASS_NONE) & bounded_lt::<240>(full, limit(p.negative) as Field + 1);
+    let kept = if good { full } else { 0 };
+    // Safety: the type bounds the hint, which equals the field.
+    let magnitude = unsafe { word(kept) };
+    assert(magnitude as Field == kept, "decimal magnitude");
     let v = Value {
         integer, negative: p.negative & (magnitude != 0), magnitude, scale,
     };
     (if good { v } else { zero() }, good, key, class != CLASS_NONE)
 }
+
+unconstrained fn word(value: Field) -> u128 { value as u128 }
 
 fn mantissa<let L: u32>(
     text: BoundedVec<u8, L>, len: u32, integer: bool, mut valid: bool,
@@ -401,9 +391,7 @@ pub(crate) fn lexical_amount<let L: u32>(
     text: BoundedVec<u8, L>, n: Value, reverse: bool, op: u8,
 ) -> bool {
     let x = digits(text);
-    let mut y = digits(crate::ops_number_format::render::<40>(
-        n.negative, n.magnitude, 0, false, false,
-    ));
+    let mut y = digits(crate::ops_number_format::integer::<40>(n.negative, n.magnitude as Field));
     if n.magnitude != 0 { y.order = y.order - n.scale as i32; }
     if reverse { compare_digits(y, x, op) } else { compare_digits(x, y, op) }
 }

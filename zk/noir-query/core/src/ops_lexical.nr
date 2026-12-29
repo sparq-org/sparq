@@ -161,9 +161,9 @@ fn computed_integer(negative: bool, magnitude: Field) -> TermCell {
     magnitude.assert_max_bit_size::<128>();
     let value = magnitude as u128;
     let sign = negative & (value != 0);
-    let text = crate::ops_number_format::render::<40>(sign, value, 0, false, false);
+    let text = crate::ops_number_format::integer::<40>(sign, magnitude);
     literal(text, "http://www.w3.org/2001/XMLSchema#integer".as_bytes(),
-        crate::term_key::computed_key(sign, value, 0))
+        crate::term_key::computed_key(sign, value, 0).1)
 }
 
 fn hex(n: u8) -> u8 {

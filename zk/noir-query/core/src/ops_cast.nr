@@ -8,7 +8,7 @@ use crate::ops_lexical::{literal, Opened};
 use crate::ops_number::{
     empty, ieee_key, ieee_literal, interpret, Interpreted, parse_float_parts, Parsed, plain, truth_value,
 };
-use crate::ops_number_format::{canonical, digits, render, Scales, Shortest};
+use crate::ops_number_format::{canonical, digits, scientific, special, spell, whole, Scales, Shortest};
 use crate::suite_constants::{DT_BOOLEAN, DT_DATETIME, DT_DECIMAL, DT_DOUBLE, DT_FLOAT, DT_STRING};
 use crate::table::{Table, TermCell, unbound};
 use std::collections::bounded_vec::BoundedVec;
@@ -350,7 +350,7 @@ fn row<let L: u32, let N: u32, let W: u32>(
             let len = if !valid { 0 } else if real { REAL_TEXT } else if boolean { 1 } else { input.text.len() };
             let (text, fits) = exact_text::<W - 3, W>(BoundedVec::from_parts_unchecked(bytes, len), true);
             assert(!string | fits, "exact number range");
-            let key = if boolean { crate::term_key::computed_key(false, yes as u128, 0) }
+            let key = if boolean { crate::term_key::computed_key(false, yes as u128, 0).1 }
                 else if real { real_key } else { form.key };
             if valid { out[i] = literal(text, "http://www.w3.org/2001/XMLSchema#decimal".as_bytes(), key); }
         } else if (op == SINGLE) | (op == DOUBLE) {
@@ -402,8 +402,9 @@ fn string_cast<let L: u32>(
     let mut text: BoundedVec<u8, L + 32> = copy(value.text);
     if exact { text = exact_text::<L, L + 32>(value.text, false).0; }
     else if real {
-        text = copy(if usual { render::<32>(own.negative, own.mantissa, own.exponent, false, false) }
-            else { canonical::<32>(own) });
+        let spelling = if usual { whole(own.negative, own.mantissa, own.exponent) }
+            else { scientific(own.negative, own.mantissa, own.exponent) };
+        text = copy(if own.special { special::<32>(own) } else { spell(spelling) });
     } else if boolean {
         text = copy(BoundedVec::<u8, 5>::from_parts_unchecked(
             if yes { [116, 114, 117, 101, 0] } else { "false".as_bytes() }, if yes { 4 } else { 5 },
@@ -433,8 +434,11 @@ pub fn project<let R: u32, let L: u32, let N: u32, let W: u32>(
 // A small public table for the tests: every double lies in [1, 16) or is a
 // special value. The scale for exponent e is 2^(e - 54) * 10^17.
 fn one_binade() -> Scales {
-    let mut scales: Scales = [[762939453125, 137438953472, 617]; 2046];
-    for e in 1..4 { scales[1022 + e][1] = 137438953472 >> e as u64; }
+    let scale = |e: u64| crate::ops_number_format::pack_scale(762939453125, 137438953472 >> e, true);
+    let high: Field = 0x1000000000000000000000000000000;
+    // Exponent 0 is entry 1022, the first one of its pair.
+    let mut scales: Scales = [scale(0) + high * scale(1); 1023];
+    scales[512] = scale(2) + high * scale(3);
     scales
 }
 
