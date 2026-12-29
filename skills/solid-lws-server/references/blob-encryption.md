@@ -250,7 +250,8 @@ snapshot replacement in `fold_appends`. The HTTP job guard is per lifecycle.
 `Lifecycle::wait_for_crypt` waits for the background job. Once
 [`Drain::draining`](native-storage.md#drain-and-handover) resolves, call
 `Lifecycle::stop_crypt`. It ends the job before its next body, blob cleanup or key, and a
-later one does the rest.
+later one does the rest. Await it again at the start of the `compact` future, because
+`Drain::run` does not wait for the job.
 
 ## Protection boundary
 

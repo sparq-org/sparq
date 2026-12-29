@@ -189,6 +189,9 @@ shutdown, these limits apply in order:
 4. Listeners get ten seconds to close their connections: after the checkpoint
    in a drain, and from the start in an ordinary shutdown.
 
+With encryption, the checkpoint also waits for the key or body that key maintenance is
+working on. That can take a minute or more when the key service is slow.
+
 If admitted work is still running at the end, the process exits at once and logs
 it. It keeps the index locked until it is gone, so that work cannot write after a
 replacement takes over. An index update that reached the journal is recovered by
@@ -205,13 +208,13 @@ SPARQL POST path, including any mount prefix, or `None` when absent. Also set
 `LwsConfig::drain` (LWS) or `LdpState::drain` (Solid) to the same `Drain` so background
 maintenance stops at drain start. After binding call `ready(|| None)` or return the
 periodic task handle from that closure. Use `drain.clone().stopped()` for each graceful
-listener stop and await `drain.run(serving, signal, compact)`. Other work that must end
-before the checkpoint can wait for `drain.draining()`. The signal future yields `true`
-for handover and `false` for ordinary shutdown. The serving and checkpoint futures
-return the same result type. A host may also call `begin(true)` directly. If
-`unfinished()` is true after `run` returns, end the process while still holding a client
-clone. Otherwise drop all router and client clones at shutdown so the next owner can
-take the lock.
+listener stop and await `drain.run(serving, signal, compact)`. `run` does not know about
+other background work: stop it when `drain.draining()` resolves and wait for its end at
+the start of the `compact` future. The signal future yields `true` for handover and
+`false` for ordinary shutdown. The serving and checkpoint futures return the same result
+type. A host may also call `begin(true)` directly. If `unfinished()` is true after `run`
+returns, end the process while still holding a client clone. Otherwise drop all router
+and client clones at shutdown so the next owner can take the lock.
 
 ## Online snapshots
 
