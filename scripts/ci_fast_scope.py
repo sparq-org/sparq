@@ -74,7 +74,8 @@ NO_DOCTESTS = {"sparq-bench", "sparq-cli", "sparq-py"}
 #: they are what stands between a mistake in the tables here and a check that narrows
 #: itself. On the full tier they always run.
 GUARD_SUITES = ("scripts.tests.test_ci_fast_scope", "scripts.tests.test_path_ownership",
-                "scripts.tests.test_ci_exact_evaluator_paths")
+                "scripts.tests.test_ci_exact_evaluator_paths",
+                "scripts.tests.test_ci_new_failure")
 _GUARD_INPUTS = ("scripts/", ".github/workflows/", ".github/actions/")
 #: What the unsafe register and its count ratchet are derived from. Checked from the
 #: diff this selector already has, rather than from a second path filter reading a capped
@@ -604,7 +605,8 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
 
 #: What to run locally for a tier, printed by `--base`. One line per step the job runs.
 def _local_commands(values: dict[str, str]) -> list[str]:
-    out = []
+    out = ["python3 scripts/verify-paper-evidence.py",
+           "python3 scripts/rust-dependency-graphs.py locks  # if a Cargo.toml or Cargo.lock changed"]
     if values["clippy_any"] == "true":
         out.append(f"cargo clippy {values['clippy']} --all-targets -- -D warnings")
     if values["lws_saml"] == "true":
@@ -667,7 +669,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"affected: {' '.join(p.affected) or 'none'}")
     if args.base:
         print("\nrun locally:")
-        print("\n".join(f"  {line}" for line in _local_commands(values)) or "  nothing")
+        print("\n".join(f"  {line}" for line in _local_commands(values)))
         return 0
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
         fh.writelines(f"{key}={value}\n" for key, value in values.items())
