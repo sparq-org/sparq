@@ -150,13 +150,11 @@ jobs:
           key: bench-dbpsb-${{ runner.os }}-${{ hashFiles('bench/dbpsb/fetch.sh') }}
       - name: Build release binaries
         run: cargo build --release -p sparq-cli -p sparq-bench
-      # The full suite: the deterministic byte-count metrics (store/dict/wasm bytes) plus the
-      # timing suite. Results land in bench-results.json for every step below.
+      # One file carries timings, resource trends and the deterministic ratchets.
       - name: Run benchmarks
         run: bash scripts/ci-bench.sh 200000 bench-results.json
-      # HARD regression RATCHET on the gated metrics (store/dict bytes-per-{triple,term},
-      # store_bytes_per_triple_small, wasm_bundle_bytes = DETERMINISTIC byte counts; parse_ns_per_byte =
-      # TIMING, made noise-robust via best-of-N re-measure — see the Hard gate step below).
+      # The hard gate covers deterministic store, dictionary, saved index, allocation
+      # and wasm measurements. Peak heap, RSS and native binary size are trends.
       # github-action-benchmark's fail-on-alert is a single GLOBAL switch that would also trip on the noisy
       # wall-clock latencies, so it stays false (alert-comment only, below). This step is the TRUE gate.
       #
@@ -177,7 +175,9 @@ jobs:
         # missing-floor / deliberate-allow — and that improvements ratchet the floor DOWN while a one-off
         # noise-low does NOT. Catches a future edit that breaks the gate before it can silently let a
         # regression through.
-        run: python3 scripts/perf-gate.py --self-test
+        run: |
+          python3 scripts/perf-gate.py --self-test
+          python3 scripts/tests/test_bench_resources.py
       - name: Fetch previous benchmark series (for the noise-metric sustained-improvement check)
         id: prev_series
         # The committed floor lives in bench/perf-baseline.json (in this checkout) — the gate needs no

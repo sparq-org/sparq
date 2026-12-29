@@ -288,9 +288,10 @@ so none can shadow `ci-fast`.
 
 A merge does not start the suites themselves. It starts
 [`post-merge.yml`](../.github/workflows/post-merge.yml), which also has an hourly schedule
-(GitHub may start such a run late or skip it) and whose script, `scripts/post_merge_batch.py`, starts the suites listed in
-[`ci/post-merge.toml`](../ci/post-merge.toml) on `main`'s newest commit. The table gives each
-suite the paths it reads and the shortest time between two runs. A suite starts when both hold:
+(GitHub may start such a run late or skip it) and whose script, `scripts/post_merge_batch.py`,
+starts the suites listed in [`ci/post-merge.toml`](../ci/post-merge.toml) on `main`'s newest
+commit. The table gives each suite the paths it reads and the shortest time between two runs. A
+suite starts when both hold:
 
 - a file that matches its paths changed since the commit of its newest run on `main` that passed
   or failed, or that is still going;
