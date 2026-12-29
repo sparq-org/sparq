@@ -2231,6 +2231,8 @@ identities and resource IRIs by design (see the privacy-boundary note above).
 
 ## See also
 
+- [graph-explorer and graph-notebook](references/graph-explorer-and-notebook.md) — tested recipes
+  for the two tools against this server, and what does not work.
 - `serve` — the underlying `sparq-serve` generation-ring + sequenced group-commit writer
   (the concurrency primitives `router`/`AppState` wire up).
 - `engine` — `sparq-engine` query/ask/construct/describe + `QueryBudget` the server drives.
