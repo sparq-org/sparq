@@ -202,9 +202,10 @@ checking: for *every* byte buffer up to a small bound, the format validators ret
 never panic or read out of bounds, plus pure id-encoding invariants. The harnesses live behind
 `#[cfg(kani)]` in [`crates/sparq-core/src/dict.rs`](crates/sparq-core/src/dict.rs) and
 [`crates/sparq-vectors/src/store.rs`](crates/sparq-vectors/src/store.rs) (its header-block
-parsers in `spqv_provenance.rs` and `fingerprint.rs`); they deliberately target the mmap-*free* seam that the real mmap path delegates to. The vector-file proofs replace
-error formatting and the two header-block parsers with stubs that return any result; each of those
-parsers has its own proof.
+parsers in `spqv_provenance.rs` and `fingerprint.rs`); they deliberately
+target the mmap-*free* seam that the real mmap path delegates to. The proofs leave
+out error formatting and replace the standard library's UTF-8 check and the two vector-file
+header-block parsers with stubs that return any verdict; each of those parsers has its own proof.
 
 - **See it run:** [`kani.yml`](.github/workflows/kani.yml), nightly + on demand. Locally:
   `cargo kani -p <crate> <features> --harness <name>`, with each suite's `features` from
@@ -212,9 +213,8 @@ parsers has its own proof.
 - **Green means:** every harness verified exhaustively **within its bound** — the "no input in
   the bounded domain was missed" guarantee a fuzz corpus cannot give.
 - **Limits (important):** these are **bounded** proofs over small buffers, informational
-  (nightly, not a PR gate), and Kani cannot model mmap/file-I/O/FFI. At the time of writing the
-  two dictionary-validator harnesses exceed the lane's time budget and are honestly reported as
-  TIMEOUT (bead `sq-og8u8`). Kani complements, never replaces, the fuzz/oracle/ASan coverage.
+  (nightly, not a PR gate), and Kani cannot model mmap/file-I/O/FFI. Kani complements,
+  never replaces, the fuzz/oracle/ASan coverage.
 
 ## 7. Test-quality ratchets: coverage floors + mutation ceilings
 
