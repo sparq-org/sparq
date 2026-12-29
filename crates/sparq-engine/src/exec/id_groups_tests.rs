@@ -46,11 +46,11 @@ const PREFIXES: &str = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> PREFIX :
 /// Whether to walk the FULL (shape x size x member-kind) grid of the fold differential.
 ///
 /// Set `SPARQ_FULL_DIFFERENTIALS` to walk every combination. The suites that run after a
-/// merge set it; the pull-request check does not, because the third-order combinations are
-/// most of its cost. Unset, each (shape, size) pair runs against ONE member kind, rotated by
-/// `(shape + size) % kinds`. Every shape, every size and every kind still runs, and so
-/// does every PAIR of them: with six sizes and five kinds, a fixed shape's rotation covers
-/// all five kinds, and with seven shapes a fixed size's does too.
+/// merge set it; the pull-request check does not. Unset, the sizes above `SMALL`, which are
+/// nearly all of the cost, run against ONE member kind per shape, rotated by
+/// `(shape + size) % kinds`; every smaller size still runs against every kind.
+const SMALL: usize = 700;
+
 fn full_differential_grid() -> bool {
     std::env::var_os("SPARQ_FULL_DIFFERENTIALS").is_some_and(|v| !v.is_empty())
 }
@@ -132,9 +132,7 @@ fn id_folds_match_the_general_path() {
         let (_, group_vars, aggregates) =
             group(&format!("SELECT {AGGREGATES} WHERE {{ ?g ?h ?i . ?v ?w ?i }} {clause}"));
         for (z, &(n, spread)) in sizes.iter().enumerate() {
-            // Every kind against every shape and size on main; one rotated kind per
-            // (shape, size) pair otherwise — see `full_differential_grid`.
-            let picked = if full {
+            let picked = if full || n <= SMALL {
                 (0..one_kind.len()).collect::<Vec<_>>()
             } else {
                 vec![(s + z) % one_kind.len()]
@@ -157,7 +155,8 @@ fn id_folds_match_the_general_path() {
         }
     }
     // Non-vacuity, and that the walk visited exactly the grid its mode prescribes.
-    assert_eq!(cases, shapes.len() * sizes.len() * if full { one_kind.len() } else { 1 });
+    let per_size = |n: usize| if full || n <= SMALL { one_kind.len() } else { 1 };
+    assert_eq!(cases, shapes.len() * sizes.iter().map(|&(n, _)| per_size(n)).sum::<usize>());
     assert!(checked > if full { 10_000 } else { 2_000 }, "{checked} groups checked");
 }
 
@@ -170,7 +169,7 @@ fn large_inputs_match_the_general_path() {
     let small: Vec<Id> = pool.iter().copied().filter(|&id| dict::is_inline(id)).collect();
     let (_, group_vars, aggregates) = group(&format!("SELECT {AGGREGATES} WHERE {{ ?g ?v ?w }} GROUP BY ?g"));
     let mut rng = Rng(23);
-    for (groups, kinds) in [(1, &pool), (30, &pool), (4000, &small), (60_000, &pool)] {
+    for (groups, kinds) in [(1, &pool), (1, &small), (30, &pool), (4000, &small), (60_000, &pool)] {
         let rows = (0..60_000)
             .map(|i| {
                 let g = if groups == 60_000 { i } else { rng.below(groups) };
