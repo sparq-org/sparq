@@ -1,6 +1,7 @@
 #![allow(clippy::ignored_unit_patterns)]
 
 use crate::algebra::*;
+use crate::iri_resolution::has_scheme;
 use crate::query::*;
 use crate::term::*;
 use crate::update::*;
@@ -937,14 +938,11 @@ struct Selection {
     pub variables: SelectionVariables,
 }
 
-/// The variables of a GROUP BY, and the expressions among its conditions.
-type GroupBy = (Vec<Variable>, Vec<(Expression, Variable)>);
-
 #[expect(clippy::too_many_arguments)]
 fn build_select(
     select: Selection,
     r#where: GraphPattern,
-    mut group: Option<GroupBy>,
+    mut group: Option<Vec<(Expression, Option<Variable>)>>,
     having: Option<Expression>,
     order_by: Option<Vec<OrderExpression>>,
     offset_limit: Option<(usize, Option<usize>)>,
@@ -955,7 +953,7 @@ fn build_select(
     let mut with_aggregate = false;
 
     // Each GROUP BY and SELECT expression adds a level.
-    let group_expressions = group.as_ref().map_or(0, |(_, binds)| binds.len());
+    let group_expressions = group.iter().flatten().filter(|condition| !matches!(condition, (Expression::Variable(_), None))).count();
     let select_expressions = match &select.variables {
         SelectionVariables::Explicit(members) => {
             members.iter().filter(|m| matches!(m, SelectionMember::Expression(..))).count()
@@ -967,14 +965,33 @@ fn build_select(
     // GROUP BY
     let aggregates = state.aggregates.pop().unwrap_or_default().into_list();
     if group.is_none() && !aggregates.is_empty() {
-        group = Some((vec![], vec![]));
+        group = Some(vec![]);
     }
 
-    if let Some((clauses, binds)) = group {
-        for (expression, variable) in binds {
+    if let Some(conditions) = group {
+        // Apply the BIND scope rule in source order. An earlier bare key
+        // reserves its name, but a later read of a fresh alias is legal.
+        let mut visible = HashSet::new();
+        if conditions.iter().any(|(_, alias)| alias.is_some()) {
+            p.on_in_scope_variable(|v| {
+                visible.insert(v.clone());
+            });
+        }
+        let mut clauses = Vec::with_capacity(conditions.len());
+        for (expression, alias) in conditions {
+            if let (Expression::Variable(v), None) = (&expression, &alias) {
+                visible.insert(v.clone());
+                clauses.push(v.clone());
+                continue;
+            }
+            let key = alias.unwrap_or_else(variable);
+            if !visible.insert(key.clone()) {
+                return Err("GROUP BY is overriding an existing variable");
+            }
+            clauses.push(key.clone());
             p = GraphPattern::Extend {
                 inner: Box::new(p),
-                variable,
+                variable: key,
                 expression,
             };
         }
@@ -1801,11 +1818,19 @@ impl ParserState {
         Ok(())
     }
 
-    fn parse_iri(&self, iri: String) -> Result<Iri<String>, IriParseError> {
+    /// The length of the base IRI if `reference` is resolved against it, else zero.
+    fn base_length(&self, reference: &str) -> usize {
+        match &self.base_iri {
+            Some(base) if !has_scheme(reference) => base.as_str().len(),
+            _ => 0,
+        }
+    }
+
+    fn parse_iri(&self, iri: String) -> Option<Iri<String>> {
         if let Some(base_iri) = &self.base_iri {
-            base_iri.resolve(&iri)
+            crate::resolve_iri_reference(base_iri, &iri)
         } else {
-            Iri::parse(iri)
+            Iri::parse(iri).ok()
         }
     }
 
@@ -2156,19 +2181,7 @@ parser! {
             p
         }
 
-        rule GroupClause() -> GroupBy = i("GROUP") _ i("BY") _ c:GroupCondition_item()+ {
-            let mut projections: Vec<(Expression,Variable)> = Vec::new();
-            let clauses = c.into_iter().map(|(e, vo)| {
-                if let Expression::Variable(v) = e {
-                    v
-                } else {
-                    let v = vo.unwrap_or_else(variable);
-                    projections.push((e, v.clone()));
-                    v
-                }
-            }).collect();
-            (clauses, projections)
-        }
+        rule GroupClause() -> Vec<(Expression, Option<Variable>)> = i("GROUP") _ i("BY") _ c:GroupCondition_item()+ { c }
         rule GroupCondition_item() -> (Expression, Option<Variable>) = c:GroupCondition() _ { c }
 
         rule GroupCondition() -> (Expression, Option<Variable>) =
@@ -3544,8 +3557,13 @@ parser! {
         } / ANON() { anonymous_blank_node() }
 
         rule IRIREF() -> Iri<String> = "<" i:$((!['>'] [_])*) ">" {?
-            let iri = state.parse_iri(unescape_iriref(i)?).map_err(|_| "IRI parsing failed")?;
-            state.charge(iri.as_str().len().saturating_sub(i.len()))?;
+            let raw = unescape_iriref(i)?;
+            // A relative reference reads the whole base, even if dot segments or a path of its
+            // own leave little of it in the result.
+            let read = i.len().max(state.base_length(&raw));
+            state.charge(read - i.len())?;
+            let iri = state.parse_iri(raw).ok_or("IRI parsing failed")?;
+            state.charge(iri.as_str().len().saturating_sub(read))?;
             Ok(iri)
         }
 

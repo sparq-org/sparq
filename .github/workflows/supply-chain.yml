@@ -6,10 +6,10 @@
 # SBOM is generated ONCE and asserted twice. Artifacts: `sbom-cyclonedx` and
 # `sbom-js-cyclonedx`.
 #
-# WHEN: push to main, nightly (05:11 UTC; re-audits the unchanged graph for newly
-# disclosed advisories) and manual dispatch. It does not run on pull requests; the one
-# required PR check is ci-fast (docs/branch-protection.md). To check a dependency change
-# before merging: `gh workflow run supply-chain.yml --ref <branch>`.
+# WHEN: after merges, started by post-merge.yml (ci/post-merge.toml); nightly (05:11 UTC;
+# re-audits the unchanged graph for newly disclosed advisories); and manual dispatch. It
+# does not run on pull requests; the one required PR check is ci-fast
+# (docs/branch-protection.md). To check a dependency change before merging: `gh workflow run supply-chain.yml --ref <branch>`.
 #
 #   deny  : cargo-deny over advisories + bans + sources + licenses. ALL GATING
 #           (advisories un-degraded — sq-toze.2/GX-1; CVSS-4.0 blocker sq-q8de resolved).
@@ -20,8 +20,6 @@
 name: supply-chain
 
 on:
-  push:
-    branches: [main]
   schedule:
     - cron: "11 5 * * *"
   workflow_dispatch:
@@ -29,17 +27,17 @@ on:
 permissions:
   contents: read
 
-# The event is in the key so a scheduled run and a push to main never cancel each other.
+# The event is in the key so a nightly run and one after a merge never replace each other.
 concurrency:
   group: supply-chain-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   supply-chain-gates:
     name: supply-chain gates (deny + vet + SBOM + VEX + OpenSSF + js-sbom)
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-6' || format('{0}-supply-chain-gates', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-6' || format('{0}-supply-chain-gates', github.run_id) }}
       queue: max
     permissions:
       contents: read
