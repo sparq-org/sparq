@@ -7,8 +7,8 @@ mod fixtures;
 mod support;
 
 use fixtures::{
-    assert_engine, assert_execution_refused, assert_result_refused, dataset,
-    iri, FixtureEncoder, Workspace,
+    assert_engine, assert_execution_refused, assert_result_refused, dataset, iri, FixtureEncoder,
+    Workspace,
 };
 use sparq_zk_compose::driver::ProgramProver;
 use sparq_zk_query::{

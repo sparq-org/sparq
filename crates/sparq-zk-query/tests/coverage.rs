@@ -731,7 +731,7 @@ fn expression_family(fixture: &Value) -> Option<&'static str> {
         | "precision" | "bind-error" | "mixed" => "arithmetic",
         "group" | "group-key" | "group-promoted" => "grouping",
         "calendar" | "timestamp" => "temporal",
-        "casts" | "constructors" => "casts",
+        "casts" | "cast-decimal-wide" | "constructors" => "casts",
         "lexical" | "case" | "parts" => "strings",
         "search" | "private-selection" => "search",
         _ => panic!("unassigned expression case {id}"),

@@ -764,7 +764,11 @@ const IRI_RESOLUTIONS: &[(&str, &str, &str)] = &[
     ("https://h", "../x", "https://h/x"),
     ("https://h/a/../b/./c?q#f", "d", "https://h/b/d"),
     ("https://h/a/../b/./c?q#f", "?n", "https://h/a/../b/./c?n"),
-    ("https://h/a/b", "//o/a//./../b?x/../y#z/.", "https://o/a/b?x/../y#z/."),
+    (
+        "https://h/a/b",
+        "//o/a//./../b?x/../y#z/.",
+        "https://o/a/b?x/../y#z/.",
+    ),
     ("https://h/a/b", "//o/x/..?q", "https://o/?q"),
     ("https://h/a/b", "//o", "https://o"),
     ("https://h/a/b", "/../g/.", "https://h/g/"),

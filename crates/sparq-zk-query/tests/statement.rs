@@ -373,7 +373,12 @@ fn revealed_inputs_verify_signatures_and_reconstruct_ordered_padded_words() {
         .unwrap();
     assert_eq!(words[..words.len() - 4], exchanged[..words.len() - 4]);
     assert_ne!(words[words.len() - 4..], exchanged[words.len() - 4..]);
-    assert_ne!(words, layout.reconstruct_revealed(&plan, &statement, &envelope, &reversed).unwrap());
+    assert_ne!(
+        words,
+        layout
+            .reconstruct_revealed(&plan, &statement, &envelope, &reversed)
+            .unwrap()
+    );
     // Exact repeats can be refused before proof verification, even across a gap.
     let repeated = RevealedSignature {
         identifiers: identifiers("urn:method:c"),

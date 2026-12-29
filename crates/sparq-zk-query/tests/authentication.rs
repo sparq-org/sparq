@@ -2665,9 +2665,7 @@ fn canonical_envelope_executes_complete_private_evidence_and_policy_controls() {
         .execute(&revealed_input, "canonical_revealed")
         .unwrap();
     let honest = parse(&revealed_input);
-    let reject = |tag,
-                  changed: serde_json::Map<String, Value>,
-                  diagnostic| {
+    let reject = |tag, changed: serde_json::Map<String, Value>, diagnostic| {
         let error = driver.execute(&render(&changed), tag).expect_err(tag);
         assert!(
             error
@@ -2678,19 +2676,11 @@ fn canonical_envelope_executes_complete_private_evidence_and_policy_controls() {
     };
     let mut changed = honest.clone();
     change_field(&mut changed["t0"]["rows"][0][0]["enc"]);
-    reject(
-        "revealed_table",
-        changed,
-        "scan completeness or capacity",
-    );
+    reject("revealed_table", changed, "scan completeness or capacity");
 
     let mut changed = honest.clone();
     changed["result"] = json!(false);
-    reject(
-        "revealed_result",
-        changed,
-        "ASK result",
-    );
+    reject("revealed_result", changed, "ASK result");
 
     let mut changed = honest.clone();
     changed["request_digest"][0] = json!(8);
@@ -2710,11 +2700,7 @@ fn canonical_envelope_executes_complete_private_evidence_and_policy_controls() {
     changed["issuer_root"] = json!(sparq_zk_query::statement::hex(
         excluding_envelope.issuer_root
     ));
-    reject(
-        "revealed_issuer_root",
-        changed,
-        "issuer authorization set",
-    );
+    reject("revealed_issuer_root", changed, "issuer authorization set");
     let quads = oxttl::NQuadsParser::new()
         .for_slice(data[0].credential.document.as_bytes())
         .map(Result::unwrap)

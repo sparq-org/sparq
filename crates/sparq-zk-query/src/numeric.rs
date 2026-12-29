@@ -651,7 +651,10 @@ mod tests {
         check_digits(&wider, xsd::STRING.as_str()).unwrap();
         check_digits(&wider.replace("00", "0:"), double).unwrap();
         let text: Term = Literal::new_simple_literal(wider).into();
-        assert!(matches!(cast(Op::CastDouble, &text), Err(Error::Capacity(_))));
+        assert!(matches!(
+            cast(Op::CastDouble, &text),
+            Err(Error::Capacity(_))
+        ));
         assert_eq!(cast(Op::CastString, &text).unwrap(), Some(text.clone()));
     }
 }
