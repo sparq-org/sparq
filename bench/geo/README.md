@@ -105,9 +105,9 @@ reviewer-recognised real-world GeoSPARQL suite).
   rendering (`spatialF:nearby`) because standard `geof:distance`+`uom:metre` is non-executable on
   jena 5.4.0 (`research/gap-geo-2026-07.md` §6d). Non-topological queries count `COUNT(?ret)` over a
   `BIND`, so only rows where the function **evaluated** count — a real function-evaluation oracle.
-- **Oracle** — Both engines agreed on the selection and buffer counts in
-  `queries-geographica/expected-geographica.tsv`. The q19 count comes from the
-  original sparq cross-product run alone (issue #2756). The comparison withholds
+- **Oracle** — Both engines agreed on all counts in
+  `queries-geographica/expected-geographica.tsv`. For the q19 count the
+  comparator needs a longer `GG_TIMEOUT_S` than the default. The comparison withholds
   a sparq timing on a pin mismatch and a comparator timing on a live disagreement.
 - **sparq runner** — `bench_geo query <corpus.nt> <query.rq> [iters]` loads the
   unchanged corpus and builds a `GeoIndex` for the two layer predicates before

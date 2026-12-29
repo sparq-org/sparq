@@ -820,8 +820,8 @@ envelope = {
     "count_crosscheck": cross,
     "count_crosscheck_note": (
         "COUNTS-NOT-COORDINATES: only result-set SIZES are compared. "
-        "Both engines agreed on the pinned selection and buffer counts. "
-        "The q19 pin comes from the original sparq cross-product run. "
+        "Both engines agreed on all pinned counts. For q19 jena needs a "
+        "longer cap than the default. "
         "sparq timing requires "
         "sparq == expected; a jena timing requires jena == sparq (live). "
         "Disagreement is a recorded RESULT; the timing is withheld, never "
