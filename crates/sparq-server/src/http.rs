@@ -12543,6 +12543,68 @@ mod inline_probe_tests {
     }
 
     #[tokio::test]
+    async fn small_joins_leave_over_limit_requests_to_the_engine() {
+        use tower::ServiceExt;
+
+        let graph = Graph::load_str("<urn:s> <urn:p> 1, 2 .", "turtle").unwrap();
+        let bytes = 2 * size_of::<sparq_core::dict::Id>();
+        for (max_query_rows, max_query_bytes, fits) in [
+            (Some(2), None, true),
+            (Some(1), None, false),
+            (None, Some(bytes), true),
+            (None, Some(bytes - 1), false),
+        ] {
+            let config = ServerConfig {
+                max_query_rows,
+                max_query_bytes,
+                ..Default::default()
+            };
+            let app = router(AppState::with_config(graph.fork(), config));
+            for form in ["SELECT ?o WHERE", "ASK"] {
+                let text = format!("{form} {{ <urn:s> <urn:p> ?o }}");
+                let request = axum::http::Request::post("/sparql")
+                    .header(header::CONTENT_TYPE, "application/sparql-query")
+                    .body(axum::body::Body::from(text))
+                    .unwrap();
+                let run = async { app.clone().oneshot(request).await.unwrap() };
+                let response = if fits {
+                    check_inline(run).await
+                } else {
+                    run.await
+                };
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                if form == "ASK" {
+                    // The engine can answer from the index count without
+                    // building the two rows that the inline join needed.
+                    assert_eq!(status, StatusCode::OK);
+                    assert_eq!(body["boolean"], true);
+                } else if fits {
+                    assert_eq!(status, StatusCode::OK);
+                    let rows = body["results"]["bindings"].as_array().unwrap();
+                    let mut values: Vec<_> = rows
+                        .iter()
+                        .map(|r| r["o"]["value"].as_str().unwrap())
+                        .collect();
+                    values.sort_unstable();
+                    assert_eq!(values, ["1", "2"]);
+                } else {
+                    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+                    let knob = if max_query_rows.is_some() {
+                        "--max-query-rows"
+                    } else {
+                        "--max-query-bytes"
+                    };
+                    assert!(body["error"].as_str().unwrap().contains(knob), "{body}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn small_joins_still_require_admission_and_a_live_budget() {
         let graph = Graph::load_str(DATA, "nt").unwrap();
         let config = ServerConfig {
@@ -12690,7 +12752,7 @@ mod inline_probe_tests {
     }
 
     #[test]
-    fn inline_ask_declines_non_point_queries_and_pending_updates() {
+    fn inline_ask_declines_non_point_queries_and_sees_pending_deletions() {
         let mut graph = Graph::load_str(DATA, "nt").unwrap();
         for ask in [
             "ASK { ?s <urn:p> <urn:o> }",
@@ -12724,7 +12786,7 @@ mod inline_probe_tests {
             .unwrap()
             .map(|id| graph.dict().term(id));
         graph.remove_triple(s, p, o).unwrap();
-        assert!(!can_inline_ask(&graph, &query));
+        assert!(can_inline_ask(&graph, &query));
         assert!(!sparq_engine::ask_prepared(&graph, &query).unwrap());
     }
 

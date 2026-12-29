@@ -45,8 +45,7 @@ escapes, queries and fragments. A path that would start with `//` after
 merging without an authority is invalid. Under `BASE <urn:/x>`, `<.//y>`
 fails to parse and `IRI(".//y")` or `URI(".//y")` leaves a projected cell
 unbound. Explicit `<//y>` and `<urn://y>` both name `<urn://y>`.
-UPDATE resolves parsed IRI references, but its WHERE expressions do not
-yet receive the operation's BASE. Use absolute strings in those calls.
+UPDATE does the same with the BASE in force at each operation.
 For the same behavior in Rust, enable the default-off `sparq-core/iri-resolution`
 feature. It re-exports `spargebra::resolve_iri_reference` from the vendored
 SPARQL parser (`sparq-spargebra` starting with `0.4.7`).
@@ -119,7 +118,7 @@ indexes and an in-memory dictionary, including after reopening a store with
 all these sections loaded into memory. Check `g.store().has_overlay()` separately
 when scheduling point lookups against the base alone.
 For a uniqueness check, use the counts from `g.store().pred_stat(predicate_id)`
-only when `g.store().has_exact_pred_stats()` is true. Otherwise verify the keys
+only when `g.store().has_exact_pred_stat(predicate_id)` is true. Otherwise verify the keys
 in the scan. Exact counts alone do not rule out an unbound ID.
 
 ## Key APIs
@@ -193,7 +192,15 @@ The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_
   literals, so a few very wide rows or a huge computed literal is bounded where the row cap is
   blind. Both are coarse cooperative ceilings (checked at operator entry / per outer loop), a
   conservative LOWER bound on heap — not an exact RSS quota; whichever trips first aborts with
-  `query budget exceeded (max-rows|max-bytes)`. `with_cancel(Arc<AtomicBool>)` adds a cross-thread
+  `query budget exceeded (max-rows|max-bytes)`. If a faster plan exceeds a cap, the engine
+  retries once with the ordinary plan and returns that outcome. The deadline and cancellation
+  flag span both attempts. A limited query can do its work twice, so a query that once
+  finished close to its deadline can time out. With the `zk` recorder armed, a limited
+  query uses the ordinary plan from the start and records a single attempt. The same
+  plan applies to SERVICE and registered functions or aggregates, even inside EXISTS.
+  Built-ins and unary XSD casts still allow retries. Streaming output ends the retry window.
+  Tests can use `with_ordinary_plans(|| …)` to compare capped plans on the calling thread.
+  `with_cancel(Arc<AtomicBool>)` adds a cross-thread
   cancellation handle; a `Relaxed` store of `true` aborts cooperatively at the next coarse poll with
   `query budget exceeded (cancelled)`. `cancelled_by(flag)` creates an otherwise-unlimited budget.
 
@@ -303,8 +310,12 @@ An operation can end with `;` followed by new `PREFIX` or `BASE` declarations.
 For example, `BASE <http://a/> CLEAR GRAPH <g> ; BASE <b/> CLEAR GRAPH <g>`
 addresses `http://a/g` then `http://a/b/g`. Declarations stay in force until
 replaced. A trailing prologue is valid. A leading `;` or a later `VERSION` is
-a syntax error. Use absolute strings in update expressions such as `IRI("urn:o")`
-and `URI("urn:o")`.
+a syntax error. In each operation, `IRI("x")` and `URI("x")` use the base in
+scope there, including in prepared updates and rendered templates. Absolute
+IRIs keep their dot segments. Use `update.base_of(index)` to inspect the
+parsed base. When editing the algebra, keep `operation_bases` aligned with
+`operations` or leave it empty when all operations use `base_iri`.
+An empty pair of templates prints as `INSERT { }` before `WHERE` or `USING`.
 
 - `update(&Graph, &str) -> Result<Graph, String>` — returns a NEW graph (O(n) rebuild).
 - `update_in_place(&mut Graph, &str) -> Result<(), String>` — incremental delta-overlay, O(batch);
@@ -1240,21 +1251,20 @@ SPARQL Update `USING` identity behavior.
   side (`tests/antijoin_static_decline_differential.rs`). The `antijoin-static-decline` feature that
   used to gate this check is kept for existing manifests and has no effect.
 - **Id-level term-identity FILTER fast path** is the non-default `id-filter-fastpath` cargo feature
-  (bead `sq-7d3dj.30.11`). Compiled `=` and `!=` filters can compare non-literal columns
-  and IRI constants by ID. Subject and predicate positions qualify. A possible literal
+  (bead `sq-7d3dj.30.11`). Compiled `=` and `!=` filters can compare IRIs and blank nodes
+  by ID. Subject and predicate positions qualify. A possible literal or triple term
   binding in any branch rules out this shortcut. Equal bound IDs can also short-circuit
   equality for literals, with exceptions such as NaN. Distinct IDs of possible literals
   still go through value comparison, including numeric promotion.
   **Predicate-range widening (`sq-1ivw7`)** also admits object variables of constant predicates
-  when `Graph::predicate_has_literal_object` finds no literal in the current snapshot.
+  when the current snapshot contains only IRI and blank node objects for that predicate.
   A basic graph pattern without residual filters skips classification, including under ASK.
   A FILTER outside a GRAPH block cannot use the outer graph's predicate ranges to classify
   objects bound inside the block. A FILTER inside the block uses that graph's own ranges.
   **Opt-in comparison limits.** The ID comparison resolves IRI constants in the graph dictionary.
   An IRI bound only in the query-local vocabulary, such as a graph name, can therefore
-  fail to match the same IRI in a filter. Distinct RDF 1.2 triple terms in literal-free
-  columns compare by ID even when their objects have equal numeric values. Leave the
-  feature off when these comparisons need value semantics.
+  fail to match the same IRI in a filter. RDF 1.2 triple terms compare their objects
+  by value, so `1` and `1.0` compare equal there.
   **Snapshot soundness:** a prepared query in sparq is parse-only (`PreparedQuery` carries
   algebra, no plan); each evaluation borrows an immutable `&Graph` snapshot (a server request pins a
   generation), so the check is re-run against the LIVE graph every eval — an UPDATE inserting a
@@ -1298,8 +1308,11 @@ SPARQL Update `USING` identity behavior.
   can select directly from a large raw PSO range. A complete plain-string
   scan can record [block bounds](../data-formats/SKILL.md#plain-string-object-scans)
   for later scans. Inconclusive blocks still use full lexical comparisons.
-  Mixed objects use general selection. Working-set limits retain the original
-  intermediate row and byte checks.
+  Mixed objects use general selection. Row and byte limits count the retained
+  prefix, including OFFSET, at the width of the subject and object.
+- **Grouping a single triple pattern** can fold the index range directly on native
+  builds without `vectorized`. Row limits count groups. Byte limits also account for
+  the output width, group states, lookup table and computed terms.
 - **ASK / LIMIT first-solutions early exit through joins** is a DEFAULT-ON, semantics-preserving
   optimisation (bead `sq-7d3dj.30.8`; research/sp2bench-complex-shape-deficit.md §5). `ASK` is
   evaluated under an implicit `LIMIT 1`, and any `LIMIT k` (no ORDER BY / DISTINCT / aggregation
@@ -1383,9 +1396,11 @@ SPARQL Update `USING` identity behavior.
   eligible binary groups with at least three patterns. It minimizes the sum
   of estimated intermediate cardinalities (`Cout`) by default. For a star with a
   deadline or cancellation flag, the planner can also price leaf scans
-  and index lookups. This requires a common key, a pattern whose only
-  variable is that key, and no pending updates. At most one arm may lack
-  evidence of uniqueness on the key. The planner treats distinct subject
+  and index lookups. This requires a common key and a pattern whose only
+  variable is that key. With a budget, a large pending update set can defer
+  ordered reads to the ordinary plan. At most one arm may lack
+  evidence of uniqueness on the key. Pending changes to a predicate prevent
+  its saved counts from establishing uniqueness. The planner treats distinct subject
   counts as evidence only if the store has the PSO index. In parallel
   builds, an interruptible star with a leaf large enough for a parallel
   scan keeps `Cout` and the generic executor unless the smallest key-only
@@ -1439,17 +1454,43 @@ SPARQL Update `USING` identity behavior.
   both leaves need scans.
   Other connected inputs use a merge or hash join.
 
-  A deadline or cancellation flag alone allows indexed joins. The executor
+  A deadline, cancellation flag or row or byte limit allows indexed joins.
+  With a row or byte cap, the executor checks known projection counts before
+  copying rows and limits speculative reservations for chain probes. Merge and
+  hash joins in the indexed plan and direct merges of scan pairs check growing
+  results at their output width. The executor also checks each completed
+  intermediate at its own width. An indexed bind sizes the matches for each
+  key against the remaining allowance before copying them. For two
+  materialized inputs sorted on the same key, the indexed plan checks the
+  matching runs first. A large candidate product switches the join to hash
+  probing, which checks the limit for each probe row. Extra shared columns
+  still have to match. Direct join indexes and sparse maps count toward the
+  byte limit. Input charges cover the small membership bitmaps.
+
+  A grouped scan can maintain counts and inline integer sums per group.
+  When a fold lays out members it charges one ID per scanned row along
+  with its grouping storage. Under either cap, `GROUP_CONCAT` uses the
+  ordinary grouping path. For ordered strings the executor checks that
+  the range qualifies for top-k selection before choosing a capped scan.
+
+  If an eligible fast plan exceeds either cap, the executor starts over on
+  the ordinary path. Updates and nested budget scopes begin there. The executor
   checks the budget before choosing a fallback and before projection.
-  Bind joins and merges of materialized rows can also poll during large
-  groups. A worker that observes cancellation during
-  parallel hash probing or JSON serialization reports it even if the flag is
-  later cleared. Row or byte limits, evaluation-capacity checks,
-  FILTER, expression projection, VALUES, LIMIT or OFFSET keep the ordinary
-  execution path. With row or byte limits, merge and bind joins keep their
-  group boundary checks. At each check a row or byte failure takes priority
-  over a concurrent interruption. Nested groups and tracing also keep their
-  existing plans. A declined optimization leaves the original generic DP
+  A worker that observes cancellation during parallel hash probing or
+  JSON serialization reports it even if the flag is
+  later cleared.
+
+  Evaluation-capacity checks, tracing and modifiers such as `LIMIT` or
+  `OFFSET` exclude the plain root SELECT plan. A projection directly over
+  a connected conjunction of at least three patterns can still use a fast
+  projected join under a cap. It can select up to four variables. After
+  scan filters are pushed down, each remaining `FILTER` must use only
+  projected variables. A filter that needs another column or contains
+  `EXISTS` keeps the ordinary join. Projection expressions, `VALUES` and
+  modifiers between the projection and the join also keep the ordinary
+  join. On that path, merge and bind joins check row and byte limits at
+  group boundaries. At each check a row or byte failure takes priority
+  over a concurrent interruption. A declined optimization leaves the generic DP
   executor available. DP falls back to greedy GOO
   for fewer than three patterns, disconnected groups or exhausted enumeration
   budgets. Cyclic groups use Leapfrog Triejoin. DPhyp and interesting orders
@@ -1536,9 +1577,9 @@ SPARQL Update `USING` identity behavior.
   value stay distinct. A projected variable retains its stored term, e.g.
   `"1"^^xsd:boolean` when the constant was `true`. The algebra rewrite remains IRI-only.
   Both optimizations require mandatory equality conjuncts, filters without function calls or
-  EXISTS, no triple-term patterns, no row or byte budget, no strict numeric capacity or
-  temporal year range, and no proof trace. A deadline or cancellation flag alone keeps the
-  join, and the join polls it. Literal seeding declines correlated evaluation and constants
+  EXISTS, no triple-term patterns, no strict numeric capacity or temporal year range, and no
+  proof trace. The join charges a row or byte budget and polls a deadline or cancellation
+  flag. Literal seeding declines correlated evaluation and constants
   without a safe key, including floats and dates. ASK can probe from one anchor through a
   shared endpoint to the other anchor before evaluating both components. A candidate
   must pass SPARQL value comparison. A miss resumes the component plan because distinct
@@ -1581,24 +1622,20 @@ SPARQL Update `USING` identity behavior.
   let r3 = cache.get_or_eval_prepared(&graph, &q, version, &QueryBudget::unlimited())?; // miss (fresh)
   # Ok::<(), String>(())
   ```
-- **Experimental deletion projection caching** — opt in only on the
-  direct core dependency:
+- **First-use deletion projections** — enable on the direct core dependency with
 
   ```toml
   sparq-core = { version = "0.1", features = ["overlay-deleted-projections"] }
   ```
 
   Cargo unifies this feature for engine queries using that same core package.
-  No engine, CLI or runtime flag is required or added. It is off in default builds,
-  which keep linear deletion counting and no deletion-cache state. The experiment
-  sorts all tombstones on first use of each permutation; actual tombstone changes
-  invalidate projections, and concurrent first readers share a blocking initializer.
-  Each requested vector retains twelve bytes per tombstone plus capacity slack,
-  in addition to the hash set. Every live fork/snapshot copies initialized vectors;
-  retained generations multiply this cost. No cap or eviction is provided. Cold
-  reads and update/read cycles can regress; measure the intended workload using
-  `bench/overlay-count` before choosing this opt-in. No universal crossover or
-  canonical speedup is claimed.
+  A merge covering all deletions caches their order immediately. Otherwise
+  the default threshold is `ilog2(deletion_count)` passes per order. Sorting
+  a subset counts toward that threshold. The feature sets it to zero.
+  Concurrent readers share one initializer. Changing the deletion set resets
+  its projections and pass counts. Forks and snapshots share built projections
+  and copy the underlying update sets. Measure the intended workload with
+  `bench/overlay-count` to compare the two policies.
 - **Sharing one `Graph` across server threads** — a `sparq_core::Graph` (and its read-only
   `GraphSnapshot`) is **`Send + Sync`** (guaranteed by a compile-time assertion in `sparq-core`), so
   it can be shared across the async handlers of an axum/actix/tower server directly with

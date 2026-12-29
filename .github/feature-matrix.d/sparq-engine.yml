@@ -265,6 +265,13 @@
   features: "yannakakis"
   test: true
 
+# Under a row or byte limit a query may restart once on its ordinary plan. The prepass already
+# is that plan, so it must not ask for a restart. The test for this needs both features.
+- name: "sparq-engine (dp-planner,yannakakis)"
+  crate: "sparq-engine"
+  features: "dp-planner,yannakakis"
+  test: true
+
 # sq-7d3dj.30.14 (#1787): the `cluster-materialize` opt-in planner path gates ALL
 # of its code (`src/cluster.rs`, the `eval_bgp_binary` hook + `eval_bgp_cluster` in exec.rs)
 # and its tests — 6 in-src `cluster::tests` unit tests + the whole-file result-equivalence
@@ -326,6 +333,12 @@
 - name: "sparq-engine (value-join + explain-json)"
   crate: "sparq-engine"
   features: "value-join,explain-json"
+  test: true
+
+# Exercise capped plans with caller-supplied callbacks and local SERVICE.
+- name: "sparq-engine (limited plans)"
+  crate: "sparq-engine"
+  features: "algebra-rewrite,dp-planner,value-join,service-local,window-functions"
   test: true
 
 # Check filtered plans with the server planner and ID comparisons enabled.
