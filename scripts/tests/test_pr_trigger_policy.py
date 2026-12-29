@@ -697,8 +697,6 @@ class OneSideJob(unittest.TestCase):
         "steps.scope.outputs.docs != 'false'", "steps.scope.outputs.workflows != 'false'",
         "${{ !cancelled() && steps.scope.outputs.workflows != 'false' }}",
         "steps.scope.outputs.tools != 'false'",
-        "steps.scope.outputs.docs != 'false' || steps.scope.outputs.tools != 'false' "
-        "|| steps.scope.outputs.site != 'false'",
         "${{ !cancelled() && steps.scope.outputs.docs != 'false' }}",
         "${{ !cancelled() && github.event_name == 'pull_request' }}",
     }

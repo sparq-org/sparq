@@ -58,8 +58,8 @@ jobs:
       # ---- Tools, each only for the checks that use it ----
       # python3 and PyYAML are the runner image's, as in ci-fast.yml. A suite that finds no
       # PyYAML in CI fails (scripts/tests/_yaml_seam.py).
+      # No condition: some suites start node from Python, so the list does not show who needs it.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: steps.scope.outputs.docs != 'false' || steps.scope.outputs.tools != 'false' || steps.scope.outputs.site != 'false'
         with:
           node-version: 22
       - name: Install tomlkit (for test_publish_strip.py)

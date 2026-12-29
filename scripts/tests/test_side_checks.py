@@ -46,7 +46,6 @@ TOOLS = {
     "lychee": r"(?m)^lychee |command -v lychee|side_checks\.py external-links",
     "actionlint": r"(?m)^ *actionlint -",
     "tomlkit": r"(?i)needs tomlkit",
-    "setup-node": r"(?m)^(node|npx) |command -v node|side_checks\.py markdownlint",
 }
 
 
@@ -347,7 +346,8 @@ class TheRealList(unittest.TestCase):
     def test_the_steps_read_only_outputs_that_plan_writes(self):
         text = _side_checks.WORKFLOW.read_text(encoding="utf-8")
         read = re.findall(r"steps\.scope\.outputs\.(\w+)", text)
-        self.assertEqual(set(read), set(side_checks.SETS) - {"deletions"})
+        self.assertLessEqual({"docs", "tools", "workflows"}, set(read))
+        self.assertLessEqual(set(read), set(side_checks.SETS))
 
     def test_a_tool_is_installed_for_each_command_that_uses_it(self):
         def outputs(step) -> set[str]:
@@ -360,10 +360,12 @@ class TheRealList(unittest.TestCase):
                                       if f.is_file() and f != own)])
 
         steps = DOC["jobs"]["quick-gates"]["steps"]
+        # Suites start node from Python, where no pattern finds it.
+        [node] = [step for step in steps if "setup-node" in step.get("uses", "")]
+        self.assertNotIn("if", node)
         for tool, use in TOOLS.items():
-            [at] = [i for i, step in enumerate(steps) if tool in (
-                step.get("uses", "") if "-" in tool else step.get("name", "")).split("@")[0]
-                and "nstall" in step.get("name", "Install")]
+            [at] = [i for i, step in enumerate(steps)
+                    if re.match(rf"Install .*\b{tool}\b", step.get("name", ""))]
             # None: whatever the change.
             users = {c.line: None if c.needs is None else set(c.needs)
                      for c in LIST if re.search(use, text_of(c.line))}
