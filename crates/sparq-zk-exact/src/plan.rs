@@ -1312,7 +1312,7 @@ impl<'a> Compiler<'a> {
             F::GroupConcat { .. } => 129 + rows * 8,
             _ => 1,
         };
-        self.charge(candidates * work)?;
+        self.charge(candidates.saturating_mul(work))?;
         if aggregate.distinct {
             self.charge(rows * rows)?;
         }
@@ -1931,54 +1931,147 @@ impl Node {
         }
     }
 }
+/// What an expression can depend on.
+enum Mention<'a> {
+    Variable(Var),
+    /// The plan of an EXISTS.
+    Plan(&'a Node),
+}
 impl Expr {
     fn reads(&self, set: &mut BTreeSet<usize>) {
+        self.nested(&mut |n| set.extend(&n.reads));
+    }
+    fn nested(&self, f: &mut dyn FnMut(&Node)) {
+        self.mentions(&mut |m| {
+            if let Mention::Plan(n) = m {
+                f(n);
+            }
+        });
+    }
+    fn mentions(&self, f: &mut dyn FnMut(Mention<'_>)) {
         match self {
-            Self::Truth(t) => t.reads(set),
-            Self::Plus(a) => a.reads(set),
+            Self::Truth(t) => t.mentions(f),
+            Self::Plus(a) => a.mentions(f),
             Self::If(t, a, b) => {
-                t.reads(set);
-                a.reads(set);
-                b.reads(set);
+                t.mentions(f);
+                a.mentions(f);
+                b.mentions(f);
             }
             Self::Coalesce(args) | Self::Call(_, args) => {
                 for a in args {
-                    a.reads(set);
+                    a.mentions(f);
                 }
             }
             Self::Math(_, a, b, _) => {
-                a.reads(set);
-                b.reads(set);
+                a.mentions(f);
+                b.mentions(f);
             }
-            Self::Term(_) => (),
+            Self::Term(Atom::Var(v)) => f(Mention::Variable(*v)),
+            Self::Term(Atom::Param(_)) => (),
         }
     }
 }
 impl Test {
     fn reads(&self, set: &mut BTreeSet<usize>) {
-        match self {
-            Self::Not(a) => a.reads(set),
-            Self::And(a, b) | Self::Or(a, b) => {
-                a.reads(set);
-                b.reads(set);
+        self.nested(&mut |n| set.extend(&n.reads));
+    }
+    fn nested(&self, f: &mut dyn FnMut(&Node)) {
+        self.mentions(&mut |m| {
+            if let Mention::Plan(n) = m {
+                f(n);
             }
-            Self::Exists(n) => set.extend(&n.reads),
+        });
+    }
+    fn mentions(&self, f: &mut dyn FnMut(Mention<'_>)) {
+        match self {
+            Self::Not(a) => a.mentions(f),
+            Self::And(a, b) | Self::Or(a, b) => {
+                a.mentions(f);
+                b.mentions(f);
+            }
+            Self::Exists(n) => f(Mention::Plan(n)),
             Self::Compare(_, a, b) => {
-                a.reads(set);
-                b.reads(set);
+                a.mentions(f);
+                b.mentions(f);
             }
             Self::In(a, items) => {
-                a.reads(set);
+                a.mentions(f);
                 for x in items {
-                    x.reads(set);
+                    x.mentions(f);
                 }
             }
-            Self::Ebv(a) => a.reads(set),
+            Self::Ebv(a) => a.mentions(f),
+            Self::Bound(v) => f(Mention::Variable(*v)),
+        }
+    }
+    /// The variables the test depends on, unless it evaluates another plan.
+    fn variables(&self) -> Option<Scope> {
+        let mut set = Some(Scope::new());
+        self.mentions(&mut |m| match m {
+            Mention::Variable(v) => {
+                if let Some(set) = &mut set {
+                    set.insert(v);
+                }
+            }
+            Mention::Plan(_) => set = None,
+        });
+        set
+    }
+}
+impl Node {
+    /// Pages of the default graph whose repeated triples can change the
+    /// result. The rows of several credentials merge into one set of triples,
+    /// so a scan has to skip the copies when `bag` holds: something above
+    /// counts, ranks or releases its rows. Where only the existence of a row
+    /// matters, a copy of a row changes nothing.
+    fn counted(&self, bag: bool, set: &mut BTreeSet<usize>) {
+        let mut nested = |n: &Node| n.counted(false, set);
+        match &self.op {
+            Op::Binary(Binary::Optional(Some(t)), ..) | Op::Filter(t, _) => t.nested(&mut nested),
+            Op::Extend(_, e, _) => e.nested(&mut nested),
+            Op::Order(keys, _) => keys.iter().for_each(|(e, _)| e.nested(&mut nested)),
+            Op::Group(_, aggs, _) => {
+                let args = aggs.iter().filter_map(|a| a.arg.as_ref());
+                args.for_each(|e| e.nested(&mut nested));
+            }
             _ => (),
+        }
+        match &self.op {
+            Op::Values(_) => (),
+            // One named graph is one credential, whose rows are distinct.
+            Op::Graph(..) => (),
+            Op::Scan(page, _) => {
+                if bag {
+                    set.insert(*page);
+                }
+            }
+            Op::Binary(kind, a, b) => {
+                a.counted(bag, set);
+                b.counted(bag && !matches!(kind, Binary::Semi | Binary::Minus), set);
+            }
+            Op::Filter(_, a) | Op::Project(a) | Op::Hide(_, _, a) | Op::Extend(_, _, a) => {
+                a.counted(bag, set)
+            }
+            // The first of equal rows survives. With an order its rank would
+            // count the copies.
+            Op::Distinct(rank, a) => a.counted(rank.is_some() || a.order().is_some(), set),
+            Op::Order(_, a) | Op::Slice(_, _, _, a) | Op::Group(_, _, a) | Op::Construct(_, a) => {
+                a.counted(true, set)
+            }
+            Op::Closure(.., edge) => {
+                edge.counted(true, set);
+                set.insert(0);
+            }
         }
     }
 }
 impl Program {
+    /// See [`Node::counted`]. ASK observes only whether a row exists.
+    fn counted(&self) -> BTreeSet<usize> {
+        let mut set = BTreeSet::new();
+        self.root.counted(!self.ask(), &mut set);
+        set
+    }
     pub(crate) fn ordered_result(&self) -> bool {
         self.ordered
             || self.public_order.is_some()

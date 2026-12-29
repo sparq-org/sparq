@@ -560,7 +560,7 @@ mod tests {
 
     #[test]
     fn cr4_existential_traversal() {
-        // The spike §1.3 counterexample: A ⊑ ∃r.B, B ⊑ C, ∃r.C ⊑ D ⊨ A ⊑ D. RL CANNOT do this.
+        // CR4 derives A ⊑ D. With both restrictions present, RL reaches it via scm-svf1 too.
         let ttl = format!(
             "{PRE}
              :A rdfs:subClassOf [ owl:onProperty :r ; owl:someValuesFrom :B ] .

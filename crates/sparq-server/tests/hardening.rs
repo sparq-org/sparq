@@ -221,6 +221,29 @@ async fn max_results_refuses_with_413() {
 // applied on EVERY query form (not just the SELECT projection), → honest 413.
 // ---------------------------------------------------------------------------
 
+/// An equality between two groups must fit the cap with its inputs and output, not with their
+/// cross product.
+#[cfg(feature = "value-join")]
+#[tokio::test]
+async fn max_query_rows_admits_a_value_join_smaller_than_its_product() {
+    let query =
+        "SELECT ?s ?t WHERE { ?s <http://ex/age> ?a . ?t <http://ex/age> ?b FILTER(?a = ?b) }";
+    for (cap, status) in [(3, 200), (2, 413)] {
+        let config = ServerConfig {
+            max_query_rows: Some(cap),
+            ..ServerConfig::default()
+        };
+        let base = spawn_with(DATA, config).await;
+        let resp = client()
+            .get(format!("{base}/sparql"))
+            .query(&[("query", query)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), status, "cap {cap}");
+    }
+}
+
 #[tokio::test]
 async fn max_query_rows_caps_every_form() {
     // 3 ex:age triples. A cap of 2 must trip on the SELECT working set AND on a CONSTRUCT,

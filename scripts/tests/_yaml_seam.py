@@ -50,3 +50,22 @@ def yaml_or_local_skip(whole_file: bool = True):
         # The same safe loader, in C. These suites parse every workflow over and over.
         yaml.safe_load = functools.partial(yaml.load, Loader=yaml.CSafeLoader)
     return yaml
+
+
+def workflow_paths(directory):
+    """Enumerate both workflow extensions, including new files in a local checkout."""
+    return (p for p in sorted(directory.iterdir()) if p.suffix in (".yml", ".yaml"))
+
+
+def workflow_loader(yaml):
+    """Use SafeLoader, but refuse mappings where a later key hides an earlier one."""
+    class UniqueKeysLoader(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            mapping = super().construct_mapping(node, deep=deep)
+            if len(mapping) != len(node.value):
+                raise yaml.constructor.ConstructorError(
+                    None, None, "duplicate mapping key", node.start_mark
+                )
+            return mapping
+
+    return UniqueKeysLoader
