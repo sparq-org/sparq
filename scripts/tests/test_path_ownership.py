@@ -3,9 +3,9 @@
 # out-of-crate-input audit (bead sq-fmx4u.2, epic sq-fmx4u).
 #
 # Covers the design §4 acceptance criteria:
-#   * map-validity: every `crates` name is a live member, every pattern root
-#     exists OR is a FETCHED/GENERATED suite (allowlist, #1392 — not brittle on
-#     a clean clone);
+#   * map-validity: a `crates` name that is no live member and a pattern root that
+#     neither exists nor is a FETCHED/GENERATED suite (allowlist, #1392 — not brittle
+#     on a clean clone) are reported;
 #   * the [triggers] mirror stays == ci_select._FULL_TRIGGERS (drift guard);
 #   * one test per §4.1 trigger class => mode=full (the map cannot shadow a
 #     trigger);
@@ -13,8 +13,8 @@
 #     matches a trigger path);
 #   * NEGATIVE: an AGENTS.md / skills/** change SELECTS sparq-kb (not skipped);
 #   * the audit itself: mapped/unmapped/cross-crate/acknowledged/safe-read/stale
-#     classification, plus a live audit of the REAL workspace (self-skips when
-#     cargo metadata is unavailable, so the suite never REQUIRES a live cargo).
+#     classification. The audit of the REAL workspace is a step of ci-fast.yml and
+#     ci-main.yml.
 #
 # Disjoint from bead .1's files: this module imports ci_select.py + the sibling
 # ci_audit_inputs.py; it edits neither.
@@ -23,10 +23,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
-import shutil
-import subprocess
 import sys
 import tempfile
 import tomllib
@@ -110,30 +110,45 @@ _TRIGGER_PATHS = {
 
 
 class MapValidityTests(unittest.TestCase):
-    """Every crates name is a live member; every pattern root exists or is fetched."""
+    """Every crate the map names is a member; every pattern root exists or is fetched.
 
-    def _members(self):
-        # Prefer real cargo metadata; fall back to the on-disk crate names so the
-        # test stays hermetic when cargo is unavailable.
-        if shutil.which("cargo") is not None:
-            try:
-                out = subprocess.run(
-                    ["cargo", "metadata", "--no-deps", "--format-version", "1"],
-                    cwd=str(REPO_ROOT), check=True, capture_output=True, text=True, timeout=180,
-                )
-                ws = cs.parse_workspace(json.loads(out.stdout))
-                return ws.members
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError):
-                pass
-        return set(audit.enumerate_crates(str(REPO_ROOT)).values())
+    `ci_audit_inputs.py --map-only` holds the shipped map to that, in ci-fast. This holds it to
+    finding each way to be wrong.
+    """
 
-    def test_map_is_valid_against_real_workspace(self):
-        entries = _real_map_entries()
-        self.assertTrue(entries, "the map should ship at least the audited entries")
-        allow = audit.fetched_roots(str(REPO_ROOT))
-        problems = cs.validate_map(entries, self._members(),
-                                   known_generated_roots=allow, repo_root=str(REPO_ROOT))
-        self.assertEqual(problems, [], f"map-validity problems: {problems}")
+    def _problems(self, map_text, members=("a",)):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("a", "gone-from-the-workspace"):
+                (root / "crates" / name).mkdir(parents=True)
+                (root / "crates" / name / "Cargo.toml").write_text(f'[package]\nname = "sparq-{name}"\n')
+            (root / "Cargo.toml").write_text(
+                f"[workspace]\nmembers = {json.dumps([f'crates/{m}' for m in members])}\n")
+            (root / "scripts").mkdir()
+            (root / "scripts/fetch-suite.sh").write_text("dest=tests/fetched\n")
+            (root / "ci").mkdir()
+            (root / "ci/path-ownership.toml").write_text(map_text)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = audit.main(["--repo-root", tmp, "--map-only"])
+            faults = [line for line in out.getvalue().splitlines() if line.startswith("  - ")]
+            self.assertEqual(code, 1 if faults else 0, out.getvalue())
+            return faults
+
+    def test_a_map_that_names_what_is_there_is_valid(self):
+        self.assertEqual(self._problems(
+            '[[map]]\npattern = "crates/a/**"\nreaders = ["sparq-a"]\n'
+            '[[map]]\npattern = "tests/fetched/**"\ncrates = ["sparq-a"]\n'), [])
+
+    def test_each_name_that_is_not_there_is_reported(self):
+        for entry, expected in (
+                ('pattern = "docs/gone/**"\nsafe = true', "'docs/gone' does not exist"),
+                ('pattern = "ci/**"\ncrates = ["sparq-b"]', "unknown crate 'sparq-b'"),
+                ('pattern = "ci/**"\nreaders = ["sparq-b"]', "unknown readers crate 'sparq-b'"),
+                ('pattern = "ci/**"\ncrates = ["sparq-gone-from-the-workspace"]', "unknown crate")):
+            with self.subTest(entry):
+                [fault] = self._problems(f"[[map]]\n{entry}\n")
+                self.assertIn(expected, fault)
 
     def test_fetched_allowlist_covers_missing_roots(self):
         # The two fetched suites the map references must be in the allowlist so
@@ -141,12 +156,6 @@ class MapValidityTests(unittest.TestCase):
         allow = audit.fetched_roots(str(REPO_ROOT))
         self.assertIn("tests/w3c", allow)
         self.assertIn("tests/odrl-test-suite", allow)
-
-    def test_every_crates_name_is_a_real_member(self):
-        members = self._members()
-        for e in _real_map_entries():
-            for c in e.get("crates", []) or []:
-                self.assertIn(c, members, f"map references unknown crate {c!r}")
 
     def test_query_catalogue_change_is_attributed_to_every_reader(self):
         entries = _real_map_entries()
@@ -391,12 +400,6 @@ class AdditionalReadersMapTests(unittest.TestCase):
                 "include_str! of the secprop vocabulary is back (sq-3705)",
             )
 
-    def test_every_readers_name_is_a_real_member(self):
-        members = MapValidityTests()._members()
-        for e in _real_map_entries():
-            for c in e.get("readers", []) or []:
-                self.assertIn(c, members, f"map references unknown reader crate {c!r}")
-
     def test_additional_readers_resolves_the_residual_path(self):
         entries = _real_map_entries()
         self.assertIn(
@@ -612,36 +615,28 @@ class RootLiteralScanTests(unittest.TestCase):
         self.assertFalse({r for r in found if r[1] != "crates/crate-a"}, found)
 
 
-class RealWorkspaceAuditTests(unittest.TestCase):
-    """Live audit of the REAL workspace: the shipped map must fully cover it."""
+class CommandLineTests(unittest.TestCase):
+    """The audit of the real workspace is a step of ci-fast.yml and ci-main.yml. This is its
+    exit code over a small one."""
 
-    @classmethod
-    def setUpClass(cls):
-        cls.meta = None
-        if shutil.which("cargo") is None:
-            return
-        try:
-            out = subprocess.run(
-                ["cargo", "metadata", "--format-version", "1"],
-                cwd=str(REPO_ROOT), check=True, capture_output=True, text=True, timeout=300,
-            )
-            cls.meta = json.loads(out.stdout)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError):
-            cls.meta = None
-
-    def setUp(self):
-        if self.meta is None:
-            self.skipTest("cargo metadata unavailable (hermetic skip)")
-
-    def test_real_workspace_audit_passes(self):
-        result = audit.run_audit(str(REPO_ROOT), str(MAP_FILE), self.meta)
-        self.assertTrue(
-            result.ok,
-            "out-of-crate-input audit found UNCOVERED inputs — complete the map "
-            "or acknowledge a residual:\n" + "\n".join(result.findings),
-        )
-        # Sanity: the shipped map is actually doing work (not vacuously empty).
-        self.assertGreater(len(result.covered), 5)
+    def test_only_an_audit_that_saw_a_covered_read_passes(self):
+        meta = {"workspace_root": "/repo", "packages": [_pkg("crate-a")],
+                "workspace_members": [_pkg("crate-a")["id"]]}
+        for source, entry, code in (
+                ('include_str!("../../../data/x.ttl");', 'pattern = "data/**"\ncrates = ["crate-a"]', 0),
+                ('include_str!("../../../data/x.ttl");', 'pattern = "other/**"\nsafe = true', 1),
+                ("fn f() {}", 'pattern = "data/**"\ncrates = ["crate-a"]', 1)):
+            with self.subTest(source=source, entry=entry), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for path, text in (("crates/crate-a/Cargo.toml", 'name = "crate-a"\n'),
+                                   ("crates/crate-a/src/lib.rs", source), ("data/x.ttl", ""),
+                                   ("ci/path-ownership.toml", f"[[map]]\n{entry}\n"),
+                                   ("meta.json", json.dumps(meta))):
+                    (root / path).parent.mkdir(parents=True, exist_ok=True)
+                    (root / path).write_text(text)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    got = audit.main(["--repo-root", tmp, "--metadata-file", str(root / "meta.json")])
+                self.assertEqual(got, code)
 
 
 if __name__ == "__main__":
