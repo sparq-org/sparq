@@ -138,6 +138,20 @@ fn every_static_rule_refuses_the_document() {
             format!("_:p a solid:InsertDeletePatch; {ok}; solid:where _:w."),
         ),
         (
+            "where is a blank node whose label is a large number",
+            format!(
+                "_:p a solid:InsertDeletePatch; {ok}; solid:where _:a1b2c3d4e5f60718293a4b5c6d7e8f90."
+            ),
+        ),
+        (
+            "where is a path",
+            format!("_:p a solid:InsertDeletePatch; {ok}; solid:where :a!:b."),
+        ),
+        (
+            "where is a longer path",
+            format!("_:p a solid:InsertDeletePatch; {ok}; solid:where :a!:b^:c."),
+        ),
+        (
             "where is a blank node with a label that is a number",
             format!("_:p a solid:InsertDeletePatch; {ok}; solid:where _:f."),
         ),

@@ -1,7 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use oxrdf::{BlankNode, GraphName, NamedOrBlankNode, Term, Triple, Variable};
@@ -116,15 +116,19 @@ pub fn parse(document: &[u8], base: Option<&str>) -> Result<N3Patch, PatchError>
         quads.push(quad);
     }
 
-    // `[ … ]` and `( … )` are blank nodes too, and what they say is in the default graph.
-    let described: HashSet<&BlankNode> = quads
-        .iter()
-        .filter(|q| q.graph_name.is_default_graph())
-        .filter_map(|q| match &q.subject {
-            N3Term::BlankNode(b) => Some(b),
-            _ => None,
-        })
-        .collect();
+    // `[ … ]`, `( … )` and a path `:a!:b` are blank nodes too, and the triples that describe them
+    // are in the default graph. A formula is in one triple there: the one that states its role.
+    let mut mentions: HashMap<&BlankNode, usize> = HashMap::new();
+    for q in quads.iter().filter(|q| q.graph_name.is_default_graph()) {
+        for term in [&q.subject, &q.object] {
+            if let N3Term::BlankNode(b) = term {
+                *mentions.entry(b).or_default() += 1;
+            }
+        }
+    }
+    // The name of a formula is the parser's own, so the document does not have it as a label.
+    let text = std::str::from_utf8(document).map_err(|e| PatchError::Syntax(e.to_string()))?;
+    let labelled = |b: &BlankNode| text.contains(&format!("_:{}", b.as_str()));
     let mut patch: Option<&N3Term> = None;
     let mut typed = false;
     let (mut inserts, mut deletes, mut conditions) = (None, None, None);
@@ -165,10 +169,7 @@ pub fn parse(document: &[u8], base: Option<&str>) -> Result<N3Patch, PatchError>
                     "solid:inserts/deletes/where object must be a formula",
                 ));
             };
-            // The parser names a formula with a random number of 128 bits. A label from the document
-            // is no number, or a small one: `_:f` reads as 15.
-            let id = graph.as_ref().unique_id();
-            if id.is_none_or(|id| id >> 64 == 0) || described.contains(graph) {
+            if mentions.get(graph) != Some(&1) || labelled(graph) {
                 return Err(PatchError::Invalid(
                     "solid:inserts/deletes/where object must be a formula",
                 ));
