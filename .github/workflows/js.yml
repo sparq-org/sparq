@@ -132,6 +132,13 @@ jobs:
       - uses: ./.github/actions/wasm-bundle
         with:
           bundle: web
+      # sq-jpki — @sparq/client re-exports the wasm-pack GENERATED `Store` surface from the TRACKED
+      # copy `packages/sparq-client/src/generated/sparq_wasm.d.ts`. Assert that copy is
+      # BYTE-IDENTICAL to the bundle's, so a binding change that was not re-synced
+      # (`npm run sync:wasm-types`) fails here instead of drifting from the engine.
+      - name: "@sparq/client tracked wasm d.ts byte-identical to the built one"
+        working-directory: packages/sparq-client
+        run: npm run check:wasm-types
       - uses: ./.github/actions/wasm-bundle
         with:
           bundle: node

@@ -19,7 +19,7 @@ the generated d.ts has to be checked in — hence this tracked file.
 
 ## Keeping it honest (no silent drift)
 
-`npm run check:wasm-types` (`scripts/check-wasm-types.mjs`, wired into the `gui.yml` `gui-app`
+`npm run check:wasm-types` (`scripts/check-wasm-types.mjs`, wired into the `js.yml` `js`
 job, which has the bundle) asserts this tracked copy is **byte-identical** to the built
 `js/wasm/sparq_wasm.d.ts`. A binding change that is not
 re-synced here therefore fails CI rather than rotting silently. The older

@@ -108,6 +108,25 @@ class Key(unittest.TestCase):
         with self.assertRaises(SystemExit):
             wasm_bundle.uncovered(self.root, "web", "elsewhere: /registry/a.rs")
 
+    def test_an_include_that_leaves_its_crate_is_reported(self) -> None:
+        """cargo writes the path as the source spelled it, so it starts inside a covered crate."""
+        read = f"{self.root}/target/a.wasm: {self.root}/crates/deep/src"
+        for spelled, expected in (
+            ("../../../data/table.ttl", ["data/table.ttl"]),
+            ("../../shared-other/src/lib.rs", ["crates/shared-other/src/lib.rs"]),
+            ("../../shared/src/lib.rs", []),
+            ("../README.md", []),
+        ):
+            with self.subTest(spelled=spelled):
+                self.assertEqual(
+                    wasm_bundle.uncovered(self.root, "web", f"{read}/{spelled}"), expected
+                )
+        self.write("data/table.ttl", "")
+        (self.root / "crates/deep/table.ttl").symlink_to("../../data/table.ttl")
+        self.assertEqual(
+            wasm_bundle.uncovered(self.root, "web", f"{read}/../table.ttl"), ["data/table.ttl"]
+        )
+
 
 class Wiring(unittest.TestCase):
     def test_every_bundle_names_a_real_build(self) -> None:
@@ -146,9 +165,12 @@ class Wiring(unittest.TestCase):
                     if step.get("uses") == ACTION:
                         self.assertIn(step["with"]["bundle"], wasm_bundle.BUNDLES)
                         used.setdefault(path.name, set()).add(step["with"]["bundle"])
-        # js.yml is the lane that tests every published bundle.
+        # js.yml is the lane that tests every published bundle, and runs on every push to main.
+        steps = yaml.safe_load((ROOT / ".github/workflows/js.yml").read_text())["jobs"]["js"]["steps"]
+        web = next(i for i, step in enumerate(steps) if step.get("with") == {"bundle": "web"})
+        self.assertIn("npm run check:wasm-types", [step.get("run") for step in steps[web:]])
         self.assertEqual(used["js.yml"], {"web", "node", "dl", "eye", "lws"})
-        # What is published or released is always built from source in that run.
+        # A package published or released is always built from source in that run.
         self.assertFalse({"publish.yml", "release.yml"} & used.keys())
 
 

@@ -1,7 +1,8 @@
 name: wasm bundle
 description: >-
   Provide one browser bundle, built by the package's own npm script, from an exact cache of its
-  content or by building it. Not for publish or release lanes, which always build.
+  content or by building it. Not for package publishing or releases, which always
+  build.
 inputs:
   bundle:
     description: A name in scripts/wasm_bundle.py's BUNDLES.

@@ -15,7 +15,7 @@ import hashlib
 import subprocess
 import sys
 import tomllib
-from os.path import normpath
+from os.path import normpath, realpath
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -78,7 +78,8 @@ def closure(root: Path, crate: str) -> list[str]:
 def inputs(root: Path, bundle: str) -> list[str]:
     crate, _, package, _, _ = BUNDLES[bundle]
     recipe = [*RECIPE, f"{package}/package.json"]
-    recipe += [p for p in (f"{package}/scripts", f"{package}/npm.toml") if (root / p).exists()]
+    if (root / package / "scripts").exists():
+        recipe.append(f"{package}/scripts")
     return closure(root, crate) + recipe
 
 
@@ -105,7 +106,8 @@ def uncovered(root: Path, bundle: str, dep_info: str) -> list[str]:
     read = set()
     for line in dep_info.splitlines():
         for name in line.partition(": ")[2].replace("\\ ", "\0").split():
-            path = Path(name.replace("\0", " "))
+            # cargo writes an include as the source spelled it, so `..` can leave a crate.
+            path = Path(realpath(name.replace("\0", " ")))
             if path.is_relative_to(root) and not path.is_relative_to(root / "target"):
                 read.add(path.relative_to(root).as_posix())
     if not read:
