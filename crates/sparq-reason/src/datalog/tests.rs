@@ -2422,6 +2422,22 @@ fn negation_projects_before_multiplying_witnesses() {
 }
 
 #[test]
+fn negation_joins_atoms_through_an_earlier_atom() {
+    let mut d = Dict::new();
+    let [p, q, s, t, a, b, c, e] =
+        ["p", "q", "s", "t", "a", "b", "c", "e"].map(|v| iri(&mut d, v));
+    // ?c is e in the first atom and a in the last, so nothing matches.
+    let facts = [[a, p, a], [e, q, b], [b, s, c], [a, t, c]];
+    let src = format!(
+        "{P}[?x, ex:r, ?x] :- [?x, ex:p, ?y],
+         NOT {{ [?c, ex:q, ?a], [?a, ex:s, ?b], [?c, ex:t, ?d] }} ."
+    );
+    let program = parse_program(&mut d, &src).unwrap();
+    let closure = eval(&mut d, &facts, &program).unwrap();
+    assert_eq!(closure.len(), facts.len() + 1);
+}
+
+#[test]
 fn negation_stops_at_an_atom_without_a_match() {
     use crate::n3::kernel::CANDIDATES;
     let mut d = Dict::new();
