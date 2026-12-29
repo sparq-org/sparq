@@ -1,0 +1,55 @@
+# Single-writer handover drill for sparq-lws-core (issue #7190): drain a serving process,
+# hand its data directory to a process waiting on the index lock, then flip back.
+# crates/sparq-lws-core/conformance/flip-drill.py holds the invariants; test-flip-drill.py
+# shows that they can fail. Runs after a merge that touches the server, a byte-plane crate or
+# sparq-core, which holds the index storage. Dispatch it on a branch to run it before merging.
+name: lws-flip-drill
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/sparq-lws-core/**"
+      - "crates/sparq-lws-blob-fs/**"
+      - "crates/sparq-lws-blob-key/**"
+      - "crates/sparq-core/src/**"
+      - ".github/workflows/lws-flip-drill.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: lws-flip-drill-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  lws-flip-drill:
+    name: lws-flip-drill
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-5' || format('{0}-lws-flip-drill', github.run_id) }}
+      queue: max
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: self-test of the drill's assertions (fake servers)
+        run: python3 -B crates/sparq-lws-core/conformance/test-flip-drill.py
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        with:
+          key: lws-flip-drill
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: build sparq-lws-core
+        run: cargo build -p sparq-lws-core
+      - name: run the flip drill (A -> B -> A)
+        run: python3 -B crates/sparq-lws-core/conformance/flip-drill.py --out target/lws-flip-drill
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: lws-flip-drill-logs
+          path: target/lws-flip-drill/*.log
+          retention-days: 14

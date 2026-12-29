@@ -9,13 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **sparq-reason (N3):** a rule premise's own `@forAll` is supported in more places. Its
+  atoms can be proved by separately quantified statements, its predicate can be a
+  variable, `rdf:first` or `rdf:rest`, and backward rules are allowed when they conclude
+  none of the premise's predicates. The refusals that remain (builtin operands, quoted
+  values, scoped clauses, blank constants) are unchanged. (#6882)
+
 - **Python:** the `%%sparq` notebook magic queries a graph in the notebook or a SPARQL
   endpoint, and `Term.n3()` returns a term in N-Triples syntax.
 
 ### Changed
 
+- **sparq-reason:** `MaterializedN3Graph` maintains stratified `log:notIncludes`
+  incrementally: negation over derived predicates no longer runs in fallback mode, and a
+  change to a negated predicate no longer rebuilds the closure. Recursive rules are
+  maintained by delete-and-rederive, and recomputed only when a change takes out a
+  large share of their facts. A rule that reads an unbound builtin input now runs in
+  fallback mode. (#2895)
+
 - **Python:** `repr()` of a triple term is now `Term(<<( s p o )>>)` instead of the bare
   `Term(s p o)`, and carriage returns in literals are escaped.
+
+### Fixed
+
+- **sparq-reason:** `MaterializedN3Graph` agreed with a fresh run only for some insert
+  orders when a premise joined on the subject of a `log:uri` over a literal that is not a
+  plain `xsd:string`, or read a variable written inside a triple term in a builtin
+  operand. (#2895)
 
 ## [0.1.10] - 2026-12-28
 
