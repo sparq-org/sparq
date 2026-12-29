@@ -69,6 +69,7 @@ MOVED_TO_MAIN = (
     "ci-main.yml",
     "gui.yml", "python.yml", "site-e2e.yml",
     "site-e2e-hero.yml", "site-visual.yml", "windows-store.yml", "lws-conformance.yml",
+    "lws-flip-drill.yml",
     "vectors-aarch64.yml", "xpath-differential.yml", "notation3tests.yml", "docs.yml",
     "sparql-crdt-lean.yml", "zk-sparql-lean.yml", "vc-api-interop.yml",
     "zk-native-composition.yml", "deploy-lint.yml", "deploy-terraform-lint.yml",
