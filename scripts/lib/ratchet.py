@@ -102,6 +102,11 @@ def missing_rows(baseline, measured):
     return {name: entry for name, entry in sorted(baseline.items()) if measured.get(name) is None}
 
 
+def crates_on_disk(crates_dir):
+    return [name for name in sorted(os.listdir(crates_dir))
+            if os.path.exists(os.path.join(crates_dir, name, "Cargo.toml"))]
+
+
 def split_rows(baseline, measured, bound):
     """Read every bound, even on partial runs. Keep the bound for missing-row reports."""
     bounds = {name: bound(entry) for name, entry in baseline.items()}

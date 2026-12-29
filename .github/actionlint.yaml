@@ -3,3 +3,9 @@ self-hosted-runner:
   # GitHub-hosted Intel macOS image; older actionlint releases do not know the label.
   labels:
     - macos-15-intel
+paths:
+  .github/workflows/*.yml:
+    ignore:
+      # `concurrency.queue` is newer than the pinned actionlint. test_pr_trigger_policy.py and
+      # test_nightly_alerts.py check its value; any other unknown key is still reported.
+      - '^unexpected key "queue" for "concurrency" section\.'
