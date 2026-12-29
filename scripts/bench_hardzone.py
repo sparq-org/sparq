@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Hard-zone benchmark gate — median-of-history regression check (bench.yml, main pushes).
+# Hard-zone benchmark gate — median-of-history regression check (bench.yml on main).
 #
 # WHY — github-action-benchmark's fail-on-alert compares each metric against the SINGLE previous
 # benchmark-data point. On shared GitHub-hosted runners a one-off slow-runner environment shift

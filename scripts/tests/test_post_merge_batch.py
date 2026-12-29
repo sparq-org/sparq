@@ -88,7 +88,7 @@ class Batch(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
     def ran(self, workflow, sha, outcome="success", hours=100.0, event="workflow_dispatch",
-            repository="o/r", why=None):
+            repository="o/r", why=None, actor=post_merge.BOT):
         """The suite's newest run, started `hours` ago; `outcome` may be a status instead.
         `why`: the annotation of its one bad job, if it has one."""
         going = outcome in ("queued", "in_progress")
@@ -98,7 +98,7 @@ class Batch(unittest.TestCase):
             "id": len(self.notes), "head_sha": sha, "event": event,
             "status": outcome if going else "completed",
             "conclusion": None if going else outcome,
-            "head_repository": {"full_name": repository},
+            "head_repository": {"full_name": repository}, "actor": {"login": actor},
             "created_at": f"{datetime.now(timezone.utc) - timedelta(hours=hours):%Y-%m-%dT%H:%M:%SZ}"})
 
     def tag_exists(self, repository, version):
@@ -212,6 +212,37 @@ class Batch(unittest.TestCase):
         self.commit("docs/a.md")
         self.quiet("js.yml", "gui.yml")
         self.assertEqual(self.tick()[0], [])
+
+    def test_a_suite_with_new_inputs_every_time_also_runs_without_a_change(self):
+        self.table.write_text(f"{TABLE}idle_hours = 168\n", encoding="utf-8")
+        for outcome in ("success", "failure"):
+            for hours, due in ((25, []), (167, []), (169, ["pages.yml"])):
+                with self.subTest(outcome=outcome, hours=hours):
+                    self.runs = {}
+                    self.quiet("js.yml", "gui.yml")
+                    self.ran("pages.yml", self.base, outcome, hours=hours)
+                    self.commit("docs/a.md", f"{outcome}{hours}")
+                    self.quiet("js.yml", "gui.yml")
+                    self.assertEqual(self.tick()[0], due)
+        # A change does not wait for that long.
+        self.runs = {}
+        self.ran("pages.yml", self.base, hours=25)
+        self.commit("site/a")
+        self.quiet("js.yml", "gui.yml")
+        self.assertEqual(self.tick()[0], ["pages.yml"])
+
+    def test_a_person_s_run_that_does_other_work_does_not_count(self):
+        merged = self.commit("site/a")
+        for line, actor, due in (("", "someone", []),
+                                 ("own_runs_only = true\n", "someone", ["pages.yml"]),
+                                 ("own_runs_only = true\n", post_merge.BOT, [])):
+            with self.subTest(line=line, actor=actor):
+                self.table.write_text(TABLE + line, encoding="utf-8")
+                self.runs = {}
+                self.quiet("js.yml", "gui.yml")
+                self.ran("pages.yml", self.base)
+                self.ran("pages.yml", merged, actor=actor)
+                self.assertEqual(self.tick()[0], due)
 
     def test_each_entry_of_a_workflow_has_its_own_hours_and_paths(self):
         self.commit("crates/a.rs")
@@ -405,6 +436,13 @@ class Batch(unittest.TestCase):
                 found, problems = post_merge.read_entries(TABLE.replace("= 3\n", f"= {hours}\n", 1))
                 self.assertEqual(found["gui.yml"][0].hours, post_merge.DEFAULT_HOURS)
                 self.assertEqual(len(problems), 1)
+        for line in ('idle_hours = "week"', "idle_hours = 1", "idle_hours = true", "idle = 168",
+                     'own_runs_only = "yes"'):
+            with self.subTest(line):
+                found, problems = post_merge.read_entries(f"{TABLE}{line}\n")
+                self.assertIsNone(found["pages.yml"][0].idle_hours)
+                self.assertFalse(found["pages.yml"][0].own_runs_only)
+                self.assertEqual(len(problems), 1)
 
     # ---- never twice on one commit
 
@@ -436,7 +474,17 @@ class Batch(unittest.TestCase):
 
     # ---- asking for every suite
 
+    def test_all_leaves_out_the_daily_checks_that_no_release_needs(self):
+        self.assertNotIn("pages.yml", main_health.SUITES)
+        self.ran("pages.yml", self.base, hours=1)
+        self.commit("site/a")
+        self.assertEqual(self.tick("--all")[0], ["gui.yml", "js.yml"])
+        # The day has passed, so it is due by itself.
+        self.runs["pages.yml"][0]["created_at"] = "2020-01-01T00:00:00Z"
+        self.assertEqual(self.tick("--all")[0], ["gui.yml", "js.yml", "pages.yml"])
+
     def test_all_starts_every_suite_that_has_no_verdict_here(self):
+        self.table.write_text(TABLE.replace("= 24", "= 12"), encoding="utf-8")
         self.assertEqual(self.tick("--all")[0], ["gui.yml", "js.yml", "pages.yml"])
         for outcome, started in (("success", []), ("failure", []), ("queued", []),
                                  ("cancelled", ["gui.yml", "js.yml", "pages.yml"])):

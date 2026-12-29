@@ -63,11 +63,12 @@ class GitHub:
         self.asked = []  # the listings of issues that were read
 
     def run(self, run_id, conclusion, *jobs, attempt=1, lane="kani.yml", listed=True,
-            event="schedule"):
+            event="schedule", actor=post_merge.BOT):
         self.jobs[run_id] = jobs
         run = {"id": run_id, "run_attempt": attempt, "conclusion": conclusion, "event": event,
                "path": f".github/workflows/{lane}", "workflow_id": lane.split(".")[0],
                "created_at": f"2026-12-{run_id:02}T03:17:00Z", "head_sha": "0" * 40,
+               "actor": {"login": actor},
                "updated_at": f"2026-12-{run_id:02}T05:00:00Z",
                "html_url": f"https://x.test/{run_id}"}
         if listed:
@@ -425,17 +426,29 @@ class Cancelled(AlertCase):
         self.assertEqual(len(self.github.issues), 1)
 
     def test_a_run_of_an_unwatched_event_never_judges_a_failing_job(self):
-        self.handle(1, "failure", job("a", "failure"), lane="kani.yml")
-        self.github.run(2, "success", job("a", "success"), lane="kani.yml",
-                        event="workflow_dispatch")
-        self.handle(1, "failure", job("a", "failure"), lane="kani.yml")
-        self.assertIn("is failing on `main`", self.body)
-        self.handle(3, "success", job("a", "success"), lane="kani.yml",
+        # A lane outside ci/post-merge.toml, and a person's short run of one that asks for its own.
+        for issues, lane in enumerate(("scorecard.yml", "nightly-full-sweep.yml"), 1):
+            with self.subTest(lane):
+                by_hand = {"lane": lane, "event": "workflow_dispatch", "actor": "someone"}
+                self.handle(1, "failure", job("a", "failure"), lane=lane)
+                self.github.run(2, "success", job("a", "success"), **by_hand)
+                self.handle(1, "failure", job("a", "failure"), lane=lane)
+                self.handle(3, "success", job("a", "success"), **by_hand)
+                self.assertEqual(len(self.github.issues), issues)
+                self.assertIn("is failing on `main`", self.github.issues[-1]["body"])
+        self.handle(4, "failure", job("b", "failure"), lane="codeql.yml",
                     event="workflow_dispatch")
-        self.assertIn("is failing on `main`", self.body)
-        self.handle(4, "failure", job("b", "failure"), lane="fuzz.yml",
+        self.assertEqual(len(self.github.issues), 2)
+        self.handle(5, "success", job("a", "success"), lane="nightly-full-sweep.yml",
                     event="workflow_dispatch")
-        self.assertEqual(len(self.github.issues), 1)
+        self.assertIn("passes again", self.github.issues[-1]["body"])
+
+    def test_a_daily_check_keeps_its_issue_whoever_starts_it(self):
+        for run_id, conclusion, words in ((1, "failure", "is failing on `main`"),
+                                          (2, "success", "passes again")):
+            self.handle(run_id, conclusion, job("a", conclusion), lane="kani.yml",
+                        event="workflow_dispatch", actor="someone")
+            self.assertIn(words, self.body)
 
     def test_a_suite_started_after_merges_files_and_clears_its_issue(self):
         for run_id, conclusion, words in ((1, "failure", "is failing on `main`"),
@@ -485,6 +498,13 @@ class Cancelled(AlertCase):
         self.catch_up((29, "failure", 23 * 60))
         self.assertIn("`ci-main.yml` is failing on `main`.", self.body)
 
+    def test_the_catch_up_clears_an_open_issue_after_hours_without_a_scheduled_run(self):
+        self.catch_up((29, "failure", 24 * 60 - 1))
+        self.catch_up((30, "success", 23 * 60))
+        self.assertIn("passes again", self.body)
+        # Recorded now, so the next call asks for nothing.
+        self.assertEqual(self.catch_up(), "")
+
     def test_the_catch_up_does_not_reopen_a_closed_issue(self):
         self.catch_up((29, "failure", 45))
         self.github.issues[0]["state"] = "closed"
@@ -503,6 +523,25 @@ class Cancelled(AlertCase):
         with mock.patch.object(self.github, "listing", broken):
             self.assertIn("::error::ci-main.yml", self.catch_up(whole=False))
         self.assertEqual(len(self.github.issues), 1)
+
+    def test_an_annotation_without_a_message_stops_nothing(self):
+        for run_id, lane in ((28, "js.yml"), (29, "ci-main.yml")):
+            self.finished(run_id, "failure", 45, lane=lane)
+        self.github.jobs[28] = (job("a", "failure", None),)
+        self.catch_up()
+        self.assertEqual(len(self.github.issues), 2)
+
+    def test_an_unexpected_answer_about_one_suite_leaves_the_others_alone(self):
+        listing = self.github.listing
+        self.finished(28, "failure", 45, lane="js.yml")
+        self.finished(29, "failure", 45)
+        for answer in (None, [None], [{"id": 1, "name": None}]):
+            with self.subTest(answer), mock.patch.object(
+                    self.github, "listing", lambda path, query, answer=answer: answer
+                    if path == "actions/runs/28/jobs" else listing(path, query)):
+                self.github.issues = []
+                self.assertIn("::error::js.yml", self.catch_up(whole=False))
+                self.assertIn("`ci-main.yml` is failing", self.body)
 
     def test_the_catch_up_reads_the_issues_once(self):
         for run_id, lane in enumerate(("js.yml", "gui.yml", "python.yml", "ci-main.yml"), 26):
@@ -857,7 +896,7 @@ class Wiring(unittest.TestCase):
 
     def test_differential_workflow_runs_every_category_and_reports_each_failure(self):
         workflow = WORKFLOWS["differential.yml"]
-        self.assertEqual(set(workflow.get("on", workflow.get(True))), {"schedule", "workflow_dispatch"})
+        self.assertEqual(set(triggers(workflow)), {"workflow_dispatch"})
         job = workflow["jobs"]["jena"]
         self.assertNotIn("strategy", job)
         self.assertLessEqual(job["timeout-minutes"], 30)

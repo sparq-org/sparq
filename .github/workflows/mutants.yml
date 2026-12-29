@@ -1,0 +1,560 @@
+# mutants — the cargo-mutants sweep over the workspace: would a test notice if this line changed?
+#
+# WHEN: at most once a week, when something merged since the last sweep. post-merge.yml starts it
+# (ci/post-merge.toml). It is the largest single runner claim in the repository, so nothing else
+# starts it as a side effect. By hand: gh workflow run mutants.yml --ref <branch>
+name: mutants
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # As in ci.yml, whose `env` block says why.
+  SPARQ_FULL_DIFFERENTIALS: "1"
+  CARGO_NET_RETRY: "10"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+  SPARQ_ZK_ALLOW_MISSING_TOOLCHAIN: "1"
+
+jobs:
+  mutants-nightly-advisory:
+    # MUTATION-TESTING RATCHET (sq-8kt3, epic sq-qcnn). The test-QUALITY
+    # companion to the coverage ratchet: line coverage proves a line RAN, mutation testing
+    # proves a test would NOTICE if that line's behaviour changed (it catches vacuous /
+    # assertion-light tests that 100% line coverage hides). cargo-mutants rebuilds + reruns
+    # the suite ONCE PER MUTANT, so it is FAR too slow for per-commit.
+    #
+    # ADVISORY (non-gating) FOR NOW — this job is DECLARED in .github/advisory-registry.json
+    # and runs with `continue-on-error: true`. This is
+    # the deliberate bootstrap idiom (mirroring how `geiger` started, and how the coverage
+    # ratchet seeded its floor before gating): we seed bench/mutants-baseline.json across the
+    # workspace over the first few nightly runs, then PROMOTE to gating by DELETING the registry
+    # entry + flipping the step to fail on a regression, once broadly seeded.
+    # Until then `continue-on-error: true` keeps the run green while it seeds.
+    #
+    # SEEDED SO FAR (honest): the crates listed in bench/mutants-baseline.json carry a real
+    # committed ceiling from an actual cargo-mutants run — sparq-canon, sparq-parse (original
+    # local run), sparq-algos + sparq-substrate (sq-ep3f / sq-qcnn.3), and sparq-introspect +
+    # sparq-prov (sq-52su, seeded from the mutants-outcomes-nightly artifact of the 2026-06-30
+    # scheduled run — counts reproduced identically across four independent nightly artifacts,
+    # so they are complete, not truncated). Every OTHER crate in CRATES below is measured +
+    # reported here and gets its ceiling seeded on its first nightly run (download that crate's
+    # mutants-outcomes-nightly-<crate> artifact, run scripts/mutants-gate.py --seed on the
+    # outcomes.json, commit — sq-ep3f). The baseline's absence of a crate is NOT a claim that
+    # it has zero surviving mutants — it just has not been measured yet.
+    #
+    # WHY STILL ADVISORY — two blockers to promotion, both HONEST (sq-52su):
+    #   1. SEEDING IS INCOMPLETE. Earlier scheduled runs were cancelled by pushes to main
+    #      after ~5-6 crates; this workflow no longer runs on push, and the crates are SHARDED
+    #      across a fail-fast:false matrix so each completes in its own budget. The next FULL
+    #      nightly seeds the ~20 remaining crates (per-crate artifacts above → --seed → commit,
+    #      reviewed). Promotion (sq-qcnn.27) waits on that seeded baseline existing.
+    #      sq-has2g: seeding a SUB-SHARDED crate additionally needed a
+    #      scripts/mutants-gate.py fix — n shards of one crate all report the same package, and
+    #      measured_rows() was last-write-wins, so --seed over the n artifacts would have
+    #      committed a ceiling ~1/n of the true surviving count. It now SUMS them (the shards
+    #      partition the mutant set) and records `shards: n`. This is why sparq-reason is still
+    #      unseeded despite being sharded since sq-qcnn.28 — seed it from all 3 artifacts at once.
+    #   2. TWO SEEDED CEILINGS ARE STALE. The sparq-canon/sparq-parse ceilings (9 / 14) were
+    #      seeded when those crates were small; the current nightly measures ~98 / ~32 surviving
+    #      mutants, so `--check` against real outcomes FAILS them today. That is a genuine
+    #      test-QUALITY gap (their tests must be strengthened) — NOT something to paper over by
+    #      raising the ceiling. Promoting to gating now would turn the required `gate` red on
+    #      main. So this leg stays advisory (continue-on-error + "advisory" name token) until
+    #      both blockers clear.
+    name: mutation ratchet (cargo-mutants, advisory)
+    runs-on: ubuntu-latest
+    # sq-qcnn.11: ONE crate PER MATRIX SHARD so the FULL eligible crate set is
+    # measured in every sweep. The old single serial job walked all crates on ONE runner and
+    # (once the concurrency cancel was fixed) would still hit the whole-job timeout on the
+    # heavy crates before reaching the tail — so the later crates (engine … policy) were never
+    # measured. Sharded, each crate gets its OWN per-crate budget in parallel; a slow crate can
+    # no longer starve or truncate the rest.
+    # sq-qcnn.28: per-crate timeout via matrix.timeout_minutes (defaults 120min).
+    # Heavy crates (solid, zk-compose, vectors, server) override to 360min via include
+    # entries. sparq-reason is sub-sharded 3×(--shard k/3) so each shard fits in 120min
+    # instead of one ~6h monolith.
+    # sq-has2g: sparq-engine is sub-sharded 24×(--shard k/24) at 360min each — it
+    # has the largest generated mutant set in the workspace and a high per-mutant test cost, and
+    # the single 360min job it used to be never finished, which is why it is still unseeded. See
+    # the sparq-engine SUB-SHARDS include block for the sizing rationale.
+    # #5892: sparq-mpc is sub-sharded 10×(--shard k/10) for the same reason.
+    timeout-minutes: ${{ fromJSON(matrix.timeout_minutes || '120') }}
+    continue-on-error: true # advisory while the baseline seeds; remove when promoted to gating
+    strategy:
+      # fail-fast MUST be false: one crate's failure/timeout must NOT cancel the sibling
+      # shards (that would re-create the "only the first few crates measured" bug). max-parallel
+      # is the sweep's whole claim on the runners: it waits for no lane, because it would hold
+      # one for days (scripts/tests/test_pr_trigger_policy.py). The staggered waves also warm the
+      # shared rust-cache for the later ones.
+      # sq-has2g COST NOTE, stated plainly: sub-sharding sparq-engine 1->24 is a
+      # real increase in runner cost — a whole-crate engine sweep is many runner-hours of
+      # SERIAL work, and that work has to happen SOMEWHERE to measure the crate at all. The
+      # former single job burned its entire budget every time and produced nothing usable, which
+      # is strictly worse. Sharding does not create the cost; it makes the run finish, and the
+      # 360min cap bills only the time actually used.
+      # The lever for REDUCING it is shrinking the per-mutant test cost (cargo-mutants -j, or
+      # nextest, or scoping each mutant's test set) — not fewer shards. A `--timeout` shortcut
+      # is NOT acceptable: mutants-gate.py counts Timeout as CAUGHT, so capping per-mutant
+      # runtime would silently reclassify real survivors as kills and understate the ceiling.
+      # If that cost is judged too high, the honest response is to make the sweep cheaper or to
+      # run it less often (`hours` in ci/post-merge.toml) — not to keep a job that cannot finish.
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        crate:
+          - sparq-canon
+          - sparq-parse
+          - sparq-introspect
+          - sparq-prov
+          - sparq-algos
+          - sparq-core
+          # sparq-engine is NOT listed here — it is sub-sharded into 24 include entries below
+          # (--shard 0/24 … 23/24). sq-has2g
+          # sparq-reason is NOT listed here — it is sub-sharded into 3 include entries below
+          # (--shard 0/3, 1/3, 2/3) so 3230 mutants fit in 3×120min instead of one ~6h job.
+          # sq-qcnn.28
+          # sparq-mpc is NOT listed here — it is sub-sharded into 10 include entries below. #5892
+          - sparq-shacl
+          - sparq-geo
+          - sparq-text
+          - sparq-hdt
+          - sparq-rsp
+          - sparq-sim
+          - sparq-solid
+          - sparq-nlq
+          - sparq-serve
+          - sparq-server
+          - sparq-zk
+          - sparq-zk-compose
+          - sparq-vectors
+          - sparq-fedplan
+          - sparq-fedclient
+          - sparq-policy
+          - sparq-substrate
+        include:
+          # sq-qcnn.3 / sparq-core QUIRK: two crates whose correctness surface is
+          # DEFAULT-OFF are measured WITH their representative features (else cargo-mutants sees
+          # an empty crate + generates zero mutants). `include` MERGES `features` into the
+          # matching base combination without creating a new one (features is not a base key),
+          # mirroring scripts/coverage.sh's measure() PER-CRATE QUIRKS.
+          - crate: sparq-core
+            features: mmap,dict-spill
+            timeout_minutes: 360
+          - crate: sparq-substrate
+            features: numeric,join,compare,rows
+          - crate: sparq-sim
+            features: multi-hop,explain,sketch
+          # sq-qcnn.14: sparq-canon QUIRK — the `rdf12-triple-terms` feature
+          # gates rdf12.rs (the NON-STANDARD RDF-1.2 triple-term profile). Without it,
+          # cargo-mutants mutates rdf12.rs but the tests never compile that module, so all
+          # rdf12.rs mutations are trivially "missed" (not CAUGHT but also not from a test
+          # gap — just non-compiled code). Enabling the feature exposes the full crate
+          # surface (lib.rs + rdf12.rs) to mutation, making the ceiling honest.
+          - crate: sparq-canon
+            features: rdf12-triple-terms
+          # sq-qcnn.39: sparq-prov QUIRK — the `reason` feature gates
+          # src/reason.rs + tests/reason_prov.rs (PROV-O lineage for reasoner
+          # materialization). Without it, cargo-mutants mutates reason.rs but the
+          # tests never compile, so all mutations there trivially "miss" — not a
+          # test gap, just non-compiled code. Adding the feature makes the ceiling
+          # honest and matches scripts/coverage.sh's PER-CRATE QUIRKS.
+          - crate: sparq-prov
+            features: reason
+          # sq-3dyje.7: sparq-fedplan QUIRK — the ENTIRE crate surface is
+          # `#[cfg(feature = "fedplan")]`-gated (empty crate by default), and every
+          # `#[cfg(test)]` block and test file is gated the same way. Without the
+          # features, cargo-mutants generates 534 mutants from the source but builds +
+          # tests an EMPTY crate, so ALL of them trivially "survived" — the committed
+          # 0-caught/534-survived baseline was this feature-OFF ARTIFACT, NOT a
+          # missing-assertion gap. Same class as the sparq-canon/sparq-prov/sparq-fedclient
+          # quirks above; matches scripts/coverage.sh's PER-CRATE QUIRKS feature set.
+          - crate: sparq-fedplan
+            features: fedplan,adaptive-replan
+          # sq-3dyje.6: sparq-fedclient QUIRK — the ENTIRE crate surface is
+          # `#[cfg(feature = "fedclient")]`-gated (empty crate by default, mirroring
+          # sparq-fedplan), and every test file is gated the same way. Without the
+          # features, cargo-mutants generated 553 mutants from the source but built +
+          # tested an EMPTY crate, so ALL of them trivially "survived" — the committed
+          # 0-caught/553-survived baseline was this artifact, NOT a missing-assertion
+          # gap (the crate's inline + integration suites pin exact values and kill the
+          # bulk of the set once compiled). Same class as the sparq-canon/sparq-prov
+          # quirks above; matches scripts/coverage.sh's PER-CRATE QUIRKS feature set.
+          - crate: sparq-fedclient
+            features: fedclient,fedclient-adaptive
+          # sq-qcnn.28: HEAVY-CRATE TIMEOUT OVERRIDES.
+          # Run 28776460517 (2026-07-06): sparq-engine, sparq-solid, sparq-zk-compose,
+          # sparq-vectors all cancelled at the old 120min ceiling. Raise to 360min.
+          # sparq-server was killed by runner shutdown at 108min; 360min gives it enough
+          # headroom and eliminates the race with the job-level timeout.
+          # sq-has2g: sparq-engine no longer has an entry HERE — raising it to
+          # 360min was not enough (it still never finished), so it moved to the SUB-SHARDS
+          # block below, where each of its shards carries the 360min override.
+          - crate: sparq-solid
+            timeout_minutes: 360
+          - crate: sparq-zk-compose
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            timeout_minutes: 360
+          # sq-qcnn.41: sparq-server QUIRK — measure it FEATURE-ON, so the ceiling
+          # it is about to be seeded with is honest. cargo-mutants generates mutants from the
+          # SOURCE (it walks `mod` items regardless of the `#[cfg]` on them), but a
+          # default-feature build never COMPILES the gated modules, so every mutant inside one
+          # is trivially "missed" — non-compiled code, NOT a test gap. Same class as the
+          # sparq-canon / sparq-prov quirks above, and the same artifact that forced this
+          # baseline to re-measure sparq-fedplan (committed 0-caught/534-survived) and
+          # sparq-fedclient (0/553). It matters MORE here than for either of those: ceilings
+          # only ever FALL (`--seed` will not raise one without `--allow-higher` + review), so
+          # an inflated FIRST seed is sticky — hence this lands BEFORE the crate is baselined.
+          # SCALE (structural counts from the tree, reproduce with grep + wc): the
+          # `#[cfg(feature = …)] mod` items the DEFAULT build leaves out are solid_authz 2647,
+          # tpf 1333, descriptors 1145, access_audit 614, streams 592, n3_patch 497,
+          # templates 373, audit 294 = 7495 of 25702 src lines (~29%), and src/http.rs carries
+          # a further 301 `cfg(feature = …)` sites naming a default-OFF feature.
+          # THE SET = the LEG-PROVEN subset: every feature named below already has a
+          # `test: true` leg in .github/feature-matrix.d/sparq-server.yml, so its suite is
+          # known-green on this runner image. That matters because cargo-mutants runs an
+          # UNMUTATED baseline first and aborts the whole sweep if it fails — a feature set
+          # nobody has ever executed could cost the crate its run.
+          # DELIBERATELY OUT, each with a reason. The ceiling therefore still carries
+          # trivially-surviving mutants from these, and must be re-tightened as they are added:
+          #   • shacl / backup / n3-patch — their legs are newer than this set. Add them once
+          #     the legs have a record of passing: this lane cannot risk the baseline run.
+          #   • http2 / http3 — transport plumbing (TLS / a second UDP listener) with few
+          #     mutable lines, whose socket + TLS test cost every mutant would then pay.
+          #   • zlib-ng — a flate2 backend swap; no leg, and no sparq-server code of its own.
+          #   • test-seams — a TEST seam, not product surface.
+          # COST, stated plainly: a feature-ON sweep compiles and runs strictly more per mutant
+          # than today's feature-OFF one, and this crate has no seedable run on record (the last
+          # one noted above was killed by runner shutdown). No timing is guessed here — RE-TUNE
+          # this entry from the first run that completes (raise timeout_minutes, or move it to the
+          # SUB-SHARDS idiom below), using that run's own timings as the evidence of record.
+          - crate: sparq-server
+            features: audit-log,access-audit,change-stream,federation-descriptors,solid-authz,odrl-authz,solid-authz-trust,templates,tpf,brtpf,query-registry,facets,complete,service,time-travel,geo,terse,response-compression
+            timeout_minutes: 360
+          # sq-qcnn.28: sparq-reason SUB-SHARDS.
+          # 3230 mutants at ~13s each with 2 workers needs ~350min — over the 360min hard cap.
+          # Split into 3 shards of ~1077 mutants each; each fits in ~120min with the runner's
+          # 2 concurrent workers. cargo-mutants --shard k/n divides the full mutant list into
+          # n equal slices and processes only slice k. It counts k from 0: with 1/n … n/n the
+          # last job exits with an error and slice 0 is never measured. Since sparq-reason is unseeded, the
+          # ratchet --check reports "UNSEEDED" for each shard (exit 0) — no ceiling conflict.
+          # The 3 artifact uploads use per-shard suffixes set by GITHUB_OUTPUT in the run step.
+          - crate: sparq-reason
+            shard: "0/3"
+          - crate: sparq-reason
+            shard: "1/3"
+          - crate: sparq-reason
+            shard: "2/3"
+          # #5892: sparq-mpc SUB-SHARDS. The single job never produced an artifact: one sweep was
+          # cancelled at the 360min cap, and others lost their runner part-way. The split and the
+          # sizing rule are the ones described for sparq-engine below; 10 is likewise an
+          # operational initial value to RE-TUNE from the first sweep that completes.
+          #   • opt_level: the suite is field arithmetic, so running it unoptimised is most of
+          #     the cost of a mutant. Optimising the test build is the "shrink the per-mutant test
+          #     cost" lever. Overflow checks and debug assertions stay on, because the profile is
+          #     still a debug one, so the same tests decide the same mutants.
+          #   • features: src/secprop.rs is compiled only with `secprop-annotations`; without it
+          #     every mutant there is trivially missed (the sparq-canon / sparq-prov quirk).
+          # SEEDING: pass all 10 shard artifacts to ONE `scripts/mutants-gate.py --seed`.
+          # These entries come before sparq-engine's: jobs start in this order, and a sweep that
+          # is cut short has not finished the engine shards.
+          - crate: sparq-mpc
+            shard: "0/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "1/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "2/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "3/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "4/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "5/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "6/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "7/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "8/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          - crate: sparq-mpc
+            shard: "9/10"
+            features: secprop-annotations
+            opt_level: "1"
+            timeout_minutes: 360
+          # sq-has2g: sparq-engine SUB-SHARDS — seed the LARGEST crate.
+          # sparq-engine has been in this matrix (one job, 360min) since sq-qcnn.28 and is
+          # STILL absent from bench/mutants-baseline.json: the single job has never finished
+          # inside its budget, so it has never produced a COMPLETE outcomes.json to seed from.
+          #
+          # SIZING RATIONALE — deliberately QUALITATIVE. Local/session-box timings are not
+          # canonical and would stale as the crate, the toolchain and the runner image change,
+          # so no measured seconds/hours are recorded here. Reproduce the inputs yourself:
+          # `cargo mutants -p <crate> --list | wc -l` for the mutant set, and any completed
+          # nightly shard's own outcomes.json for the per-mutant cost.
+          #   • sparq-engine has the LARGEST generated mutant set in the workspace.
+          #   • cargo-mutants runs mutants SERIALLY — `--jobs` defaults to 1 and this lane does
+          #     not pass -j — so shard wall-clock is (mutants / shards) x the per-mutant test
+          #     cost, plus one build/baseline per shard. (The sq-qcnn.28 sparq-reason note above
+          #     assumes "2 concurrent workers"; that is not what the tool does by default, which
+          #     is likely why sparq-reason is ALSO still unseeded. Tracked separately.)
+          #   • a SURVIVING mutant costs several times a caught one (a survivor runs the suite
+          #     to completion; a kill exits as soon as a test fails), so the per-mutant mean
+          #     depends on the crate's caught ratio — which is UNKNOWN for sparq-engine until a
+          #     full sweep lands, and must therefore be assumed pessimistic.
+          # 24 is an OPERATIONAL INITIAL VALUE, not a measurement: it is the split that keeps a
+          # shard inside the 360min cap under that pessimistic assumption. A shard that overruns
+          # is cancelled and yields nothing — the exact failure that has kept this crate
+          # unseeded — while 360min is a CAP, not a reservation, so a shard that finishes early
+          # bills only what it used. Over-sharding therefore costs just the per-shard build
+          # overhead; under-sharding costs the entire run.
+          # RE-TUNE from the first nightly that completes — that run's own timings are the
+          # evidence of record: raise the split if shards still cancel, lower it to reclaim the
+          # per-shard build overhead if they finish far under the cap.
+          #
+          # Engine is unseeded, so --check reports "UNSEEDED" per shard (exit 0).
+          # SEEDING (sq-has2g): pass ALL 24 mutants-outcomes-nightly-sparq-engine-shard-*
+          # artifacts to ONE `scripts/mutants-gate.py --seed` — the shards partition the mutant
+          # set, so the whole-crate figure is their SUM and --seed aggregates them (recording
+          # `shards: 24`). Seeding from a subset would commit a ceiling a fraction of the truth,
+          # so --seed ENFORCES the set rather than trusting the operator: it reads each
+          # artifact's `-shard-k-n` identity out of its path and REFUSES a missing, repeated
+          # (the same slice downloaded twice) or mixed-denominator shard set. --seed ALSO
+          # refuses any shard whose outcomes.json is truncated against its mutants.json, so a
+          # cancelled shard cannot silently shorten the count — that check is independent, since
+          # each shard of a 23-of-24 subset is individually complete against its own plan — and
+          # refuses outright when a shard ships no readable mutants.json at all, so an artifact
+          # with NO completeness evidence can never pass for a whole run
+          # (--allow-unverified-completeness is the explicit, deliberate override).
+          - crate: sparq-engine
+            shard: "0/24"
+            timeout_minutes: 360
+          - crate: sparq-engine
+            shard: "1/24"
+            timeout_minutes: 360
+          - crate: sparq-engine
+            shard: "2/24"
+            timeout_minutes: 360
+          - crate: sparq-engine
+            shard: "3/24"
+            timeout_minutes: 360
+          - crate: sparq-engine
+            shard: "4/24"
+            timeout_minutes: 360
+          - crate: sparq-engine
+            shard: "5/24"
+            timeout_minutes: 360
+          - crate: sparq-engine
+            shard: "6/24"
+            timeout_minutes: 360
+          - crate: sparq-engine
+            shard: "7/24"
+            timeout_minutes: 360
+          - crate: sparq-engine
+            shard: "8/24"
+            timeout_minutes: 360
+          - crate: sparq-engine
+            shard: "9/24"
+            timeout_minutes: 360
+          - crate: sparq-engine
+            shard: "10/24"
+            timeout_minutes: 360
+          - crate: sparq-engine
+            shard: "11/24"
+            timeout_minutes: 360
+          - crate: sparq-engine
+            shard: "12/24"
+            timeout_minutes: 360
+          - crate: sparq-engine
+            shard: "13/24"
+            timeout_minutes: 360
+          - crate: sparq-engine
+            shard: "14/24"
+            timeout_minutes: 360
+          - crate: sparq-engine
+            shard: "15/24"
+            timeout_minutes: 360
+          - crate: sparq-engine
+            shard: "16/24"
+            timeout_minutes: 360
+          - crate: sparq-engine
+            shard: "17/24"
+            timeout_minutes: 360
+          - crate: sparq-engine
+            shard: "18/24"
+            timeout_minutes: 360
+          - crate: sparq-engine
+            shard: "19/24"
+            timeout_minutes: 360
+          - crate: sparq-engine
+            shard: "20/24"
+            timeout_minutes: 360
+          - crate: sparq-engine
+            shard: "21/24"
+            timeout_minutes: 360
+          - crate: sparq-engine
+            shard: "22/24"
+            timeout_minutes: 360
+          - crate: sparq-engine
+            shard: "23/24"
+            timeout_minutes: 360
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Free runner disk before mutation build
+        # cargo-mutants builds the workspace many times (one rebuild per mutant); reclaim
+        # space first like coverage-nightly. Best-effort, no-ops on absent paths.
+        run: ./scripts/ci-free-disk.sh --always
+      - name: Rust (preinstalled stable)
+        # CI-economy (2026-07-18 directive): the ubuntu runner image
+        # ships a rustup stable toolchain; the SHA-pinned action's `rustup
+        # toolchain install stable` re-downloads the whole toolchain whenever
+        # the image lags the newest release. Use the preinstalled one —
+        # `rustup default`/`component add` never trigger a toolchain download.
+        run: |
+          rustup default stable
+          rustup show active-toolchain
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        with:
+          shared-key: mutants-nightly
+          # Save on main only (canonical note on the `build-archive` cache step in ci.yml).
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # cargo-mutants
+        with:
+          tool: cargo-mutants@25.3.1
+      - name: Run cargo-mutants for this crate + ratchet against the baseline
+        # sq-qcnn.11: measure exactly THIS shard's crate (--package). The static
+        # exclusions (presence-gated / non-host crates) live in .cargo/mutants.toml.
+        # matrix.features carries the per-crate whole-surface feature set for every crate whose
+        # measured surface is DEFAULT-OFF (sparq-core, sparq-substrate, sparq-sim, sparq-canon,
+        # sparq-prov, sparq-fedplan, sparq-fedclient, sparq-server — see the QUIRK comments on
+        # each include entry) — passed via env (not inline ${{ }}) to keep it out of the
+        # shell-injection surface. A per-crate failure is tolerated (continue-on-error) while
+        # seeding — the gate verdict is --check.
+        # sq-qcnn.28: continue-on-error:true at STEP level (in addition to job
+        # level) so that a runner shutdown mid-cargo-mutants does not mark the job as failure:
+        # the artifact upload (if: always()) still runs, and the job exits success even when the
+        # runner receives a shutdown signal. The ratchet regression is still reported in the step
+        # summary; only the JOB conclusion changes from failure to success.
+        id: run_mutants
+        continue-on-error: true
+        env:
+          CRATE: ${{ matrix.crate }}
+          FEATURES: ${{ matrix.features }}
+          SHARD: ${{ matrix.shard }}
+          OPT_LEVEL: ${{ matrix.opt_level }}
+        run: |
+          set -o pipefail
+          # #5892: a mutant can turn a bounded loop into one that never ends and allocates on
+          # every turn. The mutant timeout does not help when memory runs out first: the runner
+          # stops answering, the job is lost and no artifact is uploaded. RLIMIT_DATA (KiB, per
+          # process) makes the allocation fail inside the test process instead, so the test
+          # aborts and the mutant counts as caught. The limit is about half the runner's memory,
+          # far above what a healthy build or test needs. It limits memory only, not run time.
+          ulimit -d 8388608
+          if [ -n "$OPT_LEVEL" ]; then
+            export CARGO_PROFILE_DEV_OPT_LEVEL="$OPT_LEVEL"
+          fi
+          # sq-qcnn.28: sub-shard support. SHARD is empty for most crates;
+          # for sparq-reason it is "0/3", "1/3", or "2/3" (sparq-engine and sparq-mpc
+          # likewise). The shard suffix maps "/" to "-" for use in file paths and artifact
+          # names ("1/3" -> "shard-1-3").
+          shard_args=()
+          artifact_suffix=""
+          if [ -n "$SHARD" ]; then
+            shard_args=(--shard "$SHARD")
+            artifact_suffix="-shard-${SHARD//\//-}"
+          fi
+          echo "artifact_suffix=${artifact_suffix}" >> "$GITHUB_OUTPUT"
+          output_dir="target/mutants/${CRATE}${artifact_suffix}"
+          mkdir -p "$output_dir"
+          feat=()
+          [ -n "$FEATURES" ] && feat=(--features "$FEATURES")
+          echo "::group::cargo-mutants $CRATE ${feat[*]}${SHARD:+ --shard $SHARD}"
+          # Exit 2 (missed) and 3 (mutant timeouts) are results; any other failure is not.
+          mutation_exit=0
+          cargo mutants -p "$CRATE" "${feat[@]}" "${shard_args[@]}" -o "$output_dir" \
+            || mutation_exit=$?
+          echo "::endgroup::"
+          case "$mutation_exit" in
+            0|2|3) ;;
+            *) echo "::warning::cargo-mutants $CRATE $SHARD did not finish (exit $mutation_exit)" ;;
+          esac
+          # Run the ratchet --check on THIS crate's outcomes. --check NEVER fails on an
+          # UNSEEDED crate (it reports it for the next --seed); it exits 1 only if a SEEDED
+          # crate now has MORE survivors than its committed ceiling. While advisory
+          # (continue-on-error) that regression is REPORTED but does not block; promotion to
+          # gating (sq-qcnn.27) drops continue-on-error + this job's "advisory" name token.
+          OUTCOMES=$(find "$output_dir" -name outcomes.json)
+          echo "outcomes: ${OUTCOMES:-<none>}"
+          if [ -n "$OUTCOMES" ]; then
+            # shellcheck disable=SC2086 # intentional word-split: each path is a separate arg
+            python3 scripts/mutants-gate.py --check $OUTCOMES \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "no outcomes produced for $CRATE${SHARD:+ shard=$SHARD} — nothing to check" \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload mutation outcomes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          # sq-qcnn.11: per-crate artifact name — upload-artifact v4+ REJECTS two
+          # matrix jobs uploading the SAME artifact name. Seeding an unseeded crate: download
+          # its mutants-outcomes-nightly-<crate> artifact + run scripts/mutants-gate.py --seed
+          # on the outcomes.json, then commit bench/mutants-baseline.json (reviewed).
+          # sq-qcnn.28: per-shard artifact suffix injected via GITHUB_OUTPUT
+          # (artifact_suffix is empty for non-sharded crates, "-shard-1-3" etc for sparq-reason).
+          # sq-has2g: ALSO upload mutants.json — the full PLANNED mutant list for
+          # this run (shard-aware). cargo-mutants writes outcomes.json incrementally, so a job
+          # killed at its timeout leaves a well-formed but PARTIAL artifact that looks exactly
+          # like a complete run of a smaller crate; scripts/mutants-gate.py compares the two
+          # and REFUSES to --seed a ceiling from a truncated run. Truncation is the most likely
+          # way a dishonest ceiling gets committed for the heavy crates, so --seed also FAILS
+          # CLOSED when this file is absent or unreadable: it cannot then establish completeness
+          # either way, and an artifact with no evidence must not seed a ceiling. Keep both files
+          # in mutants.out/ so the seeding command can point at the downloaded directory
+          # unchanged.
+          name: mutants-outcomes-nightly-${{ matrix.crate }}${{ steps.run_mutants.outputs.artifact_suffix }}
+          path: |
+            target/mutants/${{ matrix.crate }}${{ steps.run_mutants.outputs.artifact_suffix }}/mutants.out/outcomes.json
+            target/mutants/${{ matrix.crate }}${{ steps.run_mutants.outputs.artifact_suffix }}/mutants.out/mutants.json

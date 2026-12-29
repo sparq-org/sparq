@@ -329,7 +329,7 @@ Pushing the tag triggers `.github/workflows/release.yml`:
    commit and does not count for the release; the log of `post-merge.yml` then says so. A suite whose
    run on the version commit was cancelled is started again once. After that, use the command the
    gate prints, or `gh workflow run post-merge.yml --ref main -f all=true` while the version
-   commit is still the newest.
+   commit is still the newest. That leaves out the long daily checks, which no release needs.
 
    **After a version PR merges, the whole procedure is:** watch the suites on the version
    commit; run `python3 scripts/main_health.py --commit <version commit>` to see where they

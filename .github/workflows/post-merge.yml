@@ -6,7 +6,8 @@
 # covers several merges. The hourly run, which GitHub may start late or skip,
 # starts what was not due yet at the last merge.
 #
-# Start every suite that has not run on main's newest commit, whatever changed:
+# Start every suite that has not run on main's newest commit, whatever changed. This leaves out
+# the daily checks that no release needs:
 #   gh workflow run post-merge.yml --ref main -f all=true
 # See what the script would do: python3 scripts/post_merge_batch.py --dry-run
 name: post-merge
@@ -19,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       all:
-        description: Start every suite that has not run on main's newest commit
+        description: Start every suite that has not run on main's newest commit (not the daily checks)
         type: boolean
         default: false
 

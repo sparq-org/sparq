@@ -55,8 +55,8 @@ MOVING = {"differential.yml", "differential-update.yml", "fuzz.yml", "metamorph.
 # only for the suites that post-merge.yml starts.
 WATCHED_EVENTS = ("schedule", "push", "workflow_dispatch")
 # --catch-up leaves a run alone for the first of these times, so that it does not race
-# nightly-alerts.yml. GitHub starts scheduled runs late or skips them, so a failure counts for a
-# day. A pass costs a request at every call, and a missed one only leaves an issue open for longer.
+# nightly-alerts.yml. GitHub starts scheduled runs late or skips them, so a run counts for a day.
+# A pass costs a request at every call, so without an open issue to clear it counts for less.
 CATCH_UP_AFTER, CATCH_UP_UNTIL = timedelta(minutes=30), timedelta(days=1)
 CATCH_UP_PASS_UNTIL = timedelta(hours=2)
 STATE_RE = re.compile(r"<!-- nightly-alert (\{.*\}) -->")
@@ -79,8 +79,9 @@ def lane_of(run: dict) -> str:
 
 def watched(run: dict) -> bool:
     """Does this run speak for main? The caller has checked that it ran there."""
-    return run["event"] in WATCHED_EVENTS and (
-        run["event"] != "workflow_dispatch" or lane_of(run) in post_merge.suites())
+    lane = lane_of(run)
+    return run["event"] in WATCHED_EVENTS and (run["event"] != "workflow_dispatch" or (
+        lane in post_merge.suites() and post_merge.speaks_for_main(run, lane)))
 
 
 def code(text: str) -> str:
@@ -102,7 +103,7 @@ def read_run(run: dict) -> tuple[dict, dict]:
             verdicts.setdefault(name, {"state": "passed", "run": run["id"]})
         if outcome not in ("failure", "timed_out", "cancelled"):
             continue
-        notes = [a["message"] for a in api_pages(f"check-runs/{job['id']}/annotations")
+        notes = [a["message"] or "" for a in api_pages(f"check-runs/{job['id']}/annotations")
                  if a["annotation_level"] == "failure"]
         timed_out = job_timed_out(outcome, notes)
         if not timed_out and no_runner_took_it(notes):
@@ -324,11 +325,12 @@ def catch_up(dry_run: bool = False) -> bool:
             if f"({run['html_url']})" in known:
                 break
             age = now - datetime.fromisoformat(run["updated_at"])
-            until = CATCH_UP_PASS_UNTIL if run["conclusion"] == "success" else CATCH_UP_UNTIL
-            if CATCH_UP_AFTER <= age <= until:
+            no_news = run["conclusion"] == "success" and find_issue(lane, issues)[0] is None
+            if CATCH_UP_AFTER <= age <= (CATCH_UP_PASS_UNTIL if no_news else CATCH_UP_UNTIL):
                 try:
                     print(handle(run, dry_run, fresh))
-                except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
+                except (OSError, subprocess.SubprocessError, AttributeError, KeyError, TypeError,
+                        ValueError) as error:
                     print(f"::error::{lane}: {error}")
                     ok = False
                 fresh = None  # it may have opened or changed the suite's issue
