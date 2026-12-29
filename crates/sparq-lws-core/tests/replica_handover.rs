@@ -26,6 +26,7 @@ use sparq_lws_core::{
 };
 use std::{
     collections::BTreeMap,
+    os::unix::fs::MetadataExt,
     process::{Command, Output},
 };
 
@@ -107,6 +108,11 @@ async fn bootstrap(writer: &Fixture, hosts: &[&Fixture]) {
     }
 }
 
+/// A compaction puts another directory in its place.
+fn inode(f: &Fixture) -> u64 {
+    std::fs::metadata(f.data().join("index")).unwrap().ino()
+}
+
 #[tokio::test]
 async fn the_server_ends_and_the_commands_move_the_writer() {
     let objects = Directory::new();
@@ -131,6 +137,7 @@ async fn the_server_ends_and_the_commands_move_the_writer() {
         .header("x-sparq-replica", "b")
         .json(&json!({"timeline": timeline, "after": after}));
     assert_eq!(asked.send().await.unwrap().status(), StatusCode::NO_CONTENT);
+    let before = inode(&a);
     let done = operator(&a, "/admin/handover", DRAINER, json!({"wait_for": ["b"]})).await;
     let token = done["token"].as_str().unwrap();
     assert!(token.starts_with(&format!("{position}.")), "{done}");
@@ -138,7 +145,8 @@ async fn the_server_ends_and_the_commands_move_the_writer() {
     let log = String::from_utf8(output.stderr).unwrap();
     assert_eq!(output.status.code(), Some(0), "{log}");
     assert!(log.contains(&format!("Token: {token}")), "{log}");
-    // The journal stays as it was: only the marker has changed since the last commit.
+    // Nothing is compacted for whoever goes on: only the marker has changed.
+    assert_eq!(inode(&a), before);
     let index = EmbeddedSparqClient::open_replica(&a.data()).unwrap();
     let kept = index.replica_history().await.unwrap().position();
     assert_eq!(kept.to_string(), position);

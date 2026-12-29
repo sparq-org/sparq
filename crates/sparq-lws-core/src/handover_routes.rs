@@ -47,7 +47,10 @@ fn default_secs() -> u64 {
 impl Ask {
     fn valid(&self) -> bool {
         !self.wait_for.is_empty()
-            && self.wait_for.iter().all(|name| super::config::is_name(name))
+            && self
+                .wait_for
+                .iter()
+                .all(|name| super::config::is_name(name))
             && (1..=MAX_SECS).contains(&self.time_limit_secs)
     }
 }
@@ -103,7 +106,11 @@ impl Handover {
         if let Err(refused) = self.drain.operator(request.headers()) {
             return refused;
         }
-        let body = timeout(Duration::from_secs(2), to_bytes(request.into_body(), 16 << 10)).await;
+        let body = timeout(
+            Duration::from_secs(2),
+            to_bytes(request.into_body(), 16 << 10),
+        )
+        .await;
         let ask = match body {
             Ok(Ok(body)) => serde_json::from_slice::<Ask>(&body).ok(),
             _ => None,
@@ -141,7 +148,10 @@ impl Handover {
                 "the server is not ready, or another handover or shutdown has begun",
             ));
         };
-        eprintln!("  HANDOVER: changes are refused for up to {} seconds", ask.time_limit_secs);
+        eprintln!(
+            "  HANDOVER: changes are refused for up to {} seconds",
+            ask.time_limit_secs
+        );
         let done = self.end_writer(ask, until, &pause).await?;
         pause.stop();
         Ok(done)
@@ -165,7 +175,11 @@ impl Handover {
         .await?
         .map_err(|e: sparq_lws_core::store::SparqError| failed(&e))?;
         let lists = self
-            .before(until, "reading the snapshot key lists", self.index.snapshot_lists())
+            .before(
+                until,
+                "reading the snapshot key lists",
+                self.index.snapshot_lists(),
+            )
             .await?
             .map_err(|e| failed(&e))?;
         loop {

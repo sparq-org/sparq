@@ -571,3 +571,39 @@ mod lists {
         );
     }
 }
+
+/// Its key list is not stored yet, so the token of a handover would not name it.
+#[cfg(feature = "log-shipping")]
+#[tokio::test]
+async fn a_writer_is_not_handed_over_while_a_snapshot_is_written() {
+    use crate::store::embedded::HandoverToken;
+
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("format.json"), "{}").unwrap();
+    let index = EmbeddedSparqClient::open_shipping_writer(root.path(), Default::default()).unwrap();
+    let token = HandoverToken {
+        position: index
+            .ship_reader()
+            .unwrap()
+            .head()
+            .unwrap()
+            .history
+            .position(),
+        lists: "0".repeat(64),
+    };
+    let staged = index.snapshot_job(Snapshots::stage).await.unwrap();
+    assert!(index.snapshot_running().await.unwrap());
+    let refused = index.hand_over(token.clone()).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("still being written"),
+        "{refused}"
+    );
+    assert!(!index.handed_over());
+    index
+        .snapshot_job(move |snapshots, _| snapshots.publish(&staged))
+        .await
+        .unwrap();
+    assert!(!index.snapshot_running().await.unwrap());
+    assert!(index.hand_over(token).await.unwrap());
+    assert!(index.handed_over());
+}

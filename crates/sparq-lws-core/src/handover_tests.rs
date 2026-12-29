@@ -6,7 +6,7 @@ use sparq_lws_core::store::{embedded::HandoverToken, reconcile_orphans, Reconcil
 const ROUTE: &str = "/admin/handover";
 
 impl Site {
-    fn named(&self, data: &Directory, origin: &str, name: &str) -> StorageConfig {
+    fn named(&self, data: &Directory, origin: &str, name: &str, encrypted: bool) -> StorageConfig {
         self.config(
             data,
             &[
@@ -14,18 +14,31 @@ impl Site {
                 (ENV_SHIP_TOKEN, SECRET),
                 (ENV_REPLICA_WAIT, "2000"),
                 (ENV_REPLICA_NAME, name),
+                (ENV_CRYPT_PROVIDER, if encrypted { "local" } else { "none" }),
             ],
         )
     }
 
-    fn writing(&self, data: &Directory) -> StorageConfig {
-        let tokens = [(ENV_SHIP_TOKEN, SECRET), (ENV_SNAPSHOT_TOKEN, SNAP)];
-        self.config(data, &tokens)
+    fn writing(&self, data: &Directory, encrypted: bool) -> StorageConfig {
+        self.config(
+            data,
+            &[
+                (ENV_SHIP_TOKEN, SECRET),
+                (ENV_SNAPSHOT_TOKEN, SNAP),
+                (ENV_CRYPT_PROVIDER, if encrypted { "local" } else { "none" }),
+            ],
+        )
     }
 
-    async fn join(&self, image: &Path, origin: &str, name: &str) -> (Directory, Server) {
+    async fn join(
+        &self,
+        image: &Path,
+        origin: &str,
+        name: &str,
+        encrypted: bool,
+    ) -> (Directory, Server) {
         let data = Directory::new();
-        let cfg = self.named(&data, origin, name);
+        let cfg = self.named(&data, origin, name, encrypted);
         cfg.bootstrap_replica(image).await.unwrap();
         let replica = self.boot(&cfg, false).await;
         (data, replica)
@@ -95,21 +108,31 @@ async fn unused(cfg: &StorageConfig, server: &Server) -> usize {
 
 #[test]
 fn the_writer_moves_to_a_replica_and_back_and_snapshots_keep_their_bytes() {
+    move_and_return(false);
+}
+
+/// The new writer goes on with the data keys and the seal counts of the old one.
+#[test]
+fn the_writer_moves_with_encryption() {
+    move_and_return(true);
+}
+
+fn move_and_return(encrypted: bool) {
     run(async {
         let site = Site::new();
-        let writer = site.boot(&site.writer(false), true).await;
+        let writer = site.boot(&site.writer(encrypted), true).await;
         site.put(&writer, "/kept", "in the snapshot").await;
         let image = site.image(&writer).await;
         let snapshot = image.file_name().unwrap().to_str().unwrap().to_owned();
         let origin = writer.listener.url.clone();
-        let (b, on_b) = site.join(&image, &origin, "b").await;
-        let (c, on_c) = site.join(&image, &origin, "c").await;
+        let (b, on_b) = site.join(&image, &origin, "b", encrypted).await;
+        let (c, on_c) = site.join(&image, &origin, "c", encrypted).await;
         site.put(&writer, "/moved", "before").await;
 
         let first = site.hand_over(&writer, &["b", "c"]).await;
         ended(writer).await;
         assert_eq!(role(&site.data.0.join("index")), "root-replica");
-        assert_eq!(token(&site.writer(false)).await, first);
+        assert_eq!(token(&site.writer(encrypted)).await, first);
         for replica in [&on_b, &on_c] {
             assert_eq!(
                 replica.index.replica_history().await.unwrap().position(),
@@ -117,19 +140,27 @@ fn the_writer_moves_to_a_replica_and_back_and_snapshots_keep_their_bytes() {
             );
         }
         // The old directory is no writer any more, and `b` is none yet.
-        assert!(site.writer(false).open_embedded().await.is_err());
+        assert!(site.writer(encrypted).open_embedded().await.is_err());
         on_b.stop().await;
         on_c.stop().await;
-        assert!(site.writing(&b).open_embedded().await.is_err());
+        assert!(site.writing(&b, encrypted).open_embedded().await.is_err());
 
-        site.named(&b, &origin, "b").promote(&first).await.unwrap();
+        site.named(&b, &origin, "b", encrypted)
+            .promote(&first)
+            .await
+            .unwrap();
         assert_eq!(role(&b.0.join("index")), "root-writer");
-        assert!(site.writing(&b).promote(&first).await.is_err(), "only once");
-        let writer = site.boot(&site.writing(&b), false).await;
+        assert!(
+            site.writing(&b, encrypted).promote(&first).await.is_err(),
+            "only once"
+        );
+        let writer = site.boot(&site.writing(&b, encrypted), false).await;
         let origin = writer.listener.url.clone();
-        let on_c = site.boot(&site.named(&c, &origin, "c"), false).await;
+        let on_c = site
+            .boot(&site.named(&c, &origin, "c", encrypted), false)
+            .await;
         let on_a = site
-            .boot(&site.named(&site.data, &origin, "a"), false)
+            .boot(&site.named(&site.data, &origin, "a", encrypted), false)
             .await;
         site.put(&writer, "/moved", "after").await;
         site.put(&writer, "/kept", "overwritten").await;
@@ -138,7 +169,7 @@ fn the_writer_moves_to_a_replica_and_back_and_snapshots_keep_their_bytes() {
         }
         // The new writer has never held the snapshot, and still keeps its bytes. Only the first
         // body of the other resource is left over.
-        assert_eq!(unused(&site.writing(&b), &writer).await, 1);
+        assert_eq!(unused(&site.writing(&b, encrypted), &writer).await, 1);
 
         let second = site.hand_over(&writer, &["a"]).await;
         assert_ne!(second.position.timeline, first.position.timeline);
@@ -147,9 +178,9 @@ fn the_writer_moves_to_a_replica_and_back_and_snapshots_keep_their_bytes() {
         on_a.stop().await;
         on_c.stop().await;
         // A token of an earlier handover names a position that is past.
-        assert!(site.writer(false).promote(&first).await.is_err());
-        site.writer(false).promote(&second).await.unwrap();
-        let writer = site.boot(&site.writer(false), false).await;
+        assert!(site.writer(encrypted).promote(&first).await.is_err());
+        site.writer(encrypted).promote(&second).await.unwrap();
+        let writer = site.boot(&site.writer(encrypted), false).await;
         assert_eq!(body(site.read(&writer, "/kept").await).await, "overwritten");
         let history = writer.index.ship_reader().unwrap().head().unwrap().history;
         for past in [first.position, second.position] {
@@ -158,13 +189,13 @@ fn the_writer_moves_to_a_replica_and_back_and_snapshots_keep_their_bytes() {
                 sparq_core::shipping::Inclusion::Included
             );
         }
-        assert_eq!(unused(&site.writer(false), &writer).await, 1);
+        assert_eq!(unused(&site.writer(encrypted), &writer).await, 1);
         writer.stop().await;
-        site.writer(false)
+        site.writer(encrypted)
             .restore_snapshot(&snapshot)
             .await
             .unwrap();
-        let writer = site.boot(&site.writer(false), false).await;
+        let writer = site.boot(&site.writer(encrypted), false).await;
         assert_eq!(
             body(site.read(&writer, "/kept").await).await,
             "in the snapshot"
@@ -183,9 +214,9 @@ fn a_missing_replica_keeps_the_writer_unless_the_operator_goes_on_without_it() {
             .await
             .unwrap();
         let image = site.image(&writer).await;
-        let (b, on_b) = site.join(&image, &writer.listener.url, "b").await;
+        let (b, on_b) = site.join(&image, &writer.listener.url, "b", false).await;
         let relay = Relay::start(&site, &writer).await;
-        let (c, on_c) = site.join(&image, relay.url(), "c").await;
+        let (c, on_c) = site.join(&image, relay.url(), "c", false).await;
         relay.polling().await;
         relay.feed(Mode::Pause);
         site.put(&writer, "/item", "one").await;
@@ -233,8 +264,8 @@ fn a_missing_replica_keeps_the_writer_unless_the_operator_goes_on_without_it() {
         let token: HandoverToken = reply["token"].as_str().unwrap().parse().unwrap();
         ended(writer).await;
         on_b.stop().await;
-        site.writing(&b).promote(&token).await.unwrap();
-        let writer = site.boot(&site.writing(&b), false).await;
+        site.writing(&b, false).promote(&token).await.unwrap();
+        let writer = site.boot(&site.writing(&b, false), false).await;
         assert_eq!(body(site.read(&writer, "/item").await).await, "two");
 
         // The other one has missed entries that the new writer does not have.
@@ -242,9 +273,9 @@ fn a_missing_replica_keeps_the_writer_unless_the_operator_goes_on_without_it() {
         relay.feed(Mode::Pass);
         stopped(&site, &on_c, "410").await;
         on_c.stop().await;
-        assert!(site.writing(&c).promote(&token).await.is_err());
+        assert!(site.writing(&c, false).promote(&token).await.is_err());
         let image = b.0.join("snapshots").join(site.snapshot(&writer).await);
-        let (_c, on_c) = site.join(&image, &writer.listener.url, "c").await;
+        let (_c, on_c) = site.join(&image, &writer.listener.url, "c", false).await;
         assert_eq!(body(site.read(&on_c, "/item").await).await, "two");
         on_c.stop().await;
         writer.stop().await;
@@ -260,7 +291,7 @@ fn while_it_waits_the_writer_serves_reads_and_refuses_changes() {
         site.put(&writer, "/item", "old").await;
         let image = site.image(&writer).await;
         let relay = Relay::start(&site, &writer).await;
-        let (_b, on_b) = site.join(&image, relay.url(), "b").await;
+        let (_b, on_b) = site.join(&image, relay.url(), "b", false).await;
         relay.polling().await;
         relay.feed(Mode::Pause);
         site.put(&writer, "/item", "new").await;
@@ -341,8 +372,8 @@ fn promotion_needs_the_position_and_the_key_lists_of_the_old_writer() {
         let writer = site.boot(&site.writer(false), true).await;
         let image = site.image(&writer).await;
         let id = image.file_name().unwrap().to_str().unwrap().to_owned();
-        let (b, on_b) = site.join(&image, &writer.listener.url, "b").await;
-        let cfg = site.named(&b, &writer.listener.url, "b");
+        let (b, on_b) = site.join(&image, &writer.listener.url, "b", false).await;
+        let cfg = site.named(&b, &writer.listener.url, "b", false);
         site.put(&writer, "/item", "text").await;
 
         // Without the list of a snapshot the writer stays, and says which one it is.
@@ -404,15 +435,15 @@ fn promotion_needs_the_position_and_the_key_lists_of_the_old_writer() {
         // Only a directory that was handed over, and has not moved on, has a token.
         assert!(cfg.handover_token().await.is_err());
         cfg.promote(&token).await.unwrap();
-        let writer = site.boot(&site.writing(&b), false).await;
-        let old = site.named(&site.data, &writer.listener.url, "a");
+        let writer = site.boot(&site.writing(&b, false), false).await;
+        let old = site.named(&site.data, &writer.listener.url, "a", false);
         let on_a = site.boot(&old, false).await;
         at(&on_a, site.position(&writer).await).await;
         on_a.stop().await;
         assert!(old.handover_token().await.is_err());
         assert!(old.promote(&token).await.is_err());
         writer.stop().await;
-        assert!(site.writing(&b).handover_token().await.is_err());
+        assert!(site.writing(&b, false).handover_token().await.is_err());
     });
 }
 
@@ -495,7 +526,7 @@ fn only_the_operator_of_a_shipping_writer_can_hand_it_over() {
         );
         site.put(&writer, "/item", "never refused").await;
         let image = site.image(&writer).await;
-        let (_b, on_b) = site.join(&image, &writer.listener.url, "b").await;
+        let (_b, on_b) = site.join(&image, &writer.listener.url, "b", false).await;
         let ask = site.ask(&on_b.listener.url, serde_json::json!({"wait_for": ["b"]}));
         let refused = ask.send().await.unwrap().status();
         assert_eq!(refused, StatusCode::MISDIRECTED_REQUEST);

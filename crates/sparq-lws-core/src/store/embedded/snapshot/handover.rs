@@ -74,7 +74,12 @@ impl EmbeddedSparqClient {
     pub async fn snapshot_running(&self) -> Result<bool, SparqError> {
         // Behind every job that was sent before this one.
         self.snapshot_job(|snapshots, _| {
-            Ok(!snapshots.pins.read().expect("snapshot pins").staged.is_empty())
+            Ok(!snapshots
+                .pins
+                .read()
+                .expect("snapshot pins")
+                .staged
+                .is_empty())
         })
         .await
     }
@@ -99,7 +104,13 @@ impl EmbeddedSparqClient {
         let lifecycle = self.lifecycle.clone();
         self.snapshot_job(move |snapshots, graph| {
             let failed = |e: io::Error| engine_err("handover", e.to_string());
-            if !snapshots.pins.read().expect("snapshot pins").staged.is_empty() {
+            if !snapshots
+                .pins
+                .read()
+                .expect("snapshot pins")
+                .staged
+                .is_empty()
+            {
                 return Err(failed(invalid("a snapshot is still being written")));
             }
             let published = graph.shipping_history().map_err(failed)?.position();
