@@ -1,0 +1,14 @@
+{
+ "pr": 7969,
+ "sha": "44dee9a4be1dd857055f77de069e692677c63f41",
+ "title": "feat(zk-exact-wasm): sign documents as credentials from JavaScript",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
+ "joined": "2026-12-29T23:21:05.532451+00:00",
+ "hold_from": "2026-12-29T23:21:05.532451+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
