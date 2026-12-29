@@ -17,8 +17,9 @@
 #             wins. Without it every change counts.
 # `idle_hours`  start the suite also without a change, when its last run is this old: only for one
 #             that tries new inputs in every run.
-# `own_runs_only`  true: a run that a person starts does other work than the one started from
-#             here, so it does not count as the suite's last run.
+# `own_runs_only`  true: a run that a person starts does or can do other work than the one started
+#             from here (it has inputs, or looks at who started it). So it does not count as the
+#             suite's last run, and it neither opens nor clears the suite's alert issue.
 #
 # scripts/tests/test_pr_trigger_policy.py checks this file against the workflows.
 
@@ -433,6 +434,7 @@ paths = [
 [[suite]]
 workflow = "ci.yml"
 hours = 24
+own_runs_only = true
 
 # The same tests with other features.
 [[suite]]
@@ -443,7 +445,7 @@ hours = 24
 [[suite]]
 workflow = "nightly-full-sweep.yml"
 hours = 24
-own_runs_only = true # a person's dispatch runs the short smoke mode unless told otherwise
+own_runs_only = true
 
 [[suite]]
 workflow = "kani.yml"
@@ -510,6 +512,7 @@ paths = [
 [[suite]]
 workflow = "shacl-diff-fuzz.yml"
 hours = 24
+own_runs_only = true
 paths = [
   "crates/**",
   "vendor/**",
@@ -525,7 +528,9 @@ paths = [
 [[suite]]
 workflow = "fuzz.yml"
 hours = 24
-idle_hours = 168
+# Under a week: GitHub deletes a cache that nobody read for seven days, and it holds the corpus.
+idle_hours = 144
+own_runs_only = true
 paths = [
   "crates/**",
   "vendor/**",
@@ -546,6 +551,7 @@ paths = [
 workflow = "differential.yml"
 hours = 24
 idle_hours = 168
+own_runs_only = true
 paths = [
   "crates/**",
   "vendor/**",
@@ -563,6 +569,7 @@ paths = [
 workflow = "differential-update.yml"
 hours = 24
 idle_hours = 168
+own_runs_only = true
 paths = [
   "crates/**",
   "vendor/**",
@@ -580,6 +587,7 @@ paths = [
 workflow = "metamorph.yml"
 hours = 24
 idle_hours = 168
+own_runs_only = true
 paths = [
   "crates/**",
   "vendor/**",

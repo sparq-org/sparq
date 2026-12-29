@@ -7,8 +7,7 @@
 # This file holds only the STATIC defaults (exclusions). The per-crate ratchet metric +
 # floor lives in bench/mutants-baseline.json and is enforced by scripts/mutants-gate.py.
 # cargo-mutants is SLOW (it rebuilds + reruns the test suite once per mutant), so the
-# gate runs once a week at most (.github/workflows/mutants.yml), NEVER
-# per-commit — exactly mirroring the coverage nightly/full split.
+# gate runs once in four weeks at most (.github/workflows/mutants.yml), NEVER per-commit.
 #
 # EXCLUSIONS — rationale mirrors bench/coverage-floor.json's floor:0 crates:
 #   • sparq-cli / sparq-conformance / sparq-gpu are PRESENCE-gated, not %-gated, in the

@@ -81,6 +81,34 @@ DAILY_CHECKS = dict.fromkeys((
     "asan.yml", "ci.yml", "datalog-souffle.yml", "differential.yml", "differential-update.yml",
     "feature-matrix.yml", "formal-verification.yml", "fuzz.yml", "kani.yml", "metamorph.yml",
     "nightly-full-sweep.yml", "shacl-diff-fuzz.yml"), 24) | {"mutants.yml": 672}
+# What a daily check reads although no step names it: the build setup, for each that lists paths,
+# and the data of its tests.
+BUILD_SETUP = frozenset({
+    "crates/**", "vendor/**", "Cargo.toml", "Cargo.lock", "rust-toolchain*", ".cargo/**"})
+DATA_READ = {
+    "asan.yml": {"bench/qlever-olympics/**"},
+    "fuzz.yml": {"fuzz/**", "bench/differential-divergences.json"},
+    "differential.yml": {"bench/differential-divergences.json"},
+    "differential-update.yml": {"bench/differential-divergences.json"},
+    "formal-verification.yml": {".github/workflows/kani.yml"},
+    "kani.yml": {"ci/formal-verification.toml"},
+}
+# Every job of a daily check that has a condition. A job that never runs reports nothing, so a new
+# condition needs a look at both kinds of run: the one post-merge.yml starts and a person's.
+BY_A_PERSON = f"github.actor != '{post_merge.BOT}'"
+DAILY_CONDITIONS = {
+    "ci.yml:coverage-floors": BY_A_PERSON,
+    "ci.yml:coverage-measure": BY_A_PERSON,
+    "ci.yml:coverage-engine-run": BY_A_PERSON,
+    "ci.yml:coverage-engine-merge": "needs.coverage-engine-run.result == 'success'",
+    "ci.yml:coverage": f"always() && {BY_A_PERSON}",
+    "feature-matrix.yml:opt-in-features": "needs.setup.outputs.legs != '0'",
+    "formal-verification.yml:kani": "needs.fv-select.outputs.any == 'true'",
+    "nightly-full-sweep.yml:push-refreshed-baselines":
+        "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && "
+        "inputs.refresh_visual_baselines",
+    "nightly-full-sweep.yml:tauri-smoke-other-os": "needs.config.outputs.mode == 'full'",
+}
 # The workflows that still start on every push to main, and why.
 ON_EVERY_PUSH = {
     "post-merge.yml": "starts the suites that are due",
@@ -254,7 +282,8 @@ class PostMergeLanes(unittest.TestCase):
     def test_only_a_suite_with_new_inputs_every_time_runs_without_a_change(self):
         self.assertEqual({name: entry.idle_hours for name, entries in TABLE.items()
                           for entry in entries if entry.idle_hours is not None},
-                         dict.fromkeys(nightly_alert.MOVING, 168))
+                         # The fuzzing corpus is in a cache that GitHub deletes after a week.
+                         dict.fromkeys(nightly_alert.MOVING, 168) | {"fuzz.yml": 144})
 
     def test_a_daily_check_starts_for_every_file_its_steps_name(self):
         docs = documents()
@@ -265,6 +294,9 @@ class PostMergeLanes(unittest.TestCase):
                         f".github/workflows/{name}", "crates/sparq-core/src/lib.rs"}
                     self.assertEqual([file for file in sorted(named)
                                       if not post_merge.matches(entry.paths, [file])], [])
+                    if entry.paths is not None:
+                        self.assertEqual((BUILD_SETUP | DATA_READ.get(name, set()))
+                                         - set(entry.paths), set())
 
     def test_which_files_the_steps_of_a_job_name(self):
         job = {"steps": [{"run": "cd x && python3 ./scripts/ci_report_finding.py --log no/file"},
@@ -305,12 +337,11 @@ class PostMergeLanes(unittest.TestCase):
                                   else (DEFAULT_INPUTS[name, key],))
 
     def test_the_run_that_post_merge_starts_is_the_whole_check(self):
-        # A person's dispatch of these three does less, or other work.
         docs = documents()
-        bot = f"github.actor != '{post_merge.BOT}'"
-        self.assertEqual({job_id for job_id, job in docs["ci.yml"]["jobs"].items()
-                          if bot in str(job.get("if"))},
-                         {"coverage-floors", "coverage-measure", "coverage-engine-run", "coverage"})
+        self.assertEqual({f"{name}:{job_id}": job["if"] for name in DAILY_CHECKS
+                          for job_id, job in docs[name]["jobs"].items() if "if" in job},
+                         DAILY_CONDITIONS)
+        # A person's dispatch of these does less, or other work.
         for name, job_id, step_id, person, started in (
                 ("fuzz.yml", "fuzz", "budget", "secs=120", "secs=240"),
                 ("nightly-full-sweep.yml", "config", "cfg", "mode=smoke", "mode=full")):
@@ -325,8 +356,23 @@ class PostMergeLanes(unittest.TestCase):
                                                      "GITHUB_ACTOR": actor,
                                                      "GITHUB_OUTPUT": str(output)})
                     self.assertIn(expected, output.read_text(encoding="utf-8").split())
-        self.assertEqual([name for name in TABLE if any(e.own_runs_only for e in TABLE[name])],
-                         ["nightly-full-sweep.yml"])
+
+    def test_a_person_s_run_that_can_differ_does_not_count(self):
+        docs = documents()
+        self.assertEqual(
+            {name for name in TABLE if any(entry.own_runs_only for entry in TABLE[name])},
+            {name for name in DAILY_CHECKS if (triggers(docs[name])["workflow_dispatch"] or {})
+             .get("inputs") or re.search(r"github\.actor\b|GITHUB_ACTOR", str(docs[name]["jobs"]))})
+
+    def test_no_job_waits_for_a_schedule_that_is_gone(self):
+        # Such a job or step never runs, and nothing turns red. `triggering_actor` is the person
+        # who re-runs the daily run, which must still do the daily work.
+        for name, doc in documents().items():
+            if "schedule" in triggers(doc) or name == "nightly-alerts.yml":
+                continue  # nightly-alerts reads the event of the run that it reports
+            text = str(doc["jobs"]).replace("event_name != 'schedule'", "")
+            with self.subTest(workflow=name):
+                self.assertNotRegex(text, r"\bschedule\b|\btriggering_actor\b")
 
     def test_only_a_workflow_that_watches_the_outside_has_a_schedule(self):
         self.assertEqual({name for name, doc in documents().items()

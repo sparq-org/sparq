@@ -1,8 +1,12 @@
 # mutants — the cargo-mutants sweep over the workspace: would a test notice if this line changed?
 #
-# WHEN: at most once in four weeks, when something merged since the last sweep. post-merge.yml starts it
-# (ci/post-merge.toml). It is the largest single runner claim in the repository, so nothing else
-# starts it as a side effect. By hand: gh workflow run mutants.yml --ref <branch>
+# WHEN: at most once in four weeks, when something merged since the last sweep. post-merge.yml
+# starts it (ci/post-merge.toml). It is the largest single runner claim in the repository, so
+# nothing else starts it as a side effect. By hand: gh workflow run mutants.yml --ref <branch>
+#
+# TO STOP A SWEEP, switch the workflow off first and then cancel its run. A cancelled run gives no
+# verdict, so otherwise post-merge.yml starts another one within the hour:
+#   gh workflow disable mutants.yml && gh run cancel <run id>
 name: mutants
 
 on:
@@ -472,9 +476,8 @@ jobs:
         # seeding — the gate verdict is --check.
         # sq-qcnn.28: continue-on-error:true at STEP level (in addition to job
         # level) so that a runner shutdown mid-cargo-mutants does not mark the job as failure:
-        # the artifact upload (if: always()) still runs, and the job exits success even when the
-        # runner receives a shutdown signal. The ratchet regression is still reported in the step
-        # summary; only the JOB conclusion changes from failure to success.
+        # the artifact upload (if: always()) still runs. The ratchet regression is reported in the
+        # step summary and does not fail the job. A sweep that did not finish does: last step.
         id: run_mutants
         continue-on-error: true
         env:
@@ -516,7 +519,7 @@ jobs:
             || mutation_exit=$?
           echo "::endgroup::"
           case "$mutation_exit" in
-            0|2|3) ;;
+            0|2|3) echo "finished=true" >> "$GITHUB_OUTPUT" ;;
             *) echo "::warning::cargo-mutants $CRATE $SHARD did not finish (exit $mutation_exit)" ;;
           esac
           # Run the ratchet --check on THIS crate's outcomes. --check NEVER fails on an
@@ -558,3 +561,9 @@ jobs:
           path: |
             target/mutants/${{ matrix.crate }}${{ steps.run_mutants.outputs.artifact_suffix }}/mutants.out/outcomes.json
             target/mutants/${{ matrix.crate }}${{ steps.run_mutants.outputs.artifact_suffix }}/mutants.out/mutants.json
+      - name: Report a sweep of this crate that did not finish
+        # The job turns red and the alert lists it; the run stays green (continue-on-error above).
+        if: ${{ !cancelled() && steps.run_mutants.outputs.finished != 'true' }}
+        run: |
+          echo "::error::cargo-mutants did not finish for this crate, so part of it was not measured"
+          exit 1

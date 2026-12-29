@@ -7,7 +7,8 @@ will give one. That run's commit is the base. The suite is due when a file that 
 the base and main's newest commit matches the table's paths and the table's hours have passed
 since that run started. No such change, no run: not when the hours are long past, and not when
 the suite is red. Only a suite that tries new inputs in every run also starts without a change,
-after the table's `idle_hours`. A run that hit its time limit counts as failed (main_health.run_state).
+after the table's `idle_hours`. A run that hit its time limit counts as failed
+(main_health.run_state).
 
 A first failure does not wait for the hours when a listed path changed, so that a fix is
 confirmed soon. A suite that failed twice in a row waits, and so does one that every change
@@ -22,9 +23,9 @@ Two things look past the hours and the paths:
   * a release: while the workspace version has no tag and main's newest commit is the version
     commit, every suite of the release gate (main_health.SUITES) needs a run on that commit;
   * `--all`, for a person. It leaves out the daily checks that no release needs: they take many
-    runner hours. Start one of those with `gh workflow run <workflow> --ref main`.
+    runner hours. docs/branch-protection.md says how to start one of those by hand.
 
-A suite is not started again on a commit where it gave a verdict. A run that was cancelled there,
+A suite is not started again on a commit where it gave a verdict, unless `idle_hours` says so. A run that was cancelled there,
 or that no runner took, is repeated once; after that a person has to start it (or use --all).
 
 GitHub starts a suite on a branch, not on a commit, so a merge that lands between this script's
@@ -104,8 +105,15 @@ def decide(entries: list[post_merge.Entry], runs: list[dict], head: str, now: da
            release: str | None = None, everything: bool = False) -> tuple[bool, str]:
     """(is this suite due on `head`?, why). `runs` are its runs on main, newest first."""
     here = [run for run in runs if run["head_sha"] == head]
-    if any(map(answers, here)):
-        return False, "it ran on this commit"
+    verdict = next((age for age, run in enumerate(here) if answers(run)), None)
+    if verdict is not None:
+        idle = [entry.idle_hours for entry in entries if entry.idle_hours is not None]
+        # Two cancelled runs since then: a person has to start it, as below.
+        if not idle or verdict > 1 or any(map(unfinished, here)):
+            return False, "it ran on this commit"
+        when = datetime.fromisoformat(here[verdict]["created_at"]) + timedelta(hours=min(idle))
+        return when - SLACK <= now, ("it ran on this commit, but every run tries new inputs; "
+                                     f"due from {when:%Y-%m-%d %H:%M} UTC")
     if len(here) > 1 and not everything:
         return False, "its runs on this commit were cancelled: start it by hand"
     if everything:

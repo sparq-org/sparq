@@ -231,6 +231,23 @@ class Batch(unittest.TestCase):
         self.quiet("js.yml", "gui.yml")
         self.assertEqual(self.tick()[0], ["pages.yml"])
 
+    def test_new_inputs_also_run_on_a_commit_that_has_a_verdict(self):
+        # Nothing at all was merged since the last run.
+        self.table.write_text(f"{TABLE}idle_hours = 168\n", encoding="utf-8")
+        for ran, due in (([("success", 167)], []), ([("success", 169)], ["pages.yml"]),
+                         ([("failure", 169)], ["pages.yml"]), ([("queued", 169)], []),
+                         ([("success", 400), ("success", 1)], []),
+                         ([("success", 169), ("cancelled", 1)], ["pages.yml"]),
+                         ([("success", 169), ("cancelled", 2), ("cancelled", 1)], []),
+                         ([("success", 169), ("in_progress", 1)], [])):
+            with self.subTest(ran):
+                self.runs = {}
+                for workflow in ("gui.yml", "js.yml"):  # without `idle_hours`: never
+                    self.ran(workflow, self.base, hours=10_000)
+                for outcome, hours in ran:
+                    self.ran("pages.yml", self.base, outcome, hours=hours)
+                self.assertEqual(self.tick()[0], due)
+
     def test_a_person_s_run_that_does_other_work_does_not_count(self):
         merged = self.commit("site/a")
         for line, actor, due in (("", "someone", []),

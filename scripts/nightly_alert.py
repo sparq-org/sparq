@@ -20,7 +20,7 @@ was skipped stays, marked as not run since. Comments are for news:
     as that job here: which shard draws the failing test changes from night to night. A job
     that passes and fails again while others stay red is silent by design.
 
-Runs can finish out of order (the weekly sweep outlasts the next nightly runs). A job that a
+Runs can finish out of order (a long run outlasts the next one). A job that a
 newer completed run of any of these events also ran is judged by that run, not by this one.
 
 GitHub reports a job timeout as `cancelled`, so the job's annotations tell a timeout from a
@@ -32,7 +32,7 @@ retry posts what is missing and nothing twice. Any API error is fatal.
 `--catch-up` handles the suites of ci/post-merge.toml whose newest finished runs no issue mentions
 yet. GitHub does not document whether nightly-alerts.yml starts after a run that a workflow's own
 token started, so post-merge.yml calls this once an hour. The token has an hourly limit of
-requests that the whole repository shares, so one listing serves every suite.
+requests that the whole repository shares, so one listing serves every suite but the slow ones.
 
     GITHUB_REPOSITORY=owner/repo scripts/nightly_alert.py <run id> | --catch-up [--dry-run]
 """
@@ -59,6 +59,9 @@ WATCHED_EVENTS = ("schedule", "push", "workflow_dispatch")
 # A pass costs a request at every call, so without an open issue to clear it counts for less.
 CATCH_UP_AFTER, CATCH_UP_UNTIL = timedelta(minutes=30), timedelta(days=1)
 CATCH_UP_PASS_UNTIL = timedelta(hours=2)
+# A run is listed by when it was created. It may wait and work for a day before it finishes, and
+# these for longer.
+CATCH_UP_RUNNING, CATCH_UP_SLOW = timedelta(days=1), {"mutants.yml": timedelta(days=14)}
 STATE_RE = re.compile(r"<!-- nightly-alert (\{.*\}) -->")
 MARK_RE = re.compile(r"<!-- nightly-alert ((?:finding|run) \S+) -->")
 FINDING_RE = re.compile(r"Finding ([0-9a-f]{12})\n")
@@ -306,17 +309,22 @@ def handle(run: dict, dry_run: bool = False, issues: list[dict] | None = None) -
 def catch_up(dry_run: bool = False) -> bool:
     """Handle what no issue mentions yet; returns whether every suite could be handled."""
     now, ok = datetime.now(timezone.utc), True
-    # A run may have waited for a runner or worked for long before it finished.
-    since = (now - CATCH_UP_UNTIL - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def created(running: timedelta) -> str:
+        return f"{now - CATCH_UP_UNTIL - running:%Y-%m-%dT%H:%M:%SZ}"
     issues = open_bot_issues()
     # Closed ones too: closing one must not make the next call open another for the same run.
     known = "\n".join(i["body"] or "" for i in issues + api_pages(
-        f"issues?state=closed&creator=github-actions%5Bbot%5D&since={since}")
+        f"issues?state=closed&creator=github-actions%5Bbot%5D&since={created(CATCH_UP_RUNNING)}")
         if i["user"]["login"] == BOT)
+    listed = {}
+    for path, running in {"actions": CATCH_UP_RUNNING, **{
+            f"actions/workflows/{lane}": time for lane, time in CATCH_UP_SLOW.items()}}.items():
+        listed |= {run["id"]: run for run in api_pages(
+            f"{path}/runs?branch=main&event=workflow_dispatch&status=completed"
+            f"&created=%3E%3D{created(running)}", "workflow_runs")}
     lanes: dict[str, list[dict]] = {}
-    for run in sorted(api_pages("actions/runs?branch=main&event=workflow_dispatch&status=completed"
-                                f"&created=%3E%3D{since}", "workflow_runs"),
-                      key=lambda r: r["id"], reverse=True):
+    for _, run in sorted(listed.items(), reverse=True):
         if watched(run):
             lanes.setdefault(lane_of(run), []).append(run)
     for lane, runs in lanes.items():

@@ -242,7 +242,8 @@ non-blocking lane:
 
 All other workflows are informational. The heavy suites run **on `main` and on demand**,
 not on pull requests. "Daily" below means at most once a day, and only when something they read
-was merged since their last run (see "Suites on `main` run once for several merges"):
+was merged since their last run. A first failure does not wait for the next day when a path that the
+table names changed (see "Suites on `main` run once for several merges"):
 
 | Workflow | When it runs |
 |---|---|
@@ -304,9 +305,9 @@ suite starts when both hold:
 
 A suite whose inputs did not change does not run again, however long ago it last ran and even
 when it is red. The exception is a check that tries new random inputs in every run (`idle_hours` in
-the table): it also starts once a week without a change. When the script cannot tell what changed, the suite is due. When it cannot read
-a suite's runs, it leaves the suite alone and fails, and the next hourly run tries again. A run
-that hit its time limit counts as failed. One that was cancelled or got no runner gives no
+the table): it also starts about once a week without a change, even when nothing at all was merged.
+When the script cannot tell what changed, the suite is due. When it cannot read a suite's runs, it
+leaves the suite alone and fails, and the next hourly run tries again. A run that hit its time limit counts as failed. One that was cancelled or got no runner gives no
 verdict: the script repeats it once on that commit, and after that a person has to dispatch it.
 
 **What this gives up.** A fault that the pull-request check misses can stay on `main` until the
@@ -320,10 +321,15 @@ exist for that reason also have a schedule. That list is complete in
 - See what is due: `GITHUB_REPOSITORY=sparq-org/sparq python3 scripts/post_merge_batch.py --dry-run`.
 - Start every suite that has no verdict on `main`'s newest commit:
   `gh workflow run post-merge.yml --ref main -f all=true`. This leaves out the daily checks that no
-  release needs; start one of those with `gh workflow run <workflow> --ref main`.
-- A run that `post-merge.yml` starts is the whole check. For `ci.yml`, `fuzz.yml` and
-  `nightly-full-sweep.yml` a person's dispatch does other work: the per-commit coverage tier as well,
-  a shorter fuzzing time, and the smoke mode. The workflows tell the two apart by who started the run.
+  release needs.
+- Start a daily check by hand with `gh workflow run <workflow> --ref main`. For `ci.yml`, `fuzz.yml` and
+  `nightly-full-sweep.yml` that does other work than the daily run: the per-commit coverage tier as
+  well, a shorter fuzzing time, and the smoke mode. The workflows tell the two apart by who started
+  the run. The differential checks take inputs. So for these (`own_runs_only` in the table) a
+  person's run does not count as the last run and does not change the alert issue. To repeat the
+  daily run itself, re-run it: `gh run rerun <run id>`.
+- Stop the mutation sweep by switching `mutants.yml` off first and then cancelling its run. A
+  cancelled run gives no verdict, so otherwise the next merge or the hourly run starts another.
 - A new post-merge suite needs a `workflow_dispatch` trigger, a lane and an entry in the table,
   and no push trigger. `scripts/tests/test_pr_trigger_policy.py` checks this and lists the few
   workflows that still start on each push.

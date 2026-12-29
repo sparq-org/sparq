@@ -123,11 +123,13 @@ class GitHub:
             case ["actions", "workflows", lane, "runs"]:
                 # The event is filtered in the script, not in the query: one lane keeps one
                 # issue across both watched events.
-                assert "event=" not in query, query
-                assert "branch=main&status=completed" in query
+                catching_up = "event=workflow_dispatch&" in query
+                assert catching_up or "event=" not in query, query
+                assert "branch=main&" in query and "&status=completed" in query
                 since = query.split("created=%3E%3D")[1].split("&")[0]
                 return [r for r in reversed(self.runs.values())
-                        if r["workflow_id"] == lane.split(".")[0] and r["created_at"] >= since]
+                        if r["workflow_id"] == lane.split(".")[0] and r["created_at"] >= since
+                        and (r["event"] == "workflow_dispatch" or not catching_up)]
             case ["actions", "runs", number, "jobs"]:
                 return [{"id": int(number) * 100 + i, "name": j["name"],
                          "conclusion": j["conclusion"],
@@ -497,6 +499,14 @@ class Cancelled(AlertCase):
     def test_the_catch_up_records_a_failure_after_hours_without_a_scheduled_run(self):
         self.catch_up((29, "failure", 23 * 60))
         self.assertIn("`ci-main.yml` is failing on `main`.", self.body)
+
+    def test_the_catch_up_sees_a_sweep_that_ran_for_days(self):
+        for run_id, lane in ((27, "mutants.yml"), (28, "ci-main.yml")):
+            self.finished(run_id, "failure", 45, lane=lane)
+            self.github.runs[run_id]["created_at"] = "2026-12-20T00:00:00Z"
+        self.catch_up()
+        self.assertEqual([i["title"] for i in self.github.issues],
+                         ["[nightly] mutants.yml failures on main"])
 
     def test_the_catch_up_clears_an_open_issue_after_hours_without_a_scheduled_run(self):
         self.catch_up((29, "failure", 24 * 60 - 1))
