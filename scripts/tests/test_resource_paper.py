@@ -138,16 +138,17 @@ class ResultTest(unittest.TestCase):
 class MemoryTest(unittest.TestCase):
     def test_loader_identity_below_timeout(self):
         # A renamed executable with the recipe's argv. Keep it alive on stdin after the marker.
+        # Bash, because coreutils can be one binary that refuses to run under another name.
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "resource-paper-oxigraph-v0.5.9"
-            shutil.copy("/bin/cat", exe)
+            shutil.copy("/bin/bash", exe)
             for mode in ("load", "serve-read-only"):
-                (Path(tmp) / mode).write_text("ready\n")
+                (Path(tmp) / mode).write_text("echo ready; read -r\n")
                 with subprocess.Popen(
                     ["timeout", "5", exe, mode, "-"], cwd=tmp, stdin=subprocess.PIPE, stdout=subprocess.PIPE
                 ) as proc:
                     self.assertEqual(proc.stdout.readline(), b"ready\n")
-                    self.assertIsNone(gather.loader_peak(proc.pid, "/bin/cat"))
+                    self.assertIsNone(gather.loader_peak(proc.pid, "/bin/bash"))
                     peak = gather.loader_peak(proc.pid, exe)
                     if mode == "load":
                         self.assertGreater(peak, 0)
