@@ -682,7 +682,7 @@ fn require_update_budget(budget: &crate::QueryBudget) -> Result<(), String> {
 fn apply_update_rebuild(graph: &Graph, upd: &Update) -> Result<Graph, String> {
     // A graph that refuses writes (opened read-only) is not updated, not even into a copy.
     graph.check_writable()?;
-    crate::exec::budget::with_query_budget(&crate::QueryBudget::unlimited(), crate::EbvSemantics::Rec2013, || {
+    crate::exec::budget::with_query_budget(&crate::QueryBudget::unlimited(), crate::EbvSemantics::Rec2013, false, || {
         let mut ds = Dataset::decode(graph);
         for op in &upd.operations {
             apply_op(&mut ds, op)?;

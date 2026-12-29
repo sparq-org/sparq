@@ -110,28 +110,36 @@ export function Workbench() {
     [openTool],
   );
 
-  /** Close a tab; if it was active, focus the previous (never close the last one). */
-  const closeTab = React.useCallback(
-    (toolId: string) => {
-      // A reopened tool starts fresh; it must not replay what an earlier tab was given.
-      setHandoffs((prev) => ({ ...prev, [toolId]: undefined }));
+  const closeQuestions = React.useRef(new Map<string, (close: () => void) => void>());
+  const beforeClose = React.useCallback<WorkbenchActions["beforeClose"]>((id, ask) => {
+    const questions = closeQuestions.current;
+    questions.set(id, ask);
+    return () => { questions.delete(id); };
+  }, []);
+
+  const closeTab = React.useCallback((toolId: string) => {
+    if (tabs.length <= 1) return;
+    const close = () => {
       setTabs((prev) => {
-        if (prev.length <= 1) return prev; // never empty the work area
+        if (prev.length <= 1) return prev;
         const idx = prev.findIndex((t) => t.id === toolId);
         const next = prev.filter((t) => t.id !== toolId);
-        if (toolId === activeId) {
-          const fallback = next[Math.max(0, idx - 1)] ?? next[0];
-          setActiveId(fallback.id);
-        }
+        const fallback = next[Math.max(0, idx - 1)] ?? next[0];
+        setActiveId((current) => current === toolId ? fallback.id : current);
         return next;
       });
-    },
-    [activeId],
-  );
+      setHandoffs((prev) => ({ ...prev, [toolId]: undefined }));
+    };
+    const ask = closeQuestions.current.get(toolId);
+    if (ask) {
+      setActiveId(toolId);
+      ask(close);
+    } else close();
+  }, [tabs.length]);
 
   const actions = React.useMemo<WorkbenchActions>(
-    () => ({ openTool, openWith, handoffs }),
-    [openTool, openWith, handoffs],
+    () => ({ openTool, openWith, handoffs, beforeClose }),
+    [openTool, openWith, handoffs, beforeClose],
   );
 
   return (

@@ -1174,6 +1174,8 @@ jobs:
           python3 scripts/agent-telemetry/tests/test_metrics_row.py
       - name: Check shared same-box runners and exercise teardown with local stand-ins
         run: python3 scripts/tests/test_same_box.py
+      - name: Self-test the resource paper's gather and summary
+        run: python3 scripts/tests/test_resource_paper.py
       - name: shellcheck the reason-dl same-box key self-test
         run: shellcheck scripts/tests/test_reason_dl_same_box_keys.sh
       - name: Self-test reason-dl-same-box.sh (one conversion and envelope per input path)

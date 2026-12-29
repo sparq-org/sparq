@@ -1100,15 +1100,7 @@ mod bytes_ingest {
     }
 }
 
-// ---- sq-q4apb (#2644): the opt-in hosted-web forms bridge, in real wasm ----
-//
-// Drives the REAL exported `Store::deriveForm(data, shapes, focus, format, optionsJson)`
-// in a genuine wasm32 runtime — the surface `gui/app`'s `forms-bridge.ts` feature-detects
-// on the hosted `/app` bundle. The load-bearing assertion is the SAME one the native
-// `src/forms.rs` tests make, but through the wasm binding: the returned string must be
-// byte-identical to serialising `sparq_forms::derive_form`'s `FormDescription` directly,
-// so the bridge is provably a pass-through and never a reconstruction. Also covers the
-// `JsError` Err arm, which the native tests cannot reach (`JsError::new` panics off-wasm).
+// Check the stateless binding against native derivation and exercise JavaScript errors.
 #[cfg(feature = "forms")]
 mod forms {
     use super::*;
@@ -1234,10 +1226,7 @@ mod forms {
         assert_eq!(parsed["groups"][0]["fields"][0]["label"], "Name");
     }
 
-    /// Malformed inputs surface as the `JsError` Err arm across the boundary — the
-    /// `try { … } catch` surface `forms-bridge.ts` relies on — never a trap, and never a
-    /// silently-defaulted derivation. (This arm constructs `JsError`, so only wasm can
-    /// exercise it.)
+    /// Malformed options throw a JavaScript error before derivation.
     #[wasm_bindgen_test]
     fn derive_form_malformed_inputs_are_err_not_trap() {
         let store = Store::load("", "turtle").unwrap();
@@ -1245,6 +1234,17 @@ mod forms {
             store.derive_form(data, shapes, focus, "turtle", options)
         };
         let alice = "http://example.org/alice";
+        let error: wasm_bindgen::JsValue =
+            derive(FORM_DATA, FORM_SHAPES, alice, r#"{"validate":true}"#)
+                .unwrap_err()
+                .into();
+        assert!(format!("{error:?}").contains("FormWorkspace"));
+        for json in [r#"{"validate":1}"#, r#"{"blank_nodes":false}"#, "null"] {
+            assert!(
+                derive(FORM_DATA, FORM_SHAPES, alice, json).is_err(),
+                "{json}"
+            );
+        }
         assert!(
             derive(FORM_DATA, FORM_SHAPES, alice, "not json").is_err(),
             "unparseable options document"

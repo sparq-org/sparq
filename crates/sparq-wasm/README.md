@@ -52,6 +52,8 @@ const n = store.count("SELECT ?s WHERE { ?s a <http://ex/Person> }"); // lazy, n
   `Store.loadJsonLdWithContexts` to fold them into the default graph. The `shacl` feature adds stateless
   `Store.validate(data, shapes, format)` and `Store.validateStore(shapes, format)` for data already loaded.
   The `count()` family reads the sorted indexes lazily.
+- **[Forms](../../skills/shacl-forms/SKILL.md)** (`forms`, full npm bundles). `store.deriveForm` derives a description from snapshots.
+  `"validate": true` throws. Use [FormWorkspace](../sparq-forms-wasm/README.md) for validation and editing.
 - **Opt-in serialiser.** The `serialize-rdf` feature (OFF by default) exposes
   `Store.serialize(format, pretty, indent, abbreviate, prefixes?)` — the store's contents
   as a **Turtle** (default graph), **TriG** (whole dataset), or **JSON-LD** (whole dataset)
@@ -104,8 +106,7 @@ const n = store.count("SELECT ?s WHERE { ?s a <http://ex/Person> }"); // lazy, n
 ## 📚 Learn more
 
 - **How-to** — [`skills/javascript-wasm/SKILL.md`](../../skills/javascript-wasm/SKILL.md).
-- **SHACL binding** — [`skills/shacl-validation/SKILL.md`](../../skills/shacl-validation/SKILL.md)
-  and the standalone showcase bundle [`sparq-shacl-wasm`](../sparq-shacl-wasm/README.md).
+- **SHACL binding** — [usage](../../skills/shacl-validation/SKILL.md) and [standalone bundle](../sparq-shacl-wasm/README.md).
 - **Performance** — bundle size (`wasm_bundle_*`) and store/dict footprint
   (`store_bytes_per_triple` / `dict_bytes_per_term`) are tracked per-commit on the
   [benchmarks dashboard](https://sparq.jeswr.org/dev/bench), not in docs.

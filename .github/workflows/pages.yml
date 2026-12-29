@@ -148,6 +148,10 @@ jobs:
         uses: ./.github/actions/wasm-bundle
         with:
           bundle: text
+      - name: Provide the GUI forms wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: forms
 
       # Build the federated query planner bundle (crates/sparq-fedplan-wasm) that the federation
       # demo on /capabilities loads when it opens. Handled like the W-text bundle above.
@@ -155,6 +159,13 @@ jobs:
         uses: ./.github/actions/wasm-bundle
         with:
           bundle: fedplan
+
+      # The ODRL evaluator bundle (crates/sparq-policy-wasm) behind the usage-control demo on
+      # /capabilities. sync-wasm copies it into public/wasm/policy/; the demo loads it when opened.
+      - name: Build policy wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: policy
 
       # sq-gum8 — install the Typst CLI so the paper-factory build step
       # (site/scripts/build-papers.mjs, run by `prebuild`) can compile site/papers/*.typ

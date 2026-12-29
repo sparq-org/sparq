@@ -352,6 +352,24 @@ fn a_budget_stops_validation_and_gives_no_partial_answer() {
 }
 
 #[test]
+fn the_callers_cap_reaches_hidden_results_on_the_service_pool() {
+    // Neither violation inside sh:not appears in the service rows.
+    let shapes =
+        "ex:S sh:targetNode ex:n0 ; sh:not [ sh:class ex:Missing ; sh:nodeKind sh:Literal ] .";
+    assert!(limited(shapes, 1, QueryBudget::unlimited())
+        .unwrap()
+        .is_empty());
+    let cap = QueryBudget {
+        max_rows: Some(1),
+        ..QueryBudget::default()
+    };
+    let result = sparq_shacl::with_query_budget(cap, |_| {
+        let _ = limited(shapes, 1, QueryBudget::unlimited());
+    });
+    assert_eq!(result.unwrap_err(), "query budget exceeded (max-rows)");
+}
+
+#[test]
 fn a_deadline_interrupts_a_query_inside_a_shape() {
     // A cross product that would run for minutes.
     let shapes = "ex:S sh:targetNode ex:n0 ; sh:sparql [ sh:select \"SELECT $this { \

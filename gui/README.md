@@ -30,6 +30,18 @@ The desktop bundle is wired via `gui/src-tauri/tauri.conf.json` — `frontendDis
 and `beforeBuildCommand: cd ../app && npm run build:tauri`. **`frontendDist` is no longer
 `site/out`** (the core of `sq-ixc3.8`): the GUI never embeds the marketing site.
 
+## Forms
+
+For the hosted web build, run `npm run build:wasm` and `npm run build:forms-wasm`
+in `js/` before `npm run build:web` in `gui/app/`. The browser loads the
+[forms bundle](../crates/sparq-forms-wasm/README.md) when it first derives a form.
+Use **Retry form** after a failed download. Derivation and edit review share one
+parsed N-Quads snapshot until the workspace changes.
+
+Desktop uses the Tauri `derive_form` and `review_form` commands (enable the
+`forms` feature in `gui/src-tauri`). Both hosts commit through the workbench's
+usual update path, which checks that the store epoch still matches the draft.
+
 ## Why Tauri 2
 
 The design weighed Tauri 2 vs egui/iced vs Electron/PWA and chose **Tauri 2** because it (1)
