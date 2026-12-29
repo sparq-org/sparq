@@ -426,4 +426,40 @@ mod tests {
             Err(DidError::FetchFailed(_))
         ));
     }
+
+    #[test]
+    fn did_web_fails_closed_on_a_missing_or_keyless_document() {
+        let resolver = DidWebResolver::new(OneDocument(format!(r#"{{ "id": "{WEB}" }}"#)));
+        assert!(matches!(
+            resolver.resolve_str("did:web:issuer.example#k1"),
+            Err(DidError::FetchFailed(_))
+        ));
+        assert!(matches!(
+            resolver.resolve_str(&format!("{WEB}#k1")),
+            Err(DidError::NoIssuerKey(_))
+        ));
+    }
+
+    #[test]
+    fn did_web_document_url_mapping() {
+        let url = DidWebResolver::<OneDocument>::document_url;
+        for (id, expected) in [
+            (
+                "example.com",
+                Some("https://example.com/.well-known/did.json"),
+            ),
+            (
+                "example.com:user:alice",
+                Some("https://example.com/user/alice/did.json"),
+            ),
+            (
+                "example.com%3A3000:u",
+                Some("https://example.com:3000/u/did.json"),
+            ),
+            ("", None),
+            ("example.com::x", None), // empty segment
+        ] {
+            assert_eq!(url(id).as_deref(), expected, "{id}");
+        }
+    }
 }
