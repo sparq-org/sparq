@@ -59,6 +59,9 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 cd "$ROOT"
+# shellcheck source=scripts/lib/same-box.sh
+source "$HERE/../lib/same-box.sh"
+sb_init shacl-same-box
 
 SHACL_UNIVS="${SHACL_UNIVS:-1 10}"
 SHACL_ITERS="${SHACL_ITERS:-3 1}"
@@ -71,12 +74,8 @@ JENA_HOME="${JENA_HOME:-/tmp/jena-shacl/apache-jena-$JENA_VERSION}"
 PYSHACL_VENV="${PYSHACL_VENV:-/tmp/shacl-bench-venv}"
 BENCH_SHACL="${BENCH_SHACL:-$ROOT/target/release/examples/bench_shacl}"
 
-log() { printf '[shacl-same-box] %s\n' "$*" >&2; }
-want() { [[ " $ONLY " == *" $1 "* ]]; }
-
 mkdir -p "$OUT_DIR"
-TMP="$(mktemp -d /tmp/shacl-same-box.XXXXXX)"
-trap 'rm -rf "$TMP"' EXIT
+sb_scratch shacl-same-box
 
 # ---- 0. engines --------------------------------------------------------------
 if want sparq && [ ! -x "$BENCH_SHACL" ]; then
@@ -134,7 +133,7 @@ for i in "${!UNIVS_ARR[@]}"; do
   #    would need per-shape invocation; the whole-dir run is capped as a unit).
   if want sparq; then
     log "sparq: bench_shacl x$ITERS"
-    if ! timeout "$((TIMEOUT_S * 7))" "$BENCH_SHACL" "$DATA" ntriples "$SHAPES" "$ITERS" \
+    if ! sb_timed "$((TIMEOUT_S * 7))" "$BENCH_SHACL" "$DATA" ntriples "$SHAPES" "$ITERS" \
         > "$SCALE_TMP/sparq.tsv" 2> "$SCALE_TMP/sparq.err"; then
       log "sparq FAILED/timeout (see $SCALE_TMP/sparq.err)"; : > "$SCALE_TMP/sparq.tsv"
     fi
@@ -157,7 +156,7 @@ for i in "${!UNIVS_ARR[@]}"; do
     for shp in "$SHAPES"/*.ttl; do
       wl="$(basename "$shp" .ttl)"
       log "jena-shacl: $wl x$ITERS (cap ${TIMEOUT_S}s)"
-      if ! timeout "$TIMEOUT_S" java -cp "$JENA_HOME/lib/*:$TMP/jena-classes" \
+      if ! sb_timed "$TIMEOUT_S" java -cp "$JENA_HOME/lib/*:$TMP/jena-classes" \
           JenaShaclBench "$DATA" "$shp" "$ITERS" \
           >> "$SCALE_TMP/jena-shacl.tsv" 2>> "$SCALE_TMP/jena-shacl.err"; then
         printf '%s\tERROR\ttimeout\tna\tna\tna\n' "$wl" >> "$SCALE_TMP/jena-shacl.tsv"
