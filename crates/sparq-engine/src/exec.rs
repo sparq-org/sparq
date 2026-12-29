@@ -77,7 +77,7 @@ fn ordered_reads_allowed(graph: &Graph) -> bool {
 
 /// Filter pushdown can change which operands are evaluated. Each caller
 /// checks the working-set policy once it has a plan.
-#[cfg(any(feature = "value-join", feature = "spatial-join"))]
+#[cfg(any(feature = "algebra-rewrite", feature = "value-join", feature = "spatial-join"))]
 fn filter_reordering_allowed() -> bool {
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
