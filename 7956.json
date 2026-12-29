@@ -1,0 +1,14 @@
+{
+ "pr": 7956,
+ "sha": "54425a0115a6a814215598ffc698e2e8eb148c7e",
+ "title": "ci: scan stream_pipeline.rs for ungated vectorized code",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG1eH9hu65K2E2Lm3Wht84tR",
+ "joined": "2026-12-29T22:24:08.422872+00:00",
+ "hold_from": "2026-12-29T22:24:08.422872+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
