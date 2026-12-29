@@ -428,7 +428,7 @@ impl std::fmt::Debug for HiddenKeyedRows {
 /// - Candidate comparisons follow the explicit [`RowBinding`]. A common
 ///   [`RowBinding::Keyed`] group still requires `|L|·|R|` equality tests. Oblivious
 ///   hashing / cuckoo bins could reduce that work; this optimisation (Q3, RQ2b)
-///   remains deferred.
+///   remains deferred here. [`crate::three_party`] uses cuckoo bins for sums and counts.
 /// - The field encoding of the key now has a documented, collision-resistant
 ///   construction — [`crate::term_encode::encode_term`] (domain-separated SHA-512
 ///   folded into the field) with a stated birthday bound, plus
@@ -923,14 +923,16 @@ impl HiddenValueJoin {
         self.batched_join_through(&mut self.backend.dealer(), left, right, bound)
     }
 
-    /// [`Self::batched_join`] with the key sharings, the equality masks AND the
-    /// whole oblivious output stage (selector / real-tag / payload-limb sharings
-    /// and the shuffle) drawn through ONE `source`, in that order — where the
+    /// [`Self::batched_join`] with the key sharings, the equality masks, each with the
+    /// sharing of zero for its open ([`shamir::open_product`]), AND the whole oblivious
+    /// output stage (selector / real-tag / payload-limb sharings and the shuffle) drawn through ONE `source`, in that order — where the
     /// output stage previously minted a second dealer from the backend and
     /// restarted the keystream. Refuses a source whose `(n, t)` differs from the
     /// backend's before any draw; every drawn sharing is shape-checked where it is
     /// consumed, and the shuffled column's shape on return. Shape checks only.
-    pub(crate) fn batched_join_through(
+    /// With [`crate::coin_toss::CoinTossRandomness`] no dealer takes part. The security
+    /// model is that of [`Self::batched_join`].
+    pub fn batched_join_through(
         &self,
         source: &mut dyn DistributedRandomness,
         left: &BatchedHiddenInput,
@@ -1036,8 +1038,8 @@ impl HiddenValueJoin {
     /// [`crate::shamir::ShamirDealer::degree_reduce`] round), per candidate pair —
     /// **vastly** more multiplication rounds than `batched_join`'s single masked-open
     /// per pair. The reward is the per-pair confidentiality. This is the LAN,
-    /// `O(L)`-round profile the comparison module documents; the constant-round
-    /// (Rabbit/edaBits) speedup is the same future seam `compare` defers. We do not
+    /// `O(L)`-round profile the comparison module documents; [`crate::low_round`]
+    /// has an equality test with two rounds, which this join does not use. We do not
     /// extrapolate beyond the `secure_equal`/comparison feasibility envelope.
     ///
     /// ## Privacy property enforced (state it precisely — empirical-honesty rule)
@@ -1096,7 +1098,9 @@ impl HiddenValueJoin {
     /// whose `(n, t)` differs from the backend's before any draw; every drawn
     /// sharing is shape-checked where it is consumed, and the shuffled column's
     /// shape on return. Shape checks only.
-    pub(crate) fn fully_oblivious_batched_join_through(
+    /// With [`crate::coin_toss::CoinTossRandomness`] no dealer takes part. The security
+    /// model is that of [`Self::fully_oblivious_batched_join`].
+    pub fn fully_oblivious_batched_join_through(
         &self,
         source: &mut dyn DistributedRandomness,
         left: &BatchedHiddenInput,
@@ -3775,6 +3779,33 @@ mod randomness_seam_tests {
             join.batched_join_through(&mut prss, &l, &r, 3),
             Err(MpcError::NotYetImplemented { .. })
         ));
+    }
+
+    /// Both joins without a dealer give the dealer's rows, and make no dealer. The shuffle
+    /// of this source refuses an element above degree `t`, so the runs also show that the
+    /// output stage reduces every selected element, tags included, before it shuffles.
+    #[test]
+    fn joins_without_a_dealer_agree_with_the_dealer_joins() {
+        use crate::coin_toss::CoinTossRandomness;
+        use crate::shamir::dealer_mints;
+        for n in [3, 4, 5] {
+            let join = HiddenValueJoin::new(ShamirBackend::new(n).unwrap());
+            let (l, r) = positional_pair();
+            let (rows, _) = join.batched_join(&l, &r, 4).unwrap();
+            let (oblivious_rows, _) = join.fully_oblivious_batched_join(&l, &r, 4).unwrap();
+            assert!(!rows.rows.is_empty(), "the fixture must have a match");
+            assert!(rows.rows.len() < l.len(), "and a pair that does not match");
+
+            let mut source = CoinTossRandomness::new(n).unwrap();
+            dealer_mints::reset();
+            let (got, _) = join.batched_join_through(&mut source, &l, &r, 4).unwrap();
+            assert_eq!(got, rows, "n = {n}");
+            let (got, _) = join
+                .fully_oblivious_batched_join_through(&mut source, &l, &r, 4)
+                .unwrap();
+            assert_eq!(got, oblivious_rows, "n = {n}");
+            assert_eq!(dealer_mints::count(), 0);
+        }
     }
 
     /// EMPTY inputs on both sides: no key to share and no candidate to compare,

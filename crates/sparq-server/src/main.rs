@@ -11,6 +11,7 @@
 //!                [--max-subscriptions N] [--max-subscriptions-per-conn N]
 //!                [--complete]
 //!                [--service-allow HOST|*.SUFFIX]... [--service-allow-file PATH]
+//!                [--jsonld-document IRI PATH]...
 //!                [--cors-allow-origin ORIGIN]... [--cors-allow-origin-file PATH]
 //!                [--tls-cert FILE --tls-key FILE]
 //!                [--http3 [--http3-addr HOST:PORT]]
@@ -69,7 +70,7 @@
 //!
 //! With no DATA_FILE the server starts with an empty default graph (still answers queries —
 //! they just return no rows). The format defaults to `turtle`; pass `--format ntriples |
-//! nquads | trig` to match the file.
+//! nquads | trig | jsonld | rdfxml` to match the file.
 //!
 //! Hardening flags (T15 + sq-ebii) — defaults in brackets; each flag overrides the matching
 //! `SPARQ_*` environment variable (see crates/sparq-server/README.md and the four-limit
@@ -154,6 +155,14 @@
 //!                             logs in full the request or data detail an error withholds from
 //!                             its client (by default a placeholder), wherever warnings are
 //!                             logged (--verbose, or --audit-log). [env SPARQ_LOG_FULL_REQUESTS=1]
+//!
+//! Slow-query log (feature `explain-json`, on in the default build):
+//!   --slow-query-ms N         record queries and updates that take at least N ms, with their
+//!                             plan, at the write-gated `GET /admin/slow-queries`. Text and full
+//!                             plan labels only with --log-full-requests. 0 off
+//!                                                                        [off, env SPARQ_SLOW_QUERY_MS]
+//!   --slow-query-ring N       how many to retain, slowest first (1 to 1024)
+//!                                                                        [32, env SPARQ_SLOW_QUERY_RING]
 //!
 //! Access audit log (opt-in `audit-log` cargo feature — see skills/http-server/SKILL.md
 //! "Access audit log"; CDMC CD-2 / ISO 27001 A.8.15 / EU CRA logging):
@@ -245,6 +254,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // surfaces here as a clean config error (the `?` turns the String into the boxed
     // error main returns -> a one-line message to stderr + non-zero exit), not a panic.
     let mut config = ServerConfig::from_env()?;
+    #[cfg(feature = "explain-json")]
+    let (mut slow_query_ms, mut slow_query_ring) = (
+        env_number("SPARQ_SLOW_QUERY_MS").unwrap_or(0),
+        env_number("SPARQ_SLOW_QUERY_RING").unwrap_or(32),
+    );
     #[cfg(feature = "shacl")]
     let mut shacl_shapes_path = std::env::var_os("SPARQ_SHACL_SHAPES").map(std::path::PathBuf::from);
     // sq-4w18: collect SERVICE egress allowlist entries from the CLI; they
@@ -372,6 +386,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             // SPARQ_LOG_FULL_REQUESTS. Also logs error details drawn from the request or the data
             // in full, wherever warnings are logged (--verbose, or --audit-log).
             "--log-full-requests" => config.redact_logs = false,
+            // The slow-query log behind GET /admin/slow-queries (0 = off).
+            #[cfg(feature = "explain-json")]
+            "--slow-query-ms" => slow_query_ms = parse_flag(&mut args, "--slow-query-ms")?,
+            #[cfg(feature = "explain-json")]
+            "--slow-query-ring" => slow_query_ring = parse_flag(&mut args, "--slow-query-ring")?,
             // sq-0bxp: opt in to the per-query access audit log (CDMC CD-2). Emits a
             // structured `tracing` record per request under target `sparq_server::audit` (route
             // it with RUST_LOG). Only present with the `audit-log` cargo feature.
@@ -571,6 +590,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 service_allow_file =
                     Some(args.next().ok_or("--service-allow-file requires a path")?);
             }
+            // A JSON-LD context or frame that requests may name in a Link header. Repeatable.
+            #[cfg(feature = "jsonld")]
+            "--jsonld-document" => {
+                const USAGE: &str = "--jsonld-document requires an IRI and a file path";
+                let (iri, path) = (args.next().ok_or(USAGE)?, args.next().ok_or(USAGE)?);
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("--jsonld-document {path}: {e}"))?;
+                let added = config.jsonld_documents.add(&iri, text);
+                added.map_err(|e| format!("--jsonld-document: {e}"))?;
+            }
             // sq-o7o0 (ASVS V14.5.3): first-party CORS origin allowlist. Repeatable:
             // each value adds one exact origin (`https://app.example.org`). With NO allowlist
             // (the default) NO CORS headers are emitted (a cross-origin browser read is blocked).
@@ -595,6 +624,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     ""
                 };
+                let jsonld = if cfg!(feature = "jsonld") {
+                    " [--jsonld-document IRI PATH]..."
+                } else {
+                    ""
+                };
                 // sq-lsp7k.5.2: surface the OPT-IN facet-count endpoint flag.
                 let facets = if cfg!(feature = "facets") {
                     " [--facets]"
@@ -616,6 +650,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 // sq-r868: surface the SHACL validate endpoint flag (feature shacl).
                 let shacl = if cfg!(feature = "shacl") {
                     " [--shacl] [--shacl-guard --shacl-shapes FILE]"
+                } else {
+                    ""
+                };
+                let slow_query = if cfg!(feature = "explain-json") {
+                    " [--slow-query-ms N] [--slow-query-ring N]"
                 } else {
                     ""
                 };
@@ -662,9 +701,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                      [--max-body-bytes N] [--max-concurrent N] \
                      [--max-results N] [--max-query-rows N] [--max-query-bytes N] [--max-decompress-ratio N] \
                      [--max-subscriptions N] \
-                     [--max-subscriptions-per-conn N]{time_travel}{service}{facets}{complete}{brtpf}{shacl}{n3_patch}{terse}{templates}{backup}{change_stream} \
+                     [--max-subscriptions-per-conn N]{time_travel}{service}{jsonld}{facets}{complete}{brtpf}{shacl}{n3_patch}{terse}{templates}{backup}{change_stream} \
                      [--cors-allow-origin ORIGIN]... [--cors-allow-origin-file PATH] [--verbose] \
-                     [--log-full-requests]{http3} [DATA_FILE]\n  \
+                     [--log-full-requests]{slow_query}{http3} [DATA_FILE]\n  \
                      or: sparq-server --health-probe [--health-probe-addr HOST:PORT]\n\n  \
                      HEALTH-PROBE: --health-probe (the container HEALTHCHECK) connects to an \
                      already-running server's /health on 127.0.0.1:3030 (override with \
@@ -746,7 +785,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("--shacl-shapes: cannot read {}: {e}", path.display()))?;
         let format = match path.extension().and_then(|s| s.to_str()).unwrap_or("") {
-            "nt" => "ntriples", "nq" => "nquads", "trig" => "trig", _ => "turtle",
+            "nt" => "ntriples", "nq" => "nquads", "trig" => "trig",
+            "rdf" | "owl" => "rdfxml",
+            _ => "turtle",
         };
         let shapes = Graph::load_str(&text, format)
             .map_err(|e| format!("--shacl-shapes: failed to load {} as {format}: {e}", path.display()))?;
@@ -1004,6 +1045,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         ),
         None => eprintln!("persistence: OFF — in-memory only (updates are LOST on restart; pass --persist DIR to enable)"),
     }
+    #[cfg(feature = "explain-json")]
+    if slow_query_ms > 0 {
+        eprintln!(
+            "slow-query log: ON (GET /admin/slow-queries, write-gated): threshold={slow_query_ms}ms text={}",
+            if config.redact_logs { "redacted" } else { "full" },
+        );
+    }
     // sq-o5bi / sq-ft7u: surface the online backup/restore posture at startup, including
     // whether the restore (on-start or via /admin/restore?persist=true) writes THROUGH to the
     // durable store so it survives a restart.
@@ -1117,6 +1165,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // sq-7cxr: `try_with_config` surfaces a durable-open error (corrupt persist dir,
     // unwritable path) as a clean startup error + non-zero exit, rather than panicking.
     let state = AppState::try_with_config(graph, config)?;
+    #[cfg(feature = "explain-json")]
+    let state = if slow_query_ms > 0 {
+        state.with_slow_query_log(Duration::from_millis(slow_query_ms), slow_query_ring)
+    } else {
+        state
+    };
     let app = router(state);
 
     // sq-oprna.6: a complete PEM pair opts the HTTP/2-capable TCP listener into TLS;
@@ -1386,6 +1440,13 @@ fn parse_health_probe(args: impl Iterator<Item = String>) -> Result<Option<Strin
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_PROBE_ADDR.to_string());
     Ok(Some(addr))
+}
+
+/// The number in the environment variable `name`; an unset or malformed one is ignored, as in
+/// `ServerConfig::from_env`.
+#[cfg(feature = "explain-json")]
+fn env_number<T: std::str::FromStr>(name: &str) -> Option<T> {
+    std::env::var(name).ok()?.trim().parse().ok()
 }
 
 fn parse_flag<T: std::str::FromStr>(

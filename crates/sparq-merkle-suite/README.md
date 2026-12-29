@@ -7,24 +7,21 @@ Research-grade, externally unaudited RDF Merkle credential suites. Internal,
 
 Use `sha256::{issue, verify}` for the original Ed25519/SHA-256 member, or
 `poseidon::{issue, verify}` for the Schnorr/Poseidon2 member. The latter takes the
-existing `sparq_zk::sig::SecretKey` and a fresh private field salt. Its canonical
-proof configuration must name `schnorr-poseidon2-merkle-2026` with
-`https://w3id.org/security#cryptosuite`.
+existing `sparq_zk::sig::SecretKey` and a fresh private field salt.
+
+Build every proof configuration with `configuration(suite, &method, created)`. Issuance
+and verification of every member accept only its members (MRK-29, MRK-30) and enforce `CANONICALIZATION_LIMITS`
+(MRK-28). The two original members also refuse the literal code points of MRK-62.
 
 Enable the default-off `sha256-salted` feature and use
 `sha256_salted::{issue, verify}` for the native Ed25519/SHA-256 successor.
-Its proof configuration names `eddsa-sha256-merkle-salted-2026` under the
-same predicate with an `xsd:string` or `sec:cryptosuiteString` literal.
-Omit `https://w3id.org/security#proofValue` from the proof configuration.
-Supply a fresh, uniformly random 32-byte salt at issuance
-and treat the resulting `signature || salt` bytes as private credential
-material. The successor checks the 96-byte proof value and canonical Ed25519
-public key encoding before canonicalizing either input. Issuance and verification
-use [RDFC-1.0 Appendix A serialization](https://www.w3.org/TR/rdf-canon/#canonical-quads)
-and bound each input by bytes, parsed quads and canonicalization work.
-Verification also caps the document's physical line count.
-The limits are listed in the
-[Merkle credentials skill](../../skills/merkle-credentials/SKILL.md).
+Supply a fresh, uniformly random 32-byte salt at issuance and treat the resulting
+`signature || salt` bytes as private credential material. The successor checks the
+96-byte proof value and canonical Ed25519 public key encoding before canonicalizing.
+
+Every member uses
+[RDFC-1.0 Appendix A serialization](https://www.w3.org/TR/rdf-canon/#canonical-quads).
+The [Merkle credentials skill](../../skills/merkle-credentials/SKILL.md) lists the limits.
 
 Run `cargo test -p sparq-merkle-suite` for native compatibility and constant pins.
 Run `cargo test -p sparq-merkle-suite --features sha256-salted --test sha_salted`
@@ -37,8 +34,13 @@ For reproducible issuers use the seeded entry points:
 use sparq_merkle_suite::poseidon;
 let key = poseidon::keypair_from_seed(&[7; 32]);
 let document = "<urn:subject> <urn:claim> \"example\" .\n";
-let config = "<urn:proof> <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n";
-let credential = poseidon::issue_deterministic(document, config, &key, &[9; 32]).unwrap();
+let method = oxrdf::NamedNode::new("https://issuer.example/#key").unwrap();
+let config = sparq_merkle_suite::configuration(
+    poseidon::SCHNORR_POSEIDON2_MERKLE_2026,
+    &method,
+    Some("2026-01-01T00:00:00Z"),
+);
+let credential = poseidon::issue_deterministic(document, &config, &key, &[9; 32]).unwrap();
 assert!(poseidon::verify(&credential, &key.public_key()));
 ```
 

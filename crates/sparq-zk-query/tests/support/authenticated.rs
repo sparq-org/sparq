@@ -5,13 +5,20 @@ pub fn issuer_root() -> Word {
     let pk = sig::SecretKey::from_seed(19).public_key();
     field_to_be_bytes_32(&sparq_zk_compose::issuer::key_set_root(&[pk], 4).unwrap())
 }
+/// The Schnorr member's proof configuration.
+pub fn configuration(method: &str, created: Option<&str>) -> String {
+    sparq_merkle_suite::configuration(
+        sparq_merkle_suite::poseidon::SCHNORR_POSEIDON2_MERKLE_2026,
+        &oxrdf::NamedNode::new(method).unwrap(),
+        created,
+    )
+}
 pub fn sign(source: &str, index: u64) -> Credential {
     let key = sig::SecretKey::from_seed(19);
-    let config =
-        "_:proof <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n";
+    let config = configuration("urn:method", None);
     let credential = sparq_merkle_suite::poseidon::issue(
         source,
-        config,
+        &config,
         &key,
         sparq_merkle_suite::Fr::from(index + 101),
     )
@@ -43,6 +50,31 @@ pub fn canonical_policy() -> sparq_zk_query::envelope_policy::PolicyInput {
         ..Default::default()
     }
 }
+/// A listed record under `method`, with a signature by `key`.
+#[allow(dead_code)]
+pub fn record(
+    key: &sig::SecretKey,
+    message: &sparq_merkle_suite::Fr,
+    method: &str,
+) -> sparq_zk_query::statement::RevealedSignature {
+    sparq_zk_query::statement::RevealedSignature {
+        identifiers: sparq_zk_query::statement::RecordIdentifiers::merkle(
+            "schnorr-poseidon2-merkle-2026",
+            oxrdf::NamedNode::new(method).unwrap(),
+        ),
+        key: key.public_key(),
+        message: field_to_be_bytes_32(message),
+        signature: sig::sign_deterministic(key, message),
+    }
+}
+/// Admit the credentials' own records against their own listed members.
+#[allow(dead_code)]
+pub fn admit(data: &[Credential]) -> sparq_zk_query::statement::RevealedInputs {
+    use sparq_zk_query::{issuer_policy::IssuerPolicy, statement as st};
+    let members: Vec<_> = data.iter().map(|c| c.trust_member().unwrap()).collect();
+    let records = st::RevealedSignature::collect(data, &IssuerPolicy::Listed).unwrap();
+    st::RevealedInputs::verify(&records, &IssuerPolicy::Listed, &members).unwrap()
+}
 #[allow(dead_code)]
 pub fn canonical_sign(source: &str, index: u64) -> Credential {
     canonical_sign_with_key(
@@ -62,7 +94,7 @@ pub fn canonical_sign_with_key(
     key: &sig::SecretKey,
 ) -> Credential {
     let document = format!("{source}\n<urn:credential> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:credential> <https://www.w3.org/2018/credentials#issuer> <{issuer}> .\n<urn:credential> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject> .\n");
-    let config = format!("_:proof <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n_:proof <https://w3id.org/security#verificationMethod> <{method}> .\n");
+    let config = configuration(method, None);
     Credential {
         credential: sparq_merkle_suite::poseidon::issue(
             &document,

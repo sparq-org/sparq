@@ -49,7 +49,7 @@
 
 #sotd()
 
-This Community Group draft proposes product classes, a registry and test vectors for standardization. It relies on drafts for the issuance profile and signature modes (#cite("ZKSPARQL-ANSWERS")), term encodings, comparison keys and Poseidon2 (#cite("ZK-TERM-ENCODINGS")) and two signature algorithms (#cite("ZK-SIGNATURE-ALGORITHMS")). The research prototypes lack an external security audit. See @sec-mrk-status and #cite("ZKSPARQL-IMPL") for each cryptosuite's status.
+This draft proposes product classes, a registry and test vectors for standardization. It relies on drafts for the issuance profile and signature modes (#cite("ZKSPARQL-ANSWERS")), term encodings, comparison keys and Poseidon2 (#cite("ZK-TERM-ENCODINGS")) and two signature algorithms (#cite("ZK-SIGNATURE-ALGORITHMS")). The research prototypes lack an external security audit. See @sec-mrk-status and #cite("ZKSPARQL-IMPL") for each cryptosuite's status.
 
 = Introduction <sec-mrk-intro>
 
@@ -136,7 +136,7 @@ Conformance requires meeting all requirements assigned to the class for the impl
   [`eddsa-sha256-merkle-2026` (E)],[Original SHA-256],[Base],[Ed25519],[Whole tree],
   [`eddsa-sha256-merkle-salted-2026` (ES)],[Salted SHA-256],[Extended],[Ed25519],[Whole tree],
   [`schnorr-poseidon2-merkle-2026` (PS)],[Poseidon2],[Extended],[Schnorr],[Whole tree],
-  [`mldsa44-sha256-merkle-2026` (ML)],[Original SHA-256],[Base],[ML-DSA-44],[Whole tree],
+  [`mldsa44-poseidon2-merkle-2026` (ML)],[Poseidon2],[Extended],[ML-DSA-44],[Whole tree],
   [`lms-poseidon2-merkle-2026` (PL)],[Poseidon2],[Extended],[Hash-based],[Whole tree],
   [`schnorr-poseidon2-merkle-pos-2026` (PI)],[Indexed Poseidon2],[Extended],[Schnorr],[Whole tree, path, range],
 )
@@ -144,11 +144,11 @@ Conformance requires meeting all requirements assigned to the class for the impl
 
 A member identifier fixes all of that member's encodings (#rref("MRK-57")). The hash profile determines whether a member is a SHA-256 or Poseidon2 member.
 
-Credentials exist for E, ES and PS. These members retain their term encodings, hash profiles and message formats but accept only configurations satisfying #rref("MRK-29") and #rref("MRK-30"). E and PS also apply #rref("MRK-62"). E uses the legacy timezone reading and ML uses the XML Schema grammar (#enc("ENC-4")). Their leaves differ for the first date-time in #esec("sec-enc-vec-keys") and agree for the second.
+E, ES, PS and ML accept only configurations satisfying #rref("MRK-29") and #rref("MRK-30"). E, PS, PL and ML also apply #rref("MRK-62"). E, PS and ML use the legacy timezone reading (#enc("ENC-4")).
 
 #rid("MRK-2") Processors MUST use the algorithms of the member named by the issuer proof's `cryptosuite` and MUST refuse issuer proofs naming unsupported members.
 
-#rid("MRK-57") A member specification MUST assign a new identifier to each new member. It MUST specify every Table 2 field, the Multikey encoding and key validity rule (@sec-mrk-vm), the proof bytes (@sec-mrk-proof), the signed message and a Table 5 column pair assessing classical and quantum security. Any encoding change MUST take a new identifier.
+#rid("MRK-57") A member specification MUST assign a new identifier to each new member. It MUST specify every Table 2 field, the Multikey encoding and key validity rule (@sec-mrk-vm), the proof bytes (@sec-mrk-proof), the signed message and a Table 5 column pair assessing classical and quantum security. Any encoding change MUST take a new identifier. The identifier `mldsa44-sha256-merkle-2026` is reserved and MUST NOT name a member.
 
 = Data Model <sec-mrk-data>
 
@@ -163,13 +163,15 @@ The verification method is a #cite("CID") Multikey. Its `publicKeyMultibase` str
   table.header([*Algorithm*],[*Multibase*],[*Bytes in order*],[*Key validity rule*]),
   [Ed25519],[`z` base58-btc],[`0xed 0x01` then 32 bytes (#cite("VC-DI-EDDSA") §2.1.1)],[#enc("ENC-12")],
   [Schnorr],[`f` lowercase base16],[#ssec("sec-sig-keys") Table 1],[#sig("SIG-6")],
-  [ML-DSA-44],[`z` base58-btc],[`0x90 0x24` then 1312 bytes #cite("FIPS204")],[The public key has exactly 1312 bytes.],
+  [ML-DSA-44],[`f` lowercase base16],[`0x84 0x80 0xc0 0x01` then the key digest, a field element in 32 big-endian bytes (#rref("MRK-65"))],[#rref("MRK-65")],
   [Hash-based],[`f` lowercase base16],[#ssec("sec-sig-keys") Table 1],[#sig("SIG-6")],
 )
 
-Replacing either private-use prefix (Schnorr or hash-based) with a registered prefix triggers #rref("MRK-57"). The ML-DSA-44 prefix encodes the draft `mldsa-44-pub` code `0x1210` #cite("MULTICODEC").
+Replacing a private-use prefix (Schnorr, ML-DSA-44 or hash-based) with a registered prefix triggers #rref("MRK-57"). The ML-DSA-44 prefix encodes the private-use code `0x300004` as a variable-length integer.
 
 #rid("MRK-3") Processors and openings MUST apply the member's key validity rule in Table 3 and reject every failing key.
+
+#rid("MRK-65") The #dfn[raw key] of ML is the ML-DSA-44 public key of exactly 1312 bytes #cite("FIPS204"). Its #dfn[key digest] is `B(MS26MLDK, raw key)`. A Multikey of ML is valid if it decodes to exactly 36 bytes that begin with `0x84 0x80 0xc0 0x01` and whose last 32 bytes, read big-endian, are below r. Whoever checks an ML signature MUST obtain the raw key besides the Multikey and MUST reject it unless its key digest equals the one in the Multikey. A revealed signature record carries the raw key (#mreq("VCQ-PRE-5")). In the algorithms below, `publicKey` of ML is the raw key.
 
 == Proof representations <sec-mrk-proof>
 
@@ -191,7 +193,7 @@ The #dfn[proof bytes] comprise the #dfn[signature bytes] (the issuer signature i
   table.header([*Algorithm*],[*Issuer signature first*],[*Tree salt second*]),
   [Ed25519],[64 bytes #cite("RFC8032")],[32 bytes],
   [Schnorr],[64 bytes #sig("SIG-2")],[Field element, 32 big-endian bytes],
-  [ML-DSA-44],[2420 bytes #cite("FIPS204")],[32 bytes],
+  [ML-DSA-44],[2420 bytes #cite("FIPS204")],[Field element, 32 big-endian bytes],
   [Hash-based],[4900 bytes #sig("SIG-4")],[Field element, 32 big-endian bytes],
 )
 
@@ -235,7 +237,7 @@ leaf_i = P(MS26LEAF, q_i, sigma_i)
 node = P(MS26NODE, left, right)
 ```
 
-#rid("MRK-22") For PS and PL, the signed message MUST encode `m` in 32 bytes. Use the ASCII bytes of the member identifier for `identifier`. Read the first and last 16 bytes of `c` (@sec-mrk-sha) as unsigned big-endian integers `c_1` and `c_0` respectively (#esec("sec-enc-poseidon")). The metadata digest `meta` uses the following inputs.
+#rid("MRK-22") For PS, PL and ML, the signed message MUST encode `m` in 32 bytes. Use the ASCII bytes of the member identifier for `identifier`. Read the first and last 16 bytes of `c` (@sec-mrk-sha) as unsigned big-endian integers `c_1` and `c_0` respectively (#esec("sec-enc-poseidon")). The metadata digest `meta` uses the following inputs.
 ```
 suite = B(MS26SUIT, identifier)
 meta = P(MS26META, e_created, e_key, e_method)
@@ -312,7 +314,7 @@ m = P(MS26MESG, suite, sigma, n,
 + Perform steps 4–11. Raise `PROOF_TRANSFORMATION_ERROR` for a Transformation error or any failure of #rref("MRK-47") step 4. For any other failure, including errors from called algorithms, return `verified` false with the other fields null.
 + Require `proof` to satisfy #rref("MRK-39") for this member and `proof.proofValue` to meet the character limit in #rref("MRK-28").
 + Decode `proof.proofValue` as base58-btc multibase. Require the decoded bytes to satisfy #rref("MRK-4") and, where applicable, #rref("MRK-5"). Split them into `signature` and `salt` according to Table 4.
-+ If `publicKey` is absent, run Retrieve Verification Method (#cite("CID") §3.3) with `proofOptions.verificationMethod`, the relationship `assertionMethod` and the processor's dereferencing options. Require a Multikey and decode `publicKeyMultibase` into `publicKey` per Table 3.
++ If `publicKey` is absent or the member is ML, run Retrieve Verification Method (#cite("CID") §3.3) with `proofOptions.verificationMethod`, the relationship `assertionMethod` and the processor's dereferencing options. Require a Multikey. For ML require `publicKey` from the caller and apply #rref("MRK-65") to it and this Multikey. For the other members decode `publicKeyMultibase` into `publicKey` per Table 3.
 + Require `publicKey` to match the member's signature algorithm and pass #rref("MRK-3").
 + Run Transformation on `unsecuredDocument` and `proofOptions` to obtain `quads`.
 + Run Proof Configuration on those maps to obtain `config`.
@@ -340,10 +342,10 @@ m = P(MS26MESG, suite, sigma, n,
 #table(columns: (auto,1fr),
   table.header([*Enforcement point*],[*Limits*]),
   [Verify Proof step 4],[`proofValue` character count including header],
-  [Transformation and \ Proof Configuration],[Number and total size of named contexts \ Number of map members and array elements in the document, or byte length for byte input \ Distinct converted quad count \ Canonical N-Quads byte length \ Number of Hash N-Degree Quads calls #cite("RDF-CANON") \ Total permutations tried across those calls],
+  [Transformation and \ Proof Configuration],[Number and total size of named contexts \ Number of map members and array elements in the document, or byte length for byte input \ Number of quads that conversion produces, before removing duplicates \ Canonical N-Quads byte length \ Number of Hash N-Degree Quads calls #cite("RDF-CANON") \ Total permutations tried across those calls],
 )
 
-#rid("MRK-62") For E and PS, #rref("MRK-45") step 5 MUST fail if any literal in the converted dataset contains `U+0000–U+0009`, `U+000B`, `U+000C`, `U+000E–U+001F`, `U+007F`, `U+FFFE` or `U+FFFF` in its lexical form. Issuing processors MUST refuse issuance if this test fails for the document or for the configuration (#rref("MRK-47") step 4). Verify Proof raises `PROOF_TRANSFORMATION_ERROR` in either case. Create Proof raises `PROOF_GENERATION_ERROR` for the configuration and `PROOF_TRANSFORMATION_ERROR` for the document alone.
+#rid("MRK-62") For E, PS, PL and ML, #rref("MRK-45") step 5 MUST fail if any literal in the converted dataset contains `U+0000–U+0009`, `U+000B`, `U+000C`, `U+000E–U+001F`, `U+007F`, `U+FFFE` or `U+FFFF` in its lexical form. Issuing processors MUST refuse issuance if this test fails for the document or for the configuration (#rref("MRK-47") step 4). Verify Proof raises `PROOF_TRANSFORMATION_ERROR` in either case. Create Proof raises `PROOF_GENERATION_ERROR` for the configuration and `PROOF_TRANSFORMATION_ERROR` for the document alone.
 
 #note[These exclusions preserve #cite("RDF-CANON") Appendix A canonicalization while avoiding divergent blank node labels #cite("ZKSPARQL-SECURITY").]
 
@@ -354,7 +356,7 @@ m = P(MS26MESG, suite, sigma, n,
 + Encode terms under the member's profile (#enc("ENC-3")–#enc("ENC-4")).
 + Count the quads (`n`).
 + For SHA-256 members, build the leaves under #rref("MRK-15") or #rref("MRK-16") and the root under #rref("MRK-17"). For Poseidon2 members, apply #rref("MRK-21") with `sigma = salt`. For PI, also require #rref("MRK-58"), sort the same quads by index key and derive `root_1` and `iota` under #rref("MRK-53").
-+ Set `c = SHA-256(config)`. For Poseidon2 members, derive `e_key` from `publicKey`. Return the signed message defined by #rref("MRK-18") for SHA-256 members, #rref("MRK-53") for PI or #rref("MRK-22") for PS and PL.
++ Set `c = SHA-256(config)`. For Poseidon2 members, derive `e_key` from `publicKey`. Return the signed message defined by #rref("MRK-18") for SHA-256 members, #rref("MRK-53") for PI or #rref("MRK-22") for PS, PL and ML.
 
 == Proof Configuration <sec-mrk-config>
 
@@ -388,7 +390,7 @@ In #rref("MRK-47"), the verification method IRI MUST equal `proofConfig.verifica
 
 #rid("MRK-48") Issuing processors MUST produce proof bytes from the 32-byte `message`, `salt` and `keyPair` (error `PROOF_GENERATION_ERROR`).
 
-+ Sign `message` with `keyPair` using the member's algorithm. Require success. Use pure Ed25519 #cite("RFC8032") or pure ML-DSA-44 with an empty context string #cite("FIPS204"). For either Poseidon2 algorithm, read `message` as a field element. For Schnorr, sign under #sig("SIG-1") and encode under #sig("SIG-2"). For hash-based signatures, sign under #ssec("sec-sig-hbs"), #sig("SIG-5") and #rref("MRK-64") and encode under #sig("SIG-4").
++ Sign `message` with `keyPair` using the member's algorithm. Require success. For Ed25519 use the pure variant #cite("RFC8032"). For ML sign the #dfn[signing input] with pure ML-DSA-44 and an empty context string #cite("FIPS204"). It consists of the #rref("MRK-22") value `suite` in 32 big-endian bytes followed by `message`. For Schnorr and hash-based signatures, read `message` as a field element. For Schnorr, sign under #sig("SIG-1") and encode under #sig("SIG-2"). For hash-based signatures, sign under #ssec("sec-sig-hbs"), #sig("SIG-5") and #rref("MRK-64") and encode under #sig("SIG-4").
 + Return the signature bytes followed by the encoded salt as in Table 4.
 
 #rid("MRK-64") A PL issuing processor MUST sign only with keys generated under #sig("SIG-5") and MUST maintain the signer record required there. For a #dfn[provisioned key] (one received from the generating product), it MUST continue that product's record at its current value and MUST NOT reinitialize it.
@@ -398,7 +400,7 @@ In #rref("MRK-47"), the verification method IRI MUST equal `proofConfig.verifica
 #rid("MRK-49") Given `member`, the byte strings `message` and `signature`, and `publicKey`, a verifying processor MUST return a boolean. Every failure returns false.
 
 + Return false for a message length other than 32 bytes, a signature length differing from Table 4, failed Schnorr decoding under #sig("SIG-2"), failed hash-based decoding under #sig("SIG-4") or a key that has the wrong algorithm or fails #rref("MRK-3").
-+ Return the result for the member's algorithm using `publicKey`. For Ed25519 apply #enc("ENC-13") to `message` and `signature`. For ML-DSA-44 run `ML-DSA.Verify` on them with an empty context string #cite("FIPS204"). For Poseidon2 members, read `message` as an unsigned big-endian integer. Return false if it is at least `r`. For Schnorr, apply #sig("SIG-1") to the field element and the decoded pair. For hash-based signatures, apply #sig("SIG-3") to the key identifier and signature-tree root `(I,T)` from the Multikey, the field element and the decoded signature.
++ Return the result for the member's algorithm using `publicKey`. For Ed25519 apply #enc("ENC-13") to `message` and `signature`. For Poseidon2 members, read `message` as an unsigned big-endian integer. Return false if it is at least `r`. For ML-DSA-44 run `ML-DSA.Verify` on the signing input of #rref("MRK-48") and `signature` with an empty context string #cite("FIPS204"). For Schnorr, apply #sig("SIG-1") to the field element and the decoded pair. For hash-based signatures, apply #sig("SIG-3") to the key identifier and signature-tree root `(I,T)` from the Multikey, the field element and the decoded signature.
 
 The Check Revealed Signature Records algorithm (#msec("sec-alg-records")) supplies the record's `cryptosuite` member, `signedMessage`, `signatureValue` and the selected key.
 
@@ -420,7 +422,7 @@ The Check Revealed Signature Records algorithm (#msec("sec-alg-records")) suppli
 
 When #mreq("VCQ-CHK-7") or #mreq("VCQ-CHK-8") needs the creation instant, the computation MUST read the authenticated literal from `config` or the attested `created` entering `meta`. It MUST derive the key under #enc("ENC-5") and refuse the credential if a supplied key differs. For a missing literal or a key class other than `0x03`, the method MUST refuse the credential in `Order` (credential indices) or `Derive` (secured views) per #msec("sec-operations") Table 7. Such credentials fall outside the completeness premises of #mreq("VCQ-STM-2").
 
-#rid("MRK-63") For E and PS, an opening with a checked configuration MUST refuse when a literal in `quads` or `config` contains a #rref("MRK-62") code point in its lexical form. Test the term encodings entering leaves and decode N-Quads escapes before testing `config`.
+#rid("MRK-63") For E, PS, PL and ML, an opening with a checked configuration MUST refuse when a literal in `quads` or `config` contains a #rref("MRK-62") code point in its lexical form. Test the term encodings entering leaves and decode N-Quads escapes before testing `config`.
 
 #note[Given collision resistance, unforgeability, proof soundness (@sec-mrk-security) and hidden-mode signature access (#mreq("VCQ-MTH-5")), the message binds the returned quads, keys, count, configuration digest and applicable metadata, with unchecked facts resting on the issuer #cite("ZKSPARQL-SECURITY").]
 
@@ -534,7 +536,7 @@ With a fixed construction, salt and count, different leaf rows can share a root 
 
 Table 5 rates cryptosuites against classical (C) and quantum (Q) adversaries (#msec("sec-adversaries")). Proof systems add method-specific premises. Implications from primitives are assumed (#mreq("VCQ-MTH-6")) unless proved or direct consequences of an algorithm. MA5 applies to every Q cell.
 
-#msec("sec-premises") defines CR-SHA256, CR-P2 (#enc("ENC-9") `P`), MLD, RF-SHA256 and RF-P2. DLE assumes Ed25519 unforgeability under DL-Ed25519 with a SHA-512 random oracle. DLB (Schnorr) and HBP (hash-based) follow #ssec("sec-sig-premises"), SA1–SA3. Under ISW the verifier trusts the issuer for index order, identical quad sets and #rref("MRK-58"). KCS requires method soundness against the column's adversary and enforcement of #enc("ENC-5").
+#msec("sec-premises") defines CR-SHA256, CR-P2 (#enc("ENC-9") `P`), MLD, RF-SHA256 and RF-P2. DLE assumes Ed25519 unforgeability under DL-Ed25519 with a SHA-512 random oracle. DLB (Schnorr) and HBP (hash-based) follow #ssec("sec-sig-premises"). Under ISW the verifier trusts the issuer for index order, identical quad sets and #rref("MRK-58"). KCS requires method soundness against the column's adversary and enforcement of #enc("ENC-5").
 
 Shor defeats Ed25519 and Baby Jubjub authentication, including PI issuer attestation #cite("SHOR") #cite("ZKSPARQL-SECURITY"). The `≈` figures estimate quantum search work for a uniform salt alone, assuming independent tests per guess #cite("GROVER") #cite("ZKSPARQL-SECURITY").
 
@@ -546,32 +548,32 @@ The word after `−` names the cause of failure. Equality links repeated release
   [Holds under X],[Direct consequence],[Failure],[Holds at the generic quantum bound (MA5)],[No range opening],
 )
 
-Issuer authenticity requires unforgeability for honestly generated keys (MA1 for E and ES, MA2 for PL). Content binding fixes `n`, the ordered quads and the configuration digest for one signed message. For Poseidon2 members, CR-SHA256 covers the configuration. Message separation applies to Hashing and openings (@sec-mrk-sec-domains). Key agreement means that after Verify Proof accepts, each comparison key matches its literal under the member's #enc("ENC-3")–#enc("ENC-4") reading. Range completeness requires exactly the inside quads (@sec-mrk-partial).
+Issuer authenticity requires unforgeability for honestly generated keys (MA1 for E and ES, MA2 for PL, #rref("MRK-65") for ML). Content binding fixes `n`, the ordered quads and the configuration digest for one signed message. For Poseidon2 members, CR-SHA256 covers the configuration. Message separation applies to Hashing and openings (@sec-mrk-sec-domains). Key agreement means that after Verify Proof accepts, each comparison key matches its literal under the member's #enc("ENC-3")–#enc("ENC-4") reading. Range completeness requires exactly the inside quads (@sec-mrk-partial).
 
 #[
 #set text(size: 8pt)
 #set table(columns: (1.9fr,1fr,1fr,1fr,1fr,1fr,1fr),inset: 2pt)
 #table(
-  table.header([*Property*],[*E C*],[*E Q*],[*ES C*],[*ES Q*],[*ML C*],[*ML Q*]),
-  [Issuer authenticity, honest keys],[+DLE],[−Shor],[+DLE],[−Shor],[+MLD],[+MLD],
-  [Binding (MA4)],[+CR-SHA256],[+CR-SHA256↓],[+CR-SHA256],[+CR-SHA256↓],[+CR-SHA256],[+CR-SHA256↓],
-  [Message separation (MA4)],[+CR-SHA256],[+CR-SHA256↓],[+CR-SHA256],[+CR-SHA256↓],[+CR-SHA256],[+CR-SHA256↓],
+  table.header([*Property*],[*E C*],[*E Q*],[*ES C*],[*ES Q*],[*PS C*],[*PS Q*]),
+  [Issuer authenticity, honest keys],[+DLE],[−Shor],[+DLE],[−Shor],[+DLB],[−Shor],
+  [Binding (MA4)],[+CR-SHA256],[+CR-SHA256↓],[+CR-SHA256],[+CR-SHA256↓],[+CR-P2 & CR-SHA256],[+CR-P2 & CR-SHA256↓],
+  [Message separation (MA4)],[+CR-SHA256],[+CR-SHA256↓],[+CR-SHA256],[+CR-SHA256↓],[+CR-P2],[+CR-P2↓],
   [Key separation by algorithm],table.cell(colspan: 6)[by #rref("MRK-49")],
-  [Quad hiding given the message without the salt (MA3), equality visible],[+RF-SHA256],[+RF-SHA256 ≈`2^128`],[+RF-SHA256],[+RF-SHA256 ≈`2^128`],[+RF-SHA256],[+RF-SHA256 ≈`2^128`],
+  [Quad hiding given the message without the salt (MA3), equality visible],[+RF-SHA256],[+RF-SHA256 ≈`2^128`],[+RF-SHA256],[+RF-SHA256 ≈`2^128`],[+RF-P2],[+RF-P2 ≈`2^127`],
   [Unlinkability on message or signature release],[−equality],[−equality],[−equality],[−equality],[−equality],[−equality],
   [Range completeness (MA4)],[—],[—],[—],[—],[—],[—],
-  [Key agreement (MA4)],[+CR-SHA256],[+CR-SHA256↓],[+CR-SHA256],[+CR-SHA256↓],[+CR-SHA256],[+CR-SHA256↓],
+  [Key agreement (MA4)],[+CR-SHA256],[+CR-SHA256↓],[+CR-SHA256],[+CR-SHA256↓],[+CR-P2],[+CR-P2↓],
   [Strict checked key],[+KCS],[+KCS],[+KCS],[+KCS],[+KCS],[+KCS],
 )
 #table(
-  table.header([*Property*],[*PS C*],[*PS Q*],[*PI C*],[*PI Q*],[*PL C*],[*PL Q*]),
-  [Issuer authenticity, honest keys],[+DLB],[−Shor],[+DLB],[−Shor],[+HBP],[+HBP↓],
+  table.header([*Property*],[*PI C*],[*PI Q*],[*PL C*],[*PL Q*],[*ML C*],[*ML Q*]),
+  [Issuer authenticity, honest keys],[+DLB],[−Shor],[+HBP],[+HBP↓],[+MLD & CR-P2],[+MLD & CR-P2↓],
   [Binding (MA4)],[+CR-P2 & CR-SHA256],[+CR-P2 & CR-SHA256↓],[+CR-P2 & CR-SHA256],[+CR-P2 & CR-SHA256↓],[+CR-P2 & CR-SHA256],[+CR-P2 & CR-SHA256↓],
   [Message separation (MA4)],[+CR-P2],[+CR-P2↓],[+CR-P2],[+CR-P2↓],[+CR-P2],[+CR-P2↓],
   [Key separation by algorithm],table.cell(colspan: 6)[by #rref("MRK-49")],
   [Quad hiding given the message without the salt (MA3), equality visible],[+RF-P2],[+RF-P2 ≈`2^127`],[+RF-P2],[+RF-P2 ≈`2^127`],[+RF-P2],[+RF-P2 ≈`2^127`],
-  [Unlinkability on message or signature release],[−equality],[−equality],[−equality],[−equality],[−equality and reservation order],[−equality and reservation order],
-  [Range completeness (MA4)],[—],[—],[+CR-P2 & DLB & ISW],[−Shor for attestation, +CR-P2↓ for a correct index],[—],[—],
+  [Unlinkability on message or signature release],[−equality],[−equality],[−equality and reservation order],[−equality and reservation order],[−equality],[−equality],
+  [Range completeness (MA4)],[+CR-P2 & DLB & ISW],[−Shor for attestation, +CR-P2↓ for a correct index],[—],[—],[—],[—],
   [Key agreement (MA4)],[+CR-P2],[+CR-P2↓],[+CR-P2],[+CR-P2↓],[+CR-P2],[+CR-P2↓],
   [Strict checked key],[+KCS],[+KCS],[+KCS],[+KCS],[+KCS],[+KCS],
 )
@@ -585,7 +587,7 @@ MA1–MA5 lack cited proofs. A conditional proof could show only that the primit
 
 #table(columns: (auto,1fr),
   [*MA1*],[DLE's SHA-512 random oracle applies and #enc("ENC-13") acceptance falls among the variants in #cite("BCJZ-2021").],
-  [*MA2*],[SA3 (#ssec("sec-sig-premises")) holds for keys generated under #sig("SIG-5") and covers every `P` input of a Table 2 member.],
+  [*MA2*],[DPI (#ssec("sec-sig-premises")) holds for keys generated under #sig("SIG-5") and covers every `P` input of a Table 2 member.],
   [*MA3*],[The signed message hides quads under RF-SHA256 or RF-P2 given a secret uniform tree salt. No hiding bound is cited.],
   [*MA4*],[The collision premises in Table 5 imply binding, message separation and key agreement. CR-P2 and #rref("MRK-55") path, order and boundary checks give PI completeness on a correctly ordered index of identical quads. Verifiers additionally need DLB and ISW.],
   [*MA5*],[Quantum attacks on these primitives do no better than the generic bounds in #cite("ZKSPARQL-SECURITY") (#section("ZKSPARQL-SECURITY", "sec-sec-hash", bare: true)).],
@@ -769,6 +771,34 @@ Signed message
 0x0ef9e6b00ac052aeb6646aca7956da5996056a639f58ca7a24630b87d3124c99
 ```
 
+== ML-DSA-44 member <sec-mrk-vec-mldsa>
+
+ML uses the quad, the root and the scalar inputs `sigma`, `n` and `c` from @sec-mrk-vec-poseidon, no creation time and the verification method `<urn:method>`. FIPS 204 `ML-DSA.KeyGen_internal` derives the key pair from a seed of 32 bytes `0x03`. The key word `P(suite, key digest, 0)` represents the key in a hashed issuer set. The signature is deterministic.
+
+```
+SHA-256 of the raw key
+df5b5f45decfb203862a372b2fe7047bdbfdd7c54b39e8bff3f4b5442795f54b
+Key digest
+0x06f2222eb8a3f1150e4cb75df0055a216c592a9efacaf88db4fcf0813e13c239
+Multikey
+f8480c00106f2222eb8a3f1150e4cb75df0055a216c592a9efacaf88db4fcf0813e13c239
+Key word
+0x27a56aa10a391655331279a7bcc9216ec7cdaa047265479169c72e98814d4507
+e_key
+0x27fa94e704177a7cff11ce35396429d80cb426938b2a26bfbc72ea936045b351
+meta
+0x24f55c369f64caec2dda1032faad978c976825cdc331efeeefa9099ebf095271
+Suite value
+0x014c6aa019c5d582591c35f6dea8fd8d11e2b1f7c84bf12da4e6f8300e711a6c
+Signed message
+0x1fcfc1a156763dee88ebcb28f6e10c3ef0c2cf769e85abc3f4d3979b5ef97d7d
+Signing input
+014c6aa019c5d582591c35f6dea8fd8d11e2b1f7c84bf12da4e6f8300e711a6c
+1fcfc1a156763dee88ebcb28f6e10c3ef0c2cf769e85abc3f4d3979b5ef97d7d
+SHA-256 of the signature
+3acf0973d5309864289c4e8882d2bf45cfe946156d4eb7b0a3af13cc4ccfad75
+```
+
 == Vector index <sec-mrk-vec-index>
 
 #block(sticky: true)[*Table 6. Component vectors*]
@@ -778,6 +808,7 @@ Signed message
   [A.2],[ES Hashing, #rref("MRK-48")],[Three quads, hashes, leaf salt, leaves, root, message, Ed25519 signature],
   [A.3],[PS Hashing],[One quad, suite, hash, root, message (#esec("sec-enc-vec-poseidon"))],
   [A.4],[PI Hashing (#rref("MRK-53"), #enc("ENC-10"))],[Five quads, index order and leading keys, primary-ordered hashes, suite, roots, issuer digest, message],
+  [A.5],[ML Hashing (#rref("MRK-22"), #rref("MRK-65")), #rref("MRK-48")],[One quad, key digest, Multikey, `meta`, message, signing input, digest of the deterministic signature],
 )
 
 At #link("https://w3id.org/sparq/vcq/vectors/"), `zk-merkle-cryptosuite-appendix-a.json` indexes vectors by requirement and `index.json` lists files and set statuses. #cite("ZKSPARQL-IMPL") supplies sparq test files and the plan for complete credential vectors.
@@ -794,8 +825,8 @@ Unprefixed vectors appear in @sec-mrk-vectors. In #esec("sec-enc-vectors"), ENC 
   [E],[A.1, ENC A.2],[1–4, 6, 8],
   [ES],[A.2, ENC A.2],[1–4, 6],
   [PS],[A.3, ENC A.1, ENC A.2],[1–4, 6, 8],
-  [ML],[ENC A.2],[1–3, 6],
-  [PL],[ENC A.1, ENC A.2],[1–3, 6, 7],
+  [ML],[A.5, ENC A.1, ENC A.2],[1–3, 6, 8],
+  [PL],[ENC A.1, ENC A.2],[1–3, 6–8],
   [PI],[A.4, ENC A.1, ENC A.2],[1–6],
 )
 
@@ -843,7 +874,7 @@ Table 8 gives each moved requirement's destination in #cite("ZK-TERM-ENCODINGS")
   [#rref("MRK-30")],[@sec-mrk-config],[I, V, O], [#moved("MRK-60")],[#sig("SIG-4")],[D, I, V, O],
   [#moved("MRK-31")],[#enc("ENC-13")],[V, O], [#moved("MRK-61")],[#sig("SIG-5")],[I],
   [#rref("MRK-62")],[@sec-mrk-transformation],[I, V], [#rref("MRK-63")],[@sec-mrk-opening],[O],
-  [#rref("MRK-64")],[@sec-mrk-serialization],[I], [],[],[],
+  [#rref("MRK-64")],[@sec-mrk-serialization],[I], [#rref("MRK-65")],[@sec-mrk-vm],[I, V, O],
 )
 ]
 
@@ -856,7 +887,8 @@ The 14 December 2026 rewrite of the 10 October 2026 draft replaced `schnorr-pose
 #table(columns: (auto,1fr),
   table.header([*Topic*],[*Decision or change*]),
   [Indexed member],[PI's identifier and index order became final on 16 December 2026 (#rref("MRK-53")).],
-  [Canonicalization],[#rref("MRK-62") and #rref("MRK-63") preserve E and PS compatibility.],
+  [Canonicalization],[#rref("MRK-62") and #rref("MRK-63") preserve E, PS, PL and ML compatibility.],
+  [ML-DSA-44 member],[On 28 December 2026 ML took the Poseidon2 profile and a key digest in its Multikey under a new identifier (#rref("MRK-57"), #rref("MRK-65")).],
   [Assurance],[@sec-mrk-assumptions records the Table 5 assumptions.],
   [Modules and review],[Status and primitive rules moved (@sec-mrk-status, Table 8). The review corrected PL provisioning and PI vectors (#rref("MRK-64"), @sec-mrk-vec-indexed).],
 )
@@ -876,9 +908,6 @@ The 14 December 2026 rewrite of the 10 October 2026 draft replaced `schnorr-pose
   ("JSON-LD11-API", [Kellogg, G.; Longley, D.; Champin, P.-A. (eds). #emph[JSON-LD 1.1
     Processing Algorithms and API]. W3C Recommendation, 16 July 2020.
     https://www.w3.org/TR/2020/REC-json-ld11-api-20200716/.]),
-  ("MULTICODEC", [Multiformats. #emph[The multicodec table], commit
-    `f1592100a4d1f93606b67c95bf69a222196349d7`, the table as of 13 December 2026.
-    #link("https://github.com/multiformats/multicodec/blob/f1592100a4d1f93606b67c95bf69a222196349d7/table.csv").]),
   ("RDF-CANON", [Longley, D.; Kellogg, G.; Yamamoto, D. (eds). #emph[RDF Dataset
     Canonicalization]. W3C Recommendation, 21 May 2024.
     https://www.w3.org/TR/2024/REC-rdf-canon-20240521/.]),

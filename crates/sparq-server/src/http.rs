@@ -63,6 +63,7 @@ use crate::negotiate::{
     negotiate_graph, negotiate_graph_or_406, negotiate_or_406, Format, GraphFormat,
 };
 use crate::results;
+use crate::slow_query::{Held, Queued, SlowQueries, Timer};
 
 // ---------------------------------------------------------------------------
 // SPARQL extension functions (opt-in `geo` cargo feature)
@@ -520,6 +521,11 @@ pub struct ServerConfig {
     /// this field is still present (so the config shape is stable) but inert: no
     /// federation code is compiled and a SERVICE clause errors at execution as before.
     pub service_allow: crate::service_config::ServiceAllowlist,
+    /// The JSON-LD contexts and frames a request may name in a `Link` header, by IRI
+    /// (`--jsonld-document`). Empty by default: a request that names one is then a `400`.
+    /// The server never fetches a context.
+    #[cfg(feature = "jsonld")]
+    pub jsonld_documents: crate::jsonld::JsonLdDocuments,
     /// (sq-9xoh) OPTIONAL per-request SERVICE egress allowlist override hook for
     /// multi-tenant / gateway deployments. The operator installs ONE static allowlist in
     /// [`service_allow`](Self::service_allow); a gateway in front of many tenants may instead want
@@ -961,6 +967,8 @@ impl Default for ServerConfig {
             auth_token_read: false,
             // sq-4w18: safe default — empty allowlist = deny ALL SERVICE.
             service_allow: crate::service_config::ServiceAllowlist::default(),
+            #[cfg(feature = "jsonld")]
+            jsonld_documents: crate::jsonld::JsonLdDocuments::default(),
             // sq-9xoh: no per-request override by default — every request uses the
             // single static `service_allow`, exactly as before this hook existed.
             #[cfg(feature = "service")]
@@ -2126,6 +2134,10 @@ struct ServerApplier {
     /// applier has no extra field and the write path is byte-identical to before.
     #[cfg(feature = "query-registry")]
     running_queries: Arc<QueryRegistry>,
+    /// The [`AppState`]'s slow-query log.
+    slow_queries: SlowQueries,
+    /// The slow updates of this batch, recorded when it is sealed: a replay repeats them.
+    slow_batch: Vec<Held>,
 }
 
 /// (sq-7cxr, gh-44) The writer-thread-owned durable store: the on-disk [`Graph`]
@@ -2224,6 +2236,8 @@ impl ServerApplier {
             durable: None,
             #[cfg(feature = "query-registry")]
             running_queries: Arc::new(QueryRegistry::default()),
+            slow_queries: SlowQueries::default(),
+            slow_batch: Vec::new(),
         }
     }
 
@@ -2237,6 +2251,11 @@ impl ServerApplier {
         self
     }
 
+    fn with_slow_queries(mut self, log: SlowQueries) -> Self {
+        self.slow_queries = log;
+        self
+    }
+
     /// (sq-7cxr, gh-44) An applier whose committed batches are also mirrored to
     /// `graph` — a directory-backed [`Graph`] opened/created at `--persist <DIR>`. Every
     /// committed batch is re-applied to it WAL-durably in [`seal`] before publish.
@@ -2247,6 +2266,8 @@ impl ServerApplier {
             durable: Some(DurableStore::new(graph)),
             #[cfg(feature = "query-registry")]
             running_queries: Arc::new(QueryRegistry::default()),
+            slow_queries: SlowQueries::default(),
+            slow_batch: Vec::new(),
         }
     }
 }
@@ -2263,6 +2284,7 @@ impl ApplyUpdates for ServerApplier {
         if let Some(d) = &mut self.durable {
             d.batch.clear();
         }
+        self.slow_batch.clear();
         with_engine_scope(&self.config, || self.inner.fork(base))
     }
 
@@ -2294,6 +2316,8 @@ impl ApplyUpdates for ServerApplier {
         };
         #[cfg(not(feature = "query-registry"))]
         let budget = update_budget(&self.config);
+        // Records on drop: a failed update is not replayed.
+        let slow = self.slow_queries.get().map(|log| log.time_update(update));
         // (Copilot PR#80) When mirroring durably, CAPTURE the resolved effect log of
         // the in-memory application so the durable graph can replay the EXACT committed delta —
         // never re-executing the (possibly non-deterministic / side-effecting) update text. With
@@ -2343,10 +2367,12 @@ impl ApplyUpdates for ServerApplier {
                 return Err(format!("{SHACL_GUARD_REJECTED_PREFIX}{}", shacl_report_to_json(&report)));
             }
         }
+        self.slow_batch.extend(slow.and_then(Timer::hold));
         Ok(())
     }
 
     fn seal(&mut self, working: Graph) -> Result<Graph, String> {
+        self.slow_batch.drain(..).for_each(Held::record);
         // (sq-7cxr, gh-44) Persist the committed batch to the durable graph BEFORE
         // returning — `seal` runs on the writer thread immediately before `publish`, so the
         // batch is WAL-durable (fsync'd by `Graph::apply_delta`) before the generation is
@@ -2651,12 +2677,14 @@ pub struct AppState {
     pub(crate) subs: Arc<crate::subscriptions::SubscriptionCounters>,
     /// Prometheus metrics (T22), exposed at `GET /metrics`.
     metrics: Arc<crate::metrics::Metrics>,
+    /// Set by `with_slow_query_log`.
+    slow_queries: SlowQueries,
     /// (sq-lsp7k.9.3) Lazily-built prefix-completion index, paired with the immutable
     /// graph generation it represents. A matching generation reuses the index; a newer pinned
     /// generation rebuilds it on the blocking pool before replacing this entry. The whole cache
     /// is feature-gated so the default AppState layout and request path remain unchanged.
     #[cfg(feature = "complete")]
-    completion_index: Arc<std::sync::RwLock<Option<(u64, sparq_text::CompletionIndex)>>>,
+    completion_index: Arc<CompletionCache>,
     /// (sq-gos8) The opt-in structured access-audit sink. `None` unless the operator
     /// configured one (`--access-audit` / `SPARQ_ACCESS_AUDIT`); shared across handlers.
     #[cfg(feature = "access-audit")]
@@ -3067,6 +3095,8 @@ impl AppState {
         // (sq-m9prn) Share the one registry with the writer thread.
         #[cfg(feature = "query-registry")]
         let applier = applier.with_registry(Arc::clone(&running_queries));
+        let slow_queries = SlowQueries::default();
+        let applier = applier.with_slow_queries(slow_queries.clone());
         // (sq-kqofk) Open the CDC state before spawning the writer so the append log can
         // be consumed into its commit hook. A corrupt log remains a clean startup failure.
         #[cfg(feature = "change-stream")]
@@ -3124,8 +3154,9 @@ impl AppState {
             commits: Arc::new(tokio::sync::watch::channel(0).0),
             subs: Arc::new(crate::subscriptions::SubscriptionCounters::default()),
             metrics: Arc::new(crate::metrics::Metrics::default()),
+            slow_queries,
             #[cfg(feature = "complete")]
-            completion_index: Arc::new(std::sync::RwLock::new(None)),
+            completion_index: Arc::default(),
             #[cfg(feature = "access-audit")]
             access_audit_sink,
             #[cfg(feature = "change-stream")]
@@ -3165,6 +3196,28 @@ impl AppState {
     /// The server's Prometheus metrics (T22).
     pub(crate) fn metrics(&self) -> &crate::metrics::Metrics {
         &self.metrics
+    }
+
+    #[cfg(feature = "explain-json")]
+    pub(crate) fn slow_queries(&self) -> Option<&Arc<crate::slow_query::SlowQueryLog>> {
+        self.slow_queries.get()
+    }
+
+    /// Turns on the slow-query log: every query and update that takes at least `threshold` is
+    /// counted in `sparq_slow_queries_total`, and the slowest `capacity` of them (clamped to
+    /// 1 ..= 1024) are listed at the write-gated `GET /admin/slow-queries`, which is a 404
+    /// without this. The time is evaluation and serialisation: it leaves out the wait for a
+    /// worker or for the write queue, and the time a streamed response waits for its client.
+    /// Applies to every clone of this state; a second call changes nothing.
+    ///
+    /// An entry holds the query text and full plan labels only with
+    /// [`ServerConfig::redact_logs`] off; otherwise a length and fingerprint, and operator names.
+    #[cfg(feature = "explain-json")]
+    pub fn with_slow_query_log(self, threshold: Duration, capacity: usize) -> Self {
+        self.slow_queries.get_or_init(|| {
+            crate::slow_query::SlowQueryLog::new(threshold, capacity, self.config.redact_logs)
+        });
+        self
     }
 
     /// (sq-t1isr) Test-only: returns the current count of registered queries.
@@ -3554,6 +3607,7 @@ impl AppState {
         // registry the HTTP handlers read, so an update on a restored core is still visible.
         #[cfg(feature = "query-registry")]
         let applier = applier.with_registry(Arc::clone(&self.running_queries));
+        let applier = applier.with_slow_queries(self.slow_queries.clone());
         // (sq-kqofk) A restored writer retains the same single CDC hook. The hook's
         // same-lineage guard reports the documented restore discontinuity instead of diffing it.
         let writer = spawn_server_writer(
@@ -3585,14 +3639,14 @@ impl AppState {
                 }
             }
         }
-        // sq-lsp7k.9.3: a restored ring restarts at generation zero. Clear a cached
-        // generation-zero index from the prior lineage so equality on the numeric generation
-        // cannot reuse completion data from the replaced graph.
+        // sq-lsp7k.9.3: free the completion index of the replaced graph now, not at the next
+        // request. It is matched by the store version it was built from, not by number, so
+        // this is not needed for correctness.
         #[cfg(feature = "complete")]
         {
             *self
                 .completion_index
-                .write()
+                .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         }
         // Advance the commit watch so active subscriptions re-evaluate against the restored store.
@@ -3754,6 +3808,12 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/compact", post(admin_compact))
         // Prometheus metrics (T22).
         .route("/metrics", get(metrics_endpoint));
+    // The slow-query log. 404 unless a threshold is configured.
+    #[cfg(feature = "explain-json")]
+    let routes = routes.route(
+        "/admin/slow-queries",
+        get(crate::slow_query::list).delete(crate::slow_query::clear),
+    );
     // sq-o5bi: OPT-IN online consistent-snapshot backup/restore admin routes.
     // Compiled only with the `backup` feature; both are POST-only + WRITE/admin-gated.
     // `/admin/backup` streams a self-describing artifact of the live store WITHOUT stopping
@@ -3922,7 +3982,10 @@ async fn metrics_endpoint(State(state): State<AppState>, headers: HeaderMap) -> 
     }
     let triples = state.current().snapshot().len();
     let subs = state.subs.active_count();
-    let body = state.metrics().render(subs, triples);
+    let mut body = state.metrics().render(subs, triples);
+    if let Some(log) = state.slow_queries.get() {
+        log.render_metrics(&mut body);
+    }
     text_response(
         StatusCode::OK,
         "text/plain; version=0.0.4; charset=utf-8",
@@ -4332,43 +4395,83 @@ const COMPLETION_DEFAULT_LIMIT: usize = 20;
 #[cfg(feature = "complete")]
 const COMPLETION_MAX_LIMIT: usize = 100;
 
-/// sq-lsp7k.9.3: stable wire names for `sparq_text::CandidateKind`.
+/// One generation's completion index and importance scores. Each is computed by the first request
+/// that needs it; requests that arrive meanwhile wait for that result.
 #[cfg(feature = "complete")]
-fn completion_kind_name(kind: sparq_text::CandidateKind) -> &'static str {
-    match kind {
-        sparq_text::CandidateKind::Iri => "iri",
-        sparq_text::CandidateKind::LocalName => "localName",
-        sparq_text::CandidateKind::Label(_) => "label",
+#[derive(Default)]
+struct CachedCompletion {
+    index: std::sync::OnceLock<sparq_text::CompletionIndex>,
+    #[cfg(feature = "complete-rank")]
+    importance: std::sync::OnceLock<sparq_text::Scores>,
+}
+
+#[cfg(feature = "complete")]
+impl CachedCompletion {
+    /// Every candidate, by importance when `ranked` (a request that `complete-rank` allows).
+    fn candidates(&self, graph: &Graph, prefix: &str, ranked: bool) -> Vec<sparq_text::Candidate> {
+        #[cfg(feature = "complete-rank")]
+        let scores = ranked.then(|| {
+            self.importance
+                .get_or_init(|| sparq_text::importance(graph))
+        });
+        #[cfg(not(feature = "complete-rank"))]
+        let (scores, _) = (None, ranked);
+        self.index
+            .get_or_init(|| sparq_text::CompletionIndex::build(graph))
+            .complete(prefix, usize::MAX, scores)
+    }
+}
+
+/// The latest generation asked for, and its entry. A `Weak` identifies the generation without
+/// keeping its graph alive: a number would not do, because a restore starts again at zero.
+#[cfg(feature = "complete")]
+type CompletionCache =
+    std::sync::Mutex<Option<(std::sync::Weak<Generation<Graph>>, Arc<CachedCompletion>)>>;
+
+/// The entry for `pin`, replacing one for another generation. The lock is not held while the
+/// caller computes, and each response reads its own pin, so a racing older request can cost an
+/// extra rebuild but never a wrong answer.
+#[cfg(feature = "complete")]
+fn cached_completion(cache: &CompletionCache, pin: &PinnedGen) -> Arc<CachedCompletion> {
+    let mut cached = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match &*cached {
+        Some((generation, entry)) if generation.as_ptr() == Arc::as_ptr(pin) => entry.clone(),
+        _ => {
+            let entry = Arc::<CachedCompletion>::default();
+            *cached = Some((Arc::downgrade(pin), entry.clone()));
+            entry
+        }
     }
 }
 
 /// sq-lsp7k.9.3: materialises completion candidates into the endpoint's compact JSON
 /// array. Entity ids are resolved through the same pinned snapshot dictionary that the index was
-/// built against; IRI terms use their raw IRI string, while the defensive non-IRI fallback uses
-/// the term's N-Triples display form.
+/// built against. A labelled blank node is left out: its label means nothing to the client.
 #[cfg(feature = "complete")]
 fn completion_json(
     graph: &Graph,
-    index: &sparq_text::CompletionIndex,
+    completion: &CachedCompletion,
     prefix: &str,
     limit: usize,
+    ranked: bool,
 ) -> String {
-    let candidates: Vec<serde_json::Value> = index
-        .complete(prefix, limit, None)
+    let candidates: Vec<serde_json::Value> = completion
+        .candidates(graph, prefix, ranked)
         .into_iter()
-        .map(|candidate| {
-            let term = graph.dict().term(candidate.id);
-            let iri = match &term {
-                oxrdf::Term::NamedNode(node) => node.as_str().to_string(),
-                _ => term.to_string(),
+        .filter_map(|candidate| {
+            let oxrdf::Term::NamedNode(iri) = graph.dict().term(candidate.id) else {
+                return None;
             };
-            serde_json::json!({
-                "iri": iri,
+            Some(serde_json::json!({
+                "iri": iri.as_str(),
                 "key": candidate.key,
-                "kind": completion_kind_name(candidate.kind),
+                "kind": candidate.kind.name(),
                 "score": candidate.score,
-            })
+            }))
         })
+        .take(limit)
         .collect();
     serde_json::to_string(&candidates).expect("completion candidates are JSON-serializable")
 }
@@ -4376,11 +4479,15 @@ fn completion_json(
 /// sq-lsp7k.9.3: `GET /complete?q=<prefix>&limit=<k>` — case-insensitive prefix
 /// completion over graph IRIs, local names, and `rdfs:label`/`skos:prefLabel` values.
 ///
-/// The handler pins one immutable graph generation. A generation-matched AppState cache answers
-/// directly; otherwise `CompletionIndex::build` runs on the blocking pool and the resulting
-/// `(generation, index)` replaces the stale entry. Scores are intentionally `None` in v1 (wire
-/// score `0.0`); rank injection and incremental reconciliation are follow-ups. `limit` defaults to
-/// 20 and is capped at 100. Missing `q` or a malformed `limit` is `400`.
+/// The handler pins one immutable graph generation. The AppState cache holds one generation's
+/// entry; a request for another generation replaces it. The index is built on the blocking pool,
+/// once per entry and without holding the cache lock; incremental reconciliation is a follow-up.
+/// The dictionary keeps deleted terms, so a candidate may no longer occur in any triple.
+/// `limit` defaults to 20 and is capped at 100. Missing `q` or a malformed `limit` is `400`.
+///
+/// `rank=importance` (feature `complete-rank`) orders candidates by PageRank, computed on the
+/// first such request of a generation. Otherwise every score is `0.0`. Any other `rank`, or
+/// this one without the feature, is `400`.
 ///
 /// Double opt-in: the route is compiled only with `complete` and returns `404` unless
 /// [`ServerConfig::complete`] is set (`--complete` / `SPARQ_COMPLETE=1`). It is a read surface,
@@ -4407,37 +4514,17 @@ async fn complete_endpoint(
         },
         None => COMPLETION_DEFAULT_LIMIT,
     };
+    let ranked = match params.get("rank").map(String::as_str) {
+        None => false,
+        Some("importance") if cfg!(feature = "complete-rank") => true,
+        Some(_) => return json_error(StatusCode::BAD_REQUEST, "unsupported completion rank"),
+    };
 
     let pin = state.current();
-    let generation = pin.number();
     let cache = state.completion_index.clone();
     let task = tokio::task::spawn_blocking(move || {
-        {
-            let cached = cache
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some((cached_generation, index)) = &*cached {
-                if *cached_generation == generation {
-                    return text_response(
-                        StatusCode::OK,
-                        "application/json; charset=utf-8",
-                        completion_json(pin.snapshot(), index, &prefix, limit),
-                        false,
-                    );
-                }
-            }
-        }
-
-        let rebuilt = sparq_text::CompletionIndex::build(pin.snapshot());
-        let body = completion_json(pin.snapshot(), &rebuilt, &prefix, limit);
-        let mut cached = cache
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Always replace a mismatched entry. Generations are monotonic within a ring, but an
-        // online restore starts a new lineage at zero; numeric ordering is therefore not a safe
-        // cross-lineage recency test. A racing older request can cause one extra rebuild, never a
-        // wrong response (each response uses its own pin).
-        *cached = Some((generation, rebuilt));
+        let completion = cached_completion(&cache, &pin);
+        let body = completion_json(pin.snapshot(), &completion, &prefix, limit, ranked);
         text_response(
             StatusCode::OK,
             "application/json; charset=utf-8",
@@ -6930,6 +7017,11 @@ async fn run_query_pinned(
     // `service_allow` unless a per-request override hook is installed). Resolved here while the
     // request headers are still in scope, then moved into the per-form worker closure.
     let allow = config.resolve_service_allow(headers);
+    // Records on drop, so it also covers an answer returned below without a worker.
+    let mut slow = state
+        .slow_queries
+        .get()
+        .map(|log| log.time_query(sparql, prepared.query.query().dataset().is_some(), &gen));
 
     match prepared.form {
         QueryForm::Select | QueryForm::Ask => {
@@ -6964,8 +7056,9 @@ async fn run_query_pinned(
                 let Some(slot) = state.try_stream_worker() else {
                     return stream_workers_exhausted();
                 };
-                let held = StreamHeld { qr_guard, slot };
+                let mut held = StreamHeld { qr_guard, slot, slow: None };
                 if let Some(select) = select {
+                    held.slow = slow.map(Timer::hand_off);
                     return stream_select_rendered(gen, select, fmt, budget, allow, held, &config)
                         .await;
                 }
@@ -6979,6 +7072,7 @@ async fn run_query_pinned(
                     trailers_ok: client_accepts_trailers(headers),
                 };
                 let query = prepared.query;
+                held.slow = slow.map(Timer::hand_off);
                 return stream_select_json(gen, query, budget, shape, allow, held, &config).await;
             }
             let cfg = config.clone();
@@ -6989,9 +7083,12 @@ async fn run_query_pinned(
                 None
             };
             let inline = small.is_some() || (is_ask && can_inline_ask(gen.snapshot(), &pquery));
+            // The inline case stays on the request's own timer.
+            let queued = if inline { None } else { slow.take().map(Timer::hand_off) };
             let execute = move || {
                 // Hold qr_guard alive for the duration of the engine call.
                 let _guard = qr_guard;
+                let _slow = queued.map(Queued::start);
                 with_engine_scope_allow(&allow, || {
                     if let Some(select) = select {
                         render_select(&gen, &select, fmt, head_only, &budget, &cfg)
@@ -7038,6 +7135,10 @@ async fn run_query_pinned(
                 Ok(f) => f,
                 Err(_) => return not_acceptable_response(head_only),
             };
+            let output = match GraphOutput::resolve(gfmt, headers, &config).await {
+                Ok(output) => output,
+                Err(response) => return response,
+            };
             let query = prepared.runnable();
             // (sq-qsm5z) Register with the running-query registry.
             #[cfg(feature = "query-registry")]
@@ -7062,13 +7163,15 @@ async fn run_query_pinned(
                 let Some(slot) = state.try_stream_worker() else {
                     return stream_workers_exhausted();
                 };
-                let held = StreamHeld { qr_guard, slot };
-                return stream_graph_result(gen, query, gfmt, budget, allow, held, &config)
+                let held = StreamHeld { qr_guard, slot, slow: slow.map(Timer::hand_off) };
+                return stream_graph_result(gen, query, output, budget, allow, held, &config)
                     .await;
             }
             let cfg = config.clone();
+            let queued = slow.map(Timer::hand_off);
             let task = tokio::task::spawn_blocking(move || {
                 let _guard = qr_guard;
+                let _slow = queued.map(Queued::start);
                 // sq-rt6v: produce the triple list once, then serialise it in the
                 // negotiated graph syntax — N-Triples (default), prefix-compacting Turtle, or
                 // RDF/XML — rather than always emitting N-Triples.
@@ -7077,9 +7180,14 @@ async fn run_query_pinned(
                     sparq_engine::construct_or_describe_with_budget(gen.snapshot(), &query, &budget)
                 }) {
                     Ok(triples) => {
-                        match serialise_graph_triples(&triples, gfmt) {
-                            Ok(body) => text_response(StatusCode::OK, gfmt.content_type(), body, head_only),
-                            Err(e) => execution_error(&e, cfg.redact_logs),
+                        match output.render(&triples) {
+                            Ok(body) => vary_by_negotiation(text_response(
+                                StatusCode::OK,
+                                output.content_type(),
+                                body,
+                                head_only,
+                            )),
+                            Err(e) => engine_error_response(&e, &cfg, true),
                         }
                     }
                     // CONSTRUCT/DESCRIBE used `make_budget(_, true)` → max_results applied.
@@ -7409,11 +7517,18 @@ impl StreamOutcome {
 struct SendLimits {
     deadline: Option<std::time::Instant>,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// With the slow-query log on: the nanoseconds spent in [`SendLimits::send`], which is
+    /// time the client took, not the query.
+    stalled: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl SendLimits {
     fn for_budget(budget: &QueryBudget) -> Self {
-        Self { deadline: budget.deadline.map(|d| d + TIMEOUT_GRACE), cancel: budget.cancel.clone() }
+        Self {
+            deadline: budget.deadline.map(|d| d + TIMEOUT_GRACE),
+            cancel: budget.cancel.clone(),
+            stalled: None,
+        }
     }
 
     /// The stop that applies right now, if any: the query was cancelled, or the deadline has
@@ -7445,6 +7560,16 @@ impl SendLimits {
     /// works: with no cancel flag either it is a plain `blocking_send`; with a cancel flag it
     /// polls `try_reserve` with a short `std::thread::sleep` backoff.
     fn send<T>(&self, tx: &tokio::sync::mpsc::Sender<T>, item: T) -> Result<(), SendStop> {
+        let Some(stalled) = &self.stalled else {
+            return self.send_untimed(tx, item);
+        };
+        let start = std::time::Instant::now();
+        let sent = self.send_untimed(tx, item);
+        stalled.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        sent
+    }
+
+    fn send_untimed<T>(&self, tx: &tokio::sync::mpsc::Sender<T>, item: T) -> Result<(), SendStop> {
         use tokio::sync::mpsc::error::TrySendError;
         if self.deadline.is_none() && self.cancel.is_none() {
             return tx.blocking_send(item).map_err(|_| SendStop::Closed);
@@ -7793,6 +7918,8 @@ struct StreamHeld {
     qr_guard: Option<Box<dyn std::any::Any + Send>>,
     #[allow(dead_code)] // held for its Drop only
     slot: tokio::sync::OwnedSemaphorePermit,
+    /// The slow-query timer, started when the worker runs.
+    slow: Option<Queued>,
 }
 
 /// Every query-worker slot is still held: shed the request exactly as the
@@ -7841,7 +7968,7 @@ async fn stream_select_json(
     config: &ServerConfig,
 ) -> Response {
     let StreamShape { head_only, trailers_ok } = shape;
-    let limits = SendLimits::for_budget(&budget);
+    let mut limits = SendLimits::for_budget(&budget);
     let read_deadline = limits.deadline;
     let outcome = Arc::new(StreamOutcome::default());
     let worker_outcome = Arc::clone(&outcome);
@@ -7849,7 +7976,9 @@ async fn stream_select_json(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<StreamItem>(STREAM_CHANNEL_CAP);
     tokio::task::spawn_blocking(move || {
         // Hold the registry guard and the worker slot for the entire streaming evaluation.
-        let _held = held;
+        let mut held = held;
+        let mut slow = held.slow.take().map(Queued::start);
+        limits.stalled = slow.as_mut().map(Timer::stall_counter);
         with_engine_scope_allow(&allow, || {
             let graph = gen.snapshot();
             let mut stopped = false;
@@ -8132,7 +8261,7 @@ impl std::io::Write for ChunkSink {
 async fn stream_graph_result(
     gen: PinnedGen,
     runnable: String,
-    gfmt: GraphFormat,
+    output: GraphOutput,
     budget: QueryBudget,
     allow: crate::service_config::ServiceAllowlist,
     // (sq-qsm5z) The RAII running-query registry guard plus the streamed-worker
@@ -8141,15 +8270,15 @@ async fn stream_graph_result(
     config: &ServerConfig,
 ) -> Response {
     let job = MaterialisedStream {
-        ct: gfmt.content_type(),
+        ct: output.content_type(),
         eval: move |graph: &Graph, budget: &QueryBudget| {
             sparq_engine::construct_or_describe_with_budget(graph, &runnable, budget)
         },
         render: move |triples: &Vec<oxrdf::Triple>, sink: &mut ChunkSink| {
-            serialise_graph_triples_to(triples, gfmt, sink)
+            output.write_to(triples, sink)
         },
     };
-    stream_materialised_result(gen, job, budget, allow, held, config).await
+    vary_by_negotiation(stream_materialised_result(gen, job, budget, allow, held, config).await)
 }
 
 /// #5517: the CSV / TSV / XML SELECT counterpart of [`stream_graph_result`]. The engine
@@ -8208,7 +8337,7 @@ where
     W: FnOnce(&R, &mut ChunkSink) -> std::io::Result<()> + Send + 'static,
 {
     let MaterialisedStream { ct, eval, render } = job;
-    let limits = SendLimits::for_budget(&budget);
+    let mut limits = SendLimits::for_budget(&budget);
     let read_deadline = limits.deadline;
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, String>>(STREAM_CHANNEL_CAP);
     // Set by the worker only once the whole document has been handed over. The channel closes
@@ -8217,7 +8346,9 @@ where
     let outcome = Arc::new(StreamOutcome::default());
     let worker_outcome = Arc::clone(&outcome);
     tokio::task::spawn_blocking(move || {
-        let _held = held;
+        let mut held = held;
+        let mut slow = held.slow.take().map(Queued::start);
+        limits.stalled = slow.as_mut().map(Timer::stall_counter);
         with_engine_scope_allow(&allow, || {
             match eval(gen.snapshot(), &budget) {
                 // Nothing has been rendered yet, so this still maps to the right status.
@@ -8438,6 +8569,7 @@ mod chunk_sink_tests {
         let limits = SendLimits {
             deadline: Some(std::time::Instant::now() + Duration::from_millis(30)),
             cancel: None,
+            ..SendLimits::default()
         };
         let started = std::time::Instant::now();
         assert_eq!(limits.send(&tx, 1), Err(SendStop::Deadline));
@@ -8450,7 +8582,7 @@ mod chunk_sink_tests {
         let (tx, _rx) = tokio::sync::mpsc::channel::<u8>(1);
         tx.try_send(0).unwrap();
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let limits = SendLimits { deadline: None, cancel: Some(cancel) };
+        let limits = SendLimits { cancel: Some(cancel), ..SendLimits::default() };
         assert_eq!(limits.send(&tx, 1), Err(SendStop::Cancelled));
     }
 
@@ -8460,7 +8592,7 @@ mod chunk_sink_tests {
     fn a_cancelled_query_stops_a_send_even_with_room() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<u8>(4);
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let limits = SendLimits { deadline: None, cancel: Some(cancel) };
+        let limits = SendLimits { cancel: Some(cancel), ..SendLimits::default() };
         assert_eq!(limits.send(&tx, 1), Err(SendStop::Cancelled));
         assert!(rx.try_recv().is_err(), "nothing may be handed over after the cancel");
     }
@@ -8469,7 +8601,7 @@ mod chunk_sink_tests {
     #[test]
     fn a_send_past_the_deadline_fails_even_with_room() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<u8>(4);
-        let limits = SendLimits { deadline: Some(std::time::Instant::now()), cancel: None };
+        let limits = SendLimits { deadline: Some(std::time::Instant::now()), ..SendLimits::default() };
         assert_eq!(limits.send(&tx, 1), Err(SendStop::Deadline));
         assert!(rx.try_recv().is_err(), "nothing may be handed over past the deadline");
     }
@@ -8889,6 +9021,14 @@ mod truncation_safety_tests {
 /// makes the message path-accurate (the 413 status itself was always correct — only the
 /// human-readable knob name / row number could be wrong).
 pub(crate) fn engine_error_response(e: &str, config: &ServerConfig, apply_max_results: bool) -> Response {
+    // The graph has no document in the JSON-LD form the request asked for.
+    #[cfg(feature = "jsonld")]
+    if let Some(detail) = e
+        .strip_prefix("serialising the result: ")
+        .and_then(|e| e.strip_prefix(JSONLD_FORM_PREFIX))
+    {
+        return bad_request(&format!("JSON-LD: {detail}"));
+    }
     if e.contains("query budget exceeded (timeout)") {
         return timeout_response(config);
     }
@@ -9712,24 +9852,136 @@ async fn serialise_graph(
     head_only: bool,
 ) -> Response {
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    let gfmt = negotiate_graph(accept);
-    let ct = gfmt.content_type().to_string();
     let config = state.config.clone();
+    let output = match GraphOutput::resolve(negotiate_graph(accept), headers, &config).await {
+        Ok(output) => output,
+        Err(response) => return response,
+    };
     let budget = make_budget(&config, false);
     // Pinned for the whole dump: the serialisation is consistent with request start.
     let gen = state.current();
     let cfg = config.clone();
     let task = tokio::task::spawn_blocking(move || {
         match graph_dump_triples(gen.snapshot(), &graph, &budget) {
-            Ok(triples) => match serialise_graph_triples(&triples, gfmt) {
-                Ok(body) => text_response(StatusCode::OK, &ct, body, head_only),
-                Err(e) => execution_error(&e, cfg.redact_logs),
+            Ok(triples) => match output.render(&triples) {
+                Ok(body) => vary_by_negotiation(text_response(
+                    StatusCode::OK,
+                    output.content_type(),
+                    body,
+                    head_only,
+                )),
+                Err(e) => engine_error_response(&e, &cfg, false),
             },
             // GSP-read used `make_budget(_, false)` → max_results did NOT apply.
             Err(e) => engine_error_response(&e, &cfg, false),
         }
     });
     await_worker(task, &config).await
+}
+
+/// Names the request headers that chose the form of a graph read, for shared caches. Appended,
+/// like the CORS layer's `Vary: Origin`.
+fn vary_by_negotiation(mut response: Response) -> Response {
+    let by = if cfg!(feature = "jsonld") { "Accept, Link" } else { "Accept" };
+    response.headers_mut().append(header::VARY, header::HeaderValue::from_static(by));
+    response
+}
+
+/// Marks the serialisation errors that [`engine_error_response`] answers with a `400`: the
+/// context or frame the request chose cannot represent the graph, or exceeds a processing limit.
+#[cfg(feature = "jsonld")]
+const JSONLD_FORM_PREFIX: &str = "as the requested JSON-LD form: ";
+
+/// How a CONSTRUCT / DESCRIBE result or a Graph Store read is written: the negotiated format
+/// and, for JSON-LD, the document form its profile asks for.
+struct GraphOutput {
+    format: GraphFormat,
+    #[cfg(feature = "jsonld")]
+    document: Option<crate::jsonld::JsonLdOutput>,
+}
+
+impl GraphOutput {
+    /// Resolves the JSON-LD profile of the request, if any. A context or frame that is missing,
+    /// not one of [`ServerConfig::jsonld_documents`], or rejected by the JSON-LD processor is a
+    /// `400` with the specification's error code.
+    #[cfg(feature = "jsonld")]
+    async fn resolve(
+        format: GraphFormat,
+        headers: &HeaderMap,
+        config: &ServerConfig,
+    ) -> Result<Self, Response> {
+        use crate::jsonld::JsonLdOutput;
+        let refused = |e: sparq_engine::serialize::JsonLdError| bad_request(&format!("JSON-LD: {e}"));
+        let mut document = None;
+        if format == GraphFormat::JsonLd {
+            let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+            // Lossy, so that a non-ASCII title does not hide the link it belongs to.
+            let links: Vec<_> = headers
+                .get_all(header::LINK)
+                .iter()
+                .map(|v| String::from_utf8_lossy(v.as_bytes()))
+                .collect();
+            document =
+                JsonLdOutput::negotiate(accept, &links, &config.jsonld_documents).map_err(refused)?;
+        }
+        if let Some(output) = document.clone().filter(JsonLdOutput::has_template) {
+            // Processing a large context is CPU-bound, so off the async workers.
+            let checked = tokio::task::spawn_blocking(move || output.check()).await;
+            checked
+                .map_err(query_worker_error)?
+                .map_err(|_| {
+                    json_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "the server has no thread to spare for the JSON-LD document; retry later",
+                    )
+                })?
+                .map_err(refused)?;
+        }
+        Ok(GraphOutput { format, document })
+    }
+
+    #[cfg(not(feature = "jsonld"))]
+    async fn resolve(
+        format: GraphFormat,
+        _headers: &HeaderMap,
+        _config: &ServerConfig,
+    ) -> Result<Self, Response> {
+        Ok(GraphOutput { format })
+    }
+
+    fn content_type(&self) -> &'static str {
+        #[cfg(feature = "jsonld")]
+        if let Some(document) = &self.document {
+            return document.content_type();
+        }
+        self.format.content_type()
+    }
+
+    fn write_to<W: std::io::Write>(
+        &self,
+        triples: &[oxrdf::Triple],
+        w: &mut W,
+    ) -> std::io::Result<()> {
+        #[cfg(feature = "jsonld")]
+        if let Some(document) = &self.document {
+            let text = document
+                .write(triples)?
+                .map_err(|e| std::io::Error::other(format!("{JSONLD_FORM_PREFIX}{e}")))?;
+            return w.write_all(text.as_bytes());
+        }
+        serialise_graph_triples_to(triples, self.format, w)
+    }
+
+    fn render(&self, triples: &[oxrdf::Triple]) -> Result<String, String> {
+        #[cfg(feature = "jsonld")]
+        if let Some(document) = &self.document {
+            return document
+                .write(triples)
+                .map_err(|e| format!("starting a thread to write the result: {e}"))?
+                .map_err(|e| format!("serialising the result: {JSONLD_FORM_PREFIX}{e}"));
+        }
+        serialise_graph_triples(triples, self.format)
+    }
 }
 
 /// sq-rt6v: serialises an RDF graph (triple list) in the negotiated [`GraphFormat`]
@@ -9926,7 +10178,8 @@ fn rewrite_update(update: &str, over: &UsingOverride, redact: bool) -> Result<St
         UpdateDatasetError::BadGraphUri(msg) => bad_request(&msg),
         UpdateDatasetError::UsingConflict => bad_request(
             "the 'using-graph-uri' / 'using-named-graph-uri' parameters must not be combined with \
-             an in-update USING / USING NAMED / WITH clause (SPARQL 1.1 Protocol §2.2)",
+             an in-update USING / USING NAMED / WITH clause (SPARQL 1.1 Protocol §2.2), nor with \
+             ADD, COPY or MOVE, which have no WHERE clause",
         ),
     })
 }
@@ -12295,6 +12548,7 @@ mod inline_probe_tests {
                         StreamHeld {
                             qr_guard: None,
                             slot: raw.try_stream_worker().unwrap(),
+                            slow: None,
                         },
                         &raw.config,
                     )
@@ -13319,6 +13573,37 @@ mod apply_update_mvcc_tests {
     }
 }
 
+#[cfg(all(test, feature = "explain-json"))]
+mod slow_update_tests {
+    use super::*;
+
+    /// The writer's calls for a batch whose second update fails: fork, apply, apply, then fork
+    /// again, replay the first, apply the third and seal.
+    #[test]
+    fn a_replayed_update_is_recorded_once() {
+        let state = AppState::new(Graph::default()).with_slow_query_log(Duration::from_nanos(1), 8);
+        let mut applier = ServerApplier::new(Arc::new(ServerConfig::default()))
+            .with_slow_queries(state.slow_queries.clone());
+        let base = Graph::default();
+        let insert = |i: u8| format!("INSERT DATA {{ <http://ex/{i}> <http://ex/p> 1 }}");
+        let recorded = || {
+            let mut out = String::new();
+            state.slow_queries().unwrap().render_metrics(&mut out);
+            out.lines().last().unwrap().to_owned()
+        };
+
+        let mut working = applier.fork(&base).unwrap();
+        applier.apply(&mut working, &insert(1)).unwrap();
+        applier.apply(&mut working, &"nonsense".to_owned()).unwrap_err();
+        assert_eq!(recorded(), "sparq_slow_queries_total 1", "the failed one");
+        let mut working = applier.fork(&base).unwrap();
+        applier.apply(&mut working, &insert(1)).unwrap();
+        applier.apply(&mut working, &insert(3)).unwrap();
+        applier.seal(working).unwrap();
+        assert_eq!(recorded(), "sparq_slow_queries_total 3");
+    }
+}
+
 /// (sq-kqofk) Server-adapter coverage for writer-thread CDC recording. This uses a
 /// deliberately wide group-commit window so concurrent submitters deterministically share one
 /// published generation. Mutation witness: replacing `spawn_with_commit_hook` with `spawn` makes
@@ -14104,18 +14389,23 @@ mod from_env_tests {
 
     #[cfg(feature = "complete")]
     #[test]
-    fn completion_candidate_kinds_have_stable_wire_names() {
-        assert_eq!(
-            super::completion_kind_name(sparq_text::CandidateKind::Iri),
-            "iri"
-        );
-        assert_eq!(
-            super::completion_kind_name(sparq_text::CandidateKind::LocalName),
-            "localName"
-        );
-        assert_eq!(
-            super::completion_kind_name(sparq_text::CandidateKind::Label(1_u32)),
-            "label"
-        );
+    fn requests_for_one_generation_share_a_completion_entry() {
+        use super::*;
+        let ring = || sparq_serve::GenerationRing::new(Graph::load_str("", "turtle").unwrap());
+        let (before, restored) = (ring(), ring());
+        let cache = CompletionCache::default();
+        // The entry is shared before anything is computed, so concurrent requests compute once.
+        let first = cached_completion(&cache, &before.current());
+        assert!(first.index.get().is_none());
+        assert!(Arc::ptr_eq(
+            &first,
+            &cached_completion(&cache, &before.current())
+        ));
+        // A restored store has the same generation number but not the same data.
+        assert_eq!(before.current().number(), restored.current().number());
+        assert!(!Arc::ptr_eq(
+            &first,
+            &cached_completion(&cache, &restored.current())
+        ));
     }
 }

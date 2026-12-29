@@ -71,9 +71,13 @@ class EntryFilesPlugin {
   }
 }
 
+// `npm run build:dev-react`: the export with development React, whose console warnings the
+// browser tests assert on (playwright.config.ts). Never deployed.
+const devReactExport = !!process.env.SPARQ_DEV_REACT_EXPORT;
+
 const nextConfig: NextConfig = {
   // Next 16 `next dev` otherwise writes a Next-managed AGENTS.md into this app; the repo keeps
-  // one AGENTS.md at its root.
+  // one AGENTS.md at its root. `experimental.agentUpgrade` below turns off its other block.
   agentRules: false,
   // Next 16 `next dev` blocks dev resources (HMR socket, chunks) for any origin but
   // `localhost`; the Playwright web server is reached at 127.0.0.1 (playwright.config.ts),
@@ -102,7 +106,13 @@ const nextConfig: NextConfig = {
   // unreviewed); see research/nextjs-optimize-package-imports-radix-upstream.md for the
   // measured evidence prepared for that thread. DELETE this line once sparq's Next floor
   // ships the default entry — it is then redundant, not load-bearing.
-  experimental: { optimizePackageImports: ["radix-ui"] },
+  experimental: {
+    optimizePackageImports: ["radix-ui"],
+    agentUpgrade: false,
+    ...(devReactExport ? { allowDevelopmentBuild: true as const } : {}),
+  },
+  // With `output: "export"`, a distDir other than .next is where the export is written.
+  ...(devReactExport ? { distDir: "out-dev-react" } : {}),
   // [FABLE-5] sq-ymr2e.10 — the visual-regression suite (SPARQ_VR=1, set only by scripts/vr.sh
   // inside the pinned Playwright container) screenshots pages served by `next dev`, and the dev
   // indicator badge would otherwise appear in — and destabilise — every baseline. Scoped to the

@@ -65,28 +65,50 @@ fn result_bag(graph: &Graph, q: &str) -> Vec<Vec<(String, String)>> {
 fn brute(triples: &[T], patterns: &[[&str; 3]]) -> Vec<Vec<(String, String)>> {
     let mut partials: Vec<Vec<(String, String)>> = vec![vec![]];
     for pat in patterns {
+        // A CONSTANT slot's test does not depend on the partial binding, so the triples it
+        // admits are the same for every partial: select them once per pattern rather than
+        // re-testing the whole triple set inside the partial loop.
+        let candidates: Vec<[&str; 3]> = triples
+            .iter()
+            .map(|(s, p, o)| [s.as_str(), p.as_str(), o.as_str()])
+            .filter(|cells| {
+                pat.iter()
+                    .zip(cells.iter())
+                    .all(|(slot, val)| slot.starts_with('?') || slot == val)
+            })
+            .collect();
         let mut next: Vec<Vec<(String, String)>> = vec![];
+        // The bindings this candidate adds, held as borrows so a candidate that turns out
+        // not to join costs no allocation at all.
+        let mut fresh: Vec<(&str, &str)> = vec![];
         for b in &partials {
-            for (s, p, o) in triples {
-                let cells = [s.as_str(), p.as_str(), o.as_str()];
-                let mut nb = b.clone();
+            for cells in &candidates {
+                fresh.clear();
                 let mut ok = true;
                 for (slot, &val) in pat.iter().zip(cells.iter()) {
-                    if let Some(var) = slot.strip_prefix('?') {
-                        if let Some((_, bound)) = nb.iter().find(|(v, _)| v == var) {
-                            if bound != val {
-                                ok = false;
-                                break;
-                            }
-                        } else {
-                            nb.push((var.to_string(), val.to_string()));
+                    // Constants already matched when `candidates` was selected.
+                    let Some(var) = slot.strip_prefix('?') else {
+                        continue;
+                    };
+                    // Earlier slots of this same pattern bind too, so a repeated variable
+                    // compares against the binding its first occurrence made.
+                    let bound = b
+                        .iter()
+                        .find(|(v, _)| v == var)
+                        .map(|(_, x)| x.as_str())
+                        .or_else(|| fresh.iter().find(|(v, _)| *v == var).map(|&(_, x)| x));
+                    match bound {
+                        Some(bound) if bound != val => {
+                            ok = false;
+                            break;
                         }
-                    } else if *slot != val {
-                        ok = false;
-                        break;
+                        Some(_) => {}
+                        None => fresh.push((var, val)),
                     }
                 }
                 if ok {
+                    let mut nb = b.clone();
+                    nb.extend(fresh.iter().map(|&(v, x)| (v.to_string(), x.to_string())));
                     next.push(nb);
                 }
             }

@@ -43,6 +43,19 @@ const POOL: &str = r#"
 
 const PREFIXES: &str = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> PREFIX : <urn:> ";
 
+/// The largest size at which the reduced grid still walks every member kind.
+const SMALL: usize = 700;
+
+/// Whether to walk the FULL (shape x size x member-kind) grid of the fold differential.
+///
+/// Set `SPARQ_FULL_DIFFERENTIALS` to walk every combination. The suites that run after a
+/// merge set it; the pull-request check does not. Unset, the sizes above `SMALL`, which are
+/// nearly all of the cost, run against ONE member kind per shape, rotated by
+/// `(shape + size) % kinds`; every smaller size still runs against every kind.
+fn full_differential_grid() -> bool {
+    std::env::var_os("SPARQ_FULL_DIFFERENTIALS").is_some_and(|v| !v.is_empty())
+}
+
 struct Rng(u64);
 
 impl Rng {
@@ -109,14 +122,24 @@ fn id_folds_match_the_general_path() {
         pool.iter().copied().filter(|&id| !is_local(id) && graph.dict().plain_string_value(id).is_some()).collect(),
     ];
     let vars = ["g", "h", "i", "v", "w"].map(Variable::new_unchecked).to_vec();
+    let shapes = ["", "?g", "?g ?h", "?i ?h ?g", "?none", "?none ?h", "?h ?none ?g"];
+    let sizes = [(0, 1), (1, 1), (40, 5), (700, 90), (2500, 3), (2500, 1500)];
+    let full = full_differential_grid();
     let mut rng = Rng(7);
     let mut checked = 0;
-    for keys in ["", "?g", "?g ?h", "?i ?h ?g", "?none", "?none ?h", "?h ?none ?g"] {
+    let mut cases = 0;
+    for (s, keys) in shapes.iter().enumerate() {
         let clause = if keys.is_empty() { String::new() } else { format!("GROUP BY {keys}") };
         let (_, group_vars, aggregates) =
             group(&format!("SELECT {AGGREGATES} WHERE {{ ?g ?h ?i . ?v ?w ?i }} {clause}"));
-        for (n, spread) in [(0, 1), (1, 1), (40, 5), (700, 90), (2500, 3), (2500, 1500)] {
-            for kinds in &one_kind {
+        for (z, &(n, spread)) in sizes.iter().enumerate() {
+            let picked = if full || n <= SMALL {
+                (0..one_kind.len()).collect::<Vec<_>>()
+            } else {
+                vec![(s + z) % one_kind.len()]
+            };
+            for kinds in picked.into_iter().map(|k| &one_kind[k]) {
+                cases += 1;
                 let rows: Vec<Row> = (0..n)
                     .map(|_| {
                         let h = pool[rng.below(pool.len())];
@@ -132,7 +155,10 @@ fn id_folds_match_the_general_path() {
             }
         }
     }
-    assert!(checked > 10_000);
+    // Non-vacuity, and that the walk visited exactly the grid its mode prescribes.
+    let per_size = |n: usize| if full || n <= SMALL { one_kind.len() } else { 1 };
+    assert_eq!(cases, shapes.len() * sizes.iter().map(|&(n, _)| per_size(n)).sum::<usize>());
+    assert!(checked > if full { 10_000 } else { 2_000 }, "{checked} groups checked");
 }
 
 /// From the threshold on, groups are folded on several threads and in more than one batch.
@@ -144,7 +170,7 @@ fn large_inputs_match_the_general_path() {
     let small: Vec<Id> = pool.iter().copied().filter(|&id| dict::is_inline(id)).collect();
     let (_, group_vars, aggregates) = group(&format!("SELECT {AGGREGATES} WHERE {{ ?g ?v ?w }} GROUP BY ?g"));
     let mut rng = Rng(23);
-    for (groups, kinds) in [(1, &pool), (30, &pool), (4000, &small), (60_000, &pool)] {
+    for (groups, kinds) in [(1, &pool), (1, &small), (30, &pool), (4000, &small), (60_000, &pool)] {
         let rows = (0..60_000)
             .map(|i| {
                 let g = if groups == 60_000 { i } else { rng.below(groups) };
@@ -309,6 +335,21 @@ fn long_members_reach_the_deadline_check() {
             assert!(!run(fold, ids));
         });
     }
+}
+
+/// Rows that are already there are still read a few blocks at a time.
+#[test]
+fn reading_rows_reaches_the_deadline_check() {
+    let graph = Graph::load_str("<urn:a> <urn:b> 1 .", "turtle").unwrap();
+    let (_, vars, aggs) = group("SELECT (COUNT(?v) AS ?n) WHERE { ?s ?p ?v } GROUP BY ?s");
+    let rows = vec![Row::from_slice(&[1, 2]); 5000];
+    let b = Bindings::unsorted(["s", "v"].map(Variable::new_unchecked).to_vec(), rows);
+    let run = || try_group_rows(&graph, &mut LocalVocab::for_dataset(&graph), &b, &vars, &aggs);
+    assert_eq!(run().unwrap().unwrap().len(), 1);
+    let cancelled = crate::QueryBudget::cancelled_by(std::sync::Arc::new(true.into()));
+    budget::with_query_budget(&cancelled, Default::default(), || {
+        assert!(run().unwrap_err().contains("cancelled"));
+    });
 }
 
 /// A view may hide the default graph, which the index scan does not know.

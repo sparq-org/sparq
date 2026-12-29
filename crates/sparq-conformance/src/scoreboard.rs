@@ -26,10 +26,8 @@
 //!
 //! The SHACL + geo + Solid runners are NOT re-implemented here. They depend on
 //! `sparq-shacl` / `sparq-geo` / `sparq-solid`, and this crate must stay free of
-//! those deps — exactly the constraint `crates/sparq-shacl/tests/w3c_core.rs`
-//! records in its own header ("Manifest-walking helpers are modelled on
-//! `sparq-conformance`'s (copied, not shared — that crate is dev-only and must not
-//! become a dependency)"). Pulling sparq-shacl/sparq-geo/sparq-solid into the
+//! those deps — exactly the constraint `crates/sparq-shacl/tests/support/manifest.rs`
+//! records for its own manifest walker. Pulling sparq-shacl/sparq-geo/sparq-solid into the
 //! conformance crate would invert that and couple the SPARQL/inference scoreboard
 //! to the SHACL/geo/Solid build.
 //! So consolidation happens at the REPORTING layer: the floors live here as the
@@ -128,8 +126,8 @@ pub struct Suite {
 ///
 /// sq-z1xv8 — every floor whose ENFORCING runner lives in another crate
 /// (SHACL core/SPARQL, both OGC GeoSPARQL lanes, Solid WAC/ACP parity + the two
-/// differential oracles, the SolidLab ODRL suite, the sparq-text BM25 oracle and the
-/// sparq-rsp expressivity oracle) now lives in the zero-dependency
+/// differential oracles + the Solid SPARQL query suite, the SolidLab ODRL suite, the
+/// sparq-text BM25 oracle and the sparq-rsp expressivity oracle) now lives in the zero-dependency
 /// `sparq-conformance-floors` crate and is IMPORTED into both the runner's
 /// `assert!(count >= FLOOR)` and the `Suite` row here
 /// (`ratchet_floor: sparq_conformance_floors::<module>::<FLOOR>`) — the same
@@ -190,6 +188,8 @@ pub struct Suite {
 ///   `DIVERGENCE_FLOOR = 0` (sq-t58w.8; a divergence-count floor, hard 0 — the WAC
 ///   and ACP differential rows share this one const).
 /// * Solid ACP differential 0 — same `DIVERGENCE_FLOOR = 0` (sq-t58w.8).
+/// * Solid SPARQL query 15 — `sparq-solid`
+///   `tests/conformance_solid_sparql_query.rs`, every vendored case.
 /// * SolidLab ODRL 67 — `sparq-policy` `tests/odrl_test_suite.rs`
 ///   `ODRL_SUITE_FLOOR = 67` (sq-tmsd6 wired it at 59; the constraint-matching batch
 ///   sq-euhr3/sq-k7itg/sq-a0zef raised it to 67 of 68 cases pass, 1 in a documented
@@ -213,8 +213,8 @@ pub struct Suite {
 ///   method, dataset overrides, SRJ/SRX/CSV/TSV negotiation, 200/400/405/406/415; the
 ///   present-but-unsatisfiable Accept now 406 (Oxigraph parity, sq-406acc); the
 ///   absent/`*/*` Accept JSON default + ASK-in-CSV are documented divergences, NOT summed in).
-/// * SPARQL 1.1 Service Description + Graph Store Protocol 39 — `sparq-conformance`
-///   `tests/sd_gsp_suite.rs` `SD_GSP_FLOOR = 39` (sq-1uuxz; opt-in
+/// * SPARQL 1.1 Service Description + Graph Store Protocol 40 — `sparq-conformance`
+///   `tests/sd_gsp_suite.rs` `SD_GSP_FLOOR = 40` (sq-1uuxz; opt-in
 ///   `federation-descriptors` feature; the `GET /sparql` (no query) Service-Description
 ///   advertises exactly the formats/languages/versions/features the server genuinely
 ///   implements — no over-advertising — PLUS a GET/PUT/POST/DELETE Graph-Store-Protocol
@@ -586,6 +586,20 @@ pub const SUITES: &[Suite] = &[
         floor_basis: "0 divergences",
         note: "engine vs an independent reference evaluator vs the hand Expect table, \
                over the ACP parity corpus (zero divergence)",
+    },
+    Suite {
+        label: "Solid SPARQL query semantics",
+        family: "Solid SPARQL query",
+        runner: Runner::CrateTest {
+            krate: "sparq-solid",
+            target: "conformance_solid_sparql_query",
+        },
+        ci_job: "solid-conformance",
+        ratchet_floor: sparq_conformance_floors::solid::SPARQL_QUERY_FLOOR,
+        floor_basis: "pass",
+        note: "the vendored query-semantics cases of the Access-Controlled SPARQL Query over a \
+               Solid Pod Editor's Draft (jeswr/solid-sparql-query, not a W3C suite), run on \
+               the PodStore read path: empty default graph, union opt-in, non-disclosure",
     },
     // sq-oy1f.2 / sq-3uos5 / sq-oy1f.19 / sq-oy1f — the W3C JSON-LD 1.1
     // conformance ratchets. The runner is crate-local here (`tests/jsonld_suite.rs`)
@@ -1003,7 +1017,7 @@ pub const SUITES: &[Suite] = &[
     // query) Service-Description document — asserting it advertises EXACTLY the result/input
     // formats + query/update languages + SPARQL versions + BasicFederatedQuery the server
     // GENUINELY implements (no over-advertising; each advertised result format is cross-checked
-    // against a real SELECT, and JSON-LD — not served in this build — must NOT appear); and (B) a
+    // against a real SELECT or CONSTRUCT); and (B) a
     // full GET/PUT/POST/DELETE Graph-Store-Protocol round-trip on a named graph (indirect
     // `?graph=` + direct `/graphs/<path>`) and the default graph (`?default`), VERIFYING store
     // state after every op (PUT→GET-back-equal; PUT replaces; POST merges; DELETE removes;
@@ -1025,7 +1039,7 @@ pub const SUITES: &[Suite] = &[
             feature: "federation-descriptors",
         },
         ci_job: "service-federation-conformance",
-        ratchet_floor: 39,
+        ratchet_floor: 40,
         floor_basis: "pass",
         note: "the GET /sparql (no query) Service-Description advertises exactly the \
                formats/languages/versions/features the server genuinely implements (no \
@@ -1379,7 +1393,7 @@ pub const SUITES: &[Suite] = &[
             feature: "dl-direct",
         },
         ci_job: "inference-conformance",
-        ratchet_floor: 529,
+        ratchet_floor: 530,
         floor_basis: "definitive expected verdicts through the L4 dispatch, EXACT-pinned \
                       (sparq EXTENSION over the scoped fragment — NOT full OWL 2 DL); \
                       re-pinned by sq-pbz04.4.11 (M1 named-composite fix, net +8); \
@@ -1407,15 +1421,18 @@ pub const SUITES: &[Suite] = &[
                       Inconsistent; fail set unchanged at 5); re-pinned by #7682 (every abstention \
                       is asked of the OWL 2 DL hypertableau, top properties included: +300, \
                       229 -> 529, nine of them from #7515; composition 268+96+156+9; fail set \
-                      unchanged at 5)",
+                      unchanged at 5); re-pinned by #7172 (at-most joins: +1 consistency row, \
+                      529 -> 530); unchanged at 530 by #7691 (no verdict on graphs outside \
+                      OWL 2 DL: composition 269+96+156+9 -> 268+96+157+9; fail set 5 -> 2, \
+                      M3 abstains)",
         note: "EXTENSION ratchet — the DIRECT-arm consistency / inconsistency / positive- / \
                negative-entailment tests decided by the REAL sparq-reason-dl L4 dispatch \
                (RL guarded / EL guarded / QL deferred / ALCH tableau / OWL 2 DL hypertableau) under a pinned \
                deterministic count budget; fail-closed abstentions are reported, never \
-               passes, and all 5 remaining wrong-verdict divergences are pinned by name \
+               passes, and both remaining wrong-verdict divergences are pinned by name \
                with audited mechanisms (M1 FIXED sq-pbz04.4.11; M4 FIXED sq-pbz04.4.12; \
-               M2 FIXED sq-pbz04.4.13; M7 FIXED sq-pbz04.4.16 — those rows now pass/abstain; \
-               remaining: M3/M5/M6). The default-off dl_transitive extension graduates \
+               M2 FIXED sq-pbz04.4.13; M7 FIXED sq-pbz04.4.16; M3 FIXED #7691 — those rows \
+               now pass/abstain; remaining: M5/M6). The default-off dl_transitive extension graduates \
                transitive-role inputs only through the tableau whose termination and \
                soundness argument is written in sparq-reason-dl::tableau §5a",
     },

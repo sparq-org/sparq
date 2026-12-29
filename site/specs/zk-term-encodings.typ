@@ -50,8 +50,8 @@
 #sotd()
 
 Implementations are research prototypes without an external security audit.
-Both dependencies, #cite("ZKSPARQL-ANSWERS") (Main) and
-#cite("ZK-MERKLE-CRYPTOSUITE") (Merkle), are drafts. Transferred requirements retain
+The dependencies #cite("ZKSPARQL-ANSWERS") (Answers) and
+#cite("ZK-MERKLE-CRYPTOSUITE") (Merkle) are drafts. Transferred requirements retain
 their Merkle identifiers as aliases (@sec-enc-req-index).
 
 #show <tab-domains>: set block(breakable: true)
@@ -107,20 +107,23 @@ followed by a specified sequence of inputs. For these constructions, the
 field hash `P` and byte hash `B` take the label's unsigned big-endian integer
 first (@sec-enc-poseidon). SHA-256 takes the eight raw bytes first.
 
-The #dfn[specification set] comprises Main, the methods and extensions in
-#msec("sec-method-specs"), Merkle, SIG, #cite("ZK-COLUMNAR-CREDENTIALS"),
-#cite("ZKSPARQL-EXACT-METHOD") and this document.
+The #dfn[specification set] comprises the specifications in the following table.
 
 #table(columns: (auto,1fr),
   table.header([Requirement prefix],[Specification]),
-  [VCQ],[Main],
+  [VCQ],[Answers],
   [MRK],[Merkle],
   [SIG],[SIG],
-  [CIRC],[#cite("ZKSPARQL-CIRCUIT")],
+  [ENC],[This document],
+  [CIRC],[#cite("ZKSPARQL-CIRCUIT") (Circuit) and #cite("ZKSPARQL-CIRCUIT-OPENED-SCANS")],
+  [PLAN],[#cite("ZKSPARQL-QUERY-PLAN")],
   [ZKVM],[#cite("ZKSPARQL-ZKVM")],
+  [TEE],[#cite("ZKSPARQL-TEE")],
   [DISC],[#cite("ZKSPARQL-DISCLOSURE")],
+  [ZKRDF],[#cite("ZKSPARQL-ZKRDF")],
   [COL],[#cite("ZK-COLUMNAR-CREDENTIALS")],
   [EXACT],[#cite("ZKSPARQL-EXACT-METHOD")],
+  [PQX],[#cite("ZKSPARQL-EXACT-PQ-METHOD")],
 )
 
 #table(columns: (auto,1fr),
@@ -140,7 +143,7 @@ only to uppercase MUST and MUST NOT. Each requirement starts with `[ENC-<n>]`.
   table.header([Product class],[Definition]),
   [P, #dfn[processor]],[Software computing term encodings, comparison keys, profile hashes or signature checks for a citing specification, including Merkle issuing and verifying processors],
   [C, #dfn[computation]],[A proof method's computation producing or using these values, including a Merkle opening],
-  [U, #dfn[using specification]],[Any citing specification, including Main, cryptosuites, signature algorithms and proof methods],
+  [U, #dfn[using specification]],[Any citing specification, including Answers, cryptosuites, signature algorithms and proof methods],
 )
 
 A product conforms when it meets all requirements in @tab-index for its class
@@ -271,8 +274,8 @@ Pad short payloads on the right with zeros to reach 30 bytes.
 ),caption: [Extended profile in priority order]) <tab-classes>
 
 #rid("ENC-4") For hashing (#mrksec("sec-mrk-hashing")), P and C MUST use the
-#dfn[legacy timezone reading] only for `eddsa-sha256-merkle-2026` and
-`schnorr-poseidon2-merkle-2026`. All other members use the XSD timezone grammar.
+#dfn[legacy timezone reading] only for `eddsa-sha256-merkle-2026`,
+`schnorr-poseidon2-merkle-2026` and `mldsa44-poseidon2-merkle-2026`. All other members use the XSD timezone grammar.
 The legacy reading applies these steps to an `xsd:dateTime` or `xsd:date`
 whose lexical form ends in `Z` followed by `hh:mm`.
 
@@ -457,6 +460,7 @@ Field constructions of methods outside the specification set have no row.
   [`MS26SUIT`],[`0x4d53323653554954`],[`B`],[#mrk("MRK-22")],[Suite value for the member identifier],
   [`MS26META`],[`0x4d5332364d455441`],[`P`],[#mrk("MRK-22")],[Proof configuration digest],
   [`MS26MESG`],[`0x4d5332364d455347`],[`P`],[#mrk("MRK-22"), #mrk("MRK-53")],[Signed message],
+  [`MS26MLDK`],[`0x4d5332364d4c444b`],[`B`],[#mrk("MRK-65")],[ML-DSA-44 key digest],
   [`ZKSIG_C1`],[`0x5a4b5349475f4331`],[`P`],[#sig("SIG-1")],[Baby Jubjub Schnorr challenge],
   [`VCQDIGST`],[`0x5643514449475354`],[`B`],[#msec("sec-in-proof-hash"), #mreq("VCQ-HASH-1"), Circuit Table 2],[Poseidon2-BN254 in-proof byte hash],
   [`NQP2DSET`],[`0x4e51503244534554`],[`P`],[Circuit Table 2],[Poseidon2-BN254 dataset commitment],
@@ -491,22 +495,28 @@ Field constructions of methods outside the specification set have no row.
   [`EXACTHL1`],[`0x4558414354484c31`],[`P`],[COL-41, EXACT-26],[Holder message for the request],
   [`EXACTHN1`],[`0x4558414354484e31`],[`P`],[COL-41, EXACT-26],[Holder Schnorr nonce],
   [`EXACTHC1`],[`0x4558414354484331`],[`P`],[COL-41, EXACT-26],[Holder Schnorr challenge],
-  [`EXACTSL1`],[`0x4558414354534c31`],[`P`],[EXACT-27],[Leaf for a status bit],
-  [`EXACTSP1`],[`0x4558414354535031`],[`P`],[EXACT-27],[Empty leaf for snapshot padding],
-  [`EXACTSN2`],[`0x4558414354534e32`],[`P`],[EXACT-27],[Internal node of a status snapshot],
-  [`EXACTSH1`],[`0x4558414354534831`],[`P`],[EXACT-27],[Status snapshot header digest],
-  [`EXACTDS1`],[`0x4558414354445331`],[`P`],[COL-32, EXACT-28],[Dataset digest for the commitment],
-  [`EXACTX02`],[`0x4558414354583032`],[`SHA-256`],[COL-47, EXACT-40],[Request and result context],
-  [`EXACTAU1`],[`0x4558414354415531`],[`P`],[EXACT-41],[Issuer authorization row digest],
-  [`EXACTST2`],[`0x4558414354535432`],[`P`],[EXACT-42],[Public input for the hidden statement],
-  [`LINKHDR1`],[`0x4c494e4b48445231`],[`SHA-256`],[COL-43],[Native header digest],
+  [`EXACTSH3`],[`0x4558414354534833`],[`pi`, capacity word `label·2⁸+mask`],[EXACT-27],[Status snapshot digest],
+  [`EXACTDS1`],[`0x4558414354445331`],[`P`],[COL-32, EXACT-28, PQX-25],[Dataset digest for the commitment],
+  [`EXACTX02`],[`0x4558414354583032`],[`SHA-256`],[COL-47, EXACT-40, PQX-26],[Request and result context],
+  [`EXACTAU2`],[`0x4558414354415532`],[`P`],[EXACT-41, PQX-26],[High bits of the first word of an issuer authorization row digest],
+  [`EXACTST2`],[`0x4558414354535432`],[`P`],[EXACT-42],[Binding word of the hidden statement],
+  [`EXACTPI2`],[`0x4558414354504932`],[`P`],[EXACT-42],[Last public input, over the words past the 255th],
+  [`LINKHDR1`],[`0x4c494e4b48445231`],[`SHA-256`],[COL-43, PQX-3],[Header digest, separated by the framed suite],
   [`LINKKEY1`],[`0x4c494e4b4b455931`],[`SHA-256`],[COL-43],[Native issuer key digest],
   [`LINKMSG2`],[`0x4c494e4b4d534732`],[`P`],[COL-32, COL-43],[Message digest for native signatures],
   [`LINKCTX1`],[`0x4c494e4b43545831`],[`SHA-256`],[COL-47],[Context with ordered digest and signature pairs],
-  [`LINKSTM1`],[`0x4c494e4b53544d31`],[`P`],[COL-47],[Public input for the revealed statement],
-  [Every other label that starts with `EXACT`, `LINK`, `TXT` or `IRI`],[ASCII bytes],[Any],[None],[Reserved, including the labels of superseded formats],
-),caption: [Sole domain registry. The five `LINK` labels are provisional.
-Circuit denotes #cite("ZKSPARQL-CIRCUIT").]) <tab-domains>
+  [`LINKSTM1`],[`0x4c494e4b53544d31`],[`P`],[COL-47],[Binding word of the revealed statement],
+  [`REGKEY01`],[`0x5245474b45593031`],[`SHA-256`],[PQX-3],[Registry issuer key digest],
+  [`REGKEYW1`],[`0x5245474b45595731`],[`P`],[PQX-3],[Issuer key word],
+  [`REGMSG01`],[`0x5245474d53473031`],[`P`],[PQX-3, PQX-25],[High bits of the first word of a registry credential’s signed message],
+  [`REGROOT1`],[`0x524547524f4f5431`],[`SHA-256`],[PQX-7],[Signed registry state],
+  [`REGHSEC1`],[`0x5245474853454331`],[`SHA-256`],[PQX-9],[First half of the holder secret input],
+  [`REGHSEC2`],[`0x5245474853454332`],[`SHA-256`],[PQX-9],[Second half of the holder secret input],
+  [`REGHOLD1`],[`0x524547484f4c4431`],[`P`],[PQX-9, PQX-24],[Holder key],
+  [`PQCOMMT1`],[`0x5051434f4d4d5431`],[`P`],[PQX-25],[Commitment to the dataset digest],
+  [`PQSTMT01`],[`0x505153544d543031`],[`P`],[PQX-26],[Public input of the post-quantum statement],
+  [Every other label that starts with `EXACT`, `LINK`, `TXT`, `IRI`, `REG` or `PQ`],[ASCII bytes],[Any],[None],[Reserved, including the labels of superseded formats],
+),caption: [Sole domain registry. The `LINK`, `REG` and `PQ` labels are provisional.]) <tab-domains>
 
 #note[Column schema words are message arguments, never labels. COL-2 registers
 `LICENCE3`, `LICWIDE3`, `NUMERIC4`, `INDEXED3`, `TEXTMAP1` and `IRIPATH2` and reserves
@@ -516,8 +526,12 @@ outside this registry.]
 #table(columns: (auto,auto,1fr), inset: 3pt,
   table.header([Prefix],[Hash],[Construction]),
   [`sparq/exact-g16/commit/v1`],[`SHA-256`],[Commitment bases (EXACT-28)],
-  [`sparq/exact-g16/matrices/v1`],[`SHA-256`],[Matrix digest (EXACT-18)],
+  [`sparq/exact-g16/matrices/v2`],[`SHA-256`],[Matrix digest (EXACT-18)],
   [`sparq/exact-g16/blinding/v3`],[`SHAKE256`],[Prover-local randomness (EXACT-43)],
+  [Every other prefix that starts with `sparq/exact-g16/`],[Any],[Reserved],
+  [`sparq-whir/circuit/v2`],[`SHA-256`],[Circuit hash (PQX-16)],
+  [`sparq-whir/key`, zero byte],[`SHA-256`],[Key digest (PQX-17)],
+  [`sparq-whir/instance`, zero byte],[`SHA-256`],[Instance value (PQX-18)],
 )
 
 = Signature Primitive Profiles <sec-enc-primitives>
@@ -566,7 +580,7 @@ This section is non-normative. #msec("sec-premises") defines shared premises.
 
 Distinct registered labels separate calls to the same hash under CR-P2 or
 CR-SHA256, with PRE-P2 a separate preimage assumption #cite("ZKSPARQL-SECURITY").
-SA3 (#ssec("sec-sig-premises")) and, for members, MA2 (#mrksec("sec-mrk-assumptions"))
+DPI (#ssec("sec-sig-premises")) and, for members, MA2 (#mrksec("sec-mrk-assumptions"))
 assume separation among signature operations and between them and term or
 Merkle hashes #cite("ZKSPARQL-SECURITY").
 
@@ -661,13 +675,13 @@ For this literal, `schnorr-poseidon2-merkle-2026` and
 The date in `"2001-02-29T00:00:00Z05:30"^^xsd:dateTime` is invalid under
 both readings (`0x00`).
 
-For `"1970-01-01Z05:30"^^xsd:date` both legacy members preserve
+For `"1970-01-01Z05:30"^^xsd:date` all legacy members preserve
 `1970-01-01Z05:30` in `enc(t)`. The temporary form `1970-01-01+05:30` is a valid zoned date.
 
 #table(columns: (3fr,2fr),
   table.header([Member],[Outcome]),
-  [`schnorr-poseidon2-merkle-2026`],[The extended profile gives `0x7F` under the legacy reading.],
-  [`eddsa-sha256-merkle-2026`, `mldsa44-sha256-merkle-2026`],[The base profile assigns the all-zero key.],
+  [`schnorr-poseidon2-merkle-2026`, `mldsa44-poseidon2-merkle-2026`],[The extended profile gives `0x7F` under the legacy reading.],
+  [`eddsa-sha256-merkle-2026`],[The base profile assigns the all-zero key.],
   [`eddsa-sha256-merkle-salted-2026`, `lms-poseidon2-merkle-2026`,
    `schnorr-poseidon2-merkle-pos-2026`],[The form is invalid under XSD, giving `0x00`.],
 )
@@ -703,11 +717,14 @@ The first version (16 December 2026) transferred the aliased requirements,
 key privacy and Appendix A vectors from Merkle. It added @tab-domains,
 digest halves and a P-256 profile combining circuit and zkVM rules.
 
-The later changes of that day limited SA3 to signature operations, defined the member
+The later changes of that day limited DPI to signature operations, defined the member
 identifier of the key leaf and took the scalar names, encoding and verification of
 #rref("ENC-14") from #cite("RFC4754"), #cite("SEC1") and #cite("FIPS186-5"). Columnar
 suite v3 replaced `EXACTMS4` and `LINKMSG1`, added seven labels and reserved the
-remaining labels with the same prefixes.
+remaining labels with the same prefixes. Exact method version 2 (24 December 2026)
+added `EXACTAU2`, `EXACTSH3`, `EXACTPI2` (replacing `EXACTPI1` on 28 December 2026) and the prefix `sparq/exact-g16/matrices/v2`.
+The labels and the prefix that only version 1 used became reserved on 28 December 2026.
+On that day the ML-DSA-44 Merkle member took the Poseidon2 profile and added `MS26MLDK`.
 
 = References <sec-enc-refs>
 
@@ -757,7 +774,7 @@ remaining labels with the same prefixes.
     Verifiable Credentials]. Unofficial Proposal Draft, 24 December 2026. Published on this
     site as `zk-merkle-cryptosuite`, #link("../zk-merkle-cryptosuite/").]),
   ("ZKSPARQL-ANSWERS", [The sparq project. #emph[SPARQL Query Answers over Verifiable
-    Credentials]. Unofficial Proposal Draft, 14 December 2026. Published on this site as
+    Credentials]. Unofficial Proposal Draft, 24 December 2026. Published on this site as
     `zksparql-answers`.]),
 ))
 
@@ -776,12 +793,19 @@ remaining labels with the same prefixes.
   ("ZKSPARQL-CIRCUIT", [The sparq project. #emph[Circuit Proof Method for SPARQL Query
     Answers]. Proof method specification of this set. Published on this site as
     `zksparql-circuit-method`, #link("../zksparql-circuit-method/").]),
+  ("ZKSPARQL-CIRCUIT-OPENED-SCANS", [The sparq project. #link("../zksparql-circuit-opened-scans/")[#emph[Opened Scans: an Extension of the Circuit Proof Method for Indexed Merkle-Root Credentials]].]),
   ("ZKSPARQL-DISCLOSURE", [The sparq project. #emph[Disclosure Proof Methods for SPARQL
     Query Answers]. Proof method specification of this set. Published on this site as
     `zksparql-disclosure-methods`, #link("../zksparql-disclosure-methods/").]),
   ("ZKSPARQL-EXACT-METHOD", [The sparq project. #emph[Exact Proof Method for SPARQL Query
     Answers]. Proof method specification of this set. Published on this site as
     `zksparql-exact-method`, #link("../zksparql-exact-method/").]),
+  ("ZKSPARQL-EXACT-PQ-METHOD", [The sparq project. #emph[Post-Quantum Exact Proof Method for SPARQL
+    Query Answers]. Proof method specification of this set. Published on this site as
+    `zksparql-exact-pq-method`, #link("../zksparql-exact-pq-method/").]),
+  ("ZKSPARQL-QUERY-PLAN", [The sparq project. #link("../zksparql-query-plan/")[#emph[Query Plans for Zero-Knowledge SPARQL Proofs]].]),
+  ("ZKSPARQL-TEE", [The sparq project. #link("../zksparql-tee-method/")[#emph[Trusted Execution Proof Method for SPARQL Query Answers]].]),
+  ("ZKSPARQL-ZKRDF", [The sparq project. #link("../zksparql-zkrdf-method/")[#emph[zkRDF Proof Method for SPARQL Query Answers]].]),
   ("ZKSPARQL-ZKVM", [The sparq project. #emph[zkVM Proof Method for SPARQL Query Answers].
     Proof method specification of this set. Published on this site as
     `zksparql-zkvm-method`, #link("../zksparql-zkvm-method/").]),

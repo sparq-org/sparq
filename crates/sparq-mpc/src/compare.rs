@@ -28,27 +28,16 @@
 //!
 //! ## Protocol chosen: **bit-decomposition MSB-first comparison** — and WHY
 //!
-//! The skill / design record list two families for secure `<`: a constant-round
-//! less-than (DGK / Rabbit / edaBits-style, fewer rounds, more preprocessing
-//! machinery) and **bit-decomposition** (a Boolean comparison circuit over the
-//! value's bits). For THIS in-process honest-majority simulation we choose
-//! **bit-decomposition** because:
+//! This module walks over the bits of the operands, from the top, with a Boolean circuit.
 //!
-//! - It is the one that is simplest to get *provably correct* on top of the
-//!   primitives the backend already has ([`crate::shamir::mul_shares_raw`] +
-//!   [`crate::shamir::ShamirDealer::degree_reduce`]); the bead explicitly notes
-//!   "bit-decomposition is usually simplest to get correct here".
-//! - It needs **no preprocessing** (Beaver bit-triples / edaBits) that we cannot
-//!   honestly simulate in-process — every step is a Shamir multiplication chained
-//!   through degree reduction, exactly the prerequisite that just landed (sq-dvuc,
-//!   PR #119). A constant-round less-than would need an honestly-simulated random
-//!   bit / edaBit generator we do not have, so bit-decomposition is the choice
-//!   that ships *correct* rather than *fast-but-faked*.
-//! - The honest cost trade-off is stated, not hidden: bit-decomposition is
-//!   `O(L)` multiplication ROUNDS (`L = `[`COMPARE_BITS`]`), which is the
-//!   round-per-depth profile that is fine on LAN and poor on WAN. The
-//!   constant-round (Rabbit/DGK/edaBits) family is the WAN answer and is left as
-//!   future work (capability matrix §4.2; bead sq-38zk for the WAN backend).
+//! - Every step is a Shamir multiplication ([`crate::shamir::mul_shares_raw`]) and a degree
+//!   reduction ([`crate::shamir::ShamirDealer::degree_reduce`]), so it is the simplest
+//!   comparison to get right on the primitives of the backend.
+//! - It builds the mask of an existing sharing from random nonzero values, and does not need a
+//!   source that hands out a random value together with its bits.
+//! - It takes `O(L)` multiplication rounds (`L = `[`COMPARE_BITS`]), which is slow on a
+//!   network with a long delay. [`crate::low_round`] has comparisons with few rounds, which
+//!   need masks from the dealer, and [`crate::wan`] chooses between them.
 //!
 //! ### The circuit (MSB-first "first differing bit decides")
 //!
@@ -126,7 +115,8 @@
 use crate::field::{Fp, P};
 use crate::partial::{HolderId, MpcError, PartialResult};
 use crate::randomness::{
-    checked_shared_nonzero_mask, checked_vss_own_input, DistributedRandomness,
+    checked_shared_nonzero_mask, checked_vss_own_input, require_source_matches,
+    DistributedRandomness,
 };
 use crate::shamir::{self, ShamirBackend, ShamirDealer, Share};
 
@@ -355,7 +345,7 @@ fn secret_bit_eq(
 /// `a_bits`, `b_bits`), returning a fresh degree-`t` sharing of the verdict bit
 /// `a > b`. See the module docs for the recurrence. The operands' bit sharings are
 /// the only inputs; nothing is opened here.
-fn greater_than_bits(
+pub(crate) fn greater_than_bits(
     source: &mut dyn DistributedRandomness,
     a_bits: &[Vec<Share>],
     b_bits: &[Vec<Share>],
@@ -397,7 +387,7 @@ fn greater_than_public_bits(
 /// bit-decomposition path, whose recovered bit vector is [`DECOMP_MASK_BITS`] wide.
 /// `pub_val`'s bits are public constants, so only the `eq`/`gt` chain costs secure
 /// multiplications. Returns a fresh degree-`t` sharing of `value > pub_val`.
-fn greater_than_public_bits_with(
+pub(crate) fn greater_than_public_bits_with(
     source: &mut dyn DistributedRandomness,
     a_bits: &[Vec<Share>],
     pub_val: u64,
@@ -993,7 +983,7 @@ fn rabbit_sub_shared_bits(
 /// the whole value. Because `x` is a SHARING this cannot be checked here without
 /// disclosing it; it is a precondition the caller proves in-protocol (the lifted
 /// `verify_value_in_range_rabbit`). Honest-majority, semi-honest.
-fn secure_bit_decompose_rabbit(
+pub(crate) fn secure_bit_decompose_rabbit(
     source: &mut dyn DistributedRandomness,
     backend: &ShamirBackend,
     x_shares: &[Share],
@@ -1005,8 +995,18 @@ fn secure_bit_decompose_rabbit(
     let masked = shamir::add_shares(x_shares, &r_value)?;
     let c = backend.reconstruct(&masked)?.value();
 
+    rabbit_bits_from_opened(source, c, &r_bits)
+}
+
+/// Step 3 of [`secure_bit_decompose_rabbit`]: the bits of `x` from the opened `c` and the
+/// shared bits of the mask.
+pub(crate) fn rabbit_bits_from_opened(
+    source: &mut dyn DistributedRandomness,
+    c: u64,
+    r_bits: &[Vec<Share>],
+) -> Result<Vec<Vec<Share>>, MpcError> {
     // 3a. Wrap indicator w = 1{c < r} via the public-vs-shared LTBits.
-    let w = rabbit_lt_bits_public_less_than_shared(source, c, &r_bits)?;
+    let w = rabbit_lt_bits_public_less_than_shared(source, c, r_bits)?;
 
     // 3b. t_B = c + w·p (public c, public p, shared single bit w); width L+1 holds
     //     c + w·p < 2p < 2^62 with no overflow.
@@ -1014,7 +1014,7 @@ fn secure_bit_decompose_rabbit(
     let t_bits = rabbit_add_public_and_w_times_const(source, c, &w, crate::field::P, width)?;
 
     // 3c. x_B = t_B ⊖ r_B (both shared). The low RABBIT_VALUE_BITS bits are x's bits.
-    let mut x_bits = rabbit_sub_shared_bits(source, &t_bits, &r_bits, width)?;
+    let mut x_bits = rabbit_sub_shared_bits(source, &t_bits, r_bits, width)?;
     x_bits.truncate(RABBIT_VALUE_BITS);
     Ok(x_bits)
 }
@@ -1233,6 +1233,7 @@ pub(crate) fn secure_greater_than_through(
 /// Secret-shared ordering of canonical `Fp` keys for oblivious sorting.
 /// The bit circuit orders the representatives directly, so a key difference
 /// never needs to fit in the field as a signed integer.
+#[cfg(test)]
 pub(crate) fn secure_key_greater_than_through(
     source: &mut dyn DistributedRandomness,
     a: Fp,
@@ -1511,10 +1512,15 @@ pub fn disclose_threshold_verdict(
     sum_shares: &[Share],
     public_threshold: u64,
 ) -> Result<PartialResult, MpcError> {
-    // Read party params from the backend's existing accessors — do NOT
-    // mint a throwaway dealer just to read n/t (that would OS-seed a CSPRNG on the
-    // error path for nothing; the real dealer is created below only if we proceed).
+    // Refuse before a dealer is minted: that would OS-seed a CSPRNG on the error path for
+    // nothing.
     check_party_count(backend.parties(), backend.threshold())?;
+    check_public_threshold(public_threshold)?;
+    disclose_threshold_verdict_through(&mut backend.dealer(), backend, sum_shares, public_threshold)
+}
+
+/// A public threshold must be below `2^`[`RABBIT_VALUE_BITS`].
+pub(crate) fn check_public_threshold(public_threshold: u64) -> Result<(), MpcError> {
     // Fail closed on the raw `u64` BEFORE `Fp::new` reduces mod p. A
     // `public_threshold` outside the safe range would either wrap the modulus
     // (>= p) or exceed the bit-decomposition's representable magnitude — both
@@ -1533,35 +1539,71 @@ pub fn disclose_threshold_verdict(
              p = 2^61-1 the supported magnitude is the full cleartext-operand 2^{COMPARE_BITS})"
         )));
     }
-    let mut dealer = backend.dealer();
+    Ok(())
+}
+
+/// [`disclose_threshold_verdict`] with all its randomness and re-sharing taken from `source`,
+/// so that no dealer is involved when `source` has none
+/// ([`crate::coin_toss::CoinTossRandomness`]). It opens the same values under the same model:
+/// parties that follow the protocol, with an honest majority. A source that shares
+/// verifiably does not change that, because no step checks that a party re-shared the right
+/// number.
+///
+/// Refuses a source for another `(n, t)` than the backend's, before anything is drawn. A
+/// source that cannot share a party's own value, such as [`crate::prss::PrssRandomness`],
+/// makes this fail with that source's error.
+pub fn disclose_threshold_verdict_through(
+    source: &mut dyn DistributedRandomness,
+    backend: &ShamirBackend,
+    sum_shares: &[Share],
+    public_threshold: u64,
+) -> Result<PartialResult, MpcError> {
+    check_party_count(backend.parties(), backend.threshold())?;
+    check_public_threshold(public_threshold)?;
+    require_source_matches(source, backend)?;
+    let verdict = threshold_verdict_through(source, backend, sum_shares, public_threshold)?;
+    Ok(verdict_partial(verdict))
+}
+
+/// The protocol of [`disclose_threshold_verdict`], after its checks on public values.
+pub(crate) fn threshold_verdict_through(
+    source: &mut dyn DistributedRandomness,
+    backend: &ShamirBackend,
+    sum_shares: &[Share],
+    public_threshold: u64,
+) -> Result<bool, MpcError> {
     // sq-bgsn — bit-decompose the EXISTING sum sharing IN-MPC via the
     // Rabbit-style FULL-FIELD path. The sum is NEVER reconstructed (only the
     // (near-)uniform `c = (sum + r) mod p` is opened inside
     // `secure_bit_decompose_rabbit`), and the supported magnitude is the full
     // `2^RABBIT_VALUE_BITS` — a 40-bit lift over the masked-open primitive.
-    let sum_bits = secure_bit_decompose_rabbit(&mut dealer, backend, sum_shares)?;
+    let sum_bits = secure_bit_decompose_rabbit(source, backend, sum_shares)?;
     // sq-nx0s/sq-bgsn — IN-PROTOCOL range proof of the secret-shared sum.
     // PROVES sum ∈ [0, 2^RABBIT_VALUE_BITS) from the recovered bits WITHOUT
     // reconstructing the sum: an over-magnitude sum is REJECTED fail-closed here,
     // rather than feeding a truncated decomposition to the comparator and returning
     // a silent wrong verdict.
     verify_value_in_range_rabbit(
-        &mut dealer,
+        source,
         sum_shares,
         &sum_bits,
         "disclose_threshold_verdict",
     )?;
     // The recovered shared bits feed the public-threshold comparator; the threshold's
     // bits are public constants. Open ONLY the verdict bit.
-    let verdict_shares = greater_than_public_bits_with(&mut dealer, &sum_bits, public_threshold)?;
-    let verdict = open_verdict(backend, &verdict_shares)?;
-    Ok(PartialResult {
+    let verdict_shares = greater_than_public_bits_with(source, &sum_bits, public_threshold)?;
+    open_verdict(backend, &verdict_shares)
+}
+
+/// The verdict as the one-cell `?over_threshold` partial.
+pub(crate) fn verdict_partial(verdict: bool) -> PartialResult {
+    PartialResult {
         holder: HolderId::new("federation"),
         vars: vec![oxrdf::Variable::new_unchecked("over_threshold")],
         rows: vec![vec![Some(oxrdf::Term::Literal(
             oxrdf::Literal::new_typed_literal(verdict.to_string(), oxrdf::vocab::xsd::BOOLEAN),
         ))]],
-    })
+    }
 }
 
 #[cfg(test)]
@@ -3160,6 +3202,42 @@ mod randomness_seam_tests {
             ]
         );
         assert_eq!(dealer.draw_fp().value(), 1949082811853919459);
+    }
+
+    /// The verdict takes a source of the backend's `(n, t)` only, and gives the same answer
+    /// from one without a dealer.
+    #[test]
+    fn a_verdict_without_a_dealer_needs_a_source_that_matches() {
+        use crate::coin_toss::CoinTossRandomness;
+        let backend = ShamirBackend::new(3).unwrap();
+        let sum = backend.dealer().share(Fp::new(100_001));
+        for n in [2, 4, 5] {
+            let mut source = CoinTossRandomness::new(n).unwrap();
+            match disclose_threshold_verdict_through(&mut source, &backend, &sum, 100_000) {
+                Err(MpcError::Protocol(m)) => assert!(m.contains("would not compose"), "{m}"),
+                other => panic!("n = {n}: expected a refusal, got {other:?}"),
+            }
+        }
+        let mut source = CoinTossRandomness::new_seeded(3, 1).unwrap();
+        let too_large = disclose_threshold_verdict_through(
+            &mut source,
+            &backend,
+            &sum,
+            RABBIT_VALUE_MAX_EXCLUSIVE,
+        );
+        match too_large {
+            Err(MpcError::Protocol(m)) => assert!(m.contains("public_threshold"), "{m}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        let mut twin = CoinTossRandomness::new_seeded(3, 1).unwrap();
+        assert_eq!(source.shared_mask(), twin.shared_mask(), "nothing was drawn");
+        for threshold in [100_000, 100_001] {
+            let mut source = CoinTossRandomness::new(3).unwrap();
+            assert_eq!(
+                disclose_threshold_verdict_through(&mut source, &backend, &sum, threshold).unwrap(),
+                disclose_threshold_verdict(&backend, &sum, threshold).unwrap()
+            );
+        }
     }
 
     /// The COMPLETE draw sequence of one comparison, not just its length: every
