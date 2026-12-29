@@ -43,6 +43,7 @@ function fixture(t) {
   }));
   writeFileSync(join(assets, 'catalogue.json'), JSON.stringify({ entries: [] }));
   writeFileSync(join(core, 'Nargo.toml'), '[package]\nname = "query_core"\n');
+  writeFileSync(join(core, '..', 'dependencies.lock.json'), '{}');
   const source = text => writeFileSync(join(core, 'src', 'lib.nr'), text);
   const abi = (value, example) => writeFileSync(
     join(host, example ? `scan-abi-${planHash(example)}` : 'scan-abi'),

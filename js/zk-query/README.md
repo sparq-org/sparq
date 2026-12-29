@@ -30,10 +30,9 @@ if (!checked.verified) throw new Error(checked.reason);
 
 The verifier stores its own request and supplies that copy to `verify`.
 
-The expression circuit update replaces all catalogue verification keys. The
-recycled-content MIN, SUM and HAVING examples also have new plan hashes.
-Finish outstanding requests with the package version that issued them, or
-issue fresh requests after upgrading, even when the plan hash is unchanged.
+The second version of the circuit method replaces all catalogue plan hashes
+and verification keys. Finish outstanding requests with the package version
+that issued them, or issue fresh requests after upgrading.
 A holder using the refreshed catalogue refuses a request with an older plan hash with
 `stored request reconstruction differs`.
 
@@ -260,7 +259,7 @@ bound below. A larger program is recorded separately, and a live check retains
 its native key. Above that bound, a program on which the WebAssembly compiler
 traps for memory keeps its native key with no agreement claim, and a program
 beyond the bundled CRS is counted with no claim at all. The evidence summary
-counts both. The check runs apart from the package's live suite: a pull request
+counts both. The check runs apart from the package's live suite: a nightly run
 checks a bounded selection with at least one program for each circuit operator
 function, and the full sweep checks every program. A local run can reuse completed checks by
 setting `SPARQ_QUERY_AGREEMENT_CACHE` to a directory, where entries bind the
@@ -370,7 +369,6 @@ Bounds flatten as credential, quad and row limits.
 - `revealed_keys: [Field; length]`
 - `revealed_methods: [Field; length]`
 - `revealed_issuers: [Field; length]`
-- `statement_binding: Field`
 
 Cell field order: `bound`, `kind`, `enc`, `key_class`, `key`, `dt`, `lang`, `scope`.
 SELECT table field order: `rows`, `len`.
