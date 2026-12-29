@@ -94,9 +94,9 @@ export function PolicyPlayground() {
             ? { noEngine: true }
             : { refusal: e instanceof Error ? e.message : String(e) };
       }
-      if (stale) return;
+      // The engine's state holds whatever is on screen by now, the outcome does not.
       setEngine("noEngine" in result ? "failed" : "ready");
-      setOutcome({ input, result });
+      if (!stale) setOutcome({ input, result });
     }, 150);
     return () => {
       stale = true;

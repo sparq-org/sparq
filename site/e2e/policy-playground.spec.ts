@@ -109,8 +109,11 @@ test.describe("policy playground", () => {
     await expect(verdict).toHaveText("DENY");
 
     const calls = () => page.evaluate<number>("window.policyEvaluations");
-    const before = await calls();
+    // A row without a value says nothing yet, whatever dimension it starts with.
     await demo.getByRole("button", { name: "Add evidence" }).click();
+    await page.clock.runFor(1000);
+    await expect(verdict).toHaveText("DENY");
+    const before = await calls();
     const dimension = demo.getByLabel("Evidence 2: dimension");
     await dimension.fill("odrl:purpose");
     await demo.getByLabel("Evidence 2: value").fill("urn:purpose/research");

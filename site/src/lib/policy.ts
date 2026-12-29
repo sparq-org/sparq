@@ -384,11 +384,12 @@ export function requestOf(form: RequestForm): {
   const errors = form.context.map((row) => {
     const left = row.left.trim();
     const value = row.value.trim();
-    if (!left) return value ? "Enter a dimension for this value." : undefined;
+    if (!value) return undefined; // Says nothing yet.
+    if (!left) return "Enter a dimension for this value.";
     const iri = expandIri(left);
     if (seen.has(iri)) return "This dimension is already used. Choose another or remove this row.";
     seen.add(iri);
-    if (value) context.push({ left, kind: row.kind, value });
+    context.push({ left, kind: row.kind, value });
     return undefined;
   });
 

@@ -325,14 +325,14 @@ test("requestLine pins the exact line for a representative context and duty vari
   );
 });
 
-test("only the repeated dimension and the value without a dimension are invalid", () => {
+test("only a repeated dimension with a value and a value without a dimension are invalid", () => {
   const row = (left, value = "x") => ({ left, kind: "string", value });
   const form = formOf({ action: "read", context: [
     row("purpose"), row(" odrl:purpose "), row(`${ODRL_NS}purpose`, ""), row(" "), row("urn:purpose"),
   ] });
   const { request, errors } = requestOf(form);
   assert.equal(request, null);
-  assert.deepEqual(errors.map(Boolean), [false, true, true, true, false]);
+  assert.deepEqual(errors.map(Boolean), [false, true, false, true, false]);
   assert.match(errors[1], /already used/);
   assert.match(errors[3], /Enter a dimension/);
 });
