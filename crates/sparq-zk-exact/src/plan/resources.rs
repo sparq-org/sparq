@@ -141,6 +141,16 @@ impl ResourceReport {
         });
     }
 
+    /// One predicate of page 0, with the rows before and after.
+    pub(super) fn compaction(&mut self, physical_rows: usize, live_rows: usize) {
+        self.steps.push(Intermediate {
+            operator: "compaction",
+            physical_rows,
+            live_rows,
+            variables: 0,
+        });
+    }
+
     pub(super) fn answer(&mut self, p: &Program, public: Option<&Release>) -> Result<()> {
         if let Some(r) = public {
             if let Some(s) = &r.select {

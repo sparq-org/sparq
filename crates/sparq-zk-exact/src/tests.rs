@@ -345,14 +345,14 @@ fn ordered_profile_statement_context() {
         Default::default(),
     );
     // Independent Python hashlib calculation over EXACTX02, the seven
-    // length-prefixed v15 ASK strings and the fixed big-endian fields.
+    // length-prefixed v16 ASK strings and the fixed big-endian fields.
     // Split the SHA-256 digest into two big-endian limbs.
     // Both endpoints share the encoder, so a round trip cannot pin this.
     assert_eq!(
         statement.context,
         [
-            Fr::from(0x8659b34c0eddb22cfb5ae44e166c7457_u128),
-            Fr::from(0xcd436a85024bd49e3c3ba0c12734b6d5_u128),
+            Fr::from(0x24b5f57d64de6a05ea972f5ca90562fb_u128),
+            Fr::from(0xe2a3743869580b3da983d9646ad89945_u128),
         ]
     );
 }
@@ -449,7 +449,7 @@ fn incoming(v: &VerifierKey, artifact: &[u8], stale: &Setup, c: &Imported) {
     let mut malformed: serde_json::Value = serde_json::from_slice(stored.bytes()).unwrap();
     assert_eq!(
         malformed["proofMethod"][0]["parameters"]["profile"],
-        "algebra-bn254-v15"
+        "algebra-bn254-v16"
     );
     malformed["query"] = "invalid query".into();
     let malformed = serde_json::to_vec(&malformed).unwrap();
@@ -457,7 +457,7 @@ fn incoming(v: &VerifierKey, artifact: &[u8], stale: &Setup, c: &Imported) {
     // other request fields and the verifier pin match.
     let current = std::str::from_utf8(stored.bytes()).unwrap();
     let legacy = current.replace(PROFILE, "algebra-bn254-v10");
-    let other = current.replace(PROFILE, "algebra-bn254-v14");
+    let other = current.replace(PROFILE, "algebra-bn254-v15");
     assert_ne!(current, legacy);
     assert_ne!(current, other);
     for case in [

@@ -1,5 +1,6 @@
 //! Run the same program with constant field elements for the holder and with
 //! allocated wires for synthesis. Only shape data controls loop bounds.
+pub(super) mod compact;
 #[cfg(test)]
 mod comparisons;
 mod directory;
@@ -16,13 +17,16 @@ mod sample;
 mod schema;
 mod text;
 use super::promotion;
-use super::{Aggregate, Atom, Binary, Comparison, Node, Op, Program, Template, Test, Var, F};
+use super::{
+    compacted, page_capacity, Aggregate, Atom, Binary, Comparison, Node, Op, Program, Template,
+    Test, Var, F, FEW,
+};
 use crate::{
     admission::{ISSUERS, VERIFIED},
     pq::credential::Tree,
     r1cs::*,
     relation::Slot,
-    Condition::{self, NoBlankKey, ShortIri, ShortText, TotalRange},
+    Condition::{self, FewRows, NoBlankKey, ShortIri, ShortText, TotalRange},
     ConditionSet,
 };
 use ark_bn254::Fr;
@@ -289,6 +293,34 @@ struct Triple {
     cells: [Cell; 3],
     slot: usize,
 }
+impl Triple {
+    // A row of any suite but the registry one, from its six signed words.
+    fn signed(w: &[Wire], on: Bit, slot: usize) -> Self {
+        Self {
+            live: on.clone(),
+            unique: on,
+            cells: [
+                Cell {
+                    id: w[0].clone(),
+                    kind: w[1].clone(),
+                    value: constant(0),
+                    sure: false,
+                },
+                Cell {
+                    sure: false,
+                    ..Cell::iri(w[2].clone())
+                },
+                Cell {
+                    id: w[3].clone(),
+                    kind: w[4].clone(),
+                    value: w[5].clone(),
+                    sure: false,
+                },
+            ],
+            slot,
+        }
+    }
+}
 #[derive(Default)]
 pub(crate) struct Database {
     conditions: ConditionSet,
@@ -296,6 +328,8 @@ pub(crate) struct Database {
     // Synthesis uses the same operations on allocated wires.
     outside: std::cell::Cell<Option<Condition>>,
     pages: BTreeMap<usize, Vec<Triple>>,
+    // Page 0 of each credential, for the predicates whose rows are compacted.
+    sources: Vec<compact::Source>,
     // The scope factor, once the data is fixed.
     factor: Option<Wire>,
     // The factor and its next two powers, if several credentials can meet.
@@ -432,7 +466,26 @@ impl Database {
         for root in &roots {
             root.conditional_enforce_equal(&constant(0), &!live)?;
         }
-        for &page in &plan.root.reads {
+        let compacts = plan.compacts();
+        if compacts && !plan.reads_whole() {
+            // No scan reads all of page 0. The compaction checks the rows
+            // that it keeps.
+            let mut words = vec![constant(TAG), constant(0), count.clone()];
+            let mut source = vec![];
+            for i in 0..page_capacity(0, plan.profile) {
+                let row = slot.table.pages[0].get(i).copied().unwrap_or_default();
+                let row = row.into_iter().map(|x| alloc(cs, x));
+                source.push(row.collect::<Result<Vec<_>>>()?);
+            }
+            if !cs.is_none() {
+                words.extend(source.iter().flatten().cloned());
+                sponge(&words)?.conditional_enforce_equal(&roots[0], live)?;
+            }
+            self.sources
+                .push(compact::Source::new(cs, index, live, source));
+        }
+        let pages = &plan.root.reads;
+        for &page in pages.iter().filter(|page| compacted(**page).is_none()) {
             let capacity = page_capacity(page, plan.profile);
             let window = if let Some(code) = page.checked_sub(PAGES.len()) {
                 let (param, which) = (code / 2, code % 2);
@@ -450,6 +503,7 @@ impl Database {
                 Some((_, w, _)) => &w.rows,
                 None => &slot.table.pages[page],
             };
+            let mut source = vec![];
             let mut prev = live.clone();
             let mut n = constant(0);
             let mut words = vec![constant(TAG), constant(page as u64), constant(0)];
@@ -495,34 +549,19 @@ impl Database {
                     plan.slots,
                     plan.reads_values(),
                 )?);
+                if page == 0 && compacts {
+                    source.push(w.clone());
+                }
                 prev = on.clone();
                 n += Wire::from(on.clone());
-                rows.push(Triple {
-                    live: on.clone(),
-                    unique: on,
-                    cells: [
-                        Cell {
-                            id: w[0].clone(),
-                            kind: w[1].clone(),
-                            value: constant(0),
-                            sure: false,
-                        },
-                        Cell {
-                            sure: false,
-                            ..Cell::iri(w[2].clone())
-                        },
-                        Cell {
-                            id: w[3].clone(),
-                            kind: w[4].clone(),
-                            value: w[5].clone(),
-                            sure: false,
-                        },
-                    ],
-                    slot: index,
-                });
+                rows.push(Triple::signed(&w, on, index));
             }
             if page == 0 && !pq {
                 n.enforce_equal(count)?;
+            }
+            if !source.is_empty() {
+                self.sources
+                    .push(compact::Source::new(cs, index, live, source));
             }
             let mut attached = vec![vec![]; rows.len() - prior];
             let mut attach = |words: &[Vec<Wire>]| {
@@ -603,6 +642,30 @@ impl Database {
             }
         }
         Ok(roots)
+    }
+    // Every selected credential takes part, also if no live row of the query
+    // depends on the predicate.
+    fn compact(&mut self, plan: &Program, params: &[Wire]) -> Result<()> {
+        for &page in &plan.root.reads {
+            let Some(param) = compacted(page) else {
+                continue;
+            };
+            for source in &self.sources {
+                let kept = compact::compact(source, &params[3 * param]);
+                for (w, on) in self.checked(FewRows, kept)? {
+                    schema::nonzero_when(&on, &w[0])?;
+                    let values = plan.reads_values();
+                    let sorts = schema::row(plan.profile, 0, &w, &on, plan.slots, values)?;
+                    self.sorts.entry(page).or_default().push(sorts);
+                    let rows = self.pages.entry(page).or_default();
+                    rows.push(Triple::signed(&w, on, source.slot));
+                    if plan.slots > 1 {
+                        self.attached.entry(page).or_default().push(vec![]);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
     /// What an IRI adds to its encoded identity. The analysis of public
     /// operands has no factor and compares plain encodings.
@@ -772,9 +835,11 @@ impl Database {
             // suites. In the registry suite its subject has no kind, or the
             // kind of an IRI with the scope of a blank node, which no used
             // cell has, see [`registry::sorts`].
-            // The schema fixes the predicate of a named page. No other page
-            // than the counted ones needs to know its copies.
-            let positions: &[usize] = if schema::named(page).is_some() {
+            // The schema fixes the predicate of a named page, and a compacted
+            // page has only one. No other page than the counted ones needs to
+            // know its copies.
+            let positions: &[usize] = if schema::named(page).is_some() || compacted(page).is_some()
+            {
                 &[0]
             } else {
                 &[0, 1]
@@ -844,9 +909,10 @@ impl Database {
     }
     fn enter(&mut self, p: &Program, public: &[Wire], factor: &Wire) -> Result<()> {
         self.conditions = ConditionSet::new(&p.conditions);
+        let (params, public) = public.split_at(3 * p.params.len());
+        self.compact(p, params)?;
         self.scope(p, factor)?;
         let iris = self.iri_scope();
-        let (params, public) = public.split_at(3 * p.params.len());
         for (i, key) in &self.lookup_keys {
             key.enforce_equal(&params[3 * i])?;
         }
@@ -1026,7 +1092,8 @@ impl Database {
                         self.params[*i].id.enforce_equal(&self.iri(name).id)?;
                         true
                     }
-                    _ => false,
+                    // The compaction compared the predicate already.
+                    _ => compacted(*page).is_some() && graph != Some(self.issuers.len()),
                 };
                 for (t, on) in self.triples(*page, graph) {
                     let mut row = Row::unit();
@@ -1063,15 +1130,15 @@ impl Database {
                     };
                     // A condition inside GRAPH applies only to matching, live graphs.
                     let mut masked;
-                    let context = if self.conditions.is_empty() {
-                        outer
-                    } else {
+                    let context = if self.conditions.on_operands() {
                         let mut candidate = Row::unit();
                         candidate.live = live.clone();
                         self.match_atom(&mut candidate, name, &x, outer)?;
                         masked = outer.clone();
                         masked.live &= &candidate.live;
                         &masked
+                    } else {
+                        outer
                     };
                     for mut row in self.eval(child, context, Some(i))? {
                         row.live &= &live;

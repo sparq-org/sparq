@@ -370,9 +370,13 @@ fn numeric_spelling_ties_keep_the_proven_order() {
 
 #[test]
 fn smaller_releases_keep_independent_limits() {
+    let merge = |report: ResourceReport| {
+        let failure = report.first_failure.unwrap();
+        assert!(failure.starts_with("merge comparisons"), "{failure}");
+    };
     for schema in [columns::NUMERIC_SCHEMA, columns::TEXT_SCHEMA] {
-        let q = "SELECT ?s ?d { ?s schema:birthDate ?d }";
-        let mut r = request_for(q, 2, schema);
+        // No page and no condition covers a variable predicate.
+        let mut r = request_for("SELECT ?s { ?s ?p ?d }", 2, schema);
         r.max_results = 1;
         assert!(Plan::explain(&r.query, 2, 1, schema)
             .first_failure
@@ -382,16 +386,23 @@ fn smaller_releases_keep_independent_limits() {
         assert!(preview.setup_bytes > crate::artifacts::MAX_ARTIFACT);
         assert!(preview.first_failure.unwrap().starts_with("setup bytes"));
         for n in [3, 4] {
-            let report = Plan::explain(&r.query, n, 1, schema);
-            assert!(report
-                .first_failure
-                .unwrap()
-                .starts_with("merge comparisons"));
+            merge(Plan::explain(&r.query, n, 1, schema));
         }
         let report = Plan::explain(&r.query, 2, 257, schema);
         assert_eq!(
             report.first_failure.as_deref(),
             Some("result rows 257 > 256")
         );
+
+        let q = "SELECT ?s ?d { ?s schema:birthDate ?d }";
+        let r = request_for(q, 2, schema);
+        // Few rows also bound the answer, here to eight per credential.
+        for (n, max, rows) in [(2, 1, 1), (3, 1, 1), (2, 257, 16), (3, 257, 24)] {
+            let report = Plan::explain(&r.query, n, max, schema);
+            assert_eq!(report.conditions, [Condition::FewRows]);
+            assert_eq!(report.result_rows, rows);
+            assert!(report.first_failure.is_none());
+        }
+        merge(Plan::explain(&r.query, 4, 1, schema));
     }
 }

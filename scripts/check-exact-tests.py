@@ -27,6 +27,9 @@ tests::bags::domains::indexed_proofs_cover_padded_and_full_selections
 tests::bags::domains::language_emptiness_and_datatype_are_independent
 tests::bags::every_operator_constrained
 tests::bags::exchange_and_layout
+tests::bags::few_rows::small_pages_and_directories_need_it_last
+tests::bags::few_rows::three_text_credentials_answer_like_the_engine
+tests::bags::few_rows::two_text_credentials_answer_like_the_engine
 tests::bags::malformed::an_unused_row_never_joins_a_group
 tests::bags::masks_and_absence
 tests::bags::windows::canonical::mixed_lookups_and_inactive_constants_match_issued_answers
@@ -43,6 +46,12 @@ NATIVE = DEFERRED + """
 tests::bags::domains::admission_precedes_selection
 tests::bags::admission_and_shape
 tests::bags::duplicate_select_exchange_matches_engine
+tests::bags::few_rows::dates_of_several_credentials_need_few_rows
+tests::bags::few_rows::nine_statements_are_outside
+tests::bags::few_rows::the_setup_names_the_lowering_and_proves_the_answer
+tests::bags::few_rows::three_numeric_credentials_answer_like_the_engine
+tests::bags::few_rows::two_numeric_credentials_answer_like_the_engine
+tests::bags::few_rows::unread_statements_count
 tests::bags::windows::canonical::pages::ordered_page_admission_follows_the_key_operands
 artifacts::decode::recover::tests::fixed_exponent_and_roots_match_arkworks
 artifacts::decode::recover::tests::noncanonical_twist_components_fail_before_the_subgroup_check
@@ -102,6 +111,14 @@ prover::map::tests::checks_every_row_including_repeated_forms
 prover::tests::fresh_blinding_and_wrong_witness
 tests::e2e
 tests::checks::checked_exchange
+plan::eval::compact::tests::a_slot_without_a_credential_has_no_rows
+plan::eval::compact::tests::a_used_bit_is_a_bit
+plan::eval::compact::tests::a_move_is_a_bit
+plan::eval::compact::tests::matching_rows_keep_their_order_and_words
+plan::eval::compact::tests::more_than_eight_rows_are_refused
+plan::eval::compact::tests::other_routes_are_refused
+plan::eval::compact::tests::other_words_are_refused
+plan::eval::compact::tests::weights_of_the_outputs_determine_the_count
 plan::eval::registry::tests::page_words_are_the_signed_ones
 pq::credential::tests::tree_openings_are_exact
 tests::registry::registry_proofs_verify_and_bind_everything

@@ -6,7 +6,9 @@ mod matrix;
 mod orient;
 mod sum;
 
-use crate::{admission::Shape, relation::Relation, Digest, Error, Request};
+use crate::{
+    admission::Shape, plan::Program, relation::Relation, Condition, Digest, Error, Request,
+};
 use ark_bn254::{Bn254, Fr, G1Affine, G1Projective as G1, G2Affine, G2Projective as G2};
 use ark_ec::{pairing::Pairing, AffineRepr, PrimeGroup};
 use ark_ff::{Field, UniformRand, Zero};
@@ -724,7 +726,7 @@ impl VerifierKey {
 
 impl Setup {
     fn header(&self) -> Vec<u8> {
-        // The two low bits select holder binding. Four formerly unused
+        // The two low bits select holder binding. Five formerly unused
         // bits pin the list independently rederived from the template.
         let conditions = self
             .1
@@ -791,10 +793,18 @@ impl Setup {
             80 => sparq_merkle_suite::columns::REFERENCE_SCHEMA,
             _ => return Err(Error::Key),
         };
+        // The header names the lowering, because the size of the whole request
+        // decided about it. Admission repeats that decision and compares.
+        let compact = crate::ConditionSet::from_bits(binding >> 2).contains(Condition::FewRows);
         let program = if query.is_empty() {
             None
         } else {
-            Some(Arc::new(crate::plan::Program::compile(
+            let lower = if compact {
+                Program::compile_compact
+            } else {
+                Program::compile
+            };
+            Some(Arc::new(lower(
                 std::str::from_utf8(query).map_err(|_| Error::Key)?,
                 slots,
                 u16::from_be_bytes([c, d]).into(),

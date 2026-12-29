@@ -8,17 +8,27 @@ const MIN_IRI: &str = "SELECT (MIN(?a) AS ?m) (MAX(?a) AS ?n) { ?s :account ?a }
 const ORDER: &str = "SELECT ?s { ?s :account ?v } ORDER BY ?s";
 const TOTAL: &str = "SELECT (SUM(?x) AS ?t) (AVG(?x) AS ?a) { ?s :p ?x }";
 
-fn request_for(query: &str, slots: u8, schema: u64) -> Request {
+fn request_for(query: &str, slots: u8, schema: u64, max_results: u32) -> Request {
     let mut r = req(query, slots);
-    r.max_results = 16;
+    r.max_results = max_results;
     for k in &mut r.issuers {
         k.schema = schema;
     }
     r
 }
 
-fn admitted(query: &str, slots: u8, schema: u64, conditions: &[Condition]) -> Request {
-    let mut r = request_for(query, slots, schema);
+pub(super) fn admitted(q: &str, slots: u8, schema: u64, conditions: &[Condition]) -> Request {
+    admitted_rows(q, slots, schema, conditions, 16)
+}
+
+pub(super) fn admitted_rows(
+    query: &str,
+    slots: u8,
+    schema: u64,
+    conditions: &[Condition],
+    max_results: u32,
+) -> Request {
+    let mut r = request_for(query, slots, schema, max_results);
     let plan = Plan::with_schema(&r.query, slots, r.max_results, schema)
         .unwrap_or_else(|e| panic!("{query} {schema} {slots} {e:?} {:?}", r.explain()));
     assert_eq!(plan.conditions(), conditions, "{query} {schema} {slots}");
@@ -37,7 +47,7 @@ fn admitted(query: &str, slots: u8, schema: u64, conditions: &[Condition]) -> Re
     r
 }
 
-fn issue(schema: u64, salt: u8, name: &str, facts: &str) -> Credential {
+pub(super) fn issue(schema: u64, salt: u8, name: &str, facts: &str) -> Credential {
     let doc = licence(1, &[], false)
         .document
         .replace("Alex Example", name)
@@ -53,7 +63,7 @@ fn issue(schema: u64, salt: u8, name: &str, facts: &str) -> Credential {
     .unwrap()
 }
 
-fn check(r: &Request, docs: &[&Credential]) -> Relation {
+pub(super) fn check(r: &Request, docs: &[&Credential]) -> Relation {
     let graph = windows::reference(docs);
     let wallet = docs
         .iter()

@@ -416,7 +416,7 @@ verifier relies on issuers deduplicating triples before signing.
 
 **Answers cover only the credentials the holder presents.** The holder can omit other eligible credentials, changing counts, rankings and absence. Set `min_credentials` to at least one for non-monotone plans. Admission conservatively requires this for negation, MINUS, OPTIONAL, groups, aggregates, slicing (including ORDER BY with LIMIT), IF and existence or compound Boolean values. For completeness use an issuer-certified collection or an agreed dataset. Include a credential count in the query if the verifier needs to see it.
 
-Upgrade both endpoints together to experimental, externally unaudited `algebra-bn254-v15` for every exact shape, including age and linkable answers. Regenerate pre-v15 setup, pin the compiler revision with the full artifact and verifier key digests in trusted configuration and recreate requests. Method identifiers stay unchanged.
+Upgrade both endpoints together to experimental, externally unaudited `algebra-bn254-v16` for every exact shape, including age and linkable answers. Regenerate pre-v16 setup, pin the compiler revision with the full artifact and verifier key digests in trusted configuration and recreate requests. Method identifiers stay unchanged.
 In [exact comparisons](references/exact-queries.md), a missing dateTime zone means UTC.
 Different recognized literal classes compare unequal. ORDER BY, MIN and MAX
 keep the [exact method’s tie rules](references/exact-order.md#ordering-and-aggregates).
@@ -592,7 +592,7 @@ Use the [setup, credential and result guide](references/exact-queries.md) for ea
 
 A presentation shows that the data met the listed conditions, and a refusal can mean that it did not. The verifier must therefore name the conditions in the request, and the consent callback receives the proved list in `Evidence::conditions`.
 
-Read `Plan::conditions()` or `Plan::explain(query, slots, max_results, schema).conditions`. Set `request.checks.conditions` to exactly that list. The canonical order is `no-blank-key`, `short-iri`, `short-text`, `total-range`. An empty list omits `dataConditions`. See [which rows each condition checks](references/exact-queries.md#data-conditions).
+Read `Plan::conditions()` or `Plan::explain(query, slots, max_results, schema).conditions`. Set `request.checks.conditions` to exactly that list. The canonical order is `few-rows`, `no-blank-key`, `short-iri`, `short-text`, `total-range`. An empty list omits `dataConditions`. See [which rows each condition checks](references/exact-queries.md#data-conditions).
 Use `Inputs { allow_conditions: true, ..Default::default() }` with `prove_many` or `present_many` only after authorizing the conditions. Keep `Error::OutsideConditions(condition)` private. It precedes consent and the scheduled service reports only a refusal. The comparison adapter uses `Wallet::allow_conditions` and returns the list in `AnswerPresentation::conditions`.
 
 ### Query profile

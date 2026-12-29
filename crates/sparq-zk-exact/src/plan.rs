@@ -52,6 +52,22 @@ const NO: Error = Error::UnsupportedQuery;
 const MAX_QUERY_BYTES: usize = 16_384;
 const MAX_PARAMS: usize = 256;
 const MAX_ROWS: usize = 8192;
+/// Statements per credential that a compacted scan can hold.
+const FEW: usize = 8;
+// Virtual pages from here on hold the rows of page 0 with one predicate, see
+// [`eval::compact`]. They follow the lookup directories of the parameters.
+const COMPACT: usize = PAGES.len() + 2 * MAX_PARAMS;
+/// The parameter with the predicate of a compacted page.
+fn compacted(page: usize) -> Option<usize> {
+    page.checked_sub(COMPACT)
+}
+fn page_capacity(page: usize, profile: u64) -> usize {
+    if compacted(page).is_some() {
+        FEW
+    } else {
+        table::page_capacity(page, profile)
+    }
+}
 #[derive(Debug, Clone, PartialEq)]
 enum Atom {
     Var(Var),
@@ -365,6 +381,14 @@ impl Node {
 }
 
 impl Program {
+    /// Whether some scan reads page 0 in full.
+    pub(crate) fn reads_whole(&self) -> bool {
+        self.root.reads.contains(&0)
+    }
+    /// Whether some scan reads the compacted rows of a predicate.
+    fn compacts(&self) -> bool {
+        self.root.reads.iter().any(|p| compacted(*p).is_some())
+    }
     // Whether evaluation or release looks at the comparison value of a
     // signed term. Otherwise the values only pass through the page hash.
     fn reads_values(&self) -> bool {
@@ -474,6 +498,8 @@ fn structurally_equal_programs_can_have_different_parameters() {
 struct Compiler<'a> {
     report: &'a mut ResourceReport,
     conditional: bool,
+    /// Whether scans of page 0 keep only the rows with their predicate.
+    compact: bool,
     /// Whether an order over subjects has to name `short-iri`.
     subject_condition: bool,
     profile: u64,
@@ -492,6 +518,14 @@ struct Compiler<'a> {
     requires_selection: bool,
     variable_predicate: bool,
     ordered_comparison: bool,
+}
+/// What a lowering may do beyond the ordinary one.
+#[derive(Clone, Copy, Default)]
+struct Lowering {
+    /// Discharge bounds on evaluated operands in the relation.
+    conditional: bool,
+    /// Compact page 0 for every predicate that a pattern names.
+    compact: bool,
 }
 #[derive(Clone, Default)]
 struct Context {
@@ -584,12 +618,16 @@ impl<'a> Compiler<'a> {
         report: &'a mut ResourceReport,
         profile: u64,
         slots: u8,
-        conditional: bool,
+        Lowering {
+            conditional,
+            compact,
+        }: Lowering,
         subject_condition: bool,
     ) -> Self {
         Self {
             subject_condition,
             conditional,
+            compact,
             work: report.work,
             validation_work: 0,
             inspected_closed: false,
@@ -1267,6 +1305,14 @@ impl<'a> Compiler<'a> {
                 return PAGES.len() + 2 * i;
             }
         }
+        // The issuer graph has no table to compact.
+        if page == 0 && self.compact && !matches!(c.graph, Some(Atom::Param(_))) {
+            if let Atom::Param(i) = p {
+                // Patterns with the same predicate share one page.
+                let same = |t: &Term| *t == self.params[*i];
+                return COMPACT + self.params.iter().position(same).expect("own parameter");
+            }
+        }
         page
     }
     // GRAPH uses a shared physical layout. The issuer graph can match
@@ -1284,7 +1330,7 @@ impl<'a> Compiler<'a> {
                         _ => self.slots,
                     }
                 } else {
-                    table::page_capacity(*page, self.profile)
+                    page_capacity(*page, self.profile)
                 }
             }
             Op::Binary(kind, a, b) => match kind {
@@ -1315,12 +1361,20 @@ impl<'a> Compiler<'a> {
     // GRAPH ?g also evaluates the issuer graph, including its masked
     // rows. Its width is the slot count even on a narrower payment page.
     fn scan_bound(&self, c: &Context, page: usize) -> usize {
-        let capacity = table::page_capacity(page, self.profile);
+        let capacity = page_capacity(page, self.profile);
         match c.graph {
             Some(Atom::Param(_)) => self.slots,
             Some(Atom::Var(_)) => capacity.max(self.slots),
             None => capacity * self.slots,
         }
+    }
+    // Each predicate is compacted once, however many patterns name it.
+    fn compaction(&mut self, rows: usize) -> Result<()> {
+        self.report.compaction(rows, FEW * self.slots);
+        if self.report.conditions.first() != Some(&Condition::FewRows) {
+            self.report.conditions.insert(0, Condition::FewRows);
+        }
+        self.charge(rows * eval::compact::MOVES)
     }
     // Every candidate in every physical group runs the same comparisons,
     // including dead rows and duplicate groups.
@@ -2129,17 +2183,56 @@ impl Program {
         registry: bool,
         report: &mut ResourceReport,
     ) -> Result<Self> {
-        // Give every ordinary alternative (including a native suffix or
-        // closed fold) priority over any conditional lowering. Never use
-        // the verifier's proposed list to choose a different circuit.
-        let mut retry = report.clone();
-        let source = parsed.source;
         // The post-quantum method defines no data conditions.
         let retried = !parsed.inspect && !registry;
-        let ordinary = Self::compile_once(parsed, slots, max, profile, report, false);
+        Self::alternatives(parsed, slots, max, profile, report, retried, false)
+    }
+
+    /// The same two lowerings over compacted pages. This refuses a query in
+    /// which no pattern can be compacted.
+    pub(crate) fn compile_compact(
+        source: &str,
+        slots: u8,
+        max: u32,
+        profile: u64,
+        report: &mut ResourceReport,
+    ) -> Result<Self> {
+        let parsed = ExactQuery::parse_for(source, profile)?;
+        if parsed.inspect {
+            return Err(NO);
+        }
+        let program = Self::alternatives(parsed, slots, max, profile, report, true, true)?;
+        if !program.compacts() {
+            return Err(NO);
+        }
+        Ok(program)
+    }
+
+    // Give every ordinary alternative (including a native suffix or
+    // closed fold) priority over any conditional lowering. Never use
+    // the verifier's proposed list to choose a different circuit.
+    fn alternatives(
+        parsed: ExactQuery<'_>,
+        slots: u8,
+        max: u32,
+        profile: u64,
+        report: &mut ResourceReport,
+        retried: bool,
+        compact: bool,
+    ) -> Result<Self> {
+        let mut retry = report.clone();
+        let source = parsed.source;
+        let mut lowering = Lowering {
+            conditional: false,
+            compact,
+        };
+        let ordinary = Self::compile_once(parsed, slots, max, profile, report, lowering);
         if retried && matches!(ordinary, Err(NO)) {
             let parsed = ExactQuery::parse_for(source, profile)?;
-            if let Ok(program) = Self::compile_once(parsed, slots, max, profile, &mut retry, true) {
+            lowering.conditional = true;
+            if let Ok(program) =
+                Self::compile_once(parsed, slots, max, profile, &mut retry, lowering)
+            {
                 *report = retry;
                 return Ok(program);
             }
@@ -2153,7 +2246,7 @@ impl Program {
         max: u32,
         profile: u64,
         report: &mut ResourceReport,
-        conditional: bool,
+        lowering: Lowering,
     ) -> Result<Self> {
         // One credential sorts by its signed subject words. Over several, the
         // sort key refuses an IRI above 30 bytes.
@@ -2189,7 +2282,7 @@ impl Program {
                     source,
                     core,
                     max,
-                    Compiler::new(&mut trial, profile, slots, conditional, subject_condition),
+                    Compiler::new(&mut trial, profile, slots, lowering, subject_condition),
                     None,
                     None,
                     Some(tail),
@@ -2219,7 +2312,13 @@ impl Program {
                 max,
                 Compiler {
                     inspected_closed: true,
-                    ..Compiler::new(&mut ordinary, profile, slots, false, subject_condition)
+                    ..Compiler::new(
+                        &mut ordinary,
+                        profile,
+                        slots,
+                        Lowering::default(),
+                        subject_condition,
+                    )
                 },
                 public_order,
                 None,
@@ -2248,7 +2347,7 @@ impl Program {
             source,
             query,
             max,
-            Compiler::new(report, profile, slots, conditional, subject_condition),
+            Compiler::new(report, profile, slots, lowering, subject_condition),
             closed.as_ref().map_or(public_order, |n| n.order),
             original_rows
                 .as_ref()
@@ -2496,14 +2595,18 @@ impl Program {
         if names.is_none() && output.is_empty() {
             compiler.report.result_rows = 1;
         }
-        if root.reads.contains(&0) {
-            let size = table::page_capacity(0, profile);
-            compiler.report.check(
-                "merge comparisons",
-                size * size * compiler.slots * (compiler.slots - 1) / 2,
-                100_000,
-            )?;
+        let compactions = root.reads.iter().filter(|p| compacted(**p).is_some());
+        let compactions = compactions.count();
+        let size = table::page_capacity(0, profile);
+        for _ in 0..compactions {
+            compiler.compaction(size * compiler.slots)?;
         }
+        let whole = if root.reads.contains(&0) { size } else { 0 };
+        compiler.report.check(
+            "merge comparisons",
+            (whole * whole + compactions * FEW * FEW) * compiler.slots * (compiler.slots - 1) / 2,
+            100_000,
+        )?;
         compiler.report.check("result rows", limit, 256)?;
         compiler
             .report
@@ -2792,8 +2895,8 @@ impl Compiler<'_> {
                 self.report.check("closure edges", edge.bound, max_edges)?;
                 let zero = !matches!(p, Path::OneOrMore(_));
                 let star = !matches!(p, Path::ZeroOrOne(_));
-                let cap = table::page_capacity(0, self.profile)
-                    * if c.graph.is_some() { 1 } else { self.slots };
+                let cap =
+                    page_capacity(0, self.profile) * if c.graph.is_some() { 1 } else { self.slots };
                 let scan_nodes = zero && s.variable().is_some() && o.variable().is_some();
                 let bound = if fixed {
                     self.charge(edge.bound.pow(2) * (if star { edge.bound + 2 } else { 2 }))?;

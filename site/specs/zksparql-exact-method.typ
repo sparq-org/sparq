@@ -74,7 +74,7 @@ COL defines page, cell, family and column opening. Let S=`maxCredentials`. The f
 
 #table(columns: (32%,1fr),
   table.header([Member],[Required value]),
-  [`profile`],[`algebra-bn254-v15`],
+  [`profile`],[`algebra-bn254-v16`],
   [`schema`],[T is #iri("https://licensing.example/vocab#DrivingLicence").],
   [`columnSchema`],[Array of eight integers, the ASCII bytes of one #dfn[schema word] from COL Table 3. A #dfn[wide] schema word is any except `LICENCE3`. A pinned trust list (#rref("EXACT-6")) and the linkable method (Appendix B) require `LICENCE3`.],
   [`allowedTypes`],[`[T]`],
@@ -336,6 +336,7 @@ The #dfn[integer range] is −2⁶³ to 2⁶³−1. Refuse SUM and AVG of intege
 
 #table(columns: (17%,38%,1fr),
   table.header([Condition],[Rule replaced],[Requirement on the data]),
+  [`few-rows`],[The capacity of page 0 in scans with a constant predicate that has no page of its own, except scans of the issuer graph. A compilation uses this condition only if it fails without it or its key is too large, also with the other conditions.],[For each of these predicates, every used credential has at most 8 statements, even if evaluation reads none of them.],
   [`no-blank-key`],[Possible blanks in the keys of an ORDER BY of more than one row, in the columns of rows that a Slice cuts or the parties sort themselves (#rref("EXACT-46")) and in the operands of MIN, MAX and SAMPLE],[None of these values is a blank. For SAMPLE only the chosen value counts.],
   [`short-iri`],[The limit of 30 bytes on IRIs as keys of ORDER BY, MIN and MAX],[No such key is an IRI above 30 bytes.],
   [`short-text`],[The limit of 12 bytes on inputs and outputs of text functions, `<`, `>`, `<=`, `>=`, GROUP_CONCAT and keys, and the exclusion of family 9 there. The second and third argument of SUBSTR keep both rules.],[All these texts have at most 12 bytes, and none of these values is in family 9.],
@@ -878,16 +879,16 @@ List SHA covers `[[suite,"urn:authority:1","urn:key:1",K]]` with the COL Appendi
   [d],[`164f8c7b4da402398a783896870f9ceddcf2e3336b865a11d7f95c95bdd50a80`],
   [k],[`7c7c5d0fc4aa6ef4990b635ccfb124bc6425a1dfe4c405d9dcdb53c9197d0084`],
   [K.x],[`1a26499b4782fdb1e38fcaea5fe670a73f98acdcd5ced088a6e5ea980631651a`],
-  [Ctx],[`a2514f3a7b2d81e5265abf99efa1b070fdba89058fa023487c7ef5873008a791`],
-  [b],[`2c9f3e96efffedb4480e47bacc4411526b128c2a79fa6e960b9aca459b55790d`],
-  [Wide b],[`0b49a278005b78ba9b43a4aafe8ddee9fa5f8b7b0845e2be56fc721abdc5f31f`],
+  [Ctx],[`b45d2d9ee196804d02aea95df5c663fd04b416d2cafb9fd75d5a0e97ac5cdf8a`],
+  [b],[`1ec0035acb2bc487d991e7a89d112d1d718beaff3e4ac76911a0e99763e4de72`],
+  [Wide b],[`0696a1e9b9fa5494aa07d0cc9e44f588f3fc6ed562b305c5b2259de9391d66b5`],
   [Wide x₂₅₆],[`099edeef133ca62e4fc397a6d5438f8e3da81807f72b103afdf5ba621c030e21`],
   [M],[`05ff2fdda53cbcec8f23702ea8ca0e732aa0cdf701b7852974d79df61c7293f9`],
   [R],[`e10d8e7186fbc51389602200f235ede871b43897b50071ef1b2f19b1e3828a14`],
   [sₕ],[`fde778edea354cd172937c0926465b41377d74100611e65c79d7aa9673b88600`],
   [List SHA],[`3df2d9eea526cd2d3428f806e15efb3f2e9f651905d9573da20570c6c86a789c`],
   [Snapshot],[`0792c256b1ed0721ae34d9ab678ad39e99a86750485eca030b5da7cbc139472f`],
-  [Matrix digest (ℓ+1=26, v=12840, N=16384)],[`56beb8877c34b2e22233f632aca8a616b9e46090423ac940ae5110780dd98645`],
+  [Matrix digest (ℓ+1=26, v=12840, N=16384)],[`d4b4e11e730fd1b5932ce7a8687ec40f812c309796e296155716197bc5cc2ac5`],
 )
 ]
 
@@ -896,8 +897,8 @@ The 25 inputs are b, 0, 0, 1, 20090523, 0, auth₀, 15 zeros, 1, K.x and K.y. Wi
 #text(size: 8pt)[
 ```
 auth₀  064e2cc979bbf54eb76e46fc85d0f0761644110f6d856ac63723e13a3bc16b4e
-Ctx    1ae26d514c4ea42f0e4b027ce41a63f188985ce2034ef97258b57431c63837be
-b      011ca674f482c0bc720aa1751bc7be253ffd9d4d75113c844b77f60e841799ab
+Ctx    fe45e854f91ad89b8e4351be4ea38882166fe6013a319e1d746c1ca497fe8a77
+b      20bcd341dbb3f0fabd087ff44fe35909c9dd228a3094304ffb0979e4db64add8
 ```
 ]
 
@@ -909,8 +910,8 @@ scope    d243f6a5e8b6906b4800103f32c367dcf62f87807b15445185b7eae8ac64b6a0
 n (1,0)  16c0c1972a18a40c9030fee7aa1d77ec125730292bb18ab58d6316832e1b3f68
 n (1,1)  2875bf3302ffb030102f68d689d48760bca7c436e866bbae807f6c83cce41081
 n (7,1)  2ede99029e33e488518c663fbbcef3d313059fd73d5b2c8432a137a3b087a379
-Ctx      6fa4d326330ec28f7c62d31d204b74ddc9ab81d54319513fe48279b5b386182f
-b        2d573d40de10c96aee99e4a6f3a6b50ae1df9cd43732b94e54b415c12b88e374
+Ctx      2114dd1a6c64d6e371533248b322392267d71c28fdb794884f965a653482a2c7
+b        2e2e74c50004af5c60b74728f74ff75c831babb4a280fb07dc349c1b0425ee18
 ```
 ]
 
@@ -932,8 +933,8 @@ words 1–5   0x070101
             2aa3d1b1d50e5e851a21fa1cf846aa1db0ad969bb6f811401b540bfee54065bd
             0c276668fd2ac1411b8ccbcbb9e34dec5ec70281c4a2be63c7b63be5f2a1a0f2
             135916f1f8a97ff4a5afd50c1681751bbbcb0a548ac24692b2ba62f6a4627af4
-Ctx         797f0c8e3d13bb61dd329a32f7bed497ac90dd3e33086e67c842c3777752a19b
-b           1506b90f2ed93320326753395f5afd306cbbe86313402ba8ecfe35782ba2a214
+Ctx         723ab75dd691b90e590dc27def4e453717f0e917a53a57b5d61b8ece496bd9b3
+b           275b093c9a2a11a3a94bbfe60b1f3358d31bff10adcb120fe1d5bb3348d369d4
 
 suspension
 digest      08fda51a678fdcaf8f3d84eb4dcb578e1e3bdb6a4666bf85c33ec757064651b4
@@ -942,8 +943,8 @@ signature   3f8568cae4c76b29cc98ce3ffa7dd3001074c83e0fccc03c38c9623dbe84d406
             1c9011a2704da7201f0320925b98db9c681c1b9db9f6890bacf05db6910ade04
 
 both
-Ctx         522ff0a74aaca841c10bac53a64691f36fb0065ad8b6b24d8e7d49e30e3a5aaa
-b           2ffdf3a2ec0ea3f5fcf71318a869abbb7c4257ab3a9747a7855c55684df92c11
+Ctx         f8a7b7fc759dc9d5160057b3fc32aeb5cf9aa5a71dd8da20210edccfade424e8
+b           261bdd153e905878f28b422dd5d55eed9ac4262d0e7e22abee94c490d6bcd0aa
 ```
 ]
 
@@ -955,8 +956,8 @@ SELECT ?r { { SELECT (COUNT(*) AS ?c) { { SELECT ?n { ?s <https://schema.org/nam
 
 id(schema:name)  000268747470733a2f2f736368656d612e6f72672f6e616d6500000000000000
 auth₀            2adba40e49ea7559cda5ecdd7ac713432ea84af543a29c24e30738d0d3e3ede0
-Ctx              cf12a9dc4b721637004d24c7752045da3e1de1a027085325d46fcb03ef6a1049
-b                0b3a141fee6241e75b802c46914e151bb7db29fbc2493305a226cd608ed43225
+Ctx              a603fa8b1c59bfa1b6c91dd53086a76c16e5d489f26f6574cac96ba2518acaad
+b                07fd2970188117e1886b8e5f12886b02c4d4a99ae829c8e054cae9481385ef3d
 ```
 ]
 
@@ -967,14 +968,14 @@ The next two queries need data conditions. Both use `maxResultSize=8`, `maxPrese
 ASK { ?s <https://schema.org/name> ?v FILTER(?v < 'm') }
 
 auth₀  028d7c6e1ccfe25cd71f6c00650b808598170619aa073570a6cc2e4f7c096b53
-Ctx    80fbfb8cd4f852db6e24fa9081a65cb77d6153fcb4b75701d9ce4564ee3c8611
-b      178a5f4716bc9b8b653fc600762ceca0dea4394dfe6ab5f39f3d00e50d11414c
+Ctx    98fb7ccee86308cd690844c01a12cee4ded1127b7d4ed7fe1bc93b45934d1f11
+b      18d474aaa25a97fab8c0863292d5dc5b4bf9bec0cd8b084ecc399b3ba2acc77f
 
 SELECT ?s { ?s <urn:payments:account> ?v } ORDER BY ?s
 
 auth₀  2adba40e49ea7559cda5ecdd7ac713432ea84af543a29c24e30738d0d3e3ede0
-Ctx    2348a71c84c6f4c492b95e89fc737c0b9f63be0ef5ee63eca675c40a26b3e3be
-b      1a9c3b7394f2e56f6e1932d3109bf2e678689eae97c9015479e9217a7c2f0968
+Ctx    4cb8abd77499a792857728427b9f711931c6f18a36c6d022483214aa70d90637
+b      13705a716f117a912687efd0d428e9e5f6a5f73b47e4840270f05145206be954
 ```
 ]
 
@@ -1030,7 +1031,7 @@ EXACT-51 remains reserved after retirement.
 
 This section is non-normative.
 
-The initial draft dates from 16 December 2026. On 24 December 2026 #iri("urn:sparq:vcq:method:exact-g16:v2") with profile `algebra-bn254-v13` replaced #iri("urn:sparq:vcq:method:exact-g16:v1"), which is reserved and defined by this document at commit `3814be124c271c41cb33ac539ebf4fdb53679ad3`. It added public inputs, the fold, packed authorization digests, release records per row, #rref("EXACT-50") and Appendix E. On 28 December 2026 it took SPARQL 1.2 EBV, kind bits, the scope of minted blanks, zero codes for a false Date case, a snapshot digest of one permutation, the fold of the tail, three release words per cell and identities over family and value with S>1, direct comparison with a selected row, the identity of compared strings and the range of sort keys (#rref("EXACT-34")), the limit on nested Slice, MIN and MAX nodes (#rref("EXACT-9")) and shared coefficients in #rref("EXACT-19"). On 29 December 2026 profile `algebra-bn254-v14` replaced it. It bounds J by `maxResultSize`, charges a release for the words it moves (#rref("EXACT-12")), covers tagged strings in the identity rule of #rref("EXACT-34") and adds #rref("EXACT-52") and Appendix F. It then added the optional parameters `signedStatus` (#rref("EXACT-54")), `pseudonym` (#rref("EXACT-55")) and `dataConditions` (#rref("EXACT-53")). Profile `algebra-bn254-v15` then replaced `algebra-bn254-v14` and took the comparisons of Answers Definition 2 (#rref("EXACT-32")).
+The initial draft dates from 16 December 2026. On 24 December 2026 #iri("urn:sparq:vcq:method:exact-g16:v2") with profile `algebra-bn254-v13` replaced #iri("urn:sparq:vcq:method:exact-g16:v1"), which is reserved and defined by this document at commit `3814be124c271c41cb33ac539ebf4fdb53679ad3`. It added public inputs, the fold, packed authorization digests, release records per row, #rref("EXACT-50") and Appendix E. On 28 December 2026 it took SPARQL 1.2 EBV, kind bits, the scope of minted blanks, zero codes for a false Date case, a snapshot digest of one permutation, the fold of the tail, three release words per cell and identities over family and value with S>1, direct comparison with a selected row, the identity of compared strings and the range of sort keys (#rref("EXACT-34")), the limit on nested Slice, MIN and MAX nodes (#rref("EXACT-9")) and shared coefficients in #rref("EXACT-19"). On 29 December 2026 profile `algebra-bn254-v14` replaced it. It bounds J by `maxResultSize`, charges a release for the words it moves (#rref("EXACT-12")), covers tagged strings in the identity rule of #rref("EXACT-34") and adds #rref("EXACT-52") and Appendix F. It then added the optional parameters `signedStatus` (#rref("EXACT-54")), `pseudonym` (#rref("EXACT-55")) and `dataConditions` (#rref("EXACT-53")). Profile `algebra-bn254-v15` then replaced `algebra-bn254-v14` and took the comparisons of Answers Definition 2 (#rref("EXACT-32")). Profile `algebra-bn254-v16` replaced it and added the condition `few-rows` (#rref("EXACT-53")).
 
 = Appendix E. Status snapshots <sec-exact-snapshot>
 
