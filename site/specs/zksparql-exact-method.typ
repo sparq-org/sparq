@@ -731,7 +731,7 @@ The inputs are these words in order. Omit each word whose condition fails.
   [1],[b],
   [2],[`P(EXACTHL1,h_hi,h_lo)` with `holderBinding`],
   [3],[`timeCode(validityTime),timeCode(earliestCreated),minCredentials`],
-  [4],[`cutoff` for a specialized ASK, then `issuerOnly` unless it is the Credential subject age case],
+  [4],[For a specialized ASK, `cutoff` and then `issuerOnly`, which the Credential subject age case omits],
   [5],[With status, `allowMissingStatus` and the 16 snapshot digests, zero padded],
   [6],[`auth₀,…,auth₁₅`],
   [7],[For the linkable method, one m per slot through S, zero padded (#col("COL-47"))],
