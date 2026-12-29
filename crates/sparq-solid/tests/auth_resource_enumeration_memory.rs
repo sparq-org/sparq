@@ -91,10 +91,10 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
-/// Takes `SERIAL` with rayon's thread pool running. Where a feature of another crate in the
-/// build turns on `sparq-core`'s parallel loading, the pool starts with the first graph that
-/// is large enough. Its buffers stay for the life of the process, grow with the number of
-/// cores, and are no part of what a materialization holds.
+/// Takes `SERIAL` with rayon's thread pool running. These tests build `sparq-core` with
+/// parallel loading, which starts the pool with the first N-Triples graph. The pool's buffers
+/// stay for the life of the process, grow with the number of cores, and are no part of what a
+/// materialization holds.
 fn measuring() -> MutexGuard<'static, ()> {
     let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let lines: String = (0..1024).map(|i| format!("<urn:s{i}> <urn:p> <urn:o{i}> .\n")).collect();
