@@ -90,6 +90,7 @@ wasm = [
   "sparq-fedplan-wasm",
   "sparq-shacl-wasm",
   "sparq-dl-wasm",
+  "sparq-policy-wasm",
   "sparq-introspect",
   "sparq-solid",
   # [FABLE-5] sq-98c: rlib-only wasm smoke — memmap2 target-gated out on wasm32.
@@ -387,6 +388,11 @@ crates = ["sparq-e2ee-ng"]
 [[map]]
 pattern = "site/specs/sparql-crdt.typ"
 crates = ["sparq-crdt"]
+
+# sparq-shaclc runs this proposal's examples and grammar in tests/spec_examples.rs.
+[[map]]
+pattern = "site/specs/shacl-compact-extended.typ"
+crates = ["sparq-shaclc"]
 
 # ---------------------------------------------------------------------------
 # ADDITIONAL-READERS (`readers`, sq-m4bxc [FABLE-5]) — sibling-crate inputs read

@@ -207,6 +207,7 @@ class Plan(unittest.TestCase):
             "crates/sparq-merkle-suite/src/lib.rs",
             "crates/sparq-mpc/src/lib.rs",
             "crates/sparq-parse/src/lib.rs",
+            "crates/sparq-policy-wasm/src/lib.rs",
             "crates/sparq-policy/src/lib.rs",
             "crates/sparq-query-protocol/src/lib.rs",
             "crates/sparq-secprop-vocab/src/lib.rs",
