@@ -78,7 +78,7 @@ sparq-policy = { path = "../sparq-policy", default-features = false, optional = 
 oxjsonld = { workspace = true, optional = true }
 # Only for its iterative nesting check on the document and on each host-supplied context
 # (already in the graph: sparq-core's `jsonld` feature links it for the same check).
-sparq-jsonld = { path = "../sparq-jsonld", version = "0.1.9", optional = true, default-features = false }
+sparq-jsonld = { path = "../sparq-jsonld", version = "0.1.10", optional = true, default-features = false }
 
 # oxrdf pulls `rand`/getrandom (blank-node ids). On wasm there is no OS RNG, so
 # select getrandom's browser backend (crypto.getRandomValues). The matching

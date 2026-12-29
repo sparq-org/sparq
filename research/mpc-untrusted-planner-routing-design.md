@@ -1,17 +1,15 @@
-<!-- [OPUS-4.8] The untrusted-planner → MPC-routing seam: how sparq-fedplan source
-selection + a disclosed/hidden partition feed the sparq-mpc pipeline WITHOUT the
-cryptographic layer trusting the plan for soundness. Originally design-for-review (no code),
-Opus 4.8 (Fable unavailable) — re-review when Fable returns. Date: 2026-06-19. Bead sq-pwr /
-sq-0jsc. GREENLIT via issue #755; Phases 1-4 + 6, and the canonicalisation half of Phase 5
-(sq-1fo4, [OPUS-5]), have since landed in
-crates/sparq-fedplan-mpc/ — see the decision log under the Status line. -->
+<!-- The untrusted-planner → MPC-routing seam: how sparq-fedplan source selection + a
+disclosed/hidden partition feed the sparq-mpc pipeline WITHOUT the cryptographic layer trusting
+the plan for soundness. First written 2026-06-19 as a design for review; greenlit via issue #755.
+See the decision log under the Status line for what has landed in crates/sparq-fedplan-mpc/. -->
 
 # The untrusted-planner → MPC-routing seam (federated source selection + disclosed/hidden partition)
 
 **Status:** Deep-research design record — **greenlit and PARTLY IMPLEMENTED** (see the
 decision log below). *Originally* filed as a doc-only proposal for the maintainer, not a
-fait accompli. Author: Opus 4.8 (Fable unavailable — flag for re-review).
-Date: 2026-06-19. Parent epics: **sq-pwr** (MPC over federated SPARQL with ZKP of correctness
+fait accompli. Date: 2026-06-19; §9 Q3 and Q4 decided 2026-12-24
+([#4853](https://github.com/sparq-org/sparq/issues/4853)); Q3 is implemented up to its proof step, Q4
+is design only. Parent epics: **sq-pwr** (MPC over federated SPARQL with ZKP of correctness
 + attested-source derivation), **sq-0jsc** (MPC research track).
 
 > ## Decision log — [issue #755](https://github.com/sparq-org/sparq/issues/755)
@@ -40,13 +38,19 @@ Date: 2026-06-19. Parent epics: **sq-pwr** (MPC over federated SPARQL with ZKP o
 >
 > **Landed since** (each its own bead, all opt-in, none in the default build): Phase 1
 > `sq-2q1x`, Phase 2 `sq-fix4`, Phase 3 `sq-i1wh2`, Phase 4 `sq-pwr.2`, Phase 6 `sq-pwr.3` +
-> `sq-xkrt`, and Phase 5 `sq-1fo4` — **its canonicalisation half ONLY** (a canonical plan
-> commitment + a fail-closed re-validation; the *soundness* half, the binding into a collaborative
-> proof, is deferred and makes no soundness claim).
+> `sq-xkrt`, and Phase 5 **without its proof step**: the plan commitment with a fail-closed
+> re-validation (5a, `sq-1fo4`) and the signed binding (5b, #4853). The binding into a collaborative
+> proof (5c) is deferred. Nothing in Phase 5 claims soundness.
 > See §8 for the per-phase status and `crates/sparq-fedplan-mpc/README.md` for the honest
-> boundary. **§9 Q3** (where the Phase-5 untrusted-plan re-validation binds) is now **PARTLY
-> ANSWERED** — `sq-1fo4` settled *what* is bound and confirmed no landed plumbing had to change;
-> *where* it attaches is still open. **§9 Q4** (B7 authorisation scope) remains **OPEN**.
+> boundary.
+>
+> **Decided 2026-12-24** (reasons in §9; the signed part of 3 is built, 4 is not):
+>
+> 3. **§9 Q3 — the plan binds in the run terms**, as parameters of the query digest, before any
+>    input is committed. Every holder and the verifier recompute the plan. A later proof makes its
+>    statement about the query and *all* roster holders, never about the plan alone.
+> 4. **§9 Q4 — access control is out of scope here.** Each holder applies its own policy with
+>    `sparq-solid`, on its own machine, and takes part whatever the policy says.
 >
 > **The audit posture is unchanged by any of this.** Everything landed is *plumbing* —
 > source selection, a combination prune, a disclosed/hidden partition, and leakage
@@ -246,9 +250,8 @@ char-sets, authorities). The seam needs an orthogonal **privacy descriptor** per
 - **Attestation key id** — the issuer key the source's graph is signed under, collected into the
   disclosed key-set `K` (the `Flatmate::issuer_key` field already models this as an opaque id at
   the current tier; the attestation half stays gated on ZK-remediation #3 and the audits).
-- **Authorisation / willingness** — whether the source will participate at all for this
-  verifier (the B7 access-control-aware-source-skipping hook; SAFE-style). Out of scope to fully
-  design here, but the descriptor reserves the field.
+- **Willingness** — whether the source takes part at all (`participates`). This is a statement
+  that the source is willing to publish. It is not an access-control decision (§9 Q4).
 
 This descriptor is **the source's own declaration** — the planner reads it but the source
 re-enforces it (C-B fail-closed), so a lying planner cannot override it.
@@ -258,8 +261,8 @@ re-enforces it (C-B fail-closed), so a lying planner cannot override it.
 A planner pass over the SPARQL algebra producing `Vec<OperatorRouting>` + a leakage envelope:
 
 1. **Source selection (reuse).** Run `sparq-fedplan::select_sources` to get per-pattern
-   candidate sources, then prune by the privacy/authorisation descriptor (a source that won't
-   participate, or can't legally answer, drops out). FedUP-style result-aware pruning here is
+   candidate sources, then prune by the privacy descriptor (a source that declares it won't
+   participate drops out). FedUP-style result-aware pruning here is
    the highest-leverage pre-MPC win (§3) — fewer source combinations, less secure work.
 2. **Disclosed/hidden partition (the core decision).** For each operator, apply convention #4
    greedily: **route `Disclosed` if every operand is a global IRI or a source-declared-public
@@ -285,14 +288,13 @@ downstream MPC protocol.
   pipeline's existing mechanism: the disclosed-key join independently re-checks the join key, and
   the differential-vs-union-store anchor catches a wrong result. The proposed generalisation: the
   *eventual* collaborative proof (the gated, audit-pending step — `proof.rs` is honestly a
-  `NotYetImplemented` stub) binds the result to `Eval_PAG(Q, D)` over the *actual* sources, so a
-  plan that drops or mis-routes a source yields a proof that fails to verify, not a forged accept.
-  **Until that proof lands and is audited, the soundness claim is NOT met** — see §6. `sq-1fo4` has
-  since landed the *canonicalisation* half of that generalisation (`commit_plan` /
-  `revalidate_plan`, §8 Phase 5): the plan is now reducible to one canonical public-input word, and
-  a recomputed plan is checked against it fail-closed. That word is **not yet bound into any
-  proof**, so it is a transcript-integrity check that a malicious planner passes trivially — C-A
-  stays *designed, not delivered*.
+  `NotYetImplemented` stub) binds the result to the query over the graphs of **every holder on the
+  roster**, so a run that left a source out has no valid proof. A proof relative to the *plan* would
+  not do: it would accept a plan that dropped a source (§9 Q3).
+  **Until that proof lands and is audited, the soundness claim is NOT met** — see §6. What exists is
+  weaker (§8 Phases 5a and 5b): every holder and the verifier recompute the plan, and its digest is
+  part of what the holders sign. That shows which plan they accepted, not that they followed it, so
+  C-A stays *designed, not delivered*.
 - **C-B (leakage under an untrusted plan).** Discharged by the §4.3-pass-3 dual ratification:
   the disclosure decision belongs to the data owners and the verifier, not the planner. A
   dishonest planner can at most propose an over-disclosing route, which a holder's fail-closed
@@ -358,9 +360,8 @@ load-bearing caveats that this record does not weaken:
   cost center") is the *published-literature* anchor (ORQ), cited as such — not a sparq
   measurement. No work-box timing appears here; sparq's own numbers for any of this do not exist
   yet and the work-box is non-canonical regardless.
-- **B7 authorisation and Z2 char-set source pruning are reserved, not designed.** The privacy
-  descriptor (§4.2) names the hooks; their full design (SAFE-style WAC/ACP-aware skipping; the
-  char-set miner reuse) is out of scope and stays `ambiguous-ask-user`.
+- **B7 authorisation is out of scope** (§9 Q4). Z2 char-set source pruning: only what Phase 6
+  lists has landed.
 
 ---
 
@@ -380,8 +381,8 @@ tested today; it simply does not *claim* soundness/attestation until the proof +
 
 Sequencing intent: build the **descriptor + greedy-partition + envelope** core first (it is
 useful immediately and unblocks the demo's generalisation), defer the **untrusted-plan
-re-validation** until it can ride the collaborative proof, and treat **B7 authorisation** as a
-later, separately-scoped step.
+re-validation** (now split by §9 Q3 into a signed step and a proof step), and leave **B7
+authorisation** to the holder side (§9 Q4).
 
 ---
 
@@ -391,20 +392,19 @@ Ordered by leverage / dependency. Each is opt-in (`fedplan-mpc` feature), touche
 lean core nor the audit posture, and is differentially testable against the existing
 four-flatmates pipeline.
 
-> **Status as of 2026-08-01** (issue #755 greenlight — see the decision log at the top).
-> **LANDED:** Phases 1 (`sq-2q1x`), 2 (`sq-fix4`), 3 (`sq-i1wh2`), 4 (`sq-pwr.2`),
-> 6 (`sq-pwr.3` + `sq-xkrt`), in `crates/sparq-fedplan-mpc/`. **PARTLY LANDED:** Phase 5
-> (`sq-1fo4`) — its *canonicalisation* half only; the **soundness** half stays audit-gated on
-> `sq-qhy4` / `sq-9hrn` and on §9 Q3, and nothing in it may be presented as sound.
-> **NOT STARTED:** Phase 7 (needs the §9 Q4 decision). Per-phase annotations below.
+> **Status as of 2026-12-24.**
+> **LANDED:** Phases 1 (`sq-2q1x`), 2 (`sq-fix4`), 3 (`sq-i1wh2`), 4 (`sq-pwr.2`), 5a (`sq-1fo4`),
+> 5b (#4853), 6 (`sq-pwr.3` + `sq-xkrt`), in `crates/sparq-fedplan-mpc/`.
+> **NOT STARTED:** Phase 7 (holder-side access control). It is decided and can be built.
+> **BLOCKED:** Phase 5c (proof), on a proof and on the audits `sq-qhy4` / `sq-9hrn`. Nothing in Phase 5 may be presented as sound before 5c. Per-phase annotations below.
 
 1. **Phase 1 — `sparq-fedplan-mpc` crate skeleton + privacy descriptor.** **[LANDED — `sq-2q1x`]** Off-by-default opt-in
    crate depending on `sparq-fedplan` + `sparq-mpc`; define `SourcePrivacyDescriptor`
    (private-term set, attestation key id, reserved authorisation field) with default-deny
    semantics. Dependency-boundary proof (default build pulls neither into the other). *(P2)*
 2. **Phase 2 — source-selection adapter.** **[LANDED — `sq-fix4`]** Wrap `sparq-fedplan::select_sources` to consume the
-   privacy/authorisation descriptor and prune non-participating / unauthorised sources; surface
-   the candidate set. *(P2, depends Phase 1)*
+   privacy descriptor and prune sources that declare non-participation; surface the candidate set.
+   *(P2, depends Phase 1)*
 3. **Phase 3 — disclosed/hidden routing pass.** **[LANDED — `sq-i1wh2`]** The policy-parameterised greedy partition (§4.3
    pass 2) emitting `Vec<OperatorRouting>` + a `FederatedQuery`; default mode = disclose
    global-IRI operands, strict mode = honour per-source "hide even public" marks. Differential
@@ -414,36 +414,29 @@ four-flatmates pipeline.
    envelope; each holder's fail-closed private-column re-check; verifier-side envelope acceptance
    policy. Negative tests: a plan that tries to disclose a private term is rejected by the
    holder; an over-leaking envelope is rejected by the verifier. *(P2, depends Phase 3)*
-5. **Phase 5 — untrusted-plan soundness re-validation (gated).** **[CANONICALISATION HALF LANDED
-   — `sq-1fo4`, `crates/sparq-fedplan-mpc/src/binding.rs`; the SOUNDNESS HALF REMAINS BLOCKED]**
-   Bind the produced plan to the
-   eventual collaborative proof so a dropped/mis-routed source yields a verification failure, not
-   a forged accept. **BLOCKED** on `proof.rs` ceasing to be a stub AND the external audit
-   (sq-qhy4) + collaborative coZK re-audit (sq-9hrn) — do NOT present as sound until then. *(P3,
-   depends Phase 4 + the audit gates)*
-
-   **What `sq-1fo4` landed, and what it deliberately did not.** The phase splits in two, and only
-   one half depends on the gates. The *canonicalisation* half — reducing the produced plan to a
-   single canonical word a proof could later commit to — depends on nothing that is blocked, and
-   is the move `sq-34ml` already made for the M4-v1 freshness binding ("scoping + layout only,
-   still hard-gated on the ZK foundation"). So it landed: `commit_plan` folds the Phase-2
-   per-pattern source assignment, the Phase-3 disclosed/hidden route and the Phase-4 declared
-   participation set into a domain-separated `PlanCommitment` whose `plan_digest()` is a
-   `sparq_mpc::FieldWord` — the estate's public-input word — and `revalidate_plan` fails closed
-   against an independently recomputed commitment, naming the **dropped source** or **re-routed
-   operator** rather than reporting a bare digest mismatch. It binds plan *content*, not the
-   planner's enumeration order, and excludes `estimated_cardinality` (a cost estimate, not plan
-   semantics).
-
-   **This does NOT discharge C-A and is not presented as doing so.** The out-of-circuit check is a
-   *canonicality + transcript-integrity* measure and defends against nothing a **malicious**
-   planner does: the planner computes the plan *and* its commitment, so one that drops a source
-   simply commits to the plan it actually ran and the check passes. What it catches is *accidental*
-   divergence — a plan mutated between ratification and execution, a planner/verifier disagreement,
-   a truncating transport. The half that *would* discharge C-A is `bind_plan_to_proof`, which
-   carries its real signature and returns `SeamError::Deferred` naming every gate: there is no
-   collaborative proof to bind to, and sq-qhy4 / sq-9hrn are pending. **Nothing in this phase may
-   be presented as sound until that step lands and the audits clear.**
+5. **Phase 5 — untrusted-plan re-validation.** Three steps. §9 Q3 gives the design.
+   - **5a — canonical plan commitment.** **[LANDED — `sq-1fo4`,
+     `crates/sparq-fedplan-mpc/src/binding.rs`]** `commit_plan` folds the per-pattern source
+     assignment, the disclosed/hidden route, the predicates that each operator reads (those of
+     hidden operators since 5b) and the participation set into a `PlanCommitment` whose
+     `plan_digest()` is one `sparq_mpc::FieldWord`. It binds plan *content*, not enumeration order,
+     and excludes `estimated_cardinality`. `revalidate_plan` compares it with a recomputed
+     commitment and names the dropped source or re-routed operator. **This does not discharge
+     C-A.** A planner that drops a source commits to the plan it ran. Only a party that recomputes
+     the plan itself notices.
+   - **5b — signed binding.** **[LANDED — #4853,
+     `crates/sparq-fedplan-mpc/src/signed_plan.rs`]** The plan digest and the descriptor digest are
+     in the run terms; holders and verifier recompute both with `accept_plan`. Tests
+     (`tests/signed_plan.rs` there): a dropped source, a re-routed operator, a changed descriptor
+     and a changed hidden operand are each refused before an input is shared; two holders given
+     different plans refuse each other's commitments; a verifier with its own plan rejects a
+     response made under another one; a plan that names a source outside the roster is refused; an
+     unplanned signed run gives the same digests as before; a plan that does not describe the run is
+     refused. *(P3, depends 5a)*
+   - **5c — binding in the proof.** **[BLOCKED** on `proof.rs` ceasing to be a stub, on the
+     external audit (`sq-qhy4`) and on the coZK re-audit (`sq-9hrn`)**]** The proof's statement is
+     about the query and all committed graphs of the roster. `bind_plan_to_proof` returns
+     `SeamError::Deferred` until then. *(P3, depends 5b)*
 6. **Phase 6 — FedUP-style result-aware source-combination pruning.** **[LANDED — `sq-pwr.3`
    (Rule C1) + `sq-xkrt` (Rule C2, the quotient-summary rule); the value-overlap prune remains
    deliberately DECLINED as not recall-safely expressible from the public summary — see the
@@ -465,19 +458,20 @@ four-flatmates pipeline.
    `route_live_combinations` enumerates the combinations that survive and feeds only those to the
    Phase-3 routing. The cost win itself still needs an executor that works per combination:
    `sparq-mpc`'s pipeline takes one routing for the whole query. *(P3, depends Phase 2)*
-7. **Phase 7 — B7 authorisation hook (WAC/ACP-aware source skipping).** **[NOT STARTED —
-   needs the §9 Q4 decision; only the reserved `participates` field exists (Phase 1), which
-   Phase 2 reads as a bare participation flag, NOT as access control]** Design + wire the
-   reserved authorisation field to SAFE-style per-source access control. Separately scoped;
-   `ambiguous-ask-user`. *(P3, depends Phase 1; needs maintainer decision)*
+7. **Phase 7 — holder-side access control (was: B7 source skipping).** **[NOT STARTED]** An
+   adapter that lets an MPC holder evaluate over the authorised view of a `sparq-solid` store for
+   an authenticated requester (§9 Q4). It lives outside `sparq-fedplan-mpc`. Tests: the plan, the
+   roster and the message sizes are the same for a holder that authorises everything and one that
+   authorises nothing; the result equals the plain query over the union of authorised views; an
+   unauthenticated requester sees an empty view. *(P3)*
 
 ---
 
-## 9. Open questions for the maintainer
+## 9. Questions and decisions
 
-*Q1 and Q2 were the two choices [#755](https://github.com/sparq-org/sparq/issues/755) held the build
-on; both are **RESOLVED** (full rationale + code evidence in the decision log at the top of this
-record). **Q3 and Q4 are still OPEN.***
+*Q1 and Q2 were settled with [#755](https://github.com/sparq-org/sparq/issues/755), Q3 and Q4 with
+[#4853](https://github.com/sparq-org/sparq/issues/4853). Q3 is implemented except for its proof step
+(§8 Phase 5c). Q4 is a decision about design, and no code implements it yet.*
 
 1. ~~**Crate vs feature granularity.**~~ **RESOLVED (#755): the STANDALONE CRATE.**
    `sparq-fedplan-mpc` is its own `publish = false` workspace member, additionally gated behind
@@ -493,34 +487,132 @@ record). **Q3 and Q4 are still OPEN.***
    the default policy** (`RoutingPolicy::Default`, the cheap demo-matching route) and lose it
    under `RoutingPolicy::Strict`, the §5 "hide even a public term" knob. Either way the leakage
    envelope declares the result and Phase 4's dual ratification lets a holder veto it.
-3. **OPEN — where does the untrusted-plan re-validation (Phase 5) actually bind?** It depends
-   entirely on the shape the collaborative proof takes when `proof.rs` is built — so Phase 5 is
-   genuinely blocked on a design that does not yet exist, and may need its own record then. Is
-   deferring it still the right call? (Phases 1–4 + 6 have since landed *without* the binding
-   sketched, so the question is now whether to sketch it before Phase 5 starts, and whether any
-   of the landed plumbing needs to change to accommodate it. It also stays gated on `sq-qhy4` /
-   `sq-9hrn` regardless of the answer.)
+3. ~~**Where does the untrusted-plan re-validation bind?**~~ **DECIDED: in the run terms** (§9.1).
+4. ~~**B7 scope.**~~ **DECIDED: out of scope; the holder applies its own policy** (§9.2).
 
-   **Partial answer from `sq-1fo4` — the *what* is settled, the *where* is not.** Building the
-   canonicalisation half surfaced that the two sub-questions are separable. **What** must be bound
-   is now fixed and implemented: the per-pattern source assignment (a *dropped* source perturbs
-   it), the per-operator disclosed/hidden route (a *mis-routed* operator perturbs it), and the
-   declared participation set. Binding the per-pattern assignment — not merely the flat
-   participation set — turned out to be load-bearing: moving a source from one pattern to another
-   leaves the participation set identical while changing the plan's meaning entirely. **No landed
-   plumbing needed to change** to accommodate this; `commit_plan` reads the existing Phase-2/3/4
-   outputs unmodified, which is itself a useful negative result.
+### 9.1 Q3 — where the plan binds
 
-   **Where** it attaches remains genuinely open and is the part still waiting on the proof's shape.
-   `bind_plan_to_proof`'s signature *proposes* `sparq_mpc::FederatedStatement` — its M4-v1
-   public-input layout already carries the analogous `query_digest` / `key_set_digest` words, so a
-   plan word would sit naturally beside them — but that is a proposal for the maintainer, not a
-   decision, and taking it would mean extending a byte layout `sq-34ml` deliberately pinned. **That
-   layout was NOT touched.** The maintainer's call: accept the `FederatedStatement` attachment
-   point (and schedule the layout extension), or defer the *where* to its own record once the proof
-   exists.
-4. **OPEN — B7 scope.** Is access-control-aware source skipping in-scope for this track at all,
-   or does it belong with `sparq-solid` (WAC/ACP) and only *reference* this seam? (Phase 1's
-   reserved `participates` field exists as the seam's placeholder and Phase 2 reads it as a bare
-   participation flag; nothing interprets an access-control policy, and nothing will until this
-   is decided.)
+**Terms.** The *roster* is the verifier's list of holders and their public keys. The *run terms*
+(`RunTerms`, `sparq-mpc/src/signed_outcome.rs`) are the challenge, the query digest and the roster.
+Every input commitment and every signature covers their digest.
+
+**What a signed run gives without a plan.** `run_federated_signed` signs the query text, the threshold, the
+join variable, the key-set, the results and one input commitment per holder. A verifier with its own
+roster notices a missing holder (`BindingError::MissingHolder`). The routing, the assignment of
+patterns to sources and the descriptors are not signed (`verify_signed_response` says so for the
+routing). The signatures are evidence for an audit, not a proof.
+
+**Alternatives.**
+
+| | Where the plan digest goes | Assessment |
+|---|---|---|
+| A | A new word in `FederatedStatement` (what `bind_plan_to_proof` proposes) | Changes a layout that is pinned on purpose, and has no effect until a proof exists. |
+| B | A new field of `RunTerms` | Works today, but changes the format of all run terms. Gains nothing over C. |
+| **C** | **A public parameter of `query_digest`** | **Chosen.** The function already takes such parameters. The query word is in the run terms and in `FederatedStatement`, so signatures cover the plan now and a proof would later, with no change to either format. |
+| D | Nowhere. A proof about query, roster and committed graphs does not need the plan. | Right for soundness, and adopted for 5c. Not enough alone: the plan decides what is *disclosed*, and an audit must see which plan the holders accepted. |
+
+**What is bound.** Two words, each with its own domain tag, added after the existing parameters:
+
+- the **plan digest**, `PlanCommitment::plan_digest()`;
+- a **descriptor digest** over the source and privacy descriptors that the plan was computed from,
+  and the routing policy. Without it two parties can recompute different plans and not know why.
+
+The query text is already in the query digest. The plan digest refers to patterns only by number,
+so neither word is meaningful without the other.
+
+**Who checks, and against what.**
+
+1. *Each holder, before it commits to an input.* It computes the plan from the query text, the
+   published descriptors and the policy. It requires `revalidate_plan` to return `Bound` against the
+   planner's claim and applies its own disclosure policy (`ratify_envelope`). It checks that there
+   is one descriptor for each holder on the roster and none for anyone else, and that the plan
+   reads the private input of each of them. It builds the run terms from **its own** digests.
+2. *Holders against each other.* If the planner gave them different plans, their terms differ, and
+   `accept_commitments` refuses the other commitments (`BadSignature`). This happens before
+   anything is shared.
+3. *The verifier.* It recomputes the plan from its own query, descriptors and roster, builds the
+   terms, and verifies. It never takes a digest from the planner or the response.
+
+A holder that may not see the others' descriptors can check only its own part. The verifier's check
+then carries the rest.
+
+**What this does and does not give.** With 5b, a planner cannot make honest parties accept
+different plans, or a plan that differs from the one they recompute. The signatures show that the holders
+*accepted* the plan, not that they *followed* it. A source with a false descriptor, or one that omits
+rows, is not detected. Leaving out a source that the descriptors make a candidate is.
+
+**What 5c must prove.** The result is the answer to the query over the graphs committed by *every*
+holder on the roster. A source that the plan skips must be shown to contribute nothing, or take
+part. "The result follows from plan P" is too weak, because P may have dropped a source. The plan
+words stay in the statement for the disclosure check.
+
+**How 5b is built.** `signed_outcome.rs` and `federated_binding.rs` have no code change.
+
+- `sparq-mpc/src/pipeline.rs`: `FederatedQuery` has a field `public_parameters`. `signed_run_terms`,
+  `run_federated_signed`, `verify_signed_response` and `audit_signed_response` all read the query,
+  so none of them can leave the parameters out and no signature changed. Without parameters the
+  digests stay the same.
+- `sparq-fedplan-mpc/src/signed_plan.rs`: `plan_query` computes the plan, and `accept_plan` makes the
+  checks above and returns the two words. The descriptors must match the roster one to one. A
+  holder also passes its *own* two descriptors, which must say the same as the published ones.
+  Otherwise a planner that shows everybody the same changed descriptor could keep that holder out.
+- *Descriptor encoding.* Sorted by source, with every list preceded by its length. The floating-point
+  numbers are average multiplicities, encoded as the bits of the `f64`. NaN and infinities are
+  refused, and `-0.0` counts as `0.0`. Left out are the authorities, which follow from the other
+  fields, and an explicit mark `Private`, which means the same as no mark.
+- *Hidden operands.* `commit_plan` takes the operators and covers the predicates of hidden ones, under
+  version 2 of the domain tag. The leakage envelope does not declare these. So the commitment and its
+  digest are for parties that have the query, not for publication: the digest has no random part, and
+  an outsider could test guesses against it.
+- *The run.* The pipeline takes no plan and routes its operators in a fixed way,
+  `sparq_mpc::federated_routing`. The parties pass it as `PlanInputs::run_routing`, and a plan that
+  routes an operator differently is refused. The pipeline sums one fixed predicate,
+  `sparq_mpc::FEDERATED_PRIVATE_INPUT`, over all holders on the roster. A plan is refused if a hidden
+  operator reads something else, or if a holder on the roster is no candidate for that predicate.
+- *Limits.* The patterns and operators are derived from the query text by
+  the caller, and nothing compares them with it.
+- The combinations that `route_live_combinations` selects are not in the commitment. The pipeline
+  does not use them today. Once an executor does, they must be committed or recomputed.
+- `bind_plan_to_proof` stays deferred. In 5c it compares the recomputed query word with the
+  statement's `query_digest`, instead of adding a word.
+
+### 9.2 Q4 — access-control-aware source skipping
+
+**The question.** SAFE (Khan et al., *J. Biomedical Semantics* 8:5, 2017) skips sources that the user
+may not read, before the query is sent. Solid has two policy languages for this, WAC and ACP, and
+`sparq-solid` evaluates both. Should the planner here do the same?
+
+**Why it is not harmless.** An authorisation decision is itself information. "Holder B refuses this
+requester" can show that B has a record about someone and restricts it. A skipped source is visible
+in the participation set of the plan, in the list of pruned sources and their reasons, and in the
+roster. The planner is untrusted (C-B), so it is the wrong party to learn it.
+
+**Alternatives.**
+
+| | Who evaluates the policy | Who learns the decision | Assessment |
+|---|---|---|---|
+| A | The planner, as in SAFE | Planner, and everyone who sees the plan. The policies too, which can name people and groups. | Rejected. |
+| B | The holder, which publishes yes or no | Everyone who sees the plan | Allowed only as the holder's deliberate choice (`participates = Some(false)`). Never derived automatically from a policy. Saves work. |
+| **C** | **The holder, which takes part in any case** | **Only the holder, except for what the result shows** | **Chosen.** Costs the work that skipping would save. |
+| D | The parties, under MPC | Nobody | Not needed. A holder knows its own policy, so there is no private input to combine. |
+
+**Decision.** Access control is out of scope for `sparq-fedplan-mpc`. The seam never reads a policy
+and gets no dependency on `sparq-solid`. The policy is evaluated on the holder's machine, against a
+requester that authenticated *to the holder*, not one that the planner names. `sparq-solid` already
+has the needed form: `PodStore::view_for` gives a view in which a forbidden graph looks the same as an
+absent one, and an unknown session sees nothing. The holder then evaluates its part of the query over
+that view. A holder that authorises nothing contributes an empty or neutral input.
+
+**What still leaks.**
+
+- The result. An empty join can tell the requester that some holder contributed nothing.
+- Row counts, wherever an operator discloses them. They must be padded or accepted in the leakage
+  envelope.
+- Descriptors that a holder tailors to one requester. Published descriptors must be the same for
+  every requester.
+
+**What it needs** (Phase 7, not started). `sparq-mpc`'s `Holder` owns a whole graph and has no notion
+of a view, so an adapter is needed. A holder without a private row makes `share_private_input` return
+an error today, and gives `share_private_inputs` a shorter input. Either would show the refusal. Each
+operator needs a rule for a neutral input of fixed size. A response must always state that it covers
+only data that each holder authorises, whether or not anything was withheld.

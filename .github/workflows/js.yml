@@ -8,52 +8,27 @@
 # this lane caught a real regression (PR #922's undeclared-npm-dep break, surfaced as a
 # red main and fixed in #953 / sq-fvz8). The old "Informational CI" header was stale.
 #
-# WHY a `pull_request` trigger (sq-5lof): js.yml USED to trigger on `push: branches:[main]`
-# ONLY, so the gating `js` check never ran on a PR — it only went green/red AFTER merge to
-# main. That is exactly how #922's regression reached main undetected (no PR-time js
-# validation). The `pull_request` trigger below validates the `js` gate BEFORE merge.
-#
-# SCOPE: PRs that touch the js/wasm/package surfaces (paths below) — a docs-only or pure-
-# Rust-engine PR skips this lane. This keeps the heavy wasm-pack + full-workspace install
-# off unrelated PRs. It is NOT a `merge_group` lane, matching
-# site-e2e.yml / gui.yml. The unfiltered `push: branches:[main]` trigger is KEPT for
-# post-merge cover on every main push (this is the leg #953 fixed — left untouched).
+# POST-MERGE, except the two ZK packages: their `verify` decides whether a proof is
+# accepted, so a pull request that edits one runs that package's tests before it merges.
+# The heavy wasm-pack build plus the full-workspace npm install is one of this repo's
+# larger runner claims, and only `ci-fast` gates a merge, so this lane runs on the
+# unfiltered `push: branches:[main]` (every main push, no paths filter that could let a
+# change through unexamined) and on `workflow_dispatch` for a branch. A red main run
+# opens this lane's issue through .github/workflows/nightly-alerts.yml, and
+# `scripts/main_health.py` reports it, so #922's regression class is still caught —
+# after the merge, not before it. Run it on a branch by hand before merging a js/wasm
+# change.
 name: js
 
 on:
   pull_request:
-    # + ready_for_review so the un-draft moment re-runs this lane.
-    types: [opened, synchronize, reopened, ready_for_review]
-    # The surfaces that can affect the js build/test: the js package itself, the npm
-    # workspace members + root lockfile/manifest it installs from (the #953 root install),
-    # every sparq-*-wasm crate the build compiles (sparq-wasm + reason/rsp/shacl/text/dl-wasm),
-    # and this workflow file. A pure-Rust-engine or docs-only PR matches none of these.
-    # Include sparq-lws-core and the shared Accept code it compiles for wasm32. Other crates
-    # with target-specific dependencies are matched on their manifests only, so a wasm-only
-    # dependency change runs this lane without every engine source edit doing so.
     paths:
-      - "js/**"
-      - "packages/**"
-      - "crates/sparq-wasm/**"
-      - "crates/sparq-*-wasm/**"
-      - "crates/sparq-lws-core/**"
-      - "crates/sparq-core/src/accept.rs"
-      - "crates/sparq-core/src/accept/**"
-      - "crates/sparq-zk-query/**"
-      - "crates/sparq-merkle-suite/**"
-      - "crates/sparq-engine/Cargo.toml"
-      - "crates/sparq-forms/Cargo.toml"
-      - "crates/sparq-shacl/Cargo.toml"
-      - "crates/sparq-reason-dl/Cargo.toml"
-      - "package.json"
-      - "package-lock.json"
-      - "site/package.json"
-      - "gui/app/package.json"
-      - "gui/e2e/package.json"
-      - "gui/e2e-playwright/package.json"
-      - ".github/workflows/js.yml"
+      - 'js/zk-query/**'
+      - 'js/zk-result/**'
+      - 'js/zk-shared/**'
   push:
     branches: [main]
+  workflow_dispatch:
 
 # Least-privilege default (Scorecard TokenPermissions): this gating
 # build/test job only reads the repo; grant nothing more. Jobs needing writes opt in per-job.
@@ -65,49 +40,23 @@ permissions:
 # site-*). No merge_group trigger exists here, so this can never cancel a
 # merge_group run.
 concurrency:
-  group: js-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: js-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  # The publish jobs run `npm ci` with npm >= 11.5.1 (the trusted-publishing floor), which
-  # refuses a package-lock.json that cannot satisfy every manifest, optional dependencies
-  # included; the npm bundled with Node 22 here did not. v0.1.7's npm publish failed on exactly
-  # that. Every PR that touches an npm workspace manifest or the lock (a release version PR
-  # always does) runs this with the publish npm, so the tagged tree is known to install before
-  # it is tagged.
-  npm-lock:
-    name: npm ci with the publish npm
-    # Off draft PR heads, like the js job: ready_for_review runs it on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-      - name: Pin npm CLI >= 11.5.1 (same floor as publish.yml)
-        run: |
-          npm install -g 'npm@^11.5.1'
-          npm --version
-      # --dry-run still validates the lock against every workspace manifest, without downloads
-      # or lifecycle scripts. js/ is where publish.yml's npm job installs from.
-      - name: npm ci (repo root and js/)
-        run: |
-          npm ci --dry-run --ignore-scripts
-          cd js && npm ci --dry-run --ignore-scripts
-
   js:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-6' || format('{0}-js', github.run_id) }}
+      queue: max
+    env:
+      WASM_BUNDLE_TOOLS: ready # .github/actions/wasm-bundle: this job installs the tools itself
     defaults:
       run:
         working-directory: js
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
@@ -130,6 +79,21 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+
+      # The publish jobs run `npm ci` with npm >= 11.5.1 (the trusted-publishing floor), which
+      # refuses a package-lock.json that cannot satisfy every manifest, optional dependencies
+      # included; the npm bundled with Node 22 here did not, and v0.1.7's npm publish failed on
+      # exactly that. Every PR that touches an npm workspace manifest or the lock (a release
+      # version PR always does) runs this, so the tagged tree is known to install before it is
+      # tagged. --dry-run still validates the lock against every manifest, without downloads or
+      # lifecycle scripts. js/ is where publish.yml's npm job installs from.
+      - name: npm ci with the publish npm (repo root and js/)
+        working-directory: .
+        run: |
+          publish_npm() { npx --yes 'npm@^11.5.1' "$@"; }
+          publish_npm --version
+          publish_npm ci --dry-run --ignore-scripts
+          cd js && publish_npm ci --dry-run --ignore-scripts
 
       # PR #3511 review finding 5: the redundant second cargo cache was
       # REMOVED. The Swatinem/rust-cache above (shared-key: site-wasm) already caches
@@ -166,6 +130,31 @@ jobs:
         with:
           version: v0.15.0
 
+      # Every bundle the packages below ship, from the exact content cache or built here. A push that
+      # changes nothing a bundle is made of does not compile it again.
+      - uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: web
+      # sq-jpki — @sparq/client re-exports the wasm-pack GENERATED `Store` surface from the TRACKED
+      # copy `packages/sparq-client/src/generated/sparq_wasm.d.ts`. Assert that copy is
+      # BYTE-IDENTICAL to the bundle's, so a binding change that was not re-synced
+      # (`npm run sync:wasm-types`) fails here instead of drifting from the engine.
+      - name: "@sparq/client tracked wasm d.ts byte-identical to the built one"
+        working-directory: packages/sparq-client
+        run: npm run check:wasm-types
+      - uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: node
+      - uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: dl
+      - uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: eye
+      - uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: lws
+
       # sq-fvz8: install the FULL workspace from the repo ROOT, not just the
       # `js/` member. The cross-language Solid differential oracle (test/solid-differential
       # .test.mjs, PR #922) imports n3 / @solid/acl-check / @solidlab/policy-engine / rdflib,
@@ -177,7 +166,10 @@ jobs:
       # gate. A root install hoists them into the workspace node_modules where the test (and
       # the `js`-member build) both resolve them. js/package.json is untouched, so the
       # published-client SBOM stays clean (runtime tree = {fzstd} only).
-      - name: Install npm dependencies (full workspace, from repo root)
+      #
+      # This install is also the build of dist/: `prepare` of js/ and packages/eyereasoner-compat
+      # runs what a git-pinned install does, minus the bundles already in place.
+      - name: Install npm dependencies (full workspace, from repo root) and build
         working-directory: .
         run: |
           npm ci
@@ -204,9 +196,6 @@ jobs:
           NODE
           git diff --exit-code -- package-lock.json gui/app/package.json site/package.json
 
-      - name: Build (wasm-pack + tsc)
-        run: npm run build
-
       - name: Test (node --test)
         run: npm test
 
@@ -222,30 +211,27 @@ jobs:
           npm run typecheck
           npm test
 
-      # sq-ohnj1 (#1499): the eye-js migration package. Build its wasm bundle
+      # sq-ohnj1 (#1499): the eye-js migration package. The install above built its wasm bundle
       # (crates/sparq-reason-wasm) + tsc + the classic-`<script>` IIFE bundle (
-      # sq-xqchl.3, esbuild), run the eye-js socrates acceptance + overload/stub + IIFE suite,
+      # sq-xqchl.3, esbuild); run the eye-js socrates acceptance + overload/stub + IIFE suite,
       # and verify the tarball ships dist/ + the wasm engine. wasm-pack is installed above.
-      - name: eye-js compat package (build + test + guardrail)
+      - name: eye-js compat package (test + guardrail)
         working-directory: packages/eyereasoner-compat
         run: |
-          npm run build
           npm test
           npm run check:package
 
       # sq-6xasp.11 (epic sq-6xasp): the @sparq-org/solid-server package — a local-dev
-      # Solid/LDP pod backed by the sparq-lws wasm handler. Build the wasm bundle
-      # (crates/sparq-lws-wasm, matched by the `crates/sparq-*-wasm/**` paths filter above) with
-      # the same wasm-pack installed earlier in this job, then run the package's node:test suite
+      # Solid/LDP pod backed by the sparq-lws wasm handler, whose bundle
+      # (crates/sparq-lws-wasm) is among those provided above. Run the package's node:test suite
       # (http/auth/server/oidc, including the npx spin-up round-trip in server.test.mjs). The wasm
-      # build MUST precede `npm test`: src/index.js statically imports ../wasm/sparq_lws_wasm.js,
+      # bundle MUST precede `npm test`: src/index.js statically imports ../wasm/sparq_lws_wasm.js,
       # so server.test.mjs / oidc.test.mjs (which `import { startSolidServer } from '../src/index.js'`)
       # fail module resolution without the built wasm/ tree. sq-hcy7c also checks the
       # exact dry-run tarball file list so neither the allowlist nor the artifact can regress.
-      - name: solid-server package (build wasm + node:test + package guardrail)
+      - name: solid-server package (node:test + package guardrail)
         working-directory: packages/solid-server
         run: |
-          npm run build:lws-wasm
           cargo build --locked -p sparq-lws-core --features authn-saml
           SPARQ_NATIVE_TEST_BINARY="$GITHUB_WORKSPACE/target/debug/sparq-lws-core" npm test
           npm run check:package
@@ -254,6 +240,8 @@ jobs:
       # `files` allowlist intact, and the packed tarball actually ships dist/ + wasm/
       # + the `--target nodejs` CommonJS engine in wasm-node/ (sq-2hk).
       - name: Package guardrail check
+        env:
+          SPARQ_PACK_BUILT: "1" # dist/ and the bundles are this commit's: do not build them again
         run: npm run check:package
 
       # Both targets are built from the same crate + feature set (the glue differs,
@@ -264,11 +252,13 @@ jobs:
 
   zk-result:
     name: successful-result Node package
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-zk-result', github.run_id) }}
+      queue: max
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -279,24 +269,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           targets: wasm32-unknown-unknown
-      - name: Install pinned binding generator
-        run: |
-          bindgen_version="$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock", "rb"))["package"] if p["name"] == "wasm-bindgen"))')"
-          cargo install wasm-bindgen-cli --version "=$bindgen_version" --locked -j 2
+      - uses: ./.github/actions/wasm-bindgen
       - name: Install pinned package dependencies
         run: npm ci --prefix js/zk-result --ignore-scripts
       - name: Build host bindings and fetch pinned CRS
         run: node js/zk-result/scripts/build.mjs
       - name: Exercise the bundled package without network access
-        run: python3 js/zk-result/scripts/offline.py node --test --test-concurrency=1 js/zk-result/test/*.test.js js/zk-result/scripts/build-circuits.test.mjs
+        run: python3 js/zk-result/scripts/offline.py node --test --test-concurrency=4 js/zk-result/test/*.test.js js/zk-result/scripts/build-circuits.test.mjs
 
   zk-query:
     name: authenticated-query Node package
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-3' || format('{0}-zk-query', github.run_id) }}
+      queue: max
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -307,10 +296,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           targets: wasm32-unknown-unknown
-      - name: Install pinned binding generator
-        run: |
-          bindgen_version="$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock", "rb"))["package"] if p["name"] == "wasm-bindgen"))')"
-          cargo install wasm-bindgen-cli --version "=$bindgen_version" --locked -j 2
+      - uses: ./.github/actions/wasm-bindgen
       - name: Install pinned package dependencies
         run: npm ci --prefix js/zk-query --ignore-scripts
       - name: Build host bindings and fetch pinned CRS
