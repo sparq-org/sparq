@@ -234,7 +234,7 @@ fn prepare(plan: &Plan, query: &str, source: &str, expected: Option<&Value>) -> 
         .collect::<AnyResult<Vec<_>>>()?;
     quads.sort_by_key(|quad| quad.map(|cell| cell.enc));
     quads.dedup();
-    let data = [CredentialCells { quads }];
+    let data = [CredentialCells::supplied(quads)];
     let mut trace = interp::evaluate(plan, &data, &SuiteEncoder)?;
     let graph = Graph::load_str(source, "ntriples")?;
     match &trace.result {
