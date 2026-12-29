@@ -1065,9 +1065,9 @@ impl<'a, S: MacSource> MacSession<'a, S> {
     ///    about the `v_j`, most of which are secret intermediates.
     /// 4. Form `[σ] = Σ_j χ_j·[m_j] + [m_ρ] − W·[α]` locally. It is
     ///    `Σ_j χ_j·(m_j − α·v_j)`, so `0` in an honest run.
-    /// 5. Open `s·σ` for a fresh random nonzero `[s]` and abort with
-    ///    [`MpcError::MacCheckFailed`] unless it is zero. The mask `s` keeps a failing check
-    ///    from revealing `σ`, which can depend on secret values.
+    /// 5. Open `s·σ` and abort with [`MpcError::MacCheckFailed`] unless it is zero.
+    ///    The fresh mask `s` hides `σ`. A dealer draws it uniformly from the nonzero field
+    ///    elements. Without a dealer the parties draw it uniformly from the whole field.
     ///
     /// Every open here is strict ([`crate::robust::reconstruct_strict`]): any share off the
     /// degree-`t` polynomial aborts. The error-correcting open is not usable for this. At
@@ -1081,11 +1081,11 @@ impl<'a, S: MacSource> MacSession<'a, S> {
     ///
     /// ## What it guarantees, and in which model
     ///
-    /// At most `t` statically corrupted parties with `n ≥ 2t + 1`, authenticated broadcast,
-    /// and a trusted dealer for the inputs, `[[ρ]]`, `[s]`, `[α]` and the re-sharings that
-    /// [`ShamirDealer`] simulates. In that model a corrupted party's power inside a gate is
-    /// to add a value of its choice, independent of the secrets, to the two reduced products
-    /// (Genkin et al., STOC'14). Two things follow:
+    /// Both versions assume at most `t` static corruptions, `n ≥ 2t + 1` and authenticated
+    /// broadcast. [`ShamirDealer`] is trusted with the inputs, masks, key and re-sharings.
+    /// Without a dealer, [`crate::joint_mac`] describes how the parties make these sharings
+    /// and which channels they need. In either model a corrupted party can add a shift
+    /// independent of the secrets to each reduced product (Genkin et al., STOC'14).
     ///
     /// - **A deviation in any gate whose output reaches an opened value, or a wrong share at
     ///   either open of the check, aborts before any of `values` is opened**, except with
@@ -1095,12 +1095,13 @@ impl<'a, S: MacSource> MacSession<'a, S> {
     ///   the honest shares has already learned the values, and the honest parties get
     ///   nothing. Security with abort allows this; it is not fairness.
     ///
-    /// The `3/p` is the sum of:
-    ///
-    /// - `1/p`: the first operand with a nonzero error satisfies `m = α·v` anyway, which
-    ///   means the adversary guessed `α`;
-    /// - `1/p`: the errors are nonzero but `Σ_j χ_j·(m_j − α·v_j) = 0`;
-    /// - `1/p`: the deviation in the `s·σ` reduce hits `−s·σ`, which means it guessed `s`.
+    /// The `3/p` bound holds in both models. A wrong value and MAC agree by chance with
+    /// probability at most `1/p` (a guess at `α`). Otherwise the random combination cancels
+    /// a nonzero error with probability at most `q = 1/p + 2^-128`, allowing for reduction
+    /// of a 128-bit challenge modulo `p`. For nonzero `σ`, a shift in the last reduction
+    /// cancels `s·σ` with probability at most `1/(p−1)` with a dealer and `1/p` without one.
+    /// The latter includes `s = 0`. Together these give at most
+    /// `1/p + (1 − 1/p)·(q + 1/(p−1)) ≤ 3/p`.
     ///
     /// This is a selective abort, not guaranteed output delivery, and the construction has
     /// not been externally reviewed (sq-qhy4). A dealer that deviates, or that shows `α` to a

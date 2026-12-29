@@ -421,6 +421,32 @@ mod tests {
         assert_eq!(bits, (1 << 61) - 1, "some bit is never set in 64 draws");
     }
 
+    #[test]
+    fn a_changed_broadcast_commitment_stops_the_toss_before_reveal() {
+        struct ChangeFirst;
+        impl CoinWire for ChangeFirst {
+            fn commitment(&mut self, party: usize, mut message: Commitment) -> Commitment {
+                if party == 0 {
+                    message[0] ^= 1;
+                }
+                message
+            }
+
+            fn reveal(&mut self, _: usize, _: Seed) -> Option<Seed> {
+                panic!("the first party must refuse to reveal");
+            }
+        }
+
+        let parties = (0..CONTEXT.parties)
+            .map(|i| CoinParty::new(CONTEXT, i, &mut InsecureTestRng::new(i as u64)))
+            .collect();
+        let detail = protocol_error(toss_between(parties, &mut ChangeFirst));
+        assert!(
+            detail.contains("commitment broadcast for party 1"),
+            "{detail}"
+        );
+    }
+
     /// A party that changes its seed after seeing the others' is caught by every verifier.
     #[test]
     fn a_reveal_that_does_not_open_its_commitment_aborts() {

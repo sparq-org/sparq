@@ -514,9 +514,8 @@ impl<'p> JointPlan<'p> {
             .map(|&(i, j)| (position(0, i), position(1, j)))
             .collect();
         // Each side is within the limits; so must the slots be that hold both.
-        let width = sides.iter().map(|s| s.packing.limb_capacity()).sum();
-        check_slot_limbs_cap(width)?;
-        check_joint_work_budget(bound, width, n, t)?;
+        let widths = sides.each_ref().map(|s| s.packing.limb_capacity());
+        check_joint_work_budget(bound, widths, n, t)?;
         Ok(JointPlan {
             pairs,
             bound,
@@ -533,40 +532,44 @@ impl<'p> JointPlan<'p> {
 /// for the MACs of the inputs, the match bits, the selection, and `t + 1` shuffles in a row.
 fn check_joint_work_budget(
     bound: usize,
-    limbs: usize,
+    widths: [usize; 2],
     parties: usize,
     threshold: usize,
 ) -> Result<(), MpcError> {
-    /// More than [`is_zero_bit`] uses for one candidate.
-    const PER_MATCH_BIT: u64 = 80;
-    let work = || -> Option<u64> {
-        let (b, n, t) = (bound as u64, parties as u64, threshold as u64);
-        let row = (limbs as u64).checked_add(1)?;
-        // A Waksman network has at most this many switches.
-        let switches = b.checked_mul(u64::from(b.max(1).next_power_of_two().ilog2()))?;
-        let inputs = b.checked_mul(row)?.checked_mul(2)?;
-        let selection = b.checked_mul(row)?;
-        let matches = b.checked_mul(PER_MATCH_BIT)?;
-        // Every switch moves a row, and its control bit is shared and checked.
-        let shuffles = switches
-            .checked_mul(t + 1)?
-            .checked_mul(row.checked_add(2)?)?;
-        inputs
-            .checked_add(selection)?
-            .checked_add(matches)?
-            .checked_add(shuffles)?
-            .checked_mul(2 * (2 * t + 1))?
-            .checked_mul(n * n)
-    };
-    match work() {
+    let width = widths.iter().sum();
+    check_slot_limbs_cap(width)?;
+    match joint_work(bound, width, parties, threshold) {
         Some(work) if work <= MAX_SLOT_WORK => Ok(()),
         other => Err(MpcError::Protocol(format!(
-            "join without a dealer: B={bound} slots of 1 + {limbs} limbs between {parties} \
+            "join without a dealer: B={bound} slots of 1 + {width} limbs between {parties} \
              parties take up to {} field elements in messages, more than the MAX_SLOT_WORK \
              budget of {MAX_SLOT_WORK}; refusing before anything is shared",
             other.map_or_else(|| "2^64 or more".to_string(), |work| work.to_string()),
         ))),
     }
+}
+
+/// Upper bound on the number of field elements in messages, or `None` on overflow.
+fn joint_work(bound: usize, limbs: usize, parties: usize, threshold: usize) -> Option<u64> {
+    /// More than [`is_zero_bit`] uses for one candidate.
+    const PER_MATCH_BIT: u64 = 80;
+    let (b, n, t) = (bound as u64, parties as u64, threshold as u64);
+    let row = (limbs as u64).checked_add(1)?;
+    // A Waksman network has at most this many switches.
+    let switches = b.checked_mul(u64::from(b.max(1).next_power_of_two().ilog2()))?;
+    let inputs = b.checked_mul(row)?.checked_mul(2)?;
+    let selection = b.checked_mul(row)?;
+    let matches = b.checked_mul(PER_MATCH_BIT)?;
+    // Every switch moves a row, and its control bit is shared and checked.
+    let shuffles = switches
+        .checked_mul(t + 1)?
+        .checked_mul(row.checked_add(2)?)?;
+    inputs
+        .checked_add(selection)?
+        .checked_add(matches)?
+        .checked_add(shuffles)?
+        .checked_mul(2 * (2 * t + 1))?
+        .checked_mul(n * n)
 }
 
 /// One holder's shared rows: a key and the packed payload for each row of [`SidePlan::rows`].
@@ -647,6 +650,11 @@ mod tests {
     use super::*;
     use crate::batched::RowBinding;
     use crate::field::P;
+    use crate::joint_mac::{
+        tests::{record, Event},
+        Step,
+    };
+    use crate::oblivious_join::check_slot_work_budget;
     use crate::partial::HolderId;
     use crate::shamir::{Fault, OpenSite};
     use oxrdf::{Literal, Variable};
@@ -697,6 +705,168 @@ mod tests {
 
     fn keyed(keys: &[&str]) -> RowBinding {
         RowBinding::Keyed(keys.iter().map(|k| k.to_string()).collect())
+    }
+
+    #[test]
+    fn joint_keyed_joins_follow_both_sides_of_each_pair() {
+        let l = ["left", "g", "skip", "g", "h", "g"];
+        let r = ["right", "h", "gap", "g", "g", "g"];
+        let left = input(
+            "a",
+            &[(1, "a"), (7, "b"), (2, "c"), (7, "d"), (9, "e"), (8, "f")],
+            keyed(&l),
+        );
+        let right = input(
+            "b",
+            &[(3, "u"), (9, "v"), (4, "w"), (7, "x"), (8, "y"), (7, "z")],
+            keyed(&r),
+        );
+
+        // Compare whole rows with multiplicity, regardless of the shuffle order.
+        let mut expected = Vec::new();
+        for (i, (x, a)) in left.rows.iter().enumerate() {
+            for (j, (y, b)) in right.rows.iter().enumerate() {
+                if l[i] == r[j] && x == y {
+                    expected.push([a.as_slice(), b.as_slice()].concat());
+                }
+            }
+        }
+        assert_eq!(expected.len(), 6);
+        expected.sort_by_cached_key(|row| format!("{row:?}"));
+        let bound = 10;
+        for n in [3, 4] {
+            let plain = HiddenValueJoin::new(backend(n));
+            let mut source = CoinTossRandomness::new_seeded(n, 17).unwrap();
+            for mut result in [
+                plain.batched_join(&left, &right, bound).unwrap().0,
+                plain
+                    .fully_oblivious_batched_join(&left, &right, bound)
+                    .unwrap()
+                    .0,
+                experimental_tamper_evident_batched_join_through(&mut source, &left, &right, bound)
+                    .unwrap(),
+                experimental_tamper_evident_fully_oblivious_batched_join_through(
+                    &mut source,
+                    &left,
+                    &right,
+                    bound,
+                )
+                .unwrap(),
+            ] {
+                result.rows.sort_by_cached_key(|row| format!("{row:?}"));
+                assert_eq!(result.rows, expected, "n={n}");
+            }
+        }
+    }
+
+    fn packed_width(term: &Option<Term>) -> usize {
+        crate::oblivious_join::packed_term_limbs(term.as_ref().unwrap().to_string().len()).unwrap()
+    }
+
+    #[test]
+    fn joint_joins_share_only_rows_in_candidates() {
+        let long = "x".repeat(100_000);
+        let side = |name: &str, cell, extra| {
+            let mut rows = vec![(0, "unused"); extra];
+            if name == "a" && extra > 0 {
+                rows[0].1 = &long;
+            }
+            rows.push((7, cell));
+            let mut labels = vec![name; extra];
+            labels.push("pair");
+            input(name, &rows, keyed(&labels))
+        };
+        for mode in MODES {
+            for extra in [0, 128] {
+                let left = side("a", "one", extra);
+                let right = side("b", "a longer payload", extra);
+                let expected = [left.rows[extra].1.clone(), right.rows[extra].1.clone()].concat();
+                let mut source = CoinTossRandomness::new_seeded(3, 18).unwrap();
+                let log = record(&mut source);
+                let result = joint_join(&mut source, &left, &right, 1, mode).unwrap();
+                let shared: usize = log
+                    .borrow()
+                    .iter()
+                    .map(|event| match event {
+                        Event::Sharing(Step::Input, None, values) => *values,
+                        _ => 0,
+                    })
+                    .sum();
+                assert_eq!(shared, 2 + expected.iter().map(packed_width).sum::<usize>());
+                assert_eq!(result.rows, [expected]);
+            }
+        }
+    }
+
+    #[test]
+    fn joint_work_bounds_the_sharing_messages() {
+        let wide = "x".repeat(420);
+        let mut largest = 0.0_f64;
+        for n in [3, 4, 5] {
+            for mode in MODES {
+                for bound in [1, 2, 3, 5] {
+                    for cell in ["x", wide.as_str()] {
+                        let left = input("a", &vec![(7, cell); bound], RowBinding::Positional);
+                        let right = input("b", &vec![(7, "y"); bound], RowBinding::Positional);
+                        let width =
+                            packed_width(&left.rows[0].1[0]) + packed_width(&right.rows[0].1[0]);
+                        let mut source = CoinTossRandomness::new_seeded(n, 19).unwrap();
+                        let log = record(&mut source);
+                        let result = joint_join(&mut source, &left, &right, bound, mode).unwrap();
+                        assert_eq!(result.rows.len(), bound);
+                        let values: usize = log
+                            .borrow()
+                            .iter()
+                            .map(|event| match event {
+                                // Each key or mask contribution here is one local draw.
+                                Event::Sharing(Step::Key | Step::Mask, _, 0) => 1,
+                                Event::Sharing(_, _, count) => *count,
+                                Event::Coin => 0,
+                            })
+                            .sum();
+                        let actual = (values * n * n) as u64;
+                        let work = joint_work(bound, width, n, (n - 1) / 2).unwrap();
+                        assert!(
+                            work >= actual,
+                            "{mode:?} n={n} bound={bound} width={width}: {work} < {actual}"
+                        );
+                        if mode == MatchBits::Secret {
+                            largest = largest.max(work as f64 / actual as f64);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(largest <= 6.0, "largest ratio {largest}");
+    }
+
+    #[test]
+    fn joint_work_is_refused_before_the_first_sharing() {
+        let wide = "x".repeat(1200);
+        let left = input("a", &[(7, &wide)], RowBinding::Positional);
+        let right = input("b", &[(7, "y")], RowBinding::Positional);
+        let width = packed_width(&left.rows[0].1[0]) + packed_width(&right.rows[0].1[0]);
+        let bound = 1024;
+        check_slot_work_budget(bound, width, 7, 3).unwrap();
+        assert!(joint_work(bound, width, 7, 3).unwrap() > MAX_SLOT_WORK);
+        for mode in MODES {
+            let mut source = CoinTossRandomness::new_seeded(7, 20).unwrap();
+            let log = record(&mut source);
+            let result = joint_join(&mut source, &left, &right, bound, mode);
+            assert!(log.borrow().is_empty());
+            assert!(matches!(result, Err(MpcError::Protocol(m)) if m.contains("MAX_SLOT_WORK")));
+        }
+    }
+
+    #[test]
+    fn joint_limits_reject_combined_width_and_overflow() {
+        use crate::oblivious_join::{MAX_OUTPUT_BOUND, MAX_SLOT_LIMBS};
+        let half = MAX_SLOT_LIMBS / 2;
+        check_slot_limbs_cap(half + 1).unwrap();
+        let too_wide = check_joint_work_budget(1, [half, half + 1], 3, 1);
+        assert!(matches!(too_wide, Err(MpcError::Protocol(m)) if m.contains("MAX_SLOT_LIMBS")));
+        let overflow = check_joint_work_budget(MAX_OUTPUT_BOUND, [half, half], 64, 31);
+        assert!(matches!(overflow, Err(MpcError::Protocol(m)) if m.contains("2^64 or more")));
     }
 
     /// Two candidates: the first matches, the second does not.

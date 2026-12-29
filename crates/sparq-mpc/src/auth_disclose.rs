@@ -703,10 +703,8 @@ fn auth_bit_decompose_rabbit<S: MacSource>(
 /// check (no separate high-part clause is needed, unlike the wider masked-open
 /// decomposition's `auth_verify_sum_in_range`).
 ///
-/// On violation it returns a fail-closed [`MpcError::Protocol`] (abort) rather than
-/// feeding a truncated decomposition to the comparator; on a TAMPERED zero-test open it
-/// returns [`MpcError::MacCheckFailed`]. Only the uniform-nonzero `v·r` mask product is
-/// opened — the value is never reconstructed.
+/// A failed range test returns [`MpcError::Protocol`]. Only the masked difference `v·r`
+/// is opened. See [`auth_secret_is_zero`] for the error bounds with and without a dealer.
 ///
 /// The zero-test's check also verifies every gate of the decomposition that produced the
 /// bits, before this function reads anything.
@@ -740,36 +738,22 @@ fn auth_verify_value_in_range_rabbit<S: MacSource>(
     Ok(())
 }
 
-/// sq-m4zi/sq-e7ma — **MAC-checked secret zero-test**: returns `true` iff the
-/// AUTHENTICATED `[[v]]` reconstructs to `0`, WITHOUT reconstructing `v`, the
-/// IT-MAC twin of [`crate::compare`] `secret_is_zero` (sq-nx0s). Draw a
-/// fresh NONZERO authenticated mask `[[r]]`, form `[[m]] = [[v]]·[[r]]` via
-/// [`MacSession::auth_mul`] (which carries the sound MAC `[α·m]` — design §2.4), then
-/// **MAC-check `[[m]]` BEFORE its value open is read** ([`MacSession::mac_check_and_open`], §2.5),
-/// and test `m == 0`.
+/// Test whether `v` is zero by opening only `m = v·r`. If `v` is zero, so is `m`.
+/// For nonzero `v`, the product has the same distribution as the fresh mask `r`.
+/// A dealer draws `r` uniformly from the nonzero field elements, so the test is exact.
+/// Without a dealer `r` is uniform over the whole field. The test then gives a false
+/// zero with probability `1/p`.
 ///
-/// Soundness of the disclosure (unchanged from the semi-honest twin): if `v == 0` then
-/// `m == 0` regardless of `r`; if `v != 0` then `v·r` is a UNIFORM NONZERO field element
-/// (nonzero times uniform nonzero), so the open of `m` reveals ONLY the single bit
-/// "was `v` zero?" — nothing about `v`'s magnitude. The nonzero mask is load-bearing: a
-/// zero mask would open `m = 0` even for `v != 0` (a false "in-range"). Both `[[v]]` and
-/// `[[r]]` are operands of the product, so the check verifies both: a mask replaced by a
-/// sharing of `0`, a tampered `v` and a tampered product all abort with
-/// [`MpcError::MacCheckFailed`] before `m` is opened.
+/// In both cases the MAC check covers both factors and the product before it opens.
+/// Its `3/p` error bound is separate from the chance of drawing zero.
 fn auth_secret_is_zero<S: MacSource>(
     session: &mut MacSession<'_, S>,
     v: &AuthenticatedShare,
 ) -> Result<bool, MpcError> {
-    // Fresh authenticated mask [[r]] = ([r], [α·r]). Nonzero is load-bearing: m = v·0 = 0
-    // would falsely report v == 0. A dealer never deals zero; the parties' joint mask is zero
-    // with probability 1/p, whatever a corrupted party contributes (`crate::joint_mac`).
     let auth_mask = session.authenticated_masks(1)?.remove(0);
     // [[m]] = [[v]]·[[r]] — a MAC-carrying multiplication; it records both operands.
     let auth_m = session.auth_mul(v, &auth_mask)?;
-    // MAC-CHECK [[v]], [[r]] and [[m]] BEFORE m is opened — the §2.5 batched check is the
-    // sole detector of a consistent wrong re-sharing at the minimal n = 2t+1.
-    // The value handed back is the one the check covered: m == 0 ⇔ v == 0. v itself is
-    // never reconstructed; m is a uniform nonzero when v != 0 (leaks only "was it zero?").
+    // A check catches a changed mask. A joint mask drawn as zero passes the check.
     let m = session.mac_check_and_open(std::slice::from_ref(&auth_m))?[0];
     Ok(m == Fp::zero())
 }
@@ -788,8 +772,8 @@ fn auth_or<S: MacSource>(
 /// `count` AUTHENTICATED uniform random bits `[[b]] ∈ {0,1}` from the square protocol, the
 /// IT-MAC twin of [`crate::compare`] `square_protocol_random_bit`.
 ///
-/// For each bit: a fresh nonzero authenticated `[[a]]`, its square `[[a²]]` by one
-/// [`MacSession::auth_mul`], the public `c = a²`, a public root `d` of `c`, and
+/// For each bit, draw a fresh authenticated `[[a]]` and retry if its square is zero. Use one
+/// [`MacSession::auth_mul`] for `c = a²`. Open `c`, take a public root `d` and compute
 /// `[[b]] = (d⁻¹·[[a]] + 1)·2⁻¹` as FREE authenticated affine maps. `c` is the same for `a`
 /// and `−a`, so opening it says nothing about the bit.
 ///
@@ -804,7 +788,7 @@ fn auth_square_protocol_random_bits<S: MacSource>(
     let two_inv = Fp::new(2).inv();
     let mut bits: Vec<AuthenticatedShare> = Vec::with_capacity(count);
     for _attempt in 0..64 {
-        // 1. Fresh nonzero authenticated [[a]]s; no party knows them and they stay shared.
+        // 1. Draw fresh authenticated masks for the remaining bits.
         let roots = session.authenticated_masks(count - bits.len())?;
         // 2. Square them all, then VERIFY the batch before opening any c = a².
         let squares = roots

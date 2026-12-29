@@ -349,9 +349,10 @@ credentialed host, so the measured envelope is not baked into any doc.
   honest-majority, redundancy-present regime: RS / Berlekamp–Welch
   detect-and-abort / robust-correct on every reconstruction path, surfaced via
   the `MaliciousSecurity` enum. That checks opened shares only — a cheat inside a
-  re-sharing round is undetected. The IT-MAC paths (`auth_compare`, `auth_disclose`,
-  `auth_join`, and `joint_mac` without a trusted dealer) do verify every multiplication
-  gate, but without external review, so the registry still reports `OperatorClass::Comparison` and
+  re-sharing round is undetected. The checked protocols in `auth_compare`, `auth_disclose`
+  and `auth_join` verify every multiplication gate. They run in the trusted-dealer model
+  unless called through `joint_mac`, which runs all parties in one process without a dealer.
+  None has had external review, so the registry still reports `OperatorClass::Comparison` and
   the minimal-`n` `OperatorClass::EqualityJoin` as semi-honest-only. Remaining seams (no-redundancy
   points + dishonest majority via an IT-MAC backend; M4 attestation commitments)
   are deferred and

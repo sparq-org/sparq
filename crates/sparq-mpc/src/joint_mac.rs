@@ -30,6 +30,10 @@
 //! channel and synchronous rounds. The numbers come from ChaCha20 generators, one for each party,
 //! and the coin rests on SHA-512 commitments in the random-oracle model.
 //!
+//! With two parties, `t = 0`. Each party holds the key and all values in the clear.
+//! In this simulation all owners outside the party set draw from one generator. Real owners
+//! must each use an independent generator.
+//!
 //! A run then ends with the right result or stops, except with a probability of at most `3/p` for
 //! each check, about `2^-59`, and `1/p` for each zero test. It gives no fairness: at the last open
 //! the corrupted parties can learn the result and withhold it from the others.
@@ -83,7 +87,10 @@
 //! network returns a permutation of its input for *every* choice of control bits. Therefore the
 //! output is a permutation of the input, with whole rows moved, whatever the corrupted parties
 //! chose. One of the `t + 1` parties is honest, so the composition is uniform and unknown to the
-//! others. Every row passes a switch in each network, so all shares are fresh.
+//! others. Each switch adds a fresh share to one row and subtracts it from the other. Each
+//! party's shares therefore keep the same sum in each column. This tells the corrupted parties
+//! nothing extra when the column opens. Each opened value and the `t` shares they already hold
+//! fix its degree-`t` polynomial, so they can already compute every share of the column.
 //!
 //! The resharing shuffle of [`crate::prss`] needs fewer sharings. It is not used here: its groups
 //! need replicated seeds that agree and that a dealer hands out, and their number is `C(n, t)`.
@@ -459,7 +466,7 @@ impl<S: MacSource> MacSession<'_, S> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::auth_compare::*;
     use crate::auth_disclose::*;
@@ -485,7 +492,7 @@ mod tests {
 
     /// Everything that passes the channel, in order.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Event {
+    pub(crate) enum Event {
         /// A checked sharing: its step, its owner, and the length of the list of values.
         Sharing(Step, Option<u64>, usize),
         Coin,
@@ -569,17 +576,30 @@ mod tests {
         CoinTossRandomness::new_seeded(n, seed).unwrap()
     }
 
+    /// Record the messages of a run, including those before the session starts.
+    pub(crate) fn record(source: &mut CoinTossRandomness) -> Rc<RefCell<Vec<Event>>> {
+        record_with(source, &[])
+    }
+
+    fn record_with(
+        source: &mut CoinTossRandomness,
+        attacks: &[(usize, Attack)],
+    ) -> Rc<RefCell<Vec<Event>>> {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        source.channel = Box::new(Corrupted {
+            log: log.clone(),
+            attacks: attacks.to_vec(),
+        });
+        log
+    }
+
     /// Run `protocol` on a new session while the corrupted parties carry out `attacks`.
     fn play<T>(
         mut source: CoinTossRandomness,
         attacks: &[(usize, Attack)],
         protocol: impl Fn(&mut Session) -> Result<T, MpcError>,
     ) -> (Result<T, MpcError>, Vec<Event>) {
-        let log = Rc::new(RefCell::new(Vec::new()));
-        source.channel = Box::new(Corrupted {
-            log: log.clone(),
-            attacks: attacks.to_vec(),
-        });
+        let log = record_with(&mut source, attacks);
         let result = source
             .new_mac_session()
             .and_then(|mut session| protocol(&mut session));
@@ -713,13 +733,31 @@ mod tests {
                         })
                     })
                     .collect();
-                let sample = match protocol {
+                // Keep the first two examples of each kind at each step, then
+                // sample across the whole run. Only re-sharings admit a shift
+                // here. Owners choosing inputs, masks or keys are tested separately.
+                let stride = match protocol {
                     Protocol::Equal(..) => 1,
-                    // Coprime to the number of deviations per event, to meet every kind.
-                    _ => (all.len() / 150) | 1,
+                    _ => (all.len() / 110).max(1),
                 };
+                let mut seen = std::collections::HashMap::new();
                 let mut unused = 0;
-                for &attack in all.iter().step_by(sample) {
+                for (index, &attack) in all.iter().enumerate() {
+                    use std::mem::discriminant;
+                    let step = match log[attack.0] {
+                        Event::Coin => None,
+                        Event::Sharing(step, ..) => Some(discriminant(&step)),
+                    };
+                    let message = match attack.1 {
+                        Attack::Message(d) => Some(discriminant(&d)),
+                        _ => None,
+                    };
+                    let kind = (step, discriminant(&attack.1), message);
+                    let count = seen.entry(kind).or_insert(0);
+                    *count += 1;
+                    if *count > 2 && !index.is_multiple_of(stride) {
+                        continue;
+                    }
                     let (result, _) = play(source(n, 1), &[attack], |s| protocol.run(s));
                     if !is_abort(&result) {
                         assert!(
@@ -953,7 +991,7 @@ mod tests {
         }
     }
 
-    /// How the last party picks its number for a mask, given the shares that it and its
+    /// How the last party picks its number for the key or a mask, given the shares that it and its
     /// accomplices hold of the others' numbers.
     #[derive(Clone, Copy, Debug)]
     enum Strategy {
@@ -967,11 +1005,12 @@ mod tests {
         NegateNumbers,
     }
 
-    /// The shares of the current mask that the corrupted parties hold, by receiver, summed over
+    /// The shares of the current toss that the corrupted parties hold, by receiver, summed over
     /// the owners. `None` once the last party has used them.
     type Seen = Rc<RefCell<Option<Vec<Fp>>>>;
 
     struct Watch {
+        step: Step,
         n: usize,
         receivers: usize,
         seen: Seen,
@@ -979,7 +1018,7 @@ mod tests {
 
     impl Channel for Watch {
         fn sharing(&mut self, step: Step, owner: Option<u64>, _: &mut Vec<Fp>) -> Box<dyn Wire> {
-            if step != Mask {
+            if step != self.step {
                 return Box::new(IdealWire);
             }
             if owner == Some(1) {
@@ -1003,7 +1042,7 @@ mod tests {
         }
     }
 
-    /// The generator of the last party. It draws its number for a mask before anything else.
+    /// The generator of the last party. It draws its contribution before anything else.
     struct Steering {
         n: usize,
         strategy: Strategy,
@@ -1037,16 +1076,26 @@ mod tests {
     /// a real one.
     #[test]
     fn corrupted_parties_cannot_steer_a_mask_to_zero() {
+        try_to_steer(Mask);
+    }
+
+    #[test]
+    fn corrupted_parties_cannot_steer_the_key_to_zero() {
+        try_to_steer(Key);
+    }
+
+    fn try_to_steer(step: Step) {
         use Strategy::*;
         for n in [3, 4, 5, 7] {
             let t = (n - 1) / 2;
             for strategy in [Zero, NegateShares, NegateGuess, NegateNumbers] {
                 let knows_the_numbers = matches!(strategy, NegateNumbers);
-                let mut masks = BTreeSet::new();
+                let mut draws = BTreeSet::new();
                 for seed in 0..40 {
                     let mut source = source(n, seed);
                     let seen = Seen::default();
                     source.channel = Box::new(Watch {
+                        step,
                         n,
                         receivers: t + usize::from(knows_the_numbers),
                         seen: seen.clone(),
@@ -1058,14 +1107,22 @@ mod tests {
                         rng: InsecureTestRng::new(seed),
                     });
                     let mut session = source.new_mac_session().unwrap();
-                    let mask = session.authenticated_masks(1).unwrap().remove(0);
-                    let mask = reconstruct_strict(mask.value_shares(), t).unwrap();
-                    assert_eq!(mask == Fp::zero(), knows_the_numbers, "n={n} {strategy:?}");
-                    masks.insert(mask.value());
+                    let draw = match step {
+                        Key => reconstruct_strict(&session.alpha_shares_for_test(), t).unwrap(),
+                        Mask => {
+                            let mask = session.authenticated_masks(1).unwrap().remove(0);
+                            reconstruct_strict(mask.value_shares(), t).unwrap()
+                        }
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(draw == Fp::zero(), knows_the_numbers, "n={n} {strategy:?}");
+                    draws.insert(draw.value());
                     let looks_equal = equal_in_session(&mut session, Fp::new(1), Fp::new(2));
-                    assert_eq!(looks_equal.unwrap(), knows_the_numbers);
+                    // Even in the control with an extra share, a zero key does not
+                    // change the product. Only a zero equality mask does.
+                    assert_eq!(looks_equal.unwrap(), step == Mask && knows_the_numbers);
                 }
-                assert_eq!(masks.len(), if knows_the_numbers { 1 } else { 40 });
+                assert_eq!(draws.len(), if knows_the_numbers { 1 } else { 40 });
             }
         }
     }
@@ -1100,6 +1157,79 @@ mod tests {
                 other => panic!("bit {bit}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn only_a_matching_row_needs_a_decodable_payload() {
+        for mode in [MatchBits::Opened, MatchBits::Secret] {
+            let run = |s: &mut Session| {
+                let result = Protocol::Join(mode, [7, 8]).run(s);
+                Ok((result, s.values_checked_and_opened_for_test()))
+            };
+            let (honest, log) = play(source(3, 21), &[], run);
+            let (rows, checks) = honest.unwrap();
+            let rows = rows.unwrap();
+            // Each side packs two limbs per row. All three tags and all limbs opened.
+            assert!(checks.ends_with(&[(3, 3), (12, 12)]));
+            let payload = log
+                .iter()
+                .position(|e| *e == Event::Sharing(Input, None, 4))
+                .unwrap();
+            // Make the length prefix exceed the space in the row.
+            for prefix in [0, 2] {
+                let bad = (payload, Attack::Shift(prefix, Fp::new(100)));
+                let (result, opened) = play(source(3, 21), &[bad], run).0.unwrap();
+                assert_eq!(opened, checks);
+                if prefix == 0 {
+                    assert!(
+                        matches!(result, Err(MpcError::Protocol(m)) if m.contains("length prefix exceeds"))
+                    );
+                } else {
+                    assert_eq!(result.unwrap(), rows);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_check_inside_the_shuffle_catches_a_changed_switch_before_any_slot_opens() {
+        let wide = "x".repeat(600);
+        let left = input("a", &[(7, &wide)]);
+        let right = input("b", &[(7, "y")]);
+        let bound = 16;
+        let plan = JointPlan::decide((3, 1), &left, &right, bound).unwrap();
+        let run = |s: &mut Session| {
+            let result = joint_join_in_session(s, &plan, MatchBits::Secret);
+            Ok((
+                result,
+                s.values_checked_and_opened_for_test(),
+                s.most_pending,
+            ))
+        };
+        let coins = |log: &[Event]| log.iter().filter(|e| **e == Event::Coin).count();
+        let (honest, log) = play(source(3, 22), &[], run);
+        let (slots, checks, pending) = honest.unwrap();
+        assert_eq!(slots.unwrap().len(), bound);
+        assert_eq!(pending, MAX_PENDING_OPERANDS + 2);
+        // Control bits, pending operands, tags, payloads.
+        assert_eq!(coins(&log), 4);
+        let controls = 2 * WaksmanNetwork::try_new(bound).unwrap().switches().len();
+        assert_eq!(checks[0], (controls, controls));
+        assert_eq!(checks[1], (0, 0));
+        assert_eq!(checks[2], (bound, bound));
+
+        // The first two-product reduction after the control check is the first switch.
+        let first = log.iter().position(|e| *e == Event::Coin).unwrap();
+        let switch = (first..log.len())
+            .find(|&i| log[i] == Event::Sharing(Reshare, Some(1), 2))
+            .unwrap();
+        let bad = (switch, Attack::Shift(1, Fp::one()));
+        let (changed, log) = play(source(3, 22), &[bad], run);
+        let (result, opened, pending) = changed.unwrap();
+        assert!(matches!(result, Err(MpcError::MacCheckFailed { .. })));
+        assert_eq!(pending, MAX_PENDING_OPERANDS + 2);
+        assert_eq!(coins(&log), 2);
+        assert_eq!(opened, [(controls, controls), (0, 0)]);
     }
 
     /// The bits of the second operand are checked too, and those of the threshold's secret.
