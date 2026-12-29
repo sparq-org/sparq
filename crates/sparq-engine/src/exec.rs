@@ -62,7 +62,7 @@ mod eqjoin;
 #[cfg(all(feature = "value-join", feature = "dp-planner"))]
 mod filter_probe;
 #[cfg(feature = "value-join")]
-pub(crate) use eqjoin::{component_join_plan, literal_seed_plan};
+pub(crate) use eqjoin::{component_join_plan, join_trace, literal_seed_plan};
 
 /// Filter pushdown can change intermediate sizes and which operands are
 /// evaluated. Retain the original plan when either is observable.

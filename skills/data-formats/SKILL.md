@@ -59,6 +59,9 @@ without allocation; work is linear in literal length. Legacy `Timeline`/`Tempora
 and `Graph::temporal_value` contain approximate floating values; vector/cache consumers
 retain them, but query equality/order must use the exact keys. `year_within_capacity`
 checks an explicit year range separately from ordinary datatype validity.
+For a parsed `ExactTemporal` value `t`, use `(t.kind as u8, t.timeline.equality_key())`
+as a hash key for equality. It includes timezone presence, whole seconds adjusted for
+any offset, and fractional digits with trailing zeros removed.
 Malformed Unicode returns `None` without slicing panics. `dateTimeStamp` requires a timezone.
 Raw RDF temporal literals undergo no XML preprocessing; string casts are separate constructors.
 `Graph::open` ignores legacy `numerics.bin`/`temporals.bin` and both v2 caches,

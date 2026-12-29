@@ -59,7 +59,8 @@ pub fn explain(graph: &Graph, sparql: &str) -> Result<String, String> {
         "Cardinalities are index-range estimates; join strategies marked (predicted) depend on actual row counts at run time."
     );
     let _ = writeln!(out, "Plan:");
-    render_pattern(PlanGraphs::new(graph), &pattern, &mut out, 1, matches!(q, Query::Ask { .. }))?;
+    let cap = matches!(q, Query::Ask { .. }).then_some(1);
+    render_pattern(PlanGraphs::new(graph), &pattern, &mut out, 1, cap)?;
     Ok(out)
 }
 
@@ -85,14 +86,14 @@ pub fn explain_analyze_with_budget(graph: &Graph, sparql: &str, budget: &QueryBu
     let mut out = String::new();
     let _ = writeln!(out, "EXPLAIN ANALYZE ({form}) — plan below, then the per-operator execution trace.");
     let _ = writeln!(out, "Plan:");
+    let _tguard = exec::trace::install();
     // Replay budget-dependent declines without charging planning to execution.
     exec::budget::with_budget(budget, || {
-        render_pattern(PlanGraphs::new(graph), &pattern, &mut out, 1, matches!(q, Query::Ask { .. }))
+        let cap = join_cap(&pattern, matches!(q, Query::Ask { .. }).then_some(1));
+        render_pattern(PlanGraphs::new(graph), &pattern, &mut out, 1, cap)
     })?;
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
-    // Execute under the budget with the operator trace installed.
     exec::budget::with_query_budget(budget, semantics, || {
-        let _tguard = exec::trace::install();
         #[cfg(not(target_arch = "wasm32"))]
         let start = std::time::Instant::now();
         let total_rows = match &q {
@@ -107,12 +108,31 @@ pub fn explain_analyze_with_budget(graph: &Graph, sparql: &str, budget: &QueryBu
         let nodes = exec::trace::take();
 
         let _ = writeln!(out, "Execution trace (operator → output rows, wall time):");
-        for n in &nodes {
-            let _ = writeln!(out, "{}{}  rows={}  time={}", indent(n.depth + 1), n.label, n.rows, fmt_nanos(n.nanos));
+        for (idx, n) in nodes.iter().enumerate() {
+            let (label, _) = analyzed_label(n, idx);
+            let _ = writeln!(out, "{}{}  rows={}  time={}", indent(n.depth + 1), label, n.rows, fmt_nanos(n.nanos));
         }
         let _ = writeln!(out, "Total: {} result row(s) in {}", total_rows, fmt_nanos(total_nanos));
         Ok(out)
     })
+}
+
+pub(crate) fn analyzed_label(node: &exec::trace::Node, _idx: usize) -> (Cow<'_, str>, bool) {
+    #[cfg(feature = "value-join")]
+    {
+        let join = exec::join_trace(_idx);
+        if join.leading || join.stopped {
+            let mut label = node.label.clone();
+            if join.leading {
+                label.push_str(" (joined leading blocks first)");
+            }
+            if join.stopped {
+                let _ = write!(label, " (stopped at cap {})", node.rows);
+            }
+            return (Cow::Owned(label), join.stopped);
+        }
+    }
+    (Cow::Borrowed(&node.label), false)
 }
 
 pub(crate) fn query_form_pattern(q: &Query) -> (&'static str, Cow<'_, GraphPattern>) {
@@ -186,16 +206,36 @@ fn fmt_est(card: f64) -> String {
 
 // ---- Algebra tree rendering ----------------------------------------------------
 
+fn join_cap(_inner: &GraphPattern, cap: Option<usize>) -> Option<usize> {
+    #[cfg(feature = "value-join")]
+    if cap.is_some() && exec::full_value_join(_inner) {
+        return None;
+    }
+    cap
+}
+
 /// Inputs evaluated through `try_capped` bypass literal seeding. Follow the
 /// cap through transparent modifiers and UNION, and only down the left side
 /// of a join. Operators requiring all rows end the capped path.
-pub(crate) fn capped_inputs(p: &GraphPattern, capped: bool) -> (bool, bool) {
+pub(crate) fn capped_inputs(
+    p: &GraphPattern,
+    cap: Option<usize>,
+) -> (Option<usize>, Option<usize>) {
     use GraphPattern::*;
     match p {
-        Slice { start, length, .. } => (length.and_then(|n| start.checked_add(n)).is_some(), false),
-        Project { .. } | Reduced { .. } | Extend { .. } | Join { .. } | LeftJoin { .. } => (capped, false),
-        Union { .. } => (capped, capped),
-        _ => (false, false),
+        Slice {
+            inner,
+            start,
+            length,
+        } => (
+            join_cap(inner, length.and_then(|n| start.checked_add(n))),
+            None,
+        ),
+        Project { .. } | Reduced { .. } | Extend { .. } | Join { .. } | LeftJoin { .. } => {
+            (cap, None)
+        }
+        Union { .. } => (cap, cap),
+        _ => (None, None),
     }
 }
 
@@ -203,15 +243,15 @@ pub(crate) fn capped_inputs(p: &GraphPattern, capped: bool) -> (bool, bool) {
 /// flattenable FILTERs — exactly the shapes `eval_graph_pattern` routes to the
 /// BGP planner) are rendered as one planned BGP node; everything else mirrors
 /// the evaluator's operator dispatch.
-fn render_pattern(graphs: PlanGraphs<'_>, p: &GraphPattern, out: &mut String, d: usize, capped: bool) -> Result<(), String> {
+fn render_pattern(graphs: PlanGraphs<'_>, p: &GraphPattern, out: &mut String, d: usize, cap: Option<usize>) -> Result<(), String> {
     if exec::is_conjunctive(p) {
         let Some(graph) = graphs.active else {
             let _ = writeln!(out, "{}BGP (graph-specific scans deferred until execution) {p}", indent(d));
             return Ok(());
         };
-        return render_conjunctive(graph, p, out, d, capped);
+        return render_conjunctive(graph, p, out, d, cap);
     }
-    let (first, second) = capped_inputs(p, capped);
+    let (first, second) = capped_inputs(p, cap);
     let mut line = |s: String| {
         let _ = writeln!(out, "{}{}", indent(d), s);
     };
@@ -312,15 +352,16 @@ fn render_pattern(graphs: PlanGraphs<'_>, p: &GraphPattern, out: &mut String, d:
 /// Renders a conjunctive subtree as the planned BGP: filter-pushdown split, the
 /// binary-vs-WCOJ dispatch, and (for binary plans) the replayed GOO join order
 /// with estimates and per-step strategy.
-fn render_conjunctive(graph: &Graph, p: &GraphPattern, out: &mut String, d: usize, capped: bool) -> Result<(), String> {
+fn render_conjunctive(graph: &Graph, p: &GraphPattern, out: &mut String, d: usize, cap: Option<usize>) -> Result<(), String> {
     let mut patterns: Vec<TriplePattern> = Vec::new();
     let mut filters = Vec::new();
     exec::flatten_conjunction(p, &mut patterns, &mut filters);
 
     #[cfg(feature = "value-join")]
     if let Some(plan) = exec::component_join_plan(&patterns, &filters) {
-        let limit = if capped { " (small LIMIT: joins leading blocks first)" } else { "" };
-        let _ = writeln!(out, "{}BGP [component value join]{limit}", indent(d));
+        let _ = write!(out, "{}BGP [component value join]", indent(d));
+        plan.describe_cap(graph, cap, out)?;
+        out.push('\n');
         for component in plan.components {
             render_flat(graph, &component.patterns, &component.filters, out, d + 1, false)?;
         }
@@ -329,7 +370,7 @@ fn render_conjunctive(graph: &Graph, p: &GraphPattern, out: &mut String, d: usiz
         }
         return Ok(());
     }
-    render_flat(graph, &patterns, &filters, out, d, capped)
+    render_flat(graph, &patterns, &filters, out, d, cap.is_some())
 }
 
 fn render_flat(

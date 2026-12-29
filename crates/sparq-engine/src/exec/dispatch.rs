@@ -59,12 +59,9 @@ fn eval_modifiers(
             // fully-FILTERed rows (`try_capped`, sq-7d3dj.30.8; ASK evaluates as
             // LIMIT 1 through here). LIMIT-without-ORDER-BY is order-insensitive so
             // any rows are valid.
-            // ANALYZE runs a value join in full to report complete row counts, except
-            // under a row or byte limit that only the capped join may fit.
+            // Only an unbudgeted ANALYZE can afford to request full counts.
             #[cfg(feature = "value-join")]
-            let value_join = trace::enabled()
-                && !budget::working_set_limited()
-                && eq_component_join_shape(local, inner);
+            let value_join = !local.substitute_exists_domains && full_value_join(inner);
             #[cfg(not(feature = "value-join"))]
             let value_join = false;
             if let (Some(len), false) = (length, value_join) {
@@ -131,15 +128,17 @@ fn eval_modifiers(
     }
 }
 
-/// Whether a LIMIT's inner pattern (through a projection) is a conjunctive group
-/// that the equality value join will evaluate.
+/// Unbudgeted ANALYZE reports full counts for a direct value join.
 #[cfg(feature = "value-join")]
-fn eq_component_join_shape(local: &LocalVocab, p: &GraphPattern) -> bool {
+pub(crate) fn full_value_join(p: &GraphPattern) -> bool {
+    if !trace::enabled() || budget::active() {
+        return false;
+    }
     let p = match p {
         GraphPattern::Project { inner, .. } => inner.as_ref(),
         other => other,
     };
-    if local.substitute_exists_domains || !is_conjunctive(p) {
+    if !is_conjunctive(p) {
         return false;
     }
     let (mut patterns, mut filters) = (Vec::new(), Vec::new());
@@ -2724,6 +2723,8 @@ fn eval_graph_pattern_traced(
     eval: impl FnOnce() -> Result<Bindings, String>,
 ) -> Result<Bindings, String> {
     let idx = trace::enter(trace_label(p, _seeds.is_empty()));
+    #[cfg(feature = "value-join")]
+    eqjoin::trace_enter(idx);
     // Structured EXPLAIN (`explain-json`): attach the planner's estimated output
     // cardinality to conjunctive (BGP) nodes so the q-error compares the engine's own
     // estimate against the ANALYZE actual. Only BGP nodes carry a cardinality model;
@@ -2731,7 +2732,7 @@ fn eval_graph_pattern_traced(
     // sq-u4lgr
     #[cfg(feature = "explain-json")]
     if is_conjunctive(p) {
-        if let Ok(est) = bgp_estimate(_graph, p, _seeds, false, None) {
+        if let Ok(est) = bgp_estimate(_graph, p, _seeds, None, None) {
             trace::set_est(idx, est);
         }
     }

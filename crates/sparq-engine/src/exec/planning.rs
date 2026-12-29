@@ -119,7 +119,7 @@ pub(crate) fn bgp_estimate(
     graph: &Graph,
     p: &GraphPattern,
     seeds: &[(&Variable, Id)],
-    _capped: bool,
+    cap: Option<usize>,
     _dry_label: Option<&mut String>,
 ) -> Result<f64, String> {
     let mut patterns = Vec::new();
@@ -131,6 +131,9 @@ pub(crate) fn bgp_estimate(
             // As in GOO, disconnected inputs multiply before residual filters.
             // Only the filters of each component can seed its scans.
             let mut label = _dry_label;
+            if let Some(out) = label.as_deref_mut() {
+                plan.describe_cap(graph, cap, out)?;
+            }
             let mut total = 1.0;
             for component in plan.components {
                 total *= estimate_flat(
@@ -145,7 +148,7 @@ pub(crate) fn bgp_estimate(
             return Ok(total);
         }
     }
-    estimate_flat(graph, &patterns, &filters, seeds, _capped, _dry_label)
+    estimate_flat(graph, &patterns, &filters, seeds, cap.is_some(), _dry_label)
 }
 
 #[cfg(feature = "explain-json")]

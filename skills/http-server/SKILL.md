@@ -572,12 +572,13 @@ curl -G http://127.0.0.1:3030/sparql -H 'Accept: application/ld+json' \
 
 <!-- value-join: comment separates the two adjacent blockquotes (markdownlint MD028). -->
 
-> **Default-on equality value join (`value-join` feature).** The server's default set also
-> lights sparq-engine's equality value join: `FILTER(?a = ?b)` across otherwise disconnected
-> pattern groups runs as a hash join instead of a cross product, for ASK and LIMIT too. Under
-> `--max-query-rows` / `--max-query-bytes` each joined group and the join output must fit the
-> limit, not the cross product. Values without a hash key, such as dates, are compared pair by
-> pair, and each comparison counts as a row. The original FILTER rechecks every joined row.
+> **Default-on equality value join (`value-join` feature).** A `FILTER(?a = ?b)` across
+> disconnected pattern groups can use a hash join, including for ASK and LIMIT. Date
+> and dateTime keys retain exact fractional seconds and timezone presence. The original
+> FILTER rechecks candidates. Both `--max-query-rows` and `--max-query-bytes` apply to
+> each input and to the cumulative pairs considered by each join, including exact
+> fallback comparisons and pairs rejected by filters. ANALYZE honors the cap under
+> a deadline alone. A count marked `stopped at cap` has no q-error.
 
 **2. EXPLAIN a query plan (no execution) or analyze (execute + per-operator trace).**
 `text/plain` response. Use `explain` / `explain=plan` (or `Accept: text/x-sparq-explain`)

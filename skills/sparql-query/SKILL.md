@@ -359,7 +359,8 @@ worse in either direction). `PlanNode::to_json()` emits a hand-written JSON proj
 `PlanNode::max_q_error()` is the whole-plan worst. `SlowQueryRing::new(n)` is a bounded ring keeping the
 N worst-by-wall-time analyzed plans (`record` / `push` / `slowest` / `to_json`) for an ops slow-query
 view; `slowest_with_time` adds when each was pushed. Honest boundaries: only BGP nodes carry an estimate (the only operators the planner sizes);
-q-error is `None` when either side is 0; `nanos` are always 0 on wasm32.
+q-error is `None` when either count is zero or a value join stopped at its cap.
+`nanos` are always zero on wasm32.
 
 Under the same `explain-json` feature, `plan.to_mermaid()` and `plan.to_dot()` return
 standalone Mermaid flowchart and Graphviz DOT source, respectively (no new dependencies).
@@ -1459,17 +1460,22 @@ SPARQL Update `USING` identity behavior.
   `"1"^^xsd:boolean` when the constant was `true`. The algebra rewrite remains IRI-only.
   Both optimizations require mandatory equality conjuncts, filters without function calls or
   EXISTS, no triple-term patterns, no strict numeric capacity or temporal year range, and no
-  proof trace. The component join runs under any `QueryBudget`: it polls the deadline and the
-  cancellation flag, and charges each component and each join output to the row and byte
-  limits. Values without a hash key (such as dates and floats) are compared pair by pair, and
-  each comparison counts as a row. Literal seeding declines under a row or byte limit.
-  It also declines correlated evaluation and constants
-  without a safe key, including floats and dates. ASK can probe from one anchor through a
-  shared endpoint to the other anchor before evaluating both components. A candidate
-  must pass SPARQL value comparison. A miss resumes the component plan because distinct
-  RDF terms can denote equal values. ASK and LIMIT, including below UNION, OPTIONAL and BIND,
-  stop the join at the row they need. A small LIMIT first joins only the leading rows of each
-  large component and evaluates them in full if that finds too few solutions.
+  proof trace. Date and dateTime keys distinguish the family and timezone presence, adjust
+  for offsets and preserve every significant fractional digit. Float comparisons include
+  candidates from numeric promotion. The join polls deadlines and cancellation flags.
+  Row and byte limits apply to each component and the cumulative candidate pairs of each
+  join, including fallback comparisons and pairs rejected by filters. This can be stricter
+  than a product that checks separate blocks. Literal seeding declines under row or byte
+  limits, in correlated evaluation and for float and temporal constants. ASK can probe
+  from one anchor through a shared endpoint to the other before evaluating both
+  components. A candidate must pass SPARQL value comparison. A miss resumes the
+  component plan because distinct RDF terms can denote equal values. ASK and LIMIT
+  can stop the join early, including below UNION, OPTIONAL and BIND. EXPLAIN shows
+  the cap (one for ASK, otherwise OFFSET plus LIMIT) and when the plan tries leading
+  blocks before reading full components.
+  Budgeted ANALYZE keeps that cap, even with only a deadline or cancellation flag.
+  Unbudgeted ANALYZE can count a direct join in full. A join marked `stopped at cap`
+  retains its estimate but contributes no q-error.
   With `dp-planner`, an unordered projection or ASK can reduce the rows materialized
   in filtered UNION arms. Two constant tests on one subject must supply a single key.
   Ordinary sideways information passing binds the IRI before the arm checks a mandatory
