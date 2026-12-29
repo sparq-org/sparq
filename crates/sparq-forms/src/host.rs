@@ -97,7 +97,8 @@ impl HostOptions {
 }
 
 fn load(text: &str, format: &str, what: &str) -> Result<Graph, String> {
-    Graph::load_dataset(text, format)
+    sparq_core::untrusted::check_untrusted(text.as_bytes(), format, None)
+        .and_then(|()| Graph::load_dataset(text, format))
         .map_err(|error| format!("Could not parse the workspace {what} graph as {format}: {error}"))
 }
 

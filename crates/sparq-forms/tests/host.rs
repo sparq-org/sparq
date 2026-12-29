@@ -87,3 +87,22 @@ fn malformed_requests_are_errors() {
     let focus = json!({ "data": "", "focus": "not an iri" });
     assert!(run(focus, None).unwrap_err().contains("Invalid focus IRI"));
 }
+
+#[test]
+fn derive_and_review_check_both_documents_before_loading() {
+    let expanded = format!(
+        "@prefix p: <urn:{}> . {}",
+        "a".repeat(10_000),
+        "p:s p:p p:o . ".repeat(700)
+    );
+    let focus = "urn:s";
+    for (data, shapes, what) in [(&expanded[..], "", "data"), ("", &expanded[..], "shapes")] {
+        let request = json!({ "focus": focus, "data": data, "shapes": shapes, "format": "turtle" });
+        for error in [
+            derive(data, shapes, focus, "turtle", &HostOptions::default()).unwrap_err(),
+            run(request, None).unwrap_err(),
+        ] {
+            assert!(error.contains(what) && error.contains("expand"), "{error}");
+        }
+    }
+}

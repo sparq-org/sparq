@@ -14,6 +14,7 @@ import { FormRenderer } from "@/components/workbench/form-renderer";
 import { useFormDraft, type StoredForm } from "@/components/workbench/use-form-draft";
 import { useKeptFocus } from "@/components/workbench/use-kept-focus";
 import { useHandoff } from "@/components/workbench/workbench-context";
+import { formLeaveDecision } from "@/lib/form-draft";
 import { FORM_RESOURCE_LIMIT, useEngine, type FormResource } from "@/lib/engine-context";
 import {
   deriveForm,
@@ -128,8 +129,11 @@ export function FormsTool() {
   if (leave && !dirty) setLeave(null);
 
   /** Runs `go` now, or after the person has agreed to discard unsaved edits. */
-  const leaving = (go: () => void, opens?: string) => {
-    if (dirty) setLeave({ go, opens });
+  const leaving = (go: () => void, target?: string | { iri: string }) => {
+    const iri = typeof target === "object" ? target.iri : undefined;
+    const decision = formLeaveDecision(dirty, manual?.form.focus ?? selection?.focus, iri);
+    if (decision === "stay") setLeave(null);
+    else if (decision === "ask") setLeave({ go, opens: typeof target === "string" ? target : iri });
     else go();
   };
 
@@ -159,15 +163,11 @@ export function FormsTool() {
   } else if (handoff && handoff.seq !== appliedHandoff) {
     // After the reconciliation above, which would otherwise put its own choice back.
     setAppliedHandoff(handoff.seq);
-    const { iri } = handoff;
-    if (selection?.focus.kind === "iri" && selection.focus.value === iri) setLeave(null);
-    else {
-      leaving(() => {
-        const focus: FormResource = { kind: "iri", value: iri };
-        setOpened(focus);
-        setSelection((current) => ({ focus, mode: current?.mode ?? "edit" }));
-      }, iri);
-    }
+    leaving(() => {
+      const focus: FormResource = { kind: "iri", value: handoff.iri };
+      setOpened(focus);
+      setSelection((current) => ({ focus, mode: current?.mode ?? "edit" }));
+    }, handoff);
   }
 
   // This is the only operational derivation path. The exact same N-Quads snapshot is the data
@@ -409,7 +409,12 @@ export function FormsTool() {
                 </p>
                 <FormRenderer
                   description={manual.form}
-                  onDescriptionChange={(next) => setManual({ form: next, edited: true })}
+                  onDescriptionChange={(next) => {
+                    // A late workspace response must not replace edits made while it loaded.
+                    requestGeneration.current += 1;
+                    setSelection(null);
+                    setManual({ form: next, edited: true });
+                  }}
                 />
               </>
             ) : form.session ? (

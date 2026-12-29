@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   composeChanges,
+  formLeaveDecision,
   hintsForValue,
   hintsOf,
   isDirty,
@@ -23,6 +24,17 @@ import { dateTimeLexical, isWritable, withLanguage } from "./form-render-model.j
 
 const iri = (value: string): TermRef => ({ kind: "iri", value });
 const text = (value: string): TermRef => ({ kind: "literal", value });
+
+test("a Forms hand-off only replaces a dirty draft after asking", () => {
+  const current = form("urn:alice").focus;
+  assert.equal(formLeaveDecision(true, current, "urn:alice"), "stay");
+  assert.equal(formLeaveDecision(false, current, "urn:alice"), "stay");
+  assert.equal(formLeaveDecision(true, current, "urn:bob"), "ask");
+  assert.equal(formLeaveDecision(false, current, "urn:bob"), "open");
+  assert.equal(formLeaveDecision(true, { kind: "bnode", value: "alice" }, "urn:alice"), "ask");
+  // A mode or shape switch still needs consent, even on the same resource.
+  assert.equal(formLeaveDecision(true, current), "ask");
+});
 
 function field(path: string, values: FormValue[], extra: Partial<FormField> = {}): FormField {
   return {

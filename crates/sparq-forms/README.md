@@ -84,7 +84,8 @@ assert_eq!(field.widget.editor.as_deref(),
 - **Working copies** — edits can be kept in a named graph as reified triple terms,
   which assert nothing, then applied or discarded.
 - **Host layer** (feature `host`) — the JSON request handling the desktop and
-  wasm hosts share.
+  wasm hosts share. Both check data and shapes for RDF expansion and nesting
+  limits before loading a workspace snapshot.
 - **Pure edit diff** — `FormDiff::between(&before, &after)` reports added and
   removed RDF terms, while `try_sparql_update` renders them as one SPARQL 1.1
   `DELETE`/`INSERT` request (`Ok(None)` when nothing changed). It refuses an

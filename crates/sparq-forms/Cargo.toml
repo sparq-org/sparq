@@ -50,7 +50,7 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 [features]
 default = []
 # `sparq_forms::host`: the JSON request handling the desktop and wasm hosts share.
-host = ["dep:serde_json"]
+host = ["dep:serde_json", "sparq-core/untrusted-rdf"]
 
 [dev-dependencies]
 # Golden-file tests serialize FormDescription to canonical pretty JSON.

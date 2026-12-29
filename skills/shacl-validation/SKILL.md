@@ -326,7 +326,8 @@ so it is empty for every other component. `to_turtle` nests each detail as a
 
 `Path` (`sparq_shacl::Path`) — `Predicate | Inverse | Sequence | Alternative |
 ZeroOrMore | OneOrMore | ZeroOrOne`; `path.to_turtle()` gives the Turtle path
-expression used in `sh:resultPath`. A path or node expression may nest 64 levels.
+expression used in `sh:resultPath`. A path or node expression may nest up to
+64 levels. Use `sparq_shacl::path::MAX_DEPTH` when reading paths from text.
 A deeper one is an ill-formed construct, and so is one that refers to the same
 blank nodes so often that its parsed form is far larger than the shapes graph.
 References between shapes have no such limit.

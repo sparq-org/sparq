@@ -113,7 +113,7 @@ These checks are not a complete SHACL-of-SHACL validation pass.
 SHACL-SPARQL constraints may query the shapes graph through `$shapesGraph`.
 SHACL 1.2 SPARQL rules may query the asserted base graph as `<urn:graph:base>`.
 Results are not deduplicated across traversal routes (a nested shape reports once per
-parent route); re-entrant recursion conforms. Paths and node expressions nest 64 levels.
+parent route). Re-entrant recursion conforms. Paths and node expressions nest up to 64 levels (`path::MAX_DEPTH`).
 
 ## License
 
