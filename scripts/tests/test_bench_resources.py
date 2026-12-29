@@ -10,7 +10,12 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-RATCHETS = ("disk_index_bytes_per_triple", "comp_disk_index_bytes_per_triple", "op_allocs_total")
+RETRIEVAL = {
+    "introspect_build_allocs": 71, "sim_most_similar_allocs": 19, "nlq_ask_allocs": 101,
+    "vectors_diskann_build_allocs": 853, "vectors_diskann_query_allocs": 29,
+}
+RATCHETS = ("disk_index_bytes_per_triple", "comp_disk_index_bytes_per_triple", "op_allocs_total",
+            *RETRIEVAL)
 TRENDS = {"load_peak_rss_bytes", "build_peak_rss_bytes", "cli_binary_bytes", "op_peak_heap_bytes"}
 for query in (ROOT / "bench/operators/queries").glob("*.rq"):
     TRENDS.update((f"op_{query.stem}_allocs", f"op_{query.stem}_peak_heap_bytes"))
@@ -56,6 +61,8 @@ class ResourceCollector(unittest.TestCase):
         self.bin.mkdir(parents=True)
         self.target = self.repo / "target-installed"
         self.wasm = self.bin.parent / "wasm32-unknown-unknown/release-wasm/sparq_wasm.wasm"
+        (self.repo / "retrieval.tsv").write_text(
+            "".join(f"{name}\tcount\t{value}\n" for name, value in RETRIEVAL.items()))
         for batch, metrics in (("ring", RING), ("server", SERVER), ("wasm", WASM)):
             with (self.repo / f"{batch}.tsv").open("w") as out:
                 for name, unit in metrics.items():
@@ -95,6 +102,10 @@ case "$*" in
   'run --locked --release -q --manifest-path bench/alloc-track/Cargo.toml --bin alloc_track -- --operators-only --scale 2000 --iters 3')
     cat report.tsv
     if [[ $FAULT == late ]]; then exit 1; fi ;;
+  'run --locked --release -q --manifest-path bench/alloc-track/Cargo.toml --example retrieval')
+    [[ $RAYON_NUM_THREADS == 1 && $SPARQ_STORE_PROFILE == raw ]]
+    cat retrieval.tsv
+    if [[ $FAULT == retrieval ]]; then exit 1; fi ;;
   *) exit 2 ;;
 esac
 """)
@@ -157,6 +168,7 @@ esac
             self.assertEqual(result["disk_index_bytes_per_triple"], 15)
             self.assertEqual(result["comp_disk_index_bytes_per_triple"], 6)
             self.assertEqual(result["op_allocs_total"], 30)
+            self.assertEqual({k: result[k] for k in RETRIEVAL}, RETRIEVAL)
             self.assertTrue(all(type(result[k]) is int for k in RATCHETS))
         self.assertFalse(det.keys() & TRENDS)
         self.assertEqual(full["op_q01_bgp_allocs"], 13)
@@ -179,7 +191,9 @@ esac
         (self.repo / "scripts/check-wasm-features.py").touch()
         det = self.collect("--deterministic-only", "17")
         self.assertFalse(det.keys() & TIMINGS.keys())
-        self.assertNotIn("--example", (self.repo / "cargo.log").read_text())
+        examples = [line.split("--example ", 1)[1] for line in
+                    (self.repo / "cargo.log").read_text().splitlines() if "--example" in line]
+        self.assertEqual(examples, ["retrieval"])
         self.assertFalse((self.repo / "node.log").exists())
         self.assertIn("wasm_bundle_bytes", det)
         self.collect("17")
@@ -204,6 +218,18 @@ esac
             self.assertFalse(WASM.keys() & data.keys())
             self.assertTrue((SERVER.keys() | RING.keys()) <= data.keys())
         self.assertEqual((self.repo / "node.log").read_text(), "ran\n")
+
+    def test_bad_retrieval_batches_abort_publication(self):
+        self.collect("17", fault="retrieval", fails=True)
+        path = self.repo / "retrieval.tsv"
+        original = path.read_text()
+        for bad in (original.split("\n", 1)[1], original + original,
+                    original.replace("count", "us", 1), original.replace("nlq", "other"),
+                    original.replace("71", "0"), original.replace("71", "1.5")):
+            with self.subTest(bad=bad):
+                path.write_text(bad)
+                self.assertIn("ci-bench retrieval",
+                              self.collect("--deterministic-only", "17", fails=True))
 
     def test_bad_timing_batches_abort_publication(self):
         self.target.touch()
@@ -286,6 +312,8 @@ class ResourceGates(unittest.TestCase):
                 self.assertEqual(cfg["mode"], "auto")
                 self.assertGreater(cfg["floor"], 0)
                 self.assertLessEqual(cfg["threshold"], 0.01)
+                if name in RETRIEVAL:
+                    self.assertEqual(cfg["threshold"], 0)
                 allowed = int(cfg["floor"] * (1 + cfg["threshold"]))
                 self.assertEqual(self.gate([{"name": name, "value": allowed}]).returncode, 0)
                 result = self.gate([{"name": name, "value": allowed + 1}])

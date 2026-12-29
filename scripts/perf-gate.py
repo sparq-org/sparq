@@ -35,6 +35,7 @@
 #   comp_disk_index_bytes_per_triple 0% auto  compressed saved index, same graph
 #   op_allocs_total               1%   auto   one allocation count per operator, summed. Exact on one
 #                                             build, but one more allocation is not a regression
+#   retrieval allocation counts   0%   auto   fixed single-worker operations, checked separately
 #   wasm_bundle_bytes             2%   auto   browser bundle size — grows only DELIBERATELY (see RAISE)
 #   parse_ns_per_byte            12%   noise  wall-clock-derived; ADVISORY / NON-BLOCKING (a regression
 #                                             WARNS but never fails the gate — shared-runner variance
@@ -122,12 +123,12 @@ import os
 import sys
 
 if __spec__ and __spec__.parent:
-    from .lib import ratchet
+    from .lib import bench_series, ratchet
 else:
     # Isolated interpreters and file loaders can omit the script directory.
     sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
     try:
-        from lib import ratchet
+        from lib import bench_series, ratchet
     finally:
         sys.path.pop(0)
 
@@ -135,7 +136,8 @@ else:
 DEFAULT_BASELINE = ratchet.baseline_path(__file__, "perf-baseline.json")
 
 RESOURCE_RATCHETS = {"disk_index_bytes_per_triple": 0.0, "comp_disk_index_bytes_per_triple": 0.0,
-                     "op_allocs_total": 0.01}
+                     "op_allocs_total": 0.01,
+                     **dict.fromkeys(bench_series.RETRIEVAL_ALLOCS, 0.0)}
 
 # Fallback per-metric config if a baseline file is absent (first bootstrap). The floor=None means
 # "no floor yet — establish it from the current run" (cannot regress against nothing).
