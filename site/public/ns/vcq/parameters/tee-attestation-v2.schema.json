@@ -1,25 +1,30 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://w3id.org/sparq/vcq/parameters/risc0-authenticated-rdf-v5.schema.json",
-  "title": "Parameters of urn:sparq:vcq:method:risc0-authenticated-rdf:v5",
-  "$comment": "VCQ-DOC-8: artifactDigest is a base64url multibase string of 32 bytes, the SHA-256 digest of the guest file. ZKVM-10: verificationKey encodes the image ID of the same guest.",
+  "$id": "https://w3id.org/sparq/vcq/parameters/tee-attestation-v2.schema.json",
+  "title": "Parameters of urn:sparq:vcq:method:tee-attestation:v2",
+  "$comment": "TEE-8: audience has at most 512 UTF-8 bytes, and is a URI if it contains a colon. ZKVM-12 defines limits.",
   "type": "object",
-  "required": ["backend", "artifactDigest", "cryptosuite"],
+  "required": ["platform", "cryptosuite", "maxAge"],
   "additionalProperties": false,
   "properties": {
-    "backend": {
-      "enum": ["urn:sparq:vcq:backend:risc0-zkvm:3.0.6:succinct", "urn:sparq:vcq:backend:risc0-zkvm:3.0.6:groth16"]
-    },
-    "artifactDigest": {
-      "type": "string",
-      "maxLength": 44,
-      "pattern": "^u[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"
+    "platform": {
+      "enum": ["aws-nitro", "gcp-confidential-space"]
     },
     "cryptosuite": {
-      "enum": ["eddsa-rdfc-2022", "eddsa-sha256-merkle-2026", "ecdsa-rdfc-2019"]
+      "enum": ["eddsa-rdfc-2022", "ecdsa-rdfc-2019"]
     },
-    "inProofHash": {
-      "const": "urn:sparq:vcq:hash:sha-256"
+    "maxAge": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 600000
+    },
+    "audience": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "not": {
+        "enum": ["https://sts.googleapis.com", "https://sts.google.com"]
+      }
     },
     "limits": {
       "type": "object",
@@ -77,5 +82,25 @@
         }
       }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["platform"],
+        "properties": {
+          "platform": {
+            "const": "gcp-confidential-space"
+          }
+        }
+      },
+      "then": {
+        "required": ["audience"]
+      },
+      "else": {
+        "not": {
+          "required": ["audience"]
+        }
+      }
+    }
+  ]
 }

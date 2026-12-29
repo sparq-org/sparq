@@ -46,8 +46,7 @@ insecure-test-rng = []
 # `secx:property`/`secx:level` claims on the ordered `secx:AdversaryModel` /
 # `secx:CorruptionThreshold` dimensions, so an ODRL preference requiring malicious /
 # dishonest-majority security is discharged by the SHARED admissibility reasoner
-# (`sparq_trust::admissible`) instead of resting on the inert `secx:assumption`
-# provenance (issues #3275 + #6186). OFF by default. Its only dependency is the
+# (`sparq_trust::admissible`) (issues #3275 + #6186). OFF by default. Its only dependency is the
 # ZERO-dependency `sparq-secprop-vocab` leaf, so the opt-in build grows by a
 # `const &str` table plus the Turtle and the default build is byte-identical.
 secprop-annotations = ["dep:sparq-secprop-vocab"]
@@ -107,6 +106,10 @@ ed25519-dalek = { version = "2", default-features = false, features = ["std", "z
 
 # Threads for the local work of a party in `three_party`. Other crates already use it.
 rayon = { workspace = true }
+# `text_regex` compiles a character class to UTF-8 byte ranges with this crate's `utf8` module.
+# It parses the pattern itself, so none of the features (the Unicode tables) are needed.
+# `sparq-engine` already brings the crate in through `regex`.
+regex-syntax = { version = "0.8", default-features = false }
 
 # OPTIONAL — `secprop-annotations` feature only (#3275/#6186). The shared
 # `sec-prop:`/`secx:` IRI constants, single-sourced in a ZERO-dependency leaf so the
@@ -126,3 +129,5 @@ sparq-secprop-vocab = { path = "../sparq-secprop-vocab", version = "0.1.10", opt
 sparq-trust = { path = "../sparq-trust", version = "0.1.10", features = [
     "secprop-admissibility",
 ] }
+# The reference for the automata of `text_regex`.
+regex = "1"
