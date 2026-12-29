@@ -857,7 +857,7 @@ pub(super) fn eval_dec(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[I
 /// turns into "excluded". (Distinct from the lenient total order `compare_values`
 /// used by ORDER BY / MIN / MAX, which must order across every type.)
 pub(super) fn cmp_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], a: &Expression, c: &Expression, f: impl Fn(Ordering) -> bool) -> Result<Value, String> {
-    if budget::strict_numeric() {
+    if budget::full_comparison() {
         let (x, y) = (eval_expr(graph, local, b, row, a)?, eval_expr(graph, local, b, row, c)?);
         return Ok(relational_value(&x, &y, false, f));
     }
@@ -937,7 +937,7 @@ pub(super) fn relational_value(x: &Value, y: &Value, arith: bool, f: impl Fn(Ord
 
 /// SPARQL `=` (and, negated, `!=`). See [`values_equal`].
 pub(super) fn equal_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], a: &Expression, c: &Expression) -> Result<Value, String> {
-    if budget::strict_numeric() {
+    if budget::full_comparison() {
         let (x, y) = (eval_expr(graph, local, b, row, a)?, eval_expr(graph, local, b, row, c)?);
         return Ok(values_equal(&x, &y).map(Value::Bool).unwrap_or(Value::Error));
     }
@@ -1014,6 +1014,9 @@ pub(super) fn lit_kind(v: &Value) -> LitKind<'_> {
         Value::Bool(b) => LitKind::Bool(Some(*b)),
         Value::Term(Term::Literal(l)) => {
             if let Some(tag) = l.language() {
+                if l.direction().is_some() && budget::canonical_answers() {
+                    return LitKind::Unknown;
+                }
                 return LitKind::Lang(tag.to_ascii_lowercase(), l.value());
             }
             let dt = l.datatype();
@@ -1023,11 +1026,11 @@ pub(super) fn lit_kind(v: &Value) -> LitKind<'_> {
                 LitKind::Str(l.value())
             } else if dt == xsd::BOOLEAN {
                 LitKind::Bool(as_bool_val(v))
-            } else if dt == xsd::DATE_TIME || dt == xsd::DATE_TIME_STAMP {
+            } else if dt == xsd::DATE_TIME || (dt == xsd::DATE_TIME_STAMP && !budget::canonical_answers()) {
                 LitKind::DateTime(temporal_of_lit(l).map(|value| value.timeline))
             } else if dt == xsd::DATE {
                 LitKind::Date(temporal_of_lit(l).map(|value| value.timeline))
-            } else if dt.as_str().starts_with("http://www.w3.org/2001/XMLSchema#") {
+            } else if dt.as_str().starts_with("http://www.w3.org/2001/XMLSchema#") && !budget::canonical_answers() {
                 LitKind::OtherXsd(dt.as_str(), l.value())
             } else {
                 LitKind::Unknown
@@ -1076,7 +1079,7 @@ pub(super) fn values_equal(x: &Value, y: &Value) -> Option<bool> {
         return None;
     }
     if let (Value::Term(p), Value::Term(q)) = (x, y) {
-        if p == q {
+        if p == q && !(matches!(p, Term::Triple(_)) && budget::canonical_answers()) {
             // sameTerm decides even for unknown datatypes, except a float/double NaN:
             // op:numeric-equal(NaN, NaN) is false in both capacity modes.
             return Some(!term_is_nan_literal(p));
@@ -1084,10 +1087,13 @@ pub(super) fn values_equal(x: &Value, y: &Value) -> Option<bool> {
         // RDF 1.2 triple terms compare componentwise, with VALUE equality on the
         // objects (`<<(:a :b 01)>> = <<(:a :b 1)>>` is true, errors propagate).
         if let (Term::Triple(a), Term::Triple(b)) = (p, q) {
-            if a.subject != b.subject || a.predicate != b.predicate {
+            let same = a.subject == b.subject && a.predicate == b.predicate;
+            if !same && !budget::canonical_answers() {
                 return Some(false);
             }
-            return values_equal(&Value::Term(a.object.clone()), &Value::Term(b.object.clone()));
+            // Under the canonical rules an undecided component is an error even
+            // when another component differs.
+            return values_equal(&Value::Term(a.object.clone()), &Value::Term(b.object.clone())).map(|o| o && same);
         }
         if !matches!(p, Term::Literal(_)) || !matches!(q, Term::Literal(_)) {
             return Some(false); // IRI / bnode: identity decides
@@ -1097,6 +1103,9 @@ pub(super) fn values_equal(x: &Value, y: &Value) -> Option<bool> {
     if matches!(ka, LitKind::NotLiteral) || matches!(kb, LitKind::NotLiteral) {
         return Some(false); // computed literal vs non-literal term
     }
+    if budget::canonical_answers() && recognized_family(x, &ka)? != recognized_family(y, &kb)? {
+        return Some(false);
+    }
     use LitKind::*;
     match (ka, kb) {
         (Num(Some(a)), Num(Some(b))) => Some(comparison_num_cmp(a, b) == Some(Ordering::Equal)),
@@ -1104,9 +1113,9 @@ pub(super) fn values_equal(x: &Value, y: &Value) -> Option<bool> {
         (Str(a), Str(b)) => Some(a == b),
         (Bool(Some(a)), Bool(Some(b))) => Some(a == b),
         (Bool(_), Bool(_)) => None,
-        (DateTime(Some(a)), DateTime(Some(b))) => ExactTimeline::compare(a, b).map(|o| o == Ordering::Equal),
-        (Date(Some(a)), Date(Some(b))) => ExactTimeline::compare(a, b).map(|o| o == Ordering::Equal),
-        (DateTime(_), DateTime(_)) | (Date(_), Date(_)) => None,
+        (DateTime(a), DateTime(b)) | (Date(a), Date(b)) => {
+            compare_time(x, y, a, b).map(|o| o == Ordering::Equal)
+        }
         // date and dateTime values are disjoint -> known different.
         // An ill-formed operand (e.g. a timezone-free dateTimeStamp) is not a value: error.
         (DateTime(Some(_)), Date(Some(_))) | (Date(Some(_)), DateTime(Some(_))) => Some(false),
@@ -1131,14 +1140,44 @@ pub(super) fn value_compare_strict(x: &Value, y: &Value) -> Option<Ordering> {
         (Num(_), Num(_)) => exact_value_cmp(x, y),
         (Str(a), Str(b)) => Some(a.cmp(b)),
         (Bool(Some(a)), Bool(Some(b))) => Some(a.cmp(&b)),
-        (DateTime(Some(a)), DateTime(Some(b))) => ExactTimeline::compare(a, b),
-        (Date(Some(a)), Date(Some(b))) => ExactTimeline::compare(a, b),
+        (DateTime(a), DateTime(b)) | (Date(a), Date(b)) => compare_time(x, y, a, b),
+        // SPARQL maps no ordering operator to these kinds.
+        (Lang(..), Lang(..)) | (OtherXsd(..), OtherXsd(..)) if budget::canonical_answers() => None,
         // Same language tag: compare values (the suites' lenient extension).
         (Lang(t1, v1), Lang(t2, v2)) if t1 == t2 => Some(v1.cmp(v2)),
         // Same other-XSD datatype: lexical order (correct for time, gYear, …).
         (OtherXsd(d1, l1), OtherXsd(d2, l2)) if d1 == d2 => Some(l1.cmp(l2)),
         _ => None,
     }
+}
+
+/// The value space of a well-typed literal of a recognized datatype. The spaces
+/// are disjoint, so literals of two families are known to differ.
+fn recognized_family(v: &Value, kind: &LitKind) -> Option<u8> {
+    let valid_time = |time: &Option<ExactTimeline>| {
+        time.is_some()
+            || matches!(v, Value::Term(Term::Literal(l)) if crate::canonical::instant(l.as_ref()).is_some())
+    };
+    match kind {
+        LitKind::Num(n) if n.is_some() || beyond_tower_lexical(v).is_some() => Some(0),
+        LitKind::Str(_) => Some(1),
+        LitKind::Bool(Some(_)) => Some(2),
+        LitKind::DateTime(t) if valid_time(t) => Some(3),
+        LitKind::Date(t) if valid_time(t) => Some(4),
+        LitKind::Lang(..) => Some(5),
+        _ => None,
+    }
+}
+
+fn compare_time(x: &Value, y: &Value, a: Option<ExactTimeline>, b: Option<ExactTimeline>) -> Option<Ordering> {
+    if let Some(order) = a.zip(b).and_then(|(a, b)| a.compare(b)) {
+        return Some(order);
+    }
+    if !budget::canonical_answers() {
+        return None;
+    }
+    let (Value::Term(Term::Literal(x)), Value::Term(Term::Literal(y))) = (x, y) else { return None };
+    Some(crate::canonical::instant(x.as_ref())?.cmp(&crate::canonical::instant(y.as_ref())?))
 }
 
 /// Classify the bounded numeric value without consuming arithmetic capacity.
@@ -1517,13 +1556,7 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
         // errors as before; computed numerics/booleans are literal values, so they pass.
         // Differential (bead): Oxigraph errors here too; rdflib leniently returns ITS
         // internal label — divergent-by-engine, exactly why the label must not leak.
-        F::Str => match ev(0)? {
-            Value::Term(Term::NamedNode(n)) => simple(n.as_str().to_string()),
-            Value::Term(Term::Literal(l)) => simple(l.value().to_string()),
-            Value::Num(n) => simple(numeric_lexical(n)),
-            Value::Bool(b) => simple(b.to_string()),
-            _ => Value::Error,
-        },
+        F::Str => string_form(&ev(0)?).map_or(Value::Error, simple),
         // STRLEN's operand is a STRING LITERAL (simple / lang-tagged /
         // xsd:string), per SPARQL 1.1 §17.4.3.2 `xsd:integer STRLEN(string literal)`.
         // An IRI / number / boolean is a TYPE ERROR — NOT its STR() length (the old
@@ -1982,7 +2015,7 @@ pub(super) fn cmp_compiled(
     c: &CompiledExpr,
     f: impl Fn(Ordering) -> bool,
 ) -> Result<Value, String> {
-    if budget::strict_numeric() {
+    if budget::full_comparison() {
         let (x, y) = (eval_compiled(graph, local, b, row, a)?, eval_compiled(graph, local, b, row, c)?);
         return Ok(relational_value(&x, &y, false, f));
     }
@@ -2086,7 +2119,7 @@ pub(super) fn equal_compiled(
     a: &CompiledExpr,
     c: &CompiledExpr,
 ) -> Result<Value, String> {
-    if budget::strict_numeric() {
+    if budget::full_comparison() {
         let (x, y) = (eval_compiled(graph, local, b, row, a)?, eval_compiled(graph, local, b, row, c)?);
         return Ok(values_equal(&x, &y).map(Value::Bool).unwrap_or(Value::Error));
     }
@@ -2961,6 +2994,14 @@ pub(super) fn parse_datetime(s: &str) -> Option<[f64; 6]> {
         }
     }
     Some([year as f64, month as f64, day as f64, hours as f64, minutes as f64, seconds])
+}
+
+/// STR and GROUP_CONCAT accept IRIs and literals, including computed values.
+pub(super) fn string_form(v: &Value) -> Option<String> {
+    match v {
+        Value::Term(Term::BlankNode(_)) => None,
+        _ => value_str(v),
+    }
 }
 
 pub(super) fn value_str(v: &Value) -> Option<String> {
