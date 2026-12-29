@@ -24,7 +24,7 @@ JOB_PAGE_SIZE = 100
 JOB_PAGE_LIMIT = 2
 # Both pinned to the live matrices by test_ci_nightly_freshness.py.
 COVERAGE_JOBS = 4
-MUTATION_JOBS = 51
+MUTATION_JOBS = 60
 COVERAGE = "coverage (nightly, full incl. heavy vectors)"
 COVERAGE_STEP = "Measure + enforce per-crate coverage (FULL tier, max-remeasure gate)"
 MUTATION = "mutation ratchet (cargo-mutants, advisory)"
