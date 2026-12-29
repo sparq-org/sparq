@@ -77,13 +77,12 @@ async fn token(cfg: &StorageConfig) -> HandoverToken {
     token
 }
 
-/// Delete every body that neither the index nor a stored list names.
-async fn sweep(cfg: &StorageConfig, server: &Server) {
+/// How many bodies neither the index nor a stored list names.
+async fn unused(cfg: &StorageConfig, server: &Server) -> usize {
     let options = ReconcileOptions {
         grace: Duration::ZERO,
         ..Default::default()
     };
-    // Its deletions wait for the reclaim delay, so finish them here.
     let NativeBlobs::Object(blobs) = cfg.native_blobs(None).unwrap() else {
         panic!("expected the object backend")
     };
@@ -91,6 +90,7 @@ async fn sweep(cfg: &StorageConfig, server: &Server) {
         .await
         .unwrap();
     assert_eq!(report.delete_errors, 0);
+    report.orphaned
 }
 
 #[test]
@@ -136,8 +136,9 @@ fn the_writer_moves_to_a_replica_and_back_and_snapshots_keep_their_bytes() {
         for server in [&writer, &on_a, &on_c] {
             assert_eq!(body(site.read(server, "/moved").await).await, "after");
         }
-        // The new writer has never held the snapshot, and still keeps its bytes.
-        sweep(&site.writing(&b), &writer).await;
+        // The new writer has never held the snapshot, and still keeps its bytes. Only the first
+        // body of the other resource is left over.
+        assert_eq!(unused(&site.writing(&b), &writer).await, 1);
 
         let second = site.hand_over(&writer, &["a"]).await;
         assert_ne!(second.position.timeline, first.position.timeline);
@@ -157,9 +158,12 @@ fn the_writer_moves_to_a_replica_and_back_and_snapshots_keep_their_bytes() {
                 sparq_core::shipping::Inclusion::Included
             );
         }
-        sweep(&site.writer(false), &writer).await;
+        assert_eq!(unused(&site.writer(false), &writer).await, 1);
         writer.stop().await;
-        site.writer(false).restore_snapshot(&snapshot).await.unwrap();
+        site.writer(false)
+            .restore_snapshot(&snapshot)
+            .await
+            .unwrap();
         let writer = site.boot(&site.writer(false), false).await;
         assert_eq!(
             body(site.read(&writer, "/kept").await).await,
@@ -173,7 +177,11 @@ fn the_writer_moves_to_a_replica_and_back_and_snapshots_keep_their_bytes() {
 fn a_missing_replica_keeps_the_writer_unless_the_operator_goes_on_without_it() {
     run(async {
         let site = Site::new();
-        let writer = site.boot(&site.writer(false), true).await;
+        let sweeping = Some(Duration::from_millis(100));
+        let writer = site
+            .try_boot(&site.writer(false), true, |app| app, sweeping)
+            .await
+            .unwrap();
         let image = site.image(&writer).await;
         let (b, on_b) = site.join(&image, &writer.listener.url, "b").await;
         let relay = Relay::start(&site, &writer).await;
@@ -201,6 +209,24 @@ fn a_missing_replica_keeps_the_writer_unless_the_operator_goes_on_without_it() {
             site.snapshot(&writer).await;
         }
         assert!(site.writer(false).handover_token().await.is_err());
+        // Its background sweep goes on too, and marks a body that is left over for deletion.
+        let before = site.position(&writer).await;
+        let leftover = "b1-00000000000000000000000000000001";
+        let blobs = site.writer(false).native_blobs(None).unwrap();
+        blobs.put(leftover, Bytes::from("text")).await.unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
+        let file = fs::File::options()
+            .write(true)
+            .open(site.objects.0.join(leftover))
+            .unwrap();
+        file.set_modified(old).unwrap();
+        timeout(Duration::from_secs(5), async {
+            while site.position(&writer).await == before {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the sweep has not started again");
 
         let reply = answer(ask(&["b", "c"], true), StatusCode::OK).await;
         assert_eq!(reply["missing"], serde_json::json!(["c"]));
@@ -455,7 +481,11 @@ fn only_the_operator_of_a_shipping_writer_can_hand_it_over() {
             r#"{"wait_for":["b c"]}"#,
             &format!(r#"{{"wait_for":["{long}"]}}"#),
         ] {
-            let ask = site.http.post(&url).bearer_auth(DRAINER).body(ask.to_owned());
+            let ask = site
+                .http
+                .post(&url)
+                .bearer_auth(DRAINER)
+                .body(ask.to_owned());
             assert_eq!(ask.send().await.unwrap().status(), StatusCode::BAD_REQUEST);
         }
         // Any other method belongs to the resource of that name.
@@ -473,7 +503,12 @@ fn only_the_operator_of_a_shipping_writer_can_hand_it_over() {
         writer.stop().await;
 
         // A name that the settings accept is one that the writer accepts.
-        for (name, valid) in [("eu-1.b_2", true), ("", false), ("b c", false), (&*long, false)] {
+        for (name, valid) in [
+            ("eu-1.b_2", true),
+            ("", false),
+            ("b c", false),
+            (&*long, false),
+        ] {
             let vars = [
                 (ENV_DATA_DIR, "data"),
                 (ENV_BLOB_URL, "s3://bucket"),
@@ -488,5 +523,40 @@ fn only_the_operator_of_a_shipping_writer_can_hand_it_over() {
         for token in ["", "a.1", &"0".repeat(64)] {
             assert!(token.parse::<HandoverToken>().is_err());
         }
+    });
+}
+
+/// Accepted edits are stored only by the final checkpoint of a drain, which a handover skips.
+#[cfg(feature = "crdt-sync")]
+#[test]
+fn a_server_with_collaboration_sessions_is_not_handed_over() {
+    run(async {
+        let site = Site::new();
+        let writer = site.boot(&site.writer(false), true).await;
+        site.put(&writer, "/item", "text").await;
+        let ticket = site
+            .signed(&writer, Method::POST, "/.crdt/tickets")
+            .json(&serde_json::json!({"room": format!("{BASE_URL}/")}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ticket.status(), StatusCode::CREATED);
+        let ticket: serde_json::Value = ticket.json().await.unwrap();
+        let url = url::Url::parse(ticket["url"].as_str().unwrap()).unwrap();
+        let origin = writer.listener.url.replacen("http", "ws", 1);
+        let url = format!("{origin}{}?{}", url.path(), url.query().unwrap());
+        let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        // The room can keep edits after its last client has left.
+        for socket in [Some(socket), None] {
+            let ask = serde_json::json!({"wait_for": ["b"], "time_limit_secs": 1});
+            let ask = site.ask(&writer.listener.url, ask);
+            let reply = answer(ask, StatusCode::CONFLICT).await;
+            let reason = reply["error"].as_str().unwrap();
+            assert!(reason.contains("collaboration"), "{reason}");
+            site.put(&writer, "/item", "still the writer").await;
+            drop(socket);
+        }
+        // The step that stores the edits keeps the index open, and only `Drain::run` runs it.
+        writer.listener.stop().await;
     });
 }

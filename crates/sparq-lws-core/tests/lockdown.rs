@@ -31,6 +31,8 @@ static ONE_SERVER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const SNAPSHOT: &str = "/admin/snapshot";
 const DRAIN: &str = "/admin/drain";
+/// Ends a shipping writer for a replica, on the drain token. Without the feed there is none.
+const HANDOVER: &str = "/admin/handover";
 const ROTATE: &str = "/admin/crypt/rotate-dek";
 const REWRAP: &str = "/admin/crypt/rewrap";
 const REENCRYPT: &str = "/admin/crypt/reencrypt";
@@ -43,7 +45,7 @@ const FEED: [&str; 2] = ["/admin/ship/head", "/admin/ship"];
 /// and untested. Its success then needs an assertion beside the snapshot's.
 /// Builds without `crypt` leave its paths to the resource router.
 const ROUTES: &[&str] = &[
-    SNAPSHOT, DRAIN, ROTATE, REWRAP, REENCRYPT, FEED[0], FEED[1], "/livez", "/readyz",
+    SNAPSHOT, DRAIN, HANDOVER, ROTATE, REWRAP, REENCRYPT, FEED[0], FEED[1], "/livez", "/readyz",
 ];
 
 /// The answer to an accepted key-maintenance call. None of these routes has a token of its
