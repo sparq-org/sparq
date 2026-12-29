@@ -80,7 +80,7 @@ methods documented in [data formats](../data-formats/named-accessors.md).
 ```toml
 [dependencies]
 sparq-core = "0.1"
-sparq-engine = "0.1"   # default features: parallel, regex, digest, canonical-answers
+sparq-engine = "0.1"   # default features: parallel, regex, digest, canonical-answers, spatial-join
 oxrdf = { version = "0.3", features = ["rdf-12"] }   # only if you build Terms yourself
 ```
 
@@ -1564,7 +1564,7 @@ SPARQL Update `USING` identity behavior.
   The owning `rewrite::rewrite_query(Query) -> Query` remains available as a convenience wrapper.
   When off, zero rewrite code compiles, the
   default native + wasm builds are byte-identical, and no new dependencies are added (no `unsafe`).
-- **Spatial joins** use [the GeoSPARQL provider](../geosparql/SKILL.md) installed with
+- **Spatial joins** (feature `spatial-join`, on by default and turned on by `sparq-geo`) use [the GeoSPARQL provider](../geosparql/SKILL.md) installed with
   `with_spatial_index` and matching registered functions. For a mandatory filter such
   as `geof:sfIntersects(?a, ?b)` between disconnected groups, the engine normally
   batches the smaller set of distinct indexed IDs. For a few rows against a
@@ -1753,8 +1753,9 @@ SPARQL Update `USING` identity behavior.
   });
   # Ok::<(), String>(())
   ```
-- **Default cargo features** (`parallel`, `regex`, `digest`, `canonical-answers`): `canonical-answers`
-  adds [canonical answers](#canonical-answers); `regex` powers REGEX/REPLACE; `digest`
+- **Default cargo features** (`parallel`, `regex`, `digest`, `canonical-answers`, `spatial-join`):
+  `canonical-answers` adds [canonical answers](#canonical-answers); `spatial-join` joins geometries
+  through an installed spatial index; `regex` powers REGEX/REPLACE; `digest`
   powers MD5/SHA*; `parallel` enables rayon scan/join/sort/aggregate. The **wasm** crate
   (`sparq-wasm`) disables defaults, so on `wasm32-unknown-unknown` REGEX/hash builtins and
   `QueryBudget::deadline` are absent (`max_rows` still works) unless `sparq-wasm` forwards its

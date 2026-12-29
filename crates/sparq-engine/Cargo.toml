@@ -32,8 +32,11 @@ rustdoc-args = ["--cfg", "docsrs"]
 # `canonical-answers` adds `QueryBudget::canonical_answers` and `sparq_engine::canonical`, the
 # answer rules of the ZK-SPARQL specification; default-on for native, off for the browser
 # bundle, which has no way to ask for them.
-default = ["parallel", "regex", "digest", "canonical-answers"]
+# `spatial-join` joins two groups of geometries through an installed `SpatialProvider`;
+# default-on for native, off for the browser bundle, which has no provider. `sparq-geo` turns it on.
+default = ["parallel", "regex", "digest", "canonical-answers", "spatial-join"]
 canonical-answers = []
+spatial-join = []
 parallel = ["dep:rayon", "sparq-core/parallel"]
 regex = ["dep:regex"]
 digest = ["dep:md-5", "dep:sha1", "dep:sha2"]

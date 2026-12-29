@@ -1450,6 +1450,7 @@ fn try_capped(
             if !bgp_uses_binary(&patterns) || !extract_quoted_constraints(&patterns).1.is_empty() {
                 return Ok(None); // Cycles and triple-term decomposition need a different plan.
             }
+            #[cfg(feature = "spatial-join")]
             if let Some(index) = spatial::active() {
                 if let Some(b) = spatial_join::try_join(
                     graph,
@@ -2749,6 +2750,7 @@ pub(super) fn eval_graph_pattern_unsubstituted(
         if let Some(b) = eqjoin::try_eq_component_join(graph, local, &patterns, &filters)? {
             return Ok(b);
         }
+        #[cfg(feature = "spatial-join")]
         if let Some(index) = spatial::active() {
             if let Some(b) =
                 spatial_join::try_join(graph, local, &patterns, &filters, index.as_ref(), None)?
@@ -2802,6 +2804,7 @@ pub(super) fn eval_graph_pattern_unsubstituted(
             if let Some(b) = try_theta_antijoin(graph, local, expr, inner)? {
                 return Ok(b);
             }
+            #[cfg(feature = "spatial-join")]
             if let Some(index) = spatial::active() {
                 if let Some(b) = spatial_join::try_paths(graph, local, inner, expr, index.as_ref())?
                 {
