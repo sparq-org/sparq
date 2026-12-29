@@ -16,9 +16,9 @@ ONE place decides two things, in this order:
      finding there rather than a silent narrowing here. (`ci_select.py` keeps its wider
      trigger table unchanged — every other workflow reads it.)
   2. TIER. `full` for the audited `_FULL_TIER` crate list below and for every
-     uncertainty; `quick` otherwise. `quick` lints and tests the DIRECTLY CHANGED crates;
-     `full` tests their reverse closure within the shared suite. Proof suites follow
-     direct changes, the shared inputs marked below and every uncertainty.
+     uncertainty; `quick` otherwise. `quick` tests the directly changed crates and
+     `full` tests their reverse closure within the shared suite. A repeat of a green
+     pull-request run keeps full Clippy but can run quick tests on the new merge.
 
 EVERY UNCERTAINTY TAKES `everything()`: a constant set that needs no cargo metadata — a
 set narrowed through a dependency graph we have just said we do not trust would be a check
@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import json
 import os
 import re
 import subprocess
@@ -131,8 +132,7 @@ _EVERYTHING_PATHS = [
 ]
 
 # ---------------------------------------------------------------------------
-# THE AUDITED FULL-TIER CRATE LIST. One entry per surface, with the reason it may never
-# run the narrow tier. A path matching ANY entry forces tier=full.
+# THE AUDITED FULL-TIER CRATE LIST. Each entry says why the original run needs full.
 #
 # A `/**` suffix is a directory prefix (the directory itself or anything under it);
 # a `*` elsewhere is an fnmatch wildcard; any other entry is an exact repo path.
@@ -219,7 +219,7 @@ def _matches(path: str, pattern: str) -> bool:
 
 
 def full_tier_match(path: str) -> str | None:
-    """The reason `path` may not run the narrow tier, or None."""
+    """The reason `path` selects the full tier, or None."""
     return next((why for pattern, why in _FULL_TIER if _matches(path, pattern)), None)
 
 
@@ -360,6 +360,7 @@ class Plan:
     #: None keeps every path-based gate on for the whole set.
     paths: list[str] | None = None
     all_proofs: bool = False  # Also test proof crates that did not change.
+    repeat_of: int | None = None  # First success of this run.
 
     @property
     def scope(self) -> list[str]:
@@ -487,6 +488,43 @@ def _changed_crates(paths: list[str], members: dict[str, str],
     return out
 
 
+def _read_attempt(repo: str, run: int, number: int) -> bytes:
+    path = f"repos/{repo}/actions/runs/{run}/attempts/{number}"
+    return subprocess.check_output(["gh", "api", "-X", "GET", path], stderr=subprocess.PIPE)
+
+
+def _first_success(root: Path) -> int | None:
+    """Only the first success is sure to have run without this shortcut."""
+    try:
+        current = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
+        if current == "1" or not os.environ.get("GH_TOKEN"):
+            return None
+        run_id = os.environ["GITHUB_RUN_ID"]
+        repo = os.environ["GITHUB_REPOSITORY"]
+        if not repo or not all(re.fullmatch("[1-9][0-9]*", s) for s in (current, run_id)):
+            return None
+        run = int(run_id)
+        # The API names the PR head. GITHUB_SHA names our new merge.
+        head = _git(root, "rev-parse", "--verify", "HEAD^2")
+        for number in range(1, int(current)):
+            row = json.loads(_read_attempt(repo, run, number))
+            if (type(row["id"]) is not int or row["id"] != run
+                    or type(row["run_attempt"]) is not int or row["run_attempt"] != number
+                    or row["repository"]["full_name"] != repo
+                    or row["event"] != "pull_request" or row["head_sha"] != head
+                    or row["path"].split("@", 1)[0] != ".github/workflows/ci-fast.yml"
+                    or row["status"] != "completed"
+                    or not isinstance(row["conclusion"], str) or not row["conclusion"]):
+                return None
+            # A failed or cancelled repeat cannot undo this success. The run fixes
+            # the head and every attempt tests a fresh merge with main.
+            if row["conclusion"] == "success":
+                return number
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return None
+
+
 def plan(root: Path = ROOT, base: str | None = None) -> Plan:
     """The tier for this change. Every uncertainty answers `everything()`."""
     event = os.environ.get("GITHUB_EVENT_NAME", "")
@@ -524,29 +562,38 @@ def plan(root: Path = ROOT, base: str | None = None) -> Plan:
             if not changed <= names:
                 raise ci_select.SelectorError(f"not workspace members: {sorted(changed - names)}")
             path, rule = next(((p, r) for p, r in shared if r.proofs), shared[0])
-            return _whole_set(f"{path}: {rule.reason}", names, changed, proofs=rule.proofs)
-        if not changed:
+            full = _whole_set(f"{path}: {rule.reason}", names, changed, proofs=rule.proofs)
+        elif not changed:
             # No crate reads any of it, so no Rust build or test here can see it: no
             # toolchain, no cache, no cargo. Not even `cargo metadata`, which under a
             # pinned rust-toolchain.toml is all three — so this decision is reached
             # BEFORE the dependency graph is ever asked for.
             return Plan("none", False, "no Rust effect: no crate reads the changed paths",
                         paths=paths)
-        workspace = ci_select.parse_workspace(ci_select.load_metadata(None, str(root)))
-        if not changed <= workspace.members:
-            raise ci_select.SelectorError(
-                f"not workspace members: {sorted(changed - workspace.members)}")
-        affected = sorted(set().union(*(ci_select.reverse_closure(crate, workspace.reverse_adj)
-                                        for crate in changed)) & workspace.members)
-        # By CRATE and not only by path: a file the ownership map gives to a listed crate
-        # sits outside that crate's directory, and so does its Cargo.lock record.
-        homes = [directory for directory, name in members.items() if name in changed]
-        forced = next(((p, why) for p in [*paths, *homes] if (why := full_tier_match(p))), None)
-        if forced:
-            return Plan("full", True, f"{forced[0]} is on the full-tier list ({forced[1]})",
+        else:
+            workspace = ci_select.parse_workspace(ci_select.load_metadata(None, str(root)))
+            if not changed <= workspace.members:
+                raise ci_select.SelectorError(
+                    f"not workspace members: {sorted(changed - workspace.members)}")
+            affected = sorted(set().union(*(ci_select.reverse_closure(crate, workspace.reverse_adj)
+                                            for crate in changed)) & workspace.members)
+            # Ownership and lock changes can reach a listed crate outside its directory.
+            homes = [directory for directory, name in members.items() if name in changed]
+            forced = next(((p, why) for p in [*paths, *homes] if (why := full_tier_match(p))), None)
+            if not forced:
+                return Plan("quick", True, f"quick tier: {' '.join(sorted(changed))} changed",
+                            sorted(changed), affected, paths)
+            full = Plan("full", True, f"{forced[0]} is on the full-tier list ({forced[1]})",
                         sorted(changed), affected, paths)
-        return Plan("quick", True, f"quick tier: {' '.join(sorted(changed))} changed",
-                    sorted(changed), affected, paths)
+
+        # Only known full plans reach here. Shared inputs expand the build, so
+        # use the original diff for quick tests.
+        if base is None and (number := _first_success(root)):
+            reason = (f"ci-fast repeat after attempt {number} passed the full plan for this head. "
+                      "Running quick tests with full Clippy on current main.")
+            return Plan("quick", True, reason, sorted(changed), full.affected, full.paths,
+                        repeat_of=number)
+        return full
     except Exception as exc:  # fail closed: an error never narrows the check
         return everything(f"selection failed: {exc}", paths or _touched(root), root, base_rev)
 
@@ -581,8 +628,9 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
     # named with `-p` here) and every non-host feature leg (the wasm32-target clippy
     # runs). Every workspace member does build on a plain Linux runner with its default
     # features — that is what ci.yml's `clippy --workspace --all-targets` is.
-    # Compile affected proof crates on the full tier even when their tests wait for main.
-    linted = NEXTEST_TODAY | PROOF_CRATES if p.tier == "full" else NEXTEST_TODAY
+    # Recheck the same targets and features against the new main, including test code.
+    full_build = p.tier == "full" or p.repeat_of is not None
+    linted = NEXTEST_TODAY | PROOF_CRATES if full_build else NEXTEST_TODAY
     clippy = sorted((set(p.affected) & linted) | set(p.changed)) if p.rust else []
     # nextest: the closure within today's set on `full`, the changed crates on `quick`.
     # The crates with a command line of their own are left off both.
@@ -599,12 +647,14 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
     merkle = "sparq-merkle-suite" in scope
     # Each suite builds its own features. Dependency changes reach it on main.
     proofs = p.affected if p.all_proofs else p.changed
+    if p.repeat_of is not None:
+        proofs = []
     zkrdf = "sparq-zkrdf" in proofs
     zk_exact = "sparq-zk-exact" in proofs
     # The W3C ratchet keys on the REVERSE CLOSURE in both tiers, exactly as this check
     # does today, so an engine change still runs it in the quick tier.
     conformance = "sparq-conformance" in set(p.affected)
-    if p.tier == "full" and not (clippy or packages or merkle or zkrdf or zk_exact or conformance):
+    if full_build and not (clippy or packages or merkle or zkrdf or zk_exact or conformance):
         raise ci_select.SelectorError(
             f"full tier with nothing to run (changed={p.changed}, affected={p.affected}): "
             f"a full tier means a narrow set could not be proven enough, so an empty "
@@ -627,7 +677,7 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
         "slow": slow_filterset(root),
         # Legs with their own command line, each keyed on one crate as today.
         # Clippy above has the LWS server's SAML suite built in; this one lints it without.
-        "lws_default": str("sparq-lws-core" in scope).lower(),
+        "lws_default": str("sparq-lws-core" in (p.affected if full_build else p.changed)).lower(),
         "durable": str(p.tier == "full" and "sparq-lws-core" in scope).lower(),
         "merkle": str(merkle).lower(),
         "zkrdf": str(zkrdf).lower(),
@@ -635,7 +685,7 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
         "conformance": str(conformance).lower(),
         # The unsafe register's own inputs, from this diff rather than a second filter.
         "unsafe_register": str(p.touches(_UNSAFE_INPUTS)).lower(),
-        "guards": str(p.tier == "full" or p.touches(_GUARD_INPUTS)
+        "guards": str(full_build or p.touches(_GUARD_INPUTS)
                       or any(map(_CRATE_MANIFEST.fullmatch, p.paths))).lower(),
         # The input audit shells out to `cargo metadata`, which with a pinned
         # rust-toolchain.toml is itself a toolchain install — exactly what a diff with no
@@ -722,6 +772,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
         fh.writelines(f"{key}={value}\n" for key, value in values.items())
+    if p.repeat_of and (summary := os.environ.get("GITHUB_STEP_SUMMARY")):
+        with open(summary, "a", encoding="utf-8") as fh:
+            print(p.reason, file=fh)
     return 0
 
 

@@ -22,7 +22,8 @@
 //! to take another's group and permissions), `remove-entry` (one entry of a staging
 //! directory being removed), `remove-record` and `remove-dir` (the record, then the directory,
 //! last; the path is the staging directory), `retire` (the removal of the tree a swap replaced
-//! about to start; the path is its staging path).
+//! about to start; the path is its staging path), `open-slot` (a deferred named-graph slot about
+//! to open; its directory).
 
 use std::cell::RefCell;
 use std::path::Path;

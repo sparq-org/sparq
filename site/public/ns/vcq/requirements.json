@@ -358,6 +358,8 @@
     {"id": "EXACT-25", "document": "zksparql-exact-method", "section": "sec-exact-checks", "classes": ["H", "V"], "level": "MUST"},
     {"id": "EXACT-26", "document": "zksparql-exact-method", "section": "sec-exact-checks", "classes": ["H", "V"], "level": "MUST"},
     {"id": "EXACT-27", "document": "zksparql-exact-method", "section": "sec-exact-checks", "classes": ["H", "V"], "level": "MUST"},
+    {"id": "EXACT-54", "document": "zksparql-exact-method", "section": "sec-exact-checks", "classes": ["H", "V"], "level": "MUST"},
+    {"id": "EXACT-55", "document": "zksparql-exact-method", "section": "sec-exact-checks", "classes": ["H", "V"], "level": "MUST"},
     {"id": "EXACT-28", "document": "zksparql-exact-method", "section": "sec-exact-commit", "classes": ["H"], "level": "MUST"},
     {"id": "EXACT-29", "document": "zksparql-exact-method", "section": "sec-exact-relation", "classes": ["H", "V"], "level": "MUST"},
     {"id": "EXACT-30", "document": "zksparql-exact-method", "section": "sec-exact-relation", "classes": ["H", "V"], "level": "MUST"},

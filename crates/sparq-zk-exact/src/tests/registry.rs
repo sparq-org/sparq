@@ -273,6 +273,38 @@ fn registry_admission() {
     let mut holder = r.clone();
     holder.checks.holder_binding = Some(vec![]);
     holder.admit(r.verification_key).unwrap();
+    let mut pseudonym = r.clone();
+    pseudonym.checks.pseudonym = Some(crate::Pseudonym {
+        label: "vote".into(),
+        uses: 1,
+    });
+    let shape = r.shape().unwrap();
+    for (pseudonym, signed) in [(true, false), (false, true)] {
+        let wrong = crate::admission::Shape {
+            pseudonym,
+            signed,
+            ..shape.clone()
+        };
+        assert!(matches!(wrong.check(), Err(Error::Capacity)));
+    }
+    let mut listed = r.clone();
+    listed.checks.signed_status = Some(crate::SignedStatus {
+        max_age_seconds: 1,
+        lists: vec![],
+    });
+    for bad in [pseudonym, listed] {
+        assert!(bad.admit(r.verification_key).is_err());
+        assert!(bad.explain().first_failure.is_some());
+        assert!(crate::pq::prove(
+            &bad,
+            &bad.domain,
+            &[],
+            &Inputs::default(),
+            |_| panic!("selected"),
+            |_, _| true
+        )
+        .is_err());
+    }
     // An agreement commitment is a canonical field element.
     let mut agreement = r.clone();
     agreement.input_commitment = Some([1; 32]);
@@ -542,6 +574,8 @@ fn replay(
 ) {
     if req.link_key().is_some()
         || req.checks.holder_binding.is_some()
+        || req.checks.pseudonym.is_some()
+        || req.checks.signed_status.is_some()
         || req.input_commitment.is_some()
         || req.trust_list.is_some()
         || selected.iter().any(|c| c.source.is_none())
@@ -738,6 +772,9 @@ fn registry_proofs_verify_and_bind_everything() {
     later.query = later.query.replace("2009-05-23", "2009-05-24");
     let later = keyed(later);
     assert!(verify(&later, &yes).is_err());
+    let mut extra = yes.clone();
+    extra.pseudonym = Some([0; 32]);
+    assert!(matches!(verify(&r, &extra), Err(Error::Encoding)));
     // A verifier that lists only the other issuer rejects; so does one that
     // lists a different root of the same issuer.
     let only_two = keyed(pq_request(vec![issuers[1].clone()], QUERY));

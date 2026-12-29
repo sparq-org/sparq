@@ -36,6 +36,26 @@ test('every catalogue example derives its pinned plan and leaves no stale assets
   assert.deepEqual(keys.sort(), table.entries.map(entry => entry.vk).sort());
   for (const name of readdirSync(directory).filter(name => /^[a-f0-9]{64}\.json$/.test(name))) assert(table.entries.some(entry => entry.acir === name), 'stale catalogue program');
 });
+test('both indexed profiles resolve a pinned catalogue plan and refuse the rest', () => {
+  const issuer = testIssuerKeygen('00'.repeat(32));
+  const policy = examplePolicy({
+    bounds: { credentials: 1, quadsPerCredential: 8, rowsPerTable: 2 },
+    envelope: { openingProfile: 'indexed', openedRun: 1 },
+  }, issuer, 'urn:sparq:test:indexed');
+  const ask = (options, query = 'ASK {?s <urn:p> ?o}') =>
+    request({ query, policy: { ...policy, ...options }, nonce: '09'.repeat(32) });
+  const presence = { openingProfile: 'indexed-presence' };
+  // Both modes are pinned, so neither is a `missing catalogue plan`, and each
+  // selects its own program.
+  const table = JSON.parse(readFileSync(new URL('../assets/catalogue.json', import.meta.url)));
+  const pinned = hash => table.entries.find(entry => entry.planHash === hash);
+  assert.notEqual(ask({}).planHash, ask(presence).planHash);
+  for (const mode of [{}, presence]) assert(pinned(ask(mode).planHash), 'pinned indexed plan');
+  assert.notEqual(pinned(ask({}).planHash).vk, pinned(ask(presence).planHash).vk);
+  assert.throws(() => ask({ holderBinding: {} }), /indexed holder binding/);
+  assert.throws(() => ask(presence, 'ASK {?s <urn:p> ?o} LIMIT 1'), /presence requires positive ASK/);
+  assert.throws(() => ask({ openedRun: 65 }), /opened run/);
+});
 test('the refreshed holder requires a fresh request for an indexed SCAN plan', async t => {
   const old = JSON.parse(readFileSync(new URL('./fixtures/bgp-before-indexed-scan.json', import.meta.url)));
   const clock = old.policy.notBefore;

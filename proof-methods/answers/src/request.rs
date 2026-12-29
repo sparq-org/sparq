@@ -22,6 +22,7 @@ pub enum Key {
     Bbs2023(sparq_zkrdf::bbs::PublicKey),
     Columns(sparq_zk::sig::PublicKey),
     Schnorr(sparq_zk::sig::PublicKey),
+    IndexedSchnorr(sparq_zk::sig::PublicKey),
     /// Legacy true-ASK credential suite.
     Bbs(sparq_zkrdf::bbs::PublicKey),
     /// Dedicated authority for single-witness ASK.
@@ -44,6 +45,7 @@ impl Key {
             Self::P256Rdfc(_) => sparq_vc::ECDSA_RDFC_2019,
             Self::Ed25519Merkle(_) => VmSuite::EddsaSha256Merkle2026.name(),
             Self::Bbs2023(_) => sd::BBS_SUITE,
+            Self::IndexedSchnorr(_) => sparq_merkle_suite::indexed::NAME,
             Self::Columns(_) => sparq_merkle_suite::columns::SUITE,
             Self::Schnorr(_) => "schnorr-poseidon2-merkle-2026",
             Self::Bbs(_) => sparq_zkrdf::declaration().cryptosuite,
@@ -74,7 +76,7 @@ impl Key {
             | Self::BbsTypedMatches(pk)
             | Self::BbsCompactMatches(pk)
             | Self::Bbs2023(pk) => ([0xeb, 1], &pk.to_bytes()), // bls12_381-g2-pub
-            Self::Columns(pk) | Self::Schnorr(pk) => {
+            Self::Columns(pk) | Self::Schnorr(pk) | Self::IndexedSchnorr(pk) => {
                 return sparq_merkle_suite::metadata::multikey(pk).map_err(|_| Rejection::Issuer);
             }
         };

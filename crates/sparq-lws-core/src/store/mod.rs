@@ -66,6 +66,8 @@ pub struct Lifecycle {
     #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
     pub(crate) crypt_stop: std::sync::atomic::AtomicBool,
     held: std::sync::atomic::AtomicBool,
+    /// The backend has stopped for good: every later operation fails until the process restarts.
+    stopped: std::sync::atomic::AtomicBool,
     /// Keys owned by an in-flight write or by the sweep, one at a time. A leaf
     /// lock: taken for one set operation, never across an await or with the
     /// snapshot pins' lock. Reservations are only tried, so none waits for another.
@@ -169,6 +171,19 @@ impl Lifecycle {
             .map(|_| LifecycleGuard {
                 lease: self.clone(),
             })
+    }
+
+    /// Records that the backend has stopped and will serve nothing more in this process.
+    #[cfg(all(feature = "embedded-sparq", not(target_arch = "wasm32")))]
+    pub(crate) fn stop(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the backend has stopped for good: readiness then reports 503, so an operator or
+    /// load balancer replaces the instance.
+    pub(crate) fn has_stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Wait until the stopped service has released its lease.

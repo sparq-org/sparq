@@ -909,7 +909,11 @@ compaction swap + `recover_compaction` healer). **Fail-closed throughout:** the 
 **untouched** and no swap-sibling leftovers. A swap I/O error is recovered at once under the
 store's lock: rolled back, the OLD store is intact and the writer appends to it; completed, the
 restore succeeded. Only if neither works is the durable graph frozen (every later update refused
-until a restart re-opens the directory, which heals it to old-or-new); the writer stays alive. A
+until a restart re-opens the directory, which heals it to old-or-new); the writer stays alive. If
+the swap completes but a restored named graph cannot be opened, the directory holds the restored
+data while reads keep the data from before it; updates and `/admin/compact` are then `503` until a
+restore succeeds or the server restarts. Every durable-store failure is `503`, and the server log
+says which case it was. A
 store whose parent directory is not writable (no `<dir>.lock` beside it) serves, but its restores
 and compactions are refused: they rename the directory. `?persist=true` on an **in-memory** server is `409` (no durable dir). **Restore-on-start:**
 `--restore <FILE>` / `SPARQ_RESTORE` seeds the in-memory store before binding (bootstrap for
@@ -1706,10 +1710,17 @@ second, with the count shed since the preceding warning.
   and cannot install or serve the old view).
 
 The stateful lane is fail-closed on the same terms, and additionally **refuses** (never silently
-un-enforces) two combinations it cannot evaluate faithfully: under `odrl-authz`, a server store
-carrying ODRL policy rules (`400` — dropping a prohibition would be fail-OPEN); under
-`solid-authz-trust`, a request carrying a `"trust"` block (`400` — that extension decides over its
-own body-derived store).
+un-enforces) a combination it cannot evaluate faithfully: under `odrl-authz`, a server store
+carrying ODRL policy rules (`400` — dropping a prohibition would be fail-OPEN).
+
+Under `solid-authz-trust`, a `"trust"` block on `/authz/decide` composes with `"source":"server"`.
+The facts it admits are added to a fork of the pinned generation, which is materialised for that
+one request and then dropped, so the server's store and its cached view never see them and neither
+does any other request. A block that admits nothing is answered from the cached view. A fact that
+mentions a blank node is left out, because its label could collide with a node of the store. The
+trust rules are the caller's assertion, like the session: the server has no trust policy of its
+own, so expose the route only to a caller you would let assert both. Each request that admits a
+fact pays for a materialisation of the whole store, on the bounded build pool.
 
 ```sh
 curl -s -X POST http://127.0.0.1:3030/authz/decide -H 'Content-Type: application/json' -d '{
@@ -1769,7 +1780,7 @@ env overrides the default.
 | `--shacl-guard` | `SPARQ_SHACL_GUARD` | off | (feature `shacl`) reject non-conforming UPDATE/GSP post-states with `422` + JSON validation report; store unchanged |
 | `--shacl-shapes FILE` | `SPARQ_SHACL_SHAPES` | unset | (feature `shacl`) load the guard shapes graph once at startup, in the format of its extension (`.nt`, `.nq`, `.trig`, `.rdf` / `.owl`, else Turtle); required when the guard is on |
 | `--solid-authz` | `SPARQ_SOLID_AUTHZ` | off | (feature `solid-authz`) serve the Solid WAC/ACP authorization endpoints `POST /authz/decide`+`/wac-allow`+`/query` — a fail-closed HTTP shell over `sparq-solid`; POST the pod dataset (or `"source":"server"` for the server's own loaded store, sq-snopa.8) + an already-resolved session, get the decision / `WAC-Allow` value / access-controlled query result; read-only — see "Solid WAC/ACP authorization endpoints" |
-| *(env only — no flag)* | `SPARQ_SOLID_AUTHZ_TRUST` | off | (feature `solid-authz-trust`, implies `solid-authz`) opt-in stateless trust-graph extension to `POST /authz/decide` — a request may carry an additional `"trust"` JSON block containing credentials, a trust policy, and signed certification edges; the server runs the cert-graph closure (`derive_effective_rules`) and the `sparq_trust::admit` gate over them, injects any admitted facts into the pod dataset, then runs the unchanged WAC/ACP decision; double-opt-in: the feature must be compiled AND this flag set AND the request must carry a `"trust"` block — see "Stateless trust-graph decision extension (sq-pfae.17)"; honest scope: anchored-not-proven clear-path only (no ZK/unlinkability claim; sq-qhy4 external audit PENDING) |
+| *(env only — no flag)* | `SPARQ_SOLID_AUTHZ_TRUST` | off | (feature `solid-authz-trust`, implies `solid-authz`) opt-in stateless trust-graph extension to `POST /authz/decide` — a request may carry an additional `"trust"` JSON block containing credentials, a trust policy, and signed certification edges; the server runs the cert-graph closure (`derive_effective_rules`) and the `sparq_trust::admit` gate over them, injects any admitted facts into the pod dataset (the request's own, or a per-request fork of the server's store under `"source":"server"`), then runs the unchanged WAC/ACP decision; double-opt-in: the feature must be compiled AND this flag set AND the request must carry a `"trust"` block — see "Stateless trust-graph decision extension (sq-pfae.17)"; honest scope: anchored-not-proven clear-path only (no ZK/unlinkability claim; sq-qhy4 external audit PENDING) |
 | *(env only — no flag)* | `SPARQ_SOLID_AUTHZ_TRUST_MAX_PAIRS` | `16384` | (feature `solid-authz-trust`) combined verify budget: `3 × certifications + direct rules + presented credentials + (direct rules + certifications) × presented credentials`. This includes key decodes and per-credential canonicalize-and-commit, even without a matching rule. Checked before key decoding and admission; excess → `403` with `trustDenyReason: "trust verify budget exceeded"`, retaining `trustDenied: true`. A sole override retains the legacy signature/pair ceiling and derives the combined allowance; with both limits explicit, `0` permits none of this work. |
 | *(env only — no flag)* | `SPARQ_SOLID_AUTHZ_TRUST_MAX_PAIR_CHECKS` | `4096` | (feature `solid-authz-trust`) certification signatures plus potential rule/credential pairs; checked alongside the combined decode/commit allowance. Preserves the original pairing boundary. Excess → `403` trust deny before verification. |
 | *(env only — no flag)* | `SPARQ_SOLID_AUTHZ_TRUST_MAX_CERTIFICATIONS` | `2048` | (feature `solid-authz-trust`) maximum certification edges per block, checked before any signature verification; excess → `403` trust deny. `0` permits no certifications. |
@@ -2198,10 +2209,13 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   entry. Use the durable drop methods to change the persisted set. Public named accessors refuse
   moving durable children and refuse inserting in-memory children into a directory-backed root.
   A stale child may be removed from memory without changing the current directories.
-- **Writable opens validate before cleanup.** The complete declared tree, including nested
-  named graphs, must open before undeclared slots are swept. Cleanup preserves separate root
+- **Startup opens every named graph.** One that cannot be opened is a startup error naming its
+  directory, and the store is left as it was.
+- **Cleanup follows validation.** The complete declared tree, including nested
+  named graphs, must open before undeclared slots are swept, by the open itself when it leaves
+  no named graph unopened and otherwise by `/admin/compact` or `sparq-cli compact`. Cleanup preserves separate root
   stores, unmarked store images and directories containing held locks. Linked `named/`
-  containers are refused before cleanup or a DROP ALL manifest commit. Only a writable opener holding the
+  containers are refused before cleanup or a DROP ALL manifest commit. Only a writable handle holding the
   exclusive store lock cleans undeclared slots. Cleanup failures leave the slot in place and
   emit a warning naming its path. Read-only opens perform no sweep. A whole-store rewrite
   (save, compaction or vacuum) produces a fresh layout.

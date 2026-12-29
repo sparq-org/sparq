@@ -182,6 +182,10 @@ pub const AUTH_GRAPH: &str = "urn:sparq:auth";
 /// holds, never touching a static grant, and (b) re-apply still-valid bridged grants
 /// after a wholesale static re-materialization rebuilds [`AUTH_GRAPH`].
 ///
+/// It also holds one record per statement naming the ODRL rule and policy behind it
+/// (`auth:odrlRule`, `auth:odrlPolicy`, over the reified statement). Those records are only
+/// here, never in [`AUTH_GRAPH`].
+///
 /// It lives in the reserved `urn:sparq:` space, so a loaded dataset cannot smuggle a
 /// forged provenance record in (it is stripped by [`PodStore::new`] like the auth view).
 pub const AUTH_BRIDGED_GRAPH: &str = "urn:sparq:auth-bridged";
@@ -306,6 +310,9 @@ pub struct PodStore {
     /// cached static view, so attaching or detaching needs no cache invalidation.
     #[cfg(feature = "odrl-bridge")]
     odrl: odrl_enforce::OdrlEnforcement,
+    /// The trust policy credentials are admitted under and the verdicts installed in the view.
+    #[cfg(feature = "trust-graph")]
+    trust: trust_wire::TrustState,
     /// The graphs the last successful static WAC/ACP materialization covered: every deny
     /// that applies to one of them is in the auth view. Emptied when the view is dropped.
     /// Only these can be granted by an attached ODRL permission.
@@ -525,6 +532,11 @@ impl PodStore {
     /// be reopened first (frozen, or with an unfinished journal frame), or whose drops fail,
     /// is kept as it is: every request is denied and every update refused.
     /// Only views materialized by this store are served.
+    ///
+    /// # Panics
+    /// Reading the pod's rules reads every named graph, so this and later calls may panic when
+    /// one of a directory-backed `graph` cannot be opened. Call [`Graph::open_all_named`] first
+    /// to get that as an error.
     #[cfg_attr(not(feature = "pattern-scope"), allow(clippy::useless_conversion))]
     pub fn new(mut graph: Graph) -> PodStore {
         if graph.check_writable().is_err() && !graph.is_frozen() && !graph.is_directory_backed() {
@@ -548,6 +560,8 @@ impl PodStore {
             last_rebuild: None,
             #[cfg(feature = "odrl-bridge")]
             odrl: odrl_enforce::OdrlEnforcement::default(),
+            #[cfg(feature = "trust-graph")]
+            trust: trust_wire::TrustState::default(),
             #[cfg(feature = "odrl-bridge")]
             statically_covered: Arc::default(),
             acp_context: Default::default(),
@@ -916,7 +930,7 @@ impl PodStore {
             .filter_map(|doc| doc.strip_suffix(loader::ACR_SUFFIX).map(|r| (r, doc)))
             .map(|(r, doc)| {
                 let name = Term::NamedNode(NamedNode::new_unchecked(doc.as_str()));
-                (r, self.graph.named_graph(&name).is_some())
+                (r, self.graph.named_graph_index(&name).is_some())
             })
             .collect();
         let controlled = |r: &str| changed.get(r).copied().unwrap_or_else(|| was(r));
@@ -1769,7 +1783,7 @@ impl PodStore {
     #[cfg(feature = "odrl-bridge")]
     fn odrl_grants(&self, session: &Session, mode: Mode, target: &str) -> bool {
         self.odrl_grants_present(session, mode, target)
-            && self.graph.named_graph(&Term::NamedNode(NamedNode::new_unchecked(target))).is_some()
+            && self.graph.named_graph_index(&Term::NamedNode(NamedNode::new_unchecked(target))).is_some()
     }
 
     /// [`PodStore::odrl_grants`] for a `target` the caller knows exists now.
@@ -2692,7 +2706,7 @@ impl PodStore {
         // evaluation of the WHERE, before the operation changes anything.
         let mut admission = budget::AuthLedger::new(self.auth_budget);
         let admission_refusal = |e| format!("update denied: {}", loader::write_admission_refusal(e));
-        let mut candidate = self.graph.fork();
+        let mut candidate = self.graph.try_fork().map_err(|e| e.to_string())?;
         let mut auth_input = false;
         let effects = if permit.var_graphs {
             let group_docs = self.group_docs();
@@ -3292,7 +3306,9 @@ impl PodStore {
     /// # Errors
     ///
     /// A policy whose `odrl:conflict` strategy `decide` cannot honour is refused, as is
-    /// one with prohibitions that names more than four `odrl:PartyCollection`s.
+    /// one with prohibitions that names more than four party collections: those its document
+    /// identifies as an `odrl:PartyCollection`, and those a membership was recorded in
+    /// ([`PodStore::add_odrl_party_membership`]).
     #[cfg(feature = "odrl-bridge")]
     pub fn attach_odrl_policy(&mut self, policy: sparq_policy::ValidatedPolicy) -> Result<(), String> {
         self.odrl.attach(policy)
@@ -3340,7 +3356,35 @@ impl PodStore {
     /// calls [`PodStore::remove_odrl_asset_membership`] or [`PodStore::detach_odrl_policies`].
     #[cfg(feature = "odrl-bridge")]
     pub fn add_odrl_asset_membership(&mut self, asset: impl Into<String>, collection: impl Into<String>) {
-        self.odrl.add_asset_membership(asset.into(), collection.into());
+        self.odrl.asset_memberships.add(asset.into(), collection.into());
+    }
+
+    /// Record `party odrl:partOf collection` as evidence on every request `party` makes, so
+    /// a permission for the collection's members covers it and one excluding them does not.
+    /// A membership that is not recorded counts as unknown, not as false: a prohibition on a
+    /// collection applies to every authenticated agent. Recording a member of an IRI makes it
+    /// a party collection in every attached policy that names it. Until then a policy that
+    /// does not declare it an `odrl:PartyCollection` is read as naming a single party.
+    ///
+    /// # Errors
+    ///
+    /// Refused, recording nothing, when an attached policy with prohibitions would then name
+    /// more than four party collections. A policy with permissions only is not refused: past
+    /// four party collections it grants nothing.
+    #[cfg(feature = "odrl-bridge")]
+    pub fn add_odrl_party_membership(
+        &mut self,
+        party: impl Into<String>,
+        collection: impl Into<String>,
+    ) -> Result<(), String> {
+        self.odrl.add_party_membership(party.into(), collection.into())
+    }
+
+    /// Withdraw the evidence [`PodStore::add_odrl_party_membership`] recorded. The party's
+    /// membership is then unknown again; the collection stays one.
+    #[cfg(feature = "odrl-bridge")]
+    pub fn remove_odrl_party_membership(&mut self, party: &str, collection: &str) {
+        self.odrl.remove_party_membership(party, collection);
     }
 
     /// Withdraw the `asset odrl:partOf collection` evidence recorded by
@@ -3348,7 +3392,7 @@ impl PodStore {
     /// memberships and the same attached policies. An absent edge is a no-op.
     #[cfg(feature = "odrl-bridge")]
     pub fn remove_odrl_asset_membership(&mut self, asset: &str, collection: &str) {
-        self.odrl.remove_asset_membership(asset, collection);
+        self.odrl.asset_memberships.remove(asset, collection);
     }
 
     /// Detach every attached ODRL policy and its membership evidence.

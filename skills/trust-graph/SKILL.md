@@ -135,7 +135,11 @@ Field-by-field, each is a **ceiling** the closure can only narrow, never widen:
 - `trust:scope` — the resource ceiling. A certification narrows WHO and WHAT-TYPE, never
   widens WHERE: the derived rule inherits the anchor's resource scope **unchanged**.
 - `trust:freshWithin` (`xsd:duration`) — the staleness ceiling: the derived rule's
-  freshness is `min(anchor.fresh_within, certification window remaining)`. The lexical
+  freshness is `min(anchor.fresh_within, certification window remaining)`. The remaining
+  window shrinks with the clock and is compared with the credential's age, so presenting a
+  credential again later (`PodStore::admit_trust_credential`) can replace its grant by one
+  that ends earlier, or remove it before the certification ends: publish a renewed
+  certification in time. The lexical
   value must be an **exact** day/time duration — `PnDTnHnMnS` (`P30D`, `PT12H`,
   `P1DT2H3M4S`). The nominal `P1Y` / `P6M` designators have no exact seconds value
   without an anchor instant, so they are **rejected fail-closed** (the whole policy is
@@ -229,10 +233,16 @@ matrix asserts against these). The variants, in gate order:
 
 With `trust-graph` ON, `PodStore` gains the admission-install methods that put derived
 grants into `<urn:sparq:auth>` **on top of** the unchanged WAC/ACP view (grants only union
-allows; a trust-graph grant can never drop a WAC/ACP grant). Two install paths — choosing
+allows; a trust-graph grant can never drop a WAC/ACP grant). Two kinds of install path — choosing
 the wrong one is a soundness bug (the `sq-xc4y` static/dynamic split):
 
-- `PodStore::admit_trust_credential_static` — the **materialise-time** path: runs only the
+- `PodStore::admit_trust_credential` — the **materialise-time** path under the store's own
+  `TrustStore` policy (`set_trust_store`, `put_trust_document`, `revoke_trust_document`): it
+  derives the effective rules for the target itself, remembers the verdict, and retracts the
+  grant when the policy, or the credential (`revoke_trust_credential`), changes. A rule derived
+  from a certification edge carries a freshness that depends on the clock, so its admission is
+  checked again each time rather than answered from memory.
+- `PodStore::admit_trust_credential_static` — the same path under rules you pass: runs only the
   session-independent class (`admit_static`) and installs `auth:ConditionalGrant`s whose
   holder + freshness are re-checked **per request**. Use this for a long-lived
   materialise-once view.
@@ -241,7 +251,11 @@ the wrong one is a soundness bug (the `sq-xc4y` static/dynamic split):
   installs an unconditional grant valid for *that* request only. Never use it to populate
   a long-lived view.
 
-Feed `effective_rules` from the closure to either path as the `rules` argument; admission
+Feed `effective_rules` from the closure to `admit_trust_credential_static` or to the snapshot
+path as the `rules` argument. Derive them once per change of the rules or certifications: a
+derived rule's freshness bound shrinks with the clock, and rules that differ are admitted beside
+the earlier ones, not in their place. `admit_trust_credential`, which reads the store's own trust
+policy, replaces its earlier verdict. Admission
 itself never errors — a credential that fails any gate simply admits nothing
 (fail-closed, default-deny).
 The PodStore install methods return `Result`: reasoning or authorization-view storage
