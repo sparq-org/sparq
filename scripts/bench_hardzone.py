@@ -250,11 +250,15 @@ RESOLUTION_QUANTA: dict[str, float] = {"s": 0.001, "milli": 1.0}
 DETERMINISTIC_UNITS = {"bytes", "count", "chars", "fixtures", "gates", "rows", "triples"}
 DETERMINISTIC_NAME_RE = re.compile(r"(_bytes|_count|_chars|_deficit|_gates|_rows|_triples)$")
 
-# These resources share units with hard-gated metrics. Exclude only their
-# specific names from both history comparisons and the missing-suite census.
-RESOURCE_TREND = re.compile(
+# Exclude these exact trends from history comparisons and the missing-suite
+# census. Other timings and the deterministic wasm size keep their gates.
+TREND_ONLY = re.compile(
     r"(?:load_peak_rss_bytes|build_peak_rss_bytes|cli_binary_bytes|op_peak_heap_bytes"
-    r"|op_q[0-9]+_[a-z0-9_]+_(?:allocs|peak_heap_bytes))"
+    r"|op_q[0-9]+_[a-z0-9_]+_(?:allocs|peak_heap_bytes)"
+    r"|write_select_(?:mixed|escaped|sparse)_(?:json|xml|csv|tsv)_ns_per_row"
+    r"|write_construct_(?:ntriples|turtle|rdfxml|jsonld|nquads|trig)_ns_per_triple"
+    r"|serve_publish_ns|serve_ring_rebuild_ns|server_count_us_per_request"
+    r"|wasm_load_(?:ntriples|turtle)_ns_per_triple|wasm_query_(?:star_3|filter_age)_us)"
 )
 
 # Direction: `*_per_s` metrics store raw throughput => LARGER is better (ratio = median/current).
@@ -312,7 +316,7 @@ def history_values(series: list[dict], window: int = HISTORY_WINDOW) -> dict[str
 
 
 def is_deterministic(name: str, unit: str) -> bool:
-    if RESOURCE_TREND.fullmatch(name):
+    if TREND_ONLY.fullmatch(name):
         return False
     if unit:
         return unit in DETERMINISTIC_UNITS
@@ -650,7 +654,7 @@ def evaluate(current: list[dict], hist: dict[str, list]) -> tuple[int, dict]:
             current_by_name[name] = row
 
     gateable = {n for n, pts in hist.items()
-                if len(pts) >= MIN_HISTORY and not RESOURCE_TREND.fullmatch(n)}
+                if len(pts) >= MIN_HISTORY and not TREND_ONLY.fullmatch(n)}
     disappeared = sorted(n for n in gateable if n not in current_by_name)
     disappeared_frac = (len(disappeared) / len(gateable)) if gateable else 0.0
 
@@ -668,7 +672,7 @@ def evaluate(current: list[dict], hist: dict[str, list]) -> tuple[int, dict]:
         if val < 0:
             invalid.append((name, f"negative current measurement ({val:g}) — fail-closed"))
             continue
-        if RESOURCE_TREND.fullmatch(name):
+        if TREND_ONLY.fullmatch(name):
             continue
         pts = hist.get(name)
         if not pts:
