@@ -1,6 +1,6 @@
 //! sq-u16eq — the pod-backed MCP server (feature `solid`, OFF by default):
 //! LDP container/resource CRUD tools over a `sparq_solid::PodStore`, per the MCP-Solid
-//! proposal draft (`site/specs/mcp-solid.typ` §6.4 / §7.3 / §9.3, sq-tag1q.1).
+//! proposal draft (`site/specs/mcp-solid.typ`, sq-tag1q.1); identifiers such as READ-1 name its requirements.
 //!
 //! # What this adds
 //!
@@ -8,23 +8,23 @@
 //! SPARQL-only surface, [`SolidMcpServer`] serves a **pod**: a named-graph-per-document
 //! dataset with a materialized WAC/ACP authorization view, bound to ONE authenticated
 //! session (the Solid-OIDC-derived agent/client/issuer triple fixed at construction —
-//! the "local trusted agent" deployment mode of the draft §4.1). Tools:
+//! as LOCAL-1 of the draft requires of a server on the user's machine). Tools:
 //!
-//! - `query` (Class R) — session-scoped SPARQL over the authorized graph set via the
+//! - `query` (`Query` class) — session-scoped SPARQL over the authorized graph set via the
 //!   engine's zero-copy dataset view; the standing default graph is EMPTY and a query
 //!   opts into the authorized union with the reserved `FROM` IRI (the
 //!   `solid-sparql-query` semantics `sparq-solid` implements).
-//! - `resource_get` (Class R) — one pod document, served from the SAME dataset the
-//!   `query` tool evaluates over (draft §6.4: the two read surfaces cannot disagree).
-//! - `container_list` (Class R) — the direct `ldp:contains` members of one container,
+//! - `resource_get` (`Read` class) — one pod document, served from the SAME dataset the
+//!   `query` tool evaluates over (READ-4: the two read surfaces cannot disagree).
+//! - `container_list` (`Read` class) — the direct `ldp:contains` members of one container,
 //!   derived ONLY from stored containment triples in the container's own graph — never
-//!   from IRI-path guessing (draft §6.4) — and filtered to the members the session may
+//!   from IRI-path guessing (READ-3) — and filtered to the members the session may
 //!   read, so an unreadable member is not disclosed (gh #5287).
-//! - `introspect`, `shapes`, `stats` (Class R) — the schema/statistics tools, mined from
+//! - `introspect`, `shapes`, `stats` (further tools, EXTRA-1) — the schema/statistics tools, mined from
 //!   the session's authorized projection rather than the whole pod. sq-8n6iv
-//! - `update`, `resource_put`, `resource_delete`, `container_create` (Class U) — all
+//! - `update`, `resource_put`, `resource_delete`, `container_create` (`Write` and `Update` classes) — all
 //!   gated behind the SAME off-by-default write enablement as the base server's
-//!   `update` tool ([`SolidServerConfig::allow_update`], draft §7.1).
+//!   `update` tool ([`SolidServerConfig::allow_update`], WRITE-1).
 //!
 //! # Session-scoped aggregates — sq-8n6iv
 //!
@@ -45,7 +45,7 @@
 //! The standing default graph is empty here too: the projection ranges over
 //! `GRAPH ?g`, so it is the authorized NAMED graphs and nothing else.
 //!
-//! # The `resources` surface + notifications (Class N, draft §8 / §10)
+//! # The `resources` surface + notifications (the `Notify` class)
 //!
 //! sq-cmjmr — the pod server declares the MCP **`resources`** capability
 //! with **`subscribe: true`** and binds it to Solid Notifications Protocol semantics:
@@ -63,7 +63,7 @@
 //!   activity type (`Create`/`Update`/`Delete`/`Add`/`Remove`), never the triples. The
 //!   subscriber re-reads through the authorized read path.
 //!
-//! **Authorization is checked twice** (draft §10): once when the subscription is created
+//! **Authorization is checked twice** (NOTIFY-5): once when the subscription is created
 //! (no read access ⇒ the same existence-non-disclosure not-found error described below,
 //! so subscribing cannot probe for resources) and AGAIN before every
 //! single delivery. If the session's read access is revoked after subscribing, deliveries
@@ -76,7 +76,7 @@
 //! with [`SolidMcpServer::take_notifications`] after each
 //! [`SolidMcpServer::handle_message`], writing them to its transport.
 //!
-//! # Existence non-disclosure (draft §9.3)
+//! # Existence non-disclosure (ERR-3)
 //!
 //! For every resource-addressed tool, a session **lacking read access to the target
 //! receives a tool error byte-identical to the resource-does-not-exist error**
@@ -86,7 +86,7 @@
 //! an access-control document are gated on `acl:Control` of the governed resource and
 //! non-disclose the same way.
 //!
-//! # ACL write-through (draft §7.3)
+//! # ACL write-through (WRITE-7)
 //!
 //! `resource_put` / `resource_delete` targeting an access-control document (`.acl` /
 //! `.acr`) route through `sparq-solid`'s authoritative write-through
@@ -97,7 +97,7 @@
 //! same way, and re-materialize the view so a created document becomes visible (and a
 //! deleted one invisible) to the very next tool call.
 //!
-//! # Content negotiation (draft §6.4)
+//! # Content negotiation (READ-2)
 //!
 //! sq-wbsf5 — `resource_get` takes an optional `accept` and serves the
 //! representation it names, from the SAME triples in both cases:
@@ -197,9 +197,13 @@ pub struct SolidServerConfig {
     /// The authenticated agent's WebID (`None` = anonymous — a fresh pod with no
     /// public grant then fails closed to zero visibility).
     pub agent: Option<String>,
-    /// The client identifier (WAC `acl:origin` / ACP `acp:client`); `None` = any.
+    /// The client identifier (WAC `acl:origin` / ACP `acp:client`); `None` = not stated.
+    /// Required with an `agent` under ACP (see [`SolidMcpServer::with_config`]): state the
+    /// embedding application's own identifier when no OIDC client is involved, not a
+    /// placeholder.
     pub client: Option<String>,
-    /// The OIDC issuer that vouched for the WebID (ACP only); `None` = any.
+    /// The OIDC issuer that vouched for the WebID (ACP only); `None` = not stated.
+    /// Required with an `agent` under ACP (see [`SolidMcpServer::with_config`]).
     pub issuer: Option<String>,
     /// The request clock as an `xsd:dateTime` lexical string, consulted only by
     /// time-windowed conditional grants. `None` ⇒ such grants fail closed.
@@ -481,11 +485,13 @@ pub const RESOURCE_PUT: ToolSpec = ToolSpec {
 pub const RESOURCE_DELETE: ToolSpec = ToolSpec {
     name: "resource_delete",
     description: "Delete ONE pod resource (LDP DELETE semantics): removes the \
-                  document's named graph and its parent's ldp:contains link. Deleting a \
-                  non-empty container is rejected. Deleting an access-control document \
-                  (.acl/.acr) routes through the authoritative write-through, so the \
-                  removed rules stop granting immediately. Requires write access; only \
-                  available when updates are enabled.",
+                  document's named graph, its own access-control documents and its parent's \
+                  ldp:contains link. Deleting a non-empty container or the \
+                  root container is rejected. Deleting \
+                  an access-control document (.acl/.acr) by itself routes through the \
+                  authoritative write-through, so the removed rules stop granting \
+                  immediately. Requires write access to the resource and to its parent \
+                  container; only available when updates are enabled.",
     input_schema: || {
         json!({
             "type": "object",
@@ -525,7 +531,7 @@ const MUTATING: [&str; 4] = [
     "container_create",
 ];
 
-/// The existence-non-disclosure error (draft §9.3): used **byte-identically** for a
+/// The existence-non-disclosure error (ERR-3): used **byte-identically** for a
 /// resource that does not exist and for one this session may not read, so no
 /// resource-addressed tool discloses existence to a session without read access.
 pub fn not_found_error(url: &str) -> String {
@@ -591,7 +597,7 @@ impl Representation {
     }
 }
 
-/// Content negotiation for `resource_get` (draft §6.4): resolve the caller's `accept` to
+/// Content negotiation for `resource_get` (READ-2): resolve the caller's `accept` to
 /// the representation to serve.
 ///
 /// A **pure function of the `accept` value** — it never touches the store, so it cannot
@@ -666,6 +672,11 @@ fn triples_to_turtle(triples: &[Triple]) -> Result<String, String> {
 /// (mirrors `sparq-solid`'s write-through targeting rule).
 fn is_control_doc(iri: &str) -> bool {
     iri.ends_with(".acl") || iri.ends_with(".acr")
+}
+
+/// The resource an access-control document (see [`is_control_doc`]) governs.
+fn governed_iri(control_doc: &str) -> &str {
+    &control_doc[..control_doc.len() - 4] // strip ".acl"/".acr" (both len 4)
 }
 
 /// The parent container of `iri` under LDP slash semantics, or `None` at (or above)
@@ -746,8 +757,21 @@ impl SolidMcpServer {
     ///
     /// # Errors
     ///
-    /// Returns `Err` if that materialization fails.
+    /// Returns `Err` if that materialization fails, or if an ACP configuration names an
+    /// agent without its client and issuer. ACP rules can exclude a named client or issuer
+    /// (`acp:noneOf`, `acp:deny`), which applies only to a session that states it.
     pub fn with_config(store: PodStore, config: SolidServerConfig) -> Result<Self, String> {
+        let stated = |v: &Option<String>| v.as_deref().is_some_and(|v| !v.trim().is_empty());
+        if config.acp
+            && config.agent.is_some()
+            && !(stated(&config.client) && stated(&config.issuer))
+        {
+            return Err(
+                "an ACP server with an `agent` needs its `client` and `issuer` too: rules that \
+                 exclude a client or issuer cannot be applied to a session that does not state it"
+                    .to_string(),
+            );
+        }
         let mut server = SolidMcpServer {
             store,
             config,
@@ -1033,8 +1057,8 @@ impl SolidMcpServer {
         self.store.graph().named_graph_index(term)
     }
 
-    /// `resource_get`: serve one document from the shared dataset (draft §6.4), with
-    /// existence non-disclosure (draft §9.3).
+    /// `resource_get`: serve one document from the shared dataset (READ-4), with
+    /// existence non-disclosure (ERR-3).
     fn tool_resource_get(&self, args: &Value) -> Result<String, String> {
         let url = arg_str(args, "url")?;
         NamedNode::new(url).map_err(|e| format!("invalid resource IRI <{url}>: {e}"))?;
@@ -1063,7 +1087,7 @@ impl SolidMcpServer {
     /// The N-Triples representation of one pod document — what the `resources/read`
     /// RESOURCE surface serves (MCP has no per-request `accept`, so it is not negotiable
     /// there). It is the SAME rendering of the SAME triples the `resource_get` TOOL
-    /// serves by default, so the two surfaces cannot disagree (draft §6.4/§8).
+    /// serves by default, so the two surfaces cannot disagree (READ-4, NOTIFY-1).
     fn document_ntriples(&self, url: &str) -> Result<String, String> {
         self.document_as(url, Representation::NTriples)
     }
@@ -1071,7 +1095,7 @@ impl SolidMcpServer {
     /// The triples of one pod document — THE read gate every representation passes
     /// through, under the configured budget.
     ///
-    /// NON-DISCLOSURE (draft §9.3): unauthorized-read and nonexistent produce the SAME
+    /// NON-DISCLOSURE (ERR-3): unauthorized-read and nonexistent produce the SAME
     /// error, so no surface built on this reveals that a resource exists.
     fn document_triples(&self, url: &str) -> Result<Vec<Triple>, String> {
         if !self.allowed(url, Mode::Read) {
@@ -1088,9 +1112,9 @@ impl SolidMcpServer {
     }
 
     /// `container_list`: direct `ldp:contains` members from the container's OWN stored
-    /// graph — data-derived, never IRI-path guessing (draft §6.4).
+    /// graph — data-derived, never IRI-path guessing (READ-3).
     ///
-    /// A member is listed only when `resource_get` would serve it (§9.3, gh #5287): the
+    /// A member is listed only when `resource_get` would serve it (READ-3, gh #5287): the
     /// session may read it AND it is a stored document. The second half matters because
     /// the authorization view also grants inherited modes to STRUCTURAL container
     /// prefixes that have no document of their own; listing such a prefix would reveal
@@ -1251,7 +1275,7 @@ impl SolidMcpServer {
         })))
     }
 
-    // ───────── the MCP `resources` surface + notifications (draft §8/§10) ─────────
+    // ───────── the MCP `resources` surface + notifications (the `Notify` class) ─────────
 
     /// Drain every notification queued since the last call, each a complete JSON-RPC
     /// notification message (`notifications/resources/updated`) ready to write to the
@@ -1261,10 +1285,20 @@ impl SolidMcpServer {
     /// this after each [`SolidMcpServer::handle_message`] and write whatever it returns
     /// alongside the response. Each message carries only the topic IRI and the
     /// ActivityStreams 2.0 activity type — the payload is content-free by construction
-    /// (draft §10). Only topics that passed the read check at delivery time appear.
+    /// (NOTIFY-4). Only topics that passed the read check at delivery time appear.
     /// sq-cmjmr
     pub fn take_notifications(&mut self) -> Vec<String> {
+        self.drop_unreadable_notifications();
         self.subs.take()
+    }
+
+    /// Keep the queued notifications whose topic this session may read now, by the same
+    /// check that admitted them to the queue. Run on each drain and after each mutation: a
+    /// later change, such as the topic's deletion, can leave a different policy to ask.
+    fn drop_unreadable_notifications(&mut self) {
+        let mut pending = std::mem::take(&mut self.subs.pending);
+        pending.retain(|(topic, _)| self.allowed(&self.auth_anchor(topic), Mode::Read));
+        self.subs.pending = pending;
     }
 
     /// The topic IRIs this session currently subscribes to, sorted (for embedders and
@@ -1313,7 +1347,7 @@ impl SolidMcpServer {
     /// A session whose read access was revoked (possibly by this very write, e.g. an
     /// `.acl` replacement) is dropped SILENTLY: no notification, no error, no "you were
     /// unsubscribed" message. Telling it would itself disclose that a resource it may no
-    /// longer read had changed (draft §10). The subscription survives, so restoring
+    /// longer read had changed (NOTIFY-5). The subscription survives, so restoring
     /// access resumes deliveries.
     ///
     /// The check runs at the topic's [authorization anchor](Self::auth_anchor), which is
@@ -1336,6 +1370,7 @@ impl SolidMcpServer {
         before: &BTreeMap<String, TopicDigest>,
         readable_before: &BTreeSet<String>,
     ) {
+        self.drop_unreadable_notifications();
         if self.subs.is_empty() {
             return;
         }
@@ -1349,7 +1384,7 @@ impl SolidMcpServer {
             if activity == ActivityType::Delete && !readable_before.contains(&topic) {
                 continue;
             }
-            // DELIVERY-TIME authorization — the second of the two checks (draft §10).
+            // DELIVERY-TIME authorization — the second of the two checks (NOTIFY-5).
             if !self.allowed(&self.auth_anchor(&topic), Mode::Read) {
                 continue;
             }
@@ -1384,7 +1419,7 @@ impl SolidMcpServer {
     }
 
     /// `resources/read`: the same representation the `resource_get` tool serves, in the
-    /// MCP `contents` shape. Unreadable and nonexistent are the same error (draft §9.3).
+    /// MCP `contents` shape. Unreadable and nonexistent are the same error (ERR-3).
     fn resources_read(&self, params: &Value) -> Result<Value, RpcError> {
         let uri = resource_uri_param(params, "resources/read")?;
         let text = self
@@ -1402,7 +1437,7 @@ impl SolidMcpServer {
     /// `resources/subscribe`: bind an MCP subscription to a Solid Notifications
     /// subscription on `uri` as the topic.
     ///
-    /// SUBSCRIBE-TIME authorization (the first of the two checks, draft §10): a session
+    /// SUBSCRIBE-TIME authorization (the first of the two checks, NOTIFY-5): a session
     /// that cannot read the topic gets the existence-non-disclosure not-found error, so
     /// subscribing cannot be used to probe which resources exist. v1 additionally
     /// requires the topic to exist NOW — the fail-closed reading, since a decision on an
@@ -1437,7 +1472,7 @@ impl SolidMcpServer {
     /// `update`: session-checked SPARQL Update (`PodStore::update_as_with_budget` — every
     /// touched graph needs this session's write permission, fail-closed) under the SAME
     /// per-call [budget](Self::budget) the read tools enforce, so a tool-issued update's
-    /// SPARQL *evaluation* is bounded exactly as a tool-issued query is (draft §9.4).
+    /// SPARQL *evaluation* is bounded exactly as a tool-issued query is (LIMIT-1).
     /// sq-yhlf0.
     ///
     /// The budget bounds the one place an update evaluates SPARQL, its
@@ -1503,18 +1538,19 @@ impl SolidMcpServer {
     }
 
     /// The uniform read/write gate for a mutating resource tool, evaluated at the
-    /// target's [authorization anchor](Self::auth_anchor): no read ⇒ the
-    /// non-disclosure not-found error (named for the TARGET, never the anchor); read
-    /// but not `write_mode` ⇒ the distinguishable denied error.
+    /// target's [authorization anchor](Self::auth_anchor): both read and `write_mode`
+    /// there, or a refusal. The refusal is the distinguishable denied error only for a
+    /// target `resource_get` would serve this session, and otherwise the non-disclosure
+    /// not-found error, whatever the anchor grants.
     fn gate_write(&self, url: &str, write_mode: Mode) -> Result<(), String> {
         let anchor = self.auth_anchor(url);
-        if !self.allowed(&anchor, Mode::Read) {
-            return Err(not_found_error(url));
+        if self.allowed(&anchor, Mode::Read) && self.allowed(&anchor, write_mode) {
+            return Ok(());
         }
-        if !self.allowed(&anchor, write_mode) {
+        if self.allowed(url, Mode::Read) && self.find_doc(url).is_some() {
             return Err(write_denied_error(url));
         }
-        Ok(())
+        Err(not_found_error(url))
     }
 
     /// The gate for writing an access-control document: `acl:Control` of the GOVERNED
@@ -1522,7 +1558,7 @@ impl SolidMcpServer {
     /// same way for a not-yet-existing subtree, with the same non-disclosure shape
     /// (no Control ⇒ not-found, never "denied").
     fn gate_acl_write(&self, acl_url: &str) -> Result<(), String> {
-        let governed = &acl_url[..acl_url.len() - 4]; // strip ".acl"/".acr" (both len 4)
+        let governed = governed_iri(acl_url);
         let anchor = self.auth_anchor(governed);
         if !self.allowed(&anchor, Mode::Control) {
             return Err(not_found_error(acl_url));
@@ -1559,7 +1595,7 @@ impl SolidMcpServer {
         })?;
 
         if is_control_doc(&url) {
-            // ACL write-through (draft §7.3): authorize on Control of the governed
+            // ACL write-through (WRITE-7): authorize on Control of the governed
             // resource, then let sparq-solid swap + re-materialize atomically
             // (fail-closed rollback on an unevaluable policy).
             self.gate_acl_write(&url)?;
@@ -1603,7 +1639,8 @@ impl SolidMcpServer {
                     }
                 })?
         } else {
-            Graph::load_str_with_base(&content, fmt, &url)
+            sparq_core::untrusted::check_untrusted(content.as_bytes(), fmt, Some(&url))
+                .and_then(|()| Graph::load_str_with_base(&content, fmt, &url).map_err(|e| e.to_string()))
                 .map_err(|e| format!("content for <{url}> did not parse as {fmt}: {e}"))?
         };
         let triples = new_graph.len();
@@ -1616,7 +1653,7 @@ impl SolidMcpServer {
         let existed = prior.is_some();
         self.store.graph_unchecked_mut().add_named(term.clone(), new_graph).expect("the dataset accepts writes (checked first) and the graph is in memory");
 
-        // A CREATED document becomes a member of its parent containers (draft §7.3).
+        // A CREATED document becomes a member of its parent containers (WRITE-4).
         let links = if existed {
             Ok((Vec::new(), Vec::new()))
         } else {
@@ -1653,6 +1690,14 @@ impl SolidMcpServer {
 
         if is_control_doc(&url) {
             self.gate_acl_write(&url)?;
+            // Deleting rules that are not stored is a no-op for a resource `resource_get`
+            // serves this session, and not found for any other name.
+            let governed = governed_iri(&url);
+            if self.find_doc(&url).is_none()
+                && !(self.allowed(governed, Mode::Read) && self.find_doc(governed).is_some())
+            {
+                return Err(not_found_error(&url));
+            }
             let out = if self.config.acp {
                 self.store.delete_acl_acp(&url)?
             } else {
@@ -1673,8 +1718,15 @@ impl SolidMcpServer {
             return Err(not_found_error(&url));
         }
         // Removing a document is graph management: attached ODRL permissions grant data
-        // changes only, so this needs `Write` from the static view.
-        if !self.store.decide_removal(&self.session(), &url).allow {
+        // changes only, so this needs `Write` from the static view, on the resource and on
+        // the container it is removed from (WAC 1.0 §5.3.1). Without one there is nothing
+        // that rules for the name could be inherited from once its own are gone: this is
+        // the root container, which the Solid Protocol keeps, or a name outside any container.
+        let removable = |iri: &str| self.store.decide_removal(&self.session(), iri).allow;
+        let Some(parent) = parent_iri(&url) else {
+            return Err(format!("<{url}> has no parent container and cannot be deleted"));
+        };
+        if !removable(&url) || !removable(&self.auth_anchor(&parent)) {
             return Err(write_denied_error(&url));
         }
         if url.ends_with('/') {
@@ -1697,18 +1749,32 @@ impl SolidMcpServer {
             }
         }
 
-        // Remove the document and its parent's containment link (rollback-capable).
+        // Remove the document, its own access-control documents and its parent's containment
+        // link, as one unit: all of them, or on an error none.
         let before = self.store.stored_graphs();
         self.store.graph().check_writable()?;
-        let prior = self.take_slot(&term)?.expect("slot checked above");
-        let removed_link = self.unlink_parent(&url);
-        if let Err(e) = self.rematerialize_after(&before, &[]) {
+        let mut removed: Vec<(Term, Graph)> = Vec::new();
+        let mut removed_link = None;
+        let taken = ["", ".acl", ".acr"].iter().try_for_each(|suffix| {
+            let slot = Term::NamedNode(NamedNode::new_unchecked(format!("{url}{suffix}")));
+            if let Some(graph) = self.take_slot(&slot)? {
+                removed.push((slot, graph));
+            }
+            Ok(())
+        });
+        let result = taken.and_then(|()| {
+            removed_link = self.unlink_parent(&url);
+            self.rematerialize_after(&before, &[])
+        });
+        if let Err(e) = result {
             if let Some((pterm, t)) = &removed_link {
                 if let Some(i) = self.slot_index(pterm) {
                     let _ = self.store.graph_unchecked_mut().apply_delta_to_named(i, &[[t[0].clone(), t[1].clone(), t[2].clone()]], &[]);
                 }
             }
-            self.restore_slot(&term, Some(prior));
+            for (slot, graph) in removed {
+                self.restore_slot(&slot, Some(graph));
+            }
             let _ = self.rematerialize();
             return Err(format!("resource_delete rolled back for <{url}>: {e}"));
         }
@@ -1939,6 +2005,51 @@ mod unit {
     }
 
     #[test]
+    fn refused_delete_keeps_the_pod_and_view() {
+        // A slot put back lands at the end, so compare without the order of the slots.
+        let stored = |server: &SolidMcpServer| {
+            let mut slots: Vec<String> = server
+                .store
+                .graph()
+                .named()
+                .iter()
+                .filter(|(name, _)| !name.to_string().contains(RESERVED_PREFIX))
+                .map(|(name, part)| {
+                    let row = |row: [sparq_core::dict::Id; 3]| format!("{:?}", row.map(|id| part.dict().term(id)));
+                    let mut rows: Vec<String> = part.iter_ids().map(row).collect();
+                    rows.sort();
+                    format!("{name} {rows:?}")
+                })
+                .collect();
+            slots.sort();
+            slots
+        };
+        let mut server = write_server();
+        let doc = "https://pod.ex/doc";
+        for (url, content) in [
+            (doc, "<#it> <urn:p> <urn:o> .".to_owned()),
+            ("https://pod.ex/doc.acl", format!(
+                "@prefix acl: <http://www.w3.org/ns/auth/acl#> . <#r> a acl:Authorization ; \
+                 acl:accessTo <{doc}> ; acl:agent <https://alice.ex/card#me> ; \
+                 acl:mode acl:Read, acl:Write, acl:Control ."
+            )),
+        ] {
+            server.tool_resource_put(&json!({"url": url, "content": content, "content_type": "text/turtle"})).unwrap();
+        }
+        let before = stored(&server);
+        let mut budget = server.store.auth_budget();
+        budget.max_input_facts = 0;
+        server.store.set_auth_budget(budget);
+        let error = server.tool_resource_delete(&json!({"url": doc})).unwrap_err();
+        assert!(sparq_solid::auth_allowance_refusal(&error).is_some(), "{error}");
+        assert_eq!(stored(&server), before);
+        server.store.set_auth_budget(sparq_solid::default_auth_budget());
+        server.rematerialize().unwrap();
+        server.tool_resource_delete(&json!({"url": doc})).unwrap();
+        assert!(server.find_doc(doc).is_none() && server.find_doc("https://pod.ex/doc.acl").is_none());
+    }
+
+    #[test]
     fn refused_acl_put_keeps_the_pod_and_view() {
         let mut server = write_server();
         let before = pod_bytes(&server);
@@ -1999,6 +2110,8 @@ mod unit {
             SolidServerConfig {
                 acp: true,
                 agent: Some("https://alice.ex/card#me".into()),
+                client: Some("https://app.ex".into()),
+                issuer: Some("https://idp.ex".into()),
                 allow_update: true,
                 ..Default::default()
             },
@@ -2082,6 +2195,8 @@ mod unit {
                 SolidServerConfig {
                     acp,
                     agent: Some("https://alice.ex/card#me".into()),
+                    client: Some("https://app.ex".into()),
+                    issuer: Some("https://idp.ex".into()),
                     allow_update: true,
                     ..Default::default()
                 },
@@ -2321,7 +2436,7 @@ mod unit {
 
     #[test]
     fn not_found_error_is_a_pure_function_of_the_url() {
-        // Load-bearing for §9.3: the SAME template must serve both the nonexistent
+        // Load-bearing for ERR-3: the SAME template must serve both the nonexistent
         // and the unauthorized case, so it may depend on nothing but the URL.
         assert_eq!(
             not_found_error("https://p.ex/x"),

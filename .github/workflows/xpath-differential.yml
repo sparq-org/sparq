@@ -27,37 +27,20 @@
 # See zk/xpath/differential/README.md.
 name: xpath-differential
 
+# On main, post-merge.yml starts it after merges that touch its inputs (ci/post-merge.toml).
 on:
-  schedule:
-    # Nightly safety net, offset from ci.yml (03:17) and zk-toolchain.yml (04:23) so the
-    # heavy nightly lanes do not contend for the same runner window.
-    - cron: "41 5 * * *"
   workflow_dispatch:
-  pull_request:
-    # + ready_for_review so the un-draft moment re-runs this lane.
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "zk/xpath/**"
-      # The oracle IS the engine's scalar evaluator, so an engine change can move an
-      # expected value. The drift guard below turns that into a visible RED check on the
-      # PR that causes it rather than a silent divergence discovered a month later.
-      - "crates/sparq-engine/**"
-      - ".github/workflows/xpath-differential.yml"
-  push:
-    branches: [main]
-    paths:
-      - "zk/xpath/**"
-      - "crates/sparq-engine/**"
-      - ".github/workflows/xpath-differential.yml"
 
 # Least-privilege: this lane only reads the repo + runs tests.
 permissions:
   contents: read
 
-# The event is in the key so a scheduled run and a push to main never cancel each other.
+# One run at a time per ref, and a run already going is never cancelled: a burst of merges
+# queues behind the current run and only the newest waiting one survives, so main always gets
+# a verdict on a commit at or after the last one it judged.
 concurrency:
-  group: xpath-differential-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: true
+  group: xpath-differential-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -80,14 +63,15 @@ env:
 
 jobs:
   differential-xpath:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: xpath differential oracle (nargo)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-3' || format('{0}-differential-xpath', github.run_id) }}
+      queue: max
     # Building the engine + installing the Noir toolchain + nargo test; generous headroom.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Rust (preinstalled stable)
         # CI-economy: the runner image ships a rustup toolchain; `rustup default`

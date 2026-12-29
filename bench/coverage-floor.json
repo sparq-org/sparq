@@ -8,9 +8,15 @@
     "Regenerate after a deliberate coverage rise: scripts/coverage.sh && scripts/coverage-gate.py --seed target/coverage/coverage-summary.json"
   ],
   "crates": {
+    "sparq-acbench": {
+      "floor": 92
+    },
     "sparq-algos": {
       "floor": 97,
       "note": "[OPUS-4.8] sq-bif.8: OPT-IN graph analytics (PageRank / degree centrality / WCC + label-propagation communities). Standalone crate (`default = []`, no opt-in features) measured with default features \u2014 its whole surface compiles in a default build. Measured line% 99.14 (575/580) over the inline src oracles + the new tests/topology_oracles.rs (dangling-node PageRank, disconnected/chain WCC+LP, all-singleton communities, NodeFilter::All literal path); floor = floor(measured) - 2 margin. Conservative work-box seed; CI's --check-robust is the ratchet of record."
+    },
+    "sparq-arrow": {
+      "floor": 84
     },
     "sparq-canon": {
       "floor": 93,
@@ -24,10 +30,28 @@
       "floor": 0,
       "note": "test-driver crate: the W3C suites run as the BINARIES (cargo run), so `cargo llvm-cov --package` (which runs cargo test) sees only a few unit tests. Low % is expected; floor 0."
     },
+    "sparq-conformance-floors": {
+      "floor": 98
+    },
     "sparq-core": {
       "floor": 90,
       "nightly_floor": 90,
       "nightly_note": "[OPUS-4.8] sq-bjct: nightly_floor gates the NIGHTLY tier, whose measurement MERGES the W3C SPARQL + inference conformance BINARIES (they run as `cargo run`, not `cargo test`) into this crate's llvm-cov report — a higher number than the test-only per-commit `floor`. See scripts/coverage.sh measure_merged + the coverage-nightly job. Merged measurement 92.44% (test-only ~91.3%); floor = floor(measured) - 2 margin lands at the base floor here, so the binaries' contribution is documented + gated, not yet a higher number."
+    },
+    "sparq-control-name": {
+      "floor": 98
+    },
+    "sparq-crdt": {
+      "floor": 94
+    },
+    "sparq-difftest": {
+      "floor": 95
+    },
+    "sparq-dl-wasm": {
+      "floor": 86
+    },
+    "sparq-e2ee-ng": {
+      "floor": 92
     },
     "sparq-engine-serialize": {
       "floor": 90,
@@ -51,6 +75,13 @@
       "floor": 94,
       "note": "[OPUS-4.8] sq-bif.1: OPT-IN cost-based federated planner. Measured WITH --features fedplan,adaptive-replan (its surface is entirely feature-gated). Measured line% 96.04 (2307/2402); floor = floor(measured) - 2 margin. Conservative work-box seed; CI is the ratchet of record."
     },
+    "sparq-fedplan-mpc": {
+      "floor": 95
+    },
+    "sparq-fedplan-wasm": {
+      "floor": 0,
+      "seed_pending": true
+    },
     "sparq-forms": {
       "floor": 93,
       "note": "[GPT-5.6] sq-ncrhx: opt-in headless SHACL-to-form derivation crate. The crate defines no Cargo features, so its whole surface is measured in the default feature state. Measured line% 95.39 (1345/1410) via COVERAGE_CRATES=sparq-forms scripts/coverage.sh; floor = floor(measured) - 2 margin = 93. Conservative work-box seed; CI's --check-robust is the ratchet of record."
@@ -66,12 +97,63 @@
     "sparq-hdt": {
       "floor": 90
     },
+    "sparq-http3": {
+      "floor": 87
+    },
     "sparq-introspect": {
       "floor": 94
     },
     "sparq-jsonld": {
       "floor": 86,
       "note": "[SONNET-4.6] sq-97cxm: native JSON-LD 1.1 context processing, expansion, flattening, node-map generation, and RDF conversion crate. The crate defines no Cargo features, so its whole surface is measured in the default feature state. Measured line% 88.73 (5646/6363) via COVERAGE_CRATES=sparq-jsonld scripts/coverage.sh; floor = floor(measured) - 2 margin = 86. Conservative work-box seed; CI's --check-robust is the ratchet of record."
+    },
+    "sparq-jsonld-registry": {
+      "floor": 98
+    },
+    "sparq-kb": {
+      "floor": 86
+    },
+    "sparq-lws-authn": {
+      "floor": 65
+    },
+    "sparq-lws-authn-openid": {
+      "floor": 91
+    },
+    "sparq-lws-authn-saml": {
+      "floor": 89
+    },
+    "sparq-lws-authn-ssi": {
+      "floor": 87
+    },
+    "sparq-lws-blob-fs": {
+      "floor": 94
+    },
+    "sparq-lws-blob-key": {
+      "floor": 98
+    },
+    "sparq-lws-blob-object": {
+      "floor": 94
+    },
+    "sparq-lws-core": {
+      "floor": 93
+    },
+    "sparq-lws-crypt": {
+      "floor": 90
+    },
+    "sparq-lws-wasm": {
+      "floor": 87
+    },
+    "sparq-lws-ysync": {
+      "floor": 80
+    },
+    "sparq-mcp": {
+      "floor": 92
+    },
+    "sparq-merkle-suite": {
+      "floor": 95
+    },
+    "sparq-metamorph": {
+      "floor": 90
     },
     "sparq-mpc": {
       "floor": 90,
@@ -92,9 +174,18 @@
       "floor": 98,
       "note": "[OPUS-4.8] sq-qcnn.20: OPT-IN W3C PROV-O lineage. CONSTRUCT/UPDATE lineage core is default-on; measured WITH --features reason. sq-qcnn.20 raised line% from 96.70 to 100.00 (all lines hit in both feature states); floor = floor(100) - 2 = 98. Mutations killed: fnv1a XOR-fold (^= -> |= in lib.rs) killed by minted_iri_has_exact_known_value; civil_from_days century-correction (+ doe/36524 -> - doe/36524) killed by year_2100_first_century_correction_date; reason.rs hash mix killed by exact_content_addressed_iris_for_dog_setup_proof. Provably-equivalent survivors (~53): all is_multi_op/has_top_level_semicolon guard mutations (two-pass design — any is_multi_op mis-track causes early has_top_level_semicolon call which independently re-scans to the correct answer); strip_prologue loop-bound guard (i <= rest.len() is always true, unreachable branch); pre-epoch civil_from_days branches (era < 0 paths only reachable for dates before 0000-01-01, no SPARQL xsd:dateTime uses those); year-2400+ civil_from_days branch (doe/146096 term only changes for Gregorian era >= 2, i.e. after ~2800-03-01). Conservative work-box seed; CI is the ratchet of record."
     },
+    "sparq-query-protocol": {
+      "floor": 85
+    },
     "sparq-reason": {
       "floor": 91,
       "note": "[OPUS-4.8] sq-qcnn.16: raised n3/mod.rs from 85.55% to 88.92% by adding direct unit tests for the previously uncovered time: builtins (time:hours/minutes/seconds, time:dayOfWeek, time:inSeconds forward+reverse, time:timeZone), log:langlit, and string:encodeForURI/encodeForFragID (cwm variants); also exercised the base_triples() iterator in incremental.rs. Lifted measured line% 89.23 -> 90.52 (default-feature cargo llvm-cov -p sparq-reason, matching scripts/coverage.sh); n3/mod.rs 85.17 -> 88.92. Mutant survivors: provably-equivalent defensive-bound guards (guard < 10_000, short-circuit &&) and the rayon parallel-sweep branch (requires 4096+ triples). [SONNET-4.6] sq-qcnn.36: raised floor 88->90. Added tests/coverage_n3_2nd_pass.rs (13 direct tests) covering previously-uncovered paths: math:negation reverse F64 arm + non-numeric object path, trig inverse reverse block (all 14 inverse-trig arms + nan/non-numeric guards), abs with xsd:decimal and f64 inputs, string:roughly/upperCase/lowerCase, string:format %f + excess-args guard, string:concat with numeric coercions, f64 arithmetic path (literals with e-exponent), eval_exact decimal i128 paths (add/subtract/multiply/quotient/exponentiation + wrong-arg-count guard), time:inSeconds with negative UTC offset, reason_n3_terms_with_resolver base IRI prefix, incremental n3_write_term lang-tag/special-char/Blank/Var/List serialization arms (via backward-rule Fallback mode forcing the n3_serialize path). Lifted measured line% 90.52 -> 92.02 (default-feature cargo llvm-cov -p sparq-reason); floor = floor(92.02) - 2 = 90. Conservative work-box seed; CI --check-robust is the ratchet of record. [SONNET-4.6] sq-iwf3c: scripts/coverage.sh now measures this crate WITH --features datalog (the sparq-reason-el rbox,hasse pattern), so the opt-in src/datalog/ module (parser, stratification checker, per-stratum evaluator, datalog::incr DRed maintenance, and its in-crate differential-oracle suite) is no longer compiled out of the denominator. THE FLOOR 90 IS NOT A MEASUREMENT OF THAT WIDER DENOMINATOR: it is the pre-datalog default-feature seed (from the 92.02 default-features measurement at sq-qcnn.36), carried forward unchanged because this change was authored in an environment with neither cargo-llvm-cov nor a materialisable pinned toolchain, so no honest with-datalog number could be taken there. That is what `seed_pending: true` records \u2014 and it is a GATE, not a promise: coverage-gate.py --check recomputes floor(measured) - 2 from the with-datalog measurement and FAILS if it exceeds 90, naming the exact floor to write. So the carried-forward floor cannot land wrong in either direction: measured < 90 fails as an ordinary floor breach, measured >= 93 fails as a stale seed, and only a measurement in [90, 93) \u2014 where floor(measured) - 2 <= 90 \u2014 CONFIRMS 90 as the correct seed for the wider denominator. sparq-reason IS measured on this change, because editing scripts/coverage.sh is a ci_select FULL-run trigger (it is not on _ORCHESTRATION_SAFE), so `coverage ratchet (shard 2/3)` \u2014 the shard that owns this crate \u2014 runs --check-robust against this entry on the PR head and again in the merge queue. Why 90 was carried rather than lowered to make room for the wider denominator: --features datalog also compiles in the module's OWN in-crate suite (src/datalog/tests.rs, 73 tests, plus the cfg(test) oracle module) alongside src/datalog/*.rs, and coverage.sh passes no --ignore-filename-regex, so the added denominator arrives with its own executed lines. TO CLEAR THE FLAG: re-seed from the first green CI measurement (scripts/coverage.sh && scripts/coverage-gate.py --seed target/coverage/coverage-summary.json), which rewrites floor to floor(measured) - 2 and drops seed_pending, and record the number here. 2026-10-12: re-seeded from the scheduled CI coverage run 38239094813 on main e2d30593 (with --features datalog): measured 93.90% line, floor = floor(93.90) - 2 = 91; seed_pending cleared."
+    },
+    "sparq-reason-diff": {
+      "floor": 95
+    },
+    "sparq-reason-dl": {
+      "floor": 91
     },
     "sparq-reason-el": {
       "floor": 95,
@@ -116,6 +207,9 @@
       "floor": 0,
       "note": "[OPUS-4.8] sq-bif.1: tier-b WASM bundle (cdylib+rlib). #[wasm_bindgen] JS API exercised only by `wasm-pack test --node`; native llvm-cov reports a misleadingly-low ~60% (rlib helpers only) — measurement artifact (cf. sparq-cli). Floor 0 + PRESENCE-gated; not measured by scripts/coverage.sh."
     },
+    "sparq-secprop-vocab": {
+      "floor": 93
+    },
     "sparq-serve": {
       "floor": 92,
       "note": "[OPUS-4.8] sq-fggn: behavioural tests for the lowest-covered modules (footprint commutativity, scheduler public surface, PodId/WriteError display) lifted measured line% 84.82 -> 94.47; floor = floor(measured) - 2 margin."
@@ -132,6 +226,9 @@
       "floor": 0,
       "note": "[OPUS-4.8] sq-bif.1: tier-b WASM bundle (cdylib+rlib). #[wasm_bindgen] JS API exercised only by `wasm-pack test --node`; native llvm-cov reports a misleadingly-low ~79% (rlib helpers only) — measurement artifact (cf. sparq-cli). Floor 0 + PRESENCE-gated; not measured by scripts/coverage.sh."
     },
+    "sparq-shaclc": {
+      "floor": 80
+    },
     "sparq-sim": {
       "floor": 94
     },
@@ -142,6 +239,9 @@
       "floor": 96,
       "note": "[OPUS-4.8] sq-qcnn.12 (epic sq-qcnn, umbrella sq-qonbz): the shared zero-overhead evaluation SUBSTRATE (correctness core). Its WHOLE surface is DEFAULT-OFF, so it is measured WITH --features numeric,join,compare,rows (the four features that turn the id-tuple Row/Key/Posting vocabulary, the XSD numeric value tower, the four id-tuple join kernels, and the SPARQL term total order ON — see scripts/coverage.sh measure() case; a default build is an empty crate). sq-qcnn.12 raised the floor 80 -> 96 by adding DIRECT, EXACT-VALUE unit tests over the numeric value tower (Dec parse_lexical/checked_add/sub/mul/div/cmp/round_to_int overflow + f64/lexical, Num binop tier promotion + overflow-to-double, neg/abs i64::MIN + i128::MIN overflow, ceil/floor/round/datatype/is_nan/is_zero all variants, float/double lexical + canonical_lexical) and the join kernels (JoinKeys projection, key_hash, build_partitioned + multi-partition probe_emit, merge_join Greater-arm + empty inputs, hash/lftj budget truncation, merge_rows bound-left, any_unbound), each asserting exact outputs so a comparison/arithmetic/branch mutation goes red. Measured line% 98.96 (1611/1628: rows.rs 100, compare.rs 96.23, join.rs 99.29, numeric.rs 99.17); floor = floor(measured) - 2 margin = 96. Conservative work-box seed; CI's --check-robust is the ratchet of record. Nothing in the workspace depends on this crate, so its unit tests are otherwise run ONLY by the feature-matrix leg — this brings the correctness core under the ratchet ('no crate silently dropped')."
     },
+    "sparq-terse": {
+      "floor": 85
+    },
     "sparq-text": {
       "floor": 90
     },
@@ -149,19 +249,46 @@
       "floor": 0,
       "note": "[OPUS-4.8] sq-bif.1: tier-b WASM bundle (cdylib+rlib). #[wasm_bindgen] JS API exercised only by `wasm-pack test --node`; native llvm-cov reports a misleadingly-low ~80% (rlib helpers only) — measurement artifact (cf. sparq-cli). Floor 0 + PRESENCE-gated; not measured by scripts/coverage.sh."
     },
+    "sparq-trust": {
+      "floor": 93
+    },
+    "sparq-vc": {
+      "floor": 94
+    },
     "sparq-vectors": {
       "floor": 91,
       "note": "per-commit floor is measured with the two *_recall_at_10_vs_brute_force_on_50k tests SKIPPED; the nightly tier measures the full set."
     },
+    "sparq-wac-oracle": {
+      "floor": 87
+    },
     "sparq-wasm": {
       "floor": 93
+    },
+    "sparq-wrapper": {
+      "floor": 89
     },
     "sparq-zk": {
       "floor": 90,
       "note": "[OPUS-4.8] sq-qcnn.25: raised 88 -> 90 (encoding/commitment DETERMINISM; measured with DEFAULT features, matching the ratchet's `cargo llvm-cov -p sparq-zk`). Enumerated FIRST with `cargo mutants -p sparq-zk` scoped to encode/field/commit/poseidon2/canon (113 mutants: 100 caught, 9 unviable, 4 survivors) + scripts/coverage.sh. Added DIRECT value-asserting tests: encode_term exact-composition pins (IRI type-code + h_s layering, literal canonical-N-Triples token, salted two-layer bnode), encode_triple = h_3(s,p,o) with position-sensitivity, RDF-1.2 triple-term fail-closed (None), salt_from_bytes = field_from_hash_bytes; commit leaf_index_map direct map (kills `leaf_index_map -> HashMap::new()`), CommitError Display/From exact strings (kills `fmt -> Ok(Default::default())`), commit_graph_content == commit_triples equivalence, C(G) == Poseidon2 sponge over encode_triple leaves with byte-level determinism; poseidon2 empty-input final-permutation branch. Lifted commit.rs 85.81% -> 99.52%, encode.rs -> 100%; measured crate line% 93.94 (floor(measured) - 2 = 91; floor set to the bead target 90 for a conservative work-box margin, CI --check-robust is the ratchet of record). Two survivors are PROVABLY EQUIVALENT under the DEFAULT feature build and left documented rather than contorted: `CommitmentMethod::is_production_selectable -> true` (the only variant returning false, `ValueOnlyV1`, is behind the OFF-by-default `commitment-value-only` feature) and `delete match arm ZK_SCHEME_POSEIDON2_VALUEHOOK_V1 in from_scheme_iri` (that arm is `#[cfg(feature = \"commitment-value-only\")]`, compiled out by default) — both observable only with `commitment-value-only` ON, which this ratchet does not measure. Tests only, NO crypto-logic change, NO soundness/privacy claim (sq-qhy4)."
     },
+    "sparq-zk-acir": {
+      "floor": 88
+    },
     "sparq-zk-compose": {
       "floor": 85
+    },
+    "sparq-zk-query": {
+      "floor": 84
+    },
+    "sparq-zk-query-wasm": {
+      "floor": 60
+    },
+    "sparq-zk-result-wasm": {
+      "floor": 97
+    },
+    "sparq-zkrdf": {
+      "floor": 96
     }
   },
   "margin_points": 2

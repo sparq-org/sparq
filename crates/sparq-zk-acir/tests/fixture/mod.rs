@@ -132,15 +132,11 @@ impl Fixture {
             let doc = source.as_str().unwrap();
             let issuer = x["issuers"][i].as_str().unwrap_or("urn:issuer");
             let method = x["methods"][i].as_str().unwrap_or("urn:method");
-            let mut config=format!("<urn:proof> <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n<urn:proof> <https://w3id.org/security#verificationMethod> <{method}> .\n");
-            if let Some(date) = x["created"].as_str() {
-                let datatype = x["createdDatatype"].as_str().unwrap_or("dateTime");
-                let datatype =
-                    oxrdf::NamedNode::new(format!("http://www.w3.org/2001/XMLSchema#{datatype}"))
-                        .unwrap();
-                let created = oxrdf::Literal::new_typed_literal(date, datatype);
-                config += &format!("<urn:proof> <http://purl.org/dc/terms/created> {created} .\n");
-            }
+            let config = sparq_merkle_suite::configuration(
+                poseidon::SCHNORR_POSEIDON2_MERKLE_2026,
+                &oxrdf::NamedNode::new(method).unwrap(),
+                x["created"].as_str(),
+            );
             let seed = match roster {
                 Some(roster) => roster[issuer].as_u64().unwrap(),
                 None if plan.envelope_features().status => 19 + i as u64,
@@ -207,15 +203,37 @@ impl Fixture {
             public: Vec::new(),
             evidence,
         };
-        fixture.reconstruct()?;
+        let terms = x["resultTerms"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|t| t.as_str().unwrap().parse().unwrap())
+            .collect::<Vec<_>>();
+        // A raw trace whose computed terms are not listed keeps a zero digest.
+        if fixture.release(&terms).is_err() {
+            fixture.reconstruct()?;
+        }
         Ok(fixture)
+    }
+    /// Fix the result digest from the released RDF, as a prover does.
+    pub fn release(&mut self, terms: &[oxrdf::Term]) -> Result<Answer, Error> {
+        let vocabulary = release_vocabulary(&self.credentials, terms)?;
+        let answer = self.trace.release(&self.plan, &vocabulary, &SuiteEncoder)?;
+        self.reconstruct()?;
+        Ok(answer)
     }
     pub fn reconstruct(&mut self) -> Result<(), Error> {
         self.public = self.public_for(&self.trace)?;
         Ok(())
     }
     fn public_for(&self, trace: &Trace) -> Result<Vec<u8>, Error> {
-        self.statement(self.commitment()?, trace.witness_result(&self.plan)?)
+        self.statement(Statement {
+            request_digest: DIGEST,
+            input_commitment: self.commitment()?,
+            signature_mode: 1,
+            result: trace.witness_result(&self.plan)?,
+            result_digest: trace.result_digest,
+        })
     }
 
     pub fn commitment(&self) -> Result<[u8; 32], Error> {
@@ -229,20 +247,16 @@ impl Fixture {
         let answer = Answer::release(&self.trace.result, &self.plan, &vocabulary, &SuiteEncoder)?;
         let commitment = self.commitment()?;
         let start = Instant::now();
-        let expected = self.statement(commitment, answer.encode_for_plan(&self.plan)?)?;
+        let expected = self.statement(Statement::for_answer(
+            &self.plan, DIGEST, commitment, 1, &answer,
+        )?)?;
         if expected != self.public {
             return Err(Error::Invalid("released statement mismatch".into()));
         }
         Ok(start.elapsed())
     }
 
-    fn statement(&self, input_commitment: [u8; 32], result: ResultValue) -> Result<Vec<u8>, Error> {
-        let statement = Statement {
-            request_digest: DIGEST,
-            input_commitment,
-            signature_mode: 1,
-            result,
-        };
+    fn statement(&self, statement: Statement) -> Result<Vec<u8>, Error> {
         let envelope = envelope_policy::derive(&self.policy)?.into();
         Ok(statement::public_input_bytes(
             &Layout::new(&self.plan)

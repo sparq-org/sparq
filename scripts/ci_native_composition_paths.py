@@ -14,8 +14,6 @@ NATIVE_FILES = {
     "Cargo.toml", ".github/workflows/zk-native-composition.yml",
     "scripts/ci_native_composition_paths.py",
     "scripts/tests/test_ci_native_composition_paths.py",
-    "scripts/ci_summary_gate.py", "scripts/tests/test_ci_summary_gate.py",
-    ".github/workflows/ci-summary.yml",
     "bench/zk-bindings/corpus.py", "bench/zk-bindings/run.py",
     "bench/zk-bindings/protocol.json", "bench/zk-bindings/inventory.json",
     "bench/zk-bindings/native_ci.py", "bench/zk-bindings/test_native_ci.py",
@@ -31,7 +29,9 @@ def relevant_path(path: str) -> bool:
 
 def requires_execution(event: str, base: str, head: str) -> bool:
     """Only a successful, explicit irrelevant diff permits skipping execution."""
-    if event not in {"pull_request", "merge_group", "push"}:
+    # A run on main is NEVER narrowed by a diff: it covers every merge since the suite last ran
+    # (scripts/post_merge_batch.py), and its event does not name them. Run in full.
+    if event not in {"pull_request", "merge_group"}:
         return True
     if not all(re.fullmatch(r"[0-9a-fA-F]{40}", sha) and set(sha) != {"0"}
                for sha in (base, head)):

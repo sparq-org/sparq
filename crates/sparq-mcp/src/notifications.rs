@@ -1,6 +1,6 @@
 //! sq-cmjmr — the MCP **resources subscription + notification** machinery
 //! behind the pod-backed server (feature `solid`), bound to Solid Notifications
-//! Protocol semantics (MCP-Solid proposal draft §8 / §10, Class N).
+//! Protocol semantics (the `Notify` class of the MCP-Solid proposal draft, `site/specs/mcp-solid.typ`).
 //!
 //! # What lives here
 //!
@@ -15,7 +15,7 @@
 //!   (`Create` / `Update` / `Delete` for the resource itself, `Add` / `Remove` for a
 //!   container whose stored `ldp:contains` membership grew / shrank).
 //!
-//! # Content-free payloads (draft §10)
+//! # Content-free payloads (NOTIFY-4)
 //!
 //! A delivered notification carries the **topic IRI and the activity type only** — never
 //! the changed triples. A subscriber learns *that* a resource it may read changed and
@@ -160,8 +160,9 @@ pub(crate) fn updated_notification(uri: &str, activity: ActivityType) -> Value {
 pub(crate) struct Subscriptions {
     /// Subscribed topic IRIs, ordered so snapshots and emissions are deterministic.
     topics: BTreeSet<String>,
-    /// Serialized JSON-RPC notification messages awaiting the embedder's drain.
-    pending: Vec<String>,
+    /// Serialized JSON-RPC notification messages awaiting the embedder's drain, each with
+    /// its topic so the server can check read access again before it hands one over.
+    pub(crate) pending: Vec<(String, String)>,
 }
 
 impl Subscriptions {
@@ -191,12 +192,12 @@ impl Subscriptions {
     /// Queue one delivery. Called only AFTER the delivery-time read check passed.
     pub(crate) fn enqueue(&mut self, topic: &str, activity: ActivityType) {
         self.pending
-            .push(updated_notification(topic, activity).to_string());
+            .push((topic.to_string(), updated_notification(topic, activity).to_string()));
     }
 
     /// Drain every queued notification message.
     pub(crate) fn take(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.pending)
+        std::mem::take(&mut self.pending).into_iter().map(|(_, message)| message).collect()
     }
 }
 
@@ -272,7 +273,7 @@ mod unit {
         assert_eq!(msg["method"], RESOURCE_UPDATED_METHOD);
         assert_eq!(msg["params"]["uri"], "https://p.ex/notes/n1");
         assert_eq!(msg["params"]["activity"], "Update");
-        // Load-bearing for §10: the payload carries the topic + verb and NOTHING else.
+        // Load-bearing for NOTIFY-4: the payload carries the topic + verb and NOTHING else.
         let params = msg["params"].as_object().expect("params object");
         assert_eq!(
             params.len(),

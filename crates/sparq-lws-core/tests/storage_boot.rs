@@ -80,6 +80,21 @@ fn native_boot_refuses_invalid_lock_wait_values() {
     }
 }
 
+#[cfg(feature = "sparql-endpoint")]
+#[test]
+fn native_boot_refuses_an_out_of_range_query_barrier() {
+    for (value, refusal) in [
+        ("0", "must be a positive integer"),
+        ("2000", "must be positive and less than 2000 ms"),
+    ] {
+        Process::start(
+            env!("CARGO_BIN_EXE_sparq-lws-core"),
+            &[("SOLID_SERVER_LWS_SPARQL_BARRIER_MS", value)],
+        )
+        .assert_boot_refusal(format!("SOLID_SERVER_LWS_SPARQL_BARRIER_MS {refusal}"));
+    }
+}
+
 #[cfg(not(feature = "blob-object"))]
 #[test]
 fn native_boot_refuses_object_url_without_feature_before_creating_data() {
@@ -131,6 +146,57 @@ fn data_directory_boot_requires_the_embedded_feature() {
          default feature set, or use PSS_SPARQ_BACKEND=memory.",
     );
     assert!(std::fs::read_dir(&dir.0).unwrap().next().is_none());
+}
+
+/// App Service and Container Apps answer for the system-assigned identity unless the
+/// token request names a user-assigned one.
+#[cfg(all(
+    feature = "crypt-azure-kv",
+    feature = "embedded-sparq",
+    feature = "blob-fs"
+))]
+#[test]
+fn azure_boot_requests_a_token_for_the_configured_client_id() {
+    use std::io::{Read, Write};
+
+    let dir = Directory::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/msi/token", listener.local_addr().unwrap());
+    let identity = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        // A refusal ends the boot without a vault.
+        stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n")
+            .unwrap();
+        String::from_utf8(request).unwrap()
+    });
+    let output = Process::start(
+        env!("CARGO_BIN_EXE_sparq-lws-core"),
+        &[
+            ("SOLID_SERVER_DATA_DIR", dir.0.to_str().unwrap()),
+            ("SOLID_SERVER_CRYPT_PROVIDER", "azure-kv"),
+            (
+                "SOLID_SERVER_CRYPT_AZURE_KEY_URL",
+                "https://sparq-lws.vault.azure.net/keys/blob-kek",
+            ),
+            ("IDENTITY_ENDPOINT", &endpoint),
+            ("IDENTITY_HEADER", "header"),
+            ("AZURE_CLIENT_ID", " 1111-2222 "),
+        ],
+    )
+    .finish();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("AZURE_CLIENT_ID"), "{stderr}");
+    let request = identity.join().unwrap();
+    let target = request.split(' ').nth(1).unwrap();
+    assert!(target.ends_with("&client_id=1111-2222"), "{target}");
 }
 
 #[cfg(target_os = "linux")]

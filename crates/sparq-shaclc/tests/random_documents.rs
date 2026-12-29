@@ -3,12 +3,11 @@
 
 mod common;
 
-use common::dump;
-use oxrdf::{NamedOrBlankNode, Term, Triple};
+use common::{descriptions, dump};
+use oxrdf::Triple;
 use sparq_shaclc::{parse, write, Profile, DEFAULT_BASE};
 
-/// What a document says can be written back: any parsed graph, when the document
-/// declares each shape once and gives a property shape at most one count.
+/// Documents drawn within the bounds of SCE-WRITE-4 must round-trip.
 #[test]
 fn every_parsed_document_can_be_written_back() {
     for profile in [Profile::Strict, Profile::Extended] {
@@ -45,48 +44,6 @@ fn distinct(triples: Vec<Triple>) -> Vec<Triple> {
     triples
         .into_iter()
         .filter(|t| seen.insert(t.clone()))
-        .collect()
-}
-
-/// One line per IRI-subject triple, blank objects spelled out recursively. Equal
-/// lines and equal triple counts mean isomorphic when, as in a written document,
-/// each blank node is the object of one triple; the search in `common` is
-/// exponential on the repeated blanks random documents contain.
-fn descriptions(triples: &[Triple]) -> Vec<String> {
-    fn describe(subject: &NamedOrBlankNode, triples: &[Triple]) -> Vec<String> {
-        let mut lines: Vec<String> = triples
-            .iter()
-            .filter(|t| t.subject == *subject)
-            .map(|t| match &t.object {
-                Term::BlankNode(b) => {
-                    format!(
-                        "{} [{}]",
-                        t.predicate,
-                        describe(&b.clone().into(), triples).join(" ; ")
-                    )
-                }
-                o => format!("{} {o}", t.predicate),
-            })
-            .collect();
-        lines.sort();
-        lines
-    }
-    let subjects: std::collections::BTreeSet<String> = triples
-        .iter()
-        .filter(|t| t.subject.is_named_node())
-        .map(|t| t.subject.to_string())
-        .collect();
-    subjects
-        .iter()
-        .map(|s| {
-            let node = triples
-                .iter()
-                .find(|t| t.subject.to_string() == *s)
-                .expect("subject")
-                .subject
-                .clone();
-            format!("{s} {}", describe(&node, triples).join(" ; "))
-        })
         .collect()
 }
 

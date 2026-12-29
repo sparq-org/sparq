@@ -17,6 +17,8 @@
 //!
 //! The language is specified in `site/specs/shacl-compact-extended.typ`;
 //! `tests/spec_examples.rs` runs every example of that document.
+//! Both profiles accept valid documents with up to 64 open brackets
+//! ([`MAX_NESTING`]). Deeper input can fail with `MAXDEPTH`.
 //!
 //! The crate-root API converts the generated term model into
 //! [`oxrdf::Triple`] shapes triples — the same model `sparq-shacl` consumes
@@ -41,12 +43,21 @@
 pub mod provenance;
 pub mod raw;
 
-use oxrdf::Triple;
+use oxrdf::{NamedOrBlankNode, Term, Triple};
 
 /// The default base IRI when an SCS document declares no `BASE` directive,
 /// matching the shaclc-js / W3C-corpus convention (and `sparq-shacl`'s
 /// `scs::DEFAULT_BASE`).
 pub const DEFAULT_BASE: &str = "urn:x-base:default";
+
+/// Both parsers accept 64 open brackets in a valid document. Each `{`, `(`,
+/// `[` or `<<(` token counts once. Deeper input can end in a [`ShaclcError`]
+/// with code `"MAXDEPTH"` because the parsers count recursive productions.
+/// [`write()`] reserves one level for the shape body.
+pub const MAX_NESTING: usize = 1 + raw::shaclc12ext::MAX_PRINT_DEPTH;
+
+/// At this depth copying a triple term into a residual would recurse too far.
+const MAX_COPIED_NESTING: usize = 1000;
 
 /// Which generated parser to use. See the crate docs for the exact split.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -59,7 +70,8 @@ pub enum Profile {
 
 /// A SHACL Compact Syntax parse error (1-based source position, plus the
 /// generated parser's stable machine-readable code, e.g.
-/// `"UNDECLARED_PREFIX"` or `"UNEXPECTED_TOKEN"`).
+/// `"UNDECLARED_PREFIX"` or `"UNEXPECTED_TOKEN"`). An invalid `base` argument
+/// has no source position and sets both coordinates to zero.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShaclcError {
     /// 1-based line of the offending token.
@@ -202,7 +214,7 @@ macro_rules! oxrdf_bridge {
             }
 
             pub(super) fn write(
-                triples: &[Triple],
+                triples: &[&Triple],
                 base_iri: Option<&str>,
                 prefixes: &[(String, String)],
             ) -> Result<String, ShaclcWriteError> {
@@ -248,8 +260,18 @@ oxrdf_bridge!(crate::raw::shaclc12ext, bridge_ext);
 /// Parses a SHACL Compact Syntax document into `oxrdf` shapes triples with
 /// the chosen [`Profile`]. Relative IRIs resolve against `base` (pass
 /// [`DEFAULT_BASE`] to mirror the no-`BASE` convention); a document-level
-/// `BASE` directive overrides it for subsequent IRIs.
+/// `BASE` directive overrides it for subsequent IRIs. Supply an absolute IRI
+/// for `base`. The parser checks only that its characters are allowed in an
+/// `IRIREF`. Resolution removes dot segments from reference paths.
 pub fn parse(text: &str, base: &str, profile: Profile) -> Result<(Vec<Triple>, Outcome), ShaclcError> {
+    if base.contains(excluded_from_iris) {
+        return Err(ShaclcError {
+            line: 0,
+            column: 0,
+            code: Some("INVALID_CODEPOINT"),
+            message: "the base IRI holds a character that IRIs exclude".into(),
+        });
+    }
     match profile {
         Profile::Strict => bridge_strict::parse(text, base),
         Profile::Extended => bridge_ext::parse(text, base),
@@ -258,12 +280,12 @@ pub fn parse(text: &str, base: &str, profile: Profile) -> Result<(Vec<Triple>, O
 
 /// [`parse`] with [`Profile::Strict`].
 pub fn parse_strict(text: &str, base: &str) -> Result<(Vec<Triple>, Outcome), ShaclcError> {
-    bridge_strict::parse(text, base)
+    parse(text, base, Profile::Strict)
 }
 
 /// [`parse`] with [`Profile::Extended`].
 pub fn parse_extended(text: &str, base: &str) -> Result<(Vec<Triple>, Outcome), ShaclcError> {
-    bridge_ext::parse(text, base)
+    parse(text, base, Profile::Extended)
 }
 
 /// The residual "not compact-expressible" write verdict: the graph could
@@ -274,11 +296,14 @@ pub fn parse_extended(text: &str, base: &str) -> Result<(Vec<Triple>, Outcome), 
 pub struct ShaclcWriteError {
     /// Human-readable verdict.
     pub message: String,
-    /// The triples no printable construct could consume.
+    /// The triples no printable construct could consume. Triples containing
+    /// 1,000 or more nested triple terms are too deep to copy. The refusal
+    /// counts them in the message or identifies the entire graph as unwritable
+    /// when [`Self::missing_ontology`] is true.
     pub residual: Vec<Triple>,
-    /// True when the required `<base> rdf:type owl:Ontology` pattern is
-    /// absent (the document clause re-emits it, so no faithful print
-    /// exists without it).
+    /// True when no IRI without a fragment is typed `owl:Ontology` (the
+    /// document clause re-emits that triple from the base IRI, so no
+    /// faithful print exists without it).
     pub missing_ontology: bool,
 }
 
@@ -292,21 +317,146 @@ impl std::error::Error for ShaclcWriteError {}
 
 /// Prints shapes triples as a SHACL Compact Syntax document with the chosen
 /// [`Profile`] — the residual-consumption print mode: the document IRI is
-/// read off the graph (the IRI typed `owl:Ontology`; `base_iri` is a
+/// read off the graph (an IRI typed `owl:Ontology`; `base_iri` is a
 /// preference among candidates), `prefixes` come from an [`Outcome`] or the
 /// caller (predeclared ones are implicit), and a graph the profile cannot
 /// express returns the typed [`ShaclcWriteError`] verdict instead of a
-/// lossy document. `write(parse(doc))` re-parses to an isomorphic graph.
+/// lossy document. A returned document re-parses to a graph isomorphic to
+/// `triples`.
+///
+/// Both profiles refuse IRIs that would change on parsing (`http://e/a/../b`).
+/// The writer may refuse a graph at triple depth 64 ([`MAX_NESTING`]) or
+/// greater. Count blank nodes on the path from an IRI to the triple's subject
+/// (one per list), then add the nested triple terms in its object.
 pub fn write(
     triples: &[Triple],
     base_iri: Option<&str>,
     prefixes: &[(String, String)],
     profile: Profile,
 ) -> Result<String, ShaclcWriteError> {
-    match profile {
-        Profile::Strict => bridge_strict::write(triples, base_iri, prefixes),
-        Profile::Extended => bridge_ext::write(triples, base_iri, prefixes),
+    // set aside before anything is copied: the rest nests no deeper than MAX_NESTING
+    let (kept, held): (Vec<&Triple>, Vec<&Triple>) = triples.iter().partition(|t| survives_parsing(t));
+    if document_iri(triples.iter(), base_iri).is_none() {
+        return Err(ShaclcWriteError {
+            message: "not printable: no IRI without a fragment is typed owl:Ontology".into(),
+            residual: copies(triples),
+            missing_ontology: true,
+        });
     }
+    let mut residual = Vec::new();
+    if let Some(document) = document_iri(kept.iter().copied(), base_iri) {
+        let prefixes: Vec<(String, String)> = prefixes
+            .iter()
+            .filter(|(_, iri)| iri_is_resolved(iri))
+            .cloned()
+            .collect();
+        let written = match profile {
+            Profile::Strict => bridge_strict::write(&kept, Some(document), &prefixes),
+            Profile::Extended => bridge_ext::write(&kept, Some(document), &prefixes),
+        };
+        match written {
+            Ok(text) if held.is_empty() => return Ok(text),
+            Ok(_) => {}
+            Err(e) => residual = e.residual,
+        }
+    }
+    let mut message = format!(
+        "graph is not compact-expressible in this profile: {} triple(s) cannot be written",
+        residual.len() + held.len()
+    );
+    if !held.is_empty() {
+        message += &format!(
+            ", {} of them with an unresolved IRI or a triple term nested deeper than {MAX_NESTING}",
+            held.len()
+        );
+    }
+    residual.extend(copies(held));
+    Err(ShaclcWriteError {
+        message,
+        residual,
+        missing_ontology: false,
+    })
+}
+
+/// The base IRI to print: a base with a fragment would name the ontology without it.
+fn document_iri<'a>(
+    triples: impl Iterator<Item = &'a Triple>,
+    preferred: Option<&str>,
+) -> Option<&'a str> {
+    let mut candidates = triples.filter_map(|t| match (&t.subject, &t.object) {
+        (NamedOrBlankNode::NamedNode(s), Term::NamedNode(o))
+            if t.predicate == oxrdf::vocab::rdf::TYPE
+                && o.as_str() == "http://www.w3.org/2002/07/owl#Ontology"
+                && !s.as_str().contains('#') =>
+        {
+            Some(s.as_str())
+        }
+        _ => None,
+    });
+    let first = candidates.next()?;
+    let preferred = preferred.map(|p| p.split('#').next().unwrap_or(p));
+    Some(
+        preferred
+            .and_then(|p| std::iter::once(first).chain(candidates).find(|c| *c == p))
+            .unwrap_or(first),
+    )
+}
+
+fn excluded_from_iris(c: char) -> bool {
+    c <= ' ' || "<>\"{}|^`\\".contains(c)
+}
+
+/// Whether `iri`, written as an IRIREF, parses back to itself: every character is
+/// allowed there and resolution (RFC 3986, section 5.2) changes nothing, because
+/// it has a scheme and no path segment is `.` or `..`.
+fn iri_is_resolved(iri: &str) -> bool {
+    if iri.contains(excluded_from_iris) {
+        return false;
+    }
+    let hier = &iri[..iri.find(['?', '#']).unwrap_or(iri.len())];
+    let Some((scheme, rest)) = hier.split_once(':') else {
+        return false;
+    };
+    let path = rest
+        .strip_prefix("//")
+        .map_or(rest, |r| r.find('/').map_or("", |i| &r[i..]));
+    scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+        && !path.split('/').any(|segment| matches!(segment, "." | ".."))
+}
+
+/// `t`, the triple in its object, the one in that object, and so on.
+fn triple_terms(t: &Triple) -> impl Iterator<Item = &Triple> {
+    std::iter::successors(Some(t), |t| match &t.object {
+        Term::Triple(inner) => Some(inner),
+        _ => None,
+    })
+}
+
+/// Whether every IRI of `t` survives resolution and its triple terms nest no
+/// deeper than [`MAX_NESTING`].
+fn survives_parsing(t: &Triple) -> bool {
+    triple_terms(t).enumerate().all(|(depth, t)| {
+        depth <= MAX_NESTING
+            && match &t.subject {
+                NamedOrBlankNode::NamedNode(n) => iri_is_resolved(n.as_str()),
+                NamedOrBlankNode::BlankNode(_) => true,
+            }
+            && iri_is_resolved(t.predicate.as_str())
+            && match &t.object {
+                Term::NamedNode(n) => iri_is_resolved(n.as_str()),
+                Term::Literal(l) => iri_is_resolved(l.datatype().as_str()),
+                Term::BlankNode(_) | Term::Triple(_) => true,
+            }
+    })
+}
+
+fn copies<'a>(triples: impl IntoIterator<Item = &'a Triple>) -> Vec<Triple> {
+    triples
+        .into_iter()
+        .filter(|t| triple_terms(t).nth(MAX_COPIED_NESTING).is_none())
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]

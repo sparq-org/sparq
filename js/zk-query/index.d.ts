@@ -1,6 +1,7 @@
 /** Research grade and not externally audited. */
 export interface ProductionIssuer { secretKeyHex: string; publicKey: string }
 export interface TestIssuer { seedHex: string; publicKey: string }
+/** Exactly the type, cryptosuite, purpose, method and optional creation time of one blank node. */
 export interface ProofConfiguration { proofConfigNQuads: string }
 export interface Credential {
   graphNQuads: string; proofConfigNQuads: string; saltHex: string; rootHex: string;
@@ -37,6 +38,13 @@ export interface Request {
 }
 export type QueryResult = { boolean: boolean } | { variables: string[]; rows: (string | null)[][] };
 export interface RevealedSignature {
+  /** Securing mechanism IRI of the credential. */
+  securingMechanism: string;
+  cryptosuite: string;
+  /** Selects the `trustMembers` entry that supplies the issuer. */
+  verificationMethod: string;
+  /** Present only under an open issuer policy. */
+  issuer?: string;
   /** Signed credential digest as a 32-byte big-endian field word in hex. */
   message: string;
   /** The signer's compressed public key in hex. */
@@ -76,8 +84,8 @@ export function testIssuerKeygen(seedHex: string): TestIssuer;
 export function holderKeygen(): HolderKey;
 export function testHolderKeygen(seedHex: string): HolderKey;
 export function statusSnapshot(list: StatusList): { digest: string; root: string; depth: number; bitLength: number };
-export function issue(input: { issuer: ProductionIssuer | TestIssuer; graphNQuads: string; status?: ProofConfiguration }): Credential;
-export function testIssue(input: { issuer: TestIssuer; graphNQuads: string; status?: ProofConfiguration; seedHex: string }): Credential;
+export function issue(input: { issuer: ProductionIssuer | TestIssuer; graphNQuads: string; status: ProofConfiguration }): Credential;
+export function testIssue(input: { issuer: TestIssuer; graphNQuads: string; status: ProofConfiguration; seedHex: string }): Credential;
 export function request(input: { query: string; policy: Policy; nonce: string }): Request;
 export function prove(input: {
   request: Request;

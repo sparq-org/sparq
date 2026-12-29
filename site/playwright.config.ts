@@ -10,10 +10,10 @@
 // determinism CONTEXT options live in `use` below; the per-page bits are auto-fixtures in
 // e2e/support/fixtures.ts. Design of record: research/web-gui-test-program.md §1.
 //
-// The server is `next dev` (NOT the static export): the ZK route is fully functional in
-// dev — it dynamic-imports @noir-lang/noir_js + @aztec/bb.js (real deps) and fetches the
-// committed circuit from public/zk/, none of which need the wasm-REPL/Typst prebuild
-// artifacts. Driving dev directly keeps the smoke test self-contained and fast.
+// The server is `next dev` unless SPARQ_E2E_EXPORT=1, which tests the static exports instead (see
+// SPARQ_E2E_EXPORT below). Under `next dev` the ZK route is fully functional: it dynamic-imports
+// @noir-lang/noir_js + @aztec/bb.js (real deps) and fetches the committed circuit from public/zk/,
+// none of which need the wasm-REPL/Typst prebuild artifacts, so a local run needs no build.
 //
 // Run locally:  npx playwright install chromium && npm run test:e2e
 import { existsSync } from "node:fs";
@@ -62,12 +62,29 @@ if (SPARQ_VR && !existsSync("/ms-playwright") && !process.env.SPARQ_VR_ALLOW_HOS
   );
 }
 
+// SPARQ_E2E_EXPORT=1 (site-e2e.yml) drives the static exports, so no test waits for `next dev` to
+// compile its route and the tests can share the machine:
+//   • out/           (`npm run build`) — what ships; the whole `chromium` project runs on it.
+//   • out-dev-react/ (`npm run build:dev-react`) — the same pages with development React. Production
+//     React drops the warnings (hydration, keys, invalid nesting) that the specs asserting on the
+//     console exist to catch, so those specs run on this export as well.
+const SPARQ_E2E_EXPORT = !!process.env.SPARQ_E2E_EXPORT;
+const CONSOLE_SPECS =
+  /(capabilities-smoke|data-formats|download-app|download-page|federation|full-text|genai|geosparql|home-smoke|http-server|inference|javascript-wasm|mpc|react-compiler-regressions|shacl-rerun-regression|shacl-validator|showcase-mpc-100k|showcase-solid-pairs|specs-smoke|streaming-rsp|surface-sweep|vector)\.spec\.ts$/;
+
 const PORT = Number(process.env.PORT ?? 3210);
 // basePath "/sparq" (next.config.ts) prefixes every route, so the demo lives under it.
 // Keep the TRAILING SLASH: Playwright resolves a relative `page.goto("showcase/…")`
 // against this baseURL, and only a trailing slash makes the basePath a path *prefix*
 // (without it, the relative segment would replace "/sparq" instead of nesting under it).
-const BASE_URL = `http://127.0.0.1:${PORT}/sparq/`;
+const baseUrl = (port: number) => `http://127.0.0.1:${port}/sparq/`;
+const BASE_URL = baseUrl(PORT);
+
+const serveExport = (dir: string, port: number) => ({
+  command: `node e2e/support/serve-export.mjs ${dir} ${port}`,
+  url: baseUrl(port),
+  reuseExistingServer: false,
+});
 
 export default defineConfig({
   testDir: "./e2e",
@@ -79,9 +96,9 @@ export default defineConfig({
   // not a product bug; one retry absorbs that without masking a real regression (a true
   // second cold start fails deterministically on every attempt).
   retries: process.env.CI ? 1 : 0,
-  // Proving is CPU-bound and single-threaded; serial keeps the box quiet + the run honest.
-  workers: 1,
-  fullyParallel: false,
+  // `next dev` compiles routes on the same CPUs as the CPU-bound proving, so it runs serially.
+  workers: SPARQ_E2E_EXPORT ? "100%" : 1,
+  fullyParallel: SPARQ_E2E_EXPORT,
   forbidOnly: !!process.env.CI,
   reporter: process.env.CI ? [["github"], ["list"]] : [["list"]],
   use: {
@@ -124,6 +141,19 @@ export default defineConfig({
       // Both are excluded here so the per-PR path is byte-unchanged.
       testIgnore: [/e2e[\\/]visual[\\/]/, /e2e[\\/]nightly[\\/]/],
     },
+    ...(SPARQ_E2E_EXPORT
+      ? [
+          {
+            name: "chromium-dev-react",
+            use: {
+              ...devices["Desktop Chrome"],
+              viewport: { width: 1280, height: 720 },
+              baseURL: baseUrl(PORT + 1),
+            },
+            testMatch: CONSOLE_SPECS,
+          },
+        ]
+      : []),
     // [SONNET-4.6] sq-izpab — nightly-only full-inventory a11y project (see SPARQ_NIGHTLY_A11Y above).
     ...(SPARQ_NIGHTLY_A11Y
       ? [
@@ -185,14 +215,16 @@ export default defineConfig({
         ]
       : []),
   ],
-  webServer: {
-    // The local Next binary serves the dev route under /sparq; bypass the `dev` npm
-    // script (which runs sync-wasm/Typst prebuild steps the ZK route does not need).
-    // `--webpack`: Next 16 defaults to Turbopack, which does not honour next.config.ts's
-    // webpack hook (the `.js`→`.ts` extensionAlias + `@sparq/client` alias).
-    command: `npx next dev --webpack -p ${PORT}`,
-    url: BASE_URL + "showcase/zk-car-hire/",
-    reuseExistingServer: !process.env.CI,
-    timeout: 120_000,
-  },
+  webServer: SPARQ_E2E_EXPORT
+    ? [serveExport("out", PORT), serveExport("out-dev-react", PORT + 1)]
+    : {
+        // The local Next binary serves the dev route under /sparq; bypass the `dev` npm
+        // script (which runs sync-wasm/Typst prebuild steps the ZK route does not need).
+        // `--webpack`: Next 16 defaults to Turbopack, which does not honour next.config.ts's
+        // webpack hook (the `.js`→`.ts` extensionAlias + `@sparq/client` alias).
+        command: `npx next dev --webpack -p ${PORT}`,
+        url: BASE_URL + "showcase/zk-car-hire/",
+        reuseExistingServer: !process.env.CI,
+        timeout: 120_000,
+      },
 });

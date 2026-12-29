@@ -63,10 +63,7 @@ fn opening_profile_checks_the_authenticated_verification_method_length() {
     use sparq_zk_query::capacity::OpeningProfile;
     let source = "<urn:a> <urn:p> <urn:o> .";
     let mut credential = authenticated::sign(source, 0);
-    let config = format!(
-        "_:proof <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n_:proof <https://w3id.org/security#verificationMethod> <urn:{}> .",
-        "v".repeat(29)
-    );
+    let config = authenticated::configuration(&format!("urn:{}", "v".repeat(29)), None);
     credential.credential = sparq_merkle_suite::poseidon::issue(
         source,
         &config,
@@ -177,6 +174,7 @@ fn suite_credentials_feed_the_same_exact_interpreter_and_public_layout() {
                 .unwrap(),
             signature_mode: 1,
             result: trace.result,
+            result_digest: [0; 32],
         };
         let words = Layout::new(&plan)
             .reconstruct_authenticated(&plan, &statement, authenticated::issuer_root())
@@ -285,6 +283,7 @@ fn per_credential_limits_are_checked_before_the_result_and_bind_the_statement() 
         input_commitment: [0; 32],
         signature_mode: 1,
         result: ResultValue::Ask(true),
+        result_digest: [0; 32],
     };
     let other = plan
         .clone()
@@ -353,18 +352,12 @@ fn signed_dataset_derives_each_issuer_from_its_authorized_identity_method_and_ke
         envelope_policy::TrustMember,
         interp::EncodeTerm,
     };
-    let sign = |document: &str, method: Option<&str>, seed: u64| {
+    let sign = |document: &str, method: &str, seed: u64| {
         let key = sparq_zk::sig::SecretKey::from_seed(seed);
-        let mut configuration = "<urn:proof> <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n".to_string();
-        if let Some(method) = method {
-            configuration.push_str(&format!(
-                "<urn:proof> <https://w3id.org/security#verificationMethod> <{method}> .\n"
-            ));
-        }
         Credential {
             credential: sparq_merkle_suite::poseidon::issue(
                 document,
-                &configuration,
+                &authenticated::configuration(method, None),
                 &key,
                 sparq_merkle_suite::Fr::from(101u64),
             )
@@ -385,8 +378,8 @@ fn signed_dataset_derives_each_issuer_from_its_authorized_identity_method_and_ke
         })
         .collect();
     let credentials = [
-        sign(&document("urn:issuer:1"), Some("urn:method:1"), 1),
-        sign(&document("urn:issuer:2"), Some("urn:method:2"), 2),
+        sign(&document("urn:issuer:1"), "urn:method:1", 1),
+        sign(&document("urn:issuer:2"), "urn:method:2", 2),
     ];
     for credential in &credentials {
         let (set, index, path) = credential.authorization_path(&trust).unwrap();
@@ -444,26 +437,17 @@ fn signed_dataset_derives_each_issuer_from_its_authorized_identity_method_and_ke
     );
     let authorization = Error::Invalid("issuer authorization set".into());
     for changed in [
-        sign(&document("urn:issuer:2"), Some("urn:method:1"), 1),
-        sign(&document("urn:issuer:1"), Some("urn:method:2"), 1),
-        sign(&document("urn:issuer:1"), Some("urn:method:1"), 2),
+        sign(&document("urn:issuer:2"), "urn:method:1", 1),
+        sign(&document("urn:issuer:1"), "urn:method:2", 1),
+        sign(&document("urn:issuer:1"), "urn:method:1", 2),
     ] {
         assert_eq!(
             assemble_issuer_dataset(&[changed], &trust, [7; 32]).unwrap_err(),
             authorization
         );
     }
-    let missing_method = sign(&document("urn:issuer:1"), None, 1);
-    assert_eq!(
-        assemble_issuer_dataset(&[missing_method], &trust, [7; 32]).unwrap_err(),
-        Error::Invalid("credential verification method".into())
-    );
-    let rootless = sign(
-        "<urn:subject> <urn:fact> <urn:value> .",
-        Some("urn:method:1"),
-        1,
-    );
-    let two_roots = sign(&format!("{}<urn:other> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .", document("urn:issuer:1")), Some("urn:method:1"), 1);
+    let rootless = sign("<urn:subject> <urn:fact> <urn:value> .", "urn:method:1", 1);
+    let two_roots = sign(&format!("{}<urn:other> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .", document("urn:issuer:1")), "urn:method:1", 1);
     for changed in [rootless, two_roots] {
         assert_eq!(
             assemble_issuer_dataset(&[changed], &trust, [7; 32]).unwrap_err(),
@@ -475,12 +459,12 @@ fn signed_dataset_derives_each_issuer_from_its_authorized_identity_method_and_ke
             "{}<urn:credential> <https://www.w3.org/2018/credentials#issuer> <urn:issuer:2> .",
             document("urn:issuer:1")
         ),
-        Some("urn:method:1"),
+        "urn:method:1",
         1,
     );
     let literal_issuer = sign(
         &document("urn:issuer:1").replace("<urn:issuer:1>", "\"urn:issuer:1\""),
-        Some("urn:method:1"),
+        "urn:method:1",
         1,
     );
     for changed in [ambiguous_issuer, literal_issuer] {
@@ -728,6 +712,7 @@ fn suite_identity_is_shared_by_sources_parameters_and_released_terms() {
             input_commitment: [3; 32],
             signature_mode: 0,
             result: trace.result,
+            result_digest: [0; 32],
         };
         assert!(Layout::new(&plan)
             .reconstruct(&plan, &statement, &SuiteEncoder)
@@ -888,92 +873,151 @@ fn canonical_witness_paths_bind_the_signed_member_and_public_depth() {
     );
 }
 
+/// The credential over `configuration`, signed without the issuance checks.
+fn signed_over(
+    honest: &sparq_zk_query::credential::Credential,
+    configuration: &str,
+) -> sparq_zk_query::credential::Credential {
+    use oxrdf::{NamedNode, Term};
+    use sha2::{Digest, Sha256};
+    use sparq_merkle_suite::{metadata, poseidon as suite};
+    let quads = sparq_canon::parse_nquads(configuration).unwrap();
+    let object = |predicate: &str| {
+        let quad = quads.iter().find(|q| q.predicate.as_str() == predicate);
+        quad.map(|q| q.object.clone())
+    };
+    let method = object("https://w3id.org/security#verificationMethod")
+        .unwrap_or_else(|| Term::NamedNode(NamedNode::new_unchecked("urn:absent")));
+    let created = object("http://purl.org/dc/terms/created");
+    let key = metadata::key_cell(&honest.issuer).unwrap();
+    let mut credential = honest.clone();
+    let c = &mut credential.credential;
+    c.proof_config = configuration.to_owned();
+    let message = suite::signed_message(
+        c.salt,
+        c.count,
+        c.root,
+        &Sha256::digest(configuration).into(),
+        metadata::digest(created.as_ref(), &key, &method).unwrap(),
+    );
+    let signer = sparq_zk::sig::SecretKey::from_seed(19);
+    c.signature = sparq_zk::sig::sign_deterministic(&signer, &message);
+    credential
+}
+
 #[test]
-fn issuer_suites_require_a_time_zone_on_the_creation_time() {
+fn signed_configurations_are_checked_before_opening() {
+    use sparq_zk_query::{capacity::OpeningProfile, credential::assemble_issuer_dataset};
+    const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+    let honest = authenticated::canonical_sign("<urn:a> <urn:p> <urn:o> .", 0);
+    let trust = authenticated::canonical_policy().trust_members;
+    let opens = |configuration: &str| {
+        let credential = signed_over(&honest, configuration);
+        let results = [
+            credential.metadata().is_ok(),
+            credential.signed_message().is_ok(),
+            credential
+                .cells_with_profile(0, OpeningProfile::Extended)
+                .is_ok(),
+            credential.trust_member().is_ok(),
+            assemble_issuer_dataset(&[credential], &trust, [7; 32]).is_ok(),
+        ];
+        assert!(results.iter().all(|r| *r == results[0]), "{results:?}");
+        results[0]
+    };
+    let config = |created: &str| authenticated::configuration("urn:method", Some(created));
+    let absent = authenticated::configuration("urn:method", None);
+    assert!(opens(&absent));
+    for created in [
+        "2026-12-01T12:00:00Z",
+        "2026-12-01T12:00:00+01:00",
+        "2026-12-01T12:00:00-00:00",
+        "2024-02-29T24:00:00Z",
+    ] {
+        assert!(opens(&config(created)), "{created}");
+    }
+    for created in [
+        "2026-12-01T12:00:00",
+        "2024-02-29T24:00:00",
+        "2026-02-29T12:00:00Z",
+        "2026-12-01T12:00:00Z05:30",
+        "2026-12-01T12:00:00+0100",
+        "2026-12-01T12:00:00+14:01",
+    ] {
+        assert!(!opens(&config(created)), "{created}");
+    }
+    let zoned = config("2026-12-01T12:00:00Z");
+    let typed = |datatype: &str| {
+        zoned.replace(
+            &format!("^^<{XSD}dateTime>"),
+            &format!("^^<{XSD}{datatype}>"),
+        )
+    };
+    for configuration in [
+        typed("dateTimeStamp"),
+        typed("date"),
+        zoned.replace(&format!("^^<{XSD}dateTime>"), ""),
+        absent.replace("#assertionMethod>", "#authentication>"),
+        absent.replace("_:c14n0", "<urn:proof>"),
+        absent
+            .lines()
+            .filter(|line| !line.contains("#verificationMethod"))
+            .map(|line| format!("{line}\n"))
+            .collect(),
+        sparq_canon::canonicalize_nquads(&format!(
+            "{absent}_:c14n0 <https://w3id.org/security#expiration> \"2030-01-01T00:00:00Z\"^^<{XSD}dateTime> .\n"
+        ))
+        .unwrap(),
+    ] {
+        assert!(!opens(&configuration), "{configuration}");
+    }
+}
+
+#[test]
+fn post_quantum_members_check_their_configuration() {
     use sparq_merkle_suite::{hbs, mldsa, Fr};
-    use sparq_zk_query::{capacity::OpeningProfile, credential_pq::PqCredential};
+    use sparq_zk_query::credential_pq::PqCredential;
     let source = "<urn:a> <urn:p> <urn:o> .";
-    let config = |suite: &str, created: &str| {
-        format!("_:proof <https://w3id.org/security#cryptosuite> \"{suite}\" .\n_:proof <https://w3id.org/security#verificationMethod> <urn:method> .\n_:proof <http://purl.org/dc/terms/created> \"{created}\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n")
+    let created = "2026-12-01T12:00:00Z";
+    let config = |suite: &str| {
+        let method = oxrdf::NamedNode::new_unchecked("urn:method");
+        sparq_merkle_suite::configuration(suite, &method, Some(created))
     };
     let mut hbs_key = sparq_zk::hbs::SecretKey::generate(
         sparq_zk::hbs::Params::SUITE,
         Fr::from(19u64),
         17,
-        3,
+        0,
         |_, _, _| Ok(()),
     )
     .unwrap();
+    let public = hbs_key.public_key();
+    let salt = Fr::from(101u64);
+    let text = config(hbs::LMS_POSEIDON2_MERKLE_2026);
+    let hash_based = hbs::issue(source, &text, &mut hbs_key, salt).unwrap();
     let mldsa_key = mldsa::signing_key([23; 32]);
-    for (created, zoned) in [
-        ("2026-12-01T12:00:00Z", true),
-        ("2026-12-01T12:00:00+01:00", true),
-        ("2024-02-29T24:00:00Z", true),
-        ("2026-12-01T12:00:00", false),
-        ("2024-02-29T24:00:00", false),
+    let text = config(mldsa::MLDSA44_POSEIDON2_MERKLE_2026);
+    let ml_dsa = mldsa::issue(source, &text, &mldsa_key, salt).unwrap();
+    for honest in [
+        PqCredential::hash_based(hash_based, public),
+        PqCredential::ml_dsa(ml_dsa, mldsa::public_key(&mldsa_key)),
     ] {
-        let mut merkle = authenticated::sign(source, 0);
-        merkle.credential = sparq_merkle_suite::poseidon::issue(
-            source,
-            &config("schnorr-poseidon2-merkle-2026", created),
-            &sparq_zk::sig::SecretKey::from_seed(19),
-            Fr::from(101u64),
-        )
-        .unwrap();
-        let public = hbs_key.public_key();
-        let hash_based = PqCredential::hash_based(
-            hbs::issue(
-                source,
-                &config(hbs::LMS_POSEIDON2_MERKLE_2026, created),
-                &mut hbs_key,
-                Fr::from(101u64),
-            )
-            .unwrap(),
-            public,
-        );
-        let ml_dsa = PqCredential::ml_dsa(
-            mldsa::issue(
-                source,
-                &config(mldsa::MLDSA44_POSEIDON2_MERKLE_2026, created),
-                &mldsa_key,
-                Fr::from(101u64),
-            )
-            .unwrap(),
-            mldsa::public_key(&mldsa_key),
-        );
-        let refused =
-            |r: Result<_, Error>| matches!(r, Err(Error::Invalid(s)) if s == "credential created");
-        let results = [
-            refused(merkle.metadata().map(|_| ())),
-            refused(
-                merkle
-                    .cells_with_profile(0, OpeningProfile::Extended)
-                    .map(|_| ()),
-            ),
-            refused(hash_based.metadata().map(|_| ())),
-            refused(
-                hash_based
-                    .cells_with_profile(0, OpeningProfile::Extended)
-                    .map(|_| ()),
-            ),
-            refused(ml_dsa.metadata().map(|_| ())),
-            refused(
-                ml_dsa
-                    .cells_with_profile(0, OpeningProfile::Extended)
-                    .map(|_| ()),
-            ),
-        ];
-        assert_eq!(results, [!zoned; 6], "{created}");
-        if zoned {
-            merkle
-                .cells_with_profile(0, OpeningProfile::Extended)
-                .unwrap();
-            hash_based
-                .cells_with_profile(0, OpeningProfile::Extended)
-                .unwrap();
-            ml_dsa
-                .cells_with_profile(0, OpeningProfile::Extended)
-                .unwrap();
+        assert!(honest.cells(0).is_ok());
+        assert!(honest.metadata().unwrap().created.is_some());
+        for (from, to) in [
+            (created, "2026-12-01T12:00:00"),
+            ("#dateTime>", "#date>"),
+            ("#assertionMethod>", "#authentication>"),
+            (honest.suite().name(), "schnorr-poseidon2-merkle-2026"),
+        ] {
+            let mut changed = honest.clone();
+            assert!(changed.proof_config.contains(from));
+            changed.proof_config = changed.proof_config.replace(from, to);
+            for error in [changed.metadata().err(), changed.signed_message().err()] {
+                let error = error.unwrap().to_string();
+                assert!(error.contains("configuration"), "{to}: {error}");
+            }
+            assert!(changed.cells(0).is_err(), "{to}");
         }
     }
 }

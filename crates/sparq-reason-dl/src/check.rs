@@ -16,10 +16,11 @@
 //! | 2 | EL (in-EL) | `sparq_reason_el::Classifier::classify` | only for a pure ⊤-free EL+⊥ TBox (argument below) | never (see the ⊤ guard) | [`UnknownReason::ElSkippedAxioms`], [`UnknownReason::ElUnappliedAxioms`], [`UnknownReason::ElTopGuard`] |
 //! | 3 | QL (in-QL) | `sparq_reason_ql::check_consistency` (opt-in feature `dispatch_ql`, sq-fj8lj); without it, none — deferred | only past the QL crate's own capture accounting (see §"QL branch soundness") | sound at any capture level (monotonicity) | [`UnknownReason::QlCaptureGap`]; without `dispatch_ql`, [`UnknownReason::QlConsistencyPending`] (always) |
 //! | 4 | ALCH (everything else L1 extracted) | the L3 tableau | complete for the fragment | complete for the fragment | [`UnknownReason::ResourceBudget`] |
-//! | 4′ | any of 1–3 that ABSTAINED (except PR1 punning) | the same L3 tableau | complete for the fragment | complete for the fragment | the ORIGINAL branch's abstention, kept verbatim |
-//! | — | extraction failed | none | never | never | [`UnknownReason::OutOfFragment`] |
+//! | 4′ | any of 1–3 that ABSTAINED | the same L3 tableau | complete for the fragment | complete for the fragment | the ORIGINAL branch's abstention, kept verbatim |
+//! | — | extraction failed, or not OWL 2 DL (below) | none | never | never | [`UnknownReason::OutOfFragment`] |
 //!
-//! Row 4′ is the guard-abstention fall-through (sq-pbz04.4.8) — see below.
+//! Row 4′ is the guard-abstention fall-through (sq-pbz04.4.8) — see below. An abstention left
+//! after all of these is asked of the OWL 2 DL hypertableau (§"OWL 2 DL fall-through").
 //!
 //! **Opt-in transitive roles (sq-zfwzq, feature `dl_transitive`):** an ontology
 //! declaring `owl:TransitiveProperty` (the feature-gated `TransitiveObjectProperty` axiom
@@ -32,6 +33,27 @@
 //! The first branch whose profile test matches OWNS the verdict. Every verdict carries the
 //! [`Branch`] that produced it (the traceability invariant), and every guard fails CLOSED:
 //! uncertainty is [`UnknownReason`], never a guessed `Consistent`/`Inconsistent`.
+//!
+//! ## Graphs that are not OWL 2 DL ontologies (#7691)
+//!
+//! The Direct Semantics gives a meaning to OWL 2 DL ontologies only, and the L1 mapping reads
+//! more: an IRI that is both a class and a datatype or two kinds of property (Structural
+//! Specification §5.8.1), reserved vocabulary used as an entity (§2.4), and triples that no
+//! rule of the RDF mapping reads, which it ignores. So `read` gives every ALCH layer its
+//! input, premise and conclusion alike, and refuses the graph when the mapping and the profile
+//! check of [`crate::owl2dl`] do. Tolerated is what OWL 2 DL wants otherwise and the L1
+//! mapping still reads as meant (`completed`):
+//!
+//! - no declaration of a class or property, which is then of the kind L1 read it as;
+//! - `rdfs:Class` alone, for a class;
+//! - a restriction without its typing, or with a name;
+//! - `rdf:List` on `rdf:nil`;
+//! - several ontology headers, as in a graph of merged ontologies, or the rest of a header
+//!   without its typing.
+//!
+//! A graph past the size or nesting limit of the full mapping is checked with its nested class
+//! expressions taken apart (`flattened`). One with RDF 1.2 triple terms gets no verdict.
+//! A conclusion is read with the kinds its premise gives to the names they share.
 //!
 //! ## Guard-abstention tableau fall-through (sq-pbz04.4.8)
 //!
@@ -52,13 +74,11 @@
 //!    count budget), the owner's original outcome is returned UNCHANGED — same verdict, same
 //!    reason, same [`Branch`]. The tableau never overwrites a guard's diagnosis with a
 //!    `ResourceBudget` one it earned second.
-//! 3. [`UnknownReason::RlPr1Preconditions`] does NOT fall through. It is the one abstention
-//!    that is not an incompleteness guard: usage-level punning means the input is ill-posed
-//!    as an OWL 2 DL ontology, so the L1 shadow is one arbitrary reading of it rather than
-//!    a faithful one, and a definitive verdict on that shadow would be a verdict on a
-//!    different ontology. Fail-closed, unchanged. (An input that puns but is in NO profile
-//!    already reaches the tableau through branch 4; making that boundary uniform is
-//!    deliberately out of this bead's scope.)
+//! 3. [`UnknownReason::RlPr1Preconditions`] falls through like the others (#4588). OWL 2 DL
+//!    allows an IRI to be a class, an object property and an individual at once, and the Direct
+//!    Semantics interprets each use separately. The tableau keeps class names, roles and
+//!    individuals apart in the same way, so punned input is ordinary input to it. Only the RL
+//!    rules, which work on triples, mix the uses. The overlaps OWL 2 DL forbids never get here.
 //! 4. With `dl_transitive` a transitivity-bearing ontology never gets here — it short-
 //!    circuits to the ALCH+S tableau BEFORE the profile dispatch, so the fall-through has
 //!    nothing to add for it.
@@ -74,6 +94,32 @@
 //! [`UnknownReason::QlConsistencyPending`], which is a deferral of the QL PROCEDURE, not a
 //! claim that the ontology is undecidable here.
 //!
+//! ## OWL 2 DL fall-through (#4762)
+//!
+//! What everything above abstains on, L1 refusals included, is asked of the OWL 2 DL
+//! hypertableau ([`crate::owl2dl`]), attributed to [`Branch::OwlDlHypertableau`]. It reads the
+//! graph again with its own mapping, so nothing depends on the part of it L1 could represent:
+//! inverses, cardinalities, nominals, data properties, chains and the top and bottom
+//! properties are decided there. If it gives no verdict either, the first abstention is
+//! returned unchanged. Its verdicts are used under two conditions:
+//!
+//! - none at all when its profile check finds reserved vocabulary used as an entity or an
+//!   illegal pun: such an axiom may not mean what it says;
+//! - only `Inconsistent` / `Entailed` when triples of an undeclared property were read as
+//!   annotations: these hold for any superset of the axioms read, a model of them does not.
+//!
+//! Its budget is the caller's tableau budget times ten in each count (the ratio of the two
+//! defaults). All refutations of an entailment share its steps, so a pinned budget bounds
+//! what this layer adds to a check (the ALCH layers give each refutation a budget of its
+//! own). The refutation encodings and the reading of conclusion blank nodes are described in
+//! [`crate::owl2dl::entail`].
+//!
+//! ## Imports
+//!
+//! Nothing here loads an `owl:imports` target. A premise that has one supports only
+//! `Inconsistent` and `Entailed`, which more axioms cannot undo; a conclusion that has one
+//! supports only `NotEntailed`. The other verdicts become [`UnknownReason::ImportsNotLoaded`].
+//!
 //! ## RL branch soundness
 //!
 //! - `Inconsistent`: the implemented RL/RDF rules are sound, and for RL ontologies Theorem
@@ -84,8 +130,8 @@
 //!   contributes no logical triples in the L1 fragment, and unknown typings fail extraction);
 //!   (b) *no annotation axioms* — guaranteed structurally: the fail-closed L1 mapping has no
 //!   annotation-axiom shape (built-in annotations are ignored, unknown predicates refuse the
-//!   graph). A punning violation abstains BOTH verdicts (under punning the input is not an
-//!   OWL 2 DL ontology, so a Direct-Semantics verdict is ill-posed).
+//!   graph). A punning violation abstains BOTH verdicts (the theorem does not cover the input;
+//!   the tableau then decides it, rule 3 above).
 //! - `Consistent` ("no clash") additionally needs rule-set *completeness*, which sparq's RL
 //!   does not globally have — 13 documented divergences (`DOCUMENTED_DIVERGENCES` in
 //!   sparq-conformance's `owl_suite.rs`). The **divergence guard** abstains when the model
@@ -298,23 +344,23 @@
 //!
 //! # Honest boundary
 //!
-//! This module never claims completeness beyond the argued fragment: the only complete
-//! branch is the ALCH tableau (within budget); RL `Consistent` is guard-narrowed, EL
+//! This module never claims completeness beyond the argued fragments: the complete branches
+//! are the ALCH tableau and the OWL 2 DL hypertableau (each within its budget and fragment); RL `Consistent` is guard-narrowed, EL
 //! `Consistent` is ⊤-free-TBox-narrowed, QL consistency is capture-accounting-narrowed
 //! under the opt-in `dispatch_ql` feature (and wholly deferred without it), and every
 //! uncertain case is a typed [`UnknownReason`].
 
-use crate::extract::{extract, extract_rewriting_bottom};
+use crate::extract::{extract, extract_rewriting_bottom, MAX_CE_DEPTH};
 use crate::model::{Axiom, ClassExpression, ObjectPropertyExpression, Ontology};
+use crate::owl2dl::entail::{annotation_properties, declarations, incomplete, misread};
+use crate::owl2dl::{self, entails, Consistency, Entailment, ExtractErrorKind, Reasoner};
 use crate::profile::profiles;
 // sq-pbz04.4.10: the L1 forward renderer is the Ontology→triples encoder the
 // refutation budget fallback needs to hand an augmented model to the triple-consuming RL/EL
 // branches (module docs §"Refutation budget fallback").
 use crate::render::render_to_triples;
 use crate::tableau::{self, Budget, ExhaustedBudget};
-#[cfg(feature = "dl_transitive")]
 use oxrdf::NamedNode;
-#[cfg(any(feature = "dl_transitive", feature = "dispatch_ql"))]
 use oxrdf::Term as OTerm;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{is_inline, Dict, Id, TermParts};
@@ -348,6 +394,9 @@ pub enum Branch {
     /// owning profile branch abstained and whose verdict the tableau then supplied (module
     /// docs §"Guard-abstention tableau fall-through").
     AlchTableau,
+    /// The OWL 2 DL hypertableau ([`crate::owl2dl`]), asked when every ALCH layer above
+    /// abstained (module docs §"OWL 2 DL fall-through").
+    OwlDlHypertableau,
 }
 
 /// Why the checker abstained. Fail-closed: no reason ever degrades into a verdict.
@@ -355,10 +404,12 @@ pub enum Branch {
 #[non_exhaustive]
 pub enum UnknownReason {
     /// The L1 mapping refused the graph (rendered `ExtractError`): the input uses a
-    /// construct outside the ALCH structural fragment, or is malformed.
+    /// construct outside the ALCH structural fragment, or is malformed. Or the graph is not
+    /// an OWL 2 DL ontology (module docs), so it has no Direct Semantics.
     OutOfFragment(String),
     /// The RL branch matched but a Theorem PR1 precondition failed (usage-level punning);
-    /// the Direct-Semantics bridge does not apply, so BOTH verdicts are withheld.
+    /// the Direct-Semantics bridge does not apply, so the branch withholds BOTH verdicts, and
+    /// the tableaux gave none either.
     RlPr1Preconditions(String),
     /// The RL branch found no clash, but the model touches a construct implicated in the
     /// documented RL rule-set divergences, so "no clash" does not certify consistency.
@@ -402,6 +453,8 @@ pub enum UnknownReason {
     /// `NotEntailed` verdict — the checker abstains fail-closed instead (sq-pbz04.4.13).
     /// The payload names the first offending anonymous individual.
     ConclusionAnonymousIndividual(String),
+    /// The verdict would depend on an ontology named by `owl:imports`, which is not loaded.
+    ImportsNotLoaded,
 }
 
 /// Tri-state Direct-Semantics consistency verdict (design record §4).
@@ -538,16 +591,39 @@ impl DirectChecker {
     /// [`UnknownReason::OutOfFragment`]. Every guard fails closed. An abstaining profile
     /// branch falls through to the ALCH tableau and keeps its own abstention if that adds
     /// nothing (module docs §"Guard-abstention tableau fall-through").
+    ///
+    /// What the ALCH layers abstain on is asked of the OWL 2 DL hypertableau
+    /// ([`Branch::OwlDlHypertableau`], module docs §"OWL 2 DL fall-through").
     #[must_use]
     pub fn consistency(&self, dict: &mut Dict, triples: &[[Id; 3]]) -> ConsistencyOutcome {
-        let (onto, bottom_rewritten) = match extract_rewriting_bottom(dict, triples) {
-            Ok(extracted) => extracted,
-            Err(e) => {
+        let mut owner = self.alch_consistency(dict, triples);
+        if owner.verdict.is_consistent() && has_imports(dict, triples) {
+            owner.verdict = ConsistencyVerdict::Unknown(UnknownReason::ImportsNotLoaded);
+            return owner;
+        }
+        if !owner.verdict.is_unknown() {
+            return owner;
+        }
+        match owl_dl_consistency(dict, triples, owl_dl_budget(self.budget)) {
+            Some(verdict) => ConsistencyOutcome {
+                verdict,
+                branch: Branch::OwlDlHypertableau,
+            },
+            None => owner,
+        }
+    }
+
+    /// The dispatch over the ALCH fragment (module docs table).
+    fn alch_consistency(&self, dict: &mut Dict, triples: &[[Id; 3]]) -> ConsistencyOutcome {
+        let Reading {
+            alch: onto,
+            bottom_rewritten,
+            ..
+        } = match read(dict, triples) {
+            Ok(reading) => reading,
+            Err(why) => {
                 return ConsistencyOutcome {
-                    verdict: ConsistencyVerdict::Unknown(UnknownReason::OutOfFragment(format!(
-                        "{}",
-                        e
-                    ))),
+                    verdict: ConsistencyVerdict::Unknown(UnknownReason::OutOfFragment(why)),
                     branch: Branch::Extraction,
                 }
             }
@@ -632,8 +708,41 @@ impl DirectChecker {
     /// conclusion axiom entailed; the first definitively-not-entailed axiom returns
     /// `NotEntailed`; otherwise any abstention returns `Unknown` (fail-closed). An empty
     /// conclusion is trivially `Entailed`.
+    ///
+    /// What the ALCH layers abstain on is asked of [`owl2dl::entails`], as for
+    /// [`consistency`](Self::consistency).
     #[must_use]
     pub fn entailment(
+        &self,
+        dict: &mut Dict,
+        premise: &[[Id; 3]],
+        conclusion: &[[Id; 3]],
+    ) -> EntailmentOutcome {
+        let mut owner = self.alch_entailment(dict, premise, conclusion);
+        let missing = match owner.verdict {
+            EntailmentVerdict::Entailed => has_imports(dict, conclusion),
+            EntailmentVerdict::NotEntailed => has_imports(dict, premise),
+            EntailmentVerdict::Unknown(_) => false,
+        };
+        if missing {
+            owner.verdict = EntailmentVerdict::Unknown(UnknownReason::ImportsNotLoaded);
+        }
+        if !owner.verdict.is_unknown() {
+            return owner;
+        }
+        let verdict = match entails(dict, premise, conclusion, owl_dl_budget(self.budget)) {
+            Entailment::Entailed => EntailmentVerdict::Entailed,
+            Entailment::NotEntailed => EntailmentVerdict::NotEntailed,
+            Entailment::Unknown(_) => return owner,
+        };
+        EntailmentOutcome {
+            verdict,
+            branch: Branch::OwlDlHypertableau,
+        }
+    }
+
+    /// Entailment over the ALCH fragment (module docs).
+    fn alch_entailment(
         &self,
         dict: &mut Dict,
         premise: &[[Id; 3]],
@@ -647,9 +756,11 @@ impl DirectChecker {
         // decided by per-axiom refutation on the ALCH tableau over the extracted MODEL; the
         // budget fallback re-asks the profile branches only over the RENDERED model (never
         // the raw triples), and the rewrites are model-preserving, so both stay sound.
-        let prem = match extract_rewriting_bottom(dict, premise) {
-            Ok((onto, _)) => onto,
-            Err(e) => return unknown_extraction(format!("premise: {}", e)),
+        let Reading {
+            alch: prem, full, ..
+        } = match read(dict, premise) {
+            Ok(reading) => reading,
+            Err(why) => return unknown_extraction(format!("premise: {}", why)),
         };
         // sq-zfwzq: declarations have no Direct-Semantics import. Seed the
         // conclusion extraction with declarations for premise-confirmed roles so a bare
@@ -659,14 +770,14 @@ impl DirectChecker {
         #[cfg(feature = "dl_transitive")]
         let conclusion_for_extraction = {
             let mut conclusion_for_extraction = conclusion_for_extraction;
-            let mut premise_roles = FxHashSet::default();
-            if prem
+            let transitive = prem
                 .axioms()
                 .iter()
-                .any(|axiom| matches!(axiom, Axiom::TransitiveObjectProperty { .. }))
-            {
-                collect_role_ids(&prem, &mut premise_roles);
-            }
+                .any(|axiom| matches!(axiom, Axiom::TransitiveObjectProperty { .. }));
+            let premise_roles = match transitive {
+                true => Names::of(&prem).properties,
+                false => FxHashSet::default(),
+            };
             let conclusion_predicates: FxHashSet<Id> =
                 conclusion.iter().map(|triple| triple[1]).collect();
             if !premise_roles.is_empty() {
@@ -684,9 +795,10 @@ impl DirectChecker {
             }
             conclusion_for_extraction
         };
-        let concl = match extract_rewriting_bottom(dict, &conclusion_for_extraction) {
-            Ok((onto, _)) => onto,
-            Err(e) => return unknown_extraction(format!("conclusion: {}", e)),
+        let context = declarations(dict, &full, conclusion);
+        let concl = match read_with(dict, &conclusion_for_extraction, &context) {
+            Ok(reading) => reading.alch,
+            Err(why) => return unknown_extraction(format!("conclusion: {}", why)),
         };
         // sq-pbz04.4.13 — conclusion anonymous individuals are EXISTENTIAL under
         // the official OWL 2 Direct-Semantics entailment reading. L1 maps a conclusion blank
@@ -711,8 +823,9 @@ impl DirectChecker {
         // sq-pbz04.4.10: the first PROFILE branch that decided a budget-exhausted
         // refutation, if any — the traceability attribution (see `EntailmentOutcome::branch`).
         let mut fallback_branch: Option<Branch> = None;
+        let prepared = tableau::Prepared::new(&prem);
         for axiom in &concl_axioms {
-            match self.axiom_entailed(&prem, axiom, &mut fresh) {
+            match self.axiom_entailed(&prem, &prepared, axiom, &mut fresh) {
                 AxiomVerdict::Entailed(via) => {
                     if let Some(branch) = via {
                         fallback_branch.get_or_insert(branch);
@@ -749,6 +862,7 @@ impl DirectChecker {
     fn axiom_entailed(
         &self,
         premise: &Ontology,
+        prepared: &tableau::Prepared,
         conclusion: &Axiom,
         fresh: &mut FreshNames,
     ) -> AxiomVerdict {
@@ -761,9 +875,7 @@ impl DirectChecker {
         let mut first_unknown: Option<UnknownReason> = None;
         let mut fallback_branch: Option<Branch> = None;
         for additions in checks {
-            let mut augmented = premise.clone();
-            augmented.axioms.extend(additions);
-            match tableau::consistency(&augmented, self.budget) {
+            match prepared.consistency_with(&additions, self.budget) {
                 tableau::Verdict::Unsatisfiable => {} // this component is entailed
                 tableau::Verdict::Satisfiable => return AxiomVerdict::NotEntailed(fallback_branch),
                 tableau::Verdict::Unknown(tableau::UnknownReason::ResourceBudget(b)) => {
@@ -771,6 +883,8 @@ impl DirectChecker {
                     // refutation, so re-ask the profile branches under their own guards
                     // (module docs §"Refutation budget fallback"). Any abstention there keeps
                     // the ORIGINAL `ResourceBudget` reason: the tableau is what ran out.
+                    let mut augmented = premise.clone();
+                    augmented.axioms.extend(additions);
                     match refutation_profile_fallback(fresh.dict_mut(), &augmented) {
                         Some(outcome) if outcome.verdict.is_inconsistent() => {
                             // Refutation unsatisfiable ⇒ this component IS entailed.
@@ -802,6 +916,144 @@ impl DirectChecker {
             None => AxiomVerdict::Entailed(fallback_branch),
         }
     }
+}
+
+/// A graph the ALCH layers may decide.
+struct Reading {
+    /// Its ALCH model.
+    alch: Ontology,
+    /// Whether a use of an empty built-in property was rewritten (#4762).
+    bottom_rewritten: bool,
+    /// The full OWL 2 reading, for the kinds of its names: it may be [`flattened`].
+    full: owl2dl::Ontology,
+}
+
+/// Reads a graph for the ALCH layers. Every one of them gets its input from here.
+fn read(dict: &mut Dict, triples: &[[Id; 3]]) -> Result<Reading, String> {
+    read_with(dict, triples, &[])
+}
+
+/// [`read`], where the triples in `context` declare names for the graph: an entity must have
+/// one kind in a premise and its conclusion.
+fn read_with(dict: &mut Dict, triples: &[[Id; 3]], context: &[[Id; 3]]) -> Result<Reading, String> {
+    let (alch, bottom_rewritten) =
+        extract_rewriting_bottom(dict, triples).map_err(|e| e.to_string())?;
+    let graph = [triples, context].concat();
+    let full = owl_dl_reading(dict, &graph)
+        .or_else(|_| {
+            let graph = completed(dict, graph, &alch);
+            owl_dl_reading(dict, &graph)
+        })
+        .map_err(|why| format!("not read as an OWL 2 DL ontology: {why}"))?;
+    // An axiom about one says nothing, but the ALCH mapping knows them only as predicates.
+    let declared = annotation_properties(dict, &full);
+    if !declared.is_disjoint(&Names::of(&alch).properties) {
+        return Err("an axiom about an annotation property".to_string());
+    }
+    Ok(Reading {
+        alch,
+        bottom_rewritten,
+        full,
+    })
+}
+
+/// The full OWL 2 reading of a graph, or why it has none or is not an OWL 2 DL ontology.
+fn owl_dl_reading(dict: &mut Dict, graph: &[[Id; 3]]) -> Result<owl2dl::Ontology, String> {
+    let onto = match owl2dl::extract(dict, graph) {
+        Err(e) if e.kind == ExtractErrorKind::Unsupported => {
+            let graph = flattened(dict, graph);
+            owl2dl::extract(dict, &graph)
+        }
+        read => read,
+    }
+    .map_err(|e| e.to_string())?;
+    match misread(dict, &onto) {
+        Some(why) => Err(why),
+        None => Ok(onto),
+    }
+}
+
+/// `graph` with every class expression inside another moved to an axiom of its own, and
+/// `owl:Thing` in its place. That says something else, but of the same names in the same roles.
+fn flattened(dict: &mut Dict, graph: &[[Id; 3]]) -> Vec<[Id; 3]> {
+    let mut owl = |name: &str| dict.intern_iri(&format!("http://www.w3.org/2002/07/owl#{name}"));
+    let thing = owl("Thing");
+    let fillers = ["complementOf", "someValuesFrom", "allValuesFrom"].map(&mut owl);
+    let parts = ["onProperty", "unionOf", "intersectionOf", "complementOf"].map(&mut owl);
+    let first = dict.intern_iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#first");
+    let sub_class_of = dict.intern_iri("http://www.w3.org/2000/01/rdf-schema#subClassOf");
+    let expressions: FxHashSet<Id> = graph
+        .iter()
+        .filter(|t| parts.contains(&t[1]) && is_anonymous_individual(dict, t[0]))
+        .map(|t| t[0])
+        .collect();
+    let mut flat = Vec::with_capacity(graph.len());
+    for &[s, p, o] in graph {
+        if (p == first || fillers.contains(&p)) && expressions.contains(&o) {
+            flat.extend([[s, p, thing], [thing, sub_class_of, o]]);
+        } else {
+            flat.push([s, p, o]);
+        }
+    }
+    flat
+}
+
+/// `graph`, read by the ALCH mapping as `alch`, as the full mapping wants to have it (module
+/// docs): what the former does without is added, and what only it reads is taken out.
+fn completed(dict: &mut Dict, mut graph: Vec<[Id; 3]>, alch: &Ontology) -> Vec<[Id; 3]> {
+    let mut id = |iri: &str| dict.intern_iri(iri);
+    let ty = id("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    let nil = id("http://www.w3.org/1999/02/22-rdf-syntax-ns#nil");
+    let list = id("http://www.w3.org/1999/02/22-rdf-syntax-ns#List");
+    let rdfs_class = id("http://www.w3.org/2000/01/rdf-schema#Class");
+    let datatype = id("http://www.w3.org/2000/01/rdf-schema#Datatype");
+    let mut owl = |name: &str| id(&format!("http://www.w3.org/2002/07/owl#{name}"));
+    let class = owl("Class");
+    let object = owl("ObjectProperty");
+    let kinds = [object, owl("DatatypeProperty"), owl("AnnotationProperty")];
+    let restriction = owl("Restriction");
+    let on_property = owl("onProperty");
+    let fillers = [owl("someValuesFrom"), owl("allValuesFrom")];
+    let ontology = owl("Ontology");
+    let header = [owl("versionIRI"), owl("imports")];
+
+    let typed = |class: Id| -> FxHashSet<Id> {
+        let typings = graph.iter().filter(|t| t[1] == ty && t[2] == class);
+        typings.map(|t| t[0]).collect()
+    };
+    let (datatypes, ontologies) = (typed(datatype), typed(ontology));
+    let restrictions: FxHashSet<Id> = graph
+        .iter()
+        .filter(|t| fillers.contains(&t[1]))
+        .map(|t| t[0])
+        .collect();
+    let Names {
+        classes,
+        mut properties,
+        ..
+    } = Names::of(alch);
+    let mut added: Vec<[Id; 3]> = classes.into_iter().map(|c| [c, ty, class]).collect();
+    graph.retain(|&[s, p, o]| {
+        let anonymous = is_anonymous_individual(dict, s);
+        if p == ty && kinds.contains(&o) {
+            properties.remove(&s);
+        } else if p == ty && o == rdfs_class && !datatypes.contains(&s) {
+            added.push([s, ty, class]);
+        } else if p == on_property && anonymous {
+            added.push([s, ty, restriction]);
+        }
+        // `alch` has the parts of a named restriction, which the full mapping knows only as
+        // the equivalent of a name.
+        let named_restriction = !anonymous
+            && restrictions.contains(&s)
+            && (p == on_property || fillers.contains(&p) || (p == ty && o == restriction));
+        let several = ontologies.len() != 1 && (header.contains(&p) || (p == ty && o == ontology));
+        let axiomatic = [s, p, o] == [nil, ty, list];
+        !(named_restriction || several || axiomatic)
+    });
+    graph.extend(added);
+    graph.extend(properties.into_iter().map(|p| [p, ty, object]));
+    graph
 }
 
 /// Per-conclusion-axiom tri-state (internal aggregation of one axiom's refutation checks).
@@ -887,59 +1139,66 @@ fn same_axiom_multiset(left: &Ontology, right: &Ontology) -> bool {
     l == r
 }
 
-/// Collect every named object property whose role kind is established by a fully-extracted
-/// premise model. Used only to add semantically inert declarations to conclusion extraction.
-#[cfg(feature = "dl_transitive")]
-fn collect_role_ids(onto: &Ontology, into: &mut FxHashSet<Id>) {
-    for axiom in onto.axioms() {
-        match axiom {
-            Axiom::SubClassOf { sub, sup } => {
-                collect_role_ids_in_ce(sub, into);
-                collect_role_ids_in_ce(sup, into);
-            }
-            Axiom::EquivalentClasses(left, right) | Axiom::DisjointClasses(left, right) => {
-                collect_role_ids_in_ce(left, into);
-                collect_role_ids_in_ce(right, into);
-            }
-            Axiom::SubObjectPropertyOf { sub, sup } => {
-                into.extend([sub.named(), sup.named()]);
-            }
-            Axiom::ObjectPropertyDomain { property, domain } => {
-                into.insert(property.named());
-                collect_role_ids_in_ce(domain, into);
-            }
-            Axiom::ObjectPropertyRange { property, range } => {
-                into.insert(property.named());
-                collect_role_ids_in_ce(range, into);
-            }
-            Axiom::ClassAssertion { class, .. } => collect_role_ids_in_ce(class, into),
-            Axiom::ObjectPropertyAssertion { property, .. } => {
-                into.insert(property.named());
-            }
-            #[cfg(feature = "dl_transitive")]
-            Axiom::TransitiveObjectProperty { property } => {
-                into.insert(property.named());
-            }
-        }
-    }
+/// The names a model uses, by the kind it uses them as.
+#[derive(Default)]
+struct Names {
+    classes: FxHashSet<Id>,
+    properties: FxHashSet<Id>,
+    individuals: FxHashSet<Id>,
 }
 
-#[cfg(feature = "dl_transitive")]
-fn collect_role_ids_in_ce(class: &ClassExpression, into: &mut FxHashSet<Id>) {
-    match class {
-        ClassExpression::ObjectIntersectionOf(members)
-        | ClassExpression::ObjectUnionOf(members) => {
-            for member in members {
-                collect_role_ids_in_ce(member, into);
+impl Names {
+    fn of(onto: &Ontology) -> Names {
+        let mut names = Names::default();
+        let mut ces: Vec<&ClassExpression> = Vec::new();
+        for axiom in onto.axioms() {
+            ces.extend(axiom_ces(axiom));
+            match axiom {
+                Axiom::SubObjectPropertyOf { sub, sup } => {
+                    names.properties.extend([sub.named(), sup.named()]);
+                }
+                Axiom::ObjectPropertyDomain { property, .. }
+                | Axiom::ObjectPropertyRange { property, .. } => {
+                    names.properties.insert(property.named());
+                }
+                Axiom::ClassAssertion { individual, .. } => {
+                    names.individuals.insert(*individual);
+                }
+                Axiom::ObjectPropertyAssertion {
+                    property,
+                    source,
+                    target,
+                } => {
+                    names.properties.insert(property.named());
+                    names.individuals.extend([*source, *target]);
+                }
+                // sq-zfwzq: a transitivity declaration uses its subject as a property.
+                #[cfg(feature = "dl_transitive")]
+                Axiom::TransitiveObjectProperty { property } => {
+                    names.properties.insert(property.named());
+                }
+                Axiom::SubClassOf { .. }
+                | Axiom::EquivalentClasses(_, _)
+                | Axiom::DisjointClasses(_, _) => {}
             }
         }
-        ClassExpression::ObjectComplementOf(inner) => collect_role_ids_in_ce(inner, into),
-        ClassExpression::ObjectSomeValuesFrom(property, filler)
-        | ClassExpression::ObjectAllValuesFrom(property, filler) => {
-            into.insert(property.named());
-            collect_role_ids_in_ce(filler, into);
+        while let Some(ce) = ces.pop() {
+            match ce {
+                ClassExpression::Class(id) => {
+                    names.classes.insert(*id);
+                }
+                ClassExpression::Thing | ClassExpression::Nothing => {}
+                ClassExpression::ObjectIntersectionOf(members)
+                | ClassExpression::ObjectUnionOf(members) => ces.extend(members),
+                ClassExpression::ObjectComplementOf(inner) => ces.push(inner),
+                ClassExpression::ObjectSomeValuesFrom(p, filler)
+                | ClassExpression::ObjectAllValuesFrom(p, filler) => {
+                    names.properties.insert(p.named());
+                    ces.push(filler);
+                }
+            }
         }
-        ClassExpression::Class(_) | ClassExpression::Thing | ClassExpression::Nothing => {}
+        names
     }
 }
 
@@ -976,57 +1235,11 @@ fn rl_branch(dict: &mut Dict, triples: &[[Id; 3]], onto: &Ontology) -> Consisten
 /// of {class, object property, individual} across the model. Returns a diagnostic naming
 /// the first overlap.
 fn pr1_punning_violation(onto: &Ontology) -> Option<String> {
-    let mut classes: FxHashSet<Id> = FxHashSet::default();
-    let mut properties: FxHashSet<Id> = FxHashSet::default();
-    let mut individuals: FxHashSet<Id> = FxHashSet::default();
-    let mut ces: Vec<&ClassExpression> = Vec::new();
-    for axiom in onto.axioms() {
-        ces.extend(axiom_ces(axiom));
-        match axiom {
-            Axiom::SubObjectPropertyOf { sub, sup } => {
-                properties.extend([sub.named(), sup.named()]);
-            }
-            Axiom::ObjectPropertyDomain { property, .. }
-            | Axiom::ObjectPropertyRange { property, .. } => {
-                properties.insert(property.named());
-            }
-            Axiom::ClassAssertion { individual, .. } => {
-                individuals.insert(*individual);
-            }
-            Axiom::ObjectPropertyAssertion {
-                property,
-                source,
-                target,
-            } => {
-                properties.insert(property.named());
-                individuals.extend([*source, *target]);
-            }
-            // sq-zfwzq: a transitivity declaration uses its subject as a property.
-            #[cfg(feature = "dl_transitive")]
-            Axiom::TransitiveObjectProperty { property } => {
-                properties.insert(property.named());
-            }
-            Axiom::SubClassOf { .. }
-            | Axiom::EquivalentClasses(_, _)
-            | Axiom::DisjointClasses(_, _) => {}
-        }
-    }
-    while let Some(ce) = ces.pop() {
-        match ce {
-            ClassExpression::Class(id) => {
-                classes.insert(*id);
-            }
-            ClassExpression::Thing | ClassExpression::Nothing => {}
-            ClassExpression::ObjectIntersectionOf(members)
-            | ClassExpression::ObjectUnionOf(members) => ces.extend(members),
-            ClassExpression::ObjectComplementOf(inner) => ces.push(inner),
-            ClassExpression::ObjectSomeValuesFrom(p, filler)
-            | ClassExpression::ObjectAllValuesFrom(p, filler) => {
-                properties.insert(p.named());
-                ces.push(filler);
-            }
-        }
-    }
+    let Names {
+        classes,
+        properties,
+        individuals,
+    } = Names::of(onto);
     let overlap = |a: &FxHashSet<Id>, b: &FxHashSet<Id>| a.intersection(b).next().copied();
     if let Some(id) = overlap(&classes, &individuals) {
         return Some(format!("id {} is used as both class and individual", id));
@@ -1223,6 +1436,43 @@ fn ql_kb(dict: &Dict, triples: &[[Id; 3]]) -> Result<Vec<oxrdf::Triple>, String>
 // ALCH branch
 // -------------------------------------------------------------------------------------------
 
+/// Whether the graph imports an ontology.
+fn has_imports(dict: &Dict, triples: &[[Id; 3]]) -> bool {
+    let imports = dict.lookup(&OTerm::NamedNode(NamedNode::new_unchecked(
+        "http://www.w3.org/2002/07/owl#imports",
+    )));
+    triples.iter().any(|t| t[1] == imports)
+}
+
+/// The hypertableau budget for a checker with tableau budget `b`: ten times each cap, the
+/// ratio of the two defaults (module docs §"OWL 2 DL fall-through").
+fn owl_dl_budget(b: Budget) -> owl2dl::Budget {
+    owl2dl::Budget {
+        max_steps: (b.max_rule_applications as u64).saturating_mul(10),
+        max_nodes: b.max_nodes.saturating_mul(10),
+    }
+}
+
+/// Consistency by the OWL 2 DL hypertableau (module docs §"OWL 2 DL fall-through"); `None`
+/// when it gives no verdict.
+fn owl_dl_consistency(
+    dict: &Dict,
+    triples: &[[Id; 3]],
+    budget: owl2dl::Budget,
+) -> Option<ConsistencyVerdict> {
+    let onto = owl2dl::extract(dict, triples).ok()?;
+    if misread(dict, &onto).is_some() {
+        return None;
+    }
+    match Reasoner::new(dict, &onto, budget).ok()?.consistency() {
+        Consistency::Inconsistent => Some(ConsistencyVerdict::Inconsistent),
+        Consistency::Consistent if incomplete(&onto).is_none() => {
+            Some(ConsistencyVerdict::Consistent)
+        }
+        Consistency::Consistent | Consistency::Unknown(_) => None,
+    }
+}
+
 /// Guard-abstention fall-through (sq-pbz04.4.8; module docs
 /// §"Guard-abstention tableau fall-through", design record §4 as amended).
 ///
@@ -1237,16 +1487,6 @@ fn tableau_fall_through(
     onto: &Ontology,
     budget: Budget,
 ) -> ConsistencyOutcome {
-    // The PR1 punning abstention is NOT an incompleteness guard: it says the input is
-    // ill-posed as an OWL 2 DL ontology (an id used as class AND individual AND/OR
-    // property), so the L1 shadow the tableau would decide is one arbitrary reading of it.
-    // Fail closed — this abstention keeps its ownership (module docs).
-    if matches!(
-        owner.verdict,
-        ConsistencyVerdict::Unknown(UnknownReason::RlPr1Preconditions(_))
-    ) {
-        return owner;
-    }
     let verdict = tableau_consistency(onto, budget);
     if verdict.is_unknown() {
         // The tableau added nothing (budget exhaustion): the honest attribution is the
@@ -1293,7 +1533,10 @@ impl<'d> FreshNames<'d> {
     fn new(dict: &'d mut Dict, ontologies: [&Ontology; 2]) -> FreshNames<'d> {
         let mut used = FxHashSet::default();
         for onto in ontologies {
-            collect_ids(onto, &mut used);
+            let names = Names::of(onto);
+            used.extend(names.classes);
+            used.extend(names.properties);
+            used.extend(names.individuals);
         }
         FreshNames {
             dict,
@@ -1316,56 +1559,6 @@ impl<'d> FreshNames<'d> {
             let id = self.dict.intern_iri(&iri);
             if self.used.insert(id) {
                 return id;
-            }
-        }
-    }
-}
-
-/// Every id (class, property, individual) occurring in the model.
-fn collect_ids(onto: &Ontology, into: &mut FxHashSet<Id>) {
-    let mut ces: Vec<&ClassExpression> = Vec::new();
-    for axiom in onto.axioms() {
-        ces.extend(axiom_ces(axiom));
-        match axiom {
-            Axiom::SubObjectPropertyOf { sub, sup } => {
-                into.extend([sub.named(), sup.named()]);
-            }
-            Axiom::ObjectPropertyDomain { property, .. }
-            | Axiom::ObjectPropertyRange { property, .. } => {
-                into.insert(property.named());
-            }
-            Axiom::ClassAssertion { individual, .. } => {
-                into.insert(*individual);
-            }
-            Axiom::ObjectPropertyAssertion {
-                property,
-                source,
-                target,
-            } => {
-                into.extend([property.named(), *source, *target]);
-            }
-            #[cfg(feature = "dl_transitive")]
-            Axiom::TransitiveObjectProperty { property } => {
-                into.insert(property.named());
-            }
-            Axiom::SubClassOf { .. }
-            | Axiom::EquivalentClasses(_, _)
-            | Axiom::DisjointClasses(_, _) => {}
-        }
-    }
-    while let Some(ce) = ces.pop() {
-        match ce {
-            ClassExpression::Class(id) => {
-                into.insert(*id);
-            }
-            ClassExpression::Thing | ClassExpression::Nothing => {}
-            ClassExpression::ObjectIntersectionOf(members)
-            | ClassExpression::ObjectUnionOf(members) => ces.extend(members),
-            ClassExpression::ObjectComplementOf(inner) => ces.push(inner),
-            ClassExpression::ObjectSomeValuesFrom(p, filler)
-            | ClassExpression::ObjectAllValuesFrom(p, filler) => {
-                into.insert(p.named());
-                ces.push(filler);
             }
         }
     }
@@ -1644,7 +1837,7 @@ fn roll_conclusion_anonymous(dict: &Dict, concl: &Ontology) -> Result<Vec<Axiom>
     let mut consumed: FxHashSet<Id> = FxHashSet::default();
     for &(property, source, target) in &top_edges {
         let mut visiting: FxHashSet<Id> = FxHashSet::default();
-        let filler = roll_bnode(dict, target, &types, &outgoing, &mut visiting, &mut consumed)?;
+        let filler = roll_bnode(dict, target, &types, &outgoing, &mut visiting, &mut consumed, 0)?;
         rolled.push(Axiom::ClassAssertion {
             class: ClassExpression::ObjectSomeValuesFrom(
                 ObjectPropertyExpression::ObjectProperty(property),
@@ -1679,7 +1872,14 @@ fn roll_bnode(
     outgoing: &FxHashMap<Id, Vec<(Id, Id)>>,
     visiting: &mut FxHashSet<Id>,
     consumed: &mut FxHashSet<Id>,
+    depth: usize,
 ) -> Result<ClassExpression, UnknownReason> {
+    if depth > MAX_CE_DEPTH {
+        return Err(UnknownReason::ConclusionAnonymousIndividual(format!(
+            "anonymous individual {} is nested beyond the depth cap",
+            term_of(dict, b)
+        )));
+    }
     if !visiting.insert(b) {
         return Err(UnknownReason::ConclusionAnonymousIndividual(format!(
             "anonymous individual {} lies on a cycle (no tree-shaped roll-up)",
@@ -1701,7 +1901,7 @@ fn roll_bnode(
                     term_of(dict, target)
                 )));
             }
-            let filler = roll_bnode(dict, target, types, outgoing, visiting, consumed)?;
+            let filler = roll_bnode(dict, target, types, outgoing, visiting, consumed, depth + 1)?;
             members.push(ClassExpression::ObjectSomeValuesFrom(
                 ObjectPropertyExpression::ObjectProperty(property),
                 Box::new(filler),

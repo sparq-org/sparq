@@ -10,10 +10,9 @@
 # — they are not actionable code-scanning alerts and merely polluted the dashboard
 # (the standing requirement is ZERO open code-scanning alerts). The `Vulnerabilities`
 # check likewise only re-surfaces the `unmaintained`/availability RustSec advisories
-# already triaged-with-a-bead in `deny.toml` (RUSTSEC-2024-0436 `paste`, RUSTSEC-2025-0141
-# `bincode`, RUSTSEC-2026-0194/0195 `quick-xml`) — no fixable advisory. (
-# RUSTSEC-2025-0134 `rustls-pemfile` / sq-5ah3p is gone from this list: the mTLS PEM parse
-# migrated to `rustls-pki-types`' `PemObject`, so the archived crate left the tree.)
+# already triaged in `deny.toml` `[advisories].ignore`, plus any that the cargo-deny gate in
+# supply-chain.yml already fails on. The ignore list is not repeated here: read `deny.toml`,
+# or run `python3 scripts/check-vex-deny-drift.py`.
 # So Scorecard stays as
 # the badge/score; it no longer feeds code-scanning. See compliance/openssf/
 # gap-register.md (GX-OSSF-3) and compliance/cis/gap-register.md.
@@ -22,16 +21,14 @@
 name: scorecard
 
 on:
-  # Re-score on every push to the default branch (posture can change with config)
-  push:
-    branches: [main]
-  # Weekly cadence so dormant repos still get a fresh score.
+  # Weekly. Most checks read settings and activity outside the tree. Merges do not start it: the
+  # action supports `push` and `schedule`, and calls `workflow_dispatch`, which is what
+  # post-merge.yml starts suites with, experimental.
   schedule:
     - cron: "27 6 * * 1" # Mondays 06:27 UTC
   workflow_dispatch:
 
-# A newer push to main supersedes a queued or running analysis of an older commit.
-# The event is in the key so a scheduled run and a push to main never cancel each other.
+# A newer run supersedes an older one of the same event.
 concurrency:
   group: scorecard-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
@@ -53,7 +50,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 

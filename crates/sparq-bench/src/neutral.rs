@@ -11,12 +11,12 @@
 //! identically to both sides, where it **cancels** — the differential would go blind exactly where
 //! it must see.
 //!
-//! Both engines in the query fuzzer already MATERIALISE their answers as the same `oxrdf 0.3`
+//! The two in-process engines in the query fuzzer already MATERIALISE their answers as the same `oxrdf 0.3`
 //! [`Term`] (sparq through `sparq_engine::query`, Oxigraph through its `QuerySolution`), so this
 //! bridge is a purely STRUCTURAL re-shaping of that shared carrier into the neutral model: it moves
 //! `(kind, lexical, datatype, language)` across and stops. It decides no equality — *which* terms
-//! count as equal is settled downstream, by `sparq-difftest`. The single exception is
-//! [`fold_derived_integer`], a HARNESS-forced datatype fold documented on that function.
+//! count as equal is settled downstream, by `sparq-difftest`. All adapters apply its
+//! [integer datatype fold](fold_derived_integer) to account for Oxigraph storage.
 //!
 //! # Known blind spot, stated rather than papered over
 //!
@@ -28,55 +28,8 @@
 //! not be seen.
 
 use oxrdf::{NamedOrBlankNode, Term, Triple};
-use sparq_difftest::term::XSD;
+use sparq_difftest::numeric::fold_derived_integer;
 use sparq_difftest::{Solution, Term as NeutralTerm};
-
-/// `xsd:integer` — the base of the derived-integer family [`fold_derived_integer`] collapses onto.
-const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
-
-/// The XSD datatypes whose value space is exactly `xsd:integer`'s (SPARQL 1.1 §17.1 / XSD 1.1
-/// §3.4): the bounded `long`/`int`/`short`/`byte` chain and the signed / unsigned restrictions.
-/// `xsd:integer` itself is deliberately absent — it is the fold TARGET, not a member.
-fn is_integer_derived(local: &str) -> bool {
-    matches!(
-        local,
-        "long"
-            | "int"
-            | "short"
-            | "byte"
-            | "nonNegativeInteger"
-            | "positiveInteger"
-            | "nonPositiveInteger"
-            | "negativeInteger"
-            | "unsignedLong"
-            | "unsignedInt"
-            | "unsignedShort"
-            | "unsignedByte"
-    )
-}
-
-/// Collapse an `xsd:integer`-**derived** datatype IRI onto `xsd:integer`; every other datatype is
-/// returned unchanged.
-///
-/// This is the one HARNESS-forced concession in the bridge, and it is forced by the ORACLE's
-/// storage layer rather than by a softening of the comparison: Oxigraph's store re-canonicalises
-/// numeric literals when it LOADS a graph, including re-typing every integer-derived datatype down
-/// to its `xsd:integer` base, while sparq keeps the term exactly as written. So one and the same
-/// stored triple comes back as `"116"^^xsd:integer` from Oxigraph and `"116"^^xsd:int` from sparq —
-/// a single RDF value reported through a datatype one side no longer has. Without the fold, every
-/// answer over the generator's deliberately mixed `ex:val` column would read as a divergence.
-///
-/// It is deliberately NARROW. `xsd:integer` / `xsd:decimal` / `xsd:double` / `xsd:float` stay
-/// DISTINCT, so an `integer`-vs-`decimal`-vs-`double` disagreement on a computed value is still a
-/// mismatch; and the VALUE is never touched — `sparq-difftest` compares it exactly, so the
-/// generator's `>2^53` integers and 18-significant-digit decimals (which a shared `f64` would
-/// wrongly equate) still separate.
-pub fn fold_derived_integer(datatype: &str) -> &str {
-    match datatype.strip_prefix(XSD) {
-        Some(local) if is_integer_derived(local) => XSD_INTEGER,
-        _ => datatype,
-    }
-}
 
 /// Re-shape one `oxrdf` term into the neutral model. Structural only: no equality is decided here.
 pub fn neutral_term(t: &Term) -> NeutralTerm {
@@ -128,6 +81,7 @@ mod tests {
     use super::*;
     use oxrdf::{BlankNode, Literal, NamedNode};
     use sparq_difftest::canonical_key;
+    use sparq_difftest::term::XSD;
 
     fn xsd(local: &str) -> NamedNode {
         NamedNode::new(format!("{XSD}{local}")).unwrap()
@@ -137,42 +91,6 @@ mod tests {
     }
     fn typed(lex: &str, dt: &str) -> Term {
         Term::Literal(Literal::new_typed_literal(lex, xsd(dt)))
-    }
-
-    /// The fold collapses exactly the integer-DERIVED family and nothing else — in particular the
-    /// primitive numeric types stay distinct, so an `integer`-vs-`decimal`-vs-`double`
-    /// disagreement on a computed value is still visible.
-    #[test]
-    fn fold_derived_integer_is_narrow() {
-        for derived in [
-            "int",
-            "long",
-            "short",
-            "byte",
-            "unsignedInt",
-            "unsignedLong",
-            "unsignedShort",
-            "unsignedByte",
-            "nonNegativeInteger",
-            "positiveInteger",
-            "nonPositiveInteger",
-            "negativeInteger",
-        ] {
-            assert_eq!(
-                fold_derived_integer(&format!("{XSD}{derived}")),
-                XSD_INTEGER,
-                "xsd:{derived} must fold onto xsd:integer"
-            );
-        }
-        // The fold target itself, the other primitive numerics, and non-XSD datatypes: unchanged.
-        for kept in ["integer", "decimal", "double", "float", "string", "dateTime", "boolean"] {
-            let dt = format!("{XSD}{kept}");
-            assert_eq!(fold_derived_integer(&dt), dt, "xsd:{kept} must NOT fold");
-        }
-        assert_eq!(
-            fold_derived_integer("http://example.org/myInt"),
-            "http://example.org/myInt"
-        );
     }
 
     /// The bridge must absorb ONLY the lexical / derived-datatype normalisation Oxigraph's store
@@ -207,7 +125,9 @@ mod tests {
     /// Every term kind crosses structurally, and the kinds stay distinguishable from each other.
     #[test]
     fn neutral_term_carries_every_kind() {
-        assert!(matches!(neutral_term(&iri("http://ex/n0")), NeutralTerm::Iri(s) if s == "http://ex/n0"));
+        assert!(
+            matches!(neutral_term(&iri("http://ex/n0")), NeutralTerm::Iri(s) if s == "http://ex/n0")
+        );
         assert!(
             matches!(neutral_term(&Term::BlankNode(BlankNode::new("b0").unwrap())), NeutralTerm::Blank(s) if s == "b0")
         );
@@ -220,18 +140,24 @@ mod tests {
         ));
         assert_ne!(
             canonical_key(&neutral_term(&lang)),
-            canonical_key(&neutral_term(&Term::Literal(Literal::new_simple_literal("nm0"))))
+            canonical_key(&neutral_term(&Term::Literal(Literal::new_simple_literal(
+                "nm0"
+            ))))
         );
         // A simple literal folds to xsd:string in the neutral key (RDF 1.1), so it keys the same
         // as the explicitly typed form.
         assert_eq!(
-            canonical_key(&neutral_term(&Term::Literal(Literal::new_simple_literal("s1")))),
+            canonical_key(&neutral_term(&Term::Literal(Literal::new_simple_literal(
+                "s1"
+            )))),
             canonical_key(&neutral_term(&typed("s1", "string")))
         );
         // An IRI and a blank node are different KINDS of term, never interchangeable.
         assert_ne!(
             canonical_key(&neutral_term(&iri("http://ex/b0"))),
-            canonical_key(&neutral_term(&Term::BlankNode(BlankNode::new("b0").unwrap())))
+            canonical_key(&neutral_term(&Term::BlankNode(
+                BlankNode::new("b0").unwrap()
+            )))
         );
     }
 
@@ -248,7 +174,10 @@ mod tests {
         assert!(matches!(&n[0], NeutralTerm::Iri(s) if s == "http://ex/s"));
         assert!(matches!(&n[1], NeutralTerm::Iri(s) if s == "http://ex/p"));
         // The object's derived integer datatype folded, so it keys as xsd:integer.
-        assert_eq!(canonical_key(&n[2]), canonical_key(&neutral_term(&typed("1", "integer"))));
+        assert_eq!(
+            canonical_key(&n[2]),
+            canonical_key(&neutral_term(&typed("1", "integer")))
+        );
         // A blank-node subject stays a blank node (not an IRI), and a nested triple term nests.
         let bnode_subject = Triple::new(
             BlankNode::new("b1").unwrap(),

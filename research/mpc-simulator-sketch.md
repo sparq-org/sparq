@@ -90,8 +90,8 @@ This matters because it bounds what the sketch can claim:
   dealer does, but now over a socket"). The coordinator therefore holds the cleartext and **is a
   trusted dealer**. The star gives real bytes-on-wire and real round latency; it does **not** give
   the mesh protocol whose views a standalone proof would simulate.
-- **Every open on the semi-honest path is unauthenticated.** `auth_disclose.rs` / `auth_compare.rs`
-  are the IT-MAC'd *malicious twins* of the same routines (the `sq-km34.*` line); the semi-honest
+- **Every open on the semi-honest path is unauthenticated.** `auth_disclose.rs` / `auth_compare.rs` / `auth_join.rs`
+  are the *IT-MAC twins* of the same routines (the `sq-km34.*` line); the semi-honest
   path this record models does not MAC-check before opening.
 
 So: the lemmas in §3 characterise the **public transcript** (the opened values) of each operator.
@@ -169,13 +169,15 @@ opens, full stop.
 scoped to the entry point above:
 
 1. Enumerate the candidate reconstruction primitives — `shamir::reconstruct_degree`,
+   `shamir::open_product` (a multiplication, a sharing of zero and `reconstruct_degree`),
    `shamir::reconstruct_at_zero`, `robust::reconstruct_robust`, `MpcBackend::reconstruct`,
    `MpcBackend::reconstruct_disclosed` — and grep their call sites under `crates/sparq-mpc/src/`.
 2. Discard sites inside `shamir.rs` / `robust.rs` themselves (the primitives) and inside
    `#[cfg(test)]` regions.
 3. **Keep only what the call graph rooted at `pipeline::run_federated` reaches.** That root reaches
    `holder::evaluate_local`, `DisclosedKeyJoin::join`, `share_private_input`, `run_secure`,
-   `compare::disclose_threshold_verdict` (→ `deal_full_field_solved_bits` →
+   `compare::disclose_threshold_verdict` (through `wan::disclose_threshold_verdict_with` with the
+   default protocol; → `deal_full_field_solved_bits` →
    `square_protocol_random_bit`; `secure_bit_decompose_rabbit`; `verify_value_in_range_rabbit` →
    `secret_is_zero`; `greater_than_public_bits_with`; `open_verdict`) and `verdict_from_partial`
    (which only parses an already-opened literal). The surviving sites are exactly A–D.
@@ -198,14 +200,24 @@ false. **Each carries its own unfilled simulation obligation; none is analyzed h
   generally enough to cover the individual open, but the *composition* for that API — in particular
   the match-graph leakage its `F_join` must carry (§3.5) — is not done here.
   `HiddenValueJoin::join` was removed; see `HiddenValueJoin::batched_join`.
-- **`hidden_distinct.rs::row_key`** — two degree-`t` opens per sort row, inside the in-process
-  simulation.
+- **`hidden_distinct.rs`** — no opens of its own: its output slots are opened in `oblivious_join.rs`.
+- **`shared_table.rs`** — the squares that make random bits, the masked opens of the bit
+  decomposition and the zero test, an overflow bit, and what `accept`, `open_rows` and `open_value`
+  return.
+  `sort_merge_join.rs` opens only through it.
+- **`dp/padding.rs`** and **`dp/output.rs`** — the random point and two values of each padding
+  proof, the noised size, and the shuffled slot bits.
+- **`hidden_path/fixed_schedule.rs`** — the degree-`t` opens of an overflow bit and of the shuffled
+  output rows.
 - **`batched.rs::BatchedShares::reconstruct`** — element-wise opening of a disclosed batched result.
-- **`oblivious_join.rs`** (tag open at degree `2t`, limb opens at degree `t`) and
+- **`oblivious_join.rs`** (tag and limb opens at degree `t`) and
   **`oblivious.rs`**'s robust compare-exchange opens.
 - **`transport.rs`** — several degree-`t` / degree-`2t` opens in the star-coordinator measurement
   harness, which §1.3 and §5 O4 already exclude as not a distributed realization.
-- **`auth_compare.rs` / `auth_disclose.rs`** — the IT-MAC'd malicious twins (§5 O5). A different
+- **`low_round.rs`** — the degree-`t` masked openings of the low-round comparisons.
+  `pipeline::run_federated_with` can select these comparisons. The standalone text tests in
+  `text_match.rs` and `text_regex.rs` also use masked openings.
+- **`auth_compare.rs` / `auth_disclose.rs` / `auth_join.rs`** — the IT-MAC twins (§5 O5). A different
   adversary model with a different (check-then-open) discipline; out of the semi-honest scope.
 
 So: this record analyzes `run_federated`, **not** "all production semi-honest APIs". Extending it to
@@ -225,7 +237,8 @@ and leakage. Each is stated with its precondition, because the preconditions are
 (For `secret_is_zero`, `F_zero` on `[v]` outputs `β = 1{v = 0}`.)
 
 **Protocol.** Draw `r ← Fp \ {0}` uniformly and independently; compute `[d] = [a] − [b]`;
-`[m]_{2t} = [d]·[r]`; open `m`; return `m = 0`.
+`[m]_{2t} = [d]·[r] + [0]_{2t}` with a fresh random sharing of zero (`shamir::open_product`); open
+`m`; return `m = 0`.
 
 **Lemma.** Conditioned on `β`, the opened `m` is distributed as: `m = 0` deterministically if
 `β = 1`; uniform on `Fp \ {0}` if `β = 0`. Hence the simulator `S_A(β)` — output `0` if `β = 1`,
@@ -243,6 +256,12 @@ else sample uniform nonzero — produces a distribution **identical** to the rea
    "hoist the mask out of the loop" optimisation would silently break the lemma.
 3. **`r` unknown to any party.** In the in-process code the dealer draws `r` in the clear
    (obligation O2).
+4. **The sharing of zero, fresh and of full degree `2t`.** An open publishes all `n` shares, not
+   only `m`. The lemma is about `m`, so the shares must carry nothing more. With `[0]_{2t}` uniform
+   among the sharings of zero, the opened shares are a uniform degree-`2t` sharing of `m`, given
+   the points of any `t` parties, and a simulator can sample them from `m`. The provided
+   `DistributedRandomness::shared_zero_2t` builds it from `t` masks as `Σ_k x^k·r_k(x)`; fewer
+   masks would leave it short of uniform for `t ≥ 2`. The same condition holds for §3.2.
 
 **Scope.** This is a *distribution/leakage lemma about the opened value*. It is **not** a claim
 that `secure_equal` realizes `F_eq`: that would additionally require simulating a corrupted party's
@@ -254,9 +273,10 @@ not exist (§5, O1). `sq-wj4k` §3 states the same scope limit; this record does
 **Functionality.** `F_randbit` outputs a fresh `[b]` with `b` uniform on `{0,1}`, known to nobody,
 and leaks nothing.
 
-**Protocol** (`square_protocol_random_bit`). Draw `a ← Fp \ {0}`; open `c = a²` at degree `2t`;
-compute the public root `d = c^{(p+1)/4}` (valid because `p ≡ 3 mod 4`) and check `d² = c`
-fail-closed; then `[s] = d^{-1}·[a] ∈ {+1,−1}` and `[b] = (s+1)·2^{-1}`.
+**Protocol** (`square_protocol_random_bit`). Draw `a ← Fp \ {0}`; open `c = a²` at degree
+`2t`, with a fresh sharing of zero added as in §3.1; compute the public root `d = c^{(p+1)/4}`
+(valid because `p ≡ 3 mod 4`) and check `d² = c` fail-closed; then `[s] = d^{-1}·[a] ∈ {+1,−1}`
+and `[b] = (s+1)·2^{-1}`.
 
 **Lemma.** `c` is uniform on the set `QR*` of nonzero quadratic residues and is **independent of
 `b`**. So `S_B()` — sample `a' ← Fp \ {0}`, output `a'²` — is a perfect simulation.
@@ -272,9 +292,9 @@ simulator has no retry-count distribution to reproduce, so `S_B` is a single unc
 (The branch is correct defensive coding; only its stated probability is loose.)
 
 **Why this open is the interesting one.** `c` is opened at degree `2t` and is *not* masked by a
-secret — it is a raw product open. It is safe because the *secret it derives from is itself fresh
-protocol randomness with no relation to any party input*. That is a genuinely different safety
-argument from Lemma A's, and it is the reason `deal_full_field_solved_bits` can afford 61 of them.
+secret; the sharing of zero hides the operand's polynomial, not `c`. It is safe because the
+*secret it derives from is itself fresh protocol randomness with no relation to any party input*.
+That is a genuinely different safety argument from Lemma A's, and it is the reason `deal_full_field_solved_bits` can afford 61 of them.
 
 ### 3.3 Lemma C — the Rabbit masked open is *statistically* simulatable, with `ε ≤ 2^{−61}`
 
@@ -308,7 +328,7 @@ fail-closed if nonzero. Two consequences for the model: (i) the precondition is 
 not an assumption; (ii) the in-range bit is therefore **an output of the functionality** — see
 §3.5. (The test-only masked-open twin `secure_bit_decompose` has a weaker `2^{−40}` gap and an
 *unchecked* magnitude precondition; it is off the production path and is modelled only as the
-semi-honest reference for the `auth_disclose` malicious twin.)
+semi-honest reference for the `auth_disclose` IT-MAC twin.)
 
 ### 3.4 Lemma D — the output open
 
@@ -413,8 +433,10 @@ standalone-security proof.
   protocol realizes `F`". Every lemma above is scoped accordingly.
 - **O2 — Trusted dealer.** `ShamirDealer::share` deals from cleartext; the mask `r` in Lemmas A and
   C is drawn by the one process that plays all parties. A deployment needs distributed input
-  sharing (VSS) and dealer-less randomness (PRSS / `sq-yyro`). Until then **there is no sharing
-  protocol to simulate** — `F_share` has no candidate realization.
+  sharing (VSS) and dealer-less randomness (PRSS / `sq-yyro`). A candidate realization of `F_share`
+  now exists (`crate::vss`, reached through `crate::coin_toss`). Tests check exactly, by linear
+  algebra, that the view of `t` parties in one honest sharing does not depend on the value. No
+  simulator is written for it, and the lemmas above still describe the dealer path.
 - **O3 — `degree_reduce` view simulation.** The BGW/GRR re-share-and-recombine round is executed
   centrally. Its per-party messages (each party's fresh degree-`t` re-sharing of its degree-`2t`
   share) are the bulk of the real transcript in the comparator, and none of them are modelled here.
@@ -511,7 +533,7 @@ verifier only and does **not** discharge this.
 In dependency order, the minimum viable set:
 
 1. **A distributed protocol to prove things about** — replace the trusted dealer with VSS/PRSS input
-   sharing and a party mesh (O2, O4). Until this exists, every statement is about a hypothetical.
+   sharing and a party mesh (O2, O4). The input sharing exists in one process; the mesh does not.
 2. **Per-party view simulators** for `F_share`, `F_mult` (including `degree_reduce`), `F_randbit`
    (O1, O3). Standard BGW/GRR arguments; the work is writing them for *sparq's* concrete parameters.
 3. **Compose §3's transcript lemmas with (2)** into per-operator standalone-security statements for
@@ -538,8 +560,9 @@ proposed here.
   functionality.
 - **Its scope is one entry point, not the crate.** `run_federated` in the §2.1 configuration is the
   analyzed protocol. The other production reconstruction surfaces — `reconstruct_disclosed`, the
-  hidden-value and oblivious joins, `hidden_distinct`, batched opens, `transport.rs`, and the
-  authenticated malicious twins — are listed in §2.4 as **excluded**, not covered. Nothing here
+  hidden-value and oblivious joins, `hidden_distinct`, shared tables, noised sizes, batched opens,
+  `transport.rs`, and the
+  IT-MAC twins — are listed in §2.4 as **excluded**, not covered. Nothing here
   should be read as an inventory of "all sparq-mpc opens".
 - **No security claim is made** about any sparq-mpc operator. sparq's MPC estate is
   **honest-majority, semi-honest only**; its ZK/MPC work is **research-grade and not externally

@@ -45,8 +45,10 @@ assert_eq!(outcome.base, DEFAULT_BASE);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-Relative IRIs resolve against the `base` argument. A document `BASE` directive
-overrides that argument for following IRIs. `Outcome` returns the final base and
+Supply an absolute IRI for `base`. The parser checks its characters only.
+A document `BASE` directive overrides it for following IRIs. Resolution removes
+dot segments from reference paths. Characters excluded from `IRIREF` are
+rejected even when escaped. `Outcome` returns the final base and
 prefixes in declaration order, with `rdf`, `rdfs`, `sh`, `xsd`, and `owl` first.
 
 ## Choose a profile
@@ -78,6 +80,10 @@ any other datatype. The language is specified in
 
 `ShaclcError` exposes 1-based `line` and byte-counted `column`, an optional
 stable `code` such as `UNDECLARED_PREFIX`, and a human-readable `message`.
+An invalid `base` argument gives `INVALID_CODEPOINT` at line and column zero.
+Both profiles accept valid documents with up to 64 brackets open at once
+(`sparq_shaclc::MAX_NESTING`). Count each `{`, `(`, `[` or `<<(` token once.
+Deeper input can fail with code `MAXDEPTH`.
 
 ## Write compact syntax
 
@@ -95,9 +101,16 @@ let compact = write(
 # Ok::<(), sparq_shaclc::ShaclcWriteError>(())
 ```
 
-Writing is all-or-nothing. `ShaclcWriteError::residual` contains exact triples
-that the selected profile cannot express; `missing_ontology` identifies a graph
-without the required ontology subject. Never treat the error as partial output.
+Writing is all-or-nothing. `ShaclcWriteError::residual` contains the triples
+the writer could not write. If `missing_ontology` is true, the whole graph lacks
+the required ontology subject (an IRI without a fragment). Otherwise, the
+message counts even triples too deeply nested to copy. Retry without the
+residual only if a document IRI remains.
+
+Both profiles refuse an IRI that would change on parsing. The writer reserves
+one level for the shape body and may refuse a graph at triple depth 64 or
+greater. Count blank nodes from an IRI to the subject (one per list), then
+add the nested triple terms in the object.
 
 ## Stream generated terms
 

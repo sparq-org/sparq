@@ -5,78 +5,50 @@ mod support;
 use oxrdf::Term;
 use sparq_core::Graph;
 use sparq_shacl::view::GraphView;
-use suite::*;
+use suite::{expected_graph, Score, SRLT};
+use support::manifest::{iri, load, object, suite_root, term_path as path, MF, RDF_TYPE};
 use support::Outcome;
 
 #[test]
 fn w3c_sparql_rl_shacl12() {
     let reporting = std::env::var_os("SPARQ_EARL_OUT").is_some();
-    let root = if reporting {
-        root("sparql-rl")
-    } else {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/shacl/data-shapes-sparql-rl/shacl12-test-suite/tests/sparql-rl")
-    };
-    if !root.exists() {
-        eprintln!("SKIP: suite not fetched: {}", root.display());
+    let Some(root) = suite_root("shacl12-test-suite/tests/sparql-rl") else {
         return;
-    }
-    let mut score = Score::default();
+    };
+    let mut score = Score::new(&root);
     if reporting {
         // Follow the report revision's manifest, including cases outside the pinned gate.
-        score.walk(&root.join("manifest-sparql-rl.ttl"), "sparql-rl", run);
-        score.finish(None);
+        score.walk(&root.join("manifest-sparql-rl.ttl"), run);
+        score.finish("SPARQL-RL", None);
         return;
     }
-    for group in [
-        "eval",
-        "eval2",
-        "examples",
-        "stratification",
-        "syntax",
-        "wellformed",
-    ] {
-        score.walk(&root.join(group).join("manifest.ttl"), group, run);
+    const CENSUS: [(&str, usize); 6] = [
+        ("eval", 66),
+        ("eval2", 4),
+        ("examples", 5),
+        ("stratification", 21),
+        ("syntax", 212),
+        ("wellformed", 86),
+    ];
+    for (group, _) in CENSUS {
+        score.walk(&root.join(group).join("manifest.ttl"), run);
     }
-    #[cfg(feature = "sparql-rl")]
-    {
-        for (group, total, pass, fail) in [
-            ("syntax", 212, 212, 0),
-            ("wellformed", 33, 31, 2),
-            ("stratification", 21, 21, 0),
-            ("eval", 65, 64, 1),
-            ("eval2", 6, 6, 0),
-            ("examples", 5, 5, 0),
-        ] {
-            let counts = score.counts.get(group).expect("Manifest category present");
-            assert_eq!(counts.iter().sum::<usize>(), total, "{group} census");
-            assert!(counts[0] >= pass, "{group} pass floor {pass}");
-            assert!(counts[1] <= fail, "{group} failure ceiling {fail}");
-            assert_eq!(counts[2], 0, "{group} skip ceiling");
-        }
-        score.finish(Some([342, 339, 3, 0]));
-    }
-    #[cfg(not(feature = "sparql-rl"))]
-    {
-        for (group, total) in [
-            ("syntax", 212),
-            ("wellformed", 33),
-            ("stratification", 21),
-            ("eval", 65),
-            ("eval2", 6),
-            ("examples", 5),
-        ] {
-            let counts = score.counts.get(group).expect("Manifest category present");
-            assert_eq!(counts.iter().sum::<usize>(), total, "{group} census");
-            assert_eq!(counts[0], 0, "{group} feature-off pass count");
-            assert!(counts[1] <= total, "{group} failure ceiling {total}");
-            assert_eq!(counts[2], 0, "{group} skip ceiling");
-        }
-        score.finish(Some([342, 0, 342, 0]));
-    }
+    score.board.report("SPARQL-RL");
+    // The whole map, so entries of a nested manifest cannot go unchecked.
+    let expected = CENSUS
+        .map(|(group, total)| {
+            let counts = if cfg!(feature = "sparql-rl") {
+                [total, 0, 0]
+            } else {
+                [0, total, 0]
+            };
+            (group.to_string(), counts)
+        })
+        .into();
+    assert_eq!(score.board.groups, expected, "pass/fail/skip per group");
 }
-fn run(_graph: &Graph, view: &GraphView, entry: &Term) -> Result<Outcome, String> {
-    let types = view.objects(entry, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+fn run(view: &GraphView, entry: &Term) -> Result<Outcome, String> {
+    let types = view.objects(entry, RDF_TYPE);
     let kind = [
         "RulesEvalTest",
         "RulesPositiveSyntaxTest",
@@ -100,7 +72,7 @@ fn run(_graph: &Graph, view: &GraphView, entry: &Term) -> Result<Outcome, String
             let expected = expected_graph(view, &object(view, entry, MF, "result")?)?;
             let actual = infer(&data, &source, &format!("file://{}", file.display()))
                 .map_err(|e| e.to_string())?;
-            return if isomorphic(actual, expected) {
+            return if suite::isomorphic(actual, expected) {
                 Ok(Outcome::Pass)
             } else {
                 Err("Inferred graph mismatch".into())
@@ -174,7 +146,7 @@ fn unsupported_negative_tests_are_not_successful_rejections() {
             env!("CARGO_MANIFEST_DIR")
         );
         let graph = Graph::load_str(&text, "turtle").unwrap();
-        assert!(run(&graph, &GraphView::new(&graph), &iri("urn:test")).is_err());
+        assert!(run(&GraphView::new(&graph), &iri("urn:test")).is_err());
     }
 }
 

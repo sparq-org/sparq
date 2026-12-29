@@ -122,3 +122,31 @@
   crate: "sparq-cli"
   features: "datalog"
   test: true
+
+# `dump --allow-remote-contexts`: the HTTP context loader and its loopback tests in
+# tests/dump_cli.rs (redirects, `Link` alternates, and that an unlisted host is never dialled)
+# are `#[cfg(feature = "remote-contexts")]`. The feature-OFF refusal runs in the default lane.
+- name: "sparq-cli (remote-contexts)"
+  crate: "sparq-cli"
+  features: "remote-contexts"
+  test: true
+
+# sq-lsp7k.2.3: `--shapes` and the SHACL SERVICE in `query` / `query-mmap`.
+# tests/shacl_cli.rs compiles only with the feature.
+- name: "sparq-cli (shacl)"
+  crate: "sparq-cli"
+  features: "shacl"
+  test: true
+
+# Executor for tests/emit_format_v2.rs. Kept out of the `hdt` leg so each format fails alone.
+- name: "sparq-cli (spqcprm2 — v2 on-disk format)"
+  crate: "sparq-cli"
+  features: "spqcprm2"
+  test: true
+
+# `reason --profile`: tests/reason_profile_cli.rs is feature-gated. The feature-off exit 2 runs
+# in the default lane (tests/error_paths_cli.rs).
+- name: "sparq-cli (reason-profile — per-rule reasoning cost)"
+  crate: "sparq-cli"
+  features: "reason-profile"
+  test: true

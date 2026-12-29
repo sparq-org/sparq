@@ -46,7 +46,7 @@
 
 # sq-u16eq: the opt-in pod-backed MCP surface — LDP resource/container CRUD
 # tools over sparq-solid's `PodStore` per the MCP-Solid proposal draft
-# (site/specs/mcp-solid.typ §6.4/§7.3/§9.3). OFF by default — it pulls in `sparq-solid`
+# (site/specs/mcp-solid.typ). OFF by default — it pulls in `sparq-solid`
 # + `oxrdf`, so it must not touch the lean default build. This leg builds + tests the
 # feature-ON state — the src/solid.rs unit suite PLUS tests/solid.rs
 # (`#![cfg(feature = "solid")]`: end-to-end tool round-trips through the real JSON-RPC
@@ -69,7 +69,8 @@
 # (template_list / template_invoke over sparq-engine's `templates` module — typed
 # fail-closed JSON binding; UPDATE templates behind the same allow_update gate as the raw
 # update tool) and `text` (text_search over sparq-text's BM25 literal index,
-# default-features = false: pure index, no rayon/engine seam). Both surfaces + the
+# default-features = false: pure index, no rayon/engine seam). `text` also lights the
+# `complete` tool, tested in tests/facets_complete.rs. Both surfaces + the
 # tests/templates_text.rs integration suite (`#![cfg(all(feature = "templates",
 # feature = "text"))]`: template invocation result-equivalence, fail-closed arguments,
 # the gated-update posture incl. the hostile-literal scenario, BM25 and/any/prefix search,

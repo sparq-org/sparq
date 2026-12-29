@@ -1,0 +1,125 @@
+# nightly-alerts — one open issue per workflow whose latest run on main failed.
+#
+# Nobody watches the nightly runs or the suites that run on main after merges, so a red one has
+# to reach an issue. This workflow runs after each run below completes and
+# scripts/nightly_alert.py brings that lane's issue up to date. It never closes one.
+#
+# THREE EVENTS, ONE ISSUE PER LANE: `schedule` (the nightly safety nets), `workflow_dispatch`
+# on main (the suites of ci/post-merge.toml, which post-merge.yml starts) and `push` to main
+# (for a watched workflow with that trigger; none has it today). A lane that has several keeps
+# ONE issue: the record is keyed by the workflow's file name, not by the event. The issue title
+# keeps its `[nightly]` prefix because it is the stable key an already-open issue is found by;
+# the body names the run that is actually failing.
+#
+# Every workflow with a `schedule:` trigger, and every suite in ci/post-merge.toml, must be
+# listed here by its `name:`, or in the test's list of workflows that keep an issue of their own
+# (dependency-monitoring); scripts/tests/test_nightly_alerts.py fails otherwise.
+#
+# `workflow_run` runs this file and the script from main with a token that can write issues,
+# whatever triggered the other run. The job therefore starts only for runs on main of the three
+# events above, none of which a fork can cause, checks out main, and takes nothing from the event
+# but the run id. The script ignores a dispatch of a workflow that ci/post-merge.toml does not
+# name. A run that was REPLACED while it waited (the post-merge groups keep only the newest)
+# concludes `cancelled` with no failed job, and the script records nothing for it — see its
+# "superseded or stopped" branch.
+#
+# The suites are started with a workflow's own token, and GitHub does not document whether
+# `workflow_run` follows such a run. The `alerts` job of post-merge.yml records what this misses.
+#
+# Check what a run would file: scripts/nightly_alert.py <run id> --dry-run
+name: nightly-alerts
+
+on:
+  workflow_run:
+    types: [completed]
+    branches: [main]
+    workflows:
+      - actionlint
+      - asan
+      - Benchmarks
+      - CI
+      - ci-main
+      - codeql
+      - container-scan
+      - datalog-souffle
+      - differential-update
+      - differential
+      - docs
+      - deploy-lint
+      - docs-quality
+      - feature-matrix
+      - formal-verification
+      - fuzz
+      - gui
+      - js
+      - kani
+      - lws-conformance
+      - lws-flip-drill
+      - metamorph
+      - miri
+      - nightly-full-sweep
+      - notation3tests
+      - pages
+      - pkg-ingest
+      - post-merge
+      - proof-methods
+      - Python bindings
+      - scorecard
+      - shacl-diff-fuzz
+      - site-e2e
+      - site-e2e-hero
+      - site-visual
+      - slsa-builder-pin-review
+      - sparql-crdt-lean
+      - supply-chain
+      - terraform lint (advisory)
+      - VC-API interoperability
+      - vectorized-feature-off
+      - vectors-aarch64
+      - windows-store
+      - xpath-differential
+      - zk-exact-evaluator
+      - zk-native-composition
+      - zk-sparql-lean
+      - zk-toolchain
+
+permissions:
+  contents: read
+
+jobs:
+  alert:
+    name: update the lane's issue
+    if: contains(fromJSON('["schedule", "push", "workflow_dispatch"]'), github.event.workflow_run.event)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # On the job, so that skipped runs never enter the group. One group per lane: two runs
+    # of one lane cannot race to open its issue, and lanes do not displace each other.
+    # `queue: max` lets up to 100 alerts of a lane wait; the default would keep only the
+    # newest. One group for all lanes would reach that limit in a burst of merges.
+    concurrency:
+      group: nightly-alerts-${{ github.event.workflow_run.workflow_id }}
+      queue: max
+    permissions:
+      contents: read # the script
+      actions: read # the run and its jobs
+      checks: read # the jobs' error annotations
+      issues: write # the lane's issue
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: |
+            ci
+            scripts
+          persist-credentials: false
+      - name: Open or update the lane's issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          # Safe to repeat: the script posts only what is missing.
+          for wait in 20 60 0; do
+            if python3 scripts/nightly_alert.py "$RUN_ID"; then exit 0; fi
+            sleep "$wait"
+          done
+          echo "::error::could not record run $RUN_ID"
+          exit 1

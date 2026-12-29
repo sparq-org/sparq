@@ -94,7 +94,12 @@ impl std::error::Error for ExtractError {}
 /// Maximum class-expression nesting depth. A well-formed OWL ontology never approaches this;
 /// the cap turns a maliciously deep or (via a non-list back-edge) cyclic class-expression
 /// encoding into a [`ExtractError::MalformedClassExpression`] instead of a stack overflow.
-const MAX_CE_DEPTH: usize = 512;
+pub(crate) const MAX_CE_DEPTH: usize = 512;
+
+/// The most class-expression nodes one extraction may decode, on top of two per triple. An
+/// expression is copied into every place that refers to it, named classes with an inline
+/// definition included, so without a bound a small graph could expand without limit.
+const MAX_EXPANSION: usize = 4_000_000;
 
 /// Reads the ALCH-fragment ontology encoded in `triples` (keyed through `dict`).
 ///
@@ -700,6 +705,21 @@ fn classify_triple(
     }
 }
 
+/// Whether `s a o` is a structural typing the RDF mapping has no use for (#7686): `rdf:List` on
+/// a node that is not a list cell, or `rdf:Property` on one with no property kind. Dropping it
+/// would read a graph that states it as one that states nothing.
+fn undescribed(v: &Vocab, idx: &Index, s: Id, o: Id) -> bool {
+    if o == v.rdf_list {
+        !idx.first.contains_key(&s) && !idx.rest.contains_key(&s) && s != v.rdf_nil
+    } else if o == v.rdf_property {
+        ![&idx.object_props, &idx.data_props, &idx.annotation_props]
+            .iter()
+            .any(|kind| kind.contains(&s))
+    } else {
+        false
+    }
+}
+
 /// Handles an `rdf:type` triple `s a o`.
 fn classify_type(
     dict: &Dict,
@@ -711,7 +731,14 @@ fn classify_type(
 ) -> Result<(), ExtractError> {
     // Declaration / structural typings carry no ALCH-logical import — ignore.
     if v.declaration_types.contains(&o) {
-        return Ok(());
+        return match undescribed(v, idx, s, o) {
+            false => Ok(()),
+            true => Err(ExtractError::Unclassifiable(format!(
+                "rdf:type {} on {}, which nothing else in the graph describes as one",
+                term_iri(dict, o),
+                term_iri(dict, s)
+            ))),
+        };
     }
     // sq-zfwzq (opt-in `dl_transitive`): `s rdf:type owl:TransitiveProperty` is an
     // in-fragment RBox axiom — `TransitiveObjectProperty(s)`. The subject goes through the
@@ -864,6 +891,14 @@ fn decode_class_inner(
         return Err(ExtractError::MalformedClassExpression(
             "class expression nested beyond the depth cap (cyclic or adversarial)".to_string(),
         ));
+    }
+    match idx.expansion_left.get().checked_sub(1) {
+        Some(left) => idx.expansion_left.set(left),
+        None => {
+            return Err(ExtractError::OutOfFragment(
+                "class expressions that share their operands expand too far".to_string(),
+            ))
+        }
     }
     if is_literal(dict, id) {
         return Err(ExtractError::DataConstruct(
@@ -1265,6 +1300,8 @@ struct Vocab {
     bottom_object_property: Id,
     bottom_data_property: Id,
     rdf_nil: Id,
+    rdf_list: Id,
+    rdf_property: Id,
     /// Class-expression / list backbone predicates (inert on their own; consumed in-context).
     backbone: FxHashSet<Id>,
     /// Ignorable built-in annotation / ontology-header predicates.
@@ -1478,6 +1515,8 @@ impl Vocab {
             bottom_object_property: owl("bottomObjectProperty"),
             bottom_data_property: owl("bottomDataProperty"),
             rdf_nil: look(format!("{}nil", RDF)),
+            rdf_list: look(format!("{}List", RDF)),
+            rdf_property: look(format!("{}Property", RDF)),
             backbone,
             annotation,
             declaration_types,
@@ -1541,6 +1580,8 @@ struct Index {
     rewrite_bottom: bool,
     /// #4762: set when a bottom-property rewrite fired.
     bottom_rewritten: Cell<bool>,
+    /// How many more class-expression nodes this extraction may decode ([`MAX_EXPANSION`]).
+    expansion_left: Cell<usize>,
 }
 
 impl Index {
@@ -1550,6 +1591,7 @@ impl Index {
     fn build(triples: &[[Id; 3]], v: &Vocab, rewrite_bottom: bool) -> Result<Index, ExtractError> {
         let mut idx = Index {
             rewrite_bottom,
+            expansion_left: Cell::new(MAX_EXPANSION + 2 * triples.len()),
             ..Index::default()
         };
         // #4762: when the empty built-in roles are to be rewritten, seed their INTRINSIC

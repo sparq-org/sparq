@@ -47,17 +47,16 @@ The `geof::*` / `geof::lex::*` plain-Rust API and the R-tree `GeoIndex`
 
 ## ✨ Features
 
-- **OGC conformance scoreboard** — 45 `geof:` IRIs cover topology, measurements, centroid, simplification, geometry/set operations, and `getSRID`. A self-written executable probe
-  per OGC requirement ([`tests/ogc_geosparql_requirements.rs`](tests/ogc_geosparql_requirements.rs))
-  scores **30 / 30** of the standard's R1–R30 taxonomy — OGC never shipped an executable
-  ETS, and the GPL academic compliance benchmark cannot be vendored into this MIT tree,
-  so this is sparq's own probe, not a TEAM-Engine run. A sibling hand-curated DE-9IM
-  topology ratchet ([`tests/ogc_compliance_ratchet.rs`](tests/ogc_compliance_ratchet.rs))
-  pins the exact truth value of every `sf*`/`eh*`/`rcc8*` relation over point/line/
-  polygon/MULTI\* operands in both orders; its floor only rises with genuinely-passing,
-  hand-derived assertions.
+- **OGC conformance scoreboard** — 45 `geof:` IRIs cover topology, measurements,
+  centroid, simplification, geometry/set operations, and `getSRID`. Sparq's own
+  [requirement probes](tests/ogc_geosparql_requirements.rs) pass all R1–R30.
+  The [DE-9IM ratchet](tests/ogc_compliance_ratchet.rs) pins `sf*`/`eh*`/`rcc8*`
+  results for point, line, polygon, and multipart operands in both orders.
 - **External compliance benchmark** — the fixture-gated [`geosparql_benchmark`](tests/geosparql_benchmark.rs) runner executes the upstream corpus separately from the hand-curated probes.
   See the [skill](../../skills/geosparql/SKILL.md) for fetching, feature flags, EARL reporting, revision overrides and known gaps.
+- **Geometry results** — polygon overlays return decimal operand coordinates unchanged,
+  up to about nine digits across the extent, and wind shells counter-clockwise and holes
+  clockwise. An overlay with one surface is a `POLYGON`; a single boundary ring is a `LINESTRING`.
 - **WKT and GML** — `geo:wktLiteral` and GML Simple Features `geo:gmlLiteral` can
   interoperate in one `geof:` call. Blank lexical forms represent empty geometries in
   CRS84. GML `Point` and `LineString` accept a blank `posList` without `count`
@@ -68,7 +67,7 @@ The `geof::*` / `geof::lex::*` plain-Rust API and the R-tree `GeoIndex`
   The parser also converts `gml:Envelope` to a bounding polygon, approximates arcs
   (`gml:Arc`, `gml:ArcString`, and `gml:CircularArcByCenterPoint`) in `gml:Curve` and
   `gml:Surface` with a fixed `5°` step, and projects 3-D coordinates onto XY.
-  Tessellated patches (`gml:Triangle` and `gml:TIN`) return `GeoError::Unsupported`.
+  Tessellated patches (`gml:Triangle` and `gml:TIN`) return `GeoError::Unsupported`. Out-of-range or very complex input is an error too ([limits](../../skills/geosparql/SKILL.md)).
 - **CRS handling** — CRS84 (default) / EPSG:4326 (axis-order normalised); other CRS IRIs
   carried verbatim (relations valid within one CRS); opt-in CRS84 reprojection (pure-Rust
   proj4rs): a curated EPSG table (`reproject`) or the full EPSG registry (`epsg_full`).

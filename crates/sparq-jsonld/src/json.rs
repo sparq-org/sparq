@@ -10,6 +10,7 @@
 //! Object members preserve **insertion order** (the writer is order-deterministic), so an
 //! object is a `Vec<(String, Json)>` rather than a hash map.
 
+use crate::fx::FxMap;
 use std::fmt::Write as _;
 
 /// A minimal JSON value used as the working representation for the JSON-LD pipeline. Object
@@ -125,11 +126,7 @@ impl Json {
     /// Serialises this value as canonical minified JSON into `out`.
     pub fn write(&self, out: &mut String) {
         match self {
-            Json::Str(s) => {
-                out.push('"');
-                json_escape(s, out);
-                out.push('"');
-            }
+            Json::Str(s) => write_string(s, out),
             Json::Raw(r) => out.push_str(r),
             Json::Arr(items) => {
                 out.push('[');
@@ -147,9 +144,8 @@ impl Json {
                     if i > 0 {
                         out.push(',');
                     }
-                    out.push('"');
-                    json_escape(k, out);
-                    out.push_str("\":");
+                    write_string(k, out);
+                    out.push(':');
                     v.write(out);
                 }
                 out.push('}');
@@ -200,8 +196,108 @@ impl std::fmt::Display for JsonParseError {
 
 impl std::error::Error for JsonParseError {}
 
+/// The message of an error for arrays and objects that nest too deeply.
+pub(crate) const NESTS_TOO_DEEPLY: &str = "arrays and objects nest too deeply";
+
 /// How deeply [`Json::parse`] lets arrays and objects nest.
 pub const MAX_DEPTH: usize = 256;
+
+/// How deeply arrays and objects may nest in JSON-LD from an untrusted source before it reaches
+/// a JSON-LD processor that recurses per nesting level (such as `oxjsonld`), and how long a chain
+/// of term definitions may be (see [`crate::untrusted`]). About the depth `serde_json` allows by
+/// default (it stops one level short of this). Check nesting alone with [`check_nesting`].
+pub const MAX_UNTRUSTED_NESTING: usize = 128;
+
+/// Check that arrays and objects in `bytes` nest no deeper than `max_depth`, without recursion
+/// and without building a value.
+///
+/// Brackets inside JSON strings (including after an escaped quote) do not count. Nothing else
+/// about the input is validated: malformed JSON within the bound passes and is left to the real
+/// parser to reject. Run it before handing untrusted bytes to a parser whose stack use grows
+/// with nesting depth, so an over-deep document fails with an error instead of overflowing the
+/// stack (which aborts a native process and leaves a wasm instance unusable). For input that
+/// arrives in pieces, feed each piece to a [`NestingCheck`] instead.
+///
+/// # Errors
+///
+/// A [`JsonParseError`] at the byte offset of the first opening bracket past `max_depth`.
+pub fn check_nesting(bytes: &[u8], max_depth: usize) -> Result<(), JsonParseError> {
+    NestingCheck::new(max_depth).feed(bytes)
+}
+
+/// The incremental form of [`check_nesting`]: feed the input in consecutive pieces, in order,
+/// and each call checks its piece with the string and depth state the earlier pieces left.
+/// Splitting the input anywhere (inside a string or an escape included) gives the same result
+/// as checking it whole. After an error, stop feeding: the state past it is unspecified.
+#[derive(Clone, Debug)]
+pub struct NestingCheck {
+    max_depth: usize,
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+    /// The deepest nesting fed so far.
+    deepest: usize,
+    /// Bytes fed so far, so an error names an offset into the whole input.
+    offset: usize,
+}
+
+impl NestingCheck {
+    /// A check that allows arrays and objects to nest `max_depth` deep, with no input fed yet.
+    #[must_use]
+    pub fn new(max_depth: usize) -> Self {
+        Self {
+            max_depth,
+            depth: 0,
+            in_string: false,
+            escaped: false,
+            deepest: 0,
+            offset: 0,
+        }
+    }
+
+    /// The deepest array and object nesting in the input fed so far.
+    #[must_use]
+    pub fn deepest(&self) -> usize {
+        self.deepest
+    }
+
+    /// Check the next piece of the input.
+    ///
+    /// # Errors
+    ///
+    /// A [`JsonParseError`] at the offset (into the whole input) of the first opening bracket
+    /// past the bound.
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<(), JsonParseError> {
+        for (index, &byte) in bytes.iter().enumerate() {
+            if self.in_string {
+                match byte {
+                    _ if self.escaped => self.escaped = false,
+                    b'\\' => self.escaped = true,
+                    b'"' => self.in_string = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match byte {
+                b'"' => self.in_string = true,
+                b'{' | b'[' => {
+                    self.depth += 1;
+                    self.deepest = self.deepest.max(self.depth);
+                    if self.depth > self.max_depth {
+                        return Err(JsonParseError {
+                            message: NESTS_TOO_DEEPLY.to_string(),
+                            position: self.offset + index,
+                        });
+                    }
+                }
+                b'}' | b']' => self.depth = self.depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        self.offset += bytes.len();
+        Ok(())
+    }
+}
 
 /// A minimal recursive-descent JSON parser over the input bytes.
 struct Parser<'a> {
@@ -450,11 +546,12 @@ impl Parser<'_> {
 
     fn parse_object(&mut self) -> Result<Json, JsonParseError> {
         self.pos += 1; // '{'
-        let mut obj = Json::obj();
+        let mut members = Vec::new();
+        let mut positions = FxMap::default();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(obj);
+            return Ok(Json::Obj(members));
         }
         loop {
             self.skip_ws();
@@ -469,13 +566,17 @@ impl Parser<'_> {
             self.pos += 1;
             self.skip_ws();
             let value = self.parse_value()?;
-            obj.set(&key, value);
+            // The last duplicate wins, in the place of the first.
+            match position(&members, &key, &mut positions) {
+                Some(known) => members[known].1 = value,
+                None => members.push((key, value)),
+            }
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
-                    return Ok(obj);
+                    return Ok(Json::Obj(members));
                 }
                 _ => return Err(self.error("expected ',' or '}'")),
             }
@@ -483,11 +584,34 @@ impl Parser<'_> {
     }
 }
 
-/// Escapes a string as a JSON string body (without the surrounding quotes) per RFC 8259:
-/// the two mandatory escapes (`"`, `\`), the short escapes for the common control chars,
-/// and `\u00XX` for the remaining C0 controls. Everything else (including non-ASCII, which
-/// JSON permits raw in UTF-8) passes through verbatim.
-fn json_escape(s: &str, out: &mut String) {
+/// Up to this many members, a key is looked up by scanning.
+const LINEAR_LOOKUP: usize = 32;
+
+/// The position of `key` in an object under construction, whose keys are distinct and to which
+/// members are only appended. `positions` starts empty and indexes the members once there are
+/// many, so building an object takes linear time.
+pub(crate) fn position(
+    members: &[(String, Json)],
+    key: &str,
+    positions: &mut FxMap<String, usize>,
+) -> Option<usize> {
+    if members.len() <= LINEAR_LOOKUP {
+        return members.iter().position(|(k, _)| k == key);
+    }
+    for (i, (k, _)) in members.iter().enumerate().skip(positions.len()) {
+        positions.insert(k.clone(), i);
+    }
+    positions.get(key).copied()
+}
+
+/// Appends `s` to `out` as a quoted JSON string literal: the two mandatory escapes (`"`, `\`),
+/// the short escapes `\b` `\t` `\n` `\f` `\r`, and `\u00xx` (lowercase hex) for the remaining
+/// C0 controls. Everything else, including non-ASCII, passes through verbatim.
+///
+/// `sparq_core::json` is the workspace's general escaper. This one is separate because this
+/// crate has no mandatory dependencies, and it differs in using `\b` and `\f`.
+pub fn write_string(s: &str, out: &mut String) {
+    out.push('"');
     // Copy runs of bytes that need no escaping in one go; only `"`, `\\` and control
     // characters (all ASCII, so never inside a multi-byte sequence) are rewritten.
     let bytes = s.as_bytes();
@@ -513,11 +637,77 @@ fn json_escape(s: &str, out: &mut String) {
         start = i + 1;
     }
     out.push_str(&s[start..]);
+    out.push('"');
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn nested_objects(depth: usize) -> String {
+        format!("{}1{}", "{\"p\":".repeat(depth), "}".repeat(depth))
+    }
+
+    #[test]
+    fn check_nesting_accepts_up_to_the_bound_and_rejects_past_it() {
+        assert_eq!(check_nesting(nested_objects(128).as_bytes(), 128), Ok(()));
+        let over = nested_objects(129);
+        let err = check_nesting(over.as_bytes(), 128).unwrap_err();
+        // The 129th `{` is the first one past the bound: 128 prefixes of `{"p":` before it.
+        assert_eq!(err.position, 128 * "{\"p\":".len());
+        assert_eq!(err.message, "arrays and objects nest too deeply");
+        let arrays = format!("{}{}", "[".repeat(3), "]".repeat(3));
+        assert_eq!(check_nesting(arrays.as_bytes(), 3), Ok(()));
+        assert!(check_nesting(arrays.as_bytes(), 2).is_err());
+        // Mixed arrays and objects count together.
+        assert!(check_nesting(br#"[{"a":[{"b":1}]}]"#, 3).is_err());
+        assert_eq!(check_nesting(br#"[{"a":[{"b":1}]}]"#, 4), Ok(()));
+    }
+
+    #[test]
+    fn check_nesting_ignores_brackets_inside_strings() {
+        let deep_text = format!("{{\"p\":\"{}\"}}", "{[".repeat(10_000));
+        assert_eq!(check_nesting(deep_text.as_bytes(), 1), Ok(()));
+        // An escaped quote does not end the string, and an escaped backslash does not escape
+        // the closing quote after it.
+        assert_eq!(check_nesting(br#"{"p":"\"{{{{"}"#, 1), Ok(()));
+        assert!(check_nesting(br#"{"p":"\\"}"#, 1).is_ok());
+        assert!(check_nesting(br#"{"p":"\\",  "q":{}}"#, 1).is_err());
+    }
+
+    #[test]
+    fn nesting_check_gives_the_same_answer_however_the_input_is_split() {
+        let inputs = [
+            nested_objects(4),
+            nested_objects(5),
+            r#"{"p":"\\\"{{{{{","q":[[1]]}"#.to_string(),
+            r#"{"p":"\\","q":[[[1]]]}"#.to_string(),
+        ];
+        for input in &inputs {
+            let whole = check_nesting(input.as_bytes(), 4);
+            for split in 0..=input.len() {
+                let (head, tail) = input.as_bytes().split_at(split);
+                let mut check = NestingCheck::new(4);
+                let pieces = check.feed(head).and_then(|()| check.feed(tail));
+                assert_eq!(pieces, whole, "{input} split at {split}");
+            }
+        }
+        assert!(check_nesting(inputs[1].as_bytes(), 4).is_err());
+        assert!(check_nesting(inputs[3].as_bytes(), 3).is_err());
+        assert_eq!(check_nesting(inputs[2].as_bytes(), 3), Ok(()));
+    }
+
+    #[test]
+    fn check_nesting_handles_huge_depth_without_recursing() {
+        // Far past any stack: the check itself must stay iterative.
+        let deep = "[".repeat(10_000_000);
+        assert!(check_nesting(deep.as_bytes(), MAX_UNTRUSTED_NESTING).is_err());
+        let closed = format!("{}{}", "[".repeat(1_000_000), "]".repeat(1_000_000));
+        assert_eq!(check_nesting(closed.as_bytes(), 1_000_000), Ok(()));
+        // Stray closers never underflow into a negative depth that would hide later opens.
+        let stray = format!("{}{}", "]".repeat(10), "[".repeat(3));
+        assert!(check_nesting(stray.as_bytes(), 2).is_err());
+    }
 
     #[test]
     fn null_and_object_predicates() {
@@ -628,6 +818,17 @@ mod tests {
     }
 
     #[test]
+    fn write_uses_the_short_escapes_in_keys_and_values() {
+        let s = "\u{8}\t\n\u{b}\u{c}\r\"\\/\u{7f}é";
+        let mut o = Json::obj();
+        o.set(s, Json::Str(s.into()));
+        let mut out = String::new();
+        o.write(&mut out);
+        let literal = "\"\\b\\t\\n\\u000b\\f\\r\\\"\\\\/\u{7f}é\"";
+        assert_eq!(out, format!("{{{literal}:{literal}}}"));
+    }
+
+    #[test]
     fn parse_scalars_are_preserved_as_raw_tokens() {
         assert_eq!(Json::parse("true").unwrap(), Json::Raw("true".into()));
         assert_eq!(Json::parse("false").unwrap(), Json::Raw("false".into()));
@@ -635,6 +836,28 @@ mod tests {
         assert_eq!(Json::parse("  42 ").unwrap(), Json::Raw("42".into()));
         assert_eq!(Json::parse("-3.5e10").unwrap(), Json::Raw("-3.5e10".into()));
         assert_eq!(Json::parse(r#""hi""#).unwrap(), Json::Str("hi".into()));
+    }
+
+    #[test]
+    fn a_wide_object_keeps_its_order_and_its_last_duplicates() {
+        let member = |i: usize, v: usize| format!(r#""k{i}":{v}"#);
+        let mut text: Vec<_> = (0..100).map(|i| member(i, i)).collect();
+        // One duplicate from before the object was indexed, and one from after.
+        text.extend([member(3, 1000), member(70, 2000), member(100, 100)]);
+        let Json::Obj(members) = Json::parse(&format!("{{{}}}", text.join(","))).unwrap() else {
+            panic!("not an object")
+        };
+        let expected: Vec<_> = (0..=100)
+            .map(|i| {
+                let v = match i {
+                    3 => 1000,
+                    70 => 2000,
+                    _ => i,
+                };
+                (format!("k{i}"), Json::Raw(v.to_string()))
+            })
+            .collect();
+        assert_eq!(members, expected);
     }
 
     #[test]

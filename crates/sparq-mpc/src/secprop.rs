@@ -7,17 +7,24 @@
 //! [`sparq_secprop_vocab`] leaf (issues #3275 + #6186; design record
 //! `research/security-properties-ontology-design.md` §5c).
 //!
-//! ## Why a LEVEL and not just an assumption (#6186)
+//! ## A LEVEL and an assumption (#6186, #3610)
 //!
-//! [`sparq_secprop_vocab::SECX_ASSUMPTION`] is human-facing **provenance**: the
-//! shared N3 admissibility reasoner (`sparq_trust::admissibility`) keys strictly on
-//! `(dimension, level)` through `secx:overDimension` + `secx:atLeast`, so an
-//! `secx:assumption secx:SemiHonest` triple alone can never be discharged by an ODRL
-//! preference. Each block in the graph therefore carries **both**: the `secx:level`
-//! on one of the two ordered MPC dimensions
-//! ([`sparq_secprop_vocab::SECX_ADVERSARY_MODEL`],
-//! [`sparq_secprop_vocab::SECX_CORRUPTION_THRESHOLD`]) that the reasoner reads, and
-//! the `secx:assumption` a human reads.
+//! Each block in the graph carries **both** forms, because an ODRL preference can ask
+//! two different questions, answered by the shared N3 admissibility reasoner
+//! (`sparq_trust::admissibility`):
+//!
+//! - "at least this strong" (`secx:requires… gteq <level>`) reads the `secx:level` on
+//!   one of the two ordered MPC dimensions
+//!   ([`sparq_secprop_vocab::SECX_ADVERSARY_MODEL`],
+//!   [`sparq_secprop_vocab::SECX_CORRUPTION_THRESHOLD`]);
+//! - "must not rest on this" (`secx:forbidsAssumption eq <assumption>`) reads
+//!   [`sparq_secprop_vocab::SECX_ASSUMPTION`] and
+//!   [`sparq_secprop_vocab::SECX_DOES_NOT_ASSUME`].
+//!
+//! Every protocol below records `secx:SemiHonest` and `secx:HonestMajority` as
+//! assumptions, so forbidding either one excludes all of them. No protocol carries a
+//! `secx:doesNotAssume` statement, so forbidding any other assumption excludes them
+//! too: the reasoner refuses a method whose annotations do not mention the assumption.
 //!
 //! The exclusion itself is **not** recomputed here. [`annotations_n3`] hands the
 //! graph to `sparq_trust::admissible`, which is the one reasoner: a preference
@@ -63,6 +70,9 @@ pub const AUTH_COMPARE_V1: &str = "https://sparq.dev/ns/mpc#auth-compare-v1";
 /// `mpc:auth-disclose-threshold-v1` — the experimental IT-MAC threshold disclosure
 /// ([`crate::auth_disclose`]).
 pub const AUTH_DISCLOSE_THRESHOLD_V1: &str = "https://sparq.dev/ns/mpc#auth-disclose-threshold-v1";
+/// `mpc:auth-join-v1` — the IT-MAC equality test and hidden-value joins
+/// ([`crate::auth_join`]).
+pub const AUTH_JOIN_V1: &str = "https://sparq.dev/ns/mpc#auth-join-v1";
 /// `mpc:federated-pipeline-v1` — the end-to-end federated driver
 /// ([`crate::pipeline`]).
 pub const FEDERATED_PIPELINE_V1: &str = "https://sparq.dev/ns/mpc#federated-pipeline-v1";
@@ -75,6 +85,7 @@ pub const ANNOTATED_PROTOCOLS: &[&str] = &[
     HIDDEN_VALUE_JOIN_V1,
     AUTH_COMPARE_V1,
     AUTH_DISCLOSE_THRESHOLD_V1,
+    AUTH_JOIN_V1,
     FEDERATED_PIPELINE_V1,
 ];
 

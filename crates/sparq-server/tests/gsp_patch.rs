@@ -223,6 +223,41 @@ async fn sparql_update_patch_named_with_in_body_using_conflicts() {
     assert_eq!(resp.status(), 400);
 }
 
+/// `MOVE` has no WHERE clause to scope to the patched graph. It is refused and drops nothing.
+#[tokio::test]
+async fn sparql_update_patch_named_refuses_a_graph_move() {
+    let base = spawn().await;
+    let c = client();
+    let ask = |g: &str| format!("ASK {{ GRAPH <{g}> {{ <http://ex/s> ?p ?o }} }}");
+    let seed = "INSERT DATA { GRAPH <http://ex/a> { <http://ex/s> <http://ex/p> 1 } \
+                GRAPH <http://ex/b> { <http://ex/s> <http://ex/p> 2 } }";
+    let resp = c
+        .post(format!("{base}/sparql"))
+        .header("content-type", "application/sparql-update")
+        .body(seed)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+    let resp = c
+        .patch(format!("{base}/sparql/graph?graph=http://ex/g"))
+        .header("content-type", "application/sparql-update")
+        .body("MOVE <http://ex/a> TO <http://ex/b>")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    for g in ["http://ex/a", "http://ex/b"] {
+        let resp = c
+            .get(format!("{base}/sparql"))
+            .query(&[("query", ask(g))])
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.text().await.unwrap().contains("true"), "{g}");
+    }
+}
+
 /// An unsupported PATCH body Content-Type is a 415.
 #[tokio::test]
 async fn patch_unsupported_content_type_is_415() {
@@ -444,4 +479,27 @@ async fn n3_patch_no_patch_resource_is_400() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 400);
+}
+
+/// An N3 Patch whose terms expand out of proportion to its size, or that nests triple terms too deeply,
+/// is a 400, and the server goes on answering. Reading it would abort the process.
+#[cfg(feature = "n3-patch")]
+#[tokio::test]
+async fn n3_patch_that_expands_or_nests_too_far_is_400_and_the_server_keeps_serving() {
+    let base = spawn_with(ServerConfig { n3_patch: true, ..ServerConfig::default() }).await;
+    let patch = |prefix: &str, objects: &str| {
+        format!(
+            "@prefix solid: <http://www.w3.org/ns/solid/terms#> . @prefix p: <{prefix}> . \
+             _:r a solid:InsertDeletePatch ; solid:inserts {{ p:s p:p {objects} 1 . }} ."
+        )
+    };
+    let send = |body: String| {
+        client().patch(format!("{base}/sparql/graph?graph=http://ex/g")).header("content-type", "text/n3").body(body).send()
+    };
+    let long = format!("http://ex/{}", "x".repeat(20_000));
+    let nested = format!("{}1{} , ", "<<( <a:s> <a:p> ".repeat(20_000), " )>>".repeat(20_000));
+    assert_eq!(send(patch(&long, &"p:o , ".repeat(100_000))).await.unwrap().status(), 400);
+    assert_eq!(send(patch("http://ex/", &nested)).await.unwrap().status(), 400);
+    let done = send(patch("http://ex/", "p:o , ")).await.unwrap().status();
+    assert!(done.is_success(), "{done}");
 }

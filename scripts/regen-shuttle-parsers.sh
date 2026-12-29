@@ -7,7 +7,8 @@
 # tests/provenance_drift.rs test keeps them from drifting apart.
 #
 # The grammar in crates/sparq-shaclc/grammar/ is the source; rdf-shuttle supplies
-# the generator. Edit the grammar there, then run this script.
+# the generator, with grammar/gen-rs.patch applied until the change is upstream.
+# Edit the grammar there, then run this script.
 #
 # usage: scripts/regen-shuttle-parsers.sh [rdf-shuttle repository, path or URL]
 #   (default: https://github.com/jeswr/rdf-shuttle.git; always works on a fresh clone)
@@ -23,6 +24,8 @@ CRATE=crates/sparq-shaclc
 GRAMMAR="$CRATE/grammar/shaclc12ext.shuttle"
 GEN="$SHUTTLE/packages/gen-rs/src/cli.js"
 
+git -C "$SHUTTLE" apply "$PWD/$CRATE/grammar/gen-rs.patch"
+
 node "$GEN" "$GRAMMAR" -o "$CRATE/src/raw/shaclc12.rs" --profile rdf12
 node "$GEN" "$GRAMMAR" -o "$CRATE/src/raw/shaclc12ext.rs" --profile rdf12,ext
 
@@ -33,7 +36,8 @@ cat > "$CRATE/src/provenance.rs" <<EOF
 //! DO NOT EDIT by hand: regenerate alongside the artifacts in \`src/raw/\`.
 
 /// The \`jeswr/rdf-shuttle\` commit whose \`gen-rs\` backend generated the
-/// artifacts in \`src/raw/\` from the grammar in \`grammar/\`.
+/// artifacts in \`src/raw/\` from the grammar in \`grammar/\`, with
+/// \`grammar/gen-rs.patch\` applied.
 pub const RDF_SHUTTLE_COMMIT: &str = "$COMMIT";
 
 /// SHA-256 of \`grammar/shaclc12ext.shuttle\` at generation time.

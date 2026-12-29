@@ -16,8 +16,8 @@
 //!
 //! ## FIPS posture (CR-G4)
 //!
-//! This crate's cryptography (Shamir secret sharing + a CSPRNG masking seam over
-//! the BN254 scalar field, reusing the `sparq-zk` primitives) is **not**
+//! This crate's cryptography (Shamir secret sharing over the prime field of
+//! `2^61 − 1`, and a CSPRNG masking seam) is **not**
 //! FIPS-approved and is **not** inside any FIPS 140-3 / CMVP-validated module.
 //! sparq makes **no FIPS claim and no CMVP claim**. The crate is `publish =
 //! false`, native-only, and not in the default dependency graph, so a
@@ -32,8 +32,10 @@
 //! **invariant** to the two open design forks (architecture §5.2):
 //!
 //! - **Q1 (research risk):** verifying a holder's BBS+/EdDSA signature over a
-//!   *secret-shared* witness inside a collaborative proof is unsolved in the
-//!   literature — "the join nobody has built". See [`proof`].
+//!   *secret-shared* witness inside a collaborative proof. We know of no published
+//!   construction. Each holder can compute its own part of the witness locally, which
+//!   may make this easier than it sounds; no cryptographer has confirmed that. See
+//!   [`proof`].
 //! - **Q2 (trust model):** honest-majority vs dishonest-majority reshapes the
 //!   whole MPC primitive choice. See [`backend`].
 //!
@@ -84,14 +86,21 @@
 //!   whose compare-exchange access pattern is data-independent — the obliviousness
 //!   substrate). DISTINCT / ORDER BY / GROUP BY-over-hidden / MIN-MAX /
 //!   OPTIONAL-MINUS / the set-returning oblivious-join output path / ~linear joins
-//!   all reduce to it. The disclosed-key sort is sound; the secret-key comparator
-//!   is honestly gated on degree reduction (no fake secure comparison). See the
-//!   module docs for the per-primitive security/leakage statement.
+//!   all reduce to it. See the module docs for the per-primitive security/leakage
+//!   statement.
+//! - [`shared_table`] / [`sort_merge_join`] — oblivious sort by a shared key, oblivious
+//!   compaction, and unique-key (inner and outer), semi, anti and COUNT/SUM joins of
+//!   secret-shared tables. Honest-majority, semi-honest.
 //! - [`proof`] — **(§4.3 step 5; §4.4; §5.1 hard dependency; §5.2 Q1)** The
 //!   [`CollaborativeProof`] / [`Attestation`] boundary that will emit the ZKP
 //!   that the result is correct AND issuer-attested. Interface + doc; impl
 //!   gated on the ZK-foundation remediation (#3 issuer-sig / #4 replay / #5/#6
 //!   FILTER-binding / #8/#9 attribution / #12 revocation) and on Q1.
+//! - [`signed_outcome`] — each holder signs a commitment to its private inputs before
+//!   the run, and all holders sign the outcome. Evidence for an audit, not a proof.
+//! - [`wan`] — picks a comparison protocol by network. [`low_round`] has the ones with few
+//!   rounds, and [`text_match`] and [`text_regex`] use them to search a secret text for fixed
+//!   strings and regular expressions.
 //! - [`partial`] — shared value types crossing module boundaries
 //!   ([`PartialResult`], [`HolderId`], [`MpcError`]). No crypto.
 //!
@@ -159,6 +168,14 @@ pub mod auth_compare;
 // module docs' "Security tier". The entry point keeps the name
 // `experimental_tamper_evident_disclose_threshold_verdict` for that reason.
 pub mod auth_disclose;
+// The IT-MAC twins of the equality test and the hidden-value joins (sq-km34.5): every key,
+// mask, payload limb and product carries a MAC, and nothing is opened before a check has
+// covered it and both operands of every multiplication so far. Trusted-dealer model, not
+// externally reviewed: see the module docs' "Security tier".
+pub mod auth_join;
+// The MAC session without a trusted dealer: joint key, masks and shuffle, and inputs shared by
+// their owners (sq-km34, #3534). Not externally reviewed: see the module docs.
+pub mod joint_mac;
 // sq-sxm: the (security model × N × query class) benchmark MATRIX
 // harness + its deterministic communication/round/multiplication counter — the
 // IN-PROCESS counting tier (Tier 1). New modules, isolated from the protocol
@@ -191,10 +208,8 @@ pub mod bounded_path;
 // reconstructed. Honest-majority / semi-honest only. See the module docs.
 pub mod field;
 // sq-py8h.4: hidden-key endpoint DISTINCT — collapse duplicate SECRET
-// endpoint pairs (both endpoints private keys) via the secret-control oblivious sort
-// (SortingNetwork compare-exchange decided by a never-opened secure comparator +
-// arithmetic conditional swap) + adjacent-equality scan (secret keep-bit) +
-// oblivious compaction (oblivious_set_output). The gated sub-piece of the bounded
+// endpoint pairs (both endpoints private keys) on shared keys and shared terms: oblivious
+// sort + adjacent-equality scan (secret keep-bit) + oblivious output. The gated sub-piece of the bounded
 // property-path operator; needs the now-landed secure comparator (sq-rrz4) + degree
 // reduction (sq-dvuc). Honest-majority / semi-honest only. See the module docs.
 pub mod hidden_distinct;
@@ -224,21 +239,18 @@ pub mod proof;
 // SCOPING + LAYOUT ONLY: still hard-gated on the ZK foundation (§5.1), and
 // `proof.rs` stays an honest `NotYetImplemented`.
 pub mod federated_binding;
+// #7380: input commitments that every holder signs, and an outcome signed over them.
+pub mod signed_outcome;
 // #3275 / #6186: the per-protocol security-properties annotation graph. Each
 // protocol's trust model as `secx:property`/`secx:level` claims on the ordered
 // `secx:AdversaryModel` / `secx:CorruptionThreshold` dimensions, so a preference
 // requiring malicious / dishonest-majority security is discharged by the SHARED N3
-// admissibility reasoner (`sparq_trust::admissible`) rather than resting on the
-// inert `secx:assumption` provenance. Behind the default-OFF `secprop-annotations`
+// admissibility reasoner (`sparq_trust::admissible`). Behind the default-OFF `secprop-annotations`
 // feature; pure `const &str` + Turtle data over the zero-dependency
 // `sparq-secprop-vocab` leaf. NO protocol is annotated `secx:Malicious` — the
 // module docs give the honesty rules.
 #[cfg(feature = "secprop-annotations")]
 pub mod secprop;
-// sq-it50: the owned ChaCha20 CSPRNG backing SecureRng — private
-// implementation detail (not a public API), so its key schedule can be
-// ZeroizeOnDrop-scrubbed (which ecosystem rand_chacha cannot do from our side).
-mod chacha;
 // #4129: the commit-then-reveal public coin behind the batched MAC check.
 mod coin;
 // sq-1vt: the CSPRNG masking seam (production SecureRng + test-only
@@ -248,8 +260,8 @@ pub mod rng;
 // randomness QUALITY (CSPRNG); this fixes WHO draws it — the contract a PRSS /
 // honest-majority coin-toss / dealer-less VSS source must satisfy to replace the
 // single-trusted-dealer simulation. `ShamirDealer` reports
-// `RandomnessModel::TrustedDealerSim`; `crate::prss` is the first dealer-less
-// GENERATOR behind it. NO variant is `deployable()` — acceptance stays fail-closed.
+// `RandomnessModel::TrustedDealerSim`; `crate::prss` and `crate::coin_toss` are the
+// dealer-less sources behind it. NO variant is `deployable()` — acceptance stays fail-closed.
 // See research/mpc-distributed-randomness-design.md.
 pub mod randomness;
 // sq-yyro follow-on (#3531): PRSS — replicated-PRF pseudo-random secret
@@ -259,6 +271,11 @@ pub mod randomness;
 // real; the SETUP is a simulated one-time trusted setup, dealer-less VSS is still
 // refused, and the source is still NOT `deployable()`. See the module docs.
 pub mod prss;
+// #3533 / #3532: checked sharing of a holder's own input without a trusted dealer, and the
+// randomness source built on it, for any party count. See the module docs for what each
+// step rests on.
+pub mod coin_toss;
+mod vss;
 // sq-m34i (MPC WI-1): Reed-Solomon consistency-checked + robust
 // (Berlekamp-Welch) reconstruction over Fp — detect-and-abort / correct tampered
 // shares when redundancy is present. Addresses malicious-security gap (D) for share
@@ -270,8 +287,8 @@ pub mod shamir;
 // (ORQ SOSP'25). DISTINCT / ORDER BY / GROUP BY-over-hidden / MIN-MAX /
 // OPTIONAL-MINUS / the set-returning oblivious-join output path / ~linear joins
 // all reduce to it. The shuffle is sound today; the sort NETWORK + its
-// data-independent access pattern (the substrate) are sound, with the secret-key
-// comparator honestly gated on degree reduction. See the module docs.
+// data-independent access pattern (the substrate) are sound; `shared_table` sorts by a
+// shared key on top of them. See the module docs.
 pub mod oblivious;
 // sq-jnkm: oblivious result-size protection + match-bit aggregation
 // output path for SET-returning hidden joins, built on the sq-18lk shuffle
@@ -282,6 +299,13 @@ pub mod oblivious;
 // secret keys WITHOUT opening it is honestly gated on secure-compare
 // (sq-rrz4/sq-dvuc). See the module docs for the residual-leakage statement.
 pub mod oblivious_join;
+// #2990: a noised output size with a privacy budget per relying party, on top of
+// `oblivious_join`.
+pub mod dp;
+// #2991 / #2988: oblivious sort and compaction of secret-shared rows by a shared
+// key, and the sort-merge joins built on them.
+pub mod shared_table;
+pub mod sort_merge_join;
 // sq-tg6b: the NETWORK tier of the MPC benchmark matrix. `transport`
 // is the REAL multi-process loopback transport (Tier 2) — each party is its own
 // PROCESS exchanging the actual protocol messages over a socket, so wall-clock
@@ -293,6 +317,13 @@ pub mod oblivious_join;
 // wasm-exclusion invariant is preserved (only std::net / std::io / std::process).
 pub mod netprofiles;
 pub mod transport;
+// The dealer-free three-party engine for sums over joins; see its module documentation.
+pub mod three_party;
+// Comparisons in few rounds, the choice between them by network, and text tests on top.
+pub mod low_round;
+pub mod text_match;
+pub mod text_regex;
+pub mod wan;
 
 // sq-nuok: adversarial-share negative suite + 'no fake crypto' stub
 // gate. Test-only; compiled only under `cfg(test)` so it can drive the seedable
@@ -343,7 +374,8 @@ pub use backend::{
 pub use batched::{per_row_sum, BatchedAuthShares, BatchedShares, RowBinding};
 // sq-sxm: the benchmark-matrix harness surface (in-process counting tier).
 pub use bench::{
-    cell, run_matrix, CellSecurity, MatrixCell, MatrixResults, QueryClass, DEFAULT_PARTIES,
+    cell, run_matrix, tamper_evident_cell, CellSecurity, Integrity, MatrixCell, MatrixResults,
+    ModelledNetworkTime, QueryClass, DEFAULT_NETWORKS, DEFAULT_PARTIES,
 };
 // sq-py8h.1: the disclosed-key bounded property-path surface.
 pub use bounded_path::{
@@ -352,6 +384,7 @@ pub use bounded_path::{
 };
 // sq-py8h.2: the HIDDEN-intermediate exactly-`k` chain surface (the
 // cryptographic regime — intermediate node-sets never opened).
+pub use hidden_path::fixed_schedule::eval_bounded_path_fixed_schedule;
 pub use hidden_path::{
     eval_bounded_path_hidden, eval_bounded_path_hidden_slots, eval_bounded_path_hidden_with_widths,
     eval_exact_k_chain_hidden, eval_exact_k_chain_hidden_slots,
@@ -381,41 +414,65 @@ pub use hidden_path::planner::{
 // = 2^20` (the `DECOMP_*` constants, retained for the authenticated (tamper-evident)
 // twin / tests).
 pub use compare::{
-    disclose_threshold_verdict, open_verdict, secure_equal_to_bit, secure_greater_than,
-    secure_threshold, COMPARE_BITS, COMPARE_MAX_EXCLUSIVE, DECOMP_MASK_BITS,
-    DECOMP_STAT_SECURITY_BITS, DECOMP_VALUE_BITS, DECOMP_VALUE_MAX_EXCLUSIVE, RABBIT_MASK_BITS,
-    RABBIT_VALUE_BITS, RABBIT_VALUE_MAX_EXCLUSIVE,
+    disclose_threshold_verdict, disclose_threshold_verdict_through, open_verdict,
+    secure_equal_to_bit, secure_greater_than, secure_threshold, COMPARE_BITS,
+    COMPARE_MAX_EXCLUSIVE, DECOMP_MASK_BITS, DECOMP_STAT_SECURITY_BITS, DECOMP_VALUE_BITS,
+    DECOMP_VALUE_MAX_EXCLUSIVE, RABBIT_MASK_BITS, RABBIT_VALUE_BITS, RABBIT_VALUE_MAX_EXCLUSIVE,
 };
 // sq-ka8m: the tamper-evident (honest-majority, with-abort) comparison
 // surface — IT-MAC-carried decompose+compare chain, verdict MAC-checked before open.
 // The names do not claim the malicious tier: the guarantee is stated in the
 // trusted-dealer model and is not externally reviewed (see the module docs).
 pub use auth_compare::{
-    experimental_tamper_evident_greater_than, experimental_tamper_evident_threshold,
+    experimental_tamper_evident_greater_than, experimental_tamper_evident_greater_than_through,
+    experimental_tamper_evident_threshold, experimental_tamper_evident_threshold_through,
     open_auth_verdict,
 };
 // sq-6fv7: the IT-MAC-hardened disclose path over an EXISTING sum — the
 // three decomposition opens (a², c=sum+r, verdict) routed through the MAC-check.
 // Named like the `auth_compare` pair, for the same reason.
-pub use auth_disclose::experimental_tamper_evident_disclose_threshold_verdict;
+pub use auth_disclose::{
+    experimental_tamper_evident_disclose_threshold_verdict,
+    experimental_tamper_evident_disclose_threshold_verdict_through,
+};
+// The checked equality test and hidden-value joins, named for the same reason.
+pub use auth_join::{
+    experimental_tamper_evident_batched_join, experimental_tamper_evident_batched_join_through,
+    experimental_tamper_evident_equal, experimental_tamper_evident_equal_through,
+    experimental_tamper_evident_fully_oblivious_batched_join,
+    experimental_tamper_evident_fully_oblivious_batched_join_through,
+};
 pub use field::Fp;
 pub use holder::{Holder, HolderResult};
 pub use join::{
     BatchedHiddenInput, BatchedJoinOutput, DisclosedKeyJoin, GlobalJoin, HiddenValueJoin, JoinPlan,
 };
-pub use metrics::{CommCounter, FIELD_BYTES};
+pub use metrics::{CommCounter, COIN_BYTES_PER_PARTY, FIELD_BYTES};
 pub use oblivious::{
     rerandomise_sharings, sample_random_permutation, shuffle, sort_by, sort_with_keys,
     AccessPattern, Comparator, SecretColumn, ShuffleCost, SortByResult, SortCost,
     SortWithKeysResult, SortingNetwork, Switch, WaksmanNetwork, MAX_NETWORK_WIDTH,
 };
 pub use partial::{HolderId, MpcError, PartialResult};
+pub use shared_table::{
+    CircuitStep, Compacted, KeyedRow, KeyedTable, SharedTable, TableCircuit, MAX_TABLE_CELLS,
+    MAX_TABLE_ROWS,
+};
+pub use sort_merge_join::Aggregate;
 // sq-dl81: the collision-resistant Term->Fp join-key encoder surface.
 pub use term_encode::{encode_term, Collision, EncodeError, KeyEncoder, DOMAIN_TAG};
 // sq-6y92: the federated-pipeline driver surface (architecture §4.3).
 pub use pipeline::{
-    federation_holder_id, run_federated, FederatedQuery, FederatedResponse, Flatmate,
-    OperatorRouting, Routing,
+    audit_signed_response, federated_routing, federation_holder_id, run_federated,
+    run_federated_signed, run_federated_through, run_federated_with, signed_run_terms,
+    verify_signed_response, FederatedQuery, FederatedResponse, Flatmate, OperatorRouting, Routing,
+    SignedFederatedResponse, FEDERATED_PRIVATE_INPUT,
+};
+// #7380: signed input commitments. Evidence for an audit, not a proof (module docs).
+pub use signed_outcome::{
+    accept_commitments, commit_inputs, query_digest, result_digest, statement_digest,
+    AcceptedCommitments, HolderPublicKey, HolderSigningKey, InputOpening, OutcomeSignature,
+    RunTerms, SignedCommitment, SignedOutcome,
 };
 pub use proof::{Attestation, CollaborativeProof, ProofStatement};
 // sq-34ml: the M4-v1 out-of-circuit freshness/replay binding + the
@@ -434,8 +491,14 @@ pub use oblivious_join::{
     MAX_OUTPUT_BOUND, MAX_PAYLOAD_ARITY, MAX_PAYLOAD_TERM_BYTES,
     MAX_SLOT_LIMBS, MAX_SLOT_WORK,
 };
+pub use dp::{
+    dp_join_output, dp_join_output_through, dp_set_output_to_recipient,
+    dp_set_output_to_recipient_through, BitProofCost, BudgetAccount, BudgetLedger, DpOutputCost,
+    DpParams, DpRelease, FixedReleases, Ratio, MAX_FIXED_RELEASES, MAX_NOISE_SHIFT,
+};
 pub use rng::{MpcRng, SecureRng};
 // sq-yyro: the dealer-less correlated-randomness seam surface.
+pub use coin_toss::CoinTossRandomness;
 pub use randomness::{DistributedRandomness, RandomnessModel};
 pub use robust::{
     reconstruct_robust, reconstruct_robust_attributed, reconstruct_strict, RobustReconstruction,
@@ -446,6 +509,7 @@ pub use shamir::{MacSession, ShamirBackend, Share};
 // sq-tg6b: the network-tier surface — the real loopback transport
 // (Tier 2) and the tc/netem LAN/WAN profiles (Tier 3, privilege-gated).
 pub use netprofiles::NetemProfile;
+pub use wan::{ComparisonFamily, ThresholdProtocol};
 pub use transport::{
     run_cell_networked, Channel, Coordinator, Message, NetworkCell, PublicPermutation, StepCode,
 };

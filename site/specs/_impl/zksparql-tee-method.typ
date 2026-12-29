@@ -240,7 +240,7 @@ The `attested.rs` tests use the test chain, test keys and local request structur
 === From the implementation status section of the TEE method
 
 This non-normative section covers both platforms on 16 December 2026 (`4b18f3d58`).
-Table 4 of the method distinguishes the two registered suites from local support.
+Table 4 of the method lists the two registered suites. The table below also covers local support.
 
 #table(
   columns: (2fr, 2.8fr),
@@ -284,7 +284,7 @@ Table 4 of the method distinguishes the two registered suites from local support
     `verify_attested`.],
 )
 
-Table 10. TEE entry points and local operations.
+TEE entry points and local operations.
 
 *Answers adapter.* On both platforms `TeeAttestation` uses the SHA-256 digest of
 its canonical request RDF as the guest nonce. Its JSON proof wraps the journal
@@ -330,7 +330,11 @@ image (#link("../zksparql-tee-method/#req-tee-5")[TEE-5],
 #link("../zksparql-tee-method/#req-tee-36")[TEE-36] and
 #link("../zksparql-tee-method/#req-tee-37")[TEE-37] lie outside the fixture evidence.
 The same applies to concurrent acceptance across instances and restart persistence
-(STORE, #link("../zksparql-answers/#prem-store")[premises of the main specification]).
+(STORE, #link("../zksparql-answers/#prem-store")[premises of Answers]).
+
+At `3ecb1ba21` (not merged) the method uses `urn:sparq:vcq:method:tee-attestation:v2`. The evaluator builds the credential graphs and the
+issuer graph of #link("../zksparql-zkvm-method/#sec-zkvm-dataset")[the zkVM dataset section] and frames the string of
+#link("../zksparql-zkvm-method/#req-zkvm-15")[ZKVM-15] step 3. It admits `GRAPH` over both.
 
 At `4b18f3d58`, `site/public/ns/vcq/vectors/index.json` lists P1, P2,
 the negative cases and the further cases as unpublished.

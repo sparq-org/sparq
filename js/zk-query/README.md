@@ -68,12 +68,15 @@ private witnesses, and the circuit computes the signed digest and verifies
 the signature. Revealed mode changes the request digest and uses the same
 catalogue plan and key. The verifier reconstructs the mode from its stored request.
 In revealed mode the presentation carries `signatureMode: 0` and one
-`revealedSignatures` entry per credential in slot order. Each entry contains a
+`revealedSignatures` entry per credential in slot order. Each entry names its
+`securingMechanism`, `cryptosuite` and `verificationMethod`, then contains a
 32-byte signed digest word (`message`), the signer's compressed `publicKey` and
 the issuer Schnorr `signatureHex`, all in hex. These disclosures link repeated
-presentations of the same credential. The verifier checks the signatures and
-trusted keys before proof verification. The circuit binds the disclosed digest
-and key encodings to the credential openings and the verifier's issuer root.
+presentations of the same credential. The verifier takes each issuer from the
+`trustMembers` entry with that verification method and refuses a record whose
+key or suite disagrees. It checks the signatures before proof verification. The
+circuit binds the disclosed digest, key, verification method and issuer to the
+opening in the same slot and to the verifier's issuer root.
 Hidden presentations carry `signatureMode: 1`. Credential openings, presentation
 salts and query traces are private in both modes.
 
@@ -85,10 +88,21 @@ secret material for the suite's key derivation. `issuerKeygen()` takes no seed.
 issuance entry point and refuses production issuer objects. Ordinary `issue`
 draws a fresh platform-CSPRNG salt and refuses an issuance seed.
 
-`status`, when supplied to issuance, is `{ proofConfigNQuads }`: the exact Data
-Integrity proof configuration, including the suite declaration, with optional
-creation and verification-method metadata. Omission selects the suite-only
-configuration. This argument is a configuration carrier, not status enforcement.
+Issuance requires `status`, `{ proofConfigNQuads }`: the complete Data Integrity
+proof configuration. It has exactly these statements about one blank node, with an
+optional `<http://purl.org/dc/terms/created>` statement whose `xsd:dateTime` literal
+has a time zone:
+
+```turtle
+_:proof <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://w3id.org/security#DataIntegrityProof> .
+_:proof <https://w3id.org/security#cryptosuite> "schnorr-poseidon2-merkle-2026"^^<https://w3id.org/security#cryptosuiteString> .
+_:proof <https://w3id.org/security#proofPurpose> <https://w3id.org/security#assertionMethod> .
+_:proof <https://w3id.org/security#verificationMethod> <https://issuer.example/#key> .
+```
+
+Issuance and proving refuse a missing configuration, any other statement and a graph
+literal with a control character (except line feed and carriage return), U+FFFE or
+U+FFFF. This argument is a configuration carrier, not status enforcement.
 
 ### Credential envelope
 
@@ -319,6 +333,7 @@ Bounds flatten as credential, quad and row limits.
 - `parameters: [TermCell; length]`
 - `indices: [u32; length]`
 - `result: bool`
+- `result_digest: [u8; length]`
 - `issuer_root: Field`
 - `issuer_depth: u32`
 - `holder_required: bool`
@@ -337,6 +352,8 @@ Bounds flatten as credential, quad and row limits.
 - `revealed_count: u32`
 - `revealed_messages: [Field; length]`
 - `revealed_keys: [Field; length]`
+- `revealed_methods: [Field; length]`
+- `revealed_issuers: [Field; length]`
 - `statement_binding: Field`
 
 Cell field order: `bound`, `kind`, `enc`, `key_class`, `key`, `dt`, `lang`, `scope`.

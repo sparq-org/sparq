@@ -111,6 +111,7 @@ impl Authority {
             sparq_zkrdf::Profile::Ask => Key::Bbs,
             sparq_zkrdf::Profile::AskV3 => Key::BbsAskV3,
             sparq_zkrdf::Profile::Matches => Key::BbsMatches,
+            sparq_zkrdf::Profile::TypedMatches => Key::BbsTypedMatches,
         };
         let (verification_method, key) = match method {
             Method::Full => (
@@ -166,10 +167,10 @@ impl Authority {
                 .zkrdf
                 .push(profile.issue(&self.zkrdf, &text).expect("issues")),
             Method::Circuit => {
-                let config = format!(
-                    "_:proof <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n\
-                     _:proof <https://w3id.org/security#verificationMethod> <{}> .\n",
-                    CIRCUIT_VM
+                let config = sparq_merkle_suite::configuration(
+                    sparq_merkle_suite::poseidon::SCHNORR_POSEIDON2_MERKLE_2026,
+                    &oxrdf::NamedNode::new_unchecked(CIRCUIT_VM),
+                    None,
                 );
                 let mut seed = [0; 32];
                 OsRng.fill_bytes(&mut seed);

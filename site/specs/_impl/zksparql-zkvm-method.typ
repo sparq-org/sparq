@@ -161,6 +161,10 @@ Guest approval cases include the following.
 - *Result table.* An unordered SELECT with one variable and one solution that binds a
   blank node: the result table `_:row0 t:type t:Row`, `_:value0 t:type t:Value` and
   `_:row0 t:column0 _:value0`, and the cell `_:c14n1`.
+- *Credential and issuer graphs.* Two credentials of two issuers, each with one triple of
+  the predicate `<urn:ex:p>`: `SELECT ?g ?i WHERE { GRAPH ?g { ?s <urn:ex:p> ?o } GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer ?i } }`
+  gives two rows with distinct blank nodes and the issuer of each row, and
+  `ASK { ?g vcq:verifiedIssuer ?i }` returns false.
 - *Merkle timezone grammar.* With the Merkle suite, an ASK whose `FILTER` compares a
   credential value `"2000-02-29T00:00:00+05:30"^^xsd:dateTime` by `=` with the constant
   `"2000-02-29T00:00:00Z05:30"^^xsd:dateTime`, which is ill-typed under the timezone grammar
@@ -206,11 +210,11 @@ ML-DSA-44, ES256, ECDSA SD (`ecdsa-sd-2023`) and baseline BBS (`bbs-2023`).
 They stop at journal production. The recorded SELECT receipt belongs to an earlier
 image. Guest approval remains pending.
 
-=== From Appendix B of the zkVM method: implementation status <impl-zkvm-status>
+=== Implementation status of the zkVM method <impl-zkvm-status>
 
-Table 14 covers sparq on 16 December 2026 (`4b18f3d58`). For ECDSA SD and baseline BBS,
+The following table covers sparq on 16 December 2026 (`4b18f3d58`). For ECDSA SD and baseline BBS,
 private evaluation verifies the issuer’s original proof, the base proof (#link("../zksparql-answers/#req-vcq-iss-1")[VCQ-ISS-1]).
-Disclosed development replay verifies derived views. For ECDSA SD, evidence covers
+Native development replay verifies derived views. Under the current definitions, BBS uses hidden mode and the other suites use revealed mode. For ECDSA SD, evidence covers
 contained positive ASK answered `true`. The other six suites give exact answers.
 
 #table(
@@ -235,7 +239,7 @@ following cases by operation.
 - `Supports`: a failure at step 8 for each rule of
   #link("../zksparql-zkvm-method/#req-zkvm-4")[ZKVM-4] (node count, with the normalized
   initial join and transparent ToList and ToMultiSet, capacities of aggregate domains,
-  statically empty patterns, and the path restriction on the query as written:
+  statically empty patterns, `GRAPH` together with `EXISTS`, and the path restriction on the query as written:
   `ASK { ?s <urn:p>*/<urn:q> ?o }`), which Admit Proof Method Entry maps to
   `PROOF_METHOD_NOT_ADMITTED_ERROR`\; and `ok` for the control
   `ASK { ?s <urn:p>* ?v . ?v <urn:q> ?o }`.
@@ -261,7 +265,7 @@ At sparq revision `941bc2de2`:
 
 - The guest evaluates with the general SPARQL engine `sparq-engine`, which compares
   datatypes outside the set of #link("../zksparql-zkvm-method/#req-zkvm-36")[ZKVM-36]
-  (#link(<impl-answers-code-status>)[code status of the main specification]).
+  (#link(<impl-answers-code-status>)[code status of Answers]).
 - Guest conformance to #link("../zksparql-zkvm-method/#req-zkvm-24")[ZKVM-24],
   #link("../zksparql-zkvm-method/#req-zkvm-21")[ZKVM-21] and MRK-62 remains unestablished.
 - The host fixes one bound on the session cycle count per credential suite, which is one
@@ -269,6 +273,15 @@ At sparq revision `941bc2de2`:
   configuration with that suite.
 - Test coverage of `EncodeResult` and the normal-form test remains unestablished.
 
+Version 6 of the method is implemented at `ae013b892` (pull request 7565, not merged). Main implements the default graph of version 5. In `zk/sparql-evaluator/` at that revision:
+
+- `model/src/authenticated_rdf/dataset.rs` builds the input dataset of #link("../zksparql-zkvm-method/#sec-zkvm-dataset")[the dataset section] with the names of #link("../zksparql-zkvm-method/#req-zkvm-20")[ZKVM-20] and the labels of #link("../zksparql-zkvm-method/#req-zkvm-30")[ZKVM-30]. The tests `credential_graphs_can_be_named_and_enumerated`, `graph_names_are_not_nodes_of_a_credential`, `issuer_statements_inside_a_credential_are_not_issuer_links`, `duplicates_reject_and_shared_triples_collapse_in_the_default_graph` and `issuer_graph_does_not_use_the_credential_capacity` in `model/tests/authenticated_rdf_dataset.rs` cover it.
+- `check_dataset_query` refuses `DESCRIBE`, any `VERSION` other than `"1.2"`, `FROM`, `FROM NAMED`, `MINUS` inside `EXISTS` and `GRAPH` together with `EXISTS` from the query alone (#link("../zksparql-zkvm-method/#req-zkvm-4")[ZKVM-4]). Evaluation applies cases 2 and 10 of #link("../zksparql-zkvm-method/#req-zkvm-7")[ZKVM-7]. The tests `exists_is_admitted_only_when_no_blank_node_can_reach_it`, `minus_is_admitted_outside_exists_only` and `concatenation_never_uses_a_dataset_label` cover these rules.
+- The policy digest frames the version 6 string of #link("../zksparql-zkvm-method/#req-zkvm-15")[ZKVM-15] step 3. The version word 5 and the tags of #link("../zksparql-zkvm-method/#req-zkvm-15")[ZKVM-15], #link("../zksparql-zkvm-method/#req-zkvm-16")[ZKVM-16] and #link("../zksparql-zkvm-method/#req-zkvm-22")[ZKVM-22] are those of version 5. The commitment pinned in `signatures_and_commitments_use_the_appendix_a_text` (`model/tests/authenticated_rdf.rs`) was recomputed from the text of #link("../zksparql-zkvm-method/#req-zkvm-15")[ZKVM-15] and #link("../zksparql-zkvm-method/#req-zkvm-22")[ZKVM-22].
+- `ORDER BY` compares two blank nodes by their labels in the dataset, and rows that tie on every key keep the order of evaluation (#link("../zksparql-zkvm-method/#req-zkvm-6")[ZKVM-6]). The adapter `host/src/vcq.rs` refuses ordered SELECT requests.
+- The protocol host `host/src/vcq_authenticated.rs` names the mapping `urn:sparq:vcq:map:v5-verified-issuer-graphs`. It admits `GRAPH` only for requests that ask for credential named graphs.
+- The adapter in `proof-methods/answers` uses `urn:sparq:vcq:method:risc0-authenticated-rdf:v6` with a runner and `urn:sparq:vcq:method:development-replay:v6` without one.
+
 At `4b18f3d58`, the opt-in host control in `host/tests/vcq_authenticated_genuine.rs`
 covers concurrent use of one in-memory challenge store per case. Restart persistence
-lies outside that evidence (STORE, #link("../zksparql-answers/#prem-store")[premises of the main specification]).
+lies outside that evidence (STORE, #link("../zksparql-answers/#prem-store")[premises of Answers]).

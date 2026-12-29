@@ -86,7 +86,7 @@ This document adds:
 - triple terms as values, directional language strings, and the keywords `TripleTerm`,
   `reifierShape` and `reificationRequired` (@sec-rdf12);
 - four extensions, available in the extended profile only (@sec-extensions);
-- requirements for writers (@sec-writer).
+- requirements for writers (@sec-writer) and a nesting limit (@sec-reading).
 
 It differs from the Editor's Draft in seven further points:
 
@@ -96,7 +96,7 @@ It differs from the Editor's Draft in seven further points:
   table.header[Subject][Editor's Draft][This document],
   [Predeclared prefixes], [`rdf`, `rdfs`, `sh`, `xsd`], [also `owl`],
   [Characters], [`IRIREF` excludes `=`; names stop at U+FFFD],
-    [`IRIREF` and names as in RDF 1.2 Turtle],
+    [`IRIREF` and names as in RDF 1.2 Turtle, with the escape restrictions of SCE-DOC-3],
   [Ill-formed shapes], [a document that states one is not valid], [accepted (@sec-conformance)],
   [A bare IRI that means `sh:datatype`], [the datatypes supported by SPARQL 1.1],
     [the datatypes listed by RDF 1.2 Concepts (@sec-atoms)],
@@ -105,10 +105,14 @@ It differs from the Editor's Draft in seven further points:
   [Fragment of the base IRI], [not mentioned], [removed from the document IRI],
 )
 
-A document of the Editor's Draft is a document of both profiles here, provided its escapes
-denote characters (SCE-DOC-3). Given an absolute base IRI, it states the same triples except
-where one of the last four rows applies. The first of these four is deliberate: the datatypes
-that SPARQL 1.1 supports do not include `xsd:date`, so the Editor's Draft reads
+A document of the Editor's Draft is a document of both profiles here unless it uses an
+escape that SCE-DOC-3 forbids. These are `\u` and `\U` escapes that do not denote Unicode
+scalar values, and escapes in an `IRIREF` that denote excluded characters, such as `\u0020`
+(space) and `\U0000003E` (`>`).
+
+Given an absolute base IRI, the document states the same triples except where one of the
+last four rows applies. The first of these four is deliberate. The datatypes that SPARQL
+1.1 supports do not include `xsd:date`, so the Editor's Draft reads
 `ex:born xsd:date` as a constraint to instances of a class (@sec-rationale).
 
 SHACL 1.2 Core has terms that neither the Editor's Draft nor the strict profile can write,
@@ -197,18 +201,22 @@ grammar of its profile (@sec-grammar).
 comes before its use.
 
 #req("SCE-DOC-3") The digits of a `UCHAR` MUST give the code point of a Unicode scalar value.
+In an `IRIREF` an escape MUST NOT denote a character that `IRIREF` excludes.
 
 #req("SCE-FILE-1") A document that is stored or sent MUST be encoded in UTF-8, without a byte
 order mark.
 
-#req("SCE-PARSE-1") A parser MUST accept every document of its profile, and MUST return the
-graph that @sec-mapping, @sec-rdf12 and @sec-extensions define for it. A parser MAY refuse a
-document that exceeds a resource limit it documents.
+#req("SCE-PARSE-1") A parser MUST accept every document of its profile whose nesting
+(@sec-reading) is at most 64. For every document it accepts, it MUST return the graph that
+@sec-mapping, @sec-rdf12 and @sec-extensions define for it.
 
 #req("SCE-PARSE-2") A parser MUST reject every input that is not a document of its profile.
 It then MUST NOT return a graph, and SHOULD report the line and column of the error.
 
-#req("SCE-PARSE-3") A parser MUST NOT retrieve anything, including the documents that
+#req("SCE-PARSE-3") A parser MAY reject a document whose nesting exceeds 64. If it does,
+it MUST report an error without exhausting its stack.
+
+#req("SCE-PARSE-4") A parser MUST NOT retrieve anything, including the documents that
 `IMPORTS` names.
 
 #note[
@@ -345,6 +353,10 @@ Keywords are case-sensitive. Because the longest token wins, `[0..1]` contains t
 `0` and `1`, `@en` is a language tag, and `@en:` is a reference to a shape in the namespace
 `en`.
 
+The #dfn[nesting] of a document is the largest number of opening brackets `{`, `(`, `[`
+and `<<(` that are open at one point. Each `<<(` counts once. Only bracket tokens count,
+so brackets in strings and comments do not contribute.
+
 = Triples <sec-mapping>
 
 This section defines the graph of a document. Turtle notation is used for the triples:
@@ -359,8 +371,8 @@ IRI is the initial base, and the prefixes are `rdf`, `rdfs`, `sh`, `xsd` and `ow
 usual namespaces, shown in @sec-examples.
 
 #req("SCE-MAP-1") An `IRIREF` denotes the text between its angle brackets, with escapes
-replaced, resolved against the base IRI in force at that point as in #cite("RFC3986"),
-section 5.2.
+replaced, resolved against the base IRI in force at that point. Resolution follows
+#cite("RFC3986"), section 5.2, and includes the removal of dot segments.
 
 #req("SCE-MAP-2") A prefixed name denotes the namespace of its prefix followed by its local
 part, in which `\` is removed before the character it escapes and `%` sequences are kept.
@@ -784,30 +796,57 @@ to the input.
 #req("SCE-WRITE-2") Otherwise the writer MUST report a refusal. It MUST NOT return part of a
 document, and MUST NOT drop or change a triple in order to succeed.
 
-#req("SCE-WRITE-3") A refusal MUST give the #dfn[residual], a set of input triples. If no IRI
-in the graph has the type `owl:Ontology`, the residual is the whole graph. Otherwise it is not
-empty, and the writer MUST return a document for the input without the residual, if that still
-gives an IRI the type `owl:Ontology`.
+#req("SCE-WRITE-3") A refusal MUST return the #dfn[residual], the set of input triples the
+writer could not write. If the input has no `d rdf:type owl:Ontology` with `d` an IRI
+without a fragment, the residual is the whole graph, even if empty. Otherwise the residual
+MUST be non-empty and the writer MUST be able to write the remaining graph if it still
+contains such a triple. A refusal MAY identify the whole graph as such or include triples
+too deeply nested to copy in the residual count alone.
 
-#req("SCE-WRITE-4") A writer MUST return a document for every graph that a parser of its
-profile returns for a document in which
+The #dfn[depth] of a triple is the number of blank nodes on the shortest path from an IRI
+subject to its subject, plus the number of triple terms in its object, nested ones included.
+Follow triples from subject to object and count all the cells of one RDF list as one blank
+node. A triple with an IRI subject and a literal object thus has depth zero.
+
+#req("SCE-WRITE-4") A writer MUST return a document for every graph whose IRIs have no `.`
+or `..` path segments and that a parser of its profile returns for a document in which
 
 + no `BASE` follows an `IMPORTS`,
-+ no two `nodeShape` or `shapeClass` productions have the same IRI, and
-+ no property shape has more than one `propertyCount`.
++ no two `nodeShape` or `shapeClass` productions have the same IRI,
++ no property shape has more than one `propertyCount`, and
++ every triple has a depth less than 64.
 
 A writer MAY refuse any other graph, for example one with an upper-case letter in a language
-tag, or write such a tag in lower case. Examples of graphs that cannot be written:
+tag, or write such a tag in lower case. The following are grounds for refusal.
 
 #table(
   columns: 2,
   align: (left, left),
   table.header[Input][Reason],
-  [no `d rdf:type owl:Ontology` in which `d` is an IRI],
-    [every document states this triple; this includes the empty graph],
+  [no `d rdf:type owl:Ontology` in which `d` is an IRI without a fragment],
+    [every document states this triple, with the fragment removed (SCE-MAP-4)],
+  [an IRI with a `.` or `..` path segment],
+    [resolution of an absolute `IRIREF` removes the segment (SCE-MAP-1)],
   [a blank node that is the object of two triples or of none, that lies on a cycle, or that is
     in a triple term], [the syntax has no blank node labels],
 )
+
+A prefixed name can introduce a dot segment because SCE-MAP-2 concatenates the namespace
+and local part without resolving the result. Writing the resulting IRI between angle
+brackets would change it. For example, `<http://example.org/a/../b>` would name
+`http://example.org/b`.
+
+```turtle-refused
+ex:BookShape a sh:NodeShape ;
+  sh:hasValue <http://example.org/a/../b> ;
+  sh:targetClass ex:Book .
+```
+
+```residual
+ex:BookShape sh:hasValue <http://example.org/a/../b> .
+```
+
+The same shape with a blank node in a triple term also gives a refusal.
 
 ```turtle-refused
 ex:BookShape a sh:NodeShape ;
@@ -836,6 +875,11 @@ A program that receives a refusal can try the extended profile or write Turtle. 
 belongs to its user: extended documents are rejected by strict parsers.
 
 = Security and privacy considerations <sec-security>
+
+*Nesting.* The grammar is recursive, so a short input can demand deep recursion.
+SCE-PARSE-3 requires a parser that stops at its limit to report an error. A writer faces
+the same risk from chains of blank nodes and nested triple terms. SCE-WRITE-4 lets it
+refuse a graph as soon as a triple reaches depth 64.
 
 *Size.* A short prefix can stand for a long IRI. The size of a graph is therefore not bounded
 by a constant multiple of the size of the document. A service that parses untrusted documents
@@ -879,7 +923,7 @@ the additions made here.
 
 = Implementation status <sec-status>
 
-This section describes the sparq repository on 24 December 2026.
+This section describes the sparq repository on 29 December 2026.
 
 #table(
   columns: 3,
@@ -888,10 +932,17 @@ This section describes the sparq repository on 24 December 2026.
   [Strict parser], [`parse_strict` in `crates/sparq-shaclc`], [covered by the tests below],
   [Extended parser], [`parse_extended` in `crates/sparq-shaclc`], [covered by the tests below],
   [Strict and extended writer], [`write` in `crates/sparq-shaclc`],
-    [covered by the tests below; refuses upper-case language tags],
+    [covered by the tests below],
   [Strict parser], [feature `scs` of `crates/sparq-shacl`],
-    [partial: the W3C surface only, with differences in detail],
+    [covers only the W3C surface and keeps dot segments when it resolves an IRI],
 )
+
+In `sparq-shaclc`, `MAX_NESTING` is 64. The parsers count entries to recursive productions,
+so some documents with more than 64 open brackets also parse. The `base` argument is
+checked for characters excluded from `IRIREF`. The caller supplies an absolute IRI.
+The writer omits triples with 1,000 or more nested triple terms from the copy of the
+residual. It counts them in the error message or reports that the whole graph lacks a
+document IRI.
 
 The tests are in `crates/sparq-shaclc`. They are evidence, not a proof of conformance:
 
@@ -901,6 +952,8 @@ The tests are in `crates/sparq-shaclc`. They are evidence, not a proof of confor
 - `conformance.rs` compares parser results with the results of an independent Turtle parser.
 - `random_documents.rs` draws documents from the grammar, writes their graphs, and checks that
   parsing the result gives the same graph (SCE-WRITE-1 and SCE-WRITE-4).
+- `nesting.rs` checks the bounds in both directions. `writer_contract.rs` checks round trips
+  and refusals on graphs generated independently of the parsers.
 
 The parsers are generated from `grammar/shaclc12ext.shuttle`. No implementation outside this
 project is known to support the additions of @sec-rdf12, and no W3C group has adopted them.

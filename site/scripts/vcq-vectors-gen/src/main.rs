@@ -1,5 +1,5 @@
 //! Computes, with the repository's own code, the values that the vector files in
-//! site/public/ns/vcq/vectors/ publish for Appendix A of zk-merkle-cryptosuite (A.1 to A.4)
+//! site/public/ns/vcq/vectors/ publish for Appendix A of zk-merkle-cryptosuite (A.1 to A.5)
 //! and Appendix A of zk-term-encodings (A.1 Poseidon2, A.2 comparison keys).
 //! Inputs are the ones the specifications state; nothing here is a fixture of its own.
 //! Emits the inputs alongside the computed values so the checker can compare both.
@@ -7,7 +7,9 @@ use ed25519_dalek::{Signer, SigningKey};
 use oxrdf::{Literal, NamedNode, Quad};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sparq_merkle_suite::{comparison_key, poseidon as p, sha256 as s, sha256_salted as salted, Fr};
+use sparq_merkle_suite::{
+    comparison_key, mldsa, poseidon as p, sha256 as s, sha256_salted as salted, Fr,
+};
 use sparq_zk::{field::field_to_hex, poseidon2};
 
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
@@ -131,6 +133,7 @@ fn main() {
         Fr::from(meta)
     )));
     indexed_vector(&mut out, sigma, &config, meta);
+    mldsa_vector(&mut out, decimal, proot, sigma, &config);
 
     // ENC A.1, Poseidon2.
     let state = [0u64; 4];
@@ -164,6 +167,43 @@ fn main() {
         })
         .collect();
     println!("{out:#}");
+}
+
+// MRK A.5, mldsa44-poseidon2-merkle-2026, over the tree of A.3.
+fn mldsa_vector(out: &mut Value, line: &str, root: Fr, sigma: u64, config: &[u8; 32]) {
+    use ml_dsa::signature::Signer;
+    let (seed, method, n) = ([3u8; 32], "urn:method", 1);
+    let signer = mldsa::signing_key(seed);
+    let key = mldsa::public_key(&signer);
+    let options = format!(
+        "_:proof <https://w3id.org/security#cryptosuite> \"{}\" .\n\
+         _:proof <https://w3id.org/security#verificationMethod> <{method}> .\n",
+        mldsa::MLDSA44_POSEIDON2_MERKLE_2026
+    );
+    let meta = mldsa::metadata(&options, &key).unwrap();
+    let message = mldsa::signed_message(Fr::from(sigma), n, root, config, meta.digest);
+    let input = mldsa::signing_input(message);
+    let signature: ml_dsa::Signature<ml_dsa::MlDsa44> = signer.sign(&input);
+    let signature = signature.encode();
+    assert!(mldsa::verify_message(&key, message, &signature));
+    out["mrk_a5_input"] = json!({
+        "member": mldsa::MLDSA44_POSEIDON2_MERKLE_2026, "signingKeySeed": hex(&seed),
+        "verificationMethod": method, "quads": [line], "sigma": sigma, "n": n,
+        "configurationDigest": hex(config),
+    });
+    out["mrk_a5_expected"] = json!({
+        "rawKeySha256": hex(&Sha256::digest(key)),
+        "keyDigest": field_to_hex(&mldsa::key_digest(&key)),
+        "publicKeyMultibase": mldsa::multikey(&key),
+        "keyWord": field_to_hex(&mldsa::key_word(&key)),
+        "keyHash": field_to_hex(&mldsa::key_cell(&key).unwrap().enc),
+        "meta": field_to_hex(&meta.digest),
+        "suiteValue": field_to_hex(&mldsa::suite_id()),
+        "root": field_to_hex(&root),
+        "signedMessage": field_to_hex(&message),
+        "signingInput": hex(&input),
+        "signatureSha256": hex(&Sha256::digest(signature)),
+    });
 }
 
 fn indexed_vector(out: &mut Value, sigma: u64, config: &[u8; 32], meta: u64) {

@@ -19,6 +19,7 @@ request digest and consume the challenge.
 | `disclosed` | `urn:sparq:vcq:method:disclosed-reevaluation:v1` | disclosed credentials |
 | `vole` (scripts, not a crate) | prototype for `urn:sparq:vcq:method:vole-designated-verifier` | zero-knowledge proof, interactive, designated verifier |
 | [`aggregate`](aggregate/README.md) | joint count, sum and comparison with signed commitments | publicly verifiable release, verdict or refusal |
+| [`mpc-input`](../zk/sparql-evaluator/mpc-input/README.md) | what a holder of a three-party MPC run proves about its input | zero-knowledge proof that the shared input follows from signed credentials |
 | `tee` | `urn:sparq:vcq:method:tee-attestation:v1`, platforms `aws-nitro` and `gcp-confidential-space` | attestation |
 
 ## One driving licence across issuance methods
@@ -202,6 +203,9 @@ It requires separate issuance with `sparq_zkrdf::Profile::Matches.issue` and
 `Key::Bbs`. It includes all matching witnesses in its selected credentials.
 For single-witness ASK use `ZkRdfAskV3`, `sparq_zkrdf::Profile::AskV3.issue`
 and `Key::BbsAskV3`.
+For integer and timestamp casts of typed constants, use
+`ZkRdfTypedMatches`, `sparq_zkrdf::Profile::TypedMatches.issue` and
+`Key::BbsTypedMatches`. This method also returns `AuthenticatedMatches`.
 A holder can use `ZkRdfMatches.available()` to skip rows missing an
 OPTIONAL witness or a provable operand. Verification uses the original
 offer and only counts positive matches. Selection accounts for envelope

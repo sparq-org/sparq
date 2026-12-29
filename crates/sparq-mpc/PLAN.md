@@ -10,8 +10,10 @@ attested source. Privacy-first.
 
 **The two design forks everything fork-dependent waits on:**
 - **Q1 (research risk):** distributed signature / commitment-opening inside the
-  collaborative proof over a *secret-shared* witness — unsolved in the
-  literature. "The join nobody has built." (architecture §5.2 Q1)
+  collaborative proof over a *secret-shared* witness. We know of no published
+  construction. Each holder can compute its own part of the witness locally, which may
+  make this easier than it sounds, but no cryptographer has confirmed that (#7380).
+  (architecture §5.2 Q1)
 - **Q2 (trust model):** honest-majority vs dishonest-majority — reshapes the MPC
   primitive, round structure, and preprocessing. (architecture §5.2 Q2)
 
@@ -136,8 +138,9 @@ detect-and-abort / robust-correct on every reconstruction path, surfaced via the
     no-redundancy `t+1` boundary → the disclosed integer; the verifier recomputes
     `> £100k` OUTSIDE the crypto, M5).
   - Secret-shared **equality test** (`secure_equal`): `d=a-b`, mask by fresh
-    nonzero `r`, one Shamir multiplication (`mul_shares_raw`, degree 2t), open
-    `m=d·r`; `m==0 ⇔ a==b`, leaking ONLY the match bit. Keys never reconstructed.
+    nonzero `r`, one Shamir multiplication (degree 2t), add a random sharing of
+    zero (`open_product`), open `m=d·r`; `m==0 ⇔ a==b`, leaking ONLY the match
+    bit. Keys never reconstructed.
   - `HiddenValueJoin`: all-pairs oblivious join on a PRIVATE key driven by the
     equality test, disclosing only the matching payload columns.
 - **Tested (`cargo test -p sparq-mpc`):** DIFFERENTIAL —
@@ -172,9 +175,9 @@ detect-and-abort / robust-correct on every reconstruction path, surfaced via the
     at exactly `t+1` shares (no redundancy) tampering is information-theoretically
     undetectable; and the degree-`2t` equality/mult open has zero redundancy at
     the honest-majority minimum `n = 2t+1` (odd `n`), so a forged product share is
-    undetectable there. A true fix at those no-redundancy points needs an
-    information-theoretic MAC (the deferred SPDZ-style seam below, bead sq-6d6g),
-    not RS redundancy. **Cheater *attribution* in the abort message is best-effort
+    undetectable there. A fix at those no-redundancy points needs an
+    information-theoretic MAC, not RS redundancy: `auth_join.rs` has it for the
+    equality test, and `auth_disclose.rs` for the threshold verdict. **Cheater *attribution* in the abort message is best-effort
     (heuristic) when correction is impossible — detection is sound; sharpening
     blame is bead sq-6u6b.**
   - Robust *with guaranteed output* still assumes an honest majority; a
@@ -182,19 +185,19 @@ detect-and-abort / robust-correct on every reconstruction path, surfaced via the
     hardening behind the SAME trait (deferred seam below).
 - **Honest scope / what is scaffolded (not faked):** the join is `O(|L|·|R|)`
   all-pairs (real circuit-PSI uses cuckoo bins — that ~linear optimisation is
-  **Q3 / RQ2b, NOT done**); the key→`Fp` encoding is the holder's responsibility
-  and needs a collision-resistant hash whose correctness is proven in-circuit in
+  **Q3 / RQ2b, NOT done** here; `three_party` has it for sums and counts); the
+  key→`Fp` encoding is the holder's responsibility and needs a collision-resistant hash whose correctness is proven in-circuit in
   production (here controlled so the differential is exact). The dealer's masking
   randomness is a **CSPRNG** (OS-seeded ChaCha20, `rng.rs`, sq-1vt) — a
   deterministic SplitMix64 is reachable only behind a test-only feature gate, so
   the real protocol's masks are unpredictable.
 - **Configurability (Jesse's requirement):** the trust model is a property of
-  the chosen `MpcBackend` value (`BackendInfo::trust_model`), never hardcoded in
-  the join/proof layer. A dishonest-majority (SPDZ/MASCOT) backend slots in
-  behind the SAME trait — adds preprocessing (Beaver triples + MACs) and a
-  MAC-check before opening, changes only `type Share`, leaves
-  `share_private_input`/`run_secure`/`reconstruct_disclosed` SIGNATURES and all
-  callers untouched. Documented in `backend.rs`.
+  the chosen `MpcBackend` value (`BackendInfo::trust_model`). A dishonest-majority
+  (SPDZ/MASCOT) backend fits behind the SAME trait — adds preprocessing (Beaver
+  triples + MACs) and a MAC-check before opening, changes `type Share`, leaves the
+  `share_private_input`/`run_secure`/`reconstruct_disclosed` SIGNATURES untouched.
+  The trait covers only the sum: joins, comparisons and paths take Shamir types
+  and would have to be ported. Documented in `backend.rs`.
 - **Feasibility envelope (honest — minutes, not seconds):** one multiplication
   round per candidate pair → `|L|·|R|` secure equality tests for the join; the
   all-pairs structure IS the cost center the literature flags (ORQ SOSP'25: TPC-H
@@ -236,8 +239,10 @@ not a silent hole (architecture §4.2 guarantee (D), §5.2 Q2; sq-uu0u DESIGN
    the `BackendInfo` preprocessing/PQ/trusted-setup fields), `sq-km34` (the IT-MAC
    on the degree-`2t` equality/mult open at the minimal `n = 2t+1`, promoting
    `secure_equal` `SemiHonestOnly → Abort`), and `sq-4i39` (the
-   `BackendInfo.requires_preprocessing` offline-cost field). Design record:
-   `research/mpc-malicious-security-design.md`.
+   `BackendInfo.requires_preprocessing` offline-cost field). Design records:
+   `research/mpc-malicious-security-design.md` and, for the dishonest-majority backend,
+   `research/mpc-dishonest-majority-design.md`, which corrects "all callers stay put": the
+   operators take Shamir types, so they need a port first.
 
 2. **Poseidon2 / Schnorr share-commitments for the M4 attestation layer.**
    Binding a *reconstructed* (or shared) value to an issuer-signed commitment
@@ -274,8 +279,8 @@ The contribution AND the principal research risk (architecture §5.2 Q1, §3.4).
 secret-shared computation, but NOT correctness-proof (B) or attestation (C) to a
 relying party. Those are M4, and M4 is the Q1 dependency:
 - **SPIKE, not routine engineering:** distributed signature/commitment-opening
-  over secret-shared witnesses inside a collaborative proof — **Q1, unsolved in
-  the literature** ("the join nobody has built"). M3's secret-sharing layer is
+  over secret-shared witnesses inside a collaborative proof — **Q1**, for which
+  we know of no published construction. M3's secret-sharing layer is
   the substrate the collaborative witness would be shared over, but verifying a
   BBS+/EdDSA signature over that shared witness inside one emitted proof is the
   open research problem; M3 does NOT touch it.
@@ -303,13 +308,12 @@ disclosed (architecture §4.3 step 3).
 (the deterministic communication / round / multiplication counter `CommCounter`)
 + `src/bench.rs` (the matrix harness: query classes × N ∈ {2,3,5,7} × the ACTUAL
 per-operator security read off `ShamirBackend::operator_descriptor`) + the
-runnable `examples/mpc_bench_matrix.rs`. Because the crate is an in-process
-simulation, the load-bearing metric is the **deterministic modelled
-communication** (bytes/party, rounds, multiplications) — NOT a single-process
-wall-clock, which is not an MPC latency. Each cost cell co-runs the real
-primitive so correctness gates cost. The harness emits the numbers (a structured
-JSON schema + a table); per the no-hard-coded-perf rule they are not baked into
-any doc.
+runnable `examples/mpc_bench_matrix.rs`. The matrix reports modelled bytes per party, rounds
+and multiplications. The SUM aggregate and hidden equi-join also have cells with
+IT-MACs (`bench::Integrity`, sq-km34.9). For these two operations,
+`MatrixCell::modelled_network_time` estimates time from the counters for each
+network profile. The example emits a table and JSON. With `insecure-test-rng`
+it also checks the aggregate, join, shuffle and sort unless run with `--json`.
 
 **Network tiers (still open, beaded):** the real multi-process transport +
 `tc`/`netem` LAN/WAN emulation (Tier 2/3) is **bead sq-tg6b**; the EC2 scale-out
@@ -337,7 +341,7 @@ credentialed host, so the measured envelope is not baked into any doc.
 
 ## Decision-point / dependency summary
 - **Q1** decided/spiked at **M4** (gates the collaborative proof + attestation) —
-  **the principal thing that remains.** Unsolved in the literature; SPIKE.
+  **the principal thing that remains.** We know of no published construction; SPIKE.
 - **Q2** ✅ DECIDED at **M3**: honest-majority Shamir for v1 (configurable behind
   the trait long-term). Done.
 - **Guarantee (D), malicious security** — **NOT delivered.** What **M3**
@@ -345,18 +349,22 @@ credentialed host, so the measured envelope is not baked into any doc.
   honest-majority, redundancy-present regime: RS / Berlekamp–Welch
   detect-and-abort / robust-correct on every reconstruction path, surfaced via
   the `MaliciousSecurity` enum. That checks opened shares only — a cheat inside a
-  re-sharing round is undetected. The IT-MAC paths (`auth_compare`, `auth_disclose`)
-  do verify every multiplication gate, but in the trusted-dealer model and without
-  external review, so the registry still reports `OperatorClass::Comparison` as
-  semi-honest-only. Remaining seams (no-redundancy
+  re-sharing round is undetected. The checked protocols in `auth_compare`, `auth_disclose`
+  and `auth_join` verify every multiplication gate. They run in the trusted-dealer model
+  unless called through `joint_mac`, which runs all parties in one process without a dealer.
+  None has had external review, so the registry still reports `OperatorClass::Comparison` and
+  the minimal-`n` `OperatorClass::EqualityJoin` as semi-honest-only. Remaining seams (no-redundancy
   points + dishonest majority via an IT-MAC backend; M4 attestation commitments)
   are deferred and
   documented under M3 "Deferred malicious-security seams" (bead sq-6d6g);
   attribution sharpening is bead sq-6u6b.
 - **Q3** (BGP-join obliviousness cost / RQ2b) — surfaced concretely at **M3**:
-  the hidden-value join is `O(|L|·|R|)` all-pairs; the ~linear cuckoo-bin /
-  oblivious-hashing optimisation and the fragment it applies to is **still open**
-  (analysis + impl remain).
+  the hidden-value join is `O(|L|·|R|)` all-pairs. `sort_merge_join` replaces that
+  with `O(m log m)` compare-exchanges for unique-key, outer, semi, anti and COUNT/SUM joins.
+  Many-to-many row output still needs all pairs, and the ~linear cuckoo-bin /
+  oblivious-hashing optimisation is **still open** for `HiddenValueJoin` (analysis + impl
+  remain). `three_party` uses cuckoo bins for sums and counts, where one holder knows all keys
+  of a fact row.
 - **Q4** (coZK soundness post-2025/1026) re-audited at **M4**.
 - **Hard dependency:** M1 (ZK foundation #3/#4/#5/#6/#8/#9/#12) gates M4 entirely
   and is a prerequisite for any relying-party meaning.

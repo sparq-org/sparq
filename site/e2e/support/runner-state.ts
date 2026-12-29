@@ -31,7 +31,7 @@ type StateResolver = (page: Page) => Locator;
 /** Per-surface state → stable-locator resolvers. */
 const SURFACE_MAPS: Record<RunnerSurface, Partial<Record<RunnerState, StateResolver>>> = {
   // Home hero runner (src/components/home/hero-runner.tsx). idle-preview is server-rendered and
-  // WASM-FREE — the deterministic anchor the foundation smoke drives on the light lane.
+  // WASM-FREE — the deterministic anchor the foundation smoke drives.
   home: {
     "idle-preview": (p) => p.getByText(/press Run to compute it live/i),
     "starting-engine": (p) => p.getByText(/Starting engine/i),

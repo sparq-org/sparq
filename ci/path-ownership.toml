@@ -87,6 +87,7 @@ wasm = [
   "sparq-reason-wasm",
   "sparq-rsp-wasm",
   "sparq-text-wasm",
+  "sparq-fedplan-wasm",
   "sparq-shacl-wasm",
   "sparq-dl-wasm",
   "sparq-introspect",
@@ -339,7 +340,7 @@ crates = ["sparq-conformance"]
 # [lanes]).
 [[map]]
 pattern = "fuzz/seeds/**"
-crates = ["sparq-conformance", "sparq-canon"]
+crates = ["sparq-conformance", "sparq-canon", "sparq-reason"]
 
 # [FABLE-5] sq-1s2.4 (PR #3622): the browser age-gate's precomputed `operand_enc`
 # anchors, read at runtime by sparq-zk-compose's build-time drift guard
@@ -355,6 +356,12 @@ crates = ["sparq-zk-compose"]
 pattern = "site/scripts/capture-zk-manifest.mjs"
 crates = ["sparq-zk-compose"]
 
+# The recorded CLI sessions the website replays; sparq-cli's tests/site_walkthrough.rs
+# re-runs them. Matched before the site/** safe entry (first match wins).
+[[map]]
+pattern = "site/src/data/terminal-walkthroughs.json"
+crates = ["sparq-cli"]
+
 # sparq-conformance's JSON-LD conversion suite (tests/jsonld_suite/fixtures.rs)
 # reads these repository JSON-LD documents. Matched before the site/** safe entry
 # (first match wins).
@@ -365,6 +372,18 @@ crates = ["sparq-conformance"]
 [[map]]
 pattern = "site/public/ns/**"
 crates = ["sparq-conformance"]
+
+# sparq-crdt decodes the example envelope in the SPARQL-CRDT proposal
+# (src/envelope.rs, `the_example_in_the_proposal_decodes`), so that the text and
+# the codec agree. Matched before the site/** safe entry (first match wins).
+[[map]]
+pattern = "site/specs/sparql-crdt.typ"
+crates = ["sparq-crdt"]
+
+# sparq-shaclc runs this proposal's examples and grammar in tests/spec_examples.rs.
+[[map]]
+pattern = "site/specs/shacl-compact-extended.typ"
+crates = ["sparq-shaclc"]
 
 # ---------------------------------------------------------------------------
 # ADDITIONAL-READERS (`readers`, sq-m4bxc [FABLE-5]) — sibling-crate inputs read
@@ -463,7 +482,12 @@ readers = ["sparq-acbench"]
 pattern = "bench/pattern-scope/**"
 safe = true
 
-# Design records / research notes. No crate compiles or reads research/.
+# sparq-gpu's tests pin what this record says.
+[[map]]
+pattern = "research/gpu-threat-model-deferral.md"
+crates = ["sparq-gpu"]
+
+# Design records / research notes. No crate compiles or reads the rest of research/.
 [[map]]
 pattern = "research/**"
 safe = true
@@ -481,14 +505,9 @@ pattern = "docs/**"
 safe = true
 
 # The marketing/explanatory website (Next.js). Owns its own CI lane (pages.yml).
-# EXCEPTIONS (first-match-wins): the two zk-anchor files attributed to
-# sparq-zk-compose above (sq-1s2.4) and the specification whose examples and
-# grammar sparq-shaclc runs (tests/spec_examples.rs) are matched before this entry;
-# NO other Rust crate reads site/ (the out-of-crate-input audit re-verifies every run).
-[[map]]
-pattern = "site/specs/shacl-compact-extended.typ"
-crates = ["sparq-shaclc"]
-
+# EXCEPTIONS (first-match-wins): the site/ paths attributed to crates above are
+# matched before this entry; NO Rust crate reads any other part of site/ (the
+# out-of-crate-input audit re-verifies every run).
 [[map]]
 pattern = "site/**"
 safe = true
@@ -525,6 +544,39 @@ safe = true
 pattern = "ci/formal-verification.toml"
 safe = true
 
+# Certification records and the unsafe-site counts. ci-fast's own path-filtered lint step
+# checks the register and the counts; no crate's tests do.
+[[map]]
+pattern = "compliance/**"
+safe = true
+
+[[map]]
+pattern = "bench/unsafe-snapshot.json"
+safe = true
+
+# Separate workspaces and packages with their own workflows (proof-methods.yml, gui.yml,
+# js.yml). They depend on workspace crates; no workspace crate reads them.
+[[map]]
+pattern = "proof-methods/**"
+safe = true
+
+[[map]]
+pattern = "gui/**"
+safe = true
+
+[[map]]
+pattern = "packages/**"
+safe = true
+
+# Lockfiles of the detached fuzz and bench workspaces: they pin those builds only.
+[[map]]
+pattern = "fuzz/Cargo.lock"
+safe = true
+
+[[map]]
+pattern = "bench/**/Cargo.lock"
+safe = true
+
 # The Noir query method library. sparq-zk-query compiles generated programs against
 # it (statement layout pin, native execution and proof tests) and sparq-merkle-suite
 # pins the suite constants it declares, so a change re-runs both.
@@ -541,6 +593,10 @@ crates = ["sparq-zk-query"]
 # (tests/closed_operators.rs, tests/closed_plan_group.rs).
 [[map]]
 pattern = "zk/sparql-evaluator/fixtures/conformance/core.nt"
+crates = ["sparq-zk-query"]
+
+[[map]]
+pattern = "zk/sparql-evaluator/coverage.json"
 crates = ["sparq-zk-query"]
 
 # sparq-zk-query's and sparq-zk-acir's native tests copy the Noir library roots they compile against
@@ -592,3 +648,60 @@ crates = ["sparq-zk-query-wasm"]
 [[map]]
 pattern = "js/zk-shared/**"
 crates = ["sparq-zk-query-wasm", "sparq-zk-result-wasm"]
+
+# Source files that a crate without a cargo edge to the owner compiles with `#[path]`.
+[[map]]
+pattern = "crates/sparq-core/src/net.rs"
+readers = ["sparq-lws-authn"]
+
+[[map]]
+pattern = "crates/sparq-conformance/tests/support/**"
+readers = ["sparq-canon", "sparq-policy"]
+
+[[map]]
+pattern = "zk/sparql-evaluator/methods/guest-canon/src/profile.rs"
+crates = ["sparq-canon"]
+
+# sparq-bench's fuzz-shard guard READS this workflow file at test time, so a change
+# to it must run that crate's tests. The §4.1 `.github/` trigger used to be the whole
+# proof of that, but the required check (scripts/ci_fast_scope.py) now treats a
+# `.github/**` path as having no Rust effect UNLESS it is attributed here or on that
+# check's own full-tier list, and scripts/ci_audit_inputs.py enforces the attribution.
+# The entry is inert for ci_select itself (the trigger still wins at step 1) and it
+# matches no representative trigger path, so it weakens nothing.
+[[map]]
+pattern = ".github/workflows/differential.yml"
+crates = ["sparq-bench"]
+
+# The fetch scripts that PIN each external suite's revision. The suites themselves are
+# fetched, not committed, so repinning one changes what the suite crate's tests run
+# against while NO committed test input appears in the diff — and the required check
+# treats a `scripts/` path as having no Rust effect unless it is attributed here. These
+# entries make that attribution; scripts/ci_audit_inputs.py enforces it. (Each is inert
+# for ci_select itself: the §4.1 `scripts/` trigger still wins at step 1.)
+[[map]]
+pattern = "scripts/fetch-conformance.sh"
+crates = ["sparq-conformance"]
+
+[[map]]
+pattern = "scripts/fetch-inference-suites.sh"
+crates = ["sparq-conformance"]
+
+[[map]]
+pattern = "scripts/fetch-jsonld-tests.sh"
+crates = ["sparq-conformance", "sparq-jsonld"]
+
+[[map]]
+pattern = "scripts/fetch-jsonld-framing-tests.sh"
+crates = ["sparq-conformance"]
+
+[[map]]
+pattern = "scripts/fetch-odrl-suite.sh"
+crates = ["sparq-policy"]
+
+# The generator behind sparq-shaclc's vendored parser artefacts and the SHA pin its
+# provenance-drift test asserts against: a change to the generator is a change to what
+# that test would expect after a regeneration.
+[[map]]
+pattern = "scripts/regen-shuttle-parsers.sh"
+crates = ["sparq-shaclc"]

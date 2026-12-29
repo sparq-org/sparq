@@ -9,6 +9,7 @@ one accepted exchange with intermediate values from the document or view hashes
 to the method proof, and a rejection for each failing step of the
 #link("../zksparql-disclosure-methods/#sec-disc-algorithms")[algorithms] and each binding row of Table 6.
 
+- *Signature modes.* Expect `revealed` for full disclosure and selective `ecdsa-sd-2023`, and `hidden` for selective `bbs-2023`. Reject a mismatched entry or presentation mode and any `revealedSignature` records.
 - *Queries.* The cases for #link("../zksparql-disclosure-methods/#req-disc-3")[DISC-3]
   include `ASK {}`, `ASK { ?s ?p ?o }` and a correlated `FILTER EXISTS`.
   For a `FILTER` over literals of an unrecognized datatype, only the specified
@@ -73,7 +74,7 @@ Full disclosure (FD) and selective disclosure (SD) use N-Quads for RDF fixtures.
 
 Table 8 covers `proof-methods/answers/tests` on 16 December 2026 (`4b18f3d58`).
 
-=== From Appendix B (Implementation status)
+=== Implementation status
 
 This non-normative section covers `proof-methods/answers` at `4b18f3d58`.
 See #link(<impl-answers-method-specs>)[Appendix F] for shared request processing.
@@ -84,7 +85,7 @@ See #link(<impl-answers-method-specs>)[Appendix F] for shared request processing
   [Local offers], [The adapter uses v1 method IRIs, one offer per method and suite, and distinct verification method IRIs.
     The digest binds each issuer key to its suite and covers `disclosure`, `mode`, `parameters`,
     `profile`, `resultKind` and `suite`. Verification compares the presentation’s kind with
-    the declaration. The v2 #link("../zksparql-disclosure-methods/#req-disc-9")[DISC-9] format has five required fields.],
+    the declaration. The #link("../zksparql-disclosure-methods/#req-disc-9")[DISC-9] format has five required fields.],
   [#link("../zksparql-disclosure-methods/#sec-disc-proof")[Credentials and frame]], [The outer fields are `request_digest` and `dataset`. The dataset contains `credentials` and `salt`. The digest and salt are 32-byte arrays.
     Each credential has two strings, `document` and `proof_config`, and a `signature` byte array.
     For RDF, `document` holds document or view N-Quads and `proof_config` holds configuration N-Quads.
@@ -110,10 +111,13 @@ At sparq revision `941bc2de2`:
 
 - Recognized datatypes (#link("../zksparql-answers/#req-vcq-ans-7")[VCQ-ANS-7]): both
   methods evaluate the query with the general SPARQL engine `sparq-engine`, which compares
-  datatypes outside that set (#link(<impl-answers-code-status>)[code status of the main
-  specification]).
+  datatypes outside that set (#link(<impl-answers-code-status>)[code status of
+  Answers]).
 - Conformance to #link("../zksparql-disclosure-methods/#req-disc-10")[DISC-10],
   Table 6 row 13 and #link("../zksparql-disclosure-methods/#req-disc-23")[DISC-23] remains unestablished.
 - #link("../zksparql-disclosure-methods/#req-disc-21")[DISC-21]: the `bbs-2023` code (`zk/sparql-evaluator/model`, module
   `authenticated_rdf::sd`) uses the BBS module of `sparq-zkrdf`, which follows
   draft-irtf-cfrg-bbs-signatures-15.
+
+At `3ecb1ba21` (not merged) full disclosure uses `urn:sparq:vcq:method:full-disclosure:v4` and frames
+the dataset string of #link("../zksparql-zkvm-method/#req-zkvm-15")[ZKVM-15] step 3.

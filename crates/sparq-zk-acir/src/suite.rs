@@ -223,20 +223,6 @@ pub(crate) fn dataset(
             limits.method as usize,
         )?;
         let created = meta.as_ref().and_then(|m| m.created.as_ref());
-        if let Some((credential, Term::Literal(literal))) = cred.zip(created) {
-            if literal.datatype() != oxrdf::vocab::xsd::DATE_TIME {
-                // Check the original signature and opening limits only on this
-                // refusal path. The circuit below binds absence or a dateTime.
-                c.check()?;
-                credential.cells_with_profile(i as u32, plan.opening_profile())?;
-                if crate::envelope::needs_creation(plan, &rows) {
-                    return Err(Error::Invalid("creation time unavailable".into()));
-                }
-                return Err(Error::Unsupported(
-                    "ACIR creation requires xsd:dateTime".into(),
-                ));
-            }
-        }
         let created = term::object(c, created, limits.created as usize)?;
         scalar::check_time(c, &created)?;
         c.fix(
@@ -278,8 +264,13 @@ pub(crate) fn dataset(
             c.mul(active, hidden),
         );
         let released = c.and_not(active, hidden);
-        c.constrain(c.mul(released, message), public.revealed[1 + i]);
-        c.constrain(c.mul(released, key), public.revealed[1 + cap + i]);
+        // CIRC-26 C6: this slot's entry of each revealed block.
+        let reveal = |block: usize, word: W| {
+            c.constrain(c.mul(released, word), public.revealed[1 + block * cap + i])
+        };
+        reveal(0, message);
+        reveal(1, key);
+        reveal(2, method);
         messages.push(c.mul(active, message));
         c.section.set("issuer");
         let vc = term::fixed(c, &term::iri(VC_TYPE));
@@ -323,6 +314,7 @@ pub(crate) fn dataset(
                 .map(|(q, hit)| c.mul(hit, q.object_enc)),
         );
         identities.push((issuer_enc, content));
+        reveal(3, issuer_enc);
         let leaf = c.hash(&[
             c.constant(0x5643515f454b4559u64),
             issuer_enc,

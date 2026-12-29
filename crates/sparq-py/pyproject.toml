@@ -47,6 +47,8 @@ test = ["pytest>=8.4.2"]
 # Floor `pyarrow>=14`: the first release exposing the PyCapsule-based C Data Interface
 # import path (a `pyarrow.Table` built from a stream capsule) this binding relies on.
 arrow = ["pyarrow>=14"]
+# The `%%sparq` notebook magic (`%load_ext sparq`). Any Jupyter kernel already has IPython.
+notebook = ["ipython>=7.34"]
 
 [tool.maturin]
 # sq-8slf: pin the IMPORT/module name to `sparq` independently of the
@@ -56,10 +58,20 @@ arrow = ["pyarrow>=14"]
 # and the build would fail because the cdylib `[lib] name` / `#[pymodule] fn` is
 # `sparq`. With it pinned, `pip install sparq-rdf` installs an importable `sparq`.
 module-name = "sparq"
+# The package around the compiled module: `python/sparq/__init__.py` re-exports it, and
+# `_notebook.py` holds the `%%sparq` magic.
+python-source = "python"
 # abi3 (set in Cargo.toml) makes the wheel one-per-platform.
 # For RELEASE wheels use `maturin build --profile python-release` (release
 # optimisation + unwinding panics; the workspace's plain release profile is
 # panic=abort, which would turn any Rust panic into a hard interpreter abort).
+# The sdist carries the workspace Cargo.toml, and cargo must be able to read every
+# [patch.crates-io] directory named there, even one this crate does not use. maturin copies
+# only real path dependencies, so take all of vendor/. `include` refuses `..`, hence the
+# `vendor` link beside this file; the files land in the sdist's own vendor/. zk-sdk is left
+# out for its size: only the separate evaluator workspaces patch it in.
+include = [{ path = "vendor/**/*", format = "sdist" }]
+exclude = [{ path = "vendor/zk-sdk/**/*", format = "sdist" }]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

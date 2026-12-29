@@ -1,0 +1,102 @@
+{
+  "id": "origin-evaluator/divergent-origins",
+  "families": ["divergent origins"],
+  "requirements": ["CRDT-UPD-WHERE-3", "CRDT-SEC-2", "CRDT-INTENT-1", "CRDT-INTENT-2"],
+  "why": "A shows x and B shows y as stale when both run the same request. A's effect names x, B's names y. The two envelopes alone make A and B equal: each removes its stale dot also where the add is still missing. Then z arrives, which C added meanwhile, and stays stale at both: nobody observed it. The late adds of x and y are suppressed. A receiver that ran the request again would retire z. The request itself is not an envelope, alone or as an extra member.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "skolemBase": "https://ex.test/.well-known/genid/",
+  "replicas": {"A": "YQ", "B": "Yg", "C": "Yw"},
+  "steps": [
+    {
+      "update": {
+        "at": "C",
+        "request": "PREFIX : <http://e/> INSERT DATA { :x :status \"stale\" }",
+        "envelope": {
+          "adds": [{"quad": "<http://e/x> <http://e/status> \"stale\" .", "dot": "{{d1}}"}],
+          "removes": []
+        },
+        "as": "x"
+      }
+    },
+    {
+      "update": {
+        "at": "C",
+        "request": "PREFIX : <http://e/> INSERT DATA { :y :status \"stale\" }",
+        "envelope": {
+          "adds": [{"quad": "<http://e/y> <http://e/status> \"stale\" .", "dot": "{{d2}}"}],
+          "removes": []
+        },
+        "as": "y"
+      }
+    },
+    {
+      "update": {
+        "at": "C",
+        "request": "PREFIX : <http://e/> INSERT DATA { :z :status \"stale\" }",
+        "envelope": {
+          "adds": [{"quad": "<http://e/z> <http://e/status> \"stale\" .", "dot": "{{d3}}"}],
+          "removes": []
+        },
+        "as": "z"
+      }
+    },
+    {"receive": {"at": "A", "envelope": "x", "outcome": "applied"}},
+    {"receive": {"at": "B", "envelope": "y", "outcome": "applied"}},
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> DELETE { ?s :status \"stale\" } INSERT { ?s :status \"retired\" } WHERE { ?s :status \"stale\" }",
+        "envelope": {
+          "adds": [{"quad": "<http://e/x> <http://e/status> \"retired\" .", "dot": "{{d4}}"}],
+          "removes": [{"quad": "<http://e/x> <http://e/status> \"stale\" .", "dots": ["{{d1}}"]}]
+        },
+        "as": "fromA"
+      }
+    },
+    {
+      "update": {
+        "at": "B",
+        "request": "PREFIX : <http://e/> DELETE { ?s :status \"stale\" } INSERT { ?s :status \"retired\" } WHERE { ?s :status \"stale\" }",
+        "envelope": {
+          "adds": [{"quad": "<http://e/y> <http://e/status> \"retired\" .", "dot": "{{d5}}"}],
+          "removes": [{"quad": "<http://e/y> <http://e/status> \"stale\" .", "dots": ["{{d2}}"]}]
+        },
+        "as": "fromB"
+      }
+    },
+    {"receive": {"at": "A", "envelope": "fromB", "outcome": "applied"}},
+    {"receive": {"at": "B", "envelope": "fromA", "outcome": "applied"}},
+    {
+      "state": {
+        "at": ["A", "B"],
+        "store": {
+          "<http://e/x> <http://e/status> \"retired\" .": ["{{d4}}"],
+          "<http://e/y> <http://e/status> \"retired\" .": ["{{d5}}"]
+        }
+      }
+    },
+    {"receive": {"at": "A", "envelope": "z", "outcome": "applied"}},
+    {"receive": {"at": "B", "envelope": "z", "outcome": "applied"}},
+    {"receive": {"at": "A", "envelope": "y", "outcome": "applied"}},
+    {"receive": {"at": "B", "envelope": "x", "outcome": "applied"}},
+    {
+      "receive": {
+        "at": "B",
+        "bytes": "DELETE { ?s <http://e/status> \"stale\" } WHERE { ?s <http://e/status> \"stale\" }",
+        "outcome": "rejected",
+        "because": "a SPARQL request"
+      }
+    },
+    {
+      "state": {
+        "at": ["A", "B"],
+        "store": {
+          "<http://e/x> <http://e/status> \"retired\" .": ["{{d4}}"],
+          "<http://e/y> <http://e/status> \"retired\" .": ["{{d5}}"],
+          "<http://e/z> <http://e/status> \"stale\" .": ["{{d3}}"]
+        }
+      }
+    }
+  ]
+}

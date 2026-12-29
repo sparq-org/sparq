@@ -3,9 +3,9 @@
 
 mod common;
 
-use common::{dump, fixture_names, is_isomorphic, read_fixture};
-use oxrdf::Triple;
-use sparq_shaclc::{parse, write, Profile, DEFAULT_BASE};
+use common::{descriptions, dump, fixture_names, is_isomorphic, read_fixture};
+use oxrdf::{NamedNode, Term, Triple};
+use sparq_shaclc::{parse, write, Profile, DEFAULT_BASE, MAX_NESTING};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 
@@ -105,6 +105,193 @@ fn every_example_states_the_triples_shown_beside_it() {
     assert!(results.next().is_none(), "a result without an example");
 }
 
+/// SCE-DOC-3 is a condition on the decoded value, beyond the printed EBNF.
+#[test]
+fn escapes_must_denote_scalars_and_respect_the_iri_character_class() {
+    for profile in PROFILES {
+        for value in [r"'\uD800'", r"'\UFFFFFFFF'", r"<u:\uD800>"] {
+            let doc = format!("shape <u:S> {{ hasValue={value} . }}");
+            let err = parse(&doc, DEFAULT_BASE, profile).expect_err(value);
+            assert_eq!(err.code, Some("INVALID_CODEPOINT"), "{profile:?} {value}");
+        }
+        for c in ('\0'..=' ').chain("<>\"{}|^`\\".chars()) {
+            let base = format!("http://example.org/{c}x");
+            assert!(parse(&format!("BASE <{base}>"), DEFAULT_BASE, profile).is_err());
+            let err = parse("", &base, profile).expect_err("initial base");
+            assert_eq!(err.code, Some("INVALID_CODEPOINT"));
+            assert_eq!((err.line, err.column), (0, 0));
+            for escape in [
+                format!(r"\u{:04X}", c as u32),
+                format!(r"\U{:08X}", c as u32),
+            ] {
+                let doc = format!("shape <u:{escape}> {{}}");
+                let err = parse(&doc, DEFAULT_BASE, profile).expect_err(&doc);
+                assert_eq!(err.code, Some("INVALID_CODEPOINT"), "{profile:?} {doc}");
+            }
+        }
+        let doc = r"shape <u:\u003D> { hasValue='\u0020\U0000003E' . }";
+        let (graph, _) = parse(doc, DEFAULT_BASE, profile).expect("allowed escapes");
+        assert!(graph.contains(&turtle("<u:=> <http://www.w3.org/ns/shacl#hasValue> ' >' .")[0]));
+    }
+}
+
+/// SCE-MAP-1 and the difference recorded for the separate scs parser.
+#[test]
+fn resolution_removes_dot_segments_from_the_path_only() {
+    let base = "http://example.org/dir/file";
+    for (reference, resolved) in [
+        ("http://example.org/a/../b", "http://example.org/b"),
+        (r"../a/\u002E/b", "http://example.org/a/b"),
+        ("http://example.org/a/.?q=x", "http://example.org/a/?q=x"),
+        ("http://example.org/a/..#b", "http://example.org/#b"),
+        ("u:p?q=/../x#/./b", "u:p?q=/../x#/./b"),
+        ("u:.", "u:"),
+        ("u:..", "u:"),
+    ] {
+        let doc = format!("BASE <{reference}>");
+        for profile in PROFILES {
+            let (_, result) = parse(&doc, base, profile).expect(&doc);
+            assert_eq!(result.base, resolved, "{profile:?} {doc}");
+        }
+    }
+    let doc = "BASE <http://example.org/a/../b>";
+    let scs = sparq_shacl::scs::parse(doc, base).expect(doc);
+    assert_eq!(
+        scs,
+        turtle("<http://example.org/a/../b> a <http://www.w3.org/2002/07/owl#Ontology> .")
+    );
+}
+
+/// SCE-PARSE-4 and SCE-MAP-4. IMPORTS states a triple even when its object
+/// cannot be retrieved. It contributes no triples from the named document.
+#[test]
+fn imports_only_states_the_resolved_reference() {
+    let source =
+        "BASE <http://example.org/a/doc#shapes> IMPORTS <../b> IMPORTS <urn:example:missing>";
+    let expected = turtle(
+        "@prefix owl: <http://www.w3.org/2002/07/owl#> .
+         <http://example.org/a/doc> a owl:Ontology ;
+             owl:imports <http://example.org/b>, <urn:example:missing> .",
+    );
+    for profile in PROFILES {
+        let (graph, _) = parse(source, DEFAULT_BASE, profile).expect(source);
+        assert!(
+            is_isomorphic(&graph, &expected),
+            "{profile:?}\n{}",
+            dump(&graph)
+        );
+    }
+}
+
+/// SCE-PARSE-1, SCE-PARSE-3 and SCE-WRITE-4. The body adds one open bracket
+/// to the document, but the IRI subject adds nothing to the triple's depth.
+#[test]
+fn nesting_of_documents_and_depth_of_triples_have_distinct_bounds() {
+    assert_eq!(MAX_NESTING, 64);
+    let term = |n| format!("{}1{}", "<<( <u:s> <u:p> ".repeat(n), " )>>".repeat(n));
+    let shape = |n| format!("shape <u:S> {{ hasValue={} . }}", term(n));
+    for profile in PROFILES {
+        let (graph, _) = parse(&shape(63), DEFAULT_BASE, profile).expect("64 open brackets");
+        let printed = write(&graph, None, &[], profile).expect("depth 63");
+        let (again, _) = parse(&printed, DEFAULT_BASE, profile).expect("written document");
+        assert!(is_isomorphic(&graph, &again));
+
+        // A parser may accept deeper input. The writer need not accept its graph.
+        let (graph, _) = parse(&shape(64), DEFAULT_BASE, profile).expect("65 open brackets");
+        let err = write(&graph, None, &[], profile).expect_err("depth 64");
+        let value = graph
+            .iter()
+            .find(|t| t.object.is_triple())
+            .expect("triple term");
+        assert_eq!(err.residual, std::slice::from_ref(value));
+        check_remainder(&graph, &err.residual, profile);
+        let err = parse(&shape(1024), DEFAULT_BASE, profile).expect_err("excessive nesting");
+        assert_eq!(err.code, Some("MAXDEPTH"));
+    }
+
+    // One blank node and one list, however many cells, leave room for 61 triple terms.
+    let doc = format!(
+        "<u:s> <u:p> [ <u:q> ( {}{} ) ] .",
+        "2 ".repeat(70),
+        term(61)
+    );
+    let (graph, _) = parse(&doc, DEFAULT_BASE, Profile::Extended).expect("nested list");
+    let text = write(&graph, None, &[], Profile::Extended).expect("depth 63");
+    let (again, _) = parse(&text, DEFAULT_BASE, Profile::Extended).expect("written list");
+    assert_eq!(again.len(), graph.len());
+    assert_eq!(descriptions(&again), descriptions(&graph));
+}
+
+/// SCE-WRITE-3. Exercise the remaining graph with a fresh call to the writer.
+fn check_remainder(graph: &[Triple], residual: &[Triple], profile: Profile) {
+    assert!(!residual.is_empty() && residual.iter().all(|t| graph.contains(t)));
+    let mut rest = graph.to_vec();
+    rest.retain(|t| !residual.contains(t));
+    let doc = write(&rest, None, &[], profile).expect("writable remainder");
+    let (again, _) = parse(&doc, "urn:other:base", profile).expect("written remainder");
+    assert!(is_isomorphic(&rest, &again), "{profile:?}\n{doc}");
+}
+
+#[test]
+fn the_document_iri_must_be_fragment_free_and_survive_resolution() {
+    let shape = "<u:S> a <http://www.w3.org/ns/shacl#NodeShape> .";
+    let ontology = "a <http://www.w3.org/2002/07/owl#Ontology> .";
+    for profile in PROFILES {
+        for graph in [
+            Vec::new(),
+            turtle(shape),
+            turtle(&format!("<u:doc#shapes> {ontology} {shape}")),
+        ] {
+            let err = write(&graph, None, &[], profile).expect_err("no document IRI");
+            assert!(err.missing_ontology);
+            assert_eq!(err.residual, graph);
+        }
+
+        // A fragment-free ontology is present but its IRI would change. Removing
+        // that triple leaves no document IRI, so the remainder cannot be written.
+        let graph = turtle(&format!("<http://example.org/a/../b> {ontology} {shape}"));
+        let err = write(&graph, None, &[], profile).expect_err("dot segment in document IRI");
+        assert!(!err.missing_ontology);
+        assert_eq!(err.residual, graph[..1]);
+    }
+}
+
+/// SCE-WRITE-3. The implementation counts a triple it cannot safely copy.
+#[test]
+fn the_residual_counts_triples_too_deep_to_copy() {
+    let p = NamedNode::new_unchecked("u:p");
+    let mut object = Term::from(p.clone());
+    for _ in 0..1000 {
+        object = Triple::new(p.clone(), p.clone(), object).into();
+    }
+    let mut graph = turtle("<u:doc> a <http://www.w3.org/2002/07/owl#Ontology> .");
+    graph.push(Triple::new(p.clone(), p, object));
+    for profile in PROFILES {
+        let err = write(&graph, None, &[], profile).expect_err("deep triple term");
+        assert!(err.residual.is_empty());
+        assert!(
+            err.message.contains(": 1 triple(s) cannot be written"),
+            "{err}"
+        );
+        assert!(write(&graph[..1], None, &[], profile).is_ok());
+    }
+}
+
+/// SCE-MAP-2 can produce a dot segment without resolving it as an IRIREF.
+#[test]
+fn a_prefixed_name_can_introduce_a_dot_segment() {
+    let source = r"PREFIX p: <http://example.org/a/> shape <u:S> { hasValue=p:\.\.\/b . }";
+    let expected =
+        turtle("<u:S> <http://www.w3.org/ns/shacl#hasValue> <http://example.org/a/../b> .");
+    for profile in PROFILES {
+        let (graph, outcome) = parse(source, DEFAULT_BASE, profile).expect(source);
+        assert!(graph.contains(&expected[0]));
+        let err = write(&graph, None, &outcome.prefixes, profile).expect_err("dot segment");
+        assert_eq!(err.residual, expected);
+        check_remainder(&graph, &err.residual, profile);
+    }
+}
+
 #[test]
 fn the_writer_refuses_what_the_specification_says_it_refuses() {
     let blocks = blocks();
@@ -132,10 +319,10 @@ fn the_writer_refuses_what_the_specification_says_it_refuses() {
                 }
                 Err(e) => {
                     assert!(refused_by.contains(&profile), "{profile:?}: {e}\n{text}");
-                    let mut rest = graph.clone();
-                    rest.retain(|t| !e.residual.contains(t));
-                    assert!(write(&rest, None, &[], profile).is_ok(), "{text}");
-                    if let Some(("residual", residual)) = blocks.get(i + 1) {
+                    check_remainder(&graph, &e.residual, profile);
+                    if *tag == "turtle-refused" {
+                        let (next, residual) = blocks.get(i + 1).expect("missing residual");
+                        assert_eq!(*next, "residual", "{text}");
                         let expected: Vec<Triple> = turtle(&format!("{prologue}\n{residual}"))
                             .into_iter()
                             .filter(|t| !ontology.contains(t))

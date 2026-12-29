@@ -19,6 +19,9 @@ Two service specs:
 | `sparq-server.yaml` | `ghcr.io/sparq-org/sparq-server` | 3030 | `GET /health` | Available |
 | `sparq-lws.yaml` | `ghcr.io/sparq-org/sparq-lws-core` | 3000 | `GET /livez` + `GET /readyz` | Activates once sq-lmz40 ships |
 
+For an attested-key evaluation of the LWS server on a Confidential VM (not yet run), see
+[`confidential-space/`](./confidential-space/README.md).
+
 ---
 
 ## Secure-defaults notice (R1/R2/R4/R9)
@@ -182,6 +185,9 @@ curl -sS -o /dev/null -w '%{http_code}\n' \
 **Status: activates once sq-lmz40 ships** (the `ghcr.io/sparq-org/sparq-lws-core` image
 is not yet published). The spec `sparq-lws.yaml` is structurally complete; deploy once the
 image is available.
+
+Before production, apply the [network lockdown](../lws-network-lockdown.md): operator routes off the public
+listener, storage reachable only by the server's identity, and audit logging on.
 
 The LWS server is **fail-closed by design** — anonymous mutation is rejected, DPoP is
 required, WebID verification is strict. No `SPARQ_AUTH_TOKEN` equivalent is needed; auth

@@ -52,7 +52,7 @@ vcqsh:QueryRequestShape a sh:NodeShape ;
       sh:order 4 ;
       sh:description "The accepted cryptosuites."@en ;
       rdfs:seeAlso spec:sec-accepted-securing ] ,
-    [ sh:path vcq:signatureMode ; sh:minCount 1 ; sh:in ( vcq:hidden vcq:revealed vcq:disclosed ) ;
+    [ sh:path vcq:signatureMode ; sh:minCount 1 ; sh:in ( vcq:hidden vcq:revealed ) ;
       sh:order 5 ; sh:description "The accepted signature modes."@en ; rdfs:seeAlso spec:sec-modes ] ,
     [ sh:path vcq:reuseMode ; sh:in ( vcq:freshProof vcq:linkedReuse vcq:unlinkedReuse ) ;
       sh:order 6 ; sh:description "The accepted credential reuse modes."@en ; rdfs:seeAlso spec:sec-reuse ] ,
@@ -145,8 +145,8 @@ vcqsh:IssuerKeysShape a sh:NodeShape ;
       rdfs:seeAlso spec:sec-accepted-securing ] ,
     [ sh:path vcq:issuer ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ;
       sh:order 3 ; sh:description "The issuer."@en ] ,
-    [ sh:path sec:verificationMethod ; sh:minCount 1 ; sh:node vcqsh:MultikeyShape ;
-      sh:order 4 ; sh:description "The issuer's keys."@en ] .
+    [ sh:path sec:verificationMethod ; sh:minCount 1 ; sh:node vcqsh:IssuerKeyShape ;
+      sh:order 4 ; sh:description "The issuer's keys, each of one of the three key types below (VCQ-REQ-10)."@en ] .
 
 vcqsh:TrustListReferenceShape a sh:NodeShape ;
   rdfs:label "Trust-list reference"@en ;
@@ -229,6 +229,47 @@ vcqsh:MultikeyShape a sh:NodeShape ;
     [ sh:path sec:publicKeyMultibase ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype sec:multibase ;
       sh:order 3 ; sh:description "The public key, in the encoding of its Multikey."@en ] .
 
+# A key of a listed-keys requirement (VCQ-REQ-10): a Multikey, or a key type that the entry's proof
+# method declares. Exactly one of the closed shapes holds, since their types differ.
+vcqsh:IssuerKeyShape a sh:NodeShape ;
+  rdfs:label "Issuer key"@en ;
+  rdfs:isDefinedBy spec:sec-trust ;
+  sh:xone ( vcqsh:MultikeyShape vcqsh:NativeIssuerKeyShape vcqsh:RegistryIssuerKeyShape ) .
+
+vcqsh:NativeIssuerKeyShape a sh:NodeShape ;
+  rdfs:label "Native issuer key"@en ;
+  rdfs:isDefinedBy spec:sec-trust ;
+  sh:nodeKind sh:IRI ;
+  sh:closed true ;
+  sh:property
+    [ sh:path rdf:type ; sh:minCount 1 ; sh:maxCount 1 ; sh:hasValue vcq:NativeIssuerKey ;
+      sh:order 1 ; sh:description "The type."@en ] ,
+    [ sh:path sec:controller ; sh:minCount 1 ; vcqsh:maxCountPerObject 1 ; sh:nodeKind sh:IRI ;
+      sh:order 2 ; sh:description "The controller of the key."@en ] ,
+    [ sh:path sec:publicKeyMultibase ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype sec:multibase ;
+      sh:order 3 ; sh:description "The raw public key bytes."@en ] .
+
+vcqsh:RegistryIssuerKeyShape a sh:NodeShape ;
+  rdfs:label "Registry issuer key"@en ;
+  rdfs:isDefinedBy spec:sec-trust ;
+  sh:nodeKind sh:IRI ;
+  sh:closed true ;
+  sh:property
+    [ sh:path rdf:type ; sh:minCount 1 ; sh:maxCount 1 ; sh:hasValue vcq:RegistryIssuerKey ;
+      sh:order 1 ; sh:description "The type."@en ] ,
+    [ sh:path sec:controller ; sh:minCount 1 ; vcqsh:maxCountPerObject 1 ; sh:nodeKind sh:IRI ;
+      sh:order 2 ; sh:description "The controller of the key."@en ] ,
+    [ sh:path sec:publicKeyMultibase ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype sec:multibase ;
+      sh:order 3 ; sh:description "The raw public key bytes."@en ] ,
+    [ sh:path vcq:registryRoot ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype sec:multibase ;
+      sh:order 4 ; sh:description "The root, encoded as the cryptosuite defines."@en ] ,
+    [ sh:path vcq:registryEpoch ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:nonNegativeInteger ;
+      sh:order 5 ; sh:description "The number of the registry state."@en ] ,
+    [ sh:path vcq:registrySize ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:nonNegativeInteger ;
+      sh:order 6 ; sh:description "The number of credentials under the root."@en ] ,
+    [ sh:path vcq:registrySignature ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype sec:multibase ;
+      sh:order 7 ; sh:description "The issuer's signature on the registry state."@en ] .
+
 # Annotation read by site/scripts/gen-vcq-shape-tables.py; validators ignore it.
 vcqsh:maxCountPerObject a rdf:Property ;
   rdfs:label "maximum count per JSON object"@en ;
@@ -283,12 +324,12 @@ vcqsh:QueryAnswerPresentationShape a sh:NodeShape ;
       sh:order 2 ; sh:description "The request digest."@en ] ,
     [ sh:path vcq:inputCommitment ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype sec:multibase ;
       sh:order 3 ; sh:description "The dataset commitment."@en ] ,
-    [ sh:path vcq:signatureMode ; sh:minCount 1 ; sh:maxCount 1 ; sh:in ( vcq:hidden vcq:revealed vcq:disclosed ) ;
+    [ sh:path vcq:signatureMode ; sh:minCount 1 ; sh:maxCount 1 ; sh:in ( vcq:hidden vcq:revealed ) ;
       sh:order 4 ; sh:description "The signature mode."@en ] ,
     [ sh:path vcq:reuseMode ; sh:maxCount 1 ; sh:in ( vcq:freshProof ) ;
       sh:order 5 ; sh:description "Present when the request has `reuseMode` (VCQ-PRE-11)."@en ] ,
     [ sh:path vcq:revealedSignature ; sh:nodeKind sh:BlankNode ; sh:node vcqsh:RevealedSignatureRecordShape ;
-      sh:order 6 ; sh:description "Present in revealed mode over one or more credentials. Checked by Check Revealed Signature Records."@en ;
+      sh:order 6 ; sh:description "Present with one record per credential when VCQ-PRE-5 requires at least one record. Checked by Check Revealed Signature Records."@en ;
       rdfs:seeAlso spec:sec-revealed-records ] ,
     [ sh:path vcq:trustListContent ; sh:maxCount 1 ; sh:datatype sec:multibase ;
       sh:order 7 ; sh:description "The exact list bytes, present under a trust-list reference. Checked by Resolve Issuer Policy."@en ] ,
@@ -329,7 +370,9 @@ vcqsh:RevealedSignatureRecordShape a sh:NodeShape ;
     [ sh:path vcq:signedMessage ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype sec:multibase ;
       sh:order 6 ; sh:description "The issuer record's `signedMessage`."@en ] ,
     [ sh:path vcq:signatureValue ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype sec:multibase ;
-      sh:order 7 ; sh:description "The issuer record's `signatureValue` (VCQ-PRE-7)."@en ] ;
+      sh:order 7 ; sh:description "The issuer record's `signatureValue` (VCQ-PRE-7)."@en ] ,
+    [ sh:path vcq:publicKey ; sh:maxCount 1 ; sh:datatype sec:multibase ;
+      sh:order 8 ; sh:description "The raw key, present if the Multikey holds only its digest (VCQ-PRE-5)."@en ] ;
   sh:or (
     [ sh:path vcq:issuer ; sh:maxCount 0 ]
     [ sh:path sec:verificationMethod ; sh:node vcqsh:MultikeyShape ]

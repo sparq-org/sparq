@@ -21,6 +21,11 @@ assert_eq!(outcome.prefixes.len(), 6); // 5 predeclared + ex
 `raw::shaclc12` / `raw::shaclc12ext` expose the generated streaming + chunked
 push APIs on their zero-dependency term model.
 
+Both profiles accept valid documents with up to **64** brackets open at once
+(`MAX_NESTING`). Each `{`, `(`, `[` or `<<(` token opens one bracket. Deeper
+documents can fail with `MAXDEPTH`. The writer reserves one level for the
+shape body and can refuse graphs at triple depth 64 or greater.
+
 ## ✨ What's inside
 
 - **Specified** in [`site/specs/shacl-compact-extended.typ`](../../site/specs/shacl-compact-extended.typ):
@@ -50,7 +55,9 @@ push APIs on their zero-dependency term model.
   printer — the first Rust-side SHACL-CS writer. Printing consumes the
   triples each construct re-emits on parse; a graph the profile cannot
   express returns the typed `ShaclcWriteError` verdict (exact residual
-  triples), never a lossy document. Round-trips the whole corpus
+  triples, with a count for triple terms too deep to copy), never a lossy
+  document. That includes IRIs that would not parse back unchanged.
+  Round-trips the whole corpus
   graph-isomorphically, and printed documents re-parse with
   `shaclc-parse@2.0.0` to oracle-isomorphic graphs (58/58 cross-impl).
 
