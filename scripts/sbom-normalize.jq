@@ -47,16 +47,17 @@ def canon_ref:
         "pkg:cargo/\($version)\($suffix)"
       else "pkg:cargo/\($name)@\($version)\($suffix)" end
   elif type == "string" and startswith("git+") and test("#") then
-    # sq-gg0qq.2 (GS-6): a GIT dependency (today only jeswr/solid-oidc-verifier).
+    # sq-gg0qq.2 (GS-6): a GIT dependency (deny.toml pins the allow-list).
     # cargo-cyclonedx 0.5.9 emits
-    #   git+https://<host>/<owner>/<repo>?rev=<sha>#<version>
-    # (the fragment is the bare version; the crate name is the repo basename — true for
-    # every git dep this workspace allows, deny.toml pins the allow-list). Canonicalise to
+    #   git+https://<host>/<owner>/<repo>?rev=<sha>#<version>         (crate named as the repo)
+    #   git+https://<host>/<owner>/<repo>?rev=<sha>#<name>@<version>  (any other crate name)
+    # Canonicalise to
     # the same host-independent form as every other component; the pin (rev) stays
     # discoverable in Cargo.lock + supply-chain/config.toml, not in the published ref.
     (sub("#.*$"; "") | sub("\\?.*$"; "") | sub("^.*/"; "")) as $name
-    | (sub("^[^#]*#"; "")) as $version
-    | "pkg:cargo/\($name)@\($version)"
+    | (sub("^[^#]*#"; "")) as $rest
+    | if ($rest | test("^[A-Za-z0-9_-]+@[^@]+$")) then "pkg:cargo/\($rest)"
+      else "pkg:cargo/\($name)@\($rest)" end
   else
     .
   end;
@@ -124,6 +125,10 @@ def canon_purl:
 #       -> a GIT dependency pinned to the maintainer's own repository (today only
 #          solid-oidc-verifier, sq-gg0qq.2). Supplier = the repository owner (the same
 #          identity as the VEX top-level supplier), url = the repository.
+#   * git+https://github.com/risc0/<allowed repo>?rev=<sha>#<name>@<version>
+#       -> a guest's zkVM fork of a crates.io crate, from one of the repositories that
+#          deny.toml's allow-git names.
+#          Supplier = the organization that owns the pinned repository, url = the repository.
 #   * anything else (none today)
 #       -> supplier NOT determinable -> OMITTED (no supplier emitted). Honest per NTIA.
 #
@@ -160,6 +165,13 @@ def derive_supplier($author):
     elif (($ref | test("^path\\+file://.*/zk/sparql-evaluator/methods/guest-canon#"))
           and (.name | test("^sparq[-_]canon[-_]check[-_]guest$"))) then
       {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
+    # The inputs of an MPC run: the relation, its guest and the statements.
+    elif (($ref | test("^path\\+file://.*/zk/sparql-evaluator/(mpc-input|methods/guest-mpc-input)#"))
+          and (.name | test("^sparq[-_]mpc[-_]input([-_]guest)?$"))) then
+      {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
+    elif (($ref | test("^path\\+file://.*/proof-methods/mpc-input#"))
+          and (.name | test("^sparq[-_]mpc[-_]proved[-_]input$"))) then
+      {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
     # The detached proof-methods workspace and its binary targets.
     elif (($ref | test("^path\\+file://.*/proof-methods/aggregate#"))
           and (.name | test("^sparq[-_]verifiable[-_]aggregate$"))) then
@@ -168,7 +180,7 @@ def derive_supplier($author):
           and (.name | test("^sparq[-_]vcq[-_](disclosed|tee([-_](enclave|holder|cs))?)$"))) then
       {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
     elif (($ref | test("^path\\+file://.*/proof-methods/answers#"))
-          and (.name | test("^sparq[-_]vcq[-_]tee[-_]cs$"))) then
+          and (.name | test("^sparq[-_](zk[-_]answers|vcq[-_]tee[-_]cs)$"))) then
       {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
     elif ($ref | test("^path\\+file://.*/vendor/")) then
       # vendored [patch.crates-io] upstream crate -> crates.io is the supplier-of-record
@@ -181,8 +193,14 @@ def derive_supplier($author):
       # repository (today only solid-oidc-verifier; deny.toml's sources allow-list keeps
       # this set closed). Supplier-of-record = the repository owner — the same identity as
       # the VEX top-level supplier, honestly determinable from the pinned source URL.
-      # A git dep from any OTHER host/owner still falls through to null (omitted honestly).
+      # A git dep from any host/owner not named here falls through to null (omitted honestly).
       {name: "Jesse Wright", url: [($ref | sub("^git\\+"; "") | sub("\\?.*$"; ""))]}
+    elif ($ref | test("^git\\+https://github\\.com/risc0/(zkcrypto-bls12_381|curve25519-dalek|RustCrypto-crypto-bigint|RustCrypto-hashes)\\?")) then
+      # The guests' forks of crates.io crates that use the zkVM's instructions, each pinned
+      # to a revision of the RISC Zero organization's repository. That repository supplied
+      # the bytes, not crates.io. The names are those in deny.toml's allow-git, and
+      # test_sbom_supplier.py fails when that list has an entry without a supplier here.
+      {name: "RISC Zero", url: [($ref | sub("^git\\+"; "") | sub("\\?.*$"; ""))]}
     else
       null    # not determinable -> omitted honestly
     end;

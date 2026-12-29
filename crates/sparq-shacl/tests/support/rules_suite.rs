@@ -1,145 +1,54 @@
-//! Manifest traversal and graph oracle for the rules suites.
+//! Census scoring and graph oracle for the rules suites.
 #![allow(dead_code)]
-use super::Outcome;
+use crate::support::manifest::{
+    entry_id, iri, load, term_path as path, walk_manifest, Entry, Scoreboard, MF, SHT,
+};
+use crate::support::Outcome;
 use oxrdf::graph::CanonicalizationAlgorithm;
-use oxrdf::{NamedNode, Term, Triple};
+use oxrdf::{Term, Triple};
 use sparq_core::Graph;
 use sparq_shacl::view::GraphView;
-use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::path::Path;
 
-pub const MF: &str = "http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#";
-pub const SHT: &str = "http://www.w3.org/ns/shacl-test#";
-pub const SH: &str = "http://www.w3.org/ns/shacl#";
 pub const SRLT: &str = "http://www.w3.org/ns/sparql-rl-tests#";
-pub fn iri(s: &str) -> Term {
-    NamedNode::new_unchecked(s).into()
-}
-pub fn root(folder: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/shacl/data-shapes/shacl12-test-suite/tests")
-        .join(folder)
-}
-pub fn path(term: &Term) -> Result<PathBuf, String> {
-    match term {
-        Term::NamedNode(n) => n
-            .as_str()
-            .strip_prefix("file://")
-            .map(PathBuf::from)
-            .ok_or_else(|| format!("Non-local resource {n}")),
-        _ => Err(format!("Expected file IRI: {term}")),
-    }
-}
-pub fn load(file: &Path) -> Result<Graph, String> {
-    let file = file.canonicalize().map_err(|e| e.to_string())?;
-    sparq_shacl::load_turtle_with_base(
-        &std::fs::read_to_string(&file).map_err(|e| e.to_string())?,
-        &format!("file://{}", file.display()),
-    )
-}
-pub fn object(view: &GraphView, subject: &Term, ns: &str, local: &str) -> Result<Term, String> {
-    view.object(subject, &format!("{ns}{local}"))
-        .ok_or_else(|| format!("Missing {local} on {subject}"))
-}
-#[derive(Default)]
+
+/// A complete census: an unusable manifest or a repeated entry stops the run.
 pub struct Score {
-    pub counts: BTreeMap<String, [usize; 3]>,
+    pub board: Scoreboard,
     seen: HashSet<String>,
 }
 impl Score {
-    pub fn walk(
-        &mut self,
-        file: &Path,
-        group: &str,
-        run: fn(&Graph, &GraphView, &Term) -> Result<Outcome, String>,
-    ) {
-        let file = file.canonicalize().expect("manifest exists");
-        let graph = load(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
-        let view = GraphView::new(&graph);
-        let manifests = view.subjects(
-            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
-            &iri(&format!("{MF}Manifest")),
-        );
-        assert!(!manifests.is_empty(), "No manifest in {}", file.display());
-        for manifest in manifests {
-            let includes = view.objects(&manifest, &format!("{MF}include"));
-            for include in includes
-                .into_iter()
-                .flat_map(|term| view.list_strict(&term).unwrap_or_else(|| vec![term]))
-            {
-                let next = path(&include).expect("local include");
-                let subgroup = if next.file_name().is_some_and(|n| n == "manifest.ttl")
-                    && next.parent() != file.parent()
-                {
-                    format!(
-                        "{group}/{}",
-                        next.parent()
-                            .unwrap()
-                            .file_name()
-                            .unwrap()
-                            .to_string_lossy()
-                    )
-                } else {
-                    group.into()
-                };
-                self.walk(&next, &subgroup, run);
-            }
-            for entries in view.objects(&manifest, &format!("{MF}entries")) {
-                for entry in view
-                    .list_strict(&entries)
-                    .expect("well-formed entries list")
-                {
-                    let Term::NamedNode(n) = &entry else {
-                        panic!("Entry must have an IRI")
-                    };
-                    assert!(self.seen.insert(n.as_str().into()), "Duplicate entry {n}");
-                    // Only withdrawn entries are inapplicable to this report.
-                    if view
-                        .objects(&entry, &format!("{MF}status"))
-                        .contains(&iri(&format!("{SHT}withdrawn")))
-                    {
-                        continue;
-                    }
-                    let outcome = run(&graph, &view, &entry).unwrap_or_else(Outcome::Fail);
-                    crate::support::earl(n.as_str(), &outcome);
-                    let counts = self.counts.entry(group.into()).or_default();
-                    match outcome {
-                        Outcome::Pass => counts[0] += 1,
-                        Outcome::Fail(why) => {
-                            counts[1] += 1;
-                            println!("FAIL {n}: {why}");
-                        }
-                        Outcome::Skip(why) => {
-                            counts[2] += 1;
-                            println!("SKIP {n}: {why}");
-                        }
-                    }
-                }
-            }
+    pub fn new(root: &Path) -> Self {
+        Score {
+            board: Scoreboard::new(root),
+            seen: HashSet::new(),
         }
     }
-    pub fn report(&self) -> [usize; 3] {
-        let mut total = [0; 3];
-        for (group, counts) in &self.counts {
-            println!(
-                "{group}: pass={} fail={} skip={}",
-                counts[0], counts[1], counts[2]
-            );
-            for i in 0..3 {
-                total[i] += counts[i];
+
+    pub fn walk(&mut self, manifest: &Path, run: fn(&GraphView, &Term) -> Result<Outcome, String>) {
+        walk_manifest(manifest, load, &mut |file, entry| {
+            let Entry { view, node, .. } =
+                entry.unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+            assert!(node.is_named_node(), "Entry must have an IRI");
+            let id = entry_id(node);
+            assert!(self.seen.insert(id.clone()), "Duplicate entry {id}");
+            // Only withdrawn entries are inapplicable to this report.
+            if view
+                .objects(node, &format!("{MF}status"))
+                .contains(&iri(&format!("{SHT}withdrawn")))
+            {
+                return;
             }
-        }
-        println!(
-            "TOTAL: pass={} fail={} skip={}",
-            total[0], total[1], total[2]
-        );
-        total
+            self.board
+                .record(file, &id, run(view, node).unwrap_or_else(Outcome::Fail));
+        });
     }
 
     /// CI supplies the expected total, pass floor, failure ceiling and skip ceiling.
     /// EARL mode reports the census of the selected manifest.
-    pub fn finish(&self, ratchet: Option<[usize; 4]>) {
-        let count = Self::check_census(self.report(), ratchet);
+    pub fn finish(&self, title: &str, ratchet: Option<[usize; 4]>) {
+        let count = Self::check_census(self.board.report(title), ratchet);
         if ratchet.is_none() {
             println!("CENSUS_COMPLETE {count}");
         }

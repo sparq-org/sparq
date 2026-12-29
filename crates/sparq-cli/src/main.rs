@@ -6,6 +6,8 @@ use sparq_core::dict::{Dict, Id};
 use std::io::Read;
 use std::time::Instant;
 
+#[cfg(feature = "reason-profile")]
+mod reason_profile;
 // (sq-lsp7k.8) Materializing tabular→RDF import (CSV direct mapping + the R2RML
 // materializing subset over CSV logical tables). The whole module exists only under the
 // opt-in `tabular` feature; the default CLI build carries none of it.
@@ -384,7 +386,7 @@ fn main() {
         #[cfg(feature = "tabular")]
         Some("tabular") => tabular::cmd_tabular(&args),
         _ => {
-            eprintln!("usage:\n  sparq-cli query <data-file> <format> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count]\n  sparq-cli bench <data-file> <format> <queries-dir> [iters]\n  sparq-cli memstat <data-file> <format> [compressed]  # deterministic memory-composition breakdown (B/triple) + RSS\n  sparq-cli ingest <file[.gz|.bz2]> [parse|intern|full] [max_millions]\n  sparq-cli save <data-file> <format> <dir> [compressed]  # build + persist indexes to disk\n  sparq-cli recompress <src-dir> <dst-dir>          # re-persist with block-compressed indexes\n  sparq-cli compact <persist-dir>                   # WAL compact/vacuum: physically purge erased data (offline)\n  sparq-cli query-mmap <dir> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count]  # query with indexes MEMORY-MAPPED (out-of-core)\n\n  env SPARQ_STORE_PROFILE=raw|compressed selects the in-RAM store profile on the shared load path (query/bench/reason/scaling); unset=raw; unknown value is a hard error");
+            eprintln!("usage:\n  sparq-cli query <data-file> <format> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count] [--shapes <shapes-file>]\n  sparq-cli bench <data-file> <format> <queries-dir> [iters]\n  sparq-cli memstat <data-file> <format> [compressed]  # deterministic memory-composition breakdown (B/triple) + RSS\n  sparq-cli ingest <file[.gz|.bz2]> [parse|intern|full] [max_millions]\n  sparq-cli save <data-file> <format> <dir> [compressed]  # build + persist indexes to disk\n  sparq-cli recompress <src-dir> <dst-dir>          # re-persist with block-compressed indexes\n  sparq-cli compact <persist-dir>                   # WAL compact/vacuum: physically purge erased data (offline)\n  sparq-cli query-mmap <dir> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count] [--shapes <shapes-file>]  # query with indexes MEMORY-MAPPED (out-of-core)\n\n  env SPARQ_STORE_PROFILE=raw|compressed selects the in-RAM store profile on the shared load path (query/bench/reason/scaling); unset=raw; unknown value is a hard error");
             std::process::exit(2);
         }
     }
@@ -1225,8 +1227,13 @@ impl Closure {
     }
 }
 
-/// Parse the input, materialize the closure and report the expansion.
-fn load_reasoned(path: &str, format: &str, profile: sparq_reason::Profile) -> Closure {
+/// Parse the input, run `materialize` for `profile` and report the expansion.
+fn load_reasoned(
+    path: &str,
+    format: &str,
+    profile: sparq_reason::Profile,
+    materialize: impl FnOnce(sparq_reason::Profile, &mut Dict, &mut Vec<[Id; 3]>) -> usize,
+) -> Closure {
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
         eprintln!("error reading {path}: {e}");
         std::process::exit(1);
@@ -1237,7 +1244,7 @@ fn load_reasoned(path: &str, format: &str, profile: sparq_reason::Profile) -> Cl
     });
     let base = triples.len();
     let t = Instant::now();
-    let added = sparq_reason::materialize(profile, &mut dict, &mut triples);
+    let added = materialize(profile, &mut dict, &mut triples);
     eprintln!(
         "reasoned [{:?}]: {base} -> {} triples (+{added} entailed) in {:.3}s",
         profile,
@@ -1325,7 +1332,50 @@ fn load_with_reasoning(path: &str, format: &str, profile: &str) -> Closure {
         );
         std::process::exit(2);
     });
-    load_reasoned(path, format, prof)
+    load_reasoned(path, format, prof, sparq_reason::materialize)
+}
+
+/// Take `reason`'s `--profile[=N]` flag (print the costliest N rules, default 10) out of `args`.
+fn take_profile_flag(args: &mut Vec<String>) -> Option<usize> {
+    let mut top = None;
+    args.retain(|a| match a.strip_prefix("--profile") {
+        Some("") => {
+            top = Some(10);
+            false
+        }
+        Some(n) if n.starts_with('=') => {
+            top = Some(n[1..].parse().ok().filter(|&n| n > 0).unwrap_or_else(|| {
+                eprintln!("--profile={}: expected a positive number of rules", &n[1..]);
+                std::process::exit(2);
+            }));
+            false
+        }
+        _ => true,
+    });
+    top
+}
+
+/// [`load_with_reasoning`] with `--profile`: also print the `top` costliest rules.
+#[cfg_attr(not(feature = "reason-profile"), allow(unused_variables))]
+fn load_with_rule_costs(path: &str, format: &str, profile: &str, top: usize) -> Closure {
+    #[cfg(feature = "reason-profile")]
+    match sparq_reason::Profile::parse(profile) {
+        Some(prof) => load_reasoned(path, format, prof, |p, dict, triples| {
+            reason_profile::materialize(top, p, dict, triples)
+        }),
+        None => {
+            eprintln!("--profile covers the rdfs and owl profiles, not '{profile}'");
+            std::process::exit(2);
+        }
+    }
+    #[cfg(not(feature = "reason-profile"))]
+    {
+        eprintln!(
+            "--profile needs the opt-in `reason-profile` cargo feature \
+             (cargo run -p sparq-cli --features reason-profile -- …)"
+        );
+        std::process::exit(2);
+    }
 }
 
 /// (sq-p4zci) Recognise the `datalog:<rules.dlog>` reasoning profile and return the
@@ -1545,19 +1595,25 @@ fn cmd_classify(args: &[String]) {
 }
 
 /// `reason <data-file> <format> <profile> [out.nt]` — materialize the entailed closure and
-/// report the expansion; with `out.nt`, write the full closure as N-Triples.
+/// report the expansion; with `out.nt`, write the full closure as N-Triples. `--profile[=N]`
+/// also reports what each rule cost.
 fn cmd_reason(args: &[String]) {
+    let mut args = args.to_vec();
+    let rule_costs = take_profile_flag(&mut args);
     let (path, format, profile) = match (args.get(2), args.get(3), args.get(4)) {
         (Some(p), Some(f), Some(pr)) => (p.as_str(), f.as_str(), pr.as_str()),
         _ => {
             eprintln!(
-                "usage: sparq-cli reason <data-file> <format> <rdfs|owl|n3|el|datalog:<rules.dlog>> [out.nt]"
+                "usage: sparq-cli reason <data-file> <format> <rdfs|owl|n3|el|datalog:<rules.dlog>> [out.nt] [--profile[=N]]"
             );
             std::process::exit(2);
         }
     };
     // N3 proof output (EYE --proof analogue): print each derivation step.
-    if profile.eq_ignore_ascii_case("n3") && args.iter().any(|a| a == "--proof") {
+    if rule_costs.is_none()
+        && profile.eq_ignore_ascii_case("n3")
+        && args.iter().any(|a| a == "--proof")
+    {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
             eprintln!("error reading {path}: {e}");
             std::process::exit(1);
@@ -1585,7 +1641,10 @@ fn cmd_reason(args: &[String]) {
     if let Some(out) = out {
         refuse_output_in_store(out);
     }
-    let mut closure = load_with_reasoning(path, format, profile);
+    let mut closure = match rule_costs {
+        Some(top) => load_with_rule_costs(path, format, profile, top),
+        None => load_with_reasoning(path, format, profile),
+    };
     // With an output path the closure may itself go to stdout (#6466).
     let report = |count: usize| {
         if out.is_some() {
@@ -1672,7 +1731,7 @@ fn cmd_query_mmap(args: &[String]) {
     let (dir, sparql) = match (args.get(2), args.get(3)) {
         (Some(d), Some(q)) => (d.as_str(), q.as_str()),
         _ => {
-            eprintln!("usage: sparq-cli query-mmap <dir> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count]");
+            eprintln!("usage: sparq-cli query-mmap <dir> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count] [--shapes <shapes-file>]");
             std::process::exit(2);
         }
     };
@@ -1680,6 +1739,7 @@ fn cmd_query_mmap(args: &[String]) {
     // line, `--format` for the SELECT/ASK serialisation (default table).
     let count_only = args.iter().any(|a| a == "--count");
     let out_fmt = out_format_flag(args);
+    let shapes = shapes_flag(args);
 
     let t = Instant::now();
     // Read-only (a shared lock): several readers may query one index side by side.
@@ -1696,7 +1756,7 @@ fn cmd_query_mmap(args: &[String]) {
     );
     // The mmap-backed Graph borrows its on-disk permutations for the whole of `g`'s scope;
     // `emit_query_results` takes `&g` and finishes before `g` drops, so the borrow is sound.
-    emit_query_results(&g, sparql, count_only, out_fmt);
+    with_query_services(g, shapes, |g| emit_query_results(g, sparql, count_only, out_fmt));
 }
 
 /// Whether `format` is an RDF serialization this CLI accepts. Kept in lock-step
@@ -2775,7 +2835,7 @@ fn cmd_query(args: &[String]) {
         (Some(p), Some(f), Some(q)) => (p, f, q),
         _ => {
             eprintln!(
-                "usage: sparq-cli query <data-file> <format> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count]"
+                "usage: sparq-cli query <data-file> <format> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count] [--shapes <shapes-file>]"
             );
             std::process::exit(2);
         }
@@ -2784,6 +2844,7 @@ fn cmd_query(args: &[String]) {
     // we emit real results. `--format` selects the SELECT/ASK serialisation (default table).
     let count_only = args.iter().any(|a| a == "--count");
     let out_fmt = out_format_flag(args);
+    let shapes = shapes_flag(args);
 
     let g = match reason_flag(args) {
         Some(profile) => {
@@ -2792,7 +2853,45 @@ fn cmd_query(args: &[String]) {
         None => load(path, format),
     };
 
-    emit_query_results(&g, sparql, count_only, out_fmt);
+    with_query_services(g, shapes, |g| emit_query_results(g, sparql, count_only, out_fmt));
+}
+
+/// (sq-lsp7k.2.3) The optional `--shapes <file>` flag of `query` and `query-mmap`.
+/// Exits 2 without a value, or in a build without the `shacl` feature.
+fn shapes_flag(args: &[String]) -> Option<String> {
+    let i = args.iter().position(|a| a == "--shapes")?;
+    let Some(path) = args.get(i + 1) else {
+        eprintln!("--shapes needs a SHACL shapes file");
+        std::process::exit(2);
+    };
+    if !cfg!(feature = "shacl") {
+        eprintln!("--shapes needs the opt-in `shacl` cargo feature (cargo run -p sparq-cli --features shacl -- …)");
+        std::process::exit(2);
+    }
+    Some(path.clone())
+}
+
+/// (sq-lsp7k.2.3) Runs `f` over `g`. With the `shacl` feature, the query can read
+/// SHACL validation results of `g` through `SERVICE <urn:sparq:shacl:validate>`.
+#[cfg(feature = "shacl")]
+fn with_query_services(g: sparq_core::Graph, shapes: Option<String>, f: impl FnOnce(&sparq_core::Graph)) {
+    use std::sync::Arc;
+    let g = Arc::new(g);
+    let mut service = sparq_shacl::service::ValidateService::new(g.clone());
+    if let Some(path) = shapes {
+        // The file name selects the format, as the data's format argument does not apply.
+        let format = split_compression(&path).0.rsplit('.').next().unwrap_or_default();
+        let format = if is_known_format(format) { format } else { "turtle" };
+        service = service.with_shapes(Arc::new(load_quiet_raw(&path, format)));
+    }
+    let mut services = sparq_engine::LocalServiceRegistry::new();
+    service.register(&mut services);
+    sparq_engine::with_local_services(&services, || f(&g));
+}
+
+#[cfg(not(feature = "shacl"))]
+fn with_query_services(g: sparq_core::Graph, _shapes: Option<String>, f: impl FnOnce(&sparq_core::Graph)) {
+    f(&g);
 }
 
 /// (sq-iwyy) The shared result-emission core used by BOTH `query` and
