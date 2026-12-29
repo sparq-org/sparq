@@ -325,7 +325,7 @@ impl OdrlEnforcement {
     /// Whether `target`'s name allows a permission to grant `mode` on it.
     fn grantable(mode: Mode, target: &str) -> bool {
         mode == Mode::Read
-            || !(target.ends_with('/') || crate::decide::is_control_document_name(target))
+            || !(target.ends_with('/') || crate::is_control_document_name(target))
     }
 
     /// Whether some attached policy's [`decide`] permits the actions `mode` stands for (see

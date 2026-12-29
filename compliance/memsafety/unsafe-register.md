@@ -94,7 +94,7 @@ Recurring invariant shorthands used below:
 | `src/lib.rs:14127` | `std::env::set_var` | single-threaded test that removes the variable before normal return | The `build_external_quads_bounded_open_writers` test sets `SPARQ_QUADS_SPILL_MAX_OPEN` to exercise the bounded writer pool. No other thread reads the env in the test. Edition-2024 made `set_var` `unsafe`. |
 | `src/lib.rs:14131` | `std::env::remove_var` | same single-threaded test, variable removed before normal return | The test removes the variable after the build call without saving or restoring any prior value. Edition-2024 made `remove_var` `unsafe`. |
 | `src/store.rs:109` | slice reinterpret (read) | page-align; whole `[u32;3]` triples | `n = len/12`; mmap base ≥ 4-byte u32 align. |
-| `src/store.rs:1406` | slice reinterpret (write) | POD-bytes | reinterpret contiguous `[u32;3]` rows as bytes for `crate::write_fresh`. |
+| `src/store.rs:1404` | slice reinterpret (write) | POD-bytes | reinterpret contiguous `[u32;3]` rows as bytes for `crate::write_fresh`. |
 | `src/backing.rs:78` | `MmapOptions::map` | own-for-lifetime | Shared read-only map site for dictionary, cache and permutation files above the internal threshold; existing directory pins retain ownership. Small files are decoded into owned typed vectors. |
 | `src/dict.rs:581` | `from_utf8_unchecked` | bytes came from a `&str` we wrote / a validated dict | TRUSTED path only — the untrusted mmap path uses `rd_str_checked` and is validated at open (sq-znld). |
 | `src/dict.rs:830` | slice reinterpret (read) | page-align; LE u64 array | `len/8`; mmap base ≥ 8. **B5** (validated at open). |
@@ -136,12 +136,12 @@ re-derived from `scripts/unsafe-gate.py --list`. [OPUS-5]
 
 | File:line | Kind | Invariant relied on | Why sound / how bounded |
 |---|---|---|---|
-| `src/store.rs:213` | mut slice reinterpret | `words` is u32-aligned, holds ≥ `len` bytes; region exclusively owned | `AlignedBytes::from_vec` over-allocates to a word boundary (`len.div_ceil(4)` u32s); `copy_from_slice` fills exactly `len` bytes of the freshly-allocated, unaliased buffer. |
-| `src/store.rs:221` | slice reinterpret (read) | u32-aligned, ≥ `len` initialised bytes | `AlignedBytes::as_bytes` reads the bytes copied in above; base ≥ 4-byte aligned by construction (review 1874). |
-| `src/store.rs:291` | `Mmap::map` (`open_backing`) | own-for-lifetime | the SINGLE read-backing map site, shared by `VectorStore::open` (`.spqv`) and `DiskAnnIndex::open` (`.spqg`); `open_validated` bounds every offset afterwards. Native-only — wasm32 takes the owned-bytes branch. **B5**. |
-| `src/store.rs:779` | slice reinterpret (write) | f32 has no invalid bit patterns; `align(f32) ≥ align(u8)` | `finalize`: the f32 data section → LE bytes for `write_all`; big-endian hosts are rejected by the WRITER (`create`/`create_inner`). The READER accepts them: `open_validated` validates the complete little-endian structure first and only then byte-swaps the dense f32 words into owned aligned storage (sq-i7w), so no `unsafe` site gains a new precondition. |
-| `src/store.rs:1065` | slice reinterpret (read) | `start` is a multiple of 4 ⇒ f32-aligned; range validated in `open` | `slot_vector`: the backing is u32-aligned for BOTH branches — page-aligned map, or `AlignedBytes` (review 1874 fixed a UB align bug here); `debug_assert_eq!` checks it; f32 accepts any bit pattern. **B5**. |
-| `src/store.rs:1585` | slice reinterpret (write) | f32 no invalid patterns; align ok | the streaming builder's `put`: f32→LE bytes for `write_all` after `validate_vector`. |
+| `src/store.rs:218` | mut slice reinterpret | `words` is u32-aligned, holds ≥ `len` bytes; region exclusively owned | `AlignedBytes::as_bytes_mut`: both constructors (`from_slice`, and `read_store` in `store/authenticated.rs`) allocate `len.div_ceil(4)` zeroed u32s, so `len` bytes are in bounds and initialised; `&mut self` makes the borrow exclusive; every byte pattern is a valid u32. |
+| `src/store.rs:224` | slice reinterpret (read) | u32-aligned, ≥ `len` initialised bytes | `AlignedBytes::as_bytes` reads those same words, zeroed when allocated; base ≥ 4-byte aligned by construction (review 1874). |
+| `src/store.rs:294` | `Mmap::map` (`open_backing`) | own-for-lifetime | the SINGLE read-backing map site, shared by `VectorStore::open` (`.spqv`) and `DiskAnnIndex::open` (`.spqg`); `open_validated` bounds every offset afterwards. Native-only — wasm32 takes the owned-bytes branch. **B5**. |
+| `src/store.rs:789` | slice reinterpret (write) | f32 has no invalid bit patterns; `align(f32) ≥ align(u8)` | `finalize`: the f32 data section → LE bytes for `write_all`; big-endian hosts are rejected by the WRITER (`create`/`create_inner`). The READER accepts them: `open_validated` validates the complete little-endian structure first and only then byte-swaps the dense f32 words into owned aligned storage (sq-i7w), so no `unsafe` site gains a new precondition. |
+| `src/store.rs:1078` | slice reinterpret (read) | `start` is a multiple of 4 ⇒ f32-aligned; range validated in `open` | `slot_vector`: the backing is u32-aligned for BOTH branches — page-aligned map, or `AlignedBytes` (review 1874 fixed a UB align bug here); `debug_assert_eq!` checks it; f32 accepts any bit pattern. **B5**. |
+| `src/store.rs:1604` | slice reinterpret (write) | f32 no invalid patterns; align ok | the streaming builder's `put`: f32→LE bytes for `write_all` after `validate_vector`. |
 | `src/diskann.rs:441` | slice reinterpret (read) | f32 no invalid patterns; align ok | build path: f32→LE bytes copied into the fixed-width record; LE target asserted; borrows `b.vectors`. |
 | `src/diskann.rs:788` | slice reinterpret (read) | `start` a multiple of 4 ⇒ f32-aligned; range validated in `open_validated` | `node_vector`: `debug_assert_eq!` checks alignment; both backings are ≥ 4-byte aligned; f32 accepts any bit pattern; borrows the backing. **B5**. |
 | `src/simd.rs:85` | ordered SIMD dispatch | the compiled kernel's ISA is available | `active_kernel()` checks AVX2 and FMA on x86_64 or NEON on aarch64. All other targets only compile the scalar arm. The test mask can only disable SIMD. |
@@ -158,7 +158,7 @@ re-derived from `scripts/unsafe-gate.py --list`. [OPUS-5]
 |---|---|---|---|
 | `src/main.rs:1068` | `Mmap::map` | own-for-lifetime | read-only map of a perm file held open for the call. |
 | `src/main.rs:1071` | slice reinterpret (read) | page-align; whole `[u32;3]` rows | `n = len/12`; `n==0` handled. CLI utility over a file the operator named. |
-| `src/main.rs:1933` (`mimalloc`) | C declaration of `mi_collect` | `void mi_collect(bool force)` in `mimalloc.h` | The same feature links the global allocator. The call takes a boolean by value, accepts no pointers and leaves live allocations valid. |
+| `src/main.rs:1934` (`mimalloc`) | C declaration of `mi_collect` | `void mi_collect(bool force)` in `mimalloc.h` | The same feature links the global allocator. The call takes a boolean by value, accepts no pointers and leaves live allocations valid. |
 
 ### `sparq-zk-compose` — 3 sites (cross-process advisory file locks)
 

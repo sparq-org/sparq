@@ -326,7 +326,7 @@
     },
     {
       "id": "A.2-7",
-      "description": "Class by member: schnorr-poseidon2-merkle-2026 (extended profile, legacy reading) gives 0x7F; eddsa-sha256-merkle-2026 and mldsa44-sha256-merkle-2026 give the all-zero key of the base profile; eddsa-sha256-merkle-salted-2026, lms-poseidon2-merkle-2026 and schnorr-poseidon2-merkle-pos-2026 give class 0x00 (invalid under the XML Schema 1.1 timezone grammar). Full keys for the first two groups computed by the repository code.",
+      "description": "Class by member: schnorr-poseidon2-merkle-2026 and mldsa44-poseidon2-merkle-2026 (extended profile, legacy reading) give 0x7F; eddsa-sha256-merkle-2026 gives the all-zero key of the base profile; eddsa-sha256-merkle-salted-2026, lms-poseidon2-merkle-2026 and schnorr-poseidon2-merkle-pos-2026 give class 0x00 (invalid under the XML Schema 1.1 timezone grammar). Full keys for the first two groups computed by the repository code.",
       "requirements": [
         "ENC-3",
         "ENC-4"
@@ -339,8 +339,8 @@
       "expected": {
         "classByMember": {
           "schnorr-poseidon2-merkle-2026": "0x7F",
+          "mldsa44-poseidon2-merkle-2026": "0x7F",
           "eddsa-sha256-merkle-2026": "0x00",
-          "mldsa44-sha256-merkle-2026": "0x00",
           "eddsa-sha256-merkle-salted-2026": "0x00",
           "lms-poseidon2-merkle-2026": "0x00",
           "schnorr-poseidon2-merkle-pos-2026": "0x00"

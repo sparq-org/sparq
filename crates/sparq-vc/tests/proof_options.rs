@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use oxrdf::{Literal, NamedNode, NamedOrBlankNode, Term, Triple};
 use proptest::prelude::*;
 use sparq_core::Graph;
-use sparq_vc::did::{Did, DidError, DidKeyResolver, DidResolver};
+use sparq_vc::did::{DidError, DidKeyResolver, DidResolver};
 use sparq_vc::{
     sign, sign_graph, verify, verify_graph, DataIntegrityProof, ProofConfig, ProofOptionError,
     SigningKey, VcError, VerifiedProof, VerifyingKey, SUPPORTED_PURPOSE_TERMS,
@@ -163,9 +163,6 @@ fn fixture() -> Fixture {
 }
 
 /// A `did:key` resolver that counts how often it is consulted.
-///
-/// `verify` calls `resolve_str`, which for a non-DID IRI fails before `resolve`,
-/// so both entry points count.
 #[derive(Default)]
 struct CountingResolver(Cell<usize>);
 
@@ -176,14 +173,9 @@ impl CountingResolver {
 }
 
 impl DidResolver for CountingResolver {
-    fn resolve(&self, did: &Did) -> Result<VerifyingKey, DidError> {
+    fn resolve_method(&self, method: &str, purpose: &str) -> Result<VerifyingKey, DidError> {
         self.0.set(self.0.get() + 1);
-        DidKeyResolver.resolve(did)
-    }
-
-    fn resolve_str(&self, s: &str) -> Result<VerifyingKey, DidError> {
-        self.0.set(self.0.get() + 1);
-        DidKeyResolver.resolve_str(s)
+        DidKeyResolver.resolve_method(method, purpose)
     }
 }
 

@@ -139,20 +139,23 @@ vocab! {
 impl Vocab {
     /// The built-in annotation properties of OWL 2 (Structural Specification §10.1) plus the
     /// ontology properties, which carry no logical meaning.
+    pub(crate) fn builtin_annotation_properties(&self) -> [Id; 9] {
+        [
+            self.rdfs_label,
+            self.rdfs_comment,
+            self.rdfs_see_also,
+            self.rdfs_is_defined_by,
+            self.version_info,
+            self.owl_deprecated,
+            self.prior_version,
+            self.backward_compatible_with,
+            self.incompatible_with,
+        ]
+    }
+
+    /// Whether `p` is one of the [built-in ones](Self::builtin_annotation_properties).
     pub(crate) fn is_builtin_annotation_property(&self, p: Id) -> bool {
-        p != NO_ID
-            && [
-                self.rdfs_label,
-                self.rdfs_comment,
-                self.rdfs_see_also,
-                self.rdfs_is_defined_by,
-                self.version_info,
-                self.owl_deprecated,
-                self.prior_version,
-                self.backward_compatible_with,
-                self.incompatible_with,
-            ]
-            .contains(&p)
+        p != NO_ID && self.builtin_annotation_properties().contains(&p)
     }
 }
 
