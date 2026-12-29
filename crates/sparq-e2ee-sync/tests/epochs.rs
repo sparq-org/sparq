@@ -7,7 +7,7 @@ use sparq_e2ee_ng::broker_protocol::Response;
 use sparq_e2ee_ng::capability::Capability;
 use sparq_e2ee_ng::epoch::HistoryPolicy;
 use sparq_e2ee_ng::ids::Secret32;
-use sparq_e2ee_sync::{Access, Branch, Client, Error, MemoryStore, Settings};
+use sparq_e2ee_sync::{Access, Branch, Client, Error, MemoryStore, Settings, SnapshotCheck};
 
 const FORWARD: HistoryPolicy = HistoryPolicy::ForwardOnly;
 const REKEYED: HistoryPolicy = HistoryPolicy::HistoryRekeyed;
@@ -312,6 +312,12 @@ fn members_agree_on_one_of_two_competing_epochs() {
             assert_eq!(rows(client), rows(&joiner));
             assert_eq!(client.frontier(), joiner.frontier());
         }
+        // Each device compared the snapshot of the other one, and only one of them counts.
+        let mut snapshots = a.snapshots();
+        snapshots.extend(twin.snapshots());
+        let checks: Vec<SnapshotCheck> = snapshots.into_values().collect();
+        assert_eq!(checks, [SnapshotCheck::Same]);
+        assert!(joiner.snapshots().is_empty());
         // One of the two edits is lost, and its author can tell.
         let lost = [a.lost_writes().unwrap(), twin.lost_writes().unwrap()];
         assert_eq!(lost.concat().len(), 1);
@@ -664,8 +670,9 @@ fn a_rival_of_an_earlier_epoch_is_found_late() {
         sync(&mut a, &broker);
         sync(&mut twin, &broker);
         let keys = [world.add_epoch(1), world.add_epoch(2), world.add_epoch(1)];
+        let mut starts = Vec::new();
         for keys in &keys[..2] {
-            world.begin(&mut a, *keys, &[0, 1], REKEYED).unwrap();
+            starts.push(world.begin(&mut a, *keys, &[0, 1], REKEYED).unwrap());
             insert(&mut a, 2, 2);
             sync(&mut a, &broker);
         }
@@ -680,7 +687,7 @@ fn a_rival_of_an_earlier_epoch_is_found_late() {
         sync(&mut joiner, &broker);
         assert_eq!(rows(&joiner), rows(&a));
 
-        world.begin(&mut twin, keys[2], &[0, 1], REKEYED).unwrap();
+        starts[1] = world.begin(&mut twin, keys[2], &[0, 1], REKEYED).unwrap();
         insert(&mut twin, 3, 3);
         sync(&mut twin, &broker);
 
@@ -698,7 +705,12 @@ fn a_rival_of_an_earlier_epoch_is_found_late() {
         }
         assert_eq!(a.conflicting_transitions().len(), 1);
         assert_eq!(a.conflicting_transitions(), twin.conflicting_transitions());
-        outcomes[usize::from(a.lost_writes().unwrap().is_empty())] += 1;
+        let first_won = a.lost_writes().unwrap().is_empty();
+        assert_eq!(joiner.started_from(), Some(starts[usize::from(!first_won)]));
+        // Of the winning side, those are left out that a client made or started from.
+        assert_eq!(joiner.snapshots().len(), usize::from(first_won));
+        assert_eq!(twin.snapshots().len(), if first_won { 2 } else { 0 });
+        outcomes[usize::from(first_won)] += 1;
     }
 }
 

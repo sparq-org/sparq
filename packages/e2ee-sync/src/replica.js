@@ -53,6 +53,10 @@ export class Replica {
     return JSON.parse(this.#client.lostWrites());
   }
 
+  snapshots() {
+    return JSON.parse(this.#client.snapshots());
+  }
+
   async reissueLost() {
     return this.#edit((client) => client.reissueLost());
   }

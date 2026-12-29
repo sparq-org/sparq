@@ -1229,6 +1229,31 @@ impl Repo {
         }
     }
 
+    /// The snapshot that a transition has to carry, without its state, and the unpruned
+    /// commits that lead to that state.
+    pub(super) fn carried_by(&self, id: &CommitId) -> Result<(Snapshot, HashSet<ContentId>)> {
+        let content = self.ids.get(id).filter(|c| self.counts(c));
+        let (content, node) = content
+            .and_then(|c| Some((c, self.nodes.get(c)?)))
+            .ok_or(Error::Schema("commit does not count after the base"))?;
+        if node.root != Some(*content) {
+            return Err(Error::Schema("commit is no transition"));
+        }
+        let closes = node.parents.first().and_then(|p| self.fact(p));
+        let snapshot = Snapshot {
+            label: FrontierLabel {
+                repo: self.trust.repo,
+                branch: self.trust.branch,
+                epoch: self.epochs[&node.root].authority.epoch,
+                frontier: node.parents.iter().copied().collect(),
+            },
+            covered: BTreeMap::new(),
+            closed: self.closed_before(closes.and_then(|(root, _)| root)),
+            state: Vec::new(),
+        };
+        Ok((snapshot, self.ancestors(&node.parents).0))
+    }
+
     /// The closed epochs below one that counts.
     fn closed_before(&self, root: Root) -> Vec<Closed> {
         let mut closed = self.base.closed.clone();

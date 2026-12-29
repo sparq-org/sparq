@@ -709,13 +709,29 @@ sees a second addition.
 
 == Snapshots
 
-#req("ED-10", "proposal")[
+#req("ED-10", client)[
   The plaintext of a snapshot object (kind 3) #must be the snapshot record of @sec-annex-a. Its field 7
   #must be the exact octets of a SPARQL-CRDT snapshot of the join of all envelopes, except those skipped
   by `ED-5`, of the commits that count at the parents of the commit naming it, with all dots and the
-  complete causal context. The object #must be sealed under that commit's epoch. A client that has the history #should compare the snapshot with its
-  own state and #must report a difference.
+  complete causal context. The object #must be sealed under that commit's epoch.
+
+  A client that did not start at a transition commit, and did not make it, #should compare its snapshot
+  record, once the transition commit counts, with the record that its own history gives. It #must report
+  a difference in any field, and a snapshot object that no client can start from. Neither changes which
+  commits count, or the client's own dataset. A client that started at a transition commit #should let its
+  user compare the identifier of that commit with those that another member's client has compared.
 ]
+
+A client that starts from a snapshot takes over all that it says, and has nothing to compare it with. It
+cannot check the writers' keys either, as they come from the administrator, too. So it takes a member who
+has the history, and whom the new member trusts, to say that the comparison for exactly this commit found no
+difference. They have to talk over a channel that neither the administrator nor the relay controls, as for
+`SEC-1`.
+
+A client that itself started from a snapshot, or that deleted earlier commits, can only compare what changed
+since. If it reports a difference, the snapshot that it started from can be the false one. If a member has
+given one identity to two envelopes, such a client can also report a difference for which the administrator
+is not to blame.
 
 == Padding and batching
 

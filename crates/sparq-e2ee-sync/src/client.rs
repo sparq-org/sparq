@@ -1,9 +1,13 @@
 //! The local side of a client: what it holds, what counts, and queries.
 
 use crate::access::Access;
+use crate::check::SnapshotCheck;
 use crate::dataset::Dataset;
 use crate::held::HeldCommits;
-use crate::record::{commit_name, is_commit, ClientRecord, CommitRecord, Used, CLIENT};
+use crate::record::{
+    commit_name, is_commit, is_comparison, ClientRecord, CommitRecord, ComparisonRecord, Used,
+    CLIENT,
+};
 use crate::{Error, Store};
 use rand_core::{OsRng, RngCore};
 use sparq_core::Graph;
@@ -234,6 +238,8 @@ pub struct Client<S> {
     /// If commits were admitted that `data` does not take into account yet: those that count.
     behind: Option<BTreeSet<CommitId>>,
     pub(crate) kept: HashMap<CommitId, Kept>,
+    /// Blocks that need not be fetched again: those of `kept`, and of snapshots that were
+    /// compared.
     pub(crate) kept_blocks: HashSet<BlockId>,
     held: HeldCommits,
     /// Found no room in the quarantine; to be admitted again.
@@ -252,6 +258,10 @@ pub struct Client<S> {
     pub(crate) transitions: BTreeMap<CommitId, EpochTransition>,
     /// Transitions that this client can start from once it has their snapshot.
     pub(crate) entries: BTreeMap<CommitId, Held>,
+    /// The transition that this client started from, if any.
+    pub(crate) start: Option<CommitId>,
+    /// The other transitions with a snapshot, unless this client made them.
+    pub(crate) snapshots: BTreeMap<CommitId, SnapshotCheck>,
     pub(crate) replica: ReplicaId,
     /// The highest sequence number and dot counter used, by own replica id.
     pub(crate) used: BTreeMap<ReplicaId, (u64, u64)>,
@@ -276,8 +286,17 @@ impl<S: Store> Client<S> {
         let mut kept = HashMap::new();
         let mut used = BTreeMap::new();
         let mut known = false;
+        let (mut snapshots, mut compared) = (BTreeMap::new(), HashSet::new());
         for name in store.names().map_err(Error::StoreIo)? {
             known |= name == CLIENT;
+            if is_comparison(&name) {
+                let bytes = store.read(&name).map_err(Error::StoreIo)?;
+                // One that is damaged is made again.
+                if let Ok(record) = ComparisonRecord::decode(&bytes) {
+                    snapshots.insert(record.commit, record.check);
+                    compared.extend(record.blocks);
+                }
+            }
             let Some(own) = is_commit(&name) else {
                 continue;
             };
@@ -329,6 +348,7 @@ impl<S: Store> Client<S> {
             kept_blocks: kept
                 .values()
                 .flat_map(|k: &Kept| k.blocks.iter().copied())
+                .chain(compared)
                 .collect(),
             kept,
             held: HeldCommits::default(),
@@ -339,6 +359,8 @@ impl<S: Store> Client<S> {
             shared: BTreeSet::new(),
             transitions: BTreeMap::new(),
             entries: BTreeMap::new(),
+            start: None,
+            snapshots,
             replica,
             used,
             acknowledged: HashSet::new(),
@@ -560,6 +582,7 @@ impl<S: Store> Client<S> {
                 continue;
             };
             self.repo = Some(repo);
+            self.start = Some(id);
             self.entries.clear();
             self.transitions
                 .extend(held.opened.transition().map(|t| (id, t.clone())));
@@ -642,7 +665,7 @@ impl<S: Store> Client<S> {
         self.held.contains(id) || kept().is_some_and(|topic| self.topics.contains_key(topic))
     }
 
-    fn find(&self, id: &CommitId) -> Result<Option<Held>, Error> {
+    pub(crate) fn find(&self, id: &CommitId) -> Result<Option<Held>, Error> {
         if let Some(held) = self.held.get(id) {
             return Ok(Some(held.clone()));
         }
@@ -836,11 +859,20 @@ impl<S: Store> Client<S> {
     /// Note whether a commit counts. Returns whether it is a transition that was held.
     fn settle(&mut self, id: CommitId, counts: bool) -> bool {
         self.note_verdict(&id, counts);
-        let transition = self.held.get(&id).and_then(|h| h.opened.transition());
-        if let Some(t) = transition {
-            self.transitions.insert(id, t.clone());
+        let Some(held) = self.held.get(&id) else {
+            return false;
+        };
+        let Some(transition) = held.opened.transition() else {
+            return false;
+        };
+        // With its snapshot at hand, it is an own one.
+        let names_snapshot = held.opened.commit().is_some_and(|c| c.snapshot.is_some());
+        if names_snapshot && held.sealed.snapshot.is_none() {
+            let check = self.snapshots.entry(id);
+            check.or_insert(SnapshotCheck::Pending);
         }
-        transition.is_some()
+        self.transitions.insert(id, transition.clone());
+        true
     }
 
     fn note_verdict(&mut self, id: &CommitId, counts: bool) {
@@ -932,13 +964,14 @@ impl<S: Store> Client<S> {
         if let Some(held) = self.entries.remove(&id) {
             self.keep_start(held)?;
         }
-        self.repo = None;
+        (self.repo, self.start) = (None, None);
         self.entries.clear();
         self.held.clear();
         self.evicted.clear();
         self.verdicts.clear();
         self.unstored.clear();
         self.transitions.clear();
+        self.snapshots.clear();
         self.kept.values_mut().for_each(|k| k.content = None);
         self.load()?;
         Ok(true)

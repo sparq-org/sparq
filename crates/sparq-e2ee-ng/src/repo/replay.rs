@@ -29,6 +29,41 @@ pub trait Apply {
     fn save(&self, label: &FrontierLabel) -> core::result::Result<Vec<u8>, Self::Error>;
 }
 
+impl Repo {
+    /// The snapshot that a transition should carry, by the history here.
+    ///
+    /// A snapshot is a claim by its author. Admission never looks at it, but whoever
+    /// [starts from it](Self::join_transition) takes over all that it says. So a replica that
+    /// has the history should compare the two and report a difference. They are equal if the
+    /// admin's replica is honest and works as this one does. If this replica started from a
+    /// snapshot itself, or pruned, it can only tell what changed since then. A member that
+    /// gives one identity to two deltas can then cause a difference, too.
+    ///
+    /// Replaces what `state` holds by the state that the transition closes its epoch with. The
+    /// outer error is that the transition does not count, or that the base snapshot is not
+    /// older. The inner one is about `state`.
+    pub fn expected_snapshot<S: Apply>(
+        &self,
+        transition: &CommitId,
+        state: &mut S,
+    ) -> Result<core::result::Result<Snapshot, S::Error>> {
+        let (mut snapshot, below) = self.carried_by(transition)?;
+        let mut replay = || {
+            state.restore(self.base().0)?;
+            let commits = self.replay().filter(|next| below.contains(&next.content));
+            for commit in commits.filter_map(|next| next.commit.ok()) {
+                // One that is refused is skipped, as in `Materialized::update`.
+                state.apply(&commit).ok();
+            }
+            state.save(&snapshot.label)
+        };
+        Ok(replay().map(|state| {
+            snapshot.state = state;
+            snapshot
+        }))
+    }
+}
+
 /// Why a commit that counts changed nothing in the state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Skipped<E> {

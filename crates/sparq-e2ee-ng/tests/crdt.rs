@@ -434,6 +434,117 @@ fn a_newcomer_continues_from_a_transition_snapshot() {
     assert_eq!((quads(&new), state(&new)), (vec![quad(2)], state(&old)));
 }
 
+/// Begin the next epoch with a snapshot, which is returned as well.
+fn rekey(repo: &mut Repo) -> (Commit, Snapshot) {
+    let mut draft = rotation(repo, HistoryPolicy::HistoryRekeyed);
+    let snapshot = materialize(repo).transition_snapshot(repo);
+    draft.snapshot = Some(snapshot.unwrap().unwrap());
+    let c = Commit::new(&draft, &admin());
+    assert_eq!(admit(repo, &c).status, Status::Accepted);
+    (c, draft.snapshot.unwrap())
+}
+
+fn expected(repo: &Repo, transition: &Commit) -> sparq_e2ee_ng::Result<Snapshot> {
+    // What the state holds before does not matter.
+    let mut dataset = materialize(repo).state().clone();
+    let expected = repo.expected_snapshot(&transition.id(), &mut dataset)?;
+    Ok(expected.unwrap())
+}
+
+/// Two epochs that begin with a snapshot. The device that begins the second one started from
+/// the first snapshot, and one commit is skipped.
+#[test]
+fn every_replica_expects_the_snapshots_of_an_honest_admin() {
+    let mut a = new_repo();
+    let first = add(&a, 1, 1, 1);
+    let mut all = vec![write(&mut a, vec![first.encode()])];
+    let mut fork = new_repo();
+    admit(&mut fork, &all[0]);
+    let removal = envelope(
+        &state(&fork),
+        (Epoch(0), 2, 1),
+        Some(quad(2)),
+        Some(quad(1)),
+    );
+    all.push(write(&mut fork, vec![removal.encode()]));
+    all.push(write(&mut a, vec![b"unreadable".to_vec()]));
+    admit(&mut a, &all[1]);
+    let (one, snapshot) = rekey(&mut a);
+    let mut snapshots = vec![snapshot.clone()];
+
+    let limits = RepoLimits::default();
+    let mut twin = Repo::join_transition(trust(), &one.opened, snapshot, limits).unwrap();
+    let next = add(&twin, 3, 1, 3);
+    all.extend([one, write(&mut twin, vec![next.encode()])]);
+    let (two, snapshot) = rekey(&mut twin);
+    snapshots.push(snapshot);
+    all.push(two);
+    // It cannot tell for the one that it started from.
+    let transitions = [&all[3], &all[5]];
+    assert!(expected(&twin, transitions[0]).is_err());
+    assert_eq!(expected(&twin, transitions[1]).unwrap(), snapshots[1]);
+
+    let mut order: Vec<usize> = (0..all.len()).collect();
+    let mut orders = 0;
+    permute(&mut order, 0, &mut |order| {
+        let mut repo = new_repo();
+        order.iter().for_each(|i| drop(admit(&mut repo, &all[*i])));
+        // What comes later is not in them.
+        let after = add(&repo, 1, 2, 4);
+        write(&mut repo, vec![after.encode()]);
+        for (transition, snapshot) in transitions.iter().zip(&snapshots) {
+            assert_eq!(&expected(&repo, transition).unwrap(), snapshot, "{order:?}");
+        }
+        orders += 1;
+    });
+    assert_eq!(orders, 720);
+
+    // Pruning up to the first epoch leaves enough for the second one.
+    let mut pruned = new_repo();
+    all[..4].iter().for_each(|c| drop(admit(&mut pruned, c)));
+    let base = materialize(&pruned).snapshot(&pruned).unwrap().unwrap();
+    pruned.prune(&base).unwrap();
+    all[4..].iter().for_each(|c| drop(admit(&mut pruned, c)));
+    assert!(expected(&pruned, transitions[0]).is_err());
+    assert_eq!(expected(&pruned, transitions[1]).unwrap(), snapshots[1]);
+}
+
+fn permute(items: &mut Vec<usize>, at: usize, visit: &mut impl FnMut(&[usize])) {
+    if at == items.len() {
+        return visit(items);
+    }
+    for i in at..items.len() {
+        items.swap(at, i);
+        permute(items, at + 1, visit);
+        items.swap(at, i);
+    }
+}
+
+#[test]
+fn only_a_transition_that_counts_has_an_expected_snapshot() {
+    let mut repo = new_repo();
+    let delta = write(&mut repo, vec![]);
+    let mut other = new_repo();
+    admit(&mut other, &delta);
+    let publishers = vec![publisher().public().to_bytes()];
+    let (topic, policy) = (TopicId([77; 32]), HistoryPolicy::ForwardOnly);
+    let rival = other.draft_transition(&admin(), topic, &k_read(Epoch(1)), publishers, policy);
+    let rivals = [rotate(&mut repo), Commit::new(&rival.unwrap(), &admin())];
+    assert!(expected(&repo, &rivals[1]).is_err(), "unknown");
+    admit(&mut repo, &rivals[1]);
+    assert!(expected(&repo, &delta).is_err());
+    let counting = rivals.iter().filter(|t| counts(&repo, &t.id()));
+    let expected = rivals.iter().filter(|t| expected(&repo, t).is_ok());
+    assert!(expected.map(Commit::id).eq(counting.map(Commit::id)));
+
+    // Epoch 0 can be empty.
+    let mut empty = new_repo();
+    let (transition, snapshot) = rekey(&mut empty);
+    write(&mut empty, vec![]);
+    let same = empty.expected_snapshot(&transition.id(), &mut CrdtDataset::new(&REPO, &BRANCH));
+    assert_eq!(same.unwrap().unwrap(), snapshot);
+}
+
 #[test]
 fn a_snapshot_that_is_no_crdt_snapshot_does_not_load() {
     /// Saves garbage.

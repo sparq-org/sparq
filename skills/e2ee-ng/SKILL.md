@@ -336,6 +336,16 @@ println!("at {:?}, missing {:?}", answer.at, answer.gaps);
 - If `conflicting_transitions()` is not empty, two devices began the same epoch, or somebody else has
   the admin key. Members agree once they have access to both epochs. Begin another
   epoch, since the losing one may have been meant to remove a member.
+- If `report.wrong_snapshots` is not empty, an epoch began with a snapshot that does not say what the
+  history here says, and members who started from it see something else. Show it to the user, who has
+  to tell them: their clients cannot know. If this client started from a snapshot itself, that one may
+  be the wrong one. After another epoch, begun by an admin's client that is right, invite those who
+  started from the wrong one again under another name, so that they get access to that epoch only, and
+  let them open an empty store. `client.snapshots()` lists all that were compared.
+- A new member can ask one who has the history whether `client.snapshots()` there has the commit that
+  `client.started_from()` names here, as `Same`. Let them compare it in person or on a channel of
+  their own, not one of the admin or the broker. Why there is no better way:
+  [design](../../research/e2ee-snapshot-verification.md).
 - `lost_writes()` lists only the latest attempt at an outstanding edit. If any attempt counts
   or still waits for parents, none is listed. Ask the user before calling `reissue_lost()` or
   `discard_lost()`. After an interrupted reissue, reopen the store and retry.
@@ -374,7 +384,7 @@ replica.follow("wss://broker.example/", { signal, onSync, onError });   // until
 - Ask for `navigator.storage.persist()`. Otherwise the browser may delete the database, and with it
   edits that were not sent.
 - `onSync` runs after each sync: query again if `report.accepted` or `report.superseded` is not empty,
-  and show `report.refused` and `report.gaps`. `follow` rejects only if the store failed. Then open
+  and show `report.refused`, `report.gaps` and `report.wrongSnapshots`. `follow` rejects only if the store failed. Then open
   the replica again.
 - Errors have a `code`: `epoch-closed` means to ask the admin for an invitation to the next epoch and to
   `import` it, `read-only` that this member cannot write.
@@ -453,6 +463,9 @@ let sealed = draft.seal(&k_read, &publisher)?;
   `rebuild_required()` can name a transition this replica cannot adopt. A snapshot lists
   the transitions before it, so this also works after `Repo::restore`, once the
   transition is admitted again.
+- **A snapshot is a claim by its author.** Admission never looks at it. A replica that has the
+  history can compare: `repo.expected_snapshot(&transition_id, &mut CrdtDataset::new(..))` is equal to
+  the snapshot of an honest admin. Report a difference, and change nothing because of it.
 - **`Inbox` has one size limit** for blocks, half-read commits and commits that you did
   not take yet. Call `take_ready` after each block. 40 MiB is enough for every valid commit,
   one at a time and without its snapshot: its commit object and its operation object have at

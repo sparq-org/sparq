@@ -219,7 +219,7 @@ impl<S: Store> Client<S> {
 
     /// Seal a commit as `admin` or as a publisher, store it, and only then let it
     /// count.
-    fn append(
+    pub(crate) fn append(
         &mut self,
         key: TopicKey,
         draft: &CommitDraft,

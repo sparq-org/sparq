@@ -2,7 +2,7 @@
 
 use crate::client::{remember, Changes, Held, Topic, TopicKey, MAX_PENDING};
 use crate::connection::{finish, is_local, unexpected, Connection};
-use crate::{AsyncTransport, Client, Error, Gaps, Store};
+use crate::{AsyncTransport, Client, Error, Gaps, SnapshotCheck, Store};
 use sparq_e2ee_ng::broker_protocol::{
     BrokerClient, BrokerTransport, EpochAdvance, ErrorCode, OpaqueBlock, PublishEvent, Request,
     Response,
@@ -10,7 +10,8 @@ use sparq_e2ee_ng::broker_protocol::{
 use sparq_e2ee_ng::epoch::HistoryPolicy;
 use sparq_e2ee_ng::error::Error as NgError;
 use sparq_e2ee_ng::ids::{BlockId, CommitId, Epoch};
-use sparq_e2ee_ng::repo::{Inbox, Missing, Rejection};
+use sparq_e2ee_ng::object::SealedObject;
+use sparq_e2ee_ng::repo::{Inbox, Missing, OpenedCommit, Rejection, Snapshot};
 use std::cell::{RefCell, RefMut};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,6 +37,10 @@ pub struct SyncReport {
     pub complete: bool,
     /// What is known to be missing now, whatever the broker claims to have.
     pub gaps: Gaps,
+    /// The [snapshots](Client::snapshots) that do not say what the history here says, also
+    /// those found earlier. Members that started from them see something else and cannot know
+    /// it, so tell the user.
+    pub wrong_snapshots: BTreeMap<CommitId, SnapshotCheck>,
 }
 
 /// The state of one call.
@@ -238,6 +243,11 @@ async fn exchange<C: Lend, T: AsyncTransport>(
             && client.unpublished().is_empty(),
         refused,
         gaps: client.gaps(),
+        wrong_snapshots: client
+            .snapshots()
+            .into_iter()
+            .filter(|(_, check)| check.is_wrong())
+            .collect(),
     })
 }
 
@@ -301,7 +311,8 @@ impl<C: Lend, T: AsyncTransport> Exchange<'_, C, T> {
         }
         self.push().await?;
         self.advance().await?;
-        self.subscribe().await
+        self.subscribe().await?;
+        self.compare().await
     }
 
     /// Open a topic, for uploads if possible. Returns whether it is open.
@@ -495,59 +506,75 @@ impl<C: Lend, T: AsyncTransport> Exchange<'_, C, T> {
                 break;
             }
         }
-        let entries: Vec<CommitId> = self
+        let entries: Vec<OpenedCommit> = self
             .client
             .lend()
             .entries
-            .iter()
-            .filter(|(_, entry)| entry.topic == key && entry.sealed.snapshot.is_none())
-            .map(|(id, _)| *id)
+            .values()
+            .filter(|entry| entry.topic == key && entry.sealed.snapshot.is_none())
+            .map(|entry| entry.opened.clone())
             .collect();
-        for id in entries {
-            // Other blocks can push parts of a large snapshot out of the first inbox.
-            any |= self.fetch_snapshot(key, main_inbox, &id).await?
-                || self.fetch_snapshot(key, snapshot_inbox, &id).await?;
+        for opened in entries {
+            let found = self.fetch_snapshot(key, &opened).await?;
+            let (mut client, id) = (self.client.lend(), opened.id());
+            match found {
+                Some(Ok((object, _))) => {
+                    if let Some(entry) = client.entries.get_mut(&id) {
+                        entry.sealed.snapshot = Some(object);
+                        any = true;
+                    }
+                }
+                // Unusable, so there is no way to start here.
+                Some(Err(_)) => drop(client.entries.remove(&id)),
+                None => {}
+            }
         }
         Ok(any)
     }
 
-    /// Fetch the snapshot of a transition to start from. Returns whether it is here now.
+    /// Fetch the snapshot of a transition. `None` if the broker does not have all of it, and
+    /// an error inside if it is unusable.
     async fn fetch_snapshot(
         &mut self,
         key: TopicKey,
-        inbox: fn(&mut Topic) -> &mut Inbox,
-        id: &CommitId,
-    ) -> Result<bool, Error> {
-        let mut asked = BTreeSet::new();
-        loop {
-            let mut missing = {
-                let mut client = self.client.lend();
-                let client = &mut *client;
-                let limits = client.snapshot_limits();
-                let (Some(topic), Some(entry)) =
-                    (client.topics.get_mut(&key), client.entries.get_mut(id))
-                else {
-                    return Ok(false);
+        opened: &OpenedCommit,
+    ) -> Result<Option<Result<(SealedObject, Snapshot), NgError>>, Error> {
+        // Other blocks can push parts of a large snapshot out of the first inbox.
+        let inboxes: [fn(&mut Topic) -> &mut Inbox; 2] = [main_inbox, snapshot_inbox];
+        for inbox in inboxes {
+            let mut asked = BTreeSet::new();
+            loop {
+                let mut missing = {
+                    let mut client = self.client.lend();
+                    let limits = client.snapshot_limits();
+                    let Some(topic) = client.topics.get_mut(&key) else {
+                        return Ok(None);
+                    };
+                    match inbox(topic).snapshot(opened, limits) {
+                        Ok(Ok(found)) => return Ok(Some(Ok(found))),
+                        Ok(Err(missing)) => missing,
+                        Err(e) => return Ok(Some(Err(e))),
+                    }
                 };
-                match inbox(topic).snapshot(&entry.opened, limits) {
-                    Ok(Ok((object, _))) => {
-                        entry.sealed.snapshot = Some(object);
-                        return Ok(true);
-                    }
-                    Ok(Err(missing)) => missing,
-                    Err(_) => {
-                        // Unusable, so there is no way to start here.
-                        client.entries.remove(id);
-                        return Ok(false);
-                    }
+                missing.retain(|name| asked.insert(*name));
+                if missing.is_empty() || !self.open_topic(key).await? {
+                    break;
                 }
-            };
-            missing.retain(|name| asked.insert(*name));
-            if missing.is_empty() || !self.open_topic(key).await? {
-                return Ok(false);
+                self.fetch_missing(key, inbox, missing).await?;
             }
-            self.fetch_missing(key, inbox, missing).await?;
         }
+        Ok(None)
+    }
+
+    /// Compare the snapshots that others will start from with the history here.
+    async fn compare(&mut self) -> Result<(), Error> {
+        let pending = self.client.lend().pending_snapshots()?;
+        for (key, opened) in pending {
+            if let Some(found) = self.fetch_snapshot(key, &opened).await? {
+                self.client.lend().compare(&opened.id(), found)?;
+            }
+        }
+        Ok(())
     }
 
     /// Upload the commits of the current epoch that the broker does not have.

@@ -3,8 +3,10 @@
 use serde_json::{json, Value};
 use sparq_crdt::CanonicalQuad;
 use sparq_e2ee_ng::broker_protocol::ErrorCode;
-use sparq_e2ee_sync::{Client, Error, Gaps, LostWrite, Store, SyncReport};
+use sparq_e2ee_ng::ids::CommitId;
+use sparq_e2ee_sync::{Client, Error, Gaps, LostWrite, SnapshotCheck, Store, SyncReport};
 use sparq_engine::{query_json_with_budget, QueryBudget};
+use std::collections::BTreeMap;
 
 /// An id in full, in hexadecimal digits.
 pub(crate) fn hex(id: &[u8; 32]) -> String {
@@ -41,6 +43,31 @@ pub(crate) fn answer<S: Store>(
     ))
 }
 
+fn checks(snapshots: &BTreeMap<CommitId, SnapshotCheck>) -> Value {
+    let checks = snapshots.iter().map(|(id, check)| {
+        let commit = hex(&id.0);
+        let plain = |result| json!({ "commit": commit, "result": result });
+        match check {
+            SnapshotCheck::Pending => plain("pending"),
+            SnapshotCheck::Same => plain("same"),
+            SnapshotCheck::Unusable => plain("unusable"),
+            SnapshotCheck::Different { missing, added } => json!({
+                "commit": commit, "result": "different", "missing": missing, "added": added,
+            }),
+        }
+    });
+    Value::from_iter(checks)
+}
+
+/// Which snapshot the client started from, and what it found out about others.
+pub(crate) fn snapshots<S: Store>(client: &Client<S>) -> String {
+    json!({
+        "startedFrom": client.started_from().map(|id| hex(&id.0)),
+        "compared": checks(&client.snapshots()),
+    })
+    .to_string()
+}
+
 /// What a sync did.
 pub(crate) fn report(report: &SyncReport) -> String {
     let rejected = report.rejected.iter();
@@ -59,6 +86,7 @@ pub(crate) fn report(report: &SyncReport) -> String {
         "refused": refused,
         "complete": report.complete,
         "gaps": gaps_value(&report.gaps),
+        "wrongSnapshots": checks(&report.wrong_snapshots),
     })
     .to_string()
 }
@@ -115,7 +143,6 @@ mod tests {
     use super::*;
     use sparq_e2ee_ng::capability::Validity;
     use sparq_e2ee_ng::epoch::HistoryPolicy;
-    use sparq_e2ee_ng::ids::CommitId;
     use sparq_e2ee_ng::repo::Rejection;
     use sparq_e2ee_ng_broker::{Broker, BrokerConfig, MemoryTransport};
     use sparq_e2ee_sync::{BranchKeys, Connection, Invitation, MemoryStore, Settings};
@@ -166,7 +193,7 @@ mod tests {
             synced,
             json!({
                 "accepted": [], "superseded": [], "rejected": [], "published": [commit],
-                "refused": [], "complete": true, "gaps": nothing,
+                "refused": [], "complete": true, "gaps": nothing, "wrongSnapshots": [],
             })
         );
         let answer = ask(&admin, "SELECT ?c ?none { ?a ?b ?c }");
@@ -189,7 +216,8 @@ mod tests {
         let edit = "DELETE { ?a ?b ?c } INSERT { ?a ?b <urn:d> } WHERE { ?a ?b ?c }";
         let lost = update(&mut bob, edit);
         let next = keys.next_epoch(["bob"], VALIDITY).unwrap();
-        next.begin(&mut admin, HistoryPolicy::ForwardOnly).unwrap();
+        let begun = next.begin(&mut admin, HistoryPolicy::HistoryRekeyed);
+        let begun = hex(&begun.unwrap().0);
         sync(&mut admin, &broker, 1);
         for access in &next.writer("bob").unwrap().access {
             bob.import(access).unwrap();
@@ -197,6 +225,17 @@ mod tests {
         let after: Value = serde_json::from_str(&report(&sync(&mut bob, &broker, 1))).unwrap();
         assert_eq!(after["superseded"], json!([lost]));
         assert_eq!(ask(&bob, "ASK {}")["epoch"], 1);
+        let known = |client: &Client<MemoryStore>| -> Value {
+            serde_json::from_str(&snapshots(client)).unwrap()
+        };
+        let mut reader = open(next.reader(next.epoch()).unwrap());
+        let nothing = json!({ "startedFrom": null, "compared": [] });
+        assert_eq!(known(&reader), nothing);
+        sync(&mut reader, &broker, 1);
+        let start = json!({ "startedFrom": begun, "compared": [] });
+        assert_eq!(known(&reader), start);
+        let compared = json!([{ "commit": begun, "result": "same" }]);
+        assert_eq!(known(&bob)["compared"], compared);
         let writes = lost_writes(&bob.lost_writes().unwrap());
         assert_eq!(
             serde_json::from_str::<Value>(&writes).unwrap(),
@@ -233,11 +272,28 @@ mod tests {
             refused: Default::default(),
             complete: false,
             gaps,
+            wrong_snapshots: BTreeMap::from([
+                (
+                    a,
+                    SnapshotCheck::Different {
+                        missing: 3,
+                        added: 4,
+                    },
+                ),
+                (b, SnapshotCheck::Unusable),
+            ]),
         };
         let value: Value = serde_json::from_str(&report(&one)).unwrap();
         let [a, b] = ["01", "02"].map(|n| n.repeat(32));
         let expected = json!({ "missing": [a], "skipped": [b], "epochClosed": true });
         assert_eq!(value["gaps"], expected);
+        assert_eq!(
+            value["wrongSnapshots"],
+            json!([
+                { "commit": a, "result": "different", "missing": 3, "added": 4 },
+                { "commit": b, "result": "unusable" },
+            ])
+        );
         let why = Rejection::BadSignature.to_string();
         assert_eq!(value["rejected"], json!([{ "commit": b, "reason": why }]));
     }

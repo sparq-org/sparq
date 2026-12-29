@@ -63,7 +63,32 @@ export interface SyncReport {
   /** Whether everything was exchanged. If not, sync again. */
   complete: boolean;
   gaps: Gaps;
+  /**
+   * Snapshots that do not say what the history here says. Members that started from them see
+   * something else and cannot know it, so tell the user. Each sync lists them again.
+   */
+  wrongSnapshots: SnapshotCheck[];
 }
+
+/** The snapshot that an epoch began with, compared with the history here. */
+export type SnapshotCheck =
+  | {
+      /** The first commit of the epoch. */
+      commit: string;
+      /**
+       * `pending` until a broker has all of it. `unusable` if nobody can start from it, or if it
+       * is too large for this client.
+       */
+      result: "same" | "pending" | "unusable";
+    }
+  | {
+      commit: string;
+      result: "different";
+      /** Statements that are here and not in the snapshot. */
+      missing: number;
+      /** Statements that are in the snapshot and not here. If both are 0, other data differs. */
+      added: number;
+    };
 
 export interface LostWrite {
   commit: string;
@@ -130,6 +155,14 @@ export class Replica {
    * user, who chooses between {@link reissueLost} and {@link discardLost}.
    */
   lostWrites(): LostWrite[];
+
+  /**
+   * `startedFrom` is the commit whose snapshot this replica started from, if it has not the whole
+   * history. Whether that one is right, only others can tell: ask a member whom you trust whether
+   * `compared` has this commit there, as `same`.
+   */
+  snapshots(): { startedFrom: string | null; compared: SnapshotCheck[] };
+
   /** Make the lost writes again in the current epoch. */
   reissueLost(): Promise<string[]>;
   discardLost(): Promise<void>;

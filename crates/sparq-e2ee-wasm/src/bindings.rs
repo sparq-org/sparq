@@ -235,6 +235,10 @@ impl Client {
         Ok(json::lost_writes(&lost))
     }
 
+    pub fn snapshots(&self) -> Result<String> {
+        Ok(json::snapshots(&*self.lend()?))
+    }
+
     #[wasm_bindgen(js_name = reissueLost)]
     pub fn reissue_lost(&self) -> Result<Vec<String>> {
         let ids = self.lend()?.reissue_lost().map_err(throw)?;

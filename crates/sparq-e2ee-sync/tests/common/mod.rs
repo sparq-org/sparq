@@ -180,7 +180,13 @@ pub fn connect(broker: &SharedBroker) -> Connection<Link> {
 
 /// Sync over a new, reliable connection.
 pub fn sync<S: Store>(client: &mut Client<S>, broker: &SharedBroker) -> SyncReport {
-    client.sync(&mut connect(broker), NOW).unwrap()
+    honest(client.sync(&mut connect(broker), NOW).unwrap())
+}
+
+/// No admin in these tests puts anything wrong into a snapshot.
+fn honest(report: SyncReport) -> SyncReport {
+    assert!(report.wrong_snapshots.is_empty(), "{report:?}");
+    report
 }
 
 /// A small generator, so that a failing seed can be run again.
@@ -269,7 +275,7 @@ pub fn sync_unreliably<S: Store>(
             continue;
         };
         match client.sync(&mut connection, NOW) {
-            Ok(report) if report.complete => return report,
+            Ok(report) if report.complete => return honest(report),
             Ok(report) => panic!("incomplete: {report:?}"),
             Err(Error::Transport(_)) => {}
             Err(e) => panic!("{e}"),

@@ -1,11 +1,12 @@
 //! The records a client keeps in its [`Store`](crate::Store).
 
+use crate::SnapshotCheck;
 use sparq_crdt::ReplicaId;
 use sparq_e2ee_ng::cbor::{
     enc_array, enc_bytes, enc_map, enc_uint, read_struct_map, Limits, Reader,
 };
 use sparq_e2ee_ng::envelope::BlockEnvelope;
-use sparq_e2ee_ng::ids::{BranchId, CommitId, Epoch, RepoId, TopicId};
+use sparq_e2ee_ng::ids::{BlockId, BranchId, CommitId, Epoch, RepoId, TopicId};
 use sparq_e2ee_ng::object::SealedObject;
 use sparq_e2ee_ng::repo::{BranchTrust, SealedCommit};
 use sparq_e2ee_ng::sign::PublicVerifyingKey;
@@ -15,13 +16,28 @@ use sparq_e2ee_ng::{Error, Result};
 pub(crate) const CLIENT: &str = "client";
 const OWN: &str = "own-";
 const OTHER: &str = "commit-";
+const COMPARED: &str = "compared-";
 const VERSION: u64 = 1;
 
 /// Name of the record of a commit. The client's own ones cannot be fetched
 /// again, so they are told apart by name, even if damaged.
 pub(crate) fn commit_name(id: &CommitId, own: bool) -> String {
-    let hex: String = id.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
-    format!("{}{hex}", if own { OWN } else { OTHER })
+    name(if own { OWN } else { OTHER }, id)
+}
+
+/// Name of the [`ComparisonRecord`] of a transition.
+pub(crate) fn comparison_name(id: &CommitId) -> String {
+    name(COMPARED, id)
+}
+
+fn name(kind: &str, id: &CommitId) -> String {
+    let hex = id.as_bytes().iter().map(|b| format!("{b:02x}"));
+    [kind.to_owned()].into_iter().chain(hex).collect()
+}
+
+/// Whether a record name is one of a [`ComparisonRecord`].
+pub(crate) fn is_comparison(name: &str) -> bool {
+    name.starts_with(COMPARED)
 }
 
 /// Whether a record name is one of a commit, and then whether of an own one.
@@ -244,5 +260,75 @@ impl CommitRecord {
             .chain(operations)
             .chain(snapshot)
             .flat_map(|o| &o.blocks)
+    }
+}
+
+/// What became of comparing the snapshot of a transition with the history here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ComparisonRecord {
+    pub(crate) commit: CommitId,
+    /// Never [`SnapshotCheck::Pending`].
+    pub(crate) check: SnapshotCheck,
+    /// Those of the snapshot, which need not be fetched again.
+    pub(crate) blocks: Vec<BlockId>,
+}
+
+impl ComparisonRecord {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let blocks: Vec<u8> = self.blocks.iter().flat_map(|b| b.0).collect();
+        let mut fields = vec![
+            (1, enc_uint(VERSION)),
+            (2, enc_bytes(self.commit.as_bytes())),
+            (3, enc_bytes(&blocks)),
+        ];
+        match self.check {
+            SnapshotCheck::Different { missing, added } => {
+                fields.extend([(4, enc_uint(missing)), (5, enc_uint(added))]);
+            }
+            check => fields.push((6, enc_uint((check == SnapshotCheck::Same).into()))),
+        }
+        enc_map(fields)
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
+        let (mut version, mut commit, mut blocks) = (None, None, None);
+        let (mut fewer, mut more, mut same) = (None, None, None);
+        let mut r = Reader::new(bytes, limits(bytes));
+        read_struct_map(&mut r, |r, key| {
+            match key {
+                1 => version = Some(r.uint()?),
+                2 => commit = Some(CommitId(r.bytes_fixed()?)),
+                3 => {
+                    blocks = Some(
+                        r.bytes()?
+                            .as_chunks()
+                            .0
+                            .iter()
+                            .map(|b| BlockId(*b))
+                            .collect(),
+                    )
+                }
+                4 => fewer = Some(r.uint()?),
+                5 => more = Some(r.uint()?),
+                6 => same = Some(r.uint()? != 0),
+                _ => return Ok(false),
+            }
+            Ok(true)
+        })?;
+        r.finish()?;
+        check_version(version)?;
+        let check = match (same, fewer, more) {
+            (Some(true), ..) => SnapshotCheck::Same,
+            (Some(false), ..) => SnapshotCheck::Unusable,
+            (None, fewer, more) => SnapshotCheck::Different {
+                missing: missing(fewer)?,
+                added: missing(more)?,
+            },
+        };
+        Ok(ComparisonRecord {
+            commit: missing(commit)?,
+            check,
+            blocks: missing(blocks)?,
+        })
     }
 }

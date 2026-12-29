@@ -314,6 +314,12 @@ test("the admin removes a member, and one who stays makes a lost edit again", as
   await sync(admin, url);
   assert.equal(await names(dan), "Alice,Carol,Dan");
   assert.equal(await names(admin), "Alice,Carol,Dan");
+  // Carol can tell him that it is right.
+  const known = (page) => page.evaluate(() => replica.snapshots());
+  const { startedFrom, compared } = await known(dan);
+  assert.deepEqual(compared, []);
+  const right = { startedFrom: null, compared: [{ commit: startedFrom, result: "same" }] };
+  assert.deepEqual(await known(carol), right);
 
   // Carol's replica opens with all of its invitations only.
   await carol.evaluate(() => replica.close());
