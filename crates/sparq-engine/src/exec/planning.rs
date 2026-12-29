@@ -125,6 +125,7 @@ pub(crate) fn bgp_estimate(
     let mut patterns = Vec::new();
     let mut filters = Vec::new();
     flatten_conjunction(p, &mut patterns, &mut filters);
+    #[cfg(feature = "spatial-join")]
     if seeds.is_empty() {
         if let Some(plan) = spatial::active()
             .and_then(|index| spatial_join::plan(graph, index.as_ref(), &patterns, &filters))
@@ -1474,6 +1475,7 @@ pub(crate) fn collect_vars(patterns: &[TriplePattern]) -> Vec<Variable> {
 /// expression is a single conjunct. A surviving FILTER row needs EVERY conjunct
 /// TRUE (false and type-error both eliminate), which is what licenses treating one
 /// mandatory conjunct as a join key.
+#[cfg(any(feature = "value-join", feature = "spatial-join"))]
 pub(super) fn top_conjuncts(e: &Expression) -> Vec<&Expression> {
     match e {
         Expression::And(a, b) => {
@@ -1486,18 +1488,21 @@ pub(super) fn top_conjuncts(e: &Expression) -> Vec<&Expression> {
 }
 
 #[derive(Default)]
+#[cfg(any(feature = "value-join", feature = "spatial-join"))]
 pub(crate) struct Component {
     pub(crate) patterns: Vec<TriplePattern>,
     pub(crate) filters: Vec<Expression>,
 }
 
 /// The same partition drives both value and spatial joins.
+#[cfg(any(feature = "value-join", feature = "spatial-join"))]
 pub(super) struct ComponentLayout {
     comp_of_pattern: Vec<usize>,
     comp_vars: Vec<FxHashSet<Variable>>,
     pub(super) var_comp: FxHashMap<Variable, usize>,
 }
 
+#[cfg(any(feature = "value-join", feature = "spatial-join"))]
 impl ComponentLayout {
     /// Push whole local filters only. A mixed filter or a filter with no
     /// variables stays residual. The caller must establish reorder safety.
@@ -1525,6 +1530,7 @@ impl ComponentLayout {
 }
 
 /// Collect every variable an expression reads, including `BOUND`.
+#[cfg(any(feature = "value-join", feature = "spatial-join"))]
 pub(super) fn expr_vars(e: &Expression, out: &mut FxHashSet<Variable>) {
     use Expression::*;
     match e {
@@ -1572,6 +1578,7 @@ pub(super) fn expr_vars(e: &Expression, out: &mut FxHashSet<Variable>) {
     }
 }
 
+#[cfg(any(feature = "value-join", feature = "spatial-join"))]
 pub(super) fn component_layout(patterns: &[TriplePattern]) -> Option<ComponentLayout> {
     let (comp_of_pattern, n_comps) = pattern_components(patterns, |_| false);
     if n_comps < 2 {

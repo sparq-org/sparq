@@ -436,6 +436,7 @@ fn render_conjunctive(graph: &Graph, p: &GraphPattern, out: &mut String, d: usiz
     let mut filters = Vec::new();
     exec::flatten_conjunction(p, &mut patterns, &mut filters);
 
+    #[cfg(feature = "spatial-join")]
     if let Some(index) = exec::spatial::active() {
         if let Some(plan) = exec::spatial_join::plan(graph, index.as_ref(), &patterns, &filters) {
             let _ = writeln!(out, "{}BGP [{}]", indent(d), plan.label());
