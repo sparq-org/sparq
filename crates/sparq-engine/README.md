@@ -63,8 +63,7 @@ let json = sparq_engine::query_json(&g, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?
   optimization. Capacity checks use the transformed, unoptimized algebra. [Query guide](../../skills/sparql-query/SKILL.md).
 - **Programmatic algebra** — `PreparedQuery::from_query_with_versions(query, versions)?.optimize()` applies the same optional pass as `parse`, retaining the supplied algebra for numeric and temporal capacity limits.
 - **Query-result cache** *(opt-in `result-cache`, OFF by default)* — bounded LRU
-  `cache::ResultCache` keys SELECT/ASK by query algebra, caller graph version and resolved EBV semantics. The caller must advance its `u64` version on every mutation; `is_cacheable` rejects volatile functions,
-  SERVICE and custom functions/aggregates. [Cache contract](../../skills/sparql-query/SKILL.md).
+  `cache::ResultCache` keys SELECT/ASK by query algebra, caller graph version and resolved EBV semantics. The caller must advance its `u64` version on every mutation; `is_cacheable` rejects volatile functions, SERVICE and custom functions/aggregates. [Cache contract](../../skills/sparql-query/SKILL.md).
 - **MVCC / ACID transaction isolation** *(opt-in `txn` feature, OFF by default)* —
   a `txn::TransactionManager` over one logical `Graph`: **snapshot-isolation** reads (`begin_read` → a
   cheap point-in-time `GraphSnapshot`, immune to later commits) and serialized **write** transactions
