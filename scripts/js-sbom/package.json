@@ -3,6 +3,9 @@
   "private": true,
   "description": "Locks the CycloneDX generator that scripts/gen-js-sbom.sh runs.",
   "dependencies": {
-    "@cyclonedx/cyclonedx-npm": "7.0.1"
+    "@cyclonedx/cyclonedx-npm": "7.0.1",
+    "ajv": "8.21.0",
+    "ajv-formats": "3.0.1",
+    "ajv-formats-draft2019": "1.6.1"
   }
 }

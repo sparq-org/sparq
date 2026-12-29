@@ -372,7 +372,7 @@ class ExactEvaluatorSelection(unittest.TestCase):
                           if line.strip()], ["rustup show active-toolchain", 'if [ "$INSTALL_CLIPPY" = true ]; then',
                                              "rustup component add clippy", "fi"])
         self.assertEqual([line.strip() for line in steps[2].splitlines() if line.strip()], [
-            "uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2",
+            "uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2",
             "with:", "key: ${{ inputs.cache-key }}-2", "workspaces: zk/sparql-evaluator",
             "save-if: ${{ github.ref == 'refs/heads/main' }}",
         ])

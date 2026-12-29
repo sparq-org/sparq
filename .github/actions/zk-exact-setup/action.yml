@@ -3,8 +3,8 @@ description: Install the pinned toolchains and restore the evaluator build cache
 inputs:
   cache-key:
     description: >-
-      Cache key for this evaluator job. The number appended below is raised when build
-      settings that the cache action does not hash, such as Cargo profiles, change.
+      Cache key for this evaluator job. Raise the number appended below to start from an
+      empty cache.
     required: true
   clippy:
     description: Install the pinned host compiler's Clippy component.
