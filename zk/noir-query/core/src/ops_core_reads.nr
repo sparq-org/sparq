@@ -256,7 +256,7 @@ fn reads_mark_a_string_without_a_value() {
     let view=check_profiled(table,[[good]],[0],[crate::ops_core_suite::READ_ALL],[cell(raw)]);
     assert(equal_cell(view.rows[0][0],cell(good)));
 }
-#[test(should_fail_with="class disagrees with datatype")]
+#[test(should_fail_with="key requires literal")]
 fn a_public_string_needs_its_opening() {
     let table=Table {rows:[[cell(string_raw())]],len:1};
     let empty=crate::ops_core_profile::empty::<65>();

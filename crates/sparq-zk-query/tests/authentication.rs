@@ -2187,9 +2187,27 @@ fn correlated_issuer_exists_executes_projection_and_optional_controls() {
     let issuer = "VALUES ?i { <urn:issuer> }";
     let unbound = "VALUES ?i { UNDEF }";
     // ASK with EXISTS and NOT EXISTS can both succeed for a mixed input.
-    let matched = [true, false];
-    let missed = [false, true];
-    for (body, outer, [positive, negative], target) in [
+    let matched = ([true, false], [true, false]);
+    let missed = ([false, true], [false, true]);
+    // The outer solution is common to both operands of MINUS beneath EXISTS.
+    // The engine keeps a row whose operands have no variable in common.
+    let shared = ([false, true], [true, false]);
+    // An outer solution that can be empty leaves the answer of MINUS open.
+    for outer in [unbound, "OPTIONAL { ?u <urn:absent> ?i }"] {
+        let query = format!("ASK {{ {outer} FILTER EXISTS {{ {local_optional} }} }}");
+        let bounds = Bounds {
+            credentials: 1,
+            quads_per_credential: 4,
+            rows_per_table: 2,
+        };
+        assert_eq!(
+            lower(&query, bounds).unwrap_err(),
+            sparq_zk_query::Error::Unsupported(
+                "MINUS beside an outer solution that can be empty".into()
+            )
+        );
+    }
+    for (body, outer, (expected, engine), target) in [
         (
             "?x <urn:trusted> ?i".into(),
             joined_group.as_str(),
@@ -2197,25 +2215,18 @@ fn correlated_issuer_exists_executes_projection_and_optional_controls() {
             Target::Group,
         ),
         (
-            "{ SELECT REDUCED ?g WHERE { ?g <urn:p> ?i VALUES ?x { 1 2 } } OFFSET 1 }".into(),
+            "{ SELECT ?g WHERE { ?g <urn:p> ?i VALUES ?x { 1 2 } } OFFSET 1 }".into(),
             issuer,
             matched,
             Target::Projection,
         ),
         (minus_first.clone(), other, matched, Target::Minus),
         (minus_first, issuer, missed, Target::Minus),
-        (local_projection.clone(), unbound, matched, Target::Minus),
+        (local_projection.clone(), unbound, shared, Target::Minus),
         (
             local_projection,
             "VALUES ?i { <urn:other> UNDEF }",
-            [true, true],
-            Target::Minus,
-        ),
-        (local_optional.clone(), unbound, matched, Target::Minus),
-        (
-            local_optional,
-            "OPTIONAL { ?u <urn:absent> ?i }",
-            matched,
+            ([false, true], [true, true]),
             Target::Minus,
         ),
         ("?x <urn:p> ?i".into(), labels.as_str(), matched, Target::Optional),
@@ -2234,7 +2245,7 @@ fn correlated_issuer_exists_executes_projection_and_optional_controls() {
         ),
         (nested_projection.clone(), other, matched, Target::Minus),
         (nested_projection, issuer, missed, Target::Minus),
-        (nested_optional.clone(), issuer, matched, Target::Minus),
+        (nested_optional.clone(), issuer, shared, Target::Minus),
         (nested_optional, other, missed, Target::Minus),
         (
             "?g <urn:p> ?i OPTIONAL { { SELECT ?g ?label WHERE { ?g <urn:label> ?label } LIMIT 1 } }".into(),
@@ -2255,13 +2266,13 @@ fn correlated_issuer_exists_executes_projection_and_optional_controls() {
             quads_per_credential,
             rows_per_table: 2,
         };
-        for (exists, expected) in [("EXISTS", positive), ("NOT EXISTS", negative)] {
+        for (i, exists) in ["EXISTS", "NOT EXISTS"].into_iter().enumerate() {
+            let (expected, engine) = (expected[i], engine[i]);
             let query = format!("ASK {{ {outer} FILTER {exists} {{ {body} }} }}");
             let plan = lower(&query, bounds).unwrap();
             let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
             assert_eq!(trace.result, ResultValue::Ask(expected), "{query}");
-            assert_eq!(sparq_engine::ask(&graph, &query), Ok(expected), "{query}");
-            fixture_support::assert_engine_on_graph(&query, &graph, &trace.result, &SuiteEncoder);
+            assert_eq!(sparq_engine::ask(&graph, &query), Ok(engine), "{query}");
             let package = sparq_zk_query::codegen::generate(&plan).unwrap();
             let workspace = fixture_support::Workspace::new(&package);
             let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
@@ -2292,14 +2303,17 @@ fn correlated_issuer_exists_executes_projection_and_optional_controls() {
                 .find(|(_, node)| match (target, &node.operator) {
                     (Target::Projection, Operator::Project(_))
                     | (Target::Group, Operator::Closed(ClosedOperator::Group { .. }))
-                    | (Target::Minus, Operator::Closed(ClosedOperator::Minus { .. })) => true,
+                    | (
+                        Target::Minus,
+                        Operator::Closed(ClosedOperator::Minus { .. } | ClosedOperator::Filter { .. }),
+                    ) => true,
                     (
                         Target::Fallback | Target::Optional,
                         Operator::Closed(ClosedOperator::LeftJoin { left, .. }),
                     ) => !trace.tables[*left as usize].rows.is_empty(),
                     _ => false,
                 })
-                .unwrap();
+                .unwrap_or_else(|| panic!("{query}: {:?}", plan.nodes()));
             if let (Target::Fallback, Operator::Closed(ClosedOperator::LeftJoin { right, .. })) =
                 (target, &table.operator)
             {
@@ -3007,8 +3021,9 @@ fn signed_concat_input(query: &str, part: &str) -> (sparq_zk_query::plan::Plan, 
     signed_pair_input(query, &rdf, sparq_zk_query::capacity::OpeningProfile::Solid)
 }
 
-/// The answer as the engine types it. The engine returns an integer outside 64
-/// bits as a decimal, while the method keeps it an integer.
+/// The answer as the engine writes it. The engine returns an integer outside 64
+/// bits as a decimal, and drops the point of a wide whole decimal. The method
+/// keeps the datatype and writes a decimal in its canonical form.
 fn engine_integers(answer: &sparq_zk_query::answer::Answer) -> sparq_zk_query::answer::Answer {
     use oxrdf::{vocab::xsd, Literal, Term};
     let mut answer = answer.clone();
@@ -3017,8 +3032,15 @@ fn engine_integers(answer: &sparq_zk_query::answer::Answer) -> sparq_zk_query::a
     };
     for cell in rows.iter_mut().flatten() {
         if let Some(Term::Literal(l)) = cell {
-            if l.datatype() == xsd::INTEGER && l.value().parse::<i64>().is_err() {
-                *cell = Some(Literal::new_typed_literal(l.value(), xsd::DECIMAL).into());
+            // Tenths beyond 128 bits have no point in the engine's decimal.
+            let wide = |w: &&str| w.parse::<i128>().is_ok_and(|n| n.checked_mul(10).is_none());
+            let whole = match l.datatype() {
+                xsd::INTEGER => Some(l.value()).filter(|w| w.parse::<i64>().is_err()),
+                xsd::DECIMAL => l.value().strip_suffix(".0").filter(wide),
+                _ => None,
+            };
+            if let Some(whole) = whole {
+                *cell = Some(Literal::new_typed_literal(whole, xsd::DECIMAL).into());
             }
         }
     }

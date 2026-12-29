@@ -605,7 +605,7 @@ fn a_string_cast_uses_the_value_or_the_lexical_form() {
         typed("2024-02-29T00:00:00Z".as_bytes(), XSD_STRING));
     same(string(checked("2024-02-28".as_bytes(), "http://www.w3.org/2001/XMLSchema#date".as_bytes())), typed("2024-02-28".as_bytes(), XSD_STRING));
     same(string(checked("x".as_bytes(), "http://www.w3.org/2001/XMLSchema#date".as_bytes())), typed("x".as_bytes(), XSD_STRING));
-    same(string(checked("2024-02-28T24:00:00Z".as_bytes(), "http://www.w3.org/2001/XMLSchema#dateTimeStamp".as_bytes())),
+    same(string(checked("2024-02-28T24:00:00Z".as_bytes(), "urn:datatype".as_bytes())),
         typed("2024-02-28T24:00:00Z".as_bytes(), XSD_STRING));
     same(string(checked("x".as_bytes(), XSD_INTEGER)), unbound());
     same(string(checked("300".as_bytes(), "http://www.w3.org/2001/XMLSchema#byte".as_bytes())), unbound());

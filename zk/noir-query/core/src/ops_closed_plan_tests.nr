@@ -95,7 +95,12 @@ fn collected_rows_accept_the_first_position() { collected([0; 3], [0; 2]); }
 fn collected_rows_reject_a_later_position() { collected([0; 3], [1, 0]); }
 
 #[test(should_fail_with = "scan extra binding")]
-fn collected_rows_reject_a_position_without_a_match() { collected([0; 3], [2, 0]); }
+fn collected_rows_reject_a_position_without_a_match() {
+    crate::ops_core::collect(
+        [false, true, true], [[iri(3)], [iri(3)], [iri(3)]],
+        append(empty::<2, 1>(), [iri(3)], true), [0; 3], [0; 2],
+    );
+}
 
 #[test(should_fail_with = "scan completeness or capacity")]
 fn collected_rows_reject_a_target_past_the_table() { collected([1, 0, 0], [0; 2]); }
