@@ -13,9 +13,16 @@
 //! 2. [`TextBudget`] while parsing, for what it yields. It sees nothing else.
 //! 3. For JSON-LD, [`check_untrusted_jsonld`](crate::untrusted::check_untrusted_jsonld) in place
 //!    of the first.
+//!
+//! A reader that parses a document while it arrives can check the nesting alone with
+//! [`TripleTermNesting`].
+
+mod nesting;
 
 use std::collections::HashMap;
 use std::fmt;
+
+pub use nesting::TripleTermNesting;
 
 /// Text that terms may expand to per byte of the document.
 const EXPANSION_PER_BYTE: usize = 64;

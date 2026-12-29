@@ -10,12 +10,33 @@
 //!   adds its single head atom, or opens a branch over its disjuncts; an empty head is a
 //!   clash.
 //! - **≥**: `≥n R.A(x)` on a node that is not blocked, without `n` pairwise-unequal
-//!   `R`-neighbours in `A`, creates `n` fresh successors.
+//!   `R`-neighbours in `A`, creates `n` fresh successors: at one node at a time, in creation
+//!   order, with the other rules exhausted in between.
 //! - **≈**: `s ≈ t` merges the later node into the earlier one (a blockable node into a root),
 //!   pruning the merged node's descendants; `s ≉ s` is a clash.
 //! - **o**: a node labelled with the nominal `{a}` is merged into `a`'s node (the ABox
 //!   asserts `{a}(a)`). These merges are queued and done before anything else, so none is
 //!   pending when a branch point is created.
+//!
+//! **At-most restrictions are counted.** The clause of `≤n R.A` has a match for every `n + 1`
+//! of `x`'s `R`-neighbours in `A`, and `k` neighbours have too many such subsets to list.
+//! Its neighbour variables are independent of each other but for the equalities in the head
+//! (see [`Factor`]), so an unsatisfied match exists exactly when more than `n` neighbours
+//! qualify and no disjunct about `x` holds. Such a clause is therefore queued once per
+//! central node, by the gains that can make it apply, and the queue entry stands for all its
+//! matches: one match at a time is built and settled, on the graph as it is then, until none
+//! is left ([`Tableau::unmet`]). Each settled match merges two counted neighbours, or makes a
+//! disjunct hold that satisfies it, so this ends, and it ends with every match satisfied,
+//! which is what the Hyp-rule asks for. Each step is the Hyp-rule on one match, with that
+//! match's dependencies. Which one is free to choose: the one leaving the fewest
+//! alternatives, over the restrictions queued last and the neighbours each counts.
+//!
+//! **Refuted equalities.** An alternative `s ≈ t` that closes on a clash shows `s ≉ t`,
+//! given what the clash depends on. The later alternatives of the branch point get that
+//! inequality, and so do those of the branch points below it whose choices the clash does
+//! not depend on, so no merge is tried twice in different orders. An equality between nodes
+//! known to be unequal, or labelled with two atoms that a clause `A ⊓ B → ⊥` makes disjoint,
+//! is not an alternative at all (the instance then depends on what refutes it too).
 //!
 //! **Nominals and the NI-rule.** A nominal can leave an edge between an individual and a
 //! blockable node that is not its child. A complete, clash-free graph is reported
@@ -47,8 +68,10 @@
 //!
 //! Every fact carries the set of branch points it depends on; a clash backjumps to the
 //! latest branch point it depends on (dependency-directed backtracking), and state is
-//! restored from an undo trail. Work is bounded by a deterministic step count; running out
-//! is reported as [`Stop::Exhausted`], never as a verdict.
+//! restored from an undo trail. An alternative depends on its branch point only; what the
+//! branch point's own match depends on counts once every alternative but the last has
+//! closed, with what those clashes depended on. Work is bounded by a deterministic step
+//! count; running out is reported as [`Stop::Exhausted`], never as a verdict.
 //!
 //! **Data.** Data property edges end in *concrete* nodes: a separate sort that is never
 //! blocked, never the central node of a clause and has no successors. A concrete node's
@@ -62,10 +85,11 @@
 //!    its candidate values enumerated and tested with [`data_ranges::contains`]);
 //! 2. a node with more values than `≉`-neighbours left can always be given a value last, so
 //!    it is peeled off, repeatedly;
-//! 3. what is left is solved exactly: the enumerated nodes by backtracking, and the rest
-//!    must form cliques of nodes with identical labels, decided by
-//!    [`data_ranges::conjunction_satisfiable`] with the clique size (and the values of
-//!    their enumerated neighbours excluded).
+//! 3. what is left is solved exactly: the enumerated nodes by backtracking, then the rest,
+//!    with the values of their enumerated neighbours excluded: a clique of nodes with
+//!    identical labels is decided by [`data_ranges::conjunction_satisfiable`] with the
+//!    clique size, anything else by backtracking over its nodes' values when those can be
+//!    listed ([`data_ranges::conjunction_values`]).
 //!
 //! A clash depends on the labels and inequalities of the nodes it involves. Anything else,
 //! or any `Unknown` from the oracle, leaves the branch *undecided*: it is closed like a
@@ -88,10 +112,12 @@ type Dep = crate::dependency::Dep<u32>;
 /// on the alternatives after such a close keeps it, and is never read as forced.
 const UNCERTAIN: u32 = u32::MAX;
 
-/// Deterministic work bounds of one tableau run.
+/// Deterministic work bounds of one tableau run. The same input and budget always give the
+/// same answer; how much work an input takes may change between versions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
-    /// Rule applications (facts added, nodes created, branches opened).
+    /// Rule applications (facts added, nodes created, branches opened) and the work of
+    /// finding them (matches, neighbours counted, labels compared).
     pub max_steps: u64,
     /// Nodes of the completion graph.
     pub max_nodes: usize,
@@ -131,6 +157,10 @@ type YVar = (Vec<Role>, Vec<Atom>, bool);
 /// it (an index into `ClauseIndex::ni`), and what that match depends on.
 type NiMatch = (Node, Node, u32, Dep);
 
+/// A question [`Tableau::within`] answers: a label, a data atom, and whether it asks about
+/// the atom's complement.
+type Within = (Vec<Atom>, Atom, bool);
+
 /// Where the clauses applicable at a central node are found.
 #[derive(Debug, Default)]
 pub(crate) struct ClauseIndex {
@@ -151,8 +181,14 @@ pub(crate) struct ClauseIndex {
     ys: Vec<Vec<YVar>>,
     /// The clauses with two or more neighbour variables (number restrictions).
     multi_y: Vec<u32>,
+    /// Per clause with an at-most restriction: its factors, when it is matched by counting.
+    counted: Vec<Option<Vec<Factor>>>,
     /// The clauses the NI-rule applies to, in clause order, with their shape.
     ni: Vec<(u32, NiShape)>,
+    /// Per atom, the atoms a clause `A ⊓ B → ⊥` makes disjoint with it.
+    disjoint: Vec<FxHashSet<Atom>>,
+    /// What [`Tableau::within`] answered.
+    within_memo: RefCell<FxHashMap<Within, bool>>,
 }
 
 /// Pushes clause `i` unless it was the last one pushed (clauses are indexed in order).
@@ -174,6 +210,72 @@ enum Gain {
     Edge(Role),
 }
 
+/// Neighbour variables `first .. first + count` of a clause matched by counting: a variable
+/// on its own, or the `n + 1` interchangeable ones of an at-most restriction.
+#[derive(Debug, Clone)]
+struct Factor {
+    first: u16,
+    count: u16,
+    /// The clause's head disjuncts at each of these variables: a neighbour in one of them
+    /// satisfies every match that binds it.
+    settled_by: Vec<Atom>,
+}
+
+impl Factor {
+    /// The factors of `cl`, when it has an at-most restriction and its neighbour variables
+    /// are independent of each other but for the restrictions' equalities. A match that no
+    /// head disjunct satisfies then exists exactly when no disjunct about `x` holds and each
+    /// factor has `count` neighbours that match its body atoms and are in none of
+    /// `settled_by`.
+    fn of(cl: &Clause, ys: &[YVar]) -> Option<Vec<Factor>> {
+        let settled_by = |v: u16| -> Vec<Atom> {
+            let at_v = |h: &Head| match *h {
+                Head::Concept(a, y) if y == Var::Y(v) => Some(a),
+                _ => None,
+            };
+            cl.head.iter().filter_map(at_v).collect()
+        };
+        let mut out: Vec<Factor> = Vec::new();
+        for (v, (roles, atoms, ordered)) in (0..cl.n_y).zip(ys) {
+            let settled_by = settled_by(v);
+            match out.last_mut() {
+                Some(f) if *ordered => {
+                    let first = &ys[f.first as usize];
+                    if (&first.0, &first.1, &f.settled_by) != (roles, atoms, &settled_by) {
+                        return None;
+                    }
+                    f.count += 1;
+                }
+                _ => out.push(Factor {
+                    first: v,
+                    count: 1,
+                    settled_by,
+                }),
+            }
+        }
+        // The equalities are those of every two variables of one factor.
+        let factor_of = |v: u16| out.iter().rposition(|f| f.first <= v);
+        let mut pairs: usize = out
+            .iter()
+            .map(|f| usize::from(f.count) * usize::from(f.count - 1) / 2)
+            .sum();
+        for h in &cl.head {
+            match *h {
+                Head::Eq(Var::Y(a), Var::Y(b)) if a != b && factor_of(a) == factor_of(b) => {
+                    pairs = pairs.checked_sub(1)?;
+                }
+                Head::Eq(..) | Head::Ineq(..) => return None,
+                Head::Concept(..) | Head::SelfLoop(_) => {}
+            }
+        }
+        (pairs == 0 && out.iter().any(|f| f.count > 1)).then_some(out)
+    }
+
+    fn vars(&self) -> std::ops::Range<u16> {
+        self.first..self.first + self.count
+    }
+}
+
 /// An at-most restriction `≤n R.A` inside a clause: `body → ≤n R.A ∨ D₁(x) ∨ …`, where the
 /// body may also bind neighbour variables of its own (context) that no head mentions.
 #[derive(Debug, Clone)]
@@ -188,43 +290,25 @@ struct NiShape {
 }
 
 impl NiShape {
-    /// The shape of `cl`, when it has exactly one at-most group and nothing else in its
-    /// head but disjuncts at the central node.
-    fn of(cl: &Clause, ys: &[YVar]) -> Option<NiShape> {
-        // A group starts at `v - 1` for every ordered `v` whose predecessor is not ordered.
-        let starts: Vec<u16> = cl
-            .ordered
-            .iter()
-            .filter(|&&v| !cl.ordered.contains(&(v - 1)))
-            .map(|&v| v - 1)
-            .collect();
-        let [start] = starts[..] else {
+    /// The shape of `cl`, when it has exactly one at-most restriction and nothing else in
+    /// its head but disjuncts at the central node.
+    fn of(cl: &Clause, factors: &[Factor]) -> Option<NiShape> {
+        let mut restrictions = factors.iter().filter(|f| f.count > 1);
+        let (Some(f), None) = (restrictions.next(), restrictions.next()) else {
             return None;
         };
-        let mut group = vec![start];
-        while cl.ordered.contains(&(group[group.len() - 1] + 1)) {
-            group.push(group[group.len() - 1] + 1);
-        }
-        let (roles, atoms, _) = &ys[start as usize];
-        if group
-            .iter()
-            .any(|&v| ys[v as usize].0 != *roles || ys[v as usize].1 != *atoms)
-        {
+        if factors.iter().any(|f| !f.settled_by.is_empty()) {
             return None;
         }
-        let mut extra = Vec::new();
-        for h in &cl.head {
-            match *h {
-                Head::Eq(Var::Y(a), Var::Y(b)) if group.contains(&a) && group.contains(&b) => {}
-                Head::Concept(_, Var::X) | Head::SelfLoop(_) => extra.push(h.clone()),
-                _ => return None,
-            }
-        }
-        let context = (0..cl.n_y).filter(|v| !group.contains(v)).collect();
         Some(NiShape {
-            group,
-            context,
-            extra,
+            group: f.vars().collect(),
+            context: (0..cl.n_y).filter(|v| !f.vars().contains(v)).collect(),
+            extra: cl
+                .head
+                .iter()
+                .filter(|h| !matches!(h, Head::Eq(..)))
+                .cloned()
+                .collect(),
         })
     }
 }
@@ -235,6 +319,7 @@ impl ClauseIndex {
             by_x_atom: vec![Vec::new(); c.atoms.len()],
             by_x_body: vec![Vec::new(); c.atoms.len()],
             by_y_body: vec![Vec::new(); c.atoms.len()],
+            disjoint: vec![FxHashSet::default(); c.atoms.len()],
             ..ClauseIndex::default()
         };
         for (i, cl) in c.clauses.iter().enumerate() {
@@ -247,6 +332,16 @@ impl ClauseIndex {
                 idx.by_role.entry(r).or_default().push(i);
             } else {
                 idx.unconditional.push(i);
+            }
+            if let (&[a, b], [], [], [], None) = (
+                &cl.body_x[..],
+                &cl.head[..],
+                &cl.body_roles[..],
+                &cl.body_self[..],
+                cl.scoped,
+            ) {
+                idx.disjoint[a as usize].insert(b);
+                idx.disjoint[b as usize].insert(a);
             }
             for &a in &cl.body_x {
                 push_once(&mut idx.by_x_body[a as usize], i);
@@ -267,13 +362,15 @@ impl ClauseIndex {
             for &(a, y) in &cl.body_y {
                 ys[y as usize].1.push(a);
             }
-            idx.ys.push(ys);
             if cl.n_y >= 2 {
                 idx.multi_y.push(i);
-                if let Some(shape) = NiShape::of(cl, &idx.ys[i as usize]) {
-                    idx.ni.push((i, shape));
-                }
             }
+            let factors = Factor::of(cl, &ys);
+            if let Some(shape) = factors.as_deref().and_then(|fs| NiShape::of(cl, fs)) {
+                idx.ni.push((i, shape));
+            }
+            idx.counted.push(factors);
+            idx.ys.push(ys);
         }
         idx
     }
@@ -339,14 +436,37 @@ enum Undo {
     Merge(Node),
     PendingPush,
     PendingPop(Instance),
+    /// A counted clause joined the end of the queue.
+    Queue,
+    /// The counted clause at this position left the queue.
+    Unqueue(usize, (u32, Node)),
     NiNode(Node, u32, u32),
 }
+
+/// What the `≥`-rule knows from its last scan of the nodes, in creation order: each node
+/// before `settled` is inactive, blocked, or has its at-least restrictions met, and nothing
+/// that could change that has happened since.
+#[derive(Clone, Debug, Default)]
+struct Scan {
+    settled: Node,
+    /// Per node before `settled`: whether it is blocked, and its key when it may block.
+    nodes: Vec<(bool, Option<BlockKey>)>,
+    /// The nodes that may block, by key, oldest first.
+    blockers: FxHashMap<BlockKey, Vec<Node>>,
+}
+
+/// How many of the counted clauses queued last are compared before one is settled.
+const COUNTED_COMPARED: usize = 16;
+
+/// Up to how many neighbours one at-most restriction counts are all compared with each other.
+const COUNTED_IN_FULL: usize = 64;
 
 /// What a branch point chooses between.
 #[derive(Clone, Debug)]
 enum Choice {
-    /// The disjuncts of a clause's head.
-    Clause(Instance),
+    /// The disjuncts of a clause's head, by position: the open ones, in the order to try
+    /// them. The instance's dependencies include what refutes the others.
+    Clause(Instance, Vec<u32>),
     /// The NI-rule: which of root `s`'s at most `n` neighbours that clause `ClauseIndex::ni[ni]`
     /// (an at-most restriction) counts blockable node `w` is, or which of the clause's other
     /// disjuncts holds at `s` instead; `deps` is what the match depends on.
@@ -358,12 +478,19 @@ enum Choice {
     },
 }
 
+/// Two nodes whose merge closed on a clash, and what the clash depended on.
+type Refuted = (Node, Node, Dep);
+
 #[derive(Clone, Debug)]
 struct Branch {
     mark: usize,
     choice: Choice,
     alt: usize,
     acc: Dep,
+    /// The merges refuted under the earlier alternatives that stay refuted without them.
+    apart: Vec<Refuted>,
+    /// What the branch points above that ran out of alternatives refuted.
+    passed: Vec<Refuted>,
     /// The nodes queued for matching when the branch opened (with what they gained), and
     /// the node being matched then (in full): backtracking empties the queue but keeps
     /// the facts from before the branch, so their matches are queued again.
@@ -386,6 +513,13 @@ pub(crate) struct Tableau<'c> {
     merges: FxHashMap<Node, (Node, Dep)>,
     trail: Vec<Undo>,
     pending: Vec<Instance>,
+    /// The clauses matched by counting that may have an unsatisfied match, and where.
+    queue: Vec<(u32, Node)>,
+    /// The entries of `queue`.
+    queued: FxHashSet<(u32, Node)>,
+    /// How often each head disjunct (clause, position) was refuted in this attempt.
+    refuted: FxHashMap<(u32, u32), u32>,
+    scan: Scan,
     branches: Vec<Branch>,
     dirty: Vec<Node>,
     in_dirty: Vec<bool>,
@@ -469,6 +603,7 @@ enum DataOutcome {
 }
 
 /// A concrete node as the datatype check sees it.
+#[derive(Clone)]
 struct CNode {
     node: Node,
     /// Its data atoms, sorted.
@@ -491,6 +626,10 @@ impl<'c> Tableau<'c> {
             merges: FxHashMap::default(),
             trail: Vec::new(),
             pending: Vec::new(),
+            queue: Vec::new(),
+            queued: FxHashSet::default(),
+            refuted: FxHashMap::default(),
+            scan: Scan::default(),
             branches: Vec::new(),
             dirty: Vec::new(),
             in_dirty: Vec::new(),
@@ -663,7 +802,10 @@ impl<'c> Tableau<'c> {
     /// as HermiT does), on the rest of the budget. The eager rule settles graphs whose
     /// merges at a root would otherwise keep joining parts of the tree, but slows some that
     /// the plain attempt decides. The eager attempt also chooses an at-most filler's
-    /// superset atom only where the restriction counts ([`Clause::scoped`]).
+    /// superset atom only where the restriction counts ([`Clause::scoped`]), and tries
+    /// disjuncts in clause order, where the plain one tries those refuted least often first
+    /// ([`disjuncts`](Self::disjuncts)): each order gets stuck on ontologies the other
+    /// settles.
     pub(crate) fn run(&mut self) -> Result<bool, Stop> {
         let (full, done) = (self.budget.max_steps, self.work());
         // A budget already spent (by loading the ABox, say) is left to the run to report;
@@ -719,6 +861,12 @@ impl<'c> Tableau<'c> {
                 self.datatype_check();
                 continue;
             }
+            if !self.queue.is_empty() {
+                if let Some(choice) = self.fewest_alternatives() {
+                    self.open(choice);
+                }
+                continue;
+            }
             if let Some(inst) = self.pending.pop() {
                 self.trail.push(Undo::PendingPop(inst.clone()));
                 if self.valid(&inst) && !self.satisfied(&inst) {
@@ -726,11 +874,19 @@ impl<'c> Tableau<'c> {
                 }
                 continue;
             }
+            // Every time on a small graph, else every so many nodes, and always on one that is
+            // complete: a full check costs as much as the graph is large.
             #[cfg(debug_assertions)]
-            self.assert_saturated();
+            let every = self.nodes.len() / 64 + 1;
+            #[cfg(debug_assertions)]
+            if self.nodes.len().is_multiple_of(every) {
+                self.assert_saturated();
+            }
             if self.expand() {
                 continue;
             }
+            #[cfg(debug_assertions)]
+            self.assert_saturated();
             match self.apply_keys() {
                 KeyStep::Merged => continue,
                 KeyStep::Unsure => {
@@ -1160,6 +1316,7 @@ impl<'c> Tableau<'c> {
         if node.concrete {
             self.touched.push(n);
         }
+        self.unsettle(n);
         self.trail.push(Undo::Concept(n, a));
         self.steps += 1;
         if let Some((f, fa)) = self.forbidden {
@@ -1251,6 +1408,12 @@ impl<'c> Tableau<'c> {
             .entry(from)
             .or_default()
             .push(fwd.inverse());
+        // An at-least restriction that is met stays met when a node gains a neighbour, and
+        // blocking looks at no edges but those between parent and child, for the child.
+        let parent = |n: Node| self.nodes[n as usize].parent;
+        if parent(from) == Some(to) || parent(to) == Some(from) {
+            self.unsettle(from.max(to));
+        }
         self.trail.push(Undo::Role(r.idx, from, to));
         self.steps += 1;
         if from == to {
@@ -1327,8 +1490,7 @@ impl<'c> Tableau<'c> {
             .iter()
             .map(|&n| (n, self.ineq[&(n.min(t), n.max(t))].union(d)))
             .collect();
-        self.nodes[t as usize].active = false;
-        self.trail.push(Undo::Deactivate(t));
+        self.deactivate(t);
         self.merges.insert(t, (s, d.clone()));
         self.trail.push(Undo::Merge(t));
         for (a, dd) in label {
@@ -1353,6 +1515,12 @@ impl<'c> Tableau<'c> {
         // gained, each queued as it was added: losing `t` matches nothing new.
     }
 
+    fn deactivate(&mut self, n: Node) {
+        self.unsettle_around(n);
+        self.nodes[n as usize].active = false;
+        self.trail.push(Undo::Deactivate(n));
+    }
+
     /// Deactivates `t`'s descendants: work proportional to the subtree.
     fn prune_descendants(&mut self, t: Node) {
         let mut stack = vec![t];
@@ -1365,8 +1533,7 @@ impl<'c> Tableau<'c> {
                 .filter(|&n| self.nodes[n as usize].active)
                 .collect();
             for n in children {
-                self.nodes[n as usize].active = false;
-                self.trail.push(Undo::Deactivate(n));
+                self.deactivate(n);
                 stack.push(n);
             }
         }
@@ -1421,8 +1588,28 @@ impl<'c> Tableau<'c> {
             }
         };
         let mut found = Vec::new();
+        let mut counted = Vec::new();
         for ci in cands {
-            self.match_clause(ci, x, &mut found);
+            if self.index.counted[ci as usize].is_none() {
+                self.match_clause(ci, x, &mut found);
+            } else if !self.queued.contains(&(ci, x)) && self.is_unmet(ci, x) {
+                counted.push(ci);
+            }
+        }
+        for ci in counted {
+            if self.c.clauses[ci as usize].head.len() > 1 {
+                self.queue.push((ci, x));
+                self.queued.insert((ci, x));
+                self.trail.push(Undo::Queue);
+                continue;
+            }
+            // `≤1 R.A` and nothing else: all the neighbours it counts are merged.
+            while !self.over_budget() && self.clash.is_none() {
+                let Some(inst) = self.unmet(ci, x) else {
+                    break;
+                };
+                self.apply_only_head(&inst);
+            }
         }
         for inst in found {
             if self.clash.is_some() {
@@ -1434,13 +1621,7 @@ impl<'c> Tableau<'c> {
             let head = &self.c.clauses[inst.clause as usize].head;
             match head.len() {
                 0 => self.set_clash(inst.deps.clone()),
-                1 => match self.ni_trigger(&inst) {
-                    Some(choice) => self.open(choice),
-                    None => {
-                        let h = head[0].clone();
-                        self.apply(&inst, &h, &inst.deps.clone());
-                    }
-                },
+                1 => self.apply_only_head(&inst),
                 _ => {
                     self.pending.push(inst);
                     self.trail.push(Undo::PendingPush);
@@ -1449,10 +1630,21 @@ impl<'c> Tableau<'c> {
         }
     }
 
-    /// Debug builds: with nothing queued, a full match at every node finds no match the
-    /// queued (delta) matching left unhandled, i.e. every match is satisfied or is the
-    /// NI-rule's. The check counts no work, so the budget sees the same run as a release
-    /// build.
+    /// Applies a match of a clause with a single head atom.
+    fn apply_only_head(&mut self, inst: &Instance) {
+        match self.ni_trigger(inst) {
+            Some(choice) => self.open(choice),
+            None => {
+                let h = self.c.clauses[inst.clause as usize].head[0].clone();
+                self.apply(inst, &h, &inst.deps.clone());
+            }
+        }
+    }
+
+    /// Debug builds: with nothing queued, a full match at every node, which lists the matches
+    /// of counted clauses too, finds none that the queued (delta) matching and the counting
+    /// left unsatisfied. The check counts no work, so the budget sees the same run as a
+    /// release build.
     #[cfg(debug_assertions)]
     fn assert_saturated(&self) {
         if self.clash.is_some() || !self.dirty.is_empty() || !self.pending.is_empty() {
@@ -1474,8 +1666,13 @@ impl<'c> Tableau<'c> {
                 break;
             }
             for inst in found {
+                // A data value may be in a range its label only implies.
+                let head = &self.c.clauses[inst.clause as usize].head;
+                let implied = head.iter().any(
+                    |h| matches!(*h, Head::Concept(a, v) if self.is_in(Self::var(&inst, v), a)),
+                );
                 assert!(
-                    !self.valid(&inst) || self.satisfied(&inst) || self.ni_trigger(&inst).is_some(),
+                    !self.valid(&inst) || implied || self.satisfied(&inst),
                     "delta matching missed clause {} at {:?}",
                     inst.clause,
                     inst.nodes
@@ -1485,36 +1682,249 @@ impl<'c> Tableau<'c> {
         self.probes.set(probes);
     }
 
-    fn match_clause(&self, ci: u32, x: Node, found: &mut Vec<Instance>) {
+    /// What clause `ci`'s body atoms about the central node alone depend on at `x`; `None`
+    /// when one of them fails, or when a head disjunct about `x` alone holds and so satisfies
+    /// every match (of a clause with neighbour variables).
+    fn match_centre(&self, ci: u32, x: Node) -> Option<Dep> {
         let cl = &self.c.clauses[ci as usize];
         if cl.scoped.is_some_and(|scoped| scoped != self.scoped) {
-            return;
+            return None;
         }
         let node = &self.nodes[x as usize];
         let mut deps = Dep::default();
         for a in &cl.body_x {
-            match node.label.get(a) {
-                Some(d) => deps = deps.union(d),
-                None => return,
-            }
+            deps = deps.union(node.label.get(a)?);
         }
         for &r in &cl.body_self {
             if !self.has_role(r, x, x) {
-                return;
+                return None;
             }
             deps = deps.union(&self.role_dep(r, x, x));
         }
-        // A head disjunct about `x` alone that holds satisfies every match of the clause.
         let at_x = |h: &Head| match *h {
             Head::Concept(a, Var::X) => node.label.contains_key(&a),
             Head::SelfLoop(r) => self.has_role(r, x, x),
             _ => false,
         };
-        if cl.n_y > 0 && cl.head.iter().any(at_x) {
-            return;
+        (cl.n_y == 0 || !cl.head.iter().any(at_x)).then_some(deps)
+    }
+
+    fn match_clause(&self, ci: u32, x: Node, found: &mut Vec<Instance>) {
+        if let Some(deps) = self.match_centre(ci, x) {
+            self.match_ys(ci, 0, &mut vec![x], deps, found);
         }
+    }
+
+    /// The neighbours of `x` that can bind factor `f` of clause `ci` in an unsatisfied match,
+    /// oldest first; none when they are too few (one unit per four neighbours looked at).
+    fn counted(&self, ci: u32, f: &Factor, x: Node) -> Vec<Node> {
+        let (roles, atoms, _) = &self.index.ys[ci as usize][f.first as usize];
+        let adj = &self.nodes[x as usize].adj;
+        self.charge(1 + adj.len() / 4);
+        let mut out: Vec<Node> = adj
+            .iter()
+            .filter(|&(&n, rs)| {
+                let node = &self.nodes[n as usize];
+                node.active
+                    && roles.iter().all(|r| rs.contains(r))
+                    && atoms.iter().all(|a| node.label.contains_key(a))
+                    && !f.settled_by.iter().any(|a| node.label.contains_key(a))
+            })
+            .map(|(&n, _)| n)
+            .collect();
+        let few = usize::from(f.count);
+        if out.len() >= few {
+            // Only now, as this asks the datatype oracle.
+            out.retain(|&n| !f.settled_by.iter().any(|&a| self.is_in(n, a)));
+        }
+        if out.len() < few {
+            return Vec::new();
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// Whether `n` is in `a`: labelled with it, or a data value whose label implies it.
+    fn is_in(&self, n: Node, a: Atom) -> bool {
+        let node = &self.nodes[n as usize];
+        node.label.contains_key(&a) || (node.concrete && self.within(n, a, false))
+    }
+
+    /// Whether every value the label of concrete node `n` allows is in data range `a`
+    /// (outside it with `outside`); `false` when the oracle cannot tell. The work counted is
+    /// the same whether the answer is remembered or not: a debug check may have asked first.
+    fn within(&self, n: Node, a: Atom, outside: bool) -> bool {
+        let mut label: Vec<Atom> = self.nodes[n as usize].label.keys().copied().collect();
+        label.sort_unstable();
+        self.charge(1 + label.len());
+        let key = (label, a, outside);
+        if let Some(&w) = self.index.within_memo.borrow().get(&key) {
+            return w;
+        }
+        let mut ranges: Vec<DataRangeExpr> = key.0.iter().map(|&b| self.expr(b).clone()).collect();
+        let mut without = vec![self.expr(a).clone()];
+        if outside {
+            ranges.append(&mut without);
+        }
+        let w = data_ranges::conjunction_satisfiable(&ranges, &without, 1, &[]) == Tri::No;
+        self.index.within_memo.borrow_mut().insert(key, w);
+        w
+    }
+
+    /// Whether counted clause `ci` has an unsatisfied match at `x`.
+    fn is_unmet(&self, ci: u32, x: Node) -> bool {
+        let factors = self.index.counted[ci as usize].as_deref().unwrap_or(&[]);
+        self.match_centre(ci, x).is_some()
+            && factors
+                .iter()
+                .all(|f| self.counted(ci, f, x).len() >= usize::from(f.count))
+    }
+
+    /// An unsatisfied match of counted clause `ci` at `x`, if there is one.
+    fn unmet(&self, ci: u32, x: Node) -> Option<Instance> {
+        if !self.nodes[x as usize].active {
+            return None;
+        }
+        let mut deps = self.match_centre(ci, x)?;
         let mut nodes = vec![x];
-        self.match_ys(ci, 0, &mut nodes, deps, found);
+        for f in self.index.counted[ci as usize].as_ref()? {
+            let cands = self.counted(ci, f, x);
+            if cands.len() < usize::from(f.count) {
+                return None;
+            }
+            let (roles, atoms, _) = &self.index.ys[ci as usize][f.first as usize];
+            let mut bound = self.most_apart(ci, f, x, cands);
+            bound.sort_unstable();
+            for &n in &bound {
+                for &r in roles {
+                    deps = deps.union(&self.role_dep(r, x, n));
+                }
+                for a in atoms {
+                    deps = deps.union(&self.nodes[n as usize].label[a]);
+                }
+            }
+            nodes.extend(bound);
+        }
+        Some(Instance {
+            clause: ci,
+            nodes,
+            deps,
+        })
+    }
+
+    /// `f.count` of the neighbours `cands`, picked one after the other to leave few open
+    /// disjuncts: each the one with the most among those before it that it cannot be merged
+    /// with, counting a disjunct at the neighbour that its label rules out as one more. On a
+    /// tie, the one that cannot be merged with the most of `cands` (when they are few), then
+    /// the oldest. The first is a neighbour the NI-rule names, if there is one. One unit per
+    /// four pairs looked at.
+    fn most_apart(&self, ci: u32, f: &Factor, x: Node, cands: Vec<Node>) -> Vec<Node> {
+        let (k, count) = (cands.len(), usize::from(f.count));
+        if k == count {
+            return cands;
+        }
+        let excluding: Vec<Vec<Atom>> = cands.iter().map(|&n| self.excluding(n)).collect();
+        let apart = |i: usize, j: usize| {
+            let (a, b) = (cands[i], cands[j]);
+            self.ineq.contains_key(&(a.min(b), a.max(b)))
+                || self.disjoint_pair(&excluding[i], &excluding[j]).is_some()
+        };
+        // Per candidate not yet picked: its score, and its score among all of `cands`.
+        let mut score: Vec<Option<(usize, usize)>> = cands
+            .iter()
+            .map(|&n| {
+                let ruled_out =
+                    |&&a: &&Atom| self.nodes[n as usize].concrete && self.within(n, a, true);
+                Some((f.settled_by.iter().filter(ruled_out).count(), 0))
+            })
+            .collect();
+        self.charge(k * count / 4);
+        if k <= COUNTED_IN_FULL {
+            self.charge(k * k / 8);
+            for (i, j) in (1..k).flat_map(|j| (0..j).map(move |i| (i, j))) {
+                if apart(i, j) {
+                    for s in [i, j] {
+                        score[s].iter_mut().for_each(|s| s.1 += 1);
+                    }
+                }
+            }
+        }
+        let named = self
+            .ni_at(ci, x)
+            .and_then(|_| cands.iter().position(|&w| self.off_tree(x, w)));
+        let mut chosen: Vec<Node> = Vec::with_capacity(count);
+        while chosen.len() < count {
+            let best = named.filter(|_| chosen.is_empty()).unwrap_or_else(|| {
+                let oldest_first = (0..k).rev();
+                oldest_first
+                    .max_by_key(|&i| score[i])
+                    .expect("enough candidates")
+            });
+            score[best] = None;
+            for (i, s) in score.iter_mut().enumerate() {
+                if let Some(s) = s {
+                    s.0 += usize::from(apart(best, i));
+                }
+            }
+            chosen.push(cands[best]);
+        }
+        chosen
+    }
+
+    /// The atoms `n` is labelled with that are disjoint with some atom, in order.
+    fn excluding(&self, n: Node) -> Vec<Atom> {
+        let label = self.nodes[n as usize].label.keys().copied();
+        let mut out: Vec<Atom> = label
+            .filter(|&a| !self.index.disjoint[a as usize].is_empty())
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// The first two disjoint atoms of `a` and `b`.
+    fn disjoint_pair(&self, a: &[Atom], b: &[Atom]) -> Option<(Atom, Atom)> {
+        let mut pairs = a.iter().flat_map(|&p| b.iter().map(move |&q| (p, q)));
+        pairs.find(|(p, q)| self.index.disjoint[*p as usize].contains(q))
+    }
+
+    /// Why nodes `a` and `b` cannot be merged, when an inequality or two disjoint atoms of
+    /// their labels say so.
+    fn apart(&self, a: Node, b: Node) -> Option<Dep> {
+        if let Some(d) = self.ineq.get(&(a.min(b), a.max(b))) {
+            return Some(d.clone());
+        }
+        let (p, q) = self.disjoint_pair(&self.excluding(a), &self.excluding(b))?;
+        let label = |n: Node| &self.nodes[n as usize].label;
+        Some(label(a)[&p].union(&label(b)[&q]))
+    }
+
+    /// Of the counted clauses queued last, the choice that settles a match of the one with
+    /// the fewest alternatives, the latest on a tie. Clauses met with no unsatisfied match
+    /// leave the queue.
+    fn fewest_alternatives(&mut self) -> Option<Choice> {
+        let mut best: Option<(usize, Choice)> = None;
+        let from = self.queue.len().saturating_sub(COUNTED_COMPARED);
+        for i in (from..self.queue.len()).rev() {
+            let (ci, x) = self.queue[i];
+            match self.unmet(ci, x) {
+                None => {
+                    self.queue.remove(i);
+                    self.queued.remove(&(ci, x));
+                    self.trail.push(Undo::Unqueue(i, (ci, x)));
+                }
+                Some(inst) => {
+                    let choice = self.choice(inst);
+                    let n = self.alternatives(&choice);
+                    if best.as_ref().is_none_or(|(least, _)| n < *least) {
+                        best = Some((n, choice));
+                    }
+                    if n <= 1 {
+                        break;
+                    }
+                }
+            }
+        }
+        best.map(|(_, choice)| choice)
     }
 
     fn match_ys(
@@ -1545,10 +1955,14 @@ impl<'c> Tableau<'c> {
             .map(|(&n, _)| n)
             .collect();
         cands.sort_unstable();
+        cands.drain(..cands.partition_point(|&n| after.is_some_and(|p| n <= p)));
+        // Each variable ordered after this one needs a later neighbour.
+        let later = ys[y + 1..]
+            .iter()
+            .take_while(|(.., ordered)| *ordered)
+            .count();
+        cands.truncate(cands.len().saturating_sub(later));
         'cand: for n in cands {
-            if after.is_some_and(|p| n <= p) {
-                continue;
-            }
             if self.probe() {
                 return;
             }
@@ -1621,35 +2035,62 @@ impl<'c> Tableau<'c> {
     // ---- branching --------------------------------------------------------------------
 
     fn branch(&mut self, inst: Instance) {
-        let choice = self.ni_trigger(&inst).unwrap_or(Choice::Clause(inst));
+        let choice = self.choice(inst);
         self.open(choice);
+    }
+
+    /// The choice that settles an unsatisfied match.
+    fn choice(&self, inst: Instance) -> Choice {
+        self.ni_trigger(&inst)
+            .unwrap_or_else(|| self.disjuncts(inst))
+    }
+
+    /// The choice between the disjuncts of a match, but for those already refuted: the
+    /// equality of two nodes known to be unequal, and a data range a neighbour's label rules
+    /// out. The plain attempt tries the disjuncts refuted least often so far first; those of
+    /// a counted clause differ only in the neighbours they are about, so they keep their
+    /// order.
+    fn disjuncts(&self, mut inst: Instance) -> Choice {
+        let mut alts = Vec::new();
+        for (i, h) in self.c.clauses[inst.clause as usize].head.iter().enumerate() {
+            match *h {
+                Head::Eq(u, v) => {
+                    let (a, b) = (Self::var(&inst, u), Self::var(&inst, v));
+                    if let Some(d) = self.apart(a, b) {
+                        inst.deps = inst.deps.union(&d);
+                        continue;
+                    }
+                }
+                Head::Concept(a, v) => {
+                    let n = Self::var(&inst, v);
+                    let node = &self.nodes[n as usize];
+                    if node.concrete && self.within(n, a, true) {
+                        inst.deps = node.label.values().fold(inst.deps, |d, l| d.union(l));
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            alts.push(i as u32);
+        }
+        if !self.eager_ni && self.index.counted[inst.clause as usize].is_none() {
+            alts.sort_by_key(|&i| self.refuted.get(&(inst.clause, i)).copied().unwrap_or(0));
+        }
+        Choice::Clause(inst, alts)
     }
 
     /// The NI-rule where an at-most clause applies at root `s` to a blockable node `w` that
     /// is not `s`'s child: instead of merging `w` with another neighbour, `w` becomes one
     /// of the restriction's at most `n` named neighbours (or another disjunct holds at `s`).
     fn ni_trigger(&self, inst: &Instance) -> Option<Choice> {
-        if !self.eager_ni {
-            return None;
-        }
-        let k = self
-            .index
-            .ni
-            .binary_search_by_key(&inst.clause, |(c, _)| *c)
-            .ok()?;
         let s = inst.nodes[0];
-        if !self.nodes[s as usize].root {
-            return None;
-        }
+        let k = self.ni_at(inst.clause, s)?;
         let w = self.index.ni[k]
             .1
             .group
             .iter()
             .map(|&v| inst.nodes[1 + v as usize])
-            .find(|&w| {
-                let n = &self.nodes[w as usize];
-                !n.root && !n.concrete && n.parent != Some(s)
-            })?;
+            .find(|&w| self.off_tree(s, w))?;
         // The choice depends on the restriction holding at `s` and counting `w`, not on the
         // other neighbours it counted.
         let (ci, shape) = &self.index.ni[k];
@@ -1684,17 +2125,38 @@ impl<'c> Tableau<'c> {
         })
     }
 
+    /// The position in [`ClauseIndex::ni`] of at-most clause `ci`, when this attempt applies
+    /// the NI-rule to its merges at `s`.
+    fn ni_at(&self, ci: u32, s: Node) -> Option<usize> {
+        if !self.eager_ni || !self.nodes[s as usize].root {
+            return None;
+        }
+        self.index.ni.binary_search_by_key(&ci, |(c, _)| *c).ok()
+    }
+
+    /// Whether root `s`'s neighbour `w` is a blockable node that is not its child.
+    fn off_tree(&self, s: Node, w: Node) -> bool {
+        let n = &self.nodes[w as usize];
+        !n.root && !n.concrete && n.parent != Some(s)
+    }
+
     /// Opens a branch point over `choice` and takes its first alternative (a single
-    /// alternative is taken without one).
+    /// alternative is taken without one, and none is a clash).
     fn open(&mut self, choice: Choice) {
         let level = self.branches.len() as u32;
         self.steps += 1;
-        if self.alternatives(&choice) == 1 {
+        let n_alts = self.alternatives(&choice);
+        if n_alts <= 1 {
             let d = Self::choice_deps(&choice).clone();
+            if n_alts == 0 {
+                self.set_clash(d);
+                return;
+            }
             self.choose(&choice, 0, &d);
             return;
         }
-        let d = Self::choice_deps(&choice).union(&Dep::single(level));
+        // Why there is a choice matters once the last alternative is forced (`backtrack`).
+        let d = Dep::single(level);
         let mut queued: Vec<(Node, Option<Vec<Gain>>)> = self
             .dirty
             .iter()
@@ -1707,6 +2169,8 @@ impl<'c> Tableau<'c> {
             choice: choice.clone(),
             alt: 0,
             acc: Dep::default(),
+            apart: Vec::new(),
+            passed: Vec::new(),
             queued,
             nominals: self.nominal_todo.clone(),
         });
@@ -1715,7 +2179,7 @@ impl<'c> Tableau<'c> {
 
     fn alternatives(&self, choice: &Choice) -> usize {
         match choice {
-            Choice::Clause(inst) => self.c.clauses[inst.clause as usize].head.len(),
+            Choice::Clause(_, alts) => alts.len(),
             // `≤n R.A` has `n + 1` neighbour variables.
             Choice::Ni { ni, .. } => {
                 let shape = &self.index.ni[*ni as usize].1;
@@ -1726,15 +2190,15 @@ impl<'c> Tableau<'c> {
 
     fn choice_deps(choice: &Choice) -> &Dep {
         match choice {
-            Choice::Clause(inst) => &inst.deps,
+            Choice::Clause(inst, _) => &inst.deps,
             Choice::Ni { deps, .. } => deps,
         }
     }
 
     fn choose(&mut self, choice: &Choice, alt: usize, d: &Dep) {
         match choice {
-            Choice::Clause(inst) => {
-                let h = self.c.clauses[inst.clause as usize].head[alt].clone();
+            Choice::Clause(inst, alts) => {
+                let h = self.c.clauses[inst.clause as usize].head[alts[alt] as usize].clone();
                 self.apply(inst, &h, d);
             }
             &Choice::Ni { s, w, ni, .. } => {
@@ -1751,6 +2215,8 @@ impl<'c> Tableau<'c> {
     }
 
     fn backtrack(&mut self, clash: Dep) -> bool {
+        // What the branch points passed over refuted, which may not depend on them.
+        let mut learned: Vec<Refuted> = Vec::new();
         loop {
             let Some(b) = self.branches.last() else {
                 return false;
@@ -1758,12 +2224,32 @@ impl<'c> Tableau<'c> {
             let level = (self.branches.len() - 1) as u32;
             let mark = b.mark;
             self.undo_to(mark);
+            let b = self.branches.last_mut().expect("checked above");
+            learned.append(&mut b.passed);
             if !clash.contains(level) {
+                learned.append(&mut b.apart);
                 self.branches.pop();
                 continue;
             }
-            let b = self.branches.last_mut().expect("checked above");
-            b.acc = b.acc.union(&clash.without(level));
+            let refuted = clash.without(level);
+            // A refuted merge outlives the alternative when both nodes and every choice the
+            // clash depended on do.
+            let nodes = self.nodes.len() as Node;
+            self.steps += learned.len() as u64;
+            learned.retain(|(u, v, d)| {
+                *u.max(v) < nodes && d.items().last().is_none_or(|&last| last < level)
+            });
+            b.apart.append(&mut learned);
+            if let Choice::Clause(inst, alts) = &b.choice {
+                let i = alts[b.alt];
+                *self.refuted.entry((inst.clause, i)).or_insert(0) += 1;
+                if let Head::Eq(u, v) = self.c.clauses[inst.clause as usize].head[i as usize] {
+                    let (u, v) = (Self::var(inst, u), Self::var(inst, v));
+                    b.apart.push((u, v, refuted.clone()));
+                }
+            }
+            let apart = b.apart.clone();
+            b.acc = b.acc.union(&refuted);
             b.alt += 1;
             let choice = b.choice.clone();
             let alt = b.alt;
@@ -1777,11 +2263,17 @@ impl<'c> Tableau<'c> {
             }
             let n_alts = self.alternatives(&choice);
             let d = if alt + 1 < n_alts {
-                Self::choice_deps(&choice).union(&Dep::single(level))
+                Dep::single(level)
             } else {
-                let acc = self.branches.pop().expect("checked above").acc;
-                Self::choice_deps(&choice).union(&acc)
+                let b = self.branches.pop().expect("checked above");
+                if let Some(below) = self.branches.last_mut() {
+                    below.passed.extend_from_slice(&apart);
+                }
+                Self::choice_deps(&choice).union(&b.acc)
             };
+            for (u, v, du) in apart {
+                self.add_ineq(u, v, &du);
+            }
             self.choose(&choice, alt, &d);
             return true;
         }
@@ -1791,6 +2283,7 @@ impl<'c> Tableau<'c> {
         while self.trail.len() > mark {
             match self.trail.pop().expect("len > mark") {
                 Undo::Concept(n, a) => {
+                    self.unsettle_around(n);
                     self.gens += 1;
                     let node = &mut self.nodes[n as usize];
                     node.label.remove(&a);
@@ -1798,12 +2291,14 @@ impl<'c> Tableau<'c> {
                     node.label_gen = self.gens;
                 }
                 Undo::Role(idx, from, to) => {
+                    self.unsettle(from.min(to));
                     self.roles.remove(&(idx, from, to));
                     let fwd = Role { idx, inv: false };
                     remove_role(&mut self.nodes[from as usize].adj, to, fwd);
                     remove_role(&mut self.nodes[to as usize].adj, from, fwd.inverse());
                 }
                 Undo::Ineq(a, b) => {
+                    self.unsettle_around(a);
                     self.ineq.remove(&(a, b));
                     for (x, y) in [(a, b), (b, a)] {
                         if let Some(ns) = self.ineq_of.get_mut(&x) {
@@ -1830,6 +2325,7 @@ impl<'c> Tableau<'c> {
                 }
                 Undo::NewNode => {
                     let node = self.nodes.pop().expect("a node per NewNode");
+                    self.unsettle(self.nodes.len() as Node);
                     if let Some(p) = node.parent {
                         let child = self.nodes[p as usize].children.pop();
                         debug_assert_eq!(child, Some(self.nodes.len() as Node));
@@ -1837,7 +2333,10 @@ impl<'c> Tableau<'c> {
                     self.in_dirty.pop();
                     self.only.pop();
                 }
-                Undo::Deactivate(n) => self.nodes[n as usize].active = true,
+                Undo::Deactivate(n) => {
+                    self.nodes[n as usize].active = true;
+                    self.unsettle(n);
+                }
                 Undo::Merge(t) => {
                     self.merges.remove(&t);
                 }
@@ -1845,6 +2344,14 @@ impl<'c> Tableau<'c> {
                     self.pending.pop();
                 }
                 Undo::PendingPop(inst) => self.pending.push(inst),
+                Undo::Queue => {
+                    let entry = self.queue.pop().expect("an entry per Queue");
+                    self.queued.remove(&entry);
+                }
+                Undo::Unqueue(i, entry) => {
+                    self.queue.insert(i, entry);
+                    self.queued.insert(entry);
+                }
                 Undo::NiNode(s, clause, i) => {
                     self.ni_nodes.remove(&(s, clause, i));
                 }
@@ -1863,6 +2370,53 @@ impl<'c> Tableau<'c> {
     }
 
     // ---- ≥-rule and blocking -----------------------------------------------------------
+
+    /// Notes that `n`'s label, edges or state changed: the next expansion looks at it and at
+    /// every later node again.
+    fn unsettle(&mut self, n: Node) {
+        self.scan.settled = self.scan.settled.min(n);
+    }
+
+    /// Notes that `n` may no longer be the neighbour an at-least restriction needs.
+    fn unsettle_around(&mut self, n: Node) {
+        let first = self.nodes[n as usize].adj.keys().copied().min();
+        self.unsettle(first.map_or(n, |m| m.min(n)));
+    }
+
+    /// Whether `n` is blocked, when the scan has reached it; adds it to the scan.
+    fn scan_blocked(&mut self, n: Node) -> bool {
+        self.probe();
+        let node = &self.nodes[n as usize];
+        let (mut blocked, mut key) = (false, None);
+        // Concrete nodes are never blocked and never block.
+        if node.active && !node.root && !node.concrete {
+            let p = node.parent.expect("blockable nodes have a parent");
+            blocked = self.scan.nodes[p as usize].0;
+            if !blocked {
+                let k = self.block_key(n, p);
+                // Building and hashing the key is work proportional to its edge.
+                self.charge(k.edge.len());
+                let cands = self.scan.blockers.get(&k).map_or(&[][..], Vec::as_slice);
+                blocked = self.blocker(n, p, cands).is_some();
+                if !blocked {
+                    self.scan.blockers.entry(k.clone()).or_default().push(n);
+                    key = Some(k);
+                }
+            }
+        }
+        self.scan.nodes.push((blocked, key));
+        blocked
+    }
+
+    /// The first of `cands`, nodes with the same key as `n` (a child of `p`), that blocks it.
+    fn blocker(&self, n: Node, p: Node, cands: &[Node]) -> Option<Node> {
+        cands.iter().copied().find(|&m| {
+            let q = self.nodes[m as usize]
+                .parent
+                .expect("blockers have a parent");
+            self.same_label(n, m) && self.same_label(p, q)
+        })
+    }
 
     fn blocked(&self) -> Vec<bool> {
         self.blocking().0
@@ -1892,13 +2446,7 @@ impl<'c> Tableau<'c> {
             // Building and hashing the key is work proportional to its edge.
             self.charge(1 + key.edge.len());
             let cands = seen.entry(key).or_default();
-            let found = cands.iter().copied().find(|&m| {
-                let q = self.nodes[m as usize]
-                    .parent
-                    .expect("blockers have a parent");
-                self.same_label(n as Node, m) && self.same_label(p as Node, q)
-            });
-            match found {
+            match self.blocker(n as Node, p as Node, cands) {
                 Some(m) => {
                     blocked[n] = true;
                     blocker[m as usize] = true;
@@ -2251,56 +2799,98 @@ impl<'c> Tableau<'c> {
         same
     }
 
+    /// The `≥`-rule at the first node, in creation order, that is not blocked and lacks
+    /// neighbours an at-least restriction asks for; `false` when there is none. Only one
+    /// node at a time: what its successors derive may merge, block or close the later ones.
     fn expand(&mut self) -> bool {
+        while self.scan.nodes.len() > self.scan.settled as usize {
+            if let Some((_, Some(key))) = self.scan.nodes.pop() {
+                let same = self.scan.blockers.get_mut(&key);
+                same.expect("a list per key in the scan").pop();
+            }
+        }
+        for x in self.scan.settled..self.nodes.len() as Node {
+            let blocked = self.scan_blocked(x);
+            let unmet = if blocked || !self.nodes[x as usize].active {
+                Vec::new()
+            } else {
+                self.unmet_at_least(x)
+            };
+            if self.over_budget() {
+                // `run` reports the exhaustion before using anything.
+                return true;
+            }
+            if !unmet.is_empty() {
+                for a in unmet {
+                    self.add_successors(x, a);
+                }
+                return true;
+            }
+            self.scan.settled = x + 1;
+        }
+        #[cfg(debug_assertions)]
+        self.assert_scanned();
+        false
+    }
+
+    /// The at-least atoms at `x` without enough neighbours, ascending.
+    fn unmet_at_least(&self, x: Node) -> Vec<Atom> {
+        let unmet = |a: &Atom| match self.c.atoms[*a as usize] {
+            AtomKind::AtLeast { n, role, filler } => !self.at_least_holds(x, n, role, filler),
+            _ => false,
+        };
+        let label = &self.nodes[x as usize].label;
+        let mut out: Vec<Atom> = label.keys().copied().filter(unmet).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Creates the successors at-least atom `a` asks for at `x`, unless it holds by now.
+    fn add_successors(&mut self, x: Node, a: Atom) {
+        let AtomKind::AtLeast { n, role, filler } = self.c.atoms[a as usize] else {
+            unreachable!("an at-least atom");
+        };
+        if self.at_least_holds(x, n, role, filler) {
+            return;
+        }
+        let d = self.nodes[x as usize].label[&a].clone();
+        let concrete = self.c.is_data(role);
+        let ys: Vec<Node> = (0..n)
+            .map(|_| self.new_node_of(Some(x), concrete))
+            .collect();
+        for &y in &ys {
+            self.add_role(role, x, y, &d);
+            if let Some(f) = filler {
+                self.add_concept(y, f, &d);
+            }
+        }
+        for (i, &a) in ys.iter().enumerate() {
+            for &b in &ys[i + 1..] {
+                self.add_ineq(a, b, &d);
+            }
+        }
+    }
+
+    /// Debug builds: the nodes the scan passed are blocked as a scan from the start finds
+    /// them, and none lacks a neighbour. Counts no work, like
+    /// [`assert_saturated`](Self::assert_saturated).
+    #[cfg(debug_assertions)]
+    fn assert_scanned(&self) {
+        let (probes, known) = (self.probes.replace(0), self.same_labels.take());
         let blocked = self.blocked();
-        if self.over_budget() {
-            // `run` reports the exhaustion before using anything.
-            return true;
+        for x in 0..self.scan.settled {
+            assert_eq!(self.scan.nodes[x as usize].0, blocked[x as usize], "{x}");
+            let settled = blocked[x as usize]
+                || !self.nodes[x as usize].active
+                || self.unmet_at_least(x).is_empty();
+            if self.over_budget() {
+                // A cut-off check proves nothing.
+                break;
+            }
+            assert!(settled, "{x} lacks a neighbour");
         }
-        let mut todo: Vec<(Node, Atom, u32, Role, Option<Atom>, Dep)> = Vec::new();
-        for (n, node) in self.nodes.iter().enumerate() {
-            if !node.active || blocked[n] {
-                continue;
-            }
-            let mut atoms: Vec<(&Atom, &Dep)> = node
-                .label
-                .iter()
-                .filter(|(a, _)| matches!(self.c.atoms[**a as usize], AtomKind::AtLeast { .. }))
-                .collect();
-            atoms.sort_unstable_by_key(|(a, _)| **a);
-            for (&a, d) in atoms {
-                let AtomKind::AtLeast { n: k, role, filler } = self.c.atoms[a as usize] else {
-                    unreachable!("filtered");
-                };
-                if !self.at_least_holds(n as Node, k, role, filler) {
-                    todo.push((n as Node, a, k, role, filler, d.clone()));
-                }
-            }
-        }
-        if todo.is_empty() {
-            return false;
-        }
-        for (x, _, k, role, filler, d) in todo {
-            if !self.nodes[x as usize].active || self.at_least_holds(x, k, role, filler) {
-                continue;
-            }
-            let concrete = self.c.is_data(role);
-            let ys: Vec<Node> = (0..k)
-                .map(|_| self.new_node_of(Some(x), concrete))
-                .collect();
-            for &y in &ys {
-                self.add_role(role, x, y, &d);
-                if let Some(f) = filler {
-                    self.add_concept(y, f, &d);
-                }
-            }
-            for (i, &a) in ys.iter().enumerate() {
-                for &b in &ys[i + 1..] {
-                    self.add_ineq(a, b, &d);
-                }
-            }
-        }
-        true
+        self.probes.set(probes);
+        self.same_labels.replace(known);
     }
 
     fn at_least_holds(&self, x: Node, k: u32, r: Role, filler: Option<Atom>) -> bool {
@@ -2670,7 +3260,8 @@ impl<'c> Tableau<'c> {
 
     /// Whether the open (not enumerated) nodes get values, given the values `assigned` to
     /// the enumerated ones: peel again with those values excluded, then every remaining
-    /// component must be a clique of identical labels and exclusions.
+    /// component is a clique of identical labels and exclusions, whose values are counted, or
+    /// its nodes' values are listed and tried.
     fn open_nodes(
         &mut self,
         cs: &[CNode],
@@ -2737,7 +3328,11 @@ impl<'c> Tableau<'c> {
                         .all(|&b| a == b || adj[a].binary_search(&b).is_ok())
             });
             if !uniform {
-                answer = Tri::Unknown;
+                match self.assign_listed(cs, adj, assigned, &excluded, &clique) {
+                    Tri::Yes => {}
+                    Tri::No => return Tri::No,
+                    Tri::Unknown => answer = Tri::Unknown,
+                }
                 continue;
             }
             match self.count(&cs[first].atoms, clique.len(), &excluded[&first]) {
@@ -2747,6 +3342,31 @@ impl<'c> Tableau<'c> {
             }
         }
         answer
+    }
+
+    /// Whether the open nodes `comp`, a component of what is left, get values, by trying
+    /// those each may have; unknown when they cannot be listed. No node has more than it has
+    /// neighbours, or it would have been peeled.
+    fn assign_listed(
+        &mut self,
+        cs: &[CNode],
+        adj: &[Vec<usize>],
+        assigned: &[Option<Value>],
+        excluded: &FxHashMap<usize, Vec<Value>>,
+        comp: &[usize],
+    ) -> Tri {
+        let mut cs = cs.to_vec();
+        for &i in comp {
+            let ranges: Vec<DataRangeExpr> =
+                cs[i].atoms.iter().map(|&a| self.expr(a).clone()).collect();
+            self.charge(8 * (ranges.len() + excluded[&i].len() + 1));
+            cs[i].cands = data_ranges::conjunction_values(&ranges, &excluded[&i], adj[i].len());
+            if cs[i].cands.is_none() {
+                return Tri::Unknown;
+            }
+        }
+        let mut assigned = assigned.to_vec();
+        Tri::from(self.assign(&cs, adj, comp, 0, &mut assigned, &[], &mut false))
     }
 }
 
@@ -2790,7 +3410,14 @@ mod tests {
         "#;
         let (d, triples) = Graph::parse_to_triples(body, "turtle").unwrap();
         let onto = extract(&d, &triples).unwrap();
-        let c = clausify(&d, &onto, Budget::default().max_steps, Default::default()).unwrap();
+        let c = clausify(
+            &d,
+            &onto,
+            Budget::default().max_steps,
+            Default::default(),
+            &Cell::new(0),
+        )
+        .unwrap();
         let index = ClauseIndex::new(&c);
         let id = |frag: &str| {
             d.lookup(&Term::NamedNode(NamedNode::new_unchecked(format!(
@@ -2844,7 +3471,14 @@ mod tests {
         "#;
         let (d, triples) = Graph::parse_to_triples(body, "turtle").unwrap();
         let onto = extract(&d, &triples).unwrap();
-        let c = clausify(&d, &onto, Budget::default().max_steps, Default::default()).unwrap();
+        let c = clausify(
+            &d,
+            &onto,
+            Budget::default().max_steps,
+            Default::default(),
+            &Cell::new(0),
+        )
+        .unwrap();
         let index = ClauseIndex::new(&c);
         let mut t = Tableau::new(&c, &index, Budget::default());
         let s = Role { idx: 0, inv: false };
@@ -2864,7 +3498,14 @@ mod tests {
     fn setup(body: &str) -> (sparq_core::dict::Dict, Clauses) {
         let (d, triples) = Graph::parse_to_triples(body, "turtle").unwrap();
         let onto = extract(&d, &triples).unwrap();
-        let c = clausify(&d, &onto, Budget::default().max_steps, Default::default()).unwrap();
+        let c = clausify(
+            &d,
+            &onto,
+            Budget::default().max_steps,
+            Default::default(),
+            &Cell::new(0),
+        )
+        .unwrap();
         (d, c)
     }
 
@@ -2967,7 +3608,7 @@ mod tests {
         assert_eq!(t.run(), Ok(true));
         t.add_concept(x, e, &Dep::default());
         let level = t.branches.len() as u32;
-        t.open(Choice::Clause(Instance {
+        t.open(t.disjuncts(Instance {
             clause: disj,
             nodes: vec![x],
             deps: Dep::default(),
@@ -2975,6 +3616,131 @@ mod tests {
         t.set_clash(Dep::single(level));
         assert_eq!(t.run(), Ok(true));
         assert!(t.nodes[x as usize].label.contains_key(&f), "E ⊑ F at x");
+    }
+
+    const CROWDED: &str = r#"
+        @prefix : <http://ex/> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+        :X a owl:Class . :G a owl:Class . :H a owl:Class . :r a owl:ObjectProperty .
+        :X rdfs:subClassOf [ a owl:Class ; owl:unionOf ( :G :H ) ] ,
+            [ a owl:Restriction ; owl:onProperty :r ;
+              owl:maxCardinality "2"^^xsd:nonNegativeInteger ] .
+    "#;
+
+    /// A root in no class with three `r`-neighbours, and the clauses of `:X ⊑ :G ⊔ :H` and
+    /// of `:X ⊑ ≤2 :r` ([`CROWDED`]) opened there as a choice.
+    fn crowded<'c>(c: &'c Clauses, index: &'c ClauseIndex) -> (Tableau<'c>, [Choice; 2]) {
+        let mut t = Tableau::new(c, index, Budget::default());
+        let nodes: Vec<Node> = (0..4).map(|_| t.add_root()).collect();
+        for &y in &nodes[1..] {
+            t.assert_role(Role { idx: 0, inv: false }, nodes[0], y);
+        }
+        assert_eq!(t.run(), Ok(true));
+        let at_most = index.counted.iter().position(Option::is_some).unwrap();
+        let union = |cl: &Clause| cl.n_y == 0 && cl.head.len() == 2;
+        let union = c.clauses.iter().position(union).unwrap();
+        let choices = [(union, 1), (at_most, 4)].map(|(clause, n)| {
+            t.disjuncts(Instance {
+                clause: clause as u32,
+                nodes: nodes[..n].to_vec(),
+                deps: Dep::default(),
+            })
+        });
+        (t, choices)
+    }
+
+    /// A merge refuted above a branch point stays refuted on its later alternatives, unless
+    /// what refuted it depended on the alternative given up.
+    #[test]
+    fn a_refuted_merge_outlives_the_branch_points_it_does_not_depend_on() {
+        let (_, c) = setup(CROWDED);
+        let index = ClauseIndex::new(&c);
+        for (clash, kept) in [
+            (Dep::single(1), true),
+            (Dep::from_sorted(vec![0, 1]), false),
+        ] {
+            let (mut t, [union, merge]) = crowded(&c, &index);
+            t.open(union);
+            t.open(merge);
+            assert!(t.backtrack(clash.clone()));
+            assert_eq!(t.ineq.get(&(1, 2)), Some(&clash.without(1)));
+            // The merge's last two alternatives close on the union's first.
+            assert!(t.backtrack(Dep::single(0)));
+            assert_eq!(t.branches.len(), 0);
+            assert_eq!(t.ineq.get(&(1, 2)), kept.then_some(&Dep::default()));
+        }
+    }
+
+    /// The same when the upper branch point ran out of alternatives before the lower one
+    /// closes.
+    #[test]
+    fn a_refuted_merge_outlives_an_exhausted_branch_point() {
+        let (_, c) = setup(CROWDED);
+        let index = ClauseIndex::new(&c);
+        let (mut t, [union, merge]) = crowded(&c, &index);
+        t.open(union);
+        t.open(merge);
+        assert!(t.backtrack(Dep::single(1)));
+        assert!(t.backtrack(Dep::from_sorted(vec![0, 1])));
+        assert_eq!(t.branches.len(), 1, "the last merge is forced");
+        assert!(t.backtrack(Dep::single(0)));
+        assert_eq!(t.ineq.get(&(1, 2)), Some(&Dep::default()));
+        assert_eq!(t.ineq.get(&(1, 3)), None);
+    }
+
+    /// The at-most clauses queued when a branch opens are queued after backtracking, in the
+    /// same order, whether they left the queue or joined it since.
+    #[test]
+    fn the_queue_of_at_most_clauses_is_restored_on_backtracking() {
+        let (d, c) = setup(CROWDED);
+        let index = ClauseIndex::new(&c);
+        let (mut t, [union, _]) = crowded(&c, &index);
+        let x_ = class(&d, &c, "X");
+        let mut centres = vec![0];
+        for _ in 0..2 {
+            let x = t.add_root();
+            for _ in 0..3 {
+                let y = t.add_root();
+                t.assert_role(Role { idx: 0, inv: false }, x, y);
+            }
+            centres.push(x);
+        }
+        let queue_at = |t: &mut Tableau, x: Node, dep: Dep| {
+            t.add_concept(x, x_, &dep);
+            t.match_node(x, None);
+        };
+        queue_at(&mut t, centres[0], Dep::default());
+        queue_at(&mut t, centres[1], Dep::default());
+        let queue = t.queue.clone();
+        let (at_most, _) = queue[0];
+        assert_eq!(queue, [(at_most, centres[0]), (at_most, centres[1])]);
+        t.open(union);
+        // The first centre's neighbours are merged down to two, and a third centre joins.
+        let inst = t.unmet(at_most, centres[0]).expect("three neighbours");
+        t.open(t.disjuncts(inst));
+        queue_at(&mut t, centres[2], Dep::single(0));
+        assert!(t.fewest_alternatives().is_some());
+        assert_eq!(t.queue, [(at_most, centres[1]), (at_most, centres[2])]);
+        assert!(t.backtrack(Dep::single(0)));
+        assert_eq!(t.queue, queue);
+        assert_eq!(t.queued, queue.into_iter().collect());
+    }
+
+    /// The set of neighbours to settle is one with as few open merges as there is.
+    #[test]
+    fn neighbours_that_cannot_be_merged_are_picked_together() {
+        let (_, c) = setup(CROWDED);
+        let index = ClauseIndex::new(&c);
+        let (mut t, _) = crowded(&c, &index);
+        let ys: Vec<Node> = (0..5).map(|_| t.add_root()).collect();
+        for (i, j) in [(2, 3), (2, 4), (3, 4)] {
+            t.assert_different(ys[i], ys[j]);
+        }
+        let at_most = index.counted.iter().position(Option::is_some).unwrap();
+        let factor = &index.counted[at_most].as_ref().unwrap()[0];
+        let picked = t.most_apart(at_most as u32, factor, 0, ys.clone());
+        assert_eq!(picked, &ys[2..]);
     }
 
     /// A nominal merge queued when a branch opens is queued again on backtracking: here
@@ -3015,7 +3781,7 @@ mod tests {
         let y = t.new_node(Some(a));
         t.add_concept(y, nom, &Dep::default());
         let level = t.branches.len() as u32;
-        t.open(Choice::Clause(Instance {
+        t.open(t.disjuncts(Instance {
             clause: disj,
             nodes: vec![a],
             deps: Dep::default(),
@@ -3057,7 +3823,7 @@ mod tests {
         t.only[x as usize] = None;
         t.centre = Some(x);
         let level = t.branches.len() as u32;
-        t.open(Choice::Clause(Instance {
+        t.open(t.disjuncts(Instance {
             clause: disj,
             nodes: vec![x],
             deps: Dep::default(),

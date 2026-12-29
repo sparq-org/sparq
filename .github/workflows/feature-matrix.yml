@@ -644,6 +644,8 @@ jobs:
           cargo test -p sparq-server --no-default-features
           --features server,federation-descriptors --test jsonld_content_negotiation
           --test explain_metrics --test federation_descriptors
+      - name: Test that a sparq-cli without its default features refuses RDF/XML
+        run: cargo test -p sparq-cli --no-default-features --test rdfxml_cli
       - name: Rustdoc (-p sparq-server --no-default-features, -D warnings)
         # sq-d661l: the repo-wide rustdoc gate (ci.yml) runs --all-features, where
         # an intra-doc link from an ALWAYS-compiled doc-comment to a `server`-gated item
