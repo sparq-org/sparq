@@ -1,0 +1,14 @@
+{
+ "pr": 7954,
+ "sha": "5e1326a9c2583db0a746340aa9ce0bae37fbb164",
+ "title": "perf(engine): evaluate EXISTS groups with OPTIONAL, MINUS and subqueries once",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG1eH9hu65K2E2Lm3Wht84tR",
+ "joined": "2026-12-29T22:23:36.763678+00:00",
+ "hold_from": "2026-12-29T22:23:36.763678+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
