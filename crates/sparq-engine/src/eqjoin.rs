@@ -3219,6 +3219,7 @@ mod tests {
             "<http://ex/s> <http://ex/value> <http://ex/m> .",
             "<http://ex/s> <http://ex/value> <http://ex/n> .",
         ) {
+            #[allow(clippy::single_element_loop)] // without dp-planner
             for q in [
                 &paths,
                 #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
