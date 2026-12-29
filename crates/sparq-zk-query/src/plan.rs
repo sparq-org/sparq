@@ -348,6 +348,12 @@ impl Plan {
     pub fn opening_profile(&self) -> OpeningProfile {
         self.opening_profile
     }
+    /// Whether the selected opening profile opens this plan's scans by Merkle
+    /// path or sorted range over the signed index tree, instead of recomputing
+    /// every signed quad. Part of the plan hash, so the verifier sees the choice.
+    pub fn opens_scans_by_index(&self) -> bool {
+        !self.indexed().scans.is_empty()
+    }
     /// Choose the dataset commitment hash before deriving the plan hash or key.
     pub fn with_commitment_hash(mut self, hash: CommitmentHash) -> Self {
         self.commitment_hash = hash;
@@ -613,6 +619,7 @@ impl Plan {
                 }
             }
         }
+        self.indexed().encode(&mut w.0);
         // Uniform buckets previously shared an identity even when their
         // public ceilings selected different bound checks. Keep the exact
         // bucket identity, and tag the independent check for uniform buckets.

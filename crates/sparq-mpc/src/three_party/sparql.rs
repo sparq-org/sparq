@@ -30,7 +30,8 @@
 //! are visible for DISTINCT. Evaluation-dependent and custom functions are refused.
 //!
 //! A separate `EXISTS` or `NOT EXISTS` conjunct tests presence or absence in one
-//! GRAPH or one merged triple. It must share variables only with the fact.
+//! GRAPH or one merged triple. Every variable it shares with a joined table
+//! must also be in the fact table.
 //! Inside that GRAPH use triples, paths, joins, unions and filters on variables
 //! certainly bound by their input. Every branch must bind the shared variables.
 //! A shared endpoint of a zero-length path between variables needs another
@@ -44,8 +45,8 @@
 //! Registers are numbered in text order, but those of EXISTS and NOT EXISTS come after
 //! all others, because a FILTER applies to its whole group. [`SumQuery::table`] shows them.
 //!
-//! Filters take the effective boolean value of SPARQL 1.2, as the proof of a holder's input does. A
-//! `VERSION` other than "1.2" is refused.
+//! Filters take the effective boolean value of SPARQL 1.2 and read a date or dateTime without a time
+//! zone as UTC, as the proof of a holder's input does. A `VERSION` other than "1.2" is refused.
 
 use std::collections::{HashMap, HashSet};
 
@@ -540,6 +541,7 @@ fn select(
 fn evaluate(graph: &Graph, query: &Sparql) -> Result<QueryResult, MpcError> {
     let budget = QueryBudget {
         ebv_semantics: Some(EbvSemantics::Draft20260912),
+        canonical_answers: true,
         ..QueryBudget::default()
     };
     query_prepared_with_budget(graph, &PreparedQuery::from(query.clone()), &budget)

@@ -16,7 +16,7 @@ const POOL: &str = r#"
     "2020-01-01"^^xsd:date, "2020-01-01Z"^^xsd:date, "2020-01-02+14:00"^^xsd:date, "-0044-03-15"^^xsd:date,
     "2020-01-01T00:00:00"^^xsd:dateTime, "2020-01-01T00:00:00.0"^^xsd:dateTime,
     "2020-01-01T00:00:00.25"^^xsd:dateTime, "2020-01-01T00:00:00.125Z"^^xsd:dateTime,
-    "2020-01-01T05:00:00+05:00"^^xsd:dateTime, "1969-12-31T23:59:59.5Z"^^xsd:dateTime,
+    "2020-01-01T00:00:00Z"^^xsd:dateTime, "2020-01-01T05:00:00+05:00"^^xsd:dateTime, "1969-12-31T23:59:59.5Z"^^xsd:dateTime,
     "99999999999-01-01T00:00:00"^^xsd:dateTime, "-99999999999-01-01T00:00:00"^^xsd:dateTime,
     "19000-01-01T00:00:00"^^xsd:dateTime, "292277026596-01-01T00:00:00"^^xsd:dateTime, "2019-13-01"^^xsd:date, "10:00:00"^^xsd:time, "PT1H"^^xsd:duration,
     "z"^^<urn:dt>, "y"^^<urn:dt>, <urn:a>, <urn:b>, <http://example.org/x>, <http://example.org/x/y>,
@@ -43,6 +43,13 @@ fn pool() -> Pool {
         Literal::new_typed_literal("9".repeat(401), xsd::INTEGER).into(),
         Literal::new_typed_literal("INF", xsd::DOUBLE).into(),
         Literal::new_simple_literal("abcdefgh15").into(),
+        Literal::new_language_tagged_literal_unchecked("abcdefgh15", "en").into(),
+        Literal::new_directional_language_tagged_literal_unchecked(
+            "abcdefgh15",
+            "en",
+            oxrdf::BaseDirection::Rtl,
+        )
+        .into(),
         Literal::new_simple_literal("http://example.org/p").into(),
         Literal::new_typed_literal("2020-01-01+00:00", xsd::DATE).into(),
         Literal::new_typed_literal("2020-01-01T00:00:00.2", xsd::DATE_TIME).into(),
@@ -134,6 +141,277 @@ fn sorted_rows_match_the_general_path() {
                 assert!(got.rows == want.rows, "{n} {limit:?}");
             }
         }
+    }
+}
+
+/// Compile the clause against the same columns as the test data.
+fn order_by(clause: &str, b: &Bindings, local: &LocalVocab) -> Vec<(bool, CompiledExpr)> {
+    let query = format!(
+        "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT * {{ ?a ?b ?n }} ORDER BY {clause}"
+    );
+    let Ok(spargebra::Query::Select {
+        pattern: GraphPattern::Project { inner, .. },
+        ..
+    }) = spargebra::SparqlParser::new().parse_query(&query)
+    else {
+        panic!("{query}")
+    };
+    let GraphPattern::OrderBy { expression, .. } = *inner else {
+        panic!("{inner:?}")
+    };
+    let key = |e: &OrderExpression| match e {
+        OrderExpression::Asc(e) => (false, compile_expr(e, b, local)),
+        OrderExpression::Desc(e) => (true, compile_expr(e, b, local)),
+    };
+    expression.iter().map(key).collect()
+}
+
+/// Values that the clause computes sort as the general path sorts them.
+#[test]
+fn computed_keys_match_the_general_path() {
+    let Pool { graph, local, ids } = pool();
+    let vars = ["a", "b", "n"].map(Variable::new_unchecked).to_vec();
+    let mut rng = Rng(9);
+    for clause in [
+        "(?a * 2)",
+        "DESC(?a * 2) ?n",
+        "(?a + 0.5) DESC(?b)",
+        "DESC(?a / 3)",
+        "(-?a) ?b",
+        "(?a - ?b)",
+        "(+?a)",
+        "(?a * 9007199254740993)",
+        "(?a * 1e0)",
+        "?b (?a * 2)",
+        "DESC(STR(?a))",
+        "LCASE(STR(?a)) DESC(?b)",
+        "UCASE(?a)",
+        "STRLEN(STR(?a)) ?b",
+        "DESC(LANG(?a)) ?a",
+        "DATATYPE(?a) STRLEN(?b)",
+        "SUBSTR(STR(?a), 1, 9)",
+        "CONCAT(STR(?a), STR(?b))",
+        "STRAFTER(STR(?a), \"/\")",
+        "STRBEFORE(?a, \"h\") ?a",
+        "ENCODE_FOR_URI(?a)",
+        "YEAR(?a) MONTH(?b)",
+        "DAY(?a)",
+        "HOURS(?a) MINUTES(?b)",
+        "SECONDS(?a)",
+        "ABS(?a)",
+        "FLOOR(?a) CEIL(?b)",
+        "ROUND(?a)",
+        "xsd:integer(?a)",
+        "xsd:decimal(?a)",
+        "xsd:double(?a) ?n",
+        "xsd:float(?a) ?b",
+        "xsd:string(?a)",
+        "xsd:date(?a)",
+        "xsd:dateTime(?a) DESC(?n)",
+    ] {
+        for n in [300, 1100] {
+            let rows: Vec<Row> = (0..n)
+                .map(|i| {
+                    Row::from_slice(&[
+                        ids[rng.below(ids.len())],
+                        ids[rng.below(ids.len())],
+                        dict::INLINE_BASE + i,
+                    ])
+                })
+                .collect();
+            let order = order_by(
+                clause,
+                &Bindings::unsorted(vars.clone(), Vec::new()),
+                &local,
+            );
+            for limit in [None, Some(1), Some(40), Some(n as usize - 1)] {
+                let mut got = Bindings::unsorted(vars.clone(), rows.clone());
+                assert!(
+                    try_order_ids(&graph, &local, &mut got, &order, limit).unwrap(),
+                    "{clause}"
+                );
+                let mut want = Bindings::unsorted(vars.clone(), rows.clone());
+                order_general(&graph, &local, &mut want, &order, limit).unwrap();
+                assert!(got.rows == want.rows, "{clause} {n} {limit:?}");
+            }
+        }
+    }
+}
+
+/// A stable outer call cannot make volatile inputs safe to evaluate once.
+#[test]
+fn computed_keys_require_stable_inputs_and_a_key_for_the_result() {
+    let graph = Graph::load_str("<urn:s> <urn:p> 1 .", "turtle").unwrap();
+    let local = LocalVocab::for_dataset(&graph);
+    let vars = ["a", "b", "n"].map(Variable::new_unchecked).to_vec();
+    let rows: Vec<Row> = (0..300)
+        .rev()
+        .map(|i| Row::from_slice(&[dict::INLINE_BASE + i, NO_ID, NO_ID]))
+        .collect();
+    let check = |clause: &str, expected: bool| {
+        let mut b = Bindings::unsorted(vars.clone(), rows.clone());
+        let order = order_by(clause, &b, &local);
+        // The runtime check would also decline a boolean. Check the decision before evaluation.
+        let eligible = order
+            .iter()
+            .all(|(_, e)| matches!(e, CompiledExpr::Var(_)) || computed::order_key(e));
+        assert_eq!(eligible, expected, "{clause}");
+        let taken = try_order_ids(&graph, &local, &mut b, &order, Some(1)).unwrap();
+        assert_eq!(taken, expected, "{clause}");
+        assert!(taken || b.rows == rows, "{clause}");
+    };
+    for clause in [
+        "(?a = ?b)",
+        "(!?a)",
+        "BOUND(?a)",
+        "COALESCE(?a, true)",
+        "isIRI(?a)",
+        "?a (?b < 3)",
+        "CONTAINS(STR(?a), '1')",
+        "xsd:boolean(?a)",
+        "IF(true, ?a, ?b)",
+        "STR(<urn:f>(?a))",
+        "TRIPLE(<urn:s>, <urn:p>, ?a)",
+        "xsd:integer(?a, ?b)",
+        "RAND()",
+        "UUID()",
+        "STRUUID()",
+        "BNODE()",
+        "(RAND() + ?a)",
+        "(?a * RAND())",
+        "(-RAND())",
+        "STR(!(RAND() = 0))",
+        "STR(IF(true, ?a, UUID()))",
+        "STR(IF(true, UUID(), ?a))",
+        "STR(IF(RAND() < 1, ?a, ?b))",
+        "STR(RAND() IN (1, 2))",
+        "STR(COALESCE(?a, STRUUID()))",
+        "STR((?a = 1) || (RAND() > 1))",
+        "STR(1 IN (2, RAND()))",
+        "STR(EXISTS { ?a ?b ?n })",
+        "NOW()",
+        "YEAR(NOW())",
+    ] {
+        check(clause, false);
+    }
+    for clause in [
+        "STR(!BOUND(?a))",
+        "STR(?a = 1 && ?a <= 5)",
+        "STR(?a >= 1 || ?a < 4)",
+        "STR(SAMETERM(?a, 1))",
+        "STR(IF(BOUND(?a), ?a, ?b))",
+        "STR(COALESCE(?b, ?a))",
+        "STR(?a IN (1, 2))",
+        "STR(xsd:boolean(?a))",
+    ] {
+        check(clause, true);
+    }
+    check("REPLACE(STR(?a), 'a', 'b')", cfg!(feature = "regex"));
+    check("STR(REGEX(STR(?a), 'a'))", cfg!(feature = "regex"));
+    check("REGEX(STR(?a), 'a')", false);
+    computed_tests::with_registered_calls(&graph, || {
+        check("STR(<urn:registered>(?a))", false);
+        check("xsd:integer(?a, ?a)", false);
+        check("xsd:integer(?a)", true);
+    });
+    #[cfg(not(target_os = "zkvm"))]
+    {
+        let _instant = query_now::scope();
+        check("NOW() YEAR(NOW())", true);
+    }
+}
+
+/// Every stored column must pass before the first call, even if it would break no ties.
+#[test]
+fn computed_keys_wait_for_the_stored_columns() {
+    let graph = Graph::load_str(r#"<urn:s> <urn:p> true, "abc" ."#, "turtle").unwrap();
+    let local = LocalVocab::for_dataset(&graph);
+    let text = graph
+        .id_of(&Literal::new_simple_literal("abc").into())
+        .unwrap();
+    let boolean = graph.id_of(&Literal::from(true).into()).unwrap();
+    for clause in ["UCASE(?a) ?b", "?b UCASE(?a)", "?n UCASE(?a) ?b"] {
+        let vars = ["a", "b", "n"].map(Variable::new_unchecked).to_vec();
+        let mut b = Bindings::unsorted(vars, vec![Row::from_slice(&[text, text, text]); 300]);
+        let order = order_by(clause, &b, &local);
+        b.rows.last_mut().unwrap()[1] = boolean;
+        borrowed::CASE_CHANGES.set(0);
+        let cancelled = crate::QueryBudget::cancelled_by(std::sync::Arc::new(true.into()));
+        budget::with_budget(&cancelled, || {
+            assert!(try_order_ids(&graph, &local, &mut b, &order, None).is_err());
+            assert_eq!(
+                budget::failure(),
+                Some(crate::QueryFailure::Budget(
+                    crate::BudgetExceeded::Cancelled
+                ))
+            );
+        });
+        assert!(!try_order_ids(&graph, &local, &mut b, &order, None).unwrap());
+        assert_eq!(borrowed::CASE_CHANGES.take(), 0);
+        b.rows.last_mut().unwrap()[1] = text;
+        assert!(try_order_ids(&graph, &local, &mut b, &order, Some(5)).unwrap());
+        assert_eq!(borrowed::CASE_CHANGES.take(), 300);
+    }
+}
+
+/// Direction does not break a lexical tie, and a plain string ranks before a tagged one.
+#[test]
+fn computed_tags_keep_their_rank_and_input_order() {
+    let Pool { graph, local, ids } = pool();
+    let mut by_kind = [NO_ID; 3];
+    for id in ids.into_iter().filter(|&id| is_local(id)) {
+        if let Term::Literal(l) = local.term(id) {
+            if l.value() == "abcdefgh15" {
+                let kind =
+                    usize::from(l.language().is_some()) + usize::from(l.direction().is_some());
+                by_kind[kind] = id;
+            }
+        }
+    }
+    assert!(!by_kind.contains(&NO_ID));
+    let [plain, language, direction] = by_kind;
+    let rows: Vec<Row> = [direction, plain, language]
+        .into_iter()
+        .cycle()
+        .take(300)
+        .map(|id| Row::from_slice(&[id]))
+        .collect();
+    let mut b = Bindings::unsorted(vec![Variable::new_unchecked("a")], rows);
+    let order = order_by("UCASE(?a)", &b, &local);
+    assert!(try_order_ids(&graph, &local, &mut b, &order, Some(102)).unwrap());
+    let ids: Vec<_> = b.rows.iter().map(|row| row[0]).collect();
+    assert_eq!(ids, [vec![plain; 100], vec![direction, language]].concat());
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn computed_columns_on_workers_match_the_general_sort() {
+    let Pool { graph, local, ids } = pool();
+    let mut rng = Rng(99);
+    let _instant = query_now::worker_install(Some(1_000_000));
+    let rows = (0..PAR_THRESHOLD + 909)
+        .map(|i| {
+            Row::from_slice(&[
+                ids[rng.below(ids.len())],
+                ids[rng.below(ids.len())],
+                dict::INLINE_BASE + i as Id,
+            ])
+        })
+        .collect::<Vec<_>>();
+    let vars = ["a", "b", "n"].map(Variable::new_unchecked).to_vec();
+    for limit in [Some(51), None] {
+        let mut got = Bindings::unsorted(vars.clone(), rows.clone());
+        let mut want = Bindings::unsorted(vars.clone(), rows.clone());
+        // The pinned instant decides which rows come first. The general path gets the year as a
+        // constant, because its workers would lose the instant in the same way.
+        let keys = |year: &str| {
+            let clause = format!("STR(?n < {year} * 10) (?a * 3) DATATYPE(?b) DESC(UCASE(STR(?b))) ?n");
+            order_by(&clause, &want, &local)
+        };
+        let (computed, constant) = (keys("YEAR(NOW())"), keys("1970"));
+        assert!(try_order_ids(&graph, &local, &mut got, &computed, limit).unwrap());
+        order_general(&graph, &local, &mut want, &constant, limit).unwrap();
+        assert!(got.rows == want.rows);
     }
 }
 

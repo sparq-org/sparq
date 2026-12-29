@@ -24,7 +24,7 @@ pub(crate) fn operator(input: &str) -> Result<Value> {
     if input["generateOnly"] == true {
         return Ok(result);
     }
-    let data = vec![interp::CredentialCells { quads: vec![] }];
+    let data = vec![interp::CredentialCells::supplied(vec![])];
     let trace = interp::evaluate(&plan, &data, &SuiteEncoder).map_err(err)?;
     let digest = [7; 32];
     let salt = [8; 32];

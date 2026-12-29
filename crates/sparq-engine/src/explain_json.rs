@@ -29,8 +29,8 @@
 //!   (the number the text EXPLAIN already prints), attached only to BGP nodes —
 //!   the only operators with a cardinality model. Non-BGP operators carry
 //!   `estimated = None` and therefore no q-error; this is by design, not a gap.
-//! * q-error is undefined when either side is 0 (an empty estimate or empty
-//!   result); those nodes report `q_error = None`.
+//! * A zero estimate, zero result or value join stopped at its cap has no
+//!   comparable pair of full counts. These nodes report `q_error = None`.
 //! * On `wasm32` the wall `nanos` are always 0 (no monotonic clock), exactly as
 //!   the text trace already documents, so `slowest`-by-time is row-count-only
 //!   there.
@@ -71,7 +71,8 @@ pub struct PlanNode {
     pub nanos: Option<u64>,
     /// The per-operator q-error `max(est/actual, actual/est)` — 1.0 is a perfect
     /// estimate, larger means a worse estimate in either direction. `None` when no
-    /// estimate exists, ANALYZE did not run, or either side is 0 (undefined).
+    /// estimate exists, ANALYZE did not run, either side is zero, or a value
+    /// join reached its cap.
     pub q_error: Option<f64>,
     /// Input subtrees, in evaluation order.
     pub children: Vec<PlanNode>,
@@ -248,12 +249,13 @@ pub fn explain_plan(graph: &Graph, sparql: &str) -> Result<PlanNode, String> {
     let (query, version) = crate::parse_versioned_query(SparqlParser::new(), sparql).map_err(|e| e.to_string())?;
     let prepared = crate::PreparedQuery::from_query_with_versions(query, version)?;
     let q = prepared.query();
-    let active = crate::active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = crate::active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = crate::view_scope(&active);
     let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
     let (_, pattern) = query_form_pattern(q);
-    Ok(plan_from_pattern(PlanGraphs::new(graph), &pattern, matches!(q, Query::Ask { .. })))
+    let cap = matches!(q, Query::Ask { .. }).then_some(1);
+    plan_from_pattern(PlanGraphs::new(graph), &pattern, cap)
 }
 
 /// Builds a structured plan tree AND executes the query (SELECT / ASK only),
@@ -269,8 +271,8 @@ pub fn explain_plan_analyze_with_budget(graph: &Graph, sparql: &str, budget: &Qu
     let (query, version) = crate::parse_versioned_query(SparqlParser::new(), sparql).map_err(|e| e.to_string())?;
     let prepared = crate::PreparedQuery::from_query_with_versions(query, version)?;
     let q = prepared.query();
-    let active = crate::active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = crate::active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = crate::view_scope(&active);
     let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
     if !matches!(q, Query::Select { .. } | Query::Ask { .. }) {
@@ -303,30 +305,36 @@ pub fn explain_plan_analyze_with_budget(graph: &Graph, sparql: &str, budget: &Qu
 /// cardinality estimate to conjunctive nodes (the only operators the planner sizes)
 /// — the same estimate the text EXPLAIN prints, computed by replaying the planner
 /// (`exec::bgp_estimate`).
-fn plan_from_pattern(graphs: PlanGraphs<'_>, p: &spargebra::algebra::GraphPattern, capped: bool) -> PlanNode {
+fn plan_from_pattern(
+    graphs: PlanGraphs<'_>,
+    p: &spargebra::algebra::GraphPattern,
+    cap: Option<usize>,
+) -> Result<PlanNode, String> {
     use spargebra::algebra::GraphPattern as G;
     if exec::is_conjunctive(p) {
-        let mut operator = exec::trace_label(p, !capped);
+        let mut operator = exec::trace_label(p, true);
         let estimated = match graphs.active {
-            Some(graph) => exec::bgp_estimate(graph, p, &[], capped, Some(&mut operator)).ok(),
+            Some(graph) => exec::bgp_estimate(graph, p, &[], cap, Some(&mut operator)).ok(),
             None => {
                 operator.push_str(" (graph-specific scans deferred until execution)");
                 None
             }
         };
-        return PlanNode {
+        return Ok(PlanNode {
             operator,
             estimated,
             actual: None,
             nanos: None,
             q_error: None,
             children: Vec::new(),
-        };
+        });
     }
-    let label = exec::trace_label(p, !capped);
-    let (first, second) = crate::explain::capped_inputs(p, capped);
+    let label = exec::trace_label(p, true);
+    let (first, second) = crate::explain::capped_inputs(p, cap);
     let children = match p {
-        G::Graph { name, inner } => vec![graphs.with_graph(name, |sub| plan_from_pattern(sub, inner, first))],
+        G::Graph { name, inner } => {
+            vec![graphs.with_graph(name, |sub| plan_from_pattern(sub, inner, first))?]
+        }
         G::Filter { inner, .. }
         | G::Extend { inner, .. }
         | G::Project { inner, .. }
@@ -334,21 +342,24 @@ fn plan_from_pattern(graphs: PlanGraphs<'_>, p: &spargebra::algebra::GraphPatter
         | G::Reduced { inner }
         | G::Slice { inner, .. }
         | G::OrderBy { inner, .. }
-        | G::Group { inner, .. } => vec![plan_from_pattern(graphs, inner, first)],
+        | G::Group { inner, .. } => vec![plan_from_pattern(graphs, inner, first)?],
         G::Join { left, right } | G::Union { left, right } | G::Minus { left, right }
         | G::LeftJoin { left, right, .. } => {
-            vec![plan_from_pattern(graphs, left, first), plan_from_pattern(graphs, right, second)]
+            vec![
+                plan_from_pattern(graphs, left, first)?,
+                plan_from_pattern(graphs, right, second)?,
+            ]
         }
         _ => Vec::new(),
     };
-    PlanNode {
+    Ok(PlanNode {
         operator: label,
         estimated: None,
         actual: None,
         nanos: None,
         q_error: None,
         children,
-    }
+    })
 }
 
 // ---- ANALYZE tree (reconstructed from the pre-order operator trace) ------------
@@ -371,9 +382,14 @@ fn build_subtree(nodes: &[exec::trace::Node], idx: &mut usize) -> PlanNode {
     let my_depth = here.depth;
     let estimated = node_est(here);
     let actual = Some(here.rows);
-    let q_error = PlanNode::compute_q_error(estimated, actual);
+    let (label, stopped) = crate::explain::analyzed_label(here, *idx);
+    let q_error = if stopped {
+        None
+    } else {
+        PlanNode::compute_q_error(estimated, actual)
+    };
     let mut node = PlanNode {
-        operator: here.label.clone(),
+        operator: label.into_owned(),
         estimated,
         actual,
         nanos: Some(here.nanos),

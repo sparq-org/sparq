@@ -81,6 +81,10 @@ pub(crate) struct Heard {
 }
 
 impl Heard {
+    pub(super) fn messages(&self) -> (&[u64], &[u64]) {
+        (self.next.as_slice(), self.previous.as_slice())
+    }
+
     pub(crate) fn next(&mut self, len: usize) -> Vec<u64> {
         self.next.by_ref().take(len).collect()
     }
@@ -227,6 +231,10 @@ impl Party {
         let mut hash = Sha512::new();
         words.iter().for_each(|w| hash.update(w.to_le_bytes()));
         self.comparison = Some((super::plan::words(&hash.finalize()), otherwise));
+    }
+
+    pub(super) fn comparison_hash(&self) -> Option<[u64; 4]> {
+        self.comparison.map(|(hash, _)| hash)
     }
 
     pub(crate) fn roles(&self, ranges: [Range<usize>; 3]) -> Roles {

@@ -46,6 +46,11 @@
 //! expected boolean. The floor `ODRL_SUITE_FLOOR` is the ACTUAL current pass count
 //! at the pinned revision; it may only RISE.
 //!
+//! The suite reads a duty that is not reported violated as no obstacle, which `evaluate`
+//! does not: it is fail-closed. So each case is also decided with
+//! `DutyMode::UnlessViolated`, and there every case must pass. That run gates, but the
+//! floor, the EARL outcomes and the results table report the default evaluation only.
+//!
 //! ## Feature states
 //!
 //! `sparq-policy`'s ODRL evaluator is the crate's DEFAULT surface (not
@@ -56,7 +61,7 @@
 //! `… --features count-enforcement`.
 
 use sparq_core::Graph;
-use sparq_policy::{evaluate, parse_policy_str, Request};
+use sparq_policy::{decide_with_duties, evaluate, parse_policy_str, DutyMode, Request};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -81,9 +86,10 @@ mod earl_fixture;
 /// `odrl:PartyCollection`/`odrl:AssetCollection` membership matching (cases 051/053/055,
 /// sq-k7itg); and the `odrl:use` action hierarchy (cases 007/008/009 Active vs 010/017
 /// Inactive — `use` subsumes its sub-actions but not the transfer subtree, sq-euhr3).
-/// The single remaining NOT-IMPLEMENTED case is a duty whose discharge state is
-/// unknown/`report:NonSet` (sparq is fail-closed; SolidLab treats a not-violated
-/// duty as active — a documented semantic divergence). Raise this as that lands.
+/// The single remaining NOT-IMPLEMENTED case (059) is a duty whose discharge state is
+/// unknown/`report:NonSet`: the default evaluation is fail-closed, SolidLab treats a
+/// not-violated duty as active. It passes under the opt-in `DutyMode::UnlessViolated`,
+/// which this floor does not count.
 /// sq-z1xv8 — the VALUE now lives once in the zero-dependency
 /// `sparq-conformance-floors` crate, which `sparq-conformance`'s central
 /// `scoreboard::SUITES` reads too, so the enforced floor and the reported floor are
@@ -122,6 +128,8 @@ enum Expected {
 struct Score {
     pass: usize,
     fail: usize,
+    /// Cases whose decision matches under [`DutyMode::UnlessViolated`].
+    unless_violated: usize,
     /// Cases whose ODRL construct is outside sparq-policy's supported fragment
     /// — recorded honestly, NOT counted as a failure and NOT gating.
     not_implemented: usize,
@@ -238,7 +246,7 @@ fn expected_decision(graph: &Graph, expected_report: &str) -> Result<Expected, S
 /// Request file: `a odrl:Request ; odrl:permission [ odrl:assignee P ;
 /// odrl:action A ; odrl:target T ]`. sotw file: `temp:currentTime dct:issued
 /// "…"^^xsd:dateTime` (the evaluation instant) and, for duty cases, a
-/// `report:deonticState report:Fulfilled` marking duties discharged.
+/// `report:deonticState` of `report:Fulfilled` or `report:Violated`.
 fn build_request(
     request_ttl: &str,
     sotw_ttl: &str,
@@ -308,21 +316,23 @@ fn build_request(
             }
         }
     }
-    // If the sotw asserts ANY duty fulfilled, discharge every duty action named
-    // in the policy's permissions (the suite's duty cases have a single duty).
-    let fulfilled = {
+    // If the sotw asserts ANY duty fulfilled (or violated), report every duty action
+    // named in the policy's permissions so (the suite's duty cases have a single duty).
+    let duty_is = |state: &str| {
         // ASK is returned as zero variables + one (empty) row iff the pattern
         // matches (see sparq-engine), so a non-empty result row set ⇒ true.
-        let q = format!("ASK {{ ?s <{REPORT_NS}deonticState> <{REPORT_NS}Fulfilled> }}");
+        let q = format!("ASK {{ ?s <{REPORT_NS}deonticState> <{REPORT_NS}{state}> }}");
         sparq_engine::query(&sgraph, &q)
             .map(|r| !r.rows.is_empty())
             .unwrap_or(false)
     };
-    if fulfilled {
-        for rule in &policy.permissions {
-            for duty in &rule.duties {
-                req = req.discharge(duty.action.0.clone());
-            }
+    let (fulfilled, violated) = (duty_is("Fulfilled"), duty_is("Violated"));
+    for duty in policy.permissions.iter().flat_map(|rule| &rule.duties) {
+        if fulfilled {
+            req = req.discharge(duty.action.0.clone());
+        }
+        if violated {
+            req = req.violate(duty.action.0.clone());
         }
     }
     Ok(req)
@@ -353,13 +363,19 @@ fn unsupported_construct(
     // The bucket retains ONLY the genuine semantic divergence below; if any of the
     // now-supported cases regress it surfaces as a real, gating FAIL.
     //
-    // A duty whose discharge state is UNKNOWN/NonSet. sparq-policy is fail-closed (a
-    // duty must be explicitly discharged); the SolidLab oracle treats a not-VIOLATED
-    // (unknown) duty as active. Documented divergence (fail-closed vs not-violated).
+    // A duty whose discharge state is UNKNOWN/NonSet. The default evaluation is
+    // fail-closed (a duty must be explicitly discharged); the SolidLab oracle treats a
+    // not-VIOLATED (unknown) duty as active, as `DutyMode::UnlessViolated` does.
     if duty_state_unknown && ask(&format!("ASK {{ ?perm <{ODRL_NS}duty> ?d }}")) {
         return Some("duty discharge unknown/NonSet (fail-closed vs not-violated divergence)");
     }
     None
+}
+
+/// A case's outcome, and whether it matches the oracle under [`DutyMode::UnlessViolated`].
+struct CaseResult {
+    outcome: Outcome,
+    unless_violated: bool,
 }
 
 /// The outcome of running one test case.
@@ -381,7 +397,7 @@ fn run_case(
     policies: &BTreeMap<String, String>,
     requests: &BTreeMap<String, String>,
     sotws: &BTreeMap<String, String>,
-) -> Result<Outcome, String> {
+) -> Result<CaseResult, String> {
     let policy_uuid = first_iri_object(graph, case_subj, "http://example.org/policy")
         .ok_or("test case has no ex:policy")?;
     let request_uuid = first_iri_object(graph, case_subj, "http://example.org/request")
@@ -404,15 +420,15 @@ fn run_case(
     let expected = expected_decision(graph, &expected_report)?;
     let policy = parse_policy_str(policy_ttl, "turtle")?;
     let request = build_request(request_ttl, sotw_ttl, &policy)?;
-    let decision = evaluate(&policy, &request);
-
-    let ours = if decision.allow {
-        Expected::Allow
-    } else {
-        Expected::Deny
+    let matches = |allow: bool| allow == (expected == Expected::Allow);
+    let result = |outcome| CaseResult {
+        outcome,
+        unless_violated: matches(
+            decide_with_duties(&policy, &request, DutyMode::UnlessViolated).allow,
+        ),
     };
-    if ours == expected {
-        return Ok(Outcome::Pass);
+    if matches(evaluate(&policy, &request).allow) {
+        return Ok(result(Outcome::Pass));
     }
 
     // Mismatch: route to the not-implemented bucket ONLY when the case carries a
@@ -436,8 +452,8 @@ fn run_case(
         has_duty_report && !fulfilled
     };
     match unsupported_construct(&policy_graph, &request_action, duty_state_unknown) {
-        Some(reason) => Ok(Outcome::NotImplemented(reason)),
-        None => Ok(Outcome::Fail),
+        Some(reason) => Ok(result(Outcome::NotImplemented(reason))),
+        None => Ok(result(Outcome::Fail)),
     }
 }
 
@@ -524,7 +540,10 @@ fn odrl_test_suite_decision_parity() {
         );
         let title = first_literal_object(&graph, &id, &format!("{DCT_NS}title"))
             .unwrap_or_else(|| name.clone());
-        let result = run_case(&graph, &id, &policies, &requests, &sotws);
+        let result = run_case(&graph, &id, &policies, &requests, &sotws).map(|case| {
+            score.unless_violated += usize::from(case.unless_violated);
+            case.outcome
+        });
         let passed = matches!(result, Ok(Outcome::Pass));
         let supported = matches!(result, Ok(Outcome::Pass | Outcome::Fail));
         use std::fmt::Write;
@@ -587,6 +606,11 @@ fn odrl_test_suite_decision_parity() {
         "ODRL suite scenarios pass {} / fail {} / not-implemented {} (floor {})",
         score.pass, score.fail, score.not_implemented, ODRL_SUITE_FLOOR
     );
+    println!(
+        "ODRL suite scenarios with DutyMode::UnlessViolated: {} of {}",
+        score.unless_violated,
+        case_files.len()
+    );
     if !score.failures.is_empty() {
         for f in &score.failures {
             println!("  - {}", f);
@@ -619,6 +643,11 @@ fn odrl_test_suite_decision_parity() {
          a real regression must not hide as not-implemented; investigate before \
          raising the ceiling",
         score.not_implemented
+    );
+    assert_eq!(
+        score.unless_violated,
+        case_files.len(),
+        "reading a duty as an obstacle only once violated matches the suite on every case"
     );
 }
 

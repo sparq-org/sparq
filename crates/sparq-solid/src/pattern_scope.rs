@@ -232,16 +232,14 @@ impl ScopedDataset {
         DatasetView { base: &self.graph, named: Arc::clone(&self.named), default: DefaultGraphMode::Empty }
     }
 
-    /// Evaluate a read query over the replica — the same read-path rewrite
-    /// (`solid-sparql-query` empty default + explicit union opt-in) and view path as
-    /// [`PodStore::query_as`], so results differ from it **only** by the masked
-    /// triples' absence.
+    /// Execute the same prepared algebra as [`PodStore::query_as`] under the
+    /// replica's view, where the masked triples are absent.
     ///
     /// # Errors
     /// Returns `Err` if parsing, rewriting, or evaluation fails, as in [`PodStore::query_as`].
     pub fn query(&self, sparql: &str) -> Result<QueryResult, String> {
-        let wrapped = crate::wrap_read(sparql)?;
-        sparq_engine::query_view(&self.view(), &wrapped)
+        let prepared = crate::wrap_read(sparql)?;
+        sparq_engine::with_view(&self.view(), || sparq_engine::query_prepared(&self.graph, &prepared))
     }
 
     /// [`ScopedDataset::query`], returning the SPARQL 1.1 JSON results serialization.
@@ -249,8 +247,8 @@ impl ScopedDataset {
     /// # Errors
     /// Returns `Err` if parsing, rewriting, or evaluation fails, as in [`PodStore::query_as`].
     pub fn query_json(&self, sparql: &str) -> Result<String, String> {
-        let wrapped = crate::wrap_read(sparql)?;
-        sparq_engine::query_json_view(&self.view(), &wrapped)
+        let prepared = crate::wrap_read(sparql)?;
+        sparq_engine::with_view(&self.view(), || sparq_engine::query_json_prepared(&self.graph, &prepared))
     }
 
     /// ASK over the replica (same rewrite + view path as [`PodStore::ask_as`]).
@@ -258,8 +256,8 @@ impl ScopedDataset {
     /// # Errors
     /// Returns `Err` if parsing, rewriting, or evaluation fails, as in [`PodStore::query_as`].
     pub fn ask(&self, sparql: &str) -> Result<bool, String> {
-        let wrapped = crate::wrap_read(sparql)?;
-        sparq_engine::ask_view(&self.view(), &wrapped)
+        let prepared = crate::wrap_read(sparql)?;
+        sparq_engine::with_view(&self.view(), || sparq_engine::ask_prepared(&self.graph, &prepared))
     }
 }
 
@@ -446,7 +444,7 @@ impl PodStore {
     #[cfg(feature = "odrl-bridge")]
     fn partial_sources(&self) -> impl Iterator<Item = NamedNode> + '_ {
         let names = self.odrl.pattern_sources().map(NamedNode::new_unchecked);
-        names.filter(|g| self.graph.named_graph(&Term::NamedNode(g.clone())).is_some())
+        names.filter(|g| self.graph.named_graph_index(&Term::NamedNode(g.clone())).is_some())
     }
 
     /// What grants give `s` of `graph` in `mode`, before any pattern prohibition: everything
