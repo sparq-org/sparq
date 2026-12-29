@@ -2,14 +2,13 @@
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 use sparq_merkle_suite::{sha256 as s, SignedCredential};
-const CONFIG: &str =
-    "<urn:p> <https://w3id.org/security#cryptosuite> \"eddsa-sha256-merkle-2026\" .\n";
 fn fixture() -> (SignedCredential, SigningKey) {
     let key = SigningKey::from_bytes(&[19; 32]);
+    let method = oxrdf::NamedNode::new_unchecked("urn:method");
     (
         s::issue(
             "<urn:a> <urn:p> <urn:o> .\n<urn:b> <urn:p> <urn:o> .\n",
-            CONFIG,
+            &sparq_merkle_suite::configuration(s::EDDSA_SHA256_MERKLE_2026, &method, None),
             &key,
             [7; 32],
         )

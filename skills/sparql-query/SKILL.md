@@ -137,8 +137,9 @@ The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_
 - `sparq_core::hex::{encode, encode_into, decode}` are the shared base16 helpers (lowercase
   `encode`, either case via `encode_into`, case-insensitive `decode` returning `None` on bad input).
 - `sparq_core::json::escape_into(&mut String, &str)` appends JSON string escaping (no quotes) and
-  `sparq_core::json::push_string(&mut String, &str)` appends a quoted JSON string literal; every
-  hand-written JSON serialiser in the workspace (results, reports, explain, change streams) uses them.
+  `sparq_core::json::push_string(&mut String, &str)` appends a quoted JSON string literal; the
+  hand-written JSON serialisers for results, reports, explain and change streams use them. The
+  JSON-LD writers use `sparq_jsonld::json::write_string`.
 - `sparq_core::civil::{days_from_civil, civil_from_days, format_utc}` convert proleptic-Gregorian
   dates to and from days since 1970-01-01 and format epoch seconds as a UTC `xsd:dateTime`
   (`YYYY-MM-DDTHH:MM:SSZ`), dependency-free.
@@ -267,6 +268,13 @@ Graph-valued forms (return `Vec<oxrdf::Triple>`; `*_ntriples` returns a serialis
   such as `FROM <urn:g>` supplies a default graph from a visible named graph.
 
 Update (data lives in the default + named graphs):
+
+An operation can end with `;` followed by new `PREFIX` or `BASE` declarations.
+For example, `BASE <http://a/> CLEAR GRAPH <g> ; BASE <b/> CLEAR GRAPH <g>`
+addresses `http://a/g` then `http://a/b/g`. Declarations stay in force until
+replaced. A trailing prologue is valid. A leading `;` or a later `VERSION` is
+a syntax error. Use absolute strings in update expressions such as `IRI("urn:o")`
+and `URI("urn:o")`.
 
 - `update(&Graph, &str) -> Result<Graph, String>` — returns a NEW graph (O(n) rebuild).
 - `update_in_place(&mut Graph, &str) -> Result<(), String>` — incremental delta-overlay, O(batch);

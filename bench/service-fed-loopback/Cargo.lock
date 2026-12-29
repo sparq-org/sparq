@@ -1334,6 +1334,7 @@ dependencies = [
  "memmap2",
  "oxjsonld",
  "oxrdf",
+ "oxrdfxml",
  "oxttl",
  "quick-xml 0.37.5",
  "rayon",

@@ -296,3 +296,37 @@ fn holder_checks_capacities_before_evaluating() {
         );
     }
 }
+
+#[test]
+fn evaluation_follows_sparql_1_2() {
+    let run = |query: &str| {
+        let request = fixtures::request(query, DatasetAuthority::HolderDeclared, NONCE);
+        let (statement, proof) = present(&request, fixtures::credentials(1), SALT)?;
+        verify(&request, &statement, &proof).map(|own| own.result)
+    };
+    let values = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT ?b { \
+                  VALUES ?x { \"abc\"^^xsd:boolean \"x\"^^xsd:integer }";
+    for (rest, expected) in [
+        ("FILTER(!?x) }", 0),
+        ("FILTER(?x || true) }", 2),
+        ("BIND(!?x AS ?b) }", 2),
+    ] {
+        let CanonicalResult::Select { rows, .. } = run(&format!("{values} {rest}")).unwrap() else {
+            panic!("select result")
+        };
+        assert_eq!(rows, vec![vec![None]; expected], "{rest}");
+    }
+    for exists in ["EXISTS", "NOT EXISTS"] {
+        let query =
+            format!("ASK {{ ?s ?p ?o FILTER {exists} {{ ?s ?p ?x MINUS {{ ?s ?q ?z }} }} }}");
+        assert_eq!(
+            run(&query).unwrap_err().0,
+            "MINUS inside EXISTS is not admitted"
+        );
+    }
+    assert_eq!(
+        run("VERSION \"1.2\" ASK { ?s ?p ?o MINUS { ?s <urn:absent> ?z } }"),
+        Ok(CanonicalResult::Ask(true))
+    );
+    assert!(run("VERSION \"1.1\" ASK { ?s ?p ?o }").is_err());
+}

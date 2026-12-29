@@ -13,7 +13,13 @@
 // `.gz`, `.zip`, `.zst`, and `.bz2` datasets without the desktop app (native loader).
 // The native Tauri path (gui/src-tauri open_reader) is unchanged — leave it.
 
-import { decompressDatasetBytes, type DatasetCompressionCodec } from "@sparq/client";
+import {
+  collectByteStream,
+  decompressDatasetBytes,
+  type DatasetCompressionCodec,
+} from "@sparq/client";
+
+import type { ReportProgress } from "@/lib/ingest-progress";
 
 /** The decoded result of a (possibly compressed) browser-uploaded file. */
 export interface MaybeDecompressedFile {
@@ -38,7 +44,8 @@ const decoder = new TextDecoder("utf-8", { fatal: false });
 type BinaryFetchResponse = Pick<
   Response,
   "ok" | "status" | "statusText" | "headers" | "arrayBuffer"
->;
+> &
+  Partial<Pick<Response, "body" | "type">>;
 
 type BinaryFetcher = (url: string) => Promise<BinaryFetchResponse>;
 
@@ -46,6 +53,17 @@ type BinaryFetcher = (url: string) => Promise<BinaryFetchResponse>;
 export interface FetchedRdfDocument extends MaybeDecompressedFile {
   /** The server's response media type, retained for RDF format detection. */
   contentType: string | null;
+}
+
+/**
+ * The number of bytes the body will yield, or `null` when it cannot be known. `Content-Length`
+ * counts the bytes on the wire, but the body arrives with any `Content-Encoding` already undone,
+ * and a cross-origin response does not reveal whether it had one.
+ */
+function bodyLength(response: BinaryFetchResponse): number | null {
+  const sameOrigin = response.type === "basic" || response.type === "default";
+  const length = Number(response.headers.get("content-length"));
+  return sameOrigin && length > 0 && !response.headers.has("content-encoding") ? length : null;
 }
 
 /**
@@ -59,6 +77,7 @@ export interface FetchedRdfDocument extends MaybeDecompressedFile {
 export async function fetchRdfDocument(
   url: string,
   fetcher: BinaryFetcher = (target) => fetch(target),
+  report?: ReportProgress,
 ): Promise<FetchedRdfDocument> {
   const response = await fetcher(url);
   if (!response.ok) {
@@ -67,9 +86,12 @@ export async function fetchRdfDocument(
     );
   }
 
-  const bytes = new Uint8Array(await response.arrayBuffer());
+  const bytes =
+    report && response.body
+      ? await collectByteStream(response.body, (done) => report("download", done, bodyLength(response)))
+      : new Uint8Array(await response.arrayBuffer());
   return {
-    ...(await maybeDecompressBytes(bytes, url)),
+    ...(await maybeDecompressBytes(bytes, url, report)),
     contentType: response.headers.get("content-type"),
   };
 }
@@ -81,12 +103,18 @@ export async function fetchRdfDocument(
 export async function maybeDecompressBytes(
   bytes: Uint8Array,
   sourceName: string,
+  report?: ReportProgress,
 ): Promise<MaybeDecompressedFile> {
   // Try decompress — decompressDatasetBytes throws when it sees no recognised magic/extension.
   // Catch the "Unrecognised compressed payload" error to fall through to the uncompressed path.
   let result: Awaited<ReturnType<typeof decompressDatasetBytes>> | null = null;
   try {
-    result = await decompressDatasetBytes(bytes, sourceName);
+    result = await decompressDatasetBytes(
+      bytes,
+      sourceName,
+      undefined,
+      report && ((done, total) => report("decompress", done, total)),
+    );
   } catch (err) {
     // "Unrecognised compressed payload" means the source is not compressed — fall through.
     // Any other error (e.g. corrupt archive) is re-thrown so the import drawer surfaces it.
@@ -125,11 +153,15 @@ export async function maybeDecompressBytes(
  * NEVER falls through to `File.text()` for compressed inputs: binary payloads decoded as
  * UTF-8 without decompression produce garbled text that the RDF parser rejects.
  */
-export async function maybeDecompressFile(file: File): Promise<MaybeDecompressedFile> {
+export async function maybeDecompressFile(
+  file: File,
+  report?: ReportProgress,
+): Promise<MaybeDecompressedFile> {
   // Read binary first in all cases: we need the magic bytes to probe the codec even for
   // files that turn out to be uncompressed. The extra arraybuffer copy is negligible for
   // typical RDF documents and is the only correct approach for compressed inputs.
-  const buffer = await file.arrayBuffer();
-  const bytes = new Uint8Array(buffer);
-  return maybeDecompressBytes(bytes, file.name);
+  const bytes = report
+    ? await collectByteStream(file.stream(), (done) => report("read", done, file.size))
+    : new Uint8Array(await file.arrayBuffer());
+  return maybeDecompressBytes(bytes, file.name, report);
 }
