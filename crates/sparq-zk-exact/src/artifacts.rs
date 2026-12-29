@@ -51,13 +51,17 @@ fn encoded_bytes(
         .ok_or(Error::Capacity)?
         .size();
     let source = shape.program.as_ref().map_or(0, |p| p.source.len());
-    Ok(479 + source + 160 * variables + 64 * n)
+    // Saturate: a wrapped size on a 32-bit target would pass the limit.
+    let fixed = source.saturating_add(479);
+    Ok(fixed
+        .saturating_add(variables.saturating_mul(160))
+        .saturating_add(n.saturating_mul(64)))
 }
 
 impl Shape {
     // Compare all public inputs to Relation::template. Structural equality
     // alone allows the request to supply different statement parameters.
-    fn same_template(&self, other: &Self) -> bool {
+    pub(crate) fn same_template(&self, other: &Self) -> bool {
         self == other
             && match (&self.program, &other.program) {
                 (Some(a), Some(b)) => a.same_parameters(b),
@@ -82,6 +86,10 @@ pub(crate) fn setup_bytes(shape: Shape) -> crate::Result<usize> {
     // Synthesis can wait for the pool. This thread may then start another
     // call, so hold no borrow here.
     let bytes = preview_bytes(&shape, &synthesize(shape.clone())?)?;
+    // Post-quantum shapes stay only in the cache that `forget_keys` clears.
+    if shape.pq {
+        return Ok(bytes);
+    }
     SIZES.with_borrow_mut(|sizes| {
         if find(sizes).is_none() {
             if sizes.len() == 8 {
@@ -315,6 +323,20 @@ pub(crate) fn local(shape: Shape) -> Arc<Template> {
 #[cfg(test)]
 pub(crate) fn raw_matrix_digest(shape: Shape) -> Digest {
     extract(compile(shape)).digest()
+}
+
+/// The matrices of a post-quantum shape and their size under the rule that
+/// bounds a setup. The size is checked before the rows are expanded.
+pub(crate) fn pq_template(shape: &Shape) -> crate::Result<(usize, Template)> {
+    let cs = synthesize(shape.clone())?;
+    let sized = finalize_for_generation(shape, cs, MAX_ARTIFACT)?;
+    #[cfg(test)]
+    LOCAL_SOURCES.with_borrow_mut(|trace| {
+        if let Some(sources) = trace {
+            sources.push(shape.program.as_ref().map(|p| p.source.clone()));
+        }
+    });
+    Ok(sized)
 }
 
 fn local_template(shape: &Shape, key: Option<&ProvingKey<Bn254>>) -> crate::Result<Arc<Template>> {
@@ -766,6 +788,7 @@ impl Setup {
             holder: holder != 0,
             status: flags & 1 != 0,
             linkable: flags & 2 != 0,
+            pq: false,
         }
         .check()?;
         // Every accepted body round-trips to its canonical bytes, starting
@@ -792,6 +815,9 @@ impl Setup {
     /// Compile the public algebra, page selection, capacities and check flags.
     /// Constants can vary when the structural plan is unchanged.
     pub fn generate_for(req: &Request) -> crate::Result<Self> {
+        if req.is_pq() {
+            return Err(Error::Plan);
+        }
         Self::generate_shape(req.shape_for_generation()?)
     }
     fn generate_shape(shape: Shape) -> crate::Result<Self> {

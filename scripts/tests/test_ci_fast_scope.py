@@ -187,6 +187,7 @@ class Plan(unittest.TestCase):
         """A `_FULL_TIER` entry that matched nothing would silently narrow the check."""
         samples = {
             "crates/sparq-canon/src/lib.rs",
+            "crates/sparq-codec/src/lib.rs",
             "crates/sparq-control-name/src/lib.rs",
             "crates/sparq-core/src/store.rs",
             "crates/sparq-crdt/src/lib.rs",
@@ -223,6 +224,7 @@ class Plan(unittest.TestCase):
             "crates/sparq-trust/src/lib.rs",
             "crates/sparq-vc/src/lib.rs",
             "crates/sparq-wac-oracle/src/lib.rs",
+            "crates/sparq-whir/src/lib.rs",
             "crates/sparq-zk-compose/src/lib.rs",
             "crates/sparq-zk/src/lib.rs",
             "crates/sparq-zkrdf/src/lib.rs",

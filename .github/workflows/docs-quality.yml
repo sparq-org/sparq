@@ -292,6 +292,11 @@ jobs:
           # needs: tools deletions crates/sparq-jsonld/tests/pyld/**
           python3 scripts/tests/test_pr_trigger_policy.py
 
+          # Every toolchain a workflow names, against the workspace's own.
+          # needs: workflows Cargo.toml rust-toolchain* **/rust-toolchain* scripts/tests/_yaml_seam.py
+          # needs: scripts/tests/test_rust_toolchains.py
+          python3 scripts/tests/test_rust_toolchains.py
+
           # SUITES OF THE CI SCRIPTS, which read only scripts, workflows and their settings.
           # needs: tools
           python3 scripts/tests/test_release_workflows.py
