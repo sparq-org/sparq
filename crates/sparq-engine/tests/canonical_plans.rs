@@ -1,6 +1,7 @@
 //! A value without a timezone must act as its UTC twin in every query plan.
 //! The same queries run over mixed data with the canonical rules and over
 //! data with explicit offsets with the default rules.
+#![cfg(feature = "canonical-answers")]
 use sparq_core::Graph;
 use sparq_engine::{query_with_budget, QueryBudget};
 

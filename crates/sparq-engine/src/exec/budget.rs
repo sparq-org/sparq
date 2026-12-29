@@ -201,8 +201,8 @@ fn install(b: &QueryBudget, ebv_semantics: crate::EbvSemantics, restartable: boo
             extra_bytes: 0,
             temporal_year_range: b.temporal_year_range,
             strict_numeric_capacity: b.strict_numeric_capacity,
-            canonical_answers: b.canonical_answers,
-            full_comparison: b.strict_numeric_capacity || b.canonical_answers,
+            canonical_answers: b.wants_canonical_answers(),
+            full_comparison: b.strict_numeric_capacity || b.wants_canonical_answers(),
             ebv_semantics,
             cancel,
             restartable,
@@ -297,7 +297,7 @@ pub(crate) fn with_ordinary_plans<T>(f: impl FnOnce() -> T) -> T {
 
 #[inline]
 pub(crate) fn canonical_answers() -> bool {
-    ACTIVE.with(|a| a.get().canonical_answers)
+    cfg!(feature = "canonical-answers") && ACTIVE.with(|a| a.get().canonical_answers)
 }
 
 pub(super) fn ebv_semantics() -> crate::EbvSemantics {

@@ -29,7 +29,11 @@ rustdoc-args = ["--cfg", "docsrs"]
 # `digest` powers the SPARQL hash builtins (MD5/SHA1/SHA256/SHA384/SHA512); default-on
 # for native, off for wasm (the wasm crate disables defaults) so the hash cores never
 # enter the browser bundle.
-default = ["parallel", "regex", "digest"]
+# `canonical-answers` adds `QueryBudget::canonical_answers` and `sparq_engine::canonical`, the
+# answer rules of the ZK-SPARQL specification; default-on for native, off for the browser
+# bundle, which has no way to ask for them.
+default = ["parallel", "regex", "digest", "canonical-answers"]
+canonical-answers = []
 parallel = ["dep:rayon", "sparq-core/parallel"]
 regex = ["dep:regex"]
 digest = ["dep:md-5", "dep:sha1", "dep:sha2"]

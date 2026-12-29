@@ -7,7 +7,12 @@
 #[cfg(feature = "result-cache")]
 pub mod cache;
 pub mod brtpf;
+#[cfg(feature = "canonical-answers")]
 pub mod canonical;
+// The executor still names these comparisons, on branches this build never takes.
+#[cfg(not(feature = "canonical-answers"))]
+#[allow(dead_code)]
+mod canonical;
 // [FABLE-5] (sq-7d3dj.30.14) Membership-cluster pre-materialisation for the greedy BGP
 // planner (SP2Bench q07). NON-DEFAULT `cluster-materialize` feature — when off, zero of
 // this code compiles and the default native + wasm builds are byte-identical. Pure
@@ -339,6 +344,8 @@ pub struct QueryBudget {
     /// strings. Well-typed literals of two of these kinds are unequal. Distinct
     /// literals of any other datatype cannot be compared. Defaults to false.
     /// RDF term identity and the lexical forms of results are unchanged.
+    /// Needs the default feature `canonical-answers`.
+    #[cfg(feature = "canonical-answers")]
     pub canonical_answers: bool,
     /// Cross-thread cooperative cancellation flag. The executor observes `true`
     /// at the same coarse polling sites as the other limits and aborts with
@@ -349,6 +356,16 @@ pub struct QueryBudget {
 }
 
 impl QueryBudget {
+    /// Whether this budget asks for canonical answers. A constant without the feature, so
+    /// that their code is left out of the build.
+    #[inline(always)]
+    pub(crate) fn wants_canonical_answers(&self) -> bool {
+        #[cfg(feature = "canonical-answers")]
+        return self.canonical_answers;
+        #[cfg(not(feature = "canonical-answers"))]
+        false
+    }
+
     /// The do-nothing budget every non-budgeted entry point uses.
     pub fn unlimited() -> Self {
         Self::default()
@@ -1060,7 +1077,7 @@ impl PreparedQuery {
     // preserve those failures or the canonical order of ties.
     fn query_for_budget(&self, _budget: &QueryBudget) -> &Query {
         #[cfg(feature = "algebra-rewrite")]
-        if _budget.strict_numeric_capacity || _budget.temporal_year_range.is_some() || _budget.canonical_answers {
+        if _budget.strict_numeric_capacity || _budget.temporal_year_range.is_some() || _budget.wants_canonical_answers() {
             return self.source_query();
         }
         &self.query

@@ -217,7 +217,7 @@ impl ResultCache {
             version,
             query: query.clone(),
             ebv_semantics: budget.ebv_semantics.unwrap_or_default(),
-            canonical_answers: budget.canonical_answers,
+            canonical_answers: budget.wants_canonical_answers(),
             temporal_year_range: budget.temporal_year_range,
             strict_numeric_capacity: budget.strict_numeric_capacity,
         };
