@@ -12,7 +12,8 @@
 //
 // HONESTY: this is the single-process counting tier. The numbers are MODELLED
 // communication, not measured network cost; a single-process wall-clock is NOT an
-// MPC latency. The real multi-process transport + tc/netem LAN/WAN emulation is a
+// MPC latency. The times per network profile are worked out from the counters by the time
+// model of `wan`; nothing is timed. The real multi-process transport + tc/netem LAN/WAN emulation is a
 // SEPARATE bead (sq-tg6b); EC2 scale-out is sq-hoaj.
 //
 // The feature gate means a default build of this example only prints the cost

@@ -891,7 +891,6 @@ fn restored_requests_are_post_quantum_and_exact() {
 
 /// Holder ms, verifier ms and proof bytes per shape, with SPARQ_PQ_BENCH set.
 #[test]
-#[ignore]
 fn registry_bench() {
     use std::time::Instant;
     if std::env::var_os("SPARQ_PQ_BENCH").is_none() {
@@ -1088,8 +1087,10 @@ fn registry_requests_are_sized_before_expansion() {
 }
 
 #[test]
-#[ignore]
 fn pq_sizes() {
+    if std::env::var_os("SPARQ_PQ_BENCH").is_none() {
+        return;
+    }
     use sparq_whir::{Circuit, Key, Params, Rewrite};
     let p = "PREFIX : <urn:payments:> ";
     let ask = |s: &str| format!("{p}ASK {{ {s} }}");

@@ -3,11 +3,11 @@
 mod suite;
 mod support;
 use oxrdf::Term;
-use sparq_core::Graph;
 use sparq_shacl::view::GraphView;
 use std::path::PathBuf;
 use std::process::Command;
-use suite::*;
+use suite::Score;
+use support::manifest::{iri, load, object, suite_root, term_path as path, MF, RDF_TYPE, SHT};
 use support::Outcome;
 
 #[test]
@@ -15,17 +15,16 @@ fn w3c_inference_rules_shacl12() {
     let manifest = match std::env::var_os("SPARQ_SHACL_INFERENCE_MANIFEST") {
         Some(path) => PathBuf::from(path),
         None => {
-            let root = root("inference-rules");
-            if !root.exists() {
-                eprintln!("SKIP: suite not fetched: {}", root.display());
+            let Some(root) = suite_root("shacl12-test-suite/tests/inference-rules") else {
                 return;
-            }
+            };
             root.join("manifest.ttl")
         }
     };
-    let mut score = Score::default();
-    score.walk(&manifest, "inference-rules", run);
-    score.finish(inference_ratchet(std::env::var_os("SPARQ_EARL_OUT").is_some()));
+    let mut score = Score::new(manifest.parent().unwrap());
+    score.walk(&manifest, run);
+    let reporting = std::env::var_os("SPARQ_EARL_OUT").is_some();
+    score.finish("SHACL 1.2 inference rules", inference_ratchet(reporting));
 }
 
 fn inference_ratchet(reporting: bool) -> Option<[usize; 4]> {
@@ -86,8 +85,8 @@ fn inference_runner_reports_an_alternate_census_and_rejects_it_at_the_gate() {
     assert!(!gate_output.contains("CENSUS_COMPLETE"), "{gate_output}");
 }
 
-fn run(graph: &Graph, view: &GraphView, entry: &Term) -> Result<Outcome, String> {
-    let types = view.objects(entry, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+fn run(view: &GraphView, entry: &Term) -> Result<Outcome, String> {
+    let types = view.objects(entry, RDF_TYPE);
     if !types.contains(&iri(&format!("{SHT}Infer")))
         && !types.contains(&iri(&format!("{SHT}Validate")))
     {
@@ -99,12 +98,12 @@ fn run(graph: &Graph, view: &GraphView, entry: &Term) -> Result<Outcome, String>
     let expected = object(view, entry, MF, "result")?;
     #[cfg(not(feature = "shacl-af"))]
     {
-        let _ = (graph, data, shapes, expected);
+        let _ = (data, shapes, expected);
         Ok(Outcome::Skip("shacl-af disabled".into()))
     }
     #[cfg(feature = "shacl-af")]
     {
-        let _ = graph;
+        use support::manifest::SH;
         if types.contains(&iri(&format!("{SHT}Validate"))) {
             let result = sparq_shacl::validate_strict(&data, &shapes);
             if expected == iri(&format!("{SHT}Failure")) {
@@ -145,8 +144,8 @@ fn run(graph: &Graph, view: &GraphView, entry: &Term) -> Result<Outcome, String>
             });
         }
         let inferred = result?;
-        let expected = expected_graph(view, &expected)?;
-        Ok(if isomorphic(inferred.triples.clone(), expected.clone()) {
+        let expected = suite::expected_graph(view, &expected)?;
+        Ok(if suite::isomorphic(inferred.triples.clone(), expected.clone()) {
             Outcome::Pass
         } else {
             Outcome::Fail(format!(

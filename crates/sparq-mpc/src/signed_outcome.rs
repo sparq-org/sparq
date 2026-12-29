@@ -67,8 +67,8 @@ pub const RESULT_DOMAIN_TAG: &[u8] = b"sparq-mpc/disclosed-result/v1\0";
 pub const STATEMENT_DOMAIN_TAG: &[u8] = b"sparq-mpc/proof-statement/v1\0";
 
 /// Digest of the query text, byte for byte, and of each public parameter that is not part
-/// of the text: a number, such as a threshold, as eight big-endian bytes, and a name in
-/// UTF-8. The text is not normalised, so the parties must agree on the exact bytes, and on
+/// of the text: a number, such as a threshold, as eight big-endian bytes, a name in UTF-8,
+/// and a digest, such as that of a query plan, as its 32 bytes. The text is not normalised, so the parties must agree on the exact bytes, and on
 /// which parameters there are and in what order.
 pub fn query_digest(query: &str, parameters: &[&[u8]]) -> FieldWord {
     let mut parts: Vec<&[u8]> = vec![query.as_bytes()];
@@ -961,6 +961,8 @@ mod tests {
                 .collect();
             RunTerms::new(challenge, word(2), entries).map(drop)
         };
+        let terms = terms_with(1, 2, &[1]);
+        assert_eq!((terms.challenge(), terms.query()), (&challenge, &word(2)));
         assert_eq!(roster(&[]), Err(BindingError::EmptyFederation));
         assert_eq!(roster(&[(1, 1), (2, 2)]), Ok(()));
         for repeated in [[(1, 1), (1, 2)], [(1, 1), (2, 1)]] {

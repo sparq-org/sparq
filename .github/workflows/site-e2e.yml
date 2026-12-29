@@ -7,47 +7,20 @@
 # the first proof does NOT re-pay the dynamic-import + Barretenberg.new cold start (the
 # prover's `window.__zkProverColdStarts` counter stays at 1).
 #
-# SCOPE: PRs that touch site/** (or this workflow) — a Rust-/docs-only PR skips this lane
-# It is path-
-# scoped, not run on `merge_group`, so the heavy browser-download + real-proving cost is
-# paid only on the PRs that actually change the site (matching js.yml / pages.yml, which
-# are likewise not merge-queue lanes). It re-runs on push to main for post-merge cover.
+# SCOPE: main, after merges that touch the site or what its build bundles
+# (ci/post-merge.toml), so the heavy browser-download + real-proving cost is paid only when
+# those change.
 #
-# The Playwright config drives `next dev` directly (NOT the static export). `next dev`
-# serves routes on demand and does NOT run the `dev`/`prebuild` npm-script chain, so its
-# Typst prebuild step (build-specs.mjs) never fires. The ZK route needs no such artifacts,
-# but e2e/specs-smoke.spec.ts (sq-rvgr2.1) asserts the REAL ReSpec render of a per-spec page
-# — its <h1>/`nav#toc`/section anchors come from the build-time Typst fragment
-# src/generated/specs/<slug>.html (git-ignored). So this lane installs the same pinned Typst
-# the paper factory uses (mirroring pages.yml) and runs `npm run build-specs` BEFORE Playwright,
-# so the fragment exists on disk for `next dev` to read and the ReSpec rendering is CI-covered.
-# (Still no wasm-REPL bundle: neither the ZK smoke nor the specs smoke needs it.)
+# What the browser drives is the site's STATIC EXPORT (SPARQ_E2E_EXPORT, site/playwright.config.ts),
+# built once with production React, as it ships, and once with development React for the specs that
+# assert on console warnings. `next dev` compiled every route on demand under the test's clock.
+# The nightly full sweep still drives `next dev`. The build needs the wasm bundle, and the pinned
+# Typst (as in pages.yml) for the paper and spec fragments, whose real render e2e/specs-smoke.spec.ts
+# and e2e/surface-sweep.spec.ts assert.
 name: site-e2e
 
 on:
-  # sq-5f1s4 — self-guarding path filter: this lane's `npm ci` resolves the
-  # `site` workspace member from the REPO-ROOT lockfile + manifest (site/ is an npm
-  # workspace member; the per-member lock was dropped — see the install step). A change to
-  # the root `package-lock.json`/`package.json` (e.g. a sibling member bumping a hoisted
-  # dep, or a lock regeneration) can break `npm ci` here, but the old `site/**`-only filter
-  # would NOT re-run the lane to catch it — and BOTH legs here are path-filtered, so there
-  # is no unfiltered main-push catch-all either (unlike js.yml). That is the exact
-  # gui.yml/#1081 blind-spot class, so the root workspace inputs are listed too.
-  pull_request:
-    # + ready_for_review so the un-draft moment re-runs this lane.
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "site/**"
-      - "package.json"
-      - "package-lock.json"
-      - ".github/workflows/site-e2e.yml"
-  push:
-    branches: [main]
-    paths:
-      - "site/**"
-      - "package.json"
-      - "package-lock.json"
-      - ".github/workflows/site-e2e.yml"
+  workflow_dispatch:
 
 # Least-privilege default (Scorecard TokenPermissions): read-only; this lane never writes.
 permissions:
@@ -55,21 +28,27 @@ permissions:
 
 # One in-flight run per PR/branch; cancel a superseded run.
 concurrency:
-  group: site-e2e-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: site-e2e-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   site-e2e:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: lint + unit + zk-prewarm smoke
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-8' || format('{0}-site-e2e', github.run_id) }}
+      queue: max
     timeout-minutes: 20
     defaults:
       run:
         working-directory: site
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Hard grep gate (#3773, #5692). First, and not through npm, so a violation is
+      # reported before any install.
+      - name: Determinism gate (no waitForTimeout under site/e2e)
+        run: bash e2e/support/no-timeout-gate.sh
 
       # sq-jpki.1 — repo-root npm workspaces: `site/` is now a workspace member
       # and the per-member `site/package-lock.json` was dropped as redundant. The single
@@ -77,8 +56,7 @@ jobs:
       # THAT (the old `site/package-lock.json` path no longer exists). The `npm ci` below runs
       # in `site/` (the job's working-directory) and, finding the workspace root, installs the
       # site member's dependency closure FROM the root lock (it does NOT run sibling members'
-      # lifecycle scripts — verified: js/'s wasm `prepare` is not triggered. Rust is provisioned
-      # separately below only for the native sparq-policy parity fixture; wasm-pack is not needed.
+      # lifecycle scripts — verified: js/'s wasm `prepare` is not triggered).
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -104,24 +82,13 @@ jobs:
       - name: Unit tests (node --test)
         run: npm run test:unit
 
-      # Cache the Playwright browser download keyed on the resolved @playwright/test
-      # version, so a browser re-download only happens when the version changes.
-      - name: Resolve Playwright version
-        id: pw
-        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Playwright browsers
-        id: pw-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ steps.pw.outputs.version }}
-
-      - name: Install Playwright Chromium (+ OS deps)
-        run: npx playwright install --with-deps chromium
+      # The runner image already carries every library headless Chromium needs, and the tests need
+      # no headed browser, so neither the OS packages nor the full Chrome build is installed.
+      - name: Install Playwright's headless Chromium
+        run: npx playwright install --only-shell chromium
 
       # sq-rvgr2.1 — install the SAME pinned, SHA-256-verified Typst the paper
-      # factory uses (mirrors pages.yml's "Install Typst CLI" step) so `npm run build-specs`
+      # factory uses (mirrors pages.yml's "Install Typst CLI" step) so the build
       # below renders the REAL ReSpec spec fragments (src/generated/specs/<slug>.html, git-
       # ignored). Without this, e2e/specs-smoke.spec.ts sees only the "not built yet"
       # placeholder and the per-spec <h1>/`nav#toc`/section-anchor assertions fail. Absolute
@@ -140,19 +107,24 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/typst" --version
 
-      # sq-rvgr2.1 — pre-bake the spec fragments (+ the honesty scan over the spec
-      # sources) BEFORE Playwright boots `next dev`, so the per-spec route's build-time
-      # readFileSync of src/generated/specs/<slug>.html reads the REAL ReSpec HTML (not the
-      # placeholder) and the specs-smoke ReSpec-render assertions exercise the true output.
-      - name: Build spec fragments (Typst → src/generated/specs)
-        run: npm run build-specs
+      - name: Provide the wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: web
 
-      # sq-ymr2e.8 — pre-bake paper HTML fragments so e2e/surface-sweep.spec.ts
-      # sees the REAL in-site paper render (src/generated/papers/<slug>.html) rather than the
-      # "not built yet" placeholder. Mirrors the build-specs step above. The paper HTML uses
-      # the same paper-evidence.json evidence injection as the PDF build.
-      - name: Build paper fragments (Typst → src/generated/papers)
-        run: npm run build-papers
+      # `prebuild` bakes the spec and paper fragments (with the honesty scan over the spec sources);
+      # `next build` typechecks; `postbuild` is the bundle guard.
+      - name: Static export (as shipped)
+        run: npm run build
 
+      - name: Static export (development React, for the console assertions)
+        run: npm run build:dev-react
+
+      # The whole chromium project, including the axe WCAG 2.1 AA ratchet (e2e/a11y.spec.ts,
+      # bench/a11y-baseline.json) and the shared-harness smoke
+      # (e2e/support/foundation.smoke.spec.ts). Both used to run a second time in a workflow
+      # of their own on the same paths.
       - name: ZK prover pre-warm smoke test + site e2e (headless Chromium)
+        env:
+          SPARQ_E2E_EXPORT: "1"
         run: npm run test:e2e

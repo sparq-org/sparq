@@ -22,7 +22,9 @@ from urllib.parse import urlencode
 HISTORY_LIMIT = 10
 JOB_PAGE_SIZE = 100
 JOB_PAGE_LIMIT = 2
-MUTATION_JOBS = 51  # Pinned to the live matrix by test_ci_nightly_freshness.py.
+# Both pinned to the live matrices by test_ci_nightly_freshness.py.
+COVERAGE_JOBS = 4
+MUTATION_JOBS = 60
 COVERAGE = "coverage (nightly, full incl. heavy vectors)"
 COVERAGE_STEP = "Measure + enforce per-crate coverage (FULL tier, max-remeasure gate)"
 MUTATION = "mutation ratchet (cargo-mutants, advisory)"
@@ -161,28 +163,31 @@ def successful_step(job, name):
             and matches[0].get("conclusion") == "success")
 
 
-def heavy_state(jobs):
-    coverage = [j for j in jobs if j.get("name") == COVERAGE]
-    mutations = [j for j in jobs if isinstance(j.get("name"), str)
-                 and (j["name"] == MUTATION or j["name"].startswith(MUTATION + " ("))]
-    if len(coverage) != 1 or not mutations:
-        return "incomplete"
-    heavy = coverage + mutations
+def matrix_state(jobs, base, count, step):
+    legs = [j for j in jobs if isinstance(j.get("name"), str)
+            and (j["name"] == base or j["name"].startswith(base + " ("))]
     # GitHub represents a job skipped before matrix expansion with
     # one base-name placeholder. Never accept a partial/mixed matrix as a skip.
-    if (len(mutations) == 1 and mutations[0]["name"] == MUTATION
-            and all(j.get("status") == "completed" and j.get("conclusion") == "skipped"
-                    for j in heavy)):
+    if (len(legs) == 1 and legs[0]["name"] == base
+            and legs[0].get("status") == "completed"
+            and legs[0].get("conclusion") == "skipped"):
         return "skipped"
-    if (len(mutations) != MUTATION_JOBS
-            or len({j["name"] for j in mutations}) != MUTATION_JOBS
-            or any(j["name"] == MUTATION for j in mutations)
+    if (len(legs) != count
+            or len({j["name"] for j in legs}) != count
+            or any(j["name"] == base for j in legs)
             or any(j.get("status") != "completed" or j.get("conclusion") != "success"
-                   for j in heavy)
-            or not successful_step(coverage[0], COVERAGE_STEP)
-            or not all(successful_step(j, MUTATION_STEP) for j in mutations)):
+                   for j in legs)
+            or not all(successful_step(j, step) for j in legs)):
         return "incomplete"
     return "complete"
+
+
+def heavy_state(jobs):
+    coverage = matrix_state(jobs, COVERAGE, COVERAGE_JOBS, COVERAGE_STEP)
+    if (coverage == "incomplete"
+            or matrix_state(jobs, MUTATION, MUTATION_JOBS, MUTATION_STEP) != coverage):
+        return "incomplete"
+    return coverage
 
 
 def decide(event, repo, head, current_id, get=gh_json):

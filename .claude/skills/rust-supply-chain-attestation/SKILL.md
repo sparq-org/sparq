@@ -38,8 +38,7 @@ stable toolchain** (not the EmbarkStudios Docker action — its bundled cargo 1.
 can't parse the vendored `spargebra`, which needs `edition2024` / cargo >= 1.85).
 
 - **GATING now:** all four checks — `cargo deny check advisories bans sources licenses`
-  — on push + PR, skipped only when the PR touches no Rust/dependency-graph file
-  (the `rust_changed` step guard; `merge_group` is deliberately excluded).
+  — on `main` after merges, nightly and on dispatch, not on pull requests.
 - **Licenses:** an allowlist of permissive licenses only (MIT, Apache-2.0, BSD-*,
   ISC, Unicode-3.0, CC0-1.0, Zlib, BlueOak-1.0.0) plus **per-crate exceptions**
   (CeCILL-B for the sophia/HDT tree, AFL-3.0 for `ntriple`, MPL-2.0 for `resiter`,
@@ -63,7 +62,7 @@ can't parse the vendored `spargebra`, which needs `edition2024` / cargo >= 1.85)
   statement and the cargo-vet exemption in ONE change, which is what the `vex-deny-sync`
   gate requires. The gate re-flags any regression that reintroduces the crate.
 
-### The advisories PR-gate (GX-1 — closed)
+### The advisories gate (GX-1 — closed)
 `cargo deny check advisories` is **GATING** — `supply-chain.yml`'s
 `cargo-deny check (advisories) — GATING` step carries no `continue-on-error`
 (the file contains none). The CVSS-4.0 parse blocker that once forced
@@ -72,19 +71,19 @@ can't parse the vendored `spargebra`, which needs `edition2024` / cargo >= 1.85)
 `ignore` applied — is **resolved** (bead **sq-q8de**): cargo-deny >= 0.19 parses
 CVSS v4.0, so the DB loads and the `ignore` rules apply as intended. The policy
 is fail-closed (`deny.toml`: `yanked = "deny"`, advisories v2 ⇒ every unignored
-advisory fails), so a real vulnerability or a yanked crate blocks the PR. The
-daily watchdog (`dependency-monitoring.yml`) is **defence in depth**, not the
+advisory fails), so a real vulnerability or a yanked crate fails the run on
+`main`; it does not block a PR. The daily watchdog (`dependency-monitoring.yml`) is **defence in depth**, not the
 gate: it runs advisories-only off-peak and opens/updates a single idempotent
-`security:dependency-vuln` tracking issue for advisories disclosed *between* PRs
+`security:dependency-vuln` tracking issue for advisories disclosed *between* merges
 on an unchanged graph. When an auditor asks "is there PR-time vuln gating?", the
-honest answer is *yes* — cite that step.
+honest answer is *no*: it is found after the merge — cite that step.
 
 ### CycloneDX SBOM — `supply-chain.yml` `sbom` job
 `cargo cyclonedx --all --format json` emits one SBOM per workspace member plus an
-aggregate (`**/*.cdx.json`), uploaded as a CI **artifact**. Gaps the `sbom`/`cra`
-engineers must close (GX-2): there is **no checked-in / per-release SBOM** and
-**no VEX** yet. CRA/SBOM want a *published, per-release* SBOM with VEX to justify
-non-applicable advisories. Map the SBOM to the **NTIA minimum elements**
+aggregate (`**/*.cdx.json`), uploaded as a CI **artifact**. `scripts/gen-sbom-vex.sh`
+(`release.yml#sbom`) makes the per-release SBOMs and a version-stamped copy of the
+checked-in VEX, `supply-chain/vex.cdx.json` (GX-2, closed). The VEX has one statement
+for each `deny.toml` ignore; `scripts/check-vex-deny-drift.py` checks that. Map the SBOM to the **NTIA minimum elements**
 (supplier, component name, version, unique identifier/PURL, dependency
 relationship, author, timestamp) when scoring.
 
@@ -102,7 +101,7 @@ relationship, author, timestamp) when scoring.
   never inflate to L3.
 
 ### OpenSSF Scorecard — `scorecard.yml`
-Runs on push-to-main + weekly; `publish_results: true` uploads to the public
+Runs weekly; `publish_results: true` uploads to the public
 OpenSSF dashboard (required for the Scorecard badge) and to code-scanning (SARIF).
 Gaps for the `openssf` worktree: the **Best-Practices (bestpractices.dev / CII)**
 questionnaire isn't filled (GX-4), and there's no `.well-known/security.txt`
@@ -118,8 +117,8 @@ questionnaire isn't filled (GX-4), and there's no `.well-known/security.txt`
    the provenance attestation + the honest level statement; SSDF → map PO/PS/PW/RV
    to these tools; CRA → SBOM + coordinated-disclosure discoverability +
    security-update channel; OpenSSF → Scorecard score + Best-Practices badge.
-4. **Honesty contract.** Never let a control table launder a gap (the missing
-   per-release SBOM/VEX, the SLSA-L2-not-L3 reality) into a "done". Record each
+4. **Honesty contract.** Never let a control table launder a gap (release
+   evidence that has not run yet, the SLSA-L2-not-L3 reality) into a "done". Record each
    gap as a bead, not a silent pass.
 
 ## Local commands

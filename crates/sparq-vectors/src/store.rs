@@ -207,16 +207,19 @@ impl AlignedBytes {
         // ceil(len / 4) words; the final word is zero-padded.
         let words = vec![0u32; len.div_ceil(4)];
         let mut ab = AlignedBytes { words, len };
-        // SAFETY: `words` holds at least `len` bytes (rounded up to a word) and is u32-aligned
-        // (≥ align(u8)); the destination region is exclusively owned here.
-        let dst =
-            unsafe { std::slice::from_raw_parts_mut(ab.words.as_mut_ptr() as *mut u8, len) };
-        dst.copy_from_slice(bytes);
+        ab.as_bytes_mut().copy_from_slice(bytes);
         ab
     }
 
+    fn as_bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: `words` holds at least `len` initialized bytes (rounded up to a word) and is
+        // u32-aligned (≥ align(u8)); `&mut self` borrows the region exclusively, and every bit
+        // pattern written through it is a valid u32.
+        unsafe { std::slice::from_raw_parts_mut(self.words.as_mut_ptr() as *mut u8, self.len) }
+    }
+
     fn as_bytes(&self) -> &[u8] {
-        // SAFETY: `words` is u32-aligned and holds ≥ `len` initialized bytes (the copy above);
+        // SAFETY: `words` is u32-aligned and holds ≥ `len` initialized bytes (zeroed when allocated);
         // f32/u8 reads of this region are in bounds. The base is 4-byte aligned by construction.
         unsafe { std::slice::from_raw_parts(self.words.as_ptr() as *const u8, self.len) }
     }
@@ -447,6 +450,12 @@ impl VectorStore {
     /// On a big-endian host, complete little-endian validation happens first; the file is then
     /// copied into aligned owned storage and only the dense f32 words are byte-swapped for native
     /// reads. The header, provenance/metadata blocks, and index remain canonical little-endian.
+    ///
+    /// **A successful open says the file is well-formed, not who wrote it.** Every byte is the
+    /// author's choice, the vectors and the graph fingerprint alike, so a store written to mislead
+    /// opens and passes [`check_graph`](Self::check_graph). Open only files whose author you
+    /// trust. Where someone else can write to the storage or network a trusted author's file comes
+    /// through, use `open_authenticated` (the `authenticated` feature).
     pub fn open<P: AsRef<Path>>(path: P) -> Result<VectorStore, String> {
         let path = path.as_ref();
         let backing = open_backing(path)?;
@@ -458,7 +467,8 @@ impl VectorStore {
     /// by the caller). Validation is identical to [`open`](Self::open); reads borrow the aligned
     /// owned buffer instead of a memory map. On big-endian hosts, only the validated dense f32 words
     /// are byte-swapped for native reads. The handle is read-only (`put`/`finalize` behave as on any
-    /// opened store).
+    /// opened store). As with [`open`](Self::open), success is no evidence of who wrote the bytes;
+    /// see `open_from_bytes_authenticated` (the `authenticated` feature).
     pub fn open_from_bytes(bytes: Vec<u8>) -> Result<VectorStore, String> {
         // Copy into a 4-byte-aligned backing so the read-phase f32 casts are aligned
         // (a plain Vec<u8> is alignment 1 — casting its slices to &[f32] is UB). Review 1874.
@@ -917,6 +927,9 @@ impl VectorStore {
     /// mismatch means a query would silently resolve to the WRONG vectors. A legacy version-1 file
     /// (no stored fingerprint) also errors, as "unverifiable" rather than silently passing.
     ///
+    /// This catches accidents (a stale or mixed-up store), not forgery: the stored fingerprint is a
+    /// plain header field that whoever wrote the file chose.
+    ///
     /// Call this once after [`open`](Self::open) (it is O(dict_len), not per-query) before issuing
     /// `get`/`nearest_term` against `graph`. The term-by-query entry points
     /// ([`crate::ann::nearest_term_exact_checked`], `DiskAnnIndex::nearest_term_checked`) run it.
@@ -1065,6 +1078,9 @@ impl VectorStore {
         unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const f32, self.dim) }
     }
 }
+
+#[cfg(feature = "authenticated")]
+mod authenticated;
 
 // (sq-pi44) The incremental delta layer: add / remove / update against a finalized store
 // plus `compact`. Gated behind the opt-in `delta` feature so the default build carries no delta
@@ -1285,25 +1301,7 @@ impl VectorStore {
             Some(d) => d.to_bytes(self.dim),
             None => crate::delta::VectorDelta::new(self.fingerprint).to_bytes(self.dim),
         };
-        let tmp = {
-            let mut p = path.as_os_str().to_os_string();
-            p.push("-tmp");
-            PathBuf::from(p)
-        };
-        // Write the full sidecar to the tmp path, fsync it, then atomically rename it over the
-        // final path. On any error the partial tmp is removed so a live `.spqd` is never replaced
-        // by a half-written one.
-        let write_tmp = || -> std::io::Result<()> {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-            drop(f);
-            std::fs::rename(&tmp, path)
-        };
-        write_tmp().map_err(|e| {
-            std::fs::remove_file(&tmp).ok();
-            format!("save_delta {}: {e}", path.display())
-        })
+        write_atomically(path, &bytes).map_err(|e| format!("save_delta {}: {e}", path.display()))
     }
 
     /// (sq-7e50) Whether a persisted `.spqd` delta sidecar exists at
@@ -1365,6 +1363,27 @@ impl VectorStore {
             .map_err(|e| format!("{}: {e}", delta_path.display()))?;
         Ok(store)
     }
+}
+
+/// Writes a sidecar in full to `path` + `-tmp`, fsyncs it, then atomically renames it over `path`.
+/// On any error the partial tmp is removed, so a live sidecar is never replaced by a half-written
+/// one.
+#[cfg(any(feature = "authenticated", feature = "delta"))]
+fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push("-tmp");
+    let tmp = PathBuf::from(tmp);
+    let write_tmp = || -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        #[allow(clippy::drop_non_drop)] // `File` has no `Drop` impl on wasm32
+        drop(f);
+        std::fs::rename(&tmp, path)
+    };
+    write_tmp().inspect_err(|_| {
+        std::fs::remove_file(&tmp).ok();
+    })
 }
 
 /// (sq-pi44) A one-line description of a delta/store generation for the mismatch error.
@@ -1671,14 +1690,20 @@ impl StreamingWriter {
 //     and exact-size checks, and at least one trip of the ascending-id / in-range-slot
 //     index loop).
 //
-// UNTESTED-HERE: Kani is almost certainly NOT installed in the authoring environment, so
-// this harness has NOT been run; it is written against Kani's documented API
-// (`kani::any()`, `kani::assume()`, `#[kani::proof]`, `#[kani::unwind]`) and is VALIDATED ON
-// THE FIRST CI RUN of the `kani` lane (.github/workflows/kani.yml). It is `#[cfg(kani)]`, so
-// the normal `cargo build`/`clippy`/`test` never compile it and the crate is unaffected.
+// WHAT THE PROOFS REPLACE: three callees are stubbed, because unrolling them exhausts a hosted
+// runner's memory before the validator itself is reached. Each stub returns every result shape
+// the validator can observe, and none of them hides a slice or an arithmetic step made here:
+//   * `format!` returns an empty message (error text formatting is outside the claim);
+//   * `EmbeddingProvenance::from_bytes` and `Fingerprint::from_bytes_opt` return any verdict.
+//     Their own proofs are in `spqv_provenance.rs` and `fingerprint.rs`, and the stubs assert
+//     that the length passed is one those proofs cover.
+// The bound left over is the index loop; Kani checks every unwinding bound, so one that is too
+// small fails the proof instead of shrinking the domain.
 #[cfg(kani)]
-mod kani_proofs {
+pub(crate) mod kani_proofs {
+    extern crate alloc; // names `alloc::fmt::format`, what `format!` calls, for the stubs
     use super::*;
+    use crate::spqv_provenance::{Metric, Normalization};
 
     /// The header is the smallest valid `.spqv` prefix; pick a symbolic buffer a little
     /// larger so the harness can also build a well-formed one-entry store (header + one
@@ -1686,62 +1711,70 @@ mod kani_proofs {
     /// not only the early-return header checks. Kept small so model checking terminates.
     const MAX_LEN: usize = HEADER_LEN + 32;
 
+    pub(crate) fn no_format(_: std::fmt::Arguments<'_>) -> String {
+        String::new()
+    }
+
+    fn any_fingerprint(bytes: &[u8]) -> Option<Fingerprint> {
+        assert!(bytes.len() == FINGERPRINT_LEN);
+        let fingerprint = Fingerprint { dict_len: 0, triple_count: 0, content_hash: 0 };
+        kani::any::<bool>().then_some(fingerprint)
+    }
+
+    fn any_provenance(bytes: &[u8]) -> Result<EmbeddingProvenance, String> {
+        assert!(bytes.len() <= crate::spqv_provenance::kani_proofs::MAX_LEN);
+        if kani::any() {
+            return Err(String::new());
+        }
+        Ok(EmbeddingProvenance {
+            model_id: String::new(),
+            model_version: String::new(),
+            content_version: String::new(),
+            metric: Metric::Cosine,
+            normalization: Normalization::None,
+            verbalization: String::new(),
+            reserved: Vec::new(),
+        })
+    }
+
+    fn unreachable_provenance(_: &[u8]) -> Result<EmbeddingProvenance, String> {
+        unreachable!("a version-2 file has no provenance block")
+    }
+
     /// PROPERTY: `open_from_bytes` (hence the shared `open_validated` validator) never
     /// panics, never reads out of bounds, and never triggers UB for ANY byte buffer up to
     /// `MAX_LEN` bytes — it always returns cleanly (`Ok` for a well-formed buffer, `Err` for
-    /// every malformed one). Kani explores all such buffers symbolically. The success path
-    /// of `open_from_bytes` does an aligned-copy + the full validation; the failure path is a
-    /// plain `Err`. Neither may abort.
+    /// every malformed one). The success path of `open_from_bytes` does an aligned copy plus
+    /// the full validation; the failure path is a plain `Err`. Neither may abort.
     #[kani::proof]
-    // (sq-kycq5) Loop census for this harness: the setup loop `for b in
-    // bytes.iter_mut()` runs up to `len` times where `len <= MAX_LEN`; the
-    // `AlignedBytes::from_vec` aligned copy covers the same `len` bytes; the fingerprint
-    // scan in `Fingerprint::from_bytes_opt` covers FINGERPRINT_LEN = 24 bytes; and the
-    // index-validation loop `for i in 0..count` runs at most 2 times within MAX_LEN = 88
-    // (a dim=1 count=2 store needs 56 + 8 + 16 = 80 bytes; count=3 needs 92 > 88).
-    // All loops are bounded by MAX_LEN = HEADER_LEN + 32 = 56 + 32 = 88.
-    // Therefore the required unwind bound is MAX_LEN + 1 = 89. The previous bound of 40
-    // was LESS than MAX_LEN (40 < 88) and its comment "// > MAX_LEN" was factually wrong;
-    // that bound fired an unwinding assertion in the nightly Kani lane (an INCOMPLETE proof,
-    // not a counterexample). See the sq-gnvfc fix for the sibling harness for the same
-    // pattern. NOTE: raising the bound may make this harness slower (more unwinding steps);
-    // that is acceptable — the lane's per-harness timeout keeps it visible, and an honest
-    // timeout beats a false incomplete proof.
-    #[kani::unwind(89)] // MAX_LEN + 1 = 88 + 1; bounds every loop in the harness cone
+    #[kani::stub(alloc::fmt::format, no_format)]
+    #[kani::stub(EmbeddingProvenance::from_bytes, any_provenance)]
+    #[kani::stub(Fingerprint::from_bytes_opt, any_fingerprint)]
+    // The index loop is the longest: a version-1 body of MAX_LEN - 32 = 56 bytes holds at most
+    // four 12-byte (dim = 1) entries. The 4-byte magic comparison needs five steps.
+    #[kani::unwind(6)]
     fn open_from_bytes_never_panics() {
-        // A symbolic length in `0..=MAX_LEN`, then a symbolic buffer of that length.
+        let buf: [u8; MAX_LEN] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= MAX_LEN);
-        let mut bytes = vec![0u8; len];
-        for b in bytes.iter_mut() {
-            *b = kani::any();
-        }
-        // The property is simply: this call returns (it must not panic / OOB / UB). We do
-        // not constrain the result — both `Ok` and `Err` are correct outcomes; the harness
-        // proves the validator is TOTAL over the bounded input domain.
-        let _ = VectorStore::open_from_bytes(bytes);
+        // We do not constrain the result — both `Ok` and `Err` are correct outcomes; the
+        // harness proves the validator is TOTAL over the bounded input domain.
+        let _ = VectorStore::open_from_bytes(buf[..len].to_vec());
     }
 
     /// PROPERTY (focused): a buffer that already carries the magic + version-2 tag still
-    /// never panics in the size-arithmetic + index-validation tail. Fixing the prefix
-    /// shrinks the symbolic surface so Kani spends its budget on the arithmetic/loop logic
-    /// (the part the corpus is least likely to have exhausted) rather than on the magic byte.
+    /// never panics in the size-arithmetic + index-validation tail, and never reaches the
+    /// provenance parser. The rest of the header (dim, count, fingerprint) and the body stay
+    /// symbolic.
     #[kani::proof]
-    // (sq-gnvfc) The harness buffer is HEADER_LEN + 16 = 72 concrete bytes. The
-    // setup loop `bytes[8..].iter_mut()` runs 64 iterations, and every other per-element pass
-    // over the full 72-byte buffer (aligned copy, the fingerprint scan, the index loop) needs
-    // at most 72 steps; 73 > 72 bounds them all. The old bound of 40 < 64 fired an unwinding
-    // assertion (an INCOMPLETE proof, not a counterexample) on the setup loop.
-    #[kani::unwind(73)]
+    #[kani::stub(alloc::fmt::format, no_format)]
+    #[kani::stub(EmbeddingProvenance::from_bytes, unreachable_provenance)]
+    #[kani::stub(Fingerprint::from_bytes_opt, any_fingerprint)]
+    #[kani::unwind(6)]
     fn open_validated_v2_tail_never_panics() {
-        let mut bytes = vec![0u8; HEADER_LEN + 16];
+        let mut bytes = kani::any::<[u8; HEADER_LEN + 16]>().to_vec();
         bytes[0..4].copy_from_slice(&SPQV_MAGIC);
         bytes[4..8].copy_from_slice(&2u32.to_le_bytes()); // version 2
-        // dim and count are symbolic so the checked-overflow + size-mismatch + index loop
-        // are all exercised; the fingerprint block and the trailing bytes stay symbolic too.
-        for b in bytes[8..].iter_mut() {
-            *b = kani::any();
-        }
         let _ = VectorStore::open_from_bytes(bytes);
     }
 
@@ -1753,14 +1786,10 @@ mod kani_proofs {
     // size / fingerprint validation) is unreachable within `MAX_LEN` and every in-domain
     // buffer is rejected at the first size check.
     //
-    // The self-check is split in two because a `#[kani::proof]` form of the accept-path pin
-    // does NOT terminate practically under Kani 0.67 (measured locally: > 20 min, dominated by
-    // CBMC's memory-model churn in the `AlignedBytes` raw-pointer copy + the error-arm
-    // `format!`/alloc machinery — the same cost class that keeps the two totality harnesses
-    // above over the nightly lane's per-harness budget). Splitting loses nothing: the input is
-    // fully CONCRETE, so native execution checks the identical property, and the buffer lies
-    // INSIDE the symbolic harnesses' domain, so their (eventual) no-panic/no-UB verdict covers
-    // it symbolically too.
+    // The self-check is split in two so that the accept path runs through the real, unstubbed
+    // callees. Splitting loses nothing: the input is fully CONCRETE, so native execution checks
+    // the identical property, and the buffer lies INSIDE the symbolic harnesses' domain, so
+    // their no-panic/no-UB verdict covers it symbolically too.
     //
     //   part 1 (here, compile-time, evaluated whenever Kani builds this crate): the bounded
     //   domain is big enough to CONTAIN a well-formed store — `MAX_LEN >= HEADER_LEN`. A

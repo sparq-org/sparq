@@ -14,9 +14,8 @@
 //   §1.3  Stable selectors: getByRole / data-* / aria-label — never Tailwind classes.
 //   §1.7  Never assert a timing value (the WASM instantiate timeout is a BOUND, not a result).
 //
-// WASM PREREQ. The hero runner loads the lean wasm bundle from `public/wasm/`. The light
-// site-e2e CI lane has no Rust toolchain, so this whole file SKIPS when the bundle is absent
-// (the shared wasm-gated posture — see a11y.spec.ts). Run locally:
+// WASM PREREQ. The hero runner loads the wasm bundle from `public/wasm/`, so this whole file SKIPS
+// when the bundle is absent (the shared wasm-gated posture — see a11y.spec.ts). Run locally:
 //   (cd ../js && npm run build:wasm) && npm run sync-wasm \
 //     && npx playwright install chromium && npm run test:e2e -- home-runner.spec.ts
 import { test, expect, BasePage } from "./support";
@@ -25,14 +24,17 @@ import { type Locator } from "@playwright/test";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-// The lean wasm bundle the hero runner loads at runtime — gitignored, so its presence gates file.
+// The wasm bundle the hero runner loads at runtime — gitignored, so its presence gates file.
 const WASM_BUNDLE = fileURLToPath(
   new URL("../public/wasm/sparq_wasm_bg.wasm", import.meta.url),
 );
 test.skip(
   !existsSync(WASM_BUNDLE),
-  "lean wasm bundle absent — run `npm run sync-wasm` after `(cd ../js && npm run build:wasm)`",
+  "wasm bundle absent — run `npm run sync-wasm` after `(cd ../js && npm run build:wasm)`",
 );
+// The hard site-e2e lane (SPARQ_E2E_EXPORT) has a bundle too, but these journeys are still earning
+// promotion in the advisory site-e2e-hero lane (.github/E2E-GATING-POLICY.md).
+test.skip(!!process.env.SPARQ_E2E_EXPORT, "home-runner journeys run in the site-e2e-hero lane");
 
 // ── Custom Turtle for journey (c) ────────────────────────────────────────────────────────────
 // Two contributors with distinct names and line-counts chosen to NOT overlap with the default

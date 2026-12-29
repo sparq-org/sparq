@@ -1414,6 +1414,20 @@ fn compatibility_typings_need_their_companions() {
     }
     ok(":x a rdf:Property, owl:ObjectProperty .");
     ok(":A a rdfs:Class, owl:Class .");
+    // Beside the typing of a class expression, `rdfs:Class` is as redundant as beside a name's.
+    for expression in [
+        "a owl:Class , rdfs:Class ; owl:unionOf ( :B :C )",
+        "a owl:Restriction , rdfs:Class ; owl:onProperty :p ; owl:someValuesFrom :B",
+    ] {
+        let (_, _, onto) = ok(&with_decls(&format!(
+            ":A rdfs:subClassOf [ {expression} ] ."
+        )));
+        assert_eq!(logical(&onto).len(), 1, "{expression}");
+    }
+    // The approved W3C case `owl2-rl-anonymous-individual`, an OWL 2 DL ontology by its tags.
+    let body = with_decls("_:x a owl:NamedIndividual , :A .");
+    assert_eq!(logical(&ok(&body).2).len(), 1);
+    assert_eq!(violations(&body), []);
     ok(&with_decls(
         ":A owl:equivalentClass [ a owl:Class ; owl:unionOf _:l ] . _:l a rdf:List ; rdf:first :B ; rdf:rest ( :C ) .",
     ));
@@ -1628,5 +1642,32 @@ fn regularity_does_not_order_hierarchy_edges() {
     assert!(
         v.contains(&ViolationKind::IrregularPropertyHierarchy),
         "{v:?}"
+    );
+}
+
+/// A nested expression that nothing shares is not kept: only copies of a shared part count
+/// towards the limit, and a chain above a large shared part does not multiply it.
+#[test]
+fn a_chain_above_shared_parts_costs_only_the_shared_parts() {
+    let body = |restrictions: usize, unions: usize| {
+        let mut body =
+            String::from(":r a owl:ObjectProperty . :B a owl:Class . :A rdfs:subClassOf _:n0 .");
+        let last = restrictions + unions;
+        for i in 0..last {
+            let next = i + 1;
+            body.push_str(&if i < restrictions {
+                format!("_:n{i} a owl:Restriction ; owl:onProperty :r ; owl:allValuesFrom _:n{next} .")
+            } else {
+                format!("_:n{i} a owl:Class ; owl:unionOf ( _:n{next} _:n{next} ) .")
+            });
+        }
+        body.push_str(&format!("_:n{last} a owl:Class ; owl:complementOf :B ."));
+        body
+    };
+    ok(&body(40, 16));
+    let (d, t) = parse(&body(40, 23));
+    assert_eq!(
+        extract(&d, &t).unwrap_err().kind,
+        ExtractErrorKind::Unsupported
     );
 }

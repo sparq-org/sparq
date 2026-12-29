@@ -59,10 +59,15 @@ use crate::exec::{
     apply_update_dataset, prepare_parsed, DatasetOverride, ParsedQuery, PrepareError, QueryForm,
     UpdateDatasetError, UsingOverride,
 };
+#[cfg(feature = "http2")]
+use crate::client_progress::SocketProgress;
+use crate::client_progress::{ClientProgress, ObservedStream};
 use crate::negotiate::{
     negotiate_graph, negotiate_graph_or_406, negotiate_or_406, Format, GraphFormat,
 };
 use crate::results;
+use crate::slow_query::{Held, Queued, SlowQueries, Timer};
+use crate::stream_pin::{PinnedSender, StalePins, StreamPin};
 
 // ---------------------------------------------------------------------------
 // SPARQL extension functions (opt-in `geo` cargo feature)
@@ -273,6 +278,24 @@ pub struct ServerConfig {
     pub max_body_bytes: usize,
     /// Maximum in-flight requests; excess requests are shed with 429.
     pub max_concurrent: usize,
+    /// How many streamed JSON SELECTs may stay paused for longer than
+    /// [`stale_stream_timeout`](Self::stale_stream_timeout). `0` allows none. Default 4.
+    pub max_stale_streams: usize,
+    /// How long the client of a streamed JSON SELECT may accept no bytes while its stream is all
+    /// that keeps a superseded store generation in memory. Default 60 seconds; `None` never cuts
+    /// a client off for this.
+    ///
+    /// It matters only when the store is written during the response and the rest of the result
+    /// is too large to buffer (8 MiB, or `max_query_bytes` if smaller). Any bytes the client's
+    /// system acknowledges restart the time, so a client that keeps accepting them is never cut
+    /// off, however slow.
+    /// A client that pauses for longer needs one of the
+    /// [`max_stale_streams`](Self::max_stale_streams) permits until it reads again; without one
+    /// its response is truncated with reason `snapshot-pressure`.
+    ///
+    /// The cost is memory: a slow client that keeps reading holds its generation until its
+    /// result is evaluated or `query_timeout` ends it.
+    pub stale_stream_timeout: Option<Duration>,
     /// (sq-2gqr) **Slow-loris guard — connection header-read deadline.** The maximum
     /// time a freshly-accepted HTTP/1 connection may take to transmit its COMPLETE request-header
     /// block. A client that dribbles headers byte-by-byte (the classic slow-loris) otherwise holds
@@ -520,6 +543,11 @@ pub struct ServerConfig {
     /// this field is still present (so the config shape is stable) but inert: no
     /// federation code is compiled and a SERVICE clause errors at execution as before.
     pub service_allow: crate::service_config::ServiceAllowlist,
+    /// The JSON-LD contexts and frames a request may name in a `Link` header, by IRI
+    /// (`--jsonld-document`). Empty by default: a request that names one is then a `400`.
+    /// The server never fetches a context.
+    #[cfg(feature = "jsonld")]
+    pub jsonld_documents: crate::jsonld::JsonLdDocuments,
     /// (sq-9xoh) OPTIONAL per-request SERVICE egress allowlist override hook for
     /// multi-tenant / gateway deployments. The operator installs ONE static allowlist in
     /// [`service_allow`](Self::service_allow); a gateway in front of many tenants may instead want
@@ -632,11 +660,12 @@ pub struct ServerConfig {
     /// store, so the endpoint is gated by the read auth.
     #[cfg(feature = "facets")]
     pub facets: bool,
-    /// (sq-lsp7k.9.3) OPT-IN prefix-completion endpoint. When `true`, the server
-    /// serves `GET /complete?q=<prefix>&limit=<k>` from a `sparq_text::CompletionIndex` built
-    /// against one pinned graph generation. The index is cached in [`AppState`] and rebuilt on
-    /// the blocking pool when a later published generation makes it stale. Results are capped at
-    /// 100 candidates. `false` (the default) leaves the endpoint off: `/complete` is `404`.
+    /// (sq-lsp7k.9.3) OPT-IN completion endpoint. When `true`, the server serves
+    /// `GET /complete?q=<text>` from a `sparq_text::CompletionIndex` of the default graph in one
+    /// pinned generation. The index is cached in [`AppState`] and rebuilt on the blocking pool
+    /// by the first request after a write. Results are capped at 100 candidates. It cannot apply
+    /// per-user graph permissions, so it answers `403` when `solid_authz` is also set. `false`
+    /// (the default) leaves the endpoint off: `/complete` is `404`.
     ///
     /// This field exists only with the `complete` cargo feature. A build without that feature
     /// compiles no completion route, cache, or `sparq-text` dependency and pays zero cost. Set by
@@ -907,6 +936,9 @@ impl Default for ServerConfig {
             adaptive_commit: true,
             max_body_bytes: 1024 * 1024, // 1 MiB
             max_concurrent: 32,
+            // #3119: as many again as the generations the ring keeps for itself.
+            max_stale_streams: sparq_serve::DEFAULT_RETAIN,
+            stale_stream_timeout: Some(Duration::from_secs(60)),
             // sq-2gqr: a 15s header-read deadline closes the slow-loris hole ON by
             // default. `axum::serve` configures hyper's auto-Builder WITHOUT a timer, so hyper's
             // own 30s header_read_timeout default is inert (it requires a Timer) — meaning the
@@ -961,6 +993,8 @@ impl Default for ServerConfig {
             auth_token_read: false,
             // sq-4w18: safe default — empty allowlist = deny ALL SERVICE.
             service_allow: crate::service_config::ServiceAllowlist::default(),
+            #[cfg(feature = "jsonld")]
+            jsonld_documents: crate::jsonld::JsonLdDocuments::default(),
             // sq-9xoh: no per-request override by default — every request uses the
             // single static `service_allow`, exactly as before this hook existed.
             #[cfg(feature = "service")]
@@ -1146,6 +1180,8 @@ impl ServerConfig {
     /// writer-side WHERE deadline that bounds writer-queue head-of-line blocking from a slow
     /// UPDATE; seconds, `0`/unset disables — the update WHERE budget is then the plain
     /// `query_timeout`), `SPARQ_MAX_BODY_BYTES`, `SPARQ_MAX_CONCURRENT`,
+    /// `SPARQ_MAX_STALE_STREAMS`, `SPARQ_STALE_STREAM_TIMEOUT` (seconds; `0` disables,
+    /// default 60),
     /// `SPARQ_HEADER_READ_TIMEOUT` (sq-2gqr: the slow-loris connection header-read
     /// deadline in seconds; `0` disables, default 15),
     /// `SPARQ_BODY_READ_TIMEOUT` (sq-lodb: the slow-body request-body read/idle
@@ -1186,6 +1222,12 @@ impl ServerConfig {
         }
         if let Some(n) = env_parse::<usize>("SPARQ_MAX_CONCURRENT") {
             cfg.max_concurrent = n.max(1);
+        }
+        if let Some(n) = env_parse::<usize>("SPARQ_MAX_STALE_STREAMS") {
+            cfg.max_stale_streams = n;
+        }
+        if let Some(secs) = env_parse::<u64>("SPARQ_STALE_STREAM_TIMEOUT") {
+            cfg.stale_stream_timeout = (secs > 0).then(|| Duration::from_secs(secs));
         }
         // sq-2gqr: slow-loris header-read deadline (seconds); `0` disables it (an
         // unbounded header read, the pre-fix behaviour), anything else sets the deadline.
@@ -1919,8 +1961,8 @@ pub(crate) const TIMEOUT_GRACE: Duration = Duration::from_secs(2);
 
 /// A request's pinned generation: holding this `Arc` keeps the generation's immutable
 /// snapshot alive no matter how far the writer publishes past it. Pinned ONCE per
-/// request and kept for the lifetime of response production (streamed bodies included —
-/// see `chunked_response`), so every response is snapshot-consistent with its start.
+/// request and kept until the result no longer needs the store, so every response (streamed
+/// bodies included) is snapshot-consistent with its start.
 pub type PinnedGen = Arc<Generation<Graph>>;
 
 /// The catch-all pod: the visibility scope every query implicitly reads, and the
@@ -2126,6 +2168,10 @@ struct ServerApplier {
     /// applier has no extra field and the write path is byte-identical to before.
     #[cfg(feature = "query-registry")]
     running_queries: Arc<QueryRegistry>,
+    /// The [`AppState`]'s slow-query log.
+    slow_queries: SlowQueries,
+    /// The slow updates of this batch, recorded when it is sealed: a replay repeats them.
+    slow_batch: Vec<Held>,
 }
 
 /// (sq-7cxr, gh-44) The writer-thread-owned durable store: the on-disk [`Graph`]
@@ -2224,6 +2270,8 @@ impl ServerApplier {
             durable: None,
             #[cfg(feature = "query-registry")]
             running_queries: Arc::new(QueryRegistry::default()),
+            slow_queries: SlowQueries::default(),
+            slow_batch: Vec::new(),
         }
     }
 
@@ -2237,6 +2285,11 @@ impl ServerApplier {
         self
     }
 
+    fn with_slow_queries(mut self, log: SlowQueries) -> Self {
+        self.slow_queries = log;
+        self
+    }
+
     /// (sq-7cxr, gh-44) An applier whose committed batches are also mirrored to
     /// `graph` — a directory-backed [`Graph`] opened/created at `--persist <DIR>`. Every
     /// committed batch is re-applied to it WAL-durably in [`seal`] before publish.
@@ -2247,6 +2300,8 @@ impl ServerApplier {
             durable: Some(DurableStore::new(graph)),
             #[cfg(feature = "query-registry")]
             running_queries: Arc::new(QueryRegistry::default()),
+            slow_queries: SlowQueries::default(),
+            slow_batch: Vec::new(),
         }
     }
 }
@@ -2263,6 +2318,7 @@ impl ApplyUpdates for ServerApplier {
         if let Some(d) = &mut self.durable {
             d.batch.clear();
         }
+        self.slow_batch.clear();
         with_engine_scope(&self.config, || self.inner.fork(base))
     }
 
@@ -2294,6 +2350,8 @@ impl ApplyUpdates for ServerApplier {
         };
         #[cfg(not(feature = "query-registry"))]
         let budget = update_budget(&self.config);
+        // Records on drop: a failed update is not replayed.
+        let slow = self.slow_queries.get().map(|log| log.time_update(update));
         // (Copilot PR#80) When mirroring durably, CAPTURE the resolved effect log of
         // the in-memory application so the durable graph can replay the EXACT committed delta —
         // never re-executing the (possibly non-deterministic / side-effecting) update text. With
@@ -2343,10 +2401,12 @@ impl ApplyUpdates for ServerApplier {
                 return Err(format!("{SHACL_GUARD_REJECTED_PREFIX}{}", shacl_report_to_json(&report)));
             }
         }
+        self.slow_batch.extend(slow.and_then(Timer::hold));
         Ok(())
     }
 
     fn seal(&mut self, working: Graph) -> Result<Graph, String> {
+        self.slow_batch.drain(..).for_each(Held::record);
         // (sq-7cxr, gh-44) Persist the committed batch to the durable graph BEFORE
         // returning — `seal` runs on the writer thread immediately before `publish`, so the
         // batch is WAL-durable (fsync'd by `Graph::apply_delta`) before the generation is
@@ -2622,6 +2682,13 @@ fn spawn_server_writer(
     Arc::new(Writer::spawn(ring, applier, config))
 }
 
+/// A handle on the ring that serves requests. Under `backup` it follows an online restore, and is
+/// weak so that a streaming worker cannot keep the writer, and its lock on a durable store, alive.
+#[cfg(not(feature = "backup"))]
+pub(crate) type ServingRing = Arc<GenerationRing<Graph>>;
+#[cfg(feature = "backup")]
+pub(crate) type ServingRing = std::sync::Weak<ArcSwap<ServingCore>>;
+
 #[derive(Clone)]
 pub struct AppState {
     /// The generation ring (Wave A1): lock-free `current()`, bounded retention.
@@ -2651,12 +2718,11 @@ pub struct AppState {
     pub(crate) subs: Arc<crate::subscriptions::SubscriptionCounters>,
     /// Prometheus metrics (T22), exposed at `GET /metrics`.
     metrics: Arc<crate::metrics::Metrics>,
-    /// (sq-lsp7k.9.3) Lazily-built prefix-completion index, paired with the immutable
-    /// graph generation it represents. A matching generation reuses the index; a newer pinned
-    /// generation rebuilds it on the blocking pool before replacing this entry. The whole cache
-    /// is feature-gated so the default AppState layout and request path remain unchanged.
+    /// Set by `with_slow_query_log`.
+    slow_queries: SlowQueries,
+    /// The completion index of the generation it was last asked for (see [`crate::complete`]).
     #[cfg(feature = "complete")]
-    completion_index: Arc<std::sync::RwLock<Option<(u64, sparq_text::CompletionIndex)>>>,
+    completions: Arc<crate::complete::CompletionCache>,
     /// (sq-gos8) The opt-in structured access-audit sink. `None` unless the operator
     /// configured one (`--access-audit` / `SPARQ_ACCESS_AUDIT`); shared across handlers.
     #[cfg(feature = "access-audit")]
@@ -2711,6 +2777,8 @@ pub struct AppState {
     /// the cap is on authorization builds in flight rather than per lane.
     #[cfg(feature = "solid-authz")]
     authz_build_pool: Arc<crate::solid_authz::AuthBuildPool>,
+    /// Limits on streamed SELECTs that keep a superseded generation alive for a slow client.
+    pub(crate) stale_pins: Arc<StalePins>,
     /// Admission control for streamed read bodies (SELECT JSON, CONSTRUCT / DESCRIBE)
     /// and authorization-query workers. The `concurrency_limit` layer releases its slot
     /// as soon as the handler returns the `Response`, but a streamed body's worker
@@ -3067,6 +3135,8 @@ impl AppState {
         // (sq-m9prn) Share the one registry with the writer thread.
         #[cfg(feature = "query-registry")]
         let applier = applier.with_registry(Arc::clone(&running_queries));
+        let slow_queries = SlowQueries::default();
+        let applier = applier.with_slow_queries(slow_queries.clone());
         // (sq-kqofk) Open the CDC state before spawning the writer so the append log can
         // be consumed into its commit hook. A corrupt log remains a clean startup failure.
         #[cfg(feature = "change-stream")]
@@ -3109,6 +3179,13 @@ impl AppState {
         let authz_build_concurrency = config.solid_authz_build_concurrency.max(1);
         #[cfg(feature = "solid-authz")]
         let authz_build_wait = config.solid_authz_build_wait;
+        #[cfg(feature = "backup")]
+        let core = Arc::new(ArcSwap::from_pointee(ServingCore { ring, writer }));
+        #[cfg(feature = "backup")]
+        let serving = Arc::downgrade(&core);
+        #[cfg(not(feature = "backup"))]
+        let serving = Arc::clone(&ring);
+        let stale_pins = Arc::new(StalePins::new(serving, &config));
         Ok(Self {
             #[cfg(feature = "templates")]
             templates,
@@ -3119,13 +3196,14 @@ impl AppState {
             #[cfg(not(feature = "backup"))]
             writer,
             #[cfg(feature = "backup")]
-            core: Arc::new(ArcSwap::from_pointee(ServingCore { ring, writer })),
+            core,
             config,
             commits: Arc::new(tokio::sync::watch::channel(0).0),
             subs: Arc::new(crate::subscriptions::SubscriptionCounters::default()),
             metrics: Arc::new(crate::metrics::Metrics::default()),
+            slow_queries,
             #[cfg(feature = "complete")]
-            completion_index: Arc::new(std::sync::RwLock::new(None)),
+            completions: Arc::default(),
             #[cfg(feature = "access-audit")]
             access_audit_sink,
             #[cfg(feature = "change-stream")]
@@ -3145,6 +3223,7 @@ impl AppState {
                 authz_build_concurrency,
                 authz_build_wait,
             )),
+            stale_pins,
             stream_workers: Arc::new(tokio::sync::Semaphore::new(stream_worker_cap)),
         })
     }
@@ -3165,6 +3244,28 @@ impl AppState {
     /// The server's Prometheus metrics (T22).
     pub(crate) fn metrics(&self) -> &crate::metrics::Metrics {
         &self.metrics
+    }
+
+    #[cfg(feature = "explain-json")]
+    pub(crate) fn slow_queries(&self) -> Option<&Arc<crate::slow_query::SlowQueryLog>> {
+        self.slow_queries.get()
+    }
+
+    /// Turns on the slow-query log: every query and update that takes at least `threshold` is
+    /// counted in `sparq_slow_queries_total`, and the slowest `capacity` of them (clamped to
+    /// 1 ..= 1024) are listed at the write-gated `GET /admin/slow-queries`, which is a 404
+    /// without this. The time is evaluation and serialisation: it leaves out the wait for a
+    /// worker or for the write queue, and the time a streamed response waits for its client.
+    /// Applies to every clone of this state; a second call changes nothing.
+    ///
+    /// An entry holds the query text and full plan labels only with
+    /// [`ServerConfig::redact_logs`] off; otherwise a length and fingerprint, and operator names.
+    #[cfg(feature = "explain-json")]
+    pub fn with_slow_query_log(self, threshold: Duration, capacity: usize) -> Self {
+        self.slow_queries.get_or_init(|| {
+            crate::slow_query::SlowQueryLog::new(threshold, capacity, self.config.redact_logs)
+        });
+        self
     }
 
     /// (sq-t1isr) Test-only: returns the current count of registered queries.
@@ -3267,6 +3368,11 @@ impl AppState {
         self.ring().current()
     }
 
+    #[cfg(feature = "complete")]
+    pub(crate) fn completions(&self) -> &crate::complete::CompletionCache {
+        &self.completions
+    }
+
     /// Pins the serving lineage and its generation together for authorization caching.
     #[cfg(all(feature = "solid-authz", feature = "backup"))]
     pub(crate) fn authz_core(&self) -> Arc<ServingCore> {
@@ -3290,7 +3396,7 @@ impl AppState {
     /// the default accessor a zero-cost field borrow.
     #[cfg(not(feature = "backup"))]
     #[inline(always)]
-    fn ring(&self) -> &GenerationRing<Graph> {
+    pub(crate) fn ring(&self) -> &GenerationRing<Graph> {
         &self.ring
     }
 
@@ -3300,7 +3406,7 @@ impl AppState {
     /// opt-in path.
     #[cfg(feature = "backup")]
     #[inline(always)]
-    fn ring(&self) -> Arc<GenerationRing<Graph>> {
+    pub(crate) fn ring(&self) -> Arc<GenerationRing<Graph>> {
         self.core.load().ring.clone()
     }
 
@@ -3554,6 +3660,7 @@ impl AppState {
         // registry the HTTP handlers read, so an update on a restored core is still visible.
         #[cfg(feature = "query-registry")]
         let applier = applier.with_registry(Arc::clone(&self.running_queries));
+        let applier = applier.with_slow_queries(self.slow_queries.clone());
         // (sq-kqofk) A restored writer retains the same single CDC hook. The hook's
         // same-lineage guard reports the documented restore discontinuity instead of diffing it.
         let writer = spawn_server_writer(
@@ -3585,16 +3692,9 @@ impl AppState {
                 }
             }
         }
-        // sq-lsp7k.9.3: a restored ring restarts at generation zero. Clear a cached
-        // generation-zero index from the prior lineage so equality on the numeric generation
-        // cannot reuse completion data from the replaced graph.
+        // Release the replaced graph's index without waiting for another request.
         #[cfg(feature = "complete")]
-        {
-            *self
-                .completion_index
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        }
+        self.completions.clear();
         // Advance the commit watch so active subscriptions re-evaluate against the restored store.
         let restored_gen = self.current().number();
         self.commits.send_replace(restored_gen);
@@ -3754,6 +3854,12 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/compact", post(admin_compact))
         // Prometheus metrics (T22).
         .route("/metrics", get(metrics_endpoint));
+    // The slow-query log. 404 unless a threshold is configured.
+    #[cfg(feature = "explain-json")]
+    let routes = routes.route(
+        "/admin/slow-queries",
+        get(crate::slow_query::list).delete(crate::slow_query::clear),
+    );
     // sq-o5bi: OPT-IN online consistent-snapshot backup/restore admin routes.
     // Compiled only with the `backup` feature; both are POST-only + WRITE/admin-gated.
     // `/admin/backup` streams a self-describing artifact of the live store WITHOUT stopping
@@ -3784,7 +3890,7 @@ pub fn router(state: AppState) -> Router {
     // generation-pinned index. Compiled only with `complete`; even then the handler returns 404
     // unless the runtime flag is set. GET is a READ and is gated by the read auth.
     #[cfg(feature = "complete")]
-    let routes = routes.route("/complete", get(complete_endpoint));
+    let routes = routes.route("/complete", get(crate::complete::complete_endpoint));
     // sq-bzh1 (epic sq-3183): OPT-IN Triple Pattern Fragments / LDF source endpoint.
     // Compiled only with the `tpf` feature; even then the handler refuses (404) unless the config
     // flag is set. READ-only — a GET (with HEAD) only. See [`crate::tpf`].
@@ -3922,7 +4028,10 @@ async fn metrics_endpoint(State(state): State<AppState>, headers: HeaderMap) -> 
     }
     let triples = state.current().snapshot().len();
     let subs = state.subs.active_count();
-    let body = state.metrics().render(subs, triples);
+    let mut body = state.metrics().render(subs, triples);
+    if let Some(log) = state.slow_queries.get() {
+        log.render_metrics(&mut body);
+    }
     text_response(
         StatusCode::OK,
         "text/plain; version=0.0.4; charset=utf-8",
@@ -4321,127 +4430,6 @@ async fn facets_endpoint(
             StatusCode::OK,
             "application/json; charset=utf-8",
             response.to_json(),
-            false,
-        )
-    });
-    await_worker(task, state.config()).await
-}
-
-#[cfg(feature = "complete")]
-const COMPLETION_DEFAULT_LIMIT: usize = 20;
-#[cfg(feature = "complete")]
-const COMPLETION_MAX_LIMIT: usize = 100;
-
-/// sq-lsp7k.9.3: stable wire names for `sparq_text::CandidateKind`.
-#[cfg(feature = "complete")]
-fn completion_kind_name(kind: sparq_text::CandidateKind) -> &'static str {
-    match kind {
-        sparq_text::CandidateKind::Iri => "iri",
-        sparq_text::CandidateKind::LocalName => "localName",
-        sparq_text::CandidateKind::Label(_) => "label",
-    }
-}
-
-/// sq-lsp7k.9.3: materialises completion candidates into the endpoint's compact JSON
-/// array. Entity ids are resolved through the same pinned snapshot dictionary that the index was
-/// built against; IRI terms use their raw IRI string, while the defensive non-IRI fallback uses
-/// the term's N-Triples display form.
-#[cfg(feature = "complete")]
-fn completion_json(
-    graph: &Graph,
-    index: &sparq_text::CompletionIndex,
-    prefix: &str,
-    limit: usize,
-) -> String {
-    let candidates: Vec<serde_json::Value> = index
-        .complete(prefix, limit, None)
-        .into_iter()
-        .map(|candidate| {
-            let term = graph.dict().term(candidate.id);
-            let iri = match &term {
-                oxrdf::Term::NamedNode(node) => node.as_str().to_string(),
-                _ => term.to_string(),
-            };
-            serde_json::json!({
-                "iri": iri,
-                "key": candidate.key,
-                "kind": completion_kind_name(candidate.kind),
-                "score": candidate.score,
-            })
-        })
-        .collect();
-    serde_json::to_string(&candidates).expect("completion candidates are JSON-serializable")
-}
-
-/// sq-lsp7k.9.3: `GET /complete?q=<prefix>&limit=<k>` — case-insensitive prefix
-/// completion over graph IRIs, local names, and `rdfs:label`/`skos:prefLabel` values.
-///
-/// The handler pins one immutable graph generation. A generation-matched AppState cache answers
-/// directly; otherwise `CompletionIndex::build` runs on the blocking pool and the resulting
-/// `(generation, index)` replaces the stale entry. Scores are intentionally `None` in v1 (wire
-/// score `0.0`); rank injection and incremental reconciliation are follow-ups. `limit` defaults to
-/// 20 and is capped at 100. Missing `q` or a malformed `limit` is `400`.
-///
-/// Double opt-in: the route is compiled only with `complete` and returns `404` unless
-/// [`ServerConfig::complete`] is set (`--complete` / `SPARQ_COMPLETE=1`). It is a read surface,
-/// so `--auth-token-read` applies.
-#[cfg(feature = "complete")]
-async fn complete_endpoint(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(params): Query<HashMap<String, String>>,
-) -> Response {
-    if !state.config().complete {
-        return json_error(StatusCode::NOT_FOUND, "not found");
-    }
-    if let Some(response) = auth_gate(state.config(), &headers, Operation::Read) {
-        return response;
-    }
-    let Some(prefix) = params.get("q").cloned() else {
-        return json_error(StatusCode::BAD_REQUEST, "missing 'q' parameter");
-    };
-    let limit = match params.get("limit") {
-        Some(raw) => match raw.parse::<usize>() {
-            Ok(limit) => limit.min(COMPLETION_MAX_LIMIT),
-            Err(_) => return json_error(StatusCode::BAD_REQUEST, "malformed completion limit"),
-        },
-        None => COMPLETION_DEFAULT_LIMIT,
-    };
-
-    let pin = state.current();
-    let generation = pin.number();
-    let cache = state.completion_index.clone();
-    let task = tokio::task::spawn_blocking(move || {
-        {
-            let cached = cache
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some((cached_generation, index)) = &*cached {
-                if *cached_generation == generation {
-                    return text_response(
-                        StatusCode::OK,
-                        "application/json; charset=utf-8",
-                        completion_json(pin.snapshot(), index, &prefix, limit),
-                        false,
-                    );
-                }
-            }
-        }
-
-        let rebuilt = sparq_text::CompletionIndex::build(pin.snapshot());
-        let body = completion_json(pin.snapshot(), &rebuilt, &prefix, limit);
-        let mut cached = cache
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Always replace a mismatched entry. Generations are monotonic within a ring, but an
-        // online restore starts a new lineage at zero; numeric ordering is therefore not a safe
-        // cross-lineage recency test. A racing older request can cause one extra rebuild, never a
-        // wrong response (each response uses its own pin).
-        *cached = Some((generation, rebuilt));
-        text_response(
-            StatusCode::OK,
-            "application/json; charset=utf-8",
-            body,
             false,
         )
     });
@@ -5391,6 +5379,7 @@ where
             }
         };
 
+        let (stream, socket) = ObservedStream::new(stream);
         let io = TokioIo::new(stream);
         // sq-lodb: apply the (optional) slow-body read/idle deadline around this
         // connection's clone of the router, then hand the composed tower service to hyper.
@@ -5398,6 +5387,7 @@ where
         let service = ServiceBuilder::new()
             .layer(Extension(ConnectInfo(remote)))
             .layer(body_timeout_layer.clone())
+            .map_response(move |response| ClientProgress::attach(response, &socket))
             .service(app.clone());
         let hyper_service = TowerToHyperService::new(service);
         let signal_tx = signal_tx.clone();
@@ -5559,6 +5549,7 @@ where
         let signal_tx = signal_tx.clone();
         let close_rx = close_tx.subscribe();
         let tls_acceptor = tls_acceptor.clone();
+        let (stream, socket) = ObservedStream::new(stream);
         tokio::spawn(async move {
             if let Some(acceptor) = tls_acceptor {
                 // A peer that never completes TLS must not prevent shutdown from draining. The
@@ -5574,8 +5565,7 @@ where
                     Ok(stream) => {
                         serve_auto_connection(
                             stream,
-                            remote,
-                            TransportScheme::Https,
+                            Peer { remote, transport: TransportScheme::Https, socket },
                             app,
                             header_read_timeout,
                             body_read_timeout,
@@ -5590,8 +5580,7 @@ where
             } else {
                 serve_auto_connection(
                     stream,
-                    remote,
-                    TransportScheme::Http,
+                    Peer { remote, transport: TransportScheme::Http, socket },
                     app,
                     header_read_timeout,
                     body_read_timeout,
@@ -5612,12 +5601,19 @@ where
     Ok(())
 }
 
+/// What [`serve_auto_connection`] tells the requests and responses of one connection about it.
+#[cfg(feature = "http2")]
+struct Peer {
+    remote: std::net::SocketAddr,
+    transport: TransportScheme,
+    socket: Arc<SocketProgress>,
+}
+
 /// sq-oprna.6: one auto-detected HTTP/1.1 or HTTP/2 connection.
 #[cfg(feature = "http2")]
 async fn serve_auto_connection<I>(
     stream: I,
-    remote: std::net::SocketAddr,
-    transport: TransportScheme,
+    Peer { remote, transport, socket }: Peer,
     app: Router,
     header_read_timeout: Option<Duration>,
     body_read_timeout: Option<Duration>,
@@ -5638,6 +5634,7 @@ async fn serve_auto_connection<I>(
         .layer(Extension(ConnectInfo(remote)))
         .layer(Extension(transport))
         .layer(body_timeout_layer)
+        .map_response(move |response| ClientProgress::attach(response, &socket))
         .service(app);
     let hyper_service = TowerToHyperService::new(service);
     let io = TokioIo::new(stream);
@@ -6930,6 +6927,11 @@ async fn run_query_pinned(
     // `service_allow` unless a per-request override hook is installed). Resolved here while the
     // request headers are still in scope, then moved into the per-form worker closure.
     let allow = config.resolve_service_allow(headers);
+    // Records on drop, so it also covers an answer returned below without a worker.
+    let mut slow = state
+        .slow_queries
+        .get()
+        .map(|log| log.time_query(sparql, prepared.query.query().dataset().is_some(), &gen));
 
     match prepared.form {
         QueryForm::Select | QueryForm::Ask => {
@@ -6964,8 +6966,9 @@ async fn run_query_pinned(
                 let Some(slot) = state.try_stream_worker() else {
                     return stream_workers_exhausted();
                 };
-                let held = StreamHeld { qr_guard, slot };
+                let mut held = StreamHeld { qr_guard, slot, slow: None };
                 if let Some(select) = select {
+                    held.slow = slow.map(Timer::hand_off);
                     return stream_select_rendered(gen, select, fmt, budget, allow, held, &config)
                         .await;
                 }
@@ -6979,7 +6982,9 @@ async fn run_query_pinned(
                     trailers_ok: client_accepts_trailers(headers),
                 };
                 let query = prepared.query;
-                return stream_select_json(gen, query, budget, shape, allow, held, &config).await;
+                held.slow = slow.map(Timer::hand_off);
+                let pin = StreamPin { gen, stale: Arc::clone(&state.stale_pins) };
+                return stream_select_json(pin, query, budget, shape, allow, held, &config).await;
             }
             let cfg = config.clone();
             let pquery = prepared.query;
@@ -6989,12 +6994,15 @@ async fn run_query_pinned(
                 None
             };
             let inline = small.is_some() || (is_ask && can_inline_ask(gen.snapshot(), &pquery));
+            // The inline case stays on the request's own timer.
+            let queued = if inline { None } else { slow.take().map(Timer::hand_off) };
             let execute = move || {
                 // Hold qr_guard alive for the duration of the engine call.
                 let _guard = qr_guard;
+                let _slow = queued.map(Queued::start);
                 with_engine_scope_allow(&allow, || {
                     if let Some(select) = select {
-                        render_select(&gen, &select, fmt, head_only, &budget, &cfg)
+                        render_select(gen.snapshot(), &select, fmt, head_only, &budget, &cfg)
                     } else {
                         let answer = match small {
                             Some(value) => Ok(value),
@@ -7038,6 +7046,10 @@ async fn run_query_pinned(
                 Ok(f) => f,
                 Err(_) => return not_acceptable_response(head_only),
             };
+            let output = match GraphOutput::resolve(gfmt, headers, &config).await {
+                Ok(output) => output,
+                Err(response) => return response,
+            };
             let query = prepared.runnable();
             // (sq-qsm5z) Register with the running-query registry.
             #[cfg(feature = "query-registry")]
@@ -7062,13 +7074,15 @@ async fn run_query_pinned(
                 let Some(slot) = state.try_stream_worker() else {
                     return stream_workers_exhausted();
                 };
-                let held = StreamHeld { qr_guard, slot };
-                return stream_graph_result(gen, query, gfmt, budget, allow, held, &config)
+                let held = StreamHeld { qr_guard, slot, slow: slow.map(Timer::hand_off) };
+                return stream_graph_result(gen, query, output, budget, allow, held, &config)
                     .await;
             }
             let cfg = config.clone();
+            let queued = slow.map(Timer::hand_off);
             let task = tokio::task::spawn_blocking(move || {
                 let _guard = qr_guard;
+                let _slow = queued.map(Queued::start);
                 // sq-rt6v: produce the triple list once, then serialise it in the
                 // negotiated graph syntax — N-Triples (default), prefix-compacting Turtle, or
                 // RDF/XML — rather than always emitting N-Triples.
@@ -7077,9 +7091,14 @@ async fn run_query_pinned(
                     sparq_engine::construct_or_describe_with_budget(gen.snapshot(), &query, &budget)
                 }) {
                     Ok(triples) => {
-                        match serialise_graph_triples(&triples, gfmt) {
-                            Ok(body) => text_response(StatusCode::OK, gfmt.content_type(), body, head_only),
-                            Err(e) => execution_error(&e, cfg.redact_logs),
+                        match output.render(&triples) {
+                            Ok(body) => vary_by_negotiation(text_response(
+                                StatusCode::OK,
+                                output.content_type(),
+                                body,
+                                head_only,
+                            )),
+                            Err(e) => engine_error_response(&e, &cfg, true),
                         }
                     }
                     // CONSTRUCT/DESCRIBE used `make_budget(_, true)` → max_results applied.
@@ -7273,26 +7292,19 @@ async fn await_update_worker(
 /// second whole-result copy (T16). `Content-Length` is known up front (the chunks are
 /// fully evaluated before the response starts), so the response framing is identical to
 /// the buffered path. The other formats go through the materialised `QueryResult`.
-///
-/// Takes the request's pinned generation (not a bare `&Graph`) so the streamed JSON body
-/// can keep the generation pinned until the last chunk is written — the stream stays
-/// snapshot-consistent with query START even if the writer publishes past it mid-response.
 fn render_select(
-    gen: &PinnedGen,
+    graph: &Graph,
     select: &str,
     fmt: Format,
     head_only: bool,
     budget: &QueryBudget,
     config: &ServerConfig,
 ) -> Response {
-    let graph = gen.snapshot();
     let ct = fmt.select_content_type();
     let body = match fmt {
         // SELECT projections fold in --max-results (`make_budget(_, true)`) → name it.
         Format::Json => match sparq_engine::query_json_chunks_with_budget(graph, select, budget) {
-            Ok(chunks) => {
-                return chunked_response(StatusCode::OK, ct, chunks, head_only, gen.clone())
-            }
+            Ok(chunks) => return chunked_response(StatusCode::OK, ct, chunks, head_only),
             Err(e) => return engine_error_response(&e, config, true),
         },
         // CSV/TSV/XML: a GET streams through `stream_select_rendered`; this buffered arm
@@ -7321,17 +7333,20 @@ const STREAM_CHANNEL_CAP: usize = 4;
 /// How long a streaming worker waits on a full channel before it re-checks the deadline and
 /// the cancel flag. Bounds how late a stalled-reader abort can fire, not the send rate: a
 /// free slot wakes the worker at once.
-const STREAM_SEND_POLL: Duration = Duration::from_millis(50);
+pub(crate) const STREAM_SEND_POLL: Duration = Duration::from_millis(50);
 
 /// Why a streaming worker stopped handing chunks to the response body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SendStop {
+pub(crate) enum SendStop {
     /// The receiver is gone: the client disconnected, or the handler gave up on it.
     Closed,
     /// The client stopped reading and the read wall-clock cap passed.
     Deadline,
     /// The query was cancelled (`DELETE /queries/{id}`) while the worker waited.
     Cancelled,
+    /// The client paused for too long while its stream held a superseded generation (see
+    /// [`crate::stream_pin`]).
+    Stalled,
 }
 
 impl SendStop {
@@ -7343,6 +7358,7 @@ impl SendStop {
             SendStop::Closed => None,
             SendStop::Deadline => Some("query budget exceeded (timeout)"),
             SendStop::Cancelled => Some("query budget exceeded (cancelled)"),
+            SendStop::Stalled => Some("query budget exceeded (snapshot-pressure)"),
         }
     }
 
@@ -7351,6 +7367,7 @@ impl SendStop {
             SendStop::Closed => "client disconnected",
             SendStop::Deadline => "client stopped reading before the query deadline",
             SendStop::Cancelled => "query cancelled while the client was not reading",
+            SendStop::Stalled => "client stopped reading a superseded store generation",
         }
     }
 }
@@ -7368,6 +7385,8 @@ struct StreamOutcome {
     complete: std::sync::atomic::AtomicBool,
     /// The engine-style abort message for a stream that ended without a terminal item.
     stop: std::sync::OnceLock<String>,
+    /// Shows a waiting SELECT worker that a slow client is still reading.
+    client: Arc<ClientProgress>,
 }
 
 impl StreamOutcome {
@@ -7406,14 +7425,21 @@ impl StreamOutcome {
 /// deadline plus [`TIMEOUT_GRACE`] — and the cancel flag is the query's own (set only with the
 /// `query-registry` feature).
 #[derive(Clone, Default)]
-struct SendLimits {
+pub(crate) struct SendLimits {
     deadline: Option<std::time::Instant>,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// With the slow-query log on: the nanoseconds [`SendLimits::reserve`] waited for a free
+    /// slot, which is time the client took, not the query.
+    stalled: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl SendLimits {
     fn for_budget(budget: &QueryBudget) -> Self {
-        Self { deadline: budget.deadline.map(|d| d + TIMEOUT_GRACE), cancel: budget.cancel.clone() }
+        Self {
+            deadline: budget.deadline.map(|d| d + TIMEOUT_GRACE),
+            cancel: budget.cancel.clone(),
+            stalled: None,
+        }
     }
 
     /// The stop that applies right now, if any: the query was cancelled, or the deadline has
@@ -7431,56 +7457,75 @@ impl SendLimits {
         }
     }
 
-    /// Sends `item`, waiting while the channel is full, until the receiver is dropped, the
-    /// deadline passes or the query is cancelled. The shared replacement for `blocking_send`
-    /// on both streamed read paths (SELECT JSON and CONSTRUCT / DESCRIBE).
+    /// Waits up to `wait` for a free slot; `Ok(None)` means the channel is still full.
     ///
     /// The cancel flag and the deadline are checked before EVERY send, not only while waiting:
     /// a client that keeps draining must not let a cancelled or over-time render run on and
     /// still report completion.
-    ///
-    /// Timer use: only a send with a deadline waits on a tokio timer (a server with a query
-    /// timeout already needs the runtime's time driver for its read cap). Without one, the
-    /// send never touches tokio time, so an embedding runtime built without `enable_time()`
-    /// works: with no cancel flag either it is a plain `blocking_send`; with a cancel flag it
-    /// polls `try_reserve` with a short `std::thread::sleep` backoff.
-    fn send<T>(&self, tx: &tokio::sync::mpsc::Sender<T>, item: T) -> Result<(), SendStop> {
+    pub(crate) fn reserve<'a, T>(
+        &self,
+        tx: &'a tokio::sync::mpsc::Sender<T>,
+        wait: Duration,
+    ) -> Result<Option<tokio::sync::mpsc::Permit<'a, T>>, SendStop> {
         use tokio::sync::mpsc::error::TrySendError;
-        if self.deadline.is_none() && self.cancel.is_none() {
-            return tx.blocking_send(item).map_err(|_| SendStop::Closed);
+        let wait = self.check()?.min(wait);
+        match tx.try_reserve() {
+            Ok(slot) => return Ok(Some(slot)),
+            Err(TrySendError::Closed(())) => return Err(SendStop::Closed),
+            Err(TrySendError::Full(())) if wait.is_zero() => return Ok(None),
+            Err(TrySendError::Full(())) => {}
         }
-        let mut backoff = Duration::from_millis(1);
+        let start = self.stalled.as_ref().map(|_| std::time::Instant::now());
+        let slot = block_on_for(tx.reserve(), wait);
+        if let (Some(stalled), Some(start)) = (&self.stalled, start) {
+            let waited = start.elapsed().as_nanos() as u64;
+            stalled.fetch_add(waited, std::sync::atomic::Ordering::Relaxed);
+        }
+        match slot {
+            // The wait may have outlived the deadline or crossed a cancel: check again before
+            // the slot is used (dropping it frees it).
+            Some(Ok(slot)) => self.check().map(|_| Some(slot)),
+            Some(Err(_)) => Err(SendStop::Closed),
+            None => Ok(None),
+        }
+    }
+
+    /// Sends `item`, waiting while the channel is full, until the receiver is dropped, the
+    /// deadline passes or the query is cancelled.
+    fn send<T>(&self, tx: &tokio::sync::mpsc::Sender<T>, item: T) -> Result<(), SendStop> {
         loop {
-            let wait = self.check()?;
-            // Wait for a free slot (or the poll interval) without sending, so the item is kept
-            // for the retry.
-            let rt = match self.deadline {
-                Some(_) => tokio::runtime::Handle::try_current().ok(),
-                None => None,
-            };
-            let permit = match rt {
-                Some(rt) => match rt.block_on(tokio::time::timeout(wait, tx.reserve())) {
-                    Ok(Ok(permit)) => permit,
-                    Ok(Err(_)) => return Err(SendStop::Closed),
-                    Err(_elapsed) => continue,
-                },
-                // Timer-free: no deadline (cancel-only), or no runtime (unit tests).
-                None => match tx.try_reserve() {
-                    Ok(permit) => permit,
-                    Err(TrySendError::Closed(())) => return Err(SendStop::Closed),
-                    Err(TrySendError::Full(())) => {
-                        std::thread::sleep(backoff.min(wait));
-                        backoff = (backoff * 2).min(STREAM_SEND_POLL);
-                        continue;
-                    }
-                },
-            };
-            // The wait for the slot may have outlived the deadline or crossed a cancel:
-            // check again before the item is handed over (dropping the permit frees the slot).
-            self.check()?;
-            permit.send(item);
-            return Ok(());
+            if let Some(slot) = self.reserve(tx, STREAM_SEND_POLL)? {
+                slot.send(item);
+                return Ok(());
+            }
         }
+    }
+}
+
+/// Drives `future` on this blocking thread for at most `limit`; `None` if it is still pending.
+///
+/// Parks the thread instead of using a tokio timer, so a streaming worker also runs on an
+/// embedding runtime built without `enable_time()`, and a free slot still wakes it at once.
+fn block_on_for<F: std::future::Future>(future: F, limit: Duration) -> Option<F::Output> {
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Arc::new(Unpark(std::thread::current())).into();
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    let end = std::time::Instant::now() + limit;
+    loop {
+        if let std::task::Poll::Ready(out) = future.as_mut().poll(&mut cx) {
+            return Some(out);
+        }
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        std::thread::park_timeout(left);
     }
 }
 
@@ -7499,7 +7544,7 @@ const TRAILER_TRUNCATED: &str = "x-sparq-truncated";
 /// indistinguishable — from the body's side — from a worker that finished, and the body would
 /// then advertise a truncated result as complete. Channel-closed-without-a-marker therefore
 /// MEANS truncated.
-enum StreamItem {
+pub(crate) enum StreamItem {
     /// One serialised SPARQL-results-JSON chunk, in order.
     Chunk(Bytes),
     /// The engine returned `Ok` — every chunk of the complete result has been handed over.
@@ -7522,6 +7567,8 @@ fn truncation_reason(e: &str) -> &'static str {
         "max-bytes"
     } else if e.contains("query budget exceeded (cancelled)") {
         "cancelled"
+    } else if e.contains("query budget exceeded (snapshot-pressure)") {
+        "snapshot-pressure"
     } else {
         "error"
     }
@@ -7582,6 +7629,11 @@ fn qvalue_is_positive(raw: &str) -> bool {
     }
 }
 
+/// A chunk of twice this size or more goes to the connection in pieces, so that a slow client's
+/// progress shows even where the socket is not observed (HTTP/3): the parallel serialiser emits
+/// chunks of many megabytes.
+const BODY_PIECE_BYTES: usize = 64 * 1024;
+
 /// (sq-7d3dj.26) Where a [`StreamingJsonBody`] is in its lifecycle.
 #[derive(Clone, Copy)]
 enum BodyState {
@@ -7620,7 +7672,7 @@ enum BodyState {
 ///    design forbids.
 /// 2. **A signal the client cannot miss.** If the client negotiated trailers (`TE: trailers`)
 ///    the body closes normally and emits `X-Sparq-Truncated: <reason>` (`deadline` | `max-rows`
-///    | `max-bytes` | `cancelled` | `panic` | `error`), or `X-Sparq-Complete: true` on the happy
+///    | `max-bytes` | `cancelled` | `snapshot-pressure` | `panic` | `error`), or `X-Sparq-Complete: true` on the happy
 ///    path. If it did not — hyper would drop a trailers frame anyway — the body instead FAILS
 ///    the frame, which aborts the chunked stream without its terminating zero-length chunk, so
 ///    the client sees a transport error. Either way the truncation is loud.
@@ -7736,7 +7788,15 @@ impl http_body::Body for StreamingJsonBody {
                         }
                     };
                     match item {
-                        StreamItem::Chunk(bytes) => {
+                        StreamItem::Chunk(mut bytes) => {
+                            this.outcome.client.piece_taken();
+                            // The rest keeps at least one piece, so the document-closing bytes
+                            // stay together at its end.
+                            if this.held.is_none() && bytes.len() >= 2 * BODY_PIECE_BYTES {
+                                let piece = bytes.split_to(BODY_PIECE_BYTES);
+                                this.queued.push_front(StreamItem::Chunk(bytes));
+                                return Poll::Ready(Some(Ok(http_body::Frame::data(piece))));
+                            }
                             if Self::closes_document(&bytes) {
                                 // Mechanism 1: withhold the closing bytes until the worker
                                 // confirms the result is complete.
@@ -7793,6 +7853,8 @@ struct StreamHeld {
     qr_guard: Option<Box<dyn std::any::Any + Send>>,
     #[allow(dead_code)] // held for its Drop only
     slot: tokio::sync::OwnedSemaphorePermit,
+    /// The slow-query timer, started when the worker runs.
+    slow: Option<Queued>,
 }
 
 /// Every query-worker slot is still held: shed the request exactly as the
@@ -7826,7 +7888,7 @@ pub(crate) fn stream_workers_exhausted() -> Response {
 /// `http-server` SKILL): a streamed body cannot retroactively become a 413/503, but it can
 /// never be mistaken for a complete result either.
 async fn stream_select_json(
-    gen: PinnedGen,
+    pin: StreamPin,
     // (sq-7d3dj.34.1) The query PARSED ONCE in `prepare` — the engine runs it via
     // `query_json_stream_prepared_with_budget` without re-parsing (the HTTP floor win).
     query: sparq_engine::PreparedQuery,
@@ -7841,7 +7903,7 @@ async fn stream_select_json(
     config: &ServerConfig,
 ) -> Response {
     let StreamShape { head_only, trailers_ok } = shape;
-    let limits = SendLimits::for_budget(&budget);
+    let mut limits = SendLimits::for_budget(&budget);
     let read_deadline = limits.deadline;
     let outcome = Arc::new(StreamOutcome::default());
     let worker_outcome = Arc::clone(&outcome);
@@ -7849,11 +7911,14 @@ async fn stream_select_json(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<StreamItem>(STREAM_CHANNEL_CAP);
     tokio::task::spawn_blocking(move || {
         // Hold the registry guard and the worker slot for the entire streaming evaluation.
-        let _held = held;
+        let mut held = held;
+        let mut slow = held.slow.take().map(Queued::start);
+        limits.stalled = slow.as_mut().map(Timer::stall_counter);
         with_engine_scope_allow(&allow, || {
-            let graph = gen.snapshot();
+            let StreamPin { gen, stale } = pin;
+            let mut sender = PinnedSender::new(&gen, &stale, &limits, &tx, &worker_outcome.client);
             let mut stopped = false;
-            let mut sink = |chunk: String| match limits.send(&tx, StreamItem::Chunk(Bytes::from(chunk.into_bytes()))) {
+            let mut sink = |chunk: String| match sender.push(chunk) {
                 Ok(()) => std::ops::ControlFlow::Continue(()),
                 // The client disconnected (or a HEAD request stopped reading), or it stopped
                 // reading past the deadline, or the query was cancelled. Record why and
@@ -7864,11 +7929,23 @@ async fn stream_select_json(
                     std::ops::ControlFlow::Break(())
                 }
             };
-            let result = sparq_engine::query_json_stream_prepared_with_budget(graph, &query, &budget, &mut sink);
+            let result = sparq_engine::query_json_stream_prepared_with_budget(gen.snapshot(), &query, &budget, &mut sink);
             // A stopped stream is missing chunks, so it must never claim completion: post no
             // marker and let the body report the closed channel with the recorded reason.
             if stopped {
                 return;
+            }
+            // The rest is owned text: release the generation before waiting for the client.
+            let backlog = sender.finish();
+            drop(gen);
+            if let Some(slow) = &mut slow {
+                slow.release_snapshot();
+            }
+            for piece in backlog {
+                if let Err(stop) = limits.send(&tx, StreamItem::Chunk(piece)) {
+                    worker_outcome.record_stop(stop);
+                    return;
+                }
             }
             // (sq-7d3dj.26) ALWAYS post a terminal marker: the body side treats
             // "channel closed without one" as a truncation, so the completion claim can only
@@ -7884,8 +7961,6 @@ async fn stream_select_json(
                     None => worker_outcome.record_stop(stop),
                 }
             }
-            // `gen` (the generation pin) is held until the worker returns, so every snapshot
-            // borrow above is valid for the whole streamed evaluation.
         });
     });
 
@@ -7961,6 +8036,7 @@ async fn stream_select_json(
                 std::collections::VecDeque::with_capacity(2);
             queued.push_back(StreamItem::Chunk(first));
             queued.push_back(StreamItem::Chunk(second));
+            let client = Arc::clone(&outcome.client);
             let body = axum::body::Body::new(StreamingJsonBody {
                 queued,
                 rx: Some(rx),
@@ -7971,7 +8047,8 @@ async fn stream_select_json(
             });
             let builder = Response::builder()
                 .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, ct);
+                .header(header::CONTENT_TYPE, ct)
+                .extension(client);
             // RFC 9110 §6.6.1: announce the trailer fields that may follow the body, so a
             // client knows to look for the completeness verdict. Only for a client that
             // negotiated them — hyper drops the frame otherwise.
@@ -8132,7 +8209,7 @@ impl std::io::Write for ChunkSink {
 async fn stream_graph_result(
     gen: PinnedGen,
     runnable: String,
-    gfmt: GraphFormat,
+    output: GraphOutput,
     budget: QueryBudget,
     allow: crate::service_config::ServiceAllowlist,
     // (sq-qsm5z) The RAII running-query registry guard plus the streamed-worker
@@ -8141,15 +8218,15 @@ async fn stream_graph_result(
     config: &ServerConfig,
 ) -> Response {
     let job = MaterialisedStream {
-        ct: gfmt.content_type(),
+        ct: output.content_type(),
         eval: move |graph: &Graph, budget: &QueryBudget| {
             sparq_engine::construct_or_describe_with_budget(graph, &runnable, budget)
         },
         render: move |triples: &Vec<oxrdf::Triple>, sink: &mut ChunkSink| {
-            serialise_graph_triples_to(triples, gfmt, sink)
+            output.write_to(triples, sink)
         },
     };
-    stream_materialised_result(gen, job, budget, allow, held, config).await
+    vary_by_negotiation(stream_materialised_result(gen, job, budget, allow, held, config).await)
 }
 
 /// #5517: the CSV / TSV / XML SELECT counterpart of [`stream_graph_result`]. The engine
@@ -8208,7 +8285,7 @@ where
     W: FnOnce(&R, &mut ChunkSink) -> std::io::Result<()> + Send + 'static,
 {
     let MaterialisedStream { ct, eval, render } = job;
-    let limits = SendLimits::for_budget(&budget);
+    let mut limits = SendLimits::for_budget(&budget);
     let read_deadline = limits.deadline;
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, String>>(STREAM_CHANNEL_CAP);
     // Set by the worker only once the whole document has been handed over. The channel closes
@@ -8217,9 +8294,17 @@ where
     let outcome = Arc::new(StreamOutcome::default());
     let worker_outcome = Arc::clone(&outcome);
     tokio::task::spawn_blocking(move || {
-        let _held = held;
+        let mut held = held;
+        let mut slow = held.slow.take().map(Queued::start);
+        limits.stalled = slow.as_mut().map(Timer::stall_counter);
         with_engine_scope_allow(&allow, || {
-            match eval(gen.snapshot(), &budget) {
+            let result = eval(gen.snapshot(), &budget);
+            // The result owns its terms: release the generation before waiting for the client.
+            drop(gen);
+            if let Some(slow) = &mut slow {
+                slow.release_snapshot();
+            }
+            match result {
                 // Nothing has been rendered yet, so this still maps to the right status.
                 // If the error cannot be delivered (cancelled, past the deadline), record it.
                 Err(e) => {
@@ -8249,8 +8334,6 @@ where
                     }
                 }
             }
-            // `gen` is held until the worker returns, so the snapshot borrow above is valid
-            // for the whole evaluation.
         });
     });
 
@@ -8438,6 +8521,7 @@ mod chunk_sink_tests {
         let limits = SendLimits {
             deadline: Some(std::time::Instant::now() + Duration::from_millis(30)),
             cancel: None,
+            ..SendLimits::default()
         };
         let started = std::time::Instant::now();
         assert_eq!(limits.send(&tx, 1), Err(SendStop::Deadline));
@@ -8450,8 +8534,16 @@ mod chunk_sink_tests {
         let (tx, _rx) = tokio::sync::mpsc::channel::<u8>(1);
         tx.try_send(0).unwrap();
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let limits = SendLimits { deadline: None, cancel: Some(cancel) };
+        let limits = SendLimits { cancel: Some(cancel), ..SendLimits::default() };
         assert_eq!(limits.send(&tx, 1), Err(SendStop::Cancelled));
+    }
+
+    /// The reason a client sees when it is cut off for holding a superseded generation.
+    #[test]
+    fn a_stalled_stream_reports_snapshot_pressure() {
+        let outcome = StreamOutcome::default();
+        outcome.record_stop(SendStop::Stalled);
+        assert_eq!(outcome.truncation(), "snapshot-pressure");
     }
 
     /// A reader that keeps draining must not let a cancelled render carry on: the cancel flag
@@ -8460,7 +8552,7 @@ mod chunk_sink_tests {
     fn a_cancelled_query_stops_a_send_even_with_room() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<u8>(4);
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let limits = SendLimits { deadline: None, cancel: Some(cancel) };
+        let limits = SendLimits { cancel: Some(cancel), ..SendLimits::default() };
         assert_eq!(limits.send(&tx, 1), Err(SendStop::Cancelled));
         assert!(rx.try_recv().is_err(), "nothing may be handed over after the cancel");
     }
@@ -8469,7 +8561,7 @@ mod chunk_sink_tests {
     #[test]
     fn a_send_past_the_deadline_fails_even_with_room() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<u8>(4);
-        let limits = SendLimits { deadline: Some(std::time::Instant::now()), cancel: None };
+        let limits = SendLimits { deadline: Some(std::time::Instant::now()), ..SendLimits::default() };
         assert_eq!(limits.send(&tx, 1), Err(SendStop::Deadline));
         assert!(rx.try_recv().is_err(), "nothing may be handed over past the deadline");
     }
@@ -8664,6 +8756,7 @@ mod truncation_safety_tests {
     /// What draining a body to its end produced.
     struct Drained {
         body: Vec<u8>,
+        largest_frame: usize,
         trailers: Option<HeaderMap>,
         /// The body FAILED a frame — hyper aborts the chunked stream without its terminating
         /// zero-length chunk, so the client sees a transport error.
@@ -8698,7 +8791,7 @@ mod truncation_safety_tests {
             state: BodyState::Streaming,
             outcome: Arc::default(),
         };
-        let mut out = Drained { body: Vec::new(), trailers: None, failed: false };
+        let mut out = Drained { body: Vec::new(), largest_frame: 0, trailers: None, failed: false };
         loop {
             let frame =
                 std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await;
@@ -8709,7 +8802,10 @@ mod truncation_safety_tests {
                     return out;
                 }
                 Some(Ok(frame)) => match frame.into_data() {
-                    Ok(data) => out.body.extend_from_slice(&data),
+                    Ok(data) => {
+                        out.largest_frame = out.largest_frame.max(data.len());
+                        out.body.extend_from_slice(&data);
+                    }
                     Err(frame) => out.trailers = frame.into_trailers().ok(),
                 },
             }
@@ -8732,6 +8828,24 @@ mod truncation_safety_tests {
             .expect("a complete stream must parse as JSON");
         assert_eq!(out.trailer(TRAILER_COMPLETE).as_deref(), Some("true"));
         assert_eq!(out.trailer(TRAILER_TRUNCATED), None);
+    }
+
+    /// A chunk of several megabytes goes out in bounded pieces, and its closing bytes are still
+    /// withheld as a whole until the worker reports completion.
+    #[tokio::test]
+    async fn a_large_closing_chunk_is_sent_in_pieces_and_still_withheld() {
+        // One byte past a piece boundary: a plain split would cut through the closing bytes.
+        let fill = " ".repeat(3 * BODY_PIECE_BYTES + 1 - TAIL.len());
+        let document = format!("{HEAD}{fill}{TAIL}");
+        let items = |end| vec![chunk(HEAD), chunk(&format!("{fill}{TAIL}")), end];
+
+        let out = drain(items(StreamItem::Done), true).await;
+        assert_eq!(out.text(), document);
+        assert!(out.largest_frame < 2 * BODY_PIECE_BYTES, "a {} byte frame", out.largest_frame);
+
+        let out = drain(items(StreamItem::Failed("query budget exceeded (timeout)".into())), true).await;
+        assert!(out.body.len() > BODY_PIECE_BYTES, "the pieces before the last are sent");
+        assert_eq!(out.text().trim_end(), HEAD, "no part of the closing chunk's rows is sent");
     }
 
     /// THE LOAD-BEARING CASE. The engine's streaming scan appends `]}}` when its cooperative
@@ -8889,6 +9003,14 @@ mod truncation_safety_tests {
 /// makes the message path-accurate (the 413 status itself was always correct — only the
 /// human-readable knob name / row number could be wrong).
 pub(crate) fn engine_error_response(e: &str, config: &ServerConfig, apply_max_results: bool) -> Response {
+    // The graph has no document in the JSON-LD form the request asked for.
+    #[cfg(feature = "jsonld")]
+    if let Some(detail) = e
+        .strip_prefix("serialising the result: ")
+        .and_then(|e| e.strip_prefix(JSONLD_FORM_PREFIX))
+    {
+        return bad_request(&format!("JSON-LD: {detail}"));
+    }
     if e.contains("query budget exceeded (timeout)") {
         return timeout_response(config);
     }
@@ -8982,7 +9104,7 @@ fn update_rejection_response(e: &str, config: &ServerConfig) -> Response {
     )
 }
 
-fn timeout_response(config: &ServerConfig) -> Response {
+pub(crate) fn timeout_response(config: &ServerConfig) -> Response {
     let secs = config.query_timeout.map(|t| t.as_secs()).unwrap_or(0);
     json_error(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -9712,24 +9834,136 @@ async fn serialise_graph(
     head_only: bool,
 ) -> Response {
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    let gfmt = negotiate_graph(accept);
-    let ct = gfmt.content_type().to_string();
     let config = state.config.clone();
+    let output = match GraphOutput::resolve(negotiate_graph(accept), headers, &config).await {
+        Ok(output) => output,
+        Err(response) => return response,
+    };
     let budget = make_budget(&config, false);
     // Pinned for the whole dump: the serialisation is consistent with request start.
     let gen = state.current();
     let cfg = config.clone();
     let task = tokio::task::spawn_blocking(move || {
         match graph_dump_triples(gen.snapshot(), &graph, &budget) {
-            Ok(triples) => match serialise_graph_triples(&triples, gfmt) {
-                Ok(body) => text_response(StatusCode::OK, &ct, body, head_only),
-                Err(e) => execution_error(&e, cfg.redact_logs),
+            Ok(triples) => match output.render(&triples) {
+                Ok(body) => vary_by_negotiation(text_response(
+                    StatusCode::OK,
+                    output.content_type(),
+                    body,
+                    head_only,
+                )),
+                Err(e) => engine_error_response(&e, &cfg, false),
             },
             // GSP-read used `make_budget(_, false)` → max_results did NOT apply.
             Err(e) => engine_error_response(&e, &cfg, false),
         }
     });
     await_worker(task, &config).await
+}
+
+/// Names the request headers that chose the form of a graph read, for shared caches. Appended,
+/// like the CORS layer's `Vary: Origin`.
+fn vary_by_negotiation(mut response: Response) -> Response {
+    let by = if cfg!(feature = "jsonld") { "Accept, Link" } else { "Accept" };
+    response.headers_mut().append(header::VARY, header::HeaderValue::from_static(by));
+    response
+}
+
+/// Marks the serialisation errors that [`engine_error_response`] answers with a `400`: the
+/// context or frame the request chose cannot represent the graph, or exceeds a processing limit.
+#[cfg(feature = "jsonld")]
+const JSONLD_FORM_PREFIX: &str = "as the requested JSON-LD form: ";
+
+/// How a CONSTRUCT / DESCRIBE result or a Graph Store read is written: the negotiated format
+/// and, for JSON-LD, the document form its profile asks for.
+struct GraphOutput {
+    format: GraphFormat,
+    #[cfg(feature = "jsonld")]
+    document: Option<crate::jsonld::JsonLdOutput>,
+}
+
+impl GraphOutput {
+    /// Resolves the JSON-LD profile of the request, if any. A context or frame that is missing,
+    /// not one of [`ServerConfig::jsonld_documents`], or rejected by the JSON-LD processor is a
+    /// `400` with the specification's error code.
+    #[cfg(feature = "jsonld")]
+    async fn resolve(
+        format: GraphFormat,
+        headers: &HeaderMap,
+        config: &ServerConfig,
+    ) -> Result<Self, Response> {
+        use crate::jsonld::JsonLdOutput;
+        let refused = |e: sparq_engine::serialize::JsonLdError| bad_request(&format!("JSON-LD: {e}"));
+        let mut document = None;
+        if format == GraphFormat::JsonLd {
+            let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+            // Lossy, so that a non-ASCII title does not hide the link it belongs to.
+            let links: Vec<_> = headers
+                .get_all(header::LINK)
+                .iter()
+                .map(|v| String::from_utf8_lossy(v.as_bytes()))
+                .collect();
+            document =
+                JsonLdOutput::negotiate(accept, &links, &config.jsonld_documents).map_err(refused)?;
+        }
+        if let Some(output) = document.clone().filter(JsonLdOutput::has_template) {
+            // Processing a large context is CPU-bound, so off the async workers.
+            let checked = tokio::task::spawn_blocking(move || output.check()).await;
+            checked
+                .map_err(query_worker_error)?
+                .map_err(|_| {
+                    json_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "the server has no thread to spare for the JSON-LD document; retry later",
+                    )
+                })?
+                .map_err(refused)?;
+        }
+        Ok(GraphOutput { format, document })
+    }
+
+    #[cfg(not(feature = "jsonld"))]
+    async fn resolve(
+        format: GraphFormat,
+        _headers: &HeaderMap,
+        _config: &ServerConfig,
+    ) -> Result<Self, Response> {
+        Ok(GraphOutput { format })
+    }
+
+    fn content_type(&self) -> &'static str {
+        #[cfg(feature = "jsonld")]
+        if let Some(document) = &self.document {
+            return document.content_type();
+        }
+        self.format.content_type()
+    }
+
+    fn write_to<W: std::io::Write>(
+        &self,
+        triples: &[oxrdf::Triple],
+        w: &mut W,
+    ) -> std::io::Result<()> {
+        #[cfg(feature = "jsonld")]
+        if let Some(document) = &self.document {
+            let text = document
+                .write(triples)?
+                .map_err(|e| std::io::Error::other(format!("{JSONLD_FORM_PREFIX}{e}")))?;
+            return w.write_all(text.as_bytes());
+        }
+        serialise_graph_triples_to(triples, self.format, w)
+    }
+
+    fn render(&self, triples: &[oxrdf::Triple]) -> Result<String, String> {
+        #[cfg(feature = "jsonld")]
+        if let Some(document) = &self.document {
+            return document
+                .write(triples)
+                .map_err(|e| format!("starting a thread to write the result: {e}"))?
+                .map_err(|e| format!("serialising the result: {JSONLD_FORM_PREFIX}{e}"));
+        }
+        serialise_graph_triples(triples, self.format)
+    }
 }
 
 /// sq-rt6v: serialises an RDF graph (triple list) in the negotiated [`GraphFormat`]
@@ -9926,7 +10160,8 @@ fn rewrite_update(update: &str, over: &UsingOverride, redact: bool) -> Result<St
         UpdateDatasetError::BadGraphUri(msg) => bad_request(&msg),
         UpdateDatasetError::UsingConflict => bad_request(
             "the 'using-graph-uri' / 'using-named-graph-uri' parameters must not be combined with \
-             an in-update USING / USING NAMED / WITH clause (SPARQL 1.1 Protocol §2.2)",
+             an in-update USING / USING NAMED / WITH clause (SPARQL 1.1 Protocol §2.2), nor with \
+             ADD, COPY or MOVE, which have no WHERE clause",
         ),
     })
 }
@@ -10101,28 +10336,19 @@ pub(crate) fn text_response(
 /// response carries the same `Content-Type`/`Content-Length` headers — and, by the
 /// engine's chunking contract, byte-identical body content — as the buffered path.
 /// HEAD mirrors GET: same headers, empty body.
-///
-/// `pin` is the generation the chunks were evaluated against; the body stream owns it,
-/// so the generation stays pinned until the response finishes (or the client goes away)
-/// — the ring can never let the snapshot's memory go while the body is in flight. Today
-/// the chunks are fully materialised strings, so this is belt-and-braces; it becomes
-/// load-bearing the moment chunks evaluate lazily (Wave D push/pull streaming).
+/// The chunks own their text, so the body holds no store generation.
 fn chunked_response(
     status: StatusCode,
     content_type: &str,
     chunks: Vec<String>,
     head_only: bool,
-    pin: PinnedGen,
 ) -> Response {
     let len: usize = chunks.iter().map(String::len).sum();
     let body = if head_only {
         axum::body::Body::empty()
     } else {
         axum::body::Body::from_stream(futures_util::stream::iter(chunks.into_iter().map(
-            move |c| {
-                let _pinned_for_stream_lifetime = &pin;
-                Ok::<_, std::convert::Infallible>(Bytes::from(c.into_bytes()))
-            },
+            |c| Ok::<_, std::convert::Infallible>(Bytes::from(c.into_bytes())),
         )))
     };
     Response::builder()
@@ -12284,7 +12510,7 @@ mod inline_probe_tests {
                     let got = check_inline(run).await;
                     // Invoke the regular worker directly on the same snapshot and budget.
                     let expected = stream_select_json(
-                        raw.current(),
+                        StreamPin { gen: raw.current(), stale: Arc::clone(&raw.stale_pins) },
                         crate::exec::prepare(&text).unwrap().query,
                         make_budget(&raw.config, true),
                         StreamShape {
@@ -12295,6 +12521,7 @@ mod inline_probe_tests {
                         StreamHeld {
                             qr_guard: None,
                             slot: raw.try_stream_worker().unwrap(),
+                            slow: None,
                         },
                         &raw.config,
                     )
@@ -13319,6 +13546,37 @@ mod apply_update_mvcc_tests {
     }
 }
 
+#[cfg(all(test, feature = "explain-json"))]
+mod slow_update_tests {
+    use super::*;
+
+    /// The writer's calls for a batch whose second update fails: fork, apply, apply, then fork
+    /// again, replay the first, apply the third and seal.
+    #[test]
+    fn a_replayed_update_is_recorded_once() {
+        let state = AppState::new(Graph::default()).with_slow_query_log(Duration::from_nanos(1), 8);
+        let mut applier = ServerApplier::new(Arc::new(ServerConfig::default()))
+            .with_slow_queries(state.slow_queries.clone());
+        let base = Graph::default();
+        let insert = |i: u8| format!("INSERT DATA {{ <http://ex/{i}> <http://ex/p> 1 }}");
+        let recorded = || {
+            let mut out = String::new();
+            state.slow_queries().unwrap().render_metrics(&mut out);
+            out.lines().last().unwrap().to_owned()
+        };
+
+        let mut working = applier.fork(&base).unwrap();
+        applier.apply(&mut working, &insert(1)).unwrap();
+        applier.apply(&mut working, &"nonsense".to_owned()).unwrap_err();
+        assert_eq!(recorded(), "sparq_slow_queries_total 1", "the failed one");
+        let mut working = applier.fork(&base).unwrap();
+        applier.apply(&mut working, &insert(1)).unwrap();
+        applier.apply(&mut working, &insert(3)).unwrap();
+        applier.seal(working).unwrap();
+        assert_eq!(recorded(), "sparq_slow_queries_total 3");
+    }
+}
+
 /// (sq-kqofk) Server-adapter coverage for writer-thread CDC recording. This uses a
 /// deliberately wide group-commit window so concurrent submitters deterministically share one
 /// published generation. Mutation witness: replacing `spawn_with_commit_hook` with `spawn` makes
@@ -14027,6 +14285,30 @@ mod from_env_tests {
     }
 
     #[test]
+    fn from_env_reads_sparq_max_stale_streams() {
+        let _env = env_guard();
+        std::env::set_var("SPARQ_MAX_STALE_STREAMS", "0");
+        let result = ServerConfig::from_env();
+        std::env::remove_var("SPARQ_MAX_STALE_STREAMS");
+        assert_eq!(result.unwrap().max_stale_streams, 0, "0 is a valid value: no permits");
+    }
+
+    #[test]
+    fn from_env_reads_sparq_stale_stream_timeout() {
+        let _env = env_guard();
+        for (value, expected) in [("0", None), ("7", Some(std::time::Duration::from_secs(7)))] {
+            std::env::set_var("SPARQ_STALE_STREAM_TIMEOUT", value);
+            let result = ServerConfig::from_env();
+            std::env::remove_var("SPARQ_STALE_STREAM_TIMEOUT");
+            assert_eq!(result.unwrap().stale_stream_timeout, expected, "0 turns the limit off");
+        }
+        assert_eq!(
+            ServerConfig::default().stale_stream_timeout,
+            Some(std::time::Duration::from_secs(60))
+        );
+    }
+
+    #[test]
     fn from_env_reads_sparq_max_subscriptions() {
         let _env = env_guard();
         std::env::set_var("SPARQ_MAX_SUBSCRIPTIONS", "100");
@@ -14100,22 +14382,5 @@ mod from_env_tests {
         std::env::remove_var("SPARQ_COMPLETE");
         let cfg = result.expect("SPARQ_COMPLETE=1 must succeed");
         assert!(cfg.complete, "SPARQ_COMPLETE=1 must enable completion");
-    }
-
-    #[cfg(feature = "complete")]
-    #[test]
-    fn completion_candidate_kinds_have_stable_wire_names() {
-        assert_eq!(
-            super::completion_kind_name(sparq_text::CandidateKind::Iri),
-            "iri"
-        );
-        assert_eq!(
-            super::completion_kind_name(sparq_text::CandidateKind::LocalName),
-            "localName"
-        );
-        assert_eq!(
-            super::completion_kind_name(sparq_text::CandidateKind::Label(1_u32)),
-            "label"
-        );
     }
 }

@@ -64,7 +64,7 @@ export function RunLocationBadge({ query }: { query: string }) {
       <Badge
         variant="outline"
         className="h-5 gap-1 text-[10px] text-primary"
-        title="SERVICE detected: this query runs on the desktop's native engine, dialing only endpoints on the workspace's federation allowlist (fail-closed)"
+        title="SERVICE detected: this query runs on the desktop's native engine, with the workspace's federation allowlist"
         data-run-location="native-federated"
       >
         NATIVE · federated SERVICE

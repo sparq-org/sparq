@@ -7,22 +7,22 @@ Each control in [`controls.md`](./controls.md) is backed here by the **exact** f
 test, or CI job, plus the command an auditor re-runs to confirm it. Paths are
 repo-relative. No timing is recorded (NON-CANONICAL EC2 box).
 
-## MS-1 — confined unsafe surface (62 `forbid` crates, 12 unsafe-bearing crates, 85 total)
+## MS-1 — confined unsafe surface (64 `forbid` crates, 12 unsafe-bearing crates, 87 total)
 
 ```sh
 grep -rlE '^\s*#!?\[[^]]*forbid\(unsafe_code\)' crates/ --include='*.rs' | sed 's#crates/##;s#/.*##' | sort -u | wc -l
 ```
-→ **62 crates** carry a `forbid(unsafe_code)` attribute in their source (the command above is the
+→ **64 crates** carry a `forbid(unsafe_code)` attribute in their source (the command above is the
 authoritative generated list; it matches attributes only, so a doc comment that merely mentions
 `forbid(unsafe_code)` does not count a crate). **sparq-py** is the conditional case —
 `#![cfg_attr(not(feature = "arrow"), forbid(unsafe_code))]`, `deny`-level under `arrow` so its
 four Arrow FFI sites are allowed with `// SAFETY:` notes.)
 
 ```sh
-ls -d crates/*/ | wc -l       # → 85 total crates
+ls -d crates/*/ | wc -l       # → 87 total crates
 ```
 Accounting (**the crates do NOT partition cleanly — the two sets overlap, so do not add them**):
-of **85 total** crates, **62** carry a source `forbid(unsafe_code)` and **12** are unsafe-bearing
+of **87 total** crates, **64** carry a source `forbid(unsafe_code)` and **12** are unsafe-bearing
 in `bench/unsafe-snapshot.json` (sparq-core, sparq-vectors, sparq-engine, sparq-py, sparq-cli,
 sparq-zk-compose, sparq-bench, sparq-lws-core, sparq-lws-wasm, sparq-reason, sparq-solid, sparq-mpc). FIVE crates appear in BOTH sets:
 **sparq-py** (conditional `forbid`, above), and
@@ -40,7 +40,7 @@ The remaining 16 crates carry neither a source `forbid` attribute nor counted un
 sparq-conformance-floors, sparq-difftest, sparq-kb, sparq-lws-authn-saml, sparq-lws-blob-key,
 sparq-lws-blob-object, sparq-merkle-suite, sparq-metamorph, sparq-secprop-vocab, sparq-wrapper,
 sparq-zk-acir, sparq-zk-exact-wasm, sparq-zk-query, sparq-zk-query-wasm and sparq-zk-result-wasm
-(62 + 12 − 5 + 16 = 85). `sparq-engine` is now an
+(64 + 12 − 5 + 16 = 87). `sparq-engine` is now an
 unsafe-bearing library: its four shipped cancellation-pointer sites plus four test-only allocator
 sites are registered and ratcheted. sq-kq9ia. **sparq-lws-wasm** is one of the 12
 unsafe-bearing crates and deliberately absent from the `forbid` set: its four sites are a
@@ -76,9 +76,10 @@ CI wiring — `.github/workflows/ci.yml`, job `unsafe-register:`:
         run: python3 scripts/unsafe-gate.py --check
 ```
 No `continue-on-error`, so a ratchet regression reds the run. The required `ci-fast`
-workflow also runs `--self-test`, `--verify-register` and `--check` in `lint` on PRs
-changing `crates/**/*.rs`, the register, snapshot, checker or its workflows; non-PR
-runs always check. A failure blocks its aggregator. `ci.yml` retains nightly + dispatch
+check also runs `--self-test`, `--verify-register` and `--check`, as a step of its single
+job, on pull requests changing `crates/**/*.rs`, the register, snapshot, checker or its
+workflows; `ci-main.yml`'s `lint` job runs them after every merge. A failure reds the
+required check itself. `ci.yml` retains nightly + dispatch
 coverage. An added `unsafe` site stays red until: (1) a register row is added, (2) a `// SAFETY:` comment is
 added in source, (3) `scripts/unsafe-gate.py --seed` re-seeds `bench/unsafe-snapshot.json`
 — all three land in the same reviewable diff.
@@ -133,7 +134,7 @@ covered by MS-7/8; the current per-site inventory is in `unsafe-register.md`.
 `crates/sparq-core/tests/mmap_corruption_oracle.rs`:
 ```sh
 grep -n 'fn ' crates/sparq-core/tests/mmap_corruption_oracle.rs
-# open_rejects_corrupt_index, corrupt_truncate, corrupt_flip, corruption_sweep,
+# open_rejects_corrupt_index, corruption_sweep,
 # mmap_loader_survives_corruption_raw, mmap_loader_survives_corruption_compressed
 ```
 Run under `--features mmap,dict-spill` (the features Miri cannot run). The sweep

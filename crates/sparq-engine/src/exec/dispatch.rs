@@ -697,10 +697,6 @@ pub(super) fn try_distinct_pushdown(
     // instead of per-branch removes the second full anchor scan+sort. Keyed by the anchor's
     // prepared id-pattern + join position, which fully determines the set.
     let mut anchor_cache: AnchorCache = FxHashMap::default();
-    // (sq-jnb1e) Opt-in predicate-incidence cache: shared across branches so the two
-    // q09 semijoins (subject- and object-join) each build their incidence set at most once.
-    #[cfg(feature = "cs-anchor-incidence")]
-    let mut incidence_cache: IncidenceCache = FxHashMap::default();
 
     for branch in &branches {
         match branch_distinct_values(
@@ -709,8 +705,6 @@ pub(super) fn try_distinct_pushdown(
             pvar,
             &seen,
             &mut anchor_cache,
-            #[cfg(feature = "cs-anchor-incidence")]
-            &mut incidence_cache,
         )? {
             Some((new_ids, scanned)) => {
                 total_scanned = total_scanned.saturating_add(scanned);
@@ -957,7 +951,6 @@ pub(super) fn branch_distinct_values(
     pvar: &Variable,
     seen: &FxHashSet<Id>,
     anchor_cache: &mut AnchorCache,
-    #[cfg(feature = "cs-anchor-incidence")] incidence_cache: &mut IncidenceCache,
 ) -> Result<Option<(Vec<Id>, usize)>, String> {
     if !is_conjunctive(branch) {
         return Ok(None);
@@ -996,8 +989,6 @@ pub(super) fn branch_distinct_values(
             pvar,
             seen,
             anchor_cache,
-            #[cfg(feature = "cs-anchor-incidence")]
-            incidence_cache,
         ),
         _ => Ok(None),
     }
@@ -1037,7 +1028,6 @@ pub(super) fn two_pattern_distinct(
     pvar: &Variable,
     seen: &FxHashSet<Id>,
     anchor_cache: &mut AnchorCache,
-    #[cfg(feature = "cs-anchor-incidence")] incidence_cache: &mut IncidenceCache,
 ) -> Result<Option<(Vec<Id>, usize)>, String> {
     let (idp0, pv0, uns0) = prepare_pattern(graph, &patterns[0])?;
     let (idp1, pv1, uns1) = prepare_pattern(graph, &patterns[1])?;
@@ -1052,8 +1042,6 @@ pub(super) fn two_pattern_distinct(
             *ppos,
             seen,
             anchor_cache,
-            #[cfg(feature = "cs-anchor-incidence")]
-            incidence_cache,
         ),
         ([], [ppos]) => probe_anchor_distinct(
             graph,
@@ -1062,8 +1050,6 @@ pub(super) fn two_pattern_distinct(
             *ppos,
             seen,
             anchor_cache,
-            #[cfg(feature = "cs-anchor-incidence")]
-            incidence_cache,
         ),
         _ => Ok(None),
     }
@@ -1108,82 +1094,6 @@ pub(super) fn cached_anchor_ids(
     let set = std::rc::Rc::new(AnchorSet { members, sorted });
     cache.insert(key, set.clone());
     Some(set)
-}
-
-/// Anchor pattern and join position, probe join position and optional bound id.
-/// For a predicate projection the probe join position determines the remaining
-/// subject or object slot, so the last two fields distinguish both position and id.
-#[cfg(feature = "cs-anchor-incidence")]
-pub(super) type IncidenceCache =
-    FxHashMap<(IdPattern, usize, usize, Option<Id>), Option<FxHashSet<Id>>>;
-
-/// (sq-jnb1e) The set of predicates that relate ANY anchor member at the probe's
-/// canonical join position `probe_jpos` (0=subject or 2=object) — a characteristic-set-style
-/// incidence summary. Computed by ONE range-restricted scan over the anchor's id window: the
-/// first unbound column must be `probe_jpos`, so the matching triples in `[a_min, a_max]`
-/// form a contiguous range. Checking actual anchor membership within it gives exactly
-/// `{ predicate(t) : t matches probe_ip and t[probe_jpos] ∈ anchor }`.
-///
-/// SOUNDNESS. This set is EXACT on the base index: a predicate P is in it iff a matching triple
-/// uses P with an anchor member at `probe_jpos`, i.e. iff the (anchor ⋈ probe-on-P) branch is
-/// non-empty. So `P ∉ set` ⇒ that branch contributes no solution ⇒ P can be pruned WITHOUT
-/// scanning P's block, and `P ∈ set` still takes the exact per-block scan. Pruning only
-/// provably-empty checks makes the DISTINCT answer identical to the block-scan path.
-///
-/// Returns `None` (caller keeps the exact block scan for every P) when:
-/// * the graph carries a pending-update overlay — the derived set is built against the base
-///   index only, and incremental maintenance is out of scope, so we DECLINE conservatively
-///   rather than risk a stale prune;
-/// * `probe_jpos` is the predicate slot (1) — a predicate never joins to the anchor here;
-/// * no permutation sorted by `probe_jpos` is built (e.g. the compact wasm index);
-/// * the scan exceeds the query budget.
-#[cfg(feature = "cs-anchor-incidence")]
-pub(super) fn anchor_probe_incidence(
-    graph: &Graph,
-    anchor: &AnchorSet,
-    probe_jpos: usize,
-    probe_ip: &IdPattern,
-) -> Option<FxHashSet<Id>> {
-    // Conservative invalidation: a delta-overlay means the base-index incidence may be stale
-    // (an inserted triple could add a predicate; a deleted one could remove the last member
-    // relation). We do not maintain the set incrementally, so decline and let the exact scan
-    // (which reads the overlay-merged rows) answer every candidate.
-    if graph.store().has_overlay() {
-        return None;
-    }
-    if probe_jpos == 1 || anchor.sorted.is_empty() {
-        return None;
-    }
-    let (a_min, a_max) = (anchor.sorted[0], anchor.sorted[anchor.sorted.len() - 1]);
-    // Keep the probe's bound prefix. On compact indexes scan_sorted can fall back
-    // to a different order, so check the first unbound column before clipping.
-    let scan = graph.store().scan_sorted(probe_ip, probe_jpos);
-    let order = scan.perm.order();
-    let jk = order.iter().position(|&c| probe_ip[c].is_none())?;
-    if order[jk] != probe_jpos {
-        return None;
-    }
-    // Predicate lives at whichever column of this perm is canonical position 1.
-    let pk = order.iter().position(|&c| c == 1)?;
-    let rows = scan.rows.as_ref();
-    // Restrict to the anchor id window `[a_min, a_max]` with two binary searches: rows outside
-    // it can never carry an anchor member at the join column, so they cannot contribute a
-    // predicate to the incidence set.
-    let lo = rows.partition_point(|r| r[jk] < a_min);
-    let hi = rows.partition_point(|r| r[jk] <= a_max);
-    let window = &rows[lo..hi];
-    let mut inc: FxHashSet<Id> = FxHashSet::default();
-    for (n, r) in window.iter().enumerate() {
-        if n & DISTINCT_POLL_MASK == 0 && budget::exhausted(inc.len()) {
-            return None;
-        }
-        // Only rows whose join value is an ACTUAL anchor member contribute (the window can
-        // include non-member ids that merely fall inside `[a_min, a_max]`).
-        if anchor.contains(r[jk]) {
-            inc.insert(r[pk]);
-        }
-    }
-    Some(inc)
 }
 
 /// (sq-7d3dj.30.10) The "pattern-trick" strategy for the loose semi-join: iterate
@@ -1289,7 +1199,6 @@ pub(super) fn probe_anchor_distinct(
     ppos: usize,
     seen: &FxHashSet<Id>,
     anchor_cache: &mut AnchorCache,
-    #[cfg(feature = "cs-anchor-incidence")] incidence_cache: &mut IncidenceCache,
 ) -> Result<Option<(Vec<Id>, usize)>, String> {
     let (probe_ip, probe_pv, probe_uns) = probe;
     let (anchor_ip, anchor_pv, anchor_uns) = anchor;
@@ -1335,48 +1244,22 @@ pub(super) fn probe_anchor_distinct(
     if let Some((new, scanned)) = maybe_anchor_driven(graph, probe_ip, ppos, jpos, &a, seen)? {
         return Ok(Some((new, scanned)));
     }
-    // We need a permutation ordered `[..bound, P, J, ..]` so a `?p`-block is sorted by the
+    // We need a permutation ordered `[P, J, ..]` so a `?p`-block is sorted by the
     // join variable (bounding the per-block existence scan). `scan_sorted(ppos)` only
     // pins the FIRST unbound column, so choose the exact permutation ourselves.
     let third = 3 - ppos - jpos;
-    // With a constant, scan its range in predicate then join order. The runtime
-    // incidence toggle compares pruning against this same exact block scan.
-    let conditioned =
-        cfg!(feature = "cs-anchor-incidence") && ppos == 1 && probe_ip[third].is_some();
-    let (order, kp, jk) = if conditioned {
-        ([third, ppos, jpos], 1, 2)
-    } else {
-        ([ppos, jpos, third], 0, 1)
-    };
-    let want = perm_for_order(order).ok_or("no such permutation")?;
+    let want = perm_for_order([ppos, jpos, third]).ok_or("no such permutation")?;
     let scan = match graph.store().scan_perm(probe_ip, want) {
         Some(s) => s,
         // Permutation not built (e.g. the compact wasm index) or the pattern's bound
         // positions are not a prefix in it → decline (fall back to the full path).
         None => return Ok(None),
     };
-    // `scan_perm` guarantees the bound prefix; P and J follow it in that order.
+    // `scan_perm` guarantees that order.
+    let (kp, jk) = (0, 1);
     debug_assert_eq!(scan.perm.order()[kp], ppos);
     debug_assert_eq!(scan.perm.order()[jk], jpos);
     let rows = scan.rows.as_ref();
-    // (sq-jnb1e, sq-3m7qw) OPT-IN predicate incidence, conditioned on the probe's extra
-    // bound position. Only triples satisfying that constraint contribute to the set, so an
-    // absent predicate provably has no hit. Non-predicate projections use the exact scan.
-    #[cfg(feature = "cs-anchor-incidence")]
-    let incidence = if anchor_incidence::enabled() && ppos == 1 {
-        let key = (*anchor_ip, anchor_jpos, jpos, probe_ip[third]);
-        // Repeated UNION branches can reuse either a set or a declined scan.
-        let inc = incidence_cache
-            .entry(key)
-            .or_insert_with(|| anchor_probe_incidence(graph, &a, jpos, probe_ip))
-            .as_ref();
-        if inc.is_some() {
-            anchor_incidence::note_built();
-        }
-        inc
-    } else {
-        None
-    };
     let mut out: Vec<Id> = Vec::new();
     let mut scanned = 0usize;
     let mut i = 0usize;
@@ -1393,20 +1276,6 @@ pub(super) fn probe_anchor_distinct(
         // Already emitted by an earlier branch — no re-check needed.
         if seen.contains(&pv_id) {
             continue;
-        }
-        // (sq-jnb1e) Incidence prune: when the precomputed set is available and does
-        // NOT contain this predicate, the (anchor ⋈ probe-on-`pv_id`) branch is provably empty
-        // — skip the whole block WITHOUT the clip+gallop scan (one metadata consultation counts
-        // as one unit of examination). A `pv_id` IN the set falls through to the exact block
-        // scan below. Toggling incidence preserves this scan's row order. Across builds
-        // the DISTINCT set is the same, but row order may differ without ORDER BY.
-        #[cfg(feature = "cs-anchor-incidence")]
-        if let Some(inc) = incidence {
-            if !inc.contains(&pv_id) {
-                scanned += 1;
-                anchor_incidence::note_pruned(1);
-                continue;
-            }
         }
         // The block is join-variable-sorted, so its join range is [first, last]. When that
         // range is DISJOINT from the anchor set's id range, no anchor member can occur in
@@ -2582,8 +2451,8 @@ pub(super) fn eval_graph_named_pref(
                     inner,
                 )?;
                 let gid = value_to_id(graph, local, &Value::Term(gname.clone()));
-                // Resolve this graph's columns into the shared `?g`-first schema (set on the first
-                // graph; every named sub-graph yields the same `inner` schema, so it is stable).
+                // Resolve this graph's columns into the shared `?g`-first schema, set on the first
+                // graph and extended below.
                 let schema = out_vars.get_or_insert_with(|| {
                     let mut s = Vec::with_capacity(b.vars.len() + 1);
                     s.push(v.clone());
@@ -2616,8 +2485,15 @@ pub(super) fn eval_graph_named_pref(
                         }
                     }
                 }
-                // Map each row into the shared schema (column positions can differ per graph only
-                // if the inner schema ever reordered — it does not — so this is a cheap permute).
+                // A relation without rows can lack variables of `inner`, because evaluation may stop
+                // before the scan that binds them. So a later graph can bring new columns.
+                for var in &b.vars {
+                    if !schema.contains(var) {
+                        schema.push(var.clone());
+                        out_rows.iter_mut().for_each(|row| row.push(NO_ID));
+                    }
+                }
+                // Map each row into the shared schema.
                 // Precompute schema-column -> position-in-`b.vars` ONCE per binding-set (instead of
                 // an O(vars) linear `position(..)` search per (row, var) cell — an O(rows·vars²)
                 // hotspot on large `GRAPH ?g` scans), then map each row with O(1) indexed lookups.
@@ -2796,7 +2672,7 @@ fn eval_graph_pattern_inner(
     Ok(exists_domain::restrict(graph, local, bindings))
 }
 
-fn eval_graph_pattern_unsubstituted(
+pub(super) fn eval_graph_pattern_unsubstituted(
     graph: &Graph,
     local: &mut LocalVocab,
     p: &GraphPattern,
@@ -2864,13 +2740,7 @@ fn eval_graph_pattern_unsubstituted(
                 return Ok(b);
             }
             let mut b = eval_filter_input(graph, local, inner, expr)?;
-            #[cfg(feature = "id-filter-fastpath")]
-            {
-                let cols = nonliteral_filter_cols(graph, inner, &b);
-                with_idfast_nonlit_cols(cols, || apply_filter(graph, local, &mut b, expr))?;
-            }
-            #[cfg(not(feature = "id-filter-fastpath"))]
-            apply_filter(graph, local, &mut b, expr)?;
+            filter_solutions(graph, local, inner, &mut b, expr)?;
             Ok(b)
         }
         GraphPattern::Join { left, right } => {
@@ -2982,6 +2852,24 @@ fn eval_graph_pattern_unsubstituted(
         | GraphPattern::Group { .. } => eval_modified(graph, local, p),
         other => Err(format!("unsupported graph pattern: {other:?}")),
     }
+}
+
+/// Apply a FILTER to the solutions of `inner`, from which the static term-kind
+/// analysis learns the columns whose equality is ID equality.
+pub(super) fn filter_solutions(
+    graph: &Graph,
+    local: &LocalVocab,
+    _inner: &GraphPattern,
+    b: &mut Bindings,
+    expr: &Expression,
+) -> Result<(), String> {
+    #[cfg(feature = "id-filter-fastpath")]
+    {
+        let cols = nonliteral_filter_cols(graph, _inner, b);
+        with_idfast_nonlit_cols(cols, || apply_filter(graph, local, b, expr))
+    }
+    #[cfg(not(feature = "id-filter-fastpath"))]
+    apply_filter(graph, local, b, expr)
 }
 
 /// Pass the projection only to its immediate input. A modifier between

@@ -1,6 +1,7 @@
 """CI coverage denominators cannot silently shrink or count API refusals."""
 import copy
 from pathlib import Path
+import tomllib
 import unittest
 
 from ci import PUBLIC_PATTERN_NATIVE, check_inventory, check_public_pattern_scopes
@@ -60,9 +61,13 @@ class CiTests(unittest.TestCase):
         self.assertIn('cargo check --locked -p sparq-conformance --example proof_corpus', workflow)
         self.assertIn('cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator-model --features evaluate --example proof_bindings', workflow)
         self.assertIn('timeout-minutes: 20', workflow)
-        self.assertEqual(workflow.count('- "bench/zk-bindings/**"'), 2)
-        self.assertEqual(workflow.count('- "zk/sparql-evaluator/model/**"'), 2)
-        self.assertEqual(workflow.count('- "crates/sparq-conformance/examples/proof_corpus.rs"'), 2)
+        # The run on main keeps the full input set; the pull_request filter is narrower.
+        table = tomllib.loads((Path(__file__).resolve().parents[2] / 'ci/post-merge.toml').read_text())
+        main = [path for suite in table['suite'] if suite['workflow'] == 'zk-toolchain.yml'
+                for path in suite['paths']]
+        for path in ('bench/zk-bindings/**', 'zk/sparql-evaluator/model/**',
+                     'crates/sparq-conformance/examples/proof_corpus.rs'):
+            self.assertIn(path, main)
         self.assertIn('if-no-files-found: error', workflow)
         self.assertIn('actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9', workflow)
 

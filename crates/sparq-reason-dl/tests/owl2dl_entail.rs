@@ -795,6 +795,72 @@ fn a_deep_role_hierarchy_is_charged() {
     assert_eq!(ask(1_000_000), Entailment::Entailed);
 }
 
+/// The automata of non-simple roles are, each of which reads every role axiom.
+#[test]
+fn the_automata_of_many_roles_are_charged() {
+    let premise: String = (0..300)
+        .map(|i| {
+            format!(
+                ":t{i} a owl:ObjectProperty , owl:TransitiveProperty . :a :t{i} :b . :b :t{i} :c . "
+            )
+        })
+        .collect();
+    let mut dict = Dict::new();
+    let premise = read(&mut dict, &premise);
+    let far: String = (0..50).map(|i| format!(":a :t{i} :c . ")).collect();
+    let conclusion = read(&mut dict, &far);
+    let mut ask = |max_steps| {
+        let budget = Budget {
+            max_steps,
+            ..Budget::default()
+        };
+        entails(&mut dict, &premise, &conclusion, budget)
+    };
+    assert!(matches!(
+        ask(400_000),
+        Entailment::Unknown(EntailmentUnknown::Reasoner(_))
+    ));
+    assert_eq!(ask(10_000_000), Entailment::Entailed);
+}
+
+/// What was prepared for a refutation counts even if the reasoner then refuses it.
+#[test]
+fn a_refused_refutation_is_charged() {
+    let chain: String = (0..200)
+        .map(|i| {
+            let above = i + 1;
+            format!(":r{i} a owl:ObjectProperty ; rdfs:subPropertyOf :r{above} . ")
+        })
+        .collect();
+    let premise = format!(
+        "{chain} :r200 a owl:ObjectProperty . :d a owl:DatatypeProperty . :a :r0 :b . \
+         :A a owl:Class ."
+    );
+    let mut dict = Dict::new();
+    let premise = read(&mut dict, &premise);
+    let unknown: String = (0..50)
+        .map(|i| {
+            format!(
+                ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ; \
+                 owl:hasValue \"{i}\"^^:unknown ] . "
+            )
+        })
+        .collect();
+    let conclusion = read(&mut dict, &format!("{unknown} :b :r0 :a ."));
+    let mut ask = |max_steps| {
+        let budget = Budget {
+            max_steps,
+            ..Budget::default()
+        };
+        entails(&mut dict, &premise, &conclusion, budget)
+    };
+    assert!(matches!(
+        ask(50_000),
+        Entailment::Unknown(EntailmentUnknown::Reasoner(_))
+    ));
+    assert_eq!(ask(1_000_000), Entailment::NotEntailed);
+}
+
 /// Two properties below the same operand of a disjointness axiom are not disjoint by it.
 #[test]
 fn siblings_below_one_operand_are_not_disjoint() {

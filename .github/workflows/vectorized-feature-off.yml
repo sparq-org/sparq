@@ -1,55 +1,33 @@
-# vectorized-feature-off — proves the `vectorized` feature is compile-time ABSENT from the
-# default build and that the default (feature-OFF) wasm bundle is byte-deterministic.
+# vectorized-feature-off: no code of the opt-in `vectorized` feature may reach the default build.
 #
 #   Leg 1 (feature resolution): cargo metadata check that `vectorized` is absent from the
 #     resolved default workspace feature set and the wasm profile (no build).
-#   Leg 2 (artifact-exact-equality): base-tree vs head-tree feature-OFF wasm, byte-for-byte
-#     (see the job comment below).
-#   Leg 3 (cfg-audit): every `vectorized` module registration and evaluator call site in
+#   Leg 2 (poisoned build): in a scratch copy, every source file of the feature gets a
+#     `compile_error!`. Every default (feature-OFF) wasm bundle that js/package.json builds must
+#     still compile, and with the feature ON the build must stop at each of those files.
+#     Nothing is compared with an earlier commit, so a red stays red until it is fixed.
+#   Leg 3 (cfg audit): every `vectorized` module registration and evaluator call site in
 #     crates/sparq-engine/src/lib.rs and exec.rs sits under `#[cfg(feature = "vectorized")]`.
 #
 # This does NOT prove runtime performance neutrality.
 #
-# WHEN: push-to-main (each merge is compared with its parent) and manual dispatch. It does
-# not run on pull requests: the only required PR check is ci-fast
-# (docs/branch-protection.md). To check a branch before merging, dispatch it on that ref
-# with `base_sha` set to its merge-base.
+# WHEN: after merges, started by post-merge.yml (ci/post-merge.toml), and manual dispatch, not
+# pull requests: the only required PR check is ci-fast (docs/branch-protection.md). To check a
+# branch before merging, dispatch it on that ref, or run `python3 scripts/check-vectorized-feature-off.py --leg2`.
 
 name: vectorized-feature-off
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "**/*.rs"
-      - "**/Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain*"
-      - ".github/workflows/vectorized-feature-off.yml"
-      - "scripts/check-vectorized-feature-off.py"
-      - "scripts/tests/test_vectorized_feature_off.py"
-      - "scripts/feature_off_autodeclare.py"
-      - "scripts/tests/test_feature_off_autodeclare.py"
-      - "bench/perf-baseline.json"
-      - "bench/feature-off-declaration.json"
-      - "bench/feature-off-declarations/**"
   workflow_dispatch:
-    inputs:
-      base_sha:
-        description: "Base commit for the leg-2 byte comparison (default: HEAD^)"
-        required: false
-        default: ""
-      pr_number:
-        description: "PR number to name a derived feature-OFF declaration (optional)"
-        required: false
-        default: ""
 
 permissions:
   contents: read
 
 concurrency:
+  # A newer run may replace a waiting one: each run checks the whole tree, so the newer run
+  # covers its merge too.
   group: vectorized-feature-off-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -60,8 +38,11 @@ jobs:
   quick-gates:
     name: vectorized-feature-off quick-gates (feature-resolution + cfg-audit)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-3' || format('{0}-quick-gates', github.run_id) }}
+      queue: max
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -88,176 +69,25 @@ jobs:
         env:
           PYTHONPATH: "."
 
-  # ---------------------------------------------------------------------------
-  # Leg 2: build the feature-OFF wasm bundle from the BASE tree (HEAD^ on push, or the
-  # `base_sha` dispatch input) and from HEAD, and compare BYTE-FOR-BYTE. Identical bytes
-  # pass; differing bytes pass only if DECLARED by a per-PR file
-  # bench/feature-off-declarations/<PR-number>.json (conflict-free, one file per PR).
-  # scripts/feature_off_autodeclare.py derives that declaration (the advisory step below,
-  # or locally) when a diff only moves panic-location line numbers. The SIZE of an accepted change is governed
-  # separately by the wasm_bundle_bytes floor ratchet in bench.yml. The base build is
-  # cached by base SHA.
-  # ---------------------------------------------------------------------------
-  artifact-exact-equality:
-    name: artifact-exact-equality (wasm bundle feature-OFF)
+  default-build:
+    name: poisoned default build (wasm bundles feature-OFF)
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-8' || format('{0}-default-build', github.run_id) }}
+      queue: max
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # Full history so the base SHA (merge-base / target-branch tip) is resolvable and
-          # checkout-able for the base-tree build.
-          fetch-depth: 0
-
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      # rust-toolchain.toml picks the compiler and the wasm32 target.
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
-        with:
-          shared-key: vectorized-feature-off-wasm
-          # Restore always, save on push-to-main only.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Resolve base SHA
-        id: base
-        env:
-          INPUT_BASE: ${{ inputs.base_sha }}
-        run: |
-          set -euo pipefail
-          BASE="${INPUT_BASE:-}"
-          if [ -z "$BASE" ]; then
-            BASE="$(git rev-parse HEAD^ 2>/dev/null || echo '')"
-          fi
-          echo "base_sha=$BASE" >> "$GITHUB_OUTPUT"
-          echo "Resolved base SHA: '$BASE' (event=${{ github.event_name }})"
-
-      # Cache the BASE-tree feature-OFF wasm + its declaration file, keyed by base SHA.
-      # A re-run on the same base reuses it instead of rebuilding.
-      - name: Restore cached base-tree wasm
-        id: base-cache
-        if: steps.base.outputs.base_sha != ''
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: base-wasm
-          key: feature-off-base-wasm-${{ runner.os }}-${{ steps.base.outputs.base_sha }}
-
-      # Second checkout of the base tree (only on cache miss and when a base SHA exists).
-      - name: Checkout base tree
-        if: steps.base.outputs.base_sha != '' && steps.base-cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          ref: ${{ steps.base.outputs.base_sha }}
-          path: base-tree
-          persist-credentials: false
-
-      - name: Build BASE-tree feature-OFF wasm (cache miss only)
-        if: steps.base.outputs.base_sha != '' && steps.base-cache.outputs.cache-hit != 'true'
-        # Build WITHOUT --features vectorized using the base tree's OWN release-wasm profile
-        # and a separate target dir so it never clobbers the head build cache.
-        run: |
-          set -euo pipefail
-          cargo build --profile release-wasm -p sparq-wasm --target wasm32-unknown-unknown \
-            --manifest-path base-tree/Cargo.toml --target-dir base-tree/target
-          BASE_WASM=$(find base-tree/target/wasm32-unknown-unknown/release-wasm -name "sparq_wasm*.wasm" | head -1)
-          if [ -z "$BASE_WASM" ]; then
-            echo "ERROR: no sparq_wasm*.wasm found in base-tree build output" >&2
-            exit 1
-          fi
-          mkdir -p base-wasm
-          cp "$BASE_WASM" base-wasm/base.wasm
-          # Base-tree declaration file may not exist on older base commits -> synthesize an
-          # empty one so the token reads 0 (fail-safe default).
-          if [ -f base-tree/bench/feature-off-declaration.json ]; then
-            cp base-tree/bench/feature-off-declaration.json base-wasm/base-decl.json
-          else
-            echo '{}' > base-wasm/base-decl.json
-          fi
-          # MECHANISM V2 (sq-v3nel-v2): snapshot the base-tree per-PR declarations directory
-          # so leg 2 can set-difference it against the head tree. Absent on pre-V2 base
-          # commits -> synthesize an EMPTY dir (fail-safe: an absent dir reads as no
-          # declarations, so an undeclared byte change still fails).
-          mkdir -p base-wasm/base-declarations
-          if [ -d base-tree/bench/feature-off-declarations ]; then
-            cp -a base-tree/bench/feature-off-declarations/. base-wasm/base-declarations/
-          fi
-          echo "Base-tree feature-OFF wasm: $(wc -c < base-wasm/base.wasm) bytes"
-
-      - name: Build HEAD-tree feature-OFF wasm
-        # Builds WITHOUT --features vectorized — default features only. The release-wasm
-        # profile is size-optimised (opt-level z for cold parse crates, strip symbols).
-        run: |
-          set -euo pipefail
-          cargo build --profile release-wasm -p sparq-wasm --target wasm32-unknown-unknown
-          HEAD_WASM=$(find target/wasm32-unknown-unknown/release-wasm -name "sparq_wasm*.wasm" | head -1)
-          if [ -z "$HEAD_WASM" ]; then
-            echo "ERROR: no sparq_wasm*.wasm found under target/wasm32-unknown-unknown/release-wasm" >&2
-            exit 1
-          fi
-          cp "$HEAD_WASM" head.wasm
-          echo "Head-tree feature-OFF wasm: $(wc -c < head.wasm) bytes"
-
-      - name: Leg 2 — dynamic byte-identity (base tree vs head tree)
-        id: leg2
-        # If no base SHA could be resolved (e.g. a rootless first commit), there is nothing
-        # to compare against — pass with a note. Otherwise run the dynamic comparison.
-        run: |
-          set -euo pipefail
-          if [ -z "${{ steps.base.outputs.base_sha }}" ]; then
-            echo "[leg2] SKIP — no base SHA resolvable for event ${{ github.event_name }}; nothing to compare." \
-              | tee -a "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          # base-declarations may be absent on a cache-hit whose base was built before V2 -
-          # create an empty dir so the path always resolves (script treats it as no decls).
-          mkdir -p base-wasm/base-declarations
-          python3 scripts/check-vectorized-feature-off.py \
-            --leg2-dynamic base-wasm/base.wasm head.wasm \
-            base-wasm/base-decl.json bench/feature-off-declaration.json \
-            --declarations-dirs base-wasm/base-declarations bench/feature-off-declarations \
-            2>&1 | tee -a "$GITHUB_STEP_SUMMARY"; exit "${PIPESTATUS[0]}"
-
-      # sq-v3nel-v3: DERIVE the declaration when leg 2 reds. `core::panic::Location` records
-      # embed the LINE NUMBER of every panicking call site, so a comment block or an
-      # off-by-default `#[cfg(feature = ...)]` item MOVES BYTES without changing an
-      # instruction. This step rebuilds the head tree with every added line BLANKED (line
-      # count preserved) and requires a byte-identical result (and the same on the base side
-      # for removed lines); only then does it print the declaration to commit. Anything it
-      # cannot prove is REFUSED with a named reason.
-      # ADVISORY BY CONSTRUCTION: it does NOT make leg 2 pass (the declaration still has to be
-      # committed in a reviewed change), it needs no write token, and `continue-on-error`
-      # keeps a refusal (exit 2) from adding a second red. The PR number comes from the
-      # `pr_number` dispatch input or the squash-merge subject's trailing `(#N)`.
-      - name: Derive the feature-OFF declaration (advisory — leg 2's result is unchanged)
-        if: always() && steps.leg2.outcome == 'failure'
-        continue-on-error: true
-        env:
-          BASE_SHA: ${{ steps.base.outputs.base_sha }}
-          HEAD_SHA: ${{ github.sha }}
-          INPUT_PR: ${{ inputs.pr_number }}
-          HEAD_MSG: ${{ github.event.head_commit.message }}
-        run: |
-          set -uo pipefail
-          PR_NUMBER="${INPUT_PR:-}"
-          if [ -z "$PR_NUMBER" ]; then
-            PR_NUMBER="$(printf '%s\n' "$HEAD_MSG" | head -n 1 | grep -oE '\(#[0-9]+\)$' | tr -dc '0-9' || true)"
-          fi
-          python3 scripts/feature_off_autodeclare.py \
-            --repo . --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" --pr "${PR_NUMBER:-0}" \
-            --base-wasm base-wasm/base.wasm --head-wasm head.wasm --report-only
-
-      - name: Tripwire self-test (leg 2 comparator can fail)
-        # The test file runs the leg2 tripwires; exit non-zero means a tripwire did not fire.
-        run: python3 scripts/tests/test_vectorized_feature_off.py
-
-      - name: Tripwire self-test (the declaration derivation can refuse)
-        # always(): the derivation suite must also run when leg 2 failed.
+      - name: Leg 2 — no vectorized code in the default wasm bundles
+        run: python3 scripts/check-vectorized-feature-off.py --leg2
+      - name: Tripwire self-test (every leg can fail)
         if: always()
-        # Runs the derivation's own suite INCLUDING the mutation matrix, so a change that
-        # stops the derivation refusing a semantic drift fails here rather than silently
-        # auto-declaring one.
-        run: python3 scripts/tests/test_feature_off_autodeclare.py --mutate
+        run: python3 scripts/tests/test_vectorized_feature_off.py

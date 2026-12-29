@@ -62,6 +62,30 @@ fn service_joins_remote_into_local_via_mock() {
     assert_eq!(res.rows.len(), 1);
 }
 
+/// A results document may omit a binding. The algebra rewrite must keep the outer
+/// row whose remote solution has none.
+#[test]
+fn optional_service_with_an_omitted_binding_is_not_an_antijoin() {
+    let g = Graph::load_str(
+        "@prefix ex: <http://ex/> . ex:a a ex:T . ex:b a ex:T . ex:c a ex:T .",
+        "turtle",
+    )
+    .unwrap();
+    let body = r#"{"head":{"vars":["s","x"]},"results":{"bindings":[
+            {"s":{"type":"uri","value":"http://ex/a"},"x":{"type":"literal","value":"A"}},
+            {"s":{"type":"uri","value":"http://ex/b"}}
+        ]}}"#;
+    let _g = service_transport::install(Box::new(Canned(body)));
+    let result = crate::query(
+        &g,
+        "PREFIX ex: <http://ex/> SELECT ?s WHERE { ?s a ex:T
+             OPTIONAL { SERVICE <http://remote/> { ?s ex:name ?x } } FILTER(!BOUND(?x)) } ORDER BY ?s",
+    )
+    .unwrap();
+    let rows: Vec<_> = result.rows.iter().map(|r| r[0].as_ref().unwrap().to_string()).collect();
+    assert_eq!(rows, ["<http://ex/b>", "<http://ex/c>"]);
+}
+
 #[test]
 fn service_silent_swallows_mock_error() {
     let g = Graph::load_str("@prefix ex: <http://ex/> . ex:a a ex:T .", "turtle").unwrap();

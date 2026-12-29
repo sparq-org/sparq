@@ -15,7 +15,7 @@
 
 #![cfg(target_arch = "wasm32")]
 
-use sparq_text_wasm::TextSearch;
+use sparq_text_wasm::{TermCompletion, TextSearch};
 use wasm_bindgen_test::*;
 
 // The quick-brown-fox example the /surface/full-text page demonstrates.
@@ -109,4 +109,21 @@ fn text_misuse_errors_cleanly() {
          SELECT ?s WHERE { <http://ex/x> text:matches \"fox\" . }",
     )
     .is_err());
+}
+
+/// Completion keeps its index between calls and reports a bad document as an error.
+#[wasm_bindgen_test]
+fn completion_in_wasm() {
+    let terms = TermCompletion::new(
+        "<http://ex/a> <http://www.w3.org/2000/01/rdf-schema#label> \"Caf\u{e9}\"@fr .",
+        "ntriples",
+    )
+    .expect("the document must load");
+    for typed in ["CAF\u{c9}", "cafe\u{301}"] {
+        assert_eq!(
+            terms.complete(typed, 5, vec![], 0),
+            "[{\"iri\":\"http://ex/a\",\"kind\":\"label\",\"label\":\"Caf\u{e9}\",\"lang\":\"fr\",\"edits\":0}]"
+        );
+    }
+    assert!(TermCompletion::new("<", "ntriples").is_err());
 }

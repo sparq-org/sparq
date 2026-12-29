@@ -6,10 +6,10 @@
 # SBOM is generated ONCE and asserted twice. Artifacts: `sbom-cyclonedx` and
 # `sbom-js-cyclonedx`.
 #
-# WHEN: push to main, nightly (05:11 UTC; re-audits the unchanged graph for newly
-# disclosed advisories) and manual dispatch. It does not run on pull requests; the one
-# required PR check is ci-fast (docs/branch-protection.md). To check a dependency change
-# before merging: `gh workflow run supply-chain.yml --ref <branch>`.
+# WHEN: after merges, started by post-merge.yml (ci/post-merge.toml); nightly (05:11 UTC;
+# re-audits the unchanged graph for newly disclosed advisories); and manual dispatch. It
+# does not run on pull requests; the one required PR check is ci-fast
+# (docs/branch-protection.md). To check a dependency change before merging: `gh workflow run supply-chain.yml --ref <branch>`.
 #
 #   deny  : cargo-deny over advisories + bans + sources + licenses. ALL GATING
 #           (advisories un-degraded — sq-toze.2/GX-1; CVSS-4.0 blocker sq-q8de resolved).
@@ -20,8 +20,6 @@
 name: supply-chain
 
 on:
-  push:
-    branches: [main]
   schedule:
     - cron: "11 5 * * *"
   workflow_dispatch:
@@ -29,19 +27,22 @@ on:
 permissions:
   contents: read
 
-# The event is in the key so a scheduled run and a push to main never cancel each other.
+# The event is in the key so a nightly run and one after a merge never replace each other.
 concurrency:
   group: supply-chain-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   supply-chain-gates:
     name: supply-chain gates (deny + vet + SBOM + VEX + OpenSSF + js-sbom)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-6' || format('{0}-supply-chain-gates', github.run_id) }}
+      queue: max
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # ---- former job: VEX ↔ deny.toml sync (GS-5) — GATING ----
       # sq-toze.29 (GS-5): the published VEX (supply-chain/vex.cdx.json) and
@@ -55,7 +56,9 @@ jobs:
       # regression in the check itself is caught. Unconditional: a doc/config PR can
       # touch the checked-in files without changing Rust.
       - name: Rust dependency graph coverage self-test
-        run: python3 scripts/tests/test_rust_dependency_graphs.py
+        run: |
+          python3 scripts/tests/test_rust_dependency_graphs.py
+          python3 scripts/tests/test_advisory_issue_body.py
 
       - name: VEX ↔ deny.toml drift self-test
         run: python3 scripts/tests/test_vex_deny_drift.py
@@ -108,8 +111,8 @@ jobs:
       # package, the recorded version, and the thing that pins it. A RED here is normally
       # the GOOD news (the graph moved, most likely because a patch became reachable);
       # the response is to update/close the record, never to relax the check. It cannot
-      # detect advisories — it has no feed and no network — so Dependabot remains the npm
-      # surveillance surface; this only keeps the DISPOSITION from going quietly stale.
+      # detect advisories — it has no feed and no network; the `npm audit` step at the end does
+      # that for runtime packages. This only keeps the DISPOSITION from going quietly stale.
       # Pure-stdlib Python (json/re/pathlib on the runner's 3.12), consistent with this
       # job's other checks; unconditional because its inputs are checked-in files, not
       # the Rust dependency graph. Self-test first, so a regression in the check itself
@@ -169,7 +172,7 @@ jobs:
           rustup default stable
           rustup show active-toolchain
       - name: Install cargo-deny + cargo-vet + cargo-cyclonedx
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: cargo-deny,cargo-vet@0.10.2,cargo-cyclonedx
 
@@ -177,23 +180,6 @@ jobs:
       # GATING: integrity checks that don't read the RustSec advisory DB.
       - name: cargo-deny check (bans + sources + licenses) — GATING
         run: python3 scripts/rust-dependency-graphs.py deny-integrity
-      # sq-toze.2 (GX-1): advisories is GATING again. The CVSS-4.0 parse
-      # blocker (sq-q8de) that forced `continue-on-error` is RESOLVED — cargo-deny >= 0.19
-      # parses CVSS v4.0 advisories, so the freshly-cloned RustSec DB loads and the
-      # per-advisory `ignore` rules apply as intended. The deny.toml policy is fail-closed:
-      # `yanked = "deny"` and (advisories v2) every unignored advisory FAILS the check;
-      # only the justified ignores in `deny.toml [advisories].ignore` (each with a documented
-      # reason + tracking bead) are tolerated. A REAL vulnerability or a yanked crate now
-      # blocks the PR. Verified: removing a justified ignore makes `cargo deny check advisories`
-      # exit non-zero ("advisories FAILED"); with the ignores in place it is "advisories ok".
-      # This is the PR-time gate; the daily watchdog
-      # (dependency-monitoring.yml) remains as defence-in-depth for advisories disclosed
-      # between PRs.
-      # The preferred remediation is REMOVING the dependency, not adding an ignore —
-      # sq-5ah3p retired RUSTSEC-2025-0134 (`rustls-pemfile`) that way, migrating the mTLS PEM
-      # parse onto `rustls-pki-types`' `PemObject`.
-      - name: cargo-deny check (advisories) — GATING
-        run: python3 scripts/rust-dependency-graphs.py deny-advisories
 
       # ---- former job: cargo-vet (per-dependency audit attestations) — GATING ----
       # sq-toze.8 (GX-7): GATING. `cargo vet` verifies every crate in the tree
@@ -225,6 +211,15 @@ jobs:
           python3 vendor/zk-sdk/verify.py --smoke
           python3 vendor/zk-sdk/verify.py --feature-matrix
           python3 vendor/zk-sdk/tests/test_provenance.py
+          # The recursion build script downloads this archive from a bucket that now refuses
+          # access. The SDK's own v3.0.6 commit holds the same bytes in Git LFS. The digest
+          # is the one the build script checks, and it checks it again.
+          export RECURSION_SRC_PATH="$RUNNER_TEMP/recursion_zkr.zip"
+          curl --fail --silent --show-error --location --proto '=https' --retry 5 \
+            --output "$RECURSION_SRC_PATH" \
+            https://media.githubusercontent.com/media/risc0/risc0/1cc70cf05033a79ebc90f07c679cb4bd1cd301b9/risc0/circuit/recursion/src/recursion_zkr.zip
+          echo "744b999f0a35b3c86753311c7efb2a0054be21727095cf105af6ee7d3f4d8849  $RECURSION_SRC_PATH" \
+            | sha256sum --check --strict
           python3 vendor/zk-sdk/edge_matrix.py
       - name: cargo-vet check — GATING
         run: python3 scripts/rust-dependency-graphs.py vet
@@ -383,3 +378,36 @@ jobs:
             exit 1
           fi
           python3 scripts/check-sbom-supplier.py "${generated[@]}"
+
+      # sq-toze.2 (GX-1): advisories is GATING again. The CVSS-4.0 parse
+      # blocker (sq-q8de) that forced `continue-on-error` is RESOLVED — cargo-deny >= 0.19
+      # parses CVSS v4.0 advisories, so the freshly-cloned RustSec DB loads and the
+      # per-advisory `ignore` rules apply as intended. The deny.toml policy is fail-closed:
+      # `yanked = "deny"` and (advisories v2) every unignored advisory FAILS the check;
+      # only the justified ignores in `deny.toml [advisories].ignore` (each with a documented
+      # reason + tracking bead) are tolerated. A REAL vulnerability or a yanked crate now
+      # blocks the PR. Verified: removing a justified ignore makes `cargo deny check advisories`
+      # exit non-zero ("advisories FAILED"); with the ignores in place it is "advisories ok".
+      # This is the PR-time gate; the daily watchdog
+      # (dependency-monitoring.yml) remains as defence-in-depth for advisories disclosed
+      # between PRs.
+      # The preferred remediation is REMOVING the dependency, not adding an ignore —
+      # sq-5ah3p retired RUSTSEC-2025-0134 (`rustls-pemfile`) that way, migrating the mTLS PEM
+      # parse onto `rustls-pki-types`' `PemObject`.
+      # After the other Rust checks on purpose: an advisory can wait for an upstream release,
+      # and a failed step skips the ones below it, so further up it would hide their results.
+      # The job still fails.
+      - name: cargo-deny check (advisories) — GATING
+        if: ${{ !cancelled() }}
+        run: python3 scripts/rust-dependency-graphs.py deny-advisories
+
+      # #3769: the npm counterpart of `cargo deny check advisories`. Dev-only packages are left
+      # to the Dependabot alerts and supply-chain/npm-advisories.md. Last, and run whatever the
+      # steps above did, so that a new advisory or a registry outage hides none of them and none
+      # of them hides an advisory.
+      - name: npm runtime advisories (high and critical) — GATING
+        if: ${{ !cancelled() }}
+        run: |
+          for lock in . js/zk-query js/zk-result; do
+            npm --prefix "$lock" audit --package-lock-only --omit=dev --audit-level=high
+          done

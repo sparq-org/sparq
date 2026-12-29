@@ -34,6 +34,11 @@ on:
         type: choice
         options: [memory, embedded, durable]
         default: memory
+      crypt_provider:
+        description: "Encryption at rest (local = envelopes under a key generated for the run; needs the durable storage mode)."
+        type: choice
+        options: [none, local]
+        default: none
 
 # Cap the lane to a single concurrent run repo-wide. `cancel-in-progress: false` on purpose: cancelling
 # mid-run orphans the socat sidecar container and the detached server process.
@@ -54,7 +59,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: shellcheck run.sh
         run: shellcheck crates/sparq-lws-core/conformance/{run,server-lifecycle}.sh
@@ -73,13 +78,16 @@ jobs:
     timeout-minutes: 60
     env:
       PSS_SPARQ_BACKEND: ${{ inputs.sparq_backend }}
+      SOLID_SERVER_CRYPT_PROVIDER: ${{ inputs.crypt_provider }}
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: build the server binary
-        run: cargo build --release -p sparq-lws-core
+        run: cargo build --release -p sparq-lws-core --features crypt
 
       # run.sh pre-flights every external prerequisite (Keycloak realm, ath-patched CTH image, Docker)
       # and fails with an actionable message if the runner does not have them. It then ratchets the
@@ -91,6 +99,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: lws-cth-reports-${{ inputs.sparq_backend }}
+          name: lws-cth-reports-${{ inputs.sparq_backend }}${{ inputs.crypt_provider == 'local' && '-encrypted' || '' }}
           path: crates/sparq-lws-core/conformance/reports/
           if-no-files-found: warn

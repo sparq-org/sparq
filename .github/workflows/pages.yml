@@ -76,7 +76,8 @@ on:
     # so it triggers this rebuild) and (b) the "Seed Pages dashboard" push, whose commit
     # message carries [skip ci] (so it never re-triggers). The `concurrency: pages` group
     # below already serialises any overlapping main+benchmark-data runs into one live deploy.
-    branches: [main, benchmark-data]
+    # For (1), post-merge.yml starts this workflow on main (ci/post-merge.toml).
+    branches: [benchmark-data]
   workflow_dispatch:
 
 # Least-privilege (Scorecard TokenPermissions): read by default; the deploy job
@@ -97,8 +98,11 @@ jobs:
     # re-publishes the paper factory; both are CI-written branches, never PR refs.
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/benchmark-data'
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-3' || format('{0}-build', github.run_id) }}
+      queue: max
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # sq-gdhy — ALWAYS build the `main` site source, even when this run was
           # triggered by a benchmark-data push: the benchmark-data branch is an orphan
@@ -108,82 +112,49 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
-        with:
-          # CI-economy (2026-07-18 directive 2b): this wasm lane compiles
-          # the same sparq-wasm dependency stack as the other js/pages/gui/site wasm
-          # lanes — ONE shared dependency cache across them keeps demand inside the
-          # 10 GB Actions-cache budget (sq-3sbrr doctrine: save on push-to-main
-          # only, so PR runs are restore-only and never churn the shared budget).
-          shared-key: site-wasm
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
-      # PR #3511 review finding 5: redundant second cargo cache REMOVED —
-      # the Swatinem/rust-cache above (shared-key: site-wasm) already caches
-      # ~/.cargo/registry + ~/.cargo/git + target/ across the js/pages/gui/site wasm
-      # lanes, restore-only off main. The former PR-scoped `actions/cache`
-      # (pages-wasm-…-hashFiles(Cargo.lock)) covered the same paths and only churned
-      # the shared 10 GB Actions-cache budget with a duplicate PR-scoped copy.
-
-      # Prebuilt, SHA-pinned, exactly-versioned wasm-pack (sq-khm3f, #5776): a
-      # `cargo install` recompiles it from crates.io and flakes on a registry blip.
-      - name: Install wasm-pack
-        uses: jetli/wasm-pack-action@0d096b08b4e5a7de8c28de67e11e945404e9eefa # v0.4.0
+      # The bundle (crates/sparq-wasm → js/wasm) that the live REPL loads.
+      - name: Provide the sparq wasm bundle
+        uses: ./.github/actions/wasm-bundle
         with:
-          version: v0.15.0
+          bundle: web
 
-      # Build the lean wasm bundle (crates/sparq-wasm → js/wasm) that the live REPL loads.
-      # sq-jpki.1 — repo-root npm workspaces: `js/` is now a workspace member and the
-      # per-member lock was dropped; this `npm ci` (run in js/) installs the js member's closure
-      # FROM the repo-root `package-lock.json`. wasm-pack is already on PATH (installed above), so
-      # js/'s `prepare` git-pin build is satisfied. `npm run build:wasm` then (re)builds the lean
-      # bundle explicitly, exactly as before — the export tree this produces is unchanged.
-      - name: Build sparq wasm bundle
-        working-directory: js
-        run: |
-          npm ci
-          npm run build:wasm
-
-      # #7031 — build the OWL 2 DL bundle (crates/sparq-dl-wasm → js/wasm-dl) behind
+      # #7031 — the OWL 2 DL bundle (crates/sparq-dl-wasm → js/wasm-dl) behind
       # `checkOwlDl`; the site's prebuild sync-wasm step copies it next to the self-hosted ESM
       # entry /wasm/sparq.js, which imports it lazily on the first call.
-      - name: Build OWL 2 DL wasm bundle
-        working-directory: js
-        run: npm run build:wasm:dl
+      - name: Provide the OWL 2 DL wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: dl
 
-      # sq-0po6 — build the tier-b "W-reason" bundle (crates/sparq-reason-wasm,
-      # with --features explain) that drives the live /surface/inference page. Its
-      # wasm-pack output stays in the crate's pkg/; the site's prebuild sync-wasm step
-      # copies it into public/wasm/reason/. Separate from the lean bundle so the landing
-      # page stays light (the page lazy-loads it on first interaction).
-      - name: Build W-reason wasm bundle
-        working-directory: js
-        run: npm run build:reason-wasm
+      # The tier-b bundles that the live /surface/inference (sq-0po6), /surface/streaming-rsp
+      # (sq-11zy) and /surface/full-text (sq-xoxu) pages lazy-load on first interaction. Their
+      # wasm-pack output stays in each crate's pkg/; the site's prebuild sync-wasm step copies it
+      # into public/wasm/. Separate from the main bundle so the landing page stays light.
+      - name: Provide the W-reason wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: reason
 
-      # sq-11zy — build the tier-b "W-rsp" bundle (crates/sparq-rsp-wasm, the
-      # windowed RSP-QL stream processor) that drives the live /surface/streaming-rsp page.
-      # Its wasm-pack output stays in the crate's pkg/; the site's prebuild sync-wasm step
-      # copies it into public/wasm/rsp/. Separate from the lean bundle so the landing page
-      # stays light (the page lazy-loads it on first interaction).
-      - name: Build W-rsp wasm bundle
-        working-directory: js
-        run: npm run build:rsp-wasm
+      - name: Provide the W-rsp wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: rsp
 
-      # sq-xoxu — build the tier-b "W-text" bundle (crates/sparq-text-wasm, the
-      # BM25 inverted index + `text:` magic predicates) that drives the live
-      # /surface/full-text page. Its wasm-pack output stays in the crate's pkg/; the site's
-      # prebuild sync-wasm step copies it into public/wasm/text/. Separate from the lean
-      # bundle so the landing page stays light (the page lazy-loads it on first interaction).
-      - name: Build W-text wasm bundle
-        working-directory: js
-        run: npm run build:text-wasm
+      - name: Provide the W-text wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: text
+
+      # Build the federated query planner bundle (crates/sparq-fedplan-wasm) that the federation
+      # demo on /capabilities loads when it opens. Handled like the W-text bundle above.
+      - name: Provide the federation planner wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: fedplan
 
       # sq-gum8 — install the Typst CLI so the paper-factory build step
       # (site/scripts/build-papers.mjs, run by `prebuild`) can compile site/papers/*.typ
@@ -251,9 +222,10 @@ jobs:
       # collapsed to /app.)
       #
       # `npm install` at the repo root resolves the gui/app workspace member's deps from the
-      # repo-root package-lock (mirrors gui.yml's gui-app job); it does NOT touch the wasm bundle.
+      # repo-root package-lock (mirrors gui.yml's gui-app job); `--ignore-scripts`
+      # keeps the workspace `prepare` hooks from building wasm bundles nothing here ships.
       - name: Install gui/app workspace dependencies
-        run: npm install
+        run: npm install --ignore-scripts
       - name: Build the operational GUI frontend (hosted web target)
         working-directory: gui/app
         run: npm run build:web   # presync check + prebuild sync-wasm (js/wasm → public/wasm), then next build → out/ (basePath /app)
@@ -265,7 +237,7 @@ jobs:
       # lanes are only equivalent if they build with the same renderer, and
       # scripts/check-guide-publish-wiring.py fails the build if they diverge.
       - name: Install mdbook (pinned)
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: mdbook@0.4.40
       # Shared with docs.yml so the validate lane and the publish lane cannot drift. The script
@@ -345,7 +317,7 @@ jobs:
       # 0.23.0 is the version lycheeverse/lychee-action@v2.8.0 ships, so behaviour matches the
       # markdown gate.
       - name: Install lychee
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: lychee@0.23.0
       - name: Link-check the static-export HTML (lychee --offline)

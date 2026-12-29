@@ -216,31 +216,6 @@ pub mod distinct_pushdown_testing {
     }
 }
 
-/// Test-only surface for the OPT-IN characteristic-set anchor-incidence prune (bead
-/// `sq-jnb1e`, the `cs-anchor-incidence` feature): toggle the prune and read whether it fired
-/// plus how many candidate predicates it eliminated, so the differential acceptance test can
-/// compare the incidence-pruned block scan against the exact scan within one binary. NOT part
-/// of the stable query API. [FABLE-5]
-#[cfg(feature = "cs-anchor-incidence")]
-#[doc(hidden)]
-pub mod anchor_incidence_testing {
-    /// Enables/disables the incidence prune on the current thread, returning the previous
-    /// value.
-    pub fn set_enabled(v: bool) -> bool {
-        crate::exec::anchor_incidence::set_enabled(v)
-    }
-
-    /// Clears the per-query incidence statistics.
-    pub fn reset_stats() {
-        crate::exec::anchor_incidence::reset_stats()
-    }
-
-    /// `(incidence_built, predicates_pruned)` since the last [`reset_stats`].
-    pub fn stats() -> (bool, usize) {
-        crate::exec::anchor_incidence::stats()
-    }
-}
-
 /// Test/measurement hooks for the correlated (theta) anti-join — the
 /// `OPTIONAL … FILTER(!bound(?nb))` negation idiom with a correlated inner FILTER
 /// (bead sq-7d3dj.30.9, SP2Bench q06). A semantics-preserving perf optimisation that
@@ -604,8 +579,14 @@ pub enum SpatialQuery<'a> {
     /// `inclusive` distinguishes `<=` (true) from `<` (false); the provider may
     /// ignore it and return a (still-correct) superset.
     DistanceWithin { point_wkt: &'a str, radius: f64, unit_iri: &'a str, inclusive: bool },
-    /// `geof:sfWithin(?g, box)` / `geof:sfIntersects(?g, box)` — a window/range
-    /// scan. `arg_wkt` is the constant geometry's lexical form.
+    /// A `geof:` relation that holds only between geometries with a common point
+    /// (`sfIntersects`, `sfWithin`, `sfContains`, `sfTouches`, `ehMeet`, `rcc8ec`, …)
+    /// between the variable and a constant, in EITHER operand order — a window/range
+    /// scan. `arg_wkt` is the constant geometry's lexical form. The candidates must
+    /// cover every indexed geometry that intersects it, not only those within it.
+    /// Two EMPTY geometries are `sfEquals` without intersecting, so a provider must not
+    /// report an empty geometry as [indexed](SpatialProvider::is_indexed), or must return
+    /// it as a candidate when the constant is empty.
     BboxIntersects { arg_wkt: &'a str },
 }
 
@@ -663,7 +644,7 @@ pub trait SpatialProvider: Send + Sync {
     fn is_indexed(&self, term: &Term) -> bool;
 
     /// The ID-LEVEL indexed universe: the dictionary ids of the geometries this
-    /// index holds an opinion on — the exact id-set of the terms for which
+    /// index holds an opinion on — ids of terms for which
     /// [`is_indexed`](Self::is_indexed) returns `true` — returned ONLY when that
     /// set was resolved against the SAME dict identified by `dict_ptr`
     /// (`std::ptr::from_ref(graph.dict()) as usize`), else `None`.
@@ -671,9 +652,9 @@ pub trait SpatialProvider: Send + Sync {
     /// This lets the pushdown replace a per-row `Term` materialisation +
     /// `is_indexed` hash with a pure `FxHashSet<Id>` lookup on the scanned
     /// column. It is a PURE OPTIMISATION of the `is_indexed` decision: for a row
-    /// whose binding id is `i`, `set.contains(&i)` MUST equal
-    /// `is_indexed(&graph.dict().term(i))` — same keep/drop verdict, so the result
-    /// is byte-identical to the per-row path. The FRESHNESS contract is
+    /// whose binding id is `i`, `set.contains(&i)` MUST imply
+    /// `is_indexed(&graph.dict().term(i))`. Leaving an indexed id out is safe: its rows
+    /// stay for the exact `geof:` FILTER. The FRESHNESS contract is
     /// load-bearing: an id-set only maps to the right terms against the dict it
     /// came from, so the provider returns `Some` ONLY when certain the dict
     /// matches and `None` on ANY doubt — whereupon the engine uses the per-row
@@ -731,6 +712,9 @@ pub trait SpatialProvider: Send + Sync {
 /// uninstalled when the closure returns. Composes with [`with_functions`] (you
 /// want BOTH: the registry does the exact refinement, the index the pushdown) in
 /// either nesting order. [OPUS-4.8]
+///
+/// If the `geof:` function is not registered, a query that evaluates its FILTER fails.
+/// When the index leaves no row to evaluate, the result is empty instead.
 pub fn with_spatial_index<T>(idx: std::sync::Arc<dyn SpatialProvider>, f: impl FnOnce() -> T) -> T {
     let _guard = exec::spatial::install(idx);
     f()
@@ -4344,10 +4328,7 @@ mod tests {
 // [FABLE-5] (sq-lsp7k.10) Named parameterized SPARQL templates — the shared definition +
 // typed-JSON-binding layer under the server's REST template store and the MCP
 // `template_invoke` tool. NON-DEFAULT `templates` feature (builds on `params`); when off,
-// zero of this code compiles. Declared at the END of this file deliberately: inserting a
-// compiled-out declaration mid-file would shift `line!()`/`Location` values of the
-// always-compiled code below it and move feature-OFF wasm bytes for no reason (the
-// vectorized-feature-off gate's drift class).
+// zero of this code compiles.
 #[cfg(feature = "templates")]
 #[cfg_attr(docsrs, doc(cfg(feature = "templates")))]
 pub mod templates;

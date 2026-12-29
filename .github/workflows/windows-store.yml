@@ -8,30 +8,17 @@
 # compiles and then fails at run time, such as opening a directory without
 # `FILE_FLAG_BACKUP_SEMANTICS`. Every other lane that runs these tests is Linux.
 #
-# Not a required check (the only required PR check is ci-fast, docs/branch-protection.md).
-# It runs on pull requests and pushes to main that touch sparq-core or this file, and on
-# dispatch.
+# Not a required check (the only required PR check is ci-fast, docs/branch-protection.md), and
+# POST-MERGE: it runs on main after merges that touch its inputs (ci/post-merge.toml). A
+# Windows host is one of the slowest runner claims here, and a break on main opens this lane's
+# issue through .github/workflows/nightly-alerts.yml. Dispatch it on a branch before merging a
+# store change.
 #
 # Third-party actions are pinned by full commit SHA; the trailing `# vX.Y.Z` comment is what
 # Dependabot follows to bump the pin.
 name: windows-store
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened]
-    # Duplicated under `push` below (Actions has no YAML anchors): keep the two identical.
-    paths:
-      - "crates/sparq-core/**"
-      - ".github/workflows/windows-store.yml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-  push:
-    branches: [main]
-    paths:
-      - "crates/sparq-core/**"
-      - ".github/workflows/windows-store.yml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
   workflow_dispatch:
 
 permissions:
@@ -39,7 +26,7 @@ permissions:
 
 concurrency:
   group: windows-store-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -49,9 +36,12 @@ jobs:
   store-tests:
     name: sparq-core store tests (Windows)
     runs-on: windows-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-5' || format('{0}-store-tests', github.run_id) }}
+      queue: max
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # rust-toolchain.toml selects the pinned compiler; this only shows which one ran.
       - name: Rust (pinned by rust-toolchain.toml)

@@ -114,17 +114,32 @@ pub fn conjunction_satisfiable(
     if distinct == 0 {
         return Tri::Yes;
     }
-    let build = || -> Result<Region, Unknown> {
-        let mut acc = Region::full();
-        for r in pos {
-            acc = acc.and(&region(r, 0)?);
-        }
-        for r in neg {
-            acc = acc.and(&region(r, 0)?.not());
-        }
-        Ok(acc.and(&one_of(values)?.not()))
-    };
-    build().map_or(Tri::Unknown, |r| at_least(&r, distinct as u64))
+    conjunction(pos, neg, values).map_or(Tri::Unknown, |r| at_least(&r, distinct as u64))
+}
+
+/// The values in every range of `pos` and none of `values`, when they are at most `max`
+/// integers or listed values.
+pub(crate) fn conjunction_values(
+    pos: &[DataRangeExpr],
+    values: &[Value],
+    max: usize,
+) -> Option<Vec<Value>> {
+    conjunction(pos, &[], values).ok()?.values(max)
+}
+
+fn conjunction(
+    pos: &[DataRangeExpr],
+    neg: &[DataRangeExpr],
+    values: &[Value],
+) -> Result<Region, Unknown> {
+    let mut acc = Region::full();
+    for r in pos {
+        acc = acc.and(&region(r, 0)?);
+    }
+    for r in neg {
+        acc = acc.and(&region(r, 0)?.not());
+    }
+    Ok(acc.and(&one_of(values)?.not()))
 }
 
 fn at_least(r: &Region, n: u64) -> Tri {

@@ -3,6 +3,16 @@
 
 Every separately pinned guest, including the canonicalisation regression guest,
 has its own workspace and lock. A missing lock fails its gate.
+
+`watch-advisories` also reads the locks of the desktop app, the fuzz targets, the
+benchmarks and other small standalone workspaces. The scheduled monitoring run uses
+it. A lock that no longer matches its manifests fails there too, because the graph
+it describes cannot be checked: run `cargo metadata` on that manifest and commit it.
+
+`locks` checks only that: every lock still fits its manifests. A new dependency of a crate
+under crates/ also changes the lock of each workspace that uses the crate by path. ci-fast
+runs it when a Cargo.toml or Cargo.lock changes. It reads the crates.io index and the git
+dependencies and downloads no crate archive.
 """
 from __future__ import annotations
 
@@ -21,9 +31,37 @@ MANIFESTS = (
     Path("zk/sparql-evaluator/methods/guest/Cargo.toml"),
     Path("zk/sparql-evaluator/methods/guest-authrdf/Cargo.toml"),
     Path("zk/sparql-evaluator/methods/guest-canon/Cargo.toml"),
+    Path("zk/sparql-evaluator/methods/guest-mpc-input/Cargo.toml"),
     Path("proof-methods/Cargo.toml"),
 )
-ACTIONS = ("deny-integrity", "deny-advisories", "fetch", "vet", "sbom", "sbom-paths", "patch-policy")
+# Checked for advisories only: nothing here is a published crate or a proof guest.
+STANDALONE = (
+    Path("bench/ac/Cargo.toml"),
+    Path("bench/ac/live/Cargo.toml"),
+    Path("bench/ac/odre/exporter/Cargo.toml"),
+    Path("bench/ac/overhead/Cargo.toml"),
+    Path("bench/alloc-track/Cargo.toml"),
+    Path("bench/jsonld-context/Cargo.toml"),
+    Path("bench/memtier/Cargo.toml"),
+    Path("bench/overlay-count/Cargo.toml"),
+    Path("bench/parse/Cargo.toml"),
+    Path("bench/rsp-window-differential/Cargo.toml"),
+    Path("bench/serve-throughput/Cargo.toml"),
+    Path("bench/serve/Cargo.toml"),
+    Path("bench/service-fed-loopback/Cargo.toml"),
+    Path("bench/trust-graph/Cargo.toml"),
+    Path("bench/zk-compose/family_curve/Cargo.toml"),
+    Path("bench/zk-trace/Cargo.toml"),
+    Path("bench/zk/Cargo.toml"),
+    Path("examples/Cargo.toml"),
+    Path("fuzz/Cargo.toml"),
+    Path("gui/src-tauri/Cargo.toml"),
+    Path("research/hardware/wgpu-spike/Cargo.toml"),
+    Path("site/scripts/vcq-vectors-gen/Cargo.toml"),
+)
+# Has its own gates (zk-native-composition.yml); only `locks` reads it here.
+NATIVE_COMPOSITION = Path("zk/native-composition/Cargo.toml")
+ACTIONS = ("deny-integrity", "deny-advisories", "watch-advisories", "fetch", "vet", "sbom", "sbom-paths", "patch-policy", "locks")
 SDK_PATCHES = {
     "ark-crypto-primitives": "0.5.0", "ark-relations": "0.5.1",
     "risc0-build": "3.0.6", "risc0-zkos-v1compat": "2.2.3",
@@ -34,9 +72,12 @@ SDK_PATCHES = {
 def command(action: str, manifest: Path, root: Path = ROOT) -> list[str]:
     cargo = os.environ.get("CARGO", "cargo")
     path = str(manifest)
-    if action.startswith("deny-"):
-        checks = ["advisories"] if action == "deny-advisories" else ["bans", "sources", "licenses"]
+    if action in ("deny-integrity", "deny-advisories", "watch-advisories"):
+        checks = ["bans", "sources", "licenses"] if action == "deny-integrity" else ["advisories"]
         return [cargo, "deny", "--manifest-path", path, "--config", str(root / "deny.toml"), "--locked", "check", *checks]
+    if action == "locks":
+        # `--dry-run` would hide the refusal that `--locked` gives for a stale lock.
+        return [cargo, "update", "--quiet", "--workspace", "--locked", "--manifest-path", path]
     if action == "fetch":
         return [cargo, "fetch", "--manifest-path", path, "--locked"]
     if action == "vet":
@@ -95,8 +136,15 @@ def sbom_paths(root: Path) -> list[Path]:
 
 
 def run_graphs(action: str, root: Path = ROOT) -> int:
-    failed = False
-    for manifest in MANIFESTS:
+    """0: every graph passed. 1: one did not. `locks` answers 1 only when Cargo refused a lock
+    that no longer fits, and 2 for any other failure, such as an index it could not reach."""
+    failed = 0
+    manifests = MANIFESTS
+    if action in ("watch-advisories", "locks"):
+        manifests += STANDALONE
+    if action == "locks":
+        manifests += (NATIVE_COMPOSITION,)
+    for manifest in manifests:
         lock = root / manifest.with_name("Cargo.lock")
         try:
             (root / manifest).read_bytes()
@@ -107,15 +155,25 @@ def run_graphs(action: str, root: Path = ROOT) -> int:
                 # cyclonedx has no --locked switch. Fetch first, disable its network,
                 # and reject any lockfile change rather than publishing a new graph.
                 env["CARGO_NET_OFFLINE"] = "true"
-            result = subprocess.run(command(action, manifest, root), cwd=root, env=env, check=False)
+            result = subprocess.run(command(action, manifest, root), cwd=root, env=env, check=False,
+                                    stderr=subprocess.PIPE if action == "locks" else None, text=True)
+            if action == "locks":
+                print(result.stderr, end="", flush=True)
             if result.returncode != 0:
-                failed = True
+                stale = True
+                if action == "locks":
+                    stale = "cannot update the lock file" in result.stderr
+                    advice = ("This lock is out of date. Run "
+                              f"`cargo metadata --format-version 1 --manifest-path {manifest} > /dev/null` "
+                              "and commit it" if stale else "Cargo could not check this lock (its reason is above)")
+                    print(f"::error file={lock.relative_to(root)}::{advice}", flush=True)
+                failed = max(failed, 1 if stale else 2)
             if lock.read_bytes() != before:
                 raise ValueError(f"dependency operation changed {lock.relative_to(root)}")
         except (OSError, ValueError) as error:
             print(f"ERROR: {error}", file=sys.stderr)
-            failed = True
-    return int(failed)
+            failed = 2 if action == "locks" else max(failed, 1)
+    return failed
 
 
 def main() -> int:

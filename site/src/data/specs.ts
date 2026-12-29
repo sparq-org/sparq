@@ -94,6 +94,17 @@ export const SPECS: Spec[] = [
       "A zero-knowledge proof method that compiles the query into an arithmetic circuit over Merkle-root credentials; configurable by input cryptosuite, in-circuit hash and proving backend (Noir with UltraHonk, direct ACIR), with a security table per configuration against a classical and a quantum adversary.",
   },
   {
+    slug: "zksparql-query-plan",
+    source: "zksparql-query-plan.typ",
+    title: "Query Plans for Zero-Knowledge SPARQL Proofs",
+    shortName: "zksparql-query-plan",
+    status: "unofficial",
+    date: "2026-12-24",
+    editors: "Jesse Wright · the sparq project",
+    blurb:
+      "The mapping from the text of a SPARQL query to the plan that a circuit proof evaluates: a graph of bounded tables with capacities and a release record, and the canonical bytes and BLAKE3 hash that identify it.",
+  },
+  {
     slug: "zksparql-zkvm-method",
     source: "zksparql-zkvm-method.typ",
     title: "zkVM Proof Method for SPARQL Query Answers",
@@ -124,7 +135,7 @@ export const SPECS: Spec[] = [
     date: "2026-12-24",
     editors: "Jesse Wright · the sparq project",
     blurb:
-      "A proof method in which a measured program evaluates the query inside a trusted execution environment and the platform signs an attestation document that binds the statement; runs the zkVM method's relation natively, with AWS Nitro Enclaves as its registered platform, and states what the verifier trusts and its security against a classical and a quantum adversary.",
+      "A proof method in which a measured program evaluates the query inside a trusted execution environment and the platform signs an attestation document that binds the statement; runs the zkVM method's relation natively, on AWS Nitro Enclaves or Google Confidential Space, and states what the verifier trusts and its security against a classical and a quantum adversary.",
   },
   {
     slug: "zksparql-implementation-report",
@@ -215,6 +226,17 @@ export const SPECS: Spec[] = [
       "A proof method that compiles a bounded SPARQL query over columnar credentials into one Groth16 statement, proving the exact answer while keeping the credentials hidden.",
   },
   {
+    slug: "zksparql-exact-pq-method",
+    source: "zksparql-exact-pq-method.typ",
+    title: "Post-Quantum Exact Proof Method for SPARQL Query Answers",
+    shortName: "zksparql-exact-pq-method",
+    status: "unofficial",
+    date: "2026-12-24",
+    editors: "Jesse Wright · the sparq project",
+    blurb:
+      "The exact method with ML-DSA-44 signed credential registries and a transparent hash-based argument in place of Schnorr signatures and Groth16.",
+  },
+  {
     slug: "zksparql-security",
     source: "zksparql-security.typ",
     title: "Security Analysis of the ZK-SPARQL Specifications",
@@ -271,6 +293,17 @@ export const SPECS: Spec[] = [
       "The vec: vector-search extension to SPARQL — magic-predicate k-NN patterns with score bindings, answer-exact vs approximate modes, filtered-search answer-safety, the persisted store format and its staleness contract, embedding acquisition, and grounded-generation obligations — plus a normative embedding-provenance record (model, version, metric, normalisation, dimension) with a MUST-reject compatibility rule and a deterministic tie-break. Every normative assertion carries a testable ID; an informative report states which requirements the sparq build satisfies today.",
   },
   {
+    slug: "solid-vector-api",
+    source: "solid-vector-api.typ",
+    title: "Solid Vector Search API",
+    shortName: "solid-vector-api",
+    status: "unofficial",
+    date: "2026-12-24",
+    editors: "Jesse Wright · the sparq project",
+    blurb:
+      "An optional extension of the Solid SPARQL query specification: vector indexes as Solid resources, an HTTP interface for embeddings computed outside the server, and the vec: patterns evaluated only over entries the requester can read. Exact top-k is mandatory; approximate search is requested per query and carries a recall disclosure. A proposal: the end-to-end design is not implemented in sparq.",
+  },
+  {
     slug: "trust-graph-authz",
     source: "trust-graph-authz.typ",
     title:
@@ -281,6 +314,17 @@ export const SPECS: Spec[] = [
     editors: "Jesse Wright · the sparq project",
     blurb:
       "Pod-side admission of certified issuers for Solid/LWS: a normative, fail-closed derivation from Control-gated anchor rules over signed, time-windowed, scope-attenuating certification edges to an effective trust-rule set, its five safety invariants (attenuation-only, no ambient edges, meta-scope non-escalation, deny-by-absence, strict additivity), and a stateless trust block on a WAC/ACP decision endpoint. Clear-path only — no ZK, privacy, or unlinkability claim; the signature estate is not externally audited (open gate sq-qhy4).",
+  },
+  {
+    slug: "mcp-solid",
+    source: "mcp-solid.typ",
+    title: "MCP for Solid: Model Context Protocol Access to Solid Storages",
+    shortName: "mcp-solid",
+    status: "unofficial",
+    date: "2026-12-24",
+    editors: "Jesse Wright · the sparq project",
+    blurb:
+      "How a Model Context Protocol server gives an AI application access to a Solid storage: discovery of the endpoint from the storage description, tool names and JSON Schemas, access decisions that take both the user's WebID and the client identifier, audience-bound tokens that are never passed on, optional etag preconditions on writes, and errors that do not reveal unreadable resources. Reading is mandatory; writing, concurrency control, SPARQL query, SPARQL Update and notifications are optional classes. A proposal: sparq-mcp implements parts of it and claims no conformance.",
   },
   // [GPT-5.6] sq-tag1q.4 — publish the greenfield SPARQL-CRDT proposal through /specs.
   {
