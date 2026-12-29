@@ -877,6 +877,9 @@ pub fn update_in_place(graph: &mut Graph, sparql: &str) -> Result<(), String> {
 /// CLEAR/DROP/CREATE/LOAD) do not consult the budget — they are bounded by their operand
 /// size, which the request body-size limit already caps — so an unlimited budget (the
 /// default, via [`update_in_place`]) is byte-for-byte the previous behaviour.
+///
+/// When an operation fails, the ones before it stay applied. Use
+/// [`update_in_place_atomic_with_budget`] to apply all or none.
 pub fn update_in_place_with_budget(
     graph: &mut Graph,
     sparql: &str,
