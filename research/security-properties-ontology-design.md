@@ -636,7 +636,10 @@ which the gate records in its decision provenance.
 `sparq-mpc` protocols are annotated the same way, with `secx:assumption
 secx:HonestMajority` and `secx:SemiHonest` — so a preference requiring malicious-
 security or dishonest-majority mechanically excludes them. This is the honest encoding of
-"semi-honest only" in the property data, not just in prose.
+"semi-honest only" in the property data, not just in prose. Two leftOperand forms do this:
+a level requirement (`secx:requiresAdversaryModel gteq secx:Malicious`), and
+`secx:forbidsAssumption eq secx:SemiHonest`, which a method meets only by stating
+`secx:doesNotAssume` for that assumption (a method that is silent about it is refused).
 
 ---
 

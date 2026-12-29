@@ -961,6 +961,8 @@ mod tests {
                 .collect();
             RunTerms::new(challenge, word(2), entries).map(drop)
         };
+        let terms = terms_with(1, 2, &[1]);
+        assert_eq!((terms.challenge(), terms.query()), (&challenge, &word(2)));
         assert_eq!(roster(&[]), Err(BindingError::EmptyFederation));
         assert_eq!(roster(&[(1, 1), (2, 2)]), Ok(()));
         for repeated in [[(1, 1), (1, 2)], [(1, 1), (2, 1)]] {

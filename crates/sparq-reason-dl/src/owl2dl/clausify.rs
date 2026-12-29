@@ -188,8 +188,6 @@ pub enum Refusal {
 /// The ontology as DL-clauses plus its ABox and role hierarchy.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Clauses {
-    /// The work of making them that counts against the budget.
-    pub work: u64,
     pub atoms: Vec<AtomKind>,
     pub clauses: Vec<Clause>,
     pub abox: Abox,
@@ -392,12 +390,14 @@ impl Nfa {
 const MAX_CLAUSE_VARS: u32 = 1024;
 
 /// Translates `onto` to DL-clauses, or names the first axiom outside the fragment. Data
-/// range expansion may do at most `max_work` units of work.
+/// range expansion may do at most `max_work` units of work. The work done is left in `work`,
+/// refused or not.
 pub(crate) fn clausify(
     dict: &Dict,
     onto: &Ontology,
     max_work: u64,
     map: DatatypeMap,
+    work: &Cell<u64>,
 ) -> Result<Clauses, Unsupported> {
     let mut b = Builder {
         map,
@@ -428,6 +428,13 @@ pub(crate) fn clausify(
         hierarchy_work: Cell::new(0),
         universal: None,
     };
+    let done = translate(&mut b, onto);
+    // Copying a role is far cheaper than a step of the tableau.
+    work.set((b.work.get()).saturating_add(b.hierarchy_work.get() / 16));
+    done.map(|()| b.out)
+}
+
+fn translate(b: &mut Builder, onto: &Ontology) -> Result<(), Unsupported> {
     // Each datatype's distinct ranges, compared as the profile check compares them.
     let mut seen: FxHashMap<Id, Vec<(DataRange, bool)>> = FxHashMap::default();
     for (i, rec) in onto.axioms.iter().enumerate() {
@@ -474,9 +481,7 @@ pub(crate) fn clausify(
     let mut classes: Vec<(Id, Atom)> = b.class_atoms.iter().map(|(&c, &a)| (c, a)).collect();
     classes.sort_by_key(|&(_, a)| a);
     b.out.classes = classes;
-    // Copying a role is far cheaper than a step of the tableau.
-    b.out.work = (b.work.get()).saturating_add(b.hierarchy_work.get() / 16);
-    Ok(b.out)
+    Ok(())
 }
 
 impl Builder<'_> {

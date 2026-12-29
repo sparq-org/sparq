@@ -2,11 +2,7 @@
 //! the **SHARED** N3 admissibility reasoner — the whole point of issues #3275 and
 //! #6186.
 //!
-//! Before this, a protocol's trust model was recorded (at best) as an
-//! `secx:assumption secx:SemiHonest` triple, and `sparq_trust::admissibility` keys
-//! strictly on `(dimension, level)` through `secx:overDimension` + `secx:atLeast` —
-//! so no ODRL preference could exclude a semi-honest protocol. The load-bearing
-//! invariants pinned here, all computed by `sparq_trust::admissible` over this
+//! The load-bearing invariants pinned here, all computed by `sparq_trust::admissible` over this
 //! crate's `secprop::annotations_n3()` (no crate-local exclusion predicate):
 //!
 //! 1. `requiresAdversaryModel gteq secx:Malicious` **excludes every** sparq-mpc
@@ -20,7 +16,10 @@
 //!    from a TEST-ONLY fixture — so the exclusions in (1)/(2) are the ORDER
 //!    talking, not a missing annotation;
 //! 5. `requiresAssurance gteq secx:Claimed` admits every protocol and
-//!    `gteq secx:Proven` rejects every one.
+//!    `gteq secx:Proven` rejects every one;
+//! 6. `forbidsAssumption eq secx:SemiHonest` / `eq secx:HonestMajority` excludes every
+//!    protocol and admits the fixture subject (#3610), and forbidding an assumption
+//!    the graph does not mention excludes them as well.
 //!
 //! Runs only with BOTH `secprop-annotations` (this crate's graph) and the
 //! `sparq-trust/secprop-admissibility` reasoner the dev-dependency pins on.
@@ -171,5 +170,40 @@ fn claimed_assurance_admits_and_proven_rejects_every_mpc_protocol() {
             m
         );
         assert_eq!(a.unsatisfied, vec![A_PROVEN.to_string()]);
+    }
+}
+
+/// INVARIANT 6: forbidding an assumption works on this graph through the shared rules
+/// (#3610). Every protocol records both `SemiHonest` and `HonestMajority`; the
+/// illustrative control states it rests on neither. The graph never mentions
+/// `RandomOracle`, and that silence is refused for the control too.
+#[test]
+fn forbidding_an_mpc_assumption_excludes_every_protocol_and_admits_the_control() {
+    let graph = format!("{}\n{}", annotations_n3(), ILLUSTRATIVE_CONTROL_TTL);
+    let c = "https://sparq.dev/ns/mpc#forbid";
+    let admits = |method: &str, assumption: &str| {
+        let policy = format!(
+            "<{c}> odrl:leftOperand secx:forbidsAssumption ; odrl:operator odrl:eq ; \
+             odrl:rightOperand secx:{assumption} ."
+        );
+        admissible(method, &[c], &policy, &graph)
+            .expect("reasoning failed")
+            .admissible
+    };
+    for assumption in ["SemiHonest", "HonestMajority"] {
+        for &m in ANNOTATED_PROTOCOLS {
+            assert!(!admits(m, assumption), "{m} rests on {assumption}");
+        }
+        assert!(
+            admits(ILLUSTRATIVE_SPDZ_DISHONEST_MAJORITY, assumption),
+            "the control states it does not assume {assumption}"
+        );
+    }
+    for m in ANNOTATED_PROTOCOLS
+        .iter()
+        .copied()
+        .chain([ILLUSTRATIVE_SPDZ_DISHONEST_MAJORITY])
+    {
+        assert!(!admits(m, "RandomOracle"), "{m} is silent about RandomOracle");
     }
 }
