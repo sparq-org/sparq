@@ -1,0 +1,14 @@
+{
+ "pr": 7975,
+ "sha": "fb3297b94d9d0f4129894e61b4a41ed91bdcddbc",
+ "title": "feat(gui): prove answers about workspace facts in the ZK tool",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
+ "joined": "2026-12-29T23:58:40.990851+00:00",
+ "hold_from": "2026-12-29T23:58:40.990851+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
