@@ -6,6 +6,7 @@
 // wasm builds are byte-identical (no new deps).
 #[cfg(feature = "result-cache")]
 pub mod cache;
+pub mod brtpf;
 // [FABLE-5] (sq-7d3dj.30.14) Membership-cluster pre-materialisation for the greedy BGP
 // planner (SP2Bench q07). NON-DEFAULT `cluster-materialize` feature — when off, zero of
 // this code compiles and the default native + wasm builds are byte-identical. Pure
@@ -165,8 +166,8 @@ pub use update::{
     apply_effects, apply_effects_checked, data_update_effects, parse_update_rec2013, update, update_graph_scope,
     update_in_place, update_in_place_algebra_capturing, update_in_place_algebra_with_budget,
     update_in_place_atomic, update_in_place_atomic_with_budget, update_in_place_capturing,
-    update_in_place_with_budget, where_update_effects, with_load_base, ApplyError, UpdateEffect,
-    WriteAuthorizer,
+    update_in_place_with_budget, where_update_effects, where_update_effects_over, with_load_base,
+    ApplyError, UpdateEffect, WriteAuthorizer,
 };
 
 /// Test/measurement hooks for sideways information passing (SIP) — the correlated
@@ -213,31 +214,6 @@ pub mod distinct_pushdown_testing {
     /// [`reset_stats`].
     pub fn stats() -> (bool, usize, usize) {
         crate::exec::distinct_pushdown::stats()
-    }
-}
-
-/// Test-only surface for the OPT-IN characteristic-set anchor-incidence prune (bead
-/// `sq-jnb1e`, the `cs-anchor-incidence` feature): toggle the prune and read whether it fired
-/// plus how many candidate predicates it eliminated, so the differential acceptance test can
-/// compare the incidence-pruned block scan against the exact scan within one binary. NOT part
-/// of the stable query API. [FABLE-5]
-#[cfg(feature = "cs-anchor-incidence")]
-#[doc(hidden)]
-pub mod anchor_incidence_testing {
-    /// Enables/disables the incidence prune on the current thread, returning the previous
-    /// value.
-    pub fn set_enabled(v: bool) -> bool {
-        crate::exec::anchor_incidence::set_enabled(v)
-    }
-
-    /// Clears the per-query incidence statistics.
-    pub fn reset_stats() {
-        crate::exec::anchor_incidence::reset_stats()
-    }
-
-    /// `(incidence_built, predicates_pruned)` since the last [`reset_stats`].
-    pub fn stats() -> (bool, usize) {
-        crate::exec::anchor_incidence::stats()
     }
 }
 
@@ -998,6 +974,8 @@ impl PreparedQuery {
     /// # Errors
     /// Rejects unsupported labels or announcements requiring different EBV rules.
     pub fn from_query_with_versions(query: Query, versions: Vec<String>) -> Result<Self, String> {
+        #[cfg(feature = "zk")]
+        zk::record_preparation();
         let prepared = Self {
             query,
             versions,
@@ -1145,6 +1123,8 @@ impl PreparedQuery {
 impl From<Query> for PreparedQuery {
     /// Wraps already-parsed (or programmatically built / rewritten) algebra.
     fn from(query: Query) -> PreparedQuery {
+        #[cfg(feature = "zk")]
+        zk::record_preparation();
         PreparedQuery {
             query,
             versions: Vec::new(),
@@ -4349,10 +4329,7 @@ mod tests {
 // [FABLE-5] (sq-lsp7k.10) Named parameterized SPARQL templates — the shared definition +
 // typed-JSON-binding layer under the server's REST template store and the MCP
 // `template_invoke` tool. NON-DEFAULT `templates` feature (builds on `params`); when off,
-// zero of this code compiles. Declared at the END of this file deliberately: inserting a
-// compiled-out declaration mid-file would shift `line!()`/`Location` values of the
-// always-compiled code below it and move feature-OFF wasm bytes for no reason (the
-// vectorized-feature-off gate's drift class).
+// zero of this code compiles.
 #[cfg(feature = "templates")]
 #[cfg_attr(docsrs, doc(cfg(feature = "templates")))]
 pub mod templates;

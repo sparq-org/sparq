@@ -94,6 +94,17 @@ pub(crate) fn misread(dict: &Dict, onto: &Ontology) -> Option<String> {
         .map(|v| v.message)
 }
 
+/// The annotation properties that are built in or that `onto` declares.
+#[cfg(feature = "dispatch")]
+pub(crate) fn annotation_properties(dict: &mut Dict, onto: &Ontology) -> FxHashSet<Id> {
+    let declared = onto.axioms.iter().filter_map(|rec| match rec.axiom {
+        Axiom::Declaration(EntityKind::AnnotationProperty, id) => Some(id),
+        _ => None,
+    });
+    let builtin = Vocab::intern(dict).builtin_annotation_properties();
+    declared.chain(builtin).collect()
+}
+
 /// Whether the ontology in `premise` entails the one in `conclusion` under the Direct
 /// Semantics (both graphs over `dict`, which only gains fresh blank nodes and vocabulary).
 ///
@@ -167,7 +178,11 @@ fn decide(
 
 /// Declarations of the entities of `premise` that `conclusion` mentions, as triples: the kinds
 /// the RDF mapping needs to read a use of them.
-fn declarations(dict: &mut Dict, premise: &Ontology, conclusion: &[[Id; 3]]) -> Vec<[Id; 3]> {
+pub(crate) fn declarations(
+    dict: &mut Dict,
+    premise: &Ontology,
+    conclusion: &[[Id; 3]],
+) -> Vec<[Id; 3]> {
     use EntityKind as K;
     let mentioned: FxHashSet<Id> = conclusion.iter().flatten().copied().collect();
     let v = Vocab::intern(dict);
@@ -186,20 +201,21 @@ fn declarations(dict: &mut Dict, premise: &Ontology, conclusion: &[[Id; 3]]) -> 
         };
         match rec.axiom {
             Axiom::Declaration(kind, id) => add(id, kind),
-            ref ax => collect_axiom(ax, &mut add),
+            // An undeclared property may be read as one of annotations for want of a use that
+            // says otherwise. The conclusion can have such a use.
+            ref ax => collect_axiom(ax, &mut |id, kind| {
+                if kind != K::AnnotationProperty {
+                    add(id, kind);
+                }
+            }),
         }
     }
     let rdf_type = dict.intern_iri(&format!("{RDF}type"));
     let mut out = Vec::new();
     for &(id, kind) in &kinds {
         let class = match kind {
-            // Told apart from the property only by a declaration.
-            K::Class
-                if kinds.contains(&(id, K::ObjectProperty))
-                    || kinds.contains(&(id, K::DataProperty)) =>
-            {
-                format!("{OWL}Class")
-            }
+            K::Class => format!("{OWL}Class"),
+            K::AnnotationProperty => format!("{OWL}AnnotationProperty"),
             K::ObjectProperty => format!("{OWL}ObjectProperty"),
             K::DataProperty => format!("{OWL}DatatypeProperty"),
             K::Datatype
@@ -563,13 +579,16 @@ impl<'a> Refuter<'a> {
             max_steps: steps.min(self.left.get()),
             max_nodes: self.max_nodes,
         };
-        let reasoner = Reasoner::new(self.dict, &onto, budget);
+        let prepared = Cell::new(0);
+        let profile = check_dl(self.dict, &onto);
+        let map = DatatypeMap::Owl2;
+        let reasoner = Reasoner::prepare(self.dict, &onto, &profile, budget, map, &prepared);
         onto.axioms.truncate(premise);
         let answer = reasoner.map(|r| (r.consistency(), r.work()));
         let used = match &answer {
-            Ok((_, work)) => *work,
+            Ok((_, work)) => prepared.get().saturating_add(*work),
             Err(UnknownReason::ResourceBudget) => budget.max_steps,
-            Err(_) => 0,
+            Err(_) => prepared.get(),
         };
         self.left.set(self.left.get().saturating_sub(used));
         Ok(answer.map(|(consistency, _)| consistency))

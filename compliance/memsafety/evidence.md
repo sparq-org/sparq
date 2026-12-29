@@ -7,22 +7,22 @@ Each control in [`controls.md`](./controls.md) is backed here by the **exact** f
 test, or CI job, plus the command an auditor re-runs to confirm it. Paths are
 repo-relative. No timing is recorded (NON-CANONICAL EC2 box).
 
-## MS-1 — confined unsafe surface (60 `forbid` crates, 12 unsafe-bearing crates, 82 total)
+## MS-1 — confined unsafe surface (65 `forbid` crates, 12 unsafe-bearing crates, 87 total)
 
 ```sh
 grep -rlE '^\s*#!?\[[^]]*forbid\(unsafe_code\)' crates/ --include='*.rs' | sed 's#crates/##;s#/.*##' | sort -u | wc -l
 ```
-→ **60 crates** carry a `forbid(unsafe_code)` attribute in their source (the command above is the
+→ **65 crates** carry a `forbid(unsafe_code)` attribute in their source (the command above is the
 authoritative generated list; it matches attributes only, so a doc comment that merely mentions
 `forbid(unsafe_code)` does not count a crate). **sparq-py** is the conditional case —
 `#![cfg_attr(not(feature = "arrow"), forbid(unsafe_code))]`, `deny`-level under `arrow` so its
 four Arrow FFI sites are allowed with `// SAFETY:` notes.)
 
 ```sh
-ls -d crates/*/ | wc -l       # → 82 total crates
+ls -d crates/*/ | wc -l       # → 87 total crates
 ```
 Accounting (**the crates do NOT partition cleanly — the two sets overlap, so do not add them**):
-of **82 total** crates, **60** carry a source `forbid(unsafe_code)` and **12** are unsafe-bearing
+of **87 total** crates, **65** carry a source `forbid(unsafe_code)` and **12** are unsafe-bearing
 in `bench/unsafe-snapshot.json` (sparq-core, sparq-vectors, sparq-engine, sparq-py, sparq-cli,
 sparq-zk-compose, sparq-bench, sparq-lws-core, sparq-lws-wasm, sparq-reason, sparq-solid, sparq-mpc). FIVE crates appear in BOTH sets:
 **sparq-py** (conditional `forbid`, above), and
@@ -40,7 +40,7 @@ The remaining 15 crates carry neither a source `forbid` attribute nor counted un
 sparq-conformance-floors, sparq-difftest, sparq-kb, sparq-lws-authn-saml, sparq-lws-blob-key,
 sparq-lws-blob-object, sparq-merkle-suite, sparq-metamorph, sparq-secprop-vocab, sparq-wrapper,
 sparq-zk-acir, sparq-zk-query, sparq-zk-query-wasm and sparq-zk-result-wasm
-(60 + 12 − 5 + 15 = 82). `sparq-engine` is now an
+(65 + 12 − 5 + 15 = 87). `sparq-engine` is now an
 unsafe-bearing library: its four shipped cancellation-pointer sites plus four test-only allocator
 sites are registered and ratcheted. sq-kq9ia. **sparq-lws-wasm** is one of the 12
 unsafe-bearing crates and deliberately absent from the `forbid` set: its four sites are a

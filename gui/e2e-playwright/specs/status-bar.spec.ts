@@ -15,7 +15,7 @@
 //   footer.sq-statusbar          — the status bar footer element
 //   [data-status-disk]           — the disk gauge span
 //   [data-disk-source="os"]      — attribute set when diskBytes comes from the native probe
-//   [data-status-ingest]         — the ingest meter (only while an import is in progress)
+//   [data-ingest-meter]          — the ingest meter (only while an import is in progress)
 //
 // Determinism rules: NO waitForTimeout; presence-only assertions (never specific ms/byte values).
 

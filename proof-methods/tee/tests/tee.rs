@@ -294,6 +294,32 @@ fn enclave_rejects_what_disclosed_rejects() {
 }
 
 #[test]
+fn enclave_evaluation_follows_sparql_1_2() {
+    use sparq_proved_evaluator_model::v3::CanonicalResult;
+    let run = |query: &str| {
+        let request = fixtures::request(query, DatasetAuthority::HolderDeclared, NONCE);
+        protocol::evaluate(&request, fixtures::credentials(1), SALT).map(|s| s.result)
+    };
+    let ill_typed = "\"abc\"^^<http://www.w3.org/2001/XMLSchema#boolean>";
+    for (filter, expected) in [
+        (format!("!{ill_typed}"), false),
+        (format!("{ill_typed} || true"), true),
+    ] {
+        assert_eq!(
+            run(&format!("ASK {{ ?s ?p ?o FILTER({filter}) }}")),
+            Ok(CanonicalResult::Ask(expected)),
+            "{filter}"
+        );
+    }
+    assert_eq!(
+        run("ASK { ?s ?p ?o FILTER NOT EXISTS { ?s ?p ?x MINUS { ?s ?q ?z } } }")
+            .unwrap_err()
+            .0,
+        "MINUS inside EXISTS is not admitted"
+    );
+}
+
+#[test]
 fn messages_are_length_prefixed_and_bounded() {
     let mut buffer = Vec::new();
     protocol::write_message(&mut buffer, b"hello").unwrap();

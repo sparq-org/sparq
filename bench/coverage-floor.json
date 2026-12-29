@@ -38,6 +38,9 @@
       "nightly_floor": 90,
       "nightly_note": "[OPUS-4.8] sq-bjct: nightly_floor gates the NIGHTLY tier, whose measurement MERGES the W3C SPARQL + inference conformance BINARIES (they run as `cargo run`, not `cargo test`) into this crate's llvm-cov report — a higher number than the test-only per-commit `floor`. See scripts/coverage.sh measure_merged + the coverage-nightly job. Merged measurement 92.44% (test-only ~91.3%); floor = floor(measured) - 2 margin lands at the base floor here, so the binaries' contribution is documented + gated, not yet a higher number."
     },
+    "sparq-control-name": {
+      "floor": 98
+    },
     "sparq-crdt": {
       "floor": 94
     },
@@ -48,6 +51,12 @@
       "floor": 86
     },
     "sparq-e2ee-ng": {
+      "floor": 92
+    },
+    "sparq-e2ee-ng-broker": {
+      "floor": 92
+    },
+    "sparq-e2ee-sync": {
       "floor": 92
     },
     "sparq-engine-serialize": {
@@ -74,6 +83,10 @@
     },
     "sparq-fedplan-mpc": {
       "floor": 95
+    },
+    "sparq-fedplan-wasm": {
+      "floor": 0,
+      "seed_pending": true
     },
     "sparq-forms": {
       "floor": 93,
@@ -270,6 +283,10 @@
     },
     "sparq-zk-compose": {
       "floor": 85
+    },
+    "sparq-zk-exact": {
+      "floor": 0,
+      "note": "The full exact proof suites run in zk-exact-engine. A short suite runs in ci-fast on crate changes and when the planner falls back to everything. The shared coverage shards do not repeat the proof suites serially. The test count and required test names are checked separately."
     },
     "sparq-zk-query": {
       "floor": 84

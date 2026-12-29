@@ -43,17 +43,30 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 
 | IRI suffix | Rust adapter | Cryptosuites | Mode and evidence |
 |---|---|---|---|
+| `exact-g16:v2` | `ExactG16` | `schnorr-poseidon2-columns-v3` | Experimental hidden compact credentials, local setup |
 | `noir-query:v1` | `Circuit::prepare`, `Circuit::prepare_ecdsa` | `schnorr-poseidon2-merkle-2026`, `ecdsa-rdfc-2019` (P-256) | Hidden or revealed, pinned query key and plan |
-| `risc0-authenticated-rdf:v5` | `ZkVm::new` | All seven shared V5 suites, executor-checked | Hidden, default graph only. No receipt produced for this comparison |
+| `risc0-authenticated-rdf:v6` | `ZkVm::new` | All seven shared V5 suites, executor-checked | Hidden, credential graphs and issuer graph. No receipt produced for this comparison |
 | `full-disclosure:v1` | `FullDisclosure`, `FullDisclosureMlDsa44`, `FullDisclosureEcdsa`, `FullDisclosureMerkle`, `FullDisclosureVcJwt`, `FullDisclosureEcdsaSd`, `FullDisclosureBbs` | Same as the V5 receipt method | Disclosed, all available statements |
 | `selective-disclosure:v1` | `SelectiveDisclosure`, `SelectiveDisclosureBbs` | `ecdsa-sd-2023`, `bbs-2023` (baseline) | Disclosed, authenticated subset |
 | `zkrdf:v1` | `ZkRdf` | `zkrdf-bbs-sha256-v1` only | Disclosed, true ASK |
 | `zkrdf:v3` | `ZkRdfAskV3` | `zkrdf-bbs-sha256-v2` | Disclosed, single-witness ASK |
 | `zkrdf-matches:typed-v1` | `ZkRdfTypedMatches` | `zkrdf-matches-bbs-sha256-typed-v1` | Hidden, matches with typed casts |
 | `zkrdf-matches:ordered-v1` | `ZkRdfMatches` | `zkrdf-matches-bbs-sha256-ordered-v1` | Disclosed, individually authenticated matches |
-| `development-replay:v5` | `ZkVm::development` | Same as the V5 receipt method | Disclosed, native replay with public evidence, no receipt |
+| `development-replay:v6` | `ZkVm::development` | Same as the V5 receipt method | Disclosed, native replay with public evidence, no receipt |
 | `disclosed-reevaluation:v1` | `DisclosedReevaluation` | Same as the V5 receipt method | Disclosed, public credentials and salt, re-evaluated by the verifier |
 | `tee-attestation:v1` | `TeeAttestation::nitro`, `TeeAttestation::confidential_space` | Same as the V5 receipt method | Hidden, enclave journal and attestation, default graph only |
+
+The draft routing driver also exercises checked requests with the
+[bounded exact method](../../crates/sparq-zk-exact/README.md).
+`age-subject` requires a single subject with one birth date, including
+validity, holder and status checks. Compare the ordinary age ASK on a
+licence that also mentions a different, older person. The draft carrier
+allows an empty `@graph` array for an empty CONSTRUCT answer.
+
+For local comparisons use `ExactG16::new(owner, approved, origin, select, consent)`.
+Selection chooses a wallet entry for private processing. Consent sees a
+self-verified candidate. Use the [scheduled carrier](../../crates/sparq-zk-exact/README.md#-exchange-and-disclosures)
+for transport. The measurement driver advances a fixture clock without sleeping.
 
 `DisclosedReevaluation`, `TeeAttestation` and `ZkVm` default to `eddsa-rdfc-2022`.
 Use `.with_suite(suite)` on each adapter to select another V5 suite. For
@@ -147,8 +160,19 @@ The profile takes issuer keys directly. It supports bearer credentials and
 rejects additional required checks. ASK and unordered SELECT use a restricted
 SPARQL fragment with basic patterns, joins, unions and comparisons. SELECT cells
 are RDF term strings or null. Backend admission and capacity limits also apply.
-Only the matches extension uses `Answer::Construct { nquads }`. Both `Circuit::prepare` and
-`Circuit::prepare_ecdsa` return `Rejection::UnsupportedQuery` for CONSTRUCT
+Queries follow SPARQL 1.2: a `VERSION` must be `"1.2"`, and the
+re-evaluating methods treat the effective boolean value of an ill-typed boolean
+or number as an error. Every method refuses `MINUS` inside `EXISTS` or
+`NOT EXISTS`. The zkVM methods also refuse `EXISTS` together with `GRAPH`, and
+`GROUP_CONCAT` over a variable that may hold a blank node.
+The exact adapter extends this fragment to bounded expressions, paths,
+ordering, slicing and CONSTRUCT. Its `Answer::Construct { nquads }` contains
+canonical default-graph N-Quads. The empty string represents an empty graph.
+See its [query limits](../../skills/zk-answers/SKILL.md#exact-bounded-answers).
+The [zkRDF matches extension](#zkrdf) uses the same variant for a nonempty
+set of authenticated matches encoded as sorted default-graph N-Triples.
+Both `Circuit::prepare` and `Circuit::prepare_ecdsa` return
+`Rejection::UnsupportedQuery` for CONSTRUCT
 before compiling a key.
 
 ### Full and selective disclosure
@@ -161,9 +185,9 @@ with prefix `02` or `03`.
 They merge claims into the default graph with separate blank-node scopes and
 assign each credential a fresh graph name. Only the method populates
 `vcq:verifiedIssuers` with one `vcq:verifiedIssuer` edge per graph. Full disclosure
-shares V5's salted commitment. All RDFC issuers use Appendix A for signature
-input, including literal escapes for U+FFFE and U+FFFF. Commitments keep the
-original V5 encoding. Selective disclosure commits to the sorted hashes
+shares V5's salted commitment. That commitment covers the V5 dataset mapping, so
+one made before the credential-graph dataset no longer matches. All RDFC issuers use Appendix A for the
+signature input and the commitment, including literal escapes for U+FFFE and U+FFFF. Selective disclosure commits to the sorted hashes
 of **disclosed** documents with a fresh salt. The circuit retains its own commitment.
 
 The [W3C ECDSA selective suite](https://www.w3.org/TR/vc-di-ecdsa/#test-vectors)

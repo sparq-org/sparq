@@ -279,6 +279,19 @@ updates:
       - "dependencies"
       - "docker"
 
+  # The Confidential Space image of the LWS server design (deploy/gcp/confidential-space).
+  - package-ecosystem: docker
+    directory: "/deploy/gcp/confidential-space"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "docker"
+
   - package-ecosystem: docker
     directory: "/crates/sparq-lws-core"
     schedule:

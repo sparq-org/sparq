@@ -6,6 +6,7 @@ Needs tomlkit (.github/requirements/publish-strip.txt), like the script itself.
 from __future__ import annotations
 
 import importlib.util
+import re
 import tempfile
 import tomllib
 import unittest
@@ -121,15 +122,32 @@ class PublishStripTest(unittest.TestCase):
             for dep in removed_deps[name]:
                 self.assertNotIn(dep, published, f"{name} strips published crate {dep}")
 
+    def test_parser_dependency_requires_the_fork_with_iri_resolution(self) -> None:
+        workspace = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text())["workspace"]
+        parser = workspace["dependencies"]["spargebra"]
+        manifest = REPO_ROOT / parser["path"] / "Cargo.toml"
+        fork = tomllib.loads(manifest.read_text())["package"]
+        self.assertEqual(parser["package"], "sparq-spargebra")
+        self.assertEqual(parser["package"], fork["name"])
+        # Local path builds can succeed even if a packaged consumer can
+        # still select a version without resolve_iri_reference.
+        self.assertEqual(parser["version"], fork["version"])
+        self.assertGreaterEqual(tuple(map(int, parser["version"].split("."))), (0, 4, 7))
 
     def test_book_crate_table_matches_publish_set(self) -> None:
-        import re
-
         members = strip.load_workspace(REPO_ROOT)
         published = {n for n, (_, _, pub) in members.items() if pub}
         page = (REPO_ROOT / "book/src/getting-started/rust-crates.md").read_text()
         rows = set(re.findall(r"^\| \[`(sparq-[a-z0-9-]+)`\]", page, re.MULTILINE))
-        self.assertEqual(rows, published)
+        self.assertEqual(
+            rows,
+            published,
+            "book/src/getting-started/rust-crates.md must have one row per published crate",
+        )
+        guides = re.findall(r"/blob/main/(skills/[^)#]+)", page)
+        self.assertEqual(len(guides), len(rows), "every row links a usage guide")
+        for guide in guides:
+            self.assertTrue((REPO_ROOT / guide).is_file(), guide)
 
 
 if __name__ == "__main__":

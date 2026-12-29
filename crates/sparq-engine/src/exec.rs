@@ -176,14 +176,6 @@ pub(crate) mod theta_antijoin;
 /// acceptance test (the produced/scanned rows must COLLAPSE vs the full join size).
 pub(crate) mod distinct_pushdown;
 
-/// (sq-jnb1e) Runtime toggle + telemetry for the OPT-IN characteristic-set
-/// anchor-incidence prune (the `cs-anchor-incidence` feature). Lets the differential
-/// acceptance test compare the incidence-pruned block scan against the exact scan WITHIN one
-/// feature-ON binary, and read whether the prune fired plus how many candidate predicates it
-/// eliminated. Enabled by default when the feature is compiled in.
-#[cfg(feature = "cs-anchor-incidence")]
-pub(crate) mod anchor_incidence;
-
 mod sip_rewrite;
 use self::sip_rewrite::*;
 
@@ -706,6 +698,11 @@ mod lazy_strkey_differential;
 
 mod expr;
 use self::expr::*;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod borrowed;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod borrowed_tests;
 
 mod compiled;
 pub(crate) use self::compiled::*;

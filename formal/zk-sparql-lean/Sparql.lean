@@ -1,3 +1,4 @@
+import Sparql.Access
 import Sparql.Examples
 
 #print axioms Sparql.match_iff
@@ -15,3 +16,6 @@ import Sparql.Examples
 #print axioms Sparql.optional_exists
 #print axioms Sparql.Query.lowering
 #print axioms Sparql.Query.checked_answer
+
+#print axioms Sparql.page_access
+#print axioms Sparql.ask_fusion

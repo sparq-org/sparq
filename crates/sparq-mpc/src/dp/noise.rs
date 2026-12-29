@@ -86,7 +86,7 @@ impl Ord for Ratio {
     }
 }
 
-fn gcd(mut a: u128, mut b: u128) -> u128 {
+pub(super) fn gcd(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         (a, b) = (b, a % b);
     }
@@ -262,13 +262,13 @@ fn discrete_laplace<C: Coins>(coins: &mut C, s: u128, t: u128) -> (bool, u128) {
 }
 
 /// The number 1 in fixed point.
-const ONE: u128 = 1 << 62;
+pub(super) const ONE: u128 = 1 << 62;
 
 /// A number between 0 and 1, known to lie between two fixed-point numbers.
 #[derive(Clone, Copy)]
-struct Bounds {
-    lo: u128,
-    hi: u128,
+pub(super) struct Bounds {
+    pub(super) lo: u128,
+    pub(super) hi: u128,
 }
 
 impl Bounds {
@@ -280,8 +280,8 @@ impl Bounds {
     }
 }
 
-/// Bounds on `e^(-num / den)`, for `num, den < 2^64`.
-fn exp_neg(num: u128, den: u128) -> Bounds {
+/// Bounds on `e^(-num / den)`, for `0 < den < 2^64`.
+pub(super) fn exp_neg(num: u128, den: u128) -> Bounds {
     let whole = num / den;
     if whole >= 64 {
         // Below 2^-64, so below one step of the fixed point.

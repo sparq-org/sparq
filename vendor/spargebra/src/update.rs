@@ -130,7 +130,24 @@ pub enum GraphUpdateOperation {
     Drop { silent: bool, graph: GraphTarget },
 }
 
+/// The variables of the insert that `ADD`, `COPY` and `MOVE` are rewritten to.
+pub(crate) const GRAPH_COPY_VARIABLES: [&str; 3] =
+    ["__graph_copy_s", "__graph_copy_p", "__graph_copy_o"];
+
 impl GraphUpdateOperation {
+    /// Whether this is the insert that the parser writes for `ADD`, `COPY` or `MOVE`.
+    ///
+    /// Those operations have no `WHERE` clause. A caller that changes the dataset of every
+    /// `DeleteInsert`, as the protocol's `using-graph-uri` does, must not change this one:
+    /// it would copy from another dataset, and `MOVE` drops the source afterwards.
+    pub fn is_graph_copy(&self) -> bool {
+        let Self::DeleteInsert { insert, .. } = self else {
+            return false;
+        };
+        matches!(insert.as_slice(), [QuadPattern { subject: TermPattern::Variable(s), .. }]
+            if s.as_str() == GRAPH_COPY_VARIABLES[0])
+    }
+
     /// Formats using the [SPARQL S-Expression syntax](https://jena.apache.org/documentation/notes/sse.html).
     fn fmt_sse(&self, f: &mut impl fmt::Write) -> fmt::Result {
         match self {

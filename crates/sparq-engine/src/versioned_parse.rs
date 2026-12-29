@@ -23,8 +23,9 @@
 //! ```
 //!
 //! Keywords match ASCII case-insensitively and need no trailing delimiter,
-//! exactly as in the parser. The parser has only one prologue, before the query
-//! form or the first update operation. Because no query or update form begins
+//! exactly as in the parser. A `VERSION` can only occur in the first prologue,
+//! before the query form or the first update operation. The vendored parser also
+//! reads `BASE` and `PREFIX` before later update operations. Because no query or update form begins
 //! with `BASE`, `PREFIX` or `VERSION`, the prologue of an accepted request ends
 //! at the first position where none of those keywords starts. A `VERSION`
 //! token in a comment, IRI, prefixed name or literal can trigger a scan,

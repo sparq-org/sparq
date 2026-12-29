@@ -721,10 +721,13 @@ impl SecretKey {
 /// challenge live in the same base field, keeping the scheme circuit-friendly.
 // audit #3 codex #4.
 fn derive_nonce(sk: &SecretKey, m: &Fr) -> JjScalar {
+    nonce_with_domain(sk, m, SIG_DOMAIN_NONCE)
+}
+
+fn nonce_with_domain(sk: &SecretKey, m: &Fr, domain: u64) -> JjScalar {
     use subtle::{ConditionallySelectable, ConstantTimeEq};
     use zeroize::Zeroizing;
-    // `SIG_DOMAIN_NONCE` is a distinct domain tag from the challenge's, so the
-    // nonce-PRF output can never collide with / be mistaken for a challenge value.
+    // Each signing suite pairs its challenge tag with a separate nonce tag.
 
     // Every secret-bearing intermediate (integers, field elements, hash inputs and the
     // sponge state) is held in a `Zeroizing` wrapper, and the conversions between the
@@ -736,7 +739,7 @@ fn derive_nonce(sk: &SecretKey, m: &Fr) -> JjScalar {
     // larger than the Baby-JubJub scalar field, so this is injective on canonical sk.
     let sk_int = Zeroizing::new(sk.0.into_bigint());
     let sk_base = Zeroizing::new(reduce_limbs::<Fr>(&sk_int.0));
-    let nonce_input = Zeroizing::new([Fr::from(SIG_DOMAIN_NONCE), *sk_base, *m]);
+    let nonce_input = Zeroizing::new([Fr::from(domain), *sk_base, *m]);
     let k_base = Zeroizing::new(poseidon2::hash_secret(&*nonce_input));
     let k_base_int = Zeroizing::new(k_base.into_bigint());
     let k = Zeroizing::new(reduce_limbs::<JjScalar>(&k_base_int.0));
@@ -753,7 +756,7 @@ fn derive_nonce(sk: &SecretKey, m: &Fr) -> JjScalar {
     // arkworks scalar arithmetic `e·sk.0` and the underlying field ops, which
     // sparq does NOT assert constant-time — see the module CONSTANT-TIME POSTURE
     // note and `compliance/cryptoreview/side-channel-analysis.md` §2.2.)
-    let nonce2_input = Zeroizing::new([Fr::from(SIG_DOMAIN_NONCE), *k_base, *m]);
+    let nonce2_input = Zeroizing::new([Fr::from(domain), *k_base, *m]);
     let k2_base = Zeroizing::new(poseidon2::hash_secret(&*nonce2_input));
     let k2_base_int = Zeroizing::new(k2_base.into_bigint());
     let k2 = Zeroizing::new(reduce_limbs::<JjScalar>(&k2_base_int.0));
@@ -797,14 +800,17 @@ fn reduce_limbs<F: PrimeField>(limbs: &[u64]) -> F {
 // note), LOW today by issuance-side placement.
 // audit #3 codex #4.
 pub fn sign_deterministic(sk: &SecretKey, m: &Fr) -> Signature {
+    sign_message(sk, m, derive_nonce(sk, m), SIG_DOMAIN_COMMITMENT)
+}
+
+fn sign_message(sk: &SecretKey, m: &Fr, k: JjScalar, domain: u64) -> Signature {
     let g = EdwardsProjective::generator();
-    let k = derive_nonce(sk, m);
     // sq-j3b9: `k` is the secret nonce — recovering even a few of its
     // bits over several signatures recovers `sk` — so `R = G·k` goes through the
     // scalar-independent ladder, not arkworks' bit-branching double-and-add.
     let r_pt = crate::ct::mul_ct(&g, &k).into_affine();
     let pk = sk.public_key().0;
-    let e = challenge(&r_pt, &pk, m);
+    let e = challenge_in(domain, &r_pt, &pk, m);
     let s = k + e * sk.0;
     Signature { r: r_pt, s }
 }
@@ -816,7 +822,17 @@ pub fn sign_deterministic(sk: &SecretKey, m: &Fr) -> Signature {
 /// so a drift in the challenge derivation can never make a forged signature
 /// verify (single source of truth, mirroring the `verify_*_relation` discipline
 /// in the noir-optimisation skill).
+#[cfg(test)]
 fn challenge(r: &Affine<EdwardsConfig>, pk: &Affine<EdwardsConfig>, m: &Fr) -> JjScalar {
+    challenge_in(SIG_DOMAIN_COMMITMENT, r, pk, m)
+}
+
+fn challenge_in(
+    domain: u64,
+    r: &Affine<EdwardsConfig>,
+    pk: &Affine<EdwardsConfig>,
+    m: &Fr,
+) -> JjScalar {
     // codex #2 (false positive, confirmed): in ark-ec 0.5
     // `AffineRepr::xy()` returns `Option<(Self::BaseField, Self::BaseField)>` —
     // OWNED `BaseField` values, not references (see ark-ec-0.5.0
@@ -826,14 +842,7 @@ fn challenge(r: &Affine<EdwardsConfig>, pk: &Affine<EdwardsConfig>, m: &Fr) -> J
     // and `public_key_from_hex` before reaching here — codex #3.)
     let (rx, ry) = r.xy().unwrap_or((Fr::from(0u64), Fr::from(0u64)));
     let (px, py) = pk.xy().unwrap_or((Fr::from(0u64), Fr::from(0u64)));
-    let e_base: Fr = poseidon2::hash(&[
-        Fr::from(SIG_DOMAIN_COMMITMENT),
-        rx,
-        ry,
-        px,
-        py,
-        *m,
-    ]);
+    let e_base: Fr = poseidon2::hash(&[Fr::from(domain), rx, ry, px, py, *m]);
     // Reduce the base-field challenge into the scalar field (big-endian bytes,
     // mod the scalar order). Deterministic and recomputable in-circuit.
     JjScalar::from_be_bytes_mod_order(&e_base.into_bigint().to_bytes_be())
@@ -1509,6 +1518,10 @@ pub(crate) fn sign<R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
 /// requires — the relying party resolves `pk` from the disclosed key-set `K`,
 /// recomputes `e`, and checks this equation over the commitment message.
 pub fn verify(pk: &PublicKey, m: &Fr, sig: &Signature) -> bool {
+    verify_in(SIG_DOMAIN_COMMITMENT, pk, m, sig)
+}
+
+fn verify_in(domain: u64, pk: &PublicKey, m: &Fr, sig: &Signature) -> bool {
     // codex #3: reject the IDENTITY public key. The identity point is
     // on-curve and in-subgroup, but `e·pk = 0` for it, so the verification
     // equation collapses to `s·G == R`; a forger picks any `s`, sets `R = s·G`,
@@ -1529,7 +1542,7 @@ pub fn verify(pk: &PublicKey, m: &Fr, sig: &Signature) -> bool {
         return false;
     }
     let g = EdwardsProjective::generator();
-    let e = challenge(&sig.r, &pk.0, m);
+    let e = challenge_in(domain, &sig.r, &pk.0, m);
     // lhs = s·G ; rhs = R + e·pk
     let lhs = g * sig.s;
     let rhs = sig.r.into_group() + pk.0 * e;
@@ -1627,7 +1640,20 @@ pub struct InCircuitSchnorrWitness {
 /// is an ISSUANCE/PROVER-SIDE helper: it does not itself verify the signature
 /// (the circuit does), it only lays out the witness fields. Callers that want a
 /// sanity check should also call [`verify`].
-pub fn in_circuit_witness(pk: &PublicKey, m: &Fr, sig: &Signature) -> Option<InCircuitSchnorrWitness> {
+pub fn in_circuit_witness(
+    pk: &PublicKey,
+    m: &Fr,
+    sig: &Signature,
+) -> Option<InCircuitSchnorrWitness> {
+    witness_in(SIG_DOMAIN_COMMITMENT, pk, m, sig)
+}
+
+fn witness_in(
+    domain: u64,
+    pk: &PublicKey,
+    m: &Fr,
+    sig: &Signature,
+) -> Option<InCircuitSchnorrWitness> {
     // sq-l15mi (audit H-1): reject a torsion / low-order / off-curve key
     // before laying out a circuit witness. The in-circuit `schnorr_verify` now
     // enforces `[L]·pk == O`, so a torsion-key witness would be unprovable; refuse
@@ -1640,16 +1666,8 @@ pub fn in_circuit_witness(pk: &PublicKey, m: &Fr, sig: &Signature) -> Option<InC
     let (r_x, r_y) = sig.r.xy()?;
     // The base-field Poseidon2 challenge digest, BEFORE the scalar-field
     // reduction (the in-circuit `e_base`). Recompute it from the SAME inputs
-    // `challenge` uses, but keep the base-field value (challenge() returns the
-    // reduced JjScalar; here we need both halves of the reduction).
-    let e_base: Fr = poseidon2::hash(&[
-        Fr::from(SIG_DOMAIN_COMMITMENT),
-        r_x,
-        r_y,
-        pk_x,
-        pk_y,
-        *m,
-    ]);
+    // `challenge_in` uses, keeping both halves of the reduction.
+    let e_base: Fr = poseidon2::hash(&[Fr::from(domain), r_x, r_y, pk_x, pk_y, *m]);
     // Reduce e_base into the scalar field, then re-embed the reduced value and
     // derive the quotient k = (e_base - e) / L (exact in the integers).
     let e_scalar = JjScalar::from_be_bytes_mod_order(&e_base.into_bigint().to_bytes_be());
@@ -1669,6 +1687,48 @@ pub fn in_circuit_witness(pk: &PublicKey, m: &Fr, sig: &Signature) -> Option<InC
         e,
         e_k,
     })
+}
+
+/// Column companions use a fixed pair of distinct nonce and challenge domains.
+/// Keep both choices internal so callers cannot mix suites at signing time.
+pub mod columns {
+    use super::*;
+
+    pub const CHALLENGE: u64 = u64::from_be_bytes(*b"EXACTSC1");
+    const NONCE: u64 = u64::from_be_bytes(*b"EXACTSN1");
+
+    pub fn sign(sk: &SecretKey, m: &Fr) -> Signature {
+        sign_message(sk, m, nonce_with_domain(sk, m, NONCE), CHALLENGE)
+    }
+
+    pub fn verify(pk: &PublicKey, m: &Fr, sig: &Signature) -> bool {
+        !sig.r.is_zero() && verify_in(CHALLENGE, pk, m, sig)
+    }
+
+    /// Lay out the challenge reduction after verifying the credential.
+    pub fn witness(pk: &PublicKey, m: &Fr, sig: &Signature) -> Option<InCircuitSchnorrWitness> {
+        witness_in(CHALLENGE, pk, m, sig)
+    }
+}
+
+/// Request-bound holder signatures in the experimental columns profile.
+pub mod columns_holder {
+    use super::*;
+
+    pub const CHALLENGE: u64 = u64::from_be_bytes(*b"EXACTHC1");
+    const NONCE: u64 = u64::from_be_bytes(*b"EXACTHN1");
+
+    pub fn sign(sk: &SecretKey, m: &Fr) -> Signature {
+        sign_message(sk, m, nonce_with_domain(sk, m, NONCE), CHALLENGE)
+    }
+
+    pub fn verify(pk: &PublicKey, m: &Fr, sig: &Signature) -> bool {
+        !sig.r.is_zero() && verify_in(CHALLENGE, pk, m, sig)
+    }
+
+    pub fn witness(pk: &PublicKey, m: &Fr, sig: &Signature) -> Option<InCircuitSchnorrWitness> {
+        witness_in(CHALLENGE, pk, m, sig)
+    }
 }
 
 /// The in-circuit witness for a HOLDER Proof-of-Possession (sq-xqfg, HolderPoP
@@ -1731,10 +1791,10 @@ pub fn public_key_to_hex(pk: &PublicKey) -> String {
     to_hex(&bytes)
 }
 
-/// Parse a public key from hex. `None` on malformed/odd hex or a point that is
-/// not a valid compressed Baby-JubJub point (fail-closed).
+/// Parse a public key from the hex of exactly 32 bytes. `None` on malformed hex, any
+/// other length or a point that is not a valid compressed Baby-JubJub point (fail-closed).
 pub fn public_key_from_hex(s: &str) -> Option<PublicKey> {
-    let bytes = from_hex(s)?;
+    let bytes: [u8; 32] = from_hex(s)?.try_into().ok()?;
     let pt = Affine::<EdwardsConfig>::deserialize_compressed(&bytes[..]).ok()?;
     let pk = PublicKey(pt);
     // codex #3 + sq-l15mi (audit H-1): fail-closed unless the key is a
@@ -1766,14 +1826,11 @@ pub fn signature_to_hex(sig: &Signature) -> String {
     to_hex(&bytes)
 }
 
-/// Parse a signature from hex (`compressed(R) ‖ scalar(s)`). `None` on any
+/// Parse a signature from hex (`compressed(R) ‖ scalar(s)`, exactly 64 bytes). `None` on any
 /// malformed input (fail-closed — prover-controlled bytes never panic).
 pub fn signature_from_hex(s: &str) -> Option<Signature> {
-    let bytes = from_hex(s)?;
-    // The compressed Edwards point is 32 bytes; the scalar is the remainder.
-    if bytes.len() < 32 {
-        return None;
-    }
+    let bytes: [u8; 64] = from_hex(s)?.try_into().ok()?;
+    // The compressed Edwards point, then the scalar.
     let (r_bytes, s_bytes) = bytes.split_at(32);
     let r = Affine::<EdwardsConfig>::deserialize_compressed(r_bytes).ok()?;
     let s_scalar = JjScalar::deserialize_compressed(s_bytes).ok()?;
@@ -2314,6 +2371,9 @@ mod tests {
         assert_eq!(public_key_from_hex(&format!("0x{h}")), Some(pk));
         assert!(public_key_from_hex("zz").is_none());
         assert!(public_key_from_hex("abc").is_none()); // odd length
+        for other in [format!("{h}00"), h[..62].to_string(), format!("{h}{h}")] {
+            assert!(public_key_from_hex(&other).is_none(), "{other}");
+        }
     }
 
     #[test]
@@ -2326,6 +2386,9 @@ mod tests {
         assert!(verify(&pk, &m, &back), "deserialized sig verifies");
         assert!(signature_from_hex("zz").is_none());
         assert!(signature_from_hex("00").is_none()); // too short for R
+        for other in [format!("{h}00"), h[..126].to_string(), format!("{h}{h}")] {
+            assert!(signature_from_hex(&other).is_none(), "{other}");
+        }
     }
 
     #[test]

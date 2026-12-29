@@ -128,6 +128,7 @@ class ReleaseGate(unittest.TestCase):
             with self.subTest(workflow=workflow):
                 self.assertNotIn("--workflow", gate_step(workflow, job_id)["run"], workflow)
         self.assertIn("zk-toolchain.yml", main_health.SUITES)
+        self.assertIn("zk-exact-engine.yml", main_health.SUITES)
         self.assertIn("zk-exact-evaluator.yml", main_health.SUITES)
         # The required check's suite after the merge. ci-fast.yml itself runs on pull
         # requests and in the merge queue only, so it has no run on main to read.
