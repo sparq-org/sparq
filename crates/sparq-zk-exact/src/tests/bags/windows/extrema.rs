@@ -174,7 +174,6 @@ fn construct_cut_distinguishes_subjects_with_the_same_object() {
         for (s, correct) in [(&a, true), (&b, false)] {
             let mut other = p.clone();
             let mut release = program.checked(None, Some(triple(s))).unwrap();
-            release.positions.clone_from(&p.statement.release.positions);
             release.labels.clone_from(&p.statement.release.labels);
             other.statement.release = release;
             assert_eq!(valid(&t, other), correct);

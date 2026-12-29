@@ -117,6 +117,7 @@ _EVERYTHING_PATHS: list[tuple[str, str]] = [
     ("scripts/ci_select.py", "the affected-set selector underneath"),
     ("ci/path-ownership.toml", "the ownership map this selection rests on"),
     ("scripts/ci_audit_inputs.py", "the audit that makes every out-of-crate read declared"),
+    ("scripts/workspace_members.py", "the member list that audit reads"),
     (".config/nextest.toml", "the test-runner profiles, including the slow list"),
     # The scripts this job's own steps run, whose legs are keyed on a crate rather than
     # on the script: a change to one of them is not visible in any closure either.
@@ -639,7 +640,13 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
 
 #: What to run locally for a tier, printed by `--base`. One line per step the job runs.
 def _local_commands(values: dict[str, str]) -> list[str]:
-    out = ["python3 scripts/verify-paper-evidence.py",
+    out = ["python3 scripts/verify-paper-evidence.py --strict",
+           "python3 scripts/coverage-gate.py --check-tracked",
+           "python3 scripts/coverage-presence.py --check",
+           "python3 scripts/check-inference-report-drift.py",
+           "python3 scripts/check-feature-test-execution.py --check",
+           "python3 scripts/ci_audit_inputs.py --map-only",
+           "python3 scripts/publish-strip.py --check-tree",
            "python3 scripts/rust-dependency-graphs.py locks  # if a Cargo.toml or Cargo.lock changed"]
     if values["clippy_any"] == "true":
         out.append(f"cargo clippy {values['clippy']} {values['clippy_features']} "

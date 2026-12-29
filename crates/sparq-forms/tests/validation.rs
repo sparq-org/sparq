@@ -1,3 +1,4 @@
+#![cfg(feature = "review")]
 //! Live-validation coverage for `derive_form_validated` (sq-lsp7k.1.3).
 
 use oxrdf::{NamedNode, Term};
@@ -24,6 +25,27 @@ fn field<'a>(form: &'a sparq_forms::FormDescription, label: &str) -> &'a sparq_f
         .flat_map(|group| &group.fields)
         .find(|field| field.label == label)
         .unwrap_or_else(|| panic!("missing field {label}"))
+}
+
+#[test]
+fn many_violations_on_one_resource_are_all_shown() {
+    let shapes = graph(
+        r#"ex:S sh:targetNode ex:alice ;
+             sh:property [ sh:path ex:code ; sh:name "Code" ; sh:nodeKind sh:IRI ] ."#,
+    );
+    let values: String = (0..10_001)
+        .map(|i| format!("ex:alice ex:code {i} . "))
+        .collect();
+    let form = derive_form_validated(
+        &graph(&values),
+        &shapes,
+        &ShapesModel::parse(&shapes),
+        &focus(),
+        &FormOptions::default(),
+        &WidgetRegistry::dash(),
+    );
+    assert!(form.validation.is_empty());
+    assert_eq!(field(&form, "Code").validation.len(), 10_001);
 }
 
 #[test]
@@ -72,9 +94,17 @@ fn validation_attaches_one_hint_to_the_violating_declared_field() {
     assert!(field(&validated, "Name").validation.is_empty());
     assert!(field(&validated, "extra").validation.is_empty());
 
+    // The class violation is about the resource as a whole, not one field.
+    assert_eq!(validated.validation.len(), 1);
+    assert_eq!(
+        validated.validation[0].source_component,
+        "http://www.w3.org/ns/shacl#ClassConstraintComponent"
+    );
+
     // Removing the additive hints must recover the exact plain description:
     // validation cannot perturb widgets, constraints, values, or layout.
     let mut without_hints = validated;
+    without_hints.validation.clear();
     for form_field in without_hints
         .groups
         .iter_mut()
