@@ -58,6 +58,7 @@ use crate::ldp::patch::{
 };
 use crate::ldp::range::{self, RangeOutcome};
 use crate::ldp::target::{parse_target, LdpTarget};
+use crate::ldp::write_gate::WriteGate;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::notifications::ws::link_headers;
 #[cfg(not(target_arch = "wasm32"))]
@@ -156,13 +157,13 @@ pub struct LdpState<S: Store> {
     /// maintenance stops once a drain or shutdown begins, before the final checkpoint.
     #[cfg(not(target_arch = "wasm32"))]
     pub drain: Option<crate::drain::Drain>,
-    /// [GPT-5.6] sq-r1ei8: request-local snapshot barrier shared by LDP writes
-    /// and the optional SPARQL endpoint. Queries hold a read guard while they
-    /// assemble and evaluate; every mutation holds a write guard, so one server
-    /// instance cannot expose a dataset assembled across an interleaved write.
-    /// Compiled out with `sparql-endpoint`, including its dependency.
+    /// Every change to a resource holds the gate from its precondition check to its commit.
+    pub(crate) writes: WriteGate,
+    /// What one `/sparql` query may use (see [`set_sparql_limits`](Self::set_sparql_limits)).
     #[cfg(feature = "sparql-endpoint")]
-    sparql_snapshot: async_lock::RwLock<()>,
+    pub(crate) sparql_limits: crate::SparqlLimits,
+    #[cfg(feature = "sparql-endpoint")]
+    pub(crate) sparql_slots: crate::sparql_view::CpuSlots,
     /// The server's public base URL. PRIVATE on purpose: [`discovery_link_values`] is a cache derived
     /// from it at construction, so a post-construction mutation of `base_url` would desync the two
     /// (the cached discovery `Link` headers would advertise the OLD storage-description URL while
@@ -244,8 +245,11 @@ impl<S: Store> LdpState<S> {
             let discovery_link_values = build_discovery_link_values(&base_url);
             Self {
                 store,
+                writes: WriteGate::default(),
                 #[cfg(feature = "sparql-endpoint")]
-                sparql_snapshot: async_lock::RwLock::new(()),
+                sparql_limits: Default::default(),
+                #[cfg(feature = "sparql-endpoint")]
+                sparql_slots: Default::default(),
                 base_url,
                 www_authenticate: DEFAULT_WWW_AUTHENTICATE.to_string(),
                 acl_cache: AclCache::new(crate::acl_cache::DEFAULT_ACL_CACHE_CAPACITY),
@@ -267,8 +271,11 @@ impl<S: Store> LdpState<S> {
             crdt_limits: crate::crdt::limits_from_env().expect("valid CRDT limits"),
             store,
             drain: None,
+            writes: WriteGate::default(),
             #[cfg(feature = "sparql-endpoint")]
-            sparql_snapshot: async_lock::RwLock::new(()),
+            sparql_limits: Default::default(),
+            #[cfg(feature = "sparql-endpoint")]
+            sparql_slots: Default::default(),
             base_url,
             notifications,
             www_authenticate: DEFAULT_WWW_AUTHENTICATE.to_string(),
@@ -307,18 +314,12 @@ impl<S: Store> LdpState<S> {
         &self.base_url
     }
 
-    /// Hold the server-local dataset stable while the SPARQL handler assembles
-    /// and evaluates a query. LDP reads do not need the barrier: their existing
-    /// per-resource read plan is already internally consistent.
+    /// Bound what one `/sparql` query may use. Refused when the barrier budget is out of range.
     #[cfg(feature = "sparql-endpoint")]
-    pub(crate) async fn sparql_snapshot_read(&self) -> async_lock::RwLockReadGuard<'_, ()> {
-        self.sparql_snapshot.read().await
-    }
-
-    /// Serialize an LDP mutation against in-flight SPARQL dataset snapshots.
-    #[cfg(feature = "sparql-endpoint")]
-    pub(crate) async fn sparql_snapshot_write(&self) -> async_lock::RwLockWriteGuard<'_, ()> {
-        self.sparql_snapshot.write().await
+    pub fn set_sparql_limits(&mut self, limits: crate::SparqlLimits) -> Result<(), String> {
+        limits.validate()?;
+        self.sparql_limits = limits;
+        Ok(())
     }
 
     /// Replace the base URL, REBUILDING the derived discovery-link cache so the two never desync.
@@ -1176,8 +1177,7 @@ pub async fn put_handler<S: Store>(
     // The name alone decides this refusal, before any lock is taken.
     let target = parse_target(&state.base_url, uri.path())?;
     refuse_repeated_slash_write(&state.base_url, &target)?;
-    #[cfg(feature = "sparql-endpoint")]
-    let _snapshot_guard = state.sparql_snapshot_write().await;
+    let _change = state.writes.change().await;
 
     // WAC for PUT — EXISTENCE-NON-DISCLOSURE (`research/lws-design-records.md` §6): a PUT requires
     // `acl:Write` on the TARGET's effective ACL (inherited via `acl:default` for a not-yet-existing
@@ -1337,8 +1337,7 @@ pub async fn post_handler<S: Store>(
     // The name alone decides this refusal, before any lock is taken.
     let container = parse_target(&state.base_url, uri.path())?;
     refuse_repeated_slash_write(&state.base_url, &container)?;
-    #[cfg(feature = "sparql-endpoint")]
-    let _snapshot_guard = state.sparql_snapshot_write().await;
+    let _change = state.writes.change().await;
     // WAC: a POST to a container requires `acl:Append` on the container (a writer also satisfies it).
     // Anonymous ⇒ 401, authenticated-but-unauthorized ⇒ 403. Authorize BEFORE the container-shape /
     // existence checks so an unauthorized caller cannot probe existence (the read-access POST cases
@@ -1514,8 +1513,7 @@ pub(crate) async fn delete_resource<S: Store>(
     headers: HeaderMap,
     trash_post: bool,
 ) -> Result<Response, ServerError> {
-    #[cfg(feature = "sparql-endpoint")]
-    let _snapshot_guard = state.sparql_snapshot_write().await;
+    let _change = state.writes.change().await;
     let target = parse_target(&state.base_url, uri.path())?;
 
     // WAC for DELETE (Solid WAC write-access matrix). Authorize BEFORE the existence check so an
@@ -1722,8 +1720,7 @@ pub async fn patch_handler<S: Store>(
     // The name alone decides this refusal, before any lock is taken.
     let target = parse_target(&state.base_url, uri.path())?;
     refuse_repeated_slash_write(&state.base_url, &target)?;
-    #[cfg(feature = "sparql-endpoint")]
-    let _snapshot_guard = state.sparql_snapshot_write().await;
+    let _change = state.writes.change().await;
 
     // Select the PATCH language from the Content-Type (ABSENT ⇒ 400, unsupported ⇒ 415) and parse the
     // document. `text/n3` is the Solid N3 Patch; `application/sparql-update` is the INSERT/DELETE DATA
@@ -2817,32 +2814,6 @@ mod tests {
             iri: iri.to_string(),
             is_container: iri.ends_with('/'),
         }
-    }
-
-    #[cfg(feature = "sparql-endpoint")]
-    #[tokio::test]
-    async fn sparql_snapshot_read_guard_blocks_an_ldp_write_guard() {
-        // [GPT-5.6] sq-r1ei8 mutation witness: replacing the shared barrier
-        // with independent guards lets this writer finish during the snapshot.
-        let store = CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
-        let state = Arc::new(LdpState::new(store, "https://pod.example"));
-        let read = state.sparql_snapshot_read().await;
-        let writer_state = Arc::clone(&state);
-        let mut writer = tokio::spawn(async move {
-            let _write = writer_state.sparql_snapshot_write().await;
-        });
-
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(20), &mut writer)
-                .await
-                .is_err(),
-            "an LDP mutation must wait until the query snapshot is released"
-        );
-        drop(read);
-        tokio::time::timeout(std::time::Duration::from_secs(1), writer)
-            .await
-            .expect("writer resumes after the snapshot")
-            .expect("writer task completes");
     }
 
     fn link_values(headers: &HeaderMap) -> Vec<String> {
