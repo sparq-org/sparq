@@ -225,7 +225,9 @@ use sparq_core::Graph;
 //   likewise needs the OPT-IN `rdfxml` feature on `sparq-core` (OFF by default — it links
 //   `oxrdfxml`/`quick-xml`, kept off the lean wasm bundle); without it those strings error
 //   rather than mis-parsing. RDF/XML has no named-graph syntax, so it loads via `load_str` /
-//   `parse_to_triples` (not the dataset path), serial-only (XML is not line-delimited).
+//   `parse_to_triples`, or through `load_reader` / `build_external`, which read it whole first;
+//   serial-only (XML is not line-delimited). The `sparq-cli` and `sparq-server` BINARIES enable
+//   it by DEFAULT.
 //   A document that would expand to far more text than it contains (`<!ENTITY>` definitions, a long
 //   namespace or value used many times) or that nests triple terms more than 128 or elements
 //   more than 2,048 deep, or has more than 1,000 attributes on an element or 1,000 namespace
@@ -778,8 +780,24 @@ let doc = graph_to_jsonld_compact(&g, &ctx); // term defs + @vocab + @type:@id c
 // graph_to_jsonld_compact_pretty(&g, &ctx, &JsonLdPrettyOptions::default()).
 ```
 
-Exposed on the wasm `Store` as `serializeCompact(context, pretty, indent?)` (the JSON-LD
-SKILL note) and on the CLI as the `jsonld-compact[-pretty]` `dump` out-format (sq-oy1f.5).
+Exposed on the wasm `Store` as `serializeCompact(context, pretty, indent?)` and
+`serializeFramed(frame, pretty, indent?, documentLoader?)` (the JSON-LD SKILL note) and on the CLI as the `jsonld-compact[-pretty]` `dump` out-format (sq-oy1f.5).
+
+`graph_to_jsonld_compact` and `graph_to_jsonld_framed` fall back to the expanded document when the
+context or frame is rejected. To get the error, set processor options or load remote contexts, call
+`graph_to_jsonld_document` (slice-level `write_jsonld_document`). RDF 1.2 base direction is kept as
+`@direction` in every form:
+
+```rust
+use sparq_engine::serialize::{
+    graph_to_jsonld_document, pretty_jsonld, JsonLdDocument, JsonLdOptions, NoopLoader,
+};
+let mut options = JsonLdOptions::default();
+options.base = Some("http://ex/dir/".into());        // output IRIs become relative to it
+// JsonLdDocument::{Expanded, Flattened, Compacted(&ctx), Framed(&frame)}
+let doc = graph_to_jsonld_document(&g, JsonLdDocument::Framed(&frame), &options, &NoopLoader)?;
+let indented = pretty_jsonld(&doc, &Default::default());
+```
 
 **Document-level JSON-LD 1.1 pipeline — the `sparq-jsonld` crate (epic sq-oy1f, in progress).**
 The RDF-first writers above have a hard conformance ceiling (scoped/typed contexts, `@nest`,
