@@ -40,7 +40,7 @@ The remaining 15 crates carry neither a source `forbid` attribute nor counted un
 sparq-conformance-floors, sparq-difftest, sparq-kb, sparq-lws-authn-saml, sparq-lws-blob-key,
 sparq-lws-blob-object, sparq-merkle-suite, sparq-metamorph, sparq-secprop-vocab, sparq-wrapper,
 sparq-zk-acir, sparq-zk-query, sparq-zk-query-wasm and sparq-zk-result-wasm
-(61 + 12 − 5 + 15 = 83). `sparq-engine` is now an
+(62 + 12 − 5 + 15 = 84). `sparq-engine` is now an
 unsafe-bearing library: its four shipped cancellation-pointer sites plus four test-only allocator
 sites are registered and ratcheted. sq-kq9ia. **sparq-lws-wasm** is one of the 12
 unsafe-bearing crates and deliberately absent from the `forbid` set: its four sites are a
