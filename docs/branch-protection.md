@@ -17,7 +17,7 @@ There is exactly **one** required status check (maintainer decision, 2026-10-05)
 
 | Required check | Workflow | What it covers |
 |---|---|---|
-| **`ci-fast`** | [`.github/workflows/ci-fast.yml`](../.github/workflows/ci-fast.yml) | Clippy `-D warnings`, the unsafe register/count ratchet, the out-of-crate-input audit, the selection's own guards, nextest and doctests, the W3C SPARQL conformance ratchet, the frozen SHA Merkle suite, and the native zkRDF tests with the published ASK exchange. It is **ONE job** of that exact name: it plans the change and runs the steps its tier calls for, in one runner and one target directory, with no aggregating job and nothing to wait for. |
+| **`ci-fast`** | [`.github/workflows/ci-fast.yml`](../.github/workflows/ci-fast.yml) | Clippy `-D warnings`, the unsafe register check, the out-of-crate-input audit, the selection's own guards, nextest and doctests, the W3C SPARQL conformance ratchet, the frozen SHA Merkle suite, and the native zkRDF tests with the published ASK exchange. It is **ONE job** of that exact name: it plans the change and runs the steps its tier calls for, in one runner and one target directory, with no aggregating job and nothing to wait for. |
 
 **Two files, and why.** `ci-fast.yml` is triggered by `pull_request` and `merge_group`
 only, and holds that one job with **no `if:`, no `needs:` and no job-level concurrency**.
@@ -95,7 +95,7 @@ path list, each entry with the reason it may never be narrowed.
 
 | Tier | When | What runs |
 |---|---|---|
-| **none** | **No crate reads anything in the diff** (below). Decided from PATHS ONLY, before `cargo metadata` is ever called. | The recorded counts, and the unsafe register and the selection's guards where their own inputs changed — Python only. No toolchain, no cache restore, no cargo, except that a changed `Cargo.toml` or `Cargo.lock` has Cargo check every lock (in every tier). |
+| **none** | **No crate reads anything in the diff** (below). Decided from PATHS ONLY, before `cargo metadata` is ever called. | Paper evidence, and the unsafe register and the selection's guards where their own inputs changed — Python only. No toolchain, no cache restore, no cargo, except that a changed `Cargo.toml` or `Cargo.lock` has Cargo check every lock (in every tier). |
 | **full** | A change to an audited full-tier crate or a shared input below, a `Cargo.lock` whose external packages moved, or any uncertainty. This includes an unknown crate, a stacked pull request, an empty diff, a planner error and the merge queue. | The changed crates and their dependents within the shared suite, including the relevant `[sparq.slow-tests]` binaries. `sparq-lws-core` builds with its SAML suite. Shared inputs and uncertainties select the fixed **everything** set plus every changed member without relying on the dependency graph. The proof suites follow the rules below. An empty full tier is an **error**. |
 | **quick** | Everything else. | The static checks; clippy `-D warnings` on the affected crates among this check's own set plus every directly changed workspace member; the W3C ratchet when the closure reaches `sparq-conformance`; and the tests of the **directly changed** crates under the `quick` nextest profile. |
 

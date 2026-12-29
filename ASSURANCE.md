@@ -16,8 +16,8 @@ and [`CONTRIBUTING.md`](CONTRIBUTING.md) (the contributor-facing gate).
 **One check blocks a merge: `ci-fast`.** It is the single required branch-protection status
 on `main` ([`docs/branch-protection.md`](docs/branch-protection.md)): `clippy -D warnings`,
 nextest + doctests on the core crates, and the W3C SPARQL conformance ratchet. The heavy
-suites — the full workspace build + tests, every conformance / coverage / unsafe-count
-ratchet, the opt-in feature matrix, fuzzing and formal verification — run **on `main`, once a
+suites — the full workspace build + tests, the conformance and coverage ratchets, the unsafe
+register check, the opt-in feature matrix, fuzzing and formal verification — run **on `main`, once a
 day at most, and on demand**; supply-chain also runs after merges to `main`. (**CodeQL is
 disabled** since 2026-07-18; see §11.) So:
 
@@ -46,7 +46,7 @@ see [What green does *not* mean](#what-green-does-not-mean).
 | [Independent oracles](#2-independent-oracles--differential-testing) | Would an independent implementation agree? | partly (daily lanes) |
 | [Metamorphic self-checks](#3-metamorphic-self-checks-tlp--norec) | Is the engine internally consistent? | yes (self-tests) |
 | [Fuzzing](#4-fuzzing) | Does hostile input crash it? | yes (smoke tier) |
-| [Memory safety](#5-memory-safety-the-unsafe-register-miri-asan) | Is the `unsafe` surface bounded + justified? | yes (count ratchet) |
+| [Memory safety](#5-memory-safety-the-unsafe-register-miri-asan) | Is the `unsafe` surface bounded + justified? | yes (site matching) |
 | [Bounded proofs (Kani)](#6-bounded-mechanized-proofs-kani) | Is any input in a bounded domain missed? | no (daily, informational) |
 | [Test-quality ratchets](#7-test-quality-ratchets-coverage-floors--mutation-ceilings) | Do the tests actually assert? | coverage yes / mutation advisory |
 | [Both-feature-state builds](#8-both-feature-state-builds) | Does every opt-in feature build, on and off? | yes |
@@ -176,19 +176,18 @@ in a handful of crates (mmap loaders, the zero-copy dictionary, SIMD, FFI) and i
 justified and ratcheted**. Every site needs an inline `// SAFETY:` comment (enforced by clippy)
 plus a row in the per-site justification register
 ([`compliance/memsafety/unsafe-register.md`](compliance/memsafety/unsafe-register.md)) stating
-the invariant, why it is sound, and how it is tested/bounded. A **count ratchet**
-([`scripts/unsafe-gate.py`](scripts/unsafe-gate.py) against
-[`bench/unsafe-snapshot.json`](bench/unsafe-snapshot.json)) fails any PR that adds an `unsafe`
-site without doing all of that. The pure-Rust unsafe paths run under **Miri** (Tree Borrows);
-the mmap-backed paths Miri structurally cannot execute are covered instead by a deterministic
-corruption oracle, the `graph_open` fuzz target, and an **AddressSanitizer** lane.
+the invariant, why it is sound, and how it is tested/bounded. The [checker](scripts/unsafe-gate.py)
+matches each live site to exactly one row and reports counts derived from those rows.
+The pure-Rust unsafe paths run under **Miri** (Tree Borrows). The mmap-backed paths
+are covered by a deterministic corruption oracle, the `graph_open` fuzz target and
+an **AddressSanitizer** lane.
 
-- **See it run:** the `unsafe-register (count ratchet)` job in
-  [`ci.yml`](.github/workflows/ci.yml) (gating, every PR); [`miri.yml`](.github/workflows/miri.yml)
-  and [`asan.yml`](.github/workflows/asan.yml) (daily, after a change). Locally:
-  `python3 scripts/unsafe-gate.py --check`.
-- **Green means:** no crate's unsafe count rose above its snapshot; no UB detected on the
-  Miri-reachable surface; ASan-clean on the mmap surface.
+- **Run the register check** with `python3 scripts/unsafe-gate.py --check`.
+  [`ci-fast`](.github/workflows/ci-fast.yml) checks relevant PRs and the
+  [daily `unsafe-register` job](.github/workflows/ci.yml) repeats the check.
+- **A passing check** rules out missing, stale and duplicate rows. Reviewers assess
+  each argument. [Miri](.github/workflows/miri.yml) and [ASan](.github/workflows/asan.yml)
+  exercise their respective paths daily, after a change.
 - **Limits:** Miri cannot reach file-backed mmap (documented in
   [`miri.yml`](.github/workflows/miri.yml) itself); third-party `unsafe` (memmap2, rayon, …)
   is out of the register's scope and governed by the supply-chain layer (§11). The threat-model
@@ -337,8 +336,8 @@ and the public **OpenSSF Scorecard** ([`scorecard.yml`](.github/workflows/scorec
 > on: a stated control that is switched off is worse than an acknowledged gap, since it stops
 > anyone looking.
 >
-> **There is currently no compensating SAST control.** `clippy -D warnings`, the unsafe-count
-> ratchet, `cargo-deny`/`cargo-vet` and the fuzz lanes all remain green and are genuine, but none
+> **There is currently no compensating SAST control.** `clippy -D warnings`, the unsafe
+> register check, `cargo-deny`/`cargo-vet` and the fuzz lanes all remain green and are genuine, but none
 > of them is a substitute for taint/crypto-misuse analysis. The durable decision (re-enable
 > advisory-only, re-enable on a schedule, or accept and document no SAST) is still open in
 > sparq-org/sparq#4620.
@@ -375,7 +374,7 @@ and the public **OpenSSF Scorecard** ([`scorecard.yml`](.github/workflows/scorec
 | Everything builds + tests pass | `cargo build --workspace && cargo test --workspace` |
 | Lint-clean at `-D warnings` | `cargo clippy --workspace --exclude sparq-py --all-targets -- -D warnings` |
 | SPARQL conformance + scoreboard | `cargo run --release -p sparq-conformance` · `--bin sparq-conformance-scoreboard` |
-| Unsafe surface unchanged | `python3 scripts/unsafe-gate.py --check` |
+| Unsafe sites match the register | `python3 scripts/unsafe-gate.py --check` |
 | Coverage floors hold | `bash scripts/coverage.sh` then `python3 scripts/coverage-gate.py --check-robust` |
 | No overclaiming docs | `bash scripts/check-privacy-claims.sh` |
 | Parsers survive hostile input | `cargo +nightly fuzz run parse_rdf_str` (from `fuzz/`) |

@@ -554,14 +554,9 @@ safe = true
 pattern = "ci/formal-verification.toml"
 safe = true
 
-# Certification records and the unsafe-site counts. ci-fast's own path-filtered lint step
-# checks the register and the counts; no crate's tests do.
+# ci-fast checks the unsafe register against the source. No crate test reads it.
 [[map]]
 pattern = "compliance/**"
-safe = true
-
-[[map]]
-pattern = "bench/unsafe-snapshot.json"
 safe = true
 
 # Separate workspaces and packages with their own workflows (proof-methods.yml, gui.yml,
