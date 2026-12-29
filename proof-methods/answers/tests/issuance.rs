@@ -387,6 +387,7 @@ fn one_wrong_bbs_signature_refuses_all_credentials_of_the_witness() {
         let doc = format!(
             "<urn:c:{i}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
              <urn:c:{i}> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .
+             <urn:c:{i}> <https://www.w3.org/2018/credentials#credentialSubject> <urn:s> .
              <urn:s> <urn:p{i}> <urn:o> ."
         );
         let triples = oxttl::NTriplesParser::new().for_slice(doc.as_bytes());
