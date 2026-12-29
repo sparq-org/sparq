@@ -68,7 +68,7 @@
 //! # Honesty (load-bearing)
 //!
 //! The whole ZK estate is remediated + internally re-audited but **NOT externally
-//! audited** (sq-qhy4, P0). The `DualLeafV1` method carries the documented INV-VL
+//! audited** (sq-qhy4, P0). Both dual-leaf methods carry the documented INV-VL
 //! downgrade — value↔lexical agreement on the value-FILTER lane is
 //! trusted-issuer-honesty, not machine-enforced (#769 accepted; gap CR-G8). This
 //! resolver enforces the STRUCTURAL legality (no value member against a method
