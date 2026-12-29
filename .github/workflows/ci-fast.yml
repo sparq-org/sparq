@@ -153,7 +153,7 @@ jobs:
       - name: The selection's own guards
         if: steps.plan.outputs.guards == 'true'
         run: |
-          python3 -m unittest scripts.tests.test_ci_fast_scope scripts.tests.test_path_ownership scripts.tests.test_ci_exact_evaluator_paths
+          python3 -m unittest scripts.tests.test_ci_fast_scope scripts.tests.test_path_ownership scripts.tests.test_ci_exact_evaluator_paths scripts.tests.test_ci_new_failure
           python3 scripts/check-nextest-slow-list.py --self-test
           python3 scripts/check-nextest-slow-list.py
       # The selection in this job is only as sound as the ownership map. `!cancelled()`
@@ -170,6 +170,23 @@ jobs:
         run: |
           cargo --version
           cargo clippy --version
+      # The locks of the workspaces outside the root one: a new dependency of a crate under
+      # crates/ makes each lock that contains the crate stale, and their own suites run after
+      # the merge. It reads the change itself rather than the plan, and an unreadable change
+      # counts as one that needs the check.
+      - name: Every Cargo.lock fits its manifests
+        run: |
+          set -euo pipefail
+          changed=$(git diff --no-renames --name-only HEAD^1 HEAD) || changed=Cargo.lock
+          if grep -qE '(^|/)Cargo\.(toml|lock)$|^scripts/(rust-dependency-graphs\.py|ci-new-failure\.sh)$' <<<"$changed"; then
+            scripts/ci-new-failure.sh python3 scripts/rust-dependency-graphs.py locks
+          else
+            echo "no manifest, no lock and not the check itself changed"
+          fi
+      # Counts that any new crate, attribute or test moves. A stale one fails the site build
+      # and the documentation checks of every later change. Reads files only.
+      - name: The recorded counts match their sources
+        run: scripts/ci-new-failure.sh python3 scripts/verify-paper-evidence.py
       # `shared-key` and not the job id: a key with the job id in it could only ever be
       # written by a job called `ci-fast`, and nothing on main is called that. ci-main.yml's
       # `test` job saves THIS key and warms it for the legs this job runs most.
@@ -248,7 +265,7 @@ jobs:
       # version, so the version is pinned here and in ci-main.yml's jobs rather than
       # floating to whatever is newest on the day.
       - name: Install cargo-nextest
-        if: steps.plan.outputs.tests_any == 'true'
+        if: steps.plan.outputs.tests_any == 'true' || steps.plan.outputs.zk_exact == 'true'
         uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: nextest@0.9.108
@@ -264,6 +281,13 @@ jobs:
           cargo nextest run ${{ steps.plan.outputs.packages }}
           --profile ${{ steps.plan.outputs.profile }} --no-fail-fast --no-tests=pass
           -E "$FILTERSET"
+      # No retries: these tests use no network, so a second attempt could only hide a
+      # proof that fails for some random coins.
+      - name: Exact proofs (short suite)
+        if: steps.plan.outputs.zk_exact == 'true'
+        run: |
+          filterset=$(python3 scripts/check-exact-tests.py pr-filter)
+          cargo nextest run --locked -p sparq-zk-exact --profile ci --retries 0 --no-fail-fast -E "$filterset"
       # FULL TIER AND MAIN ONLY. This leg recompiles sparq-lws-core under a second
       # feature set and then runs that crate's whole suite a second time, and every path
       # the SAML suite is about — authentication, authorisation, access control, policy —

@@ -994,6 +994,8 @@ jobs:
         run: python3 scripts/tests/test_ci_fast_scope.py
       - name: ci-fast replaces superseded runs without waiting for them
         run: python3 scripts/tests/test_ci_fast_concurrency.py
+      - name: Test that ci-fast's lock and count steps stop only new faults
+        run: python3 scripts/tests/test_ci_new_failure.py
       # ci-fast's quick tier leaves the `[sparq.slow-tests]` list out. This proves the
       # list, the `quick` nextest profile and the ci-fast step that still runs every
       # entry on main cannot drift apart, so nothing on the list can quietly stop being
@@ -1170,6 +1172,8 @@ jobs:
           python3 scripts/tests/test_xpath_parser_pin.py
           python3 scripts/bench-adapters/test_adapters.py
           python3 scripts/agent-telemetry/tests/test_metrics_row.py
+      - name: Check shared same-box runners and exercise teardown with local stand-ins
+        run: python3 scripts/tests/test_same_box.py
       - name: shellcheck the reason-dl same-box key self-test
         run: shellcheck scripts/tests/test_reason_dl_same_box_keys.sh
       - name: Self-test reason-dl-same-box.sh (one conversion and envelope per input path)
