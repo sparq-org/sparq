@@ -168,6 +168,14 @@ beyond-RL extension, NOT in-profile RL completeness, so per the bead's hard rule
 ever wanted, that is the EL/QL classifier territory — `sparq-reason-el`/`-ql` — not more
 RL rules.)
 
+**Answered since (December 2026).** That surface exists now:
+`sparq_reason_dl::check::DirectChecker::entailment` answers such questions under the OWL 2
+Direct Semantics. It says `Entailed` for 12 of the 13 conclusions, and `NotEntailed` when the
+axiom that carries the entailment is left out. The thirteenth, I5.5-005, only states that an
+anonymous union exists, which is no axiom, so the checker says `Unknown`. The test
+`conclusions_beyond_the_rl_rules_are_entailed` in `crates/sparq-reason-dl/tests/check.rs` pins
+this. The RL row keeps its divergences, because the RL materialiser does not change.
+
 **sq-pbz04.1.3 disposition pass (2026-07) [FABLE-5]:** an independent re-audit from the
 raw export premises/conclusions (all 13 extracted and checked term-by-term against the
 Profiles §4.3 rule HEADS, the §4.1 grammar, and PR1's scope) CONFIRMS the verdict above —

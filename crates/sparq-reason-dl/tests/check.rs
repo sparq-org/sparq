@@ -2003,3 +2003,129 @@ fn long_anonymous_chains_in_a_conclusion_abstain() {
         EntailmentVerdict::Unknown(UnknownReason::ConclusionAnonymousIndividual(_))
     ));
 }
+
+/// The conclusions of the OWL 2 RL conformance cases that the RL rules cannot reach (the
+/// documented divergences of `owl_suite.rs`). The structural reasoner answers all of them
+/// except the one that states nothing: a class expression used in no axiom. Each premise is
+/// split into the facts and the axiom that carries the entailment, and without that axiom
+/// the conclusion must not follow.
+#[test]
+fn conclusions_beyond_the_rl_rules_are_entailed() {
+    const FAMILY: &str = ":Boy a owl:Class . :Girl a owl:Class . :Dog a owl:Class . \
+         :stewie a owl:NamedIndividual , :Boy .";
+    const PARENTS: &str = ":hasFather a owl:ObjectProperty . :hasMother a owl:ObjectProperty . \
+         :hasChild a owl:ObjectProperty . :peter a owl:NamedIndividual . \
+         :lois a owl:NamedIndividual . :junior a owl:NamedIndividual . \
+         :stewie a owl:NamedIndividual ; :hasFather :peter ; :hasMother :lois ; :hasChild :junior .";
+    const PAIRS: &str = ":p a owl:ObjectProperty . :x1 a owl:NamedIndividual ; :p :y1 . \
+         :x2 a owl:NamedIndividual ; :p :y2 . :y1 a owl:NamedIndividual . \
+         :y2 a owl:NamedIndividual .";
+    // (case, facts, the axiom that matters, conclusion)
+    let cases: [(&str, String, &str, &str); 12] = [
+        (
+            "chain2trans1",
+            ":p a owl:ObjectProperty .".into(),
+            ":p owl:propertyChainAxiom (:p :p) .",
+            ":p a owl:TransitiveProperty .",
+        ),
+        (
+            "DisjointClasses-001",
+            FAMILY.into(),
+            ":Boy owl:disjointWith :Girl .",
+            ":Girl a owl:Class . :stewie a [ a owl:Class ; owl:complementOf :Girl ] .",
+        ),
+        (
+            "DisjointClasses-003",
+            FAMILY.into(),
+            "[] a owl:AllDisjointClasses ; owl:members (:Boy :Girl :Dog) .",
+            ":Girl a owl:Class . :Dog a owl:Class . \
+             :stewie a [ a owl:Class ; owl:complementOf :Girl ] , \
+                       [ a owl:Class ; owl:complementOf :Dog ] .",
+        ),
+        (
+            "New-Feature-ObjectQCR-002",
+            ":fatherOf a owl:ObjectProperty . :Woman a owl:Class . \
+             :peter a owl:NamedIndividual ; :fatherOf :stewie , :meg . \
+             :meg a owl:NamedIndividual , :Woman . \
+             :stewie a owl:NamedIndividual ; owl:differentFrom :meg ."
+                .into(),
+            ":peter a [ a owl:Restriction ; owl:onProperty :fatherOf ; owl:onClass :Woman ; \
+             owl:maxQualifiedCardinality \"1\"^^xsd:nonNegativeInteger ] .",
+            ":Woman a owl:Class . :stewie a [ a owl:Class ; owl:complementOf :Woman ] .",
+        ),
+        (
+            "New-Feature-DisjointDataProperties-002",
+            ":hasName a owl:DatatypeProperty . :hasAddress a owl:DatatypeProperty . \
+             :hasZip a owl:DatatypeProperty . \
+             :a a owl:NamedIndividual ; :hasName \"Peter Griffin\" . \
+             :b a owl:NamedIndividual ; :hasAddress \"Peter Griffin\" . \
+             :c a owl:NamedIndividual ; :hasZip \"Peter Griffin\" ."
+                .into(),
+            "[] a owl:AllDisjointProperties ; owl:members (:hasName :hasAddress :hasZip) .",
+            "[] a owl:AllDifferent ; owl:distinctMembers (:a :b :c) .",
+        ),
+        (
+            "New-Feature-DisjointObjectProperties-001",
+            PARENTS.into(),
+            ":hasFather owl:propertyDisjointWith :hasMother .",
+            ":peter owl:differentFrom :lois .",
+        ),
+        (
+            "New-Feature-DisjointObjectProperties-002",
+            PARENTS.into(),
+            "[] a owl:AllDisjointProperties ; owl:members (:hasFather :hasMother :hasChild) .",
+            "[] a owl:AllDifferent ; owl:distinctMembers (:peter :lois :junior) .",
+        ),
+        (
+            "owl2-rl-rules-fp-differentFrom",
+            format!("{PAIRS} :y1 owl:differentFrom :y2 ."),
+            ":p a owl:FunctionalProperty .",
+            ":x1 owl:differentFrom :x2 .",
+        ),
+        (
+            "owl2-rl-rules-ifp-differentFrom",
+            format!("{PAIRS} :x1 owl:differentFrom :x2 ."),
+            ":p a owl:InverseFunctionalProperty .",
+            ":y1 owl:differentFrom :y2 .",
+        ),
+        (
+            "New-Feature-ReflexiveProperty-001",
+            ":knows a owl:ObjectProperty . :peter a owl:NamedIndividual .".into(),
+            ":knows a owl:ReflexiveProperty .",
+            ":peter :knows :peter .",
+        ),
+        (
+            "WebOnt-I5.8-008",
+            ":p a owl:DatatypeProperty ; rdfs:range xsd:short .".into(),
+            ":p rdfs:range xsd:unsignedInt .",
+            ":p a owl:DatatypeProperty ; rdfs:range xsd:unsignedShort .",
+        ),
+        (
+            "WebOnt-I5.8-009",
+            ":p a owl:DatatypeProperty ; rdfs:range xsd:nonNegativeInteger .".into(),
+            ":p rdfs:range xsd:nonPositiveInteger .",
+            ":p a owl:DatatypeProperty ; rdfs:range xsd:short .",
+        ),
+    ];
+    for (case, facts, axiom, conclusion) in &cases {
+        let premise = format!("{facts} {axiom}");
+        assert_eq!(check(&premise).0, ConsistencyVerdict::Consistent, "{case}");
+        assert_eq!(
+            entail(&premise, conclusion).0,
+            EntailmentVerdict::Entailed,
+            "{case}"
+        );
+        assert_eq!(
+            entail(facts, conclusion).0,
+            EntailmentVerdict::NotEntailed,
+            "{case} without its axiom"
+        );
+    }
+
+    // WebOnt-I5.5-005 only says that an anonymous union exists, which is no axiom.
+    let (verdict, _) = entail(
+        ":a a owl:Class .",
+        ":a a owl:Class . [] a owl:Class ; owl:unionOf (:a) .",
+    );
+    assert!(verdict.is_unknown(), "{verdict:?}");
+}
