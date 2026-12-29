@@ -93,3 +93,8 @@
   crate: "sparq-core"
   features: "elias-fano,shared"
   test: true
+
+- name: "sparq-core (log-shipping)"
+  crate: "sparq-core"
+  features: "log-shipping"
+  test: true

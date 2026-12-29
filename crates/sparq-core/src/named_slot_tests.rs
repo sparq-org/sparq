@@ -383,6 +383,33 @@ fn a_slot_that_cannot_take_a_committed_frame_freezes_the_store_until_a_reopen() 
     assert_matches(&Graph::open(&tmp.0).unwrap(), &model);
 }
 
+/// A name can have several slots. A drop removes the first, so the frame's next operation on
+/// that name reaches the second: it has to open before the frame is written.
+#[test]
+fn a_frame_opens_every_slot_of_a_repeated_name_before_it_is_written() {
+    let tmp = tempdir();
+    let mut seed = Graph::new();
+    for value in [1, 2] {
+        let mut child = Graph::new();
+        child.apply_delta(&[triple(0, value)], &[]).unwrap();
+        seed.add_named(graph_name(0), child).unwrap();
+    }
+    seed.save(&tmp.0).unwrap();
+    let damaged = Damaged::new(&tmp.0, 1);
+    let mut graph = Graph::open(&tmp.0).unwrap();
+    for ops in [
+        vec![TxnOp::Drop(graph_name(0)), TxnOp::Drop(graph_name(0))],
+        vec![TxnOp::Drop(graph_name(0)), insert(0, 3)],
+    ] {
+        let (written, _) = graph.commit_txn_ops_checked(&ops).unwrap_err();
+        assert!(!written && !graph.is_frozen());
+    }
+    assert_eq!(graph.named().len(), 2);
+    drop(graph);
+    drop(damaged);
+    assert_eq!(Graph::open(&tmp.0).unwrap().named().len(), 2);
+}
+
 #[test]
 fn a_restore_marks_the_unopened_slots_of_an_older_store() {
     let tmp = tempdir();
