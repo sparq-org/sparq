@@ -6,8 +6,6 @@ use sparq_core::dict::{Dict, Id};
 use std::io::Read;
 use std::time::Instant;
 
-#[cfg(feature = "ql")]
-mod ql;
 #[cfg(feature = "reason-profile")]
 mod reason_profile;
 // (sq-lsp7k.8) Materializing tabular→RDF import (CSV direct mapping + the R2RML
@@ -2837,6 +2835,9 @@ fn select_to_table(r: &sparq_engine::QueryResult) -> String {
     let _ = writeln!(out, "({} row(s))", r.rows.len());
     out
 }
+
+#[cfg(feature = "ql")]
+mod ql;
 
 const QUERY_USAGE: &str = "sparq-cli query <data-file> <format> <sparql> \
     [--format <table|tsv|csv|xml|json|ntriples>] [--count] [--shapes <shapes-file>] \
