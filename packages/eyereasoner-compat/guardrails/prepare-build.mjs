@@ -8,6 +8,9 @@ import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+// npm 10 runs a workspace's `prepare` even under --ignore-scripts; honour the flag here.
+if (process.env.npm_config_ignore_scripts === 'true') process.exit(0);
+
 const pkgDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const wasmArtifact = resolve(pkgDir, 'wasm', 'sparq_reason_wasm_bg.wasm');
 const distEntry = resolve(pkgDir, 'dist', 'index.js');
@@ -15,6 +18,14 @@ const sourceCrate = resolve(pkgDir, '..', '..', 'crates', 'sparq-reason-wasm', '
 
 if (existsSync(wasmArtifact) && existsSync(distEntry)) process.exit(0); // already built
 if (!existsSync(sourceCrate)) process.exit(0); // not a source/git checkout — nothing to build
+
+// CI puts the bundle in place before the install (.github/actions/wasm-bundle); a git-pinned
+// install never has it, so it builds everything.
+if (existsSync(wasmArtifact)) {
+  console.error('prepare: wasm bundle present; building dist/ only...');
+  execFileSync('npm', ['run', 'build:js'], { cwd: pkgDir, stdio: 'inherit', shell: true });
+  process.exit(0);
+}
 
 const hasWasmPack = spawnSync('wasm-pack', ['--version'], { stdio: 'ignore' }).status === 0;
 if (!hasWasmPack) {
