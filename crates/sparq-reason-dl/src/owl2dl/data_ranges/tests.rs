@@ -779,3 +779,29 @@ fn enumerations_past_the_byte_budget_answer_unknown() {
         .collect();
     assert_eq!(has_at_least(&E::OneOf(long), 2), Tri::Unknown);
 }
+
+#[test]
+fn small_ranges_list_their_values() {
+    let int = |x: i64| v(&x.to_string(), "integer");
+    let range = |a: i64, b: i64| {
+        restrict(
+            "integer",
+            &[("minInclusive", int(a)), ("maxInclusive", int(b))],
+        )
+    };
+    let list = |pos: &[E], out: &[Value], max| conjunction_values(pos, out, max);
+    let ints = |xs: &[i64]| Some(xs.iter().map(|&x| int(x)).collect::<Vec<_>>());
+    assert_eq!(list(&[range(-1, 3), range(1, 9)], &[], 3), ints(&[1, 2, 3]));
+    assert_eq!(list(&[range(1, 3)], &[int(2)], 3), ints(&[1, 3]));
+    assert_eq!(list(&[range(1, 3), range(5, 6)], &[], 3), ints(&[]));
+    // Too many, infinitely many, and a finite set of another kind.
+    assert_eq!(list(&[range(1, 4)], &[], 3), None);
+    assert_eq!(list(&[dt("integer")], &[], 3), None);
+    let ab = [restrict("string", &[("pattern", s("[ab]"))])];
+    assert_eq!(conjunction_satisfiable(&ab, &[], 3, &[]), Tri::No);
+    assert_eq!(list(&ab, &[], 3), None);
+    // A listed value that is no integer.
+    let half = v("0.5", "decimal");
+    let listed = one_of([half.clone(), int(2)]);
+    assert_eq!(list(&[listed], &[int(2)], 3), Some(vec![half]));
+}

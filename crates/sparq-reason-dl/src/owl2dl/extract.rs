@@ -161,10 +161,12 @@ struct Extractor<'a> {
     structural_preds: FxHashSet<Id>,
     /// The `_:f xsd:facet value` nodes of `owl:withRestrictions` lists.
     facet_nodes: FxHashSet<Id>,
-    /// Decoded blank-node expressions with their provenance, size and height, so a node shared
-    /// by several axioms is decoded once and its copies are charged to [`MAX_EXPANSION`].
-    class_cache: FxHashMap<Id, Cached<ClassExpression>>,
-    range_cache: FxHashMap<Id, Cached<DataRange>>,
+    /// The blank-node expressions decoded so far. The second read of a node keeps the
+    /// expression, so further copies need no decoding. A node read once keeps nothing:
+    /// otherwise a nested expression would be held again at every level. Every read after
+    /// the first is charged to [`MAX_EXPANSION`].
+    class_cache: FxHashMap<Id, Option<Cached<ClassExpression>>>,
+    range_cache: FxHashMap<Id, Option<Cached<DataRange>>>,
     /// Heads of the RDF lists read so far; reading one again copies it and is charged.
     lists_read: FxHashSet<Id>,
     /// The head of the list each list cell read so far belongs to.
@@ -441,15 +443,25 @@ impl<'a> Extractor<'a> {
         let mut implied: Vec<(Id, usize)> = Vec::new();
         for i in 0..self.triples.len() {
             let [s, p, o] = self.triples[i];
-            if p != v.ty || !is_iri(self.dict, s) {
+            if p != v.ty {
+                continue;
+            }
+            // Table 5 drops `rdfs:Class` only beside a typing that makes it redundant, on a
+            // name or a blank node; alone it is not read.
+            let redundant = o == v.rdfs_class
+                && [v.owl_class, v.rdfs_datatype, v.restriction]
+                    .iter()
+                    .any(|&class| self.has_type(s, class).is_some());
+            if !redundant && !is_iri(self.dict, s) {
+                // Only names are declared, but the approved W3C case
+                // `owl2-rl-anonymous-individual` has this on a blank node. It says nothing.
+                if o == v.named_individual {
+                    self.consume(i);
+                }
                 continue;
             }
             if o == v.rdfs_class {
-                // Table 5 drops `rdfs:Class` only beside an `owl:Class` or `rdfs:Datatype`
-                // typing that makes it redundant; alone it is not read.
-                if self.has_type(s, v.owl_class).is_none()
-                    && self.has_type(s, v.rdfs_datatype).is_none()
-                {
+                if !redundant {
                     return Err(self.err(
                         ExtractErrorKind::Unparsed,
                         "rdfs:Class without owl:Class or rdfs:Datatype is not an OWL 2 typing",
@@ -1057,10 +1069,12 @@ impl<'a> Extractor<'a> {
                 &[at],
             ));
         }
-        if let Some(&(_, size, height)) = self.class_cache.get(&node) {
+        if let Some(Some((_, size, height))) = self.class_cache.get(&node) {
             // Charge before copying, so an over-budget copy is never made.
+            let (size, height) = (*size, *height);
             self.charge(size, depth + height, at)?;
-            return Ok(self.class_cache[&node].0.clone());
+            let kept = self.class_cache[&node].as_ref();
+            return Ok(kept.expect("matched above").0.clone());
         }
         if depth > MAX_DEPTH {
             return Err(self.err(
@@ -1079,11 +1093,16 @@ impl<'a> Extractor<'a> {
         let r = self.class_blank(node, at, depth);
         self.visiting.remove(&node);
         let r = r?;
-        let (size, height) = class_size(&r.0);
-        // A first decode builds no more than its own triples; only copies are charged.
-        self.charge(0, depth, at)?;
-        self.class_cache
-            .insert(node, (r.clone(), size + r.1.len(), height));
+        if self.class_cache.contains_key(&node) {
+            let (size, height) = class_size(&r.0);
+            let size = size + r.1.len();
+            self.charge(size, depth + height, at)?;
+            self.class_cache
+                .insert(node, Some((r.clone(), size, height)));
+        } else {
+            // A first decode builds no more than its own triples; only copies are charged.
+            self.class_cache.insert(node, None);
+        }
         Ok(r)
     }
 
@@ -1433,10 +1452,12 @@ impl<'a> Extractor<'a> {
                 &[at],
             ));
         }
-        if let Some(&(_, size, height)) = self.range_cache.get(&node) {
+        if let Some(Some((_, size, height))) = self.range_cache.get(&node) {
             // Charge before copying, so an over-budget copy is never made.
+            let (size, height) = (*size, *height);
             self.charge(size, depth + height, at)?;
-            return Ok(self.range_cache[&node].0.clone());
+            let kept = self.range_cache[&node].as_ref();
+            return Ok(kept.expect("matched above").0.clone());
         }
         if depth > MAX_DEPTH {
             return Err(self.err(
@@ -1451,11 +1472,16 @@ impl<'a> Extractor<'a> {
         let r = self.data_range_blank(node, at, depth);
         self.visiting.remove(&node);
         let r = r?;
-        let (size, height) = range_size(&r.0);
-        // A first decode builds no more than its own triples; only copies are charged.
-        self.charge(0, depth, at)?;
-        self.range_cache
-            .insert(node, (r.clone(), size + r.1.len(), height));
+        if self.range_cache.contains_key(&node) {
+            let (size, height) = range_size(&r.0);
+            let size = size + r.1.len();
+            self.charge(size, depth + height, at)?;
+            self.range_cache
+                .insert(node, Some((r.clone(), size, height)));
+        } else {
+            // A first decode builds no more than its own triples; only copies are charged.
+            self.range_cache.insert(node, None);
+        }
         Ok(r)
     }
 
@@ -2638,4 +2664,46 @@ fn range_size(dr: &DataRange) -> (usize, usize) {
         DataRange::TopLiteral | DataRange::Datatype(_) => (0, 0),
     };
     (n + 1, h + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Holding every nested expression once per level would make the cache quadratic in the
+    /// depth, so only a node that is read twice keeps its expression.
+    #[test]
+    fn only_nodes_read_twice_keep_their_expression() {
+        let mut dict = Dict::new();
+        let mut iri = |s: &str| dict.intern_iri(s);
+        let [a, b, sub, union, first, rest, nil, complement] = [
+            "urn:a",
+            "urn:b",
+            "http://www.w3.org/2000/01/rdf-schema#subClassOf",
+            "http://www.w3.org/2002/07/owl#unionOf",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#first",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest",
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#nil",
+            "http://www.w3.org/2002/07/owl#complementOf",
+        ]
+        .map(&mut iri);
+        let [top, shared, l1, l2] =
+            ["t", "s", "l1", "l2"].map(|l| dict.intern(&oxrdf::BlankNode::new_unchecked(l).into()));
+        // a ⊑ (shared ⊔ shared), shared = ¬b.
+        let triples = [
+            [a, sub, top],
+            [top, union, l1],
+            [l1, first, shared],
+            [l1, rest, l2],
+            [l2, first, shared],
+            [l2, rest, nil],
+            [shared, complement, b],
+        ];
+        let mut x = Extractor::new(&dict, &triples, DatatypeMap::Owl2).unwrap();
+        x.declarations().unwrap();
+        x.infer_property_kinds().unwrap();
+        x.axioms().unwrap();
+        assert!(x.class_cache[&top].is_none());
+        assert!(x.class_cache[&shared].is_some());
+    }
 }

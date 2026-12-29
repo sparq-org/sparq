@@ -278,25 +278,17 @@ records_to  = "stdout (TSV); CI emits op_<query>_<mode>_us into benchmark-data (
 featured    = false
 status      = "ok"
 
-# [SONNET-4.6] sq-7d3dj.22 (epic sq-7d3dj) — deterministic allocation-count instrument.
-# 🤖 SPARQ agent. Standalone bench-only harness that fills the "no counting allocator"
-# gap cited by measurement plans sq-7d3dj.6/.7/.19/.16. The `quiet_box_sensitive = false`
-# flag reflects that alloc COUNTS are deterministic (not wall-clock) — the series is
-# reproducible on any box. The `featured = false` escape-hatch marks it as an internal
-# micro-bench (no perf claim, no dashboard card required).
 [[benchmark]]
 id          = "alloc-track"
-name        = "Allocation-count instrument — counting allocator over op_* corpus"
+name        = "Operator allocations and peak live heap"
 category    = "query"
-measures    = "per-operator allocation count (allocs) and peak live bytes (peak_bytes) over the same 28-query op_* corpus as operator-coverage, for EACH full sparq_engine::query(…) call; emitted as a TREND-ONLY series"
-invoke      = "cd bench/alloc-track && cargo run --release --bin alloc_track -- --scale 2000 --iters 3   # --smoke for a fast smoke run (scale=200 iters=2)"
-source      = "bench/alloc-track/src/main.rs (CountingAlloc #[global_allocator] + measure_once); bench/operators/queries/*.rq (embedded via include_str!)"
-dataset     = "SYNTHETIC in-process: same WatDiv-flavoured social graph as operator-coverage (deterministic fixed seed); 2 000 entities by default (all 28 queries reference subjects in 0..=99, so 200 entities suffices for --smoke)"
-quiet_box_sensitive = false  # alloc COUNTS are deterministic (code-path-dependent, not wall-clock); values are stable on the same binary regardless of box load
-pinning     = "scale (2000 default); dataset and all queries are deterministic (fixed SplitMix64 seed + committed query files embedded via include_str!); the harness asserts its own reproducibility (two measured iters must agree)"
-records_to  = "stdout (TSV: op / allocs / peak_bytes / rows / status); status = 'ok' (deterministic) or 'band[min,max]' (variance); exit 1 on variance so a caller notices non-determinism"
-# Internal micro-bench for the optimization-program delta gap; not a head-to-head competitor
-# card — featured = false exempts it from the dashboard-row requirement (escape hatch §2.1).
+measures    = "op_allocs_total (auto) sums one call per operator. Per-query op_<query>_allocs and op_<query>_peak_heap_bytes locate changes. op_peak_heap_bytes is the largest query peak. These breakdowns are trend-only because individual peaks vary and the count budget applies to the whole suite."
+invoke      = "cargo run --locked --release --manifest-path bench/alloc-track/Cargo.toml --bin alloc_track -- --operators-only --scale 2000 --iters 3"
+source      = "bench/alloc-track/src/main.rs, bench/alloc-track/expected-rows.tsv, bench/operators/queries/*.rq, scripts/lib/bench_allocations.py"
+dataset     = "Fixed synthetic social graph with 2000 entities, independent of the latency scale"
+quiet_box_sensitive = false
+pinning     = "One Rayon worker, one warmup and two measured calls per query. Counts must agree. CI checks each result against the pinned row counts before publishing."
+records_to  = "stdout (TSV), then bench-results.json and the benchmark-data history via scripts/ci-bench.sh"
 featured    = false
 status      = "ok"
 
@@ -740,9 +732,9 @@ status      = "ok"
 id          = "bytes-per-triple"
 name        = "Bytes-per-triple footprint (in-RAM raw vs compressed, on-disk, external-build)"
 category    = "compression"
-measures    = "heap B/triple (store / dict / caches / rss / hwm) for raw and SPARQ_STORE_PROFILE=compressed in-RAM modes; on-disk index directory B/triple raw + compressed (save); bounded-RAM external-build peak RSS B/triple; all at scale (1M/10M/50M triples via WatDiv SF)"
+measures    = "heap B/triple (store / dict / caches / rss / hwm) for raw and SPARQ_STORE_PROFILE=compressed in-RAM modes; on-disk index file bytes per distinct triple raw + compressed (save); bounded-RAM external-build peak RSS B/triple; all at scale (1M/10M/50M triples via WatDiv SF)"
 invoke      = "scripts/bench/bytes-per-triple.sh [out.json]   # env: SCALES='1000000 10000000 50000000' SKIP_EXTERNAL=0"
-source      = "scripts/bench/bytes-per-triple.sh; crates/sparq-cli/src/main.rs (memstat, save, build); bench/watdiv/gen.sh"
+source      = "scripts/bench/bytes-per-triple.sh; scripts/lib/bench-resources.sh; crates/sparq-cli/src/main.rs (memstat, save, build); bench/watdiv/gen.sh"
 dataset     = "REAL WatDiv v0.6 generator at SF=SCALE/100000 (same sha256-pinned tarball as the watdiv suite); bench/watdiv/gen.sh deterministic seed-1; disk discipline: corpus cleaned per-scale unless KEEP_CORPUS=1"
 quiet_box_sensitive = false  # byte-counts (B/triple) are deterministic; timing arms (load_s) are not; the canonical series separates these axes
 pinning     = "watdiv tarball sha256 + seed-1 RNG PIN (same as watdiv suite); SCALES env pins the target triple counts"
@@ -1454,8 +1446,8 @@ status      = "ok"
 id          = "mpc-bench-matrix"
 name        = "sparq-mpc (security-model × N × query-class) modelled-cost matrix"
 category    = "query"
-measures    = "deterministic MODELLED communication per cell — bytes/party, total bytes, sequential+batched rounds, multiplications, field elements opened/shared, offline bytes — plus the per-cell ACTUAL security guarantee, over party counts N∈{2,3,5,7} × query classes {cumulative-sum aggregate, hidden-value equi-join, oblivious shuffle, oblivious sort}; emitted as a human table + structured JSON. With insecure-test-rng the REAL primitives co-run as correctness gates (aggregate/join/shuffle/sort)"
-invoke      = "cargo run -p sparq-mpc --example mpc_bench_matrix [--features insecure-test-rng] [-- --json]   # default build prints the cost matrix + skips the seeded correctness gates; the feature adds the co-run gates"
+measures    = "Modelled bytes, rounds, multiplications and openings for sums, hidden equi-joins, shuffles, sorts and bounded paths. The sum and join include checked variants and modelled times per network profile. The table and JSON report the backend security descriptor for each operator."
+invoke      = "cargo run -p sparq-mpc --example mpc_bench_matrix [--features insecure-test-rng] [-- --json]   # The feature adds correctness checks for sums, joins, shuffles and sorts unless --json is set."
 source      = "crates/sparq-mpc/examples/mpc_bench_matrix.rs (in-process counting tier); crates/sparq-mpc/examples/mpc_net_bench.rs (multi-process MEASURED network tier, driver for the sibling mpc_party); crates/sparq-mpc/src/bench.rs (run_matrix + correctness gates)"
 dataset     = "synthetic in-process (capped scales: join_scale=6, shuffle_scale=16) — the counting tier needs no external data"
 quiet_box_sensitive = false  # modelled bytes/rounds/mults are DETERMINISTIC (counting tier); only mpc_net_bench's wall-clock is timing
@@ -1665,13 +1657,13 @@ featured    = false  # external-cost differential harness, not a dashboard-promo
 id          = "ci-bench"
 name        = "CI cross-commit benchmark emitter (free GitHub runners)"
 category    = "scaling"
-measures    = "customSmallerIsBetter JSON: load_s, store_bytes_per_triple, dict_bytes_per_term, per-query {count,materialize,json}_us, op_<query>_<mode>_us (operator-coverage), sp2b_<query>_<mode>_us (SP2Bench subset, + hard expected-rows diff), dbpsb_<query>_<mode>_us (DBPSB/FEASIBLE subset over pinned DBpedia, + hard expected-rows diff), watdiv_sf<SF>_<query>_<mode>_us (WatDiv subset; the _sf<SF> token keeps the per-commit SF=1 + nightly SF=1000 tiers as distinct series for the sq-viby scaling chart, + hard expected-rows diff), bsbm_<query>_<mode>_us (BSBM Explore -pc 300 subset, + hard expected-rows diff vs materialize), lubm_<query>_count_us (LUBM(1) extensional + entailed tiers via run.sh, + hard expected-rows diff on both tiers), rdfs_infer_s, wasm_bundle_bytes"
-invoke      = "bash scripts/ci-bench.sh [scale_entities=200000] [out.json=bench-results.json]   # CI: .github/workflows/bench.yml on push to main"
-source      = "scripts/ci-bench.sh; .github/workflows/bench.yml"
+measures    = "customSmallerIsBetter JSON: load_s, store_bytes_per_triple, dict_bytes_per_term, disk_index_bytes_per_triple and comp_disk_index_bytes_per_triple (auto), op_allocs_total (auto), operator allocation and heap breakdowns (alloc-track), load_peak_rss_bytes, build_peak_rss_bytes, cli_binary_bytes, per-query {count,materialize,json}_us, op_<query>_<mode>_us (operator-coverage), sp2b_<query>_<mode>_us (SP2Bench subset, + hard expected-rows diff), dbpsb_<query>_<mode>_us (DBPSB/FEASIBLE subset over pinned DBpedia, + hard expected-rows diff), watdiv_sf<SF>_<query>_<mode>_us (WatDiv subset; the _sf<SF> token keeps the per-commit SF=1 + nightly SF=1000 tiers as distinct series for the sq-viby scaling chart, + hard expected-rows diff), bsbm_<query>_<mode>_us (BSBM Explore -pc 300 subset, + hard expected-rows diff vs materialize), lubm_<query>_count_us (LUBM(1) extensional + entailed tiers via run.sh, + hard expected-rows diff on both tiers), rdfs_infer_s, wasm_bundle_bytes"
+invoke      = "bash scripts/ci-bench.sh [scale_entities=200000] [out.json=bench-results.json]   # CI: .github/workflows/bench.yml after merges to main"
+source      = "scripts/ci-bench.sh, scripts/lib/bench-resources.sh, scripts/lib/bench_allocations.py, bench/alloc-track, .github/workflows/bench.yml"
 dataset     = "sparq-bench dump at scale_entities; queries bench/qlever-synthetic/queries + bench/operators/queries + bench/sp2b/queries (sp2b corpus via bench/sp2b/gen.sh) + bench/dbpsb/queries (pinned DBpedia cut via bench/dbpsb/fetch.sh) + bench/watdiv/queries (SF=1 corpus via bench/watdiv/gen.sh) + bench/bsbm/queries (-pc 300 corpus via bench/bsbm/gen.sh) + bench/lubm (both tiers via bench/lubm/run.sh)"
-quiet_box_sensitive = true  # GitHub runners are noisy: value is the TREND + large-regression alert (200% threshold, no hard-fail); memory/bundle metrics ARE deterministic
-pinning     = "scale_entities; deterministic memory + wasm-bundle metrics anchor the noisy timings; well-known suites pinned by their generators' sha256/seed/commit (sp2b/dbpsb/watdiv/bsbm/lubm)"
-records_to  = "benchmark-data branch (dev/bench), github-action-benchmark alert comments"
+quiet_box_sensitive = true
+pinning     = "Disk and RSS use a fixed 200000-entity dump and four workers. Divide logical saved file sizes by distinct triples from memstat. External build uses one-million-triple runs and a 64 MiB spill budget for the dictionary. RSS depends on the host and the release CLI size depends on the build environment, so both are trend-only. See alloc-track for the operator corpus."
+records_to  = "bench-results.json, benchmark-data branch (dev/bench), github-action-benchmark alert comments"
 status      = "ok"
 
 [[benchmark]]
@@ -2076,6 +2068,20 @@ source      = "crates/sparq-lws-blob-key"
 dataset     = "Deterministic suffix bytes and invalid key fixtures"
 quiet_box_sensitive = false
 pinning     = "Fixed grammar fixtures"
+records_to  = "Test output"
+featured    = false
+status      = "planning"
+
+[[benchmark]]
+id          = "control-name"
+name        = "Shared access-control document name rule — registry stub"
+category    = "storage"
+measures    = "Correctness only: which names read as access-control documents"
+invoke      = "cargo test -p sparq-control-name"
+source      = "crates/sparq-control-name"
+dataset     = "Fixed name spellings"
+quiet_box_sensitive = false
+pinning     = "Fixed name fixtures"
 records_to  = "Test output"
 featured    = false
 status      = "planning"

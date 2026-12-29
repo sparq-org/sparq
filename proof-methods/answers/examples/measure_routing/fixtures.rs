@@ -258,10 +258,10 @@ impl Authority {
                     .expect("wallet import"),
             ),
             Method::Circuit => {
-                let config = format!(
-                    "_:proof <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n\
-                     _:proof <https://w3id.org/security#verificationMethod> <{}> .\n",
-                    CIRCUIT_VM
+                let config = sparq_merkle_suite::configuration(
+                    sparq_merkle_suite::poseidon::SCHNORR_POSEIDON2_MERKLE_2026,
+                    &oxrdf::NamedNode::new_unchecked(CIRCUIT_VM),
+                    None,
                 );
                 let mut seed = [0; 32];
                 OsRng.fill_bytes(&mut seed);

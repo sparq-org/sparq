@@ -1803,6 +1803,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-control-name"
+version = "0.1.0"
+
+[[package]]
 name = "sparq-core"
 version = "0.1.10"
 dependencies = [
@@ -1880,6 +1884,7 @@ version = "0.1.10"
 dependencies = [
  "geo",
  "geo-types",
+ "i_overlay 4.5.2",
  "i_overlay 7.0.2",
  "oxrdf 0.3.3",
  "quick-xml",
@@ -1943,6 +1948,7 @@ version = "0.1.10"
 dependencies = [
  "oxrdf 0.3.3",
  "rustc-hash",
+ "sparq-control-name",
  "sparq-core",
  "sparq-engine",
  "sparq-reason",

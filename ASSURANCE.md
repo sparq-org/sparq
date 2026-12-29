@@ -18,7 +18,7 @@ on `main` ([`docs/branch-protection.md`](docs/branch-protection.md)): `clippy -D
 nextest + doctests on the core crates, and the W3C SPARQL conformance ratchet. The heavy
 suites — the full workspace build + tests, every conformance / coverage / unsafe-count
 ratchet, the opt-in feature matrix, fuzzing and formal verification — run **nightly and on
-demand** against `main`; supply-chain also runs on every push to `main`. (**CodeQL is
+demand** against `main`; supply-chain also runs after merges to `main`. (**CodeQL is
 disabled** since 2026-07-18; see §11.) So:
 
 1. Open any merged PR and look at its **checks list** — green `ci-fast` means the fast core
@@ -246,8 +246,10 @@ in *both* states. The ON side: [`feature-matrix.yml`](.github/workflows/feature-
 builds + tests + clippy-gates each opt-in feature set (assembled from
 [`.github/feature-matrix.d/`](.github/feature-matrix.d/)), plus a
 `--no-default-features` server leg. The OFF side:
-[`vectorized-feature-off.yml`](.github/workflows/vectorized-feature-off.yml) asserts the
-default build is genuinely feature-free — down to a **byte-identical** wasm artifact check.
+[`vectorized-feature-off.yml`](.github/workflows/vectorized-feature-off.yml) asserts that no
+`vectorized` code is in the default build: the resolved features, a cfg audit, and a **poisoned
+build** in which every file of that feature is a compile error and the wasm bundles must still
+compile.
 
 - **See it run:** the per-leg `opt-in <name>` check-runs on any PR touching those crates.
 - **Green means:** every feature builds, tests and lints in both states; the core stayed lean.

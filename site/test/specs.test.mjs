@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 
 import { SPECS, specBySlug, STATUS_LABEL } from "../src/data/specs.ts";
 import { injectTocAndIds, mergeHeadingAnchors } from "../scripts/build-specs.mjs";
+import { makeScrollersFocusable } from "../scripts/scrollable-html.mjs";
 
 const SITE = dirname(fileURLToPath(import.meta.url)).replace(/\/test$/, "");
 
@@ -107,6 +108,30 @@ test("sparql-crdt: registered with the required convergence and origin-evaluatio
   );
 });
 
+// The requirement ids of solid-vector-api are its conformance surface: each is defined once,
+// every reference resolves (in this document and in the vector extension it builds on), and each
+// group of ids has a row in the implementation-status table.
+test("solid-vector-api: requirement ids are unique, resolvable and covered by the status table", () => {
+  const read = (slug) => readFileSync(join(SITE, "specs", specBySlug(slug).source), "utf8");
+  const src = read("solid-vector-api");
+  const ids = (text, fn) => [...text.matchAll(new RegExp(`#${fn}\\("([^"]+)"\\)`, "g"))].map((m) => m[1]);
+
+  // Typst reads a line that starts with "400." or "2022." as a numbered-list item.
+  assert.deepEqual(src.match(/^\s*\d{3,}\. .*$/gm), null, "a wrapped number became a list item");
+
+  const defined = ids(src, "rid");
+  assert.ok(defined.length > 0);
+  assert.deepEqual(defined, [...new Set(defined)], "a requirement id is defined twice");
+  for (const id of ids(src, "rref")) assert.ok(defined.includes(id), `dangling reference: ${id}`);
+
+  const inherited = ids(read("sparql-vector-genai"), "rid");
+  for (const id of ids(src, "vg")) assert.ok(inherited.includes(id), `no such requirement: ${id}`);
+
+  const status = src.slice(src.indexOf("= Implementation status"), src.indexOf("= Open questions"));
+  const groups = new Set([...status.matchAll(/`(SV-[A-Z]+)`/g)].map((m) => m[1]));
+  assert.deepEqual([...groups].sort(), [...new Set(defined.map((id) => id.replace(/-\d+$/, "")))].sort());
+});
+
 test("injectTocAndIds slugs numbered headings and builds a linked ToC", () => {
   const body =
     '<section class="introductory" id="abstract"><h2>Abstract</h2><p>a</p></section>' +
@@ -189,4 +214,25 @@ test("injectTocAndIds never generates a slug that an existing id already uses", 
   const out = injectTocAndIds('<h2>1. Intro</h2><h3 id="intro">1.1. Later</h3>');
   assert.equal(out.split('id="intro"').length - 1, 1);
   assert.match(out, /<h2 id="intro-2">1\. Intro<\/h2>/);
+});
+
+test("code blocks and tables take the keyboard focus under unique names from their section", () => {
+  const out = makeScrollersFocusable(
+    "<pre>before any heading</pre>" +
+      '<h2 id="x">1. Requests &amp; "answers"</h2><pre><code>a</code></pre>' +
+      '<ol><li><pre class="wide">b</pre></li></ol>' +
+      "<table><tr><td><table></table></td></tr></table>" +
+      "<h4>1.1. <code>ASK</code>\n form</h4><table class=\"t\"></table>",
+  );
+  assert.equal(
+    out,
+    '<pre tabindex="0" role="group" aria-label="Code">before any heading</pre>' +
+      '<h2 id="x">1. Requests &amp; "answers"</h2>' +
+      '<pre tabindex="0" role="group" aria-label="Code in 1. Requests &amp; &quot;answers&quot;"><code>a</code></pre>' +
+      '<ol><li><pre class="wide" tabindex="0" role="group" aria-label="Code in 1. Requests &amp; &quot;answers&quot; (2)">b</pre></li></ol>' +
+      '<div class="table-scroll" tabindex="0" role="group" aria-label="Table in 1. Requests &amp; &quot;answers&quot;">' +
+      "<table><tr><td><table></table></td></tr></table></div>" +
+      "<h4>1.1. <code>ASK</code>\n form</h4>" +
+      '<div class="table-scroll" tabindex="0" role="group" aria-label="Table in 1.1. ASK form"><table class="t"></table></div>',
+  );
 });

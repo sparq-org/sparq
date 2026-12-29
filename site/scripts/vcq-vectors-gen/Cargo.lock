@@ -1447,6 +1447,7 @@ name = "vcq-vectors-gen"
 version = "0.0.0"
 dependencies = [
  "ed25519-dalek",
+ "ml-dsa",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "serde_json",

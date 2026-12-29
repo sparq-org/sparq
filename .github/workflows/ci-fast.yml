@@ -11,7 +11,7 @@ name: ci-fast
 # carries NO `if:` and NO `needs:`: it cannot be skipped, and nothing about it survives a
 # cancellation. Everything that used to share this file — lint, test, test-zkrdf,
 # test-reason, conformance, the backing matrix, the evaluator docs — is ci-main.yml now and
-# runs on the push to main. NOTHING on main produces a check of this name.
+# runs on main after merges. NOTHING on main produces a check of this name.
 #
 # TIERS (scripts/ci_fast_scope.py is the one place that decides):
 #   * `none`  — no crate reads anything in the diff. No toolchain, no cache, no cargo.
@@ -159,7 +159,7 @@ jobs:
       # The selection in this job is only as sound as the ownership map. `!cancelled()`
       # so a clippy or test failure below still gets this reported in the same run. It
       # shells out to `cargo metadata`, so it is keyed on the plan too: a prose-only
-      # change moves nothing it reads, and the push to main runs it on every merge.
+      # change moves nothing it reads, and ci-main.yml runs it on main after merges.
       - name: Every out-of-crate test input is declared
         if: steps.plan.outputs.audit == 'true' && !cancelled()
         run: python3 -I scripts/ci_audit_inputs.py
@@ -264,11 +264,13 @@ jobs:
           cargo nextest run ${{ steps.plan.outputs.packages }}
           --profile ${{ steps.plan.outputs.profile }} --no-fail-fast --no-tests=pass
           -E "$FILTERSET"
+      # No retries: these tests use no network, so a second attempt could only hide a
+      # proof that fails for some random coins.
       - name: Exact proofs (short suite)
         if: steps.plan.outputs.zk_exact == 'true'
         run: |
           filterset=$(python3 scripts/check-exact-tests.py pr-filter)
-          cargo nextest run --locked -p sparq-zk-exact --profile ci --no-fail-fast -E "$filterset"
+          cargo nextest run --locked -p sparq-zk-exact --profile ci --retries 0 --no-fail-fast -E "$filterset"
       # FULL TIER AND MAIN ONLY. This leg recompiles sparq-lws-core under a second
       # feature set and then runs that crate's whole suite a second time, and every path
       # the SAML suite is about — authentication, authorisation, access control, policy —
@@ -291,10 +293,10 @@ jobs:
       # These are the `[sparq.slow-tests]` list, so the quick tier leaves them out and
       # only the full tier and main run them. The shared boot helpers stay covered by
       # storage_boot in the nextest steps above.
-      - name: Durable restart, SIGKILL and offline restore (Solid and LWS)
+      - name: Durable restart, SIGKILL, offline restore and lockdown (Solid and LWS)
         if: steps.plan.outputs.durable == 'true'
         timeout-minutes: 15
-        run: cargo test -p sparq-lws-core --test durable_restart --test backup_restore --no-fail-fast -- --test-threads=1
+        run: cargo test -p sparq-lws-core --test durable_restart --test backup_restore --test lockdown --no-fail-fast -- --test-threads=1
       # `doc_packages` and not `packages`: a command line of ONLY lib-less members exits
       # 101 with "no library targets found in package", and the quick tier's set is
       # whatever the diff touched — sparq-cli, sparq-bench and sparq-py have no library.

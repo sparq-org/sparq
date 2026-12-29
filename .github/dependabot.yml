@@ -181,6 +181,18 @@ updates:
           - version-update:semver-major
           - version-update:semver-minor
           - version-update:semver-patch
+      # The JavaScript half of the same pinned Noir toolchain, for the same reason.
+      - dependency-name: "@noir-lang/*"
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+          - version-update:semver-patch
+      # TypeScript 7 does not export the JavaScript compiler API that the package tests
+      # call, and typescript-eslint does not accept it yet. Take the major by hand once
+      # both are ready. Security updates still come through.
+      - dependency-name: "typescript"
+        update-types:
+          - version-update:semver-major
 
   # The CycloneDX generator behind the published JS SBOMs (scripts/gen-js-sbom.sh).
   - package-ecosystem: npm
@@ -257,6 +269,19 @@ updates:
   # amazonlinux:2023 base matches the parent instance that builds the binary.
   - package-ecosystem: docker
     directory: "/proof-methods/tee/nitro"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "docker"
+
+  # The Confidential Space image of the LWS server design (deploy/gcp/confidential-space).
+  - package-ecosystem: docker
+    directory: "/deploy/gcp/confidential-space"
     schedule:
       interval: weekly
       day: monday

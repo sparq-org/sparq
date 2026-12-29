@@ -44,7 +44,7 @@
 //!   aggregate is `0` mult rounds `+ 1` open. Each `secure_equal` is `1` mult round
 //!   `+ 1` open. An all-pairs join is `|L|·|R|` such tests. (Independent tests can
 //!   batch into the same round on a real network — the harness records BOTH the
-//!   sequential round count and a batched lower bound so neither over- nor
+//!   sequential round count and the batched logical rounds so neither over- nor
 //!   under-states the round structure.)
 //! - **`field_elements_reshared`** — the re-sharings of degree reductions, recorded by the
 //!   operations with IT-MACs, by [`CommCounter::record_parallel_round`] and by
@@ -173,7 +173,7 @@ pub struct CommCounter {
     pub open_rounds: u64,
     /// Independent operations that COULD be batched into a single network round on
     /// a real deployment (e.g. the `|L|·|R|` equality tests of an all-pairs join
-    /// are mutually independent). Used to derive a batched round LOWER bound so the
+    /// are mutually independent). Used to derive the batched logical rounds so the
     /// round structure is not over-stated.
     pub batchable_ops: u64,
     /// Field elements re-shared by degree reductions: those of authenticated multiplications, of
@@ -281,7 +281,7 @@ impl CommCounter {
     /// So this adds `k` multiplications / opens / deals to the on-wire totals; the
     /// sequential round counters grow by `k` (the upper bound), while
     /// `batchable_ops` grows by `k` so [`Self::batched_rounds`] can report the
-    /// round LOWER bound.
+    /// batched logical rounds.
     ///
     /// Every counter is LINEAR in `k`, so this is computed in CLOSED FORM (`O(1)`),
     /// not by looping `record_deal`/`record_mult`/`record_open` `k` times — the
@@ -527,11 +527,11 @@ impl CommCounter {
             .ok_or_else(|| overflowed("the sequential round total"))
     }
 
-    /// Lower-bound round count assuming all mutually-independent operations batch
-    /// into ONE round each (the optimistic real-network figure). When every op is
+    /// Logical rounds if all mutually-independent operations batch into ONE round each. A local
+    /// product counts as a round here although it sends nothing. When every op is
     /// independent (the all-pairs join), this collapses to a small constant; when
     /// ops are dependency-chained (a sort network's layers), it equals the
-    /// sequential count. Reported alongside [`Self::total_rounds`] so neither bound
+    /// sequential count. Reported alongside [`Self::total_rounds`] so neither
     /// is mistaken for the other.
     pub fn batched_rounds(&self) -> Result<u64, MpcError> {
         let sequential = self.total_rounds()?;
@@ -839,13 +839,13 @@ mod tests {
     #[test]
     fn batched_rounds_collapses_independent_ops() {
         // All-pairs join: many independent equalities → sequential rounds grow as
-        // 2·k, but the batched lower bound collapses to ~2 (one mult + one open
+        // 2·k, but the batched logical rounds collapse to ~2 (one mult + one open
         // round) because the tests share no data dependency.
         let mut c = CommCounter::new(3);
         let k = 16;
         c.record_independent_equalities(k).unwrap();
         assert_eq!(c.total_rounds().unwrap(), 2 * k); // sequential upper bound
-        assert_eq!(c.batched_rounds().unwrap(), 2); // batched lower bound
+        assert_eq!(c.batched_rounds().unwrap(), 2); // batched logical rounds
         assert!(c.batched_rounds().unwrap() < c.total_rounds().unwrap());
     }
 

@@ -150,6 +150,8 @@ _FULL_TIER: list[tuple[str, str]] = [
     ("crates/sparq-policy/**", "the policy engine"),
     ("crates/sparq-trust/**", "the trust graph that admits principals"),
     ("crates/sparq-wac-oracle/**", "the Web Access Control decision oracle"),
+    ("crates/sparq-control-name/**",
+     "the control-document name rule that decides which writes need Control"),
     ("crates/sparq-secprop-vocab/**",
      "the security-property IRIs every policy decision compares against"),
     # -- the ZK / proof estate and the formats its verifiers are bound to -----
@@ -601,7 +603,7 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
         # rust-toolchain.toml is itself a toolchain install — exactly what a diff with no
         # Rust effect may not pay for. It keys on `rust` alone, which costs nothing: the
         # audit reads crate sources and the ownership map, and a change to either has
-        # rust=true. (`ci-main.yml`'s `lint` job runs it after every merge regardless.)
+        # rust=true. (`ci-main.yml`'s `lint` job runs it after merges regardless.)
         "audit": str(p.rust).lower(),
     }
 
@@ -618,14 +620,14 @@ def _local_commands(values: dict[str, str]) -> list[str]:
                    f"--no-fail-fast -E \"{values['filterset']}\"")
     if values["zk_exact"] == "true":
         out.append("filterset=$(python3 scripts/check-exact-tests.py pr-filter) && "
-                   'cargo nextest run --locked -p sparq-zk-exact --profile ci --no-fail-fast -E "$filterset"')
+                   'cargo nextest run --locked -p sparq-zk-exact --profile ci --retries 0 --no-fail-fast -E "$filterset"')
     if values["doc_packages"]:
         out.append(f"cargo test {values['doc_packages']} --doc")
     if values["lws_saml_tests"] == "true":
         out.append("cargo nextest run -p sparq-lws-core --features authn-saml "
                    f"--profile {values['profile']} --no-fail-fast -E \"not ({values['slow']})\"")
     if values["durable"] == "true":
-        out.append("cargo test -p sparq-lws-core --test durable_restart --test backup_restore"
+        out.append("cargo test -p sparq-lws-core --test durable_restart --test backup_restore --test lockdown"
                    " --no-fail-fast -- --test-threads=1")
     if values["merkle"] == "true":
         out.append("cargo test -p sparq-merkle-suite --locked --test sha_parity")
