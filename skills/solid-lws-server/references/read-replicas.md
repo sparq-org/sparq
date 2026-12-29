@@ -239,5 +239,6 @@ Use the resulting handle's `query_deadline()` when checking the reclaim delay.
 `Lifecycle::is_replica` identifies this role. `Drain::draining()` lets
 background workers stop at handoff. Expose `ServerError::BytesUnavailable`
 as a retryable refusal. Use `ldp::cors::decorate_common` for refusals outside
-the normal CORS layer. `EmbeddedSparqClient::compact` is safe on either role.
+the normal CORS layer. `EmbeddedSparqClient::compact` and `compact_graph` are safe on
+either role.
 A replica refuses `save`. The native binary wires these checks together.

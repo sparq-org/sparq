@@ -75,9 +75,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Python:** the `%%sparq` notebook magic queries a graph in the notebook or a SPARQL
   endpoint, and `Term.n3()` returns a term in N-Triples syntax.
+- **sparq-core:** `Graph::compact_named_slot` folds the log of one named graph into its base
+  and leaves the other graphs alone.
+- **sparq-lws-core:** `EmbeddedSparqClient::compact_graph` does the same on the index actor.
 
 ### Changed
 
+- **Native Solid server:** a running server now folds the logs of its index one graph at a
+  time and serves requests in between, instead of rewriting the whole index while every
+  request waits. This is on by default when the logs together reach 256 MiB. Set
+  `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES` to another size, or to `0` to turn it off. It also
+  works when the index directory is a mount point. (#7189)
 - **Workspace Rust callers** now use `p256` 0.14. The JOSE, SAML and SSI helpers
   in `sparq-lws-authn` and its suites use `p256::PublicKey`. The ECDSA helpers in
   `sparq-vc` and `sparq-zk-answers` use `p256::ecdsa::VerifyingKey` and

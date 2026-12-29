@@ -81,18 +81,22 @@ fn compaction_while_serving_keeps_the_feed_and_the_applied_position() {
         let image = site.image(&writer).await;
         let (dir, replica) = site.follow(&image, &writer.listener.url, 2000).await;
         for (server, data) in [(&writer, &site.data), (&replica, &dir)] {
-            site.put(&writer, "/item", "before").await;
-            assert_eq!(body(site.read(&replica, "/item").await).await, "before");
+            for i in 0..12 {
+                site.put(&writer, "/item", &format!("before {i}")).await;
+            }
+            assert_eq!(body(site.read(&replica, "/item").await).await, "before 11");
             let index = data.0.join("index");
-            let logged = || index_bytes(&index, true, u64::MAX).unwrap();
-            assert!(logged() > 0);
-            compact_if_due(&server.index, &index, 1, |_| Staging {
-                unreachable: false,
-                free: None,
-            })
-            .await
-            .unwrap();
-            assert_eq!(logged(), 0);
+            let worth_folding = || {
+                let logs = super::super::embedded::logs(&index).into_iter();
+                logs.filter(|log| log.ends_with("wal.log"))
+                    .filter(|log| fs::metadata(log).unwrap().len() >= 4096)
+                    .count()
+            };
+            assert!(worth_folding() > 0);
+            wal_compaction::check(&server.index, &index, 1, |_| None)
+                .await
+                .unwrap();
+            assert_eq!(worth_folding(), 0);
             site.put(&writer, "/item", "after").await;
             assert_eq!(body(site.read(&replica, "/item").await).await, "after");
             assert_eq!(

@@ -120,6 +120,13 @@ to open every slot now, and before `snapshot` or a `TransactionManager`, which r
 and cannot return an error; `graph.try_fork()?` is `fork` with that error. `compact`, `vacuum` and `save` open every slot
 themselves and return the error. A store with no unopened slot removes undeclared slot
 residue as it opens; otherwise `compact` or `vacuum` removes it.
+
+`graph.compact_named_slot(slot)?` folds the log of one named graph into its base and leaves
+the other graphs unopened and unchanged, so its time depends on that graph and not on how
+many there are. `slot` is the number in `named/<slot>`. It returns `false` when no graph has
+this slot or its log is empty. Use it to keep the logs of a serving store small, between
+requests. Only `compact` folds the default graph's log, and it can give a graph another slot.
+
 Exact lookups use an in-memory side index;
 `graph.named_graph_index(&name)` returns the first matching Vec position for
 `apply_delta_to_named`. Positions can change after removal and are not durable slot IDs.
@@ -971,7 +978,8 @@ Rules that follow:
   from (compared by file identity, so `dir/`, `x/../dir` or a link to it count) is refused
   with `InvalidInput`: `g` still maps and logs into the files a save would truncate. That
   directory already holds `g`'s state: `g.restore_in_place(other)` replaces it with another
-  image (the supported in-place rewrite), `g.compact()` folds the log into its base, and
+  image (the supported in-place rewrite), `g.compact()` folds the log into its base,
+  `g.compact_named_slot(i)` folds only the log of the named graph in `named/<i>`, and
   `g.is_backed_by(dir)` tells the case apart. A fork of `g` cannot save over `g`'s directory
   either. A save or external build over another store's directory replaces it, write-ahead
   log included; an unreplayed transaction journal there still refuses it.

@@ -909,7 +909,7 @@ fn a_failed_staging_removes_its_partial_copy_and_keeps_the_store_writable() {
 }
 
 /// Asks for one barrier of a staged base ([`staged_sync`]) until dropped.
-struct Barrier;
+pub(super) struct Barrier;
 
 impl Barrier {
     /// Both barriers where the platform has them: one `syncfs`, and file by file.
@@ -919,7 +919,7 @@ impl Barrier {
         &[false]
     };
 
-    fn force(whole_filesystem: bool) -> Self {
+    pub(super) fn force(whole_filesystem: bool) -> Self {
         staged_sync::FORCED.set(Some(whole_filesystem));
         Self
     }
@@ -932,7 +932,7 @@ impl Drop for Barrier {
 }
 
 /// Whether the platform syncs directories (`fsync_dir`): Windows writes the renames through.
-const SYNCS_DIRS: bool = !cfg!(windows);
+pub(super) const SYNCS_DIRS: bool = !cfg!(windows);
 
 /// How many syncs a compaction of `graphs` small named graphs makes with one of them changed.
 fn compaction_syncs(graphs: usize) -> usize {

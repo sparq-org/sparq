@@ -124,41 +124,66 @@ blobs refuses boot. Durable blobs with an ephemeral index also refuse unless
 that inconsistent combination; this override never permits a durable index with
 ephemeral bytes.
 
-By default a directory-backed embedded index is compacted at shutdown and for each
-[online snapshot](#online-snapshots). `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES` (default
-unset, `0` is the same) also compacts it when its logs reach a size. With a positive
-byte count the native server checks the combined size of root and named graph
-`wal.log` files once per minute, off the actor. At or above the count it queues
-compaction on the actor. The count is a trigger and writes can exceed it between checks.
+A write goes to the log (`wal.log`) of the graph it changes, and each resource has a
+graph of its own. Compaction folds the logs into the index and empties them. The native
+server compacts a directory-backed embedded index in two ways:
 
-Every request that reads or writes the index waits while the actor compacts it. A
-compaction rewrites every named graph, and each resource is one, so the pause grows
-with the number of resources. With many resources it can exceed the request timeout,
-and those requests then fail. A write that timed out can still commit afterwards.
-`/livez` and `/readyz` do not use the index and stay green. The threshold decides how
-often the server pauses and has no effect on how long: a lower value only makes the
-pauses more frequent. Try it on a copy of the data before you enable it.
+- While it runs, it folds single graphs when the logs together reach a size.
+- At shutdown and for each [online snapshot](#online-snapshots) it rewrites the whole index.
 
-The server writes a line to standard error when a triggered compaction starts and
-another when it ends, with its duration: `WAL compaction started`, then `WAL compaction
-complete after ... seconds` or a warning with the reason. A shutdown during a compaction
-finishes it without that second line.
+### While the server runs
 
-Compaction writes a complete second copy of the index beside the live one, then
-renames it into place. Mount the data volume above the index directory. A directory
-that is itself a mount point cannot be replaced, so compaction fails there, at
-shutdown too. A triggered compaction logs a warning and is skipped when the index and
-its parent are on different devices or, on Linux, when the index is a mount point. That
-includes a bind mount from the same filesystem.
+`SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES` is the size of all logs together that starts a
+round. The default is 256 MiB (`268435456`), and `0` turns the rounds off. The server adds
+up the logs once per minute. Logs under 4 KiB are not counted and not folded. The value is
+a trigger: writes go on during a round, and the logs can pass it between two checks.
 
-Keep more free space on the index volume than the index takes, plus a quarter of its
-size and 64 MiB. A triggered compaction that finds less is skipped in the same way.
-Retained snapshots hold full index copies on the same volume and count against that
-space. A copy that fails part-way is removed at once, and the live index and its
-journals stay in use. The replaced copy is removed in the background and can still use
-its space for a while after `complete` is logged. After each skipped or failed attempt
-in a row the server waits twice as long before the next check, up to one hour. A
-platform that cannot report free space relies on that cleanup and delay alone.
+A round folds one graph at a time and starts with the largest log. Requests to the index
+wait only while one graph is folded, for a time that depends on that graph and not on the
+number of resources. After each fold the server pauses for four times as long as the fold
+took, so that waiting requests go first. The round ends when the logs left are under half
+of the value.
+
+The log of the default graph can only be folded with the whole index, so it stays until
+the next shutdown. The server keeps its own records in named graphs, so this log grows only
+when something else writes to the default graph. The server warns when this log alone
+reaches the value.
+
+Each fold writes a second copy of that one graph beside it. The server folds a graph only
+when the volume has room for this copy, plus a quarter of its size and 64 MiB. Otherwise
+that graph keeps its log and the round goes on with the next one. The same happens when a
+fold fails: the graph stays in use with its log. A platform that cannot report free space
+skips this check.
+
+The server writes these lines to standard error:
+
+- `WAL compaction started: ... graph(s), ... bytes of logs`
+- `WAL compaction complete: folded ... graph(s) in ... seconds`
+- `WARNING: WAL compaction incomplete: ...`, with the first graphs that kept their logs as
+  `named/<slot>` and the reason
+
+After each round in a row that ends with a warning the server waits twice as long before
+the next check, up to one hour. A shutdown ends a round after the current fold, without a
+`complete` line.
+
+### Whole compactions
+
+A shutdown and an online snapshot rewrite every graph, so their time grows with the number
+of resources. Every request that reads or writes the index waits meanwhile. With many
+resources an online snapshot can take longer than the request timeout, and those requests
+then fail. A write that timed out can still commit afterwards. `/livez` and `/readyz` do
+not use the index and stay green.
+
+A whole compaction writes a complete second copy of the index beside the live one, then
+renames it into place. Mount the data volume above the index directory: a directory that is
+itself a mount point cannot be replaced, so a whole compaction fails there. Folding single
+graphs works there. Keep more free space on the index volume than the index takes, plus a
+quarter of its size and 64 MiB. Retained snapshots hold full index copies on the same volume
+and count against that space. A copy that fails part-way is removed at once, and the live
+index and its journals stay in use. The replaced copy is removed in the background and can
+still use its space for a while.
+
+### Shutdown
 
 By default SIGTERM or Ctrl-C stops accepting and gives open TCP requests ten seconds to finish.
 HTTP/3 connections close at once. A TCP connection still busy then, such as a client that has
