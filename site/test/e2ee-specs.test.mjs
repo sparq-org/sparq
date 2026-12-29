@@ -33,7 +33,11 @@ test("requirement ids are unique, and every id the text mentions is defined", ()
 });
 
 test("an implemented requirement names an existing crate", () => {
-  const crates = { ng: "sparq-e2ee-ng", broker: "sparq-e2ee-ng-broker" };
+  const crates = {
+    ng: "sparq-e2ee-ng",
+    broker: "sparq-e2ee-ng-broker",
+    client: "sparq-e2ee-sync",
+  };
   for (const [name, crate] of Object.entries(crates)) {
     assert.ok(e2ee.includes(`#let ${name} = "${crate}"`));
     assert.ok(existsSync(join(SITE, "..", "crates", crate, "Cargo.toml")));
