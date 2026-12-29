@@ -11,34 +11,23 @@ it).
 ## 🚀 Quickstart
 
 ```rust
-use sparq_e2ee_ng::capability::{base_grant, Validity};
-use sparq_e2ee_ng::ids::{BranchId, Epoch, RepoId, Secret32, TopicId};
-use sparq_e2ee_ng::repo::{BranchTrust, EpochAuthority};
-use sparq_e2ee_ng::sign::SecretSigningKey;
+use sparq_e2ee_ng::capability::Validity;
+use sparq_e2ee_ng::ids::Epoch;
 use sparq_e2ee_ng_broker::{Broker, BrokerConfig, MemoryTransport};
-use sparq_e2ee_sync::{Access, Branch, Client, Connection, MemoryStore, Settings};
+use sparq_e2ee_sync::{BranchKeys, Client, Connection, Invitation, MemoryStore, Settings};
 use sparq_engine::QueryBudget;
 use std::sync::{Arc, Mutex};
 
-// The admin makes up a branch and gives each member access, over a channel of its own.
-let (admin, alice) = (SecretSigningKey::generate(), SecretSigningKey::generate());
-let trust = BranchTrust {
-    repo: RepoId::random(),
-    branch: BranchId::random(),
-    admin: admin.public(),
-};
-let (topic, k_read) = (TopicId::random(), Secret32::random());
-let validity = Validity { not_before: 0, not_after: 2_000 };
-let grant = base_grant(trust.repo, trust.branch, Epoch::ZERO, topic, validity, vec![]);
-let write = Access::issue(&admin, grant.clone(), k_read.clone(), Some(&alice))?;
-let read = Access::issue(&admin, grant, k_read, None)?;
-let grants = [write.capability.grant.clone()];
-let first = EpochAuthority::from_grants(&trust, Epoch::ZERO, topic, &grants)?;
-let branch = Branch { trust, first: Some(first) };
+// The admin makes up a branch, and invites each member over a channel that is secret and
+// shows whom it comes from.
+let keys = BranchKeys::generate(["alice"], Validity { not_before: 0, not_after: 2_000 })?;
+let kept = keys.encode(); // where the admin keeps other secrets
+let (alice, bob) = (keys.writer("alice")?, keys.reader(Epoch::ZERO)?);
+let bob = Invitation::decode(&bob.encode())?;
 
 let budget = QueryBudget::unlimited();
-let mut a = Client::open(MemoryStore::default(), branch.clone(), &[write], Settings::default())?;
-let mut b = Client::open(MemoryStore::default(), branch, &[read], Settings::default())?;
+let mut a = Client::open(MemoryStore::default(), alice.branch, &alice.access, Settings::default())?;
+let mut b = Client::open(MemoryStore::default(), bob.branch, &bob.access, Settings::default())?;
 a.update("INSERT DATA { <urn:a> <urn:knows> <urn:b> }", &budget)?;
 
 let now = 1_000; // unix time
@@ -71,7 +60,9 @@ assert!(answer.gaps.is_empty());            // nothing is known to be missing
   answers queries and takes edits. It publishes nothing that a slow `Store` did not write yet.
 - **Edit.** A SPARQL Update is evaluated once, here, and becomes the quads it deletes and
   inserts. It is stored before it counts, and it counts before it is published.
-- **Epochs.** `begin_epoch` removes and admits members. `lost_writes` lists the latest attempt
+- **Members.** `BranchKeys` has all keys of a branch and makes an `Invitation` for each member.
+  Neither they nor invitations are ever in a store.
+- **Epochs.** `BranchKeys::begin` removes and admits members. `lost_writes` lists the latest attempt
   at each outstanding edit. Only `reissue_lost` makes it again. New members can start from a
   `HistoryRekeyed` snapshot. If two devices of the admin began competing epochs, members
   end up in the same epoch once they have access to both.

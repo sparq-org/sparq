@@ -25,6 +25,7 @@ sparq-engine = { path = "../sparq-engine" }
 oxrdf.workspace = true
 # Replica identifiers are random; the same version as in `sparq-e2ee-ng`.
 rand_core = { version = "0.6", features = ["getrandom"] }
+zeroize = "1"
 
 # The exclusive lock on a store directory; `FileStore` does not exist on wasm.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]

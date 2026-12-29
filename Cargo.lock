@@ -6090,6 +6090,7 @@ dependencies = [
  "sparq-e2ee-ng-broker",
  "sparq-engine",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]

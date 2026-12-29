@@ -76,6 +76,12 @@ impl Writer {
         Writer { buf: Vec::new() }
     }
 
+    /// New empty writer that does not move what it wrote until there is more than
+    /// `capacity` bytes. For secrets, which a move would leave behind in freed memory.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Writer { buf: Vec::with_capacity(capacity) }
+    }
+
     /// Finish, returning the canonical bytes.
     pub fn into_bytes(self) -> Vec<u8> {
         self.buf
@@ -108,6 +114,19 @@ impl Writer {
     /// Append already-canonical CBOR bytes verbatim (e.g. a pre-encoded value).
     pub fn raw(&mut self, bytes: &[u8]) -> &mut Self {
         self.buf.extend_from_slice(bytes);
+        self
+    }
+
+    /// Begin an array: the caller goes on with exactly `len` items.
+    pub fn array_header(&mut self, len: usize) -> &mut Self {
+        self.head(MAJOR_ARRAY, len as u64);
+        self
+    }
+
+    /// Begin a map: the caller goes on with exactly `len` keys, ascending, each
+    /// followed by its value. [`Self::map_entries`] sees to the order itself.
+    pub fn map_header(&mut self, len: usize) -> &mut Self {
+        self.head(MAJOR_MAP, len as u64);
         self
     }
 
