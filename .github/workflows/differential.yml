@@ -1,4 +1,5 @@
-# Standing nightly differential fuzzing vs Oxigraph (bead sq-0iqzw).
+# Nightly query differentials. The existing Oxigraph matrix covers the wide
+# window and storage modes. One serial job also runs every category with Jena.
 #
 # WHAT: runs the sparq-bench differential fuzzer (crates/sparq-bench/src/fuzz.rs —
 # the in-process Oxigraph 0.5 oracle that caught sq-eibog + sq-lr2ii) as a standing
@@ -12,9 +13,8 @@
 #
 # ADVANCING SEED WINDOW: every shard starts at days-since-epoch × WINDOW_STRIDE, so
 # each night explores a FRESH, never-replayed seed range (the fuzzer is a
-# deterministic SplitMix64 — the seed IS the corpus). The fixed REGRESSION windows
-# (seeds 0..2000 'all' + the sq-lr2ii known-catch windows) are covered per-PR by the
-# BLOCKING `differential smoke` job in fuzz.yml, not here.
+# deterministic SplitMix64 — the seed IS the corpus). The fixed regression
+# windows are covered separately by the differential smoke job in fuzz.yml.
 #
 # BUDGET: per-shard counts are sized so the aggregate fuzz compute lands around
 # 25–30 minutes at typical runner throughput (store modes are 1–2 orders of
@@ -28,9 +28,8 @@
 # nightly-alerts.yml posts that report on the lane's one open issue.
 #
 # ADJUDICATED DIVERGENCES: the comparator consumes bench/differential-divergences.json
-# — the machine-readable registry of the two adjudicated cross-engine semantic
-# divergence classes (sq-eibog cross-family =/!= type error; sq-ai2wa bnode-vs-IRI
-# inequality). A known-class mismatch is skipped WITH COUNT; anything else fails.
+# to check each departure against independently reconstructed answers. Wrong
+# sparq answers, unreviewed splits and oracle failures fail the run.
 #
 # TRIGGER — NIGHTLY/HEAVY tier ONLY (schedule + workflow_dispatch), like
 # shacl-diff-fuzz.yml: this workflow never produces a check-run on a PR head
@@ -49,7 +48,7 @@ on:
         required: false
         default: ""
       count:
-        description: "seeds per category shard (store-mode shards keep their own smaller caps)"
+        description: "seeds per category shard (store-mode and Jena jobs keep their own caps)"
         required: false
         default: ""
   # Daily heavy tier. 03:53 UTC — offset from ci.yml's coverage cron (03:17) and
@@ -120,9 +119,7 @@ jobs:
           # without a timezone, the three duration datatypes incl. the incomparable
           # yearMonth/dayTime pair, booleans in both lexical forms, integers beyond
           # i128, doubles incl. INF/-INF/NaN), the SPARQL 1.1 string functions, and
-          # the two non-SELECT RESULT FORMS — `compare_ask` compares the boolean and
-          # `compare_graph` the canonical triple set, neither of which any shard
-          # reached while the generator emitted only SELECT.
+          # the two non-SELECT result forms (booleans and graph isomorphism).
           - { name: typed, category: typed, count: 120000, mode: "" }
           - { name: strfn, category: strfn, count: 120000, mode: "" }
           - { name: ask, category: ask, count: 120000, mode: "" }
@@ -226,4 +223,107 @@ jobs:
         with:
           name: differential-repro-${{ matrix.name }}
           path: ${{ runner.temp }}/fuzz-log.txt
+          if-no-files-found: warn
+
+  jena:
+    name: nightly differential (sparq vs Oxigraph and Jena)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CATEGORY_CAP: "10000"
+      # Match the distribution and cache used by shacl-diff-fuzz.yml.
+      JENA_VERSION: "5.2.0"
+      JENA_SHA512: "9a66044573ca269c0a9a1191fe7a8e1925f2d77e2e0bdadddd68616a1bafed1d9819c0b2988dd03614ec778a3882ccb091d825976fc0837406916f9f001b701c"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust (preinstalled stable)
+        run: |
+          rustup default stable
+          rustup show active-toolchain
+      - name: Cache cargo + target
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        with:
+          shared-key: differential-nightly
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Set up Java (for the Jena reference engine)
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Cache Apache Jena
+        id: jena-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/apache-jena
+          key: apache-jena-${{ env.JENA_VERSION }}
+      - name: Install Apache Jena (reference engine), SHA-512 verified
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/apache-jena"
+          if [ ! -f "$dest/lib/jena-arq-$JENA_VERSION.jar" ]; then
+            tarball="$RUNNER_TEMP/apache-jena.tar.gz"
+            url="https://archive.apache.org/dist/jena/binaries/apache-jena-${JENA_VERSION}.tar.gz"
+            curl -fsSL --retry 3 -o "$tarball" "$url"
+            echo "${JENA_SHA512}  ${tarball}" | sha512sum --check --strict -
+            mkdir -p "$dest"
+            tar -xzf "$tarball" -C "$dest" --strip-components=1
+          fi
+          test -f "$dest/lib/jena-arq-$JENA_VERSION.jar"
+          echo "JENA_HOME=$dest" >> "$GITHUB_ENV"
+      - name: Build the differential fuzzer
+        run: cargo build --locked -p sparq-bench --profile release-fast
+      - name: Compute the advancing seed window
+        id: window
+        env:
+          INPUT_SEED_START: ${{ github.event.inputs.seed_start }}
+          INPUT_COUNT: ${{ github.event.inputs.count }}
+        run: |
+          set -euo pipefail
+          days=$(( $(date -u +%s) / 86400 ))
+          start="${INPUT_SEED_START:-$(( days * WINDOW_STRIDE ))}"
+          count="${INPUT_COUNT:-$CATEGORY_CAP}"
+          [[ "$start" =~ ^[0-9]+$ && "$count" =~ ^[0-9]+$ ]]
+          [ "$count" -gt 0 ] && [ "$count" -le "$WINDOW_STRIDE" ] || exit 1
+          if [ "$count" -gt "$CATEGORY_CAP" ]; then count="$CATEGORY_CAP"; fi
+          echo "start=$start" >> "$GITHUB_OUTPUT"
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+      - name: Run every category with both oracles
+        id: sweep
+        env:
+          START: ${{ steps.window.outputs.start }}
+          COUNT: ${{ steps.window.outputs.count }}
+        run: |
+          set -euo pipefail
+          categories=(bgp filter equality optional union minus limit distinct order
+                      path aggregate subquery exists values bind graph antijoin typed strfn ask construct)
+          failed=()
+          for category in "${categories[@]}"; do
+            if ! ./target/release-fast/sparq-bench fuzz "$START" "$COUNT" "$category" --jena 2>&1 \
+                | tee "$RUNNER_TEMP/fuzz-jena-$category.log"; then
+              failed+=("$category")
+            fi
+          done
+          echo "failed=${failed[*]}" >> "$GITHUB_OUTPUT"
+          (( ${#failed[@]} == 0 ))
+      - name: Report each failing category with its replay
+        if: failure()
+        env:
+          FAILED: ${{ steps.sweep.outputs.failed }}
+          START: ${{ steps.window.outputs.start }}
+          COUNT: ${{ steps.window.outputs.count }}
+        run: |
+          for category in $FAILED; do
+            python3 scripts/ci_report_finding.py --log "$RUNNER_TEMP/fuzz-jena-$category.log" \
+              --title "sparq vs Oxigraph and Jena, shard $category" \
+              --replay "cargo run -p sparq-bench --release -- fuzz {seed} {count} $category --jena" \
+              --seed-start "$START" --count "$COUNT"
+          done
+      - name: Upload the two-oracle logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: differential-jena-repro
+          path: ${{ runner.temp }}/fuzz-jena-*.log
           if-no-files-found: warn

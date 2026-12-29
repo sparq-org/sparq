@@ -1,24 +1,49 @@
 {
-  "$comment": "Machine-readable registry of the ADJUDICATED cross-engine semantic divergence classes for sparq's differential fuzzing (bead sq-0iqzw). [FABLE-5] Consumed by crates/sparq-bench/src/fuzz.rs (DivergenceAllowlist): a mismatch that falls in a class listed here is SKIPPED-WITH-COUNT (reported in the run summary) instead of failing; any mismatch outside these classes FAILS. Removing an entry re-enables the strict differential for that class. Do NOT widen a class beyond its adjudication: each entry cites the spec clause + the bead where the adjudication was performed. The 'engines' field is provenance (which reference engine's reading diverges from sparq's) — the fuzzer consults every entry regardless, so a reference-engine behaviour change cannot silently re-open an adjudicated class as a false positive.",
+  "$comment": "Reviewed differential classes shared by the query and UPDATE fuzzers. Each query class names the departing engine, the reason and the rule. Query startup checks a one-to-one match with the recognisers in crates/sparq-bench/src/fuzz/review.rs. A recogniser must reproduce the departure and the expected answer. The UPDATE differential owns the update-* namespace.",
   "version": 1,
   "classes": [
     {
       "id": "cross-family-eq-type-error",
       "bead": "sq-eibog",
+      "kind": "oracle-non-conformance",
+      "upstream": "https://github.com/oxigraph/oxigraph/blob/v0.5.9/lib/spareval/src/expression.rs#L1807",
       "engines": ["oxigraph"],
       "spec": "SPARQL 1.1 §17.3 (Operator Mapping) + §17.4.1.7 (RDFterm-equal)",
       "shape": "FILTER(?x = C) / FILTER(?x != C) where ?x and the constant C are literals of DIFFERENT comparison families (numeric vs string vs boolean vs ...)",
       "adjudication": "Cross-family literal =/!= is a TYPE ERROR per RDFterm-equal ('produces a type error if the arguments are both literal but are not the same RDF term'), so the FILTER drops the row. sparq implements this (passes 15/15 W3C sparql10/expr-equals evaluation tests). Oxigraph 0.5 leniently resolves cross-family = to FALSE (!= to TRUE) and KEEPS the row. Adjudicated in bead sq-eibog; fuzzer oracle fixed in PR #1631 (engine untouched — sparq was spec-correct).",
-      "handling": "NOT a blind skip: the comparator re-derives the SPEC-correct count independently of both engines (spec_filter_count in fuzz.rs) and absorbs the mismatch ONLY when sparq equals that spec-derived count; a residual disagreement with the spec-derived count still FAILS."
+      "handling": "Rebuild the projected solution bags from the input triples, including the optional name join. Oxigraph must match the lenient reading exactly. Jena, when present, and sparq must each match the strict reading. A wrong binding still FAILS, even at the right count."
     },
     {
       "id": "bnode-iri-inequality",
       "bead": "sq-ai2wa",
+      "kind": "spec-ambiguity",
       "engines": ["qlever"],
-      "spec": "SPARQL 1.1 §17.4.1.7 (RDFterm-equal) — genuinely ambiguous for non-literal cross-type terms (cf. w3c/sparql-dev#112)",
+      "spec": "SPARQL 1.1 §17.4.1.7 (RDFterm-equal) — genuinely ambiguous for non-literal cross-type terms",
       "shape": "FILTER(?x != <iri>) / FILTER(?x = <iri>) where ?x is bound to a BLANK NODE (or vice versa): one side a bnode, the other an IRI",
-      "adjudication": "sparq (and Virtuoso, and the SP2Bench published expected results) read two different non-literal terms as = FALSE / != TRUE (identity semantics); QLever reads the cross-type comparison as a TYPE ERROR and drops the row (SP2Bench q08/q12b return empty there). Adjudicated in bead sq-ai2wa (2026-07-07): sparq's reading held correct for the benchmark's expected results; the QLever divergence is timing-disqualifying, not a computation error in either engine. Oxigraph agrees with sparq's reading today, and the sparq-bench generator emits no blank nodes, so this class is currently INERT in the Oxigraph differential — it is encoded so that generator/oracle growth (or an Oxigraph behaviour change) surfaces as an adjudicated skip, not a false positive.",
-      "handling": "Skip-with-count when the mismatching case's =/!= comparison has a blank node on one side and an IRI on the other; anything else fails."
+      "adjudication": "sparq (and Virtuoso, and the SP2Bench published expected results) read two different non-literal terms as = FALSE / != TRUE (identity semantics); QLever reads the cross-type comparison as a TYPE ERROR and drops the row (SP2Bench q08/q12b return empty there). Adjudicated in bead sq-ai2wa (2026-07-07): sparq's reading held correct for the benchmark's expected results; the QLever divergence is timing-disqualifying, not a computation error in either engine. Oxigraph agrees with sparq's reading today, and the sparq-bench generator emits no blank nodes, so this class is currently INERT in the Oxigraph differential.",
+      "handling": "Rebuild both solution bags. Only the named engine may drop blank-node/IRI pairs as type errors. Require the identity reading from sparq and any other engine."
+    },
+    {
+      "id": "jena-nan-greater-than",
+      "bead": "sq-qcnn",
+      "kind": "oracle-non-conformance",
+      "engines": ["jena"],
+      "upstream": "https://github.com/apache/jena/issues/4235",
+      "spec": "SPARQL 1.1 §17.3 (Operator Mapping), op:numeric-greater-than, XPath 2.0 Functions and Operators §6.3 (Comparison Operators on Numeric Values)",
+      "shape": "SELECT * over ?s ex:dbl ?d with FILTER(?d > N.0), a finite decimal threshold and at least one xsd:double NaN",
+      "adjudication": "A numeric comparison with NaN returns FALSE. Jena 5.2.0 keeps NaN rows as though NaN were greater than the threshold. This rule applies to numeric FILTER, which has different semantics from ORDER BY.",
+      "handling": "Rebuild both projected bags from ex:dbl. Jena must keep exactly the qualifying rows plus every NaN row. Require the numeric reading from sparq and the other reference."
+    },
+    {
+      "id": "jena-regex-omitted-flags",
+      "bead": "sq-qcnn",
+      "kind": "oracle-non-conformance",
+      "engines": ["jena"],
+      "upstream": "https://github.com/apache/jena/blob/jena-5.2.0/jena-arq/src/main/java/org/apache/jena/sparql/expr/RegexXerces.java#L31",
+      "spec": "SPARQL 1.1 §17.4.3.14 (REGEX), XPath 2.0 Functions and Operators §§7.6.1, 7.6.2 (Regular Expression Syntax, fn:matches)",
+      "shape": "SELECT * over ?s ex:name ?n with FILTER(REGEX(STR(?n), \"^nm[0-k]$\")), k a single generated digit, with at least one matching name",
+      "adjudication": "The flags argument is OPTIONAL. With no flags, the anchors and inclusive digit range match the entire lexical form. In strict mode Jena 5.2.0 passes null flags to RegexXerces, which calls flags.contains and drops every row in this FILTER. An explicit empty flags string gives the specified result.",
+      "handling": "Derive the matching names directly from the input, including language-tagged strings. Require exactly that nonempty bag from sparq and the other reference and an empty bag with the correct variables from Jena. A failed query is never an empty answer."
     },
     {
       "id": "update-oxigraph-integer-lexical-canonicalization",
