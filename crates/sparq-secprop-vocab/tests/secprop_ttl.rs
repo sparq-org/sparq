@@ -15,7 +15,7 @@
 
 use oxttl::TurtleParser;
 
-const TTL: &str = include_str!("../ontologies/secprop-ext.ttl");
+const TTL: &str = sparq_secprop_vocab::SECPROP_EXT_TTL;
 
 /// The published extension vocabulary is valid Turtle and non-empty.
 #[test]
@@ -154,4 +154,61 @@ fn secprop_ext_ttl_carries_the_assurance_axis_and_audit_gate() {
         TTL.contains("sq-qhy4"),
         "secprop-ext.ttl must reference the open external-audit gate (sq-qhy4)",
     );
+}
+
+/// The assurance axis is complete enough to use without the design record (issue #3260):
+/// each level is a `skos:Concept` with a label and a definition, it says which ontology
+/// defines it, and `secx:AssuranceAxis` lists the three from the strongest to the weakest.
+#[test]
+fn secprop_ext_ttl_defines_the_assurance_axis() {
+    use oxrdf::{NamedOrBlankNode, Term, Triple};
+    use sparq_secprop_vocab::{
+        SECX_ASSURANCE_AXIS, SECX_ASSURANCE_LEVEL, SECX_CLAIMED, SECX_CONJECTURED, SECX_PROVEN,
+    };
+
+    const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+    const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
+    const SKOS: &str = "http://www.w3.org/2004/02/skos/core#";
+    let triples: Vec<Triple> = TurtleParser::new()
+        .for_reader(TTL.as_bytes())
+        .collect::<Result<_, _>>()
+        .expect("valid Turtle");
+    let objects = |s: &NamedOrBlankNode, p: String| -> Vec<Term> {
+        triples
+            .iter()
+            .filter(|t| t.subject == *s && t.predicate.as_str() == p)
+            .map(|t| t.object.clone())
+            .collect()
+    };
+    let iri = |s: &str| oxrdf::NamedNode::new(s).unwrap();
+
+    let levels = [SECX_PROVEN, SECX_CLAIMED, SECX_CONJECTURED];
+    for level in levels {
+        let s = NamedOrBlankNode::from(iri(level));
+        let types = objects(&s, format!("{RDF}type"));
+        for class in [SECX_ASSURANCE_LEVEL, &format!("{SKOS}Concept")] {
+            assert!(types.contains(&iri(class).into()), "`{level}` must be a `{class}`");
+        }
+        for property in [format!("{RDFS}label"), format!("{SKOS}definition")] {
+            assert!(
+                matches!(objects(&s, property.clone())[..], [Term::Literal(_)]),
+                "`{level}` must have exactly one `{property}`",
+            );
+        }
+        assert_eq!(
+            objects(&s, format!("{RDFS}isDefinedBy")),
+            [iri("https://w3id.org/zkp-sparql/sec-prop-ext").into()],
+            "`{level}` must point at the ontology that defines it",
+        );
+    }
+
+    // Walk the RDF list.
+    let mut listed = Vec::new();
+    let mut cell = objects(&iri(SECX_ASSURANCE_AXIS).into(), format!("{SKOS}memberList")).pop();
+    while let Some(Term::BlankNode(b)) = cell {
+        let b = NamedOrBlankNode::from(b);
+        listed.extend(objects(&b, format!("{RDF}first")));
+        cell = objects(&b, format!("{RDF}rest")).pop();
+    }
+    assert_eq!(listed, levels.map(|l| Term::from(iri(l))), "the order of the axis");
 }

@@ -83,7 +83,7 @@ docker run --rm --name sparq-lws-core -p 127.0.0.1:3000:3000 \
 
 ## ✨ Features
 
-- **LDP surface** — containers + RDF/non-RDF resources, conditional requests, `Content-Range` reads, Turtle / JSON-LD conneg (oxrdf/oxttl/oxjsonld) honouring the JSON-LD `profile` parameter (expanded / compacted forms echoed in `Content-Type`; compaction is local and context-free — nothing fetched).
+- **LDP surface** — containers + RDF/non-RDF resources, conditional requests, `Content-Range` reads, Turtle / JSON-LD conneg (oxrdf/oxttl/sparq-jsonld) honouring the JSON-LD `profile` parameter (expanded / compacted forms echoed in `Content-Type`; compaction is local and context-free — nothing fetched).
 - **Access control** — WAC (`acl:`) evaluated against the SPARQ-authoritative store, with an ACL decision cache; public-read fast path.
 - **WAC-scoped query endpoint** — default-on, query-only `GET`/`POST /sparql` for SELECT, ASK, and CONSTRUCT. Each request rebuilds a named-graph-per-readable-resource dataset; the default graph is empty and unreadable resources never reach the query engine, and a failed read fails the query. Queries are [bounded](../../skills/solid-lws-server/references/query.md#one-generation-within-bounds), and writes proceed while one evaluates.
 - **Auth** — Solid-OIDC access tokens + mandatory DPoP, verified-token cache, tiered PoP: RFC 8705 mTLS cert-bound tokens and HKDF/HMAC DPoP-SK attestation.

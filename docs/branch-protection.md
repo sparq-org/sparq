@@ -95,7 +95,7 @@ The planner lists the crates in `_FULL_TIER` and shared inputs in `_EVERYTHING_P
 | Tier | When | What runs |
 |---|---|---|
 | **none** | **No crate reads anything in the diff** (below). Decided from PATHS ONLY, before `cargo metadata` is ever called. | Paper evidence, and the unsafe register and the selection's guards where their own inputs changed — Python only. No toolchain, no cache restore, no cargo, except that a changed `Cargo.toml` or `Cargo.lock` has Cargo check every lock (in every tier). |
-| **full** | A change to an audited full-tier crate or a shared input below, a `Cargo.lock` whose external packages moved, or any uncertainty. This includes an unknown crate, a stacked pull request, an empty diff, a planner error and the merge queue. | The changed crates and their dependents within the shared suite, including the relevant `[sparq.slow-tests]` binaries. `sparq-lws-core` builds with its SAML suite. Shared inputs and uncertainties select the fixed **everything** set plus every changed member without relying on the dependency graph. The proof suites follow the rules below. An empty full tier is an **error**. |
+| **full** | A change to an audited full-tier crate or a shared input below, a `Cargo.lock` whose external packages moved, or any uncertainty. This includes an unknown crate, a stacked pull request, an empty diff, a planner error and the merge queue. | The tests of the **directly changed** crates, their `[sparq.slow-tests]` binaries included, and of the witnesses that depend on them (today `sparq-solid`, the access decisions); clippy `-D warnings` on the changed crates and their dependents within the shared suite and the proof crates; the W3C ratchet as below. `sparq-lws-core` builds with its SAML suite. Shared inputs and uncertainties select the fixed **everything** set plus every changed member without relying on the dependency graph. The proof suites follow the rules below. An empty full tier is an **error**. |
 | **quick** | Everything else. | The static checks; clippy `-D warnings` on the affected crates among this check's own set plus every directly changed workspace member; the W3C ratchet when the closure reaches `sparq-conformance`; and the tests of the **directly changed** crates under the `quick` nextest profile. |
 
 The full-tier list is: `crates/sparq-core`, `crates/sparq-substrate`; every
@@ -170,13 +170,19 @@ missing or unreadable is not a crate that nothing reads.
 ### What the quick tier gives up
 
 Honestly, and only on the quick tier unless an entry says otherwise. The **full tier** runs the
-rest of it in the one job; `ci-main.yml` runs the per-job layout after the merge over the same core set *plus* the storage backings
+changed crates' share of the rest in the one job; `ci-main.yml` runs the per-job layout after the merge over the same core set *plus* the storage backings
 and the slow list. Neither is the whole workspace: `cargo test --workspace`,
 `clippy --workspace --all-features` and the other ratchets are `ci.yml`, daily.
 
-- **The reverse-dependency closure.** Quick tests the crates the diff changed, not every
-  crate that depends on them. A `sparq-engine` change runs the engine's own tests and the
-  1229-test W3C ratchet, but not `sparq-server`'s or `sparq-solid`'s suites.
+- **The tests of dependent crates,** on either tier. A `sparq-engine` change runs the
+  engine's own tests and the W3C ratchet, but not `sparq-server`'s or `sparq-solid`'s
+  suites. The full tier adds one witness, `sparq-solid`: its access decisions rest on the
+  limits and orders of the crates below it, and a wrong decision exposes data. So a
+  `sparq-core` change that breaks only a test of `sparq-engine` or `sparq-lws-core` is
+  found by `ci-main.yml`, which tests the whole set at most an hour after the merge and
+  must be green for a release. Clippy still compiles every dependent before the merge.
+  Shared inputs and uncertainties still test the whole set, because there the dependents
+  aren't known.
 - **The `[sparq.slow-tests]` list** in [`.config/nextest.toml`](../.config/nextest.toml) —
   today the `durable_restart`, `backup_restore` and `lockdown` binaries, which fork real
   servers, restart or SIGKILL them and restore backups, and are never retried. Each filter names its exact package
@@ -214,10 +220,10 @@ and the slow list. Neither is the whole workspace: `cargo test --workspace`,
   non-host feature legs (the wasm32-target clippy runs) stay in `ci.yml`. `vendor/**` selects
   the whole set on the original run. `zk/**` is inert here and its own suites,
   including the detached evaluator's rustdoc, run after the merge.
-- **The three-way corners of the engine's id-fold differential.** `SPARQ_FULL_DIFFERENTIALS`
-  is set wherever the suites run after a merge and deliberately **not** in the gate, on
-  either tier: without it `crates/sparq-engine/src/exec/id_groups_tests.rs` walks every
-  pair of its three axes but not the three-way corners.
+- **Every combination of the largest differentials.** `SPARQ_FULL_DIFFERENTIALS` is set
+  wherever the suites run after a merge and deliberately **not** in the gate, on either
+  tier. Without it a few tests of `sparq-engine`, and one of `sparq-solid`, run all of
+  their cheap cases and a sample of the expensive ones; each test says which.
 - **Proof tests.** A dependency change alone leaves the proof suites to `main` on
   either tier. A verified repeat also skips them for direct changes. Full Clippy
   still compiles each affected proof crate, including both for a shared input.

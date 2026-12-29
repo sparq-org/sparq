@@ -5,9 +5,9 @@ use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(pub(super) PathBuf);
 impl TempDir {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let path = std::env::temp_dir().join(format!("sparq-journal-{}", random_id()));
         std::fs::create_dir(&path).unwrap();
         Self(std::fs::canonicalize(path).unwrap())
@@ -20,12 +20,12 @@ impl Drop for TempDir {
         std::fs::remove_dir_all(&self.0).ok();
     }
 }
-fn name(i: u8) -> Term {
+pub(super) fn name(i: u8) -> Term {
     NamedNode::new(format!("http://example/g{i}"))
         .unwrap()
         .into()
 }
-fn triple(i: u8) -> [Term; 3] {
+pub(super) fn triple(i: u8) -> [Term; 3] {
     [name(i + 10), name(100), name(101)]
 }
 fn slot(i: u8) -> Option<Term> {
@@ -75,7 +75,7 @@ fn wal_bytes(path: &Path) -> Vec<u8> {
         Err(e) => panic!("{}: {e}", path.display()),
     }
 }
-fn state(graph: &Graph) -> BTreeMap<String, BTreeSet<String>> {
+pub(super) fn state(graph: &Graph) -> BTreeMap<String, BTreeSet<String>> {
     fn triples(g: &Graph) -> BTreeSet<String> {
         g.iter_ids()
             .map(|ids| ids.map(|id| g.dict.term(id).to_string()).join(" "))
@@ -156,7 +156,7 @@ fn resolve(model: &mut Model, actions: &[(u8, u8, u8)]) -> Vec<TxnOp> {
     }
     ops
 }
-fn commit(graph: &mut Graph, ops: &[TxnOp]) {
+pub(super) fn commit(graph: &mut Graph, ops: &[TxnOp]) {
     graph.commit_txn_ops(ops).unwrap();
     for op in ops {
         graph.redo_txn_op(op.clone()).unwrap();
@@ -1685,4 +1685,155 @@ fn replacing_a_closed_store_drops_its_old_wal() {
         let reopened = Graph::open(&tmp.0).unwrap();
         assert_eq!(state(&reopened)[""], state(&replacement)[""]);
     }
+}
+
+#[test]
+fn unshipped_store_bytes() {
+    let tmp = TempDir::new();
+    let dir = tmp.0.join("index");
+    let mut seed = Graph::new();
+    seed.apply_delta(&[triple(0)], &[]).unwrap();
+    let mut graph = Graph::open_or_create(&dir, &seed).unwrap();
+    commit(
+        &mut graph,
+        &[TxnOp::Insert {
+            slot: None,
+            triple: triple(1),
+        }],
+    );
+    graph.begin_group().unwrap();
+    commit(
+        &mut graph,
+        &[TxnOp::Delete {
+            slot: None,
+            triple: triple(0),
+        }],
+    );
+    graph.commit_group().unwrap();
+    // Captured before log shipping. Compare the actual files, including both journal
+    // paths, without re-encoding the expected records through the code under test.
+    let expected = [
+        (
+            "dict-hash.bin",
+            "ceee1b3d82c1bbd26b82d045c16b59e9d2af4fa251a324ed",
+        ),
+        ("dict-hid.bin", "030000000100000002000000"),
+        (
+            "dict-meta.bin",
+            concat!(
+                "444d56310200000000000080010000000f000000687474703a2f2f6578616d706c652f0000000003",
+                "00000000000000",
+            ),
+        ),
+        (
+            "dict-offs.bin",
+            "00000000000000000c000000000000001900000000000000",
+        ),
+        (
+            "dict-terms.bin",
+            "0000000000030000006731300000000000040000006731303000000000000400000067313031",
+        ),
+        (
+            "numerics-v3.bin",
+            "5350514e554d3361000000000000f87f000000000000f87f000000000000f87f",
+        ),
+        ("perm0.bin", "010000000200000003000000"),
+        ("perm1.bin", "010000000300000002000000"),
+        ("perm2.bin", "020000000100000003000000"),
+        ("perm3.bin", "020000000300000001000000"),
+        ("perm4.bin", "030000000100000002000000"),
+        ("perm5.bin", "030000000200000001000000"),
+        ("predstats.bin", "0000000000000000"),
+        (
+            "temporals-v4.bin",
+            "000000000000f87f000000000000f87f000000000000f87f000000",
+        ),
+        (
+            "txn.log",
+            concat!(
+                "5754583201000000490000000002430000003c687474703a2f2f6578616d706c652f6731313e203c",
+                "687474703a2f2f6578616d706c652f673130303e203c687474703a2f2f6578616d706c652f673130",
+                "313e202e0aa8fd591ba4242e92444f4e455754583201000000490000000102430000003c68747470",
+                "3a2f2f6578616d706c652f6731303e203c687474703a2f2f6578616d706c652f673130303e203c68",
+                "7474703a2f2f6578616d706c652f673130313e202e0ad0810386305e4cf2444f4e45",
+            ),
+        ),
+        (
+            "wal.log",
+            concat!(
+                "57424131010000004800000000430000003c687474703a2f2f6578616d706c652f6731313e203c68",
+                "7474703a2f2f6578616d706c652f673130303e203c687474703a2f2f6578616d706c652f67313031",
+                "3e202e0a21b9ab32016d296c444f4e4557424131010000004800000001430000003c687474703a2f",
+                "2f6578616d706c652f6731303e203c687474703a2f2f6578616d706c652f673130303e203c687474",
+                "703a2f2f6578616d706c652f673130313e202e0a437599b13c9e2c6d444f4e45",
+            ),
+        ),
+    ];
+    for (file, expected) in expected {
+        let actual = std::fs::read(dir.join(file)).unwrap();
+        if cfg!(feature = "compact-index")
+            && matches!(file, "perm1.bin" | "perm2.bin" | "perm5.bin")
+        {
+            assert!(actual.is_empty(), "{file}");
+        } else {
+            assert_eq!(hex::encode(&actual), expected, "{file}");
+        }
+    }
+    assert!(!tmp.0.join("ship").exists());
+}
+
+#[cfg(not(feature = "log-shipping"))]
+#[test]
+fn mmap_only_refuses_shipping_markers() {
+    for marker in ["root-writer", "root-replica", "root-image"] {
+        let tmp = TempDir::new();
+        let dir = tmp.0.join("index");
+        let seed = Graph::new();
+        seed.save(&dir).unwrap();
+        let bytes = format!("{marker} 0123456789abcdef0123456789abcdef\n");
+        std::fs::write(dir.join(STORE_MARKER), &bytes).unwrap();
+        assert!(Graph::open(&dir).is_err());
+        assert!(Graph::open_or_create(&dir, &seed).is_err());
+        assert!(Graph::open_read_only(&dir).is_err());
+        assert!(seed.save(&dir).is_err());
+        assert!(seed.save_compressed(&dir).is_err());
+        assert!(Graph::restore_into_durable(&dir, Graph::new()).is_err());
+        assert!(lock_to_build(&dir).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join(STORE_MARKER)).unwrap(),
+            bytes
+        );
+        assert!(!dir.join("txn.log").exists());
+    }
+}
+
+#[cfg(feature = "log-shipping")]
+#[test]
+fn shipping_guards_follow_the_journal_and_directory_role() {
+    let tmp = TempDir::new();
+    let index = tmp.0.join("index");
+    let image = tmp.0.join("image");
+    let reserved: Term = NamedNode::new("urn:x-sparq:position").unwrap().into();
+    let plain = Graph::open_or_create(&index, &Graph::new()).unwrap();
+    plain.require_frame(Some(&reserved)).unwrap();
+    plain.refuse_unframed_replacement().unwrap();
+    plain.refuse_replica_restore().unwrap();
+    drop(plain);
+
+    let mut writer = Graph::open_writer(&index, shipping::ShipConfig::default()).unwrap();
+    assert!(writer.require_frame(None).is_err());
+    assert!(writer.refuse_unframed_replacement().is_err());
+    writer.refuse_replica_restore().unwrap();
+    writer.commit_txn_ops(&[TxnOp::Create(name(1))]).unwrap();
+    writer.require_frame(Some(&name(1))).unwrap();
+    assert!(writer.require_frame(Some(&reserved)).is_err());
+    assert!(writer.refuse_unframed_replacement().is_err());
+    writer.ensure_named(&name(1)).unwrap();
+    writer.finish_txn().unwrap();
+    assert!(writer.require_frame(Some(&name(1))).is_err());
+    writer.save_shipping_image(&image).unwrap();
+    let replica = Graph::bootstrap_replica(&image, &tmp.0.join("copy")).unwrap();
+    assert!(replica.refuse_replica_restore().is_err());
+    assert!(replica.refuse_unframed_replacement().is_err());
+    assert!(replica.require_frame(None).is_err());
 }

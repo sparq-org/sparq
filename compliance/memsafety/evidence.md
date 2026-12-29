@@ -100,7 +100,7 @@ Because the workspace gate is `cargo clippy --all-targets -- -D warnings` (MS-10
 (`cargo clippy -p sparq-core --all-targets` → no `undocumented_unsafe_blocks` diagnostics).
 
 For examples, see the `sparq-core` register rows for `from_utf8_unchecked` in
-`dict.rs` (`rd_str`) and the `Send` and `Sync` implementations for `SlotPtr` in
+`dict/arena.rs` (`TermArena::read`) and the `Send` and `Sync` implementations for `SlotPtr` in
 `dict.rs` and `dictspill.rs`. Each argument sits directly above the corresponding site.
 
 ## MS-6 — Miri lane

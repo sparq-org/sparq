@@ -2632,6 +2632,9 @@ dependencies = [
 [[package]]
 name = "sparq-jsonld"
 version = "0.1.10"
+dependencies = [
+ "oxrdf 0.3.3",
+]
 
 [[package]]
 name = "sparq-merkle-suite"
@@ -2902,7 +2905,6 @@ dependencies = [
  "bs58",
  "ed25519-dalek",
  "getrandom 0.4.3",
- "oxjsonld",
  "oxrdf 0.3.3",
  "p256",
  "p384",

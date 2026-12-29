@@ -436,6 +436,18 @@ fn render_conjunctive(graph: &Graph, p: &GraphPattern, out: &mut String, d: usiz
     let mut filters = Vec::new();
     exec::flatten_conjunction(p, &mut patterns, &mut filters);
 
+    if let Some(index) = exec::spatial::active() {
+        if let Some(plan) = exec::spatial_join::plan(graph, index.as_ref(), &patterns, &filters) {
+            let _ = writeln!(out, "{}BGP [{}]", indent(d), plan.label());
+            for group in plan.groups {
+                render_flat(graph, &group.patterns, &group.filters, out, d + 1, false)?;
+            }
+            for f in plan.residual {
+                let _ = writeln!(out, "{}post-join Filter {f}", indent(d + 1));
+            }
+            return Ok(());
+        }
+    }
     #[cfg(feature = "value-join")]
     if let Some(plan) = exec::component_join_plan(&patterns, &filters) {
         let _ = write!(out, "{}BGP [component value join]", indent(d));

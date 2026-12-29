@@ -60,7 +60,7 @@ rdfxml = ["sparq-core/rdfxml"]
 # back to RDF for the fromRdf semantic-equivalence comparison).
 # sq-kk1mq — also enables dep:sparq-jsonld so the expand lane can call
 # the native expand() algorithm directly instead of going through the RDF writer.
-jsonld-suite = ["sparq-core/jsonld", "sparq-engine/serialize-rdf", "dep:oxjsonld", "dep:sparq-jsonld", "sparq-jsonld/html"]
+jsonld-suite = ["sparq-core/jsonld", "sparq-engine/serialize-rdf", "dep:oxjsonld", "dep:sparq-jsonld", "sparq-jsonld/html", "sparq-jsonld/oxrdf", "dep:sparq-canon"]
 # sq-jocpn — run the whole conformance lane (including the W3C rdf-turtle suite in
 # `turtle_suite.rs`, which parses THROUGH `sparq_core::Graph::parse_to_triples_with_base`) with the
 # native byte-level Turtle parser instead of oxttl. OFF by default; enabling it forwards to
@@ -313,17 +313,9 @@ rustc-hash.workspace = true
 oxrdfxml = { version = "0.2", features = ["rdf-12"] }
 quick-xml = "0.41"
 serde_json = "1"
-# sq-oy1f.2 — JSON-LD parser, used ONLY by the `jsonld-suite` lane to
-# re-parse the engine writer's JSON-LD output back into RDF (the fromRdf
-# semantic-equivalence oracle). Same oxigraph family already in-tree; OFF by
-# default (optional, behind `jsonld-suite`) so the default harness build never
-# links it.
+# RDFC-1.0 credential bytes and an independent parser for the JSON-LD differential.
+sparq-canon = { path = "../sparq-canon", optional = true }
 oxjsonld = { workspace = true, optional = true }
-# sq-kk1mq — native JSON-LD expander, used ONLY by the expand lane of
-# the `jsonld-suite` to call the document-level expand() algorithm directly
-# (document-level JSON comparator oracle). OFF by default (optional, behind
-# `jsonld-suite`) so the default harness build never links it — the lean opt-in
-# posture.
 sparq-jsonld = { path = "../sparq-jsonld", optional = true, default-features = false }
 
 # sq-hmd7l.15 — the bench/jsonld comparative-harness runner (expand /

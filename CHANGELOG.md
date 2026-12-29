@@ -18,6 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   enumerations and distinguishes ontology property targets from ontology headers.
   Both W3C profile tag directions use this check.
   ALCH reasoner routing is unchanged.
+- **Indexed GeoSPARQL joins** use an installed spatial provider for common-point
+  relations and bounded metric distances between disconnected groups. The provider
+  bounds its tree walk by the target layer size. If the provider declines after
+  evaluation, the join reuses the groups it already scanned. Mandatory
+  filters can prune rows as soon as their variables are bound. The exact
+  spatial predicate checks surviving candidates, including pairs with
+  unindexed values.
+  `GeoIndex::build_with_predicates` lets layers keep their own serialization
+  predicates. Existing providers can decline the new operation by default (#2756).
 
 - **OWL 2 QL query rewriting** is available in workspace builds of `sparq-cli` with
   `--features ql`. Use `query <file> <format> --reason ql '<sparql>'` for conjunctive
@@ -80,6 +89,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matching circuit crates. Some of the versions used before are yanked from crates.io. The guest images
   have new identities, the backend identifiers of the zkVM methods name 3.2.0, and `r0vm` 3.2.0 is
   required. Receipts made with an earlier version no longer verify and have to be made again.
+- **Solid server and credentials:** `sparq-lws-core`, the `vc-api` feature of `sparq-vc` and the
+  `vc-bridge` feature of `sparq-zk` convert JSON-LD to RDF with `sparq-jsonld`, like every `Graph`
+  loader, instead of `oxjsonld`. Documents give the same RDF as before, except where that parser
+  departed from JSON-LD 1.1.
+  - **Signatures:** the RDF of some numbers changes, so a signature that sparq made over one no
+    longer verifies, while one made as the specification says now does. A number that is not whole,
+    is 10^21 or more or is typed `xsd:double` is now rounded to a 64-bit float and written with up to
+    15 digits after the point, as JSON-LD requires. That changes some short ones too: `8.2` becomes
+    `8.199999999999999E0`. Whole numbers from 10^20 up to 10^21 are written out in full, as an
+    `xsd:integer` unless they have another type. The members of a JSON literal are sorted by UTF-16
+    code units, which matters only for keys with characters above U+FFFF next to others from U+E000.
+    Issue such credentials again.
+  - **Solid access control: check stored access documents in JSON-LD before you upgrade**, and
+    the group documents that they name. An ACL that is refused now grants nothing, its owner's access
+    included, and a group document that is refused has no members. One that JSON-LD 1.1 reads
+    differently can grant more or less than before. In particular, `acl:origin` is no longer
+    `http://www.w3.org/ns/auth/acl#origin` when the context defines `acl` as an object without
+    `"@prefix": true`, and a rule without that property applies to every origin.
+  - **Solid documents, now refused:** an object with the same key twice, a node with two different
+    `@index` values, a term that maps to no IRI, a number too large for a 64-bit float, an
+    `@included` value that is not a node, a relative `@vocab` without a base, a `null` context after
+    a protected one, and some `@reverse` values. The nesting limit is about 125 levels instead of 128.
+  - **Solid documents, now read differently:** compact IRIs whose prefix is a term that is no prefix,
+    `.` and `..` segments in an `@base` or after `//`, `@type` maps with relative keys or scoped
+    contexts, an `@id` that is a term mapped to `null` or looks like a keyword, statements below a key
+    that maps to no IRI, and the numbers above. An invalid `@base` no
+    longer refuses the document, and an invalid blank node label no longer drops its statements.
+  - Reading a stored JSON-LD document in another format can list its statements in another order.
+- **sparq-jsonld:** the number `-0.0` typed as `xsd:double` becomes `0.0E0`, as the specification says.
+  `untrusted::check_unique_keys` refuses a JSON text with a repeated key, and `quads::to_quads`
+  (feature `oxrdf`, off by default) converts a document to `oxrdf` quads.
 - **sparq-server:** paused clients no longer keep superseded store generations in memory
   indefinitely while the store is being written. Materialised results release their generation
   before sending. A streamed JSON SELECT buffers a bounded remainder; if a larger one's client

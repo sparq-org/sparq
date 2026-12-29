@@ -37,6 +37,27 @@ impl Default for Json {
 }
 
 impl Json {
+    /// Whether two values are equal, whatever the order of the object members.
+    pub(crate) fn same_value(&self, other: &Json) -> bool {
+        match (self, other) {
+            (Json::Arr(a), Json::Arr(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same_value(b))
+            }
+            (Json::Obj(a), Json::Obj(b)) => {
+                let sorted = |members: &[(String, Json)]| {
+                    let mut order: Vec<usize> = (0..members.len()).collect();
+                    order.sort_by(|&i, &j| members[i].0.cmp(&members[j].0));
+                    order
+                };
+                a.len() == b.len()
+                    && sorted(a).into_iter().zip(sorted(b)).all(|(i, j)| {
+                        a[i].0 == b[j].0 && a[i].1.same_value(&b[j].1)
+                    })
+            }
+            _ => self == other,
+        }
+    }
+
     /// Constructs a JSON `null`.
     pub(crate) fn null() -> Json {
         Json::Raw("null".to_string())

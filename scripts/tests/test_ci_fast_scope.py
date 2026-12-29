@@ -377,12 +377,14 @@ class Plan(PlannerCase):
         its features unify over the whole build, which is checked after the merge."""
         self.make_merge("crates/engine/src/lib.rs", "crates/core/src/store.rs")
         listed = patch.object(ci_fast_scope, "_FULL_TIER", [("crates/core/**", "the substrate")])
-        with listed:
+        with listed, patch.object(ci_fast_scope, "WITNESSES", {"server", "leaf"}):
             p = self.plan()
+            scope = p.scope
             manifest = self.plan_for("crates/core/Cargo.toml")
         self.assertEqual(p.tier, "full")
         self.assertIn("the substrate", p.reason)
-        self.assertEqual(p.scope, ["core", "engine", "server"])  # full tests the CLOSURE
+        # The diff and the witnesses that depend on it: `leaf` doesn't.
+        self.assertEqual(scope, ["core", "engine", "server"])
         self.assertEqual((manifest.tier, manifest.changed), ("full", ["core"]))
         self.assertEqual(self.plan_for("crates/leaf/Cargo.toml").changed, ["leaf"])
 
@@ -394,7 +396,8 @@ class Plan(PlannerCase):
             '[[map]]\npattern = "notes/**"\ncrates = ["leaf"]\nreason = "x"\n')
         with patch.object(ci_fast_scope, "_FULL_TIER", [("crates/core/**", "the substrate")]):
             listed, other = self.plan_for("circuits/a.nr"), self.plan_for("notes/a.md")
-        self.assertEqual((listed.tier, listed.scope), ("full", ["core", "engine", "server"]))
+        self.assertEqual((listed.tier, listed.scope), ("full", ["core"]))
+        self.assertEqual(listed.affected, ["core", "engine", "server"])
         self.assertEqual((other.tier, other.scope), ("quick", ["leaf"]))
 
     def test_the_whole_set_attributes_a_path_as_a_narrow_plan_does(self):
@@ -773,15 +776,17 @@ class Plan(PlannerCase):
         self.assertEqual(sorted(read - set(written)), [])
 
     def test_each_tier_selects_exactly_what_it_says_it_does(self):
-        """No widening: the full tier is the changed crates plus the affected crates of
-        this check's own set, not the whole core set every time; quick is the changed
-        crates, with clippy still covering the closure within that set."""
+        """No widening: full tests the changed crates and the affected witnesses, and lints
+        the affected crates of this check's own set; quick is the changed crates, with
+        clippy still covering the closure within that set."""
         full = ci_fast_scope.outputs(ci_fast_scope.Plan(
-            "full", True, "", ["sparq-core"], ["sparq-core", "sparq-engine", "sparq-geo"]))
-        self.assertEqual(full["packages"], "-p sparq-core -p sparq-engine")
-        self.assertEqual(full["clippy"], "-p sparq-core -p sparq-engine")
+            "full", True, "", ["sparq-core"],
+            ["sparq-core", "sparq-engine", "sparq-geo", "sparq-lws-core", "sparq-solid"]))
+        self.assertEqual(full["packages"], "-p sparq-core -p sparq-solid")
+        self.assertEqual(full["clippy"], "-p sparq-core -p sparq-engine -p sparq-lws-core -p sparq-solid")
+        self.assertEqual(full["durable"], "false")
         self.assertEqual(full["filterset"],
-                         "(package(=sparq-core) + package(=sparq-engine)) and "
+                         "(package(=sparq-core) + package(=sparq-solid)) and "
                          f"not ({ci_fast_scope.slow_filterset()})")
         self.assertEqual(full["profile"], "ci")
         quick = ci_fast_scope.outputs(ci_fast_scope.Plan(
@@ -789,6 +794,12 @@ class Plan(PlannerCase):
         self.assertEqual((quick["packages"], quick["filterset"], quick["durable"]),
                          ("-p sparq-geo", "package(=sparq-geo)", "false"))
         self.assertEqual(quick["clippy"].split(), ["-p", "sparq-cli", "-p", "sparq-geo"])
+
+    def test_a_shared_input_or_an_uncertainty_still_tests_every_crate_of_the_set(self):
+        for plan in (self.plan_for("Cargo.toml"), ci_fast_scope.everything("why")):
+            with self.subTest(plan.reason):
+                built = set(ci_fast_scope.outputs(plan)["packages"].split()) - {"-p"}
+                self.assertLessEqual(ci_fast_scope.NEXTEST_TODAY, built)
 
     def test_the_filterset_selects_exactly_the_packages_the_command_line_builds(self):
         """MEASURED, nextest 0.9.108: `package(=X)` for a member the `-p` list leaves out
@@ -1164,6 +1175,17 @@ class WorkspaceFacts(unittest.TestCase):
         self.assertGreater(len(listed), 50, "the workspace manifest was not found")
         self.assertEqual(sorted(self.members), sorted(listed))
         self.assertEqual([d for d, name in self.members.items() if d != f"crates/{name}"], [])
+
+    def test_every_dependent_a_full_run_only_lints_is_tested_on_main(self):
+        """The full tier leaves these to ci-main.yml, so that file must name them all."""
+        workspace = ci_select.parse_workspace(ci_select.load_metadata(None, str(ci_fast_scope.ROOT)))
+        self.assertLessEqual(ci_fast_scope.WITNESSES, ci_fast_scope.NEXTEST_TODAY)
+        for witness in ci_fast_scope.WITNESSES:
+            self.assertIn(witness, ci_select.reverse_closure("sparq-core", workspace.reverse_adj))
+        main = (ci_fast_scope.ROOT / ".github/workflows/ci-main.yml").read_text()
+        for crate in sorted(ci_fast_scope.NEXTEST_TODAY | ci_fast_scope.DEDICATED - {"sparq-zk-exact"}):
+            with self.subTest(crate):
+                self.assertRegex(main, rf"-p {crate}(?![\w-])")
 
     def test_no_change_to_a_member_can_shrink_what_runs_for_it(self):
         """B1, over every member: a README, a manifest or the lock beside a source change
@@ -1967,10 +1989,10 @@ class Wiring(unittest.TestCase):
         self.assertTrue(would_run(step, values))
 
     def test_the_full_differential_grid_runs_after_the_merge_and_not_before(self):
-        """The engine's id-fold differential walks every PAIR of its three axes by
-        default and the three-way corners only when this is set. The required check's
-        budget is the reason it is unset there — on BOTH tiers, which
-        docs/branch-protection.md records; every run after a merge sets it."""
+        """The largest differentials run a sample of their expensive cases by default and
+        all of them only when this is set. The required check's budget is the reason it is
+        unset there — on BOTH tiers, which docs/branch-protection.md records; every run
+        after a merge sets it."""
         flag = "SPARQ_FULL_DIFFERENTIALS"
         self.assertNotIn(flag, self.text, "the pull-request check must not pay for the corners")
         for path in (MAIN_FILE, ci_fast_scope.ROOT / ".github/workflows/ci.yml"):

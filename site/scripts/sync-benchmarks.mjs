@@ -10,10 +10,10 @@
 //                         smaller-is-better (tool=customSmallerIsBetter).
 //   2. metric-labels.json — bench/dashboard/metric-labels.json: metric STEM (name minus
 //                         _us) -> { label, suite, dataset, query, mode?, regime?, unit }.
-//   3. competitors.json — bench/dashboard/competitors.json: the human-reviewable
-//                         versioned competitor data (engines / values / references /
-//                         same_box_comparisons). The dashboard embeds a byte-for-meaning
-//                         mirror; THIS file is the canonical source we read.
+//   3. competitors.d/   — bench/dashboard/competitors.d/: the human-reviewable versioned
+//                         competitor data (engines / values / references /
+//                         same_box_comparisons), one file per suite. We read it through
+//                         scripts/lib/bench_registry.py, which checks and joins the files.
 //
 // OUTPUT: site/src/data/benchmarks.generated.json — a single typed JSON:
 //   { generatedAt, source, latest: { commit, date, benches },
@@ -34,7 +34,7 @@
 // only refresh labels+competitors from the working tree — so the script never fails the
 // build and never fabricates data.
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
-import { execSync } from "node:child_process";
+import { execFileSync, execSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -98,15 +98,11 @@ const labels = JSON.parse(
   readFileSync(join(repoRoot, "bench", "dashboard", "metric-labels.json"), "utf8"),
 ).labels;
 
-const competitorsRaw = JSON.parse(
-  readFileSync(join(repoRoot, "bench", "dashboard", "competitors.json"), "utf8"),
+const competitors = JSON.parse(
+  execFileSync("python3", [join(repoRoot, "scripts", "lib", "bench_registry.py"), "competitors"], {
+    encoding: "utf8",
+  }),
 );
-// Drop the file-only `_comment*` keys — they are reviewer prose, not render data.
-const competitors = {};
-for (const k of Object.keys(competitorsRaw)) {
-  if (k.startsWith("_comment")) continue;
-  competitors[k] = competitorsRaw[k];
-}
 
 // [OPUS-4.8] sq-1sa9r — `--competitors-only` (env SYNC_BENCHMARKS_COMPETITORS_ONLY=1)
 // refreshes ONLY labels + competitors from the working tree and KEEPS the committed

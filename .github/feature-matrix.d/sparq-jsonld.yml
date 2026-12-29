@@ -11,3 +11,8 @@
   features: "html"
   test: true
   tier: test
+- name: "sparq-jsonld (oxrdf)"
+  crate: "sparq-jsonld"
+  features: "oxrdf"
+  test: true
+  tier: test

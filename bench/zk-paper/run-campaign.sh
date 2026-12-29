@@ -144,20 +144,20 @@ run_phase() {
 install_toolchains() {
   mkdir -p "$tools/bin" "$crs"
   # Noir: the same two-level pins as .github/actions/noir-toolchain/action.yml.
-  if ! "$tools/nargo/bin/nargo" --version 2>/dev/null | grep -q '1.0.0-beta.21'; then
+  if ! "$tools/nargo/bin/nargo" --version 2>/dev/null | grep '1.0.0-beta.21' >/dev/null; then
     mkdir -p "$tools/nargo/bin"
     curl -fsSL --proto '=https' --tlsv1.2 https://github.com/noir-lang/noirup/releases/download/v0.1.4/noirup -o "$tools/nargo/bin/noirup"
     chmod +x "$tools/nargo/bin/noirup"
     NARGO_HOME="$tools/nargo" "$tools/nargo/bin/noirup" --version 1.0.0-beta.21
   fi
-  if ! "$tools/bb/bb" --version 2>/dev/null | grep -q '5.0.0-nightly.20260324'; then
+  if ! "$tools/bb/bb" --version 2>/dev/null | grep '5.0.0-nightly.20260324' >/dev/null; then
     mkdir -p "$tools/bb"
     curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/AztecProtocol/aztec-packages/e80a3ada0bdc5501ff74fb2df7c9c99a19167049/barretenberg/bbup/bbup -o "$tools/bb/bbup"
     chmod +x "$tools/bb/bbup"
     BB_PATH="$tools/bb" "$tools/bb/bbup" --version 5.0.0-nightly.20260324
   fi
   # Node 24 for js/zk-query (engines: node >= 24), checked against the release SHASUMS.
-  if ! "$tools/node/bin/node" --version 2>/dev/null | grep -q '^v24\.22\.3$'; then
+  if ! "$tools/node/bin/node" --version 2>/dev/null | grep '^v24\.22\.3$' >/dev/null; then
     local tarball="$tools/node.tar.xz" want
     curl -fsSL https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-x64.tar.xz -o "$tarball"
     want=$(curl -fsSL https://nodejs.org/dist/v24.22.3/SHASUMS256.txt | awk '$2=="node-v24.22.3-linux-x64.tar.xz"{print $1}')
@@ -165,8 +165,8 @@ install_toolchains() {
     mkdir -p "$tools/node" && tar -xJf "$tarball" -C "$tools/node" --strip-components=1 && rm -f "$tarball"
   fi
   # RISC Zero 3.2.0 and its guest Rust, as .github/actions/zk-exact-setup/action.yml.
-  if ! "${RISC0_SERVER_PATH:-$tools/risc0/bin/r0vm}" --version 2>/dev/null | grep -q '3.2.0' &&
-     ! "$tools/risc0/bin/r0vm" --version 2>/dev/null | grep -q '3.2.0'; then
+  if ! "${RISC0_SERVER_PATH:-$tools/risc0/bin/r0vm}" --version 2>/dev/null | grep '3.2.0' >/dev/null &&
+     ! "$tools/risc0/bin/r0vm" --version 2>/dev/null | grep '3.2.0' >/dev/null; then
     local r=$tools/risc0
     mkdir -p "$r/bin" "$r/home/toolchains/v1.97.0-rust-x86_64-unknown-linux-gnu"
     curl --fail -sS --location --retry 3 https://github.com/risc0/risc0/releases/download/v3.2.0/cargo-risczero-x86_64-unknown-linux-gnu.tgz -o "$r/cli.tgz"
@@ -181,7 +181,7 @@ install_toolchains() {
   # wasm-bindgen must match Cargo.lock for js/zk-query/scripts/build.mjs.
   local wb
   wb=$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/version = |"/,""); print; exit}' "$repo/Cargo.lock")
-  if ! wasm-bindgen --version 2>/dev/null | grep -q "$wb"; then
+  if ! wasm-bindgen --version 2>/dev/null | grep "$wb" >/dev/null; then
     cargo install --locked wasm-bindgen-cli --version "$wb"
   fi
 }

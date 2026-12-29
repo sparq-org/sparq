@@ -18,8 +18,9 @@ name: ci-fast
 #   * `quick` — an ordinary diff: clippy on the affected crates among this check's set
 #     plus every directly changed member, and the tests of the DIRECTLY CHANGED crates
 #     under the `quick` nextest profile (the `[sparq.slow-tests]` list left out).
-#   * `full`  — listed crates, shared inputs and every uncertainty. Also tests affected
-#     dependents and runs the relevant slow tests. The planner selects the proof suites.
+#   * `full`  — listed crates, shared inputs and every uncertainty. Adds the slow tests of
+#     the changed crates and the tests of the planner's `WITNESSES`; a shared input or an
+#     uncertainty tests the whole set. The planner selects the proof suites.
 # What `quick` gives up is listed in docs/branch-protection.md.
 #
 # Once an earlier attempt of this PR run passed, only the merge with main is new.
@@ -30,9 +31,9 @@ name: ci-fast
 # planner has no first-parent diff to read, so it answers with the constant whole set —
 # every crate this check tests today, not a tier narrowed from a diff.
 #
-# SELECTION: the reverse-dependency closure of the changed crates, attributed through
-# crate directories and the audited ci/path-ownership.toml, with the fail-closed constant
-# set for every uncertainty. Steps skip, never the job, so the one required job always
+# SELECTION: the changed crates (tests) and their reverse-dependency closure (clippy),
+# attributed through crate directories and the audited ci/path-ownership.toml, with the
+# fail-closed constant set for every uncertainty. Steps skip, never the job, so the one required job always
 # concludes with a real verdict.
 #
 # SCOPE: the heavy suites (full-workspace matrix, coverage, wasm, MSRV, SHACL/inference
