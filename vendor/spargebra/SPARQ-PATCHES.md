@@ -21,9 +21,11 @@ dependency is `spargebra = { package = "sparq-spargebra", version = "0.4.8", pat
 "vendor/spargebra", .. }`. Third-party crates that name upstream `spargebra` (oxigraph and
 friends in the bench/differential harnesses) reach it through the unpublished re-export shim
 `vendor/spargebra-shim`, which the root `[patch.crates-io]` points at. The fork is versioned
-independently of the workspace: bump its version for any change here and publish it by hand
-(docs/release.md §4) before the release that needs it. The detached bench/* and zk/xpath
-workspaces point their own `[patch.crates-io] spargebra` at the same shim.
+independently of the workspace. Changes can share an unpublished fork version.
+For changes after publication, bump the fork version and workspace requirement, then
+publish the fork by hand (docs/release.md §4) before the release that needs it.
+The detached bench/* and zk/xpath workspaces point their own `[patch.crates-io] spargebra`
+at the same shim.
 
 ## Upstream release watch (bead `sq-98w7z.8`)
 
@@ -482,7 +484,27 @@ tests here run those on a thread with a larger stack. Release builds are within 
 constructs and long lists that must be read in time, and ordinary long requests that
 must still parse.
 
-## 18. Resolve relative IRI references consistently
+## 18. A prologue before each update operation
+
+`Update ::= Prologue ( Update1 ( ';' Update )? )?` ([SPARQL 1.1, rule 29](https://www.w3.org/TR/sparql11-query/#rUpdate))
+is recursive, so `PREFIX` and `BASE` may come before every operation and after
+the last `;`. Upstream reads one prologue, at the start of the request. A later
+declaration adds to the earlier ones or replaces them. Each operation consumes
+its own optional separator and the declarations that follow it, so a trailing
+relative `BASE` resolves once. A separator requires a preceding operation.
+A later `VERSION` (SPARQL 1.2) is still a syntax error because the engine
+checks version labels only in the initial prologue. See `tests/update_prologue.rs`.
+
+## 19. The insert behind `ADD`, `COPY` and `MOVE` can be recognised
+
+The parser rewrites these operations as SPARQL 1.1 Update defines, to `DROP` and an insert
+that reads the source graph. Upstream names the variables of that insert `s`, `p` and `o`, so
+nothing tells it from `INSERT { GRAPH <b> { ?s ?p ?o } } WHERE { ?s ?p ?o }`. Here they have
+reserved names, and `GraphUpdateOperation::is_graph_copy` reports it. `sparq-server` refuses such
+an operation when the request names a dataset for its `WHERE` clauses. A request that uses the
+reserved names itself is refused in that case too. `tests/update_prologue.rs` covers it.
+
+## 20. Resolve relative IRI references consistently
 
 The fork exports `spargebra::resolve_iri_reference` starting with version
 `0.4.7`. The IRIREF rule uses it for parsed terms and relative BASE and
@@ -497,7 +519,7 @@ a path would introduce an authority. See
 [RFC 3986 section 5.2](https://www.rfc-editor.org/rfc/rfc3986#section-5.2)
 and the regression tests in `crates/sparq-engine/tests/query_base_scope.rs`.
 
-## 19. Bind variable aliases in GROUP BY
+## 21. Bind variable aliases in GROUP BY
 
 Starting with `0.4.8`, the parser uses a bare variable directly only
 when it has no alias. For `GROUP BY (?x AS ?k)` it extends the input
@@ -518,7 +540,7 @@ so `GROUP BY ?k (?x AS ?k)` fails. The reverse order
 `GROUP BY (?x AS ?k) ?k` introduces a fresh alias and reads it again.
 It groups like `BIND(?x AS ?k)` followed by `GROUP BY ?k ?k`.
 
-## 20. Separate the ADJUST algebra from its grammar
+## 22. Separate the ADJUST algebra from its grammar
 
 The optional `sep-0002-algebra` feature exposes `Function::Adjust` and
 its formatting for exhaustive visitors. Only `sep-0002` enables ADJUST

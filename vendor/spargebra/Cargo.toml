@@ -70,6 +70,10 @@ path = "src/lib.rs"
 name = "recursion_depth"
 path = "tests/recursion_depth.rs"
 
+[[test]]
+name = "update_prologue"
+path = "tests/update_prologue.rs"
+
 # [OPUS-4.8] Regression test for the custom-aggregate DISTINCT parse fix
 # (SPARQ-PATCHES.md §9, bead sq-fldo). Declared explicitly for the same
 # `autotests = false` reason as the recursion-depth target above. Not an
