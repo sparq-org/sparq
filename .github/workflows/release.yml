@@ -103,7 +103,7 @@ jobs:
       # scripts/tests/test_release_publish_guard.py parses THIS FILE structurally and
       # fails on each of those mutations.
       - name: Checkout (full history — the `v*` tag list must be authoritative)
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -165,7 +165,7 @@ jobs:
     needs: [setup, package]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -268,7 +268,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
       - name: Rust (preinstalled stable)
@@ -281,7 +281,7 @@ jobs:
           rustup default stable
           rustup show active-toolchain
       - name: Install cargo-cyclonedx
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: cargo-cyclonedx
       # sq-toze.27 (GS-3): Node for the JS/npm SBOM of the published WASM client.
@@ -365,7 +365,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
       - name: Rust (preinstalled stable)
@@ -517,7 +517,7 @@ jobs:
           - { os: macos-15-intel, label: x64-darwin, soft: true, tauri_cli: x86_64-apple-darwin.zip, tauri_cli_sha256: e6e9fbb485e76150007e0977da7739195d1ff001b1eb9d0c59449871db4f9bc7 }
           - { os: windows-latest, label: win-x64, soft: true, tauri_cli: x86_64-pc-windows-msvc.zip, tauri_cli_sha256: b4ecddd30c3150e0c9ca829a2b65d8c56e03adfb94bb9bb2437cafb2c0b32f3c }
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
 
@@ -555,7 +555,7 @@ jobs:
       # a sha256 per platform. Held to the other lanes' version by
       # scripts/tests/test_js_wasm_pack_install.py.
       - name: Install wasm-pack
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: wasm-pack@0.15.0
           fallback: none
@@ -962,7 +962,7 @@ jobs:
       # sq-vw3ax.11.3: checkout FIRST (its default `clean` would wipe a pre-existing
       # staging dir) — the alias contract check below needs scripts/check-release-aliases.sh and
       # the /download page source it extracts the site-referenced alias set from.
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
       # Everything in release-assets/ is published, so it must start empty. v0.1.5 staged into
@@ -1103,7 +1103,7 @@ jobs:
           RELEASE_TAG: ${{ needs.setup.outputs.version }}
         run: python3 scripts/check-release-source.py --tag "$RELEASE_TAG" --remote-tag origin
       - name: Create release
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           # Attach to the verified tag used to name every artifact.
           tag_name: ${{ needs.setup.outputs.version }}
@@ -1216,7 +1216,7 @@ jobs:
       image: ${{ steps.image.outputs.image }}
       digest: ${{ steps.push.outputs.digest }}
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
       # sq-fvzi6: register the arm64 binfmt emulator before Buildx so the final

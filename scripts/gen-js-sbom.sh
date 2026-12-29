@@ -7,8 +7,9 @@
 # full build-time view. The release workflow provenance-attests every emitted `*.sbom.cdx.json`.
 #
 # Per-member lockfiles are derived deterministically from the committed root workspace lock. The
-# transient locks are removed on every exit. cyclonedx-npm stays pinned and schema validation is
-# enabled by default; the strict runtime pass never suppresses npm errors.
+# transient locks are removed on every exit. cyclonedx-npm stays pinned, with the validator packages
+# that it takes as optional peers; --validate makes it fail, not skip, when they are missing. The
+# strict runtime pass never suppresses npm errors.
 #
 # Usage:
 #   VERSION=v1.2.3 scripts/gen-js-sbom.sh
@@ -130,6 +131,7 @@ generate_member() {
   echo "==> generating CycloneDX SBOMs for $label (${VERSION})"
   echo "    -> strict runtime tree (--omit dev): $runtime_out"
   ( cd "$member_dir" && "$CDX_NPM" \
+      --validate \
       --spec-version 1.5 \
       --output-format JSON \
       --package-lock-only \
@@ -143,6 +145,7 @@ generate_member() {
   # the relaxed development pass cannot silently omit a shipped component.
   echo "    -> full build tree (including dev dependencies): $dev_out"
   ( cd "$member_dir" && "$CDX_NPM" \
+      --validate \
       --spec-version 1.5 \
       --output-format JSON \
       --package-lock-only \
