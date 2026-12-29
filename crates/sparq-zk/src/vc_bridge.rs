@@ -369,19 +369,39 @@ pub(crate) fn proof_iri<'a>(
     }
 }
 
-fn check_proof_config(config: &[Triple], suite: VcCryptosuite) -> Result<(), VcBridgeError> {
+/// What the source proof states about itself and the credential, read from the RDF its
+/// signature covers. The bridge returns these so that the caller can decide on them:
+/// it checks neither the clock (see [`sparq_vc::check_validity`]) nor whether the key,
+/// the purpose and the issuer are the ones expected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VerifiedProofOptions {
+    /// The `sec:verificationMethod` IRI. Check that it names the issuer key supplied.
+    pub verification_method: String,
+    /// The `sec:proofPurpose` IRI.
+    pub purpose: String,
+    /// The signed spelling of `dcterms:created`, an `xsd:dateTimeStamp`.
+    pub created: Option<String>,
+    /// The signed spelling of `sec:expiration`, an `xsd:dateTimeStamp`.
+    pub expires: Option<String>,
+    /// The issuer IRI of the credential. `None` unless the credential graph has exactly
+    /// one `VerifiableCredential` node which names exactly one issuer by IRI.
+    pub issuer: Option<String>,
+}
+
+fn check_proof_config(
+    credential: &[Triple],
+    config: &[Triple],
+    suite: VcCryptosuite,
+) -> Result<VerifiedProofOptions, VcBridgeError> {
     use oxrdf::vocab::rdf;
     let proof = config.first().ok_or(VcBridgeError::VerificationFailed)?;
     if config.iter().any(|t| t.subject != proof.subject) {
         return Err(VcBridgeError::VerificationFailed);
     }
-    proof_iri(config, "https://w3id.org/security#proofPurpose")?;
-    for predicate in [
-        "http://purl.org/dc/terms/created",
-        "https://w3id.org/security#expiration",
-    ] {
+    let time = |predicate| {
         let Some(time) = single_option(config, predicate)? else {
-            continue;
+            return Ok(None);
         };
         let Term::Literal(value) = time else {
             return Err(VcBridgeError::VerificationFailed);
@@ -389,8 +409,18 @@ fn check_proof_config(config: &[Triple], suite: VcCryptosuite) -> Result<(), VcB
         if value.datatype() != oxrdf::vocab::xsd::DATE_TIME {
             return Err(VcBridgeError::VerificationFailed);
         }
-        sparq_vc::validate_created(value.value()).map_err(|_| VcBridgeError::VerificationFailed)?;
-    }
+        sparq_vc::validate_created_zoned(value.value())
+            .map_err(|_| VcBridgeError::VerificationFailed)?;
+        Ok(Some(value.value().to_owned()))
+    };
+    let options = VerifiedProofOptions {
+        verification_method: proof_iri(config, "https://w3id.org/security#verificationMethod")?
+            .to_owned(),
+        purpose: proof_iri(config, "https://w3id.org/security#proofPurpose")?.to_owned(),
+        created: time("http://purl.org/dc/terms/created")?,
+        expires: time("https://w3id.org/security#expiration")?,
+        issuer: sparq_vc::credential::issuer(credential).map(str::to_owned),
+    };
     match (
         single_option(config, rdf::TYPE.as_str())?,
         single_option(config, "https://w3id.org/security#cryptosuite")?,
@@ -400,7 +430,7 @@ fn check_proof_config(config: &[Triple], suite: VcCryptosuite) -> Result<(), VcB
                 && token.datatype().as_str() == "https://w3id.org/security#cryptosuiteString"
                 && token.value() == suite.token() =>
         {
-            Ok(())
+            Ok(options)
         }
         _ => Err(VcBridgeError::VerificationFailed),
     }
@@ -416,9 +446,9 @@ fn check_proof_config(config: &[Triple], suite: VcCryptosuite) -> Result<(), VcB
 /// - `proof_config` — the proof's triples WITHOUT `proofValue` (the proof
 ///   options the suite canonicalises). Supply a single DataIntegrityProof node
 ///   with one typed `sec:cryptosuite` matching `suite` and one IRI-valued
-///   `sec:proofPurpose`. The caller chooses the allowed purposes. Optional
-///   `dcterms:created` and `sec:expiration` each require a single valid
-///   `xsd:dateTime`, hashed verbatim.
+///   `sec:proofPurpose` and `sec:verificationMethod`. The caller chooses the allowed
+///   purposes. Optional `dcterms:created` and `sec:expiration` each require a single
+///   valid `xsd:dateTime` with a time zone, hashed verbatim.
 /// - `suite` — the W3C cryptosuite.
 /// - `issuer_pk` — the resolved issuer verification key bytes (Ed25519 32B, ML-DSA-44 1312B, ECDSA
 ///   SEC1 — P-256 33B/65B or P-384 49B/97B). The host does NOT dereference a
@@ -434,7 +464,8 @@ fn check_proof_config(config: &[Triple], suite: VcCryptosuite) -> Result<(), VcB
 /// known would hand a P-384 proof the wrong bytes and fail every valid signature.
 ///
 /// Fail-closed: returns `Err` on any malformed input or a non-verifying proof;
-/// `Ok(())` ONLY on a cryptographically valid DI proof. Asserts no in-circuit /
+/// `Ok` ONLY on a cryptographically valid DI proof, with the signed
+/// [`VerifiedProofOptions`] for the caller's own checks. Asserts no in-circuit /
 /// query-soundness property (sq-qhy4).
 pub fn verify_source_proof(
     credential: &[Triple],
@@ -442,8 +473,8 @@ pub fn verify_source_proof(
     suite: VcCryptosuite,
     issuer_pk: &[u8],
     signature: &[u8],
-) -> Result<(), VcBridgeError> {
-    check_proof_config(proof_config, suite)?;
+) -> Result<VerifiedProofOptions, VcBridgeError> {
+    let options = check_proof_config(credential, proof_config, suite)?;
     match suite {
         VcCryptosuite::EddsaRdfc2022 => {
             let hd = hash_data_from_triples(credential, proof_config)?;
@@ -475,7 +506,8 @@ pub fn verify_source_proof(
                 verify_ecdsa(issuer_pk, signature, &hd)
             }
         },
-    }
+    }?;
+    Ok(options)
 }
 
 /// As [`verify_source_proof`] but the cryptosuite arrives as its W3C **token**
@@ -489,7 +521,7 @@ pub fn verify_source_proof_by_token(
     cryptosuite_token: &str,
     issuer_pk: &[u8],
     signature: &[u8],
-) -> Result<(), VcBridgeError> {
+) -> Result<VerifiedProofOptions, VcBridgeError> {
     let suite = VcCryptosuite::from_token(cryptosuite_token)
         .ok_or_else(|| VcBridgeError::UnsupportedCryptosuite(cryptosuite_token.to_string()))?;
     verify_source_proof(credential, proof_config, suite, issuer_pk, signature)
@@ -508,6 +540,8 @@ pub struct IngestedCredential {
     pub commitment: GraphCommitment,
     /// The W3C cryptosuite the source VC's proof was verified under (provenance).
     pub source_cryptosuite: VcCryptosuite,
+    /// The options of the source proof, for the caller's own checks.
+    pub proof_options: VerifiedProofOptions,
 }
 
 impl IngestedCredential {
@@ -553,13 +587,14 @@ pub fn ingest_verified_vc(
         return Err(VcBridgeError::EmptyCredential);
     }
     // Verify the source DI proof FIRST — fail closed before committing anything.
-    verify_source_proof(credential, proof_config, suite, issuer_pk, signature)?;
+    let proof_options = verify_source_proof(credential, proof_config, suite, issuer_pk, signature)?;
     // Only now re-commit under sparq's pipeline.
     let commitment = commit_triples(credential, salt).map_err(VcBridgeError::Commit)?;
     Ok(IngestedCredential {
         document,
         commitment,
         source_cryptosuite: suite,
+        proof_options,
     })
 }
 
@@ -700,6 +735,59 @@ mod tests {
     }
 
     #[test]
+    fn verification_returns_the_signed_options() {
+        let node = |iri: &str| NamedNode::new(iri).unwrap();
+        let vocabulary = sparq_vc::credential::VOCABULARY;
+        let mut cred = credential();
+        cred.push(Triple::new(
+            node("urn:vc"),
+            oxrdf::vocab::rdf::TYPE,
+            node(&format!("{vocabulary}VerifiableCredential")),
+        ));
+        cred.push(Triple::new(
+            node("urn:vc"),
+            node(&format!("{vocabulary}issuer")),
+            node("urn:issuer"),
+        ));
+        let key = sparq_vc::SigningKey::from_seed(&[7; 32]);
+        let options = sparq_vc::ProofConfig {
+            proof_purpose: "authentication".into(),
+            ..sparq_vc::ProofConfig::new("urn:issuer#key")
+        }
+        .with_created("2026-01-01T00:00:00Z")
+        .with_expires("2027-01-01T00:00:00+01:00");
+        let sign = |cred: &[Triple]| {
+            let proof = sparq_vc::sign(cred, &key, &options).unwrap();
+            bs58::decode(&proof.proof_value[1..]).into_vec().unwrap()
+        };
+        let suite = VcCryptosuite::EddsaRdfc2022;
+        let config = options.to_triples(suite.token()).unwrap();
+        let pk = key.verifying_key();
+        let ingested = ingest_verified_vc(
+            node("urn:vc"),
+            &cred,
+            &config,
+            suite,
+            pk.as_bytes(),
+            &sign(&cred),
+            salt_from_bytes(&[1; 32]),
+        )
+        .unwrap();
+        let expected = VerifiedProofOptions {
+            verification_method: "urn:issuer#key".into(),
+            purpose: "https://w3id.org/security#authenticationMethod".into(),
+            created: options.created.clone(),
+            expires: options.expires.clone(),
+            issuer: Some("urn:issuer".into()),
+        };
+        assert_eq!(ingested.proof_options, expected);
+        cred.pop();
+        let unnamed =
+            verify_source_proof(&cred, &config, suite, pk.as_bytes(), &sign(&cred)).unwrap();
+        assert_eq!(unnamed.issuer, None);
+    }
+
+    #[test]
     fn eddsa_tampered_credential_fails_closed() {
         use ed25519_dalek::{Signer, SigningKey};
         let cred = credential();
@@ -830,6 +918,10 @@ mod tests {
         let mut duplicate = dated.clone();
         duplicate.push(dated[created].clone());
         check_rejected(duplicate);
+        let mut unzoned = dated.clone();
+        unzoned[created].object =
+            Literal::new_typed_literal("2024-02-29T23:36:38", oxrdf::vocab::xsd::DATE_TIME).into();
+        check_rejected(unzoned);
         dated[created].object = NamedNode::new("urn:date").unwrap().into();
         check_rejected(dated.clone());
         dated[created].object = Literal::new_simple_literal("2024-02-29T23:36:38Z").into();
@@ -838,6 +930,7 @@ mod tests {
             oxrdf::vocab::rdf::TYPE.as_str(),
             "https://w3id.org/security#cryptosuite",
             "https://w3id.org/security#proofPurpose",
+            "https://w3id.org/security#verificationMethod",
         ] {
             let i = cfg
                 .iter()

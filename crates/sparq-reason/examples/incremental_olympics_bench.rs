@@ -444,8 +444,8 @@ fn bench_n3_wac() {
             full_secs / td
         );
     }
-    // Adding a NEW own ACL to a container is an ownAcl (guard-predicate) delta -> the
-    // documented rebuild path. Measure it honestly.
+    // A NEW own ACL on a container is an ownAcl (guard-predicate) delta: the inherited
+    // grants below it are retracted without a rebuild.
     let solidx = |l: &str| iri(format!("https://sparq.dev/ns/solidx#{l}"));
     let t3 = [
         iri("https://pod.ex/c3/".into()),
@@ -457,7 +457,7 @@ fn bench_n3_wac() {
     g.insert(std::slice::from_ref(&t3));
     let tg = secs(t);
     println!(
-        "ownAcl edit (guard pred) rebuild: {tg:8.3}s   (rebuilds {} -> {})",
+        "ownAcl edit (guard predicate): {tg:9.6}s   (rebuilds {} -> {})",
         before,
         g.full_rebuilds()
     );
