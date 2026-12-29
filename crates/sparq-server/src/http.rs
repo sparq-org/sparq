@@ -661,9 +661,9 @@ pub struct ServerConfig {
     #[cfg(feature = "facets")]
     pub facets: bool,
     /// (sq-lsp7k.9.3) OPT-IN completion endpoint. When `true`, the server serves
-    /// `GET /complete?q=<text>` from a `sparq_text::CompletionIndex` of the default graph in one
-    /// pinned generation. The index is cached in [`AppState`] and rebuilt on the blocking pool
-    /// by the first request after a write. Results are capped at 100 candidates. It cannot apply
+    /// `GET /complete?q=<text>` from a `sparq_text::CompletionIndex` of the default graph, or of the
+    /// named graph `graph=<iri>`, in one pinned generation. The index is cached in [`AppState`] and
+    /// rebuilt on the blocking pool by the first request after a write. Results are capped at 100 candidates. It cannot apply
     /// per-user graph permissions, so it answers `403` when `solid_authz` is also set. `false`
     /// (the default) leaves the endpoint off: `/complete` is `404`.
     ///
@@ -2793,7 +2793,7 @@ pub struct AppState {
     metrics: Arc<crate::metrics::Metrics>,
     /// Set by `with_slow_query_log`.
     slow_queries: SlowQueries,
-    /// The completion index of the generation it was last asked for (see [`crate::complete`]).
+    /// The completion indexes of the generation it was last asked for (see [`crate::complete`]).
     #[cfg(feature = "complete")]
     completions: Arc<crate::complete::CompletionCache>,
     /// (sq-gos8) The opt-in structured access-audit sink. `None` unless the operator
@@ -10732,7 +10732,7 @@ async fn cors_layer(
 /// client-facing message back to its detailed cause. This is for operator detail (a path, an I/O
 /// error); a detail drawn from the request or the data goes through [`content_error`], which
 /// honours `ServerConfig::redact_logs`.
-fn sanitized_error(status: StatusCode, class: &str, safe_msg: &str, detail: &str) -> Response {
+pub(crate) fn sanitized_error(status: StatusCode, class: &str, safe_msg: &str, detail: &str) -> Response {
     // Detail (the echoed token / path / input) goes ONLY to the server log, gated behind the
     // operator's opt-in subscriber — never into the response body.
     tracing::warn!(target: "sparq_server", class = class, detail = %detail, "request error (detail withheld from client)");

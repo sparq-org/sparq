@@ -1287,10 +1287,12 @@ serves it. Feature on but flag off gives `404`; feature off compiles no route or
 **5c-ter. IRI/label completion (OPT-IN, `sq-lsp7k.9.3`; feature `complete`).**
 `GET /complete?q=<text>` returns the IRIs of the **default graph** whose full text, local name, or
 `rdfs:label` / `skos:prefLabel` begins with `q`, ignoring case. Blank nodes are never offered.
+`graph=<iri>` asks one named graph instead; its labels count, those of other graphs don't.
 
 | Parameter | Default | Meaning |
 |---|---|---|
 | `q` | required, up to 1024 bytes | what has been typed |
+| `graph` | the default graph | IRI of the named graph to look in; one that does not exist gives `[]` |
 | `limit` | `20`, at most `100` | candidates to return |
 | `lang` | any | up to 16 language ranges, best first, comma-separated (`en,de`); labels in other languages are left out, untagged ones stay |
 | `fuzzy` | `0` | typos to tolerate, `0` to `2` (one from three typed characters, two from six, counted after the last `/`, `#` or `:`) |
@@ -1310,7 +1312,7 @@ the matching label or the best display label, with `lang` for tagged literals. R
 fewer typos, higher `score`, preferred language, then text.
 
 With the optional `complete-rank` feature, `rank=importance` sets `score` to the IRI's PageRank
-in the default graph. Predicate-only IRIs score zero. Without `rank`, every score is zero.
+in that graph. Predicate-only IRIs score zero. Without `rank`, every score is zero.
 An unsupported `rank`, including `importance` without the feature, returns `400`.
 
 Eight completions run at a time and the others wait. A request that gets no answer within the query
@@ -1326,9 +1328,9 @@ concurrency limit apply. A bad parameter is a `400`. It is double opt-in and OFF
 cargo feature compiles it, and `--complete` / `SPARQ_COMPLETE=1` serves it (`404` otherwise).
 With `--solid-authz`, the endpoint refuses authorized reads with `403` because it cannot apply per-user graph permissions.
 
-Each request reads one immutable generation. The server caches one generation's index and scores.
-The first request builds the index on the blocking pool and the first ranked request computes
-PageRank. Concurrent requests share those results. After an update or restore, the next request
+Each request reads one immutable generation. For that generation the server caches the indexes and
+scores of the eight graphs asked for last. The first request for a graph builds its index on the
+blocking pool and the first ranked request computes PageRank. Concurrent requests share those results. After an update or restore, the next request
 uses the new graph, including deletions.
 
 **5d. Triple Pattern Fragments / LDF source endpoint (OPT-IN, `sq-bzh1`).** A server can expose
@@ -1771,7 +1773,7 @@ env overrides the default.
 | `--time-travel-max-age SECS` | `SPARQ_TIME_TRAVEL_MAX_AGE` | off | (feature) age-out window |
 | `--federation-descriptors` | `SPARQ_FEDERATION_DESCRIPTORS` | off | (feature `federation-descriptors`) serve a VoID at `/.well-known/void` + a SPARQL Service Description on `GET /sparql` with no query — see "Federation discovery" |
 | `--facets` | `SPARQ_FACETS` | off | (feature `facets`) serve `POST /facets` grouped type/predicate/value counts over a pinned snapshot; read-gated — see "Grouped facet counts" (sq-lsp7k.5.2) |
-| `--complete` | `SPARQ_COMPLETE` | off | (feature `complete`) serve `GET /complete?q=<text>` IRI/local-name/label completion over the default graph; read-gated, refused under `--solid-authz` — see "IRI/label completion" (sq-lsp7k.9.3) |
+| `--complete` | `SPARQ_COMPLETE` | off | (feature `complete`) serve `GET /complete?q=<text>` IRI/local-name/label completion over the default graph or one named graph; read-gated, refused under `--solid-authz` — see "IRI/label completion" (sq-lsp7k.9.3) |
 | `--tpf` | `SPARQ_TPF` | off | (feature `tpf`) serve a Triple Pattern Fragments / LDF source endpoint at `GET /tpf?subject=&predicate=&object=` (paged, full Hydra paging incl. `first`/`last`, read-only); same flag also serves brTPF bind-restricted fragments (`values` param / `POST` body) when built with the `brtpf` feature — see "Triple Pattern Fragments" |
 | `--shacl` | `SPARQ_SHACL` | off | (feature `shacl`) serve the SHACL validate endpoint `POST /shacl/validate` — POST a shapes graph, the server validates its loaded data graph against it; JSON report (default) or W3C report Turtle (`Accept: text/turtle`); read-only — see "SHACL validation endpoint" |
 | `--shacl-guard` | `SPARQ_SHACL_GUARD` | off | (feature `shacl`) reject non-conforming UPDATE/GSP post-states with `422` + JSON validation report; store unchanged |
