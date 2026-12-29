@@ -35,10 +35,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 
 from lib.bot_issues import BOT, api, api_pages, fence, open_bot_issues
-from lib.run_outcomes import job_timed_out, stopped_from_outside
+from lib.run_outcomes import job_timed_out, no_runner_took_it, stopped_from_outside
 
 # Lanes that try new inputs every night.
 MOVING = {"differential.yml", "differential-update.yml", "fuzz.yml", "metamorph.yml"}
@@ -72,7 +73,7 @@ def link(run: dict) -> str:
 
 def read_run(run: dict) -> tuple[dict, dict]:
     """What the run says about each job it ran, and the error text of the failed ones."""
-    verdicts, errors = {}, {}
+    verdicts, errors, unacquired = {}, {}, []
     for job in api_pages(f"actions/runs/{run['id']}/jobs", "jobs"):
         name, outcome = job["name"], job["conclusion"]
         entry = {"state": "failed", "run": run["id"], "day": run["created_at"][:10],
@@ -84,6 +85,8 @@ def read_run(run: dict) -> tuple[dict, dict]:
         notes = [a["message"] for a in api_pages(f"check-runs/{job['id']}/annotations")
                  if a["annotation_level"] == "failure"]
         timed_out = job_timed_out(outcome, notes)
+        if not timed_out and no_runner_took_it(notes):
+            unacquired.append(name)
         if run["conclusion"] == "success":
             # `continue-on-error` let the run survive this job, so the run is green and
             # the health report calls the lane green. On a pull request the author at
@@ -107,6 +110,15 @@ def read_run(run: dict) -> tuple[dict, dict]:
         if run["conclusion"] != "success" and not errors:
             verdicts[WHOLE_RUN].update(state="failed", day=run["created_at"][:10],
                                        url=run["html_url"])
+            if unacquired:
+                # The run is down but no job of it reached a verdict on the code: nobody
+                # took one. Say so, or the issue is a bare link to a run with no failed
+                # step in it and the reader has nothing to act on. `main_health.py` reads
+                # the same annotation and asks for the same thing.
+                errors[WHOLE_RUN] = [
+                    "No runner accepted " + ", ".join(sorted(unacquired))
+                    + ". Nothing here is a verdict on the code — start the run again: "
+                    f"gh api -X POST repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run['id']}/rerun"]
     return verdicts, errors
 
 

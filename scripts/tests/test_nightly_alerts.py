@@ -241,6 +241,19 @@ class Lifecycle(AlertCase):
         self.handle(1, "success", job("never-scheduled", "cancelled"), job("gate", "success"))
         self.assertEqual(len(self.github.issues), 0, self.github.issues)
 
+    def test_a_run_nobody_took_says_so_instead_of_linking_a_blank_failure(self):
+        # The v0.1.10 shape: the RUN concluded `failure` while its only trouble was a job
+        # no runner accepted. No job reached a verdict and no step failed, so without this
+        # the issue is a bare link to a run with nothing in it.
+        self.handle(1, "failure",
+                    job("macos thing", "cancelled",
+                        "The job was not acquired by Runner of type hosted even after "
+                        "multiple attempts"),
+                    job("gate", "success"))
+        self.assertIn("No runner accepted macos thing", self.body)
+        self.assertIn("Nothing here is a verdict on the code", self.body)
+        self.assertIn("/actions/runs/1/rerun", self.body)
+
     def test_a_rerun_that_passes_is_a_recovery(self):
         self.handle(1, "failure", job("a", "failure"))
         self.handle(1, "success", job("a", "success"), attempt=2)
