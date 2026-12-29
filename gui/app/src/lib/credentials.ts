@@ -23,6 +23,7 @@ export const STATES = [
   "Validity period over",
   "No dates given",
   "Dates not readable",
+  "Dates contradict each other",
 ] as const;
 
 export interface CredentialDate {
@@ -54,7 +55,7 @@ export function period(dates: CredentialDate[], now: number) {
     if (field === "issuanceDate" || field === "validFrom") start = Math.max(start, instant);
     else end = Math.min(end, instant);
   }
-  if (end < start) return STATES[4];
+  if (end < start) return STATES[5];
   return now < start ? STATES[0] : now >= end ? STATES[2] : STATES[1];
 }
 
@@ -114,6 +115,7 @@ function credential(node: SparqlTerm, facts: Facts | undefined, related: Map<str
     return (suites.length ? suites : values(data, RDF_TYPE)).map(caption);
   });
   return {
+    detailsRead: !!facts,
     id, iri: node.type === "uri" ? node.value : null,
     name: name(facts) ?? (specific ? abbreviateIri(specific) : id),
     types,
@@ -131,41 +133,47 @@ export type Credential = ReturnType<typeof credential>;
 
 export async function readCredentials(reader: StoreReader, signal: AbortSignal) {
   const triple = triplePattern({ kind: "all" });
-  // Page by node before joining any multi-valued property. Reuse the subquery
-  // because blank node labels cannot be written into VALUES.
-  const page = `SELECT DISTINCT ?c WHERE {
-    ${triple("?c", "a", iriToken(CREDENTIAL))}
-    FILTER NOT EXISTS { ${triple("?c", "a", iriToken(PRESENTATION))} }
-  } ORDER BY ?c LIMIT ${LIMIT + 1}`;
-  const nodes = bounded(await reader.select(page, signal), LIMIT);
+  // MINUS scans presentations once across all proof graphs.
+  const page = (limit: number) => `SELECT DISTINCT ?c WHERE {
+    { ${triple("?c", "a", iriToken(CREDENTIAL))} }
+    MINUS { ${triple("?c", "a", iriToken(PRESENTATION))} }
+  } ORDER BY ?c LIMIT ${limit}`;
+  const nodes = bounded(await reader.select(page(LIMIT + 1), signal), LIMIT);
   if (!nodes.rows.length) return { rows: [], truncated: false, partial: false };
+  // Blank node labels cannot be written into VALUES.
+  const ids = (rows: SparqlBinding[]) => {
+    const iris = rows.flatMap(({ c }) => c.type === "uri" ? [c.value] : []);
+    return iris.length === rows.length ? valuesClause("c", iris) : `{ ${page(rows.length)} }`;
+  };
+  // The display cap would discard the extra row that tells us details were cut.
   const select = async (query: string) =>
-    bounded(await reader.select(`${query} LIMIT ${DETAILS + 1}`, signal), DETAILS);
+    bounded(await reader.select(`${query} LIMIT ${DETAILS + 1}`, signal, DETAILS + 1), DETAILS);
   const direct = await select(`SELECT DISTINCT (?c AS ?s) ?p ?o WHERE {
-    { ${page} }
+    ${ids(nodes.rows)}
     ${valuesClause("p", [RDF_TYPE, ...NAMES, ISSUER, SUBJECT, STATUS, PROOF, ...DATES.map((d) => VC + d)])}
     ${triple("?c", "?p", "?o")}
   } ORDER BY ?c`);
   const facts = group(direct.rows);
   // A cut in the middle of a row cannot establish an absent proof or date.
   if (direct.truncated) facts.delete(termToNTriples(direct.rows[DETAILS - 1].s));
-  const related = await select(`SELECT DISTINCT ?s ?p ?o WHERE {
-    { ${page} }
-    ${valuesClause("link", [ISSUER, SUBJECT, PROOF, RDF_TYPE])}
-    ${triple("?c", "?link", "?s")}
+  const complete = nodes.rows.filter(({ c }) => facts.has(termToNTriples(c)));
+  // Bound and deduplicate links before joining labels and proof graphs.
+  const related = complete.length ? await select(`SELECT DISTINCT ?s ?p ?o WHERE {
+    { SELECT DISTINCT ?link ?s WHERE {
+      ${ids(complete)}
+      ${valuesClause("link", [ISSUER, SUBJECT, PROOF, RDF_TYPE])}
+      ${triple("?c", "?link", "?s")}
+    } LIMIT ${DETAILS} }
     ${valuesClause("p", [...NAMES, RDF_TYPE, SUITE, RDFS_SUBCLASS_OF])}
     { ${triple("?s", "?p", "?o")} } UNION {
       GRAPH ?s { ?proof ?p ?o }
     }
     FILTER(?link != ${iriToken(RDF_TYPE)} || ?p = ${iriToken(RDFS_SUBCLASS_OF)})
     FILTER(!BOUND(?proof) || ?link = ${iriToken(PROOF)})
-  }`);
+  }`) : { rows: [], truncated: false };
   const links = group(related.rows);
   return {
-    rows: nodes.rows.flatMap(({ c }) => {
-      const data = facts.get(termToNTriples(c));
-      return data || !direct.truncated ? [credential(c, data, links)] : [];
-    }),
+    rows: nodes.rows.map(({ c }) => credential(c, facts.get(termToNTriples(c)), links)),
     truncated: nodes.truncated,
     partial: direct.truncated || related.truncated,
   };

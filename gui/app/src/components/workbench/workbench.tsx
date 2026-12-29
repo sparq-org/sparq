@@ -80,7 +80,7 @@ export function Workbench() {
   const handoffSeq = React.useRef(0);
 
   /** Open a tool as a tab (focus it if already open). */
-  const openTool = React.useCallback((toolId: string) => {
+  const openTool = React.useCallback((toolId: string, activate = true) => {
     const tool = toolById(toolId);
     if (!tool) return;
     setTabs((prev) =>
@@ -88,14 +88,17 @@ export function Workbench() {
         ? prev
         : [...prev, { id: tool.id, label: tool.label }],
     );
-    setActiveId(toolId);
+    if (activate) setActiveId(toolId);
   }, []);
 
   const { workspace } = useWorkspace();
   const [opened, setOpened] = React.useState<string>();
   if (workspace && workspace.id !== opened) {
     setOpened(workspace.id);
-    if (workspace.type === "credentials") openTool("credentials");
+    // The first restore can finish after the person has already selected a tool.
+    if (workspace.type === "credentials") {
+      openTool("credentials", opened !== undefined || activeId === DEFAULT_TAB.id);
+    }
   }
 
   const openWith = React.useCallback(

@@ -4,7 +4,7 @@ import { expect, waitForEngineReady } from "./index.ts";
 
 const read = (name: string) =>
   readFileSync(new URL("../../app/test-support/credentials/" + name, import.meta.url), "utf8");
-const pass = read("v2.jsonld");
+export const pass = read("v2.jsonld");
 const iri = "https://archive.example/pass/7";
 const unknown = JSON.stringify({ "@context": "https://missing.example/context", id: iri });
 const jwt = "eyJabc.def.ghi~abc~";
@@ -12,7 +12,7 @@ const jwt = "eyJabc.def.ghi~abc~";
 // The desktop persona has a fixed Turtle IPC response. Use the native test's
 // input and expected quads for this journey. The web persona parses the file.
 export async function desktopImports(page: Page) {
-  await page.evaluate(({ pass, nquads, unknown, jwt }) => {
+  await page.evaluate(({ pass, nquads }) => {
     const { core } = (window as unknown as {
       __TAURI__: { core: { invoke(cmd: string, args: { text?: string; format?: string }): Promise<unknown> } };
     }).__TAURI__;
@@ -22,11 +22,9 @@ export async function desktopImports(page: Page) {
       if (args.text === pass && args.format === "jsonld") {
         return { nquads, count: nquads.trim().split("\n").length, format: "jsonld" };
       }
-      if (args.text === unknown) throw "Unknown context <https://missing.example/context>. Put the context in the document, or import the credential as Turtle or N-Quads.";
-      if (args.text === jwt) throw "Signed JWT credentials cannot be imported yet.";
       throw new Error("Unexpected desktop import");
     };
-  }, { pass, nquads: read("v2.nq"), unknown, jwt });
+  }, { pass, nquads: read("v2.nq") });
 }
 
 async function drop(page: Page, name: string, text: string) {
@@ -62,7 +60,7 @@ export async function credentialJourney(page: Page, prepare?: (page: Page) => Pr
   const row = panel.getByRole("article", { name: "Night archive pass" });
   await expect(row).toContainText("Night Archive (https://archive.example/)");
   await expect(row).toContainText("https://reader.example/7");
-  await expect(row).toContainText("Data Integrity proof attached, not checked (example-suite)");
+  await expect(row).toContainText("Proof attached, not checked (example-suite)");
   await expect(row).toContainText("Has a status entry, not checked");
   const filter = panel.getByLabel("Filter credentials");
   await filter.fill("absent");

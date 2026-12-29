@@ -1236,7 +1236,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
         } else {
           // Also recognise JWTs pasted with the default format selected.
           const incoming = /^(?:[{[]|eyJ)/.test(text.trimStart())
-            ? (await import("./credential-import")).loadWithContexts(Store, text, req.format)
+            ? (await import("./credential-import")).loadWithContexts(Store, text, req.format, req.preserveGraphs)
             : null;
           const parse = (document: string) =>
             storeToNQuads(

@@ -181,7 +181,8 @@ test("compare instants across offsets and device clock boundaries, assume UTC on
   assert.ok(unzoned.assumedUTC && !dates[0].assumedUTC);
   assert.equal(unzoned.instant, zero);
   assert.equal(period([], zero), "No dates given");
-  for (const end of ["2025-02-29T00:00:00Z", "bad", "2026-01-01T00:00:00+15:00", "2025-12-31T23:59:59Z"]) {
+  assert.equal(period([unzoned, readDate("validUntil", "2025-12-31T23:59:59Z")], zero), "Dates contradict each other");
+  for (const end of ["2025-02-29T00:00:00Z", "bad", "2026-01-01T00:00:00+15:00"]) {
     assert.equal(period([unzoned, readDate("validUntil", end)], zero), "Dates not readable");
   }
 });
@@ -198,4 +199,61 @@ test("the extra credential is only a signal that the list was cut", async () => 
 test("both sample files give a credential", async () => {
   assert.equal((await list(load(samples[0].text))).rows[0].name, "Observatory pass");
   assert.equal((await list(Store.load(samples[1].text, "turtle"))).rows[0].name, "Fern garden entry");
+});
+
+test("unchecking Preserve named graphs folds the proof into the default graph", () => {
+  const store = loadWithContexts(Store, fixture("v2.jsonld"), "jsonld", false);
+  assert.ok(store);
+  assert.equal(store.ask("ASK { GRAPH ?g { ?s ?p ?o } }"), false);
+  assert.equal(store.ask("ASK { ?s <https://w3id.org/security#cryptosuite> ?o }"), true);
+});
+
+const envelopes = JSON.parse(fixture("envelopes.json"));
+test("an envelope in a JSON literal is data", () => {
+  const store = load(JSON.stringify(envelopes.literal));
+  const [row] = select(store, "SELECT ?o WHERE { <urn:pass> <urn:schema> ?o }");
+  assert.equal(row.o.type, "literal");
+  assert.deepEqual(JSON.parse(row.o.value), envelopes.literal.schema);
+});
+
+test("an import in a JSON literal reports the input guard", () => {
+  assert.throws(() => loadWithContexts(Store, JSON.stringify(envelopes.literalImport)), /@import is not accepted/);
+});
+
+for (const key of ["presentation", "bare", "aliased"]) {
+  test(`refuse an envelope (${key})`, () => {
+    assert.throws(() => loadWithContexts(Store, JSON.stringify(envelopes[key])), /Signed JWT credentials/);
+  });
+}
+
+test("a page among thousands of proof graphs excludes presentations in one pass", async () => {
+  const data = Array.from({ length: 3000 }, (_, i) => `
+    <urn:c${i}> a ${type} ; <https://w3id.org/security#proof> <urn:g${i}> .
+    <urn:g${i}> { <urn:p${i}> <https://w3id.org/security#cryptosuite> "suite-${i}" }`);
+  const store = Store.loadDataset(data.join("\n") + `<urn:g0> { <urn:c0> a <${VC}VerifiablePresentation> }`, "trig");
+  const queries: string[] = [];
+  const { rows, truncated } = await readCredentials({
+    epoch: 1,
+    select: async (query) => {
+      queries.push(query);
+      assert.doesNotMatch(query, /NOT EXISTS/);
+      return select(store, query);
+    },
+  }, new AbortController().signal);
+  assert.ok(truncated);
+  assert.equal(queries.filter((q) => q.includes("VerifiablePresentation")).length, 1);
+  assert.equal(rows.length, 200);
+  assert.equal(rows[0].id, "urn:c1");
+  for (const row of rows) assert.deepEqual(row.kinds, ["suite-" + row.id.slice(5)]);
+});
+
+test("a cut within one credential leaves every id visible without incomplete claims", async () => {
+  const subjects = Array.from({ length: 10001 }, (_, i) => `<urn:s${i}>`);
+  const store = Store.load(`
+    <urn:a> a ${type} ; <${VC}credentialSubject> ${subjects.join(",")} .
+    <urn:b> a ${type} .`, "turtle");
+  const result = await list(store);
+  assert.ok(result.partial);
+  assert.deepEqual(result.rows.map((r) => r.id), ["urn:a", "urn:b"]);
+  assert.ok(result.rows.every((r) => !r.detailsRead));
 });

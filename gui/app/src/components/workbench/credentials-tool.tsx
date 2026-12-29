@@ -4,7 +4,8 @@ import * as React from "react";
 import { Button } from "@/components/ui/button";
 import { credentialQuery, period, readCredentials, samples, STATES, type Credential } from "@/lib/credentials";
 import { useStoreTask } from "@/lib/store-reader";
-import { TaskError, useExplorer, useExploreNotice } from "./explore-ui";
+import { useWorkspace } from "@/lib/workspace-context";
+import { staleProps, TaskError, useExplorer, useExploreNotice } from "./explore-ui";
 import { useImportDrawer } from "./import-drawer";
 import { focusSelectedTab } from "./tab-strip";
 import { useWorkbench, type ToolHandoff } from "./workbench-context";
@@ -12,7 +13,7 @@ import { useWorkbench, type ToolHandoff } from "./workbench-context";
 const action = "h-auto max-w-full whitespace-normal px-2 py-1";
 const input = "w-full min-w-0 rounded-md border bg-background p-1.5 focus-visible:ring-2 focus-visible:ring-ring";
 
-function Empty() {
+function Empty({ onSample }: { onSample: () => void }) {
   const { setOpen, importFiles } = useImportDrawer();
   const load = () => importFiles({
     files: samples.map(({ name, text }) => ({ file: new File([text], name), handle: null })),
@@ -23,7 +24,7 @@ function Empty() {
       <p>This workspace has no credentials yet.</p>
       <div className="flex flex-wrap gap-2">
         <Button size="sm" className={action} onClick={() => setOpen(true)}>Import</Button>
-        <Button size="sm" className={action} variant="outline" onClick={load}>Load sample credentials</Button>
+        <Button size="sm" className={action} variant="outline" onClick={() => { onSample(); load(); }}>Load sample credentials</Button>
       </div>
     </div>
   );
@@ -61,7 +62,7 @@ function Row({ item, state }: { item: Credential; state: string }) {
         <span className="text-muted-foreground">{state}</span>
       </header>
       {item.name !== item.id && <p className="font-mono text-muted-foreground">{item.id}</p>}
-      <dl className="grid gap-x-4 gap-y-1.5 [grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr))]">
+      {item.detailsRead && <dl className="grid gap-x-4 gap-y-1.5 [grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr))]">
         {[
           ["Types", item.types.join(", ")],
           ["Issuer", item.issuers.join(", ") || "None given"],
@@ -73,12 +74,12 @@ function Row({ item, state }: { item: Credential; state: string }) {
             <dd>{value || "Empty value"}</dd>
           </div>
         ))}
-      </dl>
-      <div>
-        <p>{item.proof ? "Data Integrity proof attached, not checked" : "No proof attached"}
+      </dl>}
+      {item.detailsRead && <div>
+        <p>{item.proof ? "Proof attached, not checked" : "No proof attached"}
           {item.kinds.length > 0 && ` (${item.kinds.join(", ")})`}</p>
         {item.status && <p>Has a status entry, not checked</p>}
-      </div>
+      </div>}
       {item.iri ? <Actions iri={item.iri} /> : (
         <p>This blank node has no stable id for Browse, Forms or a query.</p>
       )}
@@ -115,14 +116,14 @@ function List({ rows, active }: { rows: Credential[]; active: boolean }) {
   }, [rows, active]);
   const needle = filter.trim().toLowerCase();
   const shown = rows.flatMap((item) => {
-    const current = period(item.dates, now);
+    const current = item.detailsRead ? period(item.dates, now) : "Details not read";
     const text = [item.name, item.id, ...item.types, ...item.issuers, ...item.subjects,
       ...item.kinds, ...item.dates.map((d) => d.text)].join(" ").toLowerCase();
     return (!state || current === state) && text.includes(needle)
       ? [<Row key={item.id} item={item} state={current} />] : [];
   });
   return (
-    <>
+    <div className="space-y-3">
       <div className="flex flex-wrap items-end gap-2">
         <label className="min-w-0 flex-[1_1_12rem]">Filter credentials
           <input type="search" className={input} value={filter} onChange={(e) => setFilter(e.target.value)} />
@@ -136,27 +137,44 @@ function List({ rows, active }: { rows: Credential[]; active: boolean }) {
       </div>
       <p role="status">{shown.length} of {rows.length} shown · Dates use this device’s clock.</p>
       {shown}
-    </>
+    </div>
   );
 }
 
 export default function CredentialsTool() {
+  const { workspace } = useWorkspace();
+  return <Credentials key={workspace?.id} />;
+}
+
+function Credentials() {
+  const { open } = useImportDrawer();
+  const focusAfterSample = React.useRef(false);
   const explorer = useExplorer();
   const { panelRef, reader, active } = explorer;
   const task = React.useMemo(() => reader && ((signal: AbortSignal) => readCredentials(reader, signal)), [reader]);
   const { data, pending, error } = useStoreTask(task, active);
   const notice = useExploreNotice(explorer, false);
+  React.useEffect(() => {
+    if (open || !focusAfterSample.current || pending) return;
+    focusAfterSample.current = false;
+    const filter = panelRef.current?.querySelector<HTMLInputElement>('input[type="search"]');
+    if (filter) filter.focus();
+    else focusSelectedTab();
+  }, [open, pending, panelRef]);
   return (
     <div ref={panelRef} data-tool-panel="credentials" className="h-full space-y-3 overflow-y-auto p-2 text-xs [overflow-wrap:anywhere]">
       <h2 className="font-semibold">Credentials</h2>
-      {!reader ? notice : error ? <TaskError message={error} /> : pending || !data ? (
+      {!reader && notice}
+      {error ? <TaskError message={error} /> : !data ? reader && (
         <p role="status">Reading credentials…</p>
-      ) : !data.rows.length && !data.partial ? <Empty /> : (
-        <>
+      ) : !data.rows.length && !data.partial ? (
+        <Empty onSample={() => { focusAfterSample.current = true; }} />
+      ) : (
+        <div {...staleProps(pending)}>
           {data.truncated && <p role="status">More than 200 credentials. Filters apply to the first 200.</p>}
           {data.partial && <p role="alert">Some credentials or details were cut off. Use Query to see all statements.</p>}
           <List rows={data.rows} active={active} />
-        </>
+        </div>
       )}
     </div>
   );

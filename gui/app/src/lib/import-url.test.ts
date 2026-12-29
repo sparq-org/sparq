@@ -152,3 +152,24 @@ test("importUrlDocument: a fetch failure propagates and nothing is imported", as
   );
   assert.equal(seen.length, 0, "a failed fetch must not touch the store");
 });
+
+test("extensionless credentials and presentations use JSON-LD", async () => {
+  for (const mime of ["vc", "vp", "vc+ld+json", "vp+ld+json"]) {
+    const { seen, importRdf } = recordingImporter();
+    await importUrlDocument("https://issuer.example/3", { mode: "add", preserveGraphs: true }, {
+      trackIngest, importRdf,
+      fetchDocument: async () => fetched("{}", "application/" + mime + "; charset=utf-8", "3"),
+    });
+    assert.equal(seen[0].format, "jsonld");
+  }
+});
+
+test("signed credential media types are refused before format guessing", async () => {
+  for (const mime of ["vc+jwt", "vp+jwt", "vc+sd-jwt", "dc+sd-jwt"]) {
+    const { importRdf } = recordingImporter();
+    await assert.rejects(importUrlDocument("https://issuer.example/3", { mode: "add", preserveGraphs: true }, {
+      trackIngest, importRdf,
+      fetchDocument: async () => fetched("opaque", "application/" + mime, "3"),
+    }), /Signed JWT credentials cannot be imported yet/);
+  }
+});

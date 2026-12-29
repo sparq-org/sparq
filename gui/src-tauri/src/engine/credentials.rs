@@ -73,7 +73,9 @@ fn envelope(value: &Json) -> bool {
             v.as_str(),
             Some(
                 "EnvelopedVerifiableCredential"
+                    | "EnvelopedVerifiablePresentation"
                     | "https://www.w3.org/2018/credentials#EnvelopedVerifiableCredential"
+                    | "https://www.w3.org/2018/credentials#EnvelopedVerifiablePresentation"
             )
         )
     };
@@ -85,55 +87,66 @@ fn envelope(value: &Json) -> bool {
         }
 }
 
-// A context URL in a JSON literal is data. Only the parser decides what to load.
-fn inspect<'a>(
-    value: &'a Json,
-    context: bool,
-    imported: &mut Option<&'a str>,
-) -> Result<bool, ImportError> {
-    let mut remote = false;
+fn names_context(value: &Json, context: bool) -> bool {
     match value {
-        Json::Str(_) if context => remote = true,
-        Json::Obj(entries) => {
-            if envelope(value) {
-                return Err(ImportError::Refused(JWT.into()));
-            }
-            for (key, child) in entries {
-                if context && key == "@import" {
-                    *imported = child.as_str();
-                }
-                remote |= inspect(child, key == "@context", imported)?;
-            }
-        }
-        Json::Arr(items) => {
-            for child in items {
-                remote |= inspect(child, context, imported)?;
-            }
-        }
-        _ => {}
+        Json::Str(_) => context,
+        Json::Obj(entries) => entries
+            .iter()
+            .any(|(key, child)| names_context(child, key == "@context")),
+        Json::Arr(items) => items.iter().any(|item| names_context(item, context)),
+        _ => false,
     }
-    Ok(remote)
 }
 
+const ENVELOPE_QUERY: &str = r#"
+    ASK {
+        VALUES ?type {
+            <https://www.w3.org/2018/credentials#EnvelopedVerifiableCredential>
+            <https://www.w3.org/2018/credentials#EnvelopedVerifiablePresentation>
+        }
+        { ?id a ?type } UNION { GRAPH ?g { ?id a ?type } }
+        FILTER(STRSTARTS(STR(?id), "data:"))
+    }"#;
+
 pub(super) fn parse(text: &str, format: &str, preserve: bool) -> Result<Graph, ImportError> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let start = text.trim_start();
     if start.starts_with("eyJ") && start.split('.').nth(2).is_some() {
         return Err(ImportError::Refused(JWT.into()));
     }
     let jsonld = matches!(format, "jsonld" | "json-ld" | "application/ld+json");
-    if (jsonld || start.starts_with(['{', '[']))
-        && (text.contains("@context")
-            || text.contains("EnvelopedVerifiableCredential")
-            || text.contains("\\u"))
+    if start.starts_with(['{', '['])
+        && (jsonld || text.contains("data:") || text.contains("\\u"))
         && check_nesting(text.as_bytes(), MAX_UNTRUSTED_NESTING).is_ok()
     {
         if let Ok(value) = Json::parse(text) {
-            let mut imported = None;
-            if (inspect(&value, false, &mut imported)? || imported.is_some()) && jsonld {
-                return load(text, imported);
+            let context = value.get("@context");
+            if context.is_none() && envelope(&value) {
+                return Err(ImportError::Refused(JWT.into()));
+            }
+            let imported = context
+                .and_then(|c| c.get("@import"))
+                .and_then(Json::as_str);
+            let result = if names_context(&value, false) || imported.is_some() {
+                load(text, imported, preserve)
+            } else {
+                plain(text, "jsonld", preserve)
+            };
+            // A pasted envelope can arrive with the default format still selected.
+            if let Ok(graph) = &result {
+                if sparq_engine::ask(graph, ENVELOPE_QUERY)? {
+                    return Err(ImportError::Refused(JWT.into()));
+                }
+            }
+            if jsonld {
+                return result;
             }
         }
     }
+    plain(text, format, preserve)
+}
+
+fn plain(text: &str, format: &str, preserve: bool) -> Result<Graph, ImportError> {
     if preserve {
         Graph::load_dataset(text, format)
     } else {
@@ -143,7 +156,7 @@ pub(super) fn parse(text: &str, format: &str, preserve: bool) -> Result<Graph, I
 }
 
 // Mirror the private wasm context loader's combined recursion and output budgets.
-fn load(text: &str, imported: Option<&str>) -> Result<Graph, ImportError> {
+fn load(text: &str, imported: Option<&str>, preserve: bool) -> Result<Graph, ImportError> {
     let mut remote = Vec::new();
     let mut total = 0;
     let mut length = text.len();
@@ -197,7 +210,7 @@ fn load(text: &str, imported: Option<&str>) -> Result<Graph, ImportError> {
         })?;
         writeln!(dataset, "{} .", quad).expect("writing to a string");
     }
-    Graph::load_dataset(&dataset, "nquads").map_err(ImportError::Parse)
+    plain(&dataset, "nquads", preserve)
 }
 
 #[cfg(test)]
@@ -272,6 +285,49 @@ mod tests {
     }
 
     #[test]
+    fn unchecked_preserve_folds_proofs() {
+        let text = include_str!("../../../app/test-support/credentials/v2.jsonld");
+        let doc = load_text(text.into(), "jsonld".into(), false).unwrap();
+        let graph = Graph::load_dataset(&doc.nquads, "nquads").unwrap();
+        assert!(graph.named().is_empty());
+        assert_eq!(graph.len(), 12);
+    }
+
+    fn fixture(key: &str) -> String {
+        let cases: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../app/test-support/credentials/envelopes.json"
+        ))
+        .unwrap();
+        cases[key].to_string()
+    }
+
+    #[test]
+    fn literal_envelope_is_data() {
+        assert!(import(&fixture("literal"))
+            .unwrap()
+            .contains("EnvelopedVerifiableCredential"));
+    }
+
+    #[test]
+    fn literal_import_reports_the_input_guard() {
+        assert!(import(&fixture("literalImport"))
+            .unwrap_err()
+            .contains("@import is not accepted"));
+    }
+
+    #[test]
+    fn refuses_enveloped_presentations() {
+        for key in ["presentation", "bare"] {
+            assert_eq!(import(&fixture(key)).unwrap_err(), JWT);
+        }
+    }
+
+    #[test]
+    fn refuses_aliased_envelope_in_named_graph() {
+        assert_eq!(import(&fixture("aliased")).unwrap_err(), JWT);
+    }
+
+    #[test]
     fn compressed_files_use_the_same_loader_and_only_return_content_refusals() {
         use crate::engine::{load_approved_path, EngineState, LOAD_FAILED_MESSAGE};
         use std::io::Write;
@@ -293,6 +349,12 @@ mod tests {
         .unwrap();
         assert_eq!(doc.count, 12);
         assert_eq!(read("eyJabc.a.b").unwrap_err(), JWT);
+        assert_eq!(read("\u{feff}eyJabc.a.b").unwrap_err(), JWT);
+        let marked = concat!(
+            "\u{feff}",
+            include_str!("../../../app/test-support/credentials/v2.jsonld")
+        );
+        assert_eq!(read(marked).unwrap().count, 12);
         let err = read(r#"{"@context":"https://missing.example/context"}"#).unwrap_err();
         assert!(err.contains("https://missing.example/context"));
         assert_eq!(read("{").unwrap_err(), LOAD_FAILED_MESSAGE);

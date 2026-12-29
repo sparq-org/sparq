@@ -102,7 +102,8 @@ switcher to start there each time you open that workspace. All tools stay availa
 Use **Import** to open, drop, paste or load a credential by URL. Choose JSON-LD
 when pasting JSON. The browser and desktop use the same [offline contexts](app/src/lib/contexts/)
 for credentials v1 and v2, DID v1, Data Integrity v1 and v2, and Multikey v1.
-Fetching other contexts could tell a third party which credentials you hold.
+Both hosts accept only those six context URLs. Fetching other contexts could
+tell a third party which credentials you hold.
 For an unknown URL, put the context in the document or use Turtle or N-Quads.
 
 The list merges the default and named graphs by credential node. Filters apply to
