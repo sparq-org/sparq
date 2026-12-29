@@ -1,12 +1,12 @@
 //! JSON-LD to checked RDF 1.2 terms (feature `oxrdf`).
 
+use crate::fx::FxMap;
 use crate::rdf_text::{TextBudget, EXPANDS_TOO_FAR};
 use crate::to_rdf::{to_rdf_sink_str, RdfSink, ToRdfLimits};
 use crate::{DocumentLoader, JsonLdError, JsonLdErrorCode, JsonLdOptions};
 use oxrdf::{
     BaseDirection, BlankNode, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term,
 };
-use std::collections::HashMap;
 use std::fmt::{self, Write};
 
 /// Collect the quads emitted by [`to_rdf_sink_str`] in traversal order. A quad
@@ -32,7 +32,7 @@ pub fn to_quads(
     };
     let mut sink = Quads {
         quads: Vec::new(),
-        labels: HashMap::new(),
+        labels: FxMap::default(),
         budget: TextBudget::for_document(text.len()),
         error: None,
     };
@@ -47,7 +47,7 @@ pub fn to_quads(
 
 struct Quads {
     quads: Vec<Quad>,
-    labels: HashMap<String, BlankNode>,
+    labels: FxMap<String, BlankNode>,
     budget: TextBudget,
     error: Option<JsonLdError>,
 }

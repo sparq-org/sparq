@@ -24,9 +24,10 @@
 //! This crate's own processor keeps its own limits. The Solid server still runs the check before it,
 //! so that a hostile document is refused before anything is expanded.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 
+use crate::fx::FxSet;
 use crate::json::{JsonParseError, NestingCheck, MAX_UNTRUSTED_NESTING, NESTS_TOO_DEEPLY};
 use crate::rdf_text::{expansion_limit, EXPANDS_TOO_FAR};
 
@@ -224,7 +225,7 @@ const REPEATED_KEY: &str = "an object has the same key twice";
 ///
 /// A [`JsonParseError`] at the end of the second key, or for a malformed string.
 pub fn check_unique_keys(bytes: &[u8]) -> Result<(), JsonParseError> {
-    let mut open: Vec<Option<HashSet<String>>> = Vec::new();
+    let mut open: Vec<Option<FxSet<String>>> = Vec::new();
     let mut at_key = false;
     let mut pos = 0;
     while let Some(&byte) = bytes.get(pos) {
@@ -241,7 +242,7 @@ pub fn check_unique_keys(bytes: &[u8]) -> Result<(), JsonParseError> {
                 continue;
             }
             b'{' => {
-                open.push(Some(HashSet::new()));
+                open.push(Some(FxSet::default()));
                 at_key = true;
             }
             b'[' => {
