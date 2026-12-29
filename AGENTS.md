@@ -266,13 +266,19 @@ Changes land on `main` via **pull requests**. For every PR:
    an epic, an issue with open sub-issues, or one waiting for a person. The same rule
    applies to commit messages. Close the matching bead when the fix lands.
 
-**Never merge the release-plz Release PR or a stacked PR by automation.** A stacked PR (base ≠
-`main`) squash-merges into its stacked base, not `main`, when the lower PR lands — retarget it
-to `main` first (`gh pr edit <n> --base main`) and then push to it: a retarget alone starts no
-new `ci-fast` run, and the old one was measured against the old base. A crates.io version can never be
-unpublished, so the Release PR is merged by the maintainer. `scripts/check-pr-arm-base.py` enforces both for
-`gh pr merge … --auto` as a `PreToolUse` hook (`.claude/settings.json`); verify with
-`python3 scripts/check-pr-arm-base.py --self-test`.
+**Only the release train merges its scheduled version PR.** It needs no review.
+People and agents must never approve, merge or arm that PR by hand.
+The designated maintainer can request changes to hold it across refreshes.
+To pause scheduled releases, set `state = "paused"` in `ci/release-train.toml`
+or set `RELEASE_TRAIN` to `paused`. Private security releases stay manual.
+The maintainer decides on those releases and their advisories.
+See the [release controls](docs/release.md#controls).
+
+**Never merge a stacked PR by automation.** A stacked PR targets a branch other
+than `main`. Retarget it first (`gh pr edit <n> --base main`) and then push to it.
+A retarget alone starts no new `ci-fast` run. The old run checked the old base.
+The `scripts/check-pr-arm-base.py` hook blocks `gh pr merge … --auto` for both
+stacked and release PRs. Verify it with `python3 scripts/check-pr-arm-base.py --self-test`.
 
 **Security & quality gating:** new security/quality regressions must not merge. CodeQL (SAST) + `cargo clippy -D warnings` + `cargo-deny` + the coverage/conformance ratchets watch for them. Keep the GitHub **code-scanning** alert count at zero — SHA-pin every action (`uses: owner/action@<full-sha> # vX.Y.Z`), and resolve/triage Scorecard + CodeQL alerts as they appear.
 

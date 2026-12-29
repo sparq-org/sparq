@@ -1650,3 +1650,49 @@ fn malformed_numeric_literal_falls_back_to_string() {
         "the string-fallback bound still compares by string equality"
     );
 }
+
+/// `DutyMode::UnlessViolated` changes one thing: a duty nobody has reported on no longer
+/// stops the grant. The default, prohibitions, unmet constraints and reported violations
+/// decide as before.
+#[test]
+fn a_duty_mode_changes_only_what_an_unreported_duty_does() {
+    use sparq_policy::{decide, decide_with_duties, DutyMode::{RequireDischarged, UnlessViolated}};
+    let policy = |rest: &str| {
+        parse_policy_str(
+            &format!(
+                "@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:p> a o:Set ; o:permission \
+                 <urn:r> . <urn:r> o:action o:read ; o:target <urn:t> ; \
+                 o:duty [ o:action o:inform ] , [ o:action o:compensate ] {rest}"
+            ),
+            "turtle",
+        )
+        .unwrap()
+    };
+    let duty = |name: &str| format!("http://www.w3.org/ns/odrl/2/{name}");
+    let read = Request::new(duty("read")).on("urn:t").by("urn:alice");
+    let plain = policy(".");
+    let informed = read.clone().discharge(duty("inform"));
+
+    assert!(!decide(&plain, &informed).allow, "the default still wants both");
+    assert_eq!(decide(&plain, &informed), decide_with_duties(&plain, &informed, RequireDischarged));
+    let granted = decide_with_duties(&plain, &informed, UnlessViolated);
+    assert!(granted.allow);
+    assert_eq!(granted.unmet_constraints.len(), 1, "{:?}", granted.unmet_constraints);
+    assert!(granted.unmet_constraints[0].contains("compensate"));
+    assert!(!granted.permit.unwrap().lasting());
+
+    // A violated duty denies in both modes, even one also reported discharged.
+    let violated = informed.clone().discharge(duty("compensate")).violate(duty("compensate"));
+    for mode in [RequireDischarged, UnlessViolated] {
+        assert!(!decide_with_duties(&plain, &violated, mode).allow, "{mode:?}");
+    }
+
+    // Nothing else about the decision is relaxed.
+    let constrained = policy(
+        "; o:constraint [ o:leftOperand o:purpose ; o:operator o:eq ; o:rightOperand <urn:x> ] .",
+    );
+    assert!(!decide_with_duties(&constrained, &read, UnlessViolated).allow);
+    let prohibited =
+        policy(". <urn:p> o:prohibition [ o:action o:read ; o:target <urn:t> ] .");
+    assert!(!decide_with_duties(&prohibited, &read, UnlessViolated).allow);
+}

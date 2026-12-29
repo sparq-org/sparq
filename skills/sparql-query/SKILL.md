@@ -67,7 +67,8 @@ explicit contradictions reject evaluation; this is not full 1.2 conformance.
 With your own `SparqlParser`, keep them via
 `parse_versioned_query`/`parse_versioned_update` (stable upstream parser API).
 
-Read named members through `Graph::named()` or indexed `named_graph(&name)`;
+Read named members through `Graph::named()` (pairs of name and `NamedGraph`, which
+derefs to `Graph` and opens a store slot on first access) or indexed `named_graph(&name)`;
 `named_graph_index(&name)` returns the first matching Vec position for
 `apply_delta_to_named` (re-resolve it after membership changes; it is not a durable slot ID). Direct field access is unavailable. Build in-memory datasets with the fallible named graph
 methods documented in [data formats](../data-formats/named-accessors.md).
@@ -1242,8 +1243,8 @@ SPARQL Update `USING` identity behavior.
   extension, the optimizer keeps the original `OPTIONAL` to preserve callback order.
   Supported unary XSD constructors run before extension lookup and allow both strategies.
   The optimizer preserves the original `OPTIONAL` for captured bindings,
-  active `strict_numeric_capacity` or `temporal_year_range` limits, and conditions containing
-  `EXISTS`, volatile builtins, unknown functions or unsupported cast arities. The same applies
+  active `strict_numeric_capacity`, `temporal_year_range` or `canonical_answers`, and conditions
+  containing `EXISTS`, volatile builtins, unknown functions or unsupported cast arities. The same applies
   when a builtin is unavailable in the current build or the `zk` recorder is active.
   Each surviving row is emitted **once**
   (multiplicity preserved), and any shape/scope miss (e.g. `?nb` also bound on the left, or no seedable
@@ -1583,8 +1584,8 @@ SPARQL Update `USING` identity behavior.
   value stay distinct. A projected variable retains its stored term, e.g.
   `"1"^^xsd:boolean` when the constant was `true`. The algebra rewrite remains IRI-only.
   Both optimizations require mandatory equality conjuncts, filters without function calls or
-  EXISTS, no triple-term patterns, no strict numeric capacity or temporal year range, and no
-  proof trace. Date and dateTime keys distinguish the family and timezone presence, adjust
+  EXISTS, no triple-term patterns, no strict numeric capacity, temporal year range or
+  canonical answers, and no proof trace. Date and dateTime keys distinguish the family and timezone presence, adjust
   for offsets and preserve every significant fractional digit. Float comparisons include
   candidates from numeric promotion. The join polls deadlines and cancellation flags.
   Row and byte limits apply to each component and the cumulative candidate pairs of each

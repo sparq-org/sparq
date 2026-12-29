@@ -1278,6 +1278,8 @@ class Guard(unittest.TestCase):
         self.assertEqual(len(self.writes), 1)
         self.invoke(1, BUILT_WITH=self.head)
         self.job(2, conclusion="skipped")
+        # Even a recent run cannot supersede a stale local build if it skipped the refresh.
+        self.run_info["created_at"] = self.run_info["run_started_at"]
         self.invoke(3, BUILT_WITH=self.version)
 
     def test_the_final_pull_must_still_be_open_reviewed_ready_and_mergeable(self):

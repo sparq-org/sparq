@@ -50,8 +50,8 @@ pub fn explain(graph: &Graph, sparql: &str) -> Result<String, String> {
 }
 
 pub(crate) fn explain_query(graph: &Graph, q: &Query) -> Result<String, String> {
-    let active = crate::active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = crate::active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = crate::view_scope(&active);
     let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
     let (form, pattern) = query_form_pattern(q);
@@ -77,8 +77,8 @@ pub fn explain_analyze(graph: &Graph, sparql: &str) -> Result<String, String> {
 pub fn explain_analyze_with_budget(graph: &Graph, sparql: &str, budget: &QueryBudget) -> Result<String, String> {
     let prepared = crate::PreparedQuery::parse(sparql)?;
     let q = prepared.query_for_budget(budget);
-    let active = crate::active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = crate::active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = crate::view_scope(&active);
     let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
     let (form, pattern) = query_form_pattern(q);
@@ -215,8 +215,8 @@ impl<'a> PlanGraphs<'a> {
     pub(crate) fn with_graph<T>(
         self,
         name: &NamedNodePattern,
-        render: impl FnOnce(PlanGraphs<'_>) -> T,
-    ) -> T {
+        render: impl FnOnce(PlanGraphs<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
         let _scope = exec::view::enter_graph();
         let dataset = self.dataset;
         let empty;
@@ -224,7 +224,7 @@ impl<'a> PlanGraphs<'a> {
             NamedNodePattern::Variable(_) => None,
             NamedNodePattern::NamedNode(n) => {
                 let target = oxrdf::Term::NamedNode(n.clone());
-                Some(match exec::view::named_graph(dataset, &target) {
+                Some(match exec::view::named_graph(dataset, &target)? {
                     Some(sub) => sub,
                     None => {
                         empty = Graph::new();

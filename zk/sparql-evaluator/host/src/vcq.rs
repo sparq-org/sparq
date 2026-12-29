@@ -699,7 +699,7 @@ pub(crate) fn check_size(
 }
 
 /// Checks released rows from the verified journal; runs before challenge consumption.
-fn check_rows(rows: usize, bound: u32) -> Result<(), ProtocolError> {
+pub(crate) fn check_rows(rows: usize, bound: u32) -> Result<(), ProtocolError> {
     let requested = u64::try_from(rows).unwrap_or(u64::MAX);
     if requested > u64::from(bound) {
         return Err(ProtocolError::capacity(
@@ -716,7 +716,7 @@ fn check_rows(rows: usize, bound: u32) -> Result<(), ProtocolError> {
 
 /// Checks the verified journal result against the admitted contract.
 ///
-/// Shared with the V5 adapter, whose journal carries the same V3 result type.
+/// V5 shares the ASK and graph checks. Its SELECT bags have their own order.
 pub(crate) fn released_result(
     contract: ResultContract,
     result: &v3::CanonicalResult,

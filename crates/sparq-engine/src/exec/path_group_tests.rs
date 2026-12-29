@@ -483,7 +483,7 @@ fn graph_results_explain_the_join_used_by_each_projection() {
         );
         #[cfg(feature = "explain-json")]
         {
-            let plan = crate::explain_json::plan_for_query(&graph, raw.query());
+            let plan = crate::explain_json::plan_for_query(&graph, raw.query()).unwrap();
             assert_eq!(plan.operator, "Join", "{plan:?}");
             assert_eq!(plan.children.len(), 2);
             assert_eq!(plan.children[0].operator, "PropertyPath");
@@ -506,7 +506,7 @@ fn graph_results_explain_the_join_used_by_each_projection() {
     assert!(dry.contains("input order 2, 1"), "{dry}");
     #[cfg(feature = "explain-json")]
     {
-        let plan = crate::explain_json::plan_for_query(&graph, &ask);
+        let plan = crate::explain_json::plan_for_query(&graph, &ask).unwrap();
         assert!(plan.operator.contains("input order 2, 1"), "{plan:?}");
     }
 }
