@@ -51,7 +51,7 @@ final-status-level = "flaky"
 # this list may stop being run before a merge. scripts/check-nextest-slow-list.py
 # proves all three stay in step, and FAILS if an entry has no reason, if the quick
 # profile's filter and this list disagree, or if `main_step` is not a step of
-# ci-main.yml, which runs on a push to main.
+# ci-main.yml, which runs on main after merges.
 #
 # An entry is justified by MEASUREMENT, not by guesswork. Those below are the tests
 # ci-fast already segregates into a step of their own because they fork real Unix

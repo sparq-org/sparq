@@ -352,7 +352,7 @@ pub(super) fn eval_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[
                     return Ok(v);
                 }
             }
-            Ok(Value::Unbound)
+            Ok(Value::Error)
         }
         In(a, list) => {
             // `?x IN (..)` is the disjunction of `?x = e` under SPARQL `=` semantics:
@@ -2333,7 +2333,7 @@ fn eval_compiled_inner(
                     return Ok(v);
                 }
             }
-            Ok(Value::Unbound)
+            Ok(Value::Error)
         }
         In(a, list) => {
             #[cfg(not(target_arch = "wasm32"))]
@@ -2778,14 +2778,12 @@ impl Drop for QueryBaseGuard {
 /// `IRI(str)`: absolute IRIs pass through; relative references resolve against the
 /// query's BASE (a relative reference without a base is a type error).
 pub(super) fn resolve_iri(s: &str) -> Option<oxrdf::NamedNode> {
-    if let Ok(abs) = oxiri::Iri::parse(s.to_string()) {
-        return Some(oxrdf::NamedNode::new_unchecked(abs.into_inner()));
-    }
     QUERY_BASE.with(|b| {
-        b.borrow()
-            .as_ref()
-            .and_then(|base| base.resolve(s).ok())
-            .map(|iri| oxrdf::NamedNode::new_unchecked(iri.into_inner()))
+        let iri = match b.borrow().as_ref() {
+            Some(base) => sparq_core::resolve_iri_reference(base, s)?,
+            None => oxiri::Iri::parse(s.to_owned()).ok()?,
+        };
+        Some(oxrdf::NamedNode::new_unchecked(iri.into_inner()))
     })
 }
 

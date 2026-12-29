@@ -660,11 +660,12 @@ pub struct ServerConfig {
     /// store, so the endpoint is gated by the read auth.
     #[cfg(feature = "facets")]
     pub facets: bool,
-    /// (sq-lsp7k.9.3) OPT-IN prefix-completion endpoint. When `true`, the server
-    /// serves `GET /complete?q=<prefix>&limit=<k>` from a `sparq_text::CompletionIndex` built
-    /// against one pinned graph generation. The index is cached in [`AppState`] and rebuilt on
-    /// the blocking pool when a later published generation makes it stale. Results are capped at
-    /// 100 candidates. `false` (the default) leaves the endpoint off: `/complete` is `404`.
+    /// (sq-lsp7k.9.3) OPT-IN completion endpoint. When `true`, the server serves
+    /// `GET /complete?q=<text>` from a `sparq_text::CompletionIndex` of the default graph in one
+    /// pinned generation. The index is cached in [`AppState`] and rebuilt on the blocking pool
+    /// by the first request after a write. Results are capped at 100 candidates. It cannot apply
+    /// per-user graph permissions, so it answers `403` when `solid_authz` is also set. `false`
+    /// (the default) leaves the endpoint off: `/complete` is `404`.
     ///
     /// This field exists only with the `complete` cargo feature. A build without that feature
     /// compiles no completion route, cache, or `sparq-text` dependency and pays zero cost. Set by
@@ -2719,12 +2720,9 @@ pub struct AppState {
     metrics: Arc<crate::metrics::Metrics>,
     /// Set by `with_slow_query_log`.
     slow_queries: SlowQueries,
-    /// (sq-lsp7k.9.3) Lazily-built prefix-completion index, paired with the immutable
-    /// graph generation it represents. A matching generation reuses the index; a newer pinned
-    /// generation rebuilds it on the blocking pool before replacing this entry. The whole cache
-    /// is feature-gated so the default AppState layout and request path remain unchanged.
+    /// The completion index of the generation it was last asked for (see [`crate::complete`]).
     #[cfg(feature = "complete")]
-    completion_index: Arc<CompletionCache>,
+    completions: Arc<crate::complete::CompletionCache>,
     /// (sq-gos8) The opt-in structured access-audit sink. `None` unless the operator
     /// configured one (`--access-audit` / `SPARQ_ACCESS_AUDIT`); shared across handlers.
     #[cfg(feature = "access-audit")]
@@ -3205,7 +3203,7 @@ impl AppState {
             metrics: Arc::new(crate::metrics::Metrics::default()),
             slow_queries,
             #[cfg(feature = "complete")]
-            completion_index: Arc::default(),
+            completions: Arc::default(),
             #[cfg(feature = "access-audit")]
             access_audit_sink,
             #[cfg(feature = "change-stream")]
@@ -3368,6 +3366,11 @@ impl AppState {
     /// being produced; `gen.snapshot()` is the immutable [`Graph`] to evaluate against.
     pub fn current(&self) -> PinnedGen {
         self.ring().current()
+    }
+
+    #[cfg(feature = "complete")]
+    pub(crate) fn completions(&self) -> &crate::complete::CompletionCache {
+        &self.completions
     }
 
     /// Pins the serving lineage and its generation together for authorization caching.
@@ -3689,16 +3692,9 @@ impl AppState {
                 }
             }
         }
-        // sq-lsp7k.9.3: free the completion index of the replaced graph now, not at the next
-        // request. It is matched by the store version it was built from, not by number, so
-        // this is not needed for correctness.
+        // Release the replaced graph's index without waiting for another request.
         #[cfg(feature = "complete")]
-        {
-            *self
-                .completion_index
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        }
+        self.completions.clear();
         // Advance the commit watch so active subscriptions re-evaluate against the restored store.
         let restored_gen = self.current().number();
         self.commits.send_replace(restored_gen);
@@ -3894,7 +3890,7 @@ pub fn router(state: AppState) -> Router {
     // generation-pinned index. Compiled only with `complete`; even then the handler returns 404
     // unless the runtime flag is set. GET is a READ and is gated by the read auth.
     #[cfg(feature = "complete")]
-    let routes = routes.route("/complete", get(complete_endpoint));
+    let routes = routes.route("/complete", get(crate::complete::complete_endpoint));
     // sq-bzh1 (epic sq-3183): OPT-IN Triple Pattern Fragments / LDF source endpoint.
     // Compiled only with the `tpf` feature; even then the handler refuses (404) unless the config
     // flag is set. READ-only — a GET (with HEAD) only. See [`crate::tpf`].
@@ -4331,30 +4327,21 @@ mod pct_encode_tests {
     }
 }
 
-/// sq-bzh1: builds a `/tpf` page URL for the given pattern parameters and page,
-/// re-encoding the bound positions so the link is self-contained.
+/// sq-bzh1: builds a `/tpf` page URL for the given request parameters and page,
+/// re-encoding the values so the link is self-contained.
 #[cfg(feature = "tpf")]
-fn tpf_page_url(
-    base: &str,
-    subject: Option<&str>,
-    predicate: Option<&str>,
-    object: Option<&str>,
-    page: usize,
-) -> String {
+fn tpf_page_url(base: &str, params: &[(&str, Option<&str>)], page: usize) -> String {
     let mut url = format!("{base}/tpf");
     let mut sep = '?';
-    let add = |url: &mut String, sep: &mut char, k: &str, v: Option<&str>| {
+    for (k, v) in params {
         if let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) {
-            url.push(*sep);
+            url.push(sep);
             url.push_str(k);
             url.push('=');
             url.push_str(&pct_encode(v));
-            *sep = '&';
+            sep = '&';
         }
-    };
-    add(&mut url, &mut sep, "subject", subject);
-    add(&mut url, &mut sep, "predicate", predicate);
-    add(&mut url, &mut sep, "object", object);
+    }
     // Page is always present so the URL is an unambiguous fragment identifier (page 0 included).
     url.push(sep);
     url.push_str(&format!("page={page}"));
@@ -4434,151 +4421,6 @@ async fn facets_endpoint(
             StatusCode::OK,
             "application/json; charset=utf-8",
             response.to_json(),
-            false,
-        )
-    });
-    await_worker(task, state.config()).await
-}
-
-#[cfg(feature = "complete")]
-const COMPLETION_DEFAULT_LIMIT: usize = 20;
-#[cfg(feature = "complete")]
-const COMPLETION_MAX_LIMIT: usize = 100;
-
-/// One generation's completion index and importance scores. Each is computed by the first request
-/// that needs it; requests that arrive meanwhile wait for that result.
-#[cfg(feature = "complete")]
-#[derive(Default)]
-struct CachedCompletion {
-    index: std::sync::OnceLock<sparq_text::CompletionIndex>,
-    #[cfg(feature = "complete-rank")]
-    importance: std::sync::OnceLock<sparq_text::Scores>,
-}
-
-#[cfg(feature = "complete")]
-impl CachedCompletion {
-    /// Every candidate, by importance when `ranked` (a request that `complete-rank` allows).
-    fn candidates(&self, graph: &Graph, prefix: &str, ranked: bool) -> Vec<sparq_text::Candidate> {
-        #[cfg(feature = "complete-rank")]
-        let scores = ranked.then(|| {
-            self.importance
-                .get_or_init(|| sparq_text::importance(graph))
-        });
-        #[cfg(not(feature = "complete-rank"))]
-        let (scores, _) = (None, ranked);
-        self.index
-            .get_or_init(|| sparq_text::CompletionIndex::build(graph))
-            .complete(prefix, usize::MAX, scores)
-    }
-}
-
-/// The latest generation asked for, and its entry. A `Weak` identifies the generation without
-/// keeping its graph alive: a number would not do, because a restore starts again at zero.
-#[cfg(feature = "complete")]
-type CompletionCache =
-    std::sync::Mutex<Option<(std::sync::Weak<Generation<Graph>>, Arc<CachedCompletion>)>>;
-
-/// The entry for `pin`, replacing one for another generation. The lock is not held while the
-/// caller computes, and each response reads its own pin, so a racing older request can cost an
-/// extra rebuild but never a wrong answer.
-#[cfg(feature = "complete")]
-fn cached_completion(cache: &CompletionCache, pin: &PinnedGen) -> Arc<CachedCompletion> {
-    let mut cached = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    match &*cached {
-        Some((generation, entry)) if generation.as_ptr() == Arc::as_ptr(pin) => entry.clone(),
-        _ => {
-            let entry = Arc::<CachedCompletion>::default();
-            *cached = Some((Arc::downgrade(pin), entry.clone()));
-            entry
-        }
-    }
-}
-
-/// sq-lsp7k.9.3: materialises completion candidates into the endpoint's compact JSON
-/// array. Entity ids are resolved through the same pinned snapshot dictionary that the index was
-/// built against. A labelled blank node is left out: its label means nothing to the client.
-#[cfg(feature = "complete")]
-fn completion_json(
-    graph: &Graph,
-    completion: &CachedCompletion,
-    prefix: &str,
-    limit: usize,
-    ranked: bool,
-) -> String {
-    let candidates: Vec<serde_json::Value> = completion
-        .candidates(graph, prefix, ranked)
-        .into_iter()
-        .filter_map(|candidate| {
-            let oxrdf::Term::NamedNode(iri) = graph.dict().term(candidate.id) else {
-                return None;
-            };
-            Some(serde_json::json!({
-                "iri": iri.as_str(),
-                "key": candidate.key,
-                "kind": candidate.kind.name(),
-                "score": candidate.score,
-            }))
-        })
-        .take(limit)
-        .collect();
-    serde_json::to_string(&candidates).expect("completion candidates are JSON-serializable")
-}
-
-/// sq-lsp7k.9.3: `GET /complete?q=<prefix>&limit=<k>` — case-insensitive prefix
-/// completion over graph IRIs, local names, and `rdfs:label`/`skos:prefLabel` values.
-///
-/// The handler pins one immutable graph generation. The AppState cache holds one generation's
-/// entry; a request for another generation replaces it. The index is built on the blocking pool,
-/// once per entry and without holding the cache lock; incremental reconciliation is a follow-up.
-/// The dictionary keeps deleted terms, so a candidate may no longer occur in any triple.
-/// `limit` defaults to 20 and is capped at 100. Missing `q` or a malformed `limit` is `400`.
-///
-/// `rank=importance` (feature `complete-rank`) orders candidates by PageRank, computed on the
-/// first such request of a generation. Otherwise every score is `0.0`. Any other `rank`, or
-/// this one without the feature, is `400`.
-///
-/// Double opt-in: the route is compiled only with `complete` and returns `404` unless
-/// [`ServerConfig::complete`] is set (`--complete` / `SPARQ_COMPLETE=1`). It is a read surface,
-/// so `--auth-token-read` applies.
-#[cfg(feature = "complete")]
-async fn complete_endpoint(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(params): Query<HashMap<String, String>>,
-) -> Response {
-    if !state.config().complete {
-        return json_error(StatusCode::NOT_FOUND, "not found");
-    }
-    if let Some(response) = auth_gate(state.config(), &headers, Operation::Read) {
-        return response;
-    }
-    let Some(prefix) = params.get("q").cloned() else {
-        return json_error(StatusCode::BAD_REQUEST, "missing 'q' parameter");
-    };
-    let limit = match params.get("limit") {
-        Some(raw) => match raw.parse::<usize>() {
-            Ok(limit) => limit.min(COMPLETION_MAX_LIMIT),
-            Err(_) => return json_error(StatusCode::BAD_REQUEST, "malformed completion limit"),
-        },
-        None => COMPLETION_DEFAULT_LIMIT,
-    };
-    let ranked = match params.get("rank").map(String::as_str) {
-        None => false,
-        Some("importance") if cfg!(feature = "complete-rank") => true,
-        Some(_) => return json_error(StatusCode::BAD_REQUEST, "unsupported completion rank"),
-    };
-
-    let pin = state.current();
-    let cache = state.completion_index.clone();
-    let task = tokio::task::spawn_blocking(move || {
-        let completion = cached_completion(&cache, &pin);
-        let body = completion_json(pin.snapshot(), &completion, &prefix, limit, ranked);
-        text_response(
-            StatusCode::OK,
-            "application/json; charset=utf-8",
-            body,
             false,
         )
     });
@@ -4716,17 +4558,29 @@ async fn tpf_endpoint(
     #[cfg(not(feature = "brtpf"))]
     let frag = evaluate(pin.snapshot(), &pattern, page, page_size);
 
-    let fragment_url = tpf_page_url(&base, subject, predicate, object, page);
-    let next_url = frag
-        .has_next()
-        .then(|| tpf_page_url(&base, subject, predicate, object, page + 1));
-    let prev_url = frag
-        .has_previous()
-        .then(|| tpf_page_url(&base, subject, predicate, object, page - 1));
+    let link_params = [
+        ("subject", subject),
+        ("predicate", predicate),
+        ("object", object),
+        // Without the binding set, the other pages would belong to the unrestricted fragment.
+        // A set from a request body can be too large for a URL: the client sends it again.
+        #[cfg(feature = "brtpf")]
+        (
+            "values",
+            params
+                .get("values")
+                .map(String::as_str)
+                .filter(|_| body.is_empty()),
+        ),
+    ];
+    let page_url = |page| tpf_page_url(&base, &link_params, page);
+    let fragment_url = page_url(page);
+    let next_url = frag.has_next().then(|| page_url(page + 1));
+    let prev_url = frag.has_previous().then(|| page_url(page - 1));
     // sq-dxhb: the fuller Hydra paging vocabulary — hydra:first (always page 0) and
     // hydra:last (the page holding the final match). Emitted on every page.
-    let first_url = tpf_page_url(&base, subject, predicate, object, 0);
-    let last_url = tpf_page_url(&base, subject, predicate, object, frag.last_page());
+    let first_url = page_url(0);
+    let last_url = page_url(frag.last_page());
 
     let triples = fragment_triples(
         &frag,
@@ -9253,7 +9107,7 @@ fn update_rejection_response(e: &str, config: &ServerConfig) -> Response {
     )
 }
 
-fn timeout_response(config: &ServerConfig) -> Response {
+pub(crate) fn timeout_response(config: &ServerConfig) -> Response {
     let secs = config.query_timeout.map(|t| t.as_secs()).unwrap_or(0);
     json_error(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -14593,27 +14447,5 @@ mod from_env_tests {
         std::env::remove_var("SPARQ_COMPLETE");
         let cfg = result.expect("SPARQ_COMPLETE=1 must succeed");
         assert!(cfg.complete, "SPARQ_COMPLETE=1 must enable completion");
-    }
-
-    #[cfg(feature = "complete")]
-    #[test]
-    fn requests_for_one_generation_share_a_completion_entry() {
-        use super::*;
-        let ring = || sparq_serve::GenerationRing::new(Graph::load_str("", "turtle").unwrap());
-        let (before, restored) = (ring(), ring());
-        let cache = CompletionCache::default();
-        // The entry is shared before anything is computed, so concurrent requests compute once.
-        let first = cached_completion(&cache, &before.current());
-        assert!(first.index.get().is_none());
-        assert!(Arc::ptr_eq(
-            &first,
-            &cached_completion(&cache, &before.current())
-        ));
-        // A restored store has the same generation number but not the same data.
-        assert_eq!(before.current().number(), restored.current().number());
-        assert!(!Arc::ptr_eq(
-            &first,
-            &cached_completion(&cache, &restored.current())
-        ));
     }
 }

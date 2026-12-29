@@ -22,7 +22,7 @@ documentation) would inspect.
 
 | Evidence | Where | Verify |
 |---|---|---|
-| Post-merge/nightly advisory check (un-degraded; not a PR gate) | `.github/workflows/supply-chain.yml` (push to `main` + nightly) step "cargo-deny check (advisories) — GATING" | `cargo deny check advisories` exits 0 on a clean tree; removing a justified `ignore` makes it exit non-zero (proves it is fail-closed, not cosmetic). |
+| Post-merge/nightly advisory check (un-degraded; not a PR gate) | `.github/workflows/supply-chain.yml` (after merges to `main` + nightly) step "cargo-deny check (advisories) — GATING" | `cargo deny check advisories` exits 0 on a clean tree; removing a justified `ignore` makes it exit non-zero (proves it is fail-closed, not cosmetic). |
 | Fail-closed advisory/license/source policy | `deny.toml` (`yanked = "deny"`, permissive-only license allowlist, crates.io-only sources) | `cargo deny check bans sources licenses` (the always-gating subset) + `cargo deny check advisories`. |
 | Daily advisory watchdog (defence-in-depth) | `.github/workflows/dependency-monitoring.yml` | Scheduled run opens/updates one idempotent `security:dependency-vuln` issue on a finding. |
 | The tolerated advisory is justified + VEX'd | `deny.toml [advisories].ignore` ↔ `supply-chain/vex.cdx.json` | Each tolerated advisory carries a justification, and the ignore list and the VEX `vulnerabilities[]` carry the same ids (1:1, gated by the `VEX ↔ deny.toml drift check — GATING` step of `supply-chain.yml`). The maintenance-status notices are recorded without an exploitability verdict; an availability issue in a transitive copy that has no fixed upstream release is recorded as `exploitable`. Read `deny.toml` for the current set. rustls-pemfile/RUSTSEC-2025-0134 was retired by REMOVING the dependency rather than tolerating it — [OPUS-5] sq-5ah3p migrated the `sparq-lws-core`/`sparq-server` mTLS PEM parse to `rustls-pki-types`' `PemObject` and dropped the ignore, the VEX statement and the cargo-vet exemption in one change. That is the preferred remediation; when an advisory genuinely cannot be removed, add the ignore AND a matching VEX entry together. |
@@ -36,7 +36,7 @@ documentation) would inspect.
 | Per-release CycloneDX SBOM (per shipped binary) | `scripts/gen-sbom-vex.sh`, `.github/workflows/release.yml#sbom` | On a tag, the Release carries `sparq-cli-<v>.sbom.cdx.json` + `sparq-server-<v>.sbom.cdx.json`. |
 | NTIA minimum elements coverage | the `*.cdx.json` components | supplier, component name, version, PURL (`pkg:cargo/…`), dependency relationships, author, timestamp all present. *(GS-1/GS-3/GS-4 quality items RESOLVED — sq-toze.26/27/28; see `compliance/sbom/gap-register.md`.)* |
 | Checked-in VEX (source of truth) | `supply-chain/vex.cdx.json` | CycloneDX 1.5; one statement for each `deny.toml` ignore, checked by `python3 scripts/check-vex-deny-drift.py`. |
-| CI SBOM artifact every push | `supply-chain.yml#sbom` | `cargo cyclonedx --all --format json` → uploaded artifact `sbom-cyclonedx`. |
+| CI SBOM artifact after merges | `supply-chain.yml#sbom` | `cargo cyclonedx --all --format json` → uploaded artifact `sbom-cyclonedx`. |
 
 ## E4 — Vulnerability handling & security updates (Annex I Part II.2/.7/.8)
 

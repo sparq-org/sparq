@@ -268,7 +268,7 @@ Pushing the tag triggers `.github/workflows/release.yml`:
    Last in `setup`, `python3 scripts/main_health.py --commit "$GITHUB_SHA"` requires the full
    post-merge suites to be **green at the release commit**. Only `ci-fast` gates a merge, so
    the heavy suites (`zk-toolchain`, `zk-exact-evaluator`, `gui`, `js`, the site and
-   conformance lanes, and the rest of its `SUITES` list) run on the push to `main`; this is
+   conformance lanes, and the rest of its `SUITES` list) run after it; this is
    the last place they can still be insisted on.
 
    **The rule is deliberately blunt: each suite needs a passing run whose `head_sha` IS that
@@ -301,7 +301,9 @@ Pushing the tag triggers `.github/workflows/release.yml`:
      release run ended. Never use the whole-run `…/rerun` on a release run: it pushes the
      container image again.
    - `NOT READY YET … No verdict on this commit and none on its way` — the suite never ran
-     there, or its waiting run was replaced by a later merge's. Waiting will not help. The gate
+     there, or its waiting run was replaced by a later one. While the version commit is `main`'s
+     newest, `post-merge.yml` starts each suite that has not run there (see below), so look at
+     its newest run first. Once `main` has moved on, waiting will not help. The gate
      prints the dispatch commands, including, when `main` has moved on, the branch to point at
      the commit and the call that deletes it afterwards. Every suite accepts a
      `workflow_dispatch` and runs in full on it, none can publish or deploy, and the branch
@@ -318,6 +320,16 @@ Pushing the tag triggers `.github/workflows/release.yml`:
    versions there is nothing to release. Run `python3 scripts/main_health.py` with no
    arguments to see the current state of `main` and, when a suite is red, the merges since it
    last passed.
+
+   **The suites start by themselves on the version commit.** On other commits a suite waits for
+   its interval and runs only when its inputs changed (`ci/post-merge.toml`). But while the
+   workspace version has no tag and the version commit is `main`'s newest, `post-merge.yml`
+   starts every suite of the release gate that has not run on it: at the merge, and again each
+   hour. **Hold other merges until the suites have started.** A run started later is on a later
+   commit and does not count for the release; the log of `post-merge.yml` then says so. A suite whose
+   run on the version commit was cancelled is started again once. After that, use the command the
+   gate prints, or `gh workflow run post-merge.yml --ref main -f all=true` while the version
+   commit is still the newest.
 
    **After a version PR merges, the whole procedure is:** watch the suites on the version
    commit; run `python3 scripts/main_health.py --commit <version commit>` to see where they
@@ -480,13 +492,16 @@ drift.
   what is stripped. It refuses a non-optional edge to an unpublished crate, a stripped
   `default` feature, or one published crate enabling a stripped feature of another.
 - **The spargebra fork ships as `sparq-spargebra`.** Every sparq crate depends on
-  `spargebra = { package = "sparq-spargebra", version = "0.4.6", path = "vendor/spargebra" }`,
+  `spargebra = { package = "sparq-spargebra", version = "0.4.8", path = "vendor/spargebra" }`,
   so the published crates keep the SPARQ-PATCHES.md fixes, including §8's recursion-depth
   cap on the unauthenticated `/sparql` endpoint and §10's `MULTIPLICITY()`. (A plain
   `spargebra = "0.4"` would silently resolve unpatched upstream on crates.io.) The library is
   still named `spargebra`, so no source changes. It is versioned independently of the
   workspace, sits outside release-plz's version group, and is published by hand only when
-  its own version changes. Third-party crates that name upstream `spargebra` (oxigraph in
+  its own version changes. Publish the fork before the crates that use it. Version
+  `0.4.8` fixes variable aliases in GROUP BY. Publish the fork before releasing dependent crates.
+  `0.4.7` is the minimum for `resolve_iri_reference`, which `sparq-core` re-exports
+  under the `iri-resolution` feature. Third-party crates that name upstream `spargebra` (oxigraph in
   the bench/differential harnesses) are routed to it through the unpublished re-export shim
   `vendor/spargebra-shim` in `[patch.crates-io]`.
 

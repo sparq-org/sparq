@@ -59,6 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-server, sparq-cli:** XML and TSV results keep the base direction of a literal
+  (`its:dir` and `@en--rtl`). They dropped it.
+
 - **sparq-solid** keeps the full readable union as the default graph when a query
   opts in alongside other dataset clauses. `FROM NAMED` limits only `GRAPH`
   patterns. Even `GRAPH <g> { }` requires read access to `g` with the opt-in.
@@ -93,6 +96,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   statement. List cells that are used elsewhere, or that also name a graph, are written
   as nodes. The compacted
   `@context` declares only the prefixes that a JSON-LD processor resolves as written.
+
+- **sparq-server:** with the `brtpf` feature, a binding can hold a literal that contains
+  spaces, and the page links of a `GET /tpf` response keep its `values` parameter. Before,
+  the first was refused and every page after the first was unrestricted.
+
+- **sparq-fedclient:** a brTPF binding restricts the position its variable has in the
+  pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
+  once. `encode_bindings_text` takes the pattern as its first argument.
 
 ## [0.1.10] - 2026-12-28
 
