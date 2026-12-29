@@ -528,7 +528,7 @@ test("non-vacuity: a request that fails while the page loads is caught by the sw
 
 for (const entry of ALL_ROUTES) {
   test(`[sweep] ${entry.name} — zero console errors + main + artifact`, async ({ page, hermetic }) => {
-    const errors = trackErrors(page, hermetic, "");
+    const errors = trackErrors(page, hermetic, entry.path);
 
     await gotoAppReady(page, entry.path);
 
