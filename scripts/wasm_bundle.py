@@ -31,6 +31,7 @@ BUNDLES = {
     "text": ("sparq-text-wasm", "release-wasm", "js", "build:text-wasm", ("crates/sparq-text-wasm/pkg",)),
     "fedplan": ("sparq-fedplan-wasm", "release-wasm", "js", "build:fedplan-wasm", ("crates/sparq-fedplan-wasm/pkg",)),
     "forms": ("sparq-forms-wasm", "release-wasm", "js", "build:forms-wasm", ("crates/sparq-forms-wasm/pkg",)),
+    "policy": ("sparq-policy-wasm", "release-wasm", "js", "build:policy-wasm", ("crates/sparq-policy-wasm/pkg",)),
     "eye": ("sparq-reason-wasm", "release", "packages/eyereasoner-compat", "build:wasm", ("packages/eyereasoner-compat/wasm",)),
     "lws": ("sparq-lws-wasm", "release-wasm", "packages/solid-server", "build:lws-wasm", ("packages/solid-server/wasm",)),
 }
