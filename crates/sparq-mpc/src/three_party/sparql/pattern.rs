@@ -275,11 +275,13 @@ impl Pattern {
                     Weight::Absent
                 }
                 Role::Exists(weight) => {
-                    if self.blocks.iter().enumerate().any(|(j, b)| {
-                        j != at && j != i && block.variables.iter().any(|v| b.variables.contains(v))
+                    // A shared variable of the fact table has the same value in every
+                    // joined block. Those of MINUS and other EXISTS blocks are not visible.
+                    if self.blocks.iter().any(|b| {
+                        b.role == Role::Input && other.iter().any(|v| b.variables.contains(v))
                     }) {
                         return refuse(
-                            "EXISTS shares a variable with another table besides the fact table",
+                            "EXISTS shares a variable with another table that the fact table lacks",
                         );
                     }
                     if !keys.iter().all(|v| block.certain.contains(v)) {
@@ -297,8 +299,10 @@ impl Pattern {
             if keys.is_empty() {
                 return refuse("every register needs a shared variable with the fact table");
             }
+            // Only the pair weight counts repeats, so other registers list each key once.
+            let distinct = block.distinct || !matches!(weight, Weight::Pairs { .. });
             registers.push(Register {
-                query: select(whole, &patterns[i], &keys, block.distinct),
+                query: select(whole, &patterns[i], &keys, distinct),
                 weight,
                 keys,
             });
@@ -333,6 +337,24 @@ fn in_scope(pattern: &GraphPattern) -> Vec<Variable> {
     out
 }
 
+/// Whether a term is a triple term with a variable or blank node in it, which the
+/// engine can't use as the end of a path.
+fn open_triple(term: &spargebra::term::TermPattern) -> bool {
+    use spargebra::term::{NamedNodePattern, TermPattern};
+    fn open(term: &TermPattern) -> bool {
+        match term {
+            TermPattern::Variable(_) | TermPattern::BlankNode(_) => true,
+            TermPattern::Triple(t) => {
+                open(&t.subject)
+                    || matches!(t.predicate, NamedNodePattern::Variable(_))
+                    || open(&t.object)
+            }
+            _ => false,
+        }
+    }
+    matches!(term, TermPattern::Triple(_)) && open(term)
+}
+
 /// Validate the local algebra and collect the variables bound in every solution.
 /// EXISTS uses substitution, so a filter there may depend only on its own input.
 fn local(
@@ -341,6 +363,11 @@ fn local(
     correlated: bool,
 ) -> Result<HashSet<Variable>, MpcError> {
     match pattern {
+        G::Path {
+            subject, object, ..
+        } if [subject, object].into_iter().any(open_triple) => {
+            refuse("a path that starts or ends in a triple term with a variable is not supported")
+        }
         G::Bgp { .. } | G::Path { .. } => {
             let vars = in_scope(pattern);
             used.extend(vars.iter().cloned());

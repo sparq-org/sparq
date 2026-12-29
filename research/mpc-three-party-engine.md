@@ -447,7 +447,8 @@ Each outer FILTER conjunct without EXISTS moves to one input block exposing its
 variables, preferring the fact block. Only returned variables are visible for DISTINCT.
 Functions must be deterministic, independent of the evaluation and defined by the engine
 as SPARQL built-ins. Each separate EXISTS or NOT EXISTS conjunct supplies a `Once`
-or `Absent` register. It shares variables only with the fact table. It takes one merged
+or `Absent` register. A variable that it shares with a joined table must be in the fact
+table. Its register, like that of MINUS, lists each key once. It takes one merged
 triple or one GRAPH with triples, paths, joins, unions and filters. Each shared variable
 must be bound on every branch. A filter can use only variables certainly bound in its
 own input. A zero-length path with two variable ends can yield a substituted node absent

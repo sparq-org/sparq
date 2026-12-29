@@ -74,6 +74,9 @@ fn accepted_patterns_match_the_dataset() {
         (format!("{DISTINCT} GRAPH ?b {{ ?p :kind ?k }} FILTER(?k = :A) FILTER(?v > 2)"), 7),
         (format!("{FACT} GRAPH ?b {{ ?p :kind ?k }} FILTER(?k = :A && ?v > 2)"), 14),
         (format!("{FACT} {{ SELECT DISTINCT ?p WHERE {{ ?p :kind ?k }} }} FILTER(?p = :p)"), 14),
+        (format!("{FACT} FILTER NOT EXISTS {{ ?p :kind ?z }} FILTER NOT EXISTS {{ ?p :none ?z }}"), 2),
+        (format!("{FACT} {{ SELECT DISTINCT ?p WHERE {{ ?p :kind ?k }} }} FILTER EXISTS {{ ?p :stop ?k }}"), 14),
+        (format!("{FACT} GRAPH ?b {{ ?p :link ?k }} FILTER NOT EXISTS {{ ?p :stop ?z }}"), 2),
     ].into_iter().enumerate() {
         assert_eq!(compare(&sum(&pattern), &data(), i as u8).unwrap(), Answer::Totals(vec![Some(total)]), "{pattern}");
     }
@@ -226,6 +229,35 @@ fn the_first_complete_assignment_wins() {
     assert!(query.plan(&lim, [0; 32]).is_err());
 }
 
+#[test]
+fn only_pairs_count_repeats_against_the_row_limit() {
+    let data = [format!(
+        "<urn:x:p> <urn:x:pay> \"7\"^^<{INTEGER}> <urn:g> .\n\
+         <urn:x:p> <urn:x:stop> <urn:x:a> <urn:g> .\n\
+         <urn:x:p> <urn:x:stop> <urn:x:b> <urn:g> .\n"
+    )];
+    for (tail, total) in [
+        ("FILTER EXISTS { ?p :stop ?z }", Some(7)),
+        ("FILTER NOT EXISTS { ?p :stop ?z }", Some(0)),
+        ("MINUS { ?p :stop ?z }", Some(0)),
+        ("GRAPH ?b { ?p :stop ?z }", None),
+    ] {
+        let query = SumQuery::parse(&sum(&format!("{FACT} {tail}"))).unwrap();
+        let limits = Limits {
+            register_rows: vec![vec![1]],
+            ..limits(&query, 1)
+        };
+        let plan = query.plan(&limits, [3; 32]).unwrap();
+        let rows = query.rows(&load(&data[0]), &limits).unwrap();
+        if let Some(total) = total {
+            let [outcome, ..] = run_in_process(&plan, &[rows]).unwrap();
+            assert_eq!(outcome.answer, Answer::Totals(vec![Some(total)]), "{tail}");
+        } else {
+            assert!(refused_without_sending(&plan, 0, &rows).contains("too many rows"));
+        }
+    }
+}
+
 fn refused(pattern: &str, reason: &str) {
     let err = SumQuery::parse(&sum(pattern)).unwrap_err().to_string();
     assert!(
@@ -276,8 +308,8 @@ fn exists_rejects_outer_references_and_unsafe_substitution() {
         ("FILTER EXISTS { GRAPH ?b { ?p :x ?b } }", "graph variable"),
         ("FILTER EXISTS { GRAPH :b { ?p :x ?z } }", "GRAPH needs"),
         (
-            "GRAPH ?b { ?p :x ?z } FILTER EXISTS { ?p :y ?r }",
-            "another table",
+            "FILTER EXISTS { GRAPH ?b { ?s :q* <<( ?p :r :o )>> } }",
+            "triple term",
         ),
         (
             "GRAPH ?b { ?p :x ?z } FILTER EXISTS { ?v :y ?z }",
