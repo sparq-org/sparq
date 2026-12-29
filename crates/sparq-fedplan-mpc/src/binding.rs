@@ -7,61 +7,50 @@
 //!
 //! # What this module delivers, and what it deliberately does NOT
 //!
-//! C-A is discharged, per §4.4, by binding the produced plan to the **eventual collaborative
-//! proof**, so that a dropped or mis-routed source makes the proof *fail to verify*. That proof
-//! does not exist: [`sparq_mpc::proof::CollaborativeProof`] is an honest
-//! `MpcError::NotYetImplemented` stub, and the external accredited-cryptographer audit
-//! (`sq-qhy4`) plus the collaborative-coZK re-audit (`sq-9hrn`) are both pending. **So the
-//! soundness half of Phase 5 is NOT delivered here and this module makes NO soundness claim.**
-//!
-//! What *is* deliverable ahead of those gates — and is all this module does — is the
-//! **canonicalisation** half, exactly mirroring the precedent `sparq-mpc`'s
-//! [`federated_binding`](sparq_mpc::federated_binding) set for the M4-v1 freshness binding
-//! (`sq-34ml`: *scoping + layout only, still hard-gated on the ZK foundation*):
+//! §9.1 splits the binding into a signed step and a proof step. This module holds the parts that
+//! both need, and refuses the proof step:
 //!
 //! 1. [`commit_plan`] reduces the produced plan — the Phase-2 per-pattern source assignment, the
-//!    Phase-3 per-operator disclosed/hidden route, and the Phase-4 declared participation set —
-//!    to a deterministic, domain-separated [`PlanCommitment`] whose [`PlanCommitment::plan_digest`]
-//!    is a single [`FieldWord`], i.e. a value shaped to be carried verbatim as a **public input**
-//!    once a collaborative proof exists to carry it.
+//!    Phase-3 per-operator disclosed/hidden route with the predicates each operator reads, and the
+//!    Phase-4 declared participation set — to a deterministic, domain-separated [`PlanCommitment`]
+//!    whose [`PlanCommitment::plan_digest`] is a single [`FieldWord`].
 //! 2. [`revalidate_plan`] compares a *claimed* commitment against an *independently recomputed*
 //!    one and **fails closed**, reporting a structured [`PlanDivergence`] list that names the
 //!    dropped source / re-routed operator rather than a bare digest mismatch.
-//! 3. [`bind_plan_to_proof`] — the step that would actually discharge C-A — carries its real
-//!    signature and returns [`SeamError::Deferred`], naming every gate it waits on. It fabricates
-//!    nothing and never panics.
+//! 3. [`bind_plan_to_proof`] is the proof step (§8 Phase 5c). It returns [`SeamError::Deferred`],
+//!    naming every gate it waits on: [`sparq_mpc::proof::CollaborativeProof`] is an honest
+//!    `MpcError::NotYetImplemented` stub, and the external accredited-cryptographer audit
+//!    (`sq-qhy4`) and the collaborative-coZK re-audit (`sq-9hrn`) are both pending.
 //!
-//! # The honest limit of the out-of-circuit check (read this before relying on it)
+//! The signed step is [`crate::signed_plan`]: every holder and the verifier recompute the plan and
+//! put its digest into the signed run terms. Without a proof there is **no soundness claim** here
+//! or there.
 //!
-//! [`revalidate_plan`] is a **transcript-integrity and canonicality** check, **not** a soundness
-//! mechanism, and on its own it defends against **nothing a malicious planner does**. The planner
-//! computes the plan *and* its commitment, so a planner that drops a source can simply commit to
-//! the plan it actually ran; the digests then agree and the check passes. It catches *accidental*
-//! divergence — a plan mutated between ratification and execution, a verifier and planner that
-//! disagree about what was selected, a transport that reordered or truncated the plan — which is
-//! genuinely useful, but it is the *weak* half of C-A.
+//! # The honest limit of the comparison (read this before relying on it)
 //!
-//! The check becomes load-bearing **only** when [`PlanCommitment::plan_digest`] is a public input
-//! the collaborative proof is computed over, so that the verifier recomputes the commitment from
-//! *independently attested* sources and a divergence is a **proof-verification failure** rather
-//! than a self-consistent story. That is [`bind_plan_to_proof`], and it is deferred. Until it
-//! lands **and** the audits clear, do NOT present anything here as providing soundness.
+//! [`revalidate_plan`] on its own defends against **nothing a malicious planner does**. The
+//! planner computes the plan *and* its commitment, so a planner that drops a source can commit to
+//! the plan it ran, and a caller that compares this commitment with one from the same planner
+//! learns nothing. The comparison means something only to a party that recomputed `observed`
+//! itself, from the query and descriptors it trusts. [`accept_plan`](crate::accept_plan) does
+//! that.
 //!
-//! Where the binding ultimately attaches is design-record **§9 Q3, still OPEN**. The
-//! [`bind_plan_to_proof`] signature names [`sparq_mpc::FederatedStatement`] as the *proposed*
-//! attachment point (its public-input layout already carries the analogous `query_digest` and
-//! `key_set_digest` words) — a proposal for the maintainer, not a decision, and it may change
-//! when the proof's shape is known.
+//! Even then, agreement on a plan does not show that anyone followed it, or that the descriptors
+//! are true. Only a proof about the answer could, and none exists.
 //!
 //! # Leakage
 //!
 //! A [`PlanCommitment`] carries **plan metadata only** — source ids, operator labels, operator
-//! classes and disclosed predicate ids — every one of which the Phase-4
-//! [`LeakageEnvelope`] already declares as disclosed by the plan. It
-//! carries **no** operand values, **no** result rows and **no** cardinalities, and it runs no MPC.
-//! It therefore widens the declared leakage envelope by nothing.
+//! classes and the predicate ids that operators read. It carries **no** operand values, **no**
+//! result rows and **no** cardinalities, and it runs no MPC.
 //!
-//! sq-1fo4 — Phase 5, canonicalisation half only; the soundness half stays audit-gated.
+//! It says more than the Phase-4 [`LeakageEnvelope`]: it names the predicates that *hidden*
+//! operators read ([`CommittedOperator::hidden_operands`]), which the envelope leaves out. The
+//! query text names them too, so a party that has the query learns nothing new. **Do not give the
+//! commitment to anyone who may not see the query.** That holds for the digests as well. They are
+//! not randomised, so an outsider who guesses a plan can test the guess.
+//!
+//! sq-1fo4; #4853 for the hidden operands and the signed step.
 
 use std::collections::BTreeSet;
 
@@ -69,6 +58,8 @@ use sparq_mpc::backend::OperatorClass;
 use sparq_mpc::pipeline::Routing;
 use sparq_mpc::{FederatedStatement, FieldWord};
 
+use crate::envelope::operand_disclosure_label;
+use crate::routing::{validate_operands, QueryOperator};
 use crate::seam::{LeakageEnvelope, PrivateRouting, SeamError, SeamPhase};
 use crate::selection::SelectedPrivateSources;
 
@@ -77,21 +68,24 @@ use crate::selection::SelectedPrivateSources;
 /// Follows the estate's `sparq-*/purpose/version\0` domain-separation convention (compare
 /// [`sparq_mpc::FRESHNESS_DOMAIN_TAG`]), so a plan digest can never collide with a digest drawn
 /// for another purpose under the same hash.
-pub const PLAN_DOMAIN_TAG: &[u8] = b"sparq-fedplan-mpc/plan-binding/v1\0";
+///
+/// Version 2, like [`ROUTING_DOMAIN_TAG`]: the plan also covers the operands of hidden operators.
+/// The tag keeps digests of the two versions apart.
+pub const PLAN_DOMAIN_TAG: &[u8] = b"sparq-fedplan-mpc/plan-binding/v2\0";
 /// Domain tag for the Phase-2 per-pattern source-assignment digest
 /// ([`PlanCommitment::selection_digest`]).
 pub const SELECTION_DOMAIN_TAG: &[u8] = b"sparq-fedplan-mpc/plan-binding/selection/v1\0";
 /// Domain tag for the Phase-3 per-operator routing digest ([`PlanCommitment::routing_digest`]).
-pub const ROUTING_DOMAIN_TAG: &[u8] = b"sparq-fedplan-mpc/plan-binding/routing/v1\0";
+pub const ROUTING_DOMAIN_TAG: &[u8] = b"sparq-fedplan-mpc/plan-binding/routing/v2\0";
 /// Domain tag for the Phase-4 participation-set digest ([`PlanCommitment::participation_digest`]).
 pub const PARTICIPATION_DOMAIN_TAG: &[u8] = b"sparq-fedplan-mpc/plan-binding/participation/v1\0";
 
-/// The gates Phase 5's soundness half waits on. Carried verbatim in the
+/// The gates that Phase 5c, the binding in a proof, waits on. Carried verbatim in the
 /// [`SeamError::Deferred`] returned by [`bind_plan_to_proof`] so the refusal is auditable at the
 /// call site rather than only in a doc-comment.
 const PLAN_BINDING_GATED_ON: &str = "sparq-mpc::proof::CollaborativeProof (still \
      MpcError::NotYetImplemented) + external accredited-cryptographer audit sq-qhy4 + \
-     collaborative-coZK re-audit sq-9hrn; the attachment point is design record §9 Q3, still open";
+     collaborative-coZK re-audit sq-9hrn; design record §9.1 says what such a proof must show";
 
 /// One pattern's committed source assignment: *which sources the plan says answer this pattern*.
 ///
@@ -124,13 +118,20 @@ pub struct CommittedOperator {
     /// For a disclosed operator, the predicate ids it reveals, ascending and duplicate-free.
     /// Empty for a hidden operator.
     pub disclosed_operands: Vec<String>,
+    /// For a hidden operator, the predicate ids it reads under MPC, ascending and duplicate-free.
+    /// Empty for a disclosed operator. The leakage envelope does not declare these (module docs,
+    /// "Leakage").
+    ///
+    /// This is a set, so it does not say in which role an operator reads a predicate: `a < b` and
+    /// `b < a` give the same one. The query text says it, and the run terms cover that too.
+    pub hidden_operands: Vec<String>,
 }
 
 /// A deterministic, domain-separated commitment to the plan an **untrusted** planner produced.
 ///
 /// Built only by [`commit_plan`]. The digests are shaped as [`FieldWord`]s — the estate's
-/// public-input word — so [`plan_digest`](Self::plan_digest) can be carried verbatim into a proof
-/// statement once one exists. **The commitment by itself provides no soundness**; see the module
+/// public-input word — and the signed run terms cover [`plan_digest`](Self::plan_digest)
+/// ([`crate::signed_plan`]). **The commitment by itself provides no soundness**; see the module
 /// docs for the honest limit.
 ///
 /// # What is deliberately NOT committed
@@ -171,8 +172,8 @@ impl PlanCommitment {
         self.participation_digest
     }
 
-    /// The overall plan digest — the domain-separated fold of the three component digests, and
-    /// the single word that would become a public input under [`bind_plan_to_proof`].
+    /// The overall plan digest — the domain-separated fold of the three component digests. In a
+    /// signed run it is a public parameter of the query digest ([`crate::signed_plan`]).
     pub fn plan_digest(&self) -> FieldWord {
         self.plan_digest
     }
@@ -255,6 +256,18 @@ pub enum PlanDivergence {
         /// The recomputed disclosed operands.
         observed: Vec<String>,
     },
+    /// The hidden operator at this index reads a different set of predicates. Also reported when
+    /// the operator changed side, because a disclosed one has no hidden operands.
+    HiddenOperandsChanged {
+        /// The operator index.
+        index: usize,
+        /// The operator label (from the claimed commitment).
+        operator: String,
+        /// The predicates that the claimed plan reads.
+        claimed: Vec<String>,
+        /// The predicates that the recomputed plan reads.
+        observed: Vec<String>,
+    },
     /// The declared participation set differs.
     ParticipationChanged {
         /// Source ids claimed as participating that the recomputed plan omits.
@@ -292,7 +305,7 @@ impl PlanRevalidation {
 }
 
 /// Length-prefix an arity as a big-endian `u64` part.
-fn arity(n: usize) -> Vec<u8> {
+pub(crate) fn arity(n: usize) -> Vec<u8> {
     (n as u64).to_be_bytes().to_vec()
 }
 
@@ -309,18 +322,18 @@ fn class_code(class: OperatorClass) -> u8 {
 /// Digest `parts` under `tag`. [`FieldWord::digest`] length-prefixes each part, and every
 /// variable-arity run below is preceded by its explicit count, so no two distinct plans share a
 /// pre-image by concatenation ambiguity.
-fn digest_parts(tag: &[u8], parts: &[Vec<u8>]) -> FieldWord {
+pub(crate) fn digest_parts(tag: &[u8], parts: &[Vec<u8>]) -> FieldWord {
     let refs: Vec<&[u8]> = parts.iter().map(|p| p.as_slice()).collect();
     FieldWord::digest(tag, &refs)
 }
 
 /// Commit to the plan an untrusted planner produced.
 ///
-/// Takes the Phase-2 selection, the Phase-3 routing and the Phase-4 leakage envelope — the three
-/// artefacts that *are* the plan — and reduces them to a canonical [`PlanCommitment`]. The result
-/// is deterministic: it depends on the plan's **content**, never on the planner's enumeration
-/// order (per-pattern source lists and disclosed-operand lists are sorted; patterns are ordered by
-/// index).
+/// Takes the Phase-2 selection, the operators, the Phase-3 routing and the Phase-4 leakage
+/// envelope — the artefacts that *are* the plan — and reduces them to a canonical
+/// [`PlanCommitment`]. The result is deterministic: it depends on the plan's **content**, never on
+/// the planner's enumeration order (per-pattern source lists and operand lists are sorted;
+/// patterns are ordered by index).
 ///
 /// This performs **no** MPC, opens nothing, verifies nothing cryptographic, and makes **no**
 /// soundness or privacy claim — it is a canonical encoding. See the module docs.
@@ -334,10 +347,12 @@ fn digest_parts(tag: &[u8], parts: &[Vec<u8>]) -> FieldWord {
 ///   out-of-range — the commitment would otherwise silently reorder or drop a pattern);
 /// * a pattern lists the same source id twice (it is ambiguous whether the plan intends one
 ///   contribution or two);
-/// * `routing` and `envelope` disagree — different operator counts, a label mismatch at some
-///   index, a disclose/hide disagreement, or a hidden operator whose routed class differs from the
-///   class the envelope declares. Committing to either side of a disagreement would bind a plan
-///   that no phase actually produced;
+/// * `operators`, `routing` and `envelope` disagree — different operator counts, a label or class
+///   mismatch at some index, a disclose/hide disagreement, or a disclosed operator whose declared
+///   operands are not the ones it reads. Committing to either side of a disagreement would bind a
+///   plan that no phase actually produced;
+/// * an operand names no predicate, or the reserved label
+///   [`ANONYMOUS_GLOBAL_IRI`](crate::ANONYMOUS_GLOBAL_IRI);
 /// * the envelope declares a **hidden** operator with a non-empty `disclosed_operands` list. A
 ///   hidden operator runs under MPC and discloses nothing, so such an envelope contradicts its own
 ///   leakage statement;
@@ -348,11 +363,12 @@ fn digest_parts(tag: &[u8], parts: &[Vec<u8>]) -> FieldWord {
 ///   phase produced.
 pub fn commit_plan(
     selected: &SelectedPrivateSources,
+    operators: &[QueryOperator],
     routing: &PrivateRouting,
     envelope: &LeakageEnvelope,
 ) -> Result<PlanCommitment, SeamError> {
     let patterns = commit_patterns(selected)?;
-    let operators = commit_operators(routing, envelope)?;
+    let operators = commit_operators(operators, routing, envelope)?;
 
     // Ascending + duplicate-free via the BTreeSet: the commitment binds the participation SET,
     // never the order the envelope happened to list it in.
@@ -397,9 +413,11 @@ pub fn commit_plan(
         routing_parts.push(op.operator.as_bytes().to_vec());
         routing_parts.push(vec![class_code(op.class)]);
         routing_parts.push(vec![u8::from(op.disclosed)]);
-        routing_parts.push(arity(op.disclosed_operands.len()));
-        for operand in &op.disclosed_operands {
-            routing_parts.push(operand.as_bytes().to_vec());
+        for operands in [&op.disclosed_operands, &op.hidden_operands] {
+            routing_parts.push(arity(operands.len()));
+            for operand in operands {
+                routing_parts.push(operand.as_bytes().to_vec());
+            }
         }
     }
     let routing_digest = digest_parts(ROUTING_DOMAIN_TAG, &routing_parts);
@@ -465,27 +483,42 @@ fn commit_patterns(selected: &SelectedPrivateSources) -> Result<Vec<CommittedPat
     Ok(patterns)
 }
 
-/// Cross-check the Phase-3 routing against the Phase-4 envelope and fold them into
+/// Cross-check the operators, the Phase-3 routing and the Phase-4 envelope and fold them into
 /// [`CommittedOperator`]s, failing closed on any disagreement.
 fn commit_operators(
+    operators: &[QueryOperator],
     routing: &PrivateRouting,
     envelope: &LeakageEnvelope,
 ) -> Result<Vec<CommittedOperator>, SeamError> {
-    if routing.routing.len() != envelope.operators.len() {
+    validate_operands(operators, SeamPhase::PlanBinding)?;
+    if routing.routing.len() != envelope.operators.len() || routing.routing.len() != operators.len()
+    {
         return Err(SeamError::DescriptorMismatch {
             phase: SeamPhase::PlanBinding,
             source_id: String::new(),
-            detail: "routing and leakage envelope disagree on the operator count",
+            detail: "operators, routing and leakage envelope disagree on the operator count",
         });
     }
 
-    let mut operators = Vec::with_capacity(routing.routing.len());
-    for (routed, declared) in routing.routing.iter().zip(&envelope.operators) {
-        if routed.operator != declared.operator {
+    let mut committed = Vec::with_capacity(operators.len());
+    for ((routed, declared), op) in routing
+        .routing
+        .iter()
+        .zip(&envelope.operators)
+        .zip(operators)
+    {
+        if routed.operator != declared.operator || routed.operator != op.operator {
             return Err(SeamError::DescriptorMismatch {
                 phase: SeamPhase::PlanBinding,
                 source_id: String::new(),
-                detail: "routing and leakage envelope disagree on an operator label",
+                detail: "operators, routing and leakage envelope disagree on an operator label",
+            });
+        }
+        if declared.class != op.class {
+            return Err(SeamError::DescriptorMismatch {
+                phase: SeamPhase::PlanBinding,
+                source_id: String::new(),
+                detail: "operators and leakage envelope disagree on an operator's class",
             });
         }
         let routed_disclosed = matches!(routed.routing, Routing::Disclosed);
@@ -493,7 +526,8 @@ fn commit_operators(
             return Err(SeamError::DescriptorMismatch {
                 phase: SeamPhase::PlanBinding,
                 source_id: String::new(),
-                detail: "routing and leakage envelope disagree on an operator's disclose/hide route",
+                detail:
+                    "routing and leakage envelope disagree on an operator's disclose/hide route",
             });
         }
         if let Routing::Hidden(class) = routed.routing {
@@ -517,21 +551,31 @@ fn commit_operators(
                 detail: "the leakage envelope lists disclosed operands for a HIDDEN operator",
             });
         }
-        let disclosed_operands: Vec<String> = declared
-            .disclosed_operands
-            .iter()
-            .cloned()
-            .collect::<BTreeSet<String>>()
-            .into_iter()
-            .collect();
-        operators.push(CommittedOperator {
-            operator: routed.operator.clone(),
-            class: declared.class,
+        let read: BTreeSet<String> = op.operands.iter().map(operand_disclosure_label).collect();
+        let listed: BTreeSet<&String> = declared.disclosed_operands.iter().collect();
+        if declared.disclosed && !listed.into_iter().eq(&read) {
+            return Err(SeamError::DescriptorMismatch {
+                phase: SeamPhase::PlanBinding,
+                source_id: String::new(),
+                detail:
+                    "the leakage envelope does not list the operands a disclosed operator reads",
+            });
+        }
+        let read: Vec<String> = read.into_iter().collect();
+        let (disclosed_operands, hidden_operands) = if declared.disclosed {
+            (read, Vec::new())
+        } else {
+            (Vec::new(), read)
+        };
+        committed.push(CommittedOperator {
+            operator: op.operator.clone(),
+            class: op.class,
             disclosed: declared.disclosed,
             disclosed_operands,
+            hidden_operands,
         });
     }
-    Ok(operators)
+    Ok(committed)
 }
 
 /// Re-validate an **independently recomputed** plan against the planner's **claimed** commitment,
@@ -551,9 +595,10 @@ fn commit_operators(
 ///
 /// # This is not a soundness check
 ///
-/// A malicious planner computes both the plan and its commitment, so it can always publish a
-/// commitment to the plan it actually ran and pass this check. Only the deferred
-/// [`bind_plan_to_proof`] makes divergence a *proof-verification* failure. See the module docs.
+/// `observed` must come from the caller's own computation. If it comes from the planner, a
+/// planner that dropped a source passes, because it can commit to the plan it actually ran. And a
+/// plan that matches can still be executed wrongly. See the module docs, and
+/// [`accept_plan`](crate::accept_plan) for the check that recomputes the plan.
 pub fn revalidate_plan(claimed: &PlanCommitment, observed: &PlanCommitment) -> PlanRevalidation {
     let mut divergences = Vec::new();
 
@@ -603,8 +648,11 @@ pub fn revalidate_plan(claimed: &PlanCommitment, observed: &PlanCommitment) -> P
     // a count mismatch IS the full description of the tail ("operators n..m are absent"), and
     // `OperatorArity` above names both counts. The pairwise walk below therefore covers only the
     // common prefix by design; the truncation is not a silent one.
-    for (index, (claimed_op, observed_op)) in
-        claimed.operators.iter().zip(&observed.operators).enumerate()
+    for (index, (claimed_op, observed_op)) in claimed
+        .operators
+        .iter()
+        .zip(&observed.operators)
+        .enumerate()
     {
         if claimed_op.operator != observed_op.operator {
             divergences.push(PlanDivergence::OperatorRelabelled {
@@ -633,6 +681,14 @@ pub fn revalidate_plan(claimed: &PlanCommitment, observed: &PlanCommitment) -> P
                 operator: claimed_op.operator.clone(),
                 claimed: claimed_op.disclosed_operands.clone(),
                 observed: observed_op.disclosed_operands.clone(),
+            });
+        }
+        if claimed_op.hidden_operands != observed_op.hidden_operands {
+            divergences.push(PlanDivergence::HiddenOperandsChanged {
+                index,
+                operator: claimed_op.operator.clone(),
+                claimed: claimed_op.hidden_operands.clone(),
+                observed: observed_op.hidden_operands.clone(),
             });
         }
     }
@@ -665,11 +721,10 @@ pub fn revalidate_plan(claimed: &PlanCommitment, observed: &PlanCommitment) -> P
     }
 }
 
-/// **Deferred (Phase 5's soundness half).** Bind a [`PlanCommitment`] into the collaborative
-/// proof's public inputs, so that a dropped or mis-routed source yields a **verification
-/// failure** rather than a forged accept (constraint C-A).
+/// **Deferred (Phase 5c).** Tie a [`PlanCommitment`] to the public inputs of a collaborative
+/// proof.
 ///
-/// This is the step that would actually discharge C-A, and it cannot be built yet: there is no
+/// It cannot be built yet: there is no
 /// collaborative proof to bind to ([`sparq_mpc::proof::CollaborativeProof`] is an honest
 /// `MpcError::NotYetImplemented` stub), and the audits that would have to clear any such claim —
 /// the external accredited-cryptographer sign-off (`sq-qhy4`) and the collaborative-coZK
@@ -679,11 +734,12 @@ pub fn revalidate_plan(claimed: &PlanCommitment, observed: &PlanCommitment) -> P
 /// it returns [`SeamError::Deferred`] naming every gate. It fabricates no binding, performs no
 /// MPC, and never panics.
 ///
-/// `statement` names [`FederatedStatement`] as the **proposed** attachment point — its M4-v1
-/// public-input layout already carries the analogous `query_digest` / `key_set_digest` words, so a
-/// plan word would sit naturally beside them. Design record **§9 Q3 is still OPEN**: this is a
-/// proposal for the maintainer, not a settled decision, and the signature may change once the
-/// proof's shape is known. Both parameters are therefore unused today.
+/// Design record §9.1 decides what it will do: compare the query digest that the caller
+/// recomputes, which covers the plan ([`crate::signed_plan`]), with the `query_digest` word that
+/// [`FederatedStatement`] already has. The statement gets no new word. Such a proof discharges C-A
+/// only if it shows that the result answers the query over the graphs of *every* holder on the
+/// roster. "The result follows from this plan" would be too weak, because the plan may have
+/// dropped a source. Both parameters are unused today, and the signature may change.
 ///
 /// # Errors
 ///
@@ -791,7 +847,7 @@ mod tests {
         let ops = four_flatmates_operators();
         let routing = route_operators(&selected, &privacy, &ops, RoutingPolicy::Default).unwrap();
         let envelope = assemble_leakage_envelope(&routing, &ops, &selected).unwrap();
-        commit_plan(&selected, &routing, &envelope).unwrap()
+        commit_plan(&selected, &ops, &routing, &envelope).unwrap()
     }
 
     /// The REAL Phase-2 → Phase-3 → Phase-4 pipeline over the given source ids, committed.
@@ -803,7 +859,7 @@ mod tests {
         let ops = four_flatmates_operators();
         let routing = route_operators(&selected, &privacy, &ops, RoutingPolicy::Default).unwrap();
         let envelope = assemble_leakage_envelope(&routing, &ops, &selected).unwrap();
-        commit_plan(&selected, &routing, &envelope).unwrap()
+        commit_plan(&selected, &ops, &routing, &envelope).unwrap()
     }
 
     // ── Canonicalisation ────────────────────────────────────────────────────────────────
@@ -817,6 +873,22 @@ mod tests {
         assert_eq!(first.plan_digest(), second.plan_digest());
         assert_eq!(first, second);
         assert!(revalidate_plan(&first, &second).is_bound());
+    }
+
+    /// Computed with an independent script from the layout: a list is preceded by its length, and
+    /// an operator is its label, class code, disclosed flag, disclosed and hidden operands.
+    #[test]
+    fn the_plan_digest_has_a_known_answer() {
+        let digest = plan_over(&["http://a/", "http://b/"]).plan_digest();
+        let hex: String = digest
+            .as_be_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            hex,
+            "00a57569ba639eb4f412092e1b9ab3833f78703b038324cb8334d295ecd952a1"
+        );
     }
 
     /// The digest binds plan CONTENT, not the planner's enumeration order: presenting the same two
@@ -859,7 +931,10 @@ mod tests {
 
         assert_ne!(claimed.plan_digest(), observed.plan_digest());
         let outcome = revalidate_plan(&claimed, &observed);
-        assert!(!outcome.is_bound(), "a dropped source must NOT read as bound");
+        assert!(
+            !outcome.is_bound(),
+            "a dropped source must NOT read as bound"
+        );
 
         let PlanRevalidation::Diverged(divergences) = outcome else {
             panic!("expected divergence");
@@ -934,6 +1009,74 @@ mod tests {
             .any(|d| matches!(d, PlanDivergence::DisclosedOperandsChanged { .. })));
     }
 
+    /// A hidden operator that reads another predicate gives another plan, and the difference is
+    /// named. The route, the class, the label and the envelope are all the same.
+    #[test]
+    fn a_changed_operand_of_a_hidden_operator_diverges_and_is_named() {
+        const BONUS: &str = "http://ex/bonus";
+        let (selected, routing, envelope) = two_flatmate_plan_parts();
+        let ops = four_flatmates_operators();
+        let mut other_ops = ops.clone();
+        other_ops[1].operands = vec![Operand::Predicate(BONUS.to_string())];
+        let observed = commit_plan(&selected, &ops, &routing, &envelope).unwrap();
+        let claimed = commit_plan(&selected, &other_ops, &routing, &envelope).unwrap();
+
+        assert_ne!(claimed.plan_digest(), observed.plan_digest());
+        assert_eq!(
+            revalidate_plan(&claimed, &observed),
+            PlanRevalidation::Diverged(vec![PlanDivergence::HiddenOperandsChanged {
+                index: 1,
+                operator: "salary-cumulative-sum".to_string(),
+                claimed: vec![BONUS.to_string()],
+                observed: vec![SALARY.to_string()],
+            }])
+        );
+        // Order and repetition of the operands are not part of the plan.
+        let read = |predicates: &[&str]| {
+            let mut ops = ops.clone();
+            ops[1].operands = predicates
+                .iter()
+                .map(|p| Operand::Predicate(p.to_string()))
+                .collect();
+            commit_plan(&selected, &ops, &routing, &envelope)
+                .unwrap()
+                .plan_digest()
+        };
+        assert_eq!(read(&[SALARY, BONUS]), read(&[BONUS, SALARY, BONUS]));
+        assert_ne!(read(&[SALARY, BONUS]), read(&[SALARY]));
+    }
+
+    /// `commit_plan` refuses operators that are not the ones the envelope was made from.
+    #[test]
+    fn operators_that_disagree_with_the_envelope_are_refused() {
+        let (selected, routing, envelope) = two_flatmate_plan_parts();
+        let ops = four_flatmates_operators();
+        type Change = fn(&mut Vec<QueryOperator>);
+        let changes: [(Change, &str); 5] = [
+            (|ops| drop(ops.pop()), "operator count"),
+            (|ops| ops[1].operator.push('!'), "operator label"),
+            (|ops| ops[1].class = OperatorClass::Comparison, "class"),
+            (
+                |ops| ops[0].operands.push(Operand::Predicate(SALARY.to_string())),
+                "does not list the operands",
+            ),
+            (
+                |ops| ops[1].operands = vec![Operand::Predicate(String::new())],
+                "predicate id is empty",
+            ),
+        ];
+        for (change, reason) in changes {
+            let mut ops = ops.clone();
+            change(&mut ops);
+            let refused = commit_plan(&selected, &ops, &routing, &envelope);
+            assert!(
+                matches!(&refused, Err(SeamError::DescriptorMismatch { phase: SeamPhase::PlanBinding, detail, .. })
+                    if detail.contains(reason)),
+                "{reason}: {refused:?}"
+            );
+        }
+    }
+
     /// Fail-closed: a plan whose structured fields agree but whose digest does not must STILL
     /// report divergence. `Bound` may never be returned on a digest mismatch.
     #[test]
@@ -966,7 +1109,7 @@ mod tests {
         // The envelope now claims a disclose route the Phase-3 routing did not take.
         envelope.operators[1].disclosed = true;
 
-        let err = commit_plan(&selected, &routing, &envelope)
+        let err = commit_plan(&selected, &ops, &routing, &envelope)
             .expect_err("a routing/envelope disagreement must be refused");
         assert!(matches!(
             err,
@@ -988,7 +1131,7 @@ mod tests {
         let mut envelope = assemble_leakage_envelope(&routing, &ops, &selected).unwrap();
         envelope.operators.truncate(1);
 
-        assert!(commit_plan(&selected, &routing, &envelope).is_err());
+        assert!(commit_plan(&selected, &ops, &routing, &envelope).is_err());
     }
 
     /// The REAL pipeline over two flatmates, returned unassembled so a test can MUTATE the
@@ -1018,7 +1161,7 @@ mod tests {
             .participating_sources
             .retain(|id| id != "http://b/");
 
-        let err = commit_plan(&selected, &routing, &envelope)
+        let err = commit_plan(&selected, &four_flatmates_operators(), &routing, &envelope)
             .expect_err("an omitted participant must be refused");
         match err {
             SeamError::DescriptorMismatch {
@@ -1041,7 +1184,7 @@ mod tests {
             .participating_sources
             .push("http://unrelated/".to_string());
 
-        let err = commit_plan(&selected, &routing, &envelope)
+        let err = commit_plan(&selected, &four_flatmates_operators(), &routing, &envelope)
             .expect_err("an extra participant must be refused");
         match err {
             SeamError::DescriptorMismatch {
@@ -1069,7 +1212,7 @@ mod tests {
         // The envelope now claims the hidden salary aggregate reveals the salary predicate.
         envelope.operators[1].disclosed_operands = vec![SALARY.to_string()];
 
-        let err = commit_plan(&selected, &routing, &envelope)
+        let err = commit_plan(&selected, &four_flatmates_operators(), &routing, &envelope)
             .expect_err("a hidden operator carrying disclosed operands must be refused");
         assert!(matches!(
             err,

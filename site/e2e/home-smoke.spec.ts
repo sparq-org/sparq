@@ -10,13 +10,14 @@
 // regression net (issue #835's standing ask: "unexpected bugs get introduced").
 //
 // NO WASM NEEDED. The hero + nav are server-rendered shell — they paint without the wasm engine,
-// so this spec runs on EVERY lane (including the light site-e2e CI lane that builds no wasm
+// so this spec runs on EVERY lane (and locally without a wasm
 // bundle). The in-tab hero runner below the fold is its own (wasm-gated) concern, covered by
 // home-runner.spec.ts; here we only assert the shell boots clean.
 //
 // It is a CORRECTNESS smoke test, not a benchmark: it asserts the DOM + console, never a
 // wall-clock threshold (timings on a work-box / CI runner are non-canonical).
 import { test, expect, type Page, type ConsoleMessage } from "@playwright/test";
+import { waitForCoiReload } from "./support";
 
 // Empty relative route → resolves to the baseURL's `/sparq/` basePath (the home page).
 const ROUTE = "";
@@ -34,7 +35,7 @@ const BENIGN_RESOURCE_404 = /Failed to load resource:.*\b404\b/i;
 
 /**
  * Collect every REAL `console.error` / `pageerror` the page emits — minus the benign
- * optional-wasm-bundle 404 that the light CI lane produces by design — so the test can assert
+ * optional-wasm-bundle 404 that a local run without one produces by design — so the test can assert
  * the shell booted clean.
  */
 function trackConsoleErrors(page: Page): string[] {
@@ -42,7 +43,7 @@ function trackConsoleErrors(page: Page): string[] {
   page.on("console", (msg: ConsoleMessage) => {
     if (msg.type() !== "error") return;
     const text = msg.text();
-    if (BENIGN_RESOURCE_404.test(text)) return; // optional wasm bundle absent on the light lane
+    if (BENIGN_RESOURCE_404.test(text)) return; // optional wasm bundle absent locally
     errors.push(text);
   });
   // A real JS throw (never a network 404) — always load-bearing, never filtered.
@@ -51,21 +52,16 @@ function trackConsoleErrors(page: Page): string[] {
 }
 
 // The site ships the coi-serviceworker shim which reloads the tab ONCE on a fresh visit. That
-// one-time reload tears down a pending render, so wait until the SW is CONTROLLING the page (the
-// deterministic signal the reload has already fired and won't fire again) before asserting.
+// one-time reload tears down a pending render, so wait until it is over before asserting.
 //
 // We deliberately do NOT wait for `networkidle` here (unlike the lighter site-nav specs): the
 // home route eagerly mounts the in-tab REPL, whose wasm pre-warm fetch RETRIES when the bundle is
-// absent (the light CI lane), so the network never goes idle and a `networkidle` wait would hang
-// to the test timeout. The deterministic SW-controller signal plus the explicit element waits in
+// absent, so the network never goes idle and a `networkidle` wait would hang
+// to the test timeout. That deterministic signal plus the explicit element waits in
 // the test body are sufficient — and `.catch` keeps it working if the SW never registers.
 async function gotoSettled(page: Page, route: string): Promise<void> {
   await page.goto(route, { waitUntil: "domcontentloaded" });
-  await page
-    .waitForFunction(() => navigator.serviceWorker?.controller != null, undefined, {
-      timeout: 10_000,
-    })
-    .catch(() => {});
+  await waitForCoiReload(page);
 }
 
 test("the home route renders the hero headline and the primary nav with no console errors", async ({
