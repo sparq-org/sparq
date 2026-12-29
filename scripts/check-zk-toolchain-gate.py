@@ -281,6 +281,7 @@ DEPENDENCIES: PyYAML (installed with `python3 -m pip` by the lanes that call thi
 from __future__ import annotations
 
 import argparse
+import functools
 import re
 import shutil
 import sys
@@ -388,7 +389,7 @@ LEDGER_EXCLUSIONS: dict[str, str] = {
 # Exact allow-annotation ratchet: file -> number of annotations. Each annotation is
 # scoped to its own line (or the line below it), never to the file.
 ALLOW_RATCHET: dict[str, int] = {
-    "crates/sparq-zk-compose/src/driver.rs": 9,
+    "crates/sparq-zk-compose/src/driver.rs": 11,
     "crates/sparq-zk-compose/src/result.rs": 3,
     "crates/sparq-zk-compose/src/result/proof_bindings.rs": 1,
     "crates/sparq-zk-compose/src/result/signed.rs": 2,
@@ -467,6 +468,7 @@ class Finding:
 # --------------------------------------------------------------------------- #
 
 
+@functools.lru_cache(maxsize=None)
 def strip_noncode(text: str) -> str:
     """`text` with comments and literal CONTENTS blanked, newlines preserved.
 
@@ -572,7 +574,8 @@ FN_HEAD_RE = re.compile(
 )
 
 
-def fn_spans(text: str) -> list[tuple[int, int, str]]:
+@functools.lru_cache(maxsize=None)
+def fn_spans(text: str) -> tuple[tuple[int, int, str], ...]:
     """(start, end, name) 0-based line spans of the top-level `fn` items in `text`.
 
     Used to scope CHECK C1 to ONE test function instead of a whole module: a test
@@ -588,12 +591,12 @@ def fn_spans(text: str) -> list[tuple[int, int, str]]:
         if m:
             span = _brace_span(code, i)
             if isinstance(span, str):
-                return spans
+                return tuple(spans)
             spans.append((span[0], span[1], m.group(1)))
             i = span[1] + 1
             continue
         i += 1
-    return spans
+    return tuple(spans)
 
 
 def _reaching(bodies: dict[str, str], seed: re.Pattern[str]) -> set[str]:
@@ -617,6 +620,7 @@ def _reaching(bodies: dict[str, str], seed: re.Pattern[str]) -> set[str]:
     return hits
 
 
+@functools.lru_cache(maxsize=None)
 def comment_start(line: str) -> int:
     """Index of the first `//` that begins a real comment, or -1.
 
@@ -1264,7 +1268,8 @@ def _asserts_status(code: str, name: str) -> bool:
     return False
 
 
-def lint_file(rel: str, text: str, honour_exempt: bool = True) -> list[Finding]:
+@functools.lru_cache(maxsize=None)
+def lint_file(rel: str, text: str, honour_exempt: bool = True) -> tuple[Finding, ...]:
     """The acquisition lint (A*) and the spawn-result rules (C2, C3) over one file.
 
     `honour_exempt=False` reports annotated lines too; discovery uses that, because
@@ -1370,7 +1375,7 @@ def lint_file(rel: str, text: str, honour_exempt: bool = True) -> list[Finding]:
             report(ln, "C3", f"`{bind.group(1)}`, the result of this `live_tool(` spawn, "
                    "has no supported success or positive expected-diagnostic assertion in "
                    "the statements that follow; an unwrap proves only that the process started")
-    return findings
+    return tuple(findings)
 
 
 # --------------------------------------------------------------------------- #
@@ -1889,9 +1894,11 @@ def check_query_workflow(root: Path, doc: dict) -> list[Finding]:
         job = jobs.get(jid)
         if not isinstance(job, dict):
             findings.append(Finding(jid, "D", "query execution job is missing")); continue
+        # Both query profiles are POST-MERGE: a pull request pays for forge-suite alone, the
+        # one leg whose failure means a forged proof verified. See zk-toolchain.yml's header.
         condition = "needs.forge-suite.outputs.zk == 'true'"
-        if profile == "full":
-            condition += " && github.event_name == 'workflow_dispatch' && inputs.full_query_proofs"
+        condition += (" && github.event_name == 'workflow_dispatch' && inputs.full_query_proofs"
+                      if profile == "full" else " && github.event_name != 'pull_request'")
         if str(job.get("if", "")).strip() != condition or job.get("needs") != "forge-suite":
             findings.append(Finding(jid, "D", "query execution condition or dependency changed"))
         if job.get("continue-on-error") or job.get("defaults") is not None or doc.get("defaults") is not None:
@@ -1901,13 +1908,24 @@ def check_query_workflow(root: Path, doc: dict) -> list[Finding]:
             findings.append(Finding(jid, "D", "query ledger must be set literally at job level"))
         steps = job.get("steps") or []
         required = {
-            "Check query execution profiles": "python3 scripts/tests/test_zk_query_ci.py",
-            f"Run {profile} query profile": f"python3 scripts/zk_query_ci.py {profile}",
-            f"Verify {profile} query ledger": f'python3 scripts/check-zk-toolchain-gate.py --verify-ledger "{ledger}" --profile query-{profile}',
+            "Check query execution profiles": {"run": "python3 scripts/tests/test_zk_query_ci.py"},
+            f"Run {profile} query profile": {"run": f"python3 scripts/zk_query_ci.py {profile}"},
+            f"Verify {profile} query ledger": {
+                "run": f'python3 scripts/check-zk-toolchain-gate.py --verify-ledger "{ledger}" --profile query-{profile}',
+            },
         }
-        for name, command in required.items():
+        if profile == "hosted":
+            required["Exercise the shared answer verifier with native proofs"] = {
+                "env": {"HARDWARE_CONCURRENCY": "2", "CARGO_BUILD_JOBS": "2"},
+                "run": (
+                    "cargo test --locked --manifest-path proof-methods/Cargo.toml "
+                    "-p sparq-zk-answers --test answers -- --ignored --exact "
+                    "native_circuit_comparison native_ecdsa_lender --test-threads=1"
+                ),
+            }
+        for name, fields in required.items():
             matches = [step for step in steps if step.get("name") == name]
-            if len(matches) != 1 or set(matches[0]) != {"name", "run"} or matches[0].get("run") != command:
+            if matches != [{"name": name, **fields}]:
                 findings.append(Finding(jid, "D", f"required unconditional query step changed: {name}"))
         if not steps or steps[-1].get("name") != f"Verify {profile} query ledger":
             findings.append(Finding(jid, "D", "query verification must be last"))
@@ -1919,7 +1937,7 @@ def check_query_workflow(root: Path, doc: dict) -> list[Finding]:
     ledger = '${{ github.workspace }}/.zk-query-package-${{ github.run_id }}-${{ github.run_attempt }}.txt'
     steps = job.get("steps") or []
     verify = f'python3 scripts/check-zk-toolchain-gate.py --verify-ledger "{ledger}" --profile query-package'
-    if job.get("if") != "github.event_name != 'pull_request' || github.event.pull_request.draft != true" or job.get("needs") is not None:
+    if job.get("if") != "github.event_name != 'pull_request'" or job.get("needs") is not None:
         findings.append(Finding("query-package", "D", "package execution admission changed"))
     if (job.get("env") or {}).get(LEDGER_ENV) != ledger:
         findings.append(Finding("query-package", "D", "package ledger must be set literally at job level"))

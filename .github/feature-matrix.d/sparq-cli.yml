@@ -23,6 +23,11 @@
   features: "serialize-rdf"
   test: true
 
+- name: "sparq-cli (compact-index)"
+  crate: "sparq-cli"
+  features: "compact-index"
+  test: true
+
 # sq-vczh2 (epic sq-2m6zm): the `terse` subcommand (forwards the LEAN
 # `sparq-terse` build). The `cmd_terse` / `terse_expansion_to_json` dispatch + the
 # `tests/terse_cli.rs` integration suite are `#[cfg(feature = "terse")]`, so the default CLI
@@ -116,4 +121,17 @@
 - name: "sparq-cli (datalog — stratified Datalog reasoning profile)"
   crate: "sparq-cli"
   features: "datalog"
+  test: true
+
+# Executor for tests/emit_format_v2.rs. Kept out of the `hdt` leg so each format fails alone.
+- name: "sparq-cli (spqcprm2 — v2 on-disk format)"
+  crate: "sparq-cli"
+  features: "spqcprm2"
+  test: true
+
+# `reason --profile`: tests/reason_profile_cli.rs is feature-gated. The feature-off exit 2 runs
+# in the default lane (tests/error_paths_cli.rs).
+- name: "sparq-cli (reason-profile — per-rule reasoning cost)"
+  crate: "sparq-cli"
+  features: "reason-profile"
   test: true

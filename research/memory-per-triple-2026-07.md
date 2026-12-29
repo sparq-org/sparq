@@ -168,8 +168,8 @@ corpus at this scale.
    unspecified in that entry); 36.9 B/triple on the SPARC T5-8 (128 cores / 1 024 threads /
    4 TB). Cross-ISA comparisons are indicative only.
 3. **Index count.** RDFox uses three permutation indexes (`Ispo`, `Isp`, `Iop`) vs sparq's
-   six by default. The 3-perm compact-index profile (sq-7d3dj.32.3) would give sparq a
-   36 B/triple raw store floor — directly in RDFox's published best-case band.
+   six by default. The [native compact-index comparison](compact-index-native.md)
+   separates the raw index payload from the full graph heap.
 4. **Dictionary design.** RDFox's B/fact figures include its hash-indexed triple table and
    dictionary; the exact decomposition is not published for direct comparison.
 
@@ -202,10 +202,9 @@ design is validated as scaling sub-linearly in B/triple.
 | Caches | 0.75 | — | — | pred\_stats accounting gap (sq-7d3dj.32.6) |
 | **Total heap** | **84.41** | **~72 (store floor)** | | |
 
-The single largest controllable lever is the index-count reduction via the compact-index
-(3-perm) profile (sq-7d3dj.32.3): halving to three permutations gives a store floor of
-36 B/triple, bringing the raw store into RDFox's best-published band. The compressed
-mode (54.5 B/triple) is the second lever, already within the RDFox product range.
+The [native compact-index comparison](compact-index-native.md) measures the effect
+of dropping redundant scan orders without compressing the remaining indexes.
+An index-only floor cannot establish parity with a whole-store measurement.
 
 ---
 
@@ -219,7 +218,7 @@ here:
 |---|---|---|
 | sq-7d3dj.32.1 | Eliminate SPO Vec capacity slack (~3.4 B/triple at 50M) | IN\_PROGRESS |
 | sq-7d3dj.32.2 | Root-cause compressed-store cost growth (36.75 → 48.75 B/triple, 1M→10M) + promote as a first-class native profile with query-latency delta | OPEN |
-| sq-7d3dj.32.3 | Benchmark the 3-perm compact-index profile (36 B/triple store floor) vs 6-perm default | OPEN |
+| sq-7d3dj.32.3 | [Native compact-index comparison](compact-index-native.md) | Measured locally, opt-in |
 | sq-7d3dj.32.4 | Evaluate blob compaction after bulk load (~35% dict cut, 83→53 B/term) | OPEN |
 | sq-7d3dj.32.5 | Root-cause and reduce post-load RSS/HWM gap (HWM 147 B/triple vs heap 84 at 50M): radix scratch free + mimalloc purge | OPEN |
 | sq-7d3dj.32.6 | Fix `TripleStore::heap_bytes` omitting `pred_stats` map (honesty/accounting) | OPEN |

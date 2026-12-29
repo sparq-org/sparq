@@ -37,8 +37,9 @@ pub fn scan<let C: u32, let N: u32, let D: u32, let CR: u32, let VC: u32, let R:
             if outer.bound {matches = matches & same_term(dataset.rows[i][p], outer);}
             else if slots[p] == V {matches = matches & same_term(dataset.rows[i][p], constants[p]);}
             else {for v in 0..V {if slots[p] == v {
-                matches = matches & (!row[v].bound | same_term(row[v], dataset.rows[i][p]));
-                row[v] = dataset.rows[i][p];
+                let (compatible, cell) = crate::ops_core::bind_scan_cell(row[v], dataset.rows[i][p]);
+                matches = matches & compatible;
+                row[v] = cell;
             }}}
         }
         expected = append(expected, row, matches);

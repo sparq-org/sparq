@@ -31,9 +31,13 @@ fn client_config() -> ClientConfig {
         let cert: CertificateDer<'_> = cert.expect("parse fixture CA");
         roots.add(cert).expect("add fixture CA");
     }
-    let mut config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut config = ClientConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("TLS protocol versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     config
 }
@@ -134,9 +138,12 @@ async fn rejects_header_count_above_explicit_bound() {
 async fn rejects_aggregate_header_bytes_above_explicit_bound() {
     let (addr, handle) = boot_server(Duration::from_secs(2)).await;
     let mut stream = connect(addr).await;
+    // The bound applies while the head is incomplete: a complete head that lands in one read can
+    // exceed it by up to one read buffer, so leave the head open to keep the witness exact. Without
+    // the bound the server would wait for the header timeout and close without a 431.
     let value = "x".repeat(FLOOD_HEADER_VALUE_BYTES);
     let request = format!(
-        "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-Flood: {value}\r\n\r\n"
+        "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-Flood: {value}"
     );
     stream
         .write_all(request.as_bytes())
@@ -144,7 +151,7 @@ async fn rejects_aggregate_header_bytes_above_explicit_bound() {
         .expect("send request");
     let bytes = response(&mut stream).await;
     assert!(
-        bytes.starts_with(b"HTTP/1.1 431") || bytes.is_empty(),
+        bytes.starts_with(b"HTTP/1.1 431"),
         "over-byte request must be rejected before dispatch, got: {}",
         String::from_utf8_lossy(&bytes)
     );

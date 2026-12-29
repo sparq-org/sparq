@@ -26,6 +26,7 @@ use super::*;
 use crate::explain::{
     bfs_path, id_triple_strings, sorted, ExplainOpts, ProofBuilder, ProofTree,
 };
+use crate::n3::Evidence;
 
 // ════════════════════════════════════════════════════════════════════════════════════════
 // RDFS — MaterializedGraph
@@ -1155,10 +1156,8 @@ impl MaterializedN3Graph {
         opts: ExplainOpts,
         show: &dyn Fn(&[N3Term; 3]) -> [N3Term; 3],
     ) -> Option<ProofTree> {
-        // A graph explanation is of the graph's closure, evaluated as the graph evaluates
-        // (with its lifetime runtime-document table). The graph's construction already
-        // rejected an evaluation that fails, so a fact in its closure that is asserted is
-        // explained as asserted without re-running it.
+        // A rule supplied as data can have the same terms as a derived fact.
+        // In that case re-run the graph to distinguish the two.
         if !self.holds(fact) {
             return None;
         }
@@ -1170,7 +1169,7 @@ impl MaterializedN3Graph {
             show,
             &self.cuts,
             Some(&self.runtime_docs),
-            true,
+            self.data_rule_fallback.is_none(),
         )
     }
 }
@@ -1201,8 +1200,8 @@ pub fn why_n3_document(
 /// run recording into `cuts`, drawing on the graph's lifetime runtime-document table
 /// `runtime` if a graph's run is being explained (a table of its own otherwise, as
 /// `reason_n3` has), and `None` if that run fails or does not hold `fact`. A fact in
-/// `base` is asserted; with `validated` (the caller has checked `fact` against a closure
-/// whose evaluation succeeded) it is answered without the run.
+/// `base` can be answered without the run when the graph has validated the
+/// closure and no base statements were reclassified as rules.
 #[allow(clippy::too_many_arguments)]
 fn prove_n3(
     rules_src: &str,
@@ -1242,10 +1241,11 @@ fn prove_n3(
         return None;
     }
     // One step per derived fact (first derivation wins).
-    let mut step_map: FxHashMap<&[N3Term; 3], (usize, &[[N3Term; 3]])> = FxHashMap::default();
+    let mut step_map = FxHashMap::default();
     for (conclusion, rule, premises) in &steps {
         step_map.entry(conclusion).or_insert((*rule, premises.as_slice()));
     }
+    let goal = Evidence::Fact(fact.clone());
     let mut p = N3Prover {
         show,
         base,
@@ -1254,51 +1254,60 @@ fn prove_n3(
         memo: FxHashMap::default(),
         stack: FxHashSet::default(),
     };
-    let root = p.prove(fact, 0)?;
+    let root = p.prove(&goal, 0)?;
     Some(p.b.finish(root))
 }
 
 struct N3Prover<'a> {
     show: &'a dyn Fn(&[N3Term; 3]) -> [N3Term; 3],
     base: &'a FxHashSet<[N3Term; 3]>,
-    step_map: FxHashMap<&'a [N3Term; 3], (usize, &'a [[N3Term; 3]])>,
+    step_map: FxHashMap<&'a [N3Term; 3], (usize, &'a [Evidence])>,
     b: ProofBuilder,
-    memo: FxHashMap<[N3Term; 3], u32>,
-    stack: FxHashSet<[N3Term; 3]>,
+    memo: FxHashMap<&'a Evidence, u32>,
+    stack: FxHashSet<&'a Evidence>,
 }
 
-impl N3Prover<'_> {
-    fn prove(&mut self, f: &[N3Term; 3], depth: usize) -> Option<u32> {
-        if let Some(&ix) = self.memo.get(f) {
+impl<'a> N3Prover<'a> {
+    fn prove(&mut self, edge: &'a Evidence, depth: usize) -> Option<u32> {
+        if let Some(&ix) = self.memo.get(edge) {
             return Some(ix);
         }
-        if depth > self.b.opts.max_depth || !self.stack.insert(f.clone()) {
+        if depth > self.b.opts.max_depth || !self.stack.insert(edge) {
             return None;
         }
-        let r = self.prove_inner(f, depth);
-        self.stack.remove(f);
-        r
+        let result = self.prove_inner(edge, depth);
+        self.stack.remove(edge);
+        let ix = result?;
+        self.memo.insert(edge, ix);
+        Some(ix)
     }
 
-    fn prove_inner(&mut self, f: &[N3Term; 3], depth: usize) -> Option<u32> {
+    fn prove_inner(&mut self, edge: &Evidence, depth: usize) -> Option<u32> {
         // Display strings for reading, and a lossless key per fact for identity: two
         // different facts can render alike, and `sparq-prov` addresses facts by `key`
         // (GH #6701 review round 6).
+        let f = edge.statement();
         let shown = (self.show)(f);
         let rendered = crate::n3::serialize::statement_display_lossy(&shown);
         let key = crate::n3::serialize::statement_keys(&shown);
-        if self.base.contains(f) {
-            let ix = self.b.push_keyed(rendered, key, "asserted", vec![])?;
-            self.memo.insert(f.clone(), ix);
-            return Some(ix);
-        }
-        let (rule, premises) = *self.step_map.get(f)?;
+        // A caller-supplied rule can still be in the graph's raw base.
+        // The chainer records a step only for facts absent after parsing.
+        let step = match edge {
+            Evidence::Rule(_) => None,
+            Evidence::Fact(_) => match self.step_map.get(f) {
+                Some(step) => Some(*step),
+                None if self.base.contains(f) => None,
+                None => return None,
+            },
+        };
+        let Some((rule, premises)) = step else {
+            return self.b.push_keyed(rendered, key, "asserted", vec![]);
+        };
         let mut prem_nodes = Vec::with_capacity(premises.len());
         for p in premises {
             prem_nodes.push(self.prove(p, depth + 1)?);
         }
-        let ix = self.b.push_keyed(rendered, key, &format!("n3-rule-{rule}"), prem_nodes)?;
-        self.memo.insert(f.clone(), ix);
-        Some(ix)
+        self.b
+            .push_keyed(rendered, key, &format!("n3-rule-{rule}"), prem_nodes)
     }
 }

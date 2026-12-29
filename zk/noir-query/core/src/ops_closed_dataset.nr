@@ -1,7 +1,7 @@
 //! Lane E stand-in: the signed RDF issuer field supplies the issuer IRI.
 //! The issuer gadget binds its signing key through the verifier-owned registry.
 use crate::table::{TermCell,Table,unbound,empty,append,canonicalize,check_table,assert_table,same_term,same_row};
-use crate::ops_core::Dataset;
+use crate::ops_core::{Dataset, bind_scan_cell};
 use crate::ops_closed_common::get;
 pub fn graph_name(credential:u32)->TermCell {
     let c=crate::term::credential_graph([0;2],credential);
@@ -48,7 +48,11 @@ pub fn scan<let D:u32,let CR:u32,let VC:u32,let R:u32,let V:u32>(dataset:Dataset
             assert(slots[p]<=V,"scan column");let outer=get(context.rows[0],captures[p]);
             if outer.bound {matches=matches & same_term(dataset.rows[i][p],outer);}
             else if slots[p]==V {matches=matches & same_term(dataset.rows[i][p],constants[p]);}
-            else {for v in 0..V {if slots[p]==v {matches=matches & (!row[v].bound | same_term(row[v],dataset.rows[i][p]));row[v]=dataset.rows[i][p];}}}
+            else {for v in 0..V {if slots[p]==v {
+                let (compatible, cell) = bind_scan_cell(row[v], dataset.rows[i][p]);
+                matches = matches & compatible;
+                row[v] = cell;
+            }}}
         }
         expected=append_match(expected,row,matches);
     }
@@ -74,7 +78,11 @@ pub fn graph_scan_bound<let D:u32,let CR:u32,let VC:u32,let R:u32,let V:u32>(dat
             assert(slots[p]<=V,"scan column");let outer=get(context.rows[0],captures[p]);
             if outer.bound {matches=matches & same_term(quad[p],outer);}
             else if slots[p]==V {matches=matches & same_term(quad[p],constants[p]);}
-            else {for v in 0..V {if slots[p]==v {matches=matches & (!row[v].bound | same_term(row[v],quad[p]));row[v]=quad[p];}}}
+            else {for v in 0..V {if slots[p]==v {
+                let (compatible, cell) = bind_scan_cell(row[v], quad[p]);
+                matches = matches & compatible;
+                row[v] = cell;
+            }}}
         }
         expected=append_match(expected,row,matches);
     }
@@ -83,7 +91,7 @@ pub fn graph_scan_bound<let D:u32,let CR:u32,let VC:u32,let R:u32,let V:u32>(dat
 /// Canonical credential ranks prevent presentation-slot choices from naming graphs.
 pub fn canonical_credentials<let C:u32>(messages:[Field;C],count:u32){
     assert(count<=C,"credential count");
-    for c in 1..C {assert((c>=count) | !messages[c].lt(messages[c-1]),"canonical credential order");}
+    for c in 1..C {assert((c>=count) | messages[c-1].lt(messages[c]),"canonical credential order");}
 }
 
 /// Use the shared suite's request-scoped graph constructor for both fixture and

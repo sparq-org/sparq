@@ -223,10 +223,10 @@ fn noir_target_queries_match_host_mirror() {
     let tests = r#"
 #[test] fn literal_dispatch_and_raw_checked_opening() {
  let plain=text("a".as_bytes());let en=tagged("a".as_bytes());
- check(value_compare(plain,en,EQ),false,true);
- check(value_compare(en,plain,EQ),false,true);
+ check(value_compare(plain,en,EQ),false,false);
+ check(value_compare(en,plain,EQ),false,false);
  check(value_compare(en,en,EQ),true,false);
- check(value_compare(en,tagged("b".as_bytes()),EQ),false,true);
+ check(value_compare(en,tagged("b".as_bytes()),EQ),false,false);
  check(value_compare(iri(1),plain,EQ),false,false);
  let raw=credential_terms::suite_entry::BoundedTermOpening {
   bound:true,kind:3,lexical:[52,50,0,0],lexical_len:2,

@@ -1,0 +1,9 @@
+# Feature-matrix fragment for `sparq-shacl-wasm`. Fields, naming rules and the two-file scope rule:
+# see README.md in this directory. Adding, renaming or dropping a leg also changes
+# scripts/tests/feature-matrix-legnames.golden.txt.
+
+# Executor for the unit tests in src/stateful.rs (native; the wasm build has its own lane).
+- name: "sparq-shacl-wasm (stateful)"
+  crate: "sparq-shacl-wasm"
+  features: "stateful"
+  test: true

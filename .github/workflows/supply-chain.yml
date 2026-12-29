@@ -38,10 +38,13 @@ jobs:
   supply-chain-gates:
     name: supply-chain gates (deny + vet + SBOM + VEX + OpenSSF + js-sbom)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-6' || format('{0}-supply-chain-gates', github.run_id) }}
+      queue: max
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # ---- former job: VEX ↔ deny.toml sync (GS-5) — GATING ----
       # sq-toze.29 (GS-5): the published VEX (supply-chain/vex.cdx.json) and
@@ -55,7 +58,9 @@ jobs:
       # regression in the check itself is caught. Unconditional: a doc/config PR can
       # touch the checked-in files without changing Rust.
       - name: Rust dependency graph coverage self-test
-        run: python3 scripts/tests/test_rust_dependency_graphs.py
+        run: |
+          python3 scripts/tests/test_rust_dependency_graphs.py
+          python3 scripts/tests/test_advisory_issue_body.py
 
       - name: VEX ↔ deny.toml drift self-test
         run: python3 scripts/tests/test_vex_deny_drift.py
@@ -108,8 +113,8 @@ jobs:
       # package, the recorded version, and the thing that pins it. A RED here is normally
       # the GOOD news (the graph moved, most likely because a patch became reachable);
       # the response is to update/close the record, never to relax the check. It cannot
-      # detect advisories — it has no feed and no network — so Dependabot remains the npm
-      # surveillance surface; this only keeps the DISPOSITION from going quietly stale.
+      # detect advisories — it has no feed and no network; the `npm audit` step at the end does
+      # that for runtime packages. This only keeps the DISPOSITION from going quietly stale.
       # Pure-stdlib Python (json/re/pathlib on the runner's 3.12), consistent with this
       # job's other checks; unconditional because its inputs are checked-in files, not
       # the Rust dependency graph. Self-test first, so a regression in the check itself
@@ -126,13 +131,13 @@ jobs:
       # The generator derives transient member locks from the committed root lock without
       # dependency resolution, and fails unless the shared-client runtime view attests both
       # lazy codec dependencies.
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - name: Generate JS SBOM (runtime + full tree)
         run: scripts/gen-js-sbom.sh
       - name: Upload JS SBOM artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom-js-cyclonedx
           path: sbom/sparq-js*.cdx.json
@@ -169,7 +174,7 @@ jobs:
           rustup default stable
           rustup show active-toolchain
       - name: Install cargo-deny + cargo-vet + cargo-cyclonedx
-        uses: taiki-e/install-action@183e4297cca2404691e9380e1307288dced5c82a # v2.87.25
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: cargo-deny,cargo-vet@0.10.2,cargo-cyclonedx
 
@@ -312,7 +317,7 @@ jobs:
       - name: Upload SBOM artifact
         # The JS SBOMs (uploaded above as sbom-js-cyclonedx) are excluded to preserve this artifact's exact
         # former contents.
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom-cyclonedx
           path: |
@@ -383,3 +388,14 @@ jobs:
             exit 1
           fi
           python3 scripts/check-sbom-supplier.py "${generated[@]}"
+
+      # #3769: the npm counterpart of `cargo deny check advisories`. Dev-only packages are left
+      # to the Dependabot alerts and supply-chain/npm-advisories.md. Last, and run whatever the
+      # steps above did, so that a new advisory or a registry outage hides none of them and none
+      # of them hides an advisory.
+      - name: npm runtime advisories (high and critical) — GATING
+        if: ${{ !cancelled() }}
+        run: |
+          for lock in . js/zk-query js/zk-result; do
+            npm --prefix "$lock" audit --package-lock-only --omit=dev --audit-level=high
+          done

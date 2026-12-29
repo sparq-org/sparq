@@ -68,7 +68,9 @@ use crate::view::GraphView;
 use oxrdf::{NamedNode, NamedOrBlankNode, Term, Triple};
 use rustc_hash::FxHashSet;
 use sparq_core::Graph;
+use std::rc::Rc;
 
+use crate::report::SeverityPolicy;
 pub use crate::node_expr::{eval_node_expression, eval_node_expression_with_scope, Scope};
 pub(crate) use crate::node_expr::{eval_parsed_expr, is_true_result, parse_node_expr, NodeExpr};
 
@@ -112,12 +114,25 @@ enum RuleKind {
     },
 }
 
+/// The shapes that have each shape as a `sh:property` child.
+pub(crate) fn property_parents(model: &ShapesModel) -> Vec<Vec<usize>> {
+    let mut parents: Vec<Vec<usize>> = vec![Vec::new(); model.shapes.len()];
+    for (parent, shape) in model.shapes.iter().enumerate() {
+        for &child in &shape.property_children {
+            if parents[child].last() != Some(&parent) {
+                parents[child].push(parent);
+            }
+        }
+    }
+    parents
+}
+
 /// All rules of the shapes graph, grouped per owning shape and sorted into the
 /// execution schedule. Built once (behind the feature) alongside the model.
 struct RuleSet {
     /// `(shape_id, rule)` pairs, sorted by `rule.order` ascending so the schedule
     /// is a single left-to-right pass over order groups.
-    scheduled: Vec<(usize, Rule)>,
+    scheduled: Vec<(usize, Rc<Rule>)>,
 }
 
 impl RuleSet {
@@ -126,18 +141,22 @@ impl RuleSet {
     /// applies to its owning shape's focus nodes (its targets).
     fn parse(shapes: &Graph, model: &ShapesModel) -> RuleSet {
         let g = GraphView::new(shapes);
-        let mut scheduled: Vec<(usize, Rule)> = Vec::new();
-        for sid in 0..model.shapes.len() {
+        crate::expansion::shared(&g, || Self::parse_view(g, model))
+    }
+
+    fn parse_view(g: GraphView, model: &ShapesModel) -> RuleSet {
+        let mut scheduled: Vec<(usize, Rc<Rule>)> = Vec::new();
+        for (sid, parents) in property_parents(model).iter().enumerate() {
             let shape_node = model.shapes[sid].node.clone();
             for rule_node in g.objects(&shape_node, &sh("rule")) {
                 if let Some(rule) = parse_rule(&g, model, &rule_node) {
-                    scheduled.push((sid, rule));
+                    scheduled.push((sid, Rc::new(rule)));
                 }
             }
             // `sh:values` value rule (SHACL-AF): directly on a property shape, NOT
             // a `sh:rule` value. Needs a single-predicate `sh:path`; the values
             // node expression is read from the same shape node.
-            if let Some(rule) = parse_values_rule(&g, model, sid, &shape_node) {
+            if let Some(rule) = parse_values_rule(&g, model, sid, &shape_node).map(Rc::new) {
                 // Focus selection: a property shape with its OWN targets fires for
                 // those; otherwise (the common `sh:property` child case) it fires
                 // for every targeted node shape that references it as a child, so
@@ -146,7 +165,7 @@ impl RuleSet {
                 if !model.shapes[sid].targets.is_empty() {
                     scheduled.push((sid, rule));
                 } else {
-                    for parent in parents_of(model, sid) {
+                    for &parent in parents {
                         if !model.shapes[parent].targets.is_empty() {
                             scheduled.push((parent, rule.clone()));
                         }
@@ -166,15 +185,22 @@ impl RuleSet {
     }
 }
 
+/// The `sh:order` of a rule or property shape. An absent or non-numeric value is the
+/// default 0, and so is NaN, which `f64::from_str` accepts but no order can place.
+fn parse_order(g: &GraphView, node: &Term) -> f64 {
+    match g.object(node, &sh("order")) {
+        Some(Term::Literal(l)) => l.value().parse::<f64>().ok().filter(|o| !o.is_nan()),
+        _ => None,
+    }
+    .unwrap_or(0.0)
+}
+
 /// Parses one rule node. `None` for a deactivated-irrelevant ill-formed rule
 /// (e.g. a `sh:SPARQLRule` with no `sh:construct`, or a `sh:TripleRule` missing a
 /// node expression) — ill-formed rules are skipped, matching this crate's lenient
 /// handling of ill-formed shapes.
 fn parse_rule(g: &GraphView, model: &ShapesModel, node: &Term) -> Option<Rule> {
-    let order = match g.object(node, &sh("order")) {
-        Some(Term::Literal(l)) => l.value().parse::<f64>().unwrap_or(0.0),
-        _ => 0.0,
-    };
+    let order = parse_order(g, node);
     let deactivated = matches!(
         g.object(node, &sh("deactivated")),
         Some(Term::Literal(l)) if l.value() == "true"
@@ -228,10 +254,7 @@ fn parse_values_rule(
         _ => return None, // a non-predicate (or absent) path cannot be inferred
     };
     let values = parse_node_expr(g, model, &values_term)?;
-    let order = match g.object(shape_node, &sh("order")) {
-        Some(Term::Literal(l)) => l.value().parse::<f64>().unwrap_or(0.0),
-        _ => 0.0,
-    };
+    let order = parse_order(g, shape_node);
     let conditions: Vec<usize> = g
         .objects(shape_node, &sh("condition"))
         .iter()
@@ -309,6 +332,7 @@ fn run_rules(
 
     let mut iterations = 0;
     let mut capped = false;
+    let severity = SeverityPolicy::Shacl10;
     loop {
         iterations += 1;
         // Each pass runs over data ∪ inferred-so-far. Build the augmented graph
@@ -318,18 +342,18 @@ fn run_rules(
             .extend_named(named.iter().map(|(n, g)| (n.clone(), g.fork())))
             .expect("fresh in-memory graphs take in-memory named graphs");
         let view = GraphView::new(&augmented);
-        let pass_new = crate::functions::with_validation(&augmented, shapes, || {
+        let pass_new = crate::functions::with_validation(&augmented, shapes, severity, || {
             let mut pass_new = false;
 
             for (sid, rule) in &ruleset.scheduled {
                 if rule.deactivated {
                     continue;
                 }
-                for focus in focus_nodes(&view, model, *sid) {
-                    if !conforms_to_all(&augmented, model, &rule.conditions, &focus) {
+                for focus in focus_nodes(&view, model, *sid, severity) {
+                    if !conforms_to_all(&augmented, model, &rule.conditions, &focus, severity) {
                         continue;
                     }
-                    for triple in fire_rule(&augmented, &view, model, &focus, rule) {
+                    for triple in fire_rule(&augmented, &view, model, &focus, rule, severity) {
                         if inferred_set.insert(triple.clone()) {
                             inferred.push(triple);
                             pass_new = true;
@@ -518,36 +542,68 @@ fn scoped_working_graph(data: &Graph, scope: &GraphScope) -> (Graph, Vec<(Term, 
     (crate::graph_from_triples(triples), named)
 }
 
-/// True iff `focus` **conforms** to the shape identified by `shape_node` in the
-/// `shapes` graph — i.e. validating `focus` against that shape as a standalone
-/// focus node (ignoring the shape's own targets) yields no results. `false` if
-/// `shape_node` names no parsed shape. This surfaces the `sh:condition` /
-/// `sh:filterShape` conformance primitive for callers (the harness uses it).
+/// Checks standalone focus nodes against `shape_node` using the SHACL 1.0
+/// result policy. Any validation result prevents conformance. Shape evaluation
+/// ignores the shape's own targets and shape-owned `sh:condition`.
 pub fn conforms<'a>(data: &'a Graph, shapes: &Graph, shape_node: &Term) -> ConformanceCheck<'a> {
+    conforms_with_policy(data, shapes, shape_node, SeverityPolicy::Shacl10)
+}
+
+/// Checks standalone focus nodes against `shape_node` using SHACL 1.2
+/// conformance. Applies shape-owned `sh:condition` and uses the shapes graph's
+/// `sh:conformanceDisallows` or the default SHACL 1.2 severity set.
+pub fn conforms_shacl12<'a>(
+    data: &'a Graph,
+    shapes: &Graph,
+    shape_node: &Term,
+) -> ConformanceCheck<'a> {
+    conforms_with_policy(data, shapes, shape_node, SeverityPolicy::Shacl12)
+}
+
+fn conforms_with_policy<'a>(
+    data: &'a Graph,
+    shapes: &Graph,
+    shape_node: &Term,
+    severity: SeverityPolicy,
+) -> ConformanceCheck<'a> {
     let mut model = ShapesModel::parse(shapes);
     // Register the target shape on demand: an INLINE anonymous filter shape used by
     // a node expression (`[ sh:minInclusive 3 ]` under `shnex:findFirst`/`matchAll`/
     // `nodesMatching`) is not a top-level root, so `by_node` alone would miss it.
     let sid = model.ensure_shape(shapes, shape_node);
-    ConformanceCheck { data, model, sid }
+    ConformanceCheck {
+        data,
+        model,
+        sid,
+        severity,
+    }
 }
 
-/// A reusable conformance check for one shape (the result of [`conforms`]): call
-/// [`ConformanceCheck::holds`] per focus node. Holding the parsed model lets a
-/// caller test many nodes against the same shape without re-parsing.
+/// A reusable conformance check for one shape, built by [`conforms`] or
+/// [`conforms_shacl12`]. Call [`ConformanceCheck::holds`] per focus node to reuse
+/// the parsed shapes model.
 pub struct ConformanceCheck<'a> {
     data: &'a Graph,
     model: ShapesModel,
     sid: Option<usize>,
+    severity: SeverityPolicy,
 }
 
 impl ConformanceCheck<'_> {
-    /// True iff `focus` conforms to the shape (always `false` if the shape was
-    /// not found in the shapes graph).
+    /// True iff `focus` conforms to the shape. A failed evaluation, a literal shape
+    /// identifier, or a path or expression beyond the nesting limit returns `false`.
+    /// For shapes graph admission failures, use strict validation, such as
+    /// [`crate::validate_strict`].
     pub fn holds(&self, focus: &Term) -> bool {
         match self.sid {
-            Some(sid) => crate::eval::conforms_node(self.data, &self.model, sid, focus),
-            None => false,
+            Some(sid) if !self.model.incomplete => {
+                let severity = self.severity;
+                crate::functions::with_validation(self.data, &self.model.source, severity, || {
+                    crate::eval::conforms_node(self.data, &self.model, sid, focus, severity)
+                })
+                .0
+            }
+            _ => false,
         }
     }
 }
@@ -559,6 +615,7 @@ fn fire_rule(
     model: &ShapesModel,
     focus: &Term,
     rule: &Rule,
+    severity: SeverityPolicy,
 ) -> Vec<Triple> {
     match &rule.kind {
         RuleKind::Triple {
@@ -567,9 +624,9 @@ fn fire_rule(
             object,
         } => {
             let scope = Scope::default();
-            let subjects = subject.eval(augmented, view, model, focus, &scope);
-            let predicates = predicate.eval(augmented, view, model, focus, &scope);
-            let objects = object.eval(augmented, view, model, focus, &scope);
+            let subjects = subject.eval(augmented, view, model, focus, &scope, severity);
+            let predicates = predicate.eval(augmented, view, model, focus, &scope, severity);
+            let objects = object.eval(augmented, view, model, focus, &scope, severity);
             let mut out = Vec::new();
             // The cartesian product S × P × O; only well-typed RDF triples are
             // emitted (subject IRI/blank, predicate IRI), the rest are dropped.
@@ -603,7 +660,7 @@ fn fire_rule(
                 return Vec::new();
             };
             values
-                .eval(augmented, view, model, focus, &Scope::default())
+                .eval(augmented, view, model, focus, &Scope::default(), severity)
                 .into_iter()
                 .map(|o| Triple {
                     subject: subj.clone(),
@@ -613,15 +670,6 @@ fn fire_rule(
                 .collect()
         }
     }
-}
-
-/// The shape ids that reference shape `sid` as a `sh:property` child (the parent
-/// node shapes of a property shape). Used to range a `sh:values` value rule over
-/// the parent's focus nodes when the property shape has no targets of its own.
-fn parents_of(model: &ShapesModel, sid: usize) -> Vec<usize> {
-    (0..model.shapes.len())
-        .filter(|&p| model.shapes[p].property_children.contains(&sid))
-        .collect()
 }
 
 /// Builds the CONSTRUCT query text with `$this` pre-bound to `focus` via a
@@ -651,7 +699,12 @@ fn build_construct_with_this(construct: &str, focus: &Term) -> Option<String> {
 
 /// The focus nodes of shape `sid` (its target nodes) over `view`. Mirrors the
 /// validator's own target selection so rules and constraints agree on targets.
-pub(crate) fn focus_nodes(view: &GraphView, model: &ShapesModel, sid: usize) -> Vec<Term> {
+pub(crate) fn focus_nodes(
+    view: &GraphView,
+    model: &ShapesModel,
+    sid: usize,
+    severity: SeverityPolicy,
+) -> Vec<Term> {
     use crate::model::Target;
     let mut out: Vec<Term> = Vec::new();
     for t in &model.shapes[sid].targets {
@@ -666,12 +719,13 @@ pub(crate) fn focus_nodes(view: &GraphView, model: &ShapesModel, sid: usize) -> 
             // (sq-rnkdh) SHACL 1.2 `sh:targetWhere`: every data-graph node
             // conforming to the inline shape. Conformance is checked through the
             // full validator (`conforms_node`), mirroring `sh:condition` gating.
+            Target::Where(_) if model.incomplete => {}
             Target::Where(inner) => {
                 let mut seen: FxHashSet<Term> = FxHashSet::default();
                 for [s, _, o] in view.triples(None, None, None) {
                     for n in [s, o] {
                         if seen.insert(n.clone())
-                            && crate::eval::conforms_node(view.graph(), model, *inner, &n)
+                            && crate::eval::conforms_node(view.graph(), model, *inner, &n, severity)
                         {
                             out.push(n);
                         }
@@ -692,10 +746,13 @@ fn conforms_to_all(
     model: &ShapesModel,
     conditions: &[usize],
     focus: &Term,
+    severity: SeverityPolicy,
 ) -> bool {
-    conditions
-        .iter()
-        .all(|&cid| crate::eval::conforms_node(augmented, model, cid, focus))
+    conditions.is_empty()
+        || !model.incomplete
+            && conditions
+                .iter()
+                .all(|&cid| crate::eval::conforms_node(augmented, model, cid, focus, severity))
 }
 
 /// `data` expanded with `extra` triples as a fresh `Graph`. Interns both the data
@@ -949,6 +1006,42 @@ mod tests {
             inf.triples
         );
         assert_eq!(inf.triples.len(), 2);
+    }
+
+    /// `f64::from_str` accepts `NaN`, which compares with nothing. As a sort key it made
+    /// the schedule's comparison cyclic, so `sort_by` could panic. Like any other unusable
+    /// `sh:order`, it means the default 0, on `sh:rule` and on `sh:values` rules alike.
+    #[test]
+    fn nan_order_is_the_default_order() {
+        let data = g("ex:alice a ex:Person .");
+        let rule = |i: usize, order: &str| {
+            format!(
+                "ex:S sh:rule [ a sh:TripleRule ; sh:order {order} ; sh:subject sh:this ;
+                   sh:predicate ex:p{i} ; sh:object ex:o ] ."
+            )
+        };
+        let value = |i: usize, order: &str| {
+            format!("ex:S sh:property [ sh:path ex:p{i} ; sh:order {order} ; sh:values ex:o ] .")
+        };
+        // Few enough rules that the sort compares neighbouring keys directly.
+        let orders = ["2", "\"NaN\"^^xsd:double", "1", "\"unusable\"", "-1"];
+        let pick = |i: usize| (i * i + i / 5) % 5;
+        let key = |i: usize| [2, 0, 1, 0, -1][pick(i)];
+        for make in [&rule as &dyn Fn(usize, &str) -> String, &value] {
+            let mut shapes = String::from("ex:S a sh:NodeShape ; sh:targetClass ex:Person .\n");
+            for i in 0..64 {
+                shapes.push_str(&make(i, orders[pick(i)]));
+            }
+            // Triples are in first-inferred order, which is the schedule's order.
+            let inf = apply_rules(&data, &g(&shapes));
+            let ran: Vec<i32> = inf
+                .triples
+                .iter()
+                .map(|t| key(t.predicate.as_str().rsplit('p').next().unwrap().parse().unwrap()))
+                .collect();
+            assert_eq!(ran.len(), 64);
+            assert!(ran.is_sorted(), "{ran:?}");
+        }
     }
 
     // ---- sh:deactivated ----

@@ -100,6 +100,23 @@ fn sequence_indices_and_outer_bag_boundaries_are_canonicalized_globally() {
 }
 
 #[test]
+fn construct_uses_appendix_a_for_blank_hashes_and_graph_bytes() {
+    for escape in [r"\uFFFE", r"\uFFFF"] {
+        let query = format!(
+            r#"CONSTRUCT {{ <urn:vc> <urn:claim> _:x, _:y .
+                _:x <urn:p> "1" . _:y <urn:p> "{escape}" }} WHERE {{}}"#
+        );
+        assert_eq!(
+            graph_text(result(&query, "")),
+            format!(
+                "<urn:vc> <urn:claim> _:c14n0 .\n<urn:vc> <urn:claim> _:c14n1 .\n\
+                 _:c14n0 <urn:p> \"1\" .\n_:c14n1 <urn:p> \"{escape}\" .\n"
+            )
+        );
+    }
+}
+
+#[test]
 fn construct_freshness_graph_set_semantics_and_illegal_template_omission() {
     let source = "_:tc0_0_0 <http://ex/p> <http://ex/a> .";
     let text = graph_text(result(

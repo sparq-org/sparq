@@ -434,6 +434,109 @@ fn rdf_star_variables_inside_quoted_patterns() {
 }
 
 #[test]
+fn rdf_star_shared_component_exists() {
+    assert_shared_component_query(
+        "FILTER EXISTS { ex:b ex:r <<( ex:t ex:q ?o )>> }",
+        &["o"],
+    );
+}
+
+#[test]
+fn rdf_star_shared_component_not_exists() {
+    assert_shared_component_query(
+        "FILTER NOT EXISTS { ex:b ex:r <<( ex:t ex:q ?o )>> }",
+        &[],
+    );
+}
+
+#[test]
+fn rdf_star_shared_component_after_bind() {
+    assert_shared_component_query(
+        ". BIND(ex:b AS ?x) ?x ex:r <<( ex:t ex:q ?o )>>",
+        &["o"],
+    );
+}
+
+#[test]
+fn rdf_star_byte_budget_counts_the_full_join_row() {
+    let graph = Graph::load_str(
+        "PREFIX ex: <http://example.org/>\n\
+         ex:a ex:p <<( ex:s ex:q ex:o )>> .",
+        "turtle",
+    )
+    .unwrap();
+    let query =
+        "PREFIX ex: <http://example.org/> SELECT ?o WHERE { ex:a ex:p <<( ex:s ex:q ?o )>> }";
+    let mut budget = crate::QueryBudget {
+        max_bytes: Some(size_of::<Id>()),
+        ..crate::QueryBudget::unlimited()
+    };
+    let error = crate::query_with_budget(&graph, query, &budget).unwrap_err();
+    assert_eq!(error, "query budget exceeded (max-bytes)");
+
+    budget.max_bytes = Some(2 * size_of::<Id>());
+    let result = crate::query_with_budget(&graph, query, &budget).unwrap();
+    let object = Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://example.org/o"));
+    assert_eq!(result.rows, vec![vec![Some(object)]]);
+}
+
+#[test]
+fn rdf_star_shared_component_minus_disjoint_domains() {
+    assert_shared_component_query(
+        "MINUS { ex:a ex:p <<( ex:s ex:q ?other )>> }",
+        &["o"],
+    );
+}
+
+fn assert_shared_component_query(tail: &str, expected: &[&str]) {
+    let graph = Graph::load_str(
+        "PREFIX ex: <http://example.org/>\n\
+         ex:a ex:p <<( ex:s ex:q ex:o )>> .\n\
+         ex:b ex:r <<( ex:t ex:q ex:o )>> .",
+        "turtle",
+    )
+    .unwrap();
+    let query = format!(
+        "PREFIX ex: <http://example.org/> SELECT ?o WHERE {{ ex:a ex:p <<( ex:s ex:q ?o )>> {tail} }}"
+    );
+    let result = crate::query(&graph, &query).unwrap();
+    let expected: Vec<_> = expected
+        .iter()
+        .map(|name| vec![Some(Term::NamedNode(oxrdf::NamedNode::new_unchecked(format!(
+            "http://example.org/{name}"
+        ))))])
+        .collect();
+    assert_eq!(result.rows, expected);
+}
+
+#[test]
+fn rdf_star_shared_component_cyclic_join_preserves_multiplicity() {
+    let graph = Graph::load_str(
+        "PREFIX ex: <http://example.org/>\n\
+         ex:a ex:edge ex:b . ex:b ex:edge ex:c . ex:c ex:edge ex:a .\n\
+         ex:a ex:p <<( ex:s ex:q ex:o )>>, <<( ex:s ex:q ex:miss )>> .\n\
+         ex:a ex:aux <<( ex:s ex:q ex:first )>>, <<( ex:s ex:q ex:second )>> .\n\
+         ex:b ex:r <<( ex:t ex:q ex:o )>> .",
+        "turtle",
+    )
+    .unwrap();
+    let result = crate::query(
+        &graph,
+        "PREFIX ex: <http://example.org/> SELECT ?o WHERE {
+           ?a ex:edge ?b . ?b ex:edge ?c . ?c ex:edge ?a .
+           ?a ex:p <<( ex:s ex:q ?o )>> . ?a ex:aux <<( ex:s ex:q ?aux )>> .
+           BIND(?b AS ?x)
+           ?d ex:edge ?e . ?e ex:edge ?f . ?f ex:edge ?d .
+           ?d ex:r <<( ex:t ex:q ?o )>> .
+           FILTER(sameTerm(?x, ?d))
+         }",
+    )
+    .unwrap();
+    let object = Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://example.org/o"));
+    assert_eq!(result.rows, vec![vec![Some(object)]; 2]);
+}
+
+#[test]
 fn rdf_star_quoted_pattern_var_positions_bind() {
     // sq-kbs (T6): a variable in EACH position of a triple-term pattern binds to
     // the matching component of the stored triple term, and the bound VALUES are

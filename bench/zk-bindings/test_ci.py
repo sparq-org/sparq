@@ -60,11 +60,13 @@ class CiTests(unittest.TestCase):
         self.assertIn('cargo check --locked -p sparq-conformance --example proof_corpus', workflow)
         self.assertIn('cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator-model --features evaluate --example proof_bindings', workflow)
         self.assertIn('timeout-minutes: 20', workflow)
-        self.assertEqual(workflow.count('- "bench/zk-bindings/**"'), 2)
-        self.assertEqual(workflow.count('- "zk/sparql-evaluator/model/**"'), 2)
-        self.assertEqual(workflow.count('- "crates/sparq-conformance/examples/proof_corpus.rs"'), 2)
+        # The push to main keeps the full input set; the pull_request filter is narrower.
+        push = workflow.split('\n  push:\n', 1)[1].split('\npermissions:', 1)[0]
+        for path in ('bench/zk-bindings/**', 'zk/sparql-evaluator/model/**',
+                     'crates/sparq-conformance/examples/proof_corpus.rs'):
+            self.assertIn(f'- "{path}"', push)
         self.assertIn('if-no-files-found: error', workflow)
-        self.assertIn('actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a', workflow)
+        self.assertIn('actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9', workflow)
 
     def test_generic_sweep_supplies_and_retains_public_pattern_evidence(self):
         # beadzkp-15.1: the step running the generic sweep must supply the
@@ -79,7 +81,7 @@ class CiTests(unittest.TestCase):
         self.assertIn('\n          nargo test --package sparq_zk_compose_core result_public::\n', sweep)
         [upload] = [s for s in steps if 'steps.selected-result.outcome' in s and 'uses:' in s]
         self.assertIn("if: always() && steps.changes.outputs.zk == 'true' && steps.selected-result.outcome != 'skipped'", upload)
-        self.assertIn('uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a', upload)
+        self.assertIn('uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9', upload)
         self.assertIn('\n          path: ' + evidence + '\n', upload)
         self.assertIn("if-no-files-found: ${{ steps.selected-result.outcome == 'success' && 'error' || 'warn' }}", upload)
         self.assertLess(steps.index(sweep), steps.index(upload))

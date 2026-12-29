@@ -1,0 +1,5 @@
+{
+  "pr": 7518,
+  "date": "2026-12-13",
+  "reason": "The default WebAssembly engine checks BNODE labels against the dataset and preserves BNODE(str) identity as solutions move through query operators. Both changes compile with vectorized disabled."
+}

@@ -1,0 +1,73 @@
+use super::*;
+
+// draft-irtf-cfrg-bbs-signatures-15, sections 8.2 and 8.4.4–8.4.5.
+// Only the test harness can supply deterministic ProofInit randomness.
+#[test]
+fn draft_sha256_known_answers() {
+    let v: serde_json::Value = serde_json::from_str(include_str!("draft-15.json")).unwrap();
+    let decode = |value: &serde_json::Value| hex::decode(value.as_str().unwrap()).unwrap();
+    let key = SecretKey::from_bytes(&decode(&v["secret"]).try_into().unwrap()).unwrap();
+    let pk = PublicKey::from_bytes(&decode(&v["public"]).try_into().unwrap()).unwrap();
+    assert_eq!(key.public_key(), pk);
+    let all: Vec<_> = v["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(decode)
+        .collect();
+    let header = decode(&v["header"]);
+    let ph = decode(&v["ph"]);
+    let seed = decode(&v["seed"]);
+    for (len, indexes, name) in [
+        (1, vec![0], "proof1"),
+        (10, (0..10).collect(), "proof2"),
+        (10, vec![0, 2, 4, 6], "proof3"),
+    ] {
+        let messages: Vec<_> = all[..len].iter().map(Vec::as_slice).collect();
+        let sig = sign(&key, &header, &messages).unwrap();
+        assert_eq!(
+            sig.as_slice(),
+            decode(&v[if len == 1 { "single" } else { "multi" }])
+        );
+        verify(pk, &header, &messages, &sig).unwrap();
+        assert!(verify(pk, b"other", &messages, &sig).is_err());
+        let dst = [API, b"MOCK_RANDOM_SCALARS_DST_"].concat();
+        let dst = [dst.as_slice()];
+        let mut xmd = Xmd::expand_message(&[&seed], &dst, (5 + len - indexes.len()) * 48).unwrap();
+        let proof = proof_gen_with(pk, &header, &ph, &messages, &sig, &indexes, || {
+            let mut bytes = [0; 48];
+            xmd.fill_bytes(&mut bytes);
+            Scalar::from_okm(&bytes)
+        })
+        .unwrap();
+        assert_eq!(proof, decode(&v[name]));
+        let disclosed: Vec<_> = messages
+            .iter()
+            .enumerate()
+            .map(|(i, m)| indexes.contains(&i).then_some(*m))
+            .collect();
+        proof_verify(pk, &header, &ph, &disclosed, &proof).unwrap();
+        assert!(proof_verify(pk, &header, b"other", &disclosed, &proof).is_err());
+    }
+}
+
+#[test]
+fn randomized_proof_and_invalid_encodings() {
+    let sk = SecretKey::generate();
+    let pk = sk.public_key();
+    let messages: &[&[u8]] = &[b"one", b"two"];
+    let sig = sign(&sk, b"", messages).unwrap();
+    let generate = |indexes: &[usize]| proof_gen(pk, b"", b"nonce", messages, &sig, indexes);
+    let mut proof = generate(&[1]).unwrap();
+    assert_ne!(generate(&[1]).unwrap(), proof);
+    assert!(generate(&[1, 1]).is_err());
+    assert!(generate(&[2]).is_err());
+    let check = |bytes: &[u8]| proof_verify(pk, b"", b"nonce", &[None, Some(b"two")], bytes);
+    check(&proof).unwrap();
+    assert!(check(&proof[1..]).is_err());
+    proof[144..176].fill(255);
+    assert!(check(&proof).is_err());
+    assert!(PublicKey::from_bytes(&G2Projective::IDENTITY.to_compressed()).is_err());
+    assert!(SecretKey::from_bytes(&[0; 32]).is_err());
+    assert!(verify(pk, b"", messages, &[0; 80]).is_err());
+}

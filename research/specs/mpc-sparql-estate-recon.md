@@ -25,7 +25,7 @@ entirely on internal single-model (Opus 4.8) self-audits.
 
 - **Honest-majority Shamir t-of-n backend** over F_p = 2^61−1 Mersenne prime:
   `crates/sparq-mpc/src/field.rs:34`, `shamir.rs:98` (`Share{x: party idx ≥1, y: Fp}`),
-  `ShamirBackend`/`MacSession`; CSPRNG masking via ChaCha20 (`rng.rs`/`chacha.rs`, sq-1vt);
+  `ShamirBackend`/`MacSession`; CSPRNG masking via ChaCha20 (`rng.rs`, sq-1vt);
   insecure deterministic RNG only behind a test feature.
 
 - **BGW degree reduction** — `shamir.rs::degree_reduce`, sq-dvuc CLOSED
@@ -39,10 +39,11 @@ entirely on internal single-model (Opus 4.8) self-audits.
   `crates/sparq-mpc/src/compare.rs` (`disclose_threshold_verdict`, `secure_greater_than`,
   `secure_equal_to_bit`); Rabbit-style full-field decomposition to 2^60 (`lib.rs:314–326`).
 
-- **Malicious-secure (honest-majority, with-abort) twins** partially built: IT-MAC
+- **IT-MAC twins (tamper-evident with abort, honest majority, trusted-dealer model)**: IT-MAC
   authenticated sharing foundation `authenticated.rs` (sq-km34.1), `auth_compare.rs`
-  (sq-ka8m), `auth_disclose.rs` (sq-6fv7) — MAC-checked verdict before open at minimal
-  n=2t+1 (`lib.rs:131–151`).
+  (sq-ka8m), `auth_disclose.rs` (sq-6fv7), `auth_join.rs` (sq-km34.5) — every gate and every
+  opened value MAC-checked before
+  the open, at minimal n=2t+1 (`lib.rs:131–151`).
 
 - **Oblivious shuffle** (Waksman/Benes) + **sort** (Batcher odd-even mergesort) and
   set-returning oblivious output path: `oblivious.rs`, `oblivious_join.rs` (sq-18lk/sq-jnkm,
@@ -68,11 +69,14 @@ entirely on internal single-model (Opus 4.8) self-audits.
 - **End-to-end federated pipeline driver** for the four-flatmates scenario composing
   `holder → share → disclosed-key join → secure sum → threshold-verdict → ProofStatement`,
   with explicit per-operator Disclosed/Hidden routing and a differential-vs-union-store
-  correctness anchor: `crates/sparq-mpc/src/pipeline.rs:233 run_federated` (sq-6y92).
+  correctness anchor: `crates/sparq-mpc/src/pipeline.rs`, `run_federated` (sq-6y92). The
+  backend may have more compute parties than there are holders. `run_federated_signed` adds
+  signed input commitments and outcome signatures (`signed_outcome.rs`), which support an
+  audit and prove nothing.
 
 - **Network-tier loopback transport** (Tier 2): star-coordinator, each party a process
   holding only its Shamir column, hand-written length-prefixed wire codec with
-  `Message{Shares,Open,Step,Swap,Done}` and `StepCode{SumAndOpen=1,MulAndOpen=2,
+  `Message{Shares,Open,Step,Swap,SwapLayer,Done}` and `StepCode{SumAndOpen=1,MulAndOpen=2,
   SwapNetworkAndOpen=3}`, field elements as canonical u64 big-endian (8 bytes):
   `transport.rs:88–151` (sq-tg6b).
 
@@ -109,30 +113,34 @@ entirely on internal single-model (Opus 4.8) self-audits.
 
 - **Distributed issuer-signature attestation over a secret-shared witness** —
   `proof.rs:94–116 Attestation` + `AttestationShare` placeholder (carries NO fields at M0);
-  the unsolved Q1 "join nobody has built" (sq-bjl DEFERRED,
+  Q1, for which no published construction is known (sq-bjl DEFERRED,
   `research/mpc-m4-distributed-sig-feasibility.md §1`).
 
 - **M4-v1 verifier-side authenticated-input attestation gate** (Dutta eprint 2022/1648 +
   Artemis arXiv 2409.12055 commit-and-prove anchor) — bead sq-f7bu OPEN, no code
   (`research/mpc-zkp-build-out-delta.md M-C`).
 
-- **Federated / multi-source `reconstruct_public_inputs` layout** — bead sq-34ml OPEN
-  (blocks sq-f7bu); today `reconstruct_public_inputs` and `bind_issuer_attestations` are
-  single-prover / single-manifest.
+- **Proof over the federated public-input layout** — the layout and the freshness check are
+  built (sq-34ml, `crates/sparq-mpc/src/federated_binding.rs`), but no proof commits to them;
+  `bind_issuer_attestations` is single-prover / single-manifest.
 
-- **Full honest-majority IT-MAC malicious-with-abort** — beads sq-km34.2–.9 OPEN;
-  design `research/mpc-malicious-security-design.md`.
+- **Full honest-majority IT-MAC malicious-with-abort** — the registry wiring remains
+  (sq-km34.*), and so does the removal of the trusted dealer (sq-yyro), which also needs a
+  verified shuffle. Gate verification, the checked comparison, the checked threshold
+  disclosure and the checked hidden joins are built.
+  Design `research/mpc-malicious-security-design.md`.
 
-- **ORQ-style O(n log n) oblivious sort-merge / linear circuit-PSI join** to replace the
-  all-pairs hidden join — beads sq-ujz8/sq-t21/sq-h99 OPEN (navigator §3.1).
+- **Many-to-many oblivious sort-merge / linear circuit-PSI join** to replace the
+  rest of the all-pairs hidden join — beads sq-ujz8/sq-t21/sq-h99 OPEN (navigator §3.1). The
+  unique-key (inner and outer), semi, anti and COUNT/SUM forms are built (`sort_merge_join.rs`).
 
 - **In-circuit distributed signature** over secret-shared witness (source-unlinkable
-  single-proof attestation, the thesis novelty) — sq-bjl DEFERRED spike, unsolved in the
-  literature.
+  single-proof attestation, the thesis novelty) — sq-bjl DEFERRED spike, no published
+  construction known.
 
-- **Dishonest-majority (SPDZ/MASCOT/Overdrive) backend + WAN constant-round family + DP
-  output-cardinality** with epsilon budget — beads sq-j5ok/sq-38zk/sq-shk5/sq-4i39 OPEN;
-  registry FAIL-CLOSES rather than downgrading.
+- **Dishonest-majority (SPDZ/MASCOT/Overdrive) backend + WAN constant-round family** — beads
+  sq-j5ok/sq-38zk/sq-4i39 OPEN; registry FAIL-CLOSES rather than downgrading. DP
+  output-cardinality with an epsilon budget (sq-shk5) is built in `crates/sparq-mpc/src/dp.rs`.
 
 - **Fresh coZK soundness re-audit** of the collaborative path vs eprint 2025/1026 —
   `research/mpc-cozk-reaudit.md` exists (sq-9hrn) but is an adversarial risk-surfacing pass,
@@ -168,7 +176,9 @@ are designed-not-built and must not be stated as implemented:
 
 4. **Network wire protocol** (star-coordinator simulation, `transport.rs:88`): messages are
    self-describing length-prefixed frames — `Shares(Vec<Share>)` coordinator→party,
-   `Open(Vec<Share>)` party→coordinator, `Step(StepCode)`, `Swap{a,b,swap}`, `Done`;
+   `Open(Vec<Share>)` party→coordinator, `Step(StepCode)`, `Swap{a,b,swap}`,
+   `SwapLayer(Vec<SwapGate>)`, and `Done`. Each disclosed-key sort layer uses
+   one `SwapLayer` frame containing its disjoint compare-exchanges.
    `StepCode` in `{SumAndOpen=1,MulAndOpen=2,SwapNetworkAndOpen=3}`; field elements travel as
    canonical u64 big-endian, 8 bytes (`FIELD_BYTES`).
 
@@ -299,7 +309,7 @@ are designed-not-built and must not be stated as implemented:
   malicious-with-abort is only partially landed (sq-km34.* OPEN).
 
 - **In-circuit distributed signature** over a secret-shared witness (source-unlinkable
-  attestation) is UNSOLVED in the literature and correctly deferred (sq-bjl); it MUST NEVER
+  attestation) has no published construction that we know of and is deferred (sq-bjl); it MUST NEVER
   be presented with a performance number.
 
 - **The Term→Fp join-key encoder is a STATISTICAL birthday bound** (q²/2^62), not a security

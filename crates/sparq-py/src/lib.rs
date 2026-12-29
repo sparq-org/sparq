@@ -81,9 +81,7 @@ fn engine_err(e: String) -> PyErr {
 // sq-bj7o: `direction` added so a directional language string
 // (`"hi"@en--ltr`) keeps its base direction through `query` — previously the
 // Term path dropped it while `query_json` kept it, so the two diverged.
-// `skip_from_py_object`: pyo3 0.29 makes the auto `FromPyObject` for Clone
-// pyclasses opt-in; nothing here extracts a `Term` from Python, so skip it.
-#[pyclass(frozen, eq, hash, skip_from_py_object, module = "sparq")]
+#[pyclass(frozen, eq, hash, module = "sparq")]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Term {
     #[pyo3(get)]

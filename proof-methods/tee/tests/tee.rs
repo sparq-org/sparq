@@ -3,97 +3,28 @@
 //! COSE_Sign1 documents). Real Nitro documents are checked on Nitro hardware.
 
 use std::str::FromStr;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use ciborium::Value;
-use der::Encode;
-use p384::ecdsa::signature::Signer;
-use p384::ecdsa::{DerSignature, Signature, SigningKey};
+use p384::ecdsa::SigningKey;
 use rand_core::OsRng;
 use sparq_proved_evaluator_model::DatasetAuthority;
 use sparq_proved_evaluator_model::authenticated_rdf::{self as auth, Request};
 use sparq_proved_evaluator_model::v3::CanonicalResult;
 use sparq_vcq_disclosed::fixtures::{self, QUERIES};
-use sparq_vcq_tee::protocol::{self, Attester, EnclaveRequest, EnclaveResponse};
-use sparq_vcq_tee::{Rejected, Statement, TeeProof, TrustPolicy, nitro, verify};
-use x509_cert::builder::{Builder, CertificateBuilder, Profile};
-use x509_cert::der::asn1::UtcTime;
+use sparq_vcq_tee::protocol::{self, EnclaveRequest, EnclaveResponse};
+use sparq_vcq_tee::{Statement, TeeProof, TrustPolicy, nitro, verify};
+use x509_cert::builder::Profile;
 use x509_cert::ext::AsExtension;
 use x509_cert::ext::pkix::{BasicConstraints, KeyUsage, KeyUsages};
 use x509_cert::name::Name;
-use x509_cert::serial_number::SerialNumber;
-use x509_cert::spki::SubjectPublicKeyInfoOwned;
-use x509_cert::time::{Time, Validity};
+use x509_cert::time::Validity;
+
+#[path = "support/nitro.rs"]
+mod nitro_support;
+use nitro_support::*;
 
 const SALT: [u8; 32] = [0xa5; 32];
 const NONCE: [u8; 32] = [7; 32];
-const PCR0: [u8; 48] = [0x42; 48];
-const MAX_AGE_MS: u64 = 5 * 60 * 1000;
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
-}
-
-fn cert(profile: Profile, subject: &str, key: &SigningKey, signer: &SigningKey) -> Vec<u8> {
-    cert_with(
-        profile,
-        subject,
-        key,
-        signer,
-        Validity::from_now(Duration::from_secs(3600)).unwrap(),
-        |_| {},
-    )
-}
-
-/// Validity from `start_ms` (truncated to whole seconds) for `secs` seconds.
-fn window(start_ms: u64, secs: u64) -> Validity {
-    let at = |s: u64| Time::UtcTime(UtcTime::from_unix_duration(Duration::from_secs(s)).unwrap());
-    Validity {
-        not_before: at(start_ms / 1000),
-        not_after: at(start_ms / 1000 + secs),
-    }
-}
-
-fn cert_with(
-    profile: Profile,
-    subject: &str,
-    key: &SigningKey,
-    signer: &SigningKey,
-    validity: Validity,
-    extend: impl FnOnce(&mut CertificateBuilder<'_, SigningKey>),
-) -> Vec<u8> {
-    let spki = SubjectPublicKeyInfoOwned::from_key(*key.verifying_key()).unwrap();
-    let mut builder = CertificateBuilder::new(
-        profile,
-        SerialNumber::from(1u32),
-        validity,
-        Name::from_str(subject).unwrap(),
-        spki,
-        signer,
-    )
-    .unwrap();
-    extend(&mut builder);
-    builder.build::<DerSignature>().unwrap().to_der().unwrap()
-}
-
-fn sub_ca(issuer: &str, path_len_constraint: Option<u8>) -> Profile {
-    Profile::SubCA {
-        issuer: Name::from_str(issuer).unwrap(),
-        path_len_constraint,
-    }
-}
-
-fn leaf_profile(issuer: &str) -> Profile {
-    Profile::Leaf {
-        issuer: Name::from_str(issuer).unwrap(),
-        enable_key_agreement: false,
-        enable_key_encipherment: false,
-        include_subject_key_identifier: true,
-    }
-}
 
 /// A critical extension no verifier understands.
 struct UnknownCritical;
@@ -118,129 +49,6 @@ impl AsExtension for UnknownCritical {
     }
 }
 
-/// A root, an intermediate and a leaf key, and documents signed by the leaf.
-struct TestNitro {
-    root: Vec<u8>,
-    intermediates: Vec<Vec<u8>>,
-    leaf: Vec<u8>,
-    leaf_key: SigningKey,
-    pcr0: [u8; 48],
-    timestamp: Option<u64>,
-}
-
-impl TestNitro {
-    fn new() -> Self {
-        let root_key = SigningKey::random(&mut OsRng);
-        let mid_key = SigningKey::random(&mut OsRng);
-        let leaf_key = SigningKey::random(&mut OsRng);
-        let root = cert(Profile::Root, "CN=test-root", &root_key, &root_key);
-        let intermediate = cert(
-            sub_ca("CN=test-root", None),
-            "CN=test-intermediate",
-            &mid_key,
-            &root_key,
-        );
-        let leaf = cert(
-            leaf_profile("CN=test-intermediate"),
-            "CN=test-enclave",
-            &leaf_key,
-            &mid_key,
-        );
-        Self::with_chain(root, vec![intermediate], leaf, leaf_key)
-    }
-
-    fn with_chain(
-        root: Vec<u8>,
-        intermediates: Vec<Vec<u8>>,
-        leaf: Vec<u8>,
-        leaf_key: SigningKey,
-    ) -> Self {
-        Self {
-            root,
-            intermediates,
-            leaf,
-            leaf_key,
-            pcr0: PCR0,
-            timestamp: None,
-        }
-    }
-
-    fn policy(&self) -> TrustPolicy {
-        TrustPolicy {
-            root: self.root.clone(),
-            pcr0: vec![PCR0],
-            max_age_ms: MAX_AGE_MS,
-        }
-    }
-
-    fn payload(&self, user_data: &[u8], nonce: &[u8]) -> Value {
-        let text = |s: &str| Value::Text(s.into());
-        Value::Map(vec![
-            (text("module_id"), text("i-test-enc0")),
-            (text("digest"), text("SHA384")),
-            (
-                text("timestamp"),
-                Value::Integer(self.timestamp.unwrap_or_else(now_ms).into()),
-            ),
-            (
-                text("pcrs"),
-                Value::Map(vec![
-                    (Value::Integer(0.into()), Value::Bytes(self.pcr0.to_vec())),
-                    (Value::Integer(1.into()), Value::Bytes(vec![0x11; 48])),
-                ]),
-            ),
-            (text("certificate"), Value::Bytes(self.leaf.clone())),
-            (
-                text("cabundle"),
-                Value::Array(
-                    std::iter::once(&self.root)
-                        .chain(&self.intermediates)
-                        .map(|der| Value::Bytes(der.clone()))
-                        .collect(),
-                ),
-            ),
-            (text("public_key"), Value::Null),
-            (text("user_data"), Value::Bytes(user_data.to_vec())),
-            (text("nonce"), Value::Bytes(nonce.to_vec())),
-        ])
-    }
-
-    fn sign(&self, payload: &Value, algorithm: i64) -> Vec<u8> {
-        let encode = |v: &Value| {
-            let mut out = Vec::new();
-            ciborium::into_writer(v, &mut out).unwrap();
-            out
-        };
-        let protected = encode(&Value::Map(vec![(
-            Value::Integer(1.into()),
-            Value::Integer(algorithm.into()),
-        )]));
-        let payload = encode(payload);
-        let tbs = encode(&Value::Array(vec![
-            Value::Text("Signature1".into()),
-            Value::Bytes(protected.clone()),
-            Value::Bytes(Vec::new()),
-            Value::Bytes(payload.clone()),
-        ]));
-        let signature: Signature = self.leaf_key.sign(&tbs);
-        encode(&Value::Tag(
-            18,
-            Box::new(Value::Array(vec![
-                Value::Bytes(protected),
-                Value::Map(Vec::new()),
-                Value::Bytes(payload),
-                Value::Bytes(signature.to_bytes().to_vec()),
-            ])),
-        ))
-    }
-}
-
-impl Attester for TestNitro {
-    fn attest(&mut self, user_data: &[u8; 32], nonce: &[u8; 32]) -> Result<Vec<u8>, Rejected> {
-        Ok(self.sign(&self.payload(user_data, nonce), -35))
-    }
-}
-
 fn query(id: &str) -> &'static str {
     QUERIES.iter().find(|q| q.id == id).expect("query id").text
 }
@@ -253,7 +61,7 @@ fn present(nitro: &mut TestNitro, request: &Request, n: usize) -> (Statement, Te
     })
     .unwrap();
     match protocol::handle(&message, nitro) {
-        EnclaveResponse::Presentation { statement, proof } => (statement, proof),
+        EnclaveResponse::Presentation { statement, proof } => (*statement, proof),
         EnclaveResponse::Rejected(reason) => panic!("{reason}"),
     }
 }
@@ -276,6 +84,23 @@ fn every_query_round_trips_for_one_and_four_credentials() {
             assert_eq!(statement, disclosed, "{} n={n}", q.id);
         }
     }
+}
+
+#[test]
+fn statement_digest_uses_the_journal_tag_of_the_method_specification() {
+    use sha2::{Digest, Sha256};
+    let request = fixtures::request(query("Q1"), DatasetAuthority::HolderDeclared, NONCE);
+    let statement = protocol::evaluate(&request, fixtures::credentials(1), SALT).unwrap();
+    // TEE-10: a tag is the ASCII bytes of its string and one zero byte.
+    let mut hash = Sha256::new();
+    hash.update(b"sparq:vcq:tee-attestation:journal:v1\0");
+    hash.update(serde_json::to_vec(&statement).unwrap());
+    let expected: [u8; 32] = hash.finalize().into();
+    assert_eq!(sparq_vcq_tee::statement_digest(&statement), expected);
+    assert_eq!(
+        sparq_vcq_tee::METHOD_ID,
+        "urn:sparq:vcq:method:tee-attestation:v1"
+    );
 }
 
 #[test]

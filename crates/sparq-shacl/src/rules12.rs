@@ -5,10 +5,11 @@
 //! returned rather than converted into empty inferences.
 
 use crate::model::{sh, ShapesModel};
+use crate::report::SeverityPolicy;
 use crate::rules::{expand_graph, Inference, MAX_ITERATIONS};
-use crate::view::{GraphView, RDFS_SUBCLASS_OF};
+use crate::view::GraphView;
 use oxrdf::{Literal, NamedNode, NamedOrBlankNode, Term, Triple};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::Graph;
 use std::cmp::Ordering;
 
@@ -16,6 +17,7 @@ use crate::rule_schedule::{clock, saturate};
 
 const NEX: &str = "http://www.w3.org/ns/shacl-node-expr#";
 const SPARQL: &str = "http://www.w3.org/ns/sparql#";
+const BASE_GRAPH: &str = "urn:graph:base";
 
 fn iri(s: &str) -> Term {
     NamedNode::new_unchecked(s).into()
@@ -182,33 +184,7 @@ fn parse(shapes: &Graph, model: &mut ShapesModel, nodes: Vec<Term>) -> Result<Ve
             .filter_map(|owner| model.ensure_shape(shapes, owner))
             .collect();
         let global = g.subjects(&sh("rule"), &node).is_empty();
-        let mut conditions = Vec::new();
-        for condition in g.objects(&node, &sh("condition")) {
-            let mut stack = vec![condition];
-            let mut seen = FxHashSet::default();
-            while let Some(c) = stack.pop() {
-                if !seen.insert(c.clone()) {
-                    continue;
-                }
-                let shape_class = |n: &Term| {
-                    typed(&g, n, "ShapeClass")
-                        || (typed(&g, n, "NodeShape")
-                            && g.is_instance_of(
-                                n,
-                                &iri("http://www.w3.org/2000/01/rdf-schema#Class"),
-                            ))
-                };
-                if seen.len() == 1 || shape_class(&c) {
-                    let id = model
-                        .ensure_shape(shapes, &c)
-                        .ok_or("Invalid condition shape")?;
-                    conditions.push(id);
-                }
-                if seen.len() > 1 || shape_class(&c) {
-                    stack.extend(g.objects(&c, RDFS_SUBCLASS_OF));
-                }
-            }
-        }
+        let conditions = model.condition_ids(&g, &node);
         let kind = if typed(&g, &node, "SPARQLRule") {
             sparql_kind(&g, &node, &node, global, false)?
         } else if typed(&g, &node, "TripleRule") {
@@ -351,9 +327,10 @@ pub(crate) fn execute(
                 .partition_point(|r| cmp(&r.layer, &rules[start].layer) == Ordering::Equal);
         let layer = &rules[start..end];
         let snapshot = expand_graph(data, &inferred.iter().cloned().collect::<Vec<_>>());
-        let (derived, failures) = crate::functions::with_validation(&snapshot, shapes, || {
-            derive(data, shapes, &model, &inferred, layer)
-        });
+        let (derived, failures) =
+            crate::functions::with_validation(&snapshot, shapes, SeverityPolicy::Shacl12, || {
+                derive(data, shapes, &model, &inferred, layer)
+            });
         if !failures.is_empty() {
             return Err("Derived expression evaluation failed".into());
         }
@@ -394,6 +371,7 @@ fn iteration(
     rules: &[Rule],
     once: bool,
 ) -> Result<bool, String> {
+    let severity = SeverityPolicy::Shacl12;
     let mut changed = false;
     let mut start = 0;
     while start < rules.len() {
@@ -409,8 +387,9 @@ fn iteration(
                 .collect::<Vec<_>>(),
         );
         let view = GraphView::new(&snapshot);
-        let (output, failures) = crate::functions::with_validation(&snapshot, shapes, || {
+        let (output, failures) = crate::functions::with_validation(&snapshot, shapes, severity, || {
             let mut output = Vec::new();
+            let mut sparql_dataset = None;
             for rule in &rules[start..end] {
                 if rule.once != once {
                     continue;
@@ -429,17 +408,28 @@ fn iteration(
                     .collect()
                 };
                 for focus in foci {
-                    if let Some(focus) = &focus {
-                        if !rule
-                            .conditions
-                            .iter()
-                            .filter(|&&sid| !model.shapes[sid].deactivated)
-                            .all(|&sid| crate::eval::conforms_node(&snapshot, model, sid, focus))
-                        {
-                            continue;
-                        }
+                    if focus.as_ref().is_some_and(|focus| {
+                        !crate::eval::conditions_met(
+                            &snapshot,
+                            model,
+                            &rule.conditions,
+                            focus,
+                            severity,
+                        )
+                    }) {
+                        continue;
                     }
-                    output.extend(fire(&snapshot, shapes, rule, focus.as_ref())?);
+                    let rule_data = if matches!(rule.kind, Kind::Sparql { .. }) {
+                        if sparql_dataset.is_none() {
+                            let mut dataset = snapshot.fork();
+                            dataset.add_named(iri(BASE_GRAPH), data.fork())?;
+                            sparql_dataset = Some(dataset);
+                        }
+                        sparql_dataset.as_ref().unwrap()
+                    } else {
+                        &snapshot
+                    };
+                    output.extend(fire(rule_data, shapes, rule, focus.as_ref())?);
                 }
             }
             Ok::<_, String>(output)
@@ -523,6 +513,7 @@ fn derive(
         .iter()
         .flat_map(|r| r.expected.iter().cloned())
         .collect();
+    let parents = crate::rules::property_parents(model);
     let mut out = FxHashSet::default();
     for (sid, shape) in model.shapes.iter().enumerate() {
         if shape.deactivated {
@@ -534,7 +525,7 @@ fn derive(
         if !predicates.contains(&iri(path)) {
             continue;
         }
-        let foci = property_foci(&snapshot, shapes, model, sid, &mut FxHashSet::default())?;
+        let foci = property_foci(&snapshot, shapes, model, &parents, sid)?;
         for focus in crate::view::dedup(foci) {
             let Ok(subject) = NamedOrBlankNode::try_from(focus.clone()) else {
                 continue;
@@ -564,51 +555,95 @@ fn derive(
 
 fn target_nodes(view: &GraphView, model: &ShapesModel, sid: usize) -> Vec<Term> {
     crate::view::dedup(
-        crate::rules::focus_nodes(view, model, sid)
+        crate::rules::focus_nodes(view, model, sid, SeverityPolicy::Shacl12)
             .into_iter()
             .chain(view.subjects(&sh("shape"), &model.shapes[sid].node)),
     )
 }
 
+/// The focus nodes that reach a property shape through its own targets and, along
+/// `sh:property`, through those of its ancestors.
 fn property_foci(
     data: &Graph,
     shapes: &Graph,
     model: &ShapesModel,
+    parents: &[Vec<usize>],
     sid: usize,
-    visiting: &mut FxHashSet<usize>,
 ) -> Result<Vec<Term>, String> {
-    if model.shapes[sid].deactivated {
-        return Ok(Vec::new());
-    }
-    if !visiting.insert(sid) {
-        return Err("Recursive derived property focus".into());
-    }
     let view = GraphView::new(data);
     let g = GraphView::new(shapes);
-    let mut out = target_nodes(&view, model, sid);
-    for (parent_id, parent) in model.shapes.iter().enumerate() {
-        if parent.deactivated || !parent.property_children.contains(&sid) {
+    // The foci of each shape are kept until its last child in `order` has used them.
+    let order = ancestors_first(model, parents, sid)?;
+    let mut uses: FxHashMap<usize, usize> = FxHashMap::default();
+    for parent in order.iter().flat_map(|&s| active(model, &parents[s])) {
+        *uses.entry(parent).or_default() += 1;
+    }
+    let mut found: FxHashMap<usize, Vec<Term>> = FxHashMap::default();
+    for shape in order {
+        let mut out = target_nodes(&view, model, shape);
+        for parent_id in active(model, &parents[shape]) {
+            let foci = &found[&parent_id];
+            let parent = &model.shapes[parent_id];
+            if let Some(path) = &parent.path {
+                for focus in foci {
+                    let mut values = path.values(&view, focus);
+                    for expr in g.objects(&parent.node, &sh("values")) {
+                        values.extend(expression(data, shapes, &expr, Some(focus), 0)?);
+                    }
+                    if values.is_empty() {
+                        for expr in g.objects(&parent.node, &sh("defaultValue")) {
+                            values.extend(expression(data, shapes, &expr, Some(focus), 0)?);
+                        }
+                    }
+                    out.extend(values);
+                }
+            } else {
+                out.extend(foci.iter().cloned());
+            }
+            let left = uses.get_mut(&parent_id).expect("counted above");
+            *left -= 1;
+            if *left == 0 {
+                found.remove(&parent_id);
+            }
+        }
+        found.insert(shape, crate::view::dedup(out));
+    }
+    Ok(found.remove(&sid).unwrap_or_default())
+}
+
+/// `sid` and its ancestors along `sh:property`, each after its own ancestors.
+fn ancestors_first(
+    model: &ShapesModel,
+    parents: &[Vec<usize>],
+    sid: usize,
+) -> Result<Vec<usize>, String> {
+    let mut order = Vec::new();
+    // A shape is open (`false`) until its ancestors are in `order`.
+    let mut done: FxHashMap<usize, bool> = FxHashMap::default();
+    let mut work = vec![(sid, false)];
+    while let Some((shape, ancestors_done)) = work.pop() {
+        if ancestors_done {
+            done.insert(shape, true);
+            order.push(shape);
             continue;
         }
-        for focus in property_foci(data, shapes, model, parent_id, visiting)? {
-            if let Some(path) = &parent.path {
-                let mut values = path.values(&view, &focus);
-                for expr in g.objects(&parent.node, &sh("values")) {
-                    values.extend(expression(data, shapes, &expr, Some(&focus), 0)?);
-                }
-                if values.is_empty() {
-                    for expr in g.objects(&parent.node, &sh("defaultValue")) {
-                        values.extend(expression(data, shapes, &expr, Some(&focus), 0)?);
-                    }
-                }
-                out.extend(values);
-            } else {
-                out.push(focus);
+        match done.get(&shape) {
+            Some(true) => {}
+            Some(false) => return Err("Recursive derived property focus".into()),
+            None => {
+                done.insert(shape, false);
+                work.push((shape, true));
+                work.extend(active(model, &parents[shape]).map(|parent| (parent, false)));
             }
         }
     }
-    visiting.remove(&sid);
-    Ok(crate::view::dedup(out))
+    Ok(order)
+}
+
+/// The shapes among `ids` that are not deactivated.
+fn active<'a>(model: &'a ShapesModel, ids: &'a [usize]) -> impl Iterator<Item = usize> + 'a {
+    let active = |id: &usize| !model.shapes[*id].deactivated;
+    ids.iter().copied().filter(active)
 }
 
 fn remove_annotated(inferred: &mut FxHashSet<Triple>, predicate: &str) {
@@ -660,8 +695,16 @@ fn expression(
     focus: Option<&Term>,
     depth: usize,
 ) -> Result<Vec<Term>, String> {
-    if depth >= 64 {
+    if depth > crate::expansion::MAX_DEPTH {
         return Err("Node expression nesting limit exceeded".into());
+    }
+    if depth == 0 {
+        return crate::expansion::shared(&GraphView::new(shapes), || {
+            expression(data, shapes, expr, focus, 1)
+        });
+    }
+    if !crate::expansion::take(1) {
+        return Err("Node expression repeats its nodes too often".into());
     }
     if *expr == iri(&sh("this")) {
         return Ok(focus.cloned().into_iter().collect());

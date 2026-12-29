@@ -301,3 +301,47 @@ beads); sq-oy1f.15 (SPARQL-results JSON-LD) and sq-oy1f.21 stay independent.
 - **HttpLoader in the server** is deliberately deny-by-default; enabling it is an
   operator decision recorded in config, and belongs in the threat model when I lands.
 - oxjsonld major-version drift: the differential lane doubles as our early-warning.
+
+## Ingest decision (#7342)
+
+The native JSON-LD 1.1 processor is the selected destination for ingest.
+Stage one measures it alongside the shipping parser. Graph, the server, CLI,
+wasm, MCP and LWS still use their existing readers. The two toRdf ratchets
+remain separate because an API result with a manifest loader and options
+does not describe what Graph accepts.
+
+The [differential](../crates/sparq-conformance/tests/jsonld_suite/differential.rs)
+compares canonical datasets, retaining named graphs and blank-node identity.
+The native entry point performs expansion exactly once. Positive evaluations
+use the manifest's expected N-Quads, including generalized statements via
+a shared blank-node projection. Positive syntax tests require acceptance.
+The shipping parser receives the document base. Native conversion also
+receives the manifest context, loader and direction options. These option
+differences are part of the comparison. Both fixture readers use the same
+offline context documents for storage descriptions and credentials.
+Solid policy graphs use their original Turtle as the oracle after conversion
+through the LWS writer. The N3 rule and triple-term vectors are outside the
+writer's JSON-LD domain and counted separately.
+
+`NativeRight` and `OxjsonldRight` identify the side matching an oracle.
+Without an oracle, one-sided success is reported as `LenientAcceptance`
+with the accepting side. Two different datasets without supporting evidence
+fail the test. The RDF 1.2 direction check isolates one known difference by
+removing direction alone and comparing the entire dataset again. With
+`rdf-12`, oxjsonld preserves direction on language-tagged strings.
+The native default drops direction and neither JSON-LD 1.1 direction
+encoding produces that RDF 1.2 literal. This difference affects credential
+and policy fixtures and remains a cutover blocker.
+
+The [measurement procedure](../bench/jsonld/README.md#comparing-graph-ingest-implementations)
+keeps results outside version control. The local comparison did not establish
+small-document non-regression. Both readers handled the initial file, but
+the native default size limit rejected a larger file that the shipping reader
+loaded and verified within the required bounds. Under #7342 this triggers
+the streaming exception. Keep the current file reader until native conversion
+can handle that workload. In-memory ingest requires latency non-regression
+and either RDF 1.2 parity or explicit acceptance of the direction difference.
+The Graph switch belongs in a separate minor release change
+because rejection of previously accepted input is observable.
+Authorization documents move last, after identical Solid and LWS triples
+and the differential-only release window.

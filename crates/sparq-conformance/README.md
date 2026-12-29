@@ -26,4 +26,5 @@ The local API toRdf lane includes legacy 1.0-only entries: 454 pass, 11 fail, tw
 Unsupported options and remote loading are not emulated; no ingest entries are skipped. The ingest ratchet never contributes EARL assertions.
 HTML and remote documents run through the native processor and virtual manifest responses; unreadable fixtures fail. Syntax C14N compares shipping writer bytes; Eval compares the same output by dataset isomorphism.
 
+Run `cargo test -p sparq-conformance --features jsonld-suite --test jsonld_suite differential -- --nocapture` for the [ingest comparison](../../research/jsonld-1.1-design.md#ingest-decision-7342). Fetch the pinned API fixtures with `scripts/fetch-jsonld-tests.sh` for all positive toRdf entries.
 **License:** [MIT](../../LICENSE).

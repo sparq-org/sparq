@@ -30,13 +30,17 @@ pub mod v3;
 #[cfg(feature = "vcq")]
 pub mod vcq;
 
-/// Issuer-authenticated RDF (V6) proving and verification over a separate guest.
+/// Issuer-authenticated RDF (V5) proving and verification over a separate guest.
 #[cfg(feature = "authenticated-rdf")]
 pub mod authenticated_rdf;
 
-/// Optional `sparq-query-protocol` adapter over the V6 authenticated-RDF relation.
+/// Optional `sparq-query-protocol` adapter over the V5 authenticated-RDF relation.
 #[cfg(feature = "vcq-authenticated")]
 pub mod vcq_authenticated;
+
+/// Proofs that a holder's input to an MPC run follows from its credentials, over a separate guest.
+#[cfg(feature = "mpc-input")]
+pub mod mpc_input;
 
 /// Public presentation contains only the cryptographic receipt and its journal.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -92,7 +96,7 @@ pub fn embedded_pin() -> ArtifactPin {
     }
 }
 
-/// The separately built V6 authenticated-RDF guest artifact, for export.
+/// The separately built V5 authenticated-RDF guest artifact, for export.
 ///
 /// This image is distinct from [`embedded_artifact`] and rejects V1–V3 input.
 /// Release operators must approve [`embedded_authrdf_pin`] before deployment.
@@ -101,7 +105,7 @@ pub fn embedded_authrdf_artifact() -> &'static [u8] {
     sparq_proved_evaluator_methods::SPARQ_AUTHRDF_GUEST_ELF
 }
 
-/// Exports a pin for the locally compiled V6 guest; operators must approve it.
+/// Exports a pin for the locally compiled V5 guest; operators must approve it.
 #[cfg(feature = "authenticated-rdf")]
 pub fn embedded_authrdf_pin() -> ArtifactPin {
     ArtifactPin {
@@ -200,14 +204,25 @@ fn prove_program(
     Ok(presentation)
 }
 
+const DEFAULT_SESSION_LIMIT: u64 = 1 << 25;
+
 fn prove_serialized(
     witness: &impl Serialize,
     r0vm: &Path,
     artifact: &[u8],
 ) -> Result<Presentation, Error> {
+    prove_with_limit(witness, r0vm, artifact, DEFAULT_SESSION_LIMIT)
+}
+
+fn prove_with_limit(
+    witness: &impl Serialize,
+    r0vm: &Path,
+    artifact: &[u8],
+    session_limit: u64,
+) -> Result<Presentation, Error> {
     let env = ExecutorEnv::builder()
         // Prover-local denial-of-service guard; exhaustion produces no presentation.
-        .session_limit(Some(1 << 25))
+        .session_limit(Some(session_limit))
         .segment_limit_po2(20)
         .write(witness)
         .map_err(|_| Error("private witness serialization failed"))?

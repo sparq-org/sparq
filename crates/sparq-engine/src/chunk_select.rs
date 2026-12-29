@@ -105,9 +105,7 @@ pub(crate) struct TriMaskResult {
 pub(crate) fn tri_mask_select(decoded: &[f64], cmp: VecCmp) -> TriMaskResult {
     // Extract the threshold from the VecCmp so we can test for the tie condition.
     // This is the f64 constant the filter compares against.
-    let c = match cmp {
-        VecCmp::Gt(t) | VecCmp::Ge(t) | VecCmp::Lt(t) | VecCmp::Le(t) | VecCmp::Eq(t) => t,
-    };
+    let (_, c) = cmp.parts();
 
     let mut confident_passes: Vec<usize> = Vec::new();
     let mut delegated: Vec<usize> = Vec::new();

@@ -45,9 +45,9 @@ fn unimplemented() -> Vec<String> {
     v
 }
 
-/// Measured at 04ecbb4 (2026-11-12), in both feature states.
-const BASELINE_PASS_CORE: usize = 162;
-const BASELINE_PASS_AF: usize = 162;
+/// Measured at the SHACL suite pin in both feature states.
+const BASELINE_PASS_CORE: usize = 173;
+const BASELINE_PASS_AF: usize = 173;
 const BASELINE_FAIL_CORE: usize = 0;
 const BASELINE_FAIL_AF: usize = 0;
 

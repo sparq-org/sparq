@@ -47,33 +47,32 @@ JavaScript/WASM.
 
 <!-- [GPT-6] Shared with the mdBook install page; keep this block link-portable. -->
 <!-- ANCHOR: release-install -->
-### v0.1.8 release install paths
+### v0.1.10 release install paths
 
-These are the install commands for the planned `v0.1.8` release. Use them only after
-the tagged release and corresponding registry publications have succeeded. `v0.1.7`
-published `@sparq-org/solid-server`, `@sparq-org/eyereasoner-compat` and the PyPI wheels
-(`@sparq-org/sparq` stopped at 0.1.6); the crates.io bootstrap is still pending, so
-until it lands the Cargo commands below do not resolve and Rust users build from
-source.
+These are the install commands for the planned `v0.1.10` release. Use them only after
+the tagged release and corresponding registry publications have succeeded. `v0.1.8`
+published the three npm packages and the PyPI wheels; the crates.io bootstrap is still
+pending, so until it lands the Cargo commands below do not resolve and Rust users build
+from source.
 
 ```sh
 # Rust CLI and HTTP server
-cargo install sparq-cli --version 0.1.8
-cargo install sparq-server --version 0.1.8
+cargo install sparq-cli --version 0.1.10
+cargo install sparq-server --version 0.1.10
 
 # Rust libraries (run inside your Cargo project)
-cargo add sparq-core@0.1.8 sparq-engine@0.1.8
+cargo add sparq-core@0.1.10 sparq-engine@0.1.10
 
 # Python: distribution name sparq-rdf, import name sparq
-python -m pip install sparq-rdf==0.1.8
+python -m pip install sparq-rdf==0.1.10
 python -c 'import sparq'
 
 # JavaScript/WASM RDF store
-npm install @sparq-org/sparq@0.1.8
+npm install @sparq-org/sparq@0.1.10
 # Loopback-only Solid/LDP development host (not a production server)
-npm install @sparq-org/solid-server@0.1.8
+npm install @sparq-org/solid-server@0.1.10
 # eye-js / eyereasoner migration API backed by sparq's N3 reasoner
-npm install @sparq-org/eyereasoner-compat@0.1.8
+npm install @sparq-org/eyereasoner-compat@0.1.10
 ```
 <!-- ANCHOR_END: release-install -->
 
@@ -185,6 +184,8 @@ standard it implements.
   [security caveat](SECURITY.md#scope-and-a-critical-caveat-research-scaffolds-with-no-security-guarantee).
   The separate [Merkle credential suite](skills/merkle-credentials/SKILL.md) adds
   native issuance and Noir credential openings; research grade and externally unaudited.
+  The [Rust answer comparison](skills/zk-answers/SKILL.md) runs a common request through circuit, zkVM and disclosure methods. It is research grade and externally unaudited.
+- **[zkRDF selective disclosure](skills/zkrdf/SKILL.md)** *(research grade, externally unaudited)* — open-world SPARQL answers with hidden joins and integer or date bounds.
 - **Federated MPC** *(research scaffold — no security guarantee yet)* — model evaluating SPARQL
   across parties with multi-party computation ([guide](skills/mpc/SKILL.md)); honest-majority
   semi-honest, **not** maliciously secure ([SECURITY.md](SECURITY.md)). <!-- privacy-claims-allow: negative caveat ("not maliciously secure"); sq-toze.35 -->

@@ -550,10 +550,10 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
    */
   async checkOwlDl(abox?: string, options?: Omit<OwlDlOptions, 'format'>): Promise<OwlDlResult> {
     // Same strict validation as the free function, but `format` is not an option here.
-    const { budget } = normaliseOwlDlOptions(options, ['budget']);
+    const { options: validated } = normaliseOwlDlOptions(options, false);
     const tbox = this.serialize('turtle', { pretty: false });
     // Forward the canonical, validated configuration, never the caller's object.
-    return checkOwlDl(tbox, abox, budget === undefined ? { format: 'turtle' } : { format: 'turtle', budget });
+    return checkOwlDl(tbox, abox, validated);
   }
 
   /**

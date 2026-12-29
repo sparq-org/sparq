@@ -59,24 +59,96 @@ predicate, object and graph cells. Triple terms are refused.
 
 `sha256::{encode_term, leaf, root, signed_message, issue, verify}` provides the
 Ed25519/SHA-256 member. Its configuration must name `eddsa-sha256-merkle-2026`
-under the same predicate. Its frozen datatype dispatch is separate from the field-native extension. Its `SignedCredential` carries the signature followed by
+under the same predicate. It uses the frozen datatype profile. Its
+`SignedCredential` carries the signature followed by
 the private byte salt. The detached evaluator still holds its frozen second
 copy; existing vectors are parity-checked, while its key dispatch remains frozen.
 
+Enable the default-off `sha256-salted` feature to select the native successor.
+Call `sha256_salted::issue(document, proof_config, &signing_key, salt)` with a fresh,
+uniformly random `[u8; 32]` from a cryptographic random source. The proof
+configuration must contain one cryptosuite statement naming
+`eddsa-sha256-merkle-salted-2026` as an `xsd:string` or an
+`https://w3id.org/security#cryptosuiteString` literal. Omit
+`https://w3id.org/security#proofValue` from the configuration. The issuer
+canonicalizes the RDF dataset and sorts its quads by unsigned digest. It derives
+private leaf salts by HMAC-SHA-256 over the suite's leaf-salt domain and each
+zero-based index. Treat the resulting `SignedCredential`, including
+`signature || salt`, as private credential material. Pass the whole credential
+and issuer key to `sha256_salted::verify(&credential, &verifying_key)`. Each SHA
+verifier accepts only its declared suite.
+
+Successor issuance and verification use [RDFC-1.0 Appendix A serialization](https://www.w3.org/TR/rdf-canon/#canonical-quads)
+for blank-node hashing and canonical output. The document and configuration each
+allow up to 4 MiB of raw text and canonical text, 16,384 parsed quads before
+deduplication, 4,000 Hash N-Degree Quads calls and 20,000 permutation steps.
+Verification also caps the document at 16,384 physical lines and checks the
+96-byte proof value and canonical Ed25519 public key encoding before canonicalization.
+
+For private tree reconstruction, `sha256_salted::quad_hash` hashes a canonical
+RDFC-1.0 quad. It refuses triple terms, directional language-tagged literals and
+components whose UTF-8 byte length exceeds `u32::MAX`.
+`sha256_salted::root` takes the strictly increasing digests and issuance salt.
+`leaf_salt` and `leaf` derive the salt and leaf at a given index.
+`signed_message` binds the suite, issuance salt, exact count, root and canonical
+configuration digest. Keep the unsalted quad digests and derived salts private.
+Guest adoption is tracked by [#7391](https://github.com/sparq-org/sparq/issues/7391).
+
+## Post-quantum issuer members (opt-in)
+
+Two further members share the Schnorr member's quads, salted tree, metadata and
+trust-set layout; only the issuer signature differs. Neither changes the default
+member or its keys.
+
+* `hbs::issue(document, proof_config, &mut sparq_zk::hbs::SecretKey, salt)`
+  (`lms-poseidon2-merkle-2026`) signs with a stateful LMS-shaped hash-based
+  signature over Poseidon2 (`sparq_zk::hbs`: Winternitz one-time keys under a
+  Merkle tree, parameter set `Params::SUITE`). The key is one-time per leaf.
+  `SecretKey::generate(params, seed, id, populated, reserve)` and
+  `SecretKey::restore(.., next, reserve)` take a mandatory counter hook
+  `reserve(id, expected, next)`: every signing call invokes it before computing
+  a signature, and it must atomically compare the issuer's durable,
+  rollback-protected counter with `expected` and advance it to `next`
+  (`HbsError::LeafReused` on mismatch, `HbsError::Persistence` on missing state
+  or an uncertain write). A restore from a stale snapshot therefore fails its
+  first reservation instead of reusing a leaf; a crash after a reservation
+  burns the reserved leaves. An always-`Ok` hook is for tests only.
+  `sign_with_leaf` also refuses a leaf at or below the local counter.
+  `populated` builds `2^populated` one-time keys and is capped at 16, so a
+  `Params::SUITE` key (height 20) signs at most 65,536 messages; the remaining
+  subtrees are pseudorandom roots. `hbs::verify`, `hbs::message`,
+  `hbs::key_word` and `hbs::multikey` mirror the Schnorr API.
+* `mldsa::issue(document, proof_config, &mldsa::SigningKey, salt)`
+  (`mldsa44-poseidon2-merkle-2026`) signs the 64-byte `signing_input(message)`
+  with deterministic ML-DSA-44. `mldsa::signing_key(seed)` derives a key;
+  `mldsa::verify_message` is the verifier's native check of a released message.
+  The Multikey carries the Poseidon2 digest of the encoded public key.
+* `hbs::holder_multikey(key)` renders a hash-preimage holder key
+  (`sparq_zk::hbs::holder_hash_key(secret)`) as the 65-byte `f`-prefixed
+  literal the Noir opening expects.
+
+The Noir side is `zk/compose/compose_core/src/hbs.nr` (in-circuit verifier,
+vectors cross-checked by `crates/sparq-zk/tests/hbs_noir_vectors.rs`) and
+`zk/noir-query/core/src/suite_pq.nr` (member openings and holder binding).
+Poseidon2 is not an approved LMS hash: the construction is LMS-shaped, not a
+conforming RFC 8554 implementation.
+
 ## Comparison keys
 
-`comparison_key(&literal)` returns the class byte followed by its payload.
+`comparison_key(&literal)` returns the Poseidon2 class byte followed by its payload.
 Classes for decimals, IEEE values, zoned/local date-times, booleans and strings
 retain their existing payloads. Built-in integer-derived datatypes are validated
 against their value spaces and use the decimal class. XML Schema defines no
 additional built-in decimal-derived non-integer datatypes; unknown custom
 subtypes cannot be inferred from an IRI alone and get no key.
 
-Timezone-free `xsd:date` uses the calendar-day class. Valid timezoned dates get
-`UNREPRESENTABLE`: the day ordinal cannot retain timezone offsets, and the
-engine's mixed-timezone comparison is a partial order. This member adds no
-separate zoned-date key class. Invalid literals get `NONE`. Neither class
-can establish an order. Prefix keys establish an order only when prefixes differ.
+Poseidon2 and the SHA successor share the extended date and integer subtype keys.
+Timezone-free `xsd:date` with a year from `0001` through `9999` uses the calendar-day class.
+Valid dates with a timezone or a year outside that range get
+`UNREPRESENTABLE`. The SHA successor accepts timezone suffixes of `Z` or signed
+`HH:MM` on both datatypes and assigns `NONE` to invalid literals. Poseidon2
+retains its original timezone encoding for credential compatibility. Prefix keys
+establish an order only when prefixes differ.
 RDF term identity is key-independent: use `TermCell::identity()` in Noir and
 `poseidon::term_identity(&term)` in Rust. Scan, join, DISTINCT, sameTerm,
 parameters and released terms use identity; blank nodes also compare credential
@@ -133,6 +205,13 @@ private tree salt and count. It checks RDF positions, strict ordering, padding,
 leaf-salt derivation and the minimal tree. Credential scope must be fixed by the
 caller from the credential's dataset position. A blank-node join compares both
 `identity()` and credential scope.
+
+For authenticated queries `credential_content::digest` starts at
+`Poseidon2(MS26CONT, count)` using `poseidon::CONTENT_DOMAIN` and folds
+`Poseidon2(state, quad_hash)` over strictly increasing unsalted hashes
+of occupied quads (MRK-35). Compare the resulting private
+content digest together with the root issuer IRI. Changing the tree salt or
+slot capacity preserves this identity. Keep the digest out of public inputs.
 
 `suite::{open_credential_hidden, open_credential_revealed}` accept raw quads,
 leaf-salt witnesses, salt/count/configuration, raw creation and verification-method
@@ -226,6 +305,8 @@ is [#7391](https://github.com/sparq-org/sparq/issues/7391).
 
 Run `cargo test -p sparq-merkle-suite`, `nargo test` in the Noir core, and the
 live suite test from the ZK toolchain workflow.
+Run `cargo test -p sparq-merkle-suite --features sha256-salted --test sha_salted`
+for the successor's checked keys, salted tree vectors and cross-edition checks.
 `cargo run -p sparq-merkle-suite --example differential_vectors` emits the native
 corpus; `--example noir_differential_fixtures` emits the exact wiring and raw
 witnesses used by the live differential test. Each pair is checked in both

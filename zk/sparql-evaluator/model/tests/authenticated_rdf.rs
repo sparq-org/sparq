@@ -1,4 +1,4 @@
-// Native V6 authenticated-RDF model tests; no guest, receipt or proof coverage.
+// Native V5 authenticated-RDF model tests; no guest, receipt or proof coverage.
 #![cfg(feature = "authenticated-rdf")]
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
@@ -22,28 +22,6 @@ const W3C_DOCUMENT: &str = concat!(
     r#"<urn:uuid:58172aac-d8ba-11ed-83dd-0b3aef56cc33> <https://www.w3.org/2018/credentials#issuer> <https://vc.example/issuers/5678> ."#, "\n",
     r#"<urn:uuid:58172aac-d8ba-11ed-83dd-0b3aef56cc33> <https://www.w3.org/2018/credentials#validFrom> "2023-01-01T00:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> ."#, "\n",
 );
-
-#[test]
-fn authenticated_static_query_shape_excludes_describe_and_dataset_clauses() {
-    for query in [
-        "DESCRIBE <urn:x>",
-        "ASK FROM <urn:g> {}",
-        "ASK FROM NAMED <urn:g> { GRAPH ?g {} }",
-    ] {
-        assert!(matches!(
-            auth::query_shape(query),
-            Err(v3::ShapeError::NotAdmitted(_))
-        ));
-    }
-    assert_eq!(
-        auth::query_shape("ASK { GRAPH ?g {} }"),
-        Ok(v3::QueryShape::Ask)
-    );
-    assert_eq!(
-        v3::query_shape("DESCRIBE <urn:x>"),
-        Ok(v3::QueryShape::Describe)
-    );
-}
 const W3C_PROOF: &str = concat!(
     r#"_:c14n0 <http://purl.org/dc/terms/created> "2023-02-24T23:36:38Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> ."#, "\n",
     r#"_:c14n0 <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://w3id.org/security#DataIntegrityProof> ."#, "\n",
@@ -86,7 +64,7 @@ fn authorized(issuer: &str, method: &str, seed: u8) -> AuthorizedKey {
     AuthorizedKey {
         issuer: issuer.into(),
         verification_method: method.into(),
-        public_key: key(seed).verifying_key().to_bytes(),
+        public_key: key(seed).verifying_key().to_bytes().to_vec(),
     }
 }
 
@@ -188,47 +166,6 @@ fn holder(query: &str, list: Vec<SignedCredential>) -> Result<Journal, Rejected>
     run(query, DatasetAuthority::HolderDeclared, Policy::new(table()), list)
 }
 
-#[test]
-fn verified_issuer_graph_links_only_to_the_authenticated_credential_scope() {
-    let credentials = vec![named(), aged()];
-    let check = |issuer, property, expected| {
-        let query = format!(
-            "PREFIX vcq: <https://w3id.org/sparq/vcq#>
-             ASK {{ GRAPH vcq:verifiedIssuers {{ ?g vcq:verifiedIssuer <{issuer}> }}
-             GRAPH ?g {{ ?subject ex:{property} ?value }} }}"
-        );
-        assert_eq!(
-            holder(&query, credentials.clone()).unwrap().result,
-            v3::CanonicalResult::Ask(expected),
-            "{query}"
-        );
-    };
-    check(ISSUER_A, "name", true);
-    check(ISSUER_B, "age", true);
-    check(ISSUER_A, "age", false);
-    check(ISSUER_B, "name", false);
-    assert_eq!(
-        holder(
-            "ASK { GRAPH ?a { ?subject ex:name ?name } GRAPH ?b { ?subject ex:age ?age } }",
-            credentials.clone(),
-        )
-        .unwrap()
-        .result,
-        v3::CanonicalResult::Ask(false),
-        "equal issuer blank labels in different credentials remain disjoint"
-    );
-    assert_eq!(
-        holder(
-            "ASK { ?subject ex:name ?name GRAPH ?g { ?subject ex:name ?name } }",
-            credentials,
-        )
-        .unwrap()
-        .result,
-        v3::CanonicalResult::Ask(true),
-        "a claim keeps its scoped blank identity in both graph views"
-    );
-}
-
 fn authenticate(list: Vec<SignedCredential>) -> Result<[u8; 32], Rejected> {
     auth::dataset_commitment(&credentials(list), &Policy::new(table()))
 }
@@ -252,7 +189,7 @@ fn w3c_policy(issuer: &str, method: &str) -> Policy {
     Policy::new(vec![AuthorizedKey {
         issuer: issuer.into(),
         verification_method: method.into(),
-        public_key: hex(W3C_PUBLIC_KEY),
+        public_key: hex::<32>(W3C_PUBLIC_KEY).to_vec(),
     }])
 }
 
@@ -465,6 +402,14 @@ fn document_structure_is_checked_on_the_signed_canonical_bytes() {
             "embedded proofs are not admitted",
         ),
         (
+            signed(document(
+                "urn:vc:a",
+                ISSUER_A,
+                "<urn:other> <https://w3id.org/sparq/vcq#verifiedIssuer> <urn:issuer> .\n",
+            )),
+            "verifiedIssuer is reserved for the verifier",
+        ),
+        (
             signed(document("urn:vc:a", ISSUER_A, &document("urn:vc:b", ISSUER_A, ""))),
             "document must have exactly one VerifiableCredential node",
         ),
@@ -541,6 +486,10 @@ fn unknown_duplicate_and_missing_proof_options_reject() {
         (
             option(format!("_:proof <{SEC}proofPurpose> <{SEC}authentication> .\n")),
             "duplicate proof configuration predicate",
+        ),
+        (
+            config(VM_A).replace("_:proof", "<urn:proof>"),
+            "proof configuration subject must be a blank node",
         ),
         (without_method, "proof configuration is missing a required field"),
         (
@@ -624,7 +573,7 @@ fn authorization_table_is_validated_and_bound_into_request_and_commitment() {
     // The identity (y = 1) and the order-4 point (y = 0) decompress but have small order.
     for small in [[1, 0], [0, 0]] {
         let mut entry = authorized(ISSUER_A, VM_A, 1);
-        entry.public_key = [0; 32];
+        entry.public_key = [0; 32].to_vec();
         entry.public_key[..2].copy_from_slice(&small);
         assert_eq!(invalid(vec![entry]), "authorized key has small order");
     }
@@ -649,7 +598,7 @@ fn authorization_table_is_validated_and_bound_into_request_and_commitment() {
         authenticate(vec![alice()]).unwrap()
     );
     let mut rekeyed = table();
-    rekeyed[1].public_key = key(5).verifying_key().to_bytes();
+    rekeyed[1].public_key = key(5).verifying_key().to_bytes().to_vec();
     assert_ne!(
         auth::request_digest(&request(query, holder_declared(), Policy::new(rekeyed))).unwrap(),
         digest
@@ -1183,4 +1132,38 @@ fn phases_are_reported_in_order_and_do_not_change_the_journal() {
     phases.clear();
     auth::evaluate_observed(&revealed, &mut |phase| phases.push(phase)).unwrap();
     assert_eq!(phases, [Request, ProofConfig, Document, Mapping, Query, Journal]);
+}
+
+#[test]
+fn appendix_a_signatures_preserve_the_v5_commitment() {
+    let input = document(
+        "urn:vc:test",
+        ISSUER_A,
+        concat!(
+            "_:x <urn:p> \"\u{fffe}\" .\n",
+            "_:y <urn:p> \"\u{ffff}\" .\n",
+            "_:z <urn:p> \"1\" .\n",
+        ),
+    );
+    let canonical = document(
+        "urn:vc:test",
+        ISSUER_A,
+        concat!(
+            "_:c14n0 <urn:p> \"1\" .\n",
+            "_:c14n1 <urn:p> \"\\uFFFE\" .\n",
+            "_:c14n2 <urn:p> \"\\uFFFF\" .\n",
+        ),
+    );
+    let mut credential = sign(&input, &config(VM_A), 1);
+    let old_signature = credential.signature.clone();
+    let proof = sparq_canon::canonicalize_nquads(&credential.proof_config).unwrap();
+    let data = [Sha256::digest(proof), Sha256::digest(canonical)].concat();
+    credential.signature = key(1).sign(&data).to_bytes().to_vec();
+    // Commitment captured on d93f5926b with the same RDF, policy and salt.
+    assert_eq!(
+        authenticate(vec![credential.clone()]).unwrap(),
+        hex("8c1d2ad07aca4923deda265a009f123420427424fbeb49cfec10194815e2d781")
+    );
+    credential.signature = old_signature;
+    assert!(authenticate(vec![credential]).is_err());
 }

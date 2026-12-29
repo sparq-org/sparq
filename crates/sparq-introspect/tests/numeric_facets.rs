@@ -103,6 +103,18 @@ fn mixed_values_exclude_non_numeric_objects_from_the_summary() {
 }
 
 #[test]
+fn numeric_summary_includes_uncached_decimals() {
+    let graph =
+        Graph::load_str(&format!("<urn:s> <{AGE}> 1.000000000000000001 ."), "turtle").unwrap();
+    let id = graph.iter_ids().next().unwrap()[2];
+    assert_eq!(graph.numeric_value(id), None);
+    let response = facets(&graph, &requested_age());
+    assert_eq!(response.numeric.len(), 1);
+    let summary = &response.numeric[0];
+    assert_eq!((summary.min, summary.max, summary.count), (1.0, 1.0, 1));
+}
+
+#[test]
 fn non_numeric_only_predicate_has_no_numeric_summary() {
     let graph = Graph::load_str(
         &format!(

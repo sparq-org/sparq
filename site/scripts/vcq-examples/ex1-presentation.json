@@ -1,0 +1,16 @@
+{
+  "@context": ["https://www.w3.org/ns/credentials/v2", "https://w3id.org/sparq/vcq/v1"],
+  "type": ["VerifiablePresentation", "QueryAnswerPresentation"],
+  "requestDigest": "uVt2c…",
+  "inputCommitment": "uq0Lx…",
+  "signatureMode": "hidden",
+  "result": { "head": {}, "boolean": true },
+  "proof": {
+    "type": "QueryAnswerProof",
+    "proofPurpose": "queryAnswer",
+    "proofMethod": "https://method.example/proof/v1",
+    "challenge": "u3Jd8…",
+    "domain": "x509_san_dns:venue.example",
+    "proofValue": "uAAEC…"
+  }
+}

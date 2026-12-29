@@ -130,7 +130,75 @@ pub fn prepare_with_dataset(
     sparql: &str,
     over: &DatasetOverride,
 ) -> Result<Prepared, PrepareError> {
-    let (mut parsed, version) = sparq_engine::parse_versioned_query(SparqlParser::new(), sparql)
+    let request = prepare_parsed(ParsedQuery::parse(sparql), over)?;
+    Ok(Prepared {
+        form: request.form,
+        runnable: request.runnable(),
+        query: request.query,
+    })
+}
+
+/// Keep the original text and its parse together for one request. POST
+/// classification needs the syntax outcome before dataset selection.
+pub(crate) struct ParsedQuery<'a> {
+    pub(crate) text: &'a str,
+    result: Result<(Query, Vec<String>), sparq_engine::VersionedParseError>,
+}
+
+#[cfg(all(test, feature = "server"))]
+thread_local! {
+    pub(crate) static RUNNABLE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static QUERY_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl<'a> ParsedQuery<'a> {
+    pub(crate) fn parse(text: &'a str) -> Self {
+        #[cfg(all(test, feature = "server"))]
+        QUERY_PARSES.set(QUERY_PARSES.get() + 1);
+        Self {
+            text,
+            result: sparq_engine::parse_versioned_query(SparqlParser::new(), text),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn syntax_rejected(&self) -> bool {
+        self.result.as_ref().is_err_and(|e| e.is_syntax())
+    }
+}
+
+/// A validated request. Only string-based engine calls need an owned query.
+pub(crate) struct PreparedRequest<'a> {
+    pub(crate) form: QueryForm,
+    pub(crate) query: sparq_engine::PreparedQuery,
+    original: Option<&'a str>,
+}
+
+impl PreparedRequest<'_> {
+    pub(crate) fn runnable(&self) -> String {
+        #[cfg(all(test, feature = "server"))]
+        RUNNABLE_BUILDS.set(RUNNABLE_BUILDS.get() + 1);
+        if let Some(text) = self.original {
+            return text.to_owned();
+        }
+
+        // Display includes the rewritten dataset. VERSION labels live separately.
+        use std::fmt::Write;
+        let mut text = String::new();
+        for label in self.query.versions() {
+            writeln!(text, "VERSION \"{label}\"").expect("writing to a String");
+        }
+        write!(text, "{}", self.query.query()).expect("writing to a String");
+        text
+    }
+}
+
+pub(crate) fn prepare_parsed<'a>(
+    input: ParsedQuery<'a>,
+    over: &DatasetOverride,
+) -> Result<PreparedRequest<'a>, PrepareError> {
+    let (mut parsed, version) = input
+        .result
         .map_err(|e| PrepareError::Malformed(e.to_string()))?;
     let form = match parsed {
         Query::Select { .. } => QueryForm::Select,
@@ -138,25 +206,18 @@ pub fn prepare_with_dataset(
         Query::Construct { .. } => QueryForm::Construct,
         Query::Describe { .. } => QueryForm::Describe,
     };
-    let runnable = if over.is_empty() {
-        sparql.to_string()
+    let original = if over.is_empty() {
+        Some(input.text)
     } else {
         set_query_dataset(&mut parsed, over.to_query_dataset()?);
-        // Re-serialise the rewritten algebra: spargebra's `Display` re-emits the FROM / FROM
-        // NAMED clauses, and the engine re-parses this string (the CONSTRUCT / DESCRIBE path).
-        let announcements = version.iter().map(|label| format!("VERSION \"{label}\"\n")).collect::<String>();
-        format!("{announcements}{parsed}")
+        None
     };
-    // (sq-7d3dj.34.1) Carry the algebra we JUST parsed (the original query, or — under
-    // a dataset override — the rewritten one, which `runnable` was serialised FROM, so the two
-    // denote the same query) so the SELECT / ASK floor path executes it prepared, without the
-    // engine re-parsing `runnable`.
     let query = sparq_engine::PreparedQuery::from_query_with_versions(parsed, version)
         .map_err(PrepareError::Malformed)?;
-    Ok(Prepared {
+    Ok(PreparedRequest {
         form,
-        runnable,
         query,
+        original,
     })
 }
 
@@ -357,6 +418,45 @@ mod tests {
         assert!(SparqlParser::new().parse_query(&p.runnable).is_ok());
     }
 
+    fn sequence_dataset() -> Graph {
+        Graph::load_dataset(
+            "<urn:a> <urn:p> <urn:b> <urn:g> .\n<urn:b> <urn:q> <urn:c> <urn:g> .",
+            "nquads",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn dataset_overrides_preserve_sequences_in_construct() {
+        let query = "CONSTRUCT { ?s <urn:answer> ?o } WHERE { ?s <urn:p>/<urn:q> ?o }";
+        let data = sequence_dataset();
+        let rewritten = prepare_with_dataset(
+            query,
+            &DatasetOverride { default: vec!["urn:g".into()], named: vec![] },
+        )
+        .unwrap();
+        let triples = sparq_engine::construct(&data, &rewritten.runnable).unwrap();
+        let expected = sparq_engine::construct(
+            &data,
+            "CONSTRUCT { <urn:a> <urn:answer> <urn:c> } WHERE {}",
+        )
+        .unwrap();
+        assert_eq!(triples, expected);
+    }
+
+    #[test]
+    fn dataset_overrides_preserve_sequences_in_update() {
+        let update = "INSERT { ?s <urn:answer> ?o } WHERE { ?s <urn:p>/<urn:q> ?o }";
+        let mut data = sequence_dataset();
+        let rewritten = apply_update_dataset(
+            update,
+            &UsingOverride { default: vec!["urn:g".into()], named: vec![] },
+        )
+        .unwrap();
+        sparq_engine::update_in_place(&mut data, &rewritten).unwrap();
+        assert!(sparq_engine::ask(&data, "ASK { <urn:a> <urn:answer> <urn:c> }").unwrap());
+    }
+
     #[test]
     fn named_graph_uri_synthesizes_from_named_clause() {
         let over = DatasetOverride {
@@ -430,6 +530,23 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn syntax_rejected_matches_the_query_grammar_before_preparation() {
+        for text in [
+            "VERSION 'unsupported' ASK {}",
+            "PREFIX ex: <urn:> VERSION '1.2' SELECT * { ?s ex:p ?o }",
+            "VERSION '1.1' CLEAR DEFAULT",
+            "SELECT * WHERE {",
+        ] {
+            assert_eq!(
+                ParsedQuery::parse(text).syntax_rejected(),
+                SparqlParser::new().parse_query(text).is_err(),
+                "{text}"
+            );
+        }
     }
 
     // Protocol dataset rewriting must retain query VERSION metadata.

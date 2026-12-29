@@ -1,0 +1,5 @@
+{
+  "pr": 7041,
+  "date": "2026-12-12",
+  "reason": "Shared scan selection now accounts for the store's index orders and DISTINCT checks repeated blank node labels in all builds. The persisted index length check applies only with mmap. Conditioned incidence remains opt-in."
+}

@@ -3,8 +3,16 @@
 use super::{ResourceMeta, SparqError};
 use std::time::{Duration, SystemTime};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod subtree;
+#[cfg(not(target_arch = "wasm32"))]
+pub use subtree::{Subtree, SubtreeOp};
+
 pub const VERSIONS: &str = "urn:x-sparq-lws:versions/";
 pub const TRASH: &str = "urn:x-sparq-lws:trash/";
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const HISTORY_SWEEP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Retention settings shared by the store and the protocol adapters. Disabled by default.
 #[derive(Clone, Debug)]
@@ -162,11 +170,16 @@ pub struct ExpiredEntry {
 }
 
 pub(crate) fn data_resource(iri: &str) -> bool {
+    !iri.ends_with('/') && trash_eligible(iri)
+}
+
+/// Keep the trailing slash when classifying access-control documents. A
+/// container can have an .acl or .acr slug and still hold ordinary resources.
+pub(crate) fn trash_eligible(iri: &str) -> bool {
     (iri.starts_with("http://") || iri.starts_with("https://"))
-        && !iri.ends_with('/')
         && !crate::authz::mode::is_acl_resource(iri)
-        && !iri.rsplit('/').next().is_some_and(|s| s.ends_with(".acr"))
-        && !iri.ends_with(".meta")
+        && !iri.ends_with(".acr")
+        && !iri.trim_end_matches('/').ends_with(".meta")
         && !iri.split('/').any(|s| {
             matches!(
                 s,
@@ -174,6 +187,14 @@ pub(crate) fn data_resource(iri: &str) -> bool {
             )
         })
 }
+/// The only trash record carrying authorization fields is the top-level member.
+pub(crate) fn trash_root(iri: &str) -> &str {
+    match iri.strip_prefix(TRASH).and_then(|tail| tail.find('/')) {
+        Some(i) => &iri[..=TRASH.len() + i],
+        None => iri,
+    }
+}
+
 pub(crate) fn version_dir(iri: &str) -> String {
     format!("{VERSIONS}{}/", super::sha_hex(iri))
 }
@@ -537,6 +558,16 @@ mod tests {
     fn data_resources_exclude_access_control_documents() {
         for name in [".acl", "note.acl", ".acr", "note.acr"] {
             assert!(!data_resource(&format!("{ROOT}{name}")), "{name}");
+            assert!(!trash_eligible(&format!("{ROOT}{name}")), "{name}");
+        }
+        for name in [
+            ".lws/trash/",
+            ".versions/",
+            "a/.trash/",
+            "a.meta",
+            "a.meta/",
+        ] {
+            assert!(!trash_eligible(&format!("{ROOT}{name}")), "{name}");
         }
         assert!(data_resource(IRI));
         assert!(data_resource(&format!("{ROOT}folder.acr/note")));

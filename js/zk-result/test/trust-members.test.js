@@ -1,11 +1,10 @@
 import { before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { prove, verify } from '../index.js';
-import { fixture } from './helpers/fixtures.js';
+import { fixture, scopedQuery } from './helpers/fixtures.js';
 
 const issuerA = 'urn:issuer:a';
 const issuerB = 'urn:issuer:b';
-const scope = query => query.replace('WHERE {', `WHERE { ?g <https://w3id.org/sparq/vcq#verifiedIssuer> <${issuerA}> . GRAPH ?g {`) + '\n}';
 let flat, scoped, mixed, roster;
 before(async () => {
   flat = fixture();
@@ -16,7 +15,7 @@ before(async () => {
   ];
   // One policy object, with the query package's exact member field names.
   flat.policy.trustMembers = [roster[1], roster[0], roster[1]];
-  scoped = { ...flat, query: scope(flat.query) };
+  scoped = { ...flat, query: scopedQuery(issuerA) };
   Object.assign(flat, await prove(flat));
   Object.assign(scoped, await prove(scoped));
   mixed = fixture(true);

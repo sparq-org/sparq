@@ -22,8 +22,9 @@ From `research/ARCHITECTURE.md` and `research/BENCHMARKS.md`:
   GOO** join ordering by DEFAULT. An OPT-IN `dp-planner` feature (bead `sq-iywur`) adds a
   connected-subgraph-complement-pair (**DPccp**) dynamic-programming enumerator that finds
   a `Cout`-optimal *bushy* tree, **falling back to GOO above a connected-subgraph budget**
-  (and on disconnected BGPs). It is order-only (result-identical to GOO) and OFF by default.
-  Hypergraph **DPhyp** / interesting-orders-in-the-DP-table are NOT implemented. Cardinality
+  (and on disconnected BGPs). Plain, unbudgeted single-key BGPs can use ordered
+  scans, index bind joins and optional semijoin prefilters in the winning tree.
+  DPhyp and interesting orders in the DP table remain unimplemented. Cardinality
   from block-metadata counts + per-relation multiplicities + **characteristic sets** for stars.
 - **Execution:** a **materialising evaluator** — builds `Vec<SmallVec<[Id;4]>>`
   rows. **No SIMD kernels, no compilation, and the query evaluator is still

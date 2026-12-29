@@ -56,8 +56,9 @@
   features: "geof_accessors"
   test: true
 
+# Also exercise GeoSPARQL preparation with the engine's algebra optimizer.
 # Shared comparator tests always run; the external corpus is fixture-gated.
 - name: "sparq-geo (geosparql-benchmark)"
   crate: "sparq-geo"
-  features: "geosparql_rewrite,geof_accessors"
+  features: "geosparql_rewrite,geof_accessors,sparq-engine/algebra-rewrite"
   test: true

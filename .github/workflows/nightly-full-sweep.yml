@@ -18,8 +18,8 @@
 # NAME also carries the whole-word `advisory` token and is DECLARED in
 # .github/advisory-registry.json.
 #
-# FAILURE REPORTING. A failing category shows as a red job in the nightly run (and its artifacts);
-# nothing files issues automatically — read the nightly runs.
+# FAILURE REPORTING. A failing category shows as a red job in the nightly run (and its artifacts),
+# and nightly-alerts.yml keeps the lane's open issue current.
 #
 # HONEST COVERAGE NOTES (validate/extend on first CI runs; tracked as follow-ups, not silently):
 #   • The full-inventory AXE scan (sq-izpab) is now implemented in e2e/nightly/ and activated by
@@ -130,7 +130,7 @@ jobs:
       run:
         working-directory: site
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Force-fail check (routing validation)
         env:
@@ -142,7 +142,7 @@ jobs:
           esac
           echo "a11y: no forced failure"
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -238,7 +238,7 @@ jobs:
         run: npm run test:e2e
       - name: Upload Playwright report on failure
         if: failure() && needs.config.outputs.mode == 'full'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-a11y-report
           path: |
@@ -257,7 +257,7 @@ jobs:
       run:
         working-directory: site
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Force-fail check (routing validation)
         env:
@@ -269,7 +269,7 @@ jobs:
           esac
           echo "visual: no forced failure"
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -376,7 +376,7 @@ jobs:
         run: npm run vr:update
       - name: Upload regenerated baselines for review
         if: always() && needs.config.outputs.vr_refresh == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: refreshed-visual-baselines
           path: site/e2e/visual/baselines/
@@ -385,7 +385,7 @@ jobs:
 
       - name: Upload visual diff artifacts on failure
         if: failure() && needs.config.outputs.mode == 'full'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-visual-diffs
           path: |
@@ -408,11 +408,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Download the re-minted baselines
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: refreshed-visual-baselines
           path: ${{ runner.temp }}/vr-artifact
@@ -469,7 +469,7 @@ jobs:
       # The nightly-only firefox/webkit projects are opted in here (site/playwright.config.ts).
       SPARQ_NIGHTLY_BROWSERS: "1"
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Force-fail check (routing validation)
         env:
@@ -481,7 +481,7 @@ jobs:
           esac
           echo "cross-browser: no forced failure"
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -540,7 +540,7 @@ jobs:
             --project firefox --project webkit
       - name: Upload Playwright report on failure
         if: failure() && needs.config.outputs.mode == 'full'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-cross-browser-report
           path: |
@@ -559,7 +559,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Force-fail check (routing validation)
         env:
@@ -586,7 +586,7 @@ jobs:
         if: needs.config.outputs.mode == 'full'
         with:
           targets: wasm32-unknown-unknown
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: needs.config.outputs.mode == 'full'
         with:
           node-version: 22
@@ -634,13 +634,11 @@ jobs:
       - name: Build the WASM bundle (shacl,jsonld; the in-tab engine)
         if: needs.config.outputs.mode == 'full'
         working-directory: js
-        run: |
-          npm install
-          npm run build:wasm
+        run: npm run build:wasm
       - name: Build the GUI frontend static export (root-relative; embedded by the shell)
         if: needs.config.outputs.mode == 'full'
         run: |
-          npm install
+          npm install --ignore-scripts # as in gui.yml `gui-app`
           (cd gui/app && npm run build:tauri)
       # --features custom-protocol (bead sq-t6492): a plain `cargo build` sets Tauri's cfg(dev),
       # which makes the webview load `devUrl` (http://localhost:3001) — "Connection refused" under
@@ -682,7 +680,7 @@ jobs:
             xvfb-run --auto-servernum dbus-run-session -- npm run test:e2e
       - name: Upload failure artifacts
         if: always() && needs.config.outputs.mode == 'full'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-tauri-e2e-artifacts
           path: gui/e2e/artifacts/
@@ -707,7 +705,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 50
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Documented-untested per-platform tauri driver plan
         shell: bash
         run: |

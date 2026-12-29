@@ -9,10 +9,11 @@ re-review when Fable returns. Date: 2026-07-19. Bead sq-yyro (parent MPC epic sq
 for re-review). Date: 2026-07-19. Bead **sq-yyro** (parent MPC epic **sq-pwr**; issue #2989,
 parent #2629).
 
-**Implementation status (updated 2026-08-01, issue #3531).** The record was authored *before* any
-dealer-less implementation existed and the tier statements below are written in that voice. Since
-then the **PRSS online generator has landed** (`crate::prss`, §5 item 1) on a **simulated** seed
-setup. §4a is the authoritative accounting of what is and is not implemented; where the
+**Implementation status (updated 2026-12-24, issues #3531, #3532, #3533).** The record was
+authored *before* any dealer-less implementation existed and the tier statements below are written
+in that voice. Since then the **PRSS online generator has landed** (`crate::prss`, §5 item 1) on a
+**simulated** seed setup, and so have the **coin-toss source and the checked sharing of a holder's
+own input** (`crate::coin_toss`, §5 items 2 and 3). §4a is the authoritative accounting of what is and is not implemented; where the
 "as authored" text below conflicts with it, §4a wins.
 
 **Scope.** How sparq-mpc replaces its **single-trusted-dealer randomness simulation** with a
@@ -52,7 +53,7 @@ pending *after* the PRSS generator landed, which is why no variant is `deployabl
 ## 0. Ground truth: where randomness comes from TODAY (verified against `origin/main`)
 
 - **The masking CSPRNG is honest at the single-dealer level (sq-1vt, CLOSED).**
-  `crate::rng::SecureRng` is an owned ChaCha20 CSPRNG seeded from OS entropy (`getrandom::fill`),
+  `crate::rng::SecureRng` is a ChaCha20 CSPRNG seeded from OS entropy (`getrandom::fill`),
   drawn as **uniform** `F_p` elements by rejection sampling (no modulo bias), with the key
   schedule `ZeroizeOnDrop`-scrubbed (sq-it50) and the deterministic `InsecureTestRng` gated out
   of default builds. **This is not the gap** — the *quality* of the randomness is fine.
@@ -251,6 +252,9 @@ The seam is a single new module carrying:
     (the §1 threat). Documented semi-honest-only until the nonzero-establishment path
     (biasing-resistant generation + an authenticated distributed zero-test, §1) backs it — an
     IT-MAC on the open alone does not prove `r ≠ 0`.
+  - `shared_zero_2t() -> Result<Vec<Share>, MpcError>` — a random degree-`2t` sharing of zero,
+    added to a product sharing before it is opened (`shamir::open_product`). The provided version
+    builds it from `t` masks, without a message; both dealer-less sources use that one.
   - `vss_own_input(secret) -> Result<Vec<Share>, MpcError>` — a holder shares its OWN input
     (dealer-less VSS in a real deployment; a plain sharing in the semi-honest simulation).
 - **`enum RandomnessModel { TrustedDealerSim, Prss, HonestMajorityCoinToss }`** — with
@@ -278,7 +282,7 @@ same trait — swapped in by `RandomnessModel`, never by concrete type.
 
 ---
 
-## 4a. Implementation status (authoritative; updated 2026-08-01, issue #3531)
+## 4a. Implementation status (authoritative; updated 2026-12-24)
 
 What has actually landed behind the seam, separated from what the sections above *specify*.
 
@@ -303,26 +307,61 @@ the crate was not already trusting at the computational tier. This is an *engine
 from standard primitives, **not** a proof and **not** an audited reduction — the pseudorandomness
 caveat of §2.1 cons 2 applies unchanged, and `sq-qhy4` external sign-off is pending.
 
+**Implemented — checked sharing of a holder's own input (`crate::vss`, §3, §5 item 3).** The
+holder shares with a symmetric polynomial `F(x, y)` of degree `t` in each variable (BGW). It sends
+party `i` the row `F(i, y)`; each two parties compare `F(i, j)` over their private channel; each
+party broadcasts which comparisons failed. No complaint means acceptance, with `F(i, 0)` as party
+`i`'s share. Any complaint starts one dispute round of broadcast evidence, and then the sharing is
+refused. Decisions:
+- *No Feldman or Pedersen commitments.* The field has 61 bits, so a commitment needs another group
+  whose order matches the field or a proof across groups. The pairwise check needs no further
+  assumption beyond the channels.
+- *What it rests on.* Private authenticated channels between each two parties, an authenticated
+  broadcast, synchronous rounds, and at most `t` corrupted parties. The process simulates all four.
+- *What a refusal says.* It names the pairs in dispute; at least one party of each pair deviated.
+  A party is named alone only when the broadcast messages prove it: it stayed silent, contradicted
+  its own message, or is disputed by more than `t` others.
+- *No completion.* Every detected deviation ends the run, for every `n`.
+- *The threshold matters.* If exactly `t` of `2t + 1` parties are corrupted, any `t + 1` honest
+  shares lie on some polynomial of degree `t`. The check then fixes the value that the honest
+  parties hold; it does not show that this value is what the holder meant.
+
+**Implemented — the coin-toss source (`crate::coin_toss`, §2.2, §5 item 2).**
+`CoinTossRandomness` reports `RandomnessModel::HonestMajorityCoinToss` and has no setup. Each party
+shares a random number with the scheme above and the shares are added (the VSS-summed variant). It
+does not commit to the numbers first: at most `t` shares of an honest number are independent of it,
+so there is nothing for a late party to adapt to, and an accepted sharing already fixes the number.
+- *Nonzero mask.* The parties toss `r` and `s`, multiply them, and open only `r·s`.
+  Nobody evaluates `r`. The open is `shamir::open_product`, which adds a random sharing of zero,
+  built from `t` more masks. It is not authenticated, so this is semi-honest.
+- *Shuffle.* `t + 1` parties in turn apply a permutation of their own through a Waksman network
+  with secret-shared control bits. Semi-honest: no step proves that a permutation was applied.
+
 **NOT implemented — the gaps that keep this non-deployable.**
-- **Setup is a SIMULATED one-time trusted setup, not dealer-less key agreement.** The `C(n, t)`
+- **PRSS setup is a SIMULATED one-time trusted setup, not dealer-less key agreement.** The `C(n, t)`
   replicated seeds are drawn locally from OS entropy. §6 Q3 is still open, and the real
   replicated-seed distribution is not built.
-- **The `r ≠ 0` check is CENTRAL, a simulation artefact.** The rejection evaluates
+- **The PRSS `r ≠ 0` check is CENTRAL, a simulation artefact.** The rejection evaluates
   `r = Σ_A PRF(k_A, ctr)` directly, which is possible only because this in-process simulation
-  holds every seed; no party can do it. The distributed zero-test of §1 part 1 / §5 item 4 is the
-  replacement and has not landed, so `shared_nonzero_mask` stays **semi-honest-only**.
-- **Dealer-less VSS is absent.** `PrssRandomness::vss_own_input` returns `NotYetImplemented`:
+  holds every seed; no party can do it. The coin-toss source has a distributed zero-test, but
+  without authenticated opens (§1 part 1 / §5 item 4), so `shared_nonzero_mask` stays
+  **semi-honest-only** for every source.
+- **PRSS does not share inputs.** `PrssRandomness::vss_own_input` returns `NotYetImplemented`:
   PRSS generates correlated randomness, it does not verifiably share a holder's own input (§3,
   §5 item 3).
-- **No malicious-tier property.** Nothing detects a party emitting a wrong share; §5 item 4 is
-  untouched.
-- **In-process simulation.** All `n` shares are computed in one process, which holds every seed.
+- **No malicious-tier property for a whole query.** Only the sharing step detects a party that
+  deviates. Nothing detects a wrong re-share in a multiplication, a wrong share in an open, or a
+  shuffle that is no permutation.
+- **No wire format.** The messages of the checked sharing are typed, but `transport` does not
+  carry them.
+- **In-process simulation.** One process plays all `n` parties and holds every seed and generator.
   What is demonstrated is protocol *structure* — which seed may enter which share, and that the
   output is a correct degree-`t` sharing — never process or network isolation.
-- **Coin-toss (§5 item 2) and caller wiring (§5 item 5) are untouched.**
+- **Caller wiring (§5 item 5) is partial.** `crate::coin` is not the coin-toss source: it tosses the public challenge of the batched IT-MAC check, not a secret-shared
+  mask.
 
-**Deployment status: unchanged.** `RandomnessModel::Prss.deployable()` is still `false`, so
-`require_deployable()` refuses this source exactly as it refuses the single-dealer simulation.
+**Deployment status: unchanged.** `deployable()` is still `false` for every variant, so
+`require_deployable()` refuses both dealer-less sources exactly as it refuses the single-dealer simulation.
 Acceptance stays tied to a *validated* construction (§5 item 5), never to the self-reported label,
 and the crate remains research-grade and externally unaudited (`sq-qhy4` pending).
 
@@ -337,13 +376,17 @@ and the crate remains research-grade and externally unaudited (`sq-qhy4` pending
    replicated-seed *distribution* is still a simulated trusted setup. See §4a.
 2. **Distributed coin-toss** (general-`n` / setup-free fallback): commit-open (or VSS-summed)
    joint randomness; `CoinTossRandomness: DistributedRandomness`.
+   **Status: LANDED**, VSS-summed, in one process (#3532). See §4a.
 3. **Dealer-less honest-majority VSS** for `vss_own_input` in the malicious tier (pairwise
    consistency / Feldman), composing with `crate::robust` on the output side.
+   **Status: LANDED**, pairwise consistency with abort, in one process (#3533). See §4a.
 4. **`r = 0` active defense**: biasing-resistant joint generation **plus** a distributed nonzero
    zero-test-and-redraw whose opens are IT-MAC-authenticated (`mpc-malicious-security-design.md`
    sq-km34.*) — the two composed (§1), NOT a MAC-checked open alone, which authenticates that `m`
    equals `[d·r]` but not that `r ≠ 0`. Promotes `shared_nonzero_mask` from semi-honest-only to
    malicious-with-abort.
+   **Status: OPEN.** The coin-toss source has the joint generation and an unauthenticated
+   zero-test; the authenticated opens are missing.
 5. **Wire the callers** (`secure_equal`, `degree_reduce`, oblivious-shuffle control bits) to draw
    through `&mut dyn DistributedRandomness` instead of the inherent dealer methods — with the
    production entry points gated through `require_deployable()` — so the dealer-less source is
@@ -351,7 +394,7 @@ and the crate remains research-grade and externally unaudited (`sq-qhy4` pending
    coin-toss constructions themselves (an unforgeable construction boundary), not to the
    descriptive `RandomnessModel` label a source self-reports.
    **Status: IN PROGRESS** (#6117). The seam reports `parties()` / `threshold()`. In every case
-   below the single-dealer simulation draws exactly what it drew before the routing (pinned by
+   below the single-dealer simulation draws what it drew before the routing, plus one sharing of zero for each product open (pinned by
    seeded tests: returned sharings, a witness draw after the call, and for the larger stages the
    complete draw transcript — every seam method and returned value, in order), and a source that
    cannot serve a call makes it fail closed with that source's own error.
@@ -361,11 +404,12 @@ and the crate remains research-grade and externally unaudited (`sq-qhy4` pending
      (`shamir::degree_reduce_through`).
    - The hidden-value **equality** path (`join::HiddenValueJoin::secure_equal` /
      `secure_equal_shared`) — both key sharings via `vss_own_input`, the equality mask via
-     `shared_nonzero_mask`.
+     `shared_nonzero_mask`, and the open via `shamir::open_product`, which draws `shared_zero_2t`.
    - The whole **comparison / equality-to-bit** chain in `compare`: operand bits via
      `vss_own_input` (`share_bits`), every chain multiplication's degree reduction via
-     `degree_reduce_through`, and the `secret_is_zero` / square-protocol masks via
-     `shared_nonzero_mask`. So `secure_greater_than`, `secure_threshold`, `secure_equal_to_bit`
+     `degree_reduce_through`, the `secret_is_zero` / square-protocol masks via
+     `shared_nonzero_mask`, and their opens via `shamir::open_product`. So
+     `secure_greater_than`, `secure_threshold`, `secure_equal_to_bit`
      and `disclose_threshold_verdict` (including the Rabbit full-field decomposition and its
      in-protocol range proof) all run their randomness over the seam. Their PUBLIC signatures are
      unchanged: the three operand-taking entry points still take `&mut ShamirDealer` and delegate
@@ -383,7 +427,7 @@ and the crate remains research-grade and externally unaudited (`sq-qhy4` pending
      `eval_bounded_path_hidden_slots_through`; the public functions delegate).
    - The **input-dealing** paths — `ShamirBackend`'s `MpcBackend::share_private_input` /
      `share_private_inputs` (each holder's own input, row by row in the value-sorted order, via
-     `vss_own_input`; in-crate `share_private_input_through` / `share_private_inputs_through`) and
+     `vss_own_input`; `share_private_input_through` / `share_private_inputs_through`) and
      `join::BatchedHiddenInput::shared_keys` (one `vss_own_input` per key, in row order;
      `shared_keys_through`), so `HiddenValueJoin::batched_join` draws its key columns and its
      equality masks through the seam (`batched_join_through`). `share_batch` is exactly a `share`
@@ -397,15 +441,21 @@ and the crate remains research-grade and externally unaudited (`sq-qhy4` pending
    DISTINCT / path stages run only their draw-free shapes (an empty DISTINCT, `k = 1` with
    distinct endpoint pairs, `{0,1}` over a single predicate with no self-loop and no repeated endpoint pair); every shape that needs a holder's own
    input shared — including every non-empty private-input or batched-key sharing — fails closed
-   with PRSS's `NotYetImplemented`. These are shape checks only: they add no VSS / consistency
+   with PRSS's `NotYetImplemented`. The coin-toss source serves every seam method. These are shape checks only: they add no VSS / consistency
    guarantee, and nothing here is maliciously secure.
 
+   - The **oblivious output stage** — `oblivious_join::oblivious_set_output_through`: the
+     selector, tag and payload sharings via `vss_own_input`, a degree reduction of every selected
+     element, and the shuffle via `oblivious_shuffle`.
+
+   *Public entry points that take a source:* `pipeline::run_federated_through`,
+   `HiddenValueJoin::batched_join_through` and `fully_oblivious_batched_join_through`,
+   `ShamirBackend::share_private_input_through` and `share_private_inputs_through`, and
+   `compare::disclose_threshold_verdict_through`. With the coin-toss source they mint no dealer.
+   The entry points without a source argument still use the simulated dealer.
+
    *Still calling the dealer directly:*
-   - The **oblivious output stage** — `oblivious_join::oblivious_set_output`'s selector / tag
-     sharings and the oblivious shuffle's permutation draws. It mints its own dealer from the
-     backend, so `hidden_distinct` / `hidden_path` / the batched joins still reach the dealer
-     there.
-   - The IT-MAC twins (`authenticated` / `auth_compare` / `auth_disclose`), which draw through
+   - The IT-MAC twins (`authenticated` / `auth_compare` / `auth_disclose` / `auth_join`), which draw through
      their `MacSession`.
    - `transport` and `bench`.
    - `ShamirDealer::draw_bit`, used only by the test-only reference generator
@@ -438,7 +488,8 @@ and the crate remains research-grade and externally unaudited (`sq-qhy4` pending
 
 PRSS (Cramer–Damgård–Ishai TCC'05; eprint 2021/1223; IETF draft-thomson-ppm-prss); BGW VSS
 (STOC'88); Feldman VSS (FOCS'87); Pedersen VSS (CRYPTO'91); CDN (EUROCRYPT'01); Damgård–Nielsen
-DN07 (CRYPTO'07); Rabbit (eprint 2021/119); Canetti UC-without-setup for honest majority
-(FOCS'01). In-crate: `crate::rng` (sq-1vt/sq-it50), `crate::shamir` (sq-dvuc degree reduction),
+DN07 (CRYPTO'07); Rabbit (eprint 2021/119); Canetti UC for honest majority without a
+CRS/PKI, given ideal authenticated/private channels and broadcast where required (FOCS'01; see
+`mpc-composition-uc-posture.md` §1). In-crate: `crate::rng` (sq-1vt/sq-it50), `crate::shamir` (sq-dvuc degree reduction),
 `crate::robust` (sq-m34i), the square-protocol random bit (sq-mnv5/sq-bgsn), and
 `mpc-malicious-security-design.md` (sq-km34.*).

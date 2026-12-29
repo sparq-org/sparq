@@ -1360,38 +1360,53 @@ fn a_nested_backward_producer_keeps_its_bound_member() {
 }
 
 #[test]
-fn the_forward_nested_closure_twin_keeps_its_existing_formula_value() {
-    let closure = reason_n3_terms(
-        &format!(
-            "{P}:s :val :v .\n\
-             {{ {{ :a :p {{ :b :c ?y }} . {{ :a :p ?w }} => {{ :a :q ?w }} . }} \
-             log:conclusion ?c . ?x :val ?y }} => {{ ?x :res ?c }} .\n\
-             {{ :s :res ?c }} => {{ :out :got ?c }} ."
-        ),
-        None,
-    )
-    .expect("forward twin reasons");
+fn forward_closures_substitute_inline_subjects_and_preserve_stored_values() {
     let iri = |s: &str| Term::Iri(format!("http://ex/{s}"));
-    let value = Term::Formula(vec![[iri("b"), iri("c"), Term::Var("y".into())]]);
-    let answer = [
-        iri("out"),
-        iri("got"),
-        Term::Formula(vec![
-            [iri("a"), iri("p"), value.clone()],
-            [
-                Term::Formula(vec![[iri("a"), iri("p"), Term::Var("w".into())]]),
-                Term::Iri("http://www.w3.org/2000/10/swap/log#implies".into()),
-                Term::Formula(vec![[iri("a"), iri("q"), Term::Var("w".into())]]),
-            ],
-            [iri("a"), iri("q"), value],
-        ]),
-    ];
-    let answers: Vec<_> = closure
-        .facts
-        .iter()
-        .filter(|t| t[0] == iri("out"))
-        .collect();
-    assert_eq!(answers, vec![&answer]);
+    let formula = "{ :a :p { :b :c ?y } . { :a :p ?w } => { :a :q ?w } . }";
+    // The scheduler evaluates the join before the inline closure. A formula
+    // read from the store keeps its own ?y even with that binding in scope.
+    for (data, premise, y) in [
+        (
+            String::new(),
+            format!("{formula} log:conclusion ?c . ?x :val ?y"),
+            iri("v"),
+        ),
+        (
+            format!(":doc :is {formula}."),
+            "?x :val ?y . :doc :is ?f . ?f log:conclusion ?c".into(),
+            Term::Var("y".into()),
+        ),
+    ] {
+        let closure = reason_n3_terms(
+            &format!(
+                "{P}:s :val :v . {data}
+                 {{ {premise} }} => {{ ?x :res ?c }} .
+                 {{ :s :res ?c }} => {{ :out :got ?c }} ."
+            ),
+            None,
+        )
+        .expect("forward twin reasons");
+        let value = Term::Formula(vec![[iri("b"), iri("c"), y]]);
+        let answer = [
+            iri("out"),
+            iri("got"),
+            Term::Formula(vec![
+                [iri("a"), iri("p"), value.clone()],
+                [
+                    Term::Formula(vec![[iri("a"), iri("p"), Term::Var("w".into())]]),
+                    Term::Iri("http://www.w3.org/2000/10/swap/log#implies".into()),
+                    Term::Formula(vec![[iri("a"), iri("q"), Term::Var("w".into())]]),
+                ],
+                [iri("a"), iri("q"), value],
+            ]),
+        ];
+        let answers: Vec<_> = closure
+            .facts
+            .iter()
+            .filter(|t| t[0] == iri("out"))
+            .collect();
+        assert_eq!(answers, vec![&answer]);
+    }
 }
 
 #[test]

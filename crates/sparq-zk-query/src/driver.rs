@@ -1,33 +1,116 @@
 //! Query preparation and proof lifecycle over the shared native proving driver.
-//! Credential authentication uses the shared Merkle suite and issuer membership.
+//! Both credential profiles use the canonical issuer membership tree.
 
 use crate::{
     answer::Answer,
-    capacity::{Bounds, OpeningProfile},
+    capacity::{Bounds, BucketPolicy, OpeningProfile},
     codegen,
     credential::{Credential, SuiteEncoder},
+    credential_pq::{self, PqCredential, PqPolicy},
     interp::{self, EncodeTerm},
     lower::lower,
-    plan::{EnvelopeFeatures, Plan},
-    request::{self, Request},
+    plan::{CommitmentHash, EnvelopeFeatures, Plan},
+    request::{self, IssuerPolicy, Request},
     statement::{public_input_bytes, Layout, Statement},
     witness, Error,
 };
 use oxrdf::Term;
 use sparq_query_protocol::{consume_challenge, ChallengeStore, Identifier};
-use sparq_zk_compose::driver::ProgramProver;
+use sparq_zk_compose::driver::{ProgramProver, ProofArtifacts};
 use std::{
     collections::BTreeMap,
     fs,
+    panic::{RefUnwindSafe, UnwindSafe},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 pub use crate::presentation::{Prepared, Presentation};
 
+#[cfg(feature = "provekit")]
+pub(crate) mod provekit;
+
+/// Authorized private inputs and independently reconstructed statement for a native prover.
+pub struct BackendWitness<'a> {
+    pub credentials: &'a [Credential],
+    pub trace: &'a interp::Trace,
+    pub salt: [u8; 32],
+    pub evidence: &'a witness::EnvelopeWitness,
+    pub public: &'a [u8],
+}
+
+/// Trusted local alternative to the Noir program driver. Each compiler owns
+/// one backend and one isolated key cache. No presentation selects the backend.
+pub trait NativeBackend: Send + Sync + UnwindSafe + RefUnwindSafe {
+    /// Compile from the plan alone and return the artifact and canonical key.
+    fn compile(&self, plan: &Plan, work: &Path) -> Result<(serde_json::Value, Vec<u8>), Error>;
+    fn prove(
+        &self,
+        plan: &Plan,
+        input: BackendWitness<'_>,
+        work: &Path,
+    ) -> Result<ProofArtifacts, Error>;
+    fn verify(&self, proof: &[u8], public: &[u8], key: &[u8], work: &Path) -> Result<bool, Error>;
+}
+
+struct ProvingData<'a, S> {
+    plan: &'a Plan,
+    compiled: &'a Compiled,
+    envelope: &'a crate::statement::EnvelopeInputs,
+    cells: &'a [interp::CredentialCells],
+    issuers: &'a [interp::Cell],
+    vocabulary: &'a [Term],
+    input_commitment: [u8; 32],
+    revealed_signatures: Vec<S>,
+}
+
+trait Evidence: Sized {
+    fn revealed(
+        request: &Request,
+        p: &Presentation<Self>,
+    ) -> Result<Option<crate::statement::RevealedInputs>, Error>;
+}
+impl Evidence for crate::statement::RevealedSignature {
+    fn revealed(
+        request: &Request,
+        p: &Presentation,
+    ) -> Result<Option<crate::statement::RevealedInputs>, Error> {
+        if request.opening_profile().ecdsa_bounds().is_some() {
+            return Err(Error::Invalid("credential suite mismatch".into()));
+        }
+        request.revealed_inputs(p)
+    }
+}
+impl Evidence for credential_pq::ReleasedSignature {
+    fn revealed(
+        request: &Request,
+        p: &credential_pq::Presentation,
+    ) -> Result<Option<crate::statement::RevealedInputs>, Error> {
+        request.revealed_inputs_pq(p)
+    }
+}
+impl Evidence for crate::ecdsa::RevealedSignature {
+    fn revealed(
+        request: &Request,
+        p: &crate::ecdsa::Presentation,
+    ) -> Result<Option<crate::statement::RevealedInputs>, Error> {
+        if request.opening_profile().ecdsa_bounds().is_none() {
+            return Err(Error::Invalid("credential suite mismatch".into()));
+        }
+        crate::ecdsa::revealed(request, p)
+    }
+}
+
+enum Driver {
+    Noir(ProgramProver),
+    #[cfg(feature = "provekit")]
+    ProveKit(provekit::Program),
+    Native(Arc<dyn NativeBackend>),
+}
+
 struct Compiled {
     _workspace: tempfile::TempDir,
-    driver: ProgramProver,
+    driver: Driver,
     key: Vec<u8>,
     artifact: serde_json::Value,
 }
@@ -38,12 +121,20 @@ struct CacheKey {
     library: [u8; 32],
 }
 
-/// In-process key cache indexed by shape hash and invalidated when trusted
-/// library source changes. Keys are derived locally, never loaded from a request.
+type CapacityDiagnostic = Box<dyn Fn(&str) + Send + Sync + UnwindSafe + RefUnwindSafe>;
+
+/// In-process key cache indexed by plan hash and trusted library source.
+/// Keys are derived locally.
 pub struct Compiler {
     root: PathBuf,
     zk: PathBuf,
+    backend: Option<Arc<dyn NativeBackend>>,
+    #[cfg(feature = "provekit")]
+    provekit_cli: Option<PathBuf>,
     crs_path: Option<PathBuf>,
+    bucket_policy: BucketPolicy,
+    commitment_hash: CommitmentHash,
+    capacity_diagnostic: Option<CapacityDiagnostic>,
     cache: Mutex<BTreeMap<CacheKey, Arc<Compiled>>>,
 }
 
@@ -51,20 +142,68 @@ impl Compiler {
     /// Both directories are local configuration. `zk` is the repository's trusted
     /// library tree; `root` holds private, isolated generated workspaces.
     /// Choose `root` outside any existing Nargo workspace.
+    /// The holder policy starts with the published catalogue.
     pub fn new(root: impl Into<PathBuf>, zk: impl Into<PathBuf>) -> Result<Self, Error> {
         let root = root.into();
         fs::create_dir_all(&root).map_err(infrastructure)?;
         Ok(Self {
             root,
+            backend: None,
+            #[cfg(feature = "provekit")]
+            provekit_cli: None,
             zk: zk.into().canonicalize().map_err(infrastructure)?,
             crs_path: None,
+            bucket_policy: BucketPolicy::catalogue()?.clone(),
+            commitment_hash: CommitmentHash::default(),
+            capacity_diagnostic: None,
             cache: Mutex::new(BTreeMap::new()),
         })
     }
+    /// Use a locally configured native backend with its own tool and CRS configuration.
+    /// This constructor needs no Noir source tree.
+    pub fn native(
+        root: impl Into<PathBuf>,
+        backend: impl NativeBackend + 'static,
+    ) -> Result<Self, Error> {
+        let root = root.into();
+        let mut compiler = Self::new(&root, &root)?;
+        compiler.backend = Some(Arc::new(backend));
+        Ok(compiler)
+    }
+
     /// Select bb's CRS cache without changing its toolchain or verifier target.
     pub fn with_crs_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.crs_path = Some(path.into());
         self
+    }
+    /// Replace the catalogue defaults with the holder's locally configured allow-list.
+    pub fn with_bucket_policy(mut self, policy: BucketPolicy) -> Self {
+        self.bucket_policy = policy;
+        self
+    }
+
+    /// Prepare plans with this dataset commitment hash. Proving and verification
+    /// take it from the request, whose descriptor names the prepared plan.
+    pub fn with_commitment_hash(mut self, hash: CommitmentHash) -> Self {
+        self.commitment_hash = hash;
+        self
+    }
+
+    /// Receive interpreter capacity details in a holder-local callback.
+    /// The callback must be unwind-safe so the compiler can be used in `catch_unwind`.
+    pub fn with_capacity_diagnostics(
+        mut self,
+        diagnostic: impl Fn(&str) + Send + Sync + UnwindSafe + RefUnwindSafe + 'static,
+    ) -> Self {
+        self.capacity_diagnostic = Some(Box::new(diagnostic));
+        self
+    }
+
+    /// Reconstruct and check the request's plan against the holder's row bucket policy.
+    pub fn holder_plan(&self, request: &Request) -> Result<Plan, Error> {
+        let plan = request.plan()?;
+        self.bucket_policy.check(&plan)?;
+        Ok(plan)
     }
     pub fn prepare(&self, query: &str, bounds: Bounds) -> Result<Prepared, Error> {
         let plan = lower(query, bounds)?;
@@ -87,11 +226,7 @@ impl Compiler {
         quad_bounds: Option<&[u32]>,
         profile: OpeningProfile,
     ) -> Result<Prepared, Error> {
-        let mut plan = lower(query, bounds)?.with_opening_profile(profile);
-        if let Some(quad_bounds) = quad_bounds {
-            plan = plan.with_credential_quad_bounds(quad_bounds)?;
-        }
-        self.prepare_plan(plan)
+        self.prepare_with_envelope_features(query, bounds, quad_bounds, profile, Default::default())
     }
     /// Prepare the exact optional consumers the verifier will store in its policy.
     /// Ordinary preparation selects issuer authorization without optional checks.
@@ -123,9 +258,35 @@ impl Compiler {
             features,
             quad_bounds,
             table_rows,
+            self.commitment_hash,
         )?)
     }
+    /// Prepare a canonical Noir query for the listed PQ suite and its optional
+    /// consumers. Use the same policy and bounds in [`Request::new_pq`].
+    pub fn prepare_pq(
+        &self,
+        query: &str,
+        bounds: Bounds,
+        policy: &PqPolicy,
+        quad_bounds: Option<&[u32]>,
+        profile: OpeningProfile,
+        table_rows: Option<&[u32]>,
+    ) -> Result<Prepared, Error> {
+        let features = EnvelopeFeatures::from_policy(&policy.inputs()?);
+        let plan = request::shaped_plan(
+            query,
+            bounds,
+            profile,
+            features,
+            quad_bounds,
+            table_rows,
+            self.commitment_hash,
+        )?;
+        self.prepare_plan(plan.with_issuer_suite(policy.suite))
+    }
+
     fn prepare_plan(&self, plan: Plan) -> Result<Prepared, Error> {
+        let plan = plan.with_commitment_hash(self.commitment_hash);
         let compiled = self.compiled(&plan)?;
         Ok(Prepared {
             descriptor: request::descriptor(&plan, &compiled.key)?,
@@ -135,7 +296,24 @@ impl Compiler {
         })
     }
     fn compiled(&self, plan: &Plan) -> Result<Arc<Compiled>, Error> {
-        let files = library_files(&self.zk)?;
+        if self.backend.is_some() && plan.issuer_suite().post_quantum() {
+            return Err(Error::Unsupported(
+                "post-quantum suite requires Noir".into(),
+            ));
+        }
+        if self.backend.is_some() && plan.opening_profile().ecdsa_bounds().is_some() {
+            return Err(Error::Unsupported("ecdsa-rdfc-2019 requires Noir".into()));
+        }
+        if self.backend.is_none() && plan.commitment_hash() != CommitmentHash::Sha256 {
+            return Err(Error::Unsupported(
+                "Poseidon2 commitment requires direct ACIR".into(),
+            ));
+        }
+        let files = if self.backend.is_some() {
+            BTreeMap::new()
+        } else {
+            library_files(&self.zk)?
+        };
         let mut fingerprint = blake3::Hasher::new();
         for (name, bytes) in &files {
             fingerprint.update(&(name.len() as u64).to_be_bytes());
@@ -154,16 +332,33 @@ impl Compiler {
         if let Some(compiled) = cache.get(&cache_key) {
             return Ok(Arc::clone(compiled));
         }
-        let package = codegen::generate(plan)?;
         let workspace = tempfile::Builder::new()
             .prefix("noir_query_")
             .tempdir_in(&self.root)
             .map_err(infrastructure)?;
+        if let Some(backend) = &self.backend {
+            let (artifact, key) = backend.compile(plan, workspace.path())?;
+            let compiled = Arc::new(Compiled {
+                _workspace: workspace,
+                driver: Driver::Native(Arc::clone(backend)),
+                key,
+                artifact,
+            });
+            cache.insert(cache_key, Arc::clone(&compiled));
+            return Ok(compiled);
+        }
+        let package = codegen::generate(plan)?;
         for (name, bytes) in files {
             write(workspace.path().join("zk").join(name), bytes)?;
         }
         for (name, bytes) in package.files {
             write(workspace.path().join(name), bytes)?;
+        }
+        #[cfg(feature = "provekit")]
+        if let Some(cli) = &self.provekit_cli {
+            let compiled = provekit::compile(cli, plan, workspace, &package.name)?;
+            cache.insert(cache_key, Arc::clone(&compiled));
+            return Ok(compiled);
         }
         let mut driver =
             ProgramProver::new(workspace.path(), &package.name).map_err(infrastructure)?;
@@ -180,7 +375,7 @@ impl Compiler {
             .map_err(infrastructure)?;
         let compiled = Arc::new(Compiled {
             _workspace: workspace,
-            driver,
+            driver: Driver::Noir(driver),
             key,
             artifact,
         });
@@ -221,10 +416,20 @@ impl Compiler {
         now: impl Fn() -> u64,
     ) -> Result<Presentation, Error> {
         let envelope = request.envelope_inputs()?;
-        let plan = request.plan()?;
+        let plan = self.holder_plan(request)?;
         let compiled = self.checked_key(request, &plan)?;
         freshness(request, now())?;
+        evidence.check_slots(&plan, credentials)?;
         let revealed_signatures = request.disclosed_signatures(credentials)?;
+        let messages = match request.signature_mode() {
+            request::SignatureMode::Hidden => {
+                crate::credential::messages_for_plan(&plan, credentials)?
+            }
+            // disclosed_signatures already checked the bound and credential identities.
+            request::SignatureMode::Revealed => {
+                revealed_signatures.iter().map(|s| s.message).collect()
+            }
+        };
         let authorized;
         let (credentials, issuers) = if let Some(policy) = request.envelope_policy() {
             let (with_paths, issuers) = witness::authorize(credentials, policy, &envelope)?;
@@ -236,17 +441,231 @@ impl Compiler {
                 witness::authenticated_issuers(credentials, &envelope)?,
             )
         };
-        let encoder = &SuiteEncoder;
         let cells = credentials
             .iter()
             .enumerate()
             .map(|(i, c)| c.cells_with_profile(i as u32, plan.opening_profile()))
             .collect::<Result<Vec<_>, _>>()?;
         let vocabulary = release_vocabulary(credentials, vocabulary)?;
-        let dataset = crate::credential::assemble_dataset(&cells, &issuers, request.digest())?;
-        let trace = interp::evaluate_dataset(&plan, &dataset, encoder)?;
-        let result = Answer::release(&trace.result, &plan, &vocabulary, encoder)?;
-        let input_commitment = crate::credential::dataset_commitment(credentials, salt)?;
+        self.prove_data(
+            request,
+            now,
+            ProvingData {
+                plan: &plan,
+                compiled: &compiled,
+                envelope: &envelope,
+                cells: &cells,
+                issuers: &issuers,
+                vocabulary: &vocabulary,
+                input_commitment: plan.commitment_hash().commit(&messages, salt)?,
+                revealed_signatures,
+            },
+            |trace, public, revealed, work| {
+                let plan = &plan;
+                match &compiled.driver {
+                    Driver::Native(backend) => backend.prove(
+                        plan,
+                        BackendWitness {
+                            credentials,
+                            trace,
+                            salt,
+                            evidence,
+                            public,
+                        },
+                        work,
+                    ),
+                    Driver::Noir(driver) => {
+                        let input = witness::render_authorized(
+                            plan,
+                            credentials,
+                            trace,
+                            request.digest(),
+                            salt,
+                            witness::CanonicalInput {
+                                public: &envelope,
+                                evidence,
+                                revealed,
+                            },
+                        )?;
+                        driver.prove(&input, work, "query").map_err(infrastructure)
+                    }
+                    #[cfg(feature = "provekit")]
+                    Driver::ProveKit(driver) => {
+                        let input = witness::render_authorized(
+                            plan,
+                            credentials,
+                            trace,
+                            request.digest(),
+                            salt,
+                            witness::CanonicalInput {
+                                public: &envelope,
+                                evidence,
+                                revealed,
+                            },
+                        )?;
+                        driver.prove(&input, work)
+                    }
+                }
+            },
+        )
+    }
+
+    /// Prove with the request's listed PQ issuers. Holder slots index the
+    /// private preimages, with slot zero as the default. Supply empty slices
+    /// when no presented credential requires holder binding.
+    pub fn prove_pq(
+        &self,
+        request: &Request,
+        credentials: &[PqCredential],
+        salt: [u8; 32],
+        holders: &[witness::HashHolderWitness],
+        holder_slots: &[u32],
+        now: impl Fn() -> u64,
+    ) -> Result<credential_pq::Presentation, Error> {
+        let policy = request.pq_policy()?;
+        let plan = self.holder_plan(request)?;
+        let compiled = self.checked_key(request, &plan)?;
+        freshness(request, now())?;
+        let opened = witness::pq::open(
+            &plan,
+            credentials,
+            salt,
+            witness::PqInput {
+                policy: &policy.envelope,
+                members: &policy.members,
+                holders,
+                holder_slots,
+            },
+        )?;
+        let mut vocabulary = Vec::new();
+        for c in credentials {
+            for quad in c.quads()? {
+                vocabulary.extend([quad.subject.into(), quad.predicate.into(), quad.object]);
+            }
+        }
+        let revealed_signatures = match request.signature_mode() {
+            request::SignatureMode::Hidden => vec![],
+            request::SignatureMode::Revealed => credential_pq::released_signatures(credentials)?,
+        };
+        self.prove_data(
+            request,
+            now,
+            ProvingData {
+                plan: &plan,
+                compiled: &compiled,
+                envelope: &opened.envelope,
+                cells: &opened.cells,
+                issuers: &opened.issuers,
+                vocabulary: &vocabulary,
+                input_commitment: opened.commitment,
+                revealed_signatures,
+            },
+            |trace, _, revealed, work| {
+                let input =
+                    witness::pq::render(&plan, &opened, trace, request.digest(), salt, revealed)?;
+                match &compiled.driver {
+                    Driver::Noir(driver) => {
+                        driver.prove(&input, work, "query").map_err(infrastructure)
+                    }
+                    #[cfg(feature = "provekit")]
+                    Driver::ProveKit(driver) => driver.prove(&input, work),
+                    Driver::Native(_) => Err(Error::Unsupported(
+                        "post-quantum suite requires Noir".into(),
+                    )),
+                }
+            },
+        )
+    }
+
+    /// Prove a complete answer over listed P-256 credentials.
+    pub fn prove_ecdsa(
+        &self,
+        request: &Request,
+        credentials: &[crate::ecdsa::Credential],
+        salt: [u8; 32],
+        now: impl Fn() -> u64,
+    ) -> Result<crate::ecdsa::Presentation, Error> {
+        let envelope = request.envelope_inputs()?;
+        let plan = self.holder_plan(request)?;
+        let compiled = self.checked_key(request, &plan)?;
+        freshness(request, now())?;
+        let leaves = request
+            .ecdsa_members
+            .iter()
+            .map(crate::ecdsa::TrustMember::digest)
+            .collect::<Result<Vec<_>, _>>()?;
+        let data = crate::ecdsa::open(&plan, &leaves, credentials, salt)?;
+        let revealed_signatures = match request.signature_mode() {
+            request::SignatureMode::Hidden => vec![],
+            request::SignatureMode::Revealed => {
+                data.openings.iter().map(|o| o.disclosure.clone()).collect()
+            }
+        };
+        self.prove_data(
+            request,
+            now,
+            ProvingData {
+                plan: &plan,
+                compiled: &compiled,
+                envelope: &envelope,
+                cells: &data.cells,
+                issuers: &data.issuers,
+                vocabulary: &data.vocabulary,
+                input_commitment: data.commitment,
+                revealed_signatures,
+            },
+            |trace, _, revealed, work| {
+                let Driver::Noir(driver) = &compiled.driver else {
+                    return Err(Error::Unsupported("ecdsa-rdfc-2019 requires Noir".into()));
+                };
+                let input = witness::render_ecdsa(
+                    &plan,
+                    &data,
+                    trace,
+                    request.digest(),
+                    salt,
+                    &envelope,
+                    revealed,
+                )?;
+                driver.prove(&input, work, "query").map_err(infrastructure)
+            },
+        )
+    }
+
+    fn prove_data<S: Evidence>(
+        &self,
+        request: &Request,
+        now: impl Fn() -> u64,
+        data: ProvingData<'_, S>,
+        prove: impl FnOnce(
+            &interp::Trace,
+            &[u8],
+            Option<&crate::statement::RevealedInputs>,
+            &Path,
+        ) -> Result<ProofArtifacts, Error>,
+    ) -> Result<Presentation<S>, Error>
+    where
+        for<'a> serde_json::Value: From<&'a S>,
+    {
+        let ProvingData {
+            plan,
+            compiled,
+            envelope,
+            cells,
+            issuers,
+            vocabulary,
+            input_commitment,
+            revealed_signatures,
+        } = data;
+        let encoder = &SuiteEncoder;
+        let dataset = crate::credential::assemble_dataset(cells, issuers, request.digest())?;
+        let mut trace = interp::evaluate_for_holder(plan, &dataset, encoder, |reason| {
+            if let Some(diagnostic) = &self.capacity_diagnostic {
+                diagnostic(reason);
+            }
+        })?;
+        let result = trace.release(plan, vocabulary, encoder)?;
+        check_result_bound(request, &result)?;
         agreement(request, input_commitment)?;
         let mut presentation = Presentation {
             request_digest: request.digest(),
@@ -256,39 +675,25 @@ impl Compiler {
             result,
             proof: Vec::new(),
         };
-        let revealed = request.revealed_inputs(&presentation)?;
-        let statement = Statement {
-            request_digest: request.digest(),
+        let revealed = S::revealed(request, &presentation)?;
+        let statement = Statement::for_answer(
+            plan,
+            request.digest(),
             input_commitment,
-            signature_mode: request.signature_mode().word(),
-            result: presentation.result.encode(encoder)?,
-        };
-        let public = public_input_bytes(&Layout::new(&plan).reconstruct_authenticated_mode(
-            &plan,
+            request.signature_mode().word(),
+            &presentation.result,
+        )?;
+        let public = public_input_bytes(&Layout::new(plan).reconstruct_authenticated_mode(
+            plan,
             &statement,
-            &envelope,
+            envelope,
             revealed.as_ref(),
         )?);
-        let input = witness::render_authorized(
-            &plan,
-            credentials,
-            &trace,
-            request.digest(),
-            salt,
-            witness::CanonicalInput {
-                public: &envelope,
-                evidence,
-                revealed: revealed.as_ref(),
-            },
-        )?;
         let work = tempfile::Builder::new()
             .prefix("proof_")
             .tempdir_in(&self.root)
             .map_err(infrastructure)?;
-        let artifacts = compiled
-            .driver
-            .prove(&input, work.path(), "query")
-            .map_err(infrastructure)?;
+        let artifacts = prove(&trace, &public, revealed.as_ref(), work.path())?;
         if artifacts.vk != compiled.key {
             return Err(Error::Invalid("prover key mismatch".into()));
         }
@@ -312,7 +717,87 @@ impl Compiler {
         store: &dyn ChallengeStore,
         now: impl Fn() -> u64,
     ) -> Result<Answer, Error> {
-        let encoder = &SuiteEncoder;
+        if request.issuer_policy() == &IssuerPolicy::Open {
+            return Err(Error::Invalid("open issuer decision required".into()));
+        }
+        self.verify_with_issuer_decision(
+            request,
+            presentation,
+            expected_audience,
+            store,
+            now,
+            |_| true,
+        )
+    }
+
+    /// Verify the statement, then apply the verifier's decision to every open
+    /// credential's signing key in slot order, including repeated keys. Listed
+    /// and digest-pinned requests enforce membership without calling `accept`.
+    pub fn verify_with_issuer_decision(
+        &self,
+        request: &Request,
+        presentation: &Presentation,
+        expected_audience: &Identifier,
+        store: &dyn ChallengeStore,
+        now: impl Fn() -> u64,
+        accept: impl FnOnce(&[sparq_zk::sig::PublicKey]) -> bool,
+    ) -> Result<Answer, Error> {
+        self.verify_data(request, presentation, expected_audience, store, now, || {
+            if request.issuer_policy() == &IssuerPolicy::Open {
+                let keys: Vec<_> = presentation
+                    .revealed_signatures
+                    .iter()
+                    .map(|s| s.key)
+                    .collect();
+                if !accept(&keys) {
+                    return Err(Error::Invalid("open issuer decision rejected".into()));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Verify with the stored PQ suite and trust set. The ML-DSA signature
+    /// check and proof verification both precede challenge consumption.
+    pub fn verify_pq(
+        &self,
+        request: &Request,
+        presentation: &credential_pq::Presentation,
+        expected_audience: &Identifier,
+        store: &dyn ChallengeStore,
+        now: impl Fn() -> u64,
+    ) -> Result<Answer, Error> {
+        self.verify_data(request, presentation, expected_audience, store, now, || {
+            Ok(())
+        })
+    }
+
+    /// Check a P-256 presentation against the verifier's stored request.
+    pub fn verify_ecdsa(
+        &self,
+        request: &Request,
+        presentation: &crate::ecdsa::Presentation,
+        expected_audience: &Identifier,
+        store: &dyn ChallengeStore,
+        now: impl Fn() -> u64,
+    ) -> Result<Answer, Error> {
+        self.verify_data(request, presentation, expected_audience, store, now, || {
+            Ok(())
+        })
+    }
+
+    fn verify_data<S: Evidence>(
+        &self,
+        request: &Request,
+        presentation: &Presentation<S>,
+        expected_audience: &Identifier,
+        store: &dyn ChallengeStore,
+        now: impl Fn() -> u64,
+        decision: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<Answer, Error>
+    where
+        for<'a> serde_json::Value: From<&'a S>,
+    {
         let envelope = request.envelope_inputs()?;
         if request.stored().audience() != expected_audience {
             return Err(Error::Invalid("request audience".into()));
@@ -327,15 +812,17 @@ impl Compiler {
             presentation.revealed_signatures.len(),
         )?;
         resource_bounds(request, presentation)?;
-        let revealed = request.revealed_inputs(presentation)?;
+        let revealed = S::revealed(request, presentation)?;
         let plan = request.plan()?;
         let compiled = self.checked_key(request, &plan)?;
-        let statement = Statement {
-            request_digest: request.digest(),
-            input_commitment: presentation.input_commitment,
-            signature_mode: request.signature_mode().word(),
-            result: presentation.result.encode(encoder)?,
-        };
+        // The rows and the result digest come from the presented RDF result.
+        let statement = Statement::for_answer(
+            &plan,
+            request.digest(),
+            presentation.input_commitment,
+            request.signature_mode().word(),
+            &presentation.result,
+        )?;
         let public = public_input_bytes(&Layout::new(&plan).reconstruct_authenticated_mode(
             &plan,
             &statement,
@@ -346,13 +833,22 @@ impl Compiler {
             .prefix("verify_")
             .tempdir_in(&self.root)
             .map_err(infrastructure)?;
-        if !compiled
-            .driver
-            .verify_with(&presentation.proof, &public, &compiled.key, work.path())
-            .map_err(infrastructure)?
-        {
+        let valid = match &compiled.driver {
+            Driver::Native(backend) => {
+                backend.verify(&presentation.proof, &public, &compiled.key, work.path())?
+            }
+            Driver::Noir(driver) => driver
+                .verify_with(&presentation.proof, &public, &compiled.key, work.path())
+                .map_err(infrastructure)?,
+            #[cfg(feature = "provekit")]
+            Driver::ProveKit(driver) => {
+                driver.verify(&presentation.proof, &public, &compiled.key, work.path())?
+            }
+        };
+        if !valid {
             return Err(Error::Invalid("query proof".into()));
         }
+        decision()?;
         freshness(request, now())?;
         let answer = presentation.result.clone();
         consume_challenge(store, request.stored()).map_err(Error::Protocol)?;
@@ -367,7 +863,12 @@ impl Compiler {
     }
 }
 
-fn release_vocabulary(credentials: &[Credential], vocabulary: &[Term]) -> Result<Vec<Term>, Error> {
+/// Combine caller-supplied result terms with the terms in each credential
+/// for [`Answer::release`]. This reads the documents without authenticating them.
+pub fn release_vocabulary(
+    credentials: &[Credential],
+    vocabulary: &[Term],
+) -> Result<Vec<Term>, Error> {
     let mut terms = vocabulary.to_vec();
     for credential in credentials {
         for quad in credential.quads()? {
@@ -394,14 +895,29 @@ fn agreement(request: &Request, commitment: [u8; 32]) -> Result<(), Error> {
     }
     Ok(())
 }
-fn resource_bounds(request: &Request, presentation: &Presentation) -> Result<(), Error> {
-    let bounds = request.stored().requirements().resources();
-    if let Answer::Select { rows, .. } = &presentation.result {
-        if rows.len() > bounds.released_rows() as usize {
-            return Err(Error::Capacity("released result".into()));
-        }
+fn check_result_bound(request: &Request, result: &Answer) -> Result<(), Error> {
+    let count = match result {
+        Answer::Select { rows, .. } => rows.len(),
+        Answer::Construct { ntriples } => ntriples.lines().count(),
+        Answer::Ask(_) => 0,
+    };
+    if count > request.stored().requirements().resources().released_rows() as usize {
+        return Err(Error::Capacity("released result".into()));
     }
-    if presentation.encoded()?.len() > bounds.presentation_bytes() as usize {
+    Ok(())
+}
+fn resource_bounds<S>(request: &Request, presentation: &Presentation<S>) -> Result<(), Error>
+where
+    for<'a> serde_json::Value: From<&'a S>,
+{
+    let bounds = request.stored().requirements().resources();
+    check_result_bound(request, &presentation.result)?;
+    if presentation
+        .encoded()?
+        .len()
+        .saturating_add(request.issuer_evidence_len())
+        > bounds.presentation_bytes() as usize
+    {
         return Err(Error::Capacity("presentation bytes".into()));
     }
     Ok(())
@@ -451,7 +967,7 @@ mod tests {
         use crate::envelope_policy::{PolicyInput, TrustMember};
         use oxrdf::NamedNode;
         let key = sparq_zk::sig::SecretKey::from_seed(19);
-        let source = "<urn:credential> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:credential> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n<urn:s> <urn:p> <urn:o> .\n";
+        let source = "<urn:credential> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:credential> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject> .\n<urn:credential> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n<urn:s> <urn:p> <urn:o> .\n";
         let config = "_:p <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n_:p <https://w3id.org/security#verificationMethod> <urn:method> .\n";
         let data = [Credential {
             credential: sparq_merkle_suite::poseidon::issue(
@@ -483,12 +999,19 @@ mod tests {
         ] {
             let plan = lower(
                 query,
-                Bounds { credentials: 1, quads_per_credential: 4, rows_per_table: 4 },
+                Bounds {
+                    credentials: 1,
+                    quads_per_credential: 4,
+                    rows_per_table: 5,
+                },
             )
             .unwrap();
             let trace = interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
             let answer = Answer::release(&trace.result, &plan, &terms, &SuiteEncoder).unwrap();
-            assert_eq!(answer.encode(&SuiteEncoder).unwrap(), trace.result);
+            assert_eq!(
+                answer.encode_for_plan(&plan).unwrap(),
+                trace.witness_result(&plan).unwrap()
+            );
         }
     }
 }

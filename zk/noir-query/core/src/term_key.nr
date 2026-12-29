@@ -10,7 +10,7 @@ pub(crate) fn digit(b: u8) -> bool { (b >= 48) & (b <= 57) }
 fn class_key(class: u8, payload: Field) -> (u8, Field) {
     (class, class as Field * 0x1000000000000000000000000000000000000000000000000000000000000 + payload)
 }
-fn integer_datatype(dt: Field) -> bool {
+pub(crate) fn integer_datatype(dt: Field) -> bool {
     (dt == DT_INTEGER) | (dt == DT_NONPOSITIVEINTEGER) | (dt == DT_NEGATIVEINTEGER)
         | (dt == DT_LONG) | (dt == DT_INT) | (dt == DT_SHORT) | (dt == DT_BYTE)
         | (dt == DT_NONNEGATIVEINTEGER) | (dt == DT_UNSIGNEDLONG) | (dt == DT_UNSIGNEDINT)
@@ -152,6 +152,17 @@ fn pair<let L: u32>(text: BoundedVec<u8, L>, i: u32) -> (bool, u32) {
     (digit(a) & digit(b), if digit(a) & digit(b) { (a - 48) as u32 * 10 + (b - 48) as u32 } else { 0 })
 }
 fn temporal<let L: u32>(text: BoundedVec<u8, L>, date: bool) -> (u8, Field) {
+    let (class, key, _) = temporal_zone(text, date);
+    (class, key)
+}
+
+/// The key of a dateTime and whether its lexical form ends in a time zone.
+pub(crate) fn date_time_zone<let L: u32>(text: BoundedVec<u8, L>) -> (u8, bool) {
+    let (class, _, zoned) = temporal_zone(text, false);
+    (class, zoned)
+}
+
+fn temporal_zone<let L: u32>(text: BoundedVec<u8, L>, date: bool) -> (u8, Field, bool) {
     let negative = at(text, 0) == 45;
     let start = if negative { 1 } else { 0 };
     let mut year_end = L;
@@ -241,9 +252,10 @@ fn temporal<let L: u32>(text: BoundedVec<u8, L>, date: bool) -> (u8, Field) {
     let civil = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + day as i64 - 1 - 719468;
     let value = if date { civil } else { (civil * 86400 + hour as i64 * 3600 + minute as i64 * 60 + second as i64 - offset * 60) * 1000 + millis as i64 };
     let biased = (value as u64) ^ 0x8000000000000000;
-    if !valid { class_key(CLASS_NONE, 0) }
+    let (class, key) = if !valid { class_key(CLASS_NONE, 0) }
     else if !representable { class_key(CLASS_UNREPRESENTABLE, 0) }
-    else { class_key(if date { CLASS_DATE } else if zoned { CLASS_DATE_TIME } else { CLASS_LOCAL_DATE_TIME }, biased as Field * 0x100000000000000000000000000000000000000000000) }
+    else { class_key(if date { CLASS_DATE } else if zoned { CLASS_DATE_TIME } else { CLASS_LOCAL_DATE_TIME }, biased as Field * 0x100000000000000000000000000000000000000000000) };
+    (class, key, zoned)
 }
 
 #[test]

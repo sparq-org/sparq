@@ -462,6 +462,15 @@ mod wasm_store {
         pub fn new(inner: S, journal: Arc<Journal>) -> Self {
             Self { inner, journal }
         }
+
+        fn record_child(&self, container: &str, child: &str, content_type: &str, body: Bytes) {
+            self.journal.append(Mutation::CreateInContainer {
+                container: container.to_owned(),
+                child: child.to_owned(),
+                content_type: content_type.to_owned(),
+                body: body.to_vec(),
+            });
+        }
     }
 
     #[async_trait]
@@ -529,13 +538,25 @@ mod wasm_store {
                 .inner
                 .create_in_container(container, child, body.clone(), content_type)
                 .await?;
-            self.journal.append(Mutation::CreateInContainer {
-                container: container.to_owned(),
-                child: child.to_owned(),
-                content_type: content_type.to_owned(),
-                body: body.to_vec(),
-            });
+            self.record_child(container, child, content_type, body);
             Ok(meta)
+        }
+
+        async fn create_in_container_if_absent(
+            &self,
+            container: &str,
+            child: &str,
+            body: Bytes,
+            content_type: &str,
+        ) -> ServerResult<bool> {
+            let created = self
+                .inner
+                .create_in_container_if_absent(container, child, body.clone(), content_type)
+                .await?;
+            if created {
+                self.record_child(container, child, content_type, body);
+            }
+            Ok(created)
         }
 
         async fn delete(&self, iri: &str, parent: Option<&str>) -> ServerResult<()> {
@@ -653,6 +674,53 @@ pub use wasm_store::{replay, PersistentStore, ReplayError};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn snapshots_replay_only_committed_conditional_child_creates() {
+        use axum::body::Bytes;
+        use sparq_lws_core::store::{
+            CompositeStore, InMemoryBlobStore, InMemorySparqClient, Store,
+        };
+        use std::sync::Arc;
+
+        let parent = "https://pod.example/";
+        let child = "https://pod.example/doc";
+        let new_store =
+            || CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
+        let journal = Arc::new(Journal::new());
+        let store = PersistentStore::new(new_store(), journal.clone());
+        store
+            .write(parent, Bytes::new(), "text/turtle")
+            .await
+            .unwrap();
+        assert!(store
+            .create_in_container_if_absent(
+                parent,
+                child,
+                Bytes::from_static(b"winner"),
+                "text/turtle"
+            )
+            .await
+            .unwrap());
+        assert!(!store
+            .create_in_container_if_absent(
+                parent,
+                child,
+                Bytes::from_static(b"loser"),
+                "text/turtle"
+            )
+            .await
+            .unwrap());
+        assert_eq!(journal.len(), 2);
+
+        let restored = new_store();
+        replay(&restored, decode(&journal.encode()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(restored.read(child).await.unwrap().body, "winner");
+        assert_eq!(restored.list_children(parent).await.unwrap().len(), 1);
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]

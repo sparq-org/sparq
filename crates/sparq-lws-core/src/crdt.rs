@@ -17,7 +17,8 @@ use sparq_lws_ysync::{Access, Agent, Authorizer, Fault, Limits, LogFile, Relay, 
 
 use crate::auth::VerifiedToken;
 use crate::authz::wac::{Decision, WacAuthorizer};
-use crate::authz::{mode_for_operation, AccessMode};
+use crate::authz::AccessMode;
+use crate::error::ServerError;
 use crate::ldp::handler::{delete_handler, post_handler, LdpState};
 use crate::lws::{self, access::Action, LwsRequest, LwsState};
 use crate::store::Store;
@@ -124,78 +125,62 @@ fn request(method: Method, path: String, body: Bytes) -> LwsRequest {
     }
 }
 
+/// Stands for any log file of `room` in an access check: it is governed by the ACL the room's
+/// members inherit. No request path carries a `?`, so no resource, and no ACL of its own, can have
+/// this name.
+fn any_member(room: &str) -> String {
+    format!("{room}?member")
+}
+
+/// Whether `agent` holds `mode` on `target`, which is `room` or a member of it. An attached policy
+/// gate is asked about the room, whose verdict covers every room capability.
+#[cfg_attr(not(feature = "odrl-authz"), allow(unused_variables))]
+async fn solid_allows<S: Store>(
+    state: &LdpState<S>,
+    room: &str,
+    target: &str,
+    mode: AccessMode,
+    agent: &Agent,
+) -> Result<bool, Fault> {
+    let allowed = matches!(
+        WacAuthorizer::with_cache(&state.store, state.base_url(), &state.acl_cache)
+            .authorize(target, mode, Some(&agent.subject), agent.origin.as_deref())
+            .await
+            .map_err(|_| Fault::Store)?,
+        Decision::Allow(_)
+    );
+    #[cfg(feature = "odrl-authz")]
+    let allowed = crate::authz::odrl::compose(
+        state.odrl_gate.as_deref(),
+        room,
+        Some(&agent.subject),
+        mode,
+        allowed,
+    );
+    Ok(allowed)
+}
+
 #[async_trait]
 impl<S: Store + 'static> Authorizer for Backend<S> {
     async fn access(&self, room: &str, agent: &Agent) -> Result<Access, Fault> {
         match self {
             Self::Solid(state) => {
                 room_path(state.base_url(), room)?;
-                let auth =
-                    WacAuthorizer::with_cache(&state.store, state.base_url(), &state.acl_cache);
-                let read = matches!(
-                    auth.authorize(
-                        room,
-                        AccessMode::Read,
-                        Some(&agent.subject),
-                        agent.origin.as_deref()
-                    )
-                    .await
-                    .map_err(|_| Fault::Store)?,
-                    Decision::Allow(_)
-                );
-                #[cfg(feature = "odrl-authz")]
-                let read = crate::authz::odrl::compose(
-                    state.odrl_gate.as_deref(),
-                    room,
-                    Some(&agent.subject),
-                    AccessMode::Read,
-                    read,
-                );
-                if !read {
+                if !solid_allows(state, room, room, AccessMode::Read, agent).await? {
                     return Ok(Access {
                         read: false,
                         write: false,
                         delete: false,
                     });
                 }
-                let write = matches!(
-                    auth.authorize(
-                        room,
-                        AccessMode::Append,
-                        Some(&agent.subject),
-                        agent.origin.as_deref()
-                    )
-                    .await
-                    .map_err(|_| Fault::Store)?,
-                    Decision::Allow(_)
-                );
-                #[cfg(feature = "odrl-authz")]
-                let write = crate::authz::odrl::compose(
-                    state.odrl_gate.as_deref(),
-                    room,
-                    Some(&agent.subject),
-                    AccessMode::Append,
-                    write,
-                );
-                let delete = matches!(
-                    auth.authorize(
-                        room,
-                        mode_for_operation("DELETE", room, false),
-                        Some(&agent.subject),
-                        agent.origin.as_deref(),
-                    )
-                    .await
-                    .map_err(|_| Fault::Store)?,
-                    Decision::Allow(_)
-                );
-                #[cfg(feature = "odrl-authz")]
-                let delete = crate::authz::odrl::compose(
-                    state.odrl_gate.as_deref(),
-                    room,
-                    Some(&agent.subject),
-                    AccessMode::Write,
-                    delete,
-                );
+                // Each bit repeats what the ordinary handler checks: `post_handler` asks for
+                // Append on the container; `delete_handler` asks for Write on the member and on
+                // its container. An ACL's `accessTo` and `default` rules can differ, so neither
+                // half of the delete check stands in for the other.
+                let write = solid_allows(state, room, room, AccessMode::Append, agent).await?;
+                let member = any_member(room);
+                let delete = solid_allows(state, room, room, AccessMode::Write, agent).await?
+                    && solid_allows(state, room, &member, AccessMode::Write, agent).await?;
                 Ok(Access {
                     read: state.store.exists(room).await.map_err(|_| Fault::Store)?,
                     write,
@@ -273,7 +258,10 @@ impl<S: Store + 'static> RoomStore for Backend<S> {
             Self::Solid(s) => s.store.read(file).await,
             Self::Lws(w) => w.upgrade().ok_or(Fault::Store)?.store.read(file).await,
         }
-        .map_err(|_| Fault::Store)?;
+        .map_err(|error| match error {
+            ServerError::NotFound => Fault::NotFound,
+            _ => Fault::Store,
+        })?;
         let limit = match self {
             Self::Solid(s) => s.crdt_limits.document_bytes,
             Self::Lws(w) => {
@@ -371,16 +359,16 @@ impl<S: Store + 'static> RoomStore for Backend<S> {
                     Ok(response) => response,
                     Err(error) => {
                         return Err(match error {
-                            crate::error::ServerError::NotFound => Fault::NotFound,
+                            ServerError::NotFound => Fault::NotFound,
                             // Ordinary Solid deletion also represents absence as a denial.
                             // Confirm absence before completing cleanup on that response.
-                            crate::error::ServerError::Forbidden
+                            ServerError::Forbidden
                                 if matches!(s.store.exists(file).await, Ok(false)) =>
                             {
                                 Fault::NotFound
                             }
                             _ => Fault::Store,
-                        })
+                        });
                     }
                 }
             }
@@ -465,8 +453,8 @@ pub(crate) fn register(catalog: &mut crate::describe::ServiceCatalog, base: &str
         format!("{}{path}", base.trim_end_matches('/')),
     );
     entry.extras.insert(
-        "profile".into(),
-        json!(format!("{}y-protocol-v1", crate::describe::SSD)),
+        "conformsTo".into(),
+        json!([format!("{}y-protocol-v1", crate::describe::SSD)]),
     );
     entry.extras.insert(
         "roomTemplate".into(),
@@ -755,4 +743,26 @@ async fn serve<S: Store + 'static>(state: Arc<CrdtState<S>>, query: Join, mut so
         // Drive the queued close reply to completion before releasing the transport.
         let _ = tokio::time::timeout(Duration::from_secs(2), socket.recv()).await;
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn room_read_reports_confirmed_absence() {
+    use crate::store::{CompositeStore, InMemoryBlobStore, InMemorySparqClient};
+
+    let store = CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
+    let state = Arc::new(LdpState::new(store, "https://pod.example"));
+    let backend = Backend::Solid(state.clone());
+    let member = "https://pod.example/room/update";
+    assert_eq!(backend.read(member).await, Err(Fault::NotFound));
+
+    let body = b"JYU1";
+    state
+        .store
+        .write(member, Bytes::from_static(body), "application/octet-stream")
+        .await
+        .unwrap();
+    assert_eq!(backend.read(member).await.as_deref(), Ok(body.as_slice()));
+    state.store.delete(member, None).await.unwrap();
+    assert_eq!(backend.read(member).await, Err(Fault::NotFound));
 }

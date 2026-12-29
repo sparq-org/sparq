@@ -36,7 +36,7 @@
 //! refused as a datatype question (`Unknown(DatatypeUnknown)`).
 
 use super::data_ranges::{self, DataRangeExpr, Tri};
-use super::datatypes::{self, builtin, Builtin, Value, ValueError};
+use super::datatypes::{self, Builtin, DatatypeMap, Value, ValueError};
 use super::dl_profile::canonical_range;
 use super::model::{
     Axiom, ClassExpression, DataRange, EntityKind, Individual, Literal, ObjectProperty, Ontology,
@@ -188,6 +188,8 @@ pub enum Refusal {
 /// The ontology as DL-clauses plus its ABox and role hierarchy.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Clauses {
+    /// The work of making them that counts against the budget.
+    pub work: u64,
     pub atoms: Vec<AtomKind>,
     pub clauses: Vec<Clause>,
     pub abox: Abox,
@@ -212,9 +214,14 @@ pub(crate) struct Clauses {
     pub keys: Vec<Key>,
 }
 
+/// The index of a role in a table of the roles and their inverses.
+fn role_key(r: Role) -> usize {
+    2 * r.idx as usize + usize::from(r.inv)
+}
+
 impl Clauses {
     pub(crate) fn supers(&self, r: Role) -> &[Role] {
-        &self.supers[(2 * r.idx + u32::from(r.inv)) as usize]
+        &self.supers[role_key(r)]
     }
 
     /// Whether `r` is a data property (its edges end in concrete nodes).
@@ -288,6 +295,7 @@ fn at_most(n: u32, r: Role, f: Nnf) -> Nnf {
 }
 
 struct Builder<'a> {
+    map: DatatypeMap,
     v: Vocab,
     out: Clauses,
     class_atoms: FxHashMap<Id, Atom>,
@@ -298,6 +306,8 @@ struct Builder<'a> {
     chains: Vec<(Vec<Role>, Role, usize)>,
     /// The roles with a chain below them (`w ⊑ S ⊑* R`, `|w| ≥ 2`).
     nonsimple: FxHashSet<Role>,
+    /// The least role equivalent to each role, by [`role_key`].
+    representatives: Vec<Role>,
     /// The automaton of each non-simple role, by the least role equivalent to it.
     automata: FxHashMap<Role, Nfa>,
     individuals: FxHashMap<Individual, u32>,
@@ -323,6 +333,8 @@ struct Builder<'a> {
     /// Work done expanding data ranges, against `max_work`.
     work: Cell<u64>,
     max_work: u64,
+    /// Work done on the role hierarchy. It is polynomial, so nothing stops it.
+    hierarchy_work: Cell<u64>,
     /// The encoding of `owl:topObjectProperty`, once a restriction uses it: see
     /// [`Builder::universal`].
     universal: Option<(Role, Atom)>,
@@ -385,8 +397,10 @@ pub(crate) fn clausify(
     dict: &Dict,
     onto: &Ontology,
     max_work: u64,
+    map: DatatypeMap,
 ) -> Result<Clauses, Unsupported> {
     let mut b = Builder {
+        map,
         v: Vocab::intern(dict),
         out: Clauses::default(),
         class_atoms: FxHashMap::default(),
@@ -394,6 +408,7 @@ pub(crate) fn clausify(
         inclusions: Vec::new(),
         chains: Vec::new(),
         nonsimple: FxHashSet::default(),
+        representatives: Vec::new(),
         automata: FxHashMap::default(),
         individuals: FxHashMap::default(),
         at_least_atoms: FxHashMap::default(),
@@ -410,6 +425,7 @@ pub(crate) fn clausify(
         annotated_repeats: FxHashSet::default(),
         work: Cell::new(0),
         max_work,
+        hierarchy_work: Cell::new(0),
         universal: None,
     };
     // Each datatype's distinct ranges, compared as the profile check compares them.
@@ -458,6 +474,8 @@ pub(crate) fn clausify(
     let mut classes: Vec<(Id, Atom)> = b.class_atoms.iter().map(|(&c, &a)| (c, a)).collect();
     classes.sort_by_key(|&(_, a)| a);
     b.out.classes = classes;
+    // Copying a role is far cheaper than a step of the tableau.
+    b.out.work = (b.work.get()).saturating_add(b.hierarchy_work.get() / 16);
     Ok(b.out)
 }
 
@@ -625,7 +643,10 @@ impl Builder<'_> {
         if l.datatype == format!("{RDF}XMLLiteral") {
             return Err(self.undecidable_data("an rdf:XMLLiteral literal"));
         }
-        match datatypes::parse_value(&l.lexical, &l.datatype, l.lang.as_deref()) {
+        match self
+            .map
+            .parse_value(&l.lexical, &l.datatype, l.lang.as_deref())
+        {
             Ok(v) => Ok(v),
             Err(ValueError::Unsupported) => {
                 Err(self.undecidable_data("a literal value beyond the represented range"))
@@ -661,7 +682,7 @@ impl Builder<'_> {
         Ok(match dr {
             DataRange::TopLiteral => DataRangeExpr::Datatype(Builtin::RdfsLiteral),
             DataRange::Datatype(id) => {
-                if let Some(b) = builtin(&iri(*id)) {
+                if let Some(b) = self.map.builtin(&iri(*id)) {
                     return Ok(DataRangeExpr::Datatype(b));
                 }
                 let def = match self.definitions.get(id).map(Vec::as_slice) {
@@ -708,11 +729,16 @@ impl Builder<'_> {
                 DataRangeExpr::OneOf(ls.iter().map(|l| self.value(l)).collect::<Result<_, _>>()?)
             }
             DataRange::Restriction(id, facets) => {
-                let Some(b) = builtin(&iri(*id)) else {
+                let Some(b) = self.map.builtin(&iri(*id)) else {
                     return Err(self.unsupported(
                         "a facet restriction of a datatype outside the OWL 2 datatype map",
                     ));
                 };
+                if b.temporal_sort().is_some() && !facets.is_empty() {
+                    return Err(
+                        self.undecidable_data("a facet restriction of an extended datatype")
+                    );
+                }
                 let mut fs = Vec::with_capacity(facets.len());
                 for (f, l) in facets {
                     let Some(f) = datatypes::facet(&iri(*f)) else {
@@ -896,24 +922,28 @@ impl Builder<'_> {
         Ok(())
     }
 
+    /// Closes the role inclusions and picks a representative of each set of roles that imply
+    /// each other.
     fn close_hierarchy(&mut self) {
         let n = 2 * self.out.roles.len();
-        let key = |r: Role| (2 * r.idx + u32::from(r.inv)) as usize;
+        let role = |k: usize| Role {
+            idx: (k / 2) as u32,
+            inv: k % 2 == 1,
+        };
         let mut direct: Vec<Vec<Role>> = vec![Vec::new(); n];
         for &(r, s) in &self.inclusions {
-            direct[key(r)].push(s);
+            direct[role_key(r)].push(s);
         }
-        let mut supers = Vec::with_capacity(n);
+        let mut supers: Vec<Vec<Role>> = Vec::with_capacity(n);
+        // The last start that reached each role.
+        let mut reached = vec![usize::MAX; n];
         for k in 0..n {
-            let start = Role {
-                idx: (k / 2) as u32,
-                inv: k % 2 == 1,
-            };
-            let mut seen = vec![start];
+            let mut seen = vec![role(k)];
+            reached[k] = k;
             let mut i = 0;
             while i < seen.len() {
-                for &s in &direct[key(seen[i])] {
-                    if !seen.contains(&s) {
+                for &s in &direct[role_key(seen[i])] {
+                    if std::mem::replace(&mut reached[role_key(s)], k) != k {
                         seen.push(s);
                     }
                 }
@@ -921,7 +951,22 @@ impl Builder<'_> {
             }
             supers.push(seen);
         }
+        // The roles above a super-role are above the role too, so as many means the same.
+        self.representatives = (supers.iter().enumerate())
+            .map(|(k, above)| {
+                let same = |s: &&Role| supers[role_key(**s)].len() == above.len();
+                above.iter().filter(same).min().copied().unwrap_or(role(k))
+            })
+            .collect();
+        let closed: usize = supers.iter().map(Vec::len).sum();
+        self.count(closed);
         self.out.supers = supers;
+    }
+
+    /// Counts `n` units of work on the role hierarchy.
+    fn count(&self, n: usize) {
+        let work = self.hierarchy_work.get().saturating_add(n as u64);
+        self.hierarchy_work.set(work);
     }
 
     /// Records `w ⊑ s` and its inverse.
@@ -933,18 +978,12 @@ impl Builder<'_> {
 
     /// Whether `r` and `s` imply each other (`r ⊑* s ⊑* r`).
     fn equivalent(&self, r: Role, s: Role) -> bool {
-        self.out.supers(r).contains(&s) && self.out.supers(s).contains(&r)
+        self.representative(r) == self.representative(s)
     }
 
     /// The least role equivalent to `r`.
     fn representative(&self, r: Role) -> Role {
-        self.out
-            .supers(r)
-            .iter()
-            .copied()
-            .filter(|&s| self.equivalent(r, s))
-            .min()
-            .unwrap_or(r)
+        self.representatives[role_key(r)]
     }
 
     /// Marks the non-simple roles and builds their automata, on the hierarchy of the role
@@ -984,6 +1023,8 @@ impl Builder<'_> {
                 self.unsupported("a property hierarchy nested deeper than MAX_AUTOMATON_DEPTH")
             );
         }
+        // The axioms read below.
+        self.count(self.inclusions.len() + self.chains.len());
         stack.push(k);
         let mut a = Nfa {
             states: 2,
@@ -1061,6 +1102,7 @@ impl Builder<'_> {
         if a.too_big() {
             return Err(too_big(self));
         }
+        self.count(a.trans.len() + a.eps.len());
         self.automata.insert(k, a.clone());
         Ok(a)
     }
@@ -1289,7 +1331,11 @@ impl Builder<'_> {
                 // A definition constrains the models even when the datatype is unused: a
                 // built-in redefined, two different definitions or a cyclic one may have no
                 // model. Expanding it refuses the latter two.
-                if builtin(&iri_of(self.dict, *dt).unwrap_or_default()).is_some() {
+                if self
+                    .map
+                    .builtin(&iri_of(self.dict, *dt).unwrap_or_default())
+                    .is_some()
+                {
                     return Err(self.unsupported("a DatatypeDefinition of a datatype-map datatype"));
                 }
                 self.data_expr(&DataRange::Datatype(*dt), &mut Vec::new())?;

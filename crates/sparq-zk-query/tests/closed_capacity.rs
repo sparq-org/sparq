@@ -86,6 +86,69 @@ fn invalid_and_incomplete_bucket_choices_refuse() {
 }
 
 #[test]
+fn exists_row_bounds_preserve_compiled_capture_inputs() {
+    use sparq_zk_query::{
+        interp::{evaluate, ResultValue},
+        lower::lower,
+        plan_closed::exists_row_bounds,
+    };
+    let base = Bounds {
+        quads_per_credential: 4,
+        ..bounds(4)
+    };
+    for query in [
+        "ASK { VALUES ?x { 1 } FILTER EXISTS { FILTER(?x = 1) } }",
+        "ASK { FILTER EXISTS { VALUES ?x { 1 } } }",
+        "ASK { VALUES ?x { 1 } FILTER EXISTS {
+            VALUES ?y { 1 } FILTER EXISTS { FILTER(?x = ?y) }
+        } }",
+    ] {
+        let plan = lower(query, base).unwrap();
+        for body in [4, 8] {
+            let request = Bounds {
+                rows_per_table: body,
+                ..base
+            };
+            let rows = exists_row_bounds(&plan, 4, body);
+            assert_eq!(rows[plan.result_node() as usize], 4);
+            assert!(rows.contains(&body));
+            let shaped = with_row_bounds(plan.clone(), request, &rows).unwrap();
+            let trace = evaluate(&shaped, &[], &SuiteEncoder).unwrap();
+            assert_eq!(trace.result, ResultValue::Ask(true), "{query}");
+        }
+
+        // Explicitly widening every table still requires matching captures.
+        let wide = vec![base.rows_per_table; plan.nodes().len()];
+        assert_eq!(
+            with_row_bounds(plan, base, &wide).unwrap_err(),
+            Error::Capacity("EXISTS row bucket requires matching capture skeleton".into())
+        );
+    }
+}
+
+#[test]
+fn optional_exists_requires_a_branch_for_each_left_slot() {
+    let plan = graphs::lower(
+        "SELECT ?s ?y { ?s <urn:p> ?x OPTIONAL {
+            ?s <urn:q> ?y FILTER EXISTS { ?s <urn:r> ?x }
+        } }",
+        bounds(4),
+    )
+    .unwrap();
+    let mut rows = vec![4; plan.nodes().len()];
+    with_row_bounds(plan.clone(), bounds(8), &rows).unwrap();
+    // Widening only the left scan would leave its last occurrences unchecked.
+    // Shrinking it would leave captures addressing nonexistent slots.
+    for bound in [8, 2] {
+        rows[0] = bound;
+        assert_eq!(
+            with_row_bounds(plan.clone(), bounds(8), &rows).unwrap_err(),
+            Error::Capacity("OPTIONAL row bucket requires matching capture skeleton".into())
+        );
+    }
+}
+
+#[test]
 fn wide_join_executes_and_rejects_a_consistent_missing_pair() {
     use sparq_zk_query::{
         codegen,

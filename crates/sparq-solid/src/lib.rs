@@ -24,6 +24,9 @@ pub mod fixture;
 // and the `acp:vc` fail-closed matcher semantics it feeds are unconditional. Only the
 // `sparq-vc`-backed verification that populates it is behind the opt-in `acp-vc` feature.
 mod credentials;
+// Consumed by the scoped materializer (#5579); built and tested ahead of it (#5312).
+#[allow(dead_code)]
+mod deps;
 mod lifecycle;
 mod loader;
 mod materialize;
@@ -79,7 +82,7 @@ pub use decide::{is_control_document_name, AclScope, AclStatus, EffectiveAcl, Wa
 // /report vocabulary is the shared `conformance::{Decision, Expect, ScenarioReport}`).
 pub use wac_conformance::{AclBuilder, AuthBuilder, WacScenario};
 pub use fixture::{acp_fixture, wac_fixture};
-pub use budget::{default_auth_budget, AuthBudget};
+pub use budget::{default_auth_budget, AuthBudget, AuthLedger};
 pub use materialize::{
     auth_allowance_refusal, default_auth_limits, is_auth_allowance_refusal, materialize_acp,
     materialize_acp_with, materialize_acp_with_credentials, materialize_wac, AuthAllowance,
@@ -276,6 +279,7 @@ pub struct PodStore {
     // can never be more stale than the auth view it guards, and a read-only workload never
     // pays for it.
     group_docs: OnceLock<FxHashSet<String>>,
+    input_group_docs: OnceLock<FxHashSet<String>>,
     // sq-3jtd.6: the cache key ([`SessionKey`]) spans all three session
     // dimensions — agent, client, AND issuer — so two sessions differing only by issuer
     // (e.g. the same WebID vouched for by a trusted vs an untrusted IdP) never collide on
@@ -300,6 +304,8 @@ pub struct PodStore {
     /// The auth view was dropped (see [`PodStore::drop_auth_view`]) and no static
     /// materialization has succeeded since: no other grant source may install grants.
     view_dropped: bool,
+    /// The timings of the last successful WAC or ACP rebuild, whatever triggered it.
+    last_rebuild: Option<MaterializeStats>,
     /// The ODRL policies evaluated per request (issue #6743). Applied on top of the
     /// cached static view, so attaching or detaching needs no cache invalidation.
     #[cfg(feature = "odrl-bridge")]
@@ -519,10 +525,12 @@ impl PodStore {
             epoch: 0,
             acl_index: OnceLock::new(), // sq-j8qtt: built lazily on first decide
             group_docs: OnceLock::new(), // #55: built lazily on first update
+            input_group_docs: OnceLock::new(),
             cache: session_cache::SessionCache::new(), // sq-cnuqd: bounded + sharded
             #[cfg(feature = "odrl-bridge")]
             bridge_ledger: odrl_bridge::BridgeLedger::new(),
             view_dropped: false,
+            last_rebuild: None,
             #[cfg(feature = "odrl-bridge")]
             odrl: odrl_enforce::OdrlEnforcement::default(),
             #[cfg(feature = "odrl-bridge")]
@@ -623,24 +631,65 @@ impl PodStore {
         self.materialize_wac_scoped(ReindexScope::Full)
     }
 
+    /// Materialize WAC on the request ledger already used for ingestion.
+    /// Input enumeration and closure work consume its remaining allowances.
+    pub fn materialize_wac_in(
+        &mut self,
+        ledger: &mut AuthLedger,
+    ) -> Result<MaterializeStats, String> {
+        self.materialize_wac_ledger(ReindexScope::Full, ledger)
+    }
+
+    /// Materialize ACP using its stored context and the request's remaining ledger.
+    pub fn materialize_acp_in(
+        &mut self,
+        ledger: &mut AuthLedger,
+    ) -> Result<MaterializeStats, String> {
+        self.usable_acp_context()?;
+        let (provenance, credentials) = self.acp_context.clone();
+        self.materialize_acp_ledger(&provenance, &credentials, ReindexScope::Full, false, ledger)
+    }
+
+    /// The timings of the last successful WAC or ACP rebuild of the auth view, including one
+    /// an access-control write ([`PodStore::put_acl`], [`PodStore::delete_acl`]) or an update
+    /// that rebuilds the view (one changing an access-control or group document, or the
+    /// stored provenance an ACP view reads) ran. `None` before the first. A grant installed
+    /// on top of the view (a bridged ODRL or trust grant) is not a rebuild and records none.
+    ///
+    /// An update that changes rules first materializes them on a fork of the store, to
+    /// refuse rules that cannot be materialized before anything changes. That check is not
+    /// recorded: `last_rebuild` holds only the rebuild the commit ran, so the update's total
+    /// reasoning work is about twice what it shows.
+    pub fn last_rebuild(&self) -> Option<&MaterializeStats> {
+        self.last_rebuild.as_ref()
+    }
+
     /// [`PodStore::materialize_wac`] re-materializing the whole WAC view but invalidating the
     /// session cache only at `scope` — the internal seam an atomic single-`.acl` `put_acl`
     /// uses with [`ReindexScope::Origin`] so an ACL write to one pod does not cold-start every
     /// other pod's cached view (issue #1571). The public method keeps the full-clear default.
     /// sq-b7k7u.
     fn materialize_wac_scoped(&mut self, scope: ReindexScope) -> Result<MaterializeStats, String> {
+        self.materialize_wac_ledger(scope, &mut AuthLedger::new(self.auth_budget))
+    }
+
+    /// The one WAC install path: the store's own rebuilds and request-ledger builds
+    /// ([`PodStore::materialize_wac_in`]) differ only in the ledger they spend.
+    fn materialize_wac_ledger(
+        &mut self,
+        scope: ReindexScope,
+        ledger: &mut AuthLedger,
+    ) -> Result<MaterializeStats, String> {
         // The provenance pruning below enumerates this store's resources, which BUILDS their
         // container chains — so it is charged against the store's budget, and before the
         // materialization installs anything: a stored name past the enumeration caps refuses
         // the whole rebuild, fail-closed, with the view in force untouched.
-        let deadline = budget::MaterializeDeadline::new(self.auth_budget);
-        let resources = self.enumerate_resources(deadline)?;
-        let stats = materialize::materialize_wac_with_deadline(
-            &mut self.graph,
-            self.auth_limits,
-            self.auth_budget,
-            deadline,
-        )?;
+        let mut clock = materialize::Clock::start();
+        let resources = self.enumerate_resources(ledger.materialize_deadline())?;
+        let enumerate_millis = clock.lap();
+        let mut stats = materialize::materialize_wac_in(&mut self.graph, self.auth_limits, ledger)?;
+        stats.add_assembly(enumerate_millis);
+        clock.lap(); // the materialization timed its own phases
         // Stored creator and owner facts of resources gone with their access control resource
         // go at any rebuild, so an ACP view built later never revives them.
         let provenance = std::mem::take(&mut self.acp_context.0);
@@ -651,6 +700,8 @@ impl PodStore {
         self.installed_acp = Some(false);
         self.reconcile_bridged_after_static()?;
         self.reindex_with(scope);
+        stats.index_millis = clock.lap();
+        self.last_rebuild = Some(stats.clone());
         Ok(stats)
     }
 
@@ -853,6 +904,7 @@ impl PodStore {
             let kept = std::mem::replace(&mut self.acp_context.0, staged);
             self.materialize_wac().inspect_err(|_| self.acp_context.0 = kept)
         }
+        .map_err(loader::write_admission_refusal)
     }
 
     /// The resources whose stored facts a commit of `effects` that fails past its commit point
@@ -941,6 +993,8 @@ impl PodStore {
         &self,
         deadline: budget::MaterializeDeadline,
     ) -> Result<FxHashSet<String>, String> {
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        materialize::ENUMERATE_DELAY.with(|delay| std::thread::sleep(delay.get()));
         loader::resources(
             &self.graph,
             &mut budget::AuthLedger::with_deadline(self.auth_budget, deadline),
@@ -1105,17 +1159,37 @@ impl PodStore {
         scope: ReindexScope,
         supplied: bool,
     ) -> Result<MaterializeStats, String> {
-        // Metered, and before anything is installed — see [`PodStore::materialize_wac_scoped`].
-        let deadline = budget::MaterializeDeadline::new(self.auth_budget);
-        let resources = self.enumerate_resources(deadline)?;
-        let stats = materialize::materialize_acp_with_deadline(
+        self.materialize_acp_ledger(
+            provenance,
+            credentials,
+            scope,
+            supplied,
+            &mut AuthLedger::new(self.auth_budget),
+        )
+    }
+
+    /// The one ACP install path, shared with [`PodStore::materialize_acp_in`].
+    fn materialize_acp_ledger(
+        &mut self,
+        provenance: &AccessProvenance,
+        credentials: &VerifiedCredentials,
+        scope: ReindexScope,
+        supplied: bool,
+        ledger: &mut AuthLedger,
+    ) -> Result<MaterializeStats, String> {
+        // Metered, and before anything is installed — see [`PodStore::materialize_wac_ledger`].
+        let mut clock = materialize::Clock::start();
+        let resources = self.enumerate_resources(ledger.materialize_deadline())?;
+        let enumerate_millis = clock.lap();
+        let mut stats = materialize::materialize_acp_in(
             &mut self.graph,
             provenance,
             credentials,
             self.auth_limits,
-            self.auth_budget,
-            deadline,
+            ledger,
         )?;
+        stats.add_assembly(enumerate_millis);
+        clock.lap(); // the materialization timed its own phases
         // Kept for exactly the resources the view was built over (see [`loader::resources`]).
         self.acp_context = (
             self.existing_provenance(provenance, supplied, &resources),
@@ -1128,6 +1202,8 @@ impl PodStore {
         self.view_dropped = false;
         self.reconcile_bridged_after_static()?;
         self.reindex_with(scope);
+        stats.index_millis = clock.lap();
+        self.last_rebuild = Some(stats.clone());
         Ok(stats)
     }
 
@@ -1197,14 +1273,27 @@ impl PodStore {
         // `.acl` write that starts (or stops) referencing a group document is reflected on
         // the next update's re-materialization decision.
         self.group_docs.take();
+        self.input_group_docs.take();
+    }
+
+    /// Group documents read by the installed WAC model, from accepted controls only.
+    /// ACP and stores without an installed WAC view return an empty set.
+    pub fn input_group_docs(&self) -> &FxHashSet<String> {
+        self.input_group_docs.get_or_init(|| {
+            if self.installed_acp == Some(false) {
+                loader::accepted_group_docs(&self.graph)
+            } else {
+                FxHashSet::default()
+            }
+        })
     }
 
     /// The graphs the current access-control documents reference via `acl:agentGroup`,
     /// built lazily on the first update of a generation and reused across it
     /// (issue #55). `reindex` empties the cell, so this can never outlive an
-    /// ACL change. See [`loader::referenced_group_docs`] for why it is an
-    /// over-approximation and why that is the safe direction.
-    fn group_docs(&self) -> &FxHashSet<String> {
+    /// ACL change. The set includes references from incomplete grants too, so a
+    /// document can be included even when that reference contributes no grant.
+    pub fn group_docs(&self) -> &FxHashSet<String> {
         self.group_docs.get_or_init(|| loader::referenced_group_docs(&self.graph))
     }
 
@@ -2063,10 +2152,11 @@ impl PodStore {
     ///   that cannot be reduced to a writable named graph (a blank-node graph name, a
     ///   `USING`/`WITH`-re-scoped op, or a WHERE the check cannot evaluate) falls back to
     ///   the conservative all-graphs check below;
-    /// - a target that spans all graphs (`CLEAR`/`DROP` `ALL`/`NAMED`), or a `GRAPH ?var`
+    /// - a target that spans all named graphs (`CLEAR`/`DROP NAMED`), or a `GRAPH ?var`
     ///   slot that fell back, requires write on **every** graph in the store — sound
     ///   (never permissive), at the cost of denying some updates a per-solution check
-    ///   might allow.
+    ///   might allow;
+    /// - `CLEAR`/`DROP ALL` is refused, because it includes the default graph.
     ///
     /// On a permitted update that touched an `.acl`/`.acr`/group document — a static
     /// control-doc write, a static write to a graph the current access-control documents
@@ -2133,11 +2223,11 @@ impl PodStore {
     ///
     /// - `INSERT`/`DELETE DATA` carry their triples INLINE, so a request-size cap *does*
     ///   bound them; `CREATE` is a single empty-graph entry.
-    /// - `CLEAR`/`DROP` name data that already exists, so a few bytes of text (`CLEAR ALL`)
+    /// - `CLEAR`/`DROP` name data that already exists, so a few bytes of text (`CLEAR NAMED`)
     ///   costs whatever the targeted graphs hold. Their bound here is **authorization, not
-    ///   size**: `CLEAR`/`DROP NAMED`/`ALL` escalates to the all-graphs wildcard, so it
-    ///   proceeds only for a session holding write on every store graph, and a targeted
-    ///   `CLEAR GRAPH <g>` only for one holding write on `g`.
+    ///   size**: `CLEAR`/`DROP NAMED` escalates to the all-graphs wildcard, so it
+    ///   proceeds only for a session holding write on every store graph, a targeted
+    ///   `CLEAR GRAPH <g>` only for one holding write on `g`, and `ALL` never.
     /// - `LOAD` reads and parses a file whose size is independent of the SPARQL text. It is
     ///   refused outright unless the embedder installs an allowlisted base directory
     ///   ([`sparq_engine::with_load_base`]); leaving it uninstalled — the default — is the
@@ -2389,7 +2479,8 @@ impl PodStore {
             if let Err(e) = rebuilt {
                 return Err(format!(
                     "update denied: the access-control rules it leaves cannot be materialized \
-                     ({e}); nothing was changed"
+                     ({}); nothing was changed",
+                    loader::write_admission_refusal(e)
                 ));
             }
         }
@@ -2459,6 +2550,40 @@ impl PodStore {
         self.grant_write_result(result).map(Some)
     }
 
+    /// Track what evaluating `policy` for `request` materialized, for refresh and retraction
+    /// (sq-dpk4), and rebuild the index if it changed the view.
+    #[cfg(feature = "odrl-bridge")]
+    fn track_bridged(
+        &mut self,
+        outcome: &odrl_bridge::BridgeOutcome,
+        policy: &sparq_policy::ValidatedPolicy,
+        request: &sparq_policy::Request,
+        kind: odrl_bridge::BridgeKind,
+    ) {
+        if outcome.granted || outcome.prohibited {
+            self.bridge_ledger.record(policy, request, kind);
+            self.reindex_with(ReindexScope::Full);
+        } else {
+            self.bridge_ledger.revise_allows(policy, [request], kind);
+        }
+    }
+
+    /// [`PodStore::grant_write_result`] of materializing `policy` for `requests`. After a
+    /// failure the ledger tracks what they decide, as for a view already dropped.
+    #[cfg(feature = "odrl-bridge")]
+    fn bridged_write<'r, T>(
+        &mut self,
+        result: Result<T, String>,
+        policy: &sparq_policy::ValidatedPolicy,
+        requests: impl IntoIterator<Item = &'r sparq_policy::Request>,
+        kind: odrl_bridge::BridgeKind,
+    ) -> Result<T, String> {
+        if result.is_err() {
+            self.bridge_ledger.record_unwritten(policy, requests, kind);
+        }
+        self.grant_write_result(result)
+    }
+
     /// A failed derived-view write can leave a partial view; disable it before returning.
     #[cfg(any(feature = "odrl-bridge", feature = "trust-graph"))]
     pub(crate) fn grant_write_result<T>(&mut self, result: Result<T, String>) -> Result<T, String> {
@@ -2503,17 +2628,15 @@ impl PodStore {
         policy: &sparq_policy::ValidatedPolicy,
         request: &sparq_policy::Request,
     ) -> Result<odrl_bridge::BridgeOutcome, String> {
+        let kind = odrl_bridge::BridgeKind::Permission;
         // A dropped view is not rebuilt by bridging onto it.
         let Some(view) = self.grant_view() else {
+            self.bridge_ledger.record_unwritten(policy, [request], kind);
             return Ok(odrl_bridge::BridgeOutcome::default());
         };
         let outcome = odrl_bridge::materialize_permission(view, policy, request);
-        let outcome = self.grant_write_result(outcome)?;
-        if outcome.granted {
-            // Track for refresh/retraction (sq-dpk4), then rebuild index + drop cache.
-            self.bridge_ledger.record(policy, request, odrl_bridge::BridgeKind::Permission);
-            self.reindex_with(ReindexScope::Full);
-        }
+        let outcome = self.bridged_write(outcome, policy, [request], kind)?;
+        self.track_bridged(&outcome, policy, request, kind);
         Ok(outcome)
     }
 
@@ -2530,7 +2653,10 @@ impl PodStore {
     ///
     /// **Fail-closed:** no matching prohibition, an unmapped action, or a request
     /// without a concrete party/target materializes NOTHING and leaves the auth view
-    /// (and session index) untouched.
+    /// (and session index) untouched. While the view is dropped (an earlier write of it
+    /// failed), every session is denied and this reports `prohibited == false`, but the
+    /// deny is tracked and takes effect with the next static materialization, as it
+    /// is when this call's own write fails.
     #[cfg(feature = "odrl-bridge")]
     /// # Errors
     ///
@@ -2540,16 +2666,15 @@ impl PodStore {
         policy: &sparq_policy::ValidatedPolicy,
         request: &sparq_policy::Request,
     ) -> Result<odrl_bridge::BridgeOutcome, String> {
+        let kind = odrl_bridge::BridgeKind::Prohibition;
         // A dropped view is not rebuilt by bridging onto it.
         let Some(view) = self.grant_view() else {
+            self.bridge_ledger.record_unwritten(policy, [request], kind);
             return Ok(odrl_bridge::BridgeOutcome::default());
         };
         let outcome = odrl_bridge::materialize_prohibition(view, policy, request);
-        let outcome = self.grant_write_result(outcome)?;
-        if outcome.prohibited {
-            self.bridge_ledger.record(policy, request, odrl_bridge::BridgeKind::Prohibition);
-            self.reindex_with(ReindexScope::Full);
-        }
+        let outcome = self.bridged_write(outcome, policy, [request], kind)?;
+        self.track_bridged(&outcome, policy, request, kind);
         Ok(outcome)
     }
 
@@ -2571,16 +2696,15 @@ impl PodStore {
         policy: &sparq_policy::ValidatedPolicy,
         request: &sparq_policy::Request,
     ) -> Result<odrl_bridge::BridgeOutcome, String> {
+        let kind = odrl_bridge::BridgeKind::Policy;
         // A dropped view is not rebuilt by bridging onto it.
         let Some(view) = self.grant_view() else {
+            self.bridge_ledger.record_unwritten(policy, [request], kind);
             return Ok(odrl_bridge::BridgeOutcome::default());
         };
         let outcome = odrl_bridge::materialize_policy(view, policy, request);
-        let outcome = self.grant_write_result(outcome)?;
-        if outcome.granted || outcome.prohibited {
-            self.bridge_ledger.record(policy, request, odrl_bridge::BridgeKind::Policy);
-            self.reindex_with(ReindexScope::Full);
-        }
+        let outcome = self.bridged_write(outcome, policy, [request], kind)?;
+        self.track_bridged(&outcome, policy, request, kind);
         Ok(outcome)
     }
 
@@ -2596,21 +2720,20 @@ impl PodStore {
         policy: &sparq_policy::ValidatedPolicy,
         requests: &[sparq_policy::Request],
     ) -> Result<Vec<odrl_bridge::BridgeOutcome>, String> {
+        let kind = odrl_bridge::BridgeKind::Policy;
         // A dropped view is not rebuilt by bridging onto it.
         let Some(view) = self.grant_view() else {
+            self.bridge_ledger.record_unwritten(policy, requests, kind);
             return Ok(vec![odrl_bridge::BridgeOutcome::default(); requests.len()]);
         };
         let outcomes = odrl_bridge::materialize_policy_for_each(view, policy, requests);
-        let outcomes = self.grant_write_result(outcomes)?;
-        let materialized: Vec<&sparq_policy::Request> = requests
-            .iter()
-            .zip(&outcomes)
-            .filter(|(_, o)| o.granted || o.prohibited)
-            .map(|(r, _)| r)
-            .collect();
+        let outcomes = self.bridged_write(outcomes, policy, requests, kind)?;
+        let (materialized, nothing): (Vec<_>, Vec<_>) =
+            requests.iter().zip(&outcomes).partition(|(_, o)| o.granted || o.prohibited);
+        self.bridge_ledger.revise_allows(policy, nothing.into_iter().map(|(r, _)| r), kind);
         if !materialized.is_empty() {
             self.bridge_ledger
-                .record_each(policy, materialized, odrl_bridge::BridgeKind::Policy);
+                .record_each(policy, materialized.into_iter().map(|(r, _)| r), kind);
             self.reindex_with(ReindexScope::Full);
         }
         Ok(outcomes)
@@ -2636,21 +2759,16 @@ impl PodStore {
         policy: &sparq_policy::ValidatedPolicy,
         request: &sparq_policy::Request,
     ) -> Result<odrl_bridge::BridgeOutcome, String> {
+        let kind = odrl_bridge::BridgeKind::PermissionConditional;
         // A dropped view is not rebuilt by bridging onto it.
         let Some(view) = self.grant_view() else {
+            self.bridge_ledger.record_unwritten(policy, [request], kind);
             return Ok(odrl_bridge::BridgeOutcome::default());
         };
         let outcome =
             odrl_bridge::materialize_permission_conditional(view, policy, request);
-        let outcome = self.grant_write_result(outcome)?;
-        if outcome.granted {
-            self.bridge_ledger.record(
-                policy,
-                request,
-                odrl_bridge::BridgeKind::PermissionConditional,
-            );
-            self.reindex_with(ReindexScope::Full);
-        }
+        let outcome = self.bridged_write(outcome, policy, [request], kind)?;
+        self.track_bridged(&outcome, policy, request, kind);
         Ok(outcome)
     }
 
@@ -2658,8 +2776,8 @@ impl PodStore {
     /// [`PodStore::materialize_odrl_permission_conditional`]: persist each ODRL
     /// **prohibition** covering the request's action and target as an unconditional ACP
     /// **deny** (`auth:effect auth:Deny` on `auth:Public`) that does not depend on who
-    /// triggered materialization. Until #6743 re-checks the party per request, a
-    /// party-scoped prohibition denies every session on the target. The deny
+    /// triggered materialization. Use [`PodStore::attach_odrl_policy`] instead
+    /// to check the party and constraints on each request. The stored deny
     /// **overrides** any allow for the same target and mode (deny-overrides). See
     /// [`odrl_bridge::materialize_prohibition_conditional`] for the full rationale.
     #[cfg(feature = "odrl-bridge")]
@@ -2671,21 +2789,16 @@ impl PodStore {
         policy: &sparq_policy::ValidatedPolicy,
         request: &sparq_policy::Request,
     ) -> Result<odrl_bridge::BridgeOutcome, String> {
+        let kind = odrl_bridge::BridgeKind::ProhibitionConditional;
         // A dropped view is not rebuilt by bridging onto it.
         let Some(view) = self.grant_view() else {
+            self.bridge_ledger.record_unwritten(policy, [request], kind);
             return Ok(odrl_bridge::BridgeOutcome::default());
         };
         let outcome =
             odrl_bridge::materialize_prohibition_conditional(view, policy, request);
-        let outcome = self.grant_write_result(outcome)?;
-        if outcome.prohibited {
-            self.bridge_ledger.record(
-                policy,
-                request,
-                odrl_bridge::BridgeKind::ProhibitionConditional,
-            );
-            self.reindex_with(ReindexScope::Full);
-        }
+        let outcome = self.bridged_write(outcome, policy, [request], kind)?;
+        self.track_bridged(&outcome, policy, request, kind);
         Ok(outcome)
     }
 
@@ -2723,8 +2836,10 @@ impl PodStore {
         request: &sparq_policy::Request,
         store: &Arc<dyn sparq_policy::UsageCounterStore + Send + Sync>,
     ) -> Result<odrl_bridge::BridgeOutcome, String> {
+        let kind = odrl_bridge::BridgeKind::PermissionCounted;
         // A dropped view is not rebuilt by bridging onto it.
         let Some(view) = self.grant_view() else {
+            self.bridge_ledger.record_unwritten(policy, [request], kind);
             return Ok(odrl_bridge::BridgeOutcome::default());
         };
         let outcome = odrl_bridge::count::materialize_permission_counted(
@@ -2733,19 +2848,13 @@ impl PodStore {
             request,
             store.as_ref(),
         );
-        let outcome = self.grant_write_result(outcome)?;
+        let outcome = self.bridged_write(outcome, policy, [request], kind)?;
         if outcome.granted {
-            // Remember the store so refresh can re-check the budget (read-only), then
-            // track the counted grant for refresh/retraction, then rebuild the index.
+            // Remember the store so refresh can re-check the budget (read-only).
             self.bridge_ledger
                 .set_count_store(&odrl_bridge::count::CounterHandle(Arc::clone(store)));
-            self.bridge_ledger.record(
-                policy,
-                request,
-                odrl_bridge::BridgeKind::PermissionCounted,
-            );
-            self.reindex_with(ReindexScope::Full);
         }
+        self.track_bridged(&outcome, policy, request, kind);
         Ok(outcome)
     }
 
@@ -2778,11 +2887,10 @@ impl PodStore {
     ///   evaluator denies, so the entry is retracted rather than left stale.
     /// - A static WAC/ACP grant is never in the ledger, never re-evaluated, and always in
     ///   the baseline — refresh can neither widen nor drop it.
-    /// - If the policy supplied to refresh differs from what was bridged, pass the new
-    ///   policy by re-running the relevant `materialize_odrl_*` (which re-records) before
-    ///   refreshing, OR rely on the policy embedded in the tracked entry; this method
-    ///   replays the policy AS TRACKED — to refresh against a mutated policy, call the
-    ///   bridge entry point again with the new policy first.
+    /// - This method replays each policy AS TRACKED. To refresh against a changed policy,
+    ///   pass it to [`PodStore::refresh_odrl_grant`]. Re-running the relevant
+    ///   `materialize_odrl_*` with a new version under the same policy IRI also ends an
+    ///   allow it no longer grants, but never withdraws a tracked prohibition.
     #[cfg(feature = "odrl-bridge")]
     /// # Errors
     ///
@@ -2802,13 +2910,17 @@ impl PodStore {
     /// This is the entry point for the real revocation cases: the ODRL `policy` changed
     /// (a permission withdrawn, a prohibition added) or the request context moved on (a
     /// time window lapsed — pass a `request` carrying the current `odrl:dateTime`). It
-    /// replaces the tracked `(policy, request)` for the grant slot matching
-    /// `(kind, request.target, request.party)` with the supplied ones, then runs
+    /// replaces the tracked `(policy, request)` in the slot `(kind, request.action,
+    /// request.target, request.party)` with the supplied ones, then runs
     /// [`PodStore::refresh_odrl_grants`]: the updated entry is re-evaluated and, if it no
     /// longer holds, RETRACTED — access is gone.
     ///
-    /// Returns `(matched, retracted)`: `matched` is whether a tracked grant slot was
-    /// updated (`false` ⇒ nothing tracked for that `(kind, target, party)`, nothing
+    /// A slot can hold entries of several policies. Give the new version the IRI of the
+    /// policy it replaces: a prohibition tracked under another IRI stays in force. See
+    /// [`odrl_bridge::BridgeLedger::update`] for the exact rule.
+    ///
+    /// Returns `(matched, retracted)`: `matched` is whether a tracked entry was
+    /// updated (`false` ⇒ the slot holds none this policy may replace, nothing
     /// changed), and `retracted` is the total number of bridged grants retracted by the
     /// ensuing refresh.
     ///
@@ -2836,12 +2948,10 @@ impl PodStore {
     /// (issue #6743), with the session's agent as party and its clock as request time.
     /// Every authorizing entry point (the reads, views and queries,
     /// [`PodStore::wac_allow`], [`PodStore::decide`], [`PodStore::decide_batch`],
-    /// [`PodStore::decide_create`] and every update) then grants `Read` where an attached
-    /// permission permits `odrl:read` through `decide`, on a graph that exists and that
-    /// the last static materialization covered, where the static decision is
-    /// authoritative and does not explicitly deny it, and refuses a mode some attached
-    /// prohibition applies to. See [`odrl_enforce`] for the action-to-mode mapping and the graphs it
-    /// never touches.
+    /// [`PodStore::decide_create`] and every update) checks applicable prohibitions.
+    /// Permissions can grant `Read`, `Write` and `Append` on eligible existing graphs
+    /// through `sparq_policy::decide`. See [`odrl_enforce`] for the action-to-mode mapping
+    /// and eligibility rules.
     ///
     /// The policy is trusted input from the embedding application, like the
     /// [`AccessProvenance`] and [`VerifiedCredentials`] channels: nothing a session writes
@@ -2856,11 +2966,20 @@ impl PodStore {
         self.odrl.attach(policy)
     }
 
-    /// Record `asset odrl:partOf collection` as evidence on every request the attached
-    /// policies evaluate, so a rule targeting the collection covers the asset.
+    /// Record trusted `asset odrl:partOf collection` evidence for attached policies.
+    /// A rule targeting the collection then covers the asset until the application
+    /// calls [`PodStore::remove_odrl_asset_membership`] or [`PodStore::detach_odrl_policies`].
     #[cfg(feature = "odrl-bridge")]
     pub fn add_odrl_asset_membership(&mut self, asset: impl Into<String>, collection: impl Into<String>) {
         self.odrl.add_asset_membership(asset.into(), collection.into());
+    }
+
+    /// Withdraw the `asset odrl:partOf collection` evidence recorded by
+    /// [`PodStore::add_odrl_asset_membership`]. The next request uses the remaining
+    /// memberships and the same attached policies. An absent edge is a no-op.
+    #[cfg(feature = "odrl-bridge")]
+    pub fn remove_odrl_asset_membership(&mut self, asset: &str, collection: &str) {
+        self.odrl.remove_asset_membership(asset, collection);
     }
 
     /// Detach every attached ODRL policy and its membership evidence.

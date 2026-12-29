@@ -13,7 +13,7 @@
 use super::cuts::{Cuts, Segment};
 use super::rat::Rat;
 use super::strings::{self, Space, F};
-use crate::owl2dl::datatypes::Value;
+use crate::owl2dl::datatypes::{Value, TEMPORAL_SORTS};
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 use std::collections::BTreeSet;
@@ -28,9 +28,10 @@ pub(crate) enum Sp {
     Hex,
     B64,
     Time,
+    Temporal,
 }
 
-const SPACES: [Sp; 7] = [
+const SPACES: [Sp; 8] = [
     Sp::Real,
     Sp::Float,
     Sp::Double,
@@ -38,6 +39,7 @@ const SPACES: [Sp; 7] = [
     Sp::Hex,
     Sp::B64,
     Sp::Time,
+    Sp::Temporal,
 ];
 
 /// Offsets a value with a time zone can carry: -14:00 to +14:00, in minutes.
@@ -49,6 +51,7 @@ impl Sp {
             Sp::Real => 4,
             Sp::Float | Sp::Double | Sp::Time => 2,
             Sp::Bool | Sp::Hex | Sp::B64 => 1,
+            Sp::Temporal => TEMPORAL_SORTS,
         }
     }
 
@@ -108,6 +111,13 @@ fn key(v: &Value) -> Option<(Sp, usize, Rat)> {
         Value::Boolean(b) => (Sp::Bool, 0, Rat::int(u8::from(*b))),
         Value::HexBinary(v) => (Sp::Hex, 0, Rat::int(v.len())),
         Value::Base64Binary(v) => (Sp::B64, 0, Rat::int(v.len())),
+        // Without facets, each of these infinite sorts is either admitted in full
+        // (unbounded cuts) or excluded. Enumerations use Comp's exact value exceptions.
+        Value::Temporal(v) => (
+            Sp::Temporal,
+            v.datatype().temporal_sort().expect("temporal datatype"),
+            Rat::int(0),
+        ),
         Value::DateTime(d) => (Sp::Time, usize::from(d.tz.is_none()), Rat::of(&d.seconds.0)),
         Value::String(_) | Value::LangString(..) | Value::AnyUri(_) | Value::XmlLiteral(_) => {
             return None

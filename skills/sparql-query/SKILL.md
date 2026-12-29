@@ -17,6 +17,14 @@ permutation-indexed in-memory RDF store). You load RDF into a `Graph`, then call
 `sparq_engine` to run SELECT/ASK/CONSTRUCT/DESCRIBE and SPARQL Update. Results come back either as a
 typed `QueryResult` (rows of `Option<oxrdf::Term>`) or directly as a SPARQL-1.1-JSON string.
 
+Arithmetic groups left to right within each precedence level. For example,
+`8 / 2 * 2` evaluates to 8 and `8 / (2 * 2)` evaluates to 2. Multiplication
+and division bind more tightly than addition and subtraction.
+At the start of an operand, an adjacent sign belongs to the numeric literal.
+`STR(+1)` yields `"+1"` and `STR(+ 1)` yields `"1"`. Whitespace and comments
+may follow an operator. They cannot split a numeric token, so `1 - - -2`
+evaluates to −1 and `1 - - - 2` is a syntax error.
+
 Computed `xsd:decimal` results (arithmetic, SUM/AVG, numeric functions and SECONDS)
 drop trailing fractional zeros beyond the first fractional digit: `2.0 * 3.28084`
 returns `"6.56168"^^xsd:decimal`, `2.50` becomes `2.5`, and `2.0` stays `2.0`.
@@ -27,8 +35,14 @@ SPARQL results as before: a scale-zero decimal sum can be `"6"^^xsd:decimal`,
 plain SELECT and STR, as do MIN/MAX/SAMPLE when selecting an input term.
 Result writers preserve those terms.
 
-[Correlated EXISTS with MINUS](exists-minus.md) documents the bounded published-2013
-solution-domain correction and the remaining native practical fallbacks.
+In EXISTS and NOT EXISTS, bound outer terms constrain subquery inputs before
+projection and both OPTIONAL operands before matching. Dependent nested tests
+inherit this substitution before MINUS compares solution domains, including
+when a local match binds a variable left unbound by the outer row.
+An ordinary DISTINCT subquery can test a hidden outer variable with BOUND
+even if a different captured variable appears in the projection.
+[Correlated EXISTS with MINUS](exists-minus.md) documents how captured bindings
+affect solution domains, including those of eligible `SELECT DISTINCT` projections.
 
 Query options can pin [EBV rules](ebv-dialects.md) to REC 2013 or the
 12 September 2026 SPARQL 1.2 draft. VERSION announcements are retained and
@@ -81,6 +95,14 @@ let yes = sparq_engine::ask(&g, "PREFIX ex: <http://ex/> ASK { ex:alice ex:knows
 
 `Graph::load_str` ignores graph names in TriG/N-Quads (folds into the default graph). To keep named
 graphs (so `GRAPH <g> {…}` / `GRAPH ?g {…}` work), use `Graph::load_dataset(text, "nquads"|"trig")`.
+
+`g.has_raw_memory_indexes()` checks whether the default graph uses raw in-memory
+indexes and an in-memory dictionary, including after reopening a store with
+all these sections loaded into memory. Check `g.store().has_overlay()` separately
+when scheduling point lookups against the base alone.
+For a uniqueness check, use the counts from `g.store().pred_stat(predicate_id)`
+only when `g.store().has_exact_pred_stats()` is true. Otherwise verify the keys
+in the scan. Exact counts alone do not rule out an unbound ID.
 
 ## Key APIs
 
@@ -136,6 +158,12 @@ The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_
   unbound), `sol.iter()` over the bound `(VariableRef, &Term)` pairs (unbound cells skipped),
   `&sol[var]` (panicking `Index`), plus `variables()` / `values()` / `len()` / `is_empty()`. Use it
   for ergonomic Rust Oxigraph interop / migration; the underlying `{vars, rows}` layout is unchanged.
+- Parsing refuses, with an ordinary syntax error, a request whose operators nest more than 512 levels
+  deep (256 on wasm32) or whose prefixes and repeated terms expand to far more text than it contains.
+  Long chains of `||`, `&&`, `UNION`, `|` or joined groups (also `GRAPH`, `VALUES` and sub-`SELECT`)
+  are not limited. Each `OPTIONAL`, `MINUS`, `BIND` or `LATERAL` in a group counts as a level, and so
+  does each computed column of a `SELECT`, each computed key of a `GROUP BY` and each join in a run
+  that has a `SERVICE`.
 - `pub struct QueryBudget { pub deadline: Option<Instant> /*native only*/, pub max_rows: Option<usize>, pub max_bytes: Option<usize>, pub temporal_year_range: Option<(i64, i64)>, pub strict_numeric_capacity: bool, pub cancel: Option<Arc<AtomicBool>> }`
   — `QueryBudget::unlimited()` is the no-op default. `max_rows` caps the working-set ROW count;
   `max_bytes` (`sq-s5is`) is the byte-accounted companion — it prices row WIDTH
@@ -191,6 +219,23 @@ and `describe_prepared_with_budget_detailed` return `QueryFailure` with typed
 restored; never infer a category from the diagnostic. Ordinary expression errors
 retain SPARQL semantics. Existing String-returning entry points are unchanged.
 
+For incremental rule evaluation, `query_bgp_with_pattern_source(graph, patterns,
+(index, store), input, budget)` evaluates a basic graph pattern with one
+zero-based occurrence reading an alternate `TripleStore`. Build that store
+with IDs from `graph`'s dictionary. Pass `None` for the initial solution or
+`Some(&pattern)` to join the solutions of an input pattern. The input uses one
+`NOW()` instant and has no BASE, even inside a registered function. The
+planner can start with a selective scan before joining the input. For cyclic
+blocks or input keys spread across scans or triple terms, Leapfrog Triejoin
+can restrict matches using key tuples bound in every input row. The final
+join preserves duplicate solutions and handles UNDEF. Empty results retain
+all input and block variables, including those inside triple terms. The whole
+join shares one budget and returns a `QueryResult` or a typed `QueryFailure`.
+
+Use `sparq_engine::is_builtin_cast(iri)` with an IRI string to identify XSD
+constructors that take precedence over registered extensions for unary calls.
+The argument expression can still be volatile.
+
 SELECT/ASK entry points (each has `_prepared`, `_with_budget`, and `_view` variants):
 
 - `query(&Graph, &str) -> Result<QueryResult, String>` — SELECT (also accepts ASK, returning the
@@ -201,6 +246,9 @@ SELECT/ASK entry points (each has `_prepared`, `_with_budget`, and `_view` varia
 - `query_json_stream_with_budget(&Graph, &str, &QueryBudget, sink)` (+ the
   `query_json_stream_prepared_with_budget` no-re-parse variant over a `PreparedQuery`) —
   emits each JSON chunk to `sink` AS produced (TTFB streaming; the HTTP server's read path).
+  For bare exports such as `SELECT ?s ?p ?o WHERE { ?s ?p ?o }`, the engine scans
+  serially in index order and flushes after complete rows. Returning
+  `std::ops::ControlFlow::Break(())` stops further scanning and block decoding.
   A budget that trips mid-stream returns `Err` after some chunks may already have reached `sink`,
   and the document is left unclosed (never a well-formed truncated result).
 - `ask(&Graph, &str) -> Result<bool, String>` — requires an ASK query.
@@ -210,6 +258,9 @@ Graph-valued forms (return `Vec<oxrdf::Triple>`; `*_ntriples` returns a serialis
 
 - `construct` / `describe` / `construct_or_describe` (form-agnostic) / `construct_ntriples`
   / `triples_to_ntriples(&[Triple]) -> String`.
+  `DESCRIBE` follows outgoing triples in the active default graph. With
+  `DefaultGraphMode::Empty` the description is empty unless a dataset clause
+  such as `FROM <urn:g>` supplies a default graph from a visible named graph.
 
 Update (data lives in the default + named graphs):
 
@@ -231,7 +282,9 @@ Update (data lives in the default + named graphs):
   request before effect capture. `Some(names)` permits `Graph::fork_scoped(&names)`;
   the default graph is always copied. Concrete template, WHERE, USING/WITH and operation
   graph names are included across the whole request. Variable graphs, NAMED/ALL targets
-  and SERVICE return `None` and require `Graph::fork()`. Use
+  and SERVICE return `None` and require `Graph::fork()`. So do `BNODE()` and `BNODE(str)`
+  anywhere in the request, including nested expressions. They reserve labels against
+  the whole destination store even when USING, WITH or a read view narrows WHERE. Use
   `update_in_place_algebra_capturing` on that same algebra, then apply the effects to the
   complete dataset. The atomic helpers retain a full fork because they replace the whole dataset.
 - `update_in_place_capturing(&mut Graph, &str, &QueryBudget) -> Result<Vec<UpdateEffect>, String>`
@@ -252,6 +305,11 @@ Prepared (parse/plan once, execute many):
 - `PreparedQuery::parse(&str) -> Result<PreparedQuery, String>` (also `FromStr`, and
   `From<spargebra::Query>` for programmatically built algebra); `query_prepared`, `ask_prepared`,
   `count_prepared`, `construct_prepared`, `describe_prepared` (+ `_with_budget`).
+- `PreparedQuery::parse_with_transform(sparql, transform)` applies a caller-supplied
+  `fn(Query) -> Query` to the parsed algebra before the opt-in `algebra-rewrite`
+  pass and retains VERSION announcements. With `params` enabled, each `bind`
+  substitutes into the source algebra and reapplies the transform. Numeric
+  and temporal capacity limits use the transformed algebra before optimization.
 - *(opt-in `params`)* **Parameterized prepared queries — safe value binding (SPARQL-injection
   mitigation, #901).** `PreparedQuery::bind(name, oxrdf::Term) -> Result<PreparedQuery, String>`
   and `PreparedUpdate::{parse, bind}` + `update_prepared` / `update_in_place_prepared`
@@ -274,7 +332,9 @@ Extension functions (SPARQL 17.6) and dataset views:
   "Local SERVICE handlers" below.
 - `DatasetView { base: &Graph, named: Arc<FxHashSet<Term>>, default: DefaultGraphMode }`;
   `query_view` / `ask_view` / `count_view` / `query_json_view` (+ `_with_budget`), or
-  `with_view(&v, || …)`.
+  `with_view(&v, || …)`. Call `sparq_engine::view_empties_default_graph()` to check
+  whether the current scope applies `DefaultGraphMode::Empty`. It returns false
+  without a view, under `StoreDefault` and inside a named `GRAPH` pattern.
 - *(opt-in `window-functions`)* `CustomAggregateRegistry::new()` + `.register(iri, |members:
   &[Option<Term>]| -> Result<Option<Term>, String>)`; `query_with_aggregates(&Graph, &str, &reg)`
   (+ `_and_budget`) parses+installs, `with_aggregates(&reg, || …)` scopes it. Window functions:
@@ -286,7 +346,10 @@ Extension functions (SPARQL 17.6) and dataset views:
   `ROWS`/`RANGE` frames, and a reusable named `WINDOW w AS (…)` clause (sq-hqhc)).
 
 Introspection: `explain(&Graph, &str)` (plan-only) and `explain_analyze(&Graph, &str)` (plan + per-
-operator execution trace) return human-readable TEXT (the default).
+operator execution trace) return human-readable TEXT (the default). Dry plans follow ASK
+simplification, including removal of an outer ORDER BY when only existence matters.
+For `GRAPH <g>`, planning uses the visible named graph's indexes and dictionary. For
+`GRAPH ?g`, the graph-specific scans and estimates are deferred to execution.
 
 Structured EXPLAIN *(opt-in `explain-json` feature, OFF by default)* — a MACHINE-READABLE plan:
 `explain_plan(&Graph, &str)` and `explain_plan_analyze(&Graph, &str)` return a typed `PlanNode` tree
@@ -295,7 +358,7 @@ and the per-operator **q-error** = `max(est/actual, actual/est)`; 1.0 is a perfe
 worse in either direction). `PlanNode::to_json()` emits a hand-written JSON projection (no serde dep);
 `PlanNode::max_q_error()` is the whole-plan worst. `SlowQueryRing::new(n)` is a bounded ring keeping the
 N worst-by-wall-time analyzed plans (`record` / `push` / `slowest` / `to_json`) for an ops slow-query
-view. Honest boundaries: only BGP nodes carry an estimate (the only operators the planner sizes);
+view; `slowest_with_time` adds when each was pushed. Honest boundaries: only BGP nodes carry an estimate (the only operators the planner sizes);
 q-error is `None` when either side is 0; `nanos` are always 0 on wasm32.
 
 Under the same `explain-json` feature, `plan.to_mermaid()` and `plan.to_dot()` return
@@ -401,10 +464,16 @@ sparq_engine::query(&g,
     "PREFIX ex: <http://ex/> SELECT ?x WHERE { ex:alice ex:knows+ ?x }").unwrap();   // transitive
 ```
 
+For a positive numeric object, `?s ex:p +1` matches the literal
+`"+1"^^xsd:integer`. To follow one or more edges to `1`, write `?s ex:p+ 1`.
+The space after `+` separates the path modifier from the number.
+
 <!-- Shared expression correlation and path bag semantics. -->
 Alternatives preserve duplicate solutions: `ex:p|ex:p` contributes each matching
 edge twice. Sequences multiply compatible occurrences; `DISTINCT` removes duplicates
 when requested. Reachability operators (`*`, `+`, `?`) retain endpoint set semantics.
+Sequence midpoints are existential. `COUNT(*)` counts matching routes and
+`COUNT(DISTINCT *)` deduplicates the resulting solution mappings.
 Nullable paths distinguish concrete RDF terms from variables under the published
 SPARQL 1.1 endpoint rules. For example, on an empty graph, `<urn:x> (ex:p*|ex:p*)
 ?o` returns two bindings of `?o` to `<urn:x>`, whereas `?s ex:p* ?o` returns none.
@@ -644,7 +713,13 @@ W3C-conformance SPARQL surface.
 *(a) Programmatic pass over a `QueryResult`* — the full surface. Run an ordinary SELECT, then apply a
 `WindowSpec` (`ROW_NUMBER` / `RANK` / `DENSE_RANK`; the offset/positional `Lag` / `Lead` / `Ntile`
 (sq-hqhc); or a windowed aggregate over the whole partition, or — sq-imj8 — over an explicit
-`ROWS`/`RANGE` frame). One column is appended; row order is preserved:
+`ROWS`/`RANGE` frame). One column is appended and row order is preserved.
+
+For both window entry points, ascending `ORDER BY` places valid numeric literals before
+other literals. It compares numeric values exactly when their floating-point images tie,
+so numeric keys with equal values compare equal across lexical spellings and numeric
+datatypes. Other literals, including ill-typed numerics, compare by datatype, language tag,
+and lexical form.
 
 ```rust
 use sparq_engine::window::{apply_window, SortKey, WindowFunction, WindowSpec};
@@ -775,21 +850,21 @@ SPARQL Update `USING` identity behavior.
   (a vendored) `spargebra` with `sparql-12` + `sep-0006`.
 - **Only SELECT/ASK** go through `query`/`query_json`/`count`; CONSTRUCT/DESCRIBE have their own
   functions, and a form mismatch is a clean `Err` (e.g. `ask()` on a SELECT).
-- **Numeric FILTER comparisons are VALUE-EXACT, incl. high-precision `xsd:decimal`** (`sq-lr2ii`).
-  A single-pattern `?v OP const` numeric FILTER is normally pushed into the scan and decided via the
-  O(1) f64 `numerics` cache (`extract_sargable`). Because an f64 cannot represent a decimal with
-  `> 15` significant digits exactly (e.g. `"1.000000000000000001"^^xsd:decimal` shares the f64 `1.0`
-  with the integer `1`), that fast path is **declined** whenever the graph holds such a decimal
-  or any valid integer/decimal literal missing from the numeric cache
-  (`Graph::has_high_precision_decimal`), OR the constant itself has `> 15` significant digits — the
-  comparison then falls back to the exact evaluator (`=`/`<`/`>`/`<=`/`>=` decided by exact decimal
-  string arithmetic, matching the `BIND((?v = c) AS ?b)` expression path). The decline is
-  graph-wide/conservative: a graph carrying one high-precision decimal or uncached exact numeric skips the
-  numeric-pushdown optimisation for all its numeric FILTERs, never the wrong answer.
-  Forks inherit the safety verdict and scanned dictionary watermark. After a write
-  to a graph proved safe, this gate checks only appended IDs and memoizes the
-  result for the next numeric FILTER. A newly inserted uncached exact value still
-  disables pushdown, including through UPDATE and transactions.
+- **Integer and decimal EBV and comparisons** preserve the distinction between zero
+  and nonzero values. In FILTER and BIND, a tiny positive decimal satisfies
+  `?v > 0` and `?v > 0.0`. With an `xsd:float` or `xsd:double` operand, promotion
+  can round the decimal to zero, making `?v > 0e0` false.
+  A single-pattern `?v OP const` numeric FILTER normally uses the floating-point cache.
+  Stored terms, locally computed terms and decimal constants share the
+  [cache admission rules](../data-formats/SKILL.md#literal-validity-and-cache-eligibility).
+  A nonzero decimal that rounds to zero or a subnormal, or a decimal with more
+  than `f64::DIGITS` significant digits, bypasses the cache. Comparisons against
+  another decimal or an integer use the exact value. Literal zero remains eligible.
+  If `Graph::has_decimal_needing_exact_comparison()` finds any uncached valid
+  integer or decimal, numeric FILTER pushdown is disabled across that graph.
+  The verdict follows forks, UPDATE and transactions. The optional value join
+  can still use rounded images to find candidates because FILTER rechecks them.
+
 - **`SELECT *`** never exposes blank-node "variables" (`_:x` in a pattern is an existential var).
 - **Non-deterministic builtins** (`sq-98w7z.1`) — `NOW()` is **query-constant** per SPARQL 1.1
   §17.4.5.1: every evaluation within one execution (across rows, parallel workers, `EXISTS`
@@ -799,6 +874,9 @@ SPARQL Update `USING` identity behavior.
   entropy — NOT cryptographic (SPARQL imposes no such requirement); don't derive secrets from it.
   `UUID()`/`STRUUID()`/no-arg `BNODE()` are likewise fresh per call — the engine never memoises a
   non-deterministic builtin (the allow/deny policy is spelled out in `eval_function_inner`).
+  Two consecutive calls to `BNODE("x")` share a blank node within
+  each solution. Duplicate rows and separate `GRAPH ?g` evaluations get distinct
+  blank nodes. Both forms of `BNODE` avoid blank nodes in the active dataset.
   `REGEX()`/`REPLACE()` memoise the compiled `(pattern, flags)` per thread (capped at 64 entries),
   so a constant-pattern FILTER compiles once instead of per row; an invalid pattern/flag is still a
   per-row type error — the failure outcome is memoised, the semantics are unchanged.
@@ -938,6 +1016,13 @@ SPARQL Update `USING` identity behavior.
   let _g2 = update_prepared(&graph, &pu)?;
   # Ok::<(), String>(())
   ```
+- **Scalar expression programs** are opt-in. Add `features = ["scalar-program"]` to the
+  `sparq-engine` dependency to compile eligible FILTER and BIND expressions once per
+  operator. Calls to `query` and prepared queries use the same API. The program preserves
+  short-circuit evaluation, RDF terms and unbound cells. It runs after any vectorized
+  FILTER attempt. Empty and single-row inputs, strict numeric or temporal capacity
+  checks, arithmetic comparisons, expressions needing too many temporary slots and
+  some lazy builtin arguments use the tree evaluator. The feature is off by default.
 - **Vectorized columnar primitives** are the non-default `vectorized` cargo feature (M4 plan, bead
   `sq-hvfe`): the `chunk` module's `DataChunk` (a column-major, vector-at-a-time id-level batch),
   a **decode kernel** (`DataChunk::decode_numeric_column` → a contiguous `Vec<f64>` value column,
@@ -948,6 +1033,18 @@ SPARQL Update `USING` identity behavior.
   decode kernel's output — M4 Phase 3 `sq-pntvh.3`), and a selection/gather kernel
   (`DataChunk::apply_selection`). When off, zero columnar code compiles and the default native + wasm
   builds are byte-identical (no new dependencies; no `unsafe`).
+  Decoding validates uncached integers and decimals without filling the cache.
+  `select_decoded` compares only the rounded `f64` images, so a positive decimal
+  can tie with zero. Use `chunk.select_numeric(&graph, column, VecCmp::Gt(0.0))`
+  to resolve ties against the original IDs. For integer and decimal cells,
+  `select_numeric` uses the exact integer value of an integral `f64` threshold,
+  even when its shortest spelling changes the last digits. Fractional thresholds
+  normally use the shortest decimal spelling, so `VecCmp::Eq(0.1)` matches the
+  decimal `0.1`. If `sparq_core::decimal_needs_exact_comparison` flags the
+  spelling for excess precision or a subnormal value, the kernel uses the
+  exact `f64` value.
+  For example, `VecCmp::Eq(1_700_000_000.0 + 1.0 / 256.0)` matches the
+  decimal `1700000000.00390625`.
   **`query`/`query_json`/etc. return identical results whether the feature is on or off** — the same
   bindings/rows in the same order (byte-identical for the serialising entry points such as
   `query_json`; `query` returns a structured result, so the equality is over its rows, not bytes).
@@ -1027,62 +1124,48 @@ SPARQL Update `USING` identity behavior.
   returns **false**, a type error arising only when both arguments are literals, and false and error alike
   mean **no match**, which an id non-match reproduces); a **literal**-valued `=` correlation (the
   `sq-lr2ii` value-equality class) routes through a **value-correct** scan that re-checks with SPARQL `=`.
-  A **`sameTerm`** correlation is **term identity** for every kind, so a literal key is itself id-probeable
-  and any value-correct scan re-checks with `sameTerm`, never `=`. Each surviving row is emitted **once**
+  For **`sameTerm`**, small sets of blank node or literal keys seed flat, acyclic basic graph patterns
+  directly by term ID. For example, `"1"^^xsd:integer` and `"01"^^xsd:integer` seed separate scans.
+  This keeps stored blank nodes distinct from blank node labels in the query. If binding the
+  key disconnects the pattern, each component finishes its joins before the Cartesian product.
+  With `max_rows` or `max_bytes`, these keys can still seed a single triple pattern. Joins keep
+  their original plan because a different order can produce larger intermediate results.
+  Cyclic patterns keep Leapfrog Triejoin. Triple-term patterns, subqueries with `LIMIT` and
+  conditions that call registered extensions keep the unseeded scan for these keys. If
+  multiple correlations constrain the same inner variable and the condition calls an
+  extension, the optimizer keeps the original `OPTIONAL` to preserve callback order.
+  Supported unary XSD constructors run before extension lookup and allow both strategies.
+  The optimizer preserves the original `OPTIONAL` for captured bindings,
+  active `strict_numeric_capacity` or `temporal_year_range` limits, and conditions containing
+  `EXISTS`, volatile builtins, unknown functions or unsupported cast arities. The same applies
+  when a builtin is unavailable in the current build or the `zk` recorder is active.
+  Each surviving row is emitted **once**
   (multiplicity preserved), and any shape/scope miss (e.g. `?nb` also bound on the left, or no seedable
   correlation) **declines** to the identical prior plan. Proven on-vs-off by `tests/theta_antijoin.rs`
   (type-error-survives, literal value-equality, blank-node, large-cardinality hash, `sameTerm`/`IN`
   correlation + a `=`-vs-`sameTerm` divergence witness, a `PAR_THRESHOLD`-crossing parallel probe, and a
   randomised differential rotating all three relations across both strategies); toggle/stats behind
-  `theta_antijoin_testing`. The opt-in **`antijoin-static-decline`** feature (OFF by default, bead
-  `sq-7d3dj.30.20`) removes a redundant re-evaluation on the **no-seedable-correlation** decline path:
-  when the recogniser's shape gate matches but the OPTIONAL condition is a bare `!bound` (no var-to-var
-  correlation to seed — SP2Bench **q07**'s nested levels), the un-featured path evaluates the mandatory
-  left side, discovers `correlations.is_empty()`, and declines — after which the cold `Filter{LeftJoin}`
-  fallback **re-evaluates that same (dominant) left side**. The feature adds a purely **static** pre-check
-  (`in_scope_vars(left)` + `certain_vars(right)`, no graph access) that declines **before** the left side
-  is touched, so it is evaluated **once**. Pure evaluation-ordering, **bag-result-equivalent** to off
-  (`tests/antijoin_static_decline_differential.rs`, both feature states + the W3C ratchet); off,
-  byte-identical, no new deps.
+  `theta_antijoin_testing`. When the condition has no correlation to seed from (SP2Bench **q07**'s
+  nested levels), the engine sees that from the variable sets, evaluates the left side once and runs
+  the ordinary `OPTIONAL` on it. An empty left side gives an empty answer without evaluating the right
+  side (`tests/antijoin_static_decline_differential.rs`). The `antijoin-static-decline` feature that
+  used to gate this check is kept for existing manifests and has no effect.
 - **Id-level term-identity FILTER fast path** is the non-default `id-filter-fastpath` cargo feature
-  (bead `sq-7d3dj.30.11`). It removes the per-row term MATERIALIZATION the compiled FILTER evaluator
-  otherwise performs for `=`/`!=`, by two id-level short-circuits: **(a)** a static term-kind analysis
-  (`nonliteral_vars`) proves a variable is bound ONLY in BGP subject/predicate slots — never a BGP
-  object, a property-PATH endpoint (a path object can be a literal; a `Reverse`/zero-length subject
-  end too), a quoted-triple inner slot, a `BIND`/`VALUES` binding, or any variable of an un-analysed
-  construct (`SERVICE`/`Lateral`/sub-`SELECT` inner vars are all poisoned to literal-risk) — and so
-  can never be a literal — for two such operands (or a constant IRI)
-  SPARQL `=` is exactly dictionary-id equality and `!=` id inequality (the canonicalising dict gives
-  each IRI/bnode one id); **(b)** EQUAL ids of ANY kind are the same term, so `=` short-circuits `true`
-  and `!=` `false` (mirroring the `sameTerm` decision the exact path already takes — safe even for
-  ill-typed literals, which return a boolean not a type error). UNEQUAL ids of possibly-LITERAL
-  operands (numeric promotion `"1"^^integer` = `"1.0"^^decimal`, valid integer spellings `"+01"` vs `"1"` — the
-  `sq-lr2ii` class) and `=` cases that can be a TYPE ERROR fall through to the exact value path
-  unchanged. Result-identical whether on or off — a differential test pairs every id kind (IRIs,
-  bnodes, numeric-promotion pairs, language-tagged, ill-typed literals) and asserts the fast verdict
-  equals the exact `term_of` + `values_equal` oracle row-for-row. When off, the fast-path column-set
-  machinery does not compile and the feature-OFF path is BEHAVIOUR-identical to the prior default build
-  (no new dependencies; no `unsafe`) — the bytes are NOT identical, because the always-compiled
-  EXISTS-re-entry refactor (splitting `eval_exists` into a thin wrapper + an always-compiled
-  `eval_exists_inner`) MOVED bytes and shifted panic locations; this byte-move is declared in
-  `bench/feature-off-declarations/1785.json` per the feature-OFF-declaration mechanism.
-  **Predicate-range widening (`sq-1ivw7`)** closes #1785's honest null result on the q08/q12b shape,
-  whose FILTER variables (`?author`, `?erdoes`) appear only as `dc:creator` OBJECT positions (which
-  the position-only analysis declined). The widened analysis credits an OBJECT-position variable as
-  non-literal when its predicate is a CONSTANT IRI whose object column has NO literal in the CURRENT
-  store snapshot — computed at query-execution time by `Graph::predicate_has_literal_object` (an
-  overlay-aware, early-exit scan of the predicate's objects; `dict::is_literal_id` classifies each
-  object id, with inline integers always literal). The requirement is NO LITERALS, not IRI-only:
-  bnode ids are identity-comparable exactly like IRIs for `=`/`!=` (distinct non-literals compare
-  FALSE per §17.4.1.7), so a bnode-object predicate still fires. Any literal object for the predicate,
-  or a VARIABLE predicate, or MIXED use of the variable (also an object of a literal-having predicate)
-  → decline. **Graph scoping (soundness):** the credit is scoped to ONE graph's object column, so an
-  object variable bound under a `GRAPH <g>`/`GRAPH ?g` block stays literal-risk at an OUTER dispatch —
-  a FILTER sitting outside the GRAPH block classifies against the default graph, but the object is
-  bound from a self-contained named sub-graph with its own store/dict, so crediting it off the default
-  column would be unsound (a named-graph literal would be id-compared). The inside-GRAPH dispatch is
-  correct and unaffected (it evaluates against the named sub-graph, so its own classifier scans the
-  right store). `Graph::predicate_has_literal_object` answers for the receiver graph only.
+  (bead `sq-7d3dj.30.11`). Compiled `=` and `!=` filters can compare non-literal columns
+  and IRI constants by ID. Subject and predicate positions qualify. A possible literal
+  binding in any branch rules out this shortcut. Equal bound IDs can also short-circuit
+  equality for literals, with exceptions such as NaN. Distinct IDs of possible literals
+  still go through value comparison, including numeric promotion.
+  **Predicate-range widening (`sq-1ivw7`)** also admits object variables of constant predicates
+  when `Graph::predicate_has_literal_object` finds no literal in the current snapshot.
+  A basic graph pattern without residual filters skips classification, including under ASK.
+  A FILTER outside a GRAPH block cannot use the outer graph's predicate ranges to classify
+  objects bound inside the block. A FILTER inside the block uses that graph's own ranges.
+  **Opt-in comparison limits.** The ID comparison resolves IRI constants in the graph dictionary.
+  An IRI bound only in the query-local vocabulary, such as a graph name, can therefore
+  fail to match the same IRI in a filter. Distinct RDF 1.2 triple terms in literal-free
+  columns compare by ID even when their objects have equal numeric values. Leave the
+  feature off when these comparisons need value semantics.
   **Snapshot soundness:** a prepared query in sparq is parse-only (`PreparedQuery` carries
   algebra, no plan); each evaluation borrows an immutable `&Graph` snapshot (a server request pins a
   generation), so the check is re-run against the LIVE graph every eval — an UPDATE inserting a
@@ -1120,47 +1203,71 @@ SPARQL Update `USING` identity behavior.
   that the scanned rows collapse to a small fraction of the full join). SP2Bench q09: the 2-branch
   `DISTINCT ?predicate` over persons answers a handful of predicates without materialising the ~77 k-row
   join. Payoff on the canonical perf host is a measurable hypothesis, not a baked-in number.
-- **Characteristic-set anchor-incidence prune** is the OPT-IN `cs-anchor-incidence` cargo feature (OFF
-  by default; bead `sq-jnb1e`) that accelerates the LARGE-anchor block scan above. For q09 the block
-  scan still proves each candidate predicate P relates NO anchor member by clipping and galloping P's
-  join-value block — for the value-typed predicates (`dc:title`, `foaf:homepage`, `rdfs:seeAlso`, 17k–27k
-  distinct objects each) that is a large no-hit scan (~250 k rows examined to answer 4 predicates). With
-  the feature on, the executor precomputes, per anchor join position, the SET of predicates that relate
-  SOME anchor member (one range-restricted scan over the anchor's id window), so a candidate P absent from
-  that set is pruned by an O(1) membership test instead of the block scan — QLever's "pattern-trick"
-  metadata answer, over sparq's permutations. It is a characteristic-set INCIDENCE summary (which
-  predicates touch a type at which position), distinct from the `cs-planner` predicate-set cardinality CS.
-  RESULT-IDENTICAL: the incidence set is EXACT on the base index, so it only ever prunes a
-  provably-empty existence check; a P in the set still takes the exact block scan, and the answer is
-  bit-for-bit the feature-off answer (differential on-vs-off in `tests/distinct_pushdown.rs`, incl. a
-  randomised straddle, a large no-hit-block prune, and answer-safety corners). It fires only when the
-  probe constrains **only** the projected predicate and the join variable (else it declines to the exact
-  scan), and **conservatively DECLINES on a graph with a pending-update overlay** (the derived set is built
-  against the base index; incremental maintenance is out of scope), so a query after an UPDATE simply
-  falls back to the exact scan. Off, zero incidence code compiles and no new deps. Payoff on the canonical
-  perf host is a measurable hypothesis, not a baked-in number.
+- **Characteristic-set anchor-incidence prune** is the opt-in `cs-anchor-incidence` Cargo feature
+  (off by default). For large anchors, the DISTINCT semijoin builds a set of predicates that
+  relate at least one anchor member at the join position. It skips absent predicates and checks
+  the remaining blocks exactly. This works for SP2Bench q09 and for probes with a constant
+  subject or object. In `SELECT DISTINCT ?p WHERE { ?person a <urn:Person> . ?person ?p <urn:target> }`,
+  only triples with object `<urn:target>` contribute to the set. The same rule applies to
+  `<urn:source> ?p ?person` and to literal objects.
+  Each pushdown caches sets by anchor, join positions and probe pattern, so UNION branches
+  with different constants get separate sets. For B keys and P distinct graph predicates,
+  the cache holds at most B × P predicate ids and B entries. It is dropped after the pushdown.
+  Non-predicate projections, pending updates and missing index orders use exact evaluation.
+  See the differentials in `crates/sparq-engine/tests/distinct_pushdown.rs`.
+- **Bounded string ordering** keeps input order for ties in both directions.
+  On native parallel builds a single `?s <urn:p> ?value` pattern with
+  `ORDER BY ?value` or `ORDER BY DESC(?value)` and a small LIMIT plus OFFSET
+  can select directly from a large raw PSO range. A complete plain-string
+  scan can record [block bounds](../data-formats/SKILL.md#plain-string-object-scans)
+  for later scans. Inconclusive blocks still use full lexical comparisons.
+  Mixed objects use general selection. Working-set limits retain the original
+  intermediate row and byte checks.
 - **ASK / LIMIT first-solutions early exit through joins** is a DEFAULT-ON, semantics-preserving
   optimisation (bead `sq-7d3dj.30.8`; research/sp2bench-complex-shape-deficit.md §5). `ASK` is
   evaluated under an implicit `LIMIT 1`, and any `LIMIT k` (no ORDER BY / DISTINCT / aggregation
-  above it) now stops early for JOIN shapes, not just single-pattern scans: a conjunctive BGP (+
-  FILTERs) is driven in growing **seed-scan blocks** (1024 → 64 k → rest) through the same greedy
+  above it) can stop early for several join shapes. For a standalone cyclic basic graph
+  pattern such as `ASK { ?x <urn:p> ?y . ?y <urn:p> ?z . ?z <urn:p> ?x }`, Leapfrog
+  Triejoin builds the input tries and stops at the first complete solution. A top-level
+  LIMIT with a plain projection counts OFFSET rows toward the prefix. The engine checks
+  the prefix at its full width before slicing and projection. A cyclic pattern under
+  another operator, in a subquery, with FILTERs or with triple terms keeps its ordinary
+  plan. The same applies when recording a trace. An acyclic BGP with optional FILTERs
+  is driven in growing **seed-scan blocks** (1024 → 64 k → rest) through the same greedy
   binary join chain, counting a row toward the cap only after **every** residual FILTER has passed
   (a first candidate eliminated by a late FILTER never fires the exit); `UNION` evaluates its left
-  branch first and skips the right when the cap is already met; `OPTIONAL` caps its left side (no
-  left row is ever dropped by OPTIONAL); `Join(A, B)` probes with a capped `A` through the SIP
-  correlated path and falls back when the probe misses. Under ASK the plan is additionally
-  simplified where provably emptiness-neutral: `ORDER BY` and `DISTINCT` are stripped along the top
-  modifier spine only — NEVER below a `Slice` (`DISTINCT` under `OFFSET` changes the visible count)
-  and NEVER touching aggregation/HAVING (an empty-group aggregate still yields a solution). It is
-  **conservative**: cyclic (LFTJ) BGPs, quoted-triple patterns, MINUS, property paths, GRAPH,
-  bare FILTERs over non-conjunctive groups, and an armed zk-trace recorder all fall back to full
-  evaluation bit-for-bit. The boolean is identical to the unoptimized path on every query (oracle
-  differential + budget-bounded revert-witness in `tests/ask_early_exit.rs`: an ASK over a join
-  whose full materialisation exceeds a row budget must still answer instead of tripping it).
-  Honest boundary: an ASK whose answer is `false` still sweeps the whole seed (bounded at ~3x the
-  single-pass scans by the three-block schedule), and the right side of `OPTIONAL` is still
-  evaluated in full. Payoff (SP2Bench q12a/q12b-class) is a measurable hypothesis for the canonical
-  perf host, not a baked-in number.
+  branch first and skips the right when the cap is already met. `OPTIONAL` caps its left side
+  because every left row survives. For small left results it can seed the right side once per
+  distinct group of shared IRI bindings using the SIP rules above. For a final slice the
+  join can stop within a group of repeated keys. A left row survives
+  unmatched only after all candidates fail compatibility or the OPTIONAL condition.
+  An unconditional single-pattern scan can also stop early when the seed covers every shared
+  variable. Small ranges that fit the budget are scanned once in full. If seeding would
+  leave a join disconnected from other scans, OPTIONAL keeps the original right plan to
+  avoid a premature Cartesian product. With a row or byte limit, OPTIONAL only considers
+  seeding a plain BGP of three or more patterns if each pattern mentions a left variable.
+  It also keeps the original plan for chains of that size that remain connected after
+  seeding. Changing the starting scan could otherwise expand a large intermediate before
+  a selective join.
+  The engine checks the full left block against working-set limits before trimming it.
+  Captured EXISTS bindings, strict numeric capacity and temporal year limits keep the
+  ordinary right evaluation and join. So do OPTIONAL conditions and enclosing BINDs
+  that could raise a query error on a later match, including EXISTS and extension calls.
+  SIP skips substitution when a nested FILTER uses a builtin disabled in this build.
+  `Join(A, B)` probes with a capped `A` through SIP and falls back when the probe misses.
+  An OPTIONAL inside that probe keeps the full left block and all its matches because
+  the enclosing join can reject earlier solutions.
+  ASK can drop `ORDER BY` and `DISTINCT` along the top modifier chain. It keeps them below
+  a slice because `DISTINCT` under `OFFSET` changes the visible count. It preserves aggregation
+  and HAVING because an empty-group aggregate can still yield a solution.
+  The recursive capped evaluator declines cyclic BGPs, triple-term decompositions, MINUS, GRAPH and bare
+  FILTERs over non-conjunctive groups. It does not cap a property path directly. On the right
+  of OPTIONAL, SIP can seed a non-nullable path such as `?s :p+ ?x` from a shared IRI `?s`.
+  It declines that substitution for `?s :p* ?x` because the path admits a zero-length match.
+  An active proof trace disables capping.
+  A conjunctive ASK whose answer is `false` still sweeps the whole seed. The tests in
+  `tests/ask_early_exit.rs` compare ASK and LIMIT against full evaluation and check that
+  eligible queries can finish within a row budget that the full evaluation exceeds.
 - **Exact-bitmap semi-join reducer** is the non-default `semijoin-bitmap` cargo feature (M4 plan,
   survey §A3, bead `sq-gr8mb`; CIDR'26 "Not Yannakakis"). When a binary BGP join scans the next
   pattern, the executor first builds a membership filter over the already-materialised side's
@@ -1172,9 +1279,9 @@ SPARQL Update `USING` identity behavior.
   RESULT is byte-identical to the feature-off path — `query`/`query_json`/etc. return the SAME answers
   whether it is on or off (proven by the on-vs-off equivalence suite `tests/differentials/semijoin_differential.rs`);
   only fewer rows are scanned. Its payoff on star/snowflake workloads is a measurable hypothesis for
-  the canonical perf host, not a baked-in number. When off, zero of this code compiles and the default
-  native + wasm builds are byte-identical (no new dependencies — sparq-core + rustc-hash are already
-  direct deps; no `unsafe`).
+  the canonical perf host. With the feature off, the binary join prefilter is absent. Native
+  DISTINCT scans also use the same exact membership structure for sorted anchor IDs,
+  independently of this feature.
 - **Yannakakis full-semijoin prepass** is the non-default `yannakakis` cargo feature (survey §A4, bead
   `sq-5zf8i`; arxiv 2504.03279 + research/optimization-techniques.md §1.1/§2(a2)) — the complementary
   bottom-up reducer to `semijoin-bitmap` (which it IMPLIES, reusing the same exact `KeyFilter`). Where
@@ -1195,13 +1302,20 @@ SPARQL Update `USING` identity behavior.
   `unsafe`).
 - **DP join-order enumerator (DPccp)** is the `dp-planner` cargo feature (bead `sq-iywur`;
   Moerkotte & Neumann, VLDB 2006; made default-on for `sparq-cli` by bead `sq-7d3dj.30.5`).
-  It enumerates every **connected-subgraph / connected-complement pair** of the BGP join graph
-  and fills a DP table `best[S]` = the minimum-`Cout` **bushy** join tree over pattern set `S`,
-  finding a provably `Cout`-optimal order (seeded from the SAME index-range/characteristic-set
-  cardinality estimator GOO uses) — with **zero cross products** between patterns that share no
-  variable. When the feature is compiled (as in `sparq-cli`), DPccp fires **by default** for
-  any BGP with ≥ 3 patterns within the subgraph budget — no install call required. To opt out
-  for one scope (restores greedy GOO), or to set an explicit budget, use the scoped helpers:
+  The library leaves the feature off by default. When compiled, DP is active on
+  eligible binary groups with at least three patterns. It minimizes the sum
+  of estimated intermediate cardinalities (`Cout`) by default. For a star with a
+  deadline or cancellation flag, the planner can also price leaf scans
+  and index lookups. This requires a common key, a pattern whose only
+  variable is that key, and no pending updates. At most one arm may lack
+  evidence of uniqueness on the key. The planner treats distinct subject
+  counts as evidence only if the store has the PSO index. In parallel
+  builds, an interruptible star with a leaf large enough for a parallel
+  scan keeps `Cout` and the generic executor unless the smallest key-only
+  range has at least one other parallel-sized leaf to probe and probing
+  each such leaf costs less than scanning it.
+  The planner compares range estimates before executing any joins.
+  Use these helpers to change the planner for the calling thread.
   ```rust
   // Cargo.toml: sparq-engine = { version = "0.1", features = ["dp-planner"] }
   // Default-on — no install required; DPccp fires for BGPs with ≥3 patterns within budget.
@@ -1211,17 +1325,58 @@ SPARQL Update `USING` identity behavior.
   // Explicit install at a custom budget:
   let rows = sparq_engine::with_dp_planner_budget(1024, || sparq_engine::query(&graph, sparql))?;
   ```
-  It is **ORDER-ONLY**: a BGP is a commutative/associative natural join, so every tree yields the SAME
-  bindings — the DP changes join order, never the answer (proven by the on-vs-off differential suite
-  `tests/query_features/dp_planner_differential.rs`, which runs in BOTH feature states). DPccp is worst-case
-  exponential, so the enumerator counts connected subgraphs first and **falls back to greedy GOO** when
-  the count exceeds `DpConfig::max_subgraphs`, on a **disconnected** BGP (a cross-product query or an
-  all-constant pattern), and for BGPs with fewer than 3 patterns (for n≤2, greedy is already optimal
-  and carries less overhead than the full enumeration path). Cyclic BGPs already route to LFTJ, so the
-  DP only ever governs binary-plan BGPs. Its payoff on adversarial BGP shapes is a measurable hypothesis
-  for the canonical perf host, not a baked-in number. Hypergraph **DPhyp** and interesting-orders-in-
-  the-DP-table are NOT implemented. When off, zero DP code compiles, the default build is byte-identical,
-  and no new dependencies are added (no `unsafe`).
+  A top-level SELECT projection directly over a plain BGP can execute the
+  winning splits with ordered scans and index bind joins. Each split must
+  share exactly one variable, and each pattern must have distinct variable
+  slots. A selective subtree can drive a leaf lookup. Other scans can use
+  the optional `semijoin-bitmap` prefilter. Under a deadline or cancellation
+  flag, the executor accounts for block decoding when choosing between
+  compressed lookups and an ordered scan. In parallel builds, a selective
+  non-star BGP with fixed predicates on raw indexes can also try a chain
+  of bind joins when the estimated savings justify avoiding a parallel scan.
+  A pair of leaves that `Cout` can merge directly contributes no scan savings.
+  The chain adds one leaf at each join. The estimated cost of probing with
+  the actual driver must stay below the cost of scanning that leaf or
+  the smallest parallel scan, whichever is larger. The original `Cout` tree
+  takes over if this limit is reached or the seed and intermediate results
+  exceed their shared row allowance. The executor counts matching pairs
+  before filtering. It can check a new key against the next leaf's ordered
+  range before copying a row, then join all matches to preserve duplicates.
+  It can reuse columns once neither the projection nor any pending leaf
+  needs them. A deadline or cancellation still stops the query.
+  When the largest range is a leaf at the projected root and all other
+  leaves are small, the executor can skip it for an empty sibling.
+  If the sibling produces fewer rows than every input and probes save a
+  parallel scan, the executor can probe that leaf within the same row
+  allowance. If the probe exceeds the allowance, the executor scans the
+  leaf and joins it with the completed sibling.
+  For a wide interruptible SELECT on native parallel builds, a subject
+  star can start from a small, exact key-only range on raw indexes.
+  Each other arm must have a fixed predicate and cost less to probe
+  than to scan. The executor requires a large scan beside a pair of
+  ordered payload scans in the original tree. It bounds the total seed,
+  intermediate and final rows by the scan savings and a fixed cap.
+  Exceeding either bound discards the trial and runs the original tree.
+  An interruptible join tries to merge compatible ordered ranges directly,
+  skipping gaps in the keys. On compressed indexes it does so only when
+  both leaves need scans.
+  Other connected inputs use a merge or hash join.
+
+  A deadline or cancellation flag alone allows indexed joins. The executor
+  checks the budget before choosing a fallback and before projection.
+  Bind joins and merges of materialized rows can also poll during large
+  groups. A worker that observes cancellation during
+  parallel hash probing or JSON serialization reports it even if the flag is
+  later cleared. Row or byte limits, evaluation-capacity checks,
+  FILTER, expression projection, VALUES, LIMIT or OFFSET keep the ordinary
+  execution path. With row or byte limits, merge and bind joins keep their
+  group boundary checks. At each check a row or byte failure takes priority
+  over a concurrent interruption. Nested groups and tracing also keep their
+  existing plans. A declined optimization leaves the original generic DP
+  executor available. DP falls back to greedy GOO
+  for fewer than three patterns, disconnected groups or exhausted enumeration
+  budgets. Cyclic groups use Leapfrog Triejoin. DPhyp and interesting orders
+  in the DP table remain unimplemented.
 - **Membership-cluster pre-materialisation** is the non-default `cluster-materialize` cargo feature
   (bead `sq-7d3dj.30.14`; SP2Bench q07, research/sp2bench-complex-shape-deficit.md §5). It
   targets the container-membership idiom `?bag ?member ?doc` — a pattern with an UNBOUND predicate (the
@@ -1262,8 +1417,13 @@ SPARQL Update `USING` identity behavior.
   `tests/rewrite_pass.rs` plus the W3C conformance ratchet, which CI runs with the feature ON — the
   `sparq-conformance` harness lights it, and the nightly sparq-vs-oxigraph differential fuzzer covers
   the `FILTER(?v = <iri>)` trigger shape ON too since sq-7d3dj.30.13), and a shape that does
-  not exactly meet a rewrite's conditions is left **verbatim** (conservative). Note `From<Query>` does
-  NOT rewrite (it takes an already-built algebra as-is). Prepared execution under
+  not exactly meet a rewrite's conditions is left **verbatim** (conservative). `From<Query>` and
+  `from_query_with_versions` retain the supplied algebra. For a plain projection over
+  `?s <urn:kind> <urn:T> . ?s ?p ?o FILTER(?p = <urn:property>)`, the executor can
+  compare the cost of grouped subject lookups with scanning the filtered predicate
+  range. When a scan is cheaper, it walks both ranges in subject order without
+  materialising the anchor subjects. Each matching object contributes a row
+  even when only the subject is projected. Prepared execution under
   `strict_numeric_capacity` or `temporal_year_range` uses the retained original algebra: a
   bag-equivalent rewrite can otherwise hide a capacity failure by eliminating checked operands.
   Prepared parameter binding retains both plans; `with_query` evaluates its replacement algebra
@@ -1275,27 +1435,46 @@ SPARQL Update `USING` identity behavior.
   The owning `rewrite::rewrite_query(Query) -> Query` remains available as a convenience wrapper.
   When off, zero rewrite code compiles, the
   default native + wasm builds are byte-identical, and no new dependencies are added (no `unsafe`).
-- **Equality-FILTER → value join** is the non-default `value-join` cargo feature (bead
-  `sq-7d3dj.30.7`; the SP2Bench q05a/q12a star-intersection shape). With it ON, a conjunctive group
+- **Equality-FILTER → value join** is the `value-join` cargo feature (bead
+  `sq-7d3dj.30.7`; the SP2Bench q05a/q12a star-intersection shape). It is off in the
+  sparq-engine library default and on in the sparq-server default build. With it ON, a conjunctive group
   whose triple patterns form variable-DISJOINT connected components glued only by a top-level
   `FILTER(?a = ?b)` conjunct evaluates each component separately and joins them with a hash join
   keyed on the equality, instead of materialising the cross product and evaluating `=` per row.
-  **SPARQL `=` is VALUE equality, not term identity** (`"01"^^xsd:integer = "1.0"^^xsd:decimal` is
-  TRUE across two dictionary ids; incompatible types are a type error; high-precision
-  `xsd:decimal`s sharing an `f64` must stay unequal — `sq-lr2ii`), so a plain id-keyed join would
-  be wrong. Soundness is two-layer: the per-term-class key never misses an `=`-TRUE pair (id for
-  IRI/bnode/unknown classes, the `numeric_value` cache's canonicalised `f64` for numerics, value
-  for `xsd:string`/language-tagged/boolean), rows with no provable key (local-vocab ids, triple
-  terms, value-comparable temporals, numeric-datatype lexicals the numeric cache rejected — the
-  evaluator's trimming fallback can still pair those) pair through the EXACT evaluator, and the
-  original FILTER is re-applied verbatim over the joined rows — the exact recheck that eliminates any key collision
-  through the same `sq-lr2ii` machinery that runs today. Anything not provably eligible — a filter
-  with any function call (`RAND`/`BNODE` are row-nondeterministic, custom functions can error),
-  quoted-triple patterns, an armed query budget or `zk` trace, no cross-component equality —
-  DECLINES to the verbatim plan. Result-identical on eligible shapes (per-term-class kill-switch
-  differentials in `exec::eqjoin::tests` + an independent `!(?a != ?b)` oracle in
-  `tests/eqjoin_value_join.rs`, both run by the `opt-in sparq-engine (value-join)` CI leg). When
-  off, zero of this code compiles, the conjunctive path is byte-identical, no new dependencies.
+  A mandatory residual equality such as `FILTER(?name = "Alice")` or `FILTER(true = ?flag)`
+  can also seed index scans for an object variable in a group of one or two patterns.
+  Larger groups and groups with a pushed scan predicate keep their original join order
+  so a literal lookup cannot displace a selective range scan. For a component join, only
+  filters local to that component can seed it. A filter such as
+  `FILTER(?v = ?w && ?v = "active")` spanning two components runs after the join.
+  Strings use a dictionary lookup. Booleans probe both spellings of the value. For numeric
+  and language-tagged keys, the planner can inspect distinct object IDs in its smallest
+  pattern and falls back if the candidate set grows too large. Text EXPLAIN shows bound scans
+  for direct lookups and labels the fallback plan for runtime enumeration. ANALYZE records
+  the stored terms and IDs and distinguishes an empty enumeration from a dictionary miss.
+  If an absent pattern constant rules out the group before scanning, ANALYZE omits the
+  candidate IDs. A probe that runs and finds no rows still appears in the trace.
+  The original FILTER rechecks candidates, so decimals that round to the same floating-point
+  value stay distinct. A projected variable retains its stored term, e.g.
+  `"1"^^xsd:boolean` when the constant was `true`. The algebra rewrite remains IRI-only.
+  Both optimizations require mandatory equality conjuncts, filters without function calls or
+  EXISTS, no triple-term patterns, no row or byte budget, no strict numeric capacity or
+  temporal year range, and no proof trace. A deadline or cancellation flag alone keeps the
+  join, and the join polls it. Literal seeding declines correlated evaluation and constants
+  without a safe key, including floats and dates. ASK can probe from one anchor through a
+  shared endpoint to the other anchor before evaluating both components. A candidate
+  must pass SPARQL value comparison. A miss resumes the component plan because distinct
+  RDF terms can denote equal values. LIMIT retains the value join.
+  With `dp-planner`, an unordered projection or ASK can reduce the rows materialized
+  in filtered UNION arms. Two constant tests on one subject must supply a single key.
+  Ordinary sideways information passing binds the IRI before the arm checks a mandatory
+  inequality against it. Right-nested conjunctions use the ordinary plan.
+  With `id-filter-fastpath`, each inequality must also involve the key or a subject
+  so object-only comparisons retain the ordinary plan. ASK can stop after a short arm
+  yields a complete match that passes its FILTER. The arms share one probe allowance.
+  Small ranges and inconclusive probes keep the planned join trees. SELECT evaluates
+  both arms for multiplicity.
+  The `value-join` test suite compares result bags with these optimizations disabled.
 - **Materialised-view / query-result cache** is the non-default `result-cache` cargo feature (bead
   `sq-a9cn`): `ResultCache::new(capacity)` is a bounded, version-aware LRU that stores a SELECT/ASK
   `QueryResult` keyed by `(parsed query algebra, caller graph-version, resolved EBV semantics)`;
@@ -1424,7 +1603,9 @@ SPARQL Update `USING` identity behavior.
 - **Default cargo features** (`parallel`, `regex`, `digest`): `regex` powers REGEX/REPLACE; `digest`
   powers MD5/SHA*; `parallel` enables rayon scan/join/sort/aggregate. The **wasm** crate
   (`sparq-wasm`) disables defaults, so on `wasm32-unknown-unknown` REGEX/hash builtins and
-  `QueryBudget::deadline` are absent (`max_rows` still works); UUID()/STRUUID() are native-only.
+  `QueryBudget::deadline` are absent (`max_rows` still works) unless `sparq-wasm` forwards its
+  `regex` / `digest` features. NOW()/RAND()/UUID()/STRUUID() need `wasm-volatile-builtins` on
+  wasm32 (js-sys clock, getrandom entropy); native always has them.
 - **Composition**: `with_functions` and `with_view` install thread-locally (propagated into rayon
   workers), nest in either order, and uninstall on return/unwind. The registry is cheap to clone
   (`Arc`-shared) — build once, reuse across queries/threads.

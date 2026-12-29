@@ -70,9 +70,8 @@ fn w3c_shacl_sparql_node_and_property() {
             walk_manifest(&m, &root, &mut score);
         }
     }
-    // pre-binding/ is walked on its own two-sided ratchet: `$shapesGraph`
-    // (shapesGraph-001) is not pre-bound yet, and the six `unsupported-sparql-*`
-    // entries expect `sht:Failure` from `validate_strict`.
+    // The pre-binding ratchet includes `$shapesGraph` and the six
+    // `unsupported-sparql-*` entries that expect `sht:Failure`.
     let mut pre = Scoreboard::default();
     let m = root.join("pre-binding").join("manifest.ttl");
     if m.exists() {

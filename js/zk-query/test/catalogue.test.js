@@ -19,6 +19,8 @@ test('every catalogue example derives its pinned plan and leaves no stale assets
   const table = JSON.parse(readFileSync(new URL('catalogue.json', directory)));
   const toolchainDigest = sha256(readFileSync(new URL('toolchain.pins.json', directory)));
   const issuer = testIssuerKeygen('00'.repeat(32));
+  const basicCases = JSON.parse(readFileSync(new URL('./fixtures/n0.json', import.meta.url)));
+  const wasmExamples = new Set(['authenticated-smoke', ...basicCases.map(sample => sample.name)]);
   for (const entry of table.entries) {
     const query = entry.example.query;
     const policy = examplePolicy(entry.example, issuer, 'urn:sparq:test:catalogue');
@@ -27,6 +29,7 @@ test('every catalogue example derives its pinned plan and leaves no stale assets
     assert.equal(stored.verificationKey, readFileSync(new URL(entry.vk, directory), 'utf8').trim());
     const plan = JSON.parse(host.hostCall('plan', JSON.stringify({ query, policy })));
     assert.equal(catalogueBuildDigest(plan.files, table.sourceBundleSha256, toolchainDigest), entry.buildInputSha256, `stale build inputs for ${entry.example.name}`);
+    if (wasmExamples.has(entry.example.name)) assert.equal(entry.wasmProving, true, `WebAssembly proving disabled for ${entry.example.name}`);
     if (entry.wasmProving) assert(wasmProverFits(keyDyadicSize(Buffer.from(stored.verificationKey, 'hex'))), `${entry.planHash} admits WebAssembly beyond its bound`);
   }
   const keys = readdirSync(directory).filter(name => /^[a-f0-9]{64}\.vk\.hex$/.test(name));
@@ -39,7 +42,10 @@ test('the refreshed holder requires a fresh request for an indexed SCAN plan', a
   t.mock.method(Date, 'now', () => clock * 1000);
 
   await assert.rejects(prove({ request: old, credentials: [] }), /stored request reconstruction differs/);
-  const fresh = request({ query: old.query, policy: old.policy, nonce: '0a'.repeat(32) });
+  // The catalogue's BGP example widens the quad bound for the three envelope triples.
+  const table = JSON.parse(readFileSync(new URL('../assets/catalogue.json', import.meta.url)));
+  const bounds = table.entries.find(entry => entry.example.name === 'bgp').example.bounds;
+  const fresh = request({ query: old.query, policy: { ...old.policy, bounds }, nonce: '0a'.repeat(32) });
   assert.notEqual(fresh.planHash, old.planHash);
   assert.notEqual(fresh.verificationKey, old.verificationKey);
   assert.equal(JSON.parse(host.hostCall('holder', JSON.stringify({ request: fresh, clock }))).planHash, fresh.planHash);

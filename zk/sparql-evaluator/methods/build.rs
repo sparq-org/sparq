@@ -1,9 +1,8 @@
 // SDK guest compilation with explicit source-path remapping.
-// zkp-14.5: the optional V6 guest reuses this child build. The exact
+// zkp-14.5: the optional V5 guest reuses this child build. The exact
 // guest keeps its flags, target subdirectory, manifest, lock and constants in
-// `methods.rs`, so the feature is intended not to change its bytes or image ID
-// (pending a byte comparison against the previous build; not yet measured).
-use std::{env, fs, path::PathBuf};
+// `methods.rs`, so the feature is intended not to change its bytes or image ID.
+use std::{env, fs, path::PathBuf, thread};
 
 /// One independently locked guest workspace and the names generated for it.
 struct Guest {
@@ -28,7 +27,7 @@ const EXACT: Guest = Guest {
     features: "",
 };
 
-/// The separately pinned V6 guest; built only with the `authenticated-rdf` feature.
+/// The separately pinned V5 guest; built only with the `authenticated-rdf` feature.
 const AUTHRDF: Guest = Guest {
     dir: "guest-authrdf",
     package: "sparq-authrdf-guest",
@@ -37,7 +36,7 @@ const AUTHRDF: Guest = Guest {
     features: "",
 };
 
-/// The V6 guest with per-phase cycle reporting, for measurement only; built only
+/// The V5 guest with per-phase cycle reporting, for measurement only; built only
 /// with the `phase-cycles` feature. It is never an accepted production image.
 const AUTHRDF_PHASES: Guest = Guest {
     dir: "guest-authrdf",
@@ -45,6 +44,15 @@ const AUTHRDF_PHASES: Guest = Guest {
     constants: "SPARQ_AUTHRDF_PHASES_GUEST",
     output: "authrdf_phases_methods.rs",
     features: "phase-cycles",
+};
+
+/// The guest for the inputs of an MPC run; built only with the `mpc-input` feature.
+const MPC_INPUT: Guest = Guest {
+    dir: "guest-mpc-input",
+    package: "sparq-mpc-input-guest",
+    constants: "SPARQ_MPC_INPUT_GUEST",
+    output: "mpc_input_methods.rs",
+    features: "",
 };
 
 /// Canonicalisation regression image; never accepted as an evaluator image.
@@ -77,10 +85,13 @@ const SOURCES: [&str; 12] = [
     "zk/sparql-evaluator/methods/guest",
 ];
 
-/// Additional source input of the V6 guest image: its own workspace and lock.
-///
-/// Every other V6 path dependency and patch is already in [`SOURCES`].
-const AUTHRDF_SOURCES: [&str; 1] = ["zk/sparql-evaluator/methods/guest-authrdf"];
+/// V5 also compiles the shared signature verifiers directly.
+const AUTHRDF_SOURCES: [&str; 4] = [
+    "zk/sparql-evaluator/methods/guest-authrdf",
+    "crates/sparq-zkrdf",
+    "crates/sparq-vc/src/ecdsa.rs",
+    "crates/sparq-vc/src/mldsa.rs",
+];
 
 /// Paths shared by every guest build.
 struct Build {
@@ -117,18 +128,30 @@ fn main() {
         out,
         cargo_home,
     };
-    build.guest(&EXACT);
+    let mut guests = vec![&EXACT];
     let mut sources = SOURCES.to_vec();
     // Cargo fingerprints enabled features itself; a feature change reruns this script.
     if env::var_os("CARGO_FEATURE_AUTHENTICATED_RDF").is_some() {
-        build.guest(&AUTHRDF);
+        guests.push(&AUTHRDF);
         sources.extend(AUTHRDF_SOURCES);
     }
+    if env::var_os("CARGO_FEATURE_MPC_INPUT").is_some() {
+        guests.push(&MPC_INPUT);
+        sources.extend(AUTHRDF_SOURCES);
+        sources.extend(["zk/sparql-evaluator/mpc-input", "zk/sparql-evaluator/methods/guest-mpc-input"]);
+    }
     if env::var_os("CARGO_FEATURE_PHASE_CYCLES").is_some() {
-        build.guest(&AUTHRDF_PHASES);
-        build.guest(&CANON_CHECK);
+        guests.extend([&AUTHRDF_PHASES, &CANON_CHECK]);
         sources.push("zk/sparql-evaluator/methods/guest-canon");
     }
+    // Each guest has its own lock, target subdirectory and outputs, and Cargo
+    // locks the shared `CARGO_HOME`; a failed build panics its thread and fails this script.
+    thread::scope(|scope| {
+        for guest in guests {
+            let build = &build;
+            scope.spawn(move || build.guest(guest));
+        }
+    });
     for source in sources {
         println!("cargo:rerun-if-changed={}", build.repo.join(source).display());
     }
@@ -187,7 +210,7 @@ impl Build {
             command.env("CARGO_BUILD_JOBS", jobs);
         }
         let status = command.status().expect("real guest compilation process");
-        assert!(status.success(), "real guest compilation failed");
+        assert!(status.success(), "guest build failed: {}", guest.stem());
         let user = fs::read(
             target
                 .join("riscv32im-risc0-zkvm-elf/release")

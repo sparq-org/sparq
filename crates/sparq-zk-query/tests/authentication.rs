@@ -197,6 +197,7 @@ fn suite_program_checks_authentication_membership_keys_and_credential_limits() {
         input_commitment: sparq_zk_query::credential::dataset_commitment(&data, [3; 32]).unwrap(),
         signature_mode: 1,
         result: trace.result.clone(),
+        result_digest: [0; 32],
     };
     let words = Layout::new(&narrow)
         .reconstruct_authenticated(&narrow, &statement, authenticated::issuer_root())
@@ -589,6 +590,7 @@ fn signed_key_witness(
         input_commitment: commitment,
         signature_mode: 1,
         result: trace.result,
+        result_digest: [0; 32],
     };
     let words = Layout::new(plan)
         .reconstruct_authenticated(plan, &statement, authenticated::issuer_root())
@@ -728,44 +730,125 @@ fn read_site_keys_bind_complete_consumer_inputs_and_lexical_openings() {
 #[test]
 #[ignore = "requires the pinned native query toolchain"]
 fn mixed_arithmetic_predicate_executes_with_authenticated_reads() {
-    use sparq_zk_query::{
-        codegen::generate,
-        credential::assemble_issuer_dataset,
-        interp::{evaluate_dataset, ResultValue},
-        witness::{prover_toml_enveloped, EnvelopeInput},
-    };
-
     let Some(gate) = support::gate(
         "mixed_arithmetic_predicate_executes_with_authenticated_reads",
         &["nargo", "bb"],
     ) else {
         return;
     };
-    let fixtures: Vec<Value> =
-        serde_json::from_str(include_str!("../../../zk/noir-query/fixtures/conformance.json"))
-            .unwrap();
+    let fixtures: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../zk/noir-query/fixtures/conformance.json"
+    ))
+    .unwrap();
     let fixture = fixtures
         .iter()
         .find(|fixture| fixture["id"] == "exists-mixed-arithmetic-boolean")
         .unwrap();
     let query = fixture["query"].as_str().unwrap();
     let source = fixture["dataset"].as_str().unwrap();
+    let (plan, input) = arithmetic_witness(query, source).unwrap();
+    execute_issuer_ask(&plan, &input, true);
+    support::complete(gate);
+}
+
+fn execute_issuer_ask(plan: &sparq_zk_query::plan::Plan, input: &str, check_controls: bool) {
+    let package = sparq_zk_query::codegen::generate(plan).unwrap();
+    let workspace = fixture_support::Workspace::new(&package);
+    let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+    driver.execute(input, "ask_honest").unwrap();
+    if !check_controls {
+        return;
+    }
+
+    let honest = parse(input);
+    let reject = |witness, tag, reason| {
+        let error = driver
+            .execute(&render(witness), tag)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(reason), "{tag}: {error}");
+    };
+    let mut altered = honest.clone();
+    let result_table = format!("t{}", plan.result_node());
+    altered[&result_table]["rows"][0][0]["enc"] = json!("0x01");
+    reject(&altered, "ask_table", "canonical permutation");
+    let mut altered = honest.clone();
+    altered["result"] = json!(!honest["result"].as_bool().unwrap());
+    reject(&altered, "ask_result", "ASK result");
+    let mut altered = honest;
+    altered["request_digest"][0] = json!(8);
+    // The issuer scan checks the request-scoped graph name before the
+    // final statement check. Default graph queries reach the latter.
+    use sparq_zk_query::{plan::Operator, plan_closed::ClosedOperator};
+    let reason = if plan.nodes().iter().any(|node| {
+        matches!(
+            node.operator,
+            Operator::Closed(ClosedOperator::GraphSeed { .. })
+        )
+    }) {
+        "operator rows"
+    } else {
+        "authenticated statement binding"
+    };
+    reject(&altered, "ask_request", reason);
+}
+
+fn arithmetic_witness(
+    query: &str,
+    source: &str,
+) -> Result<(sparq_zk_query::plan::Plan, String), sparq_zk_query::Error> {
+    issuer_ask_witness(query, source, 2, true)
+}
+
+fn issuer_graph(document: &str) -> sparq_core::Graph {
+    use sparq_zk_query::credential::{VERIFIED_ISSUER, VERIFIED_ISSUERS};
+
+    let mut nquads = document.to_owned();
+    for line in document.lines() {
+        nquads.push_str(&format!(
+            "{} _:credential .\n",
+            line.strip_suffix(" .").unwrap()
+        ));
+    }
+    nquads.push_str(&format!(
+        "_:credential <{VERIFIED_ISSUER}> <urn:issuer> <{VERIFIED_ISSUERS}> .\n"
+    ));
+    sparq_core::Graph::load_dataset(&nquads, "nquads").unwrap()
+}
+
+fn issuer_ask_witness(
+    query: &str,
+    source: &str,
+    rows_per_table: u32,
+    expected: bool,
+) -> Result<(sparq_zk_query::plan::Plan, String), sparq_zk_query::Error> {
+    use sparq_zk_query::{
+        credential::assemble_issuer_dataset,
+        interp::{evaluate_dataset, ResultValue},
+        witness::{prover_toml_enveloped, EnvelopeInput},
+    };
+
+    let data = [authenticated::canonical_sign(source, 0)];
+    let graph = issuer_graph(&data[0].credential.document);
+    fixture_support::assert_engine_on_graph(
+        query,
+        &graph,
+        &ResultValue::Ask(expected),
+        &SuiteEncoder,
+    );
     let plan = lower(
         query,
         Bounds {
             credentials: 1,
             quads_per_credential: 4,
-            rows_per_table: 2,
+            rows_per_table,
         },
-    )
-    .unwrap();
+    )?;
     let digest = [7; 32];
-    let data = [authenticated::canonical_sign(source, 0)];
     let policy = authenticated::canonical_policy();
-    let dataset = assemble_issuer_dataset(&data, &policy.trust_members, digest).unwrap();
-    let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
-    assert_eq!(trace.result, ResultValue::Ask(true));
-    fixture_support::assert_engine_with_encoder(query, source, &trace.result, &SuiteEncoder);
+    let dataset = assemble_issuer_dataset(&data, &policy.trust_members, digest)?;
+    let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder)?;
+    assert_eq!(trace.result, ResultValue::Ask(expected), "{query}");
 
     let input = prover_toml_enveloped(
         &plan,
@@ -778,32 +861,261 @@ fn mixed_arithmetic_predicate_executes_with_authenticated_reads() {
             evidence: &Default::default(),
             revealed: None,
         },
+    )?;
+    Ok((plan, input))
+}
+
+const OUTSIDE: &str = "<urn:a> <urn:p> <urn:yes> .";
+const BOOLEAN: &str = r#"<urn:a> <urn:p> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> ."#;
+const NEGATIVE: &str = r#"<urn:a> <urn:p> "-1"^^<http://www.w3.org/2001/XMLSchema#integer> ."#;
+
+fn scoped_optional(modifier: &str, order: &str) -> String {
+    use sparq_zk_query::credential::VERIFIED_ISSUERS;
+    format!(
+        "ASK {{ GRAPH <{VERIFIED_ISSUERS}> {{
+            SELECT {modifier} ?x ?y WHERE {{
+                VALUES ?x {{ <urn:a> <urn:b> }}
+                OPTIONAL {{ VALUES ?y {{ <urn:yes> }} FILTER EXISTS {{ ?x <urn:p> ?y }} }}
+                FILTER (?y = <urn:yes>)
+            }} {order}
+        }} }}"
     )
-    .unwrap();
-    let package = generate(&plan).unwrap();
+}
+
+fn bound_optional(expression: &str) -> String {
+    format!(
+        "ASK {{ VALUES ?x {{ <urn:a> <urn:b> }} BIND({expression} AS ?n)
+            OPTIONAL {{ VALUES ?y {{ <urn:ok> }} FILTER EXISTS {{ ?x <urn:p> ?n }} }}
+            FILTER (?y = <urn:ok>) }}"
+    )
+}
+
+fn issuer_optional() -> String {
+    use sparq_zk_query::credential::{VERIFIED_ISSUER, VERIFIED_ISSUERS};
+    format!(
+        "ASK {{ GRAPH <{VERIFIED_ISSUERS}> {{
+            SELECT REDUCED ?x (?y AS ?alias) WHERE {{
+                VALUES ?x {{ <urn:a> <urn:b> }}
+                OPTIONAL {{ VALUES ?y {{ <urn:issuer> }}
+                    FILTER EXISTS {{ ?g <{VERIFIED_ISSUER}> ?y }} }}
+                FILTER (?y = <urn:issuer>)
+            }} LIMIT 1
+        }} }}"
+    )
+}
+
+fn graph_cases() -> [(String, &'static str, bool); 3] {
+    [
+        (scoped_optional("REDUCED", ""), OUTSIDE, false),
+        (scoped_optional("DISTINCT", ""), OUTSIDE, false),
+        (issuer_optional(), OUTSIDE, true),
+    ]
+}
+
+fn bind_cases() -> [(String, &'static str, bool); 3] {
+    [
+        (bound_optional("- 1"), BOOLEAN, false),
+        (bound_optional("- 1"), NEGATIVE, true),
+        (bound_optional("1 = 1"), BOOLEAN, true),
+    ]
+}
+
+const SCORES: &str = r#"<urn:a> <urn:p> <urn:issuer> .
+<urn:a> <urn:score> "4"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<urn:a> <urn:trusted> <urn:issuer> ."#;
+const ISSUER_GROUP: &str = "{ SELECT ?i (MAX(?score) AS ?best) WHERE {
+    ?s <urn:p> ?i ; <urn:score> ?score
+} GROUP BY ?i }";
+
+#[test]
+fn joined_group_key_can_supply_a_capture_without_the_aggregate() {
+    use sparq_zk_query::{credential::assemble_issuer_dataset, interp::evaluate_dataset};
+    let data = [authenticated::canonical_sign(SCORES, 0)];
+    let graph = issuer_graph(&data[0].credential.document);
+    let policy = authenticated::canonical_policy();
+    let dataset = assemble_issuer_dataset(&data, &policy.trust_members, [7; 32]).unwrap();
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 8,
+        rows_per_table: 2,
+    };
+    let scan = "GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer ?i }";
+    for join in [
+        format!("{scan} {ISSUER_GROUP}"),
+        format!("{ISSUER_GROUP} {scan}"),
+    ] {
+        let query = |form, condition| {
+            format!(
+                "PREFIX vcq: <https://w3id.org/sparq/vcq#>
+                {form} WHERE {{ {condition} {join} FILTER EXISTS {{ ?x <urn:trusted> ?i }} }}"
+            )
+        };
+        for form in ["SELECT ?i ?best", "ASK"] {
+            let query = query(form, "");
+            let plan = lower(&query, bounds).unwrap();
+            let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+            fixture_support::assert_engine_on_graph(&query, &graph, &trace.result, &SuiteEncoder);
+            if form == "ASK" {
+                assert_eq!(sparq_engine::ask(&graph, &query), Ok(true));
+            } else {
+                let rows = sparq_engine::query(&graph, &query).unwrap().rows;
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0][0].as_ref().unwrap().to_string(), "<urn:issuer>");
+                assert_eq!(rows[0][1], Some(oxrdf::Literal::from(4).into()));
+            }
+        }
+        for condition in [
+            "VALUES ?best { 4 }",
+            "FILTER(?best = 4)",
+            "FILTER EXISTS { ?x <urn:score> ?best }",
+        ] {
+            let query = query("ASK", condition);
+            assert_eq!(
+                lower(&query, bounds).err(),
+                Some(sparq_zk_query::Error::Unsupported(
+                    "SAMPLE/MIN/MAX with observable bindings in EXISTS".into()
+                )),
+                "{query}"
+            );
+        }
+    }
+}
+
+#[test]
+fn optional_subqueries_keep_the_active_graph() {
+    for (query, source, expected) in graph_cases() {
+        issuer_ask_witness(&query, source, 16, expected).unwrap();
+    }
+    let ordered = scoped_optional("REDUCED", "ORDER BY ?x");
+    assert_eq!(
+        issuer_ask_witness(&ordered, OUTSIDE, 16, false).unwrap_err(),
+        sparq_zk_query::Error::Unsupported("ORDER BY".into())
+    );
+    // Duplicate occurrences still need their own captures before projection.
+    let wide = scoped_optional("REDUCED", "")
+        .replace("<urn:a> <urn:b>", &"<urn:a> ".repeat(16))
+        .replace(
+            "VALUES ?y { <urn:yes> }",
+            &format!("VALUES ?y {{ {} }}", "<urn:yes> ".repeat(16)),
+        );
+    assert_eq!(
+        issuer_ask_witness(&wide, OUTSIDE, 16, false).unwrap_err(),
+        sparq_zk_query::Error::Capacity("plan structure".into())
+    );
+}
+
+#[test]
+fn optional_exists_matches_the_bound_rdf_term() {
+    for (query, source, expected) in bind_cases() {
+        issuer_ask_witness(&query, source, 16, expected).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn optional_graph_and_binding_witnesses() {
+    let Some(gate) = support::gate("optional_graph_and_binding_witnesses", &["nargo", "bb"]) else {
+        return;
+    };
+    for (query, source, expected) in graph_cases().into_iter().chain(bind_cases()) {
+        let (plan, input) = issuer_ask_witness(&query, source, 16, expected).unwrap();
+        execute_issuer_ask(&plan, &input, expected);
+    }
+    support::complete(gate);
+}
+
+const SCOPED_POSITIVE_OBJECT: &str = "ASK {
+    GRAPH ?g {
+        SELECT DISTINCT ?x WHERE {
+            VALUES ?x { <urn:a> <urn:b> }
+            OPTIONAL {
+                VALUES ?y { <urn:ok> }
+                FILTER EXISTS { ?x <urn:p> ?o }
+            }
+            ?x <urn:p> +1
+            FILTER (?y = <urn:ok>)
+        }
+    }
+}";
+
+fn positive_object_claims() -> [(String, bool); 2] {
+    [("1", false), ("+1", true)].map(|(lexical, expected)| {
+        let source =
+            format!(r#"<urn:a> <urn:p> "{lexical}"^^<http://www.w3.org/2001/XMLSchema#integer> ."#);
+        (source, expected)
+    })
+}
+
+#[test]
+fn scoped_positive_object_matches_the_signed_claim_only() {
+    for (source, expected) in positive_object_claims() {
+        issuer_ask_witness(SCOPED_POSITIVE_OBJECT, &source, 16, expected).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn scoped_positive_object_witnesses() {
+    let Some(gate) = support::gate("scoped_positive_object_witnesses", &["nargo", "bb"]) else {
+        return;
+    };
+    for (source, expected) in positive_object_claims() {
+        let (plan, input) =
+            issuer_ask_witness(SCOPED_POSITIVE_OBJECT, &source, 16, expected).unwrap();
+        execute_issuer_ask(&plan, &input, expected);
+    }
+    support::complete(gate);
+}
+
+const PRIVATE_INT: &str = r#"<urn:s> <urn:p> "1"^^<http://www.w3.org/2001/XMLSchema#int> ."#;
+const ADD_ONE: &str = "ASK { <urn:s> <urn:p> ?n FILTER (?n + 1 = 2) }";
+const ADD_PUBLIC_INT: &str = r#"PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+    ASK { <urn:s> <urn:p> ?n FILTER (?n + "1"^^xsd:int = 2) }"#;
+
+fn assert_private_subtype_refused(query: &str, source: &str) {
+    assert_eq!(
+        arithmetic_witness(query, source).map(|_| ()),
+        Err(sparq_zk_query::Error::Unsupported(
+            "N0 credential value datatype".into()
+        ))
+    );
+}
+
+#[test]
+fn closed_arithmetic_checks_private_reads_before_proving() {
+    use sparq_zk_query::Error;
+    // A matching numeric key alone does not make a credential cell public.
+    let different = PRIVATE_INT.replace(r#""1""#, r#""01""#);
+    assert_private_subtype_refused(ADD_ONE, PRIVATE_INT);
+    assert_private_subtype_refused(ADD_PUBLIC_INT, &different);
+    let long = format!(
+        r#"<urn:s> <urn:p> "{}1"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
+        "0".repeat(sparq_zk_query::credential::SCALAR_CAPACITY)
+    );
+    assert_eq!(
+        arithmetic_witness(ADD_ONE, &long).map(|_| ()),
+        Err(Error::Capacity("read scalar lexical bytes".into()))
+    );
+    arithmetic_witness(ADD_PUBLIC_INT, PRIVATE_INT).unwrap();
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn closed_arithmetic_executes_exact_public_subtype_read() {
+    let Some(gate) = support::gate(
+        "closed_arithmetic_executes_exact_public_subtype_read",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let optional = "ASK { <urn:s> <urn:p> ?n OPTIONAL { VALUES ?y { <urn:ok> }
+        FILTER (EXISTS {} && (?n + 1 = 2)) } }";
+    assert_private_subtype_refused(optional, PRIVATE_INT);
+    let (plan, input) = arithmetic_witness(ADD_PUBLIC_INT, PRIVATE_INT).unwrap();
+    let package = sparq_zk_query::codegen::generate(&plan).unwrap();
     let workspace = fixture_support::Workspace::new(&package);
     let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
-    driver.execute(&input, "mixed_arithmetic_honest").unwrap();
-
-    let honest = parse(&input);
-    let reject = |witness, tag, reason| {
-        let error = driver.execute(&render(witness), tag).unwrap_err().to_string();
-        assert!(error.contains(reason), "{tag}: {error}");
-    };
-    let mut altered = honest.clone();
-    let result_table = format!("t{}", plan.result_node());
-    altered[&result_table]["rows"][0][0]["enc"] = json!("0x01");
-    reject(&altered, "mixed_arithmetic_table", "canonical permutation");
-    let mut altered = honest.clone();
-    altered["result"] = json!(false);
-    reject(&altered, "mixed_arithmetic_result", "ASK result");
-    let mut altered = honest;
-    altered["request_digest"][0] = json!(8);
-    reject(
-        &altered,
-        "mixed_arithmetic_request",
-        "authenticated statement binding",
-    );
+    driver.execute(&input, "exact_public_subtype").unwrap();
     support::complete(gate);
 }
 
@@ -858,6 +1170,66 @@ fn request_values_use_exact_verifier_encoded_keys_without_private_openings() {
         changed[&reads][0][0]["lexical"][0] = json!(1);
         assert!(driver
             .execute(&render(&changed), "verifier_values_unused_opening")
+            .is_err());
+    }
+    support::complete(gate);
+}
+
+#[test]
+fn authenticated_mixed_temporal_ordering_preserves_expression_errors() {
+    let Some(gate) = support::gate(
+        "authenticated_mixed_temporal_ordering_preserves_expression_errors",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 4,
+        rows_per_table: 2,
+    };
+    let date = r#""1970-01-01"^^<http://www.w3.org/2001/XMLSchema#date>"#;
+    let time = r#""1970-01-01T00:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime>"#;
+    for (object, comparison) in [
+        (time, format!("?x < {date}")),
+        (date, format!("{time} > ?x")),
+    ] {
+        let query = format!("ASK {{ ?s <urn:p> ?x FILTER(!({comparison})) }}");
+        let source = format!("<urn:s> <urn:p> {object} .");
+        let plan = lower(&query, bounds).unwrap();
+        let credential = authenticated::sign(&source, 0);
+        let cells = [credential.cells(0).unwrap()];
+        let trace = evaluate(&plan, &cells, &SuiteEncoder).unwrap();
+        assert_eq!(
+            trace.result,
+            sparq_zk_query::interp::ResultValue::Ask(false)
+        );
+        let input = prover_toml_authenticated(
+            &plan,
+            &[credential],
+            &trace,
+            [7; 32],
+            [3; 32],
+            authenticated::issuer_root(),
+        )
+        .unwrap();
+        let package = sparq_zk_query::codegen::generate_suite_fixture(&plan).unwrap();
+        let workspace = fixture_support::Workspace::new(&package);
+        let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+        let mut changed = parse(&input);
+        driver
+            .execute(&render(&changed), "temporal_honest")
+            .unwrap();
+        let (_, rows) = changed
+            .iter_mut()
+            .find(|(name, _)| name.starts_with("reads_"))
+            .unwrap();
+        let opening = &mut rows[0][0];
+        assert_eq!(opening["bound"], json!(true));
+        assert_eq!(opening["key"][0], json!(if object == date { 8 } else { 3 }));
+        opening["key"] = json!(vec![0; 31]);
+        assert!(driver
+            .execute(&render(&changed), "temporal_changed")
             .is_err());
     }
     support::complete(gate);
@@ -945,8 +1317,35 @@ fn authenticated_temporal_ranges_use_the_checked_scalar_payload() {
 #[test]
 #[ignore = "requires the pinned native query toolchain"]
 fn revealed_messages_keys_and_count_are_public_and_bound_to_the_opening() {
-    use sparq_zk::{field::field_to_be_bytes_32, sig};
-    use sparq_zk_query::statement::{EnvelopeInputs, RevealedInputs, RevealedSignature};
+    use authenticated::record;
+    use sparq_zk::sig;
+    use sparq_zk_query::{
+        envelope_policy::{issuer_encoding, TrustMember},
+        issuer_policy::IssuerPolicy,
+        statement::{EnvelopeInputs, RevealedInputs, RevealedSignature},
+    };
+    // One key signs for two issuers under two verification methods. The
+    // single-credential envelope of this fixture lists only that key.
+    const IDS: [(&str, &str); 2] = [
+        ("urn:issuer:a", "urn:method:a"),
+        ("urn:issuer:b", "urn:method:b"),
+    ];
+    let issue = |source: &str, slot: usize| {
+        let key = sig::SecretKey::from_seed(19);
+        let (issuer, method) = IDS[slot];
+        let mut c =
+            authenticated::canonical_sign_with_key(source, slot as u64, issuer, method, &key);
+        c.issuer_siblings = authenticated::sign(source, 0).issuer_siblings;
+        c
+    };
+    let member = |(issuer, method): (&str, &str), key: &sig::SecretKey| TrustMember {
+        issuer: oxrdf::NamedNode::new(issuer).unwrap(),
+        verification_method: oxrdf::NamedNode::new(method).unwrap(),
+        key: key.public_key(),
+    };
+    let admit = |records: &[RevealedSignature], members: &[TrustMember]| {
+        RevealedInputs::verify(records, &IssuerPolicy::Listed, members).unwrap()
+    };
     let Some(gate) = support::gate(
         "revealed_messages_keys_and_count_are_public_and_bound_to_the_opening",
         &["nargo", "bb"],
@@ -957,12 +1356,12 @@ fn revealed_messages_keys_and_count_are_public_and_bound_to_the_opening() {
         "ASK {?s <urn:p> ?o}",
         Bounds {
             credentials: 2,
-            quads_per_credential: 4,
+            quads_per_credential: 8,
             rows_per_table: 2,
         },
     )
     .unwrap();
-    let data = vec![authenticated::sign("<urn:a> <urn:p> <urn:o> .", 0)];
+    let data = vec![issue("<urn:a> <urn:p> <urn:o> .", 0)];
     let cells = vec![data[0]
         .cells_with_profile(0, plan.opening_profile())
         .unwrap()];
@@ -979,7 +1378,14 @@ fn revealed_messages_keys_and_count_are_public_and_bound_to_the_opening() {
     let artifact: Value = serde_json::from_slice(&std::fs::read(artifact).unwrap()).unwrap();
     let layout = Layout::new(&plan);
     layout.audit_authenticated_artifact(&artifact).unwrap();
-    for name in ["revealed_messages", "revealed_keys", "revealed_count"] {
+    for name in [
+        "result_digest",
+        "revealed_messages",
+        "revealed_keys",
+        "revealed_methods",
+        "revealed_issuers",
+        "revealed_count",
+    ] {
         let mut changed = artifact.clone();
         changed["abi"]["parameters"]
             .as_array_mut()
@@ -1009,6 +1415,7 @@ fn revealed_messages_keys_and_count_are_public_and_bound_to_the_opening() {
         input_commitment: sparq_zk_query::credential::dataset_commitment(&data, [3; 32]).unwrap(),
         signature_mode: 0,
         result: trace.result,
+        result_digest: [0; 32],
     };
     for (label, key, message) in [
         (
@@ -1018,12 +1425,7 @@ fn revealed_messages_keys_and_count_are_public_and_bound_to_the_opening() {
         ),
         ("key", sig::SecretKey::from_seed(20), message),
     ] {
-        let evidence = RevealedInputs::verify(&[RevealedSignature {
-            key: key.public_key(),
-            message: field_to_be_bytes_32(&message),
-            signature: sig::sign_deterministic(&key, &message),
-        }])
-        .unwrap();
+        let evidence = admit(&[record(&key, &message, IDS[0].1)], &[member(IDS[0], &key)]);
         let words = layout
             .reconstruct_revealed(&plan, &statement, &envelope, &evidence)
             .unwrap();
@@ -1048,16 +1450,11 @@ fn revealed_messages_keys_and_count_are_public_and_bound_to_the_opening() {
     }
     // Keep the valid public message/key while changing only the evidence count.
     let key = sig::SecretKey::from_seed(19);
-    let admitted = RevealedInputs::verify(&[RevealedSignature {
-        key: key.public_key(),
-        message: field_to_be_bytes_32(&message),
-        signature: sig::sign_deterministic(&key, &message),
-    }])
-    .unwrap();
+    let admitted = admit(&[record(&key, &message, IDS[0].1)], &[member(IDS[0], &key)]);
     let mut words = layout
         .reconstruct_revealed(&plan, &statement, &envelope, &admitted)
         .unwrap();
-    let count_word = words.len() - 6;
+    let count_word = words.len() - 10;
     words[count_word] = [0; 32];
     let rebound = sparq_zk_query::statement::binding(&words[..words.len() - 1]).unwrap();
     let mut changed = parse(&input);
@@ -1084,10 +1481,7 @@ fn revealed_messages_keys_and_count_are_public_and_bound_to_the_opening() {
             "altered revealed signature padding accepted: {field}"
         );
     }
-    let two = vec![
-        data[0].clone(),
-        authenticated::sign("<urn:b> <urn:p> <urn:o> .", 1),
-    ];
+    let two = vec![data[0].clone(), issue("<urn:b> <urn:p> <urn:o> .", 1)];
     let cells = two
         .iter()
         .enumerate()
@@ -1102,60 +1496,84 @@ fn revealed_messages_keys_and_count_are_public_and_bound_to_the_opening() {
     )
     .unwrap();
     driver.execute(&input, "revealed_two_honest").unwrap();
-    let evidence = two
-        .iter()
-        .map(|c| RevealedSignature {
-            key: c.issuer,
-            message: field_to_be_bytes_32(&c.signed_message().unwrap()),
-            signature: c.credential.signature,
-        })
-        .collect::<Vec<_>>();
+    let evidence = RevealedSignature::collect(&two, &IssuerPolicy::Listed).unwrap();
     let statement = Statement {
         request_digest: [7; 32],
         input_commitment: sparq_zk_query::credential::dataset_commitment(&two, [3; 32]).unwrap(),
         signature_mode: 0,
         result: trace.result,
+        result_digest: [0; 32],
     };
-    for label in ["message", "key", "order"] {
+    let trusted = sig::SecretKey::from_seed(19);
+    for (label, diagnostic) in [
+        ("message", None),
+        ("key", None),
+        ("order", None),
+        // Both records hold the same key, so only the identifiers differ.
+        ("identifiers", Some("revealed credential method")),
+        ("issuers", Some("revealed credential issuer")),
+    ] {
         let mut signatures = evidence.clone();
+        let mut members = IDS.map(|ids| member(ids, &trusted));
         match label {
             "message" => {
-                let key = sig::SecretKey::from_seed(19);
                 let message = two[1].signed_message().unwrap() + sparq_merkle_suite::Fr::from(1u64);
-                signatures[1].message = field_to_be_bytes_32(&message);
-                signatures[1].signature = sig::sign_deterministic(&key, &message);
+                signatures[1] = record(&trusted, &message, IDS[1].1);
             }
             "key" => {
                 let key = sig::SecretKey::from_seed(20);
-                signatures[1].key = key.public_key();
-                signatures[1].signature =
-                    sig::sign_deterministic(&key, &two[1].signed_message().unwrap());
+                members[1] = member(IDS[1], &key);
+                signatures[1] = record(&key, &two[1].signed_message().unwrap(), IDS[1].1);
             }
-            _ => signatures.swap(0, 1),
+            "order" => signatures.swap(0, 1),
+            "identifiers" => {
+                let [first, second] = &mut signatures[..] else {
+                    unreachable!()
+                };
+                std::mem::swap(&mut first.identifiers, &mut second.identifiers);
+            }
+            _ => {
+                let [first, second] = &mut members;
+                std::mem::swap(&mut first.issuer, &mut second.issuer);
+            }
         }
-        let admitted = RevealedInputs::verify(&signatures).unwrap();
+        let admitted = admit(&signatures, &members);
         let words = layout
             .reconstruct_revealed(&plan, &statement, &envelope, &admitted)
             .unwrap();
         let mut changed = parse(&input);
-        changed["revealed_messages"] = json!(signatures
-            .iter()
-            .map(|s| sparq_zk_query::statement::hex(s.message))
-            .collect::<Vec<_>>());
-        changed["revealed_keys"] = json!(signatures
-            .iter()
-            .map(|s| sparq_zk::field::field_to_hex(
-                &sparq_merkle_suite::metadata::key_cell(&s.key).unwrap().enc
-            ))
-            .collect::<Vec<_>>());
+        // The four blocks precede the binding, two slots each.
+        let blocks = &words[words.len() - 9..words.len() - 1];
+        for (name, block) in [
+            "revealed_messages",
+            "revealed_keys",
+            "revealed_methods",
+            "revealed_issuers",
+        ]
+        .into_iter()
+        .zip(blocks.chunks(2))
+        {
+            let block: Vec<_> = block
+                .iter()
+                .map(|w| sparq_zk_query::statement::hex(*w))
+                .collect();
+            changed[name] = json!(block);
+        }
+        for (slot, (issuer, _)) in IDS.iter().enumerate() {
+            if label == "issuers" {
+                let own = issuer_encoding(&oxrdf::NamedNode::new(*issuer).unwrap()).unwrap();
+                assert_ne!(blocks[6 + slot], own);
+            }
+        }
         changed["statement_binding"] =
             json!(sparq_zk_query::statement::hex(*words.last().unwrap()));
-        assert!(
-            driver
-                .execute(&render(&changed), "revealed_later_slot")
-                .is_err(),
-            "altered later revealed {label} accepted"
-        );
+        let error = driver
+            .execute(&render(&changed), "revealed_later_slot")
+            .expect_err(label)
+            .to_string();
+        if let Some(diagnostic) = diagnostic {
+            assert!(error.contains(diagnostic), "{label}: {error}");
+        }
     }
     support::complete(gate);
 }
@@ -1177,7 +1595,8 @@ fn canonical_envelope_program_keeps_raw_evidence_outside_sealed_views() {
             rows_per_table: 2,
         },
     )
-    .unwrap().with_opening_profile(sparq_zk_query::capacity::OpeningProfile::LongObjects);
+    .unwrap()
+    .with_opening_profile(sparq_zk_query::capacity::OpeningProfile::LongObjects);
     let package = sparq_zk_query::codegen::generate_enveloped(&plan).unwrap();
     assert_eq!(
         package.files,
@@ -1207,17 +1626,38 @@ fn canonical_envelope_program_keeps_raw_evidence_outside_sealed_views() {
     assert!(Layout::new(&plan)
         .audit_authenticated_artifact(&missing)
         .is_err());
-    let policy=authenticated::canonical_policy();
+    let policy = authenticated::canonical_policy();
     for property in [
-        "<urn:credential> <https://www.w3.org/2018/credentials#validFrom> <urn:not-a-time> .".to_string(),
-        format!("<urn:credential> <https://www.w3.org/2018/credentials#validUntil> \"{}\" .", "x".repeat(80)),
+        "<urn:credential> <https://www.w3.org/2018/credentials#validFrom> <urn:not-a-time> ."
+            .to_string(),
+        format!(
+            "<urn:credential> <https://www.w3.org/2018/credentials#validUntil> \"{}\" .",
+            "x".repeat(80)
+        ),
     ] {
-        let data=[authenticated::canonical_sign(&property,0)];
-        let dataset=sparq_zk_query::credential::assemble_issuer_dataset(&data,&policy.trust_members,[7;32]).unwrap();
-        let trace=sparq_zk_query::interp::evaluate_dataset(&plan,&dataset,&SuiteEncoder).unwrap();
-        let input=sparq_zk_query::witness::prover_toml_enveloped(&plan,&data,&trace,[7;32],[3;32],
-            sparq_zk_query::witness::EnvelopeInput{policy:&policy,evidence:&Default::default(),revealed:None}).unwrap();
-        driver.execute(&input,"unrequested_validity").unwrap();
+        let data = [authenticated::canonical_sign(&property, 0)];
+        let dataset = sparq_zk_query::credential::assemble_issuer_dataset(
+            &data,
+            &policy.trust_members,
+            [7; 32],
+        )
+        .unwrap();
+        let trace =
+            sparq_zk_query::interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+        let input = sparq_zk_query::witness::prover_toml_enveloped(
+            &plan,
+            &data,
+            &trace,
+            [7; 32],
+            [3; 32],
+            sparq_zk_query::witness::EnvelopeInput {
+                policy: &policy,
+                evidence: &Default::default(),
+                revealed: None,
+            },
+        )
+        .unwrap();
+        driver.execute(&input, "unrequested_validity").unwrap();
     }
     support::complete(gate);
 }
@@ -1244,7 +1684,11 @@ fn canonical_status_depth_binds_the_snapshot_and_padding() {
             rows_per_table: 2,
         },
     )
-    .unwrap().with_envelope_features(sparq_zk_query::plan::EnvelopeFeatures {status:true,..Default::default()});
+    .unwrap()
+    .with_envelope_features(sparq_zk_query::plan::EnvelopeFeatures {
+        status: true,
+        ..Default::default()
+    });
     let package = sparq_zk_query::codegen::generate(&plan).unwrap();
     let workspace = fixture_support::Workspace::new(&package);
     let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
@@ -1292,43 +1736,219 @@ fn canonical_status_depth_binds_the_snapshot_and_padding() {
 }
 
 #[test]
-fn correlated_issuer_exists_refuses_hidden_projection_and_optional_capture() {
+#[ignore = "requires the pinned native query toolchain"]
+fn correlated_issuer_exists_executes_projection_and_optional_controls() {
+    let Some(gate) = support::gate(
+        "correlated_issuer_exists_executes_projection_and_optional_controls",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
     use sparq_zk_query::{
-        credential::{VERIFIED_ISSUER, VERIFIED_ISSUERS},
-        Error,
+        credential::{assemble_issuer_dataset, VERIFIED_ISSUER, VERIFIED_ISSUERS},
+        interp::{evaluate_dataset, Cell, ResultValue, Trace},
+        plan::Operator,
+        plan_closed::ClosedOperator,
+        witness::{prover_toml_enveloped, EnvelopeInput, EnvelopeWitness},
     };
-    let issuer_scan = |variable| {
-        format!("GRAPH <{VERIFIED_ISSUERS}> {{?g <{VERIFIED_ISSUER}> ?{variable}}}")
-    };
-    let scan = issuer_scan("i");
-    let independent_scan = issuer_scan("issuer");
-    let bounds = Bounds {
-        credentials: 1,
-        quads_per_credential: 4,
-        rows_per_table: 2,
-    };
-    let hidden = "EXISTS capture hidden by subquery projection";
-    let optional = "EXISTS capture in OPTIONAL right operand";
-    for exists in ["EXISTS", "NOT EXISTS"] {
-        for (body, reason) in [
-            (format!("{{SELECT ?g WHERE {{{scan}}}}}"), hidden),
-            (
-                format!("GRAPH <{VERIFIED_ISSUERS}> {{OPTIONAL {{?g <{VERIFIED_ISSUER}> ?i}}}}"),
-                optional,
-            ),
-            (format!("OPTIONAL {{{{SELECT ?g ?i WHERE {{{scan}}}}}}}"), optional),
-            ("OPTIONAL {{SELECT ?i WHERE {}}}".into(), optional),
-            (
-                format!("{{SELECT ?g WHERE {{{independent_scan} FILTER(?issuer = ?i)}}}}"),
-                hidden,
-            ),
-            (format!("OPTIONAL {{{independent_scan} FILTER(?issuer = ?i)}}"), optional),
-        ] {
-            let query = format!("ASK {{VALUES ?i {{<urn:other>}} FILTER {exists} {{{body}}}}}");
-            let error = lower(&query, bounds).unwrap_err();
-            assert!(matches!(&error, Error::Unsupported(name) if name == reason), "{query}: {error}");
+    #[derive(Clone, Copy)]
+    enum Target {
+        Projection,
+        Group,
+        Fallback,
+        Minus,
+        Optional,
+    }
+    let policy = authenticated::canonical_policy();
+    let claim = "<urn:a> <urn:p> <urn:issuer> .";
+    let plain = [authenticated::canonical_sign(claim, 0)];
+    let scored = [authenticated::canonical_sign(SCORES, 0)];
+    let labelled = [authenticated::canonical_sign(
+        &format!("{claim}\n<urn:a> <urn:label> \"A\" .\n<urn:b> <urn:label> \"B\" ."),
+        0,
+    )];
+    let [digest, alternate_digest] = [[7; 32], [8; 32]];
+    let scan = format!("GRAPH <{VERIFIED_ISSUERS}> {{ ?g <{VERIFIED_ISSUER}> ?i }}");
+    let optional =
+        format!("GRAPH <{VERIFIED_ISSUERS}> {{ OPTIONAL {{ ?g <{VERIFIED_ISSUER}> ?i }} }}");
+    let nested_projection = format!(
+        "{{ SELECT ?s WHERE {{ ?s <urn:p> ?o FILTER EXISTS {{
+        GRAPH <{VERIFIED_ISSUERS}> {{ ?g <{VERIFIED_ISSUER}> ?o }} MINUS {{ {scan} }}
+    }} }} }}"
+    );
+    let nested_optional = format!(
+        "OPTIONAL {{ ?g <urn:p> ?i }} FILTER EXISTS {{
+        ?x <urn:p> ?i MINUS {{ GRAPH <{VERIFIED_ISSUERS}> {{ ?c <{VERIFIED_ISSUER}> ?i }} }}
+    }}"
+    );
+    let minus_first = format!(
+        "?s <urn:p> ?x MINUS {{ ?s <urn:p> ?i }}
+         FILTER NOT EXISTS {{ {{ SELECT ?g WHERE {{ {scan} }} }} }}"
+    );
+    let local_test = format!("FILTER EXISTS {{ {scan} MINUS {{ ?a <urn:p> ?i }} }}");
+    let local_projection = format!("{{ SELECT ?s WHERE {{ ?s <urn:p> ?i {local_test} }} }}");
+    let local_optional = format!("OPTIONAL {{ ?s <urn:p> ?i }} {local_test}");
+    let optional_condition = "OPTIONAL {
+        VALUES ?s { <urn:a> } FILTER EXISTS { ?s <urn:p> ?i }
+    } FILTER(?s = <urn:a>)";
+    let labels = format!(
+        "{scan} OPTIONAL {{
+            {{ SELECT ?g ?label WHERE {{ GRAPH ?g {{ ?s <urn:label> ?label }} }} LIMIT 1 }}
+        }}"
+    );
+    let joined_group = format!("{scan} {ISSUER_GROUP}");
+    let other = "VALUES ?i { <urn:other> }";
+    let issuer = "VALUES ?i { <urn:issuer> }";
+    let unbound = "VALUES ?i { UNDEF }";
+    // ASK with EXISTS and NOT EXISTS can both succeed for a mixed input.
+    let matched = [true, false];
+    let missed = [false, true];
+    for (body, outer, [positive, negative], target) in [
+        (
+            "?x <urn:trusted> ?i".into(),
+            joined_group.as_str(),
+            matched,
+            Target::Group,
+        ),
+        (
+            "{ SELECT REDUCED ?g WHERE { ?g <urn:p> ?i VALUES ?x { 1 2 } } OFFSET 1 }".into(),
+            issuer,
+            matched,
+            Target::Projection,
+        ),
+        (minus_first.clone(), other, matched, Target::Minus),
+        (minus_first, issuer, missed, Target::Minus),
+        (local_projection.clone(), unbound, matched, Target::Minus),
+        (
+            local_projection,
+            "VALUES ?i { <urn:other> UNDEF }",
+            [true, true],
+            Target::Minus,
+        ),
+        (local_optional.clone(), unbound, matched, Target::Minus),
+        (
+            local_optional,
+            "OPTIONAL { ?u <urn:absent> ?i }",
+            matched,
+            Target::Minus,
+        ),
+        ("?x <urn:p> ?i".into(), labels.as_str(), matched, Target::Optional),
+        (format!("{{ SELECT ?g WHERE {{ {scan} }} }}"), other, missed, Target::Projection),
+        (format!("{{ SELECT ?g ?i WHERE {{ {scan} }} }}"), other, missed, Target::Projection),
+        (format!("{{ SELECT ?g WHERE {{ {scan} }} }}"), issuer, matched, Target::Projection),
+        (format!("{{ SELECT DISTINCT ?g WHERE {{ {scan} }} }}"), other, missed, Target::Projection),
+        (optional_condition.into(), other, missed, Target::Fallback),
+        (optional_condition.into(), issuer, matched, Target::Optional),
+        (optional, other, matched, Target::Fallback),
+        (
+            format!("OPTIONAL {{ {{ SELECT ?g ?i WHERE {{ {scan} }} }} }}"),
+            other,
+            matched,
+            Target::Fallback,
+        ),
+        (nested_projection.clone(), other, matched, Target::Minus),
+        (nested_projection, issuer, missed, Target::Minus),
+        (nested_optional.clone(), issuer, matched, Target::Minus),
+        (nested_optional, other, missed, Target::Minus),
+        (
+            "?g <urn:p> ?i OPTIONAL { { SELECT ?g ?label WHERE { ?g <urn:label> ?label } LIMIT 1 } }".into(),
+            issuer,
+            matched,
+            Target::Optional,
+        ),
+    ] {
+        let (data, quads_per_credential) = match target {
+            Target::Optional => (&labelled, 8),
+            Target::Group => (&scored, 8),
+            _ => (&plain, 4),
+        };
+        let graph = issuer_graph(&data[0].credential.document);
+        let [dataset, alternate_dataset] = [digest, alternate_digest]
+            .map(|digest| assemble_issuer_dataset(data, &policy.trust_members, digest).unwrap());
+        let bounds = Bounds {
+            credentials: 1,
+            quads_per_credential,
+            rows_per_table: 2,
+        };
+        for (exists, expected) in [("EXISTS", positive), ("NOT EXISTS", negative)] {
+            let query = format!("ASK {{ {outer} FILTER {exists} {{ {body} }} }}");
+            let plan = lower(&query, bounds).unwrap();
+            let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+            assert_eq!(trace.result, ResultValue::Ask(expected), "{query}");
+            assert_eq!(sparq_engine::ask(&graph, &query), Ok(expected), "{query}");
+            fixture_support::assert_engine_on_graph(&query, &graph, &trace.result, &SuiteEncoder);
+            let package = sparq_zk_query::codegen::generate(&plan).unwrap();
+            let workspace = fixture_support::Workspace::new(&package);
+            let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+            let render = |trace: &Trace, digest| {
+                prover_toml_enveloped(
+                    &plan,
+                    data,
+                    trace,
+                    digest,
+                    [3; 32],
+                    EnvelopeInput {
+                        policy: &policy,
+                        evidence: &EnvelopeWitness::default(),
+                        revealed: None,
+                    },
+                )
+                .unwrap()
+            };
+            let input = render(&trace, digest);
+            driver
+                .execute(&input, "correlated_issuer")
+                .unwrap_or_else(|error| panic!("{query}: {error}"));
+
+            let (node, table) = plan
+                .nodes()
+                .iter()
+                .enumerate()
+                .find(|(_, node)| match (target, &node.operator) {
+                    (Target::Projection, Operator::Project(_))
+                    | (Target::Group, Operator::Closed(ClosedOperator::Group { .. }))
+                    | (Target::Minus, Operator::Closed(ClosedOperator::Minus { .. })) => true,
+                    (
+                        Target::Fallback | Target::Optional,
+                        Operator::Closed(ClosedOperator::LeftJoin { left, .. }),
+                    ) => !trace.tables[*left as usize].rows.is_empty(),
+                    _ => false,
+                })
+                .unwrap();
+            if let (Target::Fallback, Operator::Closed(ClosedOperator::LeftJoin { right, .. })) =
+                (target, &table.operator)
+            {
+                assert!(trace.tables[*right as usize].rows.is_empty(), "{query}");
+                assert_eq!(
+                    trace.tables[node].rows,
+                    [vec![Cell::default(); table.output.variables.len()]],
+                    "expected the unmatched left row for {query}"
+                );
+            }
+            let mut altered = trace.clone();
+            let rows = &mut altered.tables[node].rows;
+            if rows.pop().is_none() {
+                rows.push(vec![Cell::default(); table.output.variables.len()]);
+            }
+            fixture_support::assert_execution_refused(
+                &driver,
+                &render(&altered, digest),
+                "altered_correlated_table",
+                "operator length",
+            );
+            fixture_support::assert_result_refused(&driver, &trace, |changed| {
+                render(changed, digest)
+            });
+
+            let alternate = evaluate_dataset(&plan, &alternate_dataset, &SuiteEncoder).unwrap();
+            fixture_support::assert_digest_refused(
+                &driver,
+                &input,
+                &render(&alternate, alternate_digest),
+            );
         }
     }
+    support::complete(gate);
 }
 
 #[test]
@@ -1340,14 +1960,14 @@ fn canonical_default_and_issuer_graphs_match_the_engine_and_bind_proof_inputs() 
     ) else {
         return;
     };
-    use sparq_zk::field::field_to_be_bytes_32;
     use sparq_zk_query::{
         answer::Answer,
-        credential::{assemble_issuer_dataset, credential_graph, VERIFIED_ISSUER, VERIFIED_ISSUERS},
+        credential::{
+            assemble_issuer_dataset, credential_graph, VERIFIED_ISSUER, VERIFIED_ISSUERS,
+        },
         interp::{evaluate_dataset, ResultValue},
         plan::{Operator, Parameter, Slot},
         plan_closed::ClosedOperator,
-        statement::{RevealedInputs, RevealedSignature},
         witness::{prover_toml_enveloped, EnvelopeInput, EnvelopeWitness},
     };
     let policy = authenticated::canonical_policy();
@@ -1355,26 +1975,11 @@ fn canonical_default_and_issuer_graphs_match_the_engine_and_bind_proof_inputs() 
         "<urn:a> <urn:p> <urn:o> .",
         0,
     )];
-    let revealed = RevealedInputs::verify(&[RevealedSignature {
-        key: data[0].issuer,
-        message: field_to_be_bytes_32(&data[0].signed_message().unwrap()),
-        signature: data[0].credential.signature,
-    }])
-    .unwrap();
+    let revealed = authenticated::admit(&data);
     let digest = [7; 32];
     let dataset = assemble_issuer_dataset(&data, &policy.trust_members, digest).unwrap();
     let document = &data[0].credential.document;
-    let mut nquads = document.clone();
-    for line in document.lines() {
-        nquads.push_str(&format!(
-            "{} _:credential .\n",
-            line.strip_suffix(" .").unwrap()
-        ));
-    }
-    nquads.push_str(&format!(
-        "_:credential <{VERIFIED_ISSUER}> <urn:issuer> <{VERIFIED_ISSUERS}> .\n"
-    ));
-    let graph = sparq_core::Graph::load_dataset(&nquads, "nquads").unwrap();
+    let graph = issuer_graph(document);
     let (_, vocabulary) = fixture_support::dataset(document);
     let issuer_scan = format!("GRAPH <{VERIFIED_ISSUERS}> {{?g <{VERIFIED_ISSUER}> ?issuer}}");
     let select_all_query = "SELECT * { ?s ?p ?o }";
@@ -1426,8 +2031,13 @@ fn canonical_default_and_issuer_graphs_match_the_engine_and_bind_proof_inputs() 
         let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
         fixture_support::assert_engine_on_graph(&query, &graph, &trace.result, &SuiteEncoder);
         let answer = Answer::release(&trace.result, &plan, &vocabulary, &SuiteEncoder).unwrap();
-        assert_eq!(answer.encode(&SuiteEncoder).unwrap(), trace.result, "{query}");
+        assert_eq!(
+            answer.encode_for_plan(&plan).unwrap(),
+            trace.witness_result(&plan).unwrap(),
+            "{query}"
+        );
         match answer {
+            Answer::Construct { .. } => panic!("expected SELECT or ASK"),
             Answer::Ask(value) => assert_eq!(Some(value), ask, "{query}"),
             Answer::Select { rows, .. } => {
                 assert_eq!(rows.len(), count, "{query}");
@@ -1464,6 +2074,7 @@ fn canonical_default_and_issuer_graphs_match_the_engine_and_bind_proof_inputs() 
         };
         let mut altered = trace.clone();
         let reason = match &mut altered.result {
+            ResultValue::Construct(_) => panic!("expected SELECT or ASK"),
             ResultValue::Ask(value) => {
                 *value = !*value;
                 "ASK result"
@@ -1663,14 +2274,7 @@ fn canonical_envelope_executes_complete_private_evidence_and_policy_controls() {
     let workspace = fixture_support::Workspace::new(&package);
     let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
     driver.execute(&input, "canonical_honest").unwrap();
-    let revealed = sparq_zk_query::statement::RevealedInputs::verify(&[
-        sparq_zk_query::statement::RevealedSignature {
-            key: data[0].issuer,
-            message: field_to_be_bytes_32(&data[0].signed_message().unwrap()),
-            signature: data[0].credential.signature,
-        },
-    ])
-    .unwrap();
+    let revealed = authenticated::admit(&data);
     let revealed_input = prover_toml_enveloped(
         &plan,
         &data,
@@ -1693,6 +2297,7 @@ fn canonical_envelope_executes_complete_private_evidence_and_policy_controls() {
         input_commitment: sparq_zk_query::credential::dataset_commitment(&data, [3; 32]).unwrap(),
         signature_mode: 0,
         result: trace.result.clone(),
+        result_digest: [0; 32],
     };
     let envelope = envelope_policy::derive(&policy).unwrap().into();
     let reject = |tag,
@@ -1826,8 +2431,8 @@ fn canonical_envelope_executes_complete_private_evidence_and_policy_controls() {
         ("status purpose row", "purpose_row", unrelated_purpose),
         ("status property capacity", "list_row", 16),
     ] {
-        let mut changed=parsed.clone();
-        changed["envelope_0"]["status"][0][field]=json!(row);
+        let mut changed = parsed.clone();
+        changed["envelope_0"]["status"][0][field] = json!(row);
         controls.push((name, changed));
     }
     let other_holder = sig::SecretKey::from_seed(29);

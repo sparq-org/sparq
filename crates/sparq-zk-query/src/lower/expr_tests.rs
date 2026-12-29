@@ -184,14 +184,7 @@ fn generated_expressions_against_engine() {
         "\"a\"@en=\"a\"@fr",
         "\"x\"^^<urn:dt>=\"y\"^^<urn:dt>",
     ] {
-        compare_engine(
-            text,
-            if text == "\"a\"@en=\"a\"@fr" {
-                Some("RDFterm-equal errors for nonidentical language-tagged literals")
-            } else {
-                None
-            },
-        );
+        compare_engine(text, None);
     }
 }
 
@@ -459,16 +452,17 @@ fn literal_dispatch_recommendation_table() {
                 expected.map(|v| mirror::bool_term(if op == ExprOp::Eq { v } else { !v }));
             assert_eq!(actual, expected, "{left} {} {right}", op.name());
             let text = format!("({left}) {} ({right})", op.name());
-            compare_engine(
-                &text,
-                if expected.is_err() && (left.contains('@') || right.contains('@')) {
-                    Some(
-                        "The engine compares language-tagged string values beyond the Recommendation mapping",
-                    )
-                } else {
-                    None
-                },
-            );
+            if matches!((left, right), ("\"1\"", "1") | ("1", "\"1\""))
+                || right.ends_with("^^xsd:date")
+            {
+                // The engine still leaves these plain-string comparisons unbound.
+                let query = format!(
+                    "PREFIX xsd:<http://www.w3.org/2001/XMLSchema#> SELECT ({text} AS ?v) {{}}"
+                );
+                assert_eq!(engine(&query, ""), vec![vec![None]], "{text}");
+            } else {
+                compare_engine(&text, None);
+            }
         }
     }
 }
@@ -478,16 +472,23 @@ impl LiteralPairCases {
         vec![
             ("\"a\"", "\"a\"", Ok(true)),
             ("\"a\"", "\"b\"", Ok(false)),
-            ("\"a\"", "\"a\"@en", Err(Error::Sparql)),
-            ("\"a\"@en", "\"a\"", Err(Error::Sparql)),
+            ("\"a\"", "\"a\"@en", Ok(false)),
+            ("\"a\"@en", "\"a\"", Ok(false)),
             ("\"a\"@en", "\"a\"@en", Ok(true)),
-            ("\"a\"@en", "\"b\"@en", Err(Error::Sparql)),
-            ("\"a\"@en", "\"a\"@fr", Err(Error::Sparql)),
-            ("\"1\"", "1", Err(Error::Sparql)),
-            ("1", "\"1\"", Err(Error::Sparql)),
+            ("\"a\"@en", "\"b\"@en", Ok(false)),
+            ("\"a\"@en", "\"a\"@fr", Ok(false)),
+            ("\"1\"", "1", Ok(false)),
+            ("1", "\"1\"", Ok(false)),
+            ("\"2026-11-13\"", "\"2026-11-13\"^^xsd:date", Ok(false)),
+            ("\"abc\"^^xsd:integer", "\"a\"", Err(Error::Sparql)),
+            ("true", "\"128\"^^xsd:byte", Err(Error::Sparql)),
+            ("\"1.2.3\"^^xsd:decimal", "\"a\"", Err(Error::Sparql)),
+            ("\"a\"", "\"no\"^^xsd:boolean", Err(Error::Sparql)),
+            ("\"bad\"^^xsd:double", "\"a\"", Err(Error::Sparql)),
+            ("\"2025-02-29\"^^xsd:date", "1", Err(Error::Sparql)),
             (
-                "\"2026-11-13\"",
-                "\"2026-11-13\"^^xsd:date",
+                "\"1970-01-01\"^^xsd:date",
+                "\"x\"^^xsd:dateTime",
                 Err(Error::Sparql),
             ),
             ("<urn:x>", "\"urn:x\"", Ok(false)),

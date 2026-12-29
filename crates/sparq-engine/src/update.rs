@@ -17,12 +17,13 @@
 // CLEAR/DROP arms route through the durable `Graph` methods instead of swapping in a fresh
 // in-memory graph — so it is imported locally in the test module rather than crate-wide.
 use crate::dataset::{build, decode_triples, TripleSet, TripleTerms};
+use crate::construct::{object_term, predicate_term, subject_term};
 use oxrdf::{BlankNode, NamedOrBlankNode, Term, Variable};
 use rustc_hash::FxHashMap;
-use spargebra::algebra::{GraphTarget, QueryDataset};
+use spargebra::algebra::{Expression, Function, GraphPattern, GraphTarget, QueryDataset};
 use spargebra::term::{
     GraphName, GraphNamePattern, GroundQuad, GroundQuadPattern, GroundTerm, GroundTermPattern,
-    NamedNodePattern, Quad, QuadPattern, TermPattern,
+    NamedNodePattern, Quad, QuadPattern,
 };
 use spargebra::GraphUpdateOperation;
 use spargebra::SparqlParser;
@@ -70,7 +71,7 @@ fn graph_name_slot(g: &GraphName) -> GraphSlot {
 /// DATA operation stays one node while colliding with no existing graph blank node.
 fn freshen_term(t: &Term, fresh: &mut FreshBnodes) -> Term {
     match t {
-        Term::BlankNode(b) => fresh.get(b.as_str()),
+        Term::BlankNode(b) => Term::BlankNode(fresh.get(b.as_str())),
         Term::Triple(tr) => {
             let subject = match freshen_term(&Term::from(tr.subject.clone()), fresh) {
                 Term::NamedNode(n) => NamedOrBlankNode::NamedNode(n),
@@ -217,88 +218,78 @@ impl Dataset {
 }
 
 // --- template instantiation for DELETE/INSERT … WHERE ------------------------------------------
-// Substitute a template term from a WHERE solution. `None` => an unbound variable (or an
-// ill-formed substitution), so the whole quad is skipped (per SPARQL, a template quad with an
-// unbound/invalid slot is not produced).
-type Subst<'a> = dyn Fn(&Variable) -> Option<Term> + 'a;
+// Substitute a template from a WHERE solution. `None` => an unbound variable or an instance
+// that is not an RDF triple, which is skipped (SPARQL 1.1 Update §3.1.3). INSERT templates
+// share their rules with CONSTRUCT (`crate::construct`).
 
 /// Fresh-blank-node state for ONE solution row: per SPARQL, every blank node in an INSERT
 /// template is instantiated FRESH per solution (same label, same row → same fresh node;
 /// different rows — and different operations in one request — get DIFFERENT nodes, hence
 /// a random id per node).
 struct FreshBnodes {
-    map: FxHashMap<String, Term>,
+    map: FxHashMap<String, BlankNode>,
 }
 
 impl FreshBnodes {
-    fn get(&mut self, label: &str) -> Term {
-        if let Some(t) = self.map.get(label) {
-            return t.clone();
+    fn get(&mut self, label: &str) -> BlankNode {
+        if let Some(b) = self.map.get(label) {
+            return b.clone();
         }
         // A random 128-bit id (oxrdf's own fresh node), never a per-process counter: a counter
         // restarts at 0, so its `_:fb0` could already be in a store (persisted by an earlier
         // process, or loaded from a document using that label) and would merge with it. The
         // RNG works on wasm too (the browser `getrandom` backend is already configured).
-        let t = Term::BlankNode(BlankNode::default());
-        self.map.insert(label.to_string(), t.clone());
-        t
+        let b = BlankNode::default();
+        self.map.insert(label.to_string(), b.clone());
+        b
     }
 }
 
-fn tp_subst(tp: &TermPattern, get: &Subst, fresh: &mut FreshBnodes) -> Option<Term> {
-    match tp {
-        TermPattern::Variable(v) => get(v),
-        TermPattern::NamedNode(n) => Some(Term::NamedNode(n.clone())),
-        TermPattern::BlankNode(b) => Some(fresh.get(b.as_str())),
-        TermPattern::Literal(l) => Some(Term::Literal(l.clone())),
-        // RDF 1.2 triple term in an INSERT template: substitute the components recursively.
-        TermPattern::Triple(t) => {
-            let subject = match tp_subst(&t.subject, get, fresh)? {
-                Term::NamedNode(n) => NamedOrBlankNode::NamedNode(n),
-                Term::BlankNode(b) => NamedOrBlankNode::BlankNode(b),
-                _ => return None,
-            };
-            let predicate = match nnp_subst(&t.predicate, get)? {
-                Term::NamedNode(n) => n,
-                _ => return None,
-            };
-            let object = tp_subst(&t.object, get, fresh)?;
-            Some(Term::Triple(Box::new(oxrdf::Triple::new(subject, predicate, object))))
-        }
-    }
+fn insert_subst(
+    qp: &QuadPattern,
+    get: &impl Fn(&Variable) -> Option<Term>,
+    fresh: &mut FreshBnodes,
+) -> Option<SlotTriple> {
+    let slot = gnp_subst(&qp.graph_name, get)?;
+    let fresh = &mut |label: &str| fresh.get(label);
+    let s = subject_term(&qp.subject, get, fresh)?;
+    let p = predicate_term(&qp.predicate, get)?;
+    Some((slot, [s.into(), p.into(), object_term(&qp.object, get, fresh)?]))
 }
 
-fn gtp_subst(tp: &GroundTermPattern, get: &Subst) -> Option<Term> {
+fn delete_subst(
+    qp: &GroundQuadPattern,
+    get: &impl Fn(&Variable) -> Option<Term>,
+) -> Option<SlotTriple> {
+    let slot = gnp_subst(&qp.graph_name, get)?;
+    let s = ground_subject(&qp.subject, get)?;
+    let p = predicate_term(&qp.predicate, get)?;
+    Some((slot, [s.into(), p.into(), gtp_subst(&qp.object, get)?]))
+}
+
+fn ground_subject(
+    tp: &GroundTermPattern,
+    get: &impl Fn(&Variable) -> Option<Term>,
+) -> Option<NamedOrBlankNode> {
+    gtp_subst(tp, get)?.try_into().ok()
+}
+
+fn gtp_subst(tp: &GroundTermPattern, get: &impl Fn(&Variable) -> Option<Term>) -> Option<Term> {
     match tp {
         GroundTermPattern::Variable(v) => get(v),
         GroundTermPattern::NamedNode(n) => Some(Term::NamedNode(n.clone())),
         GroundTermPattern::Literal(l) => Some(Term::Literal(l.clone())),
-        GroundTermPattern::Triple(t) => {
-            let subject = match gtp_subst(&t.subject, get)? {
-                Term::NamedNode(n) => NamedOrBlankNode::NamedNode(n),
-                Term::BlankNode(b) => NamedOrBlankNode::BlankNode(b),
-                _ => return None,
-            };
-            let predicate = match nnp_subst(&t.predicate, get)? {
-                Term::NamedNode(n) => n,
-                _ => return None,
-            };
-            let object = gtp_subst(&t.object, get)?;
-            Some(Term::Triple(Box::new(oxrdf::Triple::new(subject, predicate, object))))
-        }
-    }
-}
-
-fn nnp_subst(p: &NamedNodePattern, get: &Subst) -> Option<Term> {
-    match p {
-        NamedNodePattern::NamedNode(n) => Some(Term::NamedNode(n.clone())),
-        NamedNodePattern::Variable(v) => get(v),
+        GroundTermPattern::Triple(t) => Some(Term::Triple(Box::new(oxrdf::Triple::new(
+            ground_subject(&t.subject, get)?,
+            predicate_term(&t.predicate, get)?,
+            gtp_subst(&t.object, get)?,
+        )))),
     }
 }
 
 /// Resolve a template's graph slot. Outer `None` = skip the quad (unbound variable or a
 /// literal where a graph name is required); `Some(None)` = the default graph.
-fn gnp_subst(g: &GraphNamePattern, get: &Subst) -> Option<GraphSlot> {
+fn gnp_subst(g: &GraphNamePattern, get: &impl Fn(&Variable) -> Option<Term>) -> Option<GraphSlot> {
     match g {
         GraphNamePattern::DefaultGraph => Some(None),
         GraphNamePattern::NamedNode(n) => Some(Some(Term::NamedNode(n.clone()))),
@@ -309,45 +300,45 @@ fn gnp_subst(g: &GraphNamePattern, get: &Subst) -> Option<GraphSlot> {
     }
 }
 
+/// Evaluate the same WHERE dataset for live updates and read-only effect capture.
+/// USING materializes only visible sources, so suspend the folded read view.
+/// In both cases reserve blank nodes against the complete destination.
+fn instantiate_on_store(
+    store: &Graph,
+    using: Option<&QueryDataset>,
+    delete: &[GroundQuadPattern],
+    insert: &[QuadPattern],
+    pattern: &GraphPattern,
+) -> Result<(Vec<SlotTriple>, Vec<SlotTriple>), String> {
+    if let Some(using) = using {
+        let active = Dataset::decode_visible(store).build_using(using);
+        let _folded = crate::exec::view::suspend_all();
+        instantiate_templates(&active, store, delete, insert, pattern)
+    } else {
+        instantiate_templates(store, store, delete, insert, pattern)
+    }
+}
+
 /// Evaluates a DELETE/INSERT … WHERE pattern against `active` and instantiates the delete /
 /// insert templates per solution as (graph-slot, triple) pairs. Shared by the rebuild
 /// (`update`) and delta-overlay (`update_in_place`) paths.
 fn instantiate_templates(
     active: &Graph,
+    destination: &Graph,
     delete: &[GroundQuadPattern],
     insert: &[QuadPattern],
-    pattern: &spargebra::algebra::GraphPattern,
+    pattern: &GraphPattern,
 ) -> Result<(Vec<SlotTriple>, Vec<SlotTriple>), String> {
-    let result = crate::exec::eval_select(active, pattern)?;
+    let result = crate::exec::eval_select_inner(active, pattern, Some(destination))?;
     let cols: FxHashMap<Variable, usize> =
         result.vars.iter().enumerate().map(|(i, v)| (v.clone(), i)).collect();
     let mut dels: Vec<SlotTriple> = Vec::new();
     let mut inss: Vec<SlotTriple> = Vec::new();
     for row in &result.rows {
         let get = |v: &Variable| -> Option<Term> { cols.get(v).and_then(|&i| row[i].clone()) };
-        for dp in delete {
-            let (Some(slot), Some(s), Some(p), Some(o)) = (
-                gnp_subst(&dp.graph_name, &get),
-                gtp_subst(&dp.subject, &get),
-                nnp_subst(&dp.predicate, &get),
-                gtp_subst(&dp.object, &get),
-            ) else {
-                continue;
-            };
-            dels.push((slot, [s, p, o]));
-        }
+        dels.extend(delete.iter().filter_map(|qp| delete_subst(qp, &get)));
         let mut fresh = FreshBnodes { map: FxHashMap::default() };
-        for ip in insert {
-            let (Some(slot), Some(s), Some(p), Some(o)) = (
-                gnp_subst(&ip.graph_name, &get),
-                tp_subst(&ip.subject, &get, &mut fresh),
-                nnp_subst(&ip.predicate, &get),
-                tp_subst(&ip.object, &get, &mut fresh),
-            ) else {
-                continue;
-            };
-            inss.push((slot, [s, p, o]));
-        }
+        inss.extend(insert.iter().filter_map(|qp| insert_subst(qp, &get, &mut fresh)));
     }
     Ok((dels, inss))
 }
@@ -442,6 +433,14 @@ fn load_document(source: &str) -> Result<TripleSet, String> {
 
 // --- the rebuild path ----------------------------------------------------------------------------
 
+struct NoBnode;
+
+impl crate::algebra_walk::Visitor for NoBnode {
+    fn expression(&mut self, expr: &Expression) -> bool {
+        !matches!(expr, Expression::FunctionCall(Function::BNode, _))
+    }
+}
+
 /// Applies one parsed operation to the dataset model.
 fn apply_op(ds: &mut Dataset, op: &GraphUpdateOperation) -> Result<(), String> {
     match op {
@@ -511,7 +510,18 @@ fn apply_op(ds: &mut Dataset, op: &GraphUpdateOperation) -> Result<(), String> {
                 Some(u) => ds.build_using(u),
                 None => ds.build(),
             };
-            let (dels, inss) = instantiate_templates(&active, delete, insert, pattern)?;
+            // Without USING the active graph already is the current store.
+            // Only rebuild a separate destination if BNODE can consult it.
+            let destination =
+                (using.is_some() && !crate::algebra_walk::all_pattern(pattern, &mut NoBnode))
+                    .then(|| ds.build());
+            let (dels, inss) = instantiate_templates(
+                &active,
+                destination.as_ref().unwrap_or(&active),
+                delete,
+                insert,
+                pattern,
+            )?;
             for (slot, t) in &dels {
                 ds.remove(slot, t);
             }
@@ -551,13 +561,12 @@ pub fn parse_update_rec2013(sparql: &str) -> Result<Update, String> {
 ///
 /// `Some(names)` permits evaluation on [`Graph::fork_scoped`] with those names;
 /// the default graph is always included by that fork. `None` requires a full
-/// [`Graph::fork`]: variable graph names, NAMED/ALL targets and SERVICE are
-/// conservatively unbounded. Analyze the exact algebra that will be evaluated,
+/// [`Graph::fork`] for variable graph names, NAMED/ALL targets, SERVICE or
+/// either form of BNODE, which needs the entire store for fresh labels.
+/// Analyze the exact algebra that will be evaluated,
 /// including every operation in a request, before creating the working copy.
 /// Commit captured effects to the complete dataset; never publish the partial fork.
 pub fn update_graph_scope(update: &Update) -> Option<Vec<Term>> {
-    use spargebra::algebra::GraphPattern;
-
     #[derive(Default)]
     struct Scope(Vec<Term>);
     impl Scope {
@@ -583,6 +592,10 @@ pub fn update_graph_scope(update: &Update) -> Option<Vec<Term>> {
         }
     }
     impl crate::algebra_walk::Visitor for Scope {
+        fn expression(&mut self, expr: &Expression) -> bool {
+            NoBnode.expression(expr)
+        }
+
         fn pattern(&mut self, pattern: &GraphPattern) -> bool {
             match pattern {
                 GraphPattern::Graph {
@@ -937,15 +950,8 @@ pub fn where_update_effects(
     };
     require_update_budget(budget)?;
     let _view = reads.map(crate::exec::view::install_reads);
-    let (dels, inss) = crate::exec::budget::with_budget(budget, || match using {
-        // As `apply_update_in_place` evaluates it: a USING dataset is decoded from the
-        // visible graphs, and the view is suspended over the re-scoped dataset.
-        Some(u) => {
-            let active = Dataset::decode_visible(graph).build_using(u);
-            let _folded = crate::exec::view::suspend_all();
-            instantiate_templates(&active, delete, insert, pattern)
-        }
-        None => instantiate_templates(graph, delete, insert, pattern),
+    let (dels, inss) = crate::exec::budget::with_budget(budget, || {
+        instantiate_on_store(graph, using.as_ref(), delete, insert, pattern)
     })?;
     let mut effects = Vec::new();
     let mut sink: EffectSink = Some(&mut effects);
@@ -1116,21 +1122,8 @@ fn apply_update_in_place(
                 }
             }
             GraphUpdateOperation::DeleteInsert { delete, insert, using, pattern } => {
-                // Without USING the WHERE pattern is evaluated against the graph as updated
-                // so far in this request (scans merge the overlay; GRAPH blocks see the live
-                // named graphs), matching the rebuild path's semantics. With USING, the
-                // re-scoped active dataset is materialised from the current state.
-                let (dels, inss) = match using {
-                    Some(u) => {
-                        // Under a read view only its graphs are decoded, and the re-scoped
-                        // active dataset is already confined, so the view is suspended
-                        // while it is evaluated (as `dataset::build_active` does).
-                        let active = Dataset::decode_visible(graph).build_using(u);
-                        let _folded = crate::exec::view::suspend_all();
-                        instantiate_templates(&active, delete, insert, pattern)?
-                    }
-                    None => instantiate_templates(graph, delete, insert, pattern)?,
-                };
+                let (dels, inss) =
+                    instantiate_on_store(graph, using.as_ref(), delete, insert, pattern)?;
                 let (dels, inss) = (group_by_slot(dels), group_by_slot(inss));
                 if let Some(authorize) = authorize.as_deref_mut() {
                     let slots = |g: &[(GraphSlot, Vec<TripleTerms>)]| -> Vec<GraphSlot> {

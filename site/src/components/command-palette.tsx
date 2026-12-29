@@ -525,14 +525,14 @@ export function CommandPaletteTrigger({ className }: { className?: string }) {
     <button
       type="button"
       onClick={() => setOpen(true)}
-      aria-label="Search (Command-K)"
+      aria-keyshortcuts="Meta+K Control+K"
       className={cn(
         "inline-flex h-9 items-center gap-2 rounded-md border bg-background px-3 text-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
         className,
       )}
     >
       <Search className="size-4" aria-hidden />
-      <span className="hidden sm:inline">Search…</span>
+      <span className="sr-only sm:not-sr-only">Search…</span>
       <kbd className="ml-1 hidden rounded border px-1.5 py-0.5 text-[10px] font-medium sm:inline-block">
         ⌘K
       </kbd>

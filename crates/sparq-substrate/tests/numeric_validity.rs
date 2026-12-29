@@ -2,8 +2,35 @@
 #![cfg(feature = "numeric")]
 
 use oxrdf::{Literal, NamedNode};
-use sparq_core::{exact_numeric_literal_valid, numeric_cache_value, numeric_literal_valid};
-use sparq_substrate::numeric::Num;
+use sparq_core::{
+    decimal_needs_exact_comparison, exact_numeric_literal_valid, numeric_cache_value,
+    numeric_literal_valid,
+};
+use sparq_substrate::numeric::{cmp_plain_decimal, Num};
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(256))]
+    #[test]
+    fn admitted_decimal_comparisons_preserve_decimal_round_trip(
+        coefficient in "[1-9][0-9]{0,17}",
+        zeros in 0_usize..=350,
+        sign in proptest::sample::select(vec!["", "-", "+"]),
+    ) {
+        let lexical = format!("{sign}0.{}{coefficient}", "0".repeat(zeros));
+        let dt = oxrdf::vocab::xsd::DECIMAL.as_str();
+        // Every generated coefficient fits the arithmetic tower, even when
+        // the floating image is zero or has lost significant digits.
+        proptest::prop_assert!(Num::of_parts(&lexical, dt).is_some());
+        let cached = numeric_cache_value(&lexical, dt);
+        proptest::prop_assert_eq!(cached.is_none(), decimal_needs_exact_comparison(&lexical));
+        if let Some(image) = cached {
+            proptest::prop_assert_eq!(
+                cmp_plain_decimal(&lexical, &image.to_string()),
+                Some(std::cmp::Ordering::Equal),
+            );
+        }
+    }
+}
 
 #[test]
 fn numeric_facets_and_lexicals_agree_across_cache_and_arithmetic() {

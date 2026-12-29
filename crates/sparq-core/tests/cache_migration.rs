@@ -55,6 +55,28 @@ fn dump(graph: &Graph) -> Vec<[String; 3]> {
 }
 
 #[test]
+fn old_numeric_header_cannot_restore_an_underflowed_decimal() {
+    let tiny = format!("0.{}1", "0".repeat(324));
+    let graph = Graph::load_str(&format!("<urn:s> <urn:v> {tiny} ."), "turtle").unwrap();
+    let id = graph.iter_ids().next().unwrap()[2];
+    let scratch = Scratch::new();
+    graph.save(&scratch.0).unwrap();
+    let path = scratch.0.join("numerics-v3.bin");
+    let mut old = std::fs::read(&path).unwrap();
+    old[..8].copy_from_slice(b"SPQNUM02");
+    // The header occupies the first cell, and dictionary IDs start at one.
+    let offset = id as usize * 8;
+    old[offset..offset + 8].copy_from_slice(&0_f64.to_le_bytes());
+    std::fs::write(&path, &old).unwrap();
+
+    let reopened = Graph::open_read_only(&scratch.0).unwrap();
+    assert_eq!(reopened.numeric_value(id), None);
+    assert_eq!(reopened.exact_numeric_lexical(id), Some(tiny));
+    assert!(reopened.has_decimal_needing_exact_comparison());
+    assert_eq!(std::fs::read(path).unwrap(), old);
+}
+
+#[test]
 fn v2_numeric_whitespace_values_are_recomputed_without_rewriting_source() {
     let graph = Graph::load_str(
         "@prefix xsd:<http://www.w3.org/2001/XMLSchema#> .

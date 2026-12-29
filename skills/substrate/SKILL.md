@@ -44,8 +44,9 @@ tower), and the XSD lexical helpers `split_decimal`, `parse_xsd_f64`, `parse_xsd
 shared XSD f64 SPELLING body. The `sparq-core` numeric-value cache layers a DATATYPE-AWARE
 gate on top (`sparq_core::numeric_cache_value`: integer digit grammar and subtype
 facets and decimals without exponents). Raw RDF lexical bytes are
-validated verbatim; boundary whitespace is invalid. Cache representation and
-arithmetic capacity remain separate from validity, so a cache miss alone is not
+validated verbatim. Boundary whitespace is invalid. A decimal can fit `Num`
+and still miss the cache when its precision or magnitude requires exact comparison.
+Use `sparq_core::numeric_literal_f64` for a possibly rounded image. A cache miss alone is no
 proof of an ill-typed literal. String-sourced SPARQL constructors normalize XML
 boundary whitespace before calling these raw parsers.
 `Num::of_literal` and `as_numeric` share the lexical/facet check
@@ -53,7 +54,9 @@ boundary whitespace before calling these raw parsers.
 and out-of-range subtype values such as `"1200"^^xsd:byte` return `None`.
 A valid integer or decimal beyond the tower's finite mantissa capacity also returns
 `None`; use `numeric_literal_valid` when asking about datatype membership instead
-of arithmetic representability. The existing overflow promotion policy is unchanged.
+of arithmetic representability. `Dec::checked_add` returns a decimal at the greater
+operand scale if the sum's mantissa fits in `i128`, including when cancellation
+brings the sum into range. `Num::binop` promotes overflowing exact sums to `xsd:double`.
 
 Pulls `oxrdf` only when enabled. Two ordering methods on `Num`:
 - `Num::cmp_total` — ORDER BY / MIN/MAX total order; NaN totalised FIRST.
@@ -134,7 +137,9 @@ The four id-tuple join kernels over `&[Row]` slices. Requires `rows`; pulls `rus
 | Function | Kind |
 |----------|------|
 | `merge_join` | sorted merge join — one shared key column |
-| `build_table` + `build_partitioned` | build `JoinTable` (serial) or `Vec<JoinTable>` (radix-partitioned for parallel workers) |
+| `build_table` + `build_partitioned` | Build one `JoinTable` over all rows or a `Vec<JoinTable>` from per-row partition tags. |
+| `build_table_from_indices(build, keys, indices)` | Build one table from indices into the original rows. Repeated indices produce repeated matches. Supply each partition’s indices in ascending order to match the serial build. |
+| `probe_matches` | Borrow the matching build-row indices in posting order. A miss returns an empty slice. |
 | `probe_emit` | per-row probe emit — single-hash (FxHash once for partition + `raw_entry().from_hash`), `reserve` before materialising (batch-emission contract) |
 | `probe_gather_indices` | M4 batch-emission primitive — collect build-row indices WITHOUT materialising `Row`s; morsel pipeline calls this, then materialises per output chunk (sq-pntvh.7) |
 | `hash_probe_serial` | probe loop: calls `probe_emit` per row with a `Budget` cooperative-cancel poll |
@@ -149,6 +154,11 @@ Pass `&rows[start..end]`, one match's `new_vals`, and `&mut out` to
 `JoinTable` is a public type alias for `hashbrown::HashMap<Key, Posting, FxBuildHasher>`.
 All kernels are generic over a `JoinKeys` column descriptor and a `Budget` cooperative-cancel
 hook — both monomorphised, never a trait object. Use `NoBudget` for an unbounded join.
+`merge_join` checks the budget between key groups. For interruption alone, implement
+`Budget::poll_within_group` to return `true` to also check during large products.
+These checks report the output length at group entry. An interruption discards the
+unfinished group. Keep the default `false` when row or byte limits take priority
+over an interruption during the group.
 
 **Single-hash optimisation (sq-7d3dj.19):** `probe_emit` and `probe_gather_indices`
 compute `key_hash` ONCE — it selects the radix partition AND drives `raw_entry().from_hash` on
@@ -191,6 +201,8 @@ merge_join(&left, 0, &right, 0, &[], &[1], &NoBudget, &mut out);
 // Hash join: build left side, probe right side
 let keys = JoinKeys { key_cols: vec![(0, 0)], right_only: vec![1] };
 let table = build_table(&left, &keys);
+let matches = sparq_substrate::join::probe_matches(&right[0], &keys, std::slice::from_ref(&table));
+assert_eq!(matches, &[0]); // The indices borrow the table.
 let mut out2 = Vec::new();
 hash_probe_serial(&right, &keys, &left, std::slice::from_ref(&table), &[1], &NoBudget, &mut out2);
 ```

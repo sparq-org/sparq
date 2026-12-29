@@ -266,6 +266,7 @@ impl Fixture {
             blob: Arc::new(self.backend.clone()),
             blob_scope: BlobScopePolicy::Solid,
             body_cache: Arc::new(BodyCache::disabled()),
+            failed_folds: Default::default(),
             lifecycle: Default::default(),
             history: Default::default(),
             holding: Default::default(),
@@ -282,6 +283,49 @@ impl Fixture {
 const ALICE: &str = "https://pod.example/alice/file";
 const BOB: &str = "https://pod.example/bob/file";
 const BODY: &[u8] = b"the original resource bytes";
+
+#[tokio::test]
+async fn enabling_encryption_preserves_the_failed_fold_cooldown() {
+    let counters = BackendCounters::new();
+    let plain = CompositeStore::new(
+        InMemorySparqClient::new(),
+        CountingBlobStore::new(InMemoryBlobStore::new(), counters.clone()),
+    );
+    plain
+        .write(ALICE, Bytes::new(), "text/turtle")
+        .await
+        .unwrap();
+    let insert = Bytes::from_static(b"insert\n");
+    let mut expected = Vec::new();
+    for _ in 0..32 {
+        plain.append(ALICE, insert.clone()).await.unwrap();
+        expected.extend_from_slice(&insert);
+    }
+    let snapshot = plain.meta(ALICE).await.unwrap().unwrap();
+    // The next insert makes the snapshot's fold lose the index comparison.
+    let later = Bytes::from_static(b"later\n");
+    plain.append(ALICE, later.clone()).await.unwrap();
+    let writes = counters.measure();
+    assert_eq!(plain.read_at(ALICE, &snapshot).await.unwrap(), expected);
+    assert_eq!(writes.delta().blob_puts, 1);
+
+    let encrypted = plain
+        .encrypt_blobs(provider(0x31), CryptScheme::Solid, CryptOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(encrypted.read_at(ALICE, &snapshot).await.unwrap(), expected);
+    assert_eq!(
+        writes.delta().blob_puts,
+        1,
+        "no second fold of the stale snapshot"
+    );
+    expected.extend_from_slice(&later);
+    assert_eq!(encrypted.read(ALICE).await.unwrap().body, expected);
+    assert_eq!(writes.delta().blob_puts, 2, "the current snapshot can fold");
+    let folded = encrypted.meta(ALICE).await.unwrap().unwrap();
+    assert_eq!(folded.append_seq, 0);
+    assert!(envelope_key(&folded.blob_key));
+}
 
 #[tokio::test]
 async fn encrypted_inserts_and_folds_keep_scoped_snapshots() {
@@ -1320,6 +1364,7 @@ async fn composite_write_paths_are_scoped_and_etags_remain_plaintext_derived() {
         )),
         blob_scope: BlobScopePolicy::Solid,
         body_cache: Arc::new(BodyCache::disabled()),
+        failed_folds: store.failed_folds,
         lifecycle: store.lifecycle,
         history: store.history,
         holding: Default::default(),
@@ -2580,4 +2625,74 @@ async fn assembly_rechecks_legacy_bodies_with_the_new_decoder() {
     assert_eq!(encrypted.body_cache.max_bytes(), 64000);
     assert_eq!(encrypted.body_cache.max_entry_bytes(), 32000);
     assert!(encrypted.read(ALICE).await.is_err());
+}
+
+#[tokio::test]
+async fn encrypted_subtree_records_keep_the_original_pod() {
+    use crate::store::history::{HistoryConfig, Subtree, SubtreeOp, TrashFields};
+    let mut f = Fixture::new();
+    let parent = "https://pod.example/alice/";
+    let root = format!("{parent}dir/");
+    let file = format!("{root}note");
+    f.backend.required_scope = Some(BlobScope(parent.into()));
+    let store = f
+        .encrypted()
+        .await
+        .with_history(HistoryConfig {
+            versions: true,
+            trash: true,
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .write(parent, Bytes::new(), "text/turtle")
+        .await
+        .unwrap();
+    store
+        .create_in_container(parent, &root, Bytes::new(), "application/lws+json")
+        .await
+        .unwrap();
+    store
+        .create_in_container(&root, &file, Bytes::from_static(b"old"), "text/plain")
+        .await
+        .unwrap();
+    store
+        .write(&file, Bytes::from_static(b"new"), "text/plain")
+        .await
+        .unwrap();
+    store
+        .write(
+            &crate::lws::meta_key(&file),
+            Bytes::from_static(b"{}"),
+            "application/json",
+        )
+        .await
+        .unwrap();
+    let tree = Subtree::capture(
+        &store,
+        parent,
+        &[file.clone(), root.clone()],
+        TrashFields {
+            original: root.clone(),
+            trashed_at: crate::clock::now(),
+            deleted_by: None,
+            deleter_could_read: true,
+        },
+    )
+    .await
+    .unwrap();
+    store.change_subtree(&tree, SubtreeOp::Trash).await.unwrap();
+    let held = format!("{}note", tree.member());
+    let version = store.versions(Some(&held)).await.unwrap().remove(0);
+    assert_eq!(store.read(&version.member).await.unwrap().body, "old");
+    assert_eq!(store.read(&held).await.unwrap().body, "new");
+    assert_eq!(
+        store.read(&crate::lws::meta_key(&held)).await.unwrap().body,
+        "{}"
+    );
+    store
+        .restore_trash(tree.member(), &root, parent)
+        .await
+        .unwrap();
+    assert_eq!(store.read(&file).await.unwrap().body, "new");
 }

@@ -4,13 +4,14 @@ use crate::{
     interp::{Cell, CredentialCells, Dataset, EncodeTerm, Word},
     Error,
 };
-use oxrdf::{GraphName, Quad, Term};
+use oxrdf::{GraphName, NamedNode, Quad, Term};
 use sha2::{Digest, Sha256};
 use sparq_merkle_suite::{poseidon as suite, Fr};
 use sparq_zk::{
     field::{field_from_hex_str_strict, field_to_be_bytes_32},
     sig,
 };
+use std::collections::BTreeSet;
 
 /// The initial issuer registry uses the shared membership relation.
 pub const ISSUER_DEPTH: u32 = 4;
@@ -39,7 +40,7 @@ impl EncodeTerm for SuiteEncoder {
         Ok(cell(suite::term_cell(term, 0).map_err(suite_error)?))
     }
 }
-fn cell(c: suite::TermCell) -> Cell {
+pub(crate) fn cell(c: suite::TermCell) -> Cell {
     Cell {
         bound: c.bound,
         kind: c.kind,
@@ -55,8 +56,32 @@ fn cell(c: suite::TermCell) -> Cell {
 fn table_identity(cell: &suite::TermCell) -> Word {
     suite::field_bytes(cell.identity)
 }
-fn suite_error(e: sparq_merkle_suite::Error) -> Error {
+pub(crate) fn suite_error(e: sparq_merkle_suite::Error) -> Error {
     Error::Invalid(e.to_string())
+}
+
+/// Refuse an `xsd:dateTime` creation time without a time zone: Data Integrity
+/// writes `created` as an `xsd:dateTimeStamp` (MRK-30).
+pub(crate) fn zoned_creation(
+    metadata: sparq_merkle_suite::metadata::Metadata,
+) -> Result<sparq_merkle_suite::metadata::Metadata, Error> {
+    if let Some(Term::Literal(created)) = &metadata.created {
+        if created.datatype() == oxrdf::vocab::xsd::DATE_TIME && !zoned_date_time(created) {
+            return Err(Error::Invalid("credential created".into()));
+        }
+    }
+    Ok(metadata)
+}
+
+/// A valid `xsd:dateTime` literal whose lexical form ends in `Z` or `±hh:mm`.
+/// The time of day of a valid form ends in a digit, so no local form matches.
+fn zoned_date_time(literal: &oxrdf::Literal) -> bool {
+    let b = literal.value().as_bytes();
+    let zone = b.last() == Some(&b'Z')
+        || b.len()
+            .checked_sub(6)
+            .is_some_and(|i| matches!(b[i], b'+' | b'-'));
+    zone && sparq_merkle_suite::comparison_key(literal)[0] != sparq_merkle_suite::key_class::NONE
 }
 
 /// Complete suite credential and its private issuer-set membership witness.
@@ -74,32 +99,11 @@ impl Credential {
         credential_index: u32,
         profile: crate::capacity::OpeningProfile,
     ) -> Result<CredentialCells, Error> {
+        if profile.ecdsa_bounds().is_some() {
+            return Err(Error::Invalid("credential suite mismatch".into()));
+        }
         let cells = self.cells(credential_index)?;
-        let limits = profile.limits();
-        for quad in self.quads()? {
-            if lexical_len(&quad.subject.into())? > limits.resource as usize
-                || quad.predicate.as_str().len() > limits.resource as usize
-                || lexical_len(&quad.object)? > limits.object as usize
-            {
-                return Err(Error::Capacity("opening profile lexical bytes".into()));
-            }
-        }
-        let metadata = self.metadata()?;
-        if metadata
-            .created
-            .as_ref()
-            .map(lexical_len)
-            .transpose()?
-            .is_some_and(|n| n > limits.created as usize)
-            || metadata
-                .verification_method
-                .as_ref()
-                .map(lexical_len)
-                .transpose()?
-                .is_some_and(|n| n > limits.method as usize)
-        {
-            return Err(Error::Capacity("opening profile metadata bytes".into()));
-        }
+        check_profile(&self.quads()?, &self.metadata()?, profile)?;
         Ok(cells)
     }
     /// Verify before generating a witness; the circuit independently checks it.
@@ -114,49 +118,7 @@ impl Credential {
         {
             return Err(Error::Invalid("issuer membership shape".into()));
         }
-        let scope = credential_index
-            .checked_add(1)
-            .ok_or_else(|| Error::Capacity("credential scope".into()))?;
-        let mut quads = vec![];
-        for quad in self.quads()? {
-            if quad.predicate.as_str() == VERIFIED_ISSUER {
-                return Err(Error::Excluded(
-                    "credential verifiedIssuer assertion".into(),
-                ));
-            }
-            if quad.graph_name != GraphName::DefaultGraph {
-                return Err(Error::Unsupported("credential named graph".into()));
-            }
-            let terms = [
-                Term::from(quad.subject.clone()),
-                Term::NamedNode(quad.predicate.clone()),
-                quad.object.clone(),
-            ];
-            for (position, term) in terms.iter().enumerate() {
-                let lexical = match term {
-                    Term::NamedNode(n) => n.as_str(),
-                    Term::BlankNode(n) => n.as_str(),
-                    Term::Literal(l) => l.value(),
-                    Term::Triple(_) => return Err(Error::Excluded("triple term".into())),
-                };
-                let capacity = if position < 2 {
-                    RESOURCE_CAPACITY
-                } else {
-                    LEXICAL_CAPACITY
-                };
-                if lexical.len() > capacity {
-                    return Err(Error::Capacity("opened lexical bytes".into()));
-                }
-            }
-            let encoded = suite::quad_cells(&quad, scope).map_err(suite_error)?;
-            quads.push([
-                cell(encoded[0].clone()),
-                cell(encoded[1].clone()),
-                cell(encoded[2].clone()),
-                Cell::default(),
-            ]);
-        }
-        Ok(CredentialCells { quads })
+        open_cells(self.quads()?, credential_index)
     }
     pub(crate) fn quads(&self) -> Result<Vec<Quad>, Error> {
         oxttl::NQuadsParser::new()
@@ -170,6 +132,7 @@ impl Credential {
             &self.issuer,
         )
         .map_err(suite_error)
+        .and_then(zoned_creation)
     }
     pub fn signed_message(&self) -> Result<Fr, Error> {
         let config: [u8; 32] = Sha256::digest(self.credential.proof_config.as_bytes()).into();
@@ -182,39 +145,16 @@ impl Credential {
         ))
     }
     pub(crate) fn vc_subject(&self) -> Result<oxrdf::NamedOrBlankNode, Error> {
-        let roots = self
-            .quads()?
-            .into_iter()
-            .filter(|q| {
-                q.predicate.as_str() == "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
-                    && q.object
-                        == Term::NamedNode(oxrdf::NamedNode::new_unchecked(
-                            "https://www.w3.org/2018/credentials#VerifiableCredential",
-                        ))
-            })
-            .map(|q| q.subject)
-            .collect::<Vec<_>>();
-        let [subject] = roots.as_slice() else {
-            return Err(Error::Invalid("credential root cardinality".into()));
-        };
-        Ok(subject.clone())
+        vc_subject(&self.quads()?)
     }
     pub(crate) fn property(
         &self,
         subject: &oxrdf::NamedOrBlankNode,
         predicate: &str,
     ) -> Result<Option<Term>, Error> {
-        let values = self
-            .quads()?
-            .into_iter()
-            .filter(|q| &q.subject == subject && q.predicate.as_str() == predicate)
-            .map(|q| q.object)
-            .collect::<Vec<_>>();
-        if values.len() > 1 {
-            return Err(Error::Invalid("property cardinality".into()));
-        }
-        Ok(values.into_iter().next())
+        property(&self.quads()?, subject, predicate)
     }
+
     /// Derive the signed issuer, verification method and verifying key.
     pub fn trust_member(&self) -> Result<crate::envelope_policy::TrustMember, Error> {
         #[cfg(test)]
@@ -224,20 +164,12 @@ impl Credential {
                 "credential suite signature or opening".into(),
             ));
         }
-        let subject = self.vc_subject()?;
-        let Some(Term::NamedNode(issuer)) = self
-            .property(&subject, "https://www.w3.org/2018/credentials#issuer")
-            .map_err(|_| Error::Invalid("credential issuer cardinality or kind".into()))?
-        else {
-            return Err(Error::Invalid(
-                "credential issuer cardinality or kind".into(),
-            ));
-        };
+        let issuer = credential_issuer(&self.quads()?)?;
         let Some(Term::NamedNode(method)) = self.metadata()?.verification_method else {
             return Err(Error::Invalid("credential verification method".into()));
         };
         Ok(crate::envelope_policy::TrustMember {
-            issuer: issuer.clone(),
+            issuer,
             verification_method: method,
             key: self.issuer,
         })
@@ -314,6 +246,151 @@ impl Credential {
     }
 }
 
+/// Opening-profile lexical bounds, shared by every suite member.
+pub(crate) fn check_profile(
+    quads: &[Quad],
+    metadata: &sparq_merkle_suite::metadata::Metadata,
+    profile: crate::capacity::OpeningProfile,
+) -> Result<(), Error> {
+    let limits = profile.limits();
+    for quad in quads {
+        if lexical_len(&quad.subject.clone().into())? > limits.resource as usize
+            || quad.predicate.as_str().len() > limits.resource as usize
+            || lexical_len(&quad.object)? > limits.object as usize
+        {
+            return Err(Error::Capacity("opening profile lexical bytes".into()));
+        }
+    }
+    if metadata
+        .created
+        .as_ref()
+        .map(lexical_len)
+        .transpose()?
+        .is_some_and(|n| n > limits.created as usize)
+        || metadata
+            .verification_method
+            .as_ref()
+            .map(lexical_len)
+            .transpose()?
+            .is_some_and(|n| n > limits.method as usize)
+    {
+        return Err(Error::Capacity("opening profile metadata bytes".into()));
+    }
+    Ok(())
+}
+
+/// Suite cells of verified credential quads, shared by every suite member.
+pub(crate) fn open_cells(
+    credential_quads: Vec<Quad>,
+    credential_index: u32,
+) -> Result<CredentialCells, Error> {
+    let scope = credential_index
+        .checked_add(1)
+        .ok_or_else(|| Error::Capacity("credential scope".into()))?;
+    let mut quads = vec![];
+    for quad in credential_quads {
+        if quad.predicate.as_str() == VERIFIED_ISSUER {
+            return Err(Error::Excluded(
+                "credential verifiedIssuer assertion".into(),
+            ));
+        }
+        if quad.graph_name != GraphName::DefaultGraph {
+            return Err(Error::Unsupported("credential named graph".into()));
+        }
+        let terms = [
+            Term::from(quad.subject.clone()),
+            Term::NamedNode(quad.predicate.clone()),
+            quad.object.clone(),
+        ];
+        for (position, term) in terms.iter().enumerate() {
+            let lexical = match term {
+                Term::NamedNode(n) => n.as_str(),
+                Term::BlankNode(n) => n.as_str(),
+                Term::Literal(l) => l.value(),
+                Term::Triple(_) => return Err(Error::Excluded("triple term".into())),
+            };
+            let capacity = if position < 2 {
+                RESOURCE_CAPACITY
+            } else {
+                LEXICAL_CAPACITY
+            };
+            if lexical.len() > capacity {
+                return Err(Error::Capacity("opened lexical bytes".into()));
+            }
+        }
+        let encoded = suite::quad_cells(&quad, scope).map_err(suite_error)?;
+        quads.push([
+            cell(encoded[0].clone()),
+            cell(encoded[1].clone()),
+            cell(encoded[2].clone()),
+            Cell::default(),
+        ]);
+    }
+    Ok(CredentialCells { quads })
+}
+
+pub(crate) fn vc_subject(quads: &[Quad]) -> Result<oxrdf::NamedOrBlankNode, Error> {
+    let mut roots = quads.iter().filter(|q| {
+        q.predicate == oxrdf::vocab::rdf::TYPE
+            && q.object
+                == Term::NamedNode(oxrdf::NamedNode::new_unchecked(
+                    "https://www.w3.org/2018/credentials#VerifiableCredential",
+                ))
+    });
+    match (roots.next(), roots.next()) {
+        (Some(root), None) => Ok(root.subject.clone()),
+        _ => Err(Error::Invalid("credential root cardinality".into())),
+    }
+}
+
+pub(crate) fn property(
+    quads: &[Quad],
+    subject: &oxrdf::NamedOrBlankNode,
+    predicate: &str,
+) -> Result<Option<Term>, Error> {
+    let mut values = quads
+        .iter()
+        .filter(|q| &q.subject == subject && q.predicate.as_str() == predicate);
+    match (values.next(), values.next()) {
+        (value, None) => Ok(value.map(|q| q.object.clone())),
+        _ => Err(Error::Invalid("property cardinality".into())),
+    }
+}
+
+pub(crate) fn credential_issuer(quads: &[Quad]) -> Result<oxrdf::NamedNode, Error> {
+    let subject = vc_subject(quads)?;
+    if quads.iter().any(|q| !q.graph_name.is_default_graph()) {
+        return Err(Error::Unsupported("credential named graph".into()));
+    }
+    if quads
+        .iter()
+        .any(|q| q.predicate.as_str() == VERIFIED_ISSUER)
+    {
+        return Err(Error::Excluded(
+            "credential verifiedIssuer assertion".into(),
+        ));
+    }
+    // Whole coverage permits several subjects. Only the root can supply them.
+    if !quads.iter().any(|q| {
+        q.subject == subject
+            && q.predicate.as_str() == "https://www.w3.org/2018/credentials#credentialSubject"
+    }) {
+        return Err(Error::Invalid(
+            "credentialSubject absent on credential root".into(),
+        ));
+    }
+    match property(
+        quads,
+        &subject,
+        "https://www.w3.org/2018/credentials#issuer",
+    ) {
+        Ok(Some(Term::NamedNode(issuer))) => Ok(issuer),
+        _ => Err(Error::Invalid(
+            "credential issuer cardinality or kind".into(),
+        )),
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static TRUST_MEMBER_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -351,7 +428,8 @@ pub fn assemble_dataset(
     }
     let predicate =
         SuiteEncoder.encode(&oxrdf::NamedNode::new_unchecked(VERIFIED_ISSUER).into())?;
-    let issuer_graph = SuiteEncoder.encode(&oxrdf::NamedNode::new_unchecked(VERIFIED_ISSUERS).into())?;
+    let issuer_graph =
+        SuiteEncoder.encode(&oxrdf::NamedNode::new_unchecked(VERIFIED_ISSUERS).into())?;
     let mut quads = vec![];
     let mut counts = vec![];
     for (i, (credential, issuer)) in credentials.iter().zip(issuers).enumerate() {
@@ -397,6 +475,55 @@ pub fn assemble_dataset(
     })
 }
 
+/// Check the requested credential limit before comparing credential content.
+pub(crate) fn messages_for_plan(
+    plan: &crate::plan::Plan,
+    credentials: &[Credential],
+) -> Result<Vec<Word>, Error> {
+    if credentials.len() > plan.bounds().credentials as usize {
+        return Err(Error::Capacity("credential dataset".into()));
+    }
+    checked_messages(credentials)
+}
+
+/// One input suite per plan, so every pair compares values of one suite. A
+/// slot is identified by the issuer IRI of its authenticated credential root
+/// and its unsalted content word: the digest of the content value for the
+/// Poseidon2 Merkle suite, SHA-256 of the canonical document for ecdsa-rdfc.
+#[derive(Default)]
+pub(crate) struct CredentialIdentities(BTreeSet<(NamedNode, Word)>);
+
+impl CredentialIdentities {
+    pub(crate) fn insert(&mut self, issuer: NamedNode, content: Word) -> Result<(), Error> {
+        if !self.0.insert((issuer, content)) {
+            return Err(Error::DuplicateCredential);
+        }
+        Ok(())
+    }
+}
+
+/// VCQ-DAT-5 compares the root issuer and the complete graph. Signature,
+/// proof configuration, salt and presentation-local graph names are irrelevant.
+pub(crate) fn distinct_credentials(credentials: &[Credential]) -> Result<(), Error> {
+    if credentials.len() < 2 {
+        return Ok(());
+    }
+    let mut seen = CredentialIdentities::default();
+    for credential in credentials {
+        seen.insert(
+            credential_issuer(&credential.quads()?)?,
+            crate::credential_content::content_value(credential)?.digest()?,
+        )?;
+    }
+    Ok(())
+}
+
+/// The commitment still covers the salted messages in holder order.
+pub(crate) fn checked_messages(credentials: &[Credential]) -> Result<Vec<Word>, Error> {
+    distinct_credentials(credentials)?;
+    signed_messages(credentials)
+}
+
 /// Assemble graph views from signed credentials and verifier-selected trust members.
 /// This host helper checks issuer identity, verification method and signing key.
 /// Other envelope conditions belong to their respective policy consumers.
@@ -411,6 +538,7 @@ pub fn assemble_issuer_dataset(
         .map(trust_member_digest)
         .collect::<Result<Vec<_>, _>>()?;
     canonical_set_root(&members)?;
+    distinct_credentials(credentials)?;
     let mut opened = Vec::with_capacity(credentials.len());
     let mut issuers = Vec::with_capacity(credentials.len());
     for (index, credential) in credentials.iter().enumerate() {
@@ -423,14 +551,55 @@ pub fn assemble_issuer_dataset(
     assemble_dataset(&opened, &issuers, request_digest)
 }
 
-/// Salted commitment to the ordered, authenticated suite messages.
+/// Salted commitment to the ordered suite messages. This low-level encoding
+/// does not admit credentials or assign graphs.
 pub fn dataset_commitment(credentials: &[Credential], salt: Word) -> Result<Word, Error> {
-    let mut bytes = DATASET_DOMAIN.to_vec();
-    bytes.extend(salt);
-    for credential in credentials {
-        bytes.extend(suite::field_bytes(credential.signed_message()?));
+    dataset_commitment_with(credentials, salt, Default::default())
+}
+
+/// Salted commitment in the given configuration. This low-level encoding does
+/// not admit credentials or assign graphs.
+pub fn dataset_commitment_with(
+    credentials: &[Credential],
+    salt: Word,
+    hash: crate::plan::CommitmentHash,
+) -> Result<Word, Error> {
+    hash.commit(&signed_messages(credentials)?, salt)
+}
+
+fn signed_messages(credentials: &[Credential]) -> Result<Vec<Word>, Error> {
+    credentials
+        .iter()
+        .map(|c| c.signed_message().map(suite::field_bytes))
+        .collect()
+}
+
+/// Leading domain of the Poseidon2 dataset commitment, in the suite's tag style.
+pub const POSEIDON2_DATASET_DOMAIN: u64 = u64::from_be_bytes(*b"NQP2DSET");
+
+/// `P(domain, salt mod r, m_0, ..., m_{n-1})` over canonical message words.
+/// The sponge length separates message counts; the domain separates every other use.
+pub(crate) fn poseidon2_commitment(messages: &[Word], salt: Word) -> Result<Word, Error> {
+    let [hi, lo] =
+        [&salt[..16], &salt[16..]].map(|b| Fr::from(u128::from_be_bytes(b.try_into().unwrap())));
+    let mut inputs = vec![
+        Fr::from(POSEIDON2_DATASET_DOMAIN),
+        hi * Fr::from(1u128 << 64) * Fr::from(1u128 << 64) + lo,
+    ];
+    for &message in messages {
+        inputs.push(field(message)?);
     }
-    Ok(Sha256::digest(bytes).into())
+    Ok(suite::field_bytes(sparq_zk::poseidon2::hash(&inputs)))
+}
+
+pub(crate) fn commit_messages(messages: &[Word], salt: Word) -> Word {
+    let mut hash = Sha256::new();
+    hash.update(DATASET_DOMAIN);
+    hash.update(salt);
+    for message in messages {
+        hash.update(message);
+    }
+    hash.finalize().into()
 }
 
 pub(crate) fn field(word: Word) -> Result<Fr, Error> {

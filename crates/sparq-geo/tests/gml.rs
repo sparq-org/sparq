@@ -672,6 +672,22 @@ fn empty_gml_lexical_form_is_empty_geometry() {
     }
 }
 
+#[test]
+fn typed_empty_gml_matches_wkt_with_the_declared_crs() {
+    for (tag, wkt_type) in [("Point", "POINT"), ("LineString", "LINESTRING")] {
+        let gml =
+            format!("<gml:{tag} srsName=\"EPSG:4326\"><gml:posList> </gml:posList></gml:{tag}>");
+        let wkt = format!("<{}> {wkt_type} EMPTY", vocab::EPSG_4326);
+        let geometry = parse_gml_literal(&gml).unwrap();
+        let metadata = geometry.metadata();
+        assert_eq!(geometry, parse_wkt_literal(&wkt).unwrap());
+        assert!(metadata.is_empty);
+        assert_eq!(metadata.dimension, None);
+        assert_eq!(metadata.coordinate_dimension, None);
+        assert_eq!(metadata.spatial_dimension, None);
+    }
+}
+
 /// A member-less GML aggregate element is the empty geometry, not a parse error.
 #[test]
 fn member_less_gml_aggregates_are_empty() {

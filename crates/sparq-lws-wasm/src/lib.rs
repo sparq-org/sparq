@@ -329,7 +329,8 @@ mod wasm {
         for pair in headers.chunks_exact(2) {
             let name = HeaderName::from_bytes(pair[0].as_bytes())
                 .map_err(|error| format!("invalid header name {:?}: {}", pair[0], error))?;
-            let value = HeaderValue::from_str(&pair[1])
+            // Opaque field values (e.g. entity tags) can contain non-ASCII bytes.
+            let value = HeaderValue::from_bytes(pair[1].as_bytes())
                 .map_err(|error| format!("invalid value for header {}: {}", pair[0], error))?;
             request.headers_mut().append(name, value);
         }

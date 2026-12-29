@@ -11,8 +11,8 @@
 //! - `rows_on` — evaluated through `query()` (string path → `PreparedQuery::parse`
 //!   → REWRITTEN), i.e. exactly what production runs;
 //! - `rows_off` — the SAME query fed as RAW `spargebra` algebra through
-//!   `PreparedQuery::from` (which does NOT rewrite): the un-rewritten baseline
-//!   (the literal "pass on vs off");
+//!   `PreparedQuery::from` with a capacity budget to disable execution-time
+//!   filter substitution as well;
 //! - `rows_oracle` — an INDEPENDENT hand-written equivalent query (constant
 //!   inlined / explicit `MINUS`) that shares no code with the rewrite.
 //!
@@ -25,7 +25,9 @@
 
 use sparq_core::Graph;
 use sparq_engine::rewrite::rewrite_query;
-use sparq_engine::{explain, query, query_prepared, PreparedQuery};
+use sparq_engine::{
+    explain, query, query_prepared, PreparedQuery, QueryBudget, QueryFailure, QueryResult,
+};
 use spargebra::algebra::GraphPattern;
 use spargebra::{Query, SparqlParser};
 
@@ -73,13 +75,32 @@ fn bag_of(r: &sparq_engine::QueryResult) -> Vec<Vec<(String, String)>> {
     bag
 }
 
-/// The un-rewritten baseline: parse to RAW algebra and evaluate it verbatim
-/// through `PreparedQuery::from` (which does NOT rewrite).
-fn result_bag_raw(g: &Graph, q: &str) -> Vec<Vec<(String, String)>> {
+/// Raw algebra bypasses the parser rewrite. Strict capacity also keeps
+/// the executor from substituting away a checked FILTER operand.
+fn raw_result(g: &Graph, q: &str) -> Result<QueryResult, QueryFailure> {
     let raw = SparqlParser::new().parse_query(q).unwrap();
     let prepared = PreparedQuery::from(raw);
-    let r = query_prepared(g, &prepared).unwrap();
-    bag_of(&r)
+    let budget = QueryBudget {
+        strict_numeric_capacity: true,
+        ..Default::default()
+    };
+    sparq_engine::query_prepared_with_budget_detailed(g, &prepared, &budget)
+}
+
+fn result_bag_raw(g: &Graph, q: &str) -> Vec<Vec<(String, String)>> {
+    bag_of(&raw_result(g, q).unwrap())
+}
+
+#[test]
+fn raw_oracle_evaluates_the_operand_an_iri_rewrite_would_skip() {
+    let data = format!(r#"{PFX} ex:s ex:p "9223372036854775808"^^xsd:integer ."#);
+    let g = Graph::load_str(&data, "turtle").unwrap();
+    let q = format!("{PFX} SELECT ?s WHERE {{ ?s ex:p ?v FILTER(?v = ex:missing) }}");
+    assert!(result_bag(&g, &q).is_empty());
+    assert_eq!(
+        raw_result(&g, &q).unwrap_err(),
+        QueryFailure::Capacity(sparq_engine::EvaluationCapacity::NumericRepresentation),
+    );
 }
 
 fn pattern_dbg(q: &Query) -> String {
@@ -397,6 +418,50 @@ fn rewritten_filters_preserve_capacity_across_result_apis() {
             }
         }
     }
+}
+
+#[test]
+fn transformed_preparation_keeps_capacity_plan_after_rewrite() {
+    let g = load(
+        "<http://ex/s> <http://ex/p> \"9223372036854775808\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+    );
+    let sparql = format!("{PFX} SELECT ?s {{ ?s ex:p ?v FILTER(?v = ex:missing) }}");
+    let prepared = PreparedQuery::parse_with_transform(&sparql, std::convert::identity).unwrap();
+    assert_eq!(
+        prepared.query(),
+        PreparedQuery::parse(&sparql).unwrap().query()
+    );
+    assert!(query_prepared(&g, &prepared).unwrap().rows.is_empty());
+    let budget = sparq_engine::QueryBudget {
+        strict_numeric_capacity: true,
+        ..sparq_engine::QueryBudget::unlimited()
+    };
+    assert_eq!(
+        sparq_engine::query_prepared_with_budget_detailed(&g, &prepared, &budget).unwrap_err(),
+        sparq_engine::QueryFailure::Capacity(
+            sparq_engine::EvaluationCapacity::NumericRepresentation
+        ),
+    );
+}
+
+#[cfg(feature = "params")]
+#[test]
+fn transformed_binding_uses_variables_from_the_parsed_query() {
+    let g = load("<http://ex/s> <http://ex/p> <http://ex/expected> .");
+    let sparql = format!("{PFX} SELECT ?s {{ ?s ex:p ?v FILTER(?v = ex:expected) }}");
+    let prepared = PreparedQuery::parse_with_transform(&sparql, std::convert::identity).unwrap();
+    let bind_iri = |iri| {
+        prepared
+            .bind("v", oxrdf::NamedNode::new(iri).unwrap().into())
+            .unwrap()
+    };
+    let matching = bind_iri("http://ex/expected");
+    let nonmatching = bind_iri("http://ex/other");
+    assert_eq!(
+        bag_of(&query_prepared(&g, &matching).unwrap()),
+        vec![vec![("s".to_string(), "<http://ex/s>".to_string())]]
+    );
+    assert!(query_prepared(&g, &nonmatching).unwrap().rows.is_empty());
 }
 
 #[cfg(feature = "params")]

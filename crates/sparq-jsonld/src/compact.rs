@@ -1932,6 +1932,61 @@ mod tests {
         assert_eq!(ROOT_CACHE.with(|cache| cache.borrow().hits), 0);
     }
 
+    fn compact_type_scoped_id_maps(aliases: Vec<&'static str>) -> Result<Json, JsonLdError> {
+        struct Loader(RefCell<std::vec::IntoIter<&'static str>>);
+        impl DocumentLoader for Loader {
+            fn load_document(&self, url: &str) -> Result<crate::RemoteDocument, JsonLdError> {
+                assert_eq!(url, "https://ex/ctx");
+                let Some(alias) = self.0.borrow_mut().next() else {
+                    return NoopLoader.load_document(url);
+                };
+                Ok(crate::RemoteDocument::new(
+                    format!(r#"{{"@context":{{"{alias}":"https://ex/name"}}}}"#),
+                    url,
+                ))
+            }
+        }
+        let ctx = Json::parse(
+            r#"{
+                "A":{"@id":"https://ex/A","@context":{}},
+                "B":{"@id":"https://ex/B","@context":{}},
+                "p":{"@id":"https://ex/p","@container":"@id","@context":"https://ex/ctx"}
+            }"#,
+        )
+        .unwrap();
+        let doc = Json::parse(
+            r#"[
+                {"@type":["https://ex/A"],"https://ex/p":[{"@id":"https://ex/a","https://ex/name":[{"@value":"Ada"}]}]},
+                {"@type":["https://ex/A"],"https://ex/p":[{"@id":"https://ex/c","https://ex/name":[{"@value":"Cam"}]}]},
+                {"@type":["https://ex/B"],"https://ex/p":[{"@id":"https://ex/b","https://ex/name":[{"@value":"Bob"}]}]}
+            ]"#,
+        )
+        .unwrap();
+        let loader = Loader(RefCell::new(aliases.into_iter()));
+        compact_expanded(&doc, &ctx, &JsonLdOptions::default(), &loader)
+    }
+
+    #[test]
+    fn distinct_type_scopes_revert_before_loading_id_map_contexts() {
+        // Validation sees n1. Both A nodes share a map context. B has its own.
+        let out = compact_type_scoped_id_maps(vec!["n1", "n2", "n3"]).unwrap();
+        let expected = Json::parse(
+            r#"[
+                {"@type":"A","p":{"https://ex/a":{"n2":"Ada"}}},
+                {"@type":"A","p":{"https://ex/c":{"n2":"Cam"}}},
+                {"@type":"B","p":{"https://ex/b":{"n3":"Bob"}}}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(out.get("@graph"), Some(&expected));
+    }
+
+    #[test]
+    fn distinct_type_scopes_propagate_id_map_loader_errors() {
+        let err = compact_type_scoped_id_maps(vec!["n1", "n2"]).unwrap_err();
+        assert_eq!(err.code(), E::LoadingRemoteContextFailed);
+    }
+
     // The cached root context outlives each call, so its IRI memo must stay bounded
     // however many distinct node ids pass through it.
     #[test]
@@ -2367,6 +2422,41 @@ mod tests {
         let doc = Json::parse(&format!("[{}]", nodes.join(","))).unwrap();
         let err = compact_expanded(&doc, &ctx, &JsonLdOptions::default(), &NoopLoader).unwrap_err();
         assert_eq!(err.code(), E::ContextOverflow);
+    }
+
+    #[test]
+    fn distinct_type_reversions_count_toward_the_compaction_work_limit() {
+        // Each type and the reversion for its child occupy two memo entries.
+        // After 128 pairs the last type has to be rebuilt on each occurrence.
+        let mut ctx = Json::obj();
+        let mut nodes = Vec::new();
+        let template =
+            Json::parse(r#"{"https://ex/p":[{"https://ex/name":[{"@value":"Ada"}]}]}"#).unwrap();
+        for i in 0..=128 {
+            let mut term = Json::obj();
+            let iri = Json::Str(format!("https://ex/T{i}"));
+            term.set("@id", iri.clone());
+            term.set("@context", Json::obj());
+            ctx.set(&format!("T{i}"), term);
+            let mut node = template.clone();
+            node.set("@type", Json::Arr(vec![iri]));
+            nodes.push(node);
+        }
+        let repeat = |index: usize| {
+            let mut doc = nodes.clone();
+            doc.extend(std::iter::repeat_n(nodes[index].clone(), 800));
+            compact_expanded(
+                &Json::Arr(doc),
+                &ctx,
+                &JsonLdOptions::default(),
+                &NoopLoader,
+            )
+        };
+        repeat(127).unwrap();
+        assert_eq!(
+            repeat(128).err().map(|e| e.code()),
+            Some(E::ContextOverflow)
+        );
     }
 
     // Rebuilding derived contexts past the cache cap shares one work budget per call.

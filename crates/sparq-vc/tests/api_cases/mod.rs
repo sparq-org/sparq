@@ -191,6 +191,68 @@ async fn suite_presentation_requests_verify_all_proofs() {
 }
 
 #[tokio::test]
+async fn presentation_domain_options_match_the_signed_set() {
+    let app = app();
+    let signer = TestSigner::new();
+    let mut vp = presentation();
+    let mut proof = signer.proof("authentication");
+    proof["challenge"] = CHALLENGE.into();
+    proof["domain"] = json!([DOMAIN, "other.example"]);
+    vp["proof"] = signer.sign(&vp, proof);
+    for (domain, error) in [
+        (json!(["other.example", DOMAIN]), None),
+        (
+            json!(DOMAIN),
+            Some("proof does not match requested options"),
+        ),
+        (
+            json!([DOMAIN, "extra.example"]),
+            Some("proof does not match requested options"),
+        ),
+        (
+            json!([]),
+            Some("domain must be a string or a nonempty set of strings"),
+        ),
+        (
+            json!([DOMAIN, false]),
+            Some("domain must be a string or a nonempty set of strings"),
+        ),
+    ] {
+        let (status, body) = post(
+            &app,
+            "/presentations/verify",
+            json!({"verifiablePresentation":vp,"options":{"domain":domain,"challenge":CHALLENGE}}),
+        )
+        .await;
+        if let Some(error) = error {
+            rejected(status, &body);
+            assert_eq!(body["message"], error);
+        } else {
+            accepted(status, &body);
+        }
+    }
+
+    let mut single = signer.presentation(presentation());
+    let (status, body) = post(
+        &app,
+        "/presentations/verify",
+        json!({"verifiablePresentation":single,"options":{"domain":[DOMAIN],"challenge":CHALLENGE}}),
+    )
+    .await;
+    accepted(status, &body);
+
+    single["proof"]["domain"] = json!([DOMAIN, "extra.example"]);
+    let (status, body) = post(
+        &app,
+        "/presentations/verify",
+        json!({"verifiablePresentation":single,"options":{"domain":[DOMAIN,"extra.example"],"challenge":CHALLENGE}}),
+    )
+    .await;
+    rejected(status, &body);
+    assert_eq!(body["message"], "proof verification failed");
+}
+
+#[tokio::test]
 async fn suite_presentation_model_inputs() {
     let app = app();
     let signer = TestSigner::new();
@@ -701,7 +763,8 @@ async fn held_resources_check_every_cached_document_and_digest() {
                     "sha384-{}",
                     STANDARD.encode(Sha384::digest(bytes.as_bytes()))
                 ),
-                format!("sha384-{}", STANDARD.encode([0; 48])),
+                // Wrong SHA-384 digest from the pinned VC Data Model suite.
+                "sha384-_rCVIV7fSXXTNIvpiq26jRDyj8JG8TDjij-tD0ewLk4JpnXEz6a5AeeY_1qQ0d0P".into(),
                 "relatedResource digestSRI mismatch for held resource",
             ),
             (
@@ -840,6 +903,175 @@ async fn github_context_bytes_match_the_suite_digests_and_preserve_jsonld() {
     vp["verifiableCredential"] = json!([vc]);
     let (status, body) = verify_vp(&reformatted_app, signer.presentation(vp)).await;
     accepted(status, &body);
+}
+
+#[tokio::test]
+async fn related_resource_sri_preserves_algorithm_case_alphabet_and_padding() {
+    use base64::engine::general_purpose::URL_SAFE;
+
+    let app = app();
+    let id = "https://www.w3.org/ns/credentials/v2";
+    let documents = context_documents();
+    let bytes = documents[id].as_bytes();
+    for padded in [
+        format!("sha256-{}", STANDARD.encode(Sha256::digest(bytes))),
+        format!("sha512-{}", STANDARD.encode(Sha512::digest(bytes))),
+        format!("sHa256-{}", STANDARD.encode(Sha256::digest(bytes))),
+        format!("SHA384-{}", STANDARD.encode(Sha384::digest(bytes))),
+        format!("shA512-{}", STANDARD.encode(Sha512::digest(bytes))),
+        format!("sha256-{}", URL_SAFE.encode(Sha256::digest(bytes))),
+        format!("sha384-{}", URL_SAFE.encode(Sha384::digest(bytes))),
+        format!("sha512-{}", URL_SAFE.encode(Sha512::digest(bytes))),
+    ] {
+        let unpadded = padded.trim_end_matches('=');
+        let mut input = credential();
+        for digest in [json!(padded), json!(unpadded), json!([padded, unpadded])] {
+            input["relatedResource"] = json!({"id":id, "digestSRI":digest});
+            let signed = issue(&app, input.clone()).await;
+            assert_eq!(signed["relatedResource"], input["relatedResource"]);
+            let (status, body) = post(
+                &app,
+                "/credentials/verify",
+                json!({"verifiableCredential":signed}),
+            )
+            .await;
+            accepted(status, &body);
+        }
+
+        for malformed in [format!("{padded}="), unpadded[..unpadded.len() - 2].into()] {
+            input["relatedResource"]["digestSRI"] = malformed.into();
+            let (status, body) =
+                post(&app, "/credentials/issue", json!({"credential":input})).await;
+            rejected(status, &body);
+            assert_eq!(body["message"], "invalid relatedResource digestSRI");
+        }
+    }
+}
+
+#[tokio::test]
+async fn related_resource_sha3_multihashes_check_held_bytes() {
+    let app = app();
+    let id = "https://www.w3.org/ns/credentials/v2";
+    let mut changed_contexts = context_documents();
+    changed_contexts.get_mut(id).unwrap().push('\n');
+    let changed_app = router(Service::new(
+        &[1; 32],
+        OfflineContexts::from_documents(changed_contexts).unwrap(),
+    ));
+
+    // Independent SHA-3 digests of the checked-in credentials-v2 context.
+    for (code, digest) in [
+        (
+            0x16,
+            "2a8b5cf27989b744186ea1116444575f3a6b429294bc6fe42b72b2534e4c43a5",
+        ),
+        (
+            0x15,
+            "e1b6395adb97f7909919c919fa8aeda06b87e3c82a1fb60078f1a77427cd2522b7dafcb34772087e42cde07a8c812470",
+        ),
+    ] {
+        let digest = hex::decode(digest).unwrap();
+        let mut multihash = vec![code, digest.len() as u8];
+        multihash.extend(digest);
+        for encoded in [
+            format!("u{}", URL_SAFE_NO_PAD.encode(&multihash)),
+            format!("z{}", bs58::encode(&multihash).into_string()),
+        ] {
+            let mut input = credential();
+            input["relatedResource"] = json!({"id":id, "digestMultibase":encoded});
+            let signed = issue(&app, input.clone()).await;
+            assert_eq!(signed["relatedResource"], input["relatedResource"]);
+            let verification = json!({"verifiableCredential":signed});
+            let (status, body) = post(&app, "/credentials/verify", verification.clone()).await;
+            accepted(status, &body);
+
+            for (path, request) in [
+                ("/credentials/issue", json!({"credential":input})),
+                ("/credentials/verify", verification),
+            ] {
+                let (status, body) = post(&changed_app, path, request).await;
+                rejected(status, &body);
+                assert_eq!(
+                    body["message"],
+                    "relatedResource digestMultibase mismatch for held resource"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn related_resource_digest_sets_and_multihashes_are_preserved() {
+    let app = app();
+    let id = "https://www.w3.org/ns/credentials/v2";
+    let documents = context_documents();
+    let bytes = documents[id].as_bytes();
+    let mut sha384_multihash = vec![0x20, 48];
+    sha384_multihash.extend(Sha384::digest(bytes));
+    let mut sha512_multihash = vec![0x13, 64];
+    sha512_multihash.extend(Sha512::digest(bytes));
+    let descriptor = json!({
+        "id": id,
+        "mediaType": "application/ld+json",
+        "digestSRI": [
+            format!("sha256-{}", STANDARD.encode(Sha256::digest(bytes))),
+            format!("sha384-{}", STANDARD.encode(Sha384::digest(bytes)))
+        ],
+        "digestMultibase": [
+            "uEiBZlVztZpfWHgPyslVv6-UwirFoQoRvW1htfx963sknNA",
+            format!("z{}", bs58::encode(&sha384_multihash).into_string()),
+            format!("u{}", URL_SAFE_NO_PAD.encode(&sha512_multihash))
+        ]
+    });
+    for id in [id, "https://unavailable.example/resource"] {
+        let mut input = credential();
+        input["relatedResource"] = descriptor.clone();
+        input["relatedResource"]["id"] = id.into();
+        let signed = issue(&app, input.clone()).await;
+        assert_eq!(signed["relatedResource"], input["relatedResource"]);
+        let (status, body) = post(
+            &app,
+            "/credentials/verify",
+            json!({"verifiableCredential":signed}),
+        )
+        .await;
+        accepted(status, &body);
+    }
+
+    let mut input = credential();
+    input["relatedResource"] = descriptor;
+    let issued = issue(&app, input.clone()).await;
+    sha512_multihash[2] ^= 1;
+    let wrong_hash = format!("u{}", URL_SAFE_NO_PAD.encode(&sha512_multihash));
+    for (path, field, mut document) in [
+        ("/credentials/issue", "credential", input.clone()),
+        ("/credentials/verify", "verifiableCredential", issued),
+    ] {
+        document["relatedResource"]["digestMultibase"][2] = wrong_hash.clone().into();
+        let (status, body) = post(&app, path, json!({field:document})).await;
+        rejected(status, &body);
+        assert_eq!(
+            body["message"],
+            "relatedResource digestMultibase mismatch for held resource"
+        );
+    }
+
+    for (index, invalid) in [(0, 0x11), (1, 63)] {
+        let mut malformed = sha512_multihash.clone();
+        malformed[index] = invalid;
+        input["relatedResource"]["digestMultibase"][2] =
+            format!("u{}", URL_SAFE_NO_PAD.encode(malformed)).into();
+        let (status, body) = post(&app, "/credentials/issue", json!({"credential":input})).await;
+        rejected(status, &body);
+        assert_eq!(body["message"], "invalid relatedResource digestMultibase");
+    }
+
+    for invalid in [json!([]), json!(["z".to_owned() + &"1".repeat(92)])] {
+        input["relatedResource"]["digestMultibase"] = invalid;
+        let (status, body) = post(&app, "/credentials/issue", json!({"credential":input})).await;
+        rejected(status, &body);
+        assert_eq!(body["message"], "invalid relatedResource digestMultibase");
+    }
 }
 
 #[tokio::test]

@@ -2,12 +2,13 @@
 //! emits [`ValidationResult`]s via direct graph scans (no SPARQL round-trip).
 
 use crate::model::{
-    sh, Component, ComponentDef, ComponentMeta, PreparedComponentValidator, ShapesModel, Target,
+    sh, Component, ComponentDef, ComponentMeta, PreparedComponentValidator, Shape, ShapesModel,
+    SparqlConstraint, Target,
 };
 use crate::path::{Path, PathIds};
-use crate::report::{ShapeDiagnostic, ValidationResult};
-use crate::sparql::{ComponentResultFields, PreparedValidator};
-use crate::view::GraphView;
+use crate::report::{SeverityPolicy, ShapeDiagnostic, ValidationResult};
+use crate::sparql::{PreparedSparql, PreparedValidator, SparqlBatch};
+use crate::view::{GraphView, PredicateRanges};
 use oxrdf::{Literal, Term};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{is_inline, split_lang_dir, Id, TermParts};
@@ -16,6 +17,7 @@ use sparq_core::temporal::ExactTemporal;
 use sparq_core::Graph;
 use sparq_substrate::numeric::{cmp_decimal_parts, parse_xsd_f32};
 use std::borrow::Cow;
+use std::cell::{Cell, OnceCell};
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -28,10 +30,8 @@ const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 const RDF_REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
 
 #[cfg(test)]
-use std::cell::Cell;
-#[cfg(test)]
 thread_local! {
-    /// (sq-7d3dj.33.1) Test-only: when set, `prime_sparql_batch` skips
+    /// (sq-7d3dj.33.1) Test-only: when set, `batch_query` skips
     /// priming so `validate` takes the per-focus path — lets the in-crate
     /// differential test diff the batched report against the per-focus one.
     static FORCE_NO_BATCH: Cell<bool> = const { Cell::new(false) };
@@ -46,6 +46,15 @@ thread_local! {
     /// the fast path actually FIRED (non-vacuity — with a never-firing fast path
     /// the report diff would be trivially, meaninglessly equal).
     static IDFAST_WALKS: Cell<u64> = const { Cell::new(0) };
+    /// Dictionary lookups required because a validation frame had no focus id hint.
+    static FOCUS_LOOKUPS: Cell<u64> = const { Cell::new(0) };
+    /// Test-only: replaces [`NATIVE_DEPTH`].
+    static FORCE_NATIVE_DEPTH: Cell<Option<usize>> = const { Cell::new(None) };
+    /// Property visits that enter the recursion guard.
+    static PROPERTY_FRAMES: Cell<usize> = const { Cell::new(0) };
+    /// Predicate sets retained across focus nodes by the last validation.
+    static CLOSED_CACHE_ENTRIES: Cell<usize> = const { Cell::new(0) };
+    static CLOSED_BASE_BUILDS: Cell<usize> = const { Cell::new(0) };
     /// (sq-j9hls) Test-only: counts the id-level checks taken by the
     /// EXTENDED surfaces (sh:class / comparand paths / sh:closed / focus-target
     /// enumeration / sh:hasValue / sh:in / sh:uniqueLang) — the same non-vacuity
@@ -105,34 +114,45 @@ pub(crate) fn with_id_fastpath_disabled<R>(f: impl FnOnce() -> R) -> R {
 /// deduplicated: the SHACL test suite expects one result per constraint-component
 /// OCCURRENCE (e.g. two sh:class violations on one value) and per traversal route
 /// (a nested shape reached through two parents reports twice). Duplicate focus
-/// nodes from overlapping targets ARE collapsed (in `focus_nodes`).
+/// nodes from overlapping targets ARE collapsed (in `select_targets`).
 pub(crate) fn validate_graph(
     data: &Graph,
     shapes: &ShapesModel,
+    severity: SeverityPolicy,
 ) -> (Vec<ValidationResult>, Vec<ShapeDiagnostic>) {
-    let mut v = Validator::new(data, shapes);
+    let mut v = Validator::new(data, shapes, severity);
     let mut out = Vec::new();
     for &sid in &shapes.targeted {
         // (sq-7d3dj.33.1) Enumerate this shape's focus nodes ONCE, then
-        // batch-evaluate its `sh:sparql` constraints over the whole focus set in a
-        // single query each (instead of re-running the full query per focus node —
-        // the O(N_focus × full-query) quadratic root cause). `validate_shape` then
-        // drains the primed per-focus results; a non-batchable constraint or a
-        // nested/data-graph focus falls back to the per-focus path unchanged.
-        let foci = v.focus_nodes(sid);
-        v.prime_sparql_batch(sid, &foci);
-        // (sq-7d3dj.33.5) If the shape has a SPARQL node expression
-        // (`sh:values [ sh:select … ]` / `[ sh:sparqlExpr … ]`), batch-evaluate it
-        // over ALL focus nodes in one query execution and cache the result map so
-        // `validate_shape` drains it per focus instead of re-running per focus node.
-        if let Some(idx) = v.shapes.shapes[sid].value_expr {
-            let data = v.data.graph();
-            let map = v.shapes.select_exprs[idx].eval_batch(data, &foci);
-            v.node_expr_cache = Some((sid, map));
+        // prepare its indexed or grouped `sh:sparql` plan for the focus walk.
+        // Non-batchable constraints and uncovered foci use individual queries.
+        let targets = v.select_targets(sid);
+        if let Targets::Indexed(ids) = &targets {
+            if v.validate_indexed_select(sid, ids, &mut out)
+                || v.validate_indexed_core(sid, ids, &mut out)
+            {
+                continue;
+            }
         }
-        for focus in &foci {
-            v.validate_shape(sid, focus, &mut out);
+        let (foci, ids) = targets.materialize(&v.data);
+        let shape = &shapes.shapes[sid];
+        v.ranges = PredicateRanges::new(data, foci.len());
+        if !v.has_shape_conditions(sid) {
+            v.prime_sparql_batch(sid, &foci);
+            // Batch SPARQL value expressions over the same unconditional focus set.
+            if let Some(idx) = shape.value_expr {
+                let data = v.data.graph();
+                let map = shapes.select_exprs[idx].eval_batch(data, &foci);
+                v.node_expr_cache = Some((sid, map));
+            }
         }
+        v.single_focus = foci.len() == 1;
+        for (i, focus) in foci.iter().enumerate() {
+            let hint = ids.get(i).copied().map(Some);
+            v.validate_shape_at(sid, focus, hint, &mut out);
+        }
+        v.single_focus = false;
+        v.ranges = PredicateRanges::new(data, 0);
         v.sparql_batch.clear();
         v.node_expr_cache = None;
     }
@@ -141,6 +161,8 @@ pub(crate) fn validate_graph(
     // Unlike the shapes-graph targets above this is discovered per-data-graph, so
     // it is handled here rather than as a per-shape `Target`.
     v.validate_data_shape_targets(shapes, &mut out);
+    #[cfg(test)]
+    CLOSED_CACHE_ENTRIES.with(|n| n.set(v.closed.len()));
     (out, v.diagnostics)
 }
 
@@ -150,8 +172,12 @@ pub(crate) fn validate_graph(
 /// enumeration the real validation walk uses (plus the `sh:shape` data-graph
 /// targets), so it stays in lock-step with validation, including the SHACL-1.2
 /// data-dependent targets (`sh:targetWhere` / SPARQL-valued `sh:targetNode`).
-pub(crate) fn count_focus_nodes(data: &Graph, shapes: &ShapesModel) -> usize {
-    let mut v = Validator::new(data, shapes);
+pub(crate) fn count_focus_nodes(
+    data: &Graph,
+    shapes: &ShapesModel,
+    severity: SeverityPolicy,
+) -> usize {
+    let mut v = Validator::new(data, shapes, severity);
     let mut all: Vec<Term> = Vec::new();
     for &sid in &shapes.targeted {
         all.extend(v.focus_nodes(sid));
@@ -168,29 +194,174 @@ pub(crate) fn count_focus_nodes(data: &Graph, shapes: &ShapesModel) -> usize {
 
 /// (sq-d1dw, `shacl-af`) True iff `node` conforms to the shape `sid`
 /// over `data` — i.e. validating `node` against that shape (as a standalone
-/// focus node, ignoring the shape's own targets) produces no results. The
-/// SHACL-AF rules module uses this to evaluate `sh:condition` gating: a rule
+/// focus node, ignoring the shape's own targets) produces no disallowed results.
+/// The SHACL-AF rules module uses this to evaluate `sh:condition` gating: a rule
 /// fires for a focus node only when it conforms to every condition shape. Reuses
 /// the full constraint validator (Core + sh:sparql + nested shapes), so a
 /// condition may be any shape. Node expressions also use this validation primitive.
-pub(crate) fn conforms_node(data: &Graph, shapes: &ShapesModel, sid: usize, node: &Term) -> bool {
-    let mut v = Validator::new(data, shapes);
-    v.conforms(node, sid)
+pub(crate) fn conforms_node(
+    data: &Graph,
+    shapes: &ShapesModel,
+    sid: usize,
+    node: &Term,
+    severity: SeverityPolicy,
+) -> bool {
+    struct Leave;
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            NESTED_CHECKS.with(|n| n.set(n.get() - 1));
+        }
+    }
+    let nested = NESTED_CHECKS.with(|n| n.replace(n.get() + 1));
+    let _leave = Leave;
+    let mut v = Validator::new(data, shapes, severity);
+    if nested > 0 {
+        // The checks inside a check share its call stack.
+        v.max_depth = 0;
+    }
+    v.conforms(node, sid) == Conformance::Conforms
 }
 
-/// (sq-7d3dj.33.4) The value nodes of one (shape, focus) validation, in
-/// either representation. The id form comes from the compiled-path walk and lets
-/// the id-capable constraint arms check values without materialising terms;
-/// [`ValueNodes::materialize`] converts in place (order-preserving) the first
-/// time a Term-level arm needs `&[Term]`. Both routes materialise data-graph ids
-/// through the same dictionary, so the representations are interchangeable
-/// term-for-term.
-enum ValueNodes {
+#[cfg(feature = "shacl-af")]
+pub(crate) fn conditions_met(
+    data: &Graph,
+    shapes: &ShapesModel,
+    conditions: &[usize],
+    focus: &Term,
+    severity: SeverityPolicy,
+) -> bool {
+    conditions.is_empty()
+        || Validator::new(data, shapes, severity).meets_conditions(conditions, focus, None)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Conformance {
+    Conforms,
+    Nonconforming,
+    Failed,
+}
+
+/// Check every member so a processing failure surfaces even after the number
+/// of conforming members can no longer change a logical constraint's verdict.
+fn count_conforming(checks: impl Iterator<Item = Conformance>) -> Option<usize> {
+    let mut count = 0;
+    let mut failed = false;
+    for check in checks {
+        match check {
+            Conformance::Conforms => count += 1,
+            Conformance::Nonconforming => {}
+            Conformance::Failed => failed = true,
+        }
+    }
+    (!failed).then_some(count)
+}
+
+/// A single index target is distinct by ID. Unions and computed targets
+/// already require term-level deduplication in first-seen order.
+enum Targets {
+    Indexed(Vec<Id>),
+    Terms(Vec<Term>),
+}
+
+impl Targets {
+    /// Retain aligned IDs for the ordinary walk only if every term round-trips.
+    fn materialize(self, data: &GraphView) -> (Vec<Term>, Vec<Id>) {
+        match self {
+            Self::Terms(terms) => (terms, Vec::new()),
+            Self::Indexed(ids) => {
+                let mut keep_ids = true;
+                let terms: Vec<_> = ids
+                    .iter()
+                    .map(|&id| {
+                        let term = data.term_of(id);
+                        if keep_ids && needs_focus_id_check(&term) && data.id_of(&term) != Some(id)
+                        {
+                            keep_ids = false;
+                        }
+                        term
+                    })
+                    .collect();
+                if keep_ids {
+                    (terms, ids)
+                } else {
+                    (crate::view::dedup(terms), Vec::new())
+                }
+            }
+        }
+    }
+}
+
+/// Materialization can truncate a nested triple term or derive a literal's
+/// datatype from its language and direction. The resulting term may look up
+/// under a different id, or have no id at all.
+fn needs_focus_id_check(term: &Term) -> bool {
+    term.is_triple() || matches!(term, Term::Literal(l) if l.language().is_some())
+}
+
+fn has_value_overrides(shape: &Shape) -> bool {
+    shape.value_expr.is_some()
+        || shape.value_constant.is_some()
+        || shape.default_expr.is_some()
+        || shape.default_constant.is_some()
+}
+
+/// Only ID checks that cannot recurse or signal a processing failure can
+/// omit the property stack frame and its rollback.
+fn is_leaf_id_check(c: &Component) -> bool {
+    matches!(
+        c,
+        Component::MinCount(_)
+            | Component::MaxCount(_)
+            | Component::Datatype(_)
+            | Component::NodeKind(_)
+            | Component::MinLength(_)
+            | Component::MaxLength(_)
+            | Component::Pattern { .. }
+            | Component::Class(_)
+            | Component::ClassIn(_)
+            | Component::Equals(_)
+            | Component::Disjoint(_)
+            | Component::SubsetOf(_)
+            | Component::HasValue(_)
+            | Component::In(_)
+            | Component::UniqueLang
+    )
+}
+
+/// A leaf property only needs the focus when reporting. Siblings share
+/// the same dictionary read.
+#[derive(Clone, Copy)]
+enum Focus<'f> {
+    Known(&'f Term, Option<Id>),
+    Indexed(Id, &'f OnceCell<Term>),
+}
+
+impl<'f> Focus<'f> {
+    fn term(self, g: &GraphView) -> &'f Term {
+        match self {
+            Self::Known(term, _) => term,
+            Self::Indexed(id, term) => term.get_or_init(|| g.term_of(id)),
+        }
+    }
+}
+
+/// A node shape borrows its focus as its sole value. A property shape
+/// starts with path results. The id form comes from the compiled-path walk and lets
+/// the id-capable constraint arms check values without materialising terms.
+/// [`ValueNodes::materialize`] converts ids in order on first use by a term-level arm.
+enum ValueNodes<'f> {
+    Focus(&'f Term),
     Terms(Vec<Term>),
     Ids(Vec<Id>),
 }
 
-impl ValueNodes {
+impl ValueNodes<'_> {
+    fn from_path(path: &PathIds, ranges: &mut PredicateRanges, id: Id) -> Self {
+        #[cfg(test)]
+        IDFAST_WALKS.with(|c| c.set(c.get() + 1));
+        Self::Ids(path.values_ids(ranges, id))
+    }
+
     /// The Term form, converting from ids on first use (then cached in place).
     fn materialize(&mut self, g: &GraphView) -> &[Term] {
         if let ValueNodes::Ids(ids) = self {
@@ -198,6 +369,7 @@ impl ValueNodes {
             *self = ValueNodes::Terms(terms);
         }
         match self {
+            ValueNodes::Focus(f) => std::slice::from_ref(*f),
             ValueNodes::Terms(v) => v,
             ValueNodes::Ids(_) => unreachable!("converted to Terms above"),
         }
@@ -216,16 +388,197 @@ struct ClassClosure {
     set: FxHashSet<Id>,
 }
 
+/// Properties common to every value of this constraint. In ByTypes mode
+/// [`ShapesModel::by_types_nodes`] supplies more.
+fn closed_base<'a>(
+    shapes: &'a ShapesModel,
+    sid: usize,
+    ignored: &'a [Term],
+    by_types: bool,
+) -> Vec<&'a str> {
+    #[cfg(test)]
+    CLOSED_BASE_BUILDS.with(|n| n.set(n.get() + 1));
+    let mut names: Vec<_> = ignored
+        .iter()
+        .filter_map(|t| match t {
+            Term::NamedNode(n) => Some(n.as_str()),
+            _ => None,
+        })
+        .collect();
+    let shape = &shapes.shapes[sid];
+    if by_types {
+        names.push(crate::view::RDF_TYPE);
+    } else {
+        for &child in &shape.property_children {
+            if let Some(Path::Predicate(p)) = &shapes.shapes[child].path {
+                names.push(p);
+            }
+        }
+    }
+    names
+}
+
+/// How many shapes refer to each other on the call stack before
+/// [`Validator::run_frames`] continues with frames on the heap.
+const NATIVE_DEPTH: usize = 8;
+
+/// How many `sh:memberShape` levels keep their `sh:detail` results.
+const MAX_MEMBER_DETAILS: usize = 64;
+
+thread_local! {
+    /// How many [`conforms_node`] calls are active, one inside the other.
+    static NESTED_CHECKS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The (focus, shape) pairs being validated, outermost first.
+#[derive(Default)]
+struct InProgress {
+    pairs: Vec<(Term, usize)>,
+    /// The position of each pair beyond [`Self::SCANNED`], by shape.
+    deep: FxHashMap<usize, FxHashMap<Term, usize>>,
+}
+
+impl InProgress {
+    /// A scan of this many pairs costs no more than a hash lookup.
+    const SCANNED: usize = 32;
+
+    fn position(&self, node: &Term, sid: usize) -> Option<usize> {
+        self.pairs
+            .iter()
+            .take(Self::SCANNED)
+            .position(|(n, s)| *s == sid && n == node)
+            .or_else(|| self.deep.get(&sid)?.get(node).copied())
+    }
+
+    fn push(&mut self, node: Term, sid: usize) {
+        if self.pairs.len() >= Self::SCANNED {
+            let position = self.pairs.len();
+            let by_node = self.deep.entry(sid).or_default();
+            by_node.insert(node.clone(), position);
+        }
+        self.pairs.push((node, sid));
+    }
+
+    fn pop(&mut self) {
+        let Some((node, sid)) = self.pairs.pop() else {
+            return;
+        };
+        if self.pairs.len() >= Self::SCANNED {
+            if let Some(by_node) = self.deep.get_mut(&sid) {
+                by_node.remove(&node);
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.pairs.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pairs.is_empty()
+    }
+}
+
+/// What the referring component needs from a nested check.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wanted {
+    Conformance,
+    /// The results themselves, as results of the referring shape.
+    Results,
+    /// The results for the `sh:detail` of a `sh:memberShape` result.
+    MemberResults,
+}
+
+/// A nested check that a [`Frame`] waits for.
+struct Request {
+    sid: usize,
+    focus: Term,
+    focus_id: Option<Option<Id>>,
+    wanted: Wanted,
+}
+
+/// The completed form of a [`Request`].
+#[derive(Clone)]
+struct Answer {
+    outcome: Conformance,
+    results: Vec<ValidationResult>,
+    failures: Vec<Term>,
+    reentry: usize,
+}
+
+/// The nested checks of the component that a [`Frame`] is evaluating.
+#[derive(Default)]
+struct Step {
+    answers: FxHashMap<(usize, Term), Answer>,
+    requests: Vec<Request>,
+    requested: FxHashSet<(usize, Term)>,
+    /// The shapes computed by `sh:nodeByExpression`, with the failures.
+    #[cfg(feature = "shacl-af")]
+    computed: Option<(ComputedShapes, Vec<Term>)>,
+}
+
+/// Each value node with the shapes that it has to conform to.
+#[cfg(feature = "shacl-af")]
+type ComputedShapes = Vec<(Term, Vec<usize>)>;
+
+/// One [`Validator::validate_shape_at`] call kept on the heap. It evaluates one
+/// component at a time. A component whose nested checks are not all
+/// answered is evaluated again when they are, except that a nested
+/// [`Wanted::Results`] check adds to the results of its caller directly.
+struct Frame {
+    request: Request,
+    /// The focus id once the value nodes are known.
+    ready: Option<Option<Id>>,
+    /// The value nodes, or `None` for the focus itself.
+    values: Option<ValueNodes<'static>>,
+    next: usize,
+    step: Step,
+    waiting: std::vec::IntoIter<Request>,
+    out: Vec<ValidationResult>,
+    /// The number of results in `out` that belong to the callers.
+    first_result: usize,
+    failures: Vec<Term>,
+    reentry: usize,
+    member_depth: usize,
+}
+
+impl Frame {
+    fn new(request: Request, member_depth: usize) -> Self {
+        Self {
+            request,
+            ready: None,
+            values: None,
+            next: 0,
+            step: Step::default(),
+            waiting: Vec::new().into_iter(),
+            out: Vec::new(),
+            first_result: 0,
+            failures: Vec::new(),
+            reentry: usize::MAX,
+            member_depth,
+        }
+    }
+}
+
 struct Validator<'a> {
     data: GraphView<'a>,
+    ranges: PredicateRanges<'a>,
     shapes: &'a ShapesModel,
+    severity: SeverityPolicy,
     /// (focus, shape) pairs currently being validated — the recursion guard for
     /// cyclic sh:node / sh:property references (re-entry counts as conforming).
-    stack: Vec<(Term, usize)>,
-    /// `(focus, shape) → bool` conformance memo, indexed by shape id. Only
-    /// CONTEXT-FREE results are stored — see [`conforms`](Validator::conforms)
-    /// for the cycle rule that keeps this sound under the recursion guard.
-    memo: Vec<FxHashMap<Term, bool>>,
+    stack: InProgress,
+    /// Nested [`Self::validate_shape_at`] calls below the outermost one, and how
+    /// many are allowed before [`Self::run_frames`] takes over.
+    depth: usize,
+    max_depth: usize,
+    /// Set while [`Self::run_frames`] evaluates one step of a frame.
+    step: Option<Step>,
+    /// How many `sh:memberShape` checks enclose the current one.
+    member_depth: usize,
+    /// Conformance memo, indexed by shape id. Stores only completed checks
+    /// independent of the call stack. See [`Self::conforms_at`].
+    memo: Vec<FxHashMap<Term, Conformance>>,
     /// The lowest stack depth the recursion guard re-entered since the current
     /// `conforms` frame was pushed (`usize::MAX` = none). A frame may be
     /// memoised only if no re-entry pointed BELOW it.
@@ -262,7 +615,7 @@ struct Validator<'a> {
     /// [`Validator::eval_sparql`], replacing the O(N_focus)-query per-focus loop.
     /// A `(sid, idx)` absent here (a non-batchable constraint, or a shape validated
     /// outside the top-level targeted loop) falls back to the per-focus path.
-    sparql_batch: FxHashMap<(usize, usize), FxHashMap<Term, Vec<ValidationResult>>>,
+    sparql_batch: FxHashMap<(usize, usize), SparqlBatch>,
     /// (sq-7d3dj.33.5) Pre-computed node-expression value-node map.
     /// Set to `Some((sid, map))` by [`validate_graph`] before iterating over a
     /// shape's focus nodes when the shape carries `sh:values [ sh:select … ]` /
@@ -275,11 +628,11 @@ struct Validator<'a> {
     /// so the per-focus walk never re-hashes a predicate IRI string.
     compiled_paths: Vec<Option<PathIds>>,
     /// (sq-7d3dj.33.4) Id-keyed layer over [`Self::memo`]: `(focus id,
-    /// shape) → bool` conformance, so the hot `sh:node` route (`conforms_id`)
+    /// shape) → Conformance`, so the hot `sh:node` route (`conforms_id`)
     /// resolves a memo hit from a u32 hash without materialising the focus term.
     /// An entry is stored ONLY when the Term-keyed memo stored one (the same
     /// context-free rule — see [`Validator::conforms`]).
-    memo_ids: Vec<FxHashMap<Id, bool>>,
+    memo_ids: Vec<FxHashMap<Id, Conformance>>,
     /// (sq-j9hls) Predicate ids of `rdf:type` / `rdfs:subClassOf` in
     /// the data dictionary (`None` = absent → no typed instances / no subclass
     /// edges), resolved once so the id-level class-instance checks and the
@@ -300,6 +653,10 @@ struct Validator<'a> {
     /// (`sh:hasValue` / `sh:in` members), memoised per term (`None` = absent
     /// from the data dictionary — such a constant can exactly-equal no data id).
     term_ids: FxHashMap<Term, Option<Id>>,
+    /// The current top-level shape selected just one distinct focus.
+    single_focus: bool,
+    /// Fixed closed shapes share allowed predicate IDs within this data dictionary.
+    closed: FxHashMap<(usize, usize), FxHashSet<Id>>,
 }
 
 impl<'a> Validator<'a> {
@@ -307,7 +664,7 @@ impl<'a> Validator<'a> {
     /// `validate_graph` / `count_focus_nodes` / `conforms_node`): builds the empty
     /// caches and eagerly compiles every shape's `sh:path` to its id-level form
     /// (cheap — shapes graphs are small; the data graph never mutates under `'a`).
-    fn new(data: &'a Graph, shapes: &'a ShapesModel) -> Self {
+    fn new(data: &'a Graph, shapes: &'a ShapesModel, severity: SeverityPolicy) -> Self {
         let view = GraphView::new(data);
         let compiled_paths = shapes
             .shapes
@@ -336,8 +693,17 @@ impl<'a> Validator<'a> {
             .collect();
         Validator {
             data: view,
+            ranges: PredicateRanges::new(data, 0),
             shapes,
-            stack: Vec::new(),
+            severity,
+            stack: InProgress::default(),
+            depth: 0,
+            #[cfg(not(test))]
+            max_depth: NATIVE_DEPTH,
+            #[cfg(test)]
+            max_depth: FORCE_NATIVE_DEPTH.with(Cell::get).unwrap_or(NATIVE_DEPTH),
+            step: None,
+            member_depth: 0,
             memo: vec![FxHashMap::default(); shapes.shapes.len()],
             min_reentry: usize::MAX,
             regexes: FxHashMap::default(),
@@ -354,37 +720,71 @@ impl<'a> Validator<'a> {
             class_closures: FxHashMap::default(),
             compiled_comparands,
             term_ids: FxHashMap::default(),
+            single_focus: false,
+            closed: FxHashMap::default(),
         }
+    }
+
+    fn focus_nodes(&mut self, sid: usize) -> Vec<Term> {
+        self.select_targets(sid).materialize(&self.data).0
     }
 
     /// The focus nodes selected by shape `sid`'s targets, deduplicated. Takes `sid`
     /// (not a `&Shape`) and `&mut self` because the SHACL-1.2 `sh:targetWhere`
     /// target evaluates conformance through the validator (which mutates the
     /// conformance memo/stack), and the SPARQL-valued target runs a query.
-    fn focus_nodes(&mut self, sid: usize) -> Vec<Term> {
+    fn select_targets(&mut self, sid: usize) -> Targets {
+        let targets = &self.shapes.shapes[sid].targets;
         let mut out = Vec::new();
-        // Read the model through the validator's own `&'a` reference (independent
-        // of the `&mut self` per-target work below) — no `targets.clone()` needed.
-        // (sq-7d3dj.33.4)
-        let shapes: &'a ShapesModel = self.shapes;
-        for t in &shapes.shapes[sid].targets {
-            match t {
-                Target::Node(n) => out.push(n.clone()),
+        for t in targets {
+            let ids = match t {
                 Target::Class(c) | Target::ImplicitClass(c) => {
-                    let instances = self.instances_of_fast(c);
-                    out.extend(instances);
+                    #[cfg(test)]
+                    if FORCE_NO_IDFAST.with(Cell::get) {
+                        out.extend(self.data.instances_of(c));
+                        continue;
+                    }
+                    self.instance_ids(c)
                 }
-                Target::SubjectsOf(p) => out.extend(self.data.subjects_of(p)),
-                Target::ObjectsOf(p) => out.extend(self.data.objects_of(p)),
-                // (sq-rnkdh) SHACL 1.2 `sh:targetWhere [ <shape> ]`:
-                // every data-graph node that CONFORMS to the inline (object) shape.
-                Target::Where(inner) => out.extend(self.target_where_nodes(*inner)),
-                // (sq-rnkdh) SHACL 1.2 `sh:targetNode [ sh:select … ]`:
-                // the output nodes of the SPARQL node expression.
-                Target::Sparql(idx) => out.extend(self.target_sparql_nodes(*idx)),
+                Target::SubjectsOf(p) | Target::ObjectsOf(p) => {
+                    let subjects = matches!(t, Target::SubjectsOf(_));
+                    #[cfg(test)]
+                    if FORCE_NO_IDFAST.with(Cell::get) {
+                        out.extend(if subjects {
+                            self.data.subjects_of(p)
+                        } else {
+                            self.data.objects_of(p)
+                        });
+                        continue;
+                    }
+                    let Some(pid) = self.data.pred_id(p) else {
+                        continue;
+                    };
+                    // Use the same permutation as GraphView::triples to keep
+                    // first-seen order, projecting only the requested column.
+                    let col = if subjects { 0 } else { 2 };
+                    let scan = self.data.graph().store().scan(&[None, Some(pid), None]);
+                    crate::view::dedup_ids(scan.rows.iter().map(|r| scan.to_spo(r)[col]))
+                }
+                Target::Node(n) => {
+                    out.push(n.clone());
+                    continue;
+                }
+                Target::Where(inner) => {
+                    out.extend(self.target_where_nodes(*inner));
+                    continue;
+                }
+                Target::Sparql(idx) => {
+                    out.extend(self.target_sparql_nodes(*idx));
+                    continue;
+                }
+            };
+            if targets.len() == 1 {
+                return Targets::Indexed(ids);
             }
+            out.extend(ids.into_iter().map(|id| self.data.term_of(id)));
         }
-        crate::view::dedup(out)
+        Targets::Terms(crate::view::dedup(out))
     }
 
     /// (sq-rnkdh) The `sh:targetWhere` focus nodes: every node that
@@ -404,7 +804,7 @@ impl<'a> Validator<'a> {
         }
         candidates
             .into_iter()
-            .filter(|n| self.conforms(n, inner))
+            .filter(|n| self.conforms(n, inner) == Conformance::Conforms)
             .collect()
     }
 
@@ -434,8 +834,8 @@ impl<'a> Validator<'a> {
         }
     }
 
-    /// True iff `node` produces no results against `shape` (conformance
-    /// checking), memoised per `(focus, shape)` pair — shared shapes reached
+    /// Checks `node` against `shape` under the validator's severity policy.
+    /// Completed checks are memoised per `(focus, shape)` pair — shared shapes reached
     /// through several routes (sh:and members, a sh:node target re-visited per
     /// value, …) validate once.
     ///
@@ -449,37 +849,89 @@ impl<'a> Validator<'a> {
     /// re-entry pointed below that frame. A frame that closes its own cycle
     /// (re-entry at exactly its depth) is still memoisable — re-running it
     /// from an empty stack reproduces the same self-referential assumption.
-    fn conforms(&mut self, node: &Term, sid: usize) -> bool {
+    fn conforms(&mut self, node: &Term, sid: usize) -> Conformance {
         self.conforms_at(node, None, sid)
+    }
+
+    fn has_shape_conditions(&self, sid: usize) -> bool {
+        // Shape-owned conditions are a SHACL 1.2 feature. Rule-owned conditions
+        // are evaluated separately by the rule executors.
+        matches!(self.severity, SeverityPolicy::Shacl12)
+            && !self.shapes.shapes[sid].conditions.is_empty()
+    }
+
+    fn meets_conditions(
+        &mut self,
+        conditions: &[usize],
+        focus: &Term,
+        focus_id: Option<Option<Id>>,
+    ) -> bool {
+        count_conforming(
+            conditions
+                .iter()
+                .map(|&condition| self.conforms_at(focus, focus_id, condition)),
+        ) == Some(conditions.len())
     }
 
     /// (sq-7d3dj.33.4) [`Self::conforms`] with an optional focus-id hint
     /// forwarded to [`Self::validate_shape_at`] (see there); the recursion-guard /
     /// memo logic is unchanged.
-    fn conforms_at(&mut self, node: &Term, node_id: Option<Option<Id>>, sid: usize) -> bool {
-        if let Some(i) = self.stack.iter().position(|(n, s)| n == node && *s == sid) {
+    fn conforms_at(&mut self, node: &Term, node_id: Option<Option<Id>>, sid: usize) -> Conformance {
+        if let Some(i) = self.stack.position(node, sid) {
             // Recursive re-entry: treat as conforming, and record how deep the
             // cycle reaches so the frames above it skip the memo.
             self.min_reentry = self.min_reentry.min(i);
-            return true;
+            return Conformance::Conforms;
         }
         if let Some(&cached) = self.memo[sid].get(node) {
             return cached;
         }
+        if self.step.is_some() {
+            return match self.answer(sid, node, node_id, Wanted::Conformance) {
+                Some(answer) => answer.outcome,
+                None => Conformance::Failed,
+            };
+        }
         let depth = self.stack.len();
         let saved = std::mem::replace(&mut self.min_reentry, usize::MAX);
-        self.stack.push((node.clone(), sid));
+        self.stack.push(node.clone(), sid);
         let mut tmp = Vec::new();
-        self.validate_shape_at(sid, node, node_id, &mut tmp);
+        let failures_before = crate::functions::failure_count();
+        self.validate_nested(sid, node, node_id, &mut tmp);
         self.stack.pop();
-        let ok = tmp.is_empty();
-        if self.min_reentry >= depth {
-            // No re-entry escaped below this frame: the result is context-free.
-            self.memo[sid].insert(node.clone(), ok);
-        }
         // Propagate cycle reach to the enclosing frame.
-        self.min_reentry = saved.min(self.min_reentry);
-        ok
+        let reentry = self.min_reentry;
+        self.min_reentry = saved.min(reentry);
+        let failed = crate::functions::failure_count() != failures_before;
+        self.conclude(sid, node, depth, reentry, failed, &tmp)
+    }
+
+    /// The outcome of a completed check, memoised unless it depends on an
+    /// enclosing one. `depth` is the guard depth of the check itself.
+    fn conclude(
+        &mut self,
+        sid: usize,
+        node: &Term,
+        depth: usize,
+        reentry: usize,
+        failed: bool,
+        results: &[ValidationResult],
+    ) -> Conformance {
+        if failed {
+            return Conformance::Failed;
+        }
+        let outcome = if self
+            .severity
+            .conforms(results, self.shapes.conformance_disallows())
+        {
+            Conformance::Conforms
+        } else {
+            Conformance::Nonconforming
+        };
+        if reentry >= depth {
+            self.memo[sid].insert(node.clone(), outcome);
+        }
+        outcome
     }
 
     /// (sq-7d3dj.33.4) Id-keyed [`Self::conforms`] — the hot `sh:node`
@@ -488,22 +940,22 @@ impl<'a> Validator<'a> {
     /// `conforms` (which owns the recursion guard + memo rule), and mirrors the
     /// verdict into `memo_ids` ONLY when the Term-keyed memo stored it — the same
     /// context-free rule, so the two memos never disagree.
-    fn conforms_id(&mut self, id: Id, sid: usize) -> bool {
+    fn conforms_id(&mut self, id: Id, sid: usize) -> Conformance {
         if let Some(&cached) = self.memo_ids[sid].get(&id) {
             return cached;
         }
         let term = self.data.term_of(id);
-        let ok = self.conforms_at(&term, Some(Some(id)), sid);
-        if self.memo[sid].contains_key(&term) {
-            self.memo_ids[sid].insert(id, ok);
+        let outcome = self.conforms_at(&term, Some(Some(id)), sid);
+        if let Some(&cached) = self.memo[sid].get(&term) {
+            self.memo_ids[sid].insert(id, cached);
         }
-        ok
+        outcome
     }
 
     // ---- extended id-level surfaces (sq-j9hls) -------------------------
 
     /// The cached id-level subclass closure of `class` (see [`ClassClosure`]).
-    /// BFS over `subjects_ids(rdfs:subClassOf, c)` — the same scans, in the same
+    /// BFS over `subject_ids(rdfs:subClassOf, c)` — the same scans, in the same
     /// order, as the Term-level [`GraphView::subclass_closure`], so the closure
     /// contains exactly the ids of that walk's terms in the same discovery order.
     fn class_closure(&mut self, class: &Term) -> Rc<ClassClosure> {
@@ -520,7 +972,7 @@ impl<'a> Validator<'a> {
                 while i < order.len() {
                     let c = order[i];
                     i += 1;
-                    for sub in self.data.subjects_ids(sub_p, c) {
+                    for sub in self.data.subject_ids(sub_p, c) {
                         if set.insert(sub) {
                             order.push(sub);
                         }
@@ -547,36 +999,30 @@ impl<'a> Validator<'a> {
             return false;
         };
         self.data
-            .objects_ids(v, tp)
-            .iter()
-            .any(|t| closure.set.contains(t))
+            .object_ids(v, tp)
+            .any(|t| closure.set.contains(&t))
     }
 
-    /// Id-level `sh:targetClass` focus enumeration — the twin of
-    /// [`GraphView::instances_of`]: same BFS class order, same per-class subject
-    /// scan order, same first-seen dedup, materialising each distinct instance
-    /// exactly once (the Term route materialised every scanned row).
-    fn instances_of_fast(&mut self, class: &Term) -> Vec<Term> {
-        #[cfg(test)]
-        if FORCE_NO_IDFAST.with(Cell::get) {
-            return self.data.instances_of(class);
-        }
+    /// The same BFS class order and first-seen subject order as
+    /// [`GraphView::instances_of`], without materialising terms.
+    fn instance_ids(&mut self, class: &Term) -> Vec<Id> {
         let Some(tp) = self.rdf_type_id else {
             // No rdf:type triple exists, so no class has instances.
             return Vec::new();
         };
         tick_idfast_ext();
         let closure = self.class_closure(class);
-        let mut seen: FxHashSet<Id> = FxHashSet::default();
-        let mut out = Vec::new();
-        for &c in &closure.order {
-            for s in self.data.subjects_ids(tp, c) {
-                if seen.insert(s) {
-                    out.push(self.data.term_of(s));
-                }
-            }
+        // A single (rdf:type, class) scan has distinct subjects in an RDF
+        // graph. Across subclasses a subject can have multiple matching types.
+        if let [c] = closure.order.as_slice() {
+            return self.data.subject_ids(tp, *c).collect();
         }
-        out
+        crate::view::dedup_ids(
+            closure
+                .order
+                .iter()
+                .flat_map(|&c| self.data.subject_ids(tp, c)),
+        )
     }
 
     /// The dictionary id of value node `v` under a RESOLVED focus id: the focus's
@@ -595,11 +1041,11 @@ impl<'a> Validator<'a> {
     /// The comparand path's value-node ids for focus id `fid`, via the per-run
     /// compiled comparand of `(sid, comp_idx)` (present for every comparand
     /// component — compiled eagerly in [`Self::new`]).
-    fn comparand_values_ids(&self, sid: usize, comp_idx: usize, fid: Id) -> Vec<Id> {
+    fn comparand_values_ids(&mut self, sid: usize, comp_idx: usize, fid: Id) -> Vec<Id> {
         self.compiled_comparands[sid]
             .get(&comp_idx)
             .expect("comparand path compiled in Validator::new")
-            .values_ids(&self.data, fid)
+            .values_ids(&mut self.ranges, fid)
     }
 
     /// The comparand path's value nodes as TERMS: the id-level walk +
@@ -607,7 +1053,7 @@ impl<'a> Validator<'a> {
     /// through the same dictionary and the compiled walk mirrors `Path::values`
     /// order exactly, so the vectors are identical), else the Term-level walk.
     fn comparand_terms(
-        &self,
+        &mut self,
         sid: usize,
         comp_idx: usize,
         fid: Option<Id>,
@@ -649,39 +1095,43 @@ impl<'a> Validator<'a> {
         list.iter().any(|m| self.term_id(m) == Some(v))
     }
 
-    /// Id-level `sh:closed` scan of one value node: walks the value's
-    /// `(predicate, object)` id pairs and reports every predicate outside
-    /// `allowed`, materialising terms only for VIOLATING pairs. A data predicate
-    /// is always in the dictionary, so string membership in the Term-level
-    /// allowed set ⟺ id membership here; the non-IRI-predicate skip mirrors the
-    /// Term-level arm (an id in `allowed` is the id of an IRI, so a non-IRI
-    /// predicate is skipped on both routes regardless of check order).
+    /// For fixed closed shapes, materialize terms only for disallowed pairs.
     fn closed_scan_id(
-        &mut self,
+        &self,
         sid: usize,
         focus: &Term,
         v: Id,
         allowed: &FxHashSet<Id>,
         out: &mut Vec<ValidationResult>,
     ) {
-        for (pid, oid) in self.data.predicate_objects_ids(v) {
+        let scan = self.data.graph().store().scan(&[Some(v), None, None]);
+        for row in scan.rows.iter() {
+            let [_, pid, oid] = scan.to_spo(row);
             if allowed.contains(&pid) {
                 continue;
             }
-            let p_str = match self.data.term_of(pid) {
-                Term::NamedNode(n) => n.as_str().to_string(),
-                _ => continue,
-            };
-            let mut r = self.result(
-                sid,
-                focus,
-                Some(self.data.term_of(oid)),
-                "ClosedConstraintComponent",
-                format!("Predicate <{p_str}> is not allowed (closed shape)"),
-            );
-            r.path = Some(Path::Predicate(p_str));
-            out.push(r);
+            if let Term::NamedNode(p) = self.data.term_of(pid) {
+                out.push(self.closed_result(sid, focus, p, self.data.term_of(oid)));
+            }
         }
+    }
+
+    fn closed_result(
+        &self,
+        sid: usize,
+        focus: &Term,
+        p: oxrdf::NamedNode,
+        object: Term,
+    ) -> ValidationResult {
+        let mut result = self.result(
+            sid,
+            focus,
+            Some(object),
+            "ClosedConstraintComponent",
+            format!("Predicate <{}> is not allowed (closed shape)", p.as_str()),
+        );
+        result.path = Some(Path::Predicate(p.into_string()));
+        result
     }
 
     /// (sq-f8gu) Validate `node` against shape `sid` and RETURN the
@@ -691,18 +1141,210 @@ impl<'a> Validator<'a> {
     /// results (the cycle is treated as conforming, exactly as `conforms` does),
     /// so a cyclic member never recurses unboundedly.
     fn member_details(&mut self, node: &Term, sid: usize) -> Vec<ValidationResult> {
-        if self.stack.iter().any(|(n, s)| n == node && *s == sid) {
+        if self.stack.position(node, sid).is_some() {
             return Vec::new();
         }
-        self.stack.push((node.clone(), sid));
+        if self.step.is_some() {
+            return self
+                .answer(sid, node, None, Wanted::MemberResults)
+                .map_or_else(Vec::new, |answer| answer.results);
+        }
+        self.stack.push(node.clone(), sid);
+        self.member_depth += 1;
         let mut tmp = Vec::new();
-        self.validate_shape(sid, node, &mut tmp);
+        self.validate_nested(sid, node, None, &mut tmp);
+        self.member_depth -= 1;
         self.stack.pop();
         tmp
     }
 
     fn validate_shape(&mut self, sid: usize, focus: &Term, out: &mut Vec<ValidationResult>) {
         self.validate_shape_at(sid, focus, None, out);
+    }
+
+    /// The answer to a nested check of the current [`Step`], or `None` after noting
+    /// that the step needs it.
+    fn answer(
+        &mut self,
+        sid: usize,
+        node: &Term,
+        node_id: Option<Option<Id>>,
+        wanted: Wanted,
+    ) -> Option<Answer> {
+        let step = self.step.as_mut()?;
+        let key = (sid, node.clone());
+        let Some(answer) = step.answers.get(&key) else {
+            if step.requested.insert(key) {
+                step.requests.push(Request {
+                    sid,
+                    focus: node.clone(),
+                    focus_id: node_id,
+                    wanted,
+                });
+            }
+            return None;
+        };
+        self.min_reentry = self.min_reentry.min(answer.reentry);
+        for failure in &answer.failures {
+            crate::functions::record_failure(failure);
+        }
+        Some(answer.clone())
+    }
+
+    /// [`Self::validate_shape_at`] with every nested check on the heap. The
+    /// results, their order and the memo are the same.
+    fn run_frames(
+        &mut self,
+        sid: usize,
+        focus: &Term,
+        focus_id: Option<Option<Id>>,
+        out: &mut Vec<ValidationResult>,
+    ) {
+        let caller_meta = self.active_meta.take();
+        let caller_reentry = self.min_reentry;
+        let caller_member_depth = self.member_depth;
+        let root = Request {
+            sid,
+            focus: focus.clone(),
+            focus_id,
+            wanted: Wanted::Results,
+        };
+        let mut frame = Frame::new(root, caller_member_depth);
+        let mut callers: Vec<Frame> = Vec::new();
+        loop {
+            if let Some(request) = frame.waiting.next() {
+                if request.wanted == Wanted::Conformance
+                    && self.memo[request.sid].contains_key(&request.focus)
+                {
+                    continue;
+                }
+                let member_depth =
+                    frame.member_depth + usize::from(request.wanted == Wanted::MemberResults);
+                self.stack.push(request.focus.clone(), request.sid);
+                let mut nested = Frame::new(request, member_depth);
+                if nested.request.wanted == Wanted::Results {
+                    nested.out = std::mem::take(&mut frame.out);
+                    nested.first_result = nested.out.len();
+                }
+                callers.push(std::mem::replace(&mut frame, nested));
+                continue;
+            }
+            if !self.run_step(&mut frame) {
+                continue;
+            }
+            let Some(caller) = callers.pop() else {
+                break;
+            };
+            let mut done = std::mem::replace(&mut frame, caller);
+            self.stack.pop();
+            let failed = !done.failures.is_empty();
+            let Request {
+                sid, focus, wanted, ..
+            } = done.request;
+            if wanted == Wanted::Results {
+                if failed {
+                    done.out.truncate(done.first_result);
+                }
+                frame.out = done.out;
+                frame.failures.append(&mut done.failures);
+                frame.reentry = frame.reentry.min(done.reentry);
+                continue;
+            }
+            let depth = self.stack.len();
+            let (outcome, results) = match wanted {
+                Wanted::Conformance => (
+                    self.conclude(sid, &focus, depth, done.reentry, failed, &done.out),
+                    Vec::new(),
+                ),
+                _ => (Conformance::Conforms, done.out),
+            };
+            let answer = Answer {
+                outcome,
+                results,
+                failures: done.failures,
+                reentry: done.reentry,
+            };
+            frame.step.answers.insert((sid, focus), answer);
+        }
+        self.active_meta = caller_meta;
+        self.min_reentry = caller_reentry.min(frame.reentry);
+        self.member_depth = caller_member_depth;
+        for failure in &frame.failures {
+            crate::functions::record_failure(failure);
+        }
+        out.append(&mut frame.out);
+    }
+
+    /// Finds the value nodes of `frame` or evaluates its next component. Returns
+    /// true when the frame is complete.
+    fn run_step(&mut self, frame: &mut Frame) -> bool {
+        let Request {
+            sid,
+            focus,
+            focus_id,
+            ..
+        } = &frame.request;
+        self.step = Some(std::mem::take(&mut frame.step));
+        self.min_reentry = usize::MAX;
+        self.member_depth = frame.member_depth;
+        let kept = frame.out.len();
+        let mut applies = true;
+        let evaluates = frame.ready.is_some();
+        let (values, failures) = crate::functions::capture_failures(|| match frame.ready {
+            Some(fid) => {
+                let mut values = frame.values.take().unwrap_or(ValueNodes::Focus(focus));
+                if frame.next < self.shapes.shapes[*sid].components.len() {
+                    self.eval_occurrence(*sid, focus, fid, frame.next, &mut values, &mut frame.out);
+                }
+                values
+            }
+            None => match self.value_nodes(*sid, focus, *focus_id) {
+                Some((fid, values)) => {
+                    frame.ready = Some(fid);
+                    values
+                }
+                None => {
+                    applies = false;
+                    ValueNodes::Focus(focus)
+                }
+            },
+        });
+        frame.values = match values {
+            ValueNodes::Focus(_) => None,
+            ValueNodes::Terms(terms) => Some(ValueNodes::Terms(terms)),
+            ValueNodes::Ids(ids) => Some(ValueNodes::Ids(ids)),
+        };
+        let mut step = self.step.take().unwrap_or_default();
+        let repeats = step.requests.iter().any(|r| r.wanted != Wanted::Results);
+        if repeats {
+            frame.out.truncate(kept);
+            frame.waiting = std::mem::take(&mut step.requests).into_iter();
+            step.requested.clear();
+            frame.step = step;
+            return false;
+        }
+        frame.waiting = step.requests.into_iter();
+        frame.failures.extend(failures);
+        frame.reentry = frame.reentry.min(self.min_reentry);
+        frame.next += usize::from(evaluates);
+        let last = self.shapes.shapes[*sid].components.len();
+        !applies || (frame.next >= last && frame.waiting.len() == 0)
+    }
+
+    /// [`Self::validate_shape_at`] for a shape that another one refers to.
+    fn validate_nested(
+        &mut self,
+        sid: usize,
+        focus: &Term,
+        focus_id: Option<Option<Id>>,
+        out: &mut Vec<ValidationResult>,
+    ) {
+        if self.depth >= self.max_depth {
+            return self.run_frames(sid, focus, focus_id, out);
+        }
+        self.depth += 1;
+        self.validate_shape_at(sid, focus, focus_id, out);
+        self.depth -= 1;
     }
 
     /// (sq-7d3dj.33.4) [`Self::validate_shape`] with an optional focus-id
@@ -724,9 +1366,6 @@ impl<'a> Validator<'a> {
         // `components` / `component_meta` are gone. (sq-7d3dj.33.4)
         let shapes: &'a ShapesModel = self.shapes;
         let shape = &shapes.shapes[sid];
-        if shape.deactivated {
-            return;
-        }
         // (sq-1jemy) Make nested shape evaluation TRANSPARENT to the
         // caller's per-statement annotation override. Every recursing composite
         // (`sh:node` / `sh:not` / `sh:and|or|xone` / qualified / member /
@@ -740,44 +1379,69 @@ impl<'a> Validator<'a> {
         // carry the nested shape's own metas) and restoring it on exit lets
         // the override survive the recursion for the composite's OWN result.
         let caller_meta = self.active_meta.take();
+        if let Some((fid, mut values)) = self.value_nodes(sid, focus, focus_id) {
+            for i in 0..shape.components.len() {
+                self.eval_occurrence(sid, focus, fid, i, &mut values, out);
+            }
+        }
+        // (sq-1jemy) Hand the caller's per-statement override back
+        // (see the take() above): the composite arm that recursed into this
+        // frame reads it in `result()` after we return.
+        self.active_meta = caller_meta;
+    }
+
+    /// The id of `focus` in the data and the value nodes of shape `sid`, or `None`
+    /// when the shape does not apply to `focus`.
+    #[allow(clippy::type_complexity)]
+    fn value_nodes<'f>(
+        &mut self,
+        sid: usize,
+        focus: &'f Term,
+        focus_id: Option<Option<Id>>,
+    ) -> Option<(Option<Id>, ValueNodes<'f>)> {
+        let shapes: &'a ShapesModel = self.shapes;
+        let shape = &shapes.shapes[sid];
         #[cfg(test)]
         let focus_id = if FORCE_NO_IDFAST.with(Cell::get) {
             Some(None) // pretend the focus is unresolved → full Term-level route
         } else {
             focus_id
         };
+        if shape.deactivated {
+            return None;
+        }
         // The focus node's dictionary id, resolved AT MOST ONCE per (shape, focus)
         // validation (the Term-level route paid one dictionary hash per graph
         // lookup instead). `None` = absent from the data graph.
         let fid: Option<Id> = match focus_id {
             Some(f) => f,
-            None => self.data.id_of(focus),
+            None => {
+                #[cfg(test)]
+                FOCUS_LOOKUPS.with(|c| c.set(c.get() + 1));
+                self.data.id_of(focus)
+            }
         };
         if let Some(idx) = shape.deactivated_expr {
             let deactivated = shapes.select_exprs[idx].eval(self.data.graph(), focus);
             if matches!(deactivated.as_slice(), [Term::Literal(l)]
                 if l.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#boolean" && matches!(l.value(), "true" | "1"))
             {
-                self.active_meta = caller_meta;
-                return;
+                return None;
             }
+        }
+        if self.has_shape_conditions(sid)
+            && !self.meets_conditions(&shape.conditions, focus, Some(fid))
+        {
+            return None;
         }
         let mut values = match &shape.path {
             Some(path) => match (&self.compiled_paths[sid], fid) {
-                (Some(pids), Some(f)) => {
-                    #[cfg(test)]
-                    IDFAST_WALKS.with(|c| c.set(c.get() + 1));
-                    ValueNodes::Ids(pids.values_ids(&self.data, f))
-                }
+                (Some(pids), Some(f)) => ValueNodes::from_path(pids, &mut self.ranges, f),
                 _ => ValueNodes::Terms(path.values(&self.data, focus)),
             },
-            None => ValueNodes::Terms(vec![focus.clone()]),
+            None => ValueNodes::Focus(focus),
         };
-        if shape.value_expr.is_some()
-            || shape.value_constant.is_some()
-            || shape.default_expr.is_some()
-            || shape.default_constant.is_some()
-        {
+        if has_value_overrides(shape) {
             let mut terms = values.materialize(&self.data).to_vec();
             if let Some(idx) = shape.value_expr {
                 let cached = self.node_expr_cache.as_ref().and_then(|(csid, map)| {
@@ -797,6 +1461,21 @@ impl<'a> Validator<'a> {
             }
             values = ValueNodes::Terms(crate::view::dedup(terms));
         }
+        Some((fid, values))
+    }
+
+    /// Evaluates the component at index `i` of shape `sid`.
+    fn eval_occurrence(
+        &mut self,
+        sid: usize,
+        focus: &Term,
+        fid: Option<Id>,
+        i: usize,
+        values: &mut ValueNodes,
+        out: &mut Vec<ValidationResult>,
+    ) {
+        let shapes: &'a ShapesModel = self.shapes;
+        let shape = &shapes.shapes[sid];
         // (sq-pb0wm) Per-constraint-statement RDF-1.2 reified-annotation
         // overrides, PARALLEL to `components`. A `{| sh:deactivated true |}` on a
         // single constraint statement suppresses ONLY that occurrence (the shape
@@ -805,28 +1484,29 @@ impl<'a> Validator<'a> {
         // occurrence's results. `result()` reads `self.active_meta` (set here) to
         // apply the message/severity override; deactivation is handled by skipping
         // the component outright.
-        for (i, comp) in shape.components.iter().enumerate() {
-            // Index access with a default fallback: a component WITHOUT a parallel
-            // meta entry (should never happen — the vectors are kept index-aligned)
-            // is treated as un-annotated rather than silently skipped (a `zip` would
-            // truncate the longer vector and lose the trailing component). (sq-pb0wm)
-            let meta = shape.component_meta.get(i);
-            if meta.is_some_and(ComponentMeta::is_deactivated) {
-                continue; // this constraint occurrence is deactivated (sq-pb0wm)
-            }
-            // Set the active per-statement override so `result()` (used by every
-            // Core component arm) can apply a per-occurrence message/severity.
-            self.active_meta = match meta {
-                Some(m) if !m.is_empty() => Some(m.clone()),
-                _ => None,
-            };
-            self.eval_component(sid, focus, fid, i, &mut values, comp, out);
-            self.active_meta = None;
+        // Index access with a default fallback: a component WITHOUT a parallel
+        // meta entry (should never happen — the vectors are kept index-aligned)
+        // is treated as un-annotated rather than silently skipped (a `zip` would
+        // truncate the longer vector and lose the trailing component). (sq-pb0wm)
+        let meta = shape.component_meta.get(i);
+        if meta.is_some_and(ComponentMeta::is_deactivated) {
+            return; // this constraint occurrence is deactivated (sq-pb0wm)
         }
-        // (sq-1jemy) Hand the caller's per-statement override back
-        // (see the take() above): the composite arm that recursed into this
-        // frame reads it in `result()` after we return.
-        self.active_meta = caller_meta;
+        // Set the active per-statement override so `result()` (used by every
+        // Core component arm) can apply a per-occurrence message/severity.
+        self.active_meta = match meta {
+            Some(m) if !m.is_empty() => Some(m.clone()),
+            _ => None,
+        };
+        let comp = &shape.components[i];
+        match comp {
+            #[cfg(feature = "shacl-af")]
+            Component::Expression(_) | Component::NodeByExpression(_) => {
+                self.eval_expression(sid, focus, values.materialize(&self.data), comp, out);
+            }
+            _ => self.eval_component(sid, Focus::Known(focus, fid), i, values, comp, out),
+        }
+        self.active_meta = None;
     }
 
     /// A result owned by shape `sid` for `focus`. (sq-pb0wm) When a
@@ -845,7 +1525,9 @@ impl<'a> Validator<'a> {
         let shape = &self.shapes.shapes[sid];
         let (severity, messages) = match &self.active_meta {
             Some(meta) => (
-                meta.severity.clone().unwrap_or_else(|| shape.severity.clone()),
+                meta.severity
+                    .clone()
+                    .unwrap_or_else(|| shape.severity.clone()),
                 if meta.messages.is_empty() {
                     shape.messages.clone()
                 } else {
@@ -895,21 +1577,24 @@ impl<'a> Validator<'a> {
             .collect()
     }
 
-    /// `fid`/`comp_idx` (sq-j9hls): the resolved focus id (`None` ⇒
-    /// every extended fast route is OFF — the Term-level original runs) and this
-    /// component's index in the shape (the compiled-comparand key).
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    /// `comp_idx` is the component's index in the shape (the compiled-comparand key).
+    /// With no resolved focus ID, every extended check takes the term route.
+    #[allow(clippy::too_many_lines)]
     fn eval_component(
         &mut self,
         sid: usize,
-        focus: &Term,
-        fid: Option<Id>,
+        focus: Focus<'_>,
         comp_idx: usize,
         values: &mut ValueNodes,
         comp: &Component,
         out: &mut Vec<ValidationResult>,
     ) {
         let g = self.data;
+        let fid = match focus {
+            Focus::Known(_, id) => id,
+            Focus::Indexed(id, _) => Some(id),
+        };
+        let focus = || focus.term(&g);
         // ---- id-level fast arms (sq-7d3dj.33.4, extended sq-j9hls) --
         // While the value nodes are still ids (from the compiled-path walk), the
         // hot Core components check them without materialising a single term —
@@ -924,7 +1609,7 @@ impl<'a> Validator<'a> {
                     if (ids.len() as u64) < *n {
                         out.push(self.result(
                             sid,
-                            focus,
+                            focus(),
                             None,
                             "MinCountConstraintComponent",
                             format!("Fewer than {n} values"),
@@ -936,7 +1621,7 @@ impl<'a> Validator<'a> {
                     if (ids.len() as u64) > *n {
                         out.push(self.result(
                             sid,
-                            focus,
+                            focus(),
                             None,
                             "MaxCountConstraintComponent",
                             format!("More than {n} values"),
@@ -949,7 +1634,7 @@ impl<'a> Validator<'a> {
                         if !datatype_ok_id(&g, v, dts) {
                             out.push(self.result(
                                 sid,
-                                focus,
+                                focus(),
                                 Some(g.term_of(v)),
                                 "DatatypeConstraintComponent",
                                 iri_set_message("datatype", dts),
@@ -963,7 +1648,7 @@ impl<'a> Validator<'a> {
                         if !kinds.iter().any(|kind| node_kind_matches_id(&g, v, kind)) {
                             out.push(self.result(
                                 sid,
-                                focus,
+                                focus(),
                                 Some(g.term_of(v)),
                                 "NodeKindConstraintComponent",
                                 iri_set_message("node kind", kinds),
@@ -980,7 +1665,7 @@ impl<'a> Validator<'a> {
                         if !ok {
                             out.push(self.result(
                                 sid,
-                                focus,
+                                focus(),
                                 Some(g.term_of(v)),
                                 "MinLengthConstraintComponent",
                                 format!("Value is shorter than {n} characters"),
@@ -997,7 +1682,7 @@ impl<'a> Validator<'a> {
                         if !ok {
                             out.push(self.result(
                                 sid,
-                                focus,
+                                focus(),
                                 Some(g.term_of(v)),
                                 "MaxLengthConstraintComponent",
                                 format!("Value is longer than {n} characters"),
@@ -1018,7 +1703,7 @@ impl<'a> Validator<'a> {
                                 if !ok {
                                     out.push(self.result(
                                         sid,
-                                        focus,
+                                        focus(),
                                         Some(g.term_of(v)),
                                         "PatternConstraintComponent",
                                         format!("Value does not match pattern \"{source}\""),
@@ -1031,10 +1716,10 @@ impl<'a> Validator<'a> {
                 }
                 Component::Node(inner) => {
                     for &v in ids {
-                        if !self.conforms_id(v, *inner) {
+                        if self.conforms_id(v, *inner) == Conformance::Nonconforming {
                             out.push(self.result(
                                 sid,
-                                focus,
+                                focus(),
                                 Some(g.term_of(v)),
                                 "NodeConstraintComponent",
                                 "Value does not conform to the node shape".into(),
@@ -1051,7 +1736,7 @@ impl<'a> Validator<'a> {
                         if !self.instance_in_closure(v, &closure) {
                             out.push(self.result(
                                 sid,
-                                focus,
+                                focus(),
                                 Some(g.term_of(v)),
                                 "ClassConstraintComponent",
                                 format!("Value does not have class {cls}"),
@@ -1073,7 +1758,7 @@ impl<'a> Validator<'a> {
                                 .join(" ");
                             out.push(self.result(
                                 sid,
-                                focus,
+                                focus(),
                                 Some(g.term_of(v)),
                                 "ClassConstraintComponent",
                                 format!("Value does not have any of the allowed classes {joined}"),
@@ -1094,7 +1779,7 @@ impl<'a> Validator<'a> {
                         if !others.contains(&v) {
                             out.push(self.result(
                                 sid,
-                                focus,
+                                focus(),
                                 Some(g.term_of(v)),
                                 "EqualsConstraintComponent",
                                 format!("Value missing from {}", p.to_turtle()),
@@ -1105,7 +1790,7 @@ impl<'a> Validator<'a> {
                         if !ids.contains(&o) {
                             out.push(self.result(
                                 sid,
-                                focus,
+                                focus(),
                                 Some(g.term_of(o)),
                                 "EqualsConstraintComponent",
                                 format!("Value of {} missing from the path values", p.to_turtle()),
@@ -1121,7 +1806,7 @@ impl<'a> Validator<'a> {
                         if others.contains(&v) {
                             out.push(self.result(
                                 sid,
-                                focus,
+                                focus(),
                                 Some(g.term_of(v)),
                                 "DisjointConstraintComponent",
                                 format!("Value shared with {}", p.to_turtle()),
@@ -1137,7 +1822,7 @@ impl<'a> Validator<'a> {
                         if !others.contains(&v) {
                             out.push(self.result(
                                 sid,
-                                focus,
+                                focus(),
                                 Some(g.term_of(v)),
                                 "SubsetOfConstraintComponent",
                                 format!("Value not in the value set of {}", p.to_turtle()),
@@ -1151,7 +1836,7 @@ impl<'a> Validator<'a> {
                     if !self.equal_value_ids(ids, t) {
                         out.push(self.result(
                             sid,
-                            focus,
+                            focus(),
                             None,
                             "HasValueConstraintComponent",
                             format!("Missing required value {t}"),
@@ -1165,7 +1850,7 @@ impl<'a> Validator<'a> {
                         if !self.in_list_id(v, list) {
                             out.push(self.result(
                                 sid,
-                                focus,
+                                focus(),
                                 Some(g.term_of(v)),
                                 "InConstraintComponent",
                                 "Value is not in the enumeration".into(),
@@ -1208,7 +1893,7 @@ impl<'a> Validator<'a> {
                     for lang in langs {
                         out.push(self.result(
                             sid,
-                            focus,
+                            focus(),
                             None,
                             "UniqueLangConstraintComponent",
                             format!("Language \"{}\" is used more than once", lang),
@@ -1219,6 +1904,7 @@ impl<'a> Validator<'a> {
                 _ => {} // no id twin — materialise and take the Term-level route
             }
         }
+        let focus = focus();
         let values: &[Term] = values.materialize(&g);
         match comp {
             Component::Class(cls) => {
@@ -1260,9 +1946,9 @@ impl<'a> Validator<'a> {
                 });
                 for v in values {
                     let ok = match (&closures, fid) {
-                        (Some(cs), Some(f)) => self.value_id(focus, f, v).is_some_and(|vid| {
-                            cs.iter().any(|c| self.instance_in_closure(vid, c))
-                        }),
+                        (Some(cs), Some(f)) => self
+                            .value_id(focus, f, v)
+                            .is_some_and(|vid| cs.iter().any(|c| self.instance_in_closure(vid, c))),
                         _ => classes.iter().any(|cls| self.data.is_instance_of(v, cls)),
                     };
                     if !ok {
@@ -1600,11 +2286,19 @@ impl<'a> Validator<'a> {
                 }
             }
             // (sq-sx15d) `sh:someValue` (SHACL 1.2) — EXISTENTIAL: at
-            // least one value node must conform to the nested shape. One result on
-            // the focus/path (NO sh:value) when NONE conform. An empty value set
-            // also fails (no value can satisfy the existential).
+            // least one value node must conform to the nested shape. If none do,
+            // propagate processing failures or report a violation on the focus/path.
             Component::SomeValue(inner) => {
-                if !values.iter().any(|v| self.conforms(v, *inner)) {
+                let mut failures = Vec::new();
+                for v in values {
+                    let (outcome, mut candidate_failures) =
+                        crate::functions::capture_failures(|| self.conforms(v, *inner));
+                    if outcome == Conformance::Conforms {
+                        return;
+                    }
+                    failures.append(&mut candidate_failures);
+                }
+                if failures.is_empty() {
                     out.push(self.result(
                         sid,
                         focus,
@@ -1612,6 +2306,10 @@ impl<'a> Validator<'a> {
                         "SomeValueConstraintComponent",
                         "No value node conforms to the sh:someValue shape".into(),
                     ));
+                } else {
+                    for failure in &failures {
+                        crate::functions::record_failure(failure);
+                    }
                 }
             }
             // (sq-sx15d) `sh:singleLine true` (SHACL 1.2) — each string
@@ -1660,7 +2358,7 @@ impl<'a> Validator<'a> {
             }
             Component::Not(inner) => {
                 for v in values {
-                    if self.conforms(v, *inner) {
+                    if self.conforms(v, *inner) == Conformance::Conforms {
                         out.push(self.result(
                             sid,
                             focus,
@@ -1673,7 +2371,8 @@ impl<'a> Validator<'a> {
             }
             Component::And(ids) => {
                 for v in values {
-                    if !ids.iter().all(|&s| self.conforms(v, s)) {
+                    let count = count_conforming(ids.iter().map(|&s| self.conforms(v, s)));
+                    if count.is_some_and(|n| n != ids.len()) {
                         out.push(self.result(
                             sid,
                             focus,
@@ -1686,7 +2385,7 @@ impl<'a> Validator<'a> {
             }
             Component::Or(ids) => {
                 for v in values {
-                    if !ids.iter().any(|&s| self.conforms(v, s)) {
+                    if count_conforming(ids.iter().map(|&s| self.conforms(v, s))) == Some(0) {
                         out.push(self.result(
                             sid,
                             focus,
@@ -1699,8 +2398,8 @@ impl<'a> Validator<'a> {
             }
             Component::Xone(ids) => {
                 for v in values {
-                    let n = ids.iter().filter(|&&s| self.conforms(v, s)).count();
-                    if n != 1 {
+                    let count = count_conforming(ids.iter().map(|&s| self.conforms(v, s)));
+                    if let Some(n) = count.filter(|&n| n != 1) {
                         out.push(self.result(
                             sid,
                             focus,
@@ -1713,7 +2412,7 @@ impl<'a> Validator<'a> {
             }
             Component::Node(inner) => {
                 for v in values {
-                    if !self.conforms(v, *inner) {
+                    if self.conforms(v, *inner) == Conformance::Nonconforming {
                         out.push(self.result(
                             sid,
                             focus,
@@ -1742,15 +2441,16 @@ impl<'a> Validator<'a> {
                         Some(p) => self.reifiers_of(focus, p, v),
                         None => Vec::new(),
                     };
-                    let failures = if reifiers.is_empty() {
-                        usize::from(*required)
+                    let violations = if reifiers.is_empty() {
+                        Some(usize::from(*required))
                     } else {
-                        reifiers
-                            .iter()
-                            .filter(|r| !self.conforms(r, *inner))
-                            .count()
+                        count_conforming(reifiers.iter().map(|r| self.conforms(r, *inner)))
+                            .map(|n| reifiers.len() - n)
                     };
-                    for _ in 0..failures {
+                    let Some(violations) = violations else {
+                        continue;
+                    };
+                    for _ in 0..violations {
                         out.push(self.result(
                             sid,
                             focus,
@@ -1771,13 +2471,32 @@ impl<'a> Validator<'a> {
                     // recursion undefined and the validator treats a cycle as satisfied), so we
                     // skip it — emitting no further results — and record the cycle reach so any
                     // enclosing `conforms` frame skips its memo. Mirrors `conforms`'s guard. 1616.
-                    if let Some(i) = self.stack.iter().position(|(n, s)| n == v && *s == *child) {
+                    if let Some(i) = self.stack.position(v, *child) {
                         self.min_reentry = self.min_reentry.min(i);
                         continue;
                     }
-                    self.stack.push((v.clone(), *child));
-                    self.validate_shape(*child, v, out);
+                    // An id inherited from a path can differ from the id of
+                    // the materialized focus even when the terms are equal.
+                    let hint = (!needs_focus_id_check(v) && v == focus).then_some(fid);
+                    if let Some(step) = &mut self.step {
+                        step.requests.push(Request {
+                            sid: *child,
+                            focus: v.clone(),
+                            focus_id: hint,
+                            wanted: Wanted::Results,
+                        });
+                        continue;
+                    }
+                    #[cfg(test)]
+                    PROPERTY_FRAMES.with(|n| n.set(n.get() + 1));
+                    let first_result = out.len();
+                    let failures_before = crate::functions::failure_count();
+                    self.stack.push(v.clone(), *child);
+                    self.validate_nested(*child, v, hint, out);
                     self.stack.pop();
+                    if crate::functions::failure_count() != failures_before {
+                        out.truncate(first_result);
+                    }
                 }
             }
             Component::Qualified {
@@ -1787,13 +2506,26 @@ impl<'a> Validator<'a> {
                 disjoint,
                 siblings,
             } => {
-                let count = values
-                    .iter()
-                    .filter(|v| {
-                        self.conforms(v, *shape)
-                            && (!disjoint || !siblings.iter().any(|&s| self.conforms(v, s)))
-                    })
-                    .count() as u64;
+                let count = count_conforming(values.iter().map(|v| {
+                    match self.conforms(v, *shape) {
+                        Conformance::Conforms if *disjoint => {
+                            match count_conforming(
+                                siblings
+                                    .iter()
+                                    .filter(|(property, _)| *property != sid)
+                                    .map(|&(_, s)| self.conforms(v, s)),
+                            ) {
+                                Some(0) => Conformance::Conforms,
+                                Some(_) => Conformance::Nonconforming,
+                                None => Conformance::Failed,
+                            }
+                        }
+                        outcome => outcome,
+                    }
+                }));
+                let Some(count) = count.map(|n| n as u64) else {
+                    return;
+                };
                 if let Some(min) = min {
                     if count < *min {
                         // (sq-7os4t) A Qualified component merges
@@ -1839,67 +2571,53 @@ impl<'a> Validator<'a> {
                 }
             }
             Component::Closed { ignored, by_types } => {
-                let ignored_preds: Vec<String> = ignored
-                    .iter()
-                    .filter_map(|t| match t {
-                        Term::NamedNode(n) => Some(n.as_str().to_string()),
-                        _ => None,
-                    })
-                    .collect();
-                // `sh:closed true`: the allowed set is fixed (this shape's
-                // sh:property/sh:path predicates), so compute it once. `sh:closed
-                // sh:ByTypes`: the allowed set is recomputed PER value node from its
-                // rdf:type(s) (SHACL-1.2 §4.8.1 collectProperties), so defer it.
-                // (sq-vg3y) added the ByTypes branch.
-                let fixed_allowed: Option<Vec<String>> = if *by_types {
-                    None
-                } else {
-                    let mut allowed = ignored_preds.clone();
-                    for &child in &self.shapes.shapes[sid].property_children {
-                        if let Some(Path::Predicate(p)) = &self.shapes.shapes[child].path {
-                            allowed.push(p.clone());
-                        }
-                    }
-                    Some(allowed)
-                };
-                // (sq-j9hls) With a resolved focus id and a FIXED
-                // allowed set, scan each value's (predicate, object) pairs at
-                // the id level — an allowed IRI absent from the data dictionary
-                // can never appear as a data predicate, so id-set membership ⟺
-                // the Term-level string membership; a value absent from the
-                // dictionary has no triples (no violations) on both routes. The
-                // per-value `sh:ByTypes` allowed set stays on the Term route.
-                if let (Some(f), Some(a)) = (fid, &fixed_allowed) {
+                if values.is_empty() {
+                    return;
+                }
+                let names = || closed_base(self.shapes, sid, ignored, *by_types);
+                // ByTypes can inherit many properties that never occur on a value.
+                // Compare names below to avoid dictionary probes for each one.
+                if let (Some(f), false) = (fid, *by_types) {
                     tick_idfast_ext();
-                    let allowed_ids: FxHashSet<Id> =
-                        a.iter().filter_map(|p| g.pred_id(p)).collect();
+                    let resolve = || names().into_iter().filter_map(|p| g.pred_id(p)).collect();
+                    // A nested shape can still be reached repeatedly from one focus.
+                    let key = (sid, comp_idx);
+                    let local = if self.single_focus && self.stack.is_empty() {
+                        Some(resolve())
+                    } else {
+                        self.closed.entry(key).or_insert_with(resolve);
+                        None
+                    };
+                    let allowed = local.as_ref().unwrap_or_else(|| &self.closed[&key]);
                     for v in values {
                         if let Some(vid) = self.value_id(focus, f, v) {
-                            self.closed_scan_id(sid, focus, vid, &allowed_ids, out);
+                            self.closed_scan_id(sid, focus, vid, allowed, out);
                         }
                     }
                     return;
                 }
+
+                // A value supplied by sh:values can have outgoing triples
+                // even if the focus itself is absent from the dictionary.
+                let base: FxHashSet<_> = names().into_iter().collect();
+                let shape = &self.shapes.shapes[sid].node;
                 for v in values {
-                    let allowed = match &fixed_allowed {
-                        Some(a) => a.clone(),
-                        None => self.close_by_types_allowed(sid, v, &ignored_preds),
+                    let types = if *by_types {
+                        self.data.objects(v, crate::view::RDF_TYPE)
+                    } else {
+                        Vec::new()
+                    };
+                    let allowed_by_types = |p: &str| {
+                        let nodes = self.shapes.by_types_nodes(p);
+                        nodes.contains(shape) || types.iter().any(|ty| nodes.contains(ty))
                     };
                     for (p, o) in self.data.predicate_objects(v) {
-                        let p_str = match &p {
-                            Term::NamedNode(n) => n.as_str().to_string(),
-                            _ => continue,
-                        };
-                        if !allowed.contains(&p_str) {
-                            let mut r = self.result(
-                                sid,
-                                focus,
-                                Some(o),
-                                "ClosedConstraintComponent",
-                                format!("Predicate <{p_str}> is not allowed (closed shape)"),
-                            );
-                            r.path = Some(Path::Predicate(p_str));
-                            out.push(r);
+                        if let Term::NamedNode(p) = p {
+                            if !base.contains(p.as_str())
+                                && !(*by_types && allowed_by_types(p.as_str()))
+                            {
+                                out.push(self.closed_result(sid, focus, p, o));
+                            }
                         }
                     }
                 }
@@ -1939,17 +2657,28 @@ impl<'a> Validator<'a> {
             Component::MemberShape(member) => {
                 for v in values {
                     let members = self.data.list_strict(v);
+                    let failures_before = crate::functions::failure_count();
                     // Collect per-member sub-results before any top-level push, so
                     // the borrow of `self` for `member_details` is released first.
                     let details: Vec<ValidationResult> = match &members {
                         None => Vec::new(), // not a SHACL list — no members
                         Some(ms) => ms
                             .iter()
-                            .flat_map(|m| self.member_details(m, *member))
+                            .filter_map(|m| {
+                                let results = self.member_details(m, *member);
+                                (!self
+                                    .severity
+                                    .conforms(&results, self.shapes.conformance_disallows()))
+                                .then_some(results)
+                            })
+                            .flatten()
                             .collect(),
                     };
+                    if crate::functions::failure_count() != failures_before {
+                        continue;
+                    }
                     // Violation iff the value is not a well-formed list, or any
-                    // member produced a (detail) result.
+                    // member produced a disallowed result.
                     if members.is_none() || !details.is_empty() {
                         let mut r = self.result(
                             sid,
@@ -1960,7 +2689,9 @@ impl<'a> Validator<'a> {
                              does not conform to the member shape"
                                 .into(),
                         );
-                        r.details = details;
+                        if self.member_depth < MAX_MEMBER_DETAILS {
+                            r.details = details;
+                        }
                         out.push(r);
                     }
                 }
@@ -2056,7 +2787,7 @@ impl<'a> Validator<'a> {
             // on a property shape sees `values` only through the query (e.g. by
             // re-traversing sh:path inside the SELECT), which matches the spec —
             // the constraint is responsible for its own value selection.
-            Component::Sparql(idx) => self.eval_sparql(sid, focus, *idx, out),
+            Component::Sparql(idx) => self.eval_sparql(sid, focus, fid, *idx, out),
             // SHACL §6: a SPARQL-based constraint COMPONENT that
             // activated on this shape. ASK validators run per value node
             // (ASK=false → violation); SELECT validators run per focus node
@@ -2074,10 +2805,28 @@ impl<'a> Validator<'a> {
                 path_validator.map(|i| &self.shapes.path_validators[i]),
                 out,
             ),
+            #[cfg(feature = "shacl-af")]
+            Component::Expression(_) | Component::NodeByExpression(_) => {
+                self.eval_expression(sid, focus, values, comp, out);
+            }
+        }
+    }
+
+    /// The components with a node expression. The expression can check other
+    /// shapes, so it runs outside the large frame of [`Self::eval_component`].
+    #[cfg(feature = "shacl-af")]
+    fn eval_expression(
+        &mut self,
+        sid: usize,
+        focus: &Term,
+        values: &[Term],
+        comp: &Component,
+        out: &mut Vec<ValidationResult>,
+    ) {
+        match comp {
             // (sq-mk9n, `shacl-af`) `sh:expression`
             // (`sh:ExpressionConstraintComponent`): a value node is violated when
             // the node expression does NOT evaluate to `{ true }` for that value.
-            #[cfg(feature = "shacl-af")]
             Component::Expression(idx) => {
                 let data = self.data.graph();
                 let expr = &self.shapes.expressions[*idx];
@@ -2090,6 +2839,7 @@ impl<'a> Validator<'a> {
                         &[("value".to_string(), vec![v.clone()])]
                             .into_iter()
                             .collect(),
+                        self.severity,
                     );
                     if !crate::rules::is_true_result(&result) {
                         out.push(self.result(
@@ -2110,28 +2860,43 @@ impl<'a> Validator<'a> {
             // node-shape expression.) Result-set evaluation borrows the model
             // immutably, so the (value → shape ids) work is collected up front and
             // the recursion-safe `conforms` (which needs `&mut self`) runs after.
-            #[cfg(feature = "shacl-af")]
             Component::NodeByExpression(idx) => {
-                let mut checks: Vec<(Term, Vec<usize>)> = Vec::with_capacity(values.len());
-                {
-                    let data = self.data.graph();
-                    let expr = &self.shapes.expressions[*idx];
-                    for v in values {
-                        let shape_terms =
-                            crate::rules::eval_parsed_expr(data, self.shapes, expr, v);
-                        // Resolve each computed shape term to a parsed shape id. An
-                        // unparsed term (no such shape) is skipped — lenient, per
-                        // this crate's policy.
-                        let sids: Vec<usize> = shape_terms
+                let kept = self.step.as_mut().and_then(|step| step.computed.take());
+                let (checks, failures) = kept.unwrap_or_else(|| {
+                    crate::functions::capture_failures(|| {
+                        let data = self.data.graph();
+                        let expr = &self.shapes.expressions[*idx];
+                        values
                             .iter()
-                            .filter_map(|s| self.shapes.by_node(s))
-                            .collect();
-                        checks.push((v.clone(), sids));
-                    }
+                            .map(|v| {
+                                let shape_terms = crate::rules::eval_parsed_expr(
+                                    data,
+                                    self.shapes,
+                                    expr,
+                                    v,
+                                    self.severity,
+                                );
+                                // Resolve each computed shape term to a parsed shape id. An
+                                // unparsed term (no such shape) is skipped — lenient, per
+                                // this crate's policy.
+                                let sids: Vec<usize> = shape_terms
+                                    .iter()
+                                    .filter_map(|s| self.shapes.by_node(s))
+                                    .collect();
+                                (v.clone(), sids)
+                            })
+                            .collect()
+                    })
+                });
+                for failure in &failures {
+                    crate::functions::record_failure(failure);
+                }
+                if let Some(step) = &mut self.step {
+                    step.computed = Some((checks.clone(), failures));
                 }
                 for (v, sids) in checks {
                     for s in sids {
-                        if !self.conforms(&v, s) {
+                        if self.conforms(&v, s) == Conformance::Nonconforming {
                             out.push(
                                 self.result(
                                     sid,
@@ -2147,23 +2912,24 @@ impl<'a> Validator<'a> {
                     }
                 }
             }
+            _ => {}
         }
     }
 
     /// (sq-7d3dj.33.1) Stamps one `sh:sparql` solution's per-result
     /// [`crate::sparql::ResultFields`] with the shape-owned fields (source
     /// shape/constraint/component, severity, messages). Shared by the per-focus
-    /// [`Self::eval_sparql`] fallback and the batched [`Self::prime_sparql_batch`] so
+    /// [`Self::eval_sparql`] fallback and the batched report walk so
     /// both stamp identically — the load-bearing report-equivalence invariant.
     fn stamp_sparql(
-        &self,
+        shapes: &ShapesModel,
         sid: usize,
         idx: usize,
-        focus: &Term,
+        focus: Term,
         fields: crate::sparql::ResultFields,
     ) -> ValidationResult {
-        let shape = &self.shapes.shapes[sid];
-        let constraint = &self.shapes.sparql[idx];
+        let shape = &shapes.shapes[sid];
+        let constraint = &shapes.sparql[idx];
         // (sq-rnkdh) A constraint-level `sh:severity` on the
         // `sh:SPARQLConstraint` node OVERRIDES the shape's default severity (SHACL
         // 1.2 `sparql/node/sparql-001`); otherwise inherit the shape's severity.
@@ -2172,7 +2938,7 @@ impl<'a> Validator<'a> {
             .clone()
             .unwrap_or_else(|| shape.severity.clone());
         ValidationResult {
-            focus_node: focus.clone(),
+            focus_node: focus,
             // A bound ?path overrides the shape's path; otherwise inherit the
             // (property-shape) path, if any.
             path: fields.path.or_else(|| shape.path.clone()),
@@ -2193,53 +2959,145 @@ impl<'a> Validator<'a> {
         }
     }
 
-    /// (sq-7d3dj.33.1) Batch-evaluates shape `sid`'s `sh:sparql`
-    /// constraints over ALL its focus nodes in ONE execution each, priming
-    /// [`Self::sparql_batch`] for the per-focus drain in [`Self::eval_sparql`]. This
-    /// replaces the O(N_focus × full-query) per-focus re-execution with O(1) queries
-    /// (chunked at 10 000 foci) — the quadratic root cause fixed by this bead. A
-    /// constraint that is NOT batchable (a top-level `LIMIT`/`OFFSET`, a `GROUP
-    /// BY`/aggregate not keyed on `$this`, or `REDUCED` — see
-    /// `crate::sparql::PreparedSparql::is_batchable`) is left unprimed and falls back
-    /// to the per-focus path unchanged.
-    fn prime_sparql_batch(&mut self, sid: usize, foci: &[Term]) {
-        // (sq-7d3dj.33.1) Test-only knob so the in-crate differential test
-        // can force the per-focus path and diff its report against the batched one.
+    fn batch_query(constraint: &SparqlConstraint, foci: usize) -> Option<&PreparedSparql> {
         #[cfg(test)]
         if FORCE_NO_BATCH.with(Cell::get) {
-            return;
+            return None;
         }
-        // A single focus is as cheap per-focus (and needs no map); correctness holds
-        // either way, so only prime when batching can actually amortise a query.
-        if foci.len() < 2 {
-            return;
+        if foci < 2 || constraint.deactivated {
+            return None;
         }
-        let sparql_idxs: Vec<usize> = self.shapes.shapes[sid]
-            .components
-            .iter()
-            .filter_map(|c| match c {
-                Component::Sparql(i) => Some(*i),
-                _ => None,
-            })
-            .collect();
-        for idx in sparql_idxs {
-            let constraint = &self.shapes.sparql[idx];
-            if constraint.deactivated {
-                continue;
-            }
-            let Some(prepared) = &constraint.prepared else {
-                continue; // ill-formed sh:select — skipped (lenient, per crate policy)
+        constraint.prepared.as_ref().filter(|p| p.is_batchable())
+    }
+
+    fn unconditional(&self, sid: usize) -> bool {
+        let shape = &self.shapes.shapes[sid];
+        !shape.deactivated
+            && shape.deactivated_expr.is_none()
+            && !self.has_shape_conditions(sid)
+            && !has_value_overrides(shape)
+            && shape.component_meta.iter().all(ComponentMeta::is_empty)
+    }
+
+    /// Only IRIs can bypass the ordinary focus identity and pre-binding checks.
+    fn iri_targets(&self, ids: &[Id]) -> bool {
+        ids.iter()
+            .all(|&id| node_kind_matches_id(&self.data, id, "IRI"))
+    }
+
+    /// Walk Core checks in target order. Check the entire shape and
+    /// target set before emitting any results.
+    fn validate_indexed_core(
+        &mut self,
+        sid: usize,
+        ids: &[Id],
+        out: &mut Vec<ValidationResult>,
+    ) -> bool {
+        let shape = &self.shapes.shapes[sid];
+        if ids.is_empty() || !self.indexed_node_shape(sid) {
+            return false;
+        }
+        // If any property can recurse or fail, keep the entire shape on
+        // the ordinary guarded walk.
+        let mut properties = Vec::new();
+        for comp in &shape.components {
+            let Component::Property(child) = *comp else {
+                return false;
             };
-            if !prepared.is_batchable() {
-                continue; // non-batchable shape → per-focus fallback (documented)
+            let components = &self.shapes.shapes[child].components;
+            if self.compiled_paths[child].is_none()
+                || !self.unconditional(child)
+                || !components.iter().all(is_leaf_id_check)
+            {
+                return false;
             }
-            let map = prepared.evaluate_batch(
-                self.data.graph(),
+            properties.push((child, components));
+        }
+        if properties.is_empty() || !self.iri_targets(ids) {
+            return false;
+        }
+        self.ranges = PredicateRanges::new(self.data.graph(), ids.len());
+        for &id in ids {
+            let term = OnceCell::new();
+            let focus = Focus::Indexed(id, &term);
+            for &(child, components) in &properties {
+                let path = self.compiled_paths[child].as_ref().expect("checked above");
+                let mut values = ValueNodes::from_path(path, &mut self.ranges, id);
+                for (i, comp) in components.iter().enumerate() {
+                    self.eval_component(child, focus, i, &mut values, comp, out);
+                }
+            }
+        }
+        self.ranges = PredicateRanges::new(self.data.graph(), 0);
+        true
+    }
+
+    fn indexed_node_shape(&self, sid: usize) -> bool {
+        self.shapes.shapes[sid].path.is_none() && self.unconditional(sid)
+    }
+
+    /// Walk a sole, unconditional indexed SELECT directly in target order.
+    fn validate_indexed_select(
+        &self,
+        sid: usize,
+        ids: &[Id],
+        out: &mut Vec<ValidationResult>,
+    ) -> bool {
+        let shape = &self.shapes.shapes[sid];
+        let [Component::Sparql(idx)] = shape.components.as_slice() else {
+            return false;
+        };
+        if !self.indexed_node_shape(sid) {
+            return false;
+        }
+        let constraint = &self.shapes.sparql[*idx];
+        let Some(prepared) = Self::batch_query(constraint, ids.len()) else {
+            return false;
+        };
+        if !self.iri_targets(ids) {
+            return false;
+        }
+        let mut ranges = PredicateRanges::new(self.data.graph(), ids.len());
+        let stamp = |focus, fields| Self::stamp_sparql(self.shapes, sid, *idx, focus, fields);
+        if let Some(plan) = prepared.indexed_select(&mut ranges, constraint, ids.len()) {
+            // Data-graph targets run after all shapes-graph targets and may
+            // append results even when this is the only targeted shape.
+            let sole_batch =
+                self.shapes.targeted.len() == 1 && self.data.pred_id(&sh("shape")).is_none();
+            plan.emit_targets(&mut ranges, sole_batch, ids, constraint, stamp, out);
+        } else if let Some(test) = prepared.indexed_exists(ranges.data, constraint) {
+            for &id in ids {
+                if let Some((node, fields)) = test.solution(&mut ranges, id, constraint) {
+                    out.push(stamp(node, fields));
+                }
+            }
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Prime a constraint for the whole focus set. An indexed projection
+    /// scans at the point of emission. Other batchable constraints group
+    /// solutions from VALUES queries for the same walk.
+    fn prime_sparql_batch(&mut self, sid: usize, foci: &[Term]) {
+        for component in &self.shapes.shapes[sid].components {
+            let Component::Sparql(idx) = *component else {
+                continue;
+            };
+            let constraint = &self.shapes.sparql[idx];
+            let Some(prepared) = Self::batch_query(constraint, foci.len()) else {
+                continue;
+            };
+            // A sole SPARQL component cannot recurse into this shape. The
+            // targeted walk visits each focus once and owns its results.
+            let batch = prepared.evaluate_batch(
+                &mut self.ranges,
                 foci,
                 constraint,
-                |focus, fields| self.stamp_sparql(sid, idx, focus, fields),
+                self.shapes.shapes[sid].components.len() == 1,
             );
-            self.sparql_batch.insert((sid, idx), map);
+            self.sparql_batch.insert((sid, idx), batch);
         }
     }
 
@@ -2248,23 +3106,22 @@ impl<'a> Validator<'a> {
         &mut self,
         sid: usize,
         focus: &Term,
+        fid: Option<Id>,
         idx: usize,
         out: &mut Vec<ValidationResult>,
     ) {
-        // (sq-7d3dj.33.1) Fast path: drain the results this focus already
-        // received when the shape's constraints were batch-evaluated (the common
-        // top-level targeted case). Every focus covered by the batch has an entry —
-        // even with zero violations — so a `Some(_)` here means "already computed",
-        // never "not yet run"; we must not fall through and re-execute per-focus.
-        if let Some(per_focus) = self.sparql_batch.get(&(sid, idx)) {
-            if let Some(results) = per_focus.get(focus) {
-                out.extend(results.iter().cloned());
-                return;
-            }
+        let shapes = self.shapes;
+        let constraint = &shapes.sparql[idx];
+        let stamp = |node, fields| Self::stamp_sparql(shapes, sid, idx, node, fields);
+        if self
+            .sparql_batch
+            .get_mut(&(sid, idx))
+            .is_some_and(|batch| batch.emit(&mut self.ranges, focus, fid, constraint, stamp, out))
+        {
+            return;
         }
         // Per-focus fallback: a non-batchable constraint, a focus outside the primed
         // set (a nested / `sh:shape` data-graph validation), or a single-focus shape.
-        let constraint = &self.shapes.sparql[idx];
         if constraint.deactivated {
             return;
         }
@@ -2276,7 +3133,7 @@ impl<'a> Validator<'a> {
             data,
             focus,
             constraint,
-            |fields| self.stamp_sparql(sid, idx, focus, fields),
+            |fields| stamp(focus.clone(), fields),
             out,
         );
     }
@@ -2387,8 +3244,8 @@ impl<'a> Validator<'a> {
                     focus,
                     &bindings,
                     &messages,
-                    |fields: ComponentResultFields| ValidationResult {
-                        focus_node: fields.focus,
+                    |fields| ValidationResult {
+                        focus_node: focus.clone(),
                         path: fields.path.or_else(|| shape_path.clone()),
                         value: fields.value,
                         source_shape: shape_node.clone(),
@@ -2409,33 +3266,6 @@ impl<'a> Validator<'a> {
                 );
             }
         }
-    }
-
-    /// (sq-vg3y) The allowed-predicate set P for `sh:closed sh:ByTypes`
-    /// at value node `v` (SHACL-1.2 §4.8.1 `collectProperties`): the IRI properties
-    /// reachable via `sh:property/sh:path` from every shape that the value node's
-    /// `rdf:type`s pull in — transitively through `rdfs:subClassOf`, inbound
-    /// `sh:targetClass`, and `sh:node` — plus `rdf:type` and the shape's own
-    /// `sh:ignoredProperties`. The shapes-graph traversal is DATA-INDEPENDENT, so
-    /// it is precomputed once per shapes node into [`ShapesModel::by_types_closure`]
-    /// at parse time; here we just union the closures for the shape's own node and
-    /// for each `rdf:type` of the value node (read from the DATA graph).
-    fn close_by_types_allowed(&self, sid: usize, v: &Term, ignored: &[String]) -> Vec<String> {
-        const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
-        let mut allowed: rustc_hash::FxHashSet<String> = ignored.iter().cloned().collect();
-        allowed.insert(RDF_TYPE.to_string());
-        let mut add = |node: &Term| {
-            if let Some(props) = self.shapes.by_types_closure(node) {
-                allowed.extend(props.iter().cloned());
-            }
-        };
-        // The shape's own node carries sh:closed and is the rdfs:Class in the
-        // closed-003/004 tests, then every rdf:type of the value node.
-        add(&self.shapes.shapes[sid].node);
-        for ty in self.data.objects(v, RDF_TYPE) {
-            add(&ty);
-        }
-        allowed.into_iter().collect()
     }
 
     /// Compare each value node's exact key against the shape's target nodes.
@@ -2789,7 +3619,10 @@ fn datatype_ok_id(g: &GraphView, id: Id, dts: &[String]) -> bool {
             value,
             datatype,
             lang,
-        } => dts.iter().any(|dt| dt == datatype) && well_formed_parts(value, datatype, lang.is_some()),
+        } => {
+            dts.iter().any(|dt| dt == datatype)
+                && well_formed_parts(value, datatype, lang.is_some())
+        }
         _ => false,
     }
 }
@@ -2900,14 +3733,7 @@ fn cmp_literals(a: &Literal, b: &Literal) -> Option<Ordering> {
 /// its lexical with one correctly-rounded conversion, whatever its length.
 /// `None` (incomparable, so a validation result) for an ill-typed lexical, such as
 /// `"1.5"^^xsd:integer` or an out-of-range `xsd:byte`, or a `NaN` operand.
-fn cmp_numeric(
-    a: &str,
-    ka: NumKind,
-    da: &str,
-    b: &str,
-    kb: NumKind,
-    db: &str,
-) -> Option<Ordering> {
+fn cmp_numeric(a: &str, ka: NumKind, da: &str, b: &str, kb: NumKind, db: &str) -> Option<Ordering> {
     match ka.max(kb) {
         NumKind::Double => floating::<f64>(a, ka, da)?.partial_cmp(&floating::<f64>(b, kb, db)?),
         NumKind::Float => floating::<f32>(a, ka, da)?.partial_cmp(&floating::<f32>(b, kb, db)?),
@@ -3072,10 +3898,7 @@ fn cmp_temporal(a: &str, da: &str, b: &str, db: &str) -> Option<Ordering> {
             let anchored = format!("1972-12-31T{v}");
             ExactTemporal::of_lit(&anchored, &dt)?;
             Some(match v.strip_prefix("24:00:00") {
-                Some(rest) => format!(
-                    "1972-12-31T00:00:00{}",
-                    rest.trim_start_matches(['.', '0'])
-                ),
+                Some(rest) => format!("1972-12-31T00:00:00{}", rest.trim_start_matches(['.', '0'])),
                 None => anchored,
             })
         };
@@ -3386,6 +4209,1305 @@ fn is_float(v: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn ttl(body: &str) -> Graph {
+        let prefixes = "@prefix ex: <urn:ex:> . @prefix sh: <http://www.w3.org/ns/shacl#> .";
+        Graph::load_str(&format!("{prefixes} {body}"), "turtle").unwrap()
+    }
+
+    #[test]
+    fn closed_by_types_skips_empty_property_paths() {
+        let shapes = ttl("ex:S sh:targetNode ex:doc ;
+                          sh:property [ sh:path ex:author ; sh:node ex:Agent ; sh:closed sh:ByTypes ],
+                                      [ sh:path ex:editor ; sh:node ex:Agent ; sh:closed sh:ByTypes ] .
+                          ex:Agent sh:property [ sh:path ex:name ], [ sh:path ex:email ] .");
+        let model = ShapesModel::parse(&shapes);
+        for (links, builds, violations) in [
+            ("", 0, 0),
+            ("ex:doc ex:author ex:a .", 1, 0),
+            ("ex:doc ex:editor ex:b .", 1, 1),
+        ] {
+            let data = ttl(&format!(
+                "ex:doc ex:title 'Report' . ex:a ex:name 'A' . ex:b ex:extra 1 . {links}"
+            ));
+            let run = || crate::validate_with_model(&data, &model);
+            let before = CLOSED_BASE_BUILDS.with(Cell::get);
+            let report = run();
+            assert_eq!(
+                CLOSED_BASE_BUILDS.with(Cell::get) - before,
+                builds,
+                "{links}"
+            );
+            let reference = with_id_fastpath_disabled(run);
+            assert_eq!(format!("{report:?}"), format!("{reference:?}"));
+            assert_eq!(report.results.len(), violations);
+            assert_eq!(report.conforms, violations == 0);
+        }
+    }
+
+    /// Every way in which one shape refers to another, with cycles, shared shapes,
+    /// repeated values and statement overrides.
+    #[test]
+    fn heap_frames_match_the_call_stack() {
+        let shapes = ttl("
+            ex:A sh:targetClass ex:T ; sh:message 'A' ;
+                sh:property [ sh:path ex:next ; sh:minCount 1 ; sh:node ex:A ],
+                            [ sh:path ex:next ; sh:property ex:Name ; sh:not ex:Bad ] ;
+                sh:property ex:Name, ex:Members, ex:Loop ;
+                sh:node ex:B {| sh:message 'node of A' ; sh:severity sh:Warning |} .
+            ex:B sh:or ( ex:Bad ex:Named ex:C ) ; sh:xone ( ex:Named ex:C ) ; sh:and ( ex:B ex:C ex:C ) .
+            ex:C sh:property [ sh:path ex:next ; sh:someValue ex:Bad ] ; sh:node ex:A .
+            ex:Name sh:path ex:name ; sh:minCount 1 ; sh:datatype ex:none .
+            ex:Named sh:property ex:Name ; sh:deactivated false .
+            ex:Bad sh:in ( ex:b ) ; sh:condition ex:Gate .
+            ex:Gate sh:property [ sh:path ex:next ; sh:maxCount 1 ] .
+            ex:Loop sh:path ex:next ; sh:property ex:Loop, ex:Name .
+            ex:Members sh:path ex:list ; sh:memberShape ex:Member .
+            ex:Member sh:property [ sh:path ex:name ; sh:minCount 1 ], ex:Members ; sh:node ex:Bad .
+            ex:Q sh:targetNode ex:a, ex:b ;
+                sh:property [ sh:path ex:next ; sh:qualifiedValueShape ex:Bad ;
+                              sh:qualifiedMinCount 1 ; sh:qualifiedValueShapesDisjoint true ],
+                            [ sh:path ex:next ; sh:qualifiedValueShape ex:Gate ;
+                              sh:qualifiedMaxCount 0 ; sh:qualifiedValueShapesDisjoint true ],
+                            [ sh:path ex:next ; sh:reifierShape ex:Named ] .
+            ex:W sh:targetWhere ex:Gate ; sh:node ex:Bad .");
+        let data = ttl("
+            ex:a a ex:T ; ex:next ex:b, ex:c ; ex:list ( ex:b ex:b ex:c ) .
+            ex:b a ex:T ; ex:next ex:a {| ex:name 'r' |} ; ex:name 'b' .
+            ex:c a ex:T ; ex:next ex:c {| ex:by ex:a |} ; ex:list ( ex:a ) .");
+        let native = format!("{:?}", crate::validate(&data, &shapes));
+        assert!(native.contains("QualifiedMaxCount") && native.contains("node of A"));
+        for depth in 0..4 {
+            FORCE_NATIVE_DEPTH.with(|d| d.set(Some(depth)));
+            let heap = format!("{:?}", crate::validate(&data, &shapes));
+            FORCE_NATIVE_DEPTH.with(|d| d.set(None));
+            assert_eq!(heap, native, "call depth {depth}");
+        }
+    }
+
+    #[test]
+    fn closed_keeps_single_focus_predicates_local() {
+        let data = ttl("ex:root ex:link ex:a, ex:b .
+                        ex:a ex:owner ex:user ; ex:extra 1 . ex:b ex:owner ex:user .");
+        for (target, mode, cached) in [
+            ("sh:targetNode ex:a", "true", 0),
+            ("sh:targetSubjectsOf ex:extra", "true", 0),
+            ("sh:targetNode ex:root ; sh:path ex:link", "true", 0),
+            ("sh:targetSubjectsOf ex:owner", "true", 1),
+            ("sh:targetNode ex:a", "sh:ByTypes", 0),
+        ] {
+            let shapes = ttl(&format!(
+                "ex:S {target} ; sh:closed {mode} ;
+                      sh:property [ sh:path ex:owner ; sh:hasValue ex:user ] ."
+            ));
+            let model = ShapesModel::parse(&shapes);
+            let run = || crate::validate_with_model(&data, &model);
+            let report = run();
+            assert_eq!(
+                CLOSED_CACHE_ENTRIES.with(Cell::get),
+                cached,
+                "{target} {mode}"
+            );
+            let reference = with_id_fastpath_disabled(run);
+            assert_eq!(format!("{report:?}"), format!("{reference:?}"));
+            assert_eq!(report.results.len(), 1);
+            assert_eq!(
+                report.results[0].path,
+                Some(Path::Predicate("urn:ex:extra".into()))
+            );
+        }
+
+        // Both values of a single focus visit the same nested shape.
+        let nested = ttl("ex:S sh:targetNode ex:root ; sh:path ex:link ;
+                              sh:node [ sh:closed true ; sh:ignoredProperties (ex:owner ex:extra) ] .");
+        assert!(crate::validate(&data, &nested).conforms);
+        assert_eq!(CLOSED_CACHE_ENTRIES.with(Cell::get), 1);
+    }
+
+    #[test]
+    fn closed_predicates_are_resolved_once_per_constraint_and_graph() {
+        let shapes = ttl(r#"ex:S sh:targetSubjectsOf ex:p ; sh:closed true ;
+                    sh:ignoredProperties (ex:q ex:missing "ignored") ;
+                    sh:property [ sh:path ex:p ], [ sh:path [ sh:inversePath ex:r ] ] .
+               ex:T sh:targetSubjectsOf ex:p ; sh:closed true ;
+                    sh:ignoredProperties (ex:p ex:r) ."#);
+        let model = ShapesModel::parse(&shapes);
+        // Reuse the shapes with different dictionary assignments.
+        for first in ["", "ex:x ex:missing ex:q ; ex:r ex:p ."] {
+            let data = ttl(&format!(
+                "{first} ex:a ex:p 1 ; ex:q 2 ; ex:r 3, 4 . ex:b ex:p 5 ."
+            ));
+            let run = || crate::validate_with_model(&data, &model);
+            let report = run();
+            let reference = with_id_fastpath_disabled(run);
+            assert_eq!(format!("{report:?}"), format!("{reference:?}"));
+            assert_eq!(report.results.len(), 3);
+
+            let mut v = Validator::new(&data, &model, SeverityPolicy::Shacl12);
+            for &sid in &model.targeted {
+                let mut out = Vec::new();
+                let targets = v.focus_nodes(sid);
+                let hint = |i: usize| Some(data.id_of(&targets[i]));
+                let before = crate::view::ID_LOOKUPS.with(Cell::get);
+                v.validate_shape_at(sid, &targets[0], hint(0), &mut out);
+                let lookups = crate::view::ID_LOOKUPS.with(Cell::get);
+                assert!(lookups > before);
+                v.validate_shape_at(sid, &targets[1], hint(1), &mut out);
+                assert_eq!(crate::view::ID_LOOKUPS.with(Cell::get), lookups);
+            }
+        }
+    }
+
+    #[test]
+    fn closed_by_types_does_not_resolve_unused_inherited_predicates() {
+        let data = ttl("ex:a a ex:A ; ex:updated true ; ex:name 'A' .
+                        ex:b a ex:B ; ex:updated true ; ex:name 'B' ; ex:extra 1 .
+                        ex:other ex:price 2 .");
+        let validate = |extra: &str| {
+            let shapes = ttl(&format!(
+                "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+                 ex:S sh:targetSubjectsOf ex:updated ; sh:closed sh:ByTypes ;
+                      sh:ignoredProperties (ex:updated) .
+                 ex:A rdfs:subClassOf ex:Item . ex:B rdfs:subClassOf ex:Item .
+                 ex:Item sh:property [ sh:path ex:name ] {extra} ."
+            ));
+            let model = ShapesModel::parse(&shapes);
+            let before = crate::view::ID_LOOKUPS.with(Cell::get);
+            let report = crate::validate_with_model(&data, &model);
+            let lookups = crate::view::ID_LOOKUPS.with(Cell::get) - before;
+            assert_eq!(report.results.len(), 1);
+            assert_eq!(
+                report.results[0].path,
+                Some(Path::Predicate("urn:ex:extra".into()))
+            );
+            (report.to_json(), lookups)
+        };
+        // One additional predicate exists elsewhere in the data, the other is absent.
+        assert_eq!(
+            validate(""),
+            validate(", [ sh:path ex:price ], [ sh:path ex:sku ]")
+        );
+    }
+
+    #[test]
+    fn closed_by_types_uses_the_types_of_each_value_in_report_order() {
+        let mut data = ttl(r#"ex:f ex:link ex:a, ex:b, ex:c, ex:d, ex:e .
+               ex:a ex:p 1 ; ex:q 2 ; a ex:A, ex:B ; ex:own true .
+               ex:b a ex:B ; ex:p 3, 4 ; ex:q 5 .
+               ex:c ex:q 6 ; ex:p 7 .
+               ex:d a ex:A ; ex:p 8 ; ex:q "no"@en .
+               ex:e a ex:Unknown ; ex:skip 1 ; ex:own 2 .
+               ex:root ex:lang "hello"@en ; ex:dir "hi"@ar--rtl ; ex:triple <<(ex:a ex:p ex:b)>> ."#);
+        // Graphs supplied as RDF terms can contain unchecked named nodes.
+        let iri = oxrdf::NamedNode::new_unchecked;
+        data.insert_triple(iri("urn:ex:a"), iri("urn:raw p"), iri("urn:o"))
+            .unwrap();
+        for (target, count) in [
+            ("sh:targetObjectsOf ex:link", 5),
+            ("sh:targetNode ex:f ; sh:path ex:link", 5),
+            // An unknown focus can still contribute a value via sh:values.
+            ("sh:targetNode ex:missing ; sh:values ex:b", 2),
+            ("sh:targetObjectsOf ex:lang ; sh:values ex:b", 2),
+            ("sh:targetObjectsOf ex:dir ; sh:values ex:b", 2),
+            ("sh:targetObjectsOf ex:triple ; sh:values ex:b", 2),
+        ] {
+            let mut shapes = ttl(&format!(
+                r#"ex:S {target} ; sh:closed sh:ByTypes ; sh:severity sh:Warning ;
+                        sh:ignoredProperties (ex:skip) ; sh:property [ sh:path ex:own ] .
+                   ex:A <http://www.w3.org/2000/01/rdf-schema#subClassOf> ex:Base .
+                   ex:Base sh:property [ sh:path ex:p ] .
+                   ex:B sh:node ex:Q . ex:Q sh:property [ sh:path ex:q ], ex:Raw ."#
+            ));
+            shapes
+                .insert_triple(
+                    iri("urn:ex:Raw"),
+                    iri("http://www.w3.org/ns/shacl#path"),
+                    iri("urn:raw p"),
+                )
+                .unwrap();
+            let model = ShapesModel::parse(&shapes);
+            let run = || crate::validate_with_model(&data, &model);
+            let before = crate::view::TERM_OBJECT_LOOKUPS.with(Cell::get);
+            let report = run();
+            let reads = crate::view::TERM_OBJECT_LOOKUPS.with(Cell::get) - before;
+            let reference = with_id_fastpath_disabled(run);
+            assert_eq!(format!("{report:?}"), format!("{reference:?}"), "{target}");
+            assert_eq!(report.results.len(), count, "{target}");
+            assert!(reads > 0, "{target}");
+        }
+    }
+
+    #[test]
+    fn unique_keys_match_pairwise_search_in_target_order() {
+        // a and b collide on both keys, c only on the first. The non-target
+        // x shares c's otherwise unique composite key. Empty keys never match.
+        let data = ttl(
+            "ex:a a ex:T ; ex:k 1, 2 ; ex:scope ex:s ; ex:link ex:c, ex:x, ex:a .
+             ex:b a ex:T ; ex:k 2, 1 ; ex:scope ex:s ; ex:link ex:x, ex:d .
+             ex:c a ex:T ; ex:k 1, 2 ; ex:link ex:y, ex:z .
+             ex:x ex:k 2, 1 . ex:y ex:k 3 .
+             ex:d a ex:T . _:e a ex:T . ex:f a ex:T ; ex:k 2 .",
+        );
+        for (path, keys, expected) in [
+            ("", "ex:k", 3),
+            ("", "(ex:k ex:scope)", 2),
+            ("", "ex:k, (ex:k ex:scope)", 5),
+            ("", "ex:missing", 0),
+            ("", "(ex:missing ex:k)", 3),
+            ("sh:path ex:link ;", "(ex:k ex:scope)", 3),
+            ("sh:path ex:absent ;", "ex:k", 0),
+        ] {
+            let shapes = ttl(&format!(
+                "ex:S sh:targetClass ex:T ; sh:targetNode ex:a ; {path}
+                   sh:uniqueValuesFor {keys} ."
+            ));
+            let model = ShapesModel::parse(&shapes);
+            let mut v = Validator::new(&data, &model, SeverityPolicy::Shacl12);
+            let sid = model.targeted[0];
+            let shape = &model.shapes[sid];
+            let targets = v.focus_nodes(sid);
+            let mut reference = Vec::new();
+            let mut expected_lookups = 0;
+            for focus in &targets {
+                let values = shape
+                    .path
+                    .as_ref()
+                    .map_or_else(|| vec![focus.clone()], |p| p.values(&v.data, focus));
+                for component in &shape.components {
+                    let Component::UniqueValuesFor(props) = component else {
+                        unreachable!()
+                    };
+                    // Compare property sets directly, independently of the
+                    // sorted string keys. Count probes up to the first match.
+                    let before = crate::view::TERM_OBJECT_LOOKUPS.with(Cell::get);
+                    let signature = |node| -> Vec<FxHashSet<Term>> {
+                        props
+                            .iter()
+                            .map(|p| v.data.objects(node, p).into_iter().collect())
+                            .collect()
+                    };
+                    for value in &values {
+                        let key = signature(value);
+                        if key.iter().any(|part| !part.is_empty())
+                            && targets.iter().any(|t| t != value && signature(t) == key)
+                        {
+                            reference.push(focus);
+                        }
+                    }
+                    expected_lookups += crate::view::TERM_OBJECT_LOOKUPS.with(Cell::get) - before;
+                }
+            }
+            assert_eq!(reference.len(), expected);
+            let lookups = crate::view::TERM_OBJECT_LOOKUPS.with(Cell::get);
+            let report = crate::validate_with_model(&data, &model);
+            assert_eq!(report.conforms, expected == 0);
+            assert!(report.results.iter().all(|r| r.value.is_none()));
+            let actual: Vec<_> = report.results.iter().map(|r| &r.focus_node).collect();
+            assert_eq!(actual, reference, "{path} {keys}");
+            assert_eq!(
+                crate::view::TERM_OBJECT_LOOKUPS.with(Cell::get),
+                lookups + expected_lookups,
+                "{path} {keys}"
+            );
+        }
+    }
+
+    #[test]
+    fn standalone_uniqueness_reads_each_key_once_until_a_match() {
+        // Serial parsing places the matching peer halfway through the targets.
+        let mut text = String::from("@prefix ex: <urn:ex:> . ");
+        for i in 0..80 {
+            text.push_str(&format!("ex:u{i} a ex:User ; ex:email ex:e{i} . "));
+        }
+        text.push_str("ex:applicant a ex:User ; ex:email ex:e40 .");
+        let data = Graph::load_str(&text, "trig").unwrap();
+        let shapes = ttl("ex:S sh:targetClass ex:User ; sh:uniqueValuesFor ex:email .");
+        let model = ShapesModel::parse(&shapes);
+        let sid = model.targeted[0];
+        // Count both term and ID lookups so a second pass over the keys is visible.
+        let reads = || {
+            crate::view::TERM_OBJECT_LOOKUPS.with(Cell::get)
+                + crate::view::OUTGOING_POINT_SCANS.with(Cell::get)
+        };
+        for graph in [&data, &data.fork().into_compressed()] {
+            assert!(!graph.store().has_overlay());
+            let checks = ["applicant", "u1"].map(|name| {
+                let focus = oxrdf::NamedNode::new(format!("urn:ex:{name}"))
+                    .unwrap()
+                    .into();
+                let before = reads();
+                let holds = conforms_node(graph, &model, sid, &focus, SeverityPolicy::Shacl12);
+                (holds, reads() - before)
+            });
+            // Read the focus, then peers up to and including u40, or all except self.
+            assert_eq!(checks, [(false, 42), (true, 81)]);
+        }
+    }
+
+    #[test]
+    fn indexed_focus_ids_reach_properties_in_target_order() {
+        let data = ttl(
+            "ex:Sub <http://www.w3.org/2000/01/rdf-schema#subClassOf> ex:T .
+             ex:a a ex:T, ex:Sub ; ex:p ex:a, ex:b, 42 .
+             ex:b a ex:Sub ; ex:p ex:a . _:c a ex:T ; ex:p ex:b .",
+        );
+        for (target, count, lookups) in [
+            ("sh:targetClass ex:T", 3, 0),
+            ("a sh:ShapeClass", 3, 0),
+            ("sh:targetClass ex:Sub", 2, 0),
+            ("sh:targetSubjectsOf ex:p", 3, 0),
+            ("sh:targetObjectsOf ex:p", 3, 0),
+            ("sh:targetClass ex:T ; sh:targetNode ex:a, ex:absent", 4, 4),
+            ("sh:targetSubjectsOf ex:missing", 0, 0),
+        ] {
+            let shapes = ttl(&format!(
+                "ex:T a sh:NodeShape ; {target} ; sh:uniqueValuesFor ex:p ;
+                   sh:property [ sh:path ex:p ; sh:maxCount 1 ] ;
+                   sh:property [ sh:path ex:missing ; sh:minCount 1 ] ."
+            ));
+            let model = ShapesModel::parse(&shapes);
+            assert_eq!(crate::count_focus_nodes(&data, &model), count, "{target}");
+            let before = FOCUS_LOOKUPS.with(Cell::get);
+            let report = crate::validate_with_model(&data, &model);
+            assert_eq!(FOCUS_LOOKUPS.with(Cell::get) - before, lookups, "{target}");
+            assert_eq!(
+                report.results.len(),
+                count + usize::from(count > 0),
+                "{target}"
+            );
+            let reference = with_id_fastpath_disabled(|| crate::validate_with_model(&data, &model));
+            assert_eq!(format!("{report:?}"), format!("{reference:?}"), "{target}");
+        }
+    }
+
+    fn assert_indexed_report(data: &Graph, case: &str, results: usize, reads: usize) {
+        let model = ShapesModel::parse(&ttl(case));
+        let run = || crate::validate_with_model(data, &model);
+        let before = crate::view::TERM_READS.with(Cell::get);
+        let actual = run();
+        let materialized = crate::view::TERM_READS.with(Cell::get) - before;
+        let reference = with_id_fastpath_disabled(run);
+        assert_eq!(actual.results.len(), results, "{case}");
+        assert_eq!(format!("{actual:?}"), format!("{reference:?}"), "{case}");
+        assert_eq!(materialized, reads, "{case}");
+    }
+
+    #[test]
+    fn indexed_unique_checks_retain_the_term_walk() {
+        let data = ttl("ex:a a ex:T ; ex:k 1, 2 ; ex:other ex:x .
+             ex:b a ex:T ; ex:k 2, 1 . ex:c a ex:T ; ex:k 1 .
+             ex:d a ex:T . ex:e a ex:T .");
+        // The ordinary walk materializes the focus list once for the shape
+        // and once for its cached uniqueness targets, even for empty keys.
+        for (keys, extra, count) in [
+            ("ex:k", "", 2),
+            ("ex:absent", "", 0),
+            ("(ex:k ex:other)", "", 0),
+            ("(ex:k ex:absent)", "", 2),
+            ("ex:absent", "sh:nodeKind sh:IRI ;", 0),
+        ] {
+            let case = format!("ex:S sh:targetClass ex:T ; {extra} sh:uniqueValuesFor {keys} .");
+            assert_indexed_report(&data, &case, count, 10);
+        }
+        let literals = "ex:S sh:targetObjectsOf ex:k ; sh:uniqueValuesFor ex:absent .";
+        assert_indexed_report(&data, literals, 0, 4);
+    }
+
+    #[test]
+    fn indexed_properties_only_resolve_foci_for_reports() {
+        let data = ttl(
+            "ex:Sub <http://www.w3.org/2000/01/rdf-schema#subClassOf> ex:T .
+             ex:a a ex:T, ex:Sub ; ex:p ex:x, ex:y . ex:b a ex:Sub ; ex:p ex:x .
+             ex:c a ex:T . ex:x a ex:Item . ex:y a ex:Item .
+             ex:t ex:link ex:a, ex:b, ex:c ; ex:mixed ex:a, ex:b, 42 .",
+        );
+        let class = "sh:targetClass ex:T";
+        let covered = "sh:path ex:p ; sh:nodeKind sh:IRI ; sh:class ex:Item ; sh:maxCount 2";
+        let counts = "sh:path ex:p ; sh:minCount 1 ; sh:maxCount 1";
+        let siblings = "sh:targetClass ex:T ; sh:property [ sh:path ex:p ; sh:maxCount 1 ]";
+        let disabled = "sh:targetClass ex:T ; sh:property ex:P {| sh:deactivated true |}";
+        let inverse = "sh:path [ sh:inversePath ex:link ] ; sh:minCount 1";
+        let sequence = "sh:path ( ex:p ex:absent ) ; sh:maxCount 0";
+        let nested = "sh:path ex:p ; sh:property [ sh:path ex:q ; sh:maxCount 1 ]";
+        let annotated = "sh:path ex:p ; sh:datatype ex:Absent {| sh:deactivated true |}";
+        let conditional = "sh:path ex:p ; sh:condition [ sh:in (ex:b) ] ; sh:maxCount 0";
+        let failing = r#"sh:path ex:q ; sh:minCount 1 ;
+            sh:sparql [ sh:select "SELECT $this (true AS ?failure) WHERE {}" ]"#;
+        for (target, property, results, reads) in [
+            (class, covered, 0, 0),
+            (class, counts, 2, 2),
+            (siblings, counts, 3, 2),
+            (
+                class,
+                "sh:path ex:p ; sh:minCount 2 ; sh:hasValue ex:x",
+                3,
+                2,
+            ),
+            (class, "sh:path ex:p ; sh:datatype ex:Absent", 3, 5),
+            (
+                class,
+                "sh:path ex:p ; sh:equals ex:p ; sh:disjoint ex:link",
+                0,
+                0,
+            ),
+            ("sh:targetSubjectsOf ex:p", covered, 0, 0),
+            ("sh:targetObjectsOf ex:link", covered, 0, 0),
+            (class, inverse, 0, 0),
+            (class, sequence, 0, 0),
+            (class, r#"sh:path ex:p ; sh:pattern "^urn:""#, 0, 0),
+            (class, r#"sh:path ex:p ; sh:pattern "[""#, 0, 0),
+            // Mixed targets, recursion and shape-level checks still need terms.
+            ("sh:targetObjectsOf ex:mixed", covered, 0, 3),
+            ("sh:targetClass ex:T ; sh:nodeKind sh:IRI", covered, 0, 3),
+            ("sh:targetClass ex:T ; sh:deactivated true", counts, 0, 3),
+            (
+                class,
+                "sh:path ex:p ; sh:deactivated true ; sh:maxCount 0",
+                0,
+                3,
+            ),
+            (class, "sh:path ex:q ; sh:values ex:v ; sh:minCount 1", 0, 3),
+            (class, "sh:path ex:p ; sh:node [ sh:nodeKind sh:IRI ]", 0, 5),
+            (class, "sh:nodeKind sh:IRI", 0, 3),
+            (disabled, counts, 0, 3),
+            (class, nested, 0, 6),
+            (class, annotated, 0, 3),
+            (class, conditional, 1, 3),
+            // A processing failure discards this property's results, preserving siblings.
+            (siblings, failing, 1, 3),
+        ] {
+            let case = format!(
+                r#"ex:S {target} ; sh:property ex:P, ex:Q .
+                   ex:P {property} ; sh:severity sh:Warning ; sh:message "problem" .
+                   ex:Q sh:path ex:absent ; sh:maxCount 0 ."#
+            );
+            assert_indexed_report(&data, &case, results, reads);
+        }
+    }
+
+    #[test]
+    fn indexed_properties_decline_the_whole_shape_for_non_leaf_siblings() {
+        let data = ttl("ex:a a ex:T ; ex:p ex:b . ex:b a ex:T ; ex:p ex:a .");
+        for (inner, count) in [
+            ("ex:P . ex:P sh:path ex:p ; sh:property ex:P", 2),
+            ("ex:P . ex:P sh:path ex:p ; sh:node ex:S", 4),
+            ("ex:P . ex:P sh:path ex:p ; sh:node ex:Other", 4),
+            ("[ sh:path ex:p ; sh:node ex:S ]", 4),
+            ("[ sh:path ex:p ; sh:node ex:Other ]", 4),
+        ] {
+            let shapes = ttl(&format!(
+                "ex:S sh:targetClass ex:T ;
+                   sh:property [ sh:path ex:q ; sh:minCount 1 ] ;
+                   sh:property {inner} .
+                 ex:Other sh:nodeKind sh:Literal ."
+            ));
+            let model = ShapesModel::parse(&shapes);
+            let run = || {
+                let before = PROPERTY_FRAMES.with(Cell::get);
+                let report = crate::validate_with_model(&data, &model);
+                (report, PROPERTY_FRAMES.with(Cell::get) - before)
+            };
+            let (actual, frames) = run();
+            let (reference, expected_frames) = with_id_fastpath_disabled(run);
+            assert_eq!(format!("{actual:?}"), format!("{reference:?}"));
+            assert_eq!(actual.results.len(), count, "{inner}");
+            assert_eq!(frames, expected_frames, "{inner}");
+        }
+    }
+
+    #[test]
+    fn nested_property_resolves_a_changed_focus() {
+        let data = ttl("ex:a a ex:T ; ex:p ex:b ; ex:q 1 .");
+        let shapes = ttl("ex:S sh:targetClass ex:T ;
+               sh:property [ sh:path ex:p ; sh:property [ sh:path ex:q ; sh:minCount 1 ] ] .");
+        let before = FOCUS_LOOKUPS.with(Cell::get);
+        let report = crate::validate(&data, &shapes);
+        assert_eq!(FOCUS_LOOKUPS.with(Cell::get) - before, 1);
+        assert_eq!(report.results.len(), 1);
+        assert_eq!(report.results[0].focus_node.to_string(), "<urn:ex:b>");
+    }
+
+    // The two objects differ only at the innermost IRI. They materialize
+    // as distinct terms at depth 64 and as the same term at depth 65.
+    fn check_triple_term_foci(shape: &str) {
+        let shapes = ttl(shape);
+        for depth in [64, 65] {
+            let objects = ["<urn:o0>", "<urn:o1>"].map(|leaf| {
+                format!(
+                    "{}{leaf}{}",
+                    "<<( <urn:s> <urn:q> ".repeat(depth),
+                    " )>>".repeat(depth)
+                )
+            });
+            // Both shapes conform only for a single object reachable via r.
+            for (count, linked) in [(1, 0), (2, 0), (2, 1)] {
+                let mut text = String::new();
+                for object in &objects[..count] {
+                    text.push_str(&format!("<urn:a> <urn:p> {object} .\n"));
+                }
+                text.push_str(&format!("<urn:b> <urn:r> {} .\n", objects[linked]));
+                let data = Graph::load_str(&text, "ntriples").unwrap();
+                let report = crate::validate_strict(&data, &shapes).unwrap();
+                let conforms = depth == 64 && count == 1;
+                assert_eq!(report.conforms, conforms, "{depth}/{count}/{linked}");
+                assert_eq!(report.results.len(), usize::from(!conforms));
+                let reference =
+                    with_id_fastpath_disabled(|| crate::validate_strict(&data, &shapes).unwrap());
+                assert_eq!(format!("{report:?}"), format!("{reference:?}"));
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_triple_term_foci_are_distinct_by_term_before_conditions() {
+        check_triple_term_foci(
+            "ex:S sh:targetObjectsOf <urn:p> ;
+               sh:condition [ sh:path [ sh:inversePath <urn:r> ] ; sh:maxCount 0 ] ;
+               sh:nodeKind sh:IRI .",
+        );
+    }
+
+    #[test]
+    fn nested_properties_resolve_materialized_triple_term_foci() {
+        check_triple_term_foci(
+            "ex:S sh:targetNode <urn:a> ; sh:node [
+               sh:property [ sh:path <urn:p> ; sh:node [
+                 sh:property [ sh:path [ sh:inversePath <urn:r> ] ; sh:minCount 1 ]
+               ] ]
+             ] .",
+        );
+    }
+
+    fn check_directional_foci(shape: &str, predicate: &str) {
+        let shapes = ttl(shape);
+        for tag in ["en--ltr", "ar--rtl"] {
+            let text = format!(r#"<urn:other> <urn:{predicate}> "Hello"@{tag} ."#);
+            let (mut dict, mut rows) = Graph::parse_to_triples(&text, "nt").unwrap();
+            // N3 log:langlit interns the whole tag with rdf:langString. The
+            // parser uses rdf:dirLangString for the same directional term.
+            let parsed = rows[0][2];
+            let inferred = dict.intern_lit("Hello", RDF_LANG_STRING, Some(tag));
+            assert_ne!(parsed, inferred);
+            assert_eq!(dict.term(parsed), dict.term(inferred));
+            rows.push([dict.intern_iri("urn:s"), dict.intern_iri("urn:p"), inferred]);
+            let data = Graph::from_parts(dict, rows);
+            let report = crate::validate_strict(&data, &shapes).unwrap();
+            let reference =
+                with_id_fastpath_disabled(|| crate::validate_strict(&data, &shapes).unwrap());
+            assert!(!reference.conforms);
+            assert_eq!(reference.results.len(), 1);
+            assert_eq!(format!("{report:?}"), format!("{reference:?}"), "{tag}");
+        }
+    }
+
+    #[test]
+    fn indexed_directional_foci_resolve_inverse_paths_by_term() {
+        check_directional_foci(
+            "ex:S sh:targetObjectsOf <urn:p> ;
+               sh:path [ sh:inversePath <urn:q> ] ; sh:maxCount 0 .",
+            "q",
+        );
+    }
+
+    #[test]
+    fn indexed_directional_foci_are_distinct_by_term() {
+        check_directional_foci(
+            "ex:S sh:targetObjectsOf <urn:p> ; sh:nodeKind sh:IRI .",
+            "p",
+        );
+    }
+
+    #[test]
+    fn nested_properties_resolve_materialized_directional_foci() {
+        check_directional_foci(
+            "ex:S sh:targetNode <urn:s> ; sh:path <urn:p> ; sh:node [
+               sh:property [ sh:path [ sh:inversePath <urn:q> ] ; sh:maxCount 0 ]
+             ] .",
+            "q",
+        );
+    }
+
+    #[test]
+    fn reports_build_component_iris_to_length() {
+        let data = ttl("ex:a a ex:T . ex:b a ex:T .");
+        let shapes = ttl(r#"ex:S sh:targetClass ex:T ; sh:class ex:Other ;
+               sh:sparql [ sh:select "SELECT $this WHERE {}" ] ."#);
+        let report = crate::validate(&data, &shapes);
+        let mut components: Vec<_> = report.results.iter().map(|r| &r.source_component).collect();
+        components.sort();
+        assert_eq!(components.len(), 4);
+        for (component, kind) in components
+            .iter()
+            .zip(["Class", "Class", "SPARQL", "SPARQL"])
+        {
+            assert_eq!(
+                component.as_str(),
+                format!("http://www.w3.org/ns/shacl#{kind}ConstraintComponent")
+            );
+            assert_eq!(component.capacity(), component.len());
+        }
+    }
+
+    #[test]
+    fn indexed_select_sizes_the_report_from_matching_edges() {
+        // The class reaches the batch threshold. Targeting subjects of
+        // ex:p yields the same matches from a smaller set of foci.
+        let padding: String = (0..26).map(|n| format!("ex:t{n} a ex:T . ")).collect();
+        let data = ttl(&format!(
+            r#"ex:a a ex:T ; ex:p ex:x, ex:y, ex:z ; ex:flag true, false .
+               ex:b a ex:T ; ex:p ex:y, ex:x ; ex:flag true ; ex:bad true .
+               ex:c a ex:T ; ex:p ex:z ; ex:flag false .
+               ex:d a ex:T ; ex:p ex:y, ex:z, ex:x ; ex:flag true ; ex:bad true .
+               ex:e a ex:T ; ex:p ex:x, "hello"@fr .
+               ex:f a ex:T .
+               ex:x ex:q ex:yes . ex:y ex:q ex:yes . ex:z ex:q ex:no . {padding}"#
+        ));
+        let second = r#"ex:U sh:targetClass ex:T ;
+            sh:sparql [ sh:select "SELECT ?value WHERE { $this <urn:ex:flag> ?value }" ] ."#;
+        let class = "sh:targetClass ex:T";
+        let small = "sh:targetSubjectsOf ex:p";
+        let join = "$this ex:p ?v . ?v ex:q ex:yes";
+        for (target, projection, pattern, extra, count, reads, capacity) in [
+            (class, "?value", "$this ex:p ?value", "", 11, 5, 11),
+            (class, "?path", "$this ex:p ?path", "", 11, 5, 11),
+            (class, "?message", "$this ex:p ?message", "", 11, 5, 11),
+            (class, "$this", join, "", 7, 4, 7),
+            (class, "?value", "$this ex:q ?value", "", 0, 0, 0),
+            (class, "?value", "$this ex:p ?value", second, 16, 9, 16),
+            (class, "?failure", "$this ex:flag ?failure", "", 2, 4, 4),
+            (class, "?failure", "$this ex:bad ?failure", "", 0, 2, 0),
+            (small, "?value", "$this ex:p ?value", "", 11, 5, 16),
+        ] {
+            let shapes = ttl(&format!(
+                r#"ex:S {target} ; sh:sparql ex:Q .
+                   ex:Q sh:message "For {{$this}} and {{?value}}"@en ;
+                     sh:select """PREFIX ex: <urn:ex:> SELECT {projection} WHERE {{ {pattern} }}""" .
+                   {extra}"#
+            ));
+            let model = ShapesModel::parse(&shapes);
+            let run = || crate::validate_with_model(&data, &model);
+            let before = crate::view::TERM_READS.with(Cell::get);
+            let report = run();
+            let read = crate::view::TERM_READS.with(Cell::get) - before;
+            let reference = with_sparql_batching_disabled(|| with_id_fastpath_disabled(run));
+            assert_eq!(format!("{report:?}"), format!("{reference:?}"));
+            assert_eq!(report.results.len(), count, "{pattern}");
+            assert_eq!(!report.diagnostics.is_empty(), projection == "?failure");
+            assert_eq!(read, reads, "{pattern}");
+            assert_eq!(report.results.capacity(), capacity, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn indexed_select_streams_when_other_targets_share_the_report() {
+        let targets: String = (0..48)
+            .map(|i| format!("ex:t{i} a ex:T ; ex:p ex:x, ex:y . "))
+            .collect();
+        let before = "ex:A a sh:NodeShape ; sh:targetNode ex:t0 ; sh:nodeKind sh:Literal .";
+        let after = "ex:Z a sh:NodeShape ; sh:targetNode ex:t0 ; sh:nodeKind sh:Literal .";
+        let linked = "ex:Z a sh:NodeShape ; sh:nodeKind sh:Literal .";
+        for (first, last, link, count) in [
+            (before, after, "", 98),
+            (before, "", "", 97),
+            ("", linked, "ex:t0 sh:shape ex:Z .", 97),
+        ] {
+            let data = ttl(&format!("{targets} {link}"));
+            let shapes = ttl(&format!(
+                r#"{first}
+                   ex:S a sh:NodeShape ; sh:targetClass ex:T ; sh:sparql ex:Q .
+                   ex:Q sh:select "SELECT ?value WHERE {{ $this <urn:ex:p> ?value }}" .
+                   {last}"#
+            ));
+            let model = ShapesModel::parse(&shapes);
+            let run = || crate::validate_with_model(&data, &model);
+            let report = run();
+            let reference = with_sparql_batching_disabled(run);
+            assert_eq!(report.results.len(), count);
+            assert_eq!(format!("{report:?}"), format!("{reference:?}"));
+            assert_eq!(report.results.capacity(), reference.results.capacity());
+        }
+    }
+
+    #[test]
+    fn indexed_select_materializes_only_matching_iri_targets() {
+        let data = ttl(
+            "ex:Sub <http://www.w3.org/2000/01/rdf-schema#subClassOf> ex:T .
+             ex:a a ex:T, ex:Sub, ex:Single ; ex:active true ; ex:p ex:x, ex:y .
+             ex:b a ex:Sub ; ex:active true ; ex:p ex:z .
+             ex:c a ex:T ; ex:active true . ex:d a ex:T ; ex:active true .
+             ex:x ex:q ex:yes . ex:y ex:q ex:yes . ex:z ex:q ex:no .
+             ex:t ex:link ex:d, ex:b, ex:c, ex:a ; ex:mixed ex:a, ex:b, 42, _:b .",
+        );
+        let class = "sh:targetClass ex:T";
+        let edge = "$this ex:p ?value";
+        let join = "$this ex:p ?value . ?value ex:q ex:yes";
+        for (target, extra, pattern, count, reads) in [
+            (class, "", edge, 3, 2),
+            (class, "", join, 2, 1),
+            (class, "", "$this ex:q ?value", 0, 0),
+            ("sh:targetSubjectsOf ex:active", "", join, 2, 1),
+            ("sh:targetObjectsOf ex:link", "", edge, 3, 2),
+            // Mixed targets, shape-level checks and general algebra still need terms.
+            ("sh:targetObjectsOf ex:mixed", "", edge, 3, 4),
+            (class, "sh:deactivated true ;", edge, 0, 4),
+            (
+                class,
+                r#"sh:deactivated [ sh:sparqlExpr "true" ] ;"#,
+                edge,
+                0,
+                4,
+            ),
+            (class, "sh:nodeKind sh:IRI ;", edge, 3, 4),
+            (class, "sh:path ex:absent ;", edge, 3, 4),
+            (class, "sh:values ex:z ;", edge, 3, 4),
+            ("sh:targetClass ex:Single", "", edge, 2, 1),
+            (class, "sh:condition [ sh:in (ex:b) ] ;", edge, 1, 4),
+            (class, "", "$this ex:p ?value FILTER (?value != ex:z)", 2, 4),
+        ] {
+            for projection in ["?value", "$this"] {
+                let shapes = ttl(&format!(
+                    r#"ex:S {target} ; {extra} sh:sparql ex:Q .
+                       ex:Q sh:message "{{$this}} -> {{?value}}"@en ;
+                         sh:select """PREFIX ex: <urn:ex:> SELECT {projection} WHERE {{ {pattern} }}""" ."#
+                ));
+                let model = ShapesModel::parse(&shapes);
+                let run = || crate::validate_with_model(&data, &model);
+                let before = crate::view::TERM_READS.with(Cell::get);
+                let actual = run();
+                let materialized = crate::view::TERM_READS.with(Cell::get) - before;
+                let expected = with_sparql_batching_disabled(|| with_id_fastpath_disabled(run));
+                assert_eq!(actual.results.len(), count, "{target} {extra} {pattern}");
+                assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+                assert_eq!(materialized, reads, "{target} {extra} {pattern}");
+            }
+        }
+    }
+
+    fn check_select_plan(data: &Graph, target: &str, pattern: &str, rows: usize, calls: u64) {
+        let shapes = ttl(&format!(
+            r#"ex:S {target} ; sh:sparql ex:Q .
+               ex:Q sh:message "{{$this}} -> {{?value}}" ;
+                    sh:select "PREFIX ex: <urn:ex:> SELECT $this ?value WHERE {{ {pattern} }}" ."#
+        ));
+        let model = ShapesModel::parse(&shapes);
+        let run = || crate::validate_with_model(data, &model);
+        let expected = with_sparql_batching_disabled(run);
+        let before = crate::sparql::exec_count();
+        let actual = run();
+        assert_eq!(actual.results.len(), rows, "{target} {pattern}");
+        assert_eq!(actual.conforms, rows == 0);
+        assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+        assert_eq!(
+            crate::sparql::exec_count() - before,
+            calls,
+            "{target} {pattern}"
+        );
+    }
+
+    #[test]
+    fn indexed_select_follows_the_scoped_default_graph() {
+        use sparq_engine::{with_view, DatasetView, DefaultGraphMode};
+        let data = ttl("ex:x a ex:T ; ex:p ex:a . ex:y a ex:T ; ex:p ex:b . ex:a ex:q ex:yes .");
+        // Exercise both the ID walk and the materialized target list.
+        for target in ["sh:targetClass ex:T", "sh:targetNode ex:x, ex:y"] {
+            for (pattern, rows) in [
+                ("$this ex:p ?value", 2),
+                ("$this ex:p ?value . ?value ex:q ex:yes", 1),
+            ] {
+                for (default, expected, calls) in [
+                    (DefaultGraphMode::Empty, 0, 1),
+                    (DefaultGraphMode::StoreDefault, rows, 0),
+                ] {
+                    let view = DatasetView {
+                        base: &data,
+                        named: Default::default(),
+                        default,
+                    };
+                    with_view(&view, || {
+                        check_select_plan(&data, target, pattern, expected, calls)
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_select_leaves_selective_joins_to_the_engine() {
+        for (targets, degree, shared, calls) in [
+            (4, 128, false, 1),
+            (48, 128, false, 1),
+            (48, 128, true, 1),
+            (48, 2, false, 0), // A selective test alone need not displace a narrow scan.
+        ] {
+            let mut text = String::from("ex:o0 ex:q ex:yes . ex:o1 ex:q ex:yes . ");
+            for i in 0..targets {
+                text.push_str(&format!("ex:s{i} a ex:T . "));
+                let start = if shared { 0 } else { degree * i };
+                for j in 0..degree {
+                    text.push_str(&format!("ex:s{i} ex:p ex:o{} . ", start + j));
+                }
+            }
+            let data = ttl(&text);
+            let rows = if shared { 2 * targets } else { 2 };
+            for graph in [&data, &data.fork().into_compressed()] {
+                for pattern in [
+                    "$this ex:p ?value . ?value ex:q ex:yes",
+                    "?value ex:q ex:yes . $this ex:p ?value",
+                ] {
+                    check_select_plan(graph, "sh:targetClass ex:T", pattern, rows, calls);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_select_costs_all_edges_to_shared_objects() {
+        // Both graphs have few distinct objects relative to the membership
+        // set. One set exceeds the focus budget, the other fits.
+        for (members, objects, copies) in [(800, 800, 10), (32, 320, 30)] {
+            let mut text = String::from("ex:s0 ex:p ex:m0, ex:m1 . ");
+            for i in 0..40 {
+                text.push_str(&format!("ex:s{i} a ex:T . "));
+            }
+            for i in 0..members {
+                text.push_str(&format!("ex:m{i} ex:q ex:yes . "));
+            }
+            for i in 0..objects {
+                for j in 0..copies {
+                    text.push_str(&format!("ex:s{} ex:p ex:o{i} . ", (i + j) % 40));
+                }
+            }
+            let data = ttl(&text);
+            for graph in [&data, &data.fork().into_compressed()] {
+                check_select_plan(
+                    graph,
+                    "sh:targetClass ex:T",
+                    "$this ex:p ?value . ?value ex:q ex:yes",
+                    2,
+                    1,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_select_declines_repeated_probes_when_members_outnumber_edges() {
+        // Most matching subjects have no incoming edge. A small set of
+        // objects is shared across foci, with two hits in different rows.
+        for (degree, members, calls) in [
+            (1, 120, 1),
+            (2, 120, 1),
+            (15, 800, 1),
+            (30, 1600, 1),
+            (30, 400, 0),
+        ] {
+            let mut text = String::from("ex:s0 ex:p ex:m1 . ex:s1 ex:p ex:m0 . ");
+            for i in 0..members {
+                text.push_str(&format!("ex:m{i} ex:q ex:yes . "));
+            }
+            for i in 0..40 {
+                text.push_str(&format!("ex:s{i} a ex:T . "));
+                for j in 0..degree {
+                    text.push_str(&format!("ex:s{i} ex:p ex:o{} . ", i + j));
+                }
+            }
+            let data = ttl(&text);
+            for graph in [&data, &data.fork().into_compressed()] {
+                check_select_plan(
+                    graph,
+                    "sh:targetClass ex:T",
+                    "$this ex:p ?value . ?value ex:q ex:yes",
+                    2,
+                    calls,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_projection_reuses_an_outgoing_range() {
+        let mut text = String::from("ex:s7 ex:p ex:z, ex:a . ex:s37 ex:p ex:a . ");
+        for i in 0..128 {
+            text.push_str(&format!("ex:s{i} a ex:T . "));
+        }
+        let data = ttl(&text).into_compressed();
+        let before = crate::view::OUTGOING_POINT_SCANS.with(Cell::get);
+        check_select_plan(&data, "sh:targetClass ex:T", "$this ex:p ?value", 3, 0);
+        assert_eq!(crate::view::OUTGOING_POINT_SCANS.with(Cell::get), before);
+    }
+
+    #[test]
+    fn indexed_select_avoids_repeated_scans_with_pending_deletions() {
+        let mut text = String::new();
+        let mut removed = String::new();
+        for i in 0..1600 {
+            text.push_str(&format!("ex:s{i} ex:p ex:v . "));
+            if i < 64 {
+                text.push_str(&format!("ex:s{i} a ex:T ; ex:r ex:v . "));
+            }
+            if i < 1280 {
+                removed.push_str(&format!("<urn:ex:s{i}> <urn:ex:old> <urn:ex:y> .\n"));
+            }
+        }
+        let mut data = ttl(&(text + &removed));
+        let check = |g: &Graph, calls| {
+            check_select_plan(g, "sh:targetClass ex:T", "$this ex:p ?value", 64, calls)
+        };
+        check(&data, 0);
+        data.apply_delta_nquads("", &removed).unwrap();
+        assert_eq!(data.store().overlay_len(), 1280);
+        check(&data, 1);
+
+        // Restoring almost all rows leaves a sparse deletion table. A point
+        // scan still traverses its retained capacity for every focus.
+        let mut refreshed = data.fork();
+        let (_, restored) = removed.split_once('\n').unwrap();
+        refreshed.apply_delta_nquads(restored, "").unwrap();
+        assert_eq!(refreshed.store().overlay_len(), 1);
+        check(&refreshed, 1);
+
+        // A sparse predicate fits a shared range even on compact indexes.
+        data.apply_delta_nquads("", "<urn:ex:s1> <urn:ex:r> <urn:ex:v> .")
+            .unwrap();
+        check_select_plan(&data, "sh:targetClass ex:T", "$this ex:r ?value", 63, 0);
+    }
+
+    #[test]
+    fn indexed_projection_matches_batched_select_in_focus_order() {
+        let data = ttl(r#"ex:a ex:p ex:y, ex:x, ex:z ; ex:b true, false .
+               ex:b ex:p ex:x ; ex:b "value"@fr . ex:c ex:p ex:z .
+               ex:x ex:q ex:yes . ex:y ex:q ex:yes . ex:z ex:q ex:no .
+               ex:outside ex:p ex:y . ex:a ex:link ex:a ; ex:term _:n, 3, "3" .
+               _:n ex:p ex:y . ex:b ex:link _:n ."#);
+        for (select, indexed, count) in [
+            ("SELECT $this ?value WHERE { $this ex:p ?value }", true, 5),
+            (
+                "SELECT ?value WHERE { $this ex:p ?value . ?value ex:q ex:yes }",
+                true,
+                3,
+            ),
+            (
+                "SELECT ?value WHERE { ?value ex:q ex:yes . $this ex:p ?value }",
+                true,
+                3,
+            ),
+            ("SELECT $this WHERE { $this ex:p ?value }", true, 5),
+            ("SELECT ?value WHERE { $this ex:term ?value }", true, 3),
+            ("SELECT ?path $this WHERE { $this ex:p ?path }", true, 5),
+            (
+                "SELECT $this ?message WHERE { $this ex:b ?message }",
+                true,
+                3,
+            ),
+            ("SELECT ?failure WHERE { $this ex:b ?failure }", true, 2),
+            (
+                "SELECT $this ?value WHERE { $this ex:p ?value } ORDER BY DESC(?value)",
+                false,
+                5,
+            ),
+            (
+                "SELECT DISTINCT $this WHERE { $this ex:p ?value }",
+                false,
+                3,
+            ),
+            ("SELECT $this WHERE { $this ex:link $this }", false, 1),
+            ("SELECT $this WHERE { $this ?p ex:x }", false, 2),
+            ("SELECT $this WHERE { $this ex:p ex:x }", false, 2),
+            (
+                "SELECT $this ?value WHERE { $this ex:p ?value . $this ex:q ex:yes }",
+                false,
+                0,
+            ),
+            (
+                "SELECT $this ?value WHERE { $this ex:p ?value . ?value ex:q ?kind }",
+                false,
+                5,
+            ),
+            (
+                "SELECT $this ?value WHERE { $this ex:p ?value FILTER (?value = ex:x) }",
+                false,
+                2,
+            ),
+            ("SELECT $this ?value WHERE { $this ex:p ?other }", false, 5),
+            ("SELECT $this ?value WHERE { ?s ex:p ?value }", false, 28),
+            (
+                "SELECT $this WHERE { $this ex:p ?value . ?value ex:q ex:yes . ?value ex:q ex:no }",
+                false,
+                0,
+            ),
+            (
+                "SELECT $this ?value FROM <urn:empty> WHERE { $this ex:p ?value }",
+                false,
+                0,
+            ),
+        ] {
+            let validate = |extra: &str| {
+                let shapes = ttl(&format!(
+                    r#"ex:S sh:targetNode ex:c, ex:a, ex:missing, ex:b ; {extra} sh:sparql ex:Q .
+                       ex:Q sh:message "focus {{$this}}, value {{?value}}, path {{?path}}"@en ;
+                         sh:select """PREFIX ex: <urn:ex:> {select}""" ."#
+                ));
+                let model = ShapesModel::parse(&shapes);
+                let before = crate::sparql::exec_count();
+                let report = crate::validate_with_model(&data, &model);
+                (report, crate::sparql::exec_count() - before)
+            };
+            // An additional satisfied component forces the reusable VALUES batch.
+            let (reference, queries) = validate("sh:nodeKind sh:IRI ;");
+            assert_eq!(queries, 1, "{select}");
+            assert_eq!(reference.results.len(), count, "{select}");
+            let (actual, queries) = validate("");
+            assert_eq!(format!("{actual:?}"), format!("{reference:?}"), "{select}");
+            assert_eq!(queries, u64::from(!indexed), "{select}");
+        }
+
+        // Blank targets need the existing non-ground pre-binding fallback.
+        let shapes = ttl(r#"ex:S sh:targetObjectsOf ex:link ; sh:sparql ex:Q .
+             ex:Q sh:select "SELECT ?value WHERE { $this <urn:ex:p> ?value }" ."#);
+        let before = crate::sparql::exec_count();
+        let report = crate::validate(&data, &shapes);
+        assert_eq!(crate::sparql::exec_count() - before, 2);
+        assert_eq!(report.results.len(), 4);
+        let reference = with_sparql_batching_disabled(|| crate::validate(&data, &shapes));
+        assert_eq!(format!("{report:?}"), format!("{reference:?}"));
+    }
+
+    #[test]
+    fn indexed_exists_matches_individual_queries_in_both_directions() {
+        use sparq_engine::{with_view, DatasetView, DefaultGraphMode};
+        let data = ttl(r#"ex:a a ex:T ; ex:p ex:x, ex:y, ex:b, "hi"@en .
+               ex:b a ex:T ; ex:p ex:b . ex:c a ex:T . ex:x ex:p ex:b .
+               ex:a ex:child _:n, ex:c ; ex:mixed ex:a, "hello"@en, "hi"@ar--rtl, <<(ex:b ex:p ex:b)>> .
+               ex:root ex:link ex:a, _:n . _:n ex:p true ."#);
+        let class = "sh:targetClass ex:T";
+        let explicit = "sh:targetNode ex:c, ex:missing, ex:b, ex:a";
+        let edge = "FILTER EXISTS { $this ex:p ?value }";
+        let missing = "FILTER NOT EXISTS { $this ex:p ?value }";
+        let nested = "sh:path ex:child ; sh:property ex:S ;";
+        let no_incoming = "FILTER NOT EXISTS { ?s ex:p $this }";
+        let absent = "FILTER NOT EXISTS { $this ex:absent ?x }";
+        let outer = "$this ex:p ?v FILTER EXISTS { $this ex:p ?v }";
+        let check = |graph: &Graph,
+                     target: &str,
+                     extra: &str,
+                     projection: &str,
+                     body: &str,
+                     count,
+                     calls| {
+            let shapes = ttl(&format!(
+                r#"ex:S {target} ; {extra} sh:sparql ex:Q .
+                   ex:Q sh:message "Check {{$this}} and {{?value}}"@en ;
+                     sh:select """PREFIX ex: <urn:ex:> SELECT {projection} WHERE {{ {body} }}""" ."#
+            ));
+            let model = ShapesModel::parse(&shapes);
+            let run = || crate::validate_with_model(graph, &model);
+            let before = crate::sparql::exec_count();
+            let reads = crate::view::TERM_READS.with(Cell::get);
+            let report = run();
+            let decoded = crate::view::TERM_READS.with(Cell::get) - reads;
+            let executions = crate::sparql::exec_count() - before;
+            let reference = with_sparql_batching_disabled(|| with_id_fastpath_disabled(run));
+            assert_eq!(format!("{report:?}"), format!("{reference:?}"), "{body}");
+            assert_eq!(report.results.len(), count, "{body}");
+            assert_eq!(executions, calls, "{target} {body}");
+            if calls == 0 && target == class && extra.is_empty() {
+                assert_eq!(decoded, count, "{body}");
+            }
+        };
+        for (target, extra, projection, body, count, calls) in [
+            (class, "", "$this", edge, 2, 0),
+            (class, "", "$this", missing, 1, 0),
+            (class, "", "$this", "FILTER EXISTS { ?s ex:p $this }", 1, 0),
+            (class, "", "$this", no_incoming, 2, 0),
+            (class, "", "$this", absent, 3, 0),
+            // Materialized targets, sibling constraints and paths use VALUES.
+            (explicit, "", "$this", edge, 2, 1),
+            (explicit, "", "$this", missing, 2, 1),
+            (class, "sh:nodeKind sh:IRI ;", "$this", missing, 1, 1),
+            (class, "sh:path ex:child ;", "$this", missing, 1, 1),
+            // Revisit c and validate an untargeted blank child individually.
+            (class, nested, "$this", edge, 3, 2),
+            (class, nested, "$this", missing, 2, 2),
+            // Preserve scope, equality, projection and pre-binding semantics.
+            (class, "", "$this ?value", edge, 2, 1),
+            (class, "", "?value", edge, 2, 1),
+            (class, "", "$this FROM <urn:empty>", edge, 0, 1),
+            (class, "", "$this", outer, 5, 1),
+            ("sh:targetObjectsOf ex:link", "", "$this", edge, 2, 2),
+            ("sh:targetObjectsOf ex:mixed", "", "$this", edge, 1, 1),
+        ] {
+            check(&data, target, extra, projection, body, count, calls);
+        }
+        for (pattern, count) in [
+            ("?x ex:p ?y", 3),
+            ("$this ex:p $this", 1),
+            ("$this ?p ?v", 3),
+            ("$this ex:p ex:x", 1),
+            ("$this ex:p ?v . ?v ex:p ?w", 2),
+            ("$this ex:p ?v FILTER(isIRI(?v))", 2),
+        ] {
+            let body = format!("FILTER EXISTS {{ {pattern} }}");
+            check(&data, class, "", "$this", &body, count, 1);
+        }
+
+        // Direct probes must respect the same graph view as an engine query.
+        let view = DatasetView {
+            base: &data,
+            named: Default::default(),
+            default: DefaultGraphMode::Empty,
+        };
+        with_view(&view, || {
+            check(&data, class, "", "$this", edge, 0, 1);
+            check(&data, explicit, "", "$this", no_incoming, 4, 1);
+        });
+
+        // Pending updates preclude the probe even for an absent predicate.
+        let mut updated = data.fork();
+        updated
+            .apply_delta_nquads("", "<urn:ex:b> <urn:ex:p> <urn:ex:b> .")
+            .unwrap();
+        assert!(updated.store().has_overlay());
+        check(&updated, class, "", "$this", edge, 1, 1);
+        check(&updated, class, "", "$this", absent, 3, 1);
+        check(&updated, explicit, "", "$this", no_incoming, 3, 1);
+    }
+
+    #[test]
+    fn recursive_exists_groups_shared_ancestors() {
+        let mut text = String::from("ex:ancestor a ex:T . ");
+        for i in 0..64 {
+            // All levels are targets, so even nested visits can reuse the batch.
+            text.push_str(&format!(
+                "ex:n{i} a ex:T . ex:p{i} a ex:T ; ex:parent ex:ancestor .
+                 ex:item0 ex:tag ex:n{i}, ex:p{i} . "
+            ));
+            for j in 0..64 {
+                text.push_str(&format!("ex:n{i} ex:parent ex:p{j} . "));
+            }
+        }
+        for i in 0..5000 {
+            text.push_str(&format!("ex:item{i} ex:tag ex:ancestor . "));
+        }
+        let data = ttl(&text).into_compressed();
+        check_grouped_not_exists(
+            &data,
+            "sh:path ex:parent ; sh:property ex:S ;",
+            "?x <urn:ex:tag> $this",
+        );
+    }
+
+    #[test]
+    fn pending_updates_leave_the_range_budget_for_the_property_path() {
+        let mut text = String::new();
+        for i in 0..64 {
+            text.push_str(&format!("ex:n{i} a ex:T ; ex:parent ex:mid0 . "));
+            for j in 0..15 {
+                text.push_str(&format!("ex:n{i} ex:note ex:v{j} . "));
+            }
+        }
+        for i in 0..60 {
+            text.push_str(&format!("ex:mid{i} ex:parent ex:mid{} . ", i + 1));
+        }
+        let mut removed = String::new();
+        for i in 0..1000 {
+            removed.push_str(&format!("<urn:ex:old{i}> <urn:ex:unused> <urn:ex:old> .\n"));
+        }
+        let mut data = ttl(&(text + &removed));
+        data.apply_delta_nquads("<urn:ex:aux> <urn:ex:note> <urn:ex:v0> .", &removed)
+            .unwrap();
+        assert_eq!(data.store().overlay_len(), 1001);
+
+        // The note range alone fits, but opening it would crowd out the path.
+        let edge = "$this <urn:ex:note> ?v";
+        let before = crate::view::OUTGOING_POINT_SCANS.with(Cell::get);
+        check_grouped_not_exists(&data, "sh:path [ sh:oneOrMorePath ex:parent ] ;", edge);
+        assert_eq!(crate::view::OUTGOING_POINT_SCANS.with(Cell::get), before);
+        // Even a sole node constraint must decline while updates are pending.
+        check_grouped_not_exists(&data, "", edge);
+    }
+
+    fn check_grouped_not_exists(data: &Graph, extra: &str, edge: &str) {
+        let shapes = ttl(&format!(
+            r#"ex:S sh:targetClass ex:T ; {extra} sh:sparql [
+                 sh:select "SELECT $this WHERE {{ FILTER NOT EXISTS {{ {edge} }} }}" ] ."#
+        ));
+        let before = crate::sparql::exec_count();
+        let report = crate::validate(data, &shapes);
+        assert!(report.conforms && report.results.is_empty() && report.diagnostics.is_empty());
+        assert_eq!(crate::sparql::exec_count() - before, 1, "{extra} {edge}");
+    }
+
+    #[test]
+    fn sparse_sparql_batches_distinguish_empty_and_uncovered_foci() {
+        // b has no solutions. The blank target cannot go in VALUES. Only
+        // recursive validation reaches c, which is outside the target set.
+        let data = ttl("ex:a a ex:T ; ex:p 0 ; ex:link ex:c . ex:b a ex:T .
+             _:z a ex:T ; ex:p 2 . ex:c ex:p 3 .");
+        for (extra, groups, queries, violations) in [
+            ("", 1, 2, 1),
+            ("sh:path ex:link ; sh:property ex:S ;", 2, 3, 2),
+        ] {
+            let shapes = ttl(&format!(
+                r#"ex:S sh:targetClass ex:T ; {extra}
+                   sh:sparql [ sh:message "focus {{$this}} value {{?value}}"@en ;
+                     sh:select """SELECT ?value (?value = 0 AS ?failure)
+                       WHERE {{ $this <urn:ex:p> ?value }}""" ] ."#
+            ));
+            let model = ShapesModel::parse(&shapes);
+            let sid = model.targeted[0];
+            let mut v = Validator::new(&data, &model, SeverityPolicy::Shacl12);
+            let foci = v.focus_nodes(sid);
+            v.prime_sparql_batch(sid, &foci);
+            let batch = v.sparql_batch.values().next().unwrap().groups();
+            assert_eq!(batch.len(), groups, "{extra}");
+            assert_eq!(batch.values().map(|b| b.failures).sum::<usize>(), 1);
+
+            let before = crate::sparql::exec_count();
+            let report = crate::validate_with_model(&data, &model);
+            assert_eq!(crate::sparql::exec_count() - before, queries, "{extra}");
+            assert_eq!(report.results.len(), violations, "{extra}");
+            assert_eq!(report.diagnostics.len(), 1, "{extra}");
+            let reference =
+                with_sparql_batching_disabled(|| crate::validate_with_model(&data, &model));
+            assert_eq!(format!("{report:?}"), format!("{reference:?}"), "{extra}");
+        }
+    }
+
+    #[test]
+    fn sparql_batch_moves_only_single_use_results() {
+        // The recursive property visits b both through a and as a target.
+        let data = ttl("ex:a a ex:T ; ex:link ex:b ; ex:p 0 . ex:b a ex:T ; ex:p 1, 2 .");
+        for (extra, expected, remaining) in
+            [("", 2, 0), ("sh:path ex:link ; sh:property ex:S ;", 4, 2)]
+        {
+            let shapes = ttl(&format!(
+                r#"ex:S sh:targetClass ex:T ; {extra}
+                   sh:sparql [ sh:select """SELECT $this ?value (?value = 0 AS ?failure)
+                     WHERE {{ $this <urn:ex:p> ?value }} ORDER BY ?value""" ] ."#
+            ));
+            let model = ShapesModel::parse(&shapes);
+            let sid = model.targeted[0];
+            let mut v = Validator::new(&data, &model, SeverityPolicy::Shacl12);
+            let foci = v.focus_nodes(sid);
+            v.prime_sparql_batch(sid, &foci);
+            let mut results = Vec::new();
+            for focus in &foci {
+                v.validate_shape(sid, focus, &mut results);
+            }
+            let group = v.sparql_batch.values().next().unwrap().groups();
+            assert_eq!(
+                group.values().map(|b| b.results.len()).sum::<usize>(),
+                remaining
+            );
+            assert_eq!(results.len(), expected);
+            let reference =
+                with_sparql_batching_disabled(|| crate::validate_with_model(&data, &model));
+            assert_eq!(format!("{results:?}"), format!("{:?}", reference.results));
+            let report = crate::validate_with_model(&data, &model);
+            assert_eq!(report.diagnostics.len(), 1);
+            assert_eq!(format!("{report:?}"), format!("{reference:?}"));
+        }
+    }
+
     #[test]
     fn xsd_well_formedness() {
         let lit = |v: &str, dt: &str| {
@@ -3538,13 +5660,19 @@ mod tests {
         let pairs = [
             ("1970-01-01T04:12:16.1", "1970-01-01T18:12:16.1Z"),
             ("1969-12-31T14:16:40.1", "1970-01-01T04:16:40.1Z"),
-            ("1969-12-31T14:16:40.0000005", "1970-01-01T04:16:40.0000005Z"),
+            (
+                "1969-12-31T14:16:40.0000005",
+                "1970-01-01T04:16:40.0000005Z",
+            ),
         ];
         for (a, b) in pairs {
             assert_eq!(cmp_literals(&lit(a), &lit(b)), None, "{a} vs {b}");
         }
         assert_eq!(
-            cmp_literals(&lit("2000-01-01T00:00:00"), &lit("2000-01-01T14:00:00.0000004Z")),
+            cmp_literals(
+                &lit("2000-01-01T00:00:00"),
+                &lit("2000-01-01T14:00:00.0000004Z")
+            ),
             Some(Ordering::Less),
             "a fraction past the window edge is determinate"
         );

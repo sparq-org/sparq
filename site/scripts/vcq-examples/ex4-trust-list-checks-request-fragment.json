@@ -1,0 +1,12 @@
+{
+  "trustedIssuers": [{
+    "type": "TrustListReference",
+    "securingMechanism": ["DataIntegrityRdfc", "MerkleRoot"],
+    "trustListUrl": "https://registry.example/issuers.bin",
+    "trustListDigest": "uP7mA…"
+  }],
+  "cryptosuite": ["eddsa-rdfc-2022", "eddsa-sha256-merkle-2026"],
+  "statusPolicy": { "acceptedSnapshot": ["uJ9x1…"], "allowMissingStatus": false },
+  "validityTime": "2026-12-13T10:00:00Z",
+  "earliestCreated": "2026-01-01T00:00:00Z"
+}

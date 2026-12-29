@@ -4,6 +4,8 @@
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 pub mod accept;
+#[path = "accept/specificity.rs"]
+mod accept_specificity;
 pub mod baseenc;
 #[cfg(feature = "mmap")]
 mod backing;
@@ -27,6 +29,10 @@ mod fault;
 #[cfg(feature = "mmap")]
 mod checkpoint;
 #[cfg(feature = "mmap")]
+mod child_base;
+#[cfg(feature = "mmap")]
+mod named_append;
+#[cfg(feature = "mmap")]
 mod group;
 #[cfg(all(test, feature = "mmap"))]
 mod crash;
@@ -43,7 +49,10 @@ pub mod extsort;
 #[cfg(feature = "iri-fast")]
 pub mod iri;
 pub mod json;
+#[cfg(feature = "mmap")]
+mod load_file;
 pub mod meter;
+mod metered;
 mod named_index;
 #[cfg(test)]
 mod named_index_tests;
@@ -63,15 +72,17 @@ pub mod shared;
 pub mod store;
 pub mod strdist;
 pub mod temporal;
+#[cfg(feature = "untrusted-rdf")]
+pub mod untrusted;
 
 use dict::{Dict, Id};
 use temporal::Temporal;
 
 /// Per-chunk parse output: a partial dictionary + that chunk's local-id triples, one
 /// element per parallel chunk (the parallelizable half of ingest, merged downstream).
-// Used only by `parse_block` (`#[cfg(feature = "parallel")]`); match that gating
-// so neither the default non-parallel build nor the no-default-features (wasm) build flags
-// the alias as dead code under the `-D warnings` clippy gate.
+//
+// Match the gating of the parallel parsers and merge helpers so builds
+// without the feature avoid an unused type alias.
 #[cfg(feature = "parallel")]
 type ChunkPartials = Vec<(Dict, Vec<[Id; 3]>)>;
 // sq-dvyi: JSON-LD parser is OPT-IN behind the `jsonld` feature so the
@@ -114,8 +125,8 @@ pub struct Graph {
     /// Indexes using the dictionary's IDs ([`store`](Self::store) reads them). Private, like
     /// the dictionary.
     store: TripleStore,
-    /// Parallel to the dictionary: the f64 value of each numeric literal (NaN for
-    /// non-numeric terms). Lets the engine evaluate numeric filters / comparisons
+    /// Parallel to the dictionary: cached numeric images (NaN for cache misses).
+    /// Lets the engine evaluate numeric filters / comparisons
     /// / ORDER BY without materialising the term and parsing its string each time
     /// — a lightweight, u32-id-preserving stand-in for QLever's inline ValueIds.
     numerics: NumData,
@@ -133,7 +144,7 @@ pub struct Graph {
     /// even while another reader initializes the memo. A safe memo checks only appended
     /// IDs on growth; an unsafe verdict is sticky because terms are never removed.
     /// Interior-mutable so a shared `&Graph` can populate this correctness gate.
-    high_precision_decimal: std::sync::atomic::AtomicU64,
+    decimal_needs_exact_comparison: std::sync::atomic::AtomicU64,
     /// Whether the graph holds any `xsd:float` literal (`0` = not computed,
     /// `1` = absent, `2` = present); reset on dictionary growth. Filled lazily by
     /// [`has_float_literal`](Self::has_float_literal).
@@ -775,49 +786,18 @@ pub fn parse_xsd_f64(v: &str) -> Option<f64> {
     }
 }
 
-/// Checks raw numeric membership and the cache's finite representation capacity.
-///
-/// This mirrors `Num::of_literal`: signed integer digits with subtype
-/// facets, decimal notation without exponents, and XSD floating-point spellings.
-/// Integer/decimal mantissas must also fit the current i128 representation.
-/// The substrate differential test checks agreement across the two layers.
-fn numeric_datatype_wellformed(v: &str, datatype: &str) -> bool {
-    if !numeric_literal_valid(v, datatype) {
-        return false;
+/// `true` iff `value` is a valid exact-numeric (integer-family or `xsd:decimal`)
+/// lexical for `datatype`. Checks the two common datatypes before the subtype list.
+#[inline]
+pub fn exact_numeric_literal_valid(value: &str, datatype: &str) -> bool {
+    if datatype == xsd::INTEGER.as_str() {
+        let body = match value.as_bytes().first() {
+            Some(b'+' | b'-') => &value[1..],
+            _ => value,
+        };
+        return !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit());
     }
-    // Parse `[+-]?digits(.digits)?` (no exponent) into its i128-fit mantissa + written scale
-    // — the shared decimal-lexical scan `Num::of_literal`'s integer/decimal paths ride on
-    // (`Dec::parse` / `Dec::parse_lexical` in sparq-substrate). `None` = ill-formed (bad char,
-    // empty, or mantissa beyond i128). The scale is the NUMBER OF TRAILING FRACTION DIGITS
-    // as WRITTEN, normalized by removing trailing fraction zeros as `Dec::parse` does.
-    // Integer lexicals have already passed the stricter digits-only guard above.
-    fn scan_decimal(v: &str) -> Option<u32> {
-        let body = v.strip_prefix(['+', '-']).unwrap_or(v);
-        let (int, frac) = body.split_once('.').unwrap_or((body, ""));
-        if (int.is_empty() && frac.is_empty())
-            || !int.bytes().chain(frac.bytes()).all(|c| c.is_ascii_digit())
-        {
-            return None;
-        }
-        // i128-fit of the concatenated mantissa (leading `+`/`-` already stripped).
-        let mut mag: i128 = 0;
-        for &ch in int.as_bytes().iter().chain(frac.as_bytes()) {
-            mag = mag.checked_mul(10).and_then(|m| m.checked_add((ch - b'0') as i128))?;
-        }
-        // Normalised scale: trailing fraction zeros are insignificant (`Dec::parse` drops
-        // them), so `"5.00"` is scale-0, matching `of_literal`'s decimal normalization.
-        Some(frac.trim_end_matches('0').len() as u32)
-    }
-    if is_integer_datatype(datatype) {
-        // The shared lexical/facet guard already excludes decimal notation.
-        return matches!(scan_decimal(v), Some(0));
-    }
-    if datatype == xsd::DECIMAL.as_str() {
-        // any scale (no exponent), i128-fit mantissa — mirrors `Dec::parse_lexical`.
-        return scan_decimal(v).is_some();
-    }
-    // float / double: the datatype-agnostic XSD doubleRep space is already `of_literal`'s.
-    (datatype == xsd::FLOAT.as_str() || datatype == xsd::DOUBLE.as_str()) && parse_xsd_f64(v).is_some()
+    (datatype == xsd::DECIMAL.as_str() || is_integer_datatype(datatype)) && numeric_literal_valid(value, datatype)
 }
 
 /// Validates numeric lexical forms and integer subtype facets.
@@ -838,20 +818,6 @@ fn numeric_datatype_wellformed(v: &str, datatype: &str) -> bool {
 /// assert!(!numeric_literal_valid("5.0", "http://www.w3.org/2001/XMLSchema#integer"));
 /// ```
 // Numeric facets retain XSD 1.1 unsigned lexical signs; temporal version rules are separate.
-/// `true` iff `value` is a valid exact-numeric (integer-family or `xsd:decimal`)
-/// lexical for `datatype`. Checks the two common datatypes before the subtype list.
-#[inline]
-pub fn exact_numeric_literal_valid(value: &str, datatype: &str) -> bool {
-    if datatype == xsd::INTEGER.as_str() {
-        let body = match value.as_bytes().first() {
-            Some(b'+' | b'-') => &value[1..],
-            _ => value,
-        };
-        return !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit());
-    }
-    (datatype == xsd::DECIMAL.as_str() || is_integer_datatype(datatype)) && numeric_literal_valid(value, datatype)
-}
-
 pub fn numeric_literal_valid(value: &str, datatype: &str) -> bool {
     let body = match value.as_bytes().first() {
         Some(b'+' | b'-') => &value[1..],
@@ -894,18 +860,30 @@ pub fn numeric_literal_valid(value: &str, datatype: &str) -> bool {
         && parse_xsd_f64(value).is_some()
 }
 
-/// Returns a raw numeric literal's cached value, or the NaN miss sentinel.
-///
-/// Lexical/facet validation and finite cache capacity match
-/// `Num::of_literal`. Raw typed whitespace is not normalized.
-#[inline]
-pub(crate) fn cached_numeric_f64(value: &str, datatype: &str) -> f64 {
-    let v = value;
-    if numeric_datatype_wellformed(v, datatype) {
-        numeric_lexical_f64(v, datatype).unwrap_or(f64::NAN)
-    } else {
-        f64::NAN
+/// Converts a raw numeric literal within the arithmetic tower's capacity to
+/// its floating-point image, including NaN. Checks lexical forms and facets.
+/// Decimal conversion may round or underflow. Use this for approximate numeric
+/// summaries and type promotion, and [`numeric_cache_value`] for cache admission.
+pub fn numeric_literal_f64(value: &str, datatype: &str) -> Option<f64> {
+    if datatype == xsd::FLOAT.as_str() || datatype == xsd::DOUBLE.as_str() {
+        return numeric_lexical_f64(value, datatype);
     }
+    if !exact_numeric_literal_valid(value, datatype) {
+        return None;
+    }
+    // Match Dec::parse_lexical, including the written scale and i128::MIN.
+    // The grammar check above already validated the sign, point and digits.
+    let body = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let mut mantissa = 0_i128;
+    for digit in body.bytes().filter(|&b| b != b'.') {
+        mantissa = mantissa
+            .checked_mul(10)?
+            .checked_sub(i128::from(digit - b'0'))?;
+    }
+    if !value.starts_with('-') {
+        mantissa.checked_neg()?;
+    }
+    value.parse().ok()
 }
 
 /// The `f64` image of a numeric lexical's VALUE (`v` already trimmed and accepted): the
@@ -923,28 +901,26 @@ pub fn numeric_lexical_f64(v: &str, datatype: &str) -> Option<f64> {
     Some(wide)
 }
 
-/// The numeric-value CACHE's acceptance of a literal `(value, datatype)`: `Some(f64)` iff the
-/// lexical is well-formed FOR its datatype (equivalently `Num::of_literal` accepts it), else
-/// `None`. This is exactly what `Graph::numeric_value` returns for the term (modulo the
-/// genuine-`NaN`-double sentinel, which reads back as `None` in both). Public so the
-/// substrate's cross-seam differential test can assert the cache seam against the
-/// datatype-AWARE `Num::of_literal` WITHOUT re-implementing the cache's acceptance (which
-/// would make the test circular). (sq-74oy4 / sq-6b1lj)
-#[inline]
+/// Returns the same cached image as [`Graph::numeric_value`]. NaN, invalid
+/// literals, values beyond capacity and decimals that require exact comparison
+/// have no cache entry. Use [`numeric_literal_valid`] to check datatype membership.
 pub fn numeric_cache_value(value: &str, datatype: &str) -> Option<f64> {
-    let v = cached_numeric_f64(value, datatype);
-    if v.is_nan() {
-        None
-    } else {
-        Some(v)
+    let image = numeric_literal_f64(value, datatype)?;
+    if image.is_nan()
+        || (datatype == xsd::DECIMAL.as_str()
+            && decimal_needs_exact_comparison_with_image(value, || image))
+    {
+        return None;
     }
+    Some(image)
 }
 
-/// The f64 value of a term if it is a well-formed numeric XSD literal FOR its datatype, else
-/// NaN. Routes through [`cached_numeric_f64`], the DATATYPE-AWARE acceptance that mirrors
-/// `Num::of_literal` (see [`numeric_datatype_wellformed`]): a lexical ill-formed for its
-/// datatype (`"1.5"^^xsd:integer`) folds to the NaN cache-miss sentinel exactly as the
-/// evaluator type-errors it. (sq-9781x / sq-74oy4 / sq-6b1lj)
+/// Dense caches use NaN to encode a missing entry.
+#[inline]
+pub(crate) fn cached_numeric_f64(value: &str, datatype: &str) -> f64 {
+    numeric_cache_value(value, datatype).unwrap_or(f64::NAN)
+}
+
 fn numeric_of(term: &Term) -> f64 {
     match term {
         Term::Literal(l) if is_numeric_dt(l) => cached_numeric_f64(l.value(), l.datatype().as_str()),
@@ -952,37 +928,39 @@ fn numeric_of(term: &Term) -> f64 {
     }
 }
 
-/// (sq-lr2ii) `true` iff dict id `id` is an `xsd:decimal` literal whose lexical
-/// form carries MORE than 15 significant digits — i.e. its f64 image may be inexact, so the
-/// engine's f64 sargable FILTER fast path is unsafe for it. Only `xsd:decimal` is checked:
-/// integer exactness is handled by the engine's constant-side guard and float/double values
-/// are their own f64. See [`Graph::has_high_precision_decimal`].
-fn is_high_precision_decimal(dict: &Dict, id: Id) -> bool {
-    matches!(dict.term_parts(id),
-        dict::TermParts::Lit { value, datatype, lang: None }
-            if datatype == xsd::DECIMAL.as_str() && decimal_significant_digits(value) > 15)
+/// Whether a plain decimal lexical must bypass comparison through its cached `f64`.
+///
+/// Conservatively rejects more than [`f64::DIGITS`] significant decimal digits and
+/// nonzero values whose `f64` image is zero or subnormal. Normal binary64 values
+/// retain at least 15 decimal digits. Subnormals lose that guarantee below
+/// [`f64::MIN_POSITIVE`]. Zero is safe at any scale, and `0.1` round-trips
+/// despite its inexact binary representation. Overflowing plain decimals
+/// already exceed the digit limit, which counts trailing integer zeros.
+///
+/// Invalid plain decimal lexicals also return `true`. This predicate does not
+/// check arithmetic capacity or datatype facets.
+pub fn decimal_needs_exact_comparison(value: &str) -> bool {
+    !numeric_literal_valid(value, xsd::DECIMAL.as_str())
+        || decimal_needs_exact_comparison_with_image(value, || {
+            value.parse::<f64>().unwrap_or(f64::NAN)
+        })
 }
 
-/// Significant decimal digits of a plain decimal lexical `[+-]?digits(.digits)?`: leading
-/// integer zeros and leading fractional zeros (for a value `< 1`) are not significant, e.g.
-/// `007.50` -> 3, `0.00123` -> 3, `1.000000000000000001` -> 19. `usize::MAX` for a lexical that
-/// is not a plain decimal (treated as unsafe by the `> 15` guard). Kept LOCAL to sparq-core:
-/// this crate is the leanest tier and cannot depend on `sparq-substrate`; the count mirrors the
-/// engine's `sig_digits` (constant-side guard) so the two round-trip decisions stay consistent.
-fn decimal_significant_digits(s: &str) -> usize {
-    let s = s.trim();
-    let s = s.strip_prefix(['+', '-']).unwrap_or(s);
-    let (int, frac) = s.split_once('.').unwrap_or((s, ""));
-    if (int.is_empty() && frac.is_empty()) || !int.bytes().chain(frac.bytes()).all(|c| c.is_ascii_digit()) {
-        return usize::MAX;
-    }
+// One lexical decision for cached terms and constants. The image is lazy so
+// unsafe precision, invalid lexicals and lexical zero never need a float parse.
+// Cache construction supplies its already parsed image.
+fn decimal_needs_exact_comparison_with_image(value: &str, image: impl FnOnce() -> f64) -> bool {
+    let body = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let (int, frac) = body.split_once('.').unwrap_or((body, ""));
     let int = int.trim_start_matches('0');
     let frac = frac.trim_end_matches('0');
-    if int.is_empty() {
+    let digits = if int.is_empty() {
         frac.trim_start_matches('0').len()
     } else {
         int.len() + frac.len()
-    }
+    };
+    // Test the lexical for zero because conversion can underflow.
+    digits > f64::DIGITS as usize || (digits != 0 && !image().is_normal())
 }
 
 /// True for `xsd:integer` and its derived integer subtypes (NOT decimal/double/float) —
@@ -1050,9 +1028,14 @@ impl Graph {
     /// depend on `sparq-reason`) parses, materializes the entailed triples, then calls
     /// [`from_parts`](Self::from_parts) — keeping all reasoning out of the core engine.
     pub fn parse_to_triples(text: &str, format: &str) -> Result<(Dict, Vec<[Id; 3]>), String> {
+        Self::parse_utf8(text.as_bytes(), format)
+    }
+
+    // A file load can relinquish its validated bytes as soon as the chunks own their terms.
+    fn parse_utf8(input: impl AsRef<[u8]>, format: &str) -> Result<(Dict, Vec<[Id; 3]>), String> {
         let mut dict = Dict::new();
         let mut triples: Vec<[Id; 3]> = Vec::new();
-        let bytes = text.as_bytes();
+        let bytes = input.as_ref();
 
         macro_rules! push_triple {
             ($s:expr, $p:expr, $o:expr) => {{
@@ -1073,7 +1056,7 @@ impl Graph {
                 // builds a partial dictionary, then the partials are merged).
                 #[cfg(feature = "parallel")]
                 {
-                    return parse_ntriples_parallel(bytes);
+                    return parse_ntriples_parallel(input);
                 }
                 #[cfg(not(feature = "parallel"))]
                 {
@@ -1100,8 +1083,8 @@ impl Graph {
             // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of oxjsonld).
             #[cfg(feature = "jsonld")]
             _ if is_jsonld_format(format) => {
-                for q in JsonLdParser::new().for_slice(bytes) {
-                    let q = q.map_err(|e| e.to_string())?;
+                for q in jsonld_quads(bytes, None)? {
+                    let q = q?;
                     push_triple!(&q.subject, &q.predicate, &q.object);
                 }
             }
@@ -1112,8 +1095,11 @@ impl Graph {
             // sparq-server GSP write-body + conformance paths already use.
             #[cfg(feature = "rdfxml")]
             _ if is_rdfxml_format(format) => {
+                untrusted::rdfxml::check_rdfxml(bytes, 0)?;
+                let mut budget = sparq_jsonld::rdf_text::TextBudget::for_document(bytes.len());
                 for t in RdfXmlParser::new().for_slice(bytes) {
                     let t = t.map_err(|e| e.to_string())?;
+                    budget.count(&t)?;
                     push_triple!(&t.subject, &t.predicate, &t.object);
                 }
             }
@@ -1126,7 +1112,7 @@ impl Graph {
                 // parallel with a serial fallback on any mis-split — see parse_turtle_parallel.
                 #[cfg(feature = "parallel")]
                 {
-                    return parse_turtle_parallel(bytes);
+                    return parse_turtle_parallel(input);
                 }
                 // (sq-jocpn) The non-parallel build (e.g. wasm) also routes through the
                 // native parser under `native-ttl` — a whole-document parse with no base.
@@ -1200,11 +1186,8 @@ impl Graph {
             // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of oxjsonld).
             #[cfg(feature = "jsonld")]
             _ if is_jsonld_format(format) => {
-                let parser = JsonLdParser::new()
-                    .with_base_iri(base)
-                    .map_err(|e| format!("invalid base IRI {base:?}: {e}"))?;
-                for q in parser.for_slice(bytes) {
-                    let q = q.map_err(|e| e.to_string())?;
+                for q in jsonld_quads(bytes, Some(base))? {
+                    let q = q?;
                     push_triple!(&q.subject, &q.predicate, &q.object);
                 }
             }
@@ -1213,11 +1196,14 @@ impl Graph {
             // has no named graphs, so nothing is folded. OPT-IN behind the `rdfxml` feature.
             #[cfg(feature = "rdfxml")]
             _ if is_rdfxml_format(format) => {
+                untrusted::rdfxml::check_rdfxml(bytes, base.len())?;
                 let parser = RdfXmlParser::new()
                     .with_base_iri(base)
                     .map_err(|e| format!("invalid base IRI {base:?}: {e}"))?;
+                let mut budget = sparq_jsonld::rdf_text::TextBudget::for_document(bytes.len());
                 for t in parser.for_slice(bytes) {
                     let t = t.map_err(|e| e.to_string())?;
+                    budget.count(&t)?;
                     push_triple!(&t.subject, &t.predicate, &t.object);
                 }
             }
@@ -1342,8 +1328,11 @@ impl Graph {
         let mut index: HashMap<Option<Term>, usize> = HashMap::new();
         macro_rules! group {
             ($parser:expr) => {
-                for q in $parser.for_slice(bytes) {
-                    let q = q.map_err(|e| e.to_string())?;
+                group!(@ $parser.for_slice(bytes).map(|q| q.map_err(|e| e.to_string())))
+            };
+            (@ $quads:expr) => {
+                for q in $quads {
+                    let q = q?;
                     let g = match q.graph_name {
                         GraphName::DefaultGraph => None,
                         GraphName::NamedNode(n) => Some(Term::NamedNode(n)),
@@ -1379,7 +1368,9 @@ impl Graph {
             // per-graph bucketing applies — `@graph`/`@id` named graphs are preserved.
             // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of oxjsonld).
             #[cfg(feature = "jsonld")]
-            _ if is_jsonld_format(format) => group!(with_base!(JsonLdParser::new())),
+            _ if is_jsonld_format(format) => {
+                group!(@ jsonld_quads(bytes, base)?)
+            }
             // (sq-01yr) TriG is gated on its explicit alias set — NOT a catch-all —
             // mirroring the `parse_to_triples` Turtle fix (sq-m2pc). A typo'd or unsupported
             // dataset `format` now ERRORS here instead of silently parsing as TriG and
@@ -1428,15 +1419,41 @@ impl Graph {
     /// differential tests can force small documents to fan out across many ranges.
     #[cfg(feature = "parallel")]
     fn load_nquads_chunked(bytes: &[u8], target: usize) -> Result<Graph, String> {
+        #[cfg(test)]
+        crate::metered::note_parallel_dataset_parse();
         use rayon::prelude::*;
-        use std::collections::HashMap;
+        let chunks = newline_chunk_bounds(bytes, target)
+            .par_iter()
+            .map(|&(start, end)| nt::parse_quads_chunk(&bytes[start..end]))
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Self::from_nquads_chunks(chunks))
+    }
+
+    #[cfg(feature = "parallel")]
+    fn parse_nquads_chunks_report(bytes: &[u8], target: usize) -> Vec<(usize, nt::QuadChunk)> {
+        #[cfg(test)]
+        crate::metered::note_parallel_dataset_parse();
+        use rayon::prelude::*;
         // Split into newline-aligned ranges and parse each into per-graph buckets in parallel.
         let bounds = newline_chunk_bounds(bytes, target);
-        type ChunkBuckets = Vec<(Option<nt::GraphKey>, Dict, Vec<[Id; 3]>)>;
-        let per_chunk: Vec<ChunkBuckets> = bounds
+        bounds
             .par_iter()
-            .map(|&(s, e)| nt::parse_quads_chunk(&bytes[s..e]))
-            .collect::<Result<Vec<_>, String>>()?;
+            .map(|&(s, e)| {
+                let mut chunk = nt::parse_quads_chunk_report(&bytes[s..e]);
+                // Completed partials remain live for occurrence accounting and error
+                // reconciliation; release their spare parser capacity before retaining them.
+                for (_, dict, rows) in &mut chunk.buckets {
+                    dict.shrink_term_capacity();
+                    rows.shrink_to_fit();
+                }
+                (s, chunk)
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "parallel")]
+    fn from_nquads_chunks(per_chunk: impl IntoIterator<Item = nt::QuadBuckets>) -> Graph {
+        use std::collections::HashMap;
         // Regroup the per-chunk buckets BY GRAPH, in first-occurrence document order (chunks are in
         // document order, and within a chunk buckets are already first-occurrence). For each graph
         // we accumulate its (Dict, triples) partials across all chunks — the exact input shape the
@@ -1466,7 +1483,7 @@ impl Graph {
         let mut g = main.unwrap_or_else(|| Self::build(Dict::new(), Vec::new()));
         g.named = named;
         g.named_changed();
-        Ok(g)
+        g
     }
 
     /// (sq-ev37) Chunk-parallel TriG dataset loader. Splits the document with the
@@ -1952,6 +1969,9 @@ impl Graph {
     /// dictionary and triple buffer still grow in memory, so the full store only
     /// fits for datasets that fit in RAM; the streaming ingest *throughput*,
     /// however, is measurable on arbitrarily large inputs (see `sparq-cli ingest`).
+    ///
+    /// JSON-LD is the exception: it is read whole before parsing, so its recursion bound
+    /// (`sparq_jsonld::untrusted`) can be checked first, as in the in-memory loaders.
     pub fn load_reader<R: std::io::Read>(reader: R, format: &str) -> Result<Graph, String> {
         let mut dict = Dict::new();
         let mut triples: Vec<[Id; 3]> = Vec::new();
@@ -1984,13 +2004,18 @@ impl Graph {
                     push_triple!(&t.subject, &t.predicate, &t.object);
                 }
             }
-            // sq-dvyi: JSON-LD over a streaming reader (the CLI's file path).
+            // sq-dvyi: JSON-LD from a reader (the CLI's file path).
             // Graph name folded — `load_reader` is the triple-only entry point.
             // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of oxjsonld).
+            // The document is read whole first: its recursion bound (nesting and term-definition
+            // chains, which can sit anywhere in it) must be checked before oxjsonld parses it.
             #[cfg(feature = "jsonld")]
             _ if is_jsonld_format(format) => {
-                for q in JsonLdParser::new().for_reader(reader) {
-                    let q = q.map_err(|e| e.to_string())?;
+                let mut bytes = Vec::new();
+                let mut reader = reader;
+                std::io::Read::read_to_end(&mut reader, &mut bytes).map_err(|e| e.to_string())?;
+                for q in jsonld_quads(&bytes, None)? {
+                    let q = q?;
                     push_triple!(&q.subject, &q.predicate, &q.object);
                 }
             }
@@ -2074,7 +2099,7 @@ impl Graph {
                 if sharded {
                     // Propagate a malformed-triple-term error (the streaming sharded
                     // path is not triple-term-guarded) instead of panicking.
-                    sharded_extend(&mut sd, &partials, &mut all)?;
+                    sharded_extend(&mut sd, partials, &mut all)?;
                 } else {
                     for (pd, pt) in partials {
                         let remap = global.merge_remap(&pd);
@@ -2109,7 +2134,7 @@ impl Graph {
             numerics,
             temporals,
             exact_temporals: std::sync::OnceLock::new(),
-            high_precision_decimal: std::sync::atomic::AtomicU64::new(0),
+            decimal_needs_exact_comparison: std::sync::atomic::AtomicU64::new(0),
             float_literal: std::sync::atomic::AtomicU8::new(0),
             named: Vec::new(),
             named_index: named_index::NamedIndex::default(),
@@ -2159,7 +2184,7 @@ impl Graph {
             temporals: self.temporals.into_sparse_if_worthwhile(),
             // sq-lr2ii: re-encoding keeps the same values; recompute the guard lazily.
             exact_temporals: std::sync::OnceLock::new(),
-            high_precision_decimal: std::sync::atomic::AtomicU64::new(0),
+            decimal_needs_exact_comparison: std::sync::atomic::AtomicU64::new(0),
             float_literal: std::sync::atomic::AtomicU8::new(0),
             named: self.named,
             named_index: self.named_index,
@@ -2214,9 +2239,30 @@ impl Graph {
     /// graph or its root). The store marker is written first.
     #[cfg(feature = "mmap")]
     fn save_unlocked(&self, dir: &std::path::Path, role: Role) -> std::io::Result<()> {
+        self.save_image(dir, role, ImageLayout::Full)
+    }
+
+    #[cfg(feature = "mmap")]
+    fn save_image(
+        &self,
+        dir: &std::path::Path,
+        role: Role,
+        layout: ImageLayout,
+    ) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
+        if matches!(layout, ImageLayout::Compact | ImageLayout::Migrate)
+            && role == Role::Child
+            && child_base::try_save(self, dir)?
+        {
+            return self.save_named(dir, layout);
+        }
         write_store_marker(dir, role)?;
-        self.store.save(dir)?; // folds any delta-overlay into the persisted permutations
+        let full_base = self.wal.log().filter(|wal| role == Role::Root || wal.full_child);
+        match (layout, full_base) {
+            (ImageLayout::Compressed, _) => self.store.save_compressed(dir)?,
+            (ImageLayout::Migrate, Some(wal)) => self.store.copy_base_permutations(&wal.dir, dir)?,
+            _ => self.store.save(dir)?, // folds any delta-overlay into the persisted permutations
+        }
         self.dict.save_mmap(dir)?; // includes appended (delta-overlay) terms
         // (sq-7ph8) STREAM the numeric/temporal caches block-by-block straight from
         // the in-RAM cache instead of materialising a whole-dictionary dense intermediate
@@ -2225,7 +2271,7 @@ impl Graph {
         let n = self.dict.len();
         stream_write_numerics(&dir.join(NUMERIC_CACHE_FILE), n, &self.numerics)?;
         stream_write_temporals(&dir.join(TEMPORAL_CACHE_FILE), n, &self.temporals)?;
-        self.save_named(dir, false)
+        self.save_named(dir, layout)
     }
 
     /// Like [`save`](Self::save) but persists the permutation indexes BLOCK-COMPRESSED
@@ -2238,6 +2284,11 @@ impl Graph {
         let owned = self.lock_to_write(dir)?;
         self.tree.checkpoint()?;
         self.save_compressed_unlocked(&owned.dir, Role::Root)
+    }
+
+    #[cfg(feature = "mmap")]
+    fn save_compressed_unlocked(&self, dir: &std::path::Path, role: Role) -> std::io::Result<()> {
+        self.save_image(dir, role, ImageLayout::Compressed)
     }
 
     /// The lock to hold while writing into `dir`, taken now. Refused when it is the lock this
@@ -2278,21 +2329,6 @@ impl Graph {
             .is_some_and(|own| dir_lock::same_file(&own, dir))
     }
 
-    /// [`save_compressed`](Self::save_compressed), the directory's lock already held.
-    #[cfg(feature = "mmap")]
-    fn save_compressed_unlocked(&self, dir: &std::path::Path, role: Role) -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)?;
-        write_store_marker(dir, role)?;
-        self.store.save_compressed(dir)?; // folds any delta-overlay, like `save`
-        self.dict.save_mmap(dir)?;
-        // (sq-7ph8) Stream the caches block-by-block — see `save` for the rationale.
-        let n = self.dict.len();
-        stream_write_numerics(&dir.join(NUMERIC_CACHE_FILE), n, &self.numerics)?;
-        stream_write_temporals(&dir.join(TEMPORAL_CACHE_FILE), n, &self.temporals)?;
-        // (sq-3ui0) Named graphs are persisted block-compressed too.
-        self.save_named(dir, true)
-    }
-
     /// (sq-3ui0, gh-45) Persists every named graph under `dir/named/<i>/` and
     /// writes the manifest `dir/named.bin` (slot ids and graph-name terms). Each
     /// sub-graph goes through the SAME [`save`](Self::save) / [`save_compressed`] machinery
@@ -2305,7 +2341,11 @@ impl Graph {
     /// sub-graphs behind; when there are none we remove both the subtree and the manifest
     /// so a graph that lost all its named graphs persists as a clean default-only directory.
     #[cfg(feature = "mmap")]
-    fn save_named(&self, dir: &std::path::Path, compressed: bool) -> std::io::Result<()> {
+    fn save_named(
+        &self,
+        dir: &std::path::Path,
+        layout: ImageLayout,
+    ) -> std::io::Result<()> {
         let named_dir = dir.join(NAMED_SUBDIR);
         let manifest = dir.join(NAMED_MANIFEST);
         if self.named.is_empty() {
@@ -2320,11 +2360,7 @@ impl Graph {
         std::fs::create_dir_all(&named_dir)?;
         for (i, (_, sub)) in self.named.iter().enumerate() {
             let sub_dir = named_dir.join(i.to_string());
-            if compressed {
-                sub.save_compressed_unlocked(&sub_dir, Role::Child)?;
-            } else {
-                sub.save_unlocked(&sub_dir, Role::Child)?;
-            }
+            sub.save_image(&sub_dir, Role::Child, layout)?;
         }
         // Publish the manifest after syncing the complete fresh image. Fresh slot ids use
         // the saved graph order, with the next id following the last slot.
@@ -2351,42 +2387,10 @@ impl Graph {
     ) -> std::io::Result<(Vec<(Term, Graph)>, u32)> {
         let named_dir = dir.join(NAMED_SUBDIR);
         check_named_container(&named_dir)?;
-        let manifest = read_named_manifest(dir)?.unwrap_or(NamedManifest {
-            entries: Vec::new(),
-            next_slot: 0,
-        });
-        // Check every declared slot before recovering recorded child swaps or sweeping.
-        for (slot, _) in &manifest.entries {
-            let sub_dir = named_dir.join(slot.to_string());
-            match check_named_slot(&sub_dir) {
-                Ok(()) => {}
-                Err(e) if writable && e.kind() == std::io::ErrorKind::NotFound => {
-                    let mut recorded_child = false;
-                    for kind in ["compact-new", "compact-old"] {
-                        let staged = staging_path(&sub_dir, kind);
-                        if let Ok(Some(marker)) = read_marker(&staged) {
-                            if marker.role == Role::Child && marker.id.is_some() {
-                                if let Some((record_kind, owner)) = read_staging_record(&staged)? {
-                                    recorded_child |=
-                                        record_kind == kind && marker.id.as_ref() == Some(&owner);
-                                }
-                            }
-                        }
-                    }
-                    if !recorded_child {
-                        return Err(e);
-                    }
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        if writable {
-            for (slot, _) in &manifest.entries {
-                let sub_dir = named_dir.join(slot.to_string());
-                recover_compaction(&sub_dir)?;
-                check_named_slot(&sub_dir)?;
-            }
-        }
+        let manifest = read_named_manifest_inner(&dir.join(NAMED_MANIFEST), writable)?
+            .unwrap_or(NamedManifest { entries: Vec::new(), next_slot: 0 });
+        // open_dir validated the declared tree before recovery. Each child's
+        // open recovers its swap and checks the restored directory.
         let mut out = Vec::new();
         out.try_reserve(manifest.entries.len())
             .map_err(std::io::Error::other)?;
@@ -2408,8 +2412,8 @@ impl Graph {
     /// Opens a graph saved by [`save`](Self::save), owning small dictionary, cache and
     /// permutation files in memory and mapping larger files (paged in on demand).
     /// Owned backing contributes to [`heap_bytes`](Self::heap_bytes).
-    /// A missing or wrong-sized current cache is recomputed in memory. Legacy
-    /// unversioned caches are ignored because they used older validation rules.
+    /// Missing, wrong-sized and legacy caches are recomputed in memory. The numeric
+    /// header also invalidates caches written before decimal round-trip checks.
     /// Saving to a new directory persists current cache files without changing RDF.
     ///
     /// The directory is locked first ([`dir_lock`], with its inside lock and any available
@@ -2421,6 +2425,8 @@ impl Graph {
     /// link is an error) and that one path is used for the lock, the log, crash recovery and
     /// later swaps. The directory of a named graph inside another graph (`<root>/named/<i>`) is
     /// refused (`InvalidInput`): open its root.
+    /// Writable open checks that existing logs can be written and that missing logs can be
+    /// created. Missing logs in compact children remain absent until their first append.
     #[cfg(feature = "mmap")]
     pub fn open(dir: &std::path::Path) -> std::io::Result<Graph> {
         let owned = claim_store(dir, Claim::Open, |_, _| Ok(()))?;
@@ -2485,7 +2491,7 @@ impl Graph {
 
     /// Opens the store of `role` in the resolved `dir`, under `lock`, held by the caller (from
     /// [`claim_store`], or the root's for a named graph). Writable: crash residue is recovered,
-    /// the logs replayed and kept open for appends, and a legacy store without a marker gets
+    /// the logs replayed and attached for appends, and a legacy store without a marker gets
     /// one. Read-only: the base is opened without writing into `dir`, and the graph and its
     /// named graphs refuse writes. The caller replays logs in memory afterward. Either
     /// way the store's internals are checked first: no symbolic link among them, and no other
@@ -2535,6 +2541,9 @@ impl Graph {
             // (review 1593) Finish or roll back any compaction directory swap that a
             // crash interrupted, so `dir` is always present (never lost in the rename window).
             let recovered = recover_compaction(dir)? != Recovered::Nothing;
+            if recovered && role == Role::Child {
+                check_named_slot(dir)?;
+            }
             // (sq-glw2) Finish or roll back any named-graph DROP sub-tree swap a crash
             // interrupted, so `named/` is always consistent with the manifest before `open_named`.
             let recovered = recover_named_drop(dir)? || recovered;
@@ -2542,9 +2551,97 @@ impl Graph {
                 check_store_internals(dir)?;
             }
         }
-        if writable && read_store_marker(dir)?.is_none() && holds_store_files(dir) {
+        let marker = read_marker(dir)?;
+        if writable && marker.is_none() && holds_store_files(dir) {
             write_store_marker(dir, role)?;
         }
+        let base = if role == Role::Child {
+            marker.map_or(ChildBase::Full, |m| m.base)
+        } else {
+            ChildBase::Full
+        };
+        let (dict, store, numerics, temporals) = match base {
+            ChildBase::Wal => (
+                Dict::new(),
+                TripleStore::from_triples(Vec::new()),
+                NumData::Owned(Vec::new()),
+                TempData::Owned(Vec::new()),
+            ),
+            ChildBase::Packed => {
+                let (dict, store) = child_base::open(dir)?;
+                let numerics = NumData::Owned(numerics_of(&dict));
+                let temporals = TempData::Owned(temporals_of(&dict));
+                (dict, store, numerics, temporals)
+            }
+            ChildBase::Full => Self::open_base(dir, &lock)?,
+        };
+        // Each named graph has its own base and WAL. A legacy default-only graph has no manifest.
+        let (named, next_slot) = Self::open_named(dir, &lock, writable)?;
+        let mut g = Graph {
+            dict,
+            store,
+            numerics,
+            temporals,
+            exact_temporals: std::sync::OnceLock::new(),
+            decimal_needs_exact_comparison: std::sync::atomic::AtomicU64::new(0),
+            float_literal: std::sync::atomic::AtomicU8::new(0),
+            named_index: named_index::NamedIndex::from_named(&named),
+            named,
+            graph_prefix_index: std::sync::Mutex::new(None),
+            wal: WriteState::Ephemeral,
+            txn: None,
+            tree: TreeState::detached(),
+            generation: 0,
+            next_slot,
+            lock,
+            detached: None,
+        };
+        if !writable {
+            g.detached = Some(Detached {
+                why: "it was opened read-only".to_owned(),
+                frozen: false,
+            });
+            return Ok(g);
+        }
+        // Compact children validate log creation once per directory and leave missing
+        // logs absent until their first append.
+        let checked_creation = std::cell::Cell::new(false);
+        let replay = match base {
+            ChildBase::Full => LogReplay::Writable,
+            ChildBase::Wal | ChildBase::Packed => LogReplay::WritableLazy(&checked_creation),
+        };
+        for (insert, t) in Wal::read(dir, replay)? {
+            if insert {
+                g.apply_delta_mem(&[t], &[]);
+            } else {
+                g.apply_delta_mem(&[], &[t]);
+            }
+        }
+        let (txn_ops, retained) = TxnJournal::read(dir, replay)?;
+        let full_child = role == Role::Child && base == ChildBase::Full;
+        g.wal = WriteState::Durable(Wal::new(dir, full_child));
+        g.txn = Some(TxnJournal::new(dir, base != ChildBase::Full));
+        g.share_tree();
+        // WALs may contain prefixes of materialization. Redo the retained journal in order.
+        if retained {
+            g.tree.retain_journal(g.txn.as_ref().expect("attached journal"));
+            g.tree.materializing.store(true, std::sync::atomic::Ordering::Release);
+            for op in txn_ops {
+                if let Err(e) = g.redo_txn_op(op) {
+                    g.poison_txn();
+                    return Err(std::io::Error::other(e));
+                }
+            }
+            g.clear_txn().map_err(std::io::Error::other)?;
+        }
+        Ok(g)
+    }
+
+    #[cfg(feature = "mmap")]
+    fn open_base(
+        dir: &std::path::Path,
+        lock: &Option<std::sync::Arc<dir_lock::DirLock>>,
+    ) -> std::io::Result<(Dict, TripleStore, NumData, TempData)> {
         let store = TripleStore::open(dir, lock.clone())?;
         // (review 1325, sub-finding 2) Prefer the mmap dictionary format
         // (`dict-meta.bin`, written by `save_mmap`); fall back to the LEGACY single-file
@@ -2602,68 +2699,7 @@ impl Graph {
             // backward compatible, like the numerics cache.
             _ => TempData::Owned(temporals_of(&dict)),
         };
-        // (sq-3ui0, gh-45) Restore the named graphs (each opened memory-mapped
-        // with its own per-graph WAL) so a save→open round-trip is lossless for the whole
-        // dataset. Empty for a default-graph-only / pre-named-graph directory.
-        let (named, next_slot) = Self::open_named(dir, &lock, writable)?;
-        let mut g = Graph {
-            dict,
-            store,
-            numerics,
-            temporals,
-            exact_temporals: std::sync::OnceLock::new(),
-            high_precision_decimal: std::sync::atomic::AtomicU64::new(0),
-            float_literal: std::sync::atomic::AtomicU8::new(0),
-            named_index: named_index::NamedIndex::from_named(&named),
-            named,
-            graph_prefix_index: std::sync::Mutex::new(None),
-            // Not writable yet: the log is attached below, after the replay.
-            wal: WriteState::Ephemeral,
-            txn: None,
-            tree: TreeState::detached(),
-            #[cfg(feature = "mmap")]
-            generation: 0,
-            // Restore the allocation cursor from the manifest.
-            #[cfg(feature = "mmap")]
-            next_slot,
-            lock,
-            detached: None,
-        };
-        if !writable {
-            g.detached = Some(Detached {
-                why: "it was opened read-only".to_owned(),
-                frozen: false,
-            });
-            return Ok(g);
-        }
-        // Replay any write-ahead log into the delta-overlay (recovery after a crash or a
-        // plain not-yet-compacted close), stopping cleanly at the first torn record and
-        // truncating the log there, ready for further appends.
-        for (insert, t) in Wal::replay(dir)? {
-            if insert {
-                g.apply_delta_mem(&[t], &[]);
-            } else {
-                g.apply_delta_mem(&[], &[t]);
-            }
-        }
-        g.wal = WriteState::Durable(Wal::open(dir)?);
-        // WALs can independently contain prefixes of materialization. Replay the entire
-        // retained journal in order, then make all materialization durable together.
-        g.txn = Some(TxnJournal::open(dir)?);
-        g.share_tree();
-        let txn_ops = TxnJournal::replay(dir)?;
-        if std::fs::metadata(TxnJournal::path(dir))?.len() != 0 {
-            g.tree.retain_journal(g.txn.as_ref().expect("attached journal"));
-            g.tree.materializing.store(true, std::sync::atomic::Ordering::Release);
-            for op in txn_ops {
-                if let Err(e) = g.redo_txn_op(op) {
-                    g.poison_txn();
-                    return Err(std::io::Error::other(e));
-                }
-            }
-            g.clear_txn().map_err(std::io::Error::other)?;
-        }
-        Ok(g)
+        Ok((dict, store, numerics, temporals))
     }
 
     /// Replays ordered journal operations through the deferred durable helpers. The
@@ -2832,6 +2868,7 @@ impl Graph {
             let _ = sharded;
             false
         };
+        #[cfg(all(feature = "mmap", feature = "parallel"))]
         let mut sharded_remap: Option<(Vec<u64>, u32)> = None;
         // [sq-3l43] Serial dict-consolidation seconds (`into_merged`) on the sharded
         // default path, folded into the phase report so the FULL dict-consolidation bucket
@@ -2997,21 +3034,7 @@ impl Graph {
             compress_perm_file_in_place(&spo_path)?;
         }
 
-        // Empty files for the unbuilt permutations so `open` finds all six slots.
-        for i in 0..6 {
-            let p = dir.join(format!("perm{i}.bin"));
-            if !p.exists() {
-                write_fresh(&p, &[]).map_err(|e| e.to_string())?;
-            }
-        }
-        // Compute per-predicate stats once (a one-time POS/PSO scan) and persist them so
-        // query-open never re-scans those indexes — keeping out-of-core open fast + small.
-        let store = TripleStore::open(dir, None).map_err(|e| e.to_string())?;
-        store.save_pred_stats(dir).map_err(|e| e.to_string())?;
-        std::fs::remove_dir_all(&tmp).ok();
-        // Sync the completed root, including the final statistics cache.
-        fsync_files_in(dir).map_err(|e| e.to_string())?;
-        Ok(())
+        finish_external_build(dir, scratch).map_err(|e| e.to_string())
     }
 
     /// (sq-5atq) EXTERNAL-MEMORY build for a DATASET WITH NAMED GRAPHS — the
@@ -3403,22 +3426,10 @@ impl Graph {
             compress_perm_file_in_place(&spo_path)?;
         }
 
-        // Empty files for the unbuilt permutations so `open` finds all six slots.
-        for i in 0..6 {
-            let p = dir.join(format!("perm{i}.bin"));
-            if !p.exists() {
-                write_fresh(&p, &[]).map_err(|e| e.to_string())?;
-            }
-        }
-        let store = TripleStore::open(dir, None).map_err(|e| e.to_string())?;
-        store.save_pred_stats(dir).map_err(|e| e.to_string())?;
-        std::fs::remove_dir_all(&tmp).ok();
-        // Sync the completed default-only image, including its statistics cache.
-        fsync_files_in(dir).map_err(|e| e.to_string())?;
-        Ok(())
+        finish_external_build(dir, scratch).map_err(|e| e.to_string())
     }
 
-    /// The numeric value of a term id, or `None` if it is not a numeric literal.
+    /// The cached image of a term id, or `None` on a [`numeric_cache_value`] miss.
     /// O(1), no allocation — the engine's fast path for numeric filters. An inline
     /// integer id carries its value directly (no lookup); other ids use the cache.
     #[inline]
@@ -3494,55 +3505,50 @@ impl Graph {
         }
     }
 
-    /// `true` if the graph holds a valid integer/decimal literal missing from the
-    /// numeric cache, or a cached `xsd:decimal` with more than 15 significant digits.
-    /// Missing entries include valid values beyond the arithmetic tower: a cache-only
-    /// scan would drop them before the exact evaluator can compare their lexicals.
-    /// A high-precision decimal is a value the f64 `numerics` cache cannot represent exactly,
-    /// so the engine's f64-based sargable FILTER fast path could decide `=`/`<`/`>`/`<=`/`>=`
-    /// WRONGLY for it (e.g. `"1.000000000000000001"^^xsd:decimal` shares the f64 `1.0` with the
-    /// constant `1`, yet is not equal to it). The engine consults this at the sargable-decision
-    /// point to DECLINE that fast path and fall back to the exact general evaluator; a graph
-    /// without any such literal keeps the fast path (a decimal of `<= 15` significant digits
-    /// round-trips through f64 unambiguously, and a large-integer collision needs a `> 15`-digit
-    /// CONSTANT, which the engine already declines). Cached integers are exempt: their
-    /// exactness is the constant-side guard's job. Float/double values are their own f64;
-    /// ill-typed exact literals do not set this flag.
+    /// Whether a valid integer or decimal is missing from the numeric cache.
+    /// This includes decimals rejected by [`decimal_needs_exact_comparison`]
+    /// and exact values beyond arithmetic capacity. A cache-only scan would
+    /// exclude these terms before the exact evaluator can compare them.
+    /// Ill-typed literals and float/double values do not set the guard.
     ///
-    /// Memoised (see `high_precision_decimal`): the first call scans the graph's dictionary
-    /// once (short-circuiting on the first offender); later calls are an atomic load. Forks
-    /// inherit the memo. When a delta appends terms to a graph proved safe, only the new IDs
-    /// are checked, retaining the scanned-prefix watermark. This is
-    /// a conservative, graph-wide gate — one offending literal declines the numeric fast path for
-    /// every comparison on the graph — chosen for safety (correctness is never at risk; only the
-    /// pushdown optimisation is skipped for affected graphs).
+    /// The packed atomic holds both the verdict and the scanned dictionary prefix.
+    /// Forks inherit one consistent snapshot. A safe graph eagerly checks only new
+    /// dictionary IDs after a write. Unknown verdicts stay lazy. A single
+    /// uncached exact term disables numeric pushdown for the whole graph.
+    /// Warm reads load one atomic without inspecting the dictionary.
     #[inline]
-    pub fn has_high_precision_decimal(&self) -> bool {
+    pub fn has_decimal_needing_exact_comparison(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        match self.high_precision_decimal.load(Relaxed) & 3 {
+        match self.decimal_needs_exact_comparison.load(Relaxed) & 3 {
             2 => true,
             1 => false,
-            _ => self.compute_high_precision_decimal(),
+            _ => self.compute_decimal_needing_exact_comparison(),
         }
+    }
+
+    /// Deprecated alias for [`Self::has_decimal_needing_exact_comparison`].
+    #[deprecated(note = "renamed to has_decimal_needing_exact_comparison")]
+    pub fn has_high_precision_decimal(&self) -> bool {
+        self.has_decimal_needing_exact_comparison()
     }
 
     // Keep dictionary inspection out of the warmed numeric scan eligibility path.
     #[cold]
-    fn compute_high_precision_decimal(&self) -> bool {
+    fn compute_decimal_needing_exact_comparison(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        let scanned = (self.high_precision_decimal.load(Relaxed) >> 2) as Id;
+        let scanned = (self.decimal_needs_exact_comparison.load(Relaxed) >> 2) as Id;
         let len = self.dict.len() as Id;
         let found = (scanned + 1..=len).any(|id| {
             #[cfg(test)]
             precision_gate_cost::SCANNED.with(|count| count.set(count.get() + 1));
             if self.numerics.lookup(id).is_some() {
-                return is_high_precision_decimal(&self.dict, id);
+                return false;
             }
             matches!(self.dict.term_parts(id),
                 dict::TermParts::Lit { value, datatype, lang: None }
                     if exact_numeric_literal_valid(value, datatype))
         });
-        self.high_precision_decimal
+        self.decimal_needs_exact_comparison
             .store(if found { 2 } else { (u64::from(len) << 2) | 1 }, Relaxed);
         found
     }
@@ -3553,7 +3559,7 @@ impl Graph {
     /// constant rounded to `f32`): `"0.1"^^xsd:float = 0.1` is true although the two `f64`
     /// images differ. The engine consults this to decline that fast path for a constant the
     /// float tier would round (one not exactly an `f32`). Memoised and reset when the
-    /// dictionary grows; unlike [`has_high_precision_decimal`](Self::has_high_precision_decimal),
+    /// dictionary grows; unlike [`has_decimal_needing_exact_comparison`](Self::has_decimal_needing_exact_comparison),
     /// this guard recomputes over the whole dictionary.
     pub fn has_float_literal(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
@@ -3740,8 +3746,8 @@ impl Graph {
             temporals: self.temporals.fork(),
             // The fork shares values and the precision memo; exact temporal keys stay lazy.
             exact_temporals: std::sync::OnceLock::new(),
-            high_precision_decimal: std::sync::atomic::AtomicU64::new(
-                self.high_precision_decimal.load(std::sync::atomic::Ordering::Relaxed),
+            decimal_needs_exact_comparison: std::sync::atomic::AtomicU64::new(
+                self.decimal_needs_exact_comparison.load(std::sync::atomic::Ordering::Relaxed),
             ),
             float_literal: std::sync::atomic::AtomicU8::new(0),
             named_index: named_index::NamedIndex::from_named(&named),
@@ -4265,7 +4271,9 @@ impl Graph {
             let child = &self.named[idx].1;
             let named_dir = dir.join(NAMED_SUBDIR);
             let slot = child.named_slot_in(&named_dir).ok_or("named graph has no durable slot")?;
-            self.tree.defer_drop(dir, slot, self.next_slot).map_err(|e| e.to_string())?;
+            let live_bytes = self.named_index.manifest_entry_bytes
+                - named_append::entry_bytes(&self.named[idx].0);
+            self.tree.defer_drop(dir, slot, live_bytes).map_err(|e| e.to_string())?;
             self.remove_named_at(idx);
             return Ok(true);
         }
@@ -4579,12 +4587,15 @@ impl Graph {
                 let slot = self.claim_named_slot(&named_dir)?;
                 let sub_dir = named_dir.join(slot.to_string());
                 let mut g = Graph::new();
-                g.wal = WriteState::Durable(Wal::open(&sub_dir).map_err(|e| e.to_string())?);
-                g.txn = Some(TxnJournal::open(&sub_dir).map_err(|e| e.to_string())?);
+                g.wal = WriteState::Durable(Wal::new(&sub_dir, false));
+                // The WAL-only marker already makes older readers refuse this slot.
+                g.txn = Some(TxnJournal::new(&sub_dir, true));
                 g.tree = std::sync::Arc::clone(&self.tree);
                 g.generation = self.tree.generation();
                 g.lock = self.lock.clone();
-                let created = self.tree.defer_create(&dir, slot, name, self.next_slot);
+                let live_bytes =
+                    self.named_index.manifest_entry_bytes + named_append::entry_bytes(name);
+                let created = self.tree.defer_create(&dir, slot, name, live_bytes);
                 self.freeze_on_err(created.map_err(|e| e.to_string()), "creating a named graph")?;
                 self.push_named(name.clone(), g);
                 return Ok(self.named.len() - 1);
@@ -4643,8 +4654,8 @@ impl Graph {
         // exclusive Graph borrow prevents queries from observing a stale safe verdict.
         // Unknown memos stay lazy; unsafe verdicts stay sticky even after deletion.
         if self.dict.len() != old_len {
-            if self.high_precision_decimal.load(std::sync::atomic::Ordering::Relaxed) & 3 == 1 {
-                self.compute_high_precision_decimal();
+            if self.decimal_needs_exact_comparison.load(std::sync::atomic::Ordering::Relaxed) & 3 == 1 {
+                self.compute_decimal_needing_exact_comparison();
             }
             let _ = self.float_literal.compare_exchange(
                 1,
@@ -4661,8 +4672,11 @@ impl Graph {
     /// terms only referenced by deleted triples linger until a full reload (cheap, and
     /// it keeps compaction O(triples) with no re-interning). For a directory-backed
     /// graph the new base is persisted ATOMICALLY (written to a fresh sibling directory,
-    /// then swapped in via rename) and the write-ahead log truncated; the graph re-opens
-    /// memory-mapped from the new base. Staging refusals retain the overlay and log for retry.
+    /// then swapped in via rename) and the write-ahead log truncated. Small named graphs
+    /// can reopen from a packed base with the same dictionary IDs. Explicit compaction
+    /// also migrates eligible full child bases in a clean image when the outside
+    /// lock is held, preserving the index encoding of bases that remain full.
+    /// Staging refusals retain the overlay and log for retry.
     /// Refused while the txn journal is poisoned
     /// ([`Graph::poison_txn`]), as the new base would start a journal without its frame.
     pub fn compact(&mut self) -> Result<(), String> {
@@ -4676,18 +4690,31 @@ impl Graph {
         self.wal.refuse_if_poisoned("a compaction")?;
         #[cfg(feature = "mmap")]
         self.begin_durable_write()?;
-        #[cfg(feature = "mmap")]
-        if self.tree_has_overlay() || self.tree_has_sparse_slots() {
-            self.checkpoint_before_base_rewrite().map_err(|e| e.to_string())?;
-        } else {
-            self.tree.checkpoint().map_err(|e| e.to_string())?;
-        }
         // A directory-backed graph compacts its complete tree in one image swap.
         #[cfg(feature = "mmap")]
         if self.wal.is_durable() {
+            let can_migrate_layout = self
+                .lock
+                .as_deref()
+                .is_some_and(dir_lock::DirLock::holds_outside);
+            let layout = if self.tree_has_overlay() || self.tree_has_sparse_slots() {
+                Some(ImageLayout::Compact)
+            } else if can_migrate_layout && self.tree_has_packable_full_child()? {
+                Some(ImageLayout::Migrate)
+            } else {
+                None
+            };
+            if layout.is_some() {
+                self.checkpoint_before_base_rewrite()
+                    .map_err(|e| e.to_string())?;
+            } else {
+                self.tree.checkpoint().map_err(|e| e.to_string())?;
+            }
             self.fold_forked_layers();
-            return self.compact_tree_in_one_swap();
+            return self.compact_tree_in_one_swap(layout);
         }
+        #[cfg(feature = "mmap")]
+        self.tree.checkpoint().map_err(|e| e.to_string())?;
         // Fold the structural-fork layers first (ids unchanged throughout): named
         // graphs recursively, then this graph's dictionary extension into a fresh
         // frozen base (so the NEXT fork is O(1) again) and the forked caches flat.
@@ -4735,7 +4762,7 @@ impl Graph {
         #[cfg(feature = "mmap")]
         if self.store.has_overlay() {
             if let Some(dir) = self.persist_dir() {
-                return self.persist_swap(&dir);
+                return self.persist_swap(&dir, ImageLayout::Compact);
             }
         }
         if self.store.has_overlay() {
@@ -4763,8 +4790,8 @@ impl Graph {
 
     /// Compacts a directory-backed graph tree with one base-image swap.
     #[cfg(feature = "mmap")]
-    fn compact_tree_in_one_swap(&mut self) -> Result<(), String> {
-        if !self.tree_has_overlay() && !self.tree_has_sparse_slots() {
+    fn compact_tree_in_one_swap(&mut self, layout: Option<ImageLayout>) -> Result<(), String> {
+        let Some(layout) = layout else {
             if let Some(w) = self.wal.log_mut() {
                 let result = w.truncate().map_err(|e| e.to_string());
                 self.freeze_on_err(result, "a WAL truncate")?;
@@ -4779,8 +4806,8 @@ impl Graph {
                 }
             }
             return Ok(());
-        }
-        self.persist_swap(&self.persist_dir().expect("durable graph"))
+        };
+        self.persist_swap(&self.persist_dir().expect("durable graph"), layout)
     }
 
     /// Fold this graph's structural-fork layers — the dictionary extension into a fresh frozen
@@ -4818,6 +4845,21 @@ impl Graph {
             || self.named.iter().any(|(_, sub)| sub.tree_has_sparse_slots())
     }
 
+    #[cfg(feature = "mmap")]
+    fn tree_has_packable_full_child(&self) -> Result<bool, String> {
+        if self.wal.log().is_some_and(|w| w.full_child)
+            && child_base::can_pack(self).map_err(|e| e.to_string())?
+        {
+            return Ok(true);
+        }
+        for (_, sub) in &self.named {
+            if sub.tree_has_packable_full_child()? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// (sq-x32t) ROLLBACK-SAFE on-disk swap shared by [`compact`](Self::compact) and
     /// [`vacuum`](Self::vacuum): persist `self`'s CURRENT in-memory image as the new durable base
     /// at `dir`, atomically, truncating the old WAL. Factored out of `compact` (review 1593) so
@@ -4835,13 +4877,13 @@ impl Graph {
     ///
     /// If a crash interrupts the swap, [`recover_compaction`] (run on every [`open`](Self::open))
     /// deterministically completes or rolls it back from the surviving sibling. The graph is then
-    /// re-opened memory-mapped from the new base with a fresh, empty WAL.
+    /// re-opened from the new base with a fresh, empty WAL.
     #[cfg(feature = "mmap")]
-    fn persist_swap(&mut self, dir: &std::path::Path) -> Result<(), String> {
+    fn persist_swap(&mut self, dir: &std::path::Path, layout: ImageLayout) -> Result<(), String> {
         // The shared crash-safe swap, writing `self`'s CURRENT image as the new base, then
         // adopting the re-opened directory-backed graph in place. (sq-ft7u)
         debug_assert_eq!(self.persist_dir().as_deref(), Some(dir));
-        self.publish_staged_base_or_freeze(|this, new_dir, role| this.save_unlocked(new_dir, role))
+        self.publish_staged_base_or_freeze(|this, new_dir, role| this.save_image(new_dir, role, layout))
             .map_err(|e| e.to_string())
     }
 
@@ -5070,7 +5112,7 @@ impl Graph {
                 sub.replay_logs_in_memory(&dir.join(NAMED_SUBDIR).join(slot.to_string()))?;
             }
         }
-        for op in TxnJournal::read(dir, false)? {
+        for op in TxnJournal::read(dir, LogReplay::ReadOnly)?.0 {
             let (insert, slot, triple) = match op {
                 TxnOp::Insert { slot, triple } => (true, slot, Some(triple)),
                 TxnOp::Delete { slot, triple } => (false, slot, Some(triple)),
@@ -5108,7 +5150,7 @@ impl Graph {
     /// The per-graph half of [`replay_logs_in_memory`](Self::replay_logs_in_memory).
     #[cfg(feature = "mmap")]
     fn replay_wal_in_memory(&mut self, dir: &std::path::Path) -> std::io::Result<()> {
-        for (insert, t) in Wal::read(dir, false)? {
+        for (insert, t) in Wal::read(dir, LogReplay::ReadOnly)? {
             if insert {
                 self.apply_delta_mem(&[t], &[]);
             } else {
@@ -5714,6 +5756,19 @@ impl Drop for ScratchDir {
     }
 }
 
+/// Complete all six slots before reopening the indexes for predicate statistics.
+#[cfg(feature = "mmap")]
+fn finish_external_build(dir: &std::path::Path, scratch: ScratchDir) -> std::io::Result<()> {
+    for (i, perm) in store::Perm::ALL.iter().enumerate() {
+        if !store::BUILT.contains(perm) {
+            write_fresh(&dir.join(format!("perm{i}.bin")), &[])?;
+        }
+    }
+    TripleStore::open(dir, None)?.save_pred_stats(dir)?;
+    drop(scratch);
+    fsync_files_in(dir)
+}
+
 /// The lock on `dir` to hold while a build writes it ([`dir_lock`]), and its resolved path.
 #[cfg(feature = "mmap")]
 fn lock_to_build(dir: &std::path::Path) -> Result<Owned, String> {
@@ -5753,6 +5808,16 @@ enum Role {
     Child,
 }
 
+#[cfg(feature = "mmap")]
+#[derive(Clone, Copy)]
+enum ImageLayout {
+    Full,
+    Compressed,
+    Compact,
+    /// Pack eligible children in a clean tree and copy the remaining full indexes as-is.
+    Migrate,
+}
+
 /// The file that marks a directory as a graph store, and says its [`Role`] and its identity (a
 /// [`random_id`], kept for the life of the store: `root <id>` or `child <id>`). Written first,
 /// before anything else, when a store is saved, built or created; a legacy store without one
@@ -5763,10 +5828,19 @@ const STORE_MARKER: &str = "sparq-store";
 
 /// What a store marker records.
 #[cfg(feature = "mmap")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ChildBase {
+    Full,
+    Wal,
+    Packed,
+}
+
+#[cfg(feature = "mmap")]
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Marker {
     role: Role,
     id: Option<String>,
+    base: ChildBase,
 }
 
 #[cfg(feature = "mmap")]
@@ -5792,6 +5866,7 @@ fn write_store_marker(dir: &std::path::Path, role: Role) -> std::io::Result<Stri
         Some(Marker {
             role: r,
             id: Some(id),
+            base: ChildBase::Full,
         }) if r == role => return Ok(id),
         Some(Marker { id: Some(id), .. }) => id,
         _ => random_id(),
@@ -5847,12 +5922,14 @@ fn read_marker(dir: &std::path::Path) -> std::io::Result<Option<Marker>> {
         Some(_) => return Err(invalid()),
         None => (text, None),
     };
-    let role = match role {
-        "root" => Role::Root,
-        "child" => Role::Child,
+    let (role, base) = match role {
+        "root" => (Role::Root, ChildBase::Full),
+        "child" => (Role::Child, ChildBase::Full),
+        "child-wal" if id.is_some() => (Role::Child, ChildBase::Wal),
+        "child-packed" if id.is_some() => (Role::Child, ChildBase::Packed),
         _ => return Err(invalid()),
     };
-    Ok(Some(Marker { role, id }))
+    Ok(Some(Marker { role, id, base }))
 }
 
 /// The [`Role`] the marker in `dir` records ([`read_marker`]).
@@ -6825,14 +6902,13 @@ fn check_store_internals(dir: &std::path::Path) -> std::io::Result<()> {
         for entry in entries {
             let entry = entry?;
             let path = entry.path();
-            let meta = std::fs::symlink_metadata(&path)?;
-            let name = dir_lock::comparable_name(&entry.file_name().to_string_lossy());
-            if meta.file_type().is_symlink() {
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
                 return refused(&path, "is a symbolic link");
             }
-            if meta.is_file()
-                && IN_PLACE_FILES.contains(&name.as_str())
-                && hard_links(&path, &meta)? > 1
+            if kind.is_file()
+                && IN_PLACE_FILES.contains(&dir_lock::comparable_name(&entry.file_name().to_string_lossy()).as_str())
+                && hard_links(&path, &entry.metadata()?)? > 1
             {
                 return refused(&path, "is written in place and has another hard link");
             }
@@ -7374,12 +7450,12 @@ fn plan_named_drop(dir: &std::path::Path) -> std::io::Result<Option<NamedDropPla
     check_named_container(&named_dir)?;
     let new_dir = staging_path(&named_dir, "drop-new");
     let old_dir = staging_path(&named_dir, "drop-old");
-    let id = read_marker(dir)?.and_then(|m| m.id);
     let has_new = something_at(&new_dir)?;
     let has_old = something_at(&old_dir)?;
     if !has_new && !has_old {
         return Ok(None);
     }
+    let id = read_marker(dir)?.and_then(|m| m.id);
     let new_mark = if has_new {
         staging_mark(&new_dir, "drop-new", &named_dir)?
     } else {
@@ -7633,6 +7709,16 @@ fn write_named_manifest(
     entries: &[(u32, Term)],
     next_slot: u32,
 ) -> std::io::Result<()> {
+    write_named_manifest_version(dir, entries, next_slot, NAMED_FORMAT_VERSION)
+}
+
+#[cfg(feature = "mmap")]
+fn write_named_manifest_version(
+    dir: &std::path::Path,
+    entries: &[(u32, Term)],
+    next_slot: u32,
+    version: u32,
+) -> std::io::Result<()> {
     use std::io::Write;
     // Require unique slots in the manifest.
     let mut seen = std::collections::HashSet::new();
@@ -7652,7 +7738,7 @@ fn write_named_manifest(
         .map_err(|_| std::io::Error::other("more named graphs than a slot id can hold"))?;
     let mut buf = Vec::with_capacity(16 + entries.len() * 36);
     buf.extend_from_slice(&NAMED_MANIFEST_MAGIC.to_le_bytes());
-    buf.extend_from_slice(&NAMED_FORMAT_VERSION.to_le_bytes());
+    buf.extend_from_slice(&version.to_le_bytes());
     buf.extend_from_slice(&count.to_le_bytes());
     // Persist the allocation cursor even when the declared set is empty.
     buf.extend_from_slice(&next_slot.to_le_bytes());
@@ -7679,11 +7765,19 @@ struct NamedManifest {
 /// Reads `dir/named.bin`, returning `None` when no manifest is present.
 #[cfg(feature = "mmap")]
 fn read_named_manifest(dir: &std::path::Path) -> std::io::Result<Option<NamedManifest>> {
-    read_named_manifest_path(&dir.join(NAMED_MANIFEST))
+    read_named_manifest_inner(&dir.join(NAMED_MANIFEST), false)
 }
 
 #[cfg(feature = "mmap")]
 fn read_named_manifest_path(path: &std::path::Path) -> std::io::Result<Option<NamedManifest>> {
+    read_named_manifest_inner(path, false)
+}
+
+#[cfg(feature = "mmap")]
+fn read_named_manifest_inner(
+    path: &std::path::Path,
+    repair_tail: bool,
+) -> std::io::Result<Option<NamedManifest>> {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -7702,21 +7796,28 @@ fn read_named_manifest_path(path: &std::path::Path) -> std::io::Result<Option<Na
         return Err(bad("bad magic (not a named-graph manifest)"));
     }
     let version = u32::from_le_bytes(bytes[4..8].try_into().expect("4 bytes"));
+    let stable = if version == named_append::VERSION
+        && path.file_name().is_some_and(|n| n == NAMED_MANIFEST)
+    {
+        named_append::stable_boundary(path, bytes.len(), repair_tail)?
+    } else {
+        None
+    };
+    let prefix = &bytes[..stable.unwrap_or(bytes.len())];
     let count = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes")) as usize;
     let (header_len, entry_bytes, versioned) = match version {
-        NAMED_FORMAT_VERSION => (16usize, MIN_MANIFEST_ENTRY_BYTES_V2, true),
+        NAMED_FORMAT_VERSION | named_append::VERSION => (16usize, MIN_MANIFEST_ENTRY_BYTES_V2, true),
         NAMED_FORMAT_VERSION_V1 => (12usize, MIN_MANIFEST_ENTRY_BYTES, false),
         other => {
             return Err(bad(&format!(
-                "unsupported format version {} (this build writes {} and reads {} and {})",
-                other, NAMED_FORMAT_VERSION, NAMED_FORMAT_VERSION_V1, NAMED_FORMAT_VERSION
+                "unsupported named-graph manifest format version {other}"
             )))
         }
     };
     if bytes.len() < header_len {
         return Err(bad("manifest too short for header"));
     }
-    let remaining = bytes.len() - header_len;
+    let remaining = prefix.len() - header_len;
     let mut entries: Vec<(u32, Term)> = Vec::new();
     entries
         .try_reserve(count.min(remaining / entry_bytes))
@@ -7725,7 +7826,7 @@ fn read_named_manifest_path(path: &std::path::Path) -> std::io::Result<Option<Na
     let mut pos = header_len;
     for i in 0..count {
         let slot = if versioned {
-            if pos + 4 > bytes.len() {
+            if pos + 4 > prefix.len() {
                 return Err(bad("an entry's slot id runs past the manifest"));
             }
             let slot = u32::from_le_bytes(bytes[pos..pos + 4].try_into().expect("4 bytes"));
@@ -7735,7 +7836,7 @@ fn read_named_manifest_path(path: &std::path::Path) -> std::io::Result<Option<Na
             // Version 1: the slot IS the position, which its contiguous layout guarantees.
             u32::try_from(i).map_err(|_| bad("more entries than a slot id can hold"))?
         };
-        let (name, next) = decode_graph_name(&bytes, pos).map_err(|m| bad(&m))?;
+        let (name, next) = decode_graph_name(prefix, pos).map_err(|m| bad(&m))?;
         pos = next;
         // Require unique slots in the decoded manifest.
         if !seen_slots.insert(slot) {
@@ -7744,7 +7845,7 @@ fn read_named_manifest_path(path: &std::path::Path) -> std::io::Result<Option<Na
         entries.push((slot, name));
     }
     // The manifest must end at the last declared entry.
-    if pos != bytes.len() {
+    if version != named_append::VERSION && pos != bytes.len() {
         return Err(bad(&format!(
             "{} bytes follow the last of the {} declared entries",
             bytes.len() - pos,
@@ -7763,6 +7864,13 @@ fn read_named_manifest_path(path: &std::path::Path) -> std::io::Result<Option<Na
         Some(highest) if next_slot <= highest => highest.saturating_add(1),
         _ => next_slot,
     };
+    if version == named_append::VERSION {
+        let manifest = named_append::read_tail(path, &prefix[pos..], entries, next_slot)?;
+        if repair_tail && stable.is_some() {
+            named_append::repair(path, prefix)?;
+        }
+        return Ok(Some(manifest));
+    }
     Ok(Some(NamedManifest { entries, next_slot }))
 }
 
@@ -7814,7 +7922,7 @@ fn decode_graph_name(bytes: &[u8], pos: usize) -> Result<(Term, usize), String> 
     let len_end = lo + 4;
     let len_bytes = bytes.get(lo..len_end).ok_or("truncated manifest (missing length)")?;
     let len = u32::from_le_bytes(len_bytes.try_into().expect("4 bytes")) as usize;
-    let val_end = len_end + len;
+    let val_end = len_end.checked_add(len).ok_or("graph name length overflows")?;
     let val_bytes = bytes.get(len_end..val_end).ok_or("truncated manifest (length exceeds buffer)")?;
     let val = std::str::from_utf8(val_bytes).map_err(|_| "non-UTF-8 graph name in manifest".to_string())?;
     let term = match kind {
@@ -7905,7 +8013,12 @@ fn truncate_log(file: &mut std::fs::File) -> std::io::Result<()> {
 struct Wal {
     dir: std::path::PathBuf,
     needs_entry_sync: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// This is a named graph with a full base, which compaction may be able to pack.
+    full_child: bool,
 }
+
+#[cfg(feature = "mmap")]
+type WalRecord = (bool, [Term; 3]);
 
 /// Test-only thread-local append faults and path-scoped file-sync faults.
 #[cfg(all(test, feature = "mmap"))]
@@ -7985,13 +8098,19 @@ impl Wal {
         dir.join("wal.log")
     }
 
+    #[cfg(test)]
     fn open(dir: &std::path::Path) -> std::io::Result<Wal> {
         open_log(&Self::path(dir))?;
+        Ok(Self::new(dir, false))
+    }
+
+    fn new(dir: &std::path::Path, full_child: bool) -> Wal {
         // Even an existing entry may come from an interrupted open, so the first append syncs it.
-        Ok(Wal {
+        Wal {
             dir: dir.to_path_buf(),
             needs_entry_sync: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-        })
+            full_child,
+        }
     }
 
     /// FNV-1a 64-bit checksum (no extra deps; deterministic across runs/platforms).
@@ -8030,9 +8149,14 @@ impl Wal {
         Self::write_frame(&mut open_log(&path)?, &path, &buf)
     }
 
+    fn record_count(inserts: usize, deletes: usize) -> std::io::Result<u32> {
+        // Keep the exact total for the diagnostic even when it exceeds usize.
+        let count = inserts as u128 + deletes as u128;
+        u32::try_from(count).map_err(|_| Self::too_big("the record count", count))
+    }
+
     fn frame(inserts: &[[Term; 3]], deletes: &[[Term; 3]]) -> std::io::Result<Vec<u8>> {
-        let n_records = u32::try_from(inserts.len() + deletes.len())
-            .map_err(|_| Self::too_big("the record count", inserts.len() + deletes.len()))?;
+        let n_records = Self::record_count(inserts.len(), deletes.len())?;
         let mut body = Vec::new();
         for t in deletes {
             Self::push_record(&mut body, Self::DELETE, t)?;
@@ -8086,7 +8210,7 @@ impl Wal {
     }
 
     /// The error a frame field too large for its `u32` on-disk slot is refused with, UNWRITTEN.
-    fn too_big(what: &str, n: usize) -> std::io::Error {
+    fn too_big(what: &str, n: impl std::fmt::Display) -> std::io::Error {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(
@@ -8099,38 +8223,39 @@ impl Wal {
     /// Empties the log (after a compaction persisted the folded base).
     fn truncate(&mut self) -> std::io::Result<()> {
         fault_point("wal-truncate", &self.dir)?;
-        truncate_log(&mut open_log(&Self::path(&self.dir))?)
+        let path = Self::path(&self.dir);
+        match std::fs::OpenOptions::new().write(true).open(&path) {
+            Ok(mut file) => truncate_log(&mut file),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Reads `dir`'s log into `(is_insert, triple)` ops in append order, batch by batch.
     /// Only fully-committed batches (intact header + body + matching checksum + commit
-    /// marker) are applied; the file is TRUNCATED at the start of the first incomplete or
-    /// corrupt batch — the torn tail of an interrupted append — so the partial batch is
-    /// NEVER partially applied and subsequent appends start at a clean batch boundary.
-    fn replay(dir: &std::path::Path) -> std::io::Result<Vec<(bool, [Term; 3])>> {
-        Self::read(dir, true)
+    /// marker) are applied. Writable replay truncates incomplete batches so subsequent
+    /// appends start at a clean batch boundary.
+    #[cfg(test)]
+    fn replay(dir: &std::path::Path) -> std::io::Result<Vec<WalRecord>> {
+        Self::read(dir, LogReplay::WritableLazy(&std::cell::Cell::new(false)))
     }
 
-    /// [`replay`](Self::replay), truncating the torn tail only when `truncate` (with it false
-    /// the log is only read: a frozen graph's in-memory view).
-    fn read(dir: &std::path::Path, truncate: bool) -> std::io::Result<Vec<(bool, [Term; 3])>> {
-        let path = Self::path(dir);
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e),
-        };
+    fn read(dir: &std::path::Path, replay: LogReplay<'_>) -> std::io::Result<Vec<WalRecord>> {
+        Ok(read_log(&Self::path(dir), replay, Self::scan)?.0)
+    }
+
+    fn scan(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(Vec<WalRecord>, usize)> {
         // One record: `[op u8][len u32][N-Triples line]` — at least five bytes, which is what
         // bounds the untrusted header count in the shared scanner.
-        let (ops, good) = scan_committed_frames(
-            &path,
-            &bytes,
+        scan_committed_frames(
+            path,
+            bytes,
             5,
             |magic| Ok(magic == Self::BATCH_MAGIC),
             |_, body, pos| {
                 if *pos + 5 > body.len() {
                     return Err(committed_body_error(
-                        &path,
+                        path,
                         "a record header runs past the body",
                     ));
                 }
@@ -8139,7 +8264,7 @@ impl Wal {
                     as usize;
                 let start = *pos + 5;
                 let Some(end) = start.checked_add(len).filter(|&e| e <= body.len()) else {
-                    return Err(committed_body_error(&path, "a record runs past the body"));
+                    return Err(committed_body_error(path, "a record runs past the body"));
                 };
                 // Accept only the defined WAL opcodes.
                 let insert = match op {
@@ -8147,25 +8272,21 @@ impl Wal {
                     Self::DELETE => false,
                     other => {
                         return Err(committed_body_error(
-                            &path,
+                            path,
                             &format!("record opcode {} is not insert or delete", other),
                         ));
                     }
                 };
                 let Some(t) = parse_nt_record(&body[start..end]) else {
                     return Err(committed_body_error(
-                        &path,
+                        path,
                         "a record is not one readable N-Triples statement",
                     ));
                 };
                 *pos = end;
                 Ok((insert, t))
             },
-        )?;
-        if truncate {
-            truncate_torn_tail(&path, bytes.len(), good)?;
-        }
-        Ok(ops)
+        )
     }
 }
 
@@ -8266,17 +8387,59 @@ fn committed_body_error(path: &std::path::Path, why: &str) -> std::io::Error {
     ))
 }
 
-/// (sq-ycle) Truncate a log at the end of its last fully-committed frame, discarding the
-/// torn tail of an interrupted append so the next append starts at a frame boundary. A no-op
-/// when nothing follows the last commit.
+/// How log replay handles an absent file and whether it may truncate a torn tail.
 #[cfg(feature = "mmap")]
-fn truncate_torn_tail(path: &std::path::Path, len: usize, good: usize) -> std::io::Result<()> {
-    if good >= len {
-        return Ok(());
+#[derive(Clone, Copy)]
+enum LogReplay<'a> {
+    ReadOnly,
+    Writable,
+    /// The cell records a successful create probe for the containing directory.
+    WritableLazy(&'a std::cell::Cell<bool>),
+}
+
+/// Reads committed records and reports whether any committed bytes remain. Writable replay
+/// checks write access before reading and truncates a torn tail using the same descriptor.
+#[cfg(feature = "mmap")]
+fn read_log<T>(
+    path: &std::path::Path,
+    replay: LogReplay<'_>,
+    scan: impl FnOnce(&std::path::Path, &[u8]) -> std::io::Result<(Vec<T>, usize)>,
+) -> std::io::Result<(Vec<T>, bool)> {
+    use std::io::Read;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    let writable = !matches!(replay, LogReplay::ReadOnly);
+    let create = matches!(replay, LogReplay::Writable);
+    if writable {
+        fault_point("replay-log-open-write", path)?;
+        options.write(true).create(create).truncate(false);
     }
-    let f = std::fs::OpenOptions::new().write(true).open(path)?;
-    f.set_len(good as u64)?;
-    f.sync_data()
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => {
+            if let LogReplay::WritableLazy(checked) = replay {
+                if !checked.get() {
+                    fault_point("replay-log-create-probe", path)?;
+                    // An interruption can leave only an empty, valid log.
+                    let probe = options.create_new(true).open(path)?;
+                    drop(probe);
+                    std::fs::remove_file(path)?;
+                    checked.set(true);
+                }
+            }
+            return Ok((Vec::new(), false));
+        }
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let (ops, good) = scan(path, &bytes)?;
+    if writable && good < bytes.len() {
+        file.set_len(good as u64)?;
+        file.sync_data()?;
+    }
+    Ok((ops, good != 0))
 }
 
 /// Durable, refused, or ephemeral write state of a graph.
@@ -8617,9 +8780,9 @@ fn decode_slot(bytes: &[u8], pos: usize) -> Result<(Option<Term>, usize), String
 /// where a record's SLOT is [`encode_slot`]'s `[kind u8]( [len u32][value] )?` and the triple is
 /// the N-Triples line + `u32` length, exactly as [`Wal::push_record`] frames it (so the same
 /// [`parse_nt_record`] decodes it). The FNV-1a [`Wal::checksum`] over header+body plus the trailing
-/// [`Wal::COMMIT_MARKER`] form the commit point: [`replay`](TxnJournal::replay) applies only frames
-/// whose trailer is present AND whose checksum matches, and truncates at the first torn/corrupt
-/// frame — so a torn frame is discarded WHOLE, never partially applied.
+/// [`Wal::COMMIT_MARKER`] form the commit point: [`read`](TxnJournal::read) applies only frames
+/// whose trailer is present AND whose checksum matches. Writable replay truncates at the first
+/// torn frame, so a partial frame is never applied.
 #[cfg(feature = "mmap")]
 struct TxnJournal {
     needs_entry_sync: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -8653,14 +8816,19 @@ impl TxnJournal {
         dir.join("txn.log")
     }
 
+    #[cfg(test)]
     fn open(dir: &std::path::Path) -> std::io::Result<TxnJournal> {
         open_log(&Self::path(dir))?;
-        Ok(TxnJournal {
+        Ok(Self::new(dir, false))
+    }
+
+    fn new(dir: &std::path::Path, format_marked: bool) -> TxnJournal {
+        TxnJournal {
             needs_entry_sync: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             dir: dir.to_path_buf(),
             poisoned: false,
-            format_marked: false,
-        })
+            format_marked,
+        }
     }
 
     /// Updates store metadata before this handle writes its first current-format frame.
@@ -8701,7 +8869,7 @@ impl TxnJournal {
 
     /// Frames `records` (each `(is_insert, slot, triple)`) into ONE checksummed frame and fsyncs —
     /// the commit point for one `apply_effects` body, including entry sync on the first append.
-    /// A crash mid-append leaves an uncommitted tail that [`replay`](Self::replay) discards
+    /// A crash mid-append leaves an uncommitted tail that [`read`](Self::read) discards
     /// entirely. An empty record set is a no-op (an UPDATE that resolves to no data change
     /// carries no atomicity obligation).
     fn append(&mut self, records: &[TxnOp]) -> std::io::Result<()> {
@@ -8817,26 +8985,21 @@ impl TxnJournal {
         fault_point("journal-truncated", &self.dir)
     }
 
-    /// Reads `dir`'s journal into `(is_insert, slot, triple)` records in append order, frame by
-    /// frame. Only fully-COMMITTED frames (intact header + body + matching checksum + commit
-    /// marker) are returned; the file is TRUNCATED at the start of the first incomplete/corrupt
-    /// frame — the torn tail of an interrupted append — so a partial frame is NEVER partially
-    /// applied. EXACT clone of [`Wal::replay`]'s torn-tail logic, extended with the per-record slot.
+    #[cfg(test)]
     fn replay(dir: &std::path::Path) -> std::io::Result<Vec<TxnOp>> {
-        Self::read(dir, true)
+        Ok(Self::read(dir, LogReplay::WritableLazy(&std::cell::Cell::new(false)))?.0)
     }
 
-    /// [`replay`](Self::replay), truncating the torn tail only when `truncate`.
-    fn read(dir: &std::path::Path, truncate: bool) -> std::io::Result<Vec<TxnOp>> {
-        let path = Self::path(dir);
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e),
-        };
-        let (ops, good) = scan_committed_frames(
-            &path,
-            &bytes,
+    /// Reads committed journal operations in append order. Writable replay truncates the
+    /// torn tail of an interrupted append.
+    fn read(dir: &std::path::Path, replay: LogReplay<'_>) -> std::io::Result<(Vec<TxnOp>, bool)> {
+        read_log(&Self::path(dir), replay, Self::scan)
+    }
+
+    fn scan(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(Vec<TxnOp>, usize)> {
+        scan_committed_frames(
+            path,
+            bytes,
             2,
             |magic| {
                 if magic == Self::TXN_MAGIC || magic == Self::TXN_MAGIC_V1 {
@@ -8858,19 +9021,19 @@ impl TxnJournal {
                 let existence_ops_allowed = magic == Self::TXN_MAGIC;
                 if *pos >= body.len() {
                     return Err(committed_body_error(
-                        &path,
+                        path,
                         "a record header runs past the body",
                     ));
                 }
                 let op = body[*pos];
                 let (slot, after_slot) =
-                    decode_slot(body, *pos + 1).map_err(|m| committed_body_error(&path, &m))?;
+                    decode_slot(body, *pos + 1).map_err(|m| committed_body_error(path, &m))?;
                 *pos = after_slot;
                 // Existence records require a named slot and the current frame format.
                 if op == Self::CREATE || op == Self::DROP {
                     let Some(name) = slot.filter(|_| existence_ops_allowed) else {
                         return Err(committed_body_error(
-                            &path,
+                            path,
                             "a graph-existence record has no named graph, or appears in a frame format without existence records",
                         ));
                     };
@@ -8885,7 +9048,7 @@ impl TxnJournal {
                     Self::DELETE => false,
                     other => {
                         return Err(committed_body_error(
-                            &path,
+                            path,
                             &format!(
                                 "record opcode {} is not insert, delete, create or drop",
                                 other
@@ -8895,7 +9058,7 @@ impl TxnJournal {
                 };
                 if *pos + 4 > body.len() {
                     return Err(committed_body_error(
-                        &path,
+                        path,
                         "a record length runs past the body",
                     ));
                 }
@@ -8903,11 +9066,11 @@ impl TxnJournal {
                     u32::from_le_bytes(body[*pos..*pos + 4].try_into().expect("4 bytes")) as usize;
                 let start = *pos + 4;
                 let Some(end) = start.checked_add(len).filter(|&e| e <= body.len()) else {
-                    return Err(committed_body_error(&path, "a record runs past the body"));
+                    return Err(committed_body_error(path, "a record runs past the body"));
                 };
                 let Some(triple) = parse_nt_record(&body[start..end]) else {
                     return Err(committed_body_error(
-                        &path,
+                        path,
                         "a record is not one readable N-Triples statement",
                     ));
                 };
@@ -8918,11 +9081,7 @@ impl TxnJournal {
                     TxnOp::Delete { slot, triple }
                 })
             },
-        )?;
-        if truncate {
-            truncate_torn_tail(&path, bytes.len(), good)?;
-        }
-        Ok(ops)
+        )
     }
 }
 
@@ -8965,8 +9124,8 @@ fn parse_nt_record(bytes: &[u8]) -> Option<[Term; 3]> {
     ])
 }
 
-/// The numeric-value cache for a dictionary: `numerics[id-1]` is the f64 value of term
-/// `id` (NaN for non-numeric). Parallel when the `parallel` feature is on.
+/// The numeric-value cache for a dictionary. Each cell holds the cached image
+/// or NaN for a miss. Parallel when the `parallel` feature is on.
 ///
 /// (sq-7d3dj.6) Rebuilt from borrowed `TermParts` — no per-id owned `Term`
 /// allocation. Uses the `is_numeric_datatype_str` borrowed-component path already proven
@@ -8997,11 +9156,12 @@ fn numerics_of(dict: &Dict) -> Vec<f64> {
 
 /// The 8-byte header of `numerics-v3.bin`, naming the cache's VALUE semantics. Bump it whenever
 /// the f64 a lexical caches to changes, so [`Graph::open`] recomputes an older cache instead
-/// of mapping stale values. `SPQNUM02`: an `xsd:float` lexical caches its `f32` value (#3825);
+/// of mapping stale values. `SPQNUM03` excludes lossy decimals (#7322).
+/// `SPQNUM02` introduced `f32` rounding for `xsd:float` (#3825), while
 /// the unversioned layout before it (raw f64, no header) cached the nearest `f64`. An 8-byte
 /// header keeps the f64 body 8-byte aligned in the page-aligned mapping.
 #[cfg_attr(not(feature = "mmap"), allow(dead_code))]
-pub(crate) const NUMERICS_MAGIC: [u8; 8] = *b"SPQNUM02";
+pub(crate) const NUMERICS_MAGIC: [u8; 8] = *b"SPQNUM03";
 
 /// Writes the numeric-value cache to disk (the [`NUMERICS_MAGIC`] header, then raw f64) so it
 /// can be memory-mapped on open instead of recomputed.
@@ -9139,6 +9299,39 @@ fn subject_term(s: &oxrdf::NamedOrBlankNode) -> Term {
 #[cfg(feature = "jsonld")]
 fn is_jsonld_format(format: &str) -> bool {
     matches!(format, "jsonld" | "json-ld" | "application/ld+json")
+}
+
+/// Refuses, with [`sparq_jsonld::untrusted`], JSON-LD that would make `oxjsonld` overflow the stack
+/// or panic (aborting a native process, breaking a wasm instance), or hold memory or do work out of
+/// proportion to its size, resolving relative IRIs against a base IRI of `base_length` bytes. Every
+/// JSON-LD loader calls it before it parses.
+#[cfg(feature = "jsonld")]
+fn check_untrusted_jsonld(bytes: &[u8], base_length: usize) -> Result<(), String> {
+    use sparq_jsonld::untrusted::{check_untrusted_jsonld_with_base, is_limit};
+    check_untrusted_jsonld_with_base(bytes, base_length).map(|_| ()).map_err(|e| {
+        if is_limit(&e.message) {
+            e.message
+        } else {
+            format!("invalid JSON-LD: {e}")
+        }
+    })
+}
+
+/// Parses JSON-LD that passes [`check_untrusted_jsonld`], and counts the text of what the parser
+/// yields.
+#[cfg(feature = "jsonld")]
+fn jsonld_quads<'a>(
+    bytes: &'a [u8],
+    base: Option<&str>,
+) -> Result<impl Iterator<Item = Result<oxrdf::Quad, String>> + use<'a>, String> {
+    check_untrusted_jsonld(bytes, base.map_or(0, str::len))?;
+    let mut parser = JsonLdParser::new();
+    if let Some(base) = base {
+        parser = parser
+            .with_base_iri(base)
+            .map_err(|e| format!("invalid base IRI {base:?}: {e}"))?;
+    }
+    Ok(sparq_jsonld::untrusted::limited(bytes.len(), parser.for_slice(bytes)))
 }
 
 /// sq-f47w1 (survey §B1) Whether `format` names the RDF/XML serialization: the
@@ -9368,8 +9561,10 @@ pub fn bench_remap(n: usize, dict_size: usize, iters: usize) -> f64 {
 /// local-id triples, then the partials are merged into one global dictionary with the
 /// local ids remapped. Interning is per-thread (no shared lock); the merge is linear.
 #[cfg(feature = "parallel")]
-fn parse_ntriples_parallel(bytes: &[u8]) -> Result<(Dict, Vec<[Id; 3]>), String> {
-    Ok(merge_partials(parse_block(bytes)?))
+fn parse_ntriples_parallel(input: impl AsRef<[u8]>) -> Result<(Dict, Vec<[Id; 3]>), String> {
+    let partials = parse_block(input.as_ref())?;
+    drop(input);
+    Ok(merge_partials(partials))
 }
 
 /// (sq-25r3) Consolidates a set of per-chunk partial dicts + local-id triples into one
@@ -9411,7 +9606,8 @@ fn merge_partials(partials: ChunkPartials) -> (Dict, Vec<[Id; 3]>) {
     // referencing an unpopulated slot. `parse_block` produces well-formed partials (children
     // precede their parent triple in arena order), so an error here is an internal invariant
     // breach, not recoverable input. Surface it loudly.
-    sharded_extend(&mut sd, &partials, &mut all).expect("sharded merge: well-formed partials must not error");
+    sharded_extend(&mut sd, partials, &mut all)
+        .expect("sharded merge: well-formed partials must not error");
     finish_sharded(sd, all)
 }
 
@@ -9494,24 +9690,45 @@ fn compress_perm_file_in_place(path: &std::path::Path) -> Result<(), String> {
 
 /// Interns a parsed block's partial dicts into the sharded dict and appends the block's
 /// triples (remapped to TEMPORARY sharded ids, inline ids passing through) to `all` — the
-/// parallel-merge step shared by the in-memory N-Triples loaders. The remap gather runs
-/// in parallel (indexed `par_extend`, deterministic order).
+/// parallel-merge step shared by the in-memory N-Triples loaders.
 // Returns `Err` (propagated, not panicking) when a partial carries a malformed
 // triple term — see `ShardedDict::intern_partials`.
 #[cfg(feature = "parallel")]
 fn sharded_extend(
     sd: &mut dict::ShardedDict,
-    partials: &[(Dict, Vec<[Id; 3]>)],
+    partials: ChunkPartials,
     all: &mut Vec<[Id; 3]>,
 ) -> Result<(), String> {
-    use rayon::prelude::*;
-    let remaps = sd.intern_partials(partials)?;
-    for (pidx, (_, ptriples)) in partials.iter().enumerate() {
-        let rm = &remaps[pidx];
-        let map = |id: Id| if id >= dict::INLINE_BASE { id } else { rm[id as usize] };
-        all.par_extend(ptriples.par_iter().map(|&[s, p, o]| [map(s), map(p), map(o)]));
+    let remaps = sd.intern_partials(&partials)?;
+    for rows in remap_chunks(partials, remaps) {
+        all.extend_from_slice(&rows);
     }
     Ok(())
+}
+
+/// Release the dictionaries on the remap workers and keep both the chunk list
+/// and its row buffers in place. Consuming that list in order preserves the
+/// in-memory append order and the external builder's spill boundaries.
+#[cfg(feature = "parallel")]
+fn remap_chunks(
+    mut partials: ChunkPartials,
+    remaps: Vec<Vec<Id>>,
+) -> impl Iterator<Item = Vec<[Id; 3]>> {
+    use rayon::prelude::*;
+    partials
+        .par_iter_mut()
+        .zip_eq(&remaps)
+        .for_each(|((dict, rows), remap)| {
+            *dict = Dict::new();
+            for row in rows {
+                for id in row {
+                    if *id < dict::INLINE_BASE {
+                        *id = remap[*id as usize];
+                    }
+                }
+            }
+        });
+    partials.into_iter().map(|(_, rows)| rows)
 }
 
 /// Consolidates the sharded dict into one `Dict` (parallel arena move + parallel-hash
@@ -9828,6 +10045,155 @@ fn next_terminator(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
+#[cfg(feature = "parallel")]
+enum TurtleUnit {
+    Directive(std::ops::Range<usize>),
+    Statement(std::ops::Range<usize>),
+}
+
+#[cfg(feature = "parallel")]
+struct TurtleBlock {
+    units: Vec<TurtleUnit>,
+    statements: usize,
+}
+
+/// Delimit a unit and distinguish directives from statements.
+#[cfg(feature = "parallel")]
+fn turtle_unit_end(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    if is_sparql_directive_start(bytes, start) {
+        Some((next_sparql_directive_end(bytes, start)?, true))
+    } else {
+        Some((next_terminator(bytes, start)?, bytes[start] == b'@'))
+    }
+}
+
+/// Scan from a proposed statement boundary up to the end of `bytes`.
+/// Offsets stay relative to the document so a parse chunk can span blocks.
+#[cfg(feature = "parallel")]
+fn scan_turtle_block(bytes: &[u8], start: usize) -> Option<TurtleBlock> {
+    // Use line count only as a capacity hint. Cap it for whitespace-heavy
+    // input and allow the vector to grow for multiple statements per line.
+    let lines = memchr::memchr_iter(b'\n', &bytes[start..]).count();
+    let mut block = TurtleBlock {
+        units: Vec::with_capacity(lines.min(estimate_turtle_triples(bytes.len() - start))),
+        statements: 0,
+    };
+    let mut j = skip_ws_comments(bytes, start);
+    while j < bytes.len() {
+        let (end, directive) = turtle_unit_end(bytes, j)?;
+        if directive {
+            block.units.push(TurtleUnit::Directive(j..end));
+        } else {
+            block.units.push(TurtleUnit::Statement(j..end));
+            block.statements += 1;
+        }
+        j = skip_ws_comments(bytes, end);
+    }
+    Some(block)
+}
+
+#[cfg(all(test, feature = "parallel", not(feature = "native-ttl")))]
+thread_local! {
+    static TURTLE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "parallel")]
+fn turtle_blocks(bytes: &[u8], target: usize) -> Option<Vec<TurtleBlock>> {
+    use rayon::prelude::*;
+    #[cfg(all(test, not(feature = "native-ttl")))]
+    TURTLE_SCANS.set(TURTLE_SCANS.get() + 1);
+
+    // A newline is only a candidate cut. Each non-final block includes
+    // its trailing LF, so a successful scan from a known boundary ends in
+    // top-level whitespace or a finished comment. By induction the next
+    // block then starts in the same state as a whole-document scan.
+    let count = target.min(bytes.len() / (256 * 1024));
+    if count > 1 {
+        let bounds = newline_chunk_bounds(bytes, count);
+        if bounds.len() > 1 {
+            let blocks: Option<Vec<_>> = bounds
+                .into_par_iter()
+                .map(|(start, end)| scan_turtle_block(&bytes[..end], start))
+                .collect();
+            if blocks.is_some() {
+                return blocks;
+            }
+        }
+    }
+    // A statement, long string or directive may cross the proposed cut.
+    // Retry the scanner with full context before giving up parallel parsing.
+    Some(vec![scan_turtle_block(bytes, 0)?])
+}
+
+#[cfg(all(feature = "parallel", not(feature = "native-ttl")))]
+mod turtle_lines;
+
+// All partial dictionaries live through routing. Size them from the body
+// alone, excluding replayed directives.
+#[cfg(feature = "parallel")]
+fn turtle_chunk_capacity(body: &[u8]) -> usize {
+    estimate_turtle_triples(body.len()) / 4
+}
+
+#[cfg(feature = "parallel")]
+struct TurtleChunks<'a> {
+    // Each snapshot is a prefix of the same ordered directive history.
+    directives: Vec<u8>,
+    // End of the snapshot and the original, contiguous statement bytes.
+    bodies: Vec<(usize, &'a [u8])>,
+}
+
+#[cfg(feature = "parallel")]
+impl TurtleChunks<'_> {
+    fn len(&self) -> usize {
+        self.bodies.len()
+    }
+
+    fn parse(&self, index: usize) -> Result<(Dict, Vec<[Id; 3]>), String> {
+        let (end, body) = self.bodies[index];
+        let directives = &self.directives[..end];
+        #[cfg(not(feature = "native-ttl"))]
+        if let Some(partial) = turtle_lines::parse(directives, body, None) {
+            return Ok(partial);
+        }
+        parse_turtle_body(directives, body)
+    }
+
+    #[cfg(test)]
+    fn input(&self, index: usize) -> std::borrow::Cow<'_, [u8]> {
+        let (end, body) = self.bodies[index];
+        turtle_chunk_input(&self.directives[..end], body)
+    }
+}
+
+/// Assemble only on the worker about to parse this chunk.
+#[cfg(feature = "parallel")]
+fn turtle_chunk_input<'a>(directives: &[u8], body: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+    if directives.is_empty() {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    std::borrow::Cow::Owned([directives, body].concat())
+}
+
+#[cfg(feature = "parallel")]
+fn parse_turtle_body(directives: &[u8], body: &[u8]) -> Result<(Dict, Vec<[Id; 3]>), String> {
+    let mut dict = Dict::with_capacity(turtle_chunk_capacity(body));
+    parse_turtle_chunk(&turtle_chunk_input(directives, body), &mut dict).map(|rows| (dict, rows))
+}
+
+/// Keep group boundaries independent of the scans used to count statements.
+#[cfg(feature = "parallel")]
+fn turtle_group_size(statements: usize, target: usize) -> Option<usize> {
+    (statements >= 2).then(|| (statements / target.max(1)).max(1))
+}
+
+/// The most directive text that the chunks of a document may repeat, all together. A document that
+/// alternates directives with statements would repeat it for every statement, so it is read serially.
+#[cfg(feature = "parallel")]
+fn replay_limit(bytes: &[u8]) -> usize {
+    bytes.len().saturating_add(1 << 16)
+}
+
 /// Split Turtle `bytes` into independently-parseable chunks for parallel parsing, or `None` to
 /// fall back to serial. Each chunk is `directive-snapshot + a run of statements`, so every
 /// prefix/base in scope at that chunk's start is re-declared in the chunk.
@@ -9849,7 +10215,8 @@ fn next_terminator(bytes: &[u8], start: usize) -> Option<usize> {
 ///   oxttl parse still rejects it — see that fn.)
 ///
 /// Still bails (→ serial): anything the scanner cannot cleanly delimit (a truncated/malformed
-/// directive or statement, which the serial oxttl parser then rejects).
+/// directive or statement, which the serial oxttl parser then rejects), and a document whose
+/// directives, replayed for every chunk, would come to more text than the document.
 ///
 /// BLANK NODES do not force a serial fallback. (They used to bail this function out — and 42
 /// `_:` labels among the 1.5 M statements of the real Wikidata slice silently forfeited the
@@ -9874,87 +10241,39 @@ fn next_terminator(bytes: &[u8], start: usize) -> Option<usize> {
 /// The parallel result therefore equals the serial parse up to anonymous blank-node ids,
 /// which differ run-to-run even between two serial parses.
 #[cfg(feature = "parallel")]
-fn turtle_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
-    let n = bytes.len();
+fn turtle_chunks(bytes: &[u8], target: usize) -> Option<TurtleChunks<'_>> {
+    let blocks = turtle_blocks(bytes, target)?;
+    let statements: usize = blocks.iter().map(|b| b.statements).sum();
+    let per = turtle_group_size(statements, target)?;
 
-    // A parsed statement: its byte span `[start, end)` and how many `@`-directive spans precede
-    // it (so its chunk's synthetic preamble = the in-order concatenation of `dirs[..dirs_before]`).
-    struct Stmt {
-        start: usize,
-        end: usize,
-        dirs_before: usize,
-    }
-
-    // (T3) Single pass over the top level: classify each unit as a directive (recorded
-    // as an ordered byte-span) or a statement (recorded with the directive count in scope).
-    // Directives — BOTH the Turtle `@prefix`/`@base` form (`.`-terminated) AND the SPARQL-style
-    // `PREFIX`/`BASE` form (no `.`, delimited at its IRIREF by `next_sparql_directive_end`) — and
-    // statements may interleave freely. Each chunk's synthetic preamble replays every directive in
-    // scope verbatim, so a mid-body redefinition (either form) is correct.
-    let mut dirs: Vec<(usize, usize)> = Vec::new();
-    let mut stmts: Vec<Stmt> = Vec::new();
-    let mut j = skip_ws_comments(bytes, 0);
-    while j < n {
-        if is_sparql_directive_start(bytes, j) {
-            // SPARQL-style `PREFIX`/`BASE`: a directive span with no `.` terminator.
-            let end = next_sparql_directive_end(bytes, j)?;
-            dirs.push((j, end));
-            j = skip_ws_comments(bytes, end);
-            continue;
-        }
-        let is_directive = bytes[j] == b'@';
-        let end = next_terminator(bytes, j)?;
-        if is_directive {
-            dirs.push((j, end));
-        } else {
-            stmts.push(Stmt { start: j, end, dirs_before: dirs.len() });
-        }
-        j = skip_ws_comments(bytes, end);
-    }
-    if stmts.len() < 2 {
-        return None;
-    }
-
-    // Build each chunk's synthetic preamble lazily: it depends only on `dirs_before`, which is
-    // monotonically non-decreasing in document order, so consecutive statements usually share it.
-    // The preamble is the verbatim, in-order bytes of `dirs[..dirs_before]`, joined by `\n` so
-    // adjacent directives never run together — an exact replay of the document's directive
-    // prelude as seen at that point (correct for redefinitions and relative `@base`).
-    let snapshot = |dirs_before: usize| -> Vec<u8> {
-        let mut pre = Vec::new();
-        for &(s, e) in &dirs[..dirs_before] {
-            pre.extend_from_slice(&bytes[s..e]);
-            pre.push(b'\n');
-        }
-        pre
-    };
-
-    // Partition the statements into ~target contiguous groups. A group must not straddle a
-    // change in `dirs_before` (a directive appearing mid-group), or the statements after the
-    // directive would parse under a stale snapshot — so split a group at any such change too.
-    let per = (stmts.len() / target.max(1)).max(1);
-    let mut chunks: Vec<Vec<u8>> = Vec::new();
-    let mut idx = 0;
-    while idx < stmts.len() {
-        let dirs_before = stmts[idx].dirs_before;
-        let group_start = stmts[idx].start;
-        let mut end_i = (idx + per).min(stmts.len());
-        // Shrink the group so every statement in it shares the same directive snapshot.
-        // (Range bounds are snapshotted at loop entry, so the in-loop `end_i` write only
-        // takes effect via the immediate `break`.)
-        for (k, stmt) in stmts.iter().enumerate().take(end_i).skip(idx + 1) {
-            if stmt.dirs_before != dirs_before {
-                end_i = k;
-                break;
+    // Replay directives in document order, including redefinitions and relative bases.
+    let mut directives = Vec::new();
+    let mut bodies = Vec::new();
+    let mut replayed = 0;
+    let mut units = blocks.into_iter().flat_map(|b| b.units).peekable();
+    while let Some(unit) = units.next() {
+        match unit {
+            TurtleUnit::Directive(span) => {
+                directives.extend_from_slice(&bytes[span]);
+                directives.push(b'\n');
+            }
+            TurtleUnit::Statement(mut span) => {
+                for _ in 1..per {
+                    let Some(TurtleUnit::Statement(next)) = units.peek() else {
+                        break;
+                    };
+                    span.end = next.end;
+                    units.next();
+                }
+                replayed += directives.len();
+                if replayed > replay_limit(bytes) {
+                    return None;
+                }
+                bodies.push((directives.len(), &bytes[span]));
             }
         }
-        let body_end = stmts[end_i - 1].end;
-        let mut chunk = snapshot(dirs_before);
-        chunk.extend_from_slice(&bytes[group_start..body_end]);
-        chunks.push(chunk);
-        idx = end_i;
     }
-    Some(chunks)
+    Some(TurtleChunks { directives, bodies })
 }
 
 /// Parse Turtle in parallel by statement-boundary chunking (see [`turtle_chunks`]). If the input
@@ -9963,7 +10282,8 @@ fn turtle_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
 /// blank-node ids (which differ run-to-run even between two serial parses; labeled blank nodes
 /// and all ground terms are byte-identical).
 #[cfg(feature = "parallel")]
-fn parse_turtle_parallel(bytes: &[u8]) -> Result<(Dict, Vec<[Id; 3]>), String> {
+fn parse_turtle_parallel(input: impl AsRef<[u8]>) -> Result<(Dict, Vec<[Id; 3]>), String> {
+    let bytes = input.as_ref();
     let threads = rayon::current_num_threads().max(1);
     if threads == 1 {
         // No parallelism available: chunking is pure overhead (measured ~16% at 1T on the
@@ -9978,34 +10298,40 @@ fn parse_turtle_parallel(bytes: &[u8]) -> Result<(Dict, Vec<[Id; 3]>), String> {
         return parse_turtle_chunk(bytes, &mut dict).map(|t| (dict, t));
     }
     let target = (threads * 4).min(bytes.len() / 8192 + 1).max(1);
-    parse_turtle_chunked(bytes, target)
+    parse_turtle_chunked(input, target)
+}
+
+#[cfg(feature = "parallel")]
+fn turtle_partials(bytes: &[u8], target: usize) -> Option<ChunkPartials> {
+    use rayon::prelude::*;
+    #[cfg(not(feature = "native-ttl"))]
+    if let Some(partials) = turtle_lines::parse_document(bytes, target) {
+        return Some(partials);
+    }
+    let chunks = turtle_chunks(bytes, target)?;
+    if chunks.len() < 2 {
+        return None;
+    }
+    let partials: Result<ChunkPartials, String> = (0..chunks.len())
+        .into_par_iter()
+        .map(|i| chunks.parse(i))
+        .collect();
+    partials.ok()
 }
 
 /// [`parse_turtle_parallel`] with an explicit chunk-count target — separated so the
 /// differential tests can force small documents to fan out.
 #[cfg(feature = "parallel")]
-fn parse_turtle_chunked(bytes: &[u8], target: usize) -> Result<(Dict, Vec<[Id; 3]>), String> {
-    use rayon::prelude::*;
-    let serial = || {
+fn parse_turtle_chunked(
+    input: impl AsRef<[u8]>,
+    target: usize,
+) -> Result<(Dict, Vec<[Id; 3]>), String> {
+    let bytes = input.as_ref();
+    let Some(partials) = turtle_partials(bytes, target) else {
         let mut dict = Dict::new();
-        parse_turtle_chunk(bytes, &mut dict).map(|t| (dict, t))
+        return parse_turtle_chunk(bytes, &mut dict).map(|t| (dict, t));
     };
-    let chunks = match turtle_chunks(bytes, target) {
-        Some(c) if c.len() > 1 => c,
-        _ => return serial(),
-    };
-    type Partials = Vec<(Dict, Vec<[Id; 3]>)>;
-    let partials: Result<Partials, String> = chunks
-        .par_iter()
-        .map(|chunk| {
-            let mut dict = Dict::new();
-            parse_turtle_chunk(chunk, &mut dict).map(|t| (dict, t))
-        })
-        .collect();
-    let partials = match partials {
-        Ok(p) => p,
-        Err(_) => return serial(), // an over-eager split produced invalid Turtle — redo serially
-    };
+    drop(input);
     // (sq-eq26, T4) Consolidate the per-chunk partial dicts through the SHARED
     // `merge_partials`: serial `merge_remap` on one thread (proven byte-reference the
     // differential oracles pin), but on ≥2 threads the SHARDED `ShardedDict` merge the
@@ -10095,7 +10421,8 @@ struct TrigStmt {
 ///
 /// Correctness is paramount: anything the scanner cannot cleanly delimit (a `triplesOrGraph`
 /// subject that is not a simple label, an anonymous-blank-node graph label, a truncated block, a
-/// `}`-before-`{` imbalance, …) returns `None` and the loader runs the proven serial path — and
+/// `}`-before-`{` imbalance, …), or directives that would come to more text than the document once
+/// replayed for every chunk, returns `None` and the loader runs the proven serial path — and
 /// even a clean split is only ACCEPTED if every chunk re-parses (the loader redoes serially on any
 /// per-chunk parse error), so an over-eager split can never silently change the result.
 ///
@@ -10213,6 +10540,7 @@ fn trig_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
     // defined) — split a group at any change of either.
     let per = (stmts.len() / target.max(1)).max(1);
     let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut replayed = 0;
     let mut idx = 0;
     while idx < stmts.len() {
         let dirs_before = stmts[idx].dirs_before;
@@ -10227,6 +10555,10 @@ fn trig_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
         }
         let body_end = stmts[end_i - 1].end;
         let mut chunk = snapshot(dirs_before);
+        replayed += chunk.len();
+        if replayed > replay_limit(bytes) {
+            return None;
+        }
         match graph {
             // Default-graph statements: emit them bare (a valid TriG document body).
             None => chunk.extend_from_slice(&bytes[group_start..body_end]),
@@ -10398,18 +10730,13 @@ fn build_external_ntriples_sharded<R: std::io::Read + Send>(
     // (review 1357) Cache timing-enabled once; copied into the merge/remap stages.
     let timing = build_timing::enabled();
     let (tx, rx) = sync_channel::<Vec<u8>>(3);
-    type Partials = Vec<(Dict, Vec<[Id; 3]>)>;
-    let (ptx, prx) = sync_channel::<Partials>(2);
+    let (ptx, prx) = sync_channel::<ChunkPartials>(2);
 
     std::thread::scope(|scope| -> Result<(), String> {
         // Stage 1 — decompress (identical to the non-sharded pipeline).
         let producer =
             scope.spawn(move || read_line_blocks(reader, BLOCK, |block| tx.send(block).is_ok()));
         // Stage 2 — parse (identical).
-        // (sq-t3rt) The sharded consolidation now handles RDF 1.2 triple terms
-        // (`ShardedDict::intern_partials` interns them structurally into a dedicated triple
-        // shard), so no rejection here — unlike the dict-spill path (sq-jvbr), which still
-        // cannot and keeps `reject_triple_terms_in_external_build`.
         let parser = scope.spawn(move || -> Result<(), String> {
             for block in rx {
                 if block.is_empty() {
@@ -10422,24 +10749,13 @@ fn build_external_ntriples_sharded<R: std::io::Read + Send>(
             }
             Ok(())
         });
-        // Stage 4 — triple REMAP + spill on its own thread, so it runs CONCURRENTLY with
-        // stage 3's interning of the next batch (they were one serial stage — the measured
-        // ~200 s/1 B "dict bucket"; now the critical path is max(intern, remap), not the
-        // sum). The remap gather itself is rayon-parallel (indexed map into a scratch that
-        // is appended at exact `chunk` boundaries, so the run files — and every downstream
-        // byte — stay identical to the old serial loop's).
-        type Batch = (Vec<(Dict, Vec<[Id; 3]>)>, Vec<Vec<Id>>);
-        let (rtx, rrx) = sync_channel::<Batch>(1);
+        // Remap and spill this batch while stage 3 interns the next one.
+        let (rtx, rrx) = sync_channel::<(ChunkPartials, Vec<Vec<Id>>)>(1);
         let remapper = scope.spawn(move || -> Result<(), String> {
-            use rayon::prelude::*;
-            let mut scratch: Vec<[Id; 3]> = Vec::new();
             for (partials, remaps) in rrx {
                 let t_remap = build_timing::start(timing);
-                for (pidx, (_, ptriples)) in partials.iter().enumerate() {
-                    let rm = &remaps[pidx];
-                    let map = |id: Id| if id >= dict::INLINE_BASE { id } else { rm[id as usize] };
-                    ptriples.par_iter().map(|&[s, p, o]| [map(s), map(p), map(o)]).collect_into_vec(&mut scratch);
-                    let mut rest: &[[Id; 3]] = &scratch;
+                for rows in remap_chunks(partials, remaps) {
+                    let mut rest = rows.as_slice();
                     while !rest.is_empty() {
                         let take = (chunk - buf.len()).min(rest.len());
                         buf.extend_from_slice(&rest[..take]);
@@ -10632,6 +10948,18 @@ fn read_line_blocks<R: std::io::Read>(
     }
 }
 
+/// Keep the full row estimate for small chunks and small pools, where
+/// growing a large partial can delay the entire merge. With more workers,
+/// discount repeated terms and long lines in the many live partials.
+#[cfg(feature = "parallel")]
+fn nt_partial_capacity(bytes: usize) -> usize {
+    let rows = bytes / nt::AVG_NT_LINE_BYTES;
+    if rayon::current_num_threads() <= 2 {
+        return rows;
+    }
+    rows.min((rows / 2).max(32 * 1024))
+}
+
 /// Parses one (complete-line) N-Triples byte block in parallel into per-chunk partial
 /// dictionaries + local-id triples (no shared state) — the parallelizable half of ingest.
 #[cfg(feature = "parallel")]
@@ -10645,17 +10973,9 @@ fn parse_block(bytes: &[u8]) -> Result<ChunkPartials, String> {
     let partials: Vec<(Dict, Vec<[Id; 3]>)> = bounds
         .par_iter()
         .map(|&(s, e)| {
-            // (sq-7d3dj.2) Pre-size the per-chunk partial dict from the chunk's byte
-            // length (`bytes / AVG_NT_LINE_BYTES` ≈ triple/term count) so its term arena + lookup
-            // table are reserved up front instead of rehashing/re-growing while we intern — the
-            // ~5% `reserve_rehash` cost the ingest profile flagged. Capacity-only: the interned
-            // term set, the term↔id bijection, and the id-assignment order are byte-identical to a
-            // `Dict::new()` start (pinned by `presizing_is_pure_capacity_hint`), and this partial
-            // is consumed then dropped by `merge_partials` — which builds the FINAL dict
-            // independently — so the reservation never reaches `dict_bytes_per_term` /
-            // `store_bytes_per_triple`. The estimate is self-bounded by the real chunk length, so
-            // (unlike HDT's untrusted `num_strings`) no clamp is needed.
-            let mut d = Dict::with_capacity((e - s) / nt::AVG_NT_LINE_BYTES);
+            // (sq-7d3dj.2) Pre-size only the temporary dictionary. The
+            // merged dictionary is sized independently from its actual terms.
+            let mut d = Dict::with_capacity(nt_partial_capacity(e - s));
             let t = nt::parse_chunk(&bytes[s..e], &mut d)?;
             Ok::<_, String>((d, t))
         })
@@ -11076,6 +11396,75 @@ mod tests {
         assert!(Graph::load_str("{ not json", "jsonld").is_err());
     }
 
+    /// JSON-LD nested past `sparq_jsonld::json::MAX_UNTRUSTED_NESTING` is an error from every
+    /// loader, never a stack overflow (`oxjsonld` recurses per nesting level: unbounded, about a
+    /// thousand levels overflow a 2 MiB thread stack in an optimised build and abort the process).
+    #[cfg(feature = "jsonld")]
+    #[test]
+    fn jsonld_over_deep_nesting_is_an_error_from_every_loader() {
+        fn nested(depth: usize) -> String {
+            format!("{}1{}", r#"{"http://ex/p":"#.repeat(depth), "}".repeat(depth))
+        }
+        let refused = |result: Result<Graph, String>, what: &str| {
+            let err = result.err().unwrap_or_else(|| panic!("{what}: over-deep JSON-LD loaded"));
+            assert!(err.contains("too deeply") || err.contains("chain more than"), "{what}: {err}");
+        };
+        // A chain of term definitions recurses per link at nesting depth 2.
+        let chain = |links: usize| {
+            let terms: String = (0..links).map(|i| format!("\"t{i}\":\"t{}:x\",", i + 1)).collect();
+            format!("{{\"@context\":{{{terms}\"t{links}\":\"http://ex/\"}},\"t0\":1}}")
+        };
+        for links in [1_000, 2_000, 10_000] {
+            let doc = chain(links);
+            refused(Graph::load_str(&doc, "jsonld"), "load_str, term chain");
+            refused(Graph::load_str_with_base(&doc, "jsonld", "http://ex/"), "load_str_with_base, term chain");
+            refused(Graph::load_dataset(&doc, "jsonld"), "load_dataset, term chain");
+            refused(Graph::load_dataset_with_base(&doc, "jsonld", "http://ex/"), "load_dataset_with_base, term chain");
+            refused(Graph::load_reader(doc.as_bytes(), "jsonld"), "load_reader, term chain");
+        }
+        for depth in [900, 1_000, 10_000, 100_000] {
+            let doc = nested(depth);
+            refused(Graph::load_str(&doc, "jsonld"), "load_str");
+            refused(Graph::load_str_with_base(&doc, "jsonld", "http://ex/"), "load_str_with_base");
+            refused(Graph::load_dataset(&doc, "jsonld"), "load_dataset");
+            refused(Graph::load_dataset_with_base(&doc, "jsonld", "http://ex/"), "load_dataset_with_base");
+            refused(Graph::load_reader(doc.as_bytes(), "jsonld"), "load_reader");
+            // A reader that hands the parser one byte at a time is checked across chunk edges.
+            struct OneByte<'a>(&'a [u8]);
+            impl std::io::Read for OneByte<'_> {
+                fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                    let Some((&first, rest)) = self.0.split_first() else { return Ok(0) };
+                    match buf.first_mut() {
+                        Some(slot) => {
+                            *slot = first;
+                            self.0 = rest;
+                            Ok(1)
+                        }
+                        None => Ok(0),
+                    }
+                }
+            }
+            refused(Graph::load_reader(OneByte(doc.as_bytes()), "jsonld"), "load_reader, 1-byte chunks");
+        }
+        // At the bound every loader still parses (one triple per level). An unoptimised test
+        // build spends far more stack per parser level than a release build, so give it room.
+        let bound = sparq_jsonld::json::MAX_UNTRUSTED_NESTING;
+        std::thread::Builder::new()
+            .stack_size(256 * 1024 * 1024)
+            .spawn(move || {
+                let doc = nested(bound);
+                assert_eq!(Graph::load_str(&doc, "jsonld").unwrap().len(), bound);
+                assert_eq!(Graph::load_dataset(&doc, "jsonld").unwrap().len(), bound);
+                assert_eq!(Graph::load_reader(doc.as_bytes(), "jsonld").unwrap().len(), bound);
+                assert!(Graph::load_str(&nested(bound + 1), "jsonld").is_err());
+                // A chain one link short of the bound (the last term is a full IRI) still loads.
+                assert_eq!(Graph::load_str(&chain(bound - 1), "jsonld").unwrap().len(), 1);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     // sq-f47w1 (survey §B1) — RDF/XML ingest. These tests exercise the REAL
     // `parse_to_triples` RDF/XML arm (not a mock), and are gated on the OPT-IN `rdfxml`
     // feature so the lean default build (where `oxrdfxml` is not linked) does not see them.
@@ -11143,6 +11532,24 @@ mod tests {
                 && o == "<http://base.example/dir/bob>"),
             "relative IRIs must resolve against the base: {terms:?}"
         );
+    }
+
+    /// Both RDF/XML loaders refuse a document whose XML entities expand out of proportion.
+    #[cfg(feature = "rdfxml")]
+    #[test]
+    fn rdfxml_expanding_entities_error() {
+        let mut entities = String::from("<!ENTITY e0 \"xxxxxxxxxx\">");
+        for i in 1..=9 {
+            entities += &format!("<!ENTITY e{i} \"{}\">", format!("&e{};", i - 1).repeat(10));
+        }
+        let doc = format!(
+            "<!DOCTYPE rdf:RDF [{entities}]>\
+             <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:ex=\"http://ex/\">\
+             <rdf:Description rdf:about=\"http://ex/a\"><ex:p>&e9;</ex:p></rdf:Description></rdf:RDF>"
+        );
+        for result in [Graph::load_str(&doc, "rdfxml"), Graph::load_str_with_base(&doc, "rdfxml", "http://ex/")] {
+            assert_eq!(result.err().as_deref(), Some(untrusted::rdfxml::EXPANSION_LIMIT_EXCEEDED));
+        }
     }
 
     /// Malformed RDF/XML surfaces a parse error (not a silent empty graph), so a loader can
@@ -11296,6 +11703,130 @@ mod tests {
         let iri = |s: &str| Term::NamedNode(NamedNode::new(s).unwrap());
         assert!(sub1.id_of(&iri("http://ex/a")).is_some()); // ex:a is in ex:g1
         assert!(sub1.id_of(&iri("http://ex/c")).is_none()); // ex:c is NOT in ex:g1
+    }
+
+    #[cfg(feature = "parallel")]
+    fn assert_turtle_matches_serial(bytes: &[u8], target: usize) {
+        let (dict, triples) = parse_turtle_chunked(bytes, target).unwrap();
+        let mut serial = Dict::new();
+        let reference = parse_turtle_chunk(bytes, &mut serial).unwrap();
+        assert_eq!(
+            canon_bnodes(&dict, &triples),
+            canon_bnodes(&serial, &reference)
+        );
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_turtle_scan_preserves_groups_and_scope() {
+        let header = "BASE <http://first/>\n@prefix ex: <names/> .\n";
+        let change = "@base <more/> .\nPREFIX ex: <other/>\n";
+        let rows = [
+            "_:shared ex:p <before> .",
+            r#"ex:a ex:p "literal . # \" hi" ."#,
+            "ex:b ex:q 1.5 .",
+            "ex:c ex:p _:shared .",
+            "ex:d ex:q <after> .",
+            "ex:e ex:p ex:escaped\\#name .",
+            "ex:f ex:p 'é' .",
+            "_:shared ex:q ex:z .",
+        ];
+        // Place scan boundaries in the gaps between statements. Groups can
+        // cross these boundaries but must stop at the prefix redefinition.
+        let gap = format!(" # . {}\r\n", "x".repeat(140_000));
+        let doc = format!(
+            "{header}{}{gap}{change}{}",
+            rows[..3].join(&gap),
+            rows[3..].join(&gap)
+        );
+        let bytes = doc.as_bytes();
+        for target in [2, 3, 4, 8] {
+            assert!(turtle_blocks(bytes, target).unwrap().len() > 1);
+            let chunks = turtle_chunks(bytes, target).unwrap();
+            assert_eq!(chunks.directives.len(), header.len() + change.len());
+            let mut actual = (0..chunks.len()).map(|i| chunks.input(i));
+            let per = rows.len() / target;
+            for (prefix, group) in [
+                (header.to_owned(), &rows[..3]),
+                (format!("{header}{change}"), &rows[3..]),
+            ] {
+                for part in group.chunks(per) {
+                    let expected = format!("{prefix}{}", part.join(&gap));
+                    assert_eq!(actual.next().unwrap().as_ref(), expected.as_bytes());
+                }
+            }
+            assert!(actual.next().is_none());
+            assert_turtle_matches_serial(bytes, target);
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_turtle_dict_reservation_counts_only_body_bytes() {
+        let directive = b"@prefix ex: <urn:ex:> .\n";
+        let row = b"ex:s ex:p ex:o .\n";
+        let repeated = row.repeat(512);
+        let chunks = TurtleChunks {
+            directives: directive.repeat(512),
+            bodies: vec![
+                (directive.len(), row),
+                (directive.len(), &repeated),
+                (directive.len() * 512, &repeated),
+            ],
+        };
+        let (small, one) = chunks.parse(0).unwrap();
+        let (large, rows) = chunks.parse(1).unwrap();
+        let (replayed, again) = chunks.parse(2).unwrap();
+        assert_eq!(one, [[1, 2, 3]]);
+        assert_eq!(rows, one.repeat(512));
+        assert_eq!(again, rows);
+        for id in 1..=3 {
+            assert_eq!(small.term(id), large.term(id));
+            assert_eq!(small.term(id), replayed.term(id));
+        }
+        assert!(large.heap_bytes() > small.heap_bytes());
+        assert_eq!(large.heap_bytes(), replayed.heap_bytes());
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_turtle_scan_retries_incomplete_blocks() {
+        // The first newline past the midpoint cuts through each construct.
+        let padding = " ".repeat(540_000);
+        for (before, after) in [
+            (
+                "<urn:s> <urn:p> \"\"\"not a terminator .",
+                "still in the string\"\"\" .",
+            ),
+            ("<urn:s> <urn:p> 1 ;", "<urn:q> 2 ."),
+            ("PREFIX ex:", "<urn:ex:>"),
+        ] {
+            let doc =
+                format!("{padding}{before}\n{after}\n<urn:a> <urn:p> 3 .\n<urn:b> <urn:p> 4 .");
+            let bytes = doc.as_bytes();
+            let cut = newline_chunk_bounds(bytes, 2)[0].1;
+            assert!(scan_turtle_block(&bytes[..cut], 0).is_none());
+            assert_eq!(turtle_blocks(bytes, 2).unwrap().len(), 1);
+            let chunks = turtle_chunks(bytes, 2).unwrap();
+            assert!(chunks.len() > 1);
+            if !before.starts_with("PREFIX") {
+                assert!(matches!(chunks.input(0), std::borrow::Cow::Borrowed(_)));
+            }
+            assert_turtle_matches_serial(bytes, 2);
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_turtle_scan_preserves_rejection() {
+        let gap = format!("# {}\n", "x".repeat(540_000));
+        let doc = format!(
+            "<urn:s> <urn:p> 1 .\n{gap}bad:s bad:p 2 .\nPREFIX bad: <urn:b:>\nbad:a bad:p 3 ."
+        );
+        let bytes = doc.as_bytes();
+        assert!(turtle_blocks(bytes, 2).unwrap().len() > 1);
+        let expected = parse_turtle_chunk(bytes, &mut Dict::new()).unwrap_err();
+        assert_eq!(parse_turtle_chunked(bytes, 2).err(), Some(expected));
     }
 
     #[cfg(feature = "parallel")]
@@ -11774,6 +12305,23 @@ mod tests {
             "sharded chunked merge must equal serial up to anonymous bnode ids"
         );
         assert!(pt.len() >= 4 * miri_n(500), "expected the full triple set, got {}", pt.len());
+    }
+
+    /// Every chunk repeats the directives before it, so a document that alternates directives with
+    /// statements is read serially: its chunks would take quadratic time and memory.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn alternating_directives_are_not_repeated_for_every_statement() {
+        let document = |n: usize| -> String {
+            (0..n).map(|i| format!("@prefix p{i}: <u:x> .\n<u:s> p{i}: {i} .\n")).collect()
+        };
+        assert!(turtle_chunks(document(20).as_bytes(), 4).is_some());
+        assert!(trig_chunks(document(20).as_bytes(), 4).is_some());
+        let large = document(20_000);
+        assert!(turtle_chunks(large.as_bytes(), 4).is_none());
+        assert!(trig_chunks(large.as_bytes(), 4).is_none());
+        assert_eq!(Graph::load_str(&large, "turtle").unwrap().len(), 20_000);
+        assert_eq!(Graph::load_dataset(&large, "trig").unwrap().len(), 20_000);
     }
 
     /// Regression for review 1398: a PN_LOCAL_ESC `\#` in a prefixed-name local
@@ -14033,6 +14581,26 @@ mod tests {
         assert_eq!(dump(&par), dump(&seq));
     }
 
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn remap_chunks_reuses_buffers_and_preserves_order() {
+        let inline = dict::INLINE_BASE;
+        let batches = vec![
+            (Dict::new(), vec![[1, 2, inline], [2, 1, 1], [1, 2, inline]]),
+            (Dict::new(), vec![]),
+            (Dict::new(), vec![[1, 2, Id::MAX]]),
+        ];
+        let first = batches[0].1.as_ptr();
+        let last = batches[2].1.as_ptr();
+        let rows: Vec<_> =
+            remap_chunks(batches, vec![vec![0, 8, 6], vec![0], vec![0, 4, 3]]).collect();
+        assert_eq!(rows[0], [[8, 6, inline], [6, 8, 8], [8, 6, inline]]);
+        assert!(rows[1].is_empty());
+        assert_eq!(rows[2], [[4, 3, Id::MAX]]);
+        assert_eq!(rows[0].as_ptr(), first);
+        assert_eq!(rows[2].as_ptr(), last);
+    }
+
     /// (sq-87bq) The NON-streaming in-memory merge (`merge_partials`, behind
     /// `parse_ntriples_parallel` / the per-graph N-Quads merge) must consolidate RDF 1.2
     /// triple terms through the SHARDED path — its earlier `has_triple_terms ⇒ serial`
@@ -14113,11 +14681,44 @@ mod tests {
         assert_eq!(obj_of(r1b), Some(tt_id), "<r1b>'s object is the SAME shared triple-term id");
     }
 
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn partial_dictionary_limits_large_nt_reservations() {
+        // A single long line stays in one chunk. Its byte length is a poor
+        // predictor of the number of distinct terms it will produce.
+        for (workers, estimate, reduced) in [
+            (1, 128 * 1024, false),
+            (2, 128 * 1024, false),
+            (3, 128 * 1024, true),
+            (4, 1024, false),
+        ] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            let input = format!(
+                "<urn:s> <urn:p> <urn:o> . #{}\n",
+                "x".repeat(estimate * nt::AVG_NT_LINE_BYTES)
+            );
+            let partials = pool.install(|| parse_block(input.as_bytes()).unwrap());
+            let (dict, rows) = partials.iter().find(|(_, rows)| !rows.is_empty()).unwrap();
+            assert_eq!(rows, &[[1, 2, 3]]);
+            let mut full = Dict::with_capacity(estimate);
+            assert_eq!(nt::parse_chunk(input.as_bytes(), &mut full).unwrap(), *rows);
+            assert_eq!(dict.term(3), full.term(3));
+            if reduced {
+                assert!(dict.heap_bytes() < full.heap_bytes());
+            } else {
+                assert_eq!(dict.heap_bytes(), full.heap_bytes());
+            }
+        }
+    }
+
     /// (sq-7d3dj.2) End-to-end proof that pre-sizing the per-chunk partial `Dict` on
     /// the parallel ingest path is a PURE capacity hint. Consolidating partials whose dicts were
-    /// reserved with `Dict::with_capacity((e-s)/AVG_NT_LINE_BYTES)` (the change under test) vs
-    /// partials built from `Dict::new()` (the pre-change baseline) must yield: byte-identical
-    /// id-triples INCLUDING order, an identical term↔id bijection, AND an identical final
+    /// reserved using `nt_partial_capacity` and partials built from `Dict::new()`
+    /// must yield byte-identical id-triples INCLUDING order, an identical term↔id
+    /// bijection, AND an identical final
     /// `dict.heap_bytes()`. The last assertion is the ratchet guard: `dict_bytes_per_term` /
     /// `store_bytes_per_triple` count `capacity()`, and this pins that a partial's reservation
     /// never leaks into the final dict (`merge_partials` builds it independently), so the
@@ -14145,7 +14746,7 @@ mod tests {
                 .iter()
                 .map(|&(s, e)| {
                     let mut d = if presize {
-                        Dict::with_capacity((e - s) / nt::AVG_NT_LINE_BYTES)
+                        Dict::with_capacity(nt_partial_capacity(e - s))
                     } else {
                         Dict::new()
                     };
@@ -14500,28 +15101,157 @@ mod tests {
         assert_eq!(g.exact_numeric_lexical(g.id_of(&Term::NamedNode(NamedNode::new_unchecked("http://ex/s"))).unwrap()), None);
     }
 
-    /// sq-lr2ii — `decimal_significant_digits` counts significant digits, ignoring
-    /// leading integer zeros and leading fractional zeros, and rejects non-decimals.
     #[test]
-    fn decimal_significant_digits_counts() {
-        assert_eq!(decimal_significant_digits("1"), 1);
-        assert_eq!(decimal_significant_digits("1.5"), 2);
-        assert_eq!(decimal_significant_digits("007.50"), 2, "leading int zeros + trailing frac zeros dropped: 7.5");
-        assert_eq!(decimal_significant_digits("0.00123"), 3, "leading fractional zeros are not significant");
-        assert_eq!(decimal_significant_digits("-1.000000000000000001"), 19, "sign stripped; 19 sig digits");
-        assert_eq!(decimal_significant_digits("+2.5"), 2);
-        assert_eq!(decimal_significant_digits("0.0"), 0, "zero has no significant digits");
-        // Non-decimal lexicals are treated as unsafe (usize::MAX > 15).
-        assert_eq!(decimal_significant_digits("1e5"), usize::MAX);
-        assert_eq!(decimal_significant_digits(""), usize::MAX);
-        assert_eq!(decimal_significant_digits("abc"), usize::MAX);
+    fn decimal_comparison_precision_and_magnitude() {
+        for safe in [
+            "1",
+            "1.5",
+            "007.50",
+            "0.00123",
+            "+2.5",
+            "0.0",
+            "-0",
+            "123456789012345",
+        ] {
+            assert!(!decimal_needs_exact_comparison(safe), "{safe}");
+        }
+        for unsafe_lexical in [
+            "-1.000000000000000001",
+            "9007199254740992",
+            "1e5",
+            "",
+            "abc",
+            ".",
+            " 1 ",
+        ] {
+            assert!(
+                decimal_needs_exact_comparison(unsafe_lexical),
+                "{unsafe_lexical}"
+            );
+        }
+        let tiny = format!("0.{}1", "0".repeat(324));
+        assert!(decimal_needs_exact_comparison(&tiny));
+        assert!(decimal_needs_exact_comparison(&format!("-{tiny}")));
+        assert!(!decimal_needs_exact_comparison(&format!(
+            "-0.{}",
+            "0".repeat(400)
+        )));
+        // Overflow is already excluded by the significant-digit guard.
+        assert!(decimal_needs_exact_comparison(&format!(
+            "1{}",
+            "0".repeat(309)
+        )));
     }
 
-    /// sq-lr2ii — `has_high_precision_decimal` is the engine's sargable-safety gate:
-    /// Cached `xsd:decimal` values with > 15 significant digits set the guard.
-    /// Cached integers past 2^53, floats/doubles, and <=15-digit decimals do not.
     #[test]
-    fn has_high_precision_decimal_flags_only_inexact_decimals() {
+    fn decimal_comparison_binary64_normal_boundary() {
+        // Exponent field 1, fraction 0: 2^-1022. `powi` has unspecified precision.
+        assert_eq!(f64::MIN_POSITIVE.to_bits(), 1 << (f64::MANTISSA_DIGITS - 1));
+        // Adjacent 15-digit decimal values bracketing 2^-1022. The first normal
+        // one is the boundary for this decimal grid; check it and either neighbor.
+        for (digits, unsafe_value) in [
+            ("222507385850720", true),
+            ("222507385850721", false),
+            ("222507385850722", false),
+        ] {
+            let lexical = format!("0.{}{digits}", "0".repeat(307));
+            let cached = lexical.parse::<f64>().unwrap();
+            assert_eq!(cached < f64::MIN_POSITIVE, unsafe_value);
+            for sign in ["", "-"] {
+                assert_eq!(
+                    decimal_needs_exact_comparison(&format!("{sign}{lexical}")),
+                    unsafe_value
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decimal_cache_requires_a_round_trip() {
+        let tiny = format!("0.{}1", "0".repeat(324));
+        let subnormal = format!("0.{}11", "0".repeat(322));
+        let zero = format!("0.{}", "0".repeat(400));
+        let normal = format!("0.{}222507385850721", "0".repeat(307));
+        for (value, expected) in [
+            (tiny.as_str(), None),
+            (subnormal.as_str(), None),
+            ("1.000000000000000001", None),
+            (zero.as_str(), Some(0.0)),
+            (normal.as_str(), Some(2.22507385850721e-308)),
+            ("007.50", Some(7.5)),
+            (".1", Some(0.1)),
+            ("5.", Some(5.0)),
+        ] {
+            for sign in ["", "+", "-"] {
+                let lexical = format!("{sign}{value}");
+                let expected = expected.map(|v| if sign == "-" { -v } else { v });
+                let graph = Graph::load_str(
+                    &format!("<urn:s> <urn:v> \"{lexical}\"^^<http://www.w3.org/2001/XMLSchema#decimal> ."),
+                    "ntriples",
+                )
+                .unwrap();
+                let id = graph.iter_ids().next().unwrap()[2];
+                assert_eq!(numeric_cache_value(&lexical, xsd::DECIMAL.as_str()), expected, "{lexical}");
+                assert_eq!(graph.numeric_value(id), expected, "{lexical}");
+                assert_eq!(graph.exact_numeric_lexical(id).as_deref(), Some(lexical.as_str()));
+                assert_eq!(graph.has_decimal_needing_exact_comparison(), expected.is_none());
+            }
+        }
+        // A zero image is the actual value of an underflowing floating-point literal.
+        for datatype in [xsd::FLOAT, xsd::DOUBLE] {
+            assert_eq!(numeric_cache_value(&tiny, datatype.as_str()), Some(0.0));
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn deprecated_decimal_comparison_alias_forwards_memo() {
+        let tiny = format!("0.{}1", "0".repeat(324));
+        let fresh = Graph::load_str(
+            &format!("<urn:s> <urn:v> \"{tiny}\"^^<http://www.w3.org/2001/XMLSchema#decimal> ."),
+            "ntriples",
+        )
+        .unwrap();
+        assert!(
+            fresh.has_high_precision_decimal(),
+            "legacy alias must compute an unknown unsafe memo"
+        );
+        let mut graph = Graph::load_str("<urn:s> <urn:v> 1.5 .", "turtle").unwrap();
+        assert!(!graph.has_high_precision_decimal());
+        assert_eq!(
+            graph.has_high_precision_decimal(),
+            graph.has_decimal_needing_exact_comparison()
+        );
+        let before = graph.dict.len();
+        precision_gate_cost::SCANNED.with(|count| count.set(0));
+        graph
+            .apply_delta(
+                &[[
+                    Term::NamedNode(NamedNode::new_unchecked("urn:tiny")),
+                    Term::NamedNode(NamedNode::new_unchecked("urn:v")),
+                    Term::Literal(Literal::new_typed_literal(tiny, xsd::DECIMAL)),
+                ]],
+                &[],
+            )
+            .unwrap();
+        // Only the new subject and decimal object are appended; the predicate exists.
+        assert_eq!(graph.dict.len(), before + 2);
+        assert_eq!(
+            precision_gate_cost::SCANNED.with(|count| count.replace(0)),
+            2
+        );
+        assert!(graph.has_high_precision_decimal());
+        assert_eq!(
+            graph.has_high_precision_decimal(),
+            graph.has_decimal_needing_exact_comparison()
+        );
+    }
+
+    /// sq-lr2ii — `has_decimal_needing_exact_comparison` is the engine's sargable-safety gate:
+    /// Decimals with unsafe precision or magnitude miss the cache and set the guard.
+    /// Cached integers, floats/doubles, and ordinary decimals do not.
+    #[test]
+    fn has_decimal_needing_exact_comparison_flags_only_inexact_decimals() {
         let xsd_ = |ty: &str| format!("http://www.w3.org/2001/XMLSchema#{ty}");
         let build = |obj: &str| {
             let nt = format!("<http://ex/s> <http://ex/p> {obj} .\n");
@@ -14529,24 +15259,24 @@ mod tests {
         };
 
         // The bug value: 19-sig-digit decimal collapsing onto f64 1.0.
-        assert!(build(&format!("\"1.000000000000000001\"^^<{}>", xsd_("decimal"))).has_high_precision_decimal());
+        assert!(build(&format!("\"1.000000000000000001\"^^<{}>", xsd_("decimal"))).has_decimal_needing_exact_comparison());
         // A <1 high-precision decimal.
-        assert!(build(&format!("\"0.1234567890123456789\"^^<{}>", xsd_("decimal"))).has_high_precision_decimal());
+        assert!(build(&format!("\"0.1234567890123456789\"^^<{}>", xsd_("decimal"))).has_decimal_needing_exact_comparison());
 
         // NOT flagged: an exactly-representable decimal (<=15 sig digits).
-        assert!(!build(&format!("\"1.5\"^^<{}>", xsd_("decimal"))).has_high_precision_decimal());
-        assert!(!build(&format!("\"123456789012345\"^^<{}>", xsd_("decimal"))).has_high_precision_decimal(), "15 sig digits round-trips");
+        assert!(!build(&format!("\"1.5\"^^<{}>", xsd_("decimal"))).has_decimal_needing_exact_comparison());
+        assert!(!build(&format!("\"123456789012345\"^^<{}>", xsd_("decimal"))).has_decimal_needing_exact_comparison(), "15 sig digits round-trips");
         // NOT flagged: a big integer (constant-side guard's job, not this one).
-        assert!(!build(&format!("\"9007199254740993\"^^<{}>", xsd_("integer"))).has_high_precision_decimal());
+        assert!(!build(&format!("\"9007199254740993\"^^<{}>", xsd_("integer"))).has_decimal_needing_exact_comparison());
         // NOT flagged: a high-precision double — its value IS its f64.
-        assert!(!build(&format!("\"1.000000000000000001\"^^<{}>", xsd_("double"))).has_high_precision_decimal());
+        assert!(!build(&format!("\"1.000000000000000001\"^^<{}>", xsd_("double"))).has_decimal_needing_exact_comparison());
         // NOT flagged: an empty / non-numeric graph.
-        assert!(!build("\"hello\"").has_high_precision_decimal());
-        assert!(!Graph::new().has_high_precision_decimal());
+        assert!(!build("\"hello\"").has_decimal_needing_exact_comparison());
+        assert!(!Graph::new().has_decimal_needing_exact_comparison());
     }
 
     #[test]
-    fn has_high_precision_decimal_detects_uncached_exact_values() {
+    fn has_decimal_needing_exact_comparison_detects_uncached_exact_values() {
         let huge = "340282366920938463463374607431768211456001";
         for (value, datatype, expected) in [
             (huge.to_owned(), "integer", true),
@@ -14569,29 +15299,86 @@ mod tests {
             let graph = Graph::load_str(&data, "ntriples").unwrap();
             let id = graph.iter_ids().next().unwrap()[2];
             assert!(graph.numeric_value(id).is_none(), "fixture must miss the numeric cache");
-            assert_eq!(graph.has_high_precision_decimal(), expected, "{value}^^{datatype}");
-            assert_eq!(graph.has_high_precision_decimal(), expected, "memoised {value}^^{datatype}");
+            assert_eq!(graph.has_decimal_needing_exact_comparison(), expected, "{value}^^{datatype}");
+            assert_eq!(graph.has_decimal_needing_exact_comparison(), expected, "memoised {value}^^{datatype}");
         }
     }
 
     /// sq-lr2ii — the memoised flag must NOT go stale: inserting an f64-inexact
     /// decimal via a delta AFTER the flag was computed as `false` must flip it to `true`.
     #[test]
-    fn has_high_precision_decimal_memo_survives_delta_insert() {
+    fn has_decimal_needing_exact_comparison_memo_survives_delta_insert() {
         let mut g = Graph::load_str("<http://ex/s> <http://ex/p> \"3\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n", "ntriples").unwrap();
         // Compute (and memoise) the flag as false over the integer-only graph.
-        assert!(!g.has_high_precision_decimal());
+        assert!(!g.has_decimal_needing_exact_comparison());
         // Insert a high-precision decimal; the memo must be invalidated + recomputed to true.
         let s = Term::NamedNode(NamedNode::new_unchecked("http://ex/s"));
         let p = Term::NamedNode(NamedNode::new_unchecked("http://ex/d"));
         let o = Term::Literal(Literal::new_typed_literal("2.000000000000000003", xsd::DECIMAL));
         g.apply_delta(&[[s, p, o]], &[]).unwrap();
-        assert!(g.has_high_precision_decimal(), "delta-inserted inexact decimal must flip the memo");
+        assert!(g.has_decimal_needing_exact_comparison(), "delta-inserted inexact decimal must flip the memo");
+    }
+
+    #[test]
+    fn decimal_magnitude_memo_delta_and_reopen() {
+        let tiny = format!("0.{}1", "0".repeat(324));
+        let mut g = Graph::load_str("<urn:s> <urn:v> 1.5 .", "turtle").unwrap();
+        assert!(!g.has_decimal_needing_exact_comparison());
+        assert_eq!(
+            g.decimal_needs_exact_comparison
+                .load(std::sync::atomic::Ordering::Relaxed)
+                & 3,
+            1
+        );
+        let object = Term::Literal(Literal::new_typed_literal(tiny, xsd::DECIMAL));
+        let triple = [
+            Term::NamedNode(NamedNode::new_unchecked("urn:s")),
+            Term::NamedNode(NamedNode::new_unchecked("urn:v")),
+            object.clone(),
+        ];
+        let before = g.dict.len();
+        precision_gate_cost::SCANNED.with(|count| count.set(0));
+        g.apply_delta(&[triple], &[]).unwrap();
+        assert_eq!(g.dict.len(), before + 1);
+        assert_eq!(
+            precision_gate_cost::SCANNED.with(|count| count.replace(0)),
+            1
+        );
+        assert_eq!(
+            g.decimal_needs_exact_comparison
+                .load(std::sync::atomic::Ordering::Relaxed)
+                & 3,
+            2
+        );
+        assert!(g.has_decimal_needing_exact_comparison());
+        assert_eq!(g.numeric_value(g.id_of(&object).unwrap()), None);
+        #[cfg(feature = "mmap")]
+        {
+            let directory =
+                std::env::temp_dir().join(format!("sparq_decimal_magnitude_{}", std::process::id()));
+            std::fs::remove_dir_all(&directory).ok();
+            g.save(&directory).unwrap();
+            let reopened = Graph::open(&directory).unwrap();
+            assert!(
+                reopened.has_decimal_needing_exact_comparison(),
+                "current caches gain the guard on open"
+            );
+            assert!(
+                reopened.has_decimal_needing_exact_comparison(),
+                "memoised result stays true"
+            );
+            assert_eq!(
+                reopened.numeric_value(reopened.id_of(&object).unwrap()),
+                None
+            );
+            drop(reopened);
+            std::fs::remove_dir_all(directory).unwrap();
+        }
     }
 
     // #6485: observe the memo itself so an unnecessary rescan fails.
     #[test]
-    fn has_high_precision_decimal_memo_preserves_unchanged_dictionary() {
+    fn has_decimal_needing_exact_comparison_memo_preserves_unchanged_dictionary() {
         use std::sync::atomic::Ordering::Relaxed;
         for sparse in [false, true] {
             let mut g = Graph::load_str(
@@ -14614,12 +15401,12 @@ mod tests {
                 ]
             };
             let d = g.dict.len();
-            assert!(!g.has_high_precision_decimal());
+            assert!(!g.has_decimal_needing_exact_comparison());
             let removed = triple("urn:other", 8);
             g.apply_delta(&[], std::slice::from_ref(&removed)).unwrap();
             assert_eq!(g.len(), 2);
             assert_eq!(
-                g.high_precision_decimal.load(Relaxed) & 3,
+                g.decimal_needs_exact_comparison.load(Relaxed) & 3,
                 1,
                 "delete, sparse={sparse}"
             );
@@ -14627,34 +15414,34 @@ mod tests {
             assert!(absent.iter().all(|term| g.id_of(term).is_some()));
             g.apply_delta(&[], &[absent]).unwrap();
             assert_eq!(g.len(), 2);
-            assert_eq!(g.high_precision_decimal.load(Relaxed) & 3, 1, "absent delete");
+            assert_eq!(g.decimal_needs_exact_comparison.load(Relaxed) & 3, 1, "absent delete");
             g.apply_delta(&[removed], &[]).unwrap();
             assert_eq!(g.len(), 3);
             assert_eq!(
-                g.high_precision_decimal.load(Relaxed) & 3,
+                g.decimal_needs_exact_comparison.load(Relaxed) & 3,
                 1,
                 "known reinsertion"
             );
             g.apply_delta(&[], &[]).unwrap();
-            assert_eq!(g.high_precision_decimal.load(Relaxed) & 3, 1, "empty delta");
+            assert_eq!(g.decimal_needs_exact_comparison.load(Relaxed) & 3, 1, "empty delta");
             let inline = triple("urn:s", 999999);
             g.apply_delta(std::slice::from_ref(&inline), &[]).unwrap();
             assert_eq!(g.id_of(&inline[2]), Some(dict::INLINE_BASE + 999999));
             assert_eq!(g.dict.len(), d);
-            assert_eq!(g.high_precision_decimal.load(Relaxed) & 3, 1, "inline integer");
-            assert!(!g.has_high_precision_decimal());
+            assert_eq!(g.decimal_needs_exact_comparison.load(Relaxed) & 3, 1, "inline integer");
+            assert!(!g.has_decimal_needing_exact_comparison());
         }
     }
 
     #[test]
-    fn has_high_precision_decimal_memo_checks_stored_growth() {
+    fn has_decimal_needing_exact_comparison_memo_checks_stored_growth() {
         use std::sync::atomic::Ordering::Relaxed;
         for sparse in [false, true] {
             let mut g = Graph::load_str("@prefix : <urn:> . :s :p 7 .", "turtle").unwrap();
             if sparse {
                 g.numerics = NumData::Sparse(rustc_hash::FxHashMap::default());
             }
-            assert!(!g.has_high_precision_decimal());
+            assert!(!g.has_decimal_needing_exact_comparison());
             for (lexical, datatype, high_precision) in [
                 ("1.5", xsd::DECIMAL, false),
                 ("007", xsd::INTEGER, false),
@@ -14666,28 +15453,38 @@ mod tests {
                     Term::NamedNode(NamedNode::new("urn:p").unwrap()),
                     Term::Literal(Literal::new_typed_literal(lexical, datatype)),
                 ];
+                precision_gate_cost::SCANNED.with(|count| count.set(0));
                 g.apply_delta(std::slice::from_ref(&triple), &[]).unwrap();
-                assert!(g.dict.len() > d, "{lexical}");
+                assert_eq!(g.dict.len(), d + 1, "only the literal is new: {lexical}");
+                assert_eq!(
+                    precision_gate_cost::SCANNED.with(|count| count.replace(0)),
+                    1,
+                    "eager suffix: {lexical}"
+                );
                 let id = g.id_of(&triple[2]).unwrap();
-                assert!(g.numeric_value(id).is_some(), "{lexical}");
+                assert_eq!(g.numeric_value(id).is_none(), high_precision, "{lexical}");
                 assert_eq!(g.dict.term(id), triple[2]);
                 assert_eq!(
-                    g.high_precision_decimal.load(Relaxed) & 3,
+                    g.decimal_needs_exact_comparison.load(Relaxed) & 3,
                     if high_precision { 2 } else { 1 },
                     "growth: {lexical}"
                 );
-                assert_eq!(g.has_high_precision_decimal(), high_precision);
+                assert_eq!(g.has_decimal_needing_exact_comparison(), high_precision);
                 if high_precision {
                     g.apply_delta(&[], &[triple]).unwrap();
-                    assert_eq!(g.high_precision_decimal.load(Relaxed) & 3, 2, "sticky found");
-                    assert!(g.has_high_precision_decimal());
+                    assert_eq!(
+                        g.decimal_needs_exact_comparison.load(Relaxed) & 3,
+                        2,
+                        "sticky found"
+                    );
+                    assert!(g.has_decimal_needing_exact_comparison());
                 }
             }
         }
     }
 
     #[test]
-    fn has_high_precision_decimal_memo_scans_only_new_ids() {
+    fn has_decimal_needing_exact_comparison_memo_scans_only_new_ids() {
         for storage in ["dense", "sparse", "compressed"] {
             let mut parent = Graph::load_str("<urn:s> <urn:p> 1.5 .", "turtle").unwrap();
             match storage {
@@ -14702,15 +15499,15 @@ mod tests {
                 _ => {}
             }
             precision_gate_cost::SCANNED.with(|count| count.set(0));
-            assert!(!parent.has_high_precision_decimal());
+            assert!(!parent.has_decimal_needing_exact_comparison());
             assert_eq!(
                 precision_gate_cost::SCANNED.with(|count| count.replace(0)),
                 parent.dict.len(),
                 "initial scan: {storage}"
             );
             let mut child = parent.fork();
-            assert!(!child.has_high_precision_decimal());
-            assert!(!child.snapshot().has_high_precision_decimal());
+            assert!(!child.has_decimal_needing_exact_comparison());
+            assert!(!child.snapshot().has_decimal_needing_exact_comparison());
             assert_eq!(
                 precision_gate_cost::SCANNED.with(|count| count.get()),
                 0,
@@ -14724,15 +15521,15 @@ mod tests {
                     Term::Literal(Literal::new_simple_literal(format!("new-value:{i}"))),
                 ];
                 child.apply_delta(&[triple], &[]).unwrap();
-                assert!(!child.has_high_precision_decimal());
+                assert!(!child.has_decimal_needing_exact_comparison());
                 assert_eq!(child.dict.len(), old_len + 3);
                 assert_eq!(
                     precision_gate_cost::SCANNED.with(|count| count.replace(0)),
                     3,
                     "scan only appended IDs: {storage}, batch {i}"
                 );
-                assert!(!child.fork().has_high_precision_decimal());
-                assert!(!parent.has_high_precision_decimal());
+                assert!(!child.fork().has_decimal_needing_exact_comparison());
+                assert!(!parent.has_decimal_needing_exact_comparison());
                 assert_eq!(precision_gate_cost::SCANNED.with(|count| count.get()), 0);
             }
             let huge = [
@@ -14744,31 +15541,31 @@ mod tests {
                 )),
             ];
             child.apply_delta(std::slice::from_ref(&huge), &[]).unwrap();
-            assert!(child.has_high_precision_decimal());
+            assert!(child.has_decimal_needing_exact_comparison());
             assert_eq!(
                 precision_gate_cost::SCANNED.with(|count| count.replace(0)),
                 1
             );
             let mut unsafe_fork = child.fork();
-            assert!(unsafe_fork.has_high_precision_decimal());
+            assert!(unsafe_fork.has_decimal_needing_exact_comparison());
             unsafe_fork.apply_delta(&[], &[huge]).unwrap();
             unsafe_fork.compact().unwrap();
-            assert!(unsafe_fork.has_high_precision_decimal());
-            assert!(!parent.has_high_precision_decimal());
+            assert!(unsafe_fork.has_decimal_needing_exact_comparison());
+            assert!(!parent.has_decimal_needing_exact_comparison());
             assert_eq!(precision_gate_cost::SCANNED.with(|count| count.get()), 0);
         }
     }
 
     #[test]
-    fn has_high_precision_decimal_memo_fork_compact_isolation() {
+    fn has_decimal_needing_exact_comparison_memo_fork_compact_isolation() {
         use std::sync::atomic::Ordering::Relaxed;
         let mut parent =
             Graph::load_str("@prefix : <urn:> . :s :p 1.5 . :other :p 7 .", "turtle").unwrap();
-        assert!(!parent.has_high_precision_decimal());
+        assert!(!parent.has_decimal_needing_exact_comparison());
         let mut child = parent.fork();
         assert!(matches!(&child.numerics, NumData::Forked { .. }));
-        assert_eq!(child.high_precision_decimal.load(Relaxed) & 3, 1);
-        assert!(!child.has_high_precision_decimal());
+        assert_eq!(child.decimal_needs_exact_comparison.load(Relaxed) & 3, 1);
+        assert!(!child.has_decimal_needing_exact_comparison());
         let d = child.dict.len();
         let removed = [
             Term::NamedNode(NamedNode::new("urn:other").unwrap()),
@@ -14778,17 +15575,17 @@ mod tests {
         child
             .apply_delta(&[], std::slice::from_ref(&removed))
             .unwrap();
-        assert_eq!(child.high_precision_decimal.load(Relaxed) & 3, 1);
+        assert_eq!(child.decimal_needs_exact_comparison.load(Relaxed) & 3, 1);
         assert_eq!(parent.len(), 2);
         assert_eq!(child.len(), 1);
         child.compact().unwrap();
         assert_eq!(child.dict.len(), d);
-        assert_eq!(child.high_precision_decimal.load(Relaxed) & 3, 1);
-        assert!(!child.has_high_precision_decimal());
+        assert_eq!(child.decimal_needs_exact_comparison.load(Relaxed) & 3, 1);
+        assert!(!child.has_decimal_needing_exact_comparison());
         child.apply_delta(&[removed], &[]).unwrap();
-        assert_eq!(child.high_precision_decimal.load(Relaxed) & 3, 1);
+        assert_eq!(child.decimal_needs_exact_comparison.load(Relaxed) & 3, 1);
         let snapshot = child.snapshot();
-        assert!(!snapshot.has_high_precision_decimal());
+        assert!(!snapshot.has_decimal_needing_exact_comparison());
         let inexact = [
             Term::NamedNode(NamedNode::new("urn:s").unwrap()),
             Term::NamedNode(NamedNode::new("urn:p").unwrap()),
@@ -14800,21 +15597,21 @@ mod tests {
         parent
             .apply_delta(std::slice::from_ref(&inexact), &[])
             .unwrap();
-        assert!(parent.has_high_precision_decimal());
+        assert!(parent.has_decimal_needing_exact_comparison());
         assert!(child.id_of(&inexact[2]).is_none());
-        assert!(!child.has_high_precision_decimal());
+        assert!(!child.has_decimal_needing_exact_comparison());
         child
             .apply_delta(std::slice::from_ref(&inexact), &[])
             .unwrap();
-        assert_eq!(child.high_precision_decimal.load(Relaxed) & 3, 2);
-        assert!(child.has_high_precision_decimal());
+        assert_eq!(child.decimal_needs_exact_comparison.load(Relaxed) & 3, 2);
+        assert!(child.has_decimal_needing_exact_comparison());
         assert!(snapshot.id_of(&inexact[2]).is_none());
-        assert!(!snapshot.has_high_precision_decimal());
+        assert!(!snapshot.has_decimal_needing_exact_comparison());
     }
 
     #[cfg(feature = "mmap")]
     #[test]
-    fn has_high_precision_decimal_memo_mapped_wal_precision() {
+    fn has_decimal_needing_exact_comparison_memo_mapped_wal_precision() {
         use std::sync::atomic::Ordering::Relaxed;
         let dir = std::env::temp_dir().join(format!("sparq_numeric_memo_{}", std::process::id()));
         Graph::load_str("@prefix : <urn:> . :s :p 1.5 . :other :p 7 .", "turtle")
@@ -14823,7 +15620,7 @@ mod tests {
             .unwrap();
         let mut g = backing::with_threshold(0, || Graph::open(&dir)).unwrap();
         assert!(matches!(&g.numerics, NumData::Mapped(..)));
-        assert!(!g.has_high_precision_decimal());
+        assert!(!g.has_decimal_needing_exact_comparison());
         let d = g.dict.len();
         let removed = [
             Term::NamedNode(NamedNode::new("urn:other").unwrap()),
@@ -14832,7 +15629,7 @@ mod tests {
         ];
         g.apply_delta(&[], &[removed]).unwrap();
         assert_eq!(g.dict.len(), d);
-        assert_eq!(g.high_precision_decimal.load(Relaxed) & 3, 1);
+        assert_eq!(g.decimal_needs_exact_comparison.load(Relaxed) & 3, 1);
         let inexact = [
             Term::NamedNode(NamedNode::new("urn:s").unwrap()),
             Term::NamedNode(NamedNode::new("urn:p").unwrap()),
@@ -14842,19 +15639,19 @@ mod tests {
             )),
         ];
         g.apply_delta(std::slice::from_ref(&inexact), &[]).unwrap();
-        assert_eq!(g.high_precision_decimal.load(Relaxed) & 3, 2);
-        assert!(g.numeric_value(g.id_of(&inexact[2]).unwrap()).is_some());
+        assert_eq!(g.decimal_needs_exact_comparison.load(Relaxed) & 3, 2);
+        assert_eq!(g.numeric_value(g.id_of(&inexact[2]).unwrap()), None);
         drop(g); // Reopen must obtain the new term and numeric cache through WAL replay.
         let mut reopened = Graph::open(&dir).unwrap();
-        assert_eq!(reopened.high_precision_decimal.load(Relaxed) & 3, 0);
-        assert!(reopened.has_high_precision_decimal());
+        assert_eq!(reopened.decimal_needs_exact_comparison.load(Relaxed) & 3, 0);
+        assert!(reopened.has_decimal_needing_exact_comparison());
         reopened.apply_delta(&[], &[inexact]).unwrap();
-        assert_eq!(reopened.high_precision_decimal.load(Relaxed) & 3, 2);
+        assert_eq!(reopened.decimal_needs_exact_comparison.load(Relaxed) & 3, 2);
         reopened.compact().unwrap(); // The dictionary retains the now-orphaned decimal.
-        assert!(reopened.has_high_precision_decimal());
+        assert!(reopened.has_decimal_needing_exact_comparison());
         drop(reopened);
         let final_graph = Graph::open(&dir).unwrap();
-        assert!(final_graph.has_high_precision_decimal());
+        assert!(final_graph.has_decimal_needing_exact_comparison());
         drop(final_graph);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -14981,6 +15778,28 @@ mod tests {
         assert!(!g3.store.has_overlay());
         assert_eq!(dump_terms(&g3), expected);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn wal_record_count_at_and_above_the_encoding_limit() {
+        let max = u32::MAX as usize;
+        assert_eq!(Wal::record_count(max - 2, 2).unwrap(), u32::MAX);
+
+        for (inserts, deletes, total) in [
+            (max - 2, 3, u128::from(u32::MAX) + 1),
+            (7, usize::MAX, usize::MAX as u128 + 7),
+        ] {
+            let err = Wal::record_count(inserts, deletes).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "WAL batch refused: the record count is {total}, which does not fit \
+                     the on-disk u32 field"
+                )
+            );
+        }
     }
 
     /// Kill-during-write simulation: a WAL whose trailing BATCH is torn (header, body, or
@@ -17948,6 +18767,31 @@ mod tests {
 
     #[cfg(feature = "mmap")]
     #[test]
+    fn empty_v1_manifest_allocates_slot_zero_and_preserves_the_first_graph() {
+        let root = txn_tmp_dir("empty-v1");
+        let dir = root.join("store");
+        save_named_store(&dir, &[]);
+        write_v1_manifest(&dir, &[]);
+        assert_eq!(dir.join(NAMED_MANIFEST).metadata().unwrap().len(), 12);
+
+        let name = named("first");
+        {
+            let mut g = Graph::open(&dir).unwrap();
+            assert!(g.named().is_empty());
+            let i = g.ensure_named(&name).unwrap();
+            g.apply_delta_to_named(i, &[one_triple()], &[]).unwrap();
+        }
+        let reopened = Graph::open(&dir).unwrap();
+        assert_eq!(declared_manifest_slots(&dir), [0]);
+        let child = reopened.named_graph(&name).unwrap();
+        let [s, p, o] = one_triple().map(|term| term.to_string());
+        assert_eq!(dump_terms(child), [(s, p, o)]);
+        drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
     fn a_create_never_adopts_an_orphan_slot_directory() {
         let dir = txn_tmp_dir("orphan-slot-create");
         save_named_store(&dir, &["g0"]);
@@ -19024,7 +19868,7 @@ mod tests {
 
     /// (sq-74oy4 / sq-6b1lj) DIRECT unit test of the public DATATYPE-AWARE cache
     /// acceptance `numeric_cache_value` (and thereby `cached_numeric_f64` /
-    /// `numeric_datatype_wellformed`): raw lexical/facet validation and finite capacity.
+    /// `numeric_literal_f64`): raw lexical/facet validation and finite capacity.
     /// Decimal notation and boundary whitespace are invalid integer lexicals. This is the
     /// in-crate coverage anchor for the new fns; the CROSS-crate agreement with
     /// `Num::of_literal` is pinned in `sparq-substrate`'s `cache_f64_seam_vs_as_numeric_differential`.
@@ -19044,7 +19888,7 @@ mod tests {
         assert_eq!(numeric_cache_value(".5", xi), None); // no integer part, scale 1
         assert_eq!(numeric_cache_value("1E2", xi), None); // exponent on an integer
         assert_eq!(numeric_cache_value("9999999999999999999999999999999999999999", xi), None); // >i128
-        // decimals: any scale, no exponent, i128-fit.
+        // Decimal cache hits also require a safe round trip.
         assert_eq!(numeric_cache_value("1.5", xd), Some(1.5));
         assert_eq!(numeric_cache_value(".5", xd), Some(0.5));
         assert_eq!(numeric_cache_value("007.50", xd), Some(7.5));
@@ -19644,28 +20488,30 @@ mod tests {
     #[cfg(feature = "mmap")]
     #[test]
     fn replay_readers_report_io_results() {
-        type Reader = fn(&std::path::Path, bool) -> std::io::Result<usize>;
+        type Reader = fn(&std::path::Path, LogReplay<'_>) -> std::io::Result<usize>;
         let readers: [(&str, Reader); 2] = [
-            ("wal.log", |dir, truncate| {
-                Wal::read(dir, truncate).map(|records| records.len())
+            ("wal.log", |dir, replay| {
+                Wal::read(dir, replay).map(|records| records.len())
             }),
-            ("txn.log", |dir, truncate| {
-                TxnJournal::read(dir, truncate).map(|records| records.len())
+            ("txn.log", |dir, replay| {
+                TxnJournal::read(dir, replay).map(|(records, _)| records.len())
             }),
         ];
         for (filename, read) in readers {
             let dir = txn_tmp_dir("replay-reader-results");
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join(filename);
-            for truncate in [false, true] {
-                assert_eq!(read(&dir, truncate).unwrap(), 0);
+            let checked = std::cell::Cell::new(false);
+            let modes = [LogReplay::ReadOnly, LogReplay::WritableLazy(&checked)];
+            for replay in modes {
+                assert_eq!(read(&dir, replay).unwrap(), 0);
                 assert!(!path.exists());
             }
             std::fs::create_dir(&path).unwrap();
             let expected = std::fs::read(&path).unwrap_err().kind();
             assert_ne!(expected, std::io::ErrorKind::NotFound);
-            for truncate in [false, true] {
-                assert_eq!(read(&dir, truncate).unwrap_err().kind(), expected);
+            for replay in modes {
+                assert_eq!(read(&dir, replay).unwrap_err().kind(), expected);
                 assert!(path.is_dir());
             }
             std::fs::remove_dir_all(&dir).unwrap();
@@ -20143,6 +20989,11 @@ mod exact_temporal_cache_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+// Re-exported here, below every registered unsafe site, so the register's line numbers hold.
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub use named_index::take_named_lookups;
 
 #[cfg(all(test, feature = "mmap"))]
 mod layout_tests;

@@ -2,7 +2,8 @@
 
 <!-- Scoped shared engine correction; broader correlation is unfinished. -->
 
-For EXISTS/NOT EXISTS bodies composed of BGP, Join, UNION, FILTER and MINUS,
+For EXISTS/NOT EXISTS bodies composed of BGP, Join, UNION, FILTER, MINUS and
+supported projected sets,
 the engine applies captured IRI/literal bindings before MINUS observes the child
 solution domains. It checks exact RDF term identity and removes the captured
 columns. Thus, given `ex:a ex:p 1`, this query retains `ex:a`:
@@ -31,13 +32,31 @@ subtraction. Duplicate outer mappings and zero-column inner mappings retain thei
 multiplicity. Reused integer literals are compared as RDF terms, not by numeric
 value (for example, `10` and `"010"^^xsd:integer` differ as terms).
 
-The repair does not cross subquery projections, VALUES, BIND, OPTIONAL, GRAPH,
-path operators, nested EXISTS or triple-term patterns inside the body. Captured
-blank terms and captured BOUND positions are also outside this rule. Those shapes
-retain existing native practical behavior, which is not a complete published-2013
-semantics claim. The proof profile must enforce its own narrower supported shapes;
-in particular it must not interpret the native fallback as explicit support.
-EXISTS running inside an outer GRAPH continues to use that active named graph.
+The scoped 2013 rule has the algebra limits above. Correlated bodies containing
+a subquery projection or OPTIONAL also constrain their inputs before those
+operators run. Captured terms remain available to expressions, including
+OPTIONAL conditions, while their substituted columns are absent from the
+solution domain that operators such as MINUS inspect. A dependent nested EXISTS
+or NOT EXISTS inherits this substitution, including when a MINUS operand reads
+a named graph. This rule also applies to MINUS before a FILTER or BIND whose
+nested test contains the projection or OPTIONAL. If the outer row leaves a
+variable unbound, an inner match can bind it for a deeper test. The engine can
+stop at the first solution of an independent body and still apply substitution
+in a dependent nested test. EXISTS inside GRAPH uses that active named graph.
+
+A `SELECT DISTINCT` subquery can act as a relation when it exposes its captured
+inputs as always-bound columns, as in the GeoSPARQL topology rewrite. The
+engine evaluates an eligible relation used directly as a MINUS operand with
+its own local BOUND tests and applies the captures to its endpoints before
+subtraction. In ordinary EXISTS projections, BOUND can read a hidden outer
+variable even under DISTINCT, with or without OFFSET 0. Hidden term reads,
+OPTIONAL and paths that can match zero edges require substitution before
+projection. An EXISTS filter over the empty BGP supplies a zero-column test
+and evaluates its own correlation.
+
+Outside these cases, the native evaluator retains its compatibility fallback,
+including for MINUS over basic graph patterns with a captured blank node or
+a captured variable in BOUND. The proof evaluator has its own supported profile.
 
 The current implementation evaluates this admitted body per correlated outer row,
 checks materialized intermediate widths/rows against the query budget, then

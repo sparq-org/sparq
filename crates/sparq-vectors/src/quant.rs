@@ -49,6 +49,7 @@
 //! `diskann.rs` is unchanged (it still searches full-precision from the mmap), so nothing regresses
 //! and the integration is a localized follow-up, not a rewrite.
 
+use crate::simd::sq_dist;
 use crate::store::VectorStore;
 use sparq_core::dict::Id;
 
@@ -71,26 +72,6 @@ fn normalize_into(v: &[f32], out: &mut [f32]) {
     } else {
         out.copy_from_slice(v);
     }
-}
-
-/// Squared Euclidean distance over two equal-length vectors. Eight accumulator lanes so the loop
-/// auto-vectorizes — mirrors [`ann::cosine`](crate::ann::cosine) and [`diskann`]'s `sq_dist`.
-fn sq_dist(a: &[f32], b: &[f32]) -> f32 {
-    debug_assert_eq!(a.len(), b.len());
-    const LANES: usize = 8;
-    let mut acc = [0f32; LANES];
-    let chunks = a.len() / LANES;
-    for c in 0..chunks {
-        for l in 0..LANES {
-            let d = a[c * LANES + l] - b[c * LANES + l];
-            acc[l] += d * d;
-        }
-    }
-    for i in chunks * LANES..a.len() {
-        let d = a[i] - b[i];
-        acc[0] += d * d;
-    }
-    acc.iter().sum()
 }
 
 /// Converts an estimated squared-Euclidean distance over unit vectors back to cosine similarity
@@ -354,6 +335,19 @@ impl ProductQuantizer {
         &self.centroids[s][c * len..(c + 1) * len]
     }
 
+    /// Walk a whole codebook in centroid order. Slicing the subspace once
+    /// keeps offset arithmetic out of the inner loop even for short codes.
+    fn centroid_distances<'a>(
+        &'a self,
+        s: usize,
+        normalized: &'a [f32],
+    ) -> impl Iterator<Item = f32> + 'a {
+        let sub = &normalized[self.sub_offsets[s]..self.sub_offsets[s + 1]];
+        self.centroids[s]
+            .chunks_exact(sub.len())
+            .map(move |centroid| sq_dist(sub, centroid))
+    }
+
     /// Encodes one vector to its `M`-byte PQ code (L2-normalized first): for each subspace, the id
     /// of the nearest centroid. Panics on a dimension mismatch (a programming error).
     pub fn encode(&self, v: &[f32]) -> Vec<u8> {
@@ -369,12 +363,9 @@ impl ProductQuantizer {
     /// [`encode_store`](Self::encode_store).
     fn encode_normalized_into(&self, norm_v: &[f32], out: &mut [u8]) {
         for (s, code_s) in out.iter_mut().enumerate() {
-            let (lo, hi) = (self.sub_offsets[s], self.sub_offsets[s + 1]);
-            let subv = &norm_v[lo..hi];
             let mut best = 0usize;
             let mut best_d = f32::INFINITY;
-            for c in 0..self.k {
-                let d = sq_dist(subv, self.centroid(s, c));
+            for (c, d) in self.centroid_distances(s, norm_v).enumerate() {
                 if d < best_d {
                     best_d = d;
                     best = c;
@@ -611,11 +602,9 @@ impl DistanceTable {
         let mut buf = vec![0f32; pq.dim];
         normalize_into(query, &mut buf);
         let mut tables = vec![0f32; pq.m * pq.k];
-        for s in 0..pq.m {
-            let (lo, hi) = (pq.sub_offsets[s], pq.sub_offsets[s + 1]);
-            let subq = &buf[lo..hi];
-            for c in 0..pq.k {
-                tables[s * pq.k + c] = sq_dist(subq, pq.centroid(s, c));
+        for (s, row) in tables.chunks_exact_mut(pq.k).enumerate() {
+            for (slot, distance) in row.iter_mut().zip(pq.centroid_distances(s, &buf)) {
+                *slot = distance;
             }
         }
         DistanceTable { m: pq.m, k: pq.k, tables }

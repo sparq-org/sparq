@@ -46,6 +46,15 @@ fn scan_honest() { ops_core::scan([[iri(1),iri(9),iri(10)],[iri(2),iri(9),iri(10
 #[test(should_fail_with = "scan completeness or capacity")]
 fn scan_missing() { ops_core::scan([[iri(1),iri(9),iri(10)],[iri(2),iri(9),iri(10)],[iri(1),iri(9),iri(10)]],[true,true,true],[0,1,1],[unbound(),iri(9),iri(10)],one(), [0,0,0], [0;4]); }
 
+#[test(should_fail_with = "scan completeness or capacity")]
+fn scan_ground_ask_requires_a_live_empty_mapping() {
+    // A ground match binds no variables. Its single storage column stays unbound.
+    let triple = [iri(1), iri(9), iri(10)];
+    let claimed = empty::<2, 1>();
+    ops_core::scan([[iri(2), iri(9), iri(10)], triple], [true; 2], [1; 3], triple, claimed, [0; 2], [0; 2]);
+    ops_core::ask(claimed, false);
+}
+
 #[test(should_fail_with = "scan extra binding")]
 fn scan_extra() { ops_core::scan([[iri(1),iri(9),iri(10)],[iri(2),iri(9),iri(10)],[iri(1),iri(9),iri(10)]],[true,true,true],[0,1,1],[unbound(),iri(9),iri(10)],Table {rows:[[iri(1)],[iri(2)],[iri(3)],[unbound()]],len:3}, [0,1,0], [0,1,0,0]); }
 
@@ -396,8 +405,14 @@ fn expression_comparison_refuses_unrepresentable_keys() { expression_compare_cas
 fn expression_comparison_refuses_the_pending_float_lane() { expression_compare_case(expression_cell(2,0,1),expression_cell(1,2,2),0); }
 #[test(should_fail_with = "mixed timezone comparison not yet supported")]
 fn expression_comparison_refuses_mixed_timezone_classes() { expression_compare_case(expression_cell(3,0,1),expression_cell(4,2,2),1); }
-#[test(should_fail_with = "literal equality without a supported value key")]
-fn expression_comparison_refuses_pending_literal_equality() { expression_compare_case(expression_cell(0,0,1),expression_cell(0,0,1),0); }
+#[test]
+fn expression_opaque_literal_equality_requires_identity() {
+    let a = expression_cell(0,0,1);
+    let identical = mixed_string_equality(a, a);
+    assert(identical.value & !identical.is_error);
+    assert(mixed_string_equality(a, expression_cell(0,0,2)).is_error);
+    assert(mixed_string_equality(a, plain_string_cell(6)).is_error);
+}
 
 #[test(should_fail_with = "string comparison capacity")]
 fn expression_comparison_refuses_prefix_only_ordering() { expression_compare_case(expression_cell(7,1,1),expression_cell(7,2,2),1); }
@@ -486,11 +501,20 @@ fn term_kind_cannot_be_the_padding_kind_when_bound() {
     crate::table::check_cell(TermCell{bound:true,kind:0,enc:1,key_class:0,key:0,dt:0,lang:0,scope:0});
 }
 
-#[test(should_fail)]
-fn expression_refuses_mixed_temporal_datatypes() {
-    let a=expression_cell(3,1,1);
-    let b=TermCell{bound:true,kind:3,enc:2,key_class:3,key:1,dt:2,lang:0,scope:0};
-    expression_compare_case(a,b,0);
+#[test]
+fn expression_date_and_datetime_equality_is_false() {
+    let mut date=expression_cell(8,1,1);date.dt=crate::suite_constants::DT_DATE;
+    let mut time=expression_cell(3,1,2);time.dt=crate::suite_constants::DT_DATETIME;
+    let result=mixed_string_equality(date,time);
+    assert(!result.value & !result.is_error);
+}
+#[test]
+fn expression_mixed_temporal_ordering_preserves_error_under_negation() {
+    let mut date=expression_cell(8,1,1);date.dt=crate::suite_constants::DT_DATE;
+    let mut time=expression_cell(3,1,2);time.dt=crate::suite_constants::DT_DATETIME;
+    let result=crate::ops_core_expr::evaluate(Table {rows:[[date]],len:1},[time],
+        [expr_step(0,0,0,0,0),expr_step(1,0,0,0,0),expr_step(2,0,1,0,1),expr_step(5,2,2,0,0)])[0];
+    assert(!result.value & result.is_error);
 }
 #[test(should_fail)]
 fn expression_refuses_language_tagged_string_ordering() {
@@ -621,33 +645,33 @@ fn expression_same_type_strings_compare_authenticated_identity() {
 fn expression_plain_and_language_string_equality_uses_its_type_class() {
     let mut language=expression_cell(0,0,12);
     language.dt=crate::suite_constants::DT_LANGSTRING;language.lang=7;
-    for plain in [plain_string_cell(6),plain_string_cell(7)] {
+    for plain in [plain_string_cell(6),plain_string_cell(7),expression_cell(1,1,13)] {
         for pair in [[plain,language],[language,plain]] {
             let result=mixed_string_equality(pair[0],pair[1]);
-            assert(!result.value & result.is_error);
+            assert(!result.value & !result.is_error);
         }
     }
 }
 #[test]
-fn expression_string_numeric_equality_preserves_type_error() {
+fn expression_string_numeric_equality_is_false() {
     for plain in [plain_string_cell(6),plain_string_cell(7)] {
         for pair in [[plain,expression_cell(1,1,12)],[expression_cell(1,1,12),plain]] {
             let result=mixed_string_equality(pair[0],pair[1]);
-            assert(!result.value & result.is_error);
+            assert(!result.value & !result.is_error);
         }
     }
 }
 #[test]
-fn expression_string_date_equality_preserves_type_error() {
+fn expression_string_date_equality_is_false() {
     for plain in [plain_string_cell(6),plain_string_cell(7)] {
         let result=mixed_string_equality(plain,expression_cell(8,1,12));
-        assert(!result.value & result.is_error);
+        assert(!result.value & !result.is_error);
     }
 }
 #[test]
-fn expression_string_boolean_equality_preserves_type_error() {
+fn expression_string_boolean_equality_is_false() {
     let result=mixed_string_equality(plain_string_cell(7),expression_cell(5,1,12));
-    assert(!result.value & result.is_error);
+    assert(!result.value & !result.is_error);
 }
 #[test]
 fn expression_string_iri_equality_is_false_without_error() {
@@ -659,7 +683,7 @@ fn expression_language_string_equality_preserves_term_identity() {
     let mut a=expression_cell(0,0,11);a.dt=crate::suite_constants::DT_LANGSTRING;a.lang=7;
     let mut b=a;b.enc=12;
     let equal=mixed_string_equality(a,a);let different=mixed_string_equality(a,b);
-    assert(equal.value & !equal.is_error);assert(!different.value & different.is_error);
+    assert(equal.value & !equal.is_error);assert(!different.value & !different.is_error);
 }
 
 #[test]
@@ -1034,7 +1058,7 @@ fn rows_plain_string_identity_ignores_unused_key_classes() {
             crate::ops_core_expr::Step{op:6,a:0,b:1,parameter:0,comparison:0},
             crate::ops_core_expr::Step{op:5,a:2,b:2,parameter:0,comparison:0}]);
         assert(not_in[0].value&!not_in[0].is_error);
-        let mixed=mixed_string_equality(a,expression_cell(1,1,12));assert(!mixed.value&mixed.is_error);
+        let mixed=mixed_string_equality(a,expression_cell(1,1,12));assert(!mixed.value&!mixed.is_error);
     }
 }
 
@@ -1053,11 +1077,34 @@ fn rows_plain_string_numeric_class_is_not_a_numeric_value() {
     let number=expression_cell(1,1,12);let mut string=number;
     string.dt=crate::suite_constants::DT_STRING;string.enc=11;
     let result=mixed_string_equality(string,number);
-    assert(!result.value&result.is_error);
+    assert(!result.value&!result.is_error);
 }
 #[test]
 fn rows_plain_string_range_class_still_compares_identity() {
     let mut string=plain_string_cell(6);string.key_class=127;string.key=0;
     let result=mixed_string_equality(string,string);
     assert(result.value&!result.is_error);
+}
+
+#[test]
+fn released_set_allows_repetitions_for_the_verifier_to_check() {
+    let repeated = Table { rows: [[iri(1)], [iri(1)], [iri(2)]], len: 3 };
+    ops_core::released_set(repeated, two());
+    ops_core::released_set(two(), repeated);
+}
+
+#[test(should_fail_with = "released set missing binding")]
+fn released_set_missing_binding() { ops_core::released_set(two(), one()); }
+
+#[test(should_fail_with = "released set extra binding")]
+fn released_set_extra_binding() { ops_core::released_set(one(), two()); }
+
+#[test(should_fail_with = "released set extra binding")]
+fn released_set_padding_is_not_a_witness() {
+    ops_core::released_set(empty::<2, 1>(), Table { rows: [[unbound()]], len: 1 });
+}
+
+#[test(should_fail_with = "released set missing binding")]
+fn released_set_padding_is_not_coverage() {
+    ops_core::released_set(Table { rows: [[unbound()]], len: 1 }, empty::<2, 1>());
 }

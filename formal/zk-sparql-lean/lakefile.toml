@@ -1,0 +1,9 @@
+name = "zk-sparql"
+defaultTargets = ["Sparql"]
+
+[leanOptions]
+warningAsError = true
+autoImplicit = false
+
+[[lean_lib]]
+name = "Sparql"

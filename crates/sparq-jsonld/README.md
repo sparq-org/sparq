@@ -51,6 +51,10 @@ expanded.write(&mut output);
 - `to_rdf::to_rdf` expands JSON-LD and converts it to that RDF model, including
   named graphs, lists, canonical scalar/JSON literals, `expand_context`, both
   `rdf_direction` encodings and optional generalized RDF.
+  `to_rdf_with_limits` takes a final `ToRdfLimits` for depth, context work, payload bytes
+  and quad count. `to_rdf` uses the defaults. Expansion counts merged keys once and
+  repeated indexes per item. Loader validation shares context work but has a separate
+  payload. Exceeding a limit returns a diagnostic without a partial dataset.
 
 ### Document loading
 
@@ -65,6 +69,20 @@ alternate selection and multiple context links. The processor applies context
 links for JSON media types other than `application/ld+json`; it ignores them for
 JSON-LD and HTML/XHTML. Unsupported types and invalid JSON raise
 `loading document failed`. Missing content type preserves the JSON-LD default.
+
+### Context reuse
+
+The processor already reuses self-contained root contexts. Enable the optional
+`context-cache` Cargo feature to also reuse local and scoped contexts applied
+to a populated active context. This helps when documents share a vocabulary and
+repeat the same property scopes. The feature is off by default and
+adds no dependencies.
+
+Each thread keeps up to eight additional successful results, including their
+parent contexts and local JSON. This limits the entry count, so the memory
+retained until eviction or thread exit depends on context size. This cache excludes
+contexts with remote references or imports and results that change the previous
+context link. Compaction can still reuse matching scopes within a call.
 
 ### Optional HTML extraction
 

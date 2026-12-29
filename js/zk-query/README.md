@@ -7,6 +7,13 @@ unless the verifier supplies an agreed dataset commitment. This does not establi
 that every credential available elsewhere was presented. Repeated questions can
 reveal more through their answers. Queries, capacities and released results are public.
 
+Use `verify` on the full RDF result. For eligible catalogue plans it
+recomputes projected bindings, checks unsliced order on disclosed keys
+and checks terminal DISTINCT or REDUCED uniqueness before accepting a proof.
+The `released-bindings` example combines these checks. Its constant filter
+is folded at plan time. Issue a fresh request for the updated catalogue key.
+Hidden inputs, removed rows and sliced results still require circuit checks.
+
 ## API
 
 ```js
@@ -37,10 +44,14 @@ canonical authorization root and membership paths from these entries.
 The optional credential-envelope policy fields are described under
 [Credential envelope](#credential-envelope).
 Issuance signs the supplied graph without adding credential properties. For
-query proving, it must include a credential root typed as VerifiableCredential
-and its issuer IRI. The proof configuration must name its verification-method
-IRI. Both must match an authorized trust member; arbitrary signed graphs without
-these properties receive a named refusal.
+query proving, supply a default graph with one VerifiableCredential root,
+one issuer IRI and at least one `cred:credentialSubject` on that root. Omit
+`vcq:verifiedIssuer` throughout. Budget at least three quads before adding
+other claims. The issuer and the proof configuration's verification method
+must match an authorized trust member.
+Pass credentials in presentation order. Two credentials with the same issuer
+IRI and canonical quads cause `CREDENTIAL_NOT_ADMITTED_ERROR` in either
+signature mode, even when issued with different tree salts.
 The default graph is the merge of credential claims. The method derives
 `vcq:verifiedIssuer` assertions from the authenticated trust members and places them
 in `<https://w3id.org/sparq/vcq#verifiedIssuers>`. `GRAPH ?g` ranges over the
@@ -57,12 +68,15 @@ private witnesses, and the circuit computes the signed digest and verifies
 the signature. Revealed mode changes the request digest and uses the same
 catalogue plan and key. The verifier reconstructs the mode from its stored request.
 In revealed mode the presentation carries `signatureMode: 0` and one
-`revealedSignatures` entry per credential in slot order. Each entry contains a
+`revealedSignatures` entry per credential in slot order. Each entry names its
+`securingMechanism`, `cryptosuite` and `verificationMethod`, then contains a
 32-byte signed digest word (`message`), the signer's compressed `publicKey` and
 the issuer Schnorr `signatureHex`, all in hex. These disclosures link repeated
-presentations of the same credential. The verifier checks the signatures and
-trusted keys before proof verification. The circuit binds the disclosed digest
-and key encodings to the credential openings and the verifier's issuer root.
+presentations of the same credential. The verifier takes each issuer from the
+`trustMembers` entry with that verification method and refuses a record whose
+key or suite disagrees. It checks the signatures before proof verification. The
+circuit binds the disclosed digest, key, verification method and issuer to the
+opening in the same slot and to the verifier's issuer root.
 Hidden presentations carry `signatureMode: 1`. Credential openings, presentation
 salts and query traces are private in both modes.
 
@@ -100,7 +114,9 @@ catalogued combinations prove.
 - `validityTime` (epoch milliseconds) requires `validFrom <= validityTime <= validUntil`.
 - `earliestCreated` (epoch milliseconds) requires the proof configuration's
   `created` instant to be no earlier.
-- `tableRowBounds` gives one row limit per plan node, in plan order; an overflow refuses.
+- `tableRowBounds` gives one row limit per plan node in plan order. The catalogue
+  allow-lists the compiled buckets and exact `rowsPerTable` limit before witness
+  preparation. An intermediate row overflow refuses proving.
 - `openingProfile` selects the lexical opening limits: `solid` (default),
   `long-objects` or `extended`.
 
@@ -119,6 +135,10 @@ instants (`notBefore`, `notAfter`) stay in Unix seconds.
 `prove` returns `{ presentation, result }`. ASK results contain `boolean`; SELECT
 results contain `variables` and ordered `rows` of RDF term strings or `null` for
 unbound positions. Duplicate rows are retained when the query requires them.
+An interpreter capacity failure rejects `prove` with `capacity refusal`.
+Supply `onCapacityDiagnostic` to receive the reason locally. The callback can
+be async and may finish after `prove` rejects. Callback exceptions and promise
+rejections are discarded. Keep its output on the holder's machine.
 `verify` returns `{ verified, released, reason?, report }`. Refusals contain no
 report. Successful reports contain `rule` with the exact query and plan hash,
 `issuers` with the whole trusted public-key set relied on for membership
@@ -304,6 +324,7 @@ Bounds flatten as credential, quad and row limits.
 - `parameters: [TermCell; length]`
 - `indices: [u32; length]`
 - `result: bool`
+- `result_digest: [u8; length]`
 - `issuer_root: Field`
 - `issuer_depth: u32`
 - `holder_required: bool`
@@ -322,6 +343,8 @@ Bounds flatten as credential, quad and row limits.
 - `revealed_count: u32`
 - `revealed_messages: [Field; length]`
 - `revealed_keys: [Field; length]`
+- `revealed_methods: [Field; length]`
+- `revealed_issuers: [Field; length]`
 - `statement_binding: Field`
 
 Cell field order: `bound`, `kind`, `enc`, `key_class`, `key`, `dt`, `lang`, `scope`.

@@ -1,8 +1,7 @@
 //! Whole-input value-read sites for closed operators, shared by codegen and witness.
 use crate::{
-    closed_arith::Integer,
     codegen::{READ_ALL, READ_STRING},
-    plan::{NodeId, Operator, Plan, Slot, Var},
+    plan::{NodeId, Operator, Plan, Var},
     plan_closed::{ClosedOperator as C, Predicate},
 };
 use std::collections::BTreeMap;
@@ -22,25 +21,16 @@ impl ReadSite {
         self.profiles.iter().any(|&p| p != READ_ALL)
     }
 }
-fn arithmetic(e: &Integer, profiles: &mut BTreeMap<Var, u32>) {
-    match e {
-        Integer::Term(Slot::Variable(v)) => {
-            profiles.insert(*v, READ_ALL);
-        }
-        Integer::Term(_) => (),
-        Integer::Add(a, b) | Integer::Subtract(a, b) | Integer::Multiply(a, b) => {
-            arithmetic(a, profiles);
-            arithmetic(b, profiles);
-        }
-    }
-}
 fn profiles(p: &Predicate, plan: &Plan, out: &mut BTreeMap<Var, u32>) {
     match p {
         Predicate::Expression(e) => crate::codegen::read_profiles(e, plan.parameters(), out),
         Predicate::Arithmetic(e) => {
             // Arithmetic consumes the numeric key regardless of sibling comparisons.
-            arithmetic(&e.left, out);
-            arithmetic(&e.right, out);
+            let mut mark = |v| {
+                out.insert(v, READ_ALL);
+            };
+            e.left.visit_variables(&mut mark);
+            e.right.visit_variables(&mut mark);
         }
         Predicate::Not(a) => profiles(a, plan, out),
         Predicate::And(a, b) | Predicate::Or(a, b) => {
@@ -146,6 +136,54 @@ mod tests {
     use crate::{capacity::Bounds, lower::lower};
 
     #[test]
+    fn generated_checks_cover_each_closed_read_site_in_authenticated_modes() {
+        use crate::codegen::{generate, generate_operator_fixture, generate_suite_fixture};
+
+        let bounds = Bounds {
+            credentials: 2,
+            quads_per_credential: 2,
+            rows_per_table: 4,
+        };
+        for query in [
+            "ASK { <urn:s> <urn:p> ?n FILTER (?n + 1 = 4 || ?n = true) }",
+            "ASK { <urn:s> <urn:p> ?n FILTER EXISTS {
+                VALUES (?n ?flag) { (UNDEF true) }
+                FILTER (?flag = true && (?n = true || !(?n + 1 < 4)))
+            } }",
+            "SELECT (SUM(?n) AS ?sum) WHERE { ?s <urn:p> ?n }",
+            "ASK { GRAPH ?g { ?s <urn:p> ?n } FILTER (?n + 1 > 3) }",
+        ] {
+            let plan = lower(query, bounds).unwrap();
+            let names: Vec<_> = (0..plan.nodes().len())
+                .flat_map(|i| sites(&plan, i).into_iter().map(move |site| site.name(i)))
+                .collect();
+            assert!(!names.is_empty(), "{query}");
+            for (package, expected) in [
+                (generate(&plan).unwrap(), names.as_slice()),
+                (generate_suite_fixture(&plan).unwrap(), names.as_slice()),
+                (generate_operator_fixture(&plan).unwrap(), &[][..]),
+            ] {
+                let source = &package.files[&format!("{}/src/main.nr", package.name)];
+                let calls: Vec<_> = source
+                    .lines()
+                    .filter(|line| line.contains("ops_core_reads::"))
+                    .collect();
+                assert_eq!(calls.len(), expected.len(), "{query}: {calls:?}");
+                assert_eq!(source.matches("closed_reads_").count(), 2 * expected.len());
+                for name in expected {
+                    assert_eq!(source.matches(&format!("{name}: ")).count(), 1, "{query}");
+                    let arg = format!(", {name},");
+                    assert_eq!(
+                        calls.iter().filter(|line| line.contains(&arg)).count(),
+                        1,
+                        "{query}: {name}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn mixed_arithmetic_requires_full_reads_on_each_input() {
         let bounds = Bounds {
             credentials: 1,
@@ -156,7 +194,7 @@ mod tests {
             (
                 "ASK { <urn:s> <urn:p> ?n FILTER (?n + 1 = 4 || ?n = true) }",
                 false,
-                "332b361712089a436cc61966bfbb46c8b9c26d48ec58298aa67fad6b4140b4fa",
+                "a4ada07aeaeb7844fe3a7c161f180506bfae4dd628e7e6807f2a90c014f9c054",
             ),
             (
                 "ASK { <urn:s> <urn:p> ?n FILTER EXISTS {
@@ -164,7 +202,7 @@ mod tests {
                     FILTER (?flag = true && (?n = true || !(?n + 1 < 4)))
                 } }",
                 true,
-                "1b062fbf20c5fb2e876cadcdcd9bc925a11587d38e091332ea2def6751fb1b35",
+                "272ab5d52afa6c9c424044cfbfa5b7089201a45c3a5bfe865a7377347cee63b8",
             ),
         ] {
             let plan = lower(query, bounds).unwrap();
@@ -197,8 +235,7 @@ mod tests {
                     .collect();
                 assert_eq!(profiles["n"], READ_ALL);
                 if contextual && table == input {
-                    const READ_BOOLEAN: u32 = 1 << 5;
-                    assert_eq!(profiles["flag"], READ_BOOLEAN);
+                    assert_eq!(profiles["flag"], READ_ALL);
                 }
                 assert!(!site.identity_strings);
             }

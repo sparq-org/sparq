@@ -170,7 +170,7 @@ impl Service {
                 proof[field] = value.clone();
             }
         }
-        validate_proof(&proof, "assertionMethod")?;
+        validate_proof(&proof, "assertionMethod", true)?;
         let hash_data = self.hash_data(&vc, &proof)?;
         let signature = self.key.inner.sign(&hash_data);
         proof["proofValue"] = super::encode_proof_value(&signature).into();
@@ -239,6 +239,7 @@ impl Service {
             .as_array()
             .map_or_else(|| vec![&proofs], |a| a.iter().collect());
         let plan = proofs::Plan::new(&proofs, purpose)?;
+        let domain = options.get("domain").map(model::domains).transpose()?;
         for index in plan.order {
             let proof = proofs[index];
             let vm = string(proof, "verificationMethod")?;
@@ -251,13 +252,18 @@ impl Service {
                     )?;
                 }
             }
-            for field in ["domain", "challenge"] {
-                if let Some(value) = options.get(field) {
-                    require(
-                        proof.get(field) == Some(value),
-                        "proof does not match requested options",
-                    )?;
-                }
+            if let Some(expected) = &domain {
+                let actual = proof.get("domain").map(model::domains).transpose()?;
+                require(
+                    actual.as_ref() == Some(expected),
+                    "proof does not match requested options",
+                )?;
+            }
+            if let Some(challenge) = options.get("challenge") {
+                require(
+                    proof.get("challenge") == Some(challenge),
+                    "proof does not match requested options",
+                )?;
             }
             let key = DidKeyResolver
                 .resolve_str(vm)
@@ -295,7 +301,7 @@ impl Service {
         config["@context"] = vc["@context"].clone();
         let proof_nquads = self.canonicalize(&config)?;
         let document_nquads = self.canonicalize(vc)?;
-        Ok(super::hash_data_from_canonical(
+        Ok(super::hash_data_from_canonical::<Sha256>(
             &proof_nquads,
             &document_nquads,
         ))
@@ -304,6 +310,13 @@ impl Service {
     fn canonicalize(&self, value: &Value) -> Result<String, ApiError> {
         let mut value = value.clone();
         inline_context_documents(&mut value)?;
+        // Before anything here follows the contexts, which can make much of a small document.
+        sparq_jsonld::untrusted::check_untrusted_jsonld_with_contexts(
+            value.to_string().as_bytes(),
+            0,
+            &self.contexts.documents(),
+        )
+        .map_err(|error| ApiError::new(error.message))?;
         self.check_terms(&value, &sparq_jsonld::context::ActiveContext::new(None))?;
         let input =
             LdJson::parse(&value.to_string()).map_err(|_| ApiError::new("invalid JSON-LD"))?;
@@ -320,19 +333,24 @@ impl Service {
         let expanded = expanded.to_string();
         // sparq-jsonld's native toRdf is a stub. Convert its expanded output
         // with oxjsonld, which receives no remote contexts or network loader.
-        let quads = oxjsonld::JsonLdParser::new()
-            .for_slice(expanded.as_bytes())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| ApiError::new("JSON-LD to RDF conversion failed"))?;
-        sparq_canon::canonicalize_quads_bounded_with::<Sha256>(
+        let failed = "JSON-LD to RDF conversion failed";
+        sparq_jsonld::untrusted::check_untrusted_jsonld(expanded.as_bytes())
+            .map_err(|_| ApiError::new(failed))?;
+        let quads = sparq_jsonld::untrusted::limited(
+            expanded.len(),
+            oxjsonld::JsonLdParser::new().for_slice(expanded.as_bytes()),
+        )
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| ApiError::new(failed))?;
+        sparq_canon::canonicalize_quads_appendix_a_with::<Sha256>(
             &quads,
-            &sparq_canon::CanonicalizationLimits {
+            Some(&sparq_canon::CanonicalizationLimits {
                 max_quads: 16_384,
                 max_input_bytes: 4 * 1024 * 1024,
                 max_output_bytes: 4 * 1024 * 1024,
                 max_hndq_calls: 1_000,
                 max_permutation_steps: 10_000_000,
-            },
+            }),
         )
         .map_err(|error| ApiError::new(format!("RDFC-1.0 canonicalization failed: {error}")))
     }
@@ -541,6 +559,8 @@ fn options(request: &Value, issue: bool, purpose: &str) -> Result<Value, ApiErro
                 !issue && value == &json!(["proof"]),
                 "only the proof check is supported",
             )?;
+        } else if field == "domain" {
+            model::domains(value)?;
         } else {
             require(value.is_string(), "option must be a string")?;
             match field.as_str() {
@@ -557,7 +577,7 @@ fn options(request: &Value, issue: bool, purpose: &str) -> Result<Value, ApiErro
     Ok(options)
 }
 
-fn validate_proof(proof: &Value, purpose: &str) -> Result<(), ApiError> {
+fn validate_proof(proof: &Value, purpose: &str, issuing: bool) -> Result<(), ApiError> {
     let object = proof
         .as_object()
         .ok_or_else(|| ApiError::new("proof must be an object"))?;
@@ -599,19 +619,24 @@ fn validate_proof(proof: &Value, purpose: &str) -> Result<(), ApiError> {
         "unsupported proofPurpose",
     )?;
     let mut config = crate::ProofConfig::new(string(proof, "verificationMethod")?);
-    for field in ["created", "domain", "challenge"] {
+    for field in ["created", "challenge"] {
         if proof.get(field).is_some() {
             string(proof, field)?;
         }
+    }
+    if let Some(domain) = proof.get("domain") {
+        model::domains(domain)?;
     }
     config.created = proof
         .get("created")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    config
-        .validate()
-        .map_err(|_| ApiError::new("invalid proof options"))?;
-    Ok(())
+    if issuing {
+        crate::proof_options::check_for_issuance(&config).map(|_| ())
+    } else {
+        config.validate()
+    }
+    .map_err(|_| ApiError::new("invalid proof options"))
 }
 
 type RequestJson = Result<Json<Value>, JsonRejection>;

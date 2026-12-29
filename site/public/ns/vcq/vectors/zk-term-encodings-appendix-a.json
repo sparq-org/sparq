@@ -1,0 +1,373 @@
+{
+  "set": "Appendix A: Poseidon2 values and comparison keys (A.1, A.2)",
+  "document": "zk-term-encodings",
+  "requirements": [
+    "ENC-3",
+    "ENC-4",
+    "ENC-9",
+    "ENC-10"
+  ],
+  "description": "Vector A.1 fixes the Poseidon2 permutation pi on the zero state and the term hash of the default-graph marker; vector A.2 fixes the comparison keys of Table 5 and of the timezone cases that follow it. Field elements are 0x-prefixed big-endian hexadecimal; keys are 31 bytes in lower-case hexadecimal, class byte first.",
+  "generator": "cargo run --release --manifest-path site/scripts/vcq-vectors-gen/Cargo.toml",
+  "vectors": [
+    {
+      "id": "A.1",
+      "description": "Poseidon2 profile: pi applied to (0, 0, 0, 0), and the term hash of the default-graph marker (ENC-10).",
+      "requirements": [
+        "ENC-9",
+        "ENC-10"
+      ],
+      "input": {
+        "permutationInput": [
+          "0x0",
+          "0x0",
+          "0x0",
+          "0x0"
+        ],
+        "term": "default-graph marker"
+      },
+      "expected": {
+        "permutationOutput": [
+          "0x18dfb8dc9b82229cff974efefc8df78b1ce96d9d844236b496785c698bc6732e",
+          "0x095c230d1d37a246e8d2d5a63b165fe0fade040d442f61e25f0590e5fb76f839",
+          "0x0bb9545846e1afa4fa3c97414a60a20fc4949f537a68cceca34c5ce71e28aa59",
+          "0x18a4f34c9c6f99335ff7638b82aeed9018026618358873c982bbdde265b2ed6d"
+        ],
+        "defaultGraphTermHash": "0x14acf45f4341c42ed4a746a67fefb355e7f484690e941d3d778167a9457090aa"
+      },
+      "provenance": {
+        "expected.permutationOutput": {
+          "spec": {
+            "document": "zk-term-encodings",
+            "section": "sec-enc-vec-poseidon"
+          },
+          "fixtures": [
+            "crates/sparq-zk/src/poseidon2.rs"
+          ],
+          "generated": "enc_a1_pi_zero"
+        },
+        "expected.defaultGraphTermHash": {
+          "spec": {
+            "document": "zk-term-encodings",
+            "section": "sec-enc-vec-poseidon"
+          },
+          "fixtures": [
+            "zk/noir-query/core/src/suite_constants.nr",
+            "zk/noir-query/core/src/term_identity_tests.nr"
+          ],
+          "generated": "enc_a1_default_graph_enc"
+        }
+      }
+    },
+    {
+      "id": "A.2-1",
+      "description": "Table 5: class byte under the base and the extended key profile, with the full 31-byte keys computed by the repository code (base: the eddsa-sha256-merkle-2026 key function; extended: the extended profile with the legacy timezone reading, which does not apply to this lexical form).",
+      "requirements": [
+        "ENC-3"
+      ],
+      "input": {
+        "literal": "\"1970-01-01\"^^xsd:date",
+        "lexicalForm": "1970-01-01",
+        "datatype": "http://www.w3.org/2001/XMLSchema#date"
+      },
+      "expected": {
+        "baseClass": "0x00",
+        "extendedClass": "0x08",
+        "baseKey": "00000000000000000000000000000000000000000000000000000000000000",
+        "extendedKey": "08800000000000000000000000000000000000000000000000000000000000"
+      },
+      "provenance": {
+        "input.literal": {
+          "spec": {
+            "document": "zk-term-encodings",
+            "section": "sec-enc-vec-keys"
+          }
+        },
+        "expected.baseClass": {
+          "spec": {
+            "document": "zk-term-encodings",
+            "section": "sec-enc-vec-keys"
+          }
+        },
+        "expected.extendedClass": {
+          "spec": {
+            "document": "zk-term-encodings",
+            "section": "sec-enc-vec-keys"
+          }
+        },
+        "expected.baseKey": {
+          "generated": "enc_a2_keys[0].base"
+        },
+        "expected.extendedKey": {
+          "generated": "enc_a2_keys[0].extended_legacy"
+        }
+      }
+    },
+    {
+      "id": "A.2-2",
+      "description": "Table 5: class byte under the base and the extended key profile, with the full 31-byte keys computed by the repository code (base: the eddsa-sha256-merkle-2026 key function; extended: the extended profile with the legacy timezone reading, which does not apply to this lexical form).",
+      "requirements": [
+        "ENC-3"
+      ],
+      "input": {
+        "literal": "\"1970-01-01Z\"^^xsd:date",
+        "lexicalForm": "1970-01-01Z",
+        "datatype": "http://www.w3.org/2001/XMLSchema#date"
+      },
+      "expected": {
+        "baseClass": "0x00",
+        "extendedClass": "0x7F",
+        "baseKey": "00000000000000000000000000000000000000000000000000000000000000",
+        "extendedKey": "7f000000000000000000000000000000000000000000000000000000000000"
+      },
+      "provenance": {
+        "input.literal": {
+          "spec": {
+            "document": "zk-term-encodings",
+            "section": "sec-enc-vec-keys"
+          }
+        },
+        "expected.baseClass": {
+          "spec": {
+            "document": "zk-term-encodings",
+            "section": "sec-enc-vec-keys"
+          }
+        },
+        "expected.extendedClass": {
+          "spec": {
+            "document": "zk-term-encodings",
+            "section": "sec-enc-vec-keys"
+          }
+        },
+        "expected.baseKey": {
+          "generated": "enc_a2_keys[1].base"
+        },
+        "expected.extendedKey": {
+          "generated": "enc_a2_keys[1].extended_legacy"
+        }
+      }
+    },
+    {
+      "id": "A.2-3",
+      "description": "Table 5: class byte under the base and the extended key profile, with the full 31-byte keys computed by the repository code (base: the eddsa-sha256-merkle-2026 key function; extended: the extended profile with the legacy timezone reading, which does not apply to this lexical form).",
+      "requirements": [
+        "ENC-3"
+      ],
+      "input": {
+        "literal": "\"255\"^^xsd:unsignedByte",
+        "lexicalForm": "255",
+        "datatype": "http://www.w3.org/2001/XMLSchema#unsignedByte"
+      },
+      "expected": {
+        "baseClass": "0x00",
+        "extendedClass": "0x01",
+        "baseKey": "00000000000000000000000000000000000000000000000000000000000000",
+        "extendedKey": "018000000000000000000000000000000000000000000dd2d5fcf3bc9c0000"
+      },
+      "provenance": {
+        "input.literal": {
+          "spec": {
+            "document": "zk-term-encodings",
+            "section": "sec-enc-vec-keys"
+          }
+        },
+        "expected.baseClass": {
+          "spec": {
+            "document": "zk-term-encodings",
+            "section": "sec-enc-vec-keys"
+          }
+        },
+        "expected.extendedClass": {
+          "spec": {
+            "document": "zk-term-encodings",
+            "section": "sec-enc-vec-keys"
+          }
+        },
+        "expected.baseKey": {
+          "generated": "enc_a2_keys[2].base"
+        },
+        "expected.extendedKey": {
+          "generated": "enc_a2_keys[2].extended_legacy"
+        }
+      }
+    },
+    {
+      "id": "A.2-4",
+      "description": "Table 5: class byte under the base and the extended key profile, with the full 31-byte keys computed by the repository code (base: the eddsa-sha256-merkle-2026 key function; extended: the extended profile with the legacy timezone reading, which does not apply to this lexical form).",
+      "requirements": [
+        "ENC-3"
+      ],
+      "input": {
+        "literal": "\"256\"^^xsd:unsignedByte",
+        "lexicalForm": "256",
+        "datatype": "http://www.w3.org/2001/XMLSchema#unsignedByte"
+      },
+      "expected": {
+        "baseClass": "0x00",
+        "extendedClass": "0x00",
+        "baseKey": "00000000000000000000000000000000000000000000000000000000000000",
+        "extendedKey": "00000000000000000000000000000000000000000000000000000000000000"
+      },
+      "provenance": {
+        "input.literal": {
+          "spec": {
+            "document": "zk-term-encodings",
+            "section": "sec-enc-vec-keys"
+          }
+        },
+        "expected.baseClass": {
+          "spec": {
+            "document": "zk-term-encodings",
+            "section": "sec-enc-vec-keys"
+          }
+        },
+        "expected.extendedClass": {
+          "spec": {
+            "document": "zk-term-encodings",
+            "section": "sec-enc-vec-keys"
+          }
+        },
+        "expected.baseKey": {
+          "generated": "enc_a2_keys[3].base"
+        },
+        "expected.extendedKey": {
+          "generated": "enc_a2_keys[3].extended_legacy"
+        }
+      }
+    },
+    {
+      "id": "A.2-5",
+      "description": "Legacy timezone reading (ENC-4): class 0x03 with a payload that begins 80 00 00 dd 99 78 c0 40; under the timezone grammar of XML Schema 1.1 the lexical form is invalid and the key is all zero with class 0x00. The full key under the legacy reading is computed by the repository code; the key under the XML Schema reading is the specification's statement alone (the repository exposes that key function only inside its crate).",
+      "requirements": [
+        "ENC-3",
+        "ENC-4"
+      ],
+      "input": {
+        "literal": "\"2000-02-29T00:00:00Z05:30\"^^xsd:dateTime",
+        "lexicalForm": "2000-02-29T00:00:00Z05:30",
+        "datatype": "http://www.w3.org/2001/XMLSchema#dateTime"
+      },
+      "expected": {
+        "legacyClass": "0x03",
+        "legacyPayloadPrefix": "800000dd9978c040",
+        "xsdReadingClass": "0x00",
+        "legacyKey": "03800000dd9978c04000000000000000000000000000000000000000000000"
+      },
+      "provenance": {
+        "input.literal": {
+          "spec": {
+            "document": "zk-term-encodings",
+            "section": "sec-enc-vec-keys"
+          }
+        },
+        "expected.legacyClass": {
+          "spec": {
+            "document": "zk-term-encodings",
+            "section": "sec-enc-vec-keys"
+          }
+        },
+        "expected.legacyPayloadPrefix": {
+          "spec": {
+            "document": "zk-term-encodings",
+            "section": "sec-enc-vec-keys"
+          }
+        },
+        "expected.xsdReadingClass": {
+          "spec": {
+            "document": "zk-term-encodings",
+            "section": "sec-enc-vec-keys"
+          }
+        },
+        "expected.legacyKey": {
+          "generated": "enc_a2_keys[4].extended_legacy"
+        }
+      }
+    },
+    {
+      "id": "A.2-6",
+      "description": "Invalid calendar date: class 0x00 under both timezone readings.",
+      "requirements": [
+        "ENC-3",
+        "ENC-4"
+      ],
+      "input": {
+        "literal": "\"2001-02-29T00:00:00Z05:30\"^^xsd:dateTime",
+        "lexicalForm": "2001-02-29T00:00:00Z05:30",
+        "datatype": "http://www.w3.org/2001/XMLSchema#dateTime"
+      },
+      "expected": {
+        "legacyClass": "0x00",
+        "xsdReadingClass": "0x00",
+        "legacyKey": "00000000000000000000000000000000000000000000000000000000000000"
+      },
+      "provenance": {
+        "input.literal": {
+          "spec": {
+            "document": "zk-term-encodings",
+            "section": "sec-enc-vec-keys"
+          }
+        },
+        "expected.legacyClass": {
+          "spec": {
+            "document": "zk-term-encodings",
+            "section": "sec-enc-vec-keys"
+          }
+        },
+        "expected.xsdReadingClass": {
+          "spec": {
+            "document": "zk-term-encodings",
+            "section": "sec-enc-vec-keys"
+          }
+        },
+        "expected.legacyKey": {
+          "generated": "enc_a2_keys[5].extended_legacy"
+        }
+      }
+    },
+    {
+      "id": "A.2-7",
+      "description": "Class by member: schnorr-poseidon2-merkle-2026 (extended profile, legacy reading) gives 0x7F; eddsa-sha256-merkle-2026 and mldsa44-sha256-merkle-2026 give the all-zero key of the base profile; eddsa-sha256-merkle-salted-2026, lms-poseidon2-merkle-2026 and schnorr-poseidon2-merkle-pos-2026 give class 0x00 (invalid under the XML Schema 1.1 timezone grammar). Full keys for the first two groups computed by the repository code.",
+      "requirements": [
+        "ENC-3",
+        "ENC-4"
+      ],
+      "input": {
+        "literal": "\"1970-01-01Z05:30\"^^xsd:date",
+        "lexicalForm": "1970-01-01Z05:30",
+        "datatype": "http://www.w3.org/2001/XMLSchema#date"
+      },
+      "expected": {
+        "classByMember": {
+          "schnorr-poseidon2-merkle-2026": "0x7F",
+          "eddsa-sha256-merkle-2026": "0x00",
+          "mldsa44-sha256-merkle-2026": "0x00",
+          "eddsa-sha256-merkle-salted-2026": "0x00",
+          "lms-poseidon2-merkle-2026": "0x00",
+          "schnorr-poseidon2-merkle-pos-2026": "0x00"
+        },
+        "baseKey": "00000000000000000000000000000000000000000000000000000000000000",
+        "legacyExtendedKey": "7f000000000000000000000000000000000000000000000000000000000000"
+      },
+      "provenance": {
+        "input.literal": {
+          "spec": {
+            "document": "zk-term-encodings",
+            "section": "sec-enc-vec-keys"
+          }
+        },
+        "expected.classByMember": {
+          "spec": {
+            "document": "zk-term-encodings",
+            "section": "sec-enc-vec-keys"
+          }
+        },
+        "expected.baseKey": {
+          "generated": "enc_a2_keys[6].base"
+        },
+        "expected.legacyExtendedKey": {
+          "generated": "enc_a2_keys[6].extended_legacy"
+        }
+      }
+    }
+  ]
+}

@@ -30,14 +30,17 @@ pub struct EnclaveRequest {
 #[serde(deny_unknown_fields)]
 pub enum EnclaveResponse {
     Presentation {
-        statement: Statement,
+        /// Boxed: the journal dwarfs the rejection variant.
+        statement: Box<Statement>,
         proof: TeeProof,
     },
     Rejected(String),
 }
 
-/// Produces an attestation document over `user_data` and `nonce`: the Nitro
-/// Secure Module inside an enclave, or a test double.
+/// Produces evidence over `user_data` (the statement digest) and `nonce` (the
+/// request nonce): the Nitro Secure Module inside an enclave, the Confidential
+/// Space launcher ([`crate::confidential_space::TokenAttester`]), or a test
+/// double.
 pub trait Attester {
     fn attest(&mut self, user_data: &[u8; 32], nonce: &[u8; 32]) -> Result<Vec<u8>, Rejected>;
 }
@@ -50,20 +53,62 @@ pub fn handle(message: &[u8], attester: &mut impl Attester) -> EnclaveResponse {
         Ok(request) => request,
         Err(_) => return EnclaveResponse::Rejected("malformed enclave request".into()),
     };
-    let result = sparq_vcq_disclosed::present(&request.request, request.credentials, request.salt)
-        .and_then(|(statement, _)| {
-            let attestation =
-                attester.attest(&statement_digest(&statement), &request.request.nonce)?;
+    let result =
+        evaluate(&request.request, request.credentials, request.salt).and_then(|statement| {
+            let proof = attest(PLATFORM, &request.request, &statement, attester)?;
             Ok(EnclaveResponse::Presentation {
-                statement,
-                proof: TeeProof {
-                    version: METHOD_VERSION,
-                    platform: PLATFORM.into(),
-                    attestation,
-                },
+                statement: Box::new(statement),
+                proof,
             })
         });
     result.unwrap_or_else(|Rejected(reason)| EnclaveResponse::Rejected(reason.into()))
+}
+
+/// Evaluates `request` over `credentials` with the same admission checks and
+/// relation as `disclosed-reevaluation`; every platform runs this unchanged.
+///
+/// # Errors
+/// Whatever `disclosed-reevaluation` rejects.
+pub fn evaluate(
+    request: &Request,
+    credentials: Vec<SignedCredential>,
+    salt: [u8; 32],
+) -> Result<Statement, Rejected> {
+    sparq_vcq_disclosed::evaluate_private(request, credentials, salt)
+}
+
+/// Asks `attester` for evidence over the [statement digest](statement_digest)
+/// of `statement` and `request.nonce`, and wraps it as a `platform` proof.
+///
+/// # Errors
+/// The attester's refusal.
+pub fn attest(
+    platform: &str,
+    request: &Request,
+    statement: &Statement,
+    attester: &mut impl Attester,
+) -> Result<TeeProof, Rejected> {
+    let attestation = attester.attest(&statement_digest(statement), &request.nonce)?;
+    Ok(TeeProof {
+        version: METHOD_VERSION,
+        platform: platform.into(),
+        attestation,
+    })
+}
+
+/// Draws a fresh commitment salt from the operating system's random number
+/// generator. A holder draws one for each presentation, so the dataset
+/// commitment reveals nothing about credentials it has committed to before.
+///
+/// # Errors
+/// The operating system has no randomness to give.
+pub fn draw_salt() -> Result<[u8; 32], Rejected> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut salt = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut salt)
+        .map_err(|_| Rejected("no operating-system randomness for the salt"))?;
+    Ok(salt)
 }
 
 /// Writes one length-prefixed message.

@@ -102,6 +102,17 @@ fn invalid_keys_are_refused_by_every_operation_before_creating_paths() {
 }
 
 #[test]
+fn exists_rejects_a_directory_in_place_of_a_pooled_blob() {
+    let dir = Directory::new();
+    let store = dir.open();
+    fs::create_dir_all(dir.0.join("pool/fe").join(POOLED)).unwrap();
+    assert_eq!(
+        store.exists(POOLED).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+}
+
+#[test]
 fn layout_reopen_and_delete() {
     let dir = Directory::new();
     let store = dir.open();

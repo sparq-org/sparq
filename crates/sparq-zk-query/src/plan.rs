@@ -45,6 +45,26 @@ pub enum Expr {
     },
 }
 
+impl Expr {
+    pub(crate) fn visit_variables(&self, visit: &mut impl FnMut(Var)) {
+        match self {
+            Self::Term(Slot::Variable(v)) => visit(*v),
+            Self::Term(Slot::Parameter(_)) => (),
+            Self::Compare(_, a, b) | Self::And(a, b) | Self::Or(a, b) => {
+                a.visit_variables(visit);
+                b.visit_variables(visit);
+            }
+            Self::Not(a) | Self::InList { value: a, .. } => a.visit_variables(visit),
+            Self::In(a, list) => {
+                a.visit_variables(visit);
+                for b in list {
+                    b.visit_variables(visit);
+                }
+            }
+        }
+    }
+}
+
 /// The datatype family the generator reads from a public term constant in an expression.
 /// Two constants of one class generate the same program; this is the only parameter
 /// property in the hash.
@@ -113,7 +133,7 @@ pub enum Parameter {
 }
 
 /// Every operator produces lexicographically ordered term encodings in schema order.
-/// Equal rows retain multiplicity unless the operator is explicitly DISTINCT.
+/// Ordering preserves multiplicity for bag-valued operators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CanonicalOrder {
     TermEncoding,
@@ -172,6 +192,7 @@ pub struct Node {
 pub enum ResultForm {
     Select,
     Ask,
+    Construct,
 }
 
 /// Status entries checked per credential when the status consumer is selected.
@@ -224,6 +245,63 @@ impl EnvelopeFeatures {
     }
 }
 
+/// Issuer suite member the canonical program authenticates. The default
+/// Baby Jubjub member keeps its exact plan encoding and verification key; the
+/// other members are opt-in and change the plan hash.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IssuerSuite {
+    /// `schnorr-poseidon2-merkle-2026` with a Baby Jubjub holder signature.
+    #[default]
+    Schnorr,
+    /// `lms-poseidon2-merkle-2026`: hash-based issuer signature verified in
+    /// the proof, hash-preimage holder key.
+    HashBased,
+    /// `mldsa44-poseidon2-merkle-2026`: ML-DSA-44 issuer signature verified by
+    /// the verifier over a released message, hash-preimage holder key.
+    MlDsa44,
+}
+impl IssuerSuite {
+    /// Cryptosuite name, also the plan-encoding tag of an opt-in member.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Schnorr => "schnorr-poseidon2-merkle-2026",
+            Self::HashBased => sparq_merkle_suite::hbs::LMS_POSEIDON2_MERKLE_2026,
+            Self::MlDsa44 => sparq_merkle_suite::mldsa::MLDSA44_POSEIDON2_MERKLE_2026,
+        }
+    }
+    /// Members whose holder key is a hash preimage rather than a signing key.
+    pub fn post_quantum(self) -> bool {
+        self != Self::Schnorr
+    }
+}
+
+/// The hash of the salted dataset commitment. SHA-256 is the registered default.
+/// Poseidon2 reuses the suite's permutation and tag style and needs the direct ACIR
+/// backend. The choice is circuit structure and statement encoding, so it is in the plan.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CommitmentHash {
+    #[default]
+    Sha256,
+    Poseidon2,
+}
+
+impl CommitmentHash {
+    /// The stored request parameter value.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Sha256 => "sha256",
+            Self::Poseidon2 => "poseidon2",
+        }
+    }
+    /// Commit to the ordered message words with the presentation salt.
+    pub fn commit(self, messages: &[[u8; 32]], salt: [u8; 32]) -> Result<[u8; 32], crate::Error> {
+        match self {
+            Self::Sha256 => Ok(crate::credential::commit_messages(messages, salt)),
+            Self::Poseidon2 => crate::credential::poseidon2_commitment(messages, salt),
+        }
+    }
+}
+
 /// A plan is constructed only by lowering, with topologically ordered nodes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -231,12 +309,16 @@ pub struct Plan {
     pub(crate) capacity: Capacity,
     pub(crate) opening_profile: OpeningProfile,
     pub(crate) envelope_features: EnvelopeFeatures,
+    pub(crate) issuer_suite: IssuerSuite,
+    pub(crate) commitment_hash: CommitmentHash,
     pub(crate) credential_quad_bounds: Vec<u32>,
     pub(crate) nodes: Vec<Node>,
     pub(crate) parameters: Vec<Parameter>,
     pub(crate) variable_names: Vec<String>,
     pub(crate) result: NodeId,
     pub(crate) form: ResultForm,
+    pub(crate) template: Vec<[crate::construct::Slot; 3]>,
+    pub(crate) disclosure: crate::disclosure::Disclosure,
 }
 
 impl Plan {
@@ -249,6 +331,15 @@ impl Plan {
         self.envelope_features
     }
 
+    /// Select an opt-in issuer suite member before deriving the plan hash or key.
+    pub fn with_issuer_suite(mut self, suite: IssuerSuite) -> Self {
+        self.issuer_suite = suite;
+        self
+    }
+    pub fn issuer_suite(&self) -> IssuerSuite {
+        self.issuer_suite
+    }
+
     /// Choose opening bounds from the verifier's request, independently of witnesses.
     pub fn with_opening_profile(mut self, profile: OpeningProfile) -> Self {
         self.opening_profile = profile;
@@ -256,6 +347,14 @@ impl Plan {
     }
     pub fn opening_profile(&self) -> OpeningProfile {
         self.opening_profile
+    }
+    /// Choose the dataset commitment hash before deriving the plan hash or key.
+    pub fn with_commitment_hash(mut self, hash: CommitmentHash) -> Self {
+        self.commitment_hash = hash;
+        self
+    }
+    pub fn commitment_hash(&self) -> CommitmentHash {
+        self.commitment_hash
     }
     /// Refine public per-credential bounds without using private cardinalities.
     pub fn with_credential_quad_bounds(mut self, bounds: &[u32]) -> Result<Self, crate::Error> {
@@ -329,6 +428,18 @@ impl Plan {
         &self.nodes[self.result as usize].output
     }
 
+    pub(crate) fn supports_bucket_bound_check(&self) -> bool {
+        self.bounds.rows_per_table == self.capacity.rows_per_table && self.has_uniform_row_bucket()
+    }
+
+    fn has_uniform_row_bucket(&self) -> bool {
+        !crate::credential_graphs::is_profile(self)
+            && self
+                .nodes
+                .iter()
+                .all(|n| n.output.capacity == self.capacity.rows_per_table)
+    }
+
     /// The canonical-envelope encoding: [`Self::canonical_bytes_for`] in production mode.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         self.canonical_bytes_for(GenerationMode::CanonicalEnvelope)
@@ -340,7 +451,31 @@ impl Plan {
     /// the classes of public list members or pattern constants, which the generator never
     /// reads.
     pub fn canonical_bytes_for(&self, mode: GenerationMode) -> Vec<u8> {
-        let mut w = Encoding(b"sparq.noir-query.plan\0\x06".to_vec(), &self.parameters);
+        let d = &self.disclosure;
+        // Preserve the exact version-six bytes for unaffected requests.
+        let mut w = Encoding(b"sparq.noir-query.plan\0".to_vec(), &self.parameters);
+        if *d == Default::default() {
+            w.u8(6);
+        } else {
+            w.u8(7);
+            w.u8(u8::from(d.distinct));
+            w.u8(u8::from(d.folded));
+            w.len(d.order.len());
+            for key in &d.order {
+                w.len(key.column);
+                w.u8(u8::from(key.descending));
+            }
+            w.len(d.projection.len());
+            for &v in &d.projection {
+                w.u32(v);
+            }
+            w.len(d.bindings.len());
+            for op in &d.bindings {
+                let bytes = op.canonical_bytes(&self.parameters);
+                w.len(bytes.len());
+                w.0.extend(bytes);
+            }
+        }
         w.u8(mode as u8);
         for n in [
             self.capacity.credentials,
@@ -364,6 +499,19 @@ impl Plan {
         ] {
             w.u32(capacity);
         }
+        if let Some(bytes) = self.opening_profile.ecdsa_bounds() {
+            w.0.extend(b"ecdsa-rdfc-2019");
+            w.u32(bytes.document_bytes);
+            w.u32(bytes.config_bytes);
+        }
+        // Absent for SHA-256, which keeps the bytes of every earlier plan.
+        if self.commitment_hash == CommitmentHash::Poseidon2 {
+            w.0.extend(b"poseidon2-commitment");
+        }
+        if self.issuer_suite.post_quantum() {
+            // Absent for the default member, whose encoding is unchanged.
+            w.0.extend(self.issuer_suite.name().as_bytes());
+        }
         w.u32(crate::credential::ISSUER_DEPTH);
         w.u8(self.envelope_features.mask());
         if self.envelope_features.status {
@@ -372,7 +520,20 @@ impl Plan {
         w.u8(match self.form {
             ResultForm::Select => 0,
             ResultForm::Ask => 1,
+            ResultForm::Construct => 2,
         });
+        if self.form == ResultForm::Construct {
+            w.len(self.template.len());
+            for slot in self.template.iter().flatten() {
+                let (tag, index) = match *slot {
+                    crate::construct::Slot::Column(i) => (0, i),
+                    crate::construct::Slot::Constant(i) => (1, i),
+                    crate::construct::Slot::Blank(i) => (2, i),
+                };
+                w.u8(tag);
+                w.u32(index);
+            }
+        }
         w.u32(self.result);
         w.len(self.parameters.len());
         for p in &self.parameters {
@@ -451,6 +612,13 @@ impl Plan {
                     }
                 }
             }
+        }
+        // Uniform buckets previously shared an identity even when their
+        // public ceilings selected different bound checks. Keep the exact
+        // bucket identity, and tag the independent check for uniform buckets.
+        // Heterogeneous buckets and credential profiles already imply it.
+        if self.has_uniform_row_bucket() && !self.supports_bucket_bound_check() {
+            w.u8(1);
         }
         w.0
     }
@@ -551,7 +719,7 @@ impl Encoding<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{lower::lower, Error};
+    use crate::{lower::lower, plan_closed::with_row_bounds, Error};
 
     #[test]
     fn check_credential_counts_enforces_each_slots_public_bound() {
@@ -571,5 +739,82 @@ mod tests {
             plan.check_credential_counts(&[3, 4]),
             Err(Error::Capacity(reason)) if reason == "per-credential quad count"
         ));
+    }
+    #[test]
+    fn poseidon2_commitment_is_a_separate_plan_and_commitment() {
+        use sparq_merkle_suite::{poseidon::field_bytes, Fr};
+        let plan = lower(
+            "ASK { ?s <urn:p> ?o }",
+            Bounds {
+                credentials: 2,
+                quads_per_credential: 4,
+                rows_per_table: 2,
+            },
+        )
+        .unwrap();
+        // The default encoding gains no bytes, so earlier plan hashes stay fixed.
+        let explicit = plan.clone().with_commitment_hash(CommitmentHash::Sha256);
+        assert_eq!(explicit.canonical_bytes(), plan.canonical_bytes());
+        let poseidon2 = plan.clone().with_commitment_hash(CommitmentHash::Poseidon2);
+        assert_ne!(poseidon2.hash(), plan.hash());
+
+        let salt = [9; 32];
+        let messages = [Fr::from(5u64), -Fr::from(1u64)].map(field_bytes);
+        let sha = CommitmentHash::Sha256.commit(&messages, salt).unwrap();
+        assert_eq!(sha, crate::credential::commit_messages(&messages, salt));
+        let p2 = CommitmentHash::Poseidon2.commit(&messages, salt).unwrap();
+        assert_ne!(p2, sha);
+        let salt_word =
+            Fr::from(u128::from_be_bytes([9; 16])) * Fr::from(1u128 << 64) * Fr::from(1u128 << 64)
+                + Fr::from(u128::from_be_bytes([9; 16]));
+        let domain = Fr::from(crate::credential::POSEIDON2_DATASET_DOMAIN);
+        let expected =
+            sparq_zk::poseidon2::hash(&[domain, salt_word, Fr::from(5u64), -Fr::from(1u64)]);
+        assert_eq!(p2, field_bytes(expected));
+        // The leading domain separates the commitment from the suite's own hashes.
+        for other in [
+            sparq_merkle_suite::poseidon::QUAD_DOMAIN,
+            sparq_merkle_suite::poseidon::MESSAGE_DOMAIN,
+            sparq_merkle_suite::poseidon::NODE_DOMAIN,
+        ] {
+            assert_ne!(Fr::from(other), domain);
+        }
+        // Each message count has its own sponge length, and words must be canonical.
+        assert_ne!(
+            CommitmentHash::Poseidon2
+                .commit(&messages[..1], salt)
+                .unwrap(),
+            CommitmentHash::Poseidon2
+                .commit(&[messages[0], field_bytes(Fr::from(0u64))], salt)
+                .unwrap()
+        );
+        assert!(CommitmentHash::Poseidon2
+            .commit(&[[0xff; 32]], salt)
+            .is_err());
+    }
+
+    #[test]
+    fn supports_bucket_bound_check_requires_an_exact_uniform_bucket() {
+        let bounds = |rows_per_table| Bounds {
+            credentials: 1,
+            quads_per_credential: 4,
+            rows_per_table,
+        };
+        let query = "SELECT ?s { ?s <urn:p> ?o }";
+        for (ceiling, expected) in [(1, false), (2, true), (3, false), (4, true), (8, true)] {
+            let plan = lower(query, bounds(ceiling)).unwrap();
+            assert_eq!(plan.supports_bucket_bound_check(), expected, "{ceiling}");
+        }
+        let plan = lower(query, bounds(4)).unwrap();
+        let mut rows = vec![4; plan.nodes().len()];
+        rows[0] = 2;
+        let heterogeneous = with_row_bounds(plan.clone(), bounds(4), &rows).unwrap();
+        assert!(!heterogeneous.supports_bucket_bound_check());
+        rows.fill(4);
+        let independent = with_row_bounds(plan, bounds(8), &rows).unwrap();
+        assert!(!independent.supports_bucket_bound_check());
+        assert!(!crate::credential_graphs::lower(query, bounds(4))
+            .unwrap()
+            .supports_bucket_bound_check());
     }
 }

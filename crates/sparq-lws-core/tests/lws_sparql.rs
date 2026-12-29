@@ -409,6 +409,38 @@ async fn query_dataset_contains_live_resources_only_with_versions_and_trash_enab
 }
 
 #[tokio::test]
+async fn form_post_requires_an_absent_or_empty_uri_query() {
+    let h = Harness::new(|_| {}).await;
+    let post = async |suffix: &str| {
+        h.call(
+            OWNER,
+            CLIENT,
+            "POST",
+            &format!("{PATH}{suffix}"),
+            &[("content-type", "application/x-www-form-urlencoded")],
+            "query=ASK+%7B%7D",
+        )
+        .await
+    };
+    for suffix in ["", "?"] {
+        let response = post(suffix).await;
+        assert_eq!(response.status(), StatusCode::OK, "{PATH}{suffix}");
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/sparql-results+json"
+        );
+        assert_eq!(body_json(response).await["boolean"], true, "{PATH}{suffix}");
+    }
+    let response = post("?ignored=1").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/problem+json"
+    );
+    assert_eq!(body_json(response).await["status"], 400);
+}
+
+#[tokio::test]
 async fn default_union_protocol_datasets_and_serialization_use_the_visible_view() {
     let h = Harness::new(|_| {}).await;
     h.seed().await;

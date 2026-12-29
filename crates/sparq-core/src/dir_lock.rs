@@ -949,6 +949,20 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    #[test]
+    fn is_shared_reports_the_acquired_lock_mode() {
+        let root = scratch("mode");
+        let dir = root.join("g");
+        std::fs::create_dir(&dir).unwrap();
+        let location = LockLocation::sibling_of(&dir).unwrap();
+        for shared in [false, true] {
+            let held = DirLock::acquire_outside(location.clone(), &dir, shared, true).unwrap();
+            held.lock_inside().unwrap();
+            assert_eq!(held.is_shared(), shared);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// A trailing slash, a `..` detour and a symbolic link name one lock.
     #[test]
     fn aliases_of_a_directory_share_its_lock() {
@@ -1026,6 +1040,14 @@ mod tests {
                 .unwrap()
                 .join(&name)
         );
+    }
+
+    #[test]
+    fn staging_lock_beside_a_bare_name_uses_the_canonical_working_directory() {
+        let name = format!("sparq-stage-{}.compact-new", std::process::id());
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let location = LockLocation::beside_entry(Path::new(&name)).unwrap();
+        assert_eq!(location.path(), cwd.join(format!("{name}.lock")));
     }
 
     /// Root paths select an inside-only namespace without opening files in the host root.

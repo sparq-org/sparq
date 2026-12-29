@@ -36,7 +36,7 @@ permissions:
 - **Verify:** `gh attestation verify sparq-cli-vX.Y.Z-x64-v3.tar.gz --repo sparq-org/sparq`
   (succeeds only if the artifact's digest matches a signed attestation from this repo's
   release workflow).
-- **Hosted platform (SL-B2-a):** `runs-on:` is GitHub-hosted (`ubuntu-latest`, `macos-14`,
+- **Hosted platform (SL-B2-a):** `runs-on:` is GitHub-hosted (`ubuntu-latest`, `macos-15`,
   `macos-15-intel`, `ubuntu-24.04-arm`, `windows-latest`) across the matrix — no self-hosted
   runners.
 
@@ -112,7 +112,7 @@ permissions: { contents: read, packages: write, id-token: write, attestations: w
 - **Cargo.lock checked in:** `git ls-files Cargo.lock` → tracked; every release/dist/Docker
   build uses `--locked`.
 - **SHA-pinned base images:** `Dockerfile` — `FROM rust:1.88-slim-bookworm@sha256:38bc5a86…`
-  (builder) and `FROM gcr.io/distroless/cc-debian12:nonroot@sha256:b0ae8e98…` (runtime).
+  (builder) and `FROM gcr.io/distroless/cc-debian13:nonroot@sha256:14722696…` (runtime).
 - **SHA-pinned actions:** every `uses:` across `.github/workflows/*.yml` is a full commit SHA
   with a `# vX.Y.Z` Dependabot-tracked trailer (release/supply-chain/scorecard quoted above).
 - **Verify:** `grep -rn "uses: .*@[a-f0-9]\{40\}" .github/workflows/` shows SHA pins; a bare

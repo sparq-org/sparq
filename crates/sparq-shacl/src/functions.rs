@@ -1,5 +1,6 @@
 //! Query-local SHACL function definitions and processing failures.
 use crate::model::sh;
+use crate::report::SeverityPolicy;
 use crate::view::GraphView;
 use oxrdf::{NamedNode, Term};
 use sparq_core::Graph;
@@ -12,6 +13,7 @@ const SHNEX: &str = "http://www.w3.org/ns/shacl-node-expr#";
 
 struct Context {
     source: Arc<Graph>,
+    severity: SeverityPolicy,
     graph_name: Term,
     messages: rustc_hash::FxHashMap<Term, Vec<Term>>,
     data: Option<Arc<Graph>>,
@@ -24,7 +26,7 @@ thread_local! {
     static BINDING_TOKEN: String = oxrdf::BlankNode::default().as_str().to_string();
     static FUNCTION_DEPTH: Cell<usize> = const { Cell::new(0) };
     static CONTEXT: RefCell<Vec<Arc<Context>>> = const { RefCell::new(Vec::new()) };
-    static FAILURE_SCOPES: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+    static FAILURE_SCOPES: RefCell<Vec<Vec<Term>>> = const { RefCell::new(Vec::new()) };
     #[cfg(test)]
     static BUILD_COUNTS: Cell<[u64; 4]> = const { Cell::new([0; 4]) };
 }
@@ -67,6 +69,7 @@ fn with_context<T>(context: &Arc<Context>, f: impl FnOnce() -> T) -> T {
 pub(crate) fn with_validation<T>(
     data: &Graph,
     source: &Graph,
+    severity: SeverityPolicy,
     f: impl FnOnce() -> T,
 ) -> (T, Vec<Term>) {
     let source = Arc::new(source.fork());
@@ -78,6 +81,7 @@ pub(crate) fn with_validation<T>(
     }
     let context = Arc::new(Context {
         source,
+        severity,
         messages,
         graph_name: oxrdf::BlankNode::default().into(),
         data: (!functions.is_empty()).then(|| Arc::new(fork_data(data))),
@@ -97,8 +101,8 @@ pub(crate) fn with_validation<T>(
 
 pub(crate) fn record_failure(node: &Term) {
     let captured = FAILURE_SCOPES.with(|scopes| {
-        if let Some(failed) = scopes.borrow_mut().last_mut() {
-            *failed = true;
+        if let Some(failures) = scopes.borrow_mut().last_mut() {
+            failures.push(node.clone());
             true
         } else {
             false
@@ -113,7 +117,22 @@ pub(crate) fn record_failure(node: &Term) {
     }
 }
 
-pub(crate) fn check_failures<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+// Count only failures visible to this evaluator. Nested expression scopes may
+// consume their failures before returning to the enclosing validation.
+pub(crate) fn failure_count() -> usize {
+    FAILURE_SCOPES
+        .with(|scopes| scopes.borrow().last().map(Vec::len))
+        .unwrap_or_else(|| {
+            CONTEXT.with(|contexts| {
+                contexts
+                    .borrow()
+                    .last()
+                    .map_or(0, |ctx| ctx.failures.lock().unwrap().len())
+            })
+        })
+}
+
+pub(crate) fn capture_failures<T>(f: impl FnOnce() -> T) -> (T, Vec<Term>) {
     struct Guard;
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -122,13 +141,20 @@ pub(crate) fn check_failures<T>(f: impl FnOnce() -> T) -> Result<T, String> {
             });
         }
     }
-    FAILURE_SCOPES.with(|scopes| scopes.borrow_mut().push(false));
+    FAILURE_SCOPES.with(|scopes| scopes.borrow_mut().push(Vec::new()));
     let _guard = Guard;
     let result = f();
-    if FAILURE_SCOPES.with(|scopes| *scopes.borrow().last().unwrap()) {
-        Err("Shape validation failed".into())
-    } else {
+    let failures =
+        FAILURE_SCOPES.with(|scopes| std::mem::take(scopes.borrow_mut().last_mut().unwrap()));
+    (result, failures)
+}
+
+pub(crate) fn check_failures<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    let (result, failures) = capture_failures(f);
+    if failures.is_empty() {
         Ok(result)
+    } else {
+        Err("Shape validation failed".into())
     }
 }
 
@@ -258,8 +284,14 @@ fn build_registry(context: Option<&Arc<Context>>, functions: Vec<Term>) -> Funct
                         Arc::new(crate::ShapesModel::parse(&context.source))
                     });
                     let parsed = parsed_body.get_or_init(|| crate::node_expr::parse_node_expr(&shapes, model, &body));
-                    crate::node_expr::eval_function_body(model, context.data.as_ref().unwrap(),
-                        parsed.as_ref().ok_or("Invalid function body")?, &function, args)
+                    crate::node_expr::eval_function_body(
+                        model,
+                        context.data.as_ref().unwrap(),
+                        parsed.as_ref().ok_or("Invalid function body")?,
+                        &function,
+                        args,
+                        context.severity,
+                    )
                 })?;
                 match result.as_slice() {
                     [one] => Ok(one.clone()),
@@ -304,7 +336,7 @@ mod tests {
     fn nested_expression_failures_can_be_handled_without_changing_validation_failures() {
         let data = Graph::new();
         let node = NamedNode::new_unchecked("urn:failure").into();
-        let (_, failures) = with_validation(&data, &data, || {
+        let (_, failures) = with_validation(&data, &data, SeverityPolicy::Shacl12, || {
             record_failure(&node);
             assert_eq!(check_failures(|| 7).unwrap(), 7);
             assert!(check_failures(|| record_failure(&node)).is_err());

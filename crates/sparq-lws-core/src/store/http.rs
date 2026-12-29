@@ -193,7 +193,12 @@ pub struct HttpSparqClient {
     /// Fences writes from earlier processes. Clones and service instances using this client in
     /// the same process share the active epoch; it is not an instance ownership mechanism.
     epoch: Arc<AtomicU64>,
+    #[cfg(all(test, feature = "embedded-sparq"))]
+    test_exchange: Option<Arc<TestExchange>>,
 }
+
+#[cfg(all(test, feature = "embedded-sparq"))]
+type TestExchange = dyn Fn(&str, &[u8]) -> Result<(Bytes, String), SparqHttpError> + Send + Sync;
 
 impl HttpSparqClient {
     /// Build a client targeting `endpoint` (the SPARQ `/sparql` URL, e.g.
@@ -217,6 +222,8 @@ impl HttpSparqClient {
             lifecycle: Default::default(),
             timeout,
             epoch: Arc::new(AtomicU64::new(0)),
+            #[cfg(all(test, feature = "embedded-sparq"))]
+            test_exchange: None,
         }
     }
 
@@ -287,6 +294,14 @@ impl HttpSparqClient {
     ) -> Result<(Bytes, String), SparqHttpError> {
         self.query_raw_within(sparql, accept, MAX_RESPONSE_BYTES as usize)
             .await
+    }
+
+    async fn query_select(&self, query: &str) -> Result<SelectResult, SparqError> {
+        let (body, _) = self
+            .query_raw(query, ACCEPT_RESULTS_JSON)
+            .await
+            .map_err(SparqHttpError::into_sparq)?;
+        parse_select_json(&body).map_err(SparqHttpError::into_sparq)
     }
 
     /// [`query_raw`](Self::query_raw), its response read up to `cap` bytes
@@ -368,6 +383,12 @@ impl HttpSparqClient {
         req: Request<Full<Bytes>>,
         cap: usize,
     ) -> Result<(Bytes, String), SparqHttpError> {
+        #[cfg(all(test, feature = "embedded-sparq"))]
+        if let Some(exchange) = &self.test_exchange {
+            let (parts, body) = req.into_parts();
+            let body = body.collect().await.unwrap().to_bytes();
+            return exchange(parts.headers[header::CONTENT_TYPE].to_str().unwrap(), &body);
+        }
         let client = self.client.clone();
         let exchange = async move {
             let resp = client
@@ -483,6 +504,7 @@ impl HttpSparqClient {
     async fn put_meta_unchecked(&self, iri: &str, meta: ResourceMeta) -> Result<(), SparqError> {
         let nonce = next_nonce()?;
         let modified = meta.last_modified.and_then(timestamp::to_xsd_datetime);
+        let epoch = self.epoch.load(Ordering::Acquire);
         let u = sparql::update_put_meta_snapshot_fenced(
             iri,
             &meta.content_type,
@@ -490,10 +512,11 @@ impl HttpSparqClient {
             &meta.etag,
             modified.as_deref(),
             &nonce,
-            self.epoch.load(Ordering::Acquire),
+            epoch,
             meta.append_seq,
         )?;
-        self.write_and_confirm(&u, iri, &nonce, &[iri]).await?;
+        self.write_and_confirm(&u, iri, &nonce, epoch, &[iri])
+            .await?;
         self.clear_completion(iri, &nonce).await;
         Ok(())
     }
@@ -504,6 +527,7 @@ impl HttpSparqClient {
         u: &str,
         iri: &str,
         nonce: &str,
+        epoch: u64,
         touches: &[&str],
     ) -> Result<(), SparqError> {
         let fenced = self.update_fenced(u, nonce, touches).await?;
@@ -511,14 +535,77 @@ impl HttpSparqClient {
             .query_raw(&sparql::ask_delete_marker(iri, nonce)?, ACCEPT_RESULTS_JSON)
             .await
             .map_err(SparqHttpError::into_sparq)?;
-        if !parse_ask_json(&body).map_err(SparqHttpError::into_sparq)? {
-            return Err(SparqError::Backend(if fenced {
-                "fatal: the write did not commit".into()
-            } else {
-                "fatal: writer epoch superseded".into()
-            }));
+        if parse_ask_json(&body).map_err(SparqHttpError::into_sparq)? {
+            return Ok(());
         }
-        Ok(())
+        if fenced {
+            self.require_epoch(epoch).await?;
+            return Err(SparqError::Backend(
+                "fatal: the write did not commit".into(),
+            ));
+        }
+        Err(SparqError::Backend("fatal: writer epoch superseded".into()))
+    }
+
+    async fn commit_child(
+        &self,
+        container: &str,
+        child: &str,
+        meta: ResourceMeta,
+        only_if_absent: bool,
+    ) -> Result<bool, SparqError> {
+        super::limits::refuse_marker_operands(&[Some(container), Some(child)])?;
+        let nonce = next_nonce()?;
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let update = sparql::update_create_child_meta(
+            container,
+            child,
+            &meta,
+            &nonce,
+            Some((epoch, only_if_absent)),
+        )?;
+        // The nonce confirms this operation even when a later update changes containment.
+        let fenced = self
+            .update_fenced(&update, &nonce, &[container, child])
+            .await?;
+        if only_if_absent {
+            let receipt = sparql::create_child_receipt(&nonce);
+            let result = self
+                .query_select(&sparql::select_create_child_receipt(&receipt)?)
+                .await?;
+            if let [row] = result.rows.as_slice() {
+                let outcome = match row.get("outcome").map(String::as_str) {
+                    Some("created") => Ok(true),
+                    Some("child-present") => Ok(false),
+                    Some("parent-missing") => Err(SparqError::NotFound),
+                    _ => return Err(SparqError::Backend("invalid child create receipt".into())),
+                };
+                let _ = self
+                    .update_raw(&sparql::update_delete_resource(&receipt)?)
+                    .await;
+                return outcome;
+            }
+            if !result.rows.is_empty() {
+                return Err(SparqError::Backend("multiple child create outcomes".into()));
+            }
+        } else {
+            let query = sparql::ask_create_marker(child, &nonce)?;
+            let (body, _) = self
+                .query_raw(&query, ACCEPT_RESULTS_JSON)
+                .await
+                .map_err(SparqHttpError::into_sparq)?;
+            if parse_ask_json(&body).map_err(SparqHttpError::into_sparq)? {
+                self.clear_completion(child, &nonce).await;
+                return Ok(true);
+            }
+        }
+        self.require_epoch(epoch).await?;
+        if fenced || only_if_absent {
+            return Err(SparqError::Backend(
+                "fatal: the create failed and did not commit".into(),
+            ));
+        }
+        Err(SparqError::NotFound)
     }
 
     async fn clear_completion(&self, iri: &str, nonce: &str) {
@@ -536,12 +623,9 @@ impl HttpSparqClient {
     }
 
     async fn read_epoch(&self) -> Result<u64, SparqError> {
-        let (body, _) = self
-            .query_raw(&sparql::select_writer_epoch(), ACCEPT_RESULTS_JSON)
-            .await
-            .map_err(SparqHttpError::into_sparq)?;
-        let rows = parse_select_json(&body)
-            .map_err(SparqHttpError::into_sparq)?
+        let rows = self
+            .query_select(&sparql::select_writer_epoch())
+            .await?
             .rows;
         match rows.as_slice() {
             [] => Ok(0),
@@ -630,14 +714,9 @@ impl SparqClient for HttpSparqClient {
         let epoch = self.epoch.load(Ordering::Acquire);
         let update = sparql::update_fold_appends(iri, expected, blob_key, &receipt, &nonce, epoch)?;
         let fenced = self.update_fenced(&update, &nonce, &[iri]).await?;
-        let (body, _) = self
-            .query_raw(
-                &sparql::select_append_receipt(&receipt)?,
-                ACCEPT_RESULTS_JSON,
-            )
-            .await
-            .map_err(SparqHttpError::into_sparq)?;
-        let result = parse_select_json(&body).map_err(SparqHttpError::into_sparq)?;
+        let result = self
+            .query_select(&sparql::select_append_receipt(&receipt)?)
+            .await?;
         if result.rows.is_empty() {
             self.require_epoch(epoch).await?;
             return if fenced {
@@ -652,6 +731,26 @@ impl SparqClient for HttpSparqClient {
         Ok(true)
     }
 
+    async fn fold_successor(
+        &self,
+        iri: &str,
+        previous_key: &str,
+    ) -> Result<Option<String>, SparqError> {
+        super::limits::refuse_marker_operands(&[Some(iri)])?;
+        let result = self
+            .query_select(&sparql::select_fold_successor(iri, previous_key)?)
+            .await?;
+        match result.rows.as_slice() {
+            [] => Ok(None),
+            [row] => row
+                .get("bk")
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| SparqError::Backend("missing fold successor key".into())),
+            _ => Err(SparqError::Backend("multiple fold successors".into())),
+        }
+    }
+
     async fn publish_append(&self, iri: &str, key: &str, blob_key: &str) -> Result<(), SparqError> {
         super::limits::refuse_marker_operands(&[Some(iri)])?;
         let nonce = next_nonce()?;
@@ -663,14 +762,9 @@ impl SparqClient for HttpSparqClient {
             sparql::update_publish_append(iri, key, blob_key, &nonce, &modified, Some(epoch))?;
         let dir = super::append_dir(key);
         let fenced = self.update_fenced(&update, &nonce, &[iri, &dir]).await?;
-        let (body, _) = self
-            .query_raw(
-                &sparql::select_append_receipt(&receipt)?,
-                ACCEPT_RESULTS_JSON,
-            )
-            .await
-            .map_err(SparqHttpError::into_sparq)?;
-        let result = parse_select_json(&body).map_err(SparqHttpError::into_sparq)?;
+        let result = self
+            .query_select(&sparql::select_append_receipt(&receipt)?)
+            .await?;
         if result.rows.is_empty() {
             self.require_epoch(epoch).await?;
             return Err(if fenced {
@@ -751,9 +845,10 @@ impl SparqClient for HttpSparqClient {
     async fn delete_meta(&self, iri: &str) -> Result<(), SparqError> {
         super::limits::refuse_marker_operands(&[Some(iri)])?;
         let nonce = next_nonce()?;
-        let u =
-            sparql::update_delete_resource_fenced(iri, &nonce, self.epoch.load(Ordering::Acquire))?;
-        self.write_and_confirm(&u, iri, &nonce, &[iri]).await?;
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let u = sparql::update_delete_resource_fenced(iri, &nonce, epoch)?;
+        self.write_and_confirm(&u, iri, &nonce, epoch, &[iri])
+            .await?;
         self.clear_completion(iri, &nonce).await;
         Ok(())
     }
@@ -765,15 +860,14 @@ impl SparqClient for HttpSparqClient {
     ) -> Result<Option<String>, SparqError> {
         super::limits::refuse_marker_operands(&[Some(iri), parent])?;
         let nonce = next_nonce()?;
-        let u = sparql::update_delete_resource_with_parent_fenced(
-            iri,
-            parent,
-            &nonce,
-            self.epoch.load(Ordering::Acquire),
-        )?;
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let u = sparql::update_delete_resource_with_parent_fenced(iri, parent, &nonce, epoch)?;
         let touches: Vec<&str> = std::iter::once(iri).chain(parent).collect();
-        self.write_and_confirm(&u, iri, &nonce, &touches).await?;
+        self.write_and_confirm(&u, iri, &nonce, epoch, &touches)
+            .await?;
         // The update captured the prior key atomically; no pre-read can prevent fencing the write.
+        // If the receipt read fails, the marker and any receipt stay in the index until
+        // separate maintenance removes them. The orphan-blob reconciler can reclaim the bytes.
         let (body, _) = self
             .query_raw(
                 &sparql::select_deleted_blob_key(&nonce)?,
@@ -890,51 +984,23 @@ impl SparqClient for HttpSparqClient {
         child: &str,
         meta: ResourceMeta,
     ) -> Result<(), SparqError> {
-        super::limits::refuse_marker_operands(&[Some(container), Some(child)])?;
-        // A per-operation unique nonce written atomically with the guarded create, so the success
-        // confirm is RACE-RESISTANT: no concurrent remove_child / sibling create ever touches this
-        // marker, so a containment-edge mutation between the update and the confirm cannot flip the
-        // result (the round-4 finding — confirming on the mutable containment edge was racy).
-        let nonce = next_nonce()?;
-
-        // ONE atomic update: DELETE any stale child record + marker, INSERT the child record + the
-        // containment edge + THIS operation's marker, guarded by the container-record EXISTS in the
-        // WHERE clause. A missing container ⇒ the WHERE yields nothing ⇒ nothing inserted.
-        //
-        // An update that fails but may still commit is fenced ([`Self::update_fenced`]), so what
-        // the ASK below reads is final.
-        let epoch = self.epoch.load(Ordering::Acquire);
-        let u = sparql::update_create_child_meta(container, child, &meta, &nonce, Some(epoch))?;
-        let fenced = self.update_fenced(&u, &nonce, &[container, child]).await?;
-
-        // CONFIRM the guard matched by ASKing for OUR marker (not the shared containment edge):
-        // the marker is present iff the guarded INSERT ran (container existed) AND no later op removed
-        // it — and nothing else writes/removes this nonce, so the check is immune to a concurrent
-        // containment mutation. A missing marker ⇒ the container was absent ⇒ NotFound. Fail closed.
-        let q = sparql::ask_create_marker(child, &nonce)?;
-        let (body, _ct) = self
-            .query_raw(&q, ACCEPT_RESULTS_JSON)
+        self.commit_child(container, child, meta, false)
             .await
-            .map_err(SparqHttpError::into_sparq)?;
-        let created = parse_ask_json(&body).map_err(SparqHttpError::into_sparq)?;
-        if created {
-            self.clear_completion(child, &nonce).await;
-            Ok(())
-        } else {
-            self.require_epoch(epoch).await?;
-            if fenced {
-                // Fenced before it ran, or refused for a missing container: it did not commit, and
-                // never will.
-                Err(SparqError::Backend(
-                    "fatal: the create failed and did not commit".into(),
-                ))
-            } else {
-                Err(SparqError::NotFound)
-            }
-        }
+            .map(|_| ())
+    }
+
+    async fn create_child_if_absent(
+        &self,
+        container: &str,
+        child: &str,
+        meta: ResourceMeta,
+    ) -> Result<bool, SparqError> {
+        self.commit_child(container, child, meta, true).await
     }
 
     async fn fence(&self, fence: &super::sparq::Fence) -> Result<(), SparqError> {
+        // Settle in one request. A committed write's marker and any receipt stay in the index
+        // until separate maintenance removes them. Callers check the outcome through resource state.
         self.update_raw(&sparql::update_fence(fence.nonce()))
             .await
             .map_err(SparqHttpError::into_sparq)
@@ -948,13 +1014,9 @@ impl SparqClient for HttpSparqClient {
     async fn remove_child(&self, container: &str, child: &str) -> Result<(), SparqError> {
         super::limits::refuse_marker_operands(&[Some(container), Some(child)])?;
         let nonce = next_nonce()?;
-        let u = sparql::update_remove_child_fenced(
-            container,
-            child,
-            &nonce,
-            self.epoch.load(Ordering::Acquire),
-        )?;
-        self.write_and_confirm(&u, child, &nonce, &[container, child])
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let u = sparql::update_remove_child_fenced(container, child, &nonce, epoch)?;
+        self.write_and_confirm(&u, child, &nonce, epoch, &[container, child])
             .await?;
         self.clear_completion(child, &nonce).await;
         Ok(())
@@ -1122,6 +1184,147 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "embedded-sparq")]
+    fn in_process_engine(
+        graph: sparq_core::Graph,
+        after_first_update: Option<String>,
+    ) -> HttpSparqClient {
+        use std::sync::Mutex;
+
+        let state = Mutex::new((graph, after_first_update));
+        let mut client = HttpSparqClient::new("http://unused.invalid/sparql");
+        client.test_exchange = Some(Arc::new(move |content_type, body| {
+            let text = std::str::from_utf8(body).unwrap();
+            let (graph, after_first_update) = &mut *state.lock().unwrap();
+            match content_type {
+                CT_SPARQL_UPDATE => {
+                    sparq_engine::update_in_place_atomic(graph, text).unwrap();
+                    if let Some(update) = after_first_update.take() {
+                        sparq_engine::update_in_place_atomic(graph, &update).unwrap();
+                    }
+                    Ok((Bytes::new(), String::new()))
+                }
+                CT_SPARQL_QUERY => Ok((
+                    Bytes::from(sparq_engine::query_json(graph, text).unwrap()),
+                    ACCEPT_RESULTS_JSON.to_owned(),
+                )),
+                _ => panic!("unexpected request content type {content_type}"),
+            }
+        }));
+        client
+    }
+
+    #[cfg(feature = "embedded-sparq")]
+    #[tokio::test]
+    async fn conditional_create_confirms_the_outcome_before_later_index_changes() {
+        let parent = "https://pod.example/";
+        let child = "https://pod.example/doc";
+        let parent_put =
+            sparql::update_put_meta(parent, "text/turtle", "parent", "p", None).unwrap();
+        let child_put =
+            sparql::update_put_meta(child, "text/plain", "existing", "e", None).unwrap();
+        let child_delete = sparql::update_delete_resource(child).unwrap();
+
+        let graph = sparq_core::Graph::load_str("", "ntriples").unwrap();
+        let client = in_process_engine(graph, Some(parent_put.clone()));
+        assert!(matches!(
+            client.create_child_if_absent(parent, child, meta()).await,
+            Err(SparqError::NotFound)
+        ));
+        assert!(client.exists(parent).await.unwrap());
+        assert!(!client.exists(child).await.unwrap());
+        assert!(client.list_children(parent).await.unwrap().is_empty());
+
+        for occupied in [false, true] {
+            let mut graph = sparq_core::Graph::load_str("", "ntriples").unwrap();
+            sparq_engine::update_in_place_atomic(&mut graph, &parent_put).unwrap();
+            if occupied {
+                sparq_engine::update_in_place_atomic(&mut graph, &child_put).unwrap();
+            }
+            let client = in_process_engine(graph, Some(child_delete.clone()));
+            assert_eq!(
+                client
+                    .create_child_if_absent(parent, child, meta())
+                    .await
+                    .unwrap(),
+                !occupied
+            );
+            assert!(!client.exists(child).await.unwrap());
+        }
+    }
+
+    #[cfg(feature = "embedded-sparq")]
+    #[tokio::test]
+    async fn http_fold_successor_survives_inserts_and_clears_on_replacement() {
+        let graph = sparq_core::Graph::load_str("", "ntriples").unwrap();
+        let client = in_process_engine(graph, None);
+        let parent = "https://pod.example/";
+        let child = "https://pod.example/doc";
+        client.put_meta(parent, meta()).await.unwrap();
+        let original = ResourceMeta {
+            content_type: "text/turtle".into(),
+            ..meta()
+        };
+        client
+            .create_child(parent, child, original.clone())
+            .await
+            .unwrap();
+        client
+            .publish_append(child, "candidate", "insert")
+            .await
+            .unwrap();
+        let appended = client.get_meta(child).await.unwrap();
+        assert!(client
+            .fold_appends(child, &appended, "folded")
+            .await
+            .unwrap());
+        client
+            .publish_append(child, "folded", "other insert")
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .fold_successor(child, "candidate")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("folded")
+        );
+        let appended = client.get_meta(child).await.unwrap();
+        assert!(client
+            .fold_appends(child, &appended, "second fold")
+            .await
+            .unwrap());
+        assert_eq!(
+            client.fold_successor(child, "candidate").await.unwrap(),
+            None
+        );
+        assert_eq!(
+            client
+                .fold_successor(child, "folded")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("second fold")
+        );
+        client.put_meta(child, original.clone()).await.unwrap();
+        assert_eq!(client.fold_successor(child, "folded").await.unwrap(), None);
+        client
+            .publish_append(child, "candidate", "last insert")
+            .await
+            .unwrap();
+        let appended = client.get_meta(child).await.unwrap();
+        assert!(client
+            .fold_appends(child, &appended, "final fold")
+            .await
+            .unwrap());
+        client.create_child(parent, child, original).await.unwrap();
+        assert_eq!(
+            client.fold_successor(child, "candidate").await.unwrap(),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn timed_out_index_writes_retain_their_fences_and_touched_resources() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1220,12 +1423,19 @@ mod tests {
         Arc<std::sync::Mutex<sparq_core::Graph>>,
         tokio::task::JoinHandle<()>,
     ) {
-        engine_endpoint_with_epoch_barrier(None).await
+        engine_endpoint_with_options(EngineEndpointOptions::default()).await
     }
 
     #[cfg(feature = "embedded-sparq")]
-    async fn engine_endpoint_with_epoch_barrier(
-        barrier: Option<Arc<tokio::sync::Barrier>>,
+    #[derive(Clone, Default)]
+    struct EngineEndpointOptions {
+        epoch_barrier: Option<Arc<tokio::sync::Barrier>>,
+        reject_writes_to: Option<&'static str>,
+    }
+
+    #[cfg(feature = "embedded-sparq")]
+    async fn engine_endpoint_with_options(
+        options: EngineEndpointOptions,
     ) -> (
         HttpSparqClient,
         Arc<std::sync::Mutex<sparq_core::Graph>>,
@@ -1234,25 +1444,30 @@ mod tests {
         use axum::{extract::State, response::IntoResponse, routing::post, Router};
         type Graph = Arc<std::sync::Mutex<sparq_core::Graph>>;
         async fn endpoint(
-            State((graph, barrier)): State<(Graph, Option<Arc<tokio::sync::Barrier>>)>,
+            State((graph, options)): State<(Graph, EngineEndpointOptions)>,
             headers: http::HeaderMap,
             body: Bytes,
         ) -> axum::response::Response {
             let text = std::str::from_utf8(&body).unwrap();
             let response = {
-                let mut graph = graph.lock().unwrap();
                 if headers[header::CONTENT_TYPE] == CT_SPARQL_UPDATE {
-                    sparq_engine::update_in_place_atomic(&mut graph, text).unwrap();
+                    if options
+                        .reject_writes_to
+                        .is_some_and(|iri| text.contains(&format!("<{iri}>")))
+                    {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    sparq_engine::update_in_place_atomic(&mut graph.lock().unwrap(), text).unwrap();
                     StatusCode::NO_CONTENT.into_response()
                 } else {
-                    sparq_engine::query_json(&graph, text)
+                    sparq_engine::query_json(&graph.lock().unwrap(), text)
                         .unwrap()
                         .into_response()
                 }
             };
             // Both starts read the old epoch before either is allowed to send its raise.
             if text.starts_with("SELECT ?epoch") {
-                if let Some(barrier) = barrier {
+                if let Some(barrier) = options.epoch_barrier {
                     barrier.wait().await;
                 }
             }
@@ -1263,7 +1478,7 @@ mod tests {
         ));
         let app = Router::new()
             .route("/sparql", post(endpoint))
-            .with_state((graph.clone(), barrier));
+            .with_state((graph.clone(), options));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = HttpSparqClient::with_timeout(
             format!("http://{}/sparql", listener.local_addr().unwrap()),
@@ -1273,6 +1488,43 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         (client, graph, server)
+    }
+
+    #[cfg(feature = "embedded-sparq")]
+    #[tokio::test]
+    async fn fenced_uncommitted_writes_distinguish_nonzero_writer_epochs() {
+        const IRI: &str = "https://pod.example/d";
+        let (client, graph, server) = engine_endpoint_with_options(EngineEndpointOptions {
+            reject_writes_to: Some(IRI),
+            ..Default::default()
+        })
+        .await;
+        let lease = client.lifecycle().acquire().unwrap();
+        assert_eq!(client.begin_epoch(&lease).await.unwrap(), 1);
+
+        for (index_epoch, expected) in [
+            (1, "fatal: the write did not commit"),
+            (2, "fatal: writer epoch superseded"),
+        ] {
+            if index_epoch == 2 {
+                let next_writer = HttpSparqClient::new(client.endpoint.clone());
+                let next_lease = next_writer.lifecycle().acquire().unwrap();
+                assert_eq!(next_writer.begin_epoch(&next_lease).await.unwrap(), 2);
+            }
+            let result = client.put_meta(IRI, meta()).await;
+            assert!(
+                matches!(result, Err(SparqError::Backend(ref error)) if error == expected),
+                "index epoch {index_epoch}: {result:?}"
+            );
+            assert!(!client.exists(IRI).await.unwrap());
+        }
+        let fences = sparq_engine::query(
+            &graph.lock().unwrap(),
+            "SELECT ?nonce WHERE { GRAPH <urn:pss:index#fences> { ?s <urn:pss:index#fenced> ?nonce } }",
+        )
+        .unwrap();
+        assert_eq!(fences.rows.len(), 2);
+        server.abort();
     }
 
     #[cfg(feature = "embedded-sparq")]
@@ -1562,8 +1814,11 @@ mod tests {
     #[tokio::test]
     async fn simultaneous_starts_confirm_only_the_owner_of_the_epoch() {
         use crate::store::{CompositeStore, InMemoryBlobStore, Store};
-        let (first, graph, server) =
-            engine_endpoint_with_epoch_barrier(Some(Arc::new(tokio::sync::Barrier::new(2)))).await;
+        let (first, graph, server) = engine_endpoint_with_options(EngineEndpointOptions {
+            epoch_barrier: Some(Arc::new(tokio::sync::Barrier::new(2))),
+            ..Default::default()
+        })
+        .await;
         let second = HttpSparqClient::new(first.endpoint.clone());
         let first_store = CompositeStore::new(first.clone(), InMemoryBlobStore::new());
         let second_store = CompositeStore::new(second.clone(), InMemoryBlobStore::new());

@@ -151,3 +151,14 @@
     }
   }
 }
+
+// HTML anchor for a labelled heading. Typst's HTML export emits an `id` only for labels that
+// the same document references, but sibling specifications link to each other's sections by
+// label. Apply with `#show heading: heading-anchor`; the build drops the anchor when the
+// heading already carries the same id.
+#let heading-anchor(it) = context {
+  if target() == "html" and it.has("label") {
+    html.elem("span", attrs: (id: str(it.label), class: "heading-anchor"))
+    it
+  } else { it }
+}

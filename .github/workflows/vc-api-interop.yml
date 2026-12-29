@@ -1,0 +1,48 @@
+name: VC-API interoperability
+
+on:
+  # Post-merge cover for the same inputs the pull_request leg used to watch.
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/vc-api-interop.yml'
+      - 'crates/sparq-vc/**'
+  workflow_dispatch:
+
+concurrency:
+  group: vc-api-interop-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  w3c-suites:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-w3c-suites', github.run_id) }}
+      queue: max
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Run the pinned W3C suites
+        env:
+          VC_SUITE_ROOT: ${{ runner.temp }}/sparq-vc-suites
+          VC_REPORT_DIR: ${{ runner.temp }}/sparq-vc-reports
+        run: |
+          git config --global url.https://github.com/.insteadOf ssh://git@github.com/
+          bash crates/sparq-vc/vercel/run-w3c-suites.sh
+      - name: Upload W3C suite evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vc-api-w3c-reports
+          path: ${{ runner.temp }}/sparq-vc-reports/
+          if-no-files-found: error

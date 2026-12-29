@@ -39,6 +39,84 @@ fn one_row_graph() -> Graph {
     .unwrap()
 }
 
+#[test]
+fn bnode_string_distinguishes_solutions_reusing_a_row_buffer() {
+    let graph = Graph::new();
+    let mut local = LocalVocab::for_dataset(&graph);
+    let expr = Expression::FunctionCall(Function::BNode, vec![str_expr("x")]);
+    let var = Variable::new("node").unwrap();
+    let mut mint = |rows| {
+        let input = Bindings::unsorted(vec![], rows);
+        extend_bindings(&graph, &mut local, input, &var, &expr).unwrap().rows
+    };
+    let mut rows = mint(vec![Row::new()]);
+    let first = rows[0].pop().unwrap();
+    // Pass the very same allocation to a new set of solutions.
+    assert_ne!(first, mint(rows)[0][0]);
+}
+
+#[test]
+fn bnode_string_avoids_named_graph_terms_and_graph_names() {
+    let name = Term::NamedNode(oxrdf::NamedNode::new("urn:active").unwrap());
+    let b = Bindings::unsorted(vec![], vec![Row::new()]);
+    let expr = Expression::FunctionCall(Function::BNode, vec![str_expr("x")]);
+    // Keep the row scope fixed and store each candidate in turn. This forces
+    // collisions without predicting the scope or duplicating the label format.
+    let mint = |dataset: &Graph| {
+        let active = view::named_graph(dataset, &name).unwrap();
+        let local = LocalVocab::for_dataset(dataset);
+        let result = eval_expr(active, &local, &b, &[], &expr).unwrap();
+        let Value::Term(term @ Term::BlankNode(_)) = result else {
+            panic!("BNODE(string) must bind a blank node");
+        };
+        assert_compiled_matches_original(active, &local, &b, &expr);
+        let repeated = eval_expr(active, &local, &b, &[], &expr).unwrap();
+        assert!(matches!(repeated, Value::Term(t) if t == term));
+        term
+    };
+    let mut dataset = Graph::new();
+    dataset.add_named(name.clone(), Graph::new()).unwrap();
+    let first = mint(&dataset);
+    let sibling = Graph::load_str(
+        &format!("<urn:s> <urn:p> <<( <urn:x> <urn:q> {first} )>> ."),
+        "ntriples",
+    )
+    .unwrap();
+    dataset
+        .add_named(oxrdf::NamedNode::new("urn:g").unwrap().into(), sibling)
+        .unwrap();
+    let second = mint(&dataset);
+    assert_ne!(second, first);
+    dataset.add_named(second.clone(), Graph::new()).unwrap();
+    let third = mint(&dataset);
+    assert_ne!(third, first);
+    assert_ne!(third, second);
+    assert_eq!(third, mint(&dataset));
+
+    // The shared index must make the same decisions as direct probes.
+    for i in 0..16 {
+        let extra = oxrdf::NamedNode::new(format!("urn:extra{i}")).unwrap();
+        dataset.add_named(extra.into(), Graph::new()).unwrap();
+    }
+    assert_eq!(third, mint(&dataset));
+
+    // In a restricted view the hidden graphs must behave as absent, even
+    // when evaluating inside GRAPH (where the default scan rule is suspended).
+    let iri = oxrdf::NamedNode::new("urn:p").unwrap();
+    dataset
+        .insert_triple(iri.clone(), iri, first.clone())
+        .unwrap();
+    let view = crate::DatasetView {
+        base: &dataset,
+        named: std::sync::Arc::new([name.clone()].into_iter().collect()),
+        default: crate::DefaultGraphMode::Empty,
+    };
+    crate::with_view(&view, || {
+        let _scope = view::enter_graph();
+        assert_eq!(mint(&dataset), first);
+    });
+}
+
 /// FILTER parity: apply_filter_scalar (which uses eval_compiled internally) produces
 /// the same surviving rows as a reference path that applies eval_expr + effective_boolean
 /// directly per row.  sq-7d3dj.4
@@ -353,5 +431,129 @@ fn compile_expr_matches_eval_expr_for_all_variants() {
     captured.correlation.insert(vc, Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/outer")));
     for e in &exprs {
         assert_compiled_matches_original(&g, &captured, &b, e);
+    }
+}
+
+// Count column evaluations on the owned-value path. Only the compiled
+// evaluator records visits, so the reference evaluator cannot mask a miss.
+thread_local! {
+    static COLUMN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn record_operand(expr: &CompiledExpr) {
+    if matches!(expr, CompiledExpr::Var(Some(_))) {
+        COLUMN_VISITS.set(COLUMN_VISITS.get() + 1);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn assert_borrowed_comparison(
+    graph: &Graph,
+    local: &LocalVocab,
+    eligible: &Bindings,
+    mixed: &Bindings,
+    expr: &Expression,
+) {
+    COLUMN_VISITS.set(0);
+    assert_compiled_matches_original(graph, local, eligible, expr);
+    assert_eq!(COLUMN_VISITS.get(), 0, "{expr:?}");
+    assert_compiled_matches_original(graph, local, mixed, expr);
+    assert!(COLUMN_VISITS.get() > 0, "{expr:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn borrowed_string_comparisons_preserve_order_and_decline_mixed_rows() {
+    let graph = Graph::load_str(
+        r#"<urn:s> <urn:p> "", "ä", "10", "2", "2"@en, "2"^^<urn:other> ."#,
+        "turtle",
+    )
+    .unwrap();
+    let mut local = LocalVocab::for_dataset(&graph);
+    let id = |l: Literal| graph.id_of(&Term::Literal(l)).unwrap();
+    let strings = ["", "ä", "10", "2"].map(|s| id(Literal::new_simple_literal(s)));
+    let tagged = Literal::new_language_tagged_literal("2", "en").unwrap();
+    let others = [
+        NO_ID,
+        dict::inline_id_of_int(2).unwrap(),
+        id(tagged.clone()),
+        id(Literal::new_typed_literal(
+            "2",
+            oxrdf::NamedNode::new("urn:other").unwrap(),
+        )),
+        local.intern(Literal::new_simple_literal("2").into()),
+    ];
+    let vars = vec![Variable::new("x").unwrap(), Variable::new("y").unwrap()];
+    let rows = |ids: &[Id]| {
+        let mut rows = Vec::new();
+        for &x in &strings {
+            for &y in ids {
+                rows.push(Row::from_slice(&[x, y]));
+                rows.push(Row::from_slice(&[y, x]));
+            }
+        }
+        Bindings::unsorted(vars.clone(), rows)
+    };
+    let eligible = rows(&strings);
+    let mixed = rows(&others);
+    for op in [
+        Expression::Equal,
+        Expression::Less,
+        Expression::LessOrEqual,
+        Expression::Greater,
+        Expression::GreaterOrEqual,
+    ] {
+        for (left, right) in [
+            (var_expr("x"), var_expr("y")),
+            (var_expr("x"), str_expr("2")),
+            (str_expr("10"), var_expr("y")),
+        ] {
+            let expr = op(Box::new(left), Box::new(right));
+            assert_borrowed_comparison(&graph, &local, &eligible, &mixed, &expr);
+        }
+        for other in [
+            Expression::Literal(tagged.clone()),
+            int_expr("2"),
+            var_expr("absent"),
+        ] {
+            let expr = op(Box::new(var_expr("x")), Box::new(other));
+            assert_compiled_matches_original(&graph, &local, &eligible, &expr);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn borrowed_iri_equality_checks_both_parts_in_either_position() {
+    let graph = Graph::load_str(
+        r#"<urn:s> <urn:p> <http://ex/#é>, <http://ex/#éx>, <http://other/#é>, <urn:a>, "urn:a" ."#,
+        "turtle",
+    )
+    .unwrap();
+    let iri = |s: &str| oxrdf::NamedNode::new(s).unwrap();
+    let vars = vec![Variable::new("x").unwrap()];
+    let names = ["http://ex/#é", "http://ex/#éx", "http://other/#é", "urn:a"];
+    let mut local = LocalVocab::for_dataset(&graph);
+    let rows = names
+        .iter()
+        .map(|s| Row::from_slice(&[graph.id_of(&iri(s).into()).unwrap()]))
+        .collect();
+    let eligible = Bindings::unsorted(vars.clone(), rows);
+    let mixed = Bindings::unsorted(
+        vars,
+        vec![
+            Row::from_slice(&[graph
+                .id_of(&Literal::new_simple_literal("urn:a").into())
+                .unwrap()]),
+            Row::from_slice(&[local.intern(iri("urn:a").into())]),
+            Row::from_slice(&[NO_ID]),
+        ],
+    );
+    for name in names.into_iter().chain(["http://ex/#", "urn:missing"]) {
+        let constant = Expression::NamedNode(iri(name));
+        for (left, right) in [(var_expr("x"), constant.clone()), (constant, var_expr("x"))] {
+            let expr = Expression::Equal(Box::new(left), Box::new(right));
+            assert_borrowed_comparison(&graph, &local, &eligible, &mixed, &expr);
+        }
     }
 }

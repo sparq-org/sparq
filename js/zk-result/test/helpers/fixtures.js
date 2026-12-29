@@ -25,3 +25,14 @@ export function fixture(two = false) {
     nonce: '0x' + randomBytes(31).toString('hex'),
   };
 }
+
+export const scopedQuery = iri => `PREFIX ex: <https://example.org/>
+PREFIX vcq: <https://w3id.org/sparq/vcq#>
+SELECT DISTINCT ?p ?age WHERE {
+  ?g vcq:verifiedIssuer <${iri}> .
+  ?h vcq:verifiedIssuer <${iri}> .
+  ?i vcq:verifiedIssuer <${iri}> .
+  GRAPH ?g { ?p ex:age ?age . FILTER (?age >= 21) }
+  GRAPH ?h { ?p ex:degree ex:BSc }
+  GRAPH ?i { ?p ex:identity.verified true }
+}`;

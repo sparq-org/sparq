@@ -1,6 +1,8 @@
 //! Shared SHACL 1.2 node-expression evaluation for validation and rules.
+use crate::expansion::MAX_DEPTH;
 use crate::model::{sh, ShapesModel};
 use crate::path::Path;
+use crate::report::SeverityPolicy;
 use crate::view::GraphView;
 use oxrdf::Term;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -83,6 +85,7 @@ impl NodeExpr {
         model: &ShapesModel,
         focus: &Term,
         scope: &Scope,
+        severity: SeverityPolicy,
     ) -> Vec<Term> {
         match self.try_eval(
             graph,
@@ -93,6 +96,7 @@ impl NodeExpr {
                 variables: scope.clone(),
                 ..Default::default()
             },
+            severity,
         ) {
             Ok(nodes) => nodes,
             Err(_) => {
@@ -109,6 +113,7 @@ impl NodeExpr {
         model: &ShapesModel,
         focus: &Term,
         scope: &EvalScope,
+        severity: SeverityPolicy,
     ) -> Result<Vec<Term>, String> {
         struct Guard;
         impl Drop for Guard {
@@ -116,7 +121,7 @@ impl NodeExpr {
                 DEPTH.with(|d| d.set(d.get() - 1));
             }
         }
-        if DEPTH.with(|d| d.get() >= 64) {
+        if DEPTH.with(|d| d.get() >= MAX_DEPTH) {
             return Err("Recursive node expression".into());
         }
         DEPTH.with(|d| d.set(d.get() + 1));
@@ -129,7 +134,7 @@ impl NodeExpr {
                 path,
                 single,
             } => {
-                let starts = nodes.try_eval(graph, view, model, focus, scope)?;
+                let starts = nodes.try_eval(graph, view, model, focus, scope, severity)?;
                 if *single && starts.len() > 1 {
                     return Err("Path focus must have at most one node".into());
                 }
@@ -137,8 +142,8 @@ impl NodeExpr {
             }
             Self::FilterShape { nodes, shape } => {
                 let mut out = Vec::new();
-                for n in nodes.try_eval(graph, view, model, focus, scope)? {
-                    if conforms(graph, model, *shape, &n)? {
+                for n in nodes.try_eval(graph, view, model, focus, scope, severity)? {
+                    if conforms(graph, model, *shape, &n, severity)? {
                         out.push(n);
                     }
                 }
@@ -147,7 +152,7 @@ impl NodeExpr {
             Self::Intersection(members) => {
                 let mut sets = Vec::new();
                 for m in members {
-                    sets.push(m.try_eval(graph, view, model, focus, scope)?);
+                    sets.push(m.try_eval(graph, view, model, focus, scope, severity)?);
                 }
                 if sets.is_empty() {
                     return Ok(Vec::new());
@@ -162,7 +167,7 @@ impl NodeExpr {
             Self::Union(members) | Self::List(members) => {
                 let mut out = Vec::new();
                 for m in members {
-                    out.extend(m.try_eval(graph, view, model, focus, scope)?);
+                    out.extend(m.try_eval(graph, view, model, focus, scope, severity)?);
                 }
                 if matches!(self, Self::Union(_)) {
                     crate::view::dedup(out)
@@ -170,7 +175,7 @@ impl NodeExpr {
                     out
                 }
             }
-            Self::Func(f) => f.eval(graph, view, model, focus, scope)?,
+            Self::Func(f) => f.eval(graph, view, model, focus, scope, severity)?,
         })
     }
 }
@@ -180,11 +185,14 @@ pub(super) fn conforms(
     model: &ShapesModel,
     shape: usize,
     node: &Term,
+    severity: SeverityPolicy,
 ) -> Result<bool, String> {
     if !model.ill_formed.is_empty() || !model.pre_binding_failures.is_empty() {
         return Err("Shape validation failed".into());
     }
-    crate::functions::check_failures(|| crate::eval::conforms_node(graph, model, shape, node))
+    crate::functions::check_failures(|| {
+        crate::eval::conforms_node(graph, model, shape, node, severity)
+    })
 }
 
 pub(crate) fn eval_function_body(
@@ -193,6 +201,7 @@ pub(crate) fn eval_function_body(
     expr: &NodeExpr,
     focus: &Term,
     args: &[Term],
+    severity: SeverityPolicy,
 ) -> Result<Vec<Term>, String> {
     let scope = EvalScope {
         variables: Scope::default(),
@@ -207,7 +216,7 @@ pub(crate) fn eval_function_body(
             })
             .collect(),
     };
-    expr.try_eval(data, &GraphView::new(data), model, focus, &scope)
+    expr.try_eval(data, &GraphView::new(data), model, focus, &scope, severity)
 }
 
 /// Parses a shared node expression value (see [`NodeExpr`]).
@@ -220,11 +229,20 @@ pub(crate) fn parse_node_expr(g: &GraphView, model: &ShapesModel, node: &Term) -
             PARSE_DEPTH.with(|d| d.set(d.get() - 1));
         }
     }
-    if PARSE_DEPTH.with(|d| d.get() >= 64) {
+    if PARSE_DEPTH.with(|d| d.get() >= MAX_DEPTH) {
+        crate::expansion::exceed();
         return None;
     }
     PARSE_DEPTH.with(|d| d.set(d.get() + 1));
     let _guard = Guard;
+    crate::expansion::shared(g, || {
+        crate::expansion::take(1)
+            .then(|| parse_term_expr(g, model, node))
+            .flatten()
+    })
+}
+
+fn parse_term_expr(g: &GraphView, model: &ShapesModel, node: &Term) -> Option<NodeExpr> {
     match node {
         Term::NamedNode(n) if n.as_str() == sh("this") => Some(NodeExpr::This),
         Term::NamedNode(_) | Term::Literal(_) => Some(NodeExpr::Constant(node.clone())),
@@ -347,7 +365,8 @@ pub fn eval_node_expression_result(
     model.register_node_expr_shapes(shapes, expr);
     let parsed = parse_node_expr(&GraphView::new(shapes), &model, expr)
         .ok_or("Unsupported or ill-formed node expression")?;
-    crate::functions::with_validation(data, shapes, || {
+    let severity = SeverityPolicy::Shacl12;
+    crate::functions::with_validation(data, shapes, severity, || {
         parsed.try_eval(
             data,
             &GraphView::new(data),
@@ -357,6 +376,7 @@ pub fn eval_node_expression_result(
                 variables: scope.clone(),
                 ..Default::default()
             },
+            severity,
         )
     })
     .0
@@ -372,9 +392,10 @@ pub(crate) fn eval_parsed_expr(
     model: &ShapesModel,
     expr: &NodeExpr,
     value: &Term,
+    severity: SeverityPolicy,
 ) -> Vec<Term> {
     let view = GraphView::new(graph);
-    expr.eval(graph, &view, model, value, &Scope::default())
+    expr.eval(graph, &view, model, value, &Scope::default(), severity)
 }
 
 /// True iff a node-expression result set is exactly `{ xsd:boolean "true" }` — the

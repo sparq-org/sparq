@@ -97,6 +97,7 @@ fn aggregate_corpus_executes_with_engine_expected_and_altered_controls() {
         fixture_support::assert_engine(query, &rdf, &trace.result);
         let expected = &fixture["expected"]["result"];
         match &trace.result {
+            ResultValue::Construct(_) => panic!("expected SELECT or ASK"),
             ResultValue::Ask(v) => assert_eq!(Some(*v), expected["Ask"].as_bool()),
             ResultValue::Select { variables, rows } => {
                 let mut expected_rows = vec![];
@@ -162,7 +163,9 @@ fn aggregate_corpus_executes_with_engine_expected_and_altered_controls() {
         let mut bad = trace.clone();
         match &mut bad.result {
             ResultValue::Ask(v) => *v = !*v,
-            ResultValue::Select { rows, .. } => rows[0][0].enc[31] ^= 1,
+            ResultValue::Select { rows, .. } | ResultValue::Construct(rows) => {
+                rows[0][0].enc[31] ^= 1
+            }
         };
         assert!(driver
             .execute(&render(&bad), "aggregate_wrong_result")
@@ -239,7 +242,7 @@ fn numeric_promotion_and_decimal_sum_bind_execute() {
         let p=lower(query,B).unwrap();let trace=evaluate(&p,&[],&SuiteEncoder).unwrap();fixture_support::assert_engine(query,"",&trace.result);
         let pkg=generate_operator_fixture(&p).unwrap();let root=closed_native::Workspace::new(&pkg);let driver=ProgramProver::new(root.0.path(),&pkg.name).unwrap();
         let render=|t|prover_toml(&p,&[],&SuiteEncoder,t,[7;32],[3;32]).unwrap();driver.execute(&render(&trace),"decimal_honest").unwrap();
-        let mut wrong=trace.clone();match &mut wrong.result{sparq_zk_query::interp::ResultValue::Ask(v)=>*v = !*v,sparq_zk_query::interp::ResultValue::Select{rows,..}=>rows[0][0].enc[31]^=1};
+        let mut wrong=trace.clone();match &mut wrong.result{sparq_zk_query::interp::ResultValue::Ask(v)=>*v = !*v,sparq_zk_query::interp::ResultValue::Select{rows,..}|sparq_zk_query::interp::ResultValue::Construct(rows)=>rows[0][0].enc[31]^=1};
         assert!(driver.execute(&render(&wrong),"decimal_wrong_result").is_err());
     }
     support::complete(gate);

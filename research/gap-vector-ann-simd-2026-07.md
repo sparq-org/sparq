@@ -44,7 +44,7 @@ and, on this box, **matched-recall QPS** (§3).
 
 ## 2. Chosen fix (Phase 2)
 
-A shared `crates/sparq-vectors/src/simd.rs` (`approx-ann`-only, **no new dependency** — pure
+The original shared `crates/sparq-vectors/src/simd.rs` (`approx-ann`-only, **no new dependency** — pure
 `core::arch` intrinsics behind `#[cfg]`) exposing `l2_sq_dist(a,b)`:
 
 - **NEON** (aarch64): four 128-bit FMA accumulators (16 f32/iter), 4-wide drain, scalar tail.
@@ -53,14 +53,11 @@ A shared `crates/sparq-vectors/src/simd.rs` (`approx-ann`-only, **no new depende
 - Runtime `is_*_feature_detected!` gates every `unsafe` intrinsic entry; each reads exactly
   `len` lanes (no over-read). Wired only into HNSW's `NPoint::distance` (`.sqrt()` of the kernel).
 
-**Why HNSW-only, not the exact/DiskANN/PQ paths:** those three are **EXACT-gated** against
-`bench/vector/expected.tsv` (diskann=34, pq=22), and CI runs the gate on **x86_64**. A SIMD
-reduction changes the float-sum order → can shift an integer recall deficit by ±1 → would break
-the exact-gate on a runner this box cannot reproduce. HNSW is **floor-gated** only (its build is
-already rayon-parallel + non-deterministic), so it tolerates the rounding change. Leaving the
-deterministic paths on the scalar reduction keeps `expected.tsv` byte-stable. Extending the kernel
-to the exact/DiskANN/PQ paths (with an x86_64 `expected.tsv` re-measurement) is the follow-up
-**sq-9wrkc**.
+**Why the first version served only HNSW.** Its floor gate allows small differences in
+rounding. DiskANN and PQ require exact equality with `bench/vector/expected.tsv`.
+The follow-up (sq-9wrkc) now shares the dispatcher with exact cosine, DiskANN and PQ
+while preserving the scalar reduction order. See the
+[vector search skill](../skills/vector-search/SKILL.md) for the current dispatch rules.
 
 ## 3. Measured recall–QPS + build time (NON-CANONICAL, aarch64)
 
@@ -119,8 +116,7 @@ matched-recall gap number is claimed here**. What is honestly established:
    instant-distance lacks (per-query ef + parallel build). If a swap is greenlit it must be
    **behind its own opt-in feature** (usearch's C++ build especially) so the default stays lean.
    Tracked: **sq-ose80** (build-time / parallel-build backend) + **sq-jo6ty** (per-query ef).
-3. **Follow-up sq-9wrkc:** extend the SIMD kernel to the exact/DiskANN/PQ `sq_dist` loops after an
-   x86_64 `expected.tsv` re-measurement (the deterministic-gate constraint that scoped this PR).
+3. **sq-9wrkc** added ordered SIMD and verified the pinned recall checks on x86_64.
 
 ---
 
@@ -236,9 +232,7 @@ by `tests/recall.rs::build_time_presets_preserve_the_recall_floor` (real build p
 
 ## 6. Discovered beads
 
-- **sq-9wrkc** (P2): extend the `simd::l2_sq_dist` kernel to the exact `cosine` / DiskANN Vamana /
-  PQ `sq_dist` loops. Blocked on re-measuring `bench/vector/expected.tsv` on an x86_64 runner (the
-  AVX2 float-sum order can shift the EXACT-gated diskann/pq deficits by ±1).
+- **sq-9wrkc** extended SIMD to exact cosine, DiskANN and PQ as described in §2.
 - **sq-ose80** — [OPUS-4.8] the >30min-at-1M figure was the `ef_construction=200` sweep config; the
   build is *already parallel* (not serial), the gap is compute-bound distance search at ~56% parallel
   efficiency, and the shipped `HnswConfig::fast_build` (efc=40) preset is a ~3× recall-preserving

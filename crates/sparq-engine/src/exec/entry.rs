@@ -1,8 +1,49 @@
 use super::*;
+use std::borrow::Cow;
 
 pub fn eval_select(graph: &Graph, pattern: &GraphPattern) -> Result<QueryResult, String> {
+    eval_select_inner(graph, pattern, None)
+}
+
+pub(crate) fn eval_select_inner(
+    graph: &Graph,
+    pattern: &GraphPattern,
+    destination: Option<&Graph>,
+) -> Result<QueryResult, String> {
+    let mut local = LocalVocab::for_evaluation(graph, destination);
+    let bindings = select_bindings(graph, &mut local, pattern)?;
+    materialise_select(graph, &local, bindings)
+}
+
+pub(crate) fn eval_select_with_pattern_source(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    alternate: (usize, &sparq_core::store::TripleStore),
+    input: Option<&GraphPattern>,
+) -> Result<QueryResult, String> {
+    budget::check(0)?;
     let mut local = LocalVocab::for_dataset(graph);
-    let bindings = eval_modified(graph, &mut local, pattern)?;
+    let initial = input
+        .map(|pattern| eval_modified(graph, &mut local, pattern))
+        .transpose()?;
+    let mut bindings = eval_bgp_from::<true>(graph, patterns, Some(alternate), initial)?;
+    if bindings.rows.is_empty() {
+        // The plan can stop before visiting every relation. Recover the full
+        // schema from the original patterns, including nested triple terms.
+        bindings.vars = input.map(in_scope_vars).unwrap_or_default();
+        for pattern in patterns {
+            collect_quoted_vars(pattern, &mut bindings.vars);
+        }
+    }
+    budget::check_with_width(bindings.rows.len(), bindings.vars.len())?;
+    materialise_select(graph, &local, bindings)
+}
+
+fn materialise_select(
+    graph: &Graph,
+    local: &LocalVocab,
+    bindings: Bindings,
+) -> Result<QueryResult, String> {
     // Final budget gate: converts a row-capped/timed-out evaluation (including the
     // uninstrumented rayon branches) into the error before the expensive term
     // materialisation below.
@@ -24,7 +65,7 @@ pub fn eval_select(graph: &Graph, pattern: &GraphPattern) -> Result<QueryResult,
     // result — but every row is independent, so do it in parallel on native (the wasm
     // build has no threads and keeps the sequential path). Order is preserved.
     let materialise = |row: &Row| -> Vec<Option<Term>> {
-        col_of.iter().map(|c| c.and_then(|i| term_of(graph, &local, row[i]))).collect()
+        col_of.iter().map(|c| c.and_then(|i| term_of(graph, local, row[i]))).collect()
     };
     // The gate after materialising turns a deadline or cancellation that falls due during it
     // (the sequential path stops early on one) into the budget error, so a late result is
@@ -41,6 +82,342 @@ pub fn eval_select(graph: &Graph, pattern: &GraphPattern) -> Result<QueryResult,
     let rows: Vec<Vec<Option<Term>>> = sequential();
     budget::check(bindings.rows.len())?;
     Ok(QueryResult { vars: out_vars, rows })
+}
+
+/// Only the root can prove the BGP has no surrounding slice, filter, VALUES
+/// or expression. Recursive modifier and seeded evaluations keep their plans.
+fn select_bindings(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    pattern: &GraphPattern,
+) -> Result<Bindings, String> {
+    // A flat BGP cannot have a predicate FILTER or a seeded UNION.
+    #[cfg(feature = "dp-planner")]
+    if let GraphPattern::Project { inner, variables } = pattern {
+        if let GraphPattern::Bgp { patterns } = inner.as_ref() {
+            if patterns.len() >= 3
+                // Deadlines and cancellation allow indexed joins. Keep the
+                // original intermediates for working-set and capacity checks.
+                && !budget::working_set_limited()
+                && !budget::evaluation_capacity_active()
+                // An ordered scan can sort the entire overlay even for a
+                // narrow range. Keep interruptible reads on the ordinary plan.
+                && (!budget::active() || !graph.store().has_overlay())
+                && flat_dp_candidate(patterns)
+                && bgp_uses_binary(patterns)
+            {
+                // The flat path can still fall back to an ordinary parallel scan.
+                budget::check(0)?;
+                let b = eval_flat_select(graph, patterns, &[], BgpOutput::PlainSelect(variables))?;
+                budget::check(b.rows.len())?;
+                return Ok(project_bindings(b, variables));
+            }
+        }
+    }
+    #[cfg(feature = "algebra-rewrite")]
+    if let GraphPattern::Project { inner, variables } = pattern {
+        if let Some(b) = predicate_bind_filter(graph, inner)? {
+            #[cfg(test)]
+            IRI_FILTER_USED.set(true);
+            return Ok(project_bindings(b, variables));
+        }
+    }
+    #[cfg(all(feature = "value-join", feature = "dp-planner"))]
+    if let Some(b) = filter_probe::try_root(graph, local, pattern, false)? {
+        return Ok(b);
+    }
+    eval_query_root(graph, local, pattern)
+}
+
+#[cfg(all(test, feature = "dp-planner", not(target_arch = "wasm32")))]
+fn select_deadline() -> crate::QueryBudget {
+    crate::QueryBudget {
+        deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+        ..Default::default()
+    }
+}
+
+#[cfg(all(test, feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn empty_range_leaves_wide_projection_to_select() {
+    // All terms exist, but the last predicate never has :s as its object.
+    let g = Graph::load_str(
+        "@prefix : <urn:> . :s :p :t . :t :q :u . :u :r :v .",
+        "turtle",
+    )
+    .unwrap();
+    let extra = (0..256).map(|i| format!(" ?v{i}")).collect::<String>();
+    let q = crate::PreparedQuery::parse(&format!(
+        "PREFIX : <urn:> SELECT ?s{extra} WHERE {{ ?s :p ?t . ?t :q ?u . ?u :r :s }}"
+    ))
+    .unwrap();
+    let spargebra::Query::Select {
+        pattern: GraphPattern::Project { inner, variables },
+        ..
+    } = q.query()
+    else {
+        panic!()
+    };
+    let GraphPattern::Bgp { patterns } = inner.as_ref() else {
+        panic!()
+    };
+    let deadline = select_deadline();
+    let input = budget::with_budget(&deadline, || {
+        eval_flat_select(&g, patterns, &[], BgpOutput::PlainSelect(variables))
+    })
+    .unwrap();
+    assert!(input.rows.is_empty());
+    assert!(
+        input.vars.is_empty(),
+        "projection would search these columns"
+    );
+    let result = crate::query_prepared_with_budget(&g, &q, &deadline).unwrap();
+    assert_eq!(&result.vars, variables);
+    assert!(result.is_empty());
+    assert_eq!(
+        crate::count_prepared_with_budget(&g, &q, &deadline).unwrap(),
+        0
+    );
+}
+
+#[cfg(all(
+    test,
+    feature = "dp-planner",
+    feature = "algebra-rewrite",
+    feature = "value-join",
+    not(target_arch = "wasm32"),
+    not(feature = "yannakakis")
+))]
+#[test]
+fn deadline_keeps_single_pattern_scans_and_ask_probes() {
+    let g = Graph::load_str(
+        "@prefix : <urn:> . :a a :T ; :p :b . :b :p :c . :x :member :a, :b .",
+        "turtle",
+    )
+    .unwrap();
+    let deadline = select_deadline();
+    let prepare = |q: &str| prepare_without_rewrite(&format!("PREFIX : <urn:> {q}"));
+    // A missing term, a missing combination of known terms and a hit.
+    for (subject, hit) in [(":missing", false), (":b", false), (":a", true)] {
+        let ask = prepare(&format!("ASK {{ {subject} a :T }}"));
+        let select = prepare(&format!("SELECT ?t WHERE {{ {subject} a ?t }}"));
+        BGP_PREPARATIONS.set(0);
+        filter_probe::ROOT_CHECKED.set(false);
+        let answer = crate::ask_prepared_with_budget(&g, &ask, &deadline).unwrap();
+        assert_eq!(answer, hit, "{subject}");
+        let json = crate::query_json_prepared_with_budget(&g, &select, &deadline).unwrap();
+        let result: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(result["head"]["vars"], serde_json::json!(["t"]));
+        let expected = if hit {
+            serde_json::json!([{"t": {"type": "uri", "value": "urn:T"}}])
+        } else {
+            serde_json::json!([])
+        };
+        assert_eq!(result["results"]["bindings"], expected, "{subject}");
+        // The index count and direct JSON scan need no join preparation.
+        assert_eq!(BGP_PREPARATIONS.take(), 0, "{subject}");
+        assert!(!filter_probe::ROOT_CHECKED.take(), "{subject}");
+    }
+
+    let union = prepare(
+        "ASK { ?s a :T ; :p :b .
+           { ?x :member ?s, ?o . ?o a ?t FILTER(?o != ?s) } UNION
+           { ?x :member ?s, ?o . ?o :p ?v FILTER(?o != ?s) } }",
+    );
+    assert!(crate::ask_prepared_with_budget(&g, &union, &deadline).unwrap());
+    assert!(filter_probe::ROOT_CHECKED.take());
+    assert_eq!(BGP_PREPARATIONS.take(), 3, "prefix and both arms");
+}
+
+#[cfg(all(test, feature = "dp-planner"))]
+#[test]
+fn cancelled_merge_stops_before_projection() {
+    let mut ttl = String::from("@prefix : <http://ex/> . :a :r :warm, :hot .\n");
+    // Complete one group before the larger product. Merge polls report
+    // completed groups even while expanding the next group.
+    for i in 0..32 {
+        ttl.push_str(&format!(":x{i} :p :warm . :y{i} :q :warm .\n"));
+    }
+    for i in 0..128 {
+        ttl.push_str(&format!(":x{i} :p :hot . :y{i} :q :hot . :a :r :k{i} .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let q = crate::PreparedQuery::parse(
+        "PREFIX : <http://ex/> SELECT ?x ?y ?k WHERE { ?x :p ?k . ?y :q ?k . :a :r ?k }",
+    )
+    .unwrap();
+    let spargebra::Query::Select { pattern, .. } = q.query() else {
+        unreachable!()
+    };
+    let run = || select_bindings(&g, &mut LocalVocab::for_dataset(&g), pattern);
+    // Only the final merge can reach this range. Exercise the binding
+    // boundary directly so the materialiser's final check cannot mask it.
+    let result = bind_join_run_grouping::cancel_at(1024..2048, 0, |b| budget::with_budget(b, run));
+    assert_eq!(
+        result.err().as_deref(),
+        Some("query budget exceeded (cancelled)")
+    );
+    // The same plan with the flag left clear must preserve merge order.
+    let live = crate::QueryBudget::cancelled_by(Default::default());
+    let projected = budget::with_budget(&live, run).unwrap();
+    assert_eq!(projected.sorted_by, Some(Variable::new("k").unwrap()));
+    assert_eq!(projected.rows.len(), 32 * 32 + 128 * 128);
+    assert!(projected.rows.iter().all(|row| row.len() == 3));
+}
+
+/// Join a one-column subject range with an all-variable pattern whose
+/// predicate is fixed by an IRI equality. Keep the predicate column.
+#[cfg(feature = "algebra-rewrite")]
+fn predicate_bind_filter(graph: &Graph, inner: &GraphPattern) -> Result<Option<Bindings>, String> {
+    let GraphPattern::Filter { expr, inner } = inner else {
+        return Ok(None);
+    };
+    let GraphPattern::Bgp { patterns } = inner.as_ref() else {
+        return Ok(None);
+    };
+    let Some((var, iri)) = crate::rewrite::as_iri_equality(expr) else {
+        return Ok(None);
+    };
+    if patterns.len() != 2
+        || cfg!(feature = "yannakakis")
+        || trace::enabled()
+        || view::default_is_empty()
+        || !filter_reordering_allowed()
+        || graph.store().has_overlay()
+    {
+        return Ok(None);
+    }
+    // Decline other shapes before resolving constants or estimating index ranges.
+    let Some(i) = patterns
+        .iter()
+        .position(|p| pattern_var_pos(p, var) == Some(1))
+    else {
+        return Ok(None);
+    };
+    let seed = 1 - i;
+    let (anchor, lookup) = (&patterns[seed], &patterns[i]);
+    if !matches!(lookup.subject, TermPattern::Variable(_))
+        || !matches!(lookup.object, TermPattern::Variable(_))
+        || has_intra_triple_repeated_var(lookup)
+        || anchor.subject != lookup.subject
+        || !matches!(anchor.predicate, NamedNodePattern::NamedNode(_))
+        || !matches!(
+            anchor.object,
+            TermPattern::NamedNode(_) | TermPattern::Literal(_)
+        )
+    {
+        return Ok(None);
+    }
+    budget::check(0)?;
+    let prepared = prepare_bgp(graph, patterns)?;
+    if prepared[seed].est == 0 {
+        return Ok(Some(Bindings::unsorted(collect_vars(patterns), vec![])));
+    }
+    if goo_seed(&prepared) != seed || !prepared[i].prefer_bind(prepared[seed].est) {
+        return Ok(None);
+    }
+    let id = graph.id_of(&Term::NamedNode(iri.clone())).unwrap_or(NO_ID);
+    let store = graph.store();
+    let scan_limit = prepared[seed].est.saturating_mul(BIND_PROBE_COST);
+    // The grouped bind join opens its own predicate range. Decline common
+    // predicates from the stored count before touching that index. Check
+    // the actual range below too, since statistics are only a planning hint.
+    if !store.is_compressed()
+        && prepared[seed].est >= CAPPED_SEED_BLOCK
+        && store
+            .pred_stat(id)
+            .is_none_or(|stat| stat.count <= scan_limit)
+    {
+        if let Some(rows) = seek_predicate(graph, id, &prepared[seed], scan_limit)? {
+            let vars = collect_vars(std::slice::from_ref(lookup));
+            return Ok(Some(Bindings::unsorted(vars, rows)));
+        }
+    }
+    let mut filters = [None; 2];
+    filters[i] = Some((1, ScanCmp::Predicate(id)));
+    eval_bgp_binary(graph, patterns, &filters).map(Some)
+}
+
+/// Seek the filtered predicate's subjects in the unique anchor range. Both
+/// scans are subject-ordered. Keep their buffers off the ordinary SELECT path.
+#[cfg(feature = "algebra-rewrite")]
+#[inline(never)]
+fn seek_predicate(
+    graph: &Graph,
+    id: Id,
+    anchor: &Prepared,
+    scan_limit: usize,
+) -> Result<Option<Vec<Row>>, String> {
+    use sparq_core::store::Perm;
+    let Some(matches) = graph.store().scan_perm(&[None, Some(id), None], Perm::Pso) else {
+        return Ok(None);
+    };
+    #[cfg(test)]
+    bind_join_run_grouping::observe_scan(matches.perm);
+    if matches.rows.len() > scan_limit {
+        return Ok(None);
+    }
+    let subjects = graph.store().scan(&anchor.id_pat);
+    let mut rest = subjects.rows.as_ref();
+    let mut rows = Vec::new();
+    'blocks: for block in matches.rows.chunks(1024) {
+        budget::check(0)?;
+        #[cfg(all(
+            feature = "dp-planner",
+            feature = "parallel",
+            not(target_arch = "wasm32")
+        ))]
+        let block = {
+            let mut probes = block;
+            if matches.rows.len() <= subjects.rows.len() / BIND_PROBE_COST {
+                while let Some(batch) = sparse_subjects::<1>(&mut probes, &mut rest) {
+                    for (&[p, s, o], found) in batch {
+                        if found {
+                            rows.push(smallvec::smallvec![s, p, o]);
+                        }
+                    }
+                }
+            }
+            probes
+        };
+        for &[p, s, o] in block {
+            // Two bound slots leave the subject last in either index.
+            rest = &rest[bind_seek(rest, 2, s)..];
+            let Some(first) = rest.first() else {
+                break 'blocks;
+            };
+            if first[2] == s {
+                rows.push(smallvec::smallvec![s, p, o]);
+            }
+        }
+    }
+    Ok(Some(rows))
+}
+
+#[cfg(feature = "dp-planner")]
+pub(super) fn flat_dp_candidate(patterns: &[TriplePattern]) -> bool {
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return false;
+    }
+    (2..=crate::dp::MAX_PATTERNS).contains(&patterns.len())
+        && crate::dp::active().is_some_and(|cfg| cfg.max_subgraphs > 0)
+        && !trace::enabled()
+        && !view::default_is_empty()
+        && !patterns.iter().any(has_quoted_triple_term)
+}
+
+#[cfg(feature = "dp-planner")]
+pub(super) fn eval_flat_select(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    filters: &[Option<(usize, ScanCmp)>],
+    output: BgpOutput,
+) -> Result<Bindings, String> {
+    Ok(
+        eval_flat_binary_inner::<false>(graph, patterns, filters, &[], None, None, output)?
+            .unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![])),
+    )
 }
 
 /// Map `rows` through `materialise`, re-checking the installed budget's deadline and
@@ -61,6 +438,8 @@ fn materialise_budgeted<T>(rows: &[Row], materialise: impl Fn(&Row) -> T) -> Vec
 /// for the common (dictionary) case, which is the allocator-bound cost of materialising.
 #[inline]
 pub(super) fn write_id_json(graph: &Graph, local: &LocalVocab, id: Id, s: &mut String) {
+    #[cfg(all(test, feature = "parallel"))]
+    parallel_json_tests::CELLS.with(|n| n.set(n.get() + 1));
     if dict::is_inline(id) {
         crate::json::inline_int_json(s, id - dict::INLINE_BASE);
     } else if is_local(id) {
@@ -91,6 +470,32 @@ pub(super) fn write_store_id_json(graph: &Graph, id: Id, s: &mut String) {
             }
             parts => crate::json::parts_to_json(s, parts),
         }
+    }
+}
+
+// Byte ranges refer only to the current output string. A repeated ID
+// within that fragment needs neither a dictionary lookup nor escaping.
+const RECENT_TERMS: usize = 64;
+type RecentTerm = Option<(Id, usize, usize)>;
+
+#[inline]
+fn write_recent_term(
+    out: &mut String,
+    id: Id,
+    recent: &mut [RecentTerm],
+    write: impl FnOnce(&mut String),
+) {
+    let slot = recent.get_mut(id as usize % RECENT_TERMS);
+    if let Some(&Some((cached, start, end))) = slot.as_deref() {
+        if cached == id {
+            out.extend_from_within(start..end);
+            return;
+        }
+    }
+    let start = out.len();
+    write(out);
+    if let Some(slot) = slot {
+        *slot = Some((id, start, out.len()));
     }
 }
 
@@ -139,17 +544,11 @@ pub(super) fn single_pattern_scan_json_emit(
         GraphPattern::Project { inner, variables } => (Some(variables), inner),
         other => (None, other),
     };
-    if !is_conjunctive(inner) {
-        return None;
-    }
-    let mut patterns = Vec::new();
-    let mut filters = Vec::new();
-    flatten_conjunction(inner, &mut patterns, &mut filters);
+    let (patterns, filters) = scan_conjunction(inner)?;
     if patterns.len() != 1 {
         return None;
     }
-    // Only pushed-down sargable numeric FILTER(s); a residual filter needs the general
-    // expression evaluator.
+    // Only pushed-down numeric or temporal comparisons can run inside the scan.
     let (pat_filters, residual) = split_sargable(graph, &patterns, &filters);
     if !residual.is_empty() {
         return None;
@@ -164,16 +563,27 @@ pub(super) fn single_pattern_scan_json_emit(
         Some(vs) => vs.iter().filter(|v| !v.as_str().starts_with(BNODE_VAR_PREFIX)).cloned().collect(),
         None => pos_vars.iter().flatten().filter(|v| !v.as_str().starts_with(BNODE_VAR_PREFIX)).cloned().collect(),
     };
-    let cols: Vec<Option<usize>> = out_vars.iter().map(|v| pos_vars.iter().position(|x| x.as_ref() == Some(v))).collect();
-
+    // Every match binds the same columns. Escape each key once. Unbound
+    // projected variables appear only in the header.
+    let mut cols = Vec::with_capacity(out_vars.len());
     let mut head = String::from("{\"head\":{\"vars\":[");
     for (i, v) in out_vars.iter().enumerate() {
         if i > 0 {
             head.push(',');
         }
+        let start = head.len();
         head.push('"');
         crate::json::escape_into(&mut head, v.as_str());
         head.push('"');
+        if let Some(c) = pos_vars.iter().position(|x| x.as_ref() == Some(v)) {
+            let mut key = String::with_capacity(head.len() - start + 2);
+            if !cols.is_empty() {
+                key.push(',');
+            }
+            key.push_str(&head[start..]);
+            key.push(':');
+            cols.push((key, c));
+        }
     }
     head.push_str("]},\"results\":{\"bindings\":[");
     if unsat {
@@ -182,167 +592,115 @@ pub(super) fn single_pattern_scan_json_emit(
         return Some(());
     }
 
-    let scan = match filt {
-        Some((c, _)) => graph.store().scan_sorted(&id_pat, c),
-        None => graph.store().scan(&id_pat),
-    };
-    // Range-prune an all-inline filter column (identical to scan_to_bindings) so the
-    // order matches the general path exactly (byte-identical output).
-    let mut scan_rows: &[[Id; 3]] = scan.rows.as_ref();
-    if let Some((fpos, cmp)) = filt {
-        let actual_sort = scan.perm.order().into_iter().find(|&c| id_pat[c].is_none());
-        if actual_sort == Some(fpos) && scan_rows.first().is_some_and(|r| dict::is_inline(scan.to_spo(r)[fpos])) {
-            scan_rows = match inline_pass_values(cmp) {
-                Some((lo, hi)) => {
-                    let (lo_id, hi_id) = (dict::INLINE_BASE + lo, dict::INLINE_BASE + hi);
-                    let start = scan_rows.partition_point(|r| scan.to_spo(r)[fpos] < lo_id);
-                    let end = scan_rows.partition_point(|r| scan.to_spo(r)[fpos] <= hi_id);
-                    &scan_rows[start..end]
-                }
-                None => &[],
-            };
-        }
-    }
-    // Per-row check: a no-op on a fully range-pruned slice; required for a mixed-datatype
-    // column where pruning was skipped.
-    let passes = |row: &[Id; 3]| -> bool {
-        match filt {
-            Some((fpos, cmp)) => cmp.test_id(graph, scan.to_spo(row)[fpos]),
-            None => true,
-        }
-    };
-    let write_row = |row: &[Id; 3], s: &mut String| {
-        let spo = scan.to_spo(row);
+    let write_row = |spo: [Id; 3], s: &mut String, recent: &mut [RecentTerm]| {
         s.push('{');
-        let mut first = true;
-        for (vi, &col) in cols.iter().enumerate() {
-            let Some(c) = col else { continue };
-            if !first {
-                s.push(',');
-            }
-            first = false;
-            s.push('"');
-            crate::json::escape_into(s, out_vars[vi].as_str());
-            s.push_str("\":");
-            write_store_id_json(graph, spo[c], s);
+        for (key, c) in &cols {
+            s.push_str(key);
+            let id = spo[*c];
+            write_recent_term(s, id, recent, |s| write_store_id_json(graph, id, s));
         }
         s.push('}');
     };
 
+    let mut recent = [None; RECENT_TERMS];
     let mut s = head;
-    // roborev 1538 / sq-7d3dj.10 (audit item 6): fan the JSON serialize out
-    // across cores when the installed budget cannot be violated by doing so — NO budget,
-    // or a DEADLINE-ONLY budget (the default HTTP server's 30s timeout, which has no
-    // row/byte cap). The fan-out builds every matching fragment before it can know a row
-    // or byte count, so a ROW / BYTE cap stays on the cooperative serial loop below
-    // (which checks `budget::exhausted` every 1024 rows and stops early). A deadline-only
-    // budget is admitted because the coarse `limits.hit(0)` re-check at each par-chunk
-    // boundary stops launching new chunks once the wall-clock deadline passes, bounding
-    // the overrun to ~one chunk per worker. A blanket !budget-active → true flip is
-    // REJECTED (see `parallel_json_fanout`).
-    #[cfg(feature = "parallel")]
-    if scan_rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
-        if let Some(limits) = budget::parallel_json_fanout() {
-            use rayon::prelude::*;
-            // One string per chunk (≈ per worker), not per row — avoids one heap
-            // allocation per result cell. Chunks stay in order, so on the success path
-            // the bytes are identical to the serial path.
-            let chunk = scan_rows.len().div_ceil(rayon::current_num_threads() * 4).max(1);
-            let frags: Vec<(usize, String)> = scan_rows
-                .par_chunks(chunk)
-                .map(|rows| {
-                    // Coarse deadline re-check at the chunk boundary: once the wall-clock
-                    // deadline has passed, every later chunk produces nothing, so at most
-                    // the chunks already in flight (~one per worker) run to completion.
-                    // The installing thread's post-fan-out gate turns the passed deadline
-                    // into the timeout error, discarding this (now partial) result — so a
-                    // skipped chunk NEVER escapes as a truncated body. Under no budget / an
-                    // unexpired deadline this is one non-tripping `Instant` read per chunk.
-                    if limits.hit(0) {
-                        return (0usize, String::new());
-                    }
-                    let mut n = 0usize;
-                    let mut f = String::new();
-                    for row in rows {
-                        if !passes(row) {
-                            continue;
+    let mut written = 0;
+    let mut write_batch = |scan: sparq_core::store::Scan<'_>| {
+        #[cfg(test)]
+        lazy_scan_tests::INPUT.with(|counts| {
+            let (batches, rows) = counts.get();
+            counts.set((batches + 1, rows + scan.rows.len()));
+        });
+        // A pruned batch may have no surviving rows. Still check for cancellation
+        // before fetching the next block.
+        if budget::exhausted(written) {
+            return ControlFlow::Break(());
+        }
+        let (_, rows) = pruned_scan_rows(&scan, &id_pat, filt);
+        let matching = |row: &[Id; 3]| {
+            let spo = scan.to_spo(row);
+            filt.is_none_or(|(pos, cmp)| cmp.test_id(graph, spo[pos]))
+                .then_some(spo)
+        };
+
+        // Only a buffered, single-string request can afford to collect all the
+        // fragments. Streaming must reach the sink without waiting for Rayon.
+        #[cfg(feature = "parallel")]
+        if flush.is_none() && rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
+            if let Some(limits) = budget::parallel_json_fanout() {
+                use rayon::prelude::*;
+                let chunk = rows.len().div_ceil(rayon::current_num_threads() * 4).max(1);
+                let frags: Vec<_> = rows
+                    .par_chunks(chunk)
+                    .map(|part| {
+                        limits.worker_check(0)?;
+                        let mut n = 0;
+                        let mut fragment = String::new();
+                        for spo in part.iter().filter_map(matching) {
+                            if n != 0 {
+                                fragment.push(',');
+                            }
+                            write_row(spo, &mut fragment, &mut []);
+                            n += 1;
                         }
-                        if !f.is_empty() {
-                            f.push(',');
-                        }
-                        n += 1;
-                        write_row(row, &mut f);
-                    }
-                    (n, f)
-                })
-                .collect();
-            // Budget gate on the installing thread over the total row count — and, for a
-            // deadline-only budget, the now-past wall clock: sets the sticky flag the
-            // caller's `budget::check(0)` converts into the budget error (a chunk skipped
-            // above means the deadline is globally past, so this fires deterministically).
-            let total: usize = frags.iter().map(|(n, _)| n).sum();
-            budget::exhausted(total);
-            // Accumulate into `pending` and hand a chunk to `emit` at each flush boundary
-            // (byte-identical concatenation to the old `emit_chunk` Vec layout — only the
-            // chunk *boundaries* differ, and the concat is what the byte-identity contract
-            // covers). `s` already holds the head.
-            let mut pending = s;
-            let mut wrote = false;
-            for (_, f) in frags {
-                if f.is_empty() {
-                    continue;
+                        Ok((n, fragment))
+                    })
+                    .collect::<Result<_, _>>()
+                    .unwrap_or_else(budget::failed_worker_rows);
+                if budget::exhausted(0) {
+                    return ControlFlow::Break(());
                 }
-                if wrote {
-                    pending.push(',');
-                }
-                wrote = true;
-                pending.push_str(&f);
-                if flush.is_some_and(|n| pending.len() >= n) {
-                    if emit(std::mem::take(&mut pending)).is_break() {
-                        return Some(());
+                for (n, fragment) in frags {
+                    if n == 0 {
+                        continue;
                     }
-                    // A cancellation (possibly set by the sink itself) or a deadline that
-                    // passed while emitting stops the stream here, rechecked per chunk.
-                    if budget::exhausted(total) {
-                        return Some(());
+                    if written != 0 {
+                        s.push(',');
                     }
+                    s.push_str(&fragment);
+                    written += n;
                 }
+                return ControlFlow::Continue(());
             }
-            // Never close the document over a result the budget cut short (#4239): the
-            // caller reports the abort, and a sink that saw `]}}` would hold a complete-
-            // looking but truncated body. Rechecked here, not cached from before emission.
-            if !budget::exhausted(total) {
-                pending.push_str("]}}");
-            }
-            if !pending.is_empty() {
-                let _ = emit(pending);
-            }
-            return Some(());
         }
+
+        for (i, row) in rows.iter().enumerate() {
+            if i != 0 && i & 1023 == 0 && budget::exhausted(written) {
+                return ControlFlow::Break(());
+            }
+            let Some(spo) = matching(row) else { continue };
+            if written != 0 {
+                s.push(',');
+            }
+            written += 1;
+            write_row(spo, &mut s, &mut recent);
+            if flush.is_some_and(|n| s.len() >= n) {
+                if budget::exhausted(written) {
+                    return ControlFlow::Break(());
+                }
+                emit(std::mem::take(&mut s))?;
+                recent.fill(None);
+                if budget::exhausted(written) {
+                    return ControlFlow::Break(());
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    };
+
+    let sort_col = filt.map(|(c, _)| c);
+    let flow = if flush.is_some() {
+        graph.store().scan_batches(&id_pat, sort_col, write_batch)
+    } else {
+        write_batch(match sort_col {
+            Some(c) => graph.store().scan_sorted(&id_pat, c),
+            None => graph.store().scan(&id_pat),
+        })
+    };
+    if flow.is_break() {
+        return Some(());
     }
-    let mut written = 0usize;
-    for (i, row) in scan_rows.iter().enumerate() {
-        // Coarse budget check every 1024 scanned rows; the caller's sticky check
-        // turns an early stop into the budget error (never a truncated result).
-        if i & 1023 == 0 && budget::exhausted(written) {
-            break;
-        }
-        if !passes(row) {
-            continue;
-        }
-        if written > 0 {
-            s.push(',');
-        }
-        written += 1;
-        write_row(row, &mut s);
-        if flush.is_some_and(|n| s.len() >= n)
-            && (emit(std::mem::take(&mut s)).is_break() || budget::exhausted(written))
-        {
-            return Some(());
-        }
-    }
-    // Final row-count gate (sticky). An exhausted budget leaves the document unclosed
-    // (#4239), as above.
+    // Never close a document that was cut short by the budget.
     if !budget::exhausted(written) {
         s.push_str("]}}");
     }
@@ -415,7 +773,7 @@ pub fn eval_select_json_emit(
         return Ok(());
     }
     let mut local = LocalVocab::for_dataset(graph);
-    let bindings = eval_modified(graph, &mut local, pattern)?;
+    let bindings = select_bindings(graph, &mut local, pattern)?;
     budget::check(bindings.rows.len())?; // final gate (see eval_select)
 
     let out_vars: Vec<&Variable> = bindings.vars.iter().filter(|v| !v.as_str().starts_with(BNODE_VAR_PREFIX)).collect();
@@ -432,7 +790,7 @@ pub fn eval_select_json_emit(
     }
     head.push_str("]},\"results\":{\"bindings\":[");
 
-    let write_row = |row: &Row, s: &mut String| {
+    let write_row = |row: &Row, s: &mut String, recent: &mut [RecentTerm]| {
         s.push('{');
         let mut first = true;
         for (vi, &col) in col_of.iter().enumerate() {
@@ -448,7 +806,7 @@ pub fn eval_select_json_emit(
             s.push('"');
             crate::json::escape_into(s, out_vars[vi].as_str());
             s.push_str("\":");
-            write_id_json(graph, &local, id, s);
+            write_recent_term(s, id, recent, |s| write_id_json(graph, &local, id, s));
         }
         s.push('}');
     };
@@ -474,42 +832,34 @@ pub fn eval_select_json_emit(
             .rows
             .par_chunks(chunk)
             .map(|rows| {
-                // Coarse deadline/cancel re-check at the chunk boundary: once the budget is
-                // past, every later chunk produces nothing, so at most the chunks already in
-                // flight (~one per worker) run to completion. The post-fan-out gate below
-                // turns that into the budget error and discards this (now partial) result —
-                // a skipped chunk never escapes as a truncated body. Under no budget this is
-                // one non-tripping read per chunk.
-                if limits.hit(0) {
-                    return String::new();
-                }
+                limits.worker_check(0)?;
                 let mut f = String::new();
+                // Offsets belong to this fragment and never cross a flush boundary.
+                let mut recent = [None; RECENT_TERMS];
                 for (k, row) in rows.iter().enumerate() {
                     if k > 0 {
                         f.push(',');
                     }
-                    write_row(row, &mut f);
+                    write_row(row, &mut f, &mut recent);
                 }
-                f
+                Ok(f)
             })
-            .collect();
+            .collect::<Result<_, _>>()
+            .unwrap_or_else(budget::failed_worker_rows);
         // Accumulate into `s` (which already holds the head) and hand a chunk to `emit` at
         // each flush boundary. The concatenation is byte-identical to the old `emit_chunk`
-        // Vec layout; only the chunk boundaries differ. A skipped (empty) fragment is
-        // dropped rather than separated by a comma; every non-skipped chunk holds at least
-        // one row object, so on the untripped path the `wrote` flag is exactly `i > 0`.
-        let mut wrote = false;
-        for f in frags {
-            if f.is_empty() {
-                continue;
-            }
-            if wrote {
+        // Vec layout. Every successful chunk contains at least one row.
+        for (i, f) in frags.into_iter().enumerate() {
+            if i != 0 {
                 s.push(',');
             }
-            wrote = true;
             s.push_str(&f);
-            if flush.is_some_and(|n| s.len() >= n) && emit(std::mem::take(&mut s)).is_break() {
-                return Ok(());
+            if flush.is_some_and(|n| s.len() >= n) {
+                // The previous sink call may have cancelled the query.
+                budget::check(bindings.rows.len())?;
+                if emit(std::mem::take(&mut s)).is_break() {
+                    return Ok(());
+                }
             }
         }
         // Post-serialization gate: a deadline that fell due (or a cancellation raised)
@@ -528,7 +878,7 @@ pub fn eval_select_json_emit(
         if i > 0 {
             s.push(',');
         }
-        write_row(row, &mut s);
+        write_row(row, &mut s, &mut []);
         if flush.is_some_and(|n| s.len() >= n) && emit(std::mem::take(&mut s)).is_break() {
             return Ok(());
         }
@@ -539,31 +889,50 @@ pub fn eval_select_json_emit(
     Ok(())
 }
 
+/// The modifier spine used by both ASK execution and plan replay.
+/// Borrow an unchanged plan so index counts and existence probes can finish
+/// without copying the query tree.
+pub(crate) fn ask_plan(pattern: &GraphPattern) -> Cow<'_, GraphPattern> {
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        // Proof markers reference the original tree.
+        return Cow::Borrowed(pattern);
+    }
+    ask_simplify(pattern).map_or(Cow::Borrowed(pattern), Cow::Owned)
+}
+
 /// ASK evaluation: `true` iff `pattern` has at least one solution. ASK observes only
 /// solution EXISTENCE, so the plan is first simplified shape-locally (`ask_simplify`:
 /// ORDER BY / DISTINCT stripped where provably emptiness-neutral) and then wrapped in
-/// a `LIMIT 1` slice so the capped paths — the early-terminating single-pattern scan
-/// AND the block-driven conjunctive join chain plus the capped UNION / OPTIONAL /
-/// Join arms of `try_capped` — stop at the first complete solution instead of
-/// materialising the full result. Shapes without a capped path evaluate normally
+/// a `LIMIT 1` slice. Standalone cyclic BGPs stop at the first complete
+/// solution. Scans, binary joins, UNION and OPTIONAL can also stop early
+/// through `try_capped`. Shapes without a capped path evaluate normally
 /// (the row count is irrelevant — only emptiness is observed).
 /// (sq-7d3dj.30.8)
 pub fn eval_ask(graph: &Graph, pattern: &GraphPattern) -> Result<bool, String> {
-    // Fail-closed: an armed zk-trace recorder keeps the ORIGINAL plan (its operator
-    // markers reference the unsimplified tree; every capped path below already
-    // declines while recording, so the recorded evaluation is the full one).
-    #[cfg(feature = "zk")]
-    let simplified = if crate::zk::enabled() { pattern.clone() } else { ask_simplify(pattern) };
-    #[cfg(not(feature = "zk"))]
-    let simplified = ask_simplify(pattern);
+    let simplified = ask_plan(pattern);
     // Exact-count fast path (a single-pattern BGP answers from the index).
     if let Some(n) = try_count(graph, &simplified) {
         budget::check(0)?;
         return Ok(n > 0);
     }
-    let sliced = GraphPattern::Slice { inner: Box::new(simplified), start: 0, length: Some(1) };
     let mut local = LocalVocab::for_dataset(graph);
-    let b = eval_modified(graph, &mut local, &sliced)?;
+    #[cfg(feature = "value-join")]
+    if let Some(answer) = eqjoin::try_ask(graph, &mut local, &simplified)? {
+        budget::check(0)?;
+        return Ok(answer);
+    }
+    #[cfg(all(feature = "value-join", feature = "dp-planner"))]
+    if let Some(b) = filter_probe::try_root(graph, &mut local, &simplified, true)? {
+        budget::check(b.rows.len())?;
+        return Ok(!b.rows.is_empty());
+    }
+    let sliced = GraphPattern::Slice {
+        inner: Box::new(simplified.into_owned()),
+        start: 0,
+        length: Some(1),
+    };
+    let b = eval_query_root(graph, &mut local, &sliced)?;
     budget::check(b.rows.len())?;
     Ok(!b.rows.is_empty())
 }
@@ -585,20 +954,92 @@ pub fn eval_ask(graph: &Graph, pattern: &GraphPattern) -> Result<bool, String> {
 ///   depends on the actual rows. In particular aggregation / HAVING is NEVER
 ///   touched: an empty-group aggregate still yields a solution, so `Group` must
 ///   evaluate as-is.
-pub(super) fn ask_simplify(p: &GraphPattern) -> GraphPattern {
+///
+/// Return `None` when the whole subtree can be reused.
+fn ask_simplify(p: &GraphPattern) -> Option<GraphPattern> {
     match p {
         GraphPattern::OrderBy { inner, .. }
         | GraphPattern::Distinct { inner }
-        | GraphPattern::Reduced { inner } => ask_simplify(inner),
-        GraphPattern::Project { inner, variables } => GraphPattern::Project {
-            inner: Box::new(ask_simplify(inner)),
+        | GraphPattern::Reduced { inner } => {
+            Some(ask_simplify(inner).unwrap_or_else(|| inner.as_ref().clone()))
+        }
+        GraphPattern::Project { inner, variables } => Some(GraphPattern::Project {
+            inner: Box::new(ask_simplify(inner)?),
             variables: variables.clone(),
-        },
-        GraphPattern::Union { left, right } => GraphPattern::Union {
-            left: Box::new(ask_simplify(left)),
-            right: Box::new(ask_simplify(right)),
-        },
-        other => other.clone(),
+        }),
+        GraphPattern::Union { left, right } => {
+            let new_left = ask_simplify(left);
+            let new_right = ask_simplify(right);
+            if new_left.is_none() && new_right.is_none() {
+                return None;
+            }
+            Some(GraphPattern::Union {
+                left: new_left.map(Box::new).unwrap_or_else(|| left.clone()),
+                right: new_right.map(Box::new).unwrap_or_else(|| right.clone()),
+            })
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FIRST_COUNT_PATTERN: std::cell::Cell<*const GraphPattern> =
+        const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+#[test]
+fn ground_ask_passes_the_prepared_pattern_to_try_count() {
+    let g = Graph::load_str("<urn:a> <urn:p> 1 .", "turtle").unwrap();
+    let ask = crate::PreparedQuery::parse("ASK { <urn:a> <urn:p> 1 }").unwrap();
+    let spargebra::Query::Ask { pattern, .. } = ask.query() else {
+        unreachable!()
+    };
+    FIRST_COUNT_PATTERN.take();
+    assert!(crate::ask_prepared(&g, &ask).unwrap());
+    assert!(std::ptr::eq(FIRST_COUNT_PATTERN.take(), pattern));
+}
+
+#[test]
+fn ask_borrows_unchanged_plans_and_preserves_modifier_scope() {
+    let g = Graph::load_str("<urn:a> <urn:p> 1, 2 .", "turtle").unwrap();
+    for (body, borrowed, answer) in [
+        ("{ <urn:a> <urn:p> 1 }", true, true),
+        ("{ <urn:b> <urn:p> 1 }", true, false),
+        ("{ ?s <urn:p> ?n FILTER(?n > 2) }", true, false),
+        ("{ { ?s <urn:p> 3 } UNION { ?s <urn:p> 2 } }", true, true),
+        ("{ ?s <urn:p> ?n } ORDER BY ?n", false, true),
+        (
+            "{ SELECT DISTINCT ?s WHERE { ?s <urn:p> ?n } OFFSET 1 }",
+            true,
+            false,
+        ),
+        (
+            "{ { SELECT DISTINCT ?s WHERE { ?s <urn:p> 1 } }
+               UNION { SELECT REDUCED ?s WHERE { ?s <urn:p> 3 } } }",
+            false,
+            true,
+        ),
+        (
+            "{ { SELECT DISTINCT ?s WHERE { ?s <urn:p> 3 } } UNION { ?s <urn:p> 2 } }",
+            false,
+            true,
+        ),
+        (
+            "{ { ?s <urn:p> 2 } UNION { SELECT REDUCED ?s WHERE { ?s <urn:p> 3 } } }",
+            false,
+            true,
+        ),
+    ] {
+        let ask = crate::PreparedQuery::parse(&format!("ASK {body}")).unwrap();
+        let spargebra::Query::Ask { pattern, .. } = ask.query() else {
+            unreachable!()
+        };
+        let (_, plan) = crate::explain::query_form_pattern(ask.query());
+        assert_eq!(std::ptr::eq(plan.as_ref(), pattern), borrowed, "{body}");
+        let rows = eval_select(&g, pattern).unwrap();
+        assert_eq!(!rows.rows.is_empty(), answer, "{body}");
+        assert_eq!(crate::ask_prepared(&g, &ask).unwrap(), answer, "{body}");
     }
 }
 
@@ -612,7 +1053,7 @@ pub fn count_select(graph: &Graph, pattern: &GraphPattern) -> Result<usize, Stri
         return Ok(n);
     }
     let mut local = LocalVocab::for_dataset(graph);
-    let bindings = eval_modified(graph, &mut local, pattern)?;
+    let bindings = select_bindings(graph, &mut local, pattern)?;
     budget::check(bindings.rows.len())?; // final gate (see eval_select)
     Ok(bindings.rows.len())
 }
@@ -620,6 +1061,11 @@ pub fn count_select(graph: &Graph, pattern: &GraphPattern) -> Result<usize, Stri
 /// The solution count without materialising, for shapes whose count is exact from
 /// the index: a single-pattern BGP (range size) under projection / OFFSET-LIMIT.
 pub(super) fn try_count(graph: &Graph, p: &GraphPattern) -> Option<usize> {
+    // Recursive calls under a projection must not replace the caller's pattern.
+    #[cfg(test)]
+    if FIRST_COUNT_PATTERN.get().is_null() {
+        FIRST_COUNT_PATTERN.set(p);
+    }
     // zk-trace: a count/ASK answered from the index range consumes NO
     // attributable input triples, so an armed recorder would capture an
     // empty (insufficient) witness set. Disable the pushdown while recording
@@ -725,6 +1171,213 @@ pub(super) fn count_leftjoin(
 }
 
 #[cfg(test)]
+mod lazy_scan_tests {
+    use super::*;
+    use crate::{query, query_json, query_json_stream_with_budget, QueryBudget};
+    use std::fmt::Write;
+
+    thread_local! {
+        // Count input batches and rows handed to the serializer, including
+        // rows that a pushed-down predicate will subsequently discard.
+        pub(super) static INPUT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    }
+
+    const DUMP: &str = "SELECT ?s ?p ?o WHERE { ?s ?p ?o }";
+
+    fn stream(graph: &Graph, q: &str) -> (String, usize) {
+        INPUT.set((0, 0));
+        let mut body = String::new();
+        query_json_stream_with_budget(graph, q, &QueryBudget::unlimited(), |chunk| {
+            body.push_str(&chunk);
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        (body, INPUT.get().0)
+    }
+
+    #[test]
+    fn repeated_terms_require_an_exact_id_even_after_a_collision() {
+        let graph = Graph::load_str(r#"<http://ex/s> <http://ex/p> "stored" ."#, "turtle").unwrap();
+        let store = graph
+            .dict()
+            .lookup(&Term::Literal(Literal::new_simple_literal("stored")));
+        assert_ne!(store, NO_ID);
+        let mut local = LocalVocab::for_dataset(&graph);
+        let computed = local.intern(Term::Literal(Literal::new_simple_literal(
+            "Ω\n\"".repeat(100),
+        )));
+        let inline = dict::INLINE_BASE;
+        let ids = [
+            store, store, inline, computed, computed, inline, inline, store,
+        ];
+        let mut expected = String::new();
+        for id in ids {
+            write_id_json(&graph, &local, id, &mut expected);
+        }
+        // The local and inline IDs compete for one slot. The stored
+        // term survives in another, even as the string grows.
+        for (slots, misses) in [(0, ids.len()), (RECENT_TERMS, 4)] {
+            let mut recent = vec![None; slots];
+            let mut actual = String::new();
+            let mut writes = 0;
+            for id in ids {
+                write_recent_term(&mut actual, id, &mut recent, |s| {
+                    writes += 1;
+                    write_id_json(&graph, &local, id, s);
+                });
+            }
+            assert_eq!(actual, expected);
+            assert_eq!(writes, misses);
+        }
+    }
+
+    #[test]
+    fn first_flush_can_stop_a_compressed_dump_before_the_scan_finishes() {
+        let nt: String = (0..4000)
+            .map(|i| format!("<http://ex/s{i}> <http://ex/p> \"v{i}\" .\n"))
+            .collect();
+        let graph = Graph::load_str_compressed(&nt, "ntriples").unwrap();
+        INPUT.set((0, 0));
+        let mut at_break = None;
+        query_json_stream_with_budget(&graph, DUMP, &QueryBudget::unlimited(), |chunk| {
+            assert!(at_break.is_none());
+            assert!(chunk.starts_with("{\"head\""));
+            // The flush can overshoot the target by at most one binding.
+            assert!((64 * 1024..64 * 1024 + 256).contains(&chunk.len()));
+            let (batches, rows) = INPUT.get();
+            assert!(
+                batches > 1 && rows < graph.len(),
+                "input at first flush: {rows}"
+            );
+            at_break = Some((batches, rows));
+            ControlFlow::Break(())
+        })
+        .unwrap();
+        assert_eq!(at_break, Some(INPUT.get()), "scan continued after Break");
+
+        // A cap spans blocks, even when the sink would otherwise stop at the
+        // first flush. A later batch cannot reset the count or hide the error.
+        let budget = QueryBudget {
+            max_rows: Some(200),
+            ..QueryBudget::unlimited()
+        };
+        let result = query_json_stream_with_budget(&graph, DUMP, &budget, |_| {
+            panic!("an over-budget chunk reached the sink")
+        });
+        assert_eq!(result.unwrap_err(), "query budget exceeded (max-rows)");
+    }
+
+    #[test]
+    fn randomized_scan_bytes_match_materialized_terms() {
+        let mut state = 0xbc12_73dfu32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        let mut ttl = String::from("@prefix e: <http://ex/> .\ne:remove e:n 222 .\n");
+        for i in 0..1500 {
+            let value = next() % 512;
+            let mixed = match next() % 4 {
+                0 => format!("{value}.5"),
+                1 => format!("\"quoted \\\"{value}\\\" Ω\"@fr"),
+                2 => format!("e:s{value}"),
+                _ => value.to_string(),
+            };
+            writeln!(ttl, "e:s{i} e:n {value} ; e:m {mixed} .").unwrap();
+        }
+        for (compressed, mut graph) in [
+            (false, Graph::load_str(&ttl, "turtle").unwrap()),
+            (true, Graph::load_str_compressed(&ttl, "turtle").unwrap()),
+        ] {
+            for overlay in [false, true] {
+                if overlay {
+                    crate::update_in_place(
+                        &mut graph,
+                        "PREFIX e: <http://ex/> DELETE DATA { e:remove e:n 222 }; INSERT DATA { e:new e:n 123 }",
+                    )
+                    .unwrap();
+                    assert!(graph.store().has_overlay());
+                }
+                // Only scans that include e:n intersect the pending changes.
+                let check = |q: &str, includes_n: bool| {
+                    let (body, batches) = stream(&graph, q);
+                    if compressed || (overlay && includes_n) {
+                        assert!(batches > 1, "expected incremental batches for {q}");
+                    } else {
+                        assert_eq!(batches, 1, "expected a single raw range for {q}");
+                    }
+                    let expected = crate::json::to_sparql_json(&query(&graph, q).unwrap());
+                    assert!(body == expected, "materialized terms differ for {q}");
+                    assert!(
+                        body == query_json(&graph, q).unwrap(),
+                        "buffered bytes differ for {q}"
+                    );
+                };
+                check(DUMP, true);
+                check("SELECT ?o ?absent ?s WHERE { ?s <http://ex/n> ?o }", true);
+                check(
+                    "SELECT ?s WHERE { ?s <http://ex/n> ?o FILTER(?o < 0) }",
+                    true,
+                );
+                for op in ["<", "<=", "=", ">=", ">"] {
+                    for p in ["m", "n"] {
+                        let k = next() % 512;
+                        let q = format!(
+                            "SELECT ?o ?s WHERE {{ ?s <http://ex/{p}> ?o FILTER(?o {op} {k}) }}"
+                        );
+                        check(&q, p == "n");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_scan_declines_without_bypassing_the_general_evaluator() {
+        let ttl: String = (0..300)
+            .map(|i| format!("<http://ex/s{i}> <http://ex/p> <http://ex/s0> .\n"))
+            .collect();
+        let g = Graph::load_str_compressed(&ttl, "ntriples").unwrap();
+        let (dump, batches) = stream(&g, DUMP);
+        assert!(batches > 1);
+        let exact = "SELECT * WHERE { <http://ex/s0> <http://ex/p> <http://ex/s0> }";
+        assert_eq!(
+            stream(&g, exact),
+            (crate::json::to_sparql_json(&query(&g, exact).unwrap()), 1)
+        );
+        for q in [
+            "SELECT ?x WHERE { ?x ?p ?x }",
+            "SELECT ?s WHERE { ?s ?p ?o FILTER(isIRI(?s)) }",
+            "SELECT ?s WHERE { ?s ?p ?o } LIMIT 1",
+        ] {
+            let (body, batches) = stream(&g, q);
+            assert_eq!(batches, 0, "failed to decline {q}");
+            assert_eq!(body, crate::json::to_sparql_json(&query(&g, q).unwrap()));
+        }
+        let view = crate::DatasetView {
+            base: &g,
+            named: Default::default(),
+            default: crate::DefaultGraphMode::Empty,
+        };
+        let (empty, batches) = crate::with_view(&view, || stream(&g, DUMP));
+        assert_eq!(batches, 0);
+        assert!(empty.ends_with("\"bindings\":[]}}"));
+        assert_ne!(empty, dump);
+
+        #[cfg(feature = "zk")]
+        {
+            let _guard = crate::zk::install();
+            assert_eq!(stream(&g, DUMP), (dump, 0));
+            let trace = crate::zk::take();
+            assert_eq!(trace.patterns.len(), 1);
+            assert_eq!(trace.patterns[0].triples.len(), g.len());
+        }
+    }
+}
+
+#[cfg(test)]
 mod materialise_budget_tests {
     use super::*;
     use crate::QueryBudget;
@@ -782,5 +1435,443 @@ mod materialise_budget_tests {
         });
         assert!(gate.is_ok());
         assert_eq!(done, (0..5000u64).map(|i| i as Id).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(all(test, feature = "algebra-rewrite"))]
+thread_local! {
+    static IRI_FILTER_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, feature = "algebra-rewrite"))]
+fn prepare_without_rewrite(q: &str) -> crate::PreparedQuery {
+    let (raw, versions) = crate::parse_versioned_query(spargebra::SparqlParser::new(), q).unwrap();
+    crate::PreparedQuery::from_query_with_versions(raw, versions).unwrap()
+}
+
+#[cfg(all(test, feature = "algebra-rewrite", not(feature = "yannakakis")))]
+#[test]
+fn declined_iri_filters_prepare_the_bgp_once() {
+    let g = Graph::load_str_compressed(
+        r#"<urn:d> <urn:title> "T" ; <urn:by> <urn:a>, <urn:b> ; a <urn:Article> ;
+                   <urn:self> <urn:self> ."#,
+        "turtle",
+    )
+    .unwrap();
+    for (lookup, filter) in [
+        ("?d <urn:by> ?a", "?a = <urn:a>"),
+        ("?d a ?a", "<urn:Article> = ?a"),
+        ("?d ?p ?a", "?a = <urn:a>"),
+        ("?d ?p <urn:a>", "?p = <urn:by>"),
+        ("?d ?p ?p", "sameTerm(?p, <urn:self>)"),
+    ] {
+        let q = format!(r#"SELECT ?d WHERE {{ ?d <urn:title> "T" . {lookup} FILTER({filter}) }}"#);
+        let prepared = prepare_without_rewrite(&q);
+        BGP_PREPARATIONS.set(0);
+        let result = crate::query_prepared(&g, &prepared).unwrap();
+        let subject = Term::NamedNode(oxrdf::NamedNode::new("urn:d").unwrap());
+        assert_eq!(result.rows, [[Some(subject)]], "{q}");
+        assert_eq!(BGP_PREPARATIONS.get(), 1, "{q}");
+    }
+}
+
+#[cfg(all(test, feature = "algebra-rewrite", not(feature = "yannakakis")))]
+#[test]
+fn missing_filter_anchors_prepare_the_bgp_once() {
+    let g = Graph::load_str_compressed(
+        r#"@prefix : <urn:> .
+           :a a :Employee ; :id "A" ; :team :t ; :role :lead .
+           :idle a :Team .
+           :b :role :staff ; :team :other . :project :member :a, :b ; :reviewer :a, :b ."#,
+        "turtle",
+    )
+    .unwrap();
+    let general = crate::QueryBudget {
+        strict_numeric_capacity: true,
+        ..Default::default()
+    };
+    let check = |q: &str| {
+        let prepared = prepare_without_rewrite(&format!("PREFIX : <urn:> {q}"));
+        let expected = crate::query_prepared_with_budget(&g, &prepared, &general).unwrap();
+        assert!(expected.is_empty(), "{q}");
+        BGP_PREPARATIONS.set(0);
+        let actual = crate::query_prepared(&g, &prepared).unwrap();
+        assert_eq!(actual.vars, expected.vars, "{q}");
+        assert_eq!(actual.rows, expected.rows, "{q}");
+        assert_eq!(BGP_PREPARATIONS.get(), 1, "{q}");
+    };
+    check(r#"SELECT ?v WHERE { ?s :id "absent" . ?s ?p ?v FILTER(?p = :role) }"#);
+    check("SELECT ?v ?s WHERE { ?s ?p ?v . ?s :team :absent FILTER(?p = :role) }");
+    check("SELECT ?v ?s WHERE { ?s ?p ?v . ?s :team :idle FILTER(?p = :role) }");
+    #[cfg(all(feature = "value-join", feature = "dp-planner"))]
+    for (form, prefix) in [
+        ("ASK", r#"?s a :Employee ; :id "absent""#),
+        ("SELECT ?r ?s", r#"?s a :absent ; :id "A""#),
+        ("SELECT DISTINCT ?r", r#"?s :unknown "A" ; a :Employee"#),
+        ("ASK", "?s a :Employee ; :team :idle"),
+        ("ASK", r#"?s :id "A" ; :team :other"#),
+        ("SELECT ?r ?s", r#"?s :team :other ; :id "A""#),
+        ("SELECT ?r ?s", "?s :team :idle ; a :Employee"),
+    ] {
+        check(&format!(
+            r#"{form} WHERE {{
+                {prefix} .
+                {{ ?p :member ?s, ?o . ?o :role ?r FILTER(?o != ?s) }}
+                UNION
+                {{ ?p :reviewer ?s, ?o . ?o :role ?r FILTER(?o != ?s) }}
+            }}"#
+        ));
+    }
+}
+
+#[cfg(all(test, feature = "dp-planner", feature = "value-join"))]
+#[test]
+fn flat_projection_skips_filtered_root_checks() {
+    let g = Graph::load_str(
+        "@prefix : <urn:> . :a :p :b . :b :q :c . :c :r :d, :e .",
+        "turtle",
+    )
+    .unwrap();
+    let q = "PREFIX : <urn:> SELECT ?s WHERE { ?s :p ?x . ?x :q ?y . ?y :r ?z }";
+    let limited = crate::QueryBudget {
+        max_rows: Some(100),
+        ..Default::default()
+    };
+    let expected = crate::query_with_budget(&g, q, &limited).unwrap();
+    filter_probe::ROOT_CHECKED.take();
+    bind_join_run_grouping::DP_PLAN.take();
+    let live = crate::QueryBudget::cancelled_by(Default::default());
+    let actual = crate::query_with_budget(&g, q, &live).unwrap();
+    assert!(bind_join_run_grouping::DP_PLAN.take().is_some());
+    assert_eq!(actual.len(), 2);
+    assert_eq!(actual.rows, expected.rows);
+    assert!(!filter_probe::ROOT_CHECKED.take());
+}
+
+#[cfg(all(test, feature = "algebra-rewrite", not(feature = "yannakakis")))]
+#[test]
+fn indexed_predicate_preserves_duplicate_subjects_and_bound_predicates() {
+    // The two widest predicates straddle the bind crossover by one
+    // non-matching triple. Both must preserve the same subject multiplicities.
+    let mut data = String::from("@prefix : <urn:> . :outside :rare 0 ; :wide 0 .");
+    for i in 0..1100 {
+        data.push_str(&format!(
+            " :s{i} a :T ; :common 0,1,2,3,4,5,6,7 ; :wide 0,1,2,3,4,5,6,7 ."
+        ));
+        data.push_str(&format!(" :x{i} :disjoint 0 ; :mixed 0 ."));
+        if i % 2 == 0 {
+            data.push_str(&format!(" :s{i} :mixed 1,2,3 ."));
+        }
+    }
+    data.push_str(" :s1 :rare 1, 2 . :s1099 :rare 3 . :other :rare 4 .");
+    // Retain both sides of the former rare-predicate threshold on one subject.
+    for i in 0..137 {
+        data.push_str(&format!(" :s2 :below {i} ; :above {i} ."));
+    }
+    data.push_str(" :s2 :above 137 .");
+    let g = Graph::load_str(&data, "turtle").unwrap();
+    let general = crate::QueryBudget {
+        strict_numeric_capacity: true,
+        ..Default::default()
+    };
+    for (filter, n, indexed) in [
+        ("?p = :rare", 3, true),
+        ("sameTerm(:rare, ?p)", 3, true),
+        ("?p = :mixed", 1650, true),
+        ("?p = :disjoint", 0, true),
+        ("?p = :common", 8800, true),
+        ("?p = :wide", 8800, false),
+        ("?p = :below", 137, true),
+        ("?p = :above", 138, true),
+        ("?p = :outside", 0, true),
+    ] {
+        for (projection, bgp) in [
+            ("?s", "?s a :T . ?s ?p ?v"),
+            ("?s", "?s ?p ?v . ?s a :T"),
+            ("?v ?s ?p", "?s ?p ?v . ?s a :T"),
+        ] {
+            let q =
+                format!("PREFIX : <urn:> SELECT {projection} WHERE {{ {bgp} FILTER({filter}) }}");
+            let prepared = prepare_without_rewrite(&q);
+            let expected = crate::query_prepared_with_budget(&g, &prepared, &general).unwrap();
+            bind_join_run_grouping::take_observed();
+            IRI_FILTER_USED.take();
+            #[cfg(feature = "dp-planner")]
+            bind_join_run_grouping::DP_PLAN.take();
+            let actual = crate::query_prepared(&g, &prepared).unwrap();
+            // The protocol retains the predicate equality. Even when only
+            // the subject is projected this must bypass the star planner.
+            assert!(IRI_FILTER_USED.take(), "{q}");
+            #[cfg(feature = "dp-planner")]
+            assert!(bind_join_run_grouping::DP_PLAN.take().is_none(), "{q}");
+            let probes = bind_join_run_grouping::take_observed().1;
+            // A subject intersection opens just PSO. The grouped join opens the
+            // first subject and its batch, without a speculative PSO scan.
+            let indexed = indexed && g.store().has_perm(sparq_core::store::Perm::Pso);
+            assert_eq!(probes, if indexed { 1 } else { 2 }, "{q}");
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.len(), n);
+            assert_eq!(actual.rows, expected.rows, "{q}");
+
+            // The server supplies the original predicate FILTER and a live deadline.
+            #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+            {
+                IRI_FILTER_USED.set(false);
+                wcoj_tests::KEYED_STAR_STEPS.take();
+                BGP_PREPARATIONS.set(0);
+                let live =
+                    crate::query_prepared_with_budget(&g, &prepared, &select_deadline()).unwrap();
+                assert!(IRI_FILTER_USED.take(), "{q}");
+                if indexed {
+                    assert_eq!(BGP_PREPARATIONS.take(), 1, "{q}");
+                }
+                assert!(wcoj_tests::KEYED_STAR_STEPS.take().is_none(), "{q}");
+                assert_eq!(live.vars, expected.vars);
+                assert_eq!(live.rows, expected.rows, "{q}");
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "algebra-rewrite"))]
+#[test]
+fn prepared_predicate_filters_keep_the_bound_subject_and_projected_bag() {
+    let g = Graph::load_str(
+        r#"<urn:a> a <urn:T> ; <urn:p> 1, 2 ; <urn:q> 3 .
+           <urn:b> a <urn:T> ; <urn:q> 1 .
+           <urn:x> <urn:extra> <urn:y> ; <urn:q> 1,2,3,4,5,6,7,8,9,10 ."#,
+        "turtle",
+    )
+    .unwrap();
+    let mut updated = g.fork();
+    updated
+        .apply_delta_nquads("", "<urn:x> <urn:extra> <urn:y> .")
+        .unwrap();
+    assert!(updated.store().has_overlay());
+    let general = crate::QueryBudget {
+        strict_numeric_capacity: true,
+        ..Default::default()
+    };
+    for (filter, fires, n) in [
+        ("?p = <urn:p>", true, 2),
+        ("?v = <urn:T>", false, 2),
+        ("<urn:q> = ?p", true, 2),
+        ("sameTerm(?p, <urn:missing>)", true, 0),
+        ("?v = 1.0", false, 2),
+        ("?p = <urn:p> || ?p = <urn:q>", false, 4),
+    ] {
+        for projection in ["?s", "?s ?p ?v"] {
+            let q = format!(
+                "SELECT {projection} WHERE {{
+                ?s a <urn:T> . ?s ?p ?v FILTER({filter}) }}"
+            );
+            let prepared = prepare_without_rewrite(&q);
+            IRI_FILTER_USED.set(false);
+            bind_join_run_grouping::take_observed();
+            let actual = crate::query_prepared(&g, &prepared).unwrap();
+            let lookups = bind_join_run_grouping::take_observed();
+            assert_eq!(
+                IRI_FILTER_USED.take(),
+                fires && !cfg!(feature = "yannakakis"),
+                "{q}"
+            );
+            let expected = crate::query_prepared_with_budget(&g, &prepared, &general).unwrap();
+            assert_eq!(lookups, bind_join_run_grouping::take_observed(), "{q}");
+            assert!(!IRI_FILTER_USED.take());
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.len(), n, "{q}");
+            let bag = |r: crate::QueryResult| {
+                let mut rows: Vec<_> = r.rows.iter().map(|row| format!("{row:?}")).collect();
+                rows.sort();
+                rows
+            };
+            let expected = bag(expected);
+            assert_eq!(bag(actual), expected, "{q}");
+            // An unrelated deletion leaves the answers unchanged, but the
+            // same prepared query must keep the original join on this graph.
+            let pending = crate::query_prepared(&updated, &prepared).unwrap();
+            assert!(!IRI_FILTER_USED.take(), "{q}");
+            let lookups = bind_join_run_grouping::take_observed();
+            crate::query_prepared_with_budget(&updated, &prepared, &general).unwrap();
+            assert_eq!(lookups, bind_join_run_grouping::take_observed(), "{q}");
+            assert_eq!(bag(pending), expected, "{q}");
+        }
+    }
+}
+
+#[cfg(all(test, feature = "parallel"))]
+mod parallel_json_tests {
+    use super::*;
+    use crate::{query_json_stream_with_budget, QueryBudget};
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    thread_local! {
+        pub(super) static CELLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn materialised_json() -> (Graph, String, String, usize) {
+        let graph = Graph::load_str(
+            r#"<http://ex/s> <http://ex/p> "line\n\"quote\""@en ."#,
+            "turtle",
+        )
+        .unwrap();
+        // A non-divisible tail, unbound cells on either side of a bound
+        // variable, escaped data, local terms, and a UTF-8 variable name.
+        let values = (0..255).map(|n| format!(" {n}")).collect::<String>();
+        let q = format!(
+            "SELECT ?missing ?é ?x ?y ?last WHERE {{
+                ?s ?p ?é VALUES ?x {{ UNDEF {values} \"local\" }} VALUES ?y {{ 1 {values} UNDEF }}
+            }}"
+        );
+        let result = crate::query(&graph, &q).unwrap();
+        assert_eq!(result.len(), 257 * 257);
+        assert!(result.len() >= PAR_THRESHOLD);
+        let expected = crate::json::to_sparql_json(&result);
+        let bound = result.rows.iter().flatten().flatten().count();
+        (graph, q, expected, bound)
+    }
+
+    #[test]
+    fn other_streams_finish_encoding_on_the_pool_while_a_sink_is_busy() {
+        let (graph, q, expected, bound) = materialised_json();
+        assert!(crate::query_json(&graph, &q).unwrap() == expected);
+        // An active evaluation capacity keeps serialization sequential.
+        let serial = QueryBudget {
+            strict_numeric_capacity: true,
+            ..QueryBudget::unlimited()
+        };
+        CELLS.set(0);
+        let chunks = crate::query_json_chunks_with_budget(&graph, &q, &serial).unwrap();
+        assert!(chunks.concat() == expected);
+        assert_eq!(CELLS.get(), bound);
+
+        let budget = QueryBudget::unlimited();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+
+        let stream = || {
+            let mut body = String::new();
+            CELLS.set(0);
+            query_json_stream_with_budget(&graph, &q, &budget, |chunk| {
+                // A worker may help with the initial fan-out. After delivery
+                // starts, neither kind of caller should encode cells inline.
+                if body.is_empty() && rayon::current_thread_index().is_some() {
+                    CELLS.set(0);
+                }
+                body.push_str(&chunk);
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+            assert!(body == expected, "different solution order or bytes");
+            CELLS.get()
+        };
+
+        // Keep the outer sink on the stack while both kinds of caller run.
+        // Its final callback still holds any stream-lifetime resources.
+        let mut inline = None;
+        query_json_stream_with_budget(&graph, &q, &budget, |chunk| {
+            if chunk.ends_with("]}}") {
+                inline = Some((stream(), pool.install(stream)));
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(inline, Some((0, 0)), "inline cells (external, Rayon)");
+    }
+
+    #[test]
+    fn complete_fragments_reach_the_sink_in_order() {
+        // A single worker encodes four equal fragments. Exercise the reviewed
+        // accumulator through the real emitter, including coalesced flushes.
+        let graph = Graph::new();
+        let n = PAR_THRESHOLD.next_multiple_of(4);
+        let pattern = GraphPattern::Values {
+            variables: Vec::new(),
+            bindings: vec![Vec::new(); n],
+        };
+        let first = r#"{"head":{"vars":[]},"results":{"bindings":[{}"#;
+        let expected = first.to_owned() + &",{}".repeat(n - 1) + "]}}";
+        let part = 3 * (n / 4);
+        let head = first.len() - 3;
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| {
+                for (flush, lengths) in [
+                    (Some(1), vec![head + part, part, part, part, 3]),
+                    (Some(part + 1), vec![head + part, 2 * part, part + 3]),
+                    (Some(expected.len()), vec![expected.len()]),
+                    (None, vec![expected.len()]),
+                ] {
+                    let chunks = eval_select_json_chunks(&graph, &pattern, flush).unwrap();
+                    assert_eq!(chunks.concat(), expected);
+                    assert_eq!(chunks.iter().map(String::len).collect::<Vec<_>>(), lengths);
+                }
+            });
+    }
+
+    #[test]
+    fn parallel_batches_preserve_json_bytes_and_stop_at_cancel() {
+        let (graph, q, expected, bound) = materialised_json();
+        for workers in [1, 3] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                CELLS.set(0);
+                let mut body = String::new();
+                let mut chunks = 0;
+                let mut encoded_at_first_flush = None;
+                query_json_stream_with_budget(&graph, &q, &QueryBudget::unlimited(), |chunk| {
+                    encoded_at_first_flush.get_or_insert(CELLS.get());
+                    chunks += 1;
+                    body.push_str(&chunk);
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+                assert!(chunks > 2);
+                assert!(body == expected, "different solution order or bytes");
+                if workers == 1 {
+                    // Every worker call was on this thread. Repetitions
+                    // must bypass the term writer inside each fragment.
+                    assert!((1..bound).contains(&CELLS.get()));
+                    assert_eq!(encoded_at_first_flush, Some(CELLS.get()));
+                }
+
+                // All fragments are ready, but cancellation must stop delivery.
+                for stop in [1, 2] {
+                    let flag = Arc::new(AtomicBool::new(false));
+                    let budget = QueryBudget::cancelled_by(flag.clone());
+                    let mut prefix = String::new();
+                    let mut emitted = 0;
+                    let error = query_json_stream_with_budget(&graph, &q, &budget, |chunk| {
+                        emitted += 1;
+                        prefix.push_str(&chunk);
+                        if emitted == stop {
+                            flag.store(true, Ordering::Relaxed);
+                        }
+                        ControlFlow::Continue(())
+                    })
+                    .unwrap_err();
+                    assert_eq!(error, "query budget exceeded (cancelled)");
+                    assert_eq!(emitted, stop, "delivered more fragments after cancellation");
+                    assert!(expected.starts_with(&prefix));
+                    assert!(!prefix.ends_with("]}}"));
+                }
+                let mut calls = 0;
+                query_json_stream_with_budget(&graph, &q, &QueryBudget::unlimited(), |_| {
+                    calls += 1;
+                    ControlFlow::Break(())
+                })
+                .unwrap();
+                assert_eq!(calls, 1);
+            });
+        }
     }
 }

@@ -29,9 +29,9 @@ export default defineConfig({
 
   // Determinism doctrine §1.1 — 0 retries: a flaky test is a broken test.
   retries: 0,
-  // Serial execution keeps results deterministic across the shared WASM tab.
-  workers: 1,
-  fullyParallel: false,
+  // Every test has its own browser context, and the server only reads a finished export.
+  workers: "100%",
+  fullyParallel: true,
   forbidOnly: !!process.env.CI,
   reporter: process.env.CI ? [["github"], ["list"]] : [["list"]],
 
@@ -76,7 +76,7 @@ export default defineConfig({
 
   // Serves gui/app/out (the Tauri-target static export).  -s = SPA mode so every route
   // resolves to index.html (required for Next.js static export with client-side routing).
-  // [SONNET-4.6] serve is a pinned devDependency (14.2.6) in this workspace member.
+  // This workspace pins serve in devDependencies.
   // gui/e2e-playwright is an npm workspace member so `serve` is HOISTED to the repo-root
   // node_modules/.bin — it does NOT exist at ./node_modules/.bin/serve. `npx serve` resolves
   // the hoisted binary via npm's node_modules hierarchy walk with NO network fetch (the dep is

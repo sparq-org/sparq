@@ -48,6 +48,18 @@
 #   scripts/mutants-gate.py --seed target/mutants/<crate>/outcomes.json
 import argparse, json, os, re, sys
 
+if __spec__ and __spec__.parent:
+    from .lib import ratchet
+else:
+    # Isolated interpreters and file loaders can omit the script directory.
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    try:
+        from lib import ratchet
+    finally:
+        sys.path.pop(0)
+
+load = ratchet.load
+
 MARGIN = 2  # surviving-mutant slack above the measured value
 
 # sq-has2g: the `-shard-<k>-<n>` suffix the nightly lane appends to a sub-sharded
@@ -57,8 +69,7 @@ MARGIN = 2  # surviving-mutant slack above the measured value
 # shard inside outcomes.json, so this path suffix is the ONLY available shard identity.
 SHARD_SUFFIX = re.compile(r"-shard-(\d+)-(\d+)$")
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-DEFAULT_BASELINE = os.path.join(ROOT, "bench", "mutants-baseline.json")
+DEFAULT_BASELINE = ratchet.baseline_path(__file__, "mutants-baseline.json")
 
 # Crates EXCLUDED from mutation testing — same rationale as the coverage ratchet's
 # floor:0 crates (bench/coverage-floor.json). These are presence-gated there and would
@@ -76,11 +87,6 @@ EXCLUDED = {
     "sparq-bench": "perf-harness crate (no #[test]s to catch mutants).",
     "sparq-py": "pyo3 bindings tested via pytest, not the host Rust test profile.",
 }
-
-
-def load(p):
-    with open(p) as f:
-        return json.load(f)
 
 
 def crate_of(outcomes_path, doc):
@@ -403,9 +409,10 @@ def seed(outcome_paths, baseline_path, allow_higher, allow_truncated=False,
     if truncated and not allow_truncated:
         for crate, items in sorted(truncated.items()):
             for name, done, planned in items:
-                print(f"::error::{crate}: {name} completed only {done}/{planned} mutants — "
-                      f"the run was cut short (job timeout / runner shutdown), so its "
-                      f"surviving count is NOT the whole-crate figure")
+                ratchet.error(
+                    f"{crate}: {name} completed only {done}/{planned} mutants — "
+                    f"the run was cut short (job timeout / runner shutdown), so its "
+                    f"surviving count is NOT the whole-crate figure")
         print(f"\nrefusing to seed from {sum(len(v) for v in truncated.values())} truncated "
               f"run(s): re-run to completion, or pass --allow-truncated if you have "
               f"independently established the numbers are whole")
@@ -424,8 +431,9 @@ def seed(outcome_paths, baseline_path, allow_higher, allow_truncated=False,
     if unverified and not allow_unverified:
         for crate, items in sorted(unverified.items()):
             for name, why in items:
-                print(f"::error::{crate}: {name} has no usable planned-mutant list ({why}), so "
-                      f"it cannot be distinguished from a run cut short by the job timeout")
+                ratchet.error(
+                    f"{crate}: {name} has no usable planned-mutant list ({why}), so "
+                    f"it cannot be distinguished from a run cut short by the job timeout")
         print(f"\nrefusing to seed from {sum(len(v) for v in unverified.values())} run(s) whose "
               f"completeness cannot be established: re-run so mutants.json is uploaded beside "
               f"outcomes.json, or pass --allow-unverified-completeness if you have "
@@ -441,21 +449,22 @@ def seed(outcome_paths, baseline_path, allow_higher, allow_truncated=False,
     if incomplete and not allow_partial_shards:
         for crate, problems in sorted(incomplete.items()):
             for problem in problems:
-                print(f"::error::{crate}: {problem}")
+                ratchet.error(f"{crate}: {problem}")
         print(f"\nrefusing to seed {len(incomplete)} crate(s) from an incomplete shard set: "
               f"pass ALL n `--shard k/n` artifacts to one --seed, or --allow-partial-shards "
               f"if you have independently established the numbers are whole")
         refused = True
     if refused:
         return 1
-    existing = load(baseline_path)["crates"] if os.path.exists(baseline_path) else {}
+    existing = ratchet.existing_crates(baseline_path)
     out = dict(existing)  # carry forward crates not measured this run
-    lowered, raised, kept, new = [], [], [], []
+    changes = ratchet.Seed(ratchet.CEILING, allow_higher)
     for crate, row in sorted(measured.items()):
         proposed = row["surviving"] + MARGIN
         prev = existing.get(crate, {}).get("ceiling")
         entry = {
-            "ceiling": None,
+            "ceiling": changes.choose(crate, prev, proposed,
+                                      detail=f" ({row['surviving']} survived)"),
             "measured_surviving": row["surviving"],
             "caught": row["caught"],
             "timeout": row["timeout"],
@@ -470,39 +479,18 @@ def seed(outcome_paths, baseline_path, allow_higher, allow_truncated=False,
         shards = shard_denominator(row)
         if shards > 1:
             entry["shards"] = shards
-        if prev is None:
-            entry["ceiling"] = proposed
-            new.append(f"{crate}={proposed} ({row['surviving']} survived)")
-        elif proposed < prev:
-            entry["ceiling"] = proposed
-            lowered.append(f"{crate} {prev}->{proposed}")
-        elif proposed > prev and allow_higher:
-            entry["ceiling"] = proposed
-            raised.append(f"{crate} {prev}->{proposed} (--allow-higher)")
-        else:
-            entry["ceiling"] = prev  # ratchet: never auto-raise
-            kept.append(crate)
         out[crate] = entry
     doc = {"_comment": _comment_block(), "margin": MARGIN, "crates": out}
-    with open(baseline_path, "w") as f:
-        json.dump(doc, f, indent=2, sort_keys=True); f.write("\n")
-    print(f"seeded {baseline_path}: {len(out)} crate(s) total")
-    if new:     print("  NEW:     " + ", ".join(new))
-    if lowered: print("  LOWERED: " + ", ".join(lowered))
-    if raised:  print("  RAISED (--allow-higher): " + ", ".join(raised))
-    if kept:    print(f"  kept:    {len(kept)} unchanged")
-    return 0
+    return changes.write(baseline_path, doc)
 
 
 def check(outcome_paths, baseline_path, require_all):
     ceilings = load(baseline_path)["crates"]
     measured = measured_rows(outcome_paths)
-    fails, missing, oks, partial = [], [], [], []
-    for crate, centry in sorted(ceilings.items()):
-        ceiling = centry["ceiling"] if isinstance(centry, dict) else centry
-        row = measured.get(crate)
-        if row is None:
-            missing.append(crate); continue
+    fails, oks, partial = [], [], []
+    present, missing = ratchet.split_rows(
+        ceilings, measured, lambda entry: entry["ceiling"] if isinstance(entry, dict) else entry)
+    for crate, centry, ceiling, row in present:
         # sq-has2g: a SUB-SHARDED crate is checked per shard job, so this run
         # may hold only a SLICE of the crate's mutants. Its surviving count is then a lower
         # bound on the whole-crate figure and comparing it to the whole-crate ceiling is
@@ -512,7 +500,7 @@ def check(outcome_paths, baseline_path, require_all):
         if row["shards"] < seeded_shards:
             partial.append((crate, row["shards"], seeded_shards))
         surviving = row["surviving"]
-        if surviving > ceiling:
+        if ratchet.CEILING.regressed(surviving, ceiling):
             fails.append((crate, surviving, ceiling, row["caught_pct"]))
         else:
             oks.append((crate, surviving, ceiling, row["caught_pct"]))
@@ -532,16 +520,14 @@ def check(outcome_paths, baseline_path, require_all):
               f"count above is a LOWER BOUND, not whole-crate evidence")
     for crate, surv, ceil, pct in fails:
         print(f"  FAIL {crate:<20} surviving {surv:>3} >  ceiling {ceil:<3} (caught {pct}%)")
-    bad = bool(fails) or (require_all and bool(missing))
     if fails:
-        print(f"::error::mutation ratchet regressed for {len(fails)} crate(s): more "
-              f"surviving mutants than the committed ceiling — add/strengthen tests")
-    if require_all and missing:
-        print(f"::error::{len(missing)} baseline crate(s) absent from this run "
-              f"(--require-all): {', '.join(missing)}")
+        ratchet.error(
+            f"mutation ratchet regressed for {len(fails)} crate(s): more "
+            f"surviving mutants than the committed ceiling — add/strengthen tests")
+    absent = ratchet.report_missing(missing, require_all, "baseline crate(s) absent from this run")
     print(f"\nmutation gate: {len(oks)} ok / {len(fails)} fail / {len(missing)} missing "
           f"/ {len(unseeded)} unseeded")
-    return 1 if bad else 0
+    return 1 if fails or absent else 0
 
 
 def main():
@@ -551,14 +537,11 @@ def main():
     ap.add_argument("outcomes", nargs="+",
                     help="one or more cargo-mutants mutants.out/outcomes.json files "
                          "(target/mutants/<crate>/outcomes.json)")
-    g = ap.add_mutually_exclusive_group(required=True)
-    g.add_argument("--seed", action="store_true", help="(re)generate the baseline file")
-    g.add_argument("--check", action="store_true", help="enforce the baseline file")
+    ratchet.add_modes(ap, "baseline")
     ap.add_argument("--baseline", default=DEFAULT_BASELINE)
-    ap.add_argument("--allow-higher", action="store_true",
-                    help="permit --seed to RAISE a ceiling (deliberate regression)")
-    ap.add_argument("--require-all", action="store_true",
-                    help="--check fails if a baseline crate is absent from this run")
+    ratchet.add_options(ap, ratchet.CEILING,
+                        allow_help="permit --seed to RAISE a ceiling (deliberate regression)",
+                        require_help="--check fails if a baseline crate is absent from this run")
     ap.add_argument("--allow-truncated", action="store_true",
                     help="permit --seed from a run that did not finish all its planned "
                          "mutants (detected via mutants.json); normally refused")
@@ -720,18 +703,12 @@ def self_test():
         assert measured_rows([s1, s2, s3, s2])["sparq-engine"]["surviving"] == 9
 
         # --check with ALL shards is exact, passes at the seeded level, and is NOT partial
-        import contextlib, io
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            rc_full = check([s1, s2, s3], base2, require_all=False)
-        assert rc_full == 0 and "PARTIAL" not in buf.getvalue(), buf.getvalue()
+        rc_full, out = ratchet.capture(check, [s1, s2, s3], base2, require_all=False)
+        assert rc_full == 0 and "PARTIAL" not in out, out
         # ...and one shard alone under-reports (9 -> 4): tolerated (it can only under-report,
         # so it never spuriously FAILS) but it MUST be flagged PARTIAL rather than printed as
         # a clean "ok" that reads as whole-crate evidence.
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            rc_part = check([s1], base2, require_all=False)
-        out = buf.getvalue()
+        rc_part, out = ratchet.capture(check, [s1], base2, require_all=False)
         assert rc_part == 0, out
         assert "PARTIAL: 1/3 shard(s) measured" in out, out
         assert "LOWER BOUND" in out, out
@@ -848,10 +825,9 @@ def self_test():
         seed_refused([u_corrupt], "an unreadable planned-mutant list must not seed")
         seed_refused([u_shape], "a wrong-shape planned-mutant list must not seed")
         # ...and the refusal is the COMPLETENESS one, not some other check firing by accident
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            rc_u = seed([u_missing], os.path.join(td, "never.json"), allow_higher=False)
-        assert rc_u == 1 and "completeness cannot be established" in buf.getvalue(), buf.getvalue()
+        rc_u, out = ratchet.capture(seed, [u_missing], os.path.join(td, "never.json"),
+                                    allow_higher=False)
+        assert rc_u == 1 and "completeness cannot be established" in out, out
 
         # the escape hatch is deliberate and explicitly named, for legacy artifacts only
         base6 = os.path.join(td, "baseline6.json")

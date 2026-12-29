@@ -68,9 +68,12 @@ jobs:
       (contains(github.event.pull_request.labels.*.name, 'bench') &&
        (github.event.action != 'labeled' || github.event.label.name == 'bench'))
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-6' || format('{0}-dashboard-labels', github.run_id) }}
+      queue: max
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - name: Validate metric-labels.json
@@ -91,6 +94,9 @@ jobs:
       (contains(github.event.pull_request.labels.*.name, 'bench') &&
        (github.event.action != 'labeled' || github.event.label.name == 'bench'))
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-bench', github.run_id) }}
+      queue: max
     # Job-scoped writes (least privilege; the rest of the workflow stays read-only):
     #   contents: write     — auto-ratchet commits bench/perf-baseline.json back to main and
     #                         github-action-benchmark pushes the point to the benchmark-data branch
@@ -105,11 +111,11 @@ jobs:
       pull-requests: write
       issues: write
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           targets: wasm32-unknown-unknown   # enables the wasm bundle-size metric in ci-bench.sh
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           # sq-3sbrr save-if discipline: SAVE only from main; a branch-scoped save is
           # unreachable from main and only churns the shared 10 GB Actions-cache budget.
@@ -547,6 +553,7 @@ jobs:
           fi
           # Build the normalized comparison from THIS run's results + the previously-published point
           # (prev-data.js fetched by the "Fetch previous benchmark series" step; absent on first run).
+          # swallow-ok: triage only reports; the threshold steps above own the verdict.
           python3 scripts/bench-triage.py --mode build-comparison \
             --results bench-results.json \
             --prev-data-js prev-data.js \
@@ -554,6 +561,7 @@ jobs:
             --out bench-comparison.json || { echo "::warning::comparison build failed (non-fatal)"; exit 0; }
           # Thresholds MUST match the github-action-benchmark step above (derived by
           # scripts/bench-thresholds.py from the benchmark-data history).
+          # swallow-ok: as above.
           python3 scripts/bench-triage.py --mode soft \
             --comparison bench-comparison.json \
             --hardzone-report bench-hardzone-report.json \

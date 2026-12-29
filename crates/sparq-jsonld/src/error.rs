@@ -196,16 +196,29 @@ impl fmt::Display for JsonLdErrorCode {
 
 /// A JSON-LD 1.1 processing error: a spec [`JsonLdErrorCode`] plus optional human-readable
 /// context. The code is the load-bearing, machine-checkable part; `detail` is advisory.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub struct JsonLdError {
     code: JsonLdErrorCode,
     detail: Option<String>,
+    // Only processor limits propagate through remote and scoped context validation.
+    pub(crate) is_limit: bool,
+}
+
+// Internal propagation state is not part of the public error's identity.
+impl PartialEq for JsonLdError {
+    fn eq(&self, other: &Self) -> bool {
+        self.code == other.code && self.detail == other.detail
+    }
 }
 
 impl JsonLdError {
     /// A bare error carrying only its spec code.
     pub fn new(code: JsonLdErrorCode) -> Self {
-        JsonLdError { code, detail: None }
+        JsonLdError {
+            code,
+            detail: None,
+            is_limit: false,
+        }
     }
 
     /// An error carrying its spec code plus a human-readable detail string.
@@ -213,6 +226,14 @@ impl JsonLdError {
         JsonLdError {
             code,
             detail: Some(detail.into()),
+            is_limit: false,
+        }
+    }
+
+    pub(crate) fn limit(reason: &'static str) -> Self {
+        Self {
+            is_limit: true,
+            ..Self::with_detail(JsonLdErrorCode::ContextOverflow, reason)
         }
     }
 

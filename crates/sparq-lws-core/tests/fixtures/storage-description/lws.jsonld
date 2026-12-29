@@ -2,52 +2,31 @@
   "@context": [
     "https://www.w3.org/ns/cid/v1",
     "https://www.w3.org/ns/lws/v1",
-    {
-      "ACP": "https://jeswr.org/ns/solid-sd#ACP",
-      "AccessControl": "https://jeswr.org/ns/solid-sd#AccessControl",
-      "CrdtSyncService": "https://jeswr.org/ns/solid-sd#CrdtSyncService",
-      "ODRLGrants": "https://jeswr.org/ns/solid-sd#ODRLGrants",
-      "PatchSupport": "https://jeswr.org/ns/solid-sd#PatchSupport",
-      "RecursiveDelete": "https://jeswr.org/ns/solid-sd#RecursiveDelete",
-      "SolidNotificationService": "https://jeswr.org/ns/solid-sd#SolidNotificationService",
-      "SparqlQueryService": "https://jeswr.org/ns/solid-sd#SparqlQueryService",
-      "SseSubscription": "https://jeswr.org/ns/solid-sd#SseSubscription",
-      "TrashService": "https://jeswr.org/ns/solid-sd#TrashService",
-      "VersioningService": "https://jeswr.org/ns/solid-sd#VersioningService",
-      "WAC": "https://jeswr.org/ns/solid-sd#WAC",
-      "WebSocketSubscription": "https://jeswr.org/ns/solid-sd#WebSocketSubscription",
-      "channelType": "https://jeswr.org/ns/solid-sd#channelType",
-      "feature": "https://jeswr.org/ns/solid-sd#feature",
-      "format": "https://jeswr.org/ns/solid-sd#format",
-      "model": "https://jeswr.org/ns/solid-sd#model",
-      "patchType": "https://jeswr.org/ns/solid-sd#patchType",
-      "profile": {
-        "@id": "http://purl.org/dc/terms/conformsTo",
-        "@type": "@id"
-      },
-      "protocol": "https://jeswr.org/ns/solid-sd#protocol",
-      "retention": "https://jeswr.org/ns/solid-sd#retention",
-      "roomTemplate": "https://jeswr.org/ns/solid-sd#roomTemplate",
-      "source": "https://jeswr.org/ns/solid-sd#source",
-      "target": "https://jeswr.org/ns/solid-sd#target"
-    }
+    "https://jeswr.org/ns/solid-sd/context/v1"
   ],
   "authentication": [
     "https://pod.example/#test-key"
   ],
   "capability": [
     {
-      "mediaType": {
-        "application/json": [
-          "application/json-patch+json"
-        ],
-        "application/ld+json": [
-          "application/json-patch+json"
-        ],
-        "application/linkset+json": [
-          "application/json-patch+json"
-        ]
-      },
+      "patchType": [
+        "application/json-patch+json"
+      ],
+      "source": "application/json",
+      "type": "https://jeswr.org/ns/solid-sd#PatchSupport"
+    },
+    {
+      "patchType": [
+        "application/json-patch+json"
+      ],
+      "source": "application/ld+json",
+      "type": "https://jeswr.org/ns/solid-sd#PatchSupport"
+    },
+    {
+      "patchType": [
+        "application/json-patch+json"
+      ],
+      "source": "application/linkset+json",
       "type": "https://jeswr.org/ns/solid-sd#PatchSupport"
     },
     {
@@ -63,11 +42,6 @@
       "id": "https://pod.example/#storage-root",
       "serviceEndpoint": "https://pod.example/",
       "type": "StorageRoot"
-    },
-    {
-      "id": "https://pod.example/#storage-description",
-      "serviceEndpoint": "https://pod.example/",
-      "type": "StorageDescription"
     },
     {
       "id": "https://pod.example/#authorization-server",
@@ -111,6 +85,9 @@
       "type": "TypeSearchService"
     },
     {
+      "conformsTo": [
+        "https://jeswr.github.io/solid-specs/specs/access-controlled-query/"
+      ],
       "id": "https://pod.example/#sparql",
       "serviceEndpoint": "https://pod.example/.lws/sparql",
       "type": "https://jeswr.org/ns/solid-sd#SparqlQueryService"

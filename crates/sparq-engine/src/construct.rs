@@ -250,10 +250,10 @@ fn instantiate(template: &[TriplePattern], solutions: &QueryResult, graph: &Grap
             prefix: format!("{namespace}{_row_index}_"),
         };
         for tp in template {
-            let Some(s) = subject_term(&tp.subject, &get, &mut row_bnodes) else { continue };
-            let Some(p) = predicate_term(&tp.predicate, &get) else { continue };
-            let Some(o) = object_term(&tp.object, &get, &mut row_bnodes) else { continue };
-            let t = Triple { subject: s, predicate: p, object: o };
+            let Some(t) = template_triple(tp, &get, &mut |label| fresh(label, &mut row_bnodes))
+            else {
+                continue;
+            };
             if seen.insert(t.clone()) {
                 #[cfg(feature = "deterministic-blank-nodes")]
                 crate::exec::budget::check(out.len().checked_add(1).ok_or("CONSTRUCT output capacity")?)?;
@@ -264,27 +264,45 @@ fn instantiate(template: &[TriplePattern], solutions: &QueryResult, graph: &Grap
     Ok(out)
 }
 
+/// The triple a template denotes for one solution, or `None` when a variable is unbound or
+/// the result is not an RDF triple (its subject is not an IRI or blank node, or its predicate
+/// is not an IRI). SPARQL Update builds its INSERT quads from the same term functions.
+fn template_triple<'a, F: FnMut(&'a str) -> BlankNode>(
+    tp: &'a TriplePattern,
+    get: &impl Fn(&Variable) -> Option<Term>,
+    fresh: &mut F,
+) -> Option<Triple> {
+    Some(Triple {
+        subject: subject_term(&tp.subject, get, fresh)?,
+        predicate: predicate_term(&tp.predicate, get)?,
+        object: object_term(&tp.object, get, fresh)?,
+    })
+}
+
 /// Template subject: an IRI or blank node. A variable bound to a literal (or an
 /// RDF 1.2 triple term) is an illegal subject — the triple is skipped.
-fn subject_term<'a>(
+pub(crate) fn subject_term<'a, F: FnMut(&'a str) -> BlankNode>(
     tp: &'a TermPattern,
-    get: &dyn Fn(&Variable) -> Option<Term>,
-    row_bnodes: &mut TemplateNodes<'a>,
+    get: &impl Fn(&Variable) -> Option<Term>,
+    fresh: &mut F,
 ) -> Option<NamedOrBlankNode> {
     match tp {
         TermPattern::NamedNode(n) => Some(NamedOrBlankNode::NamedNode(n.clone())),
-        TermPattern::BlankNode(b) => Some(NamedOrBlankNode::BlankNode(fresh(b.as_str(), row_bnodes))),
+        TermPattern::BlankNode(b) => Some(NamedOrBlankNode::BlankNode(fresh(b.as_str()))),
         TermPattern::Variable(v) => match get(v)? {
             Term::NamedNode(n) => Some(NamedOrBlankNode::NamedNode(n)),
             Term::BlankNode(b) => Some(NamedOrBlankNode::BlankNode(b)),
             _ => None, // literal / triple term in subject position — illegal, skip
         },
-        _ => None, // RDF 1.2 triple-term template — not supported, skip
+        _ => None, // a literal or triple term is never an RDF subject
     }
 }
 
 /// Template predicate: an IRI. A variable bound to anything else is illegal.
-fn predicate_term(p: &NamedNodePattern, get: &dyn Fn(&Variable) -> Option<Term>) -> Option<oxrdf::NamedNode> {
+pub(crate) fn predicate_term(
+    p: &NamedNodePattern,
+    get: &impl Fn(&Variable) -> Option<Term>,
+) -> Option<oxrdf::NamedNode> {
     match p {
         NamedNodePattern::NamedNode(n) => Some(n.clone()),
         NamedNodePattern::Variable(v) => match get(v)? {
@@ -295,24 +313,18 @@ fn predicate_term(p: &NamedNodePattern, get: &dyn Fn(&Variable) -> Option<Term>)
 }
 
 /// Template object: any RDF term is legal.
-fn object_term<'a>(
+pub(crate) fn object_term<'a, F: FnMut(&'a str) -> BlankNode>(
     tp: &'a TermPattern,
-    get: &dyn Fn(&Variable) -> Option<Term>,
-    row_bnodes: &mut TemplateNodes<'a>,
+    get: &impl Fn(&Variable) -> Option<Term>,
+    fresh: &mut F,
 ) -> Option<Term> {
     match tp {
         TermPattern::NamedNode(n) => Some(Term::NamedNode(n.clone())),
-        TermPattern::BlankNode(b) => Some(Term::BlankNode(fresh(b.as_str(), row_bnodes))),
+        TermPattern::BlankNode(b) => Some(Term::BlankNode(fresh(b.as_str()))),
         TermPattern::Literal(l) => Some(Term::Literal(l.clone())),
         TermPattern::Variable(v) => get(v),
-        // An RDF 1.2 triple-term template object: instantiate the components
-        // recursively (an unbound / illegal component skips the whole triple).
-        TermPattern::Triple(t) => {
-            let subject = subject_term(&t.subject, get, row_bnodes)?;
-            let predicate = predicate_term(&t.predicate, get)?;
-            let object = object_term(&t.object, get, row_bnodes)?;
-            Some(Term::Triple(Box::new(Triple { subject, predicate, object })))
-        }
+        // An RDF 1.2 triple term: an unbound or illegal component skips the whole triple.
+        TermPattern::Triple(t) => Some(Term::Triple(Box::new(template_triple(t, get, fresh)?))),
     }
 }
 
@@ -392,6 +404,11 @@ fn blank_labels(mut terms: Vec<Term>, labels: &mut FxHashSet<String>) {
 /// all triples with the resource as subject, recursing through blank-node
 /// objects (cycle-safe), deduplicated.
 fn cbd(graph: &Graph, solutions: &QueryResult) -> Result<Vec<Triple>, String> {
+    // DESCRIBE traverses the active default graph. A dataset clause has
+    // already folded the view into its graph and suspended this restriction.
+    if crate::exec::view::default_is_empty() {
+        return Ok(Vec::new());
+    }
     // Described resources in first-seen order.
     let mut queue: Vec<Term> = Vec::new();
     let mut visited: FxHashSet<Term> = FxHashSet::default();

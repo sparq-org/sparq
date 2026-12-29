@@ -62,15 +62,23 @@ done
 suite="$(cd "$suite" && pwd -P)"
 suite_commit="$(git -C "$suite" rev-parse HEAD)"
 sparq_commit="$(git -C "$root" rev-parse HEAD)"
-version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)"
-name="sparq $version (commit ${sparq_commit:0:7})"
+version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$root/Cargo.toml" | head -1)"
+revision="$sparq_commit"
+short_revision="${sparq_commit:0:7}"
+build="commit $sparq_commit"
+if ! git -C "$root" diff --quiet HEAD --; then
+  revision="$sparq_commit-dirty"
+  short_revision="$short_revision-dirty"
+  build="an uncommitted worktree based on commit $sparq_commit"
+fi
+name="sparq $version ($short_revision)"
 
 report() { # <suite dir> <output file> <spec>
   python3 "$root/scripts/earl-report.py" "$out/$1.tsv" \
     --map "file://$suite/$1/tests/=urn:x-shacl-test:/" \
     --map "https://=https://" --map "http://=http://" \
-    --name "$name" --revision "$sparq_commit" \
-    --description "sparq, an RDF store and SPARQL engine in Rust, built from commit $sparq_commit with the sparq-shacl crate's shacl-af and sparql-rl features on. Run against the w3c/data-shapes $1 at commit $suite_commit using crates/sparq-shacl/earl-report.sh. $3" \
+    --name "$name" --revision "$revision" \
+    --description "sparq, an RDF store and SPARQL engine in Rust, built from $build with the sparq-shacl crate's shacl-af and sparql-rl features on. Run against the w3c/data-shapes $1 at commit $suite_commit using crates/sparq-shacl/earl-report.sh. $3" \
     --output "$out/$2"
 }
 report data-shapes-test-suite sparq-shacl-earl.ttl "Covers SHACL Core and SHACL-SPARQL."

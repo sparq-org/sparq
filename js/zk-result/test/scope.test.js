@@ -2,7 +2,7 @@ import { before, test } from 'node:test';
 import { createRequire } from 'node:module';
 import assert from 'node:assert/strict';
 import { prove, verify, testIssue, testIssuerKeygen } from '../index.js';
-import { fixture } from './helpers/fixtures.js';
+import { fixture, scopedQuery } from './helpers/fixtures.js';
 import { filterFixture } from './helpers/filters.js';
 
 const host = createRequire(import.meta.url)('../wasm/sparq_zk_result_wasm.cjs');
@@ -10,19 +10,12 @@ const host = createRequire(import.meta.url)('../wasm/sparq_zk_result_wasm.cjs');
 const issuerA = 'urn:issuer:a';
 const issuerB = 'urn:issuer:b';
 const predicate = 'https://w3id.org/sparq/vcq#verifiedIssuer';
-const scope = (query, iri = issuerA) => query.replace('WHERE {', `WHERE { ?g <${predicate}> <${iri}> . GRAPH ?g {`) + '\n}';
-const twoGraphs = `PREFIX ex: <https://example.org/>
-SELECT DISTINCT ?p ?age WHERE {
-  ?g <${predicate}> <${issuerA}> .
-  ?h <${predicate}> <${issuerA}> .
-  GRAPH ?g { ?p ex:age ?age . FILTER (?age >= 21) }
-  GRAPH ?h { ?p ex:degree ex:BSc . ?p ex:identity.verified true }
-}`;
+const scoped = scopedQuery(issuerA);
 let one, two, wrong, mixed;
 before(async () => {
   one = fixture();
   one.policy.issuers = { [issuerA]: one.policy.trustedIssuers[0], [issuerB]: one.policy.trustedIssuers[1] };
-  one.query = scope(one.query);
+  one.query = scoped;
   // Exercise the map without requiring the older trust-list property.
   delete one.policy.trustedIssuers;
   Object.assign(one, await prove(one));
@@ -31,7 +24,7 @@ before(async () => {
   two.policy = one.policy;
   const first = testIssuerKeygen('a1');
   two.credentials[1] = testIssue({ issuer: first, graphNQuads: two.credentials[1].graphNQuads, status: two.credentials[1].statusRef, seedHex: 'c3' });
-  two.query = twoGraphs;
+  two.query = scoped;
   Object.assign(two, await prove(two));
 
   wrong = fixture();
@@ -65,7 +58,7 @@ test('scoped single issuer proves and reports the receiver IRI', async () => {
   assert.equal(checked.report.complete, false);
 });
 
-test('two graph variables with the same issuer prove using separate credentials', async () => {
+test('distinct graph variables with the same issuer prove using separate credentials', async () => {
   assert.equal(two.presentation.issuer_slots.length, 2);
   const checked = await check(two);
   assert.equal(checked.verified, true, checked.reason);
@@ -74,7 +67,7 @@ test('two graph variables with the same issuer prove using separate credentials'
 });
 
 test('proving excludes another trusted issuer even when its facts match', async () => {
-  await assert.rejects(prove({ ...wrong, query: scope(wrong.query) }));
+  await assert.rejects(prove({ ...wrong, query: scoped }));
   // An unrelated matching solution must not enter the released result either.
   const unrelated = testIssue({ issuer: testIssuerKeygen('b2'), graphNQuads: wrong.credentials[0].graphNQuads.replaceAll('alice', 'bob'), status: wrong.credentials[0].statusRef, seedHex: 'e5' });
   const prepared = await prove({ ...one, credentials: [unrelated, ...one.credentials] });
@@ -83,7 +76,7 @@ test('proving excludes another trusted issuer even when its facts match', async 
 });
 
 test('a genuine flat proof from the other trusted key fails scope before nonce access', async () => {
-  const query = scope(wrong.query);
+  const query = scoped;
   const presentation = { ...wrong.presentation, query };
   await refused(wrong, { expectedQuery: query, presentation }, /issuer-scope-mismatch/);
   const unscoped = await check(wrong);
@@ -92,10 +85,10 @@ test('a genuine flat proof from the other trusted key fails scope before nonce a
 });
 
 test('every issuer slot must match, including a mixed genuine proof', async () => {
-  const presentation = { ...mixed.presentation, query: twoGraphs };
+  const presentation = { ...mixed.presentation, query: scoped };
   assert.equal(presentation.issuer_slots.length, 2);
   for (const iri of [issuerA, issuerB]) {
-    const query = twoGraphs.replaceAll(issuerA, iri);
+    const query = scoped.replaceAll(issuerA, iri);
     await refused(mixed, { expectedQuery: query, presentation: { ...presentation, query } }, /issuer-scope-mismatch/);
   }
   const unscoped = await check(mixed);
@@ -104,14 +97,14 @@ test('every issuer slot must match, including a mixed genuine proof', async () =
 });
 
 test('different issuer IRIs reject even when the policy aliases the same key', async () => {
-  const query = twoGraphs.replace(`?h <${predicate}> <${issuerA}>`, `?h <${predicate}> <${issuerB}>`);
+  const query = scoped.replace(`?h vcq:verifiedIssuer <${issuerA}>`, `?h vcq:verifiedIssuer <${issuerB}>`);
   const policy = { ...one.policy, issuers: { [issuerA]: one.credentials[0].issuer, [issuerB]: one.credentials[0].issuer } };
   await assert.rejects(prove({ ...two, query, policy }), /per-fact-issuer-binding-needs-query-method/);
   await refused(two, { expectedQuery: query, policy, presentation: { ...two.presentation, query } }, /per-fact-issuer-binding-needs-query-method/);
 });
 
 test('unknown IRI rejects even if the key is in the older trusted list', async () => {
-  const query = one.query.replace(issuerA, 'urn:issuer:unknown');
+  const query = one.query.replaceAll(issuerA, 'urn:issuer:unknown');
   const policy = { ...one.policy, trustedIssuers: [one.credentials[0].issuer] };
   await assert.rejects(prove({ ...one, query, policy }), /issuer-not-in-policy/);
   await refused(one, { expectedQuery: query, policy, presentation: { ...one.presentation, query } }, /issuer-not-in-policy/);
@@ -123,7 +116,9 @@ test('scoped hidden date and integer lowering preserves the existing statement',
     f.policy.issuers = { [issuerA]: f.credentials[0].issuer };
     const prepare = query => JSON.parse(host.prepare(query, f.credentials.map(c => JSON.stringify(c)), JSON.stringify(f.policy), f.nonce, '{}'));
     const flat = prepare(f.query);
-    const scopedQuery = scope(f.query);
+    const scopedQuery = f.query
+      .replace('WHERE {', `WHERE { ?g <${predicate}> <${issuerA}> . ?h <${predicate}> <${issuerA}> . GRAPH ?g {`)
+      .replace('?p ex:degree ex:BSc .', '') + '\n GRAPH ?h { ?p ex:degree ex:BSc } }';
     const scoped = prepare(scopedQuery);
     assert.equal(scoped.member, flat.member);
     assert.deepEqual(scoped.witnessInputs, flat.witnessInputs);
@@ -132,4 +127,21 @@ test('scoped hidden date and integer lowering preserves the existing statement',
     assert.deepEqual(scopedStatement.publicInputs, reconstruct(f.query, flat.presentationSkeleton).publicInputs);
     assert.deepEqual(scopedStatement.report.issuers, [issuerA]);
   }
+});
+
+test('one GRAPH cannot combine account status and owner from separate credentials', async () => {
+  const issuer = testIssuerKeygen('a1');
+  const credentials = [
+    '<urn:acct> <urn:status> <urn:Open> .',
+    '<urn:acct> <urn:status> <urn:Closed> .\n<urn:acct> <urn:owner> <urn:alice> .',
+  ].map((graphNQuads, index) => testIssue({
+    issuer, graphNQuads, status: { ...one.credentials[0].statusRef, index }, seedHex: 'c3',
+  }));
+  const query = `SELECT DISTINCT ?owner WHERE {
+    ?g <${predicate}> <${issuerA}> .
+    GRAPH ?g { ?a <urn:status> <urn:Open> . ?a <urn:owner> ?owner }
+  }`;
+  const reason = /scoped GRAPH requires one triple pattern per graph variable/;
+  await assert.rejects(prove({ ...one, credentials, query }), reason);
+  await refused(one, { expectedQuery: query, presentation: { ...one.presentation, query } }, reason);
 });

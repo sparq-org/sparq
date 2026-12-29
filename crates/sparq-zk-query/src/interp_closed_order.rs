@@ -167,17 +167,26 @@ pub fn order_by(
         .iter()
         .map(|a| input.rows.iter().map(|b| precedes(a, b)).collect())
         .collect();
-    let mut used = vec![false; n];
-    let mut rows = Vec::with_capacity(n);
+    // table_shape checked the canonical order, so the first available
+    // position is also the canonical minimum. Remove its outgoing edges.
+    let mut incoming: Vec<_> = (0..n)
+        .map(|i| before.iter().filter(|row| row[i]).count())
+        .collect();
+    let mut order = Vec::with_capacity(n);
     for _ in 0..n {
-        let selected = (0..n)
-            .filter(|&i| !used[i] && (0..n).all(|j| used[j] || !before[j][i]))
-            .min_by_key(|&i| row_key(&input.rows[i]))
+        let selected = incoming
+            .iter()
+            .position(|&count| count == 0)
             .ok_or_else(|| Error::Invalid("ORDER BY comparison cycle".into()))?;
-        used[selected] = true;
-        rows.push(input.rows[selected].clone());
+        incoming[selected] = usize::MAX;
+        order.push(selected);
+        for (count, &edge) in incoming.iter_mut().zip(&before[selected]) {
+            *count -= usize::from(edge);
+        }
     }
-    Ok(Table { rows })
+    Ok(Table {
+        rows: order.into_iter().map(|i| input.rows[i].clone()).collect(),
+    })
 }
 
 #[cfg(test)]

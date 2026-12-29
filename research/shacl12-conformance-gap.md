@@ -1,11 +1,10 @@
-# SHACL 1.2 conformance at the November 2026 suite pin
+# SHACL 1.2 conformance at the December 2026 suite pin
 
-The suite is `w3c/data-shapes` commit
-`04ecbb4a5b930f4fa9df6c399ac5c98ccec672c9` (2026-11-12), pinned in
+Every ratchet, SPARQL-RL included, uses `w3c/data-shapes` commit
+`81ce3541fe862689146945a6b65abb50f60f2b00` (2026-12-22), fetched by
 [`fetch-shacl-tests.sh`](../crates/sparq-shacl/fetch-shacl-tests.sh).
-The local `shacl12-core`, `shacl12-sparql`, `shacl12-node-expr`,
-`shacl12-inference-rules` and `sparql12-rl` spec texts
-at that revision are the reference for the implementation and comparisons.
+The proposed entries under `tests/ui` have no runner: they test the separate
+SHACL 1.2 UI specification, which sparq does not implement.
 Addresses #7326.
 
 ## Measured ratchets
@@ -13,28 +12,28 @@ Addresses #7326.
 | Runner | Default: pass / fail / skip | `shacl-af`: pass / fail / skip | Earlier pass floor |
 | --- | ---: | ---: | ---: |
 | `w3c_core` (SHACL 1.0) | 98 / 0 / 0 | 98 / 0 / 0 | 98 |
-| `w3c_core_full_shacl12` | 162 / 0 / 0 | 162 / 0 / 0 | 136 / 137 |
+| `w3c_core_full_shacl12` | 173 / 0 / 0 | 173 / 0 / 0 | 162 |
 | `w3c_core_shacl12` (Core node subset) | 55 / 0 / 0 | 55 / 0 / 0 | 44 / 45 |
-| `w3c_sparql_shacl12` | 98 / 0 / 0 | 98 / 0 / 0 | 24 |
+| `w3c_sparql_shacl12` | 100 / 0 / 0 | 100 / 0 / 0 | 98 |
 | `w3c_node_expr_constraints` | feature disabled | 8 / 0 / 0 | 2 |
 | `w3c_node_expr` | 272 / 4 / 8 | 272 / 4 / 8 | 123 |
-| `w3c_inference_rules_shacl12` | 0 / 0 / 47 | 47 / 0 / 0 | new runner |
-| `w3c_sparql_rl_shacl12` | 0 / 342 / 0 | 0 / 342 / 0 | new runner |
-| `w3c_sparql` (SHACL 1.0 pre-binding subset) | 14 / 0 / 0 | 14 / 0 / 0 | 13 |
+| `w3c_inference_rules_shacl12` | 0 / 0 / 48 | 48 / 0 / 0 | 47 |
+| `w3c_sparql_rl_shacl12` | 0 / 394 / 0 | 0 / 394 / 0 | 339 of 342 with `sparql-rl` |
+| `w3c_sparql` (SHACL 1.0 pre-binding subset) | 14 / 0 / 0 | 14 / 0 / 0 | 14 |
 
 Pass floors equal the measured counts above; no pass floor was lowered.
-The node-expression evaluation failure ceiling is 4. The inference-rules
-ceiling is zero in both feature states. With `sparql-rl` enabled (alone or with
-`shacl-af`), SPARQL-RL records 339 / 3 / 0 and pins that pass floor, failure
-ceiling and the manifest total of 342. Without `sparql-rl`, its failure ceiling
-is 342. All other runners have a failure ceiling of zero. The inference and
-SPARQL-RL runners additionally pin their manifest totals and skip ceilings.
+The node-expression runner allows four named failures and requires each to give
+the recorded result. The inference-rules ceiling is zero in both feature states.
+With `sparql-rl` enabled (alone or with `shacl-af`), SPARQL-RL records
+394 / 0 / 0. Its runner pins the exact counts of each manifest, and the count of
+failures without the feature. All other runners have a failure ceiling of zero.
+The inference runner additionally pins its manifest total and skip ceiling.
 Feature-disabled inference entries emit failed EARL assertions. The
 node-expression runner's eight skips are validation entries handled by the
 separate constraint runner and omitted from evaluation EARL assertions. Every
 evaluation entry is attempted with and without `shacl-af`. The table's feature
 columns leave `sparql-rl` disabled; enabling it changes the SPARQL-RL row to
-339 / 3 / 0 in either column.
+394 / 0 / 0 in either column.
 
 ## Closed Core and SPARQL gaps
 
@@ -43,6 +42,9 @@ Core now handles list-valued `sh:rootClass` disjunctively, emits one
 path values with computed/constant `sh:values`, and uses `sh:defaultValue` only
 when that union is empty. Both term and dictionary-id node-kind checks support
 `sh:TripleTerm`. `sh:reifierShape` emits one result per nonconforming reifier.
+`sh:condition` gates validation of the focus node on node and property shapes.
+It checks shape-class superclasses, applies the validation's severity threshold,
+and propagates processing failures from condition shapes.
 
 SHACL-SPARQL pre-binding reaches OPTIONAL branches, EXISTS graph patterns and
 subqueries while preserving their projections. Nested solution modifiers are
@@ -83,6 +85,7 @@ through nesting, with SPARQL error handling for functions such as `coalesce`
 and `if`. Named argument expressions use an empty scope when accessed; list
 arguments use the caller's scope before entering the body. SPARQL callbacks use
 this same evaluator and the validation-scoped registry/dataset.
+`sparql:encode-for-uri` and `sparql:encode` evaluate through `ENCODE_FOR_URI`.
 
 `w3c_node_expr` has no unsupported evaluation entries. Four entries in
 `node-expr/shnex-sparql` remain failing because the harness compares RDF terms,
@@ -97,10 +100,22 @@ including literal lexical forms:
 
 The pinned Node Expressions spec, “Evaluation of SPARQL Function Expressions”,
 requires the corresponding SPARQL function semantics. These results have the
-required `xsd:decimal` datatype and value. Neither that section nor the SPARQL
-function definitions prescribe the particular lexical forms asserted here.
-The runner keeps these term comparisons failing; it does not normalize expected
-or actual literals to hide the differences.
+required `xsd:decimal` datatype and value, and the SPARQL definitions fix only
+the value. The W3C sources disagree about the spelling:
+
+- The approved SPARQL tests (`w3c/rdf-tests`, `sparql11/functions`) expect
+  `CEIL(2.5)` = `"3"`, `FLOOR(2.5)` = `"2"`, `ROUND(2.5)` = `"3"` and
+  `SECONDS` = `"0"` for zero seconds, all `xsd:decimal`. sparq passes them.
+- The SPARQL Query function examples write `CEIL(10.5)` as `11.0`, as these
+  SHACL entries do. The examples do not define a lexical mapping.
+- XSD 1.1 writes an integral decimal without a point in canonical form. That is
+  not sparq's reason: its decimal arithmetic writes `42.0`.
+
+With term comparison no single spelling can pass both suites, so sparq keeps the
+one that the approved SPARQL tests require. `EXPECTED_FAILURES` in
+`w3c_node_expr.rs` lists the four entries with both spellings. Another failure, a
+different result or an entry that starts to pass is an error. The runner does not
+normalize literals to hide the differences, and EARL reports the entries as failed.
 
 Per-folder evaluation counts are `custom` 22 passed, `shnex` 142 passed, and
 `shnex-sparql` 108 passed / 4 failed. The API is available in both feature states;
@@ -119,7 +134,8 @@ shapes graph produce a failure before selection or deactivation, including
 requirements inherited from included sets.
 
 SPARQL rule templates bind required/optional parameters through the shared
-algebraic pre-binding machinery. Triple-rule operands default to the focus
+algebraic pre-binding machinery. SPARQL rules and templates expose the asserted
+triples in `GRAPH <urn:graph:base>`. Triple-rule operands default to the focus
 node. The supported strict expression subset propagates failures, including
 path-focus cardinality failures. Custom expression functions called from rule
 queries reuse the shared evaluator. Conditions include shape-class superclasses.
@@ -128,8 +144,8 @@ also infers them. Temporary triples and their annotations are removed after
 all layers. Declared rule entailments run before validation; strict validation
 returns rule failures through its existing failure channel.
 
-The inference runner visits all 47 manifest entries: all 41 entries in the top
-folder and all six `rdfs/` entries pass. Without `shacl-af`, all 47 entries skip
+The inference runner visits all 48 manifest entries. All 42 entries in the top
+folder and all six `rdfs/` entries pass. Without `shacl-af`, all 48 entries skip
 locally and emit failures to EARL. Inferred graphs are compared by complete RDF
 graph isomorphism, including shared blank-node identity and nested triple terms.
 The folder's validation entries expect empty reports; the runner checks both
@@ -137,33 +153,27 @@ conformance and absence of results. Expected failures require a production error
 
 There are no identified spec/test divergences in the inference entries.
 Unknown processors on unselected rule sets are processing failures. The engine
-now emits the canonical decimal spelling required by
+now emits the decimal spelling (`6.56168`) required by
 `SPARQLRuleTemplate-example-Multiply`; its prior allowance is removed and the
-inference pass floor is raised to 47, with zero failures.
+inference pass floor is 48, with zero failures.
 
-SPARQL-RL now has separate syntax, variable inScope/inUse, dependency
+SPARQL-RL has separate syntax, well-formedness, dependency
 stratification and inference stages behind the default-off `sparql-rl` feature.
-Its six manifests list 342 entries: `eval` 65, `eval2` 6, `examples` 5,
-`stratification` 21, `syntax` 212 and `wellformed` 33. With the feature enabled,
-all 212 syntax and 21 stratification entries pass, as do 31 well-formedness and
-75 evaluation/example entries. Without it, all 342 entries remain failures.
-Unlisted evaluation resource descriptions do not add manifest entries.
+Its six manifests list 394 entries: `eval` 66, `eval2` 4, `examples` 5,
+`stratification` 21, `syntax` 212 and `wellformed` 86. With the feature enabled
+all of them pass. Without it, all 394 remain failures. Unlisted evaluation
+resource descriptions do not add manifest entries. Stage-specific negative tests
+require that stage's rejection, not resource exhaustion or an unrelated syntax
+error. At report time, the rule runner follows the selected revision's full
+manifest.
 
-The remaining three failures are fixture/spec disagreements at this pin:
-
-- `wellformed-group-04` and `eval-group-09` reuse a previously bound non-key
-  variable inside GROUP. The spec initializes the inner in-use set with
-  `Uin union (Vin minus keys)`, so a triple pattern cannot bind that name again.
-- `wellformed-group-09` reuses an inner variable name in a later GROUP. The
-  first GROUP's inUse propagation retains that local name, forbidding its reuse.
-
-These entries expect acceptance under different name-shadowing rules. The
-processor follows the pinned inScope/inUse definitions and emits failed EARL
-assertions for them. No fixture, oracle or floor is weakened. Stage-specific
-negative tests require that stage's rejection, not resource exhaustion or an
-unrelated syntax error. All 342 outcomes are included in the SHACL 1.2 EARL
-report, with a complete-census guard. The architecture and full type census are
-in [sparql-rl.md](sparql-rl.md).
+`wellformed-group-04`, `wellformed-group-09` and `eval-group-09` failed at the
+earlier November revision. They reused variable names that the inUse conditions
+(upstream GH-690) exclude. Upstream then gave the fixtures distinct names
+(GH-1444), which confirms the reading that sparq implements. The same upstream
+interval renamed `WHERE DATA` and `NOT DATA` to `WHERE GROUND` and `NOT GROUND`
+and added the localized blank nodes condition; sparq follows both. The
+architecture and type census are in [sparql-rl.md](sparql-rl.md).
 
 ## Reproduction
 
@@ -178,12 +188,11 @@ With the pinned suite already present, run each `tests/w3c*.rs` runner with
 Generate reports without fetching an already-present pin using:
 
 ```sh
-SHACL_TESTS_PIN=04ecbb4a5b930f4fa9df6c399ac5c98ccec672c9 \
+SHACL_TESTS_PIN=81ce3541fe862689146945a6b65abb50f60f2b00 \
   crates/sparq-shacl/earl-report.sh /tmp/shacl-earl
 ```
 
-The Core and SHACL-SPARQL sections of that SHACL 1.2 report contain 162 and
-98 passed assertions, respectively, with zero failures. Inference rules contribute
-47 passed assertions. SPARQL-RL contributes 339 passed and three failed
-assertions. Node-expression evaluation has 272 passes and four failures; its
-separate constraint runner contributes eight passes.
+The Core and SHACL-SPARQL sections of that SHACL 1.2 report contain 173 and
+100 passed assertions, respectively, with zero failures. Inference rules contribute
+48 passed assertions and SPARQL-RL 394. Node-expression evaluation has 272 passes
+and four failures; its separate constraint runner contributes eight passes.

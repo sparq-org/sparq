@@ -59,6 +59,21 @@ use std::cmp::Ordering;
 #[cfg(feature = "value-join")]
 #[path = "eqjoin.rs"]
 mod eqjoin;
+#[cfg(all(feature = "value-join", feature = "dp-planner"))]
+mod filter_probe;
+#[cfg(feature = "value-join")]
+pub(crate) use eqjoin::{component_join_plan, literal_seed_plan};
+
+/// Filter pushdown can change intermediate sizes and which operands are
+/// evaluated. Retain the original plan when either is observable.
+#[cfg(any(feature = "algebra-rewrite", feature = "value-join"))]
+fn filter_reordering_allowed() -> bool {
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return false;
+    }
+    !budget::working_set_limited() && !budget::evaluation_capacity_active()
+}
 
 #[path = "numeric_capacity.rs"]
 mod numeric_capacity;
@@ -121,8 +136,8 @@ pub(crate) mod sip;
 //       `=`, `sameTerm`, or a single-variable `?a IN (?b)` membership (sq-3cmr4) — and a
 //       RESIDUAL theta remainder (everything else, e.g. `?yr2 < ?yr`);
 //   (b) for each distinct left correlation tuple, SEEDS the `B` scan sideways with the
-//       outer IRI bound into `?inner`'s position (extending the #1741 SIP machinery to
-//       the anti-join), evaluating a tiny correlated `B'` instead of the cold corpus;
+//       outer term bound into `?inner`'s position (by id for blank nodes and literals
+//       in flat BGPs), evaluating a tiny correlated `B'` instead of the cold corpus;
 //   (c) for each surviving `b ∈ B'` re-checks the FULL residual theta with verbatim
 //       `eval_expr` (3-valued: an error / false does NOT match, so the left row
 //       SURVIVES); the left row is dropped iff some `b` makes the whole condition true.
@@ -180,14 +195,14 @@ use self::sip_rewrite::*;
 // never install one, so their behaviour and hot-path cost are exactly the
 // pre-registry ones (the `F::Custom` arm gains one thread-local `Option` check,
 // on a path that previously always errored). Like the budget, evaluation is
-// synchronous on the installing thread; the three rayon-parallel branches that
-// evaluate expressions off-thread (FILTER, BIND, aggregates) snapshot the
-// registry and re-install it around each worker item via [`worker_install`].
+// synchronous on the installing thread; every rayon-parallel
+// branch that evaluates expressions off-thread takes the registry along in a
+// [`worker::WorkerState`], with the budget and the other query-local state.
 pub(crate) mod functions;
 
 // ---- Local rows-returning SERVICE handlers (sq-lsp7k.2.2) ----------------------
 //
-// Mirrors `functions` (install guard + rayon-worker snapshot/re-install) so a
+// Mirrors `functions` (install guard, and carried to workers by `WorkerState`) so a
 // `SERVICE <iri> { … }` nested under a `FILTER EXISTS` — which re-enters pattern
 // evaluation on a rayon worker — still sees the registry. Propagation is load-bearing,
 // not a nicety: a worker that MISSED the registry would fall through to the HTTP path
@@ -200,7 +215,7 @@ pub(crate) mod local_services;
 
 // ---- Custom aggregate registry (sq-5qz9) ----------------------------------------
 //
-// Mirrors `functions` exactly (install guard + rayon-worker snapshot/re-install)
+// Mirrors `functions` exactly (install guard, and carried to workers by `WorkerState`)
 // so a custom `AggregateFunction::Custom` IRI in a `GROUP BY` is visible to the
 // off-thread group-evaluation path. The overwhelmingly common case is NO registry
 // installed, which makes the snapshot path free. NON-DEFAULT `window-functions`
@@ -242,11 +257,10 @@ pub(crate) mod multiplicity;
 // safe: the NEXT execution on this thread re-samples instead of inheriting a stale
 // instant (a plain set-once thread-local would return the first query's time
 // forever). The rayon-parallel FILTER / BIND / aggregate branches evaluate
-// expressions on worker threads whose slot is empty; they snapshot the instant (a
-// `Copy`) and re-install it around each item exactly like the `functions` / `view`
-// / `spatial` registries above, restoring the previous value on drop (rayon runs
-// some items on the installing thread itself).
-#[cfg(all(not(target_arch = "wasm32"), not(target_os = "zkvm")))]
+// expressions on worker threads whose slot is empty; `WorkerState` carries the instant to
+// them like the `functions` / `view` / `spatial` registries, and restores the previous
+// value on drop (rayon runs some items on the installing thread itself).
+#[cfg(all(not(target_os = "zkvm"), any(not(target_arch = "wasm32"), feature = "wasm-volatile-builtins")))]
 pub(crate) mod query_now;
 
 // ---- Spatial index (sq-mg9) ----------------------------------------------------
@@ -254,7 +268,7 @@ pub(crate) mod query_now;
 // The thread-local [`SpatialProvider`] installed by `with_spatial_index`. The
 // planner consults it (`spatial::active`) to push a recognised `geof:` spatial
 // FILTER into a candidate window/range scan. Mirrors `functions` exactly: install
-// guard, plus a rayon-worker snapshot/re-install so the off-thread FILTER/BIND
+// guard, and carried to workers by `WorkerState` so the off-thread FILTER/BIND
 // branches see the same index. The overwhelmingly common case is NO index
 // installed, which makes the snapshot path free.
 pub(crate) mod spatial;
@@ -271,7 +285,7 @@ pub(crate) mod spatial;
 // property. Like the budget/functions guards, evaluation is synchronous on the
 // installing thread; the rayon-parallel expression branches (FILTER / BIND /
 // aggregates — the only off-thread paths that can re-enter pattern evaluation,
-// via EXISTS) snapshot the view and re-install it around each worker item.
+// via EXISTS) carry the view along in a `WorkerState`.
 pub(crate) mod view;
 
 /// One solution row: the ids bound to each of a [`Bindings`]' variables. Inlined
@@ -288,9 +302,9 @@ const PAR_THRESHOLD: usize = 50_000;
 
 /// Maximum `offset + limit` (row budget) for the bounded-heap ORDER BY path.
 /// When the requested budget k is at most this threshold AND k < n (total rows),
-/// the `Slice{...OrderBy{...}}` pattern uses bounded selection O(n + k log k)
-/// instead of a full stable sort O(n log n). The threshold avoids heap overhead
-/// when k is large relative to n. sq-7d3dj.30.2
+/// the `Slice{...OrderBy{...}}` pattern uses a bounded heap for plain strings
+/// or partial selection for general sort keys. The threshold limits the
+/// overhead of maintaining the heap. sq-7d3dj.30.2
 const TOP_K_ORDER_BY_THRESHOLD: usize = 1_024;
 
 /// A join / group key (the ids of the shared or grouping columns). Inlined up to
@@ -317,21 +331,10 @@ impl sjoin::Budget for EngineBudget {
     fn exhausted(&self, rows: usize) -> bool {
         budget::exhausted(rows)
     }
-}
 
-/// sq-hknqs: the parallel hash-join's per-worker exhaustion snapshot. Wraps the
-/// flattened [`budget::Limits`] (the installing thread's sticky flag is invisible to rayon
-/// workers) so a worker that hits the limits stops adding to its accumulator; the caller's next
-/// on-thread check raises the actual error. Generic ([`sjoin::BudgetSnapshot`]), so the rayon
-/// fold carries no vtable.
-#[cfg(feature = "parallel")]
-struct EngineSnapshot(budget::Limits);
-
-#[cfg(feature = "parallel")]
-impl sjoin::BudgetSnapshot for EngineSnapshot {
     #[inline]
-    fn hit(&self, rows: usize) -> bool {
-        self.0.hit(rows)
+    fn poll_within_group(&self) -> bool {
+        !budget::working_set_limited()
     }
 }
 
@@ -386,18 +389,44 @@ pub struct LocalVocab<'dataset> {
     /// Nested GRAPH switches graph dictionaries without losing this borrowed
     /// catalog; it is scoped to this evaluation, with no cloning or global state.
     dataset: Option<&'dataset Graph>,
+    blank_nodes: Option<view::BlankNodes<'dataset>>,
     /// Remove substituted variables before domain-sensitive operators.
     substitute_exists_domains: bool,
+    /// A surrounding projection or OPTIONAL also governs nested tests,
+    /// even if this level has no bound captures to substitute.
+    substitute_nested_exists: bool,
 }
 
 impl<'dataset> LocalVocab<'dataset> {
-    fn for_query() -> Self {
-        Self { ebv_semantics: budget::ebv_semantics(), ..Self::default() }
+    fn for_dataset(dataset: &'dataset Graph) -> Self {
+        Self::for_evaluation(dataset, None)
     }
 
-    fn for_dataset(dataset: &'dataset Graph) -> Self {
-        Self { dataset: Some(dataset), ..Self::for_query() }
+    fn for_evaluation(dataset: &'dataset Graph, destination: Option<&'dataset Graph>) -> Self {
+        // USING and read views only narrow the input. Every blank node
+        // visible to WHERE also occurs in the destination graph store.
+        let blank_nodes = match destination {
+            Some(store) => view::BlankNodes::new(store, view::State::default()),
+            None => view::BlankNodes::new(dataset, view::snapshot()),
+        };
+        Self {
+            ebv_semantics: budget::ebv_semantics(),
+            dataset: Some(dataset),
+            blank_nodes: Some(blank_nodes),
+            ..Self::default()
+        }
     }
+
+    /// A new ID space within the same query.
+    fn nested(&self) -> Self {
+        Self {
+            ebv_semantics: self.ebv_semantics,
+            dataset: self.dataset,
+            blank_nodes: self.blank_nodes.clone(),
+            ..Self::default()
+        }
+    }
+
     /// Interns a term, returning a stable id: equal terms get the same id so
     /// DISTINCT, GROUP BY, joins and equality work on computed values.
     fn intern(&mut self, t: Term) -> Id {
@@ -410,12 +439,7 @@ impl<'dataset> LocalVocab<'dataset> {
         }
         let id = LOCAL_BASE + self.terms.len() as Id;
         self.nums.push(match &t {
-            // sq-74oy4 / sq-6b1lj: cache the DATATYPE-AWARE f64 (`numeric_cache_f64`)
-            // — the SAME acceptance the graph `numeric_value` cache and the lenient `as_num`
-            // seam use — so a computed (BIND/aggregate) numeric term joins/compares identically
-            // to a graph term. It validates raw RDF lexical bytes verbatim and rejects a per-datatype-
-            // ill-formed lexical (`"1.5"^^xsd:integer`); either folds to the NaN cache-miss
-            // sentinel, deferring `=`/`<`/`>` to the exact evaluator (which type-errors it).
+            // A cache miss sends comparisons to the same exact path as stored terms.
             Term::Literal(l) => numeric_cache_f64(l).unwrap_or(f64::NAN),
             _ => f64::NAN,
         });
@@ -486,6 +510,36 @@ struct Bindings {
     vars: Vec<Variable>,
     rows: Vec<Row>,
     sorted_by: Option<Variable>,
+    /// Consecutive BINDs extend the same solutions. A new set of bindings
+    /// gets its own namespace even if it reuses an earlier row allocation.
+    bnode_scope: std::sync::OnceLock<BnodeScope>,
+}
+
+struct BnodeScope {
+    id: u64,
+    // Positions map to themselves until solutions move or some are dropped.
+    // OPTIONAL may examine more candidates than fit in a 32-bit row buffer.
+    original_rows: Vec<u64>,
+}
+
+impl BnodeScope {
+    fn row(&self, index: usize) -> u64 {
+        self.original_rows.get(index).copied().unwrap_or(index as u64)
+    }
+
+    /// Allocate the identity prefix only when the first row moves.
+    fn set_row(&mut self, position: usize, original: u64) {
+        if let Some(slot) = self.original_rows.get_mut(position) {
+            *slot = original;
+        } else if position as u64 != original {
+            self.original_rows.extend(self.original_rows.len() as u64..position as u64);
+            self.original_rows.push(original);
+        }
+    }
+
+    fn remap(&mut self, indices: impl Iterator<Item = usize>) {
+        self.original_rows = indices.map(|i| self.row(i)).collect();
+    }
 }
 
 impl Bindings {
@@ -493,7 +547,38 @@ impl Bindings {
         self.vars.iter().position(|x| x == v)
     }
     fn unsorted(vars: Vec<Variable>, rows: Vec<Row>) -> Self {
-        Bindings { vars, rows, sorted_by: None }
+        Self::new(vars, rows, None)
+    }
+    fn new(vars: Vec<Variable>, rows: Vec<Row>, sorted_by: Option<Variable>) -> Self {
+        Self { vars, rows, sorted_by, bnode_scope: Default::default() }
+    }
+    fn bnode_solution(&self, index: usize) -> (u64, u64) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let scope = self.bnode_scope.get_or_init(|| BnodeScope {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            original_rows: Vec::new(),
+        });
+        (scope.id, scope.row(index))
+    }
+
+    /// Keep each surviving solution's BNODE(str) identity. Compaction only
+    /// writes earlier positions, so it can reuse an existing mapping in place.
+    fn retain_rows(&mut self, mut keep: impl FnMut(&Row) -> bool) {
+        let Some(scope) = self.bnode_scope.get_mut() else {
+            return self.rows.retain(keep);
+        };
+        let mut input = 0;
+        let mut output = 0;
+        self.rows.retain(|row| {
+            let retain = keep(row);
+            if retain {
+                scope.set_row(output, scope.row(input));
+                output += 1;
+            }
+            input += 1;
+            retain
+        });
+        scope.original_rows.truncate(output);
     }
 }
 
@@ -544,6 +629,9 @@ use self::yannakakis::*;
 mod planning;
 pub(crate) use self::planning::*;
 
+#[cfg(feature = "parallel")]
+mod partition;
+
 mod wcoj;
 pub(crate) use self::wcoj::*;
 // sq-hknqs (epic sq-qonbz, Phase 3): the id-tuple combine/compatibility helpers
@@ -552,14 +640,10 @@ pub(crate) use self::wcoj::*;
 // fallbacks and the hash-join build/probe call them under these private aliases, so every
 // existing `Bindings`-side call site is unchanged.
 use sjoin::{any_unbound, compatible, merge_rows};
-// The join hash (`key_hash` / `JOIN_PARTS`) is only reached by the radix-partitioned PARALLEL
-// hash-join build (native only); the wasm / serial build computes the table without them.
+// The parallel build routes rows to the same partitions as the probe.
 #[cfg(feature = "parallel")]
 use sjoin::{key_hash, JOIN_PARTS};
-/// Bag equivalence, bounded per-key scans, and real-query reachability for bind-join
-/// grouping. Test-only counters observe the chosen path without depending on hash-map
-/// iteration order; the randomized oracle is independent of either grouping strategy.
-///
+/// Bag equivalence, physical scan counts, and real-query reachability for bind joins.
 #[cfg(test)]
 mod bind_join_run_grouping;
 
@@ -569,8 +653,26 @@ use self::compose::*;
 mod antijoin;
 use self::antijoin::*;
 
+/// Evaluation seeded from the keys of an already known operand.
+#[cfg(not(target_arch = "wasm32"))]
+mod restrict;
+/// Set-at-a-time EXISTS.
+#[cfg(not(target_arch = "wasm32"))]
+mod exists_join;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod exists_join_tests;
+
+#[cfg(feature = "parallel")]
+mod worker;
+#[cfg(feature = "parallel")]
+use self::worker::WorkerState;
+
 mod aggregation;
 pub(crate) use self::aggregation::*;
+#[cfg(not(any(target_arch = "wasm32", feature = "vectorized")))]
+mod id_groups;
+#[cfg(all(test, not(any(target_arch = "wasm32", feature = "vectorized"))))]
+mod id_groups_tests;
 
 mod modifiers;
 use self::modifiers::*;
@@ -584,6 +686,8 @@ use self::modifiers::*;
 /// kinds. A wrong rank, or a fall-through that reordered a within-kind tie, goes red here.
 #[cfg(test)]
 mod sort_collation_key_differential;
+#[cfg(test)]
+mod total_order_laws;
 /// sq-7d3dj.30.21 — DIFFERENTIAL test for the LAZY plain-string-literal sort cell
 /// (`topk-lazy-strkey`). It pins the load-bearing invariant of the feature: a `SortCell::StrId`
 /// (an interned plain `xsd:string` literal carried as a dict id, compared via the ZERO-COPY
@@ -601,6 +705,16 @@ use self::expr::*;
 
 mod compiled;
 pub(crate) use self::compiled::*;
+
+/// Whether a unary call to this IRI is an XSD constructor handled by the
+/// engine before consulting the extension function registry.
+pub fn is_builtin_cast(iri: &str) -> bool {
+    oxrdf::NamedNodeRef::new(iri)
+        .ok()
+        .and_then(XsdCast::from_iri)
+        .is_some()
+}
+
 /// Thread-local PRNG behind `RAND()` (sq-98w7z.1).
 ///
 /// The old arm drew `uuid::Uuid::new_v4()` — an OS-RNG syscall — PER ROW. SPARQL
@@ -611,7 +725,10 @@ pub(crate) use self::compiled::*;
 /// per thread per process), rayon workers get independent streams, and `EXISTS`
 /// re-entry merely draws the next value — there is no layout- or query-dependent
 /// state to leak. Deliberately NOT deterministic or query-constant.
-#[cfg(all(not(target_arch = "wasm32"), not(target_os = "zkvm")))]
+///
+/// The module also generates the UUID()/STRUUID() values. On wasm32 (feature
+/// `wasm-volatile-builtins`) both draw entropy from getrandom's `wasm_js` backend.
+#[cfg(all(not(target_os = "zkvm"), any(not(target_arch = "wasm32"), feature = "wasm-volatile-builtins")))]
 mod rand_unit;
 /// Per-thread `REGEX()`/`REPLACE()` compile memo (sq-98w7z.1).
 ///
@@ -817,8 +934,8 @@ mod idfast_unit;
 
 // ── order_bindings parallel worker reinstall regression (sq-6aefu) ─────────────────────────────
 //
-// Both PAR_THRESHOLD key-build sites (top-k index-carry AND full stable sort) must snapshot +
-// re-install functions / view / spatial on rayon workers, mirroring the FILTER/BIND/aggregates
+// Both PAR_THRESHOLD key-build sites (top-k index-carry AND full stable sort) must carry
+// functions / view / spatial to rayon workers, mirroring the FILTER/BIND/aggregates
 // pattern that sq-98w7z.1 established for query_now.  Without the reinstall:
 //   (1) EXISTS in ORDER BY re-enters pattern evaluation on workers with NO DatasetView →
 //       named-graph visibility leaks into sort keys (security-adjacent, silent wrong order).
@@ -853,3 +970,10 @@ mod exact_temporal_sort_cache_tests;
 /// registry back, on normal return and on unwind alike.
 #[cfg(test)]
 mod scoped_registry_tests;
+
+#[cfg(feature = "scalar-program")]
+mod scalar_program;
+#[cfg(feature = "scalar-program")]
+use self::scalar_program::eval_scalar;
+#[cfg(not(feature = "scalar-program"))]
+use self::compiled::eval_compiled as eval_scalar;

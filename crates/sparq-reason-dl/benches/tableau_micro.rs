@@ -10,8 +10,8 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use sparq_core::dict::Id;
 use sparq_reason_dl::model::ClassExpression as CE;
 use sparq_reason_dl::nnf;
-use sparq_reason_dl::tableau::{class_satisfiability, Budget, Verdict};
-use sparq_reason_dl::Ontology;
+use sparq_reason_dl::tableau::{class_satisfiability, consistency, Budget, Verdict};
+use sparq_reason_dl::{Axiom, ObjectPropertyExpression, Ontology};
 use std::hint::black_box;
 
 const CLASS_A: Id = 1;
@@ -137,5 +137,98 @@ fn bench_tableau_checks(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(tableau_benches, bench_tableau_checks);
+// Each choice stays live until acceptance. There are no clashes to backjump over.
+fn bench_independent_abox(c: &mut Criterion) {
+    let mut ontology = Ontology::new();
+    for individual in 1000..1032 {
+        for j in 0..8 {
+            ontology.axioms.push(Axiom::ClassAssertion {
+                class: CE::ObjectUnionOf(vec![CE::Class(2 * j + 1), CE::Class(2 * j + 2)]),
+                individual,
+            });
+        }
+    }
+    let mut plain = Ontology::new();
+    for individual in 1000..9000 {
+        plain.axioms.push(Axiom::ClassAssertion {
+            class: CE::Class(CLASS_A),
+            individual,
+        });
+    }
+    let mut group = c.benchmark_group("tableau_independent_abox");
+    for (name, input) in [("unions_per_root", ontology), ("plain_assertions", plain)] {
+        let run = || consistency(black_box(&input), Budget::default());
+        assert_eq!(run(), Verdict::Satisfiable);
+        group.bench_function(name, |b| b.iter(run));
+    }
+    group.finish();
+}
+
+// The same asserted edges carry unconditional facts, one chosen restriction,
+// or two restrictions with independent supports.
+fn propagation(targets: Id, width: Id, choices: Id) -> Ontology {
+    let mut ontology = Ontology::new();
+    let filler = if width == 1 {
+        CE::Class(CLASS_A)
+    } else {
+        CE::ObjectIntersectionOf((1..=width).map(CE::Class).collect())
+    };
+    let restriction = CE::only(ROLE, filler);
+    let either = |first, other| CE::ObjectUnionOf(vec![first, CE::only(ROLE, CE::Class(other))]);
+    ontology.axioms.push(Axiom::ClassAssertion {
+        class: if choices == 0 {
+            restriction
+        } else {
+            either(restriction, 90)
+        },
+        individual: 500,
+    });
+    if choices == 2 {
+        ontology.axioms.push(Axiom::ClassAssertion {
+            class: either(CE::only(ROLE, CE::Class(91)), 92),
+            individual: 500,
+        });
+    }
+    for target in 1000..1000 + targets {
+        ontology.axioms.push(Axiom::ObjectPropertyAssertion {
+            property: ObjectPropertyExpression::ObjectProperty(ROLE),
+            source: 500,
+            target,
+        });
+    }
+    ontology
+}
+
+fn bench_propagated_conjunction(c: &mut Criterion) {
+    let mut group = c.benchmark_group("tableau_propagated_conjunction");
+    for (choices, width, targets) in [
+        (0, 8, 1000),
+        (0, 4, 8000),
+        (0, 8, 8000),
+        (1, 1, 1000),
+        (1, 1, 8000),
+        (1, 8, 1000),
+        (1, 8, 8000),
+        (2, 8, 1000),
+        (2, 8, 8000),
+    ] {
+        let ontology = propagation(targets, width, choices);
+        let run = || consistency(black_box(&ontology), Budget::default());
+        assert_eq!(run(), Verdict::Satisfiable);
+        let name = match choices {
+            0 => format!("{width}_conjuncts"),
+            1 => format!("choice_{width}"),
+            _ => format!("mixed_{width}"),
+        };
+        group.bench_function(BenchmarkId::new(name, targets), |b| b.iter(run));
+    }
+    group.finish();
+}
+
+criterion_group!(
+    tableau_benches,
+    bench_tableau_checks,
+    bench_independent_abox,
+    bench_propagated_conjunction
+);
 criterion_main!(tableau_benches);

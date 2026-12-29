@@ -7,7 +7,115 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-28
+
+A patch release that limits what untrusted RDF, SPARQL, SHACL, N3 and geometry input can
+cost, applies query limits on every worker thread, and closes gaps in the ACP, ODRL and MCP
+access checks. Read the ACP and MCP entries before upgrading. It also carries every change
+merged since 0.1.9: the main ones are below, and the compare link at the end of this file
+shows them all. This entry does not mean the release is published: verify the tagged run
+and every registry and release artifact. crates.io publication still waits on the bootstrap.
+
+### Changed
+
+- **SPARQL:** a query or update is a syntax error if its operators nest more than 512
+  levels (256 in WebAssembly), its groups or function calls more than 128, or if its
+  prefixes and repeated terms expand far beyond its size. Long chains of `||`, `&&`,
+  `UNION` and joined groups stay valid. An ill-typed `xsd:boolean` now sorts after all
+  well-typed literals, in `ORDER BY`, `MIN` and `MAX`. An update template instance that
+  is not an RDF triple is left out.
+
+- **RDF input:** request bodies, and the JSON-LD and RDF/XML loaders of `sparq-core`,
+  refuse documents whose terms or entities expand far beyond their size or that nest
+  too deeply. In JSON-LD, remote contexts through `@import`, empty term IRIs and a list
+  directly in a graph container are refused too. Applications that load other syntaxes
+  from untrusted sources can call `sparq_core::untrusted::check_untrusted`.
+
+- **sparq-engine:** query limits, cancellation and the `SERVICE` policy apply on every
+  worker thread.
+
+- **sparq-solid:** an ACP document closes its resource if it uses matcher attributes,
+  named individuals or modes that sparq does not evaluate, and a write that would leave
+  such a document is refused. Check stored `.acr` documents before upgrading. Each
+  recorded ODRL rule has its own ledger entry.
+
+- **sparq-mcp:** in pod mode, deleting a resource needs write access to its container
+  and removes the resource's own access rules, and an ACP server with an `agent` needs a
+  `client` and an `issuer`.
+
+- **sparq-shacl:** paths, node expressions and brackets of the compact syntax nest at
+  most 64 levels.
+
+- **sparq-geo:** non-finite coordinates, very long arcs, and overlays or buffers whose
+  segments meet too often are ordinary expression errors.
+
+- **sparq-reason:** finite `ClosureLimits::max_join_rows` and `max_total_join_rows`
+  also count the N3 text engine's search work: every backward-rule attempt, facts
+  tried inside a proof, formula matching, data-list walks, regex compilation and
+  search, premise atoms by the size of their operands, and nested closures.
+  `ClosureLimits::deadline` is read during that work as well as between rounds. The
+  default limits count none of it.
+
+- **sparq-server:** `ServerConfig::solid_authz_trust_auto_budget` records automatic
+  or explicit combined-budget selection. The default infers it from the existing
+  limit and transport settings; embedders can also choose it explicitly.
+
+- **sparq-server:** a sole trust-limit environment override retains the legacy
+  signature/pair ceiling and derives its companion verification allowance from
+  the transport limit. Explicit paired overrides remain independent.
+
+- **sparq-server:** combined trust pricing includes public-key decoding and each
+  credential's canonicalize-and-commit before admission. Its default allowance
+  accommodates the existing rule/credential and certification boundaries, while
+  the original pairing allowance remains independently enforced.
+
+### Fixed
+
+- **sparq-server:** code-built configurations that set only the existing trust
+  pair limit retain its legacy signature/pair meaning. Explicit combined limits
+  remain available through the automatic-budget setting.
+
+- **sparq-core:** bounded parallel dataset ingestion retains source-occurrence
+  accounting for duplicate rows and resumes syntax diagnostics at the incomplete
+  statement, preserving earlier charges without parsing the accepted prefix again.
+
+- **sparq-server:** trust budget finalization applies to code-built configurations
+  as well as environment loading, and preserves explicit combined limits.
+
+- **sparq-server / sparq-mcp:** eligible larger bounded datasets retain the ordinary
+  parallel loader before bulk admission. Accepted group inputs share the
+  loader's rejection analysis and generation cache. Generated trust text is
+  charged before each retained fragment.
+
+- **sparq-server / sparq-mcp:** stateless authorization parsing and Solid group
+  writes use the request ledger; MCP message limits apply before JSON parsing.
+  Dataset ingestion, assembled authorization input and policy phases retain
+  separate accounting scopes. Resource pruning preserves the request deadline
+  without spending the input enumeration allowance again. Group writes meter
+  only documents read by accepted WAC controls.
+
+## [0.1.9] - 2026-12-19
+
+A patch release that makes the published `@sparq-org/sparq` wasm and wasm-node bundles
+evaluate REGEX/REPLACE, the hash builtins, NOW/RAND/UUID/STRUUID and the `xsd:date` cast. It
+also carries every change merged since 0.1.8, listed below. This entry does not mean the
+release is published: verify the tagged run and every registry and release artifact.
+crates.io publication still waits on the bootstrap.
+
 ### Added
+
+- **@sparq-org/sparq (wasm, wasm-node):** the published bundles now evaluate
+  `REGEX`/`REPLACE`, `MD5`/`SHA1`/`SHA256`/`SHA384`/`SHA512` and
+  `NOW`/`RAND`/`UUID`/`STRUUID`. New opt-in features: `sparq-wasm` `digest` and
+  `volatile-builtins`, and `sparq-engine` `wasm-volatile-builtins`, which reads
+  the clock from the host `Date` and entropy from `crypto.getRandomValues`. The
+  lean bundle is unchanged.
+
+- **sparq-engine:** the `xsd:date` constructor cast. A string must be a valid
+  date lexical; a dateTime keeps its local date and timezone.
+
+- **sparq-core:** `decimal_needs_exact_comparison` checks decimal precision and
+  magnitude. `numeric_literal_f64` converts validated literals for approximate summaries.
 
 - **sparq-lws-core (LWS):** `SOLID_SERVER_LWS_MOUNT_BASE_PATH` opts the native
   listener into mounting at the path in `SOLID_SERVER_BASE_URL`; the default
@@ -24,10 +132,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-server / sparq-engine:** the server's default build enables the equality-FILTER
+  value join. `FILTER(?a = ?b)` across otherwise disconnected pattern groups (the SP2Bench
+  q05a/q12a shape) runs as a hash join under the query deadline instead of a cross product,
+  including for ASK and LIMIT. The join polls the deadline and cancellation flag; a row or
+  byte budget still selects the original plan.
+
+- **sparq-core / sparq-engine:** the numeric cache skips decimals that can lose
+  precision or underflow, so FILTER agrees with BIND (#7322). Opening an older
+  numeric cache rebuilds it in memory from the dictionary.
+
 - **sparq-lws-core:** embedded and HTTP read plans bound query depth for long
   paths. Short walks use balanced constant-graph branches; longer walks retain
   the VALUES plan. Embedded reads retain one actor snapshot; both clients retain
   metadata validation and candidate order.
+
+- **sparq-lws-core:** an insert that races a fold retries once with the same blob
+  when the index records the original key as the current key's direct fold
+  predecessor. Other inserts can change the validators before or after the fold.
+  A failed fold switch briefly defers another attempt on that snapshot. Insert-only
+  PATCH without Read uses atomic child creation and appends if another writer wins.
 
 - **sparq-lws-core:** metadata writes, resource deletes, containment removals and
   append/fold publication use fenced HTTP updates. Resource deletion detaches its
@@ -43,13 +167,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   independently of resource existence and caller identity. Linkset
   edits that change `up`, and content replacements with `Prefer: set-linkset` that change it,
   return `409 Conflict` before writing when they declare a different parent; plain content
-  replacements leave `up` unchanged. Quiet container listings run concurrently; a busy
-  member or generation change redoes the listing once under the exclusive container lock,
-  waiting for commit or put-back. Acquiring that lock uses the usual lock wait and answers
-  `503` with `Retry-After` on timeout. Storage descriptions also link the root container type.
+  replacements leave `up` unchanged. Quiet container listings run concurrently. A listing
+  that encounters a busy member or detects an overlapping change is redone once under the
+  exclusive container lock. If the server cannot acquire that lock within the usual lock
+  wait, it returns `503` with `Retry-After`. Storage descriptions also link the root
+  container type.
   The builtin LWS.net ratchet checks exact expected failure names and requires their removal when they pass.
 
 ### Changed
+
+- **sparq-core:** `Graph::has_high_precision_decimal` is renamed to
+  `Graph::has_decimal_needing_exact_comparison` to reflect the magnitude guard.
+  The former name remains available as a deprecated forwarding alias.
 
 - **sparq-lws-core:** insert-only LDP PATCH without Read stores inserts beside a
   Turtle, N-Triples or N-Quads document and returns `204` with no Location or ETag
@@ -58,15 +187,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Store::append` and `SparqClient::publish_append` support
   merged reads, replacement, put-back and reclamation. Reader-triggered folding uses
   `SparqClient::fold_appends` to replace a matching snapshot with merged bytes while
-  preserving its validators; merged snapshots are cached and insert fetches overlap.
+  preserving its validators. `SparqClient::fold_successor` lets a pending insert
+  retry after a direct fold. The public `store::APPEND_FOLD_THRESHOLD` sets
+  when readers attempt a fold. Merged snapshots are cached and insert fetches overlap.
+  `store::append_dir` names an insert directory, and
+  `SparqClient::begin_reclaim_with_appends` reports its presence with a reclaim claim.
+  The public SPARQL helpers include `sparql::select_append_receipt`,
+  `sparql::p_append_seq` for the sequence predicate, and
+  `sparql::select_reclaim_with_appends`. `update_put_meta` and
+  `update_put_meta_fenced` now write `appendSeq 0`.
   Individual inserts and layout-only folds do not create history versions.
   The wasm persistence journal
   records and replays stored inserts.
   **Breaking:** `ResourceMeta` gains the public `append_seq: u64` field; downstream
-  struct literals must initialize it. Insert-only PATCH on a container by a writer
+  struct literals must initialize it. Insert-only PATCH creation without Read
+  changes from `201 Created` to `204 No Content`. Insert-only PATCH on a container by a writer
   without Read now returns `403` (`401` for anonymous callers), whether present or
   absent. All `If-Match` and `If-None-Match` headers on that path require Read,
   including `*`. The unused metadata-only `bump_append` API has been removed.
+  `Store::create_in_container_if_absent` and `SparqClient::create_child_if_absent`
+  expose conditional creation to storage adapters.
 - **Breaking — sparq-lws-core:** the public `update_create_child_fenced` and
   `update_delete_container_if_empty_fenced` builders take an `epoch` parameter after
   their nonce. Other public `*_fenced` builders also require the epoch. The internal
@@ -2182,7 +2322,9 @@ reproduce):
   single-pattern/FILTER comparisons short-circuit via index range-counting and are excluded
   from the claims above.
 
-[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.1.8...HEAD
+[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.1.10...HEAD
+[0.1.10]: https://github.com/sparq-org/sparq/compare/v0.1.9...v0.1.10
+[0.1.9]: https://github.com/sparq-org/sparq/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/sparq-org/sparq/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/sparq-org/sparq/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/sparq-org/sparq/compare/v0.1.5...v0.1.6

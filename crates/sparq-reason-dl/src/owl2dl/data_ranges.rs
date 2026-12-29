@@ -30,7 +30,7 @@ mod strings;
 mod xsdre;
 
 use super::datatypes::{
-    in_value_space, integer_range, Builtin, Facet, Rational, RationalKey, Value,
+    in_value_space, integer_range, Builtin, Facet, Rational, RationalKey, Value, TEMPORAL_SORTS,
 };
 use cuts::Cuts;
 use rat::Rat;
@@ -168,8 +168,14 @@ fn reduced(r: &RationalKey) -> bool {
 }
 
 fn one_of(vs: &[Value]) -> Result<Region, Unknown> {
-    vs.iter().try_fold(Region::empty(), |a, v| {
-        Ok(a.or(&Region::value(&canonical(v)?)))
+    Ok(match vs {
+        [] => Region::empty(),
+        [v] => Region::value(&canonical(v)?),
+        // In halves: a union costs as much as both of its sides.
+        _ => {
+            let (a, b) = vs.split_at(vs.len() / 2);
+            one_of(a)?.or(&one_of(b)?)
+        }
     })
 }
 
@@ -240,6 +246,11 @@ fn universe(b: Builtin) -> Region {
         DateTime => Region::ordered(Sp::Time, vec![Cuts::full(); 2]),
         DateTimeStamp => Region::ordered(Sp::Time, vec![Cuts::full(), Cuts::empty()]),
         XmlLiteral => Region::strings(Space::Xml, F::Const(true)),
+        Date | Time | GYear | GYearMonth | Duration => {
+            let mut sorts = vec![Cuts::empty(); TEMPORAL_SORTS];
+            sorts[b.temporal_sort().expect("temporal datatype")] = Cuts::full();
+            Region::ordered(Sp::Temporal, sorts)
+        }
         _ => {
             let (lo, hi) = integer_range(b).expect("every other builtin is an integer type");
             reals(1, int_range(lo, hi))

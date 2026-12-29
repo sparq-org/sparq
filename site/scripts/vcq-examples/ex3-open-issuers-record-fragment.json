@@ -1,0 +1,11 @@
+{
+  "revealedSignature": [{
+    "credentialIndex": 0, "issuer": "https://university.example/",
+    "securingMechanism": "DataIntegrityRdfc", "cryptosuite": "eddsa-rdfc-2022",
+    "verificationMethod": {
+      "type": "Multikey", "id": "https://university.example/keys#1",
+      "controller": "https://university.example/", "publicKeyMultibase": "z6Mk…"
+    },
+    "signedMessage": "uAX…", "signatureValue": "uQ7…"
+  }]
+}

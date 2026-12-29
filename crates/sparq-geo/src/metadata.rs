@@ -70,9 +70,10 @@ impl GeoGeometry {
     /// (`geo:dimension`/`coordinateDimension`/`spatialDimension`/`isEmpty`/
     /// `isSimple`/`hasSerialization`). sq-mzmh — OGC R9.
     pub fn metadata(&self) -> GeometryMetadata {
-        let empty = self.geometry.is_empty();
+        let dimension = topological_dimension(&self.geometry);
+        let empty = dimension.is_none();
         GeometryMetadata {
-            dimension: topological_dimension(&self.geometry),
+            dimension,
             coordinate_dimension: if empty { None } else { Some(2) },
             spatial_dimension: if empty { None } else { Some(2) },
             is_empty: empty,
@@ -87,15 +88,14 @@ impl GeoGeometry {
 /// for the empty geometry (it has no topological dimension).
 pub fn topological_dimension(g: &Geometry<f64>) -> Option<u8> {
     match g {
-        Geometry::Point(_) => Some(0),
-        Geometry::Line(_) | Geometry::LineString(_) => Some(1),
-        Geometry::Polygon(_) | Geometry::Rect(_) | Geometry::Triangle(_) => Some(2),
-        // The geo-types empty representations have an empty coordinate set; an
-        // empty MULTI* contributes no dimension.
-        Geometry::MultiPoint(mp) => (!mp.0.is_empty()).then_some(0),
-        Geometry::MultiLineString(mls) => (!mls.0.iter().all(|l| l.0.is_empty())).then_some(1),
-        Geometry::MultiPolygon(mp) => (!mp.0.is_empty()).then_some(2),
         Geometry::GeometryCollection(gc) => gc.0.iter().filter_map(topological_dimension).max(),
+        _ if g.is_empty() => None,
+        Geometry::Point(_) | Geometry::MultiPoint(_) => Some(0),
+        Geometry::Line(_) | Geometry::LineString(_) | Geometry::MultiLineString(_) => Some(1),
+        Geometry::Polygon(_)
+        | Geometry::Rect(_)
+        | Geometry::Triangle(_)
+        | Geometry::MultiPolygon(_) => Some(2),
     }
 }
 

@@ -4,6 +4,7 @@
 
 use super::{Argument, EvalScope, NodeExpr};
 use crate::model::{sh, ShapesModel};
+use crate::report::SeverityPolicy;
 use crate::view::{dedup, GraphView};
 use oxrdf::{Literal, NamedNode, Term};
 use sparq_substrate::numeric::{ArithOp, Dec, Num};
@@ -366,7 +367,7 @@ fn builtin_expression(name: &str, arity: usize) -> Option<String> {
         return (arity == 1).then(|| format!("{op}{}", vars[0]));
     }
     let function = match name {
-        "encode" => "ENCODE_FOR_URI",
+        "encode" | "encode-for-uri" => "ENCODE_FOR_URI",
         other => other,
     };
     Some(format!("{function}({})", vars.join(",")))
@@ -486,9 +487,57 @@ impl Func {
         model: &ShapesModel,
         focus: &Term,
         scope: &EvalScope,
+        severity: SeverityPolicy,
     ) -> Result<Vec<Term>, String> {
-        let eval = |e: &NodeExpr| e.try_eval(graph, view, model, focus, scope);
+        let eval = |e: &NodeExpr| e.try_eval(graph, view, model, focus, scope, severity);
         Ok(match &self.op {
+            Op::NodesMatching(shape) => {
+                let mut out = Vec::new();
+                for n in candidate_nodes(view) {
+                    if super::conforms(graph, model, *shape, &n, severity)? {
+                        out.push(n);
+                    }
+                }
+                out
+            }
+            Op::FindFirst { nodes, shape } => {
+                let mut out = Vec::new();
+                for n in eval(nodes)? {
+                    if super::conforms(graph, model, *shape, &n, severity)? {
+                        out.push(n);
+                        break;
+                    }
+                }
+                out
+            }
+            Op::MatchAll { nodes, shape } => {
+                let mut all = true;
+                for n in eval(nodes)? {
+                    if !super::conforms(graph, model, *shape, &n, severity)? {
+                        all = false;
+                        break;
+                    }
+                }
+                vec![bool_literal(all)]
+            }
+            _ => return self.eval_operator(graph, view, model, focus, scope, severity),
+        })
+    }
+
+    /// The operators that apply no shape themselves. Shapes nest through the others,
+    /// which therefore run outside this large frame.
+    fn eval_operator(
+        &self,
+        graph: &sparq_core::Graph,
+        view: &GraphView,
+        model: &ShapesModel,
+        focus: &Term,
+        scope: &EvalScope,
+        severity: SeverityPolicy,
+    ) -> Result<Vec<Term>, String> {
+        let eval = |e: &NodeExpr| e.try_eval(graph, view, model, focus, scope, severity);
+        Ok(match &self.op {
+            Op::NodesMatching(_) | Op::FindFirst { .. } | Op::MatchAll { .. } => Vec::new(),
             Op::Concat(members) => {
                 let mut out = Vec::new();
                 for m in members {
@@ -526,41 +575,12 @@ impl Func {
                 }
                 dedup(classes.iter().flat_map(|c| view.instances_of(c)))
             }
-            Op::NodesMatching(shape) => {
-                let mut out = Vec::new();
-                for n in candidate_nodes(view) {
-                    if super::conforms(graph, model, *shape, &n)? {
-                        out.push(n);
-                    }
-                }
-                out
-            }
             Op::FlatMap { nodes, body } => {
                 let mut out = Vec::new();
                 for n in eval(nodes)? {
-                    out.extend(body.try_eval(graph, view, model, &n, scope)?);
+                    out.extend(body.try_eval(graph, view, model, &n, scope, severity)?);
                 }
                 out
-            }
-            Op::FindFirst { nodes, shape } => {
-                let mut out = Vec::new();
-                for n in eval(nodes)? {
-                    if super::conforms(graph, model, *shape, &n)? {
-                        out.push(n);
-                        break;
-                    }
-                }
-                out
-            }
-            Op::MatchAll { nodes, shape } => {
-                let mut all = true;
-                for n in eval(nodes)? {
-                    if !super::conforms(graph, model, *shape, &n)? {
-                        all = false;
-                        break;
-                    }
-                }
-                vec![bool_literal(all)]
             }
             Op::Remove { nodes, removed } => {
                 let drop: std::collections::HashSet<_> = eval(removed)?.into_iter().collect();
@@ -573,7 +593,7 @@ impl Func {
                 let mut keyed = Vec::new();
                 for n in eval(nodes)? {
                     let k = key
-                        .try_eval(graph, view, model, &n, scope)?
+                        .try_eval(graph, view, model, &n, scope, severity)?
                         .into_iter()
                         .next();
                     keyed.push((n, k));
@@ -600,7 +620,7 @@ impl Func {
                 Some(Argument::Expression(value)) => {
                     let expr = super::parse_node_expr(&GraphView::new(&model.source), model, value)
                         .ok_or("Invalid argument expression")?;
-                    expr.try_eval(graph, view, model, focus, &EvalScope::default())?
+                    expr.try_eval(graph, view, model, focus, &EvalScope::default(), severity)?
                 }
                 None => Vec::new(),
             },
@@ -612,7 +632,7 @@ impl Func {
                         let arg =
                             super::parse_node_expr(&GraphView::new(&model.source), model, value)
                                 .ok_or("Invalid argument")?;
-                        let value = arg.try_eval(graph, view, model, focus, scope)?;
+                        let value = eval(&arg)?;
                         if value.len() > 1 {
                             return Err("Function argument has multiple nodes".into());
                         }
@@ -631,7 +651,7 @@ impl Func {
                 }
                 let body = super::parse_node_expr(&GraphView::new(&model.source), model, body)
                     .ok_or("Invalid function body")?;
-                let out = body.try_eval(graph, view, model, focus, &inner)?;
+                let out = body.try_eval(graph, view, model, focus, &inner, severity)?;
                 if *scalar && out.len() > 1 {
                     return Err("Function body has multiple nodes".into());
                 }
@@ -659,7 +679,7 @@ impl Func {
                 }
                 let shape = model.by_node(&values[1]).ok_or("Unknown shape")?;
                 vec![bool_literal(super::conforms(
-                    graph, model, shape, &values[0],
+                    graph, model, shape, &values[0], severity,
                 )?)]
             }
             Op::Select(query) => {

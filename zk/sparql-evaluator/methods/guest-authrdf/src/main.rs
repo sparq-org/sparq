@@ -1,4 +1,4 @@
-// zkp-14.5: V6 credential authentication and evaluation are proved here.
+// zkp-14.5: V5 credential authentication and evaluation are proved here.
 // Rust guideline compliant 2026-02-21
 #![no_main]
 
@@ -8,32 +8,35 @@ use sparq_proved_evaluator_model::authenticated_rdf as auth;
 use std::io::Read;
 
 fn main() {
-    // As in the V1-V3 wire forms, the request version is the first word. Input is
-    // bounded by `auth::MAX_WITNESS_BYTES` before typed deserialization,
-    // credential parsing or evaluation.
+    // Bound the read before decoding. The suite follows the variable-length
+    // key table, so apply its own ceiling as soon as the policy is available.
+    let limit = auth::MAX_WITNESS_BYTES.max(auth::MAX_SD_WITNESS_BYTES);
     let mut bytes = Vec::new();
     if risc0_zkvm::guest::env::stdin()
-        .take((auth::MAX_WITNESS_BYTES + 1) as u64)
+        .take((limit + 1) as u64)
         .read_to_end(&mut bytes)
         .is_err()
-        || bytes.len() > auth::MAX_WITNESS_BYTES
+        || bytes.len() > limit
         || bytes.len() < 4
         || bytes.len() % 4 != 0
     {
         reject();
     }
-    // V1-V3 belong to the exact guest image; this image accepts only V6.
+    // V1-V3 belong to the exact guest image; this image accepts only V5.
     let version = u32::from_le_bytes(bytes[..4].try_into().unwrap_or_else(|_| reject()));
     if version != auth::VERSION {
         reject();
     }
     let witness: auth::Witness = risc0_zkvm::serde::from_slice(&bytes).unwrap_or_else(|_| reject());
+    if bytes.len() > witness.request.policy.cryptosuite.max_witness_bytes() {
+        reject();
+    }
     canonical_input(
         &bytes,
         risc0_zkvm::serde::to_vec(&witness).unwrap_or_else(|_| reject()),
     );
     // Parsing, canonicalization, table and signature checks, the agreed-anchor
-    // comparison, dataset assembly and query evaluation all run here.
+    // comparison and V3 evaluation all run here; no host verdict is an input.
     #[cfg(not(feature = "phase-cycles"))]
     let journal = auth::evaluate(&witness).unwrap_or_else(|_| reject());
     #[cfg(feature = "phase-cycles")]
@@ -47,10 +50,8 @@ fn main() {
 fn observed(witness: &auth::Witness) -> auth::Journal {
     use risc0_zkvm::guest::env;
     let mut marks: Vec<(Option<auth::Phase>, u64)> = vec![(None, env::cycle_count())];
-    let journal = auth::evaluate_observed(witness, &mut |phase| {
-        marks.push((Some(phase), env::cycle_count()))
-    })
-    .unwrap_or_else(|_| reject());
+    let journal = auth::evaluate_observed(witness, &mut |phase| marks.push((Some(phase), env::cycle_count())))
+        .unwrap_or_else(|_| reject());
     env::write(&marks);
     journal
 }

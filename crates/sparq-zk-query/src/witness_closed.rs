@@ -22,29 +22,6 @@ fn toml(v: &serde_json::Value) -> String {
         _ => v.to_string(),
     }
 }
-fn raw(term: Option<&Term>, len: usize) -> Result<serde_json::Value, Error> {
-    let literal = match term {
-        Some(Term::Literal(l)) => Some(l),
-        _ => None,
-    };
-    let lexical = literal.map_or("", Literal::value);
-    let datatype = literal.map_or("", |l| l.datatype().as_str());
-    let language = literal.and_then(Literal::language).unwrap_or("");
-    fn pad(text: &str, n: usize) -> Result<Vec<u8>, Error> {
-        if text.len() > n {
-            return Err(Error::Capacity("closed read lexical opening".into()));
-        }
-        let mut bytes = text.as_bytes().to_vec();
-        bytes.resize(n, 0);
-        Ok(bytes)
-    }
-    let key = literal.map_or([0; 31], sparq_merkle_suite::comparison_key);
-    Ok(
-        serde_json::json!({"bound":literal.is_some(),"kind":if literal.is_some(){3}else{0},
-        "lexical":pad(lexical,len)?,"lexical_len":lexical.len(),"datatype":pad(datatype,41)?,
-        "datatype_len":datatype.len(),"language":pad(language,1)?,"language_len":language.len(),"key":key.as_slice()}),
-    )
-}
 pub(crate) fn computed(cell: Cell) -> Result<Term, Error> {
     for value in [false, true] {
         let term = Term::Literal(Literal::from(value));
@@ -111,6 +88,15 @@ pub(crate) fn append_authenticated(
             }
         }
     }
+    append_reads(plan, &literals, trace, out)
+}
+
+pub(crate) fn append_reads(
+    plan: &Plan,
+    literals: &[(Cell, Term)],
+    trace: &Trace,
+    out: &mut String,
+) -> Result<(), Error> {
     let parameters = plan
         .parameters()
         .iter()
@@ -145,7 +131,7 @@ pub(crate) fn append_authenticated(
                     } else {
                         None
                     };
-                    row.push(raw(
+                    row.push(crate::witness::value_read_opening(
                         term.as_ref(),
                         plan.opening_profile().limits().object as usize,
                     )?);

@@ -164,6 +164,65 @@ pub struct Dict {
     frozen: Option<std::sync::Arc<Dict>>,
 }
 
+// On 64-bit targets the literal variant already reserves space for two fat
+// pointers. Use that space for a short IRI suffix and its discriminant.
+#[derive(Clone)]
+enum IriSuffix {
+    #[cfg(target_pointer_width = "64")]
+    Inline(inline_suffix::Record),
+    Heap(Box<str>),
+}
+
+#[cfg(target_pointer_width = "64")]
+mod inline_suffix {
+    // Keep the bytes private. Only write_str can construct a record for rd_str.
+    #[derive(Clone)]
+    pub(super) struct Record([u8; RECORD_LEN]);
+
+    const RECORD_LEN: usize = 31;
+
+    impl Record {
+        #[inline]
+        pub(super) fn new(s: &str) -> Option<Self> {
+            let mut bytes = [0; RECORD_LEN];
+            if s.len() > bytes.len() - size_of::<u32>() {
+                return None;
+            }
+            super::write_str(&mut bytes.as_mut_slice(), s).expect("checked record length");
+            Some(Self(bytes))
+        }
+
+        #[inline]
+        pub(super) fn as_str(&self) -> &str {
+            super::rd_str(&self.0, &mut 0)
+        }
+    }
+}
+
+impl From<&str> for IriSuffix {
+    #[inline]
+    fn from(s: &str) -> Self {
+        #[cfg(target_pointer_width = "64")]
+        if let Some(record) = inline_suffix::Record::new(s) {
+            return Self::Inline(record);
+        }
+        Self::Heap(s.into())
+    }
+}
+
+impl std::ops::Deref for IriSuffix {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        match self {
+            #[cfg(target_pointer_width = "64")]
+            Self::Inline(record) => record.as_str(),
+            Self::Heap(s) => s,
+        }
+    }
+}
+
 /// The compact per-term storage. An IRI is `(prefix id, suffix)`; a literal is
 /// `(value, datatype id, optional language)`; a blank node is its label. An RDF 1.2
 /// TRIPLE TERM (`<<( s p o )>>`) is stored STRUCTURALLY as the ids of its three
@@ -171,8 +230,15 @@ pub struct Dict {
 /// inline id distinct from — the triple's own id; nesting recurses through the object).
 #[derive(Clone)]
 enum Stored {
-    Iri { prefix: u32, suffix: Box<str> },
-    Lit { value: Box<str>, datatype: u32, lang: Option<Box<str>> },
+    Iri {
+        prefix: u32,
+        suffix: IriSuffix,
+    },
+    Lit {
+        value: Box<str>,
+        datatype: u32,
+        lang: Option<Box<str>>,
+    },
     Blank(Box<str>),
     Triple([Id; 3]),
 }
@@ -367,10 +433,17 @@ fn hash_stored(s: &Stored, prefixes: &[Box<str>], datatypes: &[NamedNode]) -> u6
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static IRI_SPLITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Splits an IRI into (namespace prefix, local suffix) at the last `#` or `/`, the
 /// boundary that captures the shared namespace. IRIs with neither get an empty prefix.
 #[inline]
-fn split_iri(iri: &str) -> (&str, &str) {
+pub(super) fn split_iri(iri: &str) -> (&str, &str) {
+    #[cfg(test)]
+    IRI_SPLITS.set(IRI_SPLITS.get() + 1);
     let cut = iri.rfind(['#', '/']).map_or(0, |i| i + 1);
     iri.split_at(cut)
 }
@@ -499,10 +572,10 @@ fn rd_str<'a>(b: &'a [u8], p: &mut usize) -> &'a str {
     let n = rd_u32(b, p) as usize;
     let s = &b[*p..*p + n];
     *p += n;
-    // SAFETY: written from a `&str` in `save_mmap`; the blob is immutable. This is the
-    // TRUSTED fast path: it parses an in-process-built blob (the in-memory compacted dict
-    // / forked base), whose records are GUARANTEED valid UTF-8 by construction. The
-    // untrusted mmap path (a hostile/corrupt `.spq` file) MUST NOT reach here — it uses
+    // SAFETY: write_str copied a &str into an immutable record in the compacted
+    // dictionary, forked base or inline suffix. All three are built in process
+    // and contain valid UTF-8 by construction. The untrusted mmap path
+    // (a hostile/corrupt `.spq` file) MUST NOT reach here — it uses
     // the bounds-/UTF-8-checked `rd_str_checked` below and is fully validated at open
     // (`Dict::open_mmap` → `MappedDict::validate`). See bead sq-znld.
     unsafe { std::str::from_utf8_unchecked(s) }
@@ -692,17 +765,6 @@ fn hash_stored_ref(s: &StoredRef, prefixes: &[Box<str>], datatypes: &[NamedNode]
 
 // `StoredRef` counterparts of the stored-vs-query-component comparisons, for the
 // blob/mmap'd base records consulted by the append-capable intern paths.
-
-#[inline]
-fn stored_ref_is_iri(s: &StoredRef, iri: &str, prefixes: &[Box<str>]) -> bool {
-    match s {
-        StoredRef::Iri { prefix, suffix } => {
-            let p = &prefixes[*prefix as usize];
-            iri.len() == p.len() + suffix.len() && iri.as_bytes().starts_with(p.as_bytes()) && iri[p.len()..] == **suffix
-        }
-        _ => false,
-    }
-}
 
 #[inline]
 fn stored_ref_is_iri_parts(s: &StoredRef, prefix: &str, suffix: &str, prefixes: &[Box<str>]) -> bool {
@@ -1004,13 +1066,14 @@ fn validate_dict_bytes(
 // id space; CBMC models each type as a bit-vector and explores the full symbolic domain, so
 // "complete-domain" is a machine-verified claim (not just a bound). Unlike the mmap validator
 // harnesses below, these do NOT require the `mmap` feature and run under both
-// `cargo kani -p sparq-core` and `cargo kani -p sparq-core --features mmap`.
+// `cargo kani -p sparq-core` and `cargo kani -p sparq-core --features mmap -Z stubbing`.
 //
 // TESTED in-worktree during sq-sqtk2.2 (see PR body for run log + mutation spot-check).
 // The `kani` cfg is registered in crates/sparq-core/Cargo.toml [lints.rust] so `-D warnings`
 // (unexpected_cfgs) is happy on the normal build.
 #[cfg(kani)]
 mod kani_proofs {
+    extern crate alloc; // names `alloc::fmt::format`, what `format!` calls, for the stubs
     use super::*;
 
     // ---- sq-sqtk2.2 — inline-id round-trip + id-partition disjointness ----
@@ -1133,79 +1196,120 @@ mod kani_proofs {
     //
     // These harnesses require the `mmap` feature (they call `validate_dict_bytes`, which
     // is `#[cfg(feature = "mmap")]`). They run only when both `kani` AND `mmap` are active,
-    // i.e. under `cargo kani -p sparq-core --features mmap`.
+    // i.e. under `cargo kani -p sparq-core --features mmap -Z stubbing`.
 
-    /// Symbolic buffer ceiling. The four byte regions are independently symbolic but length-
-    /// coupled to `len` by the early size checks, so a small `len` plus a small blob exercises
-    /// every branch — the size-arithmetic rejections, the record parse + table-index range
-    /// checks, the triple-term component/kind checks, and the hashid range loop — while
-    /// keeping the bounded exploration tractable.
+    // The claim is split by term count, because walking records with a symbolic term count and
+    // symbolic region lengths exhausts memory: one harness covers every wrong size, the others
+    // cover all contents of one and two terms at the right sizes.
+
     #[cfg(feature = "mmap")]
     const MAX_LEN: usize = 2; // up to 2 terms
     #[cfg(feature = "mmap")]
     const MAX_BLOB: usize = 24; // a couple of small records / one triple term (1+12) + slack
 
-    /// Fills a `Vec<u8>` of a symbolic length `<= cap` with symbolic bytes.
+    /// The two standard-library callees below are stubbed because unrolling them exceeds the
+    /// lane's budget before the validator itself is reached. `format!` returns an empty message
+    /// (error text formatting is outside the claim).
     #[cfg(feature = "mmap")]
-    fn symbolic_bytes(cap: usize) -> Vec<u8> {
+    fn no_format(_: std::fmt::Arguments<'_>) -> String {
+        String::new()
+    }
+
+    /// Either verdict of the standard library's UTF-8 check, whose own totality is not at issue;
+    /// the validator never inspects record text, so accepted text can be empty. `from_utf8_mut`
+    /// supplies the error because it does not go through the stubbed function.
+    #[cfg(feature = "mmap")]
+    fn any_utf8(_: &[u8]) -> Result<&str, std::str::Utf8Error> {
+        if kani::any() {
+            Ok("")
+        } else {
+            Err(std::str::from_utf8_mut(&mut [0xff]).unwrap_err())
+        }
+    }
+
+    /// A symbolic length `<= CAP`, for slicing a symbolic `[u8; CAP]`.
+    #[cfg(feature = "mmap")]
+    fn symbolic_len<const CAP: usize>() -> usize {
         let n: usize = kani::any();
-        kani::assume(n <= cap);
-        let mut v = vec![0u8; n];
-        for b in v.iter_mut() {
-            *b = kani::any();
-        }
-        v
+        kani::assume(n <= CAP);
+        n
     }
 
-    /// PROPERTY: `validate_dict_bytes` never panics / OOB / UB for ANY four byte regions and
-    /// term count up to the bounds, with empty prefix/datatype tables. Empty tables make every
-    /// non-zero IRI-prefix / literal-datatype index out of range (so that rejection branch is
-    /// exercised) and keep the symbolic surface minimal.
+    #[cfg(feature = "mmap")]
+    fn unreachable_record(_: &[u8]) -> Option<StoredRef<'_>> {
+        unreachable!("a record was read before the region sizes were checked")
+    }
+
+    /// PROPERTY: for EVERY term count, every blob up to `MAX_BLOB` bytes and every length of the
+    /// other three regions up to `MAX_LEN` terms, the validator rejects any region length that does
+    /// not match the term count, and it does so before it reads a record.
     #[cfg(feature = "mmap")]
     #[kani::proof]
-    #[kani::unwind(28)] // > MAX_BLOB so every bounded record/slice loop fully unrolls.
-    fn validate_dict_bytes_never_panics() {
+    #[kani::stub(alloc::fmt::format, no_format)]
+    #[kani::stub(parse_stored_ref_checked, unreachable_record)]
+    // Every loop runs once per term, per triple component or per hashid. Kani checks the bound,
+    // so one that is too small fails the proof instead of shrinking the domain.
+    #[kani::unwind(4)]
+    fn validate_dict_bytes_rejects_wrong_sizes() {
         let len: usize = kani::any();
-        kani::assume(len <= MAX_LEN);
-        let blob = symbolic_bytes(MAX_BLOB);
-        let offsets = symbolic_bytes(MAX_LEN * 8);
-        let hashes = symbolic_bytes(MAX_LEN * 8);
-        let hashids = symbolic_bytes(MAX_LEN * 4);
-        // The property is simply: this call returns (must not panic / OOB / UB). Both `Ok`
-        // and `Err` are correct outcomes; the harness proves the validator is TOTAL over the
-        // bounded input domain.
-        let _ = validate_dict_bytes(&blob, &offsets, &hashes, &hashids, len, &[], &[]);
+        let blob: [u8; MAX_BLOB] = kani::any();
+        let (offsets, hashes): ([u8; MAX_LEN * 8], [u8; MAX_LEN * 8]) = kani::any();
+        let hashids: [u8; MAX_LEN * 4] = kani::any();
+        let blob = &blob[..symbolic_len::<MAX_BLOB>()];
+        let offsets = &offsets[..symbolic_len::<{ MAX_LEN * 8 }>()];
+        let hashes = &hashes[..symbolic_len::<{ MAX_LEN * 8 }>()];
+        let hashids = &hashids[..symbolic_len::<{ MAX_LEN * 4 }>()];
+        let sizes_match = len <= MAX_LEN
+            && offsets.len() == len * 8
+            && hashes.len() == len * 8
+            && hashids.len() == len * 4;
+        kani::assume(!sizes_match);
+        assert!(validate_dict_bytes(blob, offsets, hashes, hashids, len, &[], &[]).is_err());
     }
 
-    /// PROPERTY (focused): with the array LENGTHS already correct for `len`, the record-parse,
-    /// component-id, kind, and hashid-range tail still never panics. Pinning the lengths past
-    /// the size checks spends Kani's budget on the loop/arithmetic logic the corpus is least
-    /// likely to have exhausted, with one prefix + one datatype so the in-range index branch
-    /// is also taken.
+    /// Runs the validator on `LEN` symbolic terms whose region lengths are already correct, with
+    /// one prefix + one datatype so both the in-range and the out-of-range index branch are
+    /// taken. Both `Ok` and `Err` are correct outcomes: the claim is that the call returns.
+    #[cfg(feature = "mmap")]
+    fn validate_symbolic_terms<const LEN: usize>() {
+        let blob: [u8; MAX_BLOB] = kani::any();
+        let offsets: [[u8; 8]; LEN] = kani::any();
+        let hashes: [[u8; 8]; LEN] = kani::any();
+        let hashids: [[u8; 4]; LEN] = kani::any();
+        let _ = validate_dict_bytes(
+            &blob[..symbolic_len::<MAX_BLOB>()],
+            offsets.as_flattened(),
+            hashes.as_flattened(),
+            hashids.as_flattened(),
+            LEN,
+            &[Box::from("p")],
+            &[NamedNode::new_unchecked("http://example.org/dt")],
+        );
+    }
+
+    /// PROPERTY: the record-parse, component-id, kind, and hashid-range tail never panics / OOB /
+    /// UB for ANY single term.
     #[cfg(feature = "mmap")]
     #[kani::proof]
-    #[kani::unwind(28)]
-    fn validate_dict_bytes_sized_tail_never_panics() {
-        const LEN: usize = 1;
-        let blob = symbolic_bytes(MAX_BLOB);
-        let mut offsets = vec![0u8; LEN * 8];
-        for b in offsets.iter_mut() {
-            *b = kani::any();
-        }
-        let mut hashes = vec![0u8; LEN * 8];
-        for b in hashes.iter_mut() {
-            *b = kani::any();
-        }
-        let mut hashids = vec![0u8; LEN * 4];
-        for b in hashids.iter_mut() {
-            *b = kani::any();
-        }
-        let prefixes: [Box<str>; 1] = [Box::from("p")];
-        let datatypes = [NamedNode::new_unchecked("http://example.org/dt")];
-        let _ = validate_dict_bytes(&blob, &offsets, &hashes, &hashids, LEN, &prefixes, &datatypes);
+    #[kani::stub(alloc::fmt::format, no_format)]
+    #[kani::stub(core::str::from_utf8, any_utf8)]
+    #[kani::unwind(4)]
+    fn validate_dict_bytes_one_term_never_panics() {
+        validate_symbolic_terms::<1>();
     }
 
-    /// DOMAIN-COVERAGE SELF-CHECK (the sq-og8u8 anti-vacuity pattern) for the two mmap
+    /// PROPERTY: the same for ANY two terms, where a triple term can also refer to the term
+    /// before it and so reach the kind check of a stored record.
+    #[cfg(feature = "mmap")]
+    #[kani::proof]
+    #[kani::stub(alloc::fmt::format, no_format)]
+    #[kani::stub(core::str::from_utf8, any_utf8)]
+    #[kani::unwind(4)]
+    fn validate_dict_bytes_two_terms_never_panics() {
+        validate_symbolic_terms::<MAX_LEN>();
+    }
+
+    /// DOMAIN-COVERAGE SELF-CHECK (the sq-og8u8 anti-vacuity pattern) for the mmap
     /// validator totality harnesses above. `..._never_panics` proves `validate_dict_bytes`
     /// is TOTAL (returns `Ok`/`Err`, never panics/OOB/UB) over the bounded symbolic domain —
     /// but that is worthless if the ACCEPT path is never reachable within the bounds and every
@@ -1235,6 +1339,18 @@ impl Dict {
     #[cfg(feature = "mmap")]
     pub(crate) fn lock_pin(&self) -> crate::dir_lock::Pin {
         self.mapped.as_ref().and_then(|m| m._pin.clone())
+    }
+
+    #[cfg(feature = "mmap")]
+    pub(crate) fn is_mapped(&self) -> bool {
+        use crate::backing::{Array, Backing};
+
+        self.mapped.as_ref().is_some_and(|m| {
+            matches!(m.blob, Backing::Mapped(_))
+                || matches!(m.offsets, Array::Mapped(_))
+                || matches!(m.hashes, Array::Mapped(_))
+                || matches!(m.hashids, Array::Mapped(_))
+        }) || self.frozen.as_ref().is_some_and(|base| base.is_mapped())
     }
 
     pub fn new() -> Self {
@@ -1320,16 +1436,6 @@ impl Dict {
     }
 
     #[inline]
-    fn tabled_is_iri(&self, id: Id, iri: &str) -> bool {
-        let i = (id - 1) as usize;
-        if i >= self.base {
-            stored_is_iri(&self.terms[i - self.base], iri, &self.prefixes)
-        } else {
-            stored_ref_is_iri(&self.tabled_base_ref(id), iri, &self.prefixes)
-        }
-    }
-
-    #[inline]
     fn tabled_is_iri_parts(&self, id: Id, prefix: &str, suffix: &str) -> bool {
         let i = (id - 1) as usize;
         if i >= self.base {
@@ -1410,20 +1516,6 @@ impl Dict {
     // the mmap guarantee as covering every dedup path.
 
     #[inline]
-    fn find_iri(&self, hash: u64, iri: &str) -> Option<Id> {
-        #[cfg(feature = "mmap")]
-        if let Some(id) = self.mapped_find(hash, |s| stored_ref_is_iri(s, iri, &self.prefixes)) {
-            return Some(id);
-        }
-        if let Some(f) = &self.frozen {
-            if let Some(id) = f.find_iri(hash, iri) {
-                return Some(id);
-            }
-        }
-        self.table.find(hash, |&id| self.tabled_is_iri(id, iri)).copied()
-    }
-
-    #[inline]
     fn find_iri_parts(&self, hash: u64, prefix: &str, suffix: &str) -> Option<Id> {
         #[cfg(feature = "mmap")]
         if let Some(id) = self.mapped_find(hash, |s| stored_ref_is_iri_parts(s, prefix, suffix, &self.prefixes)) {
@@ -1496,19 +1588,19 @@ impl Dict {
     /// Interns an IRI term from its string, returning its id.
     #[inline]
     pub fn intern_iri(&mut self, iri: &str) -> Id {
-        let hash = hash_iri(iri);
-        if let Some(id) = self.find_iri(hash, iri) {
-            return id;
-        }
-        let (p, suffix) = split_iri(iri);
-        let prefix = self.intern_prefix(p);
-        self.push(hash, Stored::Iri { prefix, suffix: suffix.into() })
+        let (prefix, suffix) = split_iri(iri);
+        self.intern_iri_parts(prefix, suffix)
     }
 
-    /// Interns an IRI already split into (prefix, suffix) — used by the parallel-load
-    /// merge, where the canonical split is already known (no re-split, no concat).
+    /// Release spare term slots after a bounded bulk load, retaining every id.
+    pub(crate) fn shrink_term_capacity(&mut self) {
+        self.terms.shrink_to_fit();
+    }
+
+    /// Interns an IRI whose parts already match the boundary from `split_iri`.
+    /// Both hashing and equality require that same split across all callers.
     #[inline]
-    fn intern_iri_parts(&mut self, prefix: &str, suffix: &str) -> Id {
+    pub(super) fn intern_iri_parts(&mut self, prefix: &str, suffix: &str) -> Id {
         let hash = hash_iri_parts(prefix, suffix);
         if let Some(id) = self.find_iri_parts(hash, prefix, suffix) {
             return id;
@@ -1628,6 +1720,14 @@ impl Dict {
         // base of a forked dict, then the table, which covers the blob base and any
         // APPENDED terms (delta-overlay growth).
         self.find_term(hash, term).unwrap_or(NO_ID)
+    }
+
+    /// Returns the id of an IRI, else `NO_ID`: `lookup` without a `Term`.
+    #[inline]
+    pub fn lookup_iri(&self, iri: &str) -> Id {
+        let (prefix, suffix) = split_iri(iri);
+        let hash = hash_iri_parts(prefix, suffix);
+        self.find_iri_parts(hash, prefix, suffix).unwrap_or(NO_ID)
     }
 
     /// Returns the id for a literal given its components, else `NO_ID` — `lookup`
@@ -2026,47 +2126,31 @@ impl Dict {
         use std::io::Write;
         assert_eq!(self.base, 0, "Dict::save is arena-mode only; use save_mmap for blob/mmap'd (or grown) dicts");
         let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
+        self.write_compact(&mut w)?;
+        w.flush()
+    }
+
+    #[cfg(any(test, feature = "mmap"))]
+    pub(super) fn write_compact(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        self.write_symbols(w)?;
+        w.write_all(&(self.len() as u32).to_le_bytes())?;
+        for id in 1..=self.len() as Id {
+            write_record(w, &self.record(id))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "mmap"))]
+    fn write_symbols(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
         w.write_all(&(self.prefixes.len() as u32).to_le_bytes())?;
         for p in &self.prefixes {
-            write_str(&mut w, p)?;
+            write_str(w, p)?;
         }
         w.write_all(&(self.datatypes.len() as u32).to_le_bytes())?;
         for d in &self.datatypes {
-            write_str(&mut w, d.as_str())?;
+            write_str(w, d.as_str())?;
         }
-        w.write_all(&(self.terms.len() as u32).to_le_bytes())?;
-        for t in &self.terms {
-            match t {
-                Stored::Iri { prefix, suffix } => {
-                    w.write_all(&[0])?;
-                    w.write_all(&prefix.to_le_bytes())?;
-                    write_str(&mut w, suffix)?;
-                }
-                Stored::Lit { value, datatype, lang } => {
-                    w.write_all(&[1])?;
-                    write_str(&mut w, value)?;
-                    w.write_all(&datatype.to_le_bytes())?;
-                    match lang {
-                        Some(l) => {
-                            w.write_all(&[1])?;
-                            write_str(&mut w, l)?;
-                        }
-                        None => w.write_all(&[0])?,
-                    }
-                }
-                Stored::Blank(b) => {
-                    w.write_all(&[2])?;
-                    write_str(&mut w, b)?;
-                }
-                Stored::Triple(ids) => {
-                    w.write_all(&[3])?;
-                    for id in ids {
-                        w.write_all(&id.to_le_bytes())?;
-                    }
-                }
-            }
-        }
-        w.flush()
+        Ok(())
     }
 
     /// Loads a dictionary written in the legacy single-file format, rebuilding the hash table.
@@ -2083,40 +2167,59 @@ impl Dict {
         // `read_str` to it; the per-entry `read_exact`s still error cleanly if the file
         // actually ends early. Mirrors the `open_mmap` hardening.
         let file_len = file.metadata()?.len() as usize;
-        let mut r = std::io::BufReader::new(file);
-        let np = read_u32(&mut r)? as usize;
+        Self::read_compact(&mut std::io::BufReader::new(file), file_len)
+    }
+
+    pub(super) fn read_compact(r: &mut impl std::io::Read, file_len: usize) -> std::io::Result<Dict> {
+        let np = read_u32(r)? as usize;
         let mut prefixes = Vec::with_capacity(np.min(file_len));
         let mut prefix_ids = FxHashMap::default();
         for i in 0..np {
-            let p = read_str_bounded_io(&mut r, file_len)?;
+            let p = read_str_bounded_io(r, file_len)?;
             prefix_ids.insert(p.clone(), i as u32);
             prefixes.push(p);
         }
-        let nd = read_u32(&mut r)? as usize;
+        let nd = read_u32(r)? as usize;
         let mut datatypes = Vec::with_capacity(nd.min(file_len));
         let mut datatype_ids = FxHashMap::default();
         for i in 0..nd {
-            let d = read_str_bounded_io(&mut r, file_len)?;
+            let d = read_str_bounded_io(r, file_len)?;
             datatype_ids.insert(d.clone(), i as u32);
             datatypes.push(NamedNode::new_unchecked(String::from(d)));
         }
         let timing = std::env::var("SPARQ_DICT_TIMING").is_ok();
         let t0 = std::time::Instant::now();
-        let nt = read_u32(&mut r)? as usize;
+        let nt = read_u32(r)? as usize;
         let mut terms = Vec::with_capacity(nt.min(file_len));
-        for _ in 0..nt {
-            terms.push(match read_u8(&mut r)? {
-                0 => Stored::Iri { prefix: read_u32(&mut r)?, suffix: read_str_bounded_io(&mut r, file_len)? },
+        for i in 0..nt {
+            let term = match read_u8(r)? {
+                0 => Stored::Iri {
+                    prefix: read_u32(r)?,
+                    suffix: IriSuffix::Heap(read_str_bounded_io(r, file_len)?),
+                },
                 1 => {
-                    let value = read_str_bounded_io(&mut r, file_len)?;
-                    let datatype = read_u32(&mut r)?;
-                    let lang = if read_u8(&mut r)? == 1 { Some(read_str_bounded_io(&mut r, file_len)?) } else { None };
+                    let value = read_str_bounded_io(r, file_len)?;
+                    let datatype = read_u32(r)?;
+                    let lang = if read_u8(r)? == 1 { Some(read_str_bounded_io(r, file_len)?) } else { None };
                     Stored::Lit { value, datatype, lang }
                 }
-                2 => Stored::Blank(read_str_bounded_io(&mut r, file_len)?),
-                3 => Stored::Triple([read_u32(&mut r)?, read_u32(&mut r)?, read_u32(&mut r)?]),
+                2 => Stored::Blank(read_str_bounded_io(r, file_len)?),
+                3 => Stored::Triple([read_u32(r)?, read_u32(r)?, read_u32(r)?]),
                 other => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("bad term tag {other}"))),
-            });
+            };
+            let valid = match &term {
+                Stored::Iri { prefix, .. } => (*prefix as usize) < prefixes.len(),
+                Stored::Lit { datatype, .. } => (*datatype as usize) < datatypes.len(),
+                Stored::Blank(_) => true,
+                Stored::Triple(ids) => ids.iter().all(|&id| is_inline(id) || (id > 0 && id as usize <= i)),
+            };
+            if !valid {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid dictionary term reference",
+                ));
+            }
+            terms.push(term);
         }
         let t_parse = t0.elapsed();
         // Rebuild the hash table from the arena.
@@ -2170,14 +2273,7 @@ impl Dict {
         meta.write_all(&DICT_META_MAGIC.to_le_bytes())?;
         meta.write_all(&DICT_META_VERSION.to_le_bytes())?;
         meta.write_all(&INLINE_BASE.to_le_bytes())?; // the id-space partition this file encodes
-        meta.write_all(&(self.prefixes.len() as u32).to_le_bytes())?;
-        for p in &self.prefixes {
-            write_str(&mut meta, p)?;
-        }
-        meta.write_all(&(self.datatypes.len() as u32).to_le_bytes())?;
-        for d in &self.datatypes {
-            write_str(&mut meta, d.as_str())?;
-        }
+        self.write_symbols(&mut meta)?;
         meta.write_all(&(n as u64).to_le_bytes())?;
         crate::commit_fresh(meta)?;
 
@@ -2416,31 +2512,6 @@ impl Dict {
         self.len() == 0
     }
 
-    /// (sq-hxgb) Whether this dict stores any RDF 1.2 triple term
-    /// (`Stored::Triple`).
-    //
-    // (sq-jvbr) The SOLE caller is the DICT-SPILL external builder's
-    // `SpillInterner::intern_batch` (`#[cfg(feature = "dict-spill")]`), which uses it to SKIP
-    // the serial triple-term arena pass on the common triple-term-free hot path. Gated to
-    // `dict-spill` so the method is not dead code on the default / wasm builds, which
-    // `clippy -D warnings` (`-D dead-code`) would otherwise reject. (`any_triple_terms`, the
-    // implementation, stays ungated — `intern_partials` uses it on every build.)
-    #[cfg(feature = "dict-spill")]
-    pub(crate) fn has_triple_terms(&self) -> bool {
-        self.any_triple_terms()
-    }
-
-    /// (sq-perf) Cheap enum-tag scan for any stored RDF 1.2 triple term, used by
-    /// `ShardedDict::intern_partials` to SKIP the serial triple-term second pass on the common
-    /// triple-term-free hot path. Unlike [`has_triple_terms`](Self::has_triple_terms) this is
-    /// NOT gated on `parallel` (the sharded interner runs in the non-parallel build too, and the
-    /// dict-spill builders call `intern_partials` directly), and it short-circuits on the first
-    /// `Stored::Triple`, so plain N-Triples/Turtle pay one bail-fast pass, not a `term_parts`
-    /// reconstruction over every term.
-    pub(crate) fn any_triple_terms(&self) -> bool {
-        self.terms.iter().any(|s| matches!(s, Stored::Triple(_)))
-    }
-
     /// Iterates every REAL dictionary term in id order as `(id, parts)` — the official
     /// form of the dense-id contract (real ids are exactly `1..=len()`, assigned in
     /// interning order) that downstream crates previously leaned on by hand via
@@ -2654,7 +2725,15 @@ fn read_str_bounded(r: &mut impl std::io::Read, max: usize) -> std::io::Result<B
 /// and datatype live once in the shared tables, not here.
 fn stored_owned_bytes(s: &Stored) -> usize {
     match s {
-        Stored::Iri { suffix, .. } => suffix.len(),
+        Stored::Iri {
+            suffix: IriSuffix::Heap(s),
+            ..
+        } => s.len(),
+        #[cfg(target_pointer_width = "64")]
+        Stored::Iri {
+            suffix: IriSuffix::Inline(_),
+            ..
+        } => 0,
         Stored::Lit { value, lang, .. } => value.len() + lang.as_ref().map_or(0, |l| l.len()),
         Stored::Blank(b) => b.len(),
         Stored::Triple(_) => 0, // the three ids live inline in the slot
@@ -2694,6 +2773,38 @@ pub struct ShardedDict {
     /// Number of LEAF shards (`shards.len() - 1`); leaves route to `hash % n_leaf`.
     n_leaf: usize,
     stride: u32,
+}
+
+/// One partial's local IDs in first-occurrence order within each shard.
+/// Triple components stay local until the leaf remaps are populated.
+pub(crate) struct RoutedPartial {
+    pub(crate) leaves: Vec<Vec<Id>>,
+    pub(crate) triples: Vec<(Id, [Id; 3])>,
+}
+
+/// The partial owns the strings. Route only leaf IDs and borrow the components
+/// at the destination, whether the shard interns them or writes spill records.
+pub(crate) fn route_partials(partials: &[(Dict, Vec<[Id; 3]>)], n: usize) -> Vec<RoutedPartial> {
+    let route = |(pd, _): &(Dict, Vec<[Id; 3]>)| {
+        let mut leaves: Vec<_> = (0..n)
+            .map(|_| Vec::with_capacity(pd.len() / n + 1))
+            .collect();
+        let mut triples = Vec::new();
+        for (id, term) in pd.iter() {
+            match term {
+                TermParts::Triple(ids) => triples.push((id, ids)),
+                _ => leaves[(hash_termparts(&term) % n as u64) as usize].push(id),
+            }
+        }
+        RoutedPartial { leaves, triples }
+    };
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        partials.par_iter().map(route).collect()
+    }
+    #[cfg(not(feature = "parallel"))]
+    partials.iter().map(route).collect()
 }
 
 impl ShardedDict {
@@ -2806,28 +2917,7 @@ impl ShardedDict {
     pub fn intern_partials(&mut self, partials: &[(Dict, Vec<[Id; 3]>)]) -> Result<Vec<Vec<Id>>, String> {
         let n = self.n_leaf;
         let stride = self.stride;
-        // Route each partial's LEAF terms to per-leaf-shard sub-buckets (parallel over
-        // partials). Triple terms (`TermParts::Triple`) are skipped here — they take the
-        // serial second pass below.
-        fn route<'a>(pd: &'a Dict, n: usize) -> Vec<Vec<(Id, TermParts<'a>)>> {
-            let mut b: Vec<Vec<(Id, TermParts<'a>)>> = (0..n).map(|_| Vec::with_capacity(pd.len() / n + 1)).collect();
-            for i in 1..=pd.len() as Id {
-                let tp = pd.term_parts(i);
-                if matches!(tp, TermParts::Triple(_)) {
-                    continue; // a triple term — interned structurally in the serial pass
-                }
-                let s = (hash_termparts(&tp) % n as u64) as usize;
-                b[s].push((i, tp));
-            }
-            b
-        }
-        #[cfg(feature = "parallel")]
-        let routed: Vec<Vec<Vec<(Id, TermParts)>>> = {
-            use rayon::prelude::*;
-            partials.par_iter().map(|(pd, _)| route(pd, n)).collect()
-        };
-        #[cfg(not(feature = "parallel"))]
-        let routed: Vec<Vec<Vec<(Id, TermParts)>>> = partials.iter().map(|(pd, _)| route(pd, n)).collect();
+        let routed = route_partials(partials, n);
 
         // Pre-size the remap table; shards scatter into it with DISJOINT writes.
         let mut remaps: Vec<Vec<Id>> = partials.iter().map(|(pd, _)| vec![0 as Id; pd.len() + 1]).collect();
@@ -2851,11 +2941,40 @@ impl ShardedDict {
         // Intern each LEAF shard's terms in parallel (single-writer per shard → no
         // contention), walking partials in order so per-shard id assignment matches the
         // serial routing.
+        // A compact or shared base may be routed many times without
+        // occupying a separate arena per partial. Keep ordinary growth there.
+        let owned = partials.iter().all(|(dict, _)| dict.base == 0);
         let intern_shard = |s: usize, shard: &mut Dict| {
+            // A single partial cannot reveal overlap. With a larger sample,
+            // project its distinct count with one extra group for skew,
+            // bounded by the remaining leaf IDs.
+            const GROUPS: usize = 8;
+            let sample = routed.len().div_ceil(GROUPS);
+            let fresh = owned && shard.is_empty();
+            let count =
+                |parts: &[RoutedPartial]| parts.iter().map(|p| p.leaves[s].len()).sum::<usize>();
+            let reserve = |shard: &mut Dict, extra| {
+                shard.terms.reserve_exact(extra);
+                shard.table.reserve(extra, |&id| {
+                    hash_stored(
+                        &shard.terms[id as usize - 1],
+                        &shard.prefixes,
+                        &shard.datatypes,
+                    )
+                });
+            };
+            if fresh {
+                reserve(shard, count(&routed[..sample]));
+            }
             for (pidx, per_partial) in routed.iter().enumerate() {
+                if fresh && sample > 1 && pidx == sample {
+                    let extra = count(&routed[sample..]).min(shard.len().saturating_mul(GROUPS));
+                    reserve(shard, extra);
+                }
                 let SlotPtr(ptr, len) = scatter[pidx];
-                for (i, tp) in &per_partial[s] {
-                    let lid = shard.intern_parts(tp);
+                let pd = &partials[pidx].0;
+                for i in &per_partial.leaves[s] {
+                    let lid = shard.intern_parts(&pd.term_parts(*i));
                     // Always-on (not debug_assert): STRIDE overflow makes adjacent
                     // shards' temp-id ranges overlap and silently corrupts `remap_sharded`
                     // (the scatter below would also write a wrong final id). Fail hard.
@@ -2877,16 +2996,7 @@ impl ShardedDict {
         #[cfg(not(feature = "parallel"))]
         self.shards[..n].iter_mut().enumerate().for_each(|(s, shard)| intern_shard(s, shard));
 
-        // (sq-t3rt) Serial second pass — triple terms into the triple shard.
-        // (sq-perf) FAST PATH: triple terms are rare reification metadata, but the
-        // common N-Triples/Turtle hot path is triple-term-FREE. Skip the whole serial second
-        // pass (a per-term `term_parts` walk over every partial) unless some partial actually
-        // carries one — `any_triple_terms` short-circuits on a cheap enum-tag scan that bails
-        // on the first `Stored::Triple`, so plain input no longer pays the redundant O(terms)
-        // walk #91 added. (Measured: this restores the parse hot path to its pre-#91 cost.)
-        if partials.iter().any(|(pd, _)| pd.any_triple_terms()) {
-            self.intern_triple_terms(partials, &mut remaps)?;
-        }
+        self.intern_triple_terms(&routed, &mut remaps)?;
         Ok(remaps)
     }
 
@@ -2898,7 +3008,11 @@ impl ShardedDict {
     /// term↔id bijection the hash-routed path could not preserve). Serial: triple-shard id
     /// assignment must follow first-occurrence (partial, then arena) order deterministically,
     /// and triple terms are rare metadata.
-    fn intern_triple_terms(&mut self, partials: &[(Dict, Vec<[Id; 3]>)], remaps: &mut [Vec<Id>]) -> Result<(), String> {
+    fn intern_triple_terms(
+        &mut self,
+        routed: &[RoutedPartial],
+        remaps: &mut [Vec<Id>],
+    ) -> Result<(), String> {
         let tshard_idx = self.n_leaf; // the triple shard
         let stride = self.stride;
         // Resolve a component LOCAL id to its TEMP id via this partial's remap. Inline
@@ -2913,34 +3027,39 @@ impl ShardedDict {
         // we return a descriptive `Err` rather than panicking or producing a garbage id. The
         // leaf pass fills every routed slot with `base + local ≥ stride > 0`, so a remaining
         // `0` marks an unpopulated (hence un-resolvable) component slot.
-        for (pidx, (pd, _)) in partials.iter().enumerate() {
-            for i in 1..=pd.len() as Id {
-                if let TermParts::Triple(local_ids) = pd.term_parts(i) {
-                    let rm = &remaps[pidx];
-                    let resolve = |id: Id| -> Result<Id, String> {
-                        if is_inline(id) {
-                            return Ok(id);
-                        }
-                        let slot = *rm.get(id as usize).ok_or_else(|| {
-                            format!(
-                                "malformed triple term in partial {pidx}: component local id {id} out of range (remap len {})",
-                                rm.len()
-                            )
-                        })?;
-                        if slot == 0 {
-                            return Err(format!(
-                                "malformed triple term in partial {pidx}: component local id {id} references an unpopulated slot \
-                                 (not routed/interned, or violates children-first ordering)"
-                            ));
-                        }
-                        Ok(slot)
-                    };
-                    let temp_ids = [resolve(local_ids[0])?, resolve(local_ids[1])?, resolve(local_ids[2])?];
-                    let lid = self.shards[tshard_idx].intern_triple_ids(temp_ids);
-                    // The triple shard, like every shard, must not overflow its STRIDE band.
-                    assert!(lid < stride, "triple shard exceeded STRIDE ({stride}) — raise shard count / widen Id");
-                    remaps[pidx][i as usize] = (tshard_idx as u32) * stride + lid;
-                }
+        for (pidx, partial) in routed.iter().enumerate() {
+            for &(i, local_ids) in &partial.triples {
+                let rm = &remaps[pidx];
+                let resolve = |id: Id| -> Result<Id, String> {
+                    if is_inline(id) {
+                        return Ok(id);
+                    }
+                    let slot = *rm.get(id as usize).ok_or_else(|| {
+                        format!(
+                            "malformed triple term in partial {pidx}: component local id {id} out of range (remap len {})",
+                            rm.len()
+                        )
+                    })?;
+                    if slot == 0 {
+                        return Err(format!(
+                            "malformed triple term in partial {pidx}: component local id {id} references an unpopulated slot \
+                             (not routed/interned, or violates children-first ordering)"
+                        ));
+                    }
+                    Ok(slot)
+                };
+                let temp_ids = [
+                    resolve(local_ids[0])?,
+                    resolve(local_ids[1])?,
+                    resolve(local_ids[2])?,
+                ];
+                let lid = self.shards[tshard_idx].intern_triple_ids(temp_ids);
+                // The triple shard, like every shard, must not overflow its STRIDE band.
+                assert!(
+                    lid < stride,
+                    "triple shard exceeded STRIDE ({stride}) — raise shard count / widen Id"
+                );
+                remaps[pidx][i as usize] = (tshard_idx as u32) * stride + lid;
             }
         }
         Ok(())
@@ -3385,6 +3504,79 @@ mod tests {
     }
 
     #[test]
+    fn intern_iri_splits_once_and_agrees_with_borrowed_parts() {
+        for (prefix, suffix) in [
+            ("", "urn:item"),
+            ("http://ex/", ""),
+            ("http://ex/δ#", "term"),
+            ("http://ex/a#b/", "term"),
+        ] {
+            let iri = format!("{prefix}{suffix}");
+            let mut dict = Dict::new();
+            IRI_SPLITS.set(0);
+            let id = dict.intern_iri(&iri);
+            assert_eq!(IRI_SPLITS.get(), 1);
+            let term = Term::NamedNode(NamedNode::new_unchecked(iri.clone()));
+            for mut base in [dict.fork(), dict.compacted(), dict] {
+                assert_eq!(base.intern_iri_parts(prefix, suffix), id);
+                assert_eq!(base.intern_iri(&iri), id);
+                assert_eq!(base.term(id), term);
+                assert_eq!(base.lookup(&term), id);
+                assert_eq!(base.lookup_iri(&iri), id);
+                assert_eq!(base.lookup_iri(&format!("{iri}x")), NO_ID);
+                assert_eq!(base.len(), 1);
+            }
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn short_iri_suffixes_share_the_term_slot_and_match_boxed_records() {
+        assert_eq!(std::mem::size_of::<Stored>(), 40);
+        let mut d = Dict::with_capacity(128);
+        for prefix in ["http://ex/", "http://other/#"] {
+            d.intern_prefix(prefix);
+            for suffix in (0..=40)
+                .map(|n| "x".repeat(n))
+                .chain(["猫".repeat(9), format!("{}é", "x".repeat(26))])
+            {
+                let iri = format!("{prefix}{suffix}");
+                let before = d.heap_bytes();
+                let id = d.intern_iri(&iri);
+                let slot = &d.terms[(id - 1) as usize];
+                let start = std::ptr::from_ref(slot).addr();
+                let range = start..start + std::mem::size_of_val(slot);
+                let StoredRef::Iri { suffix: stored, .. } = d.record(id) else {
+                    panic!()
+                };
+                assert_eq!(stored, suffix);
+                let inline = suffix.len() <= 27;
+                assert_eq!(range.contains(&stored.as_ptr().addr()), inline, "{iri}");
+                assert_eq!(
+                    d.heap_bytes() - before,
+                    if inline { 0 } else { suffix.len() }
+                );
+                assert_eq!(d.intern_iri(&iri), id);
+            }
+        }
+
+        // The legacy reader retains the checked, boxed strings from the file.
+        let mut bytes = Vec::new();
+        d.write_compact(&mut bytes).unwrap();
+        let boxed = Dict::read_compact(&mut bytes.as_slice(), bytes.len()).unwrap();
+        for dict in [&boxed, &d.fork().compacted(), &d.into_blob()] {
+            let mut actual = Vec::new();
+            dict.write_compact(&mut actual).unwrap();
+            assert_eq!(actual, bytes);
+            for id in 1..=boxed.len() as Id {
+                let term = boxed.term(id);
+                assert_eq!(dict.term(id), term);
+                assert_eq!(dict.lookup(&term), id);
+            }
+        }
+    }
+
+    #[test]
     fn iri_prefix_factoring_roundtrips() {
         // IRIs sharing a namespace dedupe the prefix; every term round-trips exactly,
         // and lookup agrees with intern (the content hash matches across paths).
@@ -3418,7 +3610,10 @@ mod tests {
     #[test]
     fn filtered_rebuild_moves_arena_records_and_filters_metadata() {
         let mut d = Dict::new();
-        let kept_iri = Term::NamedNode(NamedNode::new_unchecked("http://keep.example/a"));
+        // Use a boxed suffix so its allocation can be tracked across the move.
+        let kept_iri = Term::NamedNode(NamedNode::new_unchecked(
+            "http://keep.example/a-long-suffix-with-its-own-allocation",
+        ));
         let dead_iri = Term::NamedNode(NamedNode::new_unchecked("http://dead.example/b"));
         let kept_lit = Term::Literal(Literal::new_typed_literal("1.5", xsd::DECIMAL));
         let dead_lit = Term::Literal(Literal::new_typed_literal(
@@ -3597,6 +3792,113 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[test]
+    fn fresh_shard_sizes_for_overlap_and_keeps_ids_across_batches() {
+        // Expected arena slots for owned partials, in units of one chunk.
+        // Overlapping samples distinguish explicit table sizing from growth
+        // driven only by the distinct terms.
+        for (chunks, distinct, reserved) in [
+            (1, 1, Some(1)),
+            (8, 1, Some(1)),   // One partial cannot reveal cross-chunk overlap.
+            (16, 1, Some(9)),  // Two sampled partials, then a bounded projection.
+            (73, 1, Some(10)), // The sample itself covers the projection.
+            (73, 73, Some(73)),
+            (73, 1, None), // Shared base.
+        ] {
+            let shared = reserved.is_none();
+            let partials: Vec<_> = (0..chunks)
+                .map(|chunk| {
+                    let mut dict = Dict::new();
+                    for i in 0..83 {
+                        dict.intern_iri(&format!("urn:{}/{i}", chunk % distinct));
+                    }
+                    (if shared { dict.fork() } else { dict }, vec![])
+                })
+                .collect();
+            let mut shards = ShardedDict::new(1);
+            let maps = shards.intern_partials(&partials).unwrap();
+            let shard = &shards.shards[0];
+            assert_eq!(shard.len(), distinct * 83);
+            if let Some(reserved) = reserved {
+                let slots = reserved * 83;
+                assert_eq!(shard.terms.capacity(), slots);
+                let table = HashTable::<Id>::with_capacity(slots);
+                assert_eq!(shard.table.capacity(), table.capacity());
+            } else {
+                assert!(shard.terms.capacity() < 2 * shard.len());
+                assert!(shard.table.capacity() < 2 * shard.len());
+            }
+            for (chunk, map) in maps.iter().enumerate() {
+                for i in 0..83 {
+                    let expected = ((chunk % distinct) * 83 + i + 1) as Id;
+                    assert_eq!(map[i + 1], expected);
+                    assert_eq!(shard.term(expected), partials[chunk].0.term((i + 1) as Id));
+                }
+            }
+            let mut next = Dict::new();
+            next.intern_blank("extra");
+            next.intern_iri("urn:0/0");
+            let more = shards.intern_partials(&[(next, vec![])]).unwrap();
+            assert_eq!(more[0], [0, (distinct * 83 + 1) as Id, 1]);
+            let capacity = shards.shards[0].terms.capacity();
+            assert_eq!(shards.intern_partials(&partials).unwrap(), maps);
+            assert_eq!(shards.shards[0].terms.capacity(), capacity);
+        }
+    }
+
+    #[test]
+    fn sharded_routes_cover_every_id_including_compacted_triple_terms() {
+        let inner = triple("urn:s", "urn:p", int("7"));
+        let outer = triple("urn:t", "urn:q", inner.clone());
+        let mut first = Dict::new();
+        first.intern_blank("a");
+        first.intern(&outer);
+        let mut second = Dict::new();
+        second.intern(&inner);
+        second.intern(&triple("urn:other", "urn:q", inner));
+        second.intern(&outer);
+        second.intern_blank("a");
+
+        for n in [1, 3, 16] {
+            for pair in [
+                [first.clone(), second.clone()],
+                [first.clone().into_blob(), second.fork()],
+                [first.fork(), second.clone().into_blob()],
+            ] {
+                let [a, mut b] = pair;
+                b.intern_lit("late", "urn:type", None);
+                let partials = [(a, vec![]), (Dict::new(), vec![]), (b, vec![])];
+                let mut shards = ShardedDict::new(n);
+                let maps = shards.intern_partials(&partials).unwrap();
+                let (mut merged, base, stride) = shards.into_merged();
+                merged.build_table();
+                // Independent serial assignment by first occurrence of each full term.
+                let mut seen = vec![FxHashMap::default(); n + 1];
+                assert_eq!(maps.len(), partials.len());
+                for ((source, _), map) in partials.iter().zip(&maps) {
+                    assert_eq!(map.len(), source.len() + 1);
+                    for (id, _) in source.iter() {
+                        let term = source.term(id);
+                        let shard = match term {
+                            Term::Triple(_) => n,
+                            _ => (hash_term(&term) % n as u64) as usize,
+                        };
+                        let next = shard as Id * stride + seen[shard].len() as Id + 1;
+                        let temp = *seen[shard].entry(term.clone()).or_insert(next);
+                        assert_eq!(map[id as usize], temp);
+                        let dense = remap_sharded(temp, &base, stride);
+                        assert_eq!(merged.term(dense), term);
+                        assert_eq!(merged.lookup(&term), dense);
+                    }
+                }
+                assert_eq!(
+                    merged.len(),
+                    seen.iter().map(|bucket| bucket.len()).sum::<usize>()
+                );
+            }
+        }
+    }
+
     /// (sq-t3rt review) `intern_triple_terms` must REJECT a malformed partial whose
     /// triple-term component id is out of range or references an unpopulated remap slot, rather
     /// than silently mis-indexing the per-partial remap (returning garbage / panicking).
@@ -3674,7 +3976,7 @@ mod tests {
         let calls = Cell::new(0usize);
         let found = m.mapped_find(present, |s| {
             calls.set(calls.get() + 1);
-            stored_ref_is_iri(s, "http://ex/t7", &m.prefixes)
+            stored_ref_is_iri_parts(s, "http://ex/", "t7", &m.prefixes)
         });
         assert!(found.is_some(), "the term must be found through the mapped index");
         assert_eq!(calls.get(), 1, "eq must run once — only for the entry whose 64-bit hash matched");
@@ -3693,7 +3995,7 @@ mod tests {
     }
 
     /// sq-7d3dj.21b — the OTHER half of the HASH-BEFORE-MEMCMP scope note on
-    /// `find_iri` & co., pinned so the mmap guarantee is never read as covering every dedup
+    /// `find_iri_parts` & co., pinned so the mmap guarantee is never read as covering every dedup
     /// path. The in-memory `self.table` stores bare ids and so has NO full-64-bit hash gate:
     /// hashbrown matches only the top-7-bit `h2` tag, which means
     ///   (a) `eq` DOES run for a probed entry whose remaining 57 hash bits differ, and
@@ -3730,7 +4032,7 @@ mod tests {
         assert_ne!(ha, hb, "the pair must differ in the FULL 64-bit hash: {} / {}", a, b);
 
         // (a) The in-memory prefilter is tag-only. Probing a `HashTable<Id>` exactly as
-        //     `find_iri` does (`table.find(hash, eq)`) invokes `eq` for the tag-colliding entry
+        //     `find_iri_parts` does (`table.find(hash, eq)`) invokes `eq` for the tag-colliding entry
         //     even though the full hashes differ — a stored-full-hash gate would call it zero
         //     times. This is the claim the source comment makes, asserted rather than asserted-
         //     by-prose.

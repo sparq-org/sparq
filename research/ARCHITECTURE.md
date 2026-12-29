@@ -67,10 +67,11 @@ The decisions, and why:
 - **Planner: spargebra → own physical IR → filter pushdown → cardinality-cost greedy
   (GOO) join ordering by DEFAULT.** An OPT-IN `dp-planner` feature (bead `sq-iywur`)
   adds a connected-subgraph-complement-pair (DPccp) DP that finds a `Cout`-optimal
-  *bushy* tree, falling back to GOO above a connected-subgraph-count budget (and on
-  disconnected BGPs); it is order-only (result-identical to GOO) and OFF by default.
-  Hypergraph DPhyp and interesting-orders-in-the-DP-table (below) remain future work.
-  Connected components are planned independently and combined by cartesian product.
+  *bushy* tree, falling back to GOO above the enumeration budget and on
+  disconnected BGPs. Plain, unbudgeted SELECT projections over single-key
+  joins can use ordered scans, bind joins and optional semijoin prefilters.
+  Other DP plans use generic natural joins. DPhyp and interesting orders in
+  the DP table remain unimplemented.
   Cardinality comes from block-metadata counts (free, exact for small
   scans), per-relation multiplicities (stored at build), and **characteristic
   sets** for star subqueries — the single highest-value RDF estimator.

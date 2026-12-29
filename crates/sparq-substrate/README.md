@@ -39,9 +39,9 @@ let n: Option<Num> = as_numeric(&lit);  // exact xsd:decimal (no f64 rounding)
 `"1200"^^xsd:byte` are invalid; raw boundary whitespace is invalid too.
 
 The finite tower uses `i64` integers, `i128` decimal mantissas and binary floats.
-Larger valid literals can return `None` here while validation returns `true`;
-overflow promotion is unchanged. Validation adds a lexical scan on decode;
-cached values avoid per-row parsing. [Numeric guide](../../skills/substrate/SKILL.md).
+Larger valid literals can return `None` here while validation returns `true`.
+`Dec::checked_add` keeps sums exact when they fit at the greater operand scale, including after cancellation.
+Validation scans lexicals on decode. Cached values avoid per-row parsing. [Numeric guide](../../skills/substrate/SKILL.md).
 
 ## ✨ Features
 
@@ -60,15 +60,15 @@ cached values avoid per-row parsing. [Numeric guide](../../skills/substrate/SKIL
   core numeric cache, sq-9781x). `Num::f32`/`Dec::f32` are the `xs:float` promotion — ONE
   correctly-rounded conversion, never f64-then-narrow (#3796). `Num::cmp_relational` is the
   XPath relational compare (`<`/`>`; NaN → `None`), vs `cmp_total` (`ORDER BY`). sq-v5evr
-- **`join`** — the four id-tuple join kernels over `&[Row]` slices: `merge_join` (sorted),
+- **`join`** — the four id-tuple join kernels over `&[Row]` slices: `merge_join` (sorted, checks completed groups by default and retains only complete groups if `Budget::poll_within_group` enables extra cancellation checks),
   `build_table` / `build_partitioned` / `probe_emit` / `probe_gather_indices` / `hash_probe_serial`
   (hash, `JoinTable` type alias backed by `hashbrown::HashMap<Key, Posting, FxBuildHasher>`,
   single-hash probe + batch-reserve), `bind_combine` (indexed groups) / `bind_combine_rows`
   (contiguous row slices; appends rows, preserves duplicates and existing output),
   `lftj_recurse` over `Trie` / `TrieIter` (WCOJ), plus `compatible` / `merge_rows` / `any_unbound`.
-  `probe_gather_indices` is the M4 batch-emission contract (gather indices, materialise once
-  per chunk, sq-pntvh.7). Also `join::delta::DeltaTable` — persistent build-side table with
-  insertion-order-deterministic enumeration for the OWL-RL Δ⋈full fixpoint (sq-qonbz.1). Each
+  `build_table_from_indices` preserves the supplied row indices, order and duplicates.
+  `probe_matches` borrows postings (empty on a miss). `probe_gather_indices` appends them.
+  `join::delta::DeltaTable` preserves insertion order across OWL-RL Δ⋈full rounds (sq-qonbz.1). Each
   kernel is generic over `JoinKeys` + `Budget`; `JoinKeys` fast-paths the single-column key to a
   direct push (result-identical, sq-4r8uy). Pulls `rustc-hash` + `hashbrown`; implies `rows`.
 - **`compare`** — the SPARQL **term total order** `compare_terms` (the engine's `compare_values`):

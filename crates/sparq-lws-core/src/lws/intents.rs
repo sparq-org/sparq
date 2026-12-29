@@ -1312,6 +1312,18 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn recovery_retires_a_touch_for_a_removed_subtree() {
+        let (st, store) = state(100).await;
+        let gone = st.cfg.absolute("/gone/");
+        store_intent(&st, std::slice::from_ref(&gone)).await;
+        drop(st);
+        let st = restart(&store).await;
+        assert!(!st.store.exists(&meta_key(&gone)).await.unwrap());
+        assert!(!st.owes_touch(&gone));
+        assert_eq!(intents_left(&st).await, 0);
+    }
+
     /// Store an intent naming only `touch`, as a kept change leaves it.
     async fn store_intent(st: &LwsState<FlakyStore>, touch: &[String]) {
         let record = mint(&st.cfg.storage());

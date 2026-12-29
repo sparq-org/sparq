@@ -50,9 +50,9 @@ impl<'a> AdmittedIssuerQuery<'a> {
 ///
 /// Returns the original text for ordinary admitted queries. Scoped SELECT DISTINCT
 /// queries may contain only issuer declarations and GRAPH blocks with positive
-/// BGP/JOIN/FILTER bodies. Graph variables must be declared, used only as graph
-/// names, and all name the same issuer IRI. Queries with IN or whose lowered text
-/// exceeds the text budget admit one triple pattern per graph variable.
+/// bodies of one triple pattern and optional filters. Each graph variable must
+/// be declared, name exactly one block and appear nowhere else. All declarations
+/// must name the same issuer IRI.
 /// Callers must resolve that IRI in their policy, restrict proving
 /// credentials, and check every authenticated public issuer slot when verifying.
 /// Native result verification does not call this helper or change its contract.
@@ -141,6 +141,12 @@ fn admit_query(sparql: &str) -> Result<AdmittedIssuerQuery<'_>, PlanError> {
     if names != used || variables.iter().any(|v| names.contains(v.as_str())) {
         return Err(original);
     }
+    // The result relation chooses a credential independently for each pattern.
+    // One graph variable must therefore correspond to just one such choice.
+    const SCOPE_ERROR: &str = "scoped GRAPH requires one triple pattern per graph variable";
+    if blocks.len() != names.len() {
+        return Err(unsupported(SCOPE_ERROR));
+    }
     let mut body = GraphPattern::Bgp {
         patterns: Vec::new(),
     };
@@ -148,7 +154,10 @@ fn admit_query(sparql: &str) -> Result<AdmittedIssuerQuery<'_>, PlanError> {
         let mut patterns = Vec::new();
         let bound = collect_patterns(block, &mut patterns, NumericProfile::Unsigned)
             .map_err(|_| original.clone())?;
-        if patterns.is_empty() || !bound.is_disjoint(&names) {
+        if patterns.len() != 1 {
+            return Err(unsupported(SCOPE_ERROR));
+        }
+        if !bound.is_disjoint(&names) {
             return Err(original);
         }
         body = GraphPattern::Join {
@@ -158,17 +167,7 @@ fn admit_query(sparql: &str) -> Result<AdmittedIssuerQuery<'_>, PlanError> {
     }
     **inner = body;
     let lowered = parsed.to_string();
-    // Serialization can expand prefixed terms. Check the scope before allowing
-    // a query whose lowered text exceeds the original admission budget.
     let query = DisclosureQuery::parse_algebra(&lowered, NumericProfile::Unsigned)?;
-    if query.patterns.len() != names.len() {
-        if !query.in_filters.is_empty() {
-            return Err(unsupported("scoped IN requires one triple pattern per graph variable"));
-        }
-        DisclosureQuery::check_text_budget(&lowered).map_err(|_| {
-            unsupported("scoped query expansion requires one triple pattern per graph variable")
-        })?;
-    }
     Ok(AdmittedIssuerQuery {
         original: sparql,
         flat: Cow::Owned(lowered),
@@ -186,6 +185,23 @@ mod tests {
     }
 
     #[test]
+    fn one_graph_cannot_join_status_and_owner_across_credentials() {
+        let declaration = "?g vcq:verifiedIssuer <urn:bank> .";
+        let status = "?a <urn:status> <urn:Open> .";
+        let owner = "?a <urn:owner> ?x .";
+        for body in [
+            format!("{declaration} GRAPH ?g {{ {status} {owner} }}"),
+            format!("{declaration} GRAPH ?g {{ {status} }} GRAPH ?g {{ {owner} }}"),
+        ] {
+            assert!(matches!(
+                AdmittedIssuerQuery::parse(&scoped(&body)),
+                Err(PlanError::Unsupported(reason))
+                    if reason == "scoped GRAPH requires one triple pattern per graph variable"
+            ));
+        }
+    }
+
+    #[test]
     fn scoped_in_admits_one_pattern_per_graph_variable() {
         let declaration = "?g vcq:verifiedIssuer <urn:issuer:a> .";
         let degree = "GRAPH ?g { ?s <urn:degree> ?x . FILTER(?x IN (\"BSc\", \"MSc\")) }";
@@ -198,7 +214,7 @@ mod tests {
         ] {
             assert!(matches!(
                 lower_issuer_scope(&scoped(&body)),
-                Err(PlanError::Unsupported(reason)) if reason == "scoped IN requires one triple pattern per graph variable"
+                Err(PlanError::Unsupported(reason)) if reason == "scoped GRAPH requires one triple pattern per graph variable"
             ));
         }
     }

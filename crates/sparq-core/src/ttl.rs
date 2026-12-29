@@ -70,15 +70,7 @@ pub fn parse(bytes: &[u8], base: Option<&str>, dict: &mut Dict) -> Result<Vec<[I
         Some(b) => Some(Iri::parse(b.to_string()).map_err(|e| format!("Turtle: invalid base IRI: {}", e))?),
         None => None,
     };
-    let mut p = Parser {
-        b: bytes,
-        i: 0,
-        base,
-        prefixes: HashMap::new(),
-        dict,
-        out: Vec::with_capacity(bytes.len() / 40 + 1),
-        bnode_counter: 0,
-    };
+    let mut p = Parser::new(bytes, base, dict);
     p.document()?;
     Ok(p.out)
 }
@@ -87,13 +79,28 @@ struct Parser<'a, 'd> {
     b: &'a [u8],
     i: usize,
     base: Option<Iri<String>>,
-    prefixes: HashMap<String, String>,
+    prefixes: HashMap<&'a str, String>,
+    // Reused only until the next prefixed name. The dictionary copies new terms.
+    expanded: String,
     dict: &'d mut Dict,
     out: Vec<[Id; 3]>,
     bnode_counter: u64,
 }
 
-impl Parser<'_, '_> {
+impl<'a, 'd> Parser<'a, 'd> {
+    fn new(b: &'a [u8], base: Option<Iri<String>>, dict: &'d mut Dict) -> Self {
+        Self {
+            b,
+            i: 0,
+            base,
+            prefixes: HashMap::new(),
+            expanded: String::new(),
+            dict,
+            out: Vec::with_capacity(b.len() / 40 + 1),
+            bnode_counter: 0,
+        }
+    }
+
     // ---- lexer primitives -------------------------------------------------
 
     #[inline]
@@ -610,7 +617,7 @@ impl Parser<'_, '_> {
     /// char (if any) must be a PN_CHARS_BASE (not `_`/digit/`-`/`.`), interior `.` is allowed, but
     /// the label MUST NOT end in `.` — so `invalid.:` is rejected (W3C
     /// `turtle-syntax-bad-missing-ns-dot-end`), matching oxttl.
-    fn pname_ns(&mut self) -> Result<String, String> {
+    fn pname_ns(&mut self) -> Result<&'a str, String> {
         let start = self.i;
         // Empty prefix (`:`) is legal (the default namespace).
         if self.peek() != Some(b':') {
@@ -637,121 +644,98 @@ impl Parser<'_, '_> {
             return Err(self.err("expected ':' terminating a prefix name"));
         }
         let ns = std::str::from_utf8(&self.b[start..self.i])
-            .map_err(|_| self.err("invalid UTF-8 in prefix name"))?
-            .to_owned();
+            .map_err(|_| self.err("invalid UTF-8 in prefix name"))?;
         self.i += 1; // ':'
         Ok(ns)
     }
 
     /// `PrefixedName ::= PNAME_LN | PNAME_NS` in term position: expand against the prefix table.
     fn prefixed_name(&mut self) -> Result<Id, String> {
-        let ns = self.pname_ns()?;
-        let local = self.pn_local()?;
-        let namespace = self
-            .prefixes
-            .get(&ns)
-            .ok_or_else(|| self.errmsg(&format!("the prefix {}: has not been declared", ns)))?;
-        // The expanded IRI is `namespace + local` — Turtle does NOT re-resolve prefixed names against
-        // the base (the namespace was already resolved when the @prefix was declared), matching oxttl.
-        let full = format!("{}{}", namespace, local);
-        Ok(self.dict.intern_iri(&full))
+        self.expand_prefixed_name()?;
+        Ok(self.dict.intern_iri(&self.expanded))
     }
 
-    /// Read a `PN_LOCAL`, decoding PN_LOCAL_ESC (`\` + reserved char → the char) and keeping
-    /// percent-encodings verbatim. Returns the decoded local part (may be empty).
-    fn pn_local(&mut self) -> Result<String, String> {
+    /// Expand into the parser's reusable buffer. The namespace was resolved against
+    /// the base at declaration time. Only the local part needs escape decoding.
+    fn expand_prefixed_name(&mut self) -> Result<(), String> {
+        let ns = self.pname_ns()?;
+        self.expanded.clear();
+        let namespace = self.prefixes.get(ns);
+        let declared = namespace.is_some();
+        if let Some(iri) = namespace {
+            self.expanded.push_str(iri);
+        }
         let n = self.b.len();
-        let mut out = String::new();
-        // PN_LOCAL first char: PN_CHARS_U | ':' | [0-9] | PLX
-        // subsequent: (PN_CHARS | '.' | ':' | PLX)* with the last not a '.'
-        let mut last_was_dot = false;
+        let mut span = self.i;
         let mut first = true;
+        let mut last_was_dot = false;
         while self.i < n {
             let c = self.b[self.i];
             match c {
                 b'\\' => {
-                    // PN_LOCAL_ESC: backslash then one reserved char, kept literally.
-                    let esc = self.b.get(self.i + 1).copied();
-                    match esc {
-                        Some(e) if is_pn_local_esc(e) => {
-                            out.push(e as char);
-                            self.i += 2;
-                            last_was_dot = false;
-                            first = false;
-                        }
-                        _ => return Err(self.err("invalid PN_LOCAL_ESC escape")),
+                    // Drop just the backslash. An escaped final dot belongs to the name.
+                    if !self.b.get(self.i + 1).is_some_and(|&e| is_pn_local_esc(e)) {
+                        return Err(self.err("invalid PN_LOCAL_ESC escape"));
                     }
+                    self.append_local(span)?;
+                    span = self.i + 1;
+                    self.i += 2;
                 }
                 b'%' => {
-                    // PERCENT: `%` HEX HEX, kept verbatim.
-                    let h1 = self.b.get(self.i + 1).copied();
-                    let h2 = self.b.get(self.i + 2).copied();
-                    match (h1, h2) {
-                        (Some(a), Some(bb)) if a.is_ascii_hexdigit() && bb.is_ascii_hexdigit() => {
-                            out.push('%');
-                            out.push(a as char);
-                            out.push(bb as char);
-                            self.i += 3;
-                            last_was_dot = false;
-                            first = false;
-                        }
-                        _ => return Err(self.err("invalid percent-encoding in local name")),
+                    // Percent-encoding is validated but kept verbatim.
+                    if !self.b.get(self.i + 1).is_some_and(u8::is_ascii_hexdigit)
+                        || !self.b.get(self.i + 2).is_some_and(u8::is_ascii_hexdigit)
+                    {
+                        return Err(self.err("invalid percent-encoding in local name"));
                     }
-                }
-                b':' => {
-                    out.push(':');
-                    self.i += 1;
-                    last_was_dot = false;
-                    first = false;
+                    self.i += 3;
                 }
                 b'.' => {
-                    // A `.` is legal INTERIOR to a PN_LOCAL but not as the final char. Peek ahead:
-                    // consume it provisionally; the trailing-dot trim below removes it if it ends up
-                    // last. But a `.` followed by whitespace/EOF is the statement terminator.
+                    // An unescaped dot can only occur inside the local name.
                     let next = self.b.get(self.i + 1).copied();
-                    let next_is_local = matches!(next, Some(x) if is_pn_chars(x) || x == b'.' || x == b':' || x == b'%' || x == b'\\');
-                    if next_is_local {
-                        out.push('.');
-                        self.i += 1;
-                        last_was_dot = true;
-                    } else {
-                        break; // `.` terminator (or end of local)
+                    if !matches!(next, Some(x) if is_pn_chars(x) || matches!(x, b'.' | b':' | b'%' | b'\\'))
+                    {
+                        break;
                     }
+                    self.i += 1;
+                    // A provisional dot does not allow a leading '-' in PN_LOCAL.
+                    last_was_dot = true;
+                    continue;
                 }
-                _ if first && (is_pn_chars_u(c) || c.is_ascii_digit() || c >= 0x80) => {
-                    self.push_utf8(&mut out, c);
-                    last_was_dot = false;
-                    first = false;
+                _ if c >= 0x80 => {
+                    // Preserve the byte parser's codepoint boundaries even on malformed input.
+                    self.append_local(span)?;
+                    let end = (self.i + utf8_len(c)).min(n);
+                    if let Ok(ch) = std::str::from_utf8(&self.b[self.i..end]) {
+                        self.expanded.push_str(ch);
+                    }
+                    self.i = end;
+                    span = end;
                 }
-                _ if !first && (is_pn_chars(c) || c >= 0x80) => {
-                    self.push_utf8(&mut out, c);
-                    last_was_dot = false;
-                }
+                // Of the ASCII PN_CHARS only '-' is disallowed in first position.
+                _ if c == b':' || (is_pn_chars(c) && (c != b'-' || !first)) => self.i += 1,
                 _ => break,
             }
+            first = false;
+            last_was_dot = false;
         }
-        // A PN_LOCAL must not end in '.'; if it does, that dot is the terminator, back it out.
         if last_was_dot {
-            out.pop();
             self.i -= 1;
         }
-        Ok(out)
+        self.append_local(span)?;
+        // As before, report a malformed local part before an undeclared prefix.
+        if !declared {
+            return Err(self.errmsg(&format!("the prefix {}: has not been declared", ns)));
+        }
+        Ok(())
     }
 
-    /// Push byte `c` (ASCII or the leading byte of a multi-byte UTF-8 sequence) into `out`,
-    /// advancing past the whole codepoint. Non-ASCII name chars are copied through verbatim.
-    fn push_utf8(&mut self, out: &mut String, c: u8) {
-        if c < 0x80 {
-            out.push(c as char);
-            self.i += 1;
-        } else {
-            let len = utf8_len(c);
-            let end = (self.i + len).min(self.b.len());
-            if let Ok(s) = std::str::from_utf8(&self.b[self.i..end]) {
-                out.push_str(s);
-            }
-            self.i = end;
-        }
+    /// Copy a run between escapes and non-ASCII codepoints in one operation.
+    fn append_local(&mut self, start: usize) -> Result<(), String> {
+        let run = std::str::from_utf8(&self.b[start..self.i])
+            .map_err(|_| self.err("invalid UTF-8 in local name"))?;
+        self.expanded.push_str(run);
+        Ok(())
     }
 
     // ---- blank nodes / collections ---------------------------------------
@@ -978,8 +962,17 @@ impl Parser<'_, '_> {
             Some(b'^') if self.b.get(self.i + 1) == Some(&b'^') => {
                 self.i += 2;
                 self.skip_ws();
-                let dt = self.iri_datatype()?;
-                Ok(self.dict.intern_lit(&value, &dt, None))
+                match self.peek() {
+                    Some(b'<') => {
+                        let dt = self.iriref_resolved()?;
+                        Ok(self.dict.intern_lit(&value, &dt, None))
+                    }
+                    Some(_) => {
+                        self.expand_prefixed_name()?;
+                        Ok(self.dict.intern_lit(&value, &self.expanded, None))
+                    }
+                    None => Err(self.err("expected a datatype IRI after '^^'")),
+                }
             }
             Some(b'@') => {
                 self.i += 1;
@@ -988,23 +981,6 @@ impl Parser<'_, '_> {
                 Ok(self.dict.intern_lit(&value, dt, Some(&lang)))
             }
             _ => Ok(self.dict.intern_lit(&value, XSD_STRING, None)),
-        }
-    }
-
-    /// A datatype IRI after `^^` — either an IRIREF or a prefixed name.
-    fn iri_datatype(&mut self) -> Result<String, String> {
-        match self.peek() {
-            Some(b'<') => self.iriref_resolved(),
-            Some(_) => {
-                let ns = self.pname_ns()?;
-                let local = self.pn_local()?;
-                let namespace = self
-                    .prefixes
-                    .get(&ns)
-                    .ok_or_else(|| self.errmsg(&format!("the prefix {}: has not been declared", ns)))?;
-                Ok(format!("{}{}", namespace, local))
-            }
-            None => Err(self.err("expected a datatype IRI after '^^'")),
         }
     }
 

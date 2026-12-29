@@ -7,22 +7,22 @@ Each control in [`controls.md`](./controls.md) is backed here by the **exact** f
 test, or CI job, plus the command an auditor re-runs to confirm it. Paths are
 repo-relative. No timing is recorded (NON-CANONICAL EC2 box).
 
-## MS-1 — confined unsafe surface (56 `forbid` crates, 12 unsafe-bearing crates, 71 total)
+## MS-1 — confined unsafe surface (60 `forbid` crates, 12 unsafe-bearing crates, 82 total)
 
 ```sh
 grep -rlE '^\s*#!?\[[^]]*forbid\(unsafe_code\)' crates/ --include='*.rs' | sed 's#crates/##;s#/.*##' | sort -u | wc -l
 ```
-→ **56 crates** carry a `forbid(unsafe_code)` attribute in their source (the command above is the
+→ **60 crates** carry a `forbid(unsafe_code)` attribute in their source (the command above is the
 authoritative generated list; it matches attributes only, so a doc comment that merely mentions
 `forbid(unsafe_code)` does not count a crate). **sparq-py** is the conditional case —
 `#![cfg_attr(not(feature = "arrow"), forbid(unsafe_code))]`, `deny`-level under `arrow` so its
 four Arrow FFI sites are allowed with `// SAFETY:` notes.)
 
 ```sh
-ls -d crates/*/ | wc -l       # → 71 total crates
+ls -d crates/*/ | wc -l       # → 82 total crates
 ```
 Accounting (**the crates do NOT partition cleanly — the two sets overlap, so do not add them**):
-of **71 total** crates, **56** carry a source `forbid(unsafe_code)` and **12** are unsafe-bearing
+of **82 total** crates, **60** carry a source `forbid(unsafe_code)` and **12** are unsafe-bearing
 in `bench/unsafe-snapshot.json` (sparq-core, sparq-vectors, sparq-engine, sparq-py, sparq-cli,
 sparq-zk-compose, sparq-bench, sparq-lws-core, sparq-lws-wasm, sparq-reason, sparq-solid, sparq-mpc). FIVE crates appear in BOTH sets:
 **sparq-py** (conditional `forbid`, above), and
@@ -36,9 +36,11 @@ GH #6833 / #7173), and
 `tests/auth_resource_enumeration_memory.rs`, outside the crate-root `forbid` — GH #7175), and
 **sparq-mpc** (lib `forbid`-clean; its 7 counted sites are a test-only counting allocator in
 `tests/federated_binding_allocation.rs`, outside the crate-root `forbid` — GH #7227).
-The remaining 8 crates carry neither a source `forbid` attribute nor counted unsafe: sparq-acbench,
-sparq-conformance-floors, sparq-difftest, sparq-kb, sparq-lws-authn-saml, sparq-metamorph,
-sparq-secprop-vocab and sparq-wrapper (56 + 12 − 5 + 8 = 71). `sparq-engine` is now an
+The remaining 15 crates carry neither a source `forbid` attribute nor counted unsafe: sparq-acbench,
+sparq-conformance-floors, sparq-difftest, sparq-kb, sparq-lws-authn-saml, sparq-lws-blob-key,
+sparq-lws-blob-object, sparq-merkle-suite, sparq-metamorph, sparq-secprop-vocab, sparq-wrapper,
+sparq-zk-acir, sparq-zk-query, sparq-zk-query-wasm and sparq-zk-result-wasm
+(60 + 12 − 5 + 15 = 82). `sparq-engine` is now an
 unsafe-bearing library: its four shipped cancellation-pointer sites plus four test-only allocator
 sites are registered and ratcheted. sq-kq9ia. **sparq-lws-wasm** is one of the 12
 unsafe-bearing crates and deliberately absent from the `forbid` set: its four sites are a
@@ -46,36 +48,16 @@ SHIPPING bounded `#[global_allocator]` (the only way to bound wasm32 linear memo
 `deny(unsafe_code)` plus a single `#[allow(unsafe_code)] pub mod memory;` — every other module in
 the crate still fails to compile on `unsafe`. sq-wubkf.
 
-## MS-2 — 126-site register (ceiling and live), count-verified
+## MS-2 — per-site register
+
+Reproduce the complete list of locations, check the rows against that list, and
+compare the live counts with the per-crate ceilings in `bench/unsafe-snapshot.json`.
 
 ```sh
-python3 scripts/unsafe-gate.py --check    # → "live total = 126, snapshot total = 126"
+python3 scripts/unsafe-gate.py --list
+python3 scripts/unsafe-gate.py --verify-register
+python3 scripts/unsafe-gate.py --check
 ```
-Per-crate (from `--check`, matching `bench/unsafe-snapshot.json::crates`):
-
-| crate | snapshot | live |
-|---|---:|---:|
-| sparq-core | 52 | 52 |
-| sparq-reason | 14 | 14 |
-| sparq-vectors | 12 | 12 |
-| sparq-lws-core | 12 | 12 |
-| sparq-engine | 8 | 8 |
-| sparq-solid | 7 | 7 |
-| sparq-mpc | 7 | 7 |
-| sparq-lws-wasm | 4 | 4 |
-| sparq-py | 4 | 4 |
-| sparq-cli | 2 | 2 |
-| sparq-zk-compose | 3 | 3 |
-| sparq-bench | 1 | 1 |
-| **total** | **126** | **126** |
-
-<!-- sq-gg0qq.2: sparq-lws-core imported with EXAMPLE- and TEST-only counting-allocator
-sites (register rows in unsafe-register.md). -->
-
-<!-- [OPUS-4.8] sq-i6gj6: table re-synced to bench/unsafe-snapshot.json (was a stale 59/5-crate
-snapshot: sparq-core rose 45→50, sparq-vectors 9→13, and sparq-engine/sparq-py picked up
-counted TEST-ONLY / arrow-feature-gated sites). Run `python3 scripts/unsafe-gate.py --check`
-to reproduce. -->
 
 Every row carries the site kind, the invariant relied on, and how it is bounded — see
 [`unsafe-register.md`](./unsafe-register.md).
@@ -94,9 +76,10 @@ CI wiring — `.github/workflows/ci.yml`, job `unsafe-register:`:
         run: python3 scripts/unsafe-gate.py --check
 ```
 No `continue-on-error`, so a ratchet regression reds the run. The required `ci-fast`
-workflow also runs `--self-test`, `--verify-register` and `--check` in `lint` on PRs
-changing `crates/**/*.rs`, the register, snapshot, checker or its workflows; non-PR
-runs always check. A failure blocks its aggregator. `ci.yml` retains nightly + dispatch
+check also runs `--self-test`, `--verify-register` and `--check`, as a step of its single
+job, on pull requests changing `crates/**/*.rs`, the register, snapshot, checker or its
+workflows; `ci-main.yml`'s `lint` job runs them after every merge. A failure reds the
+required check itself. `ci.yml` retains nightly + dispatch
 coverage. An added `unsafe` site stays red until: (1) a register row is added, (2) a `// SAFETY:` comment is
 added in source, (3) `scripts/unsafe-gate.py --seed` re-seeds `bench/unsafe-snapshot.json`
 — all three land in the same reviewable diff.
@@ -132,12 +115,9 @@ for c in sparq-core sparq-vectors sparq-cli sparq-zk-compose sparq-bench sparq-e
 # sparq-core: 51  sparq-vectors: 13  sparq-cli: 3  sparq-zk-compose: 3
 # sparq-bench: 2  sparq-engine: 4  → ≥ each crate's source unsafe count
 ```
-The 6 sites that previously relied on an adjacent block comment without the literal token —
-the `from_utf8_unchecked` TRUSTED fast path (`dict.rs:483`) and the two `unsafe impl
-Send`/`Sync for SlotPtr` pairs (`dict.rs:2391-2394`, `dictspill.rs:723-726`) — were
-normalised so a `// SAFETY:` line sits in the comment block directly above each `unsafe`,
-which is what makes the lint pass. Enforcement is now **lint + register + count ratchet**,
-no longer review alone.
+For examples, see the `sparq-core` register rows for `from_utf8_unchecked` in
+`dict.rs` (`rd_str`) and the `Send` and `Sync` implementations for `SlotPtr` in
+`dict.rs` and `dictspill.rs`. Each argument sits directly above the corresponding site.
 
 ## MS-6 — Miri lane
 
@@ -154,7 +134,7 @@ covered by MS-7/8; the current per-site inventory is in `unsafe-register.md`.
 `crates/sparq-core/tests/mmap_corruption_oracle.rs`:
 ```sh
 grep -n 'fn ' crates/sparq-core/tests/mmap_corruption_oracle.rs
-# open_rejects_corrupt_index, corrupt_truncate, corrupt_flip, corruption_sweep,
+# open_rejects_corrupt_index, corruption_sweep,
 # mmap_loader_survives_corruption_raw, mmap_loader_survives_corruption_compressed
 ```
 Run under `--features mmap,dict-spill` (the features Miri cannot run). The sweep
@@ -222,8 +202,9 @@ register explicitly scopes third-party `unsafe` (memmap2/libc/rayon/hdt) OUT to 
 
 ## MS-12 — edition-2024 unsafe (test-only env)
 
-`unsafe-register.md` rows `src/lib.rs:13492` (`set_var`) + `:13496` (`remove_var`) — TEST-only
-(`external_quads_fd_*`), single-threaded, var restored before return; counted by the ratchet.
+The `sparq-core` rows for `std::env::set_var` and `std::env::remove_var` in
+[`unsafe-register.md`](./unsafe-register.md) point to the
+`build_external_quads_bounded_open_writers` test. The test removes the variable before returning.
 
 ## MS-13 — no unsafe in the untrusted-text path
 
@@ -236,11 +217,9 @@ The parser/planner/executor/reasoner/SHACL layers are in the MS-1 forbid list (o
 
 ### Verified-but-noted inconsistencies (for the auditor)
 
-1. **Former cross-doc unsafe-count drift (MS-G5): CLOSED.** `research/threat-model.md`
-   (scope table and B5 section), the register and the snapshot now agree on **52 sites**
-   in `sparq-core`, including the Windows `publish_rename` / `MoveFileExW` site. The
-   register remains the authoritative per-site inventory and the snapshot the ratchet
-   ceiling; `python3 scripts/unsafe-gate.py --check` confirms the live count matches.
+1. **Former cross-doc unsafe-count drift (MS-G5).** Use the `sparq-core` row from
+   `--check` for live and snapshot counts. The register lists the individual sites,
+   including the Windows `publish_rename` / `MoveFileExW` call.
 2. The register's former `undocumented_unsafe_blocks` enforcement sentence (which once
    overstated lint enforcement, MS-G2) is now **accurate**: the lint IS enabled crate-root
    on unsafe-bearing libraries and locally on unsafe-bearing test/example crates (MS-G2

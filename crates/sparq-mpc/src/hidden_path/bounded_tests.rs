@@ -735,12 +735,9 @@ fn pin_edges() -> PredicatedEdges {
     ])
 }
 
-/// Captured on the PRE-ROUTING code by logging every dealer draw and re-checked
-/// byte-identical after the routing: the connected-bit sharings pin the values,
-/// the trailing `draw_fp()` WITNESS pins the draw count, and the revealed slot
-/// order pins the public output.
+/// Pin the seeded shares, the next dealer draw, and the output slot order.
 #[test]
-fn seeded_bounded_stage_draws_exactly_what_the_dealer_drew_before_the_seam() {
+fn seeded_bounded_stage_shares_and_slots_are_pinned() {
     let backend = ShamirBackend::new_seeded(3, 0xB0B).unwrap();
     let edges = pin_edges();
     let form = HiddenBoundedPath::range("p", 0, 2);
@@ -767,46 +764,32 @@ fn seeded_bounded_stage_draws_exactly_what_the_dealer_drew_before_the_seam() {
         [
             (
                 pair("a", "a"),
-                vec![319826375870180777, 639652751740361553, 959479127610542329]
+                vec![1678365923454694660, 1050888837695695368, 423411751936696076]
             ),
             (
                 pair("a", "b"),
-                vec![
-                    2049686828521023477,
-                    1793530647828353002,
-                    1537374467135682527
-                ]
+                vec![87055319711674909, 174110639423349817, 261165959135024725]
             ),
             (
                 pair("b", "a"),
-                vec![1022014675660616802, 2044029351321233603, 760201017768156453]
+                vec![502967019243397695, 1005934038486795389, 1508901057730193083]
             ),
             (
                 pair("b", "b"),
-                vec![
-                    2039469137268213830,
-                    1773095265322733708,
-                    1506721393377253586
-                ]
+                vec![1240818612267739806, 175794215321785660, 1416612827589525465]
             ),
         ]
     );
-    assert_eq!(dealer.draw_fp().value(), 1940071552581823960);
-    // The REVEALED slot ORDER has moved twice: first in #6117 step 6 (the output
-    // stage draws its sharings and its shuffle from the SAME source as the union
-    // stage instead of minting a second dealer), then again when the output stage's
-    // per-element degree reduction added its re-sharings, so the shuffle samples a
-    // later point of one continuous keystream. The order is the shuffle's secret
-    // permutation and carries no result meaning — the canonicalised multiset below
-    // is byte-identical to the pre-routing capture.
+    assert_eq!(dealer.draw_fp().value(), 560894317856595018);
+    // Pin the seeded shuffle order and disclosed multiset separately.
     let (slots, cost) = eval_bounded_path_hidden_slots(&backend, &edges, &form, 5).unwrap();
     assert_eq!(
         slot_strings(&slots),
         [
             "<http://ex/b> <http://ex/b>",
-            "dummy",
             "<http://ex/a> <http://ex/a>",
             "<http://ex/a> <http://ex/b>",
+            "dummy",
             "<http://ex/b> <http://ex/a>"
         ]
     );
@@ -842,14 +825,10 @@ fn seeded_bounded_stage_draws_exactly_what_the_dealer_drew_before_the_seam() {
 /// **This is the #6117-step-6 guard.** The transcript now ends in the output
 /// stage's 141 `vss_own_input` draws and its `oblivious_shuffle`: if
 /// `eval_bounded_path_hidden_slots_through` went back to minting its own dealer for
-/// the output stage the log would stop at 1932 entries and both the length and the
+/// the output stage the log would stop at 1964 entries and both the length and the
 /// suffix assertion would fail.
 ///
-/// The 1932-entry PREFIX is the pre-routing whole-log pin
-/// (`0x690e_cad1_cdf7_7eb0`, captured on the pre-routing code), asserted here
-/// unchanged: the routing appended an output-stage SUFFIX and moved nothing in the
-/// union part, and the output stage's per-element degree reduction only grew that
-/// suffix. The full-log fingerprint is the new pin.
+/// The prefix captures the full-width key comparisons before the output stage.
 #[test]
 fn seeded_bounded_stage_transcript_is_pinned() {
     use crate::randomness::test_sources::{
@@ -868,19 +847,14 @@ fn seeded_bounded_stage_transcript_is_pinned() {
         5,
     )
     .unwrap();
-    assert_eq!(rec.log.len(), 2074);
-    // Prefix unchanged from the pre-routing pin; the whole move is in the output
-    // suffix, which grew by the per-element degree reductions.
-    assert_eq!(fingerprint(&rec.log[..1932]), 0x690e_cad1_cdf7_7eb0);
-    // The draws BEFORE the shuffle are byte-for-byte unchanged: this prefix
-    // fingerprint is the value the pre-re-randomisation code produced, so only
-    // the shuffle's own output and the draws after it moved.
+    assert_eq!(rec.log.len(), 2106);
+    assert_eq!(fingerprint(&rec.log[..1964]), 0x6769_0a85_1e3f_1536);
     assert_eq!(
         fingerprint(prefix_before_first_shuffle(&rec.log)),
-        0xa6c3_51d1_ad54_0fc2
+        0x6f26_30a8_a80c_1171
     );
-    assert_eq!(fingerprint(&rec.log), 0xd1f8_cf68_6b5c_ba26);
-    let suffix: Vec<&str> = rec.log[1932..].iter().map(|(m, _)| *m).collect();
+    assert_eq!(fingerprint(&rec.log), 0x428f_a078_7865_0941);
+    let suffix: Vec<&str> = rec.log[1964..].iter().map(|(m, _)| *m).collect();
     assert_eq!(
         suffix,
         [["vss_own_input"; 141].as_slice(), &["oblivious_shuffle"]].concat()

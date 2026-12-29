@@ -21,6 +21,7 @@ use bytes::Bytes;
 
 use super::{resources, META_SUFFIX};
 use crate::error::ServerResult;
+use crate::store::history;
 use crate::store::sparq::{DeleteOutcome, ResourceMeta};
 use crate::store::{Fence, ReadPlan, Resource, Store, ValidatedChildIri};
 
@@ -244,6 +245,20 @@ impl<S: Store> Store for Tracked<S> {
         let _m = self.gens.mutating(&[iri]);
         self.inner.trash_resource(iri, parent, fields).await
     }
+    async fn change_subtree(
+        &self,
+        tree: &history::Subtree,
+        op: history::SubtreeOp,
+    ) -> ServerResult<()> {
+        let keys: Vec<_> = tree
+            .nodes
+            .iter()
+            .map(|node| node.live.as_str())
+            .chain(std::iter::once(tree.parent.as_str()))
+            .collect();
+        let _m = self.gens.mutating(&keys);
+        self.inner.change_subtree(tree, op).await
+    }
     async fn restore_trash(&self, member: &str, target: &str, parent: &str) -> ServerResult<()> {
         let _m = self.gens.mutating(&[target, parent]);
         self.inner.restore_trash(member, target, parent).await
@@ -299,6 +314,22 @@ impl<S: Store> Store for Tracked<S> {
             let _m = self.gens.mutating(&[container, child]);
             self.inner
                 .create_in_container(container, child, body, content_type)
+                .await
+        })
+        .await?
+    }
+
+    async fn create_in_container_if_absent(
+        &self,
+        container: &str,
+        child: &str,
+        body: Bytes,
+        content_type: &str,
+    ) -> ServerResult<bool> {
+        self.change(async {
+            let _m = self.gens.mutating(&[container, child]);
+            self.inner
+                .create_in_container_if_absent(container, child, body, content_type)
                 .await
         })
         .await?

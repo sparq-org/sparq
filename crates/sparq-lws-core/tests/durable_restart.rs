@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use durable::{
-    inspect_blobs, payload, split_member, success, Corpus, Fixture, Mode, Snapshot, LWS_JSON,
-    OWNER, READER,
+    inspect_blobs, listing_members, payload, split_member, success, Corpus, Fixture, Mode,
+    Snapshot, LWS_JSON, OWNER, READER,
 };
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -30,26 +30,10 @@ async fn clean_restart(mode: Mode) {
     let f = Fixture::new(mode).await;
     let server = f.boot().await;
     let corpus = Corpus::write(&f).await;
-    let mut listings = BTreeMap::new();
-    for path in ["/corpus/", "/corpus/nested/", "/corpus/nested/deep/"] {
-        let listing = members(&f, path).await;
-        assert!(
-            !listing.is_empty(),
-            "clean corpus must witness containment: {path}"
-        );
-        listings.insert(path, listing);
-    }
     server.stop();
     inspect_blobs(&f, false).await;
     let server = f.boot().await;
     corpus.verify(&f).await;
-    for (path, expected) in listings {
-        assert_eq!(
-            members(&f, path).await,
-            expected,
-            "restart changed membership: {path}"
-        );
-    }
     server.stop();
     inspect_blobs(&f, false).await;
 }
@@ -61,6 +45,33 @@ async fn clean_restart_solid() {
 #[tokio::test]
 async fn clean_restart_lws() {
     bounded(clean_restart(Mode::Lws)).await;
+}
+
+/// A client that never finishes its request must not keep the server from compacting and
+/// exiting. The request timeout is far longer than the wait here, so it cannot end the request.
+#[tokio::test]
+async fn an_unfinished_request_does_not_hold_up_shutdown() {
+    bounded(async {
+        let f = Fixture::new(Mode::Solid).await;
+        let server = f.boot().await;
+        f.put("/kept.bin", payload(1, 64), BINARY).await;
+        let address = f.base.strip_prefix("http://").unwrap();
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let header = format!("PUT /unfinished.bin HTTP/1.1\r\nHost: {address}\r\nContent-Type: {BINARY}\r\nContent-Length: 64\r\nExpect: 100-continue\r\n\r\n");
+        stream.write_all(header.as_bytes()).await.unwrap();
+        // The interim response proves that the handler is waiting for the body.
+        let mut interim = [0; 25];
+        stream.read_exact(&mut interim).await.unwrap();
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        // Exit code 0 also means that the index was compacted.
+        server.stop_with_timeout(Duration::from_secs(40));
+        drop(stream);
+        let server = f.boot().await;
+        assert_eq!(f.snapshot("/kept.bin").await.body, payload(1, 64));
+        assert_eq!(f.snapshot("/unfinished.bin").await.status, 404);
+        server.stop();
+    })
+    .await;
 }
 
 #[derive(Clone, Debug)]
@@ -199,43 +210,6 @@ fn body_etag(body: &[u8]) -> String {
 async fn members(f: &Fixture, path: &str) -> BTreeSet<String> {
     let snapshot = f.snapshot(path).await;
     listing_members(f.mode, &format!("{}{path}", f.base), &snapshot)
-}
-
-fn listing_members(mode: Mode, parent: &str, snapshot: &Snapshot) -> BTreeSet<String> {
-    assert_eq!(snapshot.status, 200);
-    if mode == Mode::Lws {
-        let doc: Value = serde_json::from_slice(&snapshot.body).unwrap();
-        assert_eq!(doc["id"].as_str(), Some(parent), "container identity");
-        assert_eq!(
-            doc["totalItems"].as_u64().unwrap() as usize,
-            doc["items"].as_array().unwrap().len(),
-            "test must inspect the entire listing"
-        );
-        doc["items"]
-            .as_array()
-            .expect("LWS listing items")
-            .iter()
-            .map(|m| m["id"].as_str().unwrap().to_string())
-            .collect()
-    } else {
-        use sparq_lws_core::ldp::content::{parse_to_triples, RdfFormat};
-        parse_to_triples(RdfFormat::Turtle, &snapshot.body, parent)
-            .unwrap()
-            .into_iter()
-            .filter(|t| t.predicate.as_str() == "http://www.w3.org/ns/ldp#contains")
-            .map(|t| {
-                assert_eq!(
-                    t.subject.to_string(),
-                    format!("<{parent}>"),
-                    "containment subject"
-                );
-                match t.object {
-                    oxrdf::Term::NamedNode(n) => n.into_string(),
-                    other => panic!("containment member is not an IRI: {other}"),
-                }
-            })
-            .collect()
-    }
 }
 
 async fn crash(mode: Mode) {

@@ -2,7 +2,7 @@
 use crate::expr_arith::{promoted_type, to_double, to_float};
 use crate::expr_core::{
     BOOLEAN, check_numeric, check_string, DATE, DATETIME, DECIMAL, FLOAT, Lane, lane, logical_not,
-    logical_or, NUMERIC, Numeric, Scalar, STRING, StringLane,
+    logical_or, NUMERIC, Numeric, Scalar, STRING, StringLane, TERM,
 };
 use crate::expr_term_contract::TermCell;
 use sparq_ieee754::{f32, f64};
@@ -132,10 +132,8 @@ pub fn value_compare<let L: u32>(
             if (x.string.lang == 0) & (y.string.lang == 0) {
                 value = string_compare(x.string, y.string, EQ);
             } else {
-                // Language-tagged literals are outside the simple/xsd:string
-                // mapping in section 17.3. Apply RDFterm-equal, including error.
+                // Language and lexical form are both part of RDF identity.
                 value = identity(x.term, y.term);
-                error = error | !value;
             }
         } else {
             error = error | (x.string.lang != 0) | (y.string.lang != 0);
@@ -159,7 +157,11 @@ pub fn value_compare<let L: u32>(
         // Specific datatype mappings above take precedence, including NaN and
         // invalid lexical forms. Only the RDF-term fallback uses identity.
         value = identical;
-        error = error | ((x.term.kind() == 3) & (y.term.kind() == 3) & !identical);
+        // Different supported families are disjoint. A literal left in the
+        // generic TERM lane has no supported value comparison.
+        let literals = (x.term.kind() == 3) & (y.term.kind() == 3);
+        let unsupported = (x.tag == TERM) | (y.tag == TERM);
+        error = error | (literals & !identical & (unsupported | !x.valid | !y.valid));
     } else {
         error = true;
     }

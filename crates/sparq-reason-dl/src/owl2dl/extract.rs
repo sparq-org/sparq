@@ -27,6 +27,7 @@
 //! (`owl:onProperties`), RDF 1.2 triple terms, and `owl:imports` targets (recorded, never
 //! dereferenced). Those are refused or reported, never guessed.
 
+use super::datatypes::DatatypeMap;
 use super::dl_profile::canonical_range;
 use super::model::{
     Annotation, AnnotationSubject, AnnotationTarget, AnnotationValue, Axiom, AxiomRecord,
@@ -44,7 +45,7 @@ use std::cell::RefCell;
 /// Nesting depth past which a class expression / data range is refused (guards the
 /// recursive decoders, and the recursive passes over the model after them, against
 /// adversarially deep graphs on a default-sized thread stack).
-const MAX_DEPTH: usize = 64;
+pub(crate) const MAX_DEPTH: usize = 64;
 
 /// Largest cardinality the mapping accepts. Larger values are refused as unsupported: the
 /// tableau would have to create that many successors.
@@ -72,8 +73,8 @@ pub enum ExtractErrorKind {
     /// kinds, or undeclared with no use that decides it.
     Ambiguous,
     /// Valid RDF that this mapping deliberately refuses (n-ary data restrictions, RDF 1.2
-    /// triple terms, cardinalities above [`MAX_CARDINALITY`] or not written as a valid
-    /// `xsd:nonNegativeInteger` literal).
+    /// triple terms, cardinalities above [`MAX_CARDINALITY`] or not written as a literal
+    /// whose value is a non-negative integer).
     Unsupported,
 }
 
@@ -110,7 +111,19 @@ type Result<T> = std::result::Result<T, ExtractError>;
 /// Returns an [`ExtractError`] naming the first triple or structure the mapping could not
 /// read; nothing is returned for a graph understood only in part.
 pub fn extract(dict: &Dict, triples: &[[Id; 3]]) -> Result<Ontology> {
-    let mut x = Extractor::new(dict, triples)?;
+    extract_with_datatype_map(dict, triples, DatatypeMap::Owl2)
+}
+
+/// As [`extract`], recognising datatypes of the selected map when inferring RDF entity kinds.
+///
+/// # Errors
+/// As [`extract`].
+pub fn extract_with_datatype_map(
+    dict: &Dict,
+    triples: &[[Id; 3]],
+    map: DatatypeMap,
+) -> Result<Ontology> {
+    let mut x = Extractor::new(dict, triples, map)?;
     x.declarations()?;
     x.infer_property_kinds()?;
     x.axioms()?;
@@ -127,6 +140,7 @@ enum PropKind {
 
 struct Extractor<'a> {
     dict: &'a Dict,
+    map: DatatypeMap,
     v: Vocab,
     /// Distinct triples, in first-occurrence order.
     triples: Vec<[Id; 3]>,
@@ -173,7 +187,7 @@ struct Extractor<'a> {
 }
 
 impl<'a> Extractor<'a> {
-    fn new(dict: &'a Dict, input: &[[Id; 3]]) -> Result<Extractor<'a>> {
+    fn new(dict: &'a Dict, input: &[[Id; 3]], map: DatatypeMap) -> Result<Extractor<'a>> {
         let v = Vocab::intern(dict);
         let mut seen: FxHashMap<[Id; 3], usize> = FxHashMap::default();
         let mut triples = Vec::new();
@@ -201,6 +215,7 @@ impl<'a> Extractor<'a> {
         let n = triples.len();
         let mut x = Extractor {
             dict,
+            map,
             v,
             triples,
             original,
@@ -330,7 +345,7 @@ impl<'a> Extractor<'a> {
     }
 
     fn is_builtin_datatype(&self, id: Id) -> bool {
-        iri_of(self.dict, id).is_some_and(|iri| super::datatypes::is_datatype_map_iri(&iri))
+        iri_of(self.dict, id).is_some_and(|iri| self.map.builtin(&iri).is_some())
     }
 
     fn is_known_datatype(&self, id: Id) -> bool {
@@ -877,23 +892,16 @@ impl<'a> Extractor<'a> {
     }
 
     fn cardinality(&self, node: Id, at: usize) -> Result<u32> {
-        // Mapping Table 13 writes cardinalities as `"n"^^xsd:nonNegativeInteger`. `xsd:integer`
-        // is also read, as that is how Turtle and N-Triples abbreviate a bare `2`; the value
-        // must be valid for its datatype and non-negative. Any other datatype or lexical form
-        // is not read: the graph is refused as unsupported rather than guessed at.
+        // Table 13 writes a cardinality as `NN_INT(n)`, which section 3 matches to any literal
+        // whose value is a non-negative integer, whatever its datatype (`"1"^^xsd:int`). A
+        // lexical form outside the datatype has no value, and the graph is refused.
         let lit = self.literal(node, at)?;
-        let n = if (lit.datatype == format!("{XSD}nonNegativeInteger")
-            || lit.datatype == format!("{XSD}integer"))
-            && lit.lang.is_none()
+        let n = match super::datatypes::parse_value(&lit.lexical, &lit.datatype, lit.lang.as_deref())
         {
-            match super::datatypes::parse_value(&lit.lexical, &lit.datatype, None) {
-                Ok(super::datatypes::Value::Real(r)) if r.0.is_integer() && r.0.num >= 0 => {
-                    Some(r.0.num)
-                }
-                _ => None,
+            Ok(super::datatypes::Value::Real(r)) if r.0.is_integer() && r.0.num >= 0 => {
+                Some(r.0.num)
             }
-        } else {
-            None
+            _ => None,
         };
         match n {
             Some(n) if n <= i128::from(MAX_CARDINALITY) => Ok(n as u32),
@@ -904,7 +912,7 @@ impl<'a> Extractor<'a> {
             )),
             None => Err(self.err(
                 ExtractErrorKind::Unsupported,
-                "a cardinality must be a valid non-negative xsd:nonNegativeInteger or xsd:integer literal",
+                "a cardinality must be a literal whose value is a non-negative integer",
                 &[at],
             )),
         }

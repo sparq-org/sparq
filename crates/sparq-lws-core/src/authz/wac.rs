@@ -882,18 +882,13 @@ impl<'a, S: Store> WacAuthorizer<'a, S> {
             return ancestors;
         }
         // The immediate parent of `resource`. For a container, drop its own trailing slash first.
-        let mut current = resource.to_string();
-        if current.ends_with('/') {
-            current.pop();
-        }
+        let mut current = resource.strip_suffix('/').unwrap_or(resource);
         while current.len() > root.len() {
             let Some(slash) = current.rfind('/') else {
                 break;
             };
-            let parent = current[..=slash].to_string();
-            ancestors.push(parent.clone());
-            // Step to the parent without its trailing slash for the next iteration.
-            current = parent[..parent.len() - 1].to_string();
+            ancestors.push(current[..=slash].to_owned());
+            current = &current[..slash];
         }
         // Ensure the root is included (the loop stops once `current` reaches the root length).
         if ancestors.last().map(String::as_str) != Some(root.as_str()) {

@@ -78,85 +78,15 @@ use super::data_ranges::{self, DataRangeExpr, Tri};
 use super::datatypes::Value;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
 
 pub(crate) type Node = u32;
 
-/// The branch points a fact depends on, sorted ascending.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Dep(Option<Rc<[u32]>>);
+type Dep = crate::dependency::Dep<u32>;
 
 /// A pseudo branch point no branch has: the dependency of a branch closed without a
 /// clash (undecided or unconfirmed). Backtracking never removes it, so whatever is derived
 /// on the alternatives after such a close keeps it, and is never read as forced.
 const UNCERTAIN: u32 = u32::MAX;
-
-impl Dep {
-    fn single(b: u32) -> Dep {
-        Dep(Some(Rc::from(vec![b])))
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_none()
-    }
-
-    fn items(&self) -> &[u32] {
-        self.0.as_deref().unwrap_or(&[])
-    }
-
-    fn contains(&self, b: u32) -> bool {
-        self.items().binary_search(&b).is_ok()
-    }
-
-    fn union(&self, other: &Dep) -> Dep {
-        match (&self.0, &other.0) {
-            (None, _) => other.clone(),
-            (_, None) => self.clone(),
-            (Some(a), Some(b)) if Rc::ptr_eq(a, b) => self.clone(),
-            (Some(a), Some(b)) => {
-                let mut out = Vec::with_capacity(a.len() + b.len());
-                let (mut i, mut j) = (0, 0);
-                while i < a.len() || j < b.len() {
-                    let next = match (a.get(i), b.get(j)) {
-                        (Some(&x), Some(&y)) if x == y => {
-                            i += 1;
-                            j += 1;
-                            x
-                        }
-                        (Some(&x), Some(&y)) if x < y => {
-                            i += 1;
-                            x
-                        }
-                        (Some(_), Some(&y)) => {
-                            j += 1;
-                            y
-                        }
-                        (Some(&x), None) => {
-                            i += 1;
-                            x
-                        }
-                        (None, Some(&y)) => {
-                            j += 1;
-                            y
-                        }
-                        (None, None) => unreachable!(),
-                    };
-                    out.push(next);
-                }
-                Dep(Some(Rc::from(out)))
-            }
-        }
-    }
-
-    fn without(&self, b: u32) -> Dep {
-        let rest: Vec<u32> = self.items().iter().copied().filter(|&x| x != b).collect();
-        if rest.is_empty() {
-            Dep(None)
-        } else {
-            Dep(Some(Rc::from(rest)))
-        }
-    }
-}
 
 /// Deterministic work bounds of one tableau run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -830,7 +760,7 @@ impl<'c> Tableau<'c> {
         self.unconfirmed = true;
         let mut all: Vec<u32> = (0..self.branches.len() as u32).collect();
         all.push(UNCERTAIN);
-        self.set_clash(Dep(Some(Rc::from(all))));
+        self.set_clash(Dep::from_sorted(all));
     }
 
     /// Marks `n` as a named individual's node (keys apply to named individuals only).
@@ -2860,7 +2790,7 @@ mod tests {
         "#;
         let (d, triples) = Graph::parse_to_triples(body, "turtle").unwrap();
         let onto = extract(&d, &triples).unwrap();
-        let c = clausify(&d, &onto, Budget::default().max_steps).unwrap();
+        let c = clausify(&d, &onto, Budget::default().max_steps, Default::default()).unwrap();
         let index = ClauseIndex::new(&c);
         let id = |frag: &str| {
             d.lookup(&Term::NamedNode(NamedNode::new_unchecked(format!(
@@ -2914,7 +2844,7 @@ mod tests {
         "#;
         let (d, triples) = Graph::parse_to_triples(body, "turtle").unwrap();
         let onto = extract(&d, &triples).unwrap();
-        let c = clausify(&d, &onto, Budget::default().max_steps).unwrap();
+        let c = clausify(&d, &onto, Budget::default().max_steps, Default::default()).unwrap();
         let index = ClauseIndex::new(&c);
         let mut t = Tableau::new(&c, &index, Budget::default());
         let s = Role { idx: 0, inv: false };
@@ -2934,7 +2864,7 @@ mod tests {
     fn setup(body: &str) -> (sparq_core::dict::Dict, Clauses) {
         let (d, triples) = Graph::parse_to_triples(body, "turtle").unwrap();
         let onto = extract(&d, &triples).unwrap();
-        let c = clausify(&d, &onto, Budget::default().max_steps).unwrap();
+        let c = clausify(&d, &onto, Budget::default().max_steps, Default::default()).unwrap();
         (d, c)
     }
 

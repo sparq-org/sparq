@@ -1,13 +1,13 @@
-// zkp-14.5: low-level V6 host API over the separately pinned guest.
+// zkp-14.5: low-level V5 host API over the separately pinned guest.
 // Rust guideline compliant 2026-02-21
-//! Issuer-authenticated RDF (V6) receipts bound to independent verifier requests.
+//! Issuer-authenticated RDF (V5) receipts bound to independent verifier requests.
 //!
 //! Compiled only with the off-by-default `authenticated-rdf` feature. The relation
 //! is [`sparq_proved_evaluator_model::authenticated_rdf`], unchanged. It runs in
 //! its own guest image (see [`crate::embedded_authrdf_pin`]), separate from the
 //! exact V1–V3 guest. Neither guest accepts the other's input; direct execution
 //! at source `42d13fed` observed both rejections. Both functions
-//! take an [`AcceptedGuest`] loaded from an independently approved V6 artifact
+//! take an [`AcceptedGuest`] loaded from an independently approved V5 artifact
 //! pin. There is no embedded-default shortcut.
 //!
 //! The guest itself parses, canonicalizes and authenticates every credential.
@@ -22,9 +22,8 @@
 //! request. Only then does it consume the nonce, once. No earlier failure consumes
 //! it.
 //!
-//! Proving shares the exact APIs' prover-local session ceiling. The valid
-//! synthetic V6 witnesses of the direct execution tests fit it; that does not
-//! show every valid witness fits, and exceeding it yields no presentation.
+//! Proving uses a bounded [`session_limit`] selected by the issuer suite.
+//! Exceeding the limit yields no presentation.
 //!
 //! The one low-level genuine-receipt job, at `42d13fed`, timed out without a
 //! receipt. Separately, the generic VCQ adapter (`vcq_authenticated`) at frozen
@@ -34,20 +33,31 @@
 //! fits the ceiling nor that the other five declared tuples have retained
 //! proofs.
 //!
-//! [`check_query_profile`] rejects `DESCRIBE` and dataset clauses (`FROM`,
+//! [`check_query_profile`] rejects `GRAPH` under the default mapping, `DESCRIBE`, and dataset clauses (`FROM`,
 //! `FROM NAMED`). Proving and both verification paths apply it to the request.
 //!
 //! Experimental, not externally audited. Neither provenance establishes
 //! credential status, holder binding, or wallet or world completeness.
+//!
+//! [`verify_with_artifact`]: crate::authenticated_rdf::verify_with_artifact
+//! [`check_query_profile`]: crate::authenticated_rdf::check_query_profile
+//! [`session_limit`]: crate::authenticated_rdf::session_limit
+
+#[path = "open_issuers.rs"]
+mod open_issuers;
+pub use open_issuers::OpenIssuerRequest;
 
 use crate::v3::CheckedFailure;
-use crate::{AcceptedGuest, Error, Nonces, Presentation, prove_serialized, verify_receipt};
+use crate::{AcceptedGuest, Error, Nonces, Presentation, prove_with_limit, verify_receipt};
 use serde::{Deserialize, Serialize};
-use sparq_proved_evaluator_model::authenticated_rdf::{
-    self as auth, Journal, Request, SignatureMode, Witness, bind_journal,
-    check_revealed_signatures, dataset_commitment, validate_request,
+use spargebra::{
+    Query,
+    algebra::{AggregateExpression, Expression, GraphPattern, OrderExpression},
 };
-use sparq_proved_evaluator_model::v3::ShapeError;
+use sparq_proved_evaluator_model::authenticated_rdf::{
+    Cryptosuite, Journal, Request, SignatureMode, Witness, bind_journal, check_revealed_signatures,
+    dataset_commitment, validate_request,
+};
 use std::{
     convert::Infallible,
     hint::black_box,
@@ -55,15 +65,25 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Proves V6 authentication and evaluation with an independently accepted guest.
+/// Prover-local ceiling for the verifier's issuer policy. The selective suites
+/// need separate budgets for per-statement signatures and BLS pairings.
+pub fn session_limit(suite: Cryptosuite) -> u64 {
+    match suite {
+        Cryptosuite::EcdsaSd2023 => 1 << 28,
+        Cryptosuite::Bbs2023 => 1 << 30,
+        _ => crate::DEFAULT_SESSION_LIMIT,
+    }
+}
+
+/// Proves V5 authentication and evaluation with an independently accepted guest.
 ///
-/// `guest` must be the approved V6 image; the exact V1–V3 image rejects V6
+/// `guest` must be the approved V5 image; the exact V1–V3 image rejects V5
 /// input. The returned receipt has already been verified and bound to
 /// `witness.request`, without consuming any nonce.
 ///
 /// # Errors
 /// Rejects invalid requests or credentials, failed execution or proving
-/// (including executions above the shared session ceiling), non-Succinct
+/// (including executions above the suite session ceiling), non-Succinct
 /// receipts and receipts that do not bind to `witness.request`.
 pub fn prove_with_artifact(
     witness: &Witness,
@@ -71,30 +91,140 @@ pub fn prove_with_artifact(
     guest: &AcceptedGuest,
 ) -> Result<Presentation, Error> {
     check_query_profile(&witness.request)?;
-    validate_request(&witness.request).map_err(|_| Error("invalid V6 proof request"))?;
+    validate_request(&witness.request).map_err(|_| Error("invalid V5 proof request"))?;
     dataset_commitment(&witness.dataset, &witness.request.policy)
-        .map_err(|_| Error("V6 private credentials rejected"))?;
-    let presentation = prove_serialized(witness, r0vm, &guest.artifact)?;
+        .map_err(|_| Error("V5 private credentials rejected"))?;
+    let presentation = prove_with_limit(
+        witness,
+        r0vm,
+        &guest.artifact,
+        session_limit(witness.request.policy.cryptosuite),
+    )?;
     checked_journal(&presentation, &witness.request, guest.image_id)?;
     Ok(presentation)
 }
 
-/// Checks the request revision and the authenticated evaluator's static query profile.
+pub(crate) const GRAPH_REFUSAL: &str = "GRAPH is outside the V5 query profile";
+
+/// Checks the query against the verifier-selected mapping.
 ///
 /// # Errors
-/// Rejects other revisions and queries outside the static V6 profile.
+/// Rejects an unparsable query, `DESCRIBE`, dataset clauses and unmapped `GRAPH`.
 pub fn check_query_profile(request: &Request) -> Result<(), Error> {
-    if request.version != auth::VERSION {
-        return Err(Error("unsupported authenticated RDF version"));
+    check_mapping(
+        &request.query,
+        request.policy.mapping
+            == sparq_proved_evaluator_model::authenticated_rdf::Mapping::VerifiedIssuerGraphs,
+    )
+}
+
+#[cfg(feature = "vcq-authenticated")]
+pub(crate) fn check_query_text_profile(query: &str) -> Result<(), Error> {
+    check_mapping(query, false)
+}
+
+fn check_mapping(query: &str, named: bool) -> Result<(), Error> {
+    let query = spargebra::SparqlParser::new()
+        .parse_query(query)
+        .map_err(|_| Error("V5 query parse rejected"))?;
+    let pattern = match &query {
+        Query::Select { pattern, .. }
+        | Query::Ask { pattern, .. }
+        | Query::Construct { pattern, .. }
+        | Query::Describe { pattern, .. } => pattern,
+    };
+    if !named && contains_graph(pattern) {
+        return Err(Error(GRAPH_REFUSAL));
     }
-    auth::query_shape(&request.query)
-        .map(drop)
-        .map_err(|error| match error {
-            ShapeError::QueryBytes { .. } => Error("authenticated RDF query byte capacity"),
-            ShapeError::Parse => Error("authenticated RDF query parse rejected"),
-            ShapeError::Version => Error("query VERSION contradicts REC 2013 profile"),
-            ShapeError::NotAdmitted(rejected) => Error(rejected.0),
-        })
+    if matches!(query, Query::Describe { .. }) {
+        return Err(Error("DESCRIBE is outside the V5 query profile"));
+    }
+    if query.dataset().is_some() {
+        return Err(Error(
+            "FROM and FROM NAMED are outside the V5 query profile",
+        ));
+    }
+    Ok(())
+}
+
+fn contains_graph(pattern: &GraphPattern) -> bool {
+    use GraphPattern as G;
+    match pattern {
+        G::Graph { .. } => true,
+        G::Bgp { .. } | G::Path { .. } | G::Values { .. } => false,
+        G::Join { left, right }
+        | G::Union { left, right }
+        | G::Minus { left, right }
+        | G::Lateral { left, right } => contains_graph(left) || contains_graph(right),
+        G::LeftJoin {
+            left,
+            right,
+            expression,
+        } => {
+            contains_graph(left)
+                || contains_graph(right)
+                || expression.as_ref().is_some_and(expression_contains_graph)
+        }
+        G::Filter { inner, expr }
+        | G::Extend {
+            inner,
+            expression: expr,
+            ..
+        } => contains_graph(inner) || expression_contains_graph(expr),
+        G::OrderBy { inner, expression } => {
+            contains_graph(inner)
+                || expression.iter().any(|order| {
+                    let (OrderExpression::Asc(expr) | OrderExpression::Desc(expr)) = order;
+                    expression_contains_graph(expr)
+                })
+        }
+        G::Group {
+            inner, aggregates, ..
+        } => {
+            contains_graph(inner)
+                || aggregates.iter().any(|(_, aggregate)| match aggregate {
+                    AggregateExpression::CountSolutions { .. } => false,
+                    AggregateExpression::FunctionCall { expr, .. } => {
+                        expression_contains_graph(expr)
+                    }
+                })
+        }
+        G::Project { inner, .. }
+        | G::Distinct { inner }
+        | G::Reduced { inner }
+        | G::Slice { inner, .. }
+        | G::Service { inner, .. } => contains_graph(inner),
+    }
+}
+
+fn expression_contains_graph(expression: &Expression) -> bool {
+    use Expression as E;
+    match expression {
+        E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => false,
+        E::Exists(pattern) => contains_graph(pattern),
+        E::UnaryPlus(expr) | E::UnaryMinus(expr) | E::Not(expr) => expression_contains_graph(expr),
+        E::Or(a, b)
+        | E::And(a, b)
+        | E::Equal(a, b)
+        | E::SameTerm(a, b)
+        | E::Greater(a, b)
+        | E::GreaterOrEqual(a, b)
+        | E::Less(a, b)
+        | E::LessOrEqual(a, b)
+        | E::Add(a, b)
+        | E::Subtract(a, b)
+        | E::Multiply(a, b)
+        | E::Divide(a, b) => expression_contains_graph(a) || expression_contains_graph(b),
+        E::In(expr, choices) => {
+            expression_contains_graph(expr) || choices.iter().any(expression_contains_graph)
+        }
+        E::If(a, b, c) => {
+            expression_contains_graph(a)
+                || expression_contains_graph(b)
+                || expression_contains_graph(c)
+        }
+        E::Coalesce(args) | E::FunctionCall(_, args) => args.iter().any(expression_contains_graph),
+    }
 }
 
 fn checked_journal(
@@ -112,7 +242,7 @@ fn checked_journal(
 // signature stages to preserve error precedence and nonce-store behavior.
 fn validate_expected(expected: &Request) -> Result<(), Error> {
     check_query_profile(expected)?;
-    validate_request(expected).map_err(|_| Error("invalid V6 expected request"))
+    validate_request(expected).map_err(|_| Error("invalid V5 expected request"))
 }
 
 fn receipt_journal(presentation: &Presentation, image_id: [u32; 8]) -> Result<Journal, Error> {
@@ -121,11 +251,11 @@ fn receipt_journal(presentation: &Presentation, image_id: [u32; 8]) -> Result<Jo
         .receipt
         .journal
         .decode()
-        .map_err(|_| Error("V6 journal decoding rejected"))
+        .map_err(|_| Error("V5 journal decoding rejected"))
 }
 
 fn bind_expected(journal: &Journal, expected: &Request) -> Result<(), Error> {
-    bind_journal(journal, expected).map_err(|_| Error("independent V6 request binding rejected"))
+    bind_journal(journal, expected).map_err(|_| Error("independent V5 request binding rejected"))
 }
 
 fn consume_nonce(expected: &Request, nonces: &mut impl Nonces) -> Result<(), Error> {
@@ -135,7 +265,7 @@ fn consume_nonce(expected: &Request, nonces: &mut impl Nonces) -> Result<(), Err
     Ok(())
 }
 
-/// JSON transport envelope for the low-level V6 API, including detached signatures.
+/// JSON transport envelope for the low-level V5 API, including detached signatures.
 ///
 /// `signatures` is `None` (JSON null) for the hidden entry point and `Some`
 /// (journal order) for the revealed entry point. The verifier's independent
@@ -146,11 +276,11 @@ fn consume_nonce(expected: &Request, nonces: &mut impl Nonces) -> Result<(), Err
 pub struct AnswerPresentation {
     /// The complete low-level presentation, including receipt metadata and journal.
     pub presentation: Presentation,
-    /// Detached Ed25519 signatures for the revealed entry point, otherwise absent.
+    /// Detached Ed25519, P-256 RDFC or ML-DSA-44 signatures in revealed mode.
     pub signatures: Option<Vec<Vec<u8>>>,
 }
 
-/// Disjoint work intervals from one successful low-level V6 verification.
+/// Disjoint work intervals from one successful low-level V5 verification.
 ///
 /// Request time sums the mode guard, query/profile validation, request validation,
 /// journal binding and nonce consumption, in their original order. Receipt time
@@ -256,7 +386,7 @@ fn verify_answer(
     }
 }
 
-/// Verifies a V6 receipt, the independent request and a single-use nonce.
+/// Verifies a V5 receipt, the independent request and a single-use nonce.
 ///
 /// Obtain `expected`, including its authorization table and any agreed
 /// commitment, from verifier-owned configuration, never from the presentation.
@@ -295,7 +425,7 @@ fn verify_hidden(
     stages.run(Stage::Request, || {
         if expected.policy.signature_mode == SignatureMode::Revealed {
             return Err(Error(
-                "revealed-mode V6 requests use verify_revealed_with_artifact",
+                "revealed-mode V5 requests use verify_revealed_with_artifact",
             ));
         }
         Ok(())
@@ -316,10 +446,10 @@ fn verify_hidden(
     }
 }
 
-/// Verifies a revealed-mode V6 receipt and the presented issuer signatures.
+/// Verifies a revealed-mode V5 receipt and the presented issuer signatures.
 ///
 /// As [`verify_with_artifact`], and before the nonce is consumed, checks each
-/// presented `proofValue` (journal order, 64 bytes each) with strict Ed25519
+/// presented `proofValue` in journal order with the expected suite
 /// against the journal's signed message and the request table key it names.
 ///
 /// # Errors
@@ -354,7 +484,7 @@ fn verify_revealed(
 ) -> Result<Journal, Error> {
     stages.run(Stage::Request, || {
         if expected.policy.signature_mode != SignatureMode::Revealed {
-            return Err(Error("hidden-mode V6 requests use verify_with_artifact"));
+            return Err(Error("hidden-mode V5 requests use verify_with_artifact"));
         }
         Ok(())
     })?;

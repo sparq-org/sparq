@@ -7,7 +7,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sparq_query_protocol::{consume_challenge, ChallengeStore};
 use sparq_zk_query::{
-    credential::SuiteEncoder,
     request::Request,
     statement::{Layout, Statement},
 };
@@ -37,12 +36,15 @@ pub(crate) fn statement(request: &Request, presentation: &PresentationWire) -> R
     let plan = request.plan().map_err(err)?;
     request::checked_key(&plan, request.key())?;
     let revealed = request.revealed_inputs(&p).map_err(err)?;
-    let statement = Statement {
-        request_digest: request.digest(),
-        input_commitment: p.input_commitment,
-        signature_mode: request.signature_mode().word(),
-        result: p.result.encode(&SuiteEncoder).map_err(err)?,
-    };
+    // The rows and the result digest come from the presented RDF result.
+    let statement = Statement::for_answer(
+        &plan,
+        request.digest(),
+        p.input_commitment,
+        request.signature_mode().word(),
+        &p.result,
+    )
+    .map_err(err)?;
     let public = Layout::new(&plan)
         .reconstruct_authenticated_mode(
             &plan,
@@ -105,7 +107,7 @@ pub(crate) fn verify(
     if let Some(rows) = &policy.table_row_bounds {
         report["tableRowBounds"] = json!(rows);
     }
-    let accepted = json!({"verified":true,"released":AnswerWire::from_answer(&input.presentation.result.answer()?),
+    let accepted = json!({"verified":true,"released":AnswerWire::from_answer(&input.presentation.result.answer()?)?,
         "report":report});
     request::freshness(&request, clock()?)?;
     consume_challenge(store, request.stored()).map_err(err)?;

@@ -3,6 +3,7 @@
 import importlib.util
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -24,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _workflow_trigger_paths import classifier_globs, trigger_paths  # noqa: E402
 EXACT_INPUTS = ["zk/sparql-evaluator/fixtures/case.json", "crates/sparq-engine/src/exec.rs",
                 "crates/sparq-core/Cargo.toml", "crates/sparq-substrate/src/lib.rs",
+                "crates/sparq-vc/src/ecdsa.rs",
                 "crates/sparq-canon/src/lib.rs", "crates/sparq-canon/Cargo.toml",
                 "vendor/spargebra/src/parser.rs", "vendor/spargebra-shim/Cargo.toml",
                 "crates/sparq-query-protocol/src/lib.rs", ".cargo/config.toml", "Cargo.lock",
@@ -38,6 +40,10 @@ EXACT_INPUTS = ["zk/sparql-evaluator/fixtures/case.json", "crates/sparq-engine/s
 
 ROOT = Path(__file__).resolve().parents[2]
 EVALUATOR = ROOT / "zk/sparql-evaluator"
+CI_FAST = ROOT / ".github/workflows/ci-fast.yml"
+#: The per-job layout the required check used to share a file with.
+CI_MAIN = ROOT / ".github/workflows/ci-main.yml"
+EXACT_WORKFLOW = ROOT / ".github/workflows/zk-exact-evaluator.yml"
 
 
 DEP_KINDS = ("dependencies", "dev-dependencies", "build-dependencies")
@@ -108,19 +114,136 @@ def path_closure(seeds):
 
 
 def evaluator_path_closure():
-    """Every local crate the evaluator workspace and both guest workspaces can build."""
-    return path_closure([EVALUATOR, *(EVALUATOR / "methods" / g for g in ("guest", "guest-authrdf"))])
+    """Every local crate the evaluator workspace and guest workspaces can build."""
+    guests = ("guest", "guest-authrdf", "guest-canon", "guest-mpc-input")
+    return path_closure([EVALUATOR, *(EVALUATOR / "methods" / guest for guest in guests)])
 
 
 def completed(stdout=b""):
     return subprocess.CompletedProcess([], 0, stdout)
 
 
+def workflow_jobs(path):
+    return dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)",
+                           path.read_text().split("jobs:\n", 1)[1], re.M | re.S))
+
+
+class EvaluatorDocumentationGate(unittest.TestCase):
+    def test_classifier_selects_documentation_inputs_including_its_own_workflow(self):
+        workflow = ".github/workflows/ci-fast.yml"
+        self.assertFalse(selector.relevant_path(workflow))
+        for event in ("pull_request", "merge_group"):
+            for path, expected in ((workflow, True), ("docs/design.md", False),
+                                   ("zk/sparql-evaluator/host/src/authenticated_rdf.rs", True),
+                                   ("zk/sparql-evaluator/scripts/check_adapter_doc_links.py", True),
+                                   ("crates/sparq-query-protocol/src/lib.rs", True),
+                                   (".github/actions/zk-exact-setup/action.yml", True)):
+                with self.subTest(event=event, path=path), patch.object(
+                    selector.subprocess, "run", side_effect=[completed(), completed(path.encode() + b"\0")],
+                ):
+                    self.assertEqual(selector.requires_execution(event, BASE, HEAD, "evaluator-docs"), expected)
+        self.assertTrue(selector.requires_execution("pull_request", "", HEAD, "evaluator-docs"))
+        self.assertTrue(selector.requires_execution("workflow_dispatch", "", "", "evaluator-docs"))
+
+    def test_a_pull_request_does_not_classify_or_build_the_evaluator_docs(self):
+        """These legs are keyed on this classifier rather than on the required check's
+        tier, so in that one job they would set up a second toolchain and build rustdoc
+        for a diff the tier had called inert. They run after the merge; what a pull
+        request keeps is the wiring test, as one of the gate's guards."""
+        gate = workflow_jobs(CI_FAST)["ci-fast"]
+        for absent in ("ci_exact_evaluator_paths.py", "zk-exact-setup", "cargo doc",
+                       "EXACT_HEAD_SHA", "steps.docs.outputs"):
+            with self.subTest(absent):
+                self.assertNotIn(absent, gate)
+        self.assertIn("scripts.tests.test_ci_exact_evaluator_paths", gate)
+        # ...and the one copy that does classify compares against the push's own base.
+        docs = workflow_jobs(CI_MAIN)["evaluator-docs"]
+        self.assertIn("          EXACT_BASE_SHA: ${{ github.event.before }}\n", docs)
+
+    def test_required_job_runs_both_strict_builds_and_html_check_when_selected(self):
+        docs = workflow_jobs(CI_MAIN)["evaluator-docs"]
+        _header, body = docs.split("    steps:\n", 1)
+        # The whole of ci-main.yml runs after the merge, so the job carries no condition;
+        # on a pull request the single `ci-fast` job runs these same steps.
+        self.assertEqual(re.findall(r"^    if:.*$", docs, re.M), [])
+        self.assertNotIn("continue-on-error:", docs)
+        steps = body.split("\n      - ")
+        self.assertIn("fetch-depth: 2", steps[0])
+        self.assertIn("        run: python3 -m unittest discover -s scripts/tests -p "
+                      "'test_ci_exact_evaluator_paths.py'\n", docs)
+        classify, guard, setup, rustdoc = (
+            next(step for step in steps if step.startswith(f"name: {name}\n"))
+            for name in ("Classify evaluator documentation inputs", "Require explicit documentation classification",
+                         "Set up exact evaluator toolchains", "Check detached evaluator documentation")
+        )
+        self.assertEqual(docs.count("        if:"), 2)
+        self.assertIn("        id: changes\n", classify)
+        self.assertIn("        run: python3 scripts/ci_exact_evaluator_paths.py --scope evaluator-docs\n", classify)
+        self.assertIn("          EXACT_HEAD_SHA: ${{ github.sha }}\n", classify)
+        # merge_group reaches ci-fast.yml only, so main's copy reads the push's own base.
+        self.assertIn("          EXACT_BASE_SHA: ${{ github.event.before }}\n", classify)
+        self.assertIn("          DOCS_REQUIRED: ${{ steps.changes.outputs.required }}\n", guard)
+        ordered = [classify, guard, setup, rustdoc]
+        self.assertEqual([step for step in steps if step in ordered], ordered)
+        for step in (setup, rustdoc):
+            self.assertEqual(re.findall(r"^        if: .+$", step, re.M),
+                             ["        if: steps.changes.outputs.required == 'true'"])
+        self.assertIn("        uses: ./.github/actions/zk-exact-setup\n", setup)
+        self.assertIn("          RUSTDOCFLAGS: '-D warnings'\n", rustdoc)
+        cargo = "cargo doc --locked --manifest-path zk/sparql-evaluator/Cargo.toml --workspace --no-deps"
+        self.assertEqual(textwrap.dedent(rustdoc.split("        run: |\n", 1)[1]).strip().splitlines(), [
+            f"{cargo} --features phase-cycles",
+            f"{cargo} --all-features",
+            'python3 zk/sparql-evaluator/scripts/check_adapter_doc_links.py "$CARGO_TARGET_DIR/doc"',
+        ])
+        self.assertNotIn("check_adapter_doc_links.py", EXACT_WORKFLOW.read_text())
+
+    def test_missing_or_invalid_classification_fails_the_docs_job(self):
+        docs = workflow_jobs(CI_MAIN)["evaluator-docs"]
+        step = next(s for s in docs.split("\n      - ")
+                    if s.startswith("name: Require explicit documentation classification\n"))
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        for output, accepted in (("true", True), ("false", True), ("", False), ("TRUE", False)):
+            with self.subTest(output=output):
+                result = subprocess.run(["bash", "-e", "-c", script], capture_output=True,
+                                        env=dict(os.environ, DOCS_REQUIRED=output))
+                self.assertEqual(result.returncode, 0 if accepted else 1)
+
+    def test_native_zkrdf_and_published_exchange_run_together(self):
+        jobs = workflow_jobs(CI_MAIN)
+        job = jobs["test-zkrdf"]
+        self.assertNotIn("    needs:", job)
+        self.assertNotIn("continue-on-error:", job)
+        # It runs after the merge with no condition of its own; on a pull request the one
+        # `ci-fast` job runs the same two commands, gated on the plan's zkRDF output,
+        # which test_ci_fast_scope.py checks.
+        self.assertEqual(set(re.findall(r"(?m)^ +if: .*$", job)), set())
+        for body in (job, workflow_jobs(CI_FAST)["ci-fast"]):
+            self.assertIn("run: cargo test --locked -p sparq-zkrdf\n", body)
+            self.assertIn("test_name=published_ask_exchange_checks_acceptance_and_refusal_codes", body)
+            self.assertIn('--ignored --exact "$test_name"', body)
+            self.assertIn("grep -E '^test result: ok\\. 1 passed; 0 failed; 0 ignored;'", body)
+        self.assertNotIn("cargo test --locked -p sparq-zkrdf\n", jobs["test"])
+
+    def test_the_required_check_runs_these_legs_itself(self):
+        """There is no aggregator left to wait on. The required check reports only what
+        its own job ran, so the documentation and zkRDF legs must be steps of that job —
+        a verdict assembled from `needs:` could be satisfied by a skipped dependency."""
+        gate = workflow_jobs(CI_FAST)["ci-fast"]
+        self.assertIn("    name: ci-fast\n", gate)
+        self.assertEqual(re.findall(r"^    (?:if|needs):.*$", gate, re.M), [])
+        self.assertNotIn("toJSON(needs)", gate)
+        self.assertNotIn("needs.", gate)
+        for command in ("cargo test --locked -p sparq-zkrdf",
+                        "scripts.tests.test_ci_exact_evaluator_paths"):
+            with self.subTest(command):
+                self.assertIn(command, gate)
+
+
 class ExactEvaluatorSelection(unittest.TestCase):
     def test_proof_and_reproducibility_jobs_are_separate_and_classification_gated(self):
-        workflow = (ROOT / ".github/workflows/zk-exact-evaluator.yml").read_text()
-        jobs = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)",
-                               workflow.split("jobs:\n", 1)[1], re.M | re.S))
+        workflow = EXACT_WORKFLOW.read_text()
+        jobs = workflow_jobs(EXACT_WORKFLOW)
         self.assertIn("exact-evaluator", jobs)
         self.assertIn("guest-reproducibility", jobs)
         self.assertIn("\npermissions:\n  contents: read\n", workflow)
@@ -133,7 +256,7 @@ class ExactEvaluatorSelection(unittest.TestCase):
                 self.assertNotIn("continue-on-error:", job)
                 self.assertEqual([line.strip() for line in header.splitlines()
                                   if line.strip().startswith("if:")], [
-                    "if: github.event_name != 'pull_request' || github.event.pull_request.draft != true",
+                    "if: github.event_name != 'pull_request'",
                 ])
                 steps = job.split("\n      - ")[1:]
                 by_name = {step.splitlines()[0].removeprefix("name: "): step for step in steps}
@@ -194,9 +317,7 @@ class ExactEvaluatorSelection(unittest.TestCase):
         self.assertIn("if-no-files-found: error", repeat)
 
     def test_both_jobs_require_shared_toolchain_action(self):
-        workflow = (ROOT / ".github/workflows/zk-exact-evaluator.yml").read_text()
-        jobs = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)",
-                               workflow.split("jobs:\n", 1)[1], re.M | re.S))
+        jobs = workflow_jobs(EXACT_WORKFLOW)
         for name, output, key in (
             ("exact-evaluator", "proof_required", "zk-exact-evaluator-risc0-3.0.6-rust-1.97.0"),
             ("guest-reproducibility", "required", "zk-guest-reproducibility-risc0-3.0.6-rust-1.97.0"),
@@ -251,8 +372,8 @@ class ExactEvaluatorSelection(unittest.TestCase):
                           if line.strip()], ["rustup show active-toolchain", 'if [ "$INSTALL_CLIPPY" = true ]; then',
                                              "rustup component add clippy", "fi"])
         self.assertEqual([line.strip() for line in steps[2].splitlines() if line.strip()], [
-            "uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2",
-            "with:", "key: ${{ inputs.cache-key }}", "workspaces: zk/sparql-evaluator",
+            "uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2",
+            "with:", "key: ${{ inputs.cache-key }}-2", "workspaces: zk/sparql-evaluator",
             "save-if: ${{ github.ref == 'refs/heads/main' }}",
         ])
         clippy_input = action.split("  clippy:\n", 1)[1].split("runs:\n", 1)[0]
@@ -261,7 +382,6 @@ class ExactEvaluatorSelection(unittest.TestCase):
             self.assertIn(".github/actions/zk-exact-setup/**",
                           trigger_paths(ROOT / ".github/workflows/zk-exact-evaluator.yml", event))
         self.assertTrue(selector.relevant_path(".github/actions/zk-exact-setup/action.yml"))
-        self.assertTrue(".github/actions/zk-exact-setup/action.yml".startswith(selector.PR_PREFIXES))
         lint = (ROOT / ".github/workflows/actionlint.yml").read_text()
         for event in ("pull_request", "push"):
             trigger = re.search(rf"^  {event}:\n(.*?)(?=^  \S|\Z)", lint, re.M | re.S)
@@ -290,8 +410,10 @@ class ExactEvaluatorSelection(unittest.TestCase):
         ]
         for event in ("push", "merge_group", "workflow_dispatch"):
             cases.append((event, "crates/sparq-engine/src/exec.rs", (True, True)))
-        for event in ("push", "merge_group"):
-            cases.append((event, "docs/design.md", (False, False)))
+        # A merge_group diff can still be proven inert. A push to main cannot: see
+        # execution_requirements, which runs it in full so a replaced batch loses nothing.
+        cases.append(("merge_group", "docs/design.md", (False, False)))
+        cases.append(("push", "docs/design.md", (True, True)))
         for event, paths, (required, proof) in cases:
             with self.subTest(event=event, paths=paths), tempfile.TemporaryDirectory() as tmp:
                 output = Path(tmp) / "output"
@@ -305,7 +427,8 @@ class ExactEvaluatorSelection(unittest.TestCase):
                     selector.main()
                 self.assertEqual(output.read_text(),
                                  f"required={str(required).lower()}\nproof_required={str(proof).lower()}\n")
-                self.assertEqual(run.call_count, 0 if event == "workflow_dispatch" else 2)
+                self.assertEqual(
+                    run.call_count, 0 if event in ("workflow_dispatch", "push") else 2)
 
     def test_uncertain_pull_request_requires_both_jobs(self):
         for outcome in (OSError(), subprocess.CalledProcessError(1, "git"),
@@ -319,9 +442,7 @@ class ExactEvaluatorSelection(unittest.TestCase):
             run.assert_not_called()
 
     def test_missing_or_invalid_classifier_outputs_fail_both_job_guards(self):
-        workflow = (ROOT / ".github/workflows/zk-exact-evaluator.yml").read_text()
-        jobs = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)",
-                               workflow.split("jobs:\n", 1)[1], re.M | re.S))
+        jobs = workflow_jobs(EXACT_WORKFLOW)
         for name in ("exact-evaluator", "guest-reproducibility"):
             steps = jobs[name].split("\n      - ")[1:]
             step = next(s for s in steps if s.startswith("name: Require explicit classification output\n"))
@@ -354,25 +475,73 @@ class ExactEvaluatorSelection(unittest.TestCase):
 
     def test_trigger_paths_filters_equal_the_classifier(self):
         # The push filter only spares a runner; it must never drop an input the classifier
-        # keeps. The pull_request filter is the narrower zk-only set, checked after merge.
+        # keeps. The pull_request leg runs the short guards job alone and classifies nothing,
+        # so its filter is the harness that job reads, and main's filter is a superset of it.
         workflow = ROOT / ".github/workflows/zk-exact-evaluator.yml"
-        self.assertEqual(trigger_paths(workflow, "push"),
-                         classifier_globs(selector.EXACT_PREFIXES, selector.EXACT_FILES))
-        self.assertEqual(trigger_paths(workflow, "pull_request"),
-                         classifier_globs(selector.PR_PREFIXES, selector.PR_FILES))
+        push = trigger_paths(workflow, "push")
+        self.assertEqual(push, classifier_globs(selector.EXACT_PREFIXES, selector.EXACT_FILES))
+        self.assertEqual(trigger_paths(workflow, "pull_request"), [
+            "zk/sparql-evaluator/**",
+            ".github/actions/zk-exact-setup/**",
+            ".github/workflows/zk-exact-evaluator.yml",
+            "bench/zk-bindings/**",
+            "scripts/ci_exact_evaluator_evidence.py",
+            "scripts/ci_exact_evaluator_paths.py",
+            "scripts/tests/_workflow_trigger_paths.py",
+            "scripts/tests/test_ci_exact_evaluator_evidence.py",
+            "scripts/tests/test_ci_exact_evaluator_paths.py",
+        ])
+        self.assertLessEqual(set(trigger_paths(workflow, "pull_request")), set(push))
         self.assertEqual(trigger_paths(workflow, "merge_group"), [])
 
-    def test_pull_request_inputs_cover_guest_dependency_crates(self):
-        self.assertLessEqual(set(selector.PR_PREFIXES), set(selector.EXACT_PREFIXES))
-        for path in selector.PR_FILES:
-            self.assertTrue(selector.relevant_path(path), path)
-            self.assertTrue((ROOT / path).is_file(), path)
-        for path in ("crates/sparq-engine/src/exec.rs", "crates/sparq-core/Cargo.toml",
-                     "crates/sparq-substrate/src/join.rs"):
-            self.assertTrue(path.startswith(selector.PR_PREFIXES), path)
-        for path in ("Cargo.lock", "Cargo.toml"):
-            self.assertFalse(path.startswith(selector.PR_PREFIXES) or path in selector.PR_FILES,
-                             path)
+    def test_the_guards_job_is_the_only_pull_request_leg(self):
+        jobs = workflow_jobs(EXACT_WORKFLOW)
+        self.assertEqual(
+            jobs["evaluator-guards"].split("    steps:\n", 1)[0].count("if:"), 1)
+        self.assertIn(
+            "    if: github.event_name == 'pull_request' && "
+            "github.event.pull_request.draft != true\n", jobs["evaluator-guards"])
+        for heavy in ("exact-evaluator", "guest-reproducibility"):
+            self.assertIn("    if: github.event_name != 'pull_request'\n", jobs[heavy])
+        # No toolchain, no cargo: the pull-request leg must stay seconds long.
+        self.assertNotIn("zk-exact-setup", jobs["evaluator-guards"])
+        self.assertNotIn("cargo ", jobs["evaluator-guards"])
+
+    def test_detached_proof_tests_cover_native_zkrdf_changes(self):
+        # Only the detached workspace exercises the full answer envelope budget, and
+        # a pull request runs proof-methods.yml only for its own tree, so the push filter
+        # is what covers a change to a crate it depends on.
+        answers = ROOT / "proof-methods/answers"
+        native = (answers / _manifest(answers)["dependencies"]["sparq-zkrdf"]["path"]).resolve()
+        workflow = ROOT / ".github/workflows/proof-methods.yml"
+        paths = trigger_paths(workflow, "push")
+        # A later exclusion can cancel either required inclusion.
+        self.assertEqual([path for path in paths if path.startswith("!")], [])
+        self.assertIn(f"{native.relative_to(ROOT).as_posix()}/**", paths)
+        self.assertIn("proof-methods/**", paths)
+
+    def test_engine_changes_on_main_run_the_mpc_input_tests(self):
+        paths = trigger_paths(ROOT / ".github/workflows/proof-methods.yml", "push")
+        closure = path_closure([ROOT / "proof-methods/mpc-input"])
+        for crate in ("crates/sparq-core", "crates/sparq-engine", "crates/sparq-substrate"):
+            self.assertIn((ROOT / crate).resolve(), closure)
+            self.assertIn(f"{crate}/**", paths)
+
+    def test_trigger_paths_never_returns_a_partial_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workflow = Path(tmp) / "workflow.yml"
+            prefix = ("on:\n  push:\n    paths:\n      - 'proof-methods/**'\n"
+                      "\n      # Keep reading after comments and blank lines.\n")
+            workflow.write_text(prefix + '      - "!proof-methods/subdir/**"  # excluded\n'
+                                "    branches:\n      - 'main'\n")
+            self.assertEqual(trigger_paths(workflow, "push"),
+                             ["proof-methods/**", "!proof-methods/subdir/**"])
+            workflow.write_text(prefix + "      - crates/sparq-zkrdf/**\n")
+            with self.assertRaisesRegex(ValueError, "unsupported push path entry"):
+                trigger_paths(workflow, "push")
+            workflow.write_text("on:\n  push:\n    paths: ['proof-methods/**']\n")
+            with self.assertRaisesRegex(ValueError, "unsupported push paths list"):
+                trigger_paths(workflow, "push")
 
     def test_every_execution_input_is_relevant(self):
         for path in EXACT_INPUTS:

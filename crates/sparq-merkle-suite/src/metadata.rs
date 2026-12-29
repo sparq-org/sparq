@@ -59,6 +59,13 @@ pub struct Metadata {
 }
 /// Extract metadata before issuance/verification. This helper alone does not verify a signature.
 pub fn from_configuration(configuration: &str, key: &sig::PublicKey) -> Result<Metadata, Error> {
+    from_configuration_with_key(configuration, key_cell(key)?)
+}
+/// Metadata for any suite member, given that member's verification-key cell.
+pub fn from_configuration_with_key(
+    configuration: &str,
+    key: p::TermCell,
+) -> Result<Metadata, Error> {
     let quads = oxttl::NQuadsParser::new()
         .for_slice(configuration.as_bytes())
         .collect::<Result<Vec<_>, _>>()
@@ -100,7 +107,6 @@ pub fn from_configuration(configuration: &str, key: &sig::PublicKey) -> Result<M
         .map(|t| p::term_cell(t, 0).map(|c| c.enc))
         .transpose()?
         .unwrap_or(Fr::from(0u64));
-    let key = key_cell(key)?;
     let created_enc = created
         .as_ref()
         .map(|t| p::term_cell(t, 0).map(|c| c.enc))

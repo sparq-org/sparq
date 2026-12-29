@@ -2,21 +2,12 @@
 //! The **selective-disclosure ingest seam** for `bbs-2023` / `ecdsa-sd-2023`
 //! (design `research/zk-configurable-commitment-design.md` §5.3).
 //!
-//! # What this is — a seam, NOT a verifier
-//! [`crate::vc_bridge`] verifies the *whole-credential* `rdfc` suites off-circuit
-//! because their primitives (Ed25519, ECDSA P-256/P-384) are in-repo. The
-//! selective-disclosure suites are the natural match for sparq's **per-leaf**
-//! disclosure model — a `bbs-2023` holder derives a proof over a *subset* of the
-//! issuer-signed statements, which is exactly the shape sparq commits to — but
-//! **a real BBS (or `ecdsa-sd-2023`) verifier is not in this repo, and this module
-//! does not implement one.**
-//!
-//! So this module is the **delegation boundary**: it names the two suites, gives a
-//! host a place to plug its own audited verifier in
-//! ([`SelectiveDisclosureVerifier`]), does the RDF-side work sparq *can* honestly
-//! do (RDFC10-canonicalise the disclosed subset, re-commit it, record provenance),
-//! and **fails closed to a reject when no verifier is supplied**
-//! ([`UnavailableSdVerifier`], the default).
+//! # Delegating selective disclosure
+//! [`crate::vc_bridge`] verifies whole credentials off circuit. This module
+//! delegates the derived proof check to a host [`SelectiveDisclosureVerifier`].
+//! The detached `sparq-zk-answers` crate provides externally unaudited
+//! implementations for baseline BBS and P-256 ECDSA. The default
+//! [`UnavailableSdVerifier`] rejects both suites.
 //!
 //! ```text
 //! derived (disclosed-subset) VC under bbs-2023 / ecdsa-sd-2023
@@ -30,7 +21,7 @@
 //! ```
 //!
 //! # Honest scope boundary (load-bearing — read before claiming anything)
-//! - **sparq asserts NO selective-disclosure soundness.** It performs no BBS pairing
+//! - **This bridge asserts NO selective-disclosure soundness.** It performs no BBS pairing
 //!   check, no `ecdsa-sd-2023` base/derived-proof check, and no verification that
 //!   the disclosed subset is genuinely a subset of an issuer-signed statement set.
 //!   That property comes **entirely** from the host verifier plugged into
@@ -38,7 +29,7 @@
 //!   *that verifier* returned success, and nothing more. It carries
 //!   [`IngestedSdCredential::verifier_id`] precisely so the attribution is not lost.
 //! - **Unlinkability / holder privacy is NOT claimed** either. The SD suites'
-//!   unlinkability is a property of the derived proof, which sparq never inspects;
+//!   unlinkability is a property of the derived proof, which this module never inspects;
 //!   re-committing the disclosed subset under `C(G)` neither preserves nor
 //!   establishes it.
 //! - **Fail-closed by construction.** With the default [`UnavailableSdVerifier`] —
@@ -59,7 +50,7 @@
 //!
 //! OPT-IN: behind the same OFF-by-default `vc-bridge` cargo feature as the rest of
 //! the bridge. LEAN: this module adds **no** dependency — the delegation boundary
-//! is a trait, so the BBS/SD crypto stays outside sparq entirely.
+//! is a trait, so the BBS/SD crypto stays outside this crate.
 
 use crate::commit::{commit_triples, GraphCommitment};
 use crate::field::Fr;
@@ -135,27 +126,21 @@ pub struct SdPresentation<'a> {
 }
 
 impl SdPresentation<'_> {
-    /// RDFC10-canonicalise the presentation's two graphs and return their canonical
-    /// N-Quads as `(proof_config, disclosed_credential)` — the same pair, in the
-    /// same order, that [`crate::vc_bridge`] digests for the `rdfc` suites, because
-    /// the SD suites canonicalise identically before their own hashing.
-    ///
-    /// Offered so a host verifier can reuse sparq's RDFC10 implementation instead
-    /// of bringing a second one (a mismatch between the two would silently change
-    /// the bytes the proof covers). This is the **canonicalization step only** —
-    /// it performs, and implies, no selective-disclosure cryptography.
+    /// Return `(proof_config, disclosed_credential)` as canonical N-Quads
+    /// using the bridge's default SHA-256 serialization. Each verifier must
+    /// apply its suite's own transformation and hashing rules to the RDF.
     pub fn canonical_nquads(&self) -> Result<(String, String), VcBridgeError> {
         crate::vc_bridge::canonical_nquads(self.disclosed_credential, self.proof_config)
     }
 }
 
-/// The **seam**: a host-supplied verifier for the selective-disclosure suites.
+/// A host-supplied verifier for selective disclosure.
 ///
-/// sparq ships **no** implementation of this trait that can return success — the
-/// only one in-repo is [`UnavailableSdVerifier`], which always rejects. A host that
-/// wants `bbs-2023` / `ecdsa-sd-2023` ingest brings its own audited verifier and
-/// owns the resulting soundness claim; sparq's part is the RDF canonicalization,
-/// the re-commitment, and the provenance record.
+/// The detached `sparq-zk-answers` crate provides the externally unaudited
+/// `sparq_zk_answers::sd::EcdsaSd2023` and `sparq_zk_answers::sd::Bbs2023`
+/// adapters. Configure a verifier for the requested suite when calling
+/// [`verify_disclosed_proof`] or [`ingest_disclosed_vc`]. The default
+/// [`UnavailableSdVerifier`] rejects both suites.
 ///
 /// Object-safe on purpose: hosts keep these in a registry keyed by suite and pass
 /// `&dyn SelectiveDisclosureVerifier` into [`ingest_disclosed_vc`].
@@ -176,21 +161,15 @@ pub trait SelectiveDisclosureVerifier {
     /// on that basis and on no other.
     ///
     /// Returns the verifier's own verbatim reason on rejection, which the seam
-    /// surfaces as [`VcBridgeError::SelectiveDisclosureRejected`]. The reason is a
-    /// plain `String` rather than a [`VcBridgeError`] so a delegated rejection can
-    /// never be mistaken for one of sparq's own in-repo verification outcomes.
+    /// surfaces as [`VcBridgeError::SelectiveDisclosureRejected`].
     fn verify_derived_proof(&self, presentation: &SdPresentation<'_>) -> Result<(), String>;
 }
 
-/// The **default, always-rejecting** verifier — sparq's honest answer when no host
-/// verifier is plugged in.
+/// Default verifier for calls without a configured selective-disclosure adapter.
 ///
-/// [`SelectiveDisclosureVerifier::supports`] is `false` for every suite and
-/// [`SelectiveDisclosureVerifier::verify_derived_proof`] always returns `Err`, so
-/// an SD credential ingested against this verifier is rejected twice over and no
-/// commitment is produced. Use it wherever a `&dyn SelectiveDisclosureVerifier` is
-/// required but the deployment has no SD support: the result is a clear
-/// [`VcBridgeError::SelectiveDisclosureUnavailable`] rather than a silent accept.
+/// [`SelectiveDisclosureVerifier::supports`] returns `false` for every suite.
+/// Ingest returns [`VcBridgeError::SelectiveDisclosureUnavailable`] before
+/// creating a commitment. Direct verification also returns an error.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UnavailableSdVerifier;
 
@@ -203,8 +182,11 @@ impl SelectiveDisclosureVerifier for UnavailableSdVerifier {
         false
     }
 
-    fn verify_derived_proof(&self, _presentation: &SdPresentation<'_>) -> Result<(), String> {
-        Err("sparq implements no selective-disclosure verifier (sq-u5y1f); supply one".to_string())
+    fn verify_derived_proof(&self, presentation: &SdPresentation<'_>) -> Result<(), String> {
+        Err(
+            VcBridgeError::SelectiveDisclosureUnavailable(presentation.suite.token().into())
+                .to_string(),
+        )
     }
 }
 
@@ -456,10 +438,31 @@ mod tests {
 
     // --- fail-closed: no verifier, no commitment ----------------------------------
 
-    /// THE load-bearing invariant of this seam: with sparq's own (only) in-repo
-    /// verifier, an SD credential CANNOT be ingested. If `UnavailableSdVerifier`
-    /// ever started accepting — or if `ingest_disclosed_vc` committed before
-    /// delegating — this goes red.
+    #[test]
+    fn unavailable_verifier_reports_the_unconfigured_suite() {
+        let cred = disclosed();
+        for suite in [SdCryptosuite::Bbs2023, SdCryptosuite::EcdsaSd2023] {
+            let cfg = proof_config(suite);
+            let p = presentation(suite, &cred, &cfg, &[1; 80], &[2; 96]);
+            let expected = format!(
+                "no selective-disclosure verifier configured for {} on this call",
+                suite.token()
+            );
+            assert!(!UnavailableSdVerifier.supports(suite));
+            assert_eq!(
+                UnavailableSdVerifier.verify_derived_proof(&p).unwrap_err(),
+                expected
+            );
+            assert_eq!(
+                verify_disclosed_proof(&p, &UnavailableSdVerifier)
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+        }
+    }
+
+    /// Default rejection must precede commitment creation.
     #[test]
     fn without_a_host_verifier_nothing_is_ingested() {
         let cred = disclosed();

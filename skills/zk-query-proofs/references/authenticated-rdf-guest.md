@@ -1,7 +1,7 @@
-<!-- zkp-14.5: usage reference for the separate V6 guest and low-level host API. -->
-# Issuer-authenticated RDF: separate V6 guest and host API
+<!-- zkp-14.5: usage reference for the separate V5 guest and low-level host API. -->
+# Issuer-authenticated RDF: separate V5 guest and host API
 
-**Built and directly executed; one genuine receipt, through the adapter.** At
+**Evidence for the earlier V5 image.** At
 source `42d13fed`, an independently audited scoped gate built both guests,
 passed the native host tests and executed the V5 guest directly, without
 proving; see [recorded evidence](#recorded-evidence). The one low-level
@@ -14,10 +14,15 @@ The low-level driver has no receipt. It is experimental, research grade, not yet
 sound and not externally audited (`sq-qhy4` is open).
 <!-- privacy-claims-allow: direct execution plus one adapter-driven synthetic receipt; unaudited, sq-qhy4 open -->
 
-The current guest runs the [V6 model](authenticated-rdf-model.md). The low-level API
-and the [vcq adapter](vcq-authenticated-rdf-adapter.md) require V6 requests
-and journals for the graph-capable relation. The historical evidence above
-and below pertains to V5.
+The guest executes the V5 relation described in the
+[native model reference](authenticated-rdf-model.md). This slice adds a guest
+image that runs it and a low-level host API; this slice itself adds no generic
+`QueryMethod` adapter. The separate generic
+[V5 vcq adapter](vcq-authenticated-rdf-adapter.md) (host feature
+`vcq-authenticated`) builds on this API. It has passed a scoped native gate
+and one genuine case, `select-bag-verifier-agreed`; its other five tuples and
+its row-bound case have not run. The research registry lists
+`method:risc0-authenticated-rdf` version 5 with `adapter_available: false`.
 
 ## Features and images
 
@@ -25,9 +30,9 @@ and below pertains to V5.
 |---|---|---|
 | `sparq-proved-evaluator-methods` | `authenticated-rdf` (off) | Also builds `methods/guest-authrdf` (package `sparq-authrdf-guest`) and generates `SPARQ_AUTHRDF_GUEST_ELF` / `SPARQ_AUTHRDF_GUEST_ID` in their own `authrdf_methods.rs` |
 | `sparq-proved-evaluator` (host) | `authenticated-rdf` (off) | Enables the model and methods features, the `authenticated_rdf` module, `embedded_authrdf_artifact()`, `embedded_authrdf_pin()` and the `export_authrdf_guest` example |
-| `sparq-proved-evaluator-methods` and host | `phase-cycles` (off) | Also builds a measurement image, `SPARQ_AUTHRDF_PHASES_GUEST_ELF`, whose guest writes the cycle count at each `model::authenticated_rdf::Phase` boundary to stdout. It is never the accepted image; the production V6 image is built without it |
+| `sparq-proved-evaluator-methods` and host | `phase-cycles` (off) | Also builds a measurement image, `SPARQ_AUTHRDF_PHASES_GUEST_ELF`, whose guest writes the cycle count at each `model::authenticated_rdf::Phase` boundary to stdout. It is never the accepted image; the production V5 image is built without it |
 
-The V6 guest is an independent Cargo workspace with its own manifest and its
+The V5 guest is an independent Cargo workspace with its own manifest and its
 own lock. It uses the model features `graph-results` and `authenticated-rdf`,
 and the same exact SDK version, vendored patches and release profile as the
 exact guest. The build writes it to its own target subdirectory,
@@ -41,7 +46,7 @@ constant names in source. Enabling the feature adds a second image and a second
 generated file; it never replaces or shares the first. The generated files embed
 the absolute `OUT_DIR` artifact path, so their text varies between builds. At
 `42d13fed` the exact guest's bytes and image ID were the same with the feature
-off and on, and the historical V5 guest's differed from both. Built from the same absolute
+off and on, and the V5 guest's differed from both. Built from the same absolute
 path, the exact guest's bytes at `8322a6ff` (before this slice) and `6bf6314a`
 were identical. An earlier comparison across differing build paths failed and
 is retained, so reproducibility from an arbitrary path is not established.
@@ -50,59 +55,68 @@ Direct execution observed each image rejecting the other's input.
 `methods/build.rs` reruns when any image source input changes. For both images
 that is the root manifest, `sparq-canon`, `sparq-core`, `sparq-engine`,
 `sparq-substrate`, `vendor/spargebra`, the four patched SDK crates, the model
-and the exact guest workspace. With the feature it also watches
-`methods/guest-authrdf`. `package.metadata.risc0.methods` lists both guest
-directories; only this `build.rs` builds them.
+and the exact guest workspace. The model includes the pinned VC v2 context.
+With the feature it also watches `methods/guest-authrdf`, `sparq-zkrdf`
+and the shared [P-256](../../../crates/sparq-vc/src/ecdsa.rs)
+and [ML-DSA-44](../../../crates/sparq-vc/src/mldsa.rs) verifiers. Rebuild and
+review the V5 pin when any of these inputs change.
 
-`methods/guest-authrdf/Cargo.lock` is committed, taken from an independently
-reviewed real Cargo resolution (SHA-256
-`c40877fd9d0f354a2ebca562a393a257590bf42dea47f654989c081ec0ac2df4`). The
-`--locked` child build uses it; nothing falls back to an unlocked build. The
-detached workspace lock is committed the same way.
+The child build uses the committed `methods/guest-authrdf/Cargo.lock` with
+`--locked`. Its SHA-256 at `b3b9df58e` is
+`f8e7504c672b614fd2310cb08e57058269794f62a68c22ac905115d1956b5b71`.
+The earlier digest
+`c40877fd9d0f354a2ebca562a393a257590bf42dea47f654989c081ec0ac2df4`
+belongs to `6bf6314a`. Use the lock and image pin for the revision being tested.
 
 ## Guest
 
-The guest reads at most `authenticated_rdf::MAX_WITNESS_BYTES` raw bytes, a
-bound derived from the model's V6 constants, before any typed deserialization.
+Before typed deserialization the guest bounds the raw input by the larger of
+`MAX_WITNESS_BYTES` and `MAX_SD_WITNESS_BYTES`.
 It requires word-aligned input whose first word is `authenticated_rdf::VERSION`
-(6), so earlier request revisions abort. It then deserializes one
-`authenticated_rdf::Witness` and requires the SDK re-encoding to equal the input
+(5), so V1–V3 inputs abort. It then deserializes one
+`authenticated_rdf::Witness`, checks `Cryptosuite::max_witness_bytes()` for
+the decoded policy and requires the SDK re-encoding to equal the input
 exactly. Trailing words, nonzero string padding and narrowing aliases therefore
 abort. It runs `authenticated_rdf::evaluate` and commits its `Journal`. Any
 rejection aborts with `bounded authenticated-RDF relation rejected`, and no
 journal is produced.
 
-Credential parsing, RDFC-1.0 canonicalization, table checks, strict Ed25519
-verification, the agreed-commitment comparison and V3 evaluation all run inside
-the guest. The host supplies no precomputed dataset, journal or verdict.
+The guest parses credentials, canonicalizes RDF, checks the key table, compares
+the agreed commitment and runs the V3 evaluator. In hidden mode it verifies
+Ed25519, ML-DSA-44, P-256 or BBS signatures. The host supplies no precomputed dataset,
+journal or verdict.
 
-Proving uses the exact APIs' prover-local limits (`1 << 25` session cycles,
-`2^20` segments). The valid synthetic V6 witnesses of the direct execution
-tests fit that ceiling. That does not show every valid witness fits; exceeding
-it produces no presentation.
+Proving and direct guest tests use the host's `authenticated_rdf::session_limit(suite)`.
+The two selective suites have separate bounded budgets for signature checks
+and pairings. All other suites use the original ceiling. Exceeding the limit
+produces no presentation.
 
 ## Host API (`sparq_proved_evaluator::authenticated_rdf`)
 
 | Item | Purpose |
 |---|---|
-| `prove_with_artifact(&Witness, r0vm, &AcceptedGuest)` | Proves with an explicitly supplied local `r0vm` and an independently accepted V6 guest; returns an already verified and request-bound `Presentation` without consuming a nonce |
+| `prove_with_artifact(&Witness, r0vm, &AcceptedGuest)` | Proves with an explicitly supplied local `r0vm` and an independently accepted V5 guest; returns an already verified and request-bound `Presentation` without consuming a nonce |
 | `verify_with_artifact(&Presentation, &Request, &mut impl Nonces, &AcceptedGuest)` | Verifies against the verifier's own `Request`, then consumes its nonce once |
 | `verify_revealed_with_artifact(&Presentation, &Request, &[Vec<u8>], &mut impl Nonces, &AcceptedGuest)` | Revealed mode only: as `verify_with_artifact`, and also checks one presented issuer signature per journal `signed_messages` entry before consuming the nonce |
-| `embedded_authrdf_artifact()`, `embedded_authrdf_pin()` | The locally built V6 image and its pin, for release review; operators must approve the pin |
+| `embedded_authrdf_artifact()`, `embedded_authrdf_pin()` | The locally built V5 image and its pin, for release review; operators must approve the pin |
 
 There is no embedded-default `prove` or `verify`. Load the guest with
 `AcceptedGuest::from_artifact(bytes, &pin)` from a deployment-approved pin,
 exported with:
 
 ```sh
-cargo run --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator \
+RISC0_BUILD_LOCKED=1 cargo run --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator \
   --features authenticated-rdf --example export_authrdf_guest -- /abs/NEW_DIRECTORY
 ```
 
 As with `export_guest`, the directory must not exist; the example writes
-`guest.bin` and `pin.json`. It refuses to export when the V6 digest or image ID
+`guest.bin` and `pin.json`. It refuses to export when the V5 digest or image ID
 equals the exact guest's, since both exports share that file layout. Keep the
-two exports in separately named directories.
+two exports in separately named directories. Both guests compile the shared
+graph encoder, including Appendix A literal escaping. After changing that encoder,
+review both images and refresh the [answer demo fixture](../../../zk/sparql-evaluator/fixtures/answers-authrdf-pin.json)
+from the V5 export. The [recorded evidence](#recorded-evidence) applies to
+the guest images named there.
 
 `prove_with_artifact` first runs `validate_request` and `dataset_commitment`
 natively, only so that invalid input fails before proving. Nothing relies on
@@ -111,11 +125,11 @@ and verifies the receipt before returning.
 
 `verify_with_artifact` performs these steps in order:
 
-1. Validate the expected V6 request.
+1. Validate the expected V5 request.
 2. Require `InnerReceipt::Succinct` and verify it with dev mode disabled against
    the accepted image ID. The SDK's claim check requires `Halted(0)`.
-3. Decode the V6 journal and run `bind_journal`. This checks the version, the
-   request digest (query, V3 policy, key table, suite and mapping profile,
+3. Decode the V5 journal and run `bind_journal`. This checks the version,
+   suite name, request digest (query, V3 policy, key table, suite and mapping profile,
    authority and nonce) and the authority: the agreed commitment with
    `VerifierAgreedAuthenticated`, or `HolderSelectedAuthenticated`.
 4. Only then call `Nonces::consume` once.
@@ -128,9 +142,21 @@ for the vcq adapter. No public API exposes it.
 
 `Policy::cryptosuite` selects one suite for every credential of a request; set
 it with `Policy::with_cryptosuite`. The suite profile is framed into the policy
-digest.
+digest. All RDFC suites hash Appendix A bytes for the signature, including
+escapes for U+FFFE and U+FFFF in literals. The [V5 model](authenticated-rdf-model.md#relation)
+retains the original commitment and query mapping.
 
 - `EddsaRdfc2022` (the default): W3C `eddsa-rdfc-2022`, as described above.
+- `Mldsa44Rdfc2024` accepts a raw ML-DSA-44 public key. In hidden mode
+  the guest checks the entire 2420-byte signature on the configuration and
+  document digest pair. The journal names the expected suite and must match
+  the verifier policy. Approve a fresh guest pin before use.
+- `VcJwtEs256` authenticates a compact JWS before offline VC v2 expansion.
+  `EcdsaSd2023` and `Bbs2023` verify base proofs with the issuer mandatory.
+  These suites require hidden mode. See the [input formats](authenticated-rdf-model.md).
+- `EcdsaRdfc2019` accepts P-256 in hidden or revealed mode with a compressed SEC1 key
+  (33 bytes, prefix `02` or `03`). ECDSA with SHA-256 covers the concatenated
+  SHA-256 hashes of the canonical proof configuration and document.
 - `EddsaSha256Merkle2026`: the `eddsa-sha256-merkle-2026` suite specified in
   `site/specs/zk-merkle-cryptosuite.typ`. The issuer signs a salted SHA-256
   Merkle root over typed quad leaves. Each literal leaf carries an
@@ -142,22 +168,21 @@ digest.
   message and comparison-key functions, plus `issue` for issuers and test harnesses.
   Fixed vectors are in `model/tests/merkle_suite.rs` and the spec.
 
-The vcq adapter accepts only `EddsaRdfc2022` in hidden mode. The paper's
+The vcq adapter accepts `EddsaRdfc2022` or `Mldsa44Rdfc2024` in hidden mode. The paper's
 canonical query set Q1–Q5 is in `fixtures/paper/`. A host test runs it over the
-payment credential under both suites and both modes.
+payment credential under both Ed25519 suites and both modes.
 
 ## Signature modes
 
-`Policy::signature_mode` selects what the proof hides. The names match the
-`signatureModes` request member and `signatureMode` presentation member of the
-ZK SPARQL answers spec (`site/specs/zksparql-answers.typ`).
+`Policy::signature_mode` selects what the proof hides. The ZK SPARQL answers
+spec (`site/specs/zksparql-answers.typ`) uses `signatureMode` in both documents.
+Its value is a list of one or more accepted mode IRIs in the request and a
+single IRI from that list in the presentation.
 
-- `Hidden` (the default, and the only mode before this field existed): each
-  witness credential carries its 64-byte Ed25519 signature, and the guest
-  verifies it. The proof shows knowledge of a valid issuer signature, and the
-  journal's `signed_messages` is empty.
-- `Revealed`: witness credentials carry an empty signature, and the guest
-  verifies none. For each credential the guest still canonicalizes, hashes and
+- In `Hidden` mode (the default), the guest verifies the issuer proof in each witness credential. The journal's
+  `signed_messages` is empty.
+- In `Revealed` mode (Ed25519, P-256 RDFC or ML-DSA-44), witness credentials carry an empty
+  signature and the guest verifies none. For each credential the guest still canonicalizes, hashes and
   checks the table. It commits a `SignedMessage { verification_method, message }`
   in credential order (by document hash, or by the salted message for the
   Merkle suite), where `message` is SHA-256(canonical proof config) ||
@@ -192,8 +217,8 @@ salt.
 ## Query coverage and measurement
 
 `host/examples/paper_sweep.rs` (feature `authenticated-rdf`) issues synthetic
-credentials under both cryptosuites, presents them in both signature modes and
-runs a query set through the accepted V6 image. `--set main` runs the paper's
+credentials under both Ed25519 suites, presents them in both signature modes and
+runs a query set through the accepted V5 image. `--set main` runs the paper's
 queries in `fixtures/paper/*.rq` over the payment credential; `--set sweep` runs
 the feature cases in `fixtures/paper/sweep.json`. `--execute` runs the RISC Zero
 executor and records cycles, segments and journal and witness sizes; `--prove N`
@@ -222,20 +247,23 @@ comparable. No warm-up or automatic first-sample removal is performed; initial
 samples may be cold. Timed inputs and outputs use `std::hint::black_box`.
 
 `zk/sparql-evaluator/coverage-authenticated-rdf.json` is generated from those
-records by `scripts/authenticated_rdf_coverage.py`. The retained manifest
-describes historical V5 executions. Regeneration requires one artifact digest
-across both input files. V6 executor records carry the relation revision from
-the request and from each successful guest journal.
+records by `scripts/authenticated_rdf_coverage.py`. Each feature records whether
+the guest executed the case or aborted with an admission error, with credential
+data that contains a blank node and, where it differs, without one. Blank nodes
+in credential data are supported. `FILTER EXISTS` and `FILTER NOT EXISTS` are
+admitted only when no presented credential contains a blank node. The
+credentials form the default graph and there are no named graphs, so `GRAPH`
+matches nothing and `FROM` selects an empty default graph. `SERVICE`, `BNODE()`,
+`NOW()`, `RAND()`, nested `EXISTS`, triple terms and custom functions are
+rejected. The manifest records executions, not proofs.
 
-`GRAPH ?g` ranges over the request-scoped credential graphs and the reserved
-issuer graph. A correlated `EXISTS` or `NOT EXISTS` body can use `GRAPH` with
-scoped term identity, including for synthetic graph names. V6 excludes
-`MINUS` inside `EXISTS` when the query uses `GRAPH`. For default-only queries,
-the existing `EXISTS` restriction still applies to documents with blank nodes.
-The guest rejects `FROM`, `FROM NAMED`, `DESCRIBE`, `SERVICE`, `BNODE()`,
-`NOW()`, `RAND()`, nested `EXISTS`, triple terms and unsupported custom functions.
-The host preflight and public `authenticated_rdf::query_shape` classifier apply
-the shared static query rules before proving or verifying.
+The low-level host also supports the opt-in `Mapping::VerifiedIssuerGraphs`
+[credential mapping](authenticated-rdf-model.md#relation) with `GRAPH`.
+The host rejects `GRAPH` under the default mapping. It always rejects
+`DESCRIBE`, `FROM`, and `FROM NAMED` through
+`authenticated_rdf::check_query_profile` before proving and in both verification
+paths. The host check covers nested graph patterns, including patterns inside
+expressions.
 
 A receipt shows that the pinned evaluator produced the journal's result. Where
 SPARQL 1.1 leaves a choice open, the result is the evaluator's choice, and no
@@ -286,13 +314,21 @@ other issuer and method appear nowhere in the signed inputs.
   - wrong or differently salted anchors, zero salt, no credentials and a
     duplicate credential;
   - a V3 version word, trailing, truncated, padded, narrowed, unframed input,
-    input one word above `MAX_WITNESS_BYTES`, and a complete V3 witness.
+    input one word above the raw input ceiling, and a complete V3 witness.
 
   The corruptions first assert the SDK layout they rely on: version word, query
   length and zero-padded packing, and the salt as the final 32 words. The exact
-  guest must still execute V3 and must abort with its own exact message on V6
+  guest must still execute V3 and must abort with its own exact message on V5
   input. Any other executor failure, including a session-limit error, fails the
-  test.
+  test. `actual_authrdf_guest_checks_mldsa44_inside_the_image` runs the Solid
+  insurance query with hidden ML-DSA-44 signatures, then checks guest rejection
+  of a changed credential and a changed signature. It creates no receipt.
+- **Solid insurance receipt** (`mldsa44_solid_succinct_receipt` in
+  `host/tests/authenticated_rdf_genuine.rs`, ignored). Select this test by
+  exact name with the job and executable settings below. It uses the approved
+  guest and a nonce derived from the job seed. It verifies the succinct receipt
+  and checks replay, key substitution and journal changes. It is separate from
+  the archived cases and the CI executor target.
 - **Genuine receipts** (`genuine_authrdf_receipts_verify_declared_cases_and_reject_controls`
   in `host/tests/authenticated_rdf_genuine.rs`, ignored). Six cases are defined:
   SELECT (bag), ASK (true under agreed, false under holder) and CONSTRUCT, each
@@ -309,10 +345,10 @@ other issuer and method appear nowhere in the signed inputs.
   - an altered journal result or flipped journal byte;
   - the exact guest's image or a fake receipt.
 
-  The V3 API on the same receipt and V6 image, with a valid V3 request, must
+  The V3 API on the same receipt and V5 image, with a valid V3 request, must
   also be rejected with zero nonce calls. Either `V3 journal decoding rejected`
   or `independent V3 request binding rejected` is correct, depending on whether
-  the SDK decodes the V6 journal words as V3; the observed one is recorded. A
+  the SDK decodes the V5 journal words as V3; the observed one is recorded. A
   replay on the used store must fail after two calls. A broken store's error
   must propagate after one call.
 
@@ -349,7 +385,7 @@ reject; no v1 job was deployed):
 | Field | Meaning |
 |---|---|
 | `schema` | Exactly `sparq.authrdf-genuine-proof.test-job.v2` |
-| `guest`, `pin` | Approved V6 guest artifact and its `ArtifactPin` |
+| `guest`, `pin` | Approved V5 guest artifact and its `ArtifactPin` |
 | `exact_guest`, `exact_pin` | Approved exact V1–V3 guest and pin, used only for cross-image controls; the pins must differ |
 | `cases` | Required list of 1–6 distinct case IDs from the table below, proved in the listed order |
 | `challenge_seed32` | 64 hex characters, nonzero; a fresh public synthetic seed per job. Each nonce is SHA-256 over `sparq:authrdf-genuine-test:nonce:v1\0` ‖ seed ‖ u64-be label length ‖ case label |
@@ -398,9 +434,9 @@ Evidence (all files `create_new`, owner-only on Unix, never removed):
 - Each case directory holds `request.json` and `started.json`, written before
   proving, and `presentation.json`, written straight after proving. After every
   assertion it also holds `record.json`. The record names the guest package and
-  has the exact typed request, the approved V6 pin, the artifact, request,
+  has the exact typed request, the approved V5 pin, the artifact, request,
   receipt and journal SHA-256 digests, the complete receipt, status and
-  controls. It is written only after the receipt is re-verified against that V6
+  controls. It is written only after the receipt is re-verified against that V5
   pin, never against the embedded exact-guest pin.
 - `summary.json` is written last. It records `declared_cases`,
   `completed_cases`, `all_defined_cases_run` (true only when all six ran) and
@@ -411,19 +447,19 @@ This helper is `support/authenticated_rdf_evidence.rs`; the existing
 
 ## Repository gates
 
-The V6 guest workspace and its lock are registered in the dependency gates
+The V5 guest workspace and its lock are registered in the dependency gates
 (`scripts/rust-dependency-graphs.py`, a fourth graph) and SBOM supplier
 classification (`scripts/sbom-normalize.jq`). The exact-evaluator campaign
-(`scripts/ci_exact_evaluator_evidence.py`) rebuilds the V6 guest's local
-packages in its own target. It exports and later re-confirms the V6 artifact in
+(`scripts/ci_exact_evaluator_evidence.py`) rebuilds the V5 guest's local
+packages in its own target. It exports and later re-confirms the V5 artifact in
 `authrdf-artifact`, separate from the exact `artifact`. It records both pins
 under `guest_artifact_pins`, keyed by guest package, and requires them to be
-distinct. It also runs the V6 native model and host gates and a V6 lint; those
-steps execute no V6 guest. The later zkp-14.6 campaign commands add direct V6
+distinct. It also runs the V5 native model and host gates and a V5 lint; those
+steps execute no V5 guest. The later zkp-14.6 campaign commands add direct V5
 guest execution without proving (see [campaign evidence](evaluator-evidence.md)).
-The campaign creates no V6 receipt. Every one of these gates fails closed without
+The campaign creates no V5 receipt. Every one of these gates fails closed without
 `methods/guest-authrdf/Cargo.lock`, which is committed. No completed campaign
-run with these V6 steps is recorded; the scoped gate below is not a campaign
+run with these V5 steps is recorded; the scoped gate below is not a campaign
 record.
 
 ## Recorded evidence
