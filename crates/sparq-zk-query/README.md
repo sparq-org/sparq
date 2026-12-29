@@ -89,9 +89,7 @@ For listed bearer issuers use the Rust Noir compiler with `OpeningProfile::Ecdsa
 Supply `ecdsa::Credential` with RDFC-1.0 Appendix A default-graph N-Quads, canonical single assertion proof configuration (optional `created` as XSD 1.1 dateTimeStamp, with `Z` or an offset, up to 32 bytes, preserving fractional seconds), raw P-256 signature and compressed SEC1 key. The circuit consumes every sorted line into the usual term cells and checks the issuer, verification method and key against the trust tree. It computes SHA-256(config) followed by SHA-256(document). ECDSA verifies the SHA-256 digest of that concatenation. Revealed mode exposes both unsalted hashes, so a verifier can test guesses.
 Exact capacities include final line feeds. Document and config bounds are 1–16384 and 1–1024 bytes respectively. Each has a named capacity refusal. This profile uses issuer authorization alone.
 
-`new_authenticated_with_envelope` stores typed policy properties and uses
-`envelope_policy::derive` for admission and verifier reconstruction. Time values
-are Unix epoch milliseconds. Present-empty holder issuer lists are refused.
+`new_authenticated_with_envelope` stores typed policy properties and uses `envelope_policy::derive` for admission and verifier reconstruction. Time values are Unix epoch milliseconds. Present-empty holder issuer lists are refused.
 The existing `new_authenticated_with_policy` accepts verifier-stored policy words.
 Generated programs use the canonical issuer and envelope consumers. `prove_with_envelope`
 adds private holder signatures and status paths; `prove` uses empty private evidence.
@@ -100,12 +98,10 @@ Leave status lists empty when disabled. Each opening binds its graph and verifie
 
 The agreement ratchet compares native and WebAssembly bytecode and keys for passing plans.
 Run `cargo test -p sparq-zk-query --test coverage -- --include-ignored` for the live corpus.
-`SPARQ_NOIR_QUERY_PROOF_PROFILE` selects `full` (default) or `smoke` for the
-native proof sweep. Hosted CI runs small authenticated and operator controls.
+`SPARQ_NOIR_QUERY_PROOF_PROFILE` selects `full` (default) or `smoke` for the native proof sweep. Hosted CI runs small authenticated and operator controls.
 CI checks agreement on a representative selection of the passing plans after merges.
 Workflow dispatch with `full_query_proofs` runs the complete core, corpus, agreement and proof sweep in shards.
-`SPARQ_NOIR_QUERY_EVIDENCE`, unset by default, accepts an external JSONL output path
-for native proof-test plans and measurements. Keep the output outside the repository.
+`SPARQ_NOIR_QUERY_EVIDENCE`, unset by default, accepts an external JSONL output path for native proof-test plans and measurements. Keep the output outside the repository.
 
 A complete answer covers the opened dataset. The holder chooses it unless the verifier supplies an agreed commitment.
 `Compiler::with_bucket_policy` replaces the Node catalogue default. A policy miss returns `Error::RowBucketsNotAllowed` before proving.
