@@ -1,0 +1,15 @@
+[[benchmark]]
+id          = "facets"
+crates      = ["sparq-introspect"]
+name        = "Facet counts against the same counts in SPARQL"
+category    = "query"
+measures    = "median time of sparq_introspect::facets, of one GROUP BY query for each distribution, and of one query for all counts, after a check that the answers are the same"
+invoke      = "cargo run -p sparq-introspect --release --example facet_bench"
+source      = "crates/sparq-introspect/examples/facet_bench.rs"
+dataset     = "generated, six properties for each subject; --subjects sets the size"
+quiet_box_sensitive = true
+pinning     = "the generator has no random part"
+records_to  = "stdout"
+status      = "ok"
+# An internal comparison of two ways into the same engine.
+featured    = false

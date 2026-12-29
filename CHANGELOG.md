@@ -78,6 +78,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **sparq-introspect:** `facets`, and with it `POST /facets` and the MCP tool, counts a whole
+  graph from the POS index, and builds the text only of values that can be among the most
+  frequent. The benchmark now compares it with the same counts in SPARQL (#2708).
 - **Workspace Rust callers** now use `p256` 0.14. The JOSE, SAML and SSI helpers
   in `sparq-lws-authn` and its suites use `p256::PublicKey`. The ECDSA helpers in
   `sparq-vc` and `sparq-zk-answers` use `p256::ecdsa::VerifyingKey` and

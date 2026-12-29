@@ -4,11 +4,16 @@
 
 ## Evidence now available
 
-`crates/sparq-introspect/examples/facet_bench.rs` provides the sparq-only,
-self-relative facet row. It exercises unfiltered, class-filtered, value-filtered,
-combined-filter, selected-predicate, and bounded-distribution scenarios. An independent
-full-scan grouping loop is the oracle; exact `FacetResponse` equality gates all timing
-output.
+`crates/sparq-introspect/examples/facet_bench.rs` compares `facets` with the same counts
+in SPARQL, asked as one query for each distribution and as one query for everything. The
+scenarios have no filter, a large class, a small class, several filters, few subjects and
+selected properties. A scenario is timed only after the answers were found to be equal.
+`tests/facets_reference.rs` compares `facets` with counting every triple by hand.
+
+The first run showed that `facets` lost against SPARQL without a filter. It counted every
+value in a hash table and built the text of each one, only to keep the most frequent. It
+now counts neighbours in the POS index and builds a text only for a value that can still
+be among the most frequent.
 
 The generated dataset and scenarios are deterministic. Elapsed work-box measurements
 remain non-canonical and are intentionally not copied into this record.
