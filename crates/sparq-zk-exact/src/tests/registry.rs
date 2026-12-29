@@ -1545,22 +1545,19 @@ mod odd_rows {
         assert_eq!(with_another_value(queries), [false, true]);
     }
 
+    // The order would compare signed subject keys of two issuers.
     #[test]
-    fn a_copy_with_another_sort_key_erases_nothing() {
-        let first = |v: u32| {
-            let query = format!(
-                "ASK {{ {{ SELECT ?v {{ ?s :amount ?v }} ORDER BY ?s LIMIT 1 }} FILTER(?v = {v}) }}"
-            );
-            let b = amount("a", 1) + &amount("m", 2);
-            let edit = |t: &mut Table, a: &Table| {
-                let row = a.pages[AMOUNT][0];
-                let i = t.pages[AMOUNT].iter().position(|r| *r == row).unwrap();
-                let last = columns::table::subject_key(&NamedNode::new_unchecked("urn:z"));
-                t.subject_keys[AMOUNT][i] = last.unwrap();
-            };
-            shown(columns::NUMERIC_SCHEMA, &amount("a", 1), &b, edit, &query)
-        };
-        assert_eq!([2, 1].map(first), [false, true]);
+    fn subject_keys_of_two_issuers_order_nothing() {
+        let docs = [(1, age(1, &[])), (2, age(2, &[]))];
+        let (issuers, _) = wallet(columns::NUMERIC_SCHEMA, &docs);
+        let query = "ASK { { SELECT ?v { ?s :amount ?v } ORDER BY ?s LIMIT 1 } FILTER(?v = 1) }";
+        let mut r = pq_request(issuers, &format!("PREFIX : <urn:payments:> {query}"));
+        r.admit(r.verification_key).unwrap();
+        r.max_credentials = 2;
+        assert!(matches!(
+            r.admit(r.verification_key),
+            Err(Error::UnsupportedQuery)
+        ));
     }
 
     #[test]
