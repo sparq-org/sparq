@@ -6497,6 +6497,7 @@ dependencies = [
  "p256",
  "regex",
  "regex-automata",
+ "regex-syntax",
  "serde_json",
  "sha2 0.10.9",
  "sparq-canon",

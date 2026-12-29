@@ -588,6 +588,15 @@ fn text_column_witness_controls() {
         &texts,
     )
     .claims("b", boolean(true), "");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn regex_column_witness_controls() {
+    let Some(gate) = support::gate("regex_column_witness_controls", &["nargo", "bb"]) else {
+        return;
+    };
     same(
         "SELECT ?s (REGEX(?o, \"^b+\", \"i\") AS ?hit) { ?s :p ?o }",
         "<urn:a> <urn:p> \"Bb\" .\n",

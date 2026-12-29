@@ -619,7 +619,7 @@ pub(crate) fn call(op: TermOp, args: &[&Term]) -> Result<Option<Term>, Error> {
         let base = text_literal(extra[0]).expect("IRI base");
         resolve_iri(input, base.value())
     } else if op.pattern() {
-        crate::pattern::evaluate(op, input, extra)
+        crate::pattern::evaluate(op, input, extra)?
     } else {
         apply(op, input)?
     })

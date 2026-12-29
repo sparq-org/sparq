@@ -626,3 +626,42 @@ fn a_string_member_cannot_be_claimed_to_be_no_string() {
     );
     support::complete(gate);
 }
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn xpath_patterns_in_a_generated_program() {
+    let Some(gate) = support::gate("xpath_patterns_in_a_generated_program", &["nargo", "bb"])
+    else {
+        return;
+    };
+    let program = Program::new(
+        r#"SELECT ?letters ?empty ?escaped {
+            ?s <urn:p> ?x
+            BIND(REGEX(?x, "^[A-Za-z-[eo]]+$", "m") AS ?letters)
+            BIND(REGEX(?x, "^$", "m") AS ?empty)
+            BIND(REPLACE(?x, "\\+", "\\\\") AS ?escaped)
+        }"#,
+    );
+    // A final LF does not start a line. A second consecutive LF ends an
+    // empty one. Only the second input contains an excluded letter.
+    for (input, letters, empty, escaped) in [
+        ("HLL\nC++\n", true, false, "HLL\nC\\\\\n"),
+        ("HeLLo\n\nC++\n", false, true, "HeLLo\n\nC\\\\\n"),
+    ] {
+        let (credential, trace) = program.trace(&[&text(input)]);
+        let expected = sparq_zk_query::answer::Answer::Select {
+            variables: vec!["letters".into(), "empty".into(), "escaped".into()],
+            rows: vec![vec![
+                Some(Literal::from(letters).into()),
+                Some(Literal::from(empty).into()),
+                Some(text(escaped)),
+            ]],
+        };
+        assert_eq!(trace.result, expected.encode(&SuiteEncoder).unwrap());
+        program
+            .prover
+            .execute(&program.input(&credential, &trace), "xpath")
+            .unwrap();
+    }
+    support::complete(gate);
+}

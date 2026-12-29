@@ -54,22 +54,51 @@ resolved IRI. An ambiguous relative path produces an expression error.
 
 The plan binds the standard library's Unicode mappings for private
 `UCASE` and `LCASE`. Both preserve the input language tag.
-For `REGEX` and `REPLACE`, supply a public pattern and optional flags.
-The plan binds the pattern, the flags and the replacement as RDF terms. The
-generator compiles the automaton from them and writes it into the program as
-constants, so the program and its key follow from the plan. Replacement
-strings are public literals without capture substitutions. Boolean search
-runs one unanchored automaton across the input. Replacement uses anchored
-searches for match boundaries. The public compilation limits are 4096
-reachable states and 262144 class transitions, with separate memory
-limits on DFA construction. Exceeding a limit returns the capacity error
-`regular expression DFA` before any credential is read.
 
-The evaluator follows the engine's extensions for public arguments.
-`REGEX(?x, 3)` uses the lexical pattern `"3"`. With input `"33"`,
-`REPLACE(?x, "3", 4)` returns `"44"`. A malformed pattern, unsupported
-flags or a numeric input string operand produces an expression error. So does
-a `REPLACE` pattern that matches the empty string, such as `a*`.
+`REGEX` and `REPLACE` use [XPath and XQuery Functions and Operators 3.1
+§5.6](https://www.w3.org/TR/xpath-functions-31/#string.match)
+with the [XML Schema 1.1 grammar](https://www.w3.org/TR/xmlschema11-2/#regexs).
+Supply the public pattern, optional flags and replacement as `xsd:string`
+literals. The plan binds the original RDF terms. The holder and generated
+program use the same automaton. `REGEX` searches for any match and
+`REPLACE` replaces non-overlapping matches in leftmost-first order.
+
+`\s` matches space, tab, LF and CR. `\d` matches decimal digits. `\w`
+excludes Unicode categories P, Z and C, so it matches `+` and excludes
+`_`. The XML 1.0 fifth edition name classes `\i` and `\c` both include
+the colon. Class subtraction such as `[A-Z-[OI]]` removes the characters
+in the inner class from the outer one.
+
+The flags `s`, `m`, `i`, `x` and `q` may repeat. By default `.` excludes LF
+and CR. With `s` it matches both. With `m` only LF separates lines. At a
+final LF, `$` matches immediately before it and neither anchor matches
+after it. Simple case folding with `i` expands characters and ranges
+before negation and subtraction. Category escapes such as
+`\p{Lu}` keep their meaning. The `x` flag removes space, tab, LF and CR
+outside character classes. The `q` flag treats the pattern and replacement
+literally and leaves only `i` in effect. Otherwise `\\` and `\$` in the
+replacement produce one backslash and one dollar sign respectively.
+
+Lowering refuses Unicode blocks such as `\p{IsBasicLatin}` with
+`Unsupported("regular expression Unicode block")` and valid back-references
+with `Unsupported("regular expression back-reference")`. A replacement
+capture such as `$0` or `$1` gives `Unsupported("regular expression arguments")`.
+Nonliteral public operands are refused.
+
+Lowering allows 64 levels of nested groups and class subtraction. Repetition
+counts must fit in an unsigned 32-bit integer. The Thompson NFA has a 1 MiB
+construction limit. Determinization counts active threads copied, NFA states
+visited and entries in sparse transition and alternative lists against a
+budget of 4,194,304. The DFA allows 4,096 reachable states and 262,144
+transitions after merging equivalent byte classes. Exceeding a limit gives
+`Capacity("regular expression DFA")` during lowering.
+
+A malformed pattern, a reference to a missing or still open group, an
+unknown flag or a public literal of another datatype gives an expression
+error in each row. A non-string input also gives an expression error.
+For `REPLACE`, so does a pattern that matches the empty string, an invalid
+replacement escape or an unescaped dollar sign without a following digit.
+
 `LANGMATCHES` and `STRLANG` accept strings without a language only. The
 datatypes `rdf:langString` and `rdf:dirLangString` are errors of `STRDT`.
 These errors leave a BIND target unbound and remove the row in FILTER.

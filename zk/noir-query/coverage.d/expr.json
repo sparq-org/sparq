@@ -4224,8 +4224,8 @@
             "rows": [
               [
                 "<urn:a>",
-                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
-                "\"44\"@fr",
+                null,
+                null,
                 null
               ],
               [
@@ -4240,6 +4240,20 @@
               "m",
               "v",
               "bad"
+            ],
+            "engine_rows": [
+              [
+                "<urn:a>",
+                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"44\"@fr",
+                null
+              ],
+              [
+                "<urn:b>",
+                null,
+                null,
+                null
+              ]
             ]
           }
         }
@@ -4248,7 +4262,7 @@
         "string_functions"
       ],
       "id": "expr-signed-scalars-patterns",
-      "description": "Engine extension using the lexical form of numeric pattern, replacement and flags arguments. Numeric input text is a type error.",
+      "description": "Numeric patterns, replacements and flags are type errors. The engine uses their lexical forms. Numeric input text is a type error in both.",
       "probes": [
         "REGEX",
         "REPLACE",

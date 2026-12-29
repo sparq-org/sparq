@@ -28,8 +28,8 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 sparq-canon = { path = "../sparq-canon", default-features = false }
 oxrdf = { workspace = true }
 oxiri = "0.2"
-regex = { version = "1", default-features = false, features = ["unicode"] }
-regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "syntax", "unicode"] }
+regex-automata = { version = "0.4", default-features = false, features = ["nfa-thompson", "syntax"] }
+regex-syntax = { version = "0.8", default-features = false, features = ["unicode-case", "unicode-gencat"] }
 spargebra = { workspace = true }
 sparq-query-protocol = { path = "../sparq-query-protocol" }
 
@@ -48,3 +48,4 @@ getrandom_latest = { package = "getrandom", version = "0.4", features = ["wasm_j
 [dev-dependencies]
 oxttl = { workspace = true }
 num-traits = "0.2"
+regex = { version = "1", default-features = false, features = ["unicode"] }
