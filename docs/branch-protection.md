@@ -290,9 +290,10 @@ waits its turn in one of a fixed set of lanes: a job-level concurrency group
 `post-merge-lane-<n>` that all workflows share. A lane holds one runner, and `queue: max`
 keeps the jobs of a lane from cancelling each other. A new run of the same workflow still
 cancels a waiting job where the workflow itself sets `cancel-in-progress`. A job waiting for
-a lane has no verdict yet. `ci-main` and a few short jobs stay outside;
-`scripts/tests/test_pr_trigger_policy.py` declares the number of lanes, lists those
-exceptions, and fails when a new post-merge job names no lane.
+a lane has no verdict yet. `ci-main` does not wait behind the other suites: its `test` job has
+its own runner and its short jobs take turns in groups of their own, `ci-main-short-<n>`. A few
+other short jobs stay outside. `scripts/tests/test_pr_trigger_policy.py` declares how many of
+each group there are, lists the exceptions, and fails when a new post-merge job names no group.
 
 On other events the lanes add no wait of their own. But most workflows run once at a time per
 branch, so a schedule or a dispatch on `main` waits behind a push run of the same workflow,

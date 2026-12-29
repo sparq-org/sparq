@@ -15,7 +15,8 @@ push to main, and this file is the policy that stops that queue growing back unn
     lists — otherwise narrowing the pull-request filter would also narrow what main sees.
   * Every job a push to main starts waits for one of LANE_COUNT runner lanes, so the suites
     of a merge cannot hold the runners the next pull request needs. OUTSIDE_THE_LANES is
-    the complete list of exceptions.
+    the complete list of exceptions. ci-main's short jobs take turns the same way, in
+    groups of their own.
   * No job of a pull request may wait in a concurrency group that anything else uses.
 
 Run: python3 scripts/tests/test_pr_trigger_policy.py
@@ -79,15 +80,18 @@ MOVED_TO_MAIN = (
 LANE_COUNT = 8
 LANE = "post-merge-lane-"
 LANES = frozenset(f"{LANE}{number}" for number in range(1, LANE_COUNT + 1))
+# ci-main must answer soon, so its jobs never wait behind the other suites. Its long `test`
+# job has its own runner; the short ones take turns in this many groups that only it uses.
+CI_MAIN_SHORT_COUNT = 2
+CI_MAIN_SHORT = "ci-main-short-"
+CI_MAIN_SHORTS = frozenset(
+    f"{CI_MAIN_SHORT}{number}" for number in range(1, CI_MAIN_SHORT_COUNT + 1))
 
 # What runs after a merge without waiting for a lane, as `<file>:<job>`, and why. A new job
 # in one of these files is not covered by its neighbours' entries.
-CI_MAIN = "saves the cache pull requests restore, or stops merging when it is red"
 RELEASE_PLZ = "short, one run at a time, and a release tag must not wait behind a suite"
 OUTSIDE_THE_LANES = {
-    **{f"ci-main.yml:{job}": CI_MAIN for job in (
-        "lint", "test", "test-zkrdf", "test-backing", "test-reason", "conformance",
-        "evaluator-docs")},
+    "ci-main.yml:test": "saves the cache pull requests restore, and is ci-main's longest job",
     "release-plz.yml:release-plz-pr": RELEASE_PLZ,
     "release-plz.yml:release-plz-release": RELEASE_PLZ,
     "pages.yml:deploy": "short, and the workflow's own `pages` group already runs one at a time",
@@ -251,7 +255,7 @@ def sharing_problems(docs: dict[str, dict]) -> list[str]:
         for where, holder in [(name, doc)] + [
                 (f"{name}:{job_id}", job) for job_id, job in doc["jobs"].items()]:
             group = group_of(holder)
-            if not group or LANE in group or "matrix.lane" in group:
+            if not group or names_a_lane(holder):
                 continue  # lane_problems checks these to the letter
             owner = max((stem for stem in stems if group == stem or group.startswith(f"{stem}-")),
                         key=len, default=None)
@@ -272,8 +276,18 @@ def lane_group(lane: str, job_id: str, matrix: bool) -> str:
     return f"${{{{ github.event_name == 'push' && {lane} || {own} }}}}"
 
 
-def lanes_of(where: str, job_id: str, job: dict) -> tuple[set[str], list[str]]:
+def lanes_open_to(name: str) -> tuple[str, frozenset[str]]:
+    """(the prefix, the names) of the groups a workflow's post-merge jobs may wait in."""
+    return (CI_MAIN_SHORT, CI_MAIN_SHORTS) if name == "ci-main.yml" else (LANE, LANES)
+
+
+def names_a_lane(holder: dict) -> bool:
+    return any(part in group_of(holder) for part in (LANE, CI_MAIN_SHORT, "matrix.lane"))
+
+
+def lanes_of(name: str, job_id: str, job: dict) -> tuple[set[str], list[str]]:
     """(the lanes this job's legs wait for, what is wrong with how it waits)."""
+    where, (prefix, declared) = f"{name}:{job_id}", lanes_open_to(name)
     concurrency = job.get("concurrency")
     if not isinstance(concurrency, dict):
         return set(), [f"{where}: no lane"]
@@ -286,7 +300,7 @@ def lanes_of(where: str, job_id: str, job: dict) -> tuple[set[str], list[str]]:
         problems.append(f"{where}: cancel-in-progress would stop another suite's job")
     group = str(concurrency.get("group"))
     matrix = (job.get("strategy") or {}).get("matrix")
-    literal = re.search(rf"'({LANE}[^']*)'", group)
+    literal = re.search(rf"'({prefix}[^']*)'", group)
     if literal:
         lanes, named = {literal[1]}, f"'{literal[1]}'"
     elif isinstance(matrix, dict) and set(matrix) == {"include"}:
@@ -296,7 +310,7 @@ def lanes_of(where: str, job_id: str, job: dict) -> tuple[set[str], list[str]]:
     expected = lane_group(named, job_id, matrix is not None)
     if group != expected:
         problems.append(f"{where}: the group is {group!r}, expected {expected!r}")
-    problems += [f"{where}: {lane} is not a declared lane" for lane in sorted(lanes - LANES)]
+    problems += [f"{where}: {lane} is not a declared lane" for lane in sorted(lanes - declared)]
     return lanes, problems
 
 
@@ -305,18 +319,18 @@ def lane_problems(docs: dict[str, dict]) -> list[str]:
     holders: dict[str, list[str]] = {}
     merged = started_by_a_merge(docs)
     for name, doc in docs.items():
-        if LANE in group_of(doc):
+        if names_a_lane(doc):
             problems.append(f"{name}: a run that holds a lane waits for its own jobs forever")
         for job_id, job in doc["jobs"].items():
             where = f"{name}:{job_id}"
             if name not in merged or where in OUTSIDE_THE_LANES or where in NOT_STARTED_BY_A_PUSH:
                 if name in merged:
                     exceptions.add(where)
-                if LANE in group_of(job) or "matrix.lane" in group_of(job):
+                if names_a_lane(job):
                     problems.append(f"{where}: names a lane, but is listed as outside the "
                                     "lanes or not started by a merge")
                 continue
-            lanes, wrong = lanes_of(where, job_id, job)
+            lanes, wrong = lanes_of(name, job_id, job)
             problems += wrong
             for lane in lanes:
                 holders.setdefault(lane, []).append(where)
@@ -326,7 +340,8 @@ def lane_problems(docs: dict[str, dict]) -> list[str]:
     for lane, users in holders.items():
         if ALONE_IN_A_LANE & set(users) and len(users) > 1:
             problems.append(f"{lane}: {', '.join(users)} share it with a job that takes hours")
-    problems += [f"{lane}: no job uses it" for lane in sorted(LANES - set(holders))]
+    problems += [f"{lane}: no job uses it"
+                 for lane in sorted((LANES | CI_MAIN_SHORTS) - set(holders))]
     stale = ALONE_IN_A_LANE - {user for users in holders.values() for user in users}
     stale |= (set(OUTSIDE_THE_LANES) | set(NOT_STARTED_BY_A_PUSH)) - exceptions
     return problems + [f"{entry}: listed as an exception, but gone" for entry in sorted(stale)]
@@ -359,6 +374,9 @@ class RunnerLanes(unittest.TestCase):
     def test_each_way_to_break_a_lane_is_reported(self):
         def store(docs):
             return docs["windows-store.yml"]["jobs"]["store-tests"]
+
+        def lint(docs):
+            return docs["ci-main.yml"]["jobs"]["lint"]
 
         def rows(docs):
             return docs["gui.yml"]["jobs"]["tauri-build"]
@@ -405,7 +423,27 @@ class RunnerLanes(unittest.TestCase):
             ("ci-fast.yml: a run that holds a lane",
              lambda docs: docs["ci-fast.yml"].update(concurrency="Post-Merge-Lane-3")),
             ("listed as outside",
-             lambda docs: docs["ci-main.yml"]["jobs"]["lint"].update(concurrency=a_lane)),
+             lambda docs: docs["ci-main.yml"]["jobs"]["test"].update(concurrency=a_lane)),
+            # ci-main's own groups: only its jobs may use them, and its jobs use no others.
+            (f"{CI_MAIN_SHORT}{CI_MAIN_SHORT_COUNT + 1} is not a declared lane",
+             lambda docs: regroup(lint(docs), CI_MAIN_SHORT + r"\d+",
+                                  f"{CI_MAIN_SHORT}{CI_MAIN_SHORT_COUNT + 1}")),
+            ("ci-main.yml:lint: without `queue: max`",
+             lambda docs: lint(docs)["concurrency"].pop("queue")),
+            ("ci-main.yml:lint: the group is",
+             lambda docs: regroup(lint(docs), r"github\.event_name == 'push' && ", "")),
+            ("ci-main.yml:lint: the group is",
+             lambda docs: regroup(lint(docs), CI_MAIN_SHORT + r"\d+", f"{LANE}1")),
+            ("store-tests: the group is",
+             lambda docs: regroup(store(docs), LANE + r"\d+", f"{CI_MAIN_SHORT}1")),
+            ("ci-main.yml: a run that holds a lane",
+             lambda docs: docs["ci-main.yml"].update(concurrency=f"{CI_MAIN_SHORT}1")),
+            ("ci-fast.yml:ci-fast: names a lane", lambda docs: docs["ci-fast.yml"]["jobs"][
+                "ci-fast"].update(concurrency=f"{CI_MAIN_SHORT}1")),
+            (f"{CI_MAIN_SHORT}1: no job uses it", lambda docs: [
+                regroup(job, f"{CI_MAIN_SHORT}1", f"{CI_MAIN_SHORT}2")
+                for job in docs["ci-main.yml"]["jobs"].values()
+                if f"{CI_MAIN_SHORT}1" in str(job.get("concurrency"))]),
             ("listed as an exception, but gone",
              lambda docs: docs["pages.yml"]["jobs"].pop("deploy")),
             (f"{LANE}{LANE_COUNT}: no job uses it", lambda docs: [
