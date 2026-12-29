@@ -82,6 +82,7 @@ COL defines page, cell, family and column opening. Let S=`maxCredentials`. The f
   [`minCredentials`],[Integer minimum (0–S) under #rref("EXACT-9")],
   [`pseudonym`],[Scope and use limit of a pseudonym (#rref("EXACT-55")). Omitted if none is requested.],
   [`signedStatus`],[Status lists that the issuers signed (#rref("EXACT-54")). Omitted if none are listed.],
+  [`dataConditions`],[The names of the data conditions that Q needs (#rref("EXACT-53")), as an array in the order listed there. Omitted if there are none.],
 )
 
 All other profile names that start with `algebra-` and the method IRIs #iri("urn:sparq:vcq:method:exact-g16:v1") and #iri("urn:sparq:vcq:method:exact-g16-linkable:v1") are reserved. Implementations MUST refuse them.
@@ -145,7 +146,7 @@ Each label of ENC #link("../zk-term-encodings/#tab-domains")[Table 4] (#enc("ENC
 
 == Supports <sec-exact-supports>
 
-#rid("EXACT-8") Supports MUST accept only jointly supported entries, modes, policies, limits, checks and queries. Before wallet access H MUST validate the artifact (#rref("EXACT-19")), match the authenticated peer origin to the domain and obtain consent to any lists of `signedStatus` and to an ordered selection of wallet entries valid for either answer. Supports MAY raise `PROOF_METHOD_NOT_ADMITTED_ERROR` for three excesses that QR alone determines.
+#rid("EXACT-8") Supports MUST accept only jointly supported entries, modes, policies, limits, checks and queries. Before wallet access H MUST validate the artifact (#rref("EXACT-19")), match the authenticated peer origin to the domain and obtain consent to any `dataConditions`, any lists of `signedStatus` and an ordered selection of wallet entries valid for either answer. Supports MAY raise `PROOF_METHOD_NOT_ADMITTED_ERROR` for three excesses that QR alone determines.
 
 + The largest possible answer exceeds `maxPresentationBytes` or 1,048,576 bytes.
 + The key bits that the program compares exceed 128 MiB at 160 bytes each.
@@ -298,6 +299,8 @@ The operand of MIN and MAX MUST be a grouping key or one of these variables.
 + A column of canonical `xsd:integer` literals in the integer range (#rref("EXACT-14")) in a VALUES table under any filters
 + A column of `xsd:boolean` literals in a VALUES table, if the grouped pattern is a public pattern
 + The object of one `NUMERIC4` default-graph triple pattern on page 2, 6 or 7 under any filters, with a different variable as subject
++ The subject of one default-graph triple pattern with a constant predicate under any filters, except on pages 2–4 with `LICENCE3`
++ The object of such a pattern on page 1 with `NUMERIC4` or on page 5 with a wide schema word
 
 #rid("EXACT-14") Admission MUST reject Q if domain analysis fails. Take the union of possible types and the maximum widths through all operators. Filters never narrow domains. Scans start from the import limits (#col("COL-40"), COL Table 3).
 
@@ -325,9 +328,21 @@ The #dfn[integer range] is −2⁶³ to 2⁶³−1. Refuse SUM and AVG of intege
   table.header([Domain],[Rule]),
   [Text],[Inputs and outputs of text functions have ≤12 UTF-8 bytes each for text and tag. These functions, casts and DATATYPE exclude possible family 9 operands. These are all objects except those of `schema:birthDate`, page 5, pages 1–4 under `LICENCE3` and pages 1, 2, 6 and 7 under `NUMERIC4`. Case conversion requires ASCII. STR excludes typed inputs and takes max(text,IRI). URI encoding triples lengths and CONCAT adds them. Casts exclude strings.],
   [GROUP_CONCAT],[Exclude typed and IRI inputs. Require separator≤12 and `n·text+max(n−1,0)·separator≤12` bytes.],
-  [Order],[Require text inputs as above and exclude durations. Sorting and extrema require IRIs ≤30 bytes, except ORDER BY keys that are subjects of `NUMERIC4` scans with #col("COL-49") subject keys. With S>1 Create 8 (#rref("EXACT-39")) limits these. MIN and MAX forbid possible blanks.],
+  [Order],[Require text inputs as above and exclude durations. Sorting and extrema require IRIs ≤30 bytes, except, with S=1, ORDER BY keys that are subjects of `NUMERIC4` scans with #col("COL-49") subject keys. MIN and MAX forbid possible blanks.],
   [Blank],[Possible for graph variables, template blanks, variable endpoints of a zero-length path, and subjects and objects of triple patterns except those of pages 2–4, of pages 1, 6 and 7 under `NUMERIC4` and objects of page 5 and `schema:birthDate`. COALESCE and IF inherit it from operands.],
 )
+
+#rid("EXACT-53") If compilation fails for a query that reads credential data or GRAPH, both parties MUST compile it again with #dfn[data conditions]. In this second pass, each rule in the table that the domains break is replaced there by the condition of its row, and domain analysis assumes this condition from that point on. Q needs the conditions used in a second pass that succeeds, and none otherwise. Refuse an entry whose `dataConditions` differ from them.
+
+#table(columns: (17%,38%,1fr),
+  table.header([Condition],[Rule replaced],[Requirement on the data]),
+  [`no-blank-key`],[Possible blanks in the keys of an ORDER BY of more than one row, in the columns of rows that a Slice cuts or the parties sort themselves (#rref("EXACT-46")) and in the operands of MIN, MAX and SAMPLE],[None of these values is a blank. For SAMPLE only the chosen value counts.],
+  [`short-iri`],[The limit of 30 bytes on IRIs as keys of ORDER BY, MIN and MAX],[No such key is an IRI above 30 bytes.],
+  [`short-text`],[The limit of 12 bytes on inputs and outputs of text functions, `<`, `>`, `<=`, `>=`, GROUP_CONCAT and keys, and the exclusion of family 9 there. The second and third argument of SUBSTR keep both rules.],[All these texts have at most 12 bytes, and none of these values is in family 9.],
+  [`total-range`],[The bounds on SUM and AVG],[The total of each group, after DISTINCT and before the division of AVG, has a scaled magnitude below 2¹²⁵. It lies in the integer range if all its inputs are in family 3. SUM returns the exact total, in family 10 if an input of family 3 is outside the integer range.],
+)
+
+The relation MUST enforce the requirements for the operands that evaluation reads in live rows, where IF and COALESCE read only the branch that they select. A Slice is checked on its whole input. If the data does not meet a condition, H MUST refuse as for any other failure of Create 8.
 
 #rid("EXACT-15") Compilation MUST preserve path nullability (permission for zero length).
 
@@ -355,7 +370,7 @@ Compile `+` over a `?` or `*` path as `*`. Reject other nullable children of `+`
 
 #table(columns: (24%,1fr),
   table.header([Shape test],[Fields]),
-  [Required],[S, hidden mode, holder/status/SELECT presence, `pseudonym` presence, `signedStatus` with or without a suspension list, ordering, output indices, J, parameter count, which parameters are IRIs, blank-capable result columns and label capacity (#rref("EXACT-37"))],
+  [Required],[S, hidden mode, holder/status/SELECT presence, `pseudonym` presence, `signedStatus` with or without a suspension list, ordering, output indices, J, parameter count, which parameters are IRIs, blank-capable result columns and label capacity (#rref("EXACT-37")), and the data conditions (#rref("EXACT-53"))],
   [Program],[Schema word and shared specialized shape, or full indexed tree including pages, UNDEF positions, directions, separators and cuts],
   [Ignored],[Names, spelling, parameter values, minimum-selection flag, and a public tail (#rref("EXACT-52")), with which the fields above are those of its core],
 )
@@ -505,7 +520,7 @@ The profile does not fix the matrices. If those of H and V differ, the artifact 
 
 #table(columns: (28%,1fr),
   table.header([Artifact order],[Encoding with `[x]ⱼ` denoting generator multiplication]),
-  [Header],[`u8(S)‖u8(holderPresent+2·p)‖u8(flags)` #linebreak() `‖u16(queryBytes)‖u16(limit)‖query`. Use template source and limit max(1,J) for algebra (#rref("EXACT-12")). Set length and limit to zero for specialization. p is 1 with `pseudonym`, else 0. `flags` adds 1 for `statusPolicy` or a signed suspension list, 128 for `signedStatus`, 2 for the linkable method, 8 for the Credential subject age case and 0, 4, 16, 32, 64 or 80 for the schema words in COL Table 3 order.],
+  [Header],[`u8(S)‖u8(holderPresent+2·p+4·c)‖u8(flags)` #linebreak() `‖u16(queryBytes)‖u16(limit)‖query`. Use template source and limit max(1,J) for algebra (#rref("EXACT-12")). Set length and limit to zero for specialization. p is 1 with `pseudonym`, else 0. c adds 1, 2, 4 and 8 for the data conditions in the order of #rref("EXACT-53"). `flags` adds 1 for `statusPolicy` or a signed suspension list, 128 for `signedStatus`, 2 for the linkable method, 8 for the Credential subject age case and 0, 4, 16, 32, 64 or 80 for the schema words in COL Table 3 order.],
   [Proving key],[VK (`ICᵢ=[tᵢ/γ]₁` for i=0…ℓ), β₁,δ₁],
   [Query vectors],[`A₁=[aᵢ]₁,B₁=[bᵢ]₁,B₂=[bᵢ]₂` (length v each), `H₁=[τ^j·Z/δ]₁` (j=0…N−2), `L₁=[tᵢ/δ]₁` (i=ℓ+1…v−1)],
   [Auxiliary],[Vector `Tᵢ=[τ^i]₁` (i=0…N), `D=[τ]₂,E=[τ^N]₂`],
@@ -726,8 +741,8 @@ The #dfn[distinct bound] δ(N,v) is 0 if node N does not bind v, and otherwise t
 
 #table(columns: (27%,1fr),
   table.header([Stage],[Failures and exclusions]),
-  [Create 8 (values)],[Exclude value uses of floats, doubles, integer derivatives, invalid or unsupported XSD forms, zoned dates and durations, except as #rref("EXACT-32") and #rref("EXACT-48") define them. Exclude comparisons between families 12 and 13 that #rref("EXACT-32") does not admit, reads outside COL Table 7 and, with S>1, sort keys that are IRIs above 30 bytes.],
-  [Create 8 (results)],[Exclude overflow, inexact rescaling, failed reconstruction, more than J rows, excess blanks and incompatible order or results.],
+  [Create 8 (values)],[Exclude value uses of floats, doubles, integer derivatives, invalid or unsupported XSD forms, zoned dates and durations, except as #rref("EXACT-32") and #rref("EXACT-48") define them. Exclude comparisons between families 12 and 13 that #rref("EXACT-32") does not admit and reads outside COL Table 7.],
+  [Create 8 (results)],[Exclude data outside the data conditions, overflow, inexact rescaling, failed reconstruction, more than J rows, excess blanks and incompatible order or results.],
 )
 
 == Encode the statement <sec-exact-statement>
@@ -742,6 +757,7 @@ The #dfn[distinct bound] δ(N,v) is 0 if node N does not bind v, and otherwise t
   [Bytes],[`S,ρ,hasList,hasAgreedK,hasStatus,hasHolder` (ρ counts resolved rows)],
   [If agreed],[QR's k],
   [If pinned],[`frame(listURL)‖rawDigest`],
+  [If `dataConditions`],[`EXACTDC1‖u8(count)`, then a frame for each name],
   [Scope],[Frame IRIs without a count. `{}` sets hasHolder without frames.],
   [If `pseudonym`],[`EXACTNY1‖frame(label)‖u8(uses)`],
   [If `signedStatus`],[`EXACTSX1`, then a frame with the value of `signedStatus` as compact JSON with the members of each object in ascending order],
@@ -944,6 +960,24 @@ b                1a2d0d789b6c1656996e286060f0ca6917a4b67e76a9491de40e5f68f54b9c8
 ```
 ]
 
+The next two queries need data conditions. Both use `maxResultSize=8`, `maxPresentationBytes=16384` and an answer without rows, whose release words after the parameters are zero. The first has the schema word `LICWIDE3`, `dataConditions` `["short-text"]`, header `01100400380001` and 29 inputs. The second has `LICENCE3`, `["no-blank-key"]`, `01040000360008` and 43 inputs.
+
+#text(size: 8pt)[
+```
+ASK { ?s <https://schema.org/name> ?v FILTER(?v < 'm') }
+
+auth₀  028d7c6e1ccfe25cd71f6c00650b808598170619aa073570a6cc2e4f7c096b53
+Ctx    94be1ffcbf0bd34c54dc6848244a1f25397510738c08e8557d3fcae557969a1b
+b      19c5aa8609527ef339feed6a00dcec25915969d40b40ce51c0bdfcb197709232
+
+SELECT ?s { ?s <urn:payments:account> ?v } ORDER BY ?s
+
+auth₀  2adba40e49ea7559cda5ecdd7ac713432ea84af543a29c24e30738d0d3e3ede0
+Ctx    fa33053bd2534668663ee70a0d2a60766af2f4609be1e24a5cdf589afe105097
+b      13c32530cb3aa3e7c2f9f1bbd4fe58080b3ad5c38ebacf0873a0ddd91482fbee
+```
+]
+
 The wide rows of the table use `SELECT ?x WHERE { VALUES ?x { 1 … 1 } }` with fifty values 1 separated by single spaces, `maxResultSize=50` and `maxPresentationBytes=16384`. Its 274 words give 256 inputs, the last over eight pairs (1,I₁), then 1, K.x and K.y.
 
 = Appendix B. Compatibility <sec-exact-compatibility>
@@ -971,7 +1005,7 @@ This section is non-normative.
   [#rref("EXACT-4")],[@sec-exact-limits],[Both],
   [#rref("EXACT-5")–#rref("EXACT-7")],[@sec-exact-policy],[Both],
   [#rref("EXACT-8")],[@sec-exact-supports],[Both],
-  [#rref("EXACT-9")–#rref("EXACT-16")],[@sec-exact-compile],[Both],
+  [#rref("EXACT-9")–#rref("EXACT-16"), #rref("EXACT-53")],[@sec-exact-compile],[Both],
   [#rref("EXACT-46")–#rref("EXACT-48")],[@sec-exact-order],[Both],
   [#rref("EXACT-49")],[@sec-exact-closed],[Both],
   [#rref("EXACT-52")],[@sec-exact-tail],[Both],
@@ -996,7 +1030,7 @@ EXACT-51 remains reserved after retirement.
 
 This section is non-normative.
 
-The initial draft dates from 16 December 2026. On 24 December 2026 #iri("urn:sparq:vcq:method:exact-g16:v2") with profile `algebra-bn254-v13` replaced #iri("urn:sparq:vcq:method:exact-g16:v1"), which is reserved and defined by this document at commit `3814be124c271c41cb33ac539ebf4fdb53679ad3`. It added public inputs, the fold, packed authorization digests, release records per row, #rref("EXACT-50") and Appendix E. On 28 December 2026 it took SPARQL 1.2 EBV, kind bits, the scope of minted blanks, zero codes for a false Date case, a snapshot digest of one permutation, the fold of the tail, three release words per cell and identities over family and value with S>1, direct comparison with a selected row, the identity of compared strings and the range of sort keys (#rref("EXACT-34")), the limit on nested Slice, MIN and MAX nodes (#rref("EXACT-9")) and shared coefficients in #rref("EXACT-19"). On 29 December 2026 profile `algebra-bn254-v14` replaced it. It bounds J by `maxResultSize`, charges a release for the words it moves (#rref("EXACT-12")), covers tagged strings in the identity rule of #rref("EXACT-34") and adds #rref("EXACT-52") and Appendix F. It then added the optional parameters `signedStatus` (#rref("EXACT-54")) and `pseudonym` (#rref("EXACT-55")).
+The initial draft dates from 16 December 2026. On 24 December 2026 #iri("urn:sparq:vcq:method:exact-g16:v2") with profile `algebra-bn254-v13` replaced #iri("urn:sparq:vcq:method:exact-g16:v1"), which is reserved and defined by this document at commit `3814be124c271c41cb33ac539ebf4fdb53679ad3`. It added public inputs, the fold, packed authorization digests, release records per row, #rref("EXACT-50") and Appendix E. On 28 December 2026 it took SPARQL 1.2 EBV, kind bits, the scope of minted blanks, zero codes for a false Date case, a snapshot digest of one permutation, the fold of the tail, three release words per cell and identities over family and value with S>1, direct comparison with a selected row, the identity of compared strings and the range of sort keys (#rref("EXACT-34")), the limit on nested Slice, MIN and MAX nodes (#rref("EXACT-9")) and shared coefficients in #rref("EXACT-19"). On 29 December 2026 profile `algebra-bn254-v14` replaced it. It bounds J by `maxResultSize`, charges a release for the words it moves (#rref("EXACT-12")), covers tagged strings in the identity rule of #rref("EXACT-34") and adds #rref("EXACT-52") and Appendix F. It then added the optional parameters `signedStatus` (#rref("EXACT-54")), `pseudonym` (#rref("EXACT-55")) and `dataConditions` (#rref("EXACT-53")).
 
 = Appendix E. Status snapshots <sec-exact-snapshot>
 
