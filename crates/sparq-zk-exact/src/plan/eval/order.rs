@@ -73,7 +73,12 @@ fn key(x: &Cell, id: &Wire, live: &Bit, scope: &Wire, several: bool) -> Result<W
 impl Database {
     pub(super) fn sort_key(&self, x: &Cell, live: &Bit) -> Result<Wire> {
         let id = self.bare(x);
-        key(x, &id, live, &self.iri_scope(), self.powers.is_some())
+        let result = key(x, &id, live, &self.iri_scope(), self.powers.is_some());
+        if result.is_err() && x.kind.value()? == Fr::from(IRI) {
+            self.checked(ShortIri, result)
+        } else {
+            self.checked(ShortText, result)
+        }
     }
     /// The sort tuple of every row. Descending keys are negated, so smaller
     /// tuples always come first.
@@ -100,6 +105,9 @@ impl Database {
                     all[i].clone()
                 } else {
                     let x = self.expr(e, &r, graph)?;
+                    if source.ground_order.get().is_some() {
+                        self.ground(&x, &r.live)?;
+                    }
                     vec![self.sort_key(&x, &r.live)?]
                 };
                 tuple.extend(

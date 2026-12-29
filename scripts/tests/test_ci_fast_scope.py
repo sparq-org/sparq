@@ -245,6 +245,7 @@ class Plan(PlannerCase):
             "crates/sparq-mcp/src/lib.rs",
             "crates/sparq-merkle-suite/src/lib.rs",
             "crates/sparq-mpc/src/lib.rs",
+            "crates/sparq-n3-patch/src/lib.rs",
             "crates/sparq-parse/src/lib.rs",
             "crates/sparq-policy-wasm/src/lib.rs",
             "crates/sparq-policy/src/lib.rs",
@@ -1045,7 +1046,7 @@ class Repeat(PlannerCase):
         self.assertEqual(values["features"], "")
         ran = self.assert_proofs(values, tested=(), linted=PROOF_STEPS)
         for step in ("Tests (nextest)", "Doctests (nextest does not run these)",
-                     "Verify unsafe register and count ratchet", "The selection's own guards",
+                     "Match unsafe sites to register rows and report counts", "The selection's own guards",
                      "Every out-of-crate test input is declared", "Run conformance suite",
                      "Enforce ratchet (pass+divergence count must not regress)",
                      "clippy (deny warnings, LWS server without the SAML suite)"):

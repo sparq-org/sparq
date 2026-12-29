@@ -150,6 +150,11 @@ jobs:
           python3 scripts/tests/test_banned_terminology.py
           python3 scripts/check-terminology.py --self-test
 
+          # Shell scripts and run steps, including composite actions outside .github.
+          # needs: tools **/*.sh **/action.y*ml
+          python3 scripts/check-pipefail.py
+          python3 scripts/tests/test_check_pipefail.py
+
           # THE MARKDOWN TOOLS. markdownlint judges the changed files (each of its rules reads
           # one file) and reads all of them on main or with new settings. The other two are
           # quick over the whole surface, and a deleted file breaks links in unchanged ones.

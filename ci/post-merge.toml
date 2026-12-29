@@ -543,6 +543,21 @@ paths = [
 ]
 
 [[suite]]
+workflow = "miri.yml"
+hours = 24
+paths = [
+  "crates/**",
+  "vendor/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain*",
+  ".cargo/**",
+  ".config/nextest.toml",
+  "scripts/miri_classify_verdict.py",
+  ".github/workflows/miri.yml",
+]
+
+[[suite]]
 workflow = "datalog-souffle.yml"
 hours = 24
 paths = [

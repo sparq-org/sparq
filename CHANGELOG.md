@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `DataFacts` to prune impossible or redundant disjuncts and inspect the counts.
   QL requires another atom on each `owl:Thing` subject in its branch, ignores annotation-only
   domain, range and subproperty axioms, and skips axioms using ambiguous restrictions.
+  A declared object or datatype subproperty of an annotation-only property now
+  counts as a skipped axiom and triggers the CLI note.
   Rewriting stops at 100,000 distinct CQs per query. Indexed consistency checks apply
   that limit separately to each violation query.
 
@@ -129,6 +131,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-reason (N3):** `log:notEqualTo` no longer holds between a universal variable of
+  the document and a term that one of its values equals. A rule filtered by it could
+  conclude a universal statement that also covered the excluded value. Such a filter is
+  undecided, and no `log:notIncludes`, `log:forAllIn` or `log:collectAllIn` holds because
+  of it. (#7733)
 - **sparq-core:** saving or building a store over an earlier one removes its write-ahead
   logs, so the next open does not replay old records over the new data.
 

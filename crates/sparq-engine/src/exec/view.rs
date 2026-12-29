@@ -1,7 +1,7 @@
 use crate::{DatasetView, DefaultGraphMode};
 use oxrdf::Term;
 use rustc_hash::FxHashSet;
-use sparq_core::Graph;
+use sparq_core::{Graph, NamedGraph};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -116,7 +116,7 @@ impl<'a> BlankNodes<'a> {
         }
     }
 
-    fn named(&self) -> impl Iterator<Item = &'a (Term, Graph)> + '_ {
+    fn named(&self) -> impl Iterator<Item = &'a (Term, NamedGraph)> + '_ {
         self.dataset.named().iter().filter(|(name, _)| {
             #[cfg(test)]
             NAMED_VISITS.set(NAMED_VISITS.get() + 1);
@@ -124,13 +124,20 @@ impl<'a> BlankNodes<'a> {
         })
     }
 
-    pub(super) fn contains(&self, node: &Term) -> bool {
+    pub(super) fn contains(&self, node: &Term) -> Result<bool, String> {
         if !self.view.default_empty && self.dataset.id_of(node).is_some() {
-            return true;
+            return Ok(true);
         }
-        let matches = |(name, g): &(Term, Graph)| name == node || g.id_of(node).is_some();
+        let matches = |(name, g): &(Term, NamedGraph)| -> Result<bool, String> {
+            Ok(name == node || open(g)?.id_of(node).is_some())
+        };
         let Some(index) = &self.index else {
-            return self.named().any(matches);
+            for pair in self.named() {
+                if matches(pair)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
         };
         // A free candidate visits the entire catalog. Use the first such
         // pass to estimate the cost of indexing the visible dictionaries.
@@ -141,13 +148,17 @@ impl<'a> BlankNodes<'a> {
         {
             let mut entries = 0usize;
             let mut probes = 0;
-            let found = self.named().any(|pair| {
+            let mut found = false;
+            for pair in self.named() {
                 probes += 1;
                 if cost.is_none() {
-                    entries = entries.saturating_add(pair.1.dict().len());
+                    entries = entries.saturating_add(open(&pair.1)?.dict().len());
                 }
-                matches(pair)
-            });
+                if matches(pair)? {
+                    found = true;
+                    break;
+                }
+            }
             if !found {
                 // A complete pass also checks visibility for omitted graphs.
                 probes = self.dataset.named().len();
@@ -156,7 +167,18 @@ impl<'a> BlankNodes<'a> {
                 }
             }
             index.probes.fetch_add(probes, Ordering::Relaxed);
-            return found;
+            return Ok(found);
+        }
+        if index.labels.get().is_none() {
+            // The index reads every graph: one that cannot open fails here, as an error.
+            for (_, graph) in self
+                .dataset
+                .named()
+                .iter()
+                .filter(|(name, _)| self.view.allows(name))
+            {
+                open(graph)?;
+            }
         }
         let labels = index.labels.get_or_init(|| {
             let mut labels = FxHashSet::default();
@@ -181,18 +203,33 @@ impl<'a> BlankNodes<'a> {
             }
             labels
         });
-        matches!(node, Term::BlankNode(b) if labels.contains(b.as_str()))
+        Ok(matches!(node, Term::BlankNode(b) if labels.contains(b.as_str())))
     }
+}
+
+/// A named graph, open. One whose store has not opened it yet is opened first, once the query's
+/// budget allows; a slot that cannot be opened fails the query instead of panicking.
+#[inline]
+pub(crate) fn open(graph: &NamedGraph) -> Result<&Graph, String> {
+    if !graph.is_open() {
+        super::budget::check(0)?;
+    }
+    graph.try_graph().map_err(|e| e.to_string())
 }
 
 /// Resolve a fixed GRAPH target against the query's catalog in both
 /// execution and EXPLAIN. A graph outside the view behaves as absent.
-pub(crate) fn named_graph<'a>(dataset: &'a Graph, name: &Term) -> Option<&'a Graph> {
-    if allows(name) {
-        dataset.named_graph(name)
-    } else {
-        None
+pub(crate) fn named_graph<'a>(
+    dataset: &'a Graph,
+    name: &Term,
+) -> Result<Option<&'a Graph>, String> {
+    if !allows(name) {
+        return Ok(None);
     }
+    dataset
+        .named_graph_index(name)
+        .map(|i| open(&dataset.named()[i].1))
+        .transpose()
 }
 
 /// `true` when the view's default graph is EMPTY at the current scope —
@@ -240,14 +277,20 @@ mod tests {
             default: DefaultGraphMode::Empty,
         };
         crate::with_view(&view, || {
-            assert!(!BlankNodes::new(&dataset, snapshot()).contains(&node));
+            assert!(!BlankNodes::new(&dataset, snapshot())
+                .contains(&node)
+                .unwrap());
             {
                 let _worker = worker_install(&unrestricted);
-                assert!(BlankNodes::new(&dataset, snapshot()).contains(&node));
+                assert!(BlankNodes::new(&dataset, snapshot())
+                    .contains(&node)
+                    .unwrap());
                 assert!(!default_is_empty());
                 assert!(allows(&node));
             }
-            assert!(!BlankNodes::new(&dataset, snapshot()).contains(&node));
+            assert!(!BlankNodes::new(&dataset, snapshot())
+                .contains(&node)
+                .unwrap());
             assert!(default_is_empty());
             assert!(!allows(&node));
         });

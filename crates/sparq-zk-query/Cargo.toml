@@ -15,7 +15,6 @@ provekit = []
 [dependencies]
 sparq-substrate = { path = "../sparq-substrate", features = ["compare", "numeric"] }
 sparq-merkle-suite = { path = "../sparq-merkle-suite" }
-oxttl = { workspace = true }
 sparq-zk = { path = "../sparq-zk" }
 blake3 = "1"
 sha2 = "0.10"

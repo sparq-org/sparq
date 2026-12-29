@@ -1282,6 +1282,7 @@ dependencies = [
  "oxttl 0.2.3",
  "sha2",
  "sparq-core",
+ "sparq-jsonld",
  "thiserror",
 ]
 
@@ -1303,6 +1304,10 @@ dependencies = [
  "oxttl 0.2.3",
  "rustc-hash",
 ]
+
+[[package]]
+name = "sparq-jsonld"
+version = "0.1.10"
 
 [[package]]
 name = "spin"

@@ -11,7 +11,7 @@ existing `sparq_zk::sig::SecretKey` and a fresh private field salt.
 
 Build every proof configuration with `configuration(suite, &method, created)`. Issuance
 and verification of every member accept only its members (MRK-29, MRK-30) and enforce `CANONICALIZATION_LIMITS`
-(MRK-28). The two original members also refuse the literal code points of MRK-62.
+(MRK-28). Every member but the salted one also refuses the literal code points of MRK-62.
 
 Use `configuration(indexed::NAME, &method, created)` with `indexed::issue` and `indexed::verify` for the [indexed member](../../skills/merkle-credentials/SKILL.md#the-indexed-member), which signs a second tree in predicate-object-subject order.
 

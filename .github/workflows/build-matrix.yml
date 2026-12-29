@@ -384,7 +384,7 @@ jobs:
             exit 1
           fi
           while read -r digest name; do
-            if ! printf '%s' "$digest" | grep -Eq '^[0-9a-f]{64}$' || [ -z "$name" ]; then
+            if ! grep -Eq '^[0-9a-f]{64}$' <<< "$digest" || [ -z "$name" ]; then
               echo "ERROR: malformed sha256sum record: '$digest  $name'" >&2
               exit 1
             fi
@@ -432,7 +432,7 @@ jobs:
             exit 1
           fi
           while read -r digest name; do
-            if ! printf '%s' "$digest" | grep -Eq '^[0-9a-f]{64}$' || [ -z "$name" ]; then
+            if ! grep -Eq '^[0-9a-f]{64}$' <<< "$digest" || [ -z "$name" ]; then
               echo "ERROR: malformed sha256sum record: '$digest  $name'" >&2
               exit 1
             fi

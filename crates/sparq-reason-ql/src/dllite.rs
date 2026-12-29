@@ -106,7 +106,7 @@ const OWL_LEGAL_DECL_TYPES: &[&str] = &[
 ];
 
 // Declarations can follow their uses. A logical declaration takes precedence.
-fn annotation_only(triples: &[Triple]) -> FxHashSet<&str> {
+fn property_declarations(triples: &[Triple]) -> (FxHashSet<&str>, FxHashSet<&str>) {
     let mut annotations = FxHashSet::default();
     let mut logical = FxHashSet::default();
     for t in triples {
@@ -126,7 +126,7 @@ fn annotation_only(triples: &[Triple]) -> FxHashSet<&str> {
         }
     }
     annotations.retain(|p| !logical.contains(p));
-    annotations
+    (annotations, logical)
 }
 
 /// A basic role: a named property, or its inverse. Equality/ordering is by IRI + direction so
@@ -306,8 +306,9 @@ impl TBox {
     /// - `[ owl:onProperty R ; owl:someValuesFrom owl:Thing ] rdfs:subClassOf A` → `∃R ⊑ A`.
     ///
     /// Domain, range and subproperty axioms on annotation-only properties have no
-    /// logical effect. Distinct values for one restriction field invalidate every
-    /// axiom using that restriction. Each such axiom counts once in `skipped`.
+    /// logical effect. A declared object or datatype subproperty of an annotation-only
+    /// property counts once in `skipped`. Distinct values for one restriction field
+    /// invalidate every axiom using that restriction. Each such axiom counts once in `skipped`.
     ///
     /// `owl:disjointWith`, `owl:propertyDisjointWith`, and `owl:complementOf` are counted in
     /// `consistency_relevant` (QL-legal but not used for rewriting — see `TBox::consistency_relevant`).
@@ -346,15 +347,23 @@ impl TBox {
         // `rdfs:subClassOf` RHS are here (see `index_complements`), which is exactly the set whose
         // tally moves from the `owl:complementOf` triple to the consuming subClassOf axiom.
         let complements = index_complements(triples);
-        let annotations = annotation_only(triples);
+        let (annotations, logical) = property_declarations(triples);
 
         for t in triples {
             let p = t.predicate.as_str();
             if (p == domain() || p == range() || p == sub_property_of())
-                && (matches!(&t.subject, NamedOrBlankNode::NamedNode(n) if annotations.contains(n.as_str()))
-                    || (p == sub_property_of()
-                        && matches!(&t.object, Term::NamedNode(n) if annotations.contains(n.as_str()))))
+                && matches!(&t.subject, NamedOrBlankNode::NamedNode(n) if annotations.contains(n.as_str()))
             {
+                continue;
+            }
+            if p == sub_property_of()
+                && matches!(&t.object, Term::NamedNode(n) if annotations.contains(n.as_str()))
+            {
+                // An undeclared subproperty can itself be an annotation property.
+                if matches!(&t.subject, NamedOrBlankNode::NamedNode(n) if logical.contains(n.as_str()))
+                {
+                    tbox.skipped += 1;
+                }
                 continue;
             }
             match p {

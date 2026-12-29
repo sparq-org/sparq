@@ -11,10 +11,7 @@ const SELECTIVE_IRI: &str = "urn:sparq:vcq:method:selective-disclosure:v1";
 pub(crate) const ISSUER: &str = "https://www.w3.org/2018/credentials#issuer";
 
 pub(crate) fn parse(text: &str) -> Outcome<Vec<Triple>> {
-    oxttl::NTriplesParser::new()
-        .for_slice(text.as_bytes())
-        .collect::<Result<_, _>>()
-        .map_err(|_| Rejection::Credential)
+    sparq_canon::parse_ntriples(text).map_err(|_| Rejection::Credential)
 }
 
 fn named(iri: &str) -> Outcome<NamedNode> {
@@ -622,6 +619,7 @@ impl ProofMethod for Reevaluation {
         };
         let (result, commitment) = evaluate(req, digest, &disclosed.dataset, *self)?;
         Ok(Evidence {
+            conditions: Vec::new(),
             result,
             commitment,
             proof: serde_json::to_vec(&disclosed).map_err(|_| Rejection::Malformed)?,

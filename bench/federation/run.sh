@@ -71,7 +71,7 @@ if [ ! -x "$SPARQ_SERVER_BIN" ]; then
 fi
 # The federator needs the engine's SERVICE eval compiled in; a stock (feature-off)
 # binary's --help carries no --service-allow flag — fail fast + loud, not at query time.
-if ! "$SPARQ_SERVER_BIN" --help 2>&1 | grep -q -- '--service-allow'; then
+if ! "$SPARQ_SERVER_BIN" --help 2>&1 | grep -- '--service-allow' >/dev/null; then
   die "this sparq-server build has no SERVICE federation — rebuild: cargo build --release -p sparq-server --features service"
 fi
 

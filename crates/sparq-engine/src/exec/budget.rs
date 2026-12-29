@@ -443,7 +443,7 @@ pub(crate) fn remaining_timeout() -> Option<std::time::Duration> {
     feature = "service",
     feature = "service-local"
 ))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ByteSavepoint {
     extra_bytes: usize,
     exceeded: Option<BudgetExceeded>,
@@ -922,7 +922,7 @@ pub(crate) fn repeatable_pattern(b: &QueryBudget, pattern: &spargebra::algebra::
 
 /// Avoid opening index ranges for a plan that cannot be used.
 /// This read leaves the choice of plan to the executor.
-#[cfg(any(feature = "dp-planner", feature = "value-join"))]
+#[cfg(any(not(target_arch = "wasm32"), feature = "dp-planner", feature = "value-join"))]
 pub(super) fn ordinary_plan_required() -> bool {
     ACTIVE.with(|a| {
         let limits = a.get();
