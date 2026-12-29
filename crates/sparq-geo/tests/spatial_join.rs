@@ -107,6 +107,8 @@ enum Action {
     Decline,
     BadLength,
     DeclineAfterFirst,
+    /// Report every target as a hit for the first probes.
+    Dense(usize),
     Cancel(Arc<AtomicBool>),
     Expire(Instant),
 }
@@ -190,6 +192,11 @@ impl SpatialProvider for Observed {
             Action::Repeat => {
                 for row in &mut hits {
                     row.extend_from_within(..);
+                }
+            }
+            Action::Dense(probes) => {
+                for row in hits.iter_mut().take(probes.saturating_sub(batch.start)) {
+                    *row = q.targets.to_vec();
                 }
             }
             Action::DeclineAfterFirst if batch.start > 0 => return None,
@@ -835,6 +842,80 @@ fn one_probe_skips_large_postings_and_filters_in_parallel() {
     assert!(index.batches().is_empty());
 }
 
+/// Count the exact checks. Return the rows, the checks and the batches asked for.
+fn counted(g: &Graph, q: &str, action: Action) -> (Bag, usize, usize) {
+    let index = Observed::new(GeoIndex::build(g), action);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let mut reg = geof_registry();
+    let name = format!("{}sfIntersects", vocab::GEOF_NS);
+    let exact = reg.get(&name).unwrap().clone();
+    reg.register(name, move |args| {
+        count.fetch_add(1, Ordering::Relaxed);
+        exact(args)
+    });
+    let rows = with_functions(&reg, || {
+        with_spatial_index(index.clone(), || bag(query(g, q)))
+    });
+    let calls = calls.load(Ordering::Relaxed);
+    (rows.unwrap(), calls, index.batches().len())
+}
+
+#[test]
+fn few_probes_use_the_index_when_an_exact_check_is_dear() {
+    const N: usize = 16384;
+    let ring = |x: usize, vertices: usize| {
+        let x = x as f64;
+        let ring: Vec<_> = (0..=vertices)
+            .map(|i| std::f64::consts::TAU * (i % vertices) as f64 / vertices as f64)
+            .map(|t| format!("{:.6} {:.6}", x + 0.4 * t.cos(), 0.4 * t.sin()))
+            .collect();
+        format!("POLYGON(({}))", ring.join(","))
+    };
+    let points: Vec<_> = (0..N).map(|i| format!("POINT({i} 0)")).collect();
+    let plots: Vec<_> = (0..N).map(|i| ring(i, 12)).collect();
+    let (detailed, cheap) = (ring(5, 600), "LINESTRING(4.9 0,7.1 0)".to_owned());
+    let q = select(INTERSECTS);
+    // One point layer and one layer of polygons, with an index on both, on the
+    // layer alone, or on the probe alone. Without an index entry for a layer
+    // the join can't spare a check.
+    for (probe, layer, indexed, matches, by_index) in [
+        (&detailed, &points, true, 1, true),
+        (&cheap, &plots, true, 3, true),
+        (&cheap, &points, true, 3, false),
+        (&detailed, &points, false, 1, false),
+        (&cheap, &plots, false, 3, false),
+    ] {
+        let probe = [(probe.as_str(), true)];
+        let layer: Vec<_> = layer.iter().map(|s| (s.as_str(), indexed)).collect();
+        for g in [layers(&probe, &layer), layers(&layer, &probe)] {
+            let (rows, checks, batches) = counted(&g, &q, Action::Normal);
+            assert_eq!(rows.len(), matches);
+            assert_eq!(batches, usize::from(by_index));
+            assert_eq!(checks, if by_index { matches } else { N });
+        }
+    }
+}
+
+#[test]
+fn one_dense_probe_does_not_switch_the_plan() {
+    // So many targets leave one probe in each batch. Each line meets one point.
+    const N: usize = 33000;
+    let points: Vec<_> = (0..N).map(|i| format!("POINT({i} 0)")).collect();
+    let points: Vec<_> = points.iter().map(|s| (s.as_str(), true)).collect();
+    let lines: Vec<_> = (0..5)
+        .map(|i| format!("LINESTRING({i} -1,{i} 1)"))
+        .collect();
+    let lines: Vec<_> = lines.iter().map(|s| (s.as_str(), true)).collect();
+    let g = layers(&lines, &points);
+    let q = select(INTERSECTS).replace("?l ?r", "(COUNT(*) AS ?n)");
+    for (dense, checks, batches) in [(0, 5, 5), (1, N + 4, 5), (2, 5 * N, 2)] {
+        let (rows, checked, asked) = counted(&g, &q, Action::Dense(dense));
+        assert_eq!(rows, Bag::from([(vec![Some(Literal::from(5).into())], 1)]));
+        assert_eq!((checked, asked), (checks, batches), "{dense} dense probes");
+    }
+}
+
 #[test]
 fn a_dense_first_batch_can_only_switch_to_a_product_that_fits() {
     // Four probes fill the first reply. The last one misses every point.
@@ -934,6 +1015,55 @@ fn declined_join_prunes_with_the_third_component_first() {
     assert_eq!(actual, expected);
     assert_eq!(index.batches().len(), 1);
     assert_eq!(calls.load(Ordering::Relaxed), (1 + 2 + 3) * 9);
+}
+
+#[test]
+fn each_filter_runs_as_soon_as_its_parts_are_joined() {
+    // Nine spatial pairs, three values of ?n and five of ?m. The part with ?m
+    // comes first, but only the one with ?n can reject rows on its own.
+    let mut g = layers(&[("POINT(0 0)", true); 3], &[("POINT(0 0)", true); 3]);
+    let fourth: Vec<_> = (0..5)
+        .map(|i| [iri("urn:d"), iri("urn:fourth"), Literal::from(i).into()])
+        .collect();
+    g.apply_delta(&fourth, &[]).unwrap();
+    let q = format!(
+        "{PREFIX} SELECT ?l ?r ?n ?m WHERE {{ ?t <urn:fourth> ?m . {PATTERNS} ?s <urn:third> ?n .
+        FILTER({INTERSECTS} && geof:sfTouches(?n, ?m) && geof:sfWithin(?l, ?n)) }}"
+    );
+    // The join takes no calls but these relations. Give the last two another
+    // meaning, and count the pairs that reach them.
+    let calls = [(); 2].map(|_| Arc::new(AtomicUsize::new(0)));
+    let mut reg = geof_registry();
+    let [late, early] = calls.clone();
+    reg.register(format!("{}sfTouches", vocab::GEOF_NS), move |args| {
+        late.fetch_add(1, Ordering::Relaxed);
+        Ok(Literal::from(args[0] == args[1]).into())
+    });
+    reg.register(format!("{}sfWithin", vocab::GEOF_NS), move |args| {
+        early.fetch_add(1, Ordering::Relaxed);
+        let keep = args[0] == iri("urn:left1") && args[1] == Literal::from(2).into();
+        Ok(Literal::from(keep).into())
+    });
+    let run = |action| {
+        let index = Observed::new(GeoIndex::build(&g), action);
+        let rows = with_functions(&reg, || {
+            with_spatial_index(index.clone(), || bag(query(&g, &q)))
+        });
+        assert_eq!(index.batches().len(), 1);
+        (
+            rows.unwrap(),
+            calls.each_ref().map(|n| n.swap(0, Ordering::Relaxed)),
+        )
+    };
+    let expected = with_functions(&reg, || bag(query(&g, &q))).unwrap();
+    assert_eq!(expected.len(), 3);
+    calls.iter().for_each(|n| n.store(0, Ordering::Relaxed));
+    for action in [Action::Normal, Action::Decline] {
+        let (rows, [late, early]) = run(action);
+        assert_eq!(rows, expected);
+        assert_eq!(early, 9 * 3, "pairs with ?n");
+        assert_eq!(late, 3 * 5, "pairs with ?m, for the rows that are left");
+    }
 }
 
 #[test]

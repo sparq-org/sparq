@@ -78,6 +78,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Indexed GeoSPARQL joins** choose between the spatial index and direct checks by
+  the size of the geometries. Up to four rows against a large layer always skipped the
+  index before. Now they use it when the checks would be expensive, for example to find
+  what lies in one detailed region. One row that covers the whole layer no longer
+  switches the index off for the other rows (#7964).
 - **Workspace Rust callers** now use `p256` 0.14. The JOSE, SAML and SSI helpers
   in `sparq-lws-authn` and its suites use `p256::PublicKey`. The ECDSA helpers in
   `sparq-vc` and `sparq-zk-answers` use `p256::ecdsa::VerifyingKey` and

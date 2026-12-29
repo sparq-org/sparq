@@ -372,6 +372,46 @@ impl<'a> Side<'a> {
     }
 }
 
+/// Is it cheaper to check every pair than to group a large layer for the index?
+///
+/// An exact check mostly reads the layer's geometry and visits the probe's
+/// vertices, and both follow the length of the literals. Look at the data
+/// alone, never at a clock: the two plans return rows in different orders, so
+/// a timed choice could change the order from one run to the next. A wrong
+/// estimate costs time, never an answer.
+fn checks_are_cheap(
+    graph: &Graph,
+    indexed: &FxHashSet<Id>,
+    (small, sc): (&Bindings, usize),
+    (large, lc): (&Bindings, usize),
+) -> bool {
+    // All in bytes of layer literal read: a check without its geometries, the
+    // probe bytes that cost as much as one of them, and the grouping of one
+    // layer row. The last leaves room for checks that run on several cores.
+    const CHECK: usize = 85;
+    const PROBE_BYTES: usize = 60;
+    const GROUPING: usize = 256;
+    const SAMPLE: usize = 64;
+    // The index can't rule out any other value, so it saves no check there.
+    let length = |id: Id| {
+        let parts = indexed.contains(&id).then(|| graph.dict().term_parts(id));
+        match parts {
+            Some(sparq_core::dict::TermParts::Lit { value, .. }) => Some(value.len()),
+            _ => None,
+        }
+    };
+    let probes = small.rows.iter().filter_map(|row| length(row[sc]));
+    let (probes, bytes) = probes.fold((0, 0), |(n, sum), len| (n + 1, sum + len));
+    let step = large.rows.len().div_ceil(SAMPLE).max(1);
+    let sample = large.rows.iter().step_by(step);
+    let rows = sample.len();
+    let saved: usize = sample
+        .filter_map(|row| length(row[lc]))
+        .map(|len| probes * (CHECK + len) + bytes / PROBE_BYTES)
+        .sum();
+    saved < GROUPING * rows
+}
+
 /// False means no rows were emitted. A later decline expands only that
 /// batch, without replaying earlier filters.
 fn probe(
@@ -382,16 +422,23 @@ fn probe(
     right: &Bindings,
     out: &mut JoinOutput,
 ) -> Result<bool, String> {
-    // A handful of scans costs less than building, sorting and validating
-    // postings for a large layer. Do not forfeit pruning needed by a budget.
-    let (a, b) = (left.rows.len(), right.rows.len());
-    let few = a.min(b) <= PROBE_BATCH && a.max(b) >= 16_384 && out.reorder;
-    if few && a.min(b) <= 4 {
-        return Ok(false);
-    }
     let (Some(lc), Some(rc)) = (left.col(edge.a), right.col(edge.b)) else {
         return Ok(false);
     };
+    // Very few cheap checks cost less than building, sorting and validating
+    // postings for a large layer. Do not forfeit pruning needed by a budget.
+    let (a, b) = (left.rows.len(), right.rows.len());
+    let few = a.min(b) <= PROBE_BATCH && a.max(b) >= 16_384 && out.reorder;
+    if few {
+        let (small, large) = if a <= b {
+            ((left, lc), (right, rc))
+        } else {
+            ((right, rc), (left, lc))
+        };
+        if checks_are_cheap(out.graph, indexed, small, large) {
+            return Ok(false);
+        }
+    }
     if matches!(edge.relation, SpatialJoinRelation::DistanceWithin { .. }) {
         if let (Some(l), Some(r)) = (left.rows.first(), right.rows.first()) {
             if indexed.contains(&l[lc])
@@ -420,13 +467,42 @@ fn probe(
         targets: &large.ids,
     };
     // Bound a dense reply to HIT_BATCH IDs or one probe, whichever is larger.
+    // The density check below holds two replies, every other step one.
     // A LIMIT can finish on the first hit, so avoid probing ahead there.
     let batch_size = if out.cap == usize::MAX {
         (HIT_BATCH / query.targets.len()).clamp(1, PROBE_BATCH)
     } else {
         1
     };
-    let check_density = few && out.cap == usize::MAX;
+    let mut batches = (0..query.probes.len())
+        .step_by(batch_size)
+        .map(|start| start..(start + batch_size).min(query.probes.len()));
+    let ask = |batch: std::ops::Range<usize>| {
+        budget::check(0)?;
+        let hits = index
+            .join_candidates(&query, batch.clone())
+            .filter(|v| v.len() == batch.len());
+        budget::check(0)?;
+        Ok::<_, String>((batch, hits))
+    };
+    let first = ask(batches.next().expect("small.ids is not empty"))?;
+    let Some(hits) = &first.1 else {
+        return Ok(false);
+    };
+    // With few probes left and no pruning so far, crossing the inputs saves
+    // further tree walks. The exact filter still runs. One probe that covers
+    // the whole layer says little about the next, so look at two if there are.
+    let dense = |hits: &[Vec<Id>]| hits.iter().all(|row| row.len() == query.targets.len());
+    let mut second = None;
+    if few && out.cap == usize::MAX && dense(hits) {
+        if hits.len() == 1 {
+            second = batches.next().map(ask).transpose()?;
+        }
+        match &second {
+            Some((_, hits)) if !hits.as_deref().is_some_and(dense) => {}
+            _ => return Ok(false),
+        }
+    }
     let mut push = |l: &Row, r: &Row| {
         if reverse {
             out.push(r, l)
@@ -438,21 +514,9 @@ fn probe(
     // probe so we visit it once per small group and the exact filter can
     // reuse both operands. Repeated provider hits set the same bit.
     let mut masks = FxHashMap::<Id, u16>::default();
-    for start in (0..query.probes.len()).step_by(batch_size) {
-        budget::check(0)?;
-        let batch = start..(start + batch_size).min(query.probes.len());
-        let hits = index
-            .join_candidates(&query, batch.clone())
-            .filter(|v| v.len() == batch.len());
-        budget::check(0)?;
-        if start == 0 {
-            let Some(first) = &hits else { return Ok(false) };
-            // With few probes left and no pruning so far, crossing the
-            // inputs saves further tree walks. The exact filter still runs.
-            if check_density && first.iter().all(|row| row.len() == query.targets.len()) {
-                return Ok(false);
-            }
-        }
+    let asked = std::iter::once(first).chain(second).map(Ok);
+    for reply in asked.chain(batches.map(ask)) {
+        let (batch, hits) = reply?;
         let ids = &query.probes[batch];
         for (group, chunk) in ids.chunks(GROUP).enumerate() {
             let probes: SmallVec<[_; GROUP]> = chunk.iter().map(|id| &small.rows[id]).collect();
