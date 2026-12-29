@@ -13438,7 +13438,8 @@ mod slow_update_tests {
         let mut applier = ServerApplier::new(Arc::new(ServerConfig::default()))
             .with_slow_queries(state.slow_queries.clone());
         let base = Graph::default();
-        let insert = |i: u8| format!("INSERT DATA {{ <http://ex/{i}> <http://ex/p> 1 }}");
+        let insert =
+            |i: u8| WriteOp::Sparql(format!("INSERT DATA {{ <http://ex/{i}> <http://ex/p> 1 }}"));
         let recorded = || {
             let mut out = String::new();
             state.slow_queries().unwrap().render_metrics(&mut out);
@@ -13446,11 +13447,11 @@ mod slow_update_tests {
         };
 
         let mut working = applier.fork(&base).unwrap();
-        applier.apply(&mut working, &WriteOp::Sparql(insert(1))).unwrap();
+        applier.apply(&mut working, &insert(1)).unwrap();
         applier.apply(&mut working, &WriteOp::Sparql("nonsense".to_owned())).unwrap_err();
         assert_eq!(recorded(), "sparq_slow_queries_total 1", "the failed one");
         let mut working = applier.fork(&base).unwrap();
-        applier.apply(&mut working, &WriteOp::Sparql(insert(1))).unwrap();
+        applier.apply(&mut working, &insert(1)).unwrap();
         applier.apply(&mut working, &insert(3)).unwrap();
         applier.seal(working).unwrap();
         assert_eq!(recorded(), "sparq_slow_queries_total 3");
