@@ -318,12 +318,22 @@ def names_a_lane(holder: dict) -> bool:
 
 
 def machines_of(job: dict, lane: str | None) -> list[tuple[str, str]]:
-    """(what it runs on, its lane) for each leg; `lane` is the one all legs share, if any."""
-    matrix = (job.get("strategy") or {}).get("matrix")
-    rows = matrix.get("include", [{}]) if isinstance(matrix, dict) else [{}]
+    """(what it runs on, its lane) for each leg; `lane` is the one all legs share, if any.
+
+    Raises ValueError when the machines come from the matrix in a way this cannot read."""
     machine = str(job.get("runs-on"))
-    return [(f"{machine} {row}".lower() if "matrix." in machine else machine.lower(),
-             lane or str(row.get("lane"))) for row in rows]
+    if not re.search(r"\bmatrix\b", machine):
+        return [(machine.lower(), str(lane))]
+    axis = re.fullmatch(r"\$\{\{\s*matrix(?:\.([\w-]+)|\['([^']+)'\])\s*\}\}", machine.strip())
+    matrix = (job.get("strategy") or {}).get("matrix")
+    if not axis or not isinstance(matrix, dict):
+        raise ValueError(f"cannot read the machines of {machine}")
+    key = axis[1] or axis[2]
+    values, rows = matrix.get(key, []), matrix.get("include", [])
+    if not isinstance(values, list) or not isinstance(rows, list):
+        raise ValueError(f"cannot read the machines of {machine}")
+    return ([(str(value).lower(), str(lane)) for value in values]
+            + [(str(row[key]).lower(), lane or str(row.get("lane"))) for row in rows if key in row])
 
 
 def lanes_of(name: str, job_id: str, job: dict) -> tuple[set[str], list[str]]:
@@ -344,7 +354,8 @@ def lanes_of(name: str, job_id: str, job: dict) -> tuple[set[str], list[str]]:
     literal = re.search(rf"'({prefix}[^']*)'", group)
     if literal:
         lanes, named = {literal[1]}, f"'{literal[1]}'"
-    elif isinstance(matrix, dict) and set(matrix) == {"include"}:
+    elif (isinstance(matrix, dict) and set(matrix) == {"include"}
+          and isinstance(matrix["include"], list)):
         lanes, named = {str(row.get("lane")) for row in matrix["include"]}, "matrix.lane"
     else:
         lanes, named = set(), "'<lane>'"
@@ -352,7 +363,12 @@ def lanes_of(name: str, job_id: str, job: dict) -> tuple[set[str], list[str]]:
     if group != expected:
         problems.append(f"{where}: the group is {group!r}, expected {expected!r}")
     problems += [f"{where}: {lane} is not a declared lane" for lane in sorted(lanes - declared)]
-    for system, lane in machines_of(job, literal[1] if literal else None):
+    try:
+        machines = machines_of(job, literal[1] if literal else None)
+    except ValueError as error:
+        machines = []
+        problems.append(f"{where}: {error}")
+    for system, lane in machines:
         if lane in LANES and (lane == MAC_LANE) != ("macos" in system):
             problems.append(f"{where}: {system} in {lane}, but {MAC_LANE} is for Mac jobs alone")
     return lanes, problems
@@ -389,6 +405,14 @@ def lane_problems(docs: dict[str, dict]) -> list[str]:
     stale = ALONE_IN_A_LANE - {user for users in holders.values() for user in users}
     stale |= (set(OUTSIDE_THE_LANES) | set(NOT_STARTED_BY_A_PUSH)) - exceptions
     return problems + [f"{entry}: listed as an exception, but gone" for entry in sorted(stale)]
+
+
+def spread_over(job: dict, systems, lane=None, runs_on="${{ matrix.os }}", **more) -> None:
+    """Run `job`, which has a lane and no matrix, once for each of `systems`."""
+    lane = lane or re.search(rf"'({LANE}[^']*)'", job["concurrency"]["group"])[1]
+    job["strategy"] = {"matrix": {**({} if systems is None else {"os": systems}), **more}}
+    job["runs-on"] = runs_on
+    job["concurrency"]["group"] = lane_group(f"'{lane}'", "store-tests", matrix=True)
 
 
 class RunnerLanes(unittest.TestCase):
@@ -430,6 +454,9 @@ class RunnerLanes(unittest.TestCase):
             job["concurrency"]["group"] = re.sub(old, new, group)
             self.assertNotEqual(job["concurrency"]["group"], group)
 
+        def spread(docs, systems, lane=None, runs_on="${{ matrix.os }}", **more):
+            return spread_over(store(docs), systems, lane, runs_on, **more)
+
         a_lane = {"group": f"{LANE}1", "queue": "max"}
         faults = (
             ("no lane", lambda docs: store(docs).pop("concurrency")),
@@ -470,6 +497,20 @@ class RunnerLanes(unittest.TestCase):
              lambda docs: regroup(store(docs), LANE + r"\d+", MAC_LANE)),
             (f"{MAC_LANE} is for Mac jobs alone",
              lambda docs: store(docs).update({"runs-on": "macos-15"})),
+            (f"{MAC_LANE} is for Mac jobs alone",
+             lambda docs: spread(docs, ["macos-15", "windows-latest"])),
+            (f"{MAC_LANE} is for Mac jobs alone",
+             lambda docs: spread(docs, ["macos-15"], include=[{"extra": 1}])),
+            (f"{MAC_LANE} is for Mac jobs alone", lambda docs: spread(
+                docs, None, include=[{"os": "macos-15"}], runs_on="${{ matrix['os'] }}")),
+            (f"{MAC_LANE} is for Mac jobs alone", lambda docs: spread(
+                docs, None, lane=MAC_LANE, include=[{"os": "ubuntu-latest", "label": "macos-cross"}])),
+            ("cannot read the machines", lambda docs: spread(docs, ["a"], include=None)),
+            ("cannot read the machines", lambda docs: spread(docs, "${{ fromJSON(inputs.os) }}")),
+            ("cannot read the machines",
+             lambda docs: spread(docs, ["a"], runs_on="${{ matrix.os || 'macos-15' }}")),
+            ("tauri-build: the group is", lambda docs: rows(docs)["strategy"]["matrix"].update(
+                include="${{ fromJSON(inputs.rows) }}")),
             ("a job that takes hours", lambda docs: regroup(store(docs), LANE + r"\d+", f"{LANE}4")),
             ("ci-fast.yml:ci-fast: names a lane", lambda docs: docs["ci-fast.yml"]["jobs"][
                 "ci-fast"].update(concurrency={"group": "Post-Merge-Lane-3"})),
@@ -512,6 +553,14 @@ class RunnerLanes(unittest.TestCase):
                 put_in(docs)
                 found = lane_problems(docs)
                 self.assertTrue(any(message in problem for problem in found), found)
+
+    def test_a_mac_job_spread_over_an_axis_may_use_the_mac_lane(self):
+        for systems, lane in ((["macos-15", "macos-15-intel"], MAC_LANE),
+                              (["ubuntu-latest", "windows-latest"], None)):
+            with self.subTest(systems):
+                docs = copy.deepcopy(self.docs)
+                spread_over(docs["windows-store.yml"]["jobs"]["store-tests"], systems, lane)
+                self.assertEqual(lane_problems(docs), [])
 
     def test_each_way_to_share_a_group_is_reported(self):
         alerts = "Nightly-Alerts-${{ github.event.workflow_run.workflow_id }}"
