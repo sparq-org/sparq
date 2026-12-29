@@ -1919,7 +1919,8 @@ fn check_layout(tables: &Tables, plan: &Plan) -> usize {
             assert_eq!(actual[3 + f][p].iter().sum::<usize>(), input[p]);
         }
     }
-    if joins != 1 || groups == 1 {
+    let rows = plan.needs_rows();
+    if !rows && groups == 1 {
         return 0;
     }
 
@@ -1932,35 +1933,35 @@ fn check_layout(tables: &Tables, plan: &Plan) -> usize {
         .map(|n| n - 1)
         .sum::<usize>();
     let f = plan.fact_holders.len() * plan.parts;
-    let size = &plan.sizes[0];
-    let headers = 3 * (13 * facts + 12 * (f + size.steps.len()));
-    let opened = rounds[rounds.len() - 3..]
-        .iter()
-        .flatten()
-        .flatten()
-        .sum::<usize>();
+    let stores: usize = plan.sizes.iter().map(|size| size.steps.len()).sum();
+    let headers = 3 * (13 * facts + 12 * (f + stores));
+    let mut opening = vec![];
+    open_words(&mut opening, groups, query.output);
+    let opened: usize = opening.iter().flatten().flatten().sum();
     let words = sent - headers - 24 - opened;
-    let rows = plan.needs_rows();
-    let columns = if rows { 0 } else { groups * plan.sums() };
+    if rows {
+        let variable: u128 = (0..joins)
+            .map(|j| {
+                let (size, tests) = (&plan.sizes[j], &plan.tests[j]);
+                plan::cost(size, &query.joins[j], tests, 0, plan.spread(j)).0
+            })
+            .sum();
+        // Without groups each dealer sends one number for its full products.
+        let sums = if groups == 1 { f.min(3) } else { 0 };
+        let fixed = plan::row_extra(query, f, plan.rows) + sums;
+        assert_eq!(words as u128, variable + fixed as u128);
+        // The party that deals for the most tables sets the time.
+        return words * 3 * f.div_ceil(3) / f + 4 * plan::ROUND;
+    }
+    let columns = groups * plan.sums();
     let (variable, together) = plan::cost(
-        size,
+        &plan.sizes[0],
         &query.joins[0],
         &plan.tests[0],
         columns,
         plan.spread(0),
     );
-    let fixed = if rows {
-        plan::row_extra(query, f, plan.rows)
-    } else {
-        0
-    };
-    let extra_rounds = if rows { 4 } else { usize::from(!together) };
-    if rows {
-        assert_eq!(words as u128, variable + fixed as u128);
-        // The party that deals for the most tables sets the time.
-        return words * 3 * f.div_ceil(3) / f + extra_rounds * plan::ROUND;
-    }
-    let price = words + extra_rounds * plan::ROUND;
+    let price = words + usize::from(!together) * plan::ROUND;
     assert_eq!(price as u128, variable);
     price
 }

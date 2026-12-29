@@ -1,6 +1,6 @@
 //! Zero tests and thresholds in three rounds, with tables that are used once.
 //!
-//! Roles rotate over thirds or whole fact holders. The dealer keeps a summand s.
+//! Roles rotate over thirds or whole fact tables. The dealer keeps a summand s.
 //! First and second exchange theirs to get t. Addition is either XOR
 //! (exclusive or) or field addition. In each exchange a fresh mask shared
 //! with the dealer hides the sender's summand from its peer. The three

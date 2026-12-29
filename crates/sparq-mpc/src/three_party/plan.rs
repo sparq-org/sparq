@@ -15,7 +15,7 @@ use crate::partial::MpcError;
 /// Each of the two failure probabilities of a table is at most `2^-FAILURE_BITS`.
 pub const FAILURE_BITS: u32 = 45;
 
-/// Maximum sum over joins of bins per fact holder times tested holder pairs.
+/// Maximum sum over joins of bins per fact table times tested pairs of a fact table and a register.
 /// A holder skips its own register only if the join has another register holder.
 /// With 63-bit match words this bounds accidental matches outside the span by `2^-32`.
 /// This is not a memory limit. A plan below it can need more memory than one machine has.
@@ -1424,6 +1424,17 @@ mod tests {
                 let mut dealt = [0; 3];
                 (0..p.facts()).for_each(|f| dealt[p.block(f)] += 1);
                 assert_eq!(dealt, [p.facts() / 3; 3]);
+                // Every store is safe for all tables tested against it, with the smallest step.
+                let tested = parts * if holders == 1 { 1 } else { holders - 1 };
+                for size in p.sizes() {
+                    assert_eq!(size.steps.len(), holders);
+                    for &(_, step) in &size.steps {
+                        let bound =
+                            |q| store_bound(1 << 16, size.buckets(), size.bucket, q, tested);
+                        assert!(bound(step) <= MAX_LOG_FAILURE);
+                        assert!(bound(step - 1) > MAX_LOG_FAILURE);
+                    }
+                }
             }
         }
         // Summing by bin divides every table evenly already.

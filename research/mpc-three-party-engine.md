@@ -652,7 +652,9 @@ for rows, compare only the last two. Each extra round costs
 A round lasts as long as its busiest party. With columns the ranges are thirds
 of all bins. With rows a party deals for whole tables, up to `ceil(F/3)` of them. So the
 planner multiplies the words for rows by `3 ceil(F/3) / F`, rounded down, before it adds the
-rounds. The factor is one with `s = 3`, or if `n` is a multiple of three.
+rounds. The factor is one with `s = 3`, or if `n` is a multiple of three. This is an
+estimate, because the messages within a step differ between the roles. With four or more fact
+holders the busiest party can send slightly more with the chosen `s` than with the other.
 
 For rows the variable cost already includes local amounts, the spread maps and
 the traffic of both map rounds. Add the following terms. Here `k` is the number of joins

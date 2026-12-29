@@ -9,7 +9,7 @@
 //! parties. One observer is missing the mask shared by its neighbours.
 //! The masked summands therefore reveal only the sum at an opening.
 //!
-//! Roles rotate over thirds or whole fact holders. The one-round reorderings
+//! Roles rotate over thirds or whole fact tables. The one-round reorderings
 //! use summands held by a pair of parties. See [`super::reorder`].
 
 use std::ops::Range;
