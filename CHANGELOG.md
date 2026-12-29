@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **sparq-lws-core (`log-shipping`):** move the writer to a read replica without losing a
+  confirmed write. `POST /admin/handover`, with the drain token, refuses changes until the
+  replicas that it names have everything, ends the writer and returns a token.
+  `sparq-lws-core promote --at <token>` makes a stopped replica the writer, and
+  `sparq-lws-core handover-token` prints the token again. Name each replica with the new
+  `SOLID_SERVER_REPLICA_NAME`. The replica feed keeps answering while the writer drains. For
+  Rust hosts: `Drain::pause`, `EmbeddedSparqClient::{hand_over, promote, handover_token}`.
+  `Drain::ready` now takes a closure that can run again after a pause.
+- **sparq-core (`log-shipping`):** `Graph::hand_over_writer` and `Graph::promote_replica` pass
+  the writer role on at an exact position.
 - **OWL 2 EL, QL and RL membership** on the full structural model in `sparq-reason-dl`.
   `owl2dl::check_profiles` combines the OWL 2 DL report with the profile grammars and
   EL property chain restrictions. It reports violations with source triple indices,

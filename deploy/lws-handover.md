@@ -3,7 +3,9 @@
 Use one serving writer. Blue owns the index and WAL until its last handle closes.
 Green may **wait** on the same filesystem. Only the lock holder can open the
 index, initialize the byte plane and start serving. Sharing an object bucket
-does not change this rule.
+does not change this rule. To move the writer to **another host** without moving its
+volume, use log shipping and
+[hand over to a replica](../skills/solid-lws-server/references/read-replicas.md#move-the-writer-to-a-replica).
 
 ## Plan the switch
 

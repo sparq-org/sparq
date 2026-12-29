@@ -283,7 +283,11 @@ Replicas refuse mutations and notification channels with 421. A full
 position wait queue, stalled read or unavailable object gets 503. Feed 409
 or 410 means the replica needs a fresh image. This gives read-your-writes
 and immediate indexed WAC revocation on a continuous history. It provides
-no offline reads or failover.
+no offline reads or failover. To move the writer to another host, name each
+replica with `SOLID_SERVER_REPLICA_NAME`, send `POST /admin/handover` with the drain
+token to the writer, then run `sparq-lws-core promote --at <token>` on one stopped
+replica. `sparq-lws-core handover-token` prints the token again. See the
+[handover steps](references/read-replicas.md#move-the-writer-to-a-replica).
 
 ### How to run the P0-9 measurement
 

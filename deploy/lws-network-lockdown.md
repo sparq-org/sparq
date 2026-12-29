@@ -22,7 +22,8 @@ key. Resource names, metadata and access-control documents are in that index.
 - Unless you turn on the read-replica feed, no operator route returns resource bytes or
   index rows. The feed is off by default and returns the whole index to whoever holds its
   token: see below. A snapshot answers with its timestamp, and an accepted drain or
-  key-maintenance call with a status alone. `/livez` and `/readyz` report health only.
+  key-maintenance call with a status alone. A handover answers with a log position, a digest
+  and names of replicas. `/livez` and `/readyz` report health only.
 - An operator credential is not a data credential. Neither `SOLID_SERVER_SNAPSHOT_TOKEN`
   nor `SOLID_SERVER_DRAIN_TOKEN` opens a resource, a query endpoint or a key-maintenance
   route.
@@ -51,6 +52,8 @@ private management path with TLS.
   bodies. Leave the token unset without replicas. With them, allow the route only from the
   replicas over TLS, and protect the token and each replica's data volume like the
   writer's own index.
+- `/admin/handover`, on a writer with the feed, takes the drain token. Whoever holds that
+  token can stop the writer, by a drain or by a handover. Neither returns index rows.
 - Key-maintenance routes below `/admin/crypt/`, in builds that serve them, have no operator
   token to unset. They accept a signed-in caller with Write access to the storage root
   (Modify in LWS mode), so grant that access only to administrators.

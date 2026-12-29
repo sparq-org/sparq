@@ -1,4 +1,5 @@
-//! Bearer credentials for the native operator routes (`/admin/drain`, `/admin/snapshot`).
+//! Bearer credentials for the native operator routes (`/admin/drain`, `/admin/handover`,
+//! `/admin/ship`, `/admin/snapshot`).
 
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};

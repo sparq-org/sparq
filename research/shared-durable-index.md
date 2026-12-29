@@ -2,8 +2,8 @@
 # A shared durable index for N instances of the Solid/LWS server (sq-54zxy)
 
 > **Status: DESIGN RECORD, partly built.** The first slice (§6.1 to §6.8) is built behind the
-> `log-shipping` feature of `sparq-core` and `sparq-lws-core`. Of the planned handover (§6.9),
-> the snapshot pins in the blob store are built. Its commands and stages 2 and 3 (§7, §8) are not.
+> `log-shipping` feature of `sparq-core` and `sparq-lws-core`, and so is the planned handover
+> (§6.9). Stages 2 and 3 (§7, §8) are not.
 >
 > Issue: **#3212** · Blocks: phase P2b of **#7187** (list of P2b items in **#7190**) ·
 > Origin: **#1248** item 4 · Related: **#918** (backup, change stream, point-in-time
@@ -229,7 +229,7 @@ removes the case.
 
 Scope: Solid mode, embedded index, object blob backend, one writer named in the configuration,
 strict reads. The slice is shipping, the feed and read replicas. A replica never becomes the
-writer in it; planned handover is a later task (§6.9). A shipping writer and a replica refuse to
+writer by itself; an operator can move the writer to one (§6.9). A shipping writer and a replica refuse to
 start on the filesystem blob backend. A `file:` blob URL is only for tests on one host.
 
 ### 6.1 Position and history
@@ -311,7 +311,7 @@ for `child-wal`. Compaction keeps the marker. Anything that replaces the content
 | Return to an older build | Start this build once with shipping off, wait until the reclaim queue is empty (§6.6), stop it, start the older build and take a new snapshot. Without the first step the older build refuses the directory. It never clears a reclaim marker left in Solid mode, and cannot restore a `root-image` | As above |
 | Snapshot restored | `root`. This also covers an encrypted restore, which changes key records and so produces a state that the snapshot's position does not name | `409` |
 | Older copy of the whole data directory put back | **Not a way to recover; restore a snapshot.** It opens, with its position as the parent. But it may name bytes deleted since, and its seal counts are behind, so an encrypted store must not write before its write keys are retired. Only `restore-snapshot` does that | Those ahead of it get `409`; the others continue |
-| Planned handover | Not in the first slice, see §6.9 | Those named continue, retention apart |
+| Planned handover | §6.9 | Those named continue, retention apart |
 | Upgrade | Replicas first. A replica stops at a frame format that it does not know | Continue |
 
 The opening frame without a parent is never put in the ship log, and it has no delete record
@@ -639,14 +639,13 @@ waits for one of two replicas. **Not modelled:** blobs, snapshot lists, the recl
 fingerprint, clocks, several entries published at once, a crash inside one apply (taken as
 atomic, as the group commit provides), and an old writer that still runs.
 
-### 6.9 Planned handover, after the first slice
+### 6.9 Planned handover
 
-Until this is built, the writer moves by a clean stop and a move of its whole data directory. A
-replica at the published position could take over, but two things are not in its index.
+Built. A replica at the published position can take over, but two things are not in its index.
 
 **Snapshot pins.** The writer knows from its own `snapshots/` directory which bytes a retained
 snapshot needs. A new writer without them would delete those bytes, and the snapshots could never
-be restored. So the pins are where any writer can read them. This part is built: every writer
+be restored. So the pins are where any writer can read them. Every writer
 on the object backend, shipping or not, stores the checksummed key list of a snapshot as
 `pins/<id>` in the blob store, which the blob listing already passes over, **before** the snapshot
 is published. At start it stores the lists that its local snapshots still lack, then pins every
@@ -659,27 +658,40 @@ reads only its own directory, so copy all of them before a return to one.
 **The other replicas.** The new writer has no ship log, so its first entry applies to the published
 position, and a replica behind that gets `410`. So the operator names those that must survive.
 
-1. `handover --wait-for <names> --time-limit <t>` on the writer: refuse new writes, finish running
-   ones, and stop background commits and snapshots. Then take the published position `P`.
-2. Wait until each named replica has asked the feed for entries after `P`; the request carries its
-   name. A replica asks only after its last apply is durable. If the time limit for steps 1 and 2
-   passes, **resume writes** and report who is missing. A second flag goes on without them; they
-   then start from a new snapshot.
-3. Check that every retained snapshot has its list; a failure resumes writes too. Then mark the
-   directory `root-replica`, close the routes, print the **handover token** and exit. The token is
-   `P` and a digest of all lists. After a crash before the marker, the directory is still the
-   writer. After the marker, `handover-token` prints the token again.
+1. `POST /admin/handover` on the writer, with the drain token, the names and a time limit. It is
+   a route and not a command, because the running writer does the work, like `/admin/drain`. Refuse
+   new changes and finish running ones, then wait for a snapshot that is being written. Reads, the
+   feed and `/readyz` go on, so the feed is served outside the gate that refuses changes.
+2. Wait until each named replica has asked the feed for entries after the **newest** position `P`;
+   the request carries its name in a header, because older writers refuse unknown fields in the body.
+   A replica asks only after its last apply is durable. Background work may still commit, and a
+   replica then takes several entries at once, so a wait for the first `P` might never end. If the
+   time limit passes, **accept changes again** and report who is missing. A second setting goes on
+   without them, unless none is there; they then start from a new snapshot.
+3. The index actor checks that the last commit is still `P`; if not, step 2 is repeated. Every
+   retained snapshot must have its list. A failure accepts changes again. Then record the
+   **handover token** beside the index, mark the directory `root-replica`, refuse every later commit
+   in this process, answer with the token and exit without a compaction. The token is `P` and a
+   digest of all lists. Before the marker, the record means nothing and the directory is still the
+   writer. After it, `handover-token` prints the token again.
 4. `promote --at <token>` on one stopped replica. It refuses unless its position is `P` and the
    lists that it reads have that digest. It marks the directory `root-writer`, and the next start
    opens a timeline from there. Point the other replicas at the new writer.
 
-If the chosen replica cannot start, the same command promotes the old directory. That is allowed
-only while no promoted directory has started as a writer: two would delete each other's bytes.
+The commit path has no new lock: safety comes from the check of `P` in the job that writes the
+marker. If the chosen replica cannot start, the same command promotes the old directory. That is
+allowed only while no promoted directory has started as a writer: two would delete each other's
+bytes. Nothing enforces it before the owner object of task 11.
 
-Tests: a snapshot, a handover, an overwrite and a reconciler pass on the new writer, then a restore
-of the old snapshot; `promote` with a missing or changed list and at another position; two replicas
-with one behind, at the time limit and with the second flag; a crash at each step; and a history
-that continues after two handovers and still equals a writer that never moved.
+A writer refuses the handover once a client has opened a collaboration session, because edits that
+a room has accepted are stored only by the last step of a drain. The operator restarts it first. To
+lift this, a pause has to end the sessions and store their edits, in `crdt.rs`.
+
+Tests: a snapshot, a handover, an overwrite and a sweep on the new writer, then a restore of the old
+snapshot, with and without encryption; `promote` with a missing, added or damaged list and at
+another position; two replicas with one behind, at the time limit and with the second setting; a
+commit during the wait; a crash at each step; a history that continues after two handovers and still
+equals a writer that never moved; and three real servers with a client that writes until refused.
 
 ## 7. Stage 2, automatic failover
 
@@ -872,7 +884,7 @@ others and may start at any time, but must be merged before task 5.
 | 4 | `sparq-lws-core` | One reclaim queue with a delay for **every** byte deletion, the reconciler's included, and a start-up pass in Solid mode. Default zero. Test 15 | – |
 | 5 | `sparq-lws-core` | Writer side: the setting, the two routes with their own token, the fingerprint, snapshots marked as images, restore, metrics. Tests 2 and 8 again, over HTTP | 2, 4 |
 | 6 | `sparq-lws-core` | Replica mode on the object backend: bootstrap command, pull loop, strict reads, refusal of writes, fingerprint check, `e1-` refusal, query deadline, `503` for missing bytes and failed reads, start-up checks, deployment guide and `SKILL.md`. Tests 16 to 25 | 3, 4, 5 |
-| 7 | `sparq-core`, `sparq-lws-core`, `sparq-lws-blob-object` | Planned handover: snapshot lists in the blob store **first** (built), then the commands of §6.9 with the tests there | 6 |
+| 7 | `sparq-core`, `sparq-lws-core`, `sparq-lws-blob-object` | Planned handover (built): snapshot lists in the blob store first, then the route and commands of §6.9 with the tests there | 6 |
 | 8 | `sparq-lws-core` | Snapshot download route, and a bootstrap into a new directory while the process runs | 6 |
 | 9 | `sparq-lws-core` | Bounded mode and position tokens. Tests: refusal at the limit, a suspended clock, a wall clock that jumps, and a token from before a writer restart, a restore and a bootstrap | 6 |
 | 10 | `sparq-lws-core` | Notifications from applied frames; list the multi-commit LWS operations, then replicas in LWS mode | 6 |

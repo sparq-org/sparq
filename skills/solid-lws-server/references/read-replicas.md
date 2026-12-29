@@ -34,8 +34,9 @@ fingerprint. A binary built without `log-shipping` rejects shipping settings.
 ### Private POST routes
 
 Send `Authorization: Bearer <feed token>`. Other methods still address Solid
-resources at these paths. A bad credential gets `401`. A draining writer
-refuses new operator requests with `503`.
+resources at these paths. A bad credential gets `401`. Both routes keep
+answering while the writer drains or [hands over](#move-the-writer-to-a-replica),
+until its listener closes.
 
 - `POST /admin/ship/head` needs no body. It reads memory only and returns JSON.
   `position` is the published position as 32 lowercase hexadecimal timeline
@@ -53,7 +54,8 @@ refuses new operator requests with `503`.
   at the head. Malformed cursors give `400`. A cursor body that takes longer
   than two seconds gives `408`. Replicas retry `408` like a lost connection.
   A cursor ahead of the writer or outside its history gives `409`. An
-  expired cursor gives `410`. A storage failure gives `503`.
+  expired cursor gives `410`. A storage failure gives `503`. A replica with a
+  name sends it as `x-sparq-replica`. A malformed name gives `400`.
 
 ### Writer restarts and restore
 
@@ -122,6 +124,7 @@ network and use TLS. Never route the feed back through a pool of replicas.
 | `SOLID_SERVER_DATA_DIR` | unset | Required local directory for this replica only. Use a new or empty directory at bootstrap. |
 | `SOLID_SERVER_REPLICA_OF` | unset | Writer HTTPS origin with no path, credentials, query or fragment. HTTP is accepted only for a literal loopback IP. The client follows no redirects. |
 | `SOLID_SERVER_SHIP_TOKEN` | unset | Same private token as the writer. Set it for bootstrap and for serving. |
+| `SOLID_SERVER_REPLICA_NAME` | unset | Name of this replica: 1 to 64 ASCII letters, digits, `-`, `_` and `.`. A [handover](#move-the-writer-to-a-replica) waits for replicas by name, so give each its own. Requires `SOLID_SERVER_REPLICA_OF`. |
 | `SOLID_SERVER_REPLICA_CA_FILE` | unset | Path to a PEM certificate bundle for a private authority. Only the writer client trusts these certificates in addition to the bundled public roots. An unreadable, empty or invalid bundle prevents startup. TLS certificate and hostname checks stay on. |
 | `SOLID_SERVER_REPLICA_WAIT_MS` | 5000 | Positive total wait in milliseconds for a fresh head and catch-up, including repeated calls. |
 | `SOLID_SERVER_REQUEST_TIMEOUT_SECS` | 30 | Request and query deadline in seconds. With the query route enabled a replica refuses zero. |
@@ -222,13 +225,104 @@ The same `SOLID_SERVER_CORS_ORIGINS` policy applies to the replica's
 status and read `Retry-After` on a temporary refusal.
 
 Replicas cannot serve through a writer outage. There is no stale-read mode,
-automatic promotion, writer fencing or host-loss durability guarantee.
+automatic promotion, writer fencing or host-loss durability guarantee. To move
+the writer on purpose, follow the next section.
 Process recovery uses the local journal. A writer restore can lose later
 acknowledged writes and requires new replicas. Never resume a suspended
 copy of a former writer or roll back its memory. Notifications stay on
 the writer and delivery is not guaranteed. Clients should read again on
 reconnect. Immediate revocation covers indexed WAC policy. It cannot keep
 external identity or policy sources synchronized.
+
+## Move the writer to a replica
+
+A planned handover ends the writer at one exact position and lets a replica at
+that position go on, for example to replace the writer's host. No confirmed
+write is lost. Reads keep working on the writer until it ends. Then the service
+is away until the new writer and its replicas have started.
+
+Before you begin:
+
+- Run a build with this feature on the writer and on each replica that has to
+  go on.
+- Give each of them a `SOLID_SERVER_REPLICA_NAME` and restart it.
+- Set `SOLID_SERVER_DRAIN_TOKEN` on the writer. It authorizes the handover too.
+  Without it the route returns `404`.
+- Prevent the scheduler from starting the old writer again. Its directory
+  refuses to open as a writer after the handover.
+
+1. Send the handover to the **writer**, on loopback or over TLS on the private
+   management path. `wait_for` names the replicas that have to go on.
+
+   ```sh
+   printf 'Authorization: Bearer %s\n' "$SOLID_SERVER_DRAIN_TOKEN" |
+     curl --fail-with-body --silent --show-error -X POST -H @- \
+       -H 'Content-Type: application/json' \
+       --data '{"wait_for":["replica-1","replica-2"],"time_limit_secs":60}' \
+       http://127.0.0.1:3000/admin/handover
+   ```
+
+   The writer refuses new changes with `503` and `Retry-After`, finishes those
+   that have begun and stops its background work. When every named replica has
+   everything, it ends. The answer is
+   `{"token":"<handover token>","missing":[]}`, and the process exits with
+   status 0. The log has the token too.
+2. Stop the replica that becomes the writer. Then promote it, with its own
+   settings or with those of the writer:
+
+   ```sh
+   sparq-lws-core promote --at "$handover_token"
+   ```
+
+   This refuses, and changes nothing, unless the directory is at the position of
+   the token and the blob store holds the same
+   [snapshot key lists](native-storage.md#snapshots-on-an-object-backend) as at
+   the handover.
+3. Start that directory with the **writer's** settings: remove every
+   `SOLID_SERVER_REPLICA_*` setting and set the feed token, drain token and
+   snapshot token. Route changes and `/admin/` to it.
+4. Point `SOLID_SERVER_REPLICA_OF` of each other named replica at the new writer
+   and restart it. The old directory can follow as a replica too. It needs no new
+   image.
+
+**Promote one directory for each token.** Two writers from the same position would
+delete each other's bytes, and nothing stops the second one. If the chosen replica
+cannot start as the writer, you may promote the old directory with the same token
+instead, but only when no promoted directory has started yet.
+
+| Setting in the request | Default | Effect |
+| --- | --- | --- |
+| `wait_for` | required | Names of the replicas to wait for. Any other replica may need a new image from the new writer. |
+| `time_limit_secs` | 60 | How long changes may be refused, from 1 to 3600. |
+| `without_missing` | `false` | At the time limit, go on without the missing replicas if at least one of those named is there. |
+
+| Answer | Meaning |
+| --- | --- |
+| `504` | The time limit passed. `missing` names the replicas that were not there, and `error` says what it waited for. The writer accepts changes again. |
+| `409` | The server is not ready, another handover or a shutdown has begun, or collaboration edits may be buffered. The writer goes on. Restart it before a handover if clients have used [collaboration](collaboration.md) since its start. |
+| `400`, `401`, `404` | The request is not valid, the token is wrong, or the writer has no drain token. |
+| `500` | A step failed, for example because the key list of a snapshot is missing. `error` names it. The writer goes on, except when the index itself failed: then `/readyz` stays at 503. |
+
+If the connection breaks, the handover goes on and its outcome is in the log.
+If the answer is lost, or the process ended in between, stop the server and ask
+its directory:
+
+```sh
+sparq-lws-core handover-token
+```
+
+It prints the token if this directory was handed over, and fails if it is still a
+writer: then start it again. A snapshot key list that was added or removed since
+gives a warning and another token.
+
+Snapshots stay on the old host, and the new writer keeps their bytes. To restore
+one on the new host, copy its directory into `snapshots/` there first.
+
+Rust hosts call `Drain::pause`, `EmbeddedSparqClient::snapshot_lists` and
+`EmbeddedSparqClient::hand_over`, then `EmbeddedSparqClient::promote` on the
+stopped replica.
+
+## Embed replicas in a Rust host
 
 For native Rust hosts, `EmbeddedSparqClient::open_shipping_image` verifies
 the image and returns its keys. Check those objects before installation.

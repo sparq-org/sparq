@@ -225,6 +225,11 @@ across restarts. Each writer open starts a new timeline.
    error reopen and resume at the recovered position. For `ReadError::Gone` or
    `ReadError::NotOnHistory`, bootstrap again. Protect the feed like the full store.
 
+To move the writer, call `writer.hand_over_writer(position)?` once a replica has applied
+that position. `false` means that another commit came first. Afterwards the writer only
+reads, and its directory is a replica. Then `replica.promote_replica(position)?` lets
+`Graph::open_writer` continue the history there. Promote only one directory.
+
 Ordinary writable opens refuse protected markers. With the feature enabled,
 `Graph::open_read_only` can read closed writers, replicas and images.
 `Graph::open_without_shipping` explicitly returns a writer to ordinary use.

@@ -236,13 +236,16 @@ A replacement validates the marker before it waits and again after it acquires
 the lock. It starts the optional reconciler at listener readiness after opening
 both planes. Only one instance serves the data directory at a time. Allow for
 read retries across the listener gap. See the [deployment and rollback recipes](../../../deploy/lws-handover.md).
+With `log-shipping`, the same token authorizes `POST /admin/handover`, which
+[moves the writer to a replica](read-replicas.md#move-the-writer-to-a-replica) on another host.
 
 For Rust hosts, create one `sparq_lws_core::drain::Drain::new(token)` per process and
 call `wrap(router, cors, query_path)` on the assembled router. Pass the exact read-only
 SPARQL POST path, including any mount prefix, or `None` when absent. Also set
 `LwsConfig::drain` (LWS) or `LdpState::drain` (Solid) to the same `Drain` so background
 maintenance stops at drain start. After binding call `ready(|| None)` or return the
-periodic task handle from that closure. Use `drain.clone().stopped()` for each graceful
+periodic task handle from that closure. `pause()` refuses changes and ends that task while
+reads go on, until its guard drops: then the closure runs again. Use `drain.clone().stopped()` for each graceful
 listener stop and await `drain.run(serving, signal, compact)`. `run` does not know about
 other background work: stop it when `drain.draining()` resolves and wait for its end at
 the start of the `compact` future. The signal future yields `true` for handover and
