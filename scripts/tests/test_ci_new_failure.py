@@ -8,10 +8,12 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
-from _yaml_seam import yaml_or_local_skip
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _yaml_seam import yaml_or_local_skip  # noqa: E402
 
 yaml = yaml_or_local_skip()
 

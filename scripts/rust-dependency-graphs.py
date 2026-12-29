@@ -157,10 +157,11 @@ def run_graphs(action: str, root: Path = ROOT) -> int:
                 env["CARGO_NET_OFFLINE"] = "true"
             result = subprocess.run(command(action, manifest, root), cwd=root, env=env, check=False,
                                     stderr=subprocess.PIPE if action == "locks" else None, text=True)
+            if action == "locks":
+                print(result.stderr, end="", flush=True)
             if result.returncode != 0:
                 stale = True
                 if action == "locks":
-                    print(result.stderr, end="", flush=True)
                     stale = "cannot update the lock file" in result.stderr
                     advice = ("This lock is out of date. Run "
                               f"`cargo metadata --format-version 1 --manifest-path {manifest} > /dev/null` "

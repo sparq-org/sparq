@@ -221,7 +221,7 @@ class GraphCoverage(unittest.TestCase):
 
         def record(args, **kwargs):
             read.append(args)
-            return SimpleNamespace(returncode=0)
+            return SimpleNamespace(returncode=0, stderr="")
         with patch.object(gate.subprocess, "run", side_effect=record):
             self.assertEqual(gate.run_graphs("locks", REPO), 0)
         manifests = [Path(args[args.index("--manifest-path") + 1]) for args in read]
@@ -272,12 +272,13 @@ class GraphCoverage(unittest.TestCase):
                               ({"proof-methods": "error: no network\n", "bench/ac": stale}, 2)]:
             def refuse(args, **kwargs):
                 folder = str(Path(args[args.index("--manifest-path") + 1]).parent)
-                return SimpleNamespace(returncode=101 if folder in reasons else 0, stderr=reasons.get(folder, ""))
+                return SimpleNamespace(returncode=101 if folder in reasons else 0, stderr=reasons.get(folder, "warning: x\n"))
             out = io.StringIO()
             with self.subTest(reasons=reasons), patch.object(gate.subprocess, "run", side_effect=refuse), \
                     contextlib.redirect_stdout(out):
                 self.assertEqual(gate.run_graphs("locks", self.root), code)
                 self.assertEqual(out.getvalue().count("::error"), len(reasons))
+                self.assertIn("warning: x", out.getvalue())
                 self.assertIn("::error file=proof-methods/Cargo.lock::", out.getvalue())
 
 
