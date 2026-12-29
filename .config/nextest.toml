@@ -88,8 +88,15 @@ final-status-level = "flaky"
 default-filter = 'not (package(=sparq-lws-core) & binary(=durable_restart) + package(=sparq-lws-core) & binary(=backup_restore) + package(=sparq-lws-core) & binary(=lockdown))'
 
 [profile.default-miri]
-# Per-test cap of the nightly Miri lane (.github/workflows/miri.yml). A test over it is
-# terminated and fails its shard by name, instead of running into the job timeout with no
-# verdict. Tests scale their inputs with `miri_or` (crates/sparq-core/src/lib.rs) to stay far
-# below the cap, so reaching it means a hang or a new test that needs scaling.
-slow-timeout = { period = "300s", terminate-after = 2, grace-period = "30s" }
+# The nightly miri lane (.github/workflows/miri.yml) was cancelled at its 90-minute job
+# ceiling 22 nights running with NO verdict. Under this profile a test that exceeds
+# 8 × 300s = 40 minutes of interpretation is TERMINATED (SIGTERM, then SIGKILL after the
+# grace period) and reported by NAME. scripts/miri_classify_verdict.py lists it as a warning and
+# does not fail the shard for it: a timeout is a cost problem, not undefined behaviour.
+#
+# Cap calibration (sq-63ups, sq-0s15k): most of sparq-core's tests interpret in ms..seconds,
+# and the heavy end-to-end tests shrink their inputs under cfg(miri) to stay well below the
+# cap. A termination therefore signals a genuine hang/livelock, or a new test that must be
+# scaled the same way, while the shard still reports a verdict inside its 100-minute job
+# ceiling instead of dying verdict-less at it.
+slow-timeout = { period = "300s", terminate-after = 8, grace-period = "30s" }

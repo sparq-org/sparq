@@ -1370,10 +1370,9 @@ mod byte_attribution {
     /// length for every block, byte-for-byte — otherwise the attribution table is a
     /// fiction. Runs across block boundaries and both reset shapes.
     #[test]
-    #[cfg_attr(miri, ignore = "size statistic, no unsafe on the path (sq-0s15k)")]
     fn attribution_total_equals_real_encoded_length() {
         for &n_terms in &[100_000u64, 1_000_000, 5_000_000] {
-            let triples = synth_watdiv(20_000, n_terms, 0xA5A5);
+            let triples = synth_watdiv(if cfg!(miri) { 300 } else { 20_000 }, n_terms, 0xA5A5); // Three blocks or more.
             for (_, order) in PERM_ORDERS {
                 let rows = perm_rows(&triples, order);
                 // Real encoded block-stream length.
@@ -1580,9 +1579,8 @@ mod byte_attribution {
     /// length` identity at each block size the sweep uses (including sizes that do not
     /// divide the row count, so the short tail block is covered).
     #[test]
-    #[cfg_attr(miri, ignore = "size statistic, no unsafe on the path (sq-0s15k)")]
     fn attribution_total_exact_at_every_swept_block_size() {
-        let triples = synth_watdiv(20_000, 500_000, 0xB10C);
+        let triples = synth_watdiv(if cfg!(miri) { 300 } else { 20_000 }, 500_000, 0xB10C);
         for bs in [7usize, 32, 128, 512, 4096] {
             for (name, order) in PERM_ORDERS {
                 let rows = perm_rows(&triples, order);
@@ -1754,7 +1752,7 @@ mod tests {
 
     #[test]
     fn roundtrip_decode_all() {
-        for &n in &[0usize, 1, 5, 127, 128, 129, crate::miri_or(300, 1000), crate::miri_or(400, 5000)] {
+        for &n in &[0usize, 1, 5, 127, 128, 129, 1000, 5000] {
             let rows = sample(n);
             let c = CompressedPerm::encode(&rows);
             assert_eq!(c.len(), rows.len());
@@ -1764,7 +1762,7 @@ mod tests {
 
     #[test]
     fn range_matches_binary_search() {
-        let rows = sample(crate::miri_or(400, 5000));
+        let rows = sample(5000);
         let c = CompressedPerm::encode(&rows);
         // Reference: a raw binary-search range over the sorted rows.
         let raw_range = |lo: [Id; 3], hi: [Id; 3]| -> Vec<[Id; 3]> {
@@ -1798,19 +1796,21 @@ mod tests {
     /// block ranges, the empty / inverted range, and the exact boundary keys.
     #[test]
     fn count_range_equals_materialised_range_len() {
-        let rows = sample(crate::miri_or(500, 5000));
+        let rows = sample(if cfg!(miri) { 1000 } else { 5000 });
         let c = CompressedPerm::encode(&rows);
         assert!(rows.len() > 3 * BLOCK, "need several blocks to exercise the interior arithmetic");
 
         // Reference count: the length of the materialised range (itself proven correct above).
         let want = |lo: [Id; 3], hi: [Id; 3]| -> usize { c.range(lo, hi).len() };
+        let [s, p, _] = rows[rows.len() / 3];
+        assert!(want([s, p, Id::MIN], [s, p, Id::MAX]) > 0);
 
         let cases: &[([Id; 3], [Id; 3])] = &[
             // Whole permutation: spans every block (first + many interior + last).
             ([Id::MIN; 3], [Id::MAX; 3]),
             // A bound-subject prefix and a bound subject+predicate prefix.
             ([100, Id::MIN, Id::MIN], [100, Id::MAX, Id::MAX]),
-            ([200, 5, Id::MIN], [200, 5, Id::MAX]),
+            ([s, p, Id::MIN], [s, p, Id::MAX]),
             // A subject that does not exist → empty count.
             ([99999999, Id::MIN, Id::MIN], [99999999, Id::MAX, Id::MAX]),
             // Exact single-row ranges at the start, middle, and end.
@@ -1834,7 +1834,7 @@ mod tests {
 
         // Every single-row range over the whole permutation counts exactly 1 (each row is
         // present once), which independently pins the boundary-block partition_point logic.
-        for &r in rows.iter().step_by(crate::miri_or(37, 1)) {
+        for &r in &rows {
             assert_eq!(c.count_range(r, r), 1, "each present row counts exactly once: {r:?}");
         }
     }

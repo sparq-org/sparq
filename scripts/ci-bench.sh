@@ -1157,7 +1157,7 @@ fi
 # is logged to stderr so per-run comparisons can account for tool-version changes. Skipped gracefully
 # when wasm-opt (binaryen) is absent or the wasm binary was not built above.
 if command -v wasm-opt >/dev/null 2>&1 && [ -n "${WASM_BIN:-}" ] && [ -f "${WASM_BIN:-}" ]; then
-  WASM_OPT_VER="$(wasm-opt --version 2>&1 | head -1 || echo 'unknown')"
+  WASM_OPT_VER="$(wasm-opt --version 2>&1 | sed -n '1p' || echo 'unknown')"
   echo "note: wasm-opt version for wasm_opt_bundle_bytes: $WASM_OPT_VER" >&2
   WASM_OPT_OUT="$TMP/opt.wasm"
   if wasm-opt -Oz --strip-debug --strip-producers "$WASM_BIN" -o "$WASM_OPT_OUT" 2>/dev/null; then

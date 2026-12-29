@@ -565,7 +565,7 @@ mod tests {
                 q,
                 parsed.query,
                 4,
-                Compiler::new(&mut report, schema, 1),
+                Compiler::new(&mut report, schema, 1, false, true),
                 None,
                 None,
                 None,

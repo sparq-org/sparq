@@ -168,6 +168,24 @@ fn cases() -> Vec<Case> {
         limits: limits(4, &[]),
         claims: vec![applies("ann") + &applies("bob"), paid],
     });
+    // A dateTime without a time zone is in UTC, so the first one is not after the bound.
+    let when = |who: &str, time: &str| {
+        format!(
+            "<urn:{who}> <urn:when> \"{time}\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n"
+        )
+    };
+    let paid = pay("ann", "10")
+        + &when("ann", "2025-01-01T00:00:00")
+        + &pay("bob", "12")
+        + &when("bob", "2025-01-01T06:00:00");
+    out.push(Case {
+        query: format!(
+            "{above} WHERE {{ {once} GRAPH ?w {{ ?p <urn:pay> ?v ; <urn:when> ?n FILTER(?n >
+             \"2024-12-31T20:00:00-05:00\"^^<http://www.w3.org/2001/XMLSchema#dateTime>) }} }}"
+        ),
+        limits: limits(4, &[]),
+        claims: vec![applies("ann") + &applies("bob"), paid],
+    });
     // The plan of a list with one group has two.
     out.push(Case {
         query: format!("SELECT ?g (SUM(?v) AS ?t) WHERE {{ {once} {grouped} }} GROUP BY ?g"),

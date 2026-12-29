@@ -20,6 +20,8 @@ use crate::{
     pq::credential::Tree,
     r1cs::*,
     relation::Slot,
+    Condition::{self, NoBlankKey, ShortIri, ShortText, TotalRange},
+    ConditionSet,
 };
 use ark_bn254::Fr;
 use ark_r1cs_std::prelude::*;
@@ -302,6 +304,10 @@ struct Triple {
 }
 #[derive(Default)]
 pub(crate) struct Database {
+    conditions: ConditionSet,
+    // Only the constant evaluator reports the failed check to the holder.
+    // Synthesis uses the same operations on allocated wires.
+    outside: std::cell::Cell<Option<Condition>>,
     pages: BTreeMap<usize, Vec<Triple>>,
     // The scope factor, once the data is fixed.
     factor: Option<Wire>,
@@ -384,6 +390,27 @@ fn iri(s: &str) -> Cell {
     ))
 }
 impl Database {
+    fn checked<T>(&self, condition: Condition, result: Result<T>) -> Result<T> {
+        result.inspect_err(|_| {
+            if self.conditions.contains(condition) {
+                self.outside.set(Some(condition));
+            }
+        })
+    }
+
+    pub(super) fn evaluation_error(
+        &self,
+        error: ark_relations::gr1cs::SynthesisError,
+    ) -> crate::Error {
+        self.outside
+            .get()
+            .map_or_else(|| error.into(), crate::Error::OutsideConditions)
+    }
+
+    fn ground(&self, x: &Cell, on: &Bit) -> Result<()> {
+        self.checked(NoBlankKey, Wire::from(x.is(BLANK)?).require_zero_when(on))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         &mut self,
@@ -809,6 +836,7 @@ impl Database {
         self.enter(p, public, factor)?;
         if let Some(key) = p.release_scan {
             if let Some((rows, _)) = self.refined(&p.root, key, true, &Row::unit(), None)? {
+                self.check_columns(&p.root, &rows)?;
                 return Ok(rows);
             }
         }
@@ -828,6 +856,7 @@ impl Database {
         self.exists(&p.root, &Row::unit(), None)
     }
     fn enter(&mut self, p: &Program, public: &[Wire], factor: &Wire) -> Result<()> {
+        self.conditions = ConditionSet::new(&p.conditions);
         self.scope(p, factor)?;
         let iris = self.iri_scope();
         let (params, public) = public.split_at(3 * p.params.len());
@@ -924,9 +953,17 @@ impl Database {
                     x.value.is_neq(&constant(0))?,
                 )
             }
-            Test::Compare(cmp, a, b) => {
-                self.expr(a, row, graph)?
-                    .compare(cmp, &self.expr(b, row, graph)?, &row.live)?
+            Test::Compare(cmp, a, b, check_opaque) => {
+                let x = self.expr(a, row, graph)?;
+                let y = self.expr(b, row, graph)?;
+                if check_opaque.get().is_some() {
+                    let active = &row.live & x.bound()? & y.bound()?;
+                    self.checked(
+                        ShortText,
+                        Wire::from(x.is(OTHER)? | y.is(OTHER)?).require_zero_when(&active),
+                    )?;
+                }
+                self.checked(ShortText, x.compare(cmp, &y, &row.live))?
             }
         })
     }
@@ -1037,7 +1074,19 @@ impl Database {
                     } else {
                         (Bit::TRUE, self.iri(ISSUERS))
                     };
-                    for mut row in self.eval(child, outer, Some(i))? {
+                    // A condition inside GRAPH applies only to matching, live graphs.
+                    let mut masked;
+                    let context = if self.conditions.is_empty() {
+                        outer
+                    } else {
+                        let mut candidate = Row::unit();
+                        candidate.live = live.clone();
+                        self.match_atom(&mut candidate, name, &x, outer)?;
+                        masked = outer.clone();
+                        masked.live &= &candidate.live;
+                        &masked
+                    };
+                    for mut row in self.eval(child, context, Some(i))? {
                         row.live &= &live;
                         self.match_atom(&mut row, name, &x, outer)?;
                         out.push(row);
@@ -1048,7 +1097,9 @@ impl Database {
                 let left = self.eval(a, outer, graph)?;
                 let right = self.eval(b, outer, graph)?;
                 if matches!(op, Binary::Union) {
-                    return Ok(left.into_iter().chain(right).collect());
+                    let rows: Vec<_> = left.into_iter().chain(right).collect();
+                    self.check_columns(n, &rows)?;
+                    return Ok(rows);
                 }
                 out = self.join(op, left, &right, outer, graph)?;
             }
@@ -1081,7 +1132,9 @@ impl Database {
                 );
                 // Fuse the slice with the sort below it.
                 let fused = match quantity_page {
-                    _ if counted || start >= end => None,
+                    // A projected cut guard checks all live candidates
+                    // before discarding any, including hidden subqueries.
+                    _ if counted || start >= end || child.ground_columns.get().is_some() => None,
                     scan if (*start, *end) == (0, 1) => self.first(child, *scan, outer, graph)?,
                     Some(scan) if *start != 0 || *end < child.bound => self
                         .refined(child, *scan, scan.refine, outer, graph)?
@@ -1217,6 +1270,16 @@ impl Database {
                                 .collect::<Result<Vec<_>>>()
                         })
                         .transpose()?;
+                    // A literal outside i64 is still an xsd:integer input
+                    // for the total check, but gives SUM a decimal result.
+                    let wide = if agg.name == F::Sum && agg.condition.get() == Some(&TotalRange) {
+                        rows.iter()
+                            .zip(values.as_deref().unwrap())
+                            .map(|(r, x)| expressions::wide_integer(x, &r.live))
+                            .collect::<Result<Vec<_>>>()?
+                    } else {
+                        vec![]
+                    };
                     let mut distinct = vec![];
                     for (i, r) in rows.iter().enumerate() {
                         let mut first = Bit::TRUE;
@@ -1233,7 +1296,7 @@ impl Database {
                         }
                         distinct.push(first);
                     }
-                    keep.push((distinct, values, errors));
+                    keep.push((distinct, values, errors, wide));
                 }
                 // Rows i and j share a group when both are live and agree on
                 // the keys. The relation is symmetric, so visit each pair
@@ -1278,8 +1341,9 @@ impl Database {
                             .fold(constant(0), |n, member| n + Wire::from(member.clone()));
                         row.live &= earlier.is_eq(&constant(0))?;
                     }
-                    for (agg, (first, values, errors)) in aggs.iter().zip(&keep) {
-                        let cell = self.aggregate(agg, values.as_deref(), &group, first, errors)?;
+                    for (agg, (first, values, errors, wide)) in aggs.iter().zip(&keep) {
+                        let cell =
+                            self.aggregate(agg, values.as_deref(), &group, first, errors, wide)?;
                         row.cells.insert(agg.out, cell);
                     }
                     out.push(row);
@@ -1290,8 +1354,19 @@ impl Database {
         for row in &mut out {
             row.live &= &outer.live;
         }
+        self.check_columns(n, &out)?;
         debug_assert!(out.len() <= n.bound);
         Ok(out)
+    }
+    fn check_columns(&self, n: &Node, rows: &[Row]) -> Result<()> {
+        if let Some(columns) = n.ground_columns.get() {
+            for row in rows {
+                for &v in columns {
+                    self.ground(&row.get(v), &row.live)?;
+                }
+            }
+        }
+        Ok(())
     }
     fn aggregate(
         &self,
@@ -1300,6 +1375,7 @@ impl Database {
         group: &[Bit],
         first: &[Bit],
         errors: &[Bit],
+        wide: &[Bit],
     ) -> Result<Cell> {
         let mut count = constant(0);
         let mut sum = constant(0);
@@ -1311,15 +1387,23 @@ impl Database {
             .fold(Bit::FALSE, |bad, (error, member)| bad | (member & error));
         let mut decimal = Bit::FALSE;
         let mut integral_decimal = Bit::FALSE;
+        let mut wide_integer = Bit::FALSE;
         if agg.name == F::Sample {
-            return sample::first(group, first, values.expect("sample operand"));
+            let chosen = sample::first(group, first, values.expect("sample operand"))?;
+            if agg.condition.get() == Some(&NoBlankKey) {
+                self.ground(&chosen, &Bit::TRUE)?;
+            }
+            return Ok(chosen);
         }
         if let F::GroupConcat { separator } = &agg.name {
-            let text = expressions::text::group(
-                values.expect("required operand"),
-                group,
-                first,
-                separator.as_deref().unwrap_or(" "),
+            let text = self.checked(
+                ShortText,
+                expressions::text::group(
+                    values.expect("required operand"),
+                    group,
+                    first,
+                    separator.as_deref().unwrap_or(" "),
+                ),
             )?;
             return Ok(self.literal(text));
         }
@@ -1333,6 +1417,9 @@ impl Database {
                         bad |= &on & !x.numeric()?;
                         decimal |= &on & x.is(DEC)?;
                         integral_decimal |= &on & x.is(DEC_ZERO)?;
+                        if let Some(w) = wide.get(i) {
+                            wide_integer |= &on & w;
+                        }
                         sum += (&on & x.numeric()?).select(&x.value, &constant(0))?;
                     }
                     _ => (),
@@ -1350,6 +1437,12 @@ impl Database {
             F::Min | F::Max => self.extreme(agg, values.expect("extreme operand"), group, first),
             F::Sum | F::Avg => {
                 let mut v = bad.select(&constant(0), &sum)?;
+                let conditional = agg.condition.get() == Some(&TotalRange);
+                if conditional {
+                    let integer = !(&decimal | &integral_decimal);
+                    self.checked(TotalRange, total(&v, &integer))?;
+                    integral_decimal |= wide_integer;
+                }
                 if agg.name == F::Avg {
                     decimal = count.is_neq(&constant(0))?;
                     // AVG checks COUNT first. Even an all-error group
@@ -1358,7 +1451,11 @@ impl Database {
                     v = average(&v, &decimal.select(&count, &constant(1))?)?;
                 }
                 let zero_scale = integral_decimal & !&decimal;
-                let number = Cell::number(v, decimal, zero_scale)?;
+                let number = if conditional && agg.name == F::Sum {
+                    Cell::in_range(v, decimal, zero_scale)?
+                } else {
+                    Cell::number(v, decimal, zero_scale)?
+                };
                 Ok(self.literal(Cell::choose(&bad, &Cell::empty(), &number)?))
             }
             _ => unreachable!(),
@@ -1379,6 +1476,9 @@ impl Database {
         let mut tuples = vec![];
         for (i, x) in values.iter().enumerate() {
             let on = &group[i] & &first[i] & x.bound()?;
+            if agg.condition.get() == Some(&NoBlankKey) {
+                self.ground(x, &on)?;
+            }
             let mut tuple = vec![self.sort_key(x, &on)?];
             if let Some(keys) = keys {
                 tuple.extend(keys[i].iter().cloned());
@@ -1405,6 +1505,20 @@ impl Database {
         Ok(best)
     }
 }
+// Check once per group, after applying liveness, binding and DISTINCT and
+// before any AVG division. The physical row cap rules out field wraparound.
+fn total(sum: &Wire, integer: &Bit) -> Result<()> {
+    use super::bounds::OUTPUT_BITS;
+    use ark_ff::Field;
+    // Strict magnitude below 2^125. The biased lower endpoint is excluded.
+    let shifted = sum + Fr::from(1u128 << OUTPUT_BITS);
+    shifted.bounded_bits((OUTPUT_BITS + 1) as usize)?;
+    Wire::from(shifted.is_eq(&constant(0))?).require_zero()?;
+    // The unscaled integer must be exact and fit [-2^63, 2^63).
+    let n = integer.select(sum, &constant(0))? * Fr::from(SCALE).inverse().expect("nonzero scale");
+    (n + Fr::from(1u64 << 63)).bounded_bits(64)?;
+    Ok(())
+}
 // Round to nearest at the fixed scale, ties away from zero. The divisor is
 // a nonzero row count at most 8192. For m = abs(sum), constrain
 // 0 <= 2m + d - 2qd < 2d, with bounded q and a bounded signed input.
@@ -1417,6 +1531,11 @@ fn average(sum: &Wire, d: &Wire) -> Result<Wire> {
         |v: Fr| u128::from_le_bytes(v.into_bigint().to_bytes_le()[..16].try_into().unwrap());
     let quotient = || {
         let n = small(m.value()?);
+        // An out-of-range witness has already failed the decomposition.
+        // Still allow synthesis to finish without overflowing the hint.
+        if n > 1 << 126 {
+            return Ok(Fr::from(0));
+        }
         let den = small(d.value()?).max(1);
         Ok(Fr::from((2 * n + den) / (2 * den)))
     };

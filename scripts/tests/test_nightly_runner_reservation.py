@@ -3,9 +3,10 @@
 # (sparq-org/sparq#6349).
 #
 # THE DEFECT THIS PINS. `miri.yml` and `kani.yml` are informational NIGHTLY lanes, but each
-# used to admit its ENTIRE matrix to GitHub-hosted runners at once: every Miri shard + the
-# doctest job, and every Kani suite. Such a scheduled burst parks most of the account's
-# standard-runner admissions for as long as the longest jobs run. During the PR-throughput incident that
+# used to admit its ENTIRE matrix to GitHub-hosted runners at once: 24 Miri shards + the
+# doctest job, and every Kani suite. Their jobs are long-lived by construction (then a 130-minute
+# Miri shard backstop, and a 90-minute Kani suite backstop), so a scheduled burst parks most of
+# the account's standard-runner admissions for hours. During the PR-throughput incident that
 # filed #6349, current PR-head checks queued with GitHub reporting they were waiting for a
 # runner while those two lanes held the pool.
 #
@@ -383,17 +384,13 @@ class TestTheRealWorkflows(unittest.TestCase):
         self.assertEqual(audit(copy.deepcopy(self.docs)), [])
 
     def test_both_lanes_declare_a_bounded_cap(self) -> None:
-        # A cap must bound the matrix, or the matrix must be small enough that the lane fits
-        # its ceiling with every leg admitted. Growing the matrix past that needs a real cap.
         for filename, job in sorted(SCHEDULED_SAFETY_LANES.items()):
             strategy = self.docs[filename]["jobs"][job]["strategy"]
             cap = strategy.get("max-parallel")
             self.assertIsInstance(cap, int, f"{filename}: jobs.{job} declares no integer cap")
             self.assertGreaterEqual(cap, 1, f"{filename}: jobs.{job} cap must admit a leg")
-            legs = matrix_legs(strategy)
-            uncapped = legs + len(self.docs[filename]["jobs"]) - 1
-            self.assertTrue(
-                cap < legs or uncapped <= PER_WORKFLOW_CEILING,
+            self.assertLess(
+                cap, matrix_legs(strategy),
                 f"{filename}: jobs.{job}'s cap does not bound its matrix — it admits every "
                 f"leg at once, which is the burst #6349 removed.",
             )
@@ -455,10 +452,8 @@ class TestMutationOfTheRealFiles(unittest.TestCase):
 
     def test_raising_both_real_caps_past_the_budget_reds(self) -> None:
         docs = copy.deepcopy(self.docs)
-        # Enough shards for the raised cap to admit; a cap above the leg count adds nothing.
-        docs["miri.yml"]["jobs"]["miri"]["strategy"]["matrix"]["shard"] = [1, 2, 3, 4, 5]
         docs["miri.yml"]["jobs"]["miri"]["strategy"]["max-parallel"] = 5
-        docs["kani.yml"]["jobs"]["kani"]["strategy"]["max-parallel"] = 3
+        docs["kani.yml"]["jobs"]["kani"]["strategy"]["max-parallel"] = 4
         self.assertTrue(any(p.startswith("R3:") for p in audit(docs)))
 
 

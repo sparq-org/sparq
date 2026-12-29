@@ -52,11 +52,6 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig {
-            cases: if cfg!(miri) { 16 } else { ProptestConfig::default().cases },
-            ..ProptestConfig::default()
-        })]
-
         #[test]
         fn edit_distance_is_symmetric(a in short_string(), b in short_string()) {
             prop_assert_eq!(edit_distance(&a, &b), edit_distance(&b, &a));

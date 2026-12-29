@@ -93,6 +93,54 @@ fn wac_rematerialization_revokes() {
     assert!(can(&mut s, Some(BOB), None, Mode::Read, "https://pod.ex/team2/c3/g0/d0.ttl"));
 }
 
+/// Issue #5580: `acl:agentGroup` membership is ONE hop. WAC describes the members of a group
+/// as the objects of its `vcard:hasMember` statements, and its example query matches
+/// `?agentGroup vcard:hasMember $agent`; a group listed as a member is an agent IRI like any
+/// other. The nested groups here are all in the reasoner's input, so a rule that followed
+/// them would grant.
+#[test]
+fn wac_agent_group_membership_is_one_hop() {
+    const OUTER: &str = "https://pod.ex/groups/outer";
+    const INNER: &str = "https://pod.ex/groups/inner";
+    let vcard = |g: &str, member: &str, doc: &str| {
+        format!("<{g}> <http://www.w3.org/2006/vcard/ns#hasMember> <{member}> <{doc}> .\n")
+    };
+    let mut nq = String::new();
+    for (resource, group) in
+        [("a.ttl", format!("{OUTER}#g")), ("b.ttl", format!("{INNER}#g"))]
+    {
+        let (r, acl) = (format!("https://pod.ex/{resource}"), format!("https://pod.ex/{resource}.acl"));
+        nq += &format!("<{r}> <https://ex.dev/ns#k> \"v\" <{r}> .\n");
+        for (p, o) in [
+            ("http://www.w3.org/1999/02/22-rdf-syntax-ns#type", "http://www.w3.org/ns/auth/acl#Authorization"),
+            ("http://www.w3.org/ns/auth/acl#accessTo", r.as_str()),
+            ("http://www.w3.org/ns/auth/acl#agentGroup", group.as_str()),
+            ("http://www.w3.org/ns/auth/acl#mode", "http://www.w3.org/ns/auth/acl#Read"),
+        ] {
+            nq += &format!("<{acl}#a> <{p}> <{o}> <{acl}> .\n");
+        }
+    }
+    // outer = { bob, a group in the same document, a group in another loaded document, itself }
+    for member in [BOB, "https://pod.ex/groups/outer#same", "https://pod.ex/groups/inner#g", "https://pod.ex/groups/outer#g"] {
+        nq += &vcard("https://pod.ex/groups/outer#g", member, OUTER);
+    }
+    nq += &vcard("https://pod.ex/groups/outer#same", CAROL, OUTER);
+    // inner = { dave, outer }: a cycle through both documents
+    nq += &vcard("https://pod.ex/groups/inner#g", DAVE, INNER);
+    nq += &vcard("https://pod.ex/groups/inner#g", "https://pod.ex/groups/outer#g", INNER);
+
+    let mut s = PodStore::new(Graph::load_dataset(&nq, "nquads").expect("loads"));
+    s.materialize_wac().expect("a membership cycle materializes");
+    let mut readers = |r: &str| -> Vec<&str> {
+        [ALICE, BOB, CAROL, DAVE]
+            .into_iter()
+            .filter(|a| can(&mut s, Some(a), None, Mode::Read, &format!("https://pod.ex/{r}")))
+            .collect()
+    };
+    assert_eq!(readers("a.ttl"), [BOB], "outer's direct members only");
+    assert_eq!(readers("b.ttl"), [DAVE], "inner's direct members only");
+}
+
 /// sq-xor3: the WRITE path mirrors the read matrix. A SPARQL Update is
 /// permitted iff the actor holds write permission on EVERY graph it could touch, checked
 /// (fail-closed) before any mutation. Expected outcomes hand-derived from the fixture's

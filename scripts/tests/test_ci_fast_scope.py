@@ -35,7 +35,7 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
 import ci_fast_scope  # noqa: E402
@@ -44,6 +44,10 @@ from _yaml_seam import yaml_or_local_skip  # noqa: E402
 from workspace_members import workspace_members  # noqa: E402
 
 yaml = yaml_or_local_skip()
+offline = patch.object(ci_fast_scope, "_read_attempt", side_effect=AssertionError("unexpected gh"))
+blocked = offline.start()
+unittest.addModuleCleanup(offline.stop)
+
 GATE_FILE = ci_fast_scope.ROOT / ".github/workflows/ci-fast.yml"
 MAIN_FILE = ci_fast_scope.ROOT / ".github/workflows/ci-main.yml"
 #: The per-job layout, which now lives in a file of its own.
@@ -64,8 +68,10 @@ CRATES = ["core", "engine", "server", "leaf"]
 
 
 def metadata(root: Path) -> dict:
-    """The toy graph also models the proof crates' shared dependency on sparq-core."""
+    """The toy graph includes dependents that have their own workflow steps."""
     deps = {"core": [], "engine": ["core"], "server": ["engine"], "leaf": [], "shim": [],
+            "sparq-engine": ["sparq-core"], "sparq-lws-core": ["sparq-engine"],
+            "sparq-conformance": ["sparq-engine"], "sparq-merkle-suite": ["sparq-core"],
             "sparq-core": [], "sparq-zk-exact": ["sparq-core"], "sparq-zkrdf": ["sparq-core"]}
     return {
         "workspace_root": str(root),
@@ -118,10 +124,11 @@ def steps_that_run(values: dict[str, str]) -> list[str]:
             if would_run(step, values)]
 
 
-class Plan(unittest.TestCase):
+class PlannerCase(unittest.TestCase):
     """The Rust / tier decision, over a real two-parent test merge."""
 
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, GITHUB_RUN_ATTEMPT="1"))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -190,7 +197,14 @@ class Plan(unittest.TestCase):
                 self.assertNotIn(crate, values[key])
         return ran
 
+
+class Plan(PlannerCase):
     # -- the event ------------------------------------------------------------
+    def test_attempt_reads_are_offline(self):
+        self.assertIs(ci_fast_scope._read_attempt, blocked)
+        with self.assertRaisesRegex(AssertionError, "unexpected gh"):
+            ci_fast_scope._read_attempt("org/repo", 1, 1)
+
     def test_every_event_but_a_pull_request_into_main_takes_everything(self):
         """The merge queue reaches this file too, and there it must run the whole set:
         the queue's commit is what lands, and nothing after it is required."""
@@ -870,10 +884,12 @@ class Plan(unittest.TestCase):
         out = self.root / "output"
         env = {"GITHUB_OUTPUT": str(out), "GITHUB_EVENT_NAME": "pull_request",
                "GITHUB_BASE_REF": "main", "GITHUB_SHA": self.git("rev-parse", "HEAD")}
-        with patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()) as buf:
+        with patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()) as buf, \
+                patch.object(ci_fast_scope, "_first_success", return_value=1) as history:
             self.assertEqual(ci_fast_scope.main(["--everything", "planning failed",
                                                  "--repo-root", str(self.root),
                                                  "--tables-root", str(ci_fast_scope.ROOT)]), 0)
+        history.assert_not_called()
         values = dict(line.split("=", 1) for line in out.read_text().splitlines())
         self.assert_proofs(values, tested=PROOF_STEPS, linted=PROOF_STEPS)
         self.assertEqual(buf.getvalue().splitlines()[0], "planning failed")
@@ -908,6 +924,186 @@ class Plan(unittest.TestCase):
                 ci_fast_scope.main(["--base", "main", "--repo-root", str(self.root)]), 0)
         self.assertIn("tier=quick", buf.getvalue())
         self.assertIn("cargo clippy", buf.getvalue())
+
+
+class Repeat(PlannerCase):
+    """A real test merge with a full plan and a read-only attempt history."""
+
+    def setUp(self):
+        super().setUp()
+        self.make_merge("crates/sparq-core/src/store.rs")
+        self.first = self.plan()
+        self.assertEqual(self.first.tier, "full")
+        self.row = {"repository": {"full_name": "org/repo"}, "id": 81, "run_attempt": 1,
+                    "event": "pull_request", "head_sha": self.git("rev-parse", "HEAD^2"),
+                    "path": ".github/workflows/ci-fast.yml", "status": "completed",
+                    "conclusion": "success"}
+        self.enterContext(patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2", GITHUB_RUN_ID="81",
+                                     GITHUB_REPOSITORY="org/repo", GH_TOKEN="fixture"))
+        self.api = self.enterContext(patch.object(ci_fast_scope, "_read_attempt",
+                                                  return_value=json.dumps(self.row)))
+
+    def test_first_attempt_and_missing_context_do_not_read_history(self):
+        git = self.enterContext(patch.object(ci_fast_scope, "_git", wraps=ci_fast_scope._git))
+        for key, values in (("GITHUB_RUN_ATTEMPT", ("1", "0", "-1", "", "bad", "+2")),
+                            ("GITHUB_RUN_ID", ("0", "-1", "", "bad", "8_1")),
+                            ("GITHUB_REPOSITORY", ("",)), ("GH_TOKEN", ("",))):
+            for value in values:
+                with self.subTest(key=key, value=value), patch.dict(os.environ, {key: value}):
+                    self.assertEqual(self.plan_for("crates/sparq-core/src/store.rs"), self.first)
+        git.assert_not_called()
+        self.api.assert_not_called()
+
+    def test_only_a_pull_request_into_main_can_repeat(self):
+        for event, base in (("merge_group", "main"), ("push", "main"), ("", "main"),
+                            ("pull_request", "other")):
+            with self.subTest(event=event, base=base):
+                p = self.plan(event, base=base)
+                self.assertEqual((p.tier, p.affected), ("full", ci_fast_scope.EVERYTHING))
+        self.assertEqual(ci_fast_scope.plan(self.root, "HEAD^1"), self.first)
+        self.api.assert_not_called()
+
+    def test_only_a_completed_success_for_the_requested_attempt_matches(self):
+        wrong = {"id": [82, "81", 81.0], "run_attempt": [2, 0, True, "1"],
+                 "repository": [{"full_name": "org/other"}],
+                 "head_sha": [self.git("rev-parse", "HEAD"), "a" * 40],
+                 "event": ["push", "merge_group"], "status": ["in_progress"],
+                 "path": [".github/workflows/ci-fast.yml.bak", "ci-fast.yml",
+                          ".github/workflows/other.yml@main", None],
+                 "conclusion": ["failure", "cancelled", "skipped", "neutral", None, True]}
+        for key, values in wrong.items():
+            for value in [*values, "missing"]:
+                with self.subTest(key=key, value=value):
+                    row = {**self.row, key: value}
+                    if value == "missing":
+                        del row[key]
+                    self.api.return_value = json.dumps(row)
+                    self.assertIsNone(ci_fast_scope._first_success(self.root))
+
+    def test_unreadable_history_keeps_the_original_plan(self):
+        for error in (OSError("no gh"), subprocess.CalledProcessError(1, "gh"),
+                      b"\xff", "{", "null", "[]", "{}"):
+            with self.subTest(error=error):
+                self.api.side_effect = [error]
+                self.assertEqual(self.plan(), self.first)
+
+    def test_an_unverified_attempt_cannot_be_skipped_to_find_a_later_success(self):
+        with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="3"):
+            for invalid in ({"id": 99}, {"conclusion": True}, {"conclusion": ""}):
+                with self.subTest(invalid=invalid):
+                    self.api.side_effect = [json.dumps({**self.row, **invalid}),
+                                            json.dumps(dict(self.row, run_attempt=2))]
+                    self.assertEqual(self.plan(), self.first)
+
+    def test_a_label_or_queue_entry_cannot_shorten_a_retry_after_failure(self):
+        event = self.root / "event.json"
+        event.write_text('{"pull_request":{"labels":[{"name":"quick"}]}}')
+        self.api.return_value = json.dumps(dict(self.row, conclusion="failure"))
+        with patch.dict(os.environ, GITHUB_EVENT_PATH=str(event), QUEUE_MAIN="b" * 40,
+                        BUILT_WITH="b" * 40):
+            self.assertEqual(self.plan(), self.first)
+        self.api.assert_called_once_with("org/repo", 81, 1)
+
+    def test_first_success_survives_later_repeats_including_failure_and_cancellation(self):
+        for history, first in [(("failure", "cancelled"), None),
+                               (("failure", "success"), 2),
+                               (("success", "success"), 1),
+                               (("success", "failure"), 1),
+                               (("failure", "success", "cancelled"), 2)]:
+            with self.subTest(history=history), patch.dict(
+                    os.environ, GITHUB_RUN_ATTEMPT=str(len(history) + 1)):
+                self.api.reset_mock()
+                self.api.side_effect = [json.dumps(dict(self.row, run_attempt=n, conclusion=result))
+                                        for n, result in enumerate(history, 1)]
+                p = self.plan()
+                expected = [call("org/repo", 81, n) for n in range(1, (first or len(history)) + 1)]
+                self.assertEqual(self.api.call_args_list, expected)
+                if first is None:
+                    self.assertEqual(p, self.first)
+                else:
+                    self.assertEqual((p.tier, p.repeat_of), ("quick", first))
+                    self.assertIn(f"repeat after attempt {first} passed", p.reason)
+
+    def test_quick_and_none_are_unchanged(self):
+        for path, tier in (("crates/leaf/src/lib.rs", "quick"), ("notes/a.md", "none")):
+            with self.subTest(path=path):
+                with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="1"):
+                    ordinary = self.plan_for(path)
+                self.assertEqual(ordinary.tier, tier)
+                self.assertEqual(self.plan_for(path), ordinary)
+        self.api.assert_not_called()
+
+    def test_repeat_keeps_full_clippy_and_static_checks_but_tests_only_the_change(self):
+        values = ci_fast_scope.outputs(self.plan())
+        self.assertEqual((values["tier"], values["profile"]), ("quick", "quick"))
+        self.assertEqual(values["clippy"], "-p sparq-core -p sparq-engine -p sparq-lws-core "
+                         "-p sparq-zk-exact -p sparq-zkrdf")
+        self.assertEqual(values["clippy_features"], "--features sparq-lws-core/authn-saml")
+        self.assertEqual(values["packages"], "-p sparq-core")
+        self.assertEqual(values["doc_packages"], "-p sparq-core")
+        self.assertEqual(values["filterset"], "package(=sparq-core)")
+        self.assertEqual(values["features"], "")
+        ran = self.assert_proofs(values, tested=(), linted=PROOF_STEPS)
+        for step in ("Tests (nextest)", "Doctests (nextest does not run these)",
+                     "Match unsafe sites to register rows and report counts", "The selection's own guards",
+                     "Every out-of-crate test input is declared", "Run conformance suite",
+                     "Enforce ratchet (pass+divergence count must not regress)",
+                     "clippy (deny warnings, LWS server without the SAML suite)"):
+            self.assertIn(step, ran)
+        self.assertNotIn("Frozen SHA Merkle suite compatibility", ran)
+        self.assertFalse(any(step.startswith("Durable restart") for step in ran))
+        lws = ci_fast_scope.outputs(self.plan_for("crates/sparq-lws-core/src/lib.rs"))
+        self.assertEqual((lws["profile"], lws["durable"], lws["features"]),
+                         ("quick", "false", "--features sparq-lws-core/authn-saml"))
+
+    def test_even_direct_proof_changes_are_only_compiled_on_a_repeat(self):
+        for crate in PROOF_STEPS:
+            with self.subTest(crate=crate):
+                values = ci_fast_scope.outputs(self.plan_for(f"crates/{crate}/src/lib.rs"))
+                ran = self.assert_proofs(values, tested=(), linted={crate})
+                self.assertEqual(values["tier"], "quick")
+                self.assertNotIn("Install cargo-nextest", ran)
+                self.assertNotIn("Run conformance suite", ran)
+        merkle = ci_fast_scope.outputs(self.plan_for("crates/sparq-merkle-suite/src/lib.rs"))
+        self.assertIn("Frozen SHA Merkle suite compatibility", steps_that_run(merkle))
+
+    def test_shared_inputs_keep_the_build_but_only_test_actual_changes(self):
+        for paths, packages in [(("Cargo.toml",), ""),
+                                (("rust-toolchain.toml", "crates/leaf/src/lib.rs",
+                                  "crates/sparq-zkrdf/src/lib.rs"), "-p leaf")]:
+            with self.subTest(paths=paths):
+                with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="1"):
+                    full = ci_fast_scope.outputs(self.plan_for(*paths))
+                values = ci_fast_scope.outputs(self.plan_for(*paths))
+                self.assertEqual((values["tier"], values["profile"]), ("quick", "quick"))
+                for key in ("clippy", "clippy_features", "lws_default", "unsafe_register", "guards"):
+                    self.assertEqual(values[key], full[key], key)
+                self.assertEqual((values["packages"], values["doc_packages"]), (packages, packages))
+                ran = self.assert_proofs(values, tested=(), linted=PROOF_STEPS)
+                self.assertEqual("Tests (nextest)" in ran, bool(packages))
+                self.assertIn("Run conformance suite", ran)
+                self.assertNotIn("Frozen SHA Merkle suite compatibility", ran)
+
+    def test_uncertainty_still_runs_everything_even_with_a_shared_input(self):
+        plans = [self.plan_for(), self.plan(sha="0" * 40),
+                 self.plan_for("crates/removed/Cargo.toml"),
+                 self.plan_for("Cargo.toml", "crates/removed/Cargo.toml"),
+                 self.plan_for("Cargo.toml", "Cargo.lock")]
+        with patch.object(ci_select, "git_changed_paths", side_effect=OSError("diff")):
+            plans.append(self.plan())
+        with patch.object(ci_select, "load_metadata", side_effect=RuntimeError("planner")):
+            plans.append(self.plan())
+        for moved in (({"renamed"}, True), (set(), False)):
+            with patch.object(ci_fast_scope, "_lock_changes", return_value=moved):
+                plans.append(self.plan_for("Cargo.toml", "Cargo.lock"))
+                plans.append(self.plan_for("Cargo.lock"))
+        for p in plans:
+            with self.subTest(reason=p.reason):
+                self.assertEqual((p.tier, p.affected), ("full", ci_fast_scope.EVERYTHING))
+                values = ci_fast_scope.outputs(p)
+                self.assert_proofs(values, tested=PROOF_STEPS, linted=PROOF_STEPS)
+                self.assertEqual((values["profile"], values["durable"]), ("ci", "true"))
+        self.api.assert_not_called()
 
 
 class WorkspaceMembers(unittest.TestCase):
@@ -1094,8 +1290,20 @@ class Rerun(unittest.TestCase):
         crate.write_text('[package]\nname = "one"\n')
         (self.origin / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n')
         self.commit("old", "old main")
+        # The isolated planner must never find a real gh or cargo.
+        for tool in ("bash", "cat", "git", "grep", "mktemp", "python3", "sed", "sort", "tar"):
+            (self.tmp / tool).symlink_to(shutil.which(tool))
+        (self.tmp / "gh").write_text("""#!/bin/sh
+printf '%s\\n' "$@" >> "$RUNNER_TEMP/requests"
+test "$GH_TOKEN" = fixture || exit 1
+cat "$RUNNER_TEMP/attempt-${4##*/}"
+exit "$API_STATUS"
+""")
+        (self.tmp / "gh").chmod(0o755)
+
+    def checkout(self, path="note.md", text="reviewed"):
         self.git("checkout", "-qb", "topic")
-        self.head = self.commit("note.md", "reviewed")
+        self.head = self.commit(path, text)
         self.git("checkout", "-qb", "preview", "main")
         self.git("merge", "--no-ff", "-qm", "first run", "topic")
         self.original = self.git("rev-parse", "HEAD")
@@ -1121,6 +1329,9 @@ class Rerun(unittest.TestCase):
     def step(self, step, **extra):
         self.out.write_text("")
         env = dict(os.environ, PR_HEAD=self.head, GITHUB_OUTPUT=str(self.out),
+                   PATH=str(self.tmp), GH_TOKEN="fixture", API_STATUS="0",
+                   GITHUB_RUN_ID="81", GITHUB_REPOSITORY="org/repo",
+                   GITHUB_STEP_SUMMARY=str(self.tmp / "summary"),
                    GITHUB_SHA=self.original, GITHUB_EVENT_NAME="pull_request",
                    GITHUB_BASE_REF="main", GITHUB_RUN_ATTEMPT="2",
                    RUNNER_TEMP=str(self.tmp), TMPDIR=str(self.tmp), GIT_ALLOW_PROTOCOL="file")
@@ -1129,6 +1340,7 @@ class Rerun(unittest.TestCase):
                               text=True, capture_output=True)
 
     def test_new_main_and_original_head_are_the_verified_parents_and_the_planner_uses_them(self):
+        self.checkout()
         # Both the old merge ref and the latest tip of the topic are wrong.
         self.git("checkout", "-q", "topic")
         self.commit("note.md", "unreviewed")
@@ -1149,13 +1361,51 @@ class Rerun(unittest.TestCase):
         self.assertEqual(planned.returncode, 0, planned.stderr)
         self.assertIn(f"planning with scripts/ci_fast_scope.py from {newest}", planned.stdout)
         self.assertIn("tier=none", self.out.read_text().splitlines())
+        self.assertFalse((self.tmp / "requests").exists())
+
+    def test_base_planner_reads_the_run_and_reports_the_first_success(self):
+        self.checkout("Cargo.toml", '[workspace]\nmembers = ["crates/*"]\nresolver = "2"')
+        newest = self.commit("new", "new main")
+        refreshed = self.step(self.refresh)
+        self.assertEqual(refreshed.returncode, 0, refreshed.stderr)
+        merge = self.out.read_text().strip().removeprefix("merge=")
+        summary = self.tmp / "summary"
+        summary.write_text("earlier step\n")
+        attempt = {"repository": {"full_name": "org/repo"}, "id": 81, "run_attempt": 1,
+                   "event": "pull_request", "head_sha": self.head, "status": "completed",
+                   "path": ".github/workflows/ci-fast.yml@refs/pull/7/merge", "conclusion": "success"}
+        (self.tmp / "attempt-2").write_text(json.dumps(dict(attempt, run_attempt=2)))
+        for status, tier in [("1", "full"), ("0", "quick")]:
+            with self.subTest(status=status):
+                requests = self.tmp / "requests"
+                requests.write_text("")
+                # A failed API call can still print a well-formed response.
+                first = attempt if status == "1" else dict(attempt, conclusion="failure")
+                (self.tmp / "attempt-1").write_text(json.dumps(first))
+                result = self.step(self.plan, REFRESHED_MERGE=merge, GITHUB_RUN_ATTEMPT="4",
+                                   API_STATUS=status)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"planning with scripts/ci_fast_scope.py from {newest}", result.stdout)
+                self.assertIn(f"tier={tier}", self.out.read_text().splitlines())
+                expected = ["api", "-X", "GET", "repos/org/repo/actions/runs/81/attempts/1"]
+                if tier == "full":
+                    self.assertEqual(summary.read_text(), "earlier step\n")
+                else:
+                    expected += ["api", "-X", "GET", "repos/org/repo/actions/runs/81/attempts/2"]
+                    reason = ("ci-fast repeat after attempt 2 passed the full plan for this head. "
+                              "Running quick tests with full Clippy on current main.")
+                    self.assertEqual(summary.read_text().splitlines(), ["earlier step", reason])
+                    self.assertIn(reason, result.stdout.splitlines())
+                self.assertEqual(requests.read_text().splitlines(), expected)
 
     def test_conflict_is_a_failed_step(self):
+        self.checkout()
         self.commit("note.md", "different change to the same line")
         self.assertNotEqual(self.step(self.refresh).returncode, 0)
         self.assertEqual(self.out.read_text(), "")
 
     def test_a_new_main_without_a_common_history_fails(self):
+        self.checkout()
         self.git("checkout", "--orphan", "replacement")
         self.commit("unrelated", "replacement")
         self.git("branch", "-M", "main")
@@ -1165,6 +1415,7 @@ class Rerun(unittest.TestCase):
         self.assertEqual(self.out.read_text(), "")
 
     def test_an_unverified_head_or_unreadable_main_fails(self):
+        self.checkout()
         for wrong in ("", "topic", self.original, "a" * 40):
             with self.subTest(head=wrong):
                 self.assertNotEqual(self.step(self.refresh, PR_HEAD=wrong).returncode, 0)
@@ -1201,7 +1452,7 @@ class Wiring(unittest.TestCase):
                          {"rustfmt (non-blocking until the workspace reformat lands)"})
         self.assertNotIn("needs.", self.text)
         self.assertEqual(self.workflow["permissions"], {"contents": "read"})
-        self.assertEqual(self.gate["permissions"], {"contents": "read"})
+        self.assertEqual(self.gate["permissions"], {"contents": "read", "actions": "read"})
 
     def test_only_a_pull_request_rerun_refreshes_after_checkout_before_the_plan(self):
         checkout, refresh, plan = self.gate["steps"][:3]
@@ -1213,7 +1464,12 @@ class Wiring(unittest.TestCase):
         self.assertEqual(refresh["env"], {"PR_HEAD": "${{ github.event.pull_request.head.sha }}"})
         self.assertEqual(self.text.count("github.event_name"), 1)
         self.assertEqual(plan["id"], "plan")
-        self.assertEqual(plan["env"], {"REFRESHED_MERGE": "${{ steps.refresh.outputs.merge }}"})
+        self.assertEqual(plan["env"], {"REFRESHED_MERGE": "${{ steps.refresh.outputs.merge }}",
+                                       "GH_TOKEN": "${{ github.token }}"})
+        self.assertEqual([s.get("id") for s in self.gate["steps"]
+                          if "GH_TOKEN" in s.get("env", {})], ["plan"])
+        for scope in (self.workflow, self.gate):
+            self.assertNotIn("GH_TOKEN", scope.get("env", {}))
 
     def test_each_file_is_reached_by_its_own_events_only(self):
         gate = self.workflow.get("on", self.workflow.get(True))
@@ -1580,7 +1836,8 @@ class Wiring(unittest.TestCase):
                 if "cargo test ${{" in run:
                     self.assertIn(build.replace("packages", "doc_packages"), run)
         lint = [s for s in self.gate["steps"] if "outputs.clippy }}" in str(s.get("run", ""))]
-        self.assertIn("${{ steps.plan.outputs.clippy_features }} --all-targets", lint[0]["run"])
+        self.assertEqual(lint[0]["run"], "cargo clippy ${{ steps.plan.outputs.clippy }} "
+                         "${{ steps.plan.outputs.clippy_features }} --all-targets -- -D warnings")
         # The build without the suite: linted here, tested on main.
         self.assertNotIn("features", lint[1]["run"])
         self.assertIn("--lib --bins", lint[1]["run"])

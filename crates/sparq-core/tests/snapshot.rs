@@ -121,7 +121,7 @@ fn snapshot_shares_base_indexes_no_duplication() {
     let mut dict = sparq_core::dict::Dict::new();
     // Smaller under Miri, which cannot build 50K triples inside the nightly lane's per-test
     // cap (sq-0s15k); the Arc-sharing assertions do not depend on the size.
-    let n: u32 = if cfg!(miri) { 200 } else { 50_000 };
+    let n: u32 = if cfg!(miri) { 500 } else { 50_000 };
     let ids: Vec<[Id; 3]> = (0..n)
         .map(|i| {
             [

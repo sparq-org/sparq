@@ -663,23 +663,19 @@ fn index_jobs<T: Send>(jobs: impl ExactSizeIterator<Item = T>, visit: impl Fn(T)
 /// Miri rejects any program that spawns into a Rayon scope: under Tree Borrows a
 /// worker is still inside the call that took `&Scope` when the owner frees it
 /// (rayon-core 1.13.0, `ScopeBase::execute_job_closure`). There, share the queued
-/// jobs through `join`. The last one still runs on the caller: a caller outside every
-/// pool hands the others to a helper thread. A caller inside one keeps them in its own
-/// pool, because `varying_bytes` compares worker indexes, which another pool repeats.
+/// jobs through `join` from a helper thread. The last one still runs on the caller.
 #[cfg(all(feature = "parallel", miri))]
 fn index_jobs<T: Send>(jobs: impl ExactSizeIterator<Item = T>, visit: impl Fn(T) + Sync) {
     use rayon::prelude::*;
     let mut jobs: Vec<_> = jobs.collect();
     let Some(last) = jobs.pop() else { return };
-    let shared = || jobs.into_par_iter().with_max_len(1).for_each(&visit);
-    if rayon::current_thread_index().is_some() {
-        rayon::join(|| visit(last), shared);
-    } else {
-        std::thread::scope(|scope| {
-            scope.spawn(shared);
-            visit(last);
-        });
-    }
+    let visit = &visit;
+    std::thread::scope(|scope| {
+        if !jobs.is_empty() {
+            scope.spawn(move || jobs.into_par_iter().with_max_len(1).for_each(visit));
+        }
+        visit(last);
+    });
 }
 
 #[cfg(feature = "parallel")]
@@ -1143,7 +1139,7 @@ const DERIVE_PLAN: &[&[(Perm, Perm)]] = &[&[(Perm::Spo, Perm::Osp)], &[(Perm::Os
 /// adapting its input sweep to compare forced serial and parallel waves at fixed worker
 /// counts. Use interleaved pairs and an identical-arm control; keep serial below the crossover.
 #[cfg(any(feature = "parallel", test))]
-pub(crate) const SERIAL_PERM_ROWS: usize = crate::miri_or(16, 3072);
+pub(crate) const SERIAL_PERM_ROWS: usize = 3072;
 
 #[cfg(all(test, feature = "parallel"))]
 std::thread_local! {
@@ -2225,7 +2221,6 @@ mod overlay_deleted_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::miri_or;
 
     /// MANDATORY differential-fuzz equivalence gate (sq-7d3dj.17): the O(n) LSD
     /// `radix_sort_rows` used to build every permutation index MUST produce output
@@ -2275,9 +2270,11 @@ mod tests {
             st ^= st << 5;
             st
         };
+        // Each regime alone picks the passes that run, so short sets suffice under Miri.
+        let (sets, max) = if cfg!(miri) { (3, 200) } else { (40, 3000) };
         for regime in 0..4 {
-            for _ in 0..miri_or(2, 40) {
-                let n = rng() as usize % miri_or(60, 3000);
+            for _ in 0..sets {
+                let n = (rng() % max) as usize;
                 let mut rows: Vec<[Id; 3]> = Vec::with_capacity(n);
                 for _ in 0..n {
                     // Three raw draws, then shape per regime: tiny (byte 0 only), two low
@@ -2306,8 +2303,7 @@ mod tests {
     #[test]
     fn permutation_path_changes_at_serial_cutoff() {
         PERM_PATHS.with(|paths| paths.set((0, 0)));
-        let cutoff = SERIAL_PERM_ROWS as Id;
-        for (n, expected) in [(cutoff - 1, (1, 0)), (cutoff, (1, 1))] {
+        for (n, expected) in [(3071, (1, 0)), (3072, (1, 1))] {
             let store = TripleStore::from_triples((0..n).map(|i| [i, 2, 3]).collect());
             assert_eq!(store.len(), n as usize);
             PERM_PATHS.with(|paths| assert_eq!(paths.get(), expected));
@@ -2320,8 +2316,7 @@ mod tests {
         // The second column records input order. Equal leading keys must
         // retain that order even when a worker owns only part of a tie.
         let mut state = 0x1234_abcd_u32;
-        // Small inputs still make three chunks of the first length.
-        let (many, len, wide) = (miri_or(35, 4099) as Id, miri_or(17, 257), miri_or(33, 513));
+        let many = if cfg!(miri) { 515 } else { 4099 }; // Still three chunks.
         for (n, mask) in [
             (0, 0),
             (1, 7),
@@ -2339,12 +2334,12 @@ mod tests {
             let mut expected = rows.clone();
             let mut scratch = vec![[0; 3]; rows.len()];
             radix_sort_rows_by_col0(&mut expected);
-            parallel_radix_sort(&mut rows, &mut scratch, &[RadixKey::Bytes(mask)], len);
+            parallel_radix_sort(&mut rows, &mut scratch, &[RadixKey::Bytes(mask)], 257);
             assert_eq!(rows, expected, "leading column, mask {mask:x}");
             rows.reverse();
             radix_sort_rows(&mut expected);
             let keys = [Id::MAX; 3].map(RadixKey::Bytes);
-            parallel_radix_sort(&mut rows, &mut scratch, &keys, wide);
+            parallel_radix_sort(&mut rows, &mut scratch, &keys, 513);
             assert_eq!(rows, expected, "all columns, mask {mask:x}");
         }
     }
@@ -2407,19 +2402,18 @@ mod tests {
             assert_eq!(n.div_ceil(len), 8);
             assert!(radix_chunk_len(262_143).is_none());
 
-            let chunk = miri_or(16, 256);
             REQUIRE_RADIX_HELPER.set(true);
             for diff in [[0; 3], [0x8000_0000, 0, 1], [0, 0x0100_0100, Id::MAX]] {
-                let mut rows = vec![[Id::MAX; 3]; 4 * chunk + 1];
+                let mut rows = vec![[Id::MAX; 3]; 1025];
                 // The last chunk has one row. Comparing only to the first
                 // row of each local chunk would miss every differing byte.
-                rows[4 * chunk] = diff.map(|x| !x);
-                let masks = varying_bytes(&rows, chunk).unwrap();
+                rows[1024] = diff.map(|x| !x);
+                let masks = varying_bytes(&rows, 256).unwrap();
                 assert_eq!(masks, diff);
                 let mut expected = rows.clone();
                 expected.sort_unstable();
                 let mut scratch = Vec::new();
-                parallel_radix_sort(&mut rows, &mut scratch, &masks.map(RadixKey::Bytes), chunk);
+                parallel_radix_sort(&mut rows, &mut scratch, &masks.map(RadixKey::Bytes), 256);
                 assert_eq!(rows, expected);
                 assert_eq!(scratch.is_empty(), diff == [0; 3]);
             }
@@ -2447,14 +2441,14 @@ mod tests {
         // Full IDs order differently from their low bits. Exercise every
         // rank, including zero, and repeat keys across uneven chunks.
         let id = |i: Id| i.wrapping_mul(0x9e37_79b9);
-        let (many, ranks, len) = (miri_or(131, 4099), miri_or(64, 256), miri_or(65, 513));
-        check((0..many).map(|i| id((i % ranks) as Id)).collect(), len, true);
+        let many = if cfg!(miri) { 1027 } else { 4099 };
+        check((0..many).map(|i| id(i % 256)).collect(), 513, true);
         check(vec![Id::MAX, 0, 1, Id::MAX, 0], 2, true);
         check(vec![1, 3, 7], 2, false);
         check(vec![9; 5], 2, false);
         check(vec![1, 2, 1, 2, 0x10001], 2, false);
         // Overflow within a chunk and across individually eligible chunks.
-        for len in [129, 513].into_iter().take(miri_or(1, 2)) {
+        for len in [513, 129] {
             check((0..300).map(id).collect(), len, false);
         }
     }
@@ -2499,7 +2493,7 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
-    #[cfg_attr(miri, ignore = "safe code only; smaller radix tests cover the jobs")]
+    #[cfg_attr(miri, ignore = "too many rows; smaller radix tests cover the jobs")]
     fn grouped_permutations_match_waves_and_decline_skew() {
         let (narrow, wide) = radix_test_pools();
         let n = 275_103; // A fixed sampling stride would miss the interleaved subject.
@@ -2633,7 +2627,7 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
-    #[cfg_attr(miri, ignore = "safe code only; smaller radix tests cover the jobs")]
+    #[cfg_attr(miri, ignore = "too many rows; smaller radix tests cover the jobs")]
     fn large_build_matches_wave_build_including_dedup_and_fallback() {
         let (narrow, wide) = radix_test_pools();
         let n = 262_147;
@@ -2666,7 +2660,7 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
-    #[cfg_attr(miri, ignore = "safe code only; smaller radix tests cover the jobs")]
+    #[cfg_attr(miri, ignore = "too many rows; smaller radix tests cover the jobs")]
     fn large_build_uses_parallel_radix_and_matches_comparison_sort() {
         let (narrow, wide) = radix_test_pools();
         // Exercise both dispatches: the SPO sort sees the full input,
@@ -2753,7 +2747,7 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
-    #[cfg_attr(miri, ignore = "safe code only; smaller radix tests cover the jobs")]
+    #[cfg_attr(miri, ignore = "too many rows; smaller radix tests cover the jobs")]
     fn concurrent_builds_use_waves_when_all_workers_are_busy() {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(4)
@@ -2797,7 +2791,7 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
-    #[cfg_attr(miri, ignore = "safe code only; smaller radix tests cover the jobs")]
+    #[cfg_attr(miri, ignore = "too many rows; smaller radix tests cover the jobs")]
     fn large_build_on_small_worker_stacks() {
         check_concurrent_builds(4, 262_147);
         check_concurrent_builds(22, 750_001);
@@ -2866,7 +2860,8 @@ mod tests {
     /// of the store). Runs across both index sets (`compact-index` builds three perms).
     #[test]
     fn from_triples_perms_match_reference_sort() {
-        for n in [SERIAL_PERM_ROWS - 1, SERIAL_PERM_ROWS] {
+        // Under Miri, only the parallel side: the random builds below are all serial there.
+        for n in [SERIAL_PERM_ROWS - 1, SERIAL_PERM_ROWS].into_iter().skip(usize::from(cfg!(miri))) {
             let triples: Vec<[Id; 3]> = (0..n as Id)
                 .rev()
                 .map(|i| [i, i % 17, i % 257])
@@ -2890,8 +2885,9 @@ mod tests {
             st ^= st << 5;
             st
         };
-        for _ in 0..miri_or(2, 8) {
-            let n = miri_or(50, 500) + rng() as usize % miri_or(50, 4000);
+        let (builds, spread) = if cfg!(miri) { (2, 100) } else { (8, 4000) };
+        for _ in 0..builds {
+            let n = 500 + (rng() % spread) as usize;
             let mut triples: Vec<[Id; 3]> = Vec::with_capacity(n);
             for _ in 0..n {
                 triples.push([1 + rng() % 300, 1 + rng() % 20, 1 + rng() % 1500]);
@@ -2986,7 +2982,9 @@ mod tests {
     /// and the id-space boundaries.
     #[test]
     fn derived_perms_match_radix_all_build() {
-        for n in [SERIAL_PERM_ROWS - 1, SERIAL_PERM_ROWS] {
+        // Under Miri, `from_triples_perms_match_reference_sort` builds at this limit.
+        let boundary: &[usize] = if cfg!(miri) { &[] } else { &[SERIAL_PERM_ROWS - 1, SERIAL_PERM_ROWS] };
+        for &n in boundary {
             let triples: Vec<[Id; 3]> = (0..n as Id)
                 .rev()
                 .map(|i| [i, i % 17, i % 257])
@@ -3015,9 +3013,9 @@ mod tests {
             (3_000_000, 900, 5_000_000), // all multi-byte
         ];
         for (si, pi, oi) in shapes {
-            // Under Miri only small sizes, and the edge sizes for one shape only (sq-0s15k).
+            // Under Miri only the small sizes: the edge cases are all in them (sq-0s15k).
             let sizes: &[usize] = if cfg!(miri) {
-                &[0, 1, 2, 33][if si + pi == 2 { 0 } else { 3 }..]
+                &[0, 1, 2, 97]
             } else {
                 &[0, 1, 2, 997, 6_000]
             };
@@ -3134,7 +3132,7 @@ mod tests {
     fn scan_batches_stop_decoding_on_break_even_with_a_deleted_prefix() {
         use crate::compress::{BLOCK, DECODED_BLOCKS};
 
-        let base: Vec<_> = (1..=miri_or(300, 1000) as Id).map(|s| [s, 1, 0]).collect();
+        let base: Vec<_> = (1..=1000).map(|s| [s, 1, 0]).collect();
         let mut store = TripleStore::from_triples_compressed(base.clone());
         let check = |store: &TripleStore, expected: &[[Id; 3]]| {
             // Building the store and applying a delta can also decode blocks.
@@ -3154,33 +3152,30 @@ mod tests {
 
         // The second subject establishes that every new object for the first
         // subject can be emitted, even though both base rows are deleted.
-        let mut replacements: Vec<_> = (1..=miri_or(150, 500) as Id).map(|o| [1, 1, o]).collect();
-        let kept = miri_or(270, 900);
-        store.apply_delta(&replacements, &base[..kept]);
-        replacements.extend_from_slice(&base[kept..]);
+        let mut replacements: Vec<_> = (1..=500).map(|o| [1, 1, o]).collect();
+        store.apply_delta(&replacements, &base[..900]);
+        replacements.extend_from_slice(&base[900..]);
         check(&store, &replacements);
     }
 
     #[test]
     fn scan_batches_offer_partial_blocks_before_deleted_ranges() {
-        use crate::compress::{BLOCK, DECODED_BLOCKS};
+        use crate::compress::DECODED_BLOCKS;
 
-        let full = miri_or(1, 3); // Whole blocks before the partial one.
-        let live = full * BLOCK + 96;
-        let base: Vec<_> = (1..=(miri_or(3, 8) * BLOCK) as Id).map(|s| [s, 1, 0]).collect();
-        for end in [base.len(), base.len() - BLOCK].into_iter().take(miri_or(1, 2)) {
+        let base: Vec<_> = (1..=1024).map(|s| [s, 1, 0]).collect();
+        for end in [base.len(), 896] {
             for (mut store, expected_decodes) in [
-                (TripleStore::from_triples_compressed(base.clone()), full + 1),
+                (TripleStore::from_triples_compressed(base.clone()), 4),
                 (TripleStore::from_triples(base.clone()), 0),
             ] {
-                // A sink can fill its first chunk partway through the last live
+                // A sink can fill its first chunk partway through the fourth
                 // block, even when deletions leave that block partially full.
-                store.apply_delta(&[], &base[live..end]);
+                store.apply_delta(&[], &base[480..end]);
                 DECODED_BLOCKS.set(0);
                 let mut prefix = Vec::new();
                 let flow = store.scan_batches(&[None; 3], None, |batch| {
                     prefix.extend_from_slice(&batch.rows);
-                    if prefix.len() >= full * BLOCK + 47 {
+                    if prefix.len() >= 431 {
                         ControlFlow::Break(())
                     } else {
                         ControlFlow::Continue(())
@@ -3188,10 +3183,10 @@ mod tests {
                 });
                 assert!(flow.is_break());
                 assert_eq!(DECODED_BLOCKS.get(), expected_decodes);
-                assert_eq!(prefix, base[..live]);
+                assert_eq!(prefix, base[..480]);
 
                 DECODED_BLOCKS.set(0);
-                assert_full_scan_batches(&store, &[&base[..live], &base[end..]].concat());
+                assert_full_scan_batches(&store, &[&base[..480], &base[end..]].concat());
                 if end == base.len() {
                     assert_eq!(DECODED_BLOCKS.get(), expected_decodes);
                 }
@@ -3216,9 +3211,9 @@ mod tests {
     fn scan_batches_skip_a_fully_deleted_base() {
         use crate::compress::DECODED_BLOCKS;
 
-        let base: Vec<_> = (1..=miri_or(200, 1000) as Id).map(|s| [s, 1, 0]).collect();
+        let base: Vec<_> = (1..=1000).map(|s| [s, 1, 0]).collect();
         let mut store = TripleStore::from_triples_compressed(base.clone());
-        let added: Vec<_> = (1..=miri_or(140, 500) as Id).map(|o| [1, 2, o]).collect();
+        let added: Vec<_> = (1..=500).map(|o| [1, 2, o]).collect();
         store.apply_delta(&added, &base);
 
         DECODED_BLOCKS.set(0);
@@ -3237,15 +3232,14 @@ mod tests {
 
     #[test]
     fn scan_batches_borrow_the_raw_range_after_an_unrelated_deletion() {
-        let rows = miri_or(200, 1000);
-        let mut triples: Vec<_> = (0..rows as Id).map(|s| [s, 1, rows as Id - s]).collect();
+        let mut triples: Vec<_> = (0..1000).map(|s| [s, 1, 1000 - s]).collect();
         triples.push([1, 2, 3]);
         let mut store = TripleStore::from_triples(triples);
         store.apply_delta(&[], &[[1, 2, 3]]);
 
         let pattern = [None, Some(1), None];
         let reference = store.scan_sorted(&pattern, 2);
-        assert_eq!(reference.rows.len(), rows);
+        assert_eq!(reference.rows.len(), 1000);
         let flow = store.scan_batches(&pattern, Some(2), |batch| {
             assert_eq!(batch.perm, reference.perm);
             assert!(std::ptr::eq(batch.rows.as_ref(), reference.rows.as_ref()));
@@ -3258,9 +3252,11 @@ mod tests {
     fn scan_batches_match_rebuilt_ranges_and_honor_break() {
         use crate::compress::BLOCK;
 
-        let base: Vec<_> = (0..miri_or(150, 1200) as Id).map(|i| [i * 2, i % 5, i % 17]).collect();
+        // Four base blocks under Miri, the last one partial.
+        let (rows, more) = if cfg!(miri) { (400, 500) } else { (1200, 1500) };
+        let base: Vec<_> = (0..rows).map(|i| [i * 2, i % 5, i % 17]).collect();
         let deleted: Vec<_> = base.iter().step_by(7).copied().collect();
-        let added: Vec<_> = (0..miri_or(100, 1500) as Id).map(|i| [i * 2 + 1, i % 6, i % 19]).collect();
+        let added: Vec<_> = (0..more).map(|i| [i * 2 + 1, i % 6, i % 19]).collect();
         let mut live: Vec<_> = base
             .iter()
             .copied()
@@ -3410,7 +3406,7 @@ mod tests {
         let base: [[Id; 3]; 5] = [[3, 1, 9], [1, 2, 2], [1, 2, 8], [7, 4, 4], [3, 1, 5]];
         let mut triples: Vec<[Id; 3]> = Vec::new();
         // Repeat the whole set 4000× (20 000 rows, only 5 distinct) plus one lone triple.
-        for _ in 0..miri_or(20, 4000) {
+        for _ in 0..if cfg!(miri) { 100 } else { 4000 } {
             triples.extend_from_slice(&base);
         }
         triples.push([9, 9, 9]);
@@ -3475,9 +3471,10 @@ mod tests {
             st ^= st << 5;
             st
         };
-        for _ in 0..miri_or(300, 40_000) {
+        for _ in 0..if cfg!(miri) { 600 } else { 40_000 } {
             triples.push([1 + rng() % 800, 1 + rng() % 12, 1 + rng() % 5000]);
         }
+        let object = triples[triples.len() / 2][2];
         let raw = TripleStore::from_triples(triples.clone());
         let cmp = TripleStore::from_triples_compressed(triples);
         assert_eq!(raw.len(), cmp.len());
@@ -3492,7 +3489,7 @@ mod tests {
         // Probe values: present ids, absent ids, and the id-space boundaries.
         let svals = [None, Some(1), Some(400), Some(801), Some(Id::MAX)];
         let pvals = [None, Some(1), Some(6), Some(13)];
-        let ovals = [None, Some(1), Some(2500), Some(5001)];
+        let ovals = [None, Some(1), Some(object), Some(5001)];
         for &s in &svals {
             for &p in &pvals {
                 for &o in &ovals {
@@ -3805,7 +3802,7 @@ mod tests {
             st
         };
         let mut triples: Vec<[Id; 3]> = Vec::new();
-        for _ in 0..miri_or(150, 20_000) {
+        for _ in 0..if cfg!(miri) { 600 } else { 20_000 } {
             triples.push([1 + rng() % 400, 1 + rng() % 9, 1 + rng() % 2000]);
         }
         let mut store = TripleStore::from_triples(triples.clone());
@@ -3815,7 +3812,7 @@ mod tests {
         triples.sort_unstable();
         triples.dedup();
         let deletes: Vec<[Id; 3]> = triples.iter().step_by(7).copied().chain([[9999, 9999, 9999]]).collect();
-        let mut inserts: Vec<[Id; 3]> = (0..miri_or(60, 500)).map(|_| [401 + rng() % 50, 10 + rng() % 3, 2001 + rng() % 100]).collect();
+        let mut inserts: Vec<[Id; 3]> = (0..if cfg!(miri) { 60 } else { 500 }).map(|_| [401 + rng() % 50, 10 + rng() % 3, 2001 + rng() % 100]).collect();
         inserts.push(triples[3]); // already in the base
         store.apply_delta(&inserts, &deletes);
         assert!(store.has_overlay());
@@ -3842,11 +3839,9 @@ mod tests {
             let svals = [None, Some(1), Some(200), Some(420), Some(9999)];
             let pvals = [None, Some(1), Some(5), Some(11)];
             let ovals = [None, Some(2), Some(1500), Some(2050)];
-            // Under Miri: unbound, or ids that only the overlay holds.
-            let step = miri_or(3, 1);
-            for &s in svals.iter().step_by(step) {
-                for &p in pvals.iter().step_by(step) {
-                    for &o in ovals.iter().step_by(step) {
+            for &s in &svals {
+                for &p in &pvals {
+                    for &o in &ovals {
                         let pat: Pattern = [s, p, o];
                         for sort_col in [None, Some(0), Some(1), Some(2)] {
                             let (ov_scan, rb_scan) = match sort_col {
@@ -3882,7 +3877,7 @@ mod tests {
         // pending insertion retracts it, the `added.remove` path), so a stale cache would
         // surface retracted rows and miss new ones. Re-running the identical sweep against a
         // fresh rebuild of the twice-updated set is what catches that.
-        let more_inserts: Vec<[Id; 3]> = (0..miri_or(40, 300)).map(|_| [451 + rng() % 50, 13 + rng() % 3, 2101 + rng() % 100]).collect();
+        let more_inserts: Vec<[Id; 3]> = (0..if cfg!(miri) { 40 } else { 300 }).map(|_| [451 + rng() % 50, 13 + rng() % 3, 2101 + rng() % 100]).collect();
         // Retract a sample of the FIRST batch's pending insertions, and delete more base triples.
         let pending: Vec<[Id; 3]> = inserts.iter().copied().filter(|t| triples.binary_search(t).is_err()).collect();
         let more_deletes: Vec<[Id; 3]> =
@@ -3930,11 +3925,7 @@ mod tests {
         // Base: subjects 1..=100, predicate 1, objects 1..=10 (1000 triples, several perms).
         let mut triples: Vec<[Id; 3]> = Vec::new();
         for s in 1..=100u32 {
-            // Under Miri, only the subjects the checks below name.
-            if cfg!(miri) && ![1, 7, 49, 50, 51, 100].contains(&s) {
-                continue;
-            }
-            for o in 1..=miri_or(5, 10) as Id {
+            for o in 1..=10u32 {
                 triples.push([s, 1, o]);
             }
         }
@@ -4060,9 +4051,9 @@ mod tests {
     #[test]
     fn heap_bytes_counts_pred_stats() {
         // 1_000 distinct predicates so the stats map is non-trivially sized.
-        let triples: Vec<[Id; 3]> = (0..miri_or(100, 1_000)).map(|p| [1, p as Id, 2]).collect();
+        let triples: Vec<[Id; 3]> = (0..1_000u64).map(|p| [1, p as Id, 2]).collect();
         let store = TripleStore::from_triples(triples);
-        assert_eq!(store.pred_stats.len(), miri_or(100, 1_000));
+        assert_eq!(store.pred_stats.len(), 1_000);
         let perms: usize = store.perms.iter().map(PermData::heap_bytes).sum();
         let stats = store.pred_stats.capacity() * (std::mem::size_of::<(Id, PredStat)>() + 1);
         assert!(stats > 0);

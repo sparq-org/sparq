@@ -1,8 +1,11 @@
 //! Deletion projection behavior, ownership, and invalidation (#4246).
 
 use super::{Id, Overlay, Perm, TripleStore, BUILT};
-use crate::miri_or;
 use std::borrow::Cow;
+
+/// Deletions that outweigh what a read returns. Under Miri this is still four blocks.
+#[cfg(not(feature = "overlay-deleted-projections"))]
+const MANY: Id = if cfg!(miri) { 512 } else { 4096 };
 
 fn triples() -> Vec<[Id; 3]> {
     (1..=12)
@@ -14,8 +17,7 @@ fn sweep(store: &TripleStore, reference: &[[Id; 3]]) {
     let rebuilt = TripleStore::from_triples(reference.to_vec());
     // Every built permutation, every leading-prefix length, present/absent keys.
     for &perm in BUILT {
-        let present = reference.iter().copied().step_by(miri_or(13, 1));
-        for triple in present.chain([[0; 3], [Id::MAX; 3]]) {
+        for triple in reference.iter().copied().chain([[0; 3], [Id::MAX; 3]]) {
             for lead in 0..=3 {
                 let mut pattern = [None; 3];
                 for &col in &perm.order()[..lead] {
@@ -366,9 +368,8 @@ fn range_reads_after_bulk_reinserts_count_the_remaining_deletions() {
     use crate::compress::DECODED_BLOCKS;
     use std::ops::ControlFlow;
 
-    let last = miri_or(100, 8192) as Id;
-    let refreshed: Vec<_> = (1..=last).map(|s| [s, 1, s]).collect();
-    let live: Vec<_> = (1..=miri_or(128, 512) as Id).map(|s| [s, 2, s]).collect();
+    let refreshed: Vec<_> = (1..=2 * MANY).map(|s| [s, 1, s]).collect();
+    let live: Vec<_> = (1..=512).map(|s| [s, 2, s]).collect();
     let base = [refreshed.as_slice(), &live].concat();
     for mut store in [
         TripleStore::from_triples(base.clone()),
@@ -399,7 +400,7 @@ fn range_reads_after_bulk_reinserts_count_the_remaining_deletions() {
         assert_eq!(DELETIONS_SCANNED.take(), 80);
 
         // Point reads must distinguish a remaining deletion from a reinsertion.
-        for s in [1, 81, last] {
+        for s in [1, 81, 2 * MANY] {
             let pat = [Some(s), Some(1), None];
             let expected: Vec<_> = (s > 80).then_some([s, 1, s]).into_iter().collect();
             assert_eq!(store.estimate(&pat), expected.len());
@@ -418,8 +419,8 @@ fn range_reads_after_bulk_reinserts_count_the_remaining_deletions() {
 #[cfg(not(feature = "overlay-deleted-projections"))]
 #[test]
 fn compressed_multiblock_estimates_include_overlay_changes() {
-    let width = (crate::compress::BLOCK * miri_or(1, 2) + 1) as Id;
-    let mut deleted: Vec<_> = (1..=miri_or(16, width as usize * 16) as Id).map(|s| [s, 1, s]).collect();
+    let width = (crate::compress::BLOCK * 2 + 1) as Id;
+    let mut deleted: Vec<_> = (1..=if cfg!(miri) { width } else { width * 16 }).map(|s| [s, 1, s]).collect();
     let mut base = deleted.clone();
     for s in 1..=4 {
         base.extend((1..=width).map(|o| [s, 2, o]));
@@ -440,15 +441,14 @@ fn compressed_multiblock_estimates_include_overlay_changes() {
 #[cfg(not(feature = "overlay-deleted-projections"))]
 #[test]
 fn range_counts_scan_deletions_when_the_range_is_comparable() {
-    let rows = miri_or(192, 3072);
-    let deleted: Vec<_> = (1..=miri_or(256, 4096) as Id).map(|s| [s, 1, s]).collect();
+    let deleted: Vec<_> = (1..=MANY).map(|s| [s, 1, s]).collect();
     let mut base = deleted.clone();
-    base.extend((1..=rows as Id).map(|s| [s, 2, s]));
+    base.extend((1..=MANY / 4 * 3).map(|s| [s, 2, s]));
     let mut store = TripleStore::from_triples(base);
     store.apply_delta(&[], &deleted);
     let pat = [None, Some(2), None];
     DELETIONS_SCANNED.take();
-    assert_eq!(store.estimate(&pat), rows);
+    assert_eq!(store.estimate(&pat), MANY as usize / 4 * 3);
     assert_eq!(DELETIONS_SCANNED.take(), deleted.len());
     assert!(matches!(store.scan(&pat).rows, Cow::Borrowed(_)));
     assert_eq!(DELETIONS_SCANNED.take(), deleted.len());
@@ -460,8 +460,8 @@ fn broad_compressed_batches_count_unrelated_deletions_once() {
     use crate::compress::DECODED_BLOCKS;
     use std::ops::ControlFlow;
 
-    let deleted: Vec<_> = (1..=miri_or(256, 4096) as Id).map(|s| [s, 1, s]).collect();
-    let live: Vec<_> = (1..=miri_or(512, 8192) as Id).map(|s| [s, 2, s]).collect();
+    let deleted: Vec<_> = (1..=MANY).map(|s| [s, 1, s]).collect();
+    let live: Vec<_> = (1..=2 * MANY).map(|s| [s, 2, s]).collect();
     let mut store = TripleStore::from_triples_compressed([&deleted[..], &live[..]].concat());
     let scan = |store: &TripleStore| {
         DECODED_BLOCKS.take();
@@ -486,9 +486,9 @@ fn broad_compressed_batches_count_unrelated_deletions_once() {
 fn bound_lookups_after_deletions_match_a_rebuild() {
     use std::ops::ControlFlow;
 
-    let (gone, rows) = (miri_or(48, 4096) as Id, miri_or(144, 8192) as Id);
-    let deleted: Vec<_> = (1..=gone).map(|s| [s, 1, s + 10000]).collect();
-    let live: Vec<_> = (1..=rows).map(|s| [s, 1, s + 20000]).collect();
+    let n = MANY;
+    let deleted: Vec<_> = (1..=n).map(|s| [s, 1, s + 10000]).collect();
+    let live: Vec<_> = (1..=2 * n).map(|s| [s, 1, s + 20000]).collect();
     let base = [live.as_slice(), &deleted].concat();
     let reference = TripleStore::from_triples(live);
     for mut store in [
@@ -496,7 +496,7 @@ fn bound_lookups_after_deletions_match_a_rebuild() {
         TripleStore::from_triples_compressed(base),
     ] {
         store.apply_delta(&[], &deleted);
-        for s in [1, 16, gone, gone + 1, rows, rows + 1] {
+        for s in [1, 16, n, n + 1, 2 * n, 2 * n + 1] {
             for pat in [
                 [Some(s), Some(1), None],
                 [None, Some(1), Some(s + 10000)],

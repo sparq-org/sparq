@@ -57,7 +57,7 @@ for pkg in "${BUNDLES[@]}"; do
   tree_err="$(mktemp)"
   if ! tree="$(cargo tree -p "$pkg" --target "$TARGET" -e no-dev 2>"$tree_err")"; then
     echo "::error::cargo tree failed for ${pkg} — the ${TARGET} dependency graph could not be computed (not a forbidden-crate finding)"
-    sed 's/^/  cargo tree: /' "$tree_err" | head -20
+    head -20 "$tree_err" | sed 's/^/  cargo tree: /'
     rm -f "$tree_err"
     exit 1
   fi
@@ -65,9 +65,9 @@ for pkg in "${BUNDLES[@]}"; do
   for crate in "${FORBIDDEN[@]}"; do
     # Match a tree line whose package name is exactly $crate (followed by a space+version
     # or end-of-line), ignoring the leading tree-drawing glyphs.
-    if printf '%s\n' "$tree" | grep -qE "[^[:alnum:]_-]${crate}( v[0-9]| |\$)"; then
+    if grep -qE "[^[:alnum:]_-]${crate}( v[0-9]| |\$)" <<< "$tree"; then
       echo "::error::forbidden crate '${crate}' is in the ${pkg} ${TARGET} dependency graph"
-      printf '%s\n' "$tree" | grep -E "[^[:alnum:]_-]${crate}( v[0-9]| |\$)" | head -3
+      grep -m3 -E "[^[:alnum:]_-]${crate}( v[0-9]| |\$)" <<< "$tree"
       fail=1
     fi
   done

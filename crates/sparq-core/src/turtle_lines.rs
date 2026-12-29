@@ -12,9 +12,6 @@ use oxrdf::NamedNodeRef;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
-/// Bytes per line-counting job.
-const BLOCK: usize = crate::miri_or(256, 64 * 1024);
-
 /// Group by physical lines after the initial directive snapshot. As in
 /// turtle_blocks, each cut includes its LF. Each group must prove it
 /// ends at a statement boundary with unchanged scope and the predicted
@@ -40,6 +37,7 @@ pub(super) fn parse_document(bytes: &[u8], target: usize) -> Option<ChunkPartial
     let body = &bytes[start..];
     // Count in fixed byte blocks. Only revisit blocks containing a cut,
     // retaining one count per block instead of a range per statement.
+    const BLOCK: usize = 64 * 1024;
     let counts = body
         .par_chunks(BLOCK)
         .enumerate()
@@ -411,18 +409,14 @@ mod tests {
             "",
             "# prelude\nPREFIX x: <urn:old:>\n@prefix x: <urn:new:> .\r\n",
         ] {
-            for (n, ending) in [(9, "\n"), (2, ""), (17, "\r\n"), (32, " \t")]
-                .into_iter()
-                .take(crate::miri_or(1, 4))
-            {
+            for (n, ending) in [(2, ""), (9, "\n"), (17, "\r\n"), (32, " \t")] {
                 let mut doc = header.to_owned();
+                // One long literal is enough for Miri, which is slow to scan it.
+                let long = !cfg!(miri) || (n == 9 && !header.is_empty());
                 for i in 0..n {
                     let row = if i == 1 {
                         // Cross several count blocks, including one with no newline.
-                        format!(
-                            "<urn:s> a \"{}\" .",
-                            "x".repeat(crate::miri_or(600, 140_000))
-                        )
+                        format!("<urn:s> a \"{}\" .", "x".repeat(if long { 140_000 } else { 9 }))
                     } else if i == 8 {
                         // This group needs the general parser even with a short header.
                         r#"<urn:s> <urn:p> "text"@en ."#.to_owned()
@@ -442,7 +436,7 @@ mod tests {
                     });
                 }
                 let bytes = doc.as_bytes();
-                for target in [2, 3, 8, 19].into_iter().step_by(crate::miri_or(2, 1)) {
+                for target in [2, 3, 8, 19] {
                     let scanned = turtle_chunks(bytes, target).unwrap();
                     TURTLE_SCANS.set(0);
                     let partials = turtle_partials(bytes, target).unwrap();
@@ -461,6 +455,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "counts scans of 64 KiB blocks; its neighbours run the grouped parse")]
     fn late_changes_to_line_structure_do_not_reparse_earlier_groups() {
         // Keep the thread-local split counter on one worker while forcing
         // multiple groups. The language tag sends each group to the full parser.
@@ -470,11 +465,11 @@ mod tests {
             .unwrap();
         pool.install(|| {
             // The LF before the tail is the last byte of a count block.
-            let rows = "<urn:s> <urn:p> \"language\"@en .\n".repeat(BLOCK / 32);
+            let rows = "<urn:s> <urn:p> \"language\"@en .\n".repeat(2048);
             // Split long-string delimiters and a triple term opener across blocks.
             let prefix = "<urn:t> <urn:p> ";
-            let padding = " ".repeat(BLOCK - 1 - prefix.len());
-            let value = "a".repeat(BLOCK - 4);
+            let padding = " ".repeat(65_535 - prefix.len());
+            let value = "a".repeat(65_532);
             for tail in [
                 "\n",
                 " \t\r\n",
@@ -542,7 +537,7 @@ mod tests {
             let bytes = doc.as_bytes();
             let mut serial = Dict::new();
             let expected = parse_turtle_chunk(bytes, &mut serial);
-            for target in [2, 4, 12].into_iter().take(crate::miri_or(1, 3)) {
+            for target in [2, 4, 12] {
                 TURTLE_SCANS.set(0);
                 let actual = parse_turtle_chunked(bytes, target);
                 assert_eq!(TURTLE_SCANS.get(), 1, "{tail:?}");
@@ -625,7 +620,7 @@ mod tests {
             ("cover", "<urn:album> <urn:tag>"),
             ("cover.jpg", "<urn:other> <urn:photo>"),
         ] {
-            for count in [1, 2, crate::miri_or(8, 128)] {
+            for count in [1, 2, 128] {
                 let mut body = format!("{start}{first}> .\n");
                 for i in 0..count {
                     body.push_str(&format!("{start}12345678-1234-4321-8123-{i:012}.jpg> .\n"));
@@ -795,7 +790,7 @@ mod tests {
 
     #[test]
     fn row_reservation_counts_lines_even_with_long_terms_and_directives() {
-        let directives = b"@prefix : <urn:test:> .\n".repeat(crate::miri_or(48, 256));
+        let directives = b"@prefix : <urn:test:> .\n".repeat(256);
         let term_len = 4 * directives.len();
         check_row_reservation(directives, term_len);
     }
@@ -815,16 +810,15 @@ mod tests {
 
     #[test]
     fn large_snapshots_go_straight_to_the_general_parser() {
-        let header_lines = crate::miri_or(48, 256);
-        let prefixes = b"@prefix : <urn:test:> .\n".repeat(header_lines);
+        let prefixes = b"@prefix : <urn:test:> .\n".repeat(256);
         check_early_decline(prefixes, &":s :p :o .\n".repeat(8));
-        let bases = b"@base <https://example.org/> .\n".repeat(header_lines);
+        let bases = b"@base <https://example.org/> .\n".repeat(256);
         check_early_decline(bases, &"<s> <p> <o> .\n".repeat(8));
     }
 
     #[test]
     fn late_language_tags_and_escapes_skip_the_entire_attempt() {
-        let body = ":s :p :o .\n".repeat(crate::miri_or(64, 1024));
+        let body = ":s :p :o .\n".repeat(crate::miri_n(1024));
         for tail in [
             r#":s :p "bonjour"@fr ."#,
             r#":s :p "escaped\nline" ."#,
@@ -856,7 +850,7 @@ mod tests {
             ":s :p :o",
         ] {
             let directives = b"PREFIX : <urn:test:>\nPREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\n".to_vec();
-            let body = format!("{}{tail}", ":s :p :o .\n".repeat(crate::miri_or(4, 32)));
+            let body = format!("{}{tail}", ":s :p :o .\n".repeat(32));
             let chunks = TurtleChunks {
                 bodies: vec![(directives.len(), body.as_bytes())],
                 directives,

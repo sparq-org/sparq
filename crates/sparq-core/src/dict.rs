@@ -1159,9 +1159,9 @@ mod kani_proofs {
     /// turned out EMPTY (or collapsed to fewer than four regions) would be vacuously true. This
     /// self-check pins that every region is genuinely NON-EMPTY and the boundaries are sharp —
     /// concrete arithmetic over the partition constants (no loop, no unwind, so nothing here
-    /// can itself be pruned) — plus two `kani::cover!`s proving the `inline_id_round_trip`
-    /// assume-domain (`v <= INLINE_MAX`) actually REACHES both its adversarial boundary
-    /// (`INLINE_MAX`) and zero. Runs in BOTH feature states (no `mmap`). sq-og8u8
+    /// can itself be pruned). Both ends of the `inline_id_round_trip` assume-domain
+    /// (`v <= INLINE_MAX`) are asserted here too: an unsatisfied `kani::cover!` would only be
+    /// reported. Runs in BOTH feature states (no `mmap`). sq-og8u8
     #[kani::proof]
     fn domain_id_partition_regions_are_all_nonempty() {
         // Every one of the four regions has at least one member — else a "four-region"
@@ -1184,12 +1184,12 @@ mod kani_proofs {
             "the first local-vocab id must not be classed inline"
         );
 
-        // The `inline_id_round_trip` assume-domain reaches BOTH ends — its adversarial
-        // boundary `INLINE_MAX` is not silently excluded by the `assume`.
-        let v: u32 = kani::any();
-        kani::assume(v <= INLINE_MAX);
-        kani::cover!(v == INLINE_MAX, "the round-trip domain reaches its inline boundary");
-        kani::cover!(v == 0, "the round-trip domain reaches zero");
+        // Both ends of the `inline_id_round_trip` assume-domain encode to the region's ends.
+        assert_eq!(inline_id_of_int(0), Some(INLINE_BASE));
+        assert_eq!(
+            inline_id_of_int(INLINE_MAX as i64),
+            Some(INLINE_BASE + INLINE_MAX)
+        );
     }
 
     // ---- sq-ueuk — mmap dict validator bounded proofs ----
@@ -3797,7 +3797,6 @@ mod tests {
         // Expected arena slots for owned partials, in units of one chunk.
         // Overlapping samples distinguish explicit table sizing from growth
         // driven only by the distinct terms.
-        const TERMS: usize = crate::miri_or(11, 83);
         for (chunks, distinct, reserved) in [
             (1, 1, Some(1)),
             (8, 1, Some(1)),   // One partial cannot reveal cross-chunk overlap.
@@ -3806,14 +3805,11 @@ mod tests {
             (73, 73, Some(73)),
             (73, 1, None), // Shared base.
         ] {
-            if cfg!(miri) && chunks > 16 {
-                continue;
-            }
             let shared = reserved.is_none();
             let partials: Vec<_> = (0..chunks)
                 .map(|chunk| {
                     let mut dict = Dict::new();
-                    for i in 0..TERMS {
+                    for i in 0..83 {
                         dict.intern_iri(&format!("urn:{}/{i}", chunk % distinct));
                     }
                     (if shared { dict.fork() } else { dict }, vec![])
@@ -3822,9 +3818,9 @@ mod tests {
             let mut shards = ShardedDict::new(1);
             let maps = shards.intern_partials(&partials).unwrap();
             let shard = &shards.shards[0];
-            assert_eq!(shard.len(), distinct * TERMS);
+            assert_eq!(shard.len(), distinct * 83);
             if let Some(reserved) = reserved {
-                let slots = reserved * TERMS;
+                let slots = reserved * 83;
                 assert_eq!(shard.terms.capacity(), slots);
                 let table = HashTable::<Id>::with_capacity(slots);
                 assert_eq!(shard.table.capacity(), table.capacity());
@@ -3833,8 +3829,8 @@ mod tests {
                 assert!(shard.table.capacity() < 2 * shard.len());
             }
             for (chunk, map) in maps.iter().enumerate() {
-                for i in 0..TERMS {
-                    let expected = ((chunk % distinct) * TERMS + i + 1) as Id;
+                for i in 0..83 {
+                    let expected = ((chunk % distinct) * 83 + i + 1) as Id;
                     assert_eq!(map[i + 1], expected);
                     assert_eq!(shard.term(expected), partials[chunk].0.term((i + 1) as Id));
                 }
@@ -3843,7 +3839,7 @@ mod tests {
             next.intern_blank("extra");
             next.intern_iri("urn:0/0");
             let more = shards.intern_partials(&[(next, vec![])]).unwrap();
-            assert_eq!(more[0], [0, (distinct * TERMS + 1) as Id, 1]);
+            assert_eq!(more[0], [0, (distinct * 83 + 1) as Id, 1]);
             let capacity = shards.shards[0].terms.capacity();
             assert_eq!(shards.intern_partials(&partials).unwrap(), maps);
             assert_eq!(shards.shards[0].terms.capacity(), capacity);

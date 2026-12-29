@@ -316,7 +316,7 @@ and the public **OpenSSF Scorecard** ([`scorecard.yml`](.github/workflows/scorec
 > `disabled_manually` since **2026-07-18** (a deliberate, recorded decision taken to cut merge
 > latency), its last run was 2026-07-18T14:01Z, and code scanning currently reports **35 open
 > alerts, all `critical`** — every one `rust/hard-coded-cryptographic-value`, the oldest opened
-> **2026-07-11**, in two files: `crates/sparq-lws-core/tests/pop_dpop_sk.rs` (25) and
+> **2026-07-11**, in two files: `crates/sparq-lws-core/tests/suite/pop_dpop_sk.rs` (25) and
 > `crates/sparq-lws-core/src/store/sparql.rs` (10).
 >
 > **All 35 have since been triaged (sparq-org/sparq#4615): none is exploitable.** Every one is a

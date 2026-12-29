@@ -105,11 +105,11 @@ For examples, see the `sparq-core` register rows for `from_utf8_unchecked` in
 
 ## MS-6 — Miri lane
 
-`.github/workflows/miri.yml` — `cargo miri nextest run -p sparq-core` and the doctests, on a pinned nightly, under
-`MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-ignore-leaks -Zmiri-disable-isolation`. Trigger:
-`workflow_dispatch`, which `ci/post-merge.toml` uses once a day at most and only when a crate
-changed since the last run. **No** `pull_request` trigger — so it is a UB safety net on main,
-not a per-PR gate. The header documents (load-bearing) that the mmap/dict-spill features are NOT
+`.github/workflows/miri.yml` — `cargo +nightly miri test -p sparq-core` under
+`MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-ignore-leaks -Zmiri-disable-isolation`. Triggers:
+`schedule` (nightly 05:11 UTC) + `workflow_dispatch`. **No** `pull_request`/`merge_group`
+trigger — so it is a nightly UB safety net, not a per-PR gate, and the aggregator does not
+wait on it. The header documents (load-bearing) that the mmap/dict-spill features are NOT
 enabled because Miri rejects file-backed mappings — the mmap and dict-spill sites are
 covered by MS-7/8; the current per-site inventory is in `unsafe-register.md`.
 

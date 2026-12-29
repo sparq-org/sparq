@@ -311,7 +311,7 @@ proptest! {
     /// C-2 — covers all term kinds in one pass: IRI, blank, plain lit, typed lit,
     /// lang lit. Each kind must round-trip through intern→lookup→term.
     #[test]
-    fn dict_all_term_kinds_roundtrip(terms in prop::collection::vec(arb_object(), 8..=if cfg!(miri) { 10 } else { 32 })) {
+    fn dict_all_term_kinds_roundtrip(terms in prop::collection::vec(arb_object(), 8..=32)) {
         let mut dict = Dict::new();
         let ids: Vec<Id> = terms.iter().map(|t| dict.intern(t)).collect();
         for (term, &id) in terms.iter().zip(ids.iter()) {
@@ -344,7 +344,7 @@ fn is_xsd_integer_inline(term: &Term) -> bool {
 
 proptest! {
     #![proptest_config(ProptestConfig {
-        cases: if cfg!(miri) { 4 } else { 256 },
+        cases: if cfg!(miri) { 8 } else { 256 },
         ..Default::default()
     })]
 
@@ -414,7 +414,6 @@ proptest! {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[cfg_attr(miri, ignore = "checks the test generator, runs no crate code")]
 fn escape_paths_are_exercised_by_generator() {
     // Run arb_lit_value() a fixed number of times under a deterministic seed
     // and assert we see each escape-challenging character at least once.

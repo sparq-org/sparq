@@ -125,7 +125,7 @@ mod tests {
             }
         }
         const PARTS: [&str; 8] = ["%", "+", "2", "C", "b", "g", "%C3", "\u{e9}"];
-        for n in (0..8usize.pow(5)).step_by(crate::miri_or(1013, 1)) {
+        for n in 0..8usize.pow(5) {
             let text: String = (0..5).map(|i| PARTS[n >> (3 * i) & 7]).collect();
             for plus in [false, true] {
                 let want = reference(text.as_bytes(), plus);

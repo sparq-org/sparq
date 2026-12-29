@@ -98,10 +98,10 @@ fn assert_loaded_matches_reference(loaded: &Graph, reference: &[[Term; 3]], ctx:
     }
 
     // (3) Per-pattern scan SETS match the reference for every bound/unbound shape. Build the
-    // probe-term set from the first few reference triples plus a guaranteed miss. The battery is
-    // cubic in the probe terms, so Miri takes them from one triple.
+    // probe-term set from the first few reference triples plus a guaranteed miss.
     let mut probe: Vec<Term> = Vec::new();
-    for [s, p, o] in reference.iter().take(if cfg!(miri) { 1 } else { 6 }) {
+    // The pattern battery is cubic in the probes, so Miri takes fewer (sq-0s15k).
+    for [s, p, o] in reference.iter().take(if cfg!(miri) { 2 } else { 6 }) {
         probe.push(s.clone());
         probe.push(p.clone());
         probe.push(o.clone());
@@ -199,7 +199,9 @@ fn synthetic_nt() -> (String, Vec<[Term; 3]>) {
     let mut nt = String::new();
     let mut reference: Vec<[Term; 3]> = Vec::new();
     let xsd_int = "http://www.w3.org/2001/XMLSchema#integer";
-    let rows: u32 = if cfg!(miri) { 60 } else { 3000 }; // Miri: still two parse chunks.
+    // A fiftieth of the corpus under Miri, which cannot finish the full one inside the nightly
+    // lane's per-test cap (sq-0s15k).
+    let rows: u32 = if cfg!(miri) { 60 } else { 3000 };
     for i in 0..rows {
         // Clustered subjects/predicates so terms recur across many shard boundaries.
         let s = format!("http://ex/s{}", i % 211);
@@ -236,7 +238,9 @@ fn synthetic_turtle() -> (String, Vec<[Term; 3]>) {
     let lit = |v: &str| Term::Literal(oxrdf::Literal::new_simple_literal(v.to_string()));
     let mut ttl = String::from("@prefix ex: <http://ex/> .\n@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n");
     let mut reference: Vec<[Term; 3]> = Vec::new();
-    for i in 0..if cfg!(miri) { 30 } else { 1500u32 } {
+    // Enough under Miri for the parallel loader's second 8 KiB chunk (sq-0s15k).
+    let rows: u32 = if cfg!(miri) { 150 } else { 1500 };
+    for i in 0..rows {
         let s = format!("http://ex/s{}", i % 97);
         // predicate-object list with two predicates; one object is a dotted/semicoloned literal.
         ttl.push_str(&format!(
@@ -268,8 +272,17 @@ fn ntriples_load_matches_reference() {
 #[test]
 fn turtle_load_matches_reference() {
     let (ttl, reference) = synthetic_turtle();
-    let g = Graph::load_str(&ttl, "turtle").expect("Turtle loads");
-    assert_loaded_matches_reference(&g, &reference, "load_str turtle");
+    assert!(ttl.len() > 8192, "one chunk would skip the parallel loader");
+    #[cfg(not(feature = "parallel"))]
+    let g = Graph::load_str(&ttl, "turtle");
+    // Miri reports one CPU, and the loader is serial on one thread.
+    #[cfg(feature = "parallel")]
+    let g = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap()
+        .install(|| Graph::load_str(&ttl, "turtle"));
+    assert_loaded_matches_reference(&g.expect("Turtle loads"), &reference, "load_str turtle");
 }
 
 /// `load_reader` (serial streaming) and `load_reader_parallel` (the pipelined parallel reader,

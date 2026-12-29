@@ -233,9 +233,9 @@ jobs:
           grep -q 'claimName: "sparq-lws-data"' /tmp/lws-pvc-rendered.yaml
           grep -q '"ReadWriteOnce"' /tmp/lws-pvc-rendered.yaml
           for manifest in /tmp/lws-pvc-rendered.yaml /tmp/lws-existing-claim-rendered.yaml; do
-            grep -A1 'name: data$' "${manifest}" | grep -q 'mountPath: /data'
-            grep -A1 'name: SOLID_SERVER_DATA_DIR$' "${manifest}" | grep -q 'value: "/data"'
-            grep -A1 '^  strategy:$' "${manifest}" | grep -q 'type: Recreate'
+            grep -A1 'name: data$' "${manifest}" | grep 'mountPath: /data' >/dev/null
+            grep -A1 'name: SOLID_SERVER_DATA_DIR$' "${manifest}" | grep 'value: "/data"' >/dev/null
+            grep -A1 '^  strategy:$' "${manifest}" | grep 'type: Recreate' >/dev/null
             grep -q 'fsGroup: 65532' "${manifest}"
             grep -q 'readOnlyRootFilesystem: true' "${manifest}"
           done

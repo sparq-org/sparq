@@ -83,6 +83,11 @@ Omit `vcq:verifiedIssuer` everywhere. Both compilers return `Error::DuplicateCre
 for equal issuer IRIs and canonical quads, regardless of salt or signing key.
 Both signature modes enforce this in the proof. Verifying revealed Merkle signatures
 alone cannot detect reissuance with a different salt.
+
+Use one Merkle member across the input, matching the opening profile. Graph assembly
+checks the member before assigning names and returns `Error::Invalid("credential opening suite")`
+for a mismatch. Use `Credential::cells` for signed credentials and
+`interp::CredentialCells::supplied(quads)` for unauthenticated operator fixtures.
 Equality compares compatible values, including promoted numbers. Well-typed literals
 from disjoint supported families compare false, including a language string against
 a plain string or number. For two distinct literal terms, an ill-typed literal or
@@ -169,7 +174,11 @@ one named graph per credential, the `vcq:verifiedIssuers` graph and a default
 graph that merges the credential graphs (`Mapping::VerifiedIssuerGraphs`, the
 only mapping). Only the guest generates the issuer links, after checking the
 credentials. To attribute a claim to an issuer, join `GRAPH ?g` with the issuer
-graph; a default-graph pattern reads all credentials together.
+graph. A default-graph pattern reads all credentials together.
+Use `authenticated_rdf::canonical_select` on a table evaluated with
+`QueryBudget::canonical_answers`. Use `authenticated_rdf::check_select` on
+the host to check the [result form](references/authenticated-rdf-model.md#select-results)
+against a parsed query without running a prover.
 V5 uses RDFC-1.0 Appendix A for signature inputs. Both the exact and V5 guests use the Appendix A graph
 encoder for CONSTRUCT. When that encoder changes, export and approve each
 rebuilt image separately before verifying receipts. Earlier receipts cover
@@ -396,7 +405,76 @@ including final line feeds, raw P-256 signature and compressed SEC1 key.
 Use Appendix A escapes, including U+FFFE and U+FFFF. An optional `created` is
 an XSD 1.1 dateTime of up to 32 bytes. Keep its signed fractional seconds intact.
 The [profile](../../crates/sparq-zk-query/README.md#w3c-ecdsa-rdfc-2019)
-refuses excess bytes. Revealed mode publishes both unsalted SHA-256 hashes.
+sets the byte limits. Revealed mode publishes both unsalted SHA-256 hashes.
+
+`capacity::OpeningProfile::Indexed { run, presence }` selects only
+`schnorr-poseidon2-merkle-pos-2026`. Use the Noir compiler and set
+`accepted_suites` to `request::INDEXED_SUITE`. The
+[merkle-credentials skill](../merkle-credentials/SKILL.md) defines the P-O-S
+index key, signed message and issuer ordering rules. For both indexed profiles,
+including full openings, `request::method` selects the provisional
+`request::INDEXED_METHOD` in the descriptor, canonical RDF and answers offer.
+Other profiles, including P-256, use `request::METHOD`.
+
+The plan hash binds the opening choice. `Plan::opens_scans_by_index` reports
+whether the plan uses paths. Both path openings require at least one scan,
+issuer authorization alone (`envelopeFeatures` is zero) and a plan built from
+unit, scan, values, join, filter, projection, distinct and slice. For holder
+binding use `LongObjects` with the original Poseidon2 Merkle member.
+
+- **Sorted range** (`presence: false`) supports `SELECT` and `ASK`, including
+  slices. Every scan must have a constant predicate and variable subject, or
+  three constants. A direct filter on the object variable can narrow the
+  prefix by at most one lower and one upper comparison in the same decimal
+  or date class. Other filters apply to the complete prefix. The circuit
+  authenticates the contiguous run and its bracketing neighbours against the
+  signed root. It checks consecutive positions, strictly increasing keys,
+  membership inside the run and the lower and upper bounds at the neighbours
+  or at positions zero and the signed count. This gives exact scans for joins
+  and proves absence with an empty run. Other eligible indexed plans use
+  full recomputation under the same indexed profile.
+- **Presence** (`presence: true`) requires a positive `ASK` without
+  `LIMIT` or `OFFSET`. No scan pattern may combine a constant subject with a
+  variable predicate or object. The circuit checks
+  the paths of the selected quads and requires a true result.
+
+`bounds.openedRun` publishes `run`, a capacity of 1 through 64 per scan per
+credential. The named capacity is `Error::Capacity("opened run")`.
+Range counts every matching quad before slicing. For presence with one scan,
+no `VALUES` and at most one pushed interval as the only filter, the holder
+selects the first qualifying quad per credential in primary-tree order
+(CIRC-40) before applying the capacity.
+
+Indexed plans require the canonical envelope. Both signature modes return
+`Error::Unsupported("indexed opening requires canonical envelope")` for suite fixtures.
+Presence and range openings admit one credential per issuer. A repeated issuer
+returns `Error::Invalid("indexed issuer repeated")` even with different claims.
+An accepted opened proof thus shows, also in hidden mode, that the issuers differ
+and that no scan selected more than `run` quads of one credential. Tell the
+holder before asking for consent.
+The issuer trust leaf names the member that the profile opens. Build the policy
+with `envelope_policy::derive_for(&policy, profile)`. A root from `derive`
+authorizes keys for the ordinary member only, and an indexed request refuses it
+with `issuer authorization set`.
+Whole indexed openings and graph assembly return `Error::DuplicateCredential`
+for the same issuer and content across salts. The content value consists of the quad count and the unsalted quad
+hashes in increasing order. The host applies `indexed::check_admission` before
+rendering. For full openings, `core::ops_core_statement::check_suite_dataset`
+compares the authorized issuer and the private content digest across occupied
+slots. The dataset commitment covers the signed messages in holder order.
+Both indexed paths bind the complete result digest. Revealed mode also binds each
+message, key, verification method and authorized issuer.
+
+Ordinary and closed filter reads through private openings admit `xsd:string`
+and comparison classes `0x01`, `0x03`, `0x05` and `0x08`. Integer subtypes
+share the decimal class. A literal equal to a query constant uses that
+constant. Selectors that fix an object or carry an interval recompute the
+comparison key from each literal's lexical form in the run and both neighbours,
+with no additional datatype rule. A predicate-only selector reads no object
+key. The object limit is 65 bytes and the datatype IRI limit is 41 bytes
+for all indexed term openings. For example, the datatype IRIs for
+`xsd:int` and `xsd:integer` fit within that limit. Longer integer subtype
+IRIs such as `xsd:unsignedInt` require a larger datatype backing.
 
 Generate a supplied-cell operator program directly from the lowered plan with
 `codegen::generate_operator_fixture(&plan)`. Use `Request::new_operator_fixture`

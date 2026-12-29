@@ -121,7 +121,7 @@ mod tests {
     #[test]
     fn safe_blocks_decline_every_escape_in_every_lane() {
         for i in 0..16 {
-            for byte in (0..=u8::MAX).step_by(crate::miri_or(17, 1)) {
+            for byte in 0..=u8::MAX {
                 let mut block = [b'a'; 16];
                 block[i] = byte;
                 let special = matches!(byte, 0..=31 | b'"' | b'\\');
@@ -131,7 +131,7 @@ mod tests {
 
         // A block can split a multibyte character. Only the actual
         // escape is a safe slice boundary.
-        for n in (0..48).step_by(crate::miri_or(15, 1)) {
+        for n in 0..48 {
             for c in (0..=31).map(char::from).chain(['"', '\\']) {
                 let s = format!("{}😀{c}名\n{}", "x".repeat(n), "y".repeat(32));
                 assert_eq!(super::safe_prefix_len(s.as_bytes()), n + 4);

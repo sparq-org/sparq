@@ -48,10 +48,13 @@ impl Graph {
     /// Project an already admitted dataset into one metered union graph.
     /// Charges retained terms and auxiliary rows, without charging source bytes or
     /// facts already admitted during ingestion. Named graph labels are omitted, as for a folded load.
+    ///
+    /// # Panics
+    /// When a store's named graph cannot be opened ([`Self::open_all_named`] reports that).
     pub fn union_metered(&self, ledger: &mut Ledger) -> Result<Self, LoadError> {
         let mut dict = Dict::new();
         let mut rows = Vec::new();
-        for graph in std::iter::once(self).chain(self.named().iter().map(|(_, graph)| graph)) {
+        for graph in std::iter::once(self).chain(self.named().iter().map(|(_, graph)| &**graph)) {
             for row in graph.iter_ids() {
                 for id in row {
                     ledger.stored_term(graph.dict(), id)?;
@@ -121,17 +124,13 @@ fn load(
             .count();
         if source_rows >= crate::store::SERIAL_PERM_ROWS {
             let threads = rayon::current_num_threads().max(1);
-            let target = (threads * 4).min(text.len() / BULK_CHUNK_BYTES + 1).max(1);
+            let target = (threads * 4).min(text.len() / 4096 + 1).max(1);
             let chunks = Graph::parse_nquads_chunks_report(text.as_bytes(), target);
             return finish_parallel(text, chunks, ledger);
         }
     }
     load_counted(text, format, base, dataset, ledger, budget)
 }
-
-/// The bulk path cuts one more chunk per this many bytes, up to four a thread.
-#[cfg(feature = "parallel")]
-const BULK_CHUNK_BYTES: usize = crate::miri_or(128, 4096);
 
 #[cfg(feature = "parallel")]
 fn load_serial(
@@ -497,7 +496,7 @@ fn finish_serial(groups: Groups, ledger: &mut Ledger) -> Result<Graph, LoadError
         let part = Graph::from_parts(dict, rows);
         if let Some(name) = name {
             ledger.reserve(&mut named, 1, Dim::Nodes)?;
-            named.push((name, part));
+            named.push((name, part.into()));
         } else {
             graph = Some(part);
         }
@@ -709,8 +708,6 @@ std::thread_local! {
 mod tests {
     use super::*;
     use crate::meter::Limits;
-    #[cfg(feature = "parallel")]
-    use crate::store::SERIAL_PERM_ROWS;
 
     fn snapshot(graph: &Graph) -> Vec<String> {
         let mut rows: Vec<_> = graph
@@ -726,13 +723,6 @@ mod tests {
         rows.sort();
         rows
     }
-
-    /// Enough rows for the bulk path.
-    #[cfg(feature = "parallel")]
-    const BULK_ROWS: usize = crate::miri_or(SERIAL_PERM_ROWS + 4, 3200);
-    /// The rows of these tests take at least 35 bytes, so the bulk path gets several chunks to join.
-    #[cfg(feature = "parallel")]
-    const _: () = assert!(BULK_ROWS * 35 >= 3 * BULK_CHUNK_BYTES);
 
     #[cfg(feature = "jsonld")]
     #[test]
@@ -805,8 +795,9 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
+    #[cfg_attr(miri, ignore = "`bulk_term_sizes_and_depth_refusals_match_streaming` loads as many rows")]
     fn dataset_loader_uses_the_existing_row_cutoff() {
-        for (n, paths) in [(SERIAL_PERM_ROWS - 1, (1, 0)), (SERIAL_PERM_ROWS, (0, 1))] {
+        for (n, paths) in [(3071, (1, 0)), (3072, (0, 1))] {
             let source = (0..n)
                 .map(|i| format!("<urn:s{i}> <urn:p> <urn:o> <urn:g> .\n"))
                 .collect::<String>();
@@ -831,7 +822,7 @@ mod tests {
     #[cfg(feature = "parallel")]
     #[test]
     fn source_refusal_precedes_parallel_dataset_parsing() {
-        let source = (0..BULK_ROWS)
+        let source = (0..3200)
             .map(|i| format!("<urn:s{i}> <urn:p> <urn:o> <urn:g> .\n"))
             .collect::<String>();
         let limits = Limits {
@@ -846,9 +837,10 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
+    #[cfg_attr(miri, ignore = "`bulk_term_sizes_and_depth_refusals_match_streaming` loads as many rows")]
     fn parallel_admission_keeps_streaming_boundaries_and_duplicates() {
-        for duplicates in [true, false].into_iter().take(crate::miri_or(1, 2)) {
-            let source = (0..BULK_ROWS)
+        for duplicates in [false, true] {
+            let source = (0..3200)
                 .map(|i| {
                     format!(
                         "<urn:s{}> <urn:p> <urn:o> <urn:g> .\n",
@@ -893,9 +885,10 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
+    #[cfg_attr(miri, ignore = "`bulk_term_sizes_and_depth_refusals_match_streaming` loads as many rows")]
     fn parallel_occurrences_and_error_suffix_match_streaming_without_reparse() {
-        for newline in ["\r\n", "\n", "\r"].into_iter().take(crate::miri_or(1, 3)) {
-            let prefix = (0..BULK_ROWS)
+        for newline in ["\n", "\r\n", "\r"] {
+            let prefix = (0..3200)
                 .map(|i| {
                     format!(
                         "<urn:s{}> <urn:p> \"bonjour\"@fr <urn:g{}> .{newline}",
@@ -955,8 +948,10 @@ mod tests {
             "<urn:s> <http://ex/%zz> _:b _:g .",
             "VERSION \"1.2\"",
         ];
-        for n in [4, BULK_ROWS] {
-            for newline in ["\n", "\r", "\r\n"].into_iter().take(crate::miri_or(1, 3)) {
+        // Under Miri, `bulk_term_sizes_and_depth_refusals_match_streaming` covers the parallel side.
+        let sizes: &[usize] = if cfg!(miri) { &[4] } else { &[4, 3200] };
+        for &n in sizes {
+            for newline in ["\n", "\r\n", "\r"] {
                 let mut lines: Vec<_> = (0..n).map(row).collect();
                 for (i, line) in native_only.iter().enumerate() {
                     lines.insert(i * n / 4 + i, (*line).to_owned());
@@ -984,10 +979,7 @@ mod tests {
                 "<urn:s> <urn:p>\n<http://ex/%zz> <urn:p> <urn:o> .\n",
                 "<http://ex/%zz> <urn:p> <urn:o> .\ninvalid\n<urn:s> <urn:p> <urn:o> .\n",
                 "<http://ex/%zz> <urn:p> <urn:o> . trailing\n",
-            ]
-            .into_iter()
-            .take(crate::miri_or(2, 3))
-            {
+            ] {
                 let source = format!("{prefix}{tail}");
                 assert!(Graph::load_dataset(&source, "nquads").is_err(), "{tail}");
                 let load = |load: fn(&str, &mut Ledger) -> Result<Graph, LoadError>| {
@@ -1020,7 +1012,7 @@ mod tests {
         }
     }
 
-    /// Every ordered pair (a sample under Miri) of these lines, under each line ending, loads or fails as the
+    /// Every ordered pair of these lines, under each line ending, loads or fails as the
     /// ordinary loader does and yields the same graph, whichever admission path runs and
     /// wherever the parser chunks fall.
     #[cfg(feature = "parallel")]
@@ -1063,7 +1055,9 @@ mod tests {
         for (first, second) in lines
             .iter()
             .flat_map(|first| lines.iter().map(move |second| (first, second)))
-            .step_by(crate::miri_or(200, 1))
+            // Under Miri, each step moves the first line by two and the second by one, so the
+            // second lines come from the start of the list, where the accepted ones are.
+            .step_by(if cfg!(miri) { 2 * lines.len() + 1 } else { 1 })
         {
             for newline in ["\n", "\r\n", "\r"] {
                 let source = format!("{first}{newline}{second}{newline}<urn:z> <urn:p> <urn:o> .");
@@ -1088,7 +1082,7 @@ mod tests {
                         assert_eq!(rows(got.map_err(|e| e.to_string())), expected, "{source:?}");
                         continue;
                     }
-                    for target in (1..=4).step_by(crate::miri_or(3, 1)) {
+                    for target in 1..=4 {
                         let mut ledger = Ledger::new(Limits::default());
                         ledger.charge(Dim::SourceBytes, source.len()).unwrap();
                         ledger.close_document();
@@ -1144,7 +1138,7 @@ mod tests {
     #[cfg(feature = "parallel")]
     #[test]
     fn bulk_refusal_after_precheck_restores_streaming_error_and_spent_work() {
-        let source = (0..BULK_ROWS)
+        let source = (0..3200)
             .map(|i| format!("<urn:s{i}> <urn:p> <urn:o> <urn:g> .\n"))
             .collect::<String>();
         let mut actual = Ledger::new(Limits::default());
@@ -1190,10 +1184,12 @@ mod tests {
     #[cfg(feature = "parallel")]
     #[test]
     fn bulk_term_sizes_and_depth_refusals_match_streaming() {
-        let prefix = (0..BULK_ROWS)
-            .map(|i| format!("<urn:s{i}> <urn:p> <urn:o> <urn:g> .\n"))
+        // Under Miri, as many rows but few distinct ones.
+        let subjects = if cfg!(miri) { 7 } else { 3200 };
+        let prefix = (0..3200)
+            .map(|i| format!("<urn:s{}> <urn:p> <urn:o> <urn:g> .\n", i % subjects))
             .collect::<String>();
-        for depth in [3, 65] {
+        for depth in [3, 65].into_iter().take(if cfg!(miri) { 1 } else { 2 }) {
             let mut object = "\"bonjour\"@fr".to_owned();
             for _ in 0..depth {
                 object = format!("<<( <urn:a> <urn:b> {object} )>>");
