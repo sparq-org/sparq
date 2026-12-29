@@ -2498,7 +2498,7 @@ fn is_ground(fact: &sparq_trust::AdmittedFact) -> bool {
 /// the shared view of the pinned generation. It is only forked, and [`PodStore::new`] strips the
 /// fork's own copy of the auth view before it is rebuilt.
 ///
-/// The facts must be ones [`is_ground`] keeps.
+/// Only facts that [`is_ground`] keeps are added.
 #[cfg(feature = "solid-authz-trust")]
 fn overlay_admitted(
     base: &PodStore,
@@ -2508,7 +2508,8 @@ fn overlay_admitted(
     // Inferred before any fact is added, so an admitted fact never switches the model.
     let view = requested_view.unwrap_or_else(|| infer_graph_view(base.graph()));
     let mut nquads = String::new();
-    write_admitted(&mut nquads, admitted.iter()).map_err(|_| ServerViewError::Materialize(None))?;
+    write_admitted(&mut nquads, admitted.iter().filter(|fact| is_ground(fact)))
+        .map_err(|_| ServerViewError::Materialize(None))?;
     let mut graph = base.graph().fork();
     graph
         .apply_delta_nquads(&nquads, "")
@@ -5171,8 +5172,7 @@ mod build_pool_tests {
         base.set_auth_budget(budget);
         base.materialize_wac().unwrap();
 
-        let mut admitted = vec![fact(bob.clone()), fact(blank.clone())];
-        admitted.retain(is_ground);
+        let admitted = [fact(bob.clone()), fact(blank.clone())];
         let overlay = overlay_admitted(&base, None, &admitted).unwrap();
         let doc = Term::NamedNode(NamedNode::new("https://pod.ex/groups").unwrap());
         let members = overlay.graph().named_graph(&doc).expect("the fact's document");

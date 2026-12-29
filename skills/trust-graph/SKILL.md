@@ -252,7 +252,10 @@ the wrong one is a soundness bug (the `sq-xc4y` static/dynamic split):
   a long-lived view.
 
 Feed `effective_rules` from the closure to `admit_trust_credential_static` or to the snapshot
-path as the `rules` argument; admission
+path as the `rules` argument. Derive them once per change of the rules or certifications: a
+derived rule's freshness bound shrinks with the clock, and rules that differ are admitted beside
+the earlier ones, not in their place. `admit_trust_credential`, which reads the store's own trust
+policy, replaces its earlier verdict. Admission
 itself never errors — a credential that fails any gate simply admits nothing
 (fail-closed, default-deny).
 The PodStore install methods return `Result`: reasoning or authorization-view storage

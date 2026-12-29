@@ -502,6 +502,20 @@ fn explicit_rules_parsed_afresh_replace_their_verdict() {
     assert!(!reads(&store, JESSE, RESOURCE_X, NOW));
 }
 
+/// The same credential with its signature written in other letters is still that credential.
+#[test]
+fn a_re_encoded_credential_replaces_its_verdict() {
+    let (mut store, cred) = policy_store();
+    assert_eq!(present(&mut store, &cred, NOW), (1, false));
+    let mut upper = cred.clone();
+    upper.issuer_signature_hex = cred.issuer_signature_hex.to_uppercase();
+    assert_ne!(upper, cred);
+    assert_eq!(present(&mut store, &upper, NOW), (1, false));
+    assert!(reads(&store, JESSE, RESOURCE_X, NOW));
+    assert_eq!(store.revoke_trust_credential(&upper).unwrap(), 1);
+    assert!(!reads(&store, JESSE, RESOURCE_X, NOW));
+}
+
 /// Replacing the whole policy retracts what the policy admitted, not what a caller did under
 /// its own rules.
 #[test]

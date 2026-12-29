@@ -3385,7 +3385,8 @@ impl PodStore {
     /// # Errors
     ///
     /// Refused, recording nothing, when an attached policy with prohibitions would then name
-    /// more than four party collections.
+    /// more than four party collections. A policy with permissions only is not refused: past
+    /// four party collections it grants nothing.
     #[cfg(feature = "odrl-bridge")]
     pub fn add_odrl_party_membership(
         &mut self,
