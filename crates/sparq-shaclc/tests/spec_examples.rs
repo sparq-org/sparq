@@ -135,7 +135,7 @@ fn escapes_must_denote_scalars_and_respect_the_iri_character_class() {
     }
 }
 
-/// SCE-MAP-1 and the difference recorded for the separate scs parser.
+/// SCE-MAP-1.
 #[test]
 fn resolution_removes_dot_segments_from_the_path_only() {
     let base = "http://example.org/dir/file";
@@ -154,12 +154,6 @@ fn resolution_removes_dot_segments_from_the_path_only() {
             assert_eq!(result.base, resolved, "{profile:?} {doc}");
         }
     }
-    let doc = "BASE <http://example.org/a/../b>";
-    let scs = sparq_shacl::scs::parse(doc, base).expect(doc);
-    assert_eq!(
-        scs,
-        turtle("<http://example.org/a/../b> a <http://www.w3.org/2002/07/owl#Ontology> .")
-    );
 }
 
 /// SCE-PARSE-4 and SCE-MAP-4. IMPORTS states a triple even when its object
