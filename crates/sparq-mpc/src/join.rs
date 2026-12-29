@@ -428,7 +428,7 @@ impl std::fmt::Debug for HiddenKeyedRows {
 /// - Candidate comparisons follow the explicit [`RowBinding`]. A common
 ///   [`RowBinding::Keyed`] group still requires `|L|·|R|` equality tests. Oblivious
 ///   hashing / cuckoo bins could reduce that work; this optimisation (Q3, RQ2b)
-///   remains deferred.
+///   remains deferred here. [`crate::three_party`] uses cuckoo bins for sums and counts.
 /// - The field encoding of the key now has a documented, collision-resistant
 ///   construction — [`crate::term_encode::encode_term`] (domain-separated SHA-512
 ///   folded into the field) with a stated birthday bound, plus
