@@ -289,6 +289,13 @@ println!("at {:?}, missing {:?}", answer.at, answer.gaps);
   `client.graph()` do not refuse `SERVICE`.
 - To follow a branch, call `connection.wait()` and `sync` when it returns true, and `sync` from
   time to time anyway.
+- Where a thread must not block, put the client in a `RefCell`, implement `AsyncTransport`, and
+  await `Client::sync_async(&client, &mut connection, unix_now)`. Never hold a borrow of the client
+  across an `await` of your own. Between two steps, `query` answers from the dataset as it was before, and
+  `update`, `import` and `begin_epoch` work. If `report.complete` is false because of such an edit,
+  sync again. Dropping the future is safe, and the connection stays usable.
+- A `Store` that cannot write to disk at once implements `persisted`. An edit is saved once
+  `client.persisted().await` returns `Ok`; `sync_async` waits for that before it publishes.
 - To remove a member, `sync`, then `client.begin_epoch(&next_access, publishers, policy)` with a
   fresh topic and read secret, `sync`, and give the others access to the new epoch, which they
   `import`. Keep `next_access` first: without it the store does not open again. Do not give access
