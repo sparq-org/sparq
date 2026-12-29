@@ -4,7 +4,8 @@
 //! pattern only sees an outer solution through its shared columns and through
 //! conditions at its top level, one evaluation serves every solution: EXISTS
 //! is a semijoin, with those conditions checked on each candidate pair.
-//! Everything else keeps the substitution path in `compiled.rs`.
+//! `exists_group.rs` plans groups where the position of an outer variable
+//! matters. Everything else keeps the substitution path in `compiled.rs`.
 
 use super::*;
 use crate::algebra_walk::{all_expr, Visitor};
@@ -78,7 +79,7 @@ pub(super) fn try_filter(
     if !conjuncts
         .iter()
         .filter_map(|e| as_exists(e))
-        .any(|(p, _)| !correlated(b, p) || Plan::new(b, p).is_some())
+        .any(|(p, _)| !correlated(b, p) || Plan::new(b, p).is_some() || exists_group::applies(b, p))
     {
         return Ok(false);
     }
@@ -212,16 +213,29 @@ fn matches(
         let found = eval_exists(graph, local, outer, &outer.rows[0], pattern)?;
         return Ok(Some(vec![found; outer.rows.len()]));
     }
-    let Some(plan) = Plan::new(outer, pattern) else {
-        return Ok(None);
+    let Some(Plan { core, conditions }) = Plan::new(outer, pattern) else {
+        return exists_group::matches(graph, local, outer, pattern);
     };
-    if compares_literals_only(graph, local, outer, &plan) {
+    if compares_literals_only(graph, local, outer, correlated(outer, &core), &conditions) {
         return Ok(None);
     }
+    single_pass(graph, local, outer, &core, &conditions)
+}
+
+/// Evaluate a pattern that binds every outer variable it mentions once, and
+/// look for a solution that is compatible with each outer one and passes the
+/// conditions.
+pub(super) fn single_pass(
+    graph: &Graph,
+    local: &LocalVocab,
+    outer: &Bindings,
+    core: &GraphPattern,
+    conditions: &[&Expression],
+) -> Result<Option<Vec<bool>>, String> {
     #[cfg(test)]
     BATCHED.set(BATCHED.get() + 1);
-    if plan.conditions.is_empty() {
-        if let GraphPattern::Bgp { patterns } = &plan.core {
+    if conditions.is_empty() {
+        if let GraphPattern::Bgp { patterns } = core {
             if let [tp] = patterns.as_slice() {
                 if let Some(found) = probe(graph, local, outer, tp)? {
                     return Ok(Some(found));
@@ -232,9 +246,9 @@ fn matches(
 
     // Only the shared columns and those read by a condition matter.
     let mut needed: Vec<Variable> = Vec::new();
-    plan.core.on_in_scope_variable(|v| {
+    core.on_in_scope_variable(|v| {
         if !needed.contains(v)
-            && (outer.col(v).is_some() || plan.conditions.iter().any(|e| expr_has_var(e, v)))
+            && (outer.col(v).is_some() || conditions.iter().any(|e| expr_has_var(e, v)))
         {
             needed.push(v.clone());
         }
@@ -243,7 +257,7 @@ fn matches(
     let inner = restrict::eval_restricted(
         graph,
         &mut inner_local,
-        &plan.core,
+        core,
         outer,
         (!needed.is_empty()).then_some(&needed),
     )?;
@@ -251,7 +265,7 @@ fn matches(
     if inner.rows.is_empty() {
         return Ok(Some(vec![false; outer.rows.len()]));
     }
-    pair(graph, local, outer, &inner, &plan.conditions)
+    pair(graph, local, outer, &inner, conditions, false)
 }
 
 /// An outer cell as an ID of the active graph. A computed term that the graph
@@ -353,12 +367,18 @@ fn is_name(graph: &Graph, local: &LocalVocab, id: Id) -> bool {
 
 /// Is an equality with a literal the only link to the outer solutions? Then
 /// [`pair`] would decline, so do not evaluate the inner pattern for it.
-fn compares_literals_only(graph: &Graph, local: &LocalVocab, outer: &Bindings, plan: &Plan) -> bool {
-    if correlated(outer, &plan.core) {
+pub(super) fn compares_literals_only(
+    graph: &Graph,
+    local: &LocalVocab,
+    outer: &Bindings,
+    correlated: bool,
+    conditions: &[&Expression],
+) -> bool {
+    if correlated {
         return false;
     }
     let mut found = false;
-    for condition in &plan.conditions {
+    for condition in conditions {
         match condition {
             Expression::SameTerm(..) => return false,
             Expression::Equal(a, b) => {
@@ -411,16 +431,19 @@ fn equality(
 }
 
 /// Does some inner solution agree with each outer one and pass the conditions?
-fn pair(
+/// `local` holds the computed terms of the outer solutions, and those of the
+/// inner ones too if they have the `same_vocabulary`.
+pub(super) fn pair(
     graph: &Graph,
     local: &LocalVocab,
     outer: &Bindings,
     inner: &Bindings,
     conditions: &[&Expression],
+    same_vocabulary: bool,
 ) -> Result<Option<Vec<bool>>, String> {
     // A term computed inside the group has an ID of the group's own
     // vocabulary, which must not be read or compared here.
-    if inner.rows.iter().any(|row| row.iter().any(|&id| is_local(id))) {
+    if !same_vocabulary && inner.rows.iter().any(|row| row.iter().any(|&id| is_local(id))) {
         return Ok(None);
     }
     let (vars, shared, extra) = join_layout(outer, inner);
@@ -452,8 +475,11 @@ fn pair(
         .iter()
         .map(|e| compile_expr(e, &layout, local))
         .collect();
-    let outer_key =
-        |row: &Row| -> Option<Key> { outer_cols.iter().map(|&c| stored(graph, local, row[c])).collect() };
+    let inner_id = |&c: &usize, row: &Row| match row[c] {
+        id if same_vocabulary || !is_local(id) => Some(id),
+        id => stored(graph, local, id),
+    };
+    let outer_key = |row: &Row| -> Option<Key> { outer_cols.iter().map(|c| inner_id(c, row)).collect() };
     let mut groups: FxHashMap<Key, SmallVec<[u32; 4]>> = FxHashMap::default();
     // A few outer solutions need only a small part of a large inner result.
     let few = outer.rows.len() < inner.rows.len();

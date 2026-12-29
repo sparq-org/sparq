@@ -1,12 +1,12 @@
 use super::exists_join::{probe, BATCHED, CANCEL_AT, DISABLED, HASHED, LOOKUPS, PAIRS, POLLED};
 use super::*;
 
-const PREFIX: &str = "PREFIX : <http://ex/> ";
+pub(super) const PREFIX: &str = "PREFIX : <http://ex/> ";
 
 /// Small enough for every key to collide, with shared terms in all
 /// positions, numeric literals that are equal but not identical, and a
 /// second graph.
-fn graph(seed: u64) -> Graph {
+pub(super) fn graph(seed: u64) -> Graph {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut next = |n: u64| {
         state ^= state << 13;
@@ -30,7 +30,7 @@ fn graph(seed: u64) -> Graph {
     Graph::load_dataset(&nq, "nquads").unwrap()
 }
 
-fn rows(g: &Graph, q: &str) -> Vec<String> {
+pub(super) fn rows(g: &Graph, q: &str) -> Vec<String> {
     let result = crate::query(g, &format!("{PREFIX}{q}")).unwrap();
     let mut rows: Vec<String> = result.rows.iter().map(|r| format!("{r:?}")).collect();
     rows.sort();
@@ -39,7 +39,7 @@ fn rows(g: &Graph, q: &str) -> Vec<String> {
 
 /// Rows with the set-at-a-time path, checked against one evaluation per
 /// solution, and the number of tests that used it.
-fn check(g: &Graph, q: &str) -> usize {
+pub(super) fn check(g: &Graph, q: &str) -> usize {
     BATCHED.set(0);
     let batched = rows(g, q);
     let used = BATCHED.get();
@@ -97,18 +97,10 @@ const BATCHES: &[&str] = &[
     "?a :p0 ?x . ?x :p1 ?y . ?y :p2 ?a",
 ];
 
-/// Inner groups whose solutions depend on where substitution happens.
-const DECLINED: &[&str] = &[
-    "?a :p1 ?x OPTIONAL { ?x :p2 ?b }",
-    "?a :p1 ?x MINUS { ?a :p2 ?x }",
-    "?a :p1 ?x FILTER EXISTS { ?x :p2 ?b }",
-    "{ SELECT ?a { ?a :p1 ?b } }",
-    "{ ?a :p1 ?x FILTER(?x = ?b) } UNION { ?a :p2 ?x }",
-    "{ ?x :p1 ?y FILTER(BOUND(?a)) } ?a :p2 ?x",
-    "?a :p1 ?x . BIND(?x AS ?y)",
-];
+/// Inner groups that need a term computed inside them.
+const DECLINED: &[&str] = &["?a :p1 ?x . BIND(?x AS ?y)"];
 
-const OUTER: &[&str] = &[
+pub(super) const OUTER: &[&str] = &[
     "?a :p0 ?b",
     "?a :p0 ?b OPTIONAL { ?b :p1 ?c }",
     "?a :p1 ?b OPTIONAL { ?a :p2 ?c }",
