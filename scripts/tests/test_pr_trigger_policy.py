@@ -119,6 +119,7 @@ ON_EVERY_PUSH = {
 # any other would only repeat its last run, so it belongs in ci/post-merge.toml instead.
 KEEPS_A_SCHEDULE = {
     "container-scan.yml": "advisories against the packages of the base image",
+    "release-train.yml": "checks the release interval, PR reviews and registry outcomes",
     "supply-chain.yml": "advisories against the dependencies",
     "notation3tests.yml": "the suite it runs is the newest commit of another repository",
     "codeql.yml": "operationally disabled, as above; else GitHub's newest queries",
