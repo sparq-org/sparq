@@ -27,7 +27,7 @@
 // REJECTS — a green run therefore proves the assertions are live, mirroring the injected
 // unlabelled-button probe in a11y.spec.ts.
 //
-// Every test here is wasm-FREE and runs on the light site-e2e CI lane. Locally:
+// Every test here is wasm-FREE. Locally:
 //   npx playwright install chromium \
 //     && npx playwright test a11y-keyboard.spec.ts --repeat-each=5 --retries=0
 import { type Locator, type Page } from "@playwright/test";
