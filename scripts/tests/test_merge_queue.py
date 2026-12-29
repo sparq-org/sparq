@@ -44,6 +44,9 @@ class Fake:
         self.docs_reads = []
 
     def pr(self, n, files, check="success", **kw):
+        if check == "rerun":
+            self.reruns.append(n)
+            check = "running"
         self.prs[n] = {
             "files": files,
             "check": check,
@@ -73,13 +76,13 @@ class Fake:
         c = next(p["check"] for p in self.prs.values() if p["pull"]["head"]["sha"] == s)
         if c == "none":
             return None
-        done = c != "running"
+        status = {"running": "in_progress", "queued": "queued"}.get(c, "completed")
         return {
             "id": int(s, 16),
             "run_attempt": 1 + self.reruns.count(int(s, 16)),
             "repeats": self.reruns.count(int(s, 16)),
-            "status": "completed" if done else "in_progress",
-            "conclusion": c if done else None,
+            "status": status,
+            "conclusion": c if status == "completed" else None,
         }
 
     def can_retest(self, run):
@@ -143,7 +146,7 @@ class Order(unittest.TestCase):
         return [e["pr"] for e in q.read_queue()]
 
     def test_only_ready_entries_cost_a_docs_listing(self):
-        for n, crate, check in ((1, "a", "running"), (2, "a", "success"),
+        for n, crate, check in ((1, "a", "rerun"), (2, "a", "success"),
                                 (3, "b", "failure"), (4, "c", "success")):
             self.gh.pr(n, [f"crates/{crate}/x.rs"], check)
             self.add(n, n)
@@ -187,19 +190,58 @@ class Order(unittest.TestCase):
         self.assertEqual(seen, [("tip-0/main", sha(1)), ("tip-1/main", sha(2)), ("tip-2/main", sha(3))])
         self.assertEqual(self.gh.landed, [1, 2, 3])
 
-    def test_a_younger_one_in_the_same_crate_waits_then_is_tested_again_and_merges(self):
+    def test_ready_entry_passes_first_check_then_older_entry_retests_and_merges(self):
         self.gh.pr(1, ["crates/a/x.rs"], "running")
         self.gh.pr(2, ["crates/a/y.rs"])
         self.add(1)
         self.add(2, 1)
-        self.assertIn("waits for #1", self.drain(2))
-        self.assertEqual(self.gh.landed, [])
+        self.drain(2)
+        self.assertEqual((self.gh.landed, self.left()), ([2], [1]))
         self.gh.prs[1]["check"] = "success"
         self.drain(20)
-        self.assertEqual((self.gh.landed, self.gh.reruns, self.left()), ([1], [2], [2]))
-        self.gh.prs[2]["check"] = "success"
+        self.assertEqual((self.gh.landed, self.gh.reruns, self.left()), ([2], [1], [1]))
+        self.gh.prs[1]["check"] = "success"
         self.drain(40)
-        self.assertEqual((self.gh.landed, self.left()), ([1, 2], []))
+        self.assertEqual((self.gh.landed, self.left()), ([2, 1], []))
+
+    def test_first_check_still_blocks_a_conflict_in_the_same_crate(self):
+        self.gh.pr(1, ["crates/a/x.rs"], "running")
+        self.gh.pr(2, ["crates/a/x.rs"])
+        self.gh.conflicts.add((1, 2))
+        self.add(1)
+        self.add(2, 1)
+        self.assertIn("they conflict", self.drain(2))
+        self.assertEqual(self.gh.landed, [])
+
+    def test_a_queued_check_that_cannot_refresh_reserves_its_crate(self):
+        self.gh.pr(1, ["crates/a/x.rs"], "queued")
+        self.gh.pr(2, ["crates/a/y.rs"])
+        self.add(1)
+        self.add(2, 1)
+        self.gh.retest = False
+        self.assertIn("both change crates/a/", self.drain(2))
+        self.assertEqual(self.gh.landed, [])
+        self.gh.retest = True
+        self.drain(3)
+        self.assertEqual(self.gh.landed, [2])
+
+    def test_a_busy_entry_reports_its_own_check_and_only_holds_conflicts(self):
+        self.gh.pr(1, ["crates/a/x.rs"])
+        self.gh.codes[1] = q.WAITS
+        self.gh.pr(2, ["crates/a/y.rs", "crates/b/y.rs"], "running")
+        self.gh.pr(3, ["crates/b/z.rs"])
+        for n in (1, 2, 3):
+            self.add(n, n)
+        self.drain(4)
+        self.assertEqual((self.gh.landed, self.left()), ([3], [1, 2]))
+        self.assertEqual(q.load(q.entry_path(2))["note"], "waiting for ci-fast to finish")
+        self.gh.prs[2]["check"] = "success"
+        self.gh.pr(4, ["crates/b/x.rs"])
+        self.add(4, 5)
+        self.drain(6)
+        self.assertEqual((self.gh.landed, self.left()), ([3], [1, 2, 4]))
+        self.assertIn("waits for #1", q.load(q.entry_path(2))["note"])
+        self.assertIn("waits for #2", q.load(q.entry_path(4))["note"])
 
     def test_the_one_being_tested_again_is_protected(self):
         self.gh.pr(1, ["crates/a/x.rs"])
@@ -207,8 +249,12 @@ class Order(unittest.TestCase):
         self.gh.stale.add(1)
         self.add(1)
         self.add(2, 1)
-        self.drain(2)
+        self.assertIn("waits for #1", self.drain(2))
+        self.assertIn("waits for #1", self.drain(3))
         self.assertEqual((self.gh.landed, self.gh.reruns), ([], [1]))
+        # The queue knows it requested a repeat even if the run listing lags.
+        with patch.object(self.gh, "reruns", []):
+            self.assertIn("waits for #1", self.drain(4))
 
     def test_a_conflict_with_an_older_one_waits(self):
         self.gh.pr(1, ["README.md"], "running")
@@ -246,7 +292,7 @@ class Order(unittest.TestCase):
                 self.assertIn("cmsg_1", said)
 
     def test_the_hold_ends_but_the_place_stays(self):
-        self.gh.pr(1, ["crates/a/x.rs"], "running")
+        self.gh.pr(1, ["crates/a/x.rs"], "rerun")
         self.gh.pr(2, ["crates/a/y.rs"])
         self.add(1)
         self.add(2, 1)
@@ -281,7 +327,7 @@ class Order(unittest.TestCase):
         self.assertEqual(self.gh.reruns, [])
 
     def test_the_fix_of_main_passes_everyone(self):
-        self.gh.pr(1, ["crates/a/x.rs"], "running")
+        self.gh.pr(1, ["crates/a/x.rs"], "rerun")
         self.add(1)
         os.environ["FIXES_MAIN"] = "1"
         self.gh.pr(2, ["crates/a/y.rs"])
@@ -289,11 +335,13 @@ class Order(unittest.TestCase):
         self.drain(2)
         self.assertEqual(self.gh.landed, [2])
 
-    def test_an_unreadable_one_stops_nobody_and_keeps_its_place(self):
+    def test_an_unreadable_run_keeps_its_crate_and_allows_unrelated_work(self):
         self.gh.pr(1, ["crates/a/x.rs"])
         self.gh.pr(2, ["crates/b/y.rs"])
+        self.gh.pr(3, ["crates/a/z.rs"])
         self.add(1)
         self.add(2, 1)
+        self.add(3, 2)
         real = self.gh.newest_run
 
         def broken(s):
@@ -302,8 +350,10 @@ class Order(unittest.TestCase):
             return real(s)
 
         self.gh.newest_run = broken
-        self.assertIn("502", self.drain(2))
-        self.assertEqual((self.gh.landed, self.left()), ([2], [1]))
+        said = self.drain(3)
+        self.assertIn("502", said)
+        self.assertIn("waits for #1", said)
+        self.assertEqual((self.gh.landed, self.left()), ([2], [1, 3]))
 
     def test_closed_and_forgotten_ones_leave(self):
         self.gh.pr(1, ["a.md"], state="open")
@@ -326,7 +376,7 @@ class Order(unittest.TestCase):
         self.assertEqual(self.left(), [])
 
     def test_only_exact_one_bypasses_queue_order_and_time_is_join_time_not_pr_number(self):
-        self.gh.pr(90, ["crates/a/x.rs"], "running")
+        self.gh.pr(90, ["crates/a/x.rs"], "rerun")
         self.gh.pr(2, ["crates/a/y.rs"])
         self.add(90)
         os.environ["FIXES_MAIN"] = "0"
@@ -340,7 +390,7 @@ class Order(unittest.TestCase):
             (2, ["crates/a/x.rs", "crates/b/y.rs"]),
             (3, ["crates/b/y.rs"]),
         ):
-            self.gh.pr(n, paths, "running" if n < 3 else "success")
+            self.gh.pr(n, paths, "rerun" if n < 3 else "success")
             self.add(n, n)
         for minute in (10, 50, 100):
             self.assertIn("waits for #2", self.drain(minute))
@@ -662,12 +712,17 @@ class Guard(unittest.TestCase):
         manifest.write_text('[workspace.package]\nversion = "0.1.0"\n')
         (cls.repo / "crates/a/old.rs").write_text("same source\n")
         (cls.repo / "crates/a/kept.rs").write_text("keep the directory\n")
+        workflow = cls.repo / ".github/workflows/ci-fast.yml"
+        workflow.parent.mkdir(parents=True)
+        workflow.write_text(f"      # - name: {STEP}\n")
         cls.old = commit(241, "earlier version")
+        workflow.write_text(f"      - name: {STEP}\n")
         manifest.write_text('[workspace.package]\nversion = "0.1.1"\n')
         cls.version = commit(75, "recent version")
         git("mv", "crates/a/old.rs", "moved.txt")
         cls.tip = commit(30, "rename a source away")
         git("checkout", "-qb", "bad-release")
+        workflow.write_text(f"      - name: {STEP}\n" * 2)
         manifest.write_text('[workspace.package]\nversion = ""\n')
         cls.empty_version = commit(25, "unreadable version")
         manifest.write_text('[workspace.package]\nversion = "0.1.2"\n')
@@ -906,6 +961,32 @@ class Guard(unittest.TestCase):
         self.data[FAST] = listing()
         self.assertIn("waiting for ci-fast", self.invoke(1, "merge-clean.sh"))
         self.assertEqual(self.writes, [])
+
+    def test_first_check_uses_the_reviewed_workflow_and_one_run_listing(self):
+        queue = self.copy / "queue"
+        queue.mkdir()
+        self.data["pulls/6/files"] = [{"filename": "crates/a/kept.rs"}]
+        for head, passed, allow in (
+            (self.old, False, False),            # The step is commented out.
+            (self.empty_version, False, False),  # The step name is ambiguous.
+            (self.version, True, False),         # A prior run passed on this head.
+            (self.tip, False, True),
+        ):
+            with self.subTest(head=head), patch.object(q, "QUEUE", queue):
+                pull = {**self.pull, "number": 6, "head": {"sha": head, "ref": "older"}}
+                self.data["pulls/6"] = pull
+                q.add(None, 6, head, "older", "", self.at, pull)
+                path = f"{FAST}?head_sha={head}&event=pull_request&per_page=100&page=1"
+                run = {**self.run_info, "head_sha": head, "head_branch": "older",
+                       "pull_requests": [pull], "id": 62, "status": "queued", "conclusion": None}
+                prior = {**run, "id": 61, "run_number": 8, "status": "completed", "conclusion": "success"}
+                self.data[path] = listing(run, prior) if passed else listing(run)
+                out = self.invoke(0 if allow else 1, "merge-clean.sh", put=allow)
+                if not allow:
+                    self.assertIn("waits for #6", out)
+                reads = [r for r in self.requests
+                         if head in r[0] or r[0].startswith(("pulls/6", "actions/runs/"))]
+                self.assertEqual(reads, [["pulls/6"], ["pulls/6/files?per_page=100&page=1"], [path]])
 
     def test_a_missing_or_unrelated_origin_cannot_be_used(self):
         other = self.cwd / "other-clone"
@@ -1197,6 +1278,8 @@ class Guard(unittest.TestCase):
         self.assertEqual(len(self.writes), 1)
         self.invoke(1, BUILT_WITH=self.head)
         self.job(2, conclusion="skipped")
+        # Even a recent run cannot supersede a stale local build if it skipped the refresh.
+        self.run_info["created_at"] = self.run_info["run_started_at"]
         self.invoke(3, BUILT_WITH=self.version)
 
     def test_the_final_pull_must_still_be_open_reviewed_ready_and_mergeable(self):

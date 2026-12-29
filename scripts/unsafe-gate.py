@@ -1,22 +1,8 @@
 #!/usr/bin/env python3
-# sq-toze.6 (cert gap GX-5) — UNSAFE-COUNT RATCHET gate.
-#
-# Promotes the previously-INFORMATIONAL cargo-geiger report (ci.yml `geiger`, bead
-# sq-emay — whose own comment said "Promote to a gate later only with a checked-in
-# unsafe-count ratchet") into a failing CI job, mirroring the conformance /
-# coverage / perf ratchet idiom already in this repo (a committed snapshot, reviewed in
-# diffs, that a PR cannot silently raise above).
-#
-# WHAT IT GATES
-# -------------
-# Every `unsafe` block / fn / impl / trait / extern in `crates/` is a row in
-# compliance/memsafety/unsafe-register.md (the justification register, GX-5). This
-# script counts those sites PER CRATE and FAILS (exit 1) if any crate's count RISES
-# above its committed snapshot in bench/unsafe-snapshot.json. A PR that adds an
-# `unsafe` site must therefore EITHER reduce one elsewhere OR re-seed the snapshot —
-# and re-seeding shows up in the diff next to the register row the author must add.
-# --verify-register separately checks a one-to-one match between those live sites
-# and the register's Site cells; equal counts alone cannot establish coverage.
+# GX-5 — each first-party unsafe site must have exactly one justification in
+# compliance/memsafety/unsafe-register.md. The register is the per-crate ceiling.
+# Matching the actual names in both directions also catches moves, replacements
+# at the same count and stale justifications after deletion.
 #
 # HOW A SITE IS NAMED
 # -------------------
@@ -56,51 +42,34 @@
 #
 # MODES
 # -----
-#   --check [snapshot]   FAIL if any crate's live count exceeds its snapshot count, OR
-#                        if a crate with unsafe is missing from the snapshot. A crate
-#                        whose live count is BELOW snapshot is fine (ratchet only ever
-#                        tightens) but is reported so the snapshot can be re-seeded.
-#   --seed  [snapshot]   Rewrite the snapshot from the live counts (run after a
-#                        reviewed register update). Default snapshot path is
-#                        bench/unsafe-snapshot.json.
-#   --list               Print every site as file:line: and its register cell. No
-#                        snapshot needed.
-#   --verify-register [register.md]
-#                        FAIL on every stale cell, missing row or duplicate site.
-#                        Defaults to compliance/memsafety/unsafe-register.md.
+#   --check [register.md]  Compare live sites to register rows and show both counts.
+#   --verify-register [register.md]  Same check without the count table.
+#   --list                 Show live locations and the Site cells to register.
 #   --self-test          Run fixtures and require the real register to pass.
 #
-# Exit 0 = pass, 1 = ratchet / register mismatch, 2 = usage / input error.
+# Exit 0 = pass, 1 = register mismatch, 2 = usage / input error.
+from collections import Counter
 import os
 import re
 import sys
 
 if __spec__ and __spec__.parent:
-    from .lib import ratchet
+    from .lib import ratchet, unsafe_register
 else:
     # Isolated interpreters and file loaders can omit the script directory.
     sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
     try:
-        from lib import ratchet
+        from lib import ratchet, unsafe_register
     finally:
         sys.path.pop(0)
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_SNAPSHOT = os.path.abspath(ratchet.baseline_path(__file__, "unsafe-snapshot.json"))
 DEFAULT_REGISTER = os.path.join(REPO_ROOT, "compliance", "memsafety", "unsafe-register.md")
 SCAN_ROOT = os.path.join(REPO_ROOT, "crates")
 
 # The `unsafe` KEYWORD in statement/item position (not the `unsafe_code` lint name,
 # which has no following `{`/`fn`/`impl`/`trait`/`extern`).
 _KW = r"\bunsafe(?:\s*(?=\{)|\s+(?=(?:fn|impl|trait|extern)\b))"
-_CRATE_HEADING = re.compile(r"^#{1,6}\s+`(sparq-[\w-]+)`")
-_THEMATIC_BREAK = re.compile(r"([-*_])(?:[ \t]*\1){2,}")
-# One site per cell, optionally annotated with a feature as in
-# `src/simd.rs l2_avx2 fn` (`approx-ann`). A second site must have its own row.
-_REGISTER_CELL = re.compile(
-    r"`([^`\s]+\.rs) ([\w:$]+|-) ([\w:!$-]+)( #[1-9][0-9]*)?`(?:\s+\(`[^`\s]+`\))?"
-)
-
 # Comments and literals, whose text is not code. A lifetime such as `'a` is not a literal.
 _LITERAL = re.compile(
     r"""//[^\n]*|/\*|(?<!\w)(?:br|cr|r)(?P<hashes>#*)"|"|'(?:[^'\\\n]|\\(?:u\{[^}]*\}|x..|.))'"""
@@ -251,13 +220,6 @@ def enumerate_sites():
                 yield crate, rel, lineno, site, lines[lineno - 1].strip()
 
 
-def per_crate_counts():
-    counts = {}
-    for crate, *_ in enumerate_sites():
-        counts[crate] = counts.get(crate, 0) + 1
-    return counts
-
-
 def cmd_list():
     n = 0
     for crate, rel, ln, site, _txt in sorted(enumerate_sites()):
@@ -267,175 +229,34 @@ def cmd_list():
     return 0
 
 
-def cmd_seed(path):
-    counts = per_crate_counts()
-    doc = {
-        "_comment": [
-            "sq-toze.6 / cert gap GX-5 — UNSAFE-COUNT RATCHET snapshot.",
-            "One entry per first-party crate that contains `unsafe`, with the count of",
-            "unsafe sites (block / fn / impl / trait / extern) the crate currently holds.",
-            "scripts/unsafe-gate.py --check FAILS CI when a crate's live count RISES above",
-            "its count here without re-seeding. Every counted site MUST have a row in",
-            "compliance/memsafety/unsafe-register.md and a `// SAFETY:` comment in source.",
-            "Re-seed (scripts/unsafe-gate.py --seed) ONLY alongside a reviewed register",
-            "update — the diff to this file is the review hook. Smaller is always allowed.",
-        ],
-        "total": sum(counts.values()),
-        "crates": dict(sorted(counts.items())),
-    }
-    ratchet.write(path, doc)
-    print(f"seeded {path}: total={doc['total']} across {len(counts)} crate(s)")
-    for c, n in doc["crates"].items():
-        print(f"  {c}: {n}")
-    return 0
-
-
-def cmd_check(path):
-    if not os.path.exists(path):
-        ratchet.error(f"unsafe snapshot not found: {path} (run --seed)", file=sys.stderr)
-        return 2
-    snap = ratchet.load(path).get("crates", {})
-    live = per_crate_counts()
-    regressed = []
-    below = []
-    # The scan is sparse. A missing crate has no remaining unsafe sites.
-    crates = sorted(set(snap) | set(live))
-    print(f"{'crate':24} {'snapshot':>9} {'live':>6}")
-    for c in crates:
-        s = snap.get(c)
-        v = live.get(c, 0)
-        s_disp = "—" if s is None else str(s)
-        flag = ""
-        if s is None and v > 0:
-            regressed.append(f"{c}: not in snapshot but has {v} unsafe site(s) — re-seed + register them")
-            flag = "  NEW (FAIL)"
-        elif s is not None and ratchet.CEILING.regressed(v, s):
-            regressed.append(f"{c}: {v} unsafe site(s) > snapshot {s} (+{v - s}) — add register rows + re-seed")
-            flag = "  RISE (FAIL)"
-        elif s is not None and ratchet.CEILING.improved(v, s):
-            below.append(f"{c}: {v} < snapshot {s} (re-seed to tighten)")
-            flag = "  below"
-        print(f"{c:24} {s_disp:>9} {v:>6}{flag}")
-    print(f"\nlive total = {sum(live.values())}, snapshot total = {sum(snap.values())}")
-    for b in below:
-        print(f"note: {b}")
-    if regressed:
-        print(file=sys.stderr)
-        ratchet.error("unsafe-count ratchet REGRESSED:", file=sys.stderr)
-        for r in regressed:
-            print(f"  - {r}", file=sys.stderr)
-        print(
-            "\nAdd a row per new `unsafe` site to compliance/memsafety/unsafe-register.md\n"
-            "with a `// SAFETY:` comment in source, then run: scripts/unsafe-gate.py --seed",
-            file=sys.stderr,
-        )
-        return 1
-    print("\nunsafe-count ratchet: PASS (no crate rose above its snapshot).")
-    return 0
-
-
-def _register_lines(source):
-    """Blank out HTML comment blocks and code fences, preserving line numbers and table breaks."""
-    in_comment = False
-    fence = None
-    for raw in source.splitlines():
-        marker = re.match(r" {0,3}(`{3,}|~{3,})(.*)", raw)
-        if fence:
-            # A closer uses the same character, at least as many times, with no info string.
-            if marker and marker[1].startswith(fence) and not marker[2].strip():
-                fence = None
-        elif in_comment or re.match(r" {0,3}<!--", raw):
-            in_comment = "-->" not in raw
-        elif marker and (marker[1][0] == "~" or "`" not in marker[2]):
-            fence = marker[1]
-        else:
-            yield raw
-            continue
-        yield ""
-
-
-def _register_cells(source):
-    """Yield the register line, enclosing crate and first cell of each Site data row."""
-    crate = None
-    at_block_start = True
-    in_table = False
-    header_width = 0
-    for row_number, raw in enumerate(_register_lines(source), 1):
-        if at_block_start and raw.expandtabs(4).startswith("    "):
-            continue  # Indented code cannot open a table or change the crate.
-        line = raw.strip()
-        is_heading = re.match(r"#{1,6}(?:\s|$)", line)
-        if "|" not in line or is_heading:
-            if is_heading:
-                heading = _CRATE_HEADING.match(line)
-                crate = heading.group(1) if heading else None
-            # A table cannot interrupt a paragraph. Blank lines, headings and
-            # thematic breaks allow a new block to start on the next line.
-            at_block_start = not line or bool(is_heading or _THEMATIC_BREAK.fullmatch(line))
-            in_table = False
-            header_width = 0
-            continue
-        cells = re.split(r"(?<!\\)\|", line.removeprefix("|").removesuffix("|"))
-        cell = cells[0].strip()
-        if in_table:
-            yield row_number, crate, cell
-            continue
-        # Only the line immediately after the header can be its delimiter.
-        in_table = len(cells) == header_width and all(
-            re.fullmatch(r":?-+:?", column.strip()) for column in cells
-        )
-        header_width = len(cells) if at_block_start and cell == "Site" else 0
-        at_block_start = False
-
-
-def register_mismatches(source, sites):
-    """Compare Site table cells to the SAME census used by --list.
-
-    Paths beginning with crates/ are repository-relative; all others are relative to
-    the crate named by the enclosing Markdown heading. Row numbers in diagnostics refer
-    to the register, not to the Rust source. Return ALL problems, including uncovered
-    live sites even when other cells are malformed or stale.
-    """
-    live = {(rel, site): f"line {ln}: {txt}" for _crate, rel, ln, site, txt in sites}
-    rows = {}
-    problems = []
-    for row_number, crate, cell in _register_cells(source):
-        match = _REGISTER_CELL.fullmatch(cell)
-        if not match:
-            problems.append(f"register row {row_number}: malformed Site cell: {cell}")
-            continue
-        path, site = match[1], f"{match[2]} {match[3]}{match[4] or ''}"
-        if not path.startswith("crates/"):
-            if crate is None:
-                problems.append(
-                    f"register row {row_number}: crate-relative cell has no crate heading: {cell}"
-                )
-                continue
-            path = f"crates/{crate}/{path}"
-        path = os.path.normpath(path)
-        key = path, site
-        rows.setdefault(key, []).append(row_number)
-        if key not in live:
-            problems.append(f"register row {row_number}: no live unsafe site {path} {site}")
-    for (path, site), row_numbers in sorted(rows.items()):
-        if len(row_numbers) > 1:
-            labels = ", ".join(map(str, row_numbers))
-            problems.append(f"duplicate register rows {labels} name {path} {site}")
-    for (path, site), where in sorted(live.items()):
-        if (path, site) not in rows:
-            problems.append(f"live unsafe site has no register row: {path} {site} ({where})")
-    return problems
-
-
-def cmd_verify_register(path):
+def cmd_verify_register(path, *, show_counts=False):
     try:
         with open(path, encoding="utf-8") as fh:
-            source = fh.read()
+            rows, problems = unsafe_register.parse_register(fh.read())
     except (OSError, UnicodeError) as error:
         ratchet.error(f"cannot read unsafe register {path}: {error}", file=sys.stderr)
         return 2
+
+    # Use the same census as --list. Report all mismatches, even if some
+    # register cells were malformed or more than one row named the same site.
     sites = list(enumerate_sites())
-    problems = register_mismatches(source, sites)
+    live = {(rel, site): f"line {ln}: {txt}" for _crate, rel, ln, site, txt in sites}
+    for (path_name, site), numbers in rows.items():
+        if (path_name, site) not in live:
+            for number in numbers:
+                problems.append(f"register row {number}: no live unsafe site {path_name} {site}")
+    for (path_name, site), where in sorted(live.items()):
+        if (path_name, site) not in rows:
+            problems.append(f"live unsafe site has no register row: {path_name} {site} ({where})")
+
+    if show_counts:
+        registered = unsafe_register.per_crate_counts(rows)
+        actual = Counter(crate for crate, *_ in sites)
+        print(f"{'crate':24} {'register':>9} {'live':>6}")
+        for crate in sorted(registered.keys() | actual.keys()):
+            print(f"{crate:24} {registered[crate]:>9} {actual[crate]:>6}")
+        print(f"register total = {sum(registered.values())}, live total = {len(sites)}")
+
     if problems:
         ratchet.error(f"unsafe-register: {len(problems)} mismatch(es) in {path}:", file=sys.stderr)
         for problem in problems:
@@ -612,13 +433,16 @@ def self_test():
                 else:
                     with open(register, "w", encoding="utf-8") as fh:
                         fh.write(source)
-                rc, diagnostic = ratchet.capture(main, ["unsafe-gate.py", "--verify-register", register])
-                ok = (rc == expected and all(message in diagnostic for message in messages)
-                      and diagnostic.count("  - ") == problem_count)
-                print(f"[self-test] {'OK' if ok else 'FAIL'} {label} (exit {rc}, expected {expected})")
-                if not ok:
-                    failures += 1
-                    print(diagnostic)
+                for mode in ("--check", "--verify-register"):
+                    rc, diagnostic = ratchet.capture(main, ["unsafe-gate.py", mode, register])
+                    ok = (rc == expected and all(message in diagnostic for message in messages)
+                          and diagnostic.count("  - ") == problem_count)
+                    if mode == "--check" and expected == 0:
+                        ok &= "register total = 5, live total = 5" in diagnostic
+                    print(f"[self-test] {'OK' if ok else 'FAIL'} {mode}/{label} (exit {rc}, expected {expected})")
+                    if not ok:
+                        failures += 1
+                        print(diagnostic)
             # Pin the handler itself as well as its CLI dispatch. This direct
             # negative assertion must fail if cmd_verify_register stops checking.
             with open(register, "w", encoding="utf-8") as fh:
@@ -640,7 +464,7 @@ def self_test():
                     fh.write(original.replace(before, after))
                 with open(register, "w", encoding="utf-8") as fh:
                     fh.write(baseline)
-                rc, diagnostic = ratchet.capture(cmd_verify_register, register)
+                rc, diagnostic = ratchet.capture(main, ["unsafe-gate.py", "--check", register])
                 with open(library, "w", encoding="utf-8") as fh:
                     fh.write(original)
                 ok = before in original and rc == bool(expected) and all(
@@ -658,31 +482,29 @@ def self_test():
             print(f"  expected {expected}\n  found    {found}")
     # No expected-failure exception or crate allow-list: this must go green when
     # the real register is reconciled, and red on any subsequent source drift.
-    rc = main(["unsafe-gate.py", "--verify-register"])
+    rc = main(["unsafe-gate.py", "--check"])
     print(f"[self-test] {'OK' if rc == 0 else 'FAIL'} real-register (expected PASS)")
     if rc != 0:
         failures += 1
-    total = len(cases) + len(source_cases("")) + len(NAMING_CASES) + 2
+    total = 2 * len(cases) + len(source_cases("")) + len(NAMING_CASES) + 2
     print(f"[self-test] {'FAIL' if failures else 'PASS'}: {total} cases, {failures} failed")
     return 1 if failures else 0
 
 
 def main(argv):
-    modes = ("--check", "--seed", "--list", "--verify-register", "--self-test")
+    modes = ("--check", "--list", "--verify-register", "--self-test")
     if (len(argv) < 2 or argv[1] not in modes or len(argv) > 3
             or (argv[1] in ("--list", "--self-test") and len(argv) != 2)):
-        print("usage: unsafe-gate.py {--check|--seed} [snapshot.json] | --list | "
-              "--verify-register [register.md] | --self-test", file=sys.stderr)
+        print("usage: unsafe-gate.py {--check|--verify-register} [register.md] | "
+              "--list | --self-test", file=sys.stderr)
         return 2
     mode = argv[1]
     if mode == "--self-test":
         return self_test()
     if mode == "--list":
         return cmd_list()
-    if mode == "--verify-register":
-        return cmd_verify_register(argv[2] if len(argv) > 2 else DEFAULT_REGISTER)
-    path = argv[2] if len(argv) > 2 else DEFAULT_SNAPSHOT
-    return cmd_seed(path) if mode == "--seed" else cmd_check(path)
+    path = argv[2] if len(argv) > 2 else DEFAULT_REGISTER
+    return cmd_verify_register(path, show_counts=mode == "--check")
 
 
 if __name__ == "__main__":

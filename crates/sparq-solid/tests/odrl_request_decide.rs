@@ -316,6 +316,8 @@ fn membership_and_clock_are_read_per_request() {
         !reads(&s, &anyone, N1),
         "n1 joined the collection: denied without materializing"
     );
+    s.remove_odrl_asset_membership(N1, NOTES);
+    assert!(reads(&s, &anyone, N1), "n1 left it again");
 
     let window = "odrl:leftOperand odrl:dateTime ; odrl:operator odrl:lt ; \
                   odrl:rightOperand \"2030-01-01T00:00:00Z\"^^xsd:dateTime";
@@ -334,6 +336,159 @@ fn membership_and_clock_are_read_per_request() {
         !reads(&s, &session(Some(ALICE), None), N2),
         "no clock: the constraint is Unknown, so the prohibition applies"
     );
+}
+
+/// A rule about a party collection follows the recorded membership from one decision to the
+/// next, with nothing to refresh. A membership nobody recorded is unknown: it never grants,
+/// and it never spares an agent a prohibition.
+#[test]
+fn party_membership_is_read_per_request() {
+    const EVE: &str = "https://eve.ex/card#me";
+    let recipient = |op: &str| {
+        format!("odrl:leftOperand odrl:recipient ; odrl:operator odrl:{op} ; odrl:rightOperand <{TEAM}>")
+    };
+    let bob = session(Some(BOB), None);
+    let eve = session(Some(EVE), None);
+    for (constraint, assignee) in
+        [(recipient("isPartOf"), None), (recipient("eq"), None), (String::new(), Some(TEAM))]
+    {
+        let mut s = store();
+        s.attach_odrl_policy(
+            policy("permission", "read", &constraint, assignee, Some(N2)).expect("policy"),
+        )
+        .expect("attach");
+        assert!(!reads(&s, &bob, N2), "membership unknown: {constraint}");
+        s.add_odrl_party_membership(BOB, TEAM).expect("membership");
+        assert!(reads(&s, &bob, N2), "bob joined: {constraint}");
+        assert!(s.decide(&bob, N2, Mode::Read).allow);
+        assert!(!reads(&s, &eve, N2), "eve did not: {constraint}");
+        s.remove_odrl_party_membership(BOB, TEAM);
+        assert!(!reads(&s, &bob, N2), "bob left: {constraint}");
+    }
+
+    // Everyone but the team is prohibited: only a recorded member is spared.
+    let mut s = store();
+    s.attach_odrl_policy(
+        policy("prohibition", "read", &recipient("neq"), None, Some(N1)).expect("policy"),
+    )
+    .expect("attach");
+    s.add_odrl_party_membership(BOB, TEAM).expect("membership");
+    assert!(reads(&s, &bob, N1) && !reads(&s, &eve, N1));
+    s.remove_odrl_party_membership(BOB, TEAM);
+    assert!(!reads(&s, &bob, N1));
+
+    // A permission for everyone but the team grants nobody: a non-member is never evidenced.
+    let mut s = store();
+    s.attach_odrl_policy(
+        policy("permission", "read", &recipient("neq"), None, Some(N2)).expect("policy"),
+    )
+    .expect("attach");
+    s.add_odrl_party_membership(BOB, TEAM).expect("membership");
+    assert!(!reads(&s, &bob, N2) && !reads(&s, &eve, N2));
+}
+
+/// `policy`'s shape with one rule over `target` and without any declared party collection.
+fn undeclared(kind: &str, rule: &str, target: &str) -> ValidatedPolicy {
+    let ttl = format!(
+        "@prefix odrl: <{ODRL}> .\n<urn:pol/u> a odrl:Set ; \
+         odrl:{kind} [ odrl:action odrl:read ; odrl:target <{target}> ; {rule} ] .\n"
+    );
+    parse_policy_str(&ttl, "turtle").expect("policy")
+}
+
+/// Recording a member makes the collection one in a policy that names it without declaring
+/// it, whichever came first, and it stays one when the member leaves.
+#[test]
+fn a_recorded_collection_needs_no_declaration() {
+    const EVE: &str = "https://eve.ex/card#me";
+    let bob = session(Some(BOB), None);
+    let eve = session(Some(EVE), None);
+    let recipient = |op: &str| {
+        format!(
+            "odrl:constraint [ odrl:leftOperand odrl:recipient ; odrl:operator odrl:{op} ; \
+             odrl:rightOperand <{TEAM}> ]"
+        )
+    };
+    let nested = format!(
+        "odrl:constraint [ a odrl:LogicalConstraint ; odrl:or ( [ odrl:leftOperand \
+         odrl:recipient ; odrl:operator odrl:eq ; odrl:rightOperand <{TEAM}> ] ) ]"
+    );
+    let assignee = format!("odrl:assignee <{TEAM}>");
+    for attach_first in [true, false] {
+        let with = |pol: ValidatedPolicy| {
+            let mut s = store();
+            if attach_first {
+                s.attach_odrl_policy(pol.clone()).expect("attach");
+            }
+            s.add_odrl_party_membership(BOB, TEAM).expect("membership");
+            if !attach_first {
+                s.attach_odrl_policy(pol).expect("attach");
+            }
+            s
+        };
+        // A prohibition on the collection reaches agents whose membership is unknown.
+        for rule in [&assignee, &recipient("isPartOf"), &recipient("isAnyOf"), &nested] {
+            let mut s = with(undeclared("prohibition", rule, N1));
+            assert!(!reads(&s, &bob, N1) && !reads(&s, &eve, N1), "{attach_first} {rule}");
+            s.remove_odrl_party_membership(BOB, TEAM);
+            assert!(!reads(&s, &bob, N1), "bob's membership is unknown again: {rule}");
+        }
+        // One excluding the collection spares only its recorded members.
+        let s = with(undeclared("prohibition", &recipient("neq"), N1));
+        assert!(reads(&s, &bob, N1) && !reads(&s, &eve, N1));
+        // A permission reaches the recorded members, and nobody when it excludes them.
+        for rule in [&assignee, &recipient("isPartOf"), &nested] {
+            let s = with(undeclared("permission", rule, N2));
+            assert!(reads(&s, &bob, N2) && !reads(&s, &eve, N2), "{attach_first} {rule}");
+        }
+        for op in ["neq", "isNoneOf"] {
+            let s = with(undeclared("permission", &recipient(op), N2));
+            assert!(!reads(&s, &bob, N2) && !reads(&s, &eve, N2), "{attach_first} {op}");
+        }
+        // Detaching the policies forgets the memberships and the collections, and a
+        // collection no rule names changes nothing.
+        let mut s = with(undeclared("prohibition", &assignee, N1));
+        s.detach_odrl_policies();
+        s.attach_odrl_policy(undeclared("prohibition", &assignee, N1)).expect("attach");
+        assert!(reads(&s, &bob, N1), "the team is a single party again");
+        s.add_odrl_party_membership(BOB, "urn:collection:other").expect("membership");
+        assert!(reads(&s, &bob, N1) && reads(&s, &eve, N1));
+    }
+}
+
+/// A policy with prohibitions names at most four party collections, whether its document
+/// or the recorded memberships make them so. The step that would exceed it changes nothing.
+#[test]
+fn a_fifth_party_collection_is_refused() {
+    let team = |i: usize| format!("urn:team/{i}");
+    let members = (1..=5).map(team).collect::<Vec<_>>().join("|");
+    let rule = format!(
+        "odrl:constraint [ odrl:leftOperand odrl:recipient ; odrl:operator odrl:isAnyOf ; \
+         odrl:rightOperand \"{members}\" ]"
+    );
+    let bob = session(Some(BOB), None);
+    let mut s = store();
+    s.attach_odrl_policy(undeclared("prohibition", &rule, N1)).expect("attach");
+    assert!(reads(&s, &bob, N1), "five single parties, none of them bob");
+    for i in 1..=4 {
+        s.add_odrl_party_membership(ALICE, team(i)).expect("four fit");
+    }
+    assert!(!reads(&s, &bob, N1), "bob could be in any of the four");
+    assert!(s.add_odrl_party_membership(BOB, team(5)).is_err());
+    s.add_odrl_party_membership(BOB, team(1)).expect("a known collection");
+    s.add_odrl_party_membership(BOB, "urn:team/unnamed").expect("named by no policy");
+
+    // The other order: the memberships are there, the policy is refused.
+    let mut s = store();
+    for i in 1..=5 {
+        s.add_odrl_party_membership(ALICE, team(i)).expect("no policy yet");
+    }
+    assert!(s.attach_odrl_policy(undeclared("prohibition", &rule, N1)).is_err());
+    assert!(reads(&s, &bob, N1), "nothing was attached");
+    // A policy with permissions only is accepted, and grants nothing past the limit.
+    s.attach_odrl_policy(undeclared("permission", &rule, N2)).expect("attach");
+    s.add_odrl_party_membership(BOB, team(1)).expect("membership");
+    assert!(!reads(&s, &bob, N2));
 }
 
 /// Leaving one collection restores static rights and exposes any independent
@@ -1212,7 +1367,7 @@ fn session_fns(text: &str) -> Vec<String> {
     out
 }
 
-/// A request carries no party-membership evidence, so a prohibition on a party
+/// A membership nobody recorded is unknown, so a prohibition on a party
 /// collection applies to every authenticated agent (a member could be any of them), and
 /// one excluding the collection still applies to them (any of them could be outside it).
 #[test]

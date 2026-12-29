@@ -59,6 +59,8 @@ pub mod pattern_asset;
 #[cfg(feature = "pattern-scope")]
 mod scope_cache;
 mod rewrite;
+#[cfg(test)]
+mod read_tests;
 mod scoped;
 // sq-cnuqd (issue #1569): the BOUNDED, SHARDED, `&self`-readable session cache
 // that lets all read-side entry points take `&self` (concurrent `&PodStore` readers). No
@@ -128,12 +130,7 @@ pub use trust_wire::{TrustAdmissionOutcome, TrustStaticOutcome};
 #[cfg(feature = "pattern-scope")]
 pub use pattern_scope::{masked_dataset, masked_graph, GraphScope, ScopePattern, ScopedDataset};
 pub use rewrite::{rewrite_for, wrap_for_view};
-// sq-gq28y (issue #1546): the spec-conformant empty-default + explicit-union
-// read-path rewrite + the spec-minted reserved IRI, per the *Access-Controlled SPARQL Query
-// over a Solid Pod* Editor's Draft. This is DEFAULT public surface (always compiled): it is
-// the default `query_as` semantics. The `legacy-union-default-graph` feature only swaps the
-// internal `wrap_read` seam back to the union-always `wrap_for_view` — it does not remove
-// this surface. See the crate README and the access-control SKILL for the honest scope.
+// Both public text rewrites are available regardless of the session default.
 pub use rewrite::{wrap_for_view_opt_in, UNION_DEFAULT_GRAPH_IRI};
 // issue #992 FR-3 (sq-snopa.5): the authoritative ACL write-through outcome type
 // (the `put_acl`/`delete_acl` methods live on `PodStore` in `write_through`).
@@ -142,7 +139,7 @@ pub use write_through::AclWriteOutcome;
 use oxrdf::{NamedNode, Term};
 use rustc_hash::FxHashMap;
 use sparq_core::Graph;
-use sparq_engine::{DatasetView, DefaultGraphMode, FxHashSet, QueryBudget, QueryResult};
+use sparq_engine::{DatasetView, DefaultGraphMode, FxHashSet, PreparedQuery, QueryBudget, QueryResult};
 use std::sync::{Arc, OnceLock};
 
 /// The reserved named graph holding the materialized authorization view.
@@ -185,6 +182,10 @@ pub const AUTH_GRAPH: &str = "urn:sparq:auth";
 /// holds, never touching a static grant, and (b) re-apply still-valid bridged grants
 /// after a wholesale static re-materialization rebuilds [`AUTH_GRAPH`].
 ///
+/// It also holds one record per statement naming the ODRL rule and policy behind it
+/// (`auth:odrlRule`, `auth:odrlPolicy`, over the reified statement). Those records are only
+/// here, never in [`AUTH_GRAPH`].
+///
 /// It lives in the reserved `urn:sparq:` space, so a loaded dataset cannot smuggle a
 /// forged provenance record in (it is stripped by [`PodStore::new`] like the auth view).
 pub const AUTH_BRIDGED_GRAPH: &str = "urn:sparq:auth-bridged";
@@ -196,26 +197,14 @@ pub const AUTH_NS: &str = "https://sparq.dev/ns/auth#";
 /// the matcher accept-set facts that conditional grants reference).
 pub const SOLIDX_NS: &str = "https://sparq.dev/ns/solidx#";
 
-/// sq-gq28y (issue #1546). Wrap a read query for the zero-copy view path. By
-/// default this honours the *Access-Controlled SPARQL Query over a Solid Pod* Editor's Draft
-/// empty-default + explicit-union semantics (`rewrite::wrap_for_view_opt_in`): the standing
-/// default graph is empty, and a bare default-graph pattern sees the authorized union only
-/// when the query opts in with `FROM <`[`UNION_DEFAULT_GRAPH_IRI`]`>`. With the OPT-IN
-/// `legacy-union-default-graph` escape hatch this is instead `rewrite::wrap_for_view` — the
-/// pre-flip union-always behaviour (a bare pattern always ranges over the authorized union).
-/// EITHER way the query only ever ranges over the session's authorized named graphs (the view
-/// enforces that); the seam changes what the *default graph* sees, never the readable set.
-/// The single `cfg` seam that all three read entry points
-/// ([`PodStore::query_as`]/[`PodStore::query_json_as`]/[`PodStore::ask_as`]) share.
-fn wrap_read(sparql: &str) -> Result<String, String> {
+/// Prepare once for both session and replica reads. The legacy feature changes
+/// only which default patterns to wrap. The view enforces visibility in either mode.
+fn wrap_read(sparql: &str) -> Result<PreparedQuery, String> {
     #[cfg(not(feature = "legacy-union-default-graph"))]
-    {
-        rewrite::wrap_for_view_opt_in(sparql)
-    }
+    let rewrite = rewrite::Rewrite::OptIn;
     #[cfg(feature = "legacy-union-default-graph")]
-    {
-        rewrite::wrap_for_view(sparql)
-    }
+    let rewrite = rewrite::Rewrite::Union;
+    rewrite.prepare(sparql)
 }
 
 /// The names of a store's graphs at one moment ([`PodStore::stored_graphs`]), for
@@ -321,6 +310,9 @@ pub struct PodStore {
     /// cached static view, so attaching or detaching needs no cache invalidation.
     #[cfg(feature = "odrl-bridge")]
     odrl: odrl_enforce::OdrlEnforcement,
+    /// The trust policy credentials are admitted under and the verdicts installed in the view.
+    #[cfg(feature = "trust-graph")]
+    trust: trust_wire::TrustState,
     /// The graphs the last successful static WAC/ACP materialization covered: every deny
     /// that applies to one of them is in the auth view. Emptied when the view is dropped.
     /// Only these can be granted by an attached ODRL permission.
@@ -563,6 +555,8 @@ impl PodStore {
             last_rebuild: None,
             #[cfg(feature = "odrl-bridge")]
             odrl: odrl_enforce::OdrlEnforcement::default(),
+            #[cfg(feature = "trust-graph")]
+            trust: trust_wire::TrustState::default(),
             #[cfg(feature = "odrl-bridge")]
             statically_covered: Arc::default(),
             acp_context: Default::default(),
@@ -2347,30 +2341,37 @@ impl PodStore {
         f(&self.view_for(s, mode))
     }
 
-    /// Evaluate `sparql` as `session`: apply the spec-conformant read-path rewrite
-    /// ([`wrap_for_view_opt_in`]) and run through the engine's **zero-copy dataset
-    /// view** ([`sparq_engine::query_view`]) restricted to the session's authorized
-    /// graph set. Two sessions running the same query see different results — the
-    /// end-to-end contract.
+    fn read_as<T>(
+        &self,
+        s: &Session,
+        mode: Mode,
+        sparql: &str,
+        execute: impl FnOnce(&Graph, &PreparedQuery) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let prepared = wrap_read(sparql)?;
+        self.with_query_view(s, mode, |v| {
+            sparq_engine::with_view(v, || execute(v.base, &prepared))
+        })
+    }
+
+    /// Evaluate a SELECT or ASK with [`sparq_engine::query_prepared`] under the
+    /// session's [`DatasetView`]. The engine receives the rewritten algebra
+    /// directly, preserving projections (even zero columns), subquery modifiers
+    /// and shared blank nodes. See [`wrap_for_view_opt_in`] for the union rules.
     ///
-    /// This is the default (v2) path: graph visibility is one O(1) hash check per
-    /// graph name, evaluation runs in place on the existing sub-graphs (zero
-    /// decode/rebuild/copy), the view's default graph is empty (pod data never
-    /// lives in the default graph), and a non-authorized graph is
-    /// *indistinguishable* from an absent one — explicit `GRAPH <g>` patterns and
-    /// caller-supplied `FROM (NAMED)` clauses can only restrict the view, never
-    /// widen it. The v1 `FROM NAMED`-injection path is kept as
-    /// [`PodStore::query_as_rewrite`] (portability: same policy on engines without
-    /// a view API), at the measured cost of copying every authorized graph per
-    /// query. Measured before/after: see "Measured" in this crate's README.
+    /// The view restricts named graphs in place. An unauthorized graph is
+    /// indistinguishable from an absent one, including in explicit `GRAPH`
+    /// patterns and caller-supplied dataset clauses. When a pattern rule
+    /// hides part of a graph, the view covers a masked replica.
     ///
     /// **Default-graph semantics (spec-conformant by default).** Per the
     /// *Access-Controlled SPARQL Query over a Solid Pod* Editor's Draft (issue #1546), the
     /// standing default graph is **empty**: a bare default-graph pattern (`{ ?s ?p ?o }`)
     /// matches nothing UNLESS the query opts in per request with
     /// `FROM <http://www.w3.org/ns/solid/sparql#union-default-graph>` (the reserved
-    /// [`UNION_DEFAULT_GRAPH_IRI`]), which makes the default graph the RDF merge of the
-    /// authorized named graphs FOR THAT REQUEST ONLY. The opt-in **`legacy-union-default-graph`**
+    /// [`UNION_DEFAULT_GRAPH_IRI`]), which makes the default graph the union of the
+    /// authorized named graphs FOR THAT REQUEST ONLY. `COUNT(*)` counts a triple once for each
+    /// of those graphs that has it. The opt-in **`legacy-union-default-graph`**
     /// feature (OFF by default) uses a union default and leaves the reserved IRI
     /// uninterpreted. With the explicit union opt-in, `FROM NAMED` limits only the
     /// query's `GRAPH` patterns. The reserved IRI in `FROM NAMED` is ignored.
@@ -2404,12 +2405,11 @@ impl PodStore {
     /// # Ok::<(), String>(())
     /// ```
     pub fn query_as(&self, s: &Session, mode: Mode, sparql: &str) -> Result<QueryResult, String> {
-        let wrapped = wrap_read(sparql)?;
-        self.with_query_view(s, mode, |v| sparq_engine::query_view(v, &wrapped))
+        self.read_as(s, mode, sparql, sparq_engine::query_prepared)
     }
 
     /// [`PodStore::query_as`], returning the SPARQL 1.1 JSON results serialization
-    /// (via [`sparq_engine::query_json_view`]) instead of a materialized
+    /// (via [`sparq_engine::query_json_prepared_with_budget`]) instead of a materialized
     /// [`QueryResult`]. Same view path, same fail-closed semantics (incl. the
     /// `solid-sparql-query` union-default opt-in — see [`PodStore::query_as`]).
     pub fn query_json_as(&self, s: &Session, mode: Mode, sparql: &str) -> Result<String, String> {
@@ -2425,37 +2425,26 @@ impl PodStore {
         sparql: &str,
         budget: &sparq_engine::QueryBudget,
     ) -> Result<String, String> {
-        let wrapped = wrap_read(sparql)?;
-        self.with_query_view(s, mode, |v| {
-            sparq_engine::query_json_view_with_budget(v, &wrapped, budget)
+        self.read_as(s, mode, sparql, |graph, prepared| {
+            sparq_engine::query_json_prepared_with_budget(graph, prepared, budget)
         })
     }
 
-    /// ASK as `session` through the view path ([`sparq_engine::ask_view`]): `true`
-    /// iff the pattern is satisfiable inside the session's authorized graph set.
-    /// Fail-closed: a grant-less session always gets `false` (empty view). Honours the
-    /// `solid-sparql-query` union-default opt-in like [`PodStore::query_as`].
+    /// Run [`sparq_engine::ask_prepared`] under the same view and union-default
+    /// rules as [`PodStore::query_as`]. A session without grants gets an empty view.
     pub fn ask_as(&self, s: &Session, mode: Mode, sparql: &str) -> Result<bool, String> {
-        let wrapped = wrap_read(sparql)?;
-        self.with_query_view(s, mode, |v| sparq_engine::ask_view(v, &wrapped))
+        self.read_as(s, mode, sparql, sparq_engine::ask_prepared)
     }
 
-    /// [`PodStore::query_as`] over the **v1 rewrite path**: inject a `FROM NAMED`
-    /// dataset clause for the authorized graph set ([`rewrite_for`]) and run through
-    /// plain [`sparq_engine::query`] — no view API needed.
+    /// Apply the `FROM NAMED` restriction of [`rewrite_for`] to the session's
+    /// authorized graphs and execute the algebra with [`sparq_engine::query_prepared`].
+    /// [`rewrite_for`] gives any SPARQL 1.1 engine the same policy as text, and tests compare
+    /// this path with the view. It is slower than [`Self::query_as`], because the engine
+    /// copies every authorized graph for each query.
     ///
-    /// Kept for portability (the rewritten query enforces the same policy on any
-    /// SPARQL 1.1 engine with standard dataset-clause semantics) and as the
-    /// differential oracle for the view path (`tests/e2e.rs` asserts both paths
-    /// return byte-identical JSON). The honest cost: the engine's `FROM NAMED`
-    /// handling decodes + rebuilds every authorized graph **per query** (measured
-    /// 12 ms/query at 3k quads, 59 ms at 46k — linear in authorized data), which is
-    /// exactly the copy the default view path deletes.
-    ///
-    /// One deliberate semantic difference: a caller-supplied `FROM <g>` (default
-    /// graph) clause is **dropped** here (pod data never lives in the default
-    /// graph), while the view path intersects it with the authorized set like any
-    /// other dataset clause. Neither path lets it widen visibility.
+    /// This path always wraps default patterns, drops caller-supplied `FROM`
+    /// clauses and intersects `FROM NAMED` with the session's graph set.
+    /// For the empty default with an explicit union opt-in use [`Self::query_as`].
     ///
     /// # Errors
     ///
@@ -2471,7 +2460,8 @@ impl PodStore {
                 })
                 .collect();
             allowed.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-            sparq_engine::query(v.base, &rewrite_for(sparql, &allowed)?)
+            let prepared = rewrite::Rewrite::Named(&allowed).prepare(sparql)?;
+            sparq_engine::query_prepared(v.base, &prepared)
         })
     }
 
@@ -3311,7 +3301,9 @@ impl PodStore {
     /// # Errors
     ///
     /// A policy whose `odrl:conflict` strategy `decide` cannot honour is refused, as is
-    /// one with prohibitions that names more than four `odrl:PartyCollection`s.
+    /// one with prohibitions that names more than four party collections: those its document
+    /// identifies as an `odrl:PartyCollection`, and those a membership was recorded in
+    /// ([`PodStore::add_odrl_party_membership`]).
     #[cfg(feature = "odrl-bridge")]
     pub fn attach_odrl_policy(&mut self, policy: sparq_policy::ValidatedPolicy) -> Result<(), String> {
         self.odrl.attach(policy)
@@ -3359,7 +3351,35 @@ impl PodStore {
     /// calls [`PodStore::remove_odrl_asset_membership`] or [`PodStore::detach_odrl_policies`].
     #[cfg(feature = "odrl-bridge")]
     pub fn add_odrl_asset_membership(&mut self, asset: impl Into<String>, collection: impl Into<String>) {
-        self.odrl.add_asset_membership(asset.into(), collection.into());
+        self.odrl.asset_memberships.add(asset.into(), collection.into());
+    }
+
+    /// Record `party odrl:partOf collection` as evidence on every request `party` makes, so
+    /// a permission for the collection's members covers it and one excluding them does not.
+    /// A membership that is not recorded counts as unknown, not as false: a prohibition on a
+    /// collection applies to every authenticated agent. Recording a member of an IRI makes it
+    /// a party collection in every attached policy that names it. Until then a policy that
+    /// does not declare it an `odrl:PartyCollection` is read as naming a single party.
+    ///
+    /// # Errors
+    ///
+    /// Refused, recording nothing, when an attached policy with prohibitions would then name
+    /// more than four party collections. A policy with permissions only is not refused: past
+    /// four party collections it grants nothing.
+    #[cfg(feature = "odrl-bridge")]
+    pub fn add_odrl_party_membership(
+        &mut self,
+        party: impl Into<String>,
+        collection: impl Into<String>,
+    ) -> Result<(), String> {
+        self.odrl.add_party_membership(party.into(), collection.into())
+    }
+
+    /// Withdraw the evidence [`PodStore::add_odrl_party_membership`] recorded. The party's
+    /// membership is then unknown again; the collection stays one.
+    #[cfg(feature = "odrl-bridge")]
+    pub fn remove_odrl_party_membership(&mut self, party: &str, collection: &str) {
+        self.odrl.remove_party_membership(party, collection);
     }
 
     /// Withdraw the `asset odrl:partOf collection` evidence recorded by
@@ -3367,7 +3387,7 @@ impl PodStore {
     /// memberships and the same attached policies. An absent edge is a no-op.
     #[cfg(feature = "odrl-bridge")]
     pub fn remove_odrl_asset_membership(&mut self, asset: &str, collection: &str) {
-        self.odrl.remove_asset_membership(asset, collection);
+        self.odrl.asset_memberships.remove(asset, collection);
     }
 
     /// Detach every attached ODRL policy and its membership evidence.

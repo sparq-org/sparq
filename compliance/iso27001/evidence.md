@@ -16,7 +16,8 @@ auditor re-runs the command and re-reads the cited file to confirm the claim.
 ## Confined unsafe surface (A.8.27 / A.8.28)
 
 Run the [MS-1 commands](../memsafety/evidence.md#ms-1--confined-unsafe-surface) to count
-crates carrying `#![forbid(unsafe_code)]` and compare them with the unsafe-site snapshot.
+crates carrying `#![forbid(unsafe_code)]` and compare them with the crates listed by
+`python3 scripts/unsafe-gate.py --check`.
 The compiler rejects new `unsafe` where the attribute applies. The
 [register](../memsafety/unsafe-register.md) documents the counted sites.
 
