@@ -358,12 +358,12 @@ pub(super) fn verify(
     pairings: &mut Pairings,
 ) -> Outcome<Digest> {
     let doc: Vec<_> = document.quads.iter().cloned().map(Triple::from).collect();
-    let hash = &config.signature_hash;
+    let hash = &config.hash;
     let scoped = match (key, disclosure) {
         (IssuerKey::P256(issuer), Some(_)) => verify_ecdsa_view(&doc, hash, proof, issuer)?,
         (IssuerKey::Bbs(issuer), Some(ph)) => {
             verify_bbs_view(&doc, hash, proof, *issuer, ph, true, pairings)?;
-            return Ok(document.commitment_hash);
+            return Ok(document.hash);
         }
         (_, None) => {
             let mandatory = mandatory(&doc, root)?;
@@ -404,7 +404,7 @@ pub(super) fn verify(
                         .map_err(|_| INVALID)?;
                     bbs::verify_with(*issuer, &expected, &messages, signature, pairings)
                         .map_err(|_| INVALID)?;
-                    return Ok(document.commitment_hash);
+                    return Ok(document.hash);
                 }
                 _ => return Err(INVALID),
             }

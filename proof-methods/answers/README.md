@@ -44,7 +44,7 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 | IRI suffix | Rust adapter | Cryptosuites | Mode and evidence |
 |---|---|---|---|
 | `noir-query:v1` | `Circuit::prepare`, `Circuit::prepare_ecdsa` | `schnorr-poseidon2-merkle-2026`, `ecdsa-rdfc-2019` (P-256) | Hidden or revealed, pinned query key and plan |
-| `risc0-authenticated-rdf:v5` | `ZkVm::new` | All seven shared V5 suites, executor-checked | Hidden, default graph only. No receipt produced for this comparison |
+| `risc0-authenticated-rdf:v6` | `ZkVm::new` | All seven shared V5 suites, executor-checked | Hidden, credential graphs and issuer graph. No receipt produced for this comparison |
 | `full-disclosure:v1` | `FullDisclosure`, `FullDisclosureMlDsa44`, `FullDisclosureEcdsa`, `FullDisclosureMerkle`, `FullDisclosureVcJwt`, `FullDisclosureEcdsaSd`, `FullDisclosureBbs` | Same as the V5 receipt method | Hidden for `bbs-2023`, revealed otherwise. All available statements |
 | `selective-disclosure:v1` | `SelectiveDisclosure`, `SelectiveDisclosureBbs` | `ecdsa-sd-2023`, `bbs-2023` (baseline) | Revealed for `ecdsa-sd-2023`, hidden for `bbs-2023`. Authenticated subset |
 | `zkrdf:v1` | `ZkRdf` | `zkrdf-bbs-sha256-v1` only | Hidden, true ASK |
@@ -52,7 +52,7 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 | `zkrdf-matches:typed-v1` | `ZkRdfTypedMatches` | `zkrdf-matches-bbs-sha256-typed-v1` | Hidden, matches with typed casts |
 | `zkrdf-matches:compact-v1` | `ZkRdfCompactMatches` | `zkrdf-matches-bbs-sha256-compact-v1` | Hidden, matches with typed casts, expressions over shown terms and one proof for all ranges |
 | `zkrdf-matches:ordered-v1` | `ZkRdfMatches` | `zkrdf-matches-bbs-sha256-ordered-v1` | Hidden, individually authenticated matches |
-| `development-replay:v5` | `ZkVm::development` | Same as the V5 receipt method | Hidden for `bbs-2023`, revealed otherwise. Native replay with public evidence, no receipt |
+| `development-replay:v6` | `ZkVm::development` | Same as the V5 receipt method | Hidden for `bbs-2023`, revealed otherwise. Native replay with public evidence, no receipt |
 | `disclosed-reevaluation:v1` | `DisclosedReevaluation` | Same as the V5 receipt method | Hidden for `bbs-2023`, revealed otherwise. Public credentials and salt, re-evaluated by the verifier |
 | `tee-attestation:v1` | `TeeAttestation::nitro`, `TeeAttestation::confidential_space` | Same as the V5 receipt method | Hidden, enclave journal and attestation, default graph only |
 
@@ -154,6 +154,11 @@ The profile takes issuer keys directly. It supports bearer credentials and
 rejects additional required checks. ASK and unordered SELECT use a restricted
 SPARQL fragment with basic patterns, joins, unions and comparisons. SELECT cells
 are RDF term strings or null. Backend admission and capacity limits also apply.
+Queries follow SPARQL 1.2: a `VERSION` must be `"1.2"`, and the
+re-evaluating methods treat the effective boolean value of an ill-typed boolean
+or number as an error. Every method refuses `MINUS` inside `EXISTS` or
+`NOT EXISTS`. The zkVM methods also refuse `EXISTS` together with `GRAPH`, and
+`GROUP_CONCAT` over a variable that may hold a blank node.
 Only the matches extension uses `Answer::Construct { nquads }`. Both `Circuit::prepare` and
 `Circuit::prepare_ecdsa` return `Rejection::UnsupportedQuery` for CONSTRUCT
 before compiling a key.
@@ -168,9 +173,9 @@ with prefix `02` or `03`.
 They merge claims into the default graph with separate blank-node scopes and
 assign each credential a fresh graph name. Only the method populates
 `vcq:verifiedIssuers` with one `vcq:verifiedIssuer` edge per graph. Full disclosure
-shares V5's salted commitment. All RDFC issuers use Appendix A for signature
-input, including literal escapes for U+FFFE and U+FFFF. Commitments keep the
-original V5 encoding. Selective disclosure commits to the sorted hashes
+shares V5's salted commitment. That commitment covers the V5 dataset mapping, so
+one made before the credential-graph dataset no longer matches. All RDFC issuers use Appendix A for the
+signature input and the commitment, including literal escapes for U+FFFE and U+FFFF. Selective disclosure commits to the sorted hashes
 of **disclosed** documents with a fresh salt. The circuit retains its own commitment.
 
 The [W3C ECDSA selective suite](https://www.w3.org/TR/vc-di-ecdsa/#test-vectors)

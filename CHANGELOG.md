@@ -9,14 +9,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **sparq-server:** a CONSTRUCT or DESCRIBE result and a Graph Store read follow the
+  `profile` of an `Accept: application/ld+json` range (`expanded`, `flattened`,
+  `compacted`, `framed`). `--jsonld-document IRI PATH` gives the contexts and frames
+  that a `Link` header may name; the server fetches none.
+- **sparq-cli:** `dump` (feature `serialize-rdf`) takes `--frame`, `--jsonld-base` and
+  `--rdf-direction`. The opt-in feature `remote-contexts` adds
+  `--allow-remote-contexts HOSTS`.
+- **sparq-py:** `expand`, `compact`, `flatten` and `frame`, and `context`, `frame` and
+  `options` for `Graph.serialize`.
+- **sparq-wasm, @sparq-org/sparq:** `SparqStore.fromStream` loads a document from the
+  chunks of a stream, `compact()` frees the space of deleted triples and unused terms,
+  and `serializeFramed` writes framed JSON-LD.
+- **sparq-jsonld:** `to_rdf::to_rdf_sink` hands each quad to a caller's `RdfSink`, and
+  `rdf_text::TripleTermNesting` checks a document that arrives in chunks.
 - **sparq-reason (N3):** a rule premise's own `@forAll` is supported in more places. Its
   atoms can be proved by separately quantified statements, its predicate can be a
   variable, `rdf:first` or `rdf:rest`, and backward rules are allowed when they conclude
   none of the premise's predicates. The refusals that remain (builtin operands, quoted
   values, scoped clauses, blank constants) are unchanged. (#6882)
 
+- **Python:** the `%%sparq` notebook magic queries a graph in the notebook or a SPARQL
+  endpoint, and `Term.n3()` returns a term in N-Triples syntax.
+
 ### Changed
 
+- **sparq-cli, sparq-server:** default builds read RDF/XML files. The streaming and external
+  loaders of `sparq-core` read it too, where they took such a file for N-Triples.
+- **sparq-cli:** `dump` exits 2 for an unknown option, and for one without an
+  effect on the chosen format. It ignored them.
 - **sparq-reason:** `MaterializedN3Graph` maintains stratified `log:notIncludes`
   incrementally: negation over derived predicates no longer runs in fallback mode, and a
   change to a negated predicate no longer rebuilds the closure. Recursive rules are
@@ -24,12 +45,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   large share of their facts. A rule that reads an unbound builtin input now runs in
   fallback mode. (#2895)
 
+- **Python:** `repr()` of a triple term is now `Term(<<( s p o )>>)` instead of the bare
+  `Term(s p o)`, and carriage returns in literals are escaped.
+
 ### Fixed
 
+- **JSON-LD output:** the base direction of a literal is written, as `@direction`.
+  Compaction no longer drops a direction that a `@language` container cannot hold, or
+  writes a relative IRI that resolves to another IRI. `rdfDirection` no longer converts a
+  literal that a value object cannot hold in full.
 - **sparq-reason:** `MaterializedN3Graph` agreed with a fresh run only for some insert
   orders when a premise joined on the subject of a `log:uri` over a literal that is not a
   plain `xsd:string`, or read a variable written inside a triple term in a builtin
   operand. (#2895)
+- **sparq-jsonld:** compaction and framing keep JSON literals as they are, also
+  arrays, `null` and those that contain framing keywords, and no longer put another
+  value under a `@json` or `@list` term that would read it differently. A term named
+  by its own IRI leaves no other spelling, so a value that its `@container` or `@json`
+  type can read differently is an error there. Framing with `compactArrays` off writes a
+  missing property as `[]`, no longer as `[["@null"]]`. Value
+  objects always get a string `@type`, and index maps of reverse properties, `@nest`
+  inside `@reverse` and empty lists under reverse terms are written so that they can be
+  read back. The whole value of a `@json` term is one JSON literal also under an
+  `@index`, `@id` or `@language` container, as the recommendation has it.
+  Expansion accepts a scalar under a term whose scoped context redefines a
+  protected term.
+- **sparq-engine-serialize:** expanded, flattened and prefix-compacted JSON-LD keep every
+  statement. List cells that are used elsewhere, or that also name a graph, are written
+  as nodes. The compacted
+  `@context` declares only the prefixes that a JSON-LD processor resolves as written.
 
 ## [0.1.10] - 2026-12-28
 

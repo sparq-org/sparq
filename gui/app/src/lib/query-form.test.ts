@@ -21,6 +21,41 @@ test("classifyQuery: forms, past PREFIX/BASE and comments", () => {
   assert.equal(classifyQuery("CLEAR ALL"), "update");
 });
 
+test("classifyQuery: keywords in IRIs, prefixes, escaped names, strings and comments do not count", () => {
+  for (const [query, form] of [
+    ["PREFIX e:<http://ex/add/>SELECT * { ?s e:p ?o }", "select"],
+    ["PREFIX select: <http://ex/>\nCONSTRUCT WHERE { ?s select:p ?o }", "construct"],
+    ["PREFIX add: <http://ex/> ASK { add:a ?p ?o }", "ask"],
+    ["# drop\rDESCRIBE <http://ex/a>", "describe"],
+    ["BASE <http://ex/clear/>PREFIX drop:<load> SELECT ?x { ?x a drop:ask }", "select"],
+    ["PREFIX select: <http://ex/> INSERT DATA { select:a select:b select:c }", "update"],
+  ]) {
+    assert.equal(classifyQuery(query), form, query);
+  }
+});
+
+test("classifyQuery: IRIs with escapes, and malformed ones in the prologue, hide their words", () => {
+  for (const iri of [
+    "http://ex/\\u00e9/add/",
+    "http://\\u0065x/drop#\\U0001F600",
+    // The engine refuses these, and should be asked by the right verb to say why.
+    "http://ex/{add}/",
+    "http://ex/ add/",
+    'http://ex/"add',
+    "http://ex/\\u00zz/add/",
+  ]) {
+    for (const prologue of [`PREFIX e: <${iri}> `, `PREFIX e:<${iri}>`, `BASE <${iri}>\n# drop\nPREFIX e: <${iri}>\n`]) {
+      assert.equal(classifyQuery(`${prologue}SELECT * { ?s ?p ?o FILTER(1 < 2 || 3 > 2) }`), "select", prologue);
+      assert.equal(classifyQuery(`${prologue}CONSTRUCT WHERE { ?s ?p ?o }`), "construct", prologue);
+      assert.equal(classifyQuery(`${prologue}ASK {}`), "ask", prologue);
+      assert.equal(classifyQuery(`${prologue}DESCRIBE e:a`), "describe", prologue);
+      assert.equal(classifyQuery(`${prologue}INSERT DATA { e:a e:b e:c }`), "update", prologue);
+      assert.equal(graphViewRefusal(`${prologue}DESCRIBE e:a`), null, prologue);
+      assert.match(graphViewRefusal(`${prologue}DROP ALL`) ?? "", /UPDATE/, prologue);
+    }
+  }
+});
+
 test("graphViewRefusal: CONSTRUCT and DESCRIBE may run", () => {
   assert.equal(graphViewRefusal("CONSTRUCT WHERE { ?s ?p ?o } LIMIT 100"), null);
   assert.equal(graphViewRefusal("DESCRIBE <http://ex/a>"), null);

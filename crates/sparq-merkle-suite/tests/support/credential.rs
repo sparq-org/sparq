@@ -86,18 +86,19 @@ pub fn input_document(
         .collect::<Vec<_>>();
     salts.resize(raw.len(), field_to_hex(&Fr::from(0u64)));
     let sk = sig::SecretKey::from_seed(19);
-    let mut config_text = String::from("<urn:proof> <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n<urn:proof> <https://w3id.org/security#verificationMethod> <urn:key:19> .\n");
-    if let Some(text) = created {
-        config_text.push_str(&format!("<urn:proof> <http://purl.org/dc/terms/created> \"{text}\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n"));
-    }
-    let metadata =
-        sparq_merkle_suite::metadata::from_configuration(&config_text, &sk.public_key()).unwrap();
-    let created_raw = metadata
-        .created
-        .as_ref()
-        .map_or_else(absent, |t| opening_at(t, 32));
-    let method_raw = opening_at(metadata.verification_method.as_ref().unwrap(), 32);
-    let message = p::signed_message(salt, count, root, &configuration, metadata.digest);
+    // Vectors also cover creation terms that issuance refuses.
+    let created = created.map(|text| {
+        Term::Literal(oxrdf::Literal::new_typed_literal(
+            text,
+            oxrdf::vocab::xsd::DATE_TIME,
+        ))
+    });
+    let method = Term::NamedNode(oxrdf::NamedNode::new_unchecked("urn:key:19"));
+    let key = sparq_merkle_suite::metadata::key_cell(&sk.public_key()).unwrap();
+    let metadata = sparq_merkle_suite::metadata::digest(created.as_ref(), &key, &method).unwrap();
+    let created_raw = created.as_ref().map_or_else(absent, |t| opening_at(t, 32));
+    let method_raw = opening_at(&method, 32);
+    let message = p::signed_message(salt, count, root, &configuration, metadata);
     let signature = sig::sign_deterministic(&sk, &message);
     assert!(sig::verify(&sk.public_key(), &message, &signature));
     let w = sig::in_circuit_witness(&sk.public_key(), &message, &signature).unwrap();
