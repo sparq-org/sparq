@@ -419,7 +419,7 @@ def spread_over(job: dict, systems, lane=None, runs_on="${{ matrix.os }}", **mor
     lane = lane or re.search(rf"'({LANE}[^']*)'", job["concurrency"]["group"])[1]
     job["strategy"] = {"matrix": {**({} if systems is None else {"os": systems}), **more}}
     job["runs-on"] = runs_on
-    job["concurrency"]["group"] = lane_group(f"'{lane}'", "store-tests", matrix=True)
+    job["concurrency"]["group"] = lane_group("windows-store.yml", f"'{lane}'", "store-tests", matrix=True)
 
 
 class RunnerLanes(unittest.TestCase):
