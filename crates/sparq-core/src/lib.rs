@@ -17591,6 +17591,8 @@ mod tests {
         .unwrap();
         let mut parent = Graph::open(&dir).unwrap();
         let (_, mut child) = parent.pop_named().expect("one named graph");
+        // Open the slot now: a first access after the swap would panic, not return an error.
+        child.try_graph().unwrap();
         let tree = std::sync::Arc::clone(&parent.tree);
         // Hold the permit, then start the writer: it blocks before its first check.
         let permit = tree.write_permit();
