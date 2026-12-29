@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Retry failed jobs only when every bad job went without a runner.
 
-The hourly post-merge job supplies the pause. Scan all conclusions together so a
-newer success or pending run displaces an old failure without a request per run.
+post-merge.yml runs this after merges and hourly. PAUSE spaces the attempts.
+Scan all conclusions together so a newer success or pending run displaces an old
+failure without a request per run.
 Use --dry-run to make exactly the same decisions without starting anything.
 """
 from __future__ import annotations
@@ -19,6 +20,7 @@ from lib.run_outcomes import job_timed_out, no_runner_took_it, stopped_from_outs
 
 ERRORS = (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError)
 BAD = ("failure", "cancelled")
+PAUSE = timedelta(minutes=30)  # GitHub may need a while to have a machine again
 
 
 def pages(path: str, key: str, first: dict) -> list[dict]:
@@ -124,6 +126,8 @@ def decide(run: dict, newest: dict, pulls: list[dict], dry_run: bool) -> str:
         raise ValueError("invalid attempt number")
     if attempt >= 4:
         return f"attempt {attempt} already reached the retry limit"
+    if datetime.now(timezone.utc) - datetime.fromisoformat(run["updated_at"]) < PAUSE:
+        return "ended a moment ago, a later scan looks at it again"
     pr = None
     if event.startswith("pull_request"):
         pr = current_pull(run, pulls)

@@ -6,7 +6,9 @@ script takes the newest run on main that gave a verdict, or that is still queued
 will give one. That run's commit is the base. The suite is due when a file that changed between
 the base and main's newest commit matches the table's paths and the table's hours have passed
 since that run started. No such change, no run: not when the hours are long past, and not when
-the suite is red. A run that hit its time limit counts as failed (main_health.run_state).
+the suite is red. Only a suite that tries new inputs in every run also starts without a change,
+after the table's `idle_hours`. A run that hit its time limit counts as failed
+(main_health.run_state).
 
 A first failure does not wait for the hours when a listed path changed, so that a fix is
 confirmed soon. A suite that failed twice in a row waits, and so does one that every change
@@ -20,10 +22,13 @@ hourly run tries again.
 Two things look past the hours and the paths:
   * a release: while the workspace version has no tag and main's newest commit is the version
     commit, every suite of the release gate (main_health.SUITES) needs a run on that commit;
-  * `--all`, for a person.
+  * `--all`, for a person. It leaves out the daily checks that no release needs: they take many
+    runner hours. docs/branch-protection.md says how to start one of those by hand.
 
-A suite is not started again on a commit where it gave a verdict. A run that was cancelled there,
-or that no runner took, is repeated once; after that a person has to start it (or use --all).
+A suite is not started again on a commit where it gave a verdict, unless `idle_hours` says so. A
+run that was cancelled there, or that no runner took, is repeated once; after that a person has to
+start it (or use --all). A person's run of a suite with `own_runs_only` does not count, so for that
+one the person re-runs the cancelled run.
 
 GitHub starts a suite on a branch, not on a commit, so a merge that lands between this script's
 checkout and its call is part of the run.
@@ -49,6 +54,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # The hourly run does not start on the minute. Without this, a suite that is a few seconds short
 # of its hours would wait another hour and lose the others it shares a commit with.
 SLACK = timedelta(minutes=10)
+DAY = 24
 
 
 def git(*argv: str) -> str:
@@ -101,10 +107,21 @@ def decide(entries: list[post_merge.Entry], runs: list[dict], head: str, now: da
            release: str | None = None, everything: bool = False) -> tuple[bool, str]:
     """(is this suite due on `head`?, why). `runs` are its runs on main, newest first."""
     here = [run for run in runs if run["head_sha"] == head]
-    if any(map(answers, here)):
-        return False, "it ran on this commit"
+    verdict = next((age for age, run in enumerate(here) if answers(run)), None)
+    by_hand = "its runs on this commit were cancelled: " + (
+        f"`gh run rerun {here[0]['id']}`" if here and any(e.own_runs_only for e in entries)
+        else "start it by hand")
+    if verdict is not None:
+        idle = [entry.idle_hours for entry in entries if entry.idle_hours is not None]
+        if not idle or any(map(unfinished, here)):
+            return False, "it ran on this commit"
+        if verdict > 1:
+            return False, by_hand
+        when = datetime.fromisoformat(here[verdict]["created_at"]) + timedelta(hours=min(idle))
+        return when - SLACK <= now, ("it ran on this commit, but every run tries new inputs; "
+                                     f"due from {when:%Y-%m-%d %H:%M} UTC")
     if len(here) > 1 and not everything:
-        return False, "its runs on this commit were cancelled: start it by hand"
+        return False, by_hand
     if everything:
         return True, "every suite was asked for"
     if release:
@@ -122,6 +139,7 @@ def decide(entries: list[post_merge.Entry], runs: list[dict], head: str, now: da
     before = next(verdicts, None) if failed(last) else None
     first_failure = before is not None and not failed(before)
     files, since = changed_files(last["head_sha"], head), last["head_sha"][:12]
+    started = datetime.fromisoformat(last["created_at"])
     due_at = []
     for entry in entries:
         if files is None:
@@ -129,11 +147,13 @@ def decide(entries: list[post_merge.Entry], runs: list[dict], head: str, now: da
         else:
             name = post_merge.matches(entry.paths, files)
             if name is None:
+                if entry.idle_hours is not None:
+                    due_at.append((started + timedelta(hours=entry.idle_hours),
+                                   "every run tries new inputs"))
                 continue
             why = f"{name!r} changed since {since}"
             if first_failure and not entry.any_change:
                 return True, f"{why}, where it failed"
-        started = datetime.fromisoformat(last["created_at"])
         due_at.append((started + timedelta(hours=entry.hours), why))
     if not due_at:
         return False, f"nothing it reads changed since {since}"
@@ -145,7 +165,8 @@ def runs_of(workflow: str) -> list[dict] | None:
     """The suite's runs on main, newest first, or None when they cannot be read."""
     for last_try in (False, True):
         try:
-            return main_health.suite_runs(workflow)
+            return [run for run in main_health.suite_runs(workflow)
+                    if post_merge.speaks_for_main(run, workflow)]
         except (main_health.Unreadable, KeyError, TypeError) as error:
             if last_try:
                 print(f"::error::{workflow}: {error}")
@@ -168,10 +189,19 @@ def start(workflow: str) -> None:
        "-f", "ref=main")
 
 
+def disabled(workflow: str) -> bool:
+    """Did somebody switch it off? `switched_off` may have failed, or have asked too early."""
+    try:
+        return main_health.rest(f"actions/workflows/{workflow}")["state"] != "active"
+    except (main_health.Unreadable, KeyError, TypeError):
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--all", action="store_true",
-                        help="start every suite without a verdict on main's newest commit")
+                        help="start every suite without a verdict on main's newest commit, "
+                             "but not the daily checks that no release needs")
     parser.add_argument("--dry-run", action="store_true", help="start nothing")
     args = parser.parse_args(argv)
     table, problems = post_merge.read_entries(post_merge.TABLE.read_text(encoding="utf-8"))
@@ -197,8 +227,10 @@ def main(argv: list[str] | None = None) -> int:
             missed.append(workflow)
             continue
         try:
+            for_release = workflow in main_health.SUITES
             due, why = decide(entries, listings[workflow], head, now,
-                              release if workflow in main_health.SUITES else None, args.all)
+                              release if for_release else None,
+                              args.all and (for_release or min(e.hours for e in entries) < DAY))
         except (main_health.Unreadable, OSError, subprocess.SubprocessError,
                 AttributeError, KeyError, TypeError, ValueError) as error:
             print(f"::error::{workflow}: cannot tell whether it is due: {error!r}")
@@ -209,6 +241,9 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 start(workflow)
             except (OSError, subprocess.SubprocessError) as error:
+                if disabled(workflow):
+                    print(f"  -     {workflow}: disabled in the repository settings")
+                    continue
                 print(f"::error::{workflow} could not be started: {error}")
                 missed.append(workflow)
     return 1 if missed else 0

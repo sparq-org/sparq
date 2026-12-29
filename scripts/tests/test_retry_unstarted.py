@@ -1,4 +1,4 @@
-"""The hourly retry job, from REST listings to the exact command it would write."""
+"""The retry job, from REST listings to the exact command it would write."""
 from __future__ import annotations
 
 import contextlib
@@ -58,7 +58,8 @@ class Rest:
                "path": ".github/workflows/tests.yml", "status": "completed", "event": "push",
                "repository": {"full_name": REPO}, "head_repository": {"full_name": REPO},
                "head_sha": SHA, "conclusion": "failure", "pull_requests": [],
-               "created_at": (NOW - timedelta(minutes=10)).isoformat(), **changes}
+               "created_at": (NOW - timedelta(minutes=50)).isoformat(),
+               "updated_at": (NOW - timedelta(minutes=31)).isoformat(), **changes}
         self.runs[number] = run
         self.jobs[number] = [job(number)]
         return run
@@ -191,6 +192,12 @@ class Retry(unittest.TestCase):
         self.assertIn("retried", self.scan(44))
         self.rest.runs[44]["run_attempt"] = 4
         self.assertIn("limit", self.scan())
+
+    def test_an_attempt_that_just_ended_is_left_for_a_later_scan(self):
+        run = self.rest.run(44, updated_at=(NOW - timedelta(minutes=29)).isoformat())
+        self.assertIn("a moment ago", self.scan())
+        run["updated_at"] = (NOW - timedelta(minutes=30)).isoformat()
+        self.scan(44)
 
     def test_mixed_verdict_timeout_stop_replacement_and_unknown_are_never_retried(self):
         self.rest.run(44)
