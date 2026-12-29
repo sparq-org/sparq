@@ -109,6 +109,9 @@ fn main() {
                             let learned = match method.declaration().disclosure {
                                 Disclosure::Credentials => "credentials",
                                 Disclosure::OnlyResult => "only R",
+                                Disclosure::ResultAndConditions => {
+                                    "R and the named data conditions"
+                                }
                                 Disclosure::Signatures => "R and signatures",
                                 Disclosure::MatchingStatements => "disclosed statements",
                                 Disclosure::MaskedStatements => "masked statements and bounds",

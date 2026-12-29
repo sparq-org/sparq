@@ -86,7 +86,7 @@ impl PodStore {
         }
         let mut graphs = Vec::new();
         for (name, graph) in std::iter::once((String::new(), self.graph()))
-            .chain(self.graph().named().iter().map(|(n, g)| (n.to_string(), g)))
+            .chain(self.graph().named().iter().map(|(n, g)| (n.to_string(), &**g)))
         {
             let scan = graph.store().scan(&[None, None, None]);
             graphs.push(format!("graph {name}"));

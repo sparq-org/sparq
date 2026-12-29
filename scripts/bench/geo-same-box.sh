@@ -292,7 +292,7 @@ if want jena-geosparql; then
     FEATURE_CORPUS="$(BENCH_GEO="$BENCH_GEO" "$ROOT/bench/geo/gen.sh" 100000 feature)"
     FEATURE_TRIPLES="$(wc -l < "$FEATURE_CORPUS")"
     log "feature-corpus=$FEATURE_CORPUS ($FEATURE_TRIPLES triples; Jena indexed-radius variant)"
-    JENA_VER="jena-fuseki-geosparql-$FUSEKI_GEO_VERSION ($(java -version 2>&1 | head -1))"
+    JENA_VER="jena-fuseki-geosparql-$FUSEKI_GEO_VERSION ($(java -version 2>&1 | sed -n '1p'))"
     JENA_JAR_SHA="$(sha256sum "$FUSEKI_GEO_JAR" | cut -d' ' -f1)"
     log "starting $ENDPOINT (in-memory dataset, corpus loaded as N-Triples; readiness cap ${FUSEKI_READY_S}s)"
     if ! start_fuseki "$CORPUS" "$FUSEKI_PORT" "$TMP/fuseki.log"; then
@@ -643,7 +643,7 @@ if [ "$GEO_GEOGRAPHICA" = 1 ]; then
       if [ "$GG_JENA_STATUS" = pending ]; then
         sb_teardown
         GG_ENDPOINT="http://127.0.0.1:$GG_FUSEKI_PORT/ds"
-        JENA_VER="jena-fuseki-geosparql-$FUSEKI_GEO_VERSION ($(java -version 2>&1 | head -1))"
+        JENA_VER="jena-fuseki-geosparql-$FUSEKI_GEO_VERSION ($(java -version 2>&1 | sed -n '1p'))"
         JENA_JAR_SHA="$(sha256sum "$FUSEKI_GEO_JAR" | cut -d' ' -f1)"
         log "starting $GG_ENDPOINT (geographica corpus; readiness cap ${FUSEKI_READY_S}s)"
         if ! start_fuseki "$GG_CORPUS" "$GG_FUSEKI_PORT" "$TMP/gg-fuseki.log"; then

@@ -398,6 +398,9 @@ pub struct LocalVocab<'dataset> {
     /// A surrounding projection or OPTIONAL also governs nested tests,
     /// even if this level has no bound captures to substitute.
     substitute_nested_exists: bool,
+    /// All descendants must respect non-repeatable calls in the enclosing query.
+    #[cfg(not(target_arch = "wasm32"))]
+    path_groups: bool,
 }
 
 impl<'dataset> LocalVocab<'dataset> {
@@ -426,6 +429,8 @@ impl<'dataset> LocalVocab<'dataset> {
             ebv_semantics: self.ebv_semantics,
             dataset: self.dataset,
             blank_nodes: self.blank_nodes.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            path_groups: self.path_groups,
             ..Self::default()
         }
     }
@@ -455,22 +460,14 @@ impl<'dataset> LocalVocab<'dataset> {
         self.ids.insert(t, id);
         id
     }
-    /// A speculative fold or SERVICE block can discard the terms it interned.
-    #[cfg(any(
-        all(not(target_arch = "wasm32"), not(feature = "vectorized")),
-        feature = "service",
-        feature = "service-local"
-    ))]
+    /// A speculative fold, path group or SERVICE block can discard the terms it interned.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "service", feature = "service-local"))]
     fn savepoint(&self) -> usize {
         self.terms.len()
     }
     /// Restore the vocabulary alongside the budget's byte savepoint. A repeated term
     /// already present at the mark did not append an entry, so it keeps its original ID.
-    #[cfg(any(
-        all(not(target_arch = "wasm32"), not(feature = "vectorized")),
-        feature = "service",
-        feature = "service-local"
-    ))]
+    #[cfg(any(not(target_arch = "wasm32"), feature = "service", feature = "service-local"))]
     fn rollback_to(&mut self, mark: usize) {
         for t in self.terms.drain(mark..) {
             self.ids.remove(&t);
@@ -664,6 +661,12 @@ use self::antijoin::*;
 /// Evaluation seeded from the keys of an already known operand.
 #[cfg(not(target_arch = "wasm32"))]
 mod restrict;
+#[cfg(not(target_arch = "wasm32"))]
+mod path_walk;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod path_group;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod path_group_tests;
 /// Set-at-a-time EXISTS.
 #[cfg(not(target_arch = "wasm32"))]
 mod exists_join;

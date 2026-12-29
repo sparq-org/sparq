@@ -698,6 +698,41 @@ successful results carrying `BridgeOutcome.refused`; they are distinct from I/O 
 The materialized view is itself just triples — *"who can read G?"* is one SPARQL
 pattern: `GRAPH <urn:sparq:auth> { ?who <https://sparq.dev/ns/auth#read> ?doc }`.
 
+## Embedding contract
+
+What an in-process caller (a Solid server that holds the pods itself) can rely on. Each
+clause is pinned by `crates/sparq-solid/tests/embedding_contract.rs`. Whether this surface
+is promised as semver-stable is the maintainer's decision and is recorded in
+[`docs/api-stability.md`](../../docs/api-stability.md), not here.
+
+1. **One named graph per document, named by the document's IRI.** Access follows the graph a
+   statement is stored in, not its subject: a readable document that describes an unreadable
+   one is readable. A statement in the default graph or in a blank-node graph belongs to no
+   document, and no session reads it through `query_as`.
+2. **Containers come from the IRI.** `https://pod.ex/a/b` is in `https://pod.ex/a/`, which is
+   in `https://pod.ex/`. A container with a stored document below it is a resource even
+   without a graph of its own. `ldp:contains` is data: no access decision reads it.
+3. **Control documents are named by suffix.** `<R>.acl` (WAC) or `<R>.acr` (ACP) governs `R`.
+   A WAC resource without one takes the `acl:default` rules of the nearest container that has
+   one. Control on `R` gives Read and Write on `<R>.acl`. It gives nothing on `<R>.acr`: under
+   ACP, ask for Control on `R` before reading or writing its control document.
+4. **Nothing is granted before `materialize_wac` / `materialize_acp` succeeds.** `accessible`
+   is empty, `query_as` returns no rows, and `decide` denies with `AclStatus::Unloaded`.
+5. **Edits go through the store.** `put_acl`, `delete_acl` and the update entry points keep
+   the answers current. After an edit through `graph_unchecked_mut` the previous answers stand
+   until the next `materialize_*` or `rematerialize_after_edit` call.
+6. **`query_as`, `accessible` and `decide` agree.** For every stored graph, `query_as` sees it
+   exactly when `accessible` lists it and `decide` allows it, in every mode. Two exceptions:
+   when no container of a resource has an ACL, `decide` denies the resource's own ACL document
+   with `AclStatus::NoAcl`, also to a session with Control on the resource; and with an
+   attached rule on part of a graph (`odrl-bridge` with `pattern-scope`, "From ODRL rules"
+   below), `query_as` answers with the part that is visible while the other two decide on the
+   whole graph.
+7. **A resource that is not stored is denied.** Ask `decide_create` on the container before
+   creating one. To delete, ask `decide_removal` on the resource and also `decide` for Write
+   on its container. Write does not imply Append in these calls: where WAC accepts either,
+   ask for both and allow if one is granted.
+
 ## Request-pipeline integration for a Solid server (incl. WAC-Allow headers) — issue #1126
 
 `examples/quickstart.rs` shows the load → `materialize_wac` → `query_as`/`accessible`
@@ -756,7 +791,14 @@ discovery; neither is itself a conformance-tested HTTP layer.
 
 - **WAC** (`.acl`) — `acl:agent` (WebID), `acl:agentClass foaf:Agent` (public) /
   `acl:AuthenticatedAgent`, `acl:agentGroup`, `acl:default` inheritance, the
-  `acl:Read/Write/Append/Control` modes.
+  `acl:Read/Write/Append/Control` modes. A group grants to its direct `vcard:hasMember`
+  values only: WAC defines no nested membership, so a member that is itself a group brings
+  none of its own members in.
+- **Other access modes are inert.** ACP leaves the set of modes open, and `Mode` is the four
+  above. A policy or authorization that names any other mode IRI grants and denies nothing
+  through it, and keeps its meaning for the four. An application that defines its own mode
+  must decide it itself, and name it outside the `acl:` and `acp:` namespaces: an `.acr` that
+  uses a term of those which the view does not evaluate is rejected as a whole.
 - **ACP** (`.acr`) — policies / matchers with the `allOf` / `anyOf` / `noneOf`
   combinators and normative **deny-overrides**. sq-3jtd.6: matchers may now
   also constrain on `acp:issuer` (the caller-asserted OIDC issuer), the third principal
@@ -843,7 +885,8 @@ What it is — and is NOT (honest scope, mirrors the module/README/`research/spa
   semantics. It is **NOT a normative-CTH pass** and makes no such claim.
 - **CTH-over-HTTP** (the Solid Conformance Test Harness / `solid/specification-tests`, which
   drives a *server* and asserts on HTTP outputs) is **out-of-scope** — this crate has no HTTP
-  surface; that belongs to a Solid server, conformance-tested *through* it.
+  surface; that belongs to a Solid server, conformance-tested *through* it. The access
+  decisions under its requests are tested here: see "Upstream Solid tests" below.
 - A **JS-reference differential oracle** (Community Solid Server / Inrupt ESS over the same
   corpus) is the credible *second* oracle but is research-open (JS-toolchain cost) and is
   **not** built here — captured as a follow-up.
@@ -920,6 +963,20 @@ ScenarioReport}`):
 - The `Expect` builder, `Decision`, and `ScenarioReport` are the same shared types as the ACP
   harness — `Expect::agent(webid)` / `Expect::anonymous()` / `Expect::pair(agent, client)`,
   `.read/.write/.append/.control(resource)`, `.is(Decision::Allow | Deny)`.
+
+## Upstream Solid tests, at the decision level
+
+`tests/conformance_solid_specification_tests.rs` asks `PodStore` for the access decision under
+each request of the Solid Community Group's WAC tests (the Karate features, and the older jest
+suite recorded as data), once as WAC and once with the ACRs the upstream harness writes for an
+ACP server. `tests/conformance_solid_acp.rs` does the same for the ACP reference
+implementation's unit tests and the ACP draft's examples; upstream has no ACP feature files.
+Sources, pinned commits and licences are in the `PROVENANCE.md` files under
+`tests/conformance/`.
+
+This is **not** a run of the Solid conformance harness: there is no server here, so status
+codes, `WWW-Authenticate` and other headers are not tested. Each runner lists the upstream
+cases it cannot answer with an access decision, with the reason and an exact count.
 
 ## Differential oracle — sq-t58w.7
 
@@ -1686,7 +1743,8 @@ graph-granular enforcement walk is reused unchanged.
   `ScopedDataset::{query, query_json, ask, view}` on the same `wrap_read`/empty-default
   path as `query_as`. It is a **snapshot**: after a write, ask for a new one. Asking is
   cheap, because replicas are cached per (graph, scope), shared between sessions, and
-  rebuilt only when that graph was written.
+  rebuilt only when that graph was written, or a document the authorization view is
+  built from (access-control and group documents).
 - `GraphScope::and(&other)` — what both scopes leave visible.
 
 **From ODRL rules (`odrl-bridge` too, issue #2730).**

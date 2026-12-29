@@ -622,6 +622,7 @@ impl ProofMethod for Reevaluation {
         };
         let (result, commitment) = evaluate(req, digest, &disclosed.dataset, *self)?;
         Ok(Evidence {
+            conditions: Vec::new(),
             result,
             commitment,
             proof: serde_json::to_vec(&disclosed).map_err(|_| Rejection::Malformed)?,

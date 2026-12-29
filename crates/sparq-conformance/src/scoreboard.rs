@@ -554,6 +554,43 @@ pub const SUITES: &[Suite] = &[
         floor_basis: "scenario",
         note: "library-level allow/deny parity over minimal per-construct ACP ACR scenarios",
     },
+    // Issue #5581: the upstream Solid test material at the decision level. The floors are
+    // exact counts of the cases an access decision can answer; each runner also asserts the
+    // exact count, with a reason, of the cases that need an HTTP server.
+    Suite {
+        label: "Solid WAC upstream tests",
+        family: "Solid WAC",
+        runner: Runner::CrateTest {
+            krate: "sparq-solid",
+            target: "conformance_solid_specification_tests",
+        },
+        ci_job: "solid-conformance",
+        ratchet_floor: sparq_conformance_floors::solid::UPSTREAM_WAC_FLOOR,
+        floor_basis: "case",
+        note: "access decisions under the requests of the upstream Solid WAC suites; not an \
+               HTTP conformance run",
+    },
+    Suite {
+        label: "Solid WAC upstream tests, as ACP",
+        family: "Solid ACP",
+        runner: Runner::CrateTest {
+            krate: "sparq-solid",
+            target: "conformance_solid_specification_tests",
+        },
+        ci_job: "solid-conformance",
+        ratchet_floor: sparq_conformance_floors::solid::UPSTREAM_WAC_AS_ACP_FLOOR,
+        floor_basis: "case",
+        note: "the same requests against the ACRs the upstream harness writes for an ACP server",
+    },
+    Suite {
+        label: "Solid ACP upstream examples",
+        family: "Solid ACP",
+        runner: Runner::CrateTest { krate: "sparq-solid", target: "conformance_solid_acp" },
+        ci_job: "solid-conformance",
+        ratchet_floor: sparq_conformance_floors::solid::UPSTREAM_ACP_FLOOR,
+        floor_basis: "case",
+        note: "the reference implementation's unit tests and the ACP draft's examples",
+    },
     // sq-t58w.8 — the Solid WAC + ACP DIFFERENTIAL ORACLE (harness landed
     // under sq-t58w.7, `crates/sparq-solid/tests/differential_oracle.rs`). It runs the
     // SAME shared parity corpus through THREE independent deciders (the engine, a

@@ -107,7 +107,7 @@ apt-get install -y -qq build-essential pkg-config git curl jq unzip bc \
   python3 python3-pip python3-venv openjdk-21-jdk-headless || step "WARN: apt install returned non-zero"
 export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-21-openjdk-amd64}"
 export PATH="$JAVA_HOME/bin:$PATH"
-java -version 2>&1 | head -2 >&2 || step "WARN: java not runnable — Anserini column will degrade honestly"
+java -version 2>&1 | sed -n '1,2p' >&2 || step "WARN: java not runnable — Anserini column will degrade honestly"
 
 # ---- 1. the heavy pip provisioning (venv: pyserini + beir) ---------------------------
 step "pip provision: venv + pyserini${PYSERINI_PIN} + beir${BEIR_PIN}"

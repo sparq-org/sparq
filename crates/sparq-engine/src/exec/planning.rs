@@ -195,6 +195,12 @@ fn estimate_flat(
 
 #[cfg(feature = "explain-json")]
 fn estimate_binary(graph: &Graph, prepared: &[Prepared]) -> f64 {
+    estimate_block(graph, prepared).0
+}
+
+/// A path group needs both the estimated output and the distinct keys of a block.
+#[cfg(any(feature = "explain-json", not(target_arch = "wasm32")))]
+pub(super) fn estimate_block(graph: &Graph, prepared: &[Prepared]) -> (f64, FxHashMap<Variable, f64>) {
     let mut cs_ctx = CsCtx::new(prepared);
     let seed = goo_seed(prepared);
     let mut cur_card = prepared[seed].est as f64;
@@ -210,7 +216,7 @@ fn estimate_binary(graph: &Graph, prepared: &[Prepared]) -> f64 {
         cs_ctx.note_done(i);
         record_pattern_ndv(graph, prepared, i, cur_card, &mut var_ndv, &cs_ctx);
     }
-    cur_card.max(0.0)
+    (cur_card.max(0.0), var_ndv)
 }
 
 /// GOO seed choice: the pattern with the smallest single-pattern cardinality.
