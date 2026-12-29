@@ -245,11 +245,20 @@ class GraphCoverage(unittest.TestCase):
         env = {**gate.os.environ, "CARGO_NET_OFFLINE": "true"}
         subprocess.run(["cargo", "generate-lockfile", "--manifest-path", str(self.root / manifest)],
                        check=True, capture_output=True, env=env)
-        check = lambda: subprocess.run(gate.command("locks", manifest, self.root), cwd=self.root,
-                                       capture_output=True, env=env).returncode
-        self.assertEqual(check(), 0)
+        def check():
+            out = io.StringIO()
+            with patch.multiple(gate, MANIFESTS=(manifest,), STANDALONE=(), NATIVE_COMPOSITION=manifest), \
+                    patch.dict(gate.os.environ, env), contextlib.redirect_stdout(out):
+                return gate.run_graphs("locks", self.root), out.getvalue()
+        self.assertEqual(check()[0], 0)
         package("used", 'extra = { path = "../extra" }\n')
-        self.assertNotEqual(check(), 0)
+        code, out = check()
+        self.assertEqual(code, 1)
+        self.assertIn("::error file=detached/Cargo.lock::This lock is out of date", out)
+        # Not found offline: Cargo failed, but that says nothing about the lock.
+        package("used", 'no-such-crate-here = "1"\n')
+        with patch.dict(gate.os.environ, {"CARGO_HOME": str(self.root / "empty")}):
+            self.assertEqual(check()[0], 2)
 
     def test_a_lock_that_cargo_refuses_fails_the_run_and_is_named(self):
         for manifest in (*gate.STANDALONE, gate.NATIVE_COMPOSITION):
@@ -257,13 +266,19 @@ class GraphCoverage(unittest.TestCase):
             (self.root / manifest).write_text("[workspace]\n")
             (self.root / manifest.with_name("Cargo.lock")).write_text("version = 4\n")
 
-        def refuse_one(args, **kwargs):
-            return SimpleNamespace(returncode=101 if "proof-methods/Cargo.toml" in args else 0)
-        out = io.StringIO()
-        with patch.object(gate.subprocess, "run", side_effect=refuse_one), contextlib.redirect_stdout(out):
-            self.assertEqual(gate.run_graphs("locks", self.root), 1)
-        self.assertEqual(out.getvalue().count("::error"), 1)
-        self.assertIn("::error file=proof-methods/Cargo.lock::", out.getvalue())
+        stale = "error: cannot update the lock file x because --locked was passed to prevent this\n"
+        for reasons, code in [({"proof-methods": stale}, 1), ({"proof-methods": "error: no network\n"}, 2),
+                              ({"proof-methods": stale, "bench/ac": "error: no network\n"}, 2),
+                              ({"proof-methods": "error: no network\n", "bench/ac": stale}, 2)]:
+            def refuse(args, **kwargs):
+                folder = str(Path(args[args.index("--manifest-path") + 1]).parent)
+                return SimpleNamespace(returncode=101 if folder in reasons else 0, stderr=reasons.get(folder, ""))
+            out = io.StringIO()
+            with self.subTest(reasons=reasons), patch.object(gate.subprocess, "run", side_effect=refuse), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(gate.run_graphs("locks", self.root), code)
+                self.assertEqual(out.getvalue().count("::error"), len(reasons))
+                self.assertIn("::error file=proof-methods/Cargo.lock::", out.getvalue())
 
 
 if __name__ == "__main__":

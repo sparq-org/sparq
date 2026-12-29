@@ -136,7 +136,9 @@ def sbom_paths(root: Path) -> list[Path]:
 
 
 def run_graphs(action: str, root: Path = ROOT) -> int:
-    failed = False
+    """0: every graph passed. 1: one did not. `locks` answers 1 only when Cargo refused a lock
+    that no longer fits, and 2 for any other failure, such as an index it could not reach."""
+    failed = 0
     manifests = MANIFESTS
     if action in ("watch-advisories", "locks"):
         manifests += STANDALONE
@@ -153,20 +155,24 @@ def run_graphs(action: str, root: Path = ROOT) -> int:
                 # cyclonedx has no --locked switch. Fetch first, disable its network,
                 # and reject any lockfile change rather than publishing a new graph.
                 env["CARGO_NET_OFFLINE"] = "true"
-            result = subprocess.run(command(action, manifest, root), cwd=root, env=env, check=False)
+            result = subprocess.run(command(action, manifest, root), cwd=root, env=env, check=False,
+                                    stderr=subprocess.PIPE if action == "locks" else None, text=True)
             if result.returncode != 0:
-                failed = True
+                stale = True
                 if action == "locks":
-                    print(f"::error file={lock.relative_to(root)}::Cargo did not accept this lock (its reason "
-                          "is above). If the lock is out of date, run "
-                          f"`cargo metadata --format-version 1 --manifest-path {manifest} > /dev/null` "
-                          "and commit it", flush=True)
+                    print(result.stderr, end="", flush=True)
+                    stale = "cannot update the lock file" in result.stderr
+                    advice = ("This lock is out of date. Run "
+                              f"`cargo metadata --format-version 1 --manifest-path {manifest} > /dev/null` "
+                              "and commit it" if stale else "Cargo could not check this lock (its reason is above)")
+                    print(f"::error file={lock.relative_to(root)}::{advice}", flush=True)
+                failed = max(failed, 1 if stale else 2)
             if lock.read_bytes() != before:
                 raise ValueError(f"dependency operation changed {lock.relative_to(root)}")
         except (OSError, ValueError) as error:
             print(f"ERROR: {error}", file=sys.stderr)
-            failed = True
-    return int(failed)
+            failed = 2 if action == "locks" else max(failed, 1)
+    return failed
 
 
 def main() -> int:
