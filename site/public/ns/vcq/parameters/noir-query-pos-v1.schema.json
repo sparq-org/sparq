@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://w3id.org/sparq/vcq/parameters/noir-query-pos-v1.schema.json",
   "title": "Parameters of urn:sparq:vcq:method:noir-query-pos:v1",
-  "$comment": "CIRC-34: no configuration is registered, so Supports refuses every entry. This schema states the form of an entry only. CIRC-38: openingProfile fixes how Compile Plan opens scans. CIRC-9: each credentialQuadBounds value is at most bounds.quadsPerCredential. CIRC-9: tableRowBounds has one value per node of the plan. CIRC-9: envelopeFeatures is the sum of the values of the checks that the request asks for. CIRC-8: generator names the release that generated the circuit. VCQ-DOC-8: planHash is a base64url multibase string of 32 bytes.",
+  "$comment": "CIRC-34: no configuration is registered, so Supports refuses every entry. This schema states the form of an entry only. CIRC-38: openingProfile fixes how Compile Plan opens scans. CIRC-9: each credentialQuadBounds value is at most bounds.quadsPerCredential. PLAN-38: tableRowBounds has one value per node of the plan. CIRC-9: envelopeFeatures is the sum of the values of the checks that the request asks for. CIRC-48: generator names the release that generates the circuit by repository URL and commit. VCQ-DOC-8: planHash is a base64url multibase string of 32 bytes.",
   "type": "object",
   "required": [
     "inputSuite",
@@ -31,8 +31,7 @@
     },
     "generator": {
       "type": "string",
-      "maxLength": 40,
-      "pattern": "^[0-9a-f]{40}$"
+      "pattern": "^https://[A-Za-z0-9.:\\[\\]-]+(/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*)?#([0-9a-f]{40}|[0-9a-f]{64})$"
     },
     "planHash": {
       "type": "string",
@@ -52,12 +51,12 @@
         "quadsPerCredential": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 64
+          "maximum": 256
         },
         "rowsPerTable": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 32
+          "maximum": 64
         },
         "openedRun": {
           "type": "integer",
@@ -73,7 +72,7 @@
       "items": {
         "type": "integer",
         "minimum": 1,
-        "maximum": 64
+        "maximum": 256
       }
     },
     "tableRowBounds": {
@@ -81,7 +80,7 @@
       "minItems": 1,
       "maxItems": 256,
       "items": {
-        "enum": [2, 4, 8, 16, 32]
+        "enum": [2, 4, 8, 16, 32, 64]
       }
     },
     "openingProfile": {
@@ -180,6 +179,30 @@
           "credentialQuadBounds": {
             "minItems": 4,
             "maxItems": 4
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "bounds": {
+            "required": ["rowsPerTable"],
+            "properties": {
+              "rowsPerTable": {
+                "maximum": 63
+              }
+            }
+          }
+        },
+        "required": ["bounds"]
+      },
+      "then": {
+        "properties": {
+          "tableRowBounds": {
+            "items": {
+              "maximum": 63
+            }
           }
         }
       }

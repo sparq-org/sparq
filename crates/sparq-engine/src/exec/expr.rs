@@ -7,6 +7,10 @@ use super::*;
 /// skipped; otherwise the scalar row path (`apply_filter_scalar`) runs verbatim. When the
 /// feature is OFF this compiles to exactly the scalar body — byte-identical, zero overhead.
 pub(super) fn apply_filter(graph: &Graph, local: &LocalVocab, b: &mut Bindings, expr: &Expression) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if exists_join::try_filter(graph, local, b, expr)? {
+        return Ok(());
+    }
     // (sq-pntvh.5, M4 Phase 5 / sq-y5ew5, M4 hybrid tri-mask) Dispatcher-gated
     // columnar residual-FILTER seam (Seam A): the `columnar_filter` helper runs through the
     // shared `vec_dispatch` eligibility gate (VEC_MIN_BATCH threshold, I2/I3 checks) and
