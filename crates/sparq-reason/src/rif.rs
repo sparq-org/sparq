@@ -35,14 +35,21 @@
 //!
 //! # Builtins and lists
 //!
-//! A builtin step resolves only its own variables into N3 terms. The N3
-//! matcher supplies comparisons, functions, list membership, unification
-//! and term-size checks. Intermediate lists have evaluation-local ids.
+//! The first round follows premise order. Later rounds start with each
+//! pattern in turn bound to the previous round's new facts. This can turn
+//! a function output into a value check. Rules that can also read stored
+//! list cells keep premise order and read the full store each round.
+//! Documents containing a transitivity rule use the N3 chainer's path
+//! evaluation, which extends paths through generating edges.
+//!
+//! The N3 matcher supplies comparisons, functions, list membership,
+//! unification and term-size checks. Trailing builtins share temporary
+//! results directly. Lists passed between steps have evaluation-local ids.
 //! Stored lists and structural patterns use the term chainer directly,
 //! including shared RDF cells on output. The same path preserves the N3
 //! meaning of reserved predicates in frames and empty conclusions. Names
-//! that can change N3 tokenization (such as IRI escapes) and lists past
-//! the parser's nesting limit use the original source path.
+//! that can change N3 tokenization (including IRIs beginning with `=`) and
+//! lists past the parser's nesting limit use the original source path.
 
 use crate::n3::bounded::{self, Truncation};
 use crate::n3::kernel::{
@@ -819,7 +826,7 @@ impl Document {
         })?;
         Ok(if lexical {
             Lowered::Source
-        } else if structural {
+        } else if structural || parsed.rules.iter().any(n3::transitive_rule) {
             Lowered::Structural(parsed)
         } else {
             Lowered::Kernel(parsed)
@@ -836,7 +843,10 @@ enum Lowered {
 // Validation checks bindings. A name that changes tokenization still needs
 // the lexer. In N3 the rdf:nil IRI denotes the empty list.
 fn normalize(t: &mut N3Term, depth: usize) -> bool {
-    let iri = |i: &str| !i.contains(|c: char| c <= ' ' || r#"<>"{}|^\`"#.contains(c));
+    // In predicate position the lexer recognizes `<=` before an IRI.
+    let iri = |i: &str| {
+        !i.starts_with('=') && !i.contains(|c: char| c <= ' ' || r#"<>"{}|^\`"#.contains(c))
+    };
     match t {
         N3Term::Iri(i) if i == parser::RDF_NIL => {
             *t = N3Term::List(Vec::new());
@@ -865,7 +875,8 @@ fn evaluate(
     for f in &parsed.facts {
         store.insert(f.each_ref().map(|t| terms.intern(t)));
     }
-    let mut compiled = Vec::with_capacity(parsed.rules.len());
+    let mut initial = Vec::with_capacity(parsed.rules.len());
+    let mut later = Vec::new();
     let mut syms = Vec::new();
     let mut triple = |atom: &[N3Term; 3], ctx: &mut RuleCtx| {
         atom.each_ref().map(|t| match t {
@@ -878,39 +889,63 @@ fn evaluate(
         })
     };
     for rule in &parsed.rules {
-        let mut ctx = RuleCtx::default();
-        let mut steps = Vec::new();
-        let mut join_steps = Vec::new();
-        let mut needs_full = false;
-        for pat in &rule.premise {
-            if n3::is_join_atom(pat) {
-                join_steps.push(steps.len());
-                let mut pattern = PatternStep::new(triple(pat, &mut ctx), &mut ctx.bound);
-                if n3::reads_outside_joins(pat) {
-                    pattern.virtual_list = Some(TermStep::new(pat.clone(), &mut ctx));
-                    needs_full = true;
+        let needs_full = rule.premise.iter().any(n3::reads_outside_joins);
+        let prefix = rule
+            .premise
+            .iter()
+            .rposition(n3::is_join_atom)
+            .map_or(0, |i| i + 1);
+        let (patterns, tail) = rule.premise.split_at(prefix);
+        // A delta seed can bind a function's output before the function
+        // runs. The term matcher then checks its value instead of binding it.
+        let mut plan = |seed: Option<usize>| {
+            let mut ctx = RuleCtx::default();
+            let mut steps = Vec::with_capacity(rule.premise.len());
+            let rest = (0..patterns.len()).filter(|&i| Some(i) != seed);
+            for i in seed.into_iter().chain(rest) {
+                let pat = &patterns[i];
+                if n3::is_join_atom(pat) {
+                    let mut pattern = PatternStep::new(triple(pat, &mut ctx), &mut ctx.bound);
+                    if n3::reads_outside_joins(pat) {
+                        pattern.virtual_list = Some(TermStep::new(pat.clone(), &mut ctx));
+                    }
+                    steps.push(Step::Pattern(pattern));
+                } else {
+                    steps.push(Step::Builtin(TermStep::new(pat.clone(), &mut ctx)));
                 }
-                steps.push(Step::Pattern(pattern));
-            } else {
-                steps.push(Step::Builtin(TermStep::new(pat.clone(), &mut ctx)));
+            }
+            let conclusion = rule
+                .conclusion
+                .iter()
+                .map(|t| triple(t, &mut ctx))
+                .collect();
+            if !tail.is_empty() {
+                steps.push(Step::Builtin(TermStep::tail(tail, &ctx)));
+            }
+            CompiledRule {
+                steps,
+                join_steps: if seed.is_some() { vec![0] } else { Vec::new() },
+                conclusion,
+                n_slots: ctx.n_slots,
+                needs_full,
+            }
+        };
+        let first = plan(None);
+        if needs_full {
+            later.push(first.clone());
+        } else {
+            for (i, step) in first.steps.iter().enumerate() {
+                if matches!(step, Step::Pattern(_)) {
+                    later.push(plan(Some(i)));
+                }
             }
         }
-        let conclusion = rule
-            .conclusion
-            .iter()
-            .map(|t| triple(t, &mut ctx))
-            .collect();
-        compiled.push(CompiledRule {
-            steps,
-            join_steps,
-            conclusion,
-            n_slots: ctx.n_slots,
-            needs_full,
-        });
+        initial.push(first);
     }
     let mut kernel = Kernel::new(&syms, run);
     kernel.terms = Some(&mut terms);
-    match kernel.run_stratum(dict, &mut store, compiled.iter())? {
+    let rules = |delta| if delta { later.iter() } else { initial.iter() };
+    match kernel.run_rounds(dict, &mut store, rules)? {
         StratumEnd::Closed => terms.finish(dict, &store),
         StratumEnd::ListFact => n3::structural_closure(dict, parsed, run),
     }
@@ -1345,6 +1380,40 @@ mod tests {
             OxT::Literal(l) => l.value().to_string(),
             other => other.to_string(),
         })
+    }
+
+    #[test]
+    fn indexed_pattern_respects_the_join_budget() {
+        let edge = |obj, val| Atom::Frame {
+            obj,
+            pred: iri("urn:e"),
+            val,
+        };
+        let mut doc = Document::new();
+        doc.push(Rule::fact(edge(iri("urn:a"), iri("urn:b"))));
+        doc.push(Rule::fact(edge(iri("urn:b"), iri("urn:c"))));
+        doc.push(Rule::implies(
+            vec![Atom::Member {
+                obj: var("z"),
+                class: iri("urn:End"),
+            }],
+            // No third edge. Only the intermediate rows can spend the budget.
+            vec![
+                edge(iri("urn:a"), var("y")),
+                edge(var("y"), var("z")),
+                edge(var("z"), var("w")),
+            ],
+        ));
+        let Lowered::Kernel(parsed) = doc.lower().unwrap() else {
+            panic!("expected indexed joins");
+        };
+        let limits = crate::ClosureLimits {
+            max_join_rows: 1,
+            ..Default::default()
+        };
+        let run = Truncation::top_level_with(limits);
+        let error = evaluate(&mut Dict::new(), parsed, &run).unwrap_err();
+        assert!(error.contains("max_join_rows"), "{error}");
     }
 
     #[test]

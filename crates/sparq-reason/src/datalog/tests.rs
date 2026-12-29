@@ -2387,7 +2387,7 @@ fn aggregate_table_wider_than_a_triple() {
 
 #[test]
 fn negation_projects_before_multiplying_witnesses() {
-    use crate::n3::kernel::JOINED_ROWS;
+    use crate::n3::kernel::{CANDIDATES, JOINED_ROWS};
     let mut d = Dict::new();
     let [p, q, s, t, hub] = ["p", "q", "s", "t", "hub"].map(|v| iri(&mut d, v));
     let mut facts = Vec::new();
@@ -2397,23 +2397,54 @@ fn negation_projects_before_multiplying_witnesses() {
         let b = iri(&mut d, &format!("b{i}"));
         facts.extend([[x, p, hub], [x, q, b], [hub, s, b], [b, t, x]]);
     }
-    // All seeds have witnesses. One round suffices, including n positive rows.
-    for (group, witnesses) in [
+    // Each distinct outer key finds a witness on its first path.
+    for (group, visits) in [
         ("[?a, ex:q, ?b]", 1),
         ("[?x, ex:q, ?b]", n),
         ("[?y, ex:s, ?b]", 1),
         ("[?x, ex:q, ?b], [?c, ex:q, ?d]", 2 * n),
         // Start at the bound end of the chain.
         ("[?b, ex:t, ?a], [?x, ex:q, ?b]", 2 * n),
-        // The n distinct values of ?a die before the third join.
-        ("[?y, ex:s, ?a], [?a, ex:t, ?b], [?y, ex:s, ?c]", 2 * n + 1),
+        ("[?y, ex:s, ?a], [?a, ex:t, ?b], [?y, ex:s, ?c]", 3),
+        // A disconnected component and a connected chain through a hub.
+        ("[?x, ex:q, ?z], [?b, ex:q, ?c], [?c, ex:t, ?e]", 3 * n),
+        ("[?x, ex:p, ?h], [?b, ex:p, ?h], [?b, ex:q, ?e]", 3 * n),
     ] {
         let src = format!("{P}[?x, ex:r, ?x] :- [?x, ex:p, ?y], NOT {{ {group} }} .");
         let program = parse_program(&mut d, &src).unwrap();
         JOINED_ROWS.set(0);
+        CANDIDATES.set(0);
         let closure = eval(&mut d, &facts, &program).unwrap();
         assert_eq!(closure, facts, "{group}");
-        assert_eq!(JOINED_ROWS.get(), n + witnesses, "{group}");
+        assert_eq!(CANDIDATES.get(), visits, "{group}");
+        assert_eq!(JOINED_ROWS.get(), n, "only the positive join for {group}");
+    }
+}
+
+#[test]
+fn negation_stops_at_the_first_witness_each_round() {
+    use crate::n3::kernel::CANDIDATES;
+    let mut d = Dict::new();
+    let [e, r, big, bad] = ["e", "r", "big", "bad"].map(|s| iri(&mut d, s));
+    let src = format!(
+        "{P}[?x, ex:r, ?z] :- [?x, ex:r, ?y], [?y, ex:e, ?z] .
+         [ex:bad, ex:r, ex:bad] :- [?x, ex:r, ?y], NOT [?a, ex:big, ?b] ."
+    );
+    let program = parse_program(&mut d, &src).unwrap();
+    let strata = stratify(&d, &program).unwrap();
+    let nodes: Vec<_> = (0..32).map(|i| iri(&mut d, &format!("n{i}"))).collect();
+    let mut facts = vec![[nodes[0], r, nodes[0]]];
+    facts.extend(nodes.windows(2).map(|w| [w[0], e, w[1]]));
+    for present in [false, true] {
+        if present {
+            facts.extend(nodes.iter().map(|&x| [x, big, x]));
+        }
+        let expected = oracle::eval_naive(&mut d, &facts, &program, &strata);
+        CANDIDATES.set(0);
+        let actual = eval(&mut d, &facts, &program).unwrap();
+        assert_eq!(actual.contains(&[bad, r, bad]), !present);
+        assert_eq!(FxHashSet::from_iter(actual), expected);
+        assert_eq!(CANDIDATES.get(), if present { nodes.len() } else { 0 });
     }
 }
 
@@ -2442,6 +2473,14 @@ fn negation_truth_tables_match_substitution() {
         ("[?y, ex:s, ?v]", 0b1010),
         ("[?x, ex:q, ?v], [?a, ex:q, ?b]", 0b1000),
         ("[?x, ex:q, ?v], [?a, ex:missing, ?b]", 0b1111),
+        ("[?x, ex:q, ?z], [?b, ex:s, ?c], [?c, ex:q, ?e]", 0b1000),
+        ("[?x, ex:q, ?z], [?b, ex:p, ?c], [?c, ex:q, ?e]", 0b1111),
+        (
+            "[?x, ex:q, ?z], [?b, ex:q, ?c], [?c, ex:missing, ?e]",
+            0b1111,
+        ),
+        ("[?x, ex:q, ?h], [?b, ex:s, ?h], [?b, ex:q, ?e]", 0b1100),
+        ("[?x, ex:q, ?h], [?b, ex:s, ?h], [?b, ex:p, ?e]", 0b1100),
         ("[?u, ex:s, ?u]", 0b1111),
         ("[?u, ex:q, ?u]", 0),
         ("[?x, ex:q, ?v], [?v, ex:s, ?w]", 0b1100),

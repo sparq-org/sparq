@@ -1876,6 +1876,16 @@ fn materialize_n3<K: KeyMode>(
     mode: StepMode,
 ) -> Result<N3ProofRun, String> {
     let parsed = bounded::parse_n3(src, "", truncated)?;
+    materialize_parsed::<K>(dict, parsed, cycles, truncated, mode)
+}
+
+fn materialize_parsed<K: KeyMode>(
+    dict: &mut Dict,
+    parsed: parser::Parsed,
+    cycles: NegationCycles,
+    truncated: &Truncation,
+    mode: StepMode,
+) -> Result<N3ProofRun, String> {
     // Borrow only distinct assertions. On a repeat, let the index consume the
     // original sequence and drop duplicates before list expansion and interning.
     if parsed.rules.is_empty() && parsed.backward_rules.is_empty() {
@@ -1910,17 +1920,21 @@ fn materialize_n3<K: KeyMode>(
     intern_closure::<K>(dict, &facts, &steps)
 }
 
-/// Structural facts need the term chainer and its shared list expansion.
+/// Reuse the chainer's generator-edge plans, including in mixed programs.
+#[cfg(feature = "rif-core")]
+pub(crate) fn transitive_rule(rule: &Rule) -> bool {
+    Composition::recursive(rule).is_some_and(|chain| chain.transitive())
+}
+
+/// Use the same fast paths and structural matching as parsed N3.
 #[cfg(feature = "rif-core")]
 pub(crate) fn structural_closure(
     dict: &mut Dict,
     parsed: parser::Parsed,
     run: &Truncation,
 ) -> Result<Vec<[Id; 3]>, String> {
-    let (facts, steps, _) =
-        run_closure(parsed, None, None, run, StepMode::None, NegationCycles::Reject, None)?
-            .top_level();
-    Ok(intern_closure::<NoKeys>(dict, &facts, &steps)?.closure)
+    materialize_parsed::<NoKeys>(dict, parsed, NegationCycles::Reject, run, StepMode::None)
+        .map(|result| result.closure)
 }
 
 // The scheduler scans this map to append new generators. Borrowed

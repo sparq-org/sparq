@@ -12,7 +12,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{is_inline, TermParts};
 use sparq_core::dict::{Dict, Id};
 use sparq_substrate::join::{self as sjoin, JoinKeys};
+#[cfg(any(feature = "datalog", feature = "rif-core"))]
+use sparq_substrate::rows::Posting;
 use sparq_substrate::rows::{Row, NO_ID};
+#[cfg(any(feature = "datalog", feature = "rif-core"))]
+use std::cell::{OnceCell, Ref, RefCell};
 #[cfg(feature = "rif-core")]
 use std::rc::Rc;
 
@@ -111,22 +115,34 @@ impl PatternStep {
     }
 }
 
-/// Datalog needs only the existence of a witness for each correlated binding.
-/// Compiled N3 charges every intermediate row and keeps its original plan.
+#[cfg(any(feature = "datalog", feature = "rif-core"))]
+impl PatternStep {
+    fn bound(&self, syms: &[Id], row: &Row) -> [Option<Id>; 3] {
+        let mut bound = self.consts.map(|k| k.map(|i| syms[i as usize]));
+        for &(slot, col) in &self.layout.keys.key_cols {
+            bound[col] = Some(row[slot]);
+        }
+        bound
+    }
+
+    fn bind(&self, row: &mut Row, fact: &[Id; 3]) -> bool {
+        // Overwrite the previous witness before checking repeated variables.
+        for &(slot, col) in &self.layout.new_writes {
+            row[slot] = fact[col];
+        }
+        self.layout
+            .new_writes
+            .iter()
+            .all(|&(slot, col)| row[slot] == fact[col])
+    }
+}
+
+/// Only the outer slots read by the group affect whether a witness exists.
 #[cfg(feature = "datalog")]
 #[derive(Clone, Debug)]
 pub(crate) struct NotGroup {
     outer: Vec<usize>,
-    pats: Vec<NotPattern>,
-}
-
-#[cfg(feature = "datalog")]
-#[derive(Clone, Debug)]
-struct NotPattern {
-    scan: PatternStep,
-    equal: Vec<(usize, usize)>,
-    keep: [bool; 3],
-    retire: Vec<usize>,
+    pats: Vec<PatternStep>,
 }
 
 #[cfg(feature = "datalog")]
@@ -134,6 +150,7 @@ impl NotGroup {
     pub(crate) fn new(mut atoms: Vec<[CTerm; 3]>, outer: &FxHashSet<u32>) -> Self {
         let mut bound = outer.clone();
         let mut pats = Vec::with_capacity(atoms.len());
+        let mut keys = FxHashSet::default();
         while !atoms.is_empty() {
             // Follow a bound variable before starting a disconnected component.
             let next = atoms
@@ -143,41 +160,40 @@ impl NotGroup {
                         .any(|t| matches!(t, CTerm::Var(v) if bound.contains(v)))
                 })
                 .unwrap_or(0);
-            let terms = atoms.remove(next);
-            let mut equal = Vec::new();
-            for (i, t) in terms.iter().enumerate() {
-                if let Some(j) = terms[..i].iter().position(|other| other == t) {
-                    equal.push((i, j));
+            let pat = PatternStep::new(atoms.remove(next), &mut bound);
+            for &(v, _) in &pat.layout.keys.key_cols {
+                if outer.contains(&(v as u32)) {
+                    keys.insert(v);
                 }
             }
-            pats.push(NotPattern {
-                scan: PatternStep::new(terms, &mut bound),
-                equal,
-                keep: [false; 3],
-                retire: Vec::new(),
-            });
-        }
-
-        // Walk backwards. A local slot dies at its last read. At the
-        // start only the outer slots read by this group are live.
-        let mut live = FxHashSet::default();
-        for p in pats.iter_mut().rev() {
-            let layout = &mut p.scan.layout;
-            layout.new_writes.retain(|&(v, i)| {
-                p.keep[i] = live.remove(&v);
-                p.keep[i]
-            });
-            for &(v, i) in &layout.keys.key_cols {
-                p.keep[i] = true;
-                if live.insert(v) && !outer.contains(&(v as u32)) {
-                    p.retire.push(v);
-                }
-            }
+            pats.push(pat);
         }
         Self {
-            outer: live.into_iter().collect(),
+            outer: keys.into_iter().collect(),
             pats,
         }
+    }
+
+    fn witness(&self, store: &FactStore, syms: &[Id], mut row: Row) -> bool {
+        // One cursor per atom. No relation of partial witnesses, even for
+        // a disconnected group, and no call stack proportional to its depth.
+        let mut path = Vec::with_capacity(self.pats.len());
+        let mut depth = 0;
+        while let Some(pat) = self.pats.get(depth) {
+            if depth == path.len() {
+                path.push(store.probe(pat.bound(syms, &row)));
+            }
+            if path[depth].any(|fact| pat.bind(&mut row, fact)) {
+                depth += 1;
+            } else {
+                path.pop();
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+        }
+        true
     }
 }
 
@@ -194,7 +210,7 @@ pub(crate) enum Output {
 pub(crate) enum Step {
     /// A join atom over the fact store (semi-naive delta restriction applies here).
     Pattern(PatternStep),
-    /// Resolve just this atom's variables in the N3 term model.
+    /// Evaluate builtins in the N3 term model.
     #[cfg(feature = "rif-core")]
     Builtin(Box<TermStep>),
     #[cfg(feature = "datalog")]
@@ -280,21 +296,93 @@ pub(crate) fn triple_components(dict: &Dict, id: Id) -> Option<[Id; 3]> {
 // Id-level evaluation
 // ---------------------------------------------------------------------------
 
+#[cfg(any(feature = "datalog", feature = "rif-core"))]
+#[derive(Default)]
+struct Column {
+    indexed: usize,
+    positions: FxHashMap<Id, Posting>,
+}
+
+#[derive(Default)]
+struct Bucket {
+    rows: Vec<[Id; 3]>,
+    #[cfg(any(feature = "datalog", feature = "rif-core"))]
+    columns: [OnceCell<Box<RefCell<Column>>>; 2],
+}
+
+#[cfg(any(feature = "datalog", feature = "rif-core"))]
+impl Bucket {
+    fn positions(&self, col: usize, id: Id) -> Ref<'_, [usize]> {
+        let column = self.columns[col / 2].get_or_init(Default::default);
+        // A nested lookup can share this column. Only the first reader
+        // after a round can encounter new rows and need a mutable borrow.
+        if column.borrow().indexed < self.rows.len() {
+            let mut index = column.borrow_mut();
+            for i in index.indexed..self.rows.len() {
+                index
+                    .positions
+                    .entry(self.rows[i][col])
+                    .or_default()
+                    .push(i);
+            }
+            index.indexed = self.rows.len();
+        }
+        Ref::map(column.borrow(), |index| {
+            index.positions.get(&id).map_or(&[][..], Posting::as_slice)
+        })
+    }
+}
+
 /// The id-level fact store: the closure set plus a predicate index (the analogue of the
 /// text engine's `FactIndex`, over `u32` ids instead of `String` terms).
 #[derive(Default)]
 pub(crate) struct FactStore {
     all: FxHashSet<[Id; 3]>,
-    by_pred: FxHashMap<Id, Vec<[Id; 3]>>,
+    by_pred: FxHashMap<Id, Bucket>,
     pub(crate) list: Vec<[Id; 3]>,
 }
 
 impl FactStore {
+    fn bucket(&self, pid: Id) -> &[[Id; 3]] {
+        self.by_pred.get(&pid).map_or(&[], |b| b.rows.as_slice())
+    }
+
+    #[cfg(any(feature = "datalog", feature = "rif-core"))]
+    fn probe(&self, [s, p, o]: [Option<Id>; 3]) -> impl Iterator<Item = &[Id; 3]> {
+        let mut positions = None;
+        let rows = match p {
+            None => self.list.as_slice(),
+            Some(pid) => match (self.by_pred.get(&pid), s, o) {
+                (None, _, _) => &[],
+                (_, Some(x), Some(y)) => self
+                    .all
+                    .get(&[x, pid, y])
+                    .map_or(&[][..], std::slice::from_ref),
+                (Some(bucket), _, _) => {
+                    positions = s
+                        .map(|id| bucket.positions(0, id))
+                        .or_else(|| o.map(|id| bucket.positions(2, id)));
+                    bucket.rows.as_slice()
+                }
+            },
+        };
+        let count = positions.as_ref().map_or(rows.len(), |ids| ids.len());
+        (0..count)
+            .map(move |i| {
+                #[cfg(test)]
+                CANDIDATES.set(CANDIDATES.get() + 1);
+                &rows[positions.as_ref().map_or(i, |ids| ids[i])]
+            })
+            .filter(move |f| {
+                p.is_some() || (s.is_none_or(|x| x == f[0]) && o.is_none_or(|y| y == f[2]))
+            })
+    }
+
     pub(crate) fn insert(&mut self, t: [Id; 3]) -> bool {
         if !self.all.insert(t) {
             return false;
         }
-        self.by_pred.entry(t[1]).or_default().push(t);
+        self.by_pred.entry(t[1]).or_default().rows.push(t);
         self.list.push(t);
         true
     }
@@ -373,11 +461,21 @@ impl<'a> Kernel<'a> {
         Ok(store)
     }
 
+    #[cfg(any(feature = "compiled-rules", feature = "datalog"))]
     pub(crate) fn run_stratum<'r>(
         &mut self,
         dict: &mut Dict,
         store: &mut FactStore,
         rules: impl Iterator<Item = &'r CompiledRule> + Clone,
+    ) -> Result<StratumEnd, String> {
+        self.run_rounds(dict, store, |_| rules.clone())
+    }
+
+    pub(crate) fn run_rounds<'r, I: Iterator<Item = &'r CompiledRule>>(
+        &mut self,
+        dict: &mut Dict,
+        store: &mut FactStore,
+        rules: impl Fn(bool) -> I,
     ) -> Result<StratumEnd, String> {
         // The first round reads the full store once. Later deltas are contiguous
         // suffixes, since we publish a round's conclusions only after all rules fire.
@@ -394,7 +492,7 @@ impl<'a> Kernel<'a> {
             }
             self.work.round();
             let delta = delta_start.map(|start| &store.list[start..]);
-            let produced = self.fire(dict, store, rules.clone(), delta, false);
+            let produced = self.fire(dict, store, rules(delta.is_some()), delta, false);
             if let Some(e) = self.run.refusal() {
                 return Err(e);
             }
@@ -477,9 +575,13 @@ impl<'a> Kernel<'a> {
         // still need that test. Keep the exact row count for whole buckets.
         let (source, pc) = match (delta, pc) {
             (Some(d), _) => (d, pc),
-            (None, Some(pid)) => (store.by_pred.get(&pid).map_or(&[][..], Vec::as_slice), None),
+            (None, Some(pid)) => (store.bucket(pid), None),
             (None, None) => (store.list.as_slice(), None),
         };
+        #[cfg(all(test, feature = "rif-core"))]
+        if self.terms.is_some() {
+            CANDIDATES.set(CANDIDATES.get() + source.len());
+        }
         if sc.is_none() && pc.is_none() && oc.is_none() {
             return source.iter().map(|t| Row::from_slice(t)).collect();
         }
@@ -521,19 +623,14 @@ impl<'a> Kernel<'a> {
                 return;
             }
         }
-        let (run, work) = (self.run, &self.work);
+        let run = self.run;
         let empty: Row = std::iter::repeat_n(NO_ID, rule.n_slots).collect();
         let mut rows: Vec<Row> = vec![empty];
         for (si, step) in rule.steps.iter().enumerate() {
             match step {
                 Step::Pattern(p) => {
                     let delta = delta_at.and_then(|(d, k)| (k == si).then_some(d));
-                    let cands = self.candidates(p, store, delta);
-                    #[cfg(feature = "datalog")]
-                    if let Some(stats) = &mut self.datalog {
-                        stats.tuples_considered += cands.len() as u64;
-                    }
-                    let joined = join_rows(&rows, &p.layout, &cands, rule.n_slots, (run, work));
+                    let joined = self.join_pattern(&rows, p, store, delta, rule.n_slots);
                     #[cfg(feature = "rif-core")]
                     let joined = if let Some(call) = &p.virtual_list {
                         // A list binding also exposes virtual rdf:first/rest cells.
@@ -553,7 +650,7 @@ impl<'a> Kernel<'a> {
                 }
                 #[cfg(feature = "datalog")]
                 Step::NotExists(group) => {
-                    rows = self.not_exists(rows, group, store, rule.n_slots);
+                    rows = self.not_exists(rows, group, store);
                 }
                 #[cfg(feature = "compiled-rules")]
                 Step::NotIncludes { pats, wildcards } => {
@@ -564,7 +661,7 @@ impl<'a> Kernel<'a> {
                     layout,
                     rows: table,
                 } => {
-                    rows = join_rows(&rows, layout, table, rule.n_slots, (run, work));
+                    rows = join_rows(&rows, layout, table, rule.n_slots, (run, &self.work));
                 }
                 #[cfg(feature = "datalog")]
                 Step::Filter { a, op, b } => rows.retain(|r| {
@@ -715,7 +812,10 @@ impl<'a> Kernel<'a> {
             }
         }
         // The rule's firings, charged before any conclusion is instantiated.
-        if !work.charge(rows.len().saturating_mul(rule.conclusion.len()), run) {
+        if !self
+            .work
+            .charge(rows.len().saturating_mul(rule.conclusion.len()), run)
+        {
             return;
         }
         for r in &rows {
@@ -739,6 +839,48 @@ impl<'a> Kernel<'a> {
         }
     }
 
+    fn join_pattern(
+        &mut self,
+        rows: &[Row],
+        p: &PatternStep,
+        store: &FactStore,
+        delta: Option<&[[Id; 3]]>,
+        width: usize,
+    ) -> Vec<Row> {
+        #[cfg(feature = "rif-core")]
+        if self.terms.is_some()
+            && delta.is_none()
+            && (rows.len() == 1
+                || p.consts[1]
+                    .is_some_and(|i| rows.len() < store.bucket(self.syms[i as usize]).len()))
+        {
+            let left = self.work.kernel_view();
+            let mut out = Vec::new();
+            'rows: for row in rows {
+                for fact in store.probe(p.bound(self.syms, row)) {
+                    // Stop at the first excess row. The charge below refuses the run.
+                    if sjoin::Budget::exhausted(&left, out.len()) {
+                        break 'rows;
+                    }
+                    let mut next = row.clone();
+                    if p.bind(&mut next, fact) {
+                        out.push(next);
+                    }
+                }
+            }
+            if !self.work.charge(out.len(), self.run) {
+                return Vec::new();
+            }
+            return out;
+        }
+        let cands = self.candidates(p, store, delta);
+        #[cfg(feature = "datalog")]
+        if let Some(stats) = &mut self.datalog {
+            stats.tuples_considered += cands.len() as u64;
+        }
+        join_rows(rows, &p.layout, &cands, width, (self.run, &self.work))
+    }
+
     #[cfg(any(feature = "compiled-rules", feature = "datalog"))]
     /// Shared by compiled N3 negation and Datalog aggregate bodies. Both read the full store.
     pub(crate) fn matches(
@@ -759,55 +901,14 @@ impl<'a> Kernel<'a> {
     }
 
     #[cfg(feature = "datalog")]
-    fn not_exists(
-        &self,
-        mut rows: Vec<Row>,
-        group: &NotGroup,
-        store: &FactStore,
-        width: usize,
-    ) -> Vec<Row> {
-        let seed = |row: &Row| {
-            let mut key: Row = std::iter::repeat_n(NO_ID, width).collect();
-            for &v in &group.outer {
-                key[v] = row[v];
-            }
-            key
-        };
-        let mut matched: FxHashSet<Row> = rows.iter().map(seed).collect();
-        for p in &group.pats {
-            let mut candidates = self.candidates(&p.scan, store, None);
-            let mut seen = FxHashSet::default();
-            candidates.retain_mut(|r| {
-                // Check the original triple before discarding local columns.
-                if p.equal.iter().any(|&(i, j)| r[i] != r[j]) {
-                    return false;
-                }
-                for (id, keep) in r.iter_mut().zip(p.keep) {
-                    if !keep {
-                        *id = NO_ID;
-                    }
-                }
-                seen.insert([r[0], r[1], r[2]])
-            });
-            let seeds: Vec<_> = matched.drain().collect();
-            let joined = join_rows(
-                &seeds,
-                &p.scan.layout,
-                &candidates,
-                width,
-                (self.run, &self.work),
-            );
-            if joined.is_empty() {
-                return rows;
-            }
-            for mut row in joined {
-                for &v in &p.retire {
-                    row[v] = NO_ID;
-                }
-                matched.insert(row);
-            }
-        }
-        rows.retain(|row| !matched.contains(&seed(row)));
+    fn not_exists(&self, mut rows: Vec<Row>, group: &NotGroup, store: &FactStore) -> Vec<Row> {
+        let mut seen = FxHashMap::default();
+        rows.retain(|row| {
+            let key: Row = group.outer.iter().map(|&v| row[v]).collect();
+            !*seen
+                .entry(key)
+                .or_insert_with(|| group.witness(store, self.syms, row.clone()))
+        });
         rows
     }
 
@@ -838,6 +939,12 @@ impl<'a> Kernel<'a> {
 #[cfg(all(test, feature = "datalog"))]
 thread_local! {
     pub(crate) static JOINED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, any(feature = "datalog", feature = "rif-core")))]
+thread_local! {
+    // RIF patterns and Datalog negation, before checking the candidate.
+    pub(crate) static CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The substrate probes candidates against the bindings. Charge every combined
@@ -982,7 +1089,7 @@ fn concat_push(dict: &Dict, id: Id, s: &mut String) -> bool {
 #[cfg(feature = "rif-core")]
 #[derive(Clone, Debug)]
 pub(crate) struct TermStep {
-    atom: [Term; 3],
+    atoms: Vec<[Term; 3]>,
     slots: Vec<(usize, String)>,
 }
 
@@ -997,7 +1104,24 @@ impl TermStep {
                 (slot as usize, v)
             })
             .collect();
-        Box::new(Self { atom, slots })
+        Box::new(Self {
+            atoms: vec![atom],
+            slots,
+        })
+    }
+
+    /// Keep temporary strings and lists inside the matcher. Only the
+    /// preceding steps and the conclusion need ids for their variables.
+    pub(crate) fn tail(atoms: &[[Term; 3]], ctx: &RuleCtx) -> Box<Self> {
+        let names: FxHashSet<_> = atoms.iter().flat_map(super::variables).collect();
+        let slots = names
+            .into_iter()
+            .filter_map(|v| ctx.slots.get(&v).map(|&slot| (slot as usize, v)))
+            .collect();
+        Box::new(Self {
+            atoms: atoms.to_vec(),
+            slots,
+        })
     }
 }
 
@@ -1040,7 +1164,7 @@ impl TermTable {
     }
 
     fn match_builtin(&mut self, call: &TermStep, rows: Vec<Row>) -> Vec<Row> {
-        // Inline lists need no RDF cell index. The seeded single-atom matcher
+        // Inline lists need no RDF cell index. The seeded matcher
         // dispatches to eval_builtin, eval_functional and the list generators,
         // including their substitution, output unification and size checks.
         let facts = super::FactIndex::default();
@@ -1053,7 +1177,7 @@ impl TermTable {
                 }
             }
             for b in super::match_premise_seeded(
-                std::slice::from_ref(&call.atom),
+                &call.atoms,
                 None,
                 &facts,
                 &seed,
@@ -1085,6 +1209,123 @@ impl TermTable {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(feature = "datalog", feature = "rif-core"))]
+    #[test]
+    fn postings_are_lazy_and_follow_appends_in_bucket_order() {
+        let mut store = super::FactStore::default();
+        store.insert([1, 2, 3]);
+        store.insert([1, 4, 3]);
+        let subject = [Some(1), Some(2), None];
+        let object = [None, Some(2), Some(3)];
+        assert_eq!(store.probe(subject).count(), 1);
+        store.insert([1, 2, 5]);
+        store.insert([6, 2, 3]);
+        let bucket = &store.by_pred[&2];
+        assert_eq!(bucket.columns[0].get().unwrap().borrow().indexed, 1);
+        assert!(bucket.columns[1].get().is_none());
+        let mut outer = store.probe(subject);
+        assert_eq!(outer.next(), Some(&[1, 2, 3]));
+        assert_eq!(store.probe(subject).count(), 2);
+        assert!(store.probe(object).copied().eq([[1, 2, 3], [6, 2, 3]]));
+        assert_eq!(outer.next(), Some(&[1, 2, 5]));
+        assert_eq!(outer.next(), None);
+    }
+
+    #[cfg(feature = "rif-core")]
+    #[test]
+    fn rif_recursion_visits_linear_candidates() {
+        use super::CANDIDATES;
+        use crate::n3::tests::INDEX_BUILDS;
+        use crate::rif::{Atom, Builtin, Document, Rule, Term};
+        use sparq_core::dict::Dict;
+        use std::collections::HashSet;
+
+        let iri = |s: &str| Term::Iri(format!("urn:{s}"));
+        let var = |v: &str| Term::Var(v.into());
+        let frame = |obj, p, val| Atom::Frame {
+            obj,
+            pred: iri(p),
+            val,
+        };
+        let node = |i| iri(&format!("n{i}"));
+        let pat = |s, p, o| frame(var(s), p, var(o));
+        let n = 48;
+        let check = |shape: &str, doc: Document| {
+            let mut dict = Dict::new();
+            let before = INDEX_BUILDS.get();
+            CANDIDATES.set(0);
+            let rows = doc.closure(&mut dict).unwrap();
+            let visits = CANDIDATES.get();
+            if shape == "transitive" {
+                // The chainer's borrowed path plan needs neither general index.
+                assert_eq!(visits, 0);
+                assert_eq!(INDEX_BUILDS.get(), before);
+                assert_eq!(rows.len(), n * (n + 1) / 2);
+            } else {
+                assert!((n..=10 * n).contains(&visits), "{shape}: {visits}");
+            }
+            let reference = crate::reason_n3(&mut dict, &doc.to_n3_source().unwrap()).unwrap();
+            assert_eq!(
+                HashSet::<_>::from_iter(rows),
+                HashSet::from_iter(reference),
+                "{shape}"
+            );
+        };
+        for (shape, left, right) in [
+            ("left", "r", "e"),
+            ("right", "e", "r"),
+            ("mutual", "s", "e"),
+            ("constant", "r", "e"),
+            ("transitive", "e", "e"),
+        ] {
+            let mut doc = Document::new();
+            for i in 0..n {
+                doc.push(Rule::fact(frame(node(i), "e", node(i + 1))));
+                if shape == "constant" {
+                    doc.push(Rule::fact(frame(node(i), "tag", node(i))));
+                }
+            }
+            let mut body = vec![pat("x", left, "y"), pat("y", right, "z")];
+            if shape == "mutual" {
+                doc.push(Rule::implies(
+                    vec![pat("x", "s", "y")],
+                    vec![pat("x", "r", "y")],
+                ));
+            }
+            if shape == "constant" {
+                body.insert(1, frame(var("a"), "tag", node(0)));
+            }
+            let output = if shape == "transitive" {
+                "e"
+            } else {
+                let start = if shape == "right" { n } else { 0 };
+                doc.push(Rule::fact(frame(node(start), "r", node(start))));
+                "r"
+            };
+            doc.push(Rule::implies(vec![pat("x", output, "z")], body));
+            check(shape, doc);
+        }
+        let mut doc = Document::new();
+        doc.push(Rule::fact(frame(node(0), "r", Term::int(0))));
+        doc.push(Rule::fact(frame(node(0), "step", Term::int(1))));
+        doc.push(Rule::implies(
+            vec![pat("x", "r", "m")],
+            vec![
+                pat("x", "r", "n"),
+                pat("x", "step", "k"),
+                Atom::Builtin {
+                    op: Builtin::NumericLessThan,
+                    args: vec![var("n"), Term::int(n as i64)],
+                },
+                Atom::Builtin {
+                    op: Builtin::NumericAdd,
+                    args: vec![var("n"), var("k"), var("m")],
+                },
+            ],
+        ));
+        check("counter", doc);
+    }
+
     #[cfg(feature = "rif-core")]
     #[test]
     fn rif_intermediate_lists_do_not_build_the_term_chainer_index() {

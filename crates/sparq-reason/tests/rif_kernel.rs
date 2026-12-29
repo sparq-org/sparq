@@ -128,6 +128,7 @@ fn seeded_recursive_rules_and_all_builtins_match_the_chainer() {
                 frame(iri("cfg"), iri("write"), var("q")),
             ],
         ));
+        let transitive = doc.rules.len();
         doc.push(Rule::implies(
             vec![frame(x.clone(), iri("reach"), z.clone())],
             vec![
@@ -197,11 +198,39 @@ fn seeded_recursive_rules_and_all_builtins_match_the_chainer() {
                 body,
             ));
         }
-        for [_, p, _] in compare(&doc).unwrap() {
+        let expected = compare(&doc).unwrap();
+        // The extra true premise keeps the same closure while forcing the
+        // general kernel plan, including all of the builtin steps.
+        doc.rules[transitive]
+            .body
+            .push(frame(iri("cfg"), iri("read"), iri("edge")));
+        let actual = compare(&doc).unwrap();
+        assert_eq!(actual, expected);
+        for [_, p, _] in actual {
             if let oxrdf::Term::NamedNode(name) = p {
                 witnessed.insert(name.into_string());
             }
         }
+    }
+    for _ in 0..20 {
+        // Keep this probe independent of the transitive rule above, which
+        // can send the entire document through the path evaluator.
+        let n = pick(8) as i64 + 1;
+        let key = match pick(3) {
+            0 => typed(&format!("0{n}"), "integer"),
+            1 => typed(&format!("{n}.0"), "decimal"),
+            _ => typed("wrong", "integer"),
+        };
+        let (op, args) = match pick(3) {
+            0 => (NumericAdd, vec![Term::int(n - 1), Term::int(1)]),
+            1 => (NumericMultiply, vec![Term::int(1), Term::int(n)]),
+            _ => (
+                StringConcat,
+                vec![Term::string(""), Term::string(n.to_string())],
+            ),
+        };
+        let probe = function_key(op, args, key, pick(2) == 0, true);
+        compare(&probe).unwrap();
     }
     for op in ops {
         assert!(
@@ -257,6 +286,23 @@ fn validation_alone_does_not_make_invalid_source_tokens_legal() {
     let mut doc = Document::new();
     doc.push(Rule::fact(frame(iri("has space"), iri("p"), iri("v"))));
     assert!(compare(&doc).is_err());
+}
+
+#[test]
+fn operator_prefixes_in_iri_references_match_the_lexer() {
+    for name in ["=", "=p", "-", "-p", "<", ">", "!", "^", "=>", "<=", "<-"] {
+        for pos in 0..3 {
+            let mut terms = [iri("s"), iri("p"), iri("o")];
+            terms[pos] = Term::Iri(name.into());
+            let [s, p, o] = terms;
+            let mut doc = Document::new();
+            doc.push(Rule::fact(frame(s, p, o)));
+            let result = compare(&doc);
+            if matches!(name, "=" | "=p") {
+                assert_eq!(result.is_err(), pos == 1, "{name} position {pos}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -343,6 +389,73 @@ fn function_output_is_a_key_in_the_next_pattern() {
         .collect();
     assert_eq!(answers.len(), 1);
     assert_eq!(answers[0][2].to_string(), "<urn:yes>");
+}
+
+fn function_key(
+    op: sparq_reason::rif::Builtin,
+    mut args: Vec<Term>,
+    key: Term,
+    subject: bool,
+    derived: bool,
+) -> Document {
+    let mut doc = Document::new();
+    let pair = |k, w| {
+        if subject {
+            frame(k, iri("p"), w)
+        } else {
+            frame(w, iri("p"), k)
+        }
+    };
+    if derived {
+        doc.push(Rule::fact(frame(iri("ok"), iri("p0"), key)));
+        doc.push(Rule::implies(
+            vec![pair(var("k"), var("o"))],
+            vec![frame(var("o"), iri("p0"), var("k"))],
+        ));
+    } else {
+        doc.push(Rule::fact(pair(key, iri("ok"))));
+    }
+    doc.push(Rule::fact(frame(iri("s"), iri("k"), iri("s"))));
+    args.push(var("n"));
+    doc.push(Rule::implies(
+        vec![frame(iri("s"), iri("hit"), var("w"))],
+        vec![Atom::Builtin { op, args }, pair(var("n"), var("w"))],
+    ));
+    doc
+}
+
+#[test]
+fn derived_keys_can_turn_function_bindings_into_value_checks() {
+    let int = Term::int;
+    let text = |s: &str| Term::string(s);
+    for (op, args, checks) in [
+        (NumericAdd, vec![int(1), int(2)], true),
+        (NumericSubtract, vec![int(4), int(1)], true),
+        (NumericMultiply, vec![int(3), int(1)], true),
+        (NumericDivide, vec![int(6), int(2)], true),
+        (StringConcat, vec![text("3"), text("")], true),
+        (ListLength, vec![Term::List(vec![int(0); 3])], true),
+        // These functions can read stored lists. Their rules keep premise
+        // order even after the first round, so the pattern checks identity.
+        (StringLength, vec![text("abc")], false),
+        (StringLowerCase, vec![text("3")], false),
+        (StringUpperCase, vec![text("3")], false),
+        (StringEncodeForUri, vec![text("3")], false),
+        (ListConcatenate, vec![Term::List(vec![int(3)])], false),
+    ] {
+        let mut key = typed("03", "integer");
+        if op == ListConcatenate {
+            key = Term::List(vec![key]);
+        }
+        for subject in [true, false] {
+            for derived in [true, false] {
+                let doc = function_key(op, args.clone(), key.clone(), subject, derived);
+                let rows = compare(&doc).unwrap();
+                let hit = rows.iter().any(|[_, p, _]| p.to_string() == "<urn:hit>");
+                assert_eq!(hit, derived && checks, "{op:?} {subject} {derived}");
+            }
+        }
+    }
 }
 
 #[test]

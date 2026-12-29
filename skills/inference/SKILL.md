@@ -429,9 +429,11 @@ same id-level kernel as Datalog and compiled N3. These features are independent 
 by default. `Document::to_n3_source()` remains available for export.
 
 Builtin arguments and results can be lists. The N3 matcher evaluates builtin steps
-with its usual term-size checks. Intermediate list ids are local to the evaluation.
-The term chainer handles list-valued facts, structural patterns, reserved predicates
-in frames and empty conclusions. Names that affect N3 tokenization and terms beyond
+with its usual term-size checks. A new fact can bind a function output before the
+call, in which case the function checks its value. Intermediate list ids are local
+to the evaluation. The term chainer handles documents with transitive rules,
+list-valued facts, structural patterns, reserved predicates in frames or empty
+conclusions. Names that affect N3 tokenization and terms beyond
 the parser's nesting limit still pass through the N3 parser. Compare closure triples
 by term value across dictionaries, allowing fresh blank labels for list cells.
 
@@ -509,8 +511,9 @@ float, and double values. Its **stratification checker** rejects programs with a
 recursion cycle through NOT/AGGREGATE; dependencies are class-granular for
 `rdf:type`, while variable predicates conservatively couple to every relation.
 The shared rules kernel runs one semi-naive fixpoint per stratum without closure limits.
-It joins aggregate tables computed at stratum entry and evaluates each `NOT` group as
-an anti-join. `MaterializedProgram` uses the same rule firing for DRed on positive
+It joins aggregate tables computed at stratum entry. Each `NOT` group searches once per
+distinct binding of its outer variables and stops at the first complete match.
+`MaterializedProgram` uses the same rule firing for DRed on positive
 strata and recomputes affected strata with `NOT` or `AGGREGATE`.
 
 ```rust

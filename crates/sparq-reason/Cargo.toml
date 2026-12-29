@@ -53,7 +53,7 @@ profile = []
 # decision) — see the module doc for the byte-identical-behaviour ledger.
 d-entail = ["sparq-substrate/numeric"]
 # RIF-Core validates Horn rules and runs them on the shared id-level kernel.
-# Builtins use the N3 term evaluator without enabling the compiled N3 subset.
+# N3 supplies builtin evaluation and transitive paths without enabling compiled N3.
 rif-core = ["sparq-substrate/rows", "sparq-substrate/join"]
 # sq-pbz04.5.3 — OPT-IN RIF/XML importer: parse the W3C RIF-Core XML
 # presentation syntax into `rif::Document` with Or-split / Exists-flatten desugaring

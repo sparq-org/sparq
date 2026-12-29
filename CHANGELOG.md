@@ -36,8 +36,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **sparq-reason** now shares one id-level rules kernel across the opt-in
   `compiled-rules`, `datalog` and `rif-core` features. RIF-Core evaluates ordinary
-  rules directly and still supports N3 export. Datalog uses set-based negation.
-  The public APIs and compiled N3 limits are unchanged.
+  rules directly and reuses N3's fast path for transitive rules. Newly derived
+  facts can bind a function output for a value check, as in exported N3. IRIs
+  beginning with `=` pass through the N3 parser. Datalog `NOT` groups stop at
+  the first match for each distinct outer key. The public APIs and compiled N3
+  limits are unchanged.
 - **sparq-server:** paused clients no longer keep superseded store generations in memory
   indefinitely while the store is being written. Materialised results release their generation
   before sending. A streamed JSON SELECT buffers a bounded remainder; if a larger one's client

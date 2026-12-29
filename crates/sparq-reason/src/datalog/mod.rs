@@ -62,10 +62,11 @@
 //! The rules kernel shares the fact store, semi-naive rounds and joins with
 //! compiled N3. A positive atom can read just the previous round's new facts.
 //! A rule with negation reads the full store, and a rule without positive atoms
-//! fires only in the first round. Each `NOT` group is an anti-join that discards
-//! its local bindings. Aggregate tables are fixed at stratum entry.
+//! fires only in the first round. For each distinct binding of the outer
+//! variables in a `NOT` group, the kernel searches depth first and stops at
+//! the first complete match. Aggregate tables are fixed at stratum entry.
 //!
-//! Joins use [`sparq_substrate::join`] and numeric filters use
+//! Positive joins use [`sparq_substrate::join`] and numeric filters use
 //! [`sparq_substrate::numeric`]. Evaluation has no closure limits.
 //!
 //! The correctness oracle is the in-module differential suite: an independent naive

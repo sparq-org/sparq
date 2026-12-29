@@ -58,8 +58,8 @@ let g = Graph::from_parts(dict, triples);
 - **[RIF-Core](https://www.w3.org/TR/rif-core/)** (opt-in `rif-core`) — `rif::Document::closure`
   validates range restriction and runs Horn rules on the shared id-level rules kernel.
   Body equality resolves by substitution and numeric value comparison. Builtins use
-  the N3 term evaluator. The term chainer handles list-valued facts and structural
-  matching. `to_n3_source()` remains available for export.
+  the N3 term evaluator. The term chainer handles list-valued facts, structural
+  matching and documents with transitivity rules. `to_n3_source()` remains available for export.
 - **Incremental maintenance** — `MaterializedGraph` (and `MaterializedN3Graph` for stratified
   N3 rules, negation included) follows inserts/deletes; cost scales with the change.
 - **Stratified Datalog** (opt-in `datalog`) — a small native rule dialect (RDFox-parity
@@ -68,7 +68,7 @@ let g = Graph::from_parts(dict, triples);
   over the shared exact/float/double tower. The **stratification checker** rejects cycles
   through NOT/AGGREGATE and conservatively couples variable predicates to every relation;
   the shared kernel runs each stratum without closure limits and also fires DRed rules.
-  The CLI exposes this dialect through
+  Each `NOT` search stops at its first match per outer key. Enable it in the CLI with
   `sparq-cli --features datalog` as `--reason datalog:<rules.dlog>`. <!-- sq-a7bmo, sq-p4zci -->
 - **Quoted-triple inference** (opt-in `quoted-triples`) — RDF 1.2 reifier rules for the
   OWL-RL profile: **reif-dtr** destructures `R rdf:reifies <<( s p o )>>` into the classic
