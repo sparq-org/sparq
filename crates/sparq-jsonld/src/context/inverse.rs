@@ -317,8 +317,8 @@ pub(crate) fn select_term(
 /// Whether a JSON literal, or a list of them, reads back unchanged from under the `@json`
 /// term `def`. Expansion takes the term's whole value as one JSON literal, so the term has
 /// no place for an `@index`, for a list object, or for a list of any other length than one.
-/// Only a map container's entries are read one by one, and there a literal that is no scalar
-/// is written as a value object.
+/// A map container changes nothing in that, but some processors read an object under it as a
+/// map, so a literal that is an object takes another term, or the full IRI.
 fn json_term_fits(def: &TermDefinition, value: &Json) -> bool {
     let container = |c: &str| def.container.iter().any(|m| m == c);
     let map = ["@index", "@id", "@type", "@language"].into_iter().any(container);
@@ -329,8 +329,10 @@ fn json_term_fits(def: &TermDefinition, value: &Json) -> bool {
                 && matches!(items.as_slice(), [item] if item.get("@index").is_none())
         }
         Some(_) => false,
-        None if map => value.get("@value").is_some(),
-        None => value.get("@value").is_some() && value.get("@index").is_none(),
+        None => {
+            value.get("@index").is_none()
+                && value.get("@value").is_some_and(|v| !(map && matches!(v, Json::Obj(_))))
+        }
     }
 }
 
@@ -349,8 +351,7 @@ pub(crate) fn term_holds(ctx: &ActiveContext, def: &TermDefinition, value: &Json
     if matches!(value, Json::Arr(_)) {
         return !json;
     }
-    // Index and id maps keep a value object as it is, and so what is no JSON literal.
-    if json && !has("@index") && !has("@id") {
+    if json {
         return !has("@graph") && is_literal(value) && value.get("@index").is_none();
     }
     if has("@graph") {

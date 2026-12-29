@@ -876,9 +876,9 @@ fn expand_keyword(
     Ok(())
 }
 
-/// Expands the value of a real property key (JSON-LD 1.1 API §5.1.2 steps 13.6–13.8):
-/// container maps (`@language` / `@index` / `@id` / `@type` / `@graph`), the `@json` type
-/// mapping, or the general recursion.
+/// Expands the value of a real property key (JSON-LD 1.1 API §5.1.2 steps 13.6–13.9): the
+/// `@json` type mapping, container maps (`@language` / `@index` / `@id` / `@type` /
+/// `@graph`), or the general recursion.
 #[allow(clippy::too_many_arguments)]
 fn expand_property_value(
     ctx: &Ctx<'_>,
@@ -892,7 +892,18 @@ fn expand_property_value(
     let has = |c: &str| container.iter().any(|m| m == c);
     let td = active_context.term_definition(key);
 
-    // step 13.6: @language container (language map).
+    // step 13.6: a @json type mapping keeps the value verbatim as a JSON literal, before any
+    // map container is looked at. (jsonld.js and pyld read an object as a map there.)
+    if td.and_then(|t| t.type_mapping()) == Some("@json") {
+        let literal = Json::Obj(vec![
+            ("@value".to_string(), value.clone()),
+            ("@type".to_string(), Json::Str("@json".to_string())),
+        ]);
+        limits::materialize_value(&literal)?;
+        return Ok(Some(literal));
+    }
+
+    // step 13.7: @language container (language map).
     if has("@language") && matches!(value, Json::Obj(_)) {
         let direction = match td.map(|t| t.direction()) {
             Some(Override::Set(d)) => Some(*d),
@@ -926,7 +937,7 @@ fn expand_property_value(
         return Ok(Some(Json::Arr(arr)));
     }
 
-    // step 13.7: @index / @id / @type container maps.
+    // step 13.8: @index / @id / @type container maps.
     if (has("@index") || has("@id") || has("@type")) && matches!(value, Json::Obj(_)) {
         let index_key = td.and_then(|t| t.index()).unwrap_or("@index").to_string();
         let mut arr = Vec::new();
@@ -1032,17 +1043,7 @@ fn expand_property_value(
         return Ok(Some(Json::Arr(arr)));
     }
 
-    // step 13.8: a @json type mapping keeps the value verbatim as a JSON literal.
-    if td.and_then(|t| t.type_mapping()) == Some("@json") {
-        let literal = Json::Obj(vec![
-            ("@value".to_string(), value.clone()),
-            ("@type".to_string(), Json::Str("@json".to_string())),
-        ]);
-        limits::materialize_value(&literal)?;
-        return Ok(Some(literal));
-    }
-
-    // step 13.8 (else): the general recursion.
+    // step 13.9: the general recursion.
     expand_element(ctx, active_context, Some(key), value, base_url, frame_expansion, false)
 }
 

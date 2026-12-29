@@ -974,6 +974,24 @@ fn relative_vocab_is_accepted_in_1_1_mode() {
     );
 }
 
+/// JSON-LD 1.1 API §5.1.2 step 13.6 comes before the steps for the map containers.
+#[test]
+fn a_json_term_takes_its_whole_value_whatever_the_container() {
+    let literal = |v: &str| format!(r#"{{"@value":{v},"@type":"@json"}}"#);
+    for container in ["@set", "@index", "@id", "@language", "@list"] {
+        for value in [r#"{"en":"b"}"#, r#"{"@none":[1,2]}"#, "{}", "[1]", "null"] {
+            let doc = format!(
+                r#"{{"@context":{{"p":{{"@id":"http://ex/p","@type":"@json","@container":"{container}"}}}},"p":{value}}}"#
+            );
+            let expected = match container {
+                "@list" => format!(r#"{{"@list":[{}]}}"#, literal(value)),
+                _ => literal(value),
+            };
+            assert_eq!(exp(&doc), json(&format!(r#"[{{"http://ex/p":[{expected}]}}]"#)), "{doc}");
+        }
+    }
+}
+
 #[test]
 fn a_property_scoped_context_may_redefine_protected_terms_around_a_scalar() {
     let context = r#""@context":{"@version":1.1,"q":{"@id":"http://ex/q","@protected":true},

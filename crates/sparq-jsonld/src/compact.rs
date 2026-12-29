@@ -939,7 +939,16 @@ fn compact_element(
             let read = Read::of(container);
             let plain_index =
                 read == Read::IndexMap && cur.active.term_definition(&iap).is_some_and(|d| d.index().is_none());
-            let read = if plain_index && !item_is_graph { Read::IndexKey } else { read };
+            // Expansion takes the whole value under a @json term as one JSON literal, whatever
+            // the container, so the literal is written as it is, arrays and null included.
+            // (Term selection only offers a @list-container one for a list of one literal.)
+            let json_term =
+                cur.active.term_definition(&iap).and_then(|d| d.type_mapping()) == Some("@json");
+            let read = match read {
+                _ if json_term => Read::Value,
+                Read::IndexMap if plain_index && !item_is_graph => Read::IndexKey,
+                read => read,
+            };
 
             // 12.8.5: recurse — a list/graph object contributes its @list/@graph value.
             let inner: &Json = if item_is_list {
@@ -950,12 +959,6 @@ fn compact_element(
                 item
             };
 
-            // Expansion takes the whole value under a @json term as one JSON literal, so the
-            // literal is written as it is, arrays and null included. (Term selection only
-            // offers a @list-container one for a list of one literal; a map container's
-            // entries are read one by one, below.)
-            let json_term = matches!(read, Read::Value)
-                && cur.active.term_definition(&iap).and_then(|d| d.type_mapping()) == Some("@json");
             let literal = match inner {
                 Json::Arr(list) if item_is_list => list.first(),
                 other => Some(other),
@@ -1078,8 +1081,11 @@ fn compact_element(
             }
 
             // 12.8.9: @language / @index / @id / @type container maps (without @graph).
+            // (Not for a second JSON literal, which goes under the full IRI, or for the null
+            // that framing fills in, which is no value.)
             let map_kind = ["@language", "@index", "@id", "@type"]
                 .into_iter()
+                .filter(|_| !second && item.get("@preserve").is_none())
                 .find(|k| container.iter().any(|c| c == k));
             if let Some(kind) = map_kind {
                 if !container.iter().any(|c| c == "@graph") {

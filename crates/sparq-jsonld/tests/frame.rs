@@ -96,6 +96,17 @@ fn explicit_and_default_fill() {
         r#"{"@context": {"ex": "http://ex/"}, "@type": "ex:T", "ex:missing": {}}"#,
     );
     assert_eq!(out2.get("ex:missing"), Some(&Json::Raw("null".to_string())));
+    // It is no value, so a map container has no entry for it.
+    for container in ["@index", "@id", "@type", "@language"] {
+        for missing in ["{}", r#"{"@default":"@null"}"#] {
+            let frame = format!(
+                r#"{{"@context":{{"q":{{"@id":"http://ex/q","@container":"{container}"}}}},"@type":"http://ex/T","http://ex/q":{missing}}}"#
+            );
+            let out = run(input, &frame);
+            let filled = out.get("q").or(out.get("http://ex/q")).map(text);
+            assert_eq!(filled.as_deref(), Some("null"), "{frame}: {}", text(&out));
+        }
+    }
 }
 
 /// Named-graph framing: a matched subject that names a graph embeds the graph's

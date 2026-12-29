@@ -60,11 +60,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   missing property as `[]`, no longer as `[["@null"]]`. Value
   objects always get a string `@type`, and index maps of reverse properties, `@nest`
   inside `@reverse` and empty lists under reverse terms are written so that they can be
-  read back. Expansion accepts a scalar under a term whose scoped context redefines a
+  read back. The whole value of a `@json` term is one JSON literal also under an
+  `@index`, `@id` or `@language` container, as the recommendation has it.
+  Expansion accepts a scalar under a term whose scoped context redefines a
   protected term.
 - **sparq-engine-serialize:** expanded, flattened and prefix-compacted JSON-LD keep every
-  statement. Lists that hold one another, and list cells that are used elsewhere, are
-  written as nodes, and so is a list nested more than 16 levels deep. The compacted
+  statement. List cells that are used elsewhere, or that also name a graph, are written
+  as nodes. The compacted
   `@context` declares only the prefixes that a JSON-LD processor resolves as written.
 
 ## [0.1.10] - 2026-12-28

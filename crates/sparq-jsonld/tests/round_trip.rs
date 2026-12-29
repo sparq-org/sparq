@@ -212,7 +212,7 @@ fn json_literal_round_trips() {
 fn json_term_values_round_trip() {
     let literal = |v: &str| format!(r#"{{"@value":{v},"@type":"@json"}}"#);
     let indexed = |v: &str| format!(r#"{{"@value":{v},"@type":"@json","@index":"x"}}"#);
-    let payloads = ["1", "null", "[]", "[1]", "[[1],null]", r#"{"@value":1}"#, r#"{"@list":[]}"#];
+    let payloads = ["1", "null", "[]", "[1]", "[[1],null]", "{}", r#"{"en":"b"}"#, r#"{"@value":1}"#, r#"{"@list":[]}"#];
 
     let mut values = vec![
         r#"{"@list":[]}"#.to_string(),
@@ -228,7 +228,11 @@ fn json_term_values_round_trip() {
         values.push(format!(r#"{{"@list":[{}]}}"#, literal(payload)));
     }
     for value in &values {
-        for container in ["", r#","@container":"@set""#, r#","@container":"@list""#, r#","@container":"@index""#] {
+        for container in ["", "@set", "@list", "@index", "@language", "@id", "@graph"] {
+            let container = match container {
+                "" => String::new(),
+                container => format!(r#","@container":"{container}""#),
+            };
             for compact_arrays in [true, false] {
                 let mut opts = JsonLdOptions::default();
                 opts.compact_arrays = compact_arrays;
@@ -244,7 +248,7 @@ fn json_term_values_round_trip() {
 }
 
 /// Values of `http://ex/q`, and the empty array.
-const VALUES: [&str; 28] = [
+const VALUES: [&str; 30] = [
     r#"{"@value":"x"}"#,
     r#"{"@value":1}"#,
     r#"{"@value":1,"@index":"i"}"#,
@@ -273,6 +277,8 @@ const VALUES: [&str; 28] = [
     r#"{"@graph":[{"@id":"http://ex/b"}],"@index":"i"}"#,
     r#"{"@graph":[{"@id":"http://ex/b"}],"@id":"http://ex/g"}"#,
     "",
+    r#"{"@value":{"en":"b"},"@type":"@json"}"#,
+    r#"{"@value":{},"@type":"@json"}"#,
 ];
 
 #[test]
@@ -280,13 +286,12 @@ fn a_term_named_by_its_iri_changes_no_value() {
     // For each container, which of `VALUES` a term named by its own IRI has a place for (`+`).
     // Under some graph containers the specification's algorithm changes a graph with an @index
     // or @id (`w`), whatever the name of the term. W3C compact/0079, 0083 and 0088 require it.
-    let all = "++++++++++++++++++++++++++++";
-    let typed = "++++++++------++++++++++++++";
-    let language = "+---+----------------------+";
-    let list = "-------------------+++-+----";
-    let json_map = "+++++++++++++++++++++++++++-";
-    let literal = "---------++++---------------";
-    let none = "----------------------------";
+    let all = "++++++++++++++++++++++++++++++";
+    let typed = "++++++++------++++++++++++++--";
+    let language = "+---+----------------------+--";
+    let list = "-------------------+++-+------";
+    let literal = "---------++++---------------++";
+    let none = "------------------------------";
     for (mapping, fits) in [
         (r#""@container":"@index""#, all),
         (r#""@container":"@id""#, all),
@@ -295,18 +300,18 @@ fn a_term_named_by_its_iri_changes_no_value() {
         (r#""@container":"@type","@type":"@id""#, typed),
         (r#""@container":"@language""#, language),
         (r#""@container":"@language","@language":"en""#, language),
-        (r#""@container":"@language","@direction":"rtl""#, "------++-------------------+"),
+        (r#""@container":"@language","@direction":"rtl""#, "------++-------------------+--"),
         (r#""@container":"@list""#, list),
         (r#""@container":"@list","@type":"@id""#, list),
-        (r#""@container":"@graph""#, "------------------------+ww+"),
-        (r#""@container":["@graph","@index"]"#, "------------------------++w+"),
-        (r#""@container":["@graph","@id"]"#, "------------------------+w++"),
+        (r#""@container":"@graph""#, "------------------------+ww+--"),
+        (r#""@container":["@graph","@index"]"#, "------------------------++w+--"),
+        (r#""@container":["@graph","@id"]"#, "------------------------+w++--"),
         (r#""@type":"@json""#, literal),
         (r#""@type":"@json","@container":"@set""#, literal),
         (r#""@type":"@json","@container":"@language""#, literal),
-        (r#""@type":"@json","@container":"@index""#, json_map),
-        (r#""@type":"@json","@container":"@id""#, json_map),
-        (r#""@type":"@json","@container":"@list""#, "--------------------+-------"),
+        (r#""@type":"@json","@container":"@index""#, literal),
+        (r#""@type":"@json","@container":"@id""#, literal),
+        (r#""@type":"@json","@container":"@list""#, "--------------------+---------"),
         (r#""@type":"@json","@container":"@graph""#, none),
     ] {
         let mapping = format!(r#"{{"@id":"http://ex/q",{mapping}}}"#);

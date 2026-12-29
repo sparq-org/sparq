@@ -237,7 +237,9 @@ Compaction keeps the data where the recommendation would change it: a value whos
 `@direction` a `@language` container cannot give back uses another term or the full IRI,
 and an IRI that no relative reference resolves back to stays absolute. The same holds for
 what a `@json` or `@list` term would read differently, such as a second JSON literal or a
-list with an `@index`. Where the full IRI is itself a term whose `@container` or `@json` type
+list with an `@index`. A `@json` term takes its whole value as one JSON literal, whatever its
+`@container`; under a map container, where some other processors read an object as a map,
+compaction gives an object literal another term. Where the full IRI is itself a term whose `@container` or `@json` type
 can read the value differently, compaction fails with `invalid set or list object`.
 
 ### Document loading is deny-by-default
