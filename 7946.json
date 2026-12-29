@@ -1,0 +1,14 @@
+{
+ "pr": 7946,
+ "sha": "5304965930955ece4b9534bb5786c1645e41286b",
+ "title": "feat(e2ee-broker): serve browsers over WebSocket",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGWKrJjpdwEfL8jZHyRJ3CRG",
+ "joined": "2026-12-29T22:02:43.224877+00:00",
+ "hold_from": "2026-12-29T22:02:43.224877+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
