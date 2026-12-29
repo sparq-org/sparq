@@ -41,8 +41,8 @@ lives now, and is what those doc-comments cite today.
 | `decisions/0002` | RSS | pre-crypto public-read skip | §5 below · `crates/sparq-lws-core/src/ldp/public_read_skip.rs` |
 | `decisions/0003` | RSS | existence-non-disclosure V2/V4/V5/V6 | §6 below · `crates/sparq-lws-core/src/ldp/handler.rs` |
 | `docs/design/webid-outside-pod.md` | RSS | provider WebIDs on an identity host | §4 below · `crates/sparq-lws-core/src/identity.rs` |
-| `docs/design/backend-read-path.md` | RSS | read-path round-trip budget | §7 · `src/store/counting.rs`, `tests/read_path_counters.rs` |
-| `docs/design/beyond-50k-throughput.md` | RSS | transport-level throughput work | §7 · `src/tls.rs`, `tests/tcp_nodelay.rs` |
+| `docs/design/backend-read-path.md` | RSS | read-path round-trip budget | §7 · `src/store/counting.rs`, `tests/suite/read_path_counters.rs` |
+| `docs/design/beyond-50k-throughput.md` | RSS | transport-level throughput work | §7 · `src/tls.rs`, `tests/suite/tcp_nodelay.rs` |
 | `docs/design/high-throughput-pop-auth.md` | RSS | tiered proof-of-possession | §7 · `src/pop/` module docs |
 | `docs/design/throughput-hard-cases.md` | RSS | blob body cache | §7 · `src/store/body_cache.rs` |
 | `decisions/0020-webid-outside-pod.md` | **PSS** | upstream WebID-host convention | upstream; adapted by §4 |
@@ -182,7 +182,7 @@ serving an authenticated owner's public read as anonymous would under-report the
 a wrong, observable response; and a forged proof is indistinguishable from a legitimate
 owner's without verifying it, so the only way to serve forged proofs as harmless-anonymous
 would be to serve *every* proof-carrying public read as anonymous, which is exactly the
-first error. `tests/public_read_skip.rs:5-6` restates the limit as the property under test.
+first error. `tests/suite/public_read_skip.rs:5-6` restates the limit as the property under test.
 
 **Do not oversell this one.** The module docstring is explicit that because there is no
 proof to verify on such a request, the win is "a marginal one (one fewer public-token
@@ -243,8 +243,8 @@ oversight:
    never read.
 2. **Their load-bearing output is already in-tree as executable pins, not prose.** The
    round-trip budgets are asserted by counting decorators and deterministic counter tests
-   (`src/store/counting.rs`, `tests/read_path_counters.rs`, `tests/write_path_counters.rs`,
-   `tests/embedded_read_counters.rs`); the transport knobs and their opt-in/default-off
+   (`src/store/counting.rs`, `tests/suite/read_path_counters.rs`, `tests/suite/write_path_counters.rs`,
+   `tests/suite/embedded_read_counters.rs`); the transport knobs and their opt-in/default-off
    posture are documented on the items themselves (`src/tls.rs`); the tiered
    proof-of-possession design is documented across the `src/pop/` module docs; the blob body
    cache is documented on `src/store/body_cache.rs`. A test that fails when the count

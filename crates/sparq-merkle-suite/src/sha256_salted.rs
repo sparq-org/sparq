@@ -1,7 +1,7 @@
 //! Research-grade Ed25519/SHA-256 suite with private per-leaf salts.
 use crate::{
     canonical::{canonical_config, canonical_document, check_configuration, check_document},
-    keys::salted_sha256_comparison_key,
+    keys::current_timezone_comparison_key,
     sha256, Error, SignedCredential, CANONICALIZATION_LIMITS, SALT_BYTES,
 };
 use ed25519_dalek::{Signature, VerifyingKey, SIGNATURE_LENGTH};
@@ -23,7 +23,7 @@ pub fn quad_hash(quad: &Quad) -> Option<[u8; 32]> {
         return None;
     }
     let hash = Sha256::new_with_prefix(EDDSA_SHA256_MERKLE_SALTED_2026).chain_update(b"/quad\0");
-    sha256::quad_digest(quad, hash, salted_sha256_comparison_key)
+    sha256::quad_digest(quad, hash, current_timezone_comparison_key)
 }
 
 fn quad_components_fit(quad: &Quad) -> bool {

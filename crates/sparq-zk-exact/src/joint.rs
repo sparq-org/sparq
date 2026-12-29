@@ -77,7 +77,9 @@ impl Approved {
         }
         let plan = self.validated(req)?;
         let shape = req.shape_for(&plan);
-        if shape.linkable || shape.holder || shape.status || req.input_commitment.is_some() {
+        let bound = shape.holder || shape.pseudonym;
+        let listed = shape.status || shape.signed;
+        if shape.linkable || bound || listed || req.input_commitment.is_some() {
             return Err(Error::UnsupportedChecks);
         }
         let program = shape.program.clone().ok_or(Error::UnsupportedQuery)?;
@@ -318,6 +320,7 @@ impl Session<'_> {
             statement: statement.clone(),
             slots,
             blinder,
+            pseudonym: Default::default(),
             pq_blinder: Fr::from(0),
             agreed: Some(messages.to_vec()),
         };
@@ -535,6 +538,7 @@ impl Session<'_> {
         rows.check(&mut party, &z, &mut coefficients, |_| true)?;
         let proof = self.prove(&mut party, &z, rows)?;
         let evidence = Evidence {
+            pseudonym: None,
             answer,
             select,
             graph: None,

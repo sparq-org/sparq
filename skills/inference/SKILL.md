@@ -752,7 +752,9 @@ let rows = sparq_engine::query_prepared(&graph, &prepared)?;
   `pruned_inclusion`, `pruned_disjoint` and `skipped_axioms`.
 - **Extraction.** Ignore domain and range declarations on an `owl:AnnotationProperty`
   and subproperty axioms with one on either side, unless the property also has an
-  object or datatype property declaration. Multiple distinct `owl:onProperty` values
+  object or datatype property declaration. If a declared object or datatype property
+  is a subproperty of an annotation-only property, the ignored axiom counts once
+  toward `skipped_axioms`. Multiple distinct `owl:onProperty` values
   or fillers of the same kind make each axiom using the restriction a counted skip.
 - **Consistency.** `TBox::fully_captured()` checks `skipped == 0 && unrecognised_schema == 0`.
   This covers classification of the schema triples, including unrecognised declarations
@@ -1366,6 +1368,14 @@ the profile.
   rule concludes, and the premise can hold no scoped clause; a backward rule with a
   variable predicate in its conclusion can meet any goal. These cases return a
   quantified-antecedent error.
+- **Filters on a universal without a value (GH #7733).** With
+  `@forAll :z. :z :k { :z :p :b }.`, the filter `?y log:notEqualTo :m` passes for every
+  `:z` but `:m`. It is undecided: the row is dropped, and `log:notIncludes`,
+  `log:forAllIn` and `log:collectAllIn` do not hold over a clause that lacks a row for
+  this reason. `log:equalTo` and `log:notEqualTo` are undecided when some values make
+  the two terms equal and they are not the same term already: `( ?y :a )` and
+  `( :m :b )` always differ. The `math:` and `string:` filters are undecided when an
+  operand is such a universal. The same holds for a rule variable that nothing bound.
 - **Quoted universals are rigid.** In a value or inline `log:includes`,
   `log:notIncludes` or `log:supports` pattern, the formula's own universal matches
   only itself. A ground instance cannot satisfy that pattern. A pattern blank can

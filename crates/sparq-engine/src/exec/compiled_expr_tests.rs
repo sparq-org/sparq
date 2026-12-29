@@ -63,7 +63,7 @@ fn bnode_string_avoids_named_graph_terms_and_graph_names() {
     // Keep the row scope fixed and store each candidate in turn. This forces
     // collisions without predicting the scope or duplicating the label format.
     let mint = |dataset: &Graph| {
-        let active = view::named_graph(dataset, &name).unwrap();
+        let active = view::named_graph(dataset, &name).unwrap().unwrap();
         let local = LocalVocab::for_dataset(dataset);
         let result = eval_expr(active, &local, &b, &[], &expr).unwrap();
         let Value::Term(term @ Term::BlankNode(_)) = result else {

@@ -677,8 +677,8 @@ impl VerifierKey {
         }
         Ok(Self {
             // Recompute e(alpha, beta) locally. Never decode prepared pairings.
-            shape,
             fixed_setup_bytes: 7 + artifact.compressed_size(),
+            shape,
             prepared: prepare_verifying_key(vk),
             inputs: Arc::new(inputs::Table::new(&vk.gamma_abc_g1[1..])),
             digest: vk_digest(vk),
@@ -718,8 +718,9 @@ impl Setup {
     fn header(&self) -> Vec<u8> {
         let mut bytes = vec![
             self.1.slots,
-            self.1.holder as u8,
+            self.1.holder as u8 | ((self.1.pseudonym as u8) << 1),
             self.1.status as u8
+                | ((self.1.signed as u8) << 7)
                 | ((self.1.linkable as u8) << 1)
                 | match self.1.schema {
                     sparq_merkle_suite::columns::WIDE_SCHEMA => 4,
@@ -751,7 +752,7 @@ impl Setup {
         Self::decode_with_pin(bytes, None)
     }
     fn decode_with_pin(bytes: &[u8], pin: Option<Digest>) -> crate::Result<Self> {
-        let &[slots, holder @ 0..=1, flags @ 0..=127, ref rest @ ..] = bytes else {
+        let &[slots, holder @ 0..=2, flags, ref rest @ ..] = bytes else {
             return Err(Error::Key);
         };
         let &[a, b, c, d, ref payload @ ..] = rest else {
@@ -760,6 +761,8 @@ impl Setup {
         let (query, rest) = payload
             .split_at_checked(u16::from_be_bytes([a, b]) as usize)
             .ok_or(Error::Key)?;
+        let signed = flags & 128 != 0;
+        let status = flags & 1 != 0;
         let schema = match flags & 116 {
             0 => sparq_merkle_suite::columns::SCHEMA,
             4 => sparq_merkle_suite::columns::WIDE_SCHEMA,
@@ -785,8 +788,10 @@ impl Setup {
             schema,
             subject: flags & 8 != 0,
             slots,
-            holder: holder != 0,
-            status: flags & 1 != 0,
+            holder: holder == 1,
+            pseudonym: holder == 2,
+            status,
+            signed,
             linkable: flags & 2 != 0,
             pq: false,
         }

@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `DataFacts` to prune impossible or redundant disjuncts and inspect the counts.
   QL requires another atom on each `owl:Thing` subject in its branch, ignores annotation-only
   domain, range and subproperty axioms, and skips axioms using ambiguous restrictions.
+  A declared object or datatype subproperty of an annotation-only property now
+  counts as a skipped axiom and triggers the CLI note.
   Rewriting stops at 100,000 distinct CQs per query. Indexed consistency checks apply
   that limit separately to each violation query.
 
@@ -117,10 +119,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   loads, and a list directly in a graph container are valid again. `sparq-core` no
   longer depends on `oxjsonld`.
 
+- **sparq-solid:** on a directory-backed store, a request with several operations can
+  include a `DELETE`/`INSERT … WHERE` with a variable `GRAPH` target. It commits as one
+  journal frame, so a crash leaves all of it or none. It is still refused, before
+  anything is written, when the default graph is in memory over directory-backed named
+  graphs, or when the request drops a graph name the dataset stores more than once.
+
+- **sparq-core / sparq-engine:** while a committed journal frame is not fully applied,
+  `Graph::check_writable`, `commit_txn_ops` and the update entry points return an error
+  until the store is reopened, which recovers the frame. A caller that commits a frame
+  itself must call `finish_txn` before the next commit or update.
+
+- **sparq-core:** a journaled commit that creates named graphs is refused before it is
+  written when the store has almost no graph slot ids left; `save` renumbers them.
+
+- **sparq-solid:** `PodStore::new` over a directory-backed store that must be reopened
+  first keeps that store and refuses every request, instead of serving an in-memory fork.
+
 - **Python:** `repr()` of a triple term is now `Term(<<( s p o )>>)` instead of the bare
   `Term(s p o)`, and carriage returns in literals are escaped.
 
 ### Fixed
+
+- **sparq-reason (N3):** `log:notEqualTo` no longer holds between a universal variable of
+  the document and a term that one of its values equals. A rule filtered by it could
+  conclude a universal statement that also covered the excluded value. Such a filter is
+  undecided, and no `log:notIncludes`, `log:forAllIn` or `log:collectAllIn` holds because
+  of it. (#7733)
+- **sparq-core:** saving or building a store over an earlier one removes its write-ahead
+  logs, so the next open does not replay old records over the new data.
 
 - **sparq-reason-ql** now returns answers that require two projected variables to
   agree or a projected variable to equal a constant. Branch filters and VALUES see
