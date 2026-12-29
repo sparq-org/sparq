@@ -15,8 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The union is visible to `EXISTS` in `BIND`, `ORDER BY` and aggregates, except
   when its pattern has a blank node or a path sequence, which is a parse error.
   With multiple variable `GRAPH` patterns the opt-in rewrite rejects more than
-  65,536 entries across their filters, counting each distinct non-reserved
-  `FROM NAMED` name once per pattern. With `legacy-union-default-graph`,
+  65,536 entries or 4 MiB of names across their filters, counting each distinct
+  `FROM NAMED` name once per pattern. The union IRI is still ignored in
+  `FROM NAMED`. With `legacy-union-default-graph`,
   `PodStore` leaves the IRI uninterpreted.
 
 ## [0.1.10] - 2026-12-28

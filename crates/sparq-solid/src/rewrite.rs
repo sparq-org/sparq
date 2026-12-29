@@ -25,7 +25,10 @@ use spargebra::term::NamedNodePattern;
 use spargebra::{Query, SparqlParser};
 use std::collections::HashSet;
 
+/// Bounds on the copies of the `FROM NAMED` list that [`limit_graph_patterns`] makes for
+/// several `GRAPH ?g` patterns: names, and bytes in those names.
 const MAX_GRAPH_FILTER_ENTRIES: usize = 65_536;
+const MAX_GRAPH_FILTER_BYTES: usize = 4 << 20;
 
 /// Rewrite `sparql` so it can only see `allowed` named graphs. Returns the rewritten
 /// query string (parse → transform → serialize round-trip).
@@ -184,10 +187,15 @@ fn limit_graph_patterns(p: &mut GraphPattern, named: &[NamedNode]) -> Result<(),
         patterns += usize::from(matches!(name, NamedNodePattern::Variable(_)));
         None
     });
-    if patterns > 1 && names.len().saturating_mul(patterns) > MAX_GRAPH_FILTER_ENTRIES {
+    let bytes: usize = names.iter().map(|n| n.as_str().len()).sum();
+    if patterns > 1
+        && (names.len().saturating_mul(patterns) > MAX_GRAPH_FILTER_ENTRIES
+            || bytes.saturating_mul(patterns) > MAX_GRAPH_FILTER_BYTES)
+    {
         return Err(format!(
-            "FROM NAMED expansion exceeds limit {MAX_GRAPH_FILTER_ENTRIES} \
-             (distinct names={}, variable GRAPH patterns={patterns})",
+            "FROM NAMED expansion exceeds limit of {MAX_GRAPH_FILTER_ENTRIES} names or \
+             {MAX_GRAPH_FILTER_BYTES} bytes (distinct names={}, bytes={bytes}, \
+             variable GRAPH patterns={patterns})",
             names.len()
         ));
     }
@@ -255,7 +263,7 @@ fn filter_graph_patterns(
 /// readable graphs. Other `FROM` clauses add nothing. Without `FROM NAMED`, `GRAPH`
 /// ranges over all readable graphs too. Otherwise it is limited to the readable names
 /// listed. The rewrite drops the dataset clause and wraps default-graph patterns in
-/// `GRAPH`. A fixed-term `DESCRIBE` therefore returns no triples with the opt-in,
+/// `GRAPH`. `DESCRIBE` therefore returns no triples with the opt-in,
 /// because the view's default graph remains empty.
 ///
 /// Without the opt-in, ordinary dataset clauses apply and the standing default graph
@@ -265,7 +273,8 @@ fn filter_graph_patterns(
 ///
 /// Returns `Err` for invalid syntax or unsupported/incompatible VERSION announcements.
 /// With the opt-in and multiple variable `GRAPH` patterns, the number of such patterns
-/// times the number of distinct non-reserved `FROM NAMED` names must not exceed 65,536.
+/// times the number of distinct non-reserved `FROM NAMED` names must not exceed 65,536, and
+/// times the total length of these names must not exceed 4 MiB.
 ///
 /// # Examples
 ///

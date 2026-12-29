@@ -302,15 +302,16 @@ Materialize the authorization view from the access-control documents, then enfor
   `UNION_DEFAULT_GRAPH_IRI`), which makes the default graph the union of the authorized named
   graphs **for that request only** (a pure function of the query's dataset clause — no
   cross-request state leak).
-  - In `FROM NAMED` the reserved IRI is treated as absent, with or without the opt-in: if it
-    is the only name listed, `GRAPH` still ranges over all readable graphs. Other listed
-    names still apply.
+  - In `FROM NAMED` the reserved IRI is treated as absent, with or without the opt-in: a
+    query that names only this IRI there behaves as if it had no `FROM NAMED` clause. Other
+    listed names still apply.
   - With the opt-in, another `FROM` adds nothing. Without `FROM NAMED`, `GRAPH` ranges over
     all readable graphs. With `FROM NAMED`, only the listed readable graphs match, even
     for `GRAPH <g> { }`. The default graph remains the full readable union.
   - With the opt-in and multiple `GRAPH ?g` patterns, the rewrite rejects a query if the
     number of distinct non-reserved `FROM NAMED` names times the number of variable `GRAPH`
-    patterns exceeds 65,536. Patterns inside `EXISTS` and subqueries count too.
+    patterns exceeds 65,536, or the total length of these names times that number exceeds
+    4 MiB. Patterns inside `EXISTS` and subqueries count too.
   - **fail-closed, exact-match**: a near-miss IRI is a normal (absent, per-pod-model) dataset
     reference that contributes nothing and never widens — it does NOT silently enable the
     union default graph. At this string API there is no "malformed opt-in value" (the signal
@@ -322,7 +323,7 @@ Materialize the authorization view from the access-control documents, then enfor
     is added, design record §5.4(a)). Default public surface: `UNION_DEFAULT_GRAPH_IRI`
     (const) + `wrap_for_view_opt_in(sparql) -> Result<String, _>` (the spec-conformant
     read-path rewrite, the differential oracle for the enforcement path). With the opt-in,
-    `DESCRIBE` of a fixed term yields no triples because the rewrite drops the dataset
+    `DESCRIBE` yields no triples because the rewrite drops the dataset
     clause and the view's default graph is empty.
   - **security invariant (preserved by the flip):** empty-by-default is strictly MORE
     conservative than union-always — it can only ever REMOVE a bare pattern's default-graph

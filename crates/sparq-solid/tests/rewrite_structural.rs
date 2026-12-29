@@ -276,7 +276,7 @@ fn union_rejects_one_entry_above_the_limit() {
     let q = union_query([0], &"GRAPH ?g {} ".repeat(65_537));
     assert_eq!(
         wrap_for_view_opt_in(&q).err().as_deref(),
-        Some("FROM NAMED expansion exceeds limit 65536 (distinct names=1, variable GRAPH patterns=65537)")
+        Some("FROM NAMED expansion exceeds limit of 65536 names or 4194304 bytes (distinct names=1, bytes=6, variable GRAPH patterns=65537)")
     );
 }
 
@@ -286,10 +286,23 @@ fn union_counts_graph_patterns_in_exists_and_subqueries() {
         0..32_769,
         "{ SELECT ?g WHERE { GRAPH ?g {} } } FILTER EXISTS { GRAPH ?h {} }",
     );
-    assert_eq!(
-        wrap_for_view_opt_in(&q).err().as_deref(),
-        Some("FROM NAMED expansion exceeds limit 65536 (distinct names=32769, variable GRAPH patterns=2)")
-    );
+    let error = wrap_for_view_opt_in(&q).unwrap_err();
+    assert!(error.contains("distinct names=32769"), "{error}");
+    assert!(error.ends_with("variable GRAPH patterns=2)"), "{error}");
+}
+
+#[test]
+fn union_limits_the_bytes_of_long_names_too() {
+    let query = |length: usize, patterns: usize| {
+        let name = format!("urn:{}", "x".repeat(length - 4));
+        let body = "GRAPH ?g {} ".repeat(patterns);
+        format!("ASK FROM <{UNION_DEFAULT_GRAPH_IRI}> FROM NAMED <{name}> {{ {body} }}")
+    };
+    assert!(wrap_for_view_opt_in(&query(1 << 20, 4)).is_ok());
+    let error = wrap_for_view_opt_in(&query((1 << 20) + 1, 4)).unwrap_err();
+    assert!(error.contains("bytes=1048577"), "{error}");
+    // One pattern copies the list once.
+    assert!(wrap_for_view_opt_in(&query(5 << 20, 1)).is_ok());
 }
 
 #[test]
