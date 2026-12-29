@@ -29,7 +29,7 @@ fn key(x: &Cell, id: &Wire, live: &Bit, scope: &Wire, several: bool) -> Result<W
         x.is(DATETIME)? | x.is(LOCAL_TIME)?,
         x.is(DATE)?,
         string.clone(),
-        tagged,
+        tagged.clone(),
     ]
     .into_iter()
     .enumerate()
@@ -46,10 +46,12 @@ fn key(x: &Cell, id: &Wire, live: &Bit, scope: &Wire, several: bool) -> Result<W
     payload += Wire::from(x.is(DATETIME)?);
     let payload = live.select(&payload, &constant(0))?;
 
-    // A short string is one term per value. Signed words that disagree would
-    // tie with the real term, and the row order would decide between them.
-    let string = live & string;
-    (id - &x.value - Fr::from(TEXT_BASE)).require_zero_when(&string)?;
+    // A short string is one term per language and value. Signed words that
+    // disagree would tie with the real term, and the row order would decide
+    // between them.
+    let tag = tagged.select(&x.kind, &constant(0))?;
+    (id - &x.value - Fr::from(TEXT_BASE) - tag * Fr::from(1u128 << 125))
+        .require_zero_when(&(live & &text))?;
     let no_iri = iri.is_constant() && !iri.value()?;
     if several || !no_iri {
         let bits = payload.bounded_bits(if no_iri { 128 } else { 240 })?;
@@ -70,10 +72,7 @@ fn key(x: &Cell, id: &Wire, live: &Bit, scope: &Wire, several: bool) -> Result<W
 }
 impl Database {
     pub(super) fn sort_key(&self, x: &Cell, live: &Bit) -> Result<Wire> {
-        let id = match &self.powers {
-            Some([r, square, _]) => &x.id - r * Fr::from(STRING) - &x.value * square,
-            None => x.id.clone(),
-        };
+        let id = self.bare(x);
         key(x, &id, live, &self.iri_scope(), self.powers.is_some())
     }
     /// The sort tuple of every row. Descending keys are negated, so smaller

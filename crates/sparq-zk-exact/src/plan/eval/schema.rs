@@ -9,10 +9,14 @@
 //! A cut compares rows of several issuers, so its order must follow from the
 //! terms. `order::key` ties the identity of a sorted short string to its value
 //! and keeps every value in the interval of its family, and strings and
-//! booleans in the range of their values. The numeric profile also signs separate sort words for quantities and subjects. There one issuer
-//! states that different terms have different words in the right order. With
-//! several credentials these words only choose among rows with equal keys, and
-//! the identities decide what they leave open.
+//! booleans in the range of their values. The identity of a date is a hash, so
+//! a sort key that reads it, as `sameTerm` does, takes the word of the issuer
+//! that it names the date of the value.
+//!
+//! The numeric profile also signs separate sort words for quantities and
+//! subjects. There one issuer states that different terms have different words
+//! in the right order. With several credentials these words only choose among
+//! rows with equal keys, and the identities decide what they leave open.
 //!
 //! A string whose digits are not canonical can still lie between two real
 //! ones, where a real neighbor would remove the same rows of other issuers. Or

@@ -434,8 +434,8 @@ fn stays(q: &str, honest: &Imported, odd: &Imported) {
     let plan = r.admit(r.verification_key).unwrap();
     for slots in [[honest, odd], [odd, honest]] {
         let p = Relation::select(&r, &plan, &slots, &Inputs::default());
-        let removed = p
-            .is_ok_and(|p| p.statement.answer && valid(&local(r.shape().unwrap()), p.clone()));
+        let removed =
+            p.is_ok_and(|p| p.statement.answer && valid(&local(r.shape().unwrap()), p.clone()));
         assert!(!removed, "{q}");
     }
 }
@@ -473,8 +473,8 @@ fn no_signed_string_comes_before_the_empty_one() {
 #[test]
 fn no_signed_boolean_or_tagged_string_leaves_its_range() {
     let fact = |s: u8, o: &str| format!("<urn:{s}> <urn:payments:category> {o} .\n");
-    let [no, yes] = ["false", "true"]
-        .map(|v| format!("\"{v}\"^^<http://www.w3.org/2001/XMLSchema#boolean>"));
+    let [no, yes] =
+        ["false", "true"].map(|v| format!("\"{v}\"^^<http://www.w3.org/2001/XMLSchema#boolean>"));
     let [empty, b, last] = ["", "b", &"\u{10ffff}".repeat(3)].map(|v| format!("\"{v}\"@en"));
     let one = Fr::from(1);
     let beyond = Fr::from(1u128 << 108);
@@ -498,4 +498,22 @@ fn no_signed_boolean_or_tagged_string_leaves_its_range() {
             stays(&q, &honest, &odd);
         }
     }
+}
+
+#[test]
+fn no_signed_tagged_string_takes_the_value_of_another() {
+    let fact = |s: u8, o: &str| format!("<urn:{s}> <urn:payments:category> {o} .\n");
+    let row = ":category ?v FILTER(?v = \"a\"@en || ?v = \"b\"@en) \
+        BIND(IF(sameTerm(?v, \"a\"@en), \"second\", \"first\") AS ?x)";
+    let q = format!(
+        "ASK {{ <urn:9> {row} MINUS {{ SELECT ?x {{ ?s {row} }} ORDER BY ?v ?x LIMIT 1 }} }}"
+    );
+    let honest = Imported::import(&credential(1, &fact(9, "\"a\"@en"))).unwrap();
+    for other in ["\"a\"@en", "\"b\"@en", "\"\"@en", "\"a\"@fr"] {
+        let regular = Imported::import(&credential(2, &fact(1, other))).unwrap();
+        assert!(!answer(&q, &[&honest, &regular]), "{other}");
+    }
+    let value = honest.table().pages[CATEGORY][0][5];
+    let odd = forge(2, &fact(1, "\"b\"@en"), |t| t.pages[CATEGORY][0][5] = value);
+    stays(&q, &honest, &odd);
 }
