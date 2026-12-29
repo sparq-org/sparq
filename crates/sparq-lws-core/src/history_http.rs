@@ -554,8 +554,7 @@ impl<S: Store> Context for Solid<'_, S> {
                 && entry.fields.deleted_by == self.token.web_id))
     }
     async fn purge(&self, entry: &TrashEntry) -> ServerResult<()> {
-        #[cfg(feature = "sparql-endpoint")]
-        let _snapshot_guard = self.state.sparql_snapshot_write().await;
+        let _change = self.state.writes.change().await;
 
         if !self.trash(entry).await? {
             return Err(ServerError::Forbidden);
@@ -563,8 +562,7 @@ impl<S: Store> Context for Solid<'_, S> {
         self.store().purge_trash(&entry.member).await
     }
     async fn restore(&self, member: &str, target: &str, parent: &str) -> ServerResult<()> {
-        #[cfg(feature = "sparql-endpoint")]
-        let _snapshot_guard = self.state.sparql_snapshot_write().await;
+        let _change = self.state.writes.change().await;
 
         self.state
             .authorize_iri(
@@ -575,7 +573,7 @@ impl<S: Store> Context for Solid<'_, S> {
             )
             .await?;
         self.state
-            .authorize_iri(
+            .authorize_write(
                 target,
                 crate::authz::AccessMode::Write,
                 self.token,
@@ -753,29 +751,15 @@ pub(crate) fn spawn_solid_sweep<S: Store + 'static>(
         return;
     }
     let weak = std::sync::Arc::downgrade(state);
-    tokio::spawn(async move {
-        let every = HISTORY_SWEEP_EVERY;
-        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            ticks.tick().await;
-            let Some(state) = weak.upgrade() else {
-                return;
-            };
-            let _ = tokio::time::timeout(
-                HISTORY_SWEEP_TIMEOUT,
-                async {
-                    #[cfg(feature = "sparql-endpoint")]
-                    let _snapshot_guard = state.sparql_snapshot_write().await;
-
-                    state
-                        .store
-                        .sweep_history(crate::clock::now(), HISTORY_SWEEP_BATCH)
-                        .await
-                },
-            )
-            .await;
-        }
+    spawn_sweep(state.drain.clone(), move || {
+        let state = weak.upgrade()?;
+        Some(async move {
+            let _change = state.writes.change().await;
+            let _ = state
+                .store
+                .sweep_history(crate::clock::now(), HISTORY_SWEEP_BATCH)
+                .await;
+        })
     });
 }
 pub(crate) fn spawn_lws_sweep<S: Store + 'static>(state: &crate::lws::LwsState<S>) {
@@ -783,22 +767,43 @@ pub(crate) fn spawn_lws_sweep<S: Store + 'static>(state: &crate::lws::LwsState<S
         return;
     }
     let weak = state.downgrade();
+    spawn_sweep(state.cfg.drain.clone(), move || {
+        let state = weak.upgrade()?;
+        Some(async move {
+            let _ = state
+                .store
+                .sweep_history(crate::clock::now(), HISTORY_SWEEP_BATCH)
+                .await;
+        })
+    });
+}
+
+/// Run each `sweep` under [`HISTORY_SWEEP_TIMEOUT`] every [`HISTORY_SWEEP_EVERY`] until its
+/// state is gone or a drain begins. A sweep may be cut short, as by its timeout, so nothing is
+/// pruned after the final checkpoint.
+fn spawn_sweep<F, Fut>(drain: Option<crate::drain::Drain>, sweep: F)
+where
+    F: Fn() -> Option<Fut> + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
     tokio::spawn(async move {
+        let drain = crate::drain::begun(drain);
+        tokio::pin!(drain);
         let every = HISTORY_SWEEP_EVERY;
         let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            ticks.tick().await;
-            let Some(state) = weak.upgrade() else {
+            tokio::select! {
+                () = &mut drain => return,
+                _ = ticks.tick() => {}
+            }
+            let Some(sweep) = sweep() else {
                 return;
             };
-            let _ = tokio::time::timeout(
-                HISTORY_SWEEP_TIMEOUT,
-                state
-                    .store
-                    .sweep_history(crate::clock::now(), HISTORY_SWEEP_BATCH),
-            )
-            .await;
+            tokio::select! {
+                () = &mut drain => return,
+                _ = tokio::time::timeout(HISTORY_SWEEP_TIMEOUT, sweep) => {}
+            }
         }
     });
 }
@@ -905,7 +910,7 @@ mod tests {
     #[tokio::test]
     async fn solid_restore_waits_for_sparql_snapshot() {
         let (state, token, member) = trashed_resource().await;
-        let read = state.sparql_snapshot_read().await;
+        let read = state.writes.snapshot(true).await;
         let source = public_url(BASE, false, &member, false);
         let req = axum::http::Request::builder()
             .method(Method::POST)
@@ -953,7 +958,7 @@ mod tests {
     async fn solid_purge_waits_for_sparql_snapshot() {
         let (state, token, member) = trashed_resource().await;
         let entry = state.store.trash_entry(&member).await.unwrap().unwrap();
-        let read = state.sparql_snapshot_read().await;
+        let read = state.writes.snapshot(true).await;
         let path = public_url(BASE, false, &member, false);
         let req = axum::http::Request::builder()
             .method(Method::DELETE)
@@ -991,7 +996,7 @@ mod tests {
     async fn solid_history_sweep_waits_for_sparql_snapshot() {
         let (state, _, member) = trashed_resource().await;
         let entry = state.store.trash_entry(&member).await.unwrap().unwrap();
-        let read = state.sparql_snapshot_read().await;
+        let read = state.writes.snapshot(true).await;
         spawn_solid_sweep(&state);
         // Paused time lets the actual maintenance task reach its first tick.
         tokio::time::sleep(HISTORY_SWEEP_EVERY + std::time::Duration::from_millis(1)).await;

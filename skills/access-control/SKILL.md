@@ -273,16 +273,25 @@ Materialize the authorization view from the access-control documents, then enfor
   agent-unconstrained and granted `auth:Public`, i.e. everyone including anonymous).
   Opt-in `acp-vc` feature — the **trust-the-issuer** backend that populates the map:
   `VcRequirement::new(requirement, issuer_did, credential_type).with_claim(pred, obj)` plus
-  `VerifiedCredentials::admit_data_integrity(credential_triples, proof, resolver, reqs)`,
+  `VerifiedCredentials::admit_data_integrity(credential_triples, proof, resolver, now, reqs)`,
   which verifies a W3C Data Integrity `eddsa-rdfc-2022` proof via `sparq-vc` and records the
   requirements the credential satisfies for its `credentialSubject` — refused
   (`VcAdmitError::AmbiguousSubject`, nothing recorded) unless the graph names exactly ONE
   distinct subject, since the proof binds to the RDFC-1.0 CANONICAL form and a two-subject
   credential would otherwise bind its holding to whichever subject was presented first.
+  `now` is your clock as an `xsd:dateTimeStamp` (`2026-06-01T12:00:00Z`). The whole
+  credential is refused unless the proof purpose is `assertionMethod`
+  (`VcAdmitError::Purpose`), `now` is within the proof's `created`/`expires` and the
+  credential's `validFrom`/`validUntil` (or `issuanceDate`/`expirationDate`) period
+  (`Validity`), the graph has one `VerifiableCredential` node (`AmbiguousCredential`) and
+  its `issuer` is the signer's DID (`IssuerMismatch`). `credential_type` is read from that
+  node and claims from the subject. A graph with no `VerifiableCredential` node is still
+  accepted: the type is then read from the subject and the issuer may be absent.
   **Honest scope:**
   authenticity + integrity + non-repudiation ONLY — it reveals the whole credential to the
   verifier and makes **no** privacy, unlinkability, zero-knowledge or selective-disclosure
-  claim; revocation and expiry are not checked (a holding lasts until re-materialization).
+  claim; revocation is not checked and expiry only at `now` (a holding lasts until
+  re-materialization).
   The zero-knowledge backend (prove an attribute without revealing the credential) is NOT
   wired: it needs the ZK estate, whose external accredited-cryptographer audit is PENDING
   (`sq-qhy4`).
@@ -468,15 +477,16 @@ Materialize the authorization view from the access-control documents, then enfor
   principal, `Control` holders included (the legitimate route to author an ACL is a
   `Control`-gated write of the governed resource's own ACL, never a child mint — so the
   create path stays uniformly closed). The guard is deliberately broader than the exact-case
-  suffix the resolver derives: case variants (`secret.ACL`), the container-child trailing
-  slash (`secret.acl/`), the bare `.acl`/`.acr`, and percent-encoded spellings (`secret%2Eacl`,
+  suffix the resolver derives: case variants (`secret.ACL`), trailing slashes and dots
+  (`secret.acl/`, `secret.acl.`), the bare `.acl`/`.acr`, and percent-encoded spellings (`secret%2Eacl`,
   `secret.ac%6C`, double-encoded, or a smuggled `%2F`) are all refused; a mid-path `.acl`
   (`x.acl/child`) and a name that merely contains `acl` are not. Unusable child names (empty,
   `.`/`..`, any decoded path separator) and a non-slash-terminated `container` are refused
   the same way. **The refusal is DEFINITIVE (`Resolved` ⇒ 403), never retryable** — it does
   not depend on the ACL state, so a transient/`Unloaded` condition can never downgrade it to
   "try again". When the name is benign the decision is exactly `decide(container, mode)`,
-  fail-closed contract unchanged. `mode` is what the create verb requires on the CONTAINER
+  fail-closed contract unchanged. The predicate lives in the dependency-free `sparq-control-name`
+  crate, which the LWS server's create paths use too. `mode` is what the create verb requires on the CONTAINER
   (`Append` for POST, `Write` for a PUT-create); this crate's rules do not materialize WAC's
   `Write` ⇒ `Append` subsumption, so ask for the mode you mean. `is_control_document_name`
   is public so a resource server applies the SAME predicate at its own mint chokepoint and
@@ -1248,7 +1258,9 @@ path, `sq-wvne`). The ZK estate it composes with is externally **unaudited**
 operator-asserted by default (`trust:issuerKey` hex, the live forgery vector D′); the **opt-in
 `did` feature** (`sq-pfae.3`) lets a rule bind its key from a `trust:issuerDid` instead —
 `sparq_trust::{DidKeyResolver, DidWebResolver, resolve_rule_keys}`, `did:key` offline self-cert +
-a pluggable `did:web` fetcher (no HTTP client forced on the default build). This **narrows** D′ but
+a pluggable `did:web` fetcher (no HTTP client forced on the default build). A `did:web` value
+must be the DID URL of one verification method (`did:web:gov.example#key-1`), which the document
+lists under `assertionMethod` with the DID as its controller; a bare `did:web` DID is refused. This **narrows** D′ but
 is no absolute anchor: `did:key` is self-certifying, `did:web` only as strong as host/TLS. Open
 problems are respected as documented limitations, never solved: `sq-tu4e` (no in-reasoner NAF over
 derived facts; `revoked` is input-only; no deny-on-disagreement) and `sq-wvne` (ZK privacy) are
@@ -1463,13 +1475,23 @@ worked example is the golden test: empty under Alice's strict preference, non-em
 chains — `secx:AdversaryModel` (`Malicious ⊐ Covert ⊐ SemiHonest`) and `secx:CorruptionThreshold`
 (`DishonestMajority ⊐ HonestMajority ⊐ SuperHonestMajority`, ordered by how much corruption is
 *tolerated*) — with `secx:requiresAdversaryModel` / `secx:requiresCorruptionThreshold` as their
-leftOperands. `secx:assumption` stays human-facing PROVENANCE: this reasoner keys only on
-`(dimension, level)`, so an `secx:assumption secx:SemiHonest` triple alone can never be discharged.
+leftOperands.
 `sparq-mpc` ships its per-protocol levels as `crates/sparq-mpc/ontologies/secprop-mpc-methods.ttl`
 (behind its default-OFF `secprop-annotations` feature, surfaced as `sparq_mpc::secprop::annotations_n3()`),
 so `requiresAdversaryModel gteq secx:Malicious` mechanically excludes **every** `sparq-mpc` protocol
 while `gteq secx:SemiHonest` admits them — the exclusion is computed by THIS reasoner, not by a
 crate-local predicate (end-to-end test `crates/sparq-mpc/tests/secprop_admissibility.rs`).
+
+**Forbidding an assumption (#3610).** `secx:forbidsAssumption odrl:eq X` requires that the method does
+not rest on assumption `X` (`secx:SemiHonest`, `secx:HonestMajority`, `secx:IssuerHonesty`, …); write one
+constraint per assumption. It is met only if the annotations state `M secx:doesNotAssume X` and no
+assertion of `M` records `secx:assumption X`. `admissible` also refuses any constraint that has more
+than one left operand, operator or right operand. A method that says nothing about `X` is refused, because a
+missing annotation does not show that the assumption is absent; so is one whose annotations contradict
+each other. Any operator but `odrl:eq` is refused. The rules are `ASSUMPTION_RULES`. No method in the
+bundled sparq-zk and `sparq-mpc` graphs states `secx:doesNotAssume` yet, so such a constraint excludes
+all of them. The dual-leaf methods record `secx:IssuerHonesty`, and every `sparq-mpc` protocol records `secx:SemiHonest` and
+`secx:HonestMajority`. These are recorded claims, not proofs.
 
 ### Property-admissibility PRE-CHECK in the admission gate — opt-in `secprop-precheck` (sq-dt5hv Phase 5 + sq-nrwqs Phase 5.1, design §5b)
 
@@ -1478,8 +1500,9 @@ crate-local predicate (end-to-end test `crates/sparq-mpc/tests/secprop_admissibi
 wires the admissibility reduction above into the REAL admission path as an **optional pre-admission check**.
 The `preference: Option<&AdmissibilityPreference>` carries the requester's machine-reasonable **ODRL privacy
 preference** — the presented proof's `method_iri` (the `zk:scheme`/`zk:cryptosuite` the registry records)
-and a `constraints: Vec<AdmissibilityConstraint>`, each a **structured** `gteq` constraint of two validated
-IRIs (`left_operand` = a `secx:requires…` operand, `right_operand` = the required level).
+and a `constraints: Vec<AdmissibilityConstraint>`, each a **structured** constraint of two validated
+IRIs (`left_operand` = a `secx:requires…` operand, `right_operand` = the required level, compared with
+`gteq`; or `left_operand` = `secx:forbidsAssumption`, `right_operand` = the assumption, with `eq`).
 
 **Phase 5.1 (sq-nrwqs) — bundled annotations + structured policy = tamper-resistant.** The caller supplies
 **no raw N3 at all**: the method's `secprop` property annotations are resolved from the bundled, drift-pinned
@@ -1583,7 +1606,7 @@ bit, verifies the list's OWN issuer signature over its RDFC-1.0 commitment — t
 *verified* graph and run the identical freshness + bit logic. **Fail-closed**: an unsigned / bad-signature /
 wrong-key / unresolvable-issuer list VC, or a verified graph with no `encodedList`, all yield
 `LiveStatus::Unknown` (deny) — never trusted. The trusted key is caller-supplied, or bound from a
-status-authority `did:key`/`did:web` issuer DID via `VerifyingLiveStatusCheck::with_did_issuer(.., did_resolver,
+status-authority `did:key`/`did:web` DID URL via `VerifyingLiveStatusCheck::with_did_issuer(.., did_resolver,
 authority_did, ..)` (the `did` feature, same binding the admission gate uses). Research-grade, externally
 **UNAUDITED** (`sq-qhy4`): a verified issuer signature, NOT a privacy/unlinkability guarantee.
 

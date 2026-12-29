@@ -265,6 +265,23 @@ class TestBomRefNormalization(unittest.TestCase):
         self.assertIn("pkg:cargo/solid-oidc-verifier@0.1.0", all_depends)
         self.assertNotIn(True, ["git+" in r for r in _walk_refs(self.norm)])
 
+    def test_git_dep_explicit_package_identity_differs_from_repository(self):
+        # Cargo writes #name@version when the package name is not the repository name.
+        raw = ("git+https://github.com/risc0/zkcrypto-bls12_381"
+               "?rev=a3192e1bc58921d42d03d99957abf3be55f9d435#bls12_381@0.8.0")
+        canonical = "pkg:cargo/bls12_381@0.8.0"
+        doc = {"components": [{"name": "bls12_381", "bom-ref": raw,
+                               "purl": f"{canonical}?vcs_url=git%2Bhttps://github.com/"
+                                       "risc0/zkcrypto-bls12_381%40a3192e1b"}],
+               "dependencies": [{"ref": raw, "dependsOn": []},
+                                {"ref": "pkg:cargo/x@1.0.0", "dependsOn": [raw]}]}
+        result = _normalize(doc)
+        self.assertEqual(result["components"][0]["bom-ref"], canonical)
+        self.assertEqual(result["components"][0]["purl"], canonical)
+        self.assertEqual(result["dependencies"][0]["ref"], canonical)
+        self.assertEqual(result["dependencies"][1]["dependsOn"], [canonical])
+        self.assertEqual(_normalize(result), result)
+
     def test_registry_ref_is_untouched(self):
         # Registry deps are already host-independent and must pass through verbatim.
         serde = next(c for c in self.norm["components"] if c["name"] == "serde")

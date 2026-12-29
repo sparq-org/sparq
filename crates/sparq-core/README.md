@@ -33,7 +33,7 @@ assert_eq!(count, 1);
 `numeric_literal_f64` gives a possibly rounded image within arithmetic capacity. `numeric_cache_value`
 also excludes NaN and decimals flagged by `decimal_needs_exact_comparison`. Check `Graph::has_decimal_needing_exact_comparison` before a cache-only scan to avoid dropping valid exact values.
 
-`temporal::ExactTimeline` / `Graph::exact_temporal_value` borrow exact fractional keys with checked calendar/timezone parsing; initialized keys survive dictionary appends, which parse only new temporal IDs. Legacy epoch caches remain approximate.
+`temporal::ExactTimeline` / `Graph::exact_temporal_value` borrow exact fractional keys with checked calendar/timezone parsing; `ExactTimeline::whole_micros` abbreviates one to an integer sort key; initialized keys survive dictionary appends, which parse only new temporal IDs. Legacy epoch caches remain approximate.
 Raw lexicals preserve whitespace; dateTimeStamp requires a timezone. Malformed input returns `None`; [API details](../../skills/data-formats/SKILL.md) cover range and cost.
 Pair `ExactTimeline::equality_key()` with `ExactTemporal::kind` for exact equality.
 

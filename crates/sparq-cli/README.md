@@ -16,7 +16,7 @@ decompression; SELECT/ASK results render as a table, TSV, CSV, XML or JSON.
 ## 🚀 Quickstart
 
 ```sh
-# Query a file (Turtle / N-Triples / N-Quads / TriG, optionally .gz / .bz2 / .zst)
+# Query a file (Turtle / N-Triples / N-Quads / TriG / JSON-LD / RDF/XML, optionally .gz / .bz2 / .zst)
 cargo run --release -p sparq-cli -- query data.ttl turtle \
   'SELECT ?s ?o WHERE { ?s <http://schema.org/name> ?o } LIMIT 10'
 
@@ -32,6 +32,8 @@ cargo run --release -p sparq-cli -- query data.ttl turtle 'SELECT * WHERE { ?s ?
 
 - **`query`** — load a file and run one query; SELECT/ASK output as table / tsv / csv / xml /
   json (`--format`), CONSTRUCT/DESCRIBE as N-Triples.
+- **`--shapes <shapes-file>`** on `query` / `query-mmap` *(opt-in `shacl`)* — read SHACL validation results
+  of the loaded graph as rows of `SERVICE <urn:sparq:shacl:validate> { … }`, and join them with the data.
 - **`build` / `query-mmap`** — build on-disk indexes once and query them memory-mapped.
 - **`memstat <file> <format> [compressed]`** reports encoding, permutation count, heap and Linux
   post-load and peak RSS. Load time includes the default mimalloc collection. Opt in to
@@ -41,7 +43,8 @@ cargo run --release -p sparq-cli -- query data.ttl turtle 'SELECT * WHERE { ?s ?
   with optional `--json <path>` (`name`, `rows`, `min_micros`). Keep timings out of commits.
 - **`dump <file> <in-fmt> <out-fmt>`** — re-serialize to stdout: `turtle[-pretty]` / `trig[-pretty]` /
   `nquads` / `ntriples` / `jsonld[-expanded|-flattened|-compacted]` / `jsonld-pretty…`; `jsonld-compact[-pretty]`
-  runs full W3C JSON-LD 1.1 Compaction against `--context <ctx.jsonld>`. The matrix is the `serialize-rdf`
+  runs full W3C JSON-LD 1.1 Compaction against `--context <ctx.jsonld>` and `jsonld-framed[-pretty]` Framing
+  with `--frame <frame.jsonld>` (`--jsonld-base`, `--rdf-direction`, opt-in `--allow-remote-contexts`). The matrix is the `serialize-rdf`
   feature (default-on via `jsonld`). <!-- sq-0kq6k --> Opt-in **`streaming-serialization`** streams
   `turtle`/`trig` straight to stdout (byte-identical, no whole-document `String`); a broken pipe
   (`dump … | head`) exits quietly instead of panicking.
@@ -55,9 +58,8 @@ cargo run --release -p sparq-cli -- query data.ttl turtle 'SELECT * WHERE { ?s ?
   `@graph` named graphs are preserved as a dataset) AND **writes** one (the `jsonld*` out-formats
   above), out of the box. This is a deliberate maintainer-directed exception to sparq's
   opt-in-by-default principle. It stays toggleable: `--no-default-features --features mmap,mimalloc,dict-spill`
-  drops the `oxjsonld` parser (and a `jsonld` input then errors, exit 2). What is default-on now:
-  JSON-LD **parse + serialise + full 1.1 Compaction/Framing**; full conneg-conformance ratcheting
-  is on the [sq-oy1f](https://github.com/sparq-org/sparq/issues/757) roadmap.
+  drops the `oxjsonld` parser and RDF/XML (such an input then errors, exit 2).
+- **RDF/XML input is default-on** (`rdfxml`) for every loading subcommand.
 - **`--reason <rdfs|owl-rl|n3>`** — opt-in forward-chaining materialization before query.
 - **`--reason datalog:<rules.dlog>`** *(opt-in `datalog`; sq-p4zci)* — run a **stratified Datalog** program
   over the parsed triples, then query the closure: negation as failure + `AGGREGATE`/`FILTER`, which monotone RDFS/OWL-RL
@@ -98,11 +100,9 @@ cargo run --release -p sparq-cli -- query data.ttl turtle 'SELECT * WHERE { ?s ?
   `!bound` anti-join; sq-7d3dj.30.13), so the shipped binary and every canonical
   benchmark run the same plans. The engine **library** defaults stay lean (both OFF there).
 - **Transparent decompression** — `.gz` / `.bz2` / `.zst` inputs detected by content.
-  The gzip path defaults to the pure-Rust `miniz_oxide` backend; the opt-in, native-only
-  `zlib-ng` cargo feature (`cargo build -p sparq-cli --features zlib-ng`, or
-  `--features hdt,zlib-ng` to extend it to `.hdt.gz`) swaps in the faster zlib-ng C
-  backend for gzip inflate at zero code change. Off by default; native-only, so it never
-  reaches the wasm build.
+  The gzip path defaults to the pure-Rust `miniz_oxide` backend; the opt-in, native-only `zlib-ng`
+  cargo feature (`cargo build -p sparq-cli --features zlib-ng`, or `--features hdt,zlib-ng` to extend it to
+  `.hdt.gz`) swaps in the faster zlib-ng C backend for gzip inflate. Off by default; never in the wasm build.
 
 ## 📚 Learn more
 
