@@ -92,7 +92,11 @@ pub fn bank_with_p256(ecdsa: &p256::ecdsa::SigningKey) -> (Wallet, Vec<IssuerKey
     let sd = p256::ecdsa::SigningKey::random(&mut OsRng);
     let bbs = sparq_zkrdf::bbs::SecretKey::generate();
     let schnorr = sparq_zk::sig::SecretKey::generate().unwrap();
-    let config = "_:proof <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n_:proof <https://w3id.org/security#verificationMethod> <urn:bank:sn> .\n";
+    let config = sparq_merkle_suite::configuration(
+        sparq_merkle_suite::poseidon::SCHNORR_POSEIDON2_MERKLE_2026,
+        &oxrdf::NamedNode::new_unchecked("urn:bank:sn"),
+        None,
+    );
     let mut seed = [0; 32];
     OsRng.fill_bytes(&mut seed);
     let mut salt = [0; 32];
@@ -105,6 +109,7 @@ pub fn bank_with_p256(ecdsa: &p256::ecdsa::SigningKey) -> (Wallet, Vec<IssuerKey
         .unwrap()
         .to_nquads();
     let wallet = Wallet {
+        columns: Vec::new(),
         vc_jwt: Vec::new(),
         ed25519: vec![ed_credential],
         mldsa44: vec![sign_mldsa44(&doc, "urn:bank:ml", &mldsa).unwrap()],
@@ -123,7 +128,7 @@ pub fn bank_with_p256(ecdsa: &p256::ecdsa::SigningKey) -> (Wallet, Vec<IssuerKey
         zkrdf: vec![sparq_zkrdf::issue(&bbs, DOCUMENT).unwrap()],
         circuit: vec![Credential {
             credential: sparq_merkle_suite::poseidon::issue_deterministic(
-                DOCUMENT, config, &schnorr, &seed,
+                DOCUMENT, &config, &schnorr, &seed,
             )
             .unwrap(),
             issuer: schnorr.public_key(),
@@ -161,6 +166,14 @@ pub fn bank_with_p256(ecdsa: &p256::ecdsa::SigningKey) -> (Wallet, Vec<IssuerKey
     )
 }
 
+/// The offers for one cryptosuite. A request lists each method IRI once, so a
+/// verifier that accepts several suites sends one request for each.
+pub fn for_suite<'a>(methods: &[&'a dyn ProofMethod], suite: &str) -> Vec<&'a dyn ProofMethod> {
+    let mut methods = methods.to_vec();
+    methods.retain(|m| m.declaration().suite == suite);
+    methods
+}
+
 pub fn request(query: &str, keys: &[IssuerKey], methods: &[&dyn ProofMethod]) -> Request {
     let mut challenge = [0; 32];
     OsRng.fill_bytes(&mut challenge);
@@ -169,7 +182,7 @@ pub fn request(query: &str, keys: &[IssuerKey], methods: &[&dyn ProofMethod]) ->
         query: query.into(),
         keys: keys.to_vec(),
         methods: methods.iter().map(|m| m.declaration()).collect(),
-        modes: vec![Mode::Hidden, Mode::Disclosed],
+        modes: vec![Mode::Hidden, Mode::Revealed],
         challenge,
         audience: AUDIENCE.into(),
         valid_from: start,

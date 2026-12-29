@@ -99,7 +99,8 @@
 //! - [`signed_outcome`] — each holder signs a commitment to its private inputs before
 //!   the run, and all holders sign the outcome. Evidence for an audit, not a proof.
 //! - [`wan`] — picks a comparison protocol by network. [`low_round`] has the ones with few
-//!   rounds, and [`text_match`] uses them for prefix and equality tests of a secret text.
+//!   rounds, and [`text_match`] and [`text_regex`] use them to search a secret text for fixed
+//!   strings and regular expressions.
 //! - [`partial`] — shared value types crossing module boundaries
 //!   ([`PartialResult`], [`HolderId`], [`MpcError`]). No crypto.
 //!
@@ -172,6 +173,9 @@ pub mod auth_disclose;
 // covered it and both operands of every multiplication so far. Trusted-dealer model, not
 // externally reviewed: see the module docs' "Security tier".
 pub mod auth_join;
+// The MAC session without a trusted dealer: joint key, masks and shuffle, and inputs shared by
+// their owners (sq-km34, #3534). Not externally reviewed: see the module docs.
+pub mod joint_mac;
 // sq-sxm: the (security model × N × query class) benchmark MATRIX
 // harness + its deterministic communication/round/multiplication counter — the
 // IN-PROCESS counting tier (Tier 1). New modules, isolated from the protocol
@@ -204,10 +208,8 @@ pub mod bounded_path;
 // reconstructed. Honest-majority / semi-honest only. See the module docs.
 pub mod field;
 // sq-py8h.4: hidden-key endpoint DISTINCT — collapse duplicate SECRET
-// endpoint pairs (both endpoints private keys) via the secret-control oblivious sort
-// (SortingNetwork compare-exchange decided by a never-opened secure comparator +
-// arithmetic conditional swap) + adjacent-equality scan (secret keep-bit) +
-// oblivious compaction (oblivious_set_output). The gated sub-piece of the bounded
+// endpoint pairs (both endpoints private keys) on shared keys and shared terms: oblivious
+// sort + adjacent-equality scan (secret keep-bit) + oblivious output. The gated sub-piece of the bounded
 // property-path operator; needs the now-landed secure comparator (sq-rrz4) + degree
 // reduction (sq-dvuc). Honest-majority / semi-honest only. See the module docs.
 pub mod hidden_distinct;
@@ -243,8 +245,7 @@ pub mod signed_outcome;
 // protocol's trust model as `secx:property`/`secx:level` claims on the ordered
 // `secx:AdversaryModel` / `secx:CorruptionThreshold` dimensions, so a preference
 // requiring malicious / dishonest-majority security is discharged by the SHARED N3
-// admissibility reasoner (`sparq_trust::admissible`) rather than resting on the
-// inert `secx:assumption` provenance. Behind the default-OFF `secprop-annotations`
+// admissibility reasoner (`sparq_trust::admissible`). Behind the default-OFF `secprop-annotations`
 // feature; pure `const &str` + Turtle data over the zero-dependency
 // `sparq-secprop-vocab` leaf. NO protocol is annotated `secx:Malicious` — the
 // module docs give the honesty rules.
@@ -321,6 +322,7 @@ pub mod three_party;
 // Comparisons in few rounds, the choice between them by network, and text tests on top.
 pub mod low_round;
 pub mod text_match;
+pub mod text_regex;
 pub mod wan;
 
 // sq-nuok: adversarial-share negative suite + 'no fake crypto' stub
@@ -373,7 +375,7 @@ pub use batched::{per_row_sum, BatchedAuthShares, BatchedShares, RowBinding};
 // sq-sxm: the benchmark-matrix harness surface (in-process counting tier).
 pub use bench::{
     cell, run_matrix, tamper_evident_cell, CellSecurity, Integrity, MatrixCell, MatrixResults,
-    QueryClass, DEFAULT_PARTIES,
+    ModelledNetworkTime, QueryClass, DEFAULT_NETWORKS, DEFAULT_PARTIES,
 };
 // sq-py8h.1: the disclosed-key bounded property-path surface.
 pub use bounded_path::{
@@ -382,6 +384,7 @@ pub use bounded_path::{
 };
 // sq-py8h.2: the HIDDEN-intermediate exactly-`k` chain surface (the
 // cryptographic regime — intermediate node-sets never opened).
+pub use hidden_path::fixed_schedule::eval_bounded_path_fixed_schedule;
 pub use hidden_path::{
     eval_bounded_path_hidden, eval_bounded_path_hidden_slots, eval_bounded_path_hidden_with_widths,
     eval_exact_k_chain_hidden, eval_exact_k_chain_hidden_slots,
@@ -421,17 +424,23 @@ pub use compare::{
 // The names do not claim the malicious tier: the guarantee is stated in the
 // trusted-dealer model and is not externally reviewed (see the module docs).
 pub use auth_compare::{
-    experimental_tamper_evident_greater_than, experimental_tamper_evident_threshold,
+    experimental_tamper_evident_greater_than, experimental_tamper_evident_greater_than_through,
+    experimental_tamper_evident_threshold, experimental_tamper_evident_threshold_through,
     open_auth_verdict,
 };
 // sq-6fv7: the IT-MAC-hardened disclose path over an EXISTING sum — the
 // three decomposition opens (a², c=sum+r, verdict) routed through the MAC-check.
 // Named like the `auth_compare` pair, for the same reason.
-pub use auth_disclose::experimental_tamper_evident_disclose_threshold_verdict;
+pub use auth_disclose::{
+    experimental_tamper_evident_disclose_threshold_verdict,
+    experimental_tamper_evident_disclose_threshold_verdict_through,
+};
 // The checked equality test and hidden-value joins, named for the same reason.
 pub use auth_join::{
-    experimental_tamper_evident_batched_join, experimental_tamper_evident_equal,
+    experimental_tamper_evident_batched_join, experimental_tamper_evident_batched_join_through,
+    experimental_tamper_evident_equal, experimental_tamper_evident_equal_through,
     experimental_tamper_evident_fully_oblivious_batched_join,
+    experimental_tamper_evident_fully_oblivious_batched_join_through,
 };
 pub use field::Fp;
 pub use holder::{Holder, HolderResult};
@@ -483,8 +492,9 @@ pub use oblivious_join::{
     MAX_SLOT_LIMBS, MAX_SLOT_WORK,
 };
 pub use dp::{
-    dp_join_output, dp_set_output_to_recipient, BudgetAccount, BudgetLedger, DpOutputCost,
-    DpParams, DpRelease, Ratio, MAX_NOISE_SHIFT,
+    dp_join_output, dp_join_output_through, dp_set_output_to_recipient,
+    dp_set_output_to_recipient_through, BitProofCost, BudgetAccount, BudgetLedger, DpOutputCost,
+    DpParams, DpRelease, FixedReleases, Ratio, MAX_FIXED_RELEASES, MAX_NOISE_SHIFT,
 };
 pub use rng::{MpcRng, SecureRng};
 // sq-yyro: the dealer-less correlated-randomness seam surface.

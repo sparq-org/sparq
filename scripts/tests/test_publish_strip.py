@@ -5,13 +5,19 @@ Needs tomlkit (.github/requirements/publish-strip.txt), like the script itself.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
+import re
+import sys
 import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
 SPEC = importlib.util.spec_from_file_location(
     "publish_strip", REPO_ROOT / "scripts" / "publish-strip.py"
 )
@@ -29,7 +35,8 @@ def _fixture(root: Path, *, research_optional: bool = True, default_research=Fal
     _write(
         root,
         "Cargo.toml",
-        '[workspace]\nmembers = ["crates/core", "crates/server", "crates/zk", "crates/conf"]\n'
+        '[workspace]\nmembers = ["crates/*"]\n'
+        'default-members = ["crates/server", "crates/zk", "crates/core"]\n'
         '[workspace.package]\nversion = "0.2.0"\n'
         '[patch.crates-io]\nspargebra = { path = "vendor/shim" }\n',
     )
@@ -90,6 +97,7 @@ class PublishStripTest(unittest.TestCase):
             self.assertIn("examples/zk_demo.rs", server["package"]["exclude"])
             ws = tomllib.loads((root / "Cargo.toml").read_text())
             self.assertEqual(ws["workspace"]["members"], ["crates/core", "crates/server"])
+            self.assertEqual(ws["workspace"]["default-members"], ["crates/server", "crates/core"])
             self.assertNotIn("patch", ws)
 
     def test_check_mode_writes_nothing(self) -> None:
@@ -99,6 +107,15 @@ class PublishStripTest(unittest.TestCase):
             before = (root / "crates/server/Cargo.toml").read_text()
             self.assertEqual(strip.main(["--check", "--root", str(root)]), 0)
             self.assertEqual((root / "crates/server/Cargo.toml").read_text(), before)
+
+    def test_does_not_write_an_empty_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = '[workspace]\nmembers = ["crates/*"]\n'
+            _write(root, "Cargo.toml", manifest)
+            _write(root, "crates/private/Cargo.toml", '[package]\nname = "private"\npublish = false\n')
+            self.assertEqual(strip.main(["--root", str(root)]), 1)
+            self.assertEqual((root / "Cargo.toml").read_text(), manifest)
 
     def test_refuses_non_optional_edge_to_unpublished_crate(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -112,24 +129,64 @@ class PublishStripTest(unittest.TestCase):
             _fixture(root, default_research=True)
             self.assertEqual(strip.main(["--check", "--root", str(root)]), 1)
 
-    def test_live_workspace_strip_plan_is_sound(self) -> None:
-        members = strip.load_workspace(REPO_ROOT)
-        removed_deps, _, removed_feats = strip.plan(members)
-        published = {n for n, (_, _, pub) in members.items() if pub}
-        for name in published:
-            self.assertNotIn("default", removed_feats[name], name)
-            for dep in removed_deps[name]:
-                self.assertNotIn(dep, published, f"{name} strips published crate {dep}")
+    def test_a_stripped_feature_is_never_a_default_nor_a_published_dependency(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _fixture(Path(tmp))
+            members = strip.load_workspace(Path(tmp))
+            removed_deps, _, removed_feats = strip.plan(members)
+            for name in ("core", "server"):
+                self.assertNotIn("default", removed_feats[name])
+                self.assertNotIn("core", removed_deps[name])
 
+    def test_check_tree_reports_each_record_that_went_stale(self) -> None:
+        row = "| [`{0}`](https://crates.io/crates/{0}) | x | [g](https://x/blob/main/skills/{1}#a) |\n"
+        core, server = row.format("sparq-core", "a/SKILL.md"), row.format("sparq-server", "a/SKILL.md")
+        manifests = {"core": "", "server": '[dependencies]\nzk = { path = "../zk", optional = true }\n',
+                     "zk": ""}
+        fork = '[package]\nname = "sparq-spargebra"\nversion = "0.4.8"\n'
+        spargebra = '{ package = "sparq-spargebra", version = "0.4.8", path = "vendor/spargebra" }'
+        for page, change, expected in (
+                (core + server, {}, []),
+                (core + server, {"fork": fork.replace("0.4.8", "0.4.9")},
+                 ["asks for sparq-spargebra 0.4.8, but vendor/spargebra holds sparq-spargebra 0.4.9"]),
+                (core + server, {"fork": fork.replace("sparq-", "")}, ["holds spargebra 0.4.8"]),
+                (core + server, {"fork": fork.replace("0.4.8", "0.4.6"),
+                                 "spargebra": spargebra.replace("0.4.8", "0.4.6")},
+                 ["0.4.6 has no resolve_iri_reference"]),
+                (core + server, {"spargebra": '{ version = "0.4" }'}, ["is not the fork"]),
+                (core, {}, ["no row for the published crate sparq-server"]),
+                (core + server + row.format("sparq-zk", "a/SKILL.md"), {}, ["sparq-zk has a row but"]),
+                (core + row.format("sparq-server", "b/SKILL.md"), {}, ["skills/b/SKILL.md, which does"]),
+                (core + "| [`sparq-server`](x) | x | none |\n", {}, ["sparq-server links no usage"]),
+                (core + server, {"server": '[dependencies]\nsparq-zk = { path = "../zk" }\n'},
+                 ["non-optional dependencies on unpublished crate 'sparq-zk'"])):
+            with self.subTest(page=page, change=change), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                change = dict(change)
+                _write(root, "Cargo.toml",
+                       '[workspace]\nmembers = ["crates/core", "crates/server", "crates/zk"]\n'
+                       f'[workspace.dependencies]\nspargebra = {change.pop("spargebra", spargebra)}\n')
+                _write(root, "vendor/spargebra/Cargo.toml", change.pop("fork", fork))
+                for name, text in {**manifests, **change}.items():
+                    private = "publish = false\n" if name == "zk" else ""
+                    _write(root, f"crates/{name}/Cargo.toml",
+                           f'[package]\nname = "sparq-{name}"\n{private}{text}')
+                _write(root, "skills/a/SKILL.md", "")
+                _write(root, strip.GUIDE, page)
+                out = io.StringIO()
+                # ci-fast has no tomlkit.
+                with mock.patch.object(strip, "tomlkit", None), contextlib.redirect_stdout(out):
+                    code = strip.main(["--check-tree", "--root", tmp])
+                faults = [line for line in out.getvalue().splitlines() if line.startswith("  - ")]
+                self.assertEqual((code, len(faults)), (int(bool(expected)), len(expected)), faults)
+                for fault, part in zip(faults, expected):
+                    self.assertIn(part, fault)
 
-    def test_book_crate_table_matches_publish_set(self) -> None:
-        import re
-
-        members = strip.load_workspace(REPO_ROOT)
-        published = {n for n, (_, _, pub) in members.items() if pub}
-        page = (REPO_ROOT / "book/src/getting-started/rust-crates.md").read_text()
-        rows = set(re.findall(r"^\| \[`(sparq-[a-z0-9-]+)`\]", page, re.MULTILINE))
-        self.assertEqual(rows, published)
+    def test_without_tomlkit_nothing_is_stripped_in_silence(self) -> None:
+        for args in ([], ["--check"]):
+            with mock.patch.object(strip, "tomlkit", None), self.assertRaises(SystemExit) as stopped:
+                strip.main(args)
+            self.assertIn("needs tomlkit", str(stopped.exception.code))
 
 
 if __name__ == "__main__":

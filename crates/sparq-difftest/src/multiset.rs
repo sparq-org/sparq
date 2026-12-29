@@ -11,11 +11,10 @@
 //! any relative order across engines. Comparing the full sequence element-for-element would be wrong
 //! in general (it is only safe when the sort key is a total order over the projected variables).
 //!
-//! These are pure comparators over already-normalised results; *wiring* them into the fuzz harness
-//! against a live oracle is a separate DAG node (`sq-qcnn.5`).
+//! The query differential uses these rules for every pair of engines.
 
 use crate::json::Solution;
-use crate::term::canonical_key;
+use crate::term::{canonical_key, term_equal_rdf};
 
 /// A solution's value-canonical multiset key: the sorted `(var, term-key)` pairs held **structurally**
 /// (a `Vec` of pairs, not a delimiter-joined string). Delimiter-joining would be collision-prone — a
@@ -42,6 +41,27 @@ fn sort_key(sol: &Solution, sort_vars: &[&str]) -> SortKey {
         .iter()
         .map(|v| sol.get(*v).map(canonical_key))
         .collect()
+}
+
+/// Compare two serializations of the same result by RDF term identity, preserving duplicates
+/// and lexical differences that the cross-store value comparison deliberately normalizes.
+pub fn rdf_multiset_equal(a: &[Solution], b: &[Solution]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut remaining: Vec<_> = b.iter().collect();
+    for row in a {
+        let Some(i) = remaining.iter().position(|other| {
+            row.len() == other.len()
+                && row
+                    .iter()
+                    .all(|(k, t)| other.get(k).is_some_and(|u| term_equal_rdf(t, u)))
+        }) else {
+            return false;
+        };
+        remaining.swap_remove(i);
+    }
+    true
 }
 
 /// Exact **multiset (bag) equality** of two solution sequences, order-insensitive: equal iff they
@@ -125,7 +145,24 @@ mod tests {
         }
     }
     fn sol(pairs: &[(&str, Term)]) -> Solution {
-        pairs.iter().map(|(k, t)| (k.to_string(), t.clone())).collect()
+        pairs
+            .iter()
+            .map(|(k, t)| (k.to_string(), t.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn serialization_check_keeps_lexical_form_and_multiplicity() {
+        let row = |x| Solution::from([("a".into(), int(x))]);
+        assert!(rdf_multiset_equal(
+            &[row("1"), row("2")],
+            &[row("2"), row("1")]
+        ));
+        assert!(!rdf_multiset_equal(&[row("01")], &[row("1")]));
+        assert!(!rdf_multiset_equal(
+            &[row("1"), row("1")],
+            &[row("1"), row("2")]
+        ));
     }
 
     #[test]

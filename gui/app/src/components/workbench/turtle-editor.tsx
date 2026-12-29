@@ -18,29 +18,10 @@
 
 import * as React from "react";
 
+import { EDITOR_LAYER_CLASS, HighlightLayer } from "@/components/workbench/highlight-layer";
 import { cn } from "@/lib/utils";
 import { handleEditorKeyDown } from "@/lib/editor-keys";
-import { type SparqlToken, tokenizeTurtle } from "@sparq/client";
-
-// The shared text-metrics: the highlight `<pre>` and the `<textarea>` MUST use identical font,
-// size, line-height, padding, tab size and wrapping, or the layers drift. Centralised here so
-// they can never diverge. **INVARIANT**: identical to the EDITOR_TEXT_CLASS and EDITOR_PAD_CLASS
-// in sparql-editor.tsx so all editors align with the same metrics.
-const EDITOR_TEXT_CLASS =
-  "font-mono text-[13px] leading-relaxed whitespace-pre-wrap break-words [tab-size:2]";
-const EDITOR_PAD_CLASS = "p-3";
-
-const TOKEN_CLASS: Record<SparqlToken["type"], string> = {
-  keyword: "sq-tok-keyword",
-  variable: "sq-tok-variable",
-  iri: "sq-tok-iri",
-  prefixed: "sq-tok-prefixed",
-  string: "sq-tok-string",
-  number: "sq-tok-number",
-  comment: "sq-tok-comment",
-  punctuation: "",
-  plain: "",
-};
+import { tokenizeTurtle } from "@sparq/client";
 
 export interface TurtleEditorProps {
   /** Current Turtle/N3 text (controlled). */
@@ -56,6 +37,13 @@ export interface TurtleEditorProps {
   /** Placeholder text shown when the textarea is empty. */
   placeholder?: string;
   className?: string;
+  /** `data-*` hooks for the textarea (the outer `className` sizes the editor). */
+  textareaData?: Record<`data-${string}`, string>;
+  /**
+   * Whether Tab / Shift+Tab indent. Turn it off where the editor is one field of a form, so the
+   * keyboard can still move past it. Defaults to true.
+   */
+  tabIndents?: boolean;
 }
 
 /**
@@ -75,6 +63,8 @@ export function WorkbenchTurtleEditor({
   id,
   placeholder,
   className,
+  textareaData,
+  tabIndents = true,
 }: TurtleEditorProps) {
   const preRef = React.useRef<HTMLPreElement>(null);
 
@@ -92,44 +82,21 @@ export function WorkbenchTurtleEditor({
   // always called after so its own keys still fire.
   const mergedKeyDown = React.useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      handleEditorKeyDown(e, "#", onChange);
+      if (tabIndents || e.key !== "Tab") handleEditorKeyDown(e, "#", onChange);
       onKeyDown?.(e);
     },
-    [onChange, onKeyDown],
+    [onChange, onKeyDown, tabIndents],
   );
-
-  const tokens = React.useMemo(() => tokenizeTurtle(value), [value]);
 
   return (
     <div className={cn("flex min-h-0 flex-1 flex-col", className)}>
       <div className="relative min-h-0 flex-1 bg-background">
-        {/* Highlight layer: aria-hidden (the textarea is the accessible control). A trailing
-            newline keeps the last line's height stable while typing at the very end. */}
-        <pre
-          ref={preRef}
-          aria-hidden="true"
-          className={cn(
-            "pointer-events-none absolute inset-0 m-0 overflow-auto",
-            EDITOR_PAD_CLASS,
-            EDITOR_TEXT_CLASS,
-          )}
-        >
-          {tokens.map((t, idx) => {
-            const cls = TOKEN_CLASS[t.type];
-            return cls ? (
-              <span key={idx} className={cls}>
-                {t.text}
-              </span>
-            ) : (
-              <React.Fragment key={idx}>{t.text}</React.Fragment>
-            );
-          })}
-          {"\n"}
-        </pre>
+        <HighlightLayer ref={preRef} text={value} tokenize={tokenizeTurtle} />
 
         {/* Editing layer: transparent text (so the highlight shows through) but a visible caret.
             `spellCheck` off — Turtle is not prose. */}
         <textarea
+          {...textareaData}
           id={id}
           aria-label={ariaLabel}
           value={value}
@@ -143,8 +110,7 @@ export function WorkbenchTurtleEditor({
           className={cn(
             "absolute inset-0 block h-full w-full resize-none bg-transparent text-transparent caret-foreground outline-none",
             "selection:bg-primary/30",
-            EDITOR_PAD_CLASS,
-            EDITOR_TEXT_CLASS,
+            EDITOR_LAYER_CLASS,
           )}
         />
       </div>

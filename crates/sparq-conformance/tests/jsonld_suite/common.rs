@@ -15,9 +15,7 @@
 //! `TORDF_FLOOR` etc. unchanged while reading the ONE compile-time source the
 //! scoreboard registry also imports (no textual drift).
 
-use oxrdf::Dataset;
 use serde_json::Value;
-use sparq_core::Graph;
 use std::path::{Path, PathBuf};
 
 // sq-hmd7l.15 — the document-level comparator, the AST bridge, and the
@@ -35,8 +33,8 @@ use std::path::{Path, PathBuf};
 // module references it; the `bench_jsonld` example still imports it from the lib
 // directly. It stays defined LIB-SIDE for that bench consumer.
 pub use sparq_conformance::jsonld_bench::{
-    json_ld_equal, json_ld_output_equal, jsonld_to_canonical_dataset, nquads_to_canonical_dataset,
-    sparq_json_to_serde,
+    as_ox_quad, json_ld_equal, json_ld_output_equal, jsonld_to_canonical_dataset, native_dataset,
+    nquads_to_canonical_dataset, sparq_json_to_serde,
 };
 
 // sq-oy1f.40 — the six ratchet floors, re-exported from the LIB-SIDE
@@ -274,61 +272,6 @@ pub fn frame_doc_base(e: &Entry) -> String {
     e.base_override
         .clone()
         .unwrap_or_else(|| format!("{}{}", FRAME_SUITE_BASE, e.input))
-}
-
-/// Parse a JSON-LD document through the REAL sparq-core ingest path (oxjsonld
-/// behind the `jsonld` feature) into a canonicalized dataset. Uses
-/// `oxjsonld` directly here (the same parser sparq-core calls) with the test's
-/// base so the comparison is base-faithful.
-pub fn parse_jsonld_dataset(text: &str, base: &str) -> Result<Dataset, String> {
-    // Round-trip through sparq-core to exercise its wiring, THEN canonicalize
-    // via the dataset path. sparq-core's loader is the user-facing entry; we
-    // assert it accepts the document, and use oxjsonld for the quad-level
-    // dataset (which preserves named graphs) used in the comparison.
-    let _accepted = Graph::load_str_with_base(text, "jsonld", base)
-        .or_else(|_| Graph::load_dataset(text, "jsonld"))?;
-    jsonld_to_canonical_dataset(text, base)
-}
-
-/// sq-oy1f.35 — with `SPARQ_JSONLD_PYLD_OUT` set, append one compacted or framed output and
-/// sparq's own expansion of it as a JSON line. scripts/check-jsonld-pyld.py expands the same
-/// output with an independent processor and compares: sparq re-reading its own output cannot
-/// see a document that other processors read differently.
-pub fn record_for_pyld(
-    lane: &str,
-    entry: &Entry,
-    output: &Value,
-    opts: &sparq_jsonld::JsonLdOptions,
-    loader: &dyn sparq_jsonld::DocumentLoader,
-) {
-    use std::io::Write;
-    let Some(path) = std::env::var_os("SPARQ_JSONLD_PYLD_OUT") else {
-        return;
-    };
-    let document = sparq_jsonld::Json::parse(&output.to_string()).expect("lane output is JSON");
-    // `expand_context` applies to the lane's input, never to its output.
-    let mut opts = opts.clone();
-    opts.expand_context = None;
-    let expanded = match sparq_jsonld::expand(&document, &opts, loader) {
-        Ok(expanded) => sparq_json_to_serde(&expanded).expect("expansion is JSON"),
-        Err(e) => serde_json::json!({ "error": e.code().as_str() }),
-    };
-    let row = serde_json::json!({
-        "id": format!("{lane}{}", entry.id),
-        "base": opts.base,
-        "mode": match opts.processing_mode {
-            sparq_jsonld::ProcessingMode::JsonLd10 => "json-ld-1.0",
-            _ => "json-ld-1.1",
-        },
-        "output": output,
-        "expanded": expanded,
-    });
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .expect("open SPARQ_JSONLD_PYLD_OUT");
-    writeln!(file, "{row}").expect("write SPARQ_JSONLD_PYLD_OUT");
 }
 
 // sq-hmd7l.15 — the `json_ld_equal` comparator unit tests moved to the

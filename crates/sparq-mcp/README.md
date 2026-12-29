@@ -5,13 +5,10 @@
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
 </p>
 
-A **Model Context Protocol (MCP)** server exposing a sparq RDF graph as **agent tools** —
-an **opt-in** crate. An LLM/agent can use `query`, `introspect`, `stats`, `classes`, `prefixes`, `void`, and `facets` over a
-dataset as first-class MCP tools; SPARQL **`update` is OFF by default**. It is a thin
-wrapper over the existing engine read API (`sparq-engine` query path + `sparq-introspect`
-schema mining): nothing in the workspace depends on it, the default engine build does not
-compile it, and it adds **zero engine capability** and **no heavy dependency** (JSON-RPC
-2.0 framing is hand-rolled over `serde_json`). Its **default** feature set does light two sparq-engine planner opt-ins — `algebra-rewrite` and `dp-planner` — so a tool call executes the same plans the CLI and the canonical benchmarks measure; both are result-equivalent and pull zero new dependencies, and `--no-default-features` opts out. <!-- sq-mc06h -->
+An opt-in **Model Context Protocol (MCP)** server for a sparq RDF graph. It exposes
+the query engine and schema mining as tools, with writes disabled by default.
+The server handles JSON-RPC 2.0 framing with `serde_json`.
+Its **default** feature set does light two sparq-engine planner opt-ins — `algebra-rewrite` and `dp-planner` — so a tool call executes the same plans the CLI and the canonical benchmarks measure; both are result-equivalent and pull zero new dependencies, and `--no-default-features` opts out. <!-- sq-mc06h -->
 
 ## 🚀 Quickstart
 
@@ -39,6 +36,7 @@ The `stdio` feature ships the **`sparq-mcp` binary**: `cargo run -p sparq-mcp --
 stdio -- [--allow-update] [--format FMT] [--query-timeout SECS] [--max-rows N] [DATA_FILE]`
 loads the file (format inferred from `.nt`/`.nq`/`.trig`, else turtle) and serves it over the
 standard MCP stdio transport — the same loop `serve_stdio(&mut server)` runs for an embedder.
+For form edits use `cargo run -p sparq-mcp --features stdio,shacl -- --allow-update DATA_FILE`.
 
 ## ✨ Tools
 
@@ -55,9 +53,12 @@ standard MCP stdio transport — the same loop `serve_stdio(&mut server)` runs f
 - **`update`** *(gated, OFF by default)* — apply an atomic SPARQL 1.1 Update; neither advertised in `tools/list` nor callable unless `ServerConfig::allow_update` is set.
 - **`template_list` / `template_invoke`** *(feature `templates`, OFF by default)* — named parameterized templates (registered on `ServerConfig::templates`) invoked with **typed, fail-closed** JSON arguments through the #901 injection-safe algebra binding; an UPDATE template stays behind the same `allow_update` gate (sq-lsp7k.10).
 - **`text_search`** *(feature `text`, OFF by default)* — BM25 full-text search over the graph's string literals (`sparq-text`; lazily built, incrementally reconciled).
-- **`complete`** *(feature `text`, OFF by default)* — IRIs whose full IRI, local name or label starts with a prefix; at most 100 candidates, `truncated` when more exist.
+- **`complete`** *(feature `text`, OFF by default)* — Find IRIs used in default graph triples by the start of the IRI, local name or label. Blank nodes are excluded. Returns up to 100 candidates with `truncated` when more exist.
 - **`validate`** *(feature `shacl`, OFF by default)* — read-only validation against caller-supplied shapes; returns `{conforms, results}`, with parse failures as tool errors. sq-lsp7k.22
-- **`describe_form`** *(feature `shacl`, OFF by default)* — derive a shape-aware form for one focus node against caller-supplied shapes via `sparq-forms`; returns the `FormDescription` JSON **verbatim** (fields, widget choices, constraints, current values). Read-only; `mode` `edit`/`view`, optional explicit `shape` IRI. sq-lsp7k.1.6
+- **`describe_form`** *(feature `shacl`)* — returns the read-only description for `focus` and `shapes`, with optional `format`, `shape` and `mode`. It includes RDF 1.2 annotations, computed values, labels, text direction and classes for new resources. Use `validate: true` for repair suggestions.
+- **`apply_form_edit`** *(feature `shacl`, writes enabled)* — send the same `focus`, `shapes`, `format` and `shape` with a suggestion's `changes` object (`added` and `removed`). Both whole-graph checks always run within the fixed form budget and any tighter server limits. With `guard: false` an exhausted guard is reported in `notes` and the write can proceed. A missing removal returns `stale: true`. Only the generated update goes through the atomic `update` path.
+  The result includes `applied`, `violations`, `new_violations`, `notes`, `update` and the resulting `form`. New blocking violations prevent writes by default (`guard: true`). Set `dry_run: true` for a preview. Pass the original description as `based_on` to get `stale: true` and the fresh form if its values changed.
+  Invalid terms, ambiguous blank nodes, unwritable fields and excessive changes are tool errors. See [form edits](../../skills/agent-tools/SKILL.md) for the limits and example.
 
 ## ✨ Resources, prompts, and pod mode
 
@@ -71,9 +72,10 @@ prompts — `explore-dataset`, `count-by-class`, `class-overview`, `predicate-us
 whose IRI arguments are RFC-3987-validated before interpolation into a SPARQL `IRIREF`,
 so a hostile argument is refused rather than rendered. <!-- sq-sjey1 -->
 
-**Pod mode** *(feature `solid`, OFF by default)*: `SolidMcpServer` serves a `sparq-solid`
+**Pod mode** *(feature `solid`, OFF by default)* omits `apply_form_edit` because form edits
+lack per-resource permission checks. `SolidMcpServer` serves a `sparq-solid`
 `PodStore` (named graph per document, WAC/ACP-authorized, bound to one session) with LDP
-tools per the MCP-Solid proposal draft — session-scoped `query`, `resource_get`,
+tools per the [MCP for Solid proposal draft](../../site/specs/mcp-solid.typ) — session-scoped `query`, `resource_get`,
 `container_list` (containment from stored `ldp:contains` data, never IRI-path guessing; members the session cannot read are omitted),
 `introspect` / `shapes` / `stats` mined from **only the documents the session may read** (all three derive from the same authorized `DatasetView` `query` runs under, so no grants means an empty schema and zero totals — the base server's whole-graph versions would instead hand one principal the classes, predicates and volume of documents it cannot open, an aggregate leak no per-resource check catches; `facets` and `complete` are not offered here for the same reason) <!-- sq-8n6iv -->, and gated `update` / `resource_put` / `resource_delete` / `container_create`. A resource the session cannot read errors **identically to one that does not exist**; `.acl`/`.acr` writes route
 through the pod store's atomic fail-closed ACL write-through. `resource_get` serves
@@ -97,9 +99,8 @@ you, the operator, establish — whoever can speak to the server has exactly the
 server was configured with. Run it only against a client you trust.
 
 - **Read-only by default.** Default tools cannot mutate; the feature-gated `validate` and `describe_form` tools are read-only.
-- **`update` is a mutation surface** and is exposed **only** when you set
-  `ServerConfig::allow_update = true` (the binary's `--allow-update` flag). Turn it on only
-  when the client is trusted to issue writes; there is no per-tool ACL beyond this switch.
+- **`update` and `apply_form_edit`** require `ServerConfig::allow_update = true`
+  (the binary's `--allow-update` flag). Enable writes only for trusted clients.
 - **Queries are bounded** by a `QueryBudget` (deadline + row cap) so one tool call cannot
   run the server unbounded — a blunt anti-DoS ceiling, not a fairness quota.
 

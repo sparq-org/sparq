@@ -40,7 +40,8 @@ SCALES="${SCALES:-1000000 10000000 50000000}"
 CACHE="${WATDIV_CACHE:-/tmp/watdiv}"
 KEEP_CORPUS="${KEEP_CORPUS:-0}"
 SKIP_EXTERNAL="${SKIP_EXTERNAL:-0}"
-CLI="$REPO/target/release/sparq-cli"
+CLI="${CARGO_TARGET_DIR:-$REPO/target}/release/sparq-cli"
+source "$REPO/scripts/lib/bench-resources.sh"
 SCRATCH="$(mktemp -d)"
 # On a non-zero exit, surface the tail of the quiet-arm log before the scratch dir goes away.
 trap 'rc=$?; if [ "$rc" -ne 0 ] && [ -s "$SCRATCH/save.log" ]; then echo "[bpt] save/build log tail:" >&2; tail -5 "$SCRATCH/save.log" >&2; fi; rm -rf "$SCRATCH"; exit "$rc"' EXIT
@@ -55,11 +56,6 @@ log "building sparq-cli (release, default features: mmap+mimalloc+dict-spill+jso
 [ -x "$CLI" ] || { log "FATAL: $CLI missing after build"; exit 1; }
 
 command -v /usr/bin/time >/dev/null || { log "FATAL: /usr/bin/time (GNU time) required for peak-RSS"; exit 1; }
-
-# TSV field out of a memstat capture.
-ms_field() { awk -F'\t' -v k="$2" '$1==k{print $2}' "$1"; }
-# "Maximum resident set size (kbytes)" out of a GNU-time -v capture, in bytes.
-time_hwm_bytes() { awk '/Maximum resident set size/{print $NF*1024}' "$1"; }
 
 RESULTS=()
 for SCALE in $SCALES; do
@@ -91,27 +87,27 @@ for SCALE in $SCALES; do
   # ---- framing 1: in-memory ------------------------------------------------------------
   MS="$SCRATCH/memstat-$SCALE.tsv"; TV="$SCRATCH/time-load-$SCALE.txt"
   log "scale=$SCALE: memstat (in-RAM load)..."
-  /usr/bin/time -v -o "$TV" "$CLI" memstat "$CORPUS" ntriples > "$MS"
-  TRIPLES=$(ms_field "$MS" triples)          # deduped triple count (the denominator of record)
-  TERMS=$(ms_field "$MS" dict_terms)
-  HEAP_BPT=$(ms_field "$MS" heap_b_per_triple)
-  STORE_BPT=$(ms_field "$MS" store_b_per_triple)
-  DICT_BPT=$(ms_field "$MS" dict_b_per_triple)
-  CACHES_BPT=$(ms_field "$MS" caches_b_per_triple)
-  DICT_BPTERM=$(ms_field "$MS" dict_b_per_term)
-  RSS_BPT=$(ms_field "$MS" rss_b_per_triple)
-  HWM_BPT=$(ms_field "$MS" hwm_b_per_triple)
-  LOAD_S=$(ms_field "$MS" load_s)
-  GNU_HWM=$(time_hwm_bytes "$TV")            # cross-check of memstat's VmHWM
+  LC_ALL=C /usr/bin/time -v -o "$TV" "$CLI" memstat "$CORPUS" ntriples > "$MS"
+  TRIPLES=$(bench_memstat_field "$MS" triples)          # deduped triple count (the denominator of record)
+  TERMS=$(bench_memstat_field "$MS" dict_terms)
+  HEAP_BPT=$(bench_memstat_field "$MS" heap_b_per_triple)
+  STORE_BPT=$(bench_memstat_field "$MS" store_b_per_triple)
+  DICT_BPT=$(bench_memstat_field "$MS" dict_b_per_triple)
+  CACHES_BPT=$(bench_memstat_field "$MS" caches_b_per_triple)
+  DICT_BPTERM=$(bench_memstat_field "$MS" dict_b_per_term)
+  RSS_BPT=$(bench_memstat_field "$MS" rss_b_per_triple)
+  HWM_BPT=$(bench_memstat_field "$MS" hwm_b_per_triple)
+  LOAD_S=$(bench_memstat_field "$MS" load_s)
+  GNU_HWM=$(bench_time_hwm_bytes "$TV")            # cross-check of memstat's VmHWM
 
   # In-RAM MEMORY-BOUND mode (block-compressed perms, Graph::into_compressed) —
   # the other end of the in-memory footprint/latency trade. Byte counts are deterministic.
   MSC="$SCRATCH/memstat-comp-$SCALE.tsv"
   log "scale=$SCALE: memstat compressed (memory-bound in-RAM mode)..."
   "$CLI" memstat "$CORPUS" ntriples compressed > "$MSC"
-  COMP_HEAP_BPT=$(ms_field "$MSC" heap_b_per_triple)
-  COMP_STORE_BPT=$(ms_field "$MSC" store_b_per_triple)
-  COMP_DICT_BPT=$(ms_field "$MSC" dict_b_per_triple)
+  COMP_HEAP_BPT=$(bench_memstat_field "$MSC" heap_b_per_triple)
+  COMP_STORE_BPT=$(bench_memstat_field "$MSC" store_b_per_triple)
+  COMP_DICT_BPT=$(bench_memstat_field "$MSC" dict_b_per_triple)
 
   # ---- framing 2: external-memory / on-disk ---------------------------------------------
   DISK_RAW_BPT=na; DISK_COMP_BPT=na; EXT_HWM_BPT=na
@@ -119,18 +115,20 @@ for SCALE in $SCALES; do
     RAWDIR="$SCRATCH/idx-raw-$SCALE"; COMPDIR="$SCRATCH/idx-comp-$SCALE"; EXTDIR="$SCRATCH/idx-ext-$SCALE"
     log "scale=$SCALE: save (raw on-disk indexes)..."
     "$CLI" save "$CORPUS" ntriples "$RAWDIR" 2>>"$SCRATCH/save.log"
+    RAW_BYTES=$(bench_index_bytes "$RAWDIR")
     DISK_RAW_BPT=$(python3 -c "import sys;print(round(int(sys.argv[1])/int(sys.argv[2]),2))" \
-      "$(du -sb "$RAWDIR" | cut -f1)" "$TRIPLES")
+      "$RAW_BYTES" "$TRIPLES")
     log "scale=$SCALE: save compressed (block-compressed on-disk indexes)..."
     "$CLI" save "$CORPUS" ntriples "$COMPDIR" compressed 2>>"$SCRATCH/save.log"
+    COMP_BYTES=$(bench_index_bytes "$COMPDIR")
     DISK_COMP_BPT=$(python3 -c "import sys;print(round(int(sys.argv[1])/int(sys.argv[2]),2))" \
-      "$(du -sb "$COMPDIR" | cut -f1)" "$TRIPLES")
+      "$COMP_BYTES" "$TRIPLES")
     rm -rf "$RAWDIR" "$COMPDIR"
     log "scale=$SCALE: external-memory build (bounded-RAM peak RSS)..."
     TB="$SCRATCH/time-build-$SCALE.txt"
-    /usr/bin/time -v -o "$TB" "$CLI" build "$CORPUS" ntriples "$EXTDIR" 8 2>>"$SCRATCH/save.log"
+    EXT_HWM=$(bench_build_peak_bytes "$TB" "$CLI" build "$CORPUS" ntriples "$EXTDIR" 8 2>>"$SCRATCH/save.log")
     EXT_HWM_BPT=$(python3 -c "import sys;print(round(int(sys.argv[1])/int(sys.argv[2]),2))" \
-      "$(time_hwm_bytes "$TB")" "$TRIPLES")
+      "$EXT_HWM" "$TRIPLES")
     rm -rf "$EXTDIR"
   fi
 

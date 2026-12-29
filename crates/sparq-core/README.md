@@ -39,13 +39,13 @@ Raw lexicals preserve whitespace; dateTimeStamp requires a timezone. Malformed i
 
 **Legacy mmap archives:** `Graph::open` ignores the old unversioned
 `numerics.bin`/`temporals.bin` and both v2 caches, rebuilding in memory while
-preserving RDF terms and triples. Writers use `numerics-v3.bin` (header `SPQNUM03`) and `temporals-v4.bin`.
+preserving RDF terms and triples. Writers use `numerics-v3.bin` (header `SPQNUM3a` to `SPQNUM3d`; earlier `SPQNUM03` files stay mapped) and `temporals-v4.bin`.
 Older numeric headers, missing files and wrong-sized caches trigger rebuilds.
 Legacy opens cost a dictionary scan and cache allocation until migrated with
 `Graph::open(old)?.save(new)?`. Current compatible caches remain memory-mapped.
 Versions mark semantic compatibility, not integrity; the trusted-storage contract
 still applies. A directory has one writable holder (`dir_lock`); read-only opens share it among
-readers. A second conflicting holder gets `WouldBlock`. Journal checkpoints append named-slot changes, fold manifest history as it grows, and store new slots with an empty-base marker and a WAL. Compaction packs eligible small child bases while preserving dictionary IDs. With the outside lock held, compaction also migrates eligible full bases in a clean image and preserves the index encoding of bases that stay full. Removing a child from memory keeps its persisted entry. Writable opens check write access to existing logs, check that missing logs can be created, and validate the layout before cleaning undeclared slots. Read-only opens leave undeclared slots alone. Full saves and builds sync their index files and caches.
+readers. A second conflicting holder gets `WouldBlock`. Journal checkpoints append named-slot changes, fold manifest history as it grows, and store new slots with an empty-base marker and a WAL. Compaction packs eligible small child bases while preserving dictionary IDs. With the outside lock held, compaction also migrates eligible full bases in a clean image and preserves the index encoding of bases that stay full. Removing a child from memory keeps its persisted entry. Writable opens check write access to existing logs, check that missing logs can be created, and validate the layout before cleaning undeclared slots. Read-only opens leave undeclared slots alone. Full saves and builds sync their index files and caches. Compaction, vacuum and restore write the new base beside the store and make it durable once, before the swap: with a single `syncfs` on ext4 or xfs (Linux 5.8 or later), and file by file elsewhere. That `syncfs` also flushes other pending writes on the filesystem, so it takes longer beside a busy writer, and a write error there that has nothing to do with the store can refuse one compaction: the store is left as it was, and the call can be repeated. Compaction and restore then return while a background thread removes the replaced base (Windows removes it first), so its disk space is freed a little later. The next swap, `vacuum`, `close` and dropping the graph wait for that thread.
 Ownership checks are advisory; concurrently creating nested stores or racing filesystem changes is unsupported. See the [data-formats guide](../../skills/data-formats/SKILL.md).
 
 ## ✨ Features
@@ -67,23 +67,19 @@ Ownership checks are advisory; concurrently creating nested stores or racing fil
   resolution delegates to the same `oxiri` automaton oxttl uses, so resolved terms match, and the
   full W3C rdf-turtle suite passes an *identical* pass/fail set (a differential + conformance
   ratchet pin this). Only anonymous blank-node labels differ, as they do between two oxttl runs.
-- **Triple-pattern scans** — query any pattern, including on reopened `compact-index` stores. `graph.store().has_perm(perm)` checks whether an order is available without reading rows. `scan_perm` returns `None` for unavailable orders. `graph.store().is_compressed()` reports whether any base index uses block compression. `graph.store().scan_batches` lends nonempty batches in index order. A miss produces no callbacks. Callers can stop before the next compressed block, even when deletions leave a partial batch. Native `Graph::scan_string_objects` can skip raw predicate blocks using lexical bounds learned on a complete scan. One scan per store can build bounds at a time. If the builder is busy or the index is full, scans of new predicates read every block. See the [scan contract](../../skills/data-formats/SKILL.md#plain-string-object-scans).
+- **Triple-pattern scans** — query any pattern, including on reopened `compact-index` stores. `graph.store().has_perm(perm)` checks whether an order is available without reading rows. `scan_perm` and `scan_perm_batches` return `None` for unavailable orders or invalid prefixes. `graph.store().is_compressed()` reports whether any base index uses block compression. `graph.store().scan_batches` lends nonempty batches in index order. A miss produces no callbacks. Callers can stop before the next compressed block, even when deletions leave a partial batch. Native `Graph::scan_string_objects` can skip raw predicate blocks using lexical bounds learned on a complete scan. One scan per store can build bounds at a time. If the builder is busy or the index is full, scans of new predicates read every block. See the [scan contract](../../skills/data-formats/SKILL.md#plain-string-object-scans).
 - **Incremental updates** — start from `Graph::new()` / `Graph::default()` (an empty graph) and
   `insert_triple(s, p, o)` / `remove_triple(s, p, o)` a single triple from `oxrdf` terms, or apply
   a whole batch with `apply_delta` — in place, with an optional write-ahead log.
-- **Experimental deletion projections** — enable the default-off
-  `overlay-deleted-projections` Cargo feature on `sparq-core` to cache sorted
-  tombstone projections for repeated range counts. The default uses the original
-  linear deletion scan and carries no deletion projection slots. Each requested
-  permutation first sorts the full tombstone set; an actual tombstone change
-  invalidates those projections, and concurrent first readers wait for the same
-  initializer. Each initialized vector retains twelve bytes per deleted triple
-  plus capacity slack, alongside the deletion hash set; up to all built
-  permutations may be retained. Forks and snapshots deep-copy initialized vectors,
-  so memory grows with each retained generation. There is no deletion-count cap
-  or eviction policy. This experiment can regress cold reads and update/read
-  cycles; opt-in is not a general performance recommendation. Reproduce local
-  lifecycle measurements with `bench/overlay-count`; results are noncanonical.
+- **Pending changes** — `graph.store().has_pending(&pattern)` checks both insertions and
+  deletions. Unchanged raw ranges still borrow their base rows. Ordered scans merge
+  changes with runs of base rows. A scan covering all deletions caches their order
+  immediately. Other reads count toward a threshold of `ilog2(deletion_count)`
+  linear passes, including the cost of partial sorts. The default-off
+  `overlay-deleted-projections` feature sets this threshold to zero. The first
+  `estimate` or `has_pending` after an update can sort pending changes in its order.
+  Forks and snapshots share built projections of additions and deletions. Each
+  holder counts them in `heap_bytes`. Changing the deletion set resets its caches.
 - **Out-of-core store** — query datasets larger than RAM from a memory-mapped on-disk store,
   with optional block compression and near-zero resident heap. The opt-in `block-bloom` feature
   adds per-block Bloom filters on high-NDV columns to skip the block decode on equality-bound
@@ -91,7 +87,7 @@ Ownership checks are advisory; concurrently creating nested stores or racing fil
   serialised; for a PRESENT id the zone map already narrows the candidate window to about one
   block, so there is little left to skip).
   Predicate statistics save in deterministic order. Older unordered files remain readable.
-  Check `graph.store().has_exact_pred_stats()` before using `pred_stat` counts to prove uniqueness.
+  Check `graph.store().has_exact_pred_stat(predicate)` before using that predicate's counts to prove uniqueness. Use `has_exact_pred_stats()` for the entire store.
 - **Compressed-seek column codecs (prototype)** — the opt-in `elias-fano` feature adds
   Elias-Fano and Partitioned-Elias-Fano codecs whose `next_geq(target)` answers a successor
   query *directly on the compressed data*, without the whole-block decode the varint block codec

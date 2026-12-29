@@ -791,6 +791,7 @@ def samples():
     ecdsa = change(schnorr, inputSuite="ecdsa-rdfc-2019", openingProfile="ecdsa-rdfc-2019", envelopeFeatures=0,
                    bounds__documentBytes=16384, bounds__configBytes=1024)
     lms = change(schnorr, inputSuite="lms-poseidon2-merkle-2026", envelopeFeatures=8)
+    mldsa = change(lms, inputSuite="mldsa44-poseidon2-merkle-2026")
     yield "noir-query", (
         [
             schnorr,
@@ -799,6 +800,7 @@ def samples():
             ecdsa,
             lms,
             change(lms, envelopeFeatures=0),
+            mldsa,
             change(schnorr, openingProfile="wide", tableRowBounds=[64], bounds__rowsPerTable=64,
                    bounds__quadsPerCredential=256, credentialQuadBounds=[256, 1]),
             change(schnorr, generator="https://example.org/generator#" + "0123456789abcdef" * 4),
@@ -809,6 +811,8 @@ def samples():
             change(lms, backend=acir),
             change(lms, envelopeFeatures=9),
             change(lms, envelopeFeatures=1),
+            change(mldsa, backend=acir),
+            change(mldsa, envelopeFeatures=4),
             change(ecdsa, envelopeFeatures=1),
             change(ecdsa, backend=acir),
             change(ecdsa, openingProfile=DROP),
@@ -856,7 +860,7 @@ def samples():
         ],
     )
     receipt = {
-        "backend": "urn:sparq:vcq:backend:risc0-zkvm:3.0.6:succinct",
+        "backend": "urn:sparq:vcq:backend:risc0-zkvm:3.2.0:succinct",
         "artifactDigest": DIGEST,
         "cryptosuite": "eddsa-sha256-merkle-2026",
     }
@@ -909,7 +913,7 @@ def samples():
         yield name, ([good], [change(good, mode=other), change(good, resultKind="exact"),
                               change(good, suite="bbs-2023"), change(good, inProofHash=SHA256)])
     kind_iri = "https://licensing.example/vocab#DrivingLicence"
-    columns = {"profile": "algebra-bn254-v12", "schema": kind_iri, "columnSchema": list(b"LICENCE3"),
+    columns = {"profile": "algebra-bn254-v14", "schema": kind_iri, "columnSchema": list(b"LICENCE3"),
                "allowedTypes": [kind_iri], "maxCredentials": 2, "minCredentials": 1}
     common = [
         change(columns, maxCredentials=5),
@@ -918,7 +922,7 @@ def samples():
         change(columns, columnSchema=list(b"LICENCE4")),
         change(columns, allowedTypes=[]),
         change(columns, allowedTypes=[kind_iri, kind_iri]),
-        change(columns, profile="algebra-bn254-v11"),
+        change(columns, profile="algebra-bn254-v12"),
         change(columns, inProofHash=SHA256),
     ]
     yield "exact-g16", (
@@ -926,10 +930,13 @@ def samples():
         common + [change(columns, maxCredentials=0, minCredentials=0),
                   change(columns, maxCredentials=3, minCredentials=4)],
     )
+    # The post-quantum method still names the previous profile of the exact method.
+    whir = change(columns, profile="algebra-bn254-v13")
     yield "exact-whir", (
-        [columns, change(columns, minCredentials=0, columnSchema=list(b"IRIPATH2")), change(columns, maxCredentials=4)],
-        common + [change(columns, maxCredentials=0, minCredentials=0),
-                  change(columns, maxCredentials=3, minCredentials=4)],
+        [whir, change(whir, minCredentials=0, columnSchema=list(b"IRIPATH2")), change(whir, maxCredentials=4)],
+        [change(bad, profile=whir["profile"]) for bad in common if bad["profile"] == columns["profile"]]
+        + [columns, change(whir, maxCredentials=0, minCredentials=0),
+           change(whir, maxCredentials=3, minCredentials=4)],
     )
     yield "exact-g16-linkable:compact", (
         [change(columns, minCredentials=2)],
@@ -1102,13 +1109,7 @@ def main():
         family = name if name in tries else name.rpartition(":")[0]
         check(family in tries, f"{name}: this script has sample parameters")
         if family in tries:
-            # A method version fixes its own algebra profile, which replaces the one of the samples.
-            fixed = schema["properties"].get("profile", {}).get("const", "")
-            good, bad = tries[family]
-            if fixed.startswith("algebra-"):
-                good, bad = ([change(v, profile=fixed) if isinstance(v, dict) and v.get("profile") == "algebra-bn254-v12"
-                              else v for v in vs] for vs in (good, bad))
-            try_samples(name, schema, good, bad)
+            try_samples(name, schema, *tries[family])
     extra = sorted(p.name for p in set((args.ns / "parameters").iterdir()) - used)
     check(not extra, "each file in parameters/ belongs to a method in use", str(extra))
 

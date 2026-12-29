@@ -1,11 +1,6 @@
 name: sparql-crdt-lean
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "formal/sparql-crdt-lean/**"
-      - ".github/workflows/sparql-crdt-lean.yml"
   workflow_dispatch:
 
 permissions:
@@ -19,7 +14,7 @@ jobs:
   proofs:
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-3' || format('{0}-proofs', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-3' || format('{0}-proofs', github.run_id) }}
       queue: max
     timeout-minutes: 15
     defaults:

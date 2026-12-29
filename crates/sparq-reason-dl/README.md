@@ -85,7 +85,8 @@ supplies negation normal form and the finite subexpression closure the argument 
 
 **Fragment dispatch (L4, bead sq-pbz04.4.4, feature `dispatch`):** consistency checking
 across guarded RL/EL/QL branches, the ALCH tableau and, for the rest of OWL 2 DL, `owl2dl`, plus
-entailment-by-refutation. Punned IRIs are decided, each use on its own. See the
+entailment-by-refutation. Legally punned IRIs are decided, each use on its own; graphs that are not
+OWL 2 DL ontologies are `Unknown`. See the
 [crate-level rustdoc](src/lib.rs) for guards, fallback rules and entailment details. The optional reasoner
 dependencies stay **off by default**, so L1–L3 stay dependency-light.
 

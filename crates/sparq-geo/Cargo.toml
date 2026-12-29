@@ -109,11 +109,11 @@ geo = "0.33"
 geo-types = "0.7"
 # 1-D (string-line) overlay: clip a polyline by a polygon (line∩polygon and
 # line−polygon), which `geo`'s `BooleanOps` does NOT provide — `BooleanOps`
-# only nodes/overlays polygons. This is the SAME engine `geo 0.33` already
-# uses for polygon overlay (it depends on i_overlay 4.5.x), so adding it as a
-# direct dependency pulls in no new transitive crates. `default-features =
-# false` mirrors geo's own usage and keeps the lockfile stable.
+# only nodes/overlays polygons. `default-features = false` mirrors geo's own usage.
 i_overlay = { version = "7.0.0", default-features = false }
+# Polygon set operations on a lattice that holds decimal ordinates exactly. This is the
+# version `geo` overlays polygons with, from `vendor/i_overlay` in this workspace.
+geo_overlay = { package = "i_overlay", version = "4.5.2", default-features = false }
 # R-tree (bulk-loaded STR) over geometry bounding boxes.
 rstar = "0.13"
 # GML-SF geometry parsing (geo:gmlLiteral). A streaming XML reader, NOT a full

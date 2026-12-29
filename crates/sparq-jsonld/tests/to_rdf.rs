@@ -1,6 +1,6 @@
 use sparq_jsonld::from_rdf::RdfTerm;
-use sparq_jsonld::to_rdf::to_rdf;
-use sparq_jsonld::{Json, JsonLdOptions, NoopLoader, RdfDirection};
+use sparq_jsonld::to_rdf::{to_rdf, to_rdf_sink, to_rdf_sink_str, RdfSink, ToRdfLimits};
+use sparq_jsonld::{DocumentLoader, Json, JsonLdError, JsonLdOptions, NoopLoader, RdfDirection};
 
 fn convert(text: &str) -> Vec<sparq_jsonld::from_rdf::RdfQuad> {
     to_rdf(
@@ -61,6 +61,66 @@ fn numbers_and_json_literals_use_canonical_forms() {
         r#"{"a":1,"z":[3,2,1]}"#,
         "http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON"
     )));
+}
+
+#[test]
+fn integers_below_1e21_keep_every_digit() {
+    for (number, lexical, datatype) in [
+        ("9007199254740993", "9007199254740993", "integer"),
+        ("-1050118621198921729", "-1050118621198921729", "integer"),
+        ("999999999999999999999", "999999999999999999999", "integer"),
+        ("1000000000000000000000", "1.0E21", "double"),
+        ("1000000000000000000001", "1.0E21", "double"),
+        ("-0", "0", "integer"),
+        ("12.0", "12", "integer"),
+        ("1e2", "100", "integer"),
+    ] {
+        let quads = convert(&format!(r#"{{"@id":"urn:s","urn:p":{number}}}"#));
+        let datatype = format!("http://www.w3.org/2001/XMLSchema#{datatype}");
+        let expected = RdfTerm::typed_literal(lexical, datatype.as_str());
+        assert_eq!(quads[0].object, expected, "{number}");
+    }
+    let quads = convert(
+        r#"{"@id":"urn:s","urn:p":{"@value":9007199254740993,"@type":"http://www.w3.org/2001/XMLSchema#double"}}"#,
+    );
+    let double = "http://www.w3.org/2001/XMLSchema#double";
+    let expected = RdfTerm::typed_literal("9.007199254740992E15", double);
+    assert_eq!(quads[0].object, expected);
+}
+
+#[test]
+fn a_reverse_map_and_reverse_terms_mix_in_any_order() {
+    let context = r#""@context":{"rv":{"@reverse":"urn:p"},"back":"@reverse"},"@id":"urn:s""#;
+    let term = r#""rv":{"@id":"urn:a"}"#;
+    let map = r#""@reverse":{"urn:p":{"@id":"urn:b"}}"#;
+    for members in [[term, map], [map, term]] {
+        let mut quads = record(&format!("{{{context},{}}}", members.join(",")));
+        quads.sort();
+        assert_eq!(
+            quads,
+            [
+                "<urn:a> <urn:p> <urn:s> default",
+                "<urn:b> <urn:p> <urn:s> default"
+            ]
+        );
+    }
+    // Two maps still collide.
+    let alias = r#""back":{"urn:q":{"@id":"urn:c"}}"#;
+    let empty = r#""back":{}"#;
+    for members in [
+        [term, map, alias],
+        [map, term, alias],
+        [map, alias, term],
+        [empty, map, term],
+        [term, empty, map],
+    ] {
+        let doc = Json::parse(&format!("{{{context},{}}}", members.join(","))).unwrap();
+        let error = to_rdf(&doc, &JsonLdOptions::default(), &NoopLoader).unwrap_err();
+        assert_eq!(
+            error.code(),
+            sparq_jsonld::JsonLdErrorCode::CollidingKeywords
+        );
+    }
 }
 
 #[test]
@@ -188,7 +248,7 @@ mod limits {
         let doc = r#"{"@context":[{"old":"urn:old"},null,{"p":"urn:p"}],"p":1}"#;
         assert_eq!(convert(doc).len(), 1);
         let limits = ToRdfLimits {
-            max_context_work: 2,
+            max_context_work: 8,
             ..Default::default()
         };
         overflow(limited(doc, limits).unwrap_err(), "work budget");
@@ -209,7 +269,7 @@ mod limits {
         ]);
         let nested = (0..48).fold(doc.clone(), |v, _| Json::Arr(vec![v]));
         let limits = ToRdfLimits {
-            max_context_work: 512,
+            max_context_work: 2048,
             ..Default::default()
         };
         let call = |input: &Json| {
@@ -679,13 +739,13 @@ mod limits {
         let input = Json::Str("urn:doc".into());
         let opts = JsonLdOptions::default();
         let call = |limits| to_rdf_with_limits(&input, &opts, &loader, limits);
-        // Each application copies a context and defines one term.
+        // Each application applies one context and defines one term.
         let mut limits = ToRdfLimits {
-            max_context_work: 4,
+            max_context_work: 12,
             ..Default::default()
         };
         assert_eq!(call(limits).unwrap().len(), 1);
-        limits.max_context_work = 3;
+        limits.max_context_work = 11;
         overflow(call(limits).unwrap_err(), "work budget");
     }
 
@@ -779,5 +839,506 @@ mod limits {
         overflow(call(&opts).unwrap_err(), "depth");
         opts.expand_context = None;
         assert_eq!(call(&opts).unwrap().len(), 1);
+    }
+}
+
+/// Collects the calls [`to_rdf_sink`] makes, with labelled and fresh blank nodes told apart.
+#[derive(Default)]
+struct Recorder {
+    fresh: usize,
+    quads: Vec<String>,
+}
+
+impl RdfSink for Recorder {
+    type Term = String;
+    fn iri(&mut self, iri: &str) -> String {
+        format!("<{iri}>")
+    }
+    fn labelled_blank(&mut self, label: &str) -> String {
+        format!("_:{label}")
+    }
+    fn fresh_blank(&mut self) -> String {
+        self.fresh += 1;
+        format!("fresh{}", self.fresh)
+    }
+    fn typed_literal(&mut self, lexical: String, datatype: &str) -> String {
+        format!("'{lexical}'^^{}", datatype.rsplit('#').next().unwrap())
+    }
+    fn language_literal(&mut self, text: String, lang: String, dir: Option<&str>) -> String {
+        format!("'{text}'@{lang}--{}", dir.unwrap_or("none"))
+    }
+    fn quad(&mut self, s: &String, p: &String, o: String, g: Option<&String>) {
+        let g = g.map_or("default", String::as_str);
+        self.quads.push(format!("{s} {p} {o} {g}"));
+    }
+}
+
+/// Converts the text and its parsed tree, which must agree, and returns the calls made.
+fn try_record(
+    doc: &str,
+    options: &JsonLdOptions,
+    loader: &dyn DocumentLoader,
+    limits: ToRdfLimits,
+) -> Result<Vec<String>, JsonLdError> {
+    let (mut tree, mut text) = (Recorder::default(), Recorder::default());
+    let from_tree = to_rdf_sink(
+        &Json::parse(doc).unwrap(),
+        options,
+        loader,
+        limits,
+        &mut tree,
+    );
+    let from_text = to_rdf_sink_str(doc, options, loader, limits, &mut text);
+    assert_eq!(
+        from_text.as_ref().map_err(JsonLdError::code),
+        from_tree.as_ref().map_err(JsonLdError::code),
+        "{doc}"
+    );
+    from_text?;
+    assert_eq!(text.quads, tree.quads, "{doc}");
+    Ok(text.quads)
+}
+
+fn record(doc: &str) -> Vec<String> {
+    let limits = ToRdfLimits::default();
+    try_record(doc, &JsonLdOptions::default(), &NoopLoader, limits).unwrap_or_else(|e| panic!("{doc}: {e}"))
+}
+
+#[test]
+fn a_top_level_array_converts_item_by_item() {
+    for (doc, quads) in [
+        ("[]", 0),
+        (" [ ] ", 0),
+        (r#"[1, "http://ex/a", null, [], {}, {"@value":1}]"#, 0),
+        (r#"[{"@id":"_:a","urn:p":1}, [{"@id":"_:a","urn:p":{}}], {"urn:p":2}]"#, 3),
+        // Only a document that is one such object is its default graph.
+        (r#"{"@graph":[{"urn:p":1}]}"#, 1),
+        (r#"[{"@graph":[{"urn:p":1}]}]"#, 1),
+        // A context belongs to its own item.
+        (r#"[{"@context":{"p":"urn:p"},"p":1},{"p":2}]"#, 1),
+    ] {
+        assert_eq!(record(doc).len(), quads, "{doc}");
+    }
+    assert!(record(r#"[{"@graph":[{"urn:p":1}]}]"#)[0].ends_with(" fresh1"));
+
+    // The base and the expansion context reach every item.
+    let mut options = JsonLdOptions::default();
+    options.base = Some("http://ex/dir/".into());
+    options.expand_context = Some(Json::parse(r#"{"p":"urn:p"}"#).unwrap());
+    let doc = r#"[{"@id":"a","p":1},{"@id":"b","p":1}]"#;
+    let quads = try_record(doc, &options, &NoopLoader, ToRdfLimits::default()).unwrap();
+    assert_eq!(quads[1], "<http://ex/dir/b> <urn:p> '1'^^integer default");
+}
+
+#[test]
+fn a_graph_after_its_context_converts_item_by_item() {
+    let two = r#"[{"@id":"_:a","p":1},{"@id":"_:a","p":{"p":"x"}}]"#;
+    for (context, graph, quads) in [
+        (r#"{"p":"urn:p"}"#, two, 3),
+        (r#" {"p":"urn:p"} "#, " [ ] ", 0),
+        ("null", two, 0),
+        (r#"[{"}],\\\"{[":"urn:p"},null,{"p":"urn:p"}]"#, two, 3),
+        (r#"{"@vocab":"urn:"}"#, r#"[1,"a",null,[],{},{"@id":"urn:s"},[{"p":2},{"@value":"]"}]]"#, 1),
+        (r#"{"p":"urn:p","g":"@graph"}"#, r#"[{"g":[{"p":1}]},{"@id":"urn:g","g":[{"p":1}]}]"#, 2),
+        // A context that does not propagate leaves the nodes in the graph.
+        (r#"{"@propagate":false,"p":"urn:p"}"#, two, 0),
+        (r#"{"p":"urn:p"}"#, r#"{"p":1}"#, 1),
+        (r#"{"p":"urn:p"}"#, "3", 0),
+    ] {
+        for doc in [
+            format!(r#"{{"@context":{context},"@graph":{graph}}}"#),
+            format!(r#" {{ "@context" : {context} , "@graph" : {graph} }} "#),
+            format!(r#"{{"@graph":{graph},"@context":{context}}}"#),
+        ] {
+            assert_eq!(record(&doc).len(), quads, "{doc}");
+        }
+    }
+    // More members, or a second one with the same key, make it another document.
+    for (rest, quads) in [
+        (r#""@id":"urn:g""#, ["_:a <urn:p> '1'^^integer <urn:g>"]),
+        (r#""@graph":[{"@id":"_:b","p":1}]"#, ["_:b <urn:p> '1'^^integer default"]),
+        (r#""@context":{"p":"urn:q"}"#, ["_:a <urn:q> '1'^^integer default"]),
+    ] {
+        let doc = format!(r#"{{"@context":{{"p":"urn:p"}},"@graph":[{{"@id":"_:a","p":1}}],{rest}}}"#);
+        assert_eq!(record(&doc), quads, "{doc}");
+    }
+
+    let (options, default) = (JsonLdOptions::default(), ToRdfLimits::default());
+    let refused = |context: &str, graph: &str, limits| {
+        let doc = format!(r#"{{"@context":{context},"@graph":{graph}}}"#);
+        try_record(&doc, &options, &NoopLoader, limits).is_err()
+    };
+    assert!(refused(r#"{"p":1}"#, two, default));
+    assert!(refused(r#""urn:not-loaded""#, two, default));
+    assert!(refused("{}", r#"[{"@id":"urn:a","@index":"x"},{"@id":"urn:a","@index":"y"}]"#, default));
+    // The object and its array are levels of their own.
+    let limits = ToRdfLimits { max_depth: 3, ..default };
+    assert!(!refused("{}", r#"[{"urn:p":1}]"#, limits));
+    assert!(refused("{}", r#"[{"urn:p":[1]}]"#, limits));
+    assert!(refused(r#"{"p":{"@id":"urn:p","@context":{"q":{}}}}"#, "[]", limits));
+}
+
+#[test]
+fn items_of_an_array_share_the_limits_and_the_index_check() {
+    let options = JsonLdOptions::default();
+    let default = ToRdfLimits::default();
+    let array = |item: &str, n| format!("[{}]", vec![item; n].join(","));
+    let refused = |doc: &str, limits| try_record(doc, &options, &NoopLoader, limits).is_err();
+
+    let quad = r#"{"@id":"urn:s","urn:p":1}"#;
+    for (limits, fits) in [
+        (ToRdfLimits { max_quads: 8, ..default }, 8),
+        (ToRdfLimits { max_bytes: 400, ..default }, 4),
+    ] {
+        assert!(!refused(&array(quad, fits), limits));
+        assert!(refused(&array(quad, 200), limits));
+    }
+    let with_context = r#"{"@context":{"a":"urn:a","b":"urn:b"},"a":1}"#;
+    let limits = ToRdfLimits { max_context_work: 100, ..default };
+    assert!(!refused(&array(with_context, 2), limits));
+    assert!(refused(&array(with_context, 200), limits));
+    // The array is a level of its own.
+    let limits = ToRdfLimits { max_depth: 2, ..default };
+    assert!(!refused(&array(quad, 2), limits));
+    assert!(refused(&array(r#"{"urn:p":[1]}"#, 2), limits));
+
+    assert!(refused(r#"[{"@id":"urn:a","@index":"x"},{"@id":"urn:a","@index":"y"}]"#, default));
+}
+
+#[test]
+fn memory_is_limited_for_each_item() {
+    let limits = ToRdfLimits { max_memory: 3_000, ..Default::default() };
+    let refused = |doc: &str| {
+        let (options, mut sink) = (JsonLdOptions::default(), Recorder::default());
+        match to_rdf_sink_str(doc, &options, &NoopLoader, limits, &mut sink) {
+            Ok(()) => false,
+            Err(error) => {
+                assert_eq!(error.limit_message(), Some(sparq_jsonld::rdf_text::TOO_MUCH_MEMORY));
+                true
+            }
+        }
+    };
+    let node = |n| format!(r#"{{"urn:p":[{}]}}"#, vec!["1"; n].join(","));
+    assert!(!refused(&node(5)));
+    assert!(refused(&node(30)));
+    for wrap in [|items: &str| format!("[{items}]"), |items: &str| format!(r#"{{"@context":{{}},"@graph":[{items}]}}"#)] {
+        assert!(!refused(&wrap(&vec![node(5); 100].join(","))));
+        assert!(refused(&wrap(&[node(5), node(30)].join(","))));
+    }
+    // The parts that a map or a list adds count too.
+    let map = |n: usize| {
+        let entries: Vec<_> = (0..n).map(|i| format!(r#""urn:{i}":{{}}"#)).collect();
+        format!(r#"{{"@context":{{"p":{{"@id":"urn:p","@container":"@id"}}}},"p":{{{}}}}}"#, entries.join(","))
+    };
+    assert!(!refused(&map(3)));
+    assert!(refused(&map(20)));
+}
+
+#[test]
+fn malformed_text_has_the_whole_parsers_error() {
+    let quad = r#"{"@id":"urn:s","urn:p":1}"#;
+    let deep = format!("{}{}", "[".repeat(300), "]".repeat(300));
+    let deep_graph = format!(r#"{{"@context":{{}},"@graph":{deep}}}"#);
+    let graph = |rest: &str| format!(r#"{{"@context":{{}},"@graph":{rest}"#);
+    let graphs = ["", "[", "[1", "[1}", "[1]", "[1]]", "[1]}}", "[1}]", "[1,]}", "[1 2]}", "[,]}", "[1]} x", "[\"}"]
+        .map(graph);
+    let arrays = ["", "[", "[,]", "[1,]", "[1 2]", "[1", "[1]]", "[1] x", "[] ]", "[1}", "{", &deep, &deep_graph];
+    let contexts = [r#"{"@context":{,"@graph":[1]}"#, r#"{"@context":x,"@graph":[1]}"#, r#"{"@context":,"@graph":[1]}"#,
+        r#"{"@context":nullx,"@graph":[1]}"#, r#"{"@context":null"a","@graph":[1]}"#, r#"{"@context":null{,"@graph":[1]}"#,
+        r#"{"@context":1-,"@graph":[1]}"#, r#"{"@context":{"a":1},"@graph":[{"@id":"urn:s","p":1},]}"#];
+    for text in arrays.into_iter().chain(contexts).chain(graphs.iter().map(String::as_str)) {
+        for doc in [text.to_string(), text.replacen('1', quad, 1)] {
+            let whole = Json::parse(&doc).unwrap_err();
+            let mut sink = Recorder::default();
+            let limits = ToRdfLimits::for_input_len(doc.len());
+            let options = JsonLdOptions::default();
+            let error = to_rdf_sink_str(&doc, &options, &NoopLoader, limits, &mut sink).unwrap_err();
+            let expected = match error.limit_message() {
+                Some(limit) => {
+                    assert!(doc.contains(&deep), "{doc}: {limit}");
+                    whole.message.clone()
+                }
+                None => whole.to_string(),
+            };
+            assert!(error.to_string().ends_with(&expected), "{doc}: {error} / {whole}");
+        }
+    }
+}
+
+#[test]
+fn a_sink_sees_document_labels_directions_and_graphs() {
+    assert_eq!(
+        record(
+            r#"{"@id":"urn:g","@graph":{"@id":"_:b0","urn:p":[
+                 {"urn:q":1},
+                 {"@value":"x","@language":"HE","@direction":"rtl"},
+                 {"@value":"x","@language":"he"}]}}"#
+        ),
+        [
+            "fresh1 <urn:q> '1'^^integer <urn:g>",
+            "_:b0 <urn:p> fresh1 <urn:g>",
+            "_:b0 <urn:p> 'x'@he--rtl <urn:g>",
+            "_:b0 <urn:p> 'x'@he--none <urn:g>",
+        ]
+    );
+}
+
+#[test]
+fn repeated_values_and_wide_nodes_make_the_same_dataset() {
+    // More properties than are looked up by scanning, each also reached through @nest.
+    let fields = |v: &str| {
+        (0..60)
+            .map(|i| format!(r#""urn:p{i}":["{v}",{{"@id":"urn:o"}},"same"]"#))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let doc = format!(
+        r#"{{"@id":"urn:s",{},"@nest":{{{}}}}}"#,
+        fields("a"),
+        fields("b")
+    );
+    let quads = convert(&doc);
+    assert_eq!(quads.len(), 60 * 4);
+    let long = format!(r#"{{"urn:p":[{}]}}"#, vec!["1"; 50].join(","));
+    assert_eq!(convert(&long).len(), 1);
+}
+
+fn compound(doc: &str) -> usize {
+    let mut options = JsonLdOptions::default();
+    options.rdf_direction = RdfDirection::CompoundLiteral;
+    let quads = to_rdf(&Json::parse(doc).unwrap(), &options, &NoopLoader).unwrap();
+    quads.len()
+}
+
+#[test]
+fn a_repeated_directional_value_is_one_compound_literal() {
+    // The quad that links to it, its value and its direction.
+    let value = r#"{"@value":"x","@direction":"rtl"}"#;
+    let node = |values: &str| format!(r#"{{"@id":"urn:s","urn:p":[{values}]}}"#);
+    let twice = format!("{value},{value}");
+    assert_eq!(compound(&node(&twice)), 3);
+    assert_eq!(compound(&format!("[{0},{0}]", node(value))), 3);
+    // Beyond the number of values that are compared with one another.
+    let many: String = (0..16).map(|i| format!("{i},")).collect();
+    assert_eq!(compound(&node(&(many + &twice))), 16 + 3);
+    // Another subject, property or graph has its own.
+    let others = format!(
+        r#"[{{"@id":"urn:s","urn:p":{value},"urn:q":{value}}},{{"urn:p":{value}}},{{"urn:p":{value}}},
+            {{"@id":"urn:g","@graph":{{"@id":"urn:s","urn:p":{value}}}}}]"#
+    );
+    assert_eq!(compound(&others), 5 * 3);
+}
+
+#[test]
+fn nothing_is_left_of_a_value_whose_quad_is_dropped() {
+    for doc in [
+        r#"{"@id":"urn:s","_:p":{"@list":[1,2]}}"#,
+        r#"{"@id":"urn:s","urn:a b":{"@list":[1,[2]]}}"#,
+        r#"{"@id":"a b","urn:p":{"@list":[1,2]}}"#,
+        r#"{"@id":"a b","@graph":{"@id":"urn:s","urn:p":{"@list":[1]}}}"#,
+        r#"{"@id":"urn:s","_:p":{"@value":"x","@direction":"rtl"}}"#,
+        // Such values are not converted, so they cannot fail to be either.
+        r#"{"@id":"a b","urn:p":1e999}"#,
+        r#"{"@id":"urn:s","_:p":{"@list":[1e999,{"@type":"@json","@value":1e999}]}}"#,
+    ] {
+        assert_eq!(compound(doc), 0, "{doc}");
+    }
+    // The nodes in it are still converted.
+    let nested = r#"{"@id":"urn:s","_:p":{"@list":[{"@id":"urn:o","urn:q":1}]}}"#;
+    assert_eq!(record(nested), ["<urn:o> <urn:q> '1'^^integer default"]);
+}
+
+#[test]
+fn nodes_in_a_list_that_is_directly_in_a_graph_are_converted() {
+    let doc = r#"{"@context":{"g":{"@id":"urn:g","@container":"@graph"}},"@id":"urn:x",
+        "g":{"@list":[{"@id":"urn:s","urn:p":1},{"@list":[{"@id":"urn:t","urn:p":2}]}]}}"#;
+    assert_eq!(
+        record(doc),
+        [
+            "<urn:s> <urn:p> '1'^^integer fresh1",
+            "<urn:t> <urn:p> '2'^^integer fresh1",
+            "<urn:x> <urn:g> fresh1 default",
+        ]
+    );
+}
+
+#[test]
+fn an_index_conflicts_only_within_one_graph() {
+    let node = |index: &str| format!(r#"{{"@id":"urn:a","@index":"{index}","urn:p":1}}"#);
+    let (one, two) = (node("1"), node("2"));
+    // Different graphs, of which two have no name.
+    let doc = format!(
+        r#"[{one},{{"@graph":{two},"urn:n":1}},{{"@graph":{one},"urn:n":2}},{{"@id":"urn:g","@graph":{two}}}]"#
+    );
+    assert_eq!(convert(&doc).len(), 6);
+    for conflict in [
+        format!("[{one},{two}]"),
+        format!(r#"[{{"@id":"urn:g","@graph":{one}}},{{"@id":"urn:g","@graph":{two}}}]"#),
+        format!(
+            r#"{{"@context":{{"g":{{"@id":"urn:g","@container":"@graph"}}}},"g":{{"@list":[{one},{two}]}}}}"#
+        ),
+    ] {
+        let input = Json::parse(&conflict).unwrap();
+        let error = to_rdf(&input, &JsonLdOptions::default(), &NoopLoader).unwrap_err();
+        assert_eq!(error.code().as_str(), "conflicting indexes", "{conflict}");
+    }
+}
+
+#[test]
+fn included_nodes_and_graphs_without_a_valid_name() {
+    let doc = r#"{"@id":"urn:s","@included":{"@id":"urn:i","urn:p":1},
+        "urn:q":{"@id":"a b","@graph":[
+            {"@id":"urn:t","@type":"urn:T","urn:p":[2,{"@id":"urn:o"}]},{"@id":"urn:g","@graph":{"@id":"urn:u","urn:p":3}}]}}"#;
+    assert_eq!(
+        record(doc),
+        [
+            "<urn:i> <urn:p> '1'^^integer default",
+            "<urn:u> <urn:p> '3'^^integer <urn:g>",
+        ]
+    );
+}
+
+#[test]
+fn wide_reverse_maps_keep_every_value() {
+    // Through a map and terms, beside forward properties of the same names in another order. Each
+    // has more members than are looked up by scanning.
+    let map: Vec<_> = (0..60)
+        .map(|i| format!(r#""urn:p{i}":{{"@id":"urn:o"}}"#))
+        .collect();
+    let terms: Vec<_> = (0..60)
+        .map(|i| format!(r#""r{i}":{{"@reverse":"urn:p{i}"}}"#))
+        .collect();
+    let uses: Vec<_> = (0..60)
+        .map(|i| format!(r#""r{i}":[{{"@id":"urn:u"}},{{"@id":"urn:v"}}]"#))
+        .collect();
+    let forward: Vec<_> = (0..60)
+        .rev()
+        .map(|i| format!(r#""urn:p{i}":{i}"#))
+        .collect();
+    let doc = format!(
+        r#"{{"@context":{{{}}},"@id":"urn:s",{},"@reverse":{{{}}},{}}}"#,
+        terms.join(","),
+        forward.join(","),
+        map.join(","),
+        uses.join(",")
+    );
+    let mut quads = record(&doc);
+    quads.sort();
+    let mut expected: Vec<_> = (0..60)
+        .flat_map(|i| {
+            let mut quads = vec![format!("<urn:s> <urn:p{i}> '{i}'^^integer default")];
+            for s in ["o", "u", "v"] {
+                quads.push(format!("<urn:{s}> <urn:p{i}> <urn:s> default"));
+            }
+            quads
+        })
+        .collect();
+    expected.sort();
+    assert_eq!(quads, expected);
+}
+
+/// The least value of a limit with which the text converts.
+fn least(doc: &str, limits: impl Fn(usize) -> ToRdfLimits) -> usize {
+    let accepted = |limit: usize| {
+        let (options, mut sink) = (JsonLdOptions::default(), Recorder::default());
+        to_rdf_sink_str(doc, &options, &NoopLoader, limits(limit), &mut sink).is_ok()
+    };
+    let (mut low, mut high) = (0, 1 << 30);
+    while high - low > 1 {
+        let middle = (low + high) / 2;
+        if accepted(middle) { high = middle } else { low = middle }
+    }
+    high
+}
+
+fn memory_needed(doc: &str) -> usize {
+    least(doc, |max_memory| ToRdfLimits { max_memory, ..Default::default() })
+}
+
+/// `n` terms, each with an IRI of a few bytes more than `len`.
+fn terms(n: usize, len: usize) -> String {
+    let pad = "x".repeat(len);
+    (0..n).map(|i| format!(r#""t{i}":"urn:{pad}{i}""#)).collect::<Vec<_>>().join(",")
+}
+
+/// Nested objects, for each of which the context of `p` defines its terms anew. All of them stay
+/// in use.
+fn redefined(terms: &str, levels: usize, inner: &str) -> String {
+    let (open, close) = (r#""p":{"#.repeat(levels), "}".repeat(levels));
+    format!(r#"{{"@context":[{{"p":{{"@id":"urn:p","@context":{{{terms}}}}}}}],{open}{inner}{close}}}"#)
+}
+
+/// Nested objects, each with a context that adds a term to a large one.
+fn extended(terms: &str, levels: usize) -> String {
+    let open: String = (0..levels).map(|i| format!(r#""urn:p":{{"@context":{{"own{i}":"urn:o"}},"#)).collect();
+    format!(r#"{{"@context":{{{terms}}},{open}"t1":1{}}}"#, "}".repeat(levels))
+}
+
+#[test]
+fn memory_covers_the_input_what_expansion_adds_and_the_contexts() {
+    let n = 100;
+    // Nothing is left of the nulls, but the input holds them.
+    let nulls = memory_needed(&format!(r#"{{"urn:p":[{}]}}"#, vec!["null"; n].join(",")));
+    assert!(nulls > 50 * n, "{nulls}");
+    // Each entry becomes an object with an identifier.
+    let entries = (0..n).map(|i| format!(r#""urn:{i}":{{}}"#)).collect::<Vec<_>>().join(",");
+    let map = format!(r#"{{"@context":{{"p":{{"@id":"urn:p","@container":"@id"}}}},"p":{{{entries}}}}}"#);
+    let map = memory_needed(&map);
+    assert!(map > 300 * n, "{map}");
+    let nested = |levels: usize| memory_needed(&redefined(&terms(n, 0), levels, r#""t1":1"#));
+    let (few, many) = (nested(10), nested(40));
+    assert!(many - few > 30 * n * 500, "{few} {many}");
+    // Contexts that share their definitions still have a table each.
+    let nested = |levels: usize| memory_needed(&extended(&terms(10 * n, 0), levels));
+    let (few, many) = (nested(10), nested(40));
+    assert!(many - few > 30 * 10 * n * 30, "{few} {many}");
+}
+
+#[test]
+fn context_work_covers_copies_and_the_text_of_definitions() {
+    let work = |doc: &str| least(doc, |max_context_work| ToRdfLimits { max_context_work, ..Default::default() });
+    // Each level copies a table of 1,000 terms, for a quarter of a unit each.
+    let copies = work(&extended(&terms(1_000, 0), 40)) - work(&extended(&terms(1_000, 0), 10));
+    assert!((30 * 250..30 * 300).contains(&copies), "{copies}");
+    // The IRIs count that the terms expand to, not only the text of the context.
+    let compact = terms(100, 0).replace("urn:", "pre:");
+    let expanded = |len: usize| {
+        work(&format!(r#"{{"@context":{{"pre":"urn:{}:",{compact}}},"t1":1}}"#, "x".repeat(len)))
+    };
+    let (short, long) = (expanded(0), expanded(320));
+    assert!((500..600).contains(&(long - short)), "{short} {long}");
+}
+
+/// A loader can run conversions of its own while a document is converted.
+#[test]
+fn a_conversion_that_a_loader_runs_has_a_memory_limit_of_its_own() {
+    struct Converting(String, ToRdfLimits);
+    impl DocumentLoader for Converting {
+        fn load_document(&self, url: &str) -> Result<sparq_jsonld::RemoteDocument, JsonLdError> {
+            to_rdf_sink_str(&self.0, &JsonLdOptions::default(), &NoopLoader, self.1, &mut Recorder::default())?;
+            Ok(sparq_jsonld::RemoteDocument::new(r#"{"@context":{"remote":"urn:r"}}"#, url))
+        }
+    }
+    let limits = |max_memory: usize| ToRdfLimits { max_memory, ..Default::default() };
+    let inner = redefined(&terms(100, 0), 20, r#""t1":1"#);
+    // Conversions keep a few small contexts for the next one, so this can be a little low.
+    let needed = memory_needed(&inner) * 5 / 4;
+    let convert = |doc: &str, max_memory: usize, inner_limit: usize| {
+        let loader = Converting(inner.clone(), limits(inner_limit));
+        let (options, mut sink) = (JsonLdOptions::default(), Recorder::default());
+        to_rdf_sink_str(doc, &options, &loader, limits(max_memory), &mut sink)
+    };
+    // The inner conversion does not count what the outer one holds.
+    let late = redefined(&terms(100, 0), 40, r#""@context":"urn:c","t1":1"#);
+    convert(&late, 1 << 30, needed).unwrap();
+    assert!(convert(&late, 1 << 30, needed / 2).is_err());
+    // The outer one goes on counting after it, and does not count what the inner one held.
+    let alone = redefined(&terms(100, 0), 10, r#""t1":1"#);
+    let early = alone.replacen("[{", r#"["urn:c",{"#, 1);
+    let outer = memory_needed(&alone) * 5 / 4;
+    assert!(outer < needed);
+    for inner_limit in [needed, usize::MAX] {
+        convert(&early, outer, inner_limit).unwrap();
+        assert!(convert(&early, outer / 2, inner_limit).is_err());
     }
 }

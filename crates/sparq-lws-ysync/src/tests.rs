@@ -2085,3 +2085,166 @@ async fn compaction_rechecks_authority_after_reload() {
         .await
         .unwrap();
 }
+
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn updates(store: &Memory) -> usize {
+    let files = store.files.lock().unwrap();
+    files.values().filter(|f| f.starts_with(b"JYU1")).count()
+}
+
+async fn edit(relay: &Relay<Memory>, session: &Session, text: &str) {
+    let doc = Doc::new();
+    doc.get_or_insert_text("text")
+        .push(&mut doc.transact_mut(), text);
+    relay.handle(session, &update_frame(&doc)).await.unwrap();
+}
+
+/// A log file that another writer adds to the room.
+async fn foreign_file(store: &Memory, name: &str) {
+    store.insert_log(
+        name,
+        &LogFile {
+            kind: LogKind::Update,
+            millis: 1,
+            nonce: 1,
+            update: vec![0, 0],
+        },
+    );
+    store.changes.created("room", name);
+    tokio::task::yield_now().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn settle_stores_queued_updates_and_stops_compaction() {
+    let store = Memory::default();
+    let limits = Limits {
+        compact_after: 1,
+        ..Limits::default()
+    };
+    let relay = Relay::new(store.clone(), limits, store.changes.clone());
+    assert!(relay.settle(SETTLE).await.is_empty(), "no rooms");
+
+    let relay = Relay::new(store.clone(), relay.limits().clone(), store.changes.clone());
+    let session = join_writer(&relay, 1, "writer").await;
+    // Back the first attempt off far enough that only settling retries it promptly.
+    store.fail.store(true, Ordering::SeqCst);
+    edit(&relay, &session, "kept").await;
+    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+    store.fail.store(false, Ordering::SeqCst);
+    relay.leave(&session).await;
+    assert_eq!(updates(&store), 0);
+    let started = tokio::time::Instant::now();
+    assert!(relay.settle(SETTLE).await.is_empty());
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert_eq!(updates(&store), 1);
+    let calls = store.calls.load(Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_secs(50)).await;
+    assert_eq!(store.calls.load(Ordering::SeqCst), calls, "no compaction");
+    assert_eq!(updates(&store), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn settle_reports_rooms_the_store_keeps_refusing() {
+    let store = Memory::default();
+    store.fail.store(true, Ordering::SeqCst);
+    let relay = Relay::new(store.clone(), Limits::default(), store.changes.clone());
+    let session = join_writer(&relay, 1, "writer").await;
+    edit(&relay, &session, "lost").await;
+    let started = tokio::time::Instant::now();
+    assert_eq!(relay.settle(SETTLE).await, ["room"]);
+    assert!(started.elapsed() >= SETTLE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn settle_does_not_wait_for_an_update_without_log_space() {
+    let store = Memory::default();
+    let limits = Limits {
+        max_log_files: 2,
+        ..Limits::default()
+    };
+    let relay = Relay::new(store.clone(), limits, store.changes.clone());
+    let session = join_writer(&relay, 1, "writer").await;
+    tokio::task::yield_now().await;
+    edit(&relay, &session, "blocked").await;
+    foreign_file(&store, "a").await;
+    foreign_file(&store, "b").await;
+    let started = tokio::time::Instant::now();
+    assert_eq!(relay.settle(SETTLE).await, ["room"]);
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupted_cleanup_makes_space_for_a_queued_update_while_settling() {
+    let store = Memory::default();
+    *store.delete_fault.lock().unwrap() = Some((LogKind::Update, Fault::Store));
+    let limits = Limits {
+        max_log_files: 3,
+        compact_after: 1,
+        ..Limits::default()
+    };
+    let relay = Relay::new(store.clone(), limits, store.changes.clone());
+    let session = join_writer(&relay, 1, "writer").await;
+    edit(&relay, &session, "first").await;
+    // The update, its snapshot, and the delete that fails.
+    while store.deletes.load(Ordering::SeqCst) == 0 {
+        flush_tick().await;
+    }
+    assert_eq!(store.files.lock().unwrap().len(), 2);
+    let calls = store.calls.load(Ordering::SeqCst);
+    edit(&relay, &session, "second").await;
+    foreign_file(&store, "a").await;
+    assert_eq!(store.calls.load(Ordering::SeqCst), calls, "still queued");
+    assert!(relay.settle(SETTLE).await.is_empty());
+    assert_eq!(store.calls.load(Ordering::SeqCst), calls + 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn settle_waits_for_a_compaction_in_progress() {
+    // Paused while refreshing the log, before its snapshot, and while writing the snapshot.
+    for refreshing in [true, false] {
+        let store = Memory::default();
+        let limits = Limits {
+            compact_after: 1,
+            ..Limits::default()
+        };
+        let relay = Relay::new(store.clone(), limits, store.changes.clone());
+        let session = join_writer(&relay, 1, "writer").await;
+        store.pause_list.store(true, Ordering::SeqCst);
+        edit(&relay, &session, "kept").await;
+        store.list_entered.notified().await;
+        let released = if refreshing {
+            &store.list_released
+        } else {
+            store.pause_create.store(true, Ordering::SeqCst);
+            store.list_released.notify_one();
+            store.entered.notified().await;
+            &store.released
+        };
+        let settle = relay.settle(SETTLE);
+        tokio::pin!(settle);
+        for _ in 0..3 {
+            assert!(poll_once(&mut settle).await.is_none(), "{refreshing}");
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        store.pause_create.store(false, Ordering::SeqCst);
+        released.notify_one();
+        assert!(settle.await.is_empty());
+        // A snapshot under way is confirmed. Nothing is written or deleted after settling.
+        let files = store.files.lock().unwrap().len();
+        assert_eq!(files, if refreshing { 1 } else { 2 });
+        tokio::time::sleep(std::time::Duration::from_secs(50)).await;
+        assert_eq!(store.files.lock().unwrap().len(), files);
+        assert_eq!(store.deletes.load(Ordering::SeqCst), 0);
+    }
+}
+
+async fn poll_once<F: std::future::Future + Unpin>(future: &mut F) -> Option<F::Output> {
+    std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(match std::pin::Pin::new(&mut *future).poll(cx) {
+            std::task::Poll::Ready(output) => Some(output),
+            std::task::Poll::Pending => None,
+        })
+    })
+    .await
+}

@@ -1,51 +1,23 @@
 #!/usr/bin/env bash
-# CI benchmark emitter (roadmap G2). Runs the engine over a freshly-generated synthetic dataset and
-# emits results as github-action-benchmark `customSmallerIsBetter` JSON (all metrics are
-# times/latencies — smaller is better), so perf is tracked + graphed across commits and a large
-# regression raises an alert. Covers the main subsystems: load (parse+build), query (count +
-# materialize = join compute), serialisation (json), and RDFS inference.
-#
+# Emit customSmallerIsBetter JSON for the cross-commit benchmark series.
 #   scripts/ci-bench.sh [scale_entities=200000] [out.json=bench-results.json]
+#   scripts/ci-bench.sh --deterministic-only [scale_entities] [out.json]
+#   scripts/ci-bench.sh --parse-only [out.json]
+#   scripts/ci-bench.sh --suite NAME scale_entities comparison.json
 #
-# (sq-dzfu) CHEAP TIMING RE-MEASURE MODE for the perf-gate's best-of-N flake fix:
-#   scripts/ci-bench.sh --parse-only [out.json=bench-results.json]
-# emits ONLY the TIMING metric (parse_ns_per_byte) over the fixed corpus — NO wasm build, NO big-scale
-# corpus, NO well-known suites — so the perf-gate (scripts/perf-gate.py --remeasure-cmd) can re-measure
-# just the noisy wall-clock metric quickly when it trips the band, take the BEST reading, and only fail
-# on a real (every-reading) regression. Reuses the exact same min-of-N parse measurement as the full run.
-#
-# GitHub-hosted runners are small + noisy, so absolute numbers drift; the value is the cross-commit
-# TREND and large-regression alerting (the workflow sets a generous threshold + fail-on-alert=false).
-#
-# The load-bearing REGRESSION GATES are the DETERMINISTIC (runner-noise-immune) metrics —
-# store/dict bytes-per-{triple,term} (memory layout), wasm_bundle_bytes, and two added on a FIXED
-# corpus: store_bytes_per_triple_small (a SECOND scale, catches per-triple-overhead regressions the
-# primary scale hides) and parse_ns_per_byte (parse cost on a fixed byte count; emitted as ns/byte =
-# 1000/(MB/s) so it reads smaller-is-better under customSmallerIsBetter). Wall-clock latencies stay
-# trend-only on free runners.
+# The deterministic subset skips timing loops and optional suites. The parse
+# retry uses the existing release binaries and never runs the resource probes.
 set -euo pipefail
-cd "$(dirname "$0")/.."
-# (sq-dzfu) --parse-only: cheap TIMING re-measure for the perf-gate best-of-N flake fix.
-# When present as the first arg, ONLY the parse_ns_per_byte metric is (re-)measured (see measure_parse
-# below) and written out — no big corpus, no wasm build, no well-known suites.
-#
-# (sq-6vshe.6 heavy-lane placement, MAINTAINER-DIRECTED extension) --deterministic-only:
-#   scripts/ci-bench.sh --deterministic-only [scale=200000] [out.json=bench-results.json]
-# emits ONLY the DETERMINISTIC (runner-noise-immune) hard-gated byte-count / memory-layout metrics —
-# store_bytes_per_triple, comp_store_bytes_per_triple, store_bytes_per_triple_small, dict_bytes_per_term,
-# wasm_bundle_bytes — and NOTHING else. It deliberately SKIPS every wall-clock timing measurement (the
-# min-of-3 load loop, the min-of-5 parse loop, the query-latency loops, RDFS-inference timing, wasm-opt
-# trend) AND every well-known / crate-example suite (sp2b/dbpsb/watdiv/bsbm/lubm/deeptax/sameas/shacl/
-# geo/fts/vector/rsp/hdt/solid/nlq/zk). This is the FAST, DETERMINISTIC form of the per-PR / merge_group
-# bench gate (bench.yml): the deterministic byte-count RATCHET (scripts/perf-gate.py) still hard-gates
-# every PR against bench/perf-baseline.json — a pure function of the code, seconds not minutes, immune to
-# shared-runner noise — while the noisy latency suites are RELOCATED to the EC2 full-suite lane
-# (bench-ec2.yml; #3784: MANUAL DISPATCH ONLY, cron retired with the descoped AWS OIDC role)
-# so they no longer drag the merge queue or flap the gate. The stanzas below are the EXACT same load/wasm
-# commands the full run uses (single source of truth), just without the timing/suite blocks.
+# Run the same driver from either checkout, including commits that predate --suite.
+if [ "${1:-}" != "--suite" ]; then cd "$(dirname "$0")/.."; fi
 PARSE_ONLY=0
 DET_ONLY=0
-if [ "${1:-}" = "--parse-only" ]; then
+SUITE=""
+if [ "${1:-}" = "--suite" ]; then
+  SUITE="${2:?missing suite name}"
+  SCALE="${3:?missing comparison scale}"
+  OUT="${4:?missing comparison output}"
+elif [ "${1:-}" = "--parse-only" ]; then
   PARSE_ONLY=1
   shift
   OUT="${1:-bench-results.json}"
@@ -59,12 +31,14 @@ else
   SCALE="${1:-200000}"
   OUT="${2:-bench-results.json}"
 fi
-CLI=target/release/sparq-cli
-GEN=target/release/sparq-bench
+selected() { [[ -z "$SUITE" || "$SUITE" == "$1" ]]; }
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+CLI="$TARGET_DIR/release/sparq-cli"
+GEN="$TARGET_DIR/release/sparq-bench"
+# A failed run must not leave a previous result available to the publisher.
+if [ -f "$OUT" ]; then rm -f -- "$OUT"; fi
 Q=bench/qlever-synthetic/queries
-# Operator-coverage suite (one query per SPARQL operator family). Wall-clock /
-# trend-only like the query latencies above — NOT a hard perf-gate (only the byte/parse
-# metrics in scripts/perf-gate.py are gated). Registry: bench/benchmarks.toml (operator-coverage).
+# Operator latency and allocation measurements use the same query files.
 OPQ=bench/operators/queries
 # SP2Bench (well-known suite) — per-commit subset + fixed-corpus generator.
 # Trend-only latency like the operator suite, PLUS a hard expected-rows correctness diff.
@@ -201,10 +175,8 @@ SOLID_RUN=bench/solid/run.sh
 # N and asserts the DETERMINISTIC counts (synthetic triples / grounded-prompt chars / ask rows /
 # repair rounds — a pure function of N + the synthetic schema) vs bench/nlq/expected.tsv (exit 1
 # on drift), then prints the `<metric>\t<value>\t<unit>` contract. These light up the dashboard's
-# GenAI family row (familyOf: `nlq_*` -> genai). HONESTY: offline deterministic core only; the
-# sibling GenAI suites (sim-olympics-eval / introspect-olympics) need the gitignored 1.78M-triple
-# olympics.nt dataset (NOT in CI) and the GPU suite needs a GPU backend (NOT on gh runners) — both
-# are EC2/dataset-gathered, NOT wired here. Registry: bench/benchmarks.toml (nlq-offline-bench).
+# GenAI family row. The separate retrieval example measures allocation counts
+# without the Olympics dataset used by the larger similarity and introspection suites.
 NLQ_RUN=bench/nlq/run.sh
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 RES="$TMP/res.tsv"; : > "$RES"
@@ -214,7 +186,7 @@ emit_json() {
   python3 - "$RES" <<'PY'
 import sys, json
 rows = [l.rstrip("\n").split("\t") for l in open(sys.argv[1]) if l.strip()]
-print(json.dumps([{"name": n, "unit": u, "value": float(v)} for n, u, v in rows], indent=2))
+print(json.dumps([{"name": n, "unit": u, "value": int(v) if v.isdecimal() else float(v)} for n, u, v in rows], indent=2))
 PY
 }
 
@@ -232,16 +204,21 @@ PY
 # gate build without SIMD while the crate-dir build had it (the exact parity gap this closes).
 # Skipped gracefully when the wasm target or python3 is unavailable — same posture as the byte metric.
 assert_wasm_simd128() {
-  rustup target list --installed 2>/dev/null | grep -q wasm32-unknown-unknown || return 0
+  rustup target list --installed 2>/dev/null | grep wasm32-unknown-unknown >/dev/null || return 0
   command -v python3 >/dev/null 2>&1 || return 0
   [ -f scripts/check-wasm-features.py ] || return 0
-  local probe="target/wasm32-unknown-unknown/release-wasm/sparq_wasm.wasm"
+  local probe="$TARGET_DIR/wasm32-unknown-unknown/release-wasm/sparq_wasm.wasm"
   if CARGO_PROFILE_RELEASE_WASM_STRIP=none cargo build --profile release-wasm -q -p sparq-wasm --target wasm32-unknown-unknown 2>/dev/null; then
     if [ -f "$probe" ] && ! python3 scripts/check-wasm-features.py "$probe" --require simd128; then
       echo "ci-bench: FATAL — wasm gate build is missing +simd128 (workspace .cargo/config.toml regressed?)" >&2
       exit 1
     fi
   fi
+}
+
+# The full series tolerates partial output. A comparison must reject a failed command.
+timing_bench() {
+  "$CLI" bench "$@" || [ -z "$SUITE" ]
 }
 
 # (sq-dzfu) measure_parse — the TIMING metric (parse_ns_per_byte) over the FIXED corpus.
@@ -260,7 +237,7 @@ measure_parse() {
   # improvements and miss regressions. min-of-5 over the deterministic byte count.
   : > "$TMP/fixloads"
   for _ in 1 2 3 4 5; do
-    "$CLI" bench "$TMP/fix.nt" ntriples "$Q" 1 count >/dev/null 2>"$TMP/fe" || true
+    timing_bench "$TMP/fix.nt" ntriples "$Q" 1 count >/dev/null 2>"$TMP/fe"
     grep -oE 'in [0-9.]+s' "$TMP/fe" | head -1 | grep -oE '[0-9.]+' | head -1 >> "$TMP/fixloads" || true
   done
   local fixbest; fixbest=$(sort -n "$TMP/fixloads" | head -1)
@@ -280,15 +257,109 @@ if [ "$PARSE_ONLY" = "1" ]; then
   exit 0
 fi
 
-# (sq-6vshe.6, MAINTAINER-DIRECTED) --deterministic-only: emit ONLY the DETERMINISTIC
-# byte-count / memory-layout metrics the perf-gate HARD-gates, then exit. This is the FAST per-PR /
-# merge_group form (bench.yml): NO timing loops, NO well-known / crate-example suites. Every command
-# here is byte-for-byte the same one the full run below uses (one load summary for store/dict bytes,
-# one compressed-profile load, one fixed-scale small load, one wasm build) — so the ratchet compares
-# the identical values, just measured without the noisy latency work. `add` is idempotent-per-name;
-# the full run measures these too when it runs on the nightly EC2 lane.
+if [ -z "$SUITE" ]; then
+  source scripts/lib/bench-resources.sh
+fi
+
+# Validate before doing shell arithmetic, which treats empty fields as zero.
+positive_reading() {
+  if [[ ! "$2" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ci-bench: missing or invalid $1: '$2'" >&2
+    exit 1
+  fi
+}
+
+measure_resources() (
+  # Pin term assignment and the corpus independently of the latency scale.
+  export RAYON_NUM_THREADS=4 SPARQ_STORE_PROFILE=raw
+  unset SPARQ_EMIT_FORMAT
+  local corpus="$TMP/data.nt" triples mode bytes bpt peak
+  if [ "$SCALE" != 200000 ]; then
+    corpus="$TMP/resources.nt"
+    "$GEN" dump 200000 "$corpus" >/dev/null
+  fi
+  "$CLI" memstat "$corpus" ntriples > "$TMP/memstat"
+  triples=$(bench_memstat_field "$TMP/memstat" triples)
+  positive_reading triples "$triples"
+
+  for mode in raw compressed; do
+    local args=() name=disk_index_bytes_per_triple
+    if [ "$mode" = compressed ]; then
+      args=(compressed)
+      name=comp_disk_index_bytes_per_triple
+    fi
+    "$CLI" save "$corpus" ntriples "$TMP/$mode" "${args[@]}"
+    bytes=$(bench_index_bytes "$TMP/$mode")
+    positive_reading "$mode index bytes" "$bytes"
+    # Round to whole bytes per distinct triple, like the in-memory ratchet.
+    bpt=$(( (bytes + triples / 2) / triples ))
+    positive_reading "$name" "$bpt"
+    add "$name" bytes "$bpt"
+    rm -rf "${TMP:?}/$mode"
+  done
+
+  if [ "$DET_ONLY" = 0 ]; then
+    peak=$(bench_memstat_field "$TMP/memstat" vm_hwm_bytes)
+    positive_reading load_peak_rss_bytes "$peak"
+    add load_peak_rss_bytes bytes "$peak"
+    # Bound both the dictionary workspace and the external sort run size.
+    export SPARQ_DICT_SPILL=1 SPARQ_DICT_SPILL_BUDGET_MB=64 SPARQ_BUILD_COMPRESSED=0
+    peak=$(bench_build_peak_bytes "$TMP/build.time" "$CLI" build "$corpus" ntriples "$TMP/external" 1)
+    positive_reading build_peak_rss_bytes "$peak"
+    bench_index_bytes "$TMP/external" >/dev/null
+    add build_peak_rss_bytes bytes "$peak"
+    rm -rf "$TMP/external"
+    bytes=$(wc -c < "$CLI" | tr -d ' ')
+    positive_reading cli_binary_bytes "$bytes"
+    add cli_binary_bytes bytes "$bytes"
+  fi
+)
+
+# Use the stripped release artifact before the SIMD probe rebuilds it.
+measure_wasm() {
+  local bytes
+  if ! rustup target list --installed 2>/dev/null | grep wasm32-unknown-unknown >/dev/null; then
+    echo "note: wasm_bundle_bytes skipped (wasm32-unknown-unknown unavailable)" >&2
+    return
+  fi
+  cargo build --profile release-wasm -q -p sparq-wasm --target wasm32-unknown-unknown
+  WASM_BIN="$TARGET_DIR/wasm32-unknown-unknown/release-wasm/sparq_wasm.wasm"
+  bytes=$(wc -c < "$WASM_BIN" | tr -d ' ')
+  positive_reading wasm_bundle_bytes "$bytes"
+  add wasm_bundle_bytes bytes "$bytes"
+}
+
+# Keep build failures distinguishable from a failed measurement in the gate summary.
+build_for_timing() {
+  cargo build "$@" || {
+    local status=$?
+    if [ -n "$SUITE" ]; then exit 101; fi
+    return "$status"
+  }
+}
+
+# Cargo checks freshness even if the release artifacts came from a cache.
+case "$SUITE" in
+  ""|synthetic|op|load|parse|rdfs|sp2b|dbpsb|watdiv|bsbm|lubm|deeptax|sameas)
+    build_for_timing --locked --release -q -p sparq-cli -p sparq-bench ;;
+  shacl|geo|text|vectors|rsp|hdt|zk|zk-trace) ;;
+  *) echo "ci-bench: unknown suite '$SUITE'" >&2; exit 2 ;;
+esac
+if selected synthetic || selected op || selected load; then
+  "$GEN" dump "$SCALE" "$TMP/data.nt" >/dev/null
+fi
+if [ -z "$SUITE" ]; then
+  cargo run --locked --release -q --manifest-path bench/alloc-track/Cargo.toml \
+    --bin alloc_track -- --operators-only --scale 2000 --iters 3 | \
+    python3 scripts/lib/bench_allocations.py "$DET_ONLY" >> "$RES"
+  # These fixed workloads run in both modes, independent of optional datasets.
+  RAYON_NUM_THREADS=1 SPARQ_STORE_PROFILE=raw cargo run --locked --release -q \
+    --manifest-path bench/alloc-track/Cargo.toml --example retrieval | \
+    python3 scripts/lib/bench_series.py retrieval >> "$RES"
+  measure_resources
+fi
+
 if [ "$DET_ONLY" = "1" ]; then
-  "$GEN" dump "$SCALE" "$TMP/data.nt" >/dev/null 2>&1
   # store/dict bytes-per-{triple,term} — DETERMINISTIC memory-layout from the load summary line.
   "$CLI" bench "$TMP/data.nt" ntriples "$Q" 1 count >/dev/null 2>"$TMP/e" || true
   dbtriple=$(grep -oE '\([0-9]+ B/triple\)' "$TMP/e" | head -1 | grep -oE '[0-9]+' | head -1)
@@ -305,13 +376,7 @@ if [ "$DET_ONLY" = "1" ]; then
   "$CLI" bench "$TMP/fix.nt" ntriples "$Q" 1 count >/dev/null 2>"$TMP/fe" || true
   dbtriple2=$(grep -oE '\([0-9]+ B/triple\)' "$TMP/fe" | head -1 | grep -oE '[0-9]+' | head -1)
   [ -n "${dbtriple2:-}" ] && add store_bytes_per_triple_small bytes "$dbtriple2"
-  # wasm bundle size (bytes, DETERMINISTIC) — same release-wasm profile the shipped bundle uses.
-  if rustup target list --installed 2>/dev/null | grep -q wasm32-unknown-unknown; then
-    if cargo build --profile release-wasm -q -p sparq-wasm --target wasm32-unknown-unknown 2>/dev/null; then
-      DET_WASM=$(ls target/wasm32-unknown-unknown/release-wasm/*.wasm 2>/dev/null | head -1)
-      [ -n "${DET_WASM:-}" ] && add wasm_bundle_bytes bytes "$(wc -c < "$DET_WASM" | tr -d ' ')"
-    fi
-  fi
+  measure_wasm
   # (sq-3ul2n.2) assert the gate build carries +simd128 — AFTER wasm_bundle_bytes read the
   # stripped artifact (this clobbers it with an unstripped probe; nothing below reuses it).
   assert_wasm_simd128
@@ -320,60 +385,46 @@ if [ "$DET_ONLY" = "1" ]; then
   exit 0
 fi
 
-"$GEN" dump "$SCALE" "$TMP/data.nt" >/dev/null 2>&1
-
 # load (seconds, smaller better) — the "loaded … in Xs" line goes to stderr; min over 3 runs.
-: > "$TMP/loads"
-for _ in 1 2 3; do
-  "$CLI" bench "$TMP/data.nt" ntriples "$Q" 1 count >/dev/null 2>"$TMP/e" || true
-  grep -oE 'in [0-9.]+s' "$TMP/e" | head -1 | grep -oE '[0-9.]+' | head -1 >> "$TMP/loads" || true
-done
-loadbest=$(sort -n "$TMP/loads" | head -1)
-[ -n "${loadbest:-}" ] && add load_s s "$loadbest"
+if selected load; then
+  : > "$TMP/loads"
+  for _ in 1 2 3; do
+    timing_bench "$TMP/data.nt" ntriples "$Q" 1 count >/dev/null 2>"$TMP/e"
+    grep -oE 'in [0-9.]+s' "$TMP/e" | head -1 | grep -oE '[0-9.]+' | head -1 >> "$TMP/loads" || true
+  done
+  loadbest=$(sort -n "$TMP/loads" | head -1)
+  [ -n "${loadbest:-}" ] && add load_s s "$loadbest"
+fi
 
-# Memory regression metrics (DETERMINISTIC — not runner-noise) from the load summary line
-# "store ~X GB (W B/triple), dict ~Y GB (… Z B/term)". These directly track memory efficiency
-# across commits, satisfying the "no regressions in memory usage" requirement.
-btriple=$(grep -oE '\([0-9]+ B/triple\)' "$TMP/e" | head -1 | grep -oE '[0-9]+' | head -1)
-[ -n "${btriple:-}" ] && add store_bytes_per_triple bytes "$btriple"
-bterm=$(grep -oE '[0-9]+ B/term' "$TMP/e" | head -1 | grep -oE '[0-9]+' | head -1)
-[ -n "${bterm:-}" ] && add dict_bytes_per_term bytes "$bterm"
+if [ "$SUITE" = parse ]; then
+  measure_parse
+elif [ -z "$SUITE" ]; then
+  # The full run also needs both memory figures from the load summary.
+  btriple=$(grep -oE '\([0-9]+ B/triple\)' "$TMP/e" | head -1 | grep -oE '[0-9]+' | head -1)
+  [ -n "${btriple:-}" ] && add store_bytes_per_triple bytes "$btriple"
+  bterm=$(grep -oE '[0-9]+ B/term' "$TMP/e" | head -1 | grep -oE '[0-9]+' | head -1)
+  [ -n "${bterm:-}" ] && add dict_bytes_per_term bytes "$bterm"
 
-# (sq-7d3dj.32.2.5) comp_store_bytes_per_triple — DETERMINISTIC compressed-profile
-# B/triple ratchet. Mirrors the raw store_bytes_per_triple stanza exactly, differing only in that
-# SPARQ_STORE_PROFILE=compressed instructs load_quiet to call into_compressed() after the raw
-# index-build, so the stderr load summary line reports the compressed store's heap_bytes()/len().
-# The {:.0} format in load() is an INTEGER (rounded) — runner-noise-immune, mode:auto gated.
-# Mode=auto, threshold=2%: floor seeded at 56 (SPQCPRM2 V2 post-#1824, 200k scale, 3 consecutive
-# runs, all identical). The floor auto-ratchets DOWN on a genuine improvement, never auto-raises.
-SPARQ_STORE_PROFILE=compressed "$CLI" bench "$TMP/data.nt" ntriples "$Q" 1 count >/dev/null 2>"$TMP/e_comp" || true
-cbtriple=$(grep -oE '\([0-9]+ B/triple\)' "$TMP/e_comp" | head -1 | grep -oE '[0-9]+' | head -1)
-[ -n "${cbtriple:-}" ] && add comp_store_bytes_per_triple bytes "$cbtriple"
+  # Measure the same corpus with compression enabled for the byte ratchet.
+  SPARQ_STORE_PROFILE=compressed "$CLI" bench "$TMP/data.nt" ntriples "$Q" 1 count >/dev/null 2>"$TMP/e_comp" || true
+  cbtriple=$(grep -oE '\([0-9]+ B/triple\)' "$TMP/e_comp" | head -1 | grep -oE '[0-9]+' | head -1)
+  [ -n "${cbtriple:-}" ] && add comp_store_bytes_per_triple bytes "$cbtriple"
 
-# Two more DETERMINISTIC (runner-noise-immune) regression GATES on a FIXED corpus.
-# The bytes-per-triple figures vary with scale (fixed per-graph overhead amortises differently),
-# so a SECOND, fixed scale catches per-triple-overhead regressions that the primary scale hides;
-# and a parse-cost metric on a FIXED byte count tracks raw ingest throughput. The corpus comes
-# from the DETERMINISTIC synthetic generator (same bytes every run, independent of $SCALE), so
-# its size + memory layout are reproducible — these are the load-bearing gates on noisy runners
-# (the wall-clock query latencies above are trend-only).
-#
-# The parse_ns_per_byte (TIMING) measurement is factored into measure_parse() above so the perf-gate's
-# best-of-N re-measure path (--parse-only) uses the IDENTICAL min-of-5 loop. It leaves $TMP/fe populated
-# with the load summary so the deterministic store_bytes_per_triple_small can be extracted right after.
-measure_parse
-
-# store bytes-per-triple at the SECOND (fixed) scale — fully deterministic memory layout.
-btriple2=$(grep -oE '\([0-9]+ B/triple\)' "$TMP/fe" | head -1 | grep -oE '[0-9]+' | head -1)
-[ -n "${btriple2:-}" ] && add store_bytes_per_triple_small bytes "$btriple2"
+  # Parse and the second size measurement share the same fixed corpus.
+  measure_parse
+  btriple2=$(grep -oE '\([0-9]+ B/triple\)' "$TMP/fe" | head -1 | grep -oE '[0-9]+' | head -1)
+  [ -n "${btriple2:-}" ] && add store_bytes_per_triple_small bytes "$btriple2"
+fi
 
 # query latencies — bench reports min-of-iters micros per query (TSV: name<TAB>rows<TAB>micros).
-for mode in count materialize json; do
-  "$CLI" bench "$TMP/data.nt" ntriples "$Q" 3 "$mode" 2>/dev/null > "$TMP/o" || true
-  while IFS=$'\t' read -r name _rows us; do
-    [ -n "${us:-}" ] && add "${name}_${mode}_us" us "$us"
-  done < "$TMP/o"
-done
+if selected synthetic; then
+  for mode in count materialize json; do
+    timing_bench "$TMP/data.nt" ntriples "$Q" 3 "$mode" 2>/dev/null > "$TMP/o"
+    while IFS=$'\t' read -r name _rows us; do
+      [ -n "${us:-}" ] && add "${name}_${mode}_us" us "$us"
+    done < "$TMP/o"
+  done
+fi
 
 # operator-coverage latencies — one *.rq per SPARQL operator family
 # (BGP/star/chain/triangle, UNION, OPTIONAL/!bound, MINUS, FILTER {num,string,IN,EXISTS},
@@ -382,9 +433,9 @@ done
 # naming as the query latencies, namespaced `op_<query>_<mode>_us`. Graph forms (CONSTRUCT/
 # DESCRIBE) are routed by `bench` to the construct/describe executor (rows = produced triples).
 # Wall-clock / trend-only: these are NOT in the deterministic perf-gate (scripts/perf-gate.py).
-if [ -d "$OPQ" ]; then
+if selected op && [ -d "$OPQ" ]; then
   for mode in count materialize json; do
-    "$CLI" bench "$TMP/data.nt" ntriples "$OPQ" 3 "$mode" 2>/dev/null > "$TMP/op" || true
+    timing_bench "$TMP/data.nt" ntriples "$OPQ" 3 "$mode" 2>/dev/null > "$TMP/op"
     while IFS=$'\t' read -r name rows us; do
       # skip any query that errored (rows == ERROR) so the JSON stays valid + numeric.
       [ "${rows:-}" = "ERROR" ] && continue
@@ -401,10 +452,10 @@ fi
 # drift on the fixed corpus is a correctness regression and fails the run. The whole block is
 # guarded — if the generator can't be fetched/built (no network/g++), it is skipped gracefully
 # so ci-bench still emits valid JSON for the rest of the metrics.
-if [ -x "$SP2B_GEN" ] && [ -d "$SP2B_Q" ]; then
+if selected sp2b && [ -x "$SP2B_GEN" ] && [ -d "$SP2B_Q" ]; then
   if SP2B_CORPUS="$("$SP2B_GEN" "$SP2B_TRIPLES" 2>/dev/null)" && [ -s "${SP2B_CORPUS:-}" ]; then
     for mode in count materialize json; do
-      "$CLI" bench "$SP2B_CORPUS" turtle "$SP2B_Q" 3 "$mode" 2>/dev/null > "$TMP/sp2b.$mode" || true
+      timing_bench "$SP2B_CORPUS" turtle "$SP2B_Q" 3 "$mode" 2>/dev/null > "$TMP/sp2b.$mode"
       while IFS=$'\t' read -r name rows us; do
         [ "${rows:-}" = "ERROR" ] && continue
         [ -n "${us:-}" ] && add "sp2b_${name}_${mode}_us" us "$us"
@@ -430,7 +481,7 @@ fi
 
 # EC2/nightly-only SP2Bench heavy queries and full reference scales.
 # The runner applies a timeout to each query and fails closed on result-size drift.
-if [ "${SP2B_EC2:-0}" = 1 ]; then
+if [ -z "$SUITE" ] && [ "${SP2B_EC2:-0}" = 1 ]; then
   bench/sp2b/run-ec2.sh > "$TMP/sp2b-ec2.tsv"
   while IFS=$'\t' read -r name _rows us; do
     [ -n "${us:-}" ] && add "$name" us "$us"
@@ -447,10 +498,10 @@ fi
 # Guarded — if the slice can't be fetched (no network), the whole block is skipped gracefully so
 # ci-bench still emits valid JSON for everything else. (CI keys actions/cache on the pinned
 # URL+sha so the steady state does NO network — see bench/dbpsb/README.md "CI wiring".)
-if [ -x "$DBPSB_FETCH" ] && [ -d "$DBPSB_Q" ]; then
+if selected dbpsb && [ -x "$DBPSB_FETCH" ] && [ -d "$DBPSB_Q" ]; then
   if DBPSB_CUT="$("$DBPSB_FETCH" "$DBPSB_TRIPLES" 2>/dev/null)" && [ -s "${DBPSB_CUT:-}" ]; then
     for mode in count materialize json; do
-      "$CLI" bench "$DBPSB_CUT" ntriples "$DBPSB_Q" 3 "$mode" 2>/dev/null > "$TMP/dbpsb.$mode" || true
+      timing_bench "$DBPSB_CUT" ntriples "$DBPSB_Q" 3 "$mode" 2>/dev/null > "$TMP/dbpsb.$mode"
       while IFS=$'\t' read -r name rows us; do
         [ "${rows:-}" = "ERROR" ] && continue
         [ -n "${us:-}" ] && add "dbpsb_${name}_${mode}_us" us "$us"
@@ -493,10 +544,10 @@ fi
 # (sq-viby) lights up automatically. SF is digit-sanitised so the token stays a clean metric name
 # regardless of how WATDIV_SF was passed (e.g. a stray "SF=1" string).
 WATDIV_SFTOK="$(printf '%s' "$WATDIV_SF" | tr -cd '0-9')"; WATDIV_SFTOK="${WATDIV_SFTOK:-1}"
-if command -v g++ >/dev/null 2>&1 && [ -x "$WATDIV_GEN" ] && [ -d "$WATDIV_Q" ]; then
+if selected watdiv && command -v g++ >/dev/null 2>&1 && [ -x "$WATDIV_GEN" ] && [ -d "$WATDIV_Q" ]; then
   if WATDIV_CORPUS="$(bash "$WATDIV_GEN" "$WATDIV_SF" 2>/dev/null)" && [ -s "${WATDIV_CORPUS:-}" ]; then
     for mode in count materialize json; do
-      "$CLI" bench "$WATDIV_CORPUS" ntriples "$WATDIV_Q" 3 "$mode" 2>/dev/null > "$TMP/watdiv.$mode" || true
+      timing_bench "$WATDIV_CORPUS" ntriples "$WATDIV_Q" 3 "$mode" 2>/dev/null > "$TMP/watdiv.$mode"
       while IFS=$'\t' read -r name rows us; do
         [ "${rows:-}" = "ERROR" ] && continue
         [ -n "${us:-}" ] && add "watdiv_sf${WATDIV_SFTOK}_${name}_${mode}_us" us "$us"
@@ -518,7 +569,7 @@ if command -v g++ >/dev/null 2>&1 && [ -x "$WATDIV_GEN" ] && [ -d "$WATDIV_Q" ];
   else
     echo "note: watdiv skipped (generator unavailable — no network/g++/boost?)" >&2
   fi
-else
+elif selected watdiv; then
   echo "note: watdiv skipped (g++ not on PATH)" >&2
 fi
 
@@ -531,10 +582,10 @@ fi
 # scripts/perf-gate.py). Guarded on java + unzip (gen.sh needs a JRE to run the generator and
 # unzip to unpack the distribution) — if either is absent, the whole block is skipped gracefully
 # so ci-bench still emits valid JSON. (CI keys actions/cache on /tmp/bsbm — see bench/bsbm/README.md.)
-if command -v java >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1 && [ -x "$BSBM_GEN" ] && [ -d "$BSBM_Q" ]; then
+if selected bsbm && command -v java >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1 && [ -x "$BSBM_GEN" ] && [ -d "$BSBM_Q" ]; then
   if BSBM_CORPUS="$(bash "$BSBM_GEN" "$BSBM_PC" 2>/dev/null)" && [ -s "${BSBM_CORPUS:-}" ]; then
     for mode in count materialize json; do
-      "$CLI" bench "$BSBM_CORPUS" ntriples "$BSBM_Q" 3 "$mode" 2>/dev/null > "$TMP/bsbm.$mode" || true
+      timing_bench "$BSBM_CORPUS" ntriples "$BSBM_Q" 3 "$mode" 2>/dev/null > "$TMP/bsbm.$mode"
       while IFS=$'\t' read -r name rows us; do
         [ "${rows:-}" = "ERROR" ] && continue
         [ -n "${us:-}" ] && add "bsbm_${name}_${mode}_us" us "$us"
@@ -557,7 +608,7 @@ if command -v java >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1 && [ -x "
   else
     echo "note: bsbm skipped (generator unavailable — no network/java?)" >&2
   fi
-else
+elif selected bsbm; then
   echo "note: bsbm skipped (java/unzip not on PATH)" >&2
 fi
 
@@ -571,7 +622,7 @@ fi
 # (gen.sh compiles the UBA generator with javac and converts RDF/XML via rapper) — if either is
 # absent, skipped gracefully so ci-bench still emits valid JSON. run.sh failing (a reasoner OR
 # engine correctness regression) fails the whole ci-bench run. (CI keys actions/cache on /tmp/lubm.)
-if command -v javac >/dev/null 2>&1 && command -v rapper >/dev/null 2>&1 && [ -x "$LUBM_RUN" ]; then
+if selected lubm && command -v javac >/dev/null 2>&1 && command -v rapper >/dev/null 2>&1 && [ -x "$LUBM_RUN" ]; then
   if CLI="$CLI" ITERS=3 bash "$LUBM_RUN" > "$TMP/lubm.tsv" 2>"$TMP/lubm.err"; then
     while IFS=$'\t' read -r name rows us; do
       [ "${rows:-}" = "ERROR" ] && continue
@@ -584,7 +635,7 @@ if command -v javac >/dev/null 2>&1 && command -v rapper >/dev/null 2>&1 && [ -x
     cat "$TMP/lubm.err" >&2 || true
     exit 1
   fi
-else
+elif selected lubm; then
   echo "note: lubm skipped (javac/rapper not on PATH)" >&2
 fi
 
@@ -602,7 +653,7 @@ fi
 # EC2/nightly tier. Guarded on python3 + run.sh present, mirroring the LUBM guard shape: if python3
 # is somehow absent it is skipped gracefully so ci-bench still emits valid JSON. run.sh failing (a
 # reasoner OR engine correctness regression) fails the whole ci-bench run.
-if command -v python3 >/dev/null 2>&1 && [ -x "$DEEPTAX_RUN" ]; then
+if selected deeptax && command -v python3 >/dev/null 2>&1 && [ -x "$DEEPTAX_RUN" ]; then
   if CLI="$CLI" ITERS=3 DEEPTAX_DEPTHS="$DEEPTAX_DEPTHS" bash "$DEEPTAX_RUN" > "$TMP/deeptax.tsv" 2>"$TMP/deeptax.err"; then
     while IFS=$'\t' read -r name value unit; do
       [ -n "${name:-}" ] && [ -n "${value:-}" ] && add "$name" "${unit:-}" "$value"
@@ -614,7 +665,7 @@ if command -v python3 >/dev/null 2>&1 && [ -x "$DEEPTAX_RUN" ]; then
     cat "$TMP/deeptax.err" >&2 || true
     exit 1
   fi
-else
+elif selected deeptax; then
   echo "note: deep-taxonomy skipped (python3 not on PATH)" >&2
 fi
 
@@ -633,7 +684,7 @@ fi
 # python3 + run.sh present (same shape as the deep-taxonomy guard): if python3 is somehow absent it
 # is skipped gracefully so ci-bench still emits valid JSON. run.sh failing (an owl:sameAs reasoner
 # regression) fails the whole ci-bench run.
-if command -v python3 >/dev/null 2>&1 && [ -x "$SAMEAS_RUN" ]; then
+if selected sameas && command -v python3 >/dev/null 2>&1 && [ -x "$SAMEAS_RUN" ]; then
   if CLI="$CLI" ITERS=3 SAMEAS_TIERS="$SAMEAS_TIERS" bash "$SAMEAS_RUN" > "$TMP/sameas.tsv" 2>"$TMP/sameas.err"; then
     while IFS=$'\t' read -r name value unit; do
       [ -n "${name:-}" ] && [ -n "${value:-}" ] && add "$name" "${unit:-}" "$value"
@@ -645,7 +696,7 @@ if command -v python3 >/dev/null 2>&1 && [ -x "$SAMEAS_RUN" ]; then
     cat "$TMP/sameas.err" >&2 || true
     exit 1
   fi
-else
+elif selected sameas; then
   echo "note: owl-sameas skipped (python3 not on PATH)" >&2
 fi
 
@@ -658,14 +709,14 @@ fi
 # <validate_us>` stdout into the ADVISORY `shacl_<workload>_validate_us` (trend-only, NOT in
 # scripts/perf-gate.py). run.sh failing (a SHACL correctness regression) fails the whole ci-bench
 # run, exactly like LUBM. Skipped gracefully when javac/rapper are absent (PRs install no toolchain).
-SHACL_BIN=target/release/examples/bench_shacl
-if command -v javac >/dev/null 2>&1 && command -v rapper >/dev/null 2>&1 && [ -x "$SHACL_RUN" ]; then
+SHACL_BIN="$TARGET_DIR/release/examples/bench_shacl"
+if selected shacl && command -v javac >/dev/null 2>&1 && command -v rapper >/dev/null 2>&1 && [ -x "$SHACL_RUN" ]; then
   # Always (re)build: rust-cache restores target/, so a file-exists check can run a STALE
   # bench_shacl. Let cargo's own staleness detection decide (a no-op rebuild is cheap), and do
   # NOT swallow the build error (`|| true`) — a real compile failure must fail the gate, not
   # silently skip the SHACL correctness check on main. Mirrors how the other suites assume a
   # freshly-built binary.
-  if ! cargo build --release -q -p sparq-shacl --example bench_shacl; then
+  if ! build_for_timing --release -q -p sparq-shacl --example bench_shacl; then
     echo "ERROR: bench_shacl example failed to build" >&2
     exit 1
   fi
@@ -679,7 +730,7 @@ if command -v javac >/dev/null 2>&1 && command -v rapper >/dev/null 2>&1 && [ -x
     cat "$TMP/shacl.err" >&2 || true
     exit 1
   fi
-else
+elif selected shacl; then
   echo "note: shacl skipped (javac/rapper not on PATH)" >&2
 fi
 
@@ -694,7 +745,7 @@ fi
 # `geo_compliance_deficit` (= GEO_COMPLIANCE_MAX - passed; mode:auto in bench/perf-baseline.json,
 # so geo compliance can only TIGHTEN). run.sh failing (a geo correctness regression) fails the
 # whole ci-bench run, exactly like LUBM/SHACL. Skipped gracefully when cargo is absent.
-GEO_BIN=target/release/examples/bench_geo
+GEO_BIN="$TARGET_DIR/release/examples/bench_geo"
 GEO_COMPLIANCE_MAX=25
 # PR-tier skip: run only on main (or locally, where GITHUB_REF is unset) — mirrors the
 # main-only-toolchain skip the LUBM/SHACL hooks get for free (javac/rapper are installed only on
@@ -702,13 +753,13 @@ GEO_COMPLIANCE_MAX=25
 # Same pattern as the FTS block below (sq-ustq, #186). On a LOCAL run GITHUB_REF is unset so
 # devs / bench/geo/run.sh still work; on a PR build GITHUB_REF is the PR ref so we skip.
 GEO_REF="${GITHUB_REF:-}"
-if [ -n "$GEO_REF" ] && [ "$GEO_REF" != "refs/heads/main" ]; then
+if selected geo && [ -n "$GEO_REF" ] && [ "$GEO_REF" != "refs/heads/main" ]; then
   echo "note: geo skipped (PR tier — sparq-geo example build/run is main-only, like the javac/rapper suites)" >&2
-elif command -v cargo >/dev/null 2>&1 && [ -x "$GEO_RUN" ]; then
+elif selected geo && command -v cargo >/dev/null 2>&1 && [ -x "$GEO_RUN" ]; then
   # Always (re)build: rust-cache restores target/, so a file-exists check can run a STALE
   # bench_geo. Let cargo's staleness detection decide (a no-op rebuild is cheap); do NOT
   # swallow the build error — a real compile failure must fail the gate, not silently skip.
-  if ! cargo build --release -q -p sparq-geo --example bench_geo; then
+  if ! build_for_timing --release -q -p sparq-geo --example bench_geo; then
     echo "ERROR: bench_geo example failed to build" >&2
     exit 1
   fi
@@ -727,7 +778,7 @@ elif command -v cargo >/dev/null 2>&1 && [ -x "$GEO_RUN" ]; then
     cat "$TMP/geo.err" >&2 || true
     exit 1
   fi
-else
+elif selected geo; then
   # Reached only on the MAIN/local tier (the PR tier is handled by the skip branch above) when
   # cargo or the run.sh entry point is missing.
   echo "note: geo skipped (cargo not on PATH or $GEO_RUN missing)" >&2
@@ -742,7 +793,7 @@ fi
 # build+run (release compile of bench_text + N=100000 corpus) OFF the per-PR path — we gate this
 # hook to the MAIN tier: it runs on push-to-main (GITHUB_REF=refs/heads/main) and on a LOCAL run
 # (GITHUB_REF unset, so devs/`bench/fts/run.sh` still work), but is SKIPPED on the PR tier. The
-# deterministic correctness gate therefore runs once per merge to main (alongside the other
+# deterministic correctness gate therefore runs on main after merges (alongside the other
 # example-building suites), not on every PR build. run.sh is the self-asserting entry point: it
 # runs bench_text on the pinned N=100000/seed=0 corpus and asserts each workload's hit count +
 # the integer index bytes-per-doc vs expected.tsv internally (exit 1 on any drift), failing the
@@ -750,17 +801,17 @@ fi
 # `<workload>\t<count>\t<us>` stdout: the `bytes_per_doc` row feeds the DETERMINISTIC
 # fts_bytes_per_doc ratchet (mode:auto, scripts/perf-gate.py), and the query rows feed ADVISORY
 # timings (text_<workload>_us, trend-only, NOT in perf-gate).
-FTS_BIN=target/release/examples/bench_text
+FTS_BIN="$TARGET_DIR/release/examples/bench_text"
 # PR-tier skip: run only on main (or locally, where GITHUB_REF is unset) — mirrors the
 # main-only-toolchain skip the LUBM/SHACL hooks get for free, keeping the FTS example build off PRs.
 FTS_REF="${GITHUB_REF:-}"
-if [ -n "$FTS_REF" ] && [ "$FTS_REF" != "refs/heads/main" ]; then
+if selected text && [ -n "$FTS_REF" ] && [ "$FTS_REF" != "refs/heads/main" ]; then
   echo "note: fts skipped (PR tier — FTS example build/run is main-only, like the javac/rapper suites)" >&2
-elif command -v cargo >/dev/null 2>&1 && [ -x "$FTS_RUN" ]; then
+elif selected text && command -v cargo >/dev/null 2>&1 && [ -x "$FTS_RUN" ]; then
   # Always (re)build: rust-cache restores target/, so a file-exists check can run a STALE
   # bench_text. Let cargo's staleness detection decide (a no-op rebuild is cheap); do NOT
   # swallow a real compile failure (it must fail the gate, not silently skip the FTS check).
-  if ! cargo build --release -q -p sparq-text --example bench_text; then
+  if ! build_for_timing --release -q -p sparq-text --example bench_text; then
     echo "ERROR: bench_text example failed to build" >&2
     exit 1
   fi
@@ -782,7 +833,7 @@ elif command -v cargo >/dev/null 2>&1 && [ -x "$FTS_RUN" ]; then
     cat "$TMP/fts.err" >&2 || true
     exit 1
   fi
-else
+elif selected text; then
   # Reached only on the MAIN/local tier (the PR tier is handled by the skip branch above) when
   # cargo or the run.sh entry point is missing.
   echo "note: fts skipped (cargo not on PATH or $FTS_RUN missing)" >&2
@@ -794,11 +845,11 @@ fi
 # index BUILD + corpus off per-PR CI), we PIN this hook to the MAIN tier: it runs on push-to-main
 # (GITHUB_REF=refs/heads/main) and on a LOCAL run (GITHUB_REF unset, so devs/bench/vector/run.sh
 # still work), but is SKIPPED on the PR tier — copying the FTS GITHUB_REF guard verbatim.
-VECTOR_BIN=target/release/examples/bench_vectors
+VECTOR_BIN="$TARGET_DIR/release/examples/bench_vectors"
 VECTOR_REF="${GITHUB_REF:-}"
-if [ -n "$VECTOR_REF" ] && [ "$VECTOR_REF" != "refs/heads/main" ]; then
+if selected vectors && [ -n "$VECTOR_REF" ] && [ "$VECTOR_REF" != "refs/heads/main" ]; then
   echo "note: vector skipped (PR tier — ANN example build/run is main-only, like the javac/rapper suites)" >&2
-elif command -v cargo >/dev/null 2>&1 && [ -x "$VECTOR_RUN" ]; then
+elif selected vectors && command -v cargo >/dev/null 2>&1 && [ -x "$VECTOR_RUN" ]; then
   # Always (re)build: rust-cache restores target/, so a file-exists check can run a STALE binary.
   # Let cargo's staleness detection decide (a no-op rebuild is cheap); do NOT swallow a real
   # compile failure (it must fail the gate, not silently skip the ANN recall check).
@@ -808,7 +859,7 @@ elif command -v cargo >/dev/null 2>&1 && [ -x "$VECTOR_RUN" ]; then
   # the feature is a hard `error: target bench_vectors requires the features: approx-ann` (exit
   # 101) — the failure that RED-ed main after #807 added that `required-features` line. The flag
   # is crate-scoped (`-p sparq-vectors`), so it widens NO other crate's feature set.
-  if ! cargo build --release -q -p sparq-vectors --example bench_vectors --features approx-ann; then
+  if ! build_for_timing --release -q -p sparq-vectors --example bench_vectors --features approx-ann; then
     echo "ERROR: bench_vectors example failed to build" >&2
     exit 1
   fi
@@ -836,7 +887,7 @@ elif command -v cargo >/dev/null 2>&1 && [ -x "$VECTOR_RUN" ]; then
     cat "$TMP/vector.err" >&2 || true
     exit 1
   fi
-else
+elif selected vectors; then
   echo "note: vector skipped (cargo not on PATH or $VECTOR_RUN missing)" >&2
 fi
 
@@ -845,27 +896,27 @@ fi
 # LUBM/SHACL hooks get for free — and keep the example build off per-PR CI — we PIN this hook to the
 # MAIN/local tier: it runs on push-to-main (GITHUB_REF=refs/heads/main) and on a LOCAL run
 # (GITHUB_REF unset, so devs/bench/rsp/run.sh still work), but is SKIPPED on the PR tier. The
-# DETERMINISTIC per-window row-count gate therefore runs once per merge to main. run.sh asserts every
+# DETERMINISTIC per-window row-count gate therefore runs on main after merges. run.sh asserts every
 # `rsp_*_rows` vs expected.tsv internally (exit 1 on drift), failing the whole ci-bench run on a
 # regression exactly like LUBM/FTS. We harvest run.sh's `<metric>\t<value>\t<unit>` stdout:
 # `*_rows` are DETERMINISTIC per-window counts (emitted for the dashboard's RSP-QL card; correctness
 # is the run.sh internal gate, so these are trend rows not perf-gate ratchets), and the single
 # `rsp_persistentdict_triples_per_s` is ADVISORY throughput (trend-only, NOT in scripts/perf-gate.py).
-RSP_BIN=target/release/examples/rsp_oracle
+RSP_BIN="$TARGET_DIR/release/examples/rsp_oracle"
 RSP_REF="${GITHUB_REF:-}"
-if [ -n "$RSP_REF" ] && [ "$RSP_REF" != "refs/heads/main" ]; then
+if selected rsp && [ -n "$RSP_REF" ] && [ "$RSP_REF" != "refs/heads/main" ]; then
   echo "note: rsp skipped (PR tier — RSP-QL example build/run is main-only, like the javac/rapper suites)" >&2
-elif command -v cargo >/dev/null 2>&1 && [ -x "$RSP_RUN" ]; then
+elif selected rsp && command -v cargo >/dev/null 2>&1 && [ -x "$RSP_RUN" ]; then
   # Always (re)build: rust-cache restores target/, so a file-exists check can run a STALE binary.
   # `replay_runner` (sq-3f5ay) is built alongside so run.sh's replay-FILE equivalence guard
   # actually runs here (it self-skips when the example is missing): it re-derives the same
   # per-window counts through the pinned replay FILES, catching an export/example drift the
   # in-code oracle path cannot see.
-  if ! cargo build --release -q -p sparq-rsp --example rsp_oracle --example replay_runner; then
+  if ! build_for_timing --release -q -p sparq-rsp --example rsp_oracle --example replay_runner; then
     echo "ERROR: rsp_oracle / replay_runner examples failed to build" >&2
     exit 1
   fi
-  if RSP_BIN="$RSP_BIN" bash "$RSP_RUN" > "$TMP/rsp.tsv" 2>"$TMP/rsp.err"; then
+  if RSP_BIN="$RSP_BIN" RSP_REPLAY_BIN="$TARGET_DIR/release/examples/replay_runner" bash "$RSP_RUN" > "$TMP/rsp.tsv" 2>"$TMP/rsp.err"; then
     while IFS=$'\t' read -r metric value unit; do
       [ -n "${metric:-}" ] && [ -n "${value:-}" ] || continue
       # DETERMINISTIC per-window counts + the advisory throughput: forward the metric verbatim
@@ -877,7 +928,7 @@ elif command -v cargo >/dev/null 2>&1 && [ -x "$RSP_RUN" ]; then
     cat "$TMP/rsp.err" >&2 || true
     exit 1
   fi
-else
+elif selected rsp; then
   echo "note: rsp skipped (cargo not on PATH or $RSP_RUN missing)" >&2
 fi
 
@@ -886,20 +937,20 @@ fi
 # LUBM/SHACL hooks get for free and keep the example build off per-PR CI — we PIN this hook to the
 # MAIN/local tier: it runs on push-to-main (GITHUB_REF=refs/heads/main) and on a LOCAL run
 # (GITHUB_REF unset, so dev `bench/hdt/run.sh` still works), but is SKIPPED on the PR tier. The
-# DETERMINISTIC load-and-decode count gate therefore runs once per merge to main. run.sh asserts
+# DETERMINISTIC load-and-decode count gate therefore runs on main after merges. run.sh asserts
 # every `count`-unit metric vs expected.tsv internally (exit 1 on drift), failing the whole ci-bench
 # run on a regression exactly like LUBM/FTS/RSP. We harvest run.sh's `<metric>\t<value>\t<unit>`
 # stdout: the `snikmeta_*` counts are DETERMINISTIC (emitted for the dashboard's HDT card; correctness
 # is the run.sh internal gate, so trend rows not perf-gate ratchets), and hdt_load_s /
 # hdt_vs_ntgz_load_s are ADVISORY (trend-only, NOT in scripts/perf-gate.py). A small HDT_BENCH_N keeps
 # the advisory synthetic-archive build quick; the deterministic gate is on the fixture, not N.
-HDT_BIN=target/release/examples/bench_oracle
+HDT_BIN="$TARGET_DIR/release/examples/bench_oracle"
 HDT_REF="${GITHUB_REF:-}"
-if [ -n "$HDT_REF" ] && [ "$HDT_REF" != "refs/heads/main" ]; then
+if selected hdt && [ -n "$HDT_REF" ] && [ "$HDT_REF" != "refs/heads/main" ]; then
   echo "note: hdt skipped (PR tier — HDT example build/run is main-only, like the javac/rapper suites)" >&2
-elif command -v cargo >/dev/null 2>&1 && [ -x "$HDT_RUN" ]; then
+elif selected hdt && command -v cargo >/dev/null 2>&1 && [ -x "$HDT_RUN" ]; then
   # Always (re)build: rust-cache restores target/, so a file-exists check can run a STALE binary.
-  if ! cargo build --release -q -p sparq-hdt --example bench_oracle; then
+  if ! build_for_timing --release -q -p sparq-hdt --example bench_oracle; then
     echo "ERROR: bench_oracle example failed to build" >&2
     exit 1
   fi
@@ -915,7 +966,7 @@ elif command -v cargo >/dev/null 2>&1 && [ -x "$HDT_RUN" ]; then
     cat "$TMP/hdt.err" >&2 || true
     exit 1
   fi
-else
+elif selected hdt; then
   echo "note: hdt skipped (cargo not on PATH or $HDT_RUN missing)" >&2
 fi
 
@@ -947,7 +998,7 @@ fi
 # The zk-compose prove+verify suite (bench/zk-compose/scripts/prove_verify.sh) is wall-clock
 # and needs nargo+bb, so it has NO CI-runnable bench — intentionally NOT emitted here.
 ZK_GATES_JSON=bench/zk-compose/gate_counts_latest.json
-if [ -f "$ZK_GATES_JSON" ]; then
+if [ -z "$SUITE" ] && [ -f "$ZK_GATES_JSON" ]; then
   # Deterministic gate counts from the committed JSON -> zk_compose_<member>_gates.
   while IFS=$'\t' read -r member gates; do
     [ -n "${member:-}" ] && [ -n "${gates:-}" ] && add "zk_compose_${member}_gates" gates "$gates"
@@ -962,25 +1013,37 @@ ZK_REF="${GITHUB_REF:-}"
 if [ -n "$ZK_REF" ] && [ "$ZK_REF" != "refs/heads/main" ]; then
   echo "note: zk criterion suites skipped (PR tier — criterion build/run is main-only, like the fts/vector hooks)" >&2
 elif command -v cargo >/dev/null 2>&1 && [ -f "$ZK_HARVEST" ]; then
-  # sparq-zk commitment-pipeline throughput (bench/zk; standalone cargo project).
-  if (cd bench/zk && cargo bench -q -- --warm-up-time 0.5 --measurement-time 1 --sample-size 10) >/dev/null 2>"$TMP/zk.err"; then
+  # Isolate the two outputs even when all Cargo projects share a target directory.
+  for project in zk zk-trace; do
+    selected "$project" || continue
+    if ! (cd "bench/$project" && CRITERION_HOME="$TMP/$project" cargo bench -q -- --warm-up-time 0.5 --measurement-time 1 --sample-size 10) >/dev/null 2>"$TMP/zk.err"; then
+      echo "ERROR: $project bench failed" >&2
+      cat "$TMP/zk.err" >&2
+      exit 1
+    fi
+    python3 "$ZK_HARVEST" "$TMP/$project" zk > "$TMP/zk.tsv" || [ -z "$SUITE" ]
     while IFS=$'\t' read -r name unit value; do
       [ -n "${name:-}" ] && [ -n "${value:-}" ] && add "$name" "${unit:-us}" "$value"
-    done < <(python3 "$ZK_HARVEST" bench/zk/target/criterion zk)
-  else
-    echo "ERROR: zk commit bench failed" >&2; cat "$TMP/zk.err" >&2 || true; exit 1
-  fi
-  # zk-trace per-operator capture overhead (bench/zk-trace; standalone cargo project,
-  # sparq-engine built WITH the non-default `zk` feature).
-  if (cd bench/zk-trace && cargo bench -q -- --warm-up-time 0.5 --measurement-time 1 --sample-size 10) >/dev/null 2>"$TMP/zkt.err"; then
-    while IFS=$'\t' read -r name unit value; do
-      [ -n "${name:-}" ] && [ -n "${value:-}" ] && add "$name" "${unit:-us}" "$value"
-    done < <(python3 "$ZK_HARVEST" bench/zk-trace/target/criterion zk)
-  else
-    echo "ERROR: zk-trace bench failed" >&2; cat "$TMP/zkt.err" >&2 || true; exit 1
-  fi
-else
+    done < "$TMP/zk.tsv"
+  done
+elif selected zk || selected zk-trace; then
   echo "note: zk criterion suites skipped (cargo not on PATH or $ZK_HARVEST missing)" >&2
+fi
+
+measure_rdfs() {
+  # RDFS inference (seconds) — instance-heavy: SCALE individuals under a depth-20 class hierarchy.
+  { echo '@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .'; echo '@prefix : <http://ex/> .'
+    for k in $(seq 0 19); do echo ":c$k rdfs:subClassOf :c$((k+1)) ."; done
+    for j in $(seq 1 "$SCALE"); do echo ":x$j a :c0 ."; done; } > "$TMP/inf.ttl"
+  infs=$("$CLI" reason "$TMP/inf.ttl" turtle rdfs 2>&1 | grep -oE 'in [0-9.]+s' | grep -oE '[0-9.]+' | head -1)
+  [ -n "${infs:-}" ] && add rdfs_infer_s s "$infs"
+}
+
+# Only the full run needs the remaining deterministic and trend rows.
+if [ -n "$SUITE" ]; then
+  if selected rdfs; then measure_rdfs; fi
+  emit_json > "$OUT"
+  exit 0
 fi
 
 # Solid WAC/ACP per-commit hook (sq-k0km). Crate-example runner (sparq-solid's
@@ -991,7 +1054,7 @@ fi
 # regression exactly like RSP/HDT. We harvest its `<metric>\t<value>\tcount` stdout; every row
 # is a DETERMINISTIC structural count emitted for the dashboard's Solid family card (correctness
 # is the run.sh internal gate, so these are trend rows, NOT perf-gate ratchets).
-SOLID_BIN=target/release/examples/bench
+SOLID_BIN="$TARGET_DIR/release/examples/bench"
 SOLID_REF="${GITHUB_REF:-}"
 if [ -n "$SOLID_REF" ] && [ "$SOLID_REF" != "refs/heads/main" ]; then
   echo "note: solid skipped (PR tier — sparq-solid example build/run is main-only, like the rsp/hdt hooks)" >&2
@@ -1022,10 +1085,8 @@ fi
 # to the MAIN/local tier (SKIPPED on the PR tier). run.sh pins N and asserts every DETERMINISTIC
 # count vs expected.tsv internally (exit 1 on drift), failing the whole ci-bench run on a
 # regression. We harvest its `<metric>\t<value>\t<unit>` stdout for the dashboard's GenAI family
-# card (correctness is the run.sh internal gate, so these are trend rows). The sibling GenAI
-# suites (sim/introspect) need the gitignored olympics.nt (NOT in CI) and the GPU suite needs a
-# GPU backend (NOT on gh runners): both are EC2/dataset-gathered and intentionally NOT emitted.
-NLQ_BIN=target/release/examples/bench
+# card. These trend rows complement the always-on offline allocation checks.
+NLQ_BIN="$TARGET_DIR/release/examples/bench"
 NLQ_REF="${GITHUB_REF:-}"
 if [ -n "$NLQ_REF" ] && [ "$NLQ_REF" != "refs/heads/main" ]; then
   echo "note: nlq skipped (PR tier — sparq-nlq example build/run is main-only, like the solid/rsp/hdt hooks)" >&2
@@ -1051,12 +1112,17 @@ else
   echo "note: nlq skipped (cargo not on PATH or $NLQ_RUN missing)" >&2
 fi
 
-# RDFS inference (seconds) — instance-heavy: SCALE individuals under a depth-20 class hierarchy.
-{ echo '@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .'; echo '@prefix : <http://ex/> .'
-  for k in $(seq 0 19); do echo ":c$k rdfs:subClassOf :c$((k+1)) ."; done
-  for j in $(seq 1 "$SCALE"); do echo ":x$j a :c0 ."; done; } > "$TMP/inf.ttl"
-infs=$("$CLI" reason "$TMP/inf.ttl" turtle rdfs 2>&1 | grep -oE 'in [0-9.]+s' | grep -oE '[0-9.]+' | head -1)
-[ -n "${infs:-}" ] && add rdfs_infer_s s "$infs"
+measure_rdfs
+
+# Checked result writers and server primitives. Both pipelines must finish
+# successfully, even if a producer fails after its last complete timing row.
+echo "ci-bench: snapshot publication and generation ring rebuild" >&2
+RAYON_NUM_THREADS=1 SPARQ_STORE_PROFILE=raw cargo run --locked --release -q \
+  -p sparq-serve --example bench -- --ci | python3 scripts/lib/bench_series.py ring >> "$RES"
+echo "ci-bench: SELECT and CONSTRUCT writers and in-process COUNT" >&2
+RAYON_NUM_THREADS=1 SPARQ_STORE_PROFILE=raw cargo run --locked --release -q \
+  --manifest-path bench/serve-throughput/Cargo.toml --example ci_series | \
+  python3 scripts/lib/bench_series.py server >> "$RES"
 
 # WASM bundle size (bytes, deterministic) — enforces the "zero wasm bundle impact" rule for
 # opt-in features: any feature that leaks into the browser bundle shows up here per commit.
@@ -1067,13 +1133,16 @@ infs=$("$CLI" reason "$TMP/inf.ttl" turtle rdfs 2>&1 | grep -oE 'in [0-9.]+s' | 
 # build` `.wasm`, not the post-wasm-bindgen/wasm-opt npm artifact, so it tracks the profile
 # the shipped bundle uses. Skipped gracefully when the wasm target isn't installed.
 WASM_BIN=""
-if rustup target list --installed 2>/dev/null | grep -q wasm32-unknown-unknown; then
-  if cargo build --profile release-wasm -q -p sparq-wasm --target wasm32-unknown-unknown 2>/dev/null; then
-    WASM_BIN=$(ls target/wasm32-unknown-unknown/release-wasm/*.wasm 2>/dev/null | head -1)
-    if [ -n "${WASM_BIN:-}" ]; then
-      add wasm_bundle_bytes bytes "$(wc -c < "$WASM_BIN" | tr -d ' ')"
-    fi
-  fi
+measure_wasm
+
+# Only run the stripped module built above. The SIMD probe replaces this file.
+if [ -z "$WASM_BIN" ]; then
+  echo "note: wasm timings skipped (wasm32-unknown-unknown unavailable)" >&2
+elif ! command -v node >/dev/null 2>&1; then
+  echo "note: wasm timings skipped (Node unavailable)" >&2
+else
+  echo "ci-bench: release-wasm load and query under Node" >&2
+  node bench/wasm-compare/series.mjs "$WASM_BIN" | python3 scripts/lib/bench_series.py wasm >> "$RES"
 fi
 
 # (sq-7d3dj.14) wasm_opt_bundle_bytes — TREND-ONLY shipped size after wasm-opt -Oz.

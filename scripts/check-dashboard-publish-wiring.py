@@ -27,7 +27,7 @@
 #   genuine source-of-truth drift: an edit/addition that can never reach the site.
 #
 #   We do NOT diff bench/dashboard/* against the live copy on the benchmark-data
-#   branch. That copy LAGS by design — bench.yml only re-seeds on a push to main (the
+#   branch. That copy LAGS by design — bench.yml only re-seeds on a run on main (the
 #   full bench job), so during a PR (and until the next main bench run) the served
 #   copy is legitimately BEHIND the in-repo edit. A strict "in-repo == served" diff
 #   would therefore be RED on every honest dashboard PR and on any commit between a

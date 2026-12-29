@@ -1,0 +1,76 @@
+# Each run shares one runner across starts, alerts and retries. The hourly
+# run catches work that was not due yet at the last merge.
+# ci/post-merge.toml lets a suite cover several merges in one run.
+#
+# Start every suite that has not run on main's newest commit, whatever changed. This leaves out
+# the daily checks that no release needs:
+#   gh workflow run post-merge.yml --ref main -f all=true
+# See what the script would do: python3 scripts/post_merge_batch.py --dry-run
+name: post-merge
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      all:
+        description: Start every suite that has not run on main's newest commit (not the daily checks)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# The newest push covers everything since each suite last ran. Keep the hourly
+# failure check and requests for every suite safe from replacement by pushes.
+concurrency:
+  group: post-merge-${{ github.ref }}-${{ github.event_name }}-${{ inputs.all && 'all' || 'due' }}
+  cancel-in-progress: false
+
+jobs:
+  start:
+    name: start suites, update issues and retry unstarted jobs
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # Serialize starts across groups so a suite cannot be dispatched twice.
+    concurrency:
+      group: post-merge-start-${{ github.ref }}
+      queue: max
+    permissions:
+      contents: read # main's history and release tags
+      actions: write # start suites and retry jobs
+      checks: read # distinguish timeouts from replaced runs
+      issues: write # update each workflow's issue
+      pull-requests: read # verify the head before retrying
+    steps:
+      # Compare each suite with its last run on main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          sparse-checkout: |
+            ci
+            scripts
+          persist-credentials: false
+      - name: Start the suites that are due
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALL: ${{ inputs.all && 'yes' || '' }}
+        run: python3 scripts/post_merge_batch.py ${ALL:+--all}
+
+      # Run both steps after failures and keep the job red.
+      - name: Update issues for watched workflows
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/nightly_alert.py --catch-up
+      - name: Retry jobs no runner accepted
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/retry_unstarted.py

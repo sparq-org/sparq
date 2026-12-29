@@ -28,12 +28,6 @@
   features: "cs-planner"
   test: true
 
-# Exercise the DISTINCT semijoin differentials in tests/distinct_pushdown.rs.
-- name: "sparq-engine (cs-anchor-incidence)"
-  crate: "sparq-engine"
-  features: "cs-anchor-incidence"
-  test: true
-
 # sq-dzbg2: persistent planner statistics are entirely behind the
 # default-OFF `persistent-stats` feature, including the catalog round-trip,
 # corruption-rejection, deterministic-encoding, and query-equivalence tests in
@@ -271,6 +265,13 @@
   features: "yannakakis"
   test: true
 
+# Under a row or byte limit a query may restart once on its ordinary plan. The prepass already
+# is that plan, so it must not ask for a restart. The test for this needs both features.
+- name: "sparq-engine (dp-planner,yannakakis)"
+  crate: "sparq-engine"
+  features: "dp-planner,yannakakis"
+  test: true
+
 # sq-7d3dj.30.14 (#1787): the `cluster-materialize` opt-in planner path gates ALL
 # of its code (`src/cluster.rs`, the `eval_bgp_binary` hook + `eval_bgp_cluster` in exec.rs)
 # and its tests — 6 in-src `cluster::tests` unit tests + the whole-file result-equivalence
@@ -334,6 +335,12 @@
   features: "value-join,explain-json"
   test: true
 
+# Exercise capped plans with caller-supplied callbacks and local SERVICE.
+- name: "sparq-engine (limited plans)"
+  crate: "sparq-engine"
+  features: "algebra-rewrite,dp-planner,value-join,service-local,window-functions"
+  test: true
+
 # Check filtered plans with the server planner and ID comparisons enabled.
 - name: "sparq-engine (value-join + id-filter-fastpath)"
   crate: "sparq-engine"
@@ -355,8 +362,7 @@
 # Verified `cargo nextest list -p sparq-engine --features id-filter-fastpath` shows the 19
 # `idfast_unit` tests and `cargo test -p sparq-engine --features id-filter-fastpath` runs
 # them green. (The feature-OFF path is NOT byte-identical to base — an always-compiled
-# EXISTS-re-entry refactor moved bytes, declared in bench/feature-off-declarations/1785.json —
-# but is behaviour-identical.)
+# EXISTS-re-entry refactor moved bytes (#1785) — but is behaviour-identical.)
 - name: "sparq-engine (id-filter-fastpath)"
   crate: "sparq-engine"
   features: "id-filter-fastpath"

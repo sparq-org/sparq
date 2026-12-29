@@ -33,9 +33,11 @@ import {
 } from "@sparq/client";
 
 import { basePath } from "@/lib/base-path";
+import { recordAppError } from "@/lib/app-errors";
 import { SAMPLE_TURTLE, SAMPLE_FORMAT } from "@/data/sample-graph";
 import { type ExportFormat } from "@/lib/rdf-format";
 import {
+  cancelNativeServiceQuery,
   hasNativeFederation,
   hasNativeLoader,
   nativeDiskUsage,
@@ -49,16 +51,19 @@ import {
 // fail-closed refusal classifier (see lib/federation.ts for the design note).
 import {
   describeServiceRefusal,
-  parseServiceResults,
+  parseServiceAnswer,
   queryUsesService,
+  SERVICE_STOP_NOTE,
+  untilAborted,
   WEB_FEDERATION_MESSAGE,
 } from "@/lib/federation";
 // [OPUS-4.8] sq-tp1m (#757) — the tier-b W-reason wasm bundle loader: the REAL forward-chaining
 // RDFS / OWL 2 RL reasoner (crates/sparq-reason via sparq-reason-wasm), lazy-loaded so the lean
 // query engine pays nothing until a workspace turns inference on.
 import { loadReasoner, modeToProfile, type WasmReasoner } from "@/lib/reason-wasm";
-import { classifyQuery } from "@/lib/query-form";
+import { classifyQuery, graphOutcome, type GraphOutcome } from "@/lib/query-form";
 import { sameN3Rules } from "@/lib/n3-rules";
+import { FORM_DRAFT_GRAPH_PREFIX, isFormDraftGraph } from "@/lib/form-draft";
 // [FABLE-5] sq-ixc3.20 — canonical triple identity for the inferred-fact affordance (the
 // entailed fact cache the results views consult) + the shared N-Triples term writer (moved out
 // of this file so the click-to-explain path and the snapshot writer share ONE writer).
@@ -68,6 +73,14 @@ import {
   tripleKeysOfNTriples,
   type InferredFact,
 } from "@/lib/inferred-facts";
+import {
+  progressReporter,
+  type ProgressCell,
+  type ReportProgress,
+} from "@/lib/ingest-progress";
+import { isLineFormat, parseLineDocument } from "@/lib/parse-lines";
+import { newScope, scopeGeneratedNodes } from "@/lib/source-quads";
+import { nextPaint } from "@/lib/yield";
 
 /**
  * Internal sentinel thrown out of the streaming loop when the caller's {@link AbortSignal} fires,
@@ -124,7 +137,7 @@ export interface SelectOutcome {
 export type QueryOutcome =
   | SelectOutcome
   | { kind: "ask"; value: boolean; rawJson: string }
-  | { kind: "graph"; ntriples: string; tripleCount: number }
+  | GraphOutcome
   | { kind: "update"; sizeAfter: number }
   // [FABLE-5] sq-ixc3.19 — `tree` is the STRUCTURED plan (the sq-jbqh4 schema contract)
   // when the source can produce one; `plan` keeps the text form (the lean-bundle
@@ -138,7 +151,8 @@ export type QueryOutcome =
       tree?: PlanNode;
       source?: "wasm" | "native";
     }
-  | { kind: "cancelled" }
+  // `note` says what a Stop could not undo (a native run's outstanding request).
+  | { kind: "cancelled"; note?: string }
   | { kind: "error"; message: string };
 
 /** A completed run + its MEASURED latency (performance.now delta, ms). */
@@ -200,6 +214,22 @@ export interface RunOptions {
    * error, never a silent wasm fallback mislabelled as native. Ignored for mode `"run"`.
    */
   native?: boolean;
+  /**
+   * Refuse a SPARQL UPDATE if the store's content epoch is no longer this one: the update was
+   * written for data that has changed since. Checked in the same tick as the update runs.
+   */
+  expectedEpoch?: number;
+  /**
+   * Leave the status bar's last-run latency and row count alone. For a tool's own background
+   * reads (Overview, Browse), which are not a query the user ran.
+   */
+  quiet?: boolean;
+}
+
+/** A working copy of form edits kept in the workspace (see form-draft.ts). */
+export interface FormDraftSummary {
+  graph: string;
+  focus: FormResource;
 }
 
 /**
@@ -253,6 +283,12 @@ export interface ImportRequest {
   url?: string;
 }
 
+/**
+ * Bring the parsed `incoming` document into the `current` store: returns the whole store
+ * afterwards. All three are N-Quads. Throwing leaves the store as it was.
+ */
+export type CombineQuads = (current: string, incoming: string) => string;
+
 /** The outcome of a successful import — what the drawer reports + records as workspace metadata. */
 export interface ImportResult {
   /** Quads ADDED by this import (the parsed document's whole-dataset count). */
@@ -268,19 +304,23 @@ export interface ImportResult {
 }
 
 /**
- * [OPUS-4.8] sq-vw3ax (#820) — the live INGEST signal the status bar's unintrusive ingest meter
- * reads. While an import is decoding/merging, `active` is true and `label` names the source; the
- * elapsed time is MEASURED by the status bar from `startedAt` (performance.now). The native + WASM
- * loaders are SYNCHRONOUS (no byte-level progress callback exists), so this is honestly an
- * indeterminate "ingesting <file>…" with a real elapsed — never a fabricated percentage or ETA.
- * `null` when no import is in flight.
+ * The import in flight, for the ingest meter. `startedAt` and everything in `progress` are
+ * measured; a step whose end nobody knows has no percentage (see lib/ingest-progress.ts).
  */
 export interface IngestState {
   /** A human label for the source being ingested (filename / URL tail / "pasted document"). */
   label: string;
-  /** performance.now() at ingest start — the status bar derives the live elapsed from this. */
+  /** performance.now() at ingest start — the meter derives the live elapsed from this. */
   startedAt: number;
+  /** What is known about the current step. Polled by the meter. */
+  progress: ProgressCell;
 }
+
+/** Run `work` with the ingest meter showing `label`; `work` reports its steps as it goes. */
+export type TrackIngest = <T>(
+  label: string,
+  work: (report: ReportProgress) => Promise<T>,
+) => Promise<T>;
 
 /**
  * [OPUS-4.8] sq-vw3ax (#820) — the live on-device store FOOTPRINT the status bar's disk gauge
@@ -361,27 +401,25 @@ export interface EngineContextValue {
    * the in-tab WASM engine (no disk / compressed-file / HDT path — the drawer says so honestly).
    * `mode: "add"` MERGES into the current store (named-graph-preserving) instead of replacing it.
    * Resolves with the import outcome; rejects with the loader's error message on a parse failure.
+   * `combine` replaces the merge that `mode` describes. UI code calls the workspace context's
+   * `importRdf` instead, which also keeps track of files that can be read again.
    */
-  importRdf: (req: ImportRequest) => Promise<ImportResult>;
+  importRdf: (req: ImportRequest, combine?: CombineQuads) => Promise<ImportResult>;
+  /**
+   * Show work that precedes an import (reading a picked file, a download) in the ingest meter.
+   * An {@link importRdf} for the same label inside it continues the same entry.
+   */
+  trackIngest: TrackIngest;
   /** True when the native loader IPC is available (inside the Tauri desktop shell). */
   nativeLoaderAvailable: boolean;
   /**
    * [GPT-5.6] sq-3eukz — enumerate focus-node candidates from the active live store without
    * routing an internal picker refresh through the user-visible query-run metrics.
+   * One more than {@link FORM_RESOURCE_LIMIT} means there are others that are not listed.
    */
   listFormResources: () => FormResource[];
-  /**
-   * [GPT-5.6] sq-3eukz — invoke the optional sparq-wasm `Store.deriveForm` method against the
-   * live runtime. Returns `null` when that feature-detected method is absent; otherwise returns
-   * the host's snake_case FormDescription JSON (or throws its derivation error).
-   */
-  wasmDeriveForm: (
-    data: string,
-    shapes: string,
-    focus: string,
-    format: string,
-    optionsJson: string,
-  ) => string | null;
+  /** The working copies of form edits stored in the active workspace. */
+  listFormDrafts: () => FormDraftSummary[];
   /**
    * [OPUS-4.8] sq-tp1m (#757) — the active per-workspace INFERENCE regime (query-time entailment).
    * `"off"` runs plain SPARQL; `"rdfs"` / `"owl-rl"` forward-chain the deductive closure (via the
@@ -462,6 +500,8 @@ export interface EngineContextValue {
    * monotone within a session; carries no content itself — pair with {@link snapshotStore}.
    */
   storeEpoch: number;
+  /** Changes whenever a query could see other data: the store, the inference mode or the active rules. */
+  dataKey: string;
   /**
    * [OPUS-4.8] sq-lcd6e — REPLACE the live store with a restored workspace's persisted SNAPSHOT
    * (its whole-dataset N-Quads). This is the fix for the silent data-loss-on-relaunch: the warm
@@ -498,6 +538,15 @@ const EngineContext = React.createContext<EngineContextValue | null>(null);
 const ALL_QUADS_QUERY =
   "SELECT ?s ?p ?o ?g WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }";
 
+// Working copies of form edits are bookkeeping, not data: the reasoner and the focus picker,
+// which both fold named graphs into one view, leave them out.
+const NOT_A_FORM_DRAFT = `FILTER(!STRSTARTS(STR(?g), "${FORM_DRAFT_GRAPH_PREFIX}"))`;
+const DATA_QUADS_QUERY =
+  `SELECT ?s ?p ?o ?g WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } ${NOT_A_FORM_DRAFT} } }`;
+const FORM_DRAFTS_QUERY =
+  "SELECT ?g ?focus WHERE { GRAPH ?g { ?g a <urn:sparq:working-copy#WorkingCopy> ; " +
+  "<urn:sparq:working-copy#focus> ?focus } } ORDER BY ?g";
+
 // [FABLE-5] sq-ixc3.20 — `termToNT` (the canonical N-Triples/N-Quads TERM writer for
 // SPARQL-JSON terms; full datatype IRI + escaped lexical form, unlike the display-only
 // `formatTerm`) now lives in @/lib/inferred-facts, shared with the click-to-explain path.
@@ -507,8 +556,8 @@ const ALL_QUADS_QUERY =
  * one line per quad. Used as the LEFT side of the "add to current" merge. An empty store yields
  * `""`.
  */
-function storeToNQuads(store: WasmStore): string {
-  const json = store.query(ALL_QUADS_QUERY);
+function storeToNQuads(store: WasmStore, query = ALL_QUADS_QUERY): string {
+  const json = store.query(query);
   const parsed = JSON.parse(json) as SparqlResults;
   const lines: string[] = [];
   for (const b of parsed.results?.bindings ?? []) {
@@ -537,12 +586,13 @@ function fnv1aHash(s: string): number {
 // s/p/o. Used as the base data input for N3 rule reasoning (N3 does not accept N-Quads; named
 // graphs are folded exactly as the RDFS/OWL-RL reasoner folds them).
 const ALL_TRIPLES_QUERY =
-  "SELECT DISTINCT ?s ?p ?o WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }";
+  `SELECT DISTINCT ?s ?p ?o WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } ${NOT_A_FORM_DRAFT} } }`;
 
 // [GPT-5.6] sq-3eukz — subjects in either the default or a named graph are the live workspace's
 // focus-resource candidates. Literal objects are intentionally not candidates for SHACL focus.
+export const FORM_RESOURCE_LIMIT = 200;
 const FORM_RESOURCES_QUERY =
-  "SELECT DISTINCT ?resource WHERE { { ?resource ?p ?o } UNION { GRAPH ?g { ?resource ?p ?o } } } ORDER BY ?resource LIMIT 200";
+  `SELECT DISTINCT ?resource WHERE { { ?resource ?p ?o } UNION { GRAPH ?g { ?resource ?p ?o } ${NOT_A_FORM_DRAFT} } } ORDER BY ?resource LIMIT ${FORM_RESOURCE_LIMIT + 1}`;
 
 /**
  * [sq-glo5r] Serialise the whole dataset as N-TRIPLES, folding named graphs into the default
@@ -561,6 +611,12 @@ function storeToNTriples(store: WasmStore): string {
     lines.push(`${termToNT(s)} ${termToNT(p)} ${termToNT(o)} .`);
   }
   return lines.join("\n");
+}
+
+function formResource(term: SparqlBinding[string] | undefined): FormResource | null {
+  if (term?.type === "uri") return { kind: "iri", value: term.value };
+  if (term?.type === "bnode") return { kind: "bnode", value: term.value };
+  return null;
 }
 
 /** Summarise the live store into per-graph counts via a single grouped query. */
@@ -674,6 +730,8 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
   const [lastRowCount, setLastRowCount] = React.useState<number | null>(null);
 
   const storeRef = React.useRef<WasmStore | null>(null);
+  // Counts the times another workspace's data took the store over.
+  const hydrationRef = React.useRef(0);
   const ctorRef = React.useRef<WasmStoreCtor | null>(null);
 
   // [FABLE-5] sq-ixc3.14 — the active workspace's FEDERATION egress allowlist, pushed by
@@ -725,6 +783,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
     () => ({ mode: inferenceMode, storeEpoch, rulesEpoch: activeRulesEpoch }),
     [inferenceMode, storeEpoch, activeRulesEpoch],
   );
+  const dataKey = `${inferenceMode}:${storeEpoch}:${activeRulesEpoch}`;
   const [inferenceResult, setInferenceResult] = React.useState<{
     request: typeof inferenceRequest;
     status: InferenceStatus;
@@ -779,6 +838,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
         return;
       }
       storeRef.current = store;
+      hydrationRef.current += 1;
       // The base store was replaced: drop any cached closure + in-flight build so an active
       // inference regime rematerialises over the RESTORED data rather than a stale prior store.
       reasonedStoreRef.current = null;
@@ -947,7 +1007,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       const promise = (async () => {
         const reasoner = await loadReasoner();
         // The whole-dataset N-Quads snapshot; the reasoner folds named graphs into the default graph.
-        const snapshot = storeToNQuads(base);
+        const snapshot = storeToNQuads(base, DATA_QUADS_QUERY);
         const closure = reasoner.materialize(snapshot, "nquads", modeToProfile(mode));
         const reasoned = Store.load(closure, "ntriples");
         // [FABLE-5] sq-ixc3.20 — entailed = closure − base at CANONICAL key level (the two
@@ -1090,7 +1150,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       }
       const why = (reasoner as Partial<WasmReasoner>).why;
       if (typeof why !== "function") throw missing("why()");
-      return why(storeToNQuads(base), "nquads", modeToProfile(mode), s, p, o);
+      return why(storeToNQuads(base, DATA_QUADS_QUERY), "nquads", modeToProfile(mode), s, p, o);
     },
     [inferenceMode],
   );
@@ -1109,6 +1169,29 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
     void applyInferenceMode(inferenceRequest);
   }, [inferenceRequest, applyInferenceMode]);
 
+  // Imports in flight, innermost last. The meter shows the innermost.
+  const ingestsRef = React.useRef<IngestState[]>([]);
+  const trackIngest = React.useCallback<TrackIngest>(async (label, work) => {
+    const outer = ingestsRef.current.at(-1);
+    const entry: IngestState =
+      outer?.label === label
+        ? { ...outer }
+        : { label, startedAt: performance.now(), progress: { current: null } };
+    // A copy, so that a new step reaches the meter before its next poll.
+    const show = () => {
+      const innermost = ingestsRef.current.at(-1);
+      setIngest(innermost ? { ...innermost } : null);
+    };
+    ingestsRef.current.push(entry);
+    show();
+    try {
+      return await work(progressReporter(entry.progress, show));
+    } finally {
+      ingestsRef.current = ingestsRef.current.filter((other) => other !== entry);
+      show();
+    }
+  }, []);
+
   // [OPUS-4.8] sq-ixc3.13 — the Import drawer's ingest. A `file` import (a disk path) goes
   // through the NATIVE loader IPC (`load_path`: compressed + native-only HDT, no wasm-tab
   // ceiling) inside the Tauri shell; `paste`/`url` documents go through native `load_text` there
@@ -1119,7 +1202,16 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
   // import is rejected there with a clear message (browsers cannot read an arbitrary disk path).
   // The actual ingest body (separated so `importRdf` can bracket it with the ingest signal).
   const runImport = React.useCallback(
-    async (req: ImportRequest, Store: WasmStoreCtor): Promise<ImportResult> => {
+    async (
+      req: ImportRequest,
+      Store: WasmStoreCtor,
+      report: ReportProgress,
+      combine: CombineQuads = (current, incoming) => {
+        const quads = scopeGeneratedNodes(incoming, newScope(), req);
+        return req.mode === "replace" || current === "" ? quads : `${current}\n${quads}`;
+      },
+    ): Promise<ImportResult> => {
+      const hydration = hydrationRef.current;
       // 1. Decode the incoming document to N-Quads (native loader when available, else in-tab).
       let incomingNQuads: string;
       let added: number;
@@ -1135,7 +1227,12 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
               "target, paste the document or load it by URL instead.",
           );
         }
-        const doc = await nativeLoadPath(req.path, req.format, req.preserveGraphs);
+        const doc = await nativeLoadPath(
+          req.path,
+          req.format,
+          req.preserveGraphs,
+          ({ phase, done, total }) => report(phase, done, total),
+        );
         if (!doc) throw new Error("The native loader is unavailable.");
         incomingNQuads = doc.nquads;
         added = doc.count;
@@ -1145,6 +1242,8 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       } else {
         // paste / url — a document body in `req.text`.
         const text = req.text ?? "";
+        report("parse");
+        await nextPaint();
         const doc: LoadedDocument | null = native
           ? await nativeLoadText(text, req.format, req.preserveGraphs)
           : null;
@@ -1155,21 +1254,29 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
           loadedNatively = true;
         } else {
           // In-tab WASM parse: build a store from the incoming doc, then serialise to N-Quads.
-          const incomingStore = req.preserveGraphs
-            ? Store.loadDataset(text, req.format)
-            : Store.load(text, req.format);
-          incomingNQuads = storeToNQuads(incomingStore);
+          const parse = (document: string) =>
+            storeToNQuads(
+              req.preserveGraphs
+                ? Store.loadDataset(document, req.format)
+                : Store.load(document, req.format),
+            );
+          incomingNQuads = isLineFormat(req.format)
+            ? await parseLineDocument(text, parse, report)
+            : parse(text);
           added = incomingNQuads === "" ? 0 : incomingNQuads.split("\n").length;
         }
       }
 
-      // 2. Merge (add) or replace, then re-load the whole dataset as N-Quads.
-      let combined = incomingNQuads;
-      if (req.mode === "add" && storeRef.current) {
-        const current = storeToNQuads(storeRef.current);
-        combined = current === "" ? incomingNQuads : `${current}\n${incomingNQuads}`;
+      // 2. Merge (add) or replace, then re-load the whole dataset as N-Quads. From here on
+      // nothing yields, so no other change to the store can fall in between.
+      report("merge");
+      await nextPaint();
+      if (hydration !== hydrationRef.current) {
+        throw new Error("Another workspace was opened during the import. Nothing was imported.");
       }
-      const merged = Store.loadDataset(combined, "nquads");
+      const current =
+        req.mode === "add" && storeRef.current ? storeToNQuads(storeRef.current) : "";
+      const merged = Store.loadDataset(combine(current, incomingNQuads), "nquads");
       storeRef.current = merged;
       // [OPUS-4.8] sq-tp1m — the base store changed: bump the epoch so an active regime rebuilds
       // its closure over the newly-imported data.
@@ -1196,23 +1303,19 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
   // target (no native loader), `paste`/`url` parse directly in the in-tab WASM engine; a `file`
   // import is rejected there with a clear message (browsers cannot read an arbitrary disk path).
   const importRdf = React.useCallback(
-    async (req: ImportRequest): Promise<ImportResult> => {
+    async (req: ImportRequest, combine?: CombineQuads): Promise<ImportResult> => {
       const Store = ctorRef.current;
       if (!Store) {
         throw new Error("The engine is not ready yet — wait for the store to warm.");
       }
-      // [OPUS-4.8] sq-vw3ax (#820) — mark the ingest in-flight so the status bar shows the
-      // unintrusive ingest meter (the real file label + a live measured elapsed). Cleared in the
-      // `finally` whether the import succeeds or fails. The loaders are synchronous, so this is an
-      // honest "ingesting <file>…" indicator, not a fabricated progress percentage or ETA.
-      setIngest({ label: req.label, startedAt: performance.now() });
       try {
-        return await runImport(req, Store);
-      } finally {
-        setIngest(null);
+        return await trackIngest(req.label, (report) => runImport(req, Store, report, combine));
+      } catch (err) {
+        recordAppError("import", err);
+        throw err;
       }
     },
-    [runImport],
+    [runImport, trackIngest],
   );
 
   const run = React.useCallback(
@@ -1257,27 +1360,36 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       const t0 = performance.now();
       let outcome: QueryOutcome;
       try {
-        if (mode === "run" && (form === "select" || form === "ask") && queryUsesService(query)) {
+        if (mode === "run" && form !== "update" && queryUsesService(query)) {
           // [FABLE-5] sq-ixc3.14 — FEDERATED path. The in-tab WASM engine cannot evaluate a
           // SERVICE clause (no blocking cross-origin HTTP in a browser), so a SERVICE-bearing
-          // SELECT/ASK routes to the desktop shell's NATIVE engine over IPC: a whole-dataset
+          // query routes to the desktop shell's NATIVE engine over IPC: a whole-dataset
           // N-Quads snapshot of the (possibly reasoned) target store + the query + the
           // per-workspace egress allowlist, evaluated under the engine's STRICT fail-closed
           // policy (an endpoint off the list is refused pre-HTTP — a typed error, never a
           // hang). On the web build this degrades HONESTLY with the native-only message
-          // instead of running. The native call is not cooperatively cancellable; a Stop
-          // during flight surfaces as "cancelled" once the (transport-bounded) call returns.
+          // instead of running. Stop returns at once and drops the late answer; the native run
+          // ends at its next engine check.
           if (!hasNativeFederation()) {
             outcome = { kind: "error", message: WEB_FEDERATION_MESSAGE };
           } else {
-            const dataset = storeToNQuads(target);
-            const json = await nativeServiceQuery(dataset, query, serviceAllowRef.current);
-            if (signal?.aborted) {
-              outcome = { kind: "cancelled" };
-            } else if (json === null) {
+            const runId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+            const settled = await untilAborted(
+              nativeServiceQuery({
+                runId,
+                dataset: storeToNQuads(target),
+                query,
+                allow: serviceAllowRef.current,
+              }),
+              signal,
+              () => void cancelNativeServiceQuery(runId),
+            );
+            if (settled.aborted) {
+              outcome = { kind: "cancelled", note: SERVICE_STOP_NOTE };
+            } else if (settled.value === null) {
               outcome = { kind: "error", message: WEB_FEDERATION_MESSAGE };
             } else {
-              outcome = parseServiceResults(json, rowCap);
+              outcome = parseServiceAnswer(settled.value, rowCap);
             }
           }
         } else if (mode === "explain" || mode === "analyze") {
@@ -1334,12 +1446,11 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
             ? { kind: "ask", value: askValue(parsed) ?? false, rawJson: formatSparqlJson(parsed) }
             : { kind: "error", message: "ASK query did not return a boolean result." };
         } else if (form === "construct" || form === "describe") {
-          const ntriples = target.queryQuads(query);
-          const tripleCount = ntriples
-            .split("\n")
-            .filter((l) => l.trim().length > 0).length;
-          outcome = { kind: "graph", ntriples, tripleCount };
+          outcome = graphOutcome(target.queryQuads(query));
         } else if (form === "update") {
+          if (opts.expectedEpoch !== undefined && opts.expectedEpoch !== storeEpochRef.current) {
+            throw new Error("Not run: the store changed after this update was prepared.");
+          }
           store.updateInPlace(query);
           // [OPUS-4.8] sq-tp1m — the asserted store changed: bump the epoch so an active regime
           // rebuilds its closure over the post-update data.
@@ -1399,14 +1510,17 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
             : { kind: "error", message: describeServiceRefusal(raw) ?? raw };
       }
       const latencyMs = performance.now() - t0;
-      setLastLatencyMs(latencyMs);
-      setLastRowCount(
-        outcome.kind === "select"
-          ? outcome.totalRows
-          : outcome.kind === "graph"
-            ? outcome.tripleCount
-            : null,
-      );
+      if (outcome.kind === "error") recordAppError("query", outcome.message);
+      if (!opts.quiet) {
+        setLastLatencyMs(latencyMs);
+        setLastRowCount(
+          outcome.kind === "select"
+            ? outcome.totalRows
+            : outcome.kind === "graph"
+              ? outcome.tripleCount
+              : null,
+        );
+      }
       // An UPDATE mutated the store; refresh the datasets tree.
       if (outcome.kind === "update") refreshSummary();
       return { outcome, latencyMs };
@@ -1462,43 +1576,19 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
     const store = storeRef.current;
     if (!store) return [];
     const parsed = JSON.parse(store.query(FORM_RESOURCES_QUERY)) as SparqlResults;
-    const resources: FormResource[] = [];
-    for (const binding of parsed.results?.bindings ?? []) {
-      const term = binding["resource"];
-      if (term?.type === "uri") resources.push({ kind: "iri", value: term.value });
-      if (term?.type === "bnode") resources.push({ kind: "bnode", value: term.value });
-    }
-    return resources;
+    return (parsed.results?.bindings ?? []).flatMap((row) => formResource(row["resource"]) ?? []);
   }, []);
 
-  // [GPT-5.6] sq-3eukz — structural feature detection keeps the GUI independently buildable
-  // until the opt-in wasm forms binding lands. Preserve the receiver when invoking wasm-bindgen.
-  const wasmDeriveForm = React.useCallback(
-    (
-      data: string,
-      shapes: string,
-      focus: string,
-      format: string,
-      optionsJson: string,
-    ): string | null => {
-      const store = storeRef.current;
-      if (!store) return null;
-      const derive = (
-        store as unknown as {
-          deriveForm?: (
-            data: string,
-            shapes: string,
-            focus: string,
-            format: string,
-            optionsJson: string,
-          ) => string;
-        }
-      ).deriveForm;
-      if (typeof derive !== "function") return null;
-      return derive.call(store, data, shapes, focus, format, optionsJson);
-    },
-    [],
-  );
+  const listFormDrafts = React.useCallback((): FormDraftSummary[] => {
+    const store = storeRef.current;
+    if (!store) return [];
+    const parsed = JSON.parse(store.query(FORM_DRAFTS_QUERY)) as SparqlResults;
+    return (parsed.results?.bindings ?? []).flatMap((row) => {
+      const graph = formResource(row["g"])?.value;
+      const focus = formResource(row["focus"]);
+      return graph && isFormDraftGraph(graph) && focus ? [{ graph, focus }] : [];
+    });
+  }, []);
 
   // [OPUS-4.8] sq-ixc3.13 — whether the native loader IPC is reachable (inside the Tauri shell).
   // The runtime is fixed for the session; use a server snapshot without desktop capabilities
@@ -1528,11 +1618,13 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       serializeStore,
       exportStore,
       importRdf,
+      trackIngest,
       nativeLoaderAvailable,
       listFormResources,
-      wasmDeriveForm,
+      listFormDrafts,
       snapshotStore,
       storeEpoch,
+      dataKey,
       hydrateFromSnapshot,
       inferenceMode,
       inferenceStatus,
@@ -1558,11 +1650,13 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       serializeStore,
       exportStore,
       importRdf,
+      trackIngest,
       nativeLoaderAvailable,
       listFormResources,
-      wasmDeriveForm,
+      listFormDrafts,
       snapshotStore,
       storeEpoch,
+      dataKey,
       hydrateFromSnapshot,
       inferenceMode,
       inferenceStatus,

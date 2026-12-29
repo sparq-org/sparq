@@ -29,17 +29,52 @@ push. A job with no condition at all has neither property.
 
 The per-job layout that used to share the file — `lint`, `test`, `test-zkrdf`,
 `test-reason`, `conformance`, `evaluator-docs` and the storage backings — now lives in
-[`.github/workflows/ci-main.yml`](../.github/workflows/ci-main.yml), triggered by the push
-to `main` and by dispatch. It has **no job named `ci-fast`**: two check-runs of the
+[`.github/workflows/ci-main.yml`](../.github/workflows/ci-main.yml), started by
+`post-merge.yml` and by dispatch. It has **no job named `ci-fast`**: two check-runs of the
 required name on one commit would let one shadow the other, and branch protection names a
-context, not a workflow. Nothing reads a `ci-fast` check-run on `main`
-(`scripts/main_health.py` and `nightly-alerts.yml` key on the workflow's own conclusion),
-so that file produces no such check and needs no summary job.
+context, not a workflow. The health report and alerts read the workflow result and its
+jobs directly. They need no `ci-fast` summary job on `main`.
 
 `strict_required_status_checks_policy` is `false` (PRs need not be rebased onto `main`
 before merging).
 
-**Merge queue.** `ci-fast` runs on `merge_group` too, in the same one job, and there the
+**Landing reviewed PRs.** From a clone, run
+[`scripts/merge/merge-clean.sh <PR> <reviewed-sha> <title> [message-file]`](../scripts/merge/merge-clean.sh)
+as soon as the full head SHA has passed review. Run it again when the checks end.
+Each call drains the shared queue. Only a confirmed merge of your PR returns zero.
+Keep the scripts together in one shared directory. The adjacent `queue/` decides the order.
+The scripts also read `main-hold.txt` and can run `cancel-stale-runs.py`.
+Use `merge_queue.py list` to see who needs to act and `merge_queue.py leave <PR>` to withdraw.
+
+The local queue waits for `ci-fast` and the newest `docs-quality.yml` run on the
+reviewed head. A missing, successful or skipped docs run is fine. Fix a failure,
+timeout or cancellation unless a newer run or attempt supersedes it. A rerun of
+`ci-fast` leaves the docs result in place. The queue checks both workflows again
+before squashing and stops if it cannot read the results.
+
+If the same docs fault is on `main` and unrelated to this PR, pass
+`SIDE_CHECK_OK="<reason>"`. The queue saves the nonempty reason for that head
+alone and prints it at merge, even when someone else drains the queue.
+`FIXES_MAIN=1` skips the wait for pending docs checks. A known failure still
+needs a reason.
+
+An older PR reserves overlapping crates and conflicting changes for up to 100 minutes
+per reviewed head or automatic rerun. Repeating the command keeps the original deadline.
+Failed checks, drafts, moved heads and conflicts with main release their turns.
+Entries expire after 12 hours without a new reviewed head or automatic rerun.
+A stale green can trigger up to three reruns on that head. Each rerun builds a fresh
+merge with current main. If you built and tested those crates locally with main,
+`BUILT_WITH=<main-sha>` counts changes after that commit. A successful refresh
+can supersede an older local build. The queue checks main again immediately
+before the squash. The merge API pins only the reviewed head.
+
+Use `FIXES_MAIN=1` only for the fix of a broken main. It bypasses the queue order,
+the red `ci-main` check and the local hold. Release branches starting with `release-plz`
+always need a person. Even fixes wait while an open PR carries `release:landing`
+or an untagged workspace version is missing suite starts on its version commit.
+Each release hold expires with a warning after three hours.
+
+**GitHub merge queue.** `ci-fast` runs on `merge_group` too, in the same one job, and there the
 plan takes the constant **everything** set unconditionally: the queued commit is what
 lands, its diff is not the first-parent shape the planner reads, and no narrowing from a
 pull request's diff applies to it. Its concurrency group keys on
@@ -49,13 +84,16 @@ ref, so a pull-request push can never cancel a queued commit's run.
 ### The two pull-request tiers
 
 [`scripts/ci_fast_scope.py`](../scripts/ci_fast_scope.py) is the one place that decides,
-from the diff of GitHub's test merge against the base. It holds the audited full-tier
+from the diff of the test merge against its first parent. On a PR rerun, the step
+`A re-run tests main as it is now` rebuilds that merge from the event head and a
+freshly fetched `main`. It fails on conflicts or unverifiable history.
+The planner holds the audited full-tier
 path list, each entry with the reason it may never be narrowed.
 
 | Tier | When | What runs |
 |---|---|---|
-| **none** | **No crate reads anything in the diff** (below). Decided from PATHS ONLY, before `cargo metadata` is ever called. | The unsafe register and the selection's guards where their own inputs changed — Python only. No toolchain, no cache restore, no cargo. |
-| **full** | Any change to an audited full-tier crate, by its own files or by one the ownership map gives it, **and every uncertainty** — a path that redefines the build for every crate, a `Cargo.lock` whose external packages moved, an attribution naming no member, a stacked pull request, an empty diff, a planner error, the merge queue. | The reverse closure of the changed crates within what this check tests, in the one job, ordered cheapest-first so a defect reds early, plus — where that closure reaches the crate they belong to — the `[sparq.slow-tests]` binaries and the SAML feature set. An uncertainty takes a fixed **everything** set that needs no dependency graph at all — narrowing through the graph is exactly what must not happen when the graph is what changed or could not be read — **union the members the diff changes** — by their own files, by a mapped file or by a direct dependency `Cargo.lock` moved — so the widest answer never runs less than a narrower one would. A full tier with nothing at all to run is an **error**, not a pass. |
+| **none** | **No crate reads anything in the diff** (below). Decided from PATHS ONLY, before `cargo metadata` is ever called. | The recorded counts, and the unsafe register and the selection's guards where their own inputs changed — Python only. No toolchain, no cache restore, no cargo, except that a changed `Cargo.toml` or `Cargo.lock` has Cargo check every lock (in every tier). |
+| **full** | Any change to an audited full-tier crate, by its own files or by one the ownership map gives it, **and every uncertainty** — a path that redefines the build for every crate, a `Cargo.lock` whose external packages moved, an attribution naming no member, a stacked pull request, an empty diff, a planner error, the merge queue. | The reverse closure of the changed crates within what this check tests, in the one job, ordered cheapest-first so a defect reds early, plus — where that closure reaches the crate they belong to — the `[sparq.slow-tests]` binaries. `sparq-lws-core` is built with its SAML suite. An uncertainty takes a fixed **everything** set that needs no dependency graph at all — narrowing through the graph is exactly what must not happen when the graph is what changed or could not be read — **union the members the diff changes** — by their own files, by a mapped file or by a direct dependency `Cargo.lock` moved — so the widest answer never runs less than a narrower one would. A full tier with nothing at all to run is an **error**, not a pass. |
 | **quick** | Everything else. | The static checks; clippy `-D warnings` on the affected crates among this check's own set plus every directly changed workspace member; the W3C ratchet when the closure reaches `sparq-conformance`; and the tests of the **directly changed** crates under the `quick` nextest profile. |
 
 The full-tier list is: `crates/sparq-core`, `crates/sparq-substrate`; every
@@ -76,7 +114,7 @@ the workspace `Cargo.toml`, `rust-toolchain*`, `.cargo/**`, a root `clippy.toml`
 `vendor/**`, both workflow files, the two files the plan is made from
 (`ci_fast_scope.py`, `ci_select.py`), `ci/path-ownership.toml`, `.config/nextest.toml`,
 `ci_audit_inputs.py`, and the scripts this job's own steps run (`fetch-conformance.sh`,
-`lib/fetch-retry.sh`, `ci-free-disk.sh`).
+`lib/fetch-retry.sh`, `ci-free-disk.sh`, `check-exact-tests.py`).
 Every path of the diff is checked against it, not just the first that matches something.
 
 **A crate's own `Cargo.toml`** is a change to that crate, in that crate's tier; feature
@@ -87,7 +125,7 @@ only added packages or edited first-party records, and a crate whose resolved de
 it moved counts as changed. An external package that differs in any of those, or is *gone*, is
 attributable to no crate and takes the whole set, and so does a lock the planner cannot
 parse. A lock-only diff that only adds packages or renumbers a first-party record therefore runs **nothing** in the gate:
-what `cargo --locked` would reject is caught by the push to `main`.
+what `cargo --locked` would reject is caught on `main` after the merge.
 
 Those crates are listed **whole** rather than by their auth modules because a module list
 is only as right as the last person to read all of them, and a *new* file in one would
@@ -119,7 +157,7 @@ roots; today the one declared read of them is `.github/workflows/differential.ym
 `sparq-bench`'s shard guard. It follows **symlinks**: a file that is inside a crate only by
 name — a link, or anything under a linked-in directory — is compiled from wherever it
 really is, which is the path a diff would name, so that is what has to be declared. The
-audit runs in the gate whenever the tier is not `none`, and after every merge.
+audit runs in the gate whenever the tier is not `none`, and in `ci-main.yml` after the merge.
 
 A path the map gives to a crate counts for that crate wherever it sits, and a `safe = true`
 verdict is the map's own proof that nothing reads it. An attribution naming a crate that is
@@ -129,17 +167,17 @@ missing or unreadable is not a crate that nothing reads.
 
 ### What the quick tier gives up
 
-Honestly, and only on the quick tier. The **full tier** runs all of it in the one job; the
-push to `main` runs the per-job layout over the same core set *plus* the storage backings
+Honestly, and only on the quick tier unless an entry says otherwise. The **full tier** runs the
+rest of it in the one job; `ci-main.yml` runs the per-job layout after the merge over the same core set *plus* the storage backings
 and the slow list. Neither is the whole workspace: `cargo test --workspace`,
-`clippy --workspace --all-features` and the other ratchets are `ci.yml`, nightly.
+`clippy --workspace --all-features` and the other ratchets are `ci.yml`, daily.
 
 - **The reverse-dependency closure.** Quick tests the crates the diff changed, not every
   crate that depends on them. A `sparq-engine` change runs the engine's own tests and the
   1229-test W3C ratchet, but not `sparq-server`'s or `sparq-solid`'s suites.
 - **The `[sparq.slow-tests]` list** in [`.config/nextest.toml`](../.config/nextest.toml) —
-  today the `durable_restart` and `backup_restore` binaries, which fork real servers,
-  SIGKILL them and restore backups single-threaded. Each filter names its exact package
+  today the `durable_restart`, `backup_restore` and `lockdown` binaries, which fork real
+  servers, restart or SIGKILL them and restore backups, and are never retried. Each filter names its exact package
   AND its exact binary (`package(=p) & binary(=b)`), because nextest's bare `binary(x)` is
   a substring match over every crate's test binaries. Each entry carries its reason and the
   `ci-main.yml` step that still runs it after the merge;
@@ -151,31 +189,44 @@ and the slow list. Neither is the whole workspace: `cargo test --workspace`,
 - **Feature unification over the whole workspace.** Both tiers build only the packages
   they select, so a feature a wider build would unify differently is resolved differently —
   including for a crate manifest's own change, which is that crate's tier. `ci.yml`'s
-  nightly `clippy --workspace --all-features` and the push to `main` (which builds the
-  whole core set in one command) are the backstop.
+  daily `clippy --workspace --all-features` and `ci-main.yml` (which builds the whole
+  core set in one command) are the backstop.
 - **The storage-backing matrix** (`test-backing`, `mapped` and `owned`). It has never
   been part of the required set. Each leg is a different `RUSTFLAGS`, hence a different
   build fingerprint, so it cannot share the one target directory the pull-request job is
   built around — running both legs there would rebuild the dependency graph twice over
-  and thrash the shared cache. It runs on every push to `main`, so a backing regression is
-  attributed to the commit that introduced it rather than caught before it.
-- **The SAML suite's second test pass.** `cargo nextest run -p sparq-lws-core --features
-  authn-saml` recompiles that crate under a second feature set and repeats its whole
-  suite; every path the SAML suite is about — authentication, authorisation, access
-  control, policy — is on the full-tier list, so a quick-tier diff cannot reach one. The
-  quick tier therefore keeps only the **clippy** pass over that feature set, which still
-  catches a non-auth change that fails to build under `authn-saml`; it gives up that
-  feature set's *test* outcome, which the full tier and every push to `main` still run.
+  and thrash the shared cache. It runs in `ci-main.yml`, so a backing regression is
+  found on `main` rather than before the merge.
+- **The LWS server's tests without its SAML suite,** on either tier. The gate lints and
+  tests `sparq-lws-core` with `authn-saml` switched on, as the released binary is built, so
+  one build runs every test of the crate, and a new SAML test needs no list. Without the
+  feature the gate only lints the library and the server. `ci-main.yml` runs the crate's
+  whole suite both ways, so a test that fails only without it reds `main`, not the pull
+  request.
+- **A real disk under the tests,** on either tier. The gate's test steps set `TMPDIR` to
+  memory, because the journal and durability suites mostly wait for file syncs.
+  `ci-main.yml` runs the same suites on the runner's disk, so a test that fails only there
+  reds `main`. Neither can lose power, so neither tests that a sync reaches the disk.
 - **Clippy outside the workspace.** A changed path that is no workspace member
   (`vendor/**`, `fuzz/`, `gui/src-tauri/`, `zk/**`) cannot be named with `-p`, and the
   non-host feature legs (the wasm32-target clippy runs) stay in `ci.yml`. `vendor/**` runs
   the whole set, so the workspace's tests still run over it; `zk/**` is inert here and its
   own suites — including the detached evaluator's rustdoc, which this check no longer
-  builds — run after the merge and nightly.
+  builds — run after the merge.
 - **The three-way corners of the engine's id-fold differential.** `SPARQ_FULL_DIFFERENTIALS`
   is set wherever the suites run after a merge and deliberately **not** in the gate, on
   either tier: without it `crates/sparq-engine/src/exec/id_groups_tests.rs` walks every
   pair of its three axes but not the three-way corners.
+- **The exact proofs behind a dependency, and their second backend.** `sparq-zk-exact` is
+  not part of the reverse closure on either tier. A change to `sparq-core`, `sparq-engine`,
+  `sparq-zk` or `sparq-canon` neither tests nor compiles it here, unless the check falls
+  back to everything. A change to the crate itself runs its short suite with the default
+  prover; the Arkworks prover (`--no-default-features`) is not built before the merge.
+  `zk-exact-engine.yml` runs the complete suites on both after it.
+- **The zkRDF tests behind a dependency.** A change to `sparq-core` or `sparq-substrate` compiles
+  and lints `sparq-zkrdf` but does not run its tests, unless the check falls back to everything.
+  `ci-main.yml` runs them after the merge, at most an hour apart. A change to the crate itself
+  runs all of them here.
 - **The live Noir tests,** on either tier. The gate installs neither `nargo` nor `bb` and
   declares that with `SPARQ_ZK_ALLOW_MISSING_TOOLCHAIN`, so the tests of `sparq-zk*` that
   need them print a named skip. `zk-toolchain.yml` installs both and runs them.
@@ -216,14 +267,14 @@ non-blocking lane:
   before anything else. They are Python only and invoke no cargo at all — which is
   why they can run on a tier that installs no toolchain, and why nothing in those suites
   may shell out to cargo. On a prose-only pull request they do not run. They also remain
-  in the non-blocking `docs-quality` lane, which covers the diffs that do not reach the
+  in the `docs-quality` lane, which covers the diffs that do not reach the
   gate. A test derived from the workflow itself asserts the property behind this: for
   every script a step of the required job runs, a diff confined to that script still
   reaches the step that runs it.
 - **The input audit keys on `rust` alone.** With a pinned `rust-toolchain.toml`, a bare
   `cargo metadata` is itself a toolchain install, so it may not run in the `none` tier.
   Everything the audit reads is a Rust path or on the full-tier list, so `rust` is true
-  whenever any of it moves; `ci-main.yml`'s `lint` job runs the audit after every merge.
+  whenever any of it moves; `ci-main.yml`'s `lint` job runs the audit after the merge.
 - **The plan is made by the base commit's copy of the planner.** The job extracts the two
   planner files **by name**, plus `ci/` and `.config/`, from the merge's first parent and
   runs that copy against the merged tree with `python3 -I`, so the rules that decide what a
@@ -238,27 +289,38 @@ non-blocking lane:
   origin/main` prints the tier, the reason for it, the crates it selected, and the exact
   commands the job would run.
 
-### Everything else is non-blocking
+### Workflows outside branch protection
 
-All other workflows are informational. The heavy suites run **nightly and on demand**,
-not on pull requests:
+The local queue also checks `docs-quality`. The heavy suites run **on `main` and on demand**,
+not on pull requests. "Daily" below means at most once a day, and only when something they read
+was merged since their last run. A first failure does not wait for the next day when a path that the
+table names changed (see "Suites on `main` run once for several merges"):
 
 | Workflow | When it runs |
 |---|---|
-| `ci.yml` (full workspace build/test, wasm, MSRV, all conformance ratchets, coverage, mutants, geiger, container smoke) | nightly + `workflow_dispatch`; the mutants sweep runs on the Saturday tick, or on dispatch with `-f mutation_sweep=true` |
-| `feature-matrix.yml` (opt-in feature legs) | nightly + `workflow_dispatch` |
-| `fuzz.yml` (cargo-fuzz + differential smoke) | nightly + `workflow_dispatch` |
-| `formal-verification.yml` (Kani `pr_gate` suites) | nightly + `workflow_dispatch` |
-| `supply-chain.yml` (cargo-deny, cargo-vet, SBOM, VEX) | push to `main` + nightly + `workflow_dispatch` |
-| `bench.yml` (benchmarks + regression ratchet) | push to `main` + nightly + `workflow_dispatch` + PRs labelled `bench` |
-| `nightly-full-sweep.yml` (site a11y / full-surface visual / cross-browser, tauri smoke) | nightly + `workflow_dispatch` |
-| `datalog-souffle.yml` (stratified-Datalog differential against a pinned Soufflé binary, run with `SPARQ_DATALOG_SOUFFLE_REQUIRED=1` so a missing binary fails instead of skipping) | nightly + `workflow_dispatch` |
-| `container-scan.yml`, `vectorized-feature-off.yml` | push to `main` (path-filtered) + `workflow_dispatch` (container-scan also nightly) |
+| `ci.yml` (full workspace build/test, wasm, MSRV, all conformance ratchets, coverage, geiger, container smoke) | daily + `workflow_dispatch` |
+| `mutants.yml` (the cargo-mutants sweep) | at most once in four weeks, after a merge + `workflow_dispatch` |
+| `feature-matrix.yml` (opt-in feature legs) | daily + `workflow_dispatch` |
+| `fuzz.yml` (cargo-fuzz + differential smoke), `differential.yml`, `differential-update.yml`, `metamorph.yml` | daily, and once a week without a change, because every run tries new inputs + `workflow_dispatch` |
+| `kani.yml`, `asan.yml`, `shacl-diff-fuzz.yml` | daily + `workflow_dispatch` |
+| `formal-verification.yml` (Kani `pr_gate` suites) | daily + `workflow_dispatch` |
+| `supply-chain.yml` (cargo-deny, cargo-vet, SBOM, VEX) | after merges to `main` + nightly + `workflow_dispatch` |
+| `bench.yml` (benchmarks + regression ratchet) | after merges to `main` + `workflow_dispatch` + PRs labelled `bench` |
+| `nightly-full-sweep.yml` (site a11y / full-surface visual / cross-browser, tauri smoke) | daily + `workflow_dispatch`, which runs a short smoke mode unless you pass `-f mode=full` |
+| `datalog-souffle.yml` (stratified-Datalog differential against a pinned Soufflé binary, run with `SPARQ_DATALOG_SOUFFLE_REQUIRED=1` so a missing binary fails instead of skipping) | daily + `workflow_dispatch` |
+| `miri.yml` | nightly + `workflow_dispatch` |
+| `container-scan.yml`, `vectorized-feature-off.yml` | after merges to `main` that touch their inputs + `workflow_dispatch` (container-scan also nightly) |
 
-When a scheduled run fails on `main`, `nightly-alerts.yml` opens or updates one
-`[nightly]` issue for that workflow. The description lists the jobs that failed and have
-not passed since; comments report newly failing jobs and each fuzz finding. Close the
-issue by hand.
+`nightly-alerts.yml` takes a runner only for a watched run on `main` that ends in
+`failure`, `timed_out` or `startup_failure`. A failing workflow gets one open
+`[nightly]` issue. Its description lists jobs that still need to pass. Comments
+report new failures and individual fuzz findings.
+
+After a merge and on the hourly schedule, `nightly_alert.py --catch-up` checks all
+watched workflows, including those that sent no alert. It records failed advisory
+jobs in green runs and uses annotations to tell timeouts from ordinary cancellations.
+**The trade-off** is that a recovery closes the issue at the next pass instead of
+immediately. Skipped jobs stay on the list, and fuzz findings still need manual review.
 
 To run a heavy suite on a branch before merging, dispatch it on that branch, e.g.
 `gh workflow run ci.yml --ref <branch>`. **Add the `bench` label to a PR to run
@@ -267,38 +329,115 @@ Benchmarks against `main`.**
 Only `bench.yml` subscribes to PR label events (additions only). An unrelated label
 skips its jobs and uses a unique concurrency group so it cannot cancel a benchmark
 run. The heavy suites (`ci.yml`, `feature-matrix.yml`, `fuzz.yml` and
-`vectorized-feature-off.yml`) have no PR trigger; use dispatch or their scheduled
-runs, where configured. None of these jobs is required, so skipped runs cannot
+`vectorized-feature-off.yml`) have no PR trigger; use dispatch or their runs
+on `main`. None of these jobs is required, so skipped runs cannot
 shadow the required `ci-fast` check.
 
-On a pull request only `ci-fast`, `docs-quality`, `actionlint`, `pr-title` and `site-preview`
-run, plus `bench` when the pull request carries the `bench` label, `zk-toolchain`'s forge
+On a pull request only `ci-fast`, `docs-quality` and `site-preview` run, plus `bench` when the
+pull request carries the `bench` label, `zk-toolchain`'s forge
 suite for a change to the ZK verifier or circuits, `zk-exact-evaluator`'s harness guards and
 receipt verifier tests, `js`'s ZK package tests for a change to those packages, and
-`proof-methods` for a change to its own workspace. (`codeql` and `lws-container` also still carry the trigger: see
+`proof-methods` for a change to its own workspace. `docs-quality` is one job. The gates over
+the tree run in it on every change; the markdown tools, the suites of the CI scripts and
+`actionlint` only when the change has a path they read (`scripts/side_checks.py`). It also checks
+the title and which issues the merge would close; `pr-title` repeats these two after an edit of
+the pull request. (`codeql` and `lws-container` also still carry the trigger: see
 `scripts/tests/test_pr_trigger_policy.py`, which holds the complete list with the reason for
-each entry and fails if any other workflow gains one.) Every other informational suite runs on
-the push to `main` and on `workflow_dispatch`, so an author can run one on a branch before
+each entry and fails if any other workflow gains one.) Every other informational suite runs after
+merges to `main` and on `workflow_dispatch`, so an author can run one on a branch before
 merging: `gui`, the rest of `js`, `python`, the site suites, `windows-store`, `lws-conformance`,
-`vectors-aarch64`, `xpath-differential`, `notation3tests`, `docs`, `vc-api-interop`, the Lean
+`lws-flip-drill`, `vectors-aarch64`, `xpath-differential`, `notation3tests`, `docs`, `vc-api-interop`, the Lean
 and native-composition lanes, the deploy lints and the proving jobs. None of them is required,
 so none can shadow `ci-fast`.
 
-**Runner lanes.** A push to `main` starts many jobs at once, and GitHub gives runners to the
+`ci-fast` runs a short nextest suite for `sparq-zk-exact` when the crate changes or the planner
+falls back to everything. It keeps both whole exchanges and defers the long tests listed in
+[`check-exact-tests.py`](../scripts/check-exact-tests.py) to the full prover suites.
+[`zk-exact-engine`](../.github/workflows/zk-exact-engine.yml) runs those suites on `main` after
+relevant merges, including dependency changes, and on manual dispatch. It also checks the
+compact index, JSON ordering and answers adapter.
+
+### Suites on `main` run once for several merges
+
+Each merge triggers [`post-merge.yml`](../.github/workflows/post-merge.yml). A newer
+push can replace a waiting push because it covers all changes since each suite last
+ran. Separate groups by event and by `all` or `due` protect the hourly failure check
+and manual requests for every suite. Active runs finish. All groups share a job
+queue so starts cannot overlap. One job checks out `main` once, starts
+the suites that are due, updates issues and retries jobs that got no runner. A failed
+step leaves the job red and the remaining steps still run.
+
+`scripts/post_merge_batch.py` starts the suites listed in
+[`ci/post-merge.toml`](../ci/post-merge.toml) on the newest commit on `main`.
+The table gives each suite the paths it reads and the shortest time between runs.
+A suite starts when both conditions hold.
+
+- A matching file changed since the commit of its newest run on `main` that passed,
+  failed or is still going.
+- Its interval has passed since that run started. A first failure does not wait when a path
+  the table names changed, so that a fix is confirmed soon. A suite that failed twice in a row waits.
+
+A suite whose inputs did not change does not run again, however long ago it last ran and even
+when it is red. The exception is a check that tries new random inputs in every run (`idle_hours` in
+the table): it also starts about once a week without a change, even when nothing at all was merged.
+When the script cannot tell what changed, the suite is due. When it cannot read a suite's runs, it
+leaves the suite alone and fails, and the next hourly run tries again. A run that hit its time
+limit counts as failed. One that was cancelled or got no runner gives no verdict: the script repeats
+it once on that commit, and after that a person has to dispatch it (or re-run it with
+`gh run rerun <run id>`, for a suite with `own_runs_only`: see below).
+
+**Jobs that got no runner.** Every run of `post-merge.yml` also checks the last day
+of failures and cancellations. It retries only failed jobs and their dependants, up to attempt
+four and half an hour after the last attempt ended, when every failed or cancelled job ran no
+step and its annotations confirm that no runner took it. A timeout, a real failure
+or an outside cancellation stops the retry. Only the newest local run for that
+workflow, event and branch qualifies. PRs must still be open on that head and a
+release tag must still point at its commit. Alerts track each attempt separately.
+Preview the decisions with
+`GITHUB_REPOSITORY=sparq-org/sparq python3 scripts/retry_unstarted.py --dry-run`.
+
+**What this gives up.** A fault that the pull-request check misses can stay on `main` until the
+suite's next run, and that run covers several merges, so the one at fault has to be narrowed
+down: `scripts/main_health.py` lists the merges since the suite last passed. When all suites
+are green it names those that have not run on the newest merges yet. A suite whose
+result depends on something outside the repository does not notice a change there, so those that
+exist for that reason also have a schedule. That list is complete in
+`scripts/tests/test_pr_trigger_policy.py`; no other workflow may have a schedule.
+
+- See what is due: `GITHUB_REPOSITORY=sparq-org/sparq python3 scripts/post_merge_batch.py --dry-run`.
+- Start every suite that has no verdict on `main`'s newest commit:
+  `gh workflow run post-merge.yml --ref main -f all=true`. This leaves out the daily checks that no
+  release needs.
+- Start a daily check by hand with `gh workflow run <workflow> --ref main`. For `ci.yml`, `fuzz.yml` and
+  `nightly-full-sweep.yml` that does other work than the daily run: the per-commit coverage tier as
+  well, a shorter fuzzing time, and the smoke mode. The workflows tell the two apart by who started
+  the run. The differential checks take inputs. So for these (`own_runs_only` in the table) a
+  person's run does not count as the last run and does not change the alert issue. To repeat the
+  daily run itself, re-run it: `gh run rerun <run id>`.
+- Stop the mutation sweep by switching `mutants.yml` off first and then cancelling its run. A
+  cancelled run gives no verdict, so otherwise the next merge or the hourly run starts another.
+- A new post-merge suite needs a `workflow_dispatch` trigger, a lane and an entry in the table,
+  and no push trigger. `scripts/tests/test_pr_trigger_policy.py` checks this and lists the few
+  workflows that still start on each push.
+
+**Runner lanes.** Many suites can start at once, and GitHub gives runners to the
 oldest job first. So that a new pull request does not wait behind them, each of those jobs
 waits its turn in one of a fixed set of lanes: a job-level concurrency group
 `post-merge-lane-<n>` that all workflows share. A lane holds one runner, and `queue: max`
 keeps the jobs of a lane from cancelling each other. The Mac jobs have a lane to themselves,
-because they can wait long for a machine. A new run of the same workflow still
+because they can wait long for a machine. The daily checks have two lanes of their own, so however
+many are due, two of their jobs run at a time (and one on a Mac), and no other suite waits behind them.
+The mutation sweep would hold a lane for days, so it has two runners outside the lanes
+instead. A new run of the same workflow still
 cancels a waiting job where the workflow itself sets `cancel-in-progress`. A job waiting for
 a lane has no verdict yet. `ci-main` does not wait behind the other suites: its `test` job has
 its own runner and its short jobs take turns in groups of their own, `ci-main-short-<n>`. A few
 other short jobs stay outside. `scripts/tests/test_pr_trigger_policy.py` declares how many of
 each group there are, lists the exceptions, and fails when a new post-merge job names no group.
 
-On other events the lanes add no wait of their own. But most workflows run once at a time per
-branch, so a schedule or a dispatch on `main` waits behind a push run of the same workflow,
-which may be waiting for a lane, and the next merge can replace it while it waits. For a commit
+The lanes hold every dispatch on `main`; on other branches and events they add no wait. But most workflows run once at a time per
+branch, so a run on `main` waits behind an earlier one of the same workflow, which may be waiting
+for a lane, and a later run can replace it while it waits. For a commit
 you want to release, dispatch on a branch at that commit: the release gate accepts a run on any
 branch. That does not clear a red suite on `main`, because plain `scripts/main_health.py` reads
 only runs on `main`: dispatch on `main` and let the run wait its turn.
@@ -308,11 +447,11 @@ breaks the receipt verifier, `proof-methods` or a JavaScript package it feeds, t
 conformance scores, and the Windows, mapped and owned storage backings. Dispatch the suite on
 the branch when a change is likely to affect one.
 
-**When main is red.** Only `ci-fast` gates a merge; the full suites run on the push to main,
-so main can go red after a merge that passed every pre-merge check. `nightly-alerts` opens one
-issue per failing workflow, and `scripts/main_health.py` reports every suite's newest run on
-main, the commit it ran on, and the merges since that suite last passed. Run it before
-merging anything else.
+**When main is red.** Branch protection requires only `ci-fast`. The full suites run after merging,
+so main can go red after a merge that passed every pre-merge check. The immediate alert and
+the catch-up pass share one issue per failing workflow. `scripts/main_health.py` reports
+every suite's newest run on main, the commit it ran on, and the merges since that suite
+last passed. Run it before merging anything else.
 
 **While `ci-main` is red on main, merge only the fix.** Fix forward if the cause is obvious
 and the fix is small. Otherwise revert: take the suspects `main_health.py` names, `git revert
@@ -322,13 +461,15 @@ pull request like any other. Reverting is preferred while other work is queued.
 **While another suite is red,** hold the pull requests that touch what it tests, and fix or
 revert the same way. Other work may go on merging, but nothing can be released: `release-plz.yml`
 and `release.yml` both run `main_health.py --commit` and refuse a commit whose suites are not
-green. Re-run a suite on main with `gh api -X POST
+green. The merged fix starts the red suite at once when it touches the suite's paths. Otherwise
+start it on main with `gh api -X POST
 repos/sparq-org/sparq/actions/workflows/<workflow>/dispatches -f ref=main`, and confirm that
 `scripts/main_health.py` exits 0.
 
 **An unknown is not green.** If a suite has no verdict on the commit, the release gate refuses
 and prints the commands that get one, on a branch at that commit when main has moved on. Prefer
-those to re-running an old run on main, which can replace the newest commit's waiting run.
+those to re-running an old run on main, which can replace the newest commit's waiting run. While a version waits for its tag and its
+commit is still `main`'s newest, `post-merge.yml` starts every missing suite there by itself.
 
 Jobs whose name carries an `advisory`/`informational` token must be declared in
 [`.github/advisory-registry.json`](../.github/advisory-registry.json)

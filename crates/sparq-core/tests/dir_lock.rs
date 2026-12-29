@@ -620,6 +620,7 @@ fn a_whole_store_write_refuses_what_it_cannot_tell_is_its_own() {
     std::fs::rename(&swapped, swapped.with_extension("compact-old")).unwrap();
     let g = Graph::restore_into_durable(&swapped, fresh()).unwrap();
     assert!(has(&g, "n") && !has(&g, "a"));
+    drop(g); // waits for the replaced base to be removed
     assert!(!swapped.with_extension("compact-old").exists());
     std::fs::remove_dir_all(&root).ok();
 }
@@ -1209,13 +1210,15 @@ fn a_save_keeps_the_permissions_of_the_files_it_replaces() {
     let root = scratch("modes");
     let dir = root.join("g");
     save_dataset(&dir);
-    let perm = dir.join("perm0.bin");
-    std::fs::set_permissions(&perm, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let files = ["perm0.bin", "numerics-v3.bin", "temporals-v4.bin"].map(|f| dir.join(f));
+    for file in &files {
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
     save_dataset(&dir);
-    assert_eq!(
-        std::fs::metadata(&perm).unwrap().permissions().mode() & 0o777,
-        0o640
-    );
+    for file in &files {
+        let mode = std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "{}", file.display());
+    }
     std::fs::remove_dir_all(&root).ok();
 }
 

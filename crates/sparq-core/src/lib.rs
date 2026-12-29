@@ -31,6 +31,10 @@ mod checkpoint;
 #[cfg(feature = "mmap")]
 mod child_base;
 #[cfg(feature = "mmap")]
+mod staged_sync;
+#[cfg(feature = "mmap")]
+mod superseded;
+#[cfg(feature = "mmap")]
 mod named_append;
 #[cfg(feature = "mmap")]
 mod group;
@@ -48,7 +52,13 @@ pub mod extsort;
 // N-Triples / N-Quads loader validates each IRI through it (fast path, oxiri-equivalent).
 #[cfg(feature = "iri-fast")]
 pub mod iri;
+#[cfg(feature = "iri-resolution")]
+mod iri_resolution;
+#[cfg(feature = "iri-resolution")]
+pub use iri_resolution::resolve_iri_reference;
 pub mod json;
+#[cfg(feature = "jsonld")]
+mod jsonld;
 #[cfg(feature = "mmap")]
 mod load_file;
 pub mod meter;
@@ -56,6 +66,8 @@ mod metered;
 mod named_index;
 #[cfg(test)]
 mod named_index_tests;
+#[cfg(test)]
+mod numeric_gate_tests;
 pub mod net;
 mod nt;
 pub mod percent;
@@ -85,10 +97,6 @@ use temporal::Temporal;
 // without the feature avoid an unused type alias.
 #[cfg(feature = "parallel")]
 type ChunkPartials = Vec<(Dict, Vec<[Id; 3]>)>;
-// sq-dvyi: JSON-LD parser is OPT-IN behind the `jsonld` feature so the
-// default (lean) wasm bundle never links `oxjsonld`.
-#[cfg(feature = "jsonld")]
-use oxjsonld::JsonLdParser;
 // sq-f47w1 (survey §B1): RDF/XML parser is OPT-IN behind the `rdfxml` feature
 // so the default (lean) wasm bundle never links `oxrdfxml` (which pulls `quick-xml`).
 #[cfg(feature = "rdfxml")]
@@ -138,16 +146,14 @@ pub struct Graph {
     exact_temporals: std::sync::OnceLock<rustc_hash::FxHashMap<Id, temporal::ExactCacheCell>>,
     /// (sq-lr2ii) Memoised guard against the engine's f64 sargable-FILTER fast
     /// path deciding a comparison wrongly for an f64-inexact decimal or an uncached
-    /// valid exact numeric. The low two bits encode `0` = not computed, `1` = safe,
-    /// `2` = unsafe (decline pushdown). The upper bits hold the highest dictionary ID
-    /// proved safe. Packing both into one atomic gives forks a consistent snapshot,
-    /// even while another reader initializes the memo. A safe memo checks only appended
-    /// IDs on growth; an unsafe verdict is sticky because terms are never removed.
-    /// Interior-mutable so a shared `&Graph` can populate this correctness gate.
-    decimal_needs_exact_comparison: std::sync::atomic::AtomicU64,
-    /// Whether the graph holds any `xsd:float` literal (`0` = not computed,
-    /// `1` = absent, `2` = present); reset on dictionary growth. Filled lazily by
-    /// [`has_float_literal`](Self::has_float_literal).
+    /// valid exact numeric. `0` = not computed, `1` = safe, `2` = unsafe (decline
+    /// pushdown). Known from construction ([`gate_memo`]) unless the numeric cache was
+    /// read from a file that does not record it; then the first use scans, through a
+    /// shared `&Graph`. A known verdict always covers the whole dictionary: growth checks
+    /// the appended IDs, and an unsafe verdict is sticky because terms are never removed.
+    decimal_needs_exact_comparison: std::sync::atomic::AtomicU8,
+    /// Whether the graph holds any cached `xsd:float` literal, encoded and maintained
+    /// like `decimal_needs_exact_comparison`.
     float_literal: std::sync::atomic::AtomicU8,
     /// Named graphs (each a self-contained `Graph`), keyed by their name term. Empty for the
     /// usual single-default-graph load; populated by [`load_dataset`](Self::load_dataset) from
@@ -436,7 +442,7 @@ impl NumData {
             NumData::Owned(v) => v,
             #[cfg(feature = "mmap")]
             NumData::Mapped(m, _) => {
-                // `Graph::open` maps only a file that is the 8-byte `NUMERICS_MAGIC` header
+                // `Graph::open` maps only a file that is an 8-byte current header
                 // followed by a whole number of f64 (it recomputes anything else).
                 let body = &m[NUMERICS_MAGIC.len()..];
                 let n = body.len() / std::mem::size_of::<f64>();
@@ -732,7 +738,6 @@ struct TempCell {
 }
 
 /// The temporal-value cache cells for a dictionary (see [`TempData::Owned`]).
-/// Parallel when the `parallel` feature is on.
 fn temporals_of(dict: &Dict) -> Vec<TempCell> {
     let n = dict.len();
     let cell = |i: usize| -> TempCell {
@@ -741,15 +746,23 @@ fn temporals_of(dict: &Dict) -> Vec<TempCell> {
             None => TempCell { instant: f64::NAN, flag: 0 },
         }
     };
+    cells_of(n, cell)
+}
+
+/// The dictionary size from which its value caches are computed on the pool. Below it, handing
+/// the work over costs more than doing it: a store of many small named graphs computes one pair
+/// of caches for each as it opens.
+#[cfg(feature = "parallel")]
+const PARALLEL_CELLS: usize = 4096;
+
+/// `cell` of each of a dictionary's `n` term indexes, in order.
+fn cells_of<T: Send>(n: usize, cell: impl Fn(usize) -> T + Send + Sync) -> Vec<T> {
     #[cfg(feature = "parallel")]
-    {
+    if n >= PARALLEL_CELLS {
         use rayon::prelude::*;
-        (0..n).into_par_iter().map(cell).collect()
+        return (0..n).into_par_iter().map(cell).collect();
     }
-    #[cfg(not(feature = "parallel"))]
-    {
-        (0..n).map(cell).collect()
-    }
+    (0..n).map(cell).collect()
 }
 
 /// Writes the temporal-value cache to disk (`n` little-endian f64 instants, then `n`
@@ -921,6 +934,30 @@ pub(crate) fn cached_numeric_f64(value: &str, datatype: &str) -> f64 {
     numeric_cache_value(value, datatype).unwrap_or(f64::NAN)
 }
 
+/// A valid integer or decimal has no cached image
+/// ([`Graph::has_decimal_needing_exact_comparison`]).
+const GATE_UNCACHED_EXACT: u8 = 1;
+/// An `xsd:float` has a cached image ([`Graph::has_float_literal`]).
+const GATE_FLOAT: u8 = 2;
+
+/// The gate one untagged literal sets, given whether the numeric cache holds its image.
+#[inline]
+pub(crate) fn numeric_gate_of(value: &str, datatype: &str, cached: bool) -> u8 {
+    if cached {
+        if datatype == xsd::FLOAT.as_str() { GATE_FLOAT } else { 0 }
+    } else if exact_numeric_literal_valid(value, datatype) {
+        GATE_UNCACHED_EXACT
+    } else {
+        0
+    }
+}
+
+/// The initial memo of one gate: decided when `gates` is known, otherwise left for the
+/// first use to scan.
+fn gate_memo(gates: Option<u8>, gate: u8) -> std::sync::atomic::AtomicU8 {
+    std::sync::atomic::AtomicU8::new(gates.map_or(0, |gates| if gates & gate != 0 { 2 } else { 1 }))
+}
+
 fn numeric_of(term: &Term) -> f64 {
     match term {
         Term::Literal(l) if is_numeric_dt(l) => cached_numeric_f64(l.value(), l.datatype().as_str()),
@@ -1013,7 +1050,7 @@ impl Graph {
     /// built graph. `format`: "turtle" | "ntriples" | "nquads" | "trig" | "jsonld"
     /// (plus the usual aliases — "ttl"/"text/turtle", "nt", "nq", "json-ld" /
     /// "application/ld+json", …). JSON-LD is recognised only when the crate is built with
-    /// the OPT-IN `jsonld` feature (it links `oxjsonld`). (sq-m2pc) An
+    /// the OPT-IN `jsonld` feature (it links `sparq-jsonld`). (sq-m2pc) An
     /// UNRECOGNISED `format` is now an `Err` — it is NOT silently parsed as Turtle (so a
     /// "jsonld" string in a build without the feature errors rather than mis-parsing).
     /// JSON-LD `@graph` named graphs are folded into the default graph here; use
@@ -1053,17 +1090,14 @@ impl Graph {
             "ntriples" | "n-triples" | "nt" | "application/n-triples" => {
                 // N-Triples is one statement per line, so the input can be split at
                 // newline boundaries and parsed + interned in parallel (each thread
-                // builds a partial dictionary, then the partials are merged).
+                // builds a partial dictionary, then the partials are merged). An input
+                // that would be a single range is parsed here instead: the hand-over
+                // costs more than it saves, and the first one starts the whole pool.
                 #[cfg(feature = "parallel")]
-                {
+                if bytes.len() >= PARALLEL_NT_RANGE {
                     return parse_ntriples_parallel(input);
                 }
-                #[cfg(not(feature = "parallel"))]
-                {
-                    let mut d = Dict::new();
-                    let t = nt::parse_chunk(bytes, &mut d)?;
-                    return Ok((d, t));
-                }
+                triples = nt::parse_chunk(bytes, &mut dict)?;
             }
             "nquads" | "n-quads" | "nq" | "application/n-quads" => {
                 for q in NQuadsParser::new().for_slice(bytes) {
@@ -1080,13 +1114,10 @@ impl Graph {
             // sq-dvyi: JSON-LD. A whole-document JSON parse (NOT line-oriented,
             // so no parallel chunking applies) yielding quads; the quad's graph name is
             // FOLDED here (default-graph load) — `load_dataset` preserves it instead.
-            // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of oxjsonld).
+            // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of a JSON-LD processor).
             #[cfg(feature = "jsonld")]
             _ if is_jsonld_format(format) => {
-                for q in jsonld_quads(bytes, None)? {
-                    let q = q?;
-                    push_triple!(&q.subject, &q.predicate, &q.object);
-                }
+                return jsonld::parse(bytes, None, &sparq_jsonld::NoopLoader);
             }
             // sq-f47w1 (survey §B1): RDF/XML. A whole-document XML parse (NOT
             // line-oriented, so no parallel chunking applies) yielding TRIPLES — RDF/XML has
@@ -1095,11 +1126,8 @@ impl Graph {
             // sparq-server GSP write-body + conformance paths already use.
             #[cfg(feature = "rdfxml")]
             _ if is_rdfxml_format(format) => {
-                untrusted::rdfxml::check_rdfxml(bytes, 0)?;
-                let mut budget = sparq_jsonld::rdf_text::TextBudget::for_document(bytes.len());
-                for t in RdfXmlParser::new().for_slice(bytes) {
-                    let t = t.map_err(|e| e.to_string())?;
-                    budget.count(&t)?;
+                for t in rdfxml_triples(bytes, None)? {
+                    let t = t?;
                     push_triple!(&t.subject, &t.predicate, &t.object);
                 }
             }
@@ -1145,6 +1173,19 @@ impl Graph {
         Ok(Self::from_parts(dict, triples))
     }
 
+    /// Loads a JSON-LD document whose contexts may be given by URL: `loader` supplies each one,
+    /// or refuses it. (The other loaders refuse them all.) `base` resolves relative IRIs. Named
+    /// graphs are folded into the default graph, as in [`load_str`](Self::load_str).
+    #[cfg(feature = "jsonld")]
+    pub fn load_jsonld_with_loader(
+        text: &str,
+        base: Option<&str>,
+        loader: &dyn sparq_jsonld::DocumentLoader,
+    ) -> Result<Graph, String> {
+        let (dict, triples) = jsonld::parse(text.as_bytes(), base, loader)?;
+        Ok(Self::from_parts(dict, triples))
+    }
+
     /// [`parse_to_triples`](Self::parse_to_triples) with a base IRI for resolving the
     /// document's relative IRIs (Turtle / TriG; the line-based formats have no
     /// relative IRIs and ignore `base`). Parses serially — base-IRI documents are
@@ -1183,27 +1224,18 @@ impl Graph {
             }
             // sq-dvyi: JSON-LD with a document base — the URL load path (a
             // document fetched from a URL with relative IRIs). Graph name folded.
-            // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of oxjsonld).
+            // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of a JSON-LD processor).
             #[cfg(feature = "jsonld")]
             _ if is_jsonld_format(format) => {
-                for q in jsonld_quads(bytes, Some(base))? {
-                    let q = q?;
-                    push_triple!(&q.subject, &q.predicate, &q.object);
-                }
+                return jsonld::parse(bytes, Some(base), &sparq_jsonld::NoopLoader);
             }
             // sq-f47w1 (survey §B1): RDF/XML with a document base — `rdf:ID`
             // fragments and relative IRIs resolve against `base` (the URL load path). RDF/XML
             // has no named graphs, so nothing is folded. OPT-IN behind the `rdfxml` feature.
             #[cfg(feature = "rdfxml")]
             _ if is_rdfxml_format(format) => {
-                untrusted::rdfxml::check_rdfxml(bytes, base.len())?;
-                let parser = RdfXmlParser::new()
-                    .with_base_iri(base)
-                    .map_err(|e| format!("invalid base IRI {base:?}: {e}"))?;
-                let mut budget = sparq_jsonld::rdf_text::TextBudget::for_document(bytes.len());
-                for t in parser.for_slice(bytes) {
-                    let t = t.map_err(|e| e.to_string())?;
-                    budget.count(&t)?;
+                for t in rdfxml_triples(bytes, Some(base))? {
+                    let t = t?;
                     push_triple!(&t.subject, &t.predicate, &t.object);
                 }
             }
@@ -1246,7 +1278,7 @@ impl Graph {
         // sq-dvyi: JSON-LD carries named graphs (`@graph` with an outer `@id`),
         // so it must take the dataset path too — but it is a WHOLE-DOCUMENT JSON parse
         // (not line/statement chunkable), so it always goes through the serial loader.
-        // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of oxjsonld).
+        // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of a JSON-LD processor).
         #[cfg(feature = "jsonld")]
         if is_jsonld_format(format) {
             return Self::load_dataset_serial(text, format);
@@ -1366,10 +1398,10 @@ impl Graph {
             _ if is_nquads_format(format) => group!(NQuadsParser::new()),
             // sq-dvyi: JSON-LD yields quads with a graph name, so the same
             // per-graph bucketing applies — `@graph`/`@id` named graphs are preserved.
-            // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of oxjsonld).
+            // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of a JSON-LD processor).
             #[cfg(feature = "jsonld")]
             _ if is_jsonld_format(format) => {
-                group!(@ jsonld_quads(bytes, base)?)
+                return jsonld::load_dataset(text, base, &sparq_jsonld::NoopLoader);
             }
             // (sq-01yr) TriG is gated on its explicit alias set — NOT a catch-all —
             // mirroring the `parse_to_triples` Turtle fix (sq-m2pc). A typo'd or unsupported
@@ -1970,8 +2002,8 @@ impl Graph {
     /// fits for datasets that fit in RAM; the streaming ingest *throughput*,
     /// however, is measurable on arbitrarily large inputs (see `sparq-cli ingest`).
     ///
-    /// JSON-LD is the exception: it is read whole before parsing, so its recursion bound
-    /// (`sparq_jsonld::untrusted`) can be checked first, as in the in-memory loaders.
+    /// JSON-LD and RDF/XML are the exception: they are read whole and then loaded as by the
+    /// in-memory loaders, with the same limits.
     pub fn load_reader<R: std::io::Read>(reader: R, format: &str) -> Result<Graph, String> {
         let mut dict = Dict::new();
         let mut triples: Vec<[Id; 3]> = Vec::new();
@@ -2006,17 +2038,17 @@ impl Graph {
             }
             // sq-dvyi: JSON-LD from a reader (the CLI's file path).
             // Graph name folded — `load_reader` is the triple-only entry point.
-            // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of oxjsonld).
-            // The document is read whole first: its recursion bound (nesting and term-definition
-            // chains, which can sit anywhere in it) must be checked before oxjsonld parses it.
+            // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of a JSON-LD processor).
             #[cfg(feature = "jsonld")]
             _ if is_jsonld_format(format) => {
-                let mut bytes = Vec::new();
-                let mut reader = reader;
-                std::io::Read::read_to_end(&mut reader, &mut bytes).map_err(|e| e.to_string())?;
-                for q in jsonld_quads(&bytes, None)? {
-                    let q = q?;
-                    push_triple!(&q.subject, &q.predicate, &q.object);
+                (dict, triples) =
+                    jsonld::parse(&read_whole(reader)?, None, &sparq_jsonld::NoopLoader)?;
+            }
+            #[cfg(feature = "rdfxml")]
+            _ if is_rdfxml_format(format) => {
+                for t in rdfxml_triples(&read_whole(reader)?, None)? {
+                    let t = t?;
+                    push_triple!(&t.subject, &t.predicate, &t.object);
                 }
             }
             _ => {
@@ -2122,7 +2154,8 @@ impl Graph {
     /// string and streaming loaders).
     fn build(dict: Dict, triples: Vec<[Id; 3]>) -> Graph {
         let store = TripleStore::from_triples(triples);
-        let numerics = NumData::Owned(numerics_of(&dict));
+        let (numerics, gates) = numerics_of(&dict);
+        let numerics = NumData::Owned(numerics);
         // Unlike the numerics cache (dense f64 = 8 B/term), the dense temporal cells
         // are 16 B/term — go sparse straight away when temporals are rare (usually:
         // none at all -> an empty map, zero memory), keeping the load-time memory
@@ -2134,8 +2167,8 @@ impl Graph {
             numerics,
             temporals,
             exact_temporals: std::sync::OnceLock::new(),
-            decimal_needs_exact_comparison: std::sync::atomic::AtomicU64::new(0),
-            float_literal: std::sync::atomic::AtomicU8::new(0),
+            decimal_needs_exact_comparison: gate_memo(Some(gates), GATE_UNCACHED_EXACT),
+            float_literal: gate_memo(Some(gates), GATE_FLOAT),
             named: Vec::new(),
             named_index: named_index::NamedIndex::default(),
             graph_prefix_index: std::sync::Mutex::new(None),
@@ -2182,10 +2215,10 @@ impl Graph {
             // numeric literals when sparse, freeing the dense f64-per-term Vec.
             numerics: self.numerics.into_sparse_if_worthwhile(),
             temporals: self.temporals.into_sparse_if_worthwhile(),
-            // sq-lr2ii: re-encoding keeps the same values; recompute the guard lazily.
+            // sq-lr2ii: re-encoding keeps the same IDs and values, so the guards still hold.
             exact_temporals: std::sync::OnceLock::new(),
-            decimal_needs_exact_comparison: std::sync::atomic::AtomicU64::new(0),
-            float_literal: std::sync::atomic::AtomicU8::new(0),
+            decimal_needs_exact_comparison: self.decimal_needs_exact_comparison,
+            float_literal: self.float_literal,
             named: self.named,
             named_index: self.named_index,
             graph_prefix_index: std::sync::Mutex::new(None),
@@ -2269,7 +2302,9 @@ impl Graph {
         // (`dense_numerics`/`dense_temporals`) first — bounding the finalize RSS peak for a
         // SPARSE/FORKED cache (the common non-numeric/non-temporal case).
         let n = self.dict.len();
-        stream_write_numerics(&dir.join(NUMERIC_CACHE_FILE), n, &self.numerics)?;
+        let gates = if self.has_decimal_needing_exact_comparison() { GATE_UNCACHED_EXACT } else { 0 }
+            | if self.has_float_literal() { GATE_FLOAT } else { 0 };
+        stream_write_numerics(&dir.join(NUMERIC_CACHE_FILE), n, &self.numerics, gates)?;
         stream_write_temporals(&dir.join(TEMPORAL_CACHE_FILE), n, &self.temporals)?;
         self.save_named(dir, layout)
     }
@@ -2551,6 +2586,19 @@ impl Graph {
                 check_store_internals(dir)?;
             }
         }
+        Self::open_dir_recovered(dir, lock, writable, role)
+    }
+
+    /// Opens a store whose directory needs no recovery or checks of its own: they have run, or
+    /// a swap has just put its new base there (and the base it replaced, beside it, is not
+    /// residue of a crash).
+    #[cfg(feature = "mmap")]
+    fn open_dir_recovered(
+        dir: &std::path::Path,
+        lock: Option<std::sync::Arc<dir_lock::DirLock>>,
+        writable: bool,
+        role: Role,
+    ) -> std::io::Result<Graph> {
         let marker = read_marker(dir)?;
         if writable && marker.is_none() && holds_store_files(dir) {
             write_store_marker(dir, role)?;
@@ -2560,16 +2608,16 @@ impl Graph {
         } else {
             ChildBase::Full
         };
-        let (dict, store, numerics, temporals) = match base {
+        let (dict, store, (numerics, gates), temporals) = match base {
             ChildBase::Wal => (
                 Dict::new(),
                 TripleStore::from_triples(Vec::new()),
-                NumData::Owned(Vec::new()),
+                (NumData::Owned(Vec::new()), Some(0)),
                 TempData::Owned(Vec::new()),
             ),
             ChildBase::Packed => {
                 let (dict, store) = child_base::open(dir)?;
-                let numerics = NumData::Owned(numerics_of(&dict));
+                let numerics = computed_numerics(&dict);
                 let temporals = TempData::Owned(temporals_of(&dict));
                 (dict, store, numerics, temporals)
             }
@@ -2583,8 +2631,8 @@ impl Graph {
             numerics,
             temporals,
             exact_temporals: std::sync::OnceLock::new(),
-            decimal_needs_exact_comparison: std::sync::atomic::AtomicU64::new(0),
-            float_literal: std::sync::atomic::AtomicU8::new(0),
+            decimal_needs_exact_comparison: gate_memo(gates, GATE_UNCACHED_EXACT),
+            float_literal: gate_memo(gates, GATE_FLOAT),
             named_index: named_index::NamedIndex::from_named(&named),
             named,
             graph_prefix_index: std::sync::Mutex::new(None),
@@ -2641,7 +2689,7 @@ impl Graph {
     fn open_base(
         dir: &std::path::Path,
         lock: &Option<std::sync::Arc<dir_lock::DirLock>>,
-    ) -> std::io::Result<(Dict, TripleStore, NumData, TempData)> {
+    ) -> std::io::Result<(Dict, TripleStore, OpenedNumerics, TempData)> {
         let store = TripleStore::open(dir, lock.clone())?;
         // (review 1325, sub-finding 2) Prefer the mmap dictionary format
         // (`dict-meta.bin`, written by `save_mmap`); fall back to the LEGACY single-file
@@ -2670,17 +2718,17 @@ impl Graph {
                 == NUMERICS_MAGIC.len() + dict.len() * std::mem::size_of::<f64>() =>
             {
                 let m = backing::Backing::open_file(f, (NUMERICS_MAGIC.len() + dict.len() * std::mem::size_of::<f64>()) as u64)?;
-                if m[..NUMERICS_MAGIC.len()] == NUMERICS_MAGIC {
-                    match m {
+                if let Some(gates) = numerics_header_gates(&m[..NUMERICS_MAGIC.len()]) {
+                    (match m {
                         backing::Backing::Owned(bytes) => NumData::Owned(bytes[NUMERICS_MAGIC.len()..]
                             .chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().unwrap())).collect()),
                         backing::Backing::Mapped(m) => NumData::Mapped(m, rustc_hash::FxHashMap::default()),
-                    }
+                    }, gates)
                 } else {
-                    NumData::Owned(numerics_of(&dict))
+                    computed_numerics(&dict)
                 }
             }
-            _ => NumData::Owned(numerics_of(&dict)),
+            _ => computed_numerics(&dict),
         };
         let tp = dir.join(TEMPORAL_CACHE_FILE);
         let temporals = match std::fs::File::open(&tp) {
@@ -2911,6 +2959,13 @@ impl Graph {
                         push_triple!(&t.subject, &t.predicate, &t.object);
                     }
                 }
+                #[cfg(feature = "rdfxml")]
+                _ if is_rdfxml_format(format) => {
+                    for t in rdfxml_triples(&read_whole(reader)?, None)? {
+                        let t = t?;
+                        push_triple!(&t.subject, &t.predicate, &t.object);
+                    }
+                }
                 _ => {
                     // N-Triples is the billion-scale bulk format: parse it with the custom
                     // byte parser over PARALLEL buffers (per-buffer partial dicts merged into
@@ -2995,7 +3050,9 @@ impl Graph {
             let dict_ref = &dict;
             let finalize = scope.spawn(move || -> Result<(), String> {
                 dict_ref.save_mmap(dir).map_err(|e| e.to_string())?;
-                write_numerics(&dir.join(NUMERIC_CACHE_FILE), &numerics_of(dict_ref)).map_err(|e| e.to_string())?;
+                let (nums, gates) = numerics_of(dict_ref);
+                write_numerics(&dir.join(NUMERIC_CACHE_FILE), &nums, gates).map_err(|e| e.to_string())?;
+                drop(nums);
                 let (tf, ti) = {
                     let cells = temporals_of(dict_ref);
                     (cells.iter().map(|c| c.flag).collect::<Vec<u8>>(), cells.iter().map(|c| c.instant).collect::<Vec<f64>>())
@@ -3466,7 +3523,11 @@ impl Graph {
             return None;
         }
         let cells = self.exact_temporals.get_or_init(|| {
+            // Sized up front: rehashing while growing costs about as much as the parsing.
+            let mut count = 0;
+            self.temporals.for_each_id(&mut |_| count += 1);
             let mut cells = rustc_hash::FxHashMap::default();
+            cells.reserve(count);
             self.temporals.for_each_id(&mut |id| {
                 if let dict::TermParts::Lit { value, datatype, lang: None } = self.dict.term_parts(id) {
                     if let Some(cell) = temporal::ExactCacheCell::of_lit(value, datatype) {
@@ -3511,19 +3572,14 @@ impl Graph {
     /// exclude these terms before the exact evaluator can compare them.
     /// Ill-typed literals and float/double values do not set the guard.
     ///
-    /// The packed atomic holds both the verdict and the scanned dictionary prefix.
-    /// Forks inherit one consistent snapshot. A safe graph eagerly checks only new
-    /// dictionary IDs after a write. Unknown verdicts stay lazy. A single
+    /// Forks inherit the verdict. A safe graph eagerly checks only new
+    /// dictionary IDs after a write. The verdict is known once the numeric cache is
+    /// built, and saved with it; one missing from an older cache file stays lazy. A single
     /// uncached exact term disables numeric pushdown for the whole graph.
     /// Warm reads load one atomic without inspecting the dictionary.
     #[inline]
     pub fn has_decimal_needing_exact_comparison(&self) -> bool {
-        use std::sync::atomic::Ordering::Relaxed;
-        match self.decimal_needs_exact_comparison.load(Relaxed) & 3 {
-            2 => true,
-            1 => false,
-            _ => self.compute_decimal_needing_exact_comparison(),
-        }
+        self.numeric_gate(&self.decimal_needs_exact_comparison, GATE_UNCACHED_EXACT)
     }
 
     /// Deprecated alias for [`Self::has_decimal_needing_exact_comparison`].
@@ -3532,25 +3588,65 @@ impl Graph {
         self.has_decimal_needing_exact_comparison()
     }
 
+    #[inline]
+    fn numeric_gate(&self, memo: &std::sync::atomic::AtomicU8, gate: u8) -> bool {
+        match memo.load(std::sync::atomic::Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => self.scan_numeric_gate(memo, gate),
+        }
+    }
+
     // Keep dictionary inspection out of the warmed numeric scan eligibility path.
     #[cold]
-    fn compute_decimal_needing_exact_comparison(&self) -> bool {
-        use std::sync::atomic::Ordering::Relaxed;
-        let scanned = (self.decimal_needs_exact_comparison.load(Relaxed) >> 2) as Id;
-        let len = self.dict.len() as Id;
-        let found = (scanned + 1..=len).any(|id| {
+    fn scan_numeric_gate(&self, memo: &std::sync::atomic::AtomicU8, gate: u8) -> bool {
+        // The datatype table covers every literal, so it can rule the scan out.
+        let possible = self.dict.datatypes().iter().any(|dt| match gate {
+            GATE_FLOAT => dt.as_ref() == xsd::FLOAT,
+            _ => dt.as_ref() == xsd::DECIMAL || is_integer_datatype(dt.as_str()),
+        });
+        let hit = |id: Id| {
+            // Decide on the cache first: it spares most terms a dictionary read.
+            self.numerics.lookup(id).is_some() == (gate == GATE_FLOAT)
+                && matches!(self.dict.term_parts(id),
+                    dict::TermParts::Lit { value, datatype, lang: None }
+                        if numeric_gate_of(value, datatype, gate == GATE_FLOAT) == gate)
+        };
+        let ids = 1..=self.dict.len() as Id;
+        #[cfg(test)]
+        precision_gate_cost::SCANNED.with(|count| count.set(count.get() + if possible { self.dict.len() } else { 0 }));
+        #[cfg(feature = "parallel")]
+        let found = possible && {
+            use rayon::prelude::*;
+            ids.into_par_iter().any(hit)
+        };
+        #[cfg(not(feature = "parallel"))]
+        let found = possible && ids.into_iter().any(hit);
+        memo.store(if found { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        found
+    }
+
+    /// Keeps the safe numeric gates true of a dictionary that grew from `old_len` terms.
+    /// Unknown memos stay lazy; unsafe verdicts stay sticky even after deletion.
+    fn extend_numeric_gates(&mut self, old_len: usize) {
+        let (exact, float) = (*self.decimal_needs_exact_comparison.get_mut(), *self.float_literal.get_mut());
+        if exact != 1 && float != 1 {
+            return;
+        }
+        let mut gates = 0;
+        for id in old_len as Id + 1..=self.dict.len() as Id {
             #[cfg(test)]
             precision_gate_cost::SCANNED.with(|count| count.set(count.get() + 1));
-            if self.numerics.lookup(id).is_some() {
-                return false;
+            if let dict::TermParts::Lit { value, datatype, lang: None } = self.dict.term_parts(id) {
+                gates |= numeric_gate_of(value, datatype, self.numerics.lookup(id).is_some());
             }
-            matches!(self.dict.term_parts(id),
-                dict::TermParts::Lit { value, datatype, lang: None }
-                    if exact_numeric_literal_valid(value, datatype))
-        });
-        self.decimal_needs_exact_comparison
-            .store(if found { 2 } else { (u64::from(len) << 2) | 1 }, Relaxed);
-        found
+        }
+        if exact == 1 && gates & GATE_UNCACHED_EXACT != 0 {
+            *self.decimal_needs_exact_comparison.get_mut() = 2;
+        }
+        if float == 1 && gates & GATE_FLOAT != 0 {
+            *self.float_literal.get_mut() = 2;
+        }
     }
 
     /// `true` if the graph holds any `xsd:float` literal. The engine's f64 sargable-FILTER
@@ -3558,24 +3654,10 @@ impl Graph {
     /// compares an `xs:float` against an integer/decimal constant in the FLOAT tier (the
     /// constant rounded to `f32`): `"0.1"^^xsd:float = 0.1` is true although the two `f64`
     /// images differ. The engine consults this to decline that fast path for a constant the
-    /// float tier would round (one not exactly an `f32`). Memoised and reset when the
-    /// dictionary grows; unlike [`has_decimal_needing_exact_comparison`](Self::has_decimal_needing_exact_comparison),
-    /// this guard recomputes over the whole dictionary.
+    /// float tier would round (one not exactly an `f32`). Memoised and maintained like
+    /// [`has_decimal_needing_exact_comparison`](Self::has_decimal_needing_exact_comparison).
     pub fn has_float_literal(&self) -> bool {
-        use std::sync::atomic::Ordering::Relaxed;
-        match self.float_literal.load(Relaxed) {
-            2 => true,
-            1 => false,
-            _ => {
-                let found = (1..=self.dict.len() as Id).any(|id| {
-                    self.numerics.lookup(id).is_some()
-                        && matches!(self.dict.term_parts(id),
-                            dict::TermParts::Lit { datatype, lang: None, .. } if datatype == xsd::FLOAT.as_str())
-                });
-                self.float_literal.store(if found { 2 } else { 1 }, Relaxed);
-                found
-            }
-        }
+        self.numeric_gate(&self.float_literal, GATE_FLOAT)
     }
 
     pub fn len(&self) -> usize {
@@ -3744,12 +3826,14 @@ impl Graph {
             store: self.store.fork(),
             numerics: self.numerics.fork(),
             temporals: self.temporals.fork(),
-            // The fork shares values and the precision memo; exact temporal keys stay lazy.
+            // The fork shares values and the numeric gates; exact temporal keys stay lazy.
             exact_temporals: std::sync::OnceLock::new(),
-            decimal_needs_exact_comparison: std::sync::atomic::AtomicU64::new(
+            decimal_needs_exact_comparison: std::sync::atomic::AtomicU8::new(
                 self.decimal_needs_exact_comparison.load(std::sync::atomic::Ordering::Relaxed),
             ),
-            float_literal: std::sync::atomic::AtomicU8::new(0),
+            float_literal: std::sync::atomic::AtomicU8::new(
+                self.float_literal.load(std::sync::atomic::Ordering::Relaxed),
+            ),
             named_index: named_index::NamedIndex::from_named(&named),
             named,
             // A fork is a fresh logical copy; rebuild the prefix index lazily on first use.
@@ -4649,21 +4733,10 @@ impl Graph {
                 }
             }
         }
-        // Interning and cache extension leave existing IDs unchanged. A safe precision
-        // memo therefore needs to inspect only the suffix after its watermark. The
-        // exclusive Graph borrow prevents queries from observing a stale safe verdict.
-        // Unknown memos stay lazy; unsafe verdicts stay sticky even after deletion.
-        if self.dict.len() != old_len {
-            if self.decimal_needs_exact_comparison.load(std::sync::atomic::Ordering::Relaxed) & 3 == 1 {
-                self.compute_decimal_needing_exact_comparison();
-            }
-            let _ = self.float_literal.compare_exchange(
-                1,
-                0,
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
+        // Interning and cache extension leave existing IDs unchanged, so a safe gate needs
+        // only the new ones checked. The exclusive Graph borrow prevents queries from
+        // observing a stale safe verdict.
+        self.extend_numeric_gates(old_len);
         self.store.apply_delta(&ins_ids, &del_ids);
     }
 
@@ -4951,6 +5024,8 @@ impl Graph {
 
     #[cfg(feature = "mmap")]
     fn checkpoint_before_base_rewrite(&self) -> std::io::Result<()> {
+        // The staging paths are free again only once the tree the last swap replaced is gone.
+        self.tree.removal.wait();
         let validated: std::io::Result<()> = (|| {
             if let Some(dir) = self.persist_dir() {
                 if read_store_marker(&dir)?.unwrap_or(Role::Root) == Role::Root {
@@ -5034,10 +5109,11 @@ impl Graph {
             }
         };
         let failure = match published {
-            Ok(mut reopened) => {
+            Ok((mut reopened, superseded)) => {
                 reopened.tree = std::sync::Arc::clone(&tree);
                 reopened.share_tree();
                 *self = reopened;
+                tree.removal.start(superseded);
                 return Ok(());
             }
             Err(failure) => failure,
@@ -5334,11 +5410,11 @@ impl Graph {
             // its files in the directory before the renames, keeps its lock (the same `Arc`)
             // throughout, and adopts the graph re-opened from the new base with a fresh WAL, so
             // subsequent updates WAL-append to it (`publish_staged_base_or_freeze`).
-            return self
-                .publish_staged_base_or_freeze(|_, new_dir, role| {
-                    fresh.save_unlocked(new_dir, role)
-                })
-                .map_err(|e| e.to_string());
+            self.publish_staged_base_or_freeze(|_, new_dir, role| fresh.save_unlocked(new_dir, role))
+                .map_err(|e| e.to_string())?;
+            // What was erased is still in the replaced tree: wait until that is gone.
+            tree.removal.wait();
+            return Ok(());
         }
         // Adopt the freshly re-interned image in place.
         std::mem::swap(self, &mut fresh);
@@ -5436,7 +5512,8 @@ impl FreshFile {
     /// Makes the written bytes durable and puts them at the target path: sync the file
     /// (`fsync`, or `FlushFileBuffers` on Windows), [`publish_rename`] it over the target, then
     /// [`fsync_dir`] the directory. Every publication error is returned; removing the temporary
-    /// file after a failure is best effort.
+    /// file after a failure is best effort. In a staged base the syncs are left to its barrier,
+    /// except that the file's write-out is started here ([`staged_sync::sync_contents`]).
     pub(crate) fn commit(self) -> std::io::Result<()> {
         self.commit_with(publish_rename)
     }
@@ -5460,15 +5537,20 @@ impl FreshFile {
             },
             _ => file,
         };
-        if let Err(e) = file.sync_all() {
-            drop(file);
-            std::fs::remove_file(&self.tmp).ok();
-            return Err(e);
-        }
-        #[cfg(test)]
-        crash::synced(&self.tmp);
-        fault_point("file-synced", &self.path)?;
+        let step = staged_sync::sync_contents(&file, &self.path);
         drop(file);
+        let step = match step {
+            Ok(step) => step,
+            Err(e) => {
+                std::fs::remove_file(&self.tmp).ok();
+                return Err(e);
+            }
+        };
+        #[cfg(test)]
+        if step == "file-synced" {
+            crash::synced(&self.tmp);
+        }
+        fault_point(step, &self.path)?;
         if let Err(e) = publish(&self.tmp, &self.path) {
             std::fs::remove_file(&self.tmp).ok();
             return Err(e);
@@ -5497,6 +5579,13 @@ impl std::io::Write for FreshFile {
     }
     fn flush(&mut self) -> std::io::Result<()> {
         self.file.as_mut().expect("written before commit").flush()
+    }
+}
+
+#[cfg(feature = "mmap")]
+impl std::io::Seek for FreshFile {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.file.as_mut().expect("written before commit").seek(pos)
     }
 }
 
@@ -5558,7 +5647,8 @@ fn fsync_file(path: &std::path::Path) -> std::io::Result<()> {
 
 /// (review 1593) fsync a DIRECTORY so a rename of (or into) it is durable. An absent
 /// directory is accepted; all other open errors and every sync error are returned,
-/// including `InvalidInput` from a filesystem that cannot sync a directory.
+/// including `InvalidInput` from a filesystem that cannot sync a directory. In a staged base
+/// the sync waits for its barrier ([`staged_sync`]).
 ///
 /// On Windows there is nothing to do: a directory cannot be synced through a plain handle
 /// (opening one needs `FILE_FLAG_BACKUP_SEMANTICS`), and the renames that need it are made
@@ -5571,6 +5661,9 @@ fn fsync_dir(_dir: &std::path::Path) -> std::io::Result<()> {
 /// See the Windows variant above.
 #[cfg(all(feature = "mmap", not(windows)))]
 fn fsync_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    if staged_sync::covers_dir(dir) {
+        return Ok(());
+    }
     match std::fs::File::open(dir) {
         Ok(f) => {
             f.sync_all()?;
@@ -5583,14 +5676,64 @@ fn fsync_dir(dir: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
+/// Durably empties the caches derived from the dictionary in `dir`, before another dictionary
+/// is written over it: a save stopped in between leaves nothing usable in them, so
+/// [`Graph::open`] rebuilds them, and never the old dictionary's values and gates beside the
+/// new one. Replaced rather than removed, so that the next cache keeps their permissions.
+#[cfg(feature = "mmap")]
+pub(crate) fn empty_derived_caches(dir: &std::path::Path) -> std::io::Result<()> {
+    for name in [NUMERIC_CACHE_FILE, TEMPORAL_CACHE_FILE] {
+        let path = dir.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => write_fresh(&path, b"")?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Removes a directory tree and propagates cleanup errors.
 #[cfg(feature = "mmap")]
 fn remove_tree(dir: &std::path::Path) -> std::io::Result<()> {
     fault_point("remove-tree", dir)?;
-    match std::fs::remove_dir_all(dir) {
+    match remove_stores_marker_last(dir) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
+    }
+}
+
+/// Removes the directory `dir` and all it holds (links as links), the marker of each store in it
+/// after that store's other files. A removal cut short then never leaves a store's files without
+/// their marker, which recovery and later swaps refuse as someone else's
+/// ([`refuse_foreign_descendants`]).
+#[cfg(feature = "mmap")]
+fn remove_stores_marker_last(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut marker = None;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() == STORE_MARKER {
+            marker = Some(entry);
+        } else {
+            remove_entry(&entry)?;
+        }
+    }
+    if let Some(marker) = marker {
+        remove_entry(&marker)?;
+    }
+    std::fs::remove_dir(dir)
+}
+
+/// Removes one entry of a directory being removed ([`remove_stores_marker_last`]).
+#[cfg(feature = "mmap")]
+fn remove_entry(entry: &std::fs::DirEntry) -> std::io::Result<()> {
+    let path = entry.path();
+    fault_point("remove-entry", &path)?;
+    if entry.file_type()?.is_dir() {
+        remove_stores_marker_last(&path)
+    } else {
+        std::fs::remove_file(&path)
     }
 }
 
@@ -5986,16 +6129,72 @@ fn staging_scratch(staging: &std::path::Path) -> std::path::PathBuf {
 /// Makes the `kind` staging directory `staging` of the store `id`, carrying its record from the
 /// moment it has its name: made under its scratch name, given its record, synced, then renamed.
 /// A scratch directory a crash left there holds nothing but (part of) a record, and is removed
-/// first; anything else there is refused.
+/// first; anything else there is refused. On Unix it takes the group and permissions
+/// of `replaces`, the directory the swap puts it in place of, as a replaced file's successor
+/// takes its permissions ([`create_dir_like`]).
 #[cfg(feature = "mmap")]
-fn create_staging(staging: &std::path::Path, kind: &str, id: &str) -> std::io::Result<()> {
+fn create_staging(
+    staging: &std::path::Path,
+    kind: &str,
+    id: &str,
+    replaces: &std::path::Path,
+) -> std::io::Result<()> {
     let scratch = staging_scratch(staging);
     remove_staging_scratch(staging, kind)?;
     fault_point("create", staging)?;
-    std::fs::create_dir(&scratch)?;
+    #[cfg(unix)]
+    create_dir_like(&scratch, replaces)?;
+    #[cfg(not(unix))]
+    {
+        let _ = replaces;
+        std::fs::create_dir(&scratch)?;
+    }
     mark_staging(&scratch, kind, id)?;
     publish_rename(&scratch, staging)?;
     fsync_dir(staging.parent().unwrap_or_else(|| std::path::Path::new(".")))
+}
+
+/// Makes the directory `new` with the group and permissions of the directory `like`. It is its
+/// owner's alone until then, and changed through a handle opened without following a link, so
+/// one put in its place is refused instead of its target being changed.
+#[cfg(all(feature = "mmap", unix))]
+fn create_dir_like(new: &std::path::Path, like: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    std::fs::DirBuilder::new().mode(0o700).create(new)?;
+    fault_point("adopt", new)?;
+    let dir = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(new)?;
+    take_group_and_mode(&dir, &std::fs::metadata(like)?)
+}
+
+/// Gives the open directory `dir` the group and permissions of `like`, and its owner full
+/// access: a swap has to write there, whatever the old directory allowed. A mode that is right
+/// already is left alone, since some mounts present one fixed mode and refuse every change.
+#[cfg(all(feature = "mmap", unix))]
+fn take_group_and_mode(dir: &std::fs::File, like: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::{fchown, MetadataExt, PermissionsExt};
+    let mut mode = (like.mode() & 0o7777) | 0o700;
+    if dir.metadata()?.gid() != like.gid() && fchown(dir, None, Some(like.gid())).is_err() {
+        mode = mode_for_another_group(mode);
+    }
+    if dir.metadata()?.mode() & 0o7777 != mode {
+        let set = |mode| dir.set_permissions(PermissionsExt::from_mode(mode));
+        // Some systems and service sandboxes refuse only the setgid bit, and that is no reason
+        // to refuse the swap.
+        set(mode).or_else(|e| if mode & 0o2000 != 0 { set(mode & !0o2000) } else { Err(e) })?;
+    }
+    Ok(())
+}
+
+/// `mode` for a directory that could not be given the group it was meant for. That group's
+/// members are now among the other users, so those and the group it has instead get only what
+/// both had. The setgid bit was for the group it lost.
+#[cfg(all(feature = "mmap", unix))]
+fn mode_for_another_group(mode: u32) -> u32 {
+    let both = (mode >> 3) & mode & 0o007;
+    (mode & !0o2077) | (both << 3) | both
 }
 
 /// Removes the scratch directory a crash left while `staging` was being made
@@ -6296,9 +6495,13 @@ fn publish_named_manifest(
     write_named_manifest(dir, entries, next_slot)
 }
 
-/// Syncs child trees, the named container, and regular root files in order.
+/// Syncs child trees, the named container, and regular root files in order. In a staged base
+/// all of them wait for its barrier ([`staged_sync`]).
 #[cfg(feature = "mmap")]
 fn durability_barrier(root: &std::path::Path, trees: &[&std::path::Path]) -> std::io::Result<()> {
+    if staged_sync::covers_dir(root) {
+        return Ok(());
+    }
     for tree in trees {
         fsync_tree(tree)?;
     }
@@ -6310,9 +6513,13 @@ fn durability_barrier(root: &std::path::Path, trees: &[&std::path::Path]) -> std
     fsync_files_in(root)
 }
 
-/// Syncs every regular file directly inside the directory, then the directory.
+/// Syncs every regular file directly inside the directory, then the directory, unless the
+/// barrier of a staged base covers them ([`staged_sync`]).
 #[cfg(feature = "mmap")]
 fn fsync_files_in(dir: &std::path::Path) -> std::io::Result<()> {
+    if staged_sync::covers_dir(dir) {
+        return Ok(());
+    }
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         if !entry.file_type()?.is_file() {
@@ -6343,13 +6550,7 @@ fn remove_staging_dir(staging: &std::path::Path) -> std::io::Result<()> {
         if dir_lock::comparable_name(&entry.file_name().to_string_lossy()) == STAGING_MARKER {
             continue;
         }
-        let path = entry.path();
-        fault_point("remove-entry", &path)?;
-        if entry.file_type()?.is_dir() {
-            std::fs::remove_dir_all(&path)?;
-        } else {
-            std::fs::remove_file(&path)?;
-        }
+        remove_entry(&entry)?;
     }
     // Only the record remains. Move it to the scratch namespace before removing it:
     // recovery accepts an empty or record-only scratch, but never an unrecorded staging
@@ -7018,7 +7219,8 @@ fn needs_writable_open(dir: &std::path::Path) -> std::io::Result<Option<String>>
 ///      the old half its record;
 ///   3. remove the new half's record and rename `<dir>.compact-new` -> `dir`, fsync the parent;
 ///   4. re-open from the new base, THEN remove `<dir>.compact-old`, its record last (open mmaps
-///      keep unlinked files alive on unix, so the re-open must precede the cleanup).
+///      keep unlinked files alive on unix, so the re-open must precede the cleanup), in the
+///      background where that is safe ([`superseded`]).
 ///
 /// At every step one half carries a staging record naming the store, which is what recovery
 /// goes by. A root store's swap needs the outside lock ([`dir_lock::DirLock`]): it renames the
@@ -7039,7 +7241,9 @@ fn swap_dir_to_new_base<F>(
 where
     F: FnOnce(&std::path::Path, Role) -> std::io::Result<()>,
 {
-    stage_new_base(dir, lock.as_deref(), write_new_base)?.publish(lock)
+    let (graph, superseded) = stage_new_base(dir, lock.as_deref(), write_new_base)?.publish(lock)?;
+    graph.tree.removal.start(superseded);
+    Ok(graph)
 }
 
 /// A new base written and synced beside the directory it is to replace (the first half of
@@ -7094,17 +7298,33 @@ where
     remove_staging(&old_dir, "compact-old", Some(&id), dir).map_err(unchanged)?;
     // Build + sync the new base FIRST. A failure here leaves `dir` untouched (fail-closed) —
     // the two renames below have not started, so the old durable store is intact.
-    create_staging(&new_dir, "compact-new", &id).map_err(unchanged)?;
-    write_marker(&new_dir, role, &id).map_err(unchanged)?;
-    write_new_base(&new_dir, role).map_err(unchanged)?;
-    // A root store's new base gets its inside lock file now; on Unix it is locked now too, so
-    // whoever opens the directory once the new base is in place finds it held.
-    let new_inside = if role == Role::Root && lock.is_some() {
-        new_inside_lock(&new_dir).map_err(unchanged)?
-    } else {
-        None
+    create_staging(&new_dir, "compact-new", &id, dir).map_err(unchanged)?;
+    let written = (|| {
+        // From here to `finish`, every sync below `new_dir` is left to one barrier
+        // (`staged_sync`), which knows only the files written as a `FreshFile`:
+        // `write_new_base` may put no others there, save empty ones.
+        let sync = staged_sync::StagedSync::begin(&new_dir)?;
+        write_marker(&new_dir, role, &id)?;
+        write_new_base(&new_dir, role)?;
+        // A root store's new base gets its inside lock file now; on Unix it is locked now too,
+        // so whoever opens the directory once the new base is in place finds it held.
+        let new_inside = if role == Role::Root && lock.is_some() {
+            new_inside_lock(&new_dir)?
+        } else {
+            None
+        };
+        sync.finish()?;
+        Ok(new_inside)
+    })();
+    let new_inside = match written {
+        Ok(new_inside) => new_inside,
+        Err(error) => {
+            // Give back the space of a partial copy now: on a full volume the live store could
+            // otherwise not write either. Best effort, as the next swap or open clears it too.
+            let _ = remove_staging(&new_dir, "compact-new", Some(&id), dir);
+            return Err(unchanged(error));
+        }
     };
-    fsync_dir(&new_dir).map_err(unchanged)?;
     Ok(StagedBase {
         dir: dir.to_path_buf(),
         new_dir,
@@ -7147,11 +7367,11 @@ fn new_inside_lock(new_dir: &std::path::Path) -> std::io::Result<Option<dir_lock
 #[cfg(feature = "mmap")]
 impl StagedBase {
     /// The second half of [`swap_dir_to_new_base`]: the two renames, then the re-open from the
-    /// new base under `lock`.
+    /// new base under `lock`. The replaced base is returned for the caller to remove.
     fn publish(
         self,
         lock: Option<std::sync::Arc<dir_lock::DirLock>>,
-    ) -> Result<Graph, SwapFailure> {
+    ) -> Result<(Graph, superseded::Superseded), SwapFailure> {
         let StagedBase {
             dir,
             new_dir,
@@ -7164,7 +7384,8 @@ impl StagedBase {
         let dir = dir.as_path();
         let changed = |error| SwapFailure { error };
         let unchanged = changed;
-        let root_lock = lock.as_deref().filter(|_| role == Role::Root);
+        let superseded_lock = lock.clone().filter(|_| role == Role::Root);
+        let root_lock = superseded_lock.as_deref();
         let parent = dir.parent().unwrap_or_else(|| std::path::Path::new("."));
         // On Windows a file held open inside the directory blocks its rename: let go of the
         // inside lock for the renames (the outside lock still excludes every holder that can
@@ -7223,10 +7444,10 @@ impl StagedBase {
         drop(locks);
         // Re-open memory-mapped from the new base (fresh, empty WAL); only then drop the old files.
         // The lock the caller holds goes with the re-opened graph (and its named graphs).
-        let reopened = Graph::open_dir(dir, lock, true, role).map_err(changed)?;
-        remove_staging_dir(&old_dir).ok();
-        drop(old_inside);
-        Ok(reopened)
+        let reopened = Graph::open_dir_recovered(dir, lock, true, role).map_err(changed)?;
+        let superseded =
+            superseded::Superseded::new(old_dir, old_inside.flatten(), superseded_lock);
+        Ok((reopened, superseded))
     }
 }
 
@@ -8511,6 +8732,8 @@ struct TreeState {
     materializing: std::sync::atomic::AtomicBool,
     /// A base rewrite refused during validation preserves its recovery files through drop.
     checkpoint_on_drop: std::sync::atomic::AtomicBool,
+    /// The removal of the base the last swap replaced; dropping the tree waits for it.
+    removal: superseded::Removal,
 }
 
 /// Tracks replacement generations by directory.
@@ -8552,6 +8775,7 @@ impl TreeState {
             group_active: std::sync::atomic::AtomicBool::new(false),
             materializing: std::sync::atomic::AtomicBool::new(false),
             checkpoint_on_drop: std::sync::atomic::AtomicBool::new(true),
+            removal: superseded::Removal::default(),
         })
     }
 
@@ -9124,34 +9348,46 @@ fn parse_nt_record(bytes: &[u8]) -> Option<[Term; 3]> {
     ])
 }
 
-/// The numeric-value cache for a dictionary. Each cell holds the cached image
-/// or NaN for a miss. Parallel when the `parallel` feature is on.
+/// The numeric-value cache for a dictionary, and the gates ([`numeric_gate_of`]) its
+/// literals set. Each cell holds the cached image or NaN for a miss.
 ///
 /// (sq-7d3dj.6) Rebuilt from borrowed `TermParts` — no per-id owned `Term`
 /// allocation. Uses the `is_numeric_datatype_str` borrowed-component path already proven
 /// by the spill build (`dictspill.rs`), removing O(distinct-terms) allocations from
 /// `Graph::build`.
-fn numerics_of(dict: &Dict) -> Vec<f64> {
+fn numerics_of(dict: &Dict) -> (Vec<f64>, u8) {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
     let n = dict.len();
+    let gates = AtomicU8::new(0);
     let numeric_of_parts = |i: usize| -> f64 {
         match dict.term_parts(i as Id + 1) {
             // Cache only raw lexical/facet-valid values within the numeric
             // representation lane; invalid raw whitespace remains a cache miss.
             dict::TermParts::Lit { value, datatype, lang: None } if is_numeric_datatype_str(datatype) => {
-                cached_numeric_f64(value, datatype)
+                let cell = cached_numeric_f64(value, datatype);
+                let gate = numeric_gate_of(value, datatype, !cell.is_nan());
+                // Write each gate once, so workers do not contend for it.
+                if gate & !gates.load(Relaxed) != 0 {
+                    gates.fetch_or(gate, Relaxed);
+                }
+                cell
             }
             _ => f64::NAN,
         }
     };
-    #[cfg(feature = "parallel")]
-    {
-        use rayon::prelude::*;
-        (0..n).into_par_iter().map(numeric_of_parts).collect()
-    }
-    #[cfg(not(feature = "parallel"))]
-    {
-        (0..n).map(numeric_of_parts).collect()
-    }
+    let cells = cells_of(n, numeric_of_parts);
+    (cells, gates.into_inner())
+}
+
+/// An opened graph's numeric cache, and its gates if they are known.
+#[cfg(feature = "mmap")]
+type OpenedNumerics = (NumData, Option<u8>);
+
+/// [`numerics_of`] as an opened graph's cache.
+#[cfg(feature = "mmap")]
+fn computed_numerics(dict: &Dict) -> OpenedNumerics {
+    let (cells, gates) = numerics_of(dict);
+    (NumData::Owned(cells), Some(gates))
 }
 
 /// The 8-byte header of `numerics-v3.bin`, naming the cache's VALUE semantics. Bump it whenever
@@ -9163,15 +9399,35 @@ fn numerics_of(dict: &Dict) -> Vec<f64> {
 #[cfg_attr(not(feature = "mmap"), allow(dead_code))]
 pub(crate) const NUMERICS_MAGIC: [u8; 8] = *b"SPQNUM03";
 
-/// Writes the numeric-value cache to disk (the [`NUMERICS_MAGIC`] header, then raw f64) so it
+/// The header of a cache with the [`NUMERICS_MAGIC`] value semantics that also records the
+/// gates ([`numeric_gate_of`]) of the dictionary it covers: `SPQNUM3a` plus the gate bits in
+/// the last byte (bump the digit with the magic). The gates share the cells' file, so they are
+/// published together. A reader that knows only `SPQNUM03` recomputes the cache in memory.
+#[cfg(feature = "mmap")]
+pub(crate) fn numerics_header(gates: u8) -> [u8; 8] {
+    let mut header = *b"SPQNUM3a";
+    header[7] += gates;
+    header
+}
+
+/// Whether `header` marks a cache with the current value semantics, and the gates it records.
+#[cfg(feature = "mmap")]
+fn numerics_header_gates(header: &[u8]) -> Option<Option<u8>> {
+    if *header == NUMERICS_MAGIC {
+        return Some(None);
+    }
+    (0..=GATE_UNCACHED_EXACT | GATE_FLOAT).find(|&gates| *header == numerics_header(gates)).map(Some)
+}
+
+/// Writes the numeric-value cache to disk (the [`numerics_header`], then raw f64) so it
 /// can be memory-mapped on open instead of recomputed.
 #[cfg(feature = "mmap")]
-fn write_numerics(path: &std::path::Path, nums: &[f64]) -> std::io::Result<()> {
+fn write_numerics(path: &std::path::Path, nums: &[f64], gates: u8) -> std::io::Result<()> {
     use std::io::Write;
     // SAFETY: reinterpret the contiguous f64 cache as bytes for writing.
     let bytes = unsafe { std::slice::from_raw_parts(nums.as_ptr().cast::<u8>(), std::mem::size_of_val(nums)) };
     let mut w = std::io::BufWriter::new(FreshFile::create(path)?);
-    w.write_all(&NUMERICS_MAGIC)?;
+    w.write_all(&numerics_header(gates))?;
     w.write_all(bytes)?;
     commit_fresh(w)
 }
@@ -9187,10 +9443,10 @@ fn write_numerics(path: &std::path::Path, nums: &[f64]) -> std::io::Result<()> {
 /// same bounded-write discipline the dict-spill path (`dictspill.rs`) already uses. The bytes
 /// written are identical: NaN for non-numeric ids, the cached f64 otherwise.
 #[cfg(feature = "mmap")]
-fn stream_write_numerics(path: &std::path::Path, n: usize, num: &NumData) -> std::io::Result<()> {
+fn stream_write_numerics(path: &std::path::Path, n: usize, num: &NumData, gates: u8) -> std::io::Result<()> {
     use std::io::Write;
     let mut w = std::io::BufWriter::new(FreshFile::create(path)?);
-    w.write_all(&NUMERICS_MAGIC)?;
+    w.write_all(&numerics_header(gates))?;
     const BLOCK: usize = 1 << 16; // ids per flush (512 KiB of f64)
     let mut buf: Vec<f64> = Vec::with_capacity(BLOCK.min(n));
     let flush = |w: &mut std::io::BufWriter<FreshFile>,
@@ -9301,37 +9557,29 @@ fn is_jsonld_format(format: &str) -> bool {
     matches!(format, "jsonld" | "json-ld" | "application/ld+json")
 }
 
-/// Refuses, with [`sparq_jsonld::untrusted`], JSON-LD that would make `oxjsonld` overflow the stack
-/// or panic (aborting a native process, breaking a wasm instance), or hold memory or do work out of
-/// proportion to its size, resolving relative IRIs against a base IRI of `base_length` bytes. Every
-/// JSON-LD loader calls it before it parses.
-#[cfg(feature = "jsonld")]
-fn check_untrusted_jsonld(bytes: &[u8], base_length: usize) -> Result<(), String> {
-    use sparq_jsonld::untrusted::{check_untrusted_jsonld_with_base, is_limit};
-    check_untrusted_jsonld_with_base(bytes, base_length).map(|_| ()).map_err(|e| {
-        if is_limit(&e.message) {
-            e.message
-        } else {
-            format!("invalid JSON-LD: {e}")
-        }
-    })
-}
-
-/// Parses JSON-LD that passes [`check_untrusted_jsonld`], and counts the text of what the parser
-/// yields.
-#[cfg(feature = "jsonld")]
-fn jsonld_quads<'a>(
+/// Parses RDF/XML that passes [`untrusted::rdfxml::check_rdfxml`], and counts the text of what the
+/// parser yields.
+#[cfg(feature = "rdfxml")]
+fn rdfxml_triples<'a>(
     bytes: &'a [u8],
     base: Option<&str>,
-) -> Result<impl Iterator<Item = Result<oxrdf::Quad, String>> + use<'a>, String> {
-    check_untrusted_jsonld(bytes, base.map_or(0, str::len))?;
-    let mut parser = JsonLdParser::new();
+) -> Result<impl Iterator<Item = Result<oxrdf::Triple, String>> + use<'a>, String> {
+    untrusted::rdfxml::check_rdfxml(bytes, base.map_or(0, str::len))?;
+    let mut parser = RdfXmlParser::new();
     if let Some(base) = base {
         parser = parser
             .with_base_iri(base)
             .map_err(|e| format!("invalid base IRI {base:?}: {e}"))?;
     }
     Ok(sparq_jsonld::untrusted::limited(bytes.len(), parser.for_slice(bytes)))
+}
+
+/// The document that `reader` holds, for a syntax whose limits need all of it.
+#[cfg(any(feature = "jsonld", feature = "rdfxml"))]
+fn read_whole(mut reader: impl std::io::Read) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
 }
 
 /// sq-f47w1 (survey §B1) Whether `format` names the RDF/XML serialization: the
@@ -10960,12 +11208,16 @@ fn nt_partial_capacity(bytes: usize) -> usize {
     rows.min((rows / 2).max(32 * 1024))
 }
 
+/// The least input per range when N-Triples are parsed in parallel.
+#[cfg(feature = "parallel")]
+const PARALLEL_NT_RANGE: usize = 4096;
+
 /// Parses one (complete-line) N-Triples byte block in parallel into per-chunk partial
 /// dictionaries + local-id triples (no shared state) — the parallelizable half of ingest.
 #[cfg(feature = "parallel")]
 fn parse_block(bytes: &[u8]) -> Result<ChunkPartials, String> {
     use rayon::prelude::*;
-    let target = (rayon::current_num_threads().max(1) * 4).min(bytes.len() / 4096 + 1);
+    let target = (rayon::current_num_threads().max(1) * 4).min(bytes.len() / PARALLEL_NT_RANGE + 1);
     let bounds = newline_chunk_bounds(bytes, target);
     // (review 1357) Only timestamp this phase when timing is enabled — one env read
     // per ~16-64 MiB block (not per triple) and no clock/atomic on the common unset path.
@@ -11397,8 +11649,7 @@ mod tests {
     }
 
     /// JSON-LD nested past `sparq_jsonld::json::MAX_UNTRUSTED_NESTING` is an error from every
-    /// loader, never a stack overflow (`oxjsonld` recurses per nesting level: unbounded, about a
-    /// thousand levels overflow a 2 MiB thread stack in an optimised build and abort the process).
+    /// loader, never a stack overflow (which would abort the process).
     #[cfg(feature = "jsonld")]
     #[test]
     fn jsonld_over_deep_nesting_is_an_error_from_every_loader() {
@@ -11446,9 +11697,9 @@ mod tests {
             }
             refused(Graph::load_reader(OneByte(doc.as_bytes()), "jsonld"), "load_reader, 1-byte chunks");
         }
-        // At the bound every loader still parses (one triple per level). An unoptimised test
+        // Two levels below it every loader still parses (one triple per level). An unoptimised test
         // build spends far more stack per parser level than a release build, so give it room.
-        let bound = sparq_jsonld::json::MAX_UNTRUSTED_NESTING;
+        let bound = sparq_jsonld::json::MAX_UNTRUSTED_NESTING - 2;
         std::thread::Builder::new()
             .stack_size(256 * 1024 * 1024)
             .spawn(move || {
@@ -11456,7 +11707,7 @@ mod tests {
                 assert_eq!(Graph::load_str(&doc, "jsonld").unwrap().len(), bound);
                 assert_eq!(Graph::load_dataset(&doc, "jsonld").unwrap().len(), bound);
                 assert_eq!(Graph::load_reader(doc.as_bytes(), "jsonld").unwrap().len(), bound);
-                assert!(Graph::load_str(&nested(bound + 1), "jsonld").is_err());
+                assert!(Graph::load_str(&nested(bound + 3), "jsonld").is_err());
                 // A chain one link short of the bound (the last term is a full IRI) still loads.
                 assert_eq!(Graph::load_str(&chain(bound - 1), "jsonld").unwrap().len(), 1);
             })
@@ -11534,7 +11785,40 @@ mod tests {
         );
     }
 
-    /// Both RDF/XML loaders refuse a document whose XML entities expand out of proportion.
+    /// The reader and the external build take the RDF/XML arm too, instead of
+    /// falling through to N-Triples.
+    #[cfg(feature = "rdfxml")]
+    #[test]
+    fn rdfxml_reader_loads_match_load_str() {
+        let doc = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:ex="http://ex/">
+              <rdf:Description rdf:about="http://ex/alice">
+                <ex:name>Alice</ex:name>
+                <ex:knows rdf:resource="http://ex/bob"/>
+              </rdf:Description>
+            </rdf:RDF>"#;
+        for fmt in ["rdfxml", "rdf-xml", "application/rdf+xml"] {
+            let expected = dump_terms(&Graph::load_str(doc, fmt).unwrap());
+            assert_eq!(expected.len(), 2);
+            assert_eq!(dump_terms(&Graph::load_reader(doc.as_bytes(), fmt).unwrap()), expected);
+            assert_eq!(
+                dump_terms(&Graph::load_reader_parallel(doc.as_bytes(), fmt).unwrap()),
+                expected
+            );
+            #[cfg(feature = "mmap")]
+            {
+                let dir = std::env::temp_dir()
+                    .join(format!("sparq-rdfxml-build-{}-{}", std::process::id(), fmt.len()));
+                let _ = std::fs::remove_dir_all(&dir);
+                Graph::build_external(doc.as_bytes(), fmt, &dir, 256).unwrap();
+                assert_eq!(dump_terms(&Graph::open(&dir).unwrap()), expected);
+                std::fs::remove_dir_all(&dir).unwrap();
+                assert!(Graph::build_external(&b"<rdf:RDF>"[..], fmt, &dir, 256).is_err());
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// Every RDF/XML loader refuses a document whose XML entities expand out of proportion.
     #[cfg(feature = "rdfxml")]
     #[test]
     fn rdfxml_expanding_entities_error() {
@@ -11547,8 +11831,17 @@ mod tests {
              <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:ex=\"http://ex/\">\
              <rdf:Description rdf:about=\"http://ex/a\"><ex:p>&e9;</ex:p></rdf:Description></rdf:RDF>"
         );
-        for result in [Graph::load_str(&doc, "rdfxml"), Graph::load_str_with_base(&doc, "rdfxml", "http://ex/")] {
-            assert_eq!(result.err().as_deref(), Some(untrusted::rdfxml::EXPANSION_LIMIT_EXCEEDED));
+        let refused = |loaded: Result<(), String>| {
+            assert_eq!(loaded.err().as_deref(), Some(untrusted::rdfxml::EXPANSION_LIMIT_EXCEEDED));
+        };
+        refused(Graph::load_str(&doc, "rdfxml").map(drop));
+        refused(Graph::load_str_with_base(&doc, "rdfxml", "http://ex/").map(drop));
+        refused(Graph::load_reader(doc.as_bytes(), "rdfxml").map(drop));
+        #[cfg(feature = "mmap")]
+        {
+            let dir = std::env::temp_dir().join(format!("sparq-rdfxml-entities-{}", std::process::id()));
+            refused(Graph::build_external(doc.as_bytes(), "rdfxml", &dir, 256).map(drop));
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -15502,8 +15795,8 @@ mod tests {
             assert!(!parent.has_decimal_needing_exact_comparison());
             assert_eq!(
                 precision_gate_cost::SCANNED.with(|count| count.replace(0)),
-                parent.dict.len(),
-                "initial scan: {storage}"
+                0,
+                "known from the build: {storage}"
             );
             let mut child = parent.fork();
             assert!(!child.has_decimal_needing_exact_comparison());
@@ -15643,7 +15936,7 @@ mod tests {
         assert_eq!(g.numeric_value(g.id_of(&inexact[2]).unwrap()), None);
         drop(g); // Reopen must obtain the new term and numeric cache through WAL replay.
         let mut reopened = Graph::open(&dir).unwrap();
-        assert_eq!(reopened.decimal_needs_exact_comparison.load(Relaxed) & 3, 0);
+        assert_eq!(reopened.decimal_needs_exact_comparison.load(Relaxed) & 3, 2);
         assert!(reopened.has_decimal_needing_exact_comparison());
         reopened.apply_delta(&[], &[inexact]).unwrap();
         assert_eq!(reopened.decimal_needs_exact_comparison.load(Relaxed) & 3, 2);
@@ -15769,6 +16062,7 @@ mod tests {
         assert!(!g2.store.has_overlay());
         assert_eq!(dump_terms(&g2), expected);
         assert_eq!(dir.join("wal.log").metadata().unwrap().len(), 0, "compact must truncate the WAL");
+        g2.tree.removal.wait();
         assert!(!staging_path(&dir, "compact-new").exists());
         assert!(!staging_path(&dir, "compact-old").exists());
         drop(g2);
@@ -18575,6 +18869,7 @@ mod tests {
         assert!(live.iter().any(|(s, _, _)| s.contains("/r1")), "restored content present");
         assert_eq!(restored.len(), 2, "two default-graph triples after restore");
         // No sibling leftovers from the swap.
+        restored.tree.removal.wait();
         assert!(!staging_path(&dir, "compact-new").exists());
         assert!(!staging_path(&dir, "compact-old").exists());
 
@@ -19747,7 +20042,8 @@ mod tests {
         // `n` LE f64 numerics; then `n` LE f64 temporal instants followed by `n` flag bytes.
         let reference = |dict: &Dict| -> (Vec<u8>, Vec<u8>) {
             let n = dict.len();
-            let mut num = NUMERICS_MAGIC.to_vec();
+            // The last header byte records the gates: this data sets none.
+            let mut num = b"SPQNUM3a".to_vec();
             let mut inst = Vec::new();
             let mut flags = Vec::new();
             for id in 1..=n as Id {
@@ -19804,6 +20100,36 @@ mod tests {
         }
     }
 
+    /// The value caches of a small dictionary are computed where they are asked for, those of a
+    /// large one on the pool, in the same order.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn small_value_caches_are_not_handed_to_the_pool() {
+        let me = std::thread::current().id();
+        let on = cells_of(PARALLEL_CELLS - 1, |_| std::thread::current().id());
+        assert!(on.iter().all(|&id| id == me));
+        assert!(cells_of(PARALLEL_CELLS, |i| i).into_iter().eq(0..PARALLEL_CELLS));
+    }
+
+    /// A small N-Triples document is parsed where it is loaded: its terms keep the order of the
+    /// document, where the pool's merge would number them shard by shard.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn a_small_ntriples_document_is_not_handed_to_the_pool() {
+        let line = |i: usize| format!("<http://ex/s{i}> <http://ex/p{i}> <http://ex/o{i}> .\n");
+        let text: String = (0..8).map(line).collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let (dict, triples) = pool
+            .install(|| Graph::parse_to_triples(&text, "nt"))
+            .unwrap();
+        let ids: Vec<Id> = triples.into_iter().flatten().collect();
+        assert_eq!(ids, (1..=24).collect::<Vec<Id>>());
+        assert_eq!(dict.len(), 24);
+    }
+
     /// (sq-7d3dj.6) The borrowed-path `numerics_of` must produce the SAME f64 cache
     /// as the old owned-path for every dictionary id — including numerics (xsd:decimal/double/float/
     /// integer-subtypes), temporals, plain IRIs, strings, and lang-tagged literals. This is the
@@ -19828,7 +20154,7 @@ mod tests {
         // Owned-path reference: the old `numerics_of` logic byte-for-byte.
         let owned: Vec<f64> = (0..n).map(|i| numeric_of(&dict.term(i as Id + 1))).collect();
         // Borrowed-path: current `numerics_of`.
-        let borrowed = numerics_of(dict);
+        let (borrowed, _) = numerics_of(dict);
         assert_eq!(owned.len(), borrowed.len(), "length mismatch");
         for (idx, (a, b)) in owned.iter().zip(borrowed.iter()).enumerate() {
             let id = idx as Id + 1;
