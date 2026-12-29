@@ -1,0 +1,14 @@
+{
+ "pr": 7951,
+ "sha": "dc8b9678b339018fe29d46fecce0dde3b44df22b",
+ "title": "ci: merge green Dependabot pull requests by themselves",
+ "message": "Each drain of the merge queue also looks at the open Dependabot pull\nrequests and adds those that may merge without a person. They come after\neverything a thread queued, at most one Cargo update per drain.\nci/dependabot-hold.toml names what needs a person, and those packages and\nactions get Dependabot groups of their own. A new version is proposed a\nweek after its release. docs-quality checks the audit records, licences\nand sources when the Rust dependencies change.\n",
+ "thread": "cmsg_013ZakhZjfHXV6BnBpD3Dh8pW5T4rmUuSsJYgZSsyor8Tm",
+ "joined": "2026-12-29T22:21:53.500136+00:00",
+ "hold_from": "2026-12-29T22:21:53.500136+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
