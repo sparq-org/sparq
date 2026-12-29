@@ -1,0 +1,14 @@
+{
+ "pr": 7972,
+ "sha": "a4977b5ce50cfed02a6f667cc10853979ebdcfc6",
+ "title": "fix(ci): name the supplier of the VBS enclave packages in the SBOM",
+ "message": "Three enclave packages had no supplier in the SBOM, which fails the\nsupply-chain check. A test now reads the members of the workspaces\noutside the root one, and runs on the pull request that adds one.\n",
+ "thread": "cmsg_013ZakhZjfHXV6BnBpD3Dh8pW5T4rmUuSsJYgZSsyor8Tm",
+ "joined": "2026-12-29T23:33:05.964723+00:00",
+ "hold_from": "2026-12-29T23:33:05.964723+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
