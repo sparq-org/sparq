@@ -738,6 +738,11 @@ jobs:
       - name: Headless wasm tests (wasm-pack test --node, explain-json feature)
         working-directory: crates/sparq-wasm
         run: wasm-pack test --node --features explain-json
+      # The other opt-in bindings (canon, forms, regex, scs, serialize-rdf, bytes-ingest) in one
+      # combined state: each has tests in crates/sparq-wasm/tests/web.rs that no other step runs.
+      - name: Headless wasm tests (wasm-pack test --node, all features)
+        working-directory: crates/sparq-wasm
+        run: wasm-pack test --node --all-features
       # sq-nzcb (W-rsp): drive the REAL #[wasm_bindgen] Rsp exports
       # (crates/sparq-rsp-wasm/tests/web.rs) in a genuine wasm runtime — windowed continuous
       # SELECT + SPARQL-1.1-JSON serialisation across the JS boundary, which `cargo build
@@ -1652,8 +1657,10 @@ jobs:
     # the pinned suite, runs the runner with --nocapture, and re-checks the printed
     # `ODRL suite scenarios pass N / fail M / not-implemented K (floor F)` line as
     # the same belt-and-braces `>= floor` gate the other ratchet jobs use. The
-    # runner's own `assert!(pass >= ODRL_SUITE_FLOOR)` is the primary gate. The
-    # rest is a documented not-implemented bucket that never fails the gate. Never
+    # runner's own `assert!(pass >= ODRL_SUITE_FLOOR)` is the primary gate. The one
+    # case short of the suite is a documented divergence (a duty nobody has reported
+    # on) that never fails the gate; the runner also requires all 68 under the opt-in
+    # DutyMode::UnlessViolated. Never
     # lower the ratchet (raise ODRL_SUITE_FLOOR as the fragment grows).
     name: SolidLab ODRL conformance (ratcheted pass count)
     runs-on: ubuntu-latest
@@ -3180,19 +3187,9 @@ jobs:
           path: target/coverage/coverage-summary.json
 
   unsafe-register:
-    # sq-toze.6 / cert gap GX-5: GATING `unsafe`-count RATCHET. This is the
-    # promotion the `geiger` job's own comment anticipated ("Promote to a gate later
-    # only with a checked-in unsafe-count ratchet"). It counts the first-party `unsafe`
-    # sites per crate (a hermetic, build-free source scan that strips comments/strings)
-    # and FAILS if any crate rose above its committed snapshot in bench/unsafe-snapshot.json
-    # without a corresponding compliance/memsafety/unsafe-register.md update + re-seed.
-    # The site check also rejects stale site names, missing rows and duplicates,
-    # including changes that leave per-crate counts unchanged.
-    # Unlike `geiger` this is a hard gate (no continue-on-error). No cargo
-    # build / cargo-geiger needed: geiger cannot run the virtual workspace manifest and
-    # is too heavy/flaky for a gating lane (hence its `|| true`); the deterministic
-    # scan is what we actually ratchet. Python-only ⇒ seconds, no toolchain.
-    name: unsafe-register (count ratchet)
+    # The register supplies per-crate ceilings. Match every first-party site to
+    # exactly one row, including when a replacement leaves the count unchanged.
+    name: unsafe-register (site correspondence)
     runs-on: ubuntu-latest
     concurrency:
       group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-unsafe-register', github.run_id) }}
@@ -3201,32 +3198,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Self-test the unsafe register verifier
         run: python3 scripts/unsafe-gate.py --self-test
-      - name: Match every register row to a live unsafe site
-        run: python3 scripts/unsafe-gate.py --verify-register
-      - name: Ratchet first-party unsafe count against the snapshot
-        # Fails CI if a crate's live `unsafe` count exceeds bench/unsafe-snapshot.json.
-        # The fix is always: add a row to compliance/memsafety/unsafe-register.md + a
-        # `// SAFETY:` comment in source, then `scripts/unsafe-gate.py --seed`.
+      - name: Match unsafe sites to register rows and report counts
         run: python3 scripts/unsafe-gate.py --check
 
   geiger:
-    # sq-emay: INFORMATIONAL `unsafe`-usage report (cargo-geiger). Pure
-    # visibility — surfaces the ~40 unsafe sites concentrated in sparq-core (mmap, the
-    # zero-copy dictionary, SIMD) so a PR that ADDS unsafe is visible in the run summary
-    # without blocking. Non-gating by design: every step is `continue-on-error: true`
-    # (cargo-geiger fails the run on some dependency-graph shapes, and we never want this
-    # report to break CI).
-    #
-    # sq-4plh: the "promote to a gate later only with a checked-in unsafe-count
-    # ratchet (mirroring the coverage/conformance idiom)" follow-up this comment used to
-    # anticipate IS NOW DONE — see the `unsafe-register (count ratchet)` job above
-    # (sq-toze.6 / cert gap GX-5, PR #217): it ratchets the first-party `unsafe` count per
-    # crate against the checked-in floor in `bench/unsafe-snapshot.json` (the
-    # `bench/coverage-floor.json` analogue) and FAILS a PR that adds an unsafe site without
-    # a `compliance/memsafety/unsafe-register.md` row + re-seed. That job — not this one —
-    # is the gate; this `geiger` job stays informational (cargo-geiger is too heavy/flaky
-    # for a per-PR gating lane), so the two are complementary: GATE via the source-scan
-    # ratchet, VISIBILITY via cargo-geiger.
+    # cargo-geiger provides extra visibility into sparq-core and its dependencies.
+    # The build-free unsafe-register job above gates first-party sites.
     name: unsafe report (cargo-geiger, informational)
     runs-on: ubuntu-latest
     concurrency:

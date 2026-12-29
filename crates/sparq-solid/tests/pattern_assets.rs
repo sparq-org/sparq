@@ -746,6 +746,33 @@ fn a_rule_on_a_collection_covers_the_pattern_assets_in_it() {
     assert_eq!(rows(&store, &s), 5);
 }
 
+/// A membership nobody recorded is unknown, so a prohibition on a party collection hides the
+/// pattern from every agent, and one that excludes the collection spares its recorded members.
+#[test]
+fn a_rule_on_a_party_collection_covers_a_pattern_asset() {
+    let s = session(Some(ALICE), None);
+    let mut store = pod(false, true);
+    let doc = phones()
+        + "<urn:team> a odrl:PartyCollection .\n\
+           <urn:p> a odrl:Set ; odrl:prohibition [ odrl:action odrl:read ; "
+        + &format!("odrl:target <{PHONES}> ; odrl:assignee <urn:team> ] .");
+    store.attach_odrl_policy_graph(&document(&doc)).unwrap();
+    assert_eq!(rows(&store, &s), 3);
+
+    let mut store = pod(false, true);
+    let doc = phones()
+        + "<urn:team> a odrl:PartyCollection .\n\
+           <urn:p> a odrl:Set ; odrl:prohibition [ odrl:action odrl:read ; "
+        + &format!(
+            "odrl:target <{PHONES}> ; odrl:constraint [ odrl:leftOperand odrl:recipient ; \
+             odrl:operator odrl:isNoneOf ; odrl:rightOperand <urn:team> ] ] ."
+        );
+    store.attach_odrl_policy_graph(&document(&doc)).unwrap();
+    assert_eq!(rows(&store, &s), 3);
+    store.add_odrl_party_membership(ALICE, "urn:team").unwrap();
+    assert_eq!(rows(&store, &s), 5);
+}
+
 /// Nothing of a refused document takes effect, and what was attached before stays.
 #[test]
 fn a_refused_document_attaches_nothing() {

@@ -104,29 +104,36 @@ pub(crate) fn check(
                 {
                     return Err(Rejection::ResultForm);
                 }
-                let inner = if exact {
-                    // An exact slice can return fewer rows than its limit.
-                    let mut inner = pattern;
-                    while let G::Distinct { inner: a }
-                    | G::Reduced { inner: a }
-                    | G::Slice { inner: a, .. } = inner
-                    {
-                        inner = a;
-                    }
-                    inner
-                } else {
-                    let pattern = match pattern {
-                        G::Slice {
-                            inner,
-                            length: Some(n),
-                            ..
-                        } if extended && *n == rows.len() => inner.as_ref(),
-                        other => other,
+                // Authenticated matches fill the limit or refuse.
+                if extended
+                    && matches!(pattern, G::Slice { length, .. } if *length != Some(rows.len()))
+                {
+                    return Err(Rejection::ResultForm);
+                }
+                // The circuit numbers blanks before its public sort. The ordered
+                // and typed matches keep the row sequence of their proofs.
+                let own_form = [
+                    sparq_zk_query::request::METHOD,
+                    sparq_zkrdf::matches_iri(),
+                    sparq_zkrdf::typed_matches_iri(),
+                ];
+                if !own_form.contains(&method.iri) {
+                    // The exact method declares its own ORDER BY sequence.
+                    let check = if exact {
+                        auth::check_select_with_method_order
+                    } else {
+                        auth::check_select
                     };
-                    match pattern {
-                        G::Distinct { inner } => inner.as_ref(),
-                        _ => pattern,
-                    }
+                    check(&query, variables, rows).map_err(|_| Rejection::ResultForm)?;
+                    return Ok(patterns);
+                }
+                let inner = match pattern {
+                    G::Slice { inner, .. } if extended => inner.as_ref(),
+                    _ => pattern,
+                };
+                let inner = match inner {
+                    G::Distinct { inner } => inner.as_ref(),
+                    _ => inner,
                 };
                 let G::Project {
                     variables: expected,
@@ -141,9 +148,9 @@ pub(crate) fn check(
                     .eq(variables.iter().map(String::as_str))
                     || rows.iter().any(|row| {
                         row.len() != variables.len()
-                            || row.iter().flatten().any(|s| match s.parse::<Term>() {
-                                Ok(Term::Triple(_)) | Err(_) => true,
-                                Ok(t) => t.to_string() != *s,
+                            || row.iter().flatten().any(|s| {
+                                s.trim_start().starts_with("<<")
+                                    || !s.parse::<Term>().is_ok_and(|t| t.to_string() == *s)
                             })
                     })
                 {
