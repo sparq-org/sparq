@@ -243,7 +243,7 @@ class Plan(unittest.TestCase):
             "vendor/spargebra/src/lib.rs", "clippy.toml", ".clippy.toml",
             ".github/workflows/ci-fast.yml", ".github/workflows/ci-main.yml",
             "scripts/ci_fast_scope.py", "scripts/ci_select.py",
-            "scripts/ci_audit_inputs.py", "ci/path-ownership.toml",
+            "scripts/ci_audit_inputs.py", "scripts/workspace_members.py", "ci/path-ownership.toml",
             "scripts/check-exact-tests.py",
             ".config/nextest.toml", "scripts/fetch-conformance.sh",
             "scripts/lib/fetch-retry.sh", "scripts/ci-free-disk.sh",
