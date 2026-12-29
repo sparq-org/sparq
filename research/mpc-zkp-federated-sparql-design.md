@@ -136,7 +136,8 @@ gate.
 | IT-MAC gate verification, batched check, checked comparison, threshold disclosure and equality join (trusted-dealer model) | **DONE** | `shamir::MacSession`, `auth_compare.rs`, `auth_disclose.rs`, `auth_join.rs` |
 | Full IT-MAC malicious-with-abort (registry wiring, no trusted dealer) | **DESIGNED** | `mpc-malicious-security-design.md`; `sq-km34.*` OPEN; dealer: `sq-yyro` |
 | Verified shuffle, needed once no trusted dealer shuffles | **OPEN** | no design yet |
-| ORQ-style O(n log n) sort-merge / linear circuit-PSI join | **DESIGNED** | beads `sq-ujz8` / `sq-t21` / `sq-h99` OPEN |
+| Sort-merge join on shared tables (unique-key inner and outer, semi, anti, COUNT/SUM) | **BUILT** | `sort_merge_join.rs` |
+| Many-to-many sort-merge / linear circuit-PSI join | **DESIGNED** | beads `sq-ujz8` / `sq-t21` / `sq-h99` OPEN |
 | **Collaborative ZK proof over secret-shared witness (`prove`/`verify`)** | **STUB** | `proof.rs` returns `MpcError::NotYetImplemented` — verified |
 
 The pipeline driver (`pipeline.rs::run_federated`) composes holder → share → join →
@@ -323,9 +324,9 @@ is the value. Each is opt-in, touches neither the lean core nor the audit postur
 3. **`sq-km34.*`** *(OPEN, P2, no ZK gate)* — finish honest-majority IT-MAC malicious-with-abort
    (the registry wiring and the AXIS-1 bench lift; gate verification, the batched check,
    comparison, threshold disclosure and the equality join are built). Internally actionable now.
-4. **`sq-ujz8` / `sq-t21` / `sq-h99`** *(OPEN)* — replace the all-pairs hidden join with the
-   ORQ-style O(n log n) sort-merge / linear circuit-PSI join; differentially tested against the
-   all-pairs oracle. Internally actionable now.
+4. **`sq-ujz8` / `sq-t21` / `sq-h99`** *(OPEN)* — replace the rest of the all-pairs hidden join:
+   many-to-many output by sort-merge, or a linear circuit-PSI join. The unique-key (inner and
+   outer), semi, anti and COUNT/SUM forms are built (`sort_merge_join.rs`). Internally actionable now.
 5. **`sq-dt5hv`** *(OPEN)* — `secprop` property-admissibility pre-check in `sparq-trust::admit.rs`
    consuming the vendored `sec-prop:`/`sig-impl:` graphs. Wires the maintainer's ontology into the
    admission path.

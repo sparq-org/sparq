@@ -636,34 +636,30 @@ fn compiler_agreement_for_every_passing_plan() {
         !programs.is_empty(),
         "compiler ratchet has no passing plans"
     );
-    let mut compared = std::collections::BTreeMap::new();
-    for (hash, plan) in &programs {
+    let compare = |plan: &sparq_zk_query::plan::Plan| {
         let package = sparq_zk_query::codegen::generate_operator_fixture(plan).unwrap();
         let workspace = Workspace::new(&package);
         let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
         let artifact = driver.compile().unwrap();
         let cache = workspace.0.join("wasm-cache");
-        let check = |key: &std::path::Path| {
-            let output = support::live_tool(&gate, "node")
-                .arg(root().join("zk/noir-query/compiler-agreement/check.mjs"))
-                .arg(workspace.0.join(&package.name))
-                .arg(&artifact)
-                .arg(key)
-                .arg(&cache)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
-        // Every passing plan, XPath plans included, needs bytecode and key agreement.
-        check(std::path::Path::new("--compile-only"));
         let key_file = workspace.0.join("agreement.vk");
         std::fs::write(&key_file, driver.canonical_vk(&workspace.0).unwrap()).unwrap();
-        check(&key_file);
+        // Every passing plan, XPath plans included, needs bytecode and key agreement.
+        // One call checks both: the ABI and bytecode first, then the key.
+        let output = support::live_tool(&gate, "node")
+            .arg(root().join("zk/noir-query/compiler-agreement/check.mjs"))
+            .arg(workspace.0.join(&package.name))
+            .arg(&artifact)
+            .arg(&key_file)
+            .arg(&cache)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         let record: Value =
             serde_json::from_slice(&std::fs::read(cache.join("compiler-agreement.json")).unwrap())
                 .unwrap();
@@ -678,12 +674,27 @@ fn compiler_agreement_for_every_passing_plan() {
             .collect::<String>();
         assert_eq!(record["native_artifact_digest"], digest);
         eprintln!("Compiler agreement {}: {record}", package.name);
-        assert!(compared.insert(*hash, record).is_none());
-    }
-    assert_eq!(
-        compared.keys().collect::<Vec<_>>(),
-        programs.keys().collect::<Vec<_>>()
-    );
+    };
+    let compared = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let queue = std::sync::Mutex::new(programs.iter());
+    let next = || queue.lock().unwrap().next();
+    let check = |(hash, plan): (&[u8; 32], &sparq_zk_query::plan::Plan)| {
+        compare(plan);
+        assert!(compared.lock().unwrap().insert(*hash));
+    };
+    // The first program runs alone: it fills the WebAssembly backend's CRS directory,
+    // which that backend writes without a lock. The others are independent.
+    check(next().unwrap());
+    std::thread::scope(|scope| {
+        for _ in 0..std::thread::available_parallelism().unwrap().get() {
+            scope.spawn(|| {
+                while let Some(program) = next() {
+                    check(program);
+                }
+            });
+        }
+    });
+    assert!(compared.into_inner().unwrap().iter().eq(programs.keys()));
     support::complete(gate);
 }
 
