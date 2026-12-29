@@ -13446,11 +13446,11 @@ mod slow_update_tests {
         };
 
         let mut working = applier.fork(&base).unwrap();
-        applier.apply(&mut working, &insert(1)).unwrap();
-        applier.apply(&mut working, &"nonsense".to_owned()).unwrap_err();
+        applier.apply(&mut working, &WriteOp::Sparql(insert(1))).unwrap();
+        applier.apply(&mut working, &WriteOp::Sparql("nonsense".to_owned())).unwrap_err();
         assert_eq!(recorded(), "sparq_slow_queries_total 1", "the failed one");
         let mut working = applier.fork(&base).unwrap();
-        applier.apply(&mut working, &insert(1)).unwrap();
+        applier.apply(&mut working, &WriteOp::Sparql(insert(1))).unwrap();
         applier.apply(&mut working, &insert(3)).unwrap();
         applier.seal(working).unwrap();
         assert_eq!(recorded(), "sparq_slow_queries_total 3");

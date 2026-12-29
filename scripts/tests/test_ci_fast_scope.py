@@ -197,6 +197,7 @@ class Plan(unittest.TestCase):
             "crates/sparq-query-protocol/src/lib.rs", "crates/sparq-mpc/src/lib.rs",
             "crates/sparq-hdt/src/lib.rs", "crates/sparq-parse/src/lib.rs",
             "crates/sparq-jsonld/src/lib.rs", "crates/sparq-shaclc/src/lib.rs",
+            "crates/sparq-n3-patch/src/lib.rs",
             "crates/sparq-terse/src/lib.rs", "crates/sparq-http3/src/lib.rs",
             "crates/sparq-fedclient/src/lib.rs", "crates/sparq-serve/src/lib.rs",
             "crates/sparq-engine-service/src/service.rs",
