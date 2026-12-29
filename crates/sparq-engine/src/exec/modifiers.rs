@@ -451,7 +451,7 @@ pub(super) fn cmp_sort_num(graph: &Graph, fa: f64, ia: Id, fb: f64, ib: Id) -> O
 /// f64's finite range collapsed onto ±INF) bounds every finite exact value directly.
 /// sq-wjl8i
 #[cold]
-pub(super) fn cmp_exact_lex_f64(lex: &str, f: f64) -> Ordering {
+pub(crate) fn cmp_exact_lex_f64(lex: &str, f: f64) -> Ordering {
     if f == f64::INFINITY {
         return Ordering::Less;
     }
@@ -747,6 +747,63 @@ pub(super) fn reorder_rows<K>(b: &mut Bindings, keyed: Vec<(K, usize)>) {
     b.sorted_by = None;
 }
 
+fn compile_order(
+    exprs: &[OrderExpression],
+    b: &Bindings,
+    local: &LocalVocab,
+) -> Vec<(bool, CompiledExpr)> {
+    exprs
+        .iter()
+        .map(|oe| match oe {
+            OrderExpression::Asc(e) => (false, compile_expr(e, b, local)),
+            OrderExpression::Desc(e) => (true, compile_expr(e, b, local)),
+        })
+        .collect()
+}
+
+/// Keep the original term for both ORDER BY and extrema.
+pub(super) fn canonical_sort_term(v: Value) -> Option<Term> {
+    match v {
+        Value::Term(term) => Some(term),
+        other => value_as_term(&other),
+    }
+}
+
+/// Evaluate keys before projection, retaining only the projected cells for ties.
+pub(super) fn order_canonical(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &mut Bindings,
+    exprs: &[OrderExpression],
+    projection: &[Variable],
+) -> Result<(), String> {
+    let compiled = compile_order(exprs, b, local);
+    let keys: Vec<_> = compiled.iter().enumerate().map(|(i, (desc, _))| (i, *desc)).collect();
+    let columns: Vec<_> = projection.iter().map(|v| b.col(v)).collect();
+    let mut keyed = Vec::with_capacity(b.rows.len());
+    for (i, row) in b.rows.iter().enumerate() {
+        if i % 1024 == 0 {
+            budget::check(0)?;
+        }
+        let _row = RowIndex::enter(i);
+        let mut cells = Vec::with_capacity(keys.len() + columns.len());
+        for (_, expr) in &compiled {
+            cells.push(canonical_sort_term(eval_compiled(graph, local, b, row, expr)?));
+        }
+        cells.extend(columns.iter().map(|c| c.and_then(|j| term_of(graph, local, row[j]))));
+        keyed.push((cells, i));
+    }
+    budget::check(0)?;
+    keyed.sort_by(|(a, _), (b, _)| {
+        crate::canonical::key_order(a, b, &keys).then_with(|| {
+            crate::canonical::row_order(&a[keys.len()..], &b[keys.len()..], None)
+        })
+    });
+    budget::check(0)?;
+    reorder_rows(b, keyed);
+    Ok(())
+}
+
 /// Sort or bounded-select the bindings according to `exprs`.
 ///
 /// When `row_budget` is `Some(k)` AND `k < b.rows.len()`, uses bounded selection
@@ -768,14 +825,7 @@ pub(super) fn order_bindings(
     exprs: &[OrderExpression],
     row_budget: Option<usize>,
 ) -> Result<(), String> {
-    // Pre-resolve Variable → column index once for each ORDER expression. sq-7d3dj.4.
-    let compiled_order: Vec<(bool, CompiledExpr)> = exprs
-        .iter()
-        .map(|oe| match oe {
-            OrderExpression::Asc(e) => (false, compile_expr(e, b, local)),
-            OrderExpression::Desc(e) => (true, compile_expr(e, b, local)),
-        })
-        .collect();
+    let compiled_order = compile_order(exprs, b, local);
 
     if row_budget == Some(0) {
         b.rows.clear();

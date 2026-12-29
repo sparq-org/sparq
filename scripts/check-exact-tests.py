@@ -102,6 +102,10 @@ prover::map::tests::checks_every_row_including_repeated_forms
 prover::tests::fresh_blinding_and_wrong_witness
 tests::e2e
 tests::checks::checked_exchange
+plan::eval::registry::tests::page_words_are_the_signed_ones
+pq::credential::tests::tree_openings_are_exact
+tests::registry::registry_proofs_verify_and_bind_everything
+tests::registry::registry_presentation_service
 oversized_setup_reports_the_size_before_refusing_admission_and_generation
 """.split()
 

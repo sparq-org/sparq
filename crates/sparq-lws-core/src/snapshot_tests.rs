@@ -512,10 +512,17 @@ async fn drain_waits_for_a_snapshot_in_progress_and_refuses_later_ones() {
     );
     drain.ready(|| None);
 
-    let progress = take(app.clone());
-    tokio::pin!(progress);
-    // The first poll queues the job on the index actor.
-    assert!(futures_util::poll!(&mut progress).is_pending());
+    // The first poll queues the job on the index actor. On a busy machine the actor can finish
+    // it before that poll returns, and then another one has to be in progress.
+    let mut finished = Vec::new();
+    let mut progress = loop {
+        let mut snapshot = Box::pin(take(app.clone()));
+        match futures_util::poll!(&mut snapshot) {
+            std::task::Poll::Pending => break snapshot,
+            std::task::Poll::Ready(id) => finished.push(id),
+        }
+        assert!(finished.len() < 100, "no snapshot was ever in progress");
+    };
     let snapshots = dir.0.join("snapshots");
     let checkpoint = async {
         let published = fs::read_dir(&snapshots)?.all(|entry| {
@@ -556,9 +563,10 @@ async fn drain_waits_for_a_snapshot_in_progress_and_refuses_later_ones() {
         &mut progress
     );
     run.unwrap();
-    let names: Vec<_> = fs::read_dir(&snapshots)
+    let names: std::collections::BTreeSet<_> = fs::read_dir(&snapshots)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
-    assert_eq!(names, [id]);
+    finished.push(id);
+    assert_eq!(names, finished.into_iter().collect());
 }

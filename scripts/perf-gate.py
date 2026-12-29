@@ -59,19 +59,17 @@
 #     NEVER block a merge on its own. See the next block for WHY.
 # is_timing(cfg) / is_deterministic(cfg) below are the single source of truth for this split.
 #
-# WHY TIMING IS ADVISORY — shared-runner wall-clock variance exceeds any useful band  (sq-perf)
-# --------------------------------------------------------------------------------------------
-# parse_ns_per_byte FLAPPED the merge train REPEATEDLY despite a wide 12% band AND a best-of-5 re-measure
-# AND a median-floor correction, because shared GitHub-runner wall-clock variance EXCEEDS any band tight
-# enough to be useful. The published series ranges ~3.85–5.43 (min 3.854, max 5.435 over 80 points = a
-# ~41% spread). Timeline: it tripped on main (5.743 vs floor 4.895, +17%); PR #133 "fixed" it by raising
-# the floor to the series median 4.9721 (band +12% = 5.5688); it then FLAPPED AGAIN on unrelated PRs —
-# e.g. #130, an MPC-only change that touches ZERO parsing code and cannot affect parse perf. A gate that
-# flaps on noise is WORSE than no gate: it blocks legitimately-green PRs and trains everyone to ignore it.
-# So a TIMING regression is now demoted to a loud `WARNING (advisory, non-blocking)` and DOES NOT fail the
-# gate. We are removing the false-positive MERGE-BLOCK, not the VISIBILITY: the metric is still measured,
-# still warned-on, and still tracked/published on the dashboard for human review. The DETERMINISTIC
-# byte-counts (which are integer-exact and runner-immune) remain HARD-gated exactly as before.
+# WHY PARSE TIMING STAYS ADVISORY (sq-perf, #3336)
+# ------------------------------------------------
+# The dashboard keeps 20 runs. To recover the full series, walk the first-parent history of
+# origin/benchmark-data through b478cfdab for dev/bench/data.js. Take the last "sparq engine"
+# entry in each snapshot with parse_ns_per_byte, deduplicate by (date, commit.id) and sort by date.
+# Use bench-thresholds.py's adjacent_rel_changes and summarize on this metric alone. Skip pairs
+# with the same commit. Interpolate p95 at 0.95 * (n - 1) in the sorted abs(new - old) / old.
+# Across 1,306 readings (1,304 pairs), the median change was 3.38% and p95 was 40.00%.
+# The tip alone had 19 pairs, median 11.76% and p95 55.45%. These runs mix code changes
+# with runner variation. They do not justify tightening the 12% advisory band. That band
+# compares a reading to the committed floor, so these swings are not counts of gate warnings.
 #
 # BEST-OF-N RE-MEASURE (timing metrics only) — `--remeasure-cmd` + `--remeasure-k`  (sq-dzfu)
 # ------------------------------------------------------------------------------------------
@@ -860,7 +858,7 @@ def self_test():
 
     for name, band in RESOURCE_RATCHETS.items():
         cfg = {name: {"floor": 120, "threshold": band, "mode": "auto"}}
-        rc, output = _run_main(cfg, {name: 122})
+        rc, output = _run_main(cfg, {name: 123})  # outside every band above
         assert rc == 2 and f"{name} [DETERMINISTIC]" in output, output
         rc, output = _run_main(cfg, {name: 0})
         assert rc == 1 and "positive integer" in output, output

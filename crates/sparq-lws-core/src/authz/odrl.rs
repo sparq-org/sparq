@@ -1,7 +1,7 @@
 // AUTHORED-BY Claude Sonnet 4.6
 //! The OPT-IN ODRL policy gate seam on the read/query path (`odrl-authz`, sq-elg47).
 //!
-//! `tests/odrl_query_enforcement.rs` pinned the graph-granularity enforcement contract with an
+//! `tests/suite/odrl_query_enforcement.rs` pinned the graph-granularity enforcement contract with an
 //! honest scope note: this crate had NO reach to the ODRL bridge — its only shipped decide surface
 //! was the WAC authorizer ([`super::wac`]), while the ODRL estate (`sparq-policy`,
 //! `sparq-solid`'s odrl-bridge, `sparq-server`'s `/authz/*` lane) lived elsewhere. This module is

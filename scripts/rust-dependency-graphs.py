@@ -64,8 +64,8 @@ NATIVE_COMPOSITION = Path("zk/native-composition/Cargo.toml")
 ACTIONS = ("deny-integrity", "deny-advisories", "watch-advisories", "fetch", "vet", "sbom", "sbom-paths", "patch-policy", "locks")
 SDK_PATCHES = {
     "ark-crypto-primitives": "0.5.0", "ark-relations": "0.5.1",
-    "risc0-build": "3.0.6", "risc0-zkos-v1compat": "2.2.3",
-    "risc0-zkvm": "3.0.6", "rzup": "0.5.2",
+    "risc0-build": "3.0.8", "risc0-zkos-v1compat": "2.2.3",
+    "risc0-zkvm": "3.2.0", "rzup": "0.6.1",
 }
 
 

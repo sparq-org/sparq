@@ -154,7 +154,7 @@ pub(super) fn columnar_filter(
     }
 
     // I3: budget armed ⇒ decline (fallback rule — debit schedule is not uniform-per-row).
-    if budget::active() {
+    if budget::active() || budget::canonical_answers() {
         vec_dispatch::record_decline();
         return Ok(None);
     }
@@ -304,7 +304,7 @@ pub(super) fn columnar_aggregate(
     }
 
     // I3: budget armed ⇒ decline (same fallback rule as columnar_filter).
-    if budget::active() {
+    if budget::active() || budget::canonical_answers() {
         vec_dispatch::record_decline();
         return None;
     }
@@ -516,7 +516,7 @@ pub(super) fn apply_filter_scalar(graph: &Graph, local: &LocalVocab, b: &mut Bin
     #[cfg(feature = "id-filter-fastpath")]
     {
         let cols = IDFAST_NONLIT_COLS.with(|cols| std::mem::take(&mut *cols.borrow_mut()));
-        if !cols.is_empty() {
+        if !cols.is_empty() && !budget::canonical_answers() {
             idfast_rewrite(&mut compiled, &cols);
         }
     }

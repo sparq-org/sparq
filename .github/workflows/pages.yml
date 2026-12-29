@@ -60,23 +60,15 @@ name: pages
 
 on:
   push:
-    # sq-gdhy — rebuild on TWO sources so the paper factory's live numbers
-    # stay current. (1) `main`: the site source itself changes (pages, papers, the
-    # COMMITTED site/src/data/benchmarks.generated.json). (2) `benchmark-data`: bench.yml
-    # pushes a fresh benchmark point THERE (not to main), and the paper/showcase numbers
-    # are synced FROM that branch at build time (site/scripts/sync-benchmarks.mjs reads
-    # origin/benchmark-data:dev/bench/data.js). Before this, a new benchmark point only
-    # reached the published papers on the NEXT unrelated main push — the data-branch
-    # change alone did not re-publish. A benchmark-data-triggered run still builds the
-    # `main` site source (the benchmark-data branch is an orphan dashboard branch with no
-    # site/), so it rebuilds main's site against the freshly-pushed data.
+    # post-merge.yml rebuilds the site from main, including every paper's bound sources.
+    # A benchmark-data push also rebuilds main to refresh the separate benchmark
+    # widgets via sync-benchmarks.mjs. The paper evidence comes from main in both cases.
     #
     # NO double-fire: bench.yml writes benchmark-data in TWO separate pushes — (a) the
     # github-action-benchmark data.js push (the one carrying the new numbers; NO [skip ci],
     # so it triggers this rebuild) and (b) the "Seed Pages dashboard" push, whose commit
     # message carries [skip ci] (so it never re-triggers). The `concurrency: pages` group
     # below already serialises any overlapping main+benchmark-data runs into one live deploy.
-    # For (1), post-merge.yml starts this workflow on main (ci/post-merge.toml).
     branches: [benchmark-data]
   workflow_dispatch:
 
@@ -94,8 +86,6 @@ concurrency:
 jobs:
   build:
     # Gate the publish to the two first-party branches CI writes (PRs build nothing here).
-    # sq-gdhy — `benchmark-data` joins `main` so a fresh benchmark point
-    # re-publishes the paper factory; both are CI-written branches, never PR refs.
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/benchmark-data'
     runs-on: ubuntu-latest
     concurrency:
@@ -148,6 +138,10 @@ jobs:
         uses: ./.github/actions/wasm-bundle
         with:
           bundle: text
+      - name: Provide the GUI forms wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: forms
 
       # Build the federated query planner bundle (crates/sparq-fedplan-wasm) that the federation
       # demo on /capabilities loads when it opens. Handled like the W-text bundle above.

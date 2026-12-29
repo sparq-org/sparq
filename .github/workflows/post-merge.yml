@@ -1,10 +1,6 @@
-# post-merge — starts the suites that run on main after merges.
-#
-# A merge starts this short workflow and not the suites. scripts/post_merge_batch.py reads
-# ci/post-merge.toml and starts, on main's newest commit, each suite whose inputs changed since
-# the commit it last ran on, and not more often than the table says. One run of a suite so
-# covers several merges. The hourly run, which GitHub may start late or skip,
-# starts what was not due yet at the last merge.
+# Each run shares one runner across starts, alerts and retries. The hourly
+# run catches work that was not due yet at the last merge.
+# ci/post-merge.toml lets a suite cover several merges in one run.
 #
 # Start every suite that has not run on main's newest commit, whatever changed. This leaves out
 # the daily checks that no release needs:
@@ -27,29 +23,29 @@ on:
 permissions:
   contents: read
 
-# The newest waiting run is enough: each one looks at everything since the suites last ran. But
-# the next merge must not replace a waiting hourly run, which also records the failures, or a
-# waiting request for every suite. So each has its own group.
+# The newest push covers everything since each suite last ran. Keep the hourly
+# failure check and requests for every suite safe from replacement by pushes.
 concurrency:
   group: post-merge-${{ github.ref }}-${{ github.event_name }}-${{ inputs.all && 'all' || 'due' }}
   cancel-in-progress: false
 
 jobs:
   start:
-    name: start the suites that are due
+    name: start suites, update issues and retry unstarted jobs
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    # One at a time, so that no two of them start the same suite.
+    # Serialize starts across groups so a suite cannot be dispatched twice.
     concurrency:
       group: post-merge-start-${{ github.ref }}
       queue: max
     permissions:
-      contents: read # main's history and the release tags
-      actions: write # read each suite's runs, and start it
-      checks: read # the jobs' error annotations: only they tell a time limit from a replaced run
+      contents: read # main's history and release tags
+      actions: write # start suites and retry jobs
+      checks: read # distinguish timeouts from replaced runs
+      issues: write # update each workflow's issue
+      pull-requests: read # verify the head before retrying
     steps:
-      # The full history, without file contents outside these folders.
+      # Compare each suite with its last run on main.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
@@ -59,60 +55,22 @@ jobs:
             scripts
           persist-credentials: false
       - name: Start the suites that are due
+        timeout-minutes: 15
         env:
           GH_TOKEN: ${{ github.token }}
           ALL: ${{ inputs.all && 'yes' || '' }}
         run: python3 scripts/post_merge_batch.py ${ALL:+--all}
 
-  # nightly-alerts.yml does not start when a suite that this workflow's token started has finished.
-  # This job records those, also after a merge, because GitHub's hourly clock can stay away for long.
-  alerts:
-    name: record the failures no alert has recorded
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    # One at a time, so that no two open the same issue. A newer one may replace one that waits.
-    concurrency:
-      group: post-merge-alerts-${{ github.ref }}
-      cancel-in-progress: false
-    permissions:
-      contents: read # the script
-      actions: read # the runs and their jobs
-      checks: read # the jobs' error annotations
-      issues: write # the suites' issues
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          sparse-checkout: |
-            ci
-            scripts
-          persist-credentials: false
-      - name: Open or update the suites' issues
+      # Run both steps after failures and keep the job red.
+      - name: Update issues for watched workflows
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/nightly_alert.py --catch-up
-
-  retry:
-    name: retry jobs no runner accepted
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    # Also after a merge, because the hourly clock is late or absent. One at a time, and a newer
-    # one does the work of one that waits.
-    concurrency:
-      group: post-merge-retry-${{ github.ref }}
-      cancel-in-progress: false
-    permissions:
-      contents: read # script and tags
-      actions: write # list runs and retry failed jobs
-      checks: read # failure annotations
-      pull-requests: read # current heads of open pull requests
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          sparse-checkout: scripts
-          persist-credentials: false
       - name: Retry jobs no runner accepted
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/retry_unstarted.py
