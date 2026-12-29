@@ -11,7 +11,7 @@ Abstract Circuit Intermediate Representation (ACIR, #link("../zksparql-circuit-m
 The code uses local requests and presentations. #link(<impl-circ-status>)[Implementation status]
 compares them with the circuit method and #link("../zksparql-circuit-method/#ref-ZKSPARQL-ANSWERS")[\[ZKSPARQL-ANSWERS\]].
 
-=== From note 11 to Table 5 of the circuit method (#link("../zksparql-circuit-method/#sec-circ-suites")[Issuance profiles, issuer policy, signature modes])
+=== Unregistered ML-DSA-44 suite
 
 The code pairs the Poseidon2 profile with ML-DSA-44 in revealed mode, with a Multikey
 that holds a digest of the public key under the private-use code `0x300004`. The
@@ -19,11 +19,11 @@ verifier takes the raw public key, released separately, and checks a signature o
 32-byte encoding of the suite's field element followed by the 32-byte encoding of the
 message word.
 
-=== From Appendix A (Test vectors) of the circuit method: Table 11, repository tests
+=== Repository tests
 
 #link("../zksparql-circuit-method/#sec-circ-config")[Circuit Table 3] defines
 the K codes for configurations. The #link("../zksparql-circuit-method/#sec-circ-relation")[circuit relation]
-defines conditions C1–C11. Table 11 lists tests and expected decisions at `4b18f3d58`
+defines conditions C1–C11. The following table lists tests and expected decisions at `4b18f3d58`
 (16 December 2026). Some rows also identify earlier revisions. Paths start at
 `crates/sparq-zk-query/` unless a repository directory is given. V1, V2, V4–V6
 and V9 are in `tests/proofs.rs`. _Toolchain_ marks cases that require the pinned
@@ -55,11 +55,13 @@ See #context link(if target() == "html" { "#impl-circ-open" } else { <impl-circ-
   [V17], [`src/ecdsa_tests.rs` and `tests/proofs.rs` \ `w3c_rdfc_opening_and_query_controls` covers the K3 #link("../zksparql-circuit-method/#ref-VC-DI-ECDSA")[\[VC-DI-ECDSA\]] credential program for a default-graph ASK in hidden mode (`4ec3a3c5b122`). In both modes the opt-in `ecdsa_prepared_shape_and_signed_lexical_forms` test (`f500b53e5`) expects ASK `true` for a pair of zoned creation times. It expects the prover to refuse an unzoned time or an invalid leap day with `RDFC created` (#link("../zksparql-circuit-method/#req-circ-43")[CIRC-43], #link("../zksparql-circuit-method/#req-circ-44")[CIRC-44]). _Toolchain._],
 )
 
-Table 11: existing tests.
+Coverage by condition, at sparq commit `18700d3bb`: K1 V10 also expects rejection of named graphs, and the opt-in K3 test `rdfc_admission_in_generated_program` covers credential root restrictions in both modes (C4). K1 and K2 V12 and the K3 controls expect rejection of duplicate credentials and acceptance of distinct content in both modes (C5). K1 V11 compares operator assignments with sparq and expects rejection in negative cases. V10 covers three graph types and four issuer scans, K3 V17 ASK and scans, K2P V12 an empty-pattern ASK and a SELECT join, and K4 V16 result checks (C9–C10). K2 V12 expects refusal for invalid holder, status and validity evidence (C11).
 
-=== From Appendix A (Test vectors) of the circuit method: Table 12, vector plan
+The #link("https://github.com/sparq-org/sparq/tree/93c687c67dbbc9d5c9f6a64a86f6c8fbba986375/formal/zk-sparql-lean")[Lean 4 model] at `93c687c` proves exact scan, pair, unary and binary tables, given sorting networks or ordered input for the unary and binary checks. `Query.checked_answer` composes the table checks. Lowering covers default and GRAPH patterns, joins, local filters, MINUS and independent `FILTER NOT EXISTS`. `Network.sound` proves only that a network permutes its input. Lowering assumes exact slots, injective codes, faithful class order including ENC-7 ties, columns, capacities and flags. Parsing, correlation, paths, slicing, general expressions and aggregation lie outside lowering, and correspondence with the Noir and Rust code rests on inspection.
 
-In Table 12, $r$ is the field order and D is the configuration’s in-proof hash
+=== From Appendix A (Test vectors) of the circuit method: Table 11, vector plan
+
+In Table 11, $r$ is the field order and D is the configuration’s in-proof hash
 (#link("../zksparql-circuit-method/#sec-circ-config")[Tables 2 and 3]).
 
 #table(
@@ -68,27 +70,35 @@ In Table 12, $r$ is the field order and D is the configuration’s in-proof hash
   [R1], [`Supports`, `ResultKind`], [Cover each supported request and mode and each refusal, including triple terms, base directions, suite selection, holder binding, set roots, literal lengths and #link("../zksparql-circuit-method/#req-circ-9")[CIRC-9] bounds. Under K1 expect step 6 credential checks to precede step 8 plan checks. Cover issuer set equality and derived index limits. For a correlated subquery that the pinned release cannot compile, expect `other` at step 8 under #link("../zksparql-circuit-method/#req-circ-4")[CIRC-4] and `PROOF_METHOD_NOT_ADMITTED_ERROR` at admission. Under K4 expect acceptance of freshness, credential-check refusal for holder binding, status and validity, and `other` for unsupported issuer policies and revealed-only requests. Expect a `ResultKind` error for revealed mode.],
   [R2], [Compile Plan, `EstablishKey`], [For K1, K2, K3, K2P and K4 cover derivation and catalogue lookup. Compare the plan interface, release function, canonical bytes, hash and key. Compare implicit and explicit SHA-256 only for K1, K2, K3 and K4. Expect equal plan hashes and keys and distinct request digests. Expect rejection of key and catalogue mismatches. Cover the #link("../zksparql-circuit-method/#req-circ-37")[CIRC-37] release example, node capacity changes with fixed wiring, acceptance of a derived index of $r - 1$ and refusal of $r$ or a derived triple term.],
   [R3], [`Order`, `GraphName`, `Commit`], [Cover signed messages and graph names for two credentials, agreement with revealed messages where supported, and rejection of duplicates under C5. Compare the K1 and K4 date-time key profiles. Include K2P salts at and above $r$ and refusal of absent or short salts. \
-    Cover every credential refusal in #link("../zksparql-circuit-method/#req-circ-23")[CIRC-23], #link("../zksparql-circuit-method/#req-circ-32")[CIRC-32] and #link("../zksparql-circuit-method/#req-circ-44")[CIRC-44], including method identifiers, canonical blank node labels and value-read limits. Under K3 expect acceptance of absent and zoned creation times. Expect `CREDENTIAL_NOT_ADMITTED_ERROR` for unzoned creation times and disallowed contexts. Under open issuers expect acceptance of the empty sequence, `Order` refusal for invalid trust leaves and `Prove` refusal for invalid roots.],
+    Cover every credential refusal in #link("../zksparql-circuit-method/#req-circ-23")[CIRC-23], #link("../zksparql-circuit-method/#req-circ-32")[CIRC-32] and #link("../zksparql-circuit-method/#req-circ-44")[CIRC-44], including method identifiers and canonical blank node labels. Under K3 expect acceptance of absent and zoned creation times. Expect `CREDENTIAL_NOT_ADMITTED_ERROR` for unzoned creation times and disallowed contexts. Under open issuers expect acceptance of the empty sequence, `Order` refusal for invalid trust leaves and `Prove` refusal for invalid roots.],
   [R4], [`DecodeTrustList`], [Cover list bytes, digest, leaves, root and paths. Expect acceptance at the size limits and refusal for excess bytes, excess entries, invalid roots and each other decoding error.],
   [R5], [`EncodeResult`, Check Released Result, Encode Statement], [Cover ASK and SELECT with blank nodes, computed columns and `ORDER BY`, including #link("../zksparql-circuit-method/#req-circ-37")[CIRC-37]. Include equality and product comparisons under exact decimal arithmetic. Check cells, result digest under each D and public inputs per mode. Cover every result failure, including triple terms and base directions. Cover the holder message, the snapshot digest and bit path, and refusal of a dual-purpose snapshot.],
   [R6], [`Prove`, `Verify`], [Plan one successful exchange for each combination of configuration, mode and issuer policy supported by #link("../zksparql-circuit-method/#sec-circ-suites")[Table 5]. Cover statement checks, witness exclusions, input and proof limits, proof parsing and backend errors. Include the corresponding service errors. For open issuers use records admitted under #link("../zksparql-answers/#req-vcq-pre-6")[VCQ-PRE-6]. Check ordered record correspondence under #link("../zksparql-answers/#req-vcq-stm-4")[VCQ-STM-4] and, for open issuers, #link("../zksparql-answers/#req-vcq-aut-4")[VCQ-AUT-4]. With an otherwise valid exchange expect `Verify` to return `ok` for corresponding records. A proof rejected for failed correspondence gives `METHOD_PROOF_ERROR` at service step 13. \
     Cover validity, freshness, K3 creation times and K1 suite selection under open issuers. Expect `NO_ACCEPTABLE_PROOF_METHOD_ERROR` for an ineligible suite, `CONSENT_REFUSED_ERROR` for declined consent and `RESULT_NOT_PROVABLE_ERROR` for an approved but unprovable result. Include an accepted empty input in revealed mode under open issuers. \
-    Cover `MIN` and `MAX` choices, joins, subqueries, `SAMPLE`, `UNION`, `SUM`, solution order, ASK slices and the decimal comparisons in R5. Expect proof for admissible evaluations and refusal for unavoidable #link("../zksparql-circuit-method/#req-circ-6")[CIRC-6] exclusions. For two identical rows in a `REDUCED` subquery the registered count is one. Expect refusal of two (`other`). Cover nonterminating `AVG` with direct refusal and `RESULT_NOT_PROVABLE_ERROR` at Create step 8. Expect `Verify` to reject triple terms and base directions at step 3. \
-    Test the `solid` object limits in C3 of #link("../zksparql-circuit-method/#req-circ-26")[CIRC-26] and C10 value reads separately. Expect proof within the limits and refusal at `Prove` step 2 for excluded inputs or step 3 for excluded evaluations. Under K4 test #link("../zksparql-circuit-method/#req-circ-46")[CIRC-46] mode enforcement on empty and nonempty inputs. Expect acceptance in hidden mode and rejection in revealed mode.],
+    Cover `MIN`, `MAX` and `GROUP_CONCAT` choices, joins, subqueries, `SAMPLE`, `UNION`, `SUM`, solution order, ASK slices and the decimal comparisons in R5. Expect proof for admissible evaluations and refusal for unavoidable #link("../zksparql-circuit-method/#req-circ-6")[CIRC-6] exclusions. For two identical rows in a `REDUCED` subquery the registered count is one. Expect refusal of two (`other`). Expect a nonterminating `AVG` rounded to 18 fractional digits. For a total out of range expect direct refusal and `RESULT_NOT_PROVABLE_ERROR` at Create step 8. Cover double and float operands, `ORDER BY` with `LIMIT` and CONSTRUCT. Expect `Verify` to reject triple terms and base directions at step 3. \
+    Test the `solid` object limits in C3 of #link("../zksparql-circuit-method/#req-circ-26")[CIRC-26] and the C10 evaluation cases separately. Expect proof within the limits and refusal at `Prove` step 2 for excluded inputs or step 3 for excluded evaluations. Under K4 test #link("../zksparql-circuit-method/#req-circ-46")[CIRC-46] mode enforcement on empty and nonempty inputs. Expect acceptance in hidden mode and rejection in revealed mode.],
 )
 
-Table 12. Planned conformance vectors as of 16 December 2026.
+Table 11. Planned conformance vectors as of 16 December 2026.
 
-=== From Appendix B (Implementation status) of the circuit method <impl-circ-status>
+=== Implementation status of the circuit method <impl-circ-status>
 
-Table 13 describes main on 16 December 2026 (`4b18f3d58`). Since `93c687c67dbbc9d5c9f6a64a86f6c8fbba986375`,
+This section describes main on 16 December 2026 (`4b18f3d58`). Since `93c687c67dbbc9d5c9f6a64a86f6c8fbba986375`,
 `4ec3a3c5b122` added K3, `18700d3bb` added C4 admission and C5 identity by issuer
 and `S.Content` (#link("../zksparql-circuit-method/#sec-circ-relation")[Circuit relation]),
 `9e28048d8` added K4 and `f500b53e5` enforced zoned K3 creation times (V17).
 #link("../zksparql-circuit-opened-scans/")[Opened scans] at `966c30a83` are outside main at this snapshot.
 
-Local requests use `urn:sparq:vcq:method:noir-query:v1`. Registering the local
-algorithm changes described here would require a new method IRI under #link("../zksparql-circuit-method/#req-circ-29")[CIRC-29].
+Local requests use `urn:sparq:vcq:method:noir-query:v1`, which the circuit method has
+replaced by `urn:sparq:vcq:method:noir-query:v2`. At `bb405ff04` (24 December 2026)
+the generator on main names the first IRI and does not write plan version 18, which `v2` requires
+for many queries (#link(<impl-plan-status>)[Query plans]). Registering the local algorithm changes described here would require
+a new method IRI under #link("../zksparql-circuit-method/#req-circ-29")[CIRC-29].
+
+Local requests have no `generator` value in the form of
+#link("../zksparql-circuit-method/#req-circ-48")[CIRC-48]. At the same commit `Cargo.lock` fixes the Rust dependencies by digest and `rust-toolchain.toml` the Rust version.
+The Noir packages under `zk/noir-query` and `zk/compose` name their dependencies by Git tag,
+where CIRC-48 asks for a digest or a full commit.
 
 Native Noir supports bounded CONSTRUCT (`200da4d8d`). Its `GraphRdfc10` contract
 stores canonical default-graph N-Triples in the `resultGraph` string. The plan
@@ -202,9 +212,9 @@ Backend registration under #link("../zksparql-circuit-method/#req-circ-47")[CIRC
 At `941bc2de2`, the proof format follows the `bb` release in Table 2. Evidence for
 a conforming generator release, the origin and digest of the BN254 reference string
 and the #link("../zksparql-circuit-method/#req-circ-12")[CIRC-12] limit remains open.
-A1 assumes honest generation of the reference string
+CI1 assumes honest generation of the reference string
 (#link("../zksparql-circuit-method/#sec-circ-trust")[the circuit method’s assumptions]).
-At `4b18f3d58`, `site/public/ns/vcq/vectors/index.json` lists R1–R6 of Table 12
+At `4b18f3d58`, `site/public/ns/vcq/vectors/index.json` lists R1–R6 of Table 11
 as unpublished, including the K2P cases in R3 and R5.
 
 The #link("../zksparql-circuit-method/#sec-circ-soundness")[soundness and completeness] arguments
@@ -213,7 +223,7 @@ signature with $P$ and Poseidon2, and justification of the collision reductions 
 their primitive assumptions. Further evidence concerns hiding of the signed message
 and each `D.Commit` construction, the ECDSA reduction for P-256, and the link between
 the signed quads and Convert Payload steps 1–3 with the Table 1 row 8a context copies.
-Under open issuers, A6 also covers configuration, conversion and canonical labels
+Under open issuers, CI6 also covers configuration, conversion and canonical labels
 for a holder acting as issuer. The service decides on that issuer at step 14.
 
 - The open circuit cases cover C4 admission for each configuration, C5
@@ -226,8 +236,8 @@ for a holder acting as issuer. The service decides on that issuer at step 14.
 
 Holder binding under K4 is refused
 (#link("../zksparql-circuit-method/#req-circ-46")[CIRC-46]). Admitting it in a later release
-needs an amendment of #link("../zksparql-answers/#req-vcq-chk-3")[VCQ-CHK-3] in the main
-specification that admits, for each distinct holder key in scope, method-declared evidence
+needs an amendment of #link("../zksparql-answers/#req-vcq-chk-3")[VCQ-CHK-3] in
+Answers that admits, for each distinct holder key in scope, method-declared evidence
 of knowledge of one preimage of that key in a proof bound to the whole request, with the
 secret input and the witness of Create Answer Presentation, the confidentiality of that
 evidence under #link("../zksparql-answers/#req-vcq-mod-1")[VCQ-MOD-1], including the

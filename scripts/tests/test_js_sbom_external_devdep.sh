@@ -21,7 +21,7 @@
 #      set — nothing is dropped from the build-time SBOM.
 #
 # This pins THREE load-bearing behaviours over a tiny SYNTHETIC root lock (no real repo content),
-# matching the EXACT npm ls flags cyclonedx-npm@5.0.0 uses (builders.js fetchNpmLs):
+# matching the EXACT npm ls flags cyclonedx-npm@7.0.1 uses (builders.js fetchNpmLs):
 #   A. RUNTIME STRICT — a published member with an external dev-dep whose closure has an UNSATISFIED
 #      peer must still yield a derived lock on which `npm ls --omit=dev` exits 0 (the runtime SBOM
 #      keeps strict validation; the dev noise is pruned, never suppressed in the runtime view).
@@ -123,7 +123,7 @@ if (!p["node_modules/tooly"]) fail("the member's external dev dep tooly was not 
 console.log("PASS: derive projected both the runtime dep (fzstd) and the external dev dep (tooly)");
 NODE
 
-# The EXACT npm ls flags cyclonedx-npm@5.0.0 emits (builders.js fetchNpmLs); gen-js-sbom.sh passes
+# The EXACT npm ls flags cyclonedx-npm@7.0.1 emits (builders.js fetchNpmLs); gen-js-sbom.sh passes
 # --no-workspaces -> cyclonedx maps that to `--workspaces=false`.
 RUNTIME_LS=(npm ls --json --long --all --package-lock-only --omit=dev --workspaces=false)
 DEV_LS=(npm ls --json --long --all --package-lock-only --workspaces=false)
