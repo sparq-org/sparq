@@ -643,7 +643,7 @@ pub struct ServerConfig {
     /// `GET /sparql` with no `query` returns the historical `400 missing 'query'`.
     ///
     /// This field exists only with the `federation-descriptors` cargo feature (like
-    /// [`time_travel_generations`](Self::time_travel_generations) under `time-travel`); a
+    /// `time_travel_generations` under `time-travel`); a
     /// build without that feature compiles no descriptor code and pays zero cost. Set by the
     /// binary's `--federation-descriptors` flag / `SPARQ_FEDERATION_DESCRIPTORS=1` env.
     #[cfg(feature = "federation-descriptors")]
@@ -681,7 +681,7 @@ pub struct ServerConfig {
     /// default) leaves it off: `/tpf` is `404`.
     ///
     /// This field exists only with the `tpf` cargo feature (like
-    /// [`federation_descriptors`](Self::federation_descriptors) under
+    /// `federation_descriptors` under
     /// `federation-descriptors`); a build without that feature compiles no TPF code and pays
     /// zero cost. Set by the binary's `--tpf` flag / `SPARQ_TPF=1` env.
     #[cfg(feature = "tpf")]
@@ -717,7 +717,7 @@ pub struct ServerConfig {
     /// default) leaves it off: `/shacl/validate` is `404`.
     ///
     /// This field exists only with the `shacl` cargo feature (like
-    /// [`tpf`](Self::tpf) under `tpf`); a build without that feature compiles no SHACL code
+    /// `tpf` under `tpf`); a build without that feature compiles no SHACL code
     /// and pays zero cost. Set by the binary's `--shacl` flag / `SPARQ_SHACL=1` env. Validation
     /// is a READ over the store, so the endpoint is gated by the read auth like any GET.
     #[cfg(feature = "shacl")]
@@ -743,7 +743,7 @@ pub struct ServerConfig {
     /// default) leaves it off: a `text/n3` `PATCH` body is `415` (the always-on
     /// `application/sparql-update` `PATCH` dialect is unaffected — it never depends on this flag).
     ///
-    /// This field exists only with the `n3-patch` cargo feature (like [`tpf`](Self::tpf) under
+    /// This field exists only with the `n3-patch` cargo feature (like `tpf` under
     /// `tpf`); a build without that feature compiles no N3-Patch code and pays zero cost. Set by
     /// the binary's `--n3-patch` flag / `SPARQ_N3_PATCH=1` env. A `PATCH` is a WRITE, so it is
     /// gated by `--auth-token` exactly like an UPDATE.
@@ -758,7 +758,7 @@ pub struct ServerConfig {
     /// (the agent runs the returned `canonical_sparql` through the normal `/sparql` path). `false`
     /// (the default) leaves it off: `/terse/transpile` is `404`.
     ///
-    /// This field exists only with the `terse` cargo feature (like [`tpf`](Self::tpf) under
+    /// This field exists only with the `terse` cargo feature (like `tpf` under
     /// `tpf`); a build without that feature compiles no terse code and pays zero cost. Set by the
     /// binary's `--terse` flag / `SPARQ_TERSE=1` env. Transpiling neither reads nor mutates the
     /// store, but it is a query-shaped operation, so the endpoint is gated by the read auth like a
@@ -773,7 +773,7 @@ pub struct ServerConfig {
     /// "SPARQL templates" / Stardog "stored queries" parity surface. `false` (the default)
     /// leaves it off: every `/templates` path is `404`.
     ///
-    /// This field exists only with the `templates` cargo feature (like [`tpf`](Self::tpf)
+    /// This field exists only with the `templates` cargo feature (like `tpf`
     /// under `tpf`); a build without that feature compiles no template code and pays zero
     /// cost. Set by the binary's `--templates` flag / `SPARQ_TEMPLATES=1` env. Reading /
     /// invoking a QUERY template is read-gated; storing / deleting a template and invoking

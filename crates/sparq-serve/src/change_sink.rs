@@ -62,7 +62,7 @@
 //!
 //! Payloads are **plaintext JSON** and carry no signature: transport security, authenticity
 //! and at-rest encryption are the deployment's concern, exactly as for
-//! [`backup`](crate::backup) and [`change_stream`](crate::change_stream). In particular
+//! `backup` and [`change_stream`](crate::change_stream). In particular
 //! [`NatsSink`] speaks **plain TCP with no TLS** — it is appropriate for a trusted network or
 //! a sidecar on localhost. A deployment that needs TLS, authentication beyond a NATS token,
 //! or broker-side acknowledgement stronger than a `PING`/`PONG` round-trip should implement

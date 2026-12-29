@@ -27,6 +27,7 @@ on:
       - docs
       - deploy-lint
       - docs-quality
+      - feature-docs
       - feature-matrix
       - formal-verification
       - fuzz

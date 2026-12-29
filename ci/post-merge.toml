@@ -664,6 +664,22 @@ paths = [
   ".github/workflows/metamorph.yml",
 ]
 
+# A broken link or a feature that does not compile alone can wait some days.
+[[suite]]
+workflow = "feature-docs.yml"
+hours = 168
+paths = [
+  "crates/**",
+  "vendor/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain*",
+  ".cargo/**",
+  "scripts/ci-free-disk.sh",
+  "scripts/feature_docs.py",
+  ".github/workflows/feature-docs.yml",
+]
+
 # The largest single claim on the runners, and advisory, so once in four weeks at most.
 # It runs the tests of nearly every crate, and they read files all over the repository.
 [[suite]]

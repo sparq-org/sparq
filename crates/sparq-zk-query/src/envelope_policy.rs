@@ -267,7 +267,7 @@ pub fn derive(input: &PolicyInput) -> Result<PublicPolicy, Error> {
     derive_for(input, OpeningProfile::default())
 }
 
-/// As [`derive`], for the credential member that the verifier's `profile` opens.
+/// As [`derive()`], for the credential member that the verifier's `profile` opens.
 pub fn derive_for(input: &PolicyInput, profile: OpeningProfile) -> Result<PublicPolicy, Error> {
     let trust = input
         .trust_members

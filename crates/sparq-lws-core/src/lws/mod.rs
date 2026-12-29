@@ -329,7 +329,7 @@ impl LwsConfig {
     ///   ids to their keys, which offers the SAML 2.0 suite (set when that suite is not offered,
     ///   it is an error; `saml` in `SOLID_SERVER_LWS_AUTHN` without it is an error too);
     /// - `SOLID_SERVER_MAX_BODY_BYTES`: the request body ceiling shared with the Solid surface.
-    /// - with `sparql-endpoint`, the query limits (see [`crate::SparqlLimits::with_env`]).
+    /// - with `sparql-endpoint`, the query limits (see `crate::SparqlLimits::with_env`).
     /// - `SOLID_SERVER_CORS_ORIGINS`: an optional comma-separated exact-origin allowlist.
     pub fn from_env(base_url: &str) -> Result<Self, String> {
         let mut cfg = Self::new(base_url);

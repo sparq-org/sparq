@@ -71,7 +71,7 @@
 //! ## Certification-edge composition (`cert-graph` feature, opt-in)
 //!
 //! When the `cert-graph` feature is enabled, a [`TrustDocument`] may carry signed
-//! [`crate::graph::Certification`] edges (via [`TrustDocument::with_certifications`]).
+//! `crate::graph::Certification` edges (via `TrustDocument::with_certifications`).
 //! The store's [`TrustStore::effective_rules`] runs
 //! `crate::graph::derive_effective_rules` over the document's direct rules and its
 //! certification edges, so a certified issuer's rules are composed through the SAME
@@ -154,7 +154,7 @@ impl TrustLayer {
 /// channel cannot enter the store (fail-closed, §3.2).
 ///
 /// When the `cert-graph` feature is enabled, the document may additionally carry signed
-/// certification edges ([`TrustDocument::with_certifications`]) that the store feeds into
+/// certification edges (`TrustDocument::with_certifications`) that the store feeds into
 /// `crate::graph::derive_effective_rules` to derive additional attenuated rules ahead of
 /// the admission gate.
 #[derive(Debug, Clone)]

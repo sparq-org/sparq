@@ -1669,7 +1669,7 @@ impl Graph {
     /// Builds a graph from an already-interned dictionary + triple set (e.g. after opt-in
     /// reasoning materialized additional triples). Public counterpart of the internal
     /// `build`. A memory-mapped dictionary brings its store's lock: the graph holds it as its
-    /// own, so a [`save`](Self::save) into that directory is refused with the reason (it would
+    /// own, so a `save` into that directory is refused with the reason (it would
     /// rewrite the files the dictionary maps) instead of waiting on a lock it already holds.
     pub fn from_parts(dict: Dict, triples: Vec<[Id; 3]>) -> Graph {
         #[cfg(feature = "mmap")]
@@ -5617,7 +5617,7 @@ impl Graph {
 
     /// Whether a failed or panicking directory swap froze this graph (a compaction, vacuum or restore whose
     /// swap failed and could not be recovered at once; see
-    /// [`restore_in_place`](Self::restore_in_place)): it refuses every write, and what it reads
+    /// `restore_in_place`): it refuses every write, and what it reads
     /// is what the directory held when it froze (its logs applied in memory), or an empty
     /// placeholder when that could not be opened or a panic interrupted the swap. A caller serving it should report it as failed rather than go
     /// on serving it: drop it and re-open the directory. `false` for a graph opened read-only
@@ -5686,7 +5686,7 @@ impl Graph {
 
     /// (sq-ft7u) The directory this graph is durably backed by (its `--persist` dir),
     /// or `None` for an in-memory graph. To restore that directory while this graph is open
-    /// from it, use [`restore_in_place`](Self::restore_in_place), which swaps it under the lock
+    /// from it, use `restore_in_place`, which swaps it under the lock
     /// this graph holds and releases the graph's files itself. Always `None` without the
     /// `mmap` feature.
     pub fn persist_dir(&self) -> Option<std::path::PathBuf> {

@@ -12,7 +12,7 @@
 //!
 //! ## What this module is
 //!
-//! A PURE (no async, no HTTP types) builder — like [`crate::graph`] / [`crate::descriptors`] —
+//! A PURE (no async, no HTTP types) builder — like [`crate::graph`] / `crate::descriptors` —
 //! that, given a parsed triple pattern, a pinned `Graph` snapshot and a page number,
 //! produces the response **triples** (the page of data triples + the Hydra metadata/control
 //! triples) ready for the crate's existing graph serialisers ([`crate::graph::triples_to_turtle`]

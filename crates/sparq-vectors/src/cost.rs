@@ -278,7 +278,7 @@ pub fn nearest_filtered_costed_tiebreak(
 /// (sq-ip3a) That iterative over-fetch path now exists:
 /// [`nearest_filtered_overfetch`](crate::backend::nearest_filtered_overfetch) over the pluggable
 /// [`AnnBackend`](crate::backend::AnnBackend) seam (exact default; approximate
-/// [`ApproxBackend`](crate::backend::ApproxBackend) behind `approx-ann`). This function sizes its
+/// `ApproxBackend` behind `approx-ann`). This function sizes its
 /// FIRST fetch. Honesty unchanged: the approximate backend's recall is `< 1.0` — over-fetch fixes
 /// under-fill, not the index's inherent misses.
 pub fn overfetch_target(k: usize, mask_len: usize, store_len: usize) -> usize {

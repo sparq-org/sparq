@@ -282,7 +282,7 @@ impl TypeConstraints {
 /// derived from a trained model is `TrainedModel::encode_quoted_term` (sq-1e5kk), a separate
 /// representation whose adoption stays measurement-gated. **No accuracy claim is made** — the
 /// switch exists so the quoted-term-visibility axis is measurable at all
-/// ([`crate::eval::run_quoted_ablation`]).
+/// (`crate::eval::run_quoted_ablation`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TermScope {
     /// Named + blank nodes only — the ablation **OFF** baseline (and the default). Reduces

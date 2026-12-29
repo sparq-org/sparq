@@ -264,6 +264,9 @@ jobs:
           # needs: tools **/package.json
           python3 scripts/tests/test_check_feature_test_execution.py
 
+          # needs: tools crates/**/Cargo.toml
+          python3 scripts/tests/test_feature_docs.py
+
           # needs: tools crates/sparq-kb/**
           python3 scripts/tests/test_yamlld_compile.py
 

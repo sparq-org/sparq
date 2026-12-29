@@ -252,7 +252,7 @@ impl UnfilteredSearch for ApproxSearch<'_> {
 
 /// Executes a SPARQL query that may use the `vec:` magic predicates: parse,
 /// [`rewrite_query`], then evaluate with the standard engine. The unfiltered k-NN is the
-/// answer-exact full scan — for the **approximate** index path see [`query_vec_approx`].
+/// answer-exact full scan — for the **approximate** index path see `query_vec_approx`.
 pub fn query_vec(graph: &Graph, sparql: &str, store: &VectorStore) -> Result<QueryResult, String> {
     sparq_engine::query_prepared(graph, &prepare_vec(graph, sparql, store)?)
 }
@@ -443,7 +443,7 @@ fn prepare_with(
 /// Rewrites every `vec:` magic pattern in the query into inline `VALUES` over
 /// the search hits (see the module docs). A query without `vec:` patterns
 /// passes through unchanged. The unfiltered k-NN uses the exact full scan — for the approximate
-/// index path use [`query_vec_approx`] / [`prepare_vec_approx`].
+/// index path use `query_vec_approx` / `prepare_vec_approx`.
 pub fn rewrite_query(query: Query, graph: &Graph, store: &VectorStore) -> Result<Query, String> {
     rewrite_query_with(query, graph, store, &ExactSearch { store }, None)
 }

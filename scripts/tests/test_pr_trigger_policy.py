@@ -83,7 +83,8 @@ BESIDES_THE_RELEASE_SUITES = frozenset({
 DAILY_CHECKS = dict.fromkeys((
     "asan.yml", "ci.yml", "datalog-souffle.yml", "differential.yml", "differential-update.yml",
     "feature-matrix.yml", "formal-verification.yml", "fuzz.yml", "kani.yml", "metamorph.yml",
-    "miri.yml", "nightly-full-sweep.yml", "shacl-diff-fuzz.yml"), 24) | {"mutants.yml": 672}
+    "miri.yml", "nightly-full-sweep.yml", "shacl-diff-fuzz.yml"), 24) | {
+        "feature-docs.yml": 168, "mutants.yml": 672}
 # What a daily check reads although no step names it: the build setup, for each that lists paths,
 # and the data of its tests.
 BUILD_SETUP = frozenset({

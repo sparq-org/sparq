@@ -21,12 +21,12 @@
 //! This is the **opt-in `change-stream` feature** (default OFF). The serving core (ring +
 //! sequenced writer) builds, clips, and tests byte-identically without it; turning it on
 //! pulls only `sparq-engine/serialize-rdf` (the N-Quads serialiser already used by
-//! [`backup`](crate::backup)) — no new external dependency, no HTTP, no async runtime
+//! `backup`) — no new external dependency, no HTTP, no async runtime
 //! (library-first §6.1).
 //!
 //! ## Where the change-set comes from (same-lineage quad diff)
 //!
-//! A change record is computed exactly like a [`backup_delta`](crate::backup_delta):
+//! A change record is computed exactly like a `backup_delta`:
 //! the **quad-set difference** of two consecutive same-lineage generations' N-Quads
 //! serialisations — a quad in `to` but not `from` is an insert, a quad in `from` but not
 //! `to` is a delete. This is correct precisely because the two generations share a writer
@@ -79,7 +79,7 @@
 //! ## Fail-closed, same digest family as backup
 //!
 //! Each record is length-framed and carries the SAME non-cryptographic FNV-1a body digest
-//! the [`backup`](crate::backup) family uses: it detects truncation/corruption/version
+//! the `backup` family uses: it detects truncation/corruption/version
 //! mismatch, NOT tampering. At-rest **encryption + cryptographic authenticity are out of
 //! scope** (a separate concern), exactly as for backup. A consumer that needs an authentic
 //! cross-service feed must wrap its own signing around the records.
@@ -571,7 +571,7 @@ impl ChangeLog {
     /// `generation`. The log is never wiped — everything already recorded stays replayable,
     /// and a consumer replaying past the gap record knows the span
     /// `(previous generation, generation]` was NOT captured (re-bootstrap from a
-    /// [`backup`](crate::backup) at or after `generation`, then resume).
+    /// `backup` at or after `generation`, then resume).
     ///
     /// `generation` is the generation the stream re-baselines TO — typically the ring's
     /// CURRENT generation number at the moment the operator resyncs (the next commits will
@@ -690,7 +690,7 @@ impl ChangeLog {
     /// segments were dropped by [`apply_retention`](Self::apply_retention)), the poll
     /// **fails closed** with [`BackupError::Format`] rather than silently skipping the
     /// dropped records — a consumer that cannot tolerate the gap must handle it explicitly
-    /// (e.g. re-bootstrap from a [`backup`](crate::backup), then resume from
+    /// (e.g. re-bootstrap from a `backup`, then resume from
     /// [`first_seq`](Self::first_seq)).
     pub fn poll(&self, from_seq: u64) -> Result<Vec<ChangeRecord>, BackupError> {
         read_from(&self.dir, from_seq)

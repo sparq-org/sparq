@@ -104,7 +104,7 @@ pub mod descriptors;
 /// paging, the `hydra:search` template). Pure (no async); the async handler is in
 /// [`http`] (`tpf_endpoint`). Compiled only behind the `tpf` feature, and served only when
 /// [`ServerConfig::tpf`] is also set (`--tpf` / `SPARQ_TPF=1`) — the same double-opt-in as
-/// [`descriptors`]. See the module docs.
+/// `descriptors`. See the module docs.
 #[cfg(feature = "tpf")]
 pub mod tpf;
 

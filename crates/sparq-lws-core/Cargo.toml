@@ -419,7 +419,7 @@ redis-replay = ["dep:redis", "dep:r2d2"]
 # the in-memory double — explicit runtime selection, fail-safe). Disable with
 # `--no-default-features` to build the engine-free profile.
 # See `sparq_lws_core::store::embedded` and `research/lws-design-records.md` §3.
-embedded-sparq = ["dep:sparq-core", "dep:sparq-engine", "dep:fs4"]
+embedded-sparq = ["dep:sparq-core", "dep:sparq-engine", "dep:spargebra", "dep:fs4"]
 
 # Native Solid replicas share one object backend and one DPoP replay store.
 log-shipping = ["embedded-sparq", "sparq-core/log-shipping", "blob-object", "redis-replay", "crypt"]
