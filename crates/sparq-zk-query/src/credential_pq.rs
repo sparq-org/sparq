@@ -209,7 +209,10 @@ impl PqCredential {
         credential_index: u32,
         profile: OpeningProfile,
     ) -> Result<CredentialCells, Error> {
-        if profile.ecdsa_bounds().is_some() {
+        if matches!(
+            profile,
+            OpeningProfile::Indexed { .. } | OpeningProfile::EcdsaRdfc2019(_)
+        ) {
             return Err(Error::Invalid("credential suite mismatch".into()));
         }
         let cells = self.cells(credential_index)?;
