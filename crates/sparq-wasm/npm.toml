@@ -6,8 +6,6 @@ strip = false
 
 # Optimise the JSON-LD reader and writer, SHACL and its pattern parser for
 # size. SPARQL execution and the regex matching engine keep their speed settings.
-[profile.release-wasm.package.oxjsonld]
-opt-level = "z"
 [profile.release-wasm.package.sparq-jsonld]
 opt-level = "z"
 [profile.release-wasm.package.sparq-shacl]

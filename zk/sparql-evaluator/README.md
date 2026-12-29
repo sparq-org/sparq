@@ -269,7 +269,7 @@ The upstream model targets perfect zero knowledge but explicitly cautions users
 with critical privacy requirements while its mathematical argument is outstanding.
 Its [open advisory](https://github.com/risc0/risc0/security/advisories/GHSA-5xgj-pmjj-gw49)
 continues to list all versions. This is an inherited assurance limitation, not a
-claim of a demonstrated attack on this adapter.
+claim of a demonstrated attack on this adapter or of an advisory fix in 3.0.6.
 Published [audit reports](https://github.com/risc0/rz-security/tree/main/audits)
 cover their stated code and commits; they are not a blanket audit of this program.
 
