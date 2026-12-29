@@ -192,12 +192,12 @@ detect-and-abort / robust-correct on every reconstruction path, surfaced via the
   deterministic SplitMix64 is reachable only behind a test-only feature gate, so
   the real protocol's masks are unpredictable.
 - **Configurability (Jesse's requirement):** the trust model is a property of
-  the chosen `MpcBackend` value (`BackendInfo::trust_model`), never hardcoded in
-  the join/proof layer. A dishonest-majority (SPDZ/MASCOT) backend slots in
-  behind the SAME trait — adds preprocessing (Beaver triples + MACs) and a
-  MAC-check before opening, changes only `type Share`, leaves
-  `share_private_input`/`run_secure`/`reconstruct_disclosed` SIGNATURES and all
-  callers untouched. Documented in `backend.rs`.
+  the chosen `MpcBackend` value (`BackendInfo::trust_model`). A dishonest-majority
+  (SPDZ/MASCOT) backend fits behind the SAME trait — adds preprocessing (Beaver
+  triples + MACs) and a MAC-check before opening, changes `type Share`, leaves the
+  `share_private_input`/`run_secure`/`reconstruct_disclosed` SIGNATURES untouched.
+  The trait covers only the sum: joins, comparisons and paths take Shamir types
+  and would have to be ported. Documented in `backend.rs`.
 - **Feasibility envelope (honest — minutes, not seconds):** one multiplication
   round per candidate pair → `|L|·|R|` secure equality tests for the join; the
   all-pairs structure IS the cost center the literature flags (ORQ SOSP'25: TPC-H
@@ -239,8 +239,10 @@ not a silent hole (architecture §4.2 guarantee (D), §5.2 Q2; sq-uu0u DESIGN
    the `BackendInfo` preprocessing/PQ/trusted-setup fields), `sq-km34` (the IT-MAC
    on the degree-`2t` equality/mult open at the minimal `n = 2t+1`, promoting
    `secure_equal` `SemiHonestOnly → Abort`), and `sq-4i39` (the
-   `BackendInfo.requires_preprocessing` offline-cost field). Design record:
-   `research/mpc-malicious-security-design.md`.
+   `BackendInfo.requires_preprocessing` offline-cost field). Design records:
+   `research/mpc-malicious-security-design.md` and, for the dishonest-majority backend,
+   `research/mpc-dishonest-majority-design.md`, which corrects "all callers stay put": the
+   operators take Shamir types, so they need a port first.
 
 2. **Poseidon2 / Schnorr share-commitments for the M4 attestation layer.**
    Binding a *reconstructed* (or shared) value to an issuer-signed commitment
@@ -359,9 +361,10 @@ credentialed host, so the measured envelope is not baked into any doc.
   documented under M3 "Deferred malicious-security seams" (bead sq-6d6g);
   attribution sharpening is bead sq-6u6b.
 - **Q3** (BGP-join obliviousness cost / RQ2b) — surfaced concretely at **M3**:
-  the hidden-value join is `O(|L|·|R|)` all-pairs; the ~linear cuckoo-bin /
-  oblivious-hashing optimisation and the fragment it applies to is **still open**
-  (analysis + impl remain).
+  the hidden-value join is `O(|L|·|R|)` all-pairs. `sort_merge_join` replaces that
+  with `O(m log m)` compare-exchanges for unique-key, outer, semi, anti and COUNT/SUM joins.
+  Many-to-many row output still needs all pairs, and the ~linear cuckoo-bin /
+  oblivious-hashing optimisation is **still open** (analysis + impl remain).
 - **Q4** (coZK soundness post-2025/1026) re-audited at **M4**.
 - **Hard dependency:** M1 (ZK foundation #3/#4/#5/#6/#8/#9/#12) gates M4 entirely
   and is a prerequisite for any relying-party meaning.

@@ -48,4 +48,5 @@ sparq-fedplan = { path = "../sparq-fedplan", optional = true }
 sparq-mpc = { path = "../sparq-mpc", optional = true }
 
 [dev-dependencies]
-# (none — the Phase-1 tests use only the crate's own surface.)
+# The variable type in `sparq_mpc::FederatedQuery`, for the end-to-end test and the doc example.
+oxrdf = { workspace = true }
