@@ -8071,6 +8071,9 @@ async fn stream_select_json(
             // The rest is owned text: release the generation before waiting for the client.
             let backlog = sender.finish();
             drop(gen);
+            if let Some(slow) = &mut slow {
+                slow.release_snapshot();
+            }
             for piece in backlog {
                 if let Err(stop) = limits.send(&tx, StreamItem::Chunk(piece)) {
                     worker_outcome.record_stop(stop);
@@ -8431,6 +8434,9 @@ where
             let result = eval(gen.snapshot(), &budget);
             // The result owns its terms: release the generation before waiting for the client.
             drop(gen);
+            if let Some(slow) = &mut slow {
+                slow.release_snapshot();
+            }
             match result {
                 // Nothing has been rendered yet, so this still maps to the right status.
                 // If the error cannot be delivered (cancelled, past the deadline), record it.

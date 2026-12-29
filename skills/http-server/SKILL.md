@@ -1075,7 +1075,9 @@ curl -X DELETE -H 'Authorization: Bearer <TOKEN>' http://127.0.0.1:3030/admin/sl
 - **An entry without a plan** has a single operator in its place that says why: `Update`;
   `Unplanned (dataset clause)` for a query with `FROM` / `FROM NAMED` or a protocol dataset,
   which would have to be merged again; `Unplanned (planner busy)` when another plan was being
-  made, as there is at most one at a time; `Unplanned (planner error)`.
+  made, as there is at most one at a time; `Unplanned (store changed since)` when the snapshot a
+  streamed response read was dropped while its client was still receiving it;
+  `Unplanned (planner error)`.
 - **Redaction:** by default `query` is the `<redacted len=N fp=…>` placeholder (the `fp` of
   `/queries` and the audit log) and a plan label is only the operator name. `--log-full-requests`
   gives the query text and the full labels. The choice is made when the entry is recorded: redacted

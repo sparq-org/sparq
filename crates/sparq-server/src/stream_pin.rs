@@ -223,7 +223,11 @@ mod tests {
             max_stale_streams,
             ..ServerConfig::default()
         };
-        AppState::with_config(Graph::load_str(&nt, "ntriples").unwrap(), config)
+        let state = AppState::with_config(Graph::load_str(&nt, "ntriples").unwrap(), config);
+        // The slow-query log also remembers the generation a query read; it must not keep it.
+        #[cfg(feature = "explain-json")]
+        let state = state.with_slow_query_log(Duration::from_nanos(1), 8);
+        state
     }
 
     /// The time a client may pause. Far longer than a test takes, so that it passes only when a
