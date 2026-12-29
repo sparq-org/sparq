@@ -1,0 +1,14 @@
+{
+ "pr": 7963,
+ "sha": "252cb9b76f45bc90e2d5acea92e672c11099f2c7",
+ "title": "feat(engine,server): partial answers with a token to continue",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
+ "joined": "2026-12-29T22:53:36.370760+00:00",
+ "hold_from": "2026-12-29T22:53:36.370760+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
