@@ -937,6 +937,10 @@ pub(in crate::exec) fn keep_ordinary_plan() -> bool {
             return false;
         }
         if limits.restartable && !limits.replanned {
+            // The ordinary plan has already failed. Do not repeat it.
+            if failure().is_some() {
+                return true;
+            }
             limits.replanned = true;
             a.set(limits);
         }
@@ -1138,6 +1142,16 @@ mod nested_budget_tests {
             assert!(result.is_err());
             assert_eq!((runs, EXCEEDED.with(Cell::get)), (1, None), "{failure:?}");
         }
+        // Nor does a plan that is chosen after the ordinary one has failed.
+        let mut runs = 0;
+        let result = with_query_budget(&rows(1), crate::EbvSemantics::Rec2013, true, || {
+            runs += 1;
+            assert!(check(2).is_err());
+            assert!(keep_ordinary_plan());
+            check(0)
+        });
+        assert!(result.is_err());
+        assert_eq!(runs, 1);
         // Updates and nested queries cannot start over.
         with_budget(&rows(1), || assert!(keep_ordinary_plan()));
         with_budget(&QueryBudget::unlimited(), || assert!(!keep_ordinary_plan()));

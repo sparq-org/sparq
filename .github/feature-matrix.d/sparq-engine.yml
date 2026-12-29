@@ -267,7 +267,7 @@
 
 # Under a row or byte limit a query may restart once on its ordinary plan. The prepass already
 # is that plan, so it must not ask for a restart. The test for this needs both features.
-- name: "sparq-engine (dp-planner, yannakakis)"
+- name: "sparq-engine (dp-planner,yannakakis)"
   crate: "sparq-engine"
   features: "dp-planner,yannakakis"
   test: true

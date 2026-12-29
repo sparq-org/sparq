@@ -898,12 +898,13 @@ fn skipscan_rows(
 ) -> ControlFlow<()> {
     let mut i = 0usize;
     while i < rows.len() {
-        if distinct_scan_exhausted(out.len()) {
+        let v = key(&rows[i]);
+        // A key can continue in the next batch. It must not count twice.
+        let known = out.last() == Some(&v);
+        if distinct_scan_exhausted(out.len() - usize::from(known)) {
             return ControlFlow::Break(());
         }
-        let v = key(&rows[i]);
-        // A key can continue in the next batch.
-        if out.last() != Some(&v) {
+        if !known {
             out.push(v);
         }
         i += rows[i..].partition_point(|r| key(r) <= v).max(1);

@@ -921,3 +921,47 @@ fn value_join_charges_the_last_product_before_filtering() {
     assert_eq!(need(&g, &q, Cap::Rows), 60);
     assert_eq!(need(&g, &q, Cap::Bytes), 60 * 3 * size_of::<super::Id>());
 }
+
+/// A change that is not compacted yet must not cost a query its cap.
+#[test]
+fn pending_changes_keep_the_smallest_caps() {
+    let mut ttl = String::new();
+    for i in 0..300 {
+        let (a, b, c) = (i % 40, i % 30, i % 7);
+        writeln!(
+            ttl,
+            ":p{i} :likes :i{a}, :i{b} ; :age {c} ; :a {i} ; :b {i} ."
+        )
+        .unwrap();
+        writeln!(ttl, ":i{a} :cat :c{c} .").unwrap();
+    }
+    ttl.push_str(":p1 :last :x .");
+    let g = load(ttl);
+    // Whichever predicate comes last in the index, its rows end in a change.
+    let insert: Vec<_> = ["likes", "age", "a", "b", "cat", "last"]
+        .iter()
+        .map(|p| format!("<urn:new> <urn:{p}> <urn:newer> ."))
+        .chain(["<urn:new> <urn:likes> <urn:i1> .".into()])
+        .collect();
+    let insert = insert.join("\n");
+    let delete = "<urn:p2> <urn:likes> <urn:i2> .";
+    for (pending, fresh, _) in super::pending_cases(&g, &insert, delete) {
+        for text in [
+            "SELECT DISTINCT ?p WHERE { ?s ?p ?o } LIMIT 3",
+            "SELECT DISTINCT ?p WHERE { ?s :last ?x . ?s ?p ?o }",
+            "SELECT ?p ?c WHERE { ?p :likes ?i . ?i :cat ?c }",
+            "SELECT ?q WHERE { :p1 :likes ?i . ?q :likes ?i }",
+            "SELECT * WHERE { ?s :likes ?i ; :a ?a ; :b ?b }",
+            "SELECT ?v (COUNT(*) AS ?n) WHERE { ?s :age ?v } GROUP BY ?v",
+        ] {
+            let q = prepare(text);
+            for cap in [Cap::Rows, Cap::Bytes] {
+                assert_eq!(
+                    need(&pending, &q, cap),
+                    need(&fresh, &q, cap),
+                    "{cap:?} {text}"
+                );
+            }
+        }
+    }
+}
