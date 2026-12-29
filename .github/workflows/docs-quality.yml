@@ -183,6 +183,9 @@ jobs:
           # needs: tools crates/sparq-geo/** bench/geo/**
           python3 scripts/tests/test_geosparql_benchmark_report.py
 
+          # needs: tools bench/pss-update-set/**
+          python3 scripts/tests/test_same_box.py
+
           # needs: tools crates/sparq-shacl/**
           python3 scripts/tests/test_shacl_earl_runner.py
 
@@ -305,7 +308,6 @@ jobs:
           python3 scripts/bench-triage.py --self-test
           python3 scripts/bench_hardzone.py --self-test
           python3 scripts/tests/test_bench_hardzone_wiring.py
-          python3 scripts/tests/test_same_box.py
           python3 scripts/miri_classify_verdict.py --self-test
           python3 scripts/check-install-action-tool.py --self-test
           python3 scripts/check-install-action-tool.py
