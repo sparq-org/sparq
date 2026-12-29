@@ -182,6 +182,10 @@ impl Drain {
 
     // `background` subscribes under the same read lock that observes Ready. Once begin() takes the
     // write lock, no request can register after the supervisor observes an empty set.
+    #[cfg_attr(
+        not(all(feature = "crdt-sync", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
     pub(crate) fn admit(&self) -> Option<InFlight> {
         background(Some(self)).flatten()
     }
