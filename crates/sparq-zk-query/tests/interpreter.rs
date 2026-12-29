@@ -210,7 +210,11 @@ fn malformed_cells_and_graphs_are_refused() {
 #[test]
 fn cross_credential_join_and_decimal_range_preserve_exact_rows() {
     let mut data = fixture();
-    data.push(CredentialCells::supplied(vec![quad(&iri("urn:a"), &iri("urn:q"), &iri("urn:group"))]));
+    data.push(CredentialCells::supplied(vec![quad(
+        &iri("urn:a"),
+        &iri("urn:q"),
+        &iri("urn:group"),
+    )]));
     let p = lower("SELECT ?s WHERE {?s <urn:p> ?x . ?s <urn:q> ?y}", BOUNDS).unwrap();
     match evaluate(&p, &data, &FixtureEncoder).unwrap().result {
         ResultValue::Select { rows, .. } => assert_eq!(

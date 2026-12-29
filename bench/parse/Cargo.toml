@@ -38,7 +38,7 @@ oxttl = { version = "0.2", features = ["rdf-12"] }
 oxrdf = { version = "0.3", features = ["rdf-12"] }
 # Codecs under test (same crates/versions sparq-cli ingest uses).
 flate2 = "1"
-zstd = "0.13"
+zstd = "0.14"
 bzip2 = "0.4"
 # Thread-count control for the serial-vs-parallel comparisons.
 rayon = "1"

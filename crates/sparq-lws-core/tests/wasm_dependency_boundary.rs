@@ -12,6 +12,10 @@ fn wasm_graph_contains_router_but_no_native_transport_or_crypto() {
     assert_boundary("wasm,crypt,blob-fs");
     assert_boundary("wasm,blob-fs,blob-object");
     assert_boundary("wasm,crypt,blob-fs,blob-object");
+    // The cloud key providers must not reach wasm either, with or without a backend.
+    assert_boundary("wasm,crypt-aws-kms");
+    assert_boundary("wasm,crypt-azure-kv");
+    assert_boundary("wasm,crypt-aws-kms,crypt-azure-kv,blob-fs");
 }
 
 fn assert_boundary(features: &str) {
@@ -52,6 +56,8 @@ fn assert_boundary(features: &str) {
         "mimalloc",
         "object_store",
         "redis v",
+        // The cloud key providers' HTTP client.
+        "reqwest v",
         "rustls v",
         "solid-oidc-verifier",
         "spargebra",

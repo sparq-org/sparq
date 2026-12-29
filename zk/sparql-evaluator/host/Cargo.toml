@@ -25,7 +25,11 @@ vcq-authenticated = ["vcq", "authenticated-rdf"]
 # the `paper_sweep` example's `--phases`. Never a production image.
 phase-cycles = ["authenticated-rdf", "sparq-proved-evaluator-methods/phase-cycles"]
 
+# Proofs that a holder's input to an MPC run follows from its credentials, over their own guest image.
+mpc-input = ["dep:sparq-mpc-input", "sparq-proved-evaluator-methods/mpc-input"]
+
 [dependencies]
+sparq-mpc-input = { path = "../mpc-input", optional = true }
 sparq-proved-evaluator-model = { path = "../model" }
 sparq-query-protocol = { path = "../../../crates/sparq-query-protocol", optional = true }
 sparq-proved-evaluator-methods = { path = "../methods" }
@@ -37,6 +41,8 @@ sha2.workspace = true
 spargebra = { version = "=0.4.6", features = ["sparql-12", "sep-0006", "sparq-deterministic-paths"], optional = true }
 
 [dev-dependencies]
+base64 = "0.22"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 tempfile = "3"
 sparq-vc = { path = "../../../crates/sparq-vc" }
 oxttl = { version = "0.2", features = ["rdf-12"] }
@@ -68,3 +74,8 @@ required-features = ["authenticated-rdf"]
 [[example]]
 name = "answer_receipt"
 required-features = ["authenticated-rdf"]
+
+# Proves a witness file that `proof-methods/mpc-input` writes for a holder of an MPC run.
+[[example]]
+name = "prove_mpc_input"
+required-features = ["mpc-input"]

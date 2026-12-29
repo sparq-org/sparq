@@ -55,6 +55,7 @@ fn prover_toml_with_scan_dataset(
         input_commitment,
         signature_mode: 0,
         result: trace.witness_result(plan)?,
+        result_digest: [0; 32],
     };
     let words = crate::statement::Layout::new(plan).reconstruct(plan, &statement, encoder)?;
     let statement_binding = words.last().expect("statement binding");
@@ -118,6 +119,16 @@ fn prover_toml_with_scan_dataset(
     writeln!(out, "indices = {}", array(indices)).unwrap();
     let result = match (plan.form(), &statement.result) {
         (ResultForm::Ask, ResultValue::Ask(v)) => v.to_string(),
+        (ResultForm::Construct, ResultValue::Construct(rows)) => {
+            let labels = array(
+                trace
+                    .graph_labels
+                    .iter()
+                    .map(|pair| array(pair.map(|n| n.to_string()))),
+            );
+            writeln!(out, "graph_labels = {labels}").unwrap();
+            padded_table(rows, plan.graph_capacity(), 3)
+        }
         (ResultForm::Select, ResultValue::Select { rows, variables }) => {
             let expected: Vec<_> = plan
                 .result_schema()
@@ -179,20 +190,20 @@ fn prover_toml_with_scan_dataset(
         if access.scans.is_empty() {
             append_scan_hints(plan, encoder, trace, &scan_dataset(), &mut out)?;
         } else {
-            let params = crate::interp::parameter_cells(plan.parameters(),encoder)?;
+            let params = crate::interp::parameter_cells(plan.parameters(), encoder)?;
             for scan in &access.scans {
                 let mut rows = vec![];
                 let run = access.run.unwrap() as usize;
                 for c in 0..plan.capacity().credentials as usize {
                     if let Some(slot) = credentials.get(c) {
-                        for i in indexed::offsets(plan,&access,scan,&slot.quads,&params)? {
-                            let [s,p,o,_] = slot.quads[i];
-                            rows.push(Some([s,p,o]));
+                        for i in indexed::offsets(plan, &access, scan, &slot.quads, &params)? {
+                            let [s, p, o, _] = slot.quads[i];
+                            rows.push(Some([s, p, o]));
                         }
                     }
-                    rows.resize((c+1)*run,None);
+                    rows.resize((c + 1) * run, None);
                 }
-                append_one_scan(plan,encoder,trace,&rows,&mut out,scan.node)?;
+                append_one_scan(plan, encoder, trace, &rows, &mut out, scan.node)?;
             }
         }
     }
@@ -232,7 +243,7 @@ fn append_scan_hints(
     out: &mut String,
 ) -> Result<(), Error> {
     for node_id in 0..plan.nodes().len() {
-        append_one_scan(plan,encoder,trace,dataset,out,node_id)?;
+        append_one_scan(plan, encoder, trace, dataset, out, node_id)?;
     }
     Ok(())
 }
@@ -329,6 +340,14 @@ fn table(rows: &[Vec<Cell>], schema: &Schema) -> Result<String, Error> {
     if rows.iter().any(|r| r.len() != schema.variables.len()) {
         return Err(Error::Invalid("witness row width".into()));
     }
+    Ok(padded_table(
+        rows,
+        schema.capacity as usize,
+        schema.abi_width(),
+    ))
+}
+
+fn padded_table(rows: &[Vec<Cell>], capacity: usize, width: usize) -> String {
     let mut padded: Vec<_> = rows
         .iter()
         .map(|r| {
@@ -340,17 +359,10 @@ fn table(rows: &[Vec<Cell>], schema: &Schema) -> Result<String, Error> {
         })
         .collect();
     padded.resize(
-        schema.capacity as usize,
-        array(std::iter::repeat_n(
-            cell(Cell::default()),
-            schema.abi_width(),
-        )),
+        capacity,
+        array(std::iter::repeat_n(cell(Cell::default()), width)),
     );
-    Ok(format!(
-        "{{ len = {}, rows = {} }}",
-        rows.len(),
-        array(padded)
-    ))
+    format!("{{ len = {}, rows = {} }}", rows.len(), array(padded))
 }
 
 /// Render a canonical issuer-only witness with the compiled trust-set depth.
@@ -406,7 +418,7 @@ pub fn prover_toml_revealed(
     presentation_salt: [u8; 32],
     envelope: &crate::statement::EnvelopeInputs,
 ) -> Result<String, Error> {
-    let revealed = revealed_inputs(credentials)?;
+    let revealed = revealed_inputs(plan, credentials)?;
     envelope::render_canonical(
         plan,
         credentials,
@@ -474,7 +486,7 @@ pub fn prover_toml_suite_fixture_revealed(
     envelope: &crate::statement::EnvelopeInputs,
 ) -> Result<String, Error> {
     plan.access_for_mode(GenerationMode::Suite)?;
-    let revealed = revealed_inputs(credentials)?;
+    let revealed = revealed_inputs(plan, credentials)?;
     prover_toml_authenticated_mode(
         plan,
         credentials,
@@ -490,10 +502,21 @@ pub fn prover_toml_suite_fixture_revealed(
 }
 
 fn revealed_inputs(
+    plan: &Plan,
     credentials: &[crate::credential::Credential],
 ) -> Result<crate::statement::RevealedInputs, Error> {
-    let signatures = crate::statement::RevealedSignature::collect(credentials)?;
-    crate::statement::RevealedInputs::verify(&signatures)
+    let issuers = crate::issuer_policy::IssuerPolicy::Listed;
+    let signatures = crate::statement::RevealedSignature::collect(credentials, &issuers)?;
+    let members = credentials
+        .iter()
+        .map(crate::credential::Credential::trust_member)
+        .collect::<Result<Vec<_>, _>>()?;
+    crate::statement::RevealedInputs::verify_for_profile(
+        plan.opening_profile(),
+        &signatures,
+        &issuers,
+        &members,
+    )
 }
 
 struct Authentication<'a> {
@@ -527,13 +550,20 @@ fn prover_toml_authenticated_mode(
     let input_commitment = crate::credential::dataset_commitment(credentials, presentation_salt)?;
     let capacities = plan.credential_quad_capacities();
     let opening = plan.opening_profile().limits();
-    let access = plan.indexed();
+    let access = plan.validated_access()?;
     let mut index_inputs = String::new();
     let mut raw = vec![];
     let mut proofs = vec![];
     for (c, &capacity) in capacities.iter().enumerate() {
         if access.run.is_some() {
-            indexed::render(&mut index_inputs,plan,&access,c,credentials.get(c),cells.get(c))?;
+            indexed::render(
+                &mut index_inputs,
+                plan,
+                &access,
+                c,
+                credentials.get(c),
+                cells.get(c),
+            )?;
         }
         let mut quads = vec![];
         if let Some(credential) = credentials.get(c) {
@@ -591,7 +621,10 @@ fn prover_toml_authenticated_mode(
                 "pk":{"x":"0","y":"0"},"r":{"x":"0","y":"0"},"s":"0","e":"0","e_k":"0","issuer_index":0,"issuer_siblings":vec!["0";4]}));
         }
         if access.scans.is_empty() {
-            quads.resize(capacity as usize, quad_opening(None,opening.object as usize)?);
+            quads.resize(
+                capacity as usize,
+                quad_opening(None, opening.object as usize)?,
+            );
             raw.push(serde_json::Value::Array(quads));
         }
     }
@@ -659,6 +692,7 @@ fn render_slots(
         input_commitment,
         signature_mode: u8::from(revealed.is_none()),
         result: trace.witness_result(plan)?,
+        result_digest: trace.result_digest,
     };
     let words = crate::statement::Layout::new(plan)
         .reconstruct_authenticated_mode(plan, &statement, envelope, revealed)?;
@@ -735,28 +769,20 @@ fn render_slots(
     writeln!(out, "now = {}", envelope.now).unwrap();
     writeln!(out, "freshness_required = {}", envelope.freshness_required).unwrap();
     writeln!(out, "earliest_created = {}", envelope.earliest_created).unwrap();
-    let (count, messages, keys) = if let Some(revealed) = revealed {
-        revealed.words(plan)?
-    } else {
-        (
-            0,
-            vec![[0; 32]; cap.credentials as usize],
-            vec![[0; 32]; cap.credentials as usize],
-        )
+    writeln!(
+        out,
+        "result_digest = {}",
+        array(statement.result_digest.iter().map(u8::to_string))
+    )
+    .unwrap();
+    let (count, blocks) = match revealed {
+        Some(revealed) => revealed.words(plan)?,
+        None => crate::statement::RevealedInputs::hidden(cap.credentials as usize),
     };
     writeln!(out, "revealed_count = {count}").unwrap();
-    writeln!(
-        out,
-        "revealed_messages = {}",
-        array(messages.into_iter().map(field))
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "revealed_keys = {}",
-        array(keys.into_iter().map(field))
-    )
-    .unwrap();
+    for (name, block) in crate::statement::REVEALED_BLOCKS.iter().zip(blocks) {
+        writeln!(out, "{name} = {}", array(block.into_iter().map(field))).unwrap();
+    }
     for (c, proof) in proofs.iter().enumerate() {
         writeln!(out, "credential_proof_{c} = {}", json_toml(proof)).unwrap();
     }
@@ -828,8 +854,7 @@ fn render_slots(
 /// circuit reads as values; every other profile renders the scalar read.
 /// Ordinary and closed value reads select the same way, as the generated read
 /// checkers do (`codegen::read_checker`).
-pub(crate) type ReadOpening =
-    fn(Option<&oxrdf::Term>, usize) -> Result<serde_json::Value, Error>;
+pub(crate) type ReadOpening = fn(Option<&oxrdf::Term>, usize) -> Result<serde_json::Value, Error>;
 pub(crate) fn read_opening(plan: &Plan) -> ReadOpening {
     if matches!(
         plan.opening_profile(),
@@ -892,8 +917,8 @@ pub(crate) fn value_read_opening(
 
 /// A credential subject or predicate as `{kind, framed}`: the suite's framed term
 /// digest, which the signed root binds; padding is all zero.
-fn quad_opening(quad: Option<&oxrdf::Quad>, size:usize) -> Result<serde_json::Value,Error> {
-    let mut object = term_opening_with_capacity(quad.map(|q|&q.object),size)?;
+fn quad_opening(quad: Option<&oxrdf::Quad>, size: usize) -> Result<serde_json::Value, Error> {
+    let mut object = term_opening_with_capacity(quad.map(|q| &q.object), size)?;
     object.as_object_mut().unwrap().remove("bound");
     Ok(serde_json::json!({
         "subject":resource_digest(quad.map(|q|oxrdf::Term::from(q.subject.clone())).as_ref())?,
@@ -950,8 +975,14 @@ fn term_opening_with_capacity(
     term_opening(
         term,
         capacity,
-        (crate::credential::DATATYPE_CAPACITY, "term opening datatype bytes"),
-        (crate::credential::LANGUAGE_CAPACITY, "term opening language bytes"),
+        (
+            crate::credential::DATATYPE_CAPACITY,
+            "term opening datatype bytes",
+        ),
+        (
+            crate::credential::LANGUAGE_CAPACITY,
+            "term opening language bytes",
+        ),
     )
 }
 fn term_opening(
@@ -1007,12 +1038,15 @@ fn json_toml(value: &serde_json::Value) -> String {
 
 #[path = "witness_envelope.rs"]
 mod envelope;
+#[path = "witness_pq.rs"]
+pub(crate) mod pq;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use envelope::{authenticated_issuers, authorize, render_authorized, CanonicalInput};
 pub use envelope::{
     prover_toml_enveloped, CredentialEvidence, EnvelopeInput, EnvelopeWitness, HolderWitness,
     StatusWitness,
 };
+pub use pq::{envelope_inputs as pq_envelope_inputs, prover_toml_pq, HashHolderWitness, PqInput};
 
 #[cfg(not(target_arch = "wasm32"))]
 /// Render only after the native request has authorized the signing keys.
@@ -1151,7 +1185,12 @@ mod tests {
             assert!(read(typed(value, datatype)).is_ok(), "{}", datatype);
         }
         // A plain literal is a string, and an IRI carries no key at all.
-        assert!(read(oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal("a"))).is_ok());
+        assert!(
+            read(oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal(
+                "a"
+            )))
+            .is_ok()
+        );
         assert!(read(oxrdf::Term::NamedNode(NamedNode::new_unchecked("urn:s"))).is_ok());
         assert!(indexed_read_opening(None, 65).is_ok());
         for (value, datatype) in [
@@ -1169,9 +1208,9 @@ mod tests {
             );
         }
         assert_eq!(
-            read(oxrdf::Term::Literal(oxrdf::Literal::new_language_tagged_literal_unchecked(
-                "a", "en",
-            )))
+            read(oxrdf::Term::Literal(
+                oxrdf::Literal::new_language_tagged_literal_unchecked("a", "en",)
+            ))
             .err(),
             Some(Error::Unsupported("indexed read datatype".into()))
         );
@@ -1191,7 +1230,12 @@ mod tests {
         let term = SuiteEncoder
             .encode(&NamedNode::new_unchecked("urn:term").into())
             .unwrap();
-        let credentials = [CredentialCells::supplied(vec![[term, term, term, Cell::default()]])];
+        let credentials = [CredentialCells::supplied(vec![[
+            term,
+            term,
+            term,
+            Cell::default(),
+        ]])];
         let trace = evaluate(&plan, &credentials, &SuiteEncoder).unwrap();
         let before = SCAN_DATASET_BUILDS.get();
         let input =

@@ -36,11 +36,13 @@ Reissue requests for the one-row authenticated smoke profile after its plan
 identity migration. Its verification key remains the same.
 
 Set `policy.signatureMode` to `'revealed'` when creating the stored request to
-disclose each credential's issuer Schnorr signature, signed digest word and
-signer public key. These appear in credential-slot order in
-`presentation.revealedSignatures` and link presentations of the same
-credential. The verifier checks the signatures against trusted keys and the
-proof checks the openings and issuer membership. The default `'hidden'`
+disclose each credential's issuer Schnorr signature, signed digest word, signer
+public key and verification method. These appear in credential-slot order in
+`presentation.revealedSignatures`, with the securing mechanism and cryptosuite,
+and link presentations of the same credential. The verifier selects the
+`trustMembers` entry by verification method, refuses a record that disagrees
+with it and checks the signatures. The proof checks that each slot's opening has
+that message, key, method and issuer. The default `'hidden'`
 keeps the issuer signature and per-slot signer key as private witnesses.
 The circuit computes the signed digest and checks the signature. Both modes
 keep credential openings, presentation salts and query traces private. The stored request
@@ -48,6 +50,10 @@ binds the mode to its digest and both modes use the same catalogue key.
 The verification report lists the authorized roster in both modes. The revealed
 presentation identifies the actual signer in each credential slot. The released
 answer or roster can identify the signer even when hidden mode omits the disclosures.
+Public inputs also carry the digest of the canonical result, so upgrade holder
+and verifier together. SELECT rows arrive in canonical order: by the query's
+ORDER BY keys, then by term. Blank nodes are labelled from `b0`,
+not necessarily in the order of the presented rows.
 A disclosure list larger than `policy.bounds.credentials` receives a `revealed credential count`
 capacity refusal before verification.
 
@@ -83,14 +89,17 @@ configuration. It does not enable status enforcement; `acceptedSnapshots` does.
 Policy requires `bounds`, `trustedIssuers`, `trustMembers` and `audience`.
 Each trust member is `{ issuer, verificationMethod, publicKey }`; its key set
 must equal `trustedIssuers`. Rust derives its canonical authorization root and
-membership paths. Signed graphs must include a VerifiableCredential root and
-issuer IRI, and the proof configuration must name the authorized verification
-method. Issuance preserves the supplied graph; it adds no envelope properties.
-Pass credentials in presentation order with distinct signed messages.
+membership paths. Supply a default graph with one VerifiableCredential root,
+one issuer IRI and at least one `cred:credentialSubject` on that root. Omit
+`vcq:verifiedIssuer` throughout. Allow at least three quads plus the claims in
+each slot. Name the authorized verification method in the proof configuration.
+Issuance preserves the supplied graph.
+Pass credentials in presentation order. In either signature mode, repeating
+the same issuer IRI and canonical quads causes `CREDENTIAL_NOT_ADMITTED_ERROR`,
+even if the issuer changes the tree salt or signing key.
 In FILTER, membership and released bindings, a language-tagged literal compares
 unequal to a plain string or a well-typed number. For two distinct literal terms,
 an ill-typed literal or an unsupported datatype causes an expression error.
-Repeated messages cause `CREDENTIAL_NOT_ADMITTED_ERROR` in either signature mode.
 Default graph patterns read the merged credential claims. In issuer-scoped
 queries, join the credential graph label to an assertion in the reserved graph.
 

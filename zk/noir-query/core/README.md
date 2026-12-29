@@ -133,6 +133,14 @@ an assertion to the reserved `vcq:verifiedIssuers` named graph. Constant-list ev
 the public active-length index. Canonical policy consumption uses the envelope module; graph
 dispatch retains its own admission contract.
 
+Both whole-document suites check for a single VerifiableCredential root with an
+issuer IRI and at least one `cred:credentialSubject`. They exclude the reserved
+issuer predicate throughout the signed graph. Each plan uses one suite.
+`ops_core_statement::check_suite_dataset` compares the issuer and content of
+each occupied pair. Complete Merkle uses `credential_content::digest` over the
+count and ordered unsalted hashes. ECDSA uses two big-endian 128-bit halves of
+the document hash. The dataset commitment still uses the ordered messages.
+
 The `ops_core_profile` adapter holds raw witness structs and normalization only.
 Its `QuadOpening` carries subjects and predicates as `ResourceDigestOpening`
 digests and objects as bytes; normalization derives bound flags and the default
@@ -156,9 +164,12 @@ public-policy consumer. It accumulates holder coverage before checking holder
 signatures and passes the returned issuer to `append_verified_issuer`.
 `authenticate_profile_bounded_mode` returns the same opaque suite opening for
 later envelope checks. It calls the shared Schnorr verifier in hidden mode;
-revealed mode binds the opening's message and suite signer encoding to public
-inputs and requires the unused signature witness to be zero. Global mode flags
-bind the revealed count and inactive-slot padding. Legacy hidden-only wrappers
+revealed mode binds the opening's message, suite signer encoding and covered
+verification method to the slot's public `RevealedWords` and requires the unused
+signature witness to be zero. The envelope consumer binds the fourth word to the
+issuer that it checked. Global mode flags bind the revealed count and the padding
+of all four blocks. The statement binder also folds the 32 result-digest bytes,
+which no other constraint reads. Legacy hidden-only wrappers
 retain their existing signatures. The native `Compiler` and Node API support both
 modes. The query crate rebuilds the public layout from the stored request and checks
 revealed signatures on the host. `ops_core_expr::temporal_payload` is the shared

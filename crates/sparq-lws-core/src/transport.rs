@@ -211,7 +211,8 @@ pub const MAX_REQUEST_HEADER_COUNT: usize = 100;
 
 /// Maximum bytes hyper may buffer while parsing an HTTP/1 request head. This bounds the aggregate
 /// request-line + header bytes retained for a connection; an incomplete head that exceeds the bound
-/// is rejected before request/body dispatch.
+/// is rejected before request/body dispatch. A complete head that arrives in a single read can
+/// exceed it by up to that read's size, because hyper checks the bound between reads.
 ///
 /// Hyper requires this value to be at least 8 KiB. The chosen ceiling remains generous for
 /// normal HTTP metadata while making the allocation bound explicit and dependency-version independent.

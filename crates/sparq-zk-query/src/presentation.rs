@@ -29,20 +29,56 @@ pub struct Presentation<S = RevealedSignature> {
 }
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 
+/// Record members shared by every credential family, then its own evidence.
+fn record<const N: usize>(
+    identifiers: &crate::statement::RecordIdentifiers,
+    evidence: [(&str, String); N],
+) -> serde_json::Value {
+    let mut members = identifiers.members();
+    members.extend(evidence.map(|(name, value)| (name.into(), value.into())));
+    members.into()
+}
+
 impl From<&RevealedSignature> for serde_json::Value {
     fn from(s: &RevealedSignature) -> Self {
-        serde_json::json!({"message": URL_SAFE_NO_PAD.encode(s.message),
-            "publicKey": sparq_zk::sig::public_key_to_hex(&s.key),
-            "signatureHex": sparq_zk::sig::signature_to_hex(&s.signature)})
+        record(
+            &s.identifiers,
+            [
+                ("message", URL_SAFE_NO_PAD.encode(s.message)),
+                ("publicKey", sparq_zk::sig::public_key_to_hex(&s.key)),
+                (
+                    "signatureHex",
+                    sparq_zk::sig::signature_to_hex(&s.signature),
+                ),
+            ],
+        )
+    }
+}
+
+impl From<&crate::credential_pq::ReleasedSignature> for serde_json::Value {
+    fn from(s: &crate::credential_pq::ReleasedSignature) -> Self {
+        record(
+            &s.identifiers,
+            [
+                ("message", URL_SAFE_NO_PAD.encode(s.message)),
+                ("publicKey", URL_SAFE_NO_PAD.encode(s.key.as_slice())),
+                ("signature", URL_SAFE_NO_PAD.encode(&s.signature)),
+            ],
+        )
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl From<&crate::ecdsa::RevealedSignature> for serde_json::Value {
     fn from(s: &crate::ecdsa::RevealedSignature) -> Self {
-        serde_json::json!({"hashData": URL_SAFE_NO_PAD.encode(s.hash_data),
-            "publicKey": URL_SAFE_NO_PAD.encode(s.key),
-            "signature": URL_SAFE_NO_PAD.encode(s.signature)})
+        record(
+            &s.identifiers,
+            [
+                ("hashData", URL_SAFE_NO_PAD.encode(s.hash_data)),
+                ("publicKey", URL_SAFE_NO_PAD.encode(s.key)),
+                ("signature", URL_SAFE_NO_PAD.encode(s.signature)),
+            ],
+        )
     }
 }
 
@@ -54,13 +90,19 @@ where
     /// additionally applies its complete transport envelope's resource bound.
     pub fn encoded(&self) -> Result<Vec<u8>, Error> {
         let result = match &self.result {
+            Answer::Construct { ntriples } => serde_json::json!(ntriples),
             Answer::Ask(value) => serde_json::json!({"boolean":value}),
             Answer::Select { variables, rows } => serde_json::json!({"variables":variables,
                 "rows":rows.iter().map(|r|r.iter().map(|t|t.as_ref().map(ToString::to_string)).collect::<Vec<_>>()).collect::<Vec<_>>() }),
         };
+        let field = if matches!(self.result, Answer::Construct { .. }) {
+            "resultGraph"
+        } else {
+            "result"
+        };
         let mut presentation = serde_json::json!({"requestDigest":URL_SAFE_NO_PAD.encode(self.request_digest),
             "inputCommitment":URL_SAFE_NO_PAD.encode(self.input_commitment),"signatureMode":self.signature_mode,
-            "result":result,"proof":URL_SAFE_NO_PAD.encode(&self.proof)});
+            (field):result,"proof":URL_SAFE_NO_PAD.encode(&self.proof)});
         if self.signature_mode == SignatureMode::Revealed.word()
             || !self.revealed_signatures.is_empty()
         {

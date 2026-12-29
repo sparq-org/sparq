@@ -1483,12 +1483,10 @@ async fn listing<S: Store + 'static>(
 
 /// Register the services enabled together by the LWS dispatcher.
 pub(crate) fn service_catalog(cfg: &super::LwsConfig) -> crate::describe::ServiceCatalog {
-    use crate::describe::{capability, entry, ServiceCatalog, SSD};
-    let storage = cfg.storage();
+    use crate::describe::{capability, entry, patch_support, ServiceCatalog, SSD};
     let mut catalog = ServiceCatalog::default();
     for (fragment, ty, endpoint) in [
-        ("storage-root", "StorageRoot", storage.clone()),
-        ("storage-description", "StorageDescription", storage),
+        ("storage-root", "StorageRoot", cfg.storage()),
         (
             "authorization-server",
             "AuthorizationServer",
@@ -1540,19 +1538,22 @@ pub(crate) fn service_catalog(cfg: &super::LwsConfig) -> crate::describe::Servic
         catalog.service(service);
     }
     #[cfg(feature = "sparql-endpoint")]
-    catalog.service(entry(
-        "sparql",
-        &format!("{SSD}SparqlQueryService"),
-        cfg.absolute(super::sparql::PATH),
-    ));
+    {
+        let mut query = entry(
+            "sparql",
+            &format!("{SSD}SparqlQueryService"),
+            cfg.absolute(super::sparql::PATH),
+        );
+        query
+            .extras
+            .insert("conformsTo".into(), json!([crate::describe::ACQ_PROFILE]));
+        catalog.service(query);
+    }
     // Advertise concrete JSON types served here. The PATCH parser also accepts
     // other structured JSON suffix types on data documents.
-    catalog.capability(capability(
-        &format!("{SSD}PatchSupport"),
-        json!({"mediaType": {
-            JSON: [ACCEPT_PATCH], LD_JSON: [ACCEPT_PATCH], LINKSET_JSON: [ACCEPT_PATCH]
-        }}),
-    ));
+    for source in [JSON, LD_JSON, LINKSET_JSON] {
+        catalog.capability(patch_support(source, [ACCEPT_PATCH]));
+    }
     catalog.capability(capability(&format!("{SSD}RecursiveDelete"), json!({})));
     catalog
 }
@@ -1563,7 +1564,7 @@ pub fn storage_description<S: Store>(state: &LwsState<S>) -> Value {
     let storage = cfg.storage();
     let key_id = format!("{storage}#{}", cfg.notify_key.kid());
     json!({
-        "@context": [CID_CONTEXT, LWS_CONTEXT, crate::describe::extension_context()],
+        "@context": [CID_CONTEXT, LWS_CONTEXT, crate::describe::EXTENSION_CONTEXT],
         "id": storage,
         "type": "Storage",
         "conformsTo": [crate::describe::LWS_CORE_SPEC],
@@ -1732,18 +1733,18 @@ fn content_types(uri: &str, content_type: &str, body: &[u8]) -> Result<Vec<Strin
     }
     // Repeats are found with a set: a representation may state tens of thousands of types.
     let mut seen = std::collections::HashSet::new();
+    let too_large = || {
+        problem(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Some("the representation's terms expand past what the server reads"),
+        )
+    };
+    sparq_jsonld::rdf_text::check_turtle(body, uri.len()).map_err(|_| too_large())?;
     let mut budget = super::expansion_budget(body.len());
     if let Ok(parser) = oxttl::TurtleParser::new().with_base_iri(uri) {
-        for t in parser.for_slice(body).flatten() {
-            budget = match budget.checked_sub(super::triple_bytes(&t)) {
-                Some(left) => left,
-                None => {
-                    return Err(problem(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        Some("the representation's terms expand past what the server reads"),
-                    ))
-                }
-            };
+        // Stop at the first error: past it, the parser could read what the check took for a string.
+        for t in parser.for_slice(body).map_while(Result::ok) {
+            budget = budget.checked_sub(super::triple_bytes(&t)).ok_or_else(too_large)?;
             if let (oxrdf::NamedOrBlankNode::NamedNode(s), oxrdf::Term::NamedNode(o)) =
                 (&t.subject, &t.object)
             {
@@ -1958,7 +1959,7 @@ pub(crate) async fn restore_history<S: Store + 'static>(
                         uri,
                         relation: Some(("target", container)),
                     },
-                    CommitSnapshot::Ready(snapshot.clone()),
+                    CommitSnapshot::Ready(Box::new(snapshot.clone())),
                 )),
             )
         } else {
@@ -2733,7 +2734,7 @@ where
             (container, event) => {
                 let pending = match event {
                     Some((event, CommitSnapshot::Ready(snapshot))) => {
-                        state.notify.commit(&state, event, snapshot)
+                        state.notify.commit(&state, event, *snapshot)
                     }
                     Some((event, CommitSnapshot::Patch(format))) => {
                         state.notify.commit_patch(&state, event, format).await
@@ -2755,12 +2756,12 @@ where
 }
 
 enum CommitSnapshot {
-    Ready(access::Snapshot),
+    Ready(Box<access::Snapshot>),
     Patch(Option<String>),
 }
 
 enum ContentMetadata {
-    Replace(ResourceMeta, Option<ResourceMeta>),
+    Replace(Box<ResourceMeta>, Option<ResourceMeta>),
     Unchanged(Option<ResourceMeta>),
 }
 
@@ -2812,8 +2813,9 @@ async fn write_with_meta<S: Store + 'static, L: Send + 'static>(
     let (snapshot_meta, changed) = match meta {
         ContentMetadata::Replace(mut new, old) => {
             new.pending = false;
-            let changed = (old.clone().unwrap_or_default() != new).then(|| (new.clone(), old));
-            (Some(new), changed)
+            let changed =
+                (old.clone().unwrap_or_default() != *new).then(|| (ResourceMeta::clone(&new), old));
+            (Some(*new), changed)
         }
         ContentMetadata::Unchanged(meta) => (meta, None),
     };
@@ -2829,7 +2831,9 @@ async fn write_with_meta<S: Store + 'static, L: Send + 'static>(
             .to_string(),
         );
         let snapshot = match snapshot_meta {
-            Some(meta) => CommitSnapshot::Ready(access::Snapshot::from_parts(meta, format)),
+            Some(meta) => {
+                CommitSnapshot::Ready(Box::new(access::Snapshot::from_parts(meta, format)))
+            }
             None => CommitSnapshot::Patch(format),
         };
         let uri = uri.to_string();
@@ -3011,7 +3015,7 @@ async fn update<S: Store + 'static>(
         uri,
         req.body.clone(),
         &content_type,
-        ContentMetadata::Replace(rmeta, old_rmeta),
+        ContentMetadata::Replace(Box::new(rmeta), old_rmeta),
         req.admission.clone(),
     )
     .await;
@@ -5727,7 +5731,7 @@ where
         (
             parent.filter(|_| landed),
             w.is_ok()
-                .then_some((event, CommitSnapshot::Ready(snapshot))),
+                .then_some((event, CommitSnapshot::Ready(Box::new(snapshot)))),
         )
     };
     match hold_locks(state, locks, req.admission.clone(), after, write).await {
@@ -5921,7 +5925,8 @@ mod tests {
         for (k, v) in headers {
             h.append(
                 header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
-                v.parse().unwrap(),
+                // Preserve obs-text in conditional headers as received on the wire.
+                header::HeaderValue::from_bytes(v.as_bytes()).unwrap(),
             );
         }
         let (path, query) = match path.split_once('?') {
@@ -8724,6 +8729,16 @@ mod tests {
         assert_eq!(r.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
         let h = [text, ("content-encoding", "identity")];
         assert!(call(&st, "PUT", "/x", &h, "c").await.status().is_success());
+    }
+
+    #[test]
+    fn conditional_read_compares_opaque_tag_bytes() {
+        let req = request("GET", "/x", &[("if-none-match", "\"caf\u{e9}\"")], "");
+        assert_eq!(
+            read_refusal(&req, "\"caf\u{e9}\""),
+            Some(StatusCode::NOT_MODIFIED)
+        );
+        assert_eq!(read_refusal(&req, "\"cafe\""), None);
     }
 
     /// Review finding: only the first field line of a conditional header was read, so a second

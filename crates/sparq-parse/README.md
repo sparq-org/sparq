@@ -19,7 +19,7 @@ Gzip encoder backend is a build-time choice: `miniz_oxide` by default, opt-in
 
 > **Internal crate — not on crates.io** (`publish = false`). The design is gated
 > on a measured baseline; it is consumed inside the workspace, not as a
-> standalone public API.
+> standalone public API. Use zstd 0.14 with `PreparedDict::decoder()`.
 
 Design + baseline:
 [`research/custom-parsers-D4-compressed-serialization.md`](../../research/custom-parsers-D4-compressed-serialization.md).

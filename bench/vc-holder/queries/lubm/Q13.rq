@@ -1,0 +1,5 @@
+# LUBM Q13 per holder. holder: grad. primary: UndergraduateDegreeCredential. tier: entailed.
+# Unchanged; the degree credential states hasAlumnus (inverse of degreeFrom) and ub:Person. The university constant is the holder's degree university.
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX ub: <http://swat.cse.lehigh.edu/onto/univ-bench.owl#>
+SELECT ?X WHERE { ?X rdf:type ub:Person . {{univ=<http://www.University0.edu>}} ub:hasAlumnus ?X . }

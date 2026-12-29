@@ -8,7 +8,7 @@
 // the /sparq basePath). It also asserts ESC closes the dialog.
 //
 // The palette is pure UI wired to the single GROUPS source — it needs no wasm bundle — so this
-// runs on the light site-e2e lane unconditionally (unlike the runner/ZK specs that gate on wasm).
+// runs unconditionally (unlike the runner/ZK specs that gate on wasm).
 //
 // DOM anchors: the cmdk dialog exposes its accessible name "Command palette"; items are real
 // listbox options reachable by role + accessible name. No copy-scraping of layout text.
@@ -18,6 +18,7 @@ import { test, expect, type Page } from "@playwright/test";
 // proxy for "the global ⌘K listener is armed", replacing the fixed 500ms sleep
 // (research/web-gui-test-program.md §1.1; no-timeout grep gate).
 import { waitForAppReady } from "./support/app-ready";
+import { BasePage } from "./support/page-objects/base-page";
 
 // Relative (no leading slash) so it resolves UNDER the baseURL's `/sparq/` basePath — a
 // leading slash would target the origin root and miss the basePath entirely. /papers is a
@@ -78,7 +79,9 @@ test("opens with the keyboard shortcut, filters, and navigates on Enter", async 
 
 test("the header trigger opens the palette and ESC closes it", async ({ page }) => {
   // OPEN via the visible header trigger button (the discoverable affordance).
-  await page.getByRole("button", { name: /Search \(Command-K\)/i }).click();
+  const trigger = new BasePage(page).commandPaletteTrigger();
+  await expect(trigger).toHaveAttribute("aria-keyshortcuts", "Meta+K Control+K");
+  await trigger.click();
   await expect(palette(page)).toBeVisible();
 
   // ESC closes it — a11y requirement; the route does not change.

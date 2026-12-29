@@ -210,3 +210,26 @@ pub fn hidden_holder_set<let D: u32>(
     // (5) membership of the holder-key digest in the committed set (hides WHICH).
     holder_set_membership::<D>(hpk, holder_set_root, index, siblings);
 }
+
+// Post-quantum holder binding: a hash-preimage holder key. The issuer signs
+// `holder_hash_key(hsk)` into the credential; the holder proves knowledge of
+// `hsk` inside the query proof, whose public inputs carry the request digest.
+// Unforgeability rests on Poseidon2 preimage resistance and the knowledge
+// soundness of the proof system; binding the key to one request additionally
+// needs simulation extractability (non-malleability) of that proof system.
+// Bit-compatible with `sparq_zk::hbs::holder_hash_key`.
+
+// "ZKSIG_HH" -- distinct from the Baby Jubjub holder-key digest tag ZKSIG_HK.
+pub global HOLDER_HASH_DOMAIN: Field = 0x5a4b5349475f4848;
+
+/// One Poseidon2 permutation (two inputs, one sponge call).
+pub fn holder_hash_key(hsk: Field) -> Field {
+    Poseidon2::hash([HOLDER_HASH_DOMAIN, hsk], 2)
+}
+
+/// Proof of knowledge of the preimage of an issuer-attested holder hash key.
+/// The zero secret is refused, matching the host derivation.
+pub fn holder_preimage_pok(holder_key: Field, hsk: Field) {
+    assert(hsk != 0, "zero holder secret");
+    assert(holder_hash_key(hsk) == holder_key, "holder hash key mismatch");
+}

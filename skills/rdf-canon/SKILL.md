@@ -94,6 +94,7 @@ For untrusted graphs, pass explicit work limits with
 `sparq_canon::issue_quads_appendix_a_bounded_with::<sha2::Sha256>(&quads, &limits)?`.
 The map pairs input blank-node labels with `c14nN` identifiers, both without
 the `_:` prefix. Compute a fresh map for each disclosed subset.
+Use the same limits and digest as the Appendix A serializer.
 
 ### Text in, text out (`canonicalize_nquads`)
 

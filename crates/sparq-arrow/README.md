@@ -40,7 +40,7 @@ assert_eq!(restored.rows, result.rows);
 ```
 
 `cargo add sparq-arrow --git https://github.com/sparq-org/sparq --features arrow`, with `sparq-core` and
-`sparq-engine` from the same git source so `QueryResult` types match (in-workspace: `cargo build -p sparq-arrow --features arrow`).
+`sparq-engine` from the same git source. Use Arrow 60 for code that exchanges `RecordBatch` or `Schema` values.
 
 To serialize the same term-struct batch as an in-memory Parquet file, enable the
 default-OFF `parquet` feature:

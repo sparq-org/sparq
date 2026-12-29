@@ -115,7 +115,7 @@
 
 # sq-it1x: opt-in MVCC / ACID transaction isolation. The whole `txn`
 # module (`src/txn.rs`, gated `pub mod txn` in lib.rs) and its in-src unit tests
-# (`txn::tests::*`, 3) plus the whole-file `tests/mvcc_txn.rs` suite (13;
+# (`txn::tests::*`, 3) plus the whole-file `tests/federation_features/mvcc_txn.rs` suite (13;
 # `#![cfg(feature = "txn")]`) are all `#[cfg(feature = "txn")]`, so the default
 # build (and ci.yml's `--workspace --all-targets` archive, which passes NO
 # `--features`) compiled them EMPTY and ran ZERO of the 16 tests — the silent
@@ -139,7 +139,7 @@
 # sq-bif.12: vectorized (columnar / vector-at-a-time) primitives. The
 # `chunk` module (`pub mod chunk` + the `DataChunk`/`VecCmp`/`SelVec` re-exports),
 # its 9 in-src unit tests AND the new end-to-end differential suite
-# (`tests/vectorized_exec_differential.rs`, `#![cfg(feature = "vectorized")]`,
+# (`tests/differentials/vectorized_exec_differential.rs`, `#![cfg(feature = "vectorized")]`,
 # which proves the columnar gather/selection kernels are multiset-equal to the
 # scalar SPARQL FILTER path) are ALL `#[cfg(feature = "vectorized")]`, so the
 # default build (and ci.yml's `--workspace --all-targets` archive, which passes NO
@@ -156,7 +156,7 @@
 
 # sq-bif.12: the materialised-view / query-result cache. The `cache`
 # module + the `ResultCache`/`CacheStats`/`is_cacheable` re-exports and the whole
-# `tests/result_cache.rs` suite (`#![cfg(feature = "result-cache")]`, incl. the new
+# `tests/federation_features/result_cache.rs` suite (`#![cfg(feature = "result-cache")]`, incl. the new
 # INSERT/DELETE/UPDATE/CLEAR write-invalidation tests) are all
 # `#[cfg(feature = "result-cache")]`, so the default build compiled them EMPTY and
 # ran ZERO of them — `result-cache` had NO leg here (a pre-existing silent gap). No
@@ -234,7 +234,7 @@
 # `scan_to_bindings` prefilter parameter + its construction in `eval_bgp_binary` are ALL
 # `#[cfg(feature = "semijoin-bitmap")]`, so the default build (and ci.yml's `--workspace
 # --all-targets` archive, which passes NO `--features`) compiled them EMPTY. The
-# end-to-end equivalence suite `tests/semijoin_differential.rs` is INTENTIONALLY NOT
+# end-to-end equivalence suite `tests/differentials/semijoin_differential.rs` is INTENTIONALLY NOT
 # feature-gated (it runs in both states to prove on==off), but the in-src unit tests are
 # gated and run ZERO times by default — the silent gap this lane closes. No new dep
 # (`semijoin-bitmap = []`, only the already-direct sparq-core + rustc-hash) and no
@@ -256,7 +256,7 @@
 # `#[cfg(feature = "yannakakis")]`, so the default build (and ci.yml's `--workspace
 # --all-targets` archive, which passes NO `--features`) compiled them EMPTY and ran ZERO of
 # them — the silent gap this lane closes. The end-to-end equivalence suite
-# `tests/yannakakis_differential.rs` is INTENTIONALLY NOT feature-gated (it runs in BOTH
+# `tests/differentials/yannakakis_differential.rs` is INTENTIONALLY NOT feature-gated (it runs in BOTH
 # states to prove on==off), but the in-src unit tests are gated and run ZERO times by
 # default. The feature IMPLIES `semijoin-bitmap` (it reuses `KeyFilter`); the off path is
 # byte-identical (no `not(feature=…)` divergence). No new dep (`yannakakis =
@@ -332,6 +332,12 @@
   features: "value-join,explain-json"
   test: true
 
+# Check filtered plans with the server planner and ID comparisons enabled.
+- name: "sparq-engine (value-join + id-filter-fastpath)"
+  crate: "sparq-engine"
+  features: "value-join,id-filter-fastpath,algebra-rewrite,dp-planner"
+  test: true
+
 # sq-7d3dj.30.11 (#1785): the `id-filter-fastpath` opt-in id-level `=`/`!=`
 # FILTER fast path gates ALL 19 of its tests behind
 # `#[cfg(all(test, feature = "id-filter-fastpath"))]` — the `idfast_unit` module in
@@ -354,22 +360,8 @@
   features: "id-filter-fastpath"
   test: true
 
-# sq-7d3dj.30.20: the `antijoin-static-decline` opt-in fix gates ALL of its code
-# (the static early-decline gate + `cond_has_seedable_correlation` in exec.rs and the
-# `EARLY_DECLINED`/`record_early_decline`/`early_declined` test-stat surface) behind
-# `#[cfg(feature = "antijoin-static-decline")]`, so the default build (and ci.yml's
-# `--workspace --all-targets` archive, which passes NO `--features`) compiled them EMPTY.
-# The whole-file result-equivalence + non-vacuity suite
-# `tests/antijoin_static_decline_differential.rs` runs its equivalence + mutation tests in
-# BOTH states (to prove on==off), but its non-vacuity test
-# (`early_decline_fires_on_q07_not_on_q06`, asserting the gate FIRES on the bare-`!bound` q07
-# shape and NOT on the correlated q06 shape) is `#[cfg(feature = "antijoin-static-decline")]`
-# and runs ZERO times without this leg — the silent gap this lane closes. No new dep
-# (`antijoin-static-decline = []`, only the already-direct oxrdf/spargebra + rustc-hash; no
-# `unsafe`) and no `not(feature=…)` divergence (the off path is byte-identical), so a single
-# isolated leg covers it; verified `cargo test -p sparq-engine --features antijoin-static-decline`
-# runs the suite green and `cargo clippy -p sparq-engine --all-targets --features
-# antijoin-static-decline -- -D warnings` is clean.
+# sq-7d3dj.30.20: `antijoin-static-decline` no longer gates any code. The check it named is
+# always on and its tests run in every build. This leg keeps the retained feature name building.
 - name: "sparq-engine (antijoin-static-decline)"
   crate: "sparq-engine"
   features: "antijoin-static-decline"
@@ -408,4 +400,12 @@
 - name: "sparq-engine (spatial-exact-pushdown)"
   crate: "sparq-engine"
   features: "spatial-exact-pushdown"
+  test: true
+
+# Executor for the tests that need `vectorized` and `zk` together (columnar_filter_seam, tri-mask
+# and byte-identity differentials) and for src/exec/lazy_strkey_differential.rs. No
+# single-feature leg compiles the first group.
+- name: "sparq-engine (vectorized + zk + topk-lazy-strkey)"
+  crate: "sparq-engine"
+  features: "vectorized,zk,topk-lazy-strkey"
   test: true

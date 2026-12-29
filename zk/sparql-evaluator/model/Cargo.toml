@@ -11,9 +11,17 @@ evaluate = ["dep:sparq-engine", "dep:sparq-core", "dep:spargebra", "dep:oxrdf", 
 graph-results = ["evaluate", "dep:sparq-canon", "sparq-engine/deterministic-blank-nodes"]
 # V5 issuer-authenticated RDF model; also compiled by the separate V5
 # guest (`methods/guest-authrdf`), never by the exact guest. No receipt is recorded.
-authenticated-rdf = ["graph-results", "dep:ed25519-dalek", "dep:p256", "dep:ml-dsa"]
+authenticated-rdf = ["graph-results", "dep:ed25519-dalek", "dep:p256", "dep:ml-dsa",
+    "dep:base64", "dep:oxjsonld", "dep:hmac", "dep:ciborium",
+    "dep:json-event-parser", "dep:sparq-zkrdf"]
 
 [dependencies]
+json-event-parser = { version = "0.2", optional = true }
+base64 = { version = "0.22", optional = true }
+oxjsonld = { version = "0.2.5", optional = true }
+hmac = { version = "0.12", optional = true }
+ciborium = { version = "0.2", optional = true }
+sparq-zkrdf = { path = "../../../crates/sparq-zkrdf", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

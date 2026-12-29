@@ -1,13 +1,13 @@
 // sq-11664 — Tripwire that the sparq-py wheel's DEFAULT feature set keeps
-// the three planner/optimizer features the CLI ships (`dp-planner`, `algebra-rewrite`,
-// `antijoin-static-decline`) lit — the shipped pip wheel must execute the same rewritten
+// the two planner/optimizer features the CLI ships (`dp-planner`, `algebra-rewrite`)
+// lit — the shipped pip wheel must execute the same rewritten
 // plans the CLI and the canonical benchmarks measure.
 //
 // Root cause (sq-hmd7l.18 first read, 2026-07-10): the wheel built sparq-engine with
 // LIBRARY-default features only, causing a ~100× regression on rewrite-dependent queries
 // (SP2Bench q03b/q03c: ~1.2 ms wheel vs ~11–14 µs sparq-cli engine-internal).
 //
-// These tests are COMPILE-TIME + BEHAVIORAL tripwires — if any of the three features
+// These tests are COMPILE-TIME + BEHAVIORAL tripwires — if either feature
 // is dropped from the sparq-engine dep in Cargo.toml, the relevant #[cfg(feature = …)]
 // arm fails to compile in per-crate CI lanes.
 //
@@ -16,8 +16,8 @@
 // cdylib from being compiled as a test harness but does NOT affect [[test]] targets.
 //
 // The coverage ratchet: each public-surface change needs at LEAST one direct test per
-// public fn. Here the "surface" is the wheel's feature configuration; the three tests
-// below each cover one feature axis.
+// public fn. Here the "surface" is the wheel's feature configuration; the tests
+// below cover each feature axis.
 
 #[cfg(feature = "algebra-rewrite")]
 use spargebra::SparqlParser;
@@ -118,20 +118,11 @@ fn dp_planner_installs_and_query_result_correct() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. antijoin-static-decline: the static early-decline path is reachable
+// 3. OPTIONAL with a term that may be missing
 // ---------------------------------------------------------------------------
 
-/// COMPILE-TIME witness: `sparq_engine::theta_antijoin_testing::early_declined()`
-/// only exists when the engine's `antijoin-static-decline` feature is on. If the
-/// feature is dropped from Cargo.toml, this fails to compile in the per-crate CI lane.
-///
-/// BEHAVIORAL half: a bare-`!bound` OPTIONAL (the q07 shape) with antijoin-static-decline
-/// ON returns the correct answer (the decline is a plan-order fix, not a result change).
-#[cfg(feature = "antijoin-static-decline")]
 #[test]
-fn antijoin_static_decline_reachable_and_optional_result_correct() {
-    use sparq_engine::theta_antijoin_testing;
-
+fn optional_result_correct() {
     let graph = sparq_core::Graph::load_str(
         "<http://ex/a> <http://ex/p> \"x\" .\n\
          <http://ex/b> <http://ex/p> \"y\" .\n\
@@ -140,17 +131,11 @@ fn antijoin_static_decline_reachable_and_optional_result_correct() {
     )
     .expect("load fixture");
 
-    // q07-shape: join + OPTIONAL where !bound check discriminates the match.
     // ?s with ex:p but without ex:q → a; ?s with ex:p and ex:q → b (with qval).
-    theta_antijoin_testing::reset_stats();
     let rows = sparq_engine::query(
         &graph,
         "SELECT ?s ?qval WHERE { ?s <http://ex/p> ?v OPTIONAL { ?s <http://ex/q> ?qval } } ORDER BY ?s",
     )
     .expect("query");
     assert_eq!(rows.rows.len(), 2, "two solutions: {:?}", rows.rows);
-
-    // early_declined() is the compile-time proof the feature is wired: calling it
-    // would panic if antijoin-static-decline were absent at build time.
-    let _ = theta_antijoin_testing::early_declined();
 }

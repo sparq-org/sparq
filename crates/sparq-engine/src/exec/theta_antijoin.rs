@@ -5,11 +5,7 @@ thread_local! {
     static FIRED: Cell<bool> = const { Cell::new(false) };
     static CORRELATED_ROWS: Cell<usize> = const { Cell::new(0) };
     static BINDINGS_EVALUATED: Cell<usize> = const { Cell::new(0) };
-    /// (sq-7d3dj.30.20) Count of anti-join shapes the STATIC early-decline
-    /// gate (opt-in `antijoin-static-decline`) rejected BEFORE the mandatory left side
-    /// was evaluated — i.e. the redundant left evaluations this feature saved. Test-only
-    /// signal for the non-vacuity check; only ever incremented under the feature.
-    #[cfg(feature = "antijoin-static-decline")]
+    /// Shapes without a usable correlation, run with one left evaluation. Test-only signal.
     static EARLY_DECLINED: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -25,14 +21,12 @@ pub(crate) fn set_enabled(v: bool) -> bool {
     ENABLED.with(|e| e.replace(v))
 }
 
-/// Records one STATIC early-decline (the feature saved one redundant left evaluation).
-#[cfg(feature = "antijoin-static-decline")]
+/// Records one shape without a usable correlation.
 pub(crate) fn record_early_decline() {
     EARLY_DECLINED.with(|e| e.set(e.get().saturating_add(1)));
 }
 
-/// Number of static early-declines since the last [`reset_stats`] (feature-gated).
-#[cfg(feature = "antijoin-static-decline")]
+/// Number of static early-declines since the last [`reset_stats`].
 pub(crate) fn early_declined() -> usize {
     EARLY_DECLINED.with(|e| e.get())
 }
@@ -42,7 +36,6 @@ pub(crate) fn reset_stats() {
     FIRED.with(|f| f.set(false));
     CORRELATED_ROWS.with(|c| c.set(0));
     BINDINGS_EVALUATED.with(|b| b.set(0));
-    #[cfg(feature = "antijoin-static-decline")]
     EARLY_DECLINED.with(|e| e.set(0));
 }
 

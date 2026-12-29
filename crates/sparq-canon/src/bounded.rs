@@ -58,21 +58,25 @@ pub fn canonicalize_quads_bounded_with<D: Digest>(
     canonicalize_bounded::<D>(dataset, limits, NQuadsSerialization::Legacy)
 }
 
+fn options(
+    limits: &CanonicalizationLimits,
+    serialization: NQuadsSerialization,
+) -> crate::rdfc::CanonicalizationOptions {
+    crate::rdfc::CanonicalizationOptions {
+        hndq_call_limit: Some(limits.max_hndq_calls),
+        permutation_limit: Some(limits.max_permutation_steps),
+        serialization,
+    }
+}
+
 fn canonicalize_bounded<D: Digest>(
     dataset: &[Quad],
     limits: &CanonicalizationLimits,
     serialization: NQuadsSerialization,
 ) -> Result<String, CanonError> {
     let quads = prepare(dataset, limits)?;
-    let result = crate::rdfc::canonicalize_quads_with::<D>(
-        &quads,
-        &crate::rdfc::CanonicalizationOptions {
-            hndq_call_limit: Some(limits.max_hndq_calls),
-            permutation_limit: Some(limits.max_permutation_steps),
-            serialization,
-        },
-    )
-    .map_err(|error| CanonError::Canonicalization(error.to_string()))?;
+    let result = crate::rdfc::canonicalize_quads_with::<D>(&quads, &options(limits, serialization))
+        .map_err(|error| CanonError::Canonicalization(error.to_string()))?;
     if result.len() > limits.max_output_bytes {
         return Err(capacity("canonical output capacity"));
     }
@@ -87,20 +91,30 @@ pub fn issue_quads_bounded_with<D: Digest>(
     dataset: &[Quad],
     limits: &CanonicalizationLimits,
 ) -> Result<HashMap<String, String>, CanonError> {
-    issue_bounded::<D>(dataset, limits, NQuadsSerialization::Legacy)
-        .map(|issued| issued.into_iter().collect())
+    issue_bounded_map::<D>(dataset, limits, NQuadsSerialization::Legacy)
 }
 
-/// Issue blank-node labels with Appendix A hashing and explicit RDFC work limits.
+/// Issues labels using the same Appendix A hashes and work limits as
+/// [`canonicalize_quads_appendix_a_with`] with explicit limits.
 ///
 /// # Errors
-/// Rejects unsupported RDF terms, exceeded limits and canonicalization failures.
+/// Rejects RDF 1.2 terms, excessive input or work and library failures.
 pub fn issue_quads_appendix_a_bounded_with<D: Digest>(
     dataset: &[Quad],
     limits: &CanonicalizationLimits,
 ) -> Result<HashMap<String, String>, CanonError> {
-    issue_bounded::<D>(dataset, limits, NQuadsSerialization::AppendixA)
-        .map(|issued| issued.into_iter().collect())
+    issue_bounded_map::<D>(dataset, limits, NQuadsSerialization::AppendixA)
+}
+
+fn issue_bounded_map<D: Digest>(
+    dataset: &[Quad],
+    limits: &CanonicalizationLimits,
+    serialization: NQuadsSerialization,
+) -> Result<HashMap<String, String>, CanonError> {
+    let issued = issue_bounded::<D>(dataset, limits, serialization)?;
+    #[cfg(target_os = "zkvm")]
+    let issued = issued.into_iter().collect();
+    Ok(issued)
 }
 
 /// Issues bounded RDFC-1.0 labels into an ordered map.
@@ -114,8 +128,10 @@ pub fn issue_quads_bounded_ordered_with<D: Digest>(
     dataset: &[Quad],
     limits: &CanonicalizationLimits,
 ) -> Result<std::collections::BTreeMap<String, String>, CanonError> {
-    issue_bounded::<D>(dataset, limits, NQuadsSerialization::Legacy)
-        .map(|issued| issued.into_iter().collect())
+    let issued = issue_bounded::<D>(dataset, limits, NQuadsSerialization::Legacy)?;
+    #[cfg(not(target_os = "zkvm"))]
+    let issued = issued.into_iter().collect();
+    Ok(issued)
 }
 
 fn issue_bounded<D: Digest>(
@@ -124,15 +140,8 @@ fn issue_bounded<D: Digest>(
     serialization: NQuadsSerialization,
 ) -> Result<WorkMap<String, String>, CanonError> {
     let quads = prepare(dataset, limits)?;
-    crate::rdfc::issue_quads_with::<D>(
-        &quads,
-        &crate::rdfc::CanonicalizationOptions {
-            hndq_call_limit: Some(limits.max_hndq_calls),
-            permutation_limit: Some(limits.max_permutation_steps),
-            serialization,
-        },
-    )
-    .map_err(|error| CanonError::Canonicalization(error.to_string()))
+    crate::rdfc::issue_quads_with::<D>(&quads, &options(limits, serialization))
+        .map_err(|error| CanonError::Canonicalization(error.to_string()))
 }
 
 fn capacity(message: &str) -> CanonError {

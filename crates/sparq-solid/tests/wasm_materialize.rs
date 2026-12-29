@@ -16,7 +16,7 @@
 
 #![cfg(target_arch = "wasm32")]
 
-use sparq_solid::{materialize_acp, materialize_wac, AUTH_GRAPH};
+use sparq_solid::{materialize_acp, materialize_wac, MaterializeStats, PodStore, AUTH_GRAPH};
 use wasm_bindgen_test::*;
 
 // A single .acl that grants alice Read on the pod root (mirrors the `materialize_wac`
@@ -28,6 +28,18 @@ const WAC_NQUADS: &str = r#"
 <https://pod.ex/.acl#owner> <http://www.w3.org/ns/auth/acl#agent> <https://alice.ex/card#me> <https://pod.ex/.acl> .
 <https://pod.ex/.acl#owner> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Read> <https://pod.ex/.acl> .
 "#;
+
+/// Every timing is reported as `0.0` on wasm32: the total and each phase.
+fn assert_untimed(stats: &MaterializeStats) {
+    let timings = [
+        stats.millis,
+        stats.assemble_millis,
+        stats.reason_millis,
+        stats.install_millis,
+        stats.index_millis,
+    ];
+    assert_eq!(timings, [0.0; 5], "wasm32 reports no wall-clock timing");
+}
 
 // One ACR granting alice Read on all members of the pod root (mirrors the
 // `materialize_acp` doctest fixture).
@@ -50,7 +62,7 @@ fn wac_materialize_does_not_trap_on_wasm32() {
     assert!(stats.auth_triples > 0, "auth view must be non-empty");
     assert_eq!(stats.strata_facts.len(), 1, "WAC is a single stratum");
     // Timing is unavailable on wasm32 (Instant cfg-gated off) — reported as 0.0.
-    assert_eq!(stats.millis, 0.0, "wasm32 reports no wall-clock timing");
+    assert_untimed(&stats);
     // The view is installed as an ordinary named graph.
     assert!(
         graph.named().iter().any(|(name, _)| matches!(
@@ -68,5 +80,20 @@ fn acp_materialize_does_not_trap_on_wasm32() {
     let stats = materialize_acp(&mut graph).expect("materialize_acp must not trap on wasm32");
     assert!(stats.auth_triples > 0, "auth view must be non-empty");
     assert_eq!(stats.strata_facts.len(), 3, "ACP runs three strata");
-    assert_eq!(stats.millis, 0.0, "wasm32 reports no wall-clock timing");
+    assert_untimed(&stats);
+}
+
+/// A `PodStore` rebuild runs clock laps of its own (resource enumeration, index rebuild):
+/// they must not trap on wasm32 either, and `last_rebuild` records the zero timings.
+#[wasm_bindgen_test]
+fn pod_store_rebuild_does_not_trap_on_wasm32() {
+    let graph =
+        sparq_core::Graph::load_dataset(WAC_NQUADS, "nquads").expect("nquads must load in wasm");
+    let mut store = PodStore::new(graph);
+    let stats = store
+        .materialize_wac()
+        .expect("PodStore::materialize_wac must not trap on wasm32");
+    assert!(stats.auth_triples > 0, "auth view must be non-empty");
+    assert_untimed(&stats);
+    assert_untimed(store.last_rebuild().expect("the rebuild is recorded"));
 }

@@ -26,7 +26,7 @@
 // [OPUS-4.8] sq-4hiqe — the /try workbench-shell shot was removed with the /try playground.
 import type { Page } from "@playwright/test";
 
-import { test, expect, gotoAppReady, runnerStateLocator } from "../support";
+import { BasePage, test, expect, gotoAppReady, runnerStateLocator } from "../support";
 
 /** Every dynamic region opted into the mask convention (one locator masks all matches). */
 function vrMasks(page: Page) {
@@ -96,7 +96,7 @@ test("nav + command-palette-open overlay", async ({ page }, testInfo) => {
   if (testInfo.project.name === "visual-mobile") {
     await page.keyboard.press("Control+KeyK");
   } else {
-    await page.getByRole("button", { name: /Search \(Command-K\)/ }).click();
+    await new BasePage(page).commandPaletteTrigger().click();
   }
   await expect(page.getByRole("dialog", { name: "Command palette" })).toBeVisible();
   await fontsReady(page);

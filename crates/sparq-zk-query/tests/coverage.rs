@@ -25,6 +25,20 @@ fn corpus() -> Value {
         .unwrap(),
     )
     .unwrap();
+    // The shared SELECT/ASK profile uses this identity query as an admission
+    // negative. For the graph profile its exact answer is the entire source.
+    let identity = corpus["cases"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|case| case["id"] == "reject-construct")
+        .unwrap();
+    let source = include_str!("../../../zk/sparql-evaluator/fixtures/conformance/core.nt");
+    let mut lines: Vec<_> = source.lines().collect();
+    lines.sort_unstable();
+    identity["expected"] = serde_json::json!({
+        "kind": "result", "result": {"Graph": {"ntriples": lines.join("\n") + "\n"}}
+    });
     let local: Vec<Value> =
         serde_json::from_str(include_str!("../../../zk/noir-query/fixtures/conformance.json"))
             .unwrap();
@@ -94,6 +108,17 @@ const B: Bounds = Bounds {
     quads_per_credential: 16,
     rows_per_table: 4,
 };
+
+fn bounds(fixture: &Value) -> Bounds {
+    if fixture["id"] == "reject-construct" {
+        Bounds {
+            rows_per_table: 16,
+            ..B
+        }
+    } else {
+        B
+    }
+}
 
 fn package_optional_cases() -> impl Iterator<Item = (Value, sparq_zk_query::plan::Plan)> {
     let bounds = Bounds {
@@ -200,10 +225,10 @@ fn manifest_covers_the_corpus_without_overstating_and_never_lowers_the_floor() {
         match entry["status"].as_str().unwrap() {
             "passing" => {
                 assert_eq!(fixture["expected"]["kind"], "result");
-                lower(fixture["query"].as_str().unwrap(), B).unwrap();
+                lower(fixture["query"].as_str().unwrap(), bounds(fixture)).unwrap();
             }
             "refused" => assert_eq!(
-                lower(fixture["query"].as_str().unwrap(), B)
+                lower(fixture["query"].as_str().unwrap(), bounds(fixture))
                     .unwrap_err()
                     .to_string(),
                 entry["refusal"].as_str().unwrap()
@@ -386,12 +411,21 @@ fn assert_noir_reference(reference: &str, rejection: bool) {
     assert!(function
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'_'));
-    let source = std::fs::read_to_string(
-        root()
-            .join("zk/noir-query/core/src")
-            .join(format!("{module}.nr")),
-    )
-    .expect("referenced Noir module");
+    let directory = root().join("zk/noir-query/core/src");
+    // The indexed module is inline to preserve the file IDs in existing artifacts.
+    let source = if module == "indexed" {
+        let library = std::fs::read_to_string(directory.join("lib.nr")).unwrap();
+        let (_, body) = library
+            .split_once("\npub mod indexed {\n")
+            .expect("indexed module");
+        body.split_once("\n}\n")
+            .expect("indexed module end")
+            .0
+            .to_owned()
+    } else {
+        std::fs::read_to_string(directory.join(format!("{module}.nr")))
+            .expect("referenced Noir module")
+    };
     let declaration = format!("fn {function}(");
     let preceding = source
         .split_once(&declaration)
@@ -416,6 +450,7 @@ fn assert_noir_reference(reference: &str, rejection: bool) {
 fn assert_expected(trace: &Trace, fixture: &Value) {
     let expected = &fixture["expected"]["result"];
     match &trace.result {
+        ResultValue::Construct(_) => unreachable!("graph oracle checks canonical bytes"),
         ResultValue::Ask(value) => assert_eq!(Some(*value), expected["Ask"].as_bool()),
         ResultValue::Select { variables, rows } => {
             let expected = &expected["Select"];
@@ -465,7 +500,7 @@ fn corpus_cases_execute_with_engine_expected_result_and_altered_witness_controls
     ) else {
         return;
     };
-    execute_corpus_cases(|fixture| !is_property_path_case(fixture));
+    execute_corpus_cases(|fixture| !is_property_path_case(fixture) && !is_construct(fixture));
     support::complete(gate);
 }
 
@@ -479,6 +514,23 @@ fn property_path_corpus_executes_with_altered_witness_controls() {
         return;
     };
     execute_corpus_cases(is_property_path_case);
+    support::complete(gate);
+}
+
+fn is_construct(fixture: &Value) -> bool {
+    fixture["expected"]["result"]["Graph"].is_object()
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn construct_corpus_executes_with_altered_witness_controls() {
+    let Some(gate) = support::gate(
+        "construct_corpus_executes_with_altered_witness_controls",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    execute_corpus_cases(is_construct);
     support::complete(gate);
 }
 
@@ -516,7 +568,7 @@ fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
         if fixture["expected"]["kind"] != "result" {
             continue;
         }
-        let plan = match lower(query, B) {
+        let plan = match lower(query, bounds(fixture)) {
             Ok(plan) => plan,
             Err(_) if entry["status"] != "passing" => continue,
             Err(e) => panic!("{}: {e}", fixture["id"]),
@@ -586,41 +638,37 @@ fn compiler_agreement_for_every_passing_plan() {
             .iter()
             .find(|f| f["id"] == entry["id"])
             .unwrap();
-        let plan = lower(fixture["query"].as_str().unwrap(), B).unwrap();
+        let plan = lower(fixture["query"].as_str().unwrap(), bounds(fixture)).unwrap();
         programs.entry(plan.hash()).or_insert(plan);
     }
     assert!(
         !programs.is_empty(),
         "compiler ratchet has no passing plans"
     );
-    let mut compared = std::collections::BTreeMap::new();
-    for (hash, plan) in &programs {
+    let compare = |plan: &sparq_zk_query::plan::Plan| {
         let package = sparq_zk_query::codegen::generate_operator_fixture(plan).unwrap();
         let workspace = Workspace::new(&package);
         let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
         let artifact = driver.compile().unwrap();
         let cache = workspace.0.join("wasm-cache");
-        let check = |key: &std::path::Path| {
-            let output = support::live_tool(&gate, "node")
-                .arg(root().join("zk/noir-query/compiler-agreement/check.mjs"))
-                .arg(workspace.0.join(&package.name))
-                .arg(&artifact)
-                .arg(key)
-                .arg(&cache)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
-        // Every passing plan, XPath plans included, needs bytecode and key agreement.
-        check(std::path::Path::new("--compile-only"));
         let key_file = workspace.0.join("agreement.vk");
         std::fs::write(&key_file, driver.canonical_vk(&workspace.0).unwrap()).unwrap();
-        check(&key_file);
+        // Every passing plan, XPath plans included, needs bytecode and key agreement.
+        // One call checks both: the ABI and bytecode first, then the key.
+        let output = support::live_tool(&gate, "node")
+            .arg(root().join("zk/noir-query/compiler-agreement/check.mjs"))
+            .arg(workspace.0.join(&package.name))
+            .arg(&artifact)
+            .arg(&key_file)
+            .arg(&cache)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         let record: Value =
             serde_json::from_slice(&std::fs::read(cache.join("compiler-agreement.json")).unwrap())
                 .unwrap();
@@ -635,12 +683,27 @@ fn compiler_agreement_for_every_passing_plan() {
             .collect::<String>();
         assert_eq!(record["native_artifact_digest"], digest);
         eprintln!("Compiler agreement {}: {record}", package.name);
-        assert!(compared.insert(*hash, record).is_none());
-    }
-    assert_eq!(
-        compared.keys().collect::<Vec<_>>(),
-        programs.keys().collect::<Vec<_>>()
-    );
+    };
+    let compared = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let queue = std::sync::Mutex::new(programs.iter());
+    let next = || queue.lock().unwrap().next();
+    let check = |(hash, plan): (&[u8; 32], &sparq_zk_query::plan::Plan)| {
+        compare(plan);
+        assert!(compared.lock().unwrap().insert(*hash));
+    };
+    // The first program runs alone: it fills the WebAssembly backend's CRS directory,
+    // which that backend writes without a lock. The others are independent.
+    check(next().unwrap());
+    std::thread::scope(|scope| {
+        for _ in 0..std::thread::available_parallelism().unwrap().get() {
+            scope.spawn(|| {
+                while let Some(program) = next() {
+                    check(program);
+                }
+            });
+        }
+    });
+    assert!(compared.into_inner().unwrap().iter().eq(programs.keys()));
     support::complete(gate);
 }
 
@@ -669,8 +732,25 @@ fn host_fixture(
         );
         vec![credential.cells(0).unwrap()]
     };
-    let trace = evaluate(plan, &cells, &FixtureEncoder)
+    let mut trace = evaluate(plan, &cells, &FixtureEncoder)
         .unwrap_or_else(|e| panic!("{}: {e}", fixture["id"]));
+    if let Some(expected) = fixture["expected"]["result"]["Graph"]["ntriples"].as_str() {
+        let (_, vocabulary) = dataset(&rdf);
+        let answer = trace.release(plan, &vocabulary, &FixtureEncoder).unwrap();
+        assert_eq!(
+            answer,
+            sparq_zk_query::answer::Answer::Construct {
+                ntriples: expected.into(),
+            },
+            "{query}"
+        );
+        assert_eq!(
+            answer.encode_for_plan(plan).unwrap(),
+            trace.witness_result(plan).unwrap()
+        );
+        fixture_support::assert_engine_graph(query, &rdf, &answer);
+        return (cells, trace);
+    }
     if fixture["expected"]["result"]["Select"]["order"] == "Sequence" {
         // IRIs have no lexical order key in the proof table. Check the
         // complete ordered RDF release against the sequence oracle.
@@ -694,7 +774,7 @@ fn host_fixture(
 fn admitted_corpus_suite_inputs_match_both_host_oracles() {
     for fixture in corpus()["cases"].as_array().unwrap() {
         if fixture["expected"]["kind"] == "result" {
-            if let Ok(plan) = lower(fixture["query"].as_str().unwrap(), B) {
+            if let Ok(plan) = lower(fixture["query"].as_str().unwrap(), bounds(fixture)) {
                 let _checked = host_fixture(fixture, &plan);
             }
         }

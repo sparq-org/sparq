@@ -67,7 +67,10 @@ pub enum OpeningProfile {
     LongObjects,
     Extended,
     /// Indexed suite, full object backing for lexical key checks. Presence admits true positive ASK only.
-    Indexed { run: u32, presence: bool },
+    Indexed {
+        run: u32,
+        presence: bool,
+    },
     EcdsaRdfc2019(EcdsaBounds),
 }
 
@@ -121,7 +124,9 @@ impl OpeningProfile {
             Self::Solid => "solid",
             Self::LongObjects => "long-objects",
             Self::Extended => "extended",
-            Self::Indexed { presence: false, .. } => "indexed",
+            Self::Indexed {
+                presence: false, ..
+            } => "indexed",
             Self::Indexed { presence: true, .. } => "indexed-presence",
             Self::EcdsaRdfc2019(_) => "ecdsa-rdfc-2019",
         }
@@ -136,7 +141,11 @@ impl OpeningProfile {
         OpeningLimits {
             resource,
             object,
-            scalar: if matches!(self, Self::Indexed { .. }) { object } else { 32 },
+            scalar: if matches!(self, Self::Indexed { .. }) {
+                object
+            } else {
+                32
+            },
             datatype: if matches!(self, Self::EcdsaRdfc2019(_)) {
                 53
             } else {

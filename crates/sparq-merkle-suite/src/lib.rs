@@ -3,9 +3,13 @@
 //! New callers use this crate. The frozen detached evaluator still carries its
 //! original SHA-256 implementation; the parity test exercises the existing vectors.
 
+/// Member signed with the stateful hash-based signature.
+pub mod hbs;
+pub mod indexed;
 pub mod keys;
 pub mod metadata;
-pub mod indexed;
+/// Member whose message is signed with ML-DSA-44 and checked outside the proof.
+pub mod mldsa;
 pub mod poseidon;
 #[cfg(feature = "os-random")]
 pub mod random;

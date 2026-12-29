@@ -58,7 +58,8 @@ pub fn signed_message(credential: &p::Credential, key: &sig::PublicKey) -> Resul
 /// older identifiers agree, as the admitted set of `Index::build` already is
 /// for a quad.
 pub fn metadata(config: &str, key: &sig::PublicKey) -> Result<crate::metadata::Metadata, Error> {
-    let metadata = crate::metadata::from_configuration_with(config, key, false)?;
+    let metadata =
+        crate::metadata::from_configuration_with(config, crate::metadata::key_cell(key)?, false)?;
     if let Some(Term::Literal(created)) = &metadata.created {
         let dated = created.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#dateTime";
         if !dated
@@ -127,8 +128,7 @@ impl Index {
         // credential subject.
         if !quads.iter().any(|q| {
             q.subject == *subject
-                && q.predicate.as_str()
-                    == "https://www.w3.org/2018/credentials#credentialSubject"
+                && q.predicate.as_str() == "https://www.w3.org/2018/credentials#credentialSubject"
         }) {
             return Err(Error("missing credential subject"));
         }
@@ -211,13 +211,6 @@ impl Index {
         metadata: Fr,
     ) -> Fr {
         let roots = poseidon2::hash(&[root, self.root(), self.issuer]);
-        p::message_for_suite(
-            suite_id(),
-            salt,
-            count,
-            roots,
-            config,
-            metadata,
-        )
+        p::message_for_suite(suite_id(), salt, count, roots, config, metadata)
     }
 }

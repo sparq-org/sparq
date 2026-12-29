@@ -13,9 +13,11 @@
 # Each grep runs with --include="*.ts" so only TypeScript spec/support files are scanned;
 # shell scripts (*.sh) and config (*.json, *.ts outside these dirs) are not in scope.
 #
-# Usage:  bash support/no-timeout-gate.sh
-#         (run from gui/e2e-playwright/)
+# Usage:  bash gui/e2e-playwright/support/no-timeout-gate.sh   (from any directory)
 set -euo pipefail
+
+# From anywhere else the greps below would find no files and pass.
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 FAIL=0
 

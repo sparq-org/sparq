@@ -36,6 +36,10 @@ export class BasePage {
     return this.primaryNav().getByRole("link", { name, exact: true });
   }
 
+  commandPaletteTrigger(): Locator {
+    return this.page.getByRole("button", { name: "Search… ⌘K", exact: true });
+  }
+
   /** The command-palette dialog (visible only when open). */
   commandPalette(): Locator {
     return this.page.getByRole("dialog", { name: "Command palette" });

@@ -62,10 +62,10 @@
 //!   ([`MpcBackend::run_secure`]) then a secure comparison that
 //!   opens only the verdict ([`crate::compare`]). Routed `Hidden`.
 //!
-//! The routing is data the (untrusted, §4.1) planner produces; the driver does
-//! not trust it for *soundness* (the disclosed-key join independently re-checks
-//! the key is present, and the differential-vs-union-store test is the
-//! correctness anchor), only as the hint for WHICH protocol each operator runs.
+//! The routing is fixed ([`federated_routing`]). The driver takes no plan, so a plan from the
+//! (untrusted, §4.1) planner only describes a run if it has this routing; `accept_plan` in
+//! `sparq-fedplan-mpc` refuses any other. The disclosed-key join independently checks that the
+//! key is present, and the differential-vs-union-store test is the correctness anchor.
 //!
 //! ## Security tier (stated, not papered over)
 //!
@@ -78,13 +78,21 @@
 //! [`FederatedResponse::statement`] / [`crate::proof`].
 
 use crate::backend::{MpcBackend, OperatorClass};
-use crate::compare;
+use crate::federated_binding::{SeenChallenges, VerifierChallenge};
+use crate::field::Fp;
 use crate::holder::Holder;
 use crate::join::{DisclosedKeyJoin, GlobalJoin, JoinPlan};
 use crate::partial::{HolderId, MpcError, PartialResult};
 use crate::proof::ProofStatement;
+use crate::randomness::DistributedRandomness;
 use crate::shamir::ShamirBackend;
+use crate::signed_outcome::{
+    accept_commitments, commit_inputs, query_digest, result_digest, statement_digest,
+    HolderPublicKey, HolderSigningKey, InputOpening, RunTerms, SignedOutcome,
+};
+use crate::wan::{self, ThresholdProtocol};
 use oxrdf::Variable;
+use zeroize::Zeroizing;
 
 /// Where ONE operator of the federated query is routed under the disclosure-
 /// minimisation rule (architecture §4.3 step 3 / RQ2a). This is the explicit,
@@ -106,13 +114,40 @@ pub enum Routing {
 /// One per-operator routing decision in the federated plan: a human label for the
 /// operator + where it is routed. Surfaced in [`FederatedResponse::routing`] so the
 /// disclosed-vs-hidden split (RQ2a) is auditable, not implicit.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperatorRouting {
     /// Human-readable name of the operator (e.g. `"membership-join"`,
     /// `"salary-threshold"`).
     pub operator: String,
     /// Where it is routed (disclosed-in-the-clear vs hidden-in-MPC).
     pub routing: Routing,
+}
+
+/// The predicate that every run of this module sums: each holder's value of it is a private
+/// input. [`federated_routing`] hides the two operators that read it.
+pub const FEDERATED_PRIVATE_INPUT: &str = "http://ex/salary";
+
+/// How every run of this module routes its operators: it discloses the results of the holders'
+/// fragments and joins them in the clear, and it sums the private inputs of **all** holders and
+/// compares the sum with `threshold` inside the MPC.
+///
+/// The routing is fixed: no plan changes it. A party that accepts a plan has to compare the
+/// plan with this first (`accept_plan` in `sparq-fedplan-mpc` does so).
+pub fn federated_routing(threshold: u64) -> Vec<OperatorRouting> {
+    vec![
+        OperatorRouting {
+            operator: "membership-join (global-IRI key-on-key)".into(),
+            routing: Routing::Disclosed,
+        },
+        OperatorRouting {
+            operator: "salary-cumulative-sum".into(),
+            routing: Routing::Hidden(OperatorClass::LinearAggregate),
+        },
+        OperatorRouting {
+            operator: format!("salary-threshold (> {threshold})"),
+            routing: Routing::Hidden(OperatorClass::Comparison),
+        },
+    ]
 }
 
 /// One flatmate's input to the federation: an identity, the holder's own wallet
@@ -161,6 +196,14 @@ pub struct FederatedQuery<'a> {
     /// The public threshold for the secure cumulative-salary comparison (e.g.
     /// `100_000`). Only the boolean `cumulative > threshold` verdict is disclosed.
     pub threshold: u64,
+    /// Further public values that a signed run binds, such as the digests of a query plan.
+    /// Use `&[]` if there are none.
+    ///
+    /// [`signed_run_terms`] and every signed check add them to the query digest, in this order,
+    /// after the threshold and the join variable. The digest covers the length of each one, so
+    /// two different lists never give the same input to the hash. [`run_federated`] ignores
+    /// them. They change no result: the parties only confirm that they agree on them.
+    pub public_parameters: &'a [&'a [u8]],
 }
 
 /// The one verifiable federated response the driver produces (architecture §4.3
@@ -175,7 +218,7 @@ pub struct FederatedResponse {
     /// (the differential correctness anchor).
     pub disclosed_result: PartialResult,
     /// The £100k threshold verdict: `cumulative_salary > threshold`. Computed via
-    /// the secure comparison ([`compare::disclose_threshold_verdict`]) opening
+    /// the secure comparison ([`crate::compare::disclose_threshold_verdict`]) opening
     /// ONLY this bit — the exact cumulative salary is NEVER reconstructed across
     /// the API boundary.
     pub over_threshold: bool,
@@ -212,19 +255,22 @@ impl FederatedResponse {
 /// 2. **join** — the disclosed-key membership join folds over the global IRI
 ///    (`Disclosed` routing); the salary aggregate is routed `Hidden`.
 /// 3. **secure aggregate** — [`MpcBackend::run_secure`] sums the hidden salary
-///    shares; [`compare::disclose_threshold_verdict`] opens ONLY the `> threshold`
+///    shares; [`crate::compare::disclose_threshold_verdict`] opens ONLY the `> threshold`
 ///    bit.
 /// 4. **reconstruct** — the disclosed join result + the verdict bit.
 /// 5. **ProofStatement** — assembled with the real disclosed result; the proof
 ///    itself is the honest stub.
 ///
 /// ## Preconditions (fail-closed, not guessed)
-/// - `flatmates` must be non-empty and the backend's party count must equal the
-///   flatmate count (each flatmate IS a compute party in the honest-majority
-///   model — see [`crate::shamir`] module doc). A mismatch is a descriptive
-///   [`MpcError::Protocol`], not a silent wrong answer.
+/// - `flatmates` must be non-empty, and the backend needs at least as many compute
+///   parties as there are flatmates, because each flatmate is one of them. Any further
+///   parties have no input: they hold shares and compute, which is how two holders can
+///   run with an honest majority of three. Such a party counts towards `t` like any
+///   other, so with `t = 1` it must not collude with either holder. Too few parties, and
+///   fewer than three, is a descriptive [`MpcError::Protocol`], not a silent wrong
+///   answer.
 /// - The secure comparison needs `n >= 2t+1` (a multiplication chain); the
-///   honest-majority constructor guarantees it, and [`compare`] re-checks
+///   honest-majority constructor guarantees it, and [`crate::compare`] re-checks
 ///   fail-closed.
 ///
 /// ## Security tier
@@ -235,21 +281,109 @@ pub fn run_federated(
     flatmates: &[Flatmate<'_>],
     query: &FederatedQuery<'_>,
 ) -> Result<FederatedResponse, MpcError> {
-    // --- Precondition: a non-empty federation whose party count matches. ---
+    run_federated_with(backend, flatmates, query, &ThresholdProtocol::Default)
+}
+
+/// [`run_federated`] with a chosen protocol for the threshold verdict. The answer is the same
+/// for every choice; the rounds and the messages differ. See [`crate::wan`].
+pub fn run_federated_with(
+    backend: &ShamirBackend,
+    flatmates: &[Flatmate<'_>],
+    query: &FederatedQuery<'_>,
+    threshold_protocol: &ThresholdProtocol,
+) -> Result<FederatedResponse, MpcError> {
+    require_enough_parties(backend, flatmates)?;
+    let private_inputs = private_inputs(backend, flatmates)?;
+    evaluate(
+        backend,
+        None,
+        flatmates,
+        &private_inputs,
+        query,
+        threshold_protocol,
+    )
+}
+
+/// [`run_federated`] with every sharing, mask and re-sharing taken from `source`.
+///
+/// With [`crate::coin_toss::CoinTossRandomness`] no trusted dealer takes part: each holder
+/// shares its own salary, the parties check that its shares are consistent, and all parties
+/// contribute to every mask. This removes the dealer and nothing else. The security tier is
+/// that of [`run_federated`]: the comparison relies on parties that follow the protocol, all
+/// of them are simulated in one process, and the bound on a salary is checked by its holder.
+///
+/// Refuses a source for another `(n, t)` than the backend's. A source that cannot share a
+/// holder's own input fails with its own error.
+pub fn run_federated_through(
+    backend: &ShamirBackend,
+    source: &mut dyn DistributedRandomness,
+    flatmates: &[Flatmate<'_>],
+    query: &FederatedQuery<'_>,
+) -> Result<FederatedResponse, MpcError> {
+    require_enough_parties(backend, flatmates)?;
+    let private_inputs = private_inputs(backend, flatmates)?;
+    evaluate(
+        backend,
+        Some(source),
+        flatmates,
+        &private_inputs,
+        query,
+        &ThresholdProtocol::Default,
+    )
+}
+
+/// A non-empty federation in which every flatmate can be a compute party, and enough
+/// parties for the sharing to hide something: with two, `t = 0` and every share equals the
+/// secret.
+fn require_enough_parties(
+    backend: &ShamirBackend,
+    flatmates: &[Flatmate<'_>],
+) -> Result<(), MpcError> {
     if flatmates.is_empty() {
         return Err(MpcError::Protocol(
             "run_federated: the four-flatmates federation needs at least one holder".into(),
         ));
     }
-    if backend.parties() != flatmates.len() {
+    if backend.parties() < flatmates.len() {
         return Err(MpcError::Protocol(format!(
-            "run_federated: backend has {} compute parties but the federation has {} flatmates — \
-             each flatmate is one honest-majority compute party, so these must match",
+            "run_federated: backend has {} compute parties but the federation has {} flatmates; \
+             each flatmate is a compute party, so there must be at least that many",
             backend.parties(),
             flatmates.len()
         )));
     }
+    if backend.threshold() == 0 {
+        return Err(MpcError::Protocol(
+            "run_federated: two compute parties cannot keep an input secret from each other; \
+             add a third, which needs no input of its own"
+                .into(),
+        ));
+    }
+    Ok(())
+}
 
+/// Each holder's private input, evaluated locally over its own graph. Wiped on drop.
+fn private_inputs(
+    backend: &ShamirBackend,
+    flatmates: &[Flatmate<'_>],
+) -> Result<Zeroizing<Vec<u64>>, MpcError> {
+    let mut inputs = Zeroizing::new(Vec::with_capacity(flatmates.len()));
+    for fm in flatmates {
+        inputs.push(backend.private_input_value(&fm.holder)?);
+    }
+    Ok(inputs)
+}
+
+/// Steps 1 to 6 of [`run_federated`], for private inputs that are already evaluated. Without
+/// a `source`, each holder's input and the comparison have a fresh dealer of their own.
+fn evaluate(
+    backend: &ShamirBackend,
+    mut source: Option<&mut dyn DistributedRandomness>,
+    flatmates: &[Flatmate<'_>],
+    private_inputs: &[u64],
+    query: &FederatedQuery<'_>,
+    threshold_protocol: &ThresholdProtocol,
+) -> Result<FederatedResponse, MpcError> {
     // === Steps 1–2 (DISCLOSED operator): each holder evaluates its membership ===
     // fragment LOCALLY over its OWN graph and discloses only the projected row
     // (the global-IRI key + membership columns). Raw graphs never leave (§4.2).
@@ -268,42 +402,45 @@ pub fn run_federated(
     let disclosed_result = DisclosedKeyJoin::new().join(&partials, &join_plan)?;
 
     // === Steps 2 + 4 (HIDDEN operator): the PRIVATE salaries enter the MPC. ===
-    // Each holder secret-shares its private salary (share_private_input); the
+    // Each holder secret-shares its private salary through a dealer of its own; the
     // cumulative sum is the free local share-addition (run_secure, 0 rounds); the
     // £100k verdict opens ONLY the bit (secure-threshold, sq-rrz4) — the exact sum
     // is never reconstructed across the boundary. This is the `Hidden` half.
     let mut salary_shares = Vec::with_capacity(flatmates.len());
-    for fm in flatmates {
+    for &salary in private_inputs {
         // One private integer per holder (its salary), shared across the parties.
-        salary_shares.extend(backend.share_private_input(&fm.holder)?);
+        let salary = [Fp::new(salary)];
+        salary_shares.extend(match &mut source {
+            Some(source) => backend.share_values_through(&mut **source, &salary)?,
+            None => backend.share_values_through(&mut backend.dealer(), &salary)?,
+        });
     }
     let summed = backend.run_secure(&salary_shares)?;
     // run_secure returns exactly one result sharing (the cumulative sum).
     let sum_sharing = summed.first().ok_or_else(|| {
         MpcError::Protocol("run_federated: run_secure returned no result sharing".into())
     })?;
-    let verdict_partial =
-        compare::disclose_threshold_verdict(backend, sum_sharing, query.threshold)?;
+    let verdict_partial = match source {
+        Some(source) => crate::compare::disclose_threshold_verdict_through(
+            source,
+            backend,
+            sum_sharing,
+            query.threshold,
+        )?,
+        None => wan::disclose_threshold_verdict_with(
+            backend,
+            sum_sharing,
+            query.threshold,
+            threshold_protocol,
+        )?,
+    };
     let over_threshold = verdict_from_partial(&verdict_partial)?;
 
     // === Step 5 (reconstruct): the disclosed result + the verdict bit are the ===
     // federated answer. (Already in `disclosed_result` / `over_threshold`.)
 
     // === The explicit per-operator routing (RQ2a, §4.3 step 3). ===
-    let routing = vec![
-        OperatorRouting {
-            operator: "membership-join (global-IRI key-on-key)".into(),
-            routing: Routing::Disclosed,
-        },
-        OperatorRouting {
-            operator: "salary-cumulative-sum".into(),
-            routing: Routing::Hidden(OperatorClass::LinearAggregate),
-        },
-        OperatorRouting {
-            operator: format!("salary-threshold (> {})", query.threshold),
-            routing: Routing::Hidden(OperatorClass::Comparison),
-        },
-    ];
+    let routing = federated_routing(query.threshold);
 
     // === Step 6 (ProofStatement): assemble the REAL statement structure. ===
     // Its `disclosed_result` is the real disclosed join result (the correctness
@@ -340,8 +477,215 @@ pub fn run_federated(
     })
 }
 
+/// A [`FederatedResponse`] with the signatures that bind it to every holder's input.
+pub struct SignedFederatedResponse {
+    /// The response. Its statement carries the verifier's challenge.
+    pub response: FederatedResponse,
+    /// The signed input commitments and the holders' signatures over the outcome.
+    pub outcome: SignedOutcome,
+    /// Each holder's private opening, in the order of the flatmates. **These are the
+    /// inputs.** A real holder keeps its own; they are together here only because one
+    /// process simulates all parties.
+    pub openings: Vec<InputOpening>,
+}
+
+/// The terms of a signed run: the challenge, the query text with its threshold, its join
+/// variable and its [public parameters](FederatedQuery::public_parameters), and the roster of
+/// holders. The verifier builds them from its own values.
+///
+/// The terms do not name the private property that is summed. This pipeline always sums the same
+/// one; a pipeline that lets the caller choose has to add it to the query digest.
+pub fn signed_run_terms(
+    query: &FederatedQuery<'_>,
+    challenge: VerifierChallenge,
+    roster: Vec<(HolderId, HolderPublicKey)>,
+) -> Result<RunTerms, MpcError> {
+    Ok(RunTerms::new(challenge, run_query_digest(query), roster)?)
+}
+
+/// The query digest with everything in the query that decides the answer, and then the
+/// caller's public parameters. The first two are always there, so a caller's parameter cannot
+/// be taken for one of them.
+fn run_query_digest(query: &FederatedQuery<'_>) -> crate::FieldWord {
+    let threshold = query.threshold.to_be_bytes();
+    let mut parameters: Vec<&[u8]> = vec![&threshold, query.join_var.as_str().as_bytes()];
+    parameters.extend(query.public_parameters);
+    query_digest(query.federated_query, &parameters)
+}
+
+/// [`run_federated`] with signed input commitments ([`crate::signed_outcome`]).
+///
+/// Each holder commits to its private input and signs the commitment, and accepts the set of
+/// all commitments before anything is shared. The same value is then secret-shared, and every
+/// holder signs the outcome over the set that it accepted.
+/// `keys` holds one signing key per flatmate, in the same order.
+///
+/// The signatures are evidence for an audit, not a proof: see the module docs of
+/// [`crate::signed_outcome`] for what they do not show.
+pub fn run_federated_signed(
+    backend: &ShamirBackend,
+    flatmates: &[Flatmate<'_>],
+    query: &FederatedQuery<'_>,
+    challenge: VerifierChallenge,
+    keys: &[HolderSigningKey],
+) -> Result<SignedFederatedResponse, MpcError> {
+    require_enough_parties(backend, flatmates)?;
+    if keys.len() != flatmates.len() {
+        return Err(MpcError::Protocol(format!(
+            "run_federated_signed: {} signing keys for {} flatmates",
+            keys.len(),
+            flatmates.len()
+        )));
+    }
+    let holders = || flatmates.iter().map(|fm| fm.holder.id());
+    let roster = holders()
+        .zip(keys)
+        .map(|(holder, key)| (holder.clone(), key.public_key()))
+        .collect();
+    let terms = signed_run_terms(query, challenge, roster)?;
+
+    let private_inputs = private_inputs(backend, flatmates)?;
+    let (commitments, openings): (Vec<_>, Vec<_>) = holders()
+        .zip(keys)
+        .zip(private_inputs.iter())
+        .map(|((holder, key), &input)| commit_inputs(&terms, holder, key, &[input]))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .unzip();
+    let accepted = openings
+        .iter()
+        .zip(keys)
+        .map(|(opening, key)| accept_commitments(&terms, &commitments, opening, key))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut response = evaluate(
+        backend,
+        None,
+        flatmates,
+        &private_inputs,
+        query,
+        &ThresholdProtocol::Default,
+    )?;
+    response.statement.challenge = challenge.as_word().as_be_bytes().to_vec();
+
+    let statement = response_digest(&response, &terms);
+    let signatures = accepted
+        .into_iter()
+        .map(|accepted| accepted.sign_outcome(&statement))
+        .collect::<Result<_, _>>()?;
+    Ok(SignedFederatedResponse {
+        response,
+        outcome: SignedOutcome {
+            commitments,
+            signatures,
+        },
+        openings,
+    })
+}
+
+/// The statement digest of a response under `terms`. The disclosed result is the join
+/// result followed by the verdict.
+fn response_digest(response: &FederatedResponse, terms: &RunTerms) -> crate::FieldWord {
+    statement_digest(
+        terms.challenge(),
+        terms.query(),
+        &response.statement.disclosed_key_set,
+        &result_digest(&[&response.disclosed_result, &response.verdict_partial]),
+    )
+}
+
+/// Check, as the verifier, that every holder on the roster signed this response.
+///
+/// Build `terms` with [`signed_run_terms`] from your own query, challenge and roster. The
+/// challenge is spent in `seen` before anything else, so a second call with it fails even
+/// if the first one failed too. A response to another challenge is
+/// [`BindingError::ChallengeMismatch`](crate::BindingError::ChallengeMismatch). Fields of the
+/// response that repeat a signed value must agree with it, and both results must name the
+/// federation as their holder. The routing is not signed, and the key-set is signed as a set,
+/// so not its order or repetitions. Whether you trust that key-set is a separate check.
+pub fn verify_signed_response(
+    response: &FederatedResponse,
+    outcome: &SignedOutcome,
+    query: &FederatedQuery<'_>,
+    terms: &RunTerms,
+    seen: &mut dyn SeenChallenges,
+) -> Result<(), MpcError> {
+    seen.burn(terms.challenge())?;
+    require_consistent(response, query, terms)?;
+    Ok(outcome.verify(terms, &response_digest(response, terms))?)
+}
+
+/// Check, as an auditor who may see the private inputs, that the verdict is the one the
+/// committed inputs give.
+///
+/// Every holder must hand over its opening, with exactly one value that a run could have
+/// shared. A wrong verdict is refused, and that means that some party shared another input than
+/// it committed to, or deviated in the computation; the check cannot say who. It does not
+/// re-evaluate the disclosed join and does not spend the challenge.
+///
+/// A run refuses an input above `(p − 1) / n` for `n` parties. The terms do not fix `n`, so this
+/// check uses the number of holders instead, and a run with more parties has a lower limit.
+pub fn audit_signed_response(
+    response: &FederatedResponse,
+    outcome: &SignedOutcome,
+    query: &FederatedQuery<'_>,
+    terms: &RunTerms,
+    openings: &[InputOpening],
+) -> Result<(), MpcError> {
+    require_consistent(response, query, terms)?;
+    let inputs = outcome.open_inputs(terms, &response_digest(response, terms), openings)?;
+    let max = (crate::field::P - 1) / inputs.len().max(1) as u64;
+    let mut total = 0u128;
+    for (_, values) in &inputs {
+        let [value] = values.as_slice() else {
+            return Err(MpcError::Protocol(
+                "audit: a holder must have committed to exactly one value".into(),
+            ));
+        };
+        if *value > max {
+            return Err(MpcError::Protocol(
+                "audit: a committed input is larger than any run accepts".into(),
+            ));
+        }
+        total += u128::from(*value);
+    }
+    if (total > u128::from(query.threshold)) != response.over_threshold {
+        return Err(MpcError::Protocol(
+            "audit: the verdict is not the one the committed inputs give".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The parts of a response that repeat a signed value agree with it, and `terms` is about
+/// this query.
+fn require_consistent(
+    response: &FederatedResponse,
+    query: &FederatedQuery<'_>,
+    terms: &RunTerms,
+) -> Result<(), MpcError> {
+    let statement = &response.statement;
+    if statement.challenge != terms.challenge().as_word().as_be_bytes() {
+        return Err(crate::BindingError::ChallengeMismatch.into());
+    }
+    let federation = federation_holder_id();
+    let consistent = *terms.query() == run_query_digest(query)
+        && statement.query == query.federated_query
+        && response.disclosed_result.holder == federation
+        && response.verdict_partial.holder == federation
+        && statement.disclosed_result == response.disclosed_result
+        && verdict_from_partial(&response.verdict_partial)? == response.over_threshold;
+    if consistent {
+        Ok(())
+    } else {
+        Err(MpcError::Protocol(
+            "signed response: a field does not match the signed statement or the terms".into(),
+        ))
+    }
+}
+
 /// Read the boolean verdict out of the one-cell `?over_threshold` partial
-/// produced by [`compare::disclose_threshold_verdict`]. Anything other than the
+/// produced by [`crate::compare::disclose_threshold_verdict`]. Anything other than the
 /// expected single boolean literal is a protocol error (we never guess a verdict).
 fn verdict_from_partial(p: &PartialResult) -> Result<bool, MpcError> {
     p.check_shape()?;
@@ -495,6 +839,25 @@ mod tests {
             join_var: Variable::new_unchecked("flat"),
             federated_query: FEDERATED_QUERY,
             threshold,
+            public_parameters: &[],
+        }
+    }
+
+    /// Salaries whose true sum reaches `p` are refused. Without the input bound they wrap
+    /// to a small field element, pass the range proof and give the verdict `false`.
+    #[test]
+    fn salaries_whose_sum_would_wrap_are_refused() {
+        let backend = ShamirBackend::new_seeded(4, 0x6792).unwrap();
+        for salaries in [[1u64 << 59; 4], [crate::field::P + 5, 1, 1, 1]] {
+            let err = match run_federated(&backend, &four_flatmates(salaries), &fed_query(100_000))
+            {
+                Ok(resp) => panic!("wrong verdict {} for {salaries:?}", resp.over_threshold),
+                Err(e) => e,
+            };
+            assert!(
+                matches!(&err, MpcError::Protocol(m) if m.contains("private input exceeds")),
+                "{err:?}"
+            );
         }
     }
 
@@ -592,18 +955,423 @@ mod tests {
         assert_eq!(plaintext_sum, 100_000);
 
         let flatmates = four_flatmates(salaries);
-        let backend = ShamirBackend::new(5).unwrap(); // production CSPRNG, n=5
-                                                      // n=5 but 4 flatmates → mismatch must be a fail-closed Protocol error.
+        // Three compute parties cannot include four flatmates.
+        let backend = ShamirBackend::new(3).unwrap(); // production CSPRNG
         let err = run_federated(&backend, &flatmates, &fed_query(100_000)).unwrap_err();
-        assert!(matches!(err, MpcError::Protocol(_)));
+        assert!(matches!(err, MpcError::Protocol(m) if m.contains("at least that many")));
 
-        // With the matching party count it is the strict-> false verdict.
+        // With one party each it is the strict-> false verdict.
         let backend = ShamirBackend::new_seeded(4, 1).unwrap();
         let resp = run_federated(&backend, &flatmates, &fed_query(100_000)).unwrap();
         assert!(
             !resp.over_threshold,
             "100k is NOT strictly greater than 100k ⇒ false"
         );
+    }
+
+    #[test]
+    fn a_run_sums_the_named_private_input() {
+        let backend = ShamirBackend::new_seeded(3, 0x7380).unwrap();
+        let data = format!("<http://ex/me> <{FEDERATED_PRIVATE_INPUT}> 41 ; <http://ex/bonus> 7 .");
+        let holder = Holder::from_rdf("alice", &data, "turtle").unwrap();
+        assert_eq!(backend.private_input_value(&holder).unwrap(), 41);
+    }
+
+    /// The low-round families need a dealer that knows the masks, so only an explicit choice may
+    /// select them.
+    #[test]
+    fn the_default_runs_do_not_use_a_low_round_protocol() {
+        use crate::low_round::sessions;
+        use crate::ComparisonFamily;
+        let backend = ShamirBackend::new_seeded(4, 0xC402).unwrap();
+        let (flatmates, query) = (four_flatmates([1, 2, 3, 4]), fed_query(9));
+        sessions::take();
+        run_federated(&backend, &flatmates, &query).unwrap();
+        signed_run([1, 2, 3, 4], 1);
+        assert_eq!(sessions::take(), 0);
+        let chosen = ThresholdProtocol::Family(ComparisonFamily::ConstantRound);
+        run_federated_with(&backend, &flatmates, &query, &chosen).unwrap();
+        assert_eq!(sessions::take(), 1);
+    }
+
+    #[test]
+    fn the_threshold_protocol_is_the_callers_choice() {
+        use crate::ComparisonFamily;
+        let backend = ShamirBackend::new_seeded(4, 0xC401).unwrap();
+        let protocols = ComparisonFamily::ALL
+            .map(ThresholdProtocol::Family)
+            .into_iter()
+            .chain([
+                ThresholdProtocol::Default,
+                ThresholdProtocol::ForNetwork(crate::NetemProfile::wan()),
+            ]);
+        for protocol in protocols {
+            let run = |salaries| {
+                run_federated_with(
+                    &backend,
+                    &four_flatmates(salaries),
+                    &fed_query(100_000),
+                    &protocol,
+                )
+            };
+            assert!(run([30_000, 28_000, 26_000, 24_000]).unwrap().verdict());
+            assert!(!run([25_000; 4]).unwrap().verdict());
+            // This sum is above 2^60, and each protocol says so in its own words.
+            let largest = crate::field::P / 4;
+            let refusal = run([largest, largest, largest, 0]).unwrap_err().to_string();
+            let default = matches!(
+                protocol,
+                ThresholdProtocol::Default
+                    | ThresholdProtocol::Family(ComparisonFamily::BitDecomposition)
+            );
+            assert_eq!(
+                refusal.contains("(Rabbit)"),
+                default,
+                "{protocol:?}: {refusal}"
+            );
+        }
+    }
+
+    /// Two holders run with a third compute party that has no input, and so do two holders
+    /// with three of them. The answer is the plaintext one.
+    #[test]
+    fn two_holders_can_run_with_compute_parties_that_have_no_input() {
+        let query = "PREFIX ex: <http://ex/> SELECT ?flat ?rent ?city \
+                     WHERE { ?flat ex:rent ?rent . ?flat ex:city ?city }";
+        let q = FederatedQuery {
+            federated_query: query,
+            ..fed_query(100_000)
+        };
+        let expected = union_store_eval_from_docs(&four_docs()[..2], query);
+        assert_eq!(expected.rows.len(), 1);
+        for parties in [2, 3, 5] {
+            let backend = ShamirBackend::new_seeded(parties, 0x7380).unwrap();
+            for (salaries, over) in [([60_000, 40_001], true), ([60_000, 40_000], false)] {
+                let holders = [
+                    flatmate(0, "alice", salaries[0], "did:example:hr-acme#k1"),
+                    flatmate(1, "bob", salaries[1], "did:example:hr-globex#k1"),
+                ];
+                let resp = run_federated(&backend, &holders, &q);
+                if parties == 2 {
+                    // Each holder would see the other's input.
+                    assert!(
+                        matches!(resp, Err(MpcError::Protocol(m)) if m.contains("add a third"))
+                    );
+                    continue;
+                }
+                let resp = resp.unwrap();
+                assert_eq!(resp.over_threshold, over);
+                assert_eq!(resp.statement.disclosed_result, expected);
+            }
+        }
+    }
+
+    fn signing_keys() -> Vec<HolderSigningKey> {
+        (1..=4)
+            .map(|i| HolderSigningKey::from_seed(&[i; 32]))
+            .collect()
+    }
+
+    /// The verifier's list of the four flatmates. It may have any order.
+    fn roster() -> Vec<(HolderId, HolderPublicKey)> {
+        four_flatmates([1; 4])
+            .iter()
+            .zip(&signing_keys())
+            .map(|(fm, key)| (fm.holder.id().clone(), key.public_key()))
+            .rev()
+            .collect()
+    }
+
+    /// Four flatmates, their keys, and the terms their verifier builds.
+    fn signed_run(
+        salaries: [u64; 4],
+        challenge: u8,
+    ) -> (SignedFederatedResponse, RunTerms, FederatedQuery<'static>) {
+        let flatmates = four_flatmates(salaries);
+        let mut word = [0u8; 32];
+        word[31] = challenge;
+        let challenge = VerifierChallenge::from_word(crate::FieldWord::from_be_bytes(word));
+        let query = fed_query(100_000);
+        let terms = signed_run_terms(&query, challenge, roster()).unwrap();
+        let backend = ShamirBackend::new_seeded(4, 0x7380).unwrap();
+        let signed =
+            run_federated_signed(&backend, &flatmates, &query, challenge, &signing_keys()).unwrap();
+        (signed, terms, query)
+    }
+
+    #[test]
+    fn a_signed_run_verifies_once_and_passes_an_audit() {
+        use crate::InMemorySeenChallenges;
+        for salaries in [[30_000, 28_000, 26_000, 24_000], [1, 2, 3, 4]] {
+            let (signed, terms, q) = signed_run(salaries, 1);
+            let SignedFederatedResponse {
+                response, outcome, ..
+            } = &signed;
+            assert_eq!(
+                response.over_threshold,
+                salaries.iter().sum::<u64>() > 100_000
+            );
+            let mut seen = InMemorySeenChallenges::new();
+            verify_signed_response(response, outcome, &q, &terms, &mut seen).unwrap();
+            let replay = verify_signed_response(response, outcome, &q, &terms, &mut seen);
+            assert_eq!(
+                replay,
+                Err(crate::BindingError::ChallengeReplayed.into()),
+                "a challenge is good for one check"
+            );
+            audit_signed_response(response, outcome, &q, &terms, &signed.openings).unwrap();
+        }
+    }
+
+    /// Changing any field of the response, the query or the terms makes the check fail, and
+    /// the failed check spends the challenge.
+    #[test]
+    fn a_signed_response_cannot_be_changed() {
+        use crate::{InMemorySeenChallenges, SeenChallenges};
+        let (signed, terms, q) = signed_run([30_000, 28_000, 26_000, 24_000], 1);
+        let changes: [fn(&mut FederatedResponse); 10] = [
+            |r| r.verdict_partial.holder = HolderId::new("mallory"),
+            |r| {
+                r.disclosed_result.holder = HolderId::new("mallory");
+                r.statement.disclosed_result.holder = HolderId::new("mallory");
+            },
+            |r| r.over_threshold = false,
+            |r| {
+                r.over_threshold = false;
+                r.verdict_partial.rows[0][0] = Some(oxrdf::Literal::from(false).into());
+            },
+            |r| r.disclosed_result.rows.clear(),
+            |r| r.statement.disclosed_result.rows.clear(),
+            |r| {
+                r.disclosed_result.rows.clear();
+                r.statement.disclosed_result.rows.clear();
+            },
+            |r| {
+                r.statement.disclosed_key_set.pop();
+            },
+            |r| r.statement.query.push(' '),
+            |r| r.statement.challenge[31] ^= 1,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut response = signed.response.clone();
+            change(&mut response);
+            let mut seen = InMemorySeenChallenges::new();
+            let checked = verify_signed_response(&response, &signed.outcome, &q, &terms, &mut seen);
+            assert!(checked.is_err(), "change {i}");
+            assert!(seen.burn(terms.challenge()).is_err(), "change {i}");
+            let audit =
+                audit_signed_response(&response, &signed.outcome, &q, &terms, &signed.openings);
+            assert!(audit.is_err(), "change {i}");
+        }
+
+        // Another threshold gives another meaning to the same verdict bit, and another join
+        // variable to the same rows.
+        let mut seen = InMemorySeenChallenges::new();
+        let other_join = FederatedQuery {
+            join_var: Variable::new_unchecked("other"),
+            ..fed_query(q.threshold)
+        };
+        let more_parameters = FederatedQuery {
+            public_parameters: &[b"plan"],
+            ..fed_query(q.threshold)
+        };
+        for other in [fed_query(90_000), other_join, more_parameters] {
+            let other_terms = signed_run_terms(&other, *terms.challenge(), roster()).unwrap();
+            for terms in [&terms, &other_terms] {
+                seen = InMemorySeenChallenges::new();
+                let (response, outcome) = (&signed.response, &signed.outcome);
+                assert!(
+                    verify_signed_response(response, outcome, &other, terms, &mut seen).is_err()
+                );
+            }
+        }
+        // The evidence of one run says nothing about another challenge.
+        let (_, later, _) = signed_run([30_000, 28_000, 26_000, 24_000], 2);
+        assert_eq!(
+            verify_signed_response(&signed.response, &signed.outcome, &q, &later, &mut seen),
+            Err(crate::BindingError::ChallengeMismatch.into())
+        );
+    }
+
+    /// The query digest of a run, computed with an independent script from the definition of
+    /// `query_digest`. The first value is the digest from before public parameters existed.
+    #[test]
+    fn public_parameters_extend_the_query_digest_without_ambiguity() {
+        let digest = |public_parameters: &[&[u8]]| {
+            let query = FederatedQuery {
+                join_var: Variable::new_unchecked("flat"),
+                federated_query: "ASK { ?s ?p ?o }",
+                threshold: 100_000,
+                public_parameters,
+            };
+            let terms = signed_run_terms(&query, VerifierChallenge::fresh(), roster()).unwrap();
+            let bytes = terms.query().as_be_bytes().iter();
+            bytes.map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        assert_eq!(
+            digest(&[]),
+            "004f195339587fc8ef809e8953477b623d51628301aaf49afd5725ff50966c0e"
+        );
+        assert_eq!(
+            digest(&[b"ab", b"c"]),
+            "00a8eab84c5d03ab6a88960a3f4b0dc96b63f431357bac97bbb47223850ba1fd"
+        );
+        // Neither moving a boundary, nor an empty parameter, nor another order is the same.
+        let lists: [&[&[u8]]; 8] = [
+            &[],
+            &[b""],
+            &[b"", b""],
+            &[b"abc"],
+            &[b"ab", b"c"],
+            &[b"a", b"bc"],
+            &[b"c", b"ab"],
+            &[b"ab", b"c", b""],
+        ];
+        let digests: std::collections::BTreeSet<_> = lists.iter().map(|l| digest(l)).collect();
+        assert_eq!(digests.len(), lists.len());
+    }
+
+    /// A run with public parameters verifies only for a verifier that has the same ones.
+    #[test]
+    fn a_signed_run_is_bound_to_its_public_parameters() {
+        use crate::InMemorySeenChallenges;
+        let query = |public_parameters| FederatedQuery {
+            public_parameters,
+            ..fed_query(100_000)
+        };
+        let challenge = VerifierChallenge::fresh();
+        let backend = ShamirBackend::new_seeded(4, 0x4853).unwrap();
+        let flatmates = four_flatmates([30_000, 28_000, 26_000, 24_000]);
+        let agreed: &[&[u8]] = &[b"plan", b"descriptors"];
+        let signed = run_federated_signed(
+            &backend,
+            &flatmates,
+            &query(agreed),
+            challenge,
+            &signing_keys(),
+        )
+        .unwrap();
+        let others: [&[&[u8]]; 4] = [
+            &[],
+            &[b"plan"],
+            &[b"descriptors", b"plan"],
+            &[b"plan", b"descriptorz"],
+        ];
+        for (parameters, accepted) in [(agreed, true)]
+            .into_iter()
+            .chain(others.map(|other| (other, false)))
+        {
+            let query = query(parameters);
+            let terms = signed_run_terms(&query, challenge, roster()).unwrap();
+            let (response, outcome) = (&signed.response, &signed.outcome);
+            let mut seen = InMemorySeenChallenges::new();
+            let verified = verify_signed_response(response, outcome, &query, &terms, &mut seen);
+            assert_eq!(verified.is_ok(), accepted, "{parameters:?}: {verified:?}");
+            let audited =
+                audit_signed_response(response, outcome, &query, &terms, &signed.openings);
+            assert_eq!(audited.is_ok(), accepted, "{parameters:?}: {audited:?}");
+        }
+    }
+
+    /// Every holder signs the response, whether it is right or not.
+    fn sign_by_all(
+        terms: &RunTerms,
+        response: &FederatedResponse,
+        commitments: Vec<crate::SignedCommitment>,
+        openings: &[InputOpening],
+    ) -> SignedOutcome {
+        let statement = response_digest(response, terms);
+        let signatures = signing_keys()
+            .iter()
+            .zip(openings)
+            .map(|(key, opening)| {
+                let accepted = accept_commitments(terms, &commitments, opening, key).unwrap();
+                accepted.sign_outcome(&statement).unwrap()
+            })
+            .collect();
+        SignedOutcome {
+            commitments,
+            signatures,
+        }
+    }
+
+    /// The audit wants one value from each holder that a run accepts, even where the sum would
+    /// give the right verdict.
+    #[test]
+    fn an_audit_refuses_a_commitment_that_no_run_could_have_used() {
+        let salaries = [30_000, 28_000, 26_000, 24_000];
+        let (signed, terms, q) = signed_run(salaries, 1);
+        let max = (crate::field::P - 1) / 4;
+        for (first, refusal) in [
+            (vec![30_000], None),
+            (vec![], Some("exactly one value")),
+            (vec![15_000, 15_000], Some("exactly one value")),
+            (vec![max], None),
+            (vec![max + 1], Some("larger than any run accepts")),
+        ] {
+            let (commitments, openings): (Vec<_>, Vec<_>) = four_flatmates(salaries)
+                .iter()
+                .zip(&signing_keys())
+                .zip(salaries)
+                .enumerate()
+                .map(|(i, ((fm, key), salary))| {
+                    let values = if i == 0 { first.clone() } else { vec![salary] };
+                    commit_inputs(&terms, fm.holder.id(), key, &values).unwrap()
+                })
+                .unzip();
+            let outcome = sign_by_all(&terms, &signed.response, commitments, &openings);
+            let audit = audit_signed_response(&signed.response, &outcome, &q, &terms, &openings);
+            match (audit, refusal) {
+                (Ok(()), None) => {}
+                (Err(e), Some(part)) if e.to_string().contains(part) => {}
+                (audit, _) => panic!("expected {refusal:?}, got {audit:?}"),
+            }
+        }
+    }
+
+    /// If a holder shares another input than it committed to, the signatures still verify
+    /// and only the audit finds it.
+    #[test]
+    fn an_audit_finds_a_verdict_that_the_committed_inputs_do_not_give() {
+        use crate::InMemorySeenChallenges;
+        let committed = [30_000, 28_000, 26_000, 24_000];
+        let (signed, terms, q) = signed_run(committed, 1);
+        let backend = ShamirBackend::new_seeded(4, 0x7380).unwrap();
+        let mut response = evaluate(
+            &backend,
+            None,
+            &four_flatmates(committed),
+            &[0; 4],
+            &q,
+            &Default::default(),
+        )
+        .unwrap();
+        response.statement.challenge = signed.response.statement.challenge.clone();
+        assert!(!response.over_threshold);
+        let commitments = signed.outcome.commitments.clone();
+        let outcome = sign_by_all(&terms, &response, commitments, &signed.openings);
+        let mut seen = InMemorySeenChallenges::new();
+        verify_signed_response(&response, &outcome, &q, &terms, &mut seen).unwrap();
+        let audit = audit_signed_response(&response, &outcome, &q, &terms, &signed.openings);
+        assert!(matches!(audit, Err(MpcError::Protocol(m)) if m.contains("committed inputs")));
+    }
+
+    #[test]
+    fn a_signed_run_needs_one_key_per_flatmate() {
+        let backend = ShamirBackend::new_seeded(4, 1).unwrap();
+        let challenge = VerifierChallenge::fresh();
+        let keys = [HolderSigningKey::from_seed(&[1; 32])];
+        let run = |keys: &[HolderSigningKey]| {
+            run_federated_signed(
+                &backend,
+                &four_flatmates([1; 4]),
+                &fed_query(1),
+                challenge,
+                keys,
+            )
+            .map(drop)
+        };
+        assert!(matches!(run(&keys), Err(MpcError::Protocol(m)) if m.contains("1 signing keys")));
     }
 
     /// The per-operator routing (RQ2a) is explicit & correct: the membership join
@@ -670,6 +1438,54 @@ mod tests {
                 "tuple {salaries:?}: disclosed result must equal union-store eval"
             );
         }
+    }
+
+    /// The whole run without a dealer: the same answers as with one, and no dealer is made.
+    #[test]
+    fn a_run_without_a_dealer_agrees_with_the_dealer_run() {
+        let backend = ShamirBackend::new(4).unwrap();
+        for salaries in [
+            [25_000, 25_000, 25_000, 25_001],
+            [25_000, 25_000, 25_000, 25_000],
+            [0, 0, 0, 0],
+        ] {
+            let q = fed_query(100_000);
+            let with_dealer = run_federated(&backend, &four_flatmates(salaries), &q).unwrap();
+            let mut source = crate::coin_toss::CoinTossRandomness::new(4).unwrap();
+            crate::shamir::dealer_mints::reset();
+            let without =
+                run_federated_through(&backend, &mut source, &four_flatmates(salaries), &q)
+                    .unwrap();
+            assert_eq!(crate::shamir::dealer_mints::count(), 0);
+            assert_eq!(
+                without.over_threshold,
+                salaries.iter().sum::<u64>() > 100_000
+            );
+            assert_eq!(without.over_threshold, with_dealer.over_threshold);
+            assert_eq!(without.disclosed_result, with_dealer.disclosed_result);
+            assert_eq!(without.verdict_partial, with_dealer.verdict_partial);
+        }
+    }
+
+    /// The bound on a holder's input is the same without a dealer, and a source for another
+    /// party count or without input sharing is refused.
+    #[test]
+    fn a_run_without_a_dealer_keeps_the_refusals() {
+        use crate::coin_toss::CoinTossRandomness;
+        let backend = ShamirBackend::new(4).unwrap();
+        let q = fed_query(100_000);
+        let run = |source: &mut dyn DistributedRandomness, salaries| {
+            run_federated_through(&backend, source, &four_flatmates(salaries), &q).map(|_| ())
+        };
+        let err = run(&mut CoinTossRandomness::new(4).unwrap(), [1 << 59; 4]).unwrap_err();
+        assert!(matches!(&err, MpcError::Protocol(m) if m.contains("private input exceeds")));
+        let err = run(&mut CoinTossRandomness::new(5).unwrap(), [1; 4]).unwrap_err();
+        assert!(matches!(&err, MpcError::Protocol(m) if m.contains("would not compose")));
+        let mut prss = crate::prss::PrssRandomness::with_simulated_setup(4).unwrap();
+        assert!(matches!(
+            run(&mut prss, [1; 4]),
+            Err(MpcError::NotYetImplemented { .. })
+        ));
     }
 
     /// An empty federation is a fail-closed Protocol error, not a panic.

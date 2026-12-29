@@ -4,19 +4,13 @@
 #   the authorization server key, serves alice's and bob's identity documents and webhook inboxes,
 #   and alice owns the storage. A ratchet: the run fails when any module passes fewer tests than
 #   crates/sparq-lws-core/conformance/lws/floor.json records.
-# - lws-net: the LWS.net harness (langsamu/LWS.net) with the elf-pavlik/lws-test-suite YAML-LD
+# - lws-net: the LWS.net harness (lws-contrib/LWS.net) with the elf-pavlik/lws-test-suite YAML-LD
 #   definition, as lws-contrib/dagger-workspace runs it, against sparq in LWS open mode.
 #
 # Both harnesses are pinned to a commit; bump the pins deliberately and re-baseline floor.json.
 name: lws-conformance
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "crates/sparq-lws-core/**"
-      - "crates/sparq-lws-authn*/**"
-      - ".github/workflows/lws-conformance.yml"
   push:
     branches: [main]
     paths:
@@ -32,13 +26,18 @@ on:
 
 concurrency:
   group: lws-conformance-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 env:
   TOUCHSTONE_REF: 20b5d58607355aae2a59b64a21d1c85a1d510d60
+  # LWS.net moved from langsamu/LWS.net, which no longer exists, to lws-contrib/LWS.net. The new
+  # repository still serves both commits pinned here, but its rewritten history no longer reaches
+  # them. If it stops serving them, these commits on its main have the same git tree, so the same
+  # files: 65a7c14 = f76e2db7ba969bb4d942c56951937474aa197896,
+  # e0cdc97 = b76b01367fd718d82b9a42f965a6bdefc35d9ba7.
   LWS_NET_REF: 65a7c1420a76c1bbf3df60a28f7d103d5e7f06f9
   # The head of lws-test-suite's yaml branch, the YAML-LD form (lws10/tests.yaml) the lws-net
   # step converts. The main branch has no tests.yaml; LWS.net's builtin set already ports its
@@ -64,12 +63,12 @@ jobs:
       LWS_BLOB_TEST_ACCESS_KEY: local-contract-user
       LWS_BLOB_TEST_SECRET_KEY: local-contract-password
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           key: lws-blob-object
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # Match the toolchain directive in the pinned MinIO go.mod.
           go-version: "1.24.2"
@@ -120,10 +119,11 @@ jobs:
           fi
 
   touchstone:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && matrix.lane || format('{0}-touchstone-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
@@ -131,28 +131,30 @@ jobs:
         include:
           - backend: memory
             name: lws touchstone
+            lane: post-merge-lane-6
             timeout: 45
           - backend: durable
             name: lws touchstone durable
             # Initial, post-SIGTERM and post-SIGKILL full suites.
             timeout: 135
+            lane: post-merge-lane-7
     env:
       PSS_SPARQ_BACKEND: ${{ matrix.backend }}
       OUT: ${{ github.workspace }}/target/lws-touchstone-${{ matrix.backend }}
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ebremer/touchstone
           ref: ${{ env.TOUCHSTONE_REF }}
           path: touchstone
           persist-credentials: false
-      - uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "21"
           cache: maven
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           key: lws-conformance
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -183,26 +185,27 @@ jobs:
           retention-days: 14
 
   lws-net:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: lws lws-net
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-lws-net', github.run_id) }}
+      queue: max
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: langsamu/LWS.net
+          repository: lws-contrib/LWS.net
           ref: ${{ env.LWS_NET_REF }}
           path: LWS.net
           persist-credentials: false
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: langsamu/LWS.net
+          repository: lws-contrib/LWS.net
           ref: ${{ env.LWS_NET_YAML_REF }}
           path: LWS.net-yaml
           persist-credentials: false
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: elf-pavlik/lws-test-suite
           ref: ${{ env.LWS_TESTS_REF }}
@@ -211,7 +214,7 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: "10.0.x"
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           key: lws-conformance
           save-if: ${{ github.ref == 'refs/heads/main' }}

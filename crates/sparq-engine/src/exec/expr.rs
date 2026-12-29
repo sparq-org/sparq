@@ -7,6 +7,10 @@ use super::*;
 /// skipped; otherwise the scalar row path (`apply_filter_scalar`) runs verbatim. When the
 /// feature is OFF this compiles to exactly the scalar body — byte-identical, zero overhead.
 pub(super) fn apply_filter(graph: &Graph, local: &LocalVocab, b: &mut Bindings, expr: &Expression) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if exists_join::try_filter(graph, local, b, expr)? {
+        return Ok(());
+    }
     // (sq-pntvh.5, M4 Phase 5 / sq-y5ew5, M4 hybrid tri-mask) Dispatcher-gated
     // columnar residual-FILTER seam (Seam A): the `columnar_filter` helper runs through the
     // shared `vec_dispatch` eligibility gate (VEC_MIN_BATCH threshold, I2/I3 checks) and
@@ -23,6 +27,27 @@ pub(super) fn apply_filter(graph: &Graph, local: &LocalVocab, b: &mut Bindings, 
         }
     }
     apply_filter_scalar(graph, local, b, expr)
+}
+
+/// Both capped and full BGP evaluation can consume every filter in
+/// the scan. Without a residual comparison no column needs classifying.
+#[cfg(feature = "id-filter-fastpath")]
+pub(super) fn residual_filter_cols(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    b: &Bindings,
+    residual: &[Expression],
+) -> FxHashSet<usize> {
+    if residual.is_empty() || b.rows.is_empty() {
+        return FxHashSet::default();
+    }
+    nonliteral_filter_cols(
+        graph,
+        &GraphPattern::Bgp {
+            patterns: patterns.to_vec(),
+        },
+        b,
+    )
 }
 
 /// (sq-7d3dj.30.11) The set of `b` column indices proven NON-LITERAL by the static
@@ -48,7 +73,11 @@ pub(super) fn nonliteral_filter_cols(graph: &Graph, inner: &GraphPattern, b: &Bi
         // triple, so the object variable is unbound — treating it as literal-risk simply declines
         // the fast path (safe, and correct: an unbound operand is a type error, not id equality).
         let has_lit = match graph.id_of(&oxrdf::Term::NamedNode(pred.clone())) {
-            Some(pid) => graph.predicate_has_literal_object(pid),
+            Some(pid) => {
+                #[cfg(all(test, feature = "value-join"))]
+                eqjoin::CLASSIFICATIONS.set(eqjoin::CLASSIFICATIONS.get() + 1);
+                graph.predicate_has_literal_object(pid)
+            }
             None => true,
         };
         memo.borrow_mut().insert(pred.clone(), has_lit);
@@ -141,7 +170,7 @@ pub(super) fn columnar_filter(
             return Ok(None);
         }
         Some((v, ScanCmp::Num(c))) => (v, c),
-        Some((_, ScanCmp::Temp(..))) => {
+        Some(_) => {
             vec_dispatch::record_decline();
             return Ok(None);
         }
@@ -498,37 +527,17 @@ pub(super) fn apply_filter_scalar(graph: &Graph, local: &LocalVocab, b: &mut Bin
     #[cfg(feature = "parallel")]
     let keep: Vec<bool> = if b.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
-        // The extension-function registry and the dataset view are thread-local:
-        // snapshot them here and re-install per worker item (free when neither is
-        // installed). The view matters because a FILTER can re-enter pattern
-        // evaluation via EXISTS — without the re-install it would silently
-        // evaluate UNRESTRICTED on a rayon worker.
-        let fns = functions::snapshot();
-        let vw = view::snapshot();
-        let spx = spatial::snapshot(); // sq-mg9: keep the spatial index visible under EXISTS re-entry.
-        // (sq-lsp7k.2.2) Keep LOCAL SERVICE handlers visible on the worker too:
-        // a worker that missed the registry would dial the IRI instead of answering it.
-        #[cfg(feature = "service-local")]
-        let lsv = local_services::snapshot();
-        #[cfg(not(target_arch = "wasm32"))]
-        let qn = query_now::snapshot(); // sq-98w7z.1: keep NOW() pinned on workers
-        let qb = query_base_snapshot(); // keep BASE visible to IRI()/URI() on workers
-        b.rows
+        let state = WorkerState::capture();
+        let keep = b
+            .rows
             .par_iter()
             .enumerate()
-            .map(|(i, row)| {
-                let _fns = functions::worker_install(&fns);
-                let _vw = view::worker_install(&vw);
-                let _spx = spatial::worker_install(&spx);
-                #[cfg(feature = "service-local")]
-                let _lsv = local_services::worker_install(&lsv);
-                #[cfg(not(target_arch = "wasm32"))]
-                let _qn = query_now::worker_install(qn);
-                let _qb = query_base_worker_install(&qb);
+            .map_init(|| state.enter(), |_, (i, row)| {
                 let _row = RowIndex::enter(i);
                 Ok(effective_boolean(&eval_scalar(graph, local, b, row, &compiled)?, local.ebv_semantics))
             })
-            .collect::<Result<Vec<bool>, String>>()?
+            .collect::<Result<Vec<bool>, String>>();
+        state.finish(keep)?
     } else {
         let mut keep = Vec::with_capacity(b.rows.len());
         for (i, row) in b.rows.iter().enumerate() {

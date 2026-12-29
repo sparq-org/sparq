@@ -138,6 +138,19 @@
         "visibility": "public"
       },
       {
+        "name": "result_digest",
+        "type": {
+          "kind": "array",
+          "length": 32,
+          "type": {
+            "kind": "integer",
+            "sign": "unsigned",
+            "width": 8
+          }
+        },
+        "visibility": "public"
+      },
+      {
         "name": "issuer_root",
         "type": {
           "kind": "field"
@@ -284,6 +297,28 @@
       },
       {
         "name": "revealed_keys",
+        "type": {
+          "kind": "array",
+          "length": 1,
+          "type": {
+            "kind": "field"
+          }
+        },
+        "visibility": "public"
+      },
+      {
+        "name": "revealed_methods",
+        "type": {
+          "kind": "array",
+          "length": 1,
+          "type": {
+            "kind": "field"
+          }
+        },
+        "visibility": "public"
+      },
+      {
+        "name": "revealed_issuers",
         "type": {
           "kind": "array",
           "length": 1,
@@ -1308,6 +1343,10 @@
         "error_kind": "string",
         "string": "subject kind"
       },
+      "2854304875834439363": {
+        "error_kind": "string",
+        "string": "credentialSubject absent on credential root"
+      },
       "2855781945539169777": {
         "error_kind": "string",
         "string": "compiled status policy"
@@ -1335,6 +1374,10 @@
       "4545926173329839976": {
         "error_kind": "string",
         "string": "reserved issuer predicate"
+      },
+      "4777387287445364041": {
+        "error_kind": "string",
+        "string": "revealed credential method"
       },
       "4949284470474153701": {
         "error_kind": "string",
@@ -1643,6 +1686,10 @@
       "17367058671652236164": {
         "error_kind": "string",
         "string": "required property absent"
+      },
+      "17374833555809624410": {
+        "error_kind": "string",
+        "string": "revealed credential issuer"
       },
       "17558050003890529665": {
         "error_kind": "string",

@@ -248,7 +248,10 @@ fn verification_requires_a_credential_subject_on_the_credential_root() {
         .lines()
         .filter(|line| !line.contains("#credentialSubject>"))
         .collect();
-    let hashes: Vec<Fr> = kept.iter().map(|line| p::quad_hash(&parse(line)).unwrap()).collect();
+    let hashes: Vec<Fr> = kept
+        .iter()
+        .map(|line| p::quad_hash(&parse(line)).unwrap())
+        .collect();
     let without = p::Credential {
         document: kept.iter().map(|line| format!("{}\n", line)).collect(),
         count: u32::try_from(kept.len()).unwrap(),
@@ -256,7 +259,9 @@ fn verification_requires_a_credential_subject_on_the_credential_root() {
         ..credential
     };
     assert_eq!(
-        indexed::signed_message(&without, &public).expect_err("expected a refusal").0,
+        indexed::signed_message(&without, &public)
+            .expect_err("expected a refusal")
+            .0,
         "missing credential subject"
     );
     assert!(!indexed::verify(&without, &public));

@@ -197,9 +197,13 @@ pub struct SolidServerConfig {
     /// The authenticated agent's WebID (`None` = anonymous — a fresh pod with no
     /// public grant then fails closed to zero visibility).
     pub agent: Option<String>,
-    /// The client identifier (WAC `acl:origin` / ACP `acp:client`); `None` = any.
+    /// The client identifier (WAC `acl:origin` / ACP `acp:client`); `None` = not stated.
+    /// Required with an `agent` under ACP (see [`SolidMcpServer::with_config`]): state the
+    /// embedding application's own identifier when no OIDC client is involved, not a
+    /// placeholder.
     pub client: Option<String>,
-    /// The OIDC issuer that vouched for the WebID (ACP only); `None` = any.
+    /// The OIDC issuer that vouched for the WebID (ACP only); `None` = not stated.
+    /// Required with an `agent` under ACP (see [`SolidMcpServer::with_config`]).
     pub issuer: Option<String>,
     /// The request clock as an `xsd:dateTime` lexical string, consulted only by
     /// time-windowed conditional grants. `None` ⇒ such grants fail closed.
@@ -253,6 +257,7 @@ impl Default for SolidServerConfig {
 pub struct SolidMcpServer {
     store: PodStore,
     config: SolidServerConfig,
+    max_request_bytes: Option<usize>,
     /// sq-cmjmr — the topics this session subscribed to plus the queue of
     /// content-free notifications awaiting [`SolidMcpServer::take_notifications`]. Bound
     /// to this server (⇒ to this one authenticated session), so a subscription can never
@@ -480,11 +485,13 @@ pub const RESOURCE_PUT: ToolSpec = ToolSpec {
 pub const RESOURCE_DELETE: ToolSpec = ToolSpec {
     name: "resource_delete",
     description: "Delete ONE pod resource (LDP DELETE semantics): removes the \
-                  document's named graph and its parent's ldp:contains link. Deleting a \
-                  non-empty container is rejected. Deleting an access-control document \
-                  (.acl/.acr) routes through the authoritative write-through, so the \
-                  removed rules stop granting immediately. Requires write access; only \
-                  available when updates are enabled.",
+                  document's named graph, its own access-control documents and its parent's \
+                  ldp:contains link. Deleting a non-empty container or the \
+                  root container is rejected. Deleting \
+                  an access-control document (.acl/.acr) by itself routes through the \
+                  authoritative write-through, so the removed rules stop granting \
+                  immediately. Requires write access to the resource and to its parent \
+                  container; only available when updates are enabled.",
     input_schema: || {
         json!({
             "type": "object",
@@ -667,6 +674,11 @@ fn is_control_doc(iri: &str) -> bool {
     iri.ends_with(".acl") || iri.ends_with(".acr")
 }
 
+/// The resource an access-control document (see [`is_control_doc`]) governs.
+fn governed_iri(control_doc: &str) -> &str {
+    &control_doc[..control_doc.len() - 4] // strip ".acl"/".acr" (both len 4)
+}
+
 /// The parent container of `iri` under LDP slash semantics, or `None` at (or above)
 /// the origin root: `https://h/a/b` → `https://h/a/`, `https://h/a/` → `https://h/`,
 /// `https://h/` → `None`.
@@ -729,6 +741,12 @@ impl SolidMcpServer {
         Self::with_config(store, SolidServerConfig::default())
     }
 
+    /// Set the pre-parse JSON-RPC byte cap; `None` disables it.
+    /// New servers use the same default as the core MCP server.
+    pub fn set_max_request_bytes(&mut self, max: Option<usize>) {
+        self.max_request_bytes = max;
+    }
+
     /// Build a pod server over `store` with an explicit [`SolidServerConfig`],
     /// (re-)materializing the authorization view under the configured model so the
     /// served view is never stale and always matches [`SolidServerConfig::acp`].
@@ -739,11 +757,25 @@ impl SolidMcpServer {
     ///
     /// # Errors
     ///
-    /// Returns `Err` if that materialization fails.
+    /// Returns `Err` if that materialization fails, or if an ACP configuration names an
+    /// agent without its client and issuer. ACP rules can exclude a named client or issuer
+    /// (`acp:noneOf`, `acp:deny`), which applies only to a session that states it.
     pub fn with_config(store: PodStore, config: SolidServerConfig) -> Result<Self, String> {
+        let stated = |v: &Option<String>| v.as_deref().is_some_and(|v| !v.trim().is_empty());
+        if config.acp
+            && config.agent.is_some()
+            && !(stated(&config.client) && stated(&config.issuer))
+        {
+            return Err(
+                "an ACP server with an `agent` needs its `client` and `issuer` too: rules that \
+                 exclude a client or issuer cannot be applied to a session that does not state it"
+                    .to_string(),
+            );
+        }
         let mut server = SolidMcpServer {
             store,
             config,
+            max_request_bytes: Some(crate::server::DEFAULT_MAX_REQUEST_BYTES),
             subs: Subscriptions::default(),
         };
         server.rematerialize()?;
@@ -771,6 +803,11 @@ impl SolidMcpServer {
     /// (`Some(response)` for a request, `None` for a notification, and top-level
     /// JSON-RPC batch arrays accepted per JSON-RPC 2.0 §6).
     pub fn handle_message(&mut self, raw: &str) -> Option<String> {
+        if let Some(max) = self.max_request_bytes {
+            if raw.len() > max {
+                return Some(crate::server::oversized(max));
+            }
+        }
         handle_raw(raw, |req| self.dispatch(req))
     }
 
@@ -1251,7 +1288,17 @@ impl SolidMcpServer {
     /// (draft §10). Only topics that passed the read check at delivery time appear.
     /// sq-cmjmr
     pub fn take_notifications(&mut self) -> Vec<String> {
+        self.drop_unreadable_notifications();
         self.subs.take()
+    }
+
+    /// Keep the queued notifications whose topic this session may read now, by the same
+    /// check that admitted them to the queue. Run on each drain and after each mutation: a
+    /// later change, such as the topic's deletion, can leave a different policy to ask.
+    fn drop_unreadable_notifications(&mut self) {
+        let mut pending = std::mem::take(&mut self.subs.pending);
+        pending.retain(|(topic, _)| self.allowed(&self.auth_anchor(topic), Mode::Read));
+        self.subs.pending = pending;
     }
 
     /// The topic IRIs this session currently subscribes to, sorted (for embedders and
@@ -1323,6 +1370,7 @@ impl SolidMcpServer {
         before: &BTreeMap<String, TopicDigest>,
         readable_before: &BTreeSet<String>,
     ) {
+        self.drop_unreadable_notifications();
         if self.subs.is_empty() {
             return;
         }
@@ -1490,18 +1538,19 @@ impl SolidMcpServer {
     }
 
     /// The uniform read/write gate for a mutating resource tool, evaluated at the
-    /// target's [authorization anchor](Self::auth_anchor): no read ⇒ the
-    /// non-disclosure not-found error (named for the TARGET, never the anchor); read
-    /// but not `write_mode` ⇒ the distinguishable denied error.
+    /// target's [authorization anchor](Self::auth_anchor): both read and `write_mode`
+    /// there, or a refusal. The refusal is the distinguishable denied error only for a
+    /// target `resource_get` would serve this session, and otherwise the non-disclosure
+    /// not-found error, whatever the anchor grants.
     fn gate_write(&self, url: &str, write_mode: Mode) -> Result<(), String> {
         let anchor = self.auth_anchor(url);
-        if !self.allowed(&anchor, Mode::Read) {
-            return Err(not_found_error(url));
+        if self.allowed(&anchor, Mode::Read) && self.allowed(&anchor, write_mode) {
+            return Ok(());
         }
-        if !self.allowed(&anchor, write_mode) {
+        if self.allowed(url, Mode::Read) && self.find_doc(url).is_some() {
             return Err(write_denied_error(url));
         }
-        Ok(())
+        Err(not_found_error(url))
     }
 
     /// The gate for writing an access-control document: `acl:Control` of the GOVERNED
@@ -1509,7 +1558,7 @@ impl SolidMcpServer {
     /// same way for a not-yet-existing subtree, with the same non-disclosure shape
     /// (no Control ⇒ not-found, never "denied").
     fn gate_acl_write(&self, acl_url: &str) -> Result<(), String> {
-        let governed = &acl_url[..acl_url.len() - 4]; // strip ".acl"/".acr" (both len 4)
+        let governed = governed_iri(acl_url);
         let anchor = self.auth_anchor(governed);
         if !self.allowed(&anchor, Mode::Control) {
             return Err(not_found_error(acl_url));
@@ -1571,8 +1620,29 @@ impl SolidMcpServer {
         self.gate_write(&url, Mode::Write)?;
 
         // PARSE FIRST — a malformed body is rejected before anything mutates.
-        let new_graph = Graph::load_str_with_base(&content, fmt, &url)
-            .map_err(|e| format!("content for <{url}> did not parse as {fmt}: {e}"))?;
+        let new_graph = if self.store.input_group_docs().contains(&url) {
+            let mut ledger = sparq_solid::AuthLedger::with_source_limit(
+                self.store.auth_budget(),
+                self.max_request_bytes.unwrap_or(usize::MAX),
+            );
+            ledger
+                .load_document(&content, fmt, &url)
+                .map_err(|error| match error {
+                    sparq_core::meter::LoadError::Parse(error) => {
+                        format!("content for <{url}> did not parse as {fmt}: {error}")
+                    }
+                    sparq_core::meter::LoadError::Ledger(error) => {
+                        format!(
+                            "content for <{url}> was refused: {}",
+                            ledger.document_refusal(error, &url)
+                        )
+                    }
+                })?
+        } else {
+            sparq_core::untrusted::check_untrusted(content.as_bytes(), fmt, Some(&url))
+                .and_then(|()| Graph::load_str_with_base(&content, fmt, &url).map_err(|e| e.to_string()))
+                .map_err(|e| format!("content for <{url}> did not parse as {fmt}: {e}"))?
+        };
         let triples = new_graph.len();
 
         // Swap the document slot (capturing the prior content for rollback).
@@ -1620,6 +1690,14 @@ impl SolidMcpServer {
 
         if is_control_doc(&url) {
             self.gate_acl_write(&url)?;
+            // Deleting rules that are not stored is a no-op for a resource `resource_get`
+            // serves this session, and not found for any other name.
+            let governed = governed_iri(&url);
+            if self.find_doc(&url).is_none()
+                && !(self.allowed(governed, Mode::Read) && self.find_doc(governed).is_some())
+            {
+                return Err(not_found_error(&url));
+            }
             let out = if self.config.acp {
                 self.store.delete_acl_acp(&url)?
             } else {
@@ -1640,8 +1718,15 @@ impl SolidMcpServer {
             return Err(not_found_error(&url));
         }
         // Removing a document is graph management: attached ODRL permissions grant data
-        // changes only, so this needs `Write` from the static view.
-        if !self.store.decide_removal(&self.session(), &url).allow {
+        // changes only, so this needs `Write` from the static view, on the resource and on
+        // the container it is removed from (WAC 1.0 §5.3.1). Without one there is nothing
+        // that rules for the name could be inherited from once its own are gone: this is
+        // the root container, which the Solid Protocol keeps, or a name outside any container.
+        let removable = |iri: &str| self.store.decide_removal(&self.session(), iri).allow;
+        let Some(parent) = parent_iri(&url) else {
+            return Err(format!("<{url}> has no parent container and cannot be deleted"));
+        };
+        if !removable(&url) || !removable(&self.auth_anchor(&parent)) {
             return Err(write_denied_error(&url));
         }
         if url.ends_with('/') {
@@ -1664,18 +1749,32 @@ impl SolidMcpServer {
             }
         }
 
-        // Remove the document and its parent's containment link (rollback-capable).
+        // Remove the document, its own access-control documents and its parent's containment
+        // link, as one unit: all of them, or on an error none.
         let before = self.store.stored_graphs();
         self.store.graph().check_writable()?;
-        let prior = self.take_slot(&term)?.expect("slot checked above");
-        let removed_link = self.unlink_parent(&url);
-        if let Err(e) = self.rematerialize_after(&before, &[]) {
+        let mut removed: Vec<(Term, Graph)> = Vec::new();
+        let mut removed_link = None;
+        let taken = ["", ".acl", ".acr"].iter().try_for_each(|suffix| {
+            let slot = Term::NamedNode(NamedNode::new_unchecked(format!("{url}{suffix}")));
+            if let Some(graph) = self.take_slot(&slot)? {
+                removed.push((slot, graph));
+            }
+            Ok(())
+        });
+        let result = taken.and_then(|()| {
+            removed_link = self.unlink_parent(&url);
+            self.rematerialize_after(&before, &[])
+        });
+        if let Err(e) = result {
             if let Some((pterm, t)) = &removed_link {
                 if let Some(i) = self.slot_index(pterm) {
                     let _ = self.store.graph_unchecked_mut().apply_delta_to_named(i, &[[t[0].clone(), t[1].clone(), t[2].clone()]], &[]);
                 }
             }
-            self.restore_slot(&term, Some(prior));
+            for (slot, graph) in removed {
+                self.restore_slot(&slot, Some(graph));
+            }
             let _ = self.rematerialize();
             return Err(format!("resource_delete rolled back for <{url}>: {e}"));
         }
@@ -1841,6 +1940,327 @@ mod unit {
 
     // Direct unit tests for the new public functions/consts (coverage-floor rule:
     // one direct test per new public fn), plus the private path helpers.
+
+    #[test]
+    fn oversized_messages_never_reach_json_parsing() {
+        let mut server = SolidMcpServer::with_config(
+            PodStore::new(Graph::default()),
+            SolidServerConfig::default(),
+        )
+        .unwrap();
+        server.set_max_request_bytes(Some(4));
+        crate::server::RAW_PARSES.with(|count| count.set(0));
+        let response = server.handle_message("invalid JSON").unwrap();
+        assert_eq!(response, crate::server::oversized(4));
+        crate::server::RAW_PARSES.with(|count| assert_eq!(count.get(), 0));
+        server.max_request_bytes = None;
+        assert!(server
+            .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+            .is_some());
+        crate::server::RAW_PARSES.with(|count| assert_eq!(count.get(), 1));
+    }
+
+    fn write_server() -> SolidMcpServer {
+        let dataset = concat!(
+            "<https://pod.ex/> <urn:p> <urn:o> <https://pod.ex/> .\n",
+            "<https://pod.ex/group> <urn:p> <urn:o> <https://pod.ex/group> .\n",
+            "<https://pod.ex/.acl#r> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/auth/acl#Authorization> <https://pod.ex/.acl> .\n",
+            "<https://pod.ex/.acl#r> <http://www.w3.org/ns/auth/acl#accessTo> <https://pod.ex/> <https://pod.ex/.acl> .\n",
+            "<https://pod.ex/.acl#r> <http://www.w3.org/ns/auth/acl#default> <https://pod.ex/> <https://pod.ex/.acl> .\n",
+            "<https://pod.ex/.acl#r> <http://www.w3.org/ns/auth/acl#agent> <https://alice.ex/card#me> <https://pod.ex/.acl> .\n",
+            "<https://pod.ex/.acl#r> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Read> <https://pod.ex/.acl> .\n",
+            "<https://pod.ex/.acl#r> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Write> <https://pod.ex/.acl> .\n",
+            "<https://pod.ex/.acl#r> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Control> <https://pod.ex/.acl> .\n",
+            "<https://pod.ex/.acl#g> <http://www.w3.org/ns/auth/acl#agentGroup> <https://pod.ex/group#members> <https://pod.ex/.acl> .\n",
+        );
+        SolidMcpServer::with_config(
+            PodStore::new(Graph::load_dataset(dataset, "nquads").unwrap()),
+            SolidServerConfig {
+                agent: Some("https://alice.ex/card#me".into()),
+                allow_update: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn pod_bytes(server: &SolidMcpServer) -> Vec<u8> {
+        let graph = server.store.graph();
+        let mut text = format!(
+            "{:?}",
+            graph
+                .iter_ids()
+                .map(|row| row.map(|id| graph.dict().term(id)))
+                .collect::<Vec<_>>()
+        );
+        for (name, part) in graph.named() {
+            text.push_str(&format!(
+                "{name} {:?}",
+                part.iter_ids()
+                    .map(|row| row.map(|id| part.dict().term(id)))
+                    .collect::<Vec<_>>()
+            ));
+        }
+        text.into_bytes()
+    }
+
+    #[test]
+    fn refused_delete_keeps_the_pod_and_view() {
+        // A slot put back lands at the end, so compare without the order of the slots.
+        let stored = |server: &SolidMcpServer| {
+            let mut slots: Vec<String> = server
+                .store
+                .graph()
+                .named()
+                .iter()
+                .filter(|(name, _)| !name.to_string().contains(RESERVED_PREFIX))
+                .map(|(name, part)| {
+                    let row = |row: [sparq_core::dict::Id; 3]| format!("{:?}", row.map(|id| part.dict().term(id)));
+                    let mut rows: Vec<String> = part.iter_ids().map(row).collect();
+                    rows.sort();
+                    format!("{name} {rows:?}")
+                })
+                .collect();
+            slots.sort();
+            slots
+        };
+        let mut server = write_server();
+        let doc = "https://pod.ex/doc";
+        for (url, content) in [
+            (doc, "<#it> <urn:p> <urn:o> .".to_owned()),
+            ("https://pod.ex/doc.acl", format!(
+                "@prefix acl: <http://www.w3.org/ns/auth/acl#> . <#r> a acl:Authorization ; \
+                 acl:accessTo <{doc}> ; acl:agent <https://alice.ex/card#me> ; \
+                 acl:mode acl:Read, acl:Write, acl:Control ."
+            )),
+        ] {
+            server.tool_resource_put(&json!({"url": url, "content": content, "content_type": "text/turtle"})).unwrap();
+        }
+        let before = stored(&server);
+        let mut budget = server.store.auth_budget();
+        budget.max_input_facts = 0;
+        server.store.set_auth_budget(budget);
+        let error = server.tool_resource_delete(&json!({"url": doc})).unwrap_err();
+        assert!(sparq_solid::auth_allowance_refusal(&error).is_some(), "{error}");
+        assert_eq!(stored(&server), before);
+        server.store.set_auth_budget(sparq_solid::default_auth_budget());
+        server.rematerialize().unwrap();
+        server.tool_resource_delete(&json!({"url": doc})).unwrap();
+        assert!(server.find_doc(doc).is_none() && server.find_doc("https://pod.ex/doc.acl").is_none());
+    }
+
+    #[test]
+    fn refused_acl_put_keeps_the_pod_and_view() {
+        let mut server = write_server();
+        let before = pod_bytes(&server);
+        let generation = server.store.auth_generation();
+        let mut budget = server.store.auth_budget();
+        budget.max_input_facts = 0;
+        server.store.set_auth_budget(budget);
+        let error = server.tool_resource_put(&json!({"url":"https://pod.ex/.acl", "content":"<#r> <urn:p> <urn:o> .", "content_type":"text/turtle"})).unwrap_err();
+        assert!(
+            sparq_solid::auth_allowance_refusal(&error).is_some(),
+            "{error}"
+        );
+        assert_eq!(pod_bytes(&server), before);
+        assert_eq!(server.store.auth_generation(), generation);
+        assert!(server.allowed("https://pod.ex/group", Mode::Read));
+    }
+
+    #[test]
+    fn refused_acr_put_keeps_the_pod_and_view() {
+        let mut source =
+            String::from("<https://pod.ex/n1> <urn:p> <urn:o> <https://pod.ex/n1> .\n");
+        for (subject, predicate, object) in [
+            (
+                "https://pod.ex/n1.acr",
+                "accessControl",
+                "https://pod.ex/n1.acr#c",
+            ),
+            (
+                "https://pod.ex/n1.acr#c",
+                "apply",
+                "https://pod.ex/n1.acr#p",
+            ),
+            (
+                "https://pod.ex/n1.acr#p",
+                "allow",
+                "http://www.w3.org/ns/auth/acl#Control",
+            ),
+            (
+                "https://pod.ex/n1.acr#p",
+                "allow",
+                "http://www.w3.org/ns/auth/acl#Read",
+            ),
+            (
+                "https://pod.ex/n1.acr#p",
+                "anyOf",
+                "https://pod.ex/n1.acr#m",
+            ),
+            (
+                "https://pod.ex/n1.acr#m",
+                "agent",
+                "https://alice.ex/card#me",
+            ),
+        ] {
+            source.push_str(&format!("<{subject}> <http://www.w3.org/ns/solid/acp#{predicate}> <{object}> <https://pod.ex/n1.acr> .\n"));
+        }
+        let mut server = SolidMcpServer::with_config(
+            PodStore::new(Graph::load_dataset(&source, "nquads").unwrap()),
+            SolidServerConfig {
+                acp: true,
+                agent: Some("https://alice.ex/card#me".into()),
+                client: Some("https://app.ex".into()),
+                issuer: Some("https://idp.ex".into()),
+                allow_update: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(server.allowed("https://pod.ex/n1", Mode::Control));
+        let before = pod_bytes(&server);
+        let generation = server.store.auth_generation();
+        let mut budget = server.store.auth_budget();
+        budget.max_input_facts = 0;
+        server.store.set_auth_budget(budget);
+        let error = server.tool_resource_put(&json!({"url":"https://pod.ex/n1.acr", "content":"<#r> <urn:p> <urn:o> .", "content_type":"text/turtle"})).unwrap_err();
+        assert!(
+            sparq_solid::auth_allowance_refusal(&error).is_some(),
+            "{error}"
+        );
+        assert_eq!(pod_bytes(&server), before);
+        assert_eq!(server.store.auth_generation(), generation);
+        assert!(server.allowed("https://pod.ex/n1", Mode::Read));
+    }
+
+    #[test]
+    fn only_accepted_wac_group_documents_use_document_ingestion_caps() {
+        for acp in [false, true] {
+            let mut server = write_server();
+            let graph = server.store.graph();
+            let acl=&graph.named().iter().find(|(name,_)| matches!(name,Term::NamedNode(n) if n.as_str()=="https://pod.ex/.acl")).unwrap().1;
+            let acl = acl
+                .iter_ids()
+                .map(|row| {
+                    let terms = row.map(|id| acl.dict().term(id));
+                    format!("{} {} {} .", terms[0], terms[1], terms[2])
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let acl = acl
+                .lines()
+                .filter(|line| !line.contains("agentGroup"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut data =
+                String::from("<https://pod.ex/group> <urn:p> <urn:o> <https://pod.ex/group> .\n");
+            if acp {
+                for (subject, predicate, object) in [
+                    (
+                        "https://pod.ex/.acr",
+                        "memberAccessControl",
+                        "https://pod.ex/.acr#c",
+                    ),
+                    ("https://pod.ex/.acr#c", "apply", "https://pod.ex/.acr#p"),
+                    (
+                        "https://pod.ex/.acr#p",
+                        "allow",
+                        "http://www.w3.org/ns/auth/acl#Read",
+                    ),
+                    (
+                        "https://pod.ex/.acr#p",
+                        "allow",
+                        "http://www.w3.org/ns/auth/acl#Write",
+                    ),
+                    ("https://pod.ex/.acr#p", "allOf", "https://pod.ex/.acr#m"),
+                    ("https://pod.ex/.acr#m", "agent", "https://alice.ex/card#me"),
+                ] {
+                    data.push_str(&format!("<{subject}> <http://www.w3.org/ns/solid/acp#{predicate}> <{object}> <https://pod.ex/.acr> .\n"));
+                }
+                data.push_str(concat!(
+                    "<https://pod.ex/a.acr#r> <http://www.w3.org/ns/solid/acp#apply> <https://pod.ex/b.acr#p> <https://pod.ex/a.acr> .\n",
+                    "<https://pod.ex/a.acr#r> <http://www.w3.org/ns/auth/acl#agentGroup> <https://pod.ex/group#t> <https://pod.ex/a.acr> .\n",
+                    "<https://outside.ex/s> <urn:p> <urn:o> <https://pod.ex/b.acr> .\n"));
+            } else {
+                for line in acl.lines() {
+                    data.push_str(&format!(
+                        "{} <https://pod.ex/.acl> .\n",
+                        line.trim_end_matches('.').trim()
+                    ));
+                }
+                data.push_str("<https://pod.ex/bad.acl#g> <http://www.w3.org/ns/auth/acl#agentGroup> <https://pod.ex/group#team> <https://pod.ex/bad.acl> .\n<https://outside.ex/s> <urn:p> <urn:o> <https://pod.ex/bad.acl> .\n");
+            }
+            server = SolidMcpServer::with_config(
+                PodStore::new(Graph::load_dataset(&data, "nquads").unwrap()),
+                SolidServerConfig {
+                    acp,
+                    agent: Some("https://alice.ex/card#me".into()),
+                    client: Some("https://app.ex".into()),
+                    issuer: Some("https://idp.ex".into()),
+                    allow_update: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(server.store.input_group_docs().is_empty());
+            assert!(server.store.group_docs().contains("https://pod.ex/group"));
+            let payload = format!("<#s> <urn:p> \"{}\" .", "x".repeat(70_000));
+            let result=server.tool_resource_put(&json!({"url":"https://pod.ex/group","content":payload,"content_type":"text/turtle"}));
+            assert!(result.is_ok(), "ACP={acp}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn duplicate_group_rows_keep_stored_document_accounting() {
+        let mut server = write_server();
+        let content = "<#team> <urn:p> <urn:o> .\n".repeat(60000);
+        assert!(content.len() > 1 << 20);
+        let result = server.tool_resource_put(
+            &json!({"url":"https://pod.ex/group","content":content,"content_type":"text/turtle"}),
+        );
+        assert!(result.is_ok(), "{result:?}");
+        let name = Term::NamedNode(NamedNode::new("https://pod.ex/group").unwrap());
+        assert_eq!(server.store.graph().named_graph(&name).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn refused_group_put_is_metered_before_the_slot_is_taken() {
+        let mut server = write_server();
+        assert!(server.store.group_docs().contains("https://pod.ex/group"));
+        let before = pod_bytes(&server);
+        let generation = server.store.auth_generation();
+        let mut budget = server.store.auth_budget();
+        budget.max_input_facts = 0;
+        server.store.set_auth_budget(budget);
+        let error = server.tool_resource_put(&json!({"url":"https://pod.ex/group", "content":"<urn:s> <urn:p> <urn:o> .\ninvalid", "content_type":"text/turtle"})).unwrap_err();
+        assert!(error.contains("facts"), "{error}");
+        assert_eq!(pod_bytes(&server), before);
+        assert_eq!(server.store.auth_generation(), generation);
+        assert!(server.allowed("https://pod.ex/group", Mode::Read));
+        let mut budget = sparq_solid::default_auth_budget();
+        budget.max_document_bytes = 1;
+        server.store.set_auth_budget(budget);
+        let error = server.tool_resource_put(&json!({"url":"https://pod.ex/group", "content":"<urn:s> <urn:p> <urn:o> .\ninvalid", "content_type":"text/turtle"})).unwrap_err();
+        assert_eq!(
+            sparq_solid::auth_allowance_refusal(&error),
+            Some(sparq_solid::AuthAllowance::InputBytes)
+        );
+        assert!(error.contains("document <https://pod.ex/group>"), "{error}");
+        assert!(!error.contains("request input"), "{error}");
+        assert_eq!(pod_bytes(&server), before);
+        assert_eq!(server.store.auth_generation(), generation);
+        server
+            .store
+            .set_auth_budget(sparq_solid::default_auth_budget());
+        let syntax = Graph::load_str_with_base("invalid", "turtle", "https://pod.ex/group")
+            .err()
+            .unwrap();
+        let error = server.tool_resource_put(&json!({"url":"https://pod.ex/group", "content":"invalid", "content_type":"text/turtle"})).unwrap_err();
+        assert_eq!(
+            error,
+            format!("content for <https://pod.ex/group> did not parse as turtle: {syntax}")
+        );
+    }
 
     #[test]
     fn parent_iri_walks_slash_semantics_to_the_origin_root() {

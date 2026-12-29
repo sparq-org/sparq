@@ -144,7 +144,9 @@ pub use quantum::{
 mod proof_options;
 mod suite;
 
-pub use proof_options::{validate_created, ProofOptionError, SUPPORTED_PURPOSE_TERMS};
+pub use proof_options::{
+    validate_created, validate_created_zoned, ProofOptionError, SUPPORTED_PURPOSE_TERMS,
+};
 #[cfg(feature = "vc-api")]
 pub use suite::api;
 pub use suite::{

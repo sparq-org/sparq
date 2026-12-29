@@ -61,14 +61,20 @@ pub struct Metadata {
 /// The creation time takes the legacy timezone reading, which the two older
 /// suite identifiers use; `indexed::metadata` is the indexed member's form.
 pub fn from_configuration(configuration: &str, key: &sig::PublicKey) -> Result<Metadata, Error> {
+    from_configuration_with_key(configuration, key_cell(key)?)
+}
+/// Metadata for any suite member, given that member's verification-key cell.
+pub fn from_configuration_with_key(
+    configuration: &str,
+    key: p::TermCell,
+) -> Result<Metadata, Error> {
     from_configuration_with(configuration, key, true)
 }
 
-/// `legacy_timezone` selects the timezone reading of the creation time's
-/// comparison key, which its cell and so the metadata digest cover.
+/// The creation time's comparison key determines its cell and metadata digest.
 pub(crate) fn from_configuration_with(
     configuration: &str,
-    key: &sig::PublicKey,
+    key: p::TermCell,
     legacy_timezone: bool,
 ) -> Result<Metadata, Error> {
     let quads = oxttl::NQuadsParser::new()
@@ -112,7 +118,6 @@ pub(crate) fn from_configuration_with(
         .map(|t| p::term_cell(t, 0).map(|c| c.enc))
         .transpose()?
         .unwrap_or(Fr::from(0u64));
-    let key = key_cell(key)?;
     let created_enc = created
         .as_ref()
         .map(|t| p::term_cell_with(t, 0, legacy_timezone).map(|c| c.enc))
@@ -203,7 +208,10 @@ pub const VOCABULARY: &[(&str, &str)] = &[
         "CONFIDENCE_METHOD",
         "https://www.w3.org/2018/credentials#confidenceMethod",
     ),
-    ("VERIFIED_ISSUER", "https://w3id.org/sparq/vcq#verifiedIssuer"),
+    (
+        "VERIFIED_ISSUER",
+        "https://w3id.org/sparq/vcq#verifiedIssuer",
+    ),
 ];
 
 /// Exact UTC milliseconds of a representable zoned date-time; otherwise unknown.

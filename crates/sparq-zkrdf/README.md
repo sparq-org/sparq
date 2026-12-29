@@ -1,7 +1,6 @@
 # sparq-zkrdf
 
-Research-grade, externally unaudited Rust proof method for selective disclosure of RDF.
-This standalone, unpublished workspace member implements the view-based design of
+Research-grade, externally unaudited Rust implementation of the view-based design in
 *Proving Soundness of SPARQL Query Results Using Selective Disclosure of RDF Datasets
 and Zero-Knowledge Proofs* (ESWC 2026).
 
@@ -12,101 +11,109 @@ cargo run -p sparq-zkrdf --example eligibility
 cargo test -p sparq-zkrdf
 ```
 
-The example joins two issuers' statements and checks a hidden age. It prints the
-verifier's view with blank nodes for the person and age, then the ASK result.
-
-For a multi-method request, use the detached
-[`sparq_zk_answers::ZkRdf` adapter](../../proof-methods/answers/README.md#zkrdf).
-Its common verifier checks the audience, validity window and method pins and
-consumes the original challenge across methods. The adapter uses the outer
-request digest as the challenge for this crate's standalone proof.
+The [adapter](../../proof-methods/answers/README.md#zkrdf) checks offers, audience, expiry, method pins and replay.
 
 ## ✨ Features
 
-- `iri()` returns `urn:sparq:vcq:method:zkrdf:v1`. `declaration()` describes publicly
-  verifiable, selectively disclosed credentials in **disclosed** signature mode.
-  The method requires trusted issuer keys and uses `zkrdf-bbs-sha256-v1`.
-- `issue` accepts one ground N-Triples graph per credential. Canonicalization here
-  means parsed terms, one N-Triples line per statement, sorted and deduplicated.
-  Source blank nodes, named graphs and triple terms are outside this profile.
-- `prove` runs a basic graph pattern on the union of the graphs. It traces each
-  successful binding to its statements. It adds the credential type and issuer for
-  each contributing view, reveals predicates, constants and type and issuer objects,
-  and assigns a fresh shared blank node to each remaining term. If a term
-  must be visible anywhere, it stays visible throughout the view.
-- `verify` checks the issuer proofs, equalities and ranges, then evaluates the BGP
-  with `sparq-engine`. It tests visible bounds directly and joins hidden operands
-  against verified (placeholder, filter variable) pairs. A successful call
-  returns `ResultKind::Contained` after checking the presentation's `result_kind`
-  and confirming `Answer::Ask(true)` over the view.
+- Ground N-Triples only. Each profile has its own BBS domain and proof transcript.
+- `prove` reveals issuer and type objects, predicates, constants and projected
+  terms. A projection can reveal its join partners in other rows.
+- `verify` checks signatures, equalities and ranges and recomputes the answer.
 
 ### Query and answer limits
 
-This **open-world** method accepts only positive ASK queries that evaluate to
-true. It refuses every SELECT, including `SELECT DISTINCT … LIMIT`. A holder
-can omit facts and credentials, so a refusal cannot establish absence.
+Pin `QueryRequest.profile` and its declaration. Both ASK methods return
+`ResultKind::Contained` for true ASK over a basic graph pattern without
+query blanks, modifiers, VALUES, OPTIONAL, UNION or BIND.
 
-Each presentation contains one to four contributing credentials. The holder
-and verifier allow at most one per authorized issuer IRI, even when several
-keys belong to that issuer. Unused wallet entries do not count.
+- `Profile::Ask` uses `iri()`, `issue` and `zkrdf-bbs-sha256-v1`. It includes
+  every matching witness, uses the first owner of each fact and reveals
+  public terms everywhere. Incomparable operands abort evaluation. Compact
+  JSON lengths vary. This profile permits a zero result limit.
+- `Profile::AskV3` uses `ask_v3_iri()`, `zkrdf-bbs-sha256-v2` and
+  `Profile::AskV3.issue`. It skips unsupported operands, proves one witness,
+  needs a positive result limit. The
+  spec reserves `zkrdf:v2` for listed issuer keys. The PR #7604 header
+  fails under v3. Reissue, authorize `Key::BbsAskV3`, replace offers and
+  regenerate requests and presentations, including mixed offers.
+- `Profile::Matches` uses `matches_iri()` and `zkrdf-matches-bbs-sha256-ordered-v1`.
+- `Profile::TypedMatches` adds value-preserving integer and timestamp casts
+  of typed constants. Issue separately with `Profile::TypedMatches.issue`.
+  Pin `typed_matches_iri()` and `zkrdf-matches-bbs-sha256-typed-v1`.
+  This declaration names the hidden signature mode. The others name disclosed.
 
-Use one nonempty basic graph pattern with variable joins and optional conjunctive
-FILTERs comparing
-a variable with an integer or date constant using `<`, `<=`, `=`, `>=` or `>`.
-Integers use canonical signed 64-bit decimal lexical forms. Dates use valid
-timezone-free `YYYY-MM-DD` in years 0001 through 9999, encoded as days from 1970-01-01.
-Each credential holds at most 256 statements. Evaluation sets an engine working
-row budget of 100000. SELECT, false ASK, MINUS, NOT EXISTS, aggregates,
-expressions in projection, OPTIONAL, UNION, GRAPH, paths, SERVICE, FROM, subqueries,
-query blank nodes, solution modifiers and other comparisons
-are outside the fragment. Admission operates on parsed algebra.
+Only `Profile::Ask` accepts a literal with a base direction. The others refuse
+one at issuance, in the query and in a proof.
+
+Both matches profiles return `ResultKind::AuthenticatedMatches` for nonempty SELECT or
+CONSTRUCT. Only SELECT supports GROUP BY, with bound keys. CONSTRUCT shows
+all named bindings, with unique triples and fresh nodes per solution.
+
+Issuers must deduplicate triples. Multiplicities are lower bounds. Without
+DISTINCT, witness count and shape can be visible. Labels alone prove no
+inequality. After proof or capacity failure, unsliced SELECT bags without
+GROUP BY can retry one row per tuple with the remaining budget minus one
+and at least one trial. Full answers win. Equal answers compete on cost.
+Fill LIMIT in lexical N-Triples order over all projected terms, including
+all named CONSTRUCT variables. `max_result_size` bounds SELECT rows after
+modifiers or unique graph triples. It also bounds pairwise witness checks.
+
+ASK v3 and matches group providers by used facts, including possible
+inputs to rejected rows on strict retries. Try up to `MAX_SELECTIONS`
+issuer choices. Original ASK rejects excess choices. Single-issuer ASK v3
+prioritizes complete witnesses. Prefer the wallet answer, then issuer and
+document hash order. Rank by views, bytes, then facts. Exclude priced
+choices from the draw and its weight. Bounded search can bias ties.
+Use up to four views from distinct issuers and 256 statements per view.
+A join over 100,000 working rows returns `Error::Capacity`.
+
+Conjunctive FILTERs compare variables with constants (`<`, `<=`, `=`, `>=`, `>`)
+on canonical signed 64-bit `xsd:integer` and unzoned `YYYY-MM-DD`. Matches
+check visible terms in scope and require ranges for hidden ones.
+
+Matches support joins, UNION, VALUES, static term BIND and OPTIONAL.
+Bind projections and keys. Each row needs a signed triple. `prove` refuses
+missing OPTIONAL witnesses and unprovable comparisons. `prove_available_matches`
+can skip them. `prove_with_separate_masks` gives each signed position one
+visibility and separates hidden bindings. It finds the smallest view of the
+chosen answer within its [limits](../../skills/zkrdf/SKILL.md).
+Matches add `xsd:unsignedInt` and zoned whole-second `xsd:dateTime` and
+`xsd:dateTimeStamp`. Typed query constants include end-of-day midnight.
+Signed terms must round-trip. Query blanks and expanded paths are existential.
+Refuse absence, aggregates, ORDER BY, OFFSET, general paths, named graphs and arbitrary expressions.
 
 ### Evidence and trust
 
-The `bbs` module implements Sign, Verify, ProofGen and ProofVerify for the
-[BBS draft revision 15](https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-bbs-signatures-15)
-BLS12-381-SHA-256 byte interface. Tests use sections 8.2 and 8.4, including partial
-disclosure. The RDF interface has its own API identifier and header. It borrows
-one message per canonical statement from [bbs-2023](https://www.w3.org/TR/vc-di-bbs/)
-and adds three fixed signed slots for its subject, predicate and object. Issuance
-must construct these slots consistently. Only wholly visible lines disclose the
-line message. This method defines a separate profile without JSON-LD or Data
-Integrity wire compatibility.
+The `bbs` byte interface implements the BLS12-381-SHA-256 suite from
+[BBS draft revision 15](https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-bbs-signatures-15).
+Issuers must bind the subject, predicate and object slots to each signed line.
+Only fully visible lines reveal the line message. This layout is incompatible
+with [bbs-2023](https://www.w3.org/TR/vc-di-bbs/).
 
-Ordinary terms map to hashed messages. Integers and dates occupy disjoint ordered
-scalar intervals. The holder randomizes each signature and uses one Fiat–Shamir
-challenge across the BBS proofs and Pedersen bit proofs for both distances to
-the endpoints. Each placeholder shares one hidden-message response across all
-its signed occurrences and the weighted bit commitments. The verifier relies on
-trusted issuance, the BBS and discrete-log assumptions and the composite proof
-construction. There is no trusted setup. The verifier learns issuer key indices,
-graph sizes, statement positions, visible terms, equality patterns and bounds.
-Randomization does not prevent linkage through distinctive disclosed data.
+Randomized BBS proofs and Pedersen bit proofs for distances to both endpoints
+share a Fiat–Shamir challenge. Each placeholder shares a response across its
+signed occurrences and weighted bit commitments. Trust rests on issuance,
+BBS, discrete logs and the composite proof construction. No trusted setup.
+Views reveal issuer indices, graph sizes, visible terms, equality and bounds.
+Original ASK reveals lexical rank. Matches and ASK v3 use derived suite keys
+for HMAC-SHA-256 order. Verifiers cannot check it. Positions can link views.
+Relative order is stable for a signing key and suite. Known lines bound
+hidden order. Ranking can signal that no preferred proof was found.
+Consider asynchronous delivery to limit exposure of wallet search time.
 
-The verifier supplies `QueryRequest.trusted_issuers` as `IssuerKey` entries
-with an issuer IRI, a verification method IRI and a BBS public key. Sort entries
-by increasing verification method IRI. Methods and keys must be unique.
-Every signed view must show exactly one `rdf:type cred:VerifiableCredential`
-and one `cred:issuer` with the listed issuer IRI. Their subject must be the same
-IRI or the same placeholder. Every filled type entry must show its object.
-The verifier rejects `vcq:verifiedIssuer` in any filled entry.
-See [eligibility.rs](examples/eligibility.rs) for a complete request.
+Sort `QueryRequest.trusted_issuers` by unique method IRI. Pin each key once.
+Show exactly one `rdf:type cred:VerifiableCredential` and one `cred:issuer` per view
+with the listed issuer and a shared subject IRI or placeholder. Show every type
+object. The verifier rejects `vcq:verifiedIssuer` in any filled entry.
 
-There is no additional program key. The request digest covers
-the fixed declaration and every request field. The input commitment is SHA-256
-of the holder-selected view, including issuer indices and hidden slots. Digests
-use compact serde JSON in struct field order. The transcript binds both digests,
-the result, range labels and framed proof commitments. Regenerate presentations
-made with the earlier key-only format. `Presentation::encode` emits the standalone JSON
-envelope with compressed points and big-endian scalars in hex. Decode with the
-request's byte bound before verification. The application supplies a fresh
-challenge, enforces validity and consumes it once. This API covers the proof
-method only and has no service-level validity window or pre-agreed input mode.
+Use `Presentation::decode(&request, bytes)`. Upgrade both endpoints together and
+follow the [upgrade notes](../../skills/zkrdf/SKILL.md) for stored proofs.
+Reissue `zkrdf-matches:v1` with `Key::BbsMatches`. Enforce expiry,
+consume challenges once and keep refusal details local.
 
 ## 📚 Learn more
 
-See the [usage skill](../../skills/zkrdf/SKILL.md) and
-[answer specification](../../site/specs/zksparql-answers.typ).
+See the [skill](../../skills/zkrdf/SKILL.md) and [spec](../../site/specs/zksparql-answers.typ).
 
 ## License
 

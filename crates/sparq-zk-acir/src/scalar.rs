@@ -11,7 +11,8 @@ pub(crate) fn bias() -> Fr {
 }
 
 fn digit(c: &Circuit, b: W, enabled: W) -> W {
-    let d = c.mul(enabled, c.linear(&[(ONE, b)], -Fr::from(48)));
+    // enabled * (b - 48), written as one gate.
+    let d = c.product(ONE, enabled, b, &[(-Fr::from(48), enabled)], ZERO);
     c.range(d, 4);
     c.range(c.linear(&[(-ONE, d)], Fr::from(9)), 4);
     d
@@ -21,38 +22,62 @@ fn digit(c: &Circuit, b: W, enabled: W) -> W {
 fn number(c: &Circuit, t: &Text, numeric: W, decimal: W) -> Result<W, Error> {
     let minus = c.is(t.bytes[0], 45);
     let sign = c.or(minus, c.is(t.bytes[0], 43));
-    let mut dotted = c.zero();
-    let mut digits = c.zero();
+    if t.live.len() > 36 {
+        c.forbid(numeric, t.live[36]);
+    }
+    let mut dots = Vec::new();
+    let mut takes = Vec::new();
     let mut magnitude = c.zero();
-    let mut fraction = c.zero();
     for i in 0..t.bytes.len().min(36) {
         let b = t.bytes[i];
         let dot = c.mul(numeric, c.is(b, 46));
-        c.forbid(dot, dotted);
-        c.forbid(dot, c.not(decimal));
-        let mut live = c.mul(numeric, t.live[i]);
-        if i == 0 {
-            live = c.mul(live, c.not(sign));
-        }
-        let take = c.sub(live, dot);
+        let take = if i == 0 {
+            c.sub(c.and_not(c.mul(numeric, t.live[i]), sign), dot)
+        } else {
+            // numeric * live - dot, as one gate.
+            c.product(ONE, numeric, t.live[i], &[(-ONE, dot)], ZERO)
+        };
         let d = digit(c, b, take);
-        digits = c.or(digits, take);
-        fraction = c.add(fraction, c.mul(dotted, take));
-        dotted = c.add(dotted, dot);
-        magnitude = c.add(
-            c.select(
-                take,
-                c.linear(&[(Fr::from(10), magnitude)], ZERO),
-                magnitude,
-            ),
-            d,
+        takes.push(take);
+        dots.push((Fr::from(i as u64), dot));
+        // select(take, 10m, m) + d = m + take * 9m + d, as one gate.
+        magnitude = c.product(
+            Fr::from(9),
+            take,
+            magnitude,
+            &[(ONE, magnitude), (ONE, d)],
+            ZERO,
         );
     }
-    c.implies(numeric, digits, c.one());
+    // Dots and digit flags are booleans: a dot is numeric times a byte
+    // test, and a digit flag is a live numeric byte that is not a dot,
+    // since bytes past the end are zero. A boolean dot count admits at most
+    // one dot, as forbidding a dot after a dot did, and zero unless decimal
+    // clears every dot.
+    let dotted = c.sum(dots.iter().map(|&(_, w)| w));
+    c.range(dotted, 1);
+    c.zero_unless(decimal, dotted);
+    // Every live byte after the single dot is a digit, and the frame is
+    // checked to end within these bytes. So the fractional digit count is
+    // len - 1 - position for a dotted number, and zero otherwise.
+    let position = c.linear(&dots, ZERO);
+    let fraction = c.product(
+        ONE,
+        dotted,
+        t.len,
+        &[(-ONE, dotted), (-ONE, position)],
+        ZERO,
+    );
+    // At most 36 digit flags, so the count minus `numeric` lies in eight
+    // bits exactly when a numeric frame has at least one digit.
+    c.range(c.linear(&[(ONE, c.sum(takes)), (-ONE, numeric)], ZERO), 8);
     if c.val(fraction) > Fr::from(18) {
         return Err(Error::Capacity("ACIR decimal fractional digits".into()));
     }
-    c.range(c.linear(&[(-ONE, fraction)], Fr::from(18)), 5);
+    // The fraction count is a nonnegative integer below the frame length,
+    // so 18 - fraction below 2^8 bounds it by 18 just as five bits would;
+    // the byte-wide table is already present.
+    c.range(c.linear(&[(-ONE, fraction)], Fr::from(18)), 8);
     let scale = c.linear(
         &(0..=18)
             .map(|i| (Fr::from(10u64.pow(18 - i)), c.is(fraction, i)))
@@ -67,12 +92,18 @@ fn number(c: &Circuit, t: &Text, numeric: W, decimal: W) -> Result<W, Error> {
     ))
 }
 
+// The calendar divides integers below 2^14 (four-digit years, and month
+// offsets far below that) by at most 400. Every bound below is checked in
+// fourteen bits, the width bb already tabulates for wider range checks, so
+// no further range table is needed: a quotient and remainder below 2^14
+// with r <= n - 1 give n * q + r without wraparound, which fixes both.
 fn div(c: &Circuit, x: W, n: u32) -> (W, W) {
+    assert!((2..=400).contains(&n));
     let q = c.input(c.word(x) / (n as u128));
-    c.range(q, 16);
+    c.range(q, 14);
     let r = c.linear(&[(ONE, x), (-Fr::from(n), q)], ZERO);
-    c.range(r, 10);
-    c.range(c.linear(&[(-ONE, r)], Fr::from(n - 1)), 10);
+    c.range(r, 14);
+    c.range(c.linear(&[(-ONE, r)], Fr::from(n - 1)), 14);
     (q, r)
 }
 
@@ -129,7 +160,10 @@ fn calendar(c: &Circuit, t: &Text, date: W, time: W) -> W {
         c.mul(months[1], leap),
     );
     c.forbid(enabled, c.is(day, 0));
-    c.range(c.sub(max, day), 5);
+    // Day and max are two-digit integers, so max - day below 2^8 (the
+    // byte-wide table already present) is as strong as below 2^5: a day past
+    // max wraps to a field element far above either bound.
+    c.range(c.sub(max, day), 8);
     let y = c.sub(year, c.add(months[0], months[1]));
     let mp = c.linear(
         &[
@@ -155,7 +189,9 @@ fn calendar(c: &Circuit, t: &Text, date: W, time: W) -> W {
     );
     let (hour, min, sec) = (pair(11), pair(14), pair(17));
     for (v, limit) in [(hour, 23), (min, 59), (sec, 59)] {
-        c.range(c.linear(&[(-ONE, v)], Fr::from(limit)), 6);
+        // Two-digit values: limit - v below 2^8 bounds v by limit just as
+        // six bits would, with the byte-wide table already present.
+        c.range(c.linear(&[(-ONE, v)], Fr::from(limit)), 8);
     }
     let millis = c.linear(
         &[
@@ -174,6 +210,27 @@ fn calendar(c: &Circuit, t: &Text, date: W, time: W) -> W {
         ],
         pow2(239),
     )
+}
+
+/// A creation time admits only xsd:dateTime. Every other datatype flag is
+/// fixed to zero, so the parses that `check` guards by those flags would be
+/// vacuous and are left out.
+pub(crate) fn check_time(c: &Circuit, o: &Opening) -> Result<(), Error> {
+    let [int, dec, date, time, string, boolean] = o.types;
+    for flag in [int, dec, date, string, boolean] {
+        c.fix(flag, 0);
+    }
+    let t = &o.text;
+    if c.val(time) == ONE && c.word(t.len) != 20 {
+        return Err(Error::Unsupported(
+            "ACIR dateTime outside whole-second UTC form".into(),
+        ));
+    }
+    if t.live.len() > 32 {
+        c.forbid(time, t.live[32]);
+    }
+    c.implies(time, o.cell[4], calendar(c, t, c.zero(), time));
+    Ok(())
 }
 
 pub(crate) fn check(c: &Circuit, o: &Opening) -> Result<(), Error> {
@@ -207,10 +264,14 @@ pub(crate) fn check(c: &Circuit, o: &Opening) -> Result<(), Error> {
         o.cell[4],
         c.linear(&[(pow2(232), yes)], Fr::from(5) * pow2(240)),
     );
-    let mut prefix = t.live[30];
+    // Bytes past the end are zero, so for a boolean live flag the live
+    // NUL test is is0(b) + live - 1. Their sum with live[30] counts the
+    // disjuncts of the prefix flag, which is set exactly when it is nonzero.
+    let mut disjuncts = vec![(ONE, t.live[30])];
     for i in 0..30 {
-        prefix = c.or(prefix, c.mul(t.live[i], c.is(t.bytes[i], 0)));
+        disjuncts.extend([(ONE, c.is(t.bytes[i], 0)), (ONE, t.live[i])]);
     }
+    let prefix = c.not(c.is(c.linear(&disjuncts, -Fr::from(30)), 0));
     let key = c.linear(
         &[(ONE, c.pack(&t.bytes[..30], 8)), (pow2(240), prefix)],
         Fr::from(6) * pow2(240),
@@ -337,7 +398,7 @@ pub fn numeric(c: &Circuit, reads: &Reads, n: W, decimal: W) -> Result<TermWire,
         let next = t.live.get(i + 1).copied().unwrap_or(c.zero());
         c.implies(dot, next, c.one());
         if i > 0 {
-            let final_zero = c.mul(c.mul(decimal, c.not(next)), c.is(b, 48));
+            let final_zero = c.mul(c.and_not(decimal, next), c.is(b, 48));
             c.implies(final_zero, t.bytes[i - 1], c.constant(46));
         }
     }
@@ -365,12 +426,88 @@ mod tests {
     }
 
     #[test]
+    fn numbers_need_a_digit_and_at_most_one_dot_only_in_decimals() {
+        for (lex, decimal, valid) in [
+            ("1.5", true, true),
+            ("12", true, true),
+            ("-2", false, true),
+            ("+3", false, true),
+            ("1.2.3", true, false),
+            ("1..2", true, false),
+            (".", true, false),
+            ("-", false, false),
+            ("", false, false),
+            ("1.5", false, false),
+            ("1a", false, false),
+        ] {
+            let c = Circuit::default();
+            let t = term::text(&c, lex.as_bytes(), 40);
+            number(&c, &t, c.one(), c.bit(decimal)).unwrap();
+            assert_eq!(c.check().is_ok(), valid, "{lex} {decimal}");
+        }
+        // The fractional digit count scales the magnitude to one value.
+        let key = |lex: &str| {
+            let c = Circuit::default();
+            let t = term::text(&c, lex.as_bytes(), 40);
+            let key = number(&c, &t, c.one(), c.one()).unwrap();
+            c.check().unwrap();
+            c.val(key)
+        };
+        assert_eq!(key("1.25"), key("1.250"));
+        assert_eq!(key("-3"), key("-3.0"));
+        assert_ne!(key("1.25"), key("12.5"));
+        assert_ne!(key("1.25"), key("-1.25"));
+    }
+
+    #[test]
+    fn the_calendar_admits_exactly_the_valid_fields() {
+        for (lex, valid) in [
+            ("2024-02-29", true),
+            ("2000-02-29", true),
+            ("2100-02-28", true),
+            ("9999-12-31", true),
+            ("0001-01-01", true),
+            ("2023-02-29", false),
+            ("1900-02-29", false),
+            ("2024-04-31", false),
+            ("2024-13-01", false),
+            ("2024-00-10", false),
+            ("2024-01-00", false),
+            ("0000-01-01", false),
+            ("2024-01-01T23:59:59Z", true),
+            ("2024-01-01T00:00:00Z", true),
+            ("2024-01-01T24:00:00Z", false),
+            ("2024-01-01T23:60:00Z", false),
+            ("2024-01-01T23:59:60Z", false),
+        ] {
+            let c = Circuit::default();
+            let t = term::text(&c, lex.as_bytes(), 32);
+            let time = lex.len() == 20;
+            let key = calendar(&c, &t, c.bit(!time), c.bit(time));
+            assert_eq!(c.check().is_ok(), valid, "{lex}");
+            if valid {
+                let ty = if time { "dateTime" } else { "date" };
+                let lit = Literal::new_typed_literal(
+                    lex,
+                    oxrdf::NamedNode::new_unchecked(format!("{}{ty}", term::XSD)),
+                );
+                let cell = sparq_merkle_suite::poseidon::term_cell(&lit.into(), 0).unwrap();
+                assert_eq!(c.val(key), cell.key, "{lex}");
+            }
+        }
+    }
+
+    #[test]
     fn a_read_rejects_a_different_key_for_the_signed_spelling() {
+        let long = "x".repeat(31);
         for (text, ty) in [
             ("1.00", "decimal"),
             ("2024-02-29", "date"),
             ("true", "boolean"),
             ("abc", "string"),
+            ("a\u{0}b", "string"),
+            ("", "string"),
+            (long.as_str(), "string"),
         ] {
             let c = Circuit::default();
             let lit = Literal::new_typed_literal(

@@ -349,6 +349,34 @@ fn equal_idfast_absent_const_iri_is_false_not_error() {
 }
 
 #[test]
+fn graph_iri_filters_use_graph_dictionary_ids() {
+    let g = Graph::load_dataset(
+        "<urn:g> { <urn:s> <urn:p> <urn:o> . } <urn:h> { <urn:t> <urn:p> <urn:o> . }",
+        "trig",
+    )
+    .unwrap();
+    // These names and translated subjects occur only in the query-local vocabulary.
+    assert!(g.id_of(&Term::NamedNode(nn("urn:g"))).is_none());
+    for (expr, expected) in [
+        ("?g = <urn:g>", &[][..]),
+        ("<urn:g> != ?g", &["urn:g", "urn:h"]),
+        ("?s = <urn:s>", &[]),
+        ("?g = <urn:absent>", &[]),
+        ("<urn:left> = <urn:right>", &["urn:g", "urn:h"]),
+    ] {
+        let q = format!(
+            "SELECT ?g WHERE {{ GRAPH ?g {{ ?s <urn:p> ?o }} FILTER({expr}) }} ORDER BY ?g"
+        );
+        let rows = crate::query(&g, &q).unwrap().rows;
+        let want: Vec<_> = expected
+            .iter()
+            .map(|iri| vec![Some(Term::NamedNode(nn(iri)))])
+            .collect();
+        assert_eq!(rows, want, "{expr}");
+    }
+}
+
+#[test]
 fn equal_idfast_iri_identity() {
     let g = mixed_graph();
     let ids = object_ids(&g);

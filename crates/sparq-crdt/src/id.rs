@@ -8,6 +8,7 @@
 
 use crate::CrdtError;
 use crate::codec::{b64url_decode, b64url_encode};
+use std::sync::Arc;
 
 /// Hard upper bound on a replica identifier's raw byte length. The design
 /// recommends 128- or 256-bit random identifiers (research §4.1); 64 bytes
@@ -18,9 +19,10 @@ pub const MAX_REPLICA_ID_BYTES: usize = 64;
 pub const MAX_DATASET_IRI_BYTES: usize = 4096;
 
 /// Opaque, globally unique identifier of one durable counter lineage
-/// (research §4.1). Wire form is unpadded base64url of the raw bytes.
+/// (research §4.1). Wire form is unpadded base64url of the raw bytes. Cloning
+/// shares the bytes.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ReplicaId(Vec<u8>);
+pub struct ReplicaId(Arc<[u8]>);
 
 impl ReplicaId {
     /// Wraps raw identifier bytes. Rejects an empty identifier and one longer
@@ -40,7 +42,7 @@ impl ReplicaId {
                 max: MAX_REPLICA_ID_BYTES,
             });
         }
-        Ok(ReplicaId(bytes))
+        Ok(ReplicaId(bytes.into()))
     }
 
     /// The raw identifier bytes.
@@ -118,6 +120,14 @@ impl Dot {
     pub fn counter(&self) -> u64 {
         self.counter
     }
+}
+
+/// The counter after `counter`, or an error once there is none left.
+pub(crate) fn next_after(counter: u64) -> Result<u64, CrdtError> {
+    counter.checked_add(1).ok_or_else(|| CrdtError::Invalid {
+        what: "replica id",
+        reason: "its counter space is exhausted; allocate a new replica identifier".into(),
+    })
 }
 
 /// An envelope identity `(origin replica, origin journal sequence)`.
@@ -214,5 +224,11 @@ mod tests {
         let b1 = Dot::new(rid(b"b"), 1).unwrap();
         assert!(a1 < a2);
         assert!(a2 < b1);
+    }
+
+    #[test]
+    fn an_exhausted_counter_lineage_fails_closed() {
+        assert!(next_after(u64::MAX).is_err());
+        assert_eq!(next_after(u64::MAX - 1).unwrap(), u64::MAX);
     }
 }

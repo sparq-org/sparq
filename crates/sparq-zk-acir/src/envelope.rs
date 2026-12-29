@@ -4,7 +4,7 @@ use crate::{
     circuit::{pow2, Circuit, ONE, W, ZERO},
     crypto,
     scalar::Reads,
-    suite::{property, same, Quad},
+    suite::{property, property_hits, Quad},
     term::{self, TermWire},
     Public,
 };
@@ -133,15 +133,15 @@ impl Slot<'_> {
     // object encoding as the corresponding table cell.
     fn get(&self, s: TermWire, p: &str) -> (TermWire, W) {
         let c = self.c;
-        let cell = property(c, self.rows, Some(s), p, None, self.active);
-        let predicate = term::fixed(c, &term::iri(p));
-        let encoded = c.sum(self.rows.iter().map(|q| {
-            let hit = c.mul(
-                q.active,
-                c.mul(same(c, q.cells[0], s), same(c, q.cells[1], predicate)),
-            );
-            c.mul(hit, q.object_enc)
-        }));
+        // Reuse the selection flags, which are the same products of the
+        // row's liveness and its subject and predicate matches.
+        let (cell, hits) = property_hits(c, self.rows, Some(s), p, None, self.active);
+        let encoded = c.sum(
+            self.rows
+                .iter()
+                .zip(hits)
+                .map(|(q, hit)| c.mul(hit, q.object_enc)),
+        );
         (cell, encoded)
     }
     fn typed(&self, s: TermWire, ty: &str) {
@@ -192,9 +192,9 @@ impl Slot<'_> {
                 self.reads.check(c, value, self.active, self.plan)?;
                 c.implies(self.active, value[3], c.constant(3));
                 let outside = if start {
-                    c.lt(now, value[4], 248)
+                    c.lt(now, value[4], Circuit::KEY_BITS)
                 } else {
-                    c.lt(value[4], now, 248)
+                    c.lt(value[4], now, Circuit::KEY_BITS)
                 };
                 c.forbid(self.active, outside);
                 if c.val(value[0]) == ONE {
@@ -218,7 +218,10 @@ impl Slot<'_> {
         }
         if features.freshness {
             c.implies(self.active, created[3], c.constant(3));
-            c.forbid(self.active, c.lt(created[4], time(p[16]), 248));
+            c.forbid(
+                self.active,
+                c.lt(created[4], time(p[16]), Circuit::KEY_BITS),
+            );
         }
         Ok(())
     }

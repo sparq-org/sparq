@@ -246,6 +246,34 @@ fn pn_local_escapes_and_percent_encoding() {
 }
 
 #[test]
+fn prefixed_names_borrow_labels_and_reuse_expansion_across_terms_and_datatypes() {
+    for (local, expanded) in [
+        ("", ""),
+        ("42-tail", "42-tail"),
+        ("alpha.beta:gamma", "alpha.beta:gamma"),
+        (r"a\/b\#c", "a/b#c"),
+        (r"é\~名%2Fa\.", "é~名%2Fa."),
+        (r"\%20\;\_\.", "%20;_."),
+    ] {
+        let src = format!(
+            r#"{PFX}ex:long_subject ex:predicate ex:{local}.
+                PREFIX ex: <http://other/>
+                ex: ex:p "text"^^ex:{local} ."#
+        );
+        assert_same(&src);
+        let mut dict = Dict::new();
+        let mut parser = super::Parser::new(src.as_bytes(), None, &mut dict);
+        parser.expanded.reserve(src.len());
+        let buffer = parser.expanded.as_ptr();
+        parser.document().unwrap();
+        let label = parser.prefixes.keys().next().unwrap();
+        assert!(src.as_bytes().as_ptr_range().contains(&label.as_ptr()));
+        assert_eq!(parser.expanded, format!("http://other/{expanded}"));
+        assert_eq!(parser.expanded.as_ptr(), buffer);
+    }
+}
+
+#[test]
 fn base_and_relative_iri_resolution() {
     assert_same("@base <http://a/b/c> . <../d> <#p> <e> .");
     assert_same("@base <http://a/b/c> . <> <#p> <//other/x> .");
@@ -338,6 +366,21 @@ fn rdf12_reifiers_triple_terms_and_annotations() {
 
 #[test]
 fn bad_escape_rejected() {
+    // A provisional dot must not let a malformed local name swallow the
+    // terminator, even if a bad percent escape follows the leading hyphen.
+    for local in [".-end", ".-9%3G"] {
+        let src = format!("{PFX}ex:s ex:p ex:{local} .");
+        assert_both_reject(&src);
+        let offset = src.find('-').unwrap();
+        assert_eq!(
+            native_triples(&src, None).unwrap_err(),
+            format!("Turtle: invalid prefix name (must start with a name char) at byte {offset}")
+        );
+    }
+    for local in [r"bad\q", "bad%", "bad%1g", "bad%g1"] {
+        assert_both_reject(&format!("{PFX}ex:s ex:p ex:{local} ."));
+        assert_both_reject(&format!(r#"{PFX}ex:s ex:p "x"^^ex:{local} ."#));
+    }
     assert_both_reject(&format!("{PFX}ex:s ex:p \"bad\\qescape\" ."));
     assert_both_reject(&format!("{PFX}ex:s ex:p \"\\u00\" ."));
 }

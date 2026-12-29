@@ -1,15 +1,16 @@
 //! Bounded query plans for the research query method. Not externally audited.
 
 pub mod answer;
-mod disclosure;
+mod canonical_result;
 pub mod capacity;
-pub mod codegen;
-pub mod credential;
-pub mod credential_graphs;
-pub mod witness_closed;
-mod reads_closed;
-mod interp_closed_join;
 pub mod closed_arith;
+pub mod codegen;
+mod construct;
+pub mod credential;
+mod credential_content;
+pub mod credential_graphs;
+pub mod credential_pq;
+mod disclosure;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod driver;
 #[cfg(not(target_arch = "wasm32"))]
@@ -17,17 +18,21 @@ pub mod ecdsa;
 pub mod envelope_policy;
 mod indexed;
 pub mod interp;
-pub mod issuer_policy;
 pub mod interp_closed_group;
 mod interp_closed_group_plan;
+mod interp_closed_join;
 pub mod interp_closed_order;
+pub mod issuer_policy;
 pub mod lower;
 pub mod plan;
 pub mod plan_closed;
 pub mod presentation;
+mod reads_closed;
 pub mod request;
+pub mod revealed;
 pub mod statement;
 pub mod witness;
+pub mod witness_closed;
 
 /// Lane B's proof lifecycle primitive; lane E supplies the protocol adapter.
 pub mod method {
@@ -51,8 +56,7 @@ pub enum Error {
     EvaluationCapacity,
     /// The holder's row bucket policy refuses the requested plan.
     RowBucketsNotAllowed,
-    /// Two slots carry the same signed message, or two whole indexed
-    /// credentials have the same issuer and the same unsalted content.
+    /// Two active credential slots have the same issuer IRI and canonical quads.
     DuplicateCredential,
     /// The supplied object does not follow the plan contract.
     Invalid(String),
@@ -70,9 +74,9 @@ impl std::fmt::Display for Error {
             Self::Capacity(name) => write!(f, "capacity refusal: {name}"),
             Self::EvaluationCapacity => f.write_str("capacity refusal"),
             Self::RowBucketsNotAllowed => write!(f, "row buckets not allowed by holder policy"),
-            Self::DuplicateCredential => f.write_str(
-                "CREDENTIAL_NOT_ADMITTED_ERROR: duplicate credential message or repeated indexed content from one issuer",
-            ),
+            Self::DuplicateCredential => {
+                f.write_str("CREDENTIAL_NOT_ADMITTED_ERROR: duplicate credential content")
+            }
             Self::Invalid(why) => write!(f, "invalid query-method input: {why}"),
             Self::Infrastructure(why) => write!(f, "query-method infrastructure: {why}"),
             Self::Protocol(why) => write!(f, "{why}"),

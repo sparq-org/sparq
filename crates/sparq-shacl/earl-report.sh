@@ -7,7 +7,6 @@
 #   crates/sparq-shacl/earl-report.sh [OUT_DIR]   (default: target/earl)
 #
 # The suite revision is upstream HEAD, or SHACL_TESTS_PIN if set.
-# The SPARQL-RL runner uses that revision for EARL and its own pin for CI.
 #
 # Runs the suite runners with SPARQ_EARL_OUT set and shacl-af,sparql-rl on, so
 # every entry sparq can attempt is attempted. A runner's ratchet assertion may
@@ -63,7 +62,7 @@ done
 suite="$(cd "$suite" && pwd -P)"
 suite_commit="$(git -C "$suite" rev-parse HEAD)"
 sparq_commit="$(git -C "$root" rev-parse HEAD)"
-version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)"
+version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$root/Cargo.toml" | head -1)"
 revision="$sparq_commit"
 short_revision="${sparq_commit:0:7}"
 build="commit $sparq_commit"

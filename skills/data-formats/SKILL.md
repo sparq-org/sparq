@@ -73,6 +73,28 @@ Until saved, legacy opens repeat the dictionary scan and cache allocation.
 Cache versions signal semantic compatibility; they do not authenticate archive
 bytes or change the existing trusted-storage assumption.
 
+## Plain string object scans
+
+On native targets, `Graph::scan_string_objects(predicate_id, &mut state, skip, visit)`
+walks a raw predicate range in predicate, subject, object (PSO) order.
+One scan per store at a time can build bounds. It records a pair of fixed-width
+byte prefixes per block in memory only after a complete scan. Concurrent scans
+without published bounds read every block without waiting for the builder.
+The store retains bounds for a limited number of predicates. Once full, it
+keeps existing bounds and scans other predicates with `None` for every block.
+An interrupted build can be retried while space remains. `heap_bytes()`
+estimates the retained slices, their reference counts and the map capacity.
+`skip(&state, bounds)` runs before each block and can return an error to stop.
+With `None`, the block must be read. With `Some(b)`, return `Ok(true)` to
+skip the block. `sparq_core::store::StringBounds::compare` returns the order
+of all values relative to its argument. Treat `Equal` as inconclusive, even
+when two prefixes match exactly. `visit(&mut state, offset, value)` receives
+the original zero-based PSO range offset and the borrowed plain string.
+
+Use the state only on `Ok(true)`. A non-string can return `Ok(false)` after a
+partial scan. Short ranges, missing PSO, compressed indexes and pending
+updates also return `Ok(false)`. Forks and rebuilt indexes start without bounds.
+
 ## Named graph access
 
 `Graph::named` is private. Read `graph.named()` (an ordered slice) or
@@ -178,11 +200,24 @@ use sparq_core::Graph;
 //   without it those strings also error rather than mis-parsing. sq-oy1f.4: the
 //   `sparq-cli` and `sparq-server` BINARIES enable `jsonld` by DEFAULT (a maintainer-directed
 //   exception), so they read/write JSON-LD out of the box; a library embedder opts in explicitly.
+//   Every JSON-LD loader (`load_reader` included: it reads JSON-LD whole first) refuses, with an
+//   `Err` and before parsing, a document whose arrays and objects nest more than 128 levels deep,
+//   whose `@context` chains term definitions more than 128 long or holds an array of more than
+//   128 entries, or that uses `@import` (`sparq_jsonld::untrusted`).
 //   sq-f47w1 (survey §B1): RDF/XML ("rdfxml"/"rdf-xml"/"application/rdf+xml")
 //   likewise needs the OPT-IN `rdfxml` feature on `sparq-core` (OFF by default — it links
 //   `oxrdfxml`/`quick-xml`, kept off the lean wasm bundle); without it those strings error
 //   rather than mis-parsing. RDF/XML has no named-graph syntax, so it loads via `load_str` /
 //   `parse_to_triples` (not the dataset path), serial-only (XML is not line-delimited).
+//   A document that would expand to far more text than it contains (`<!ENTITY>` definitions, a long
+//   namespace or value used many times) or that nests triple terms more than 128 or elements
+//   more than 2,048 deep, or has more than 1,000 attributes on an element or 1,000 namespace
+//   declarations in scope, is refused with an `Err`. Namespace entities such as `&owl;` are unaffected.
+//   Turtle, TriG, N-Triples and N-Quads loaders have no such limit, since bulk loads trust their
+//   input. For an untrusted document call `sparq_core::untrusted::check_untrusted(bytes, format,
+//   base)` first (feature `untrusted-rdf`, implied by `rdfxml`). Code that calls `oxttl` or
+//   `oxrdfxml` itself has the same checks in `sparq_jsonld::rdf_text` and
+//   `sparq_core::untrusted::rdfxml`.
 let ttl = r#"@prefix ex: <http://ex/> .
 ex:alice ex:knows ex:bob ."#;
 let g = Graph::load_str(ttl, "turtle").expect("parse");
@@ -203,6 +238,21 @@ cargo build -p sparq-cli --features hdt
 
 ## Key APIs
 
+`graph.store().is_compressed()` reports whether any base permutation uses block compression.
+Pending updates leave this property unchanged. After `graph.decompress_indexes()`, check it
+again because shared indexes can stay compressed.
+
+Use `graph.store().has_perm(sparq_core::store::Perm::Pso)` to check whether the store
+can scan in predicate, subject, object order without issuing a scan. A full build can
+open a compact store that lacks this order. The pattern supplied to `scan_perm` must
+also bind a leading prefix of the requested order.
+
+Check `graph.store().has_exact_pred_stats()` before relying on the counts from
+`pred_stat(predicate_id)` to establish uniqueness. A fresh base with both predicate
+orders and no pending updates has exact counts. Forks inherit the base's guarantee.
+Reopened indexes, including those decompressed into memory, and compact indexes
+only offer planner estimates. Check for unbound IDs separately.
+
 To read a pattern incrementally, call `graph.store().scan_batches(&pattern, sort_col, visit)`.
 Pass `None` for `scan` order or `Some(column)` for the same preference as `scan_sorted`.
 Each `Scan` batch borrows its rows for the duration of the callback. Batches are nonempty.
@@ -222,6 +272,11 @@ inserts in the store's cached permutation order.
 // loop is kept only on a single thread). Output is identical to the serial parse.
 pub fn load_str(text: &str, format: &str) -> Result<Graph, String>
 pub fn load_str_with_base(text: &str, format: &str, base: &str) -> Result<Graph, String>
+
+// With mmap, read a whole UTF-8 file. Same format aliases and folding of named
+// graphs as load_str. Invalid UTF-8 and RDF return std::io::ErrorKind::InvalidData.
+// On Unix with parallel enabled, large regular files can be read in parallel.
+pub fn load_file(path: impl AsRef<std::path::Path>, format: &str) -> std::io::Result<Graph>
 
 // Dataset load (N-Quads / TriG) preserving NAMED GRAPHS as separate sub-graphs
 // (so `GRAPH ?g {…}` works). Other formats defer to load_str. In-memory only.
@@ -352,6 +407,12 @@ pub fn fork_scoped(&self, names: &[Term]) -> Graph // default graph plus selecte
 `sparq_core::GraphSnapshot` — `Send + Sync`, `Deref<Target = Graph>` (every read method:
 `len`, `id_of`, `pattern`, `iter_ids`, `store`/`dict`), **no** mutating methods.
 `into_graph(self) -> Graph` / `as_graph(&self) -> &Graph`.
+
+`Graph::has_raw_memory_indexes() -> bool` checks the default graph's base storage.
+It returns false for compressed or mapped indexes and for a mapped dictionary,
+including one shared through a fork. A reopened dictionary counts as in memory
+when its term records, offsets, hashes and IDs are all owned. Inspect named graphs
+separately and use `graph.store().has_overlay()` to check for pending updates.
 
 `sparq_hdt` (native-only; opt-in):
 
@@ -1166,3 +1227,58 @@ Rules that follow:
 - `fused-decompress-parse` — choosing gzip vs zstd vs bzip2 and fusing decode with parse (measured numbers).
 - `rust-parallel-parsing` — how the chunk-parallel N-Triples/Turtle scanners work, and when NOT to parallelize.
 - `hdt-format` — the HDT binary layout internals and the `hdt`-crate wrapping/decode performance.
+
+## Explicitly metered loads
+
+`Graph::load_metered(text, format, &mut meter::Ledger)` preserves named graphs like
+`load_dataset`, using streaming admission for small or tightly limited inputs
+and source-prepaid parallel admission for eligible larger N-Quads. `load_metered_with_base(text, format, base,
+&mut ledger)` resolves document-relative IRIs and folds named graphs like
+`load_str_with_base`. Supported formats and aliases follow those existing loaders.
+The dataset loader closes the per-document window for the aggregate parse; the
+base-aware document loader respects the current window. Use `open_document()`
+between separately metered documents.
+Source bytes are charged before parsing, then term bytes and facts before retaining
+each row or building indexes. Charges remain on failure, so reuse the ledger only
+when that matches the caller's request accounting.
+`Ledger::cap_remaining(Limits)` tightens later-phase allowances relative to work
+already spent, preserving stricter total caps and counters.
+`meter::LoadError::Parse(String)` distinguishes syntax/format errors from
+`LoadError::Ledger(Exceeded)`. Existing loaders retain their behavior.
+
+`meter::ByteAccount` and `Ledger::with_byte_account` retain cumulative bytes for
+one class of work while sharing source, facts and work counters. The caller's
+original byte account is restored even on unwinding. `Graph::union_metered`
+projects admitted graphs without charging source bytes or facts again; retained
+terms and buffers are checked before retention.
+
+`Graph::union_metered` projects already admitted rows and charges retained terms
+and buffers without charging source bytes or facts again.
+`Graph::load_metered_precharged` is for trusted ingestion that has already charged
+external source bytes before appending separately bounded generated facts; all
+term, fact and buffer checks still run. Ordinary callers use `load_metered`.
+`FactAccount` with `Ledger::with_fact_account` separates cumulative fact classes,
+restoring the original account on return or unwind. `with_phase_limits` restores
+limits while preserving counters, so consecutive phases each receive their cap.
+
+`Ledger::with_term_limit` scopes a class-specific term-size ceiling and restores it
+on unwind. Dataset ingestion derives that ceiling from its aggregate retention
+allowance; control/group documents retain their materializer term cap.
+
+For a folded document, `Graph::load_metered_with_base` charges term bytes and
+facts once per distinct stored triple. Repeated source rows still contribute
+source bytes. Dataset ingestion retains its per-source-row accounting in the
+separate dataset account.
+
+For larger bounded N-Quads, `Graph::load_metered` uses the ordinary parallel
+loader after source admission, then charges the parsed rows and retained terms in
+bulk before returning the graph. Smaller inputs keep streaming admission. Tight
+allowances retain streaming admission. Parallel reports preserve raw source
+occurrences before deduplication, so duplicate rows need no second parse. Native
+syntax errors resume streaming at the incomplete statement, preserving the prior
+charges and original diagnostic locations. Bulk refusals restore the checkpoint
+and retain streaming refusal order. The existing store cutoff is
+shared by the path-selection regression. A line that only the ordinary loader's
+grammar accepts (an IRI with a malformed percent escape, a `VERSION` directive) is
+accepted at every input size, for N-Quads datasets and for N-Triples. The source
+limit must be finite when using this path for request ingestion.

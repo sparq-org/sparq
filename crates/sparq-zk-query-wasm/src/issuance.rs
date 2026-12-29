@@ -57,7 +57,11 @@ impl Credential {
             signature: sig::signature_from_hex(&self.signature_hex)
                 .ok_or("signature encoding rejected")?,
         };
-        let verify = if indexed::matches(&credential.proof_config) { indexed::verify } else { suite::verify };
+        let verify = if indexed::matches(&credential.proof_config) {
+            indexed::verify
+        } else {
+            suite::verify
+        };
         if !verify(&credential, &pk) {
             return Err("credential suite signature or opening rejected".into());
         }
@@ -112,9 +116,12 @@ pub(crate) fn issue(input: &str, deterministic: bool) -> Result<Credential> {
                 .as_deref()
                 .ok_or("test issuance requires a seed")?,
         )?;
-        let issue = if indexed { indexed::issue_deterministic } else { suite::issue_deterministic };
-        issue(&input.graph_n_quads, &configuration, &key, &seed)
-            .map_err(err)?
+        let issue = if indexed {
+            indexed::issue_deterministic
+        } else {
+            suite::issue_deterministic
+        };
+        issue(&input.graph_n_quads, &configuration, &key, &seed).map_err(err)?
     } else {
         if input.seed_hex.is_some() {
             return Err("ordinary issuance does not accept a seed".into());

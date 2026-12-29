@@ -101,6 +101,14 @@ impl Wiring<'_> {
     }
 }
 
+fn revealed_slot(c: usize) -> String {
+    array(
+        crate::statement::REVEALED_BLOCKS
+            .iter()
+            .map(|name| format!("{name}[{c}]")),
+    )
+}
+
 fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     let authenticated = mode != GenerationMode::Operator;
     let canonical_envelope = mode == GenerationMode::CanonicalEnvelope;
@@ -120,6 +128,20 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             return Err(Error::Unsupported("ecdsa-rdfc-2019 opening mode".into()));
         }
     }
+    // Opt-in post-quantum members reuse the canonical envelope with their own
+    // opening, issuer key and hash-preimage holder evidence.
+    let suite = plan.issuer_suite();
+    let pq = suite.post_quantum();
+    if pq {
+        let f = plan.envelope_features();
+        if !canonical_envelope || ecdsa.is_some() || f.status || f.validity {
+            return Err(Error::Unsupported(format!("{} generation", suite.name())));
+        }
+    }
+    let (pq_proof, pq_open) = match suite {
+        crate::plan::IssuerSuite::HashBased => ("HbsCredentialProof", "open_slot_selected"),
+        _ => ("MlDsaCredentialProof", "open_released_slot_selected"),
+    };
     let hash: String = plan
         .hash_for(mode)
         .iter()
@@ -199,13 +221,21 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 writeln!(inputs, "    credential_{c}: [core::rdfc::Quad; {n}],\n    credential_proof_{c}: core::ecdsa::Proof<{}, {}>,", bytes.document_bytes, bytes.config_bytes).unwrap();
                 continue;
             }
+            if pq {
+                writeln!(inputs,"    credential_{c}: [core::ops_core_profile::QuadOpening<{resource}, {lexical}>; {n}],\n    credential_proof_{c}: core::suite_pq::{pq_proof}<{n}>,").unwrap();
+                continue;
+            }
             if indexed {
                 indexed::declare(&mut inputs, &access, c, n, resource, lexical);
             }
             if !partial {
                 writeln!(inputs,"    credential_{c}: [core::ops_core_profile::QuadOpening<{resource}, {lexical}>; {n}],").unwrap();
             }
-            writeln!(inputs,"    credential_proof_{c}: core::ops_core_suite::BoundedCredentialProof<{n}>,").unwrap();
+            writeln!(
+                inputs,
+                "    credential_proof_{c}: core::ops_core_suite::BoundedCredentialProof<{n}>,"
+            )
+            .unwrap();
         }
         writeln!(
             inputs,
@@ -218,9 +248,14 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     }
     let merkle_envelope = canonical_envelope && !partial && ecdsa.is_none();
     if merkle_envelope {
+        let evidence = if pq {
+            "core::suite_pq::HashHolderEvidence"
+        } else {
+            "core::envelope::HolderEvidence"
+        };
         writeln!(
             inputs,
-            "    holder_evidence: [core::envelope::HolderEvidence; {}],",
+            "    holder_evidence: [{evidence}; {}],",
             cap.credentials
         )
         .unwrap();
@@ -231,6 +266,14 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             )
             .unwrap();
         }
+    }
+    if plan.form == ResultForm::Construct {
+        writeln!(
+            inputs,
+            "    graph_labels: [[u32; 2]; {}],",
+            plan.graph_capacity()
+        )
+        .unwrap();
     }
     for (i, node) in plan.nodes.iter().enumerate() {
         writeln!(
@@ -291,23 +334,25 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         uses_unbound: false,
     };
     if authenticated {
-        let capacities = &wiring.capacities;
-        let total: u32 = capacities.iter().sum();
         if canonical_envelope {
             source.push_str("    let policy_inputs=core::envelope::PublicPolicy {issuer_root,issuer_depth,holder_required,holder_issuers_present,holder_issuer_count,holder_issuers,status_required,allow_missing_status,snapshot_root,snapshot_depth,validity_required,now,freshness_required,earliest_created};\n");
             writeln!(source,"    let policy=core::ops_core_envelope::select_policy::<{holder},{status},{validity},{freshness}>(policy_inputs);").unwrap();
             if merkle_envelope {
-                writeln!(source, "    let holder_used_start=[false;{}];", cap.credentials).unwrap();
+                writeln!(
+                    source,
+                    "    let holder_used_start=[false;{}];",
+                    cap.credentials
+                )
+                .unwrap();
             }
         }
-        writeln!(source,"    let credential_flags = core::ops_core_suite::credential_mode_flags::<{}>(credential_count, bounds[0], signature_mode, revealed_count, revealed_messages, revealed_keys);",cap.credentials).unwrap();
-        if partial {
-            // Opened scans require distinct issuers. Full indexed openings
-            // compare both issuer and unsalted content below.
-            let headers = array((0..capacities.len()).map(|c| format!("header_{c}")));
-            writeln!(source,"    core::indexed::one_credential_per_issuer({headers}, credential_flags);").unwrap();
-            indexed::open(&mut source,plan,&access,term,&mut wiring);
-        } else {
+        writeln!(source,"    let credential_flags = core::ops_core_suite::credential_mode_flags::<{}>(credential_count, bounds[0], signature_mode, {});",cap.credentials,crate::statement::Layout::revealed_arguments()).unwrap();
+    }
+    if partial {
+        indexed::open(&mut source, plan, &access, term, &mut wiring);
+    } else if authenticated {
+        let capacities = &wiring.capacities;
+        let total: u32 = capacities.iter().sum();
         let mut offset = 0;
         writeln!(
             source,
@@ -316,15 +361,17 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         .unwrap();
         for (c, n) in capacities.iter().enumerate() {
             writeln!(source, "    let credential_index_{c}: u32 = {c};").unwrap();
+            let revealed = revealed_slot(c);
             if ecdsa.is_some() {
-                writeln!(source,"    let (opened_{c}, issuer_{c})=core::ecdsa::open_slot(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,revealed_messages[{c}],revealed_keys[{c}],policy);").unwrap();
+                writeln!(source,"    let (opened_{c}, issuer_{c})=core::ecdsa::open_slot(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,{revealed},policy);").unwrap();
             } else if canonical_envelope {
-                let (message, opener, header) = if indexed {
-                    (format!(", message_{c}, content_{c}"), "indexed::full", format!(",header_{c}"))
+                if pq {
+                    writeln!(source,"    let (opened_{c}, issuer_{c}, used_{c})=core::suite_pq::{pq_open}::<{n},{resource},{lexical},{method},{},{holder},{status},{validity},{freshness}>(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,{revealed},policy,envelope_{c},holder_evidence);",cap.credentials).unwrap();
+                } else if indexed {
+                    writeln!(source,"    let (opened_{c}, issuer_{c}, used_{c})=core::indexed::full::<{n},{resource},{lexical},{method},{},{holder},{status},{validity},{freshness}>(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,{revealed},policy,envelope_{c},holder_evidence,header_{c});",cap.credentials).unwrap();
                 } else {
-                    (String::new(), "ops_core_envelope::open_slot_selected", String::new())
-                };
-                writeln!(source,"    let (opened_{c}, issuer_{c}, used_{c}{message})=core::{opener}::<{n},{resource},{lexical},{method},{},{holder},{status},{validity},{freshness}>(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,revealed_messages[{c}],revealed_keys[{c}],policy,envelope_{c},holder_evidence{header});",cap.credentials).unwrap();
+                    writeln!(source,"    let (opened_{c}, issuer_{c}, used_{c})=core::ops_core_envelope::open_slot_selected::<{n},{resource},{lexical},{method},{},{holder},{status},{validity},{freshness}>(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,{revealed},policy,envelope_{c},holder_evidence);",cap.credentials).unwrap();
+                }
                 let previous = if c == 0 {
                     "holder_used_start".into()
                 } else {
@@ -332,7 +379,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 };
                 writeln!(source,"    let holder_used_{c}=core::ops_core_envelope::merge_coverage({previous},used_{c});").unwrap();
             } else {
-                writeln!(source,"    let opened_{c} = core::ops_core_suite::open_profile_mode_one::<{n}, {resource}, {lexical}, {check_keys}, {method}>(credential_{c}, credential_proof_{c}, counts[{c}], credential_flags[{c}], credential_quad_bounds[{c}], credential_index_{c}, issuer_root, request_digest, signature_mode, revealed_messages[{c}], revealed_keys[{c}]);").unwrap();
+                writeln!(source,"    let opened_{c} = core::ops_core_suite::open_profile_mode_one::<{n}, {resource}, {lexical}, {check_keys}, {method}>(credential_{c}, credential_proof_{c}, counts[{c}], credential_flags[{c}], credential_quad_bounds[{c}], credential_index_{c}, issuer_root, request_digest, signature_mode, {revealed});").unwrap();
             }
             let prior = if c == 0 {
                 "dataset_start".to_owned()
@@ -349,12 +396,18 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         }
         let assembled = format!("dataset_{}", capacities.len() - 1);
         if canonical_envelope && needs_dataset {
-            writeln!(source, "    let dataset = core::ops_closed_dataset::named({assembled}, 0, {total});").unwrap();
+            writeln!(
+                source,
+                "    let dataset = core::ops_closed_dataset::named({assembled}, 0, {total});"
+            )
+            .unwrap();
         } else {
             writeln!(source, "    let {dataset_name} = {assembled};").unwrap();
         }
         if canonical_envelope {
-            if merkle_envelope {
+            if pq {
+                writeln!(source,"    core::suite_pq::check_selected_holders::<{holder},{}>(holder_used_{},holder_evidence);",cap.credentials,capacities.len()-1).unwrap();
+            } else if ecdsa.is_none() {
                 writeln!(source,"    core::ops_core_envelope::check_selected_holders::<{holder},{}>(request_digest,holder_used_{},holder_evidence);",cap.credentials,capacities.len()-1).unwrap();
             }
             if plan.nodes.iter().any(|n| {
@@ -375,16 +428,16 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 .unwrap();
             }
         }
-        if indexed {
-            // Signed messages carry the tree salt and so bind the dataset
-            // commitment. Distinct credentials are compared without salts.
-            let headers = array((0..capacities.len()).map(|c| format!("header_{c}")));
-            let contents = array((0..capacities.len()).map(|c| format!("content_{c}")));
-            writeln!(source,"    core::indexed::distinct_credentials({headers}, {contents}, credential_flags);").unwrap();
-        }
-        let messages = array((0..capacities.len()).map(|c| if indexed {format!("message_{c}")} else {format!("opened_{c}.message()")} ));
-        writeln!(source,"    core::ops_core_statement::check_suite_dataset({messages}, credential_count, presentation_salt, input_commitment);").unwrap();
-        }
+        let messages = array((0..capacities.len()).map(|c| format!("opened_{c}.message()")));
+        let issuers = array((0..capacities.len()).map(|c| {
+            if canonical_envelope {
+                format!("issuer_{c}.enc()")
+            } else {
+                format!("opened_{c}.fixture_issuer()")
+            }
+        }));
+        let contents = array((0..capacities.len()).map(|c| format!("opened_{c}.content()")));
+        writeln!(source,"    core::ops_core_statement::check_suite_dataset({messages}, {issuers}, {contents}, credential_count, presentation_salt, input_commitment);").unwrap();
     } else {
         writeln!(source,"    let {dataset_name} = ops_core::open_dataset::<{}, {}, {}>(credentials, counts, credential_count, bounds);",cap.credentials,cap.quads_per_credential,cap.credentials*cap.quads_per_credential).unwrap();
         source.push_str("    ops_core_statement::check_dataset(credentials, counts, credential_count, presentation_salt, input_commitment, signature_mode);\n");
@@ -432,7 +485,11 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                     Slot::Variable(_) => wiring.unbound(),
                     Slot::Parameter(p) => term(*p),
                 }));
-                let data=if partial {format!("dataset_{i}")} else {"dataset".into()};
+                let data = if partial {
+                    format!("dataset_{i}")
+                } else {
+                    "dataset".into()
+                };
                 writeln!(source,"    ops_core::scan({data}.rows, {data}.active, {mapping}, {constants}, t{i}, target_{i}, source_{i});").unwrap();
             }
             Operator::Join(a, b) => writeln!(
@@ -516,15 +573,25 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     }
     let result = plan.result;
     match plan.form {
-        ResultForm::Ask => writeln!(source, "    ops_core::ask(t{result}, result);").unwrap(),
-        ResultForm::Select if plan.released_set() => {
-            writeln!(source, "    core::table::assert_ordered(t{result}, result);").unwrap()
+        ResultForm::Construct => {
+            let template = crate::construct::wiring(plan, term);
+            writeln!(
+                source,
+                "    core::ops_construct::construct(t{result}, {template}, graph_labels, result);"
+            )
+            .unwrap();
         }
+        ResultForm::Ask => writeln!(source, "    ops_core::ask(t{result}, result);").unwrap(),
+        ResultForm::Select if plan.released_set() => writeln!(
+            source,
+            "    core::table::assert_ordered(t{result}, result);"
+        )
+        .unwrap(),
         ResultForm::Select => writeln!(source, "    ops_core::select(t{result}, result);").unwrap(),
     }
     let binder = match plan.form {
         ResultForm::Ask => "bind_ask",
-        ResultForm::Select => "bind_select",
+        ResultForm::Select | ResultForm::Construct => "bind_select",
     };
     let binder = if authenticated {
         format!("{binder}_authenticated_modes")
@@ -545,9 +612,12 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         ""
     };
     let revealed_argument = if authenticated {
-        "revealed_count, revealed_messages, revealed_keys, "
+        format!(
+            "result_digest, {}, ",
+            crate::statement::Layout::revealed_arguments()
+        )
     } else {
-        ""
+        String::new()
     };
     writeln!(source, "    ops_core_statement::{binder}({issuer_argument}request_digest, input_commitment, signature_mode, bounds, parameters, indices, result, {revealed_argument}statement_binding);\n}}\n").unwrap();
     let mut program = String::from(
@@ -640,10 +710,19 @@ pub(crate) fn read_profiles(expr: &Expr, parameters: &[Parameter], out: &mut BTr
 }
 
 /// Profiles for a canonical FILTER's read columns (identity-mode strings never reach a check).
-pub(crate) fn filter_read_profiles(plan: &Plan, input: NodeId, expr: &Expr, columns: &[usize]) -> Vec<u32> {
+pub(crate) fn filter_read_profiles(
+    plan: &Plan,
+    input: NodeId,
+    expr: &Expr,
+    columns: &[usize],
+) -> Vec<u32> {
     let mut typed = BTreeMap::new();
     read_profiles(expr, plan.parameters(), &mut typed);
-    let strip = if identity_string_reads(expr) { READ_STRING } else { 0 };
+    let strip = if identity_string_reads(expr) {
+        READ_STRING
+    } else {
+        0
+    };
     columns
         .iter()
         .map(|&c| {
@@ -670,7 +749,7 @@ pub(crate) fn identity_string_reads(expr: &Expr) -> bool {
     }
 }
 
-fn array(items: impl IntoIterator<Item = String>) -> String {
+pub(crate) fn array(items: impl IntoIterator<Item = String>) -> String {
     format!("[{}]", items.into_iter().collect::<Vec<_>>().join(", "))
 }
 
@@ -840,11 +919,16 @@ mod read_profile_tests {
     #[test]
     fn read_profile_bits_match_the_noir_core() {
         // The XSD local names a read profile admits, in bit order.
-        const READ_DATATYPES: [&str; 6] =
-            ["string", "integer", "decimal", "date", "dateTime", "boolean"];
+        const READ_DATATYPES: [&str; 6] = [
+            "string", "integer", "decimal", "date", "dateTime", "boolean",
+        ];
         let core = include_str!("../../../zk/noir-query/core/src/ops_core_suite.nr");
         for (bit, name) in READ_DATATYPES.iter().enumerate() {
-            let global = format!("pub global READ_{}:u32={};", name.to_uppercase(), 1u32 << bit);
+            let global = format!(
+                "pub global READ_{}:u32={};",
+                name.to_uppercase(),
+                1u32 << bit
+            );
             assert!(core.contains(&global), "{global}");
         }
         assert!(core.contains(&format!("pub global READ_ALL:u32={};", super::READ_ALL)));

@@ -65,17 +65,29 @@ profile `local-struct-v1`, and defines a shared `ChallengeStore` contract that c
 original challenge once. It has no backend, interoperable wire encoding, transport, parser,
 hash or other cryptography, ships no production challenge store, proves no cryptographic claim,
 and registers no method. See [query-method contracts](references/query-method-contracts.md).
+Native provers can set `SPARQ_BB_PROVER` (unset by default) to a trusted
+[GPU bb binary](../../zk/gpu/README.md). This research-grade, externally unaudited
+option changes only proving. Keep pinned stock bb on PATH for key generation
+and verification. For existing artifacts use
+`CircuitProver::prove_witness_into(&acir, &witness_gz, &private_dir)`.
+Read `proof`, `public_inputs` and `vk` from that directory.
+
 The research-grade, externally unaudited [Noir query compiler contracts](references/query-method-contracts.md#noir-query-compiler)
 cover portable planning, canonical envelope policy, [issuer policy](references/query-method-contracts.md#issuer-policy)
 (`IssuerPolicy::Listed` by default, `TrustList` or `Open`), verifier-selected capacities,
 private holder/status evidence, indexed core SCAN hints and native proof lifecycle.
 Use `evidence.check_slots(&plan, &credentials)?` to check the envelope counts before proving.
-Present credentials in holder order with pairwise distinct signed messages.
+Present credentials in holder order. Use a default graph with one VerifiableCredential
+root, one issuer IRI on that root and at least one `cred:credentialSubject` on it.
+Omit `vcq:verifiedIssuer` everywhere. Both compilers return `Error::DuplicateCredential`
+for equal issuer IRIs and canonical quads, regardless of salt or signing key.
+Both signature modes enforce this in the proof. Verifying revealed Merkle signatures
+alone cannot detect reissuance with a different salt.
+
 Use one Merkle member across the input, matching the opening profile. Graph assembly
 checks the member before assigning names and returns `Error::Invalid("credential opening suite")`
 for a mismatch. Use `Credential::cells` for signed credentials and
 `interp::CredentialCells::supplied(quads)` for unauthenticated operator fixtures.
-Both compilers and the revealed-signature verifier return `Error::DuplicateCredential` for a repeated message.
 Equality compares compatible values, including promoted numbers. Well-typed literals
 from disjoint supported families compare false, including a language string against
 a plain string or number. For two distinct literal terms, an ill-typed literal or
@@ -86,6 +98,9 @@ Credential evidence follows presented credentials. Holder slots use the plan's c
 Leave both evidence lists empty when presenting no credentials.
 Leave status lists empty when status is disabled.
 For native `Answer::release`, build the vocabulary with `driver::release_vocabulary(&credentials, &result_terms)?`.
+The default-off native `sparq-zk-query/provekit` feature adds
+`Compiler::provekit(root, zk, cli)?`. Use the [pinned ProveKit build with ordered coefficients](references/query-method-contracts.md#provekit)
+on both sides. This research-grade, externally unaudited experiment keeps the classical issuer signature.
 For the research-grade, externally unaudited Rust alternative, see
 [direct ACIR](references/query-method-contracts.md#direct-acir). Check its resource,
 literal and operand limits before proving. Use `xsd:dateTime` for optional creation
@@ -136,11 +151,19 @@ boundary. Source generation, interpreter checks, circuit execution and proof
 verification have separate evidence requirements.
 Open verification uses `Compiler::verify_with_issuer_decision` in Rust. The separate V5
 zkVM host supports listed keys and `authenticated_rdf::OpenIssuerRequest` only.
-For hidden `ecdsa-rdfc-2019` use `Cryptosuite::EcdsaRdfc2019` and a compressed
+For hidden or revealed `ecdsa-rdfc-2019` use `Cryptosuite::EcdsaRdfc2019` and a compressed
 P-256 SEC1 byte vector in `AuthorizedKey.public_key`. Ed25519 uses a 32-byte
 vector. For `mldsa44-rdfc-2024`, select `Cryptosuite::Mldsa44Rdfc2024` and
 pin the 1312 raw public key bytes. Hidden mode verifies the raw signature
 inside the guest. The V5 journal binds the suite identifier.
+
+For hidden `Cryptosuite::VcJwtEs256`, pin a compressed P-256 key and call
+`authenticated_rdf::verify_vc_jwt(compact, &policy)`. Signed `exp` maps to UTC
+`validUntil`. Both must denote the same instant. V5 leaves `iat` unmapped.
+For `EcdsaSd2023` (positive ASK only) and `Bbs2023`, base proofs require
+`mandatoryPointers == ["/issuer"]`. The [answer adapters](../zk-answers/SKILL.md)
+derive public proofs for `evaluate_disclosed`. Use the host's
+`authenticated_rdf::session_limit(suite)` for the larger BBS pairing budget.
 
 The [V5 model](references/authenticated-rdf-model.md) exposes
 `authenticated_rdf::check_rdf_sizes` for standard frame bounds and `RDFC_LIMITS`
@@ -151,13 +174,30 @@ Solid profile, set `policy.mapping = Mapping::VerifiedIssuerGraphs` to enable
 named credential graphs. Only the guest generates the issuer links in the
 `vcq:verifiedIssuers` graph, after checking the credentials.
 V5 uses RDFC-1.0 Appendix A for signature inputs and preserves its existing
-commitment encoding. Approve the rebuilt image before verifying receipts. Regenerate VCQ
-descriptors because the [parameter digest](references/vcq-authenticated-rdf-adapter.md#policy-binding)
-includes the model's `MAX_WITNESS_BYTES`. The VCQ adapter accepts only hidden
+commitment encoding. Both the exact and V5 guests use the Appendix A graph
+encoder for CONSTRUCT. When that encoder changes, export and approve each
+rebuilt image separately before verifying receipts. Earlier receipts cover
+only their recorded images. The VCQ [parameter digest](references/vcq-authenticated-rdf-adapter.md#policy-binding)
+binds `Cryptosuite::max_witness_bytes()`. Only selective suites use
+`MAX_SD_WITNESS_BYTES`. The VCQ adapter accepts only hidden
 Ed25519 or ML-DSA-44 RDFC with listed keys and the default union. See the [guest build inputs](references/authenticated-rdf-guest.md#features-and-images).
+The host feature [`mpc-input`](../../zk/sparql-evaluator/mpc-input/README.md) uses a separate guest.
+It checks a holder's committed stores, fact bins and local zero rows or sums against signed
+credentials. Use an approved image for version 1 and plan digest `/6`. The proof covers one
+join with the columns layout. Set `Limits::layout` to `Layout::Columns` for grouped queries.
+Build the statement with `sparq_mpc_proved_input::statement`. Convert each shared table's
+opening with `sparq_mpc_proved_input::opening`. Keep the openings private. The guest checks
+each distinct fact key's bin against its two buckets. The journal omits the placement.
 The [Lean operator model](../../formal/zk-sparql-lean/README.md) proves bag semantics
 for a hand-written fragment and lists the assumptions for relating it to Noir.
 SELECT release encoding and ORDER BY are outside that fragment.
+
+For [CONSTRUCT in native Noir](references/query-method-contracts.md#construct-graphs),
+use `QueryForm::Construct`, `ResultContract::GraphRdfc10` and a holder-approved
+`BucketPolicy`. The research-grade, externally unaudited compiler returns
+`Answer::Construct { ntriples }` as canonical `resultGraph` text. RDFC-1.0 Appendix A
+uses the same escapes for blank-node hashing and output. When building a
+witness directly, call `trace.release(&plan, &vocabulary, &SuiteEncoder)?` first.
 
 For SELECT, use `Plan::released_variables()` for answer columns and
 `Plan::result_schema()` for the proved table. Use `trace.witness_result(&plan)`
@@ -165,7 +205,8 @@ for witness generation and `Compiler::verify` for acceptance. The Rust and
 Node verifiers share `Answer::encode_for_plan`. It checks the bindings and
 order specified by the disclosure plan, and checks uniqueness when
 `Plan::released_set()` marks terminal set equality. Unsliced ORDER BY on
-released columns uses the engine's term order with canonical row ties.
+released columns compares values within the canonical result's groups and breaks
+ties by canonical term order.
 Rebuild requests when folding public arithmetic changes the plan. See the
 [disclosure rules](../../research/zk-minimal-disclosure.md).
 
@@ -181,11 +222,16 @@ For an authenticated Noir query, use
 `request.with_signature_mode(SignatureMode::Revealed)?` to bind revealed mode
 into the verifier's request digest. `Compiler::prove` and
 `Compiler::prove_with_envelope` then disclose the issuer Schnorr signature,
-signed digest word and signer public key for each credential, in slot order.
+signed digest word, signer public key and `RecordIdentifiers` (securing mechanism,
+cryptosuite, verification method, and the issuer under open issuers) for each
+credential, in slot order.
 These values link repeated presentations of the credential. `Compiler::verify`
-uses the stored request and checks those signatures outside the circuit. The
-proof binds the signed words and signer keys to the credential openings and the
-stored issuer root. Hidden is the default. It keeps signatures and per-slot
+uses the stored request, resolves each issuer from the policy entry with the
+record's verification method (or from the issuer evidence under open issuers),
+refuses a record that disagrees and checks those signatures outside the circuit.
+The proof binds the signed words, signer keys, verification methods and issuers
+slot by slot to the credential openings and the stored issuer root. A request
+that names no issuers refuses revealed mode. Hidden is the default. It keeps signatures and per-slot
 signer keys as private witnesses, with signed digests computed inside the same
 circuit for signature verification. Both modes keep credential openings,
 presentation salts and query traces in the witness. The released answer or trust
@@ -331,7 +377,10 @@ answer and consumes the original challenge last. Toolchain pins and verifier
 target are independent of the cache location.
 
 For W3C `ecdsa-rdfc-2019` use the research-grade, externally unaudited Rust Noir
-profile with listed bearer issuers. Pass `OpeningProfile::EcdsaRdfc2019(bytes)`
+profile with listed bearer issuers. Use one suite per plan. The direct ACIR backend
+refuses ECDSA. Changing only the proof configuration (including `created`) leaves
+the document hash unchanged and a repeated credential is refused in either mode.
+Pass `OpeningProfile::EcdsaRdfc2019(bytes)`
 to `prepare_with_opening_profile` and approve that plan with `BucketPolicy`.
 Set `accepted_suites` to `request::ECDSA_SUITE` and store
 `Request::new_ecdsa(stored, bounds, key, members, bytes)` with `ecdsa::TrustMember`
@@ -392,10 +441,11 @@ returns `Error::Invalid("indexed issuer repeated")` even with different claims.
 Whole indexed openings and graph assembly return `Error::DuplicateCredential`
 for the same issuer and content across salts. The content value consists of the quad count and the unsalted quad
 hashes in increasing order. The host applies `indexed::check_admission` before
-rendering. The circuit compares the signed issuer digests and
-`core::credential_content::digest` across occupied slots with
-`core::indexed::distinct_credentials`. Signed messages bind the dataset
-commitment.
+rendering. For full openings, `core::ops_core_statement::check_suite_dataset`
+compares the authorized issuer and the private content digest across occupied
+slots. The dataset commitment covers the signed messages in holder order.
+Both indexed paths bind the complete result digest. Revealed mode also binds each
+message, key, verification method and authorized issuer.
 
 Ordinary and closed filter reads through private openings admit `xsd:string`
 and comparison classes `0x01`, `0x03`, `0x05` and `0x08`. Integer subtypes
@@ -569,6 +619,49 @@ admission section in the disclosure-planning reference.
 See [manifest recipes](references/manifest-recipes.md) for credential attestation,
 BGP scan and integer-FILTER proofs, full manifest verification, structural
 pre-checks and hidden-index revocation.
+
+## Post-quantum issuer members (opt-in)
+
+`Plan::with_issuer_suite(IssuerSuite::HashBased | IssuerSuite::MlDsa44)` selects
+an opt-in member for a canonical-envelope program. `IssuerSuite::Schnorr` is the
+default and leaves the plan encoding and generated program unchanged; the other
+members add their name to the plan encoding. Status and validity consumers are
+refused with these members; holder binding is a hash-preimage key.
+
+* `credential_pq::PqCredential::{hash_based, ml_dsa}` wrap a member credential;
+  `PqTrustMember` is a trust-set entry by key word; `credential_pq::derive_policy`
+  and `assemble_dataset` replace the Schnorr policy and dataset helpers.
+* `witness::prover_toml_pq(plan, credentials, trace, digest, salt, PqInput { .. })`
+  renders the witness. Holder evidence is `HashHolderWitness { secret }`; the
+  credential carries `credential_pq::holder_key_quads` under its subject.
+* `HashBased` verifies the issuer signature inside the proof (hidden signature
+  mode). `MlDsa44` uses the revealed signature mode: the proof releases each
+  signed message, key encoding, verification method and issuer, and the verifier
+  calls `credential_pq::verify_released(&released_signatures, &members)` with its
+  own trust set before accepting.
+  Released messages recur across presentations of one credential and link them.
+* Public request path: `credential_pq::PqPolicy { suite, members, envelope }`
+  is the verifier's suite, listed trust set and optional holder or freshness
+  rules (its Schnorr `trust_members` must be empty; status and validity are
+  refused). `Compiler::prepare_pq(query, bounds, &policy, quad_bounds, profile,
+  table_rows)` prepares the key; `Request::new_pq(stored, bounds, key, policy,
+  ..)` stores the suite and trust set, requires the accepted suite
+  `urn:sparq:cryptosuite:<IssuerSuite::name>`, adds `issuerSuite` to the
+  canonical request parameters and fixes the signature mode
+  (`with_signature_mode` to the other mode is refused). `Request::plan()`
+  rebuilds the plan with the stored suite; `Request::issuer_suite()` reads it.
+  `Compiler::prove_pq(&request, &credentials, salt, holders, holder_slots, now)`
+  returns a `credential_pq::Presentation`; `Compiler::verify_pq(&request,
+  &presentation, audience, store, now)` checks, before proof verification and
+  challenge consumption, that each released ML-DSA key is in the stored trust
+  set and that `verify_released` accepts the released message
+  (`Request::revealed_inputs_pq`); hash-based presentations must carry no
+  released signatures. A request without a post-quantum policy keeps the
+  default member and its unchanged plan bytes and canonical request.
+
+Not established: zero knowledge of the whole ProveKit proof, a current
+cryptanalysis of Poseidon2 at these parameters, and simulation extractability
+of the proof system, on which holder binding through the request digest relies.
 
 ## Honest scope (what is and isn't supported)
 

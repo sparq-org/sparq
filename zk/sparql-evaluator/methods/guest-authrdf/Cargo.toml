@@ -19,6 +19,7 @@ risc0-zkvm = { version = "=3.0.6", default-features = false, features = ["std"] 
 sparq-proved-evaluator-model = { path = "../../model", features = ["graph-results", "authenticated-rdf"] }
 
 [patch.crates-io]
+bls12_381 = { git = "https://github.com/risc0/zkcrypto-bls12_381", rev = "a3192e1bc58921d42d03d99957abf3be55f9d435" }
 risc0-zkvm = { path = "../../../../vendor/zk-sdk/risc0-zkvm-3.0.6" }
 risc0-zkos-v1compat = { path = "../../../../vendor/zk-sdk/risc0-zkos-v1compat-2.2.3" }
 ark-crypto-primitives = { path = "../../../../vendor/zk-sdk/ark-crypto-primitives-0.5.0" }

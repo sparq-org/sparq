@@ -100,12 +100,17 @@ pub enum ResultValue {
         rows: Vec<Row>,
     },
     Ask(bool),
+    Construct(Vec<Row>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Trace {
     pub tables: Vec<Table>,
     pub result: ResultValue,
+    pub(crate) graph_labels: Vec<[u32; 2]>,
+    /// Digest of the released canonical result for the authenticated statement.
+    /// `Trace::release` sets it. It is zero before that.
+    pub result_digest: Word,
 }
 
 impl Trace {
@@ -128,7 +133,7 @@ pub struct CredentialCells {
 pub(crate) enum CellSource {
     Supplied,
     Poseidon,
-    Indexed(crate::indexed::Identity),
+    Indexed(oxrdf::NamedNode, Word),
     #[cfg(not(target_arch = "wasm32"))]
     Ecdsa,
 }
@@ -165,7 +170,10 @@ pub fn evaluate(
     credentials: &[CredentialCells],
     encoder: &impl EncodeTerm,
 ) -> Result<Trace, Error> {
-    let counts = credentials.iter().map(|c| c.quads.len()).collect::<Vec<_>>();
+    let counts = credentials
+        .iter()
+        .map(|c| c.quads.len())
+        .collect::<Vec<_>>();
     plan.check_credential_counts(&counts)?;
     let mut dataset = vec![];
     for (credential_index, credential) in credentials.iter().enumerate() {
@@ -231,14 +239,17 @@ pub fn evaluate_dataset(
         if quad[..3].iter().any(|c| !c.bound) || quad[0].kind == 3 || quad[1].kind != 1 {
             return Err(Error::Invalid("RDF triple positions".into()));
         }
-        if input_dataset.issuer_graph.is_some_and(|name| quad[3].same_term(name)) {
+        if input_dataset
+            .issuer_graph
+            .is_some_and(|name| quad[3].same_term(name))
+        {
             continue;
         }
         dataset.push(*quad);
     }
     let mut tables: Vec<Table> = vec![];
     let access = plan.validated_access()?;
-    for (node_id,node) in plan.nodes.iter().enumerate() {
+    for (node_id, node) in plan.nodes.iter().enumerate() {
         let input = |id: NodeId| &tables[id as usize].rows;
         let schema = |id: NodeId| &plan.nodes[id as usize].output.variables;
         let mut rows = match &node.operator {
@@ -253,7 +264,7 @@ pub fn evaluate_dataset(
                     for &count in &input_dataset.counts {
                         let (rows, tail) = rest.split_at(count);
                         rest = tail;
-                        for offset in access.select(plan,scan,rows,&params)? {
+                        for offset in access.select(plan, scan, rows, &params)? {
                             selected.push(rows[offset]);
                         }
                     }
@@ -261,7 +272,7 @@ pub fn evaluate_dataset(
                 } else {
                     &dataset
                 };
-                scan_rows(pattern, &node.output.variables, rows, &params, None)
+                scan_rows(pattern, &node.output.variables, rows.iter(), &params, None)
             }
             Operator::Join(a, b) => {
                 let mut rows = vec![];
@@ -351,7 +362,11 @@ pub fn evaluate_dataset(
         tables.push(Table { rows });
     }
     let output = tables[plan.result as usize].rows.clone();
+    let mut graph_labels = Vec::new();
     let result = match plan.form {
+        ResultForm::Construct => {
+            crate::construct::evaluate(plan, output, &params, &mut graph_labels)
+        }
         ResultForm::Ask => ResultValue::Ask(!output.is_empty()),
         ResultForm::Select => ResultValue::Select {
             variables: plan
@@ -372,7 +387,12 @@ pub fn evaluate_dataset(
     if access.presence && result != ResultValue::Ask(true) {
         return Err(Error::Invalid("presence requires true ASK".into()));
     }
-    Ok(Trace { tables, result })
+    Ok(Trace {
+        tables,
+        result,
+        graph_labels,
+        result_digest: [0; 32],
+    })
 }
 
 pub(crate) fn parameter_cells(
@@ -443,7 +463,11 @@ fn scan_rows(
 
 // Result blank nodes have presentation-local identities, independent of the
 // credential-local identities used by joins in private operator tables.
-fn release_rows(mut rows: Vec<Row>, plan: &Plan, params: &[Option<Cell>]) -> Result<Vec<Row>, Error> {
+fn release_rows(
+    mut rows: Vec<Row>,
+    plan: &Plan,
+    params: &[Option<Cell>],
+) -> Result<Vec<Row>, Error> {
     let mut labels = std::collections::BTreeMap::new();
     for row in &mut rows {
         for c in row.iter_mut() {

@@ -10,6 +10,7 @@ publish = false
 [features]
 default = []
 ordered-json = ["serde_json/preserve_order"]
+provekit = []
 
 [dependencies]
 sparq-substrate = { path = "../sparq-substrate", features = ["compare", "numeric"] }

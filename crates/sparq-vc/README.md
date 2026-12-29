@@ -50,7 +50,8 @@ See the [published-vector tests](tests/w3c_ecdsa_rdfc.rs).
 - Ed25519 and ML-DSA-44 issuance require `Z` or a numeric offset on each
   supplied `created` and `expires` value. The signed RDF keeps the original
   spelling and `xsd:dateTime` datatype. Readers, `ProofConfig::validate` and
-  `validate_created(value)` still accept older offset-free timestamps.
+  `validate_created(value)` still accept older offset-free timestamps;
+  `validate_created_zoned(value)` refuses them.
 - All RDFC suites use Appendix A for blank-node hashing and signature input.
   Re-sign proofs that used unescaped U+FFFE or U+FFFF in literals.
 - **Status:** research-grade, not externally audited; only a typed subset of proof options is supported.

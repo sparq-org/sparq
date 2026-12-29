@@ -19,6 +19,10 @@ const-oid = { version = "0.9", features = ["db"] }
 # RFC 5280 path validation (path length, critical extensions, validity).
 rustls-webpki = { version = "0.103.15", default-features = false, features = ["std", "ring"] }
 rustls-pki-types = { version = "1.12", default-features = false, features = ["std"] }
+# gcp-confidential-space: RS256 verification of attestation tokens and the
+# base64url segments of a JWT.
+ring = "0.17.14"
+base64 = "0.22.1"
 # Enclave side: Nitro Secure Module and vsock.
 aws-nitro-enclaves-nsm-api = { version = "0.5.2", optional = true }
 vsock = { version = "0.5.4", optional = true }

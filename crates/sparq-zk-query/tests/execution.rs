@@ -442,7 +442,7 @@ fn generated_n0_shapes_execute_with_exact_table_controls() {
                     "result = true"
                 },
             ),
-            ResultValue::Select { .. } => {
+            ResultValue::Select { .. } | ResultValue::Construct(_) => {
                 let mut line = result_line.as_bytes().to_vec();
                 let position = result_line.find("enc = \"0x").unwrap() + "enc = \"0x".len() + 63;
                 line[position] = if line[position] == b'1' { b'2' } else { b'1' };
@@ -677,11 +677,13 @@ fn inactive_expression_rows_skip_values_but_active_capacity_still_refuses() {
             "inactive_values",
         )
         .unwrap();
-    let data = vec![sparq_zk_query::interp::CredentialCells::supplied(vec![fixture_support::quad(
-        &fixture_support::iri("urn:s"),
-        &fixture_support::iri("urn:p"),
-        &fixture_support::integer(1),
-    )])];
+    let data = vec![sparq_zk_query::interp::CredentialCells::supplied(vec![
+        fixture_support::quad(
+            &fixture_support::iri("urn:s"),
+            &fixture_support::iri("urn:p"),
+            &fixture_support::integer(1),
+        ),
+    ])];
     assert!(matches!(
         evaluate(&large, &data, &FixtureEncoder),
         Err(sparq_zk_query::Error::Capacity(_))

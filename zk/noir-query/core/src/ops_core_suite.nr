@@ -67,12 +67,27 @@ pub struct OpenedCredential<let N: u32> {
     rows: [[TermCell; 3]; N],
     active: [bool; N],
     message: Field,
+    // One suite per plan. Merkle uses one field and a zero limb.
+    // RDFC uses both limbs to preserve all 256 bits of the document hash.
+    content: [Field; 2],
     graph: TermCell,
 }
 
 impl<let N:u32> OpenedCredential<N> {
     pub fn rows(self) -> [[TermCell;3];N] {self.rows}
     pub fn active(self) -> [bool;N] {self.active}
+    pub fn content(self) -> [Field; 2] { self.content }
+    // Suite fixtures can omit the VC root. Closed fixtures separately check
+    // that every issuer field agrees with the registry.
+    pub fn fixture_issuer(self) -> Field {
+        let mut issuer: Field = 0;
+        for i in 0..N {
+            if self.active[i] & (self.rows[i][1].enc == crate::term::iri_issuer().identity()) {
+                issuer = self.rows[i][2].enc;
+            }
+        }
+        issuer
+    }
     pub fn message(self) -> Field {self.message}
     pub fn graph(self) -> TermCell {self.graph}
 }
@@ -85,8 +100,31 @@ pub fn credential_flags<let C: u32>(count: u32, bound: u32, signature_mode: u8) 
     flags
 }
 
+/// One slot's entries in the four revealed blocks of CIRC-25 item 10, in order:
+/// message word, key word, verification method hash and issuer hash.
+pub type RevealedWords=[Field;4];
+
+/// Hidden mode and unoccupied slots reveal zero words.
+pub(crate) fn assert_unrevealed(revealed:RevealedWords) {
+    assert(revealed==[0;4],"revealed input padding");
+}
+
+/// CIRC-26 C6: the first three entries equal the opened credential's values.
+pub(crate) fn assert_revealed<let N:u32>(c:crate::suite_metadata::OpenedCredential<N>,revealed:RevealedWords) {
+    assert(c.message()==revealed[0],"revealed credential message");
+    assert(c.verification_key().enc()==revealed[1],"revealed credential key");
+    assert(c.verification_method().enc()==revealed[2],"revealed credential method");
+}
+
+/// CIRC-26 C6: the last entry equals the issuer that the trust leaf authorizes.
+pub(crate) fn check_revealed_issuer(signature_mode:u8,active:bool,issuer:Field,revealed:Field) {
+    let expected=if (signature_mode==0)&active {issuer} else {0};
+    assert(revealed==expected,"revealed credential issuer");
+}
+
 pub fn credential_mode_flags<let C:u32>(count:u32,bound:u32,signature_mode:u8,
-    revealed_count:u32,revealed_messages:[Field;C],revealed_keys:[Field;C]) -> [bool;C] {
+    revealed_count:u32,revealed_messages:[Field;C],revealed_keys:[Field;C],
+    revealed_methods:[Field;C],revealed_issuers:[Field;C]) -> [bool;C] {
     assert(signature_mode<=1,"suite signature mode");
     assert((bound>0)&(bound<=C)&(count<=bound),"credential count");
     assert(revealed_count==if signature_mode==0 {count}else{0},"revealed credential count");
@@ -94,7 +132,7 @@ pub fn credential_mode_flags<let C:u32>(count:u32,bound:u32,signature_mode:u8,
     for c in 0..C {
         flags[c]=c<count;
         if (signature_mode==1)|(c>=count) {
-            assert((revealed_messages[c]==0)&(revealed_keys[c]==0),"revealed input padding");
+            assert_unrevealed([revealed_messages[c],revealed_keys[c],revealed_methods[c],revealed_issuers[c]]);
         }
     }
     flags
@@ -106,7 +144,7 @@ pub fn open_one<let N: u32, let L: u32>(
     request_digest: [u8;32],
 ) -> OpenedCredential<N> {
     check_limits::<N>(count, quad_bound);
-    let mut opened = OpenedCredential {constructed:[],rows: [[unbound(); 3]; N], active: [false; N], message: 0, graph: unbound()};
+    let mut opened = OpenedCredential {constructed:[],rows: [[unbound(); 3]; N], active: [false; N], message: 0, content: [0; 2], graph: unbound()};
     if active {
         let authenticated = authenticate(credentials,proof,count,quad_bound,credential_index);
         key_set_membership(proof.pk, issuer_root, proof.issuer_index, proof.issuer_siblings);
@@ -134,12 +172,12 @@ pub fn from_authenticated<let N:u32, let L:u32>(authenticated:crate::suite_metad
 }
 fn convert_authenticated<let N:u32>(authenticated:crate::suite_metadata::OpenedCredential<N>,
     credential_index:u32,request_digest:[u8;32]) -> OpenedCredential<N> {
-    from_quads(authenticated.quads(), authenticated.count(), authenticated.message(), credential_index, request_digest)
+    from_quads(authenticated.quads(), authenticated.count(), authenticated.message(), [authenticated.content(), 0], credential_index, request_digest)
 }
 
-pub(crate) fn from_quads<let N:u32>(quads:[[crate::term::TermCell;4];N], count:u32, message:Field,
+pub(crate) fn from_quads<let N:u32>(quads:[[crate::term::TermCell;4];N], count:u32, message:Field, content:[Field;2],
     credential_index:u32,request_digest:[u8;32]) -> OpenedCredential<N> {
-        let mut opened=OpenedCredential {constructed:[],rows:[[unbound();3];N],active:[false;N],message,graph:unbound()};
+        let mut opened=OpenedCredential {constructed:[],rows:[[unbound();3];N],active:[false;N],message,content,graph:unbound()};
         let mut request: [u128;2] = [0;2];
         for i in 0..32 { request[i/16] = request[i/16] * 256 + request_digest[i] as u128; }
         opened.graph = table_cell(crate::term::credential_graph(request, credential_index));
@@ -167,7 +205,7 @@ pub fn inactive_credential<let N:u32, let L:u32>(credentials:[[TermOpening<L>;4]
     count:u32,quad_bound:u32,credential_index:u32) -> OpenedCredential<N> {
     check_limits::<N>(count,quad_bound);
     check_inactive(credentials,proof,count,credential_index);
-    OpenedCredential {constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,graph:unbound()}
+    OpenedCredential {constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,content:[0;2],graph:unbound()}
 }
 
 pub(crate) fn check_limits<let N:u32>(count:u32, quad_bound:u32) {
@@ -343,14 +381,19 @@ fn check_inactive_bounded<let N:u32,let R:u32,let L:u32>(
 /// Canonical inactive view; active slots defer their opening to the caller.
 pub fn inactive_bounded<let N:u32,let R:u32,let L:u32>(
     raw:[crate::ops_core_profile::QuadOpening<R,L>;N],proof:BoundedCredentialProof<N>,
-    count:u32,quad_bound:u32,credential_index:u32,active:bool,revealed_message:Field,revealed_key:Field,
+    count:u32,quad_bound:u32,credential_index:u32,active:bool,revealed:RevealedWords,
 ) -> OpenedCredential<N> {
     check_limits::<N>(count,quad_bound);
     if !active {
-        assert((revealed_message==0)&(revealed_key==0),"revealed input padding");
+        assert_unrevealed(revealed);
         check_inactive_bounded(raw,proof,count,credential_index);
     }
-    OpenedCredential{constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,graph:unbound()}
+    OpenedCredential{constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,content:[0;2],graph:unbound()}
+}
+
+/// Empty table view for a slot whose opening another suite member performs.
+pub(crate) fn empty_view<let N:u32>() -> OpenedCredential<N> {
+    OpenedCredential{constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,content:[0;2],graph:unbound()}
 }
 
 /// Thin lifecycle dispatch; the suite owns the only credential opener.
@@ -363,7 +406,7 @@ pub fn open_profile_one<let N:u32,let R:u32,let L:u32,let CHECK:u32,let M:u32>(
     credentials:[crate::ops_core_profile::QuadOpening<R,L>;N],proof:BoundedCredentialProof<N>,
     count:u32,active:bool,quad_bound:u32,credential_index:u32,issuer_root:Field,request_digest:[u8;32]) -> OpenedCredential<N> {
     check_limits::<N>(count,quad_bound);
-    let mut opened=OpenedCredential {constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,graph:unbound()};
+    let mut opened=OpenedCredential {constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,content:[0;2],graph:unbound()};
     if active {
         let authenticated=authenticate_profile_bounded::<N,R,L,M>(credentials,proof,count,quad_bound,credential_index);
         key_set_membership(proof.pk,issuer_root,proof.issuer_index,proof.issuer_siblings);
@@ -373,46 +416,52 @@ pub fn open_profile_one<let N:u32,let R:u32,let L:u32,let CHECK:u32,let M:u32>(
 }
 
 /// Open once and enforce the selected signature mode before the envelope consumes metadata.
+/// The caller checks the issuer entry once the trust leaf fixes the issuer.
 pub fn authenticate_profile_bounded_mode<let N:u32,let R:u32,let L:u32,let M:u32>(
     credentials:[crate::ops_core_profile::QuadOpening<R,L>;N],proof:BoundedCredentialProof<N>,
     count:u32,quad_bound:u32,credential_index:u32,signature_mode:u8,
-    revealed_message:Field,revealed_key:Field) -> crate::suite_metadata::OpenedCredential<N> {
+    revealed:RevealedWords) -> crate::suite_metadata::OpenedCredential<N> {
     assert(signature_mode<=1,"suite signature mode");
     check_limits::<N>(count,quad_bound);
     let raw=crate::ops_core_profile::normalize(credentials,count);
     let authenticated=crate::suite::open_digest_credential_revealed(raw,proof.salts,proof.salt,count,proof.config,
         proof.created,crate::ops_core_profile::method::<M>(proof.method),proof.pk,credential_index);
-    verify_mode(proof,signature_mode,revealed_message,revealed_key,authenticated.message(),authenticated.verification_key().enc());
+    if signature_mode==1 {
+        assert_unrevealed(revealed);
+        compose::issuer::schnorr_verify(proof.pk,proof.r,proof.s,proof.e,proof.e_k,authenticated.message());
+    } else {
+        assert_revealed(authenticated,revealed);
+        assert((proof.r.x==0)&(proof.r.y==0)&(proof.s==0)&(proof.e==0)&(proof.e_k==0),"revealed signature witness padding");
+    }
     authenticated
 }
 
-pub(crate) fn verify_mode<let N:u32>(proof:BoundedCredentialProof<N>,signature_mode:u8,
-    revealed_message:Field,revealed_key:Field,message:Field,key:Field) {
-    if signature_mode==1 {
-        assert((revealed_message==0)&(revealed_key==0),"revealed input padding");
-        compose::issuer::schnorr_verify(proof.pk,proof.r,proof.s,proof.e,proof.e_k,message);
-    } else {
-        assert(message==revealed_message,"revealed credential message");
-        assert(key==revealed_key,"revealed credential key");
-        assert((proof.r.x==0)&(proof.r.y==0)&(proof.s==0)&(proof.e==0)&(proof.e_k==0),"revealed signature witness padding");
+// Suite fixtures skip the envelope's root check. Read the signed issuer triple.
+fn signed_issuer<let N:u32>(c:crate::suite_metadata::OpenedCredential<N>) -> Field {
+    let mut issuer:Field=0;
+    for i in 0..N {
+        let quad=c.quads()[i];
+        if (i<c.count())&(quad[1].enc()==crate::term::iri_issuer().enc()) {issuer=quad[2].enc();}
     }
+    issuer
 }
 
 /// Shared complete opening; the selected signature mode consumes it once.
 pub fn open_profile_mode_one<let N:u32,let R:u32,let L:u32,let CHECK:u32,let M:u32>(
     credentials:[crate::ops_core_profile::QuadOpening<R,L>;N],proof:BoundedCredentialProof<N>,
     count:u32,active:bool,quad_bound:u32,credential_index:u32,issuer_root:Field,request_digest:[u8;32],
-    signature_mode:u8,revealed_message:Field,revealed_key:Field) -> OpenedCredential<N> {
+    signature_mode:u8,revealed:RevealedWords) -> OpenedCredential<N> {
     assert(signature_mode<=1,"suite signature mode");
     check_limits::<N>(count,quad_bound);
-    let mut opened=OpenedCredential {constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,graph:unbound()};
+    let mut opened=OpenedCredential {constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,content:[0;2],graph:unbound()};
     if active {
         let authenticated=authenticate_profile_bounded_mode::<N,R,L,M>(credentials,proof,count,quad_bound,credential_index,
-            signature_mode,revealed_message,revealed_key);
+            signature_mode,revealed);
         key_set_membership(proof.pk,issuer_root,proof.issuer_index,proof.issuer_siblings);
+        check_revealed_issuer(signature_mode,active,signed_issuer(authenticated),revealed[3]);
         opened=from_authenticated_bounded::<N,R,L,CHECK>(authenticated,credentials,credential_index,request_digest);
     } else {
-        assert((revealed_message==0)&(revealed_key==0),"revealed input padding");
+        assert_unrevealed(revealed);
         check_inactive_bounded(credentials,proof,count,credential_index);
     }
     opened
@@ -426,7 +475,7 @@ fn empty_opening<let L: u32>() -> TermOpening<L> {
 fn inactive(proof:CredentialProof<1>,count:u32,bound:u32) -> OpenedCredential<1> {
     check_limits::<1>(count,bound);
     check_inactive([[empty_opening::<1>();4]],proof,count,0);
-    OpenedCredential {constructed:[],rows:[[unbound();3]],active:[false],message:0,graph:unbound()}
+    OpenedCredential {constructed:[],rows:[[unbound();3]],active:[false],message:0,content:[0;2],graph:unbound()}
 }
 #[test]
 fn credential_flags_are_exact() { assert(credential_flags::<4>(2,4,1) == [true,true,false,false]); }
@@ -477,7 +526,7 @@ fn dataset_assembly_cannot_hide_a_credential() {
 #[test]
 fn dataset_assembly_copies_every_row_and_flag() {
     let cell=TermCell {bound:true,kind:1,enc:7,key_class:0,key:0,dt:0,lang:0,scope:0};
-    let opened=OpenedCredential {constructed:[],rows:[[cell,cell,cell]],active:[true],message:0,graph:unbound()};
+    let opened=OpenedCredential {constructed:[],rows:[[cell,cell,cell]],active:[true],message:0,content:[0;2],graph:unbound()};
     let dataset=append_credential(empty_dataset::<2>(),opened,1);
     assert(crate::table::equal_row(dataset.rows[1], [cell,cell,cell]));assert(dataset.active == [false,true]);
 }
@@ -533,7 +582,7 @@ fn input_cannot_supply_a_verified_issuer_assertion() { check_input_predicate(VER
 #[test]
 fn named_view_keeps_a_graph_per_active_row() {
     let graph=TermCell {bound:true,kind:2,enc:7,key_class:0,key:0,dt:0,lang:0,scope:1};
-    let opened=OpenedCredential {constructed:[],rows:[[unbound();3];2],active:[true,false],message:0,graph};
+    let opened=OpenedCredential {constructed:[],rows:[[unbound();3];2],active:[true,false],message:0,content:[0;2],graph};
     let dataset=append_credential(empty_dataset::<2>(),opened,0);
     assert(crate::table::equal_cell(dataset.graphs[0],graph));
     assert(crate::table::equal_cell(dataset.graphs[1],unbound()));
@@ -541,7 +590,7 @@ fn named_view_keeps_a_graph_per_active_row() {
 #[test]
 fn verified_issuer_assertion_is_in_the_reserved_graph() {
     let graph=TermCell {bound:true,kind:2,enc:7,key_class:0,key:0,dt:0,lang:0,scope:1};
-    let opened=OpenedCredential {constructed:[],rows:[[unbound();3]],active:[false],message:0,graph};
+    let opened=OpenedCredential {constructed:[],rows:[[unbound();3]],active:[false],message:0,content:[0;2],graph};
     let issuer=crate::term::iri_vc_type();
     let dataset=append_verified_issuer(empty_dataset::<1>(),opened,issuer,true,0);
     assert(dataset.active[0]);
@@ -701,32 +750,60 @@ fn dataset_conversion_refuses_a_different_credential_index() {
 
 #[test]
 fn credential_modes_have_exact_active_slots() {
-    assert(credential_mode_flags::<4>(2,3,0,2,[7,8,0,0],[9,10,0,0])==[true,true,false,false]);
-    assert(credential_mode_flags::<4>(2,3,1,0,[0;4],[0;4])==[true,true,false,false]);
-    assert(credential_mode_flags::<1>(0,1,0,0,[0],[0])==[false]);
+    assert(credential_mode_flags::<4>(2,3,0,2,[7,8,0,0],[9,10,0,0],[11,12,0,0],[13,14,0,0])==[true,true,false,false]);
+    assert(credential_mode_flags::<4>(2,3,1,0,[0;4],[0;4],[0;4],[0;4])==[true,true,false,false]);
+    assert(credential_mode_flags::<1>(0,1,0,0,[0],[0],[0],[0])==[false]);
 }
 #[test(should_fail_with="suite signature mode")]
-fn credential_modes_refuse_unknown_modes() {let _flags=credential_mode_flags::<1>(0,1,2,0,[0],[0]);}
+fn credential_modes_refuse_unknown_modes() {let _flags=credential_mode_flags::<1>(0,1,2,0,[0],[0],[0],[0]);}
 #[test(should_fail_with="credential count")]
-fn credential_modes_refuse_count_over_request() {let _flags=credential_mode_flags::<4>(3,2,0,3,[1,2,3,0],[1,2,3,0]);}
+fn credential_modes_refuse_count_over_request() {let _flags=credential_mode_flags::<4>(3,2,0,3,[1,2,3,0],[1,2,3,0],[1,2,3,0],[1,2,3,0]);}
 #[test(should_fail_with="credential count")]
-fn credential_modes_refuse_bound_over_shape() {let _flags=credential_mode_flags::<1>(0,2,0,0,[0],[0]);}
+fn credential_modes_refuse_bound_over_shape() {let _flags=credential_mode_flags::<1>(0,2,0,0,[0],[0],[0],[0]);}
 #[test(should_fail_with="credential count")]
-fn credential_modes_refuse_zero_bound() {let _flags=credential_mode_flags::<1>(0,0,0,0,[0],[0]);}
+fn credential_modes_refuse_zero_bound() {let _flags=credential_mode_flags::<1>(0,0,0,0,[0],[0],[0],[0]);}
 #[test(should_fail_with="revealed credential count")]
-fn credential_modes_refuse_missing_evidence() {let _flags=credential_mode_flags::<1>(1,1,0,0,[0],[0]);}
+fn credential_modes_refuse_missing_evidence() {let _flags=credential_mode_flags::<1>(1,1,0,0,[0],[0],[0],[0]);}
 #[test(should_fail_with="revealed credential count")]
-fn credential_modes_refuse_extra_evidence() {let _flags=credential_mode_flags::<1>(0,1,0,1,[0],[0]);}
+fn credential_modes_refuse_extra_evidence() {let _flags=credential_mode_flags::<1>(0,1,0,1,[0],[0],[0],[0]);}
 #[test(should_fail_with="revealed credential count")]
-fn credential_modes_refuse_hidden_evidence() {let _flags=credential_mode_flags::<1>(1,1,1,1,[0],[0]);}
+fn credential_modes_refuse_hidden_evidence() {let _flags=credential_mode_flags::<1>(1,1,1,1,[0],[0],[0],[0]);}
 #[test(should_fail_with="revealed input padding")]
-fn credential_modes_refuse_hidden_message() {let _flags=credential_mode_flags::<1>(1,1,1,0,[7],[0]);}
+fn credential_modes_refuse_hidden_message() {let _flags=credential_mode_flags::<1>(1,1,1,0,[7],[0],[0],[0]);}
 #[test(should_fail_with="revealed input padding")]
-fn credential_modes_refuse_hidden_key() {let _flags=credential_mode_flags::<1>(1,1,1,0,[0],[7]);}
+fn credential_modes_refuse_hidden_key() {let _flags=credential_mode_flags::<1>(1,1,1,0,[0],[7],[0],[0]);}
 #[test(should_fail_with="revealed input padding")]
-fn credential_modes_refuse_inactive_message() {let _flags=credential_mode_flags::<2>(1,2,0,1,[7,8],[9,0]);}
+fn credential_modes_refuse_inactive_message() {let _flags=credential_mode_flags::<2>(1,2,0,1,[7,8],[9,0],[1,0],[2,0]);}
 #[test(should_fail_with="revealed input padding")]
-fn credential_modes_refuse_inactive_key() {let _flags=credential_mode_flags::<2>(1,2,0,1,[7,0],[9,8]);}
+fn credential_modes_refuse_inactive_key() {let _flags=credential_mode_flags::<2>(1,2,0,1,[7,0],[9,8],[1,0],[2,0]);}
+#[test(should_fail_with="revealed input padding")]
+fn credential_modes_refuse_hidden_method() {let _flags=credential_mode_flags::<1>(1,1,1,0,[0],[0],[7],[0]);}
+#[test(should_fail_with="revealed input padding")]
+fn credential_modes_refuse_hidden_issuer() {let _flags=credential_mode_flags::<1>(1,1,1,0,[0],[0],[0],[7]);}
+#[test(should_fail_with="revealed input padding")]
+fn credential_modes_refuse_inactive_method() {let _flags=credential_mode_flags::<2>(1,2,0,1,[7,0],[9,0],[1,8],[2,0]);}
+#[test(should_fail_with="revealed input padding")]
+fn credential_modes_refuse_inactive_issuer() {let _flags=credential_mode_flags::<2>(1,2,0,1,[7,0],[9,0],[1,0],[2,8]);}
+#[test]
+fn revealed_issuer_follows_the_mode_and_activity() {
+    check_revealed_issuer(0,true,7,7);
+    check_revealed_issuer(0,false,7,0);
+    check_revealed_issuer(1,true,7,0);
+}
+#[test(should_fail_with="revealed credential issuer")]
+fn revealed_issuer_refuses_a_different_issuer() {check_revealed_issuer(0,true,7,8);}
+#[test(should_fail_with="revealed credential issuer")]
+fn revealed_issuer_refuses_a_hidden_value() {check_revealed_issuer(1,true,7,7);}
+#[test]
+fn revealed_words_match_the_opened_credential() {
+    let (_raw,opened)=index_fixture();
+    assert_revealed(opened,[opened.message(),opened.verification_key().enc(),opened.verification_method().enc(),0]);
+}
+#[test(should_fail_with="revealed credential method")]
+fn revealed_words_refuse_a_different_method() {
+    let (_raw,opened)=index_fixture();
+    assert_revealed(opened,[opened.message(),opened.verification_key().enc(),opened.verification_method().enc()+1,0]);
+}
 
 #[test]
 fn table_identity_ignores_the_authenticated_value_key() {
@@ -739,4 +816,32 @@ fn table_identity_ignores_the_authenticated_value_key() {
     let right=crate::suite_entry::open_bounded_cell(raw,0);
     assert(crate::table::same_term(table_cell(left),table_cell(right)));
     assert(!crate::table::equal_cell(table_cell(left),table_cell(right)));
+}
+
+/// The indexed header supplies the message for both path and full openings.
+/// Keep the same four revealed blocks as authenticate_profile_bounded_mode.
+/// The issuer word is checked after the membership proof.
+pub(crate) fn verify_indexed_mode<let N:u32>(proof:BoundedCredentialProof<N>,signature_mode:u8,
+    revealed:RevealedWords,message:Field,key:Field,method:Field) {
+    if signature_mode==1 {
+        assert_unrevealed(revealed);
+        compose::issuer::schnorr_verify(proof.pk,proof.r,proof.s,proof.e,proof.e_k,message);
+    } else {
+        assert(message==revealed[0],"revealed credential message");
+        assert(key==revealed[1],"revealed credential key");
+        assert(method==revealed[2],"revealed credential method");
+        assert((proof.r.x==0)&(proof.r.y==0)&(proof.s==0)&(proof.e==0)&(proof.e_k==0),"revealed signature witness padding");
+    }
+}
+
+pub(crate) fn check_bounded_proof_padding<let N:u32>(proof:BoundedCredentialProof<N>) {
+    crate::suite_entry::open_bounded_cell(proof.created,0).assert_padding();
+    crate::suite_entry::open_bounded_cell(crate::ops_core_profile::optional_resource(proof.method),0).assert_padding();
+    check_proof_padding(proof.salt,proof.salts,proof.config,proof.pk,proof.r,proof.s,proof.e,proof.e_k,
+        proof.issuer_index,proof.issuer_siblings);
+}
+/// A partial opening has no full dataset conversion to check the predicate.
+pub(crate) fn check_indexed_quad(quad:[crate::term::TermCell;4]) {
+    assert(quad[2].kind()>0,"object kind");
+    check_input_predicate(quad[1].identity());
 }
