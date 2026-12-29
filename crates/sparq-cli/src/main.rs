@@ -2841,7 +2841,8 @@ fn select_to_table(r: &sparq_engine::QueryResult) -> String {
 const QUERY_USAGE: &str = "sparq-cli query <data-file> <format> <sparql> \
     [--format <table|tsv|csv|xml|json|ntriples>] [--count] [--shapes <shapes-file>] \
     [--reason <rdfs|owl|n3|el|ql|datalog:<rules.dlog>>]\n    \
-    --reason ql rewrites conjunctive SELECT/ASK queries (workspace build with --features ql)";
+    --reason ql rewrites conjunctive SELECT/ASK queries (workspace build with --features ql)\n    \
+    QL requires another atom on each owl:Thing subject and permits up to 100,000 distinct CQs.";
 
 fn cmd_query(args: &[String]) {
     let profile = reason_flag(args);

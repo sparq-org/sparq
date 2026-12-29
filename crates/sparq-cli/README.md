@@ -75,9 +75,10 @@ cargo run --release -p sparq-cli --features ql -- query data.ttl turtle --reason
   the loaded default graph for consistency, prunes against its indexes and runs conjunctive
   SELECT or ASK queries including UNION. SELECT returns distinct answers. The graph stays
   unchanged and `--format` and `--count` still work. A violation names the axiom and exits 1.
-  Unknown consistency or incomplete capture gives one stderr note with counts and answers
-  from captured axioms. An unsupported query, missing feature or `reason <file> <format> ql`
-  exits 2. QL produces no closure.
+  Unknown consistency gives one stderr note and answers from captured axioms. Each
+  `owl:Thing` subject needs another class or role atom in its branch. Unsupported queries,
+  rewritings exceeding 100,000 distinct CQs, a missing feature and `reason … ql` exit 2.
+  Each consistency query gets a separate limit. Exceeding it leaves that axiom unchecked.
 - **`tabular <csv[.gz|.zst|.bz2]> …`** *(opt-in `tabular` feature; sq-lsp7k.8)* —
   **materializing tabular→RDF import**: stream CSV rows through a direct mapping (subject IRI
   template `{col}`/`{_row}` via `--template`, per-column predicates, `xsd` datatype inference,

@@ -138,3 +138,18 @@ fn displaced_blank_subjects_still_require_resources() {
 fn an_inverse_path_with_a_literal_subject_cannot_supply_an_answer() {
     check(":a :p \"Alice\" .", "SELECT ?x { ?x ^:q \"Alice\" }", &[]);
 }
+
+#[test]
+fn thing_allows_generated_witnesses_but_excludes_literal_objects() {
+    let prefix = "PREFIX owl: <http://www.w3.org/2002/07/owl#>";
+    check(
+        ":a a :A . :b :p :c . :d :p 'literal' .",
+        &format!("{prefix} SELECT ?x {{ ?x :p _:w . _:w a owl:Thing }}"),
+        &["<urn:ex:a>", "<urn:ex:b>"],
+    );
+    check(
+        ":a :name :b, 'literal' .",
+        &format!("{prefix} SELECT ?v {{ ?v a owl:Thing . :a :name ?v }}"),
+        &["<urn:ex:b>"],
+    );
+}

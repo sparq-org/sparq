@@ -42,6 +42,9 @@ pub(super) fn prepare(graph: &Graph, sparql: &str) -> PreparedQuery {
                 QlConsistencyGap::NotFullyCaptured { .. } => "incomplete ontology capture",
                 QlConsistencyGap::UncapturedNegativeAxioms { .. } => "uncaptured negative axioms",
                 QlConsistencyGap::UncheckedLiterals => "unchecked literals",
+                QlConsistencyGap::RewritingTooLarge => {
+                    "violation query exceeded the QL rewriting limit"
+                }
             };
             eprintln!(
                 "NOTE: OWL 2 QL consistency unknown ({why}). Answers may be incomplete. \

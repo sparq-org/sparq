@@ -15,7 +15,7 @@ use spargebra::term::{
 };
 
 /// Use a fresh id per blank node label so shared occurrences remain joins.
-pub fn cq_to_atoms(cq: &ConjunctiveQuery) -> Result<(Vec<Atom>, Vec<String>), CqError> {
+pub fn cq_to_atoms(cq: &ConjunctiveQuery) -> Result<Option<Cq>, CqError> {
     let rdf_type = rdf_type_iri();
     let mut atoms = Vec::with_capacity(cq.atoms.len());
     let mut bnode_ids: FxHashMap<String, u32> = FxHashMap::default();
@@ -78,7 +78,23 @@ pub fn cq_to_atoms(cq: &ConjunctiveQuery) -> Result<(Vec<Atom>, Vec<String>), Cq
         }
     }
     let answer = cq.distinguished.iter().map(|v| v.as_str().to_string()).collect();
-    Ok((atoms, answer))
+    let mut subjects = Vec::new();
+    for term in &cq.thing_subjects {
+        subjects.push(term_pattern_to_term_with_bnode(
+            term,
+            &mut bnode_ids,
+            &mut next_bnode_id,
+        )?);
+    }
+    // Inverse paths can put a literal constant in subject position.
+    if subjects
+        .iter()
+        .chain(atoms.iter().map(Atom::subject))
+        .any(|t| matches!(t, Term::Lit(_)))
+    {
+        return Ok(None);
+    }
+    Ok(Some(Cq::with_subjects(atoms, answer, subjects)))
 }
 
 fn term_pattern_to_term_with_bnode(

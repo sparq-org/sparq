@@ -672,7 +672,7 @@ successor can be anonymous. Both answer columns still have known values.
 default graph, prunes using its indexes and runs the rewritten algebra with the usual
 `--format` and `--count` options. A violation exits 1 naming the axiom. An unknown verdict
 prints one note with capture counts and returns answers from the supported fragment.
-An unsupported query, missing feature or `reason <file> <format> ql` exits 2. QL produces
+An unsupported or oversized query, missing feature or `reason <file> <format> ql` exits 2. QL produces
 no closure. The crates.io CLI excludes this unpublished dependency.
 
 **Rust.** In a sibling crate add `sparq-reason-ql = { path = "../sparq-reason-ql", features = ["ql-consistency"] }`.
@@ -704,6 +704,9 @@ let rows = sparq_engine::query_prepared(&graph, &prepared)?;
 - **Gate.** `as_conjunctive_query` and `as_ucq` are available without either feature.
   Each SELECT or ASK branch must bind every projected variable. Named classes, constant
   predicates, literal objects, shared blank nodes, `/`, `^` and `|` paths are supported.
+  QL does not enumerate individuals. The gate rejects `owl:Thing` unless its subject
+  also occurs as an individual in another class or role atom in the same branch.
+  It then drops the `owl:Thing` atom and keeps the nonliteral constraint.
   Stable FILTERs can read locally bound projected variables. VALUES must bind only
   projected variables to constants, with no UNDEF. Unsupported shapes return
   `CqError::OutOfScope(reason)`, including OPTIONAL, MINUS, FROM, GRAPH, EXISTS, aggregation,
@@ -715,6 +718,9 @@ let rows = sparq_engine::query_prepared(&graph, &prepared)?;
   outside the answer tuple. Reduction can equate projected columns or bind them to
   constants. BIND restores each column before its branch's VALUES and FILTER. Original
   subjects cannot become literals. SELECT deduplicates after projection.
+- **Size limit.** Each rewriting allows `MAX_REWRITING_CQS` (100,000 distinct CQs)
+  across all branches before minimisation or pruning. Branches with identical filters
+  and VALUES share saturation. An overflow returns `CqError::TooLarge` without answers.
 - **Minimisation.** After PerfectRef folds tree witnesses during saturation,
   `rewrite_production(&query, &triples)` applies bounded containment. The homomorphism must respect the ordered answer tuple,
   constants, repeated variables and subject restrictions. An undecided check keeps the
@@ -730,6 +736,10 @@ let rows = sparq_engine::query_prepared(&graph, &prepared)?;
   confirming consistency to permit pruning disjoint atoms. Recompute if the graph changes.
   `RewriteReport` lists `disjuncts_before_minimisation`, final `disjuncts`, `pruned_empty`,
   `pruned_inclusion`, `pruned_disjoint` and `skipped_axioms`.
+- **Extraction.** Ignore domain and range declarations on an `owl:AnnotationProperty`
+  and subproperty axioms with one on either side, unless the property also has an
+  object or datatype property declaration. Multiple distinct `owl:onProperty` values
+  or fillers of the same kind make each axiom using the restriction a counted skip.
 - **Consistency.** `TBox::fully_captured()` checks `skipped == 0 && unrecognised_schema == 0`.
   This covers classification of the schema triples, including unrecognised declarations
   such as `owl:FunctionalProperty`. The checker also requires no unchecked literals or
@@ -737,8 +747,9 @@ let rows = sparq_engine::query_prepared(&graph, &prepared)?;
   The captured negatives include class and property disjointness, subclass-of-complement
   and the emptiness of `owl:Nothing` and bottom properties. A named subject of
   `owl:complementOf` states a stronger equivalence and remains uncaptured. The checker
-  tests violation queries before reporting gaps. Inconsistency entails every tuple,
-  so stop on `Inconsistent` even when some axioms were skipped.
+  shares hash indexes across violation queries. Each has its own CQ limit. If one
+  exceeds it, expect `Unknown(QlConsistencyGap::RewritingTooLarge)` unless another
+  proves a violation. Stop on `Inconsistent` because every tuple would follow.
 - **Evidence.** Hand-derived cases, an independent bounded chase and an OWL 2 RL
   differential cover the rewriting. The `sparq-conformance/ql-experimental` tests pin
   separate sparq extension floors for DL-Lite_R (`QL_DLLITE_FLOOR`) and the eligible

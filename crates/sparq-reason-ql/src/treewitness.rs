@@ -3,9 +3,15 @@
 //! inclusions. It also cuts off cycles such as ∃R ⊑ ∃S ⊑ ∃R.
 
 use crate::dllite::TBox;
-use crate::perfectref::{basic_atom, underscore_eligible, Atom, Cq};
+use crate::perfectref::{basic_atom, underscore_eligible, Atom, Cq, Worklist};
+use crate::CqError;
 
-pub(crate) fn foldings(cq: &Cq, tbox: &TBox, fresh: u32, out: &mut Vec<Cq>) {
+pub(crate) fn foldings(
+    cq: &Cq,
+    tbox: &TBox,
+    fresh: u32,
+    out: &mut Worklist,
+) -> Result<(), CqError> {
     for (generator, generated) in &tbox.exists_super {
         for (i, atom) in cq.atoms.iter().enumerate() {
             let Atom::Role { role, s, o } = atom else {
@@ -21,10 +27,11 @@ pub(crate) fn foldings(cq: &Cq, tbox: &TBox, fresh: u32, out: &mut Vec<Cq>) {
             };
             // Folding a shared or projected filler would lose a required binding.
             if underscore_eligible(cq, filler) {
-                out.extend(cq.replacing(i, basic_atom(generator, root.clone(), fresh)));
+                out.add(cq.replacing(i, basic_atom(generator, root.clone(), fresh)))?;
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -36,7 +43,10 @@ mod tests {
 
     // Isolate folding from the other rules to check its applicability directly.
     fn tree_witness_ucq(cq: Cq, tbox: &TBox) -> Vec<Cq> {
-        saturate(cq, |q, out| foldings(q, tbox, seed_fresh(&q.atoms), out))
+        saturate([cq], crate::MAX_REWRITING_CQS, |q, out| {
+            foldings(q, tbox, seed_fresh(&q.atoms), out)
+        })
+        .unwrap()
     }
 
     fn role(r: &str, s: Term, o: Term) -> Atom {

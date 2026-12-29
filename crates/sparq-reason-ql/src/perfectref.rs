@@ -5,6 +5,7 @@
 //! absent from the head and used once in the body can be consumed.
 
 use crate::dllite::{Basic, Role, TBox};
+use crate::CqError;
 use rustc_hash::FxHashSet;
 
 /// Keep the RDF term intact for BIND and data probes, including language and direction.
@@ -93,12 +94,21 @@ pub struct Cq {
 }
 
 impl Cq {
+    #[cfg(any(test, feature = "ql-consistency"))]
     pub(crate) fn new(atoms: Vec<Atom>, names: Vec<String>) -> Self {
+        Self::with_subjects(atoms, names, Vec::new())
+    }
+
+    pub(crate) fn with_subjects(
+        atoms: Vec<Atom>,
+        names: Vec<String>,
+        mut subjects: Vec<Term>,
+    ) -> Self {
         let answer = names
             .into_iter()
             .map(|v| (v.clone(), Term::Var(v)))
             .collect();
-        let subjects = atoms.iter().map(|a| a.subject().clone()).collect();
+        subjects.extend(atoms.iter().map(|a| a.subject().clone()));
         Self {
             atoms,
             answer,
@@ -203,45 +213,78 @@ pub(crate) fn underscore_eligible(cq: &Cq, t: &Term) -> bool {
             == 1
 }
 
-pub fn perfect_ref(atoms: Vec<Atom>, answer: Vec<String>, tbox: &TBox) -> Vec<Cq> {
-    saturate(Cq::new(atoms, answer), |cq, out| {
+pub(crate) fn perfect_ref(
+    starts: impl IntoIterator<Item = Cq>,
+    tbox: &TBox,
+    limit: usize,
+) -> Result<Vec<Cq>, CqError> {
+    saturate(starts, limit, |cq, out| {
         // Each replacement produces a separate CQ, so one fresh id suffices per step.
         let fresh = seed_fresh(&cq.atoms);
-        crate::treewitness::foldings(cq, tbox, fresh, out);
+        crate::treewitness::foldings(cq, tbox, fresh, out)?;
         for (i, atom) in cq.atoms.iter().enumerate() {
             match atom {
                 Atom::Class { class, arg } => {
                     for incl in &tbox.concept_incl {
                         if &incl.sup == class {
-                            out.extend(cq.replacing(i, basic_atom(&incl.sub, arg.clone(), fresh)));
+                            out.add(cq.replacing(i, basic_atom(&incl.sub, arg.clone(), fresh)))?;
                         }
                     }
                 }
                 Atom::Role { role, s, o } => {
                     for (sub, sup) in &tbox.role_incl {
                         if let Some(edge) = apply_role_inclusion(role, s, o, sub, sup) {
-                            out.extend(cq.replacing(i, edge));
+                            out.add(cq.replacing(i, edge))?;
                         }
                     }
                 }
             }
             for j in i + 1..cq.atoms.len() {
-                out.extend(reduce(cq, i, j));
+                out.add(reduce(cq, i, j))?;
             }
         }
+        Ok(())
     })
 }
 
-pub(crate) fn saturate(start: Cq, expand: impl Fn(&Cq, &mut Vec<Cq>)) -> Vec<Cq> {
-    let mut seen = FxHashSet::default();
-    let mut work = vec![start.clone()];
-    seen.insert(start);
-    let mut next = Vec::new();
-    while let Some(cq) = work.pop() {
-        expand(&cq, &mut next);
-        work.extend(next.drain(..).filter(|q| seen.insert(q.clone())));
+// Check each candidate as it is generated, even for a single high-fanout step.
+pub(crate) struct Worklist {
+    seen: FxHashSet<Cq>,
+    pending: Vec<Cq>,
+    limit: usize,
+}
+
+impl Worklist {
+    pub(crate) fn add(&mut self, candidate: Option<Cq>) -> Result<(), CqError> {
+        let Some(q) = candidate else { return Ok(()) };
+        if !self.seen.contains(&q) {
+            if self.seen.len() == self.limit {
+                return Err(CqError::TooLarge);
+            }
+            self.seen.insert(q.clone());
+            self.pending.push(q);
+        }
+        Ok(())
     }
-    seen.into_iter().collect()
+}
+
+pub(crate) fn saturate(
+    starts: impl IntoIterator<Item = Cq>,
+    limit: usize,
+    expand: impl Fn(&Cq, &mut Worklist) -> Result<(), CqError>,
+) -> Result<Vec<Cq>, CqError> {
+    let mut work = Worklist {
+        seen: FxHashSet::default(),
+        pending: Vec::new(),
+        limit,
+    };
+    for start in starts {
+        work.add(Some(start))?;
+    }
+    while let Some(cq) = work.pending.pop() {
+        expand(&cq, &mut work)?;
+    }
+    Ok(work.seen.into_iter().collect())
 }
 
 pub(crate) fn seed_fresh(atoms: &[Atom]) -> u32 {
@@ -417,7 +460,12 @@ mod tests {
             sub: Basic::Class("A".into()),
             sup: "B".into(),
         });
-        let ucq = perfect_ref(vec![class("B", "x")], vec!["x".into()], &tbox);
+        let ucq = perfect_ref(
+            [Cq::new(vec![class("B", "x")], vec!["x".into()])],
+            &tbox,
+            crate::MAX_REWRITING_CQS,
+        )
+        .unwrap();
         assert_eq!(ucq.len(), 2, "original + one rewrite");
         assert!(ucq.iter().any(|q| q.atoms == vec![class("A", "x")]));
     }
@@ -430,7 +478,12 @@ mod tests {
             sub: Basic::Exists(Role::named("R")),
             sup: "A".into(),
         });
-        let ucq = perfect_ref(vec![class("A", "x")], vec!["x".into()], &tbox);
+        let ucq = perfect_ref(
+            [Cq::new(vec![class("A", "x")], vec!["x".into()])],
+            &tbox,
+            crate::MAX_REWRITING_CQS,
+        )
+        .unwrap();
         assert!(ucq.iter().any(|q| matches!(
             q.atoms.as_slice(),
             [Atom::Role { role, s: Term::Var(v), o }] if role.iri == "R" && v == "x" && o.is_unbound()

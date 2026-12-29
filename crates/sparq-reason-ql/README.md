@@ -8,9 +8,8 @@
 turns a conjunctive query into a union of conjunctive queries (UCQ). On a consistent
 DL-Lite_R graph this gives certain answers without materialising a closure.
 
-The workspace crate (`publish = false`) has no runtime dependency on the store or engine.
-The default build provides the gate and ontology extractor. Enable `experimental` for
-rewriting or `ql-consistency` for both rewriting and consistency checking.
+This unpublished crate has a store-independent gate and extractor. Enable `experimental`
+for rewriting or `ql-consistency` for rewriting and consistency checking.
 
 ## 🚀 Quickstart
 
@@ -25,9 +24,8 @@ If `:a a :A` and every `:A` has a `:p` successor, the answer includes `(:a, :a)`
 without an asserted `:p` edge. Both atoms can use one anonymous witness. Selecting the
 successor itself would still require a known value.
 
-The CLI checks consistency and prunes against the loaded indexes. Inconsistency exits 1
-and names the violated axiom. An unknown verdict gives one stderr note with counts.
-Unsupported queries, a missing feature and `reason … ql` exit 2.
+Violations exit 1 naming the axiom. Unknown consistency gives a note with counts.
+Unsupported or oversized queries, a missing feature and `reason … ql` exit 2.
 
 In a sibling crate use `sparq-reason-ql = { path = "../sparq-reason-ql", features = ["experimental"] }`.
 
@@ -55,6 +53,8 @@ assert_eq!(ordinary.query, specialised.query);
 - `as_conjunctive_query` and `as_ucq` check SELECT or ASK over the default graph.
   Each branch binds every projected variable. A body can use named classes, fixed role
   predicates, literal objects, shared blank nodes and paths built with `/`, `^` and `|`.
+  Since QL does not enumerate individuals, `?x a owl:Thing` requires another atom on
+  `?x` in the branch. The gate drops the type atom and keeps the nonliteral constraint.
   Stable FILTERs on locally bound answer variables and fully bound VALUES rows on answer
   variables stay with their branch. The gate returns `CqError::OutOfScope(reason)` for
   unsupported shapes including OPTIONAL, MINUS, aggregates, FROM, GRAPH, EXISTS, variable
@@ -66,13 +66,13 @@ assert_eq!(ordinary.query, specialised.query);
   them to constants. Each disjunct restores those columns with BIND before VALUES and
   FILTER. Original subjects cannot bind to literals. SELECT returns distinct projected
   tuples even when several proofs produce the same answer.
-  The same worklist folds tree witnesses as reductions make them available.
-- `rewrite_production` adds containment minimisation after saturation. The same
-  substitution must map both the ordered answer tuple and the body. A bound on the search
-  limits work. An undecided comparison keeps the disjunct.
-- `rewrite_with_data` specialises that result to one snapshot. Recompute it when the data
-  changes. The caller supplies a `TBox` and implements `DataFacts`. The defaults express
-  no knowledge and produce the same rewriting as `rewrite_production`.
+  The worklist also folds tree witnesses. Before minimisation or pruning, saturation
+  allows `MAX_REWRITING_CQS` (100,000 distinct CQs) across all branches. Exceeding
+  the limit returns `CqError::TooLarge` without a partial result.
+- `rewrite_production` minimises by containment. One substitution must map both the
+  ordered answer tuple and body. An undecided comparison keeps the disjunct.
+- `rewrite_with_data` specialises the result to one snapshot. Supply a `TBox` and
+  `DataFacts` (defaults disable pruning). Recompute when the data changes.
 
 ### Data-aware pruning
 
@@ -94,19 +94,19 @@ ordinary containment. If no disjunct survives, SELECT has no rows and ASK is fal
 
 ### Consistency and scope
 
-With `ql-consistency`, run `check_consistency(&triples)` or reuse the extracted ontology
-with `check_consistency_with(&tbox, &triples)`. Pass the schema and assertions together.
-Stop on inconsistency and report the violation, since every tuple would follow.
-For `Unknown`, leave `is_consistent` false and flag that answers may be incomplete.
+Call `check_consistency(&triples)` or `check_consistency_with(&tbox, &triples)` with
+schema and assertions together. Violation queries share a hash index. Each gets its own
+CQ limit. Exceeding it gives `Unknown(QlConsistencyGap::RewritingTooLarge)` unless
+another query proves inconsistency. Stop on inconsistency because every tuple follows.
+For `Unknown`, leave `is_consistent` false and flag potentially incomplete answers.
 
-`TBox::fully_captured()` checks that `skipped` and `unrecognised_schema` are zero.
-Uncaptured negative axioms (`consistency_uncaptured`) and unchecked literals can still
-prevent a consistency verdict. `RewriteReport::skipped_axioms` reflects `TBox::skipped`.
-Qualified existentials and functional roles are outside the rewriting fragment.
+`TBox::fully_captured()` requires zero skipped axioms and unrecognised schema terms.
+The extractor ignores domain, range and subproperty axioms involving annotation-only
+properties. Each axiom using a restriction with conflicting properties or fillers
+counts toward `skipped_axioms`. Qualified existentials and functional roles are outside
+the fragment. Uncaptured negatives and unchecked literals can prevent a verdict.
 
-Tests use hand-derived answers, an independent chase and an OWL 2 RL baseline.
-The DL-Lite_R and eligible W3C `pr:QL` cases have separate sparq extension floors.
-The remaining W3C cases stay experimental.
+DL-Lite_R and eligible W3C `pr:QL` cases have separate conformance floors.
 
 ## 📚 Learn more
 

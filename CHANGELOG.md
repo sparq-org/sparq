@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SELECT and ASK queries, including unions. The CLI checks consistency and runs the
   rewriting over the asserted graph. Rust callers can use `rewrite_with_data` and
   `DataFacts` to prune impossible or redundant disjuncts and inspect the counts.
+  QL requires another atom on each `owl:Thing` subject in its branch, ignores annotation-only
+  domain, range and subproperty axioms, and skips axioms using ambiguous restrictions.
+  Rewriting stops at 100,000 distinct CQs per query. Indexed consistency checks apply
+  that limit separately to each violation query.
 
 - **sparq-server:** a CONSTRUCT or DESCRIBE result and a Graph Store read follow the
   `profile` of an `Accept: application/ld+json` range (`expanded`, `flattened`,

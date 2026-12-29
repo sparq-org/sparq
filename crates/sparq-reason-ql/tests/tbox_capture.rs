@@ -597,3 +597,69 @@ fn restriction_typing_does_not_hide_the_verdict() {
     let annotation = format!("<{EX}note> <{RDF_TYPE}> <{OWL}AnnotationProperty> .");
     assert!(TBox::extract(&triples(&[&annotation])).fully_captured());
 }
+
+#[test]
+fn annotation_only_declarations_apply_in_either_order_and_on_either_side() {
+    let rdf_type = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+    let mut ts = triples(&[
+        &format!("<urn:p> <{RDFS}domain> <urn:A> ."),
+        &format!("<urn:p> <{RDFS}range> <http://www.w3.org/2001/XMLSchema#string> ."),
+        &format!("<urn:p> <{RDFS}subPropertyOf> <urn:q> ."),
+        &format!("<urn:r> <{RDFS}subPropertyOf> <urn:p> ."),
+        &format!("<urn:p> <{rdf_type}> <{OWL}AnnotationProperty> ."),
+    ]);
+    for kind in ["ObjectProperty", "DatatypeProperty"] {
+        let t = TBox::extract(&ts);
+        assert!(t.fully_captured());
+        assert!(t.concept_incl.is_empty() && t.role_incl.is_empty());
+        assert_eq!(t.consistency_relevant, 0);
+        ts.push(triple(&format!("<urn:p> <{rdf_type}> <{OWL}{kind}> .")));
+        let t = TBox::extract(&ts);
+        assert_eq!((t.concept_incl.len(), t.role_incl.len()), (2, 2));
+        ts.pop();
+        ts.reverse();
+    }
+}
+
+#[test]
+fn distinct_restriction_values_invalidate_every_use_but_duplicates_are_harmless() {
+    let base = triples(&[
+        &format!("_:r <{OWL}onProperty> <urn:p> ."),
+        &format!("_:r <{OWL}someValuesFrom> <{OWL}Thing> ."),
+        &format!("_:r <{RDFS}subClassOf> <urn:A> ."),
+        &format!("<urn:B> <{RDFS}subClassOf> _:r ."),
+        &format!("<urn:C> <{OWL}disjointWith> _:r ."),
+        &format!("<urn:D> <{RDFS}subClassOf> _:n ."),
+        &format!("_:n <{OWL}complementOf> _:r ."),
+    ]);
+    let mut repeated = base.clone();
+    repeated.extend_from_slice(&base[..2]);
+    let t = TBox::extract(&repeated);
+    assert!(t.fully_captured());
+    assert_eq!(
+        (t.concept_incl.len(), t.exists_super.len(), t.neg_incl.len()),
+        (1, 1, 2)
+    );
+    for pred in [
+        "onProperty",
+        "someValuesFrom",
+        "allValuesFrom",
+        "hasValue",
+        "onClass",
+        "onDataRange",
+    ] {
+        let mut ts = base.clone();
+        for value in ["v", "w"] {
+            ts.push(triple(&format!("_:r <{OWL}{pred}> <urn:{value}> .")));
+        }
+        for _ in 0..2 {
+            let t = TBox::extract(&ts);
+            assert_eq!(t.skipped, 4, "{pred} {t:?}");
+            assert_eq!(t.consistency_relevant, 0);
+            assert!(
+                t.concept_incl.is_empty() && t.exists_super.is_empty() && t.neg_incl.is_empty()
+            );
+            ts.reverse();
+        }
+    }
+}

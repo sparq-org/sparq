@@ -144,6 +144,10 @@ fn an_unknown_verdict_gives_one_note_with_counts_and_still_answers() {
 fn outside_the_gate_exits_two_with_the_reason_even_if_plain_evaluation_would_match() {
     for (q, why) in [
         ("ASK { ?x ?p ?o }", "variable predicate"),
+        (
+            "SELECT ?x { ?x a <http://www.w3.org/2002/07/owl#Thing> }",
+            "individuals are not enumerated",
+        ),
         ("ASK FROM <urn:other> { :a :p ?z }", "FROM"),
         (
             "SELECT ?x { ?x a :A FILTER NOT EXISTS { ?x a :B } }",
@@ -182,4 +186,57 @@ fn shapes_do_not_combine_with_ql() {
     let args = ["--reason", "ql", ASK, "--shapes", "shapes.ttl"];
     let (_, err) = query("", &args, 2);
     assert!(err.contains("--shapes has no effect with --reason ql"), "{err}");
+}
+
+#[test]
+fn inverse_inclusion_compares_swapped_pairs_in_the_store() {
+    let q = "PREFIX : <urn:ex:> SELECT ?x ?y { { ?x :r ?y } UNION { ?y :s ?x } }";
+    for (data, pruned, expected) in [
+        (":a :r :b . :b :s :a .", 1, vec!["<urn:ex:a>\t<urn:ex:b>"]),
+        (
+            ":a :r :b ; :s :b .",
+            0,
+            vec!["<urn:ex:a>\t<urn:ex:b>", "<urn:ex:b>\t<urn:ex:a>"],
+        ),
+    ] {
+        let (out, err) = query(data, &[q, "--reason", "ql", "--format", "tsv"], 0);
+        let mut rows: Vec<_> = out.lines().skip(1).collect();
+        rows.sort_unstable();
+        assert_eq!(rows, expected);
+        assert!(err.contains(&format!("inclusion {pruned}")), "{err}");
+    }
+}
+
+#[test]
+fn oversized_rewriting_reports_the_limit_without_returning_partial_results() {
+    use std::fmt::Write;
+    let mut ontology = String::new();
+    for i in 0..47 {
+        for class in ["B", "C", "D"] {
+            writeln!(ontology, ":{class}{i} rdfs:subClassOf :{class} .").unwrap();
+        }
+    }
+    let q = "PREFIX : <urn:ex:> ASK { :a a :B, :C, :D }";
+    let (_, err) = query(&ontology, &[q, "--reason", "ql"], 2);
+    assert!(err.contains("100000 distinct CQs"), "{err}");
+}
+
+#[test]
+fn oversized_violation_query_warns_and_still_answers() {
+    use std::fmt::Write;
+    let mut ontology = String::from(":B owl:disjointWith :C .\n");
+    for i in 0..316 {
+        writeln!(
+            ontology,
+            ":B{i} rdfs:subClassOf :B . :C{i} rdfs:subClassOf :C ."
+        )
+        .unwrap();
+    }
+    let (out, err) = query(&ontology, &[ASK, "--reason", "ql"], 0);
+    assert_eq!(out.trim(), "true");
+    assert_eq!(err.matches("NOTE").count(), 1);
+    assert!(
+        err.contains("violation query exceeded the QL rewriting limit"),
+        "{err}"
+    );
 }

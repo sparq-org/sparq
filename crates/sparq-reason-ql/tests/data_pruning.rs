@@ -254,3 +254,18 @@ fn cyclic_dependency_budget_keeps_the_candidate() {
     );
     assert_eq!(r.disjuncts, 2);
 }
+
+#[test]
+fn disjoint_classes_can_have_different_members() {
+    let known = Known {
+        consistent: true,
+        ..Known::default()
+    };
+    let report = check(
+        ":A owl:disjointWith :B . :a a :A . :b a :B .",
+        "SELECT ?x ?y { ?x a :A . ?y a :B }",
+        Some(&known),
+        &["<urn:ex:a> <urn:ex:b>"],
+    );
+    assert_eq!(report.pruned_disjoint, 0);
+}

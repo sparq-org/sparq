@@ -7,7 +7,8 @@
 //! can supply `DataFacts` to prune that union for one asserted snapshot.
 //! The emitter restores all answer columns before applying branch modifiers.
 //! The optional `ql-consistency` checker reuses PerfectRef on boolean violation
-//! queries. It must run separately when consistency is in question.
+//! queries against one shared index. Each query has its own [`MAX_REWRITING_CQS`]
+//! limit. A violation can still prove inconsistency when another check exceeds it.
 
 #[cfg(feature = "ql-consistency")]
 mod consistency;
@@ -28,7 +29,9 @@ mod treewitness;
 pub use consistency::{
     check_consistency, check_consistency_with, QlConsistency, QlConsistencyGap, QlViolation,
 };
-pub use cq::{as_conjunctive_query, as_ucq, ConjunctiveQuery, CqError, Ucq, ValuesBlock};
+pub use cq::{
+    as_conjunctive_query, as_ucq, ConjunctiveQuery, CqError, Ucq, ValuesBlock, MAX_REWRITING_CQS,
+};
 pub use dllite::{Basic, ConceptInclusion, NegativeInclusion, Role, TBox};
 #[cfg(feature = "experimental")]
 pub use prune::DataFacts;
@@ -74,6 +77,8 @@ pub struct RewriteReport {
 /// inconsistent graph entails every tuple.
 ///
 /// The [gate](as_ucq) rejects unsupported queries with [`CqError::OutOfScope`].
+/// All rewriting entry points return [`CqError::TooLarge`] if saturation would
+/// exceed [`MAX_REWRITING_CQS`] across the query, before minimisation or pruning.
 /// Each branch can have its own fully bound VALUES and stable FILTERs over projected
 /// variables. Reduction may bind two columns to the same term or to a constant.
 /// The emitter restores the original bindings before applying those modifiers and
@@ -104,7 +109,13 @@ pub struct RewriteReport {
 /// ```
 #[cfg(feature = "experimental")]
 pub fn rewrite(query: &Query, tbox: &[oxrdf::Triple]) -> Result<Rewritten, CqError> {
-    rewrite_ucq(query, as_ucq(query)?, &TBox::extract(tbox), Mode::Baseline)
+    rewrite_ucq(
+        query,
+        as_ucq(query)?,
+        &TBox::extract(tbox),
+        Mode::Baseline,
+        MAX_REWRITING_CQS,
+    )
 }
 
 /// As [`rewrite`], with bounded containment minimisation after saturation.
@@ -138,6 +149,7 @@ pub fn rewrite_production(query: &Query, tbox: &[oxrdf::Triple]) -> Result<Rewri
         as_ucq(query)?,
         &TBox::extract(tbox),
         Mode::Production,
+        MAX_REWRITING_CQS,
     )
 }
 
@@ -159,6 +171,7 @@ pub fn rewrite_with_data(
         as_ucq(query)?,
         tbox,
         Mode::Data(prune::Pruner::new(data)),
+        MAX_REWRITING_CQS,
     )
 }
 
@@ -175,33 +188,31 @@ fn rewrite_ucq(
     ucq: Ucq,
     tbox: &TBox,
     mut mode: Mode<'_>,
+    limit: usize,
 ) -> Result<Rewritten, CqError> {
     let mut report = RewriteReport {
         skipped_axioms: tbox.skipped,
         ..RewriteReport::default()
     };
-    // Cross-branch containment is valid only for interchangeable modifiers.
-    let separate = ucq
-        .branches
-        .iter()
-        .any(|b| !b.filter_exprs.is_empty() || !b.values_blocks.is_empty());
-    let group_size = if separate { 1 } else { ucq.branches.len() };
-    let mut groups = Vec::new();
-    for group in ucq.branches.chunks(group_size) {
-        let mut disjuncts = Vec::new();
-        for branch in group {
-            let (atoms, answer) = emit::cq_to_atoms(branch)?;
-            // An inverse path can put a literal constant in subject position.
-            if atoms
-                .iter()
-                .any(|a| matches!(a.subject(), perfectref::Term::Lit(_)))
-            {
-                continue;
-            }
-            disjuncts.extend(perfectref::perfect_ref(atoms, answer, tbox));
+    // Only identical modifiers let two branches share saturation and containment.
+    let mut seeds: Vec<(&ConjunctiveQuery, Vec<perfectref::Cq>)> = Vec::new();
+    for branch in &ucq.branches {
+        let Some(start) = emit::cq_to_atoms(branch)? else {
+            continue;
+        };
+        if let Some((_, starts)) = seeds.iter_mut().find(|(b, _)| {
+            b.filter_exprs == branch.filter_exprs && b.values_blocks == branch.values_blocks
+        }) {
+            starts.push(start);
+        } else {
+            seeds.push((branch, vec![start]));
         }
+    }
+    let mut groups = Vec::new();
+    for (branch, starts) in seeds {
+        let mut disjuncts =
+            perfectref::perfect_ref(starts, tbox, limit - report.disjuncts_before_minimisation)?;
         disjuncts.sort_unstable();
-        disjuncts.dedup();
         report.disjuncts_before_minimisation += disjuncts.len();
         if !matches!(mode, Mode::Baseline) {
             disjuncts = minimise::minimise_ucq(disjuncts);
@@ -210,7 +221,7 @@ fn rewrite_ucq(
             pruner.prune(&mut disjuncts, tbox, &mut report);
         }
         report.disjuncts += disjuncts.len();
-        groups.push((disjuncts, &group[0]));
+        groups.push((disjuncts, branch));
     }
     let body = emit::ucq_to_pattern_per_branch(groups);
     Ok(Rewritten {
@@ -260,6 +271,27 @@ mod tests {
 
     const RDFS_SUB: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
     const TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+
+    #[test]
+    fn saturation_counts_distinct_cqs_across_the_whole_query_before_pruning() {
+        let schema = TBox::extract(&tbox(&[&format!("<urn:A> <{RDFS_SUB}> <urn:B> .")]));
+        let run = |body: &str, limit| {
+            let query = q(&format!("SELECT ?x {{ {body} }}"));
+            rewrite_ucq(
+                &query,
+                as_ucq(&query).unwrap(),
+                &schema,
+                Mode::Production,
+                limit,
+            )
+        };
+        let overlap = "{ ?x a <urn:B> } UNION { ?x a <urn:A> }";
+        assert_eq!(run(overlap, 2).unwrap().report.disjuncts, 2);
+        assert_eq!(run("?x a <urn:B>", 1).unwrap_err(), CqError::TooLarge);
+        let separate = "{ ?x a <urn:B> } UNION { ?x a <urn:A> FILTER(isIRI(?x)) }";
+        assert_eq!(run(separate, 2).unwrap_err(), CqError::TooLarge);
+        assert_eq!(run(separate, 3).unwrap().report.disjuncts, 3);
+    }
 
     #[test]
     fn subclass_doubles_the_ucq() {

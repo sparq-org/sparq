@@ -132,6 +132,10 @@ The CLI checks consistency, prunes against the asserted indexes and runs the rew
 query on the unchanged graph. `--reason ql` may also follow the query. Use `--count`
 for the solution count and timing. The rewrite and pruning counts go to stderr.
 
+- Use `?x a owl:Thing` only when a different class or role atom in the same branch
+  already uses `?x` as an individual. Literal bindings are excluded.
+- A rewriting exceeding 100,000 distinct CQs exits 2 with no partial results.
+  Each consistency query gets its own limit. Exceeding it leaves that axiom undecided.
 - A violated axiom is named on stderr and exits 1. Every answer would follow.
 - An unknown verdict gives one note with `skipped_axioms`, `unrecognised_schema` and
   `consistency_uncaptured`. Answers use the captured fragment and may be incomplete.

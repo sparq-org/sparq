@@ -34,6 +34,9 @@
 //     of equality filters over answer variables. B3's argument applies verbatim. FAIL-CLOSED:
 //     UNDEF cells or non-distinguished variables → rejected.
 //
+// The gate removes owl:Thing only when the same individual occurs in a
+// remaining atom of the branch. Its subject restriction survives removal.
+//
 // B6. Schema predicates query the ontology itself, outside ABox rewriting. Annotation
 //     predicates (rdfs:label/comment/seeAlso/isDefinedBy) remain ordinary role atoms.
 //
@@ -71,19 +74,27 @@ use spargebra::term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern, 
 use spargebra::Query;
 use std::collections::HashSet;
 
-/// Why a query is not a conjunctive query the QL rewriter may soundly handle. Carries a
-/// human-readable reason naming the offending construct, so a caller (or the conformance
-/// harness) can surface an honest `OutOfScope(reason)` rather than a misleading wrong answer.
+/// Maximum number of distinct CQs in one saturation, across all query branches
+/// and before minimisation or data pruning. Each violation query has its own limit.
+pub const MAX_REWRITING_CQS: usize = 100_000;
+
+/// Why the gate or saturation could not produce a complete rewriting.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CqError {
     /// The query is outside the conjunctive-query fragment the rewriter is sound for. The
     /// string names the disqualifying construct (e.g. `"OPTIONAL (LeftJoin)"`).
     OutOfScope(String),
+    /// Saturation would exceed [`MAX_REWRITING_CQS`].
+    TooLarge,
 }
 
 impl std::fmt::Display for CqError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            CqError::TooLarge => write!(
+                f,
+                "QL rewriting exceeds the limit of {MAX_REWRITING_CQS} distinct CQs"
+            ),
             // Positional `format!` arg (NOT `{reason}`) — avoids the CodeQL
             // rust/unused-variable false positive flagged in the shared contract.
             CqError::OutOfScope(reason) => write!(f, "query out of QL rewriting scope: {}", reason),
@@ -109,6 +120,8 @@ pub struct ConjunctiveQuery {
     pub distinguished: Vec<Variable>,
     /// The body: a conjunction of triple patterns.
     pub atoms: Vec<TriplePattern>,
+    /// Subjects of redundant owl:Thing atoms still have to be resources.
+    pub thing_subjects: Vec<TermPattern>,
     /// Whether the input requested duplicate elimination. QL answers always form a set.
     pub distinct: bool,
     /// Whether the original query was an ASK (boolean CQ — `distinguished` is then empty).
@@ -505,6 +518,29 @@ fn parse_cq_body(
         return Err(CqError::OutOfScope("empty query body (no triple patterns)".into()));
     }
 
+    // An existential witness can satisfy Thing without an asserted type triple.
+    let mut thing_subjects = Vec::new();
+    let is_type = |tp: &TriplePattern| matches!(&tp.predicate, NamedNodePattern::NamedNode(p) if *p == oxrdf::vocab::rdf::TYPE);
+    const THING: &str = "http://www.w3.org/2002/07/owl#Thing";
+    atoms.retain(|tp| {
+        if is_type(tp) && matches!(&tp.object, TermPattern::NamedNode(c) if c.as_str() == THING) {
+            thing_subjects.push(tp.subject.clone());
+            false
+        } else {
+            true
+        }
+    });
+    for term in &thing_subjects {
+        if !atoms
+            .iter()
+            .any(|tp| &tp.subject == term || (!is_type(tp) && &tp.object == term))
+        {
+            return Err(CqError::OutOfScope(
+                "owl:Thing requires another atom on the same term in this branch because individuals are not enumerated".into(),
+            ));
+        }
+    }
+
     // B1 uniform-arity check: every projected variable must appear in this branch.
     // An ASK has no projection, so the check is vacuous.
     if !ask {
@@ -524,6 +560,7 @@ fn parse_cq_body(
     Ok(ConjunctiveQuery {
         distinguished: top_distinguished.to_vec(),
         atoms,
+        thing_subjects,
         distinct,
         ask,
         filter_exprs,
@@ -816,18 +853,42 @@ mod tests {
     fn rejects(q: &str) -> String {
         match as_conjunctive_query(&parse(q)) {
             Err(CqError::OutOfScope(r)) => r,
-            Ok(_) => panic!("expected OutOfScope rejection for: {}", q),
+            _ => panic!("expected OutOfScope rejection for: {}", q),
         }
     }
 
     fn rejects_ucq(q: &str) -> String {
         match as_ucq(&parse(q)) {
             Err(CqError::OutOfScope(r)) => r,
-            Ok(_) => panic!("expected UCQ OutOfScope rejection for: {}", q),
+            _ => panic!("expected UCQ OutOfScope rejection for: {}", q),
         }
     }
 
     const PRE: &str = "PREFIX : <http://ex/> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>";
+
+    #[test]
+    fn thing_requires_an_individual_in_the_same_branch() {
+        let prefix = format!("{PRE} PREFIX owl: <http://www.w3.org/2002/07/owl#>");
+        for body in [
+            "?x a owl:Thing",
+            "?x a owl:Thing, owl:Thing VALUES ?x { :a }",
+            "{ ?x a :A } UNION { ?x a owl:Thing }",
+            "?x a :A . :b a owl:Thing",
+        ] {
+            let q = parse(&format!("{prefix} SELECT ?x {{ {body} }}"));
+            let err = as_ucq(&q).unwrap_err();
+            assert!(
+                matches!(&err, CqError::OutOfScope(r) if r.contains("individuals are not enumerated"))
+            );
+            assert_eq!(as_conjunctive_query(&q).unwrap_err(), err);
+            #[cfg(feature = "experimental")]
+            assert_eq!(crate::rewrite_production(&q, &[]).unwrap_err(), err);
+        }
+        let q = parse(&format!("{prefix} SELECT ?x {{ ?x a owl:Thing, :A }}"));
+        let cq = as_conjunctive_query(&q).unwrap();
+        assert_eq!(cq.atoms.len(), 1);
+        assert_eq!(as_ucq(&q).unwrap().branches, [cq]);
+    }
 
     // ---- existing acceptance cases (must not regress) ----
 
@@ -962,7 +1023,7 @@ mod tests {
             Err(CqError::OutOfScope(r)) => {
                 assert!(r.contains("UCQ") || r.contains("UNION"), "expected UCQ rejection, got: {}", r);
             }
-            Ok(_) => panic!("as_conjunctive_query must reject a multi-branch UCQ"),
+            _ => panic!("as_conjunctive_query must reject a multi-branch UCQ"),
         }
     }
 
