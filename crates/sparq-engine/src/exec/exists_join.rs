@@ -62,6 +62,7 @@ pub(super) fn try_filter(
         // than an evaluation per solution would.
         || budget::working_set_limited()
         || budget::evaluation_capacity_active()
+        || budget::canonical_answers()
         || !all_expr(expr, &mut Repeatable)
     {
         return Ok(false);

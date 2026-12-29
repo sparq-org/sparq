@@ -2296,29 +2296,29 @@ criteria = "safe-to-deploy"
 notes = "Guest wrapper for the zkVM big-integer accelerator, used without default features by the zkVM guest backend of opt-in, unpublished sparq-zkrdf in the authenticated RDF and MPC input guests of the detached evaluator. The Rust source was read for this entry: unsafe code is limited to accelerator system calls with fixed-size buffers, and there is no build script, network, file or process access. The bundled accelerator programs (.blob files) are opaque and were not reviewed. They set the constraints on prover-supplied results and sit in the soundness boundary. Not an audit. No matching imported audit."
 
 [[exemptions.risc0-binfmt]]
-version = "3.0.5"
-criteria = "safe-to-deploy"
-notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 d836c6ad82f4ced7c61d5feedf905a17780312e393aa681d29cc0bbc5131672b. ELF/image parsing, encoding and image identity calculations affect what code a receipt authenticates. Build/source audits and prebuilt method artifact provenance must remain separate. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
-
-[[exemptions.risc0-build]]
 version = "3.0.6"
 criteria = "safe-to-deploy"
-notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 bd8216cdd9f573808a94769767480b06ad1e74ae60841c9582fdf51b8e29ba53. Cargo/toolchain discovery, subprocess/build behavior and artifact generation are trusted build inputs. Removed unused dirs and kernel defaults are separate local patches; this entry covers only the exact upstream audit gap. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+notes = "RISC Zero SDK 3.2.0 dependency of the detached evaluator and its guests, replacing the exempted 3.0.5 under the same policy. The Rust source is unchanged from 3.0.5; only manifests differ. This is not a recorded audit. Registry archive SHA256 6b93e36f8e78ea163b0f69c84a2f858ba1c1be27676c2f8c44fda463cac353d1. No matching imported audit."
+
+[[exemptions.risc0-build]]
+version = "3.0.8"
+criteria = "safe-to-deploy"
+notes = "RISC Zero SDK 3.2.0 dependency of the detached evaluator and its guests, replacing the exempted 3.0.6 under the same policy. Used through the vendored copy in vendor/zk-sdk, whose patch was carried over and replayed against this archive. This is not a recorded audit. Registry archive SHA256 b784da63f264258c697bbeb46119a5a9f4910e60bd63f6ecc37d5a0fc6a313b1. No matching imported audit."
 
 [[exemptions.risc0-circuit-keccak]]
-version = "4.0.6"
+version = "4.2.0"
 criteria = "safe-to-deploy"
-notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 7c731e12429eb4457e1ddc69c56ee7343a1e10b86e4aa55bc8f4d2b13734abb9. Circuit definitions and build-time generated kernels influence proof semantics. Source archive review, native downloaded kernel provenance and external r0vm binary trust are separate obligations. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+notes = "RISC Zero SDK 3.2.0 dependency of the detached evaluator and its guests, replacing the exempted 4.0.6 under the same policy. The source difference was read. This is not a recorded audit. Registry archive SHA256 a440e2f46c4aaa8cc88257854548e575651a698aa0a6483d608973478ab90d3e. No matching imported audit."
 
 [[exemptions.risc0-circuit-recursion]]
-version = "4.0.5"
+version = "4.2.0"
 criteria = "safe-to-deploy"
-notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 40dd640122abcc67d4d4e4f055c68cbc3ad2efb8589c65c2b23d354632971b60. Recursive circuit/receipt compression code and source-pinned recursion artifacts are security-critical. Keep reviewed ZIP integrity and actual backend evidence separate from a crate audit or ZK assurance claim. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+notes = "RISC Zero SDK 3.2.0 dependency of the detached evaluator and its guests, replacing the exempted 4.0.5 under the same policy. The source difference was read except for the generated circuit code and control identifiers. The build script that downloaded the recursion programs is gone; they are now separate crates of the prover feature, which the locked graphs do not select. This is not a recorded audit. Registry archive SHA256 251c24206d03ed241cf81c07e270801af13b36451342fbd8d18bd33ca3481f15. No matching imported audit."
 
 [[exemptions.risc0-circuit-rv32im]]
-version = "4.0.5"
+version = "4.2.0"
 criteria = "safe-to-deploy"
-notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 cb11231aa4b74bcc0c8d16597893fbd7ea6f6a9ebbc35e16bfd06b467c7ee104. Instruction/circuit constraints sit in the proof-system trust boundary. Resolved features do not certify every HAL or establish complete upstream soundness/zero-knowledge assurance. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+notes = "RISC Zero SDK 3.2.0 dependency of the detached evaluator and its guests, replacing the exempted 4.0.5 under the same policy. The source difference was read except for the generated circuit code. This is not a recorded audit. Registry archive SHA256 d0050eb6efd3ddb4ddbfbc115e791d9aa22490a4182198a269992e80a651ecd4. No matching imported audit."
 
 [[exemptions.risc0-core]]
 version = "3.0.2"
@@ -2326,9 +2326,9 @@ criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 d6eb2d2b2c6cac0e43cbb2202daacee1a2f24d0dfa03fd08887a11dc6defdcc1. Shared proof-system primitives and word/field representations carry cross-crate invariants; upstream source review remains distinct from application relation tests. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
 
 [[exemptions.risc0-groth16]]
-version = "3.0.5"
+version = "3.0.7"
 criteria = "safe-to-deploy"
-notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 b0ca702ea7d0162766defe7ed6a79bda4a747ad9e2684000a6edd14df0a6d1f3. Groth16 receipt parsing/verifying and representation conversion are present in the resolved SDK closure. Succinct-only public admission does not justify deleting all-target review obligations or claiming all receipt modes tested. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+notes = "RISC Zero SDK 3.2.0 dependency of the detached evaluator and its guests, replacing the exempted 3.0.5 under the same policy. The source difference was read. This is not a recorded audit. Registry archive SHA256 b1086fd13cb9721108f2063f07d8e05dc1db5be927acf7958edf4f117d4f8e34. No matching imported audit."
 
 [[exemptions.risc0-zkos-v1compat]]
 version = "2.2.3"
@@ -2336,14 +2336,14 @@ criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 b8b0b598ba7946354b10ca5c56e382de801e6c7fce9fccad0396ec436bc5072b. The selected library embeds exact unchanged ELF bytes. Manifest edge removal does not remove code already compiled into that ELF or fix its security properties; the identical upstream/candidate binary E0004 limitation remains documented. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
 
 [[exemptions.risc0-zkp]]
-version = "3.0.5"
-criteria = "safe-to-deploy"
-notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 21c0c921e5e2d44197940d387a45e29c6165e318b5a168fdfdbd50f50ba03678. Proof-system core, hashing, field operations and build configuration require specialist source review. Scope-specific upstream audits may exist; this exact accepted cargo-vet criterion remains uncovered. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
-
-[[exemptions.risc0-zkvm]]
 version = "3.0.6"
 criteria = "safe-to-deploy"
-notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 a5d4f24ec767f71a1663a4d24cf9d02b6bfee44c64647cae677227817051007a. Receipt verification, guest APIs and client/prover selection define trust boundaries. Sparq uses explicit ExternalProver and rejects fake receipts; upstream and local feature-edge changes require separate reviews, and no full cryptographic assurance follows here. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+notes = "RISC Zero SDK 3.2.0 dependency of the detached evaluator and its guests, replacing the exempted 3.0.5 under the same policy. The source difference was read. This is not a recorded audit. Registry archive SHA256 34b077406ce8fcf21a28052958936aa8c8653cd7b00df59a62574811e39bd3ce. No matching imported audit."
+
+[[exemptions.risc0-zkvm]]
+version = "3.2.0"
+criteria = "safe-to-deploy"
+notes = "RISC Zero SDK 3.2.0 dependency of the detached evaluator and its guests, replacing the exempted 3.0.6 under the same policy. The source difference was read. Used through the vendored copy in vendor/zk-sdk, whose patch was carried over and replayed against this archive. This is not a recorded audit. Registry archive SHA256 4be6cce26f6f4b2513dcfb3a682a56d2104fc184e161ba56680dce11476facb9. No matching imported audit."
 
 [[exemptions.risc0-zkvm-platform]]
 version = "2.2.3"
@@ -2452,9 +2452,9 @@ criteria = "safe-to-deploy"
 notes = "ECMAScript number formatting used by the JSON-LD parser in the detached evaluator and its authenticated RDF and MPC input guests. The source difference from the exempted 1.0.2 was read for this entry: a corrected buffer index when to_fixed rounds up through every digit, leading zeros in to_fixed for small numbers, unsigned cursor indices, one removed dead statement in the 32-bit path, and pointer arithmetic rewritten without a change of meaning. No build script or new dependency. The 1.0.2 baseline stays exempted, so this is not a full audit. No matching imported audit."
 
 [[exemptions.rzup]]
-version = "0.5.2"
+version = "0.6.1"
 criteria = "safe-to-deploy"
-notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 96909a7ea8fdf7e18da727d7facbc43eea8a4f77635e7ec75a69794dede16fb6. The active feature-free discovery surface reads toolchain/configuration state. Install/publish signatures are separated by the reviewed local patch, but installed binary trust, path selection and upstream source coverage remain separate obligations. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+notes = "RISC Zero SDK 3.2.0 dependency of the detached evaluator and its guests, replacing the exempted 0.5.2 under the same policy. Used through the vendored copy in vendor/zk-sdk, whose patch was carried over by hand and replayed against this archive. This is not a recorded audit. Registry archive SHA256 01f82c8e0b93a6f1fc3be9b5668bbd8a39d73435514ee1fffbe2ae1332cd1e5e. No matching imported audit."
 
 [[exemptions.same-file]]
 version = "1.0.6"
