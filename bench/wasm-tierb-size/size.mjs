@@ -16,6 +16,7 @@ const OUT = path.resolve(process.argv[2] ?? path.join(HERE, "envelope.json"));
 const BUNDLES = [
   ["sparq-rsp-wasm", "sparq_rsp_wasm_bg.wasm"],
   ["sparq-text-wasm", "sparq_text_wasm_bg.wasm"],
+  ["sparq-fedplan-wasm", "sparq_fedplan_wasm_bg.wasm"],
   ["sparq-reason-wasm", "sparq_reason_wasm_bg.wasm"],
   ["sparq-shacl-wasm", "sparq_shacl_wasm_bg.wasm"],
 ];

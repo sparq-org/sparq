@@ -1,0 +1,338 @@
+{
+  "request": {
+    "sources": [
+      {
+        "id": "https://social.example/sparql",
+        "totalTriples": 50000,
+        "predicates": [
+          {
+            "predicate": "http://xmlns.com/foaf/0.1/name",
+            "triples": 2000,
+            "distinctSubjects": 2000,
+            "distinctObjects": 1970
+          },
+          {
+            "predicate": "http://xmlns.com/foaf/0.1/knows",
+            "triples": 8000,
+            "distinctSubjects": 800,
+            "distinctObjects": 1800
+          }
+        ],
+        "characteristicSets": [
+          {
+            "subjects": 800,
+            "predicates": [
+              {
+                "predicate": "http://xmlns.com/foaf/0.1/name",
+                "avgMultiplicity": 1
+              },
+              {
+                "predicate": "http://xmlns.com/foaf/0.1/knows",
+                "avgMultiplicity": 10
+              }
+            ]
+          },
+          {
+            "subjects": 1200,
+            "predicates": [
+              {
+                "predicate": "http://xmlns.com/foaf/0.1/name",
+                "avgMultiplicity": 1
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "https://pubs.example/sparql",
+        "totalTriples": 90000,
+        "predicates": [
+          {
+            "predicate": "http://purl.org/dc/terms/creator",
+            "triples": 12000,
+            "distinctSubjects": 9000,
+            "distinctObjects": 3000
+          },
+          {
+            "predicate": "http://xmlns.com/foaf/0.1/name",
+            "triples": 900,
+            "distinctSubjects": 900,
+            "distinctObjects": 890
+          }
+        ],
+        "characteristicSets": []
+      },
+      {
+        "id": "https://geo.example/sparql",
+        "totalTriples": 30000,
+        "predicates": [
+          {
+            "predicate": "http://www.w3.org/2003/01/geo/wgs84_pos#lat",
+            "triples": 15000,
+            "distinctSubjects": 15000,
+            "distinctObjects": 14000
+          },
+          {
+            "predicate": "http://www.w3.org/2003/01/geo/wgs84_pos#long",
+            "triples": 15000,
+            "distinctSubjects": 15000,
+            "distinctObjects": 14000
+          }
+        ],
+        "characteristicSets": []
+      }
+    ],
+    "patterns": [
+      [
+        "?paper",
+        "<http://purl.org/dc/terms/creator>",
+        "?author"
+      ],
+      [
+        "?author",
+        "<http://xmlns.com/foaf/0.1/name>",
+        "?name"
+      ],
+      [
+        "?author",
+        "<http://xmlns.com/foaf/0.1/knows>",
+        "?friend"
+      ]
+    ]
+  },
+  "scenarios": [
+    {
+      "id": "default",
+      "options": {},
+      "response": {
+        "selection": [
+          {
+            "pattern": 0,
+            "retained": [
+              {
+                "source": 1,
+                "estimatedCardinality": 12000
+              }
+            ],
+            "pruned": [
+              0,
+              2
+            ],
+            "total": 12000
+          },
+          {
+            "pattern": 1,
+            "retained": [
+              {
+                "source": 0,
+                "estimatedCardinality": 2000
+              },
+              {
+                "source": 1,
+                "estimatedCardinality": 900
+              }
+            ],
+            "pruned": [
+              2
+            ],
+            "total": 2900
+          },
+          {
+            "pattern": 2,
+            "retained": [
+              {
+                "source": 0,
+                "estimatedCardinality": 8000
+              }
+            ],
+            "pruned": [
+              1,
+              2
+            ],
+            "total": 8000
+          }
+        ],
+        "plan": {
+          "joinOrder": [
+            1,
+            0,
+            2
+          ],
+          "steps": [
+            {
+              "right": 0,
+              "algo": "Bind",
+              "cardinality": 2900,
+              "cost": 5800
+            },
+            {
+              "right": 2,
+              "algo": "Bind",
+              "cardinality": 8000,
+              "cost": 10900
+            }
+          ],
+          "totalCost": 16700,
+          "rootCardinality": 8000
+        }
+      }
+    },
+    {
+      "id": "pricier-round-trips",
+      "options": {
+        "requestCost": 2
+      },
+      "response": {
+        "selection": [
+          {
+            "pattern": 0,
+            "retained": [
+              {
+                "source": 1,
+                "estimatedCardinality": 12000
+              }
+            ],
+            "pruned": [
+              0,
+              2
+            ],
+            "total": 12000
+          },
+          {
+            "pattern": 1,
+            "retained": [
+              {
+                "source": 0,
+                "estimatedCardinality": 2000
+              },
+              {
+                "source": 1,
+                "estimatedCardinality": 900
+              }
+            ],
+            "pruned": [
+              2
+            ],
+            "total": 2900
+          },
+          {
+            "pattern": 2,
+            "retained": [
+              {
+                "source": 0,
+                "estimatedCardinality": 8000
+              }
+            ],
+            "pruned": [
+              1,
+              2
+            ],
+            "total": 8000
+          }
+        ],
+        "plan": {
+          "joinOrder": [
+            1,
+            0,
+            2
+          ],
+          "steps": [
+            {
+              "right": 0,
+              "algo": "Bind",
+              "cardinality": 2900,
+              "cost": 8700
+            },
+            {
+              "right": 2,
+              "algo": "Hash",
+              "cardinality": 8000,
+              "cost": 10900
+            }
+          ],
+          "totalCost": 19600,
+          "rootCardinality": 8000
+        }
+      }
+    },
+    {
+      "id": "bounded-memory",
+      "options": {
+        "requestCost": 2,
+        "streamThreshold": 10000
+      },
+      "response": {
+        "selection": [
+          {
+            "pattern": 0,
+            "retained": [
+              {
+                "source": 1,
+                "estimatedCardinality": 12000
+              }
+            ],
+            "pruned": [
+              0,
+              2
+            ],
+            "total": 12000
+          },
+          {
+            "pattern": 1,
+            "retained": [
+              {
+                "source": 0,
+                "estimatedCardinality": 2000
+              },
+              {
+                "source": 1,
+                "estimatedCardinality": 900
+              }
+            ],
+            "pruned": [
+              2
+            ],
+            "total": 2900
+          },
+          {
+            "pattern": 2,
+            "retained": [
+              {
+                "source": 0,
+                "estimatedCardinality": 8000
+              }
+            ],
+            "pruned": [
+              1,
+              2
+            ],
+            "total": 8000
+          }
+        ],
+        "plan": {
+          "joinOrder": [
+            1,
+            0,
+            2
+          ],
+          "steps": [
+            {
+              "right": 0,
+              "algo": "Bind",
+              "cardinality": 2900,
+              "cost": 8700
+            },
+            {
+              "right": 2,
+              "algo": "Streaming",
+              "cardinality": 8000,
+              "cost": 10900
+            }
+          ],
+          "totalCost": 19600,
+          "rootCardinality": 8000
+        }
+      }
+    }
+  ]
+}

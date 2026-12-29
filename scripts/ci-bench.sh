@@ -770,7 +770,7 @@ fi
 # build+run (release compile of bench_text + N=100000 corpus) OFF the per-PR path — we gate this
 # hook to the MAIN tier: it runs on push-to-main (GITHUB_REF=refs/heads/main) and on a LOCAL run
 # (GITHUB_REF unset, so devs/`bench/fts/run.sh` still work), but is SKIPPED on the PR tier. The
-# deterministic correctness gate therefore runs once per merge to main (alongside the other
+# deterministic correctness gate therefore runs on main after merges (alongside the other
 # example-building suites), not on every PR build. run.sh is the self-asserting entry point: it
 # runs bench_text on the pinned N=100000/seed=0 corpus and asserts each workload's hit count +
 # the integer index bytes-per-doc vs expected.tsv internally (exit 1 on any drift), failing the
@@ -873,7 +873,7 @@ fi
 # LUBM/SHACL hooks get for free — and keep the example build off per-PR CI — we PIN this hook to the
 # MAIN/local tier: it runs on push-to-main (GITHUB_REF=refs/heads/main) and on a LOCAL run
 # (GITHUB_REF unset, so devs/bench/rsp/run.sh still work), but is SKIPPED on the PR tier. The
-# DETERMINISTIC per-window row-count gate therefore runs once per merge to main. run.sh asserts every
+# DETERMINISTIC per-window row-count gate therefore runs on main after merges. run.sh asserts every
 # `rsp_*_rows` vs expected.tsv internally (exit 1 on drift), failing the whole ci-bench run on a
 # regression exactly like LUBM/FTS. We harvest run.sh's `<metric>\t<value>\t<unit>` stdout:
 # `*_rows` are DETERMINISTIC per-window counts (emitted for the dashboard's RSP-QL card; correctness
@@ -914,7 +914,7 @@ fi
 # LUBM/SHACL hooks get for free and keep the example build off per-PR CI — we PIN this hook to the
 # MAIN/local tier: it runs on push-to-main (GITHUB_REF=refs/heads/main) and on a LOCAL run
 # (GITHUB_REF unset, so dev `bench/hdt/run.sh` still works), but is SKIPPED on the PR tier. The
-# DETERMINISTIC load-and-decode count gate therefore runs once per merge to main. run.sh asserts
+# DETERMINISTIC load-and-decode count gate therefore runs on main after merges. run.sh asserts
 # every `count`-unit metric vs expected.tsv internally (exit 1 on drift), failing the whole ci-bench
 # run on a regression exactly like LUBM/FTS/RSP. We harvest run.sh's `<metric>\t<value>\t<unit>`
 # stdout: the `snikmeta_*` counts are DETERMINISTIC (emitted for the dashboard's HDT card; correctness
