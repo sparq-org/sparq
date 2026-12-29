@@ -2,7 +2,9 @@ name: Exact evaluator toolchain setup
 description: Install the pinned toolchains and restore the evaluator build cache.
 inputs:
   cache-key:
-    description: Cache key for this evaluator job.
+    description: >-
+      Cache key for this evaluator job. The number appended below is raised when build
+      settings that the cache action does not hash, such as Cargo profiles, change.
     required: true
   clippy:
     description: Install the pinned host compiler's Clippy component.
@@ -42,6 +44,6 @@ runs:
 
     - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
       with:
-        key: ${{ inputs.cache-key }}
+        key: ${{ inputs.cache-key }}-2
         workspaces: zk/sparql-evaluator
         save-if: ${{ github.ref == 'refs/heads/main' }}

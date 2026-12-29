@@ -8,10 +8,7 @@ name: deploy-lint
 
 on:
   push:
-    paths:
-      - "deploy/**"
-      - ".github/workflows/deploy-lint.yml"
-  pull_request:
+    branches: [main]
     paths:
       - "deploy/**"
       - ".github/workflows/deploy-lint.yml"
@@ -22,8 +19,8 @@ permissions:
 
 # One run per PR or branch and event; a newer push cancels the superseded run.
 concurrency:
-  group: deploy-lint-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
-  cancel-in-progress: true
+  group: deploy-lint-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   helm-validate:

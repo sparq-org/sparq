@@ -1,0 +1,8 @@
+{
+  "name": "sparq-js-sbom-tool",
+  "private": true,
+  "description": "Locks the CycloneDX generator that scripts/gen-js-sbom.sh runs.",
+  "dependencies": {
+    "@cyclonedx/cyclonedx-npm": "5.0.0"
+  }
+}
