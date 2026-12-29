@@ -351,8 +351,13 @@ assert!(matches!(refused, Err(MpcError::NoBackendSatisfies { .. })));
 
 ### 5b. A private join and sum with three separate programs (`three_party`)
 
-Give each fact row to exactly one holder. A row shared by two holders counts twice.
-Several holders may have the same register key. `Weight::Once` counts a matching fact row once. `Weight::Pairs` adds the matching amounts.
+The three-party engine assumes semi-honest participants and at most one corrupt computing party. Use private authenticated links. A stop is visible. The parties open totals and group presence, or just threshold bits. They do not open matches or duplicate flags.
+By default a row at two holders counts twice. Set `Query::distinct` for one copy per identity. Append one `JoinKey` after the join keys of every `FactRow`. Equal identities must have the same keys, group and value. Each holder rejects local repeats. With two or more fact holders, the plan adds a final `Weight::Absent` register of identities. Each holder keeps the contribution if no earlier holder has that identity. The last holder sends no identity store. With one holder only the local check runs.
+`Weight::Once` counts a fact row once for any match. `Weight::Absent` counts it once for no match. Both ignore amounts. `Weight::Pairs` adds the matching amounts. Use `register absent LIMITS…` and the optional line `distinct facts` in a plan. For that line add the identity column before the group and value in `fact.tsv`. The derived register takes no file or `HolderRows::registers` entry.
+
+For SPARQL use a separate named graph per holder graph. Try a GRAPH or a SELECT DISTINCT fact block. The planner tries GRAPH blocks first. DISTINCT selects from one GRAPH or one merged triple. Its identity includes every returned variable, unbound positions and the holder number for blank nodes. Join keys must be bound IRIs or literals.
+Use top-level `FILTER EXISTS` or `FILTER NOT EXISTS` on one GRAPH or merged triple. Share variables only with the fact table. Each branch must bind them. Use triples, paths, joins, unions and locally bound filters inside the GRAPH. Avoid unanchored zero-length paths on shared endpoints. `MINUS` needs the fact block to its left. Share at least one key and only fact keys with that side. A variable shared only with later blocks is refused.
+A deterministic FILTER conjunct can use variables visible in one input block. The fact block gets first choice. `SumQuery::has_outer_filter()` includes EXISTS. Give `Limits::register_rows` one list per explicit register in query order, including EXISTS, NOT EXISTS and MINUS. `SumQuery::table(n)` describes the registers in that order and then the fact table, including its last identity key when present.
 
 Pass identical query bytes to `SumQuery::parse`, including white space. Keep the same order of `group` terms in every limits file. `query.source(&limits)` hashes the text and those terms.
 Fix each holder's `query.rows(&graph, &limits)?` before agreeing on the run identifier. Then call `query.plan(&limits, run)?`. `share_rows` checks `HolderRows::source` before sharing.
@@ -362,12 +367,12 @@ Interpret an opened answer with `query.solutions(&plan, &answer, &limits)?`, whi
 `Plan::new` starts without a source. Use `plan.with_source(hash)` to set one and `plan.source()` to read it.
 `digest_hex(&outcome.plan)` gives the lowercase hex in hash order used by the example's JSON `plan` field. Rows supplied directly must have the same source, including `None`. The example copies the plan source for hand-written tables without checking a query.
 
-The parties test every pair except a holder against itself when the join has several register holders. For a skipped pair the holder shares a zero row on a local `Once` match. For `Pairs` it shares local totals or per-bin amounts. The parties evaluate XOR shares locally. Zero tests take three rounds including amount conversion. Individual rows use two one-round maps, then one product round for up to three joins. Groups add one marker round.
-Set `Query::layout` or `sparql::Limits::layout` to `Layout::Cheapest` by default. Multiple joins require `Layout::Rows`. One join without groups requires `Layout::Columns`. For one grouped join both work. With rows each fact holder shares one or three tables. The planner takes three when this evens out the work of the computing parties. The digest covers this number. A proof for columns can request them explicitly. Plan text and the example's limits file accept one optional `layout columns` or `layout rows` line. Omit it to choose by cost. The plan digest covers the selected layout and each bucket size.
+For explicit joins the parties skip a holder’s own register when there are several register holders. For a skipped pair the holder shares a zero row on a local `Once` or `Absent` match. For `Pairs` it shares local totals or per-bin amounts. The parties evaluate XOR shares locally. Zero tests take three rounds including amount conversion. Individual rows use two one-round maps, then one product round for up to three joins. Groups add one marker round.
+Set `Query::layout` or `sparql::Limits::layout` to `Layout::Cheapest` by default. Count the derived step as a join. A plan needs one to eight joins. Multiple joins require `Layout::Rows`. One join without groups requires `Layout::Columns`. For one grouped join both work. With rows each fact holder shares one or three tables. The planner takes three when this evens out the work of the computing parties. The digest covers this number. A proof for columns can request them explicitly. Plan text and the example's limits file accept one optional `layout columns` or `layout rows` line. Omit it to choose by cost. The plan digest covers the selected layout and each bucket size.
 `Plan::sizes()` gives `Sizes { bins, bucket, steps }` per join. Each of the `bins / bucket` buckets contains four or eight bins. `StoreKey::buckets` gives the two candidates. Only tested registers have a `(holder, step)`.
 `plan.tested(join)` lists pairs of plan numbers in fact holder order, then register holder order.
 `plan.shares_register(join, holder)` says whether that holder sends a register store and commitment for the join.
-`placement_bound(keys, bins, bucket)` and `store_bound(keys, buckets, bucket, step, fact_tables)` return base-two logarithms. Count the fact tables tested against that register. Keep `Opening::placement` private. The opening of a fact table lists its sorted distinct keys and their bins for each join, including local matches with zero rows. A register opening has no placement.
+`placement_bound(keys, bins, bucket)` and `store_bound(keys, buckets, bucket, step, fact_tables)` return base-two logarithms. Count the fact tables tested against that register. Keep `Opening::placement` private. The fact opening lists its sorted keys and bins for each tested join, including local matches with zero rows. Its list for an untested step is empty. A register opening has no placement.
 Sum bins times tested pairs across joins for `MAX_TESTS` (2^31). A wrong match can affect the answer without an error.
 
 For a proof program, merge the register rows by key first. This example encodes one distinct key for a pair-counting join. The stored amounts are unpacked here.
@@ -388,10 +393,10 @@ fn register(plan: &Plan, join: usize, holder: usize, key: JoinKey, amount: u64)
 }
 ```
 
-Use `false` and zero amounts for `Weight::Once`. Check the plan limits before encoding.
+Use `false` and zero amounts for `Weight::Once` or `Weight::Absent`. Check the plan limits before encoding.
 Dependent rows and steps outside 1 through 1,024 return `None`. `encode_store` also requires the equation count (two per distinct key) to fit in `u32`. Use the same build at every party and holder. For SPARQL, generate the plan with its source line.
 The [credential-backed input proof](../../zk/sparql-evaluator/mpc-input/README.md)
-covers one join with the columns layout and plan digest `/6`.
+covers one join with the columns layout and plan digest `/6`. It excludes distinct facts, absent weights and top-level filters.
 For grouped queries set `Limits::layout` to `Layout::Columns` (`layout columns`) before planning.
 The word limits bound the number of groups. Build the statement with
 `sparq_mpc_proved_input::statement`. Pass each shared table's opening from

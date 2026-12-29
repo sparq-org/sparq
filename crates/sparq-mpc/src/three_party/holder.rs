@@ -13,7 +13,11 @@ use crate::partial::MpcError;
 
 /// The hash of a join key.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct JoinKey([u64; 4]);
+pub struct JoinKey {
+    digest: [u64; 4],
+    // Only unresolved SPARQL identities with a blank node are holder-local.
+    local: bool,
+}
 
 impl JoinKey {
     /// The key of an RDF term, written as in N-Triples.
@@ -21,7 +25,31 @@ impl JoinKey {
         let mut hash = Sha256::new();
         hash.update(b"sparq-mpc/three-party-key/1\0");
         hash.update(term.as_bytes());
-        JoinKey(words(&hash.finalize()))
+        Self {
+            digest: words(&hash.finalize()),
+            local: false,
+        }
+    }
+
+    pub(super) fn identity(terms: &str, local: bool) -> Self {
+        Self {
+            local,
+            ..Self::of_term(terms)
+        }
+    }
+
+    /// Blank-node labels from different holders have separate scopes.
+    fn scope(&mut self, holder: usize) {
+        if self.local {
+            let mut hash = Sha256::new();
+            hash.update(b"sparq-mpc/three-party-local-identity/1\0");
+            hash.update((holder as u64).to_le_bytes());
+            for word in self.digest {
+                hash.update(word.to_le_bytes());
+            }
+            self.digest = words(&hash.finalize());
+            self.local = false;
+        }
     }
 
     /// The two equations of this key, before adding its amount.
@@ -35,7 +63,7 @@ impl JoinKey {
         let mut hash = Sha512::new();
         hash.update(b"sparq-mpc/three-party-run-key/3\0");
         hash.update(run);
-        for word in [join as u64].iter().chain(&self.0) {
+        for word in [join as u64].iter().chain(&self.digest) {
             hash.update(word.to_le_bytes());
         }
         let h = hash.finalize();
@@ -113,7 +141,8 @@ pub(crate) fn place_keys(
 /// One row of the fact table.
 #[derive(Clone, PartialEq, Eq)]
 pub struct FactRow {
-    /// One key for each join, in the order of the query.
+    /// One key for each join in query order. With distinct facts, append an identity
+    /// that determines every join key, the group and the value.
     pub keys: Vec<JoinKey>,
     /// The number of the group, or 0 if the query has no groups.
     pub group: usize,
@@ -126,7 +155,7 @@ pub struct FactRow {
 pub struct RegisterRow {
     /// The join key.
     pub key: JoinKey,
-    /// How often the row counts. Not used for [`Weight::Once`].
+    /// How often the row counts for [`Weight::Pairs`]. Ignored otherwise.
     pub amount: u64,
 }
 
@@ -137,7 +166,7 @@ pub struct HolderRows {
     pub source: Option<[u8; 32]>,
     /// The holder's part of the fact table.
     pub fact: Vec<FactRow>,
-    /// The holder's part of each register table.
+    /// The holder's part of each explicit register. The holder derives the identity register.
     pub registers: Vec<Vec<RegisterRow>>,
 }
 
@@ -171,15 +200,16 @@ pub type TableCommitment = [Commitment; 3];
 /// Everything that the commitments of one table hide. Whoever has it can read the holder's rows, so
 /// it stays with the holder, who needs it to prove something about its input.
 pub struct Opening {
-    /// The number of the join. For a fact table, the number of joins plus its number among the
-    /// tables of this holder.
+    /// The zero-based step, including the identity register if present. Fact tables
+    /// follow all steps, in part order. Skipped stores keep their numbers.
     pub table: usize,
     /// The salt of each part.
     pub salts: [[u64; 4]; 3],
     /// The words of each part: its columns and reorderings in their order.
     pub parts: [Vec<u64>; 3],
     /// Private to the holder. For a fact table, its distinct keys in
-    /// increasing order and their bins, per join. Empty for register tables.
+    /// increasing order and their bins per step. An untested step has an empty
+    /// list. A register opening has no lists.
     pub placement: Vec<Vec<(JoinKey, usize)>>,
 }
 
@@ -228,9 +258,10 @@ fn refuse<T>(what: impl Into<String>) -> Result<T, MpcError> {
 /// party `i`.
 ///
 /// Refuses a different source or rows that break the plan's limits on counts, groups,
-/// values or amounts. Placement or store encoding can also fail for valid rows, with
-/// probability at most `2^-45` for each register table, and for each join of each fact table, see
-/// [`super::store_bound`] and [`super::placement_bound`]. Nothing is sent before all checks are done.
+/// values or amounts. Also refuses duplicate identities for distinct facts.
+/// Placement or store encoding can also fail for valid rows, with probability at most
+/// `2^-45` per register store and per tested step of a fact table. See [`super::store_bound`]
+/// and [`super::placement_bound`]. Nothing is sent before all checks are done.
 ///
 /// Returns one commitment triple for each register store the holder sends, then one for each of
 /// its fact tables. The parties check them and put them in the record of the run.
@@ -293,7 +324,7 @@ fn share(
             table,
             salts,
             parts: Default::default(),
-            placement: match table.checked_sub(plan.query.joins.len()) {
+            placement: match table.checked_sub(plan.steps.len()) {
                 Some(part) => std::mem::take(&mut placement[part]),
                 None => vec![],
             },
@@ -424,7 +455,7 @@ fn prepare(
     if rows.fact.len() > query.fact_rows[holder] {
         return refuse("too many rows for the fact table");
     }
-    let registers: Vec<_> = query
+    let mut registers: Vec<_> = query
         .joins
         .par_iter()
         .zip(&rows.registers)
@@ -439,6 +470,27 @@ fn prepare(
         .collect::<Vec<_>>()
         .into_iter()
         .collect::<Result<_, _>>()?;
+
+    let keys = query.joins.len() + usize::from(query.distinct);
+    if rows.fact.iter().any(|row| row.keys.len() != keys) {
+        return refuse("a fact row needs one key for each join and an identity for distinct facts");
+    }
+    let mut facts = std::borrow::Cow::Borrowed(&rows.fact);
+    if query.distinct {
+        if facts.iter().any(|r| r.keys[keys - 1].local) {
+            for row in facts.to_mut() {
+                row.keys[keys - 1].scope(holder);
+            }
+        }
+        let mut identities: Vec<_> = facts.iter().map(|row| (row.keys[keys - 1], 0)).collect();
+        identities.par_sort_unstable();
+        if identities.windows(2).any(|pair| pair[0] == pair[1]) {
+            return refuse("a holder has the same fact identity twice");
+        }
+        if plan.steps.len() > registers.len() {
+            registers.push(identities);
+        }
+    }
 
     // Both sides read the same merged registers. Keep the stores in join
     // order and put the fact tables last, regardless of which finishes first.
@@ -459,7 +511,7 @@ fn prepare(
                 .collect::<Result<Vec<_>, _>>()
         },
         || {
-            let merged = merge_facts(plan, &rows.fact)?;
+            let merged = merge_facts(plan, &facts)?;
             plan.facts_of(holder)
                 .into_par_iter()
                 .enumerate()
@@ -475,7 +527,7 @@ fn prepare(
     );
     let mut tables = stores?;
     for (part, (items, placed)) in facts?.into_iter().enumerate() {
-        tables.push((query.joins.len() + part, items));
+        tables.push((plan.steps.len() + part, items));
         placement.push(placed);
     }
     Ok(tables)
@@ -488,10 +540,10 @@ fn merge_register(weight: Weight, rows: &[RegisterRow]) -> Result<Vec<(JoinKey, 
         if matches!(weight, Weight::Pairs { max_amount } if row.amount > max_amount) {
             return refuse("a register row has an amount above the limit");
         }
-        let amount = if weight == Weight::Once {
-            0
-        } else {
+        let amount = if matches!(weight, Weight::Pairs { .. }) {
             row.amount
+        } else {
+            0
         };
         amounts.push((row.key, amount));
     }
@@ -514,7 +566,7 @@ fn prepare_register(
     amounts: &[(JoinKey, u64)],
     step: usize,
 ) -> Result<Vec<Item>, MpcError> {
-    let spec = &plan.query.joins[join];
+    let spec = &plan.steps[join];
     let buckets = plan.sizes[join].buckets();
     let keys: Vec<_> = amounts
         .par_iter()
@@ -542,9 +594,6 @@ fn prepare_register(
 fn merge_facts<'a>(plan: &Plan, rows: &'a [FactRow]) -> Result<Vec<Fact<'a>>, MpcError> {
     let query = plan.query();
     for row in rows {
-        if row.keys.len() != query.joins.len() {
-            return refuse("a fact row needs one key for each join");
-        }
         if row.group >= query.groups {
             return refuse("a fact row has a group that is not in the plan");
         }
@@ -552,14 +601,17 @@ fn merge_facts<'a>(plan: &Plan, rows: &'a [FactRow]) -> Result<Vec<Fact<'a>>, Mp
             return refuse("a fact row has a value above the limit");
         }
     }
+    // With a single holder the identity has served its purpose. Merge rows
+    // sharing a bin and group before assigning their column value.
+    let keys = |i: usize| &rows[i].keys[..plan.steps.len()];
     let mut order: Vec<_> = (0..rows.len()).collect();
-    order.par_sort_unstable_by_key(|&i| (&rows[i].keys, rows[i].group));
+    order.par_sort_unstable_by_key(|&i| (keys(i), rows[i].group));
     let mut rows: Vec<Fact> = order
         .into_iter()
         .map(|i| {
             let row = &rows[i];
             Fact {
-                keys: &row.keys,
+                keys: keys(i),
                 group: row.group,
                 value: row.value,
             }
@@ -594,6 +646,13 @@ fn prepare_fact(
     let mut placed = vec![];
     let mut own = vec![];
     for (join, sizes) in plan.sizes.iter().enumerate() {
+        if !plan.tests[join].active.includes(f) {
+            // There are no lookups or maps. In columns the values alone
+            // still need distinct places for the merged rows.
+            placement.push(vec![]);
+            placed.push(None);
+            continue;
+        }
         let (keys, key_of_row) = number_keys(rows, join);
         let hashed: Vec<StoreKey> = keys
             .par_iter()
@@ -622,7 +681,7 @@ fn prepare_fact(
                 if let Some(values) = &mut amounts {
                     values[bin] = a;
                 } else {
-                    // A local match counted once leaves the row zero.
+                    // A local match makes the product zero for both Once and Absent.
                     continue;
                 }
             }
@@ -636,14 +695,15 @@ fn prepare_fact(
         }
         items.push(Item::Xor(words));
         own.extend(amounts);
-        placed.push((bins, key_of_row));
+        placed.push(Some((bins, key_of_row)));
     }
 
     if !plan.needs_rows() {
         let bins = plan.sizes[0].bins;
         let mut values = vec![0; plan.sums() * query.groups * bins];
-        for (row, &key) in rows.iter().zip(&placed[0].1) {
-            let at = row.group * bins + placed[0].0[key];
+        for (i, row) in rows.iter().enumerate() {
+            let bin = placed[0].as_ref().map_or(i, |(bins, keys)| bins[keys[i]]);
+            let at = row.group * bins + bin;
             values[at] = row.value;
             if plan.shows_groups() {
                 values[query.groups * bins + at] = 1;
@@ -706,13 +766,16 @@ fn number_keys(rows: &[Fact], join: usize) -> (Vec<JoinKey>, Vec<usize>) {
     (keys, number)
 }
 
+/// The bin of each key and the key of each row.
+type Bins = (Vec<usize>, Vec<usize>);
+
 /// The values of the rows in their last order, and the reorderings that bring the weights there.
 /// The order in which a party applies them is described at [`super::query`].
 fn reorder_rows(
     plan: &Plan,
     f: usize,
     rows: &[Fact],
-    placed: &[(Vec<usize>, Vec<usize>)],
+    placed: &[Option<Bins>],
     own: Vec<Vec<u64>>,
     items: &mut Vec<Item>,
 ) {
@@ -745,7 +808,10 @@ fn reorder_rows(
     items.push(Item::Column(values));
     items.extend(own.into_iter().map(Item::Column));
 
-    for (join, (bins, key_of_row)) in placed.iter().enumerate() {
+    for (join, place) in placed.iter().enumerate() {
+        let Some((bins, key_of_row)) = place else {
+            continue;
+        };
         let from = plan.spread(join);
         let [spread, order] = plan.maps(f, join);
         let [first, second] = spread_maps(plan.sizes[join].bins, from, bins, key_of_row, &last);
@@ -898,7 +964,10 @@ mod tests {
     fn merging_orders_keys_and_groups_and_keeps_local_amounts() {
         use super::super::plan::{Join, Layout, Output, Query};
 
-        let key = |n| JoinKey([n; 4]);
+        let key = |n| JoinKey {
+            digest: [n; 4],
+            local: false,
+        };
         let register = |rows: &[(u64, u64)]| {
             rows.iter()
                 .map(|&(n, amount)| RegisterRow {
@@ -939,6 +1008,7 @@ mod tests {
                 Query {
                     layout: Layout::Cheapest,
                     // The first of three tables has room for all rows.
+                    distinct: false,
                     fact_rows: vec![24, 0],
                     joins: vec![
                         Join {
@@ -996,7 +1066,10 @@ mod tests {
 
     #[test]
     fn key_numbers_use_sorted_distinct_keys_for_each_join() {
-        let key = |n| JoinKey([n; 4]);
+        let key = |n| JoinKey {
+            digest: [n; 4],
+            local: false,
+        };
         let pairs = [[1, 9], [1, 10], [2, 3], [3, 9]].map(|row| row.map(key));
         let rows = pairs.each_ref().map(|keys| Fact {
             keys,

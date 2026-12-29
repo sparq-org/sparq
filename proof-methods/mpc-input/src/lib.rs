@@ -17,6 +17,7 @@ use sparq_proved_evaluator_model::{DatasetAuthority, ProofContract, v3};
 const ISSUERS: &str = "https://w3id.org/sparq/vcq#verifiedIssuers";
 /// How the parser starts the label of a node between two steps of a property path.
 const PATH_MARK: &str = "#sparq-path#";
+const ABSENT: Rejected = Rejected("the input proof does not cover absent weights");
 
 /// Converts one private opening from [`sparq_mpc::three_party::share_rows_with_openings`].
 /// For the fact table, keep just the bins of join zero in the engine's key order.
@@ -53,6 +54,15 @@ pub fn statement(
     plan: &Plan,
     holder: usize,
 ) -> Result<Statement, Rejected> {
+    if plan.query().distinct {
+        return Err(Rejected("the input proof does not cover distinct facts"));
+    }
+    if plan.query().joins.iter().any(|join| join.weight == Weight::Absent) {
+        return Err(ABSENT);
+    }
+    if query.has_outer_filter() {
+        return Err(Rejected("the input proof does not cover top-level FILTER"));
+    }
     let expected = query
         .plan(limits, *plan.run())
         .map_err(|_| Rejected("the limits do not fit the query"))?;
@@ -305,6 +315,7 @@ fn shape(
             return Ok(None);
         }
         let max_amount = match join.weight {
+            Weight::Absent => return Err(ABSENT),
             Weight::Once => None,
             Weight::Pairs { max_amount } => Some(max_amount),
         };
@@ -335,6 +346,7 @@ fn shape(
     let join = &inner.joins[0];
     let own = (join.register_rows[holder] > 0 && !plan.tested(0).contains(&(holder, holder)))
         .then_some(match join.weight {
+            Weight::Absent => return Err(ABSENT),
             Weight::Once => Own::ZeroRows,
             Weight::Pairs { .. } => Own::Sums,
         });

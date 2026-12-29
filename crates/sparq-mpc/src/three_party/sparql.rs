@@ -1,7 +1,7 @@
 //! From a SPARQL query to a run: which queries the engine can answer, what each holder computes
 //! from its own graphs, and which solutions an opened answer stands for.
 //!
-//! The dataset has one named graph for each graph of each holder, and no other. A query is
+//! The engine accepts these projections and comparisons.
 //!
 //! ```text
 //! SELECT (SUM(?v) AS ?total) WHERE …              or with > >= < <= and a number
@@ -9,17 +9,37 @@
 //! SELECT ?g WHERE … GROUP BY ?g HAVING (SUM(?v) > number)
 //! ```
 //!
-//! `COUNT(*)` and `COUNT(?v)` can stand for `SUM(?v)`. The pattern joins two or more blocks:
+//! `COUNT(*)` and `COUNT(?v)` can stand for `SUM(?v)`. Each holder supplies
+//! separate named graphs. A single triple on their merge can be evaluated
+//! by looking for it in any one graph.
 //!
-//! - `GRAPH ?m { … }`, where `?m` occurs nowhere else. One such block is the fact table. It binds
-//!   the variables of the sum and of the group, and it shares variables with every other block. The
-//!   other blocks are register tables and count every pair.
-//! - `{ SELECT DISTINCT ?k WHERE { GRAPH ?m { … } } }`, where the fact table binds all of `?k`. It
-//!   counts once.
-//! - `{ SELECT DISTINCT ?k WHERE { one triple pattern } }`, the same on the merge of all graphs.
+//! The planner tries each `GRAPH ?m { … }` block as the fact table, then each
+//! `{ SELECT DISTINCT … WHERE { … } }` block. The body of a DISTINCT block
+//! is one GRAPH or one merged triple. Each graph variable occurs only once.
+//! The first complete assignment wins. The fact binds the aggregate argument,
+//! the group if present and a key for each register. A GRAPH register counts
+//! pairs. A DISTINCT register projects just its keys and counts once.
 //!
-//! A holder can evaluate each block alone: a solution of the first kind comes from one graph, so
-//! from one holder. In the other two kinds, a solution that two holders find counts once.
+//! A DISTINCT fact uses all returned variables for identity, including unbound
+//! positions. A blank node makes the identity local to its holder. A holder
+//! stops on an unbound, blank or triple-valued join key. Several fact holders
+//! can run a DISTINCT fact without another join.
+//!
+//! Top-level FILTERs split at `&&`. Each ordinary conjunct moves to one input
+//! block exposing all its variables, preferring the fact. Only returned variables
+//! are visible for DISTINCT. Evaluation-dependent and custom functions are refused.
+//!
+//! A separate `EXISTS` or `NOT EXISTS` conjunct tests presence or absence in one
+//! GRAPH or one merged triple. It must share variables only with the fact.
+//! Inside that GRAPH use triples, paths, joins, unions and filters on variables
+//! certainly bound by their input. Every branch must bind the shared variables.
+//! A shared endpoint of a zero-length path between variables needs another
+//! pattern requiring it to occur in the graph.
+//!
+//! `MINUS` on the left spine tests absence in a register block or a merged triple.
+//! Its left side must include the fact and share at least one variable with the
+//! right. All shared variables must be in the fact. A variable shared only with
+//! later inputs is refused. Register limits follow the order in the query text.
 
 use std::collections::{HashMap, HashSet};
 
@@ -46,6 +66,9 @@ pub struct SumQuery {
     text: String,
     /// Binds the join keys, the group and the value.
     fact: Sparql,
+    /// All projected columns, including columns unused in any join.
+    identity: Option<Vec<Variable>>,
+    outer_filter: bool,
     registers: Vec<Register>,
     group: Option<Variable>,
     /// `None` for `COUNT(*)`.
@@ -72,7 +95,8 @@ pub struct Table {
     /// The query that a holder evaluates on its own graphs. Its text can mean something else, because
     /// `Display` leaves out some brackets.
     pub query: Sparql,
-    /// For the fact table the key of each join, for a register table its one key.
+    /// For a register, its one key. For the fact table, one key per explicit
+    /// register followed by the identity columns if the facts are distinct.
     pub keys: Vec<Vec<String>>,
     /// The group, if the query has groups.
     pub group: Option<String>,
@@ -85,7 +109,8 @@ pub struct Table {
 pub struct Limits {
     /// Most solutions of the fact table for each holder. A 0 means that the holder has no part.
     pub fact_rows: Vec<usize>,
-    /// The same for each register table.
+    /// One list per explicit register in source order, including EXISTS and MINUS.
+    /// The identity register reuses the fact limits.
     pub register_rows: Vec<Vec<usize>>,
     /// The largest number that is summed. Not used for a count.
     pub max_value: u64,
@@ -99,13 +124,8 @@ fn refuse<T>(what: impl Into<String>) -> Result<T, MpcError> {
     Err(MpcError::Protocol(what.into()))
 }
 
-/// A part of the pattern that one holder can evaluate.
-struct Block {
-    pattern: GraphPattern,
-    /// The variables that the rest of the query can see.
-    variables: Vec<Variable>,
-    distinct: bool,
-}
+mod pattern;
+use pattern::Pattern;
 
 impl SumQuery {
     /// Reads a query. Refuses one that the engine cannot answer.
@@ -182,66 +202,13 @@ impl SumQuery {
             }
         };
 
-        let mut blocks = vec![];
-        let mut graphs = HashSet::new();
-        split(&body, &mut blocks, &mut graphs)?;
-        if blocks
-            .iter()
-            .flat_map(|b| &b.variables)
-            .any(|v| graphs.contains(v))
-        {
-            return refuse("a graph variable is used a second time");
-        }
-        let has = |block: &Block, v: &Variable| block.variables.contains(v);
-        let is_fact = |at: usize| {
-            let fact = &blocks[at];
-            !fact.distinct
-                && group.iter().chain(&value).all(|v| has(fact, v))
-                && blocks.iter().enumerate().all(|(other, block)| {
-                    other == at || block.variables.iter().any(|v| has(fact, v))
-                })
-        };
-        let Some(fact) = (0..blocks.len()).find(|&at| is_fact(at)) else {
-            return refuse(
-                "no GRAPH block has the variables of the sum and the group and shares a variable \
-                 with every other block",
-            );
-        };
-        let fact = blocks.remove(fact);
-        let mut seen = HashSet::new();
-        let mut registers = vec![];
-        for block in blocks {
-            let (keys, other): (Vec<_>, Vec<_>) =
-                block.variables.iter().cloned().partition(|v| has(&fact, v));
-            if block.distinct && !other.is_empty() {
-                return refuse("SELECT DISTINCT has a variable that is not a join key");
-            }
-            if !other.into_iter().all(|v| seen.insert(v)) {
-                return refuse("two register tables share a variable that the fact table lacks");
-            }
-            registers.push(Register {
-                query: select(&whole, &block.pattern, &keys, block.distinct),
-                weight: if block.distinct {
-                    Weight::Once
-                } else {
-                    Weight::Pairs { max_amount: 1 }
-                },
-                keys,
-            });
-        }
-        if registers.is_empty() {
-            return refuse("the query has no join");
-        }
-        // Each variable once, in the order of the block.
-        let wanted = |v: &&Variable| {
-            registers.iter().any(|r| r.keys.contains(v))
-                || group.as_ref() == Some(*v)
-                || value.as_ref() == Some(*v)
-        };
-        let columns: Vec<Variable> = fact.variables.iter().filter(wanted).cloned().collect();
+        let pattern = Pattern::read(&body, text, &projected)?;
+        let (at, fact, registers) = pattern.tables(&whole, group.iter().chain(&value))?;
         Ok(SumQuery {
             text: text.to_owned(),
-            fact: select(&whole, &fact.pattern, &columns, false),
+            fact,
+            identity: pattern.identity(at),
+            outer_filter: matches!(*body, GraphPattern::Filter { .. }),
             registers,
             group,
             value,
@@ -252,8 +219,9 @@ impl SumQuery {
         })
     }
 
-    /// One input table, numbered as in the commitments of a holder: the register table of each join,
-    /// then the fact table.
+    /// The input queries in source order, registers first and the fact table last.
+    /// With distinct facts the last key of the fact table also describes the
+    /// identity register. It takes no separate input or row limits.
     pub fn table(&self, number: usize) -> Option<Table> {
         let name = |v: &Variable| v.as_str().to_owned();
         let key = |r: &Register| r.keys.iter().map(name).collect();
@@ -267,10 +235,24 @@ impl SumQuery {
         }
         (number == self.registers.len()).then(|| Table {
             query: self.fact.clone(),
-            keys: self.registers.iter().map(key).collect(),
+            keys: self
+                .registers
+                .iter()
+                .map(key)
+                .chain(
+                    self.identity
+                        .iter()
+                        .map(|vars| vars.iter().map(name).collect()),
+                )
+                .collect(),
             group: self.group.as_ref().map(name),
             value: self.value.as_ref().map(name),
         })
+    }
+
+    /// Whether the pattern has a top-level FILTER, including EXISTS or NOT EXISTS.
+    pub fn has_outer_filter(&self) -> bool {
+        self.outer_filter
     }
 
     /// Whether the query counts rows and does not add up values.
@@ -313,6 +295,7 @@ impl SumQuery {
         let plan = Plan::new(
             Query {
                 layout: limits.layout,
+                distinct: self.identity.is_some(),
                 fact_rows: limits.fact_rows.clone(),
                 joins: joins
                     .map(|(register, rows)| Join {
@@ -342,16 +325,25 @@ impl SumQuery {
             .iter()
             .map(|r| columns(&table, &r.keys))
             .collect::<Result<_, _>>()?;
+        let identity = self
+            .identity
+            .as_ref()
+            .map(|vars| columns(&table, vars))
+            .transpose()?;
         let group = self.group.as_ref().map(|v| column(&table, v)).transpose()?;
         let value = self.value.as_ref().map(|v| column(&table, v)).transpose()?;
         let mut fact = Vec::with_capacity(table.rows.len());
         for row in &table.rows {
             let value = value.map(|at| row[at].as_ref());
+            let mut row_keys = keys
+                .iter()
+                .map(|at| key(row, at))
+                .collect::<Result<Vec<_>, _>>()?;
+            if let Some(at) = &identity {
+                row_keys.push(row_identity(row, at));
+            }
             fact.push(FactRow {
-                keys: keys
-                    .iter()
-                    .map(|at| key(row, at))
-                    .collect::<Result<_, _>>()?,
+                keys: row_keys,
                 group: match group {
                     None => 0,
                     Some(at) => match row[at].as_ref().and_then(|term| numbers.get(term)) {
@@ -504,171 +496,6 @@ fn compared(comparison: &Expression, total: &Variable) -> Result<(Output, bool),
     Ok((Output::Above(limit), !larger))
 }
 
-fn split(
-    pattern: &GraphPattern,
-    blocks: &mut Vec<Block>,
-    graphs: &mut HashSet<Variable>,
-) -> Result<(), MpcError> {
-    match pattern {
-        GraphPattern::Join { left, right } => {
-            split(left, blocks, graphs)?;
-            split(right, blocks, graphs)
-        }
-        GraphPattern::Graph { .. } => {
-            let variables = in_one_graph(pattern, graphs)?;
-            blocks.push(Block { pattern: pattern.clone(), variables, distinct: false });
-            Ok(())
-        }
-        GraphPattern::Distinct { inner } => {
-            let GraphPattern::Project { inner, variables } = &**inner else {
-                return refuse("a subquery has a solution modifier other than DISTINCT");
-            };
-            let (pattern, bound) = match &**inner {
-                // A triple is in the merge of all graphs when it is in one of them.
-                GraphPattern::Bgp { patterns } if patterns.len() == 1 => {
-                    let name = NamedNodePattern::Variable(unused(inner));
-                    (GraphPattern::Graph { name, inner: inner.clone() }, in_scope(inner))
-                }
-                GraphPattern::Graph { .. } => ((**inner).clone(), in_one_graph(inner, graphs)?),
-                _ => {
-                    return refuse(
-                        "SELECT DISTINCT needs one GRAPH block or one triple pattern, because no \
-                         holder sees the graphs of the others",
-                    )
-                }
-            };
-            if !variables.iter().all(|v| bound.contains(v)) {
-                return refuse("SELECT DISTINCT returns a variable that its pattern does not bind");
-            }
-            blocks.push(Block { pattern, variables: variables.clone(), distinct: true });
-            Ok(())
-        }
-        _ => refuse(
-            "the pattern is not a join of GRAPH blocks and SELECT DISTINCT subqueries. A FILTER has \
-             to be inside its GRAPH block",
-        ),
-    }
-}
-
-/// Checks a GRAPH block and returns the variables of its inner pattern.
-fn in_one_graph(
-    block: &GraphPattern,
-    graphs: &mut HashSet<Variable>,
-) -> Result<Vec<Variable>, MpcError> {
-    let GraphPattern::Graph {
-        name: NamedNodePattern::Variable(name),
-        inner,
-    } = block
-    else {
-        return refuse("GRAPH needs a variable, because the graphs have no public names");
-    };
-    local(inner)?;
-    if mentions(inner, name) || !graphs.insert(name.clone()) {
-        return refuse("a graph variable is used a second time");
-    }
-    Ok(in_scope(inner))
-}
-
-fn in_scope(pattern: &GraphPattern) -> Vec<Variable> {
-    let mut out: Vec<Variable> = vec![];
-    pattern.on_in_scope_variable(|v| {
-        if !out.contains(v) {
-            out.push(v.clone());
-        }
-    });
-    out
-}
-
-/// A variable that does not occur in a pattern.
-fn unused(pattern: &GraphPattern) -> Variable {
-    (0..)
-        .map(|n| Variable::new_unchecked(format!("graph{n}")))
-        .find(|v| !mentions(pattern, v))
-        .expect("a pattern has finitely many variables")
-}
-
-/// Whether a variable occurs anywhere in a pattern that [`local`] accepts.
-fn mentions(pattern: &GraphPattern, variable: &Variable) -> bool {
-    // Every variable is written with its question mark in the text of the pattern.
-    let text = pattern.to_string();
-    let name = variable.to_string();
-    text.match_indices(&name).any(|(at, _)| {
-        !text[at + name.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
-    })
-}
-
-/// Accepts patterns whose value depends on one graph only, and is the same at every evaluation.
-fn local(pattern: &GraphPattern) -> Result<(), MpcError> {
-    match pattern {
-        GraphPattern::Bgp { .. } | GraphPattern::Path { .. } | GraphPattern::Values { .. } => {
-            Ok(())
-        }
-        GraphPattern::Join { left, right }
-        | GraphPattern::Union { left, right }
-        | GraphPattern::Minus { left, right } => {
-            local(left)?;
-            local(right)
-        }
-        GraphPattern::LeftJoin {
-            left,
-            right,
-            expression,
-        } => {
-            local(left)?;
-            local(right)?;
-            expression.as_ref().map_or(Ok(()), repeatable)
-        }
-        GraphPattern::Filter { expr, inner } => {
-            local(inner)?;
-            repeatable(expr)
-        }
-        GraphPattern::Extend {
-            inner, expression, ..
-        } => {
-            local(inner)?;
-            repeatable(expression)
-        }
-        _ => refuse("a GRAPH block has a pattern that is not supported, such as a subquery"),
-    }
-}
-
-fn repeatable(expression: &Expression) -> Result<(), MpcError> {
-    use Expression as E;
-    match expression {
-        E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => Ok(()),
-        E::Exists(pattern) => local(pattern),
-        E::Or(a, b)
-        | E::And(a, b)
-        | E::Equal(a, b)
-        | E::SameTerm(a, b)
-        | E::Greater(a, b)
-        | E::GreaterOrEqual(a, b)
-        | E::Less(a, b)
-        | E::LessOrEqual(a, b)
-        | E::Add(a, b)
-        | E::Subtract(a, b)
-        | E::Multiply(a, b)
-        | E::Divide(a, b) => {
-            repeatable(a)?;
-            repeatable(b)
-        }
-        E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => repeatable(a),
-        E::If(a, b, c) => [a, b, c].into_iter().try_for_each(|e| repeatable(e)),
-        E::In(a, list) => std::iter::once(&**a).chain(list).try_for_each(repeatable),
-        E::Coalesce(list) => list.iter().try_for_each(repeatable),
-        E::FunctionCall(
-            Function::Rand | Function::Now | Function::Uuid | Function::StrUuid | Function::BNode,
-            _,
-        ) => refuse("the query calls a function that gives another value each time"),
-        E::FunctionCall(Function::Custom(name), _)
-            if !sparq_engine::is_builtin_cast(name.as_str()) =>
-        {
-            refuse("the query calls a function that SPARQL does not define")
-        }
-        E::FunctionCall(_, list) => list.iter().try_for_each(repeatable),
-    }
-}
-
 /// A query like `whole` that returns the solutions of `pattern`.
 fn select(
     whole: &Sparql,
@@ -724,6 +551,32 @@ fn key(row: &[Option<Term>], at: &[usize]) -> Result<JoinKey, MpcError> {
         }
     }
     Ok(JoinKey::of_term(&text))
+}
+
+/// UNDEF is separate from every N-Triples term. A blank node, even in a
+/// triple term, is local to the holder whose number is known at sharing time.
+fn row_identity(row: &[Option<Term>], at: &[usize]) -> JoinKey {
+    fn blank(term: &Term) -> bool {
+        match term {
+            Term::BlankNode(_) => true,
+            Term::Triple(t) => t.subject.is_blank_node() || blank(&t.object),
+            _ => false,
+        }
+    }
+    let mut text = String::new();
+    let mut local = false;
+    for &i in at {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        if let Some(term) = &row[i] {
+            text += &term.to_string();
+            local |= blank(term);
+        } else {
+            text += "UNDEF";
+        }
+    }
+    JoinKey::identity(&text, local)
 }
 
 /// The value of an `xsd:integer` that is not negative.
