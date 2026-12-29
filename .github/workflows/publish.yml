@@ -39,32 +39,28 @@
 #               here will (correctly) fail to mint a token — the CI is fully wired, the PyPI
 #               account config is the only open item. See compliance/slsa/ + docs/release.md.
 #
-# TRIGGER: this is a MAINTAINER-DRIVEN publish. `release: published` covers Releases published
-# by a human or external token; GitHub does not emit a new workflow-triggering event when
-# `release.yml` creates its Release with `GITHUB_TOKEN`. The normal release-plz path
-# therefore uses `workflow_dispatch` after the GitHub Release is green. Dispatch uploads are
-# separately gated by explicit boolean inputs; a tag alone never force-publishes. A Release
-# published directly by a maintainer remains an explicit authorization for the primary npm and
-# PyPI jobs, while the optional npm packages still require their dispatch inputs.
-# Dispatch at the immutable release tag, never a branch. setup verifies the
-# tag/checkout identity and the versions of every selected registry package first.
+# release.yml dispatches this workflow at a final tag after provenance.
+# A manual dispatch at the same tag can finish individual missing uploads.
+# This top-level workflow is the trusted publisher on both registries.
 name: publish
 
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
+      publish_unchanged:
+        description: "Publish selected packages even if unchanged (never replace an existing version)"
+        type: boolean
+        default: false
       publish_npm:
         description: "Publish @sparq-org/sparq to npm with provenance"
         type: boolean
         default: false
       publish_eyereasoner_compat:
-        description: "Publish @sparq-org/eyereasoner-compat to npm (needs the one-time npm-side bootstrap — see job)"
+        description: "Publish @sparq-org/eyereasoner-compat to npm with provenance"
         type: boolean
         default: false
       publish_solid_server:
-        description: "Publish @sparq-org/solid-server to npm (needs the one-time npm-side bootstrap — see job)"
+        description: "Publish @sparq-org/solid-server to npm with provenance"
         type: boolean
         default: false
       publish_solid_server_native:
@@ -91,6 +87,13 @@ concurrency:
 jobs:
   setup:
     name: verify immutable package source
+    outputs:
+      npm: ${{ steps.plan.outputs.npm }}
+      solid_server: ${{ steps.plan.outputs.solid_server }}
+      eyereasoner_compat: ${{ steps.plan.outputs.eyereasoner_compat }}
+      pypi: ${{ steps.plan.outputs.pypi }}
+      versions: ${{ steps.plan.outputs.versions }}
+      results: ${{ steps.plan.outputs.results }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -102,11 +105,27 @@ jobs:
           persist-credentials: false
       - name: Verify immutable release source
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
-          PUBLISH_NPM: ${{ github.event_name == 'release' || inputs.publish_npm }}
-          PUBLISH_SOLID_SERVER: ${{ github.event_name == 'workflow_dispatch' && (inputs.publish_solid_server || inputs.publish_solid_server_native) }}
-          PUBLISH_EYEREASONER_COMPAT: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_eyereasoner_compat }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          PUBLISH_NPM: ${{ inputs.publish_npm }}
+          PUBLISH_SOLID_SERVER: ${{ inputs.publish_solid_server || inputs.publish_solid_server_native }}
+          PUBLISH_EYEREASONER_COMPAT: ${{ inputs.publish_eyereasoner_compat }}
         run: python3 scripts/check-release-source.py --tag "$RELEASE_TAG" --publish
+
+      - name: Derive native package names from the platform manifest
+        if: inputs.publish_solid_server_native
+        run: |
+          cp packages/solid-server/package.json "$RUNNER_TEMP/native-host.json"
+          node packages/solid-server/native/pin.mjs "$RUNNER_TEMP/native-host.json"
+      - name: Decide per registry package against its own last published tag
+        id: plan
+        env:
+          PUBLISH_NPM: ${{ inputs.publish_npm }}
+          PUBLISH_SOLID_SERVER: ${{ inputs.publish_solid_server }}
+          PUBLISH_SOLID_SERVER_NATIVE: ${{ inputs.publish_solid_server_native }}
+          PUBLISH_EYEREASONER_COMPAT: ${{ inputs.publish_eyereasoner_compat }}
+          PUBLISH_PYPI: ${{ inputs.publish_pypi }}
+          PUBLISH_UNCHANGED: ${{ inputs.publish_unchanged }}
+        run: python3 scripts/release_registry.py plan
 
   # ---- npm: @sparq-org/sparq via OIDC TRUSTED PUBLISHING (no NPM_TOKEN) ----
   # sq-v286.11 (maintainer #758): switched from a long-lived NPM_TOKEN to npm's
@@ -114,7 +133,7 @@ jobs:
   # detects the GitHub Actions OIDC environment (granted by `id-token: write` below), exchanges
   # the OIDC token with the registry for a short-lived publish credential, and records the
   # Sigstore-signed SLSA provenance statement automatically — NO static token is read or stored.
-  # Runs only when a maintainer asks for it (manual input) OR on a published release.
+  # Runs only for a selected, changed package on an explicit tag dispatch.
   #
   # ONE-TIME needs:user step (cannot be a repo file — it is registry-side config): on npmjs.com,
   # @sparq-org/sparq must have a Trusted Publisher registered (npmjs.com/package/@sparq-org/sparq/access
@@ -127,9 +146,7 @@ jobs:
     name: npm publish (OIDC trusted publishing)
     needs: setup
     runs-on: ubuntu-latest
-    if: >-
-      github.event_name == 'release' ||
-      (github.event_name == 'workflow_dispatch' && inputs.publish_npm)
+    if: needs.setup.outputs.npm == 'true'
     permissions:
       contents: read
       id-token: write # OIDC token npm exchanges for a short-lived publish credential + provenance signing
@@ -174,44 +191,24 @@ jobs:
         run: npm run check:package
       # `prepack` (build:wasm + build:ts + bundle skills) runs automatically on `npm publish`,
       # producing the same tree `npm pack --dry-run` validates in js.yml.
+      - name: Resolve sibling versions and check the registry again
+        id: registry
+        env:
+          SIBLING_VERSIONS: ${{ needs.setup.outputs.versions }}
+        run: python3 "$GITHUB_WORKSPACE/scripts/release_registry.py" npm
       - name: Reverify remote release tag immediately before publish
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: >-
           python3 "$GITHUB_WORKSPACE/scripts/check-release-source.py"
           --repo-root "$GITHUB_WORKSPACE" --tag "$RELEASE_TAG" --remote-tag origin
       - name: Publish to npm (OIDC trusted publishing + provenance)
-        # NO `env: NODE_AUTH_TOKEN` — trusted publishing authenticates via the GitHub Actions
-        # OIDC token (id-token: write). The npm CLI detects the OIDC environment and exchanges
-        # it for a short-lived publish credential; no long-lived NPM_TOKEN is stored anywhere.
-        # --provenance: provenance is emitted by default under trusted publishing, but the flag
-        #   is kept as an explicit belt-and-suspenders (a practitioner-reported edge case where
-        #   it was not auto-attached); it is a no-op when already on.
-        # --access public: @sparq-org/sparq is a scoped package; scoped packages default to restricted.
+        if: steps.registry.outputs.publish == 'true'
         run: npm publish --provenance --access public
-      # Verify the just-published version actually carries a registry provenance attestation, so a
-      # misconfigured publish (missing OIDC / old npm) fails the job instead of silently shipping an
-      # unattested package. `npm view <pkg>@<ver> dist.attestations` returns the registry-recorded
-      # attestation bundle URL + provenance predicate type when provenance was attached.
-      - name: Verify published provenance attestation
-        run: |
-          set -euo pipefail
-          ver=$(node -p "require('./package.json').version")
-          echo "Inspecting registry attestations for @sparq-org/sparq@${ver}"
-          # The registry can take a few minutes to serve a just-published version (v0.1.5:
-          # about two), so poll before calling the publish unattested.
-          att=""
-          for _ in $(seq 1 20); do
-            att=$(npm view "@sparq-org/sparq@${ver}" dist.attestations 2>/dev/null || true)
-            if [ -n "$att" ] && [ "$att" != "undefined" ]; then break; fi
-            sleep 30
-          done
-          echo "$att"
-          if [ -z "$att" ] || [ "$att" = "undefined" ]; then
-            echo "::error::no provenance attestation recorded for @sparq-org/sparq@${ver} — publish was not provenance-bearing"
-            exit 1
-          fi
-          echo "Provenance attestation present. Consumers verify with: npm audit signatures"
+      - name: Verify npm provenance, source and digest
+        env:
+          SIBLING_VERSIONS: ${{ needs.setup.outputs.versions }}
+        run: python3 "$GITHUB_WORKSPACE/scripts/release_registry.py" npm --verify
 
   # ---- npm: @sparq-org/eyereasoner-compat via OIDC TRUSTED PUBLISHING (no NPM_TOKEN) ----
   # sq-ohnj1 (GH #1499). The eye-js migration package (packages/eyereasoner-compat) —
@@ -220,30 +217,11 @@ jobs:
   # the @sparq-org/sparq job above: `id-token: write` lets the npm CLI mint a short-lived publish
   # credential + record a Sigstore-signed SLSA provenance statement; no NPM_TOKEN is stored.
   #
-  # GRACEFUL-SKIP: this job runs ONLY on an explicit manual `workflow_dispatch` with
-  # `publish_eyereasoner_compat=true` — NOT on `release: published`. So a release never fails
-  # because the npm-side bootstrap below is not yet done; the maintainer triggers it once ready.
-  #
-  # ONE-TIME needs:user step (registry-side config — cannot be a repo file). npm trusted
-  # publishing can only be configured on a package that ALREADY EXISTS, and this is a NEW package
-  # under a NEW scope, so the maintainer does exactly this ONCE, then every CI publish is tokenless:
-  #   1. Create the npm organisation `@sparq-org` (npmjs.com → "Add Organization") if it does not
-  #      exist, and ensure the publishing identity is a member with publish rights.
-  #   2. Bootstrap-publish the first version with a granular token (or `npm login`):
-  #        cd packages/eyereasoner-compat && npm run build && npm publish --access public
-  #   3. Register the Trusted Publisher on
-  #      npmjs.com/package/@sparq-org/eyereasoner-compat/access → "Trusted Publisher":
-  #        GitHub organisation/user `sparq-org`, repository `sparq`, workflow FILENAME
-  #        `publish.yml` (filename only, with extension — NOT a path), environment left blank.
-  #      Then remove the granular token. Every publish this job triggers thereafter is tokenless.
-  # Until step 1–3 are done, DO NOT trigger this job (the publish would fail to mint a credential
-  # by design — no static token is stored). See docs/release.md.
   npm-eyereasoner-compat:
     name: npm publish @sparq-org/eyereasoner-compat (OIDC trusted publishing)
     needs: setup
     runs-on: ubuntu-latest
-    if: >-
-      github.event_name == 'workflow_dispatch' && inputs.publish_eyereasoner_compat
+    if: needs.setup.outputs.eyereasoner_compat == 'true'
     permissions:
       contents: read
       id-token: write # OIDC token npm exchanges for a short-lived publish credential + provenance signing
@@ -283,32 +261,24 @@ jobs:
           npm run check:package
       # `prepack` rebuilds the same tree; provenance is emitted by default under trusted
       # publishing (--provenance is belt-and-suspenders). --access public: scoped package.
+      - name: Resolve sibling versions and check the registry again
+        id: registry
+        env:
+          SIBLING_VERSIONS: ${{ needs.setup.outputs.versions }}
+        run: python3 "$GITHUB_WORKSPACE/scripts/release_registry.py" npm
       - name: Reverify remote release tag immediately before publish
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: >-
           python3 "$GITHUB_WORKSPACE/scripts/check-release-source.py"
           --repo-root "$GITHUB_WORKSPACE" --tag "$RELEASE_TAG" --remote-tag origin
       - name: Publish to npm (OIDC trusted publishing + provenance)
+        if: steps.registry.outputs.publish == 'true'
         run: npm publish --provenance --access public
-      - name: Verify published provenance attestation
-        run: |
-          set -euo pipefail
-          ver=$(node -p "require('./package.json').version")
-          # The registry can take a few minutes to serve a just-published version (v0.1.5:
-          # about two), so poll before calling the publish unattested.
-          att=""
-          for _ in $(seq 1 20); do
-            att=$(npm view "@sparq-org/eyereasoner-compat@${ver}" dist.attestations 2>/dev/null || true)
-            if [ -n "$att" ] && [ "$att" != "undefined" ]; then break; fi
-            sleep 30
-          done
-          echo "$att"
-          if [ -z "$att" ] || [ "$att" = "undefined" ]; then
-            echo "::error::no provenance attestation recorded for @sparq-org/eyereasoner-compat@${ver}"
-            exit 1
-          fi
-          echo "Provenance attestation present. Consumers verify with: npm audit signatures"
+      - name: Verify npm provenance, source and digest
+        env:
+          SIBLING_VERSIONS: ${{ needs.setup.outputs.versions }}
+        run: python3 "$GITHUB_WORKSPACE/scripts/release_registry.py" npm --verify
 
   # ---- npm: @sparq-org/solid-server via OIDC TRUSTED PUBLISHING (no NPM_TOKEN) ----
   # sq-6xasp.11 (epic sq-6xasp). The WebAssembly Solid server package
@@ -318,23 +288,6 @@ jobs:
   # `id-token: write` lets the npm CLI mint a short-lived publish credential + record a
   # Sigstore-signed SLSA provenance statement; no NPM_TOKEN is stored.
   #
-  # GRACEFUL-SKIP: this job runs ONLY on an explicit manual `workflow_dispatch` with
-  # `publish_solid_server=true` — NOT on `release: published`. So a release never fails because
-  # the npm-side bootstrap below is not yet done; the maintainer triggers it once ready.
-  #
-  # ONE-TIME needs:user step (registry-side config — cannot be a repo file). npm trusted
-  # publishing can only be configured on a package that ALREADY EXISTS, and this is a NEW package,
-  # so the maintainer does exactly this ONCE, then every CI publish is tokenless:
-  #   1. Bootstrap-publish the first version with a granular token (or `npm login`) — build the
-  #      wasm first so the tarball ships wasm/ (the `files` allowlist expects it):
-  #        cd packages/solid-server && npm run build:lws-wasm && npm publish --access public
-  #   2. Register the Trusted Publisher on
-  #      npmjs.com/package/@sparq-org/solid-server/access → "Trusted Publisher":
-  #        GitHub organisation/user `sparq-org`, repository `sparq`, workflow FILENAME `publish.yml`
-  #        (filename only, with extension — NOT a path), environment left blank.
-  #      Then remove the granular token. Every publish this job triggers thereafter is tokenless.
-  # Until step 1–2 are done, DO NOT trigger this job (the publish would fail to mint a credential
-  # by design — no static token is stored). See docs/release.md.
   npm-solid-server:
     name: npm publish @sparq-org/solid-server (OIDC trusted publishing)
     # After the native packages when the same dispatch publishes them, so the pins added below
@@ -344,7 +297,7 @@ jobs:
     if: >-
       !cancelled() && needs.setup.result == 'success' &&
       contains(fromJSON('["success", "skipped"]'), needs.npm-solid-server-native.result) &&
-      github.event_name == 'workflow_dispatch' && inputs.publish_solid_server
+      needs.setup.outputs.solid_server == 'true'
     permissions:
       contents: read
       id-token: write # OIDC token npm exchanges for a short-lived publish credential + provenance signing
@@ -388,32 +341,24 @@ jobs:
       # dependencies are resolved by the consumer at install time and are not bundled, so no npm
       # install is needed for a correct tarball. Provenance is emitted by default under trusted
       # publishing (--provenance is belt-and-suspenders). --access public: scoped package.
+      - name: Resolve sibling versions and check the registry again
+        id: registry
+        env:
+          SIBLING_VERSIONS: ${{ needs.setup.outputs.versions }}
+        run: python3 "$GITHUB_WORKSPACE/scripts/release_registry.py" npm
       - name: Reverify remote release tag immediately before publish
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: >-
           python3 "$GITHUB_WORKSPACE/scripts/check-release-source.py"
           --repo-root "$GITHUB_WORKSPACE" --tag "$RELEASE_TAG" --remote-tag origin
       - name: Publish to npm (OIDC trusted publishing + provenance)
+        if: steps.registry.outputs.publish == 'true'
         run: npm publish --provenance --access public
-      - name: Verify published provenance attestation
-        run: |
-          set -euo pipefail
-          ver=$(node -p "require('./package.json').version")
-          # The registry can take a few minutes to serve a just-published version (v0.1.5:
-          # about two), so poll before calling the publish unattested.
-          att=""
-          for _ in $(seq 1 20); do
-            att=$(npm view "@sparq-org/solid-server@${ver}" dist.attestations 2>/dev/null || true)
-            if [ -n "$att" ] && [ "$att" != "undefined" ]; then break; fi
-            sleep 30
-          done
-          echo "$att"
-          if [ -z "$att" ] || [ "$att" = "undefined" ]; then
-            echo "::error::no provenance attestation recorded for @sparq-org/solid-server@${ver}"
-            exit 1
-          fi
-          echo "Provenance attestation present. Consumers verify with: npm audit signatures"
+      - name: Verify npm provenance, source and digest
+        env:
+          SIBLING_VERSIONS: ${{ needs.setup.outputs.versions }}
+        run: python3 "$GITHUB_WORKSPACE/scripts/release_registry.py" npm --verify
 
   # Each new package needs a registry bootstrap and trusted publisher for this workflow.
   npm-solid-server-native:
@@ -453,29 +398,21 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: python3 scripts/check-release-source.py --tag "$RELEASE_TAG" --remote-tag origin
-      - name: Publish to npm (OIDC trusted publishing + provenance)
+      - name: Publish each missing native package and verify its provenance
         env:
           RELEASE_TAG: ${{ github.ref_name }}
+          SIBLING_VERSIONS: ${{ needs.setup.outputs.versions }}
         run: |
+          set -euo pipefail
           for package in native-packages/*; do
-            python3 scripts/check-release-source.py --tag "$RELEASE_TAG" --remote-tag origin
-            (cd "$package" && npm publish --provenance --access public)
-          done
-      - name: Verify published provenance attestations
-        run: |
-          for package in native-packages/*; do
-            name=$(node -p "require('./$package/package.json').name")
-            version=$(node -p "require('./$package/package.json').version")
-            att=""
-            for _ in $(seq 1 20); do
-              att=$(npm view "$name@$version" dist.attestations 2>/dev/null || true)
-              if [ -n "$att" ] && [ "$att" != "undefined" ]; then break; fi
-              sleep 30
-            done
-            if [ -z "$att" ] || [ "$att" = "undefined" ]; then
-              echo "::error::no provenance attestation recorded for $name@$version"
-              exit 1
+            decision=$(python3 scripts/release_registry.py native --manifest "$package/package.json")
+            if [ "$decision" = publish ]; then
+              python3 scripts/check-release-source.py --tag "$RELEASE_TAG" --remote-tag origin
+              (cd "$package" && npm publish --provenance --access public)
+            else
+              test "$decision" = skip
             fi
+            python3 scripts/release_registry.py native --manifest "$package/package.json" --verify
           done
 
   # ---- crates.io: attest the packaged .crate artifacts (provenance over the publish bytes) ----
@@ -488,9 +425,7 @@ jobs:
     name: attest crate packages
     needs: setup
     runs-on: ubuntu-latest
-    if: >-
-      github.event_name == 'release' ||
-      (github.event_name == 'workflow_dispatch' && inputs.attest_crates)
+    if: inputs.attest_crates
     permissions:
       contents: read
       id-token: write # OIDC token for the Sigstore attestation
@@ -545,7 +480,7 @@ jobs:
           fi
       - name: Reverify remote release tag immediately before attestation handoff
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: python3 scripts/check-release-source.py --tag "$RELEASE_TAG" --remote-tag origin
       # Same SHA-pinned attest action + version as release.yml — one signed SLSA provenance
       # predicate per .crate, binding its digest to this workflow run.
@@ -555,6 +490,7 @@ jobs:
           subject-path: crate-pkgs/*.crate
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: true
           name: crate-packages
           path: crate-pkgs/*.crate
           if-no-files-found: error
@@ -575,9 +511,7 @@ jobs:
   pypi-build:
     name: build sparq-rdf wheels (${{ matrix.platform.target }})
     needs: setup
-    if: >-
-      github.event_name == 'release' ||
-      (github.event_name == 'workflow_dispatch' && inputs.publish_pypi)
+    if: needs.setup.outputs.pypi == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -622,6 +556,7 @@ jobs:
           args: --profile python-release --manifest-path crates/sparq-py/Cargo.toml --out dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: true
           name: pypi-wheel-${{ matrix.platform.target }}
           path: dist/*.whl
           if-no-files-found: error
@@ -629,9 +564,7 @@ jobs:
   pypi-sdist:
     name: build sparq-rdf sdist
     needs: setup
-    if: >-
-      github.event_name == 'release' ||
-      (github.event_name == 'workflow_dispatch' && inputs.publish_pypi)
+    if: needs.setup.outputs.pypi == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -646,6 +579,7 @@ jobs:
           args: --manifest-path crates/sparq-py/Cargo.toml --out dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: true
           name: pypi-sdist
           path: dist/*.tar.gz
           if-no-files-found: error
@@ -656,10 +590,11 @@ jobs:
     runs-on: ubuntu-latest
     # A GitHub Environment is part of the Trusted-Publisher binding (PyPI checks owner+repo+
     # workflow+environment). It also lets a maintainer add a required reviewer / deployment
-    # protection so a publish cannot fire unattended even on a release event.
+    # protection so a publish cannot fire unattended on a tag dispatch.
     environment: pypi
     permissions:
       contents: read
+      attestations: write
       id-token: write # OIDC token PyPI Trusted Publishing exchanges + PEP-740 attestation signing
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -672,19 +607,71 @@ jobs:
           path: dist
           pattern: pypi-*
           merge-multiple: true
-      - name: List collected distributions
-        run: ls -l dist/
+      - name: Verify existing PyPI files and stage only the missing files
+        id: registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_registry.py pypi
+      # Attest before upload so a retry can recognize a byte-different rebuild.
+      - name: Reverify the tag before recording build attestations
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python3 scripts/check-release-source.py --tag "$RELEASE_TAG" --remote-tag origin
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: steps.registry.outputs.publish == 'true'
+        with:
+          subject-path: missing/*
       # PyPI Trusted Publishing + PEP-740: with id-token: write and a registered Trusted
       # Publisher, this action mints a short-lived PyPI token via OIDC and (attestations: true,
       # the default) generates + uploads a PEP-740 attestation per file. No static API token.
       # `print-hash` echoes the uploaded digests into the log for audit.
       - name: Reverify remote release tag immediately before publish
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: python3 scripts/check-release-source.py --tag "$RELEASE_TAG" --remote-tag origin
       - name: Publish to PyPI with provenance attestations
+        if: steps.registry.outputs.publish == 'true'
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           attestations: true
           print-hash: true
-          packages-dir: dist/
+          packages-dir: missing/
+      - name: Verify each distribution on PyPI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_registry.py pypi --verify
+
+  # Publish only verified outcomes. This job has neither a publishing identity
+  # nor access to any downloaded package artifact. A manual subset retry edits
+  # just its own rows on this release.
+  report:
+    needs: [setup, npm, npm-solid-server, npm-eyereasoner-compat, npm-solid-server-native, pypi-publish]
+    if: >-
+      !cancelled() && needs.setup.result == 'success' && needs.setup.outputs.results != '{}' &&
+      ((needs.setup.outputs.npm == 'true' && needs.npm.result == 'success') ||
+       (needs.setup.outputs.npm == 'false' && needs.npm.result == 'skipped')) &&
+      ((needs.setup.outputs.solid_server == 'true' && needs.npm-solid-server.result == 'success') ||
+       (needs.setup.outputs.solid_server == 'false' && needs.npm-solid-server.result == 'skipped')) &&
+      ((needs.setup.outputs.eyereasoner_compat == 'true' && needs.npm-eyereasoner-compat.result == 'success') ||
+       (needs.setup.outputs.eyereasoner_compat == 'false' && needs.npm-eyereasoner-compat.result == 'skipped')) &&
+      ((inputs.publish_solid_server_native && needs.npm-solid-server-native.result == 'success') ||
+       (!inputs.publish_solid_server_native && needs.npm-solid-server-native.result == 'skipped')) &&
+      ((needs.setup.outputs.pypi == 'true' && needs.pypi-publish.result == 'success') ||
+       (needs.setup.outputs.pypi == 'false' && needs.pypi-publish.result == 'skipped'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Reverify remote release tag before updating the release
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python3 scripts/check-release-source.py --tag "$RELEASE_TAG" --remote-tag origin
+      - name: Record the verified package changelog in the release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_RESULTS: ${{ needs.setup.outputs.results }}
+        run: python3 scripts/release_registry.py report

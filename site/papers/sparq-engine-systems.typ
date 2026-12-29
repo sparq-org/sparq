@@ -1,39 +1,5 @@
-// [OPUS-4.8] sq-gum8.8 — Paper P3: the engine systems paper (the maintainer's extreme-SOTA
-// axis). Positioning: research/paper-selection.md §3.4 (spine) + §3.5 (WASM folded) + §3.6
-// (conformance folded) + §5-P3. Venue plan: PVLDB Vol 20 rolling (monthly through 2027-03-01);
-// second choice ICDE 2027 R2 (2026-11-11) or EDBT 2027 cycle 3 (2026-10-07, stretch). CIDR 2027
-// (2026-08-04) is deliberately NOT targeted — an unbenchmarked systems paper must not be rushed.
-//
-// STATUS: FIRST DRAFT — the SUBMISSION-GATING evaluation has NOT run. This paper's headline
-// claim is a PERFORMANCE + memory claim, and the honesty invariant of the paper factory is that
-// no performance headline may appear before a canonical (deterministic, machine-independent, or
-// canonical-EC2-host) measurement exists. Accordingly EVERY performance/memory figure in this
-// draft is an EXPLICIT at-risk slot rendered by the `at_risk(...)` block below — never a typed
-// number and never a `#headline(...)` call against a record that does not yet exist. The four
-// gating experiments (canonical EC2 baselines vs NATIVE non-Docker competitors; a Sparqloscope
-// run; a qEndpoint memory-honesty comparison; the substrate zero-overhead measurement on the
-// canonical host) are tracked by bead sq-vw3ax.12 and are NOT run by this drafting bead; §8 fixes
-// their methodology so a later measurement cannot steer the framing.
-//
-// Single-source Typst. Registry + evidence-record wiring is the DOWNSTREAM bead sq-gum8.9 — this
-// file deliberately touches neither site/src/data/papers.ts nor site/src/data/paper-evidence.json.
-// Proposed evidence keys for sq-gum8.9 to wire when the gating experiments land (each carries an
-// explicit `environment`; a PERFORMANCE key MUST be environment="canonical" or it cannot be cited
-// via #headline and must stay an at-risk callout):
-//   engine.wasm_bundle_bytes             — deterministic CI ratchet (bench/perf-baseline.json wasm_bundle_bytes); environment="canonical"
-//   engine.store_bytes_per_triple        — deterministic layout ratchet (store_bytes_per_triple); environment="canonical"
-//   engine.dict_bytes_per_term           — deterministic layout ratchet (dict_bytes_per_term); environment="canonical"
-//   engine.conformance_families          — count of spec families with a pinned conformance floor (crates/sparq-conformance scoreboard)
-//   engine.conformance_<family>_floor    — per-family pinned pass floor (SPARQL / OWL-RL / SHACL / RSP / EL / QL / geo / …)
-//   bench.sp2bench_<engine>_geomean      — canonical-EC2 wall-clock vs a NATIVE competitor; environment="canonical" ONLY
-//   bench.sparqloscope_<engine>          — Sparqloscope run on the canonical host; environment="canonical" ONLY
-//   bench.qendpoint_committed_bytes      — qEndpoint memory-honesty comparison (committed RSS, stated method); environment="canonical" ONLY
-//   substrate.overhead_<kernel>          — substrate zero-overhead delta on the canonical host; environment="canonical" ONLY
-// The structural counts written in prose below (six permutations, the family-crate list, the
-// deployment-surface crate list) are architecture facts traced inline to their crate, not
-// measurements; they migrate to #headline(...)/#ev(...) accessors when sq-gum8.9 wires records.
-
-#import "_lib/bench.typ": headline, ev, provenance, authors, anon, paper_heading_numbering
+// CI size floors and conformance counts are independent of the competitive evaluation (sq-vw3ax.12).
+#import "_lib/bench.typ": headline, authors, anon, paper_heading_numbering
 
 #set document(title: "One Substrate, Many Standards: An Out-of-Core SPARQL Engine and a Measured Zero-Overhead Evaluation Core Across the W3C/OGC Spec Families")
 #set text(size: 11pt)
@@ -61,14 +27,9 @@
 #authors()
 
 #align(center)[#text(style: "italic", size: 0.9em)[
-  *DRAFT — in progress.* This paper's headline is a performance and memory claim, and its
-  submission-gating evaluation has _not_ run. Every performance and memory figure below is an
-  explicitly marked at-risk slot; no benchmark number is claimed anywhere in this document. The
-  evaluation methodology (§8) — canonical-host baselines against _native_ (non-container)
-  competitors, a Sparqloscope run, and a memory-accounting-honest comparison against qEndpoint —
-  is fixed here _before_ the measurement so results cannot steer the framing. The architecture,
-  the spec-family breadth, and the correctness evidence (§3–§7) are real and traceable to the
-  codebase today; the competitive numbers are not, and are not asserted.
+  *Draft.* Sections 2 and 7 report the project's CI size baselines and conformance floors.
+  The competitive evaluation and the measurement of shared-kernel overhead remain open
+  (sq-vw3ax.12). Section 8 specifies the method in advance.
 ]]
 
 #heading(level: 2, numbering: none, outlined: false)[Abstract]
@@ -90,13 +51,11 @@ SPARQL's total term order — is extracted into a single leaf crate consumed unc
 engine _and_ by every standards family (the OWL 2 RL/EL/QL reasoners, RIF-Core, an RSP-QL stream
 processor, GeoSPARQL, and SHACL), so breadth is not a bag of independent subsystems but one core
 carrying many standards. We frame breadth as a _measured-substrate_ claim, not a feature list:
-the extraction is validated as behaviour-neutral by deterministic byte-exact ratchets and a
-cross-family differential conformance scoreboard, and the marginal cost of the shared kernel over
-the engine's hand-tuned original is a measurement (§8), not an assertion. We are explicit about
-what is _not_ yet measured: the competitive performance and memory-frugality numbers that a
-reviewer will demand are gated on a canonical-host evaluation against native competitors, a
-Sparqloscope run, and a memory-accounting-honest comparison against qEndpoint; this draft fixes
-that methodology and states, everywhere a number would go, that the number does not yet exist.
+we track layout and bundle size in CI and check behaviour against a cross-family conformance
+scoreboard. Measuring the marginal cost of the shared kernel over the engine's hand-tuned
+original requires a separate experiment. Section 8 specifies that experiment and the
+comparisons with native competitors, including a Sparqloscope run and a comparison of
+memory use against qEndpoint.
 
 == Introduction
 
@@ -172,19 +131,16 @@ not hold the term bytes in RAM. The consequence is the frugality property: both 
 _and_ the dictionary are out-of-core, and a graph substantially larger than physical memory is
 queryable with a resident set bounded by the working set of the query, not the size of the data.
 
-*Deterministic layout ratchets.* The layout has two machine-independent, deterministic size
-metrics — the store's bytes-per-triple and the dictionary's bytes-per-term — pinned as CI
-ratchets, so a regression in the on-disk footprint fails the build. These are _deterministic_
-(a fixed function of the input, identical on any machine), which is exactly why they may become
-canonical headline evidence when wired (§8); the draft names them without a value.
+*In-memory layout.* On the fixed synthetic graph used in CI, the reference values are
+#headline("engine.store_bytes_per_triple") bytes per triple for the store and
+#headline("engine.dict_bytes_per_term") bytes per term for the dictionary. The loader
+reports rounded in-memory sizes. These figures exclude process overhead and do not
+measure the on-disk format. CI checks each metric against its own regression band
+in `bench/perf-baseline.json`.
 
 #at_risk[
-  The competitive storage-footprint and query-latency numbers — bytes-per-triple against HDT and
-  qEndpoint, cold- and warm-cache scan latency against native QLever and Virtuoso — are gated on
-  the canonical-host evaluation (§8). The _deterministic_ layout ratchets above are machine-
-  independent and will be cited via the paper-factory canonical accessor once wired
-  (`engine.store_bytes_per_triple`, `engine.dict_bytes_per_term`); the _competitive_ comparison
-  numbers are canonical-EC2 measurements that do not yet exist.
+  Comparing storage footprint against HDT and qEndpoint and cold- and warm-cache scan
+  latency against native QLever and Virtuoso requires the evaluation in §8.
 ]
 
 == Query evaluation: mixed binary, worst-case-optimal, and bind joins <eval>
@@ -237,14 +193,10 @@ not a runtime indirection. The extraction is therefore expected to be _behaviour
 _performance-neutral_ by construction — a code-move-and-generalise, not a rewrite — and that
 expectation is exactly what the measurement in §8 is designed to confirm or falsify.
 
-*How zero-overhead is validated, not asserted.* Two mechanisms make "zero measured marginal
-overhead" a testable claim rather than a slogan. First, the deterministic byte-exact ratchets
-(the WebAssembly bundle size, the store and dictionary layout metrics) are unchanged by the
-extraction — a behaviour-altering move would move a byte and fail the ratchet. Second, the
-cross-family differential conformance floors (§7) are bit-stable across the extraction — a
-semantics-altering move would change a conformance result. The remaining question — whether the
-generalised kernel costs any _wall-clock_ over the engine's hand-specialised original — is a
-micro-benchmark on the canonical host, and it is the substrate half of the §8 gate.
+*Testing the cost of sharing.* The layout and WebAssembly size checks bound growth in the
+measured artifacts. The conformance floors (§7) check for lost test cases across families.
+Neither check measures execution time. To isolate that cost, the microbenchmark in §8
+compares the shared kernel with the original hand-specialised implementation.
 
 #at_risk[
   The substrate zero-overhead result — the wall-clock delta of the shared kernel versus the
@@ -279,37 +231,25 @@ hiding it behind a product surface.
 
 == Correctness and deployment evidence <evidence>
 
-*Cross-family differential conformance scoreboard.* Correctness is the load-bearing evidence for a
-_shared_ core: if two families shared a kernel but diverged on the standards, the sharing would be
-a bug, not a feature. The engine carries a cross-family conformance scoreboard
-(`crates/sparq-conformance`) that pins a machine-checked pass floor per standard — the SPARQL
-suites, RDFS/OWL-RL entailment, SHACL core and SHACL-SPARQL, the OWL EL and QL profiles,
-D-entailment, GeoSPARQL, RSP, JSON-LD, and the protocol/service-description lanes — and fails the
-build if any floor regresses. The scoreboard is a differential gate, not a self-report: a family's
-results are checked against the standard's own test manifests, and the floors are the appendix
-evidence that the shared substrate has not been shared at the cost of conformance. We are careful
-about what a scoreboard is and is not: it is _self-evaluation against fixed suites_, strong for
-demonstrating that breadth is not achieved by cutting corners, but it is not community-adoption
-evidence and we do not present it as such (§9).
+*Cross-family conformance.* The central scoreboard in `crates/sparq-conformance` tracks
+#headline("conformance.suite_count") standards suites. Their floors sum to
+#headline("conformance.cross_family_total") cases. The SPARQL and inference suites
+credit both passes and documented divergences. The SPARQL
+floor is #headline("conformance.sparql_floor"), the inference floor is
+#headline("conformance.inference_floor"), and the SHACL Core floor is
+#headline("conformance.shacl_core_floor"). CI checks each floor separately, so an
+improvement in one suite cannot offset a regression in another. The sum excludes
+project-specific extensions. The suites use different units of testing, so the total
+describes coverage of these fixed tests and cannot establish general correctness.
 
-*Deployment surface: one core, compiled to the browser.* The same evaluation core compiles to
-WebAssembly and runs client-side — the full SPARQL 1.1 engine including Leapfrog Triejoin, plus
-reasoning, RSP, SHACL, and text-search WASM surfaces — under a _deterministic_ bundle-size ratchet
-that fails CI if the compiled artifact grows. Following the honest verdict of the project's own
-paper-selection audit, we do _not_ claim compiling to WebAssembly as a contribution: Oxigraph,
-Comunica @comunica, and others already run SPARQL in the browser, and DuckDB-Wasm @duckdb-wasm set
-the bar for "X-in-WASM as a first-tier result" with async workers, a paged browser filesystem, and
-JS UDFs — engineering we have not done. The WASM story is therefore one _deployment-surface_
-section and one _deterministic_ figure (the bundle-size ratchet), evidence that the shared core is
-portable and size-bounded, not a headline.
-
-#at_risk[
-  The per-family conformance floor counts and the deterministic bundle-size figure are exact,
-  machine-independent facts and will be cited via the canonical accessor once wired
-  (`engine.conformance_families`, `engine.conformance_<family>_floor`, `engine.wasm_bundle_bytes`).
-  They are named without a value here only because the evidence-record wiring is the downstream
-  bead `sq-gum8.9`; they are _not_ competitive performance numbers and are not gated on §8.
-]
+*Deployment in the browser.* The core SPARQL engine also compiles to WebAssembly. Its CI
+reference size is #headline("engine.wasm_bundle_bytes") bytes for the stripped
+`sparq-wasm` module built with the `release-wasm` profile. This measures the module before
+binding generation or further optimisation. Optional capabilities such as reasoning,
+stream processing and SHACL have separate builds. Other engines already run in the
+browser, including Oxigraph and Comunica @comunica. DuckDB-Wasm @duckdb-wasm also provides
+asynchronous workers and a paged browser filesystem. Our size check addresses the cost
+of deploying the shared core.
 
 == Evaluation methodology (fixed before the measurement) <methodology>
 
@@ -344,10 +284,9 @@ constraint stated:
   claim_, and the honest disposition, decided now, is to report it as measured and re-scope the
   "zero-overhead" language to the measured bound rather than the aspiration.
 
-Reporting rules, fixed now: every performance and memory figure is a canonical-host record cited
-through the paper-factory evidence accessor; the deterministic ratchets (bundle size, layout
-bytes, conformance floors) are reported as the machine-independent facts they are; and any
-experiment that does not favour the engine is reported alongside those that do.
+We report the CI reference values separately from the canonical-host experiments.
+We require canonical evidence for competitive figures and report unfavourable outcomes
+alongside favourable ones.
 
 == Limitations and honest status <limitations>
 
@@ -367,10 +306,9 @@ correctness, and it is _not_ evidence that anyone outside the project uses the e
 present the scoreboard as community-reuse evidence; external adoption, were it to exist, would be a
 separate and stronger claim.
 
-*The substrate claim rests on a measurement not yet taken.* "Zero measured marginal overhead" is
-falsifiable and, in this draft, unfalsified only because §5's micro-benchmark is part of the §8
-gate. The deterministic ratchets bound the _behavioural_ neutrality of the extraction today; the
-_wall-clock_ neutrality is the pending measurement, and the claim is scoped to it.
+*Shared-kernel overhead.* The size baselines bound growth in specific artifacts,
+and the conformance checks exercise the shared code. Quantifying the cost of sharing
+requires the direct comparison described in §8.
 
 *Fragment and scope.* The out-of-core claim is bounded by the working-set behaviour of the query,
 not a promise of RAM-independence for adversarial full-scan workloads; the breadth claim covers
@@ -410,9 +348,8 @@ deterministic bundle-size ratchet.
 
 *Delta.* Against all of the above, the paper's delta is: (i) a single out-of-core engine that
 carries SPARQL query, the OWL profiles, RIF, RSP, GeoSPARQL, and SHACL over _one_ evaluation core;
-(ii) that core extracted into a shared substrate whose behavioural neutrality is validated by
-deterministic ratchets and a differential conformance scoreboard, and whose wall-clock neutrality
-is a stated pending measurement; and (iii) an honesty discipline — canonical-only performance
+(ii) a shared substrate checked against CI size baselines and a cross-family conformance
+scoreboard, with the cost of sharing addressed by the experiment in §8, and (iii) an honesty discipline — canonical-only performance
 records, an explicitly-stated memory-accounting method, losses reported — that makes the
 extreme-SOTA claim falsifiable rather than promotional.
 
@@ -425,12 +362,9 @@ core. We described an out-of-core engine — six memory-mapped permutation index
 lineage, inline-tagged ids in the QLever/Virtuoso lineage, a mixed binary/worst-case-optimal/bind
 join evaluator — whose evaluation core is extracted into a single substrate shared unchanged across
 SPARQL query, the OWL profiles, RIF, RSP, GeoSPARQL, and SHACL. We framed breadth as a
-measured-substrate claim, validated the extraction's behavioural neutrality with deterministic
-ratchets and a cross-family differential conformance scoreboard, and — crucially — refused to
-assert the competitive performance and memory numbers that the extreme-SOTA claim ultimately rests
-on, because the canonical-host evaluation that would earn them has not run. That evaluation, whose
-methodology (including the contestable memory-accounting method) is fixed in this draft, is the
-next step; whatever it shows will be reported against the rules committed here.
+claim about shared implementation and reported the CI size and conformance baselines that
+constrain it. Competitive performance, memory use and the overhead of sharing remain
+empirical questions for the canonical-host evaluation described in §8.
 
 #heading(level: 2, numbering: none)[References]
 
@@ -448,7 +382,7 @@ next step; whatever it shows will be reported against the rules committed here.
     standards families in `crates/sparq-reason{,-el,-ql,-dl}`, `-rsp`, `-geo`, `-shacl`, and the
     cross-family scoreboard in `crates/sparq-conformance`. Design record:
     `research/shared-eval-substrate.md`. Positioning per `research/paper-selection.md` §3.4/§3.5/§3.6
-    + §5-P3. Performance and memory numbers will flow through the paper-factory canonical evidence
-    accessor (bead `sq-gum8.9`) once the §8 experiments run; none appears here.
+    + §5-P3. Size baselines and conformance floors come from the bound records in
+    `paper-evidence.json`.
   ]
 ]

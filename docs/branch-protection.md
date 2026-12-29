@@ -212,6 +212,10 @@ and the slow list. Neither is the whole workspace: `cargo test --workspace`,
   back to everything. A change to the crate itself runs its short suite with the default
   prover; the Arkworks prover (`--no-default-features`) is not built before the merge.
   `zk-exact-engine.yml` runs the complete suites on both after it.
+- **The zkRDF tests behind a dependency.** A change to `sparq-core` or `sparq-substrate` compiles
+  and lints `sparq-zkrdf` but does not run its tests, unless the check falls back to everything.
+  `ci-main.yml` runs them after the merge, at most an hour apart. A change to the crate itself
+  runs all of them here.
 - **The live Noir tests,** on either tier. The gate installs neither `nargo` nor `bb` and
   declares that with `SPARQ_ZK_ALLOW_MISSING_TOOLCHAIN`, so the tests of `sparq-zk*` that
   need them print a named skip. `zk-toolchain.yml` installs both and runs them.

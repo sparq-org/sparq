@@ -556,21 +556,25 @@ class Plan(unittest.TestCase):
                 self.assertIn("clippy (deny warnings, affected and changed crates)",
                               steps_that_run(values))
 
-    def test_exact_suite_follows_direct_changes_only_in_either_tier(self):
-        crate = "sparq-zk-exact"
-        for tier in ("quick", "full"):
-            for changed in ([crate], ["sparq-core"], ["sparq-core", crate]):
-                with self.subTest(tier=tier, changed=changed):
-                    plan = ci_fast_scope.Plan(tier, True, "", changed, sorted(set(changed) | {crate}))
-                    values = ci_fast_scope.outputs(plan)
-                    self.assertEqual(values["zk_exact"], str(crate in changed).lower())
-                    self.assertEqual(crate in values["clippy"], crate in changed)
-                    for key in ("packages", "filterset", "doc_packages"):
-                        self.assertNotIn(crate, values[key])
-                    ran = steps_that_run(values)
-                    self.assertEqual("Exact proofs (short suite)" in ran, crate in changed)
-                    self.assertIn("Install cargo-nextest", ran)
-                    self.assertEqual("Tests (nextest)" in ran, "sparq-core" in changed)
+    def test_the_proof_suites_follow_direct_changes_only_in_either_tier(self):
+        """A dependency's change reaches both after the merge."""
+        steps = {"sparq-zk-exact": ("zk_exact", "Exact proofs (short suite)"),
+                 "sparq-zkrdf": ("zkrdf", "Run the zkRDF unit, integration and documentation tests")}
+        for crate, (output, step) in steps.items():
+            for tier in ("quick", "full"):
+                for changed in ([crate], ["sparq-core"], ["sparq-core", crate]):
+                    with self.subTest(crate, tier=tier, changed=changed):
+                        plan = ci_fast_scope.Plan(tier, True, "", changed, sorted(set(changed) | {crate}))
+                        values = ci_fast_scope.outputs(plan)
+                        self.assertEqual(values[output], str(crate in changed).lower())
+                        # The full tier still compiles zkRDF for a change to the store.
+                        linted = crate in changed or (crate == "sparq-zkrdf" and tier == "full")
+                        self.assertEqual(f"-p {crate}" in values["clippy"], linted)
+                        for key in ("packages", "filterset", "doc_packages"):
+                            self.assertNotIn(crate, values[key])
+                        ran = steps_that_run(values)
+                        self.assertEqual(step in ran, crate in changed)
+                        self.assertEqual("Tests (nextest)" in ran, "sparq-core" in changed)
 
     # -- no Rust effect --------------------------------------------------------
     #: Outside `crates/` and `vendor/`, a path is inert unless the two tables name it or
@@ -1455,7 +1459,7 @@ class Wiring(unittest.TestCase):
                 *modules, function = name.split("::")
                 for module in modules:
                     self.assertRegex(module, r"^\w+$")
-                    decl = re.search(rf"(?m)^([ \t]*)(?:pub\(super\) )?mod {module}\s*([;{{])", source)
+                    decl = re.search(rf"(?m)^([ \t]*)(?:pub(?:\(\w+\))? )?mod {module}\s*([;{{])", source)
                     self.assertIsNotNone(decl, module)
                     directory /= module
                     if decl[2] == ";":

@@ -65,6 +65,7 @@ on:
       - post-merge
       - proof-methods
       - Python bindings
+      - release-train
       - scorecard
       - shacl-diff-fuzz
       - site-e2e

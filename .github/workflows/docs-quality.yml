@@ -200,6 +200,15 @@ jobs:
           # needs: tools crates/sparq-lws-core/conformance/** crates/*/earl-report.sh
           python3 scripts/tests/test_earl_frozen_specs.py
 
+          # The version pull request and the registry uploads. The release train merges by itself.
+          # needs: scripts/release*.py scripts/lib/** scripts/main_health.py
+          # needs: scripts/ci_exact_evaluator_paths.py scripts/tests/_release_fixture.py
+          # needs: scripts/tests/test_release_*.py .github/workflows/release-train.yml
+          python3 scripts/tests/test_release_train.py
+          python3 scripts/tests/test_release_prepare.py
+          python3 scripts/tests/test_release_content.py
+          python3 scripts/tests/test_release_registry.py
+
           # The crates.io protections. The release runs on main only, where a mistake is final.
           # needs: tools Cargo.lock crates/** gui/** js/** packages/** docs/release.md
           python3 scripts/tests/test_release_publish_guard.py
@@ -285,6 +294,7 @@ jobs:
 
           # SUITES OF THE CI SCRIPTS, which read only scripts, workflows and their settings.
           # needs: tools
+          python3 scripts/tests/test_release_workflows.py
           python3 scripts/tests/test_merge_queue.py
           bash scripts/tests/test_beir_gather_sentinel.sh
           bash scripts/tests/test_worktree_gc_completed.sh
