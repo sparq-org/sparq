@@ -187,7 +187,7 @@ jobs:
       CARGO_INCREMENTAL: "0"
       SPARQ_ZK_LIVE_LEDGER: ${{ github.workspace }}/.zk-query-package-${{ github.run_id }}-${{ github.run_attempt }}.txt
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
@@ -260,7 +260,7 @@ jobs:
       CARGO_INCREMENTAL: "0"
       SPARQ_ZK_LIVE_LEDGER: ${{ github.workspace }}/.zk-query-hosted-${{ github.run_id }}-${{ github.run_attempt }}.txt
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install query gate dependencies
         run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
       - name: Restore query build cache
@@ -303,7 +303,7 @@ jobs:
       CARGO_INCREMENTAL: "0"
       SPARQ_ZK_LIVE_LEDGER: ${{ github.workspace }}/.zk-query-full-${{ github.run_id }}-${{ github.run_attempt }}.txt
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install query gate dependencies
         run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
       - name: Restore query build cache
@@ -346,7 +346,7 @@ jobs:
       # This records accidental omissions; test code shares access to the path.
       SPARQ_ZK_LIVE_LEDGER: ${{ github.workspace }}/.zk-live-ledger-${{ github.run_id }}-${{ github.run_attempt }}.txt
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # sq-9jnj — changed-files gate for the merge queue. The `merge_group`
       # event ignores `paths` filters, so without this the ~60min forge suite would run

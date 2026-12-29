@@ -75,7 +75,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
       # THE ONE DECISION POINT, and the first step: everything below is keyed on its
@@ -249,7 +249,7 @@ jobs:
       # floating to whatever is newest on the day.
       - name: Install cargo-nextest
         if: steps.plan.outputs.tests_any == 'true'
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: nextest@0.9.108
       # `--profile ci` (full) = the retry policy in .config/nextest.toml and EVERY test;
