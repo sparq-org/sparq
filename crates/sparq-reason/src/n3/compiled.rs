@@ -908,7 +908,7 @@ impl Compiler {
                         return false;
                     };
                     super::visit_formula_matches(&pairs, &empty, run, |b| {
-                        super::independent_firing(&b, &us, super::serialize::UNIVERSAL_VAR)
+                        super::independent_match(&b, &us[0], super::serialize::UNIVERSAL_VAR)
                     })
                 });
                 if let Some(reason) = run.get() {
