@@ -345,7 +345,7 @@ An empty pair of templates prints as `INSERT { }` before `WHERE` or `USING`.
   replay it onto a second (e.g. durable mirror) graph WITHOUT re-executing the text. Use this when
   mirroring a sequence of updates so non-deterministic functions (`NOW()`/`RAND()`/`UUID()`/`BNODE()`)
   and `LOAD <remote>` are not re-rolled on the second graph (the server's `--persist` path uses it).
-  Durable application syncs one journal frame before materialization and calls `finish_txn()`;
+  Durable application syncs one journal frame, with graph creations and removals, before materialization and calls `finish_txn()`;
   WALs and named layout are flushed at checkpoint before retained frames are discarded.
   A failure after that commit point requires reopen and may recover the entire update.
 - `where_update_effects(&Graph, &spargebra::Update, reads, &QueryBudget) -> Result<Option<Vec<UpdateEffect>>, String>`
@@ -414,7 +414,8 @@ worse in either direction). `PlanNode::to_json()` emits a hand-written JSON proj
 `PlanNode::max_q_error()` is the whole-plan worst. `SlowQueryRing::new(n)` is a bounded ring keeping the
 N worst-by-wall-time analyzed plans (`record` / `push` / `slowest` / `to_json`) for an ops slow-query
 view; `slowest_with_time` adds when each was pushed. Honest boundaries: only BGP nodes carry an estimate (the only operators the planner sizes);
-q-error is `None` when either side is 0; `nanos` are always 0 on wasm32.
+q-error is `None` when either count is zero or a value join stopped at its cap.
+`nanos` are always zero on wasm32.
 
 Under the same `explain-json` feature, `plan.to_mermaid()` and `plan.to_dot()` return
 standalone Mermaid flowchart and Graphviz DOT source, respectively (no new dependencies).
@@ -1578,12 +1579,23 @@ SPARQL Update `USING` identity behavior.
   `"1"^^xsd:boolean` when the constant was `true`. The algebra rewrite remains IRI-only.
   Both optimizations require mandatory equality conjuncts, filters without function calls or
   EXISTS, no triple-term patterns, no strict numeric capacity or temporal year range, and no
-  proof trace. The join charges a row or byte budget and polls a deadline or cancellation
-  flag. Literal seeding declines correlated evaluation and constants
-  without a safe key, including floats and dates. ASK can probe from one anchor through a
-  shared endpoint to the other anchor before evaluating both components. A candidate
-  must pass SPARQL value comparison. A miss resumes the component plan because distinct
-  RDF terms can denote equal values. LIMIT retains the value join.
+  proof trace. Date and dateTime keys distinguish the family and timezone presence, adjust
+  for offsets and preserve every significant fractional digit. Float comparisons include
+  candidates from numeric promotion. The join polls deadlines and cancellation flags.
+  Row and byte limits apply to each component and the cumulative candidate pairs of each
+  join, including fallback comparisons and pairs rejected by filters. This can be stricter
+  than a product that checks separate blocks, so an eligible query that exceeds a limit
+  retries once with the original plan. Literal seeding declines correlated evaluation and
+  constants without a safe key, including floats and dates. ASK can probe
+  from one anchor through a shared endpoint to the other before evaluating both
+  components. A candidate must pass SPARQL value comparison. A miss resumes the
+  component plan because distinct RDF terms can denote equal values. ASK and LIMIT
+  can stop the join early, including below UNION, OPTIONAL and BIND. EXPLAIN shows
+  the cap (one for ASK, otherwise OFFSET plus LIMIT) and when the plan tries leading
+  blocks before reading full components.
+  Budgeted ANALYZE keeps that cap, even with only a deadline or cancellation flag.
+  Unbudgeted ANALYZE can count a direct join in full. A join marked `stopped at cap`
+  retains its estimate but contributes no q-error.
   With `dp-planner`, an unordered projection or ASK can reduce the rows materialized
   in filtered UNION arms. Two constant tests on one subject must supply a single key.
   Ordinary sideways information passing binds the IRI before the arm checks a mandatory

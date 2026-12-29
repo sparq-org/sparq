@@ -5,9 +5,10 @@
   merge_queue.py list | drain | leave <PR>
 
 Call when the review of that exact head is clean, even while checks run, and
-again when they finish. Each drain attempts everybody's ready work. A viable
-older entry reserves only crates it changes and changes that would conflict.
-Its reservation expires even if nobody comes back. A repaired head keeps its
+again when they finish. Each drain attempts everybody's ready work.
+An older entry blocks conflicts from the start. It reserves its crates after
+ci-fast passes on that head, or at once if the run cannot be read or refreshed.
+The hold lasts through reruns until its deadline. A repaired head keeps its
 place. Only merge-now.sh can authorize a merge, from fresh reads.
 
 Each PR lives in one replaceable file. A delayed directory listing can affect
@@ -168,6 +169,7 @@ class GitHub:
         # The remote count survives leave/rejoin, a replaced file and a reopened PR.
         latest = max(runs, key=lambda r: r["run_number"])
         return {**latest, "repeats": sum(r["run_attempt"] - 1 for r in runs),
+                "passed": any(r["conclusion"] == "success" for r in runs),
                 "busy": any(r["status"] != "completed" for r in runs)}
 
     def rerun(self, run: int) -> None:
@@ -184,6 +186,11 @@ class GitHub:
         return steps[0]["conclusion"] if len(steps) == 1 else None
 
     def can_retest(self, run: dict) -> bool:
+        if run["status"] != "completed":
+            # A pending job has no result yet. Read the workflow on the fetched head.
+            workflow = self.git("show", f"{run['head_sha']}:.github/workflows/ci-fast.yml")
+            return workflow.returncode == 0 and sum(
+                line.strip() == f"- name: {REFRESH}" for line in workflow.stdout.splitlines()) == 1
         return self.refresh_step(run) == ("skipped" if run["run_attempt"] == 1 else "success")
 
     def git(self, *args: str) -> subprocess.CompletedProcess:
@@ -321,11 +328,11 @@ def needs_attention() -> None:
 class Queue:
     def __init__(self, gh, at: dt.datetime) -> None:
         self.gh, self.at, self.say = gh, at, []
-        self.files: dict[int, set[str]] = {}
+        self.reserved: dict[int, set[str]] = {}
         self.merged: set[tuple[int, str]] = set()
 
     def in_the_way(self, e: dict, after: str, holder: dict) -> str:
-        shared = self.files[e["pr"]] & self.files[holder["pr"]]
+        shared = self.reserved[e["pr"]] & self.reserved[holder["pr"]]
         if shared:
             return "both change " + " ".join(sorted(shared))
         # Use the reviewed objects, never a mutable pull ref.
@@ -383,11 +390,19 @@ class Queue:
         if after is None:
             e["note"] = "conflicts with main, resolve it and get the new head reviewed"
             return "stuck"
-        self.files[pr] = crates(self.gh.files(pr, pull["changed_files"]))
+        self.reserved[pr] = crates(self.gh.files(pr, pull["changed_files"]))
         run = self.gh.newest_run(sha)
         if run and run["status"] == "completed" and run["conclusion"] != "success":
             e["note"] = f"ci-fast ended as {run['conclusion']}, inspect the run and fix it"
             return "stuck"
+        if not run or run["status"] != "completed" or run.get("busy"):
+            if (run and run["status"] in ("queued", "in_progress") and run["conclusion"] is None
+                    and not (e["reruns"] or run["repeats"] or run.get("passed"))
+                    and self.reserved[pr] and self.gh.can_retest(run)):
+                # Keep the entry for conflict checks even when it reserves no crates.
+                self.reserved[pr].clear()
+            e["note"] = "waiting for ci-fast to finish"
+            return "waiting"
         if e["fixes_main"] != "1":
             for holder in holders:
                 if holder["pr"] == pr or holder["joined"] > e["joined"]:
@@ -395,9 +410,6 @@ class Queue:
                 if why := self.in_the_way(e, after, holder):
                     e["note"] = f"waits for #{holder['pr']}, which is before it: {why}"
                     return "waiting"
-        if not run or run["status"] != "completed" or run.get("busy"):
-            e["note"] = "waiting for ci-fast to finish"
-            return "waiting"
         blocked = docs_check(self.gh.docs_runs(sha), pull, e["fixes_main"] == "1", e.get("side_check_ok", ""))
         if blocked:
             code, e["note"] = blocked
@@ -447,7 +459,7 @@ class Queue:
                 if state == "gone":
                     self.say.append(f"#{e['pr']} left the queue: {e['note']}")
                 continue
-            if (state == "waiting" and e["pr"] in self.files
+            if (state == "waiting" and e["pr"] in self.reserved
                     and self.at - dt.datetime.fromisoformat(e["hold_from"]) <= HOLD):
                 holders.append(e)
             e["state"] = state

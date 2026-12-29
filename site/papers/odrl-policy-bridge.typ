@@ -746,11 +746,10 @@ sparq repository (`github.com/sparq-org/sparq`). The bridge is the opt-in `odrl-
 feature of the `sparq-solid` crate; the stateful count path is the opt-in `count-enforcement`
 feature of the `sparq-policy` crate; the four §5.1 invariants are ordinary `cargo test`
 regression tests that the repository's scheduled CI runs with those features enabled (the
-non-anonymous footer of this paper names the exact test files). Every figure in this paper is
-injected at build time from a committed evidence file (`site/src/data/paper-evidence.json`)
-whose records must be deterministic, machine-independent, and checked against a named test or
-other committed source; the Typst source of this paper is committed alongside it, and the PDF
-and the in-site HTML render from that single source. The third-party conformance suite used by
+non-anonymous footer of this paper names the exact test files). The build resolves this paper's figures from the
+bindings in `site/src/data/paper-evidence.json`. Each headline result traces to a named test
+or other committed source. The PDF and in-site HTML use the same Typst source and resolved
+evidence. The third-party conformance suite used by
 the ODRL evaluator (the SolidLab ODRL Test Suite, MIT) is fetched by script, not vendored.
 Stated so the availability claim is no wider than the estate: the §5.3 comparative-study
 corpus and its normalisation script are _not yet staged_ — they will be published alongside

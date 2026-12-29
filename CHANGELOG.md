@@ -57,6 +57,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **sparq-reason** now shares one id-level rules kernel across the opt-in
+  `compiled-rules`, `datalog` and `rif-core` features. RIF-Core evaluates ordinary
+  rules directly and reuses N3's fast path for transitive rules. Newly derived
+  facts can bind a function output for a value check, as in exported N3. IRIs
+  beginning with `=` pass through the N3 parser. Datalog `NOT` groups stop at
+  the first match for each distinct outer key. The public APIs and compiled N3
+  limits are unchanged.
 - **zk/sparql-evaluator:** the RISC Zero SDK moves to 3.2.0, with `risc0-build` 3.0.8 and the
   matching circuit crates. Some of the versions used before are yanked from crates.io. The guest images
   have new identities, the backend identifiers of the zkVM methods name 3.2.0, and `r0vm` 3.2.0 is
@@ -100,10 +107,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   loads, and a list directly in a graph container are valid again. `sparq-core` no
   longer depends on `oxjsonld`.
 
+- **sparq-solid:** on a directory-backed store, a request with several operations can
+  include a `DELETE`/`INSERT … WHERE` with a variable `GRAPH` target. It commits as one
+  journal frame, so a crash leaves all of it or none. It is still refused, before
+  anything is written, when the default graph is in memory over directory-backed named
+  graphs, or when the request drops a graph name the dataset stores more than once.
+
+- **sparq-core / sparq-engine:** while a committed journal frame is not fully applied,
+  `Graph::check_writable`, `commit_txn_ops` and the update entry points return an error
+  until the store is reopened, which recovers the frame. A caller that commits a frame
+  itself must call `finish_txn` before the next commit or update.
+
+- **sparq-core:** a journaled commit that creates named graphs is refused before it is
+  written when the store has almost no graph slot ids left; `save` renumbers them.
+
+- **sparq-solid:** `PodStore::new` over a directory-backed store that must be reopened
+  first keeps that store and refuses every request, instead of serving an in-memory fork.
+
 - **Python:** `repr()` of a triple term is now `Term(<<( s p o )>>)` instead of the bare
   `Term(s p o)`, and carriage returns in literals are escaped.
 
 ### Fixed
+
+- **sparq-core:** saving or building a store over an earlier one removes its write-ahead
+  logs, so the next open does not replay old records over the new data.
 
 - **sparq-reason-ql** now returns answers that require two projected variables to
   agree or a projected variable to equal a constant. Branch filters and VALUES see

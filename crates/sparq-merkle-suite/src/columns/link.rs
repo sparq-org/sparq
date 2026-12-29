@@ -132,7 +132,7 @@ pub fn issue(
     let document = canonicalize_nquads_bounded(input, &LIMITS).map_err(|_| INVALID)?;
     let key = secret.public_key();
     let opening = project(&document, times, key.suite(), super::SCHEMA)?;
-    let message = opening.digest(method, key.words(), &salt, MESSAGE)?;
+    let message = opening.digest(method, &key.words(), &salt, MESSAGE)?;
     Ok(Credential {
         document,
         method: method.into(),
@@ -149,7 +149,7 @@ pub fn open(c: &Credential) -> Result<(Opening, Fr), Error> {
         return Err(INVALID);
     }
     let opening = project(&c.document, c.times, c.key.suite(), super::SCHEMA)?;
-    let message = opening.digest(&c.method, c.key.words(), &c.salt, MESSAGE)?;
+    let message = opening.digest(&c.method, &c.key.words(), &c.salt, MESSAGE)?;
     if !c.key.verify(message, &c.signature) {
         return Err(INVALID);
     }

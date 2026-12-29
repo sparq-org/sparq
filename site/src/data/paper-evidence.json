@@ -1,9 +1,8 @@
 {
-  "_comment": "[OPUS-4.8] sq-gum8 — paper-bound EVIDENCE for the academic paper factory. Distinct from benchmarks.generated.json (which is per-commit TIMING, all environment=indicative on the dev work-box). Every record here is a DETERMINISTIC, machine-INDEPENDENT metric (recall floor / answer-safety invariant / cost-model crossover / conformance ratchet floor) lifted from a real test or the central conformance scoreboard, so environment=canonical. The honesty gate in scripts/build-papers.mjs FAILS the build if a paper-bound headline table references an environment=indicative record. To add a number a paper may cite as a headline, it MUST appear here as environment=canonical and trace to a named test or const (the `source` field).",
+  "_comment": "Paper evidence bindings. Edit the source or the binding for live records. Dated results keep their value and are marked frozen. The site and Typst read src/generated/paper-evidence.json, written by scripts/verify-paper-evidence.py.",
   "schemaVersion": 2,
   "records": {
     "filtered_ann.recall_at_10_floor": {
-      "value": 0.90,
       "unit": "recall@10",
       "environment": "canonical",
       "kind": "deterministic-floor",
@@ -19,10 +18,9 @@
         "anchor": "filtered_traversal_recall_vs_exact_on_broad_mask",
         "match": "recall >= {value}"
       },
-      "note": "Asserted floor: filtered-traversal recall@10 vs the EXACT-filtered ground truth (nearest_exact_filtered) is gated >= 0.90 on a 20k synthetic set under a ~50% mask. Machine-independent (a deterministic seed + an assertion threshold), not a timing."
+      "note": "The filtered traversal test gates recall@10 against nearest_exact_filtered on a deterministic synthetic set with a broad mask."
     },
     "ann.recall_at_10_floor": {
-      "value": 0.95,
       "unit": "recall@10",
       "environment": "canonical",
       "kind": "deterministic-floor",
@@ -37,10 +35,9 @@
         "anchor": "hnsw_recall_at_10_vs_brute_force_on_50k",
         "match": "recall >= {value}"
       },
-      "note": "Asserted floor: unfiltered HNSW recall@10 vs exact brute force is gated >= 0.95 on a 50k random set. The underlying ANN machinery is unmodified prior art; this floor bounds the approximation the filter operates over."
+      "note": "The unfiltered HNSW test gates recall@10 against exact brute force on a seeded random set. This floor bounds the approximation the filter operates over."
     },
     "filtered_ann.prefilter_equals_postfilter": {
-      "value": true,
       "unit": "boolean-invariant",
       "environment": "canonical",
       "kind": "answer-safety-invariant",
@@ -53,7 +50,6 @@
       "note": "Proven by assert_eq: the filtered top-k is byte-identical (same ids, same order) to post-filtering the unfiltered top-k by the same BGP constraint, and is a subset of the unfiltered top-k. This is the answer-safety claim: pre-filtering narrows, never widens, and never changes the answer."
     },
     "filtered_ann.transitive_equals_postfilter": {
-      "value": true,
       "unit": "boolean-invariant",
       "environment": "canonical",
       "kind": "answer-safety-invariant",
@@ -66,7 +62,6 @@
       "note": "A multi-hop constraint (?node :owns ?x . ?x a :Vehicle) restricts ?node to the projection of the join-connected sub-BGP and matches post-filtering the unfiltered top-k by that same transitive constraint; a disconnected pattern does not affect the mask."
     },
     "filtered_ann.cyclic_equals_postfilter": {
-      "value": true,
       "unit": "boolean-invariant",
       "environment": "canonical",
       "kind": "answer-safety-invariant",
@@ -79,7 +74,6 @@
       "note": "Connected-component mask derivation terminates (fixpoint worklist) and stays answer-equal to post-filter even when the constraining sub-BGP contains a cycle (?node :owns ?x . ?x :ownedBy ?node)."
     },
     "filtered_ann.prefilter_crossover": {
-      "value": 0.5,
       "unit": "mask-selectivity-fraction",
       "environment": "canonical",
       "kind": "cost-model-crossover",
@@ -90,10 +84,9 @@
         "file": "crates/sparq-vectors/src/cost.rs",
         "anchor": "DEFAULT_CROSSOVER"
       },
-      "note": "Deterministic decision rule (not a measured latency): pre-filter is chosen iff m*scatter_penalty <= n, i.e. with the default scatter_penalty 2.0, iff the mask admits <= half the store. Whichever branch is picked the returned top-k is identical, so a mis-estimate costs throughput, never correctness."
+      "note": "The cost model chooses pre-filtering when m * scatter_penalty <= n. Both strategies return the same top-k. This boundary comes from the decision rule."
     },
     "engine.wasm_bundle_bytes": {
-      "value": 1680545,
       "unit": "bytes",
       "environment": "canonical",
       "kind": "deterministic-floor",
@@ -106,7 +99,6 @@
       "note": "Size of the stripped sparq-wasm release-wasm module before binding generation or post-processing. The reference floor and its permitted regression band are separate."
     },
     "engine.store_bytes_per_triple": {
-      "value": 92,
       "unit": "bytes/triple",
       "environment": "canonical",
       "kind": "deterministic-floor",
@@ -119,7 +111,6 @@
       "note": "Rounded in-memory store bytes per triple in the CI synthetic graph load summary. The reference floor and its permitted regression band are separate."
     },
     "engine.dict_bytes_per_term": {
-      "value": 53,
       "unit": "bytes/term",
       "environment": "canonical",
       "kind": "deterministic-floor",
@@ -132,7 +123,6 @@
       "note": "Rounded in-memory dictionary bytes per term in the same CI load summary. The reference floor and its permitted regression band are separate."
     },
     "conformance.geosparql_topology_floor": {
-      "value": 197,
       "unit": "passing-assertions",
       "environment": "canonical",
       "kind": "conformance-ratchet-floor",
@@ -143,10 +133,9 @@
         "file": "crates/sparq-conformance-floors/src/lib.rs",
         "anchor": "OGC_TOPOLOGY_FLOOR"
       },
-      "note": "OGC GeoSPARQL topology compliance ratchet floor: a monotone lower bound on passing sf/eh/rcc8 topology + WKT/GML equivalence assertions that CI enforces and that may only RISE (raised 119 -> 158 -> 197 as coverage grew). Deterministic and machine-independent (a const a test asserts), not a timing."
+      "note": "CI enforces a monotone lower bound on passing OGC GeoSPARQL sf/eh/rcc8 topology and WKT/GML equivalence assertions."
     },
     "conformance.sparql_floor": {
-      "value": 1229,
       "unit": "passing-assertions",
       "environment": "canonical",
       "kind": "conformance-ratchet-floor",
@@ -160,7 +149,6 @@
       "note": "W3C SPARQL 1.0/1.1/1.2 query+update+syntax ratchet floor (pass + documented divergence). Deterministic; CI-enforced; may only rise."
     },
     "conformance.inference_floor": {
-      "value": 1967,
       "unit": "passing-assertions",
       "environment": "canonical",
       "kind": "conformance-ratchet-floor",
@@ -174,7 +162,6 @@
       "note": "Inference (rdf-mt / OWL 2 RL / N3 / entailment / rdf-turtle) ratchet floor (pass + documented divergence). Deterministic; CI-enforced; may only rise."
     },
     "conformance.shacl_core_floor": {
-      "value": 98,
       "unit": "passing-assertions",
       "environment": "canonical",
       "kind": "conformance-ratchet-floor",
@@ -184,7 +171,6 @@
       "note": "W3C SHACL core (data-shapes sht:Validate) ratchet floor. Deterministic; CI-enforced; may only rise."
     },
     "conformance.shacl_sparql_floor": {
-      "value": 5,
       "unit": "passing-assertions",
       "environment": "canonical",
       "kind": "conformance-ratchet-floor",
@@ -194,7 +180,6 @@
       "note": "W3C SHACL-SPARQL (sh:sparql node + property constraint sub-suites) ratchet floor. Deterministic; CI-enforced; may only rise."
     },
     "conformance.solid_wac_floor": {
-      "value": 13,
       "unit": "passing-scenarios",
       "environment": "canonical",
       "kind": "conformance-ratchet-floor",
@@ -208,7 +193,6 @@
       "note": "Solid Web Access Control (WAC) library-level decision-parity ratchet floor: a monotone lower bound on the number of minimal per-construct .acl scenarios whose (agent, client, mode, resource) allow/deny decisions all match the WAC spec semantics, run through materialize_wac + AuthIndex::accessible. Deterministic and machine-independent (a const a test asserts over a fixed scenario table), not a timing; CI-enforced; may only rise."
     },
     "conformance.solid_acp_floor": {
-      "value": 13,
       "unit": "passing-scenarios",
       "environment": "canonical",
       "kind": "conformance-ratchet-floor",
@@ -222,91 +206,85 @@
       "note": "Solid Access Control Policy (ACP) library-level decision-parity ratchet floor: a monotone lower bound on the number of minimal per-construct ACR scenarios whose (agent, client, mode, resource) allow/deny decisions all match the ACP spec semantics, run through materialize_acp + AuthIndex::accessible. Deterministic and machine-independent (a const a test asserts over a fixed scenario table), not a timing; CI-enforced; may only rise."
     },
     "conformance.cross_family_total": {
-      "value": 9448,
       "unit": "passing-assertions",
       "environment": "canonical",
       "kind": "conformance-ratchet-floor",
       "family": "cross-family",
-      "source": "bench/conformance-scoreboard.generated.json totals.conformance_floor_total (generated from crates/sparq-conformance/src/scoreboard.rs::SUITES and byte-compared by its tests/scoreboard_export.rs)",
+      "source": "bench/conformance-scoreboard.generated.json — sum of ratchet_floor in suites with is_extension=false, generated from crates/sparq-conformance/src/scoreboard.rs::SUITES and checked by tests/scoreboard_export.rs",
       "binding": {
-        "kind": "json-pointer",
+        "kind": "scoreboard",
         "file": "bench/conformance-scoreboard.generated.json",
-        "pointer": "/totals/conformance_floor_total"
+        "metric": "floor-sum"
       },
-      "note": "Sum of the ratchet floors of every standards-conformance suite on the central scoreboard; the project's own extension ratchets are listed there too but are never summed in. A deterministic, CI-enforced, monotone index across crates that moves whenever any floor rises or a suite is added. It is NOT the sum of the individual floors recorded in this file: those cover only some of the suites, so a table that lists them must not present this as its column total."
+      "note": "Sum of floors across all standards suites. The individual floor records here cover a subset, so tables showing only those suites must compute their own subtotal."
     },
     "conformance.suite_count": {
-      "value": 49,
       "unit": "suites",
       "environment": "canonical",
       "kind": "conformance-ratchet-floor",
       "family": "cross-family",
-      "source": "bench/conformance-scoreboard.generated.json totals.conformance_suites (generated from crates/sparq-conformance/src/scoreboard.rs::SUITES and byte-compared by its tests/scoreboard_export.rs)",
+      "source": "bench/conformance-scoreboard.generated.json — count of rows in suites with is_extension=false, generated from crates/sparq-conformance/src/scoreboard.rs::SUITES and checked by tests/scoreboard_export.rs",
       "binding": {
-        "kind": "json-pointer",
+        "kind": "scoreboard",
         "file": "bench/conformance-scoreboard.generated.json",
-        "pointer": "/totals/conformance_suites"
+        "metric": "suite-count"
       },
       "note": "Number of standards-conformance suites the central scoreboard registers and ratchets across crates, excluding the project's own extension ratchets. Only some of them have an individual floor record in this file."
     },
     "memsafety.unsafe_sites_total": {
-      "value": 128,
       "unit": "unsafe-sites",
       "environment": "canonical",
       "kind": "unsafe-count-ratchet-ceiling",
       "family": "memory-safety attestation",
-      "source": "bench/unsafe-snapshot.json::total (enforced by scripts/unsafe-gate.py --check; CI job 'unsafe-register (count ratchet)' in .github/workflows/ci.yml; per-site rows in compliance/memsafety/unsafe-register.md)",
+      "source": "compliance/memsafety/unsafe-register.md — all registered sites, checked against crates/ by scripts/unsafe-gate.py --check",
       "binding": {
-        "kind": "json-pointer",
-        "file": "bench/unsafe-snapshot.json",
-        "pointer": "/total"
+        "kind": "unsafe-register",
+        "file": "compliance/memsafety/unsafe-register.md",
+        "metric": "sites"
       },
-      "note": "Total first-party unsafe sites across the whole crates/ workspace, as counted by a deterministic comment-/string-stripped keyword scan (scripts/unsafe-gate.py). This is a CI-ENFORCED RATCHET CEILING: the gate fails a PR whose live count RISES above this snapshot without a matching register row + a // SAFETY: comment + a re-seed; smaller is always allowed. Deterministic and machine-independent (a source scan over committed code, not a timing). It is a COUNT/COVERAGE discipline, NOT a proof of memory safety — it bounds and documents the unsafe surface, it does not prove the absence of undefined behaviour."
+      "note": "Each first-party unsafe site needs exactly one justification row. CI checks coverage in both directions. Reviewers assess each safety argument."
     },
     "memsafety.unsafe_crates": {
-      "value": 12,
       "unit": "crates",
       "environment": "canonical",
       "kind": "unsafe-surface-partition",
       "family": "memory-safety attestation",
-      "source": "bench/unsafe-snapshot.json::crates (keys: sparq-core, sparq-vectors, sparq-engine, sparq-py, sparq-cli, sparq-zk-compose, sparq-bench, sparq-lws-core, sparq-lws-wasm, sparq-reason, sparq-solid, sparq-mpc); accounting in compliance/memsafety/evidence.md MS-1",
+      "source": "compliance/memsafety/unsafe-register.md — distinct crates with registered sites, checked against crates/ by scripts/unsafe-gate.py --check",
       "binding": {
-        "kind": "json-count",
-        "file": "bench/unsafe-snapshot.json",
-        "pointer": "/crates"
+        "kind": "unsafe-register",
+        "file": "compliance/memsafety/unsafe-register.md",
+        "metric": "crates"
       },
-      "note": "Number of first-party crates carrying at least one counted unsafe site in bench/unsafe-snapshot.json. Five of them (sparq-py, sparq-lws-core, sparq-reason, sparq-solid and sparq-mpc) ALSO carry a source forbid(unsafe_code): sparq-py's is conditional on the arrow feature being off, and the counted sites of the other four are allocators in tests or examples, outside the crate root the attribute covers. A machine-independent partition of the workspace, not a measurement. See compliance/memsafety/evidence.md MS-1 for the per-crate accounting."
+      "note": "Crates with registered unsafe sites include test and example allocators even when their library forbids unsafe code. See compliance/memsafety/evidence.md MS-1 for the accounting."
     },
     "memsafety.unsafe_sites_core": {
-      "value": 50,
       "unit": "unsafe-sites",
       "environment": "canonical",
       "kind": "unsafe-count-ratchet-ceiling",
       "family": "memory-safety attestation",
-      "source": "bench/unsafe-snapshot.json::crates['sparq-core']; register rows in compliance/memsafety/unsafe-register.md §sparq-core; enforced by scripts/unsafe-gate.py --check",
+      "source": "compliance/memsafety/unsafe-register.md — registered sites in sparq-core, checked against crates/ by scripts/unsafe-gate.py --check",
       "binding": {
-        "kind": "json-pointer",
-        "file": "bench/unsafe-snapshot.json",
-        "pointer": "/crates/sparq-core"
+        "kind": "unsafe-register",
+        "file": "compliance/memsafety/unsafe-register.md",
+        "metric": "sites",
+        "crate": "sparq-core"
       },
-      "note": "Unsafe sites in sparq-core, the single crate concentrating the storage/dictionary/mmap/parallel-scatter/SIMD unsafe (threat-model boundary B5). The largest share of the total; ratchet-enforced per-crate. Deterministic source scan, not a measurement."
+      "note": "Sites in sparq-core include the storage, dictionary, mmap, parallel scatter and SIMD paths at threat-model boundary B5."
     },
     "cozk.reaudit_lenses": {
-      "value": 4,
       "unit": "audit-lenses",
       "environment": "canonical",
       "kind": "structural-count",
       "family": "coZK witness-validation re-audit (negative result)",
-      "source": "research/mpc-cozk-reaudit.md §2 per-lens table + the four '### Lens N' sections (bead sq-9hrn); each maps a documented eprint 2025/1026 collaborative-zk-SNARK failure mode onto the intended multi-prover stack",
+      "source": "research/mpc-cozk-reaudit.md §2 per-lens table and '### Lens N' sections (sq-9hrn) mapping collaborative proof failure modes to the intended multi-prover stack",
       "binding": {
         "kind": "text-count",
         "file": "research/mpc-cozk-reaudit.md",
         "pattern": "^### (Lens \\d+) — .*RE-OPEN"
       },
-      "note": "Number of eprint 2025/1026 (Garg-Goel-Jain-Roberts-Sekar, CRYPTO'25) collaborative-zk-SNARK failure-mode lenses the adversarial re-audit assigns a verdict to: (1) witness-extension leakage, (2) malicious-compiler insecurity, (3) the honest-majority 'free malicious security' iff-validate-before-proving conditional, (4) the unaudited TACEO co-snarks dependency. A deterministic structural count over the committed re-audit document, not a measurement. This is NOT a soundness result: every lens is assigned RE-OPEN (not CLOSED) precisely because the collaborative path is unbuilt and cannot be certified."
+      "note": "Failure-mode lenses assigned RE-OPEN in the internal re-audit against eprint 2025/1026. The collaborative path remains unbuilt and uncertified."
     },
     "cozk.test_obligation_clauses": {
-      "value": 5,
       "unit": "test-obligation-clauses",
       "environment": "canonical",
       "kind": "structural-count",
@@ -320,7 +298,6 @@
       "note": "Number of clauses in the R-WV (witness-validation-before-proving) test obligation that converts the eprint 2025/1026 precondition into an enforceable build-time gate: T1 inconsistent-share abort-before-open, T2 witness-extension leakage probe, T3 validate-before-prove is load-bearing not advisory, T4 commitment-binding of the validated witness, and clause C the construction-provenance documentary/CI assertion. A deterministic structural count over the committed re-audit + the encoded test module. The obligation is necessary, explicitly NOT claimed sufficient, and its disposition is OPEN, not met — no collaborative prover exists to validate a witness against."
     },
     "cozk.deferred_proof_methods": {
-      "value": 6,
       "unit": "trait-methods",
       "environment": "canonical",
       "kind": "structural-count",
@@ -334,12 +311,11 @@
       "note": "Number of grep-counted collaborative-proof / attestation entry points in proof.rs that return MpcError::NotYetImplemented (a gate-naming fail-closed error) rather than executing — the committed evidence that the collaborative path is unbuilt. A deterministic source-scan count over committed code, not a measurement. This is the load-bearing honesty of the negative result: there is no shippable collaborative prover to forge against, so the re-audit cannot certify soundness; it can only encode the precondition as a gate that fires if a future prove() starts returning Ok(..) while R-WV is unmet."
     },
     "cozk.single_prover_audit_issues": {
-      "value": 12,
       "unit": "confirmed-issues",
       "environment": "canonical",
       "kind": "structural-count",
       "family": "coZK witness-validation re-audit (negative result)",
-      "source": "research/zk-soundness-audit.md 'Confirmed Issues' — the 12 numbered confirmed findings of the prior single-prover verifier soundness audit (the estate the collaborative path would plug into); the external single-prover audit gate is bead sq-qhy4",
+      "source": "research/zk-soundness-audit.md 'Confirmed Issues' — numbered findings of the prior single-prover audit (external audit pending, sq-qhy4)",
       "binding": {
         "kind": "text-count",
         "file": "research/zk-soundness-audit.md",
@@ -348,7 +324,6 @@
       "note": "Number of confirmed soundness findings in the prior adversarial audit of the single-prover ZK verifier — the estate the collaborative multi-prover path would build on top of. Cited only to establish that the foundation is itself under an open external-audit gate (sq-qhy4): the single-prover audit was internally re-audited 'sound-as-landed for its threat model' after a v1 documented NOT sound, but no accredited external cryptographer has reviewed it, and sq-qhy4 audits the single-prover verifier only — it does NOT discharge the multi-prover construction this re-audit (sq-9hrn) governs. A deterministic structural count over the committed audit document, not a measurement, and not a security claim."
     },
     "policy_bridge.deny_overrides_correct": {
-      "value": true,
       "unit": "boolean-invariant",
       "environment": "canonical",
       "kind": "answer-safety-invariant",
@@ -362,7 +337,6 @@
       "note": "Proven by assertion: when a matched ODRL Permission and a matched ODRL Prohibition both apply to the same principal, action, and target, the materialised deny carved into the auth view wins through the unchanged enforcement layer (which computes union-of-allow minus union-of-deny), so the principal's accessible set for that mode is empty. This realises ODRL's `prohibit` conflict strategy structurally (the bridge re-uses the existing access-control engine rather than adding one); the `perm` strategy, `invalid` with a detected conflict, and unrecognised values are refused before anything is materialised, while a policy that leaves `odrl:conflict` unset is processed under `prohibit`, not the ODRL IM 2.2 default `invalid` (disclosed as a first-class limitation in the paper). A deterministic boolean invariant, not a timing, and not a security claim about the wider system."
     },
     "policy_bridge.fail_closed_deny_retraction": {
-      "value": true,
       "unit": "boolean-invariant",
       "environment": "canonical",
       "kind": "answer-safety-invariant",
@@ -376,7 +350,6 @@
       "note": "Proven by assertion on the refresh path: an ambiguous (unprovable) re-evaluation KEEPS a materialised deny, so access is not silently widened on ambiguity, and a prohibition that has definitely lapsed has its deny retracted. This asymmetric, fail-closed retraction rule (three-valued: Applies / Ambiguous / Withdrawn) is a deterministic boolean invariant, not a timing."
     },
     "policy_bridge.constrained_grant_not_stored": {
-      "value": true,
       "unit": "boolean-invariant",
       "environment": "canonical",
       "kind": "answer-safety-invariant",
@@ -390,7 +363,6 @@
       "note": "Proven by assertion: a permission constrained by recipient or purpose, or limited by a dateTime end bound, is never stored as a grant, even when the policy decision allows the request at hand; the control is an unconstrained grant assigned to one party, which is stored for that party alone. On the conditional path, a prohibition scoped to a recipient or limited in time is stored as a deny for every session on the target and mode, so it also denies parties it does not name. A deterministic boolean invariant over constructed scenarios, not a timing."
     },
     "policy_bridge.count_enforcement_atomic": {
-      "value": true,
       "unit": "boolean-invariant",
       "environment": "canonical",
       "kind": "answer-safety-invariant",
@@ -404,7 +376,6 @@
       "note": "Proven by assertion behind the opt-in count-enforcement feature: a stateful odrl:count constraint grants exactly up to its limit and then denies, consuming exactly one unit of budget per grant and zero on a denial, with budgets isolated per (rule, party, target). A deterministic boolean invariant over an integer counter, not a timing."
     },
     "fo_km.task_count": {
-      "value": 16,
       "unit": "km-questions",
       "environment": "canonical",
       "kind": "corpus-structural-count",
@@ -415,95 +386,101 @@
         "file": "bench/fo-km/tasks.jsonl",
         "pattern": "^\\{\"id\": \"([^\"]+)\""
       },
-      "note": "Size of the committed knowledge-management task corpus: a deterministic, machine-independent line count over a git-tracked fixture, not a measurement and not an accuracy claim. [FABLE-5 sq-gum8.3-fokm]"
+      "note": "Size of the committed knowledge-management task corpus: a deterministic, machine-independent line count over a git-tracked fixture, not a measurement and not an accuracy claim."
     },
     "fo_km.condition_count": {
-      "value": 4,
       "unit": "ontology-conditions",
       "environment": "canonical",
       "kind": "corpus-structural-count",
       "family": "FO-KM pilot",
-      "source": "bench/fo-km/overlays/*.ttl (no-fo.ttl, schema-org.ttl, gufo.ttl, dolce-dul.ttl)",
+      "source": "bench/fo-km/overlays/*.ttl — typing overlays in the pilot corpus",
       "binding": {
         "kind": "path-count",
         "file": "bench/fo-km/overlays/*.ttl"
       },
-      "note": "Number of committed typing-overlay conditions the pilot compares over the same instance graph: a deterministic count of git-tracked overlay fixtures, not a measurement. [FABLE-5 sq-gum8.3-fokm]"
+      "note": "Number of committed typing-overlay conditions the pilot compares over the same instance graph: a deterministic count of git-tracked overlay fixtures, not a measurement."
     },
     "fo_km.accuracy_schema_org": {
       "value": 0.84,
+      "frozen": true,
       "unit": "answer-accuracy",
       "environment": "indicative",
       "kind": "heuristic-graded-single-run",
       "family": "FO-KM pilot",
-      "source": "bench/fo-km/RESULTS.md ('The measured result' table; deterministic heuristic grading via bench/fo-km/analyze.py)",
-      "note": "schema.org-as-top condition: task-kind-weighted graded-correct fraction of the 16-task corpus in ONE fully-crossed run (one fresh Claude Haiku agent instance per condition-task pair); abstained on 2/16 tasks (abstentions scored separately, not as wrong). NON-canonical by construction: the answering agent is an LLM (non-deterministic, model- and date-dependent) and the run executed on the dev work-box; grading itself is deterministic (no model in the grading loop). Never a headline; indicative callout only. Re-verified against bench/fo-km/RESULTS.md 2026-07-01 (PR #1335 revision). [FABLE-5 sq-gum8.3-fokm]"
+      "source": "bench/fo-km/RESULTS.md ('The measured result', original pilot checked 2026-07-01, schema.org, heuristic accuracy)",
+      "note": "Heuristic-graded answer accuracy for the schema.org condition in the original fully crossed pilot. Single-run, indicative only. Abstentions were scored separately."
     },
     "fo_km.accuracy_no_fo": {
       "value": 0.58,
+      "frozen": true,
       "unit": "answer-accuracy",
       "environment": "indicative",
       "kind": "heuristic-graded-single-run",
       "family": "FO-KM pilot",
-      "source": "bench/fo-km/RESULTS.md ('The measured result' table; deterministic heuristic grading via bench/fo-km/analyze.py)",
-      "note": "Untyped (no formal ontology) incumbent-baseline condition, same run protocol as the other conditions; abstained on 5/16 tasks (the corpus is FO-exercising by construction — some tasks the untyped graph genuinely cannot answer). CORRECTED in the PR #1335 revision: the first draft mis-transcribed this baseline as 0.64 (DOLCE's figure); the canonical record value is 0.58. NON-canonical (single run, dev work-box); indicative callout only. [FABLE-5 sq-gum8.3-fokm]"
+      "source": "bench/fo-km/RESULTS.md ('The measured result', original pilot checked 2026-07-01, untyped baseline, heuristic accuracy)",
+      "note": "Heuristic-graded answer accuracy for the untyped baseline condition in the original fully crossed pilot. Single-run, indicative only. Abstentions were scored separately."
     },
     "fo_km.accuracy_dolce": {
       "value": 0.64,
+      "frozen": true,
       "unit": "answer-accuracy",
       "environment": "indicative",
       "kind": "heuristic-graded-single-run",
       "family": "FO-KM pilot",
-      "source": "bench/fo-km/RESULTS.md ('The measured result' table; deterministic heuristic grading via bench/fo-km/analyze.py)",
-      "note": "DOLCE (via DUL overlay) condition; abstained on 1/16 tasks (the lowest abstention rate of the four conditions). Beats the untyped 0.58 baseline by +0.06 — a formally rich overlay that DID convert into accuracy, which qualifies any strong fluency-only reading. Verified against bench/fo-km/RESULTS.md 2026-07-01 (PR #1335 revision). NON-canonical (single run, dev work-box); indicative callout only. [FABLE-5 sq-gum8.3-fokm]"
+      "source": "bench/fo-km/RESULTS.md ('The measured result', original pilot checked 2026-07-01, DOLCE-DUL, heuristic accuracy)",
+      "note": "Heuristic-graded answer accuracy for the DOLCE-DUL condition in the original fully crossed pilot. Single-run, indicative only. Abstentions were scored separately."
     },
     "fo_km.accuracy_gufo": {
       "value": 0.54,
+      "frozen": true,
       "unit": "answer-accuracy",
       "environment": "indicative",
       "kind": "heuristic-graded-single-run",
       "family": "FO-KM pilot",
-      "source": "bench/fo-km/RESULTS.md ('The measured result' table; deterministic heuristic grading via bench/fo-km/analyze.py)",
-      "note": "gUFO condition — a SINGLE figure; abstained on 2/16 tasks. The only condition below the untyped 0.58 baseline. The first draft's 'accuracy_gufo_lo/_hi' pair (a 0.54-0.58 'range') was a digest artifact: the 0.58 was the no-FO baseline mis-attributed to gUFO; no second gUFO figure exists anywhere in bench/fo-km. Corrected in the PR #1335 revision, verified against RESULTS.md 2026-07-01. NON-canonical (single run, dev work-box); indicative callout only. [FABLE-5 sq-gum8.3-fokm]"
+      "source": "bench/fo-km/RESULTS.md ('The measured result', original pilot checked 2026-07-01, gUFO, heuristic accuracy)",
+      "note": "Heuristic-graded answer accuracy for the gUFO condition in the original fully crossed pilot. Single-run, indicative only. Abstentions were scored separately."
     },
     "fo_km.abstain_no_fo": {
       "value": 5,
+      "frozen": true,
       "unit": "abstained-tasks",
       "environment": "indicative",
       "kind": "single-run-outcome-count",
       "family": "FO-KM pilot",
-      "source": "bench/fo-km/RESULTS.md ('The measured result' table, abstain column)",
-      "note": "Tasks (of 16) on which the untyped no-FO condition honestly abstained in the single fully-crossed run. Abstentions are scored separately, never as wrong answers. The highest abstention rate of the four conditions — largely by corpus construction (FO-exercising tasks the untyped graph cannot answer). Indicative single-run outcome, not canonical. [FABLE-5 sq-gum8.3-fokm]"
+      "source": "bench/fo-km/RESULTS.md ('The measured result', original pilot checked 2026-07-01, untyped baseline, abstentions)",
+      "note": "Tasks on which the untyped baseline condition abstained in the original fully crossed pilot. Single-run, indicative only."
     },
     "fo_km.abstain_gufo": {
       "value": 2,
+      "frozen": true,
       "unit": "abstained-tasks",
       "environment": "indicative",
       "kind": "single-run-outcome-count",
       "family": "FO-KM pilot",
-      "source": "bench/fo-km/RESULTS.md ('The measured result' table, abstain column)",
-      "note": "Tasks (of 16) on which the gUFO condition abstained in the single fully-crossed run. Indicative single-run outcome, not canonical. [FABLE-5 sq-gum8.3-fokm]"
+      "source": "bench/fo-km/RESULTS.md ('The measured result', original pilot checked 2026-07-01, gUFO, abstentions)",
+      "note": "Tasks on which the gUFO condition abstained in the original fully crossed pilot. Single-run, indicative only."
     },
     "fo_km.abstain_dolce": {
       "value": 1,
+      "frozen": true,
       "unit": "abstained-tasks",
       "environment": "indicative",
       "kind": "single-run-outcome-count",
       "family": "FO-KM pilot",
-      "source": "bench/fo-km/RESULTS.md ('The measured result' table, abstain column)",
-      "note": "Tasks (of 16) on which the DOLCE-DUL condition abstained in the single fully-crossed run — the lowest of the four conditions. Indicative single-run outcome, not canonical. [FABLE-5 sq-gum8.3-fokm]"
+      "source": "bench/fo-km/RESULTS.md ('The measured result', original pilot checked 2026-07-01, DOLCE-DUL, abstentions)",
+      "note": "Tasks on which the DOLCE-DUL condition abstained in the original fully crossed pilot. Single-run, indicative only."
     },
     "fo_km.abstain_schema_org": {
       "value": 2,
+      "frozen": true,
       "unit": "abstained-tasks",
       "environment": "indicative",
       "kind": "single-run-outcome-count",
       "family": "FO-KM pilot",
-      "source": "bench/fo-km/RESULTS.md ('The measured result' table, abstain column)",
-      "note": "Tasks (of 16) on which the schema.org-as-top condition abstained in the single fully-crossed run. Indicative single-run outcome, not canonical. [FABLE-5 sq-gum8.3-fokm]"
+      "source": "bench/fo-km/RESULTS.md ('The measured result', original pilot checked 2026-07-01, schema.org, abstentions)",
+      "note": "Tasks on which the schema.org condition abstained in the original fully crossed pilot. Single-run, indicative only."
     },
     "metamorph.selftest_oracles": {
-      "value": 3,
       "unit": "oracles",
       "environment": "canonical",
       "kind": "structural-count",
@@ -512,42 +489,40 @@
       "binding": {
         "kind": "rust-tests",
         "file": "crates/sparq-metamorph/tests/oracle_self_tests.rs",
-        "tests": ["tlp_flags_the_seeded_wrong_result_mutant", "norec_flags_the_seeded_wrong_result_mutant", "differential_flags_the_seeded_wrong_result_mutant"]
+        "tests": ["tlp_flags_the_seeded_wrong_result_mutant", "norec_flags_the_seeded_wrong_result_mutant", "differential_flags_the_seeded_wrong_result_mutant"],
+        "count": true
       },
-      "note": "Number of core oracle types (TLP, NoREC, differential; the later DISTINCT, aggregate and ordered extensions have self-tests of their own and are not counted) whose self-tests assert non-vacuity: each must flag the seeded wrong-result mutant (FilterDropsRow, which silently removes a row from FILTER queries) as a Verdict::Violation. A deterministic structural count of test functions in the committed file; the tests run against the real InProcessSparq engine, not a mock. Campaign-dependent counts (bugs confirmed/reported/rejected) are NOT wired here — they are pending bead sq-gum8.11. [SONNET-4.6 sq-gum8.9]"
+      "note": "Number of core oracle types (TLP, NoREC, differential; the later DISTINCT, aggregate and ordered extensions have self-tests of their own and are not counted) whose self-tests assert non-vacuity: each must flag the seeded wrong-result mutant (FilterDropsRow, which silently removes a row from FILTER queries) as a Verdict::Violation. A deterministic structural count of test functions in the committed file; the tests run against the real InProcessSparq engine, not a mock. Campaign-dependent counts (bugs confirmed/reported/rejected) are NOT wired here — they are pending bead sq-gum8.11."
     },
     "metamorph.selftest_seeds": {
-      "value": 50,
       "unit": "generator-seeds",
       "environment": "canonical",
       "kind": "structural-count",
       "family": "SPARQL logic-bug testing instrument",
-      "source": "crates/sparq-metamorph/tests/oracle_self_tests.rs::generated_cases_hold_on_pristine_sparq (for seed in 0..50)",
+      "source": "crates/sparq-metamorph/tests/oracle_self_tests.rs::generated_cases_hold_on_pristine_sparq",
       "binding": {
         "kind": "rust-anchor",
         "file": "crates/sparq-metamorph/tests/oracle_self_tests.rs",
         "anchor": "generated_cases_hold_on_pristine_sparq",
         "match": "for seed in 0..{value}"
       },
-      "note": "Number of seeds over which the generated_cases_hold_on_pristine_sparq self-test asserts that TLP and NoREC both hold on the pristine sparq engine (both oracles must return Pass for every generated case). A deterministic range constant in the committed test file, not a measurement. Establishes that the oracle passes on the real engine before any campaign dispatches generated cases to third-party engines. [SONNET-4.6 sq-gum8.9]"
+      "note": "Number of seeds over which the generated_cases_hold_on_pristine_sparq self-test asserts that TLP and NoREC both hold on the pristine sparq engine (both oracles must return Pass for every generated case). A deterministic range constant in the committed test file, not a measurement. Establishes that the oracle passes on the real engine before any campaign dispatches generated cases to third-party engines."
     },
     "metamorph.grammar_exclusion_seeds": {
-      "value": 200,
       "unit": "generator-seeds",
       "environment": "canonical",
       "kind": "structural-count",
       "family": "SPARQL logic-bug testing instrument",
-      "source": "crates/sparq-metamorph/src/generate.rs::generated_predicates_respect_the_exclusion_list (for seed in 0..200)",
+      "source": "crates/sparq-metamorph/src/generate.rs::generated_predicates_respect_the_exclusion_list",
       "binding": {
         "kind": "rust-anchor",
         "file": "crates/sparq-metamorph/src/generate.rs",
         "anchor": "generated_predicates_respect_the_exclusion_list",
         "match": "for seed in 0..{value}"
       },
-      "note": "Number of seeds over which the grammar exclusion-list check asserts that no generated predicate contains a banned non-deterministic construct (RAND, NOW, UUID, STRUUID, BNODE, EXISTS). A deterministic range constant in the committed generate.rs test; ensures the seeded generator never produces non-reproducible predicates, making every campaign ledger entry's test case reproducible from its seed alone. [SONNET-4.6 sq-gum8.9]"
+      "note": "Number of seeds over which the grammar exclusion-list check asserts that no generated predicate contains a banned non-deterministic construct (RAND, NOW, UUID, STRUUID, BNODE, EXISTS). A deterministic range constant in the committed generate.rs test; ensures the seeded generator never produces non-reproducible predicates, making every campaign ledger entry's test case reproducible from its seed alone."
     },
     "zkarch.circuit_members": {
-      "value": 40,
       "unit": "compiled-circuit-members",
       "environment": "canonical",
       "kind": "structural-count",
@@ -562,7 +537,6 @@
       "note": "Number of compiled Noir proving members in the fixed zk/compose circuit family (the scan (k,n,r) lattice, the datatype-bucketed filter lanes, the join_eq (n_a,n_b) buckets, the path_reach members, revocation, hidden-issuer, the two hidden-holder members, and the raw filter_f64 building block). The opt-in successful-result members (result_*) in the same snapshot are not named by the circuit identifier this record sits beside, so they are not counted. A deterministic count over the committed, regression-gated gate-count snapshot; not a measurement."
     },
     "zkarch.circuit_kinds": {
-      "value": 19,
       "unit": "circuit-identifier-kinds",
       "environment": "canonical",
       "kind": "structural-count",
@@ -576,21 +550,19 @@
       "note": "Number of statement kinds in the fixed circuit-identifier space the verifier re-derives; each kind instantiates one or more compiled members on its size lattice. Feature-gated kinds are counted. A deterministic enum-variant count over committed code."
     },
     "zkarch.binding_obligations": {
-      "value": 12,
       "unit": "verifier-obligations",
       "environment": "canonical",
       "kind": "structural-count",
       "family": "single-prover zkSPARQL architecture",
-      "source": "site/specs/zksparql.typ section 10.4 (one table row per obligation), implemented by the bind_* functions of the same names in crates/sparq-zk-compose/src/verifier.rs (bind_query_correctness, bind_attributions, bind_issuer_attestations, bind_revocation, bind_joins, bind_entailment, bind_holder_pop, bind_holder_binding, bind_hidden_revocation, bind_hidden_issuer_attestations, bind_holder_pok, bind_holder_set)",
+      "source": "site/specs/zksparql.typ section 10.4, table rows naming bind_* obligations of the reference verifier in crates/sparq-zk-compose/src/verifier.rs",
       "binding": {
         "kind": "text-count",
         "file": "site/specs/zksparql.typ",
         "pattern": "^  \\[`(bind_\\w+)`\\], \\["
       },
-      "note": "Number of fail-closed binding obligations the draft specification enumerates for the reference verifier. verifier.rs has further bind_* helpers that the specification does not list as obligations; they are not counted. A deterministic count over the committed specification; enforcement quality is NOT asserted by this count (external audit gate sq-qhy4 open). [FABLE-5 sq-3kd2g.1]"
+      "note": "Number of fail-closed binding obligations the draft specification enumerates for the reference verifier. verifier.rs has further bind_* helpers that the specification does not list as obligations; they are not counted. A deterministic count over the committed specification; enforcement quality is NOT asserted by this count (external audit gate sq-qhy4 open)."
     },
     "zkarch.audit_gates": {
-      "value": 4,
       "unit": "audit-gates",
       "environment": "canonical",
       "kind": "structural-count",
@@ -601,10 +573,9 @@
         "file": "site/specs/zksparql.typ",
         "pattern": "^  \\[(\\d+) — [^\\]]*\\], \\["
       },
-      "note": "Number of cross-cutting binding checks whose individual failure would each void the intended soundness on its own; layered around backend proof verification. A deterministic structural count over the committed spec + verifier; the gates are internally re-audited, NOT externally audited (sq-qhy4 open). [FABLE-5 sq-3kd2g.1]"
+      "note": "Number of cross-cutting binding checks whose individual failure would each void the intended soundness on its own; layered around backend proof verification. A deterministic structural count over the committed spec + verifier; the gates are internally re-audited, NOT externally audited (sq-qhy4 open)."
     },
     "zkarch.gates_scan_min": {
-      "value": 5991,
       "unit": "ultra_honk-gates",
       "environment": "canonical",
       "kind": "gate-count",
@@ -615,10 +586,9 @@
         "file": "crates/sparq-zk-compose/tests/gate_count_snapshot.json",
         "pointer": "/members/scan_k1_n16_r4"
       },
-      "note": "Committed circuit_size baseline of the smallest scan member (k=1 graph, n=16 slots, r=4 disclosed rows). A deterministic artifact fact of the committed circuit under the pinned toolchain (bb 5.0.0-nightly.20260324, nargo 1.0.0-beta.21); gate counts of scan members vary <1% across build platforms, absorbed by the regression gate's tolerance. Not a wall-clock measurement. [FABLE-5 sq-3kd2g.1]"
+      "note": "Committed circuit_size baseline of the smallest scan member (k=1 graph, n=16 slots, r=4 disclosed rows). A deterministic artifact fact of the committed circuit under the pinned toolchain (bb 5.0.0-nightly.20260324, nargo 1.0.0-beta.21); gate counts of scan members vary <1% across build platforms, absorbed by the regression gate's tolerance. Not a wall-clock measurement."
     },
     "zkarch.gates_scan_max": {
-      "value": 34821,
       "unit": "ultra_honk-gates",
       "environment": "canonical",
       "kind": "gate-count",
@@ -629,10 +599,9 @@
         "file": "crates/sparq-zk-compose/tests/gate_count_snapshot.json",
         "pointer": "/members/scan_k2_n64_r8"
       },
-      "note": "Committed circuit_size baseline of the largest scan member (k=2 graphs, n=64 slots, r=8 disclosed rows). Deterministic artifact fact under the pinned toolchain; not a wall-clock measurement. [FABLE-5 sq-3kd2g.1]"
+      "note": "Committed circuit_size baseline of the largest scan member (k=2 graphs, n=64 slots, r=8 disclosed rows). Deterministic artifact fact under the pinned toolchain; not a wall-clock measurement."
     },
     "zkarch.gates_filter_lane": {
-      "value": 17416,
       "unit": "ultra_honk-gates",
       "environment": "canonical",
       "kind": "gate-count",
@@ -643,10 +612,9 @@
         "file": "crates/sparq-zk-compose/tests/gate_count_snapshot.json",
         "pointer": "/members/filter_int_d1"
       },
-      "note": "Committed circuit_size baseline shared by every manifest-composable string-canonical filter lane: the blake3 binding of the canonical literal token dominates and the token fits one 64-byte blake3 block for all digit counts <= 19, so digit count does not move the gate count. Deterministic artifact fact under the pinned toolchain. [FABLE-5 sq-3kd2g.1]"
+      "note": "Committed circuit_size baseline shared by every manifest-composable string-canonical filter lane: the blake3 binding of the canonical literal token dominates and the token fits one 64-byte blake3 block for all digit counts <= 19, so digit count does not move the gate count. Deterministic artifact fact under the pinned toolchain."
     },
     "zkarch.gates_filter_value_dl_int": {
-      "value": 3033,
       "unit": "ultra_honk-gates",
       "environment": "canonical",
       "kind": "gate-count",
@@ -657,10 +625,9 @@
         "file": "crates/sparq-zk-compose/tests/gate_count_snapshot.json",
         "pointer": "/members/filter_value_dl_int"
       },
-      "note": "Committed circuit_size baseline of the opt-in dual-leaf integer value-lane filter, which replaces the blake3 token binding with a value-leaf equality and carries a documented, accepted invariant downgrade (INV-VL); OFF by default and unaudited. Cited to quantify the cost of the blake3 binding, not to recommend the lane. [FABLE-5 sq-3kd2g.1]"
+      "note": "Committed circuit_size baseline of the opt-in dual-leaf integer value-lane filter, which replaces the blake3 token binding with a value-leaf equality and carries a documented, accepted invariant downgrade (INV-VL); OFF by default and unaudited. Cited to quantify the cost of the blake3 binding, not to recommend the lane."
     },
     "zkarch.gates_join_min": {
-      "value": 7025,
       "unit": "ultra_honk-gates",
       "environment": "canonical",
       "kind": "gate-count",
@@ -671,10 +638,9 @@
         "file": "crates/sparq-zk-compose/tests/gate_count_snapshot.json",
         "pointer": "/members/join_eq_na16_nb16"
       },
-      "note": "Committed circuit_size baseline of the smallest hidden equality-join member (both sides in the n=16 slot bucket). Deterministic artifact fact under the pinned toolchain. [FABLE-5 sq-3kd2g.1]"
+      "note": "Committed circuit_size baseline of the smallest hidden equality-join member (both sides in the n=16 slot bucket). Deterministic artifact fact under the pinned toolchain."
     },
     "zkarch.gates_join_max": {
-      "value": 18681,
       "unit": "ultra_honk-gates",
       "environment": "canonical",
       "kind": "gate-count",
@@ -685,10 +651,9 @@
         "file": "crates/sparq-zk-compose/tests/gate_count_snapshot.json",
         "pointer": "/members/join_eq_na64_nb64"
       },
-      "note": "Committed circuit_size baseline of the largest hidden equality-join member (both sides in the n=64 slot bucket). Deterministic artifact fact under the pinned toolchain. [FABLE-5 sq-3kd2g.1]"
+      "note": "Committed circuit_size baseline of the largest hidden equality-join member (both sides in the n=64 slot bucket). Deterministic artifact fact under the pinned toolchain."
     },
     "zkarch.gates_revoke": {
-      "value": 899,
       "unit": "ultra_honk-gates",
       "environment": "canonical",
       "kind": "gate-count",
@@ -699,10 +664,9 @@
         "file": "crates/sparq-zk-compose/tests/gate_count_snapshot.json",
         "pointer": "/members/revoke_unset_d10"
       },
-      "note": "Committed circuit_size baseline of the hidden-index revocation member (Merkle inclusion + bit-unset at depth 10) - the cheapest member of the family. Deterministic artifact fact under the pinned toolchain. [FABLE-5 sq-3kd2g.1]"
+      "note": "Committed circuit_size baseline of the hidden-index revocation member (Merkle inclusion + bit-unset at depth 10) - the cheapest member of the family. Deterministic artifact fact under the pinned toolchain."
     },
     "zkarch.gates_hidden_issuer": {
-      "value": 24452,
       "unit": "ultra_honk-gates",
       "environment": "canonical",
       "kind": "gate-count",
@@ -713,10 +677,9 @@
         "file": "crates/sparq-zk-compose/tests/gate_count_snapshot.json",
         "pointer": "/members/hidden_issuer_d4"
       },
-      "note": "Committed circuit_size baseline of the hidden-issuer attestation member (in-circuit Schnorr-over-Baby-Jubjub verification + key-set Merkle membership at depth 4). Deterministic artifact fact under the pinned toolchain. [FABLE-5 sq-3kd2g.1]"
+      "note": "Committed circuit_size baseline of the hidden-issuer attestation member (in-circuit Schnorr-over-Baby-Jubjub verification + key-set Merkle membership at depth 4). Deterministic artifact fact under the pinned toolchain."
     },
     "zkarch.gates_holder_pok": {
-      "value": 10334,
       "unit": "ultra_honk-gates",
       "environment": "canonical",
       "kind": "gate-count",
@@ -727,24 +690,24 @@
         "file": "crates/sparq-zk-compose/tests/gate_count_snapshot.json",
         "pointer": "/members/holder_pok"
       },
-      "note": "Committed circuit_size baseline of the hidden-holder proof-of-knowledge member. The hidden-holder tiers are explicitly labelled NOT yet sound in the implementation and are opt-in only; the count quantifies circuit cost, it does NOT assert the tier's security. [FABLE-5 sq-3kd2g.1]"
+      "note": "Committed circuit_size baseline of the hidden-holder proof-of-knowledge member. The hidden-holder tiers are explicitly labelled NOT yet sound in the implementation and are opt-in only; the count quantifies circuit cost, it does NOT assert the tier's security."
     },
     "zkarch.forge_findings_mapped": {
-      "value": 12,
       "unit": "forge-regression-tests",
       "environment": "canonical",
       "kind": "structural-count",
       "family": "single-prover zkSPARQL architecture",
-      "source": "crates/sparq-zk-compose/tests/audit_forge_map.rs (bead sq-1gir): one named forge-and-verify regression test per historical audit finding #1-#12, each constructing that finding's specific forgery and asserting the mapped verifier reject path",
+      "source": "crates/sparq-zk-compose/tests/audit_forge_map.rs (sq-1gir) — distinct finding identifiers in the named regression tests for historical audit findings",
       "binding": {
         "kind": "text-count",
         "file": "crates/sparq-zk-compose/tests/audit_forge_map.rs",
         "pattern": "^fn finding_(\\d+)_"
       },
-      "note": "Number of historical single-prover audit findings (research/zk-soundness-audit.md) that carry a standing 1:1 forge-negative regression test pinning the remediation closed. A deterministic structural count over the committed test file; the map is internal evidence and does NOT substitute for the open external audit (sq-qhy4). [FABLE-5 sq-3kd2g.1]"
+      "note": "Number of historical single-prover audit findings (research/zk-soundness-audit.md) that carry a standing 1:1 forge-negative regression test pinning the remediation closed. A deterministic structural count over the committed test file; the map is internal evidence and does NOT substitute for the open external audit (sq-qhy4)."
     },
     "compare.sp2b_answer_agreement": {
       "value": 12,
+      "frozen": true,
       "unit": "queries (of 14)",
       "environment": "canonical",
       "kind": "answer-equivalence-oracle",
@@ -759,10 +722,11 @@
         "pointer": "/same_box_comparisons/[suite=sp2b]/rows",
         "where": {"count_match": true}
       },
-      "note": "Number of SP2Bench queries whose sparq solution COUNT agrees with every independent engine (Oxigraph / QLever / Virtuoso) that returned a count (an engine that errored on a query is not compared on it) AND the pinned expected-rows oracle. A count comparison is machine-INDEPENDENT (a deterministic answer-equivalence check, not a timing), so environment=canonical. The 2 non-agreeing queries (q08 / q12b) are recorded HONESTLY as a DIFF, never suppressed — they are the known OPTIONAL/negation optional-semantics divergences, not a sparq correctness gap; a paper citing this must present it as an answer-equivalence rate, NOT a speed claim. [FABLE-5 sq-hmd7l.28]"
+      "note": "SP2Bench queries whose solution count agreed with all responding engines and the expected-row oracle in this run. Report the disagreements on q08 and q12b. This compares counts only and supports no speed claim."
     },
     "compare.watdiv_answer_agreement": {
       "value": 16,
+      "frozen": true,
       "unit": "queries (of 16)",
       "environment": "canonical",
       "kind": "answer-equivalence-oracle",
@@ -777,7 +741,7 @@
         "pointer": "/same_box_comparisons/[suite=watdiv]/rows",
         "where": {"count_match": true}
       },
-      "note": "Number of WatDiv queries whose sparq solution COUNT agrees with every independent engine (Oxigraph / QLever / Virtuoso) that returned a count (an engine that errored on a query is not compared on it) AND the pinned expected-rows oracle — full agreement, 16/16. Machine-INDEPENDENT (a deterministic answer-equivalence check, not a timing), so environment=canonical. A paper citing this must present it as an answer-equivalence rate, NOT a speed claim. [FABLE-5 sq-hmd7l.28]"
+      "note": "WatDiv queries whose solution count agreed with all responding engines and the expected-row oracle in this run. This compares counts only and supports no speed claim."
     }
   }
 }

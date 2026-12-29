@@ -1681,10 +1681,10 @@ pub fn render_scoreboard() -> String {
 /// reference suite rows / ratchet floors by json-pointer instead of a Rust
 /// source anchor.
 ///
-/// A pure DERIVATION of [`SUITES`]: same rows, same floors, same totals-split
-/// (standards-conformance vs the `sparq extension` rows, which are NEVER summed
-/// into the conformance total — the same honesty rule [`render_scoreboard`]
-/// applies). Deliberately DETERMINISTIC: no timestamps, commit hashes, or other
+/// Emit one block per suite from [`SUITES`]. Consumers compute standards
+/// totals by counting and summing only rows with `is_extension == false`,
+/// as [`render_scoreboard`] does. This keeps unrelated floor edits disjoint.
+/// Deliberately DETERMINISTIC: no timestamps, commit hashes, or other
 /// provenance, and every object's keys are emitted in sorted (alphabetical)
 /// order, so regenerating at the same source state is byte-identical — the
 /// property the drift-guard test (`tests/scoreboard_export.rs`) enforces by
@@ -1728,7 +1728,6 @@ pub fn scoreboard_json() -> String {
         }
     };
 
-    let is_extension = |s: &Suite| s.family == "sparq extension";
     let suites: Vec<Value> = SUITES
         .iter()
         .map(|s| {
@@ -1737,7 +1736,7 @@ pub fn scoreboard_json() -> String {
                 "command": s.runner.command(),
                 "family": s.family,
                 "floor_basis": s.floor_basis,
-                "is_extension": is_extension(s),
+                "is_extension": s.family == "sparq extension",
                 "label": s.label,
                 "note": s.note,
                 "ratchet_floor": s.ratchet_floor,
@@ -1746,29 +1745,14 @@ pub fn scoreboard_json() -> String {
         })
         .collect();
 
-    let conformance_floor_total: usize = SUITES
-        .iter()
-        .filter(|s| !is_extension(s))
-        .map(|s| s.ratchet_floor)
-        .sum();
-    let conformance_suites = SUITES.iter().filter(|s| !is_extension(s)).count();
-    let extension_assertion_total: usize = SUITES
-        .iter()
-        .filter(|s| is_extension(s))
-        .map(|s| s.ratchet_floor)
-        .sum();
-    let extension_suites = SUITES.iter().filter(|s| is_extension(s)).count();
-
     let doc = json!({
         "description": "Machine-readable derivation of the central conformance \
                         registry (crates/sparq-conformance/src/scoreboard.rs \
                         scoreboard::SUITES): every conformance suite sparq \
                         ratchets, with its ratchet floor (may only RISE), floor \
-                        basis, CI job, and runner command. Rows with \
-                        is_extension=true are HONESTLY sparq-extension ratchets, \
-                        NOT standards-conformance claims — their floors are in a \
-                        different unit (assertions, not spec pass-counts) and are \
-                        NEVER summed into totals.conformance_floor_total. \
+                        basis, CI job, and runner command. Count suites and sum \
+                        ratchet_floor only where is_extension=false for standards \
+                        conformance. Extension assertions have different units. \
                         Committed as bench/conformance-scoreboard.generated.json \
                         and drift-guarded: tests/scoreboard_export.rs regenerates \
                         and byte-compares, so this mirror cannot silently drift \
@@ -1776,12 +1760,6 @@ pub fn scoreboard_json() -> String {
         "schema": "sparq.conformance-scoreboard/v1",
         "suites": suites,
         "title": "sparq conformance scoreboard",
-        "totals": {
-            "conformance_floor_total": conformance_floor_total,
-            "conformance_suites": conformance_suites,
-            "extension_assertion_total": extension_assertion_total,
-            "extension_suites": extension_suites,
-        },
     });
     let mut out = serde_json::to_string_pretty(&doc).expect("scoreboard JSON serialises");
     out.push('\n');
@@ -1794,9 +1772,8 @@ mod tests {
 
     /// Direct unit test for [`scoreboard_json`]: the export is valid JSON,
     /// carries EVERY registry row verbatim (label / floor / command, in
-    /// registry order), and its totals reproduce an independent fold over
-    /// [`SUITES`] with the extension rows split out — the same honesty rule
-    /// `render_scoreboard` applies.
+    /// registry order), and lets consumers recover the standards total
+    /// printed by `render_scoreboard` without storing aggregates.
     #[test]
     fn scoreboard_json_mirrors_the_registry() {
         let out = scoreboard_json();
@@ -1826,31 +1803,16 @@ mod tests {
             );
         }
 
-        // Totals: independent fold, extension rows never summed into the
-        // conformance total.
-        let ext: usize = SUITES
+        assert!(doc.get("totals").is_none());
+        let standards = rows
             .iter()
-            .filter(|s| s.family == "sparq extension")
-            .map(|s| s.ratchet_floor)
+            .filter(|row| row["is_extension"].as_bool() == Some(false));
+        let count = standards.clone().count();
+        let total: u64 = standards
+            .map(|row| row["ratchet_floor"].as_u64().unwrap())
             .sum();
-        let conf: usize = SUITES
-            .iter()
-            .filter(|s| s.family != "sparq extension")
-            .map(|s| s.ratchet_floor)
-            .sum();
-        let totals = &doc["totals"];
-        assert_eq!(
-            totals["conformance_floor_total"].as_u64().unwrap() as usize,
-            conf
-        );
-        assert_eq!(
-            totals["extension_assertion_total"].as_u64().unwrap() as usize,
-            ext
-        );
-        assert_eq!(
-            totals["conformance_suites"].as_u64().unwrap() as usize
-                + totals["extension_suites"].as_u64().unwrap() as usize,
-            SUITES.len()
-        );
+        assert!(render_scoreboard().contains(&format!(
+            "| **conformance total ({count} suites)** | | **{total}** |"
+        )));
     }
 }

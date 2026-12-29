@@ -118,6 +118,16 @@ regex-syntax = { version = "0.8", default-features = false }
 # default build pulls nothing.
 sparq-secprop-vocab = { path = "../sparq-secprop-vocab", version = "0.1.10", optional = true }
 
+# Batch-level PCLMULQDQ dispatch, keeping the portable path on other CPUs.
+# With PCLMULQDQ in the build target, use the safe static intrinsic directly.
+[target.'cfg(all(target_arch = "x86_64", not(target_feature = "pclmulqdq")))'.dependencies]
+multiversion = "0.9"
+# AVX-512 intrinsics are stable from Rust 1.89. Keep the 1.88 fallback.
+rustversion = "1"
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+safe_arch = "0.7"
+
 # Test-only: the SHARED N3 admissibility reasoner the per-protocol annotation graph
 # is meant to be discharged by (#6186). The end-to-end test runs a real ODRL
 # preference through `sparq_trust::admissible` over this crate's annotation graph, so

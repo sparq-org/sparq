@@ -102,7 +102,7 @@ See #link(<impl-answers-method-specs>)[Appendix F] for shared request processing
   [#link("../zksparql-disclosure-methods/#sec-disc-hash")[In-proof hash]], [SHA-256 only.],
   [#link("../zksparql-disclosure-methods/#sec-disc-names")[Graph names and labels]], [Graph names use Poseidon2 on the request digest and index.
     Blank node labels count credentials from 1.],
-  [Result comparison], [The verifier compares the typed answer for equality. It sorts recomputed SELECT rows lexicographically by optional term strings and preserves variable order. Canonical comparison remains pending.],
+  [Result comparison], [The verifier compares the typed answer for equality. It sorts recomputed SELECT rows lexicographically by optional term strings and preserves variable order. Canonical comparison was pending at that date.],
 )
 
 Table 9 compares the 16 December 2026 implementation with the draft.
@@ -119,5 +119,7 @@ At sparq revision `941bc2de2`:
   `authenticated_rdf::sd`) uses the BBS module of `sparq-zkrdf`, which follows
   draft-irtf-cfrg-bbs-signatures-15.
 
-At `3ecb1ba21` (not merged) full disclosure uses `urn:sparq:vcq:method:full-disclosure:v4` and frames
-the dataset string of #link("../zksparql-zkvm-method/#req-zkvm-15")[ZKVM-15] step 3.
+Since `ad7ad1c61` full disclosure uses `urn:sparq:vcq:method:full-disclosure:v4` and frames
+the dataset string of #link("../zksparql-zkvm-method/#req-zkvm-15")[ZKVM-15] step 3. The verifier takes the credentials in the
+order of the commitment and gives SELECT rows in the canonical row order of
+#link("../zksparql-answers/#sec-canonical-result")[Answers].
