@@ -222,6 +222,7 @@ fn promoted_peers_retain_whole_decimals_in_both_orders() {
             .unwrap();
         owner.verify(&r, &ev).unwrap();
         assert_eq!(ev.select.as_ref(), Some(s));
+        let program = p.statement.shape.program.as_ref().unwrap();
         for i in 0..6 {
             let mut altered = ev.clone();
             let select = altered.select.as_mut().unwrap();
@@ -231,9 +232,25 @@ fn promoted_peers_retain_whole_decimals_in_both_orders() {
                 4 => None,
                 _ => Some(Literal::from(false).into()),
             };
-            assert!(!valid(&t, repack(&p, select.clone())));
+            if i >= 4 {
+                // Changing just one of ?n and BOUND(?n) fails native replay.
+                assert!(matches!(
+                    program.release(Some(select.clone())),
+                    Err(Error::Encoding)
+                ));
+            } else {
+                assert!(!valid(&t, repack(&p, select.clone())));
+            }
             assert!(owner.verify(&r, &altered).is_err());
         }
+        // A consistent suffix must still leave the core integer bound
+        // to its private arithmetic, including the promoted case.
+        let mut altered = ev.clone();
+        let select = altered.select.as_mut().unwrap();
+        select.rows[0][4] = None;
+        select.rows[0][5] = Some(Literal::from(false).into());
+        assert!(!valid(&t, repack(&p, select.clone())));
+        assert!(owner.verify(&r, &altered).is_err());
     }
 }
 

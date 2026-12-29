@@ -4,8 +4,8 @@
   merge-clean.sh <PR> <reviewed head sha> <commit title> [commit message file]
   merge_queue.py list | drain | leave <PR>
 
-Call when the review of that exact head is clean, even while ci-fast runs, and
-again when it finishes. Each drain attempts everybody's ready work. A viable
+Call when the review of that exact head is clean, even while checks run, and
+again when they finish. Each drain attempts everybody's ready work. A viable
 older entry reserves only crates it changes and changes that would conflict.
 Its reservation expires even if nobody comes back. A repaired head keeps its
 place. Only merge-now.sh can authorize a merge, from fresh reads.
@@ -64,6 +64,48 @@ def invalid(pull: dict, sha: str) -> str:
     return ""
 
 
+def side_check_reason() -> str:
+    reason = os.environ.get("SIDE_CHECK_OK")
+    if reason is not None and not reason.strip():
+        raise ValueError("SIDE_CHECK_OK needs a non-empty reason")
+    return (reason or "").strip()
+
+
+def validate_runs(runs: list[dict], sha: str) -> None:
+    for run in runs:
+        if (run["head_sha"] != sha or run["event"] != "pull_request"
+                or any(type(run[k]) is not int or run[k] < 1 for k in ("id", "run_attempt", "run_number"))):
+            raise ValueError("invalid workflow attempt")
+
+
+def reviewed_link(run: dict, pull: dict, workflow: str) -> dict:
+    links = [p for p in run["pull_requests"] if p["number"] == pull["number"]
+             and p["base"]["ref"] == "main" and p["head"]["sha"] == pull["head"]["sha"]]
+    if run["head_branch"] != pull["head"]["ref"] or len(links) != 1:
+        raise ValueError(f"{workflow} is not for this PR and reviewed head on main")
+    return links[0]
+
+
+def docs_check(runs: list[dict], pull: dict, fixes: bool, reason: str) -> tuple[int, str] | None:
+    if not runs:
+        return None
+    validate_runs(runs, pull["head"]["sha"])
+    attempts = {(r["run_number"], r["run_attempt"]): r for r in runs}
+    if len(attempts) != len(runs):
+        raise ValueError("docs-quality listing changed, try again")
+    run = attempts[max(attempts)]
+    reviewed_link(run, pull, "docs-quality")
+    status, result = run["status"], run["conclusion"]
+    if status in ("queued", "in_progress", "waiting", "requested", "pending") and result is None:
+        return None if fixes else (RUNNING, "waiting for docs-quality to finish")
+    if status == "completed":
+        if result in ("success", "skipped"):
+            return None
+        if result in ("failure", "timed_out", "cancelled", "startup_failure"):
+            return None if reason else (1, f"docs-quality ended as {result}, inspect the run and fix it")
+    raise ValueError("cannot verify docs-quality result")
+
+
 class GitHub:
     """REST and read-only merge simulations in the caller's clone."""
 
@@ -106,10 +148,15 @@ class GitHub:
     def runs(self, sha: str) -> list[dict]:
         runs = list(self.pages(f"actions/workflows/ci-fast.yml/runs?head_sha={sha}"
                                "&event=pull_request", "workflow_runs"))
-        for run in runs:
-            if (run["head_sha"] != sha or run["event"] != "pull_request"
-                    or any(type(run[k]) is not int or run[k] < 1 for k in ("id", "run_attempt", "run_number"))):
-                raise ValueError("invalid ci-fast attempt")
+        return self.checked_fast_runs(runs, sha)
+
+    def docs_runs(self, sha: str) -> list[dict]:
+        return list(self.pages(f"actions/workflows/docs-quality.yml/runs?head_sha={sha}"
+                               "&event=pull_request", "workflow_runs"))
+
+    @staticmethod
+    def checked_fast_runs(runs: list[dict], sha: str) -> list[dict]:
+        validate_runs(runs, sha)
         if len({run["id"] for run in runs}) != len(runs):
             raise ValueError("ci-fast listing changed, try again")
         return runs
@@ -182,6 +229,10 @@ class GitHub:
         # No shared message file for another drain to overwrite or remove.
         env = {**os.environ, "BUILT_WITH": e["built_with"], "FIXES_MAIN": e["fixes_main"],
                "QUEUE_MAIN": self.main}
+        # The caller may be draining another PR.
+        env.pop("SIDE_CHECK_OK", None)
+        if e.get("side_check_ok"):
+            env["SIDE_CHECK_OK"] = e["side_check_ok"]
         done = subprocess.run(["bash", str(HERE / "merge-now.sh"), str(e["pr"]), e["sha"],
                                e["title"], "-"], input=e["message"], env=env,
                               capture_output=True, text=True, check=False)
@@ -242,10 +293,13 @@ def add(gh, pr: int, sha: str, title: str, message: str, at: dt.datetime, pull=N
     e = {"pr": pr, "sha": sha, "title": title, "message": message,
          "thread": thread[1] if thread else "", "joined": at.isoformat(),
          "hold_from": at.isoformat(), "reruns": 0, "built_with": os.environ.get("BUILT_WITH", ""),
-         "fixes_main": os.environ.get("FIXES_MAIN", ""), "note": ""}
+         "fixes_main": os.environ.get("FIXES_MAIN", ""), "note": "",
+         "side_check_ok": side_check_reason()}
     if old and at - dt.datetime.fromisoformat(old["hold_from"]) <= FORGET:
         e["joined"] = old["joined"]
         if old["sha"] == sha:
+            if not e["side_check_ok"]:
+                e["side_check_ok"] = old.get("side_check_ok", "")
             for key in ("hold_from", "reruns", "requested"):
                 if key in old:
                     e[key] = old[key]
@@ -344,6 +398,10 @@ class Queue:
         if not run or run["status"] != "completed" or run.get("busy"):
             e["note"] = "waiting for ci-fast to finish"
             return "waiting"
+        blocked = docs_check(self.gh.docs_runs(sha), pull, e["fixes_main"] == "1", e.get("side_check_ok", ""))
+        if blocked:
+            code, e["note"] = blocked
+            return "waiting" if code == RUNNING else "stuck"
         code, e["note"] = self.gh.land(e)
         if code == 0:
             return "merged"

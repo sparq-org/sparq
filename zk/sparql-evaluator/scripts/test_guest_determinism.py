@@ -378,7 +378,7 @@ class GuestDeterminismTests(unittest.TestCase):
     def test_driver_refuses_an_invalid_startup_deadline_but_still_reports_its_version(self):
         with tempfile.TemporaryDirectory() as tmp:
             driver, env = self.driver_fixture(Path(tmp), None,
-                                              "print('risc0-r0vm 3.0.6')\n")
+                                              "print('risc0-r0vm 3.2.0')\n")
             for value in ("nan", "inf", "-1", "0", "301", "soon"):
                 bad = dict(env, SPARQ_DRIVER_STARTUP_SECONDS=value)
                 version = subprocess.run([str(driver), "--version"], env=bad,
@@ -391,10 +391,10 @@ class GuestDeterminismTests(unittest.TestCase):
     def test_driver_passes_version_through_and_refuses_other_arguments(self):
         with tempfile.TemporaryDirectory() as tmp:
             driver, env = self.driver_fixture(Path(tmp), None,
-                                              "print('risc0-r0vm 3.0.6')\n")
+                                              "print('risc0-r0vm 3.2.0')\n")
             version = subprocess.run([str(driver), "--version"], env=env,
                                      capture_output=True, text=True, timeout=20)
-            self.assertEqual((version.returncode, version.stdout), (0, "risc0-r0vm 3.0.6\n"))
+            self.assertEqual((version.returncode, version.stdout), (0, "risc0-r0vm 3.2.0\n"))
             refused = subprocess.run([str(driver), "--listen"], env=env,
                                      capture_output=True, text=True, timeout=20)
             self.assertNotEqual(refused.returncode, 0)

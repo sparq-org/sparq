@@ -57,6 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **zk/sparql-evaluator:** the RISC Zero SDK moves to 3.2.0, with `risc0-build` 3.0.8 and the
+  matching circuit crates. Some of the versions used before are yanked from crates.io. The guest images
+  have new identities, the backend identifiers of the zkVM methods name 3.2.0, and `r0vm` 3.2.0 is
+  required. Receipts made with an earlier version no longer verify and have to be made again.
 - **Solid server and credentials:** `sparq-lws-core`, the `vc-api` feature of `sparq-vc` and the
   `vc-bridge` feature of `sparq-zk` convert JSON-LD to RDF with `sparq-jsonld`, like every `Graph`
   loader, instead of `oxjsonld`. Documents give the same RDF as before, except where that parser

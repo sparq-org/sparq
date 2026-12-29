@@ -260,7 +260,7 @@ fn reject_swap(r: &Request, p: Relation) {
         Err(Error::Encoding) => (),
         Ok(_) => {
             assert!(!valid(&t, repack(&p, bad)));
-            // A coordinated change of the positions can preserve every
+            // Routing the swapped cells can preserve every
             // membership check. The ordering constraints must reject it.
             reject_reversed_pair(r, &p);
         }

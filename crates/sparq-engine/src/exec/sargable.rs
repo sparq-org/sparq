@@ -181,7 +181,7 @@ pub(super) fn pruned_scan_rows<'a>(
 /// [`Graph::has_decimal_needing_exact_comparison`] sends those comparisons
 /// to the general evaluator. Temporal pushdown is independent.
 pub(super) fn extract_sargable<'a>(graph: &Graph, e: &'a Expression) -> Option<(Variable, ScanCmp<'a>)> {
-    if budget::strict_numeric() { return None; }
+    if budget::full_comparison() { return None; }
     // (threshold, whether the float tier could round it) — see the decline below.
     fn lit_num(e: &Expression) -> Option<(f64, bool)> {
         match e {

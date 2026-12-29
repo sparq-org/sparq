@@ -35,12 +35,7 @@ fetch() {
 
 case "$backend" in
     r0-*)
-        fetch risc0/risc0 v3.0.6 1cc70cf05033a79ebc90f07c679cb4bd1cd301b9 r0vm
-        # The SDK's archive URL can refuse access; the same digest-pinned archive is in Git LFS.
-        zkr=risc0/circuit/recursion/src/recursion_zkr.zip
-        if [[ -z ${RECURSION_SRC_PATH:-} ]] && head -c 40 "pin/$zkr" | grep -q git-lfs; then
-            git -C pin lfs pull --include "$zkr" || echo "Could not fetch $zkr from Git LFS" >&2
-        fi
+        fetch risc0/risc0 v3.2.0 31f6d18c3aac6032f2d1730f9886af3c2724ad6d r0vm
         features=disable-dev-mode
         if [[ $backend == r0-cuda ]]; then features+=,cuda; fi
         if [[ $backend != r0-cpu ]]; then
