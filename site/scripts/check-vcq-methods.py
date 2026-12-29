@@ -36,6 +36,7 @@ these schemas use and fails on any other keyword.
 
 import argparse
 import copy
+import itertools
 import json
 import re
 import sys
@@ -582,7 +583,7 @@ def zkrdf(specs):
 
 
 def required(facts):
-    """The members without the optional ones, which only the hidden Groth16 method takes."""
+    """The members without the optional ones."""
     return {m: need for m, need in facts["members"].items() if need}
 
 
@@ -609,6 +610,7 @@ def exact(specs):
         "hashes": {SHA256},
         "members": {r[0]: "Omitted if" not in r[1] for r in table.rows},
         "ranges": {"maxCredentials": (low, high)},
+        "conditions": [r[0] for r in find_table(src, "no-blank-key").rows],
         "words": schema_words,
         "sources": [src, col],
     }
@@ -625,7 +627,7 @@ def exact(specs):
         yield iri, facts | {
             "suites": {(profile, r[0], None): (checks, {("IssuerKeys", "revealed")}) for r in suites.rows},
             "words": [linkable_words],
-            "members": required(facts),
+            "members": required(facts) | {"dataConditions": False},
             "unmet": unmet(col),
             "sources": [src, col],
         }
@@ -748,6 +750,10 @@ def compare_schema(name, rec, schema, facts):
         equal(f"{name}: limits", {k: (v["minimum"], v["maximum"]) for k, v in limits.items()},
               {k: (1, v) for k, v in facts["limits"].items()})
         equal(f"{name}: limits has every member", set(props["limits"]["required"]), set(facts["limits"]))
+    if "dataConditions" in props:
+        names = facts["conditions"]
+        lists = [list(c) for n in range(1, len(names) + 1) for c in itertools.combinations(names, n)]
+        equal(f"{name}: data conditions", allowed(props["dataConditions"]), lists)
     if "words" in facts:
         spelt = [bytes(v).decode("ascii") for v in allowed(props["columnSchema"])]
         equal(f"{name}: schema words", spelt, facts["words"])
@@ -933,13 +939,17 @@ def samples():
         change(columns, inProofHash=SHA256),
         change(columns, pseudonym={"label": "", "uses": 1}),
         change(columns, signedStatus={"maxAgeSeconds": 60, "lists": []}),
+        change(columns, dataConditions=[]),
+        change(columns, dataConditions=["short-text", "short-iri"]),
+        change(columns, dataConditions=["short-iri", "short-iri"]),
     ]
     status = {"issuer": 0, "url": "https://issuer.example/status/1", "purpose": "revocation", "bits": 131072,
               "asOf": 0, "expires": 1, "roots": "A" * 299, "signature": "0" * 128}
     pseudonym = {"label": "vote 2027-03", "uses": 1}
     yield "exact-g16", (
         [columns, change(columns, minCredentials=0, columnSchema=list(b"TEXTMAP1")), change(columns, maxCredentials=1),
-         change(columns, pseudonym=pseudonym, signedStatus={"maxAgeSeconds": 60, "lists": [status]})],
+         change(columns, pseudonym=pseudonym, signedStatus={"maxAgeSeconds": 60, "lists": [status]}),
+         change(columns, dataConditions=["short-iri", "total-range"])],
         common + [change(columns, pseudonym=change(pseudonym, uses=256)),
                   change(columns, signedStatus={"maxAgeSeconds": 60, "lists": [change(status, purpose="message")]}),
                   change(columns, maxCredentials=0, minCredentials=0),

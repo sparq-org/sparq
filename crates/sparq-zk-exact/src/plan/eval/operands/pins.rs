@@ -107,7 +107,9 @@ impl Bindings<'_> {
                 .atom(e)
                 .and_then(|v| self.predicates.get(&v))
                 .map_or_else(|| Some(Facts::new()), |p| p[usize::from(negated)].clone()),
-            Test::Compare(cmp, a, b) => self.comparison(cmp, self.atom(a), self.atom(b), negated),
+            Test::Compare(cmp, a, b, _) => {
+                self.comparison(cmp, self.atom(a), self.atom(b), negated)
+            }
             Test::In(a, xs) => xs
                 .iter()
                 .map(|x| equal(self.atom(a), self.atom(x)))

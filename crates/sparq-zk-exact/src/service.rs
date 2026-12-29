@@ -1,8 +1,8 @@
 //! Closed draft carrier. Only the canonical JSON subset produced here is
 //! accepted. Appendix A is compiled into the RDF mapping, with no context I/O.
 use crate::{
-    Approved, Checks, Digest, Error, Evidence, Imported, Inputs, Issuer, Request, Result,
-    StatusPolicy, TrustList, VerifierKey, PROFILE,
+    Approved, Checks, Condition, Digest, Error, Evidence, Imported, Inputs, Issuer, Request,
+    Result, StatusPolicy, TrustList, VerifierKey, PROFILE,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, Datelike, SecondsFormat};
@@ -48,6 +48,23 @@ pub(crate) fn multibase(s: &str) -> Result<Vec<u8>> {
 fn digest(v: &Value) -> Result<Digest> {
     raw(v)?.try_into().map_err(|_| Error::Encoding)
 }
+fn conditions(parent: &Value) -> Result<Vec<Condition>> {
+    let Some(list) = parent.get("dataConditions") else {
+        return Ok(vec![]);
+    };
+    list.as_array()
+        .filter(|items| (1..=4).contains(&items.len()))
+        .ok_or(Error::Encoding)?
+        .iter()
+        .map(|v| Condition::parse(text(v)?).ok_or(Error::Encoding))
+        .collect()
+}
+
+fn put_conditions(parent: &mut Value, conditions: &[Condition]) {
+    if !conditions.is_empty() {
+        parent["dataConditions"] = conditions.iter().map(|c| c.as_str()).collect();
+    }
+}
 fn instant(s: u64) -> Result<String> {
     let dt = DateTime::from_timestamp(i64::try_from(s).map_err(|_| Error::Window)?, 0)
         .ok_or(Error::Window)?;
@@ -74,6 +91,7 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
     let from = instant(r.from)?;
     let until = instant(r.until)?;
     let mut params = json!({"profile":PROFILE,"schema":LICENCE,"columnSchema":r.schema().to_be_bytes(),"allowedTypes":r.allowed_types,"minCredentials":r.min_credentials,"maxCredentials":r.max_credentials});
+    put_conditions(&mut params, &r.checks.conditions);
     if let Some(policy) = &r.checks.pseudonym {
         params["pseudonym"] = json!({"label":policy.label,"uses":policy.uses});
     }
@@ -288,6 +306,7 @@ pub(crate) fn envelope_bytes(r: &Request) -> usize {
     presentation(
         r,
         &Evidence {
+            conditions: r.checks.conditions.clone(),
             answer: false,
             graph: None,
             select: None,
@@ -424,7 +443,7 @@ impl ReleaseSlot<'_> {
             };
             let stored = StoredRequest::parse(incoming.request, issuers, content, incoming.pin)?;
             let r = &stored.request;
-            if r.domain != incoming.origin || (r.link_key().is_some() && !inputs.allow_linkable) {
+            if r.domain != incoming.origin || !inputs.allows(r) {
                 return Err(Error::Refused);
             }
             r.shape_for_generation()?.check()?;
@@ -466,6 +485,7 @@ impl ReleaseSlot<'_> {
 /// Credit only the local session that created the challenge.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Acceptance {
+    pub conditions: Vec<Condition>,
     pub session: Digest,
     /// Scoped value consumed in the same transaction as the challenge, also
     /// when the answer is false. Read `answer` before granting anything.
@@ -544,14 +564,14 @@ impl StoredRequest {
     pub fn read(bytes: &[u8], issuers: Vec<Issuer>, holder: &Approved) -> Result<Self> {
         Self::parse(bytes, issuers, None, holder.digest())
             .and_then(|s| s.admitted(holder))
-            .map_err(|_| Error::Refused)
+            .map_err(Error::admission_refusal)
     }
 
     /// Supply the preloaded exact list bytes. No URL is dereferenced.
     pub fn read_pinned(bytes: &[u8], content: Vec<u8>, holder: &Approved) -> Result<Self> {
         Self::parse(bytes, vec![], Some(content), holder.digest())
             .and_then(|s| s.admitted(holder))
-            .map_err(|_| Error::Refused)
+            .map_err(Error::admission_refusal)
     }
     fn admitted(self, holder: &Approved) -> Result<Self> {
         self.request.admit_for(&holder.verifier)?;
@@ -594,7 +614,9 @@ impl StoredRequest {
         } else {
             None
         };
+        let params = &doc["proofMethod"][0]["parameters"];
         let mut checks = Checks {
+            conditions: conditions(params)?,
             pseudonym: None,
             signed_status: None,
             validity_time: stamp("validityTime")?,
@@ -621,7 +643,6 @@ impl StoredRequest {
                 .and_then(|n| u32::try_from(n).ok())
                 .ok_or(Error::Encoding)
         };
-        let params = &doc["proofMethod"][0]["parameters"];
         if let Some(p) = params.get("pseudonym") {
             checks.pseudonym = Some(crate::Pseudonym {
                 label: text(&p["label"])?.into(),
@@ -912,6 +933,8 @@ impl StoredRequest {
             None
         };
         let e = Evidence {
+            // The request names them. A presentation doesn't repeat the list.
+            conditions: r.checks.conditions.clone(),
             answer: if let Some(g) = &graph {
                 !g.is_empty()
             } else if let Some(s) = &select {
@@ -935,6 +958,7 @@ impl StoredRequest {
             store.accept_once(r.challenge, r.from, r.until)?;
         }
         Ok(Acceptance {
+            conditions: e.conditions,
             pseudonym: e.pseudonym,
             session,
             answer: e.answer,
@@ -1124,6 +1148,7 @@ fn canonical_json_select_preserves_row_order_and_multiplicity() {
             .to_vec(),
     };
     let e = Evidence {
+        conditions: vec![],
         answer: true,
         graph: None,
         select: Some(select.clone()),

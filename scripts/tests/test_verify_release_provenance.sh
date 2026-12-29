@@ -106,7 +106,7 @@ expect_fail() { # expect_fail <label> <dir> <substring the message must contain>
   run_script "$2"
   if [ "$STATUS" -eq 0 ]; then
     fail "$1 (expected non-zero exit, got 0 — a fail-closed branch is not closed)"
-  elif ! printf '%s' "$OUT" | grep -qF "$3"; then
+  elif ! grep -qF "$3" <<< "$OUT"; then
     fail "$1 (failed as expected but the message never mentioned '$3')"
     echo "$OUT" | awk '{ print "       " $0 }' >&2
   else
@@ -122,8 +122,8 @@ make_release "$D"
 expect_pass "a well-formed release verifies" "$D"
 run_script "$D"
 counts_reported() {
-  printf '%s' "$OUT" | grep -q "archives bundle .... ${CLI_BUNDLE} — 3 asset(s) verified" &&
-    printf '%s' "$OUT" | grep -q "artifacts bundle ... ${ARTIFACTS_BUNDLE} — 2 asset(s) verified"
+  grep -q "archives bundle .... ${CLI_BUNDLE} — 3 asset(s) verified" <<< "$OUT" &&
+    grep -q "artifacts bundle ... ${ARTIFACTS_BUNDLE} — 2 asset(s) verified" <<< "$OUT"
 }
 check "the evidence block reports the per-bundle counts (3 archives incl. alias, 2 artifacts)" \
   "the evidence block did not report the expected per-bundle counts" counts_reported
@@ -190,7 +190,7 @@ expect_fail "an artifacts bundle covering none of the published assets reds" "$D
 
 # 8. ARGUMENT + TOOL PRECONDITIONS.
 failed_with() { # failed_with <substring> — the last run must have red WITH that message
-  [ "$STATUS" -ne 0 ] && printf '%s' "$OUT" | grep -qF -- "$1"
+  [ "$STATUS" -ne 0 ] && grep -qF -- "$1" <<< "$OUT"
 }
 
 OUT="$(bash "$SCRIPT" --repo sparq-org/sparq --dir "$WORK/happy" 2>&1)"

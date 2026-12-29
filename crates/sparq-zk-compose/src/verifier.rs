@@ -11105,6 +11105,51 @@ mod tests {
         assert_eq!(got, bb, "filter_int reconstruction must byte-match bb");
     }
 
+    /// The federated encoder in sparq-mpc checks the shared words of this same vector.
+    #[test]
+    fn scan_public_inputs_match_shared_vector() {
+        let (inputs, words) = include_str!("../../sparq-mpc/tests/data/scan-public-inputs.txt")
+            .split_once("[words]\n")
+            .unwrap();
+        let input: std::collections::BTreeMap<_, _> = inputs
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .collect();
+        let fields = |name: &str| input[name].split_whitespace().map(fh).collect::<Vec<_>>();
+        let flags = |name: &str| {
+            input[name]
+                .split_whitespace()
+                .map(|s| s.parse::<bool>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let commitments = fields("commitments");
+        let rows = ["row1", "row2"]
+            .map(|name| fields(name).try_into().unwrap())
+            .to_vec();
+        let scan = ProofInputs::Scan {
+            id: CircuitId::Scan {
+                k: commitments.len() as u32,
+                n: input["n"].parse().unwrap(),
+                r: input["capacity"].parse().unwrap(),
+            },
+            commitments,
+            pattern_is_const: flags("pattern_is_const").try_into().unwrap(),
+            pattern_const_enc: fields("pattern_const_enc").try_into().unwrap(),
+            row_count: rows.len() as u32,
+            rows,
+            attribution: flags("attribution"),
+        };
+        let bytes = reconstruct_public_inputs(&scan, &fh(input["challenge"]), 0).unwrap();
+        let expected: Vec<_> = words
+            .lines()
+            .map(|line| line.split_once(' ').unwrap().1)
+            .collect();
+        assert_eq!(
+            bytes.chunks(32).map(hex_encode).collect::<Vec<_>>(),
+            expected
+        );
+    }
+
     /// `scan_k1_n16_r4` over the probe values. 22 fields * 32 = 704 bytes; the
     /// single active row plus 3 zero-padded rows exercise the row-major
     /// flattening and the pad-to-`r` path, and the trailing `attribution[1]`

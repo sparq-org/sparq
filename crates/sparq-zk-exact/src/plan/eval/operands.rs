@@ -434,14 +434,14 @@ impl Rule {
                 })
             }
             Test::Ebv(a) => decide(&[&eval(a)], &|mut xs| Test::Ebv(xs.remove(0))),
-            Test::Compare(cmp, a, b) => {
+            Test::Compare(cmp, a, b, _) => {
                 let (a, b) = (eval(a), eval(b));
                 if matches!(cmp, Comparison::Same) && !(a.exact() && b.exact()) {
                     return Free;
                 }
                 decide(&[&a, &b], &|mut xs| {
                     let b = xs.pop().expect("two operands");
-                    Test::Compare(cmp.clone(), xs.remove(0), b)
+                    Test::Compare(cmp.clone(), xs.remove(0), b, Default::default())
                 })
             }
             Test::In(a, items) => {
@@ -483,7 +483,7 @@ impl Test {
                 a.uses(out);
                 b.uses(out);
             }
-            Self::Compare(_, a, b) => {
+            Self::Compare(_, a, b, _) => {
                 a.uses(out);
                 b.uses(out);
             }

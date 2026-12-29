@@ -115,6 +115,7 @@ pub fn bank_with_p256(ecdsa: &p256::ecdsa::SigningKey) -> (Wallet, Vec<IssuerKey
         .to_nquads();
     let wallet = Wallet {
         columns: Vec::new(),
+        allow_conditions: false,
         vc_jwt: Vec::new(),
         ed25519: vec![ed_credential],
         mldsa44: vec![sign_mldsa44(&doc, "urn:bank:ml", &mldsa).unwrap()],

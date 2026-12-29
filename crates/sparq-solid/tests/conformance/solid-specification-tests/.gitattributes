@@ -1,0 +1,3 @@
+# Vendored verbatim, trailing blank lines included.
+*.feature whitespace=-blank-at-eof
+*.ttl whitespace=-blank-at-eof
