@@ -852,11 +852,23 @@ fn a_plan_without_the_source_of_the_query_is_refused() {
 #[test]
 fn new_plans_cannot_become_input_statements() {
     for (pattern, reason) in [
-        (format!("{{ SELECT DISTINCT ?p ?v WHERE {{ {PAY} }} }} {APPLIES}"), "distinct facts"),
+        (
+            format!("{{ SELECT DISTINCT ?p ?v WHERE {{ {PAY} }} }} {APPLIES}"),
+            "distinct facts",
+        ),
         (format!("{PAY} MINUS {{ {APPLIES} }}"), "absent weights"),
-        (format!("{PAY} FILTER NOT EXISTS {{ {APPLIES} }}"), "absent weights"),
-        (format!("{PAY} FILTER EXISTS {{ {APPLIES} }}"), "top-level FILTER"),
-        (format!("{PAY} {APPLIES} FILTER(?v > 1)"), "top-level FILTER"),
+        (
+            format!("{PAY} FILTER NOT EXISTS {{ {APPLIES} }}"),
+            "absent weights",
+        ),
+        (
+            format!("{PAY} FILTER EXISTS {{ {APPLIES} }}"),
+            "top-level FILTER",
+        ),
+        (
+            format!("{PAY} {APPLIES} FILTER(?v > 1)"),
+            "top-level FILTER",
+        ),
     ] {
         let text = format!("SELECT (SUM(?v) AS ?t) WHERE {{ {pattern} }}");
         let query = SumQuery::parse(&text).unwrap();

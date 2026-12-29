@@ -59,7 +59,12 @@ pub fn statement(
     if plan.query().distinct {
         return Err(Rejected("the input proof does not cover distinct facts"));
     }
-    if plan.query().joins.iter().any(|join| join.weight == Weight::Absent) {
+    if plan
+        .query()
+        .joins
+        .iter()
+        .any(|join| join.weight == Weight::Absent)
+    {
         return Err(ABSENT);
     }
     if query.has_outer_filter() {
