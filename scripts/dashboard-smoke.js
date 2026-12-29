@@ -63,6 +63,22 @@ eq(D.suiteFor('op_q02_star3_count_us'), 'Operators', 'operator suite');
 ok(/materialize/.test(D.labelFor('op_q03_chain_materialize_us')), 'mode appears in materialize label');
 eq(D.suiteFor('load_s'), 'Pipeline', 'load_s -> Pipeline');
 eq(D.suiteFor('wasm_bundle_bytes'), 'Memory / Size', 'wasm_bundle_bytes -> Memory / Size');
+for (const name of ['disk_index_bytes_per_triple', 'comp_disk_index_bytes_per_triple',
+                    'load_peak_rss_bytes', 'build_peak_rss_bytes', 'cli_binary_bytes']) {
+  eq(D.suiteFor(name), 'Memory / Size', name + ' appears under memory and size');
+  eq(labels[name].unit, 'bytes', name + ' uses bytes');
+}
+eq(D.labelFor('op_allocs_total'), 'Operator suite — total allocations', 'allocation total label');
+eq(D.suiteFor('op_peak_heap_bytes'), 'Operators', 'suite heap maximum');
+ok(/star join.*allocations/.test(D.labelFor('op_q02_star3_allocs')), 'allocation count names the operator');
+ok(/star join.*peak live heap/.test(D.labelFor('op_q02_star3_peak_heap_bytes')), 'heap peak names the operator');
+delete global.METRIC_LABELS;
+try {
+  eq(D.familyOf('op_q02_star3_peak_heap_bytes').key, 'sparql', 'operator peaks stay in SPARQL before labels load');
+  eq(D.suiteFor('comp_disk_index_bytes_per_triple'), 'Memory / Size', 'disk sizes before labels load');
+} finally {
+  global.METRIC_LABELS = labelsFile;
+}
 
 // ---- titleFor: raw stem first (transparency) + dataset/query lines ----------------------------
 const t = D.titleFor('watdiv_sf1_S1_count_us');

@@ -4,8 +4,7 @@
 // MEASURED performance.now() latency of the last run · row count · target · persistence backend.
 //
 // [OPUS-4.8] sq-vw3ax (#820 "GUI: unintrusive stats") — the bold redesign adds the issue's two
-// asked-for stats, unintrusively (no modal): a slim INGEST meter (the real file label + a live
-// MEASURED elapsed while an import is in flight) and a tiny DISK gauge (the REAL on-device store
+// asked-for stats, unintrusively (no modal): a slim INGEST meter (while an import is in flight) and a tiny DISK gauge (the REAL on-device store
 // footprint).
 //
 // [OPUS-4.8] sq-cno90 (#820 follow-up) — the disk gauge now PREFERS the OS-reported on-disk byte
@@ -23,14 +22,16 @@
 //                snapshot). There is no fixed capacity, so the gauge shows the live footprint; the
 //                conic ring's fill is a log-scaled visual cue only, and the tooltip states the
 //                exact bytes AND which of the two sources it is. Never a fabricated number.
-//   * ingest   — the loaders are synchronous (no byte-level progress callback), so this is an
-//                honest indeterminate "ingesting <file>…" with a real elapsed — never a fake %/ETA.
+//   * ingest   — the current step of the import and a real elapsed. A percentage and a time left
+//                only where the step has a measured count over a known total (ingest-meter.tsx).
 
 import * as React from "react";
 
-import { useEngine, type IngestState } from "@/lib/engine-context";
+import { StreamIndicator } from "@/components/workbench/stream-feed";
+import { useEngine } from "@/lib/engine-context";
 import { useWorkspace } from "@/lib/workspace-context";
 import { formatBytes } from "@/lib/utils";
+import { IngestMeter } from "@/components/workbench/ingest-meter";
 
 /**
  * [OPUS-4.8] sq-ixc3.13 — an honest persistence-backend label from the workspace store's
@@ -56,33 +57,6 @@ function diskRingPct(bytes: number): number {
   return Math.max(2, Math.min(100, pct));
 }
 
-/**
- * The unintrusive #820 ingest meter: an indeterminate sweep + the source label + a LIVE measured
- * elapsed (re-rendered ~4×/s from `performance.now()` against the ingest start). No fabricated %.
- */
-function IngestMeter({ ingest }: { ingest: IngestState }) {
-  const [elapsedMs, setElapsedMs] = React.useState(0);
-  React.useEffect(() => {
-    const tick = () => setElapsedMs(performance.now() - ingest.startedAt);
-    tick();
-    const id = window.setInterval(tick, 250);
-    return () => window.clearInterval(id);
-  }, [ingest.startedAt]);
-  return (
-    <span
-      className="flex items-center gap-2 text-muted-foreground"
-      title={`Ingesting ${ingest.label} — ${(elapsedMs / 1000).toFixed(1)} s elapsed (measured)`}
-      data-status-ingest
-    >
-      <span className="max-w-[10rem] truncate">↧ {ingest.label}</span>
-      <span className="sq-ingest-bar" aria-hidden>
-        <span className="sq-ingest-fill" />
-      </span>
-      <span className="tabular">{(elapsedMs / 1000).toFixed(1)} s</span>
-    </span>
-  );
-}
-
 export function StatusBar() {
   const {
     lastLatencyMs,
@@ -90,7 +64,6 @@ export function StatusBar() {
     storeSize,
     storeBytes,
     diskBytes,
-    ingest,
     nativeLoaderAvailable,
   } = useEngine();
   const { backend, saveError } = useWorkspace();
@@ -102,18 +75,26 @@ export function StatusBar() {
   const osReported = diskBytes !== null;
   const displayBytes = osReported ? diskBytes : storeBytes;
   return (
-    <footer className="sq-statusbar flex h-7 shrink-0 items-center gap-4 border-t px-3 font-mono text-[11px] text-muted-foreground">
+    // Focusable by script: the stream chip hands its focus over when it goes. Items that may get
+    // long shrink, so that the figures at the right edge stay in view.
+    <footer
+      role="region"
+      tabIndex={-1}
+      aria-label="Status bar"
+      className="sq-statusbar flex h-7 shrink-0 items-center gap-4 whitespace-nowrap border-t px-3 font-mono text-[11px] text-muted-foreground"
+    >
       <span
-        className="tabular text-primary"
+        className="tabular shrink-0 text-primary"
         title="Wall-clock latency of the last query (performance.now) — measured, not a benchmark"
       >
         {lastLatencyMs === null ? "— ms" : `${lastLatencyMs.toFixed(1)} ms`}
       </span>
-      <span className="tabular" title="Rows / triples returned by the last run">
+      <span className="tabular shrink-0" title="Rows / triples returned by the last run">
         {lastRowCount === null ? "— rows" : `${lastRowCount.toLocaleString()} rows`}
       </span>
-      <span title="Where queries run">target: local · in-tab WASM</span>
+      <span className="min-w-0 truncate" title="Where queries run">target: local · in-tab WASM</span>
       <span
+        className="min-w-0 truncate"
         title={
           nativeLoaderAvailable
             ? "Imports decode through the native engine (compressed + native-only HDT)"
@@ -122,13 +103,13 @@ export function StatusBar() {
       >
         loader: <span className="text-[var(--success)]">{nativeLoaderAvailable ? "native" : "in-tab"}</span>
       </span>
-      <span title="Where the workspace persists">backend: {backendLabel(backend)}</span>
+      <span className="min-w-0 truncate" title="Where the workspace persists">backend: {backendLabel(backend)}</span>
 
       {/* (sq-w3dmj) A failed workspace save is SURFACED, not swallowed — e.g. the localStorage
           quota exhausted by a large snapshot. Without this the app keeps its in-memory state but
           the on-launch restore silently reloads an older snapshot. */}
       {saveError !== null && (
-        <span className="text-destructive" title={saveError} data-workspace-save-error>
+        <span className="min-w-0 truncate text-destructive" title={saveError} data-workspace-save-error>
           save failed — workspace not persisted
         </span>
       )}
@@ -136,17 +117,19 @@ export function StatusBar() {
       {/* push the #820 stats to the right edge. */}
       <span className="ml-auto" />
 
-      <span className="tabular" title="Quads in the live store (default + every named graph)">
+      <StreamIndicator />
+
+      <span className="tabular shrink-0" title="Quads in the live store (default + every named graph)">
         {storeSize.toLocaleString()} quads
       </span>
 
       {/* [OPUS-4.8] sq-vw3ax (#820) — the unintrusive ingest meter (only while an import runs). */}
-      {ingest && <IngestMeter ingest={ingest} />}
+      <IngestMeter />
 
       {/* [OPUS-4.8] sq-vw3ax (#820) + sq-cno90 (#820 follow-up) — the disk gauge: the OS-reported
           on-disk footprint in the desktop shell, else the snapshot-bytes estimate (≈) on the web. */}
       <span
-        className="flex items-center gap-1.5"
+        className="flex shrink-0 items-center gap-1.5"
         title={
           osReported
             ? `Workspace store on disk: ${displayBytes.toLocaleString()} bytes — OS-reported size of the app-data workspaces/ dir`

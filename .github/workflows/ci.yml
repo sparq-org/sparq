@@ -2004,17 +2004,17 @@ jobs:
           REMOTE_DOC_PASS=$(grep -E '^TOTAL remote-doc ' jsonld-conformance.out | awk '{print $3}' | head -1)
           [ -n "$HTML_PASS" ] && [ "$HTML_PASS" -ge "$HTML_FLOOR" ] || { echo "::error::JSON-LD HTML regressed below the ratchet"; exit 1; }
           [ -n "$REMOTE_DOC_PASS" ] && [ "$REMOTE_DOC_PASS" -ge "$REMOTE_DOC_FLOOR" ] || { echo "::error::JSON-LD remote documents regressed below the ratchet"; exit 1; }
-      # sq-oy1f.35 (#2910): an independent processor must read every compacted and framed suite
-      # output the way sparq does. The suites and PyLD are pinned, so this gates on full
-      # agreement. The test binary from the step above is reused.
-      - name: PyLD reads sparq's compacted and framed output identically
+      # sq-oy1f.35 (#2910): an independent processor must read sparq's compacted and framed
+      # output the way sparq does. The cases are the suite documents with their own contexts
+      # and frames, then every document with every suite context and every framing input with
+      # every frame. crates/sparq-jsonld/tests/pyld/known-differences.json lists each accepted
+      # difference with its reason; a new one, or a listed one that is gone, fails the step.
+      - name: pyld reads sparq's compacted and framed output as sparq does
         run: |
           python3 -m venv "$RUNNER_TEMP/pyld"
           "$RUNNER_TEMP/pyld/bin/pip" install --require-hashes -r .github/requirements/jsonld-pyld.txt
-          SPARQ_JSONLD_PYLD_OUT="$RUNNER_TEMP/jsonld-outputs.jsonl" \
-            cargo test -p sparq-conformance --features jsonld-suite --test jsonld_suite \
-            -- --exact gated::jsonld_conformance_ratchet
-          "$RUNNER_TEMP/pyld/bin/python" scripts/check-jsonld-pyld.py "$RUNNER_TEMP/jsonld-outputs.jsonl"
+          cargo run --release -p sparq-jsonld --example jsonld_conformance -- --dump "$RUNNER_TEMP/cases.jsonl"
+          "$RUNNER_TEMP/pyld/bin/python" crates/sparq-jsonld/tests/pyld/compare.py "$RUNNER_TEMP/cases.jsonl"
       - name: Emit consolidated conformance scoreboard
         # Render the ONE central scoreboard index (all suites + floors across crates)
         # into this job's step summary, so the JSON-LD job surfaces where it sits in
