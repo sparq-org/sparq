@@ -1330,6 +1330,7 @@ version = "0.1.10"
 dependencies = [
  "fs4",
  "hashbrown",
+ "libc",
  "memchr",
  "memmap2",
  "oxiri",
@@ -1340,6 +1341,7 @@ dependencies = [
  "quick-xml 0.37.5",
  "rayon",
  "rustc-hash",
+ "rustix",
  "same-file",
  "sparq-jsonld",
  "sparq-spargebra",

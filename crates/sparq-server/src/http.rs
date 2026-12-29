@@ -4327,30 +4327,21 @@ mod pct_encode_tests {
     }
 }
 
-/// sq-bzh1: builds a `/tpf` page URL for the given pattern parameters and page,
-/// re-encoding the bound positions so the link is self-contained.
+/// sq-bzh1: builds a `/tpf` page URL for the given request parameters and page,
+/// re-encoding the values so the link is self-contained.
 #[cfg(feature = "tpf")]
-fn tpf_page_url(
-    base: &str,
-    subject: Option<&str>,
-    predicate: Option<&str>,
-    object: Option<&str>,
-    page: usize,
-) -> String {
+fn tpf_page_url(base: &str, params: &[(&str, Option<&str>)], page: usize) -> String {
     let mut url = format!("{base}/tpf");
     let mut sep = '?';
-    let add = |url: &mut String, sep: &mut char, k: &str, v: Option<&str>| {
+    for (k, v) in params {
         if let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) {
-            url.push(*sep);
+            url.push(sep);
             url.push_str(k);
             url.push('=');
             url.push_str(&pct_encode(v));
-            *sep = '&';
+            sep = '&';
         }
-    };
-    add(&mut url, &mut sep, "subject", subject);
-    add(&mut url, &mut sep, "predicate", predicate);
-    add(&mut url, &mut sep, "object", object);
+    }
     // Page is always present so the URL is an unambiguous fragment identifier (page 0 included).
     url.push(sep);
     url.push_str(&format!("page={page}"));
@@ -4567,17 +4558,29 @@ async fn tpf_endpoint(
     #[cfg(not(feature = "brtpf"))]
     let frag = evaluate(pin.snapshot(), &pattern, page, page_size);
 
-    let fragment_url = tpf_page_url(&base, subject, predicate, object, page);
-    let next_url = frag
-        .has_next()
-        .then(|| tpf_page_url(&base, subject, predicate, object, page + 1));
-    let prev_url = frag
-        .has_previous()
-        .then(|| tpf_page_url(&base, subject, predicate, object, page - 1));
+    let link_params = [
+        ("subject", subject),
+        ("predicate", predicate),
+        ("object", object),
+        // Without the binding set, the other pages would belong to the unrestricted fragment.
+        // A set from a request body can be too large for a URL: the client sends it again.
+        #[cfg(feature = "brtpf")]
+        (
+            "values",
+            params
+                .get("values")
+                .map(String::as_str)
+                .filter(|_| body.is_empty()),
+        ),
+    ];
+    let page_url = |page| tpf_page_url(&base, &link_params, page);
+    let fragment_url = page_url(page);
+    let next_url = frag.has_next().then(|| page_url(page + 1));
+    let prev_url = frag.has_previous().then(|| page_url(page - 1));
     // sq-dxhb: the fuller Hydra paging vocabulary — hydra:first (always page 0) and
     // hydra:last (the page holding the final match). Emitted on every page.
-    let first_url = tpf_page_url(&base, subject, predicate, object, 0);
-    let last_url = tpf_page_url(&base, subject, predicate, object, frag.last_page());
+    let first_url = page_url(0);
+    let last_url = page_url(frag.last_page());
 
     let triples = fragment_triples(
         &frag,
@@ -12538,6 +12541,68 @@ mod inline_probe_tests {
     }
 
     #[tokio::test]
+    async fn small_joins_leave_over_limit_requests_to_the_engine() {
+        use tower::ServiceExt;
+
+        let graph = Graph::load_str("<urn:s> <urn:p> 1, 2 .", "turtle").unwrap();
+        let bytes = 2 * size_of::<sparq_core::dict::Id>();
+        for (max_query_rows, max_query_bytes, fits) in [
+            (Some(2), None, true),
+            (Some(1), None, false),
+            (None, Some(bytes), true),
+            (None, Some(bytes - 1), false),
+        ] {
+            let config = ServerConfig {
+                max_query_rows,
+                max_query_bytes,
+                ..Default::default()
+            };
+            let app = router(AppState::with_config(graph.fork(), config));
+            for form in ["SELECT ?o WHERE", "ASK"] {
+                let text = format!("{form} {{ <urn:s> <urn:p> ?o }}");
+                let request = axum::http::Request::post("/sparql")
+                    .header(header::CONTENT_TYPE, "application/sparql-query")
+                    .body(axum::body::Body::from(text))
+                    .unwrap();
+                let run = async { app.clone().oneshot(request).await.unwrap() };
+                let response = if fits {
+                    check_inline(run).await
+                } else {
+                    run.await
+                };
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                if form == "ASK" {
+                    // The engine can answer from the index count without
+                    // building the two rows that the inline join needed.
+                    assert_eq!(status, StatusCode::OK);
+                    assert_eq!(body["boolean"], true);
+                } else if fits {
+                    assert_eq!(status, StatusCode::OK);
+                    let rows = body["results"]["bindings"].as_array().unwrap();
+                    let mut values: Vec<_> = rows
+                        .iter()
+                        .map(|r| r["o"]["value"].as_str().unwrap())
+                        .collect();
+                    values.sort_unstable();
+                    assert_eq!(values, ["1", "2"]);
+                } else {
+                    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+                    let knob = if max_query_rows.is_some() {
+                        "--max-query-rows"
+                    } else {
+                        "--max-query-bytes"
+                    };
+                    assert!(body["error"].as_str().unwrap().contains(knob), "{body}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn small_joins_still_require_admission_and_a_live_budget() {
         let graph = Graph::load_str(DATA, "nt").unwrap();
         let config = ServerConfig {
@@ -12685,7 +12750,7 @@ mod inline_probe_tests {
     }
 
     #[test]
-    fn inline_ask_declines_non_point_queries_and_pending_updates() {
+    fn inline_ask_declines_non_point_queries_and_sees_pending_deletions() {
         let mut graph = Graph::load_str(DATA, "nt").unwrap();
         for ask in [
             "ASK { ?s <urn:p> <urn:o> }",
@@ -12719,7 +12784,7 @@ mod inline_probe_tests {
             .unwrap()
             .map(|id| graph.dict().term(id));
         graph.remove_triple(s, p, o).unwrap();
-        assert!(!can_inline_ask(&graph, &query));
+        assert!(can_inline_ask(&graph, &query));
         assert!(!sparq_engine::ask_prepared(&graph, &query).unwrap());
     }
 

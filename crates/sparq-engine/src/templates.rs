@@ -722,6 +722,32 @@ mod tests {
         assert!(t.bind_json(&json!({"v": [1]})).is_err());
     }
 
+    #[test]
+    fn rendered_update_keeps_bound_iris_and_operation_bases() {
+        let template = Template::new(
+            "t",
+            r#"BASE <http://e/> INSERT { ?s <p> ?i } WHERE { BIND(IRI("x") AS ?i) };
+               BASE <sub/> INSERT { ?s <p> ?i } WHERE { BIND(URI("y") AS ?i) }"#,
+            decl(&[("s", ParamType::Iri)]),
+            None,
+        )
+        .unwrap();
+        let bound = template
+            .bind_json(&json!({"s": "http://e/a/../b"}))
+            .unwrap();
+        let Bound::Update(prepared) = &bound else {
+            panic!()
+        };
+        let expected = "ASK { <http://e/a/../b> <http://e/p> <http://e/x> ;
+                        <http://e/sub/p> <http://e/sub/y> }";
+        for graph in [
+            crate::update(&g(), &bound.render()).unwrap(),
+            update_prepared(&g(), prepared).unwrap(),
+        ] {
+            assert!(crate::ask(&graph, expected).unwrap());
+        }
+    }
+
     // bind_json — an UPDATE template binds and applies; the hostile-literal injection
     // scenario stays data (the #901 invariant carried through the template layer).
     #[test]

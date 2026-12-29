@@ -42,7 +42,9 @@ GUARDS = (
 # Both lanes are post-merge now, so ci/post-merge.toml must list the tree, and the
 # jobs carry NO event condition at all — every event that starts the workflow must run them.
 TREES = {
-    "site-e2e.yml": ("site/**", "crates/sparq-wasm/npm.toml"),
+    "site-e2e.yml": (
+        "site/**", "crates/sparq-wasm/npm.toml", "crates/sparq-policy-wasm/**", "crates/sparq-policy/**",
+    ),
     "gui.yml": (
         "gui/**",
         "crates/sparq-forms/tests/fixtures/*.golden.json",

@@ -8,9 +8,9 @@
 //! so a wrong estimate costs at most the cap and never a long scan. A
 //! declined query goes to the engine unchanged.
 //!
-//! Only raw in-memory indexes without pending updates qualify. There a range
-//! is a borrowed slice whose exact size is known before any row is read, and
-//! no lookup can block on a page or decode a compressed block.
+//! Only raw in-memory indexes with bounded pending changes qualify.
+//! Check exact predicate counts before opening any ranges. Each join
+//! reads borrowed slices whose sizes are known before reading any rows.
 
 use std::borrow::Cow;
 
@@ -101,12 +101,8 @@ fn guarded<T>(
     let GraphPattern::Bgp { patterns } = body else {
         return None;
     };
-    // Working-set limits can refuse intermediate results of the engine's own
-    // plan. Leave those, and cancellation, to the worker.
     if patterns.is_empty()
         || patterns.len() > MAX_PATTERNS
-        || budget.max_rows.is_some()
-        || budget.max_bytes.is_some()
         || budget.cancel.is_some()
         // Decided here, because the join can end before it sees every term.
         || !patterns.iter().all(|t| is_plain(&t.subject) && is_plain(&t.object))
@@ -116,7 +112,7 @@ fn guarded<T>(
     }
     // The worker maps an engine panic to its own response. Let it.
     let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        finish(&join(graph, patterns)?)
+        finish(&join(graph, patterns, budget)?)
     }))
     .unwrap_or(None);
     // A late result must go through the normal budget error mapping.
@@ -134,7 +130,8 @@ pub(crate) fn can_probe_inline(graph: &Graph, query: &PreparedQuery) -> bool {
     query.versions().is_empty()
         // The worker would not inherit a caller's thread-local empty default.
         && !sparq_engine::view_empties_default_graph()
-        && !graph.store().has_overlay()
+        // Bound the first sort of pending changes on the request thread.
+        && graph.store().overlay_len() <= 4096
         && graph.has_raw_memory_indexes()
 }
 
@@ -294,6 +291,11 @@ impl<'g> Reader<'g> {
         if new.is_empty() {
             return Some(());
         }
+        // Every pending change intersects the complete SPO range. Decline
+        // before scan_perm could materialize it on the request thread.
+        if self.graph.store().has_overlay() {
+            return None;
+        }
         let all = self.graph.store().scan_perm(&[None; 3], Perm::Spo)?;
         let Cow::Borrowed(all) = all.rows else {
             return None;
@@ -434,11 +436,11 @@ impl Step<'_> {
 
 /// Every solution of the pattern, or `None` when finding them could cost more
 /// than the cap allows.
-fn join<'q>(graph: &Graph, patterns: &'q [TriplePattern]) -> Option<Table<'q>> {
-    // Exact counts and distinct values bound the work before it starts.
-    if !graph.store().has_exact_pred_stats() {
-        return None;
-    }
+fn join<'q>(
+    graph: &Graph,
+    patterns: &'q [TriplePattern],
+    budget: &QueryBudget,
+) -> Option<Table<'q>> {
     let mut table = Table {
         names: Vec::with_capacity(MAX_VARIABLES),
         cells: Vec::new(),
@@ -459,6 +461,15 @@ fn join<'q>(graph: &Graph, patterns: &'q [TriplePattern]) -> Option<Table<'q>> {
                 key[position] = Some(id);
             }
             slots[position] = slot;
+        }
+        // Check before searching. Every later lookup only adds bindings
+        // to this pattern, so it too will borrow its entire range.
+        let exact = match key[1] {
+            Some(p) => graph.store().has_exact_pred_stat(p),
+            None => graph.store().has_exact_pred_stats(),
+        };
+        if !exact {
+            return None;
         }
         let range = if key[0].is_some() || key[2].is_some() {
             Some(reader.search(&key)?)
@@ -563,6 +574,15 @@ fn join<'q>(graph: &Graph, patterns: &'q [TriplePattern]) -> Option<Table<'q>> {
             for row in rows.chunks_exact(width) {
                 step.extend(&range, row, &mut joined);
             }
+        }
+        // Each row occupies the full width, including still-unbound columns.
+        // If this plan exceeds a cap, let the engine try its own plan.
+        let count = joined.len() / width;
+        let bytes = size_of_val(joined.as_slice());
+        if budget.max_rows.is_some_and(|max| count > max)
+            || budget.max_bytes.is_some_and(|max| bytes > max)
+        {
+            return None;
         }
         if joined.is_empty() {
             return Some(table);
@@ -805,7 +825,7 @@ mod tests {
         let GraphPattern::Bgp { patterns } = inner.as_ref() else {
             panic!()
         };
-        let table = join(&graph, patterns).unwrap();
+        let table = join(&graph, patterns, &QueryBudget::default()).unwrap();
         let used = SEARCH + LOCATE + 2 * NARROW + 3;
         assert_eq!(MAX_WORK - table.work, used);
     }
@@ -884,6 +904,45 @@ mod tests {
     }
 
     #[test]
+    fn limits_cover_the_largest_intermediate_and_the_final_table() {
+        let ttl = "@prefix : <urn:> . :root :p :a . :a :q :b, :c, :d, :e .
+                   :b :r 1, 2 . :other :r 3, 4, 5 .";
+        let graph = Graph::load_str(ttl, "turtle").unwrap();
+        // The second step produces four rows. The third keeps two, both
+        // projecting to the same ?x. All columns occupy space from step one.
+        for (body, width, results) in [
+            (":root :p ?x . ?x :q ?y . ?y :r ?z", 3, 2),
+            (":root :p ?x . ?x :q ?y", 2, 4),
+        ] {
+            let text = format!("PREFIX : <urn:> SELECT ?x WHERE {{ {body} }}");
+            let query = prepare(&text);
+            let exists = prepare(&format!("PREFIX : <urn:> ASK {{ {body} }}"));
+            let expected = solutions(&sparq_engine::query_json(&graph, &text).unwrap());
+            assert_eq!(expected.1.len(), results);
+            let bytes = 4 * width * size_of::<Id>();
+            for (max_rows, max_bytes, fits) in [
+                (Some(4), None, true),
+                (Some(3), None, false),
+                (None, Some(bytes), true),
+                (None, Some(bytes - 1), false),
+                (Some(4), Some(bytes - 1), false),
+                (Some(3), Some(bytes), false),
+            ] {
+                let budget = QueryBudget {
+                    max_rows,
+                    max_bytes,
+                    ..Default::default()
+                };
+                let got = select_json(&graph, &query, &budget)
+                    .as_deref()
+                    .map(solutions);
+                assert_eq!(got.as_ref(), fits.then_some(&expected), "{body} {budget:?}");
+                assert_eq!(ask(&graph, &exists, &budget), fits.then_some(true));
+            }
+        }
+    }
+
+    #[test]
     fn anything_but_a_plain_pattern_on_raw_indexes_declines() {
         let mut graph = Graph::load_str("<urn:s> <urn:p> <urn:o> .", "nt").unwrap();
         let plain = "SELECT * WHERE { <urn:s> <urn:p> ?o }";
@@ -892,7 +951,7 @@ mod tests {
         assert!(select_json(&graph, &query, &unlimited).is_some());
         for budget in [
             QueryBudget {
-                max_rows: Some(1),
+                max_rows: Some(0),
                 ..Default::default()
             },
             QueryBudget {
@@ -1014,6 +1073,92 @@ mod tests {
     }
 
     #[test]
+    fn pending_changes_allow_only_unchanged_predicates_inline() {
+        let base = Graph::load_str(
+            "<urn:s> <urn:p> _:b .\n<urn:t> <urn:q> _:b .\n<urn:s> <urn:r> <urn:t> .",
+            "nt",
+        )
+        .unwrap();
+        let text = "SELECT ?s ?t WHERE { ?s <urn:p> ?x . ?t <urn:q> ?x }";
+        let query = prepare("ASK { ?s <urn:p> ?x . ?t <urn:q> ?x }");
+        let budget = QueryBudget::default();
+        let insert = "<urn:t> <urn:p> _:b .";
+        let delete = "<urn:t> <urn:q> _:b .";
+        for (add, del, eligible) in [
+            ("<urn:s> <urn:r> _:b .", "", true),
+            ("", "<urn:s> <urn:r> <urn:t> .", true),
+            (insert, "", false),
+            ("", delete, false),
+            (insert, delete, false),
+        ] {
+            let mut graph = base.fork();
+            graph.apply_delta_nquads(add, del).unwrap();
+            assert!(graph.store().has_overlay());
+            let got = select(&graph, text);
+            assert_eq!(got.is_some(), eligible);
+            assert_eq!(ask(&graph, &query, &budget), eligible.then_some(true));
+            if let Some(json) = got {
+                assert_eq!(
+                    solutions(&json),
+                    solutions(&sparq_engine::query_json(&graph, text).unwrap())
+                );
+            }
+            assert!(select(&graph, "SELECT * WHERE { <urn:s> ?p ?x }").is_none());
+            // Locating a shared subject needs a borrowed whole index.
+            assert!(select(&graph, "SELECT * WHERE { ?s <urn:p> ?x ; <urn:q> ?y }").is_none());
+        }
+    }
+
+    #[test]
+    fn inline_probe_bounds_pending_sort_work() {
+        let mut graph = Graph::load_str("<urn:s> <urn:p> <urn:o> .", "nt").unwrap();
+        let q = prepare("ASK { <urn:s> <urn:p> ?o }");
+        let data: String = (0..4096)
+            .map(|i| format!("<urn:x{i}> <urn:q> <urn:s> .\n"))
+            .collect();
+        graph.apply_delta_nquads(&data, "").unwrap();
+        assert_eq!(graph.store().overlay_len(), 4096);
+        assert_eq!(ask(&graph, &q, &QueryBudget::default()), Some(true));
+        graph
+            .apply_delta_nquads("<urn:last> <urn:q> <urn:s> .", "")
+            .unwrap();
+        assert_eq!(ask(&graph, &q, &QueryBudget::default()), None);
+        assert!(sparq_engine::ask_prepared(&graph, &q).unwrap());
+    }
+
+    #[test]
+    fn inline_probes_follow_live_deletions_after_bulk_undelete() {
+        let first: String = (0..4096)
+            .map(|i| format!("<urn:x{i}> <urn:q> <urn:s> .\n"))
+            .collect();
+        let extra = "<urn:next> <urn:q> <urn:s> .\n";
+        let rest: String = (4096..32768)
+            .map(|i| format!("<urn:x{i}> <urn:q> <urn:s> .\n"))
+            .collect();
+        let mut graph = Graph::load_str(
+            &format!("<urn:s> <urn:p> <urn:o> .\n{first}{extra}{rest}"),
+            "nt",
+        )
+        .unwrap();
+        let q = prepare("ASK { <urn:s> <urn:p> ?o }");
+        for (insert, delete, count, inline) in [
+            ("", first.as_str(), 4096, true),
+            ("", extra, 4097, false),
+            ("", rest.as_str(), 32769, false),
+            (rest.as_str(), "", 4097, false),
+            (extra, "", 4096, true),
+        ] {
+            graph.apply_delta_nquads(insert, delete).unwrap();
+            assert_eq!(graph.store().overlay_len(), count);
+            assert_eq!(
+                ask(&graph, &q, &QueryBudget::default()),
+                inline.then_some(true)
+            );
+            assert!(sparq_engine::ask_prepared(&graph, &q).unwrap());
+        }
+    }
+
+    #[test]
     fn stale_predicate_counts_decline() {
         let mut graph = Graph::load_str("<urn:s> <urn:p> <urn:o> .", "nt").unwrap();
         let query = prepare("ASK { ?s <urn:new> ?o }");
@@ -1027,11 +1172,12 @@ mod tests {
         let GraphPattern::Bgp { patterns } = body else {
             panic!()
         };
-        assert!(join(&graph, patterns).unwrap().is_empty());
+        let budget = QueryBudget::default();
+        assert!(join(&graph, patterns, &budget).unwrap().is_empty());
         // The counts do not know a predicate that only an update holds.
         let iri = |name: &str| oxrdf::Term::from(oxrdf::NamedNode::new_unchecked(name));
         let [s, p, o] = ["urn:s", "urn:new", "urn:o"].map(iri);
         graph.insert_triple(s, p, o).unwrap();
-        assert!(join(&graph, patterns).is_none());
+        assert!(join(&graph, patterns, &budget).is_none());
     }
 }

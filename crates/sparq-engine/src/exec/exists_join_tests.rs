@@ -448,6 +448,154 @@ fn unbound_keys_do_not_restrict_the_inner_pattern() {
     restrict::ALWAYS.set(false);
 }
 
+#[test]
+fn probe_finds_the_first_live_batch_after_updates() {
+    use std::fmt::Write;
+
+    let mut data = String::new();
+    let mut deleted = String::new();
+    for i in 0..1024 {
+        writeln!(data, "<urn:many> <urn:p> <urn:o{i}> .").unwrap();
+        writeln!(deleted, "<urn:gone> <urn:p> <urn:o{i}> .").unwrap();
+    }
+    data.push_str(&deleted);
+    let mut graph = Graph::load_str_compressed(&data, "ntriples").unwrap();
+    graph
+        .apply_delta_nquads("<urn:new> <urn:p> <urn:added> .", &deleted)
+        .unwrap();
+    assert!(graph.store().is_compressed());
+    assert_eq!(graph.store().overlay_len(), 1025);
+    let outer = Bindings::unsorted(
+        vec![Variable::new_unchecked("s")],
+        ["urn:gone", "urn:many", "urn:many", "urn:new", "urn:gone"]
+            .map(|s| Row::from_slice(&[graph.dict().lookup_iri(s)]))
+            .into(),
+    );
+    let pattern = wcoj_tests::bgp("SELECT * { ?s <urn:p> ?o }");
+    super::exists_join::PROBE_ROWS.set(0);
+    let found = probe(&graph, &LocalVocab::default(), &outer, &pattern[0])
+        .unwrap()
+        .unwrap();
+    assert_eq!(found, [false, true, true, true, false]);
+    assert_eq!(
+        LOOKUPS.with(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed)),
+        4
+    );
+    // One wide hit and one inserted row should leave the later blocks unread.
+    assert!((2..1024).contains(&super::exists_join::PROBE_ROWS.take()));
+}
+
+#[test]
+fn pending_exists_and_order_match_scalar_evaluation_in_each_graph() {
+    use super::order_keys::READS;
+    use std::fmt::Write;
+
+    let name = Term::NamedNode(oxrdf::NamedNode::new("urn:g").unwrap());
+    let data = |prefix: &str, compressed: bool| {
+        let mut ttl = String::from("@prefix : <urn:> . :yes :kind :ok .\n");
+        for i in 0..640 {
+            writeln!(ttl, ":{prefix}{i} :score {} .", 640 - i).unwrap();
+            if i % 2 == 0 {
+                writeln!(ttl, ":{prefix}{i} :tag :yes .").unwrap();
+            }
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        if compressed {
+            g.into_compressed()
+        } else {
+            g
+        }
+    };
+    let dataset = |compressed| {
+        let mut g = data("d", compressed);
+        g.add_named(name.clone(), data("n", compressed)).unwrap();
+        g
+    };
+    let base = dataset(false);
+    let root = std::env::temp_dir().join(oxrdf::BlankNode::default().as_str());
+    let raw = root.join("raw");
+    let packed = root.join("compressed");
+    base.save(&raw).unwrap();
+    base.save_compressed(&packed).unwrap();
+
+    for (g, compressed) in [
+        (base, false),
+        (dataset(true), true),
+        (Graph::open(&raw).unwrap(), false),
+        (Graph::open(&packed).unwrap(), true),
+    ] {
+        for (insert, delete) in [(true, false), (false, true), (true, true)] {
+            let mut pending = g.fork();
+            if delete {
+                crate::update_in_place(
+                    &mut pending,
+                    "PREFIX : <urn:> DELETE DATA {
+                        :d0 :tag :yes . :d1 :score 639 .
+                        GRAPH :g { :n0 :tag :yes . :n1 :score 639 . }
+                    }",
+                )
+                .unwrap();
+            }
+            if insert {
+                crate::update_in_place(
+                    &mut pending,
+                    "PREFIX : <urn:> INSERT DATA {
+                        :dnew :score 999 ; :tag :yes . :d3 :tag :yes .
+                        GRAPH :g { :nnew :score 998 ; :tag :yes . :n3 :tag :yes . }
+                    }",
+                )
+                .unwrap();
+            }
+            for graph in [&pending, pending.named_graph(&name).unwrap()] {
+                assert_eq!(graph.store().is_compressed(), compressed);
+                assert_eq!(
+                    graph.store().overlay_len(),
+                    3 * usize::from(insert) + 2 * usize::from(delete)
+                );
+            }
+            let mut fresh = pending.fork();
+            fresh.compact().unwrap();
+            assert!(!fresh.store().has_overlay());
+            assert!(!fresh.named_graph(&name).unwrap().store().has_overlay());
+            for named in [false, true] {
+                for (condition, slice) in [
+                    ("EXISTS { ?s :tag ?t }", ""),
+                    ("NOT EXISTS { ?s :tag ?t }", ""),
+                    ("EXISTS { ?s :tag ?t . ?t :kind :ok }", "LIMIT 17"),
+                ] {
+                    let body = format!("?s :score ?v FILTER {condition}");
+                    let body = if named {
+                        format!("GRAPH :g {{ {body} }}")
+                    } else {
+                        body
+                    };
+                    let run = |graph: &Graph, key: &str| {
+                        let q = format!(
+                            "PREFIX : <urn:> SELECT ?s ?v {{ {body} }} ORDER BY DESC({key}) ?s {slice}"
+                        );
+                        crate::query(graph, &q).unwrap().rows
+                    };
+                    BATCHED.set(0);
+                    READS.set(0);
+                    let actual = run(&pending, "?v");
+                    assert_eq!(BATCHED.take(), 1, "{body}");
+                    assert!(READS.take() >= 256, "{body}");
+                    // Adding zero preserves these integer values and forces the general sort.
+                    DISABLED.set(true);
+                    let ordinary = run(&pending, "?v + 0");
+                    let rebuilt = run(&fresh, "?v + 0");
+                    DISABLED.set(false);
+                    assert_eq!(READS.take(), 0);
+                    assert_eq!(BATCHED.take(), 0);
+                    assert_eq!(actual, ordinary, "{body}");
+                    assert_eq!(actual, rebuilt, "{body}");
+                }
+            }
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// The lookups of a single triple pattern stop at the query's limits, on whichever thread they run.
 #[test]
 fn lookups_stop_at_the_deadline_and_when_cancelled() {
@@ -465,7 +613,12 @@ fn lookups_stop_at_the_deadline_and_when_cancelled() {
     };
     let id = |i: usize| g.id_of(&oxrdf::NamedNode::new_unchecked(format!("http://e/s{i}")).into()).unwrap();
     // The second size is shared out over threads.
-    for rows in [100, 50_000] {
+    const MANY: usize = 50_000;
+    #[cfg(feature = "parallel")]
+    const {
+        assert!(MANY >= PAR_THRESHOLD)
+    };
+    for rows in [100, MANY] {
         let outer = Bindings {
             vars: vec![Variable::new_unchecked("s")],
             rows: (0..rows).map(|i| std::iter::once(id(i % 13_000)).collect()).collect(),
