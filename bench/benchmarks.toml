@@ -1454,8 +1454,8 @@ status      = "ok"
 id          = "mpc-bench-matrix"
 name        = "sparq-mpc (security-model × N × query-class) modelled-cost matrix"
 category    = "query"
-measures    = "deterministic MODELLED communication per cell — bytes/party, total bytes, sequential+batched rounds, multiplications, field elements opened/shared, offline bytes — plus the per-cell ACTUAL security guarantee, over party counts N∈{2,3,5,7} × query classes {cumulative-sum aggregate, hidden-value equi-join, oblivious shuffle, oblivious sort}; emitted as a human table + structured JSON. With insecure-test-rng the REAL primitives co-run as correctness gates (aggregate/join/shuffle/sort)"
-invoke      = "cargo run -p sparq-mpc --example mpc_bench_matrix [--features insecure-test-rng] [-- --json]   # default build prints the cost matrix + skips the seeded correctness gates; the feature adds the co-run gates"
+measures    = "Modelled bytes, rounds, multiplications and openings for sums, hidden equi-joins, shuffles, sorts and bounded paths. The sum and join include checked variants and modelled times per network profile. The table and JSON report the backend security descriptor for each operator."
+invoke      = "cargo run -p sparq-mpc --example mpc_bench_matrix [--features insecure-test-rng] [-- --json]   # The feature adds correctness checks for sums, joins, shuffles and sorts unless --json is set."
 source      = "crates/sparq-mpc/examples/mpc_bench_matrix.rs (in-process counting tier); crates/sparq-mpc/examples/mpc_net_bench.rs (multi-process MEASURED network tier, driver for the sibling mpc_party); crates/sparq-mpc/src/bench.rs (run_matrix + correctness gates)"
 dataset     = "synthetic in-process (capped scales: join_scale=6, shuffle_scale=16) — the counting tier needs no external data"
 quiet_box_sensitive = false  # modelled bytes/rounds/mults are DETERMINISTIC (counting tier); only mpc_net_bench's wall-clock is timing
@@ -2076,6 +2076,20 @@ source      = "crates/sparq-lws-blob-key"
 dataset     = "Deterministic suffix bytes and invalid key fixtures"
 quiet_box_sensitive = false
 pinning     = "Fixed grammar fixtures"
+records_to  = "Test output"
+featured    = false
+status      = "planning"
+
+[[benchmark]]
+id          = "control-name"
+name        = "Shared access-control document name rule — registry stub"
+category    = "storage"
+measures    = "Correctness only: which names read as access-control documents"
+invoke      = "cargo test -p sparq-control-name"
+source      = "crates/sparq-control-name"
+dataset     = "Fixed name spellings"
+quiet_box_sensitive = false
+pinning     = "Fixed name fixtures"
 records_to  = "Test output"
 featured    = false
 status      = "planning"

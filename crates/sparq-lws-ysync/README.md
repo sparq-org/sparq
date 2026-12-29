@@ -22,9 +22,9 @@ Compaction reuses a lone snapshot only if it includes all live edits and deletio
 
 `Relay`, `Limits`, `Session` and `Changes` support bounded room admission,
 single-use tickets, presence cleanup, retried flushes and event-driven ingestion.
+`Relay::settle` stops compaction before a host checkpoint and reports rooms it could not store.
 The native HTTP adapter is enabled with `sparq-lws-core/crdt-sync`.
 See `skills/solid-lws-server/references/collaboration.md` for the wire contract.
 
 Test with `cargo test -p sparq-lws-ysync` and `cargo test -p sparq-lws-core --features crdt-sync`.
-The optional JavaScript peer fixture is documented under
-`crates/sparq-lws-core/tests/fixtures/crdt-interop/README.md`.
+JavaScript peer fixture: `crates/sparq-lws-core/tests/fixtures/crdt-interop/README.md`.

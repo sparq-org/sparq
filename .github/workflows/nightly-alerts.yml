@@ -50,6 +50,7 @@ on:
       - js
       - kani
       - lws-conformance
+      - lws-flip-drill
       - metamorph
       - miri
       - nightly-full-sweep
