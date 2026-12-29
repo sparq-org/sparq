@@ -155,10 +155,15 @@ class PullRequestQueue(unittest.TestCase):
 
 class PostMergeLanes(unittest.TestCase):
     def test_no_merge_loses_its_feature_off_comparison(self):
-        # It compares each merge with its parent, so a cancelled run is never made up for.
-        self.assertEqual(documents()["vectorized-feature-off.yml"]["concurrency"], {
-            "group": "vectorized-feature-off-${{ github.ref }}",
-            "cancel-in-progress": False, "queue": "max"})
+        # A newer run replaces a waiting one, so it must start from the last commit that
+        # passed, not from its parent. test_vectorized_feature_off.py runs that step.
+        doc = documents()["vectorized-feature-off.yml"]
+        self.assertEqual(doc["concurrency"], {
+            "group": "vectorized-feature-off-${{ github.ref }}", "cancel-in-progress": False})
+        job = doc["jobs"]["artifact-exact-equality"]
+        self.assertEqual(job["permissions"], {"contents": "read", "actions": "read"})
+        base, = (step for step in job["steps"] if step.get("id") == "base")
+        self.assertIn("runs?branch=main&event=push&status=success", base["run"])
 
     def test_every_moved_lane_still_runs_on_main_and_by_hand(self):
         docs = documents()

@@ -246,8 +246,9 @@ in *both* states. The ON side: [`feature-matrix.yml`](.github/workflows/feature-
 builds + tests + clippy-gates each opt-in feature set (assembled from
 [`.github/feature-matrix.d/`](.github/feature-matrix.d/)), plus a
 `--no-default-features` server leg. The OFF side:
-[`vectorized-feature-off.yml`](.github/workflows/vectorized-feature-off.yml) asserts the
-default build is genuinely feature-free — down to a **byte-identical** wasm artifact check.
+[`vectorized-feature-off.yml`](.github/workflows/vectorized-feature-off.yml) asserts that no
+`vectorized` code is in the default build: the resolved features, a cfg audit, and, when that
+code changes, a **byte comparison** of the default wasm bundle.
 
 - **See it run:** the per-leg `opt-in <name>` check-runs on any PR touching those crates.
 - **Green means:** every feature builds, tests and lints in both states; the core stayed lean.

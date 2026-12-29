@@ -3,9 +3,8 @@
 sq-pntvh.8 / sq-v3nel: standalone test suite for
 check-vectorized-feature-off.py.
 
-Covers leg1 (feature-resolution guard) and the RE-DESIGNED leg2 dynamic byte-identity
-check (base-tree vs head-tree feature-OFF wasm, declaration-token gated). No external
-frameworks — stdlib only.
+Covers leg1 (feature-resolution guard), leg2 (did vectorized code change, which commit is
+the base, and the bundle comparison) and leg3 (cfg audit). Stdlib only.
 
 Usage:
     python3 scripts/tests/test_vectorized_feature_off.py
@@ -15,8 +14,10 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import textwrap
 
 # Locate the script under test relative to this test file.
 _SCRIPT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -323,6 +324,260 @@ def test_leg2_no_dirs_falls_back_to_scalar() -> bool:
     return False
 
 
+# ---------------------------------------------------------------------------
+# Leg 2 scope: does a range change vectorized code?
+# ---------------------------------------------------------------------------
+
+_SRC = "crates/sparq-engine/src"
+_GATE = '#[cfg(feature = "vectorized")]\n'
+_SCOPE_TREE = {
+    "Cargo.toml": '[features]\ndefault = ["fast"]\nfast = []\nvectorized = []\n',
+    ".cargo/config.toml": "[build]\nrustflags = []\n",
+    f"{_SRC}/lib.rs": f"pub mod exec;\n{_GATE}pub mod chunk;\npub mod plain;\n",
+    f"{_SRC}/chunk.rs": "mod inner;\npub fn columnar() -> u32 { 1 }\n",
+    f"{_SRC}/chunk/inner.rs": "pub fn kernel() -> u32 { 2 }\n",
+    f"{_SRC}/plain.rs": "pub fn row() -> u32 { 3 }\n",
+    f"{_SRC}/whole.rs": '#![cfg(feature = "vectorized")]\nfn first() {}\npub fn all() -> u32 { 4 }\n',
+    f"{_SRC}/exec.rs": (
+        '#[cfg(all(test, feature = "vectorized"))]\nmod seam;\n'
+        '#[cfg(all(kani, feature = "vectorized"))]\nmod proofs {\n    fn p() {}\n}\n'
+        "pub fn eval(x: u32) -> u32 {\n"
+        f"    {_GATE}"
+        "    if x > 1 {\n        return crate::chunk::columnar();\n"
+        "    } else if x > 0 {\n        return 7;\n    }\n"
+        "    x + 1 // }\n}\n"
+        f"{_GATE}fn pick<A, B>(a: A, _: B) -> A\nwhere A: Copy, B: Copy {{\n    a // the {{ first\n}}\n"
+        f"{_GATE}const SIZE: u32 = {{ 4 }} + 5;\n"
+        "fn tail() -> &'static str { \"}\" }\n"),
+    f"{_SRC}/exec/seam.rs": "#[test]\nfn same() {}\n",
+    "crates/sparq-engine/tests/diff.rs": f"{_GATE}#[test]\nfn t() {{}}\n",
+}
+
+
+def _git(repo: str, *args: str) -> str:
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+    return subprocess.run(
+        ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+        check=True, capture_output=True, text=True, env=env).stdout.strip()
+
+
+def _commit(repo: str, files: dict[str, str]) -> str:
+    if not os.path.isdir(os.path.join(repo, ".git")):
+        _git(repo, "init", "-q")
+    _git(repo, "rm", "-rqf", "--ignore-unmatch", ".")
+    for rel, content in files.items():
+        full = os.path.join(repo, rel)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as fh:
+            fh.write(content)
+    _git(repo, "add", "-Af")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "c")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _edit(path: str, old: str, new: str, tree: dict[str, str] | None = None) -> dict[str, str]:
+    """The fixture (or `tree`) with one replacement; the old text must be there once."""
+    tree = dict(tree or _SCOPE_TREE)
+    assert tree[path].count(old) == 1, (path, old)
+    tree[path] = tree[path].replace(old, new)
+    return tree
+
+
+def _compares(base: dict[str, str], head: dict[str, str]) -> bool:
+    """Whether leg 2 decides to compare the bundles of these two trees."""
+    with tempfile.TemporaryDirectory() as repo:
+        base_sha, head_sha = _commit(repo, base), _commit(repo, head)
+        out = os.path.join(repo, "output")
+        assert _check.check_leg2_scope(repo, base_sha, head_sha, out) == 0
+        with open(out) as fh:
+            return {"compare=true\n": True, "compare=false\n": False}[fh.read()]
+
+
+def _scope_cases(cases: dict[str, dict[str, str]], want: bool, base=_SCOPE_TREE) -> bool:
+    """Is the answer `want` for every case? A base of None means the case itself."""
+    wrong = [name for name, head in cases.items() if _compares(base or head, head) != want]
+    print(f"  {'FAIL' if wrong else 'PASS'} — {len(cases)} cases, wrong: {wrong}")
+    return not wrong
+
+
+def test_scope_compares_when_a_gate_changes() -> bool:
+    """Each way gated code can reach the default build is compared."""
+    lib, exe = f"{_SRC}/lib.rs", f"{_SRC}/exec.rs"
+    moved = _edit(f"{_SRC}/chunk.rs", "pub fn columnar() -> u32 { 1 }\n", "")
+    moved[f"{_SRC}/plain.rs"] += "pub fn columnar() -> u32 { 1 }\n"
+    return _scope_cases({
+        "module gate removed": _edit(lib, _GATE, ""),
+        "module gate widened": _edit(lib, 'cfg(feature = "vectorized")',
+                                     'cfg(any(feature = "vectorized", feature = "fast"))'),
+        "module gate inverted": _edit(lib, 'cfg(feature = "vectorized")',
+                                      'cfg(not(feature = "vectorized"))'),
+        "another item takes the gate": _edit(lib, "pub mod chunk;", "mod other;\npub mod chunk;"),
+        "block gate removed": _edit(exe, f"    {_GATE}", ""),
+        "a statement takes the block's gate": _edit(exe, f"    {_GATE}", f"    {_GATE}    let _ = x;\n"),
+        "code moved out of a gated module": moved,
+        "test part of a gate removed": _edit(exe, "all(test, ", "all("),
+        "feature turned on by default": _edit("Cargo.toml", '["fast"]', '["fast", "vectorized"]'),
+        "feature turned on by another": _edit("Cargo.toml", "fast = []", 'fast = ["vectorized"]'),
+        "cfg passed to the compiler": _edit(
+            ".cargo/config.toml", "[]", "['--cfg', 'feature=\"vectorized\"']"),
+        "cfg! macro added": _edit(f"{_SRC}/plain.rs", "{ 3 }", '{ cfg!(feature = "vectorized") as u32 }'),
+    }, True)
+
+
+def test_scope_compares_when_gated_code_changes() -> bool:
+    exe = f"{_SRC}/exec.rs"
+    return _scope_cases({
+        "gated module": _edit(f"{_SRC}/chunk.rs", "{ 1 }", "{ 9 }"),
+        "child of a gated module": _edit(f"{_SRC}/chunk/inner.rs", "{ 2 }", "{ 9 }"),
+        "gated block": _edit(exe, "x > 1", "x > 2"),
+        "else branch of a gated block": _edit(exe, "return 7", "return 8"),
+        "gated generic fn": _edit(exe, "    a // the", "    { a } // the"),
+        "gated const": _edit(exe, "+ 5", "+ 6"),
+        "gated file": _edit(f"{_SRC}/whole.rs", "{ 4 }", "{ 9 }"),
+    }, True)
+
+
+def test_scope_fails_closed_when_unsure() -> bool:
+    no_file = {k: v for k, v in _SCOPE_TREE.items() if not k.endswith("chunk/inner.rs")}
+    cases = {
+        "a gated module has no file": no_file,
+        "unreadable manifest": _edit("Cargo.toml", "[features]", "[features"),
+        "unparseable cfg": _edit(f"{_SRC}/plain.rs", "pub fn",
+                                 '#[cfg(feature = "vectorized" ?)]\npub fn'),
+    }
+    same = {"unresolved on both sides": no_file, "no vectorized code found": {"a.rs": "fn f() {}\n"}}
+    changed_ok, same_ok = _scope_cases(cases, True), _scope_cases(same, True, base=None)
+    return changed_ok and same_ok
+
+
+def test_scope_skips_an_ordinary_merge() -> bool:
+    """Changes to always-compiled code, tests and comments need no declaration."""
+    lib, exe = f"{_SRC}/lib.rs", f"{_SRC}/exec.rs"
+    return _scope_cases({
+        "nothing": _SCOPE_TREE,
+        "ordinary file": _edit(f"{_SRC}/plain.rs", "{ 3 }", "{ 4 }"),
+        "ordinary code beside gated code": _edit(exe, "    x + 1", "    x + 2"),
+        "ordinary code after gated items": _edit(exe, '{ "}" }', '{ "{" }'),
+        "ordinary module added": _edit(lib, "pub mod plain;", "pub mod plain;\npub mod more;"),
+        "comments around and inside gated code": _edit(
+            exe, "    if x > 1 {\n", "    // why\n    if x > 1 {\n        // how\n"),
+        "comment that names the feature": _edit(
+            f"{_SRC}/plain.rs", "pub fn", '// `feature = "vectorized"`\npub fn'),
+        "scalar path for builds without the feature": _edit(
+            exe, "fn tail", '#[cfg(not(any(target_arch = "wasm32", feature = "vectorized")))]\nfn tail'),
+        "new proofs": _edit(f"{_SRC}/plain.rs", "pub fn", "#[cfg(kani)]\nmod p { fn a() {} }\npub fn"),
+        "body of gated proofs": _edit(exe, "fn p() {}", "fn p() { assert!(true) }"),
+        "test module of a gated seam": _edit(f"{_SRC}/exec/seam.rs", "{}", "{ assert!(true) }"),
+        "integration test": _edit("crates/sparq-engine/tests/diff.rs", "{}", "{ assert!(true) }"),
+        "unrelated feature": _edit("Cargo.toml", "fast = []", "fast = []\nother = []"),
+    }, False)
+
+
+def test_scope_reads_test_only_cfgs() -> bool:
+    """Only a cfg that cannot hold outside tests or proofs may drop an item's body."""
+    cases = {
+        'all(test, feature = "vectorized")': True,
+        'all(kani, feature = "vectorized")': True,
+        'any(all(test, feature = "vectorized"), kani)': True,
+        'any(test, feature = "vectorized")': False,
+        'all(not(test), feature = "vectorized")': False,
+        'all(unix, feature = "vectorized")': False,
+        'feature = "vectorized"': False,
+        'all(test': False,
+    }
+    wrong = [p for p, want in cases.items()
+             if _check._cfg_requires_test(_check._parse_cfg(p)) != want]
+    print(f"  {'FAIL' if wrong else 'PASS'} — {len(cases)} cases, wrong: {wrong}")
+    return not wrong
+
+
+def test_scope_finds_the_vectorized_code_of_this_repo() -> bool:
+    """The real tree: each gated registration in lib.rs leads to its file."""
+    found = _check.vectorized_code(os.path.dirname(_SCRIPT_DIR))
+    want = {f"{_SRC}/{f}.rs" for f in ("lib", "chunk", "chunk_select", "reduce", "vec_dispatch",
+                                       "exec/expr", "exec/aggregation")}
+    missing = sorted(want - set(found))
+    print(f"  {'FAIL' if missing else 'PASS'} — missing: {missing}")
+    return not missing
+
+
+# ---------------------------------------------------------------------------
+# Leg 2 as the workflow runs it
+# ---------------------------------------------------------------------------
+
+def _step(fragment: str) -> str:
+    """The text of the one workflow step that contains `fragment`."""
+    path = os.path.join(os.path.dirname(_SCRIPT_DIR), ".github/workflows/vectorized-feature-off.yml")
+    with open(path, encoding="utf-8") as fh:
+        steps = [s for s in fh.read().split("\n      - ") if fragment in s]
+    assert len(steps) == 1, (fragment, len(steps))
+    return steps[0]
+
+
+def _script(fragment: str) -> str:
+    return textwrap.dedent(_step(fragment).split("run: |\n", 1)[1])
+
+
+def _base(event: str, passed: str | None, before: str = "", given: str = "") -> str:
+    """The base the workflow picks in a repo of three commits, as `c1`..`c3` or `red`.
+    `passed` is what the run list answers; None makes the lookup fail."""
+    with tempfile.TemporaryDirectory() as repo:
+        shas = {f"c{i}": _commit(repo, {"f": str(i)}) for i in (1, 2, 3)}
+        _git(repo, "checkout", "-q", "--orphan", "side")
+        shas["later"] = _commit(repo, {"f": "other"})
+        _git(repo, "checkout", "-qf", shas["c3"])
+        os.mkdir(os.path.join(repo, "bin"))
+        gh = os.path.join(repo, "bin", "gh")
+        with open(gh, "w") as fh:
+            fh.write("#!/bin/sh\n" + ("exit 1\n" if passed is None else (
+                'case "$*" in *"?branch=main&event=push&status=success&per_page=1"*) '
+                f"echo '{shas.get(passed, passed)}';; *) echo nope;; esac\n")))
+        os.chmod(gh, 0o755)
+        out = os.path.join(repo, "out")
+        env = {"PATH": f"{repo}/bin:{os.environ['PATH']}", "GITHUB_EVENT_NAME": event,
+               "GITHUB_REPOSITORY": "o/r", "GITHUB_OUTPUT": out, "GITHUB_STEP_SUMMARY": os.devnull,
+               "INPUT_BASE": shas.get(given, given), "PUSHED_PARENT": shas.get(before, before)}
+        rc = subprocess.run(["bash", "-e", "-c", _script("Resolve the base commit")],
+                            cwd=repo, env=env, capture_output=True).returncode
+        if rc:
+            return "red"
+        with open(out) as fh:
+            sha = fh.read().strip().removeprefix("sha=")
+        return {v: k for k, v in shas.items()}[sha]
+
+
+def test_base_is_the_last_commit_that_passed() -> bool:
+    got = {
+        "the last pass, not the parent": (_base("push", "c1", before="c2"), "c1"),
+        "no pass yet": (_base("push", "", before="c2"), "c2"),
+        "a pass this commit does not contain": (_base("push", "later", before="c2"), "c2"),
+        "the runs cannot be listed": (_base("push", None, before="c2"), "red"),
+        "dispatch": (_base("workflow_dispatch", None), "c2"),
+        "dispatch with a base": (_base("workflow_dispatch", None, given="c1"), "c1"),
+        "dispatch with a wrong base": (_base("workflow_dispatch", None, given="nope"), "red"),
+    }
+    wrong = {k: v for k, v in got.items() if v[0] != v[1]}
+    print(f"  {'FAIL' if wrong else 'PASS'} — (got, want): {wrong}")
+    return not wrong
+
+
+def test_workflow_compares_unless_the_scope_says_no() -> bool:
+    """The steps after the scope run unless it said `false`, and none can hide a failure."""
+    build, verdict = _step("cargo build --profile release-wasm"), _step("--leg2-dynamic")
+    condition = "if: steps.scope.outputs.compare != 'false'"
+    problems = [name for name, bad in {
+        "scope step id": "id: scope" not in _step("--leg2-scope"),
+        "build condition": condition not in build,
+        "verdict condition": condition not in verdict,
+        "line numbers left in": '"-Zlocation-detail=none"' not in build,
+        "both trees built by one command": _script("cargo build --profile").count("\nbuild\n") != 2,
+        "swallowed failure": any("continue-on-error" in s or "set -euo pipefail" not in s
+                                 for s in (build, verdict, _step("--leg2-scope"))),
+    }.items() if bad]
+    print(f"  {'FAIL' if problems else 'PASS'} — problems: {problems}")
+    return not problems
+
+
 def test_leg3_ungated_child_rejected() -> bool:
     """An ungated vectorized reference in an exec/ child module must fail leg 3."""
     if _check._leg3_on_tree(_check._LEG3_TREE_UNGATED_CHILD) != 0:
@@ -501,6 +756,14 @@ def main() -> int:
         ("leg2 V2 <PR>.md declaration accepted", test_leg2_v2_md_declaration_accepted),
         ("leg2 legacy scalar accepted in transition window", test_leg2_legacy_scalar_still_accepted_in_transition),
         ("leg2 no dirs falls back to scalar path", test_leg2_no_dirs_falls_back_to_scalar),
+        ("leg2 scope compares when a gate changes", test_scope_compares_when_a_gate_changes),
+        ("leg2 scope compares when gated code changes", test_scope_compares_when_gated_code_changes),
+        ("leg2 scope fails closed when unsure", test_scope_fails_closed_when_unsure),
+        ("leg2 scope skips an ordinary merge", test_scope_skips_an_ordinary_merge),
+        ("leg2 scope reads test-only cfgs", test_scope_reads_test_only_cfgs),
+        ("leg2 scope finds this repo's vectorized code", test_scope_finds_the_vectorized_code_of_this_repo),
+        ("leg2 base is the last commit that passed", test_base_is_the_last_commit_that_passed),
+        ("leg2 workflow steps are wired", test_workflow_compares_unless_the_scope_says_no),
         ("leg3 ungated reference in exec child rejected", test_leg3_ungated_child_rejected),
         ("leg3 unscanned exec child module rejected", test_leg3_unscanned_child_rejected),
         ("leg3 item- and module-level gates accepted", test_leg3_gated_tree_accepted),
