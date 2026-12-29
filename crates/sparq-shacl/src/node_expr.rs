@@ -1,4 +1,5 @@
 //! Shared SHACL 1.2 node-expression evaluation for validation and rules.
+use crate::expansion::MAX_DEPTH;
 use crate::model::{sh, ShapesModel};
 use crate::path::Path;
 use crate::report::SeverityPolicy;
@@ -121,7 +122,7 @@ impl NodeExpr {
                 DEPTH.with(|d| d.set(d.get() - 1));
             }
         }
-        if DEPTH.with(|d| d.get() >= 64) {
+        if DEPTH.with(|d| d.get() >= MAX_DEPTH) {
             return Err("Recursive node expression".into());
         }
         DEPTH.with(|d| d.set(d.get() + 1));
@@ -229,11 +230,20 @@ pub(crate) fn parse_node_expr(g: &GraphView, model: &ShapesModel, node: &Term) -
             PARSE_DEPTH.with(|d| d.set(d.get() - 1));
         }
     }
-    if PARSE_DEPTH.with(|d| d.get() >= 64) {
+    if PARSE_DEPTH.with(|d| d.get() >= MAX_DEPTH) {
+        crate::expansion::exceed();
         return None;
     }
     PARSE_DEPTH.with(|d| d.set(d.get() + 1));
     let _guard = Guard;
+    crate::expansion::shared(g, || {
+        crate::expansion::take(1)
+            .then(|| parse_term_expr(g, model, node))
+            .flatten()
+    })
+}
+
+fn parse_term_expr(g: &GraphView, model: &ShapesModel, node: &Term) -> Option<NodeExpr> {
     match node {
         Term::NamedNode(n) if n.as_str() == sh("this") => Some(NodeExpr::This),
         Term::NamedNode(_) | Term::Literal(_) => Some(NodeExpr::Constant(node.clone())),

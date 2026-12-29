@@ -134,6 +134,7 @@ pub fn run_frame(root: &Path) -> Score {
                 continue;
             }
         };
+        record_for_pyld("frame", e, &got, &opts, &NoopLoader);
         let expect_path = root.join(expect_rel);
         let exp_text = match std::fs::read_to_string(&expect_path) {
             Ok(t) => t,

@@ -47,6 +47,7 @@
 
 use oxrdf::GraphName;
 use oxttl::n3::{N3Parser, N3Quad, N3Term};
+use sparq_core::untrusted::{check_n3, TextBudget};
 use std::collections::BTreeMap;
 
 /// The Solid terms vocabulary base.
@@ -160,9 +161,14 @@ pub fn parse(body: &[u8], base: Option<&str>) -> Result<N3Patch, N3PatchError> {
             .with_base_iri(b)
             .map_err(|e| N3PatchError::Parse(e.to_string()))?;
     }
+    let limit = |e: &str| N3PatchError::Parse(e.to_string());
+    check_n3(body, base.map_or(0, str::len)).map_err(limit)?;
+    let mut budget = TextBudget::for_document(body.len());
     let mut quads: Vec<N3Quad> = Vec::new();
     for q in parser.for_slice(body) {
-        quads.push(q.map_err(|e| N3PatchError::Parse(e.to_string()))?);
+        let q = q.map_err(|e| N3PatchError::Parse(e.to_string()))?;
+        budget.count(&q).map_err(limit)?;
+        quads.push(q);
     }
 
     // 1) Find the single solid:InsertDeletePatch resource and its where/deletes/inserts formula

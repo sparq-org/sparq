@@ -71,7 +71,7 @@ test.describe("forms-tool (desktop persona)", () => {
     await expect(panel.locator("[data-form-focus]")).toContainText(`${EX}alice`);
   });
 
-  test("manual form edits retain focus and widget choice until the mode changes", async ({ page }) => {
+  test("manual form edits retain focus and widget choice, and are kept until discarded", async ({ page }) => {
     const panel = page.locator('[data-tool-panel="forms"]');
     const json = await readFile(new URL(
       "../../../crates/sparq-forms/tests/fixtures/person_groups.golden.json",
@@ -98,6 +98,16 @@ test.describe("forms-tool (desktop persona)", () => {
     await panel.locator('[data-form-mode-choice="edit"]').click();
     await expect(field.locator('[data-field-editor="text"]')).toBeVisible();
     await expect(input).toHaveValue("Edited name");
+
+    // Edits to a form from JSON are not dropped without a question either.
+    const picker = panel.locator("[data-form-focus-picker]");
+    const bob = JSON.stringify(["iri", `${EX}bob`, null, null]);
+    await picker.selectOption(bob);
+    await panel.locator("[data-form-leave-stay]").click();
+    await expect(input).toHaveValue("Edited name");
+    await picker.selectOption(bob);
+    await panel.locator("[data-form-leave-discard]").click();
+    await expect(panel.locator("[data-form-focus]")).toContainText(`${EX}bob`);
   });
 
   test("the native host reviews each edit and the commit runs in the workspace", async ({ page }) => {

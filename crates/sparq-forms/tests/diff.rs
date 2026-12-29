@@ -343,6 +343,7 @@ fn malformed_path_with_valid_edit_fails_closed() {
     assert!(ok.contains("\"edited\""), "valid edit alone renders: {ok}");
     let deep = format!("{}<http://a>{}", "(".repeat(100_000), ")".repeat(100_000));
     let unclosed = "^(".repeat(1_000_000);
+    let inverse = |depth| format!("{}<urn:p>{}", "^(".repeat(depth), ")".repeat(depth));
     for bad_path in [
         "<http://example.org/greet ing>",
         "<relative>",
@@ -364,6 +365,7 @@ fn malformed_path_with_valid_edit_fails_closed() {
         "[ <http://www.w3.org/ns/shacl#bogusPath> <http://example.org/a> ]",
         &deep,
         &unclosed,
+        &inverse(65),
     ] {
         let update_text = edit(Some(bad_path));
         let shown: String = bad_path.chars().take(80).collect();
@@ -372,6 +374,7 @@ fn malformed_path_with_valid_edit_fails_closed() {
     // Recognised complex paths (both renderings derive can emit) are still
     // excluded, not rejected, so the valid edit next to them is saved.
     for complex in [
+        inverse(64).as_str(),
         "(<http://example.org/a>/<http://example.org/b>)",
         "(<http://example.org/a>|<http://example.org/b>)",
         "^(<http://example.org/a>)",

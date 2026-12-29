@@ -121,8 +121,8 @@ says is only in the data graph). `to_sparql_update` is the older variant
 that returns an empty string for both. `FormDiff::between` gives the value-level
 difference. All of them treat a deserialized `TermRef` or path as untrusted: IRIs
 are validated, not escaped; triple terms accept the full RDF 1.2 grammar nested up
-to 128 levels; language tags are lower-cased as the store does; one bad term or
-path refuses the whole edit.
+to 128 levels. Field paths use the SHACL nesting limit of 64 levels. Language
+tags are lower-cased as the store does. One bad term or path refuses the whole edit.
 
 ### Hosts
 
@@ -130,7 +130,9 @@ Feature `host` adds `sparq_forms::host::{derive, review}`: JSON strings in, serd
 JSON out. The Tauri commands `derive_form`/`review_form` and the wasm methods
 `Store.deriveForm`/`Store.reviewForm` (see
 [`javascript-wasm`](../javascript-wasm/SKILL.md)) both call it, so a renderer gets
-the same document from either.
+the same document from either. Each serialized data or shapes graph goes through
+`sparq_core::untrusted::check_untrusted` before dataset loading. A refusal names
+the graph and the limit it exceeded.
 
 ## The description
 

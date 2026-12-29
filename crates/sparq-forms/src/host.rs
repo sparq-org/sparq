@@ -97,7 +97,8 @@ impl HostOptions {
 }
 
 fn load(text: &str, format: &str, what: &str) -> Result<Graph, String> {
-    Graph::load_dataset(text, format)
+    sparq_core::untrusted::check_untrusted(text.as_bytes(), format, None)
+        .and_then(|()| Graph::load_dataset(text, format))
         .map_err(|error| format!("Could not parse the workspace {what} graph as {format}: {error}"))
 }
 
@@ -166,7 +167,9 @@ fn nquads() -> String {
 /// Runs the [`ReviewRequest`] in `request`, and returns the [`crate::Review`] as
 /// JSON. `store` is the data graph for a request that carries none.
 pub fn review(request: &str, store: Option<&Graph>) -> Result<String, String> {
+    // By way of a `Value`, whose typed readers take less code in the browser bundle.
     let request: ReviewRequest = serde_json::from_str(request)
+        .and_then(serde_json::from_value)
         .map_err(|error| format!("Invalid form review request: {error}"))?;
     let options = match &request.form {
         Value::Null => HostOptions::default(),

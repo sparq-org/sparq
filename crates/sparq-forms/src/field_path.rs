@@ -29,10 +29,6 @@ pub(crate) fn parse_field_path(text: &str) -> Option<Path> {
 
 const SH: &str = "http://www.w3.org/ns/shacl#";
 
-/// Nesting cap for path text, so deep input fails closed instead of
-/// overflowing the stack (same bound as triple terms).
-const MAX_PATH_DEPTH: usize = crate::terms::MAX_TRIPLE_TERM_DEPTH;
-
 struct PathParser<'a> {
     rest: &'a str,
     depth: usize,
@@ -46,7 +42,7 @@ impl PathParser<'_> {
 
     fn descend(&mut self) -> Option<()> {
         self.depth += 1;
-        (self.depth <= MAX_PATH_DEPTH).then_some(())
+        (self.depth <= sparq_shacl::path::MAX_DEPTH).then_some(())
     }
 
     fn predicate(&mut self) -> Option<Path> {

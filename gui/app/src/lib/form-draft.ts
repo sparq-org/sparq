@@ -15,6 +15,12 @@ import {
   type ValidationHint,
 } from "./form-description.js";
 
+/** A hand-off to the resource already on screen leaves even the shape selection alone. */
+export function formLeaveDecision(dirty: boolean, focus?: TermRef, incomingIri?: string) {
+  if (focus?.kind === "iri" && focus.value === incomingIri) return "stay";
+  return dirty ? "ask" : "open";
+}
+
 /** Named graphs that hold working copies of forms. */
 export const FORM_DRAFT_GRAPH_PREFIX = "urn:sparq:form-draft:";
 

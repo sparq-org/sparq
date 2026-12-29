@@ -29,13 +29,13 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 # `version` alongside `path`: cargo uses the path locally and the version on crates.io.
-sparq-core = { path = "../sparq-core", version = "0.1.9", default-features = false }
+sparq-core = { path = "../sparq-core", version = "0.1.10", default-features = false }
 # The SHACL shapes model (ShapesModel/Shape/Component/Path) + GraphView. Base features
 # only: forms derivation needs no SHACL-AF rules and no SCS parser.
-sparq-shacl = { path = "../sparq-shacl", version = "0.1.9", default-features = false }
+sparq-shacl = { path = "../sparq-shacl", version = "0.1.10", default-features = false }
 # Evaluates DASH suggestions, and checks that a written update does exactly what the
 # review showed. Already in the graph through sparq-shacl.
-sparq-engine = { path = "../sparq-engine", version = "0.1.9", default-features = false }
+sparq-engine = { path = "../sparq-engine", version = "0.1.10", default-features = false }
 oxrdf.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", optional = true }
@@ -50,7 +50,7 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 [features]
 default = []
 # `sparq_forms::host`: the JSON request handling the desktop and wasm hosts share.
-host = ["dep:serde_json"]
+host = ["dep:serde_json", "sparq-core/untrusted-rdf"]
 
 [dev-dependencies]
 # Golden-file tests serialize FormDescription to canonical pretty JSON.

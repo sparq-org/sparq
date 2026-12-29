@@ -27,6 +27,10 @@ cargo-fuzz = true
 # never picks this crate up regardless of where the checkout is nested. [OPUS-4.8]
 [workspace]
 
+# As in the root workspace, whose patch table does not reach this one.
+[patch.crates-io]
+i_overlay = { path = "../vendor/i_overlay" }
+
 [dependencies]
 # libFuzzer bindings: provides the `fuzz_target!` macro and the libFuzzer main.
 libfuzzer-sys = "0.4"

@@ -82,3 +82,9 @@
   crate: "sparq-core"
   features: "overlay-deleted-projections"
   test: true
+
+# Executor for the unit tests in src/eliasfano.rs and src/shared.rs.
+- name: "sparq-core (elias-fano, shared)"
+  crate: "sparq-core"
+  features: "elias-fano,shared"
+  test: true

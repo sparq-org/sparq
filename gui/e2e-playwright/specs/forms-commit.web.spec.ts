@@ -152,6 +152,14 @@ test("a change of the data under an edit asks before it is built on", async ({ p
   await panel.locator("[data-form-commit]").click();
   await expect(panel.locator('[data-form-notice="done"]')).toContainText("1 added, 1 removed");
   await ask(page, 'ex:nora ex:name "Nora K" ; ex:status "retired"', true);
+
+  // Nor are edits dropped when the whole resource is deleted elsewhere.
+  await openForm(page, "nora");
+  await nameOf(panel).fill("Nora L");
+  await runInEditor(page, `${PREFIXES} DELETE WHERE { ex:nora ?p ?o }`, "update");
+  await page.locator('[data-tool="forms"]').click();
+  await expect(panel.locator("[data-form-conflict]")).toBeVisible();
+  await expect(nameOf(panel)).toHaveValue("Nora L");
 });
 
 test("a working copy survives a reload, asserts nothing, and is applied or deleted", async ({ page }) => {

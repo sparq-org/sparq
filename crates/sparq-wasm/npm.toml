@@ -21,3 +21,5 @@ opt-level = "z"
 opt-level = "z"
 [profile.release-wasm.package.serde_json]
 opt-level = "z"
+[profile.release-wasm.package.sparq-wasm]
+opt-level = "z"

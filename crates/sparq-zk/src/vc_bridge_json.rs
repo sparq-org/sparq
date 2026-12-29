@@ -322,6 +322,30 @@ fn expand_to_triples(
         VcBridgeError::MalformedVcJson(format!("could not re-serialize the {}: {}", what, e))
     })?;
 
+    // `oxjsonld` recurses per nesting level and per term-definition link: bound the document,
+    // each context, and all of them together (remote contexts are processed inside the
+    // context that names them) before it parses anything, and the memory and work that they take.
+    let refused = |e: sparq_jsonld::JsonParseError, whose: &str| {
+        VcBridgeError::JsonLdExpansion(format!("expanding the {what}: {whose} is refused: {e}"))
+    };
+    let (mut total, mut length) = (0, json.len());
+    for (url, document) in &allowlist {
+        length += document.len();
+        total += sparq_jsonld::untrusted::check_untrusted_jsonld(document.as_bytes())
+            .map_err(|e| refused(e, &format!("remote @context <{url}>")))?
+            .total();
+    }
+    let remote: Vec<_> = contexts.iter().map(|(url, document)| (*url, document.as_bytes())).collect();
+    total += sparq_jsonld::untrusted::check_untrusted_jsonld_with_contexts(&json, 0, &remote)
+        .map_err(|e| refused(e, "the document"))?
+        .total();
+    if total > 2 * sparq_jsonld::json::MAX_UNTRUSTED_NESTING {
+        return Err(VcBridgeError::JsonLdExpansion(format!(
+            "expanding the {what}: the document and its contexts together nest or chain term \
+             definitions too deeply"
+        )));
+    }
+
     let parser = oxjsonld::JsonLdParser::new()
         .for_slice(&json)
         .with_load_document_callback(move |url, _options| {
@@ -342,7 +366,7 @@ fn expand_to_triples(
         });
 
     let mut triples = Vec::new();
-    for quad in parser {
+    for quad in sparq_jsonld::untrusted::limited(length, parser) {
         let quad = quad.map_err(|e| {
             VcBridgeError::JsonLdExpansion(format!("expanding the {}: {}", what, e))
         })?;
@@ -912,6 +936,26 @@ mod tests {
         assert!(matches!(
             parse_vc_json(vc, &[]),
             Err(VcBridgeError::NamedGraphUnsupported)
+        ));
+    }
+
+    /// A document or supplied context that would make the JSON-LD parser recurse too deeply
+    /// (a long chain of term definitions, at nesting depth 2) is a fail-closed `Err`, never a
+    /// stack overflow.
+    #[test]
+    fn over_deep_term_chains_are_refused() {
+        let terms: String = (0..2_000).map(|i| format!("\"t{}\":\"t{}:x\",", i, i + 1)).collect();
+        let chain = format!("{{{}\"t2000\":\"https://example.org/\"}}", terms);
+        let vc = vc_json(&chain, "eddsa-rdfc-2022", "z111");
+        assert!(matches!(
+            parse_vc_json(&vc, &[]),
+            Err(VcBridgeError::JsonLdExpansion(why)) if why.contains("chain")
+        ));
+        let in_context = format!(r#"{{"@context": {}}}"#, chain);
+        let vc = vc_json(&format!("\"{}\"", CONTEXT_URL), "eddsa-rdfc-2022", "z111");
+        assert!(matches!(
+            parse_vc_json(&vc, &[(CONTEXT_URL, &in_context)]),
+            Err(VcBridgeError::JsonLdExpansion(why)) if why.contains(CONTEXT_URL)
         ));
     }
 }
