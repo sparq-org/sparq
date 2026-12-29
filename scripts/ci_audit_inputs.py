@@ -43,9 +43,11 @@ import re
 import sys
 import tomllib
 from dataclasses import dataclass, field
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _HERE)
+from workspace_members import workspace_members  # noqa: E402
 
 
 def _load_ci_select():
@@ -570,7 +572,7 @@ def run_audit(repo_root: str, map_file: str | None, meta: dict) -> AuditResult:
 def map_problems(repo_root: str, map_file: str) -> list[str]:
     """Every entry of the ownership map that names a crate or a path the tree lacks."""
     with open(os.path.join(repo_root, "Cargo.toml"), "rb") as fh:
-        listed = set(tomllib.load(fh)["workspace"]["members"])
+        listed = set(workspace_members(Path(repo_root), tomllib.load(fh)["workspace"]))
     members = {name for folder, name in enumerate_crates(repo_root).items() if folder in listed}
     return cs.validate_map(cs.load_ownership_map(map_file), members,
                            known_generated_roots=fetched_roots(repo_root), repo_root=repo_root)

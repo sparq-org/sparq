@@ -56,6 +56,8 @@ import sys
 import tomllib
 from pathlib import Path
 
+from workspace_members import workspace_members
+
 try:
     import tomlkit
 except ImportError:
@@ -91,8 +93,8 @@ def load_workspace(root: Path, parse=None):
     parse = parse or tomlkit.parse
     ws = parse((root / "Cargo.toml").read_text(encoding="utf-8"))
     members = {}
-    for member in ws["workspace"]["members"]:
-        path = root / str(member) / "Cargo.toml"
+    for member in workspace_members(root, ws["workspace"]):
+        path = root / member / "Cargo.toml"
         doc = parse(path.read_text(encoding="utf-8"))
         publish = doc["package"].get("publish")
         publishable = publish is not False and publish != []
@@ -115,6 +117,8 @@ def plan(members):
     """Compute, per publishable crate, the dep keys and features to strip."""
     unpublished = {name for name, (_, _, pub) in members.items() if not pub}
     published = {name for name, (_, _, pub) in members.items() if pub}
+    if not published:
+        raise StripError("workspace contains no publishable crates")
     # dep key -> real package, per crate (normal/build only; dev handled separately).
     removed_deps: dict[str, set[str]] = {}
     dev_removed: dict[str, set[str]] = {}
@@ -236,14 +240,12 @@ def trim_workspace(root: Path, members, with_vendored: bool):
     enable stripped features cannot fail the packaging-time dependency resolution."""
     path = root / "Cargo.toml"
     ws = tomlkit.parse(path.read_text(encoding="utf-8"))
-    keep = {
-        str(members[name][0].parent.relative_to(root))
-        for name, (_, _, pub) in members.items()
-        if pub
-    }
-    for key in ("members", "default-members"):
-        if key in ws["workspace"]:
-            ws["workspace"][key] = [m for m in ws["workspace"][key] if str(m) in keep]
+    # Materialise the expanded paths: leaving a glob here would re-admit private crates.
+    keep = [p.parent.relative_to(root).as_posix() for p, _, pub in members.values() if pub]
+    workspace = ws["workspace"]
+    workspace["members"] = keep
+    if "default-members" in workspace:
+        workspace["default-members"] = [m for m in workspace["default-members"] if m in keep]
     # --with-vendored: path-dependency forks outside the workspace (vendor/spargebra ->
     # sparq-spargebra) join it, so `cargo publish --workspace [--dry-run]` packages them
     # first and verifies their dependants against the local copy. Used for the first
@@ -392,10 +394,10 @@ def main(argv=None) -> int:
         return 1 if problems else 0
     if tomlkit is None:
         sys.exit("publish-strip: needs tomlkit (python3 -m pip install tomlkit==0.13.3)")
-    members = load_workspace(args.root)
     try:
+        members = load_workspace(args.root)
         removed_deps, dev_removed, removed_feats = plan(members)
-    except StripError as error:
+    except (OSError, ValueError, StripError) as error:
         print(f"publish-strip: REFUSING: {error}", file=sys.stderr)
         return 1
     for name in sorted(removed_feats):

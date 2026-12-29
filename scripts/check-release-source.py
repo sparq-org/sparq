@@ -12,6 +12,8 @@ import subprocess
 import sys
 import tomllib
 
+from workspace_members import workspace_members
+
 
 class SourceMismatch(ValueError):
     """The requested release does not identify the checked-out source."""
@@ -67,7 +69,7 @@ def validate(repo: Path, tag: str, ref: str, commit: str, npm_manifests: list[st
     workspace = tomllib.loads((repo / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
     if workspace["package"]["version"] != version:
         raise SourceMismatch(f"Cargo workspace version does not match {tag}")
-    for member in workspace["members"]:
+    for member in workspace_members(repo, workspace):
         package = tomllib.loads((repo / member / "Cargo.toml").read_text(encoding="utf-8"))["package"]
         # Private implementation crates may version independently. sparq-py is
         # private to Cargo but supplies the version of the published Python wheel.

@@ -8,6 +8,8 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import re
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -15,6 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
 SPEC = importlib.util.spec_from_file_location(
     "publish_strip", REPO_ROOT / "scripts" / "publish-strip.py"
 )
@@ -32,7 +35,8 @@ def _fixture(root: Path, *, research_optional: bool = True, default_research=Fal
     _write(
         root,
         "Cargo.toml",
-        '[workspace]\nmembers = ["crates/core", "crates/server", "crates/zk", "crates/conf"]\n'
+        '[workspace]\nmembers = ["crates/*"]\n'
+        'default-members = ["crates/server", "crates/zk", "crates/core"]\n'
         '[workspace.package]\nversion = "0.2.0"\n'
         '[patch.crates-io]\nspargebra = { path = "vendor/shim" }\n',
     )
@@ -93,6 +97,7 @@ class PublishStripTest(unittest.TestCase):
             self.assertIn("examples/zk_demo.rs", server["package"]["exclude"])
             ws = tomllib.loads((root / "Cargo.toml").read_text())
             self.assertEqual(ws["workspace"]["members"], ["crates/core", "crates/server"])
+            self.assertEqual(ws["workspace"]["default-members"], ["crates/server", "crates/core"])
             self.assertNotIn("patch", ws)
 
     def test_check_mode_writes_nothing(self) -> None:
@@ -102,6 +107,15 @@ class PublishStripTest(unittest.TestCase):
             before = (root / "crates/server/Cargo.toml").read_text()
             self.assertEqual(strip.main(["--check", "--root", str(root)]), 0)
             self.assertEqual((root / "crates/server/Cargo.toml").read_text(), before)
+
+    def test_does_not_write_an_empty_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = '[workspace]\nmembers = ["crates/*"]\n'
+            _write(root, "Cargo.toml", manifest)
+            _write(root, "crates/private/Cargo.toml", '[package]\nname = "private"\npublish = false\n')
+            self.assertEqual(strip.main(["--root", str(root)]), 1)
+            self.assertEqual((root / "Cargo.toml").read_text(), manifest)
 
     def test_refuses_non_optional_edge_to_unpublished_crate(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

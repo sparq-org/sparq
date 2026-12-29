@@ -202,8 +202,8 @@ jobs:
 
           # The version pull request and the registry uploads. The release train merges by itself.
           # needs: scripts/release*.py scripts/lib/** scripts/main_health.py
-          # needs: scripts/ci_exact_evaluator_paths.py scripts/tests/_release_fixture.py
-          # needs: scripts/tests/test_release_*.py .github/workflows/release-train.yml
+          # needs: scripts/ci_exact_evaluator_paths.py scripts/workspace_members.py
+          # needs: scripts/tests/*release*.py .github/workflows/release-train.yml
           python3 scripts/tests/test_release_train.py
           python3 scripts/tests/test_release_prepare.py
           python3 scripts/tests/test_release_content.py
