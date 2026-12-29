@@ -389,7 +389,7 @@ topk-lazy-strkey = []
 # `required-features` gates it behind `vectorized`, so the DEFAULT build (and
 # `cargo clippy --all-targets` with the feature off) never compiles it: byte-identical
 # feature-OFF bundle preserved. Emits `metric_us` lines (the repo's bench idiom); registered
-# in bench/benchmarks.toml as `vectorized-eval-micro` (featured = false).
+# in bench/benchmarks.d/vectorized-eval-micro.toml (featured = false).
 [[example]]
 name = "bench_vectorized"
 required-features = ["vectorized"]

@@ -182,14 +182,8 @@ export const GROUPS: SurfaceGroup[] = [
         slug: "geosparql",
         href: "/surface/geosparql",
         title: "GeoSPARQL",
-        blurb: "geof: functions + sf*/eh*/rcc8* + R-tree GeoIndex with a map overlay.",
-        // [OPUS-4.8] sq-ndaz: tier-e. sparq-geo is an opt-in native crate (the core engine
-        // + lean wasm bundle carry zero geometry code; the server exposes geof: only behind
-        // its non-default `geo` feature), and the static Pages site has no backend — so the
-        // honest surface is a captured-output walkthrough (the real London–Paris distance
-        // < 400 km query, within-polygon spatial join, topology-property rewrite, and R-tree
-        // GeoIndex metres, all answer-exact), not a live hosted endpoint.
-        tier: "walkthrough",
+        blurb: "Measure distances, join points to polygons and compute topology properties on a map.",
+        tier: "live-new-wasm",
         icon: MapPin,
         built: true,
       },
@@ -309,14 +303,8 @@ export const GROUPS: SurfaceGroup[] = [
         slug: "vector",
         href: "/surface/vector",
         title: "Vector",
-        blurb: "Embedding store + cosine top-k (HNSW / DiskANN) + k-NN inside SPARQL.",
-        // [OPUS-4.8] sq-dwdm: tier-e. sparq-vectors is an opt-in native crate (nothing in
-        // the workspace or the lean wasm bundle depends on it, and the vec: magic predicate
-        // sits behind the non-default vec-predicate feature), and the static Pages site has
-        // no backend — so the honest surface is a captured-output walkthrough (the real
-        // Usain Bolt label-embedding run + real vec:nearest / vec:search result tables,
-        // answer-exact backend), not a live hosted endpoint.
-        tier: "walkthrough",
+        blurb: "Rank neighbours by cosine similarity and join the results to RDF with vec:search.",
+        tier: "live-new-wasm",
         icon: Binary,
         built: true,
       },

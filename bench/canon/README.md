@@ -4,7 +4,7 @@
 W3C **RDF Dataset Canonicalization** (RDFC-1.0) compared on two axes:
 conformance parity (byte-identical canonical N-Quads) and **poison-graph
 DoS-resistance** under a HARD per-graph wall-clock cap. Registered as
-`canon-bench` in [`bench/benchmarks.toml`](../benchmarks.toml). The oracle is
+`canon-bench` in [`bench/benchmarks.d/canon-bench.toml`](../benchmarks.d/canon-bench.toml). The oracle is
 the vendored W3C rdf-canon suite snapshot
 (`crates/sparq-canon/tests/rdf-canon-testdata/`, see its PROVENANCE.md).
 

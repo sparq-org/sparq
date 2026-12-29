@@ -1,0 +1,611 @@
+{
+  "connection": {
+    "modes_measured": [
+      "keep-alive",
+      "fresh-connect"
+    ],
+    "primary": "keep-alive",
+    "note": "EVERY query was measured in BOTH connection regimes (the fairness question research/perf-dominance-gap-2026-07.md D9 left open): cols 3-4 = keep-alive (ONE persistent HTTP/1.1 connection reused across iterations; min-of-N discards the connect-bearing first iteration), cols 5-6 = fresh-connect (a NEW TCP connection per iteration, connect cost included). TTFB = time from request start to status-line+headers received; full = entire body read. All values are per-mode minima over the iterations."
+  },
+  "profile": "http-ttfb (keep-alive + fresh-connect; values = keep-alive full-request best)",
+  "suite": "watdiv-http",
+  "scale": "WatDiv SF=1 (real Waterloo watdiv, deterministic seed=1)",
+  "iters": 3,
+  "git_commit": "246b1bfe",
+  "gathered_at_utc": "2026-07-07T09:04:38Z",
+  "canonical": true,
+  "combine": "best-of the 2 back-to-back canonical gathers (20260707T090401Z + 20260707T090438Z): per-engine per-query MIN best_us; solution COUNTS are identical across the gathers. best-of = min-of-2×3, the least-contended estimate; it also removes transient contention spikes (e.g. a virtuoso q09 blip) uniformly for every engine.",
+  "source": "canonical gather 'sparql-same-box-comparison' (canonical-http-ttfb-panel (sq-7d3dj.34)) — raw envelopes committed at bench/canonical-competitor-results/2026-07-07/, ingested by scripts/bench/ingest-canonical-competitors.mjs",
+  "count_crosscheck_note": "all_agree = every engine that produced a (non-ERROR) count agrees. matches_expected = those counts equal bench/<suite>/expected-rows.tsv. A disagreement is recorded HONESTLY (never adjusted); this is why COUNT is checked before trusting any timing.",
+  "env": {
+    "host_class": "dedicated-quiet-ec2-c6i.4xlarge (CANONICAL 16 vCPU / 32 GiB x86_64)",
+    "quiet_box": true,
+    "gathered_at_utc": "2026-07-07T09:04:38Z",
+    "cpu_model": "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
+    "kernel": "6.17.0-1019-aws",
+    "note": "sparq = sparq-server spawn->first-HTTP-answer seconds (load+bind); oxigraph = pure offline bulk-load seconds; fuseki/virtuoso/qlever = whole-recipe wall (load+serve+query+teardown)"
+  },
+  "engines": [
+    {
+      "id": "sparq",
+      "label": "sparq",
+      "version": "246b1bfe",
+      "mode": "HTTP server (sparq-server, SPARQL 1.1 protocol at /sparql) via http_sparql_adapter.py --profile",
+      "status": "ok"
+    },
+    {
+      "id": "oxigraph",
+      "label": "Oxigraph",
+      "version": "0.5.9",
+      "mode": "HTTP server (prebuilt sha256-pinned oxigraph serve-read-only, /query) via http_sparql_adapter.py --profile",
+      "status": "ok"
+    },
+    {
+      "id": "fuseki",
+      "label": "Apache Jena Fuseki",
+      "version": "apache-jena-fuseki 6.1.0 (official Apache tarball)",
+      "mode": "HTTP server (OFFLINE tdb2.tdbloader bulk load -> fuseki-server --tdb2, the intended bulk path; fixes the 2026-07-07 docker-image load hang) via http_sparql_adapter.py --profile",
+      "status": "ok"
+    },
+    {
+      "id": "virtuoso",
+      "label": "Virtuoso Open-Source 7",
+      "version": "openlink/virtuoso-opensource-7 (sha256:2a9914b95f8a…)",
+      "mode": "HTTP server (isql ld_dir bulk load, /sparql) via http_sparql_adapter.py --profile",
+      "status": "ok"
+    },
+    {
+      "id": "qlever",
+      "label": "QLever",
+      "version": "adfreiburg/qlever (sha256:bc1958b921a7…)",
+      "mode": "HTTP server (qlever-index -> qlever-server) via http_sparql_adapter.py --profile",
+      "status": "ok"
+    }
+  ],
+  "rows": [
+    {
+      "query": "C3",
+      "unit": "µs",
+      "rows": 8763,
+      "values": {
+        "sparq": 1940,
+        "oxigraph": 1141443,
+        "fuseki": 204670,
+        "virtuoso": 38496,
+        "qlever": 29891
+      },
+      "count_match": true,
+      "values_ttfb": {
+        "sparq": 1822,
+        "oxigraph": 57797,
+        "fuseki": 203727,
+        "virtuoso": 38292,
+        "qlever": 29446
+      },
+      "values_fresh": {
+        "sparq": 2003,
+        "oxigraph": 1149353,
+        "fuseki": 200218,
+        "virtuoso": 38710,
+        "qlever": 28735
+      },
+      "values_fresh_ttfb": {
+        "sparq": 1850,
+        "oxigraph": 58792,
+        "fuseki": 199409,
+        "virtuoso": 38491,
+        "qlever": 28543
+      }
+    },
+    {
+      "query": "F2",
+      "unit": "µs",
+      "rows": 1,
+      "values": {
+        "sparq": 244,
+        "oxigraph": 638,
+        "fuseki": 5760,
+        "virtuoso": 698,
+        "qlever": 46504
+      },
+      "count_match": true,
+      "values_ttfb": {
+        "sparq": 238,
+        "oxigraph": 628,
+        "fuseki": 5478,
+        "virtuoso": 693,
+        "qlever": 34380
+      },
+      "values_fresh": {
+        "sparq": 275,
+        "oxigraph": 839,
+        "fuseki": 6966,
+        "virtuoso": 666,
+        "qlever": 33566
+      },
+      "values_fresh_ttfb": {
+        "sparq": 269,
+        "oxigraph": 829,
+        "fuseki": 6507,
+        "virtuoso": 661,
+        "qlever": 33540
+      }
+    },
+    {
+      "query": "F3",
+      "unit": "µs",
+      "rows": 3,
+      "values": {
+        "sparq": 232,
+        "oxigraph": 901,
+        "fuseki": 6713,
+        "virtuoso": 744,
+        "qlever": 19913
+      },
+      "count_match": true,
+      "values_ttfb": {
+        "sparq": 227,
+        "oxigraph": 888,
+        "fuseki": 6234,
+        "virtuoso": 738,
+        "qlever": 10635
+      },
+      "values_fresh": {
+        "sparq": 265,
+        "oxigraph": 1085,
+        "fuseki": 6818,
+        "virtuoso": 749,
+        "qlever": 10307
+      },
+      "values_fresh_ttfb": {
+        "sparq": 260,
+        "oxigraph": 1072,
+        "fuseki": 6222,
+        "virtuoso": 743,
+        "qlever": 10276
+      }
+    },
+    {
+      "query": "F5",
+      "unit": "µs",
+      "rows": 34,
+      "values": {
+        "sparq": 390,
+        "oxigraph": 6285,
+        "fuseki": 8703,
+        "virtuoso": 1821,
+        "qlever": 10580
+      },
+      "count_match": true,
+      "values_ttfb": {
+        "sparq": 380,
+        "oxigraph": 6242,
+        "fuseki": 8096,
+        "virtuoso": 1808,
+        "qlever": 10548
+      },
+      "values_fresh": {
+        "sparq": 416,
+        "oxigraph": 6793,
+        "fuseki": 8213,
+        "virtuoso": 1884,
+        "qlever": 10630
+      },
+      "values_fresh_ttfb": {
+        "sparq": 406,
+        "oxigraph": 6747,
+        "fuseki": 7585,
+        "virtuoso": 1869,
+        "qlever": 10603
+      }
+    },
+    {
+      "query": "L1",
+      "unit": "µs",
+      "rows": 4,
+      "values": {
+        "sparq": 221,
+        "oxigraph": 1204,
+        "fuseki": 5513,
+        "virtuoso": 672,
+        "qlever": 3933
+      },
+      "count_match": true,
+      "values_ttfb": {
+        "sparq": 216,
+        "oxigraph": 1191,
+        "fuseki": 4995,
+        "virtuoso": 667,
+        "qlever": 3918
+      },
+      "values_fresh": {
+        "sparq": 246,
+        "oxigraph": 1455,
+        "fuseki": 5778,
+        "virtuoso": 714,
+        "qlever": 4012
+      },
+      "values_fresh_ttfb": {
+        "sparq": 241,
+        "oxigraph": 1441,
+        "fuseki": 5332,
+        "virtuoso": 709,
+        "qlever": 3993
+      }
+    },
+    {
+      "query": "L2",
+      "unit": "µs",
+      "rows": 3,
+      "values": {
+        "sparq": 224,
+        "oxigraph": 618,
+        "fuseki": 5788,
+        "virtuoso": 600,
+        "qlever": 7379
+      },
+      "count_match": true,
+      "values_ttfb": {
+        "sparq": 219,
+        "oxigraph": 607,
+        "fuseki": 5349,
+        "virtuoso": 593,
+        "qlever": 2612
+      },
+      "values_fresh": {
+        "sparq": 258,
+        "oxigraph": 806,
+        "fuseki": 6083,
+        "virtuoso": 645,
+        "qlever": 2677
+      },
+      "values_fresh_ttfb": {
+        "sparq": 254,
+        "oxigraph": 794,
+        "fuseki": 5603,
+        "virtuoso": 638,
+        "qlever": 2654
+      }
+    },
+    {
+      "query": "L3",
+      "unit": "µs",
+      "rows": 41,
+      "values": {
+        "sparq": 261,
+        "oxigraph": 700,
+        "fuseki": 5747,
+        "virtuoso": 973,
+        "qlever": 2607
+      },
+      "count_match": true,
+      "values_ttfb": {
+        "sparq": 254,
+        "oxigraph": 681,
+        "fuseki": 5312,
+        "virtuoso": 967,
+        "qlever": 2589
+      },
+      "values_fresh": {
+        "sparq": 304,
+        "oxigraph": 913,
+        "fuseki": 6093,
+        "virtuoso": 1038,
+        "qlever": 2521
+      },
+      "values_fresh_ttfb": {
+        "sparq": 296,
+        "oxigraph": 892,
+        "fuseki": 5585,
+        "virtuoso": 1031,
+        "qlever": 2503
+      }
+    },
+    {
+      "query": "L4",
+      "unit": "µs",
+      "rows": 2,
+      "values": {
+        "sparq": 212,
+        "oxigraph": 402,
+        "fuseki": 5251,
+        "virtuoso": 596,
+        "qlever": 5047
+      },
+      "count_match": true,
+      "values_ttfb": {
+        "sparq": 207,
+        "oxigraph": 392,
+        "fuseki": 4771,
+        "virtuoso": 590,
+        "qlever": 2429
+      },
+      "values_fresh": {
+        "sparq": 255,
+        "oxigraph": 629,
+        "fuseki": 5495,
+        "virtuoso": 627,
+        "qlever": 2423
+      },
+      "values_fresh_ttfb": {
+        "sparq": 230,
+        "oxigraph": 618,
+        "fuseki": 5049,
+        "virtuoso": 622,
+        "qlever": 2406
+      }
+    },
+    {
+      "query": "L5",
+      "unit": "µs",
+      "rows": 1,
+      "values": {
+        "sparq": 220,
+        "oxigraph": 294,
+        "fuseki": 5458,
+        "virtuoso": 604,
+        "qlever": 7783
+      },
+      "count_match": true,
+      "values_ttfb": {
+        "sparq": 215,
+        "oxigraph": 283,
+        "fuseki": 4998,
+        "virtuoso": 599,
+        "qlever": 3837
+      },
+      "values_fresh": {
+        "sparq": 249,
+        "oxigraph": 462,
+        "fuseki": 5151,
+        "virtuoso": 623,
+        "qlever": 4052
+      },
+      "values_fresh_ttfb": {
+        "sparq": 244,
+        "oxigraph": 452,
+        "fuseki": 4762,
+        "virtuoso": 617,
+        "qlever": 4033
+      }
+    },
+    {
+      "query": "S1",
+      "unit": "µs",
+      "rows": 6,
+      "values": {
+        "sparq": 417,
+        "oxigraph": 7695,
+        "fuseki": 6932,
+        "virtuoso": 983,
+        "qlever": 149949
+      },
+      "count_match": true,
+      "values_ttfb": {
+        "sparq": 412,
+        "oxigraph": 7678,
+        "fuseki": 6509,
+        "virtuoso": 977,
+        "qlever": 149921
+      },
+      "values_fresh": {
+        "sparq": 423,
+        "oxigraph": 8144,
+        "fuseki": 7015,
+        "virtuoso": 998,
+        "qlever": 141646
+      },
+      "values_fresh_ttfb": {
+        "sparq": 417,
+        "oxigraph": 8127,
+        "fuseki": 6559,
+        "virtuoso": 992,
+        "qlever": 141619
+      }
+    },
+    {
+      "query": "S2",
+      "unit": "µs",
+      "rows": 4,
+      "values": {
+        "sparq": 269,
+        "oxigraph": 1497,
+        "fuseki": 5324,
+        "virtuoso": 629,
+        "qlever": 8246
+      },
+      "count_match": true,
+      "values_ttfb": {
+        "sparq": 264,
+        "oxigraph": 1485,
+        "fuseki": 5088,
+        "virtuoso": 624,
+        "qlever": 4493
+      },
+      "values_fresh": {
+        "sparq": 294,
+        "oxigraph": 1733,
+        "fuseki": 4874,
+        "virtuoso": 671,
+        "qlever": 4308
+      },
+      "values_fresh_ttfb": {
+        "sparq": 289,
+        "oxigraph": 1721,
+        "fuseki": 4563,
+        "virtuoso": 666,
+        "qlever": 4285
+      }
+    },
+    {
+      "query": "S3",
+      "unit": "µs",
+      "rows": 6,
+      "values": {
+        "sparq": 221,
+        "oxigraph": 790,
+        "fuseki": 5081,
+        "virtuoso": 716,
+        "qlever": 5509
+      },
+      "count_match": true,
+      "values_ttfb": {
+        "sparq": 215,
+        "oxigraph": 775,
+        "fuseki": 4772,
+        "virtuoso": 711,
+        "qlever": 5495
+      },
+      "values_fresh": {
+        "sparq": 246,
+        "oxigraph": 961,
+        "fuseki": 5632,
+        "virtuoso": 749,
+        "qlever": 5609
+      },
+      "values_fresh_ttfb": {
+        "sparq": 241,
+        "oxigraph": 944,
+        "fuseki": 5254,
+        "virtuoso": 743,
+        "qlever": 5589
+      }
+    },
+    {
+      "query": "S4",
+      "unit": "µs",
+      "rows": 4,
+      "values": {
+        "sparq": 232,
+        "oxigraph": 932,
+        "fuseki": 4903,
+        "virtuoso": 644,
+        "qlever": 10268
+      },
+      "count_match": true,
+      "values_ttfb": {
+        "sparq": 227,
+        "oxigraph": 921,
+        "fuseki": 4450,
+        "virtuoso": 638,
+        "qlever": 4374
+      },
+      "values_fresh": {
+        "sparq": 264,
+        "oxigraph": 1075,
+        "fuseki": 5484,
+        "virtuoso": 684,
+        "qlever": 4337
+      },
+      "values_fresh_ttfb": {
+        "sparq": 257,
+        "oxigraph": 1065,
+        "fuseki": 5052,
+        "virtuoso": 678,
+        "qlever": 4314
+      }
+    },
+    {
+      "query": "S5",
+      "unit": "µs",
+      "rows": 8,
+      "values": {
+        "sparq": 256,
+        "oxigraph": 1055,
+        "fuseki": 5526,
+        "virtuoso": 770,
+        "qlever": 5761
+      },
+      "count_match": true,
+      "values_ttfb": {
+        "sparq": 242,
+        "oxigraph": 1040,
+        "fuseki": 5130,
+        "virtuoso": 763,
+        "qlever": 5745
+      },
+      "values_fresh": {
+        "sparq": 275,
+        "oxigraph": 1245,
+        "fuseki": 5574,
+        "virtuoso": 766,
+        "qlever": 5629
+      },
+      "values_fresh_ttfb": {
+        "sparq": 269,
+        "oxigraph": 1231,
+        "fuseki": 5240,
+        "virtuoso": 760,
+        "qlever": 5608
+      }
+    },
+    {
+      "query": "S6",
+      "unit": "µs",
+      "rows": 1,
+      "values": {
+        "sparq": 227,
+        "oxigraph": 369,
+        "fuseki": 4764,
+        "virtuoso": 558,
+        "qlever": 6841
+      },
+      "count_match": true,
+      "values_ttfb": {
+        "sparq": 221,
+        "oxigraph": 358,
+        "fuseki": 4433,
+        "virtuoso": 552,
+        "qlever": 4075
+      },
+      "values_fresh": {
+        "sparq": 268,
+        "oxigraph": 593,
+        "fuseki": 4806,
+        "virtuoso": 594,
+        "qlever": 4134
+      },
+      "values_fresh_ttfb": {
+        "sparq": 261,
+        "oxigraph": 582,
+        "fuseki": 4434,
+        "virtuoso": 589,
+        "qlever": 4114
+      }
+    },
+    {
+      "query": "S7",
+      "unit": "µs",
+      "rows": 2,
+      "values": {
+        "sparq": 240,
+        "oxigraph": 310,
+        "fuseki": 4814,
+        "virtuoso": 621,
+        "qlever": 8067
+      },
+      "count_match": true,
+      "values_ttfb": {
+        "sparq": 233,
+        "oxigraph": 300,
+        "fuseki": 4409,
+        "virtuoso": 615,
+        "qlever": 3978
+      },
+      "values_fresh": {
+        "sparq": 262,
+        "oxigraph": 531,
+        "fuseki": 5031,
+        "virtuoso": 660,
+        "qlever": 4017
+      },
+      "values_fresh_ttfb": {
+        "sparq": 257,
+        "oxigraph": 520,
+        "fuseki": 4767,
+        "virtuoso": 655,
+        "qlever": 4001
+      }
+    }
+  ]
+}

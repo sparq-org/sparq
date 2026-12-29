@@ -1,0 +1,17 @@
+# sq-ncvq.12 (drift catch-up A) — sparq-serve concurrent-serving-core
+# micro-bench. Closes the bench-missing drift item for sparq-serve. Lightweight:
+# a cheap usize snapshot type isolates the ring/scheduler machinery from graph-build
+# cost (that is the engine ingest benches), so the numbers are the lock-free
+# primitives the crate exists for.
+[[benchmark]]
+id          = "serve-core-bench"
+name        = "sparq-serve generation-ring + scheduler primitives"
+category    = "serve"
+measures    = "lock-free current() reader-pin latency (ns/op), publish() snapshot-swap + epoch-bump latency (ns/op), two-lane Scheduler::run cheap/heavy round-trip (ns/op), and a concurrent arm reporting aggregate reader pins/s while a writer publishes (readers-never-block invariant)"
+invoke      = "cargo run -p sparq-serve --example bench --release"
+source      = "crates/sparq-serve/examples/bench.rs"
+dataset     = "none — synthetic in-example (usize snapshot to isolate ring/scheduler cost from graph-build); deterministic structure, NON-CANONICAL wall-clock"
+quiet_box_sensitive = true
+pinning     = "in-example op counts fixed; the cheap usize snapshot isolates the measured machinery; numbers calibrate research/concurrent-serving.md §6"
+records_to  = "stdout (ns/op per primitive)"
+status      = "ok"

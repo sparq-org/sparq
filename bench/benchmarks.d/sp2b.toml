@@ -1,0 +1,13 @@
+# sq-0jp — SP2Bench (well-known suite) at CI scale; per-commit subset + heavy tier.
+[[benchmark]]
+id          = "sp2b"
+name        = "SP2Bench (SPARQL Performance Benchmark) — DBLP-in-RDF"
+category    = "query"
+measures    = "per-query min-of-iters latency (us) across count/materialize/json for the 17 canonical SP2Bench queries (Q1-Q12 with Q3/Q5/Q12 a/b/c variants); long path joins, OPTIONAL-heavy left-joins, UNION, FILTER, negation via OPTIONAL+!bound, DISTINCT, ORDER BY, LIMIT/OFFSET, ASK. Per-commit subset (14) also carries a HARD expected-rows correctness diff on the fixed corpus"
+invoke      = "cargo build --release -p sparq-cli && CORPUS=$(bench/sp2b/gen.sh 250000) && ./target/release/sparq-cli bench \"$CORPUS\" turtle bench/sp2b/queries 3 count   # also materialize|json; heavy tier: bench/sp2b/queries-heavy; CI runs the subset via scripts/ci-bench.sh -> sp2b_<query>_<mode>_us"
+source      = "bench/sp2b/{gen.sh,queries/*.rq,queries-heavy/*.rq,expected-rows.tsv,README.md}; scripts/ci-bench.sh (sp2b hook); crates/sparq-cli/src/main.rs (run_query_suite)"
+dataset     = "REAL Freiburg DBIS sp2b_gen (BSD; fetched + built by gen.sh, sha256-pinned tarball 6640506c…3d73, built g++ -O2 NOT -O3 for determinism). Per-commit: -t 250000 (~250k triples, ~26 MB Turtle, deterministic byte-identical output; gen ~0.36s, sparq load ~0.17s). gitignored + regenerable (build-once-cache binary in /tmp/sp2b)"
+quiet_box_sensitive = true  # wall-clock latency trend-only, NOT in scripts/perf-gate.py; the expected-rows diff IS a hard correctness gate (deterministic, load-robust)
+pinning     = "sp2b tarball sha256 (gen.sh TARBALL_SHA256); SP2B_TRIPLES (250000 per-commit); -O2 build (the upstream Makefile warns -O3 changes generated documents); queries are the published SP2Bench texts verbatim"
+records_to  = "stdout (TSV); CI emits sp2b_<query>_<mode>_us into benchmark-data (dev/bench) via scripts/ci-bench.sh; expected sizes in bench/sp2b/expected-rows.tsv"
+status      = "ok"
