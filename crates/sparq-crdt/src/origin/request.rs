@@ -8,42 +8,36 @@ use spargebra::{GraphUpdateOperation, Update};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
-/// Parses `request` into its operations, in source order, each one a request
-/// of a single `DELETE`/`INSERT … WHERE`. The data forms become the pattern
-/// form with an empty `WHERE`, which has exactly one solution, so the engine
+/// Parses `request` into `DELETE`/`INSERT … WHERE` operations. The data forms
+/// become the pattern form with an empty `WHERE`, which has exactly one solution, so the engine
 /// instantiates every operation the same way.
-pub(super) fn parse(request: &str) -> Result<Vec<Update>, UpdateError> {
-    let update = sparq_engine::parse_update_rec2013(request)
+pub(super) fn parse(request: &str) -> Result<Update, UpdateError> {
+    let mut update = sparq_engine::parse_update_rec2013(request)
         .map_err(|e| UpdateError::Syntax(e.to_string()))?;
     if let Some(form) = graph_copy(request) {
         return Err(refused_form(form));
     }
-    let mut operations = Vec::with_capacity(update.operations.len());
-    for operation in update.operations {
-        let operation = match operation {
+    for operation in &mut update.operations {
+        *operation = match std::mem::replace(operation, modify(Vec::new(), Vec::new())) {
             GraphUpdateOperation::InsertData { data } => {
                 modify(Vec::new(), data.into_iter().map(insert_template).collect())
             }
             GraphUpdateOperation::DeleteData { data } => {
                 modify(data.into_iter().map(delete_template).collect(), Vec::new())
             }
-            GraphUpdateOperation::DeleteInsert { .. } => operation,
+            operation @ GraphUpdateOperation::DeleteInsert { .. } => operation,
             GraphUpdateOperation::Load { .. } => return Err(refused_form("LOAD")),
             GraphUpdateOperation::Clear { .. } => return Err(refused_form("CLEAR")),
             GraphUpdateOperation::Create { .. } => return Err(refused_form("CREATE")),
             GraphUpdateOperation::Drop { .. } => return Err(refused_form("DROP")),
         };
-        operations.push(Update {
-            base_iri: None,
-            operations: vec![operation],
-        });
     }
-    Ok(operations)
+    Ok(update)
 }
 
 /// The IRIs `operation` mentions, or a refusal when it mentions an RDF 1.2
 /// term, which is outside the profile's RDF 1.1 model.
-pub(super) fn iris(operation: &Update) -> Result<Vec<String>, UpdateError> {
+pub(super) fn iris(operation: &GraphUpdateOperation) -> Result<Vec<String>, UpdateError> {
     let text = operation.to_string();
     let mut iris = Vec::new();
     let mut at = 0;
@@ -244,7 +238,8 @@ mod tests {
         match parse(request) {
             Err(UpdateError::Refused(reason)) => Some(reason),
             Err(other) => panic!("{request}: {other}"),
-            Ok(operations) => operations
+            Ok(update) => update
+                .operations
                 .iter()
                 .find_map(|operation| match iris(operation) {
                     Err(UpdateError::Refused(reason)) => Some(reason),
@@ -489,13 +484,13 @@ mod tests {
 
     #[test]
     fn iris_are_read_from_every_part_of_an_operation() {
-        let operations = parse(
+        let update = parse(
             "BASE <http://e/> PREFIX p: <http://e/p/> WITH <w> DELETE { ?s p:d 'x<http://no/>' } \
              INSERT { ?s p:i '1'^^<dt> } USING <u> USING NAMED <n> \
              WHERE { GRAPH <g> { ?s p:a/^p:b ?o FILTER(?o < 3 && ?o != <c>) } }",
         )
         .unwrap();
-        let found = iris(&operations[0]).unwrap();
+        let found = iris(&update.operations[0]).unwrap();
         for iri in ["w", "p/d", "p/i", "dt", "u", "n", "g", "p/a", "p/b", "c"] {
             let iri = format!("http://e/{iri}");
             assert!(found.contains(&iri), "{iri} not in {found:?}");

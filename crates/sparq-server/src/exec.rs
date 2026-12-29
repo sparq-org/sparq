@@ -320,8 +320,6 @@ pub fn apply_update_dataset(
             *using = Some(dataset.clone());
         }
     }
-    // The IRIs are absolute by now, and one BASE cannot stand for several.
-    parsed.base_iri = None;
     Ok(parsed.to_string())
 }
 
@@ -652,7 +650,7 @@ mod tests {
         };
         let text = r#"INSERT { <http://e/a/../b> <http://e/p> ?o } WHERE { ?s <http://e/p> ?o } ;
             BASE <http://e/> INSERT { <s> <p> ?x } WHERE { BIND(IRI(<o>) AS ?x) } ;
-            BASE <sub/> INSERT { <s> <p> ?y } WHERE { BIND(URI("http://e/o") AS ?y) }"#;
+            BASE <sub/> INSERT { <s> <p> ?y } WHERE { BIND(URI("o") AS ?y) }"#;
         let rewritten = apply_update_dataset(text, &over).unwrap();
         let mut graph = Graph::new();
         sparq_engine::update_in_place(
@@ -665,13 +663,26 @@ mod tests {
             &graph,
             "ASK { <http://e/a/../b> <http://e/p> <urn:o> .
                    <http://e/s> <http://e/p> <http://e/o> .
-                   <http://e/sub/s> <http://e/sub/p> <http://e/o> }"
+                   <http://e/sub/s> <http://e/sub/p> <http://e/sub/o> }"
         )
         .unwrap());
-        assert!(sparq_engine::parse_update_rec2013(&rewritten)
-            .unwrap()
-            .base_iri
-            .is_none());
+    }
+
+    #[test]
+    fn using_override_keeps_the_shared_base_and_empty_templates() {
+        let over = UsingOverride {
+            default: vec!["http://e/a/../g".into()],
+            named: vec![],
+        };
+        let text = "BASE <http://e/> INSERT {} WHERE { ?s ?p ?o } ; DELETE WHERE {}";
+        let rewritten = apply_update_dataset(text, &over).unwrap();
+        let expected = "BASE <http://e/>
+            INSERT {} USING <http://e/a/../g> WHERE { ?s ?p ?o } ;
+            INSERT {} USING <http://e/a/../g> WHERE {}";
+        assert_eq!(
+            sparq_engine::parse_update_rec2013(&rewritten).unwrap(),
+            sparq_engine::parse_update_rec2013(expected).unwrap()
+        );
     }
 
     #[test]

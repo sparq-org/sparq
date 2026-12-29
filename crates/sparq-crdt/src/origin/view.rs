@@ -120,7 +120,7 @@ impl QueryView {
             minted: HashSet::new(),
             budget,
         };
-        let (deletes, inserts) = evaluation.run(&request::parse(request)?)?;
+        let (deletes, inserts) = evaluation.run(request::parse(request)?)?;
         Ok(state.prepare(inserts, deletes))
     }
 }
@@ -138,25 +138,32 @@ struct Evaluation<'a, F> {
 }
 
 impl<F: FnMut(&EnvelopeId) -> Result<Option<Vec<u8>>, CrdtError>> Evaluation<'_, F> {
-    /// The net quads `operations` delete and insert. A quad in both sets is
+    /// The net quads `update` deletes and inserts. A quad in both sets is
     /// inserted last.
     fn run(
         mut self,
-        operations: &[spargebra::Update],
+        mut update: spargebra::Update,
     ) -> Result<(BTreeSet<CanonicalQuad>, BTreeSet<CanonicalQuad>), UpdateError> {
         let (mut deletes, mut inserts) = (BTreeSet::new(), BTreeSet::new());
         // What the operations so far lead to, once there is a next one to see it.
         let mut working: Option<Graph> = None;
-        for (done, operation) in operations.iter().enumerate() {
-            for iri in request::iris(operation)? {
+        let operations = std::mem::take(&mut update.operations);
+        let mut bases = std::mem::take(&mut update.operation_bases).into_iter();
+        let count = operations.len();
+        for (done, operation) in operations.into_iter().enumerate() {
+            for iri in request::iris(&operation)? {
                 self.check_reserved(&iri)?;
             }
+            if let Some(base) = bases.next() {
+                update.base_iri = base;
+            }
+            update.operations = vec![operation];
             let view = working.as_ref().unwrap_or(self.graph);
-            let effects = where_update_effects(view, operation, None, self.budget)
+            let effects = where_update_effects(view, &update, None, self.budget)
                 .map_err(UpdateError::Evaluation)?
                 .expect("each operation is one DELETE/INSERT WHERE");
             let (deleted, inserted) = self.concrete(effects)?;
-            if done + 1 < operations.len() {
+            if done + 1 < count {
                 let working = working.get_or_insert_with(|| self.graph.fork());
                 apply(working, &inserted, &deleted);
             }
