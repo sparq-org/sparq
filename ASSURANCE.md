@@ -201,7 +201,8 @@ and fuzzing are complemented by [Kani](https://model-checking.github.io/kani/) b
 checking: for *every* byte buffer up to a small bound, the format validators return cleanly and
 never panic or read out of bounds, plus pure id-encoding invariants. The harnesses live behind
 `#[cfg(kani)]` in [`crates/sparq-core/src/dict.rs`](crates/sparq-core/src/dict.rs) and
-[`crates/sparq-vectors/src/store.rs`](crates/sparq-vectors/src/store.rs); they deliberately
+[`crates/sparq-vectors/src/store.rs`](crates/sparq-vectors/src/store.rs) (its header-block
+parsers in `spqv_provenance.rs` and `fingerprint.rs`); they deliberately
 target the mmap-*free* seam that the real mmap path delegates to. The proofs leave
 out error formatting and replace the standard library's UTF-8 check and the two vector-file
 header-block parsers with stubs that return any verdict; each of those parsers has its own proof.
