@@ -87,7 +87,7 @@ only added packages or edited first-party records, and a crate whose resolved de
 it moved counts as changed. An external package that differs in any of those, or is *gone*, is
 attributable to no crate and takes the whole set, and so does a lock the planner cannot
 parse. A lock-only diff that only adds packages or renumbers a first-party record therefore runs **nothing** in the gate:
-what `cargo --locked` would reject is caught by the push to `main`.
+what `cargo --locked` would reject is caught on `main` after the merge.
 
 Those crates are listed **whole** rather than by their auth modules because a module list
 is only as right as the last person to read all of them, and a *new* file in one would
@@ -280,7 +280,7 @@ receipt verifier tests, `js`'s ZK package tests for a change to those packages, 
 each entry and fails if any other workflow gains one.) Every other informational suite runs after
 merges to `main` and on `workflow_dispatch`, so an author can run one on a branch before
 merging: `gui`, the rest of `js`, `python`, the site suites, `windows-store`, `lws-conformance`,
-`vectors-aarch64`, `xpath-differential`, `notation3tests`, `docs`, `vc-api-interop`, the Lean
+`lws-flip-drill`, `vectors-aarch64`, `xpath-differential`, `notation3tests`, `docs`, `vc-api-interop`, the Lean
 and native-composition lanes, the deploy lints and the proving jobs. None of them is required,
 so none can shadow `ci-fast`.
 

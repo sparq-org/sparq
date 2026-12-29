@@ -104,6 +104,7 @@ SUITES = (
     "site-visual.yml",
     "windows-store.yml",
     "lws-conformance.yml",
+    "lws-flip-drill.yml",
     "vectors-aarch64.yml",
     "xpath-differential.yml",
     "notation3tests.yml",

@@ -244,6 +244,17 @@ paths = [
 ]
 
 [[suite]]
+workflow = "lws-flip-drill.yml"
+hours = 3
+paths = [
+  "crates/sparq-lws-core/**",
+  "crates/sparq-lws-blob-fs/**",
+  "crates/sparq-lws-blob-key/**",
+  "crates/sparq-core/src/**",
+  ".github/workflows/lws-flip-drill.yml",
+]
+
+[[suite]]
 workflow = "vectors-aarch64.yml"
 hours = 3
 paths = [
