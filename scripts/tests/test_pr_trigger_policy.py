@@ -83,7 +83,7 @@ BESIDES_THE_RELEASE_SUITES = frozenset({
 DAILY_CHECKS = dict.fromkeys((
     "asan.yml", "ci.yml", "datalog-souffle.yml", "differential.yml", "differential-update.yml",
     "feature-matrix.yml", "formal-verification.yml", "fuzz.yml", "kani.yml", "metamorph.yml",
-    "nightly-full-sweep.yml", "shacl-diff-fuzz.yml"), 24) | {"mutants.yml": 672}
+    "miri.yml", "nightly-full-sweep.yml", "shacl-diff-fuzz.yml"), 24) | {"mutants.yml": 672}
 # What a daily check reads although no step names it: the build setup, for each that lists paths,
 # and the data of its tests.
 BUILD_SETUP = frozenset({
@@ -127,7 +127,6 @@ KEEPS_A_SCHEDULE = {
     "notation3tests.yml": "the suite it runs is the newest commit of another repository",
     "codeql.yml": "operationally disabled, as above; else GitHub's newest queries",
     "dependency-monitoring.yml": "new advisories and unmaintained dependencies",
-    "miri.yml": "moves to ci/post-merge.toml with the change of how it is split",
     "post-merge.yml": "the clock of the suites in ci/post-merge.toml",
     "scorecard.yml": "the repository's settings on GitHub, and the scorer's own rules",
     "slsa-builder-pin-review.yml": "newer releases of the pinned builder",
@@ -738,13 +737,13 @@ class RunnerLanes(unittest.TestCase):
              lambda docs: regroup(rows(docs), r"strategy\.job-index", "github.ref")),
             ("waits for its own jobs", lambda docs: docs["gui.yml"].update(concurrency=a_lane)),
             ("no workflow-level group", lambda docs: docs["gui.yml"].pop("concurrency")),
-            ("miri.yml", lambda docs: docs["miri.yml"].update({"on": {"push": None}})),
-            ("miri.yml", lambda docs: docs["miri.yml"].update(
+            ("slsa-builder-pin-review.yml", lambda docs: docs["slsa-builder-pin-review.yml"].update({"on": {"push": None}})),
+            ("slsa-builder-pin-review.yml", lambda docs: docs["slsa-builder-pin-review.yml"].update(
                 {"on": {"push": {"branches": "main"}}})),
-            ("miri.yml", lambda docs: docs["miri.yml"].update(
+            ("slsa-builder-pin-review.yml", lambda docs: docs["slsa-builder-pin-review.yml"].update(
                 {"on": {"workflow_run": {"workflows": "js"}}})),
             # Started by the end of a workflow that itself starts when a suite ends.
-            ("miri.yml", lambda docs: docs["miri.yml"].update(
+            ("slsa-builder-pin-review.yml", lambda docs: docs["slsa-builder-pin-review.yml"].update(
                 {"on": {"workflow_run": {"workflows": ["nightly-alerts"]}}})),
             ("ci-main.yml:ninth: no lane",
              lambda docs: docs["ci-main.yml"]["jobs"].update(ninth={"steps": []})),
