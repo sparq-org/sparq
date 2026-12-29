@@ -69,14 +69,18 @@ fn compiled_findings_conform_zero_violations() {
 }
 
 /// (2) Round-trip equivalence: the compiled tier carries EXACTLY the same triples as
-/// the frozen hand-authored tier it replaces. This is the "compile reconstructs the
+/// the frozen hand-authored tier it replaces, but for the quality measurements, which the
+/// compiler derives from each `pkg:confidence` (`ingest_shacl` checks those). This is the "compile reconstructs the
 /// hand-authored facts" property — the deterministic compiler neither dropped nor
 /// invented a triple. (Comparison is over the canonical triple SET, so any cosmetic
 /// re-ordering / re-formatting the compiler does is irrelevant; only the RDF content
 /// is compared.)
 #[test]
 fn compiled_findings_match_handauthored_triple_for_triple() {
-    let compiled = triple_set(PKG_FINDINGS);
+    let compiled: BTreeSet<String> = triple_set(PKG_FINDINGS)
+        .into_iter()
+        .filter(|t| !t.contains("<http://www.w3.org/ns/dqv#"))
+        .collect();
     let handauthored = triple_set(FIXTURE_HANDAUTHORED);
 
     let missing: Vec<_> = handauthored.difference(&compiled).cloned().collect();
