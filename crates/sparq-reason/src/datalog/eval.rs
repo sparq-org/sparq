@@ -144,7 +144,7 @@ pub(super) fn lower(
                 .iter()
                 .map(|a| a.t.map(|t| term(&mut syms, t)))
                 .collect();
-            steps.push(Step::NotExists(NotGroup::new(atoms, &bound)));
+            steps.push(Step::NotExists(NotGroup::split(atoms, &bound)));
         }
         for f in &r.filters {
             steps.push(Step::Filter {

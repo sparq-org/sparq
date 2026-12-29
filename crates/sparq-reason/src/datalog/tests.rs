@@ -2402,12 +2402,12 @@ fn negation_projects_before_multiplying_witnesses() {
         ("[?a, ex:q, ?b]", 1),
         ("[?x, ex:q, ?b]", n),
         ("[?y, ex:s, ?b]", 1),
-        ("[?x, ex:q, ?b], [?c, ex:q, ?d]", 2 * n),
+        ("[?x, ex:q, ?b], [?c, ex:q, ?d]", n + 1),
         // Start at the bound end of the chain.
         ("[?b, ex:t, ?a], [?x, ex:q, ?b]", 2 * n),
         ("[?y, ex:s, ?a], [?a, ex:t, ?b], [?y, ex:s, ?c]", 3),
-        // A disconnected component and a connected chain through a hub.
-        ("[?x, ex:q, ?z], [?b, ex:q, ?c], [?c, ex:t, ?e]", 3 * n),
+        // An independent part is searched once. The chain runs through a hub.
+        ("[?x, ex:q, ?z], [?b, ex:q, ?c], [?c, ex:t, ?e]", n + 2),
         ("[?x, ex:p, ?h], [?b, ex:p, ?h], [?b, ex:q, ?e]", 3 * n),
     ] {
         let src = format!("{P}[?x, ex:r, ?x] :- [?x, ex:p, ?y], NOT {{ {group} }} .");
@@ -2418,6 +2418,37 @@ fn negation_projects_before_multiplying_witnesses() {
         assert_eq!(closure, facts, "{group}");
         assert_eq!(CANDIDATES.get(), visits, "{group}");
         assert_eq!(JOINED_ROWS.get(), n, "only the positive join for {group}");
+    }
+}
+
+#[test]
+fn negation_stops_at_an_atom_without_a_match() {
+    use crate::n3::kernel::CANDIDATES;
+    let mut d = Dict::new();
+    let [p, q, s, flag, cfg, off, hub] =
+        ["p", "q", "s", "flag", "cfg", "off", "hub"].map(|v| iri(&mut d, v));
+    let mut facts = vec![[cfg, flag, off]];
+    let n = 64;
+    for i in 0..n {
+        let [x, y, b] = ["x", "y", "b"].map(|v| iri(&mut d, &format!("{v}{i}")));
+        facts.extend([[x, p, y], [x, q, hub], [b, s, hub]]);
+    }
+    // Two rounds, because a rule with NOT reads the full store in each.
+    for (group, visits) in [
+        // The failed guard is looked up once, before the other part.
+        ("[ex:cfg, ex:flag, ex:on], [?x, ex:q, ?h], [?b, ex:s, ?h]", 0),
+        // A part that finds its witness is not searched again.
+        ("[?a, ex:flag, ?c], [ex:cfg, ex:flag, ex:on], [?x, ex:q, ?h]", 2),
+        // No fact has the predicate, wherever its atom stands.
+        ("[?x, ex:q, ?h], [?b, ex:s, ?h], [?c, ex:none, ?h]", 0),
+        ("[?x, ex:q, ?h], [?b, ex:s, ?h], [?c, ex:none, ?e]", 0),
+    ] {
+        let src = format!("{P}[?x, ex:r, ?x] :- [?x, ex:p, ?y], NOT {{ {group} }} .");
+        let program = parse_program(&mut d, &src).unwrap();
+        CANDIDATES.set(0);
+        let closure = eval(&mut d, &facts, &program).unwrap();
+        assert_eq!(closure.len(), facts.len() + n, "{group}");
+        assert_eq!(CANDIDATES.get(), visits, "{group}");
     }
 }
 

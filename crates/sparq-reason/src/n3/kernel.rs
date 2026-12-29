@@ -147,12 +147,45 @@ pub(crate) struct NotGroup {
 
 #[cfg(feature = "datalog")]
 impl NotGroup {
-    pub(crate) fn new(mut atoms: Vec<[CTerm; 3]>, outer: &FxHashSet<u32>) -> Self {
+    /// Atoms that share no local variable are independent, so each part is
+    /// searched on its own, in the order of its first atom.
+    pub(crate) fn split(atoms: Vec<[CTerm; 3]>, outer: &FxHashSet<u32>) -> Vec<Self> {
+        let mut parts: Vec<(FxHashSet<u32>, Vec<(usize, [CTerm; 3])>)> = Vec::new();
+        for (i, a) in atoms.into_iter().enumerate() {
+            let mut vars: FxHashSet<u32> = a
+                .iter()
+                .filter_map(|t| match t {
+                    CTerm::Var(v) if !outer.contains(v) => Some(*v),
+                    _ => None,
+                })
+                .collect();
+            let mut merged = vec![(i, a)];
+            let mut k = 0;
+            while k < parts.len() {
+                if parts[k].0.is_disjoint(&vars) {
+                    k += 1;
+                } else {
+                    let (v, m) = parts.remove(k);
+                    vars.extend(v);
+                    merged.extend(m);
+                }
+            }
+            merged.sort_by_key(|m| m.0);
+            parts.push((vars, merged));
+        }
+        parts.sort_by_key(|p| p.1[0].0);
+        parts
+            .into_iter()
+            .map(|p| Self::new(p.1.into_iter().map(|m| m.1).collect(), outer))
+            .collect()
+    }
+
+    fn new(mut atoms: Vec<[CTerm; 3]>, outer: &FxHashSet<u32>) -> Self {
         let mut bound = outer.clone();
         let mut pats = Vec::with_capacity(atoms.len());
         let mut keys = FxHashSet::default();
         while !atoms.is_empty() {
-            // Follow a bound variable before starting a disconnected component.
+            // Follow a bound variable where there is one.
             let next = atoms
                 .iter()
                 .position(|a| {
@@ -175,8 +208,8 @@ impl NotGroup {
     }
 
     fn witness(&self, store: &FactStore, syms: &[Id], mut row: Row) -> bool {
-        // One cursor per atom. No relation of partial witnesses, even for
-        // a disconnected group, and no call stack proportional to its depth.
+        // One cursor per atom. No relation of partial witnesses, and no call
+        // stack proportional to the depth.
         let mut path = Vec::with_capacity(self.pats.len());
         let mut depth = 0;
         while let Some(pat) = self.pats.get(depth) {
@@ -214,7 +247,7 @@ pub(crate) enum Step {
     #[cfg(feature = "rif-core")]
     Builtin(Box<TermStep>),
     #[cfg(feature = "datalog")]
-    NotExists(NotGroup),
+    NotExists(Vec<NotGroup>),
     #[cfg(feature = "compiled-rules")]
     /// Store-scoped negation. Project the inner matches back onto their
     /// outer rows by discarding bindings local to this group.
@@ -901,13 +934,22 @@ impl<'a> Kernel<'a> {
     }
 
     #[cfg(feature = "datalog")]
-    fn not_exists(&self, mut rows: Vec<Row>, group: &NotGroup, store: &FactStore) -> Vec<Row> {
-        let mut seen = FxHashMap::default();
+    fn not_exists(&self, mut rows: Vec<Row>, parts: &[NotGroup], store: &FactStore) -> Vec<Row> {
+        // An empty relation settles the group for every row.
+        let empty = |pat: &PatternStep| {
+            pat.consts[1].is_some_and(|p| store.bucket(self.syms[p as usize]).is_empty())
+        };
+        if parts.iter().flat_map(|part| &part.pats).any(empty) {
+            return rows;
+        }
+        let mut seen: Vec<FxHashMap<Row, bool>> = vec![FxHashMap::default(); parts.len()];
         rows.retain(|row| {
-            let key: Row = group.outer.iter().map(|&v| row[v]).collect();
-            !*seen
-                .entry(key)
-                .or_insert_with(|| group.witness(store, self.syms, row.clone()))
+            !parts.iter().zip(&mut seen).all(|(group, seen)| {
+                let key: Row = group.outer.iter().map(|&v| row[v]).collect();
+                *seen
+                    .entry(key)
+                    .or_insert_with(|| group.witness(store, self.syms, row.clone()))
+            })
         });
         rows
     }
