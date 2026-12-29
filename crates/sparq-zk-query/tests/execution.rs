@@ -73,7 +73,6 @@ fn check_repeated_scan(query: &str, diagnostic: &str) {
         diagnostic,
     );
     fixture_support::assert_result_refused(&driver, &trace, |changed| render(changed, [7; 32]));
-    fixture_support::assert_digest_refused(&driver, &input, &render(&trace, [8; 32]));
 }
 
 #[test]
@@ -225,15 +224,14 @@ fn generated_program_executes_trace_and_refuses_changed_rows_and_results() {
         .unwrap();
     let input = prover_toml(&plan, &data, &FixtureEncoder, &trace, [7; 32], [3; 32]).unwrap();
     driver.execute(&input, "honest").unwrap();
+    // Proof verification alone binds the request digest here.
     for name in [
-        "request_digest",
         "input_commitment",
         "signature_mode",
         "bounds",
         "parameters",
         "indices",
         "result",
-        "statement_binding",
         "presentation_salt",
     ] {
         let altered = input
@@ -521,13 +519,6 @@ fn seeded_engine_interpreter_and_circuit_differential() {
                     );
                 }
             }
-            // A fixed binding also controls a changed request on every generated shape.
-            let changed = input.replace("request_digest = [7,", "request_digest = [8,");
-            assert_ne!(input, changed);
-            assert!(
-                driver.execute(&changed, "altered_request").is_err(),
-                "seed={seed}, {query}"
-            );
         }
     }
     support::complete(gate);
@@ -744,7 +735,6 @@ fn folded_arithmetic_executes_with_bound_tables_results_and_digest() {
             "operator length",
         );
         fixture_support::assert_result_refused(&driver, &trace, |t| render(t, [7; 32]));
-        fixture_support::assert_digest_refused(&driver, &input, &render(&trace, [8; 32]));
     }
     support::complete(gate);
 }
@@ -830,6 +820,5 @@ fn term_test_on_four_full_credentials_releases_sixty_four_rows() {
     let input = render(&trace, [7; 32]);
     driver.execute(&input, "full_term_test").unwrap();
     fixture_support::assert_result_refused(&driver, &trace, |t| render(t, [7; 32]));
-    fixture_support::assert_digest_refused(&driver, &input, &render(&trace, [8; 32]));
     support::complete(gate);
 }

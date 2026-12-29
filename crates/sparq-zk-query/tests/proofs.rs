@@ -2445,11 +2445,6 @@ fn check_native_release(query: &str) {
         .with_crs_path(&crs);
     let digest = request.digest();
     let trace = evaluate(digest);
-    fixture_support::assert_digest_refused(
-        &prover,
-        &render(&trace, digest),
-        &render(&evaluate([8; 32]), [8; 32]),
-    );
     let mut changed = trace.clone();
     changed.tables[0].rows.pop().unwrap();
     fixture_support::assert_execution_refused(
@@ -2829,7 +2824,6 @@ fn issuer_policies_verify_bound_slots_before_consuming_the_challenge() {
             "scan completeness or capacity",
         );
         fixture_support::assert_result_refused(&driver, &trace, |changed| render(changed, digest));
-        fixture_support::assert_digest_refused(&driver, &input, &render(&trace, [8; 32]));
         let presentation = prove(&holder).unwrap();
         let verifier = stored.with_issuer_evidence(&content).unwrap();
         let store = Store::default();

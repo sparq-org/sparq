@@ -31,7 +31,6 @@ fn main(
     revealed_keys: pub [Field; 1],
     revealed_methods: pub [Field; 1],
     revealed_issuers: pub [Field; 1],
-    statement_binding: pub Field,
     credential_0: [core::ops_core_profile::QuadOpening; 4],
     credential_proof_0: core::ops_core_suite::BoundedCredentialProof<4>,
     counts: [u32; 1],
@@ -62,7 +61,6 @@ fn main(
     ops_core::project(t0, [1], t1);
     ops_core::check_bound(t1, bounds[2]);
     ops_core::ask(t1, result);
-    let envelope = ops_core_statement::envelope_words(issuer_root, issuer_depth, holder_required, holder_issuers_present, holder_issuer_count, holder_issuers, status_required, allow_missing_status, snapshot_root, snapshot_depth, validity_required, now, freshness_required, earliest_created);
-    ops_core_statement::bind_ask_authenticated_modes(envelope, credential_quad_bounds, request_digest, input_commitment, signature_mode, bounds, parameters, indices, result, result_digest, revealed_count, revealed_messages, revealed_keys, revealed_methods, revealed_issuers, statement_binding);
+    ops_core_statement::check_policy(holder_required, holder_issuers_present, holder_issuer_count, holder_issuers, status_required, allow_missing_status, snapshot_root, snapshot_depth, validity_required, now, freshness_required, earliest_created);
 }
 

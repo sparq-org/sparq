@@ -271,11 +271,6 @@ fn w3c_rdfc_opening_and_query_controls() {
     altered.result = ResultValue::Ask(false);
     reject(render(&data, &altered), "result", "ASK result");
     reject(
-        input.replace("request_digest = [7,", "request_digest = [8,"),
-        "digest",
-        "statement binding",
-    );
-    reject(
         input.replace("document = [60,", "document = [59,"),
         "document",
         "RDFC token",

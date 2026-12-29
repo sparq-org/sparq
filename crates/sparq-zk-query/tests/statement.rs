@@ -37,7 +37,9 @@ fn public_reconstruction_is_derived_from_the_plan_and_checks_result_shape() {
     let changed = layout
         .reconstruct(&plan, &altered, &FixtureEncoder)
         .unwrap();
-    assert_ne!(words.last(), changed.last());
+    assert_ne!(words[0], changed[0]);
+    assert_eq!(words[1..], changed[1..]);
+    assert_eq!(words.len(), 78);
     let mut altered = statement.clone();
     altered.signature_mode = 1;
     assert!(layout
@@ -198,7 +200,7 @@ fn envelope_policy_has_canonical_optional_values_and_binds_wide_times() {
     let after = layout
         .reconstruct_authenticated_with_envelope(&plan, &statement, &policy)
         .unwrap();
-    assert_ne!(before.last(), after.last());
+    assert_ne!(before[110 + 14], after[110 + 14]);
 }
 
 #[test]
@@ -326,7 +328,7 @@ fn revealed_inputs_verify_signatures_and_reconstruct_ordered_padded_words() {
     let term = |s: &str| issuer_encoding(&iri(s)).unwrap();
     // The count, then the message, key, method and issuer blocks.
     assert_eq!(
-        &words[words.len() - 10..words.len() - 1],
+        &words[words.len() - 9..],
         &[
             number(1),
             item.message,
@@ -349,7 +351,7 @@ fn revealed_inputs_verify_signatures_and_reconstruct_ordered_padded_words() {
         .reconstruct_revealed(&plan, &statement, &envelope, &ordered)
         .unwrap();
     assert_eq!(
-        &words[words.len() - 10..words.len() - 1],
+        &words[words.len() - 9..],
         &[
             number(2),
             item.message,
@@ -369,18 +371,9 @@ fn revealed_inputs_verify_signatures_and_reconstruct_ordered_padded_words() {
     let exchanged = layout
         .reconstruct_revealed(&plan, &statement, &envelope, &verify(&exchanged).unwrap())
         .unwrap();
-    assert_eq!(words[..words.len() - 5], exchanged[..words.len() - 5]);
-    assert_ne!(words.last(), exchanged.last());
-    assert_ne!(
-        layout
-            .reconstruct_revealed(&plan, &statement, &envelope, &ordered)
-            .unwrap()
-            .last(),
-        layout
-            .reconstruct_revealed(&plan, &statement, &envelope, &reversed)
-            .unwrap()
-            .last()
-    );
+    assert_eq!(words[..words.len() - 4], exchanged[..words.len() - 4]);
+    assert_ne!(words[words.len() - 4..], exchanged[words.len() - 4..]);
+    assert_ne!(words, layout.reconstruct_revealed(&plan, &statement, &envelope, &reversed).unwrap());
     // Exact repeats can be refused before proof verification, even across a gap.
     let repeated = RevealedSignature {
         identifiers: identifiers("urn:method:c"),
@@ -428,7 +421,7 @@ fn revealed_inputs_verify_signatures_and_reconstruct_ordered_padded_words() {
     let hidden = layout
         .reconstruct_authenticated_with_envelope(&plan, &statement, &envelope)
         .unwrap();
-    assert_eq!(&hidden[hidden.len() - 10..hidden.len() - 1], &[[0; 32]; 9]);
+    assert_eq!(&hidden[hidden.len() - 9..], &[[0; 32]; 9]);
 }
 
 #[test]
@@ -466,7 +459,7 @@ fn authenticated_layout_refuses_a_policy_for_different_compiled_consumers() {
         .is_ok());
 }
 
-/// The revealed statement that `ops_core_statement.nr` pins as well: two
+/// A revealed statement with two
 /// records under one key for two issuers, and the result digest of an answer.
 fn revealed_vector(query: &str, answer: &sparq_zk_query::answer::Answer) -> Vec<[u8; 32]> {
     use sparq_zk::{field::field_to_be_bytes_32, field::Fr, sig};
@@ -510,14 +503,11 @@ fn revealed_vector(query: &str, answer: &sparq_zk_query::answer::Answer) -> Vec<
 }
 
 #[test]
-fn revealed_statement_vector_matches_the_circuit_library() {
+fn revealed_statement_places_digest_between_answer_and_policy() {
     use sha2::{Digest, Sha256};
-    use sparq_zk_query::{answer::Answer, statement::hex};
+    use sparq_zk_query::answer::Answer;
     let words = revealed_vector("ASK {}", &Answer::Ask(true));
-    assert_eq!(
-        hex(*words.last().unwrap()),
-        "0x095903ef2fbf1d7496409fb1da3b6492b702ce1bd502163fd9193544016ddb7e"
-    );
+    assert_eq!(words.len(), 110 + 17 + 2 + 9);
     // The digest bytes follow the answer word and precede the policy words.
     let digest: Vec<u8> = words[78..110].iter().map(|w| w[31]).collect();
     assert_eq!(

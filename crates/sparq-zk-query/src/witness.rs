@@ -61,8 +61,7 @@ fn prover_toml_with_scan_dataset(
         result: trace.witness_result(plan)?,
         result_digest: [0; 32],
     };
-    let words = crate::statement::Layout::new(plan).reconstruct(plan, &statement, encoder)?;
-    let statement_binding = words.last().expect("statement binding");
+    crate::statement::Layout::new(plan).reconstruct(plan, &statement, encoder)?;
     let mut out = String::new();
     writeln!(
         out,
@@ -71,7 +70,6 @@ fn prover_toml_with_scan_dataset(
     )
     .unwrap();
     writeln!(out, "signature_mode = 0").unwrap();
-    writeln!(out, "statement_binding = {}", field(*statement_binding)).unwrap();
     writeln!(
         out,
         "presentation_salt = {}",
@@ -749,7 +747,7 @@ fn render_slots(
         result: trace.witness_result(plan)?,
         result_digest: trace.result_digest,
     };
-    let words = crate::statement::Layout::new(plan)
+    crate::statement::Layout::new(plan)
         .reconstruct_authenticated_mode(plan, &statement, envelope, revealed)?;
     let cap = plan.capacity();
     let capacities = plan.credential_quad_capacities();
@@ -785,8 +783,6 @@ fn render_slots(
             .unwrap();
         } else if line.starts_with("signature_mode = ") {
             writeln!(out, "signature_mode = {}", statement.signature_mode).unwrap();
-        } else if line.starts_with("statement_binding = ") {
-            writeln!(out, "statement_binding = {}", field(*words.last().unwrap())).unwrap();
         } else {
             writeln!(out, "{line}").unwrap();
         }

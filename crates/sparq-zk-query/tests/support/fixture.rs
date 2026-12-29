@@ -260,7 +260,6 @@ pub fn assert_filter_controls(
         "operator length",
     );
     assert_result_refused(prover, trace, |changed| render(changed, 7));
-    assert_digest_refused(prover, honest, &render(trace, 8));
 }
 
 #[allow(dead_code)]
@@ -323,23 +322,6 @@ pub fn assert_result_refused(
     // Rebind the new public answer, leaving every operator table unchanged.
     let input = render(&changed);
     assert_execution_refused(prover, &input, "altered_result", diagnostic);
-}
-
-#[allow(dead_code)]
-pub fn assert_digest_refused(
-    prover: &sparq_zk_compose::driver::ProgramProver,
-    input: &str,
-    alternate: &str,
-) {
-    fn binding(toml: &str) -> &str {
-        toml.lines()
-            .find(|line| line.starts_with("statement_binding = "))
-            .unwrap()
-    }
-    assert_ne!(binding(input), binding(alternate));
-    // Keep the alternate request's derived graph names and reuse the original binding.
-    let changed = alternate.replacen(binding(alternate), binding(input), 1);
-    assert_execution_refused(prover, &changed, "altered_digest", "statement binding");
 }
 
 #[allow(dead_code)]

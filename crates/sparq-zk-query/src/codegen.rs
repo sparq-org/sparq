@@ -648,37 +648,15 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             writeln!(source, "    ops_core::select(t{result}, {labels}result);").unwrap()
         }
     }
-    let binder = match plan.form {
-        ResultForm::Ask => "bind_ask",
-        ResultForm::Select | ResultForm::Construct => "bind_select",
-    };
-    let binder = if authenticated {
-        format!("{binder}_authenticated_modes")
-    } else {
-        binder.to_owned()
-    };
     if authenticated {
         writeln!(
             source,
-            "    let envelope = ops_core_statement::envelope_words({});",
-            crate::statement::Layout::envelope_arguments()
+            "    ops_core_statement::check_policy({});",
+            crate::statement::Layout::policy_arguments()
         )
         .unwrap();
     }
-    let issuer_argument = if authenticated {
-        "envelope, credential_quad_bounds, "
-    } else {
-        ""
-    };
-    let revealed_argument = if authenticated {
-        format!(
-            "result_digest, {}, ",
-            crate::statement::Layout::revealed_arguments()
-        )
-    } else {
-        String::new()
-    };
-    writeln!(source, "    ops_core_statement::{binder}({issuer_argument}request_digest, input_commitment, signature_mode, bounds, parameters, indices, result, {revealed_argument}statement_binding);\n}}\n").unwrap();
+    source.push_str("}\n\n");
     let mut program = String::from(
         "// Research query program; the selected library entry point defines its credential contract.\n\
          use core::table::{TermCell, Table};\n\

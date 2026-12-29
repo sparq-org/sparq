@@ -22,7 +22,6 @@ pub(crate) const REVEALED_BLOCKS: [&str; 4] = [
     "revealed_methods",
     "revealed_issuers",
 ];
-const STATEMENT_DOMAIN: u64 = 0x4e5153544d5431;
 const CREDENTIAL_DOMAIN: u64 = 0x4e5143454c4c31;
 const DATASET_DOMAIN: &[u8; 16] = b"NQ/SUPPLIED/V1\0\0";
 
@@ -316,12 +315,10 @@ impl Layout {
                     }
                 },
             ),
-            ("statement_binding", Abi::Field),
         ]
     }
     fn groups_authenticated(&self) -> Vec<(&'static str, Abi)> {
         let mut groups = self.groups();
-        let binding = groups.pop().expect("statement binding");
         groups.push(("result_digest", Abi::array(Abi::UInt(8), 32)));
         groups.extend(Self::envelope_groups());
         groups.push((
@@ -330,7 +327,6 @@ impl Layout {
         ));
         groups.push(("revealed_count", Abi::UInt(32)));
         groups.extend(REVEALED_BLOCKS.map(|name| (name, Abi::array(Abi::Field, self.credentials))));
-        groups.push(binding);
         groups
     }
     fn envelope_groups() -> Vec<(&'static str, Abi)> {
@@ -351,9 +347,11 @@ impl Layout {
             ("earliest_created", Abi::UInt(64)),
         ]
     }
-    pub(crate) fn envelope_arguments() -> String {
+    /// The policy words of the optional checks, as call arguments.
+    pub(crate) fn policy_arguments() -> String {
         Self::envelope_groups()
             .iter()
+            .filter(|(name, _)| !matches!(*name, "issuer_root" | "issuer_depth"))
             .map(|(name, _)| *name)
             .collect::<Vec<_>>()
             .join(", ")
@@ -425,7 +423,6 @@ impl Layout {
         };
         words.push(number(u64::from(count)));
         words.extend(blocks.into_iter().flatten());
-        words.push(binding(&words)?);
         Ok(words)
     }
     pub fn audit_authenticated_artifact(&self, artifact: &serde_json::Value) -> Result<(), Error> {
@@ -448,9 +445,7 @@ impl Layout {
         if statement.result_digest != [0; 32] {
             return Err(Error::Invalid("supplied-cell result digest".into()));
         }
-        let mut words = self.reconstruct_words(plan, statement, encoder, 0)?;
-        words.push(binding(&words)?);
-        Ok(words)
+        self.reconstruct_words(plan, statement, encoder, 0)
     }
     fn reconstruct_words(
         &self,
@@ -622,13 +617,6 @@ pub(crate) fn cell_words(c: Cell) -> [Word; 8] {
 }
 fn absorb(state: Fr, word: Word) -> Result<Fr, Error> {
     Ok(poseidon2::hash(&[state, field(word)?]))
-}
-pub fn binding(words: &[Word]) -> Result<Word, Error> {
-    let mut state = Fr::from(STATEMENT_DOMAIN);
-    for &word in words {
-        state = absorb(state, word)?;
-    }
-    Ok(field_to_be_bytes_32(&state))
 }
 
 /// Salted commitment for the draft supplied-cell opening. The suite lane
@@ -803,33 +791,14 @@ mod literal_tests {
         let source = include_str!("../../../zk/noir-query/core/src/ops_core_statement.nr");
         let declarations: Vec<_> = source
             .lines()
-            // `VECTOR_` constants are the expected words of the Noir tests.
-            .filter(|line| line.starts_with("global ") && !line.starts_with("global VECTOR_"))
+            .filter(|line| line.starts_with("global "))
             .collect();
-        assert_eq!(declarations.len(), 4);
-        for (name, domain, bytes) in [
-            ("STATEMENT_DOMAIN", STATEMENT_DOMAIN, *b"\0NQSTMT1"),
-            ("CREDENTIAL_DOMAIN", CREDENTIAL_DOMAIN, *b"\0NQCELL1"),
-        ] {
-            assert_eq!(domain, u64::from_be_bytes(bytes));
-            let declaration = declarations
-                .iter()
-                .find(|line| line.starts_with(&format!("global {name}:")))
-                .unwrap();
-            let literal = declaration.split_once('=').unwrap().1.trim();
-            assert_eq!(
-                u64::from_str_radix(
-                    literal
-                        .strip_suffix(';')
-                        .unwrap()
-                        .strip_prefix("0x")
-                        .unwrap(),
-                    16
-                )
-                .unwrap(),
-                domain
-            );
-        }
+        assert_eq!(declarations.len(), 3);
+        assert_eq!(CREDENTIAL_DOMAIN, u64::from_be_bytes(*b"\0NQCELL1"));
+        assert_eq!(
+            noir_field(source, "global CREDENTIAL_DOMAIN: Field = "),
+            Fr::from(CREDENTIAL_DOMAIN)
+        );
         for (name, expected) in [
             ("DATASET_DOMAIN", DATASET_DOMAIN.as_slice()),
             (

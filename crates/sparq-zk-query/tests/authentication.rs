@@ -148,20 +148,8 @@ fn suite_program_checks_authentication_membership_keys_and_credential_limits() {
     assert!(driver
         .execute(&render(&changed), "omitted_signed_quad")
         .is_err());
-    let narrow = plan.clone().with_credential_quad_bounds(&[1]).unwrap();
-    let statement = Statement {
-        request_digest: [7; 32],
-        input_commitment: sparq_zk_query::credential::dataset_commitment(&data, [3; 32]).unwrap(),
-        signature_mode: 1,
-        result: trace.result.clone(),
-        result_digest: [0; 32],
-    };
-    let words = Layout::new(&narrow)
-        .reconstruct_authenticated(&narrow, &statement, authenticated::issuer_root())
-        .unwrap();
     let mut changed = parsed.clone();
     changed["credential_quad_bounds"] = json!([1]);
-    changed["statement_binding"] = json!(sparq_zk_query::statement::hex(*words.last().unwrap()));
     assert!(
         driver
             .execute(&render(&changed), "credential_limit_exceeded")
@@ -765,18 +753,7 @@ fn signed_key_witness(
     commitment.extend([3; 32]);
     commitment.extend(suite::field_bytes(message));
     let commitment: [u8; 32] = Sha256::digest(commitment).into();
-    let statement = Statement {
-        request_digest: [7; 32],
-        input_commitment: commitment,
-        signature_mode: 1,
-        result: trace.result,
-        result_digest: [0; 32],
-    };
-    let words = Layout::new(plan)
-        .reconstruct_authenticated(plan, &statement, authenticated::issuer_root())
-        .unwrap();
     changed["input_commitment"] = json!(commitment);
-    changed["statement_binding"] = json!(sparq_zk_query::statement::hex(*words.last().unwrap()));
     changed
 }
 
@@ -994,22 +971,20 @@ fn execute_issuer_ask(plan: &sparq_zk_query::plan::Plan, input: &str, check_cont
     let mut altered = honest.clone();
     altered["result"] = json!(!honest["result"].as_bool().unwrap());
     reject(&altered, "ask_result", "ASK result");
-    let mut altered = honest;
-    altered["request_digest"][0] = json!(8);
-    // The issuer scan checks the request-scoped graph name before the
-    // final statement check. Default graph queries reach the latter.
+    // A graph query derives its credential graph names from the request digest.
+    // No other gadget of these programs reads the digest. Proof verification
+    // binds it, see `every_public_word_is_bound_by_the_proof`.
     use sparq_zk_query::{plan::Operator, plan_closed::ClosedOperator};
-    let reason = if plan.nodes().iter().any(|node| {
+    if plan.nodes().iter().any(|node| {
         matches!(
             node.operator,
             Operator::Closed(ClosedOperator::GraphSeed { .. })
         )
     }) {
-        "operator rows"
-    } else {
-        "authenticated statement binding"
-    };
-    reject(&altered, "ask_request", reason);
+        let mut altered = honest;
+        altered["request_digest"][0] = json!(8);
+        reject(&altered, "ask_request", "operator rows");
+    }
 }
 
 fn arithmetic_witness(
@@ -1845,13 +1820,6 @@ fn revealed_messages_keys_and_count_are_public_and_bound_to_the_opening() {
     );
     driver.execute(&input, "revealed_honest").unwrap();
     let message = data[0].signed_message().unwrap();
-    let statement = Statement {
-        request_digest: [7; 32],
-        input_commitment: sparq_zk_query::credential::dataset_commitment(&data, [3; 32]).unwrap(),
-        signature_mode: 0,
-        result: trace.result,
-        result_digest: [0; 32],
-    };
     for (label, key, message) in [
         (
             "message",
@@ -1860,10 +1828,6 @@ fn revealed_messages_keys_and_count_are_public_and_bound_to_the_opening() {
         ),
         ("key", sig::SecretKey::from_seed(20), message),
     ] {
-        let evidence = admit(&[record(&key, &message, IDS[0].1)], &[member(IDS[0], &key)]);
-        let words = layout
-            .reconstruct_revealed(&plan, &statement, &envelope, &evidence)
-            .unwrap();
         let mut changed = parse(&input);
         if label == "message" {
             changed["revealed_messages"][0] = json!(sparq_zk::field::field_to_hex(&message));
@@ -1874,8 +1838,6 @@ fn revealed_messages_keys_and_count_are_public_and_bound_to_the_opening() {
                     .enc
             ));
         }
-        changed["statement_binding"] =
-            json!(sparq_zk_query::statement::hex(*words.last().unwrap()));
         assert!(
             driver
                 .execute(&render(&changed), "revealed_changed")
@@ -1884,17 +1846,8 @@ fn revealed_messages_keys_and_count_are_public_and_bound_to_the_opening() {
         );
     }
     // Keep the valid public message/key while changing only the evidence count.
-    let key = sig::SecretKey::from_seed(19);
-    let admitted = admit(&[record(&key, &message, IDS[0].1)], &[member(IDS[0], &key)]);
-    let mut words = layout
-        .reconstruct_revealed(&plan, &statement, &envelope, &admitted)
-        .unwrap();
-    let count_word = words.len() - 10;
-    words[count_word] = [0; 32];
-    let rebound = sparq_zk_query::statement::binding(&words[..words.len() - 1]).unwrap();
     let mut changed = parse(&input);
     changed["revealed_count"] = json!(0);
-    changed["statement_binding"] = json!(sparq_zk_query::statement::hex(rebound));
     assert!(
         driver
             .execute(&render(&changed), "revealed_changed_count")
@@ -1977,8 +1930,8 @@ fn revealed_messages_keys_and_count_are_public_and_bound_to_the_opening() {
             .reconstruct_revealed(&plan, &statement, &envelope, &admitted)
             .unwrap();
         let mut changed = parse(&input);
-        // The four blocks precede the binding, two slots each.
-        let blocks = &words[words.len() - 9..words.len() - 1];
+        // The four blocks end the statement, two slots each.
+        let blocks = &words[words.len() - 8..];
         for (name, block) in [
             "revealed_messages",
             "revealed_keys",
@@ -2000,8 +1953,6 @@ fn revealed_messages_keys_and_count_are_public_and_bound_to_the_opening() {
                 assert_ne!(blocks[6 + slot], own);
             }
         }
-        changed["statement_binding"] =
-            json!(sparq_zk_query::statement::hex(*words.last().unwrap()));
         let error = driver
             .execute(&render(&changed), "revealed_later_slot")
             .expect_err(label)
@@ -2202,7 +2153,7 @@ fn correlated_issuer_exists_executes_projection_and_optional_controls() {
         &format!("{claim}\n<urn:a> <urn:label> \"A\" .\n<urn:b> <urn:label> \"B\" ."),
         0,
     )];
-    let [digest, alternate_digest] = [[7; 32], [8; 32]];
+    let digest = [7; 32];
     let scan = format!("GRAPH <{VERIFIED_ISSUERS}> {{ ?g <{VERIFIED_ISSUER}> ?i }}");
     let optional =
         format!("GRAPH <{VERIFIED_ISSUERS}> {{ OPTIONAL {{ ?g <{VERIFIED_ISSUER}> ?i }} }}");
@@ -2298,8 +2249,7 @@ fn correlated_issuer_exists_executes_projection_and_optional_controls() {
             _ => (&plain, 4),
         };
         let graph = issuer_graph(&data[0].credential.document);
-        let [dataset, alternate_dataset] = [digest, alternate_digest]
-            .map(|digest| assemble_issuer_dataset(data, &policy.trust_members, digest).unwrap());
+        let dataset = assemble_issuer_dataset(data, &policy.trust_members, digest).unwrap();
         let bounds = Bounds {
             credentials: 1,
             quads_per_credential,
@@ -2374,13 +2324,6 @@ fn correlated_issuer_exists_executes_projection_and_optional_controls() {
             fixture_support::assert_result_refused(&driver, &trace, |changed| {
                 render(changed, digest)
             });
-
-            let alternate = evaluate_dataset(&plan, &alternate_dataset, &SuiteEncoder).unwrap();
-            fixture_support::assert_digest_refused(
-                &driver,
-                &input,
-                &render(&alternate, alternate_digest),
-            );
         }
     }
     support::complete(gate);
@@ -2561,14 +2504,6 @@ fn canonical_default_and_issuer_graphs_match_the_engine_and_bind_proof_inputs() 
             );
             let altered_request = render_trace(&trace, different_digest);
             reject(&altered_request, "rebound_graph_request", "operator rows");
-
-            let mut stale = parse(&input);
-            stale["statement_binding"] = parse(&altered_request)["statement_binding"].clone();
-            reject(
-                &render(&stale),
-                "stale_graph_request_binding",
-                "authenticated statement binding",
-            );
         }
         eprintln!("Issuer dataset controls passed for {query}");
     }
@@ -2727,24 +2662,9 @@ fn canonical_envelope_executes_complete_private_evidence_and_policy_controls() {
         .execute(&revealed_input, "canonical_revealed")
         .unwrap();
     let honest = parse(&revealed_input);
-    let statement = Statement {
-        request_digest: digest,
-        input_commitment: sparq_zk_query::credential::dataset_commitment(&data, [3; 32]).unwrap(),
-        signature_mode: 0,
-        result: trace.result.clone(),
-        result_digest: [0; 32],
-    };
-    let envelope = envelope_policy::derive(&policy).unwrap().into();
     let reject = |tag,
-                  mut changed: serde_json::Map<String, Value>,
-                  statement: &Statement,
-                  envelope: &EnvelopeInputs,
+                  changed: serde_json::Map<String, Value>,
                   diagnostic| {
-        let words = Layout::new(&plan)
-            .reconstruct_revealed(&plan, statement, envelope, &revealed)
-            .unwrap();
-        changed["statement_binding"] =
-            json!(sparq_zk_query::statement::hex(*words.last().unwrap()));
         let error = driver.execute(&render(&changed), tag).expect_err(tag);
         assert!(
             error
@@ -2758,38 +2678,26 @@ fn canonical_envelope_executes_complete_private_evidence_and_policy_controls() {
     reject(
         "revealed_table",
         changed,
-        &statement,
-        &envelope,
         "scan completeness or capacity",
     );
 
     let mut changed = honest.clone();
     changed["result"] = json!(false);
-    let wrong_result = Statement {
-        result: sparq_zk_query::interp::ResultValue::Ask(false),
-        ..statement.clone()
-    };
     reject(
         "revealed_result",
         changed,
-        &wrong_result,
-        &envelope,
         "ASK result",
     );
 
     let mut changed = honest.clone();
-    let mut wrong_request = statement.clone();
-    wrong_request.request_digest[0] = 8;
-    changed["request_digest"] = json!(wrong_request.request_digest);
+    changed["request_digest"][0] = json!(8);
     reject(
         "revealed_request",
         changed,
-        &wrong_request,
-        &envelope,
         "challenge reduction not bound to its preimage",
     );
 
-    // Change only the public policy root and its binding. The signed opening and
+    // Change only the public policy root. The signed opening and
     // genuine disclosure still agree, so this isolates the circuit's membership check.
     let mut excluding_policy = policy.clone();
     excluding_policy.trust_members[0].key = sig::SecretKey::from_seed(20).public_key();
@@ -2802,8 +2710,6 @@ fn canonical_envelope_executes_complete_private_evidence_and_policy_controls() {
     reject(
         "revealed_issuer_root",
         changed,
-        &statement,
-        &excluding_envelope,
         "issuer authorization set",
     );
     let quads = oxttl::NQuadsParser::new()

@@ -7,7 +7,7 @@ mod fixtures;
 mod support;
 
 use fixtures::{
-    assert_digest_refused, assert_engine, assert_execution_refused, assert_result_refused, dataset,
+    assert_engine, assert_execution_refused, assert_result_refused, dataset,
     iri, FixtureEncoder, Workspace,
 };
 use sparq_zk_compose::driver::ProgramProver;
@@ -545,8 +545,6 @@ fn execute(plan: &Plan, data: &[CredentialCells], mut trace: Trace) {
     let input = render(&trace);
     prover.execute(&input, "path").unwrap();
     assert_result_refused(&prover, &trace, render);
-    let alternate = evaluate_cells_for_request(plan, data, &FixtureEncoder, [8; 32]).unwrap();
-    assert_digest_refused(&prover, &input, &render_at(&alternate, [8; 32]));
     assert!(trace.tables[plan.result_node() as usize]
         .rows
         .pop()
@@ -601,7 +599,6 @@ fn authenticated_path_endpoints_feed_the_checked_value_read() {
     let input = render(&trace);
     prover.execute(&input, "authenticated_path").unwrap();
     assert_result_refused(&prover, &trace, render);
-    assert_digest_refused(&prover, &input, &render_at(&trace, [8; 32]));
     let read = input
         .lines()
         .find(|line| line.starts_with("closed_reads_"))
@@ -712,10 +709,6 @@ fn authenticated_paths_use_the_reserved_issuer_graph_only_in_graph_scope() {
         let input = render(&trace);
         prover.execute(&input, "issuer_scope").unwrap();
         assert_result_refused(&prover, &trace, render);
-        let alternate =
-            assemble_issuer_dataset(&credentials, &policy.trust_members, [8; 32]).unwrap();
-        let alternate = evaluate_dataset(&plan, &alternate, &SuiteEncoder).unwrap();
-        assert_digest_refused(&prover, &input, &render_at(&alternate, [8; 32]));
 
         let (i, node) = plan
             .nodes()

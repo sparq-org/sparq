@@ -162,7 +162,7 @@ fn generation_is_byte_identical_and_constants_are_inputs() {
             "{op}"
         );
     }
-    assert!(source.contains("ops_core_statement::bind_select_authenticated_modes("));
+    assert!(source.contains("ops_core_statement::check_policy("));
     assert!(source.contains("core::ops_core_envelope::open_slot"));
     assert!(!source.contains("urn:p"));
     assert!(!source.contains("assert("));

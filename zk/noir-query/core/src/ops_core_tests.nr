@@ -547,14 +547,6 @@ fn numeric_value_equality_is_independent_of_lexical_identity() {
 fn expression_refuses_unknown_comparison_instructions() { expression_compare_case(expression_cell(1,1,1),expression_cell(1,1,2),5); }
 
 #[test(should_fail)]
-fn statement_select_cannot_omit_the_binding() {
-    crate::ops_core_statement::bind_select([7;32],[0;32],0,[1,4,2],[unbound()],[0],empty::<2,1>(),0);
-}
-#[test(should_fail)]
-fn statement_ask_cannot_omit_the_binding() {
-    crate::ops_core_statement::bind_ask([7;32],[0;32],0,[1,4,2],[unbound()],[0],true,0);
-}
-#[test(should_fail)]
 fn statement_dataset_commitment_cannot_be_changed() {
     crate::ops_core_statement::check_dataset([[[unbound();4];4];1],[0],0,[3;32],[0;32],0);
 }

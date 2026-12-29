@@ -1545,7 +1545,7 @@ impl Plan {
         if let Some(mapping) = self.unicode_mapping() {
             w.0.extend(mapping.digest);
         }
-        // In addition to statement binding, pin the exact RDF constants
+        // In addition to the public parameters, pin the exact RDF constants
         // produced by public scalar specialization, including datatype.
         w.len(self.folded_terms.len());
         for &id in &self.folded_terms {

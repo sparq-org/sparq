@@ -48,8 +48,8 @@ impl Public {
         let policy = digest + 32;
         let limits = policy + 17;
         let revealed = limits + l.credentials;
-        // The record count, four blocks and the binding word.
-        let n = revealed + 2 + 4 * l.credentials;
+        // The record count and four revealed blocks.
+        let n = revealed + 1 + 4 * l.credentials;
         let mut words = Vec::with_capacity(n);
         if let Some(w) = input {
             if w.public.len() != 32 * n {
@@ -64,7 +64,6 @@ impl Public {
             words.extend((0..n).map(|_| c.public(circuit::ZERO)));
         }
         c.section.set("statement");
-        // Only C1 reads the result digest: its bytes enter the binding alone.
         for &b in words[..64].iter().chain(&words[digest..policy]) {
             c.range(b, 8);
         }
@@ -78,16 +77,11 @@ impl Public {
             c.range(w, 32);
             c.range(c.sub(words[66], w), 32);
         }
-        let mut binding = c.constant(0x4e5153544d5431u64);
-        for &w in &words[..n - 1] {
-            binding = c.hash(&[binding, w]);
-        }
-        c.constrain(binding, words[n - 1]);
         Ok(Self {
             result: words[result..digest].to_vec(),
             policy: words[policy..limits].to_vec(),
             limits: words[limits..revealed].to_vec(),
-            revealed: words[revealed..n - 1].to_vec(),
+            revealed: words[revealed..].to_vec(),
             words,
         })
     }
