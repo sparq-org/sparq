@@ -428,8 +428,8 @@ class ExactEvaluatorSelection(unittest.TestCase):
         proof, repeat = jobs["exact-evaluator"], jobs["guest-reproducibility"]
         self.assertIn("\n    timeout-minutes: 180\n", proof)
         self.assertIn("\n    timeout-minutes: 90\n", repeat)
-        self.assertIn("cache-key: zk-exact-evaluator-risc0-3.0.6-rust-1.97.0", proof)
-        self.assertIn("cache-key: zk-guest-reproducibility-risc0-3.0.6-rust-1.97.0", repeat)
+        self.assertIn("cache-key: zk-exact-evaluator-risc0-3.2.0-rust-1.97.0", proof)
+        self.assertIn("cache-key: zk-guest-reproducibility-risc0-3.2.0-rust-1.97.0", repeat)
         self.assertNotIn("sparq-guest-determinism", proof)
         self.assertNotIn("ci_exact_evaluator_evidence.py", repeat)
         self.assertIn("ci_exact_evaluator_evidence.py", proof)
@@ -441,8 +441,8 @@ class ExactEvaluatorSelection(unittest.TestCase):
     def test_both_jobs_require_shared_toolchain_action(self):
         jobs = workflow_jobs(EXACT_WORKFLOW)
         for name, output, key in (
-            ("exact-evaluator", "proof_required", "zk-exact-evaluator-risc0-3.0.6-rust-1.97.0"),
-            ("guest-reproducibility", "required", "zk-guest-reproducibility-risc0-3.0.6-rust-1.97.0"),
+            ("exact-evaluator", "proof_required", "zk-exact-evaluator-risc0-3.2.0-rust-1.97.0"),
+            ("guest-reproducibility", "required", "zk-guest-reproducibility-risc0-3.2.0-rust-1.97.0"),
         ):
             with self.subTest(job=name):
                 steps = jobs[name].split("\n      - ")[1:]
@@ -481,10 +481,10 @@ class ExactEvaluatorSelection(unittest.TestCase):
             self.assertEqual([line.strip() for line in header.splitlines()
                               if line.strip() and not line.strip().startswith("#")], expected)
         install = steps[0]
-        for digest, archive in (("615d961bfb81d318db5071d7548389c850e324ac7f421c075176daf26082a60a", "cli.tgz"),
+        for digest, archive in (("76a7b1459ebbf5ec664f8ab4d7b8d69735eaa993ec0fa444156e581aec03dbfc", "cli.tgz"),
                                 ("100b597d605b706bec94e1d32bfaaf5851df8d75173f986d4b56a3e90916be53", "rust.tar.gz")):
             self.assertIn(f'echo "{digest}  $tool_root/{archive}" | sha256sum --check --strict', install)
-        self.assertIn("https://github.com/risc0/risc0/releases/download/v3.0.6/", install)
+        self.assertIn("https://github.com/risc0/risc0/releases/download/v3.2.0/", install)
         self.assertIn("https://github.com/risc0/rust/releases/download/r0.1.97.0/", install)
         for export in ('echo "$tool_root/bin" >> "$GITHUB_PATH"',
                        'echo "RISC0_HOME=$tool_root/home" >> "$GITHUB_ENV"',
