@@ -51,13 +51,13 @@ env:
 
 jobs:
   blob-object:
-    # Off draft PR heads like the legs below; a dispatch runs it on request.
-    if: >-
-      (github.event_name == 'workflow_dispatch' && inputs.blob_object) ||
-      github.event_name == 'push' ||
-      (github.event_name == 'pull_request' && github.event.pull_request.draft != true)
+    # After a merge like the legs below; a dispatch runs it on request.
+    if: github.event_name == 'push' || inputs.blob_object
     name: lws object-store integration
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-3' || format('{0}-blob-object', github.run_id) }}
+      queue: max
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
