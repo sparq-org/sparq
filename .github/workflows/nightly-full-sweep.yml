@@ -202,7 +202,7 @@ jobs:
       - name: Build W-reason wasm bundle
         if: needs.config.outputs.mode == 'full'
         run: cd ../js && npm run build:reason-wasm
-      # The streaming and full-text specs skip without these two; no per-PR lane builds them.
+      # The streaming and full-text specs skip without these two; site-e2e.yml does not build them.
       - name: Build W-rsp wasm bundle
         if: needs.config.outputs.mode == 'full'
         run: cd ../js && npm run build:rsp-wasm
