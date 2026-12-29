@@ -86,7 +86,7 @@ jobs:
         run: |
           cargo --version
           cargo clippy --version
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: clippy (deny warnings, core crates)
@@ -122,7 +122,7 @@ jobs:
       # one that saves it, because its artifacts are the closest superset of the gate's:
       # the core crates' dependency graph (which the gate's clippy reuses) and their test
       # binaries. The warming step at the end of this job builds what is left.
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         with:
           shared-key: ci-fast-gate
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -170,7 +170,7 @@ jobs:
           fetch-depth: 2
       - name: Rust (pinned by rust-toolchain.toml)
         run: cargo --version
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run the zkRDF unit, integration and documentation tests
@@ -208,7 +208,7 @@ jobs:
           fetch-depth: 2
       - name: Rust (pinned by rust-toolchain.toml)
         run: cargo --version
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Free runner disk
@@ -228,7 +228,7 @@ jobs:
           fetch-depth: 2
       - name: Rust (pinned by rust-toolchain.toml)
         run: cargo --version
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Free runner disk
@@ -252,7 +252,7 @@ jobs:
           fetch-depth: 2
       - name: Rust (pinned by rust-toolchain.toml)
         run: cargo --version
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Fetch W3C test suites (pinned)

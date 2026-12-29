@@ -194,7 +194,7 @@ jobs:
         with:
           node-version: '24'
       - name: Restore package build cache
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926
+        uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026
         with:
           key: zk-query-package
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -264,7 +264,7 @@ jobs:
       - name: Install query gate dependencies
         run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
       - name: Restore query build cache
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         with:
           key: zk-query-hosted
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -307,7 +307,7 @@ jobs:
       - name: Install query gate dependencies
         run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
       - name: Restore query build cache
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         with:
           key: zk-query-full
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -453,7 +453,7 @@ jobs:
 
       - name: Cache cargo + target
         if: steps.changes.outputs.zk == 'true'
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         with:
           # Distinct cache key: this lane builds sparq-zk* with the toolchain present.
           key: zk-toolchain
