@@ -1,0 +1,14 @@
+{
+ "pr": 7945,
+ "sha": "d44282d1fa717baa6fc1738d8d391291d2f1c2c8",
+ "title": "feat(engine,server): record which graphs each query reads",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
+ "joined": "2026-12-29T21:54:26.317548+00:00",
+ "hold_from": "2026-12-29T21:54:26.317548+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
