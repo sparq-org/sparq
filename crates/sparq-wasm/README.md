@@ -47,10 +47,9 @@ const n = store.count("SELECT ?s WHERE { ?s a <http://ex/Person> }"); // lazy, n
   `crypto.getRandomValues` entropy) are compiled OUT of the lean default bundle,
   where they fail with an `"unsupported SPARQL function"` `JsError`. The published
   npm bundles enable all three.
-- **Opt-in JSON-LD and SHACL.** `jsonld` enables parsing. With `jsonld-contexts`, pass JSON-LD and
-  `[[url, documentText], …]` to `Store.loadDatasetWithContexts` to keep named graphs or
-  `Store.loadJsonLdWithContexts` to fold them into the default graph. The `shacl` feature adds stateless
-  `Store.validate(data, shapes, format)` and `Store.validateStore(shapes, format)` for data already loaded.
+- **Opt-in JSON-LD and SHACL.** `jsonld` enables parsing. `jsonld-contexts` adds
+  `Store.loadDatasetWithContexts(text, [[url, contextText], …])`, and `loadJsonLdWithContexts` to fold named
+  graphs. `shacl` adds stateless `Store.validate(data, shapes, format)` and `Store.validateStore(shapes, format)`.
   The `count()` family reads the sorted indexes lazily.
 - **[Forms](../../skills/shacl-forms/SKILL.md)** (`forms`, full npm bundles). `store.deriveForm` derives a description from snapshots.
   `"validate": true` throws. Use [FormWorkspace](../sparq-forms-wasm/README.md) for validation and editing.

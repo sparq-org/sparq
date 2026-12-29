@@ -116,9 +116,7 @@ pub(super) fn parse(text: &str, format: &str, preserve: bool) -> Result<Graph, I
         return Err(ImportError::Refused(JWT.into()));
     }
     let jsonld = matches!(format, "jsonld" | "json-ld" | "application/ld+json");
-    if start.starts_with(['{', '['])
-        && (jsonld || text.contains("data:") || text.contains("\\u"))
-    {
+    if start.starts_with(['{', '[']) && (jsonld || text.contains("data:") || text.contains("\\u")) {
         // Free this tree before the document loads: it can take many times the text.
         let raw_envelope = (text.contains("Enveloped") || text.contains("\\u"))
             && Json::parse(text).is_ok_and(|value| has_envelope(&value));
@@ -229,7 +227,8 @@ mod tests {
             // Both of these define the same protected terms.
             serde_json::json!([CONTEXTS[0].0, CONTEXTS[2].0]),
         ] {
-            let doc = serde_json::json!({"@context":context,"id":"urn:c","type":"VerifiableCredential"});
+            let doc =
+                serde_json::json!({"@context":context,"id":"urn:c","type":"VerifiableCredential"});
             assert!(import(&doc.to_string())
                 .unwrap()
                 .contains("credentials#VerifiableCredential"));
