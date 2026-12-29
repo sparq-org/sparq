@@ -60,6 +60,7 @@ jobs:
     permissions:
       contents: read
       actions: read # scripts/main_health.py reads this repository's workflow runs
+      checks: read # ...and the annotations of their jobs
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:

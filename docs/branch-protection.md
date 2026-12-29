@@ -268,17 +268,26 @@ shadow the required `ci-fast` check.
 
 On a pull request only `ci-fast`, `docs-quality`, `actionlint`, `pr-title` and `site-preview`
 run, plus `bench` when the pull request carries the `bench` label, `zk-toolchain`'s forge
-suite for a change to the ZK verifier or circuits, and `zk-exact-evaluator`'s short harness
-guards. (`codeql` and `lws-container` also still carry the trigger: see
+suite for a change to the ZK verifier or circuits, `zk-exact-evaluator`'s harness guards and
+receipt verifier tests, `js`'s ZK package tests for a change to those packages, and
+`proof-methods` for a change to its own workspace. (`codeql` and `lws-container` also still carry the trigger: see
 `scripts/tests/test_pr_trigger_policy.py`, which holds the complete list with the reason for
 each entry and fails if any other workflow gains one.) Every other informational suite runs on
 the push to `main` and on `workflow_dispatch`, so an author can run one on a branch before
-merging. None of them is required, so none can shadow `ci-fast`.
+merging: `gui`, `js`, `python`, the site suites, `windows-store`, `lws-conformance`,
+`vectors-aarch64`, `xpath-differential`, `notation3tests`, `docs`, `vc-api-interop`, the Lean
+and native-composition lanes, the deploy lints and the proving jobs. None of them is required,
+so none can shadow `ci-fast`.
+
+A pull request therefore no longer shows what only those suites catch: a crate change that
+breaks the receipt verifier, `proof-methods` or a JavaScript package it feeds, the Solid
+conformance scores, and the Windows, mapped and owned storage backings. Dispatch the suite on
+the branch when a change is likely to affect one.
 
 **When main is red.** Only `ci-fast` gates a merge; the full suites run on the push to main,
 so main can go red after a merge that passed every pre-merge check. `nightly-alerts` opens one
-issue per failing workflow, and `scripts/main_health.py` reports every suite's newest finished
-run on main, the commit it ran on, and the merges since that suite last passed. Run it before
+issue per failing workflow, and `scripts/main_health.py` reports every suite's newest run on
+main, the commit it ran on, and the merges since that suite last passed. Run it before
 merging anything else.
 
 **While `ci-fast` is red on main, merge only the fix.** Fix forward if the cause is obvious
@@ -293,8 +302,9 @@ green. Re-run a suite on main with `gh api -X POST
 repos/sparq-org/sparq/actions/workflows/<workflow>/dispatches -f ref=main`, and confirm that
 `scripts/main_health.py` exits 0.
 
-**An unknown is not green.** If a suite has no finished run on the commit, the gate refuses and
-names the workflow to dispatch on main.
+**An unknown is not green.** If a suite has no verdict on the commit, the release gate refuses
+and prints the commands that get one, on a branch at that commit when main has moved on. Prefer
+those to re-running an old run on main, which can replace the newest commit's waiting run.
 
 Jobs whose name carries an `advisory`/`informational` token must be declared in
 [`.github/advisory-registry.json`](../.github/advisory-registry.json)

@@ -134,7 +134,7 @@ covered by MS-7/8; the current per-site inventory is in `unsafe-register.md`.
 `crates/sparq-core/tests/mmap_corruption_oracle.rs`:
 ```sh
 grep -n 'fn ' crates/sparq-core/tests/mmap_corruption_oracle.rs
-# open_rejects_corrupt_index, corrupt_truncate, corrupt_flip, corruption_sweep,
+# open_rejects_corrupt_index, corruption_sweep,
 # mmap_loader_survives_corruption_raw, mmap_loader_survives_corruption_compressed
 ```
 Run under `--features mmap,dict-spill` (the features Miri cannot run). The sweep

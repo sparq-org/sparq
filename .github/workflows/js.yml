@@ -8,7 +8,8 @@
 # this lane caught a real regression (PR #922's undeclared-npm-dep break, surfaced as a
 # red main and fixed in #953 / sq-fvz8). The old "Informational CI" header was stale.
 #
-# POST-MERGE ONLY. The heavy wasm-pack build plus the full-workspace npm install is one of
+# POST-MERGE, except the two ZK packages: their `verify` decides whether a proof is accepted,
+# so a pull request that edits one runs that package's tests before it merges. The heavy wasm-pack build plus the full-workspace npm install is one of
 # this repo's larger runner claims, and only `ci-fast` gates a merge, so this lane runs on
 # the unfiltered `push: branches:[main]` (every main push, no paths filter that could let a
 # change through unexamined) and on `workflow_dispatch` for a branch. A red main run opens
@@ -18,6 +19,11 @@
 name: js
 
 on:
+  pull_request:
+    paths:
+      - 'js/zk-query/**'
+      - 'js/zk-result/**'
+      - 'js/zk-shared/**'
   push:
     branches: [main]
   workflow_dispatch:
@@ -33,10 +39,11 @@ permissions:
 # merge_group run.
 concurrency:
   group: js-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   js:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     defaults:
       run:

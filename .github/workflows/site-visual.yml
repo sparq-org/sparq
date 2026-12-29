@@ -7,7 +7,7 @@
 # (research/web-gui-test-program.md §4). The wasm build runs on the HOST (normal toolchain +
 # cargo cache); only the browser/render step is containerised.
 #
-# ADVISORY (continue-on-error on the visual step; the whole word `advisory` in the job NAME also
+# ADVISORY (continue-on-error on the job; the whole word `advisory` in the job NAME also
 # is declared in .github/advisory-registry.json). Per the checked-in gating/probation policy
 # `.github/E2E-GATING-POLICY.md` (bead sq-ymr2e.12; design §6.3) the visual subset promotes
 # SEPARATELY and LAST — pixel snapshots are the most brittleness-prone lane, so it earns its own
@@ -44,6 +44,9 @@ jobs:
   site-visual:
     name: visual key layouts (container-pinned, advisory)
     runs-on: ubuntu-latest
+    # On the job, not on a step: a step-level one records the job as passed, and
+    # nightly-alerts reads job conclusions, so a failure would never open an issue.
+    continue-on-error: true
     timeout-minutes: 35
     defaults:
       run:
@@ -104,16 +107,15 @@ jobs:
 
       # The visual suite, rendered inside the digest-pinned Playwright container (vr.sh pulls
       # the image by digest; the run fails fast if the locked @playwright/test version drifted
-      # from the pin). ADVISORY: continue-on-error per §6.3 until the lane earns gating.
+      # from the pin). ADVISORY: the job carries continue-on-error (§6.3) until the lane earns gating.
       - name: Visual key layouts vs committed baselines (digest-pinned container)
         id: vr
         run: npm run vr
-        continue-on-error: true
 
       # Readable failure artifacts: Playwright writes *-actual/*-expected/*-diff PNGs + traces
       # under test-results/ when a comparison fails.
       - name: Upload visual diff artifacts
-        if: steps.vr.outcome == 'failure'
+        if: failure() && steps.vr.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: visual-regression-diffs
@@ -123,7 +125,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-      # Surface the advisory verdict in the job summary (the job itself stays green — §6.3).
+      # Surface the advisory verdict in the job summary (the run itself stays green — §6.3).
       - name: Advisory verdict
         if: always()
         run: |

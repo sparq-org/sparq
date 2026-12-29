@@ -509,7 +509,8 @@ class ExactEvaluatorSelection(unittest.TestCase):
 
     def test_detached_proof_tests_cover_native_zkrdf_changes(self):
         # Only the detached workspace exercises the full answer envelope budget, and
-        # proof-methods.yml is post-merge only, so the push filter is the whole gate.
+        # a pull request runs proof-methods.yml only for its own tree, so the push filter
+        # is what covers a change to a crate it depends on.
         answers = ROOT / "proof-methods/answers"
         native = (answers / _manifest(answers)["dependencies"]["sparq-zkrdf"]["path"]).resolve()
         workflow = ROOT / ".github/workflows/proof-methods.yml"

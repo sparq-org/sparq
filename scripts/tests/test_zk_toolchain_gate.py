@@ -70,6 +70,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import traceback
 import unittest
 from pathlib import Path
 import importlib.util
@@ -285,18 +286,19 @@ def _planted(case: tuple[str, str]) -> tuple[int, str, str]:
     with tempfile.TemporaryDirectory() as tmp:
         root = copy_tree(tmp)
         (root / rel).write_text(text, encoding="utf-8")
-        proc = run_script("--check", "--root", str(root))
+        try:
+            proc = run_script("--check", "--root", str(root))
+        except Exception:  # keep the case's name: it fails in the caller's subTest
+            return -1, "", traceback.format_exc()
     return proc.returncode, proc.stdout, proc.stderr
 
 
 def planted(cases: list[tuple[str, str, str]]) -> list[tuple[str, subprocess.CompletedProcess[str]]]:
     """`(label, result)` for each `(label, rel, text)` case of a sweep.
 
-    Every case is one whole-tree check: a second or two of pure Python over the copied
-    tree, sharing nothing with its siblings (each gets its own temporary copy), so a
-    sweep of them runs over the machine's cores instead of one after another. Copying
-    the tree is a rounding error next to the check itself. The caller still asserts on
-    every case, in order, under its own `subTest`.
+    Every case is one whole-tree check in pure Python over a temporary copy of its own, so
+    a sweep of them runs over the machine's cores instead of one after another. The caller
+    still asserts on every case, in order, under its own `subTest`.
     """
     ctx = multiprocessing.get_context("fork")  # keeps the loaded checker module
     with concurrent.futures.ProcessPoolExecutor(mp_context=ctx) as pool:

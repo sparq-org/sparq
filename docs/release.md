@@ -279,22 +279,29 @@ Pushing the tag triggers `.github/workflows/release.yml`:
    because every remedy runs on a later commit. A run can always be put on an exact commit, so
    this rule can always be met, and the script prints the commands that meet it. It **fails
    closed**: red, no run at all, a run still going, a cancelled run and an unreadable listing
-   all refuse.
+   all refuse. When a commit has several runs of a suite, the newest decides.
+
+   A pass is not proof that everything in a suite worked: `site-visual`, `site-e2e-hero`, the
+   macOS rows and desktop end-to-end job of `gui`, and the scores of `notation3tests` are
+   advisory, so their failures open an issue but do not hold a release.
 
    **Expect it to refuse the first time, and that is not a fault.** The version commit lands
    on `main` and the tag job starts within seconds, while the suites it asks about need an
    hour or more; on that first pass nothing is red and several suites simply have no answer
    yet. The gate prints one of four things, and each names its own next step:
 
-   - `NOT READY YET … Running or without a verdict` — wait, then run the tag job again with
+   - `NOT READY YET … Still running, or unreadable` — wait, then run the tag job again with
      the `gh api -X POST repos/<owner>/<repo>/actions/runs/<run id>/rerun-failed-jobs` it
      prints, with this run's own id already filled in. Nothing retries on its own.
    - `NOT READY YET … No runner ever took a job of these` — a job nobody picked up (a
      capacity shortage or a runner image the hosted pool no longer offers). GitHub records
      that as `cancelled`, so it is **not** a verdict on the commit and no fix is owed; start
-     each named run again with the `…/rerun` call printed beside it. This is how the v0.1.10
-     release run ended.
-   - `NOT READY YET … No run at all on this commit` — the suite never ran there. The gate
+     those jobs again with the `…/rerun-failed-jobs` call printed beside each run, which
+     takes `cancelled` jobs too and leaves finished ones alone. This is how the v0.1.10
+     release run ended. Never use the whole-run `…/rerun` on a release run: it pushes the
+     container image again.
+   - `NOT READY YET … No verdict on this commit and none on its way` — the suite never ran
+     there, or its waiting run was replaced by a later merge's. Waiting will not help. The gate
      prints the dispatch commands, including, when `main` has moved on, the branch to point at
      the commit and the call that deletes it afterwards. Every suite accepts a
      `workflow_dispatch` and runs in full on it, none can publish or deploy, and the branch
