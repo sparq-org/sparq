@@ -558,6 +558,8 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
     # runs). Every workspace member does build on a plain Linux runner with its default
     # features — that is what ci.yml's `clippy --workspace --all-targets` is.
     clippy = sorted((set(p.affected) & NEXTEST_TODAY) | set(p.changed)) if p.rust else []
+    if p.tier == "full" and "sparq-zkrdf" in p.affected:
+        clippy = sorted({*clippy, "sparq-zkrdf"})  # its tests stay off below: at least compile it
     # nextest: the closure within today's set on `full`, the changed crates on `quick`.
     # The crates with a command line of their own are left off both.
     tested = set(p.changed) - DEDICATED
@@ -571,10 +573,12 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
     else:
         expression = _filterset(packages)  # profile.quick's default-filter drops the list
     merkle = "sparq-merkle-suite" in scope
-    zkrdf = "sparq-zkrdf" in scope
-    # Dependency changes reach the full proof suites after the merge. A fallback
-    # uses the whole set, which also accounts for a removed or renamed crate.
-    zk_exact = "sparq-zk-exact" in (p.affected if p.fallback else p.changed)
+    # Both build the store or the curves on their own, with features no other step uses. A
+    # change to a dependency reaches them after the merge (ci-main.yml, zk-exact-engine.yml).
+    # A fallback uses the whole set, which also accounts for a removed or renamed crate.
+    alone = p.affected if p.fallback else p.changed
+    zkrdf = "sparq-zkrdf" in alone
+    zk_exact = "sparq-zk-exact" in alone
     # The W3C ratchet keys on the REVERSE CLOSURE in both tiers, exactly as this check
     # does today, so an engine change still runs it in the quick tier.
     conformance = "sparq-conformance" in set(p.affected)
