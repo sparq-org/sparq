@@ -1,0 +1,85 @@
+{
+  "id": "replica/later-epoch",
+  "families": ["membership epoch"],
+  "requirements": ["CRDT-EPOCH-1", "CRDT-EPOCH-2", "CRDT-WIRE-4"],
+  "why": "Moving to epoch 4 keeps the store, the context and the frontier. The old envelope is then refused, and its re-issue under a new sequence and the same dot has the effect the original would have had, also where the original was already known.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "replicas": {"X": "eA", "Y": "eQ"},
+  "envelopes": {
+    "first": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "Yw",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["Yw", "1"]}],
+      "removes": []
+    },
+    "missed": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "Yw",
+      "sequence": "2",
+      "basis": {"clock": {"Yw": "1"}, "cloud": []},
+      "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["Yw", "2"]}],
+      "removes": []
+    },
+    "reissued": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "4",
+      "origin": "Yw",
+      "sequence": "3",
+      "basis": {"clock": {"Yw": "1"}, "cloud": []},
+      "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["Yw", "2"]}],
+      "removes": []
+    }
+  },
+  "steps": [
+    {"receive": {"at": "X", "envelope": "first", "outcome": "applied"}},
+    {"receive": {"at": "X", "envelope": "missed", "outcome": "applied"}},
+    {"receive": {"at": "Y", "envelope": "first", "outcome": "applied"}},
+    {"advance": {"at": "X", "epoch": "4"}},
+    {"advance": {"at": "Y", "epoch": "4"}},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {
+          "<http://e/s1> <http://e/p> \"1\" .": [["Yw", "1"]],
+          "<http://e/s2> <http://e/p> \"1\" .": [["Yw", "2"]]
+        },
+        "context": {"clock": {"Yw": "2"}, "cloud": []},
+        "frontier": {"clock": {"Yw": "2"}, "cloud": []}
+      }
+    },
+    {"receive": {"at": "Y", "envelope": "missed", "outcome": "rejected"}},
+    {"receive": {"at": "X", "envelope": "reissued", "outcome": "applied"}},
+    {"receive": {"at": "Y", "envelope": "reissued", "outcome": "applied"}},
+    {"restart": "Y"},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {
+          "<http://e/s1> <http://e/p> \"1\" .": [["Yw", "1"]],
+          "<http://e/s2> <http://e/p> \"1\" .": [["Yw", "2"]]
+        },
+        "context": {"clock": {"Yw": "2"}, "cloud": []},
+        "frontier": {"clock": {"Yw": "3"}, "cloud": []}
+      }
+    },
+    {
+      "state": {
+        "at": ["Y"],
+        "store": {
+          "<http://e/s1> <http://e/p> \"1\" .": [["Yw", "1"]],
+          "<http://e/s2> <http://e/p> \"1\" .": [["Yw", "2"]]
+        },
+        "context": {"clock": {"Yw": "2"}, "cloud": []},
+        "frontier": {"clock": {"Yw": "1"}, "cloud": [["Yw", "3"]]}
+      }
+    }
+  ]
+}

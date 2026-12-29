@@ -3,40 +3,19 @@ name: zk-exact-evaluator
 
 on:
   workflow_dispatch:
+  # Only `evaluator-guards` (Python harness guards) and `verifier-tests` (the host receipt
+  # verifier's Rust tests, no proving, on a narrower path filter of its own) run here;
+  # genuine proving (`exact-evaluator`, `guest-reproducibility`) is post-merge, on the `push`
+  # leg below, which keeps the full input set. These paths are what those two jobs read —
+  # PR_PREFIXES / PR_FILES in scripts/ci_exact_evaluator_paths.py no longer drive a
+  # pull_request run and are gone with it.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    # Mirrors PR_PREFIXES / PR_FILES in scripts/ci_exact_evaluator_paths.py.
-    # Engine, core and substrate changes run the observer before merging. For diffs beyond
-    # the hosted path-filter limit, workflow_dispatch runs without a path filter.
     paths:
       - 'zk/sparql-evaluator/**'
-      - 'bench/zk-bindings/**'
-      - 'crates/sparq-canon/**'
-      - 'crates/sparq-engine/**'
-      - 'crates/sparq-core/**'
-      - 'crates/sparq-substrate/**'
-      - 'crates/sparq-query-protocol/**'
-      - 'crates/sparq-engine-serialize/**'
-      - 'crates/sparq-engine-service/**'
-      - 'crates/sparq-introspect/**'
-      - 'crates/sparq-jsonld/**'
-      - 'crates/sparq-vc/**'
-      - 'crates/sparq-zkrdf/**'
-      - 'vendor/smallstr-shim/**'
-      - 'vendor/spargebra/**'
-      - 'vendor/spargebra-shim/**'
-      - 'vendor/zk-sdk/**'
-      - '.cargo/**'
-      - 'rust-toolchain*'
       - '.github/actions/zk-exact-setup/**'
       - '.github/workflows/zk-exact-evaluator.yml'
-      - '.github/workflows/zk-toolchain.yml'
-      - 'bench/differential-divergences.json'
-      - 'crates/sparq-bench/src/fuzz.rs'
-      - 'crates/sparq-conformance/examples/proof_corpus.rs'
-      - 'crates/sparq-engine/tests/fixtures/builtin_edges.json'
-      - 'crates/sparq-engine/tests/fixtures/exact_temporal.json'
-      - 'crates/sparq-engine/tests/fixtures/temporal_lexical.json'
+      - 'bench/zk-bindings/**'
       - 'scripts/ci_exact_evaluator_evidence.py'
       - 'scripts/ci_exact_evaluator_paths.py'
       - 'scripts/tests/_workflow_trigger_paths.py'
@@ -46,9 +25,10 @@ on:
     types: [checks_requested]
   push:
     branches: [main]
-    # Mirrors relevant_path() (EXACT_PREFIXES / EXACT_FILES; a test keeps them
-    # equal): every evaluator input, engine crates included. The concurrency group
-    # below collapses a burst of merges into one run.
+    # A superset of relevant_path() (EXACT_PREFIXES / EXACT_FILES; a test keeps the two
+    # equal): every evaluator input, engine crates included, so no main push that can change
+    # this lane's answer is filtered out. The concurrency group below collapses a burst of
+    # merges into one run, and that run classifies nothing — see requires_execution().
     paths:
       - 'zk/sparql-evaluator/**'
       - 'bench/zk-bindings/**'
@@ -63,6 +43,7 @@ on:
       - 'crates/sparq-jsonld/**'
       - 'crates/sparq-vc/**'
       - 'crates/sparq-zkrdf/**'
+      - 'vendor/i_overlay/**'
       - 'vendor/smallstr-shim/**'
       - 'vendor/spargebra/**'
       - 'vendor/spargebra-shim/**'
@@ -88,7 +69,9 @@ permissions:
 
 concurrency:
   group: zk-exact-evaluator-${{ github.ref }}
-  cancel-in-progress: true
+  # On main: one run at a time, only the newest waiting run kept, and never cancel a run
+  # that is already proving. On a pull request a new push still supersedes the old run.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -98,15 +81,97 @@ env:
   RISC0_BUILD_LOCKED: 1
 
 jobs:
+  # The whole of this lane that a pull request pays for: the harness regressions that keep
+  # the evidence exporter and the original-fixture replay honest. No toolchain.
+  # Everything they guard still runs in full on main, in the two jobs below.
+  evaluator-guards:
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft != true
+    name: exact evaluator harness guards
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Evidence export guard regressions
+        run: |
+          python3 -m unittest discover -s scripts/tests -p 'test_ci_exact_evaluator_*.py'
+          python3 -m unittest discover -s bench/zk-bindings -p 'test_*.py'
+          python3 -m unittest discover -s zk/sparql-evaluator/scripts -p 'test_paper_executor_audit.py'
+
+  # THE RECEIPT VERIFIER, BEFORE THE MERGE: the host verifier's own Rust tests and the model's
+  # authenticated-RDF tests, with no proving. The host targets construct receipts in-process
+  # and verify them against a pinned image; the genuine-proof drivers
+  # (`authenticated_rdf_genuine.rs`, `vcq_authenticated_genuine.rs`, `real_proof.rs`) are
+  # separate targets that run on main.
+  #
+  # `vcq-authenticated` turns on `vcq` and `authenticated-rdf` too. Without it the two vcq
+  # targets compile to nothing and pass, so each step fails if any target ran no test.
+  #
+  # The host crate's build script insists on compiling both guests, which dominates the job.
+  # The model half needs no guest and runs first.
+  verifier-tests:
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft != true
+    name: receipt verifier tests (no proving)
+    runs-on: ubuntu-latest
+    # `dorny/paths-filter` lists a pull request's files through the API, which needs
+    # `pull-requests: read`; a job-level block replaces the workflow's, so repeat `contents`.
+    permissions:
+      contents: read
+      pull-requests: read
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Narrower than the workflow's own pull-request paths: only a change to the verifier,
+      # the relation it verifies against, or the guest it is pinned to needs this.
+      - name: Does this pull request touch the verifier?
+        id: changes
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            verifier:
+              - 'zk/sparql-evaluator/host/**'
+              - 'zk/sparql-evaluator/model/**'
+              - 'zk/sparql-evaluator/methods/**'
+              - 'zk/sparql-evaluator/Cargo.toml'
+              - 'zk/sparql-evaluator/Cargo.lock'
+              - 'zk/sparql-evaluator/fixtures/**'
+              - '.github/actions/zk-exact-setup/**'
+              - '.github/workflows/zk-exact-evaluator.yml'
+      - name: Set up exact evaluator toolchains
+        if: steps.changes.outputs.verifier == 'true'
+        uses: ./.github/actions/zk-exact-setup
+        with:
+          cache-key: zk-verifier-tests-risc0-3.0.6-rust-1.97.0
+      - name: Relation tests (no guest, so a model regression fails first)
+        if: steps.changes.outputs.verifier == 'true'
+        shell: bash
+        run: |
+          cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator-model --features authenticated-rdf --test authenticated_rdf --test merkle_suite --test issuance | tee "$RUNNER_TEMP/tests.log"
+          ! grep -q '^running 0 tests' "$RUNNER_TEMP/tests.log" || { echo "::error::a selected target ran no test"; exit 1; }
+      - name: Host receipt verifier tests
+        if: steps.changes.outputs.verifier == 'true'
+        shell: bash
+        run: |
+          cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator --features vcq-authenticated --lib --test authenticated_rdf --test artifacts --test vcq_adapter --test vcq_authenticated | tee "$RUNNER_TEMP/tests.log"
+          ! grep -q '^running 0 tests' "$RUNNER_TEMP/tests.log" || { echo "::error::a selected target ran no test"; exit 1; }
+
   exact-evaluator:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    # Post-merge only: genuine proving dominates this job. Pre-merge, soundness is covered by
+    # zk-toolchain's forge suite plus `verifier-tests` above (the host verifier's own Rust
+    # tests, no proving); `evaluator-guards` covers this job's Python harness.
+    if: github.event_name != 'pull_request'
     name: real exact-dataset guest and proof
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-2' || format('{0}-exact-evaluator', github.run_id) }}
+      queue: max
     # Genuine proving dominates this job and its time varies with the hosted runner.
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           # Two commits: a pull_request checkout is GitHub's test merge, whose
@@ -172,7 +237,19 @@ jobs:
 
       - name: Test the answer receipt bridge against a development receipt
         if: steps.changes.outputs.proof_required == 'true'
-        run: cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator --features authenticated-rdf --example answer_receipt
+        # Every test of this example but the release-pin comparison, which is a separate
+        # step at the end of the job: the pin is refreshed for a release and the engine
+        # moves afterwards, so it was failing here and skipping the real proof and the
+        # evidence upload with it. Substitution and development-receipt rejection — the
+        # checks that say the bridge refuses a wrong image — still run on every commit.
+        run: cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator --features authenticated-rdf --example answer_receipt -- --skip answer_fixture_matches_the_embedded_guest
+
+      - name: Lint the MPC input proof and execute its guest
+        if: steps.changes.outputs.proof_required == 'true'
+        # Runs the guest in the executor; this step makes no proof.
+        run: |
+          cargo clippy --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator -p sparq-mpc-input --features sparq-proved-evaluator/mpc-input --all-targets -- -D warnings
+          cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator --features mpc-input --test actual_mpc_input -- --include-ignored
 
       - name: Export source-bound actual guest and genuine proof evidence
         if: steps.changes.outputs.proof_required == 'true'
@@ -188,6 +265,22 @@ jobs:
         # This native lane counts zero proofs; the real campaign above remains required.
         run: python3 bench/zk-bindings/exact_ci.py --output "$RUNNER_TEMP/sparq-exact-originals"
 
+      - name: Decide whether the answer pin is enforced on this commit
+        if: steps.changes.outputs.proof_required == 'true'
+        # Sets SPARQ_ANSWER_PIN_DRIFT_OK=released for the next step only when the
+        # workspace version is already tagged on the remote. Reads the tag list and
+        # nothing else; an unreadable answer leaves the variable unset, which enforces.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/answer_pin_release_state.py
+
+      - name: Answer receipt pin matches the embedded guest
+        if: steps.changes.outputs.proof_required == 'true'
+        # LAST, and deliberately so. A stale pin is real news — a release must not be cut
+        # from it — but it is not a reason to skip the real proof, the typed replay or the
+        # evidence upload, which is what happened while this lived mid-job.
+        run: cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator --features authenticated-rdf --example answer_receipt answer_fixture_matches_the_embedded_guest -- --exact --nocapture
+
       - name: Upload exact artifact and campaign evidence
         if: always() && steps.changes.outputs.proof_required == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -200,13 +293,16 @@ jobs:
           retention-days: 30
 
   guest-reproducibility:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    # Post-merge only, for the same reason as exact-evaluator.
+    if: github.event_name != 'pull_request'
     name: guest execution reproducibility
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-7' || format('{0}-guest-reproducibility', github.run_id) }}
+      queue: max
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           # Two commits: a pull_request checkout is GitHub's test merge, whose

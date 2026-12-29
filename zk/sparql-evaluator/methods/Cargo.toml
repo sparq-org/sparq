@@ -16,6 +16,9 @@ authenticated-rdf = []
 # Also builds the separate canonicalisation regression image.
 phase-cycles = ["authenticated-rdf"]
 
+# Also build the guest for the inputs of an MPC run, with its constants in their own file.
+mpc-input = []
+
 [build-dependencies]
 risc0-build = { version = "=3.0.6", features = ["unstable"] }
 risc0-binfmt = "=3.0.5"
@@ -23,4 +26,4 @@ risc0-binfmt = "=3.0.5"
 # Guest workspaces are built by this crate's `build.rs`, not `embed_methods`.
 # `guest-authrdf` needs `authenticated-rdf`; `guest-canon` needs `phase-cycles`.
 [package.metadata.risc0]
-methods = ["guest", "guest-authrdf", "guest-canon"]
+methods = ["guest", "guest-authrdf", "guest-canon", "guest-mpc-input"]

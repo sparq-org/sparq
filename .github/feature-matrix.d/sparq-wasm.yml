@@ -1,0 +1,11 @@
+# Feature-matrix fragment for `sparq-wasm`. Fields, naming rules and the two-file scope rule:
+# see README.md in this directory. Adding, renaming or dropping a leg also changes
+# scripts/tests/feature-matrix-legnames.golden.txt.
+
+# The binding modules behind opt-in features carry native `#[test]`s. ci.yml builds and lints
+# those features for wasm32, and its wasm-pack run uses the default set, so only this leg runs
+# them. `volatile-builtins` is left out: it calls into JavaScript.
+- name: "sparq-wasm (bindings under native cargo test)"
+  crate: "sparq-wasm"
+  features: "shacl-af,scs,jsonld-contexts,regex,digest,canon,policy,forms,explain-json,bytes-ingest,native-ttl"
+  test: true

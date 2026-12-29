@@ -155,6 +155,9 @@ impl RetrievalCapability {
 /// mined from the served VoID + `scs:` document. The capability sets (`authorities`,
 /// predicate keys, class keys) drive **recall-safe** HiBISCuS pruning; the counts and
 /// multiplicities drive CostFed/CS cardinality.
+///
+/// `sparq-fedplan-mpc` signs a digest of this type (`signed_plan.rs` there). A new field must
+/// be added to that digest, unless it is derived from others as `authorities` is.
 #[derive(Debug, Clone)]
 pub struct SourceDescriptor {
     /// Stable source id (endpoint URL).
@@ -234,6 +237,11 @@ impl SourceDescriptor {
         self.predicates.contains_key(predicate)
     }
 
+    /// All predicate partitions, in no particular order.
+    pub fn predicates(&self) -> impl Iterator<Item = &PredPartition> {
+        self.predicates.values()
+    }
+
     /// The class partition for `class`, if this source holds instances of it.
     pub fn class(&self, class: &str) -> Option<&ClassPartition> {
         self.classes.get(class)
@@ -242,6 +250,11 @@ impl SourceDescriptor {
     /// Whether this source holds any instance of `class`.
     pub fn has_class(&self, class: &str) -> bool {
         self.classes.contains_key(class)
+    }
+
+    /// All class partitions, in no particular order.
+    pub fn classes(&self) -> impl Iterator<Item = &ClassPartition> {
+        self.classes.values()
     }
 
     /// Whether the descriptor declares ANY `void:classPartition`. A descriptor with no
