@@ -156,6 +156,50 @@ fn template_optional_and_required_parameters() {
     .is_err());
 }
 #[test]
+fn only_ill_formed_shapes_stop_rules() {
+    let apply = |shapes: &str| {
+        let shapes = graph(&format!(
+            "ex:C a sh:ConstraintComponent ; sh:validator [ sh:ask 'ASK {{ }}' ] ;
+               sh:parameter [ sh:path ex:one ; sh:minLength 2 ] , [ sh:path ex:two ] .
+             ex:R a sh:TripleRule ; sh:subject ex:a ; sh:predicate ex:p ; sh:object ex:b .
+             {shapes}"
+        ));
+        // Every case breaks a syntax rule.
+        assert!(sparq_shacl::validate_strict(&graph(""), &shapes).is_err());
+        rules12::apply_rules(&graph(""), &shapes, None)
+    };
+    for parameter_rule in [
+        "ex:C sh:parameter [ sh:path ex:message ] .",
+        "ex:S a sh:NodeShape ; ex:one 11 ; ex:two 2, 3 .",
+        "ex:S a sh:NodeShape ; ex:one 1 ; ex:two 2 .",
+    ] {
+        assert_eq!(apply(parameter_rule).unwrap().triples.len(), 1);
+    }
+    for unreliable in [
+        "ex:S a sh:NodeShape ; sh:minLength 'two' .",
+        "ex:C sh:parameter [ sh:path ex:value ] .",
+        "ex:C sh:parameter [ sh:path ex:this ] .",
+        "ex:C sh:parameter [ sh:path <http://o.org/one> ] .",
+    ] {
+        assert!(apply(unreliable).is_err(), "{unreliable}");
+    }
+}
+/// A condition whose component breaks a declaration rule still gates its rule.
+#[test]
+fn a_broken_component_keeps_its_condition() {
+    for paths in ["ex:lim", "ex:lim, 1", "ex:lim, ex:other"] {
+        let shapes = graph(&format!(
+            "ex:C a sh:ConstraintComponent ; sh:parameter [ sh:path {paths} ] ;
+               sh:validator [ sh:ask 'ASK {{ FILTER (false) }}' ] .
+             ex:Cond a sh:NodeShape ; ex:lim 1 ; ex:other 1 .
+             ex:S sh:targetNode ex:a ;
+               sh:rule [ a sh:TripleRule ; sh:condition ex:Cond ; sh:predicate ex:p ; sh:object ex:b ] ."
+        ));
+        let out = rules12::apply_rules(&graph(""), &shapes, None).unwrap();
+        assert!(out.triples.is_empty(), "{paths}");
+    }
+}
+#[test]
 fn cyclic_rule_sets_select_only_members_and_reject_processors() {
     let s=graph("ex:A a sh:RuleSet ; sh:includesRuleSet ex:B . ex:B a sh:RuleSet ; sh:includesRuleSet ex:A ; sh:hasRule ex:R . ex:R a sh:TripleRule ; sh:subject ex:a ; sh:predicate ex:p ; sh:object ex:b . ex:Other a sh:TripleRule ; sh:subject ex:x ; sh:predicate ex:p ; sh:object ex:y .");
     let set: Term = NamedNode::new_unchecked("urn:ex:A").into();

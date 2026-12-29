@@ -35,7 +35,7 @@
 // interior touched an answer/shared variable would drop a join (unsound), so that case is rejected.
 
 use crate::dllite::{Basic, Role, TBox};
-use crate::perfectref::{Atom, Cq, Term};
+use crate::perfectref::{underscore_eligible, Atom, Cq, Term};
 use rustc_hash::FxHashSet;
 
 /// One tree witness of a CQ under a TBox: the generator concept (`Basic`) that produces the
@@ -123,7 +123,7 @@ fn tree_witnesses(cq: &Cq, tbox: &TBox) -> Vec<TreeWitness> {
             };
             // The filler must be a genuine existential (the same `_`-eligibility the applicability
             // condition uses): non-distinguished, non-shared. Otherwise folding would drop a join.
-            if !is_existential(cq, filler) {
+            if !underscore_eligible(cq, filler) {
                 continue;
             }
             // The root must NOT itself be the filler (degenerate self-loop), and must be a term we
@@ -139,48 +139,6 @@ fn tree_witnesses(cq: &Cq, tbox: &TBox) -> Vec<TreeWitness> {
         }
     }
     out
-}
-
-/// Whether `t` is an existential interior term: an `Unbound`, or a `Var` that is neither
-/// distinguished (answer) nor shared (occurring in ≥2 atom positions). Mirrors the PerfectRef
-/// `_`-eligibility used by the applicability condition — the soundness keystone for folding.
-/// sq-pbz04.3.1: `Literal` added — literals are rigid constants, never existential.
-fn is_existential(cq: &Cq, t: &Term) -> bool {
-    match t {
-        Term::Unbound(_) => true,
-        Term::Const(_) => false,
-        // B2: a literal constant is never an existential interior term.
-        Term::Lit(..) => false,
-        Term::Var(name) => {
-            if cq.answer.iter().any(|a| a == name) {
-                return false;
-            }
-            occurrences(cq, name) < 2
-        }
-    }
-}
-
-/// Count how many atom POSITIONS the named variable `name` occupies in `cq`.
-fn occurrences(cq: &Cq, name: &str) -> usize {
-    let mut n = 0;
-    for a in &cq.atoms {
-        match a {
-            Atom::Class { arg, .. } => {
-                if matches!(arg, Term::Var(v) if v == name) {
-                    n += 1;
-                }
-            }
-            Atom::Role { s, o, .. } => {
-                if matches!(s, Term::Var(v) if v == name) {
-                    n += 1;
-                }
-                if matches!(o, Term::Var(v) if v == name) {
-                    n += 1;
-                }
-            }
-        }
-    }
-    n
 }
 
 /// Fold a tree witness into `cq`: drop the witnessed atoms and add the generator concept on the
@@ -281,7 +239,7 @@ fn role_atom_forward(r: &Role, root: Term, fresh_id: u32) -> Atom {
 fn collect_existential_vars(cq: &Cq, atom: &Atom, root: &Term, out: &mut FxHashSet<String>) {
     for_each_var(atom, |v| {
         let t = Term::Var(v.to_string());
-        if &t != root && is_existential(cq, &t) {
+        if &t != root && underscore_eligible(cq, &t) {
             out.insert(v.to_string());
         }
     });
