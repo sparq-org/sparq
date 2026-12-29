@@ -34,8 +34,13 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import re
 import shlex
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -346,6 +351,17 @@ class TestConfirmationPassIsWired(unittest.TestCase):
         self.assertNotEqual(output, self.published)
         self.assertNotIn(self.published, self.option(args, "--remeasure-cmd"))
 
+    def test_baseline_uses_the_full_scale_and_same_published_history(self):
+        args = self.invocation(self.gate, "scripts/bench_hardzone.py")
+        scale = self.command.split()[-1]
+        self.assertEqual(self.option(args, "--baseline-cmd"),
+                         f"python3 scripts/bench_baseline.py {scale}")
+        self.assertEqual(self.option(args, "--prev-data"), "prev-data.js")
+        self.assertEqual(self.option(args, "--suite"), "sparq engine")
+        self.assertEqual(self.option(args, "--report-out"), "bench-hardzone-report.json")
+        rebase = next(s for s in self.steps if s.get("name", "").startswith("Auto-ratchet"))
+        self.assertLess(self.steps.index(self.gate), self.steps.index(rebase))
+
     def test_parse_confirmation_uses_the_same_driver_and_reads_its_own_output(self):
         # The first parse is inside the full suite. Both paths use measure_parse's
         # fixed corpus. --parse-only accepts an output path and no scale argument.
@@ -382,6 +398,171 @@ class TestConfirmationPassIsWired(unittest.TestCase):
         hz.apply_remeasurement(rep, None, 1)
         self.assertEqual(len(rep["hard"]), 1, "no remeasure_fn must relieve nothing")
         self.assertEqual(hz.gate_exit_code(rep), 1)
+
+
+class TestBaselineCommand(unittest.TestCase):
+    """Use the real driver in two tiny trees. No remote or compiler is available."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.tmp = self.root / "scratch"
+        self.tmp.mkdir()
+        (self.root / "scripts").mkdir()
+        for script in ("bench_baseline.py", "ci-bench.sh"):
+            shutil.copyfile(REPO_ROOT / "scripts" / script, self.root / "scripts" / script)
+        tools = self.root / "bin"
+        tools.mkdir()
+        self.env = {"PATH": f"{tools}:{os.defpath}", "GIT_ALLOW_PROTOCOL": "file",
+                    "TMPDIR": str(self.tmp), "FIXTURE": str(self.root),
+                    "CARGO_TARGET_DIR": str(self.root / "current-build")}
+
+        def stub(path, script):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/bin/bash\nset -euo pipefail\n" + script)
+            path.chmod(0o755)
+
+        for tool in ("javac", "rapper"):
+            stub(tools / tool, "exit 1")
+        stub(tools / "git", r"""
+case "$*" in
+  'remote get-url origin') echo fixture ;;
+  'init -q '*) mkdir -p "$3" ;;
+  'fetch -q --depth=1 --no-tags fixture '*)
+    [[ "$PWD" == "$TMPDIR"/* ]]
+    printf '%s\n' "$6" > fetched
+    [[ "$FAULT" != fetch ]] ;;
+  'checkout -q --detach '*)
+    [[ "$PWD" == "$TMPDIR"/* && "$4" == "$(cat fetched)" ]]
+    mkdir -p scripts
+    echo 'exit 88' > scripts/ci-bench.sh
+    cp -r "$FIXTURE/bench" .
+    echo "$4" >> "$FIXTURE/log"
+    [[ "$FAULT" != checkout ]] ;;
+  *) exit 90 ;;
+esac
+""")
+        stub(tools / "cargo", r"""
+[[ "$*" == 'build --locked --release -q -p sparq-cli -p sparq-bench' ]]
+if [[ -f fetched ]]; then
+    [[ "$CARGO_TARGET_DIR" == "$PWD/target" ]]
+    mkdir -p target/release
+    cp "$FIXTURE/bin/base-cli" target/release/sparq-cli
+    cp "$FIXTURE/bin/dump" target/release/sparq-bench
+    if [[ "$FAULT" == build ]]; then exit 9; fi
+fi
+""")
+        stub(tools / "dump", r"""
+[[ "$1" == dump && "$2" == 200000 ]]
+touch "$3"
+""")
+        stub(self.root / "bench/lubm/run.sh", r"""
+[[ "$ITERS" == 3 ]]
+"$CLI" lubm
+""")
+        (self.root / "bench/operators/queries").mkdir(parents=True)
+        executable = r"""
+case "$1" in
+  lubm) printf 'q04\t1\t%s\nq05\t1\t209\n' "$value" ;;
+  bench) [[ "$4" == bench/operators/queries && "$5" == 3 ]]
+         printf 'q01_bgp\t1\t%s\n' "$value" ;;
+  *) exit 97 ;;
+esac
+echo "$side $1" >> "$FIXTURE/log"
+[[ "$FAULT" != "$side-$1" ]]
+"""
+        stub(tools / "base-cli", "side=baseline value=213\n" + executable)
+        target = self.root / "current-build/release"
+        stub(target / "sparq-cli", "side=current value=215\n" + executable)
+        shutil.copy(tools / "dump", target / "sparq-bench")
+        self.sha = "f4" * 20
+        self.command = [sys.executable, "scripts/bench_baseline.py", "200000", self.sha]
+        self.original = self.snapshot()
+
+    def snapshot(self):
+        return {p.relative_to(self.root): p.read_bytes() for p in self.root.rglob("*")
+                if p.is_file() and p.name != "log"}
+
+    def compare(self, *names, fault=""):
+        result = subprocess.run([*self.command, *names], cwd=self.root,
+                                env=dict(self.env, FAULT=fault), capture_output=True, text=True)
+        self.assertEqual(list(self.tmp.iterdir()), [])
+        self.assertEqual(self.snapshot(), self.original)
+        return result
+
+    def test_select_only_requested_suites_once_back_to_back(self):
+        result = self.compare("op_q01_bgp_json_us", "lubm_q04_count_us", "lubm_q05_count_us")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "log").read_text().splitlines(),
+                         [self.sha, "baseline lubm", "current lubm",
+                          *(["baseline bench"] * 3), *(["current bench"] * 3)])
+        pair = json.loads(result.stdout)
+        for side, value in (("baseline", 213), ("current", 215)):
+            self.assertEqual(pair[side], [
+                {"name": "lubm_q04_count_us", "unit": "us", "value": value},
+                {"name": "lubm_q05_count_us", "unit": "us", "value": 209},
+                *[{"name": f"op_q01_bgp_{mode}_us", "unit": "us", "value": value}
+                  for mode in ("count", "materialize", "json")]])
+
+    def test_failed_stage_cannot_supply_measurements(self):
+        for fault, reason in [
+            ("fetch", "git fetch failed"), ("checkout", "git checkout failed"),
+            ("build", "baseline-lubm build failed"),
+            ("baseline-lubm", "baseline-lubm benchmark failed"),
+            ("current-lubm", "current-lubm benchmark failed"),
+            ("baseline-bench", "baseline-op benchmark failed"),
+        ]:
+            with self.subTest(fault=fault):
+                name = "op_q01_bgp_count_us" if fault == "baseline-bench" else "lubm_q04_count_us"
+                result = self.compare(name, fault=fault)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(reason, result.stdout)
+
+    def test_unknown_suite_fails_instead_of_running_everything(self):
+        result = self.compare("unknown_query_us")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unknown suite", result.stderr)
+
+    def test_nonstandard_suite_prefixes(self):
+        (self.root / "scripts/ci-bench.sh").write_text(
+            'echo "$2" >> "$FIXTURE/log"\necho "[]" > "$4"\n')
+        self.original = self.snapshot()
+        result = self.compare("q01_star_count_us", "snikmeta_decode_s", "zk_trace_capture_us",
+                              "zk_commit_iri_us", "rsp_persistentdict_triples_per_s")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected = ["hdt", "rsp", "synthetic", "zk", "zk-trace"]
+        self.assertEqual((self.root / "log").read_text().splitlines(),
+                         [self.sha] + [name for name in expected for _ in range(2)])
+
+    def test_bad_arguments_never_reach_git(self):
+        bad = self.compare("../path_us")
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("invalid timing metric prefix", bad.stdout)
+        self.command[-1] = "HEAD"
+        bad = self.compare("lubm_q04_count_us")
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("published commit id", bad.stdout)
+        self.assertFalse((self.root / "log").exists())
+
+    def test_invalid_driver_output_fails_the_command(self):
+        for body in ('echo "{}" > "$4"', 'echo "{" > "$4"', 'exit 0'):
+            with self.subTest(body=body):
+                (self.root / "scripts/ci-bench.sh").write_text(body + "\n")
+                self.original = self.snapshot()
+                result = self.compare("lubm_q04_count_us")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("could not prepare or read comparison", result.stdout)
+
+    def test_driver_failure_overrules_complete_output(self):
+        (self.root / "scripts/ci-bench.sh").write_text(
+            """echo '[{"name":"lubm_q04_count_us","unit":"us","value":209}]' > "$4"
+exit 12
+""")
+        self.original = self.snapshot()
+        result = self.compare("lubm_q04_count_us")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("baseline-lubm benchmark failed (exit 12)", result.stdout)
 
 
 if __name__ == "__main__":
