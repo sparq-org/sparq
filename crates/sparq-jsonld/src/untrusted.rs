@@ -38,8 +38,9 @@ const GRAPH_LIST: &str = "@list and @set are not accepted as the value of an @gr
 const COMPOSED_KEYWORD: &str = "a @context with an empty term IRI, or that puts a keyword together from parts, is not accepted";
 const _: () = assert!(MAX_UNTRUSTED_NESTING == 128);
 
-/// Whether the message of an error from [`check_untrusted_jsonld`] names a limit that the document
-/// passed, and not a syntax error. Such a message quotes nothing from the document.
+/// Whether the message of an error from [`check_untrusted_jsonld`], or the
+/// [`limit_message`](crate::JsonLdError::limit_message) of one from this crate's processor, names a
+/// limit that the document passed, and not a syntax error. Such a message quotes nothing from the document.
 #[must_use]
 pub fn is_limit(message: &str) -> bool {
     [
@@ -54,6 +55,7 @@ pub fn is_limit(message: &str) -> bool {
         EXPANDS_TOO_FAR,
     ]
     .contains(&message)
+        || crate::error::LIMITS.contains(&message)
 }
 
 /// The text of a statement that [`limited`] leaves out: punctuation, and the datatype of a number.
