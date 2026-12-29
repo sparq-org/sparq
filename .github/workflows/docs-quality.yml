@@ -657,6 +657,7 @@ jobs:
       - name: Test the nightly failure alerts (every scheduled lane covered)
         run: |
           python3 scripts/tests/test_nightly_alerts.py
+          python3 -m unittest scripts/tests/test_merge_queue.py scripts/tests/test_retry_unstarted.py
           python3 scripts/bench-triage.py --self-test
       # sq-jxeqz / #4559: the bench HARD-ZONE gate's pure logic
       # (scripts/bench_hardzone.py). Its --self-test previously ran ONLY inside bench.yml's
@@ -686,7 +687,7 @@ jobs:
       - name: Self-test Miri verdict classifier (timeout-vs-UB split + exit codes)
         run: python3 scripts/miri_classify_verdict.py --self-test
       # issue #1135 — the crates.io PUBLISHING protections, gated here because
-      # the release path itself (release-plz.yml) runs ONLY on push:main and therefore
+      # the release path itself (release-plz.yml) runs only on main pushes and dispatches, so it
       # never registers on this PR's `gate`: a defect in it would otherwise surface for
       # the first time at release time, when the mistake is irreversible.
       #   * release_pr_guard.py    — the branch/author/title Release-PR exclusion that
@@ -709,6 +710,13 @@ jobs:
           python3 scripts/tests/test_release_publish_guard.py
           python3 scripts/tests/test_release_source.py
           python3 scripts/tests/test_release_gui_staging.py
+      - name: Self-test release train and registry publication
+        run: |
+          python3 scripts/tests/test_release_prepare.py
+          python3 scripts/tests/test_release_content.py
+          python3 scripts/tests/test_release_train.py
+          python3 scripts/tests/test_release_registry.py
+          python3 scripts/tests/test_release_workflows.py
       # sq-ur7o: every SHA-pinned `taiki-e/install-action` step MUST carry an
       # explicit `with: tool:`. install-action picks the tool from its @<tool> git ref; the
       # code-scanning=0 SHA-pin policy DROPS that selector, so without `with: tool:` the

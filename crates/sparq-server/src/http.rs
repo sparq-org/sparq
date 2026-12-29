@@ -9318,7 +9318,7 @@ fn rdf_format_for(content_type: &str) -> Option<BodyFormat> {
         "application/n-quads" => Some(BodyFormat::Core("nquads")),
         "application/trig" => Some(BodyFormat::Core("trig")),
         // sq-oy1f.1: JSON-LD request body, OPT-IN behind the `jsonld` feature (which
-        // turns on `sparq-core/jsonld`, the `oxjsonld` parser `Graph::load_str` dispatches the
+        // turns on `sparq-core/jsonld`, the JSON-LD parser `Graph::load_str` dispatches the
         // "jsonld" token to). Without the feature this arm is compiled out, so an
         // `application/ld+json` body is a plain `415` — byte-identical to before.
         #[cfg(feature = "jsonld")]

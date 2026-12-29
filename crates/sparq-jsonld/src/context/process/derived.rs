@@ -10,7 +10,7 @@ use crate::context::budget;
 struct Entry {
     parent: ActiveContext,
     local: Json,
-    base_url: Option<String>,
+    base_url: Option<Arc<str>>,
     mode: ProcessingMode,
     override_protected: bool,
     propagate: bool,
@@ -25,18 +25,6 @@ thread_local! {
 
 fn same_reversion(a: &ActiveContext, b: &ActiveContext) -> bool {
     a.previous_context.as_ref().map(Arc::as_ptr) == b.previous_context.as_ref().map(Arc::as_ptr)
-}
-
-// Holding the parent keeps both allocations alive. Copy-on-write gives a changed
-// term table a new identity, but changing a default alone can share the table.
-fn same_parent(a: &ActiveContext, b: &ActiveContext) -> bool {
-    Arc::ptr_eq(&a.term_definitions, &b.term_definitions)
-        && a.base_iri == b.base_iri
-        && a.original_base_url == b.original_base_url
-        && a.vocabulary_mapping == b.vocabulary_mapping
-        && a.default_language == b.default_language
-        && a.default_base_direction == b.default_base_direction
-        && same_reversion(a, b)
 }
 
 pub(super) fn process(
@@ -59,7 +47,8 @@ pub(super) fn process(
                     && e.mode == env.mode
                     && e.override_protected == override_protected
                     && e.propagate == propagate
-                    && same_parent(&e.parent, parent)
+                    // Holding the parent keeps its allocations alive.
+                    && e.parent.is_same(parent)
                     && e.base_url == env.base_url
                     && e.local == *local
             })
@@ -77,7 +66,8 @@ pub(super) fn process(
         return Ok(result);
     }
     CACHE.with(|cache| {
-        cache.borrow_mut().insert(Entry {
+        let size = local.size() + result.size();
+        let entry = Entry {
             parent: parent.clone(),
             local: local.clone(),
             base_url: env.base_url,
@@ -87,7 +77,8 @@ pub(super) fn process(
             depth,
             work: left - budget::remaining(),
             result: result.clone(),
-        });
+        };
+        cache.borrow_mut().insert(entry, size);
     });
     Ok(result)
 }
@@ -348,14 +339,14 @@ mod tests {
                 let mut env = Env {
                     loader: &NoopLoader,
                     mode,
-                    base_url: base.map(str::to_owned),
+                    base_url: base.map(Arc::from),
                     remote_contexts: vec![],
                     validate_scoped: true,
                 };
                 let expected =
                     budget::with_budget(|| process_inner(active, local, over, propagate, &mut env));
                 let actual =
-                    active.process_scoped(local, base, over, propagate, &NoopLoader, &options);
+                    active.process_scoped(local, base.map(Arc::from), over, propagate, &NoopLoader, &options);
                 assert_eq!(actual, expected);
             }
         }

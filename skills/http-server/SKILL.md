@@ -588,8 +588,8 @@ curl -G http://127.0.0.1:3030/sparql \
 > read with `Accept: application/ld+json` is served as the engine's *flattened* JSON-LD (a
 > `{"@graph": […]}` node-object document that `toRdf`-round-trips to the same graph), and a GSP
 > `PUT`/`POST` with `Content-Type: application/ld+json` is parsed into the store via the engine's
-> JSON-LD parser (a body nesting arrays and objects more than 128 levels deep, or chaining `@context` term
-> definitions more than 128 long, is a `400`). Toggleable off via `--no-default-features --features server`: then
+> JSON-LD parser (a body nesting arrays and objects about 128 levels deep, or chaining `@context` term
+> definitions that long, is a `400`). Toggleable off via `--no-default-features --features server`: then
 > `application/ld+json` is unrecognised — a Graph Store read that accepts only it falls back to a
 > supported graph format, a CONSTRUCT/DESCRIBE is a `406`, and a write body in it is a plain `415`
 > — byte-identical to a JSON-LD-disabled build. The service description lists JSON-LD as a result
