@@ -77,6 +77,7 @@ on:
       - vectors-aarch64
       - windows-store
       - xpath-differential
+      - zk-exact-engine
       - zk-exact-evaluator
       - zk-native-composition
       - zk-sparql-lean

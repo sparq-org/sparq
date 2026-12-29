@@ -34,8 +34,9 @@ published crate enabling a removed feature of another published crate.
 USAGE
 =====
   python3 scripts/publish-strip.py --check   # report what would be stripped, write nothing
-  python3 scripts/publish-strip.py --check-tree  # can the manifests be stripped, and does the
-                                             # guide list each published crate? (no tomlkit)
+  python3 scripts/publish-strip.py --check-tree  # can the manifests be stripped, does the guide
+                                             # list each published crate, and is the parser
+                                             # fork asked for by its version? (no tomlkit)
   python3 scripts/publish-strip.py           # rewrite the manifests (CI release only)
   python3 scripts/publish-strip.py --with-vendored   # + the sparq-spargebra fork
                                              # (bootstrap publish and dry runs)
@@ -352,14 +353,30 @@ def tree_problems(root: Path) -> list[str]:
             problems.append(f"{GUIDE}: the row of {name} links no usage guide")
         elif not (root / guide[1]).is_file():
             problems.append(f"{GUIDE}: the row of {name} links {guide[1]}, which does not exist")
-    return problems
+    return problems + parser_problems(root)
+
+
+def parser_problems(root: Path) -> list[str]:
+    """A build here takes the parser fork by path, whatever version is asked for. A crate from
+    crates.io takes it by version, and an older one has no `resolve_iri_reference`."""
+    workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+    asked = workspace.get("dependencies", {}).get("spargebra", {})
+    if asked.get("package") != "sparq-spargebra" or not {"path", "version"} <= asked.keys():
+        return ["Cargo.toml: the workspace dependency spargebra is not the fork sparq-spargebra"]
+    fork = tomllib.loads((root / asked["path"] / "Cargo.toml").read_text(encoding="utf-8"))["package"]
+    if (fork["name"], fork["version"]) != (asked["package"], asked["version"]):
+        return [f"Cargo.toml: spargebra asks for {asked['package']} {asked['version']}, but "
+                f"{asked['path']} holds {fork['name']} {fork['version']}"]
+    if tuple(map(int, asked["version"].split("."))) < (0, 4, 7):
+        return [f"Cargo.toml: spargebra {asked['version']} has no resolve_iri_reference"]
+    return []
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--check", action="store_true", help="report only; write nothing")
     parser.add_argument("--check-tree", action="store_true",
-                        help="check the manifests and the guide's crate table; needs no tomlkit")
+                        help="check the manifests, the guide's crate table and the parser fork; needs no tomlkit")
     parser.add_argument(
         "--with-vendored",
         action="store_true",

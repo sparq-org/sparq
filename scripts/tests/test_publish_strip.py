@@ -129,8 +129,17 @@ class PublishStripTest(unittest.TestCase):
         core, server = row.format("sparq-core", "a/SKILL.md"), row.format("sparq-server", "a/SKILL.md")
         manifests = {"core": "", "server": '[dependencies]\nzk = { path = "../zk", optional = true }\n',
                      "zk": ""}
+        fork = '[package]\nname = "sparq-spargebra"\nversion = "0.4.8"\n'
+        spargebra = '{ package = "sparq-spargebra", version = "0.4.8", path = "vendor/spargebra" }'
         for page, change, expected in (
                 (core + server, {}, []),
+                (core + server, {"fork": fork.replace("0.4.8", "0.4.9")},
+                 ["asks for sparq-spargebra 0.4.8, but vendor/spargebra holds sparq-spargebra 0.4.9"]),
+                (core + server, {"fork": fork.replace("sparq-", "")}, ["holds spargebra 0.4.8"]),
+                (core + server, {"fork": fork.replace("0.4.8", "0.4.6"),
+                                 "spargebra": spargebra.replace("0.4.8", "0.4.6")},
+                 ["0.4.6 has no resolve_iri_reference"]),
+                (core + server, {"spargebra": '{ version = "0.4" }'}, ["is not the fork"]),
                 (core, {}, ["no row for the published crate sparq-server"]),
                 (core + server + row.format("sparq-zk", "a/SKILL.md"), {}, ["sparq-zk has a row but"]),
                 (core + row.format("sparq-server", "b/SKILL.md"), {}, ["skills/b/SKILL.md, which does"]),
@@ -139,8 +148,11 @@ class PublishStripTest(unittest.TestCase):
                  ["non-optional dependencies on unpublished crate 'sparq-zk'"])):
             with self.subTest(page=page, change=change), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
+                change = dict(change)
                 _write(root, "Cargo.toml",
-                       '[workspace]\nmembers = ["crates/core", "crates/server", "crates/zk"]\n')
+                       '[workspace]\nmembers = ["crates/core", "crates/server", "crates/zk"]\n'
+                       f'[workspace.dependencies]\nspargebra = {change.pop("spargebra", spargebra)}\n')
+                _write(root, "vendor/spargebra/Cargo.toml", change.pop("fork", fork))
                 for name, text in {**manifests, **change}.items():
                     private = "publish = false\n" if name == "zk" else ""
                     _write(root, f"crates/{name}/Cargo.toml",
