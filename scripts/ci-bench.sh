@@ -1,48 +1,13 @@
 #!/usr/bin/env bash
-# CI benchmark emitter (roadmap G2). Runs the engine over a freshly-generated synthetic dataset and
-# emits results as github-action-benchmark `customSmallerIsBetter` JSON (all metrics are
-# times/latencies — smaller is better), so perf is tracked + graphed across commits and a large
-# regression raises an alert. Covers the main subsystems: load (parse+build), query (count +
-# materialize = join compute), serialisation (json), and RDFS inference.
-#
+# Emit customSmallerIsBetter JSON for the cross-commit benchmark series.
 #   scripts/ci-bench.sh [scale_entities=200000] [out.json=bench-results.json]
+#   scripts/ci-bench.sh --deterministic-only [scale_entities] [out.json]
+#   scripts/ci-bench.sh --parse-only [out.json]
 #
-# (sq-dzfu) CHEAP TIMING RE-MEASURE MODE for the perf-gate's best-of-N flake fix:
-#   scripts/ci-bench.sh --parse-only [out.json=bench-results.json]
-# emits ONLY the TIMING metric (parse_ns_per_byte) over the fixed corpus — NO wasm build, NO big-scale
-# corpus, NO well-known suites — so the perf-gate (scripts/perf-gate.py --remeasure-cmd) can re-measure
-# just the noisy wall-clock metric quickly when it trips the band, take the BEST reading, and only fail
-# on a real (every-reading) regression. Reuses the exact same min-of-N parse measurement as the full run.
-#
-# GitHub-hosted runners are small + noisy, so absolute numbers drift; the value is the cross-commit
-# TREND and large-regression alerting (the workflow sets a generous threshold + fail-on-alert=false).
-#
-# The load-bearing REGRESSION GATES are the DETERMINISTIC (runner-noise-immune) metrics —
-# store/dict bytes-per-{triple,term} (memory layout), wasm_bundle_bytes, and two added on a FIXED
-# corpus: store_bytes_per_triple_small (a SECOND scale, catches per-triple-overhead regressions the
-# primary scale hides) and parse_ns_per_byte (parse cost on a fixed byte count; emitted as ns/byte =
-# 1000/(MB/s) so it reads smaller-is-better under customSmallerIsBetter). Wall-clock latencies stay
-# trend-only on free runners.
+# The deterministic subset skips timing loops and optional suites. The parse
+# retry uses the existing release binaries and never runs the resource probes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-# (sq-dzfu) --parse-only: cheap TIMING re-measure for the perf-gate best-of-N flake fix.
-# When present as the first arg, ONLY the parse_ns_per_byte metric is (re-)measured (see measure_parse
-# below) and written out — no big corpus, no wasm build, no well-known suites.
-#
-# (sq-6vshe.6 heavy-lane placement, MAINTAINER-DIRECTED extension) --deterministic-only:
-#   scripts/ci-bench.sh --deterministic-only [scale=200000] [out.json=bench-results.json]
-# emits ONLY the DETERMINISTIC (runner-noise-immune) hard-gated byte-count / memory-layout metrics —
-# store_bytes_per_triple, comp_store_bytes_per_triple, store_bytes_per_triple_small, dict_bytes_per_term,
-# wasm_bundle_bytes — and NOTHING else. It deliberately SKIPS every wall-clock timing measurement (the
-# min-of-3 load loop, the min-of-5 parse loop, the query-latency loops, RDFS-inference timing, wasm-opt
-# trend) AND every well-known / crate-example suite (sp2b/dbpsb/watdiv/bsbm/lubm/deeptax/sameas/shacl/
-# geo/fts/vector/rsp/hdt/solid/nlq/zk). This is the FAST, DETERMINISTIC form of the per-PR / merge_group
-# bench gate (bench.yml): the deterministic byte-count RATCHET (scripts/perf-gate.py) still hard-gates
-# every PR against bench/perf-baseline.json — a pure function of the code, seconds not minutes, immune to
-# shared-runner noise — while the noisy latency suites are RELOCATED to the EC2 full-suite lane
-# (bench-ec2.yml; #3784: MANUAL DISPATCH ONLY, cron retired with the descoped AWS OIDC role)
-# so they no longer drag the merge queue or flap the gate. The stanzas below are the EXACT same load/wasm
-# commands the full run uses (single source of truth), just without the timing/suite blocks.
 PARSE_ONLY=0
 DET_ONLY=0
 if [ "${1:-}" = "--parse-only" ]; then
@@ -59,12 +24,13 @@ else
   SCALE="${1:-200000}"
   OUT="${2:-bench-results.json}"
 fi
-CLI=target/release/sparq-cli
-GEN=target/release/sparq-bench
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+CLI="$TARGET_DIR/release/sparq-cli"
+GEN="$TARGET_DIR/release/sparq-bench"
+# A failed run must not leave a previous result available to the publisher.
+if [ -f "$OUT" ]; then rm -f -- "$OUT"; fi
 Q=bench/qlever-synthetic/queries
-# Operator-coverage suite (one query per SPARQL operator family). Wall-clock /
-# trend-only like the query latencies above — NOT a hard perf-gate (only the byte/parse
-# metrics in scripts/perf-gate.py are gated). Registry: bench/benchmarks.toml (operator-coverage).
+# Operator latency and allocation measurements use the same query files.
 OPQ=bench/operators/queries
 # SP2Bench (well-known suite) — per-commit subset + fixed-corpus generator.
 # Trend-only latency like the operator suite, PLUS a hard expected-rows correctness diff.
@@ -214,7 +180,7 @@ emit_json() {
   python3 - "$RES" <<'PY'
 import sys, json
 rows = [l.rstrip("\n").split("\t") for l in open(sys.argv[1]) if l.strip()]
-print(json.dumps([{"name": n, "unit": u, "value": float(v)} for n, u, v in rows], indent=2))
+print(json.dumps([{"name": n, "unit": u, "value": int(v) if v.isdecimal() else float(v)} for n, u, v in rows], indent=2))
 PY
 }
 
@@ -235,7 +201,7 @@ assert_wasm_simd128() {
   rustup target list --installed 2>/dev/null | grep -q wasm32-unknown-unknown || return 0
   command -v python3 >/dev/null 2>&1 || return 0
   [ -f scripts/check-wasm-features.py ] || return 0
-  local probe="target/wasm32-unknown-unknown/release-wasm/sparq_wasm.wasm"
+  local probe="$TARGET_DIR/wasm32-unknown-unknown/release-wasm/sparq_wasm.wasm"
   if CARGO_PROFILE_RELEASE_WASM_STRIP=none cargo build --profile release-wasm -q -p sparq-wasm --target wasm32-unknown-unknown 2>/dev/null; then
     if [ -f "$probe" ] && ! python3 scripts/check-wasm-features.py "$probe" --require simd128; then
       echo "ci-bench: FATAL — wasm gate build is missing +simd128 (workspace .cargo/config.toml regressed?)" >&2
@@ -280,15 +246,85 @@ if [ "$PARSE_ONLY" = "1" ]; then
   exit 0
 fi
 
-# (sq-6vshe.6, MAINTAINER-DIRECTED) --deterministic-only: emit ONLY the DETERMINISTIC
-# byte-count / memory-layout metrics the perf-gate HARD-gates, then exit. This is the FAST per-PR /
-# merge_group form (bench.yml): NO timing loops, NO well-known / crate-example suites. Every command
-# here is byte-for-byte the same one the full run below uses (one load summary for store/dict bytes,
-# one compressed-profile load, one fixed-scale small load, one wasm build) — so the ratchet compares
-# the identical values, just measured without the noisy latency work. `add` is idempotent-per-name;
-# the full run measures these too when it runs on the nightly EC2 lane.
+source scripts/lib/bench-resources.sh
+
+# Validate before doing shell arithmetic, which treats empty fields as zero.
+positive_reading() {
+  if [[ ! "$2" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ci-bench: missing or invalid $1: '$2'" >&2
+    exit 1
+  fi
+}
+
+measure_resources() (
+  # Pin term assignment and the corpus independently of the latency scale.
+  export RAYON_NUM_THREADS=4 SPARQ_STORE_PROFILE=raw
+  unset SPARQ_EMIT_FORMAT
+  local corpus="$TMP/data.nt" triples mode bytes bpt peak
+  if [ "$SCALE" != 200000 ]; then
+    corpus="$TMP/resources.nt"
+    "$GEN" dump 200000 "$corpus" >/dev/null
+  fi
+  "$CLI" memstat "$corpus" ntriples > "$TMP/memstat"
+  triples=$(bench_memstat_field "$TMP/memstat" triples)
+  positive_reading triples "$triples"
+
+  for mode in raw compressed; do
+    local args=() name=disk_index_bytes_per_triple
+    if [ "$mode" = compressed ]; then
+      args=(compressed)
+      name=comp_disk_index_bytes_per_triple
+    fi
+    "$CLI" save "$corpus" ntriples "$TMP/$mode" "${args[@]}"
+    bytes=$(bench_index_bytes "$TMP/$mode")
+    positive_reading "$mode index bytes" "$bytes"
+    # Round to whole bytes per distinct triple, like the in-memory ratchet.
+    bpt=$(( (bytes + triples / 2) / triples ))
+    positive_reading "$name" "$bpt"
+    add "$name" bytes "$bpt"
+    rm -rf "$TMP/$mode"
+  done
+
+  if [ "$DET_ONLY" = 0 ]; then
+    peak=$(bench_memstat_field "$TMP/memstat" vm_hwm_bytes)
+    positive_reading load_peak_rss_bytes "$peak"
+    add load_peak_rss_bytes bytes "$peak"
+    # Bound both the dictionary workspace and the external sort run size.
+    export SPARQ_DICT_SPILL=1 SPARQ_DICT_SPILL_BUDGET_MB=64 SPARQ_BUILD_COMPRESSED=0
+    peak=$(bench_build_peak_bytes "$TMP/build.time" "$CLI" build "$corpus" ntriples "$TMP/external" 1)
+    positive_reading build_peak_rss_bytes "$peak"
+    bench_index_bytes "$TMP/external" >/dev/null
+    add build_peak_rss_bytes bytes "$peak"
+    rm -rf "$TMP/external"
+    bytes=$(wc -c < "$CLI" | tr -d ' ')
+    positive_reading cli_binary_bytes "$bytes"
+    add cli_binary_bytes bytes "$bytes"
+  fi
+)
+
+# Use the stripped release artifact before the SIMD probe rebuilds it.
+measure_wasm() {
+  local bytes
+  if ! rustup target list --installed 2>/dev/null | grep -q wasm32-unknown-unknown; then
+    echo "note: wasm_bundle_bytes skipped (wasm32-unknown-unknown unavailable)" >&2
+    return
+  fi
+  cargo build --profile release-wasm -q -p sparq-wasm --target wasm32-unknown-unknown
+  WASM_BIN="$TARGET_DIR/wasm32-unknown-unknown/release-wasm/sparq_wasm.wasm"
+  bytes=$(wc -c < "$WASM_BIN" | tr -d ' ')
+  positive_reading wasm_bundle_bytes "$bytes"
+  add wasm_bundle_bytes bytes "$bytes"
+}
+
+# Cargo checks freshness even if the release artifacts came from a cache.
+cargo build --locked --release -q -p sparq-cli -p sparq-bench
+"$GEN" dump "$SCALE" "$TMP/data.nt" >/dev/null
+cargo run --locked --release -q --manifest-path bench/alloc-track/Cargo.toml \
+  --bin alloc_track -- --operators-only --scale 2000 --iters 3 | \
+  python3 scripts/lib/bench_allocations.py "$DET_ONLY" >> "$RES"
+measure_resources
+
 if [ "$DET_ONLY" = "1" ]; then
-  "$GEN" dump "$SCALE" "$TMP/data.nt" >/dev/null 2>&1
   # store/dict bytes-per-{triple,term} — DETERMINISTIC memory-layout from the load summary line.
   "$CLI" bench "$TMP/data.nt" ntriples "$Q" 1 count >/dev/null 2>"$TMP/e" || true
   dbtriple=$(grep -oE '\([0-9]+ B/triple\)' "$TMP/e" | head -1 | grep -oE '[0-9]+' | head -1)
@@ -305,13 +341,7 @@ if [ "$DET_ONLY" = "1" ]; then
   "$CLI" bench "$TMP/fix.nt" ntriples "$Q" 1 count >/dev/null 2>"$TMP/fe" || true
   dbtriple2=$(grep -oE '\([0-9]+ B/triple\)' "$TMP/fe" | head -1 | grep -oE '[0-9]+' | head -1)
   [ -n "${dbtriple2:-}" ] && add store_bytes_per_triple_small bytes "$dbtriple2"
-  # wasm bundle size (bytes, DETERMINISTIC) — same release-wasm profile the shipped bundle uses.
-  if rustup target list --installed 2>/dev/null | grep -q wasm32-unknown-unknown; then
-    if cargo build --profile release-wasm -q -p sparq-wasm --target wasm32-unknown-unknown 2>/dev/null; then
-      DET_WASM=$(ls target/wasm32-unknown-unknown/release-wasm/*.wasm 2>/dev/null | head -1)
-      [ -n "${DET_WASM:-}" ] && add wasm_bundle_bytes bytes "$(wc -c < "$DET_WASM" | tr -d ' ')"
-    fi
-  fi
+  measure_wasm
   # (sq-3ul2n.2) assert the gate build carries +simd128 — AFTER wasm_bundle_bytes read the
   # stripped artifact (this clobbers it with an unstripped probe; nothing below reuses it).
   assert_wasm_simd128
@@ -319,8 +349,6 @@ if [ "$DET_ONLY" = "1" ]; then
   echo "wrote $OUT (--deterministic-only):"; cat "$OUT"
   exit 0
 fi
-
-"$GEN" dump "$SCALE" "$TMP/data.nt" >/dev/null 2>&1
 
 # load (seconds, smaller better) — the "loaded … in Xs" line goes to stderr; min over 3 runs.
 : > "$TMP/loads"
@@ -742,7 +770,7 @@ fi
 # build+run (release compile of bench_text + N=100000 corpus) OFF the per-PR path — we gate this
 # hook to the MAIN tier: it runs on push-to-main (GITHUB_REF=refs/heads/main) and on a LOCAL run
 # (GITHUB_REF unset, so devs/`bench/fts/run.sh` still work), but is SKIPPED on the PR tier. The
-# deterministic correctness gate therefore runs once per merge to main (alongside the other
+# deterministic correctness gate therefore runs on main after merges (alongside the other
 # example-building suites), not on every PR build. run.sh is the self-asserting entry point: it
 # runs bench_text on the pinned N=100000/seed=0 corpus and asserts each workload's hit count +
 # the integer index bytes-per-doc vs expected.tsv internally (exit 1 on any drift), failing the
@@ -845,7 +873,7 @@ fi
 # LUBM/SHACL hooks get for free — and keep the example build off per-PR CI — we PIN this hook to the
 # MAIN/local tier: it runs on push-to-main (GITHUB_REF=refs/heads/main) and on a LOCAL run
 # (GITHUB_REF unset, so devs/bench/rsp/run.sh still work), but is SKIPPED on the PR tier. The
-# DETERMINISTIC per-window row-count gate therefore runs once per merge to main. run.sh asserts every
+# DETERMINISTIC per-window row-count gate therefore runs on main after merges. run.sh asserts every
 # `rsp_*_rows` vs expected.tsv internally (exit 1 on drift), failing the whole ci-bench run on a
 # regression exactly like LUBM/FTS. We harvest run.sh's `<metric>\t<value>\t<unit>` stdout:
 # `*_rows` are DETERMINISTIC per-window counts (emitted for the dashboard's RSP-QL card; correctness
@@ -886,7 +914,7 @@ fi
 # LUBM/SHACL hooks get for free and keep the example build off per-PR CI — we PIN this hook to the
 # MAIN/local tier: it runs on push-to-main (GITHUB_REF=refs/heads/main) and on a LOCAL run
 # (GITHUB_REF unset, so dev `bench/hdt/run.sh` still works), but is SKIPPED on the PR tier. The
-# DETERMINISTIC load-and-decode count gate therefore runs once per merge to main. run.sh asserts
+# DETERMINISTIC load-and-decode count gate therefore runs on main after merges. run.sh asserts
 # every `count`-unit metric vs expected.tsv internally (exit 1 on drift), failing the whole ci-bench
 # run on a regression exactly like LUBM/FTS/RSP. We harvest run.sh's `<metric>\t<value>\t<unit>`
 # stdout: the `snikmeta_*` counts are DETERMINISTIC (emitted for the dashboard's HDT card; correctness
@@ -1067,14 +1095,7 @@ infs=$("$CLI" reason "$TMP/inf.ttl" turtle rdfs 2>&1 | grep -oE 'in [0-9.]+s' | 
 # build` `.wasm`, not the post-wasm-bindgen/wasm-opt npm artifact, so it tracks the profile
 # the shipped bundle uses. Skipped gracefully when the wasm target isn't installed.
 WASM_BIN=""
-if rustup target list --installed 2>/dev/null | grep -q wasm32-unknown-unknown; then
-  if cargo build --profile release-wasm -q -p sparq-wasm --target wasm32-unknown-unknown 2>/dev/null; then
-    WASM_BIN=$(ls target/wasm32-unknown-unknown/release-wasm/*.wasm 2>/dev/null | head -1)
-    if [ -n "${WASM_BIN:-}" ]; then
-      add wasm_bundle_bytes bytes "$(wc -c < "$WASM_BIN" | tr -d ' ')"
-    fi
-  fi
-fi
+measure_wasm
 
 # (sq-7d3dj.14) wasm_opt_bundle_bytes — TREND-ONLY shipped size after wasm-opt -Oz.
 # The raw wasm_bundle_bytes above is the HARD-GATED deterministic ratchet (scripts/perf-gate.py,

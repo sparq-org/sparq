@@ -165,7 +165,7 @@ class Wiring(unittest.TestCase):
                     if step.get("uses") == ACTION:
                         self.assertIn(step["with"]["bundle"], wasm_bundle.BUNDLES)
                         used.setdefault(path.name, set()).add(step["with"]["bundle"])
-        # js.yml is the lane that tests every published bundle, and runs on every push to main.
+        # js.yml is the lane that tests every published bundle, and runs on main after any change.
         steps = yaml.safe_load((ROOT / ".github/workflows/js.yml").read_text())["jobs"]["js"]["steps"]
         web = next(i for i, step in enumerate(steps) if step.get("with") == {"bundle": "web"})
         self.assertIn("npm run check:wasm-types", [step.get("run") for step in steps[web:]])
