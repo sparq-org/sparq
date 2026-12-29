@@ -9,6 +9,9 @@
 // palette.tsx) — same pattern, different shell: the website palette is navigational (jump to a
 // surface/page); this one is OPERATIONAL (run a verb over the live store).
 //
+// RESOURCES. A search also looks up the dataset's resources in the completion index that the SPARQL
+// editor uses, and opens the chosen one in Browse.
+//
 // CONTRIBUTOR REGISTRY. The palette is mounted once (in the Workbench). The shell + each tool
 // contribute their commands via `useRegisterPaletteCommands` while mounted; the palette renders the
 // flattened, grouped result. A ref-backed registry + a useSyncExternalStore read keeps a tool that
@@ -17,12 +20,18 @@
 // fuzzy filter + keyboard nav + a11y; the dialog is the shared `radix-ui` primitive.
 
 import * as React from "react";
-import { Command } from "cmdk";
+import { Command, useCommandState } from "cmdk";
 import { Dialog as DialogPrimitive } from "radix-ui";
-import { Search, CornerDownLeft } from "lucide-react";
+import { Search, CircleDot, CornerDownLeft } from "lucide-react";
 import { selectedOptionStore } from "@sparq/client";
 
 import { focusSelectedTab } from "@/components/workbench/tab-strip";
+import { useWorkbench } from "@/components/workbench/workbench-context";
+import { findDatasetTerms } from "@/lib/dataset-terms";
+import { useEngine } from "@/lib/engine-context";
+import { abbreviateIri } from "@/lib/iri-label";
+import type { DatasetTerm } from "@/lib/sparql-completion";
+import { loadTermCompletion } from "@/lib/text-wasm";
 import { useDialogEscape } from "@/lib/use-dialog-escape";
 import { cn } from "@/lib/utils";
 import {
@@ -95,6 +104,8 @@ function usePaletteCommands(): PaletteCommand[] {
 function scoreItem(value: string, search: string, keywords?: string[]): number {
   const q = search.trim().toLowerCase();
   if (!q) return 1;
+  // The index has matched it, perhaps in spite of a typo, and ranked it.
+  if (value.startsWith(RESOURCE_VALUE)) return 0.1;
   const title = value.toLowerCase();
   if (title === q) return 1;
   if (title.startsWith(q)) return 0.9;
@@ -103,6 +114,9 @@ function scoreItem(value: string, search: string, keywords?: string[]): number {
   if (hay.includes(q)) return 0.4;
   return 0;
 }
+
+/** Starts the `value` of a resource's row. */
+const RESOURCE_VALUE = "resource:";
 
 // ── The provider + palette ────────────────────────────────────────────────────────────────────
 
@@ -262,17 +276,17 @@ function CommandPaletteDialog({
         >
           <DialogPrimitive.Title className="sr-only">Command palette</DialogPrimitive.Title>
           <DialogPrimitive.Description className="sr-only">
-            Type to fuzzy-search every tool, action, recent query, and named graph, then press
-            Enter to run it.
+            Type to fuzzy-search every tool, action, recent query, named graph, and resource in
+            the dataset, then press Enter to run it.
           </DialogPrimitive.Description>
 
-          <Command label="Search tools, actions, recent queries and graphs" className="flex flex-col" filter={scoreItem}>
+          <Command label="Search tools, actions, recent queries, graphs and resources" className="flex flex-col" filter={scoreItem}>
             <div className="flex items-center gap-2 border-b px-3">
               <Search className="size-4 shrink-0 text-muted-foreground" aria-hidden />
               <PaletteInput
                 optionList={optionList}
                 autoFocus
-                placeholder="Run a tool, action, recent query, or jump to a graph…"
+                placeholder="Run a tool, action or recent query, or find a graph or resource…"
                 className="h-12 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
               />
               <kbd className="hidden rounded border px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground sm:inline-block">
@@ -286,16 +300,13 @@ function CommandPaletteDialog({
               </Command.Empty>
 
               {groups.map(({ group, commands: rows }) => (
-                <Command.Group
-                  key={group}
-                  heading={group}
-                  className="px-1 pb-1 text-xs font-medium text-muted-foreground [&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1.5"
-                >
+                <Command.Group key={group} heading={group} className={GROUP}>
                   {rows.map((c) => (
                     <PaletteItem key={c.id} command={c} onRun={() => runCommand(c)} />
                   ))}
                 </Command.Group>
               ))}
+              <ResourceGroup runCommand={runCommand} />
             </Command.List>
 
             <div className="flex items-center justify-between gap-2 border-t px-3 py-2 text-[11px] text-muted-foreground">
@@ -314,19 +325,72 @@ function CommandPaletteDialog({
   );
 }
 
+const GROUP =
+  "px-1 pb-1 text-xs font-medium text-muted-foreground [&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1.5";
+
+/** How many resources the palette offers. */
+const MAX_RESOURCES = 8;
+/** The first lookup builds the index, so wait until the typing pauses. */
+const RESOURCE_DELAY_MS = 150;
+
+/** The dataset's resources that match the search, by label or IRI. Each opens in Browse. */
+function ResourceGroup({ runCommand }: { runCommand: (command: PaletteCommand) => void }) {
+  const search = useCommandState((state) => state.search).trim();
+  const { storeEpoch, storeSize, serializeStore } = useEngine();
+  const workbench = useWorkbench();
+  const [found, setFound] = React.useState<{ search: string; terms: DatasetTerm[]; note?: string } | null>(null);
+  React.useEffect(() => {
+    if (search.length < 2 || storeSize === 0) return;
+    let current = true;
+    const timer = setTimeout(() => {
+      findDatasetTerms({ storeEpoch, storeSize, serializeStore }, search, MAX_RESOURCES, loadTermCompletion).then(
+        (terms) => current && setFound({ search, terms }),
+        (error: unknown) =>
+          current && setFound({ search, terms: [], note: error instanceof Error ? error.message : String(error) }),
+      );
+    }, RESOURCE_DELAY_MS);
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+  }, [search, storeEpoch, storeSize, serializeStore]);
+
+  if (found?.search !== search || !workbench) return null;
+  if (found.note) return <p className="px-3 py-1.5 text-xs text-muted-foreground">{found.note}</p>;
+  return (
+    <Command.Group heading="Resources" className={GROUP}>
+      {found.terms.map(({ iri, label }) => {
+        const command: PaletteCommand = {
+          id: iri,
+          group: "Resources",
+          title: label ?? abbreviateIri(iri),
+          blurb: iri,
+          icon: CircleDot,
+          run: () => workbench.openWith({ tool: "browse", scope: { kind: "all" }, filters: [], entity: iri }),
+        };
+        return (
+          <PaletteItem key={iri} value={RESOURCE_VALUE + iri} command={command} onRun={() => runCommand(command)} />
+        );
+      })}
+    </Command.Group>
+  );
+}
+
 function PaletteItem({
   command,
+  // Lead with the title (so the scorer matches it), append the id as an invisible
+  // disambiguator so two rows with the same title do not collide in cmdk's value map.
+  value = `${command.title} ${command.id}`,
   onRun,
 }: {
   command: PaletteCommand;
+  value?: string;
   onRun: () => void;
 }) {
   const Icon = command.icon;
   return (
     <Command.Item
-      // Lead with the title (so the scorer matches it), append the id as an invisible
-      // disambiguator so two rows with the same title do not collide in cmdk's value map.
-      value={`${command.title} ${command.id}`}
+      value={value}
       keywords={command.keywords}
       disabled={command.disabled}
       onSelect={onRun}

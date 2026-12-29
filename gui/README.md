@@ -239,7 +239,7 @@ The **file ingest library** is a shared zero-server multi-file upload harness fo
 
 **UI layer** — `<Dropzone>` (standalone dashed panel + keyboard-accessible button), `<DropTarget>` (wraps children as a drop surface with a hover overlay), and `useFileDrop` (raw drag/drop wiring for custom affordances). All three consume the same `IngestResult` contract, so callers surface accepted and rejected files identically.
 
-## Completion in the SPARQL editor
+## Completion and resource lookup
 
 `WorkbenchSparqlEditor` offers variables of the query, prefixes, and the dataset's IRIs, found by
 IRI, local name or label. This works in Query, Plan, Graph view, the query builder, lens editors
@@ -254,6 +254,14 @@ bundle, fetched by the first lookup. Both hosts use the same path, because both 
 in-tab store. The index covers the data as loaded: a term that occurs only in triples added by
 inference is not offered. Indexing runs on the page's own thread, so it is off above
 `MAX_INDEXED_QUADS`. Ctrl+Space and Alt+Down then say so.
+
+Two other places look up resources in the same index:
+
+- **Form fields that link to a resource** offer matches while a name or an IRI is typed, and Arrow
+  down lists them without typing. With `sh:class` or `dash:rootClass`, a field offers only what
+  `lib/term-choices.ts` selects for it, by the class hierarchy in the default graph. A new IRI can
+  still be typed.
+- **The Cmd-K palette** lists matching resources below its commands, and opens one in Browse.
 
 ## Reading an imported file again (`lib/local-files.ts`)
 

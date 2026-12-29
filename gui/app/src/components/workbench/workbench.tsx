@@ -146,8 +146,8 @@ export function Workbench() {
   return (
     // [OPUS-4.8] sq-ixc3.10 — the whole workbench is wrapped in the Cmd-K palette provider (the
     // keyboard-first spine) + the shell-actions provider, both mounted ONCE here.
-    <CommandPaletteProvider>
-      <WorkbenchProvider actions={actions}>
+    <WorkbenchProvider actions={actions}>
+      <CommandPaletteProvider>
         <ImportDrawerProvider>
         <ShellPaletteCommands
           tabs={tabs}
@@ -211,8 +211,8 @@ export function Workbench() {
           </div>
         </div>
         </ImportDrawerProvider>
-      </WorkbenchProvider>
-    </CommandPaletteProvider>
+      </CommandPaletteProvider>
+    </WorkbenchProvider>
   );
 }
 

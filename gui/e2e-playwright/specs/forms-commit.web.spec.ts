@@ -122,7 +122,7 @@ test("a value that is no RDF term is refused at its field", async ({ page }) => 
     ex:StaffShape sh:property ex:siteShape .
     ex:siteShape sh:path ex:site ; sh:name "Site" ; sh:nodeKind sh:IRI . }`, "update");
   const panel = await openForm(page, "nora");
-  const site = panel.getByRole("textbox", { name: "Site" });
+  const site = panel.getByRole("combobox", { name: "Site" });
   await site.fill("no iri");
   await expect(site).toHaveAttribute("aria-invalid", "true");
   await panel.locator("[data-form-commit]").click();

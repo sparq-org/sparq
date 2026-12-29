@@ -35,7 +35,8 @@ export type PaletteCommandGroup =
   | "Tools"
   | "Open tabs"
   | "Recent queries"
-  | "Named graphs";
+  | "Named graphs"
+  | "Resources";
 
 /** Fixed render order of the groups (matches `PaletteCommandGroup`). */
 export const PALETTE_COMMAND_GROUP_ORDER: PaletteCommandGroup[] = [
@@ -44,6 +45,7 @@ export const PALETTE_COMMAND_GROUP_ORDER: PaletteCommandGroup[] = [
   "Open tabs",
   "Recent queries",
   "Named graphs",
+  "Resources",
 ];
 
 /** How many distinct recent queries the spine remembers / offers. */
