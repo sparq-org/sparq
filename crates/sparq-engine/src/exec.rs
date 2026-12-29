@@ -62,7 +62,7 @@ mod eqjoin;
 #[cfg(all(feature = "value-join", feature = "dp-planner"))]
 mod filter_probe;
 #[cfg(feature = "value-join")]
-pub(crate) use eqjoin::{component_join_plan, literal_seed_plan};
+pub(crate) use eqjoin::{component_join_plan, join_trace, literal_seed_plan};
 
 /// The first ordered read can sort all pending changes without polling.
 #[cfg(any(

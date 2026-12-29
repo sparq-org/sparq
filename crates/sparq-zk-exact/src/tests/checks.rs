@@ -230,6 +230,7 @@ fn status_bits_and_holder_signature() {
         keys: &keys,
         snapshots: std::slice::from_ref(&s),
         agreement: None,
+        ..Default::default()
     };
     let c = Imported::import(&checked(1, Some(9), 8)).unwrap();
     let proof = relation(&r, &[&c], &inputs);
@@ -431,6 +432,7 @@ fn scoped_shared_keys_and_complete_entries() {
         keys: &keys,
         snapshots: std::slice::from_ref(&s),
         agreement: None,
+        ..Default::default()
     };
     let mut full = checked(1, Some(9), 8).document;
     full += &status(3, "c", "revocation");
@@ -565,6 +567,7 @@ fn checked_exchange() {
         keys: &keys,
         snapshots: std::slice::from_ref(&s),
         agreement: None,
+        ..Default::default()
     };
     let w = [
         (1, Some(9), 8),
@@ -695,6 +698,7 @@ fn differential_checked_age() {
         keys: &keys,
         snapshots: std::slice::from_ref(&s),
         agreement: None,
+        ..Default::default()
     };
     let matrix = local(req.shape().unwrap());
     let policy_query = format!(

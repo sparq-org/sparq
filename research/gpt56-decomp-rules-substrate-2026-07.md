@@ -119,9 +119,10 @@ lowering table:
   unmerged with zero comments. Issue drafted, **not filed** — @jeswr review
   gate per `AGENTS.md` § *Upstream contributions*.
 
-## 5. Reversal cost
+## 5. Implementation decision for steps 6 and 7
 
-The kernel stays `pub(crate)`; the only public surfaces remain the existing
-dialect entry points. If the maintainer prefers compiled-N3 as the kernel
-instead, steps 1–5 still stand (checker core, semi-naive, aggregates, fragment
-parity are prerequisites under either direction); only steps 6–7 re-plan.
+The implementation reverses the original direction and extracts the compiled N3 step
+evaluator into `crates/sparq-reason/src/n3/kernel.rs`. That evaluator already handled access
+control, metering, limits, stratification, triple terms and set-based negation.
+Datalog and RIF-Core now lower to the same private kernel, with each dialect retaining
+its own validation and the public entry points unchanged.

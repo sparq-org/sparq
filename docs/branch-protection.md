@@ -32,20 +32,31 @@ The per-job layout that used to share the file — `lint`, `test`, `test-zkrdf`,
 [`.github/workflows/ci-main.yml`](../.github/workflows/ci-main.yml), started by
 `post-merge.yml` and by dispatch. It has **no job named `ci-fast`**: two check-runs of the
 required name on one commit would let one shadow the other, and branch protection names a
-context, not a workflow. Nothing reads a `ci-fast` check-run on `main`
-(`scripts/main_health.py` and `nightly-alerts.yml` key on the workflow's own conclusion),
-so that file produces no such check and needs no summary job.
+context, not a workflow. The health report and alerts read the workflow result and its
+jobs directly. They need no `ci-fast` summary job on `main`.
 
 `strict_required_status_checks_policy` is `false` (PRs need not be rebased onto `main`
 before merging).
 
 **Landing reviewed PRs.** From a clone, run
 [`scripts/merge/merge-clean.sh <PR> <reviewed-sha> <title> [message-file]`](../scripts/merge/merge-clean.sh)
-as soon as the full head SHA has passed review. Run it again when the check ends.
+as soon as the full head SHA has passed review. Run it again when the checks end.
 Each call drains the shared queue. Only a confirmed merge of your PR returns zero.
-Keep the scripts together in one shared directory. They use the adjacent `queue/`,
-`landing-slots.tsv`, `main-hold.txt` and optional `cancel-stale-runs.py`.
+Keep the scripts together in one shared directory. The adjacent `queue/` decides the order.
+The scripts also read `main-hold.txt` and can run `cancel-stale-runs.py`.
 Use `merge_queue.py list` to see who needs to act and `merge_queue.py leave <PR>` to withdraw.
+
+The local queue waits for `ci-fast` and the newest `docs-quality.yml` run on the
+reviewed head. A missing, successful or skipped docs run is fine. Fix a failure,
+timeout or cancellation unless a newer run or attempt supersedes it. A rerun of
+`ci-fast` leaves the docs result in place. The queue checks both workflows again
+before squashing and stops if it cannot read the results.
+
+If the same docs fault is on `main` and unrelated to this PR, pass
+`SIDE_CHECK_OK="<reason>"`. The queue saves the nonempty reason for that head
+alone and prints it at merge, even when someone else drains the queue.
+`FIXES_MAIN=1` skips the wait for pending docs checks. A known failure still
+needs a reason.
 
 An older PR reserves overlapping crates and conflicting changes for up to 100 minutes
 per reviewed head or automatic rerun. Repeating the command keeps the original deadline.
@@ -58,7 +69,7 @@ can supersede an older local build. The queue checks main again immediately
 before the squash. The merge API pins only the reviewed head.
 
 Use `FIXES_MAIN=1` only for the fix of a broken main. It bypasses the queue order,
-the red `ci-main` check and local holds. Release branches starting with `release-plz`
+the red `ci-main` check and the local hold. Release branches starting with `release-plz`
 always need a person. Even fixes wait while an open PR carries `release:landing`
 or an untagged workspace version is missing suite starts on its version commit.
 Each release hold expires with a warning after three hours.
@@ -256,7 +267,7 @@ non-blocking lane:
   before anything else. They are Python only and invoke no cargo at all — which is
   why they can run on a tier that installs no toolchain, and why nothing in those suites
   may shell out to cargo. On a prose-only pull request they do not run. They also remain
-  in the non-blocking `docs-quality` lane, which covers the diffs that do not reach the
+  in the `docs-quality` lane, which covers the diffs that do not reach the
   gate. A test derived from the workflow itself asserts the property behind this: for
   every script a step of the required job runs, a diff confined to that script still
   reaches the step that runs it.
@@ -278,9 +289,9 @@ non-blocking lane:
   origin/main` prints the tier, the reason for it, the crates it selected, and the exact
   commands the job would run.
 
-### Everything else is non-blocking
+### Workflows outside branch protection
 
-All other workflows are informational. The heavy suites run **on `main` and on demand**,
+The local queue also checks `docs-quality`. The heavy suites run **on `main` and on demand**,
 not on pull requests. "Daily" below means at most once a day, and only when something they read
 was merged since their last run. A first failure does not wait for the next day when a path that the
 table names changed (see "Suites on `main` run once for several merges"):
@@ -300,11 +311,16 @@ table names changed (see "Suites on `main` run once for several merges"):
 | `miri.yml` | nightly + `workflow_dispatch` |
 | `container-scan.yml`, `vectorized-feature-off.yml` | after merges to `main` that touch their inputs + `workflow_dispatch` (container-scan also nightly) |
 
-When one of these fails on `main`, `nightly-alerts.yml` or, for a suite that `post-merge.yml`
-started, the `alerts` job there (after the next merge or on the hour) opens or updates one
-`[nightly]` issue for that workflow. The description lists the jobs that failed and have
-not passed since; comments report newly failing jobs and each fuzz finding. Close the
-issue by hand.
+`nightly-alerts.yml` takes a runner only for a watched run on `main` that ends in
+`failure`, `timed_out` or `startup_failure`. A failing workflow gets one open
+`[nightly]` issue. Its description lists jobs that still need to pass. Comments
+report new failures and individual fuzz findings.
+
+After a merge and on the hourly schedule, `nightly_alert.py --catch-up` checks all
+watched workflows, including those that sent no alert. It records failed advisory
+jobs in green runs and uses annotations to tell timeouts from ordinary cancellations.
+**The trade-off** is that a recovery closes the issue at the next pass instead of
+immediately. Skipped jobs stay on the list, and fuzz findings still need manual review.
 
 To run a heavy suite on a branch before merging, dispatch it on that branch, e.g.
 `gh workflow run ci.yml --ref <branch>`. **Add the `bench` label to a PR to run
@@ -339,21 +355,28 @@ falls back to everything. It keeps both whole exchanges and defers the long test
 [`check-exact-tests.py`](../scripts/check-exact-tests.py) to the full prover suites.
 [`zk-exact-engine`](../.github/workflows/zk-exact-engine.yml) runs those suites on `main` after
 relevant merges, including dependency changes, and on manual dispatch. It also checks the
-compact index, JSON ordering and answers adapter.
+compact index, JSON ordering, the answers adapter and the WebAssembly bindings of the
+post-quantum method.
 
 ### Suites on `main` run once for several merges
 
-A merge does not start the suites themselves. It starts
-[`post-merge.yml`](../.github/workflows/post-merge.yml), which also has an hourly schedule
-(GitHub may start such a run late or skip it) and whose script, `scripts/post_merge_batch.py`,
-starts the suites listed in [`ci/post-merge.toml`](../ci/post-merge.toml) on `main`'s newest
-commit. The table gives each suite the paths it reads and the shortest time between two runs. A
-suite starts when both hold:
+Each merge triggers [`post-merge.yml`](../.github/workflows/post-merge.yml). A newer
+push can replace a waiting push because it covers all changes since each suite last
+ran. Separate groups by event and by `all` or `due` protect the hourly failure check
+and manual requests for every suite. Active runs finish. All groups share a job
+queue so starts cannot overlap. One job checks out `main` once, starts
+the suites that are due, updates issues and retries jobs that got no runner. A failed
+step leaves the job red and the remaining steps still run.
 
-- a file that matches its paths changed since the commit of its newest run on `main` that passed
-  or failed, or that is still going;
-- its interval has passed since that run started. A first failure does not wait when a path the
-  table names changed, so that a fix is confirmed soon; a suite that failed twice in a row waits.
+`scripts/post_merge_batch.py` starts the suites listed in
+[`ci/post-merge.toml`](../ci/post-merge.toml) on the newest commit on `main`.
+The table gives each suite the paths it reads and the shortest time between runs.
+A suite starts when both conditions hold.
+
+- A matching file changed since the commit of its newest run on `main` that passed,
+  failed or is still going.
+- Its interval has passed since that run started. A first failure does not wait when a path
+  the table names changed, so that a fix is confirmed soon. A suite that failed twice in a row waits.
 
 A suite whose inputs did not change does not run again, however long ago it last ran and even
 when it is red. The exception is a check that tries new random inputs in every run (`idle_hours` in
@@ -425,11 +448,11 @@ breaks the receipt verifier, `proof-methods` or a JavaScript package it feeds, t
 conformance scores, and the Windows, mapped and owned storage backings. Dispatch the suite on
 the branch when a change is likely to affect one.
 
-**When main is red.** Only `ci-fast` gates a merge; the full suites run after it,
-so main can go red after a merge that passed every pre-merge check. `nightly-alerts` opens one
-issue per failing workflow, and `scripts/main_health.py` reports every suite's newest run on
-main, the commit it ran on, and the merges since that suite last passed. Run it before
-merging anything else.
+**When main is red.** Branch protection requires only `ci-fast`. The full suites run after merging,
+so main can go red after a merge that passed every pre-merge check. The immediate alert and
+the catch-up pass share one issue per failing workflow. `scripts/main_health.py` reports
+every suite's newest run on main, the commit it ran on, and the merges since that suite
+last passed. Run it before merging anything else.
 
 **While `ci-main` is red on main, merge only the fix.** Fix forward if the cause is obvious
 and the fix is small. Otherwise revert: take the suspects `main_health.py` names, `git revert
