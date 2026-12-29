@@ -343,7 +343,7 @@ jobs:
           python3 scripts/tests/test_site_preview_publish.py
           python3 scripts/tests/test_inference_corpus_cache.py
           python3 scripts/tests/test_nightly_runner_reservation.py
-          python3 scripts/tests/test_ci_nightly_freshness.py
+          python3 scripts/tests/test_mutation_sweep.py
           python3 scripts/tests/test_feature_matrix_tiers.py
           python3 scripts/check-advisory-registry.py --self-test
           shellcheck scripts/tests/test_reason_dl_same_box_keys.sh

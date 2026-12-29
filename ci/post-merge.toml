@@ -6,7 +6,8 @@
 #     one on its way), and a file that changed in between matches `paths`;
 #   * `hours` have passed since that run started. A first failure does not wait, unless every
 #     change starts the suite (no `paths`, or `**` in them).
-# With no such change the suite does not run, however long ago it last did.
+# With no such change the suite does not run, however long ago it last did, unless it has
+# `idle_hours`.
 #
 # `workflow`  a file in .github/workflows. It needs a `workflow_dispatch` trigger and no push
 #             trigger for main. A workflow may have several entries: any of them can start it.
@@ -14,6 +15,11 @@
 #             the same commit.
 # `paths`     GitHub's filter syntax: `*`, `**`, and a leading `!` to exclude; the last match
 #             wins. Without it every change counts.
+# `idle_hours`  start the suite also without a change, when its last run is this old: only for one
+#             that tries new inputs in every run.
+# `own_runs_only`  true: a run that a person starts does or can do other work than the one started
+#             from here (it has inputs, or looks at who started it). So it does not count as the
+#             suite's last run, and it neither opens nor clears the suite's alert issue.
 #
 # scripts/tests/test_pr_trigger_policy.py checks this file against the workflows.
 
@@ -454,3 +460,183 @@ paths = [
   "scripts/check-vectorized-feature-off.py",
   "scripts/tests/test_vectorized_feature_off.py",
 ]
+
+# --- The daily checks: too long to follow each merge, and no release waits for them. They wait
+# in runner lanes of their own (scripts/tests/test_pr_trigger_policy.py). The crates depend on
+# each other, so a change to any of them counts for each check.
+
+# Its tests read files all over the repository.
+[[suite]]
+workflow = "ci.yml"
+hours = 24
+own_runs_only = true
+
+# The same tests with other features.
+[[suite]]
+workflow = "feature-matrix.yml"
+hours = 24
+
+# The site bundles crates, documents and papers.
+[[suite]]
+workflow = "nightly-full-sweep.yml"
+hours = 24
+own_runs_only = true
+
+[[suite]]
+workflow = "kani.yml"
+hours = 24
+paths = [
+  "crates/**",
+  "vendor/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain*",
+  ".cargo/**",
+  "ci/formal-verification.toml",
+  "scripts/check-fv-manifest.py",
+  "scripts/fv_select.py",
+  ".github/workflows/kani.yml",
+]
+
+[[suite]]
+workflow = "formal-verification.yml"
+hours = 24
+paths = [
+  "crates/**",
+  "vendor/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain*",
+  ".cargo/**",
+  "ci/formal-verification.toml",
+  "scripts/check-fv-manifest.py",
+  "scripts/fv_select.py",
+  ".github/requirements/docs-quality.txt",
+  ".github/workflows/kani.yml",
+  ".github/workflows/formal-verification.yml",
+]
+
+[[suite]]
+workflow = "asan.yml"
+hours = 24
+paths = [
+  "crates/**",
+  "vendor/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain*",
+  ".cargo/**",
+  "bench/qlever-olympics/**",
+  "scripts/ci-free-disk.sh",
+  ".github/workflows/asan.yml",
+]
+
+[[suite]]
+workflow = "datalog-souffle.yml"
+hours = 24
+paths = [
+  "crates/**",
+  "vendor/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain*",
+  ".cargo/**",
+  ".github/workflows/datalog-souffle.yml",
+]
+
+[[suite]]
+workflow = "shacl-diff-fuzz.yml"
+hours = 24
+own_runs_only = true
+paths = [
+  "crates/**",
+  "vendor/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain*",
+  ".cargo/**",
+  ".github/workflows/shacl-diff-fuzz.yml",
+]
+
+# These four try new random inputs in every run, so a run without a change can still find
+# something: they also start once a week.
+[[suite]]
+workflow = "fuzz.yml"
+hours = 24
+# Under a week: GitHub deletes a cache that nobody read for seven days, and it holds the corpus.
+idle_hours = 144
+own_runs_only = true
+paths = [
+  "crates/**",
+  "vendor/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain*",
+  ".cargo/**",
+  "fuzz/**",
+  "bench/differential-divergences.json",
+  "scripts/ci-free-disk.sh",
+  "scripts/ci-fuzz-replay-guard.sh",
+  "scripts/ci_report_finding.py",
+  "scripts/lib/bot_issues.py",
+  ".github/workflows/fuzz.yml",
+]
+
+[[suite]]
+workflow = "differential.yml"
+hours = 24
+idle_hours = 168
+own_runs_only = true
+paths = [
+  "crates/**",
+  "vendor/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain*",
+  ".cargo/**",
+  "bench/differential-divergences.json",
+  "scripts/ci_report_finding.py",
+  "scripts/lib/bot_issues.py",
+  ".github/workflows/differential.yml",
+]
+
+[[suite]]
+workflow = "differential-update.yml"
+hours = 24
+idle_hours = 168
+own_runs_only = true
+paths = [
+  "crates/**",
+  "vendor/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain*",
+  ".cargo/**",
+  "bench/differential-divergences.json",
+  "scripts/ci_report_finding.py",
+  "scripts/lib/bot_issues.py",
+  ".github/workflows/differential-update.yml",
+]
+
+[[suite]]
+workflow = "metamorph.yml"
+hours = 24
+idle_hours = 168
+own_runs_only = true
+paths = [
+  "crates/**",
+  "vendor/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain*",
+  ".cargo/**",
+  "scripts/ci_report_finding.py",
+  "scripts/lib/bot_issues.py",
+  ".github/workflows/metamorph.yml",
+]
+
+# The largest single claim on the runners, and advisory, so once in four weeks at most.
+# It runs the tests of nearly every crate, and they read files all over the repository.
+[[suite]]
+workflow = "mutants.yml"
+hours = 672

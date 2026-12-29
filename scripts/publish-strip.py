@@ -6,7 +6,7 @@ WHY
 The crates.io publish set (release-plz.toml's `version_group`, every workspace member
 without `publish = false`) is the focused core: sparq-core, the engine, reasoner, SHACL,
 HDT, the server and the CLI. Several of those crates reach research crates (sparq-zk,
-sparq-trust, sparq-policy, sparq-solid, sparq-terse, ...) through *optional* features.
+sparq-trust, sparq-policy, sparq-reason-ql, sparq-solid, sparq-terse, ...) through *optional* features.
 `cargo publish` refuses a crate whose manifest names any dependency that is not on the
 registry, optional or not, so without this script every such edge would drag its whole
 research subtree onto crates.io (28 crates instead of 12).

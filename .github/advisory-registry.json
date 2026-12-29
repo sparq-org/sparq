@@ -23,7 +23,7 @@
    "registered": "2026-07-06"
   },
   "mutation ratchet (cargo-mutants, advisory)": {
-   "workflow": "ci.yml",
+   "workflow": "mutants.yml",
    "job_id": "mutants-nightly-advisory",
    "owner_bead": "sq-qcnn.11",
    "promotion_criteria": "sq-qcnn.27: all seeded ceilings pass --check AND sq-qcnn.29 nightly-fix (concurrency-cancel + sharding) is merged and seeded",
