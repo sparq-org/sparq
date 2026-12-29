@@ -302,7 +302,7 @@ println!("at {:?}, missing {:?}", answer.at, answer.gaps);
   `discard_lost()`. After an interrupted reissue, reopen the store and retry.
 - Never run two copies of one store. After restoring a backup, `sync` before the first edit.
   When the client detects a shared replica id, it makes lost adds again under a new id.
-  Removals follow the new dots and keep other shared dots only where live for the same quad.
+  Removals name every dot the add has had, but shared dots only where live for the same quad.
   The client checks all replacements against a copy of the local dataset before storing any.
 
 ## Replicating a branch

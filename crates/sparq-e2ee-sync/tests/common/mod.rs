@@ -417,6 +417,14 @@ pub fn insert<S: Store>(client: &mut Client<S>, s: u64, o: u64) -> CommitId {
     client.edit([quad(s, o)], []).unwrap().unwrap()
 }
 
+pub fn expected_rows(world: &World, subjects: &[u64]) -> Vec<String> {
+    let mut expected = world.client(0);
+    expected
+        .edit(subjects.iter().map(|&i| quad(i, i)), [])
+        .unwrap();
+    rows(&expected)
+}
+
 /// The result of a query over everything, in order.
 pub fn rows<S: Store>(client: &Client<S>) -> Vec<String> {
     let query = "SELECT ?s ?p ?o WHERE { ?s ?p ?o }";

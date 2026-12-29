@@ -17,7 +17,7 @@ use sparq_e2ee_ng::object::ObjectLimits;
 use sparq_e2ee_ng::repo::{CommitDraft, SealedCommit, MAX_OPERATION_LEN};
 use sparq_e2ee_ng::sign::{SecretSigningKey, PUBLIC_KEY_LEN};
 use sparq_engine::QueryBudget;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The namespace of the IRIs that stand for blank nodes. All members have to use the
 /// same one, and nobody may make up IRIs in it.
@@ -39,24 +39,36 @@ pub struct LostWrite {
 
 type Edit = (CommitId, DeltaEnvelope);
 
-fn live(state: &DatasetState, quad: &CanonicalQuad, dot: &Dot) -> bool {
-    state.dots(quad).is_some_and(|dots| dots.contains(dot))
+/// What [`Client::candidates`] finds.
+struct Candidates {
+    edits: Vec<Edit>,
+    moved: Moves,
+    /// Own replica ids with a dot that somebody else used for another quad than the
+    /// lost edit did. If that quad was deleted since, nothing shows the conflict.
+    taken: BTreeSet<ReplicaId>,
 }
 
-/// A dot can have moved several times. The other store may have used the
-/// same old dot for a different quad, so only follow moves of this quad.
+/// The dots that stood for one add in turn, linked both ways, since an earlier attempt
+/// can count again. The other store may have used the same dot for a different quad, so
+/// only follow moves of this quad.
 #[derive(Default)]
-struct Moves(BTreeMap<Dot, (CanonicalQuad, Dot)>);
+struct Moves(BTreeMap<CanonicalQuad, BTreeMap<Dot, BTreeSet<Dot>>>);
 
 impl Moves {
-    fn latest<'a>(&'a self, quad: &CanonicalQuad, mut dot: &'a Dot) -> &'a Dot {
-        while let Some((moved, next)) = self.0.get(dot) {
-            if moved != quad {
-                break;
+    /// `dots` of a removal of `quad`, and all that stood for the same adds.
+    fn group(&self, quad: &CanonicalQuad, dots: &[Dot]) -> BTreeSet<Dot> {
+        let mut group: BTreeSet<Dot> = dots.iter().cloned().collect();
+        if let Some(moves) = self.0.get(quad) {
+            let mut work = dots.to_vec();
+            while let Some(dot) = work.pop() {
+                for other in moves.get(&dot).into_iter().flatten() {
+                    if group.insert(other.clone()) {
+                        work.push(other.clone());
+                    }
+                }
             }
-            dot = next;
         }
-        dot
+        group
     }
 
     fn record(&mut self, old: &DeltaEnvelope, new: &DeltaEnvelope) -> Result<(), Error> {
@@ -71,8 +83,11 @@ impl Moves {
                 return Err(damaged);
             }
             if a.dot != b.dot {
-                self.0
-                    .insert(a.dot.clone(), (a.quad.clone(), b.dot.clone()));
+                let moves = self.0.entry(a.quad.clone()).or_default();
+                for (dot, other) in [(&a.dot, &b.dot), (&b.dot, &a.dot)] {
+                    let others = moves.entry(dot.clone()).or_default();
+                    others.insert(other.clone());
+                }
             }
         }
         Ok(())
@@ -319,16 +334,17 @@ impl<S: Store> Client<S> {
     }
 
     fn lost(&self) -> Result<Vec<Edit>, Error> {
-        let (mut edits, moved) = self.candidates()?;
+        let mut found = self.candidates()?;
         let state = self.data.state().crdt().state();
-        edits.retain(|(_, edit)| self.would_change(state, edit, &moved));
+        let mut edits = std::mem::take(&mut found.edits);
+        edits.retain(|(_, edit)| self.would_change(state, edit, &found));
         Ok(edits)
     }
 
     /// The newest attempt in each family that stopped counting, in the order
     /// of the original edits. A removal may only become necessary when an
     /// earlier add is made again, so check its effect at the point of use.
-    fn candidates(&self) -> Result<(Vec<Edit>, Moves), Error> {
+    fn candidates(&self) -> Result<Candidates, Error> {
         let mut own: Vec<_> = self
             .kept
             .iter()
@@ -379,7 +395,17 @@ impl<S: Store> Client<S> {
                 }
             }
         }
-        Ok((edits, moved))
+        let state = self.data.state().crdt().state();
+        let adds = edits.iter().flat_map(|(_, edit)| edit.adds());
+        let taken = adds
+            .filter(|add| state.live_quad(&add.dot).is_some_and(|q| *q != add.quad))
+            .map(|add| add.dot.replica().clone())
+            .collect();
+        Ok(Candidates {
+            edits,
+            moved,
+            taken,
+        })
     }
 
     fn stored_envelope(&self, id: &CommitId) -> Result<Option<DeltaEnvelope>, Error> {
@@ -415,26 +441,43 @@ impl<S: Store> Client<S> {
         Ok(Some(self.data.state().crdt().decode(key.0, &payload)?))
     }
 
-    /// Only our own replica ids can be shared with a copy of this store.
-    fn shared_dot(&self, dot: &Dot) -> bool {
-        self.used.contains_key(dot.replica()) && !self.is_only_ours(dot.replica())
+    fn is_ours(&self, replica: &ReplicaId, found: &Candidates) -> bool {
+        self.is_only_ours(replica) && !found.taken.contains(replica)
+    }
+
+    /// Whether a removal of `quad` may name `dot`. If our replica id is not only ours,
+    /// the dot can stand for an unrelated edit, unless it is live for the quad.
+    fn may_remove(
+        &self,
+        state: &DatasetState,
+        quad: &CanonicalQuad,
+        dot: &Dot,
+        found: &Candidates,
+    ) -> bool {
+        !self.used.contains_key(dot.replica())
+            || match state.live_quad(dot) {
+                Some(live) => live == quad,
+                None => self.is_ours(dot.replica(), found),
+            }
     }
 
     /// A shared dot in the context may represent an unrelated edit.
-    fn would_change(&self, state: &DatasetState, edit: &DeltaEnvelope, moved: &Moves) -> bool {
+    fn would_change(&self, state: &DatasetState, edit: &DeltaEnvelope, found: &Candidates) -> bool {
         let context = state.context();
-        let ours = self.is_only_ours(edit.origin());
+        let ours = self.is_ours(edit.origin(), found);
         edit.adds().iter().any(|add| {
             if ours {
                 !context.contains(&add.dot)
             } else {
-                !live(state, &add.quad, &add.dot)
+                state.live_quad(&add.dot) != Some(&add.quad)
             }
         }) || edit.removes().iter().any(|remove| {
-            remove.dots.iter().any(|old| {
-                let dot = moved.latest(&remove.quad, old);
-                live(state, &remove.quad, dot)
-                    || (ours && !self.shared_dot(dot) && !context.contains(dot))
+            let group = found.moved.group(&remove.quad, &remove.dots);
+            group.iter().any(|dot| {
+                state.live_quad(dot) == Some(&remove.quad)
+                    || (ours
+                        && !context.contains(dot)
+                        && self.may_remove(state, &remove.quad, dot, found))
             })
         })
     }
@@ -445,12 +488,13 @@ impl<S: Store> Client<S> {
     pub fn reissue_lost(&mut self) -> Result<Vec<CommitId>, Error> {
         self.check_writable()?;
         let (epoch, _) = self.current_topic().ok_or(Error::NotReady)?;
-        let replica = if self.is_only_ours(&self.replica) {
+        let found = self.candidates()?;
+        let replica = if self.is_ours(&self.replica, &found) {
             self.replica.clone()
         } else {
             random_replica()
         };
-        let edits = self.replacements(epoch, &replica)?;
+        let edits = self.replacements(epoch, &replica, found)?;
         if edits.iter().any(|(_, edit)| edit.origin() == &replica) {
             self.use_replica(replica)?;
         }
@@ -462,8 +506,13 @@ impl<S: Store> Client<S> {
 
     /// Check the whole batch before the first store write. Each removal sees
     /// the earlier replacements, just as it will when the commits are replayed.
-    fn replacements(&self, epoch: Epoch, replica: &ReplicaId) -> Result<Vec<Edit>, Error> {
-        let (edits, mut moved) = self.candidates()?;
+    fn replacements(
+        &self,
+        epoch: Epoch,
+        replica: &ReplicaId,
+        mut found: Candidates,
+    ) -> Result<Vec<Edit>, Error> {
+        let edits = std::mem::take(&mut found.edits);
         let mut replacements = Vec::new();
         if edits.is_empty() {
             return Ok(replacements);
@@ -472,10 +521,10 @@ impl<S: Store> Client<S> {
         let mut state = crdt.state().clone();
         let mut used = self.used.clone();
         for (id, lost) in edits {
-            if !self.would_change(&state, &lost, &moved) {
+            if !self.would_change(&state, &lost, &found) {
                 continue;
             }
-            let ours = self.is_only_ours(lost.origin());
+            let ours = self.is_ours(lost.origin(), &found);
             let origin = if ours { lost.origin() } else { replica };
             let (sequence, counter) = used.entry(origin.clone()).or_default();
             *sequence = next(*sequence)?;
@@ -488,16 +537,12 @@ impl<S: Store> Client<S> {
             }
             let (mut basis, mut removes) = (lost.basis().clone(), lost.removes().to_vec());
             for remove in &mut removes {
-                remove.dots.retain_mut(|dot| {
-                    let latest = moved.latest(&remove.quad, dot);
-                    if latest != dot {
-                        basis.insert(latest.clone());
-                        *dot = latest.clone();
-                        true
-                    } else {
-                        !self.shared_dot(dot) || live(&state, &remove.quad, dot)
-                    }
-                });
+                let mut group = found.moved.group(&remove.quad, &remove.dots);
+                group.retain(|dot| self.may_remove(&state, &remove.quad, dot, &found));
+                for dot in &group {
+                    basis.insert(dot.clone());
+                }
+                remove.dots = group.into_iter().collect();
             }
             removes.retain(|remove| !remove.dots.is_empty());
             // would_change requires an add or at least one surviving removal.
@@ -515,7 +560,7 @@ impl<S: Store> Client<S> {
             crdt.decode(epoch, &envelope.encode())?;
             state.apply(&envelope)?;
             if !ours {
-                moved.record(&lost, &envelope)?;
+                found.moved.record(&lost, &envelope)?;
             }
             replacements.push((id, envelope));
         }

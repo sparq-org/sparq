@@ -2,6 +2,7 @@
 
 use crate::access::Access;
 use crate::dataset::Dataset;
+use crate::held::HeldCommits;
 use crate::record::{commit_name, is_commit, ClientRecord, CommitRecord, Used, CLIENT};
 use crate::{Error, Store};
 use rand_core::{OsRng, RngCore};
@@ -224,7 +225,7 @@ pub struct Client<S> {
     pub(crate) data: Materialized<Dataset>,
     pub(crate) kept: HashMap<CommitId, Kept>,
     pub(crate) kept_blocks: HashSet<BlockId>,
-    held: HashMap<CommitId, Held>,
+    held: HeldCommits,
     /// Found no room in the quarantine; to be admitted again.
     pub(crate) evicted: BTreeMap<CommitId, TopicKey>,
     /// Whether a commit counts, if that is known. One that waits for a parent is not
@@ -319,7 +320,7 @@ impl<S: Store> Client<S> {
                 .flat_map(|k: &Kept| k.blocks.iter().copied())
                 .collect(),
             kept,
-            held: HashMap::new(),
+            held: HeldCommits::default(),
             evicted: BTreeMap::new(),
             verdicts: HashMap::new(),
             unstored: BTreeMap::new(),
@@ -618,7 +619,7 @@ impl<S: Store> Client<S> {
     /// Whether [`Self::find`] would find a commit.
     fn is_here(&self, id: &CommitId) -> bool {
         let kept = || self.kept.get(id).map(|k| &k.topic);
-        self.held.contains_key(id) || kept().is_some_and(|topic| self.topics.contains_key(topic))
+        self.held.contains(id) || kept().is_some_and(|topic| self.topics.contains_key(topic))
     }
 
     fn find(&self, id: &CommitId) -> Result<Option<Held>, Error> {
@@ -689,11 +690,11 @@ impl<S: Store> Client<S> {
         for id in report.before_base {
             // If it has an effect, that is in the snapshot this client started from.
             self.note_verdict(&id, false);
-            self.held.remove(&id);
+            self.held.forget(&id);
         }
         for (id, why) in report.rejected {
             self.note_verdict(&id, false);
-            self.held.remove(&id);
+            self.held.forget(&id);
             changes.rejected.push((id, why));
         }
         let evicted = (report.status == Status::Evicted).then_some(id);
@@ -709,18 +710,28 @@ impl<S: Store> Client<S> {
         if let Some(repo) = &self.repo {
             for id in report.superseded {
                 if !repo.contains(&id) {
-                    self.held.remove(&id);
+                    self.held.forget(&id);
                 }
             }
+            let mut unused = Vec::new();
             if report.status != Status::Quarantined
                 && (!repo.contains(&id) || self.kept.contains_key(&id))
             {
-                self.held.remove(&id);
+                unused.push(id);
             }
             if !released.is_empty() {
-                self.held.retain(|id, held| {
-                    repo.contains(id) || held.content().is_none_or(|(_, c)| !released.contains(&c))
+                let copies = self.held.iter().filter(|(id, held)| {
+                    !repo.contains(id) && held.content().is_some_and(|(_, c)| released.contains(&c))
                 });
+                unused.extend(copies.map(|(id, _)| *id));
+            }
+            for id in unused {
+                if self.kept.contains_key(&id) {
+                    self.held.forget(&id);
+                } else {
+                    let max = self.settings.repo.max_quarantined;
+                    self.held.release(id, max);
+                }
             }
         }
         Ok(())
@@ -754,7 +765,7 @@ impl<S: Store> Client<S> {
 
     /// There was no room for a commit.
     fn evict(&mut self, id: CommitId) {
-        let Some(held) = self.held.remove(&id) else {
+        let Some(held) = self.held.forget(&id) else {
             return;
         };
         let author = held.opened.commit().map(|c| c.author);
@@ -790,7 +801,7 @@ impl<S: Store> Client<S> {
         if missing.is_empty() {
             return;
         }
-        for held in self.held.values() {
+        for (_, held) in self.held.iter() {
             let Some(topic) = self.topics.get_mut(&held.parent_topic()) else {
                 continue;
             };
@@ -826,7 +837,7 @@ impl<S: Store> Client<S> {
     fn keep_with_parents(&mut self, id: CommitId) -> Result<(), Error> {
         let (mut work, mut waiting, mut named) = (vec![id], Vec::new(), Vec::new());
         while let Some(id) = work.pop() {
-            let Some(held) = self.held.remove(&id) else {
+            let Some(held) = self.held.take(&id) else {
                 continue;
             };
             let parents = held.opened.commit().map(|c| &c.parents[..]);
@@ -1155,9 +1166,13 @@ mod tests {
         }
 
         fn open(&self, store: MemoryStore) -> Client<MemoryStore> {
+            self.open_with(store, Settings::default())
+        }
+
+        fn open_with(&self, store: MemoryStore, settings: Settings) -> Client<MemoryStore> {
             let admin = Access::admin(&self.admin, self.grant(0)).unwrap();
             let access = [self.access(0), admin];
-            Client::open(store, self.branch.clone(), &access, Settings::default()).unwrap()
+            Client::open(store, self.branch.clone(), &access, settings).unwrap()
         }
     }
 
@@ -1241,12 +1256,110 @@ mod tests {
             admit(&mut b, &parent);
             assert_eq!(b.repo.as_ref().unwrap().quarantined(), 1);
             assert_eq!(b.held.len(), 1, "round {i}");
-            assert!(b.held.contains_key(&waiting.sealed.id().unwrap()));
+            assert!(b.held.contains(&waiting.sealed.id().unwrap()));
             assert_eq!(b.kept.len(), 2 * (i + 1));
         }
         admit(&mut b, &missing);
-        assert!(b.held.is_empty());
+        assert_eq!(b.held.len(), 0);
         assert_eq!(b.graph().len(), 4);
+    }
+
+    /// The child names a particular sealing of `two` and also waits for `late`.
+    #[test]
+    fn a_waiting_child_keeps_its_copy_until_both_parents_are_stored() {
+        let keys = Keys::new();
+        let mut a = keys.open(MemoryStore::default());
+        let mut other = keys.open(MemoryStore::default());
+        let late = update(&mut other, "INSERT DATA { <urn:s> <urn:p> 9 }");
+        let one = update(&mut a, "INSERT DATA { <urn:s> <urn:p> 1 }");
+        let two = update(&mut a, "INSERT DATA { <urn:s> <urn:p> 2 }");
+        let again = reseal(&a, &keys.epochs[0].1, &two);
+
+        // Either sealing can enter the history first when both wait for one.
+        for (two, copy) in [(&two, &again), (&again, &two)] {
+            let mut writer = keys.open(MemoryStore::default());
+            for record in [&one, copy, &late] {
+                admit(&mut writer, record);
+            }
+            let child = update(&mut writer, "INSERT DATA { <urn:s> <urn:p> 3 }");
+            let id = copy.sealed.id().unwrap();
+            for order in [
+                &[&one, two, &child, copy][..],
+                &[&one, two, copy, &child],
+                &[&one, two, &child],
+                &[two, copy, &child, &one],
+            ] {
+                let mut c = keys.open(MemoryStore::default());
+                for record in order {
+                    admit(&mut c, record);
+                }
+                if c.gaps().missing.contains(&id) {
+                    admit(&mut c, copy);
+                }
+                admit(&mut c, &late);
+                assert_eq!(c.held.len(), 0);
+                let reopened = keys.open(c.store.clone());
+                for client in [&c, &reopened] {
+                    assert_eq!(client.frontier(), writer.frontier());
+                    assert_eq!(
+                        client.data.state().crdt().state(),
+                        writer.data.state().crdt().state()
+                    );
+                    assert!(client.gaps().is_empty());
+                    assert!(client.unstored.is_empty());
+                    assert!(client.kept.contains_key(&id));
+                }
+            }
+        }
+    }
+
+    /// A waiting commit can hold only so many copies, and they leave with it.
+    #[test]
+    fn copies_that_a_waiting_child_names_are_limited() {
+        let keys = Keys::new();
+        let mut writer = keys.open(MemoryStore::default());
+        let mut parents = Vec::new();
+        for i in 0..3 {
+            let mut a = keys.open(MemoryStore::default());
+            let request = format!("INSERT DATA {{ <urn:s> <urn:p> {i} }}");
+            let parent = update(&mut a, &request);
+            let copy = reseal(&a, &keys.epochs[0].1, &parent);
+            admit(&mut writer, if i == 2 { &parent } else { &copy });
+            parents.push((parent, copy));
+        }
+        let child = update(&mut writer, "INSERT DATA { <urn:s> <urn:p> 3 }");
+        let [(a, a_copy), (b, b_copy), (late, _)] = &parents[..] else {
+            unreachable!()
+        };
+        let stranger = {
+            let mut other = keys.open(MemoryStore::default());
+            update(&mut other, "INSERT DATA { <urn:s> <urn:p> 4 }");
+            update(&mut other, "INSERT DATA { <urn:s> <urn:p> 5 }")
+        };
+
+        let mut settings = Settings::default();
+        settings.repo.max_quarantined = 1;
+        for evict in [false, true] {
+            let mut c = keys.open_with(MemoryStore::default(), settings);
+            for record in [a, b, &child, a_copy, b_copy] {
+                admit(&mut c, record);
+            }
+            assert_eq!(c.held.len(), 2);
+            if evict {
+                admit(&mut c, &stranger);
+                assert_eq!(c.held.len(), 1);
+                assert!(c.held.contains(&stranger.sealed.id().unwrap()));
+            } else {
+                admit(&mut c, late);
+                assert_eq!(c.held.len(), 0);
+                assert_eq!(c.frontier(), writer.frontier());
+                let missing = b_copy.sealed.id().unwrap();
+                assert!(c.unstored.keys().eq([&missing]));
+                admit(&mut c, b_copy);
+                assert!(c.unstored.is_empty());
+                assert!(keys.open(c.store.clone()).gaps().is_empty());
+            }
+        }
     }
 
     /// Whoever can read a commit can seal it again, and then it has another id that

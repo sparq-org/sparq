@@ -318,14 +318,6 @@ fn offline_copy(replace: bool) -> (World, SharedBroker, Disk, Client<Disk>) {
     (world, broker, backup, b)
 }
 
-fn expected_rows(world: &World, subjects: &[u64]) -> Vec<String> {
-    let mut expected = world.client(0);
-    expected
-        .edit(subjects.iter().map(|&i| quad(i, i)), [])
-        .unwrap();
-    rows(&expected)
-}
-
 #[test]
 fn a_dot_used_for_another_quad_does_not_hide_a_lost_add() {
     let (world, _, disk, b) = offline_copy(false);
@@ -604,18 +596,64 @@ fn a_removal_follows_an_add_through_two_changes_of_replica() {
 }
 
 #[test]
+fn another_publishers_dot_does_not_hide_a_lost_add() {
+    for multi in [false, true] {
+        let (mut world, broker, disk) = (World::new(2), broker(), Disk::default());
+        let mut b = world.open(disk.clone(), 1);
+        insert(&mut b, 1, 1);
+        sync(&mut b, &broker);
+        // Another publisher uses our second dot, without exceeding our counters.
+        let mut a = world.open(disk.copy(), 0);
+        insert(&mut a, 7, 7);
+        sync(&mut a, &broker);
+        let lost = if multi {
+            b.edit([], [quad(1, 1)]).unwrap();
+            b.edit([quad(8, 8), quad(9, 9)], []).unwrap().unwrap()
+        } else {
+            insert(&mut b, 8, 8)
+        };
+        let keys = world.add_epoch(1);
+        world
+            .begin(&mut a, keys, &[0, 1], HistoryPolicy::ForwardOnly)
+            .unwrap();
+        sync(&mut a, &broker);
+        let mut b = reopen(&world, &disk);
+        sync(&mut b, &broker);
+        assert_eq!(rows(&b), expected_rows(&world, &[1, 7]));
+        let writes = b.lost_writes().unwrap();
+        assert_eq!(writes.len(), 1 + usize::from(multi));
+        assert_eq!(writes.last().unwrap().commit, lost);
+        let before = disk.read("client").unwrap();
+        assert_eq!(b.reissue_lost().unwrap().len(), writes.len());
+        assert_ne!(disk.read("client").unwrap(), before);
+        sync(&mut b, &broker);
+        sync(&mut a, &broker);
+        let expected = expected_rows(&world, if multi { &[7, 8, 9] } else { &[1, 7, 8] });
+        for client in [a, b, reopen(&world, &disk)] {
+            assert_eq!(rows(&client), expected);
+            assert!(client.gaps().is_empty());
+            assert!(client.lost_writes().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
 fn a_refused_envelope_changes_nothing() {
     let (mut world, broker, disk) = (World::new(2), broker(), Disk::default());
     let mut b = world.open(disk.clone(), 1);
-    insert(&mut b, 1, 1);
-    // Another publisher uses the same second dot. Its signature is not evidence
-    // of another store of this member, and its counters are no higher.
-    let mut a = world.open(disk.copy(), 0);
+    // Two other stores use the same dot. It isn't one this client can move.
+    let other = Disk::default();
+    let mut a = world.open(other.clone(), 0);
+    let mut copy = world.open(other.copy(), 0);
     insert(&mut a, 7, 7);
     sync(&mut a, &broker);
+    insert(&mut copy, 1, 1);
+    let side = common::broker();
+    sync(&mut copy, &side);
+    sync(&mut b, &side);
     // The first edit would be accepted. The second would be skipped.
-    b.edit([], [quad(1, 1)]).unwrap();
-    b.edit([quad(8, 8), quad(9, 9)], []).unwrap();
+    insert(&mut b, 8, 8);
+    b.edit([quad(9, 9)], [quad(1, 1)]).unwrap();
     let keys = world.add_epoch(1);
     world
         .begin(&mut a, keys, &[0, 1], HistoryPolicy::ForwardOnly)

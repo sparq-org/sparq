@@ -5,6 +5,7 @@ mod client;
 mod connection;
 mod dataset;
 mod error;
+mod held;
 mod record;
 mod store;
 mod sync;

@@ -87,8 +87,8 @@ assert!(answer.gaps.is_empty());            // nothing is known to be missing
   somebody sealed again are stored only if other commits build on them.
 - Run only one copy of a store and sync a restored backup before editing. When the client
   detects a shared replica id, `reissue_lost` uses a new id and fresh dots for adds. Removals
-  follow those dots across restarts. Other shared dots must be live for the same quad to be
-  removed. Check both `lost_writes` and `Gaps::skipped` after syncing.
+  name all dots that an add has had, also after a restart. Shared dots must be live for the
+  same quad to be removed. Check both `lost_writes` and `Gaps::skipped` after syncing.
 
 ### Limits
 

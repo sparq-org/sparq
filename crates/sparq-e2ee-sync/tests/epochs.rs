@@ -338,21 +338,35 @@ fn members_agree_on_one_of_two_competing_epochs() {
     }
 }
 
-/// Each admin device ends the epoch with a different writer's edit. Let the
-/// writer on the winning side learn of the losing transition first.
-#[test]
-fn a_replacement_is_not_lost_when_the_original_counts_again() {
+/// Each admin device ends the epoch with a different writer's add. The writer
+/// on the winning side learns of the losing transition first.
+struct CompetingEpochs {
+    world: World,
+    observer: Client<MemoryStore>,
+    writer: Client<Disk>,
+    disk: Disk,
+    brokers: [SharedBroker; 2],
+    keys: [usize; 2],
+    winner: usize,
+}
+
+fn competing_epochs(shared: bool, offline: impl Fn(&mut Client<Disk>, u64)) -> CompetingEpochs {
     let mut world = World::new(3);
     let brokers = [broker(), broker()];
     let disks = [Disk::default(), Disk::default()];
     let keys = [world.add_epoch(1), world.add_epoch(1)];
     let transitions = [0, 1].map(|i| {
         let mut b = world.open(disks[i].clone(), i + 1);
-        insert(&mut b, i as u64, i as u64);
-        let mut original = world.open(disks[i].copy(), i + 1);
-        insert(&mut original, 7, 7);
-        sync(&mut original, &brokers[i]);
-        sync(&mut b, &brokers[i]); // the replica id is shared
+        let subject = i as u64;
+        insert(&mut b, subject, subject);
+        sync(&mut b, &brokers[i]);
+        let copy = disks[i].copy();
+        offline(&mut b, subject);
+        if shared {
+            let mut original = world.open(copy, i + 1);
+            insert(&mut original, 7, 7);
+            sync(&mut original, &brokers[i]);
+        }
         let mut a = world.client(0);
         sync(&mut a, &brokers[i]);
         let id = world.begin(&mut a, keys[i], &[0, 1, 2], FORWARD).unwrap();
@@ -368,12 +382,39 @@ fn a_replacement_is_not_lost_when_the_original_counts_again() {
     let conflicts = observer.conflicting_transitions();
     assert_eq!(conflicts.len(), 1);
     let winner = usize::from(conflicts.contains(&transitions[0]));
-    let loser = 1 - winner;
-    let disk = &disks[winner];
     let member = winner + 1;
-    let mut b = world.open(disk.clone(), member);
-    b.import(&world.publisher(keys[loser], member)).unwrap();
-    sync(&mut b, &brokers[loser]);
+    let mut writer = world.open(disks[winner].clone(), member);
+    if shared {
+        // Learn of the other store without access to the winning transition.
+        sync(&mut writer, &brokers[winner]);
+    }
+    writer
+        .import(&world.publisher(keys[1 - winner], member))
+        .unwrap();
+    sync(&mut writer, &brokers[1 - winner]);
+    CompetingEpochs {
+        world,
+        observer,
+        writer,
+        disk: disks[winner].clone(),
+        brokers,
+        keys,
+        winner,
+    }
+}
+
+#[test]
+fn a_replacement_is_not_lost_when_the_original_counts_again() {
+    let CompetingEpochs {
+        world,
+        observer,
+        writer: mut b,
+        disk,
+        brokers,
+        keys,
+        winner,
+    } = competing_epochs(true, |_, _| {});
+    let member = winner + 1;
     let replacement = b.reissue_lost().unwrap();
     assert_eq!(replacement.len(), 1);
     assert_eq!(rows(&b).len(), 3);
@@ -390,6 +431,127 @@ fn a_replacement_is_not_lost_when_the_original_counts_again() {
         assert!(b.unpublished().is_empty());
         b = Client::open(disk.clone(), world.branch(), &access, Settings::default()).unwrap();
     }
+}
+
+#[test]
+fn a_lost_removal_follows_the_original_add_back_into_the_history() {
+    for shared in [true, false] {
+        for insert_too in [false, true] {
+            let mut race = competing_epochs(shared, |b, s| {
+                b.edit(insert_too.then(|| quad(2, 2)), [quad(s, s)])
+                    .unwrap();
+            });
+            let (i, b, world) = (race.winner, &mut race.writer, &race.world);
+            let issued = b.reissue_lost().unwrap();
+            assert_eq!(issued.len(), 2);
+            b.import(&world.publisher(race.keys[i], i + 1)).unwrap();
+            sync(b, &race.brokers[i]);
+            assert_eq!(rows(b), rows(&race.observer));
+            let lost = b.lost_writes().unwrap();
+            assert_eq!(lost.len(), 1);
+            assert_eq!(lost[0].commit, issued[1]);
+            assert_eq!(lost[0].removed[0].to_quad(), quad(i as u64, i as u64));
+            assert_eq!(b.reissue_lost().unwrap().len(), 1);
+            let mut expected = Vec::new();
+            if shared {
+                expected.push(7);
+            }
+            if insert_too {
+                expected.push(2);
+            }
+            assert_eq!(rows(b), expected_rows(world, &expected));
+            assert!(b.lost_writes().unwrap().is_empty());
+            assert!(b.gaps().is_empty());
+            sync(b, &race.brokers[i]);
+            sync(&mut race.observer, &race.brokers[i]);
+            assert_eq!(rows(&race.observer), rows(b));
+        }
+    }
+}
+
+#[test]
+fn a_reissued_removal_spares_another_quad_under_the_replacement_dot() {
+    let race = competing_epochs(true, |b, s| {
+        b.edit([], [quad(s, s)]).unwrap();
+    });
+    let (i, world, disk) = (race.winner, &race.world, &race.disk);
+    let member = i + 1;
+    // Copy the new replica id just before its first add. The copy uses that
+    // same dot for quad 9 on the winning side.
+    disk.fail_after(Some(1));
+    let mut b = race.writer;
+    assert!(matches!(b.reissue_lost(), Err(Error::StoreIo(_))));
+    disk.fail_after(None);
+    let open = |disk| {
+        let access = [0, race.keys[1 - i]].map(|k| world.publisher(k, member));
+        Client::open(disk, world.branch(), &access, Settings::default()).unwrap()
+    };
+    let mut other = open(disk.copy());
+    b = open(disk.clone());
+    assert_eq!(b.reissue_lost().unwrap().len(), 2);
+    let winning = world.publisher(race.keys[i], member);
+    other.import(&winning).unwrap();
+    sync(&mut other, &race.brokers[i]);
+    insert(&mut other, 9, 9);
+    sync(&mut other, &race.brokers[i]);
+    b.import(&winning).unwrap();
+    sync(&mut b, &race.brokers[i]);
+    assert_eq!(rows(&b), expected_rows(world, &[i as u64, 7, 9]));
+    assert_eq!(b.reissue_lost().unwrap().len(), 1);
+    assert_eq!(rows(&b), expected_rows(world, &[7, 9]));
+    assert!(b.gaps().is_empty());
+    sync(&mut b, &race.brokers[i]);
+    sync(&mut other, &race.brokers[i]);
+    assert_eq!(rows(&other), rows(&b));
+}
+
+#[test]
+fn a_removal_follows_a_twice_moved_add_back_to_its_first_dot() {
+    let mut race = competing_epochs(true, |_, _| {});
+    let (i, world, disk) = (race.winner, &mut race.world, race.disk);
+    let (member, losing) = (i + 1, race.keys[1 - i]);
+    let mut b = race.writer;
+    let mut admin = world.client(0);
+    admin.import(&world.publisher(losing, 0)).unwrap();
+    sync(&mut admin, &race.brokers[1 - i]);
+    let next = world.add_epoch(2);
+    world.begin(&mut admin, next, &[0, 1, 2], FORWARD).unwrap();
+    let main = broker();
+    sync(&mut admin, &main);
+
+    // Only the second dot is visible when the removal is made. A copy of
+    // the store then uses that replica id too, so the add moves once more.
+    assert_eq!(b.reissue_lost().unwrap().len(), 1);
+    assert_eq!(rows(&b), expected_rows(world, &[0, 1, 7]));
+    let access = [0, losing, next].map(|k| world.publisher(k, member));
+    let mut copy = Client::open(
+        disk.copy(),
+        world.branch(),
+        &access[..2],
+        Settings::default(),
+    )
+    .unwrap();
+    b.edit([], [quad(i as u64, i as u64)]).unwrap().unwrap();
+    insert(&mut copy, 6, 6);
+    sync(&mut copy, &race.brokers[1 - i]);
+    sync(&mut b, &race.brokers[1 - i]);
+    b.import(&access[2]).unwrap();
+    sync(&mut b, &main);
+    disk.fail_after(Some(2)); // store the third dot but leave the removal naming the second
+    assert!(matches!(b.reissue_lost(), Err(Error::StoreIo(_))));
+    disk.fail_after(None);
+    b = Client::open(disk, world.branch(), &access, Settings::default()).unwrap();
+    assert_eq!(rows(&b), expected_rows(world, &[0, 1, 7]));
+    assert_eq!(b.lost_writes().unwrap().len(), 1);
+
+    // The original dot counts again. It wasn't in the removal's basis.
+    b.import(&world.publisher(race.keys[i], member)).unwrap();
+    sync(&mut b, &race.brokers[i]);
+    assert_eq!(rows(&b), rows(&race.observer));
+    assert_eq!(b.lost_writes().unwrap().len(), 1);
+    assert_eq!(b.reissue_lost().unwrap().len(), 1);
+    assert_eq!(rows(&b), expected_rows(world, &[7]));
+    assert!(b.gaps().is_empty() && b.lost_writes().unwrap().is_empty());
 }
 
 #[test]
