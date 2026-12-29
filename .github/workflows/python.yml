@@ -5,39 +5,21 @@ name: Python bindings
 # (manylinux / macOS / Windows via maturin-action) is a follow-up — see docs/release.md
 # "Python wheels".
 #
-# HARD checks (not informational): both jobs (`maturin build + pytest` and the opt-in
-# `maturin build (arrow) + pytest`) carry no `advisory`/`informational` token and no
-# registry entry, though neither is a required check.
+# HARD checks (not informational): all jobs (`maturin build + pytest`, the opt-in
+# `maturin build (arrow) + pytest` and `sdist build + install`) carry no
+# `advisory`/`informational` token and no registry entry, though none is a required check.
 #
-# WHY a `pull_request` trigger (sq-5jjei, gh-910): python.yml USED to trigger
-# on `push: branches:[main]` + `workflow_dispatch` ONLY, so the `arrow` functional lane
-# (the `Graph.query_arrow -> pyarrow.Table` round-trip in tests/test_arrow.py) — and the
-# lean wheel test too — only went green/red AFTER merge to main, never at PR time. The
-# `pull_request` trigger below validates both BEFORE merge, exactly as js.yml does for the
-# `js` gate (sq-5lof). The feature-matrix `opt-in sparq-py (arrow …)` leg already gates the
-# cargo build+clippy of the `arrow` feature; this lane adds the FUNCTIONAL pytest cover a
-# cargo leg cannot reproduce (it needs a maturin-built wheel + pyarrow).
-#
-# SCOPE: PRs that touch the Python-binding surfaces (paths below) — a docs-only or
-# unrelated-crate PR matches none, so neither job runs. This keeps the maturin build off
-# unrelated PRs. NOT a `merge_group` lane, matching js.yml/gui.yml. The unfiltered
-# `push: branches:[main]` trigger is KEPT for post-merge cover on every main push.
+# POST-MERGE ONLY. The maturin wheel build is a large runner claim and only `ci-fast` gates
+# a merge, so this lane runs on the unfiltered `push: branches:[main]` (every main push, no
+# paths filter that could let a change through unexamined) and on `workflow_dispatch` for a
+# branch. The feature-matrix `opt-in sparq-py (arrow …)` leg already covers the cargo
+# build+clippy of the `arrow` feature; this lane adds the FUNCTIONAL pytest cover a cargo leg
+# cannot reproduce (a maturin-built wheel + pyarrow). A red main run opens this lane's issue
+# through .github/workflows/nightly-alerts.yml and `scripts/main_health.py` reports it.
 on:
-  pull_request:
-    # + ready_for_review so the un-draft moment re-runs this lane.
-    types: [opened, synchronize, reopened, ready_for_review]
-    # Every input the jobs read: the crate (Rust binding source + Cargo.toml + tests +
-    # pyproject), the workspace manifests/lock the maturin build resolves from, the
-    # sparq-arrow crate the `arrow` feature compiles in, the hash-pinned build/arrow
-    # requirement sets the pip installs verify against, and this workflow file.
-    paths:
-      - "crates/sparq-py/**"
-      - "crates/sparq-arrow/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/requirements/python-build.txt"
-      - ".github/requirements/python-arrow.txt"
-      - ".github/workflows/python.yml"
+  # Unfiltered: every input the jobs read (the crate, the workspace manifests/lock the
+  # maturin build resolves from, sparq-arrow, the hash-pinned requirement sets) is covered
+  # because no paths filter can let a main push through unexamined.
   push:
     branches: [main]
   workflow_dispatch:
@@ -47,7 +29,7 @@ permissions:
 
 concurrency:
   group: python-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -55,8 +37,6 @@ env:
 
 jobs:
   test:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: maturin build + pytest
     runs-on: ubuntu-latest
     steps:
@@ -100,8 +80,6 @@ jobs:
         run: pytest crates/sparq-py/tests -q -m "not bench"
 
   arrow:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     # sq-lt1ml (gh-910): the opt-in Arrow export lane. Builds the wheel WITH
     # `--features arrow` (the `Graph.query_arrow -> pyarrow.Table` surface), installs
     # pyarrow (the consumer side of the Arrow C Data Interface), and runs the arrow-only
@@ -142,3 +120,63 @@ jobs:
         # test_arrow.py is the REAL round-trip: SELECT -> Graph.query_arrow -> pyarrow.Table,
         # asserting the term-struct columns, unbound -> null struct slot, and query_json parity.
         run: pytest crates/sparq-py/tests/test_arrow.py -q
+
+  sdist:
+    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    # publish.yml uploads nothing to PyPI unless its sdist job passes, and that job runs only
+    # at release time. Build the sdist here the same way, then install it as a user would.
+    name: sdist build + install
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Build sdist
+        # Keep this step identical to publish.yml's `pypi-sdist`, including the absent
+        # `maturin-version`: the release takes whichever maturin the action resolves, and
+        # the version pinned for the wheel jobs above can accept an sdist a newer one rejects.
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          command: sdist
+          args: --manifest-path crates/sparq-py/Cargo.toml --out dist
+      - name: Check that the sdist holds every patched crate
+        # Reads the patch table instead of listing names, so a new entry is covered at once.
+        # An older maturin builds an incomplete sdist without complaint.
+        run: |
+          python - <<'PY'
+          import glob, posixpath, sys, tarfile, tomllib
+
+          [sdist] = glob.glob("dist/*.tar.gz")
+          with tarfile.open(sdist) as tar:
+              files = {name.split("/", 1)[-1] for name in tar.getnames()}
+          with open("Cargo.toml", "rb") as f:
+              patches = tomllib.load(f).get("patch", {})
+          wanted = {
+              posixpath.normpath(spec["path"])
+              for table in patches.values()
+              for spec in table.values()
+              if "path" in spec
+          }
+          missing = sorted(d for d in wanted if f"{d}/Cargo.toml" not in files)
+          print("patched crates:", sorted(wanted))
+          if missing:
+              sys.exit(f"::error::missing from the sdist: {missing}; see [tool.maturin] in crates/sparq-py/pyproject.toml")
+          PY
+      - name: Install the sdist outside the checkout and run a query
+        # From a directory with no sparq source, so nothing missing from the tarball can be
+        # picked up from the checkout.
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          python -m venv "$work/venv"
+          cp dist/*.tar.gz "$work/"
+          cd "$work"
+          venv/bin/pip install --no-deps ./*.tar.gz
+          venv/bin/python - <<'PY'
+          import sparq
+
+          graph = sparq.Graph.load('<urn:s> <urn:p> "ok" .')
+          assert len(graph.query("SELECT ?o WHERE { <urn:s> <urn:p> ?o }")) == 1
+          PY

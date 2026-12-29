@@ -38,10 +38,10 @@ class NativeSelectionTests(unittest.TestCase):
 
     def test_trigger_paths_filters_equal_the_classifier(self):
         # The filter only spares a runner; it must never drop an input the classifier keeps.
+        # This lane is post-merge only now, so the push filter is the whole gate.
         workflow = ROOT / ".github/workflows/zk-native-composition.yml"
         expected = classifier_globs(selector.NATIVE_PREFIXES, selector.NATIVE_FILES)
-        for event in ("pull_request", "push"):
-            self.assertEqual(trigger_paths(workflow, event), expected, event)
+        self.assertEqual(trigger_paths(workflow, "push"), expected)
         self.assertEqual(trigger_paths(workflow, "merge_group"), [])
 
     def test_native_shared_and_gate_inputs_require_work(self):
@@ -68,13 +68,21 @@ class NativeSelectionTests(unittest.TestCase):
                  "bench/zk-bindings/version-expectations.json"]
         for path in paths:
             self.assertFalse(selector.relevant_path(path), path)
-        for event in ("pull_request", "push", "merge_group"):
+        for event in ("pull_request", "merge_group"):
             with patch.object(selector.subprocess, "run", side_effect=[
                 subprocess.CompletedProcess([], 0),
                 subprocess.CompletedProcess([], 0, b"\0".join(p.encode() for p in paths) + b"\0"),
             ]) as run:
                 self.assertFalse(selector.requires_execution(event, BASE, HEAD))
                 self.assertIn("--no-renames", run.call_args.args[0])
+
+    def test_a_push_to_main_is_never_narrowed_by_a_diff(self):
+        # The post-merge group keeps only the newest waiting run, and `github.event.before`
+        # names the previous PUSH, not the previous RUN, so a narrowed batch would drop the
+        # commits of the run it replaced. A push therefore runs in full, without a diff.
+        with patch.object(selector.subprocess, "run") as run:
+            self.assertTrue(selector.requires_execution("push", BASE, HEAD))
+            run.assert_not_called()
 
     def test_deleted_or_renamed_native_input_remains_relevant(self):
         with patch.object(selector.subprocess, "run", side_effect=[

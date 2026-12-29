@@ -140,8 +140,8 @@ name: docs-quality
 
 on:
   pull_request:
-    # + ready_for_review so the un-draft moment re-runs this lane.
-    types: [opened, synchronize, reopened, ready_for_review]
+    # Drafts run this lane too, so ready_for_review would only repeat it for the same head.
+    types: [opened, synchronize, reopened]
   # Merge queue (if enabled): docs-quality also runs on the queue's merge_group ref. The concurrency group below uses
   # `github.event.pull_request.number || github.ref`, which falls back to the unique
   # merge_group ref — no cross-event collision.
@@ -155,7 +155,9 @@ permissions:
 
 concurrency:
   group: docs-quality-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # A new push to a pull request supersedes its run; a run already going on main is never
+  # cancelled, so a burst of merges cannot leave main's last word unspoken.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   # ----------------------------- HARD GATES -----------------------------
@@ -167,11 +169,42 @@ jobs:
   quick-gates:
     name: docs-quality quick-gates
     runs-on: ubuntu-latest
+    # `dorny/paths-filter` lists a pull request's files through the API, which needs
+    # `pull-requests: read`; a job-level block replaces the workflow's, so repeat `contents`.
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       # ---- shared setup ----
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+      # Which EXPENSIVE checker suites this pull request can still change the verdict of.
+      # This is a cost filter, never a gate relaxation: the step runs ONLY on a pull request,
+      # so on a push to main and on a merge_group every suite below runs regardless (the
+      # outputs are empty there and the `if:` disjunct is satisfied by the event name).
+      # The gates themselves — markdownlint, typos, links, privacy-claims, terminology,
+      # no-perf-numbers, readme-template and the rest — stay unconditional.
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: changes
+        if: github.event_name == 'pull_request'
+        with:
+          filters: |
+            zk_gate:
+              - 'crates/sparq-zk/**'
+              - 'crates/sparq-zk-*/**'
+              - 'crates/sparq-merkle-suite/**'
+              - 'zk/**'
+              - 'js/zk-query/**'
+              - 'js/zk-shared/**'
+              - 'scripts/check-zk-toolchain-gate.py'
+              - 'scripts/zk_query_ci.py'
+              - 'scripts/tests/test_zk_toolchain_gate.py'
+              - 'scripts/tests/test_zk_query_ci.py'
+              - 'scripts/tests/test_zk_query_package_ci.py'
+              - '.github/workflows/zk-toolchain.yml'
+              - '.github/requirements/docs-quality.txt'
+              - '.github/workflows/docs-quality.yml'
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -184,7 +217,10 @@ jobs:
         # sha256 against .github/requirements/docs-quality.txt before use. PyYAML has no
         # runtime deps, so that file is the full closure. See its header to bump/regenerate.
         # Consumers here: skill-frontmatter + the ci-scripts selection-wiring inspection.
-        run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
+        # tomlkit (publish-strip.txt, pinned the same way) is for test_publish_strip.py.
+        run: >-
+          python3 -m pip install --require-hashes
+          -r .github/requirements/docs-quality.txt -r .github/requirements/publish-strip.txt
       - name: Install typos
         uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
@@ -240,12 +276,16 @@ jobs:
           # `{{#include ../../README.md:anchor}}` / `{{#rustdoc_include}}` directives:
           # they are not markdown link syntax, so lychee's extractor never emits them
           # as URIs (verified locally against lychee 0.23.0, the pinned version).
+          # crates/sparq-py/vendor is a link to vendor/, whose upstream READMEs point at files
+          # that exist only upstream; `.markdownlint-cli2.jsonc` ignores `**/vendor` too.
           args: >-
             --offline
             --include-fragments
             --no-progress
+            --exclude-path '^crates/sparq-py/vendor/'
             README.md AGENTS.md ASSURANCE.md CONTRIBUTING.md SECURITY.md CHANGELOG.md CLAUDE.md
             './skills/**/*.md' './docs/**/*.md' './crates/**/*.md' './book/**/*.md'
+            './metrics/**/*.md' './scripts/agent-telemetry/**/*.md'
           fail: true
           # Don't post a tracking issue (read-only token; gating is enough).
           jobSummary: true
@@ -423,11 +463,21 @@ jobs:
       # into a COPY of the real tree and asserts the check goes red. Both must stay
       # BARE COMMANDS on their own line — appending `|| true` leaves the step green
       # while the check can no longer fail.
+      #
+      # COST, NOT COVERAGE: planting each evasion class into a copy of the real tree takes
+      # minutes, and it was paid on every pull request, including the ones that touch no ZK
+      # file and no checker. The three steps below now run on a pull request only when the
+      # `zk_gate` filter above matches — every file these checks read — and they run
+      # unconditionally on a push to main and on a merge_group, where `steps.changes` is
+      # empty and the event-name disjunct is true.
       - name: Self-test the zk-toolchain live-gate checks (pure logic)
+        if: github.event_name != 'pull_request' || steps.changes.outputs.zk_gate == 'true'
         run: python3 scripts/check-zk-toolchain-gate.py --self-test
       - name: zk-toolchain live-gate — checker tests — GATING
+        if: github.event_name != 'pull_request' || steps.changes.outputs.zk_gate == 'true'
         run: python3 scripts/tests/test_zk_toolchain_gate.py
       - name: Query package execution contracts
+        if: github.event_name != 'pull_request' || steps.changes.outputs.zk_gate == 'true'
         run: python3 scripts/tests/test_zk_query_package_ci.py
 
       # ---- inference-conformance report drift (sq-t099c + sq-1d528 / issue #3171) ----
@@ -499,7 +549,7 @@ jobs:
       # Rust-gated, so it is validated HERE rather than only when Rust changes).
       - name: shellcheck ci-free-disk.sh + its self-test
         run: shellcheck scripts/ci-free-disk.sh scripts/tests/test_ci_free_disk.sh
-      - name: Self-test ci-free-disk.sh (set -u safety + existence guards + #462 fold)
+      - name: "Self-test ci-free-disk.sh (set -u safety + existence guards + #462 fold)"
         run: bash scripts/tests/test_ci_free_disk.sh
       # sq-c9q4r: the vacuous-replay guard for fuzz.yml's per-PR corpus-replay
       # leg. That leg is BLOCKING, and `-runs=0` over an empty corpus exits 0 — so a
@@ -582,15 +632,22 @@ jobs:
       # No compile / no files / no subprocess (mirrors perf-gate.py --self-test in bench.yml).
       - name: Self-test coverage-gate.py (ratchet + monotonicity aggregation logic)
         run: python3 scripts/coverage-gate.py --self-test
-      # sq-6vshe.6: the demotion auto-bead filer's PURE logic (id derivation +
-      # per-lane dedupe + append-only JSONL + log-tail truncation + issue-body assembly).
-      # It fires from fuzz.yml's randomized-run failure path (and any future demoted lane),
-      # so a regression in the filer must be caught HERE — on every PR — not only when a
-      # lane finally fails. Hermetic: no gh, no repo writes (mirrors coverage-gate.py
-      # --self-test; same stdlib-only, no-deps pattern as the differential filer's inline
-      # self-test in differential.yml).
-      - name: Self-test demoted-lane failure filer (id/dedupe/append/log-tail logic)
-        run: python3 scripts/ci-file-demoted-lane-failure.py --self-test
+      # #6121 / #5140: the coverage and test-count floors are enforced by the nightly ci.yml,
+      # which only sees crates already in the floor files. These source-only checks (under a
+      # second) catch a new crate, or one that lost its tests, before the PR merges.
+      - name: Every crate is tracked by the coverage and test-presence floors
+        run: |
+          python3 scripts/coverage-gate.py --check-tracked
+          python3 scripts/coverage-presence.py --check
+      - name: Coverage shard wiring (scripts/coverage.sh against the ci.yml matrices)
+        run: python3 scripts/tests/test_coverage_shards.py
+      # The scripts that tell someone about a red nightly run only fire on a failure, so
+      # their logic is tested here, along with the rule that every `schedule:` workflow is
+      # on the nightly-alerts.yml list. Hermetic: the GitHub API is faked.
+      - name: Test the nightly failure alerts (every scheduled lane covered)
+        run: |
+          python3 scripts/tests/test_nightly_alerts.py
+          python3 scripts/bench-triage.py --self-test
       # sq-jxeqz / #4559: the bench HARD-ZONE gate's pure logic
       # (scripts/bench_hardzone.py). Its --self-test previously ran ONLY inside bench.yml's
       # "Hard zone" step, which is guarded `github.event_name != 'schedule' && github.ref ==
@@ -706,7 +763,7 @@ jobs:
       - name: Test bounded dashboard publication recovery (local Git)
         run: python3 scripts/tests/test_bench_dashboard_publish.py
       # issue #5022: the SAME silent-drop class for the mdBook guide. GitHub Pages has
-      # one deploy slot, so the guide has no workflow of its own — docs.yml VALIDATES it on PRs
+      # one deploy slot, so the guide has no workflow of its own — docs.yml VALIDATES it on main
       # and pages.yml BUILDS + OVERLAYS it into the single Pages artifact at out/guide/. Three
       # things must hold for that to work and each fails silently: both lanes must build through
       # the shared scripts/build-guide.sh (where the mdBook#1094 "[ERROR]" teeth live) with the
@@ -911,8 +968,8 @@ jobs:
         run: bash scripts/tests/test_js_sbom_external_devdep.sh
       - name: Self-test native composition fail-closed input selection
         run: python3 scripts/tests/test_ci_native_composition_paths.py
-      # The change-based test-selection stack (scripts/ci_select.py, still used by
-      # codeql.yml's change detection and fv_select.py) and its ownership map:
+      # The change-based test-selection stack (scripts/ci_select.py, used by ci-fast.yml
+      # through ci_fast_scope.py, codeql.yml and fv_select.py) and its ownership map:
       #   * test_ci_select.py       — the affected-set selector (sq-fmx4u.1):
       #     closure math, §4.1 full-run triggers, fail-closed error paths, the
       #     shadow/filterset wiring hooks. Hermetic (synthetic metadata; the one
@@ -923,6 +980,43 @@ jobs:
         run: python3 scripts/tests/test_ci_select.py
       - name: Self-test path-ownership map + out-of-crate-input audit (sq-fmx4u.2)
         run: python3 scripts/tests/test_path_ownership.py
+      - name: ci-fast crate selection (fail-closed scope + workflow wiring)
+        run: python3 scripts/tests/test_ci_fast_scope.py
+      - name: ci-fast replaces superseded runs without waiting for them
+        run: python3 scripts/tests/test_ci_fast_concurrency.py
+      # ci-fast's quick tier leaves the `[sparq.slow-tests]` list out. This proves the
+      # list, the `quick` nextest profile and the ci-fast step that still runs every
+      # entry on main cannot drift apart, so nothing on the list can quietly stop being
+      # run before a merge. Carries a hermetic --self-test step of its own.
+      - name: Self-test nextest slow-list checker
+        run: python3 scripts/check-nextest-slow-list.py --self-test
+      - name: nextest slow list still runs on main — GATING
+        run: python3 scripts/check-nextest-slow-list.py
+      # The post-merge policy: which workflows may start on a pull request, that every lane
+      # that moved still runs on main and by hand, that main's paths filter is a superset of
+      # the pull-request one, and that this lane's own cost filter narrows only self-tests.
+      - name: Pull-request trigger policy (the queue cannot grow back unnoticed)
+        run: python3 scripts/tests/test_pr_trigger_policy.py
+      # Is main green, and may this commit be released? The report the merge script reads and
+      # the gate both release paths run, with a hermetic forge in place of `gh`.
+      - name: Main health report + release coverage (unknown is never green)
+        run: python3 scripts/tests/test_main_health.py
+      - name: A release tag is cut only from a green commit (structural, both entry points)
+        run: python3 scripts/tests/test_release_green_main.py
+      # These lanes no longer gate a pull request, so `continue-on-error` on their jobs only
+      # hides a failure from main. This pins which GUI build rows are allowed to be advisory
+      # and keeps the registry entry attached to the job's live name.
+      - name: Only the GUI rows with no verdict of their own are advisory
+        run: python3 scripts/tests/test_advisory_rows.py
+      # The answer-receipt pin is a release record, not a claim about every commit: it was
+      # failing mid-job on main and skipping the real proof and the evidence with it.
+      - name: Answer-receipt pin is enforced while a release is pending, and only then
+        run: python3 scripts/tests/test_answer_pin_release_state.py
+      # A retired runner image does not fail a job — the job is never scheduled and the run
+      # ends `cancelled`, which reads like a replacement. This names every job that asks
+      # for a label GitHub no longer provides.
+      - name: Every requested runner label is one GitHub still provides
+        run: python3 scripts/tests/test_runner_labels.py
       # sq-6vshe.15 / #5213 / #5214: cache + artifact posture — single-line YAML
       # properties that are INVISIBLE when absent: `save-if` (main only) on every
       # rust-cache step in a workflow that runs on branch refs, explicit `shared-key`s
@@ -944,14 +1038,14 @@ jobs:
       # CI stays green while silently re-coupling to a third party's uptime. This runs
       # the REAL bash `fetch_pinned_file` against a stub curl to prove the offline-on-hit
       # property, pins the ci.yml wiring, and pins that the ratchet was NOT weakened.
-      - name: Inference corpus cache posture (offline-on-hit + ratchet intact — #4935)
+      - name: "Inference corpus cache posture (offline-on-hit + ratchet intact — #4935)"
         run: python3 scripts/tests/test_inference_corpus_cache.py
       # sq-khm3f: lanes install wasm-pack as a PREBUILT, SHA-pinned, exactly-versioned
       # binary; reverting to `cargo install wasm-pack` re-exposes them to a transient
       # crates.io blip. Hermetic + stdlib-only. Also pins: every lane asks for the SAME
-      # version (#5771), no lane except the allowlisted release `gui-bundle` source-
-      # compiles it (#5776), and the contributor-facing install hints in js/README.md +
-      # the two guardrails/prepare-build.mjs name that same pin (#5777).
+      # version (#5771), no lane source-compiles it (#5776), the contributor-facing install
+      # hints in js/README.md + the two guardrails/prepare-build.mjs name that same pin
+      # (#5777), and those two `prepare` hooks build nothing under --ignore-scripts.
       # (The name is quoted: unquoted, YAML would truncate it at the first ` #`.)
       - name: "wasm-pack install posture (prebuilt + pinned + one version + hints — sq-khm3f, #5771, #5776, #5777)"
         run: python3 scripts/tests/test_js_wasm_pack_install.py
@@ -1013,8 +1107,8 @@ jobs:
         run: python3 scripts/tests/test_coverage_rustflags.py
       # sq-qcnn.32 / #3773: the advisory-job registry + gate-intent
       # placement check. Since #3773 the registry is LOAD-BEARING (it is the ONLY thing
-      # that makes a check-run non-gating), so this is its integrity gate. THREE
-      # directions, all diff-visible instead of review-catch-dependent:
+      # that makes a check-run non-gating), so this is its integrity gate. All
+      # directions are diff-visible instead of review-catch-dependent:
       #   C2 — every job whose NAME matches \b(advisory|informational)\b must have
       #        a registry entry in .github/advisory-registry.json with all five of
       #        {owner_bead, promotion_criteria, registered, workflow, job_id}.
@@ -1028,14 +1122,44 @@ jobs:
       #        name is exactly the key, must carry both identity halves, and must have a
       #        literal anchor outside any ${{ … }} expression. This is what makes a
       #        rename unable to silently flip gating status.
+      #   C5 — an undeclared job may not discard a failure (`continue-on-error`,
+      #        `|| true`, an unread `set +e`) without a `swallow-ok: <reason>` comment.
+      #   C6 — an unquoted step or job name may not contain ` #`, where YAML cuts it.
       # Self-test pins the gate's own classification logic; the enforce step applies
       # it over the live workflows — including this PR's own consolidated advisory job
       # + registry edit (sq-6vshe.20), so the consolidation self-validates.
       # Stdlib-only, no deps — placed here with the other structural workflow-lint steps.
-      - name: Self-test the advisory-registry checker (C2/C3/C4 logic — sq-qcnn.32, #3773)
+      - name: "Self-test the advisory-registry checker (C2 to C6 logic — sq-qcnn.32, #3773)"
         run: python3 scripts/check-advisory-registry.py --self-test
-      - name: "Enforce advisory-job registry + gate-intent placement (C2/C3/C4) — GATING"
+      - name: "Enforce advisory-job registry + gate-intent placement + no silent swallow (C2 to C6) — GATING"
         run: python3 scripts/check-advisory-registry.py
+      - name: E2E guards run in hard jobs; the checker sees every job (#3778)
+        run: python3 scripts/tests/test_e2e_guard_wiring.py
+      # The guard that every test has a CI executor: feature-gated Rust tests, scripts/
+      # suites and npm test scripts.
+      - name: Every test has a CI executor (check-feature-test-execution.py) — GATING
+        run: python3 scripts/check-feature-test-execution.py --check
+      - name: Self-test the executor check
+        run: python3 scripts/tests/test_check_feature_test_execution.py
+      # The nightly matrix job runs this first, and spawns no leg at all if it fails.
+      - name: Feature-matrix fragments assemble and match the recorded leg names
+        run: python3 scripts/tests/test_feature_matrix_assemble.py
+      - name: Suites for the pre-submit gates and shared script helpers
+        run: |
+          python3 scripts/tests/test_gates.py
+          python3 scripts/tests/test_check_new_bench_registered.py
+          python3 scripts/tests/test_ratchet.py
+          python3 scripts/tests/test_yaml_seam.py
+          python3 scripts/tests/test_publish_strip.py
+          python3 scripts/tests/test_export_kb_dump_rdflib_required.py
+          python3 scripts/tests/test_wasm_deps_guard_loud.py
+          python3 scripts/tests/test_xpath_parser_pin.py
+          python3 scripts/bench-adapters/test_adapters.py
+          python3 scripts/agent-telemetry/tests/test_metrics_row.py
+      - name: shellcheck the reason-dl same-box key self-test
+        run: shellcheck scripts/tests/test_reason_dl_same_box_keys.sh
+      - name: Self-test reason-dl-same-box.sh (one conversion and envelope per input path)
+        run: bash scripts/tests/test_reason_dl_same_box_keys.sh
       # sq-w1dxx: release.yml's container contract was pinned by a test that NOTHING
       # ran, so every assertion in it was decorative. Wire it in beside its sibling tests.
       # sq-fvzi6 pins the multi-arch push; sq-n6rv + sq-p9xq pin sparq-server's trigger-gated
@@ -1229,6 +1353,7 @@ jobs:
             --cache
             --max-cache-age 1d
             --accept 200..=206,429
+            --exclude-path '^crates/sparq-py/vendor/'
             README.md AGENTS.md CONTRIBUTING.md SECURITY.md CHANGELOG.md
             './skills/**/*.md' './docs/**/*.md' './crates/**/*.md'
           fail: false

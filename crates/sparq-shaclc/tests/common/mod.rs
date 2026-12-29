@@ -191,3 +191,45 @@ pub fn dump(triples: &[Triple]) -> String {
     lines.sort();
     lines.join("\n")
 }
+
+/// One line per IRI-subject triple, blank objects spelled out recursively. Equal
+/// lines and equal triple counts mean isomorphic when, as in a written document,
+/// each blank node is the object of one triple; the search in `common` is
+/// exponential on the repeated blanks random graphs contain.
+pub fn descriptions(triples: &[Triple]) -> Vec<String> {
+    fn describe(subject: &NamedOrBlankNode, triples: &[Triple]) -> Vec<String> {
+        let mut lines: Vec<String> = triples
+            .iter()
+            .filter(|t| t.subject == *subject)
+            .map(|t| match &t.object {
+                Term::BlankNode(b) => {
+                    format!(
+                        "{} [{}]",
+                        t.predicate,
+                        describe(&b.clone().into(), triples).join(" ; ")
+                    )
+                }
+                o => format!("{} {o}", t.predicate),
+            })
+            .collect();
+        lines.sort();
+        lines
+    }
+    let subjects: std::collections::BTreeSet<String> = triples
+        .iter()
+        .filter(|t| t.subject.is_named_node())
+        .map(|t| t.subject.to_string())
+        .collect();
+    subjects
+        .iter()
+        .map(|s| {
+            let node = triples
+                .iter()
+                .find(|t| t.subject.to_string() == *s)
+                .expect("subject")
+                .subject
+                .clone();
+            format!("{s} {}", describe(&node, triples).join(" ; "))
+        })
+        .collect()
+}

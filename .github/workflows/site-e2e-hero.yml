@@ -4,13 +4,13 @@
 # with the lean wasm bundle built from source — so the "engine-computed rows" and "zero-network
 # invariant" are verified against the actual Rust engine on every site/ change.
 #
-# ADVISORY (continue-on-error: true on both Playwright steps; the whole word `advisory` in the job
+# ADVISORY (continue-on-error: true on the job; the whole word `advisory` in the job
 # NAME is declared in .github/advisory-registry.json). The heroic run of all five journeys +
 # the stress (--repeat-each=5) needs a full wasm build with a warm cache. Making it advisory keeps
 # PR CI snappy on Rust-only changes while surfacing failures as a visible check the maintainer can
 # inspect. Promotion to a required check is governed by `.github/E2E-GATING-POLICY.md` (probation
 # bar + flake-quarantine — bead sq-ymr2e.12; design research/web-gui-test-program.md §6.3); it is
-# the one-line flip in §4 (drop ` (advisory)` from the job name + the step `continue-on-error`).
+# the one-line flip in §4 (drop ` (advisory)` from the job name + the job `continue-on-error`).
 #
 # SCOPE: path-scoped to site/**, the root lock files (same reasoning as site-e2e.yml — npm ci
 # resolves from the root lockfile, so a lockfile bump can break the install), and this workflow.
@@ -18,14 +18,6 @@
 name: site-e2e-hero
 
 on:
-  pull_request:
-    # + ready_for_review so the un-draft moment re-runs this lane.
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "site/**"
-      - "package.json"
-      - "package-lock.json"
-      - ".github/workflows/site-e2e-hero.yml"
   push:
     branches: [main]
     paths:
@@ -33,6 +25,7 @@ on:
       - "package.json"
       - "package-lock.json"
       - ".github/workflows/site-e2e-hero.yml"
+  workflow_dispatch:
 
 # Least-privilege default (Scorecard TokenPermissions): read-only; this lane never writes.
 permissions:
@@ -40,15 +33,16 @@ permissions:
 
 # One in-flight run per PR/branch; cancel a superseded run.
 concurrency:
-  group: site-e2e-hero-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: site-e2e-hero-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   site-e2e-hero:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: home hero-runner journeys (advisory)
     runs-on: ubuntu-latest
+    # On the job, not on a step: a step-level one records the job as passed, and
+    # nightly-alerts reads job conclusions, so a failure would never open an issue.
+    continue-on-error: true
     timeout-minutes: 25
     defaults:
       run:
@@ -118,19 +112,19 @@ jobs:
       - name: Install Playwright Chromium (+ OS deps)
         run: npx playwright install --with-deps chromium
 
-      # #3773 — the determinism grep gate is HARD-gated in site-e2e-foundation.yml's
-      # `determinism-gate` job (same `site/**` path filter). It used to run HERE too, inside
+      # #3773 — the determinism grep gate is HARD-gated in site-e2e.yml's
+      # `site-e2e` job (same `site/**` path filter). It used to run HERE too, inside
       # this advisory job, where the "HARD — must pass" comment it carried was simply false;
       # re-running it in a non-gating job gates nothing, so it is not duplicated.
 
       # Run the five P1 home hero-runner journeys. Advisory: failures surface as a visible check
       # but do not block the PR while wasm/CI flakiness is worked out.
       - name: Home hero-runner E2E journeys
+        id: journeys
         run: npm run test:e2e -- home-runner.spec.ts
-        continue-on-error: true
 
       # Stress run (--repeat-each=5 --retries=0): 25 runs with zero retries prove the suite is
       # deterministic — any flake appears as a failure across 25 iterations. Advisory.
       - name: Home hero-runner stress test (--repeat-each=5 --retries=0)
+        if: ${{ !cancelled() && steps.journeys.conclusion != 'skipped' }}
         run: npm run test:e2e:stress -- home-runner.spec.ts
-        continue-on-error: true

@@ -222,7 +222,8 @@ means the release is missing a fix — keep the tree and report it upstream.
   OPTIONAL/GRAPH/MINUS/UNION/LATERAL/SERVICE bodies, sub-SELECT WHERE,
   EXISTS/NOT EXISTS), bracketed/unary expressions (`( … )`, `!!…`), parenthesised
   property paths, RDF collections (`( … )`), blank-node property lists (`[ … ]`),
-  and RDF 1.2 reified triples / triple terms (`<< … >>`, `<<( … )>>`) — maps onto
+  and RDF 1.2 reified triples / triple terms (`<< … >>`, `<<( … )>>`) and
+  annotation blocks (`{| … |}`) — maps onto
   one or more *native call-stack frames*. Upstream applies no recursion-depth,
   input-length, or stack-growth bound, so an attacker-controlled query string of
   a few thousand nested delimiters recurses until the call stack **overflows and
@@ -241,13 +242,12 @@ means the release is missing a fix — keep the tree and report it upstream.
   guard rule `RecursionGuard() = {? state.enter_recursion() }` is placed in each
   recursive production *immediately after it commits to its opening delimiter*; it
   increments the counter and fails the parse with a clean syntax error once the
-  cap is reached. Each guarded production calls `state.leave_recursion()`
-  (saturating) in its success action, so on the matched path the counter is
-  exactly balanced; backtracking can only leave it transiently *higher* (never
-  lower), which at worst makes the guard marginally more conservative and is
-  discarded with the `ParserState` on a failing parse — the same
-  mutate-during-PEG-parse pattern the crate already relies on for its
-  `aggregates` stack. Because PEG only surfaces the failure at the *furthest*
+  cap is reached. What follows the guard, up to the closing delimiter, is
+  optional in the grammar, and `state.leave_recursion(content)` gives the level
+  back before it fails the rule if there was no content. So the counter is exact
+  after a failed alternative too, and constructs side by side never add up. Every
+  cycle of the rule graph passes through a guard; a new recursive rule needs one.
+  Because PEG only surfaces the failure at the *furthest*
   input position (which masks the depth-guard failure for a uniformly nested
   input), `parse_query`/`parse_update` additionally check a `hit_recursion_limit`
   flag and, when set on a failed parse, return a dedicated
@@ -259,16 +259,13 @@ means the release is missing a fix — keep the tree and report it upstream.
 - **Tests**: `vendor/spargebra/tests/recursion_depth.rs` — a pathologically
   nested query for *each* recursion axis (groups, bracketed expressions, `!!`
   chains, property paths, collections, blank-node lists, triple terms, and the
-  UPDATE template path) is run on a 2 MiB thread and must return a clean `Err`
+  UPDATE template path; annotation blocks are in `tests/size_limits.rs`) is run on a 2 MiB thread and must return a clean `Err`
   (reaching `join()` at all proves no overflow); positive controls assert that
   64-deep nesting and a spread of ordinary queries still parse, and a boundary
   test pins that crossing the cap flips OK→Err in a sane range.
 - **Verified**: `cargo test -p spargebra` (incl. doctests) and the full W3C
   SPARQL conformance suite stay green (Overall ≥ 1229 pass+divergence — see the
-  report). `cargo clippy --all-targets` is clean for the changed code (the two
-  remaining `build_select` lints — `too_many_arguments`, `type_complexity` — are
-  pre-existing upstream and untouched; they never gate because the project lints
-  spargebra as a `[patch.crates-io]` dependency, which clippy does not lint).
+  report). `cargo clippy --all-targets` is clean.
 - **Upstream**: proposed to oxigraph/oxigraph (the recursion cap is generally
   useful, not sparq-specific). See the PR description prepared with this change.
 
@@ -296,10 +293,10 @@ means the release is missing a fix — keep the tree and report it upstream.
   DISTINCT-free form (`<agg>(?x)`) was unaffected: there the regular `ArgList`
   *does* parse, `iriOrFunction` errors ("…is an aggregate function and not a
   regular function"), and PEG backtracks into `Aggregate` as designed.
-- **Fix**: in `iriOrFunction`'s `else` branch (no `ArgList` parsed), reject a
-  bare IRI that is a *registered custom aggregate* with the same
-  "…is an aggregate function and not a regular function" error the with-args
-  branch uses. That failure makes PEG backtrack into `BuiltInCall → Aggregate`,
+- **Fix**: `iriOrFunction` rejects an IRI that is a *registered custom aggregate*,
+  with or without arguments, with the error "…is an aggregate function and not a
+  regular function". The name is checked before the arguments are read, so that
+  nested calls are not read twice at each level (§17). That failure makes PEG backtrack into `BuiltInCall → Aggregate`,
   whose custom-IRI arms then parse both `(DISTINCT expr)` and `(expr)`. A bare
   aggregate IRI used as a standalone term is not valid SPARQL, so the rejection
   removes nothing legitimate; non-aggregate IRIs are untouched.
@@ -431,3 +428,52 @@ Under [SPARQL 1.1 grammar notes 3 and 6](https://www.w3.org/TR/sparql11-query/#g
 A comment and newline between the plus and the number also leave a path
 modifier. Neither `?` nor `*` starts a number. The existing variable check
 recognizes `?1` as a variable, while `? 1` and `*1` use path modifiers.
+
+## 17. Bound what a small request expands to (DoS hardening)
+
+§8 bounds nested brackets. A short request can still ask for a deep tree without
+any, or for far more text or work than it holds. The parser now returns an
+ordinary syntax error for each of these.
+
+- **Tree depth.** A flat `1+1+1+…`, a run of `OPTIONAL`s or a long path is a tree
+  as deep as it is long, and everything that walks or drops it recurses. A parsed
+  pattern, expression or path has at most `MAX_TREE_DEPTH` levels (half as many on
+  wasm32), reported as `TooDeeplyNested`. A chain of an associative operator (`||`,
+  `&&`, `UNION`, `|`, several `FILTER` or `HAVING` conditions) longer than
+  `LONGEST_LEFT_CHAIN` becomes a balanced tree, so its length is not limited.
+  Shorter chains keep the upstream shape. Each computed column of a SELECT and each
+  computed key of a GROUP BY is a level too, so a query has fewer than 512 of them.
+- **Joins.** The elements of a group that are joined (groups, `UNION`, `GRAPH`,
+  `VALUES`, sub-`SELECT`) are such a chain too, but keep the upstream shape as long as
+  its depth is within `LONGEST_LEFT_JOIN`, half of `MAX_TREE_DEPTH`. Only the elements between two operators are
+  regrouped: `OPTIONAL`, `MINUS`, `BIND` and `LATERAL` depend on all that is to their
+  left, and each still adds a level. So does each join in a run with a `SERVICE`,
+  which is evaluated with the bindings of what is to its left.
+- **Text.** A long prefix, base IRI, subject, predicate, `WITH` or `GRAPH` name is
+  written once and copied at every use, and each level of nested `SELECT *` lists the
+  variables in scope again. The copies may add `EXPANSION_PER_BYTE`
+  bytes per byte of the request plus `EXPANSION_FLOOR`, reported as `ExpandsTooFar`.
+- **Alternatives.** A PEG alternative that fails after a nested construct makes the
+  next one read it again, so the time could double at every level. The rules are
+  written to read each construct once, also when the request is invalid: what differs
+  is an optional tail (`; SEPARATOR` in `GROUP_CONCAT`, the suffix of a literal), or
+  is decided before the content (whether a function is a custom aggregate, whether a
+  `{|` follows a reifier, whether `DISTINCT` or `SILENT` is there). Those two keywords
+  are not read from the start of a prefixed name: `SERVICE silent:x {}` calls
+  `silent:x`, where upstream reads `SERVICE SILENT :x {}` if `:` is declared. With an
+  undeclared prefix, as in `COUNT(DISTINCT:x)`, the request is refused. Updates such as
+  `LOAD silent:x` follow the same rule. Two budgets catch what is left: entries into nested
+  delimiters, over all the alternatives tried (`NESTED_PER_BYTE` and `NESTED_FLOOR`),
+  and bytes read again after going back (`REREAD_PER_BYTE` and `REREAD_FLOOR`,
+  counted between tokens). Both are reported as `ExpandsTooFar`.
+- **Lists.** The checks for repeated or undefined variables and the search for an equal
+  aggregate use sorting or hash sets, since a list may be as long as the request.
+  Results keep the order of the text.
+
+§8 says that its cap keeps debug builds within a 2 MiB stack. That does not hold for
+nested function calls and nested `EXISTS`, which take far more stack per level in a debug build. The
+tests here run those on a thread with a larger stack. Release builds are within it.
+
+`tests/size_limits.rs` covers each limit, the shapes on both sides of it, nested
+constructs and long lists that must be read in time, and ordinary long requests that
+must still parse.

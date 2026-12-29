@@ -19,7 +19,7 @@
 #     + fully materialises the result — asserting it is always a clean `Err` or an in-bounds
 #     graph, NEVER a panic / OOB / abort. Run under --features mmap,dict-spill (the exact
 #     features Miri CANNOT run — see miri.yml). These corrupt-fixture constructors
-#     (corrupt_truncate / corrupt_flip / corruption_sweep) ARE the corruption corpus.
+#     (corruption_sweep and the focused regressions) ARE the corruption corpus.
 #   • crates/sparq-vectors/tests/store.rs + diskann.rs: the VectorStore / DiskAnnIndex
 #     open-validation corpus — truncated files, wrong magic, oversized index lengths
 #     (open_rejects_corrupt_index, open_rejects_corrupt_and_wrong_magic, the truncation
@@ -120,7 +120,7 @@ jobs:
       # the load-aware test lane. Same in-repo, SHA-pin-free, best-effort step (absent paths
       # no-op). See scripts/ci-free-disk.sh.
       - name: Free runner disk before build
-        run: ./scripts/ci-free-disk.sh
+        run: ./scripts/ci-free-disk.sh --always
       # ASan via -Zsanitizer ships ONLY on nightly. Pin the nightly channel by DATE so the
       # lane is reproducible and a future nightly regression cannot silently break it; bump
       # the date deliberately (same pinned dtolnay action + nightly date as miri.yml /
@@ -140,6 +140,7 @@ jobs:
           # key the cache so it is not confused with the stable workspace build in ci.yml or
           # the miri sysroot.
           key: asan
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The sparq-core half of the corruption corpus: the deterministic
       # mmap_corruption_oracle (truncate + bit-flip sweep over every on-disk section) under
       # --features mmap,dict-spill — the exact B5 mmap surface Miri structurally cannot run.

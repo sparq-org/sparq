@@ -1,15 +1,10 @@
 name: zk-sparql-lean
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "formal/**"
-      - ".github/workflows/zk-sparql-lean.yml"
   push:
     branches: [main]
     paths:
-      - "formal/**"
+      - "formal/zk-sparql-lean/**"
       - ".github/workflows/zk-sparql-lean.yml"
   workflow_dispatch:
 
@@ -18,11 +13,10 @@ permissions:
 
 concurrency:
   group: zk-sparql-lean-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   proofs:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
