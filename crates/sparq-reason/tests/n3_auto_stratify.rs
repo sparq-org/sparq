@@ -398,9 +398,7 @@ fn query_entry_point_sees_the_stratified_closure() {
 }
 
 #[test]
-fn incremental_n3_falls_back_to_the_stratified_engine() {
-    // The counting profile declines negation over a derived predicate and falls back to
-    // the batch engine — which must now give the stratified answer.
+fn incremental_n3_maintains_a_negation_over_a_derived_predicate() {
     let rules = format!(
         "{PRE}{{ ?r :target ?g . ?p :prohibits ?g }} => {{ ?r :prohibitedIn ?g }} .\n\
          {{ ?r :target ?g . ?scope log:notIncludes {{ ?r :prohibitedIn ?g }} }}\n\
@@ -412,13 +410,16 @@ fn incremental_n3_falls_back_to_the_stratified_engine() {
         t("s", "target", "h"),
     ];
     let mut g = MaterializedN3Graph::new(&rules, &base).expect("rules parse");
-    assert_eq!(g.mode(), N3Mode::Fallback);
+    assert_eq!(g.mode(), N3Mode::Counting);
     assert!(!g.contains(&t("r", "allowedBy", "g")));
     assert!(g.contains(&t("s", "allowedBy", "h")));
-    // A mutation re-materializes through the same engine.
     g.insert(&[t("p", "prohibits", "h")]);
     assert!(!g.contains(&t("s", "allowedBy", "h")));
     assert!(g.contains(&t("s", "prohibitedIn", "h")));
+    g.delete(&[t("p", "prohibits", "h")]);
+    assert!(g.contains(&t("s", "allowedBy", "h")));
+    assert!(!g.contains(&t("s", "prohibitedIn", "h")));
+    assert_eq!(g.full_rebuilds(), 0);
 }
 
 /// A self-negating backward rule supplied by the QUERY document (not the data document)
