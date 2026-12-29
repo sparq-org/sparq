@@ -482,6 +482,8 @@ class ExactEvaluatorSelection(unittest.TestCase):
             ".github/actions/zk-exact-setup/**",
             ".github/workflows/zk-exact-evaluator.yml",
             "bench/zk-bindings/**",
+            "bench/differential-divergences.json",
+            "crates/sparq-bench/src/fuzz.rs",
             "scripts/ci_exact_evaluator_evidence.py",
             "scripts/ci_exact_evaluator_paths.py",
             "scripts/tests/_workflow_trigger_paths.py",
