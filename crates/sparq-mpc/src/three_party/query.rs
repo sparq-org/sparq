@@ -51,12 +51,12 @@ pub(super) struct Register {
 /// The shares of one fact table.
 pub(super) struct Fact {
     /// For each join, two XOR words per bin.
-    rows: Vec<Field>,
+    rows: Vec<Option<Field>>,
     values: Field,
     /// Local pair counts, per bin or already multiplied into totals.
     own: Vec<(usize, Field)>,
     /// For each join, the spread and last maps.
-    maps: Vec<[SplitMap; 2]>,
+    maps: Vec<Option<[SplitMap; 2]>>,
     markers: Option<SplitMap>,
 }
 
@@ -121,7 +121,16 @@ pub fn run(party: &mut Party, plan: &Plan, holders: &mut [Link]) -> Result<Outco
         sum_bins(plan, &weights, &facts)
     };
     if !plan.needs_rows() {
-        for fact in &facts {
+        for (f, fact) in facts.iter().enumerate() {
+            if !plan.tests[0].active.includes(f) {
+                // Weight one. Each party adds its first value share, also for indicators.
+                for (total, values) in totals
+                    .iter_mut()
+                    .zip(fact.values.a.chunks(plan.sizes[0].bins))
+                {
+                    *total = values.iter().copied().fold(*total, add);
+                }
+            }
             for (_, sums) in &fact.own {
                 for (total, &part) in totals.iter_mut().zip(&sums.a) {
                     *total = add(*total, part);
@@ -278,7 +287,7 @@ pub(super) fn receive_inputs(
     let inputs = at_the_same_time(holders.iter_mut().enumerate(), |(holder, link)| {
         receive_holder(id, plan, digest, holder, link)
     })?;
-    let mut registers: Vec<Vec<Register>> = plan.query().joins.iter().map(|_| vec![]).collect();
+    let mut registers: Vec<Vec<Register>> = plan.steps.iter().map(|_| vec![]).collect();
     let mut facts: Vec<_> = (0..plan.facts()).map(|_| None).collect();
     let mut commitments = vec![];
     for input in inputs {
@@ -322,7 +331,6 @@ fn receive_holder(
     holder: usize,
     link: &mut Link,
 ) -> Result<HolderInput, MpcError> {
-    let query = plan.query();
     let before = link.received_bytes();
     let head = link.receive(13)?;
     if head[..4] != digest || head[4] != holder as u64 {
@@ -357,7 +365,7 @@ fn receive_holder(
         begin(&mut from, Some(join));
         let len = store::length(sizes.buckets(), step);
         let matches = from.column(len, true)?;
-        let amounts = if let Some(bits) = query.joins[join].bits(holder) {
+        let amounts = if let Some(bits) = plan.steps[join].bits(holder) {
             let packed = from.column(len.div_ceil(64 / bits), true)?;
             Some((
                 bits,
@@ -370,7 +378,7 @@ fn receive_holder(
     }
     let mut facts = vec![];
     for (part, f) in plan.facts_of(holder).into_iter().enumerate() {
-        begin(&mut from, Some(query.joins.len() + part));
+        begin(&mut from, Some(plan.steps.len() + part));
         facts.push((f, receive_fact(plan, holder, f, &mut from)?));
     }
     begin(&mut from, None);
@@ -403,8 +411,14 @@ fn receive_fact(
     from: &mut Receiver,
 ) -> Result<Fact, MpcError> {
     let mut keys = vec![];
-    for sizes in &plan.sizes {
-        keys.push(from.column(2 * sizes.bins, true)?);
+    for (sizes, tests) in plan.sizes.iter().zip(&plan.tests) {
+        keys.push(
+            tests
+                .active
+                .includes(f)
+                .then(|| from.column(2 * sizes.bins, true))
+                .transpose()?,
+        );
     }
     let wide = plan.wide_rows();
     let columns = plan.sums() * plan.query.groups;
@@ -436,12 +450,16 @@ fn receive_fact(
     }
     let mut maps = vec![];
     for join in 0..plan.sizes.len() {
+        if !plan.tests[join].active.includes(f) {
+            maps.push(None);
+            continue;
+        }
         let spread = plan.spread(join);
         let [first, last] = plan.maps(f, join);
-        maps.push([
+        maps.push(Some([
             from.reorder(spread, spread, first)?,
             from.reorder(spread, wide, last)?,
-        ]);
+        ]));
     }
     let markers = if plan.sorts_groups() {
         Some(from.reorder(wide, plan.query().groups, plan.markers(f))?)
@@ -478,7 +496,7 @@ fn match_keys(
     for (join, (sizes, registers)) in plan.sizes.iter().zip(registers).enumerate() {
         let tests = &plan.tests[join];
         let evaluate = |f: usize, step: usize, table: &Field, mask| {
-            let rows = &facts[f].rows[join];
+            let rows = facts[f].rows[join].as_ref().expect("tested table");
             store::evaluate(
                 step,
                 sizes.bucket,
@@ -487,7 +505,7 @@ fn match_keys(
                 mask,
             )
         };
-        if plan.query.joins[join].weight == Weight::Once {
+        if !plan.steps[join].pairs() {
             for class in &tests.classes {
                 let mut factors: Vec<_> = (0..class.factors)
                     .map(|_| Vec::with_capacity(class.facts.len() * sizes.bins))
@@ -526,23 +544,24 @@ fn match_keys(
     // Shorter classes can finish early. Reassemble one zero test per join.
     let mut products = party.multiply_summands(groups)?.into_iter();
     for (join, tests) in plan.tests.iter().enumerate() {
-        if plan.query.joins[join].weight == Weight::Once {
+        if !plan.steps[join].pairs() {
             let bins = plan.sizes[join].bins;
             let tested = if tests.classes.len() == 1 {
                 products.next().expect("one class")
             } else {
-                let mut all = vec![0; facts.len() * bins];
+                let mut all = vec![0; tests.active.len() * bins];
                 for class in &tests.classes {
                     let product = products.next().expect("one product per class");
                     for (&f, chunk) in class.facts.iter().zip(product.chunks_exact(bins)) {
-                        all[f * bins..(f + 1) * bins].copy_from_slice(chunk);
+                        let i = tests.active.index(f).expect("positive factor count");
+                        all[i * bins..(i + 1) * bins].copy_from_slice(chunk);
                     }
                 }
                 all
             };
             matches.push(Matches {
                 join,
-                batch: tests.all,
+                batch: tests.active,
                 tested,
                 amounts: None,
             });
@@ -612,9 +631,10 @@ fn test_matches(
     let mut parts: Vec<_> = plan
         .sizes
         .iter()
-        .map(|sizes| {
+        .zip(&plan.tests)
+        .map(|(sizes, tests)| {
             let len = if columns == 0 {
-                facts.len() * sizes.bins
+                tests.active.len() * sizes.bins
             } else {
                 columns
             };
@@ -622,7 +642,7 @@ fn test_matches(
         })
         .collect();
     for ((join, batch), mut tests, amounts, choice) in started {
-        tests.finish(&mut heard);
+        tests.finish(&mut heard, plan.steps[join].weight == Weight::Absent);
         if let Some(mut a) = amounts {
             a.finish(&mut heard);
             if columns == 0 {
@@ -679,8 +699,10 @@ fn sum_bins(plan: &Plan, weights: &Field, facts: &[Fact]) -> Vec<u64> {
     let bins = plan.sizes[0].bins;
     (0..plan.sums() * plan.query().groups)
         .map(|group| {
-            facts.iter().enumerate().fold(0, |sum, (holder, fact)| {
-                let range = holder * bins..(holder + 1) * bins;
+            let active = plan.tests[0].active;
+            (0..active.len()).fold(0, |sum, i| {
+                let fact = &facts[active.fact(i)];
+                let range = i * bins..(i + 1) * bins;
                 let values = fact.values.part(group * bins..(group + 1) * bins);
                 add(
                     sum,
@@ -716,19 +738,23 @@ fn sum_rows(
     let mut round = Round::default();
     let mut spread = vec![];
     for (join, bins) in weights.into_iter().enumerate() {
-        for (fact, w) in facts.iter().zip(bins.chunks(plan.sizes[join].bins)) {
-            let mut x = differences(w);
-            x.resize(plan.spread(join), 0);
-            let [first, last] = &fact.maps[join];
-            spread.push((party.start_reorder(&x, first, &mut round), last));
+        let mut weights = bins.chunks(plan.sizes[join].bins);
+        for fact in facts {
+            spread.push(fact.maps[join].as_ref().map(|[first, last]| {
+                let mut x = differences(weights.next().expect("tested table"));
+                x.resize(plan.spread(join), 0);
+                (party.start_reorder(&x, first, &mut round), last)
+            }));
         }
     }
     let mut heard = party.exchange(round)?;
     let mut round = Round::default();
     let mut ordered = vec![];
-    for (first, last) in spread {
-        let sums = running_sums(&first.finish(&mut heard));
-        ordered.push(party.start_reorder(&sums, last, &mut round));
+    for maps in spread {
+        ordered.push(maps.map(|(first, last)| {
+            let sums = running_sums(&first.finish(&mut heard));
+            party.start_reorder(&sums, last, &mut round)
+        }));
     }
     let mut heard = party.exchange(round)?;
     let wide = plan.wide_rows();
@@ -759,7 +785,13 @@ fn sum_rows(
         })
         .collect();
     for (i, last) in ordered.into_iter().enumerate() {
-        rows[i % facts.len()].weights.push(last.finish(&mut heard));
+        let row = &mut rows[i % facts.len()];
+        let weight = match last {
+            Some(last) => last.finish(&mut heard),
+            // No factors. P contributes one and the other summands are zero.
+            None => vec![u64::from(party.id == (row.dealer + 1) % 3); wide],
+        };
+        row.weights.push(weight);
     }
     let products = party.multiply_rows(rows, !plan.sorts_groups())?;
     if !plan.sorts_groups() {
