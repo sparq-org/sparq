@@ -9,8 +9,8 @@ upstream. Per-item statements, recall-safety arguments and error cases live in t
 ## 🚀 Quickstart
 
 Internal crate (`publish = false`); enable the feature in the workspace, select the participating sources (Phase 2), result-aware-prune the source
-combinations (Phase 6), partition the operators disclosed-vs-hidden (Phase 3), assemble + dual-ratify the declared leakage envelope (Phase 4), commit to
-the resulting plan (Phase 5 — canonicalisation only):
+combinations (Phase 6), partition the operators disclosed-vs-hidden (Phase 3), assemble + dual-ratify the declared leakage envelope (Phase 4). For a signed
+run, compute the plan with `plan_query` instead and have every party check it (Phase 5; full example in the `signed_plan` rustdoc):
 
 ```rust
 // behind `--features fedplan-mpc`
@@ -31,14 +31,13 @@ match sparq_fedplan_mpc::ratify_envelope(&envelope, &holders, Some(budget)) {
     RatificationOutcome::Ratified => { /* cleared for execution */ }
     rejected => { /* a holder policy missing or extra, a holder vetoed a private-term disclosure, or the verifier rejected an over-leak */ }
 }
-// Phase 5 — commit, then fail-closed re-validate a recomputed plan. CANONICALITY ONLY, not soundness.
-let claimed = sparq_fedplan_mpc::commit_plan(&selected, &routing, &envelope)?;
-match sparq_fedplan_mpc::revalidate_plan(&claimed, &recomputed) {
-    PlanRevalidation::Bound => { /* matches field-for-field and digest-for-digest */ }
-    PlanRevalidation::Diverged(d) => { /* names the dropped source / re-routed operator */ }
-}
-// The step that would make a divergence a PROOF failure is deferred and audit-gated:
-assert!(sparq_fedplan_mpc::bind_plan_to_proof(&claimed, &statement).is_err()); // SeamError::Deferred
+// Phase 5 — a signed run. `inputs`: PlanInputs with the BGP, operators, `sparq_mpc::federated_routing(threshold)` and `FEDERATED_PRIVATE_INPUT`, descriptors, policy and roster, from each party's OWN values.
+let claimed = sparq_fedplan_mpc::plan_query(&inputs)?.commitment; // the planner, not trusted
+// each holder, before it commits to an input: recomputes the plan and refuses any other
+let accepted = sparq_fedplan_mpc::accept_plan(&inputs, &claimed, PlanParty::Holder { source, privacy })?;
+// the verifier does the same with PlanParty::Verifier { max_disclosed_operands }
+let parameters = accepted.as_parameters(); // plan digest and descriptor digest
+let query = sparq_mpc::FederatedQuery { public_parameters: &parameters, ..query }; // now every signature covers them
 ```
 
 ## ✨ Features
@@ -76,28 +75,26 @@ assert!(sparq_fedplan_mpc::bind_plan_to_proof(&claimed, &statement).is_err()); /
   declined** — not recall-safely expressible from the public summary (single-IRI `may_hold_authority`, no authority-set enumerator) — so a future
   contributor does not build an unsound prune. Pattern ids that are not a permutation of the BGP's, an out-of-range candidate index, and a `source_id`
   mismatched to its descriptor all fail closed (`DescriptorMismatch`/`SourceCombination`).
-- **`route_live_combinations`** (Phase 6 into Phase 3) — acts on that report: it enumerates the combinations not proved dead (up to a limit, else `SeamError::TooManyCombinations`), narrows the selection to the candidates they use, and runs `route_operators` on it. No source leaves the plan while a combination is live, so the same policies decide the routing. The `live` list is what an executor has to evaluate; `sparq-mpc`'s pipeline does not take such a list yet, so **no MPC cost is saved until an executor uses it**. Pass only patterns that every answer must match (no `OPTIONAL` patterns), and only operators that read those patterns: one that names another predicate is refused (`SeamError::OperandOutsideBgp`), because the policy of a source outside this selection would not count. Route such an operator with `route_operators` over a selection for all its patterns.
-- **`commit_plan` + `revalidate_plan`** (Phase 5, sq-1fo4) — the **untrusted-plan binding seam**, and **only its canonicalisation half**. `commit_plan`
-  reduces the produced plan (Phase-2 per-pattern source assignment + Phase-3 disclosed/hidden route + Phase-4 participation set) to a deterministic,
-  domain-separated `PlanCommitment` whose `plan_digest()` is one `sparq_mpc::FieldWord` — shaped to become a public input once a proof exists to carry it.
-  It binds plan **content**, not the planner's enumeration order, and excludes `estimated_cardinality` (a cost estimate, not plan semantics).
-  `revalidate_plan` compares a *claimed* commitment against an *independently recomputed* one and **fails closed**, naming the **dropped source** /
-  **re-routed operator** via `PlanDivergence`; a digest mismatch is never `Bound`, and a routing/envelope disagreement — including a hidden operator
-  carrying disclosed operands, or a participation set that is not exactly the distinct sources the selection assigns — is refused at commit time
-  (`DescriptorMismatch`/`PlanBinding`).
-  - **A canonicality + transcript-integrity check, NOT a soundness mechanism.** A malicious planner computes the plan *and* its commitment, so one that
-    drops a source simply commits to the plan it actually ran and passes. It catches *accidental* divergence (a plan mutated after ratification, a
-    planner/verifier disagreement, a truncating transport).
-  - The **soundness half — `bind_plan_to_proof`, which would discharge C-A — is DEFERRED**, returning `SeamError::Deferred` naming its gates: no
-    collaborative proof exists (`sparq-mpc::proof` is an honest `NotYetImplemented` stub), `sq-qhy4` + `sq-9hrn` are pending, and the attachment point is
-    design-record **§9 Q3, still open** (the `FederatedStatement` parameter is a *proposal*, not a decision).
+- **`route_live_combinations`** (Phase 6 into Phase 3) — acts on that report: it enumerates the combinations not proved dead (up to a limit, else `SeamError::TooManyCombinations`), narrows the selection to the candidates they use, and runs `route_operators` on it. No source leaves the plan while a combination is live, so the same policies decide the routing. The `live` list is what an executor has to evaluate; `sparq-mpc`'s pipeline does not take such a list yet, so **no MPC cost is saved until an executor uses it**. Pass only patterns that every answer must match (no `OPTIONAL` patterns), and only operators that read those patterns: one that names another predicate is refused (`SeamError::OperandOutsideBgp`), because the policy of a source outside this selection would not count (a `GlobalIri` operand without a predicate cannot be checked). Route such an operator with `route_operators` over a selection for all its patterns.
+- **`commit_plan` + `revalidate_plan`** (Phase 5a, sq-1fo4) — `commit_plan` reduces the plan (per-pattern source assignment, disclosed/hidden route, the
+  predicates each operator reads, participation set) to a deterministic, domain-separated `PlanCommitment` whose `plan_digest()` is one
+  `sparq_mpc::FieldWord`. It binds plan **content**, not enumeration order, and excludes `estimated_cardinality` (a cost estimate). Operators, routing,
+  envelope and selection that disagree are refused (`DescriptorMismatch`/`PlanBinding`). `revalidate_plan` compares a *claimed* commitment with a
+  *recomputed* one and names the **dropped source** / **re-routed operator** via `PlanDivergence`; a digest mismatch is never `Bound`.
+- **`plan_query` + `accept_plan`** (Phase 5b, #4853) — the **signed binding**. Every holder, before it commits to an input, and the verifier recompute the plan
+  from their own values. `accept_plan` refuses another plan, descriptors that do not match the roster one to one, a changed own descriptor, a plan that
+  does not describe the run (another route or operand, or a holder on the roster without a private input), and a plan that a disclosure policy forbids. It returns the public parameters for the run terms of `sparq-mpc`: the plan digest and a digest of the descriptors and policy.
+  Parties with different plans then refuse each other's signatures, holders before anything is shared. **Evidence for an audit, not a proof**: holders *accepted*
+  the plan, which does not show that they *followed* it, and a false descriptor that its holder stands by is not detected.
+- **`bind_plan_to_proof`** (Phase 5c) is **DEFERRED**: it returns `SeamError::Deferred` naming its gates, because no collaborative proof exists
+  (`sparq-mpc::proof` is an honest `NotYetImplemented` stub) and `sq-qhy4` + `sq-9hrn` are pending. Design record **§9.1** says what it must prove.
 
 > **Internal crate — not published** (`publish = false`). **No soundness or privacy claim.** Phases 2–6 are **plumbing — source-selection + result-aware combination pruning + disclosed/hidden routing +
 > leakage-accounting/ratification + a canonical plan encoding, not a cryptographic guarantee**: they perform **no** MPC, run **no** privacy-bearing cryptographic logic, open nothing, and verify nothing
 > cryptographic — the descriptors and operators are the caller's own inputs, the combination prune reads only the already-public Phase-2 selection, the envelope is a *declaration* of what the plan
 > reveals, the dual ratification is a *plan-time policy gate* (not a runtime guarantee a malicious holder/verifier honours it), and the Phase-5 plan commitment is a domain-separated *digest of plan
-> metadata the envelope already declares* which **provides no soundness on its own**. The MPC estate (`sparq-mpc`) is **research-grade, honest-majority semi-honest only, and NOT externally audited** —
-> the cryptographer sign-off (`sq-qhy4`) and coZK re-audit (`sq-9hrn`) are pending. The further privacy-bearing work (Phase 5's `bind_plan_to_proof` soundness half, authenticated-input attestation) is
+> metadata* which **provides no soundness on its own**. The MPC estate (`sparq-mpc`) is **research-grade, honest-majority semi-honest only, and NOT externally audited** —
+> the cryptographer sign-off (`sq-qhy4`) and coZK re-audit (`sq-9hrn`) are pending. The further privacy-bearing work (Phase 5's proof step `bind_plan_to_proof`, authenticated-input attestation) is
 > **deferred and audit-gated**; nothing here is a working protocol.
 > <!-- privacy-claims-allow: NEGATIVE/scoped — denies any privacy/soundness property; audits sq-qhy4 / sq-9hrn pending -->
 
@@ -106,9 +103,9 @@ which combinations are infeasible (revealing nothing beyond what the caller's ow
 decide the route. Per constraint C-B (§2.2) the descriptor is the source's declaration — Phase 4's `ratify_envelope` has each holder **re-enforce** it fail-closed and the verifier ratify the leakage
 envelope, so an envelope that **declares** an over-disclosure is **rejected, not honoured**. Ratification attests only the declared operand list: build the envelope with `assemble_leakage_envelope` from the operators that run, keep it in step through execution, and rebuild and re-ratify after any change; a planner that also writes the envelope can mislabel a disclosure undetected. The plan **itself reveals** the **operator structure** (count, class, order), the **disclose/hide partition**, the
 **disclosed operands** and the **participating sources** — enumerated honestly (over-counting) in the envelope — but **not** hidden-operand values or result cardinalities; nothing here claims what is
-learned once a query executes, because no query executes here. Phase 5's `PlanCommitment` carries **plan metadata only** — source ids, operator labels, operator classes and disclosed predicate ids,
-every one of which the Phase-4 envelope already declares as disclosed by the plan — so it widens the declared leakage envelope by nothing, and it carries no operand values, result rows or
-cardinalities.
+learned once a query executes, because no query executes here. Phase 5's `PlanCommitment` carries **plan metadata only**: source ids, operator labels and classes, and the predicate ids that operators
+read — no operand values, result rows or cardinalities. It names the predicates of *hidden* operators, which the envelope does not. **Give it and its digest only to parties that may see the query**: the digest is not
+randomised, so an outsider could test guesses against it.
 
 ## 📚 Learn more
 

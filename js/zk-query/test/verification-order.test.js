@@ -49,7 +49,9 @@ test('an explicit empty disclosure counts toward the presentation byte limit', (
 test('excess disclosures are refused before marshalling or checking presentation bytes', async () => {
   const { query, policy, nonce } = fixture.request;
   const stored = request({ query, policy: { ...policy, signatureMode: 'revealed', maxPresentationBytes: 1 }, nonce });
-  const record = { message: '', publicKey: '', signatureHex: '' };
+  const record = {
+    securingMechanism: '', cryptosuite: '', verificationMethod: '', message: '', publicKey: '', signatureHex: '',
+  };
   const presentation = {
     ...fixture.presentation, requestDigest: stored.digest, signatureMode: 0,
     revealedSignatures: [record, { toJSON() { assert.fail('surplus disclosure marshalled'); } }],

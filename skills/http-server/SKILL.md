@@ -539,7 +539,8 @@ curl -G http://127.0.0.1:3030/sparql -H 'Accept: application/ld+json' \
 > read with `Accept: application/ld+json` is served as the engine's *flattened* JSON-LD (a
 > `{"@graph": […]}` node-object document that `toRdf`-round-trips to the same graph), and a GSP
 > `PUT`/`POST` with `Content-Type: application/ld+json` is parsed into the store via the engine's
-> JSON-LD parser. Toggleable off via `--no-default-features --features server`: then
+> JSON-LD parser (a body nesting arrays and objects more than 128 levels deep, or chaining `@context` term
+> definitions more than 128 long, is a `400`). Toggleable off via `--no-default-features --features server`: then
 > `application/ld+json` is unrecognised — an `Accept` for it falls back to a supported graph format
 > (never a 406 — the endpoint always has a representation), and a write body in it is a plain `415`
 > — byte-identical to a JSON-LD-disabled build. What is default-on now: JSON-LD parse + serialise
@@ -716,9 +717,17 @@ curl -H 'Accept: application/ld+json' http://127.0.0.1:3030/sparql/graph?default
 # WRITE (sq-gxsj): body is RDF, format by Content-Type
 #   (turtle | n-triples | n-quads | trig | application/rdf+xml sq-rt6v
 #    | application/ld+json with `--features jsonld` sq-oy1f.1)
+# A body in any RDF syntax, or a SPARQL request, that expands to far more text than was sent is a 400:
+# XML entities, or one long prefix, namespace, base or subject used many times, or prefixes and bases
+# that each extend the one before. So is one that nests RDF 1.2 triple terms more than 128 deep, and
+# RDF/XML with more than 1,000 attributes on an element, more than 1,000 namespace declarations in
+# scope (fewer if a large document uses them throughout) or elements more than 2,048 deep.
 # PUT = REPLACE graph contents (201 if created, 204 if replaced):
 curl -X PUT 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g' \
      -H 'content-type: text/turtle' --data '<http://ex/s> <http://ex/p> <http://ex/o> .'
+# JSON-LD is a 400 if it takes far more memory or time to expand than its size warrants, or has
+# `@list` or `@set` directly inside a term whose `@container` is `@graph`, or a `@context` that puts a
+# keyword together from parts, such as `"@vocab": "@"`.
 # POST = MERGE (additive); selector-less POST to /sparql/graph creates a fresh server-named graph:
 curl -X POST 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g' \
      -H 'content-type: application/n-triples' --data '<http://ex/s2> <http://ex/p> <http://ex/o2> .'
@@ -778,6 +787,7 @@ middleware wraps the whole hardening stack, so shed (`429`), body-limit (`413`) 
 | `sparq_active_subscriptions` | gauge | active WebSocket subscriptions (scrape time) |
 | `sparq_graph_triples` | gauge | triples in the published graph (scrape time) |
 | `sparq_updates_total` | counter | successfully applied SPARQL updates |
+| `sparq_slow_queries_total` | counter | queries and updates over `--slow-query-ms`, retained or not (only while that is set) |
 
 **`POST /admin/compact` — WAL compaction / vacuum (erasure-completeness, `sq-x32t`).** A logical
 `DELETE` / `DROP GRAPH` retracts data from the live view but leaves the superseded bytes in earlier
@@ -998,6 +1008,45 @@ curl -H 'Authorization: Bearer <TOKEN>' http://127.0.0.1:3030/queries
 curl -X DELETE -H 'Authorization: Bearer <TOKEN>' http://127.0.0.1:3030/queries/0000000000000001
 ```
 
+**`GET /admin/slow-queries` — slow-query log (`explain-json` feature, default-on; OFF until
+`--slow-query-ms N` / `SPARQ_SLOW_QUERY_MS` is set, and a 404 until then).** The slowest
+operations since the log was last cleared, slowest first, each with its plan. Both verbs take the
+WRITE token, like `/admin/compact`. `DELETE` empties the log (`204`).
+
+```sh
+sparq-server --slow-query-ms 500 data.ttl
+curl -H 'Authorization: Bearer <TOKEN>' http://127.0.0.1:3030/admin/slow-queries
+# {"thresholdMs":500,"capacity":32,"queries":[{"query":"<redacted len=… fp=…>",
+#   "durationMs":…,"recordedUnixMs":…,"plan":{"operator":"Project","estimated":null,…}}]}
+curl -X DELETE -H 'Authorization: Bearer <TOKEN>' http://127.0.0.1:3030/admin/slow-queries
+```
+
+- **What is recorded:** every `/sparql` query form and method, and every update the writer
+  applies (Graph Store writes and update templates included, as the update the server makes of
+  them). A query stopped by its timeout or a cap counts, but after a long wait for a worker its
+  `durationMs` can be under the threshold and it is then left out. An update the writer has to
+  replay, because another one in its batch failed, is recorded once. Not recorded: `EXPLAIN`
+  requests, queries that do not parse, query templates, Graph Store reads, subscriptions and
+  `/authz/query`.
+- **`durationMs`** is evaluation plus serialisation. It leaves out the wait for a worker thread
+  or for the write queue, and the time a streamed response waits for its client, so it can be
+  much shorter than the request. For an update it also leaves out the commit of its batch: with
+  `--persist`, a slow disk does not show here.
+- **`recordedUnixMs`** is when the entry was made, just after the query ended and was planned.
+- **`plan`** is the planning-only tree of `explain=plan`, made after the query from the snapshot it
+  read. Nothing is run again, so `actual`, `nanos` and `qError` are `null`. It can differ from what
+  ran where a query limit (timeout, row or byte cap) changes the plan.
+- **An entry without a plan** has a single operator in its place that says why: `Update`;
+  `Unplanned (dataset clause)` for a query with `FROM` / `FROM NAMED` or a protocol dataset,
+  which would have to be merged again; `Unplanned (planner busy)` when another plan was being
+  made, as there is at most one at a time; `Unplanned (planner error)`.
+- **Redaction:** by default `query` is the `<redacted len=N fp=…>` placeholder (the `fp` of
+  `/queries` and the audit log) and a plan label is only the operator name. `--log-full-requests`
+  gives the query text and the full labels. The choice is made when the entry is recorded: redacted
+  text is not kept in memory.
+- **Library:** `AppState::with_slow_query_log(threshold, capacity)`.
+- **Bounds:** the ring size, 4 KiB of text, and 128 operators of 256 bytes, at most 48 deep, per plan.
+
 GSP **writes** translate into a server-minted SPARQL Update (`DROP`/`CLEAR` + `INSERT
 DATA`) and submit through the SAME sequenced group-commit writer the
 `application/sparql-update` operation uses — so they share its atomicity, snapshot
@@ -1148,6 +1197,8 @@ returns its `FacetResponse` JSON: candidate-subject count plus ranked type, pred
 object-value distributions. `class` is an optional `rdf:type` class IRI; every `constraints` pair is
 `[predicate IRI, object N-Triples term]` and the pairs are AND-combined; `facet_predicates: null`
 requests values for every candidate predicate; `top_k` bounds every retained distribution.
+Build with `facets-numeric` to add a `numeric` array to the response: `min`, `max`, `count` and ten
+equal-width `buckets` for each requested predicate that has finite numeric values.
 
 ```sh
 cargo run -p sparq-server --features facets -- data.ttl --facets
@@ -1176,6 +1227,7 @@ serves it. Feature on but flag off gives `404`; feature off compiles no route or
 | `lang` | any | language ranges, best first, comma-separated (`en,de`); labels in other languages are left out, untagged ones stay |
 | `fuzzy` | `0` | typos to tolerate, `0` to `2` (one from three typed characters, two from six, counted after the last `/`, `#` or `:`) |
 | `distinct` | `false` | `true` returns each IRI once, as its best match |
+| `rank` | omitted | `importance` requests PageRank scores (feature `complete-rank`) |
 
 ```json
 [
@@ -1184,11 +1236,14 @@ serves it. Feature on but flag off gives `404`; feature off compiles no route or
 ]
 ```
 
-`kind` (`iri`, `localName`, `label`) says what matched, and `key` is the folded text that did.
-`label` (with `lang` when tagged) is the label to show: the one that matched, or else the best one.
-The order is fewer typos, higher `score`, better language, then text, and does not depend on load
-order. `score` is `0.0` unless `--complete-rank` is set (feature `complete-rank`, which adds
-`sparq-algos`): then it is the IRI's PageRank in the default graph.
+Each result gives the IRI, the folded `key` that matched and its `kind` (`iri`, `localName` or
+`label`). An IRI may match several times. `edits` counts typos. When available, `label` gives
+the matching label or the best display label, with `lang` for tagged literals. Results sort by
+fewer typos, higher `score`, preferred language, then text.
+
+With the optional `complete-rank` feature, `rank=importance` sets `score` to the IRI's PageRank
+in the default graph. Predicate-only IRIs score zero. Without `rank`, every score is zero.
+An unsupported `rank`, including `importance` without the feature, returns `400`.
 
 ```sh
 cargo run -p sparq-server --features complete -- data.ttl --complete
@@ -1198,13 +1253,12 @@ curl -G http://127.0.0.1:3030/complete --data-urlencode 'q=ali' --data-urlencode
 The endpoint is a READ, so `--auth-token-read` gates it (`401`), and the query timeout and
 concurrency limit apply. A bad parameter is a `400`. It is double opt-in and OFF by default: the
 cargo feature compiles it, and `--complete` / `SPARQ_COMPLETE=1` serves it (`404` otherwise).
-**With `--solid-authz` it always answers `403`**: it cannot apply per-user graph permissions.
+With `--solid-authz`, the endpoint refuses authorized reads with `403` because it cannot apply per-user graph permissions.
 
-The first request after an update builds the index again, over the whole default graph, and later
-ones reuse it; with `--complete-rank` that build also runs PageRank. Each answer comes from the
-generation current when the request arrived, so a completed update, deletions included, shows in
-the next answer. On a large graph with frequent updates, expect that build to use up the timeout; a build that
-has started finishes all the same, and later requests find it.
+Each request reads one immutable generation. The server caches one generation's index and scores.
+The first request builds the index on the blocking pool and the first ranked request computes
+PageRank. Concurrent requests share those results. After an update or restore, the next request
+uses the new graph, including deletions. A build in progress can finish after a request times out.
 
 **5d. Triple Pattern Fragments / LDF source endpoint (OPT-IN, `sq-bzh1`).** A server can expose
 itself as a low-cost [Linked Data Fragments](http://linkeddatafragments.org/) /
@@ -1622,6 +1676,8 @@ env overrides the default.
 | `--max-subscriptions-per-conn N` | `SPARQ_MAX_SUBSCRIPTIONS_PER_CONN` | `16` | per-socket subs |
 | `--verbose` | — | off | TraceLayer request logging (respects `RUST_LOG`); request URIs **redacted by default** — see "Request-log redaction" |
 | `--log-full-requests` | `SPARQ_LOG_FULL_REQUESTS` | off (redaction ON) | (`sq-toze.34`) OPT OUT of log redaction: with `--verbose`, log the raw request URI (incl. the full `?query=` SPARQL text) verbatim; wherever warnings are logged (`--verbose` or `--audit-log`), log error details in full — see "Request-log redaction" |
+| `--slow-query-ms N` | `SPARQ_SLOW_QUERY_MS` | off (`0`=off) | (feature `explain-json`, default-on) record queries and updates that take at least N ms at the write-gated `GET /admin/slow-queries`; see "Slow-query log" |
+| `--slow-query-ring N` | `SPARQ_SLOW_QUERY_RING` | `32` | how many the slow-query log retains, slowest first (clamped to 1 to 1024) |
 | `--auth-token TOKEN` | `SPARQ_AUTH_TOKEN` | off (no auth) | require `Authorization: Bearer TOKEN` on every WRITE (SPARQL Update + GSP PUT/POST/DELETE) → `401` + `WWW-Authenticate: Bearer` otherwise; constant-time compared (QLever's `-a`) |
 | `--auth-token-read` | `SPARQ_AUTH_TOKEN_READ` | off | ALSO gate reads with the same token (only meaningful with a token set) |
 | `--allow-remote` | `SPARQ_ALLOW_REMOTE` | off | opt in to a non-loopback bind; without it a non-loopback `--addr` is **refused** unless the surface is fully authenticated (`--auth-token` AND `--auth-token-read`), with it it warns and proceeds |
@@ -1634,7 +1690,6 @@ env overrides the default.
 | `--federation-descriptors` | `SPARQ_FEDERATION_DESCRIPTORS` | off | (feature `federation-descriptors`) serve a VoID at `/.well-known/void` + a SPARQL Service Description on `GET /sparql` with no query — see "Federation discovery" |
 | `--facets` | `SPARQ_FACETS` | off | (feature `facets`) serve `POST /facets` grouped type/predicate/value counts over a pinned snapshot; read-gated — see "Grouped facet counts" (sq-lsp7k.5.2) |
 | `--complete` | `SPARQ_COMPLETE` | off | (feature `complete`) serve `GET /complete?q=<text>` IRI/local-name/label completion over the default graph; read-gated, refused under `--solid-authz` — see "IRI/label completion" (sq-lsp7k.9.3) |
-| `--complete-rank` | `SPARQ_COMPLETE_RANK` | off | (feature `complete-rank`) order `/complete` by PageRank, computed again after each update |
 | `--tpf` | `SPARQ_TPF` | off | (feature `tpf`) serve a Triple Pattern Fragments / LDF source endpoint at `GET /tpf?subject=&predicate=&object=` (paged, full Hydra paging incl. `first`/`last`, read-only); same flag also serves brTPF bind-restricted fragments (`values` param / `POST` body) when built with the `brtpf` feature — see "Triple Pattern Fragments" |
 | `--shacl` | `SPARQ_SHACL` | off | (feature `shacl`) serve the SHACL validate endpoint `POST /shacl/validate` — POST a shapes graph, the server validates its loaded data graph against it; JSON report (default) or W3C report Turtle (`Accept: text/turtle`); read-only — see "SHACL validation endpoint" |
 | `--shacl-guard` | `SPARQ_SHACL_GUARD` | off | (feature `shacl`) reject non-conforming UPDATE/GSP post-states with `422` + JSON validation report; store unchanged |
@@ -1987,10 +2042,11 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   `sparq-introspect` crate and serves the OPT-IN VoID + Service-Description discovery
   endpoints (still gated at runtime by `--federation-descriptors`; see "Federation
   discovery"). `facets` (default **off**, `sq-lsp7k.5.2`) uses the same light
-  `sparq-introspect` dependency for `POST /facets`, still gated at runtime by `--facets`.
+  `sparq-introspect` dependency for `POST /facets`, still gated at runtime by `--facets`;
+  `facets-numeric` (default **off**) implies it and adds numeric ranges to the response.
   `complete` (default **off**, `sq-lsp7k.9.3`) pulls `sparq-text` with its default
-  features disabled and serves `GET /complete`, still gated at runtime by `--complete`; `complete-rank` adds
-  `sparq-algos` for `--complete-rank`.
+  features disabled and serves `GET /complete`, still gated at runtime by `--complete`;
+  `complete-rank` (default **off**) implies it, pulls `sparq-algos` and adds `rank=importance`.
   Run feature tests: `cargo test -p sparq-server --features time-travel` / `--features geo` /
   `--features federation-descriptors` / `--features facets` / `--features complete`.
 - **Named graphs are real (since conformance round 3).** The engine stores the FULL dataset

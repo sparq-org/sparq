@@ -81,16 +81,19 @@ Completion (always available, `complete` module — re-exported at crate root):
   distinct_entities, ..CompletionQuery::new(prefix, limit) }` and returns
   `Vec<Candidate { id, key, kind, score, edits }>`. `id` is always the entity, also for a label
   match, whose `CandidateKind::Label { predicate, literal }` gives the ids of both.
+  `CandidateKind::name()` returns `iri`, `localName` or `label`.
   - Text is compared after NFC and case folding: `É` in either form and `STRASSE`/`straße` match.
     Accents count, so `cafe` finds `café` only as a typo.
   - `max_edits` (0 to `MAX_COMPLETION_EDITS` = 2, default 0) tolerates typos: one from three typed
     characters, two from six, counted after the last `/`, `#` or `:`.
   - `languages` are BCP 47 ranges, best first. Labels in other languages are left out; untagged
     labels, IRIs and local names always stay.
-  - `scores: Option<&CompletionScores>` maps an entity id to its importance. For PageRank, pair
-    `sparq_algos::NodeGraph::dict_id(i)` with `pagerank(..)[i]`; the crate does not depend on it.
-  - Order: fewer typos, higher score, better language, key, IRI, source. It depends on the data,
-    not on the load order.
+  - `scores: Option<&CompletionScores>` supplies importance by entity id. With the optional `rank`
+    feature, use `let scores = sparq_text::importance(&graph);` and set `query.scores = Some(&scores);`.
+    This returns PageRank scores (`Scores`) for subjects and objects. Predicate-only IRIs score zero.
+    Recompute the scores after an update.
+  - Results sort by fewer typos, higher score, preferred language, key, IRI and source.
+    Set `distinct_entities` to keep only the best match per IRI.
 - `label(&graph, &candidate, languages)` is the literal to show beside a candidate: the label that
   matched, or else the entity's best one.
 - `apply_delta(&graph, inserts, deletes)` after every `Graph::apply_delta` keeps the index equal to
@@ -200,7 +203,7 @@ sparq-text = { path = "../sparq-text", default-features = false }   # or default
 
 ## Gotchas / feature flags / prerequisites
 
-- **Feature flags.** `engine` (default on) brings in the `rewrite` module + `sparq-engine`/`spargebra` (with NO engine default features) — needed for `query_text`/`prepare_text`/`rewrite_query` and all `text:` magic predicates. `engine-builtins` (default on) turns the engine's `regex` (SPARQL REGEX/REPLACE) + `digest` (hash builtins) back on, so a `text:` rewrite over a query that ALSO uses those builtins works. `parallel` (default on) rayon-shards `TextIndex::build` and forwards the engine's parallel execution. `fuzzy` is default-OFF and adds only the bounded deletion-neighbour index/API plus the `text:fuzzy`/`text:maxDistance` rewrite arms. `highlight` is default-OFF and adds only literal snippet extraction; it has no index, engine, or dependency edge. Disable defaults for the bare index (tokenizer + `TextIndex` + BM25) with no engine in the graph; take `features = ["engine"]` ONLY for the lean wasm shape (engine present, but no rayon/regex/digest/fuzzy/highlight — what the `sparq-text-wasm` bundle does). sq-lsp7k.14 sq-lsp7k.19
+- **Feature flags.** `engine` (default on) brings in the `rewrite` module + `sparq-engine`/`spargebra` (with NO engine default features) — needed for `query_text`/`prepare_text`/`rewrite_query` and all `text:` magic predicates. `engine-builtins` (default on) turns the engine's `regex` (SPARQL REGEX/REPLACE) + `digest` (hash builtins) back on, so a `text:` rewrite over a query that ALSO uses those builtins works. `parallel` (default on) rayon-shards `TextIndex::build` and forwards the engine's parallel execution. `fuzzy` is default-OFF and adds only the bounded deletion-neighbour index/API plus the `text:fuzzy`/`text:maxDistance` rewrite arms. `highlight` is default-OFF and adds only literal snippet extraction; it has no index, engine, or dependency edge. `rank` is default-OFF and adds `importance` over `sparq-algos`. Disable defaults for the bare index (tokenizer + `TextIndex` + BM25) with no engine in the graph; take `features = ["engine"]` ONLY for the lean wasm shape (engine present, but no rayon/regex/digest/fuzzy/highlight — what the `sparq-text-wasm` bundle does). sq-lsp7k.14 sq-lsp7k.19
 - **Fuzzy constraints.** `TextIndex::fuzzy` and `text:fuzzy` accept exactly one analyzed token (not a phrase or prefix expression); `max_distance`/`text:maxDistance` must be `0..=2`. Each result is admitted iff exact Levenshtein distance is within the bound. When one literal contains several admitted tokens, its best `(distance, -BM25, term)` candidate wins, so each literal appears once.
 - **In-browser ("W-text") bundle.** `crates/sparq-text-wasm` (sq-jbe6) compiles the `engine`-on `sparq-text` (BM25 index + `text:` rewrite + `sparq-engine`) to `wasm32-unknown-unknown` as a SEPARATE, lazy-loaded bundle (NOT in the lean `sparq-wasm` bundle), for the showcase site's `/surface/full-text` page. It exposes a stateless one-shot `TextSearch`: `query(data, format, sparql)` (parse → build a **positions-enabled** index → rewrite + run the `text:` query → SPARQL-1.1-JSON) and `indexStats(data, format)` (a `{docs,tokens,heapBytes,hasPositions}` footprint — the index-build memory is the bundle's risk, so keep the corpus small). Its `TermCompletion` class keeps a `CompletionIndex`: `new TermCompletion(data, format)`, `complete(prefix, limit, languages, maxEdits)` → JSON `[{iri, kind, label?, lang?, edits}]`, most used entities first, and `free()`; the workbench's SPARQL editor uses it. `parallel` is off (no wasm threads); the tokenizer's `unicode-segmentation` is pure-Rust and wasm-portable. Build with `wasm-pack build crates/sparq-text-wasm --target web --release`.
 - **What gets indexed.** Only plain/`xsd:string` and language-tagged literals from the graph's dictionary. Typed literals (numbers, dates, `geo:wktLiteral`, ...) are skipped.

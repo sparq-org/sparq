@@ -9,7 +9,7 @@
 //! therefore refuses every request instead of guessing whose terms may be shown.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Instant;
 
 use axum::extract::{Query, State};
@@ -18,13 +18,11 @@ use axum::response::Response;
 use sparq_core::dict::{split_lang_dir, TermParts};
 use sparq_core::Graph;
 use sparq_serve::Generation;
-use sparq_text::{
-    CandidateKind, CompletionIndex, CompletionQuery, CompletionScores, MAX_COMPLETION_EDITS,
-};
+use sparq_text::{CompletionIndex, CompletionQuery, MAX_COMPLETION_EDITS};
 
 use crate::http::{
     auth_gate, await_worker, json_error, text_response, timeout_response, AppState, Operation,
-    PinnedGen, ServerConfig,
+    PinnedGen,
 };
 
 const DEFAULT_LIMIT: usize = 20;
@@ -32,76 +30,43 @@ const MAX_LIMIT: usize = 100;
 /// Longer than any prefix a person types, and short enough to keep a typo search cheap.
 const MAX_PREFIX_BYTES: usize = 1024;
 
-/// The index of one graph generation, built by the first request that needs it.
+/// Only entry selection takes the lock. Each build runs on the blocking pool.
 #[derive(Default)]
-pub(crate) struct CompletionCache {
-    current: RwLock<Option<Arc<Completions>>>,
-    /// Held while building, so that requests arriving together build once.
-    building: Mutex<()>,
-}
+pub(crate) struct CompletionCache(Mutex<Option<Arc<Completions>>>);
 
+#[derive(Default)]
 struct Completions {
-    /// Identifies the generation by its allocation. Its number is not enough: a restore starts
-    /// again from zero.
+    // A restore can reuse a generation number. Identify the allocation without keeping it alive.
     generation: Weak<Generation<Graph>>,
-    index: CompletionIndex,
-    scores: Option<CompletionScores>,
+    index: OnceLock<CompletionIndex>,
+    #[cfg(feature = "complete-rank")]
+    importance: OnceLock<sparq_text::Scores>,
 }
 
 impl CompletionCache {
-    /// The completions of `pin`, or `None` when it has waited for other builds until `deadline`:
-    /// its client has its timeout by then, so building would serve nobody.
-    fn get(
-        &self,
-        pin: &PinnedGen,
-        config: &ServerConfig,
-        deadline: Option<Instant>,
-    ) -> Option<Arc<Completions>> {
-        if let Some(hit) = self.cached(pin) {
-            return Some(hit);
+    fn get(&self, pin: &PinnedGen, deadline: Option<Instant>) -> Option<Arc<Completions>> {
+        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = current.as_ref() {
+            if entry.generation.as_ptr() == Arc::as_ptr(pin) {
+                return Some(entry.clone());
+            }
         }
-        let _building = self.building.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(hit) = self.cached(pin) {
-            return Some(hit);
-        }
+        // A worker may have waited in the queue past its client's timeout.
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return None;
         }
-        let built = Arc::new(Completions {
+        let entry = Arc::new(Completions {
             generation: Arc::downgrade(pin),
-            index: CompletionIndex::build(pin.snapshot()),
-            scores: scores(pin.snapshot(), config),
+            ..Completions::default()
         });
-        // A slower request pinned to an older generation may replace a newer entry. That costs
-        // another build and never a wrong answer, because every answer comes from its own pin.
-        *self.current.write().unwrap_or_else(PoisonError::into_inner) = Some(built.clone());
-        Some(built)
+        *current = Some(entry.clone());
+        Some(entry)
     }
 
-    fn cached(&self, pin: &PinnedGen) -> Option<Arc<Completions>> {
-        let current = self.current.read().unwrap_or_else(PoisonError::into_inner);
-        current
-            .as_ref()
-            .filter(|c| std::ptr::eq(c.generation.as_ptr(), Arc::as_ptr(pin)))
-            .cloned()
+    #[cfg(feature = "backup")]
+    pub(crate) fn clear(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
-}
-
-#[cfg(feature = "complete-rank")]
-fn scores(graph: &Graph, config: &ServerConfig) -> Option<CompletionScores> {
-    use sparq_algos::{pagerank, NodeGraph, PageRankConfig};
-    config.complete_rank.then(|| {
-        let nodes = NodeGraph::build(graph);
-        let ranks = pagerank(&nodes, PageRankConfig::default());
-        (ranks.into_iter().enumerate())
-            .map(|(node, rank)| (nodes.dict_id(node), rank))
-            .collect()
-    })
-}
-
-#[cfg(not(feature = "complete-rank"))]
-fn scores(_: &Graph, _: &ServerConfig) -> Option<CompletionScores> {
-    None
 }
 
 /// The request's parameters, or the message of its `400`.
@@ -111,6 +76,8 @@ struct Request {
     languages: Vec<String>,
     max_edits: u8,
     distinct: bool,
+    #[cfg(feature = "complete-rank")]
+    ranked: bool,
 }
 
 impl Request {
@@ -136,6 +103,10 @@ impl Request {
             Some("false" | "0") | None => false,
             Some(_) => return Err("malformed 'distinct' parameter: expected true or false"),
         };
+        let rank = params.get("rank");
+        if rank.is_some_and(|r| r != "importance" || !cfg!(feature = "complete-rank")) {
+            return Err("unsupported completion rank");
+        }
         Ok(Self {
             prefix,
             limit: limit.min(MAX_LIMIT),
@@ -146,35 +117,44 @@ impl Request {
                 .collect(),
             max_edits,
             distinct,
+            #[cfg(feature = "complete-rank")]
+            ranked: rank.is_some(),
         })
     }
 }
 
 fn answer(graph: &Graph, completions: &Completions, request: &Request) -> String {
+    let index = completions
+        .index
+        .get_or_init(|| CompletionIndex::build(graph));
     let languages: Vec<&str> = request.languages.iter().map(String::as_str).collect();
     let query = CompletionQuery {
-        scores: completions.scores.as_ref(),
+        #[cfg(feature = "complete-rank")]
+        scores: request.ranked.then(|| {
+            completions
+                .importance
+                .get_or_init(|| sparq_text::importance(graph))
+        }),
         languages: &languages,
         max_edits: request.max_edits,
         distinct_entities: request.distinct,
         ..CompletionQuery::new(&request.prefix, request.limit)
     };
-    let rows: Vec<serde_json::Value> = completions
-        .index
+    let rows: Vec<serde_json::Value> = index
         .complete(graph, &query)
         .into_iter()
-        .filter_map(|candidate| {
+        .map(|candidate| {
             let TermParts::Iri { prefix, suffix } = graph.dict().term_parts(candidate.id) else {
-                return None;
+                unreachable!("completion candidates are IRIs")
             };
             let mut row = serde_json::json!({
                 "iri": format!("{prefix}{suffix}"),
                 "key": candidate.key,
-                "kind": kind_name(candidate.kind),
+                "kind": candidate.kind.name(),
                 "score": candidate.score,
                 "edits": candidate.edits,
             });
-            let label = (completions.index).label(graph, &candidate, &languages);
+            let label = index.label(graph, &candidate, &languages);
             if let Some(TermParts::Lit { value, lang, .. }) =
                 label.map(|literal| graph.dict().term_parts(literal))
             {
@@ -183,21 +163,13 @@ fn answer(graph: &Graph, completions: &Completions, request: &Request) -> String
                     row["lang"] = split_lang_dir(slot).0.into();
                 }
             }
-            Some(row)
+            row
         })
         .collect();
     serde_json::Value::from(rows).to_string()
 }
 
-fn kind_name(kind: CandidateKind) -> &'static str {
-    match kind {
-        CandidateKind::Iri => "iri",
-        CandidateKind::LocalName => "localName",
-        CandidateKind::Label { .. } => "label",
-    }
-}
-
-/// `GET /complete?q=<text>&limit=<k>&lang=<ranges>&fuzzy=<0..2>&distinct=<bool>`.
+/// `GET /complete?q=<text>&limit=<k>&lang=<ranges>&fuzzy=<0..2>&distinct=<bool>&rank=importance`.
 ///
 /// `404` unless enabled, `401` without the read token, `403` where per-user graph permissions
 /// are on, `400` for a missing or malformed parameter. Building and searching run on the
@@ -229,7 +201,7 @@ pub(crate) async fn complete_endpoint(
     let deadline = (state.config().query_timeout).and_then(|t| Instant::now().checked_add(t));
     let task = tokio::task::spawn_blocking(move || {
         let config = worker.config();
-        let Some(completions) = worker.completions().get(&pin, config, deadline) else {
+        let Some(completions) = worker.completions().get(&pin, deadline) else {
             return timeout_response(config);
         };
         text_response(
@@ -245,22 +217,116 @@ pub(crate) async fn complete_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{router, ServerConfig};
+    use axum::body::{to_bytes, Body};
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    async fn lookup(state: &AppState, params: &str) -> (StatusCode, Value) {
+        let request = axum::http::Request::get(format!("/complete?q=ali&distinct=true{params}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = router(state.clone()).oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn ranking_is_per_request_and_shares_the_index() {
+        let graph = Graph::load_str(
+            r#"<http://ex/alice> <http://www.w3.org/2000/01/rdf-schema#label> "Alice"@en ."#,
+            "nt",
+        )
+        .unwrap();
+        let config = ServerConfig {
+            complete: true,
+            ..ServerConfig::default()
+        };
+        let state = AppState::with_config(graph, config);
+        let (status, plain) = lookup(&state, "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            plain,
+            json!([{
+                "iri": "http://ex/alice", "key": "alice", "kind": "localName",
+                "score": 0.0, "edits": 0, "label": "Alice", "lang": "en"
+            }])
+        );
+        for invalid in ["&rank=", "&rank=other"] {
+            assert_eq!(lookup(&state, invalid).await.0, StatusCode::BAD_REQUEST);
+        }
+        #[cfg(feature = "complete-rank")]
+        {
+            let entry = state.completions().get(&state.current(), None).unwrap();
+            assert!(entry.importance.get().is_none());
+            let (status, ranked) = lookup(&state, "&rank=importance").await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(ranked[0]["score"].as_f64().unwrap() > 0.0);
+            assert!(entry.importance.get().is_some());
+            assert_eq!(lookup(&state, "").await.1, plain);
+        }
+        #[cfg(not(feature = "complete-rank"))]
+        assert_eq!(
+            lookup(&state, "&rank=importance").await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[cfg(feature = "solid-authz")]
+    #[tokio::test]
+    async fn per_user_permissions_refuse_completion_before_building() {
+        let config = ServerConfig {
+            complete: true,
+            solid_authz: true,
+            ..ServerConfig::default()
+        };
+        let state = AppState::with_config(Graph::load_str("", "nt").unwrap(), config);
+        assert_eq!(lookup(&state, "").await.0, StatusCode::FORBIDDEN);
+        assert!(state.completions().0.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn requests_for_one_generation_share_a_completion_entry() {
+        let ring = || sparq_serve::GenerationRing::new(Graph::load_str("", "turtle").unwrap());
+        let (before, restored) = (ring(), ring());
+        let cache = CompletionCache::default();
+        let first = cache.get(&before.current(), None).unwrap();
+        assert!(first.index.get().is_none());
+        assert!(Arc::ptr_eq(
+            &first,
+            &cache.get(&before.current(), None).unwrap()
+        ));
+
+        // A restore can reuse a generation number, even with identical data.
+        assert_eq!(before.current().number(), restored.current().number());
+        assert!(!Arc::ptr_eq(
+            &first,
+            &cache.get(&restored.current(), None).unwrap()
+        ));
+    }
 
     #[test]
     fn requests_arriving_together_build_once_and_a_new_generation_rebuilds() {
         let state =
             AppState::new(Graph::load_str("<http://e/a> <http://e/p> \"1\" .", "nt").unwrap());
         let pin = state.current();
-        let config = ServerConfig::default();
+        let request = Request::parse(&HashMap::from([("q".into(), "a".into())])).unwrap();
         let results: Vec<_> = std::thread::scope(|scope| {
             let workers: Vec<_> = (0..8)
-                .map(|_| scope.spawn(|| state.completions().get(&pin, &config, None)))
+                .map(|_| {
+                    scope.spawn(|| {
+                        let entry = state.completions().get(&pin, None).unwrap();
+                        assert!(answer(pin.snapshot(), &entry, &request).contains("http://e/a"));
+                        entry
+                    })
+                })
                 .collect();
-            (workers.into_iter())
-                .map(|w| w.join().unwrap().unwrap())
-                .collect()
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
         });
-        assert!(results.iter().all(|r| Arc::ptr_eq(r, &results[0])));
+        let first = &results[0];
+        assert!(results.iter().all(|r| Arc::ptr_eq(r, first)));
+        assert!(first.index.get().is_some());
 
         // Same number, another graph: what a restore leaves behind.
         let other =
@@ -268,15 +334,12 @@ mod tests {
         assert_eq!(other.current().number(), pin.number());
         // A build that would start after its deadline does not start.
         let past = Some(Instant::now());
-        assert!(state
-            .completions()
-            .get(&other.current(), &config, past)
-            .is_none());
-        assert!(state.completions().get(&pin, &config, past).is_some());
-        let rebuilt = (state.completions())
-            .get(&other.current(), &config, None)
-            .unwrap();
+        assert!(state.completions().get(&other.current(), past).is_none());
+        assert!(state.completions().get(&pin, past).is_some());
+        let rebuilt = state.completions().get(&other.current(), None).unwrap();
         assert!(!Arc::ptr_eq(&rebuilt, &results[0]));
-        assert_ne!(rebuilt.index, results[0].index);
+        assert!(rebuilt.index.get().is_none());
+        assert_eq!(answer(other.current().snapshot(), &rebuilt, &request), "[]");
+        assert_ne!(rebuilt.index.get(), first.index.get());
     }
 }

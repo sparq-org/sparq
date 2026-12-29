@@ -47,8 +47,7 @@ use std::ops::ControlFlow;
 use sparq_core::dict::{split_lang_dir, TermParts};
 use sparq_core::{json::push_string, Graph};
 use sparq_text::{
-    query_text, CandidateKind, CompletionConfig, CompletionIndex, CompletionQuery,
-    CompletionScores, TextIndex,
+    query_text, CompletionConfig, CompletionIndex, CompletionQuery, CompletionScores, TextIndex,
 };
 use wasm_bindgen::prelude::*;
 
@@ -181,7 +180,7 @@ impl TermCompletion {
         for candidate in self.index.complete(&self.graph, &query) {
             let TermParts::Iri { prefix, suffix } = self.graph.dict().term_parts(candidate.id)
             else {
-                continue;
+                unreachable!("completion candidates are IRIs")
             };
             if out.len() > 1 {
                 out.push(',');
@@ -189,11 +188,7 @@ impl TermCompletion {
             out.push_str("{\"iri\":");
             push_string(&mut out, &format!("{prefix}{suffix}"));
             out.push_str(",\"kind\":");
-            out.push_str(match candidate.kind {
-                CandidateKind::Iri => "\"iri\"",
-                CandidateKind::LocalName => "\"localName\"",
-                CandidateKind::Label { .. } => "\"label\"",
-            });
+            push_string(&mut out, candidate.kind.name());
             let label = self.index.label(&self.graph, &candidate, &languages);
             if let Some(TermParts::Lit { value, lang, .. }) =
                 label.map(|literal| self.graph.dict().term_parts(literal))

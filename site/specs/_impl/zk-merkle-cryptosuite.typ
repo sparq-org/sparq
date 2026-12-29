@@ -162,7 +162,7 @@ task.
   [`eddsa-sha256-merkle-2026`], [yes], [`sparq-merkle-suite`, module `sha256`], [The
     relation model of the zkVM proof method (`zk/sparql-evaluator/model`), by whole-tree
     opening with a checked configuration read as N-Quads. The protocol host of that
-    method refuses the member. Table 14 in the #link(<impl-zkvm-status>)[zkVM status
+    method refuses the member. The #link(<impl-zkvm-status>)[zkVM status
     section of this report] gives the support of its low-level host and its answers
     adapter.],
     [`suites.rs`, `sha_parity.rs`],

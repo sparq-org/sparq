@@ -229,20 +229,17 @@ async fn refused_where_permissions_are_per_user() {
 async fn pagerank_orders_candidates_when_enabled() {
     let links = "INSERT DATA { <http://ex/n-a> <http://ex/p> <http://ex/n-hub> .
         <http://ex/n-b> <http://ex/p> <http://ex/n-hub> . <http://ex/n-c> <http://ex/p> <http://ex/n-hub> }";
-    let query = [("q", "n-"), ("limit", "2")];
-    for (complete_rank, expected) in [
-        (false, ["http://ex/n-a", "http://ex/n-b"]),
-        (true, ["http://ex/n-hub", "http://ex/n-a"]),
+    let base = spawn(true).await;
+    update(&base, links).await;
+    let plain = [("q", "n-"), ("limit", "2")];
+    let ranked = [("q", "n-"), ("limit", "2"), ("rank", "importance")];
+    for (query, expected, scored) in [
+        (&ranked[..], ["http://ex/n-hub", "http://ex/n-a"], true),
+        (&plain[..], ["http://ex/n-a", "http://ex/n-b"], false),
     ] {
-        let config = ServerConfig {
-            complete_rank,
-            ..ServerConfig::default()
-        };
-        let base = spawn_with(true, config).await;
-        update(&base, links).await;
-        assert_eq!(iris(&base, &query).await, expected);
-        let score = rows(&base, &query).await[0]["score"].as_f64().unwrap();
-        assert_eq!(score > 0.0, complete_rank);
+        assert_eq!(iris(&base, query).await, expected);
+        let score = rows(&base, query).await[0]["score"].as_f64().unwrap();
+        assert_eq!(score > 0.0, scored);
     }
 }
 
@@ -281,5 +278,75 @@ async fn a_restored_dataset_replaces_the_cached_index() {
     assert_eq!(
         iris(&base, &[("q", "restored")]).await,
         ["http://ex/restored"]
+    );
+}
+
+#[tokio::test]
+async fn labelled_blank_nodes_are_not_offered_as_iris() {
+    let base = spawn(true).await;
+    update(
+        &base,
+        &format!(
+            r#"INSERT DATA {{ [] <{RDFS_LABEL}> "Zed A" . <http://ex/z> <{RDFS_LABEL}> "Zed B" }}"#
+        ),
+    )
+    .await;
+    let rows = rows(&base, &[("q", "zed"), ("limit", "1")]).await;
+    // The blank node sorts first and must not use up the limit.
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["iri"], "http://ex/z");
+}
+
+#[tokio::test]
+async fn unsupported_rank_is_400() {
+    let base = spawn(true).await;
+    assert_eq!(
+        get(&base, &[("q", "al"), ("rank", "random")])
+            .await
+            .status(),
+        400
+    );
+    #[cfg(not(feature = "complete-rank"))]
+    assert_eq!(
+        get(&base, &[("q", "al"), ("rank", "importance")])
+            .await
+            .status(),
+        400
+    );
+}
+
+#[cfg(feature = "complete-rank")]
+#[tokio::test]
+async fn importance_rank_orders_candidates_and_follows_updates() {
+    let base = spawn(true).await;
+    let ranked = [("q", "team-"), ("rank", "importance")];
+    let order = |rows: Value| -> Vec<String> {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["kind"] == "localName")
+            .map(|row| row["iri"].as_str().unwrap().to_string())
+            .collect()
+    };
+    update(
+        &base,
+        "PREFIX ex: <http://ex/> INSERT DATA { ex:x ex:p ex:team-b . ex:y ex:p ex:team-b , ex:team-a }",
+    )
+    .await;
+    // Warm the cache unranked first: ranking must not depend on the entry being cold.
+    let plain = rows(&base, &[("q", "team-")]).await;
+    assert_eq!(order(plain), ["http://ex/team-a", "http://ex/team-b"]);
+    let first = rows(&base, &ranked).await;
+    assert!(first[0]["score"].as_f64().unwrap() > first[1]["score"].as_f64().unwrap());
+    assert_eq!(order(first), ["http://ex/team-b", "http://ex/team-a"]);
+
+    update(
+        &base,
+        "PREFIX ex: <http://ex/> INSERT DATA { ex:u ex:p ex:team-a . ex:v ex:p ex:team-a . ex:w ex:p ex:team-a }",
+    )
+    .await;
+    assert_eq!(
+        order(rows(&base, &ranked).await),
+        ["http://ex/team-a", "http://ex/team-b"]
     );
 }

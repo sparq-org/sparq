@@ -82,11 +82,11 @@ let r = query_text(&graph, r#"
   against an independent from-scratch reference scorer, wired into the central
   scoreboard as a `sparq extension` ratchet — **honestly NOT a standards-conformance
   claim** (no normative full-text-over-RDF / BM25 suite exists).
-- **IRI and label completion** — `CompletionIndex::build(&graph)` indexes the IRIs in use, their
-  local names, and their labels (`rdfs:label` and `skos:prefLabel` unless configured).
-  `complete(&graph, &query)` does deterministic, case-insensitive prefix matching with optional
-  typo tolerance, label language preferences and caller-supplied scores such as PageRank.
-  `apply_delta` follows insertions and deletions exactly; after a missed batch, build again.
+- **IRI and label completion** — `CompletionIndex::build(&graph)` covers IRIs in default graph
+  triples, local names and labels (by default `rdfs:label` and `skos:prefLabel`). Blank nodes are excluded.
+  `complete(&graph, &query)` supports typo tolerance, language preferences and caller-supplied scores.
+  For PageRank, enable `rank` and pass `importance(&graph)` via `CompletionQuery::scores`.
+  Call `apply_delta` for every batch of inserts and deletes or rebuild. Refresh scores after updates.
 - **Index metrics / phrase positions** — `len`, `token_count`, and `total_postings` count documents, distinct tokens, and token/document posting pairs. The cheap default (`TextIndex::build`) stores **no**
   positions (8 B per pair); `build_with_positions` enables `phrase` /
   `phrase_near`. A phrase query against a positionless index is a **hard query error**

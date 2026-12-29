@@ -23,6 +23,6 @@
   table.header[Subject][Current document],
   [Implementation status, code differences, tests and vectors], [#link("../zksparql-implementation-report/")[Implementation Report for SPARQL Query Answers over Verifiable Credentials]],
   [Methods, their queries and issuer checks], [The specification of each method, listed in #link("../zksparql-answers/#sec-method-specs")[SPARQL Query Answers over Verifiable Credentials]],
-  [The `noir-query:v1` relation, statement and encodings], [#link("../zksparql-circuit-method/")[Circuit Proof Method for SPARQL Query Answers]],
-  [Sources of trusted issuers], [#link("../zksparql-answers-oid4vp/#sec-oid4vp-trust")[Zero-Knowledge SPARQL Answers over OpenID for Verifiable Presentations]],
+  [The `noir-query` relation, statement and encodings], [#link("../zksparql-circuit-method/")[Circuit Proof Method for SPARQL Query Answers]],
+  [Sources of trusted issuers], [#link("../zksparql-answers-oid4vp/")[Zero-Knowledge SPARQL Answers over OpenID for Verifiable Presentations]],
 )

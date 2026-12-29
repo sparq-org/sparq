@@ -479,3 +479,17 @@ fn agrees_with_a_naive_scan() {
     }
     assert!(non_exact > 100, "the generated data must exercise typos");
 }
+
+#[test]
+fn candidate_kinds_have_stable_names() {
+    assert_eq!(CandidateKind::Iri.name(), "iri");
+    assert_eq!(CandidateKind::LocalName.name(), "localName");
+    assert_eq!(
+        CandidateKind::Label {
+            predicate: 1,
+            literal: 2
+        }
+        .name(),
+        "label"
+    );
+}

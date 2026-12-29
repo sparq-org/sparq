@@ -10,7 +10,7 @@
 //! character or as `E` plus an accent finds the same entries, and `STRASSE` finds `straße`.
 //! Accents are significant: `cafe` finds `café` only as a typo.
 //!
-//! Ranking takes scores from the caller, so this crate needs no graph-analytics dependency.
+//! The caller supplies scores. The optional `rank` feature computes them with PageRank.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -36,8 +36,7 @@ const CHARS_PER_EDIT: usize = 3;
 /// collect every match first.
 const HIT_BUFFER: usize = 4096;
 
-/// Importance of entities by dictionary id, higher first. PageRank from `sparq-algos` fits: pair
-/// `NodeGraph::dict_id(i)` with `rank[i]`.
+/// Importance of entities by dictionary id, higher first.
 pub type CompletionScores = FxHashMap<Id, f64>;
 
 /// What a [`CompletionIndex`] covers.
@@ -112,7 +111,18 @@ pub enum CandidateKind {
     },
 }
 
-/// One completion result.
+impl CandidateKind {
+    /// The stable name used in the server's and the MCP tool's JSON.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Iri => "iri",
+            Self::LocalName => "localName",
+            Self::Label { .. } => "label",
+        }
+    }
+}
+
+/// One prefix-completion result.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
     /// Dictionary id of the IRI this completes to.
