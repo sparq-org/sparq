@@ -537,11 +537,11 @@ impl Snapshots {
             pins.retained.extend(keys);
         }
         #[cfg(feature = "log-shipping")]
-        if let Some(position) = &staged.position {
+        if let Some(position) = staged.position {
             let mut latest = self.latest.write().expect("image position");
             // A snapshot staged later can be published first.
             if latest.as_ref().is_none_or(|(id, _)| newer(&staged.id, id)) {
-                *latest = Some((staged.id.clone(), position.clone()));
+                *latest = Some((staged.id.clone(), position));
             }
         }
         File::open(&root)?.sync_all()

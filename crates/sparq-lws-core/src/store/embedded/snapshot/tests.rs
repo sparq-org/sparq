@@ -503,8 +503,8 @@ mod lists {
 
         fs::remove_file(bucket.path().join("pins")).unwrap();
         let id = index.snapshot().await.unwrap();
-        assert_eq!(snapshots(data.path()), [id.clone()]);
-        assert_eq!(lists.key_list_ids().await.unwrap(), [id.clone()]);
+        assert_eq!(snapshots(data.path()), [id.as_str()]);
+        assert_eq!(lists.key_list_ids().await.unwrap(), [id.as_str()]);
         assert_eq!(
             lists.key_list(&id).await.unwrap(),
             expected(data.path(), &id)
@@ -561,7 +561,7 @@ mod lists {
             index.share_snapshot_pins(lists.clone()).await.unwrap(),
             ["7", "9", "10"]
         );
-        assert_eq!(snapshots(data.path()), [earlier.clone()]);
+        assert_eq!(snapshots(data.path()), [earlier.as_str()]);
         let mut ids = lists.key_list_ids().await.unwrap();
         ids.sort_unstable();
         assert_eq!(ids, ["10", earlier.as_str(), "7", "9"]);
