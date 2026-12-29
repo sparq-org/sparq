@@ -208,7 +208,7 @@ mod tests {
     #[test]
     fn round_trips() {
         let mut seed = 0x9E37_79B9u32;
-        for len in 0..200usize {
+        for len in (0..200usize).step_by(crate::miri_or(23, 1)) {
             let v: Vec<u8> = (0..len)
                 .map(|i| {
                     seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);

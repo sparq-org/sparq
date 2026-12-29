@@ -1713,7 +1713,7 @@ mod tests {
     fn deeply_nested_triple_term_returns_clean_error_not_stack_overflow() {
         // 10k levels of `<<( … )>>` nesting must NOT recurse until the native stack overflows
         // (which would abort the whole process); it must return a normal parse `Err`.
-        let line = nested_triple_term_line(10_000);
+        let line = nested_triple_term_line(crate::miri_or(400, 10_000));
         let mut d = Dict::new();
         let e = parse_chunk(&line, &mut d).expect_err("deeply-nested triple terms must be rejected, not overflow the stack");
         assert!(
@@ -1752,11 +1752,11 @@ mod tests {
     #[test]
     fn deeply_nested_triple_term_in_nquads_span_returns_clean_error() {
         let mut line = b"<http://ex/s> <http://ex/p> ".to_vec();
-        for _ in 0..10_000 {
+        for _ in 0..crate::miri_or(400, 10_000) {
             line.extend_from_slice(b"<<( <http://ex/a> <http://ex/b> ");
         }
         line.extend_from_slice(b"<http://ex/leaf>");
-        for _ in 0..10_000 {
+        for _ in 0..crate::miri_or(400, 10_000) {
             line.extend_from_slice(b" )>>");
         }
         // N-Quads: explicit graph field after the object.
@@ -1860,11 +1860,12 @@ mod tests {
         // literal, a blank node, and a nested triple term — a mix that grows both the term arena
         // and the lookup table across many interns.
         let mut nt = String::new();
-        for i in 0..200 {
+        let n = crate::miri_or(20, 200);
+        for i in 0..n {
             nt.push_str(&format!("<http://ex/n{}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex/Person> .\n", i));
             nt.push_str(&format!("<http://ex/n{}> <http://ex/name> \"name{}\"@en .\n", i, i));
             nt.push_str(&format!("<http://ex/n{}> <http://ex/age> \"{}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n", i, i % 37));
-            nt.push_str(&format!("_:b{} <http://ex/reifies> <<( <http://ex/n{}> <http://ex/knows> <http://ex/n{}> )>> .\n", i, i, (i + 1) % 200));
+            nt.push_str(&format!("_:b{} <http://ex/reifies> <<( <http://ex/n{}> <http://ex/knows> <http://ex/n{}> )>> .\n", i, i, (i + 1) % n));
         }
         let bytes = nt.as_bytes();
 
@@ -1872,7 +1873,7 @@ mod tests {
         let t_plain = parse_chunk(bytes, &mut d_plain).expect("plain parse");
 
         // A deliberately OVER-sized reservation — the hint must still not perturb the result.
-        let mut d_big = Dict::with_capacity(10_000);
+        let mut d_big = Dict::with_capacity(50 * n);
         let t_big = parse_chunk(bytes, &mut d_big).expect("presized parse");
 
         assert_eq!(t_plain, t_big, "id-triples (and their order) diverge under a capacity hint");

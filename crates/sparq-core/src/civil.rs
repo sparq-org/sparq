@@ -153,7 +153,7 @@ mod tests {
         assert_eq!(days_from_civil(2000, 2, 29), 11_016);
         assert_eq!(days_from_civil(1969, 12, 31), -1);
         // Every day across several 400-year eras, including pre-epoch and year 0.
-        for days in (-800_000..800_000).step_by(7) {
+        for days in (-800_000..800_000).step_by(crate::miri_or(7 * 211, 7)) {
             let (y, m, d) = civil_from_days(days);
             assert_eq!(days_from_civil(y, m, d), i128::from(days), "{y}-{m}-{d}");
         }

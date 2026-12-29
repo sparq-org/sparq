@@ -661,6 +661,8 @@ std::thread_local! {
 mod tests {
     use super::*;
     use crate::meter::Limits;
+    #[cfg(feature = "parallel")]
+    use crate::store::SERIAL_PERM_ROWS;
 
     fn snapshot(graph: &Graph) -> Vec<String> {
         let mut rows: Vec<_> = graph
@@ -677,10 +679,14 @@ mod tests {
         rows
     }
 
+    /// Enough rows for the bulk path.
+    #[cfg(feature = "parallel")]
+    const BULK_ROWS: usize = crate::miri_or(SERIAL_PERM_ROWS + 4, 3200);
+
     #[cfg(feature = "parallel")]
     #[test]
     fn dataset_loader_uses_the_existing_row_cutoff() {
-        for (n, paths) in [(3071, (1, 0)), (3072, (0, 1))] {
+        for (n, paths) in [(SERIAL_PERM_ROWS - 1, (1, 0)), (SERIAL_PERM_ROWS, (0, 1))] {
             let source = (0..n)
                 .map(|i| format!("<urn:s{i}> <urn:p> <urn:o> <urn:g> .\n"))
                 .collect::<String>();
@@ -705,7 +711,7 @@ mod tests {
     #[cfg(feature = "parallel")]
     #[test]
     fn source_refusal_precedes_parallel_dataset_parsing() {
-        let source = (0..3200)
+        let source = (0..BULK_ROWS)
             .map(|i| format!("<urn:s{i}> <urn:p> <urn:o> <urn:g> .\n"))
             .collect::<String>();
         let limits = Limits {
@@ -721,8 +727,8 @@ mod tests {
     #[cfg(feature = "parallel")]
     #[test]
     fn parallel_admission_keeps_streaming_boundaries_and_duplicates() {
-        for duplicates in [false, true] {
-            let source = (0..3200)
+        for duplicates in [true, false].into_iter().take(crate::miri_or(1, 2)) {
+            let source = (0..BULK_ROWS)
                 .map(|i| {
                     format!(
                         "<urn:s{}> <urn:p> <urn:o> <urn:g> .\n",
@@ -768,8 +774,8 @@ mod tests {
     #[cfg(feature = "parallel")]
     #[test]
     fn parallel_occurrences_and_error_suffix_match_streaming_without_reparse() {
-        for newline in ["\n", "\r\n", "\r"] {
-            let prefix = (0..3200)
+        for newline in ["\r\n", "\n", "\r"].into_iter().take(crate::miri_or(1, 3)) {
+            let prefix = (0..BULK_ROWS)
                 .map(|i| {
                     format!(
                         "<urn:s{}> <urn:p> \"bonjour\"@fr <urn:g{}> .{newline}",
@@ -829,8 +835,8 @@ mod tests {
             "<urn:s> <http://ex/%zz> _:b _:g .",
             "VERSION \"1.2\"",
         ];
-        for n in [4, 3200] {
-            for newline in ["\n", "\r\n", "\r"] {
+        for n in [4, BULK_ROWS] {
+            for newline in ["\n", "\r", "\r\n"].into_iter().take(crate::miri_or(1, 3)) {
                 let mut lines: Vec<_> = (0..n).map(row).collect();
                 for (i, line) in native_only.iter().enumerate() {
                     lines.insert(i * n / 4 + i, (*line).to_owned());
@@ -858,7 +864,10 @@ mod tests {
                 "<urn:s> <urn:p>\n<http://ex/%zz> <urn:p> <urn:o> .\n",
                 "<http://ex/%zz> <urn:p> <urn:o> .\ninvalid\n<urn:s> <urn:p> <urn:o> .\n",
                 "<http://ex/%zz> <urn:p> <urn:o> . trailing\n",
-            ] {
+            ]
+            .into_iter()
+            .take(crate::miri_or(2, 3))
+            {
                 let source = format!("{prefix}{tail}");
                 assert!(Graph::load_dataset(&source, "nquads").is_err(), "{tail}");
                 let load = |load: fn(&str, &mut Ledger) -> Result<Graph, LoadError>| {
@@ -934,6 +943,7 @@ mod tests {
         for (first, second) in lines
             .iter()
             .flat_map(|first| lines.iter().map(move |second| (first, second)))
+            .step_by(crate::miri_or(200, 1))
         {
             for newline in ["\n", "\r\n", "\r"] {
                 let source = format!("{first}{newline}{second}{newline}<urn:z> <urn:p> <urn:o> .");
@@ -958,7 +968,7 @@ mod tests {
                         assert_eq!(rows(got.map_err(|e| e.to_string())), expected, "{source:?}");
                         continue;
                     }
-                    for target in 1..=4 {
+                    for target in (1..=4).step_by(crate::miri_or(3, 1)) {
                         let mut ledger = Ledger::new(Limits::default());
                         ledger.charge(Dim::SourceBytes, source.len()).unwrap();
                         ledger.close_document();
@@ -1014,7 +1024,7 @@ mod tests {
     #[cfg(feature = "parallel")]
     #[test]
     fn bulk_refusal_after_precheck_restores_streaming_error_and_spent_work() {
-        let source = (0..3200)
+        let source = (0..BULK_ROWS)
             .map(|i| format!("<urn:s{i}> <urn:p> <urn:o> <urn:g> .\n"))
             .collect::<String>();
         let mut actual = Ledger::new(Limits::default());
@@ -1060,7 +1070,7 @@ mod tests {
     #[cfg(feature = "parallel")]
     #[test]
     fn bulk_term_sizes_and_depth_refusals_match_streaming() {
-        let prefix = (0..3200)
+        let prefix = (0..BULK_ROWS)
             .map(|i| format!("<urn:s{i}> <urn:p> <urn:o> <urn:g> .\n"))
             .collect::<String>();
         for depth in [3, 65] {

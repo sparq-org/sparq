@@ -86,10 +86,10 @@ fn assert_state(graph: &Graph, expected: &Model) {
 
 proptest! {
     #![proptest_config(ProptestConfig {
-        cases: 24, rng_seed: RngSeed::Fixed(0x71887370), .. ProptestConfig::default()
+        cases: miri_or(1, 24) as u32, rng_seed: RngSeed::Fixed(0x71887370), .. ProptestConfig::default()
     })]
     #[test]
-    fn named_index_matches_vec_operations(actions in prop::collection::vec((0u8..16, 0u8..12, any::<u8>()), 80..120)) {
+    fn named_index_matches_vec_operations(actions in prop::collection::vec((0u8..16, 0u8..12, any::<u8>()), miri_or(24, 80)..miri_or(32, 120))) {
         let mut graph = Graph::new();
         let mut model = Model::new();
         for (kind, i, value) in actions {
@@ -204,7 +204,10 @@ fn removal_preserves_duplicate_order_and_term_identity() {
 #[test]
 fn exact_lookup_work_is_bounded() {
     use named_index::COMPARISONS;
-    for count in [256, 4096, 16384] {
+    for count in [miri_or(96, 256), 4096, 16384]
+        .into_iter()
+        .take(miri_or(1, 3))
+    {
         let mut graph = Graph::new();
         for i in 0..count {
             graph

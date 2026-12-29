@@ -51,7 +51,7 @@ fn assert_reads_match(forked: &Graph, reference: &[[Term; 3]], ctx: &str) {
     let mut probe_terms: Vec<Term> = Vec::new();
     // Fewer probe terms under Miri: the pattern battery is cubic in them, and the full one
     // overruns the nightly lane's per-test cap (sq-0s15k).
-    for t in reference.iter().take(if cfg!(miri) { 2 } else { 8 }) {
+    for t in reference.iter().take(if cfg!(miri) { 1 } else { 8 }) {
         probe_terms.push(t[0].clone());
         probe_terms.push(t[1].clone());
         probe_terms.push(t[2].clone());
@@ -87,7 +87,8 @@ fn assert_reads_match(forked: &Graph, reference: &[[Term; 3]], ctx: &str) {
                 };
                 let fpat: Pattern = [fs, fpp, fo];
                 let gpat: Pattern = [gs, gpp, go];
-                for sort_col in [None, Some(0), Some(1), Some(2)] {
+                let sorts = [None, Some(2), Some(0), Some(1)];
+                for sort_col in sorts.into_iter().take(if cfg!(miri) { 2 } else { 4 }) {
                     let (a, b) = match sort_col {
                         None => (forked.store().scan(&fpat), flat.store().scan(&gpat)),
                         Some(c) => {
@@ -155,7 +156,7 @@ fn fork_chain_matches_flat_rebuild() {
     let mut rng = Rng(0x5EED_CAFE);
     let term = |kind: &str, i: usize| iri(&format!("http://ex/{kind}{i}"));
     let mut reference: Vec<[Term; 3]> = Vec::new();
-    for _ in 0..if cfg!(miri) { 100 } else { 400 } {
+    for _ in 0..if cfg!(miri) { 20 } else { 400 } {
         reference.push([
             term("s", rng.below(60)),
             term("p", rng.below(7)),
@@ -187,14 +188,14 @@ fn fork_chain_matches_flat_rebuild() {
         // inserts with BRAND-NEW terms (dict growth), re-inserts of just-deleted
         // triples, and duplicate inserts.
         let mut deletes: Vec<[Term; 3]> = Vec::new();
-        for _ in 0..10 {
+        for _ in 0..if cfg!(miri) { 4 } else { 10 } {
             if !reference.is_empty() {
                 deletes.push(reference[rng.below(reference.len())].clone());
             }
         }
         deletes.push([term("zz", 999), term("zz", 999), term("zz", 999)]); // absent
         let mut inserts: Vec<[Term; 3]> = Vec::new();
-        for i in 0..12 {
+        for i in 0..if cfg!(miri) { 4 } else { 12 } {
             inserts.push([
                 term("new", gen * 100 + i),     // brand-new subject term
                 term("p", rng.below(7)),         // existing predicate
@@ -260,7 +261,8 @@ fn fork_chain_matches_flat_rebuild() {
 #[test]
 fn fork_pending_delta_accounting() {
     let mut dict = sparq_core::dict::Dict::new();
-    let ids: Vec<[Id; 3]> = (0..1000)
+    let n = if cfg!(miri) { 100 } else { 1000 };
+    let ids: Vec<[Id; 3]> = (0..n)
         .map(|i| {
             [
                 dict.intern_iri(&format!("http://ex/s{}", i % 100)),
@@ -287,13 +289,13 @@ fn fork_pending_delta_accounting() {
     let mut g3 = g2.fork();
     g3.compact().unwrap();
     assert_eq!(g3.pending_delta_len(), 0);
-    assert_eq!(g3.len(), 1020);
+    assert_eq!(g3.len(), n + 20);
     // And the compacted generation forks + updates onward correctly.
     let mut g4 = g3.fork();
     g4.apply_delta(&[[iri("http://ex/after"), iri("http://ex/p0"), iri("http://ex/after")]], &[])
         .unwrap();
-    assert_eq!(g4.len(), 1021);
-    assert_eq!(g3.len(), 1020, "compacted base isolated from its fork");
+    assert_eq!(g4.len(), n + 21);
+    assert_eq!(g3.len(), n + 20, "compacted base isolated from its fork");
 }
 
 /// Named graphs fork structurally too: updates to a fork's named graph must not

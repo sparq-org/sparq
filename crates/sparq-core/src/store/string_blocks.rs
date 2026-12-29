@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, TryLockError};
 
 const BLOCK: usize = 64;
 // Bound the work of rehashing unrelated predicates during publication.
-const MAX_PREDICATES: usize = 64;
+const MAX_PREDICATES: usize = crate::miri_or(2, 64);
 
 /// Conservative lexical bounds for a block of plain string objects.
 #[derive(Clone, Copy)]
@@ -161,7 +161,7 @@ mod tests {
 
     #[test]
     fn full_string_index_keeps_existing_bounds_and_reads_new_predicates() {
-        let (g, predicates) = string_graph::<65>();
+        let (g, predicates) = string_graph::<{ MAX_PREDICATES + 1 }>();
         if !g.store().has_perm(Perm::Pso) {
             return;
         }

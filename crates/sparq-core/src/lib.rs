@@ -10098,6 +10098,9 @@ thread_local! {
 }
 
 #[cfg(feature = "parallel")]
+const TURTLE_SCAN_BYTES: usize = miri_or(512, 256 * 1024);
+
+#[cfg(feature = "parallel")]
 fn turtle_blocks(bytes: &[u8], target: usize) -> Option<Vec<TurtleBlock>> {
     use rayon::prelude::*;
     #[cfg(all(test, not(feature = "native-ttl")))]
@@ -10107,7 +10110,7 @@ fn turtle_blocks(bytes: &[u8], target: usize) -> Option<Vec<TurtleBlock>> {
     // its trailing LF, so a successful scan from a known boundary ends in
     // top-level whitespace or a finished comment. By induction the next
     // block then starts in the same state as a whole-document scan.
-    let count = target.min(bytes.len() / (256 * 1024));
+    let count = target.min(bytes.len() / TURTLE_SCAN_BYTES);
     if count > 1 {
         let bounds = newline_chunk_bounds(bytes, count);
         if bounds.len() > 1 {
@@ -10948,6 +10951,10 @@ fn read_line_blocks<R: std::io::Read>(
     }
 }
 
+/// Row estimate up to which a partial dictionary is reserved in full.
+#[cfg(feature = "parallel")]
+const PARTIAL_DICT_ROWS: usize = miri_or(64, 32 * 1024);
+
 /// Keep the full row estimate for small chunks and small pools, where
 /// growing a large partial can delay the entire merge. With more workers,
 /// discount repeated terms and long lines in the many live partials.
@@ -10957,7 +10964,7 @@ fn nt_partial_capacity(bytes: usize) -> usize {
     if rayon::current_num_threads() <= 2 {
         return rows;
     }
-    rows.min((rows / 2).max(32 * 1024))
+    rows.min((rows / 2).max(PARTIAL_DICT_ROWS))
 }
 
 /// Parses one (complete-line) N-Triples byte block in parallel into per-chunk partial
@@ -11152,19 +11159,25 @@ mod build_timing {
     }
 }
 
-/// Corpus size for a heavy test: `full` natively, about a tenth under Miri (sq-0s15k).
+/// `full`, or `small` under Miri, which interprets every instruction and cannot finish a
+/// production-sized input inside the nightly lane's per-test cap (sq-0s15k).
 ///
-/// Miri interprets every instruction, so the multi-thousand-statement loader differentials
-/// overran the nightly lane's per-test cap and returned no verdict at all. The chunked paths
-/// take an explicit `target`, so a small corpus still fans out and still puts chunk boundaries
-/// between every statement shape; only the number of repetitions shrinks.
-#[cfg(all(test, feature = "parallel"))]
-pub(crate) const fn miri_n(full: usize) -> usize {
+/// Heavy tests take their input sizes from here. So do the few thresholds that send work to a
+/// parallel path, so that a small input under Miri still takes the path the test is about.
+pub(crate) const fn miri_or(small: usize, full: usize) -> usize {
     if cfg!(miri) {
-        full / 10 + 2
+        small
     } else {
         full
     }
+}
+
+/// Repetitions in a chunked-loader differential. The chunked paths take an explicit `target`,
+/// so a small corpus still fans out and still puts chunk boundaries between every statement
+/// shape; only the number of repetitions shrinks.
+#[cfg(all(test, feature = "parallel"))]
+pub(crate) const fn miri_n(full: usize) -> usize {
+    miri_or(full / 50 + 2, full)
 }
 
 #[cfg(test)]
@@ -11733,7 +11746,7 @@ mod tests {
         ];
         // Place scan boundaries in the gaps between statements. Groups can
         // cross these boundaries but must stop at the prefix redefinition.
-        let gap = format!(" # . {}\r\n", "x".repeat(140_000));
+        let gap = format!(" # . {}\r\n", "x".repeat(miri_or(280, 140_000)));
         let doc = format!(
             "{header}{}{gap}{change}{}",
             rows[..3].join(&gap),
@@ -11765,20 +11778,21 @@ mod tests {
     fn parallel_turtle_dict_reservation_counts_only_body_bytes() {
         let directive = b"@prefix ex: <urn:ex:> .\n";
         let row = b"ex:s ex:p ex:o .\n";
-        let repeated = row.repeat(512);
+        let n = miri_or(160, 512);
+        let repeated = row.repeat(n);
         let chunks = TurtleChunks {
-            directives: directive.repeat(512),
+            directives: directive.repeat(n),
             bodies: vec![
                 (directive.len(), row),
                 (directive.len(), &repeated),
-                (directive.len() * 512, &repeated),
+                (directive.len() * n, &repeated),
             ],
         };
         let (small, one) = chunks.parse(0).unwrap();
         let (large, rows) = chunks.parse(1).unwrap();
         let (replayed, again) = chunks.parse(2).unwrap();
         assert_eq!(one, [[1, 2, 3]]);
-        assert_eq!(rows, one.repeat(512));
+        assert_eq!(rows, one.repeat(n));
         assert_eq!(again, rows);
         for id in 1..=3 {
             assert_eq!(small.term(id), large.term(id));
@@ -11792,7 +11806,7 @@ mod tests {
     #[test]
     fn parallel_turtle_scan_retries_incomplete_blocks() {
         // The first newline past the midpoint cuts through each construct.
-        let padding = " ".repeat(540_000);
+        let padding = " ".repeat(miri_or(1200, 540_000));
         for (before, after) in [
             (
                 "<urn:s> <urn:p> \"\"\"not a terminator .",
@@ -11819,7 +11833,7 @@ mod tests {
     #[cfg(feature = "parallel")]
     #[test]
     fn parallel_turtle_scan_preserves_rejection() {
-        let gap = format!("# {}\n", "x".repeat(540_000));
+        let gap = format!("# {}\n", "x".repeat(miri_or(1200, 540_000)));
         let doc = format!(
             "<urn:s> <urn:p> 1 .\n{gap}bad:s bad:p 2 .\nPREFIX bad: <urn:b:>\nbad:a bad:p 3 ."
         );
@@ -11940,14 +11954,15 @@ mod tests {
         // UNDER-estimates the true count by a wide margin. If the estimate ever bounded the parse
         // (it must not), triples past the hinted capacity would be dropped.
         let mut ttl = String::from("@prefix : <http://e/> .\n");
-        for i in 0..2000 {
+        let subjects = miri_n(2000);
+        for i in 0..subjects {
             // Three compact triples per subject; predicate-grouped.
             ttl.push_str(&format!(":s{i} :a :b ; :c :d ; :e {i} .\n"));
         }
         let bytes = ttl.as_bytes();
         // Sanity: the hint really does under-estimate here (exercises the grow path).
         assert!(
-            estimate_turtle_triples(bytes.len()) < 6000,
+            estimate_turtle_triples(bytes.len()) < 3 * subjects,
             "test must exercise the under-estimate case"
         );
 
@@ -11968,7 +11983,7 @@ mod tests {
 
         // Byte-for-byte identical result: same count and same decoded S/P/O for every triple.
         assert_eq!(presized.len(), reference.len(), "pre-sizing must not change the triple count");
-        assert_eq!(presized.len(), 6000, "all 3*2000 triples must be emitted");
+        assert_eq!(presized.len(), 3 * subjects, "all triples must be emitted");
         let decode = |d: &Dict, t: &[[Id; 3]]| -> Vec<String> {
             let mut v: Vec<String> =
                 t.iter().map(|&[s, p, o]| format!("{}|{}|{}", d.term(s), d.term(p), d.term(o))).collect();
@@ -12192,7 +12207,7 @@ mod tests {
         //    boundary) plus labels shared between adjacent statements: the merge must
         //    unify each label to ONE node, exactly like the serial document-scoped parse.
         let mut ttl = String::from("@prefix : <http://ex/> .\n_:shared :starts :here .\n");
-        for i in 0..400 {
+        for i in 0..miri_n(400) {
             ttl.push_str(&format!(":s{i} :p :o{i} .\n_:b{} :links _:b{} .\n", i / 3, i / 3 + 1));
         }
         ttl.push_str("_:shared :ends :here .\n");
@@ -12201,7 +12216,7 @@ mod tests {
         // 2. Anonymous nests + collections: fresh ids must stay distinct across chunks, and
         //    each nest's internal structure must survive chunking intact.
         let mut anon = String::from("@prefix : <http://ex/> .\n");
-        for i in 0..300 {
+        for i in 0..miri_n(300) {
             anon.push_str(&format!(
                 ":r{i} :has [ :p{i} [ :q \"v{i}.w\" ] ; :list ( 1 2.5 \"three\" ) ] .\n"
             ));
@@ -12211,7 +12226,7 @@ mod tests {
         // 3. Pathological ALL-bnode doc: every subject/object a labeled bnode, chained
         //    across consecutive statements so every chunk boundary cuts a shared label.
         let mut chain = String::from("@prefix : <http://ex/> .\n");
-        for i in 0..500 {
+        for i in 0..miri_n(500) {
             chain.push_str(&format!("_:n{i} :next _:n{} .\n", i + 1));
         }
         differential(&chain, 16);
@@ -12220,9 +12235,10 @@ mod tests {
         //    through a large ground-statement body (formerly: any one of them forfeited the
         //    whole parallel parse).
         let mut sparse = String::from("@prefix : <http://ex/> .\n");
-        for i in 0..600 {
-            if i % 97 == 0 {
-                sparse.push_str(&format!(":s{i} :somevalue _:sv{} .\n", i / 97));
+        let every = miri_or(5, 97);
+        for i in 0..miri_n(600) {
+            if i % every == 0 {
+                sparse.push_str(&format!(":s{i} :somevalue _:sv{} .\n", i / every));
             } else {
                 sparse.push_str(&format!(":s{i} :p :o{i} .\n"));
             }
@@ -12231,7 +12247,7 @@ mod tests {
 
         // 5. Bnode-free control through the same harness (the pre-existing fan-out case).
         let mut ground = String::from("@prefix : <http://ex/> .\n");
-        for i in 0..400 {
+        for i in 0..miri_n(400) {
             ground.push_str(&format!(":s{i} :p \"lit {i}\" ; :q {i}.5 .\n"));
         }
         differential(&ground, 16);
@@ -12258,7 +12274,8 @@ mod tests {
             "@prefix : <http://ex/> .\n@prefix ex: <http://example.org/v#> .\n@base <http://base/> .\n",
         );
         ttl.push_str("_:shared :starts :here .\n");
-        for i in 0..miri_n(500) {
+        let n = miri_or(5, 500);
+        for i in 0..n {
             ttl.push_str(&format!(
                 ":s{i} :p :o{i} ; :rel ex:r{i} ; :iri <doc/{i}> .\n"
             ));
@@ -12304,7 +12321,7 @@ mod tests {
             canon_bnodes(&sd, &st),
             "sharded chunked merge must equal serial up to anonymous bnode ids"
         );
-        assert!(pt.len() >= 4 * miri_n(500), "expected the full triple set, got {}", pt.len());
+        assert!(pt.len() >= 4 * n, "expected the full triple set, got {}", pt.len());
     }
 
     /// Every chunk repeats the directives before it, so a document that alternates directives with
@@ -12317,11 +12334,12 @@ mod tests {
         };
         assert!(turtle_chunks(document(20).as_bytes(), 4).is_some());
         assert!(trig_chunks(document(20).as_bytes(), 4).is_some());
-        let large = document(20_000);
+        let n = miri_or(120, 20_000);
+        let large = document(n);
         assert!(turtle_chunks(large.as_bytes(), 4).is_none());
         assert!(trig_chunks(large.as_bytes(), 4).is_none());
-        assert_eq!(Graph::load_str(&large, "turtle").unwrap().len(), 20_000);
-        assert_eq!(Graph::load_dataset(&large, "trig").unwrap().len(), 20_000);
+        assert_eq!(Graph::load_str(&large, "turtle").unwrap().len(), n);
+        assert_eq!(Graph::load_dataset(&large, "trig").unwrap().len(), n);
     }
 
     /// Regression for review 1398: a PN_LOCAL_ESC `\#` in a prefixed-name local
@@ -12338,12 +12356,12 @@ mod tests {
         // (a) Escaped `#` in a local does not eat the terminator: the splitter still scans the
         //     statements cleanly and the chunked parse equals the serial parse.
         let mut clean = String::from("@prefix ex: <http://ex/> .\n");
-        for i in 0..400 {
+        for i in 0..miri_n(400) {
             // `ex:foo\#bar{i}` — a valid PN_LOCAL with an escaped `#`. The `\#` must NOT start
             // a comment; the `.` after it is the real top-level terminator.
             clean.push_str(&format!("ex:s{i} ex:p ex:foo\\#bar{i} .\n"));
         }
-        assert!(clean.len() > 8192);
+        assert!(cfg!(miri) || clean.len() > 8192);
         // The escaped-`#` doc must still split (no spurious comment-eating of terminators)…
         assert!(turtle_chunks(clean.as_bytes(), 32).is_some(), "escaped # must not break the split");
         // …and parse identically to the serial parser.
@@ -12351,7 +12369,7 @@ mod tests {
         let mut sd = Dict::new();
         let st = parse_turtle_chunk(clean.as_bytes(), &mut sd).unwrap();
         assert_eq!(canon_bnodes(&pd, &pt), canon_bnodes(&sd, &st), "escaped-# chunked parse must equal serial");
-        assert_eq!(pt.len(), 400);
+        assert_eq!(pt.len(), miri_n(400));
 
         // (b) (T3) An interspersed `@base` AFTER an escaped `#` (with enough
         //     statements to force multiple chunks) must be attributed to its FOLLOWING
@@ -12361,15 +12379,15 @@ mod tests {
         //     The check is the load-bearing one: chunked == serial. The base is also redefined a
         //     second time so the snapshot must carry BOTH `@base`s in order.
         let mut interspersed = String::from("@prefix ex: <http://ex/> .\n@base <http://first/> .\n");
-        for i in 0..150 {
+        for i in 0..miri_n(150) {
             interspersed.push_str(&format!("ex:s{i} ex:p <rel{i}> ; ex:e ex:foo\\#bar{i} .\n"));
         }
         interspersed.push_str("@base <http://second/> .\n");
-        for i in 150..300 {
+        for i in miri_n(150)..2 * miri_n(150) {
             interspersed.push_str(&format!("<sub{i}> ex:p <rel{i}> .\n"));
         }
         interspersed.push_str("@base <http://third/> .\n");
-        for i in 300..450 {
+        for i in 2 * miri_n(150)..3 * miri_n(150) {
             interspersed.push_str(&format!("<sub{i}> ex:p <rel{i}> .\n"));
         }
         let chunks = turtle_chunks(interspersed.as_bytes(), 32)
@@ -12668,7 +12686,7 @@ mod tests {
         //    anonymous `{ … }` default block — the core per-graph routing across chunk boundaries.
         //    A leading `@prefix` is in scope for every chunk (the directive-snapshot replay).
         let mut multi = String::from("@prefix : <http://ex/> .\n");
-        for i in 0..400 {
+        for i in 0..miri_n(400) {
             match i % 4 {
                 0 => multi.push_str(&format!(":s{i} :p :o{i} .\n")), // default (top level)
                 1 => multi.push_str(&format!("GRAPH :g1 {{ :s{i} :p :o{i} . :s{i} :q :r{i} . }}\n")),
@@ -12683,7 +12701,7 @@ mod tests {
         //    same blank-node label `_:b{k}` recurs at the block's start and end and is chained
         //    between adjacent statements, so the per-graph dict merge must unify it across chunks.
         let mut big = String::from("@prefix : <http://ex/> .\n:top :p :level .\nGRAPH :big {\n_:shared :starts :here .\n");
-        for i in 0..500 {
+        for i in 0..miri_n(500) {
             big.push_str(&format!(":s{i} :p :o{i} .\n_:n{} :next _:n{} .\n", i / 3, i / 3 + 1));
         }
         big.push_str("_:shared :ends :here .\n}\n");
@@ -12693,7 +12711,7 @@ mod tests {
         //    same-spelled `_:g` used as a normal subject/object in the default graph — the routing
         //    key must NOT be conflated with the in-graph bnode (mirrors the N-Quads case 3).
         let mut bgraph = String::from("@prefix : <http://ex/> .\n_:g :is :a-default-subject .\n_:g {\n");
-        for i in 0..400 {
+        for i in 0..miri_n(400) {
             bgraph.push_str(&format!(":s{i} :p _:x{i} .\n"));
         }
         bgraph.push_str("}\n:after :p :default .\n");
@@ -12703,14 +12721,14 @@ mod tests {
         //    survive: g_a, then g_b, then g_a again must keep [g_a, g_b]), plus prefixed names,
         //    typed/lang literals (incl. an interior `.`), and SPARQL-style `PREFIX` directives.
         let mut reopen = String::from("PREFIX : <http://ex/>\nPREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n");
-        for i in 0..300 {
+        for i in 0..miri_n(300) {
             reopen.push_str(&format!(
                 "GRAPH :g_a {{ :s{i} :p \"v.{i}\"@en . }}\n\
                  :top{i} :p \"{i}\"^^xsd:integer .\n\
                  GRAPH :g_b {{ :s{i} :p :o{i} . }}\n"
             ));
         }
-        for i in 0..50 {
+        for i in 0..miri_n(50) {
             reopen.push_str(&format!("GRAPH :g_a {{ :late{i} :p :o{i} . }}\n"));
         }
         differential(&reopen, 24);
@@ -12719,11 +12737,11 @@ mod tests {
         //    each parse under the correct snapshot (the chunker splits a group at any directive
         //    change and replays the in-scope directives verbatim).
         let mut redef = String::from("@prefix p: <http://a/> .\n");
-        for i in 0..150 {
+        for i in 0..miri_n(150) {
             redef.push_str(&format!("p:s{i} p:p p:o{i} .\nGRAPH p:g {{ p:s{i} p:p p:o{i} . }}\n"));
         }
         redef.push_str("@prefix p: <http://b/> .\n");
-        for i in 0..150 {
+        for i in 0..miri_n(150) {
             redef.push_str(&format!("p:s{i} p:p p:o{i} .\nGRAPH p:g {{ p:s{i} p:p p:o{i} . }}\n"));
         }
         differential(&redef, 24);
@@ -12731,7 +12749,7 @@ mod tests {
         // 6. Comments + blank lines interleaved (a chunk boundary may land on one); a comment text
         //    contains a `.` and braces to confirm they are skipped, not treated as structure.
         let mut sparse = String::from("@prefix : <http://ex/> .\n");
-        for i in 0..300 {
+        for i in 0..miri_n(300) {
             sparse.push_str("# a comment . with a dot and { fake brace }\n\n");
             if i % 2 == 0 {
                 sparse.push_str(&format!("GRAPH :g {{ :s{i} :p :o{i} . }}\n"));
@@ -12877,7 +12895,7 @@ mod tests {
     #[test]
     fn load_dataset_trig_public_entry_matches_serial() {
         let mut trig = String::from("@prefix : <http://ex/> .\n_:shared :a :b .\n");
-        for i in 0..3000 {
+        for i in 0..miri_n(3000) {
             if i % 3 == 0 {
                 trig.push_str(&format!(":s{i} :p _:n{i} .\n"));
             } else {
@@ -14535,7 +14553,7 @@ mod tests {
         // across chunks (exercising the partial-dict merge) and the objects are inline
         // integers (exercising the inline-id passthrough in the remap).
         let mut nt = String::new();
-        for i in 0..2000u32 {
+        for i in 0..miri_or(90, 2000) {
             nt.push_str(&format!(
                 "<http://ex/n{}> <http://ex/p{}> \"{}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
                 i % 137,
@@ -14615,7 +14633,7 @@ mod tests {
         // in distinct namespaces (different leaf shards), a shared triple term (cross-shard
         // dedup), a blank-node component, and a nested triple term.
         let mut nt = String::new();
-        for i in 0..4000u32 {
+        for i in 0..miri_or(90, 4000) {
             nt.push_str(&format!(
                 "<http://ex/n{}> <http://ex/p{}> \"{}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
                 i % 211,
@@ -14687,10 +14705,10 @@ mod tests {
         // A single long line stays in one chunk. Its byte length is a poor
         // predictor of the number of distinct terms it will produce.
         for (workers, estimate, reduced) in [
-            (1, 128 * 1024, false),
-            (2, 128 * 1024, false),
-            (3, 128 * 1024, true),
-            (4, 1024, false),
+            (1, 4 * PARTIAL_DICT_ROWS, false),
+            (2, 4 * PARTIAL_DICT_ROWS, false),
+            (3, 4 * PARTIAL_DICT_ROWS, true),
+            (4, PARTIAL_DICT_ROWS / 32, false),
         ] {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(workers)
@@ -14729,11 +14747,12 @@ mod tests {
         // Multi-block corpus: repeated predicate/type IRIs (heavy dict reuse), distinct
         // subjects/objects, typed + language literals, blank nodes, and a nested triple term.
         let mut nt = String::new();
-        for i in 0..2000u32 {
+        let n = miri_or(12, 2000);
+        for i in 0..n {
             nt.push_str(&format!("<http://ex/n{}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex/Person> .\n", i));
             nt.push_str(&format!("<http://ex/n{}> <http://ex/name> \"name{}\"@en .\n", i, i));
             nt.push_str(&format!("<http://ex/n{}> <http://ex/age> \"{}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n", i, i % 91));
-            nt.push_str(&format!("_:b{} <http://ex/reifies> <<( <http://ex/n{}> <http://ex/knows> <http://ex/n{}> )>> .\n", i, i, (i + 1) % 2000));
+            nt.push_str(&format!("_:b{} <http://ex/reifies> <<( <http://ex/n{}> <http://ex/knows> <http://ex/n{}> )>> .\n", i, i, (i + 1) % n));
         }
         let bytes = nt.as_bytes();
 
@@ -14800,7 +14819,7 @@ mod tests {
             }
         }
         let mut nt = String::new();
-        for i in 0..if cfg!(miri) { 60 } else { 3000 } {
+        for i in 0..miri_or(52, 3000) {
             nt.push_str(&format!(
                 "<http://ex/n{}> <http://ex/p{}> \"{}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
                 i % 211,
@@ -14811,7 +14830,7 @@ mod tests {
         nt.push_str("<http://ex/last> <http://ex/p0> \"no trailing newline\" ."); // EOF mid-line
         let seq = Graph::load_reader(nt.as_bytes(), "ntriples").unwrap();
         // 7 B forces hundreds of reads per line; the others land boundaries mid-line.
-        for max in [7usize, 1024, 1 << 16] {
+        for max in [7usize, 1024, 1 << 16].into_iter().take(miri_or(1, 3)) {
             let par = Graph::load_reader_parallel(ShortReader { data: nt.as_bytes(), pos: 0, max }, "ntriples").unwrap();
             assert_eq!(par.len(), seq.len(), "triple count differs at max={max}");
             assert_eq!(par.dict.len(), seq.dict.len(), "dict size differs at max={max}");
@@ -14821,14 +14840,14 @@ mod tests {
         // document span ~60 blocks, with triple lines (each ~70-100 B, never a multiple
         // of 4096) straddling every block boundary and partial lines carried across
         // pipelined rounds — and the per-block dict merges must still agree.
-        for (block, max) in [(4096usize, 997usize), (4096, 1 << 16), (8192, 7)] {
+        for (block, max) in [(4096usize, 997usize), (4096, 1 << 16), (8192, 7)].into_iter().take(miri_or(1, 3)) {
             let par = Graph::load_ntriples_pipelined(ShortReader { data: nt.as_bytes(), pos: 0, max }, block).unwrap();
             assert_eq!(par.len(), seq.len(), "triple count differs at block={block} max={max}");
             assert_eq!(par.dict.len(), seq.dict.len(), "dict size differs at block={block} max={max}");
             assert_eq!(dump_terms(&par), dump_terms(&seq), "stored triples differ at block={block} max={max}");
         }
         // A single line LONGER than the block size (carry outgrows the block).
-        let long = format!("<http://ex/s> <http://ex/p> \"{}\" .\n<http://ex/s2> <http://ex/p> \"x\" .", "y".repeat(20_000));
+        let long = format!("<http://ex/s> <http://ex/p> \"{}\" .\n<http://ex/s2> <http://ex/p> \"x\" .", "y".repeat(miri_or(4200, 20_000)));
         let lseq = Graph::load_reader(long.as_bytes(), "ntriples").unwrap();
         let lpar = Graph::load_ntriples_pipelined(ShortReader { data: long.as_bytes(), pos: 0, max: 333 }, 4096).unwrap();
         assert_eq!(lpar.len(), lseq.len());
@@ -14902,17 +14921,17 @@ mod tests {
             }
         }
         let mut lines = String::new();
-        for i in 0..500u32 {
+        for i in 0..miri_or(8, 500) {
             lines.push_str(&format!(
                 "<http://ex/s{i}> <http://ex/p> \"{}\" .\n",
-                "x".repeat((i % 37) as usize)
+                "x".repeat(i % 37)
             ));
         }
         let crlf = lines.replace('\n', "\r\n");
         let no_trailing = format!("{lines}<http://ex/last> <http://ex/p> \"tail\" .");
         let long_line = format!(
             "{lines}<http://ex/s> <http://ex/p> \"{}\" .\n{lines}",
-            "L".repeat(10_000)
+            "L".repeat(miri_or(200, 10_000))
         );
         for (name, data) in [
             ("lf", lines.as_str()),
@@ -14923,8 +14942,8 @@ mod tests {
             ("newline only", "\n"),
         ] {
             let data = data.as_bytes();
-            for block in [1usize, 64, 4096, 1 << 20] {
-                for max in [1usize, 7, 1000, usize::MAX] {
+            for block in [1usize, 64, miri_or(256, 4096), miri_or(4096, 1 << 20)] {
+                for max in [1usize, 7, 1000, usize::MAX].into_iter().step_by(miri_or(3, 1)) {
                     let got = run(data, block, max);
                     let ctx = format!("{name} block={block} max={max}");
                     let want = reference(data, block);
@@ -15697,7 +15716,7 @@ mod tests {
             // re-insert, delete-of-pending-insert, delete-absent, re-insert-of-deleted).
             [term_iri(r() % 30, "s"), term_iri(r() % 5, "p"), term_iri(r() % 40, "o")]
         };
-        for batch in 0..200 {
+        for batch in 0..miri_or(12, 200) {
             let n_ins = (rng() % 6) as usize;
             let n_del = (rng() % 6) as usize;
             let inserts: Vec<[Term; 3]> = (0..n_ins).map(|_| mk(&mut rng)).collect();
@@ -15712,7 +15731,7 @@ mod tests {
             }
             g.apply_delta(&inserts, &deletes).unwrap();
 
-            if batch % 50 == 49 {
+            if (batch + 1) % miri_or(6, 50) == 0 {
                 g.compact().unwrap(); // fold the overlay periodically
                 assert!(!g.store.has_overlay());
             }
@@ -20871,8 +20890,10 @@ mod exact_temporal_cache_tests {
         }
     }
 
+    const YEARS: usize = miri_or(16, 128);
+
     fn append_fixture() -> Graph {
-        let source = (2000..2128).map(|year| {
+        let source = (2000..2000 + YEARS).map(|year| {
             format!("<http://ex/s> <http://ex/p> {} .", literal(&format!("{year}-01-01T00:00:00.000000001Z")))
         }).collect::<Vec<_>>().join("\n");
         Graph::load_str(&source, "nt").unwrap()
@@ -20906,7 +20927,7 @@ mod exact_temporal_cache_tests {
         graph.exact_temporal_value(old_id).unwrap();
         assert_eq!(temporal::EXACT_PARSE_CALLS.with(|calls| calls.get()), parsed,
             "existing-ID insertions, deletes and warm lookups reuse all parsed cells");
-        assert_eq!(graph.exact_temporals.get().unwrap().len(), 129);
+        assert_eq!(graph.exact_temporals.get().unwrap().len(), YEARS + 1);
     }
 
     #[test]
@@ -20921,7 +20942,7 @@ mod exact_temporal_cache_tests {
         // Compression alone does not select sparse temporal storage:
         // more than three quarters of dictionary terms must be non-temporal.
         let mut graph = append_fixture();
-        let strings: Vec<_> = (0..512).map(|i| [
+        let strings: Vec<_> = (0..4 * YEARS).map(|i| [
             Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/s")),
             Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/text")),
             Term::Literal(oxrdf::Literal::new_simple_literal(format!("ordinary {i}"))),
@@ -21008,7 +21029,8 @@ mod scoped_fork_cost {
     #[test]
     fn scoped_named_fork_count_depends_on_selected_members() {
         let mut graph = Graph::load_str("", "ntriples").unwrap();
-        for i in 0..1000 {
+        let n = miri_or(12, 1000);
+        for i in 0..n {
             graph
                 .add_named(
                     oxrdf::NamedNode::new(format!("urn:graph{i}"))
@@ -21018,13 +21040,13 @@ mod scoped_fork_cost {
                 )
                 .unwrap();
         }
-        let name = graph.named()[999].0.clone();
+        let name = graph.named()[n - 1].0.clone();
         NAMED_FORKS.with(|count| count.set(0));
         let scoped = graph.fork_scoped(&[name.clone(), name]);
         assert_eq!(NAMED_FORKS.with(|count| count.replace(0)), 1);
         assert_eq!(scoped.named().len(), 1);
         let full = graph.fork();
-        assert_eq!(NAMED_FORKS.with(|count| count.replace(0)), 1000);
-        assert_eq!(full.named().len(), 1000);
+        assert_eq!(NAMED_FORKS.with(|count| count.replace(0)), n);
+        assert_eq!(full.named().len(), n);
     }
 }

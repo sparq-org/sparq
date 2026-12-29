@@ -3797,6 +3797,7 @@ mod tests {
         // Expected arena slots for owned partials, in units of one chunk.
         // Overlapping samples distinguish explicit table sizing from growth
         // driven only by the distinct terms.
+        const TERMS: usize = crate::miri_or(11, 83);
         for (chunks, distinct, reserved) in [
             (1, 1, Some(1)),
             (8, 1, Some(1)),   // One partial cannot reveal cross-chunk overlap.
@@ -3805,11 +3806,14 @@ mod tests {
             (73, 73, Some(73)),
             (73, 1, None), // Shared base.
         ] {
+            if cfg!(miri) && chunks > 16 {
+                continue;
+            }
             let shared = reserved.is_none();
             let partials: Vec<_> = (0..chunks)
                 .map(|chunk| {
                     let mut dict = Dict::new();
-                    for i in 0..83 {
+                    for i in 0..TERMS {
                         dict.intern_iri(&format!("urn:{}/{i}", chunk % distinct));
                     }
                     (if shared { dict.fork() } else { dict }, vec![])
@@ -3818,9 +3822,9 @@ mod tests {
             let mut shards = ShardedDict::new(1);
             let maps = shards.intern_partials(&partials).unwrap();
             let shard = &shards.shards[0];
-            assert_eq!(shard.len(), distinct * 83);
+            assert_eq!(shard.len(), distinct * TERMS);
             if let Some(reserved) = reserved {
-                let slots = reserved * 83;
+                let slots = reserved * TERMS;
                 assert_eq!(shard.terms.capacity(), slots);
                 let table = HashTable::<Id>::with_capacity(slots);
                 assert_eq!(shard.table.capacity(), table.capacity());
@@ -3829,8 +3833,8 @@ mod tests {
                 assert!(shard.table.capacity() < 2 * shard.len());
             }
             for (chunk, map) in maps.iter().enumerate() {
-                for i in 0..83 {
-                    let expected = ((chunk % distinct) * 83 + i + 1) as Id;
+                for i in 0..TERMS {
+                    let expected = ((chunk % distinct) * TERMS + i + 1) as Id;
                     assert_eq!(map[i + 1], expected);
                     assert_eq!(shard.term(expected), partials[chunk].0.term((i + 1) as Id));
                 }
@@ -3839,7 +3843,7 @@ mod tests {
             next.intern_blank("extra");
             next.intern_iri("urn:0/0");
             let more = shards.intern_partials(&[(next, vec![])]).unwrap();
-            assert_eq!(more[0], [0, (distinct * 83 + 1) as Id, 1]);
+            assert_eq!(more[0], [0, (distinct * TERMS + 1) as Id, 1]);
             let capacity = shards.shards[0].terms.capacity();
             assert_eq!(shards.intern_partials(&partials).unwrap(), maps);
             assert_eq!(shards.shards[0].terms.capacity(), capacity);
