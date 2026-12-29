@@ -30,6 +30,9 @@ The desktop bundle is wired via `gui/src-tauri/tauri.conf.json` — `frontendDis
 and `beforeBuildCommand: cd ../app && npm run build:tauri`. **`frontendDist` is no longer
 `site/out`** (the core of `sq-ixc3.8`): the GUI never embeds the marketing site.
 
+Desktop releases set `SPARQ_REQUIRE_ALL_BUNDLES=1` for `build:tauri` so missing
+tool bundles fail the build. Local builds warn and omit missing tools by default.
+
 ## Forms
 
 For the hosted web build, run `npm run build:wasm` and `npm run build:forms-wasm`
@@ -269,6 +272,26 @@ what runs. Three rules keep it honest:
 
 The draft is saved with the workspace (`Workspace.builderDraft`). The workspace record treats it as
 opaque text; its format and version belong to `app/src/lib/builder-draft.ts`.
+
+## GeoSPARQL and vector search
+
+Both tools load their own wasm bundle on first use in the web and desktop builds.
+They read the workspace again after an edit. When no usable source is found,
+**Add sample data** appends examples to the workspace on request.
+
+- **GeoSPARQL** runs SELECT and ASK with `geof:` functions. Enable **Compute topology
+  properties** to evaluate relations such as `geo:sfWithin` from the geometries.
+  Select a row or a shape on the plain longitude and latitude grid to highlight both.
+  The grid fetches no map tiles. It lists the reasons it cannot draw a geometry.
+- **Vector** runs an exact cosine scan. Choose **Label spelling** to hash labels.
+  This compares spelling, not meaning. Alternatively, load a JSON object keyed by
+  IRI or select a predicate containing comma-separated numbers or JSON arrays.
+  Choose a seed and `k`, then select a neighbour to use it as the next seed.
+  **Advanced SPARQL** supports `vec:nearest` and `vec:search`.
+
+Build the [GeoSPARQL](../crates/sparq-geo-wasm/README.md) and
+[vector](../crates/sparq-vectors-wasm/README.md) bundles with `npm run build:geo-wasm`
+and `npm run build:vectors-wasm` in `js/` before building the app.
 
 ## Shared TS client
 

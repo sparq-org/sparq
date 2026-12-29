@@ -250,6 +250,7 @@ PER_COMMIT_CRATES=(
   sparq-fedplan-mpc
   sparq-fedplan-wasm
   sparq-forms-wasm
+  sparq-geo-wasm
   sparq-http3
   sparq-jsonld-registry
   sparq-kb
@@ -276,6 +277,7 @@ PER_COMMIT_CRATES=(
   sparq-terse
   sparq-trust
   sparq-vc
+  sparq-vectors-wasm
   sparq-wac-oracle
   sparq-wrapper
   sparq-zk-acir
@@ -344,6 +346,7 @@ SHARD_GROUPS=(
     sparq-fedclient
     sparq-fedplan-mpc
     sparq-geo
+    sparq-geo-wasm
     sparq-jsonld
     sparq-jsonld-registry
     sparq-metamorph
@@ -376,6 +379,7 @@ SHARD_GROUPS=(
     sparq-substrate
     sparq-terse
     sparq-vectors
+    sparq-vectors-wasm
     sparq-zk
     sparq-zk-acir
     sparq-zk-compose

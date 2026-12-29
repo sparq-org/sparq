@@ -6151,6 +6151,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-geo-wasm"
+version = "0.1.10"
+dependencies = [
+ "geo",
+ "getrandom 0.3.4",
+ "js-sys",
+ "serde_json",
+ "sparq-core",
+ "sparq-engine",
+ "sparq-geo",
+ "wasm-bindgen",
+ "wasm-bindgen-test",
+]
+
+[[package]]
 name = "sparq-gpu"
 version = "0.1.10"
 dependencies = [
@@ -7010,6 +7025,22 @@ dependencies = [
  "sparq-shacl",
  "sparq-sim",
  "sparq-spargebra",
+ "wasm-bindgen-test",
+]
+
+[[package]]
+name = "sparq-vectors-wasm"
+version = "0.1.10"
+dependencies = [
+ "getrandom 0.3.4",
+ "js-sys",
+ "oxrdf 0.3.3",
+ "serde",
+ "serde_json",
+ "sparq-core",
+ "sparq-engine",
+ "sparq-vectors",
+ "wasm-bindgen",
  "wasm-bindgen-test",
 ]
 

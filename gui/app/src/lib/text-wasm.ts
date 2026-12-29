@@ -12,6 +12,7 @@
 // The bundle is OPTIONAL: a build that did not sync it surfaces an honest "search unavailable"
 // state at runtime rather than crashing.
 
+import { initWasm } from "@sparq/client";
 import { basePath } from "@/lib/base-path";
 
 /**
@@ -68,8 +69,7 @@ function loadTextModule(): Promise<TextModule> {
       const base = basePath();
       const gluePath = `${base}/wasm/text/sparq_text_wasm.js`;
       const wasmPath = `${base}/wasm/text/sparq_text_wasm_bg.wasm`;
-      const mod = (await import(/* webpackIgnore: true */ gluePath)) as TextModule;
-      await mod.default({ module_or_path: new URL(wasmPath, window.location.origin) });
+      const mod = await initWasm<TextModule>(gluePath, new URL(wasmPath, window.location.href));
       loadedModule = mod;
       return mod;
     })();

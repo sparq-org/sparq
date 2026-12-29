@@ -449,7 +449,7 @@ jobs:
           done
 
   wasm:
-    name: wasm build (sparq-wasm + sparq-reason-wasm + sparq-rsp-wasm + sparq-text-wasm + sparq-forms-wasm + sparq-shacl-wasm + sparq-solid)
+    name: wasm build (sparq-wasm + sparq-reason-wasm + sparq-rsp-wasm + sparq-text-wasm + sparq-fedplan-wasm + sparq-forms-wasm + sparq-geo-wasm + sparq-vectors-wasm + sparq-shacl-wasm + sparq-solid)
     runs-on: ubuntu-latest
     concurrency:
       group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-wasm', github.run_id) }}
@@ -599,6 +599,14 @@ jobs:
         run: cargo build -p sparq-fedplan-wasm --target wasm32-unknown-unknown
       - name: clippy (wasm32 target, sparq-fedplan-wasm, deny warnings)
         run: cargo clippy -p sparq-fedplan-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - name: Build sparq-geo-wasm for the browser target
+        run: cargo build -p sparq-geo-wasm --target wasm32-unknown-unknown
+      - name: clippy (wasm32 target, sparq-geo-wasm, deny warnings)
+        run: cargo clippy -p sparq-geo-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - name: Build sparq-vectors-wasm for the browser target
+        run: cargo build -p sparq-vectors-wasm --target wasm32-unknown-unknown
+      - name: clippy (wasm32 target, sparq-vectors-wasm, deny warnings)
+        run: cargo clippy -p sparq-vectors-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
       # sq-lfmf (W-shacl): the tier-b SHACL validation bundle. Build + clippy it
       # on wasm32 in EVERY feature state (default SHACL Core + SHACL-SPARQL, the opt-in
       # `shacl-af` sh:rule feature, the opt-in `stateful` pre-parsed-handle feature, and the
@@ -757,6 +765,12 @@ jobs:
       # tests cannot build.
       - name: Headless wasm tests (sparq-fedplan-wasm, wasm-pack test --node)
         working-directory: crates/sparq-fedplan-wasm
+        run: wasm-pack test --node
+      - name: Headless wasm tests (sparq-geo-wasm, wasm-pack test --node)
+        working-directory: crates/sparq-geo-wasm
+        run: wasm-pack test --node
+      - name: Headless wasm tests (sparq-vectors-wasm, wasm-pack test --node)
+        working-directory: crates/sparq-vectors-wasm
         run: wasm-pack test --node
       # sq-lfmf (W-shacl): drive the REAL #[wasm_bindgen] Validator exports
       # (crates/sparq-shacl-wasm/tests/web.rs) in a genuine wasm runtime — SHACL validation +
