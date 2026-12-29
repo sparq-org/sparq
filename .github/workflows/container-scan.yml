@@ -44,6 +44,9 @@ jobs:
   hadolint:
     name: hadolint (Dockerfile lint, CIS Docker §4)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-3' || format('{0}-hadolint', github.run_id) }}
+      queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Hadolint
@@ -62,6 +65,9 @@ jobs:
   trivy:
     name: trivy (container image vuln scan, CIS Docker §4.4)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-5' || format('{0}-trivy', github.run_id) }}
+      queue: max
     permissions:
       contents: read
       # Upload the SARIF findings to the code-scanning dashboard (Security tab).

@@ -47,6 +47,9 @@ jobs:
   js:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-6' || format('{0}-js', github.run_id) }}
+      queue: max
     env:
       WASM_BUNDLE_TOOLS: ready # .github/actions/wasm-bundle: this job installs the tools itself
     defaults:
@@ -250,6 +253,9 @@ jobs:
   zk-result:
     name: successful-result Node package
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-zk-result', github.run_id) }}
+      queue: max
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -274,6 +280,9 @@ jobs:
   zk-query:
     name: authenticated-query Node package
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-3' || format('{0}-zk-query', github.run_id) }}
+      queue: max
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

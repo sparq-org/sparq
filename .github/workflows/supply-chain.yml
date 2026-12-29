@@ -38,6 +38,9 @@ jobs:
   supply-chain-gates:
     name: supply-chain gates (deny + vet + SBOM + VEX + OpenSSF + js-sbom)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-6' || format('{0}-supply-chain-gates', github.run_id) }}
+      queue: max
     permissions:
       contents: read
     steps:

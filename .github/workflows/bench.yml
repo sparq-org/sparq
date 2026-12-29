@@ -68,6 +68,9 @@ jobs:
       (contains(github.event.pull_request.labels.*.name, 'bench') &&
        (github.event.action != 'labeled' || github.event.label.name == 'bench'))
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-6' || format('{0}-dashboard-labels', github.run_id) }}
+      queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -91,6 +94,9 @@ jobs:
       (contains(github.event.pull_request.labels.*.name, 'bench') &&
        (github.event.action != 'labeled' || github.event.label.name == 'bench'))
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-bench', github.run_id) }}
+      queue: max
     # Job-scoped writes (least privilege; the rest of the workflow stays read-only):
     #   contents: write     — auto-ratchet commits bench/perf-baseline.json back to main and
     #                         github-action-benchmark pushes the point to the benchmark-data branch

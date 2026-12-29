@@ -48,8 +48,11 @@ permissions:
   contents: read
 
 concurrency:
+  # Each run compares one merge with its parent and no later run repeats that, so on main
+  # none may be cancelled, running or waiting.
   group: vectorized-feature-off-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
+  queue: max
 
 env:
   CARGO_TERM_COLOR: always
@@ -60,6 +63,9 @@ jobs:
   quick-gates:
     name: vectorized-feature-off quick-gates (feature-resolution + cfg-audit)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-3' || format('{0}-quick-gates', github.run_id) }}
+      queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -101,6 +107,9 @@ jobs:
   artifact-exact-equality:
     name: artifact-exact-equality (wasm bundle feature-OFF)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-artifact-exact-equality', github.run_id) }}
+      queue: max
     permissions:
       contents: read
     steps:

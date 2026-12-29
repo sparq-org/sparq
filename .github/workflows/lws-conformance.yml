@@ -121,6 +121,9 @@ jobs:
   touchstone:
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && matrix.lane || format('{0}-touchstone-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
@@ -128,11 +131,13 @@ jobs:
         include:
           - backend: memory
             name: lws touchstone
+            lane: post-merge-lane-6
             timeout: 45
           - backend: durable
             name: lws touchstone durable
             # Initial, post-SIGTERM and post-SIGKILL full suites.
             timeout: 135
+            lane: post-merge-lane-7
     env:
       PSS_SPARQ_BACKEND: ${{ matrix.backend }}
       OUT: ${{ github.workspace }}/target/lws-touchstone-${{ matrix.backend }}
@@ -182,6 +187,9 @@ jobs:
   lws-net:
     name: lws lws-net
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-lws-net', github.run_id) }}
+      queue: max
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

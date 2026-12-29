@@ -13,14 +13,24 @@ push to main, and this file is the policy that stops that queue growing back unn
     a concurrency group that never cancels a run already going on main.
   * A workflow with BOTH legs must list, under `push`, every path its `pull_request` leg
     lists — otherwise narrowing the pull-request filter would also narrow what main sees.
+  * Every job a push to main starts waits for one of LANE_COUNT runner lanes, so the suites
+    of a merge cannot hold the runners the next pull request needs. OUTSIDE_THE_LANES is
+    the complete list of exceptions. ci-main's short jobs take turns the same way, in
+    groups of their own.
+  * No job of a pull request may wait in a concurrency group that anything else uses.
 
 Run: python3 scripts/tests/test_pr_trigger_policy.py
 """
 from __future__ import annotations
 
+import copy
+from fnmatch import fnmatch
 from pathlib import Path
+import re
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "scripts" / "tests")]
@@ -64,6 +74,43 @@ MOVED_TO_MAIN = (
     "zk-native-composition.yml", "deploy-lint.yml", "deploy-terraform-lint.yml",
 )
 
+# How many runners the post-merge suites may hold together. A lane is a job-level concurrency
+# group that every workflow shares, so it runs one job at a time. This is the one place that
+# declares the number; to change it, move the jobs between lanes too.
+LANE_COUNT = 8
+LANE = "post-merge-lane-"
+LANES = frozenset(f"{LANE}{number}" for number in range(1, LANE_COUNT + 1))
+# ci-main must answer soon, so its jobs never wait behind the other suites. Its long `test`
+# job has its own runner; the short ones take turns in this many groups that only it uses.
+CI_MAIN_SHORT_COUNT = 2
+CI_MAIN_SHORT = "ci-main-short-"
+CI_MAIN_SHORTS = frozenset(
+    f"{CI_MAIN_SHORT}{number}" for number in range(1, CI_MAIN_SHORT_COUNT + 1))
+
+# What runs after a merge without waiting for a lane, as `<file>:<job>`, and why. A new job
+# in one of these files is not covered by its neighbours' entries.
+RELEASE_PLZ = "short, one run at a time, and a release tag must not wait behind a suite"
+OUTSIDE_THE_LANES = {
+    "ci-main.yml:test": "saves the cache pull requests restore, and is ci-main's longest job",
+    "release-plz.yml:release-plz-pr": RELEASE_PLZ,
+    "release-plz.yml:release-plz-release": RELEASE_PLZ,
+    "pages.yml:deploy": "short, and the workflow's own `pages` group already runs one at a time",
+    "nightly-alerts.yml:alert": "seconds long, and it reports the suites that have finished",
+}
+# Jobs that can hold a lane for hours: nothing else may wait behind one. (The `forge-suite`
+# job has a longer limit than these but does not come near it.)
+ALONE_IN_A_LANE = frozenset({
+    "zk-toolchain.yml:query-package", "zk-toolchain.yml:query-hosted",
+    "zk-exact-evaluator.yml:exact-evaluator"})
+# Jobs of those workflows that a push never starts, and the one event that does.
+NOT_STARTED_BY_A_PUSH = {
+    "gui.yml:tauri-e2e-probe": "workflow_dispatch",
+    "lws-conformance.yml:blob-object": "workflow_dispatch",
+    "zk-toolchain.yml:query-full": "workflow_dispatch",
+    "zk-exact-evaluator.yml:evaluator-guards": "pull_request",
+    "zk-exact-evaluator.yml:verifier-tests": "pull_request",
+}
+
 
 def triggers(doc: dict) -> dict:
     on = doc.get("on", doc.get(True))  # PyYAML reads the key `on` as True.
@@ -73,7 +120,7 @@ def triggers(doc: dict) -> dict:
 
 def documents() -> dict[str, dict]:
     return {path.name: yaml.safe_load(path.read_text(encoding="utf-8"))
-            for path in sorted(WORKFLOWS.glob("*.yml"))}
+            for path in sorted(WORKFLOWS.iterdir()) if path.suffix in (".yml", ".yaml")}
 
 
 class PullRequestQueue(unittest.TestCase):
@@ -107,6 +154,12 @@ class PullRequestQueue(unittest.TestCase):
 
 
 class PostMergeLanes(unittest.TestCase):
+    def test_no_merge_loses_its_feature_off_comparison(self):
+        # It compares each merge with its parent, so a cancelled run is never made up for.
+        self.assertEqual(documents()["vectorized-feature-off.yml"]["concurrency"], {
+            "group": "vectorized-feature-off-${{ github.ref }}",
+            "cancel-in-progress": False, "queue": "max"})
+
     def test_every_moved_lane_still_runs_on_main_and_by_hand(self):
         docs = documents()
         for name in MOVED_TO_MAIN:
@@ -151,6 +204,294 @@ class PostMergeLanes(unittest.TestCase):
         # The advisory lanes are deliberately out: their findings are swallowed by design.
         self.assertEqual(sorted(set(MOVED_TO_MAIN) - set(main_health.SUITES)),
                          ["deploy-lint.yml", "deploy-terraform-lint.yml"])
+
+
+def listed(value) -> list:
+    """A trigger filter as a list: GitHub also accepts one plain string."""
+    return [value] if isinstance(value, str) else list(value or [])
+
+
+def starts_on_a_push_to_main(doc: dict) -> bool:
+    events = triggers(doc)
+    if "push" not in events:
+        return False
+    push = events["push"] or {}
+    if "branches" in push:
+        return any(fnmatch("main", pattern) for pattern in listed(push["branches"]))
+    if "branches-ignore" in push:
+        return not any(fnmatch("main", pattern) for pattern in listed(push["branches-ignore"]))
+    return not {"tags", "tags-ignore"} & set(push)  # tags alone: no branch starts it
+
+
+def started_by_a_merge(docs: dict[str, dict]) -> set[str]:
+    """The workflows a push to main starts, and those that start when one of these ends."""
+    started = {name for name, doc in docs.items() if starts_on_a_push_to_main(doc)}
+    while True:
+        ended = {docs[name].get("name") for name in started}
+        more = {name for name, doc in docs.items() if ended & set(
+            listed((triggers(doc).get("workflow_run") or {}).get("workflows")))} - started
+        if not more:
+            return started
+        started |= more
+
+
+def group_of(holder: dict) -> str:
+    """The concurrency group of a workflow or a job, in lower case: GitHub ignores case."""
+    concurrency = holder.get("concurrency") or ""
+    return str(concurrency.get("group", "") if isinstance(concurrency, dict)
+               else concurrency).lower()
+
+
+def sharing_problems(docs: dict[str, dict]) -> list[str]:
+    """Groups that two workflows could share, or that two pull requests could.
+
+    A group belongs to the workflow whose file name it starts with, so names that start with
+    different files cannot meet. The lanes are the only groups meant to be shared.
+    """
+    problems, stems = [], {Path(name).stem.lower() for name in docs}
+    for name, doc in docs.items():
+        own = Path(name).stem.lower()
+        on_pr = bool({"pull_request", "pull_request_target", "merge_group"} & set(triggers(doc)))
+        for where, holder in [(name, doc)] + [
+                (f"{name}:{job_id}", job) for job_id, job in doc["jobs"].items()]:
+            group = group_of(holder)
+            if not group or names_a_lane(holder):
+                continue  # lane_problems checks these to the letter
+            owner = max((stem for stem in stems if group == stem or group.startswith(f"{stem}-")),
+                        key=len, default=None)
+            if owner != own and (owner or on_pr):
+                problems.append(f"{where}: {group!r} could be shared; start it with {own}-")
+            elif on_pr and not re.search(r"github\.(ref|event\.pull_request\.number)\b", group):
+                problems.append(f"{where}: {group!r} is the same for every pull request")
+    return problems
+
+
+def lane_group(lane: str, job_id: str, matrix: bool) -> str:
+    """The one accepted group: the lane on a push, else a name no other job has.
+
+    The job id is written out because `github.job` is empty until the job's steps run.
+    """
+    own = (f"format('{{0}}-{job_id}-{{1}}', github.run_id, strategy.job-index)" if matrix
+           else f"format('{{0}}-{job_id}', github.run_id)")
+    return f"${{{{ github.event_name == 'push' && {lane} || {own} }}}}"
+
+
+def lanes_open_to(name: str) -> tuple[str, frozenset[str]]:
+    """(the prefix, the names) of the groups a workflow's post-merge jobs may wait in."""
+    return (CI_MAIN_SHORT, CI_MAIN_SHORTS) if name == "ci-main.yml" else (LANE, LANES)
+
+
+def names_a_lane(holder: dict) -> bool:
+    return any(part in group_of(holder) for part in (LANE, CI_MAIN_SHORT, "matrix.lane"))
+
+
+def lanes_of(name: str, job_id: str, job: dict) -> tuple[set[str], list[str]]:
+    """(the lanes this job's legs wait for, what is wrong with how it waits)."""
+    where, (prefix, declared) = f"{name}:{job_id}", lanes_open_to(name)
+    concurrency = job.get("concurrency")
+    if not isinstance(concurrency, dict):
+        return set(), [f"{where}: no lane"]
+    problems = []
+    if "uses" in job:
+        problems.append(f"{where}: a called workflow holds a runner for each of its own jobs")
+    if concurrency.get("queue") != "max":
+        problems.append(f"{where}: without `queue: max` a waiting job cancels the one before it")
+    if concurrency.get("cancel-in-progress", False) is not False:
+        problems.append(f"{where}: cancel-in-progress would stop another suite's job")
+    group = str(concurrency.get("group"))
+    matrix = (job.get("strategy") or {}).get("matrix")
+    literal = re.search(rf"'({prefix}[^']*)'", group)
+    if literal:
+        lanes, named = {literal[1]}, f"'{literal[1]}'"
+    elif isinstance(matrix, dict) and set(matrix) == {"include"}:
+        lanes, named = {str(row.get("lane")) for row in matrix["include"]}, "matrix.lane"
+    else:
+        lanes, named = set(), "'<lane>'"
+    expected = lane_group(named, job_id, matrix is not None)
+    if group != expected:
+        problems.append(f"{where}: the group is {group!r}, expected {expected!r}")
+    problems += [f"{where}: {lane} is not a declared lane" for lane in sorted(lanes - declared)]
+    return lanes, problems
+
+
+def lane_problems(docs: dict[str, dict]) -> list[str]:
+    problems, exceptions = [], set()
+    holders: dict[str, list[str]] = {}
+    merged = started_by_a_merge(docs)
+    for name, doc in docs.items():
+        if names_a_lane(doc):
+            problems.append(f"{name}: a run that holds a lane waits for its own jobs forever")
+        for job_id, job in doc["jobs"].items():
+            where = f"{name}:{job_id}"
+            if name not in merged or where in OUTSIDE_THE_LANES or where in NOT_STARTED_BY_A_PUSH:
+                if name in merged:
+                    exceptions.add(where)
+                if names_a_lane(job):
+                    problems.append(f"{where}: names a lane, but is listed as outside the "
+                                    "lanes or not started by a merge")
+                continue
+            lanes, wrong = lanes_of(name, job_id, job)
+            problems += wrong
+            for lane in lanes:
+                holders.setdefault(lane, []).append(where)
+            if not group_of(doc):
+                # One run at a time keeps each lane's queue far below the 100 GitHub allows.
+                problems.append(f"{name}: no workflow-level group")
+    for lane, users in holders.items():
+        if ALONE_IN_A_LANE & set(users) and len(users) > 1:
+            problems.append(f"{lane}: {', '.join(users)} share it with a job that takes hours")
+    problems += [f"{lane}: no job uses it"
+                 for lane in sorted((LANES | CI_MAIN_SHORTS) - set(holders))]
+    stale = ALONE_IN_A_LANE - {user for users in holders.values() for user in users}
+    stale |= (set(OUTSIDE_THE_LANES) | set(NOT_STARTED_BY_A_PUSH)) - exceptions
+    return problems + [f"{entry}: listed as an exception, but gone" for entry in sorted(stale)]
+
+
+class RunnerLanes(unittest.TestCase):
+    """The suites a merge starts hold at most LANE_COUNT runners between them."""
+
+    def setUp(self):
+        self.docs = documents()
+
+    def test_every_post_merge_job_waits_for_a_declared_lane(self):
+        self.assertEqual(lane_problems(self.docs), [])
+
+    def test_no_two_workflows_or_pull_requests_share_a_group(self):
+        self.assertEqual(sharing_problems(self.docs), [])
+
+    def test_every_release_suite_is_covered(self):
+        self.assertLessEqual(set(main_health.SUITES), started_by_a_merge(self.docs))
+
+    def test_a_job_listed_as_not_started_by_a_push_is_not(self):
+        for entry, event in NOT_STARTED_BY_A_PUSH.items():
+            with self.subTest(entry):
+                name, job_id = entry.split(":")
+                condition = self.docs[name]["jobs"][job_id]["if"]
+                self.assertNotIn("||", condition)
+                self.assertIn(f"github.event_name == '{event}'",
+                              [term.strip() for term in condition.split("&&")])
+
+    def test_each_way_to_break_a_lane_is_reported(self):
+        def store(docs):
+            return docs["windows-store.yml"]["jobs"]["store-tests"]
+
+        def lint(docs):
+            return docs["ci-main.yml"]["jobs"]["lint"]
+
+        def rows(docs):
+            return docs["gui.yml"]["jobs"]["tauri-build"]
+
+        def regroup(job, old, new):
+            group = job["concurrency"]["group"]
+            job["concurrency"]["group"] = re.sub(old, new, group)
+            self.assertNotEqual(job["concurrency"]["group"], group)
+
+        a_lane = {"group": f"{LANE}1", "queue": "max"}
+        faults = (
+            ("no lane", lambda docs: store(docs).pop("concurrency")),
+            ("without `queue: max`", lambda docs: store(docs)["concurrency"].pop("queue")),
+            ("cancel-in-progress",
+             lambda docs: store(docs)["concurrency"].update({"cancel-in-progress": True})),
+            (f"{LANE}{LANE_COUNT + 1} is not a declared lane",
+             lambda docs: regroup(store(docs), LANE + r"\d+", f"{LANE}{LANE_COUNT + 1}")),
+            ("None is not a declared lane",
+             lambda docs: rows(docs)["strategy"]["matrix"]["include"][0].pop("lane")),
+            # Other events would wait in main's lanes, or legs and jobs would share a name.
+            ("store-tests: the group is",
+             lambda docs: regroup(store(docs), r"github\.event_name == 'push' && ", "")),
+            ("store-tests: the group is",
+             lambda docs: regroup(store(docs), r"format\(.*\)", "github.job")),
+            ("tauri-build: the group is",
+             lambda docs: regroup(rows(docs), r"strategy\.job-index", "github.ref")),
+            ("waits for its own jobs", lambda docs: docs["gui.yml"].update(concurrency=a_lane)),
+            ("no workflow-level group", lambda docs: docs["gui.yml"].pop("concurrency")),
+            ("asan.yml", lambda docs: docs["asan.yml"].update({"on": {"push": None}})),
+            ("asan.yml", lambda docs: docs["asan.yml"].update(
+                {"on": {"push": {"branches": "main"}}})),
+            ("asan.yml", lambda docs: docs["asan.yml"].update(
+                {"on": {"workflow_run": {"workflows": "js"}}})),
+            # Started by the end of a workflow that itself starts when a suite ends.
+            ("asan.yml", lambda docs: docs["asan.yml"].update(
+                {"on": {"workflow_run": {"workflows": ["nightly-alerts"]}}})),
+            ("ci-main.yml:ninth: no lane",
+             lambda docs: docs["ci-main.yml"]["jobs"].update(ninth={"steps": []})),
+            ("nightly-alerts.yml:second: no lane",
+             lambda docs: docs["nightly-alerts.yml"]["jobs"].update(second={"steps": []})),
+            ("a job that takes hours", lambda docs: regroup(store(docs), LANE + r"\d+", f"{LANE}4")),
+            ("ci-fast.yml:ci-fast: names a lane", lambda docs: docs["ci-fast.yml"]["jobs"][
+                "ci-fast"].update(concurrency={"group": "Post-Merge-Lane-3"})),
+            ("ci-fast.yml: a run that holds a lane",
+             lambda docs: docs["ci-fast.yml"].update(concurrency="Post-Merge-Lane-3")),
+            ("listed as outside",
+             lambda docs: docs["ci-main.yml"]["jobs"]["test"].update(concurrency=a_lane)),
+            # ci-main's own groups: only its jobs may use them, and its jobs use no others.
+            (f"{CI_MAIN_SHORT}{CI_MAIN_SHORT_COUNT + 1} is not a declared lane",
+             lambda docs: regroup(lint(docs), CI_MAIN_SHORT + r"\d+",
+                                  f"{CI_MAIN_SHORT}{CI_MAIN_SHORT_COUNT + 1}")),
+            ("ci-main.yml:lint: without `queue: max`",
+             lambda docs: lint(docs)["concurrency"].pop("queue")),
+            ("ci-main.yml:lint: the group is",
+             lambda docs: regroup(lint(docs), r"github\.event_name == 'push' && ", "")),
+            ("ci-main.yml:lint: the group is",
+             lambda docs: regroup(lint(docs), CI_MAIN_SHORT + r"\d+", f"{LANE}1")),
+            ("store-tests: the group is",
+             lambda docs: regroup(store(docs), LANE + r"\d+", f"{CI_MAIN_SHORT}1")),
+            ("ci-main.yml: a run that holds a lane",
+             lambda docs: docs["ci-main.yml"].update(concurrency=f"{CI_MAIN_SHORT}1")),
+            ("ci-fast.yml:ci-fast: names a lane", lambda docs: docs["ci-fast.yml"]["jobs"][
+                "ci-fast"].update(concurrency=f"{CI_MAIN_SHORT}1")),
+            (f"{CI_MAIN_SHORT}1: no job uses it", lambda docs: [
+                regroup(job, f"{CI_MAIN_SHORT}1", f"{CI_MAIN_SHORT}2")
+                for job in docs["ci-main.yml"]["jobs"].values()
+                if f"{CI_MAIN_SHORT}1" in str(job.get("concurrency"))]),
+            ("listed as an exception, but gone",
+             lambda docs: docs["pages.yml"]["jobs"].pop("deploy")),
+            (f"{LANE}{LANE_COUNT}: no job uses it", lambda docs: [
+                regroup(job, f"{LANE}{LANE_COUNT}", f"{LANE}1")
+                for doc in docs.values() for job in doc["jobs"].values()
+                if f"{LANE}{LANE_COUNT}" in str(job.get("concurrency"))]
+                + [row.update(lane=f"{LANE}1")
+                   for row in rows(docs)["strategy"]["matrix"]["include"]]),
+        )
+        for message, put_in in faults:
+            with self.subTest(message):
+                docs = copy.deepcopy(self.docs)
+                put_in(docs)
+                found = lane_problems(docs)
+                self.assertTrue(any(message in problem for problem in found), found)
+
+    def test_each_way_to_share_a_group_is_reported(self):
+        alerts = "Nightly-Alerts-${{ github.event.workflow_run.workflow_id }}"
+        for name, holder, group in (
+                ("ci-fast.yml", "ci-fast", alerts), ("ci-fast.yml", None, alerts),
+                ("ci-fast.yml", None, "ci-fast"), ("ci-fast.yml", None, "${{ github.ref }}"),
+                ("actionlint.yml", None, "pages"), ("js.yml", "zk-query", "js-packages"),
+                ("asan.yml", None, "CI-fast-${{ github.ref }}")):
+            with self.subTest(name=name, holder=holder, group=group):
+                docs = copy.deepcopy(self.docs)
+                target = docs[name]["jobs"][holder] if holder else docs[name]
+                for concurrency in (group, {"group": group, "queue": "max"}):
+                    target["concurrency"] = concurrency
+                    found = sharing_problems(docs)
+                    self.assertEqual(len(found), 1, found)
+                    self.assertIn(name, found[0])
+
+    def test_a_workflow_file_with_the_other_suffix_is_read(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ("a.yml", "b.yaml", "c.txt"):
+                Path(folder, name).write_text("on: push\n", encoding="utf-8")
+            with mock.patch.object(sys.modules[__name__], "WORKFLOWS", Path(folder)):
+                self.assertEqual(sorted(documents()), ["a.yml", "b.yaml"])
+
+    def test_which_triggers_a_push_to_main_starts(self):
+        for push, starts in ((None, True), ({"branches": ["main"]}, True),
+                             ({"branches": ["m*"]}, True), ({"paths": ["a"]}, True),
+                             ({"branches": "main"}, True), ({"branches": "next"}, False),
+                             ({"branches-ignore": "main"}, False),
+                             ({"branches": ["next"]}, False), ({"tags": ["v*"]}, False),
+                             ({"branches-ignore": ["main"]}, False)):
+            with self.subTest(push=push):
+                self.assertIs(starts_on_a_push_to_main({"on": {"push": push}}), starts)
 
 
 class DocsQualityCostFilter(unittest.TestCase):

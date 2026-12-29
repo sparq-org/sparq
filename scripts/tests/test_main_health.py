@@ -177,6 +177,21 @@ class OneRunsState(HealthCase):
                     self.state(self.github.run, None, A, status=status), "unknown")
                 self.github.runs.clear()
 
+    def test_a_job_waiting_for_a_runner_lane_leaves_the_run_without_a_verdict(self):
+        # A post-merge job waits in a concurrency group while others of its run have ended.
+        # Neither a pass nor a failure among those may answer for the whole run yet, and
+        # nobody should be told to start again a job that is only waiting for its turn.
+        for ended in ("success", "failure"):
+            for status in ("queued", "in_progress", "waiting", "pending"):
+                with self.subTest(ended=ended, status=status):
+                    self.assertEqual(self.state(
+                        self.github.run, None, A, status=status,
+                        jobs=[(ended, "runner-1"), (None, "")]), "unknown")
+                    run = self.github.runs["js.yml"][0]
+                    self.assertFalse(main_health.needs_a_rerun(run))
+                    self.assertIn("since", main_health.describe(run))
+                    self.github.runs.clear()
+
     def test_success_is_the_only_pass(self):
         self.assertEqual(self.state(self.github.run, "success", A), "passed")
 
