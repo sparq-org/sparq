@@ -508,6 +508,44 @@ class Cancelled(AlertCase):
         self.assertEqual([i["title"] for i in self.github.issues],
                          ["[nightly] mutants.yml failures on main"])
 
+    def test_the_catch_up_sees_a_red_job_in_a_green_sweep_for_a_day(self):
+        # The jobs of the sweep have `continue-on-error`, so the run passes without them.
+        for minutes, issues in ((45, 1), (10 * 60, 1), (23 * 60, 1), (25 * 60, 0)):
+            with self.subTest(minutes):
+                self.github.issues = []
+                self.finished(29, "success", minutes, lane="mutants.yml")
+                self.github.jobs[29] = (job("whole", "success"), job("part", "failure", "x"))
+                self.catch_up()
+                self.assertEqual(len(self.github.issues), issues)
+                if issues:
+                    self.assertIn("`part`", self.body)
+
+    def test_the_catch_up_goes_on_when_one_listing_cannot_be_read(self):
+        self.assertLessEqual(set(nightly_alert.CATCH_UP_SLOW), set(post_merge.suites()))
+        listing = self.github.listing
+        self.finished(28, "failure", 45, lane="mutants.yml")
+        self.finished(29, "failure", 45)
+        self.github.runs[28]["created_at"] = "2026-12-20T00:00:00Z"  # only in its own listing
+        for path, lane in (("actions/workflows/mutants.yml/runs", "ci-main.yml"),
+                           ("actions/runs", "mutants.yml")):
+            def broken(asked, query, path=path):
+                if asked == path:
+                    raise subprocess.CalledProcessError(1, "gh")
+                return listing(asked, query)
+            with self.subTest(path), mock.patch.object(self.github, "listing", broken):
+                self.github.issues = []
+                self.assertIn("could not be listed", self.catch_up(whole=False))
+                self.assertEqual([i["title"] for i in self.github.issues],
+                                 [f"[nightly] {lane} failures on main"])
+
+    def test_a_run_without_an_actor_stops_nothing(self):
+        self.finished(28, "failure", 45)
+        self.finished(29, "failure", 45, lane="ci.yml")
+        self.github.runs[29]["actor"] = None
+        self.catch_up()
+        self.assertEqual([i["title"] for i in self.github.issues],
+                         ["[nightly] ci-main.yml failures on main"])
+
     def test_the_catch_up_clears_an_open_issue_after_hours_without_a_scheduled_run(self):
         self.catch_up((29, "failure", 24 * 60 - 1))
         self.catch_up((30, "success", 23 * 60))

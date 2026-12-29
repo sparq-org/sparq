@@ -20,8 +20,8 @@ was skipped stays, marked as not run since. Comments are for news:
     as that job here: which shard draws the failing test changes from night to night. A job
     that passes and fails again while others stay red is silent by design.
 
-Runs can finish out of order (a long run outlasts the next one). A job that a
-newer completed run of any of these events also ran is judged by that run, not by this one.
+Runs can finish out of order (a long run outlasts the next one). A job that a newer completed run
+of any of these events also ran is judged by that run, not by this one.
 
 GitHub reports a job timeout as `cancelled`, so the job's annotations tell a timeout from a
 run that was superseded or stopped by a person, which is not a failure.
@@ -30,8 +30,8 @@ Comments carry a hidden marker and are posted before the description that record
 retry posts what is missing and nothing twice. Any API error is fatal.
 
 `--catch-up` handles the suites of ci/post-merge.toml whose newest finished runs no issue mentions
-yet. GitHub does not document whether nightly-alerts.yml starts after a run that a workflow's own
-token started, so post-merge.yml calls this once an hour. The token has an hourly limit of
+yet. A run that a workflow's own token started does not start nightly-alerts.yml when it ends, so
+post-merge.yml calls this after each merge and once an hour. The token has an hourly limit of
 requests that the whole repository shares, so one listing serves every suite but the slow ones.
 
     GITHUB_REPOSITORY=owner/repo scripts/nightly_alert.py <run id> | --catch-up [--dry-run]
@@ -56,12 +56,16 @@ MOVING = {"differential.yml", "differential-update.yml", "fuzz.yml", "metamorph.
 WATCHED_EVENTS = ("schedule", "push", "workflow_dispatch")
 # --catch-up leaves a run alone for the first of these times, so that it does not race
 # nightly-alerts.yml. GitHub starts scheduled runs late or skips them, so a run counts for a day.
-# A pass costs a request at every call, so without an open issue to clear it counts for less.
+# A pass costs a request at every call, so without an open issue to clear it counts for less. But
+# a run can pass with a red job in it (`continue-on-error`), and the slow suites below run again
+# only after weeks, so their passes count for the day too.
 CATCH_UP_AFTER, CATCH_UP_UNTIL = timedelta(minutes=30), timedelta(days=1)
 CATCH_UP_PASS_UNTIL = timedelta(hours=2)
 # A run is listed by when it was created. It may wait and work for a day before it finishes, and
 # these for longer.
 CATCH_UP_RUNNING, CATCH_UP_SLOW = timedelta(days=1), {"mutants.yml": timedelta(days=14)}
+# What one suite's unexpected answer can raise: it must not stop the others.
+UNEXPECTED = (OSError, subprocess.SubprocessError, AttributeError, KeyError, TypeError, ValueError)
 STATE_RE = re.compile(r"<!-- nightly-alert (\{.*\}) -->")
 MARK_RE = re.compile(r"<!-- nightly-alert ((?:finding|run) \S+) -->")
 FINDING_RE = re.compile(r"Finding ([0-9a-f]{12})\n")
@@ -320,9 +324,13 @@ def catch_up(dry_run: bool = False) -> bool:
     listed = {}
     for path, running in {"actions": CATCH_UP_RUNNING, **{
             f"actions/workflows/{lane}": time for lane, time in CATCH_UP_SLOW.items()}}.items():
-        listed |= {run["id"]: run for run in api_pages(
-            f"{path}/runs?branch=main&event=workflow_dispatch&status=completed"
-            f"&created=%3E%3D{created(running)}", "workflow_runs")}
+        try:
+            listed |= {run["id"]: run for run in api_pages(
+                f"{path}/runs?branch=main&event=workflow_dispatch&status=completed"
+                f"&created=%3E%3D{created(running)}", "workflow_runs")}
+        except UNEXPECTED as error:
+            print(f"::error::{path}: its runs could not be listed: {error}")
+            ok = False
     lanes: dict[str, list[dict]] = {}
     for _, run in sorted(listed.items(), reverse=True):
         if watched(run):
@@ -333,12 +341,12 @@ def catch_up(dry_run: bool = False) -> bool:
             if f"({run['html_url']})" in known:
                 break
             age = now - datetime.fromisoformat(run["updated_at"])
-            no_news = run["conclusion"] == "success" and find_issue(lane, issues)[0] is None
+            no_news = (run["conclusion"] == "success" and lane not in CATCH_UP_SLOW
+                       and find_issue(lane, issues)[0] is None)
             if CATCH_UP_AFTER <= age <= (CATCH_UP_PASS_UNTIL if no_news else CATCH_UP_UNTIL):
                 try:
                     print(handle(run, dry_run, fresh))
-                except (OSError, subprocess.SubprocessError, AttributeError, KeyError, TypeError,
-                        ValueError) as error:
+                except UNEXPECTED as error:
                     print(f"::error::{lane}: {error}")
                     ok = False
                 fresh = None  # it may have opened or changed the suite's issue

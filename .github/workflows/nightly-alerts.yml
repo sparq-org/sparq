@@ -24,8 +24,8 @@
 # concludes `cancelled` with no failed job, and the script records nothing for it — see its
 # "superseded or stopped" branch.
 #
-# The suites are started with a workflow's own token, and GitHub does not document whether
-# `workflow_run` follows such a run. The `alerts` job of post-merge.yml records what this misses.
+# The suites are started with a workflow's own token, and GitHub starts no `workflow_run` when such
+# a run ends (docs.github.com, "GITHUB_TOKEN"). The `alerts` job of post-merge.yml records those.
 #
 # Check what a run would file: scripts/nightly_alert.py <run id> --dry-run
 name: nightly-alerts

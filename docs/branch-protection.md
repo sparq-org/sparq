@@ -260,7 +260,8 @@ table names changed (see "Suites on `main` run once for several merges"):
 | `miri.yml` | nightly + `workflow_dispatch` |
 | `container-scan.yml`, `vectorized-feature-off.yml` | after merges to `main` that touch their inputs + `workflow_dispatch` (container-scan also nightly) |
 
-When one of these fails on `main`, `nightly-alerts.yml` opens or updates one
+When one of these fails on `main`, `nightly-alerts.yml` or, for a suite that `post-merge.yml`
+started, the `alerts` job there (after the next merge or on the hour) opens or updates one
 `[nightly]` issue for that workflow. The description lists the jobs that failed and have
 not passed since; comments report newly failing jobs and each fuzz finding. Close the
 issue by hand.
@@ -307,8 +308,10 @@ A suite whose inputs did not change does not run again, however long ago it last
 when it is red. The exception is a check that tries new random inputs in every run (`idle_hours` in
 the table): it also starts about once a week without a change, even when nothing at all was merged.
 When the script cannot tell what changed, the suite is due. When it cannot read a suite's runs, it
-leaves the suite alone and fails, and the next hourly run tries again. A run that hit its time limit counts as failed. One that was cancelled or got no runner gives no
-verdict: the script repeats it once on that commit, and after that a person has to dispatch it.
+leaves the suite alone and fails, and the next hourly run tries again. A run that hit its time
+limit counts as failed. One that was cancelled or got no runner gives no verdict: the script repeats
+it once on that commit, and after that a person has to dispatch it (or re-run it with
+`gh run rerun <run id>`, for a suite with `own_runs_only`: see below).
 
 **What this gives up.** A fault that the pull-request check misses can stay on `main` until the
 suite's next run, and that run covers several merges, so the one at fault has to be narrowed

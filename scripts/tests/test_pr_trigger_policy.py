@@ -864,8 +864,12 @@ class Starter(unittest.TestCase):
             "alerts": {"contents": "read", "actions": "read", "checks": "read",
                        "issues": "write"}})
         self.assertEqual(jobs["start"]["if"], "github.ref == 'refs/heads/main'")
-        self.assertEqual(jobs["alerts"]["if"],
-                         "github.ref == 'refs/heads/main' && github.event_name != 'push'")
+        # Also after a merge: the hourly clock is late or absent, and nothing else records a failure.
+        self.assertEqual(jobs["alerts"]["if"], "github.ref == 'refs/heads/main'")
+        # One at a time for every event, or two would open the same issue; a newer one does the
+        # work of one that waits.
+        self.assertEqual(jobs["alerts"]["concurrency"], {
+            "group": "post-merge-alerts-${{ github.ref }}", "cancel-in-progress": False})
         # The whole history, or no commit is an ancestor; and never two at once.
         self.assertEqual(jobs["start"]["steps"][0]["with"]["fetch-depth"], 0)
         self.assertEqual(jobs["start"]["concurrency"], {

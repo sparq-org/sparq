@@ -25,8 +25,10 @@ Two things look past the hours and the paths:
   * `--all`, for a person. It leaves out the daily checks that no release needs: they take many
     runner hours. docs/branch-protection.md says how to start one of those by hand.
 
-A suite is not started again on a commit where it gave a verdict, unless `idle_hours` says so. A run that was cancelled there,
-or that no runner took, is repeated once; after that a person has to start it (or use --all).
+A suite is not started again on a commit where it gave a verdict, unless `idle_hours` says so. A
+run that was cancelled there, or that no runner took, is repeated once; after that a person has to
+start it (or use --all). A person's run of a suite with `own_runs_only` does not count, so for that
+one the person re-runs the cancelled run.
 
 GitHub starts a suite on a branch, not on a commit, so a merge that lands between this script's
 checkout and its call is part of the run.
@@ -106,16 +108,20 @@ def decide(entries: list[post_merge.Entry], runs: list[dict], head: str, now: da
     """(is this suite due on `head`?, why). `runs` are its runs on main, newest first."""
     here = [run for run in runs if run["head_sha"] == head]
     verdict = next((age for age, run in enumerate(here) if answers(run)), None)
+    by_hand = "its runs on this commit were cancelled: " + (
+        f"`gh run rerun {here[0]['id']}`" if here and any(e.own_runs_only for e in entries)
+        else "start it by hand")
     if verdict is not None:
         idle = [entry.idle_hours for entry in entries if entry.idle_hours is not None]
-        # Two cancelled runs since then: a person has to start it, as below.
-        if not idle or verdict > 1 or any(map(unfinished, here)):
+        if not idle or any(map(unfinished, here)):
             return False, "it ran on this commit"
+        if verdict > 1:
+            return False, by_hand
         when = datetime.fromisoformat(here[verdict]["created_at"]) + timedelta(hours=min(idle))
         return when - SLACK <= now, ("it ran on this commit, but every run tries new inputs; "
                                      f"due from {when:%Y-%m-%d %H:%M} UTC")
     if len(here) > 1 and not everything:
-        return False, "its runs on this commit were cancelled: start it by hand"
+        return False, by_hand
     if everything:
         return True, "every suite was asked for"
     if release:
@@ -183,6 +189,14 @@ def start(workflow: str) -> None:
        "-f", "ref=main")
 
 
+def disabled(workflow: str) -> bool:
+    """Did somebody switch it off? `switched_off` may have failed, or have asked too early."""
+    try:
+        return main_health.rest(f"actions/workflows/{workflow}")["state"] != "active"
+    except (main_health.Unreadable, KeyError, TypeError):
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--all", action="store_true",
@@ -227,6 +241,9 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 start(workflow)
             except (OSError, subprocess.SubprocessError) as error:
+                if disabled(workflow):
+                    print(f"  -     {workflow}: disabled in the repository settings")
+                    continue
                 print(f"::error::{workflow} could not be started: {error}")
                 missed.append(workflow)
     return 1 if missed else 0

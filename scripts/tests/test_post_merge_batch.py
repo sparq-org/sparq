@@ -13,6 +13,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -56,7 +57,7 @@ class Batch(unittest.TestCase):
         self.table = self.repo / "table.toml"
         self.table.write_text(TABLE, encoding="utf-8")
         self.runs, self.started, self.unreadable, self.refused = {}, [], set(), set()
-        self.disabled, self.tagged = set(), True
+        self.disabled, self.disabled_late, self.tagged = set(), set(), True
         self.notes = []  # by run id, from 1
         self.git("init", "-q", "-b", "main")
         self.base = self.commit("Cargo.toml", '[workspace.package]\nversion = "1.0.0"\n')
@@ -116,6 +117,10 @@ class Batch(unittest.TestCase):
             self.started.append(name)
             return ""
         path, _, query = argv[1].removeprefix("repos/o/r/").partition("?")
+        if re.fullmatch(r"actions/workflows/[\w-]+\.yml", path):
+            name = path.split("/")[2]
+            return json.dumps({"state": "active" if name not in self.disabled | self.disabled_late
+                               else "disabled_manually"})
         if path == "actions/workflows":
             return json.dumps({"workflows": [
                 {"path": f".github/workflows/{name}",
@@ -488,6 +493,14 @@ class Batch(unittest.TestCase):
                 started, log = self.tick()
                 self.assertEqual(started, [])
                 self.assertIn("start it by hand", log)
+        # A person's run of this one would not count.
+        self.table.write_text(f"{TABLE}idle_hours = 168\nown_runs_only = true\n", encoding="utf-8")
+        advice = f"pages.yml: its runs on this commit were cancelled: `gh run rerun {len(self.notes)}`"
+        started, log = self.tick()
+        self.assertEqual(started, [])
+        self.assertIn(advice, log)
+        self.runs["pages.yml"][0]["head_sha"] = head  # with a verdict here before the two
+        self.assertIn(advice, self.tick()[1])
 
     # ---- asking for every suite
 
@@ -562,6 +575,12 @@ class Batch(unittest.TestCase):
         started, log = self.tick(code=1)
         self.assertEqual(started, ["js.yml", "pages.yml"])
         self.assertIn("::error::gui.yml could not be started", log)
+
+    def test_a_workflow_switched_off_at_the_last_moment_fails_nothing(self):
+        self.refused = self.disabled_late = {"gui.yml"}
+        started, log = self.tick()
+        self.assertEqual(started, ["js.yml", "pages.yml"])
+        self.assertIn("gui.yml: disabled in the repository settings", log)
 
     def test_a_dry_run_starts_nothing(self):
         started, log = self.tick("--dry-run")

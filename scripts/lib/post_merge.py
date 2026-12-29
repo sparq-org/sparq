@@ -87,7 +87,7 @@ def speaks_for_main(run: dict, workflow: str) -> bool:
     person's dispatch does something else."""
     return (run["event"] != "workflow_dispatch"
             or not any(entry.own_runs_only for entry in suites().get(workflow, ()))
-            or run["actor"]["login"] == BOT)
+            or (run.get("actor") or {}).get("login") == BOT)
 
 
 def pattern_ok(pattern: str) -> bool:
