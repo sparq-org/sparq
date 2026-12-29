@@ -86,11 +86,11 @@ impl PodStore {
         }
         let mut graphs = Vec::new();
         for (name, graph) in std::iter::once((String::new(), self.graph()))
-            .chain(self.graph().named().iter().map(|(n, g)| (n.to_string(), g)))
+            .chain(self.graph().named().iter().map(|(n, g)| (n.to_string(), &**g)))
         {
             let scan = graph.store().scan(&[None, None, None]);
             graphs.push(format!("graph {name}"));
-            graphs.extend(scan.rows.iter().map(|r| {
+            let rows = scan.rows.iter().map(|r| {
                 let [s, p, o] = scan.to_spo(r);
                 format!(
                     "{name} {} {} {}",
@@ -98,7 +98,10 @@ impl PodStore {
                     graph.dict().term(p),
                     graph.dict().term(o)
                 )
-            }));
+            });
+            // Rule-origin records came after the baseline; tests/odrl_bridge.rs covers them.
+            let origin = format!("{name} <urn:sparq:odrl-origin?");
+            graphs.extend(rows.filter(|row| !row.starts_with(&origin)));
         }
         let mut decisions = Vec::new();
         for agent in [

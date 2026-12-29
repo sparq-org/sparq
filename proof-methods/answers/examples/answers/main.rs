@@ -41,6 +41,13 @@ fn main() {
         );
         let merkle = Circuit::prepare(&compiler, q, BOUNDS, SignatureMode::Hidden);
         let circuit = Circuit::prepare_ecdsa(&compiler, q, BOUNDS, SignatureMode::Hidden, BYTES);
+        let indexed = Circuit::prepare_with_profile(
+            &compiler,
+            q,
+            BOUNDS,
+            SignatureMode::Hidden,
+            indexed_profile(q),
+        );
         let mut methods = DISCLOSURE_METHODS.to_vec();
         for method in &vm {
             methods.push(method);
@@ -50,10 +57,13 @@ fn main() {
                 methods.push(method);
             }
         }
-        for method in [&merkle, &circuit].into_iter().flatten() {
+        for method in [&merkle, &circuit, &indexed].into_iter().flatten() {
             methods.push(method);
         }
-        let mut iris = std::collections::BTreeSet::from([sparq_zk_query::request::METHOD]);
+        let mut iris = std::collections::BTreeSet::from([
+            sparq_zk_query::request::METHOD,
+            sparq_zk_query::request::INDEXED_METHOD,
+        ]);
         iris.extend(methods.iter().map(|m| m.declaration().iri));
         let offers: Vec<_> = keys
             .iter()
@@ -68,6 +78,9 @@ fn main() {
                 let Some(&method) = offered.iter().find(|m| m.declaration().iri == iri) else {
                     let error = match (&issuer.key, iri) {
                         (Key::Schnorr(_), sparq_zk_query::request::METHOD) => merkle.as_ref().err(),
+                        (Key::IndexedSchnorr(_), sparq_zk_query::request::INDEXED_METHOD) => {
+                            indexed.as_ref().err()
+                        }
                         (Key::P256Rdfc(_), sparq_zk_query::request::METHOD) => {
                             circuit.as_ref().err()
                         }
@@ -102,6 +115,10 @@ fn main() {
                                 Disclosure::Signatures => "R and signatures",
                                 Disclosure::MatchingStatements => "disclosed statements",
                                 Disclosure::MaskedStatements => "masked statements and bounds",
+                                Disclosure::OpenedScans => "R, distinct issuers, run limit",
+                                Disclosure::SignaturesAndOpenedScans => {
+                                    "R, signatures, distinct issuers, run limit"
+                                }
                             };
                             (format!("{:?}", p.result), decision, encoded.len(), learned)
                         }

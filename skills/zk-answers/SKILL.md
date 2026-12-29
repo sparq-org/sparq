@@ -87,10 +87,21 @@ its expected audience and one durable atomic `ChallengeStore` shared across meth
 and instances. Use `Options::salt` only to reopen an agreed commitment. The
 evidence hooks on the trait alone do not implement the protocol checks.
 
+Full disclosure, disclosed re-evaluation, TEE and zkVM share
+[canonical SELECT answers](../zk-query-proofs/references/authenticated-rdf-model.md#select-results).
+An absent time zone means UTC. Bags sort by projected terms and use bounded
+RDFC-1.0 for blank-node ties that the positions of the nodes leave open. Read
+`_:b0`, `_:b1`, … as first occurrences in final row and column order. With `ORDER BY` in the underlying evaluator,
+rows tied on every key and differing only in blank nodes reveal the order of
+the credential's own labels. `verify` rejects malformed tables with
+`Rejection::ResultForm`. The exact method and compact zkRDF matches use the same row
+order, but the exact method has its own sequence for `ORDER BY`, which its
+verifier checks. Ordered and typed zkRDF matches show the sequence of their
+proofs. The circuit keeps its own row order and blank numbering.
+
 - `FullDisclosure` and `ZkVm::new` read `Wallet::ed25519`. Use `sign_ed25519` on
    RDF triples with a `sparq_vc::SigningKey`. Full disclosure needs at least one
-   `cred:credentialSubject` on the credential root for every suite,
-   and orders SELECT rows by the specification's canonical row order. `GRAPH`
+   `cred:credentialSubject` on the credential root for every suite. `GRAPH`
    reads the credential graphs, whose names are blank nodes, and
    `vcq:verifiedIssuers`. `ZkVm::development()` uses public evidence for replay.
 - `DisclosedReevaluation` (`disclosed-reevaluation:v2`) and `TeeAttestation`
@@ -158,6 +169,19 @@ evidence hooks on the trait alone do not implement the protocol checks.
   at least one `cred:credentialSubject`. Omit `vcq:verifiedIssuer` throughout.
   Repeating the issuer IRI and canonical document yields `Rejection::Credential`
   even with a fresh Merkle salt or a different ECDSA proof creation time.
+- For the indexed Merkle member, use
+  `Circuit::prepare_with_profile(compiler, query, bounds, mode, OpeningProfile::Indexed { run, presence })`.
+  Issue with `sparq_merkle_suite::indexed::issue`, store the credentials in
+  `Wallet::indexed` and authorize the issuer with `Key::IndexedSchnorr`.
+  Its method offer uses `sparq_zk_query::request::INDEXED_METHOD`.
+  Opened scans admit one credential per issuer and map a repeated issuer to
+  `Rejection::InvalidProof`. Even in hidden mode an accepted opened proof shows
+  that the credentials have different issuers and that no scan selected more than
+  `run` statements of one credential. The declaration says so with
+  `Disclosure::OpenedScans` (revealed mode: `SignaturesAndOpenedScans`). Show
+  this to the holder before asking for consent. Full indexed openings map duplicate pairs of issuer
+  and unsalted content to `Rejection::Credential` regardless of tree salt. See the
+  [query skill](../zk-query-proofs/SKILL.md) for profile and run selection.
 - `SelectiveDisclosure` reads `Wallet::selective`. Use `sd::issue` with a P-256 key
   and pin its compressed SEC1 public key as `Key::P256`. Keep the base proof private. For
   each base proof, present at most one view. The holder and verifier check the

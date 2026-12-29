@@ -2,7 +2,7 @@
 # sq-63ups: SHARDED — see the DEAD-LANE
 # POST-MORTEM below; the single-process form of this lane never produced a verdict.
 #
-# WHY: `sparq-core` is the repo's only crate with `unsafe` (threat-model boundary B5 —
+# WHY: `sparq-core` handles untrusted on-disk indexes (threat-model boundary B5 —
 # `research/threat-model.md`). The closed sq-ky2a corruption sweep + the `fuzz` lane catch
 # slice-bound PANICS / OOM on a hostile on-disk index, but they do NOT detect UNDEFINED
 # BEHAVIOUR — aliasing / pointer-provenance violations / data races. Miri does. This lane

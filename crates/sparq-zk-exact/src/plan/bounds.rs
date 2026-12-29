@@ -315,7 +315,7 @@ struct Analysis<'a> {
     profile: u64,
     report: std::cell::RefCell<&'a mut ResourceReport>,
     conditional: bool,
-    signed_subjects: bool,
+    subject_condition: bool,
 }
 // What the consumer of this node needs. A projection can hide a sort
 // operand without erasing its rank. A predicate can observe its input
@@ -391,7 +391,7 @@ pub(super) fn check(
     report: &mut ResourceReport,
     folded: bool,
     conditional: bool,
-    signed_subjects: bool,
+    subject_condition: bool,
 ) -> Result<(Vec<bool>, Option<usize>)> {
     let need = if program.names.is_none() && !program.construct() {
         Need::Cardinality
@@ -406,7 +406,7 @@ pub(super) fn check(
         profile: program.profile,
         report: std::cell::RefCell::new(report),
         conditional,
-        signed_subjects,
+        subject_condition,
     };
     let mut vars = if folded {
         Domains::new()
@@ -973,8 +973,8 @@ impl Analysis<'_> {
                         a.ground_order.get_or_init(|| ());
                         value.blank = false;
                     }
-                    // The signed subject words need no key of their own.
-                    if self.signed_subjects
+                    // Nothing to declare for these keys, see `compile_once`.
+                    if !self.subject_condition
                         && a.subject_page(e)
                             .is_some_and(|page| table::ordered_subject(page, self.profile))
                     {
@@ -1241,7 +1241,7 @@ fn divisor_at_the_remainder_boundary() {
         profile: program.profile,
         report: std::cell::RefCell::new(&mut report),
         conditional: false,
-        signed_subjects: true,
+        subject_condition: false,
     };
     assert!(analysis.average_divisor(8192).is_ok());
     assert!(analysis.average_divisor(8193).is_err());
@@ -1268,7 +1268,7 @@ fn a_missing_domain_cannot_establish_tie_order() {
         profile: program.profile,
         report: std::cell::RefCell::new(&mut report),
         conditional: false,
-        signed_subjects: true,
+        subject_condition: false,
     };
     assert!(!program.output.is_empty());
     assert!(analysis

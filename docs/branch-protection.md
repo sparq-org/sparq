@@ -17,7 +17,7 @@ There is exactly **one** required status check (maintainer decision, 2026-10-05)
 
 | Required check | Workflow | What it covers |
 |---|---|---|
-| **`ci-fast`** | [`.github/workflows/ci-fast.yml`](../.github/workflows/ci-fast.yml) | Clippy `-D warnings`, the unsafe register/count ratchet, the out-of-crate-input audit, the selection's own guards, nextest and doctests, the W3C SPARQL conformance ratchet, the frozen SHA Merkle suite, and the native zkRDF tests with the published ASK exchange. It is **ONE job** of that exact name: it plans the change and runs the steps its tier calls for, in one runner and one target directory, with no aggregating job and nothing to wait for. |
+| **`ci-fast`** | [`.github/workflows/ci-fast.yml`](../.github/workflows/ci-fast.yml) | Clippy `-D warnings`, the unsafe register check, the out-of-crate-input audit, the selection's own guards, nextest and doctests, the W3C SPARQL conformance ratchet, the frozen SHA Merkle suite, and the native zkRDF tests with the published ASK exchange. It is **ONE job** of that exact name: it plans the change and runs the steps its tier calls for, in one runner and one target directory, with no aggregating job and nothing to wait for. |
 
 **Two files, and why.** `ci-fast.yml` is triggered by `pull_request` and `merge_group`
 only, and holds that one job with **no `if:`, no `needs:` and no job-level concurrency**.
@@ -58,8 +58,11 @@ alone and prints it at merge, even when someone else drains the queue.
 `FIXES_MAIN=1` skips the wait for pending docs checks. A known failure still
 needs a reason.
 
-An older PR reserves overlapping crates and conflicting changes for up to 100 minutes
-per reviewed head or automatic rerun. Repeating the command keeps the original deadline.
+A ready PR can pass an older PR in the same crate while the older PR's first
+`ci-fast` check is queued or running. Conflicts still block it. The older PR
+holds its crates if the queue cannot read or refresh the run. Once `ci-fast`
+passes, that head keeps its hold through reruns. Only a new reviewed head or
+an automatic rerun resets the deadline.
 Failed checks, drafts, moved heads and conflicts with main release their turns.
 Entries expire after 12 hours without a new reviewed head or automatic rerun.
 A stale green can trigger up to three reruns on that head. Each rerun builds a fresh
@@ -87,13 +90,12 @@ ref, so a pull-request push can never cancel a queued commit's run.
 from the diff of the test merge against its first parent. On a PR rerun, the step
 `A re-run tests main as it is now` rebuilds that merge from the event head and a
 freshly fetched `main`. It fails on conflicts or unverifiable history.
-The planner holds the audited full-tier
-path list, each entry with the reason it may never be narrowed.
+The planner lists the crates in `_FULL_TIER` and shared inputs in `_EVERYTHING_PATHS`.
 
 | Tier | When | What runs |
 |---|---|---|
-| **none** | **No crate reads anything in the diff** (below). Decided from PATHS ONLY, before `cargo metadata` is ever called. | The recorded counts, and the unsafe register and the selection's guards where their own inputs changed — Python only. No toolchain, no cache restore, no cargo, except that a changed `Cargo.toml` or `Cargo.lock` has Cargo check every lock (in every tier). |
-| **full** | Any change to an audited full-tier crate, by its own files or by one the ownership map gives it, **and every uncertainty** — a path that redefines the build for every crate, a `Cargo.lock` whose external packages moved, an attribution naming no member, a stacked pull request, an empty diff, a planner error, the merge queue. | The reverse closure of the changed crates within what this check tests, in the one job, ordered cheapest-first so a defect reds early, plus — where that closure reaches the crate they belong to — the `[sparq.slow-tests]` binaries. `sparq-lws-core` is built with its SAML suite. An uncertainty takes a fixed **everything** set that needs no dependency graph at all — narrowing through the graph is exactly what must not happen when the graph is what changed or could not be read — **union the members the diff changes** — by their own files, by a mapped file or by a direct dependency `Cargo.lock` moved — so the widest answer never runs less than a narrower one would. A full tier with nothing at all to run is an **error**, not a pass. |
+| **none** | **No crate reads anything in the diff** (below). Decided from PATHS ONLY, before `cargo metadata` is ever called. | Paper evidence, and the unsafe register and the selection's guards where their own inputs changed — Python only. No toolchain, no cache restore, no cargo, except that a changed `Cargo.toml` or `Cargo.lock` has Cargo check every lock (in every tier). |
+| **full** | A change to an audited full-tier crate or a shared input below, a `Cargo.lock` whose external packages moved, or any uncertainty. This includes an unknown crate, a stacked pull request, an empty diff, a planner error and the merge queue. | The changed crates and their dependents within the shared suite, including the relevant `[sparq.slow-tests]` binaries. `sparq-lws-core` builds with its SAML suite. Shared inputs and uncertainties select the fixed **everything** set plus every changed member without relying on the dependency graph. The proof suites follow the rules below. An empty full tier is an **error**. |
 | **quick** | Everything else. | The static checks; clippy `-D warnings` on the affected crates among this check's own set plus every directly changed workspace member; the W3C ratchet when the closure reaches `sparq-conformance`; and the tests of the **directly changed** crates under the `quick` nextest profile. |
 
 The full-tier list is: `crates/sparq-core`, `crates/sparq-substrate`; every
@@ -108,14 +110,18 @@ format decoders and network transports that parse untrusted bytes (`sparq-hdt`,
 `sparq-query-protocol`, `sparq-mpc`). Every entry is a crate directory, so each one
 selects at least the crate it names.
 
-A second, shorter list is **not** a tier but the whole set: files that belong to no crate,
-so no closure can report what they reach. A diff touching any of them runs everything —
-the workspace `Cargo.toml`, `rust-toolchain*`, `.cargo/**`, a root `clippy.toml`,
-`vendor/**`, both workflow files, the two files the plan is made from
-(`ci_fast_scope.py`, `ci_select.py`), `ci/path-ownership.toml`, `.config/nextest.toml`,
-`ci_audit_inputs.py`, and the scripts this job's own steps run (`fetch-conformance.sh`,
-`lib/fetch-retry.sh`, `ci-free-disk.sh`, `check-exact-tests.py`).
-Every path of the diff is checked against it, not just the first that matches something.
+**Repeating a green run.** The table describes the first run. A full plan for listed crates or shared inputs switches
+to quick tests only after the planner verifies a successful earlier attempt of the
+same PR run, head and workflow. The log and summary name the first success, which
+still counts after a failed or cancelled repeat. The new merge keeps the static
+checks, full Clippy including proof crates, and the usual W3C ratchet. Failures
+confined to dependent, slow or proof tests may first surface after merge.
+
+**Shared inputs and proof suites.** On the full tier, each shared input selects the
+whole build and ordinary tests. Its `proofs` flag says whether to run both
+`sparq-zk-exact` and `sparq-zkrdf`. A direct change to either runs its own suite.
+Uncertainty always runs full with both available suites, even on repeats or alongside
+a shared input. This includes unreadable diffs and removed or renamed crates.
 
 **A crate's own `Cargo.toml`** is a change to that crate, in that crate's tier; feature
 unification over the whole build is checked after the merge (below). **`Cargo.lock`** is
@@ -127,19 +133,15 @@ attributable to no crate and takes the whole set, and so does a lock the planner
 parse. A lock-only diff that only adds packages or renumbers a first-party record therefore runs **nothing** in the gate:
 what `cargo --locked` would reject is caught on `main` after the merge.
 
-Those crates are listed **whole** rather than by their auth modules because a module list
-is only as right as the last person to read all of them, and a *new* file in one would
-default to the narrow tier. There are no exemptions: every source file of
-`sparq-lws-core`, `sparq-solid` and `sparq-server` names at least one of access control,
-crypto, keys, sessions, stored bytes or the network, so no module of them could be *shown*
-to be free of those roles — `test_ci_fast_scope.py` re-runs that scan and reds if an
-exemption is ever added while it still finds nothing clean. **The rule for a new crate:**
-anything that touches access control, authentication, crypto or keys, sessions, stored
-bytes, or the network goes on this list as a whole-crate entry before it merges.
+The planner lists **whole crates** so new modules get the same checks. Every source
+file of `sparq-lws-core`, `sparq-solid` and `sparq-server` names at least one of access
+control, crypto, keys, sessions, stored bytes or the network. `test_ci_fast_scope.py`
+repeats that scan and checks for exemptions. Add any new crate that touches these
+areas or authentication to the list as a whole before it merges.
 
 ### Paths no crate reads
 
-Outside `crates/`, `vendor/` and the two lists above, a path has **no Rust effect** for
+Outside `crates/`, `vendor/` and the planner's two lists, a path has **no Rust effect** for
 this check unless the ownership map gives it to a crate. `ci_select.py` keeps its wider
 trigger table — `.github/**`, `scripts/**`, `deny.toml` and `supply-chain/**` are
 unconditional full-run triggers there, and every other workflow reads it — but for this
@@ -209,24 +211,18 @@ and the slow list. Neither is the whole workspace: `cargo test --workspace`,
   reds `main`. Neither can lose power, so neither tests that a sync reaches the disk.
 - **Clippy outside the workspace.** A changed path that is no workspace member
   (`vendor/**`, `fuzz/`, `gui/src-tauri/`, `zk/**`) cannot be named with `-p`, and the
-  non-host feature legs (the wasm32-target clippy runs) stay in `ci.yml`. `vendor/**` runs
-  the whole set, so the workspace's tests still run over it; `zk/**` is inert here and its
-  own suites — including the detached evaluator's rustdoc, which this check no longer
-  builds — run after the merge.
+  non-host feature legs (the wasm32-target clippy runs) stay in `ci.yml`. `vendor/**` selects
+  the whole set on the original run. `zk/**` is inert here and its own suites,
+  including the detached evaluator's rustdoc, run after the merge.
 - **The three-way corners of the engine's id-fold differential.** `SPARQ_FULL_DIFFERENTIALS`
   is set wherever the suites run after a merge and deliberately **not** in the gate, on
   either tier: without it `crates/sparq-engine/src/exec/id_groups_tests.rs` walks every
   pair of its three axes but not the three-way corners.
-- **The exact proofs behind a dependency, and their second backend.** `sparq-zk-exact` is
-  not part of the reverse closure on either tier. A change to `sparq-core`, `sparq-engine`,
-  `sparq-zk` or `sparq-canon` neither tests nor compiles it here, unless the check falls
-  back to everything. A change to the crate itself runs its short suite with the default
-  prover; the Arkworks prover (`--no-default-features`) is not built before the merge.
-  `zk-exact-engine.yml` runs the complete suites on both after it.
-- **The zkRDF tests behind a dependency.** A change to `sparq-core` or `sparq-substrate` compiles
-  and lints `sparq-zkrdf` but does not run its tests, unless the check falls back to everything.
-  `ci-main.yml` runs them after the merge, at most an hour apart. A change to the crate itself
-  runs all of them here.
+- **Proof tests.** A dependency change alone leaves the proof suites to `main` on
+  either tier. A verified repeat also skips them for direct changes. Full Clippy
+  still compiles each affected proof crate, including both for a shared input.
+  `zk-exact-engine.yml` runs the complete exact suites with both provers after
+  relevant merges. `ci-main.yml` runs the zkRDF tests and published exchange.
 - **The live Noir tests,** on either tier. The gate installs neither `nargo` nor `bb` and
   declares that with `SPARQ_ZK_ALLOW_MISSING_TOOLCHAIN`, so the tests of `sparq-zk*` that
   need them print a named skip. `zk-toolchain.yml` installs both and runs them.
@@ -261,10 +257,10 @@ Three things the required job does with its own machinery, rather than leaving t
 non-blocking lane:
 
 - **The guards run in the gate.** When a diff touches anything under `scripts/`,
-  `.github/workflows/` or `.github/actions/`, and on **every full tier**, the job runs
-  `test_ci_fast_scope.py`, `test_path_ownership.py`, the wiring test for the detached
-  evaluator's own path list, and the slow-list checker (including its own self-test)
-  before anything else. They are Python only and invoke no cargo at all — which is
+  `.github/workflows/` or `.github/actions/`, and on **every full build** including
+  repeats, the job runs `test_ci_fast_scope.py`, `test_path_ownership.py`, the wiring
+  test for the detached evaluator's own path list, and the slow-list checker
+  (including its own self-test). They are Python only and invoke no cargo at all — which is
   why they can run on a tier that installs no toolchain, and why nothing in those suites
   may shell out to cargo. On a prose-only pull request they do not run. They also remain
   in the `docs-quality` lane, which covers the diffs that do not reach the
@@ -285,9 +281,8 @@ non-blocking lane:
   can be green. A base copy that cannot plan the change is a failure, not a finding of
   nothing to do: it is rerun with `--everything` and its own tables, for the whole set and the
   crates the change touches, and if that fails too the job fails.
-- **An author can get the same answer.** `python3 scripts/ci_fast_scope.py --base
-  origin/main` prints the tier, the reason for it, the crates it selected, and the exact
-  commands the job would run.
+- **Preview the first attempt.** `python3 scripts/ci_fast_scope.py --base origin/main`
+  prints the tier, the reason, the selected crates and the commands to run.
 
 ### Workflows outside branch protection
 
@@ -350,8 +345,8 @@ merging: `gui`, the rest of `js`, `python`, the site suites, `windows-store`, `l
 and native-composition lanes, the deploy lints and the proving jobs. None of them is required,
 so none can shadow `ci-fast`.
 
-`ci-fast` runs a short nextest suite for `sparq-zk-exact` when the crate changes or the planner
-falls back to everything. It keeps both whole exchanges and defers the long tests listed in
+When the proof rules above select `sparq-zk-exact`, `ci-fast` runs a short nextest suite
+with the default prover. It keeps both whole exchanges and defers the long tests listed in
 [`check-exact-tests.py`](../scripts/check-exact-tests.py) to the full prover suites.
 [`zk-exact-engine`](../.github/workflows/zk-exact-engine.yml) runs those suites on `main` after
 relevant merges, including dependency changes, and on manual dispatch. It also checks the
