@@ -57,9 +57,9 @@ and call `validate_with_model`. CLI: `cargo run -p sparq-shacl --example validat
   official [w3c/data-shapes](https://github.com/w3c/data-shapes) SHACL 1.0 suite.
   Run `fetch-shacl-tests.sh` then `cargo test -p sparq-shacl --test w3c_core`.
 - **SHACL 1.2 Core constraints** cover lists, path comparisons, reifiers and
-  per-constraint severity, messages and deactivation. See the SHACL validation skill
-  for the full list and the [conformance gap map](../../research/shacl12-conformance-gap.md)
-  for the Core, SPARQL and node-expression ratchets.
+  per-constraint severity, messages and deactivation. `sh:equals`, `sh:disjoint` and
+  `sh:subsetOf` preserve value order and repeated violations when checking membership.
+  See the SHACL validation skill and [conformance gap map](../../research/shacl12-conformance-gap.md).
 - **SHACL 1.2 conditional shapes** check focus nodes through `sh:condition`, including nested
   shapes and shape-class superclasses. Failed checks surface as strict errors and
   lenient diagnostics. Only conforming candidates qualify for `sh:targetWhere`.
