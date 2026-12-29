@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { parseFormDescription, termKey, type FormDescription, type FormField } from "./form-description.js";
-import { dashName, editorKind, emptyTermFor, normalizeBooleanLexical, viewerKind, widgetOptions } from "./form-render-model.js";
+import { creationKind, dashName, editorKind, emptyTermFor, normalizeBooleanLexical, viewerKind, widgetOptions } from "./form-render-model.js";
 async function golden(name: string): Promise<FormDescription> {
   const url = new URL(`../../../../crates/sparq-forms/tests/fixtures/${name}.golden.json`, import.meta.url);
   return parseFormDescription(await readFile(url, "utf8"));
@@ -69,4 +69,34 @@ test("rejects malformed shapes, widgets, values and nested fields before React s
   assert.ok(nested);
   (nested.groups[0].fields[0] as unknown as Record<string, unknown>).multi = "yes";
   assert.throws(() => parseFormDescription(JSON.stringify(malformedNested)), /nested.*multi/);
+});
+
+test("the annotated golden form keeps the reifiers, label, computation and class choices", async () => {
+  const annotated = await golden("annotated");
+  const at = (name: string) => fields(annotated).find((field) => field.label === name)!;
+  assert.equal(annotated.label, "Nora");
+  assert.equal(at("Salary").values[0].annotations?.length, 3);
+  assert.equal(at("Motto").values[0].term.direction, "ltr");
+  assert.equal(at("Initial").computed?.values[0].term.value, "N");
+  assert.equal(at("Pet").instantiable?.classes[0].label, "House cat");
+  assert.equal(editorKind(at("Pet").widget.editor), "iri-ref");
+});
+
+test("class creation respects the node kinds on link and nested editors", async () => {
+  const pet = fields(await golden("annotated")).find((field) => field.label === "Pet")!;
+  const withKind = (kind: string) => ({
+    ...pet, constraints: { ...pet.constraints, node_kind: ["http://www.w3.org/ns/shacl#" + kind] },
+  });
+  for (const editor of ["iri-ref", "nested"] as const) {
+    assert.equal(creationKind(pet, editor), "bnode");
+    assert.equal(creationKind(withKind("BlankNodeOrIRI"), editor), "bnode");
+    assert.equal(creationKind(withKind("IRI"), editor), "iri");
+    assert.equal(creationKind(withKind("Literal"), editor), undefined);
+    assert.equal(creationKind({ ...pet, editable: false }, editor), undefined);
+    assert.equal(creationKind({ ...pet, inverse: true }, editor), undefined);
+  }
+  assert.equal(creationKind({ ...pet, instantiable: undefined }, "iri-ref"), undefined);
+  assert.equal(creationKind(pet, "text"), undefined);
+  assert.equal(emptyTermFor(withKind("BlankNode")).kind, "bnode");
+  assert.equal(emptyTermFor(withKind("BlankNodeOrIRI")).kind, "iri");
 });

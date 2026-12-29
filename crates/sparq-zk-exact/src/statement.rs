@@ -88,7 +88,9 @@ pub const MAX_INPUTS: usize = 256;
 ///    zero, only with status checks.
 /// 8. `issuers`: `MAX_KEYS` authorization digests padded with zero.
 /// 9. `revealed`: one signed digest per slot, only for linkable suites.
-/// 10. `release`: query constants, then the decoded result padded with zero.
+/// 10. `release`: query constants, live count and zero-padded core rows.
+///     The profile and query in `binding` determine the split. Both endpoints
+///     derive these columns from the complete answer, also in `binding`.
 ///     Where each live row has its own released run of term identities, the
 ///     first word of a run holds its count or ordered step in two bits, then
 ///     one bit per column that is set for a released IRI. With more than one
@@ -485,6 +487,19 @@ impl Statement {
     /// The public inputs of the proof. See [`Inputs`] for the layout.
     pub fn public(&self) -> Vec<Fr> {
         self.inputs().instance()
+    }
+
+    /// The columns of the released words past the first `known` ones and of
+    /// the answer, or none if some words share one input.
+    pub fn result_columns(&self, known: usize) -> Option<Vec<usize>> {
+        let words = self.inputs().into_words().len();
+        if words > MAX_INPUTS {
+            return None;
+        }
+        // Column zero is the constant. The answer precedes the commitment.
+        let answer = words - 2;
+        let first = answer - self.release.words.len() + known;
+        Some((first..=answer).collect())
     }
 }
 

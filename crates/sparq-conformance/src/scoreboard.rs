@@ -148,8 +148,8 @@ pub struct Suite {
 /// constant — they cannot drift (retiring their textual floor-sync rows in
 /// `tests/scoreboard_floors.rs`; `ci.yml` greps the same `src/floors/<lane>.rs`).
 ///
-/// * JSON-LD toRdf 413 — `sparq-conformance` `src/floors/to_rdf.rs`
-///   `FLOOR = 413` (sq-oy1f.2; opt-in `jsonld-suite` feature).
+/// * JSON-LD toRdf 460 — `sparq-conformance` `src/floors/to_rdf.rs`
+///   `FLOOR = 460` (sq-oy1f.2; opt-in `jsonld-suite` feature).
 /// * JSON-LD fromRdf 52 — `sparq-conformance` `src/floors/from_rdf.rs`
 ///   `FLOOR = 52` (sq-oy1f.2; RAISED 51→52 by sq-oy1f.28 flipping the lane to the
 ///   native document-level `sparq_jsonld::from_rdf` oracle; opt-in `jsonld-suite`
@@ -666,20 +666,7 @@ pub const SUITES: &[Suite] = &[
         // registry and the runner's `assert!` read ONE number (no textual drift).
         ratchet_floor: crate::floors::to_rdf::FLOOR,
         floor_basis: "pass",
-        note: "JSON-LD 1.1 → RDF through the native sparq-jsonld processor; legacy 1.0-only entries retain the oxjsonld path; HTML and remote documents have separate ratchets",
-    },
-    Suite {
-        label: "W3C JSON-LD toRdf-ingest (Graph / oxjsonld)",
-        family: "W3C JSON-LD",
-        runner: Runner::FeatureGatedCrateTest {
-            krate: "sparq-conformance",
-            target: "jsonld_suite",
-            feature: "jsonld-suite",
-        },
-        ci_job: "jsonld-conformance",
-        ratchet_floor: crate::floors::to_rdf_ingest::FLOOR,
-        floor_basis: "pass",
-        note: "Separate non-EARL Graph ingest ratchet over all toRdf entries via parse_jsonld_dataset; oxjsonld, base only, rejection-only negatives; failure ceiling in floors::to_rdf_ingest",
+        note: "JSON-LD 1.1 → RDF through the native sparq-jsonld processor, which each entry's load into a sparq-core Graph must equal; HTML and remote documents have separate ratchets",
     },
     Suite {
         label: "W3C JSON-LD 1.1 fromRdf",

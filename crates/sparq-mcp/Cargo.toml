@@ -78,7 +78,7 @@ algebra-rewrite = ["sparq-engine/algebra-rewrite"]
 dp-planner = ["sparq-engine/dp-planner"]
 # sq-bvkn6: JSON-LD ingest for the Solid resource_put path. OFF by
 # default; forwarding sparq-core's opt-in parser keeps the lean MCP build free of
-# oxjsonld while allowing application/ld+json pod documents when requested.
+# it while allowing application/ld+json pod documents when requested.
 jsonld = ["sparq-core/jsonld"]
 # sq-jxjgr: the opt-in server-side natural-language tools. OFF by default —
 # it pulls in `sparq-nlq` (and through it the configurable LLM backends), so the default
@@ -158,7 +158,7 @@ sparq-solid = { path = "../sparq-solid", version = "0.1.10", optional = true }
 # engine rewrite seam, no rayon), so the default build never compiles it.
 sparq-text = { path = "../sparq-text", version = "0.1.10", optional = true, default-features = false }
 # sq-lsp7k.22: optional validator behind the `shacl` tool feature.
-sparq-shacl = { path = "../sparq-shacl", version = "0.1.10", optional = true }
+sparq-shacl = { path = "../sparq-shacl", features = ["query-budget"], version = "0.1.10", optional = true }
 # sq-lsp7k.1.6: headless FormDescription derivation behind the SAME `shacl`
 # feature (the `describe_form` tool). OPTIONAL — the default build never compiles it.
 sparq-forms = { path = "../sparq-forms", version = "0.1.10", optional = true }

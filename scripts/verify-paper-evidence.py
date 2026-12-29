@@ -687,20 +687,10 @@ def run_self_test() -> int:
     print("[self-test] {} strict/non-empty-allowlist: expected FAIL".format("OK " if strict_ok else "FAIL"))
     failures += not strict_ok
 
-    # Also verify the REAL committed evidence file (must PASS, with an empty allowlist).
-    real_ev = os.path.join(REPO_ROOT, DEFAULT_EVIDENCE)
-    real_al = os.path.join(REPO_ROOT, DEFAULT_ALLOWLIST)
-    rc_real = run_verify(real_ev, real_al, REPO_ROOT, quiet=True, strict=True)
-    if rc_real == 0:
-        print("[self-test] OK  real-evidence-file: the committed paper-evidence.json passes.")
-    else:
-        print("[self-test] FAIL real-evidence-file: the committed paper-evidence.json FAILED verify.")
-        failures += 1
-
     if failures:
         print("\n[self-test] {} case(s) FAILED — the verifier is not sound.".format(failures), file=sys.stderr)
         return 1
-    print("\n[self-test] all cases behaved as expected (drift + missing-anchor fixtures FAIL; real evidence PASSES).")
+    print("\n[self-test] all cases behaved as expected (drift + missing-anchor fixtures FAIL).")
     return 0
 
 

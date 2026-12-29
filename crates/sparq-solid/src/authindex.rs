@@ -1033,7 +1033,8 @@ fn parse_utc_instant(s: &str) -> Option<UtcInstant> {
         None => (s, None),
     };
     let (year, month, dom) = parse_ymd(date)?;
-    let epoch_day = days_from_civil(year, month, dom)?;
+    // An instant whose day number does not fit an i64 is rejected like any other bad date.
+    let epoch_day = i64::try_from(sparq_core::civil::days_from_civil(year, month, dom)).ok()?;
     let Some(rest) = rest else {
         return Some(UtcInstant { day: epoch_day, nanos_in_day: 0 });
     };
@@ -1045,7 +1046,7 @@ fn parse_utc_instant(s: &str) -> Option<UtcInstant> {
         + frac_nanos;
     let utc_nanos = local_nanos - (offset_min as i64) * 60_000_000_000;
     Some(UtcInstant {
-        day: epoch_day + utc_nanos.div_euclid(86_400_000_000_000),
+        day: epoch_day.checked_add(utc_nanos.div_euclid(86_400_000_000_000))?,
         nanos_in_day: utc_nanos.rem_euclid(86_400_000_000_000),
     })
 }
@@ -1141,18 +1142,6 @@ fn days_in_month(year: i64, month: u32) -> Option<u32> {
         2 => 28,
         _ => return None,
     })
-}
-
-/// Days since 1970-01-01 (Howard Hinnant's proleptic-Gregorian `days_from_civil`).
-#[cfg(any(not(feature = "odrl-bridge"), test))]
-fn days_from_civil(year: i64, month: u32, dom: u32) -> Option<i64> {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400; // [0, 399]
-    let m = month as i64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + dom as i64 - 1; // [0, 365]
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
-    Some(era * 146_097 + doe - 719_468)
 }
 
 #[cfg(test)]
@@ -1256,6 +1245,11 @@ mod window_tests {
         assert!(!window_admits(None, Some("not-a-date"), Some(T1)), "bad notAfter → deny");
         assert!(!window_admits(Some("garbage"), None, Some(T1)), "bad notBefore → deny");
         assert!(!window_admits(None, Some(T2), Some("???")), "bad clock → deny");
+        // The day number of these years does not fit an i64.
+        for far in ["30000000000000000-01-01", "-9223372036854775807-01-01T00:00:00Z"] {
+            assert!(!window_admits(Some(far), None, Some(T1)), "notBefore {far} → deny");
+            assert!(!window_admits(None, Some(far), Some(T1)), "notAfter {far} → deny");
+        }
     }
 
     /// sq-0q7n — the feature-off fallback comparator MUST agree with the
@@ -1270,6 +1264,8 @@ mod window_tests {
             ("2026-06-16T12:00:00Z", "2026-06-16T12:00:00Z"),      // equal
             ("2026-06-15T23:00:00-02:00", "2026-06-16T01:00:00Z"), // both 2026-06-16T01:00Z
             ("not-a-date", "2026-06-16T12:00:00Z"),                // None
+            ("30000000000000000-01-01T00:00:00Z", "2026-06-16T12:00:00Z"), // None
+            ("-9223372036854775807-01-01", "2026-06-16T12:00:00Z"), // None
         ] {
             assert_eq!(
                 super::cmp_datetime_instant_local(a, b),

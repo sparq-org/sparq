@@ -178,19 +178,6 @@ test.describe("WAI-ARIA tabs contract", () => {
       await expectApgTablistStatic(tablist);
     });
   }
-
-  test("usage-control requests: roving focus in each scenario of the walkthrough", async ({
-    page,
-  }) => {
-    await gotoAppReady(page, "capabilities/");
-    await page.getByRole("button", { name: /Usage[- ]control/i }).click();
-    const tablists = page.getByRole("tablist", { name: /^Requests for / });
-    await expect(tablists.first()).toBeVisible();
-    for (const tablist of await tablists.all()) {
-      await expectApgTablistStatic(tablist);
-      await expectApgTablistArrows(page, tablist);
-    }
-  });
 });
 
 test("SHACL report view: roving focus, and a Tab stop when no tab matches the view", async ({

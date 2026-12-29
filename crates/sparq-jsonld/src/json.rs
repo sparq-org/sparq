@@ -110,6 +110,37 @@ impl Json {
         }
     }
 
+    /// The number of values in this one plus the bytes of its keys and scalars.
+    pub(crate) fn size(&self) -> usize {
+        1 + match self {
+            Json::Str(s) | Json::Raw(s) => s.len(),
+            Json::Arr(items) => items.iter().map(Json::size).sum(),
+            Json::Obj(members) => members.iter().map(|(k, v)| k.len() + v.size()).sum(),
+        }
+    }
+
+    /// The bytes that a copy counts as in the work budget: its text, or more if most of the work
+    /// is in many tiny values.
+    pub(crate) fn copy_size(&self) -> usize {
+        self.size().max(self.held() / 8)
+    }
+
+    /// About how many bytes of memory this value takes.
+    pub(crate) fn held(&self) -> usize {
+        // The smallest allocation, besides the text or the items in it.
+        const ALLOCATION: usize = 32;
+        let text = |s: &str| ALLOCATION + s.len();
+        std::mem::size_of::<Json>()
+            + match self {
+                Json::Str(s) | Json::Raw(s) => text(s),
+                Json::Arr(items) => ALLOCATION + items.iter().map(Json::held).sum::<usize>(),
+                Json::Obj(members) => {
+                    let member = |(k, v): &(String, Json)| std::mem::size_of::<String>() + text(k) + v.held();
+                    ALLOCATION + members.iter().map(member).sum::<usize>()
+                }
+            }
+    }
+
     /// Borrows the inner string of a [`Json::Str`], or `None` for any other variant.
     pub fn as_str(&self) -> Option<&str> {
         match self {
@@ -299,6 +330,81 @@ impl NestingCheck {
     }
 }
 
+/// Parses the items of a top-level array one at a time, or those of the `@graph` array of an
+/// object that has just a `@context` before it.
+pub(crate) struct ArrayItems<'a> {
+    parser: Parser<'a>,
+    /// The last item has been parsed.
+    done: bool,
+    /// The `@context`, if the array is in an object.
+    pub(crate) context: Option<Json>,
+}
+
+impl<'a> ArrayItems<'a> {
+    /// `None` if `input` has another form, or is not valid JSON.
+    pub(crate) fn new(input: &'a str) -> Option<Self> {
+        let mut parser = Parser {
+            bytes: input.as_bytes(),
+            pos: 0,
+            depth: 1,
+        };
+        parser.skip_ws();
+        let mut context = None;
+        if parser.eat(b'{') {
+            parser.key("\"@context\"")?;
+            let start = parser.pos;
+            parser.skip_value()?;
+            let end = parser.pos;
+            parser.eat(b',').then_some(())?;
+            parser.key("\"@graph\"")?;
+            // Another member could change what the array means, so there must be none.
+            let graph = parser.pos;
+            parser.skip_value()?;
+            let ends = parser.eat(b'}') && parser.pos == parser.bytes.len();
+            if !ends || parser.bytes[graph] != b'[' {
+                return None;
+            }
+            parser.pos = start;
+            context = Some(parser.parse_value().ok()?);
+            parser.skip_ws();
+            if parser.pos != end {
+                return None;
+            }
+            parser.pos = graph;
+            // The array is in the object.
+            parser.depth = 2;
+        }
+        if !parser.eat(b'[') {
+            return None;
+        }
+        let done = parser.peek() == Some(b']');
+        Some(Self { parser, done, context })
+    }
+
+    /// The next item. `None` only once the whole text has turned out to be valid JSON.
+    pub(crate) fn next(&mut self) -> Result<Option<Json>, JsonParseError> {
+        let parser = &mut self.parser;
+        parser.skip_ws();
+        if self.done {
+            if parser.eat(b']') && parser.depth == 2 {
+                parser.eat(b'}');
+            }
+            return match parser.pos == parser.bytes.len() {
+                true => Ok(None),
+                false => Err(parser.error("trailing characters after JSON value")),
+            };
+        }
+        let item = parser.parse_value()?;
+        parser.skip_ws();
+        match parser.peek() {
+            Some(b',') => parser.pos += 1,
+            Some(b']') => self.done = true,
+            _ => return Err(parser.error("expected ',' or ']'")),
+        }
+        Ok(Some(item))
+    }
+}
+
 /// A minimal recursive-descent JSON parser over the input bytes.
 struct Parser<'a> {
     bytes: &'a [u8],
@@ -327,6 +433,56 @@ impl Parser<'_> {
 
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
+    }
+
+    /// Consumes `byte` and the whitespace after it, if it is next.
+    fn eat(&mut self, byte: u8) -> bool {
+        let found = self.peek() == Some(byte);
+        if found {
+            self.pos += 1;
+            self.skip_ws();
+        }
+        found
+    }
+
+    /// Consumes the member key `key`, given with its quotes, up to its value.
+    fn key(&mut self, key: &str) -> Option<()> {
+        self.bytes[self.pos..].starts_with(key.as_bytes()).then_some(())?;
+        self.pos += key.len();
+        self.skip_ws();
+        self.eat(b':').then_some(())
+    }
+
+    /// Moves past the next value and the whitespace after it. This only finds the end of a
+    /// valid value; what it accepts may not be one. `None` if the text ends first.
+    fn skip_value(&mut self) -> Option<()> {
+        let mut open = 0usize;
+        loop {
+            match self.peek()? {
+                b'"' => {
+                    self.pos += 1;
+                    while self.peek()? != b'"' {
+                        self.pos += 1 + usize::from(self.peek() == Some(b'\\'));
+                    }
+                }
+                b'{' | b'[' => open += 1,
+                b'}' | b']' => open = open.checked_sub(1)?,
+                b',' if open == 0 => return None,
+                _ if open == 0 => {
+                    // A number or literal; its last byte is consumed below.
+                    let more = |b: &u8| !matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r');
+                    while self.bytes.get(self.pos + 1).is_some_and(more) {
+                        self.pos += 1;
+                    }
+                }
+                _ => {}
+            }
+            self.pos += 1;
+            if open == 0 {
+                self.skip_ws();
+                return Some(());
+            }
+        }
     }
 
     fn parse_value(&mut self) -> Result<Json, JsonParseError> {
@@ -617,22 +773,25 @@ pub fn write_string(s: &str, out: &mut String) {
     let bytes = s.as_bytes();
     let mut start = 0;
     for (i, &b) in bytes.iter().enumerate() {
-        let esc = match b {
-            b'"' => "\\\"",
-            b'\\' => "\\\\",
-            b'\n' => "\\n",
-            b'\r' => "\\r",
-            b'\t' => "\\t",
-            0x08 => "\\b",
-            0x0C => "\\f",
-            b if b < 0x20 => "",
+        let short = match b {
+            b'"' | b'\\' => b,
+            b'\n' => b'n',
+            b'\r' => b'r',
+            b'\t' => b't',
+            0x08 => b'b',
+            0x0C => b'f',
+            b if b < 0x20 => 0,
             _ => continue,
         };
-        out.push_str(&s[start..i]);
-        if esc.is_empty() {
+        // Adjacent escapes have nothing between them to copy.
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        if short == 0 {
             let _ = write!(out, "\\u{:04x}", b);
         } else {
-            out.push_str(esc);
+            out.push('\\');
+            out.push(char::from(short));
         }
         start = i + 1;
     }
@@ -643,6 +802,36 @@ pub fn write_string(s: &str, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every Unicode scalar value, alone and between other text, escapes as RFC 8259 asks.
+    #[test]
+    fn write_string_escapes_every_scalar_value() {
+        let mut got = String::new();
+        for c in '\0'..=char::MAX {
+            let escaped = match c {
+                '"' => "\\\"".to_string(),
+                '\\' => "\\\\".to_string(),
+                '\u{08}' => "\\b".to_string(),
+                '\u{0C}' => "\\f".to_string(),
+                '\n' => "\\n".to_string(),
+                '\r' => "\\r".to_string(),
+                '\t' => "\\t".to_string(),
+                '\0'..='\u{1F}' => format!("\\u{:04x}", c as u32),
+                c => c.to_string(),
+            };
+            for (input, want) in [
+                (c.to_string(), format!("\"{escaped}\"")),
+                (
+                    format!("é{c}{c}\n名{c}"),
+                    format!("\"é{escaped}{escaped}\\n名{escaped}\""),
+                ),
+            ] {
+                got.clear();
+                write_string(&input, &mut got);
+                assert_eq!(got, want, "U+{:04X}", c as u32);
+            }
+        }
+    }
 
     fn nested_objects(depth: usize) -> String {
         format!("{}1{}", "{\"p\":".repeat(depth), "}".repeat(depth))

@@ -7139,6 +7139,7 @@ pub(crate) fn make_budget(config: &ServerConfig, apply_max_results: bool) -> Que
         max_bytes: config.max_query_bytes,
         temporal_year_range: None, // Native server retains the checked temporal range.
         strict_numeric_capacity: false, // Proof-only numeric capacity is opt-in.
+        canonical_answers: false,
         ebv_semantics: None, // Retain an announced version, otherwise REC 2013.
         cancel: None,
     }
@@ -7165,6 +7166,7 @@ fn update_budget(config: &ServerConfig) -> QueryBudget {
         max_bytes: config.max_query_bytes,
         temporal_year_range: None, // Native server retains the checked temporal range.
         strict_numeric_capacity: false, // Proof-only numeric capacity is opt-in.
+        canonical_answers: false,
         ebv_semantics: None, // Retain an announced version, otherwise REC 2013.
         cancel: None,
     }
@@ -9317,7 +9319,7 @@ fn rdf_format_for(content_type: &str) -> Option<BodyFormat> {
         "application/n-quads" => Some(BodyFormat::Core("nquads")),
         "application/trig" => Some(BodyFormat::Core("trig")),
         // sq-oy1f.1: JSON-LD request body, OPT-IN behind the `jsonld` feature (which
-        // turns on `sparq-core/jsonld`, the `oxjsonld` parser `Graph::load_str` dispatches the
+        // turns on `sparq-core/jsonld`, the JSON-LD parser `Graph::load_str` dispatches the
         // "jsonld" token to). Without the feature this arm is compiled out, so an
         // `application/ld+json` body is a plain `415` — byte-identical to before.
         #[cfg(feature = "jsonld")]

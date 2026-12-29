@@ -3,6 +3,7 @@
 
 mod admission;
 mod artifacts;
+pub mod joint;
 mod plan;
 mod prover;
 mod r1cs;
@@ -24,8 +25,8 @@ pub use witness::{Agreement, Evidence, Imported, Inputs};
 
 pub const METHOD: &str = "urn:sparq:vcq:method:exact-g16:v2";
 pub const LINKABLE_METHOD: &str = "urn:sparq:vcq:method:exact-g16-linkable:compact:v3";
-/// Request and statement profile for setup with direct public inputs.
-pub const PROFILE: &str = "algebra-bn254-v13";
+/// Request and statement profile for bounded release and public SELECT tails.
+pub const PROFILE: &str = "algebra-bn254-v14";
 pub type Digest = [u8; 32];
 
 // Compact JSON for exact carriers and statement inputs. RFC 8785 orders
@@ -91,11 +92,15 @@ pub enum Error {
     Proof,
     Commitment,
     Capacity,
+    /// The complete answer exceeds the request. Keep this local to the holder.
+    TooManyRows,
     Window,
     Refused,
     Replay,
     Store,
     Encoding,
+    /// Another computing party disagrees, sent bad data or went away.
+    Peer,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 impl From<ark_relations::gr1cs::SynthesisError> for Error {
