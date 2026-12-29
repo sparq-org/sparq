@@ -2753,19 +2753,20 @@ mod tests {
 
     #[cfg(feature = "id-filter-fastpath")]
     #[test]
-    fn filtered_triple_terms_use_dictionary_identity() {
+    fn filtered_triple_terms_compare_by_value() {
         for (object, equal) in [
-            ("1", true),
-            ("1.0", false),
-            ("2", false),
-            (r#""one""#, false),
+            ("1", Some(true)),
+            ("1.0", Some(true)),
+            ("2", Some(false)),
+            // Comparing a number with a string is an error for both operators.
+            (r#""one""#, None),
         ] {
             let g = Graph::load_str(
                 &format!("{PFX} ex:s ex:p <<( ex:x ex:r 1 )>> ; ex:q <<( ex:x ex:r {object} )>> ."),
                 "turtle",
             )
             .unwrap();
-            for (op, expected) in [("!=", !equal), ("=", equal)] {
+            for (op, expected) in [("!=", equal == Some(false)), ("=", equal == Some(true))] {
                 let body = format!("{{ ?s ex:p ?a ; ex:q ?b FILTER(?a {op} ?b) }}");
                 let q = format!("{PFX} SELECT ?s WHERE {body}");
                 let rows = assert_declines(&g, &q);
