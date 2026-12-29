@@ -558,19 +558,23 @@ fn index_jobs<T: Send>(jobs: impl ExactSizeIterator<Item = T>, visit: impl Fn(T)
 /// Miri rejects any program that spawns into a Rayon scope: under Tree Borrows a
 /// worker is still inside the call that took `&Scope` when the owner frees it
 /// (rayon-core 1.13.0, `ScopeBase::execute_job_closure`). There, share the queued
-/// jobs through `join` from a helper thread. The last one still runs on the caller.
+/// jobs through `join`. The last one still runs on the caller: a caller outside every
+/// pool hands the others to a helper thread. A caller inside one keeps them in its own
+/// pool, because `varying_bytes` compares worker indexes, which another pool repeats.
 #[cfg(all(feature = "parallel", miri))]
 fn index_jobs<T: Send>(jobs: impl ExactSizeIterator<Item = T>, visit: impl Fn(T) + Sync) {
     use rayon::prelude::*;
     let mut jobs: Vec<_> = jobs.collect();
     let Some(last) = jobs.pop() else { return };
-    let visit = &visit;
-    std::thread::scope(|scope| {
-        if !jobs.is_empty() {
-            scope.spawn(move || jobs.into_par_iter().with_max_len(1).for_each(visit));
-        }
-        visit(last);
-    });
+    let shared = || jobs.into_par_iter().with_max_len(1).for_each(&visit);
+    if rayon::current_thread_index().is_some() {
+        rayon::join(|| visit(last), shared);
+    } else {
+        std::thread::scope(|scope| {
+            scope.spawn(shared);
+            visit(last);
+        });
+    }
 }
 
 #[cfg(feature = "parallel")]
