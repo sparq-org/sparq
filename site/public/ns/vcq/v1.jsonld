@@ -152,6 +152,10 @@
       "@id": "vcq:signatureValue",
       "@type": "sec:multibase"
     },
+    "publicKey": {
+      "@id": "vcq:publicKey",
+      "@type": "sec:multibase"
+    },
     "result": {
       "@id": "vcq:result",
       "@type": "@json"
