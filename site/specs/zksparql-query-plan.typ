@@ -62,7 +62,7 @@ BCP 14 (#cite("RFC2119"), #cite("RFC8174")) applies to uppercase MUST.
   [Row bounds], [Optional array of one row capacity per node],
   [Profile], [Opening profile (Table 9), by default `solid`],
   [Checks], [Sum of holder binding 1, status 2, validity 4 and freshness 8],
-  [Suite], [`schnorr` (default) or `lms-poseidon2-merkle-2026`],
+  [Suite], [`schnorr` (default), `lms-poseidon2-merkle-2026` or `mldsa44-poseidon2-merkle-2026`],
   [Commitment], [SHA-256 (default) or Poseidon2],
 )
 
@@ -274,7 +274,12 @@ Other patterns are in #dfn[extended mode]. Rules for base mode also hold in oute
   [OrderBy], [An optional Slice of an optional Distinct of an optional Project of OrderBy gives one Ordered (@sec-plan-modifiers). Refuse with κ or g.],
   [BGP], [One Scan per triple in order, or XScan with κ, joined leftwards. An empty BGP gives Unit, or XUnit with κ.],
   [Join], [Lower the factors of nested Joins in order. Start from the factor with the widest schema and repeatedly join that which shares most variables with the result, the earliest on ties.],
-  [Union, Minus, Project, Distinct], [The inputs, then the operator.],
+  [Union, Project, Distinct], [The inputs, then the operator.],
+  [Minus], [Both inputs, then the first applicable case. Follow κ through GraphSeed nodes to the first other node o. N holds the variable selectors of these GraphSeed nodes.
+  - Without κ, Minus.
+  - XFilter(left, Not(SemiJoin(right))) without κ, if o surely binds a variable or both inputs surely bind the same variable of N.
+  - Minus, if o has no variables and no variable of N is in the schemas of both inputs.
+  - Otherwise refuse.],
   [LeftJoin], [@sec-plan-optional],
   [Extend, Filter], [@sec-plan-filter],
   [Graph], [@sec-plan-graph],
@@ -283,6 +288,12 @@ Other patterns are in #dfn[extended mode]. Rules for base mode also hold in oute
   [Values], [Values of at most r rows, with parameters by row, then Substitute with κ.],
   [Slice], [The input, an index for the offset, one for any length, then Slice. Refuse an offset or a length above 2³² − 1, also in Ordered.],
 )
+
+A node #dfn[surely binds] a variable of its schema in these cases.
+
+- It is a Scan, XScan, GraphScan, PathMatch, PathNegated or a Values whose rows all bind the variable.
+- It is a Graph with the variable as selector or a Capture whose parent surely binds the variable.
+- One input of a Join or XJoin, both inputs of a Union, the input of a Group with the variable as key, or the (left) input of a row operator, LeftJoin, Substitute, Ordered, Concat, Capture or Graph surely binds it.
 
 For ASK, omit the outermost Project if its input is a Path or a BGP with a blank node as
 subject or object. Lower such a BGP by these steps.
@@ -351,7 +362,7 @@ only IRIs, inverses and sequences. Its steps are its IRIs in traversal order.
 + Append Group. If there are neither keys nor outputs append Unit. Then append Concat per GROUP_CONCAT in order. Its operand is a variable and its default separator a space.
 
 A total has no value if its operand is unbound, an error or not numeric in some row, except that AVG is 0 if the operand is unbound or an error in every row.
-MIN has no value if there is no row or its operand is unbound or an error in some row. MAX ignores such rows and has no value if none remains. GROUP_CONCAT has no value if its operand is no string literal in some row.
+MIN has no value if there is no row or its operand is unbound or an error in some row. MAX ignores such rows and has no value if none remains. GROUP_CONCAT has no value if its operand is neither an `xsd:string` nor language-tagged in some row.
 Aggregates with an operand other than a variable are marked evaluated, and totals and extrema of a lexical group lexical.
 
 == Ordering and templates <sec-plan-modifiers>
@@ -382,11 +393,13 @@ Project to them. If the result had other variables and the template has no blank
 comparison keys of #cite("ZK-TERM-ENCODINGS"), with the extended profile of ENC-3 and the XSD timezone grammar. Table 8 compares different terms. Keyed evaluation is undefined in these cases.
 
 - An ordering (`<`, `<=`, `>` or `>=`) of two strings of key class `0x07`
-- An ordering with an operand that is an `xsd:dateTimeStamp` or an _opaque_ literal (key class `0x7F`, no float or double)
+- An ordering of two terms of which one is an `xsd:dateTimeStamp` or an _opaque_ literal (key class `0x7F`, no float or double)
 - `=` of two literals of which one is an `xsd:dateTimeStamp` or opaque, unless both are the same `xsd:dateTimeStamp` term
 - The effective boolean value of an opaque literal
 - An exact tree with a float, a double, an opaque literal or a value v for which |v|·10¹⁸ is no integer below 2¹²⁵
 
+An undefined operand makes its expression undefined, even beside an error or an operand that decides the result, unless IF or COALESCE does not reach it.
+IN with an empty list is false, also for an error on the left.
 Effective boolean values follow #cite("SPARQL12-QUERY") §17.2.3, with an error for invalid literals and language-tagged strings.
 The second and third case do not apply to a comparison with an exact tree.
 Dates and dateTimes compare by exact instant, those without a timezone as UTC.
@@ -397,7 +410,7 @@ Dates and dateTimes compare by exact instant, those without a timezone as UTC.
   table.header([*Terms*], [*`=`*], [*Order*]),
   [An operand that is no literal], [false], [error],
   [Two numbers, two `xsd:boolean`, two dates, two dateTimes], [By value after the numeric promotion of SPARQL, `NaN` false], [As for `=`],
-  [An `xsd:string` with U+0000, U+FFFE or U+FFFF and another literal], [error], [error],
+  [An invalid `xsd:string` (with U+0000, U+FFFE or U+FFFF) and another literal], [error], [error],
   [Two `xsd:string`], [false], [By code point],
   [A literal of key class `0x00` without language tag and another literal], [error], [error],
   [Others], [false], [error],
@@ -426,10 +439,10 @@ Integer and decimal arithmetic is exact, but quotients are rounded to 18 fractio
 Numbers from arithmetic, numeric and date functions, STRLEN, totals and casts and booleans from casts are canonical, even if the type stays. Unary `+` returns its operand.
 Use no extension of SPARQL §17.6, with these choices.
 
-- Comparisons follow Table 8, also for `xsd:dateTimeStamp` as a dateTime. IN with an empty list is always false.
+- Comparisons follow Table 8, also for `xsd:dateTimeStamp` as a dateTime. IN with an empty list is false as in #rref("PLAN-23").
 - IRI of a relative reference without a base IRI, STRDT with `rdf:langString` or `rdf:dirLangString` and REPLACE with a pattern that matches the empty string are errors.
 - Codes 40–48 use the value (`24:00:00` is midnight of the next day) and give an error for `xsd:dateTimeStamp`. TZ and the cast to `xsd:dateTime` keep the lexical form.
-- Casts have the sources of SPARQL §17.5. A cast of any other term, such as an `xsd:date` or a language-tagged string, and of an invalid literal is an error. The cast to `xsd:string` follows #cite("XPATH-FUNCTIONS-31") §19.1.1 from the value, with the digits of the canonical form for floats and doubles.
+- Casts have the sources of SPARQL §17.5, and the cast to `xsd:string` also those of Definition 2 of #cite("ZKSPARQL-ANSWERS"), for which it returns the lexical form. A cast of any other term and of an invalid literal of a datatype in §17.5 is an error. From the sources of §17.5, the cast to `xsd:string` follows #cite("XPATH-FUNCTIONS-31") §19.1.1 from the value, with the digits of the canonical form for floats and doubles.
 - Functions on strings and GROUP_CONCAT take the lexical form of any `xsd:string`, also of an invalid one.
 - From the exact value of an `xsd:float` or `xsd:double`, the cast to `xsd:decimal` gives the closest decimal of at most 18 fractional digits, on ties the one closer to zero, and the cast to `xsd:integer` discards the fraction. The cast of an `xsd:double` to `xsd:float` follows Definition 2 of #cite("ZKSPARQL-ANSWERS").
 
@@ -615,13 +628,18 @@ _Read widths_ raise datatype to 64 and language to 16. Refuse a width above 8192
 Refuse a lexical operand, sort key or order key (@sec-plan-release) that can hold the name of a credential or issuer graph. Sources of such names are a selector variable, except of a Graph with g = C, a PathReach of `*` or `?` over g = C without seed and origins and, if the predicate can be `vcq:verifiedIssuer`, the subject of an XScan or PathNegated with g = C or of a GraphScan with a variable or `vcq:verifiedIssuers` as selector. A variable that Compute binds counts as holding such a name if any variable of its expression can.
 Refuse a constant wider than (256, 256, 128) that can reach a read site with column 2³² − 1 (#rref("PLAN-45")).
 
-#rid("PLAN-41") The planner MUST append to the folded list, in ascending order, each other term parameter
+#rid("PLAN-41") The planner MUST append to the folded list, in ascending order, each other term parameter that is a _marked constant_ or satisfies all three conditions.
 
-- of Values, Extend, a seed of `*` or `?` or a Compute Term or branch,
-- wider than (65, 41, 1), or than (65, 53, 16) for a lone Compute Term of class byte 6, and
-- whose value can reach an operand that a later node reads.
+- It belongs to Values, Extend, a seed of `*` or `?` or a Compute Term or branch.
+- It is wider than (65, 41, 1), or than (65, 53, 16) for a lone Compute Term of class byte 6.
+- Its value can reach an operand that a later node reads.
 
 Values pass through each aggregate to its output. If a needed column is in the schema of a node but in that of none of its inputs, and the node does not bind it, all columns of the inputs count. An operand variable outside the input of the reading node reads nothing. Comparisons, connectives, IN, isNUMERIC, conditions, totals, extrema and lexical operations read their operands, unlike Ordered, Concat and Membership.
+
+The condition of a Filter or LeftJoin #dfn[hides errors], and so do the operands of an And or Or that hides them. No other expression does. A constant read through IF or COALESCE is read as their result is. A #dfn[marked constant] is one of these.
+
+- An invalid `xsd:string` or valid `xsd:dateTimeStamp` that is an operand of a comparison or IN. Operands of an ordering with an exact tree are exempt. Where the comparison or IN hides errors, operands of `=` with an exact tree are also exempt, and so is an invalid `xsd:string` that is an operand of `=` or IN directly, without IF or COALESCE.
+- An invalid `xsd:string` read as an effective boolean value.
 
 = Release record <sec-plan-release>
 

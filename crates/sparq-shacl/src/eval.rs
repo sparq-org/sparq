@@ -1438,7 +1438,7 @@ impl<'a> Validator<'a> {
     /// value at a time, except `sh:hasValue`.
     fn violates_a_value_check(&mut self, sid: usize, focus: &Term) -> bool {
         let shapes: &'a ShapesModel = self.shapes;
-        let Some((fid, mut values)) = self.value_nodes(sid, focus, None) else {
+        let Some((fid, mut values)) = self.value_nodes(sid, focus, None, 0) else {
             return false;
         };
         let mut single = values.split();

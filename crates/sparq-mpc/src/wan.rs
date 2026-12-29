@@ -283,7 +283,16 @@ fn disclosure_cost(
 
 /// The modelled time of `cost` on `network`. See the module docs for what it leaves out.
 pub fn network_time(cost: &CommCounter, network: &NetemProfile) -> Result<Duration, MpcError> {
-    let latency = u128::from(cost.total_rounds()?) * u128::from(network.delay_ms) * 1_000_000;
+    network_time_for_rounds(cost, cost.total_rounds()?, network)
+}
+
+/// [`network_time`] with a given number of rounds.
+pub(crate) fn network_time_for_rounds(
+    cost: &CommCounter,
+    rounds: u64,
+    network: &NetemProfile,
+) -> Result<Duration, MpcError> {
+    let latency = u128::from(rounds) * u128::from(network.delay_ms) * 1_000_000;
     let bits = u128::from(cost.bytes_per_party()?) * 8;
     // One kbit/s is one bit per millisecond.
     let sending = (bits * 1_000_000)

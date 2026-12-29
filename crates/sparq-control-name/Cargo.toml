@@ -1,0 +1,11 @@
+[package]
+name = "sparq-control-name"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Shared rule for which resource names are access-control documents"
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+homepage.workspace = true
+publish = false
+readme = "README.md"

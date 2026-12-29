@@ -5,8 +5,9 @@ review has been done, and the crate's security tier does not change (sq-qhy4).
 
 ## Why a second engine
 
-The Shamir engine (`shared_table`, `oblivious_join`) runs all parties in one process with a trusted
-dealer. It holds each key bit as its own field element, and it sorts with a comparison network. That
+The Shamir engine (`shared_table`, `oblivious_join`) runs all parties in one process, by default with
+a trusted dealer. Some of its entry points can use joint randomness of the parties instead
+(`coin_toss`). It holds each key bit as its own field element, and it sorts with a comparison network. That
 makes it a good reference for any number of parties. It is not a way to run a query between machines,
 or on large tables.
 
