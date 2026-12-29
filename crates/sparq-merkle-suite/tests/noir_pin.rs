@@ -17,6 +17,45 @@ fn content_domain_matches_the_shared_noir_digest() {
     assert!(!SOURCE.contains("CONTENT_DOMAIN"));
 }
 
+/// The issuer signature relation keeps its curve constants beside their use.
+#[test]
+fn signature_constants_equal_the_curve_and_the_signer() {
+    use ark_ec::{twisted_edwards::TECurveConfig, CurveConfig};
+    use ark_ed_on_bn254::EdwardsConfig as Curve;
+    use ark_ff::{Field, PrimeField};
+    let source = include_str!("../../../zk/noir-query/core/src/suite_signature.nr");
+    let actual: BTreeMap<_, _> = source
+        .lines()
+        .filter_map(|line| line.strip_prefix("global ")?.split_once(": Field = "))
+        .map(|(name, value)| {
+            let value = value.trim_end_matches(';');
+            let value = if value.starts_with("0x") {
+                field_from_hex_str_strict(value).unwrap()
+            } else {
+                value.parse().unwrap()
+            };
+            (name, value)
+        })
+        .collect();
+    type Scalar = <Curve as CurveConfig>::ScalarField;
+    let embed = |n: <Scalar as PrimeField>::BigInt| Fr::from_bigint(n).unwrap();
+    let eighth = Scalar::from(8u64).inverse().unwrap();
+    let expected = BTreeMap::from([
+        ("D", Curve::COEFF_D),
+        ("ORDER", embed(Scalar::MODULUS)),
+        ("EIGHTH", embed(eighth.into_bigint())),
+        (
+            "COMMITMENT_DOMAIN",
+            Fr::from(u64::from_be_bytes(*b"ZKSIG_C1")),
+        ),
+    ]);
+    assert_eq!(actual, expected);
+}
+
+/// Files whose globals are pinned above, or are table states and values derived
+/// in Noir, instead of constants shared with the holder.
+const WITH_OWN_GLOBALS: [&str; 3] = ["suite_signature.nr", "term_image.nr", "term_number.nr"];
+
 const SOURCE: &str = include_str!("../../../zk/noir-query/core/src/suite_constants.nr");
 #[test]
 fn every_noir_constant_equals_its_rust_source() {
@@ -29,6 +68,7 @@ fn every_noir_constant_equals_its_rust_source() {
         if path.extension().is_some_and(|e| e == "nr")
             && (name.starts_with("suite") || name.starts_with("term"))
             && name != "suite_constants.nr"
+            && !WITH_OWN_GLOBALS.contains(&&*name)
         {
             let source = std::fs::read_to_string(&path).unwrap();
             assert!(

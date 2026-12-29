@@ -3397,7 +3397,7 @@
                 "<urn:d>",
                 "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                 "\"0.10000000149011612\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
-                "\"0.10000000149011612\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"0.1\"^^<http://www.w3.org/2001/XMLSchema#float>",
                 "\"0.10000000149011612\"^^<http://www.w3.org/2001/XMLSchema#double>",
                 "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
                 "\"0.1\""
@@ -3406,8 +3406,8 @@
                 "<urn:a>",
                 null,
                 null,
-                "\"inf\"^^<http://www.w3.org/2001/XMLSchema#float>",
-                "\"inf\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"INF\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"INF\"^^<http://www.w3.org/2001/XMLSchema#double>",
                 "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
                 "\"INF\""
               ],

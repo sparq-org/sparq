@@ -34,6 +34,8 @@ getrandom_legacy = { package = "getrandom", version = "0.2", features = ["js"] }
 getrandom_current = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 
 [dev-dependencies]
+ark-ec = { version = "0.6", default-features = false }
+ark-ed-on-bn254 = { version = "0.6", default-features = false }
 oxttl.workspace = true
 sparq-core = { path = "../sparq-core" }
 sparq-engine = { path = "../sparq-engine" }

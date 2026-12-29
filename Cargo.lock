@@ -5865,6 +5865,8 @@ dependencies = [
 name = "sparq-merkle-suite"
 version = "0.1.10"
 dependencies = [
+ "ark-ec",
+ "ark-ed-on-bn254",
  "ark-ff",
  "ed25519-dalek",
  "getrandom 0.2.17",
