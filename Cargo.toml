@@ -157,11 +157,38 @@ percent-encoding = "2.3"
 # sparq-vectors' accuracy gate (HNSW recall@10 vs brute force on 50k vectors) runs as
 # an ordinary `cargo test`, but HNSW construction at opt-level 0 is minutes-slow. These
 # overrides optimise ONLY the vector crates in dev builds (integration tests link the
-# dev-profile lib); every other crate's dev build is untouched.
+# dev-profile lib).
 [profile.dev.package.sparq-vectors]
 opt-level = 2
 [profile.dev.package.instant-distance]
 opt-level = 3
+
+# Nextest runs each exact proof test in a fresh process, so tests repeat key
+# setup. Optimise the prover and its arithmetic and constraint code while
+# keeping debug assertions and overflow checks enabled.
+[profile.dev.package.sparq-zk-exact]
+opt-level = 3
+[profile.dev.package.ark-bn254]
+opt-level = 3
+[profile.dev.package.ark-ed-on-bn254]
+opt-level = 3
+[profile.dev.package.ark-ec]
+opt-level = 3
+[profile.dev.package.ark-ff]
+opt-level = 3
+[profile.dev.package.ark-groth16]
+opt-level = 3
+[profile.dev.package.ark-poly]
+opt-level = 3
+[profile.dev.package.ark-r1cs-std]
+opt-level = 3
+[profile.dev.package.ark-relations]
+opt-level = 3
+
+# The exact suite parses expressions at its nesting limit. Unoptimised
+# recursive parser frames overflow the default Rust test thread stack.
+[profile.dev.package.sparq-spargebra]
+opt-level = 2
 
 [profile.release]
 opt-level = 3

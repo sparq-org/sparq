@@ -1,0 +1,148 @@
+name: zk-exact-engine
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "crates/sparq-zk-exact/**"
+      - "crates/sparq-core/**"
+      - "crates/sparq-engine/**"
+      - "crates/sparq-substrate/**"
+      - "crates/sparq-merkle-suite/**"
+      - "crates/sparq-canon/**"
+      - "crates/sparq-zk/**"
+      - "vendor/spargebra/**"
+      - "vendor/spargebra-shim/**"
+      # The JSON exchange and routing examples build the answers adapter.
+      - "crates/sparq-jsonld/**"
+      - "crates/sparq-query-protocol/**"
+      - "crates/sparq-vc/**"
+      - "crates/sparq-zk-compose/**"
+      - "crates/sparq-zk-query/**"
+      - "crates/sparq-zkrdf/**"
+      - "zk/sparql-evaluator/model/**"
+      - "proof-methods/answers/**"
+      - "proof-methods/disclosed/**"
+      - "proof-methods/tee/**"
+      - "proof-methods/Cargo.toml"
+      - "proof-methods/Cargo.lock"
+      - "proof-methods/bench-routing.sh"
+      - "proof-methods/check_routing.py"
+      - "proof-methods/routing-fixtures.json"
+      - "proof-methods/routing_output.rs"
+      - "scripts/check-exact-tests.py"
+      - "scripts/tests/test_exact_json.sh"
+      - "scripts/tests/test_exact_blinding.py"
+      - "scripts/tests/test_bench_routing.py"
+      - "scripts/tests/test_exact_routing.sh"
+      - ".cargo/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/zk-exact-engine.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zk-exact-engine-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-5' || format('{0}-portable', github.run_id) }}
+      queue: max
+    timeout-minutes: 60
+    env:
+      RAYON_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run the portable suite with debug assertions
+        shell: bash
+        run: |
+          set -o pipefail
+          SPARQ_EXPECT_EXACT_PROVER=portable cargo test --locked -p sparq-zk-exact -- \
+            --test-threads=2 --format pretty --color never | python3 scripts/check-exact-tests.py native
+      - name: Exchange proofs between default and insertion-ordered JSON builds
+        run: bash scripts/tests/test_exact_json.sh
+
+  arkworks:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-7' || format('{0}-arkworks', github.run_id) }}
+      queue: max
+    timeout-minutes: 60
+    env:
+      RAYON_NUM_THREADS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run the Arkworks suite
+        shell: bash
+        run: |
+          set -o pipefail
+          SPARQ_EXPECT_EXACT_PROVER=arkworks cargo test --locked -p sparq-zk-exact --release --no-default-features -- \
+            --test-threads=2 --format pretty --color never | python3 scripts/check-exact-tests.py native
+      - name: Recompute the blinding vector
+        run: python3 scripts/tests/test_exact_blinding.py
+      - name: Check routing and binary identity
+        run: python3 scripts/tests/test_bench_routing.py
+      # proof-methods.yml exercises the portable backend.
+      - name: Check the answers adapter and its nested exact draft
+        env:
+          EXPECTED: arkworks
+        run: bash scripts/tests/test_exact_routing.sh --no-default-features
+
+  compact:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-6' || format('{0}-compact', github.run_id) }}
+      queue: max
+    timeout-minutes: 30
+    env:
+      RAYON_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Both filters use the same test binary. Check each result separately.
+      - name: Check the canonical predicate scan with the compact index
+        shell: bash
+        run: |
+          set -o pipefail
+          SPARQ_EXPECT_COMPACT=1 cargo test --locked -p sparq-zk-exact --lib \
+            --features sparq-core/compact-index --features serde_json/preserve_order -- \
+            tests::bags::windows::canonical:: tests::bags::windows::extrema::construct_cut \
+            tests::bags::windows::aggregates::sum_and_avg_follow_the_engines_missing_variable_rule \
+            plan::bounds::a_missing_domain_cannot_establish_tie_order \
+            --test-threads=2 --format pretty --color never | python3 scripts/check-exact-tests.py compact
+      - name: Check insertion-ordered JSON
+        shell: bash
+        run: |
+          set -o pipefail
+          SPARQ_EXPECT_ORDERED_JSON=1 cargo test --locked -p sparq-zk-exact --lib \
+            --features sparq-core/compact-index --features serde_json/preserve_order -- \
+            canonical_json_ profile_screen_precedes_setup \
+            --test-threads=2 --format pretty --color never | python3 scripts/check-exact-tests.py ordered-json

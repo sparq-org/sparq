@@ -284,6 +284,10 @@ merging: `gui`, the rest of `js`, `python`, the site suites, `windows-store`, `l
 and native-composition lanes, the deploy lints and the proving jobs. None of them is required,
 so none can shadow `ci-fast`.
 
+When a pull request changes `sparq-zk-exact`, `ci-fast` runs its default tests through nextest.
+On relevant pushes to `main` or manual dispatch, [`zk-exact-engine`](../.github/workflows/zk-exact-engine.yml)
+runs both prover suites and checks the compact index, JSON ordering and answers adapter.
+
 **Runner lanes.** A push to `main` starts many jobs at once, and GitHub gives runners to the
 oldest job first. So that a new pull request does not wait behind them, each of those jobs
 waits its turn in one of a fixed set of lanes: a job-level concurrency group

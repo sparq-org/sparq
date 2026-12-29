@@ -93,6 +93,7 @@ WORKFLOWS = ROOT / ".github/workflows"
 SUITES = (
     "ci-main.yml",
     "zk-toolchain.yml",
+    "zk-exact-engine.yml",
     "zk-exact-evaluator.yml",
     "zk-native-composition.yml",
     "proof-methods.yml",

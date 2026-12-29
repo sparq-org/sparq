@@ -271,6 +271,10 @@
     "sparq-zk-compose": {
       "floor": 85
     },
+    "sparq-zk-exact": {
+      "floor": 0,
+      "note": "The exact proof suites run in zk-exact-engine and the default tests also run in ci-fast on crate changes. The shared coverage shards do not repeat the proof suites serially. The test count and required test names are checked separately."
+    },
     "sparq-zk-query": {
       "floor": 84
     },

@@ -67,6 +67,7 @@ MOVED_TO_MAIN = (
     # backings and the slow list. ci-fast.yml keeps the pull-request and merge-queue legs
     # and is ONE job, so neither file can produce a skippable `ci-fast` check-run.
     "ci-main.yml",
+    "zk-exact-engine.yml",
     "gui.yml", "python.yml", "site-e2e.yml",
     "site-e2e-hero.yml", "site-visual.yml", "windows-store.yml", "lws-conformance.yml",
     "vectors-aarch64.yml", "xpath-differential.yml", "notation3tests.yml", "docs.yml",
