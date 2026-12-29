@@ -40,10 +40,8 @@ fn scan_hints_preserve_physical_padding_and_first_matching_sources() {
     later[0].key[31] = 42;
     let a = quad(&iri("urn:a"), &iri("urn:p"), &iri("urn:o"));
     let data = vec![
-        CredentialCells {
-            quads: vec![b, later],
-        },
-        CredentialCells { quads: vec![a] },
+        CredentialCells::supplied(vec![b, later]),
+        CredentialCells::supplied(vec![a]),
     ];
     let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
     let input = prover_toml(&plan, &data, &FixtureEncoder, &trace, [7; 32], [3; 32]).unwrap();
@@ -74,13 +72,11 @@ fn scan_hints_check_constants_and_repeated_variables() {
     let plan = lower("ASK {<urn:a> ?x ?x}", B).unwrap();
     let mut matching = quad(&iri("urn:a"), &iri("urn:p"), &iri("urn:p"));
     matching[1].key[31] = 42;
-    let data = vec![CredentialCells {
-        quads: vec![
-            quad(&iri("urn:b"), &iri("urn:p"), &iri("urn:p")),
-            quad(&iri("urn:a"), &iri("urn:p"), &iri("urn:b")),
-            matching,
-        ],
-    }];
+    let data = vec![CredentialCells::supplied(vec![
+        quad(&iri("urn:b"), &iri("urn:p"), &iri("urn:p")),
+        quad(&iri("urn:a"), &iri("urn:p"), &iri("urn:b")),
+        matching,
+    ])];
     let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
     assert_eq!(trace.tables[0].rows, vec![vec![matching[1]]]);
     let input = prover_toml(&plan, &data, &FixtureEncoder, &trace, [7; 32], [3; 32]).unwrap();

@@ -47,6 +47,20 @@ test('issuance requires the complete proof configuration', () => {
     assert.throws(() => issueWith({ proofConfigNQuads: changed }), /configuration/);
   }
 });
+test('the complete configuration selects indexed issuance for both issuer APIs', () => {
+  const graphNQuads = canonicalGraph('<urn:a> <urn:p> <urn:b> .\n');
+  const suite = 'schnorr-poseidon2-merkle-pos-2026';
+  const status = proofConfiguration('urn:method', '2026-11-13T00:00:00Z', suite);
+  const seeded = { issuer: testIssuerKeygen(vector.issuerSeedHex), seedHex: vector.seedHex };
+  const production = { issuer: issuerKeygen() };
+  for (const [sign, input] of [[issue, production], [testIssue, seeded]]) {
+    const signed = sign({ ...input, graphNQuads, status });
+    assert.ok(signed.proofConfigNQuads.includes(suite));
+    assert.throws(() => sign({ ...input, graphNQuads }), /proof configuration/);
+    const short = { proofConfigNQuads: status.proofConfigNQuads.split('\n').filter(line => line.includes('#cryptosuite>')).join('') + '\n' };
+    assert.throws(() => sign({ ...input, graphNQuads, status: short }), /configuration/);
+  }
+});
 test('stored request derives its plan and refuses uncatalogued plans and unsupported policies', () => {
   const r = fixture.request;
   assert.deepEqual(request({ query: r.query, policy: r.policy, nonce: r.nonce }), r);

@@ -65,6 +65,15 @@ pub(crate) fn check_configuration(
         }
     }
     let method = method.ok_or(Error("configuration verification method"))?;
+    if suite == crate::indexed::NAME
+        && created.as_ref().is_some_and(|literal| {
+            literal.datatype() != xsd::DATE_TIME
+                || crate::keys::current_timezone_comparison_key(literal)[0]
+                    != crate::key_class::DATE_TIME
+        })
+    {
+        return Err(Error("indexed creation time"));
+    }
     if created.as_ref().is_some_and(|literal: &Literal| {
         literal.datatype() != xsd::DATE_TIME || !crate::keys::is_date_time_stamp(literal.value())
     }) {
