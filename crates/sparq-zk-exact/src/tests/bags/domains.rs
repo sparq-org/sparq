@@ -1646,10 +1646,24 @@ fn comparison_cost_covers_nested_execution_and_key_words() {
         s.first_failure.as_deref(),
         Some("comparison literal text bytes 13 > 12")
     );
-    let n = |q: &str| Plan::explain(&format!("{PREFIX}{q}"), 4, 64, columns::NUMERIC_SCHEMA);
+    let slots = |q: &str, n| Plan::explain(&format!("{PREFIX}{q}"), n, 64, columns::NUMERIC_SCHEMA);
+    let n = |q: &str| slots(q, 4);
+    // One credential has one pair of rows and orders a subject by signed words.
+    let r = slots("SELECT ?v { ?s :amount ?v } ORDER BY ?s", 1);
+    assert_eq!(r.first_failure, None);
+    assert_eq!(r.comparison_bits, columns::table::IRI_WORDS * 247);
+    let r = slots(
+        "CONSTRUCT { ?s :amount ?v } WHERE { ?s :amount ?v } LIMIT 1",
+        1,
+    );
+    assert_eq!(
+        r.comparison_bits,
+        2 * (columns::table::QUANTITY_WORDS + columns::table::IRI_WORDS) * 250 + 3 * 2
+    );
     let r = n("SELECT ?v { ?s :amount ?v } ORDER BY ?s");
     assert_eq!(r.first_failure, None);
-    assert_eq!(r.comparison_bits, 28 * columns::table::IRI_WORDS * 247);
+    // Several credentials order a subject by its term, in one word.
+    assert_eq!(r.comparison_bits, 28 * 247);
     let r = n("CONSTRUCT { ?s :amount ?v } WHERE { ?s :amount ?v } LIMIT 1");
     assert_eq!(
         r.first_failure.as_deref(),
@@ -1658,7 +1672,7 @@ fn comparison_cost_covers_nested_execution_and_key_words() {
     // After the cut, graph DISTINCT compares all three RDF positions.
     assert_eq!(
         r.comparison_bits,
-        8 * (columns::table::QUANTITY_WORDS + columns::table::IRI_WORDS) * 250 + 28 * 3 * 2
+        8 * (columns::table::QUANTITY_WORDS + columns::table::IRI_WORDS + 2) * 250 + 28 * 3 * 2
     );
     let r = n("SELECT ?v { GRAPH ?g { SELECT ?v { ?s :amount ?v } ORDER BY ?v LIMIT 1 } }");
     assert_eq!(
@@ -1732,14 +1746,21 @@ fn construct_cuts_charge_the_final_template_once() {
         let query = format!(
             "{PREFIX}CONSTRUCT {{ {template} }} WHERE {{ ?s :amount ?v }} ORDER BY ?v LIMIT 2"
         );
-        let report = Plan::explain(&query, 4, 64, columns::NUMERIC_SCHEMA);
-        assert_eq!(report.first_failure, None);
-        let ranks = 28 * (247 + (columns::table::QUANTITY_WORDS + columns::table::IRI_WORDS) * 250);
-        let rows = 8 * triples;
-        assert_eq!(
-            report.comparison_bits,
-            ranks + rows * (rows - 1) / 2 * 3 * 2
-        );
+        // A tie costs the signed words of both terms, and with several
+        // credentials the identity of each. The page of one credential holds
+        // every row, so nothing is cut and only the sort key is compared.
+        let quad = columns::table::QUANTITY_WORDS + columns::table::IRI_WORDS + 2;
+        for (slots, words) in [(1, 0), (4, quad)] {
+            let report = Plan::explain(&query, slots, 64, columns::NUMERIC_SCHEMA);
+            assert_eq!(report.first_failure, None);
+            let solutions = 2 * slots as usize;
+            let ranks = solutions * (solutions - 1) / 2 * (247 + words * 250);
+            let rows = solutions * triples;
+            assert_eq!(
+                report.comparison_bits,
+                ranks + rows * (rows - 1) / 2 * 3 * 2
+            );
+        }
     }
 }
 

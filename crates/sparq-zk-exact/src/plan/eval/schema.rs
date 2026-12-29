@@ -8,14 +8,18 @@
 //!
 //! A cut compares rows of several issuers, so its order must follow from the
 //! terms. `order::key` ties the identity of a sorted short string to its value
-//! and keeps every value in the range of its kind. The numeric profile also
-//! signs separate sort words for quantities and subjects. There one issuer
+//! and keeps every value in the interval of its family, and strings and
+//! booleans in the range of their values. The numeric profile also signs separate sort words for quantities and subjects. There one issuer
 //! states that different terms have different words in the right order. With
 //! several credentials these words only choose among rows with equal keys, and
 //! the identities decide what they leave open.
 //!
 //! A string whose digits are not canonical can still lie between two real
-//! ones. A real neighbor would remove the same rows of the other issuers.
+//! ones, where a real neighbor would remove the same rows of other issuers. Or
+//! it lies after the last real one, twelve bytes of the highest character, and
+//! can then also remove a row with that string. The intervals of numbers, dates
+//! and times also reach past their first and last values. A word out there can
+//! only take the place of a row with the first or last value.
 use super::*;
 use ark_ff::Field;
 use sparq_merkle_suite::columns::{DATE as BIRTH, SCHEMA};

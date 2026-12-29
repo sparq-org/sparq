@@ -12,11 +12,14 @@ pub(crate) fn small_lt(x: &Wire, y: &Wire) -> Result<Bit> {
 // An injective interval per ordered family. Reversible IRI encodings
 // preserve byte order. Numeric promotion and error/unbound precede sorting.
 // `id` is the encoded identity of the cell if it is a string. With several
-// credentials every signed word must also stay in the interval of its family.
+// credentials every signed word must also stay in the interval of its family,
+// and strings and booleans in the range of their values.
 fn key(x: &Cell, id: &Wire, live: &Bit, scope: &Wire, several: bool) -> Result<Wire> {
     let iri = x.is(IRI)?;
     let blank = x.is(BLANK)?;
     let string = x.is(STRING)?;
+    let tagged = x.short_language()?;
+    let text = &string | &tagged;
     let mut family = Wire::from(blank.clone()) + Wire::from(iri.clone()) * Fr::from(2);
     let mut payload = iri.select(&(&x.id - scope - iri_base()), &constant(0))?;
     let mut ok = !x.bound()? | blank | &iri;
@@ -26,7 +29,7 @@ fn key(x: &Cell, id: &Wire, live: &Bit, scope: &Wire, several: bool) -> Result<W
         x.is(DATETIME)? | x.is(LOCAL_TIME)?,
         x.is(DATE)?,
         string.clone(),
-        x.short_language()?,
+        tagged,
     ]
     .into_iter()
     .enumerate()
@@ -36,7 +39,7 @@ fn key(x: &Cell, id: &Wire, live: &Bit, scope: &Wire, several: bool) -> Result<W
         ok |= mode;
     }
     // A string has no sign. Nothing comes before the empty one.
-    payload -= Wire::from(string.clone()) * Fr::from(OFFSET);
+    payload -= Wire::from(text.clone()) * Fr::from(OFFSET);
     // Reserve the low bit for zone presence. Adjacent instants must be
     // distinct even when only the earlier one has a zone.
     payload += (x.is(DATETIME)? | x.is(LOCAL_TIME)?).select(&x.value, &constant(0))?;
@@ -55,8 +58,12 @@ fn key(x: &Cell, id: &Wire, live: &Bit, scope: &Wire, several: bool) -> Result<W
                 .iter()
                 .map(|b| Wire::from(b.clone()))
                 .sum();
-            high.require_zero_when(&string)?;
+            high.require_zero_when(&(live & text))?;
         }
+    }
+    if several {
+        let boolean = live & x.is(BOOL)?;
+        (&x.value * (&x.value - Fr::ONE)).require_zero_when(&boolean)?;
     }
     ok.conditional_enforce_equal(&Bit::TRUE, live)?;
     Ok(payload + live.select(&family, &constant(0))? * Fr::from(2).pow([241]))
