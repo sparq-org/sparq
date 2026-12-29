@@ -7,5 +7,5 @@
 # them. `volatile-builtins` is left out: it calls into JavaScript.
 - name: "sparq-wasm (bindings under native cargo test)"
   crate: "sparq-wasm"
-  features: "shacl-af,scs,jsonld-contexts,regex,digest,canon,policy,forms,explain-json,bytes-ingest,native-ttl"
+  features: "shacl-af,scs,jsonld-contexts,regex,digest,canon,policy,forms,explain-json,bytes-ingest,native-ttl,compact,stream-ingest,serialize-rdf"
   test: true

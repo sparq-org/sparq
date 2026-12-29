@@ -95,6 +95,11 @@ pub const SECX_ASSURANCE: &str = "https://w3id.org/zkp-sparql/sec-prop#assurance
 pub const SECX_AUDIT_STATUS: &str = "https://w3id.org/zkp-sparql/sec-prop#auditStatus";
 /// `secx:assumption` — the assumption the claim rests on.
 pub const SECX_ASSUMPTION: &str = "https://w3id.org/zkp-sparql/sec-prop#assumption";
+/// `secx:doesNotAssume` — states, on a **method IRI**, that no property of the method
+/// rests on the named assumption. A missing [`SECX_ASSUMPTION`] says nothing either way,
+/// so this is the only statement that discharges an ODRL `secx:forbidsAssumption`
+/// constraint. It is a recorded claim, not a proof.
+pub const SECX_DOES_NOT_ASSUME: &str = "https://w3id.org/zkp-sparql/sec-prop#doesNotAssume";
 /// `secx:auditEvidence` — `rdfs:seeAlso` to the audit doc / gap-register row.
 pub const SECX_AUDIT_EVIDENCE: &str = "https://w3id.org/zkp-sparql/sec-prop#auditEvidence";
 /// `secx:scope` — the layer an assertion is realised at ([`SECX_QUERY_PROOF_LAYER`]
@@ -162,13 +167,12 @@ pub const SECX_SEMI_HONEST: &str = "https://w3id.org/zkp-sparql/sec-prop#SemiHon
 
 // ── [new] MPC adversary model + corruption threshold (§5c; issue #6186) ───────
 //
-// `secx:assumption` is PROVENANCE: the shared admissibility reasoner
-// (`sparq_trust::admissibility`) keys strictly on `(dimension, level)` via
-// `secx:overDimension` + `secx:atLeast`, so an `secx:assumption secx:SemiHonest`
-// annotation alone can never be discharged by an ODRL preference. These two ORDERED
-// dimensions give the same facts a level axis the existing discharge rule handles
-// with no new rule, which is what makes "require malicious security" mechanically
-// exclude a semi-honest protocol.
+// An ordered requirement ("at least covert security") needs a level, and
+// `secx:assumption` has no order. These two ORDERED dimensions give the same facts a
+// level axis that the shared admissibility reasoner's `gteq` rule
+// (`sparq_trust::admissibility`) handles, which is what makes "require malicious
+// security" mechanically exclude a semi-honest protocol. Assumptions themselves are
+// matched by a separate rule, `secx:forbidsAssumption`.
 //
 // Each axis reuses an EXISTING assumption individual as one of its levels rather
 // than duplicating it: `secx:SemiHonest` is the WEAKEST `AdversaryModel` level and
@@ -413,6 +417,7 @@ pub const ALL_SECPROP_IRIS: &[&str] = &[
     SECX_ASSURANCE,
     SECX_AUDIT_STATUS,
     SECX_ASSUMPTION,
+    SECX_DOES_NOT_ASSUME,
     SECX_AUDIT_EVIDENCE,
     SECX_SCOPE,
     // scope axis

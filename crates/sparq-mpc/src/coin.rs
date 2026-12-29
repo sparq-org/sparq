@@ -549,6 +549,31 @@ mod tests {
         assert_ne!(CONTEXT.commitment(0, &seed), CONTEXT.commitment(1, &seed));
     }
 
+    /// The communication figure counts exactly the two messages a party broadcasts.
+    #[test]
+    fn broadcast_size_is_one_commitment_and_one_seed() {
+        let mut rng = InsecureTestRng::new(7);
+        let (_, commitment) = CoinParty::new(CONTEXT, 0, &mut rng).commit();
+        assert_eq!(BROADCAST_BYTES_PER_PARTY, commitment.len() + SEED_BYTES);
+    }
+
+    /// The expansion of a root into coefficients, computed independently: the first 128 bits
+    /// of each SHA-512 digest, reduced modulo `P`. Parties must agree on it exactly.
+    #[test]
+    fn coefficients_match_an_independent_computation() {
+        let challenge = Challenge {
+            context: CONTEXT,
+            root: [7; 64],
+        };
+        let expected = [
+            1_124_880_486_947_464_858,
+            2_215_154_341_595_865_408,
+            1_347_193_901_175_340_807,
+            334_907_965_709_495_146,
+        ];
+        assert_eq!(challenge.coefficients(), expected.map(Fp::new));
+    }
+
     /// The in-process driver is the same protocol: fresh randomness gives a fresh coin.
     #[test]
     fn toss_agrees_and_is_fresh_per_call() {

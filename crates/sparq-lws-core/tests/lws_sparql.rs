@@ -608,7 +608,7 @@ async fn grants_are_live_and_apply_client_date_format_type_and_purpose_constrain
 
 #[tokio::test]
 async fn caps_are_problem_responses_and_count_only_the_visible_view() {
-    let h = Harness::new(|c| c.sparql_max_resources = 1).await;
+    let h = Harness::new(|c| c.sparql.max_resources = Some(1)).await;
     h.create("r1", "text/turtle", "<urn:r1> <urn:p> \"one\" .")
         .await;
     h.grant(A, &["/r1"], json!([])).await;
@@ -626,7 +626,7 @@ async fn caps_are_problem_responses_and_count_only_the_visible_view() {
         "application/problem+json"
     );
     assert_eq!(body_json(response).await["status"], 507);
-    let h = Harness::new(|c| c.sparql_max_bytes = 1).await;
+    let h = Harness::new(|c| c.sparql.max_bytes = Some(1)).await;
     h.create("r1", "text/turtle", "<urn:r1> <urn:p> \"one\" .")
         .await;
     assert!(h.graphs(A).await.is_empty());
@@ -751,7 +751,7 @@ async fn concurrent_writes_never_mix_resource_generations_or_drop_the_graph() {
 
 #[tokio::test]
 async fn query_deadline_applies_to_assembly_and_returns_a_problem() {
-    let h = Harness::new(|c| c.sparql_timeout = Some(std::time::Duration::ZERO)).await;
+    let h = Harness::new(|c| c.sparql.timeout = Some(std::time::Duration::ZERO)).await;
     let response = h.query_as(OWNER, CLIENT, "ASK {}").await;
     assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
     assert_eq!(body_json(response).await["status"], 504);
@@ -807,7 +807,7 @@ impl BlobStore for ControlledBlobs {
 }
 
 #[tokio::test]
-async fn a_failed_authorized_body_read_omits_the_resource_without_diagnostics() {
+async fn a_failed_authorized_body_read_fails_the_query_without_diagnostics() {
     let blobs = ControlledBlobs::default();
     let h = Harness::with_blobs(|_| {}, blobs.clone()).await;
     h.create("r1", "text/turtle", "<urn:fault> <urn:p> 1 .")
@@ -817,9 +817,13 @@ async fn a_failed_authorized_body_read_omits_the_resource_without_diagnostics() 
     blobs
         .fail_reads
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let result = h.query(A, "SELECT ?g { GRAPH ?g {} }").await;
-    assert!(values(&result, "g").is_empty());
-    assert!(!result.to_string().contains("diagnostic"));
+    const GRAPHS: &str = "SELECT ?g { GRAPH ?g {} }";
+    let response = h.query_as(A, CLIENT, GRAPHS).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let problem = body_json(response).await;
+    assert!(!problem.to_string().contains("diagnostic"), "{problem}");
+    // The document is not in the view of a caller that may not read it.
+    assert!(h.graphs("https://id.example/nobody").await.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -827,7 +831,7 @@ async fn snapshot_waiting_obeys_the_query_deadline_and_recovers_after_the_writer
     let blobs = ControlledBlobs::default();
     let h = std::sync::Arc::new(
         Harness::with_blobs(
-            |c| c.sparql_timeout = Some(std::time::Duration::from_millis(50)),
+            |c| c.sparql.timeout = Some(std::time::Duration::from_millis(50)),
             blobs.clone(),
         )
         .await,
