@@ -52,8 +52,11 @@ can also mean that some origin forged a removal; the remedy is the same.
 
 ```rust,ignore
 let envelope = origin.update(request, Some("order-4711"), &QueryBudget::unlimited())?;
-let result = sparq_engine::query(origin.graph(), "SELECT * { ?s ?p ?o }")?;
+let result = origin.query("SELECT * { ?s ?p ?o }", &QueryBudget::unlimited())?;
 ```
+
+- `query` refuses `SERVICE`, so nothing leaves the machine. `sparq_engine::query(origin.graph(), …)`
+  does not: with the engine's `service` feature it sends rows to the endpoint that the query names.
 
 - A request is one envelope: all its operations take effect or none. `None` means it had no effect
   and there is nothing to send. With a key, a request without effect still commits an empty envelope.
@@ -64,7 +67,7 @@ let result = sparq_engine::query(origin.graph(), "SELECT * { ?s ?p ?o }")?;
   evaluator refuses more updates: open it again and retry under the same key.
 - Blank nodes become IRIs under the skolem base. A client may use such an IRI later, and no other IRI
   under that base.
-- `UpdateError::Refused`: graph management, `LOAD`, RDF 1.2 terms, or an IRI under the skolem base
+- `UpdateError::Refused`: graph management, `LOAD`, `SERVICE`, RDF 1.2 terms, or an IRI under the skolem base
   that was never minted. Replace `CLEAR GRAPH <g>` by `DELETE WHERE { GRAPH <g> { ?s ?p ?o } }`; quads
   a peer adds meanwhile survive it.
 - `CrdtError::Oversized`: the effect does not fit an envelope under `Limits`. Split the request, or
