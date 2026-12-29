@@ -51,7 +51,8 @@ pub fn values<let A: u32, let C: u32, let R: u32, let V: u32, let VC: u32>(
     input: Table<A, V>, context: Table<C, VC>, captures: [u32; V], out: Table<R, V>,
 ) {
     check_table(input); check_table(context); assert(context.len <= 1, "capture cardinality");
-    let mut expected = empty();
+    let mut rows = input.rows;
+    let mut take = [false; A];
     for i in 0..A {
         let mut row = input.rows[i]; let mut matches = (i < input.len) & (context.len > 0);
         for v in 0..V {
@@ -59,7 +60,8 @@ pub fn values<let A: u32, let C: u32, let R: u32, let V: u32, let VC: u32>(
             matches = matches & (!outer.bound | !row[v].bound | same_term(outer, row[v]));
             if outer.bound {row[v] = unbound();}
         }
-        expected = append(expected, row, matches);
+        rows[i] = row;
+        take[i] = matches;
     }
-    assert_table(canonicalize(expected), out);
+    crate::table::assert_sorted(rows, take, out);
 }

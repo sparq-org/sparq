@@ -1,6 +1,6 @@
 //! Credential graphs use scoped blank nodes. The issuer graph uses a reserved IRI.
 //! The authenticated profile constrains credential order through the suite adapter.
-use crate::table::{TermCell, Table, empty, append, canonicalize, check_table, assert_table, same_term};
+use crate::table::{TermCell, Table, unbound, empty, append, assert_sorted, check_table, assert_table, same_term};
 use crate::ops_closed_common::{get, project_row};
 pub fn seed<let C: u32, let R: u32, let V: u32>(
     context: Table<C, V>, credential_count: u32, credential: u32,
@@ -29,7 +29,8 @@ pub fn graph<let A: u32, let C: u32, let R: u32, let VA: u32, let VC: u32, let V
 ) {
     check_table(input); check_table(context); check_name(name);
     assert(context.len <= 1, "capture cardinality"); assert(target <= V, "graph column");
-    let mut expected = empty();
+    let mut rows = [[unbound(); V]; A];
+    let mut take = [false; A];
     let captured = get(context.rows[0], capture);
     for i in 0..A {
         let mut row = project_row(input.rows[i], columns);
@@ -38,9 +39,10 @@ pub fn graph<let A: u32, let C: u32, let R: u32, let VA: u32, let VC: u32, let V
             matches = matches & (!row[v].bound | same_term(row[v], name));
             if !captured.bound {row[v] = name;}
         }}
-        expected = append(expected, row, matches);
+        rows[i] = row;
+        take[i] = matches;
     }
-    assert_table(canonicalize(expected), out);
+    assert_sorted(rows, take, out);
 }
 
 fn check_name(name: TermCell) {

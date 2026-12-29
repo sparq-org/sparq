@@ -2,7 +2,7 @@
 
 use crate::ops_closed_common::project_row;
 use crate::ops_core::Dataset;
-use crate::table::{TermCell, Table, append, assert_canonicalized, check_table, empty, equal_cell, same_row, same_term, unbound};
+use crate::table::{TermCell, Table, assert_sorted, check_table, equal_cell, same_row, same_term, unbound};
 
 fn pair_matches<let R: u32>(out: Table<R, 2>, pair: [TermCell; 2], required: bool) -> [bool; R] {
     let mut matches = [false; R];
@@ -195,15 +195,16 @@ pub fn bind<let A: u32, let R: u32, let V: u32>(
     input: Table<A, 2>, constants: [TermCell; 2], same_endpoint: bool, columns: [u32; V],
     out: Table<R, V>,
 ) {
-    let mut expected: Table<A, V> = empty();
+    let mut rows = [[unbound(); V]; A];
+    let mut take = [false; A];
     for i in 0..A {
         let row = input.rows[i];
-        let selected = (i < input.len) & (!same_endpoint | same_term(row[0], row[1]))
+        take[i] = (i < input.len) & (!same_endpoint | same_term(row[0], row[1]))
             & (!constants[0].bound | same_term(constants[0], row[0]))
             & (!constants[1].bound | same_term(constants[1], row[1]));
-        expected = append(expected, project_row(row, columns), selected);
+        rows[i] = project_row(row, columns);
     }
-    assert_canonicalized(expected, out);
+    assert_sorted(rows, take, out);
 }
 
 pub fn negated<let D: u32, let C: u32, let VC: u32, let P: u32, let R: u32, let V: u32>(

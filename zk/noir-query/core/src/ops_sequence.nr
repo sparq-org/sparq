@@ -1,6 +1,6 @@
 //! Private ORDER BY over authenticated input rows. All occurrences, including
 //! those removed by projection, DISTINCT or slicing, participate in the proof.
-use crate::table::{TermCell, Table, check_table, equal_row, same_row, empty, append, unbound};
+use crate::table::{TermCell, Table, check_table, same_row, empty, append, unbound};
 use crate::suite_entry::BoundedTermOpening;
 use crate::ops_core_suite::table_cell;
 use crate::ops_term_order::{Split, canonical, plain, split_lexical, tags, valid_string};
@@ -190,7 +190,8 @@ pub fn ordered<let A: u32, let V: u32, let R: u32, let W: u32, let L: u32, let K
     let mut last_keys: [Scalar; K] = std::mem::zeroed();
     let mut projected = [[unbound(); W]; A];
     let mut position: u32 = 0;
-    let mut expected: Table<R,W> = empty();
+    let mut take = [false; A];
+    let mut taken: u32 = 0;
     for i in 0..A {
         let index = permutation[i];
         let active = i < input.len;
@@ -243,15 +244,15 @@ pub fn ordered<let A: u32, let V: u32, let R: u32, let W: u32, let L: u32, let K
             }
         }
         let skip = position < offset;
-        let take = keep & !skip & (expected.len < limit);
-        expected = append(expected, projected[i], take);
+        take[i] = keep & !skip & (taken < limit);
+        taken = taken + take[i] as u32;
         position = position + keep as u32;
     }
     if sequence {
-        assert(expected.len == out.len, "sequence length");
-        for i in 0..R { assert(equal_row(expected.rows[i], out.rows[i]), "sequence output"); }
+        crate::table::check_storage(out);
+        crate::table::assert_subsequence(projected, take, out);
     } else {
-        crate::table::assert_canonicalized(expected, out);
+        crate::table::assert_sorted(projected, take, out);
     }
 }
 

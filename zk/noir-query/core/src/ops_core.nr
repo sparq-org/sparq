@@ -1,6 +1,6 @@
 //! Exact core table relations. Each expected row is constructed inside the gadget.
 
-use crate::table::{TermCell, Table, unbound, same_term, same_row, empty, append, canonicalize, check_table, assert_table, check_credential_cells};
+use crate::table::{TermCell, Table, unbound, same_term, same_row, empty, append, check_table, assert_table, check_credential_cells};
 
 pub struct Dataset<let D: u32> {
     pub rows: [[TermCell; 3]; D],
@@ -66,9 +66,7 @@ pub fn unit<let R: u32, let V: u32>(out: Table<R, V>) {
 }
 
 pub fn values<let P: u32, let R: u32, let V: u32>(cells: [[TermCell; V]; P], out: Table<R, V>) {
-    let mut expected = empty();
-    for i in 0..P { expected = append(expected, cells[i], true); }
-    assert_table(canonicalize(expected), out);
+    crate::table::assert_sorted(cells, [true; P], out);
 }
 
 /// Pattern slots are column indices, with V denoting a public constant.
@@ -176,26 +174,20 @@ pub fn project<let A: u32, let R: u32, let VA: u32, let V: u32>(
 }
 
 pub fn distinct<let A: u32, let R: u32, let V: u32>(input: Table<A, V>, out: Table<R, V>) {
-    check_table(input);
-    let mut expected = empty();
-    for i in 0..A {
-        let mut duplicate = false;
-        // Canonical input order places every equal binding in one contiguous run.
-        if i > 0 { duplicate = same_row(input.rows[i], input.rows[i-1]); }
-        expected = append(expected, input.rows[i], (i < input.len) & !duplicate);
-    }
-    assert_table(expected, out);
+    let mut first = [true; A];
+    // Canonical input order places every equal binding in one contiguous run.
+    for i in 1..A { first[i] = !same_row(input.rows[i], input.rows[i-1]); }
+    crate::table::assert_selection(input, first, out);
 }
 
 pub fn slice<let A: u32, let R: u32, let V: u32>(input: Table<A, V>, offset: u32, has_limit: bool, limit: u32, out: Table<R, V>) {
-    check_table(input);
-    let mut expected = empty();
+    let mut within = [false; A];
     for i in 0..A {
         // Saturating subtraction avoids overflow for an offset past the input.
         let after_offset = if i >= offset { i - offset } else { 0 };
-        expected = append(expected, input.rows[i], (i < input.len) & (i >= offset) & (!has_limit | (after_offset < limit)));
+        within[i] = (i >= offset) & (!has_limit | (after_offset < limit));
     }
-    assert_table(expected, out);
+    crate::table::assert_selection(input, within, out);
 }
 
 pub fn ask<let R: u32, let V: u32>(input: Table<R, V>, result: bool) {

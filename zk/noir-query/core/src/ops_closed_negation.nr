@@ -46,8 +46,8 @@ pub fn left_join_indexed<let A: u32, let B: u32, let R: u32, let VA: u32, let VB
 pub fn minus<let A: u32, let B: u32, let R: u32, let VA: u32, let VB: u32>(
     left: Table<A, VA>, right: Table<B, VB>, right_cols: [u32; VA], out: Table<R, VA>,
 ) {
-    check_table(left); check_table(right);
-    let mut expected = empty();
+    check_table(right);
+    let mut kept = [false; A];
     let mut ac = [0; VA]; for v in 0..VA {ac[v] = v;}
     for i in 0..A {
         let mut remove = false;
@@ -55,9 +55,9 @@ pub fn minus<let A: u32, let B: u32, let R: u32, let VA: u32, let VB: u32>(
             let (matches, shared, _) = compatible(left.rows[i], right.rows[j], ac, right_cols);
             remove = remove | ((j < right.len) & matches & shared);
         }
-        expected = append(expected, left.rows[i], (i < left.len) & !remove);
+        kept[i] = !remove;
     }
-    assert_table(expected, out);
+    crate::table::assert_selection(left, kept, out);
 }
 /// Uncorrelated EXISTS: one flag per left row, true when a live right row is
 /// compatible with it. The right table is the complete, bound-checked body.

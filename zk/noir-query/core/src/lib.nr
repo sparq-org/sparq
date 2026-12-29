@@ -19,6 +19,7 @@ mod suite_metadata_tests;
 mod suite_entry_tests;
 
 pub mod table;
+mod table_tests;
 pub mod ops_core;
 pub mod ops_core_expr;
 pub mod ops_core_reads;
