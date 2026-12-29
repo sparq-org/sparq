@@ -7,6 +7,10 @@ pub(crate) trait Visitor {
     fn pattern(&mut self, _: &GraphPattern) -> bool {
         true
     }
+    /// Whether to visit what is inside a pattern that [`pattern`](Self::pattern) accepted.
+    fn descend(&mut self, _: &GraphPattern) -> bool {
+        true
+    }
     fn expression(&mut self, _: &Expression) -> bool {
         true
     }
@@ -17,7 +21,7 @@ pub(crate) trait Visitor {
 
 pub(crate) fn all_pattern(p: &GraphPattern, visitor: &mut impl Visitor) -> bool {
     visitor.pattern(p)
-        && match p {
+        && (!visitor.descend(p) || match p {
             GraphPattern::Bgp { .. } | GraphPattern::Path { .. } | GraphPattern::Values { .. } => {
                 true
             }
@@ -68,7 +72,7 @@ pub(crate) fn all_pattern(p: &GraphPattern, visitor: &mut impl Visitor) -> bool 
                 all_pattern(inner, visitor)
                     && aggregates.iter().all(|(_, a)| all_aggregate(a, visitor))
             }
-        }
+        })
 }
 
 fn all_aggregate(a: &AggregateExpression, visitor: &mut impl Visitor) -> bool {

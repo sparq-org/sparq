@@ -185,6 +185,12 @@
   features: "query-solution"
   test: true
 
+# #3376: tests/read_trace.rs needs `read-trace`, which no other leg enables.
+- name: "sparq-engine (read-trace)"
+  crate: "sparq-engine"
+  features: "read-trace"
+  test: true
+
 # sq-rp3um: parameterized prepared queries — safe value binding to
 # prevent SPARQL injection (#901). The whole `params` module (`pub mod params`:
 # `PreparedQuery::bind`, `PreparedUpdate`, the `params::value::*` term ctors and

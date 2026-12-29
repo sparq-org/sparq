@@ -86,6 +86,9 @@ spatial-exact-pushdown = []
 # no recorder is installed, the cost is one thread-local bool read per scan —
 # never anything on a per-row path.
 zk = []
+# `with_read_trace`: which graphs of the store a query reads. No dependencies. Off, the code that
+# opens a graph is unchanged; on without a trace installed, it checks one `Option` per graph.
+read-trace = []
 # SPARQL 1.1 federated query (SERVICE): evaluate `SERVICE <iri> { pattern }` by
 # sending the inner pattern as a SPARQL SELECT to the remote endpoint over HTTP and
 # joining the parsed SPARQL-Results solutions back into the surrounding query. OPT-IN

@@ -35,6 +35,10 @@ pub use exec::is_builtin_cast;
 mod query_failure;
 pub use query_failure::{BudgetExceeded, EvaluationCapacity, QueryFailure};
 mod explain;
+#[cfg(feature = "read-trace")]
+mod read_trace;
+#[cfg(feature = "read-trace")]
+pub use read_trace::{with_read_trace, GraphReads, ReadTrace};
 #[cfg(feature = "persistent-stats")]
 pub mod stats;
 // [OPUS-4.8] (sq-u4lgr, #902) Structured EXPLAIN: typed `PlanNode` plan tree + JSON +
@@ -1004,6 +1008,8 @@ pub fn ask_view_with_budget(v: &DatasetView, sparql: &str, budget: &QueryBudget)
 /// clause lists cannot be opened from its store. Boxed so that `None` moves a pointer through the
 /// `Result` rather than a whole `Graph`.
 pub(crate) fn active_dataset(graph: &Graph, q: &Query) -> Result<Option<Box<Graph>>, String> {
+    #[cfg(feature = "read-trace")]
+    read_trace::query(q);
     q.dataset()
         .map(|ds| dataset::build_active(graph, ds).map(Box::new))
         .transpose()

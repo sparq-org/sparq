@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Which graphs a query reads.** `sparq_engine::with_read_trace` (feature `read-trace`)
+  reports the graphs that queries read, across worker threads and under a `DatasetView`.
+  `sparq-server --access-audit-graphs` (feature `access-audit`) writes them to the
+  access-audit sink for each query on `/sparql` (#3376).
 - **OWL 2 EL, QL and RL membership** on the full structural model in `sparq-reason-dl`.
   `owl2dl::check_profiles` combines the OWL 2 DL report with the profile grammars and
   EL property chain restrictions. It reports violations with source triple indices,

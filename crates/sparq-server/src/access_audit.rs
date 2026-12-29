@@ -22,6 +22,9 @@
 //!     fingerprints use (`fingerprint`), so an operator can correlate this record with the
 //!     `audit-log` trail and with redacted error logs.
 //!
+//! With `--access-audit-graphs` a second record per query, `GraphReadEvent`, lists the graphs that
+//! the engine read to answer it.
+//!
 //! ## Opt-in, lean, zero-cost-when-off
 //!
 //! The whole module is gated behind the `access-audit` cargo feature **and** a runtime sink:
@@ -270,6 +273,51 @@ impl AccessEvent {
     }
 }
 
+/// Which graphs of the store the engine read to answer one query on `/sparql`, written when the
+/// evaluation ends, also when it fails. An [`AccessEvent`] says what a request addressed; this says
+/// what its query touched. The two carry the same actor and fingerprint.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct GraphReadEvent {
+    /// As [`AccessEvent::timestamp`].
+    pub timestamp: String,
+    /// As [`AccessEvent::actor`].
+    pub actor: Actor,
+    /// As [`AccessEvent::fingerprint`].
+    pub fingerprint: String,
+    /// The graphs. A name is recorded verbatim, like the resource of an [`AccessEvent`].
+    pub reads: sparq_engine::GraphReads,
+}
+
+impl GraphReadEvent {
+    pub(crate) fn new(actor: Actor, fingerprint: String, reads: sparq_engine::GraphReads) -> Self {
+        Self { timestamp: now_rfc3339(), actor, fingerprint, reads }
+    }
+
+    /// The event as one JSON-Lines record. Its `event` key tells it from an [`AccessEvent`].
+    pub fn to_json_line(&self) -> String {
+        let graphs: Vec<String> = self
+            .reads
+            .named
+            .iter()
+            .map(|name| match name {
+                oxrdf::Term::NamedNode(iri) => iri.as_str().to_string(),
+                other => other.to_string(),
+            })
+            .collect();
+        serde_json::json!({
+            "ts": self.timestamp,
+            "event": "graph_reads",
+            "actor": self.actor.as_field(),
+            "fingerprint": self.fingerprint,
+            "default_graph": self.reads.default_graph,
+            "graphs": graphs,
+            "truncated": self.reads.truncated,
+        })
+        .to_string()
+    }
+}
+
 /// The pluggable audit sink. The DEFAULT implementation ([`WriterSink`]) writes JSON-Lines to
 /// a configured target (a file or stderr). Heavy / external sinks (a SIEM client, an
 /// OpenTelemetry exporter, Kafka) stay OUT of core — an embedder implements this trait and
@@ -280,6 +328,11 @@ pub trait AuditSink: Send + Sync {
     /// NOT fail the request — the audit trail is observational. Implementations log/swallow
     /// their own I/O errors.
     fn record(&self, event: &AccessEvent);
+
+    /// Persist which graphs a query read, under the same rules. Called only when the server was
+    /// told to audit that ([`AppState::with_graph_read_audit`](crate::AppState)). By default the
+    /// event is ignored.
+    fn record_graph_reads(&self, _event: &GraphReadEvent) {}
 }
 
 /// Where the default [`WriterSink`] writes.
@@ -338,10 +391,9 @@ impl WriterSink {
     }
 }
 
-impl AuditSink for WriterSink {
-    fn record(&self, event: &AccessEvent) {
+impl WriterSink {
+    fn write(&self, mut line: String) {
         use std::io::Write as _;
-        let mut line = event.to_json_line();
         line.push('\n');
         // A poisoned mutex (a prior panic while holding it) must not propagate into the
         // request path; recover the guard and keep recording.
@@ -354,6 +406,16 @@ impl AuditSink for WriterSink {
             // Best-effort: never fail the request because the audit sink hiccuped.
             eprintln!("sparq-server: access-audit sink write failed: {e}");
         }
+    }
+}
+
+impl AuditSink for WriterSink {
+    fn record(&self, event: &AccessEvent) {
+        self.write(event.to_json_line());
+    }
+
+    fn record_graph_reads(&self, event: &GraphReadEvent) {
+        self.write(event.to_json_line());
     }
 }
 

@@ -1788,6 +1788,7 @@ env overrides the default.
 | `--brtpf-max-values-bytes N` | `SPARQ_BRTPF_MAX_VALUES_BYTES` | `1048576` (`0`=off) | (feature `brtpf`) **DoS cap on the raw brTPF `values` payload BYTES** — bounds the GET query-string carrier that `--max-body-bytes` never sees → `413` (`sq-r74h`) |
 | `--audit-log` | `SPARQ_AUDIT_LOG` | off | (feature `audit-log`) per-query **access audit log** — see "Access audit log" |
 | `--access-audit <file\|stderr>` | `SPARQ_ACCESS_AUDIT` | off | (feature `access-audit`) richer **structured access-audit sink** (typed JSON-Lines: actor / action / resource / decision+basis / ts / fingerprint) — see "Structured access-audit sink" |
+| `--access-audit-graphs` | `SPARQ_ACCESS_AUDIT_GRAPHS=1` | off | (feature `access-audit`) also record **which graphs each `/sparql` query reads**; needs `--access-audit` — see "Structured access-audit sink" |
 | `--audit-webid-header <name>` | `SPARQ_AUDIT_WEBID_HEADER` | off | (feature `access-audit`) **trust a fronting auth layer's forwarded WebID header** so the audit `actor` is the real authenticated subject (`webid:<iri>`) — set ONLY behind a trusted front (spoofable otherwise); see "Structured access-audit sink" |
 
 In a library: `AppState::with_config(graph, ServerConfig { max_concurrent: 64, ..Default::default() })`
@@ -2038,6 +2039,23 @@ trusted header — set it **only** when the server runs behind that trusted fron
 directly to untrusted clients), and ensure the front sets/overwrites the header so a direct client
 cannot inject an arbitrary WebID. With no trusted header configured (the default) any such header
 is ignored.
+
+**Which graphs a query reads (`--access-audit-graphs`).** The access record names what a request
+addresses, which for a query is only `/sparql`. With this flag (library:
+`AppState::with_graph_read_audit()`) the server writes a second record for each query that `/sparql`
+evaluates, when the evaluation ends, also if it fails:
+
+```json
+{"ts":"…","event":"graph_reads","actor":"anonymous","fingerprint":"…","default_graph":false,"graphs":["http://ex/g"],"truncated":false}
+```
+
+`actor` and `fingerprint` match the access record, and only this record has an `event` key. A graph
+that is not listed did not influence the answer. A listed one was read, which does not mean that it
+contributed a solution: `GRAPH ?g` reads every graph it tries. A record holds at most 1024 graph
+names, and `truncated` says that there were more. A plan without `ANALYZE` reads nothing and has no
+such record. Updates, subscriptions, query templates, `/authz/query`, Triple Pattern Fragments and
+remote `SERVICE` endpoints are not covered. A custom `AuditSink` gets the event through
+`record_graph_reads`, which ignores it by default.
 
 **Composing the two audit sinks (`sq-bif.14`).** `audit-log` (a process-global `tracing` sink) and
 `access-audit` (a per-`AppState` JSON-Lines file sink) can be compiled in and turned on at runtime

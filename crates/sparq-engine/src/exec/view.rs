@@ -14,6 +14,8 @@ pub(crate) struct State {
     named: Option<Arc<FxHashSet<Term>>>,
     default_empty: bool,
     suspended: bool,
+    #[cfg(feature = "read-trace")]
+    trace: Option<Arc<crate::ReadTrace>>,
 }
 
 thread_local! {
@@ -33,15 +35,29 @@ pub(crate) fn install(v: &DatasetView) -> Guard {
     let new = State {
         named: Some(Arc::clone(&v.named)),
         default_empty: matches!(v.default, DefaultGraphMode::Empty),
-        suspended: false,
+        #[cfg(feature = "read-trace")]
+        trace: trace(),
+        ..State::default()
     };
     Guard(ACTIVE.with(|a| std::mem::replace(&mut *a.borrow_mut(), new)))
+}
+
+/// Records what the query reads in `trace`, under the view that is already installed.
+#[cfg(feature = "read-trace")]
+pub(crate) fn install_trace(trace: &Arc<crate::ReadTrace>) -> Guard {
+    let new = State { trace: Some(Arc::clone(trace)), ..snapshot() };
+    Guard(ACTIVE.with(|a| std::mem::replace(&mut *a.borrow_mut(), new)))
+}
+
+#[cfg(feature = "read-trace")]
+pub(crate) fn trace() -> Option<Arc<crate::ReadTrace>> {
+    ACTIVE.with(|a| a.borrow().trace.clone())
 }
 
 /// Installs a read view of exactly `named` with an empty default graph, without
 /// borrowing the store (the update path mutates it while the view is installed).
 pub(crate) fn install_reads(named: &Arc<FxHashSet<Term>>) -> Guard {
-    let new = State { named: Some(Arc::clone(named)), default_empty: true, suspended: false };
+    let new = State { named: Some(Arc::clone(named)), default_empty: true, ..State::default() };
     Guard(ACTIVE.with(|a| std::mem::replace(&mut *a.borrow_mut(), new)))
 }
 
@@ -82,6 +98,16 @@ pub(super) fn active() -> bool {
 impl State {
     fn allows(&self, name: &Term) -> bool {
         self.named.as_ref().is_none_or(|s| s.contains(name))
+    }
+
+    /// Neither a view nor a read trace is installed.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    fn is_plain(&self) -> bool {
+        #[cfg(feature = "read-trace")]
+        if self.trace.is_some() {
+            return false;
+        }
+        self.named.is_none()
     }
 }
 
@@ -221,6 +247,22 @@ pub(crate) fn open(graph: &NamedGraph) -> Result<&Graph, String> {
     graph.try_graph().map_err(|e| e.to_string())
 }
 
+/// [`open`] for a graph that the query evaluates a pattern in, or merges into its dataset.
+#[inline]
+pub(crate) fn read<'a>(
+    #[cfg_attr(not(feature = "read-trace"), allow(unused_variables))] name: &Term,
+    graph: &'a NamedGraph,
+) -> Result<&'a Graph, String> {
+    let graph = open(graph)?;
+    #[cfg(feature = "read-trace")]
+    ACTIVE.with(|a| {
+        if let Some(trace) = &a.borrow().trace {
+            trace.named(name);
+        }
+    });
+    Ok(graph)
+}
+
 /// Resolve a fixed GRAPH target against the query's catalog in both
 /// execution and EXPLAIN. A graph outside the view behaves as absent.
 pub(crate) fn named_graph<'a>(
@@ -232,7 +274,7 @@ pub(crate) fn named_graph<'a>(
     }
     dataset
         .named_graph_index(name)
-        .map(|i| open(&dataset.named()[i].1))
+        .map(|i| read(name, &dataset.named()[i].1))
         .transpose()
 }
 
@@ -256,8 +298,8 @@ pub(crate) fn snapshot() -> State {
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 pub(crate) fn worker_install(snap: &State) -> Option<Guard> {
     ACTIVE.with(|a| {
-        // Skip the swap only when neither thread has a view installed.
-        if snap.named.is_none() && a.borrow().named.is_none() {
+        // Skip the swap only when neither thread has a view or a trace installed.
+        if snap.is_plain() && a.borrow().is_plain() {
             None
         } else {
             Some(Guard(a.replace(snap.clone())))

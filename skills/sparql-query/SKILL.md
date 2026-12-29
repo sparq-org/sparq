@@ -941,6 +941,22 @@ let v = DatasetView { base: &store, named: visible, default: DefaultGraphMode::S
 let r = query_view(&v, "SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } }").unwrap(); // only g1 visible
 ```
 
+To learn which graphs a query read, for example to tell a user which sources an
+answer rests on, enable the `read-trace` feature:
+
+```rust
+use sparq_engine::{query, with_read_trace, ReadTrace};
+
+let trace = ReadTrace::new(100); // keeps at most 100 graph names
+let r = with_read_trace(&trace, || query(&store, "SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } }"))?;
+let reads = trace.reads(); // GraphReads { default_graph, named, truncated }
+```
+
+A graph that is not listed did not influence the answer, unless `truncated` is
+set. A listed graph was read, which does not mean that it contributed a solution:
+`GRAPH ?g` reads every graph it tries. Graphs that a `DatasetView` hides are never
+listed. What an update or a remote `SERVICE` reads is not recorded.
+
 Nested `GRAPH` patterns preserve the query's active dataset catalog while
 switching the active graph. Constant and variable graph names can select another
 named graph from that catalog, including an empty graph. `FROM NAMED` restrictions

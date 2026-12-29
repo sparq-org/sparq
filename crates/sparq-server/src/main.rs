@@ -179,6 +179,15 @@
 //!                             status/rows, duration). Route it with RUST_LOG. Off by default.
 //!                             [env SPARQ_AUDIT_LOG=1]
 //!
+//! Structured access audit (opt-in `access-audit` cargo feature — see skills/http-server/SKILL.md
+//! "Structured access-audit sink"):
+//!   --access-audit TARGET     append one JSON record per request on /sparql and the Graph Store
+//!                             routes to a file, or to `stderr`       [off, env SPARQ_ACCESS_AUDIT]
+//!   --access-audit-graphs     also record which graphs each query on /sparql reads
+//!                                                          [off, env SPARQ_ACCESS_AUDIT_GRAPHS=1]
+//!   --audit-webid-header NAME record the user that a trusted proxy names in this header
+//!                                                          [off, env SPARQ_AUDIT_WEBID_HEADER]
+//!
 //! Subscription limits (T23, the /subscriptions WebSocket — see SUBSCRIPTIONS.md):
 //!   --max-subscriptions N           server-wide active subscriptions [256, env SPARQ_MAX_SUBSCRIPTIONS]
 //!   --max-subscriptions-per-conn N  active subscriptions per socket  [16, env SPARQ_MAX_SUBSCRIPTIONS_PER_CONN]
@@ -265,6 +274,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         env_number("SPARQ_SLOW_QUERY_MS").unwrap_or(0),
         env_number("SPARQ_SLOW_QUERY_RING").unwrap_or(32),
     );
+    #[cfg(feature = "access-audit")]
+    let mut audit_graphs = std::env::var("SPARQ_ACCESS_AUDIT_GRAPHS").is_ok_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+    });
     #[cfg(feature = "shacl")]
     let mut shacl_shapes_path = std::env::var_os("SPARQ_SHACL_SHAPES").map(std::path::PathBuf::from);
     // sq-4w18: collect SERVICE egress allowlist entries from the CLI; they
@@ -426,6 +439,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 config.access_audit = Some(sparq_server::access_audit::SinkTarget::parse(&target));
             }
+            // Also record which graphs each query on /sparql reads.
+            #[cfg(feature = "access-audit")]
+            "--access-audit-graphs" => audit_graphs = true,
             // sq-ljfz (sq-gos8 follow-up): trust a fronting auth layer's forwarded
             // WebID header so the access-audit actor is the real authenticated subject
             // (Actor::WebId) rather than the coarse Bearer-token fingerprint. NAME the header a
@@ -671,6 +687,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     ""
                 };
+                let access_audit = if cfg!(feature = "access-audit") {
+                    " [--access-audit FILE|stderr [--access-audit-graphs]] [--audit-webid-header NAME]"
+                } else {
+                    ""
+                };
                 // sq-hj4n: surface the OPT-IN N3-Patch PATCH dialect flag (feature n3-patch).
                 let n3_patch = if cfg!(feature = "n3-patch") {
                     " [--n3-patch]"
@@ -716,7 +737,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                      [--max-subscriptions N] \
                      [--max-subscriptions-per-conn N]{time_travel}{service}{jsonld}{facets}{complete}{brtpf}{shacl}{n3_patch}{terse}{templates}{backup}{change_stream} \
                      [--cors-allow-origin ORIGIN]... [--cors-allow-origin-file PATH] [--verbose] \
-                     [--log-full-requests]{slow_query}{http3} [DATA_FILE]\n  \
+                     [--log-full-requests]{slow_query}{access_audit}{http3} [DATA_FILE]\n  \
                      or: sparq-server --health-probe [--health-probe-addr HOST:PORT]\n\n  \
                      HEALTH-PROBE: --health-probe (the container HEALTHCHECK) connects to an \
                      already-running server's /health on 127.0.0.1:3030 (override with \
@@ -776,6 +797,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             other => data_file = Some(other.to_string()),
         }
+    }
+
+    #[cfg(feature = "access-audit")]
+    if audit_graphs && config.access_audit.is_none() {
+        return Err("--access-audit-graphs needs a target: set --access-audit too".into());
     }
 
     // sq-oprna.6: TCP TLS is selected by a complete credential pair. Reject a lone
@@ -1182,6 +1208,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // sq-7cxr: `try_with_config` surfaces a durable-open error (corrupt persist dir,
     // unwritable path) as a clean startup error + non-zero exit, rather than panicking.
     let state = AppState::try_with_config(graph, config)?;
+    #[cfg(feature = "access-audit")]
+    let state = if audit_graphs { state.with_graph_read_audit() } else { state };
     #[cfg(feature = "explain-json")]
     let state = if slow_query_ms > 0 {
         state.with_slow_query_log(Duration::from_millis(slow_query_ms), slow_query_ring)

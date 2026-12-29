@@ -2622,7 +2622,7 @@ pub(super) fn eval_graph_named_pref(
                     dataset.for_named_graphs_with_prefix(pref, |gname, sub| {
                         if failed.is_ok() && view::allows(gname) {
                             failed =
-                                view::open(sub).and_then(|sub| per_graph(graph, local, gname, sub));
+                                view::read(gname, sub).and_then(|sub| per_graph(graph, local, gname, sub));
                         }
                     });
                     failed?;
@@ -2640,7 +2640,7 @@ pub(super) fn eval_graph_named_pref(
                         if !view::allows(gname) {
                             continue; // not visible under the installed dataset view (L1)
                         }
-                        per_graph(graph, local, gname, view::open(sub)?)?;
+                        per_graph(graph, local, gname, view::read(gname, sub)?)?;
                     }
                 }
             }

@@ -62,6 +62,7 @@ use crate::exec::{
 #[cfg(feature = "http2")]
 use crate::client_progress::SocketProgress;
 use crate::client_progress::{ClientProgress, ObservedStream};
+use crate::graph_reads::{audited, ReadAudit};
 use crate::negotiate::{
     negotiate_graph, negotiate_graph_or_406, negotiate_or_406, Format, GraphFormat,
 };
@@ -2800,6 +2801,9 @@ pub struct AppState {
     /// configured one (`--access-audit` / `SPARQ_ACCESS_AUDIT`); shared across handlers.
     #[cfg(feature = "access-audit")]
     access_audit_sink: Option<Arc<dyn crate::access_audit::AuditSink>>,
+    /// Also record which graphs each query reads ([`AppState::with_graph_read_audit`]).
+    #[cfg(feature = "access-audit")]
+    audit_graph_reads: bool,
     /// (sq-kqofk) The opt-in durable CDC adapter. The append handle lives inside the
     /// writer-thread commit hook, while handlers poll through a separate read handle. Recording
     /// therefore rides group commit and never holds a caller-side lock across `submit`.
@@ -3290,6 +3294,8 @@ impl AppState {
             completions: Arc::default(),
             #[cfg(feature = "access-audit")]
             access_audit_sink,
+            #[cfg(feature = "access-audit")]
+            audit_graph_reads: false,
             #[cfg(feature = "change-stream")]
             change_stream,
             // sq-fy8ci: no restore in flight at boot (restore-on-start runs on the
@@ -3350,6 +3356,35 @@ impl AppState {
             crate::slow_query::SlowQueryLog::new(threshold, capacity, self.config.redact_logs)
         });
         self
+    }
+
+    /// Also writes a [`GraphReadEvent`](crate::access_audit::GraphReadEvent) to the access-audit
+    /// sink for every query that `/sparql` evaluates: which graphs of the store the engine read for
+    /// it. Without a sink ([`ServerConfig::access_audit`]) this does nothing.
+    #[cfg(feature = "access-audit")]
+    pub fn with_graph_read_audit(mut self) -> Self {
+        self.audit_graph_reads = true;
+        self
+    }
+
+    /// The audit of what this query reads, if the operator asked for one.
+    #[cfg(feature = "access-audit")]
+    fn read_audit(&self, headers: &HeaderMap, sparql: &str) -> Option<ReadAudit> {
+        let sink = self.access_audit_sink.as_ref().filter(|_| self.audit_graph_reads)?;
+        Some(ReadAudit {
+            sink: Arc::clone(sink),
+            actor: crate::access_audit::Actor::from_session(
+                forwarded_webid(&self.config, headers),
+                bearer_token(headers),
+            ),
+            fingerprint: crate::access_audit::fingerprint(sparql),
+        })
+    }
+
+    #[cfg(not(feature = "access-audit"))]
+    #[inline(always)]
+    fn read_audit(&self, _: &HeaderMap, _: &str) -> Option<ReadAudit> {
+        None
     }
 
     /// (sq-t1isr) Test-only: returns the current count of registered queries.
@@ -6954,6 +6989,7 @@ async fn run_query_pinned(
         // absolute IRI is a client error (the protocol parameter is caller input).
         Err(PrepareError::BadGraphUri(msg)) => return bad_request(&msg),
     };
+    let reads = state.read_audit(headers, sparql);
     // The generation was pinned ONCE per request (the caller's `resolve_pin`: the
     // current generation, or — under the `time-travel` feature — the requested
     // retained one); every evaluation below (and the streamed JSON body) reads this
@@ -7017,7 +7053,9 @@ async fn run_query_pinned(
             if wants_json {
                 let r = with_engine_scope_allow(&allow, || {
                     if analyze {
-                        sparq_engine::explain_plan_analyze_with_budget(graph, &q, &budget)
+                        audited(reads, || {
+                            sparq_engine::explain_plan_analyze_with_budget(graph, &q, &budget)
+                        })
                     } else {
                         sparq_engine::explain_plan(graph, &q)
                     }
@@ -7042,7 +7080,7 @@ async fn run_query_pinned(
             // per-request override hook is installed).
             let r = with_engine_scope_allow(&allow, || {
                 if analyze {
-                    sparq_engine::explain_analyze_with_budget(graph, &q, &budget)
+                    audited(reads, || sparq_engine::explain_analyze_with_budget(graph, &q, &budget))
                 } else {
                     sparq_engine::explain(graph, &q)
                 }
@@ -7104,15 +7142,20 @@ async fn run_query_pinned(
                 let Some(slot) = state.try_stream_worker() else {
                     return stream_workers_exhausted();
                 };
-                let mut held = StreamHeld { qr_guard, slot, slow: None };
+                let inline = reads.is_none();
+                let mut held = StreamHeld { qr_guard, slot, slow: None, reads };
                 if let Some(select) = select {
                     held.slow = slow.map(Timer::hand_off);
                     return stream_select_rendered(gen, select, fmt, budget, allow, held, &config)
                         .await;
                 }
-                if let Some(body) =
-                    crate::small_query::select_json(gen.snapshot(), &prepared.query, &budget)
-                {
+                // Only the engine knows what a query reads, so an audited one goes there.
+                let small = inline
+                    .then(|| {
+                        crate::small_query::select_json(gen.snapshot(), &prepared.query, &budget)
+                    })
+                    .flatten();
+                if let Some(body) = small {
                     return text_response(StatusCode::OK, fmt.select_content_type(), body, head_only);
                 }
                 let shape = StreamShape {
@@ -7126,7 +7169,7 @@ async fn run_query_pinned(
             }
             let cfg = config.clone();
             let pquery = prepared.query;
-            let small = if is_ask {
+            let small = if is_ask && reads.is_none() {
                 crate::small_query::ask(gen.snapshot(), &pquery, &budget)
             } else {
                 None
@@ -7138,7 +7181,7 @@ async fn run_query_pinned(
                 // Hold qr_guard alive for the duration of the engine call.
                 let _guard = qr_guard;
                 let _slow = queued.map(Queued::start);
-                with_engine_scope_allow(&allow, || {
+                let evaluate = || {
                     if let Some(select) = select {
                         render_select(gen.snapshot(), &select, fmt, head_only, &budget, &cfg)
                     } else {
@@ -7164,7 +7207,8 @@ async fn run_query_pinned(
                             Err(e) => engine_error_response(&e, &cfg, false),
                         }
                     }
-                })
+                };
+                with_engine_scope_allow(&allow, || audited(reads, evaluate))
             };
             if inline {
                 return run_inline_ask(execute);
@@ -7212,7 +7256,7 @@ async fn run_query_pinned(
                 let Some(slot) = state.try_stream_worker() else {
                     return stream_workers_exhausted();
                 };
-                let held = StreamHeld { qr_guard, slot, slow: slow.map(Timer::hand_off) };
+                let held = StreamHeld { qr_guard, slot, slow: slow.map(Timer::hand_off), reads };
                 return stream_graph_result(gen, query, output, budget, allow, held, &config)
                     .await;
             }
@@ -7226,7 +7270,13 @@ async fn run_query_pinned(
                 // RDF/XML — rather than always emitting N-Triples.
                 // sq-9xoh: under the request-resolved SERVICE egress allowlist.
                 match with_engine_scope_allow(&allow, || {
-                    sparq_engine::construct_or_describe_with_budget(gen.snapshot(), &query, &budget)
+                    audited(reads, || {
+                        sparq_engine::construct_or_describe_with_budget(
+                            gen.snapshot(),
+                            &query,
+                            &budget,
+                        )
+                    })
                 }) {
                     Ok(triples) => {
                         match output.render(&triples) {
@@ -7995,6 +8045,8 @@ struct StreamHeld {
     slot: tokio::sync::OwnedSemaphorePermit,
     /// The slow-query timer, started when the worker runs.
     slow: Option<Queued>,
+    /// Records which graphs the evaluation reads.
+    reads: Option<ReadAudit>,
 }
 
 /// Every query-worker slot is still held: shed the request exactly as the
@@ -8067,7 +8119,9 @@ async fn stream_select_json(
                     std::ops::ControlFlow::Break(())
                 }
             };
-            let result = sparq_engine::query_json_stream_prepared_with_budget(gen.snapshot(), &query, &budget, &mut sink);
+            let result = audited(held.reads.take(), || {
+                sparq_engine::query_json_stream_prepared_with_budget(gen.snapshot(), &query, &budget, &mut sink)
+            });
             // A stopped stream is missing chunks, so it must never claim completion: post no
             // marker and let the body report the closed channel with the recorded reason.
             if stopped {
@@ -8436,7 +8490,7 @@ where
         let mut slow = held.slow.take().map(Queued::start);
         limits.stalled = slow.as_mut().map(Timer::stall_counter);
         with_engine_scope_allow(&allow, || {
-            let result = eval(gen.snapshot(), &budget);
+            let result = audited(held.reads.take(), || eval(gen.snapshot(), &budget));
             // The result owns its terms: release the generation before waiting for the client.
             drop(gen);
             if let Some(slow) = &mut slow {
@@ -12624,6 +12678,7 @@ mod inline_probe_tests {
                             qr_guard: None,
                             slot: raw.try_stream_worker().unwrap(),
                             slow: None,
+                            reads: None,
                         },
                         &raw.config,
                     )
