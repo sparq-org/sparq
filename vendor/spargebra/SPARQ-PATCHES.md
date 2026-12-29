@@ -499,3 +499,16 @@ nothing tells it from `INSERT { GRAPH <b> { ?s ?p ?o } } WHERE { ?s ?p ?o }`. He
 reserved names, and `GraphUpdateOperation::is_graph_copy` reports it. `sparq-server` refuses such
 an operation when the request names a dataset for its `WHERE` clauses. A request that uses the
 reserved names itself is refused in that case too. `tests/update_prologue.rs` covers it.
+
+## 20. Preserve update bases and empty templates
+
+`Update::base_of(index)` gives the base for evaluating an operation, including
+each part of an expanded `ADD`, `COPY` or `MOVE`. The parser leaves
+`operation_bases` empty when every operation uses the final `base_iri`.
+Otherwise the vector follows `operations` in order, including entries without a base.
+
+The printer emits base changes, including a trailing declaration. Parsing an
+absolute IRI under a base preserves its dot segments. Relative references still
+resolve against the current base. The printer writes the `WHERE` pattern directly
+to avoid adding a projection, and emits `INSERT { }` when both templates are empty.
+See `tests/update_prologue.rs`.

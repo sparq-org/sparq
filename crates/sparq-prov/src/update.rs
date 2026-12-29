@@ -235,7 +235,7 @@ impl UpdateDerivation {
 /// data it changes.
 ///
 /// The update is evaluated through the engine's effect-capturing in-place path
-/// ([`sparq_engine::update_in_place_capturing`]), so the returned [`UpdateDerivation`]
+/// ([`sparq_engine::update_in_place_algebra_capturing`]), so the returned [`UpdateDerivation`]
 /// records the **resolved** triples that were actually inserted (the derived data, a
 /// `prov:Entity` that `wasGeneratedBy` the activity) and deleted (retracted data, each a
 /// `prov:Entity` the activity `wasInvalidatedBy`) — not a re-evaluation of the text.
@@ -276,10 +276,12 @@ pub fn derive_update_with_budget(
     budget: &QueryBudget,
 ) -> Result<UpdateDerivation, String> {
     let started = (config.clock)();
-    let effects = sparq_engine::update_in_place_capturing(graph, sparql, budget)?;
+    let update = sparq_engine::parse_update_rec2013(sparql)?;
+    let effects =
+        sparq_engine::update_in_place_algebra_capturing(graph, &update, None, None, budget)?;
     let ended = (config.clock)();
 
-    let kind = kind_label(sparql);
+    let kind = kind_label(&update.operations);
     let (inserted, deleted) = partition_effects(&effects);
 
     let activity = config
@@ -344,112 +346,15 @@ fn terms_to_triple(terms: &[Term; 3]) -> Option<Triple> {
     })
 }
 
-/// A coarse operation-kind label for the activity's `rdfs:label`.
-///
-/// Looks at the leading keyword(s) of the (uppercased-insensitive) update text. A
-/// multi-operation body (or one we don't special-case) is labelled `"SPARQL UPDATE"`.
-/// This is a human-facing annotation only — lineage correctness rests on the resolved
-/// effect log, not this string.
-fn kind_label(sparql: &str) -> &'static str {
-    let upper = sparql.to_ascii_uppercase();
-    let upper = strip_prologue(&upper);
-    // Detect a multi-op body conservatively: more than one top-level operation keyword.
-    if is_multi_op(upper) {
-        return "SPARQL UPDATE";
+fn kind_label(operations: &[spargebra::GraphUpdateOperation]) -> &'static str {
+    use spargebra::GraphUpdateOperation::*;
+    match operations {
+        [InsertData { .. }] => "INSERT DATA",
+        [DeleteData { .. }] => "DELETE DATA",
+        [op @ DeleteInsert { .. }] if !op.is_graph_copy() => "DELETE/INSERT WHERE",
+        [Load { .. }] => "LOAD",
+        _ => "SPARQL UPDATE",
     }
-    if upper.starts_with("INSERT DATA") {
-        "INSERT DATA"
-    } else if upper.starts_with("DELETE DATA") {
-        "DELETE DATA"
-    } else if upper.starts_with("INSERT")
-        || upper.starts_with("DELETE")
-        || upper.starts_with("WITH")
-        || upper.starts_with("USING")
-    {
-        // INSERT { } WHERE, DELETE { } WHERE, DELETE WHERE, WITH … DELETE/INSERT, etc.
-        "DELETE/INSERT WHERE"
-    } else if upper.starts_with("LOAD") {
-        "LOAD"
-    } else {
-        // CLEAR / DROP / CREATE / ADD / COPY / MOVE — or anything else.
-        "SPARQL UPDATE"
-    }
-}
-
-/// Skip declarations and comments before an operation in uppercased update text.
-fn strip_prologue(mut rest: &str) -> &str {
-    loop {
-        rest = rest.trim_start();
-        if rest.starts_with('#') {
-            rest = rest.split_once(['\r', '\n']).map_or("", |(_, tail)| tail);
-        } else if rest.starts_with("PREFIX") || rest.starts_with("BASE") {
-            let Some((_, tail)) = rest.split_once('>') else {
-                return rest;
-            };
-            rest = tail;
-        } else {
-            return rest;
-        }
-    }
-}
-
-/// True if the update body contains more than one top-level operation, separated by `;`.
-/// A conservative scan that ignores `;` inside `<…>` IRIs and `"…"`/`'…'` string
-/// literals (where a semicolon is data, or a Turtle predicate-list separator inside a
-/// template — which is also not an operation boundary). Cosmetic-only.
-fn is_multi_op(upper: &str) -> bool {
-    // We only need "is there a top-level `;` followed by a non-empty operation?".
-    let bytes = upper.as_bytes();
-    let mut depth_iri = false;
-    let mut in_dq = false;
-    let mut in_sq = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        match c {
-            b'<' if !in_dq && !in_sq => depth_iri = true,
-            b'>' if depth_iri => depth_iri = false,
-            b'"' if !in_sq && !depth_iri => in_dq = !in_dq,
-            b'\'' if !in_dq && !depth_iri => in_sq = !in_sq,
-            b';' if !depth_iri && !in_dq && !in_sq => {
-                // A top-level ';' — is anything non-blank after it?
-                if upper[i + 1..].trim().is_empty() {
-                    return false; // trailing separator only
-                }
-                // A ';' at the top level separates operations ONLY outside a template
-                // `{ … }`. Templates use ';' as Turtle predicate-list shorthand, so a
-                // top-level ';' inside braces is NOT an operation boundary. Track brace
-                // depth to tell them apart.
-                return has_top_level_semicolon(upper);
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Precise check: a `;` at brace-depth 0, outside IRIs/strings, with a following op.
-fn has_top_level_semicolon(upper: &str) -> bool {
-    let bytes = upper.as_bytes();
-    let (mut brace, mut iri, mut dq, mut sq) = (0i32, false, false, false);
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'<' if !dq && !sq => iri = true,
-            b'>' if iri => iri = false,
-            b'"' if !sq && !iri => dq = !dq,
-            b'\'' if !dq && !iri => sq = !sq,
-            b'{' if !iri && !dq && !sq => brace += 1,
-            b'}' if !iri && !dq && !sq => brace -= 1,
-            b';' if brace == 0 && !iri && !dq && !sq => {
-                return !strip_prologue(&upper[i + 1..]).is_empty();
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    false
 }
 
 #[cfg(test)]
@@ -487,6 +392,19 @@ mod tests {
 
     fn lines(d: &UpdateDerivation) -> HashSet<String> {
         d.prov_graph().iter().map(line).collect()
+    }
+
+    #[test]
+    fn kind_label_ignores_a_trailing_prologue() {
+        let body = "INSERT DATA { <urn:s> <urn:p> 1 } ; PREFIX x: <urn:x:>";
+        for (tail, label) in [
+            ("", "INSERT DATA"),
+            (" # next\nbase <http://e/>", "INSERT DATA"),
+            (" CLEAR ALL", "SPARQL UPDATE"),
+        ] {
+            let parsed = sparq_engine::parse_update_rec2013(&format!("{body}{tail}")).unwrap();
+            assert_eq!(kind_label(&parsed.operations), label);
+        }
     }
 
     #[test]
@@ -765,44 +683,60 @@ mod tests {
     }
 
     #[test]
-    fn kind_label_classifies_operations() {
-        assert_eq!(kind_label("INSERT DATA { <a> <b> <c> }"), "INSERT DATA");
-        assert_eq!(kind_label("DELETE DATA { <a> <b> <c> }"), "DELETE DATA");
-        assert_eq!(
-            kind_label("PREFIX ex: <http://ex/> INSERT { ?s ?p ?o } WHERE { ?s ?p ?o }"),
-            "DELETE/INSERT WHERE"
-        );
-        assert_eq!(
-            kind_label("DELETE WHERE { ?s ?p ?o }"),
-            "DELETE/INSERT WHERE"
-        );
-        assert_eq!(
-            kind_label("WITH <http://g/> DELETE { ?s ?p ?o } WHERE { ?s ?p ?o }"),
-            "DELETE/INSERT WHERE"
-        );
-        assert_eq!(kind_label("LOAD <http://ex/doc>"), "LOAD");
-        assert_eq!(kind_label("CLEAR DEFAULT"), "SPARQL UPDATE");
-        // A multi-op body is labelled generically.
-        assert_eq!(
-            kind_label("INSERT DATA { <a> <b> <c> } ; DELETE DATA { <a> <b> <c> }"),
-            "SPARQL UPDATE"
-        );
+    fn labels_follow_parsed_operations() {
+        for (text, label) in [
+            ("INSERT DATA { <urn:s> <urn:p> 1 } # a; b", "INSERT DATA"),
+            (
+                "DELETE WHERE {} ; # trailing comment",
+                "DELETE/INSERT WHERE",
+            ),
+            (
+                "INSERT {} WHERE { FILTER(1 < 2) } ; CLEAR DEFAULT",
+                "SPARQL UPDATE",
+            ),
+            ("ADD DEFAULT TO <urn:g>", "SPARQL UPDATE"),
+        ] {
+            let derivation = derive_update(&mut Graph::new(), text, cfg()).unwrap();
+            assert_eq!(derivation.kind, label, "{text}");
+        }
     }
 
     #[test]
-    fn semicolon_inside_template_is_not_a_multi_op() {
-        // Turtle predicate-list ';' inside the INSERT template is NOT an op boundary.
-        assert_eq!(
-            kind_label(
-                "PREFIX ex: <http://ex/> INSERT { ?s ex:a 1 ; ex:b 2 } WHERE { ?s ex:age ?o }"
+    fn kind_label_classifies_operations() {
+        for (text, label) in [
+            (
+                "BASE <http://e/> INSERT DATA { <s> <p> 'a; b' } ;",
+                "INSERT DATA",
             ),
-            "DELETE/INSERT WHERE"
-        );
-        // A ';' inside a string literal is data, not an op boundary.
-        assert_eq!(
-            kind_label("INSERT DATA { <http://ex/s> <http://ex/p> \"a; b\" }"),
-            "INSERT DATA"
-        );
+            (
+                "PREFIX x: <urn:x:> DELETE DATA { x:s x:p 1 }",
+                "DELETE DATA",
+            ),
+            ("DELETE WHERE { ?s ?p ?o }", "DELETE/INSERT WHERE"),
+            ("INSERT {} WHERE {}", "DELETE/INSERT WHERE"),
+            (
+                "WITH <urn:g> DELETE { ?s ?p ?o } WHERE { ?s ?p ?o }",
+                "DELETE/INSERT WHERE",
+            ),
+            (
+                "INSERT { ?s <urn:p> 1 ; <urn:q> 2 } USING <urn:g> WHERE { ?s ?p ?o }",
+                "DELETE/INSERT WHERE",
+            ),
+            ("LOAD <http://ex/doc>", "LOAD"),
+            ("CLEAR DEFAULT", "SPARQL UPDATE"),
+            ("CREATE GRAPH <urn:g>", "SPARQL UPDATE"),
+            ("DROP GRAPH <urn:g>", "SPARQL UPDATE"),
+            ("COPY DEFAULT TO <urn:g>", "SPARQL UPDATE"),
+            ("MOVE DEFAULT TO <urn:g>", "SPARQL UPDATE"),
+            ("ADD DEFAULT TO DEFAULT", "SPARQL UPDATE"),
+            (
+                "INSERT DATA { <urn:a;b> <urn:p> 'a; b' } ; DROP DEFAULT",
+                "SPARQL UPDATE",
+            ),
+        ] {
+            let update = sparq_engine::parse_update_rec2013(text).unwrap();
+            assert_eq!(kind_label(&update.operations), label, "{text}");
+        }
     }
 
     #[test]
@@ -1052,90 +986,6 @@ mod tests {
         assert_eq!(deleted[0].object, term("http://ex/c"));
     }
 
-    /// `strip_prologue` skips a leading `BASE <…>` declaration (as well as `PREFIX`) so
-    /// `kind_label` classifies the first real operation, not the prologue keyword.
-    #[test]
-    fn kind_label_strips_base_prologue() {
-        assert_eq!(
-            kind_label("BASE <http://ex/> INSERT DATA { <s> <p> <o> }"),
-            "INSERT DATA"
-        );
-        // Mixed BASE + PREFIX prologue before the operation.
-        assert_eq!(
-            kind_label("BASE <http://ex/> PREFIX ex: <http://ex/> DELETE DATA { <s> <p> <o> }"),
-            "DELETE DATA"
-        );
-    }
-
-    #[test]
-    fn kind_label_ignores_a_trailing_prologue() {
-        let body = "INSERT DATA { <urn:s> <urn:p> 1 } ; PREFIX x: <urn:x:>";
-        assert_eq!(kind_label(body), "INSERT DATA");
-        assert_eq!(
-            kind_label(&format!("{body} # next\nbase <http://e/>")),
-            "INSERT DATA"
-        );
-        assert_eq!(kind_label(&format!("{body} CLEAR ALL")), "SPARQL UPDATE");
-    }
-
-    #[test]
-    fn kind_label_trailing_semicolon_is_single_op() {
-        assert_eq!(
-            kind_label("INSERT DATA { <a> <b> <c> } ;"),
-            "INSERT DATA",
-            "a lone trailing ';' is not a second operation"
-        );
-        // Whitespace after the trailing ';' is also not an op.
-        assert_eq!(kind_label("INSERT DATA { <a> <b> <c> } ;   "), "INSERT DATA");
-    }
-
-    /// A `;` inside a single-quoted string literal and inside an IRI is data / part of the
-    /// term, never an operation boundary — `is_multi_op`/`has_top_level_semicolon` must
-    /// ignore both. (Covers the single-quote and IRI-skip arms of both scanners.)
-    #[test]
-    fn semicolon_in_squote_and_iri_is_not_a_boundary() {
-        // ';' inside a single-quoted literal in INSERT DATA: still one op.
-        assert_eq!(
-            kind_label("INSERT DATA { <http://ex/s> <http://ex/p> 'a; b' }"),
-            "INSERT DATA"
-        );
-        // ';' that only ever appears inside an <IRI> is not a boundary.
-        assert_eq!(
-            kind_label("INSERT DATA { <http://ex/a;b> <http://ex/p> <http://ex/o> }"),
-            "INSERT DATA"
-        );
-        // A genuine top-level ';' (outside braces/strings/IRIs) IS a multi-op boundary.
-        assert_eq!(
-            kind_label("DROP DEFAULT ; CREATE GRAPH <http://ex/g>"),
-            "SPARQL UPDATE"
-        );
-    }
-
-    /// A multi-op body whose FIRST operation contains a quoted `;` (inside a template
-    /// literal) before the real top-level `;` op-boundary: the precise second-pass scanner
-    /// (`has_top_level_semicolon`) must skip the in-string `;` (tracking both double- and
-    /// single-quote state) and still find the genuine boundary ⇒ multi-op.
-    #[test]
-    fn quoted_semicolon_before_real_boundary_is_still_multi_op() {
-        // Double-quoted ';' inside the first INSERT DATA template, then a real ';' boundary.
-        assert_eq!(
-            kind_label(
-                "INSERT DATA { <http://ex/s> <http://ex/p> \"a; b\" } ; DROP DEFAULT"
-            ),
-            "SPARQL UPDATE"
-        );
-        // Single-quoted ';' inside the first template, then a real ';' boundary.
-        assert_eq!(
-            kind_label(
-                "INSERT DATA { <http://ex/s> <http://ex/p> 'a; b' } ; CREATE GRAPH <http://ex/g>"
-            ),
-            "SPARQL UPDATE"
-        );
-    }
-
-    // ── sq-qcnn.39: mutation-kill additions — exact prov_graph triple counts,
-    // prov:value annotation check, and USING keyword coverage. ─────
-
     /// `UpdateDerivation::prov_graph()` for an INSERT…WHERE update (inserts non-empty,
     /// 1 used input, no agent) must emit exactly 9 triples (5 activity: type/label/value/
     /// startedAt/endedAt; 3 entity: type/wasGeneratedBy/wasDerivedFrom; 1 used).
@@ -1221,28 +1071,6 @@ mod tests {
         );
     }
 
-    /// `kind_label` must classify a `USING`-prefixed update as `"DELETE/INSERT WHERE"`.
-    /// The `USING` form is covered by the same branch as `WITH` / `INSERT` / `DELETE`
-    /// (`starts_with("INSERT") || starts_with("DELETE") || starts_with("WITH") || starts_with("USING")`).
-    /// Not having a direct test for `USING` leaves that branch arm unexercised by an
-    /// exact-value assertion, allowing a mutation that removes the `starts_with("USING")`
-    /// conjunct to survive. sq-qcnn.39
-    #[test]
-    fn kind_label_using_is_delete_insert_where() {
-        assert_eq!(
-            kind_label("USING <http://ex/g> DELETE { ?s ?p ?o } WHERE { ?s ?p ?o }"),
-            "DELETE/INSERT WHERE"
-        );
-        // PREFIX-stripped form (strip_prologue removes the prologue, USING is then first).
-        assert_eq!(
-            kind_label(
-                "PREFIX ex: <http://ex/> USING <http://ex/g> \
-                 DELETE { ?s ex:p ?o } WHERE { ?s ex:p ?o }"
-            ),
-            "DELETE/INSERT WHERE"
-        );
-    }
-
     /// Pins the exact minted activity and entity IRIs for a known UPDATE derivation
     /// (fixed clock + fixed query text). The IRI is:
     ///   `urn:sparq:prov:{role}:{s_nanos:x}-{e_nanos:x}-{fnv1a(query):016x}`
@@ -1264,215 +1092,6 @@ mod tests {
             d.entity().as_str(),
             "urn:sparq:prov:entity:17979cfe362a0000-17979cfe362a0000-5125ddbf0b0c39fd",
             "entity IRI must match FNV-1a XOR hash of the update text + fixed-clock nanos"
-        );
-    }
-
-    // ── sq-d6hen: mutation hardening (from #1723) — direct truth-table tests over the
-    // `is_multi_op` / `has_top_level_semicolon` boolean state machines. Testing only via
-    // `kind_label` lets first-pass mutants survive, because `has_top_level_semicolon` is
-    // a correcting second pass; these rows pin each scanner state (IRI / double-quote /
-    // single-quote / brace-depth) and each cross-state guard directly.
-    //
-    // Triage note for future mutation runs: mutants that make `is_multi_op`'s FIRST pass
-    // over-detect a `;` (e.g. `&&` → `||` on its guards) are semantically EQUIVALENT and
-    // unkillable — a falsely-detected in-term `;` can never have a blank tail (the term's
-    // closing delimiter follows it), so control always defers to the precise second pass,
-    // which returns the correct global answer. Only under-detection, stuck-state, and
-    // second-pass mutants are killable; the rows below cover those. ──────────
-
-    /// Baseline rows: presence/absence of a top-level `;`, the non-blank-tail
-    /// requirement, and degenerate inputs (a bare `;` also pins the `i + 1` tail-slice
-    /// arithmetic: `i - 1` underflows, `i * 1` would report the `;` itself as a tail).
-    #[test]
-    fn has_top_level_semicolon_baseline_truth_table() {
-        assert!(
-            has_top_level_semicolon("A ; B"),
-            "top-level ';' with a following op"
-        );
-        assert!(!has_top_level_semicolon("A B"), "no ';' at all");
-        assert!(!has_top_level_semicolon("A ;"), "blank tail after ';'");
-        assert!(
-            !has_top_level_semicolon("A ;   "),
-            "whitespace-only tail after ';'"
-        );
-        assert!(!has_top_level_semicolon(";"), "bare separator, no ops");
-        assert!(!has_top_level_semicolon(""), "empty input");
-    }
-
-    /// Brace-depth rows: a `;` inside `{ … }` is Turtle predicate-list shorthand, never
-    /// an op boundary; a `;` after the braces close is. The close-then-`;` row kills
-    /// `+=`/`-=` swaps on the depth counter; the unbalanced-`}` row pins `brace == 0`
-    /// exactly (a `<=`/`<` mutant would accept the negative depth).
-    #[test]
-    fn has_top_level_semicolon_brace_depth_truth_table() {
-        assert!(
-            !has_top_level_semicolon("{ A ; B }"),
-            "';' inside braces is a predicate list, not a boundary"
-        );
-        assert!(
-            has_top_level_semicolon("{ A } ; B"),
-            "';' after braces close IS a boundary"
-        );
-        assert!(
-            !has_top_level_semicolon("{ { A ; B } } C"),
-            "';' at nested depth 2 is not a boundary"
-        );
-        assert!(
-            has_top_level_semicolon("{ { A } } ; B"),
-            "';' after nested braces close back to depth 0"
-        );
-        assert!(
-            !has_top_level_semicolon("} ; A"),
-            "';' at negative depth (unbalanced '}}') is not depth 0"
-        );
-    }
-
-    /// Term-skip rows: a `;` inside an `<IRI>` / `"…"` / `'…'` is data; once the term
-    /// closes, a following `;` is a real boundary (the true rows kill stuck-state
-    /// mutants where a toggle becomes `= true`).
-    #[test]
-    fn has_top_level_semicolon_term_skip_truth_table() {
-        assert!(!has_top_level_semicolon("<A;B> C"), "';' inside an IRI");
-        assert!(
-            has_top_level_semicolon("<A;B> ; C"),
-            "IRI closes, then a real ';'"
-        );
-        assert!(
-            !has_top_level_semicolon("\"A;B\" C"),
-            "';' inside a double-quoted literal"
-        );
-        assert!(
-            has_top_level_semicolon("\"A;B\" ; C"),
-            "double-quoted literal closes, then a real ';'"
-        );
-        assert!(
-            !has_top_level_semicolon("'A;B' C"),
-            "';' inside a single-quoted literal"
-        );
-        assert!(
-            has_top_level_semicolon("'A;B' ; C"),
-            "single-quoted literal closes, then a real ';'"
-        );
-    }
-
-    /// Cross-state guard rows: each row is true ONLY if the named state-opening byte is
-    /// inert while a different state is active — dropping any one guard conjunct
-    /// (or `&&` → `||`) leaves the scanner stuck in a phantom state so the trailing
-    /// real `;` is missed.
-    #[test]
-    fn has_top_level_semicolon_cross_state_guard_truth_table() {
-        assert!(
-            has_top_level_semicolon("\"A'B\" ; C"),
-            "'\\'' inside a double-quoted literal must not open single-quote state"
-        );
-        assert!(
-            has_top_level_semicolon("'A\"B' ; C"),
-            "'\"' inside a single-quoted literal must not open double-quote state"
-        );
-        assert!(
-            has_top_level_semicolon("<A\"B> ; C"),
-            "'\"' inside an IRI must not open double-quote state"
-        );
-        assert!(
-            has_top_level_semicolon("<A'B> ; C"),
-            "'\\'' inside an IRI must not open single-quote state"
-        );
-        assert!(
-            has_top_level_semicolon("\"A<B\" ; C"),
-            "'<' inside a double-quoted literal must not open IRI state"
-        );
-        assert!(
-            has_top_level_semicolon("'A<B' ; C"),
-            "'<' inside a single-quoted literal must not open IRI state"
-        );
-        assert!(
-            has_top_level_semicolon("\"A{B\" ; C"),
-            "'{{' inside a double-quoted literal must not bump brace depth"
-        );
-        assert!(
-            has_top_level_semicolon("'A{B' ; C"),
-            "'{{' inside a single-quoted literal must not bump brace depth"
-        );
-        assert!(
-            has_top_level_semicolon("<A{B> ; C"),
-            "'{{' inside an IRI must not bump brace depth"
-        );
-        assert!(
-            has_top_level_semicolon("\"A}B\" ; C"),
-            "'}}' inside a double-quoted literal must not drop brace depth below 0"
-        );
-        assert!(
-            has_top_level_semicolon("'A}B' ; C"),
-            "'}}' inside a single-quoted literal must not drop brace depth below 0"
-        );
-        assert!(
-            has_top_level_semicolon("<A}B> ; C"),
-            "'}}' inside an IRI must not drop brace depth below 0"
-        );
-        assert!(
-            has_top_level_semicolon("A > B ; C"),
-            "a stray '>' with no open IRI is inert"
-        );
-    }
-
-    /// `is_multi_op` first-pass truth table: baseline rows plus the trailing-separator
-    /// early return (a bare `;` also pins the first pass's `i + 1` tail slice).
-    #[test]
-    fn is_multi_op_baseline_truth_table() {
-        assert!(
-            is_multi_op("DROP DEFAULT ; CREATE GRAPH <HTTP://EX/G>"),
-            "a genuine top-level op boundary"
-        );
-        assert!(!is_multi_op("DROP DEFAULT"), "single op, no ';'");
-        assert!(!is_multi_op("DROP DEFAULT ;"), "lone trailing separator");
-        assert!(
-            !is_multi_op("DROP DEFAULT ;   "),
-            "trailing separator + whitespace"
-        );
-        assert!(!is_multi_op(";"), "bare separator, no ops");
-        assert!(!is_multi_op(""), "empty input");
-        // First pass has no brace tracking, so it detects this ';' and must defer to
-        // the precise pass, which rejects it (predicate-list shorthand).
-        assert!(
-            !is_multi_op("INSERT DATA { <S> <P> <O> ; <P2> <O2> }"),
-            "';' inside a template is not a boundary"
-        );
-    }
-
-    /// `is_multi_op` state rows: each true row requires the first pass to correctly
-    /// LEAVE a term state again (a toggle mutated to `= true` sticks and hides the real
-    /// boundary); the cross-guard rows mirror the precise pass's guard conjuncts.
-    #[test]
-    fn is_multi_op_state_tracking_truth_table() {
-        assert!(!is_multi_op("CREATE GRAPH <HTTP://EX/A;B>"), "';' only inside an IRI");
-        assert!(!is_multi_op("X \"A;B\""), "';' only inside a double-quoted literal");
-        assert!(!is_multi_op("X 'A;B'"), "';' only inside a single-quoted literal");
-        assert!(is_multi_op("<A> ; B"), "IRI closes, then a real boundary");
-        assert!(is_multi_op("\"A\" ; B"), "double quote closes, then a real boundary");
-        assert!(is_multi_op("'A' ; B"), "single quote closes, then a real boundary");
-        assert!(
-            is_multi_op("\"A<B\" ; C"),
-            "'<' inside a double-quoted literal must not open IRI state"
-        );
-        assert!(
-            is_multi_op("'A<B' ; C"),
-            "'<' inside a single-quoted literal must not open IRI state"
-        );
-        assert!(
-            is_multi_op("<A\"B> ; C"),
-            "'\"' inside an IRI must not open double-quote state"
-        );
-        assert!(
-            is_multi_op("<A'B> ; C"),
-            "'\\'' inside an IRI must not open single-quote state"
-        );
-        assert!(
-            is_multi_op("\"A'B\" ; C"),
-            "'\\'' inside a double-quoted literal must not open single-quote state"
-        );
-        assert!(
-            is_multi_op("'A\"B' ; C"),
-            "'\"' inside a single-quoted literal must not open double-quote state"
         );
     }
 }

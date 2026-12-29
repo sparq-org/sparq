@@ -55,6 +55,7 @@ Replicas and relays that never evaluate a request use `Replica`, without the fea
   history, move to a later membership epoch. It recovers from a crash.
 - **`OriginEvaluator`** (`origin-update`, off by default) — a `Replica` that takes SPARQL 1.1 Update.
   `INSERT DATA`, `DELETE DATA` and `DELETE`/`INSERT … WHERE` become one atomic envelope per request.
+  Each operation resolves relative strings in `IRI()` and `URI()` against its own `BASE`.
   Blank nodes become skolem IRIs. A request repeated under its idempotency key returns the first
   envelope, also after a restart. `graph()` is a `sparq_core::Graph` that follows every change.
   `QueryView` and `LocalDelta::seal` are the same without a `Replica`, for other kinds of storage.

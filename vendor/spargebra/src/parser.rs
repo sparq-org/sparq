@@ -211,8 +211,16 @@ impl SparqlParser {
             Err(e) => return Err(SparqlSyntaxErrorKind::Syntax(e).into()),
         };
         check_if_insert_data_are_sharing_blank_nodes(&operations)?;
+        if state.operation_bases.iter().all(|base| *base == state.base_iri) {
+            state.operation_bases.clear();
+        } else {
+            state
+                .finish_operation_bases()
+                .map_err(|_| SparqlSyntaxErrorKind::ExpandsTooFar)?;
+        }
         Ok((Update {
             operations,
+            operation_bases: state.operation_bases,
             base_iri: state.base_iri,
         }, state.versions))
     }
@@ -1626,6 +1634,8 @@ impl Borrow<AggregateExpression> for Aggregate {
 
 pub struct ParserState {
     versions: Vec<String>,
+    operation_count: usize,
+    operation_bases: Vec<Option<Iri<String>>>,
     base_iri: Option<Iri<String>>,
     prefixes: HashMap<String, String>,
     custom_aggregate_functions: HashSet<NamedNode>,
@@ -1670,6 +1680,8 @@ impl ParserState {
     ) -> Self {
         Self {
             versions: Vec::new(),
+            operation_count: 0,
+            operation_bases: Vec::new(),
             base_iri,
             prefixes,
             custom_aggregate_functions,
@@ -1775,6 +1787,18 @@ impl ParserState {
     fn leave_recursion<T>(&mut self, content: Option<T>) -> Result<T, &'static str> {
         self.recursion_depth -= 1;
         content.ok_or("nested content")
+    }
+
+    // Only copy a base once a later declaration makes the shared base insufficient.
+    fn finish_operation_bases(&mut self) -> Result<(), &'static str> {
+        let count = self.operation_count - self.operation_bases.len();
+        if count != 0 {
+            let len = self.base_iri.as_ref().map_or(0, |iri| iri.as_str().len());
+            self.charge(count.saturating_mul(len))?;
+            self.operation_bases
+                .resize(self.operation_count, self.base_iri.clone());
+        }
+        Ok(())
     }
 
     fn parse_iri(&self, iri: String) -> Result<Iri<String>, IriParseError> {
@@ -1983,8 +2007,12 @@ parser! {
 
         rule Prologue() = (BaseDecl() _ / PrefixDecl() _ / VersionDecl() _)* {}
 
-        rule BaseDecl() = i("BASE") _ i:IRIREF() {
-            state.base_iri = Some(i)
+        rule BaseDecl() = i("BASE") _ i:IRIREF() {?
+            if state.base_iri.as_ref() != Some(&i) {
+                state.finish_operation_bases()?;
+                state.base_iri = Some(i);
+            }
+            Ok(())
         }
 
         rule PrefixDecl() = i("PREFIX") _ ns:PNAME_NS() _ i:IRIREF() {
@@ -2185,7 +2213,10 @@ parser! {
         rule Update_element() -> Vec<GraphUpdateOperation> = u:Update_item() (Update_separator() / ![_]) { u }
         // VERSION stays an error here: the engine reads labels from the first prologue only.
         rule Update_separator() = ";" _ (BaseDecl() _ / PrefixDecl() _)* {}
-        rule Update_item() -> Vec<GraphUpdateOperation> = u:Update1() Update_clear() _ { u }
+        rule Update_item() -> Vec<GraphUpdateOperation> = u:Update1() Update_clear() _ {
+            state.operation_count += u.len();
+            u
+        }
         rule Update_clear() = {
             state.used_bnodes.clear();
             state.currently_used_bnodes.clear();

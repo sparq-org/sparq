@@ -19,6 +19,7 @@ pub(super) fn parse(request: &str) -> Result<Vec<Update>, UpdateError> {
         return Err(refused_form(form));
     }
     let mut operations = Vec::with_capacity(update.operations.len());
+    let mut bases = update.operation_bases.into_iter();
     for operation in update.operations {
         let operation = match operation {
             GraphUpdateOperation::InsertData { data } => {
@@ -34,7 +35,8 @@ pub(super) fn parse(request: &str) -> Result<Vec<Update>, UpdateError> {
             GraphUpdateOperation::Drop { .. } => return Err(refused_form("DROP")),
         };
         operations.push(Update {
-            base_iri: None,
+            base_iri: bases.next().unwrap_or_else(|| update.base_iri.clone()),
+            operation_bases: Vec::new(),
             operations: vec![operation],
         });
     }
@@ -44,7 +46,7 @@ pub(super) fn parse(request: &str) -> Result<Vec<Update>, UpdateError> {
 /// The IRIs `operation` mentions, or a refusal when it mentions an RDF 1.2
 /// term, which is outside the profile's RDF 1.1 model.
 pub(super) fn iris(operation: &Update) -> Result<Vec<String>, UpdateError> {
-    let text = operation.to_string();
+    let text = operation.operations[0].to_string();
     let mut iris = Vec::new();
     let mut at = 0;
     while at < text.len() {
