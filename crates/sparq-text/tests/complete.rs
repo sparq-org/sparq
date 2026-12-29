@@ -98,3 +98,10 @@ fn default_index_introspection_is_empty() {
     assert_eq!(index.heap_bytes(), 0);
     assert!(index.complete("anything", 10, None).is_empty());
 }
+
+#[test]
+fn candidate_kinds_have_stable_names() {
+    assert_eq!(CandidateKind::Iri.name(), "iri");
+    assert_eq!(CandidateKind::LocalName.name(), "localName");
+    assert_eq!(CandidateKind::Label(1).name(), "label");
+}

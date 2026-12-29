@@ -113,8 +113,8 @@ in-crate primitive.
 - **Tier-1 — in-process counting tier — BUILT.** `metrics.rs` (`CommCounter`) records the
   *modelled* communication a real deployment would pay, derived deterministically from
   `(n, t, sizes)`: `field_elements_opened` / `field_elements_shared`, `multiplications`,
-  `mult_rounds` / `open_rounds` (sequential upper bound) **and** `batched_rounds` (lower
-  bound when independent ops collapse into one network round), plus `bytes_per_party`
+  `mult_rounds` / `open_rounds` (sequential upper bound) **and** `batched_rounds` (logical
+  rounds when independent ops share a round, where a local product counts as one), plus `bytes_per_party`
   (8 bytes/field-element = `FIELD_BYTES`) and `total_bytes`. `bench.rs` is the matrix runner
   that drives the representative operators across the `{2,3,5,7}` × query-class grid and reads
   these counters off, emitting a stable JSON shape (`MatrixResults::to_json`, labelled
@@ -329,9 +329,9 @@ on WAN). The all-pairs `O(\|L\|·\|R\|)` opens are also a **round-count explosio
 network (one open per pair). The harness now *measures* this rather than only modelling it: the
 hidden-join cell runs over the real loopback transport (`transport.rs::run_cell_networked`,
 the `MulAndOpen` step) so the bytes/rounds are observed, and `CommCounter`'s
-`batched_rounds` lower bound records that the `\|L\|·\|R\|` equalities are mutually independent
+`batched_rounds` records that the `\|L\|·\|R\|` equalities are mutually independent
 (they collapse into ~one network round if batched) — the difference between the sequential
-upper bound and the batched lower bound IS the round-count-explosion risk, made explicit. The
+upper bound and the batched logical rounds IS the round-count-explosion risk, made explicit. The
 shaped WAN slowdown awaits the netem/EC2 run (`netprofiles.rs::wan()` + sq-hoaj).
 
 #### UNION

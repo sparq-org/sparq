@@ -416,9 +416,9 @@ and the crate remains research-grade and externally unaudited (`sq-qhy4` pending
      to in-crate `*_through` functions taking `&mut dyn DistributedRandomness`, and
      `disclose_threshold_verdict` mints its dealer from the backend as before and hands it to the
      seam-taking helpers.
-   - The hidden-key **DISTINCT** (`hidden_distinct`) sort-and-scan stage — the key sharings via
-     `vss_own_input`, every conditional swap and AND via `degree_reduce_through`, every
-     lexicographic comparison / equality via the `compare` `*_through` chain
+   - The hidden-key **DISTINCT** (`hidden_distinct`) sort-and-scan stage — the sharings of keys and
+     packed terms via `vss_own_input`, both before the sort, and every comparison, swap and
+     equality via `shared_table::TableCircuit`
      (`distinct_hidden_pairs_slots_through`; the public functions delegate with the backend's
      dealer).
    - The hidden **property-path** chain and bounded / alternation union (`hidden_path`) — every

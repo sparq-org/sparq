@@ -25,11 +25,15 @@
 //! each holder.
 //!
 //! A party prints one line of JSON with the answer and the cost of each phase.
+//! The `plan` field gives the plan digest in hash byte order as lowercase hex.
 //!
 //! For `sparql`, `QUERY` is a file with a query of the class in `sparq_mpc::three_party::sparql`,
 //! and `DATA` is a file with the N-Quads of one holder. `LIMITS` has lines like those of a plan:
 //! `fact 10 10`, one line `register 5 5` for each other table, `max-value 1000`, and for a query with
 //! groups one line `group TERM` for each group, with an IRI or a string in N-Triples.
+//! One optional line `layout columns` or `layout rows` forces the layout.
+//! Holders and parties compare the query and the ordered group list through the plan.
+//! Use identical query bytes, including white space.
 
 use std::error::Error;
 use std::net::TcpListener;
@@ -37,11 +41,12 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use rayon::prelude::*;
 use sparq_core::Graph;
 use sparq_mpc::three_party::sparql::{Limits, SumQuery};
 use sparq_mpc::three_party::{
-    connect_holder, connect_party, run, run_in_process, share_rows, Answer, FactRow, HolderRows,
-    JoinKey, Outcome, Party, Plan, RegisterRow,
+    connect_holder, connect_party, digest_hex, run, run_in_process, share_rows, Answer, FactRow,
+    HolderRows, JoinKey, Layout, Outcome, Party, Plan, RegisterRow,
 };
 
 /// How long a program waits for the others to start. A holder first reads and checks its data.
@@ -69,12 +74,8 @@ fn command(args: &[&str]) -> Result<()> {
         ["sparql-plan", query, limits] => sparql_plan(query, limits),
         ["sparql-holder", holder, plan, query, limits, data, p0, p1, p2] => {
             let (query, limits) = (read_query(query)?, read_limits(limits)?);
-            send(
-                holder,
-                plan,
-                query.rows(&read_graph(data)?, &limits)?,
-                [p0, p1, p2],
-            )
+            let rows = query.rows(&read_graph(data)?, &limits)?;
+            send(holder, &read_plan(plan)?, rows, [p0, p1, p2])
         }
         ["sparql", query, limits, ref data @ ..] => sparql(query, limits, data),
         _ => Err("see the comment at the top of the source for the arguments".into()),
@@ -146,8 +147,9 @@ fn json(id: usize, outcome: &Outcome, seconds: f64) -> String {
         .collect();
     let phases = phases.join(",");
     let peak = peak_memory().map_or("null".into(), |bytes| bytes.to_string());
+    let plan = digest_hex(&outcome.plan);
     format!(
-        "{{\"party\":{id},\"answer\":{answer},\"seconds\":{seconds:.6},\"peak_memory_bytes\":{peak},\"phases\":[{phases}]}}"
+        "{{\"party\":{id},\"plan\":\"{plan}\",\"answer\":{answer},\"seconds\":{seconds:.6},\"peak_memory_bytes\":{peak},\"phases\":[{phases}]}}"
     )
 }
 
@@ -159,57 +161,82 @@ fn peak_memory() -> Option<u64> {
 }
 
 fn share(holder: &str, plan: &str, folder: &Path, parties: [&str; 3]) -> Result<()> {
-    let joins = read_plan(plan)?.query().joins.len();
-    send(holder, plan, read_rows(folder, joins)?, parties)
+    let plan = read_plan(plan)?;
+    let rows = read_rows(folder, &plan)?;
+    send(holder, &plan, rows, parties)
 }
 
-fn send(holder: &str, plan: &str, rows: HolderRows, parties: [&str; 3]) -> Result<()> {
-    let (holder, plan) = (holder.parse()?, read_plan(plan)?);
+fn send(holder: &str, plan: &Plan, rows: HolderRows, parties: [&str; 3]) -> Result<()> {
+    let holder = holder.parse()?;
     let mut links = connect_holder(holder, parties, PATIENCE)?;
-    share_rows(&plan, holder, &rows, &mut links)?;
+    share_rows(plan, holder, &rows, &mut links)?;
     for link in links {
         link.finish()?;
     }
     Ok(())
 }
 
-fn read_rows(folder: &Path, joins: usize) -> Result<HolderRows> {
-    let lines = |name: String, columns: usize| -> Result<Vec<Vec<String>>> {
-        let path = folder.join(&name);
-        if !path.exists() {
-            return Ok(vec![]);
-        }
-        let text = std::fs::read_to_string(path)?;
-        let mut rows = vec![];
-        for (at, line) in text.lines().enumerate() {
-            let cells: Vec<String> = line.split('\t').map(str::to_string).collect();
-            if cells.len() != columns {
-                return Err(format!("{name}, line {}: not {columns} columns", at + 1).into());
-            }
-            rows.push(cells);
-        }
-        Ok(rows)
-    };
-    let mut fact = vec![];
-    for cells in lines("fact.tsv".into(), joins + 2)? {
-        fact.push(FactRow {
+fn read_table<T: Send>(
+    folder: &Path,
+    name: &str,
+    columns: usize,
+    parse: impl Fn(&[&str]) -> std::result::Result<T, std::num::ParseIntError> + Sync,
+) -> Result<Vec<T>> {
+    let path = folder.join(name);
+    if !path.exists() {
+        return Ok(vec![]);
+    }
+    let text = std::fs::read_to_string(path)?;
+    let lines: Vec<_> = text.lines().collect();
+    // Collect in file order before propagating an error. A later line
+    // may finish first. Each task reuses its slice of borrowed cells.
+    let rows: Vec<_> = lines
+        .into_par_iter()
+        .enumerate()
+        .map_init(
+            || Vec::with_capacity(columns),
+            |cells, (at, line)| {
+                cells.clear();
+                cells.extend(line.split('\t').take(columns + 1));
+                if cells.len() != columns {
+                    return Err(format!("{name}, line {}: not {columns} columns", at + 1));
+                }
+                parse(cells).map_err(|e| format!("{name}, line {}: {e}", at + 1))
+            },
+        )
+        .collect();
+    Ok(rows.into_iter().collect::<std::result::Result<_, _>>()?)
+}
+
+fn read_rows(folder: &Path, plan: &Plan) -> Result<HolderRows> {
+    let joins = plan.query().joins.len();
+    let fact = read_table(folder, "fact.tsv", joins + 2, |cells| {
+        Ok(FactRow {
             keys: cells[..joins].iter().map(|k| JoinKey::of_term(k)).collect(),
             group: cells[joins].parse()?,
             value: cells[joins + 1].parse()?,
-        });
-    }
+        })
+    })?;
     let mut registers = vec![];
     for join in 0..joins {
-        let mut register = vec![];
-        for cells in lines(format!("register-{join}.tsv"), 2)? {
-            register.push(RegisterRow {
-                key: JoinKey::of_term(&cells[0]),
-                amount: cells[1].parse()?,
-            });
-        }
-        registers.push(register);
+        registers.push(read_table(
+            folder,
+            &format!("register-{join}.tsv"),
+            2,
+            |cells| {
+                Ok(RegisterRow {
+                    key: JoinKey::of_term(cells[0]),
+                    amount: cells[1].parse()?,
+                })
+            },
+        )?);
     }
-    Ok(HolderRows { fact, registers })
+    Ok(HolderRows {
+        // A table made by hand has no query to check.
+        source: plan.source().copied(),
+        fact,
+        registers,
+    })
 }
 
 fn local(plan_file: &str, folder: &Path) -> Result<()> {
@@ -287,6 +314,7 @@ fn read_graph(path: &str) -> Result<Graph> {
 
 fn read_limits(path: &str) -> Result<Limits> {
     let mut limits = Limits {
+        layout: Layout::Cheapest,
         fact_rows: vec![],
         register_rows: vec![],
         max_value: 1,
@@ -311,6 +339,14 @@ fn read_limits(path: &str) -> Result<Limits> {
             "register" => limits.register_rows.push(rows()?),
             "max-value" => limits.max_value = values.parse()?,
             "group" => limits.groups.push(values.parse()?),
+            "layout" if limits.layout == Layout::Cheapest => {
+                limits.layout = match values.trim() {
+                    "rows" => Layout::Rows,
+                    "columns" => Layout::Columns,
+                    _ => return Err(format!("unknown layout: {values}").into()),
+                };
+            }
+            "layout" => return Err("two layout lines".into()),
             _ => return Err(format!("an unknown limit: {line}").into()),
         }
     }
@@ -335,7 +371,7 @@ fn sparql(query: &str, limits: &str, data: &[&str]) -> Result<()> {
         holders.push(query.rows(&read_graph(path)?, &limits)?);
     }
     let [outcome, ..] = run_in_process(&plan, &holders)?;
-    let solutions = query.solutions(&outcome.answer, &limits)?;
+    let solutions = query.solutions(&plan, &outcome.answer, &limits)?;
     println!(
         "{}",
         solutions
@@ -352,4 +388,82 @@ fn sparql(query: &str, limits: &str, data: &[&str]) -> Result<()> {
         println!("{}", cells.collect::<Vec<_>>().join("\t"));
     }
     Ok(())
+}
+
+#[test]
+fn tsv_preserves_order_and_reports_the_first_bad_line() {
+    use std::fs;
+
+    let folder = std::env::temp_dir().join(format!("sparq-mpc-rows-{}", std::process::id()));
+    fs::create_dir(&folder).unwrap();
+    let plan = Plan::from_text(&format!(
+        "fact 4096 0\nregister once 0 2\ngroups 1\nmax-value 4096\noutput total\nrun {}\n",
+        "00".repeat(32)
+    ))
+    .unwrap();
+    let read = || read_rows(&folder, &plan);
+    let empty = read().unwrap();
+    assert!(empty.fact.is_empty() && empty.registers[0].is_empty());
+
+    let fact = folder.join("fact.tsv");
+    let register = folder.join("register-0.tsv");
+    let lines: Vec<_> = (0..4096).map(|i| format!("<urn:{i}>\t0\t{i}")).collect();
+    fs::write(&fact, lines.join("\r\n")).unwrap();
+    fs::write(&register, "<urn:1>\t3\n<urn:0>\t4\n").unwrap();
+    let rows = read().unwrap();
+    assert_eq!(rows.fact.len(), lines.len());
+    for (i, row) in rows.fact.iter().enumerate() {
+        assert!(row.keys == [JoinKey::of_term(&format!("<urn:{i}>"))]);
+        assert_eq!((row.group, row.value), (0, i as u64));
+    }
+    assert!(rows.registers[0][0].key == rows.fact[1].keys[0]);
+    assert_eq!(rows.registers[0][1].amount, 4);
+
+    let error = || read().err().unwrap().to_string();
+    fs::write(&fact, "a\t0\t2\nb\t0\tbad\nc\n").unwrap();
+    assert!(error().starts_with("fact.tsv, line 2: invalid digit"));
+    fs::write(&fact, "a\t0\t2\textra\nb\tbad\t1\n").unwrap();
+    assert_eq!(error(), "fact.tsv, line 1: not 3 columns");
+    fs::write(&fact, "").unwrap();
+    fs::write(&register, "a\t1\nb\nc\tbad\n").unwrap();
+    assert_eq!(error(), "register-0.tsv, line 2: not 2 columns");
+    fs::remove_file(fact).unwrap();
+    fs::remove_file(register).unwrap();
+    fs::remove_dir(folder).unwrap();
+}
+
+#[test]
+fn json_prints_the_plan_digest_in_hash_order() {
+    let fixture = include_str!("../tests/data/three-party-store.txt");
+    let (text, rest) = fixture
+        .strip_prefix("plan\n")
+        .unwrap()
+        .split_once("end_plan\n")
+        .unwrap();
+    let expected = rest
+        .lines()
+        .find_map(|l| l.strip_prefix("digest "))
+        .unwrap();
+    let outcome = Outcome {
+        plan: Plan::from_text(text).unwrap().digest(),
+        answer: Answer::Totals(vec![Some(0)]),
+        commitments: vec![],
+        phases: vec![],
+    };
+    assert!(json(0, &outcome, 0.0).contains(&format!(r#""plan":"{expected}""#)));
+}
+
+#[test]
+fn limits_read_one_optional_layout() {
+    let path = std::env::temp_dir().join(format!("sparq-layout-{}", std::process::id()));
+    let read = |line: &str| {
+        std::fs::write(&path, format!("fact 2\nregister 2\n{line}")).unwrap();
+        read_limits(path.to_str().unwrap())
+    };
+    assert_eq!(read("").unwrap().layout, Layout::Cheapest);
+    assert_eq!(read("layout rows").unwrap().layout, Layout::Rows);
+    assert_eq!(read("layout columns").unwrap().layout, Layout::Columns);
+    assert!(read("layout rows\nlayout columns").is_err());
+    assert!(read("layout unknown").is_err());
+    std::fs::remove_file(path).unwrap();
 }

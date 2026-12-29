@@ -4,10 +4,32 @@
 //! `SUM(weight · value)` over a fact table, where the weight of a row comes from joins with register
 //! tables. All tables may be split over any number of holders. The parties open the total or only
 //! whether it is above a threshold, for each group if there are groups. With the totals of several
-//! groups they also open which groups have a row that counts. Nothing else is opened.
+//! groups they also open which groups have a row that counts. Each fact row belongs to one holder.
+//! Duplicate copies at different holders count separately.
+//!
+//! Each key has two candidate buckets. Each bucket has four or eight bins
+//! sharing one store window. [`Layout`] controls the choice of columns or individual rows.
+//! With individual rows a fact holder shares one table or three smaller ones, whichever
+//! spreads the work better over the parties. The plan fixes this number for all holders.
+//! A fact [`Opening`] includes its private placement of keys in bins.
+//! The parties test all fact and register holder pairs
+//! except a holder against itself when the join has several register holders. A sole
+//! register holder is always tested. [`Plan::tested`] lists these pairs.
+//! [`Plan::shares_register`] says which holders send binary stores.
+//! Each fact holder shares its chosen row per key. For [`Weight::Once`] it substitutes
+//! zero for a local match when the parties skip that pair. For [`Weight::Pairs`] it
+//! shares the skipped amounts per bin or their contributions to the totals.
+//! The parties evaluate stores locally and test for zero in three rounds.
+//! [`store_bound`] describes the failure model.
+//!
+//! A SPARQL plan binds the original query bytes and the ordered list of group terms
+//! through [`Plan::source`]. Holders check it before sharing. Recipients check it before
+//! turning an answer into solutions. A plan built with [`Plan::new`] starts without a source.
+//! [`MAX_TESTS`] limits the number of chances for an accidental match across all joins.
 //!
 //! - [`sparql::SumQuery`] goes from a SPARQL query to a plan and the rows of a holder.
 //! - [`Plan`] is the public description of a run. Every program reads the same one.
+//! - [`encode_store`] builds the binary match and amount stores without a connection.
 //! - [`share_rows`] is all that a holder does.
 //! - [`Party::connect`] and [`run`] are what a computing party does.
 //! - [`run_in_process`] runs everything in threads of one process, for tests.
@@ -17,9 +39,30 @@
 //! # Security model
 //!
 //! Semi-honest: every program follows the protocol. One computing party may be corrupt, together
-//! with any number of holders, and learns nothing but the plan and the answer. Two corrupt parties
-//! learn everything. Holders are trusted to share well-formed rows. The links must be private and
+//! with any number of holders. The intended disclosure is the plan and answer. A stop is visible
+//! and timing can depend on private data. Two corrupt parties learn everything.
+//! Holders are trusted to share well-formed rows. The links must be private and
 //! authenticated, and [`Link`] does not provide that. There has been no external review.
+//!
+//! A holder sends each party two parts. The missing seed hides the original
+//! column, including zero rows and local amounts. The plan alone determines
+//! which columns are present. A secret salt hides the missing part in the commitment list.
+//! Each party knows only two of the three map stages. The missing permutation
+//! or selection leaves the map hidden. Parties compare only a hash of the
+//! commitments they already have.
+//!
+//! For a hidden reordering, A and B mask their two inputs with a random
+//! split and a random mask on the sum. C knows neither. B sends A a permuted
+//! mask hidden by a fresh field vector shared with C. B receives nothing.
+//! A and C now hold the output. This takes one round per map. Two maps
+//! bring bin weights to individual rows. Groups need one more for the ends.
+//!
+//! In a row product, each side sends each factor hidden by a mask it
+//! shares with the dealer. The dealer receives no factors and sends only
+//! shares of mask products hidden by fresh random shares at the other side.
+//! Test messages use masked summands, split lookup tables, random shifts
+//! and fresh bit masks. Before opening, cancelling masks hide individual
+//! summands. Only the requested result survives their cancellation.
 //!
 //! The protocol, its costs, and the probability that a holder has to give up are in
 //! `research/mpc-three-party-engine.md`.
@@ -30,7 +73,10 @@ mod net;
 mod party;
 mod plan;
 mod query;
+mod reorder;
 pub mod sparql;
+mod store;
+mod tables;
 #[cfg(test)]
 mod tests;
 
@@ -41,10 +87,11 @@ pub use holder::{
 pub use net::{connect_holder, connect_party, Link, PartyLinks};
 pub use party::{Party, Traffic};
 pub use plan::{
-    load_bound, placement_bound, Join, Output, Plan, Query, Sizes, Weight, FAILURE_BITS,
-    MAX_COLUMN_GROUPS,
+    digest_hex, placement_bound, store_bound, Join, Layout, Output, Plan, Query, Sizes, Weight,
+    FAILURE_BITS, MAX_TESTS,
 };
 pub use query::{run, Answer, Outcome, Phase};
+pub use store::{encode_store, store_key, StoreKey};
 
 use crate::partial::MpcError;
 

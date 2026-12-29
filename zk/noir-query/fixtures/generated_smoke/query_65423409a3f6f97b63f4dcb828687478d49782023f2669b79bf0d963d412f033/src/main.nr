@@ -10,6 +10,7 @@ fn main(
     parameters: pub [TermCell; 1],
     indices: pub [u32; 1],
     result: pub bool,
+    result_digest: pub [u8; 32],
     issuer_root: pub Field,
     issuer_depth: pub u32,
     holder_required: pub bool,
@@ -28,6 +29,8 @@ fn main(
     revealed_count: pub u32,
     revealed_messages: pub [Field; 1],
     revealed_keys: pub [Field; 1],
+    revealed_methods: pub [Field; 1],
+    revealed_issuers: pub [Field; 1],
     statement_binding: pub Field,
     credential_0: [core::ops_core_profile::QuadOpening<64, 65>; 4],
     credential_proof_0: core::ops_core_suite::BoundedCredentialProof<4>,
@@ -44,10 +47,10 @@ fn main(
     let policy_inputs=core::envelope::PublicPolicy {issuer_root,issuer_depth,holder_required,holder_issuers_present,holder_issuer_count,holder_issuers,status_required,allow_missing_status,snapshot_root,snapshot_depth,validity_required,now,freshness_required,earliest_created};
     let policy=core::ops_core_envelope::select_policy::<0,0,0,0>(policy_inputs);
     let holder_used_start=[false;1];
-    let credential_flags = core::ops_core_suite::credential_mode_flags::<1>(credential_count, bounds[0], signature_mode, revealed_count, revealed_messages, revealed_keys);
+    let credential_flags = core::ops_core_suite::credential_mode_flags::<1>(credential_count, bounds[0], signature_mode, revealed_count, revealed_messages, revealed_keys, revealed_methods, revealed_issuers);
     let dataset_start = core::ops_core_suite::empty_dataset::<5>();
     let credential_index_0: u32 = 0;
-    let (opened_0, issuer_0, used_0)=core::ops_core_envelope::open_slot_selected::<4,64,65,32,1,0,0,0,0>(credential_0,credential_proof_0,counts[0],credential_flags[0],credential_quad_bounds[0],credential_index_0,request_digest,signature_mode,revealed_messages[0],revealed_keys[0],policy,envelope_0,holder_evidence);
+    let (opened_0, issuer_0, used_0)=core::ops_core_envelope::open_slot_selected::<4,64,65,32,1,0,0,0,0>(credential_0,credential_proof_0,counts[0],credential_flags[0],credential_quad_bounds[0],credential_index_0,request_digest,signature_mode,[revealed_messages[0], revealed_keys[0], revealed_methods[0], revealed_issuers[0]],policy,envelope_0,holder_evidence);
     let holder_used_0=core::ops_core_envelope::merge_coverage(holder_used_start,used_0);
     let facts_0=core::ops_core_suite::append_credential(dataset_start,opened_0,0);
     let dataset_0=core::ops_core_suite::append_verified_issuer(facts_0,opened_0,issuer_0,credential_flags[0],4);
@@ -60,6 +63,6 @@ fn main(
     ops_core::check_bound(t1, bounds[2]);
     ops_core::ask(t1, result);
     let envelope = ops_core_statement::envelope_words(issuer_root, issuer_depth, holder_required, holder_issuers_present, holder_issuer_count, holder_issuers, status_required, allow_missing_status, snapshot_root, snapshot_depth, validity_required, now, freshness_required, earliest_created);
-    ops_core_statement::bind_ask_authenticated_modes(envelope, credential_quad_bounds, request_digest, input_commitment, signature_mode, bounds, parameters, indices, result, revealed_count, revealed_messages, revealed_keys, statement_binding);
+    ops_core_statement::bind_ask_authenticated_modes(envelope, credential_quad_bounds, request_digest, input_commitment, signature_mode, bounds, parameters, indices, result, result_digest, revealed_count, revealed_messages, revealed_keys, revealed_methods, revealed_issuers, statement_binding);
 }
 

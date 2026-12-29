@@ -1959,7 +1959,7 @@ pub(crate) async fn restore_history<S: Store + 'static>(
                         uri,
                         relation: Some(("target", container)),
                     },
-                    CommitSnapshot::Ready(snapshot.clone()),
+                    CommitSnapshot::Ready(Box::new(snapshot.clone())),
                 )),
             )
         } else {
@@ -2734,7 +2734,7 @@ where
             (container, event) => {
                 let pending = match event {
                     Some((event, CommitSnapshot::Ready(snapshot))) => {
-                        state.notify.commit(&state, event, snapshot)
+                        state.notify.commit(&state, event, *snapshot)
                     }
                     Some((event, CommitSnapshot::Patch(format))) => {
                         state.notify.commit_patch(&state, event, format).await
@@ -2756,12 +2756,12 @@ where
 }
 
 enum CommitSnapshot {
-    Ready(access::Snapshot),
+    Ready(Box<access::Snapshot>),
     Patch(Option<String>),
 }
 
 enum ContentMetadata {
-    Replace(ResourceMeta, Option<ResourceMeta>),
+    Replace(Box<ResourceMeta>, Option<ResourceMeta>),
     Unchanged(Option<ResourceMeta>),
 }
 
@@ -2813,8 +2813,9 @@ async fn write_with_meta<S: Store + 'static, L: Send + 'static>(
     let (snapshot_meta, changed) = match meta {
         ContentMetadata::Replace(mut new, old) => {
             new.pending = false;
-            let changed = (old.clone().unwrap_or_default() != new).then(|| (new.clone(), old));
-            (Some(new), changed)
+            let changed =
+                (old.clone().unwrap_or_default() != *new).then(|| (ResourceMeta::clone(&new), old));
+            (Some(*new), changed)
         }
         ContentMetadata::Unchanged(meta) => (meta, None),
     };
@@ -2830,7 +2831,9 @@ async fn write_with_meta<S: Store + 'static, L: Send + 'static>(
             .to_string(),
         );
         let snapshot = match snapshot_meta {
-            Some(meta) => CommitSnapshot::Ready(access::Snapshot::from_parts(meta, format)),
+            Some(meta) => {
+                CommitSnapshot::Ready(Box::new(access::Snapshot::from_parts(meta, format)))
+            }
             None => CommitSnapshot::Patch(format),
         };
         let uri = uri.to_string();
@@ -3012,7 +3015,7 @@ async fn update<S: Store + 'static>(
         uri,
         req.body.clone(),
         &content_type,
-        ContentMetadata::Replace(rmeta, old_rmeta),
+        ContentMetadata::Replace(Box::new(rmeta), old_rmeta),
         req.admission.clone(),
     )
     .await;
@@ -5728,7 +5731,7 @@ where
         (
             parent.filter(|_| landed),
             w.is_ok()
-                .then_some((event, CommitSnapshot::Ready(snapshot))),
+                .then_some((event, CommitSnapshot::Ready(Box::new(snapshot)))),
         )
     };
     match hold_locks(state, locks, req.admission.clone(), after, write).await {
@@ -9768,7 +9771,10 @@ mod tests {
     /// request timed out its slot was free again while the write still waited on the store, so
     /// stalled writes could pile up past the concurrency ceiling. The write now holds the slot
     /// until it ends.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    ///
+    /// The clock is paused, so the request timeout fires only once every task waits: the PUT has
+    /// reached its held write, however slow the machine is.
+    #[tokio::test(start_paused = true)]
     async fn detached_writes_keep_their_admission_slot() {
         use super::super::test_store::FlakyStore;
         use crate::app::{with_overload_layers, OverloadConfig};
@@ -9781,10 +9787,15 @@ mod tests {
         let app = super::super::router(store.clone(), cfg)
             .await
             .expect("router");
-        let app = with_overload_layers(
-            app,
-            OverloadConfig::new(1, Some(Duration::from_millis(100))),
+        let overload = OverloadConfig::new(1, Some(Duration::from_millis(100)));
+        let admission = overload.admission.clone();
+        let drain = crate::drain::Drain::new(None).unwrap();
+        let app = drain.wrap(
+            with_overload_layers(app, overload),
+            Default::default(),
+            None,
         );
+        drain.ready(|| None);
         let send = |method: &str, body: &'static str| {
             let req = axum::http::Request::builder()
                 .method(method)
@@ -9803,6 +9814,14 @@ mod tests {
             .unwrap();
         let r = app.clone().oneshot(post).await.unwrap();
         assert_eq!(r.status(), StatusCode::CREATED);
+        // Notification selection can still hold the setup POST's only slot after its 201.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while admission.try_admit_for_test().is_none() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the setup POST must release its admission slot");
         // The PUT's write stalls on the store; the request times out.
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let uri = "http://localhost:3000/doc.txt".to_string();
@@ -9812,8 +9831,26 @@ mod tests {
         // The write still holds the only slot: the next request is shed.
         let r = send("GET", "").await.unwrap();
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
-        // Once the write is over the slot is free again.
+        // Handover must also wait for the PUT, even though its HTTP response is gone.
+        let serve = async {
+            drain.clone().stopped().await;
+            Ok::<_, ()>(())
+        };
+        let (checkpoint, mut started) = tokio::sync::oneshot::channel();
+        let run = drain.run(serve, async { true }, async { checkpoint.send(()) });
+        tokio::pin!(run);
+        assert!(futures_util::poll!(&mut run).is_pending());
+        assert_eq!(
+            started.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
         gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("drain must finish after the detached PUT")
+            .unwrap();
+        started.await.unwrap();
+        // Once the write is over the slot is free again.
         let mut status = StatusCode::SERVICE_UNAVAILABLE;
         for _ in 0..200 {
             status = send("GET", "").await.unwrap().status();

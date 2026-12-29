@@ -1,6 +1,6 @@
 //! Arithmetic modulo `p = 2^61 − 1` on plain words, and expansion of seeds.
 //!
-//! Every word is a canonical value below [`P`] unless a comment says otherwise.
+//! The binary field uses 63 bits. Other field elements are below [`P`].
 
 use chacha20::rand_core::{Rng, SeedableRng};
 use chacha20::ChaCha20Rng;
@@ -37,21 +37,29 @@ pub(crate) fn mul(a: u64, b: u64) -> u64 {
     reduce(u128::from(a) * u128::from(b))
 }
 
-pub(crate) fn pow(mut base: u64, mut exponent: u64) -> u64 {
-    let mut out = 1;
-    while exponent > 0 {
-        if exponent & 1 == 1 {
-            out = mul(out, base);
-        }
-        base = mul(base, base);
-        exponent >>= 1;
-    }
-    out
-}
+/// The low 63 bits represent a polynomial of degree below 63.
+pub(crate) const MASK: u64 = u64::MAX >> 1;
 
-/// The inverse of a value that is not zero.
-pub(crate) fn invert(x: u64) -> u64 {
-    pow(x, P - 2)
+/// Multiply in GF(2^63), reducing by x^63 + x + 1.
+#[inline]
+pub(crate) fn binary_mul(a: u64, b: u64) -> u64 {
+    let (a, b) = (u128::from(a), u128::from(b));
+    // Space the bits four apart. Remove the low three bits of a first,
+    // so at most 15 products contribute to each digit and no carry escapes.
+    const EVERY_FOURTH: u128 = u128::MAX / 15;
+    let mut product = 0;
+    for i in 0..3 {
+        product ^= (b << i) & 0u128.wrapping_sub(a >> i & 1);
+    }
+    for i in 0..4 {
+        let left = (a & !7) & (EVERY_FOURTH << i);
+        for j in 0..4 {
+            let right = b & (EVERY_FOURTH << j);
+            product ^= (left * right) & (EVERY_FOURTH << ((i + j) % 4));
+        }
+    }
+    let high = (product >> 63) as u64;
+    (product as u64 & MASK) ^ high ^ (high << 1)
 }
 
 /// The part of `Σ x·y` that one party computes: `x_i·y_i + x_i·y_{i+1} + x_{i+1}·y_i`, summed.
@@ -83,6 +91,11 @@ pub(crate) struct Stream {
 }
 
 impl Stream {
+    /// Draw zero begins at the first word of this public ChaCha20 key.
+    pub(crate) fn public(seed: [u8; 32]) -> Self {
+        Self { seed, next: 0 }
+    }
+
     /// The stream of a secret seed in the run of the plan with this digest.
     pub(crate) fn new(seed: [u64; 4], plan: &[u64; 4]) -> Self {
         let mut hash = Sha256::new();
@@ -173,25 +186,6 @@ fn below(rng: &mut ChaCha20Rng, bound: u64) -> u64 {
     }
 }
 
-/// Turns a 64 × 64 bit matrix, so that bit `j` of word `i` becomes bit `i` of word `j`.
-pub(crate) fn transpose(m: &mut [u64; 64]) {
-    let mut width = 32;
-    let mut mask = 0x0000_0000_ffff_ffffu64;
-    while width > 0 {
-        let mut i = 0;
-        while i < 64 {
-            for k in i..i + width {
-                let t = ((m[k] >> width) ^ m[k + width]) & mask;
-                m[k] ^= t << width;
-                m[k + width] ^= t;
-            }
-            i += 2 * width;
-        }
-        width /= 2;
-        mask ^= mask << width;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,9 +200,6 @@ mod tests {
             assert_eq!(add(x, y), Fp::new(x).add(Fp::new(y)).value());
             assert_eq!(sub(x, y), Fp::new(x).sub(Fp::new(y)).value());
             assert_eq!(mul(x, y), Fp::new(x).mul(Fp::new(y)).value());
-            if x != 0 {
-                assert_eq!(mul(x, invert(x)), 1);
-            }
         }
         assert_eq!(reduce(u128::MAX), (u128::MAX % u128::from(P)) as u64);
         assert_eq!(reduce(u128::from(P)), 0);
@@ -220,19 +211,6 @@ mod tests {
         let top = vec![P - 1; 1000];
         // (−1)·(−1) three times, 1000 times.
         assert_eq!(cross_sum(&top, &top, &top, &top), 3000);
-    }
-
-    #[test]
-    fn a_transposed_matrix_has_rows_and_columns_exchanged() {
-        let mut s = Stream::for_test(2);
-        let words: [u64; 64] = s.bits(64).try_into().unwrap();
-        let mut turned = words;
-        transpose(&mut turned);
-        for (i, w) in words.iter().enumerate() {
-            for (j, t) in turned.iter().enumerate() {
-                assert_eq!(w >> j & 1, t >> i & 1, "bit {j} of word {i}");
-            }
-        }
     }
 
     #[test]
@@ -266,5 +244,48 @@ mod tests {
             counts.values().all(|c| (800..1200).contains(c)),
             "{counts:?}"
         );
+    }
+
+    #[test]
+    fn binary_field_laws() {
+        let mut words = Stream::for_test(41).bits(3000);
+        words.extend([MASK, MASK, 1, MASK, 2, MASK - 1]);
+        for triple in words.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|i| triple[i] & MASK);
+            let m = binary_mul;
+            assert_eq!(m(a, m(b, c)), m(m(a, b), c));
+            assert_eq!(m(a, b ^ c), m(a, b) ^ m(a, c));
+            assert_eq!(m(a, b) == 0, a == 0 || b == 0);
+            assert_eq!((0..63).fold(a, |x, _| m(x, x)), a);
+            let (mut expected, mut x) = (0, a);
+            for i in 0..63 {
+                if b >> i & 1 != 0 {
+                    expected ^= x;
+                }
+                x = (x << 1 & MASK) ^ ((x >> 62) * 3);
+            }
+            assert_eq!(m(a, b), expected);
+        }
+    }
+
+    #[test]
+    fn rabin_irreducibility() {
+        fn gcd(mut a: u64, mut b: u64) -> u64 {
+            while b != 0 {
+                while a.leading_zeros() <= b.leading_zeros() {
+                    a ^= b << (b.leading_zeros() - a.leading_zeros());
+                }
+                (a, b) = (b, a);
+            }
+            a
+        }
+        let mut x = 2;
+        for i in 1..=63 {
+            x = binary_mul(x, x);
+            if i == 63 / 3 || i == 63 / 7 {
+                assert_eq!(gcd((1 << 63) | 3, x ^ 2), 1);
+            }
+        }
+        assert_eq!(x, 2);
     }
 }
