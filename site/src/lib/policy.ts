@@ -374,33 +374,72 @@ export function formOf(request: AccessRequest): RequestForm {
   };
 }
 
-export function requestOf(form: RequestForm): AccessRequest {
+/** The engine keeps one value per expanded left operand. Never build a partial request. */
+export function requestOf(form: RequestForm): {
+  request: AccessRequest | null;
+  errors: (string | undefined)[];
+} {
+  const seen = new Set<string>();
+  const context: RequestContext[] = [];
+  const errors = form.context.map((row) => {
+    const left = row.left.trim();
+    const value = row.value.trim();
+    if (!left) return value ? "Enter a dimension for this value." : undefined;
+    const iri = expandIri(left);
+    if (seen.has(iri)) return "This dimension is already used. Choose another or remove this row.";
+    seen.add(iri);
+    if (value) context.push({ left, kind: row.kind, value });
+    return undefined;
+  });
+
+  if (errors.some(Boolean)) return { request: null, errors };
   return {
-    action: form.action.trim(),
-    target: form.target.trim() || undefined,
-    party: form.party.trim() || undefined,
-    context: form.context
-      .map(({ left, kind, value }) => ({ left: left.trim(), kind, value: value.trim() }))
-      .filter(({ left, value }) => left && value),
-    discharged: form.discharged.split(/[\s,]+/).filter(Boolean),
+    errors,
+    request: {
+      action: form.action.trim(),
+      target: form.target.trim() || undefined,
+      party: form.party.trim() || undefined,
+      context,
+      discharged: form.discharged.split(/[\s,]+/).filter(Boolean),
+    },
   };
 }
 
 const VALUE_VARIANT = { iri: "Iri", string: "Str", dateTime: "DateTime" } as const;
 
-/** Render a request as the Rust that builds it: `Request::new(action).on(target).by(party)…`,
- *  with full IRIs and each value in its `sparq_policy::Value` variant. Display only. */
-export function requestLine(v: AccessRequest): string {
-  let line = `Request::new("${expandIri(v.action)}")`;
-  if (v.target) line += `.on("${v.target}")`;
-  if (v.party) line += `.by("${v.party}")`;
+function rustString(value: string): string {
+  const escaped = value.replace(/["\\\p{Cc}]/gu, (c) =>
+    c === '"' || c === "\\" ? `\\${c}` : `\\u{${c.charCodeAt(0).toString(16)}}`,
+  );
+  return `"${escaped}"`;
+}
+
+// Rust requires a decimal point or exponent for an f64 literal. Preserve all supplied digits.
+function rustFloat(value: string): string | null {
+  const match = /^([+-]?)(\d+(?:\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.exec(value);
+  if (!match || !Number.isFinite(Number(value))) return null;
+  const [, sign, digits, exponent = ""] = match;
+  const mantissa = digits.replace(/^\./, "0.").replace(/\.$/, ".0");
+  const suffix = exponent || (mantissa.includes(".") ? "" : ".0");
+  return (sign === "-" ? "-" : "") + mantissa + suffix;
+}
+
+/** Render the Rust builder expression, or omit it when a number has no finite f64 literal. */
+export function requestLine(v: AccessRequest): string | null {
+  let line = `Request::new(${rustString(expandIri(v.action))})`;
+  if (v.target) line += `.on(${rustString(v.target)})`;
+  if (v.party) line += `.by(${rustString(v.party)})`;
   for (const { left, kind, value } of v.context ?? []) {
-    const rust =
-      kind === "number"
-        ? `Value::Num(${value})`
-        : `Value::${VALUE_VARIANT[kind]}(${JSON.stringify(value)}.into())`;
-    line += `.with("${expandIri(left)}", ${rust})`;
+    let rust: string;
+    if (kind === "number") {
+      const literal = rustFloat(value);
+      if (literal === null) return null;
+      rust = `Value::Num(${literal})`;
+    } else {
+      rust = `Value::${VALUE_VARIANT[kind]}(${rustString(value)}.into())`;
+    }
+    line += `.with(${rustString(expandIri(left))}, ${rust})`;
   }
-  for (const d of v.discharged ?? []) line += `.discharge("${expandIri(d)}")`;
+  for (const d of v.discharged ?? []) line += `.discharge(${rustString(expandIri(d))})`;
   return line;
 }

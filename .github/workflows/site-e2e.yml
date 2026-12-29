@@ -40,6 +40,8 @@ on:
       - "js/scripts/**"
       - "js/package.json"
       - "crates/sparq-wasm/npm.toml"
+      - "crates/sparq-policy-wasm/**"
+      - "crates/sparq-policy/**"
       - "scripts/wasm_bundle.py"
       - ".github/actions/wasm-bundle/**"
       - "package.json"
@@ -136,6 +138,11 @@ jobs:
         uses: ./.github/actions/wasm-bundle
         with:
           bundle: web
+
+      - name: Provide the policy playground bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: policy
 
       # `prebuild` bakes the spec and paper fragments (with the honesty scan over the spec sources);
       # `next build` typechecks; `postbuild` is the bundle guard.

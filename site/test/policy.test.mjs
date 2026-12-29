@@ -235,7 +235,7 @@ test("a preset survives the request form", () => {
   for (const { id, variants } of SCENARIOS) {
     for (const v of variants) {
       assert.deepEqual(
-        requestOf(formOf(v)),
+        requestOf(formOf(v)).request,
         {
           action: v.action,
           target: v.target,
@@ -259,12 +259,12 @@ test("an empty form field states nothing", () => {
     party: "",
     context: [
       { left: "purpose", kind: "iri", value: "" },
-      { left: "", kind: "string", value: "x" },
+      { left: "", kind: "string", value: "" },
       { left: "count", kind: "number", value: " 3 " },
     ],
     discharged: " anonymize, urn:duty ",
   };
-  assert.deepEqual(requestOf(form), {
+  assert.deepEqual(requestOf(form).request, {
     action: "read",
     target: undefined,
     party: undefined,
@@ -322,5 +322,39 @@ test("requestLine pins the exact line for a representative context and duty vari
     requestLine(discharged),
     'Request::new("http://www.w3.org/ns/odrl/2/read").on("urn:asset/x")' +
       '.discharge("http://www.w3.org/ns/odrl/2/anonymize")',
+  );
+});
+
+test("only the repeated dimension and the value without a dimension are invalid", () => {
+  const row = (left, value = "x") => ({ left, kind: "string", value });
+  const form = formOf({ action: "read", context: [
+    row("purpose"), row(" odrl:purpose "), row(`${ODRL_NS}purpose`, ""), row(" "), row("urn:purpose"),
+  ] });
+  const { request, errors } = requestOf(form);
+  assert.equal(request, null);
+  assert.deepEqual(errors.map(Boolean), [false, true, true, true, false]);
+  assert.match(errors[1], /already used/);
+  assert.match(errors[3], /Enter a dimension/);
+});
+
+test("requestLine renders finite numbers as Rust f64 literals", () => {
+  const line = (value) => requestLine({
+    action: "read", context: [{ left: "count", kind: "number", value }],
+  });
+  for (const [input, literal] of [
+    ["3", "3.0"], ["-3", "-3.0"], ["-0", "-0.0"], ["+4", "4.0"],
+    ["1234567890123456789012345", "1234567890123456789012345.0"],
+    ["2.5", "2.5"], ["-.5", "-0.5"], ["3.", "3.0"],
+    ["3e2", "3e2"], ["-2.5E-7", "-2.5E-7"], ["1e+100", "1e+100"],
+  ]) {
+    assert.ok(line(input).endsWith(`Value::Num(${literal}))`), input);
+  }
+  for (const invalid of ["many", "1e999", "NaN", "0x10"]) assert.equal(line(invalid), null);
+});
+
+test("requestLine quotes edited fields as Rust strings", () => {
+  assert.equal(
+    requestLine({ action: 'urn:a"b', target: "urn:a\\b", party: "urn:a\tb" }),
+    String.raw`Request::new("urn:a\"b").on("urn:a\\b").by("urn:a\u{9}b")`,
   );
 });

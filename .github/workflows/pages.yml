@@ -151,8 +151,9 @@ jobs:
       # The ODRL evaluator bundle (crates/sparq-policy-wasm) behind the usage-control demo on
       # /capabilities. sync-wasm copies it into public/wasm/policy/; the demo loads it when opened.
       - name: Build policy wasm bundle
-        working-directory: js
-        run: npm run build:policy-wasm
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: policy
 
       # sq-gum8 — install the Typst CLI so the paper-factory build step
       # (site/scripts/build-papers.mjs, run by `prebuild`) can compile site/papers/*.typ

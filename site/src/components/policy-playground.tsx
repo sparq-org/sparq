@@ -16,7 +16,6 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import Link from "next/link";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -38,7 +37,6 @@ import {
 import {
   PolicyEngineError,
   evaluatePolicy,
-  loadPolicyEngine,
 } from "@/lib/sparq-policy-wasm";
 
 const LABEL = "text-[11px] font-semibold uppercase tracking-wide text-muted-foreground";
@@ -65,7 +63,7 @@ interface Outcome {
   result: { decision: Decision } | { refusal: string } | { noEngine: true };
 }
 
-type Engine = "loading" | "ready" | "failed";
+type Engine = "loading" | "retrying" | "ready" | "failed";
 
 const inputOf = (scenario: PolicyScenario, variant: RequestVariant): Input => ({
   policy: scenario.turtle,
@@ -79,13 +77,17 @@ export function PolicyPlayground() {
   const [outcome, setOutcome] = React.useState<Outcome | null>(null);
   const [engine, setEngine] = React.useState<Engine>("loading");
 
+  const { request, errors } = React.useMemo(() => requestOf(input.form), [input.form]);
+  const snippet = request && requestLine(request);
+
   // Evaluate what is on screen, a moment after the last edit. The first run loads the engine.
   React.useEffect(() => {
+    if (!request) return;
     let stale = false;
     const timer = setTimeout(async () => {
       let result: Outcome["result"];
       try {
-        result = { decision: await evaluatePolicy(input.policy, requestOf(input.form)) };
+        result = { decision: await evaluatePolicy(input.policy, request) };
       } catch (e) {
         result =
           e instanceof PolicyEngineError
@@ -100,7 +102,7 @@ export function PolicyPlayground() {
       stale = true;
       clearTimeout(timer);
     };
-  }, [input]);
+  }, [input, request]);
 
   const choose = (nextScenario: PolicyScenario, nextVariant: RequestVariant) => {
     setScenario(nextScenario);
@@ -112,9 +114,8 @@ export function PolicyPlayground() {
     setVariant(next);
     setInput({ ...input, form: formOf(next) });
   };
-  const retry = async () => {
-    setEngine("loading");
-    await loadPolicyEngine().catch(() => {});
+  const retry = () => {
+    setEngine("retrying");
     setInput((current) => ({ ...current }));
   };
 
@@ -175,22 +176,29 @@ export function PolicyPlayground() {
                 pressed={requestIsPreset ? variant.id : null}
                 onChoose={(id) => chooseRequest(scenario.variants.find((v) => v.id === id)!)}
               />
-              <RequestFields form={input.form} onChange={(form) => setInput({ ...input, form })} />
+              <RequestFields
+                form={input.form}
+                errors={errors}
+                onChange={(form) => setInput({ ...input, form })}
+              />
               <div className="space-y-3 border-t pt-3" data-testid="policy-decision">
                 <Result
                   result={current}
                   engine={engine}
                   captured={isPreset ? variant : null}
-                  onRetry={() => void retry()}
+                  invalid={!request}
+                  onRetry={retry}
                 />
-                <details className="text-[12px] text-muted-foreground">
-                  <summary className="cursor-pointer rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60">
-                    The same request in Rust
-                  </summary>
-                  <code className="mt-1.5 block overflow-x-auto rounded-md bg-muted px-2.5 py-2 font-mono text-[11px] leading-relaxed text-foreground">
-                    {requestLine(requestOf(input.form))}
-                  </code>
-                </details>
+                {snippet && (
+                  <details className="text-[12px] text-muted-foreground">
+                    <summary className="cursor-pointer rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60">
+                      The same request in Rust
+                    </summary>
+                    <code className="mt-1.5 block overflow-x-auto rounded-md bg-muted px-2.5 py-2 font-mono text-[11px] leading-relaxed text-foreground">
+                      {snippet}
+                    </code>
+                  </details>
+                )}
               </div>
             </div>
           </div>
@@ -199,15 +207,9 @@ export function PolicyPlayground() {
 
       <p className="text-[13px] leading-relaxed text-muted-foreground">
         <span className="font-semibold text-foreground">From decision to enforcement:</span>{" "}
-        <code className="font-mono text-[12px]">sparq-solid</code> applies these decisions to
-        queries, as in the{" "}
-        <Link
-          href="/showcase/solid-pairs"
-          className="text-primary underline underline-offset-4"
-        >
-          Solid (user, app) pairs
-        </Link>{" "}
-        showcase.
+        Enable the opt-in <code className="font-mono text-[12px]">odrl-bridge</code> feature
+        in <code className="font-mono text-[12px]">sparq-solid</code> to apply ODRL decisions
+        to pod queries.
       </p>
     </div>
   );
@@ -263,9 +265,11 @@ function Presets({
 
 function RequestFields({
   form,
+  errors,
   onChange,
 }: {
   form: RequestForm;
+  errors: (string | undefined)[];
   onChange: (form: RequestForm) => void;
 }) {
   const add = React.useRef<HTMLButtonElement>(null);
@@ -299,9 +303,11 @@ function RequestFields({
       <fieldset className="space-y-2">
         <legend className={cn(LABEL, "mb-1")}>Evidence for constraints</legend>
         {form.context.map((c, i) => (
-          <div key={i} className="flex flex-wrap gap-1.5 sm:flex-nowrap">
+          <div key={i} className="flex flex-wrap gap-1.5">
             <input
               aria-label={`Evidence ${i + 1}: dimension`}
+              aria-invalid={!!errors[i]}
+              aria-describedby={errors[i] ? `odrl-error-${i}` : undefined}
               value={c.left}
               list="odrl-operands"
               placeholder="purpose"
@@ -342,6 +348,11 @@ function RequestFields({
             >
               <X className="size-4" aria-hidden />
             </Button>
+            {errors[i] && (
+              <p id={`odrl-error-${i}`} role="alert" className="w-full text-xs text-destructive">
+                {errors[i]}
+              </p>
+            )}
           </div>
         ))}
         <Button
@@ -391,19 +402,26 @@ function Result({
   result,
   engine,
   captured,
+  invalid,
   onRetry,
 }: {
   result: Outcome["result"] | null;
   engine: Engine;
   captured: RequestVariant | null;
+  invalid: boolean;
   onRetry: () => void;
 }) {
+  // Keep a focused retry button in place even on success, until the visitor tabs away.
+  const [retryFocused, setRetryFocused] = React.useState(false);
+  const canRetry = engine === "failed" && !invalid;
   const decision =
     result && "decision" in result ? result.decision : engine !== "ready" && captured?.decision;
   return (
     <>
       <div aria-live="polite" className="space-y-3">
-        {result && "refusal" in result ? (
+        {invalid ? (
+          <p className="text-[13px] text-muted-foreground">Fix the evidence to evaluate this request.</p>
+        ) : result && "refusal" in result ? (
           <div className="space-y-1.5">
             <p className="text-[13px] font-semibold text-destructive">
               No decision: the evaluator refused this input
@@ -426,9 +444,16 @@ function Result({
           </p>
         )}
       </div>
-      {engine === "failed" && (
-        <Button size="sm" variant="outline" onClick={onRetry}>
-          Load the engine again
+      {(engine === "failed" || engine === "retrying" || retryFocused) && (
+        <Button
+          size="sm"
+          variant="outline"
+          aria-disabled={!canRetry}
+          onFocus={() => setRetryFocused(true)}
+          onBlur={() => setRetryFocused(false)}
+          onClick={canRetry ? onRetry : undefined}
+        >
+          {engine === "ready" ? "Engine loaded" : "Load the engine again"}
         </Button>
       )}
     </>
