@@ -664,6 +664,15 @@ use self::compose::*;
 mod antijoin;
 use self::antijoin::*;
 
+/// Evaluation seeded from the keys of an already known operand.
+#[cfg(not(target_arch = "wasm32"))]
+mod restrict;
+/// Set-at-a-time EXISTS.
+#[cfg(not(target_arch = "wasm32"))]
+mod exists_join;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod exists_join_tests;
+
 #[cfg(feature = "parallel")]
 mod worker;
 #[cfg(feature = "parallel")]
@@ -675,6 +684,10 @@ pub(crate) use self::aggregation::*;
 mod id_groups;
 #[cfg(all(test, not(any(target_arch = "wasm32", feature = "vectorized"))))]
 mod id_groups_tests;
+#[cfg(not(target_arch = "wasm32"))]
+mod order_keys;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod order_keys_tests;
 
 mod modifiers;
 use self::modifiers::*;
