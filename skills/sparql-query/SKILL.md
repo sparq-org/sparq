@@ -286,15 +286,18 @@ SELECT/ASK entry points (each has `_prepared`, `_with_budget`, and `_view` varia
   unit-row encoding: 0 vars, one empty row iff satisfiable).
 - `query_json(&Graph, &str) -> Result<String, String>` — SELECT/ASK as SPARQL-1.1 JSON.
 - `query_json_chunks_with_budget(&Graph, &str, &QueryBudget) -> Result<Vec<String>, String>` —
-  streamed JSON (concatenation is byte-identical to `query_json`; for HTTP bodies).
+  streamed JSON for HTTP bodies, with the order of solutions of `query_json_stream_with_budget`.
 - `query_json_stream_with_budget(&Graph, &str, &QueryBudget, sink)` (+ the
   `query_json_stream_prepared_with_budget` no-re-parse variant over a `PreparedQuery`) —
-  emits each JSON chunk to `sink` AS produced (TTFB streaming; the HTTP server's read path).
-  For bare exports such as `SELECT ?s ?p ?o WHERE { ?s ?p ?o }`, the engine scans
-  serially in index order and flushes after complete rows. Returning
-  `std::ops::ControlFlow::Break(())` stops further scanning and block decoding.
-  A budget that trips mid-stream returns `Err` after some chunks may already have reached `sink`,
-  and the document is left unclosed (never a well-formed truncated result).
+  passes each JSON chunk to `sink` as it becomes available. A bare export such as
+  `SELECT ?s ?p ?o WHERE { ?s ?p ?o }` emits complete rows in index order. A large
+  SELECT can emit solutions while its last hash, merge or index probe join runs.
+  Projection, row filters, DISTINCT, REDUCED, OFFSET and LIMIT can run across blocks
+  and UNION branches. The native engine preserves the chosen plan's solution order.
+  Use `ORDER BY` to specify the order across plans. Sorting and grouping stay buffered.
+  Returning `std::ops::ControlFlow::Break(())` stops delivery and further probe work.
+  A budget failure returns `Err` and leaves any partial document unclosed. A plan
+  that might be retried under a cap finishes evaluation before it sends a chunk.
 - `ask(&Graph, &str) -> Result<bool, String>` — requires an ASK query.
 - `count(&Graph, &str) -> Result<usize, String>` — solution count without materialising terms.
 
@@ -1759,7 +1762,8 @@ SPARQL Update `USING` identity behavior.
   (`sparq-wasm`) disables defaults, so on `wasm32-unknown-unknown` REGEX/hash builtins and
   `QueryBudget::deadline` are absent (`max_rows` still works) unless `sparq-wasm` forwards its
   `regex` / `digest` features. NOW()/RAND()/UUID()/STRUUID() need `wasm-volatile-builtins` on
-  wasm32 (js-sys clock, getrandom entropy); native always has them.
+  wasm32. Standalone browser builds can generate blank node identifiers without enabling
+  those functions. Native builds always include them.
 - **Composition**: `with_functions` and `with_view` install thread-locally (propagated into rayon
   workers), nest in either order, and uninstall on return/unwind. The registry is cheap to clone
   (`Arc`-shared) — build once, reuse across queries/threads.

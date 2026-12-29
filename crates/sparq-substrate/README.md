@@ -66,8 +66,8 @@ Validation scans lexicals on decode. Cached values avoid per-row parsing. [Numer
   single-hash probe + batch-reserve), `bind_combine` (indexed groups) / `bind_combine_rows`
   (contiguous row slices; appends rows, preserves duplicates and existing output),
   `lftj_recurse` over `Trie` / `TrieIter` (WCOJ), plus `compatible` / `merge_rows` / `any_unbound`.
-  `build_table_from_indices` preserves the supplied row indices, order and duplicates.
-  `probe_matches` borrows postings (empty on a miss). `probe_gather_indices` appends them.
+  `build_table_from_indices` preserves row indices, order and duplicates. `merge_join_blocks` can drain or stop within a group.
+  `probe_matches` borrows postings (empty on a miss). `probe_gather_indices` appends them. `emit_matches` expands a slice in build order.
   `join::delta::DeltaTable` preserves insertion order across OWL-RL Δ⋈full rounds (sq-qonbz.1). Each
   kernel is generic over `JoinKeys` + `Budget`; `JoinKeys` fast-paths the single-column key to a
   direct push (result-identical, sq-4r8uy). Pulls `rustc-hash` + `hashbrown`; implies `rows`.
