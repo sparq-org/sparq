@@ -223,10 +223,36 @@ fn a_cell_that_may_hold_a_signed_term_is_refused() {
         ),
         (format!("SELECT (COALESCE(?m, 2.00) AS ?x) {total}"), false),
         (format!("ASK {{ {total} FILTER(?m > 1) }}"), true),
+        ("SELECT ?s { ?s :amount ?v } GROUP BY ?s".into(), false),
+        (
+            "SELECT (SAMPLE(?v) AS ?m) { ?s :amount ?v } GROUP BY ?v".into(),
+            false,
+        ),
+        (
+            "SELECT ?k { VALUES ?k { 1 } ?s :amount ?v } GROUP BY ?k".into(),
+            true,
+        ),
+        (
+            "SELECT ?x { { VALUES ?x { 1 } } UNION { ?s :amount ?x } }".into(),
+            false,
+        ),
+        (
+            "SELECT ?x { { VALUES ?x { 1 } } UNION { VALUES ?x { 2 } } }".into(),
+            true,
+        ),
+        (
+            "SELECT ?x { VALUES ?y { 1 } OPTIONAL { ?s :amount ?x } }".into(),
+            false,
+        ),
+        ("SELECT ?g { GRAPH ?g { ?s :amount ?v } }".into(), false),
+        ("SELECT ?g { GRAPH ?g { VALUES ?x { 1 } } }".into(), false),
+        (format!("SELECT (DATATYPE(?m) AS ?x) {total}"), true),
+        ("SELECT (STR(?v) AS ?x) { ?s :account ?v }".into(), false),
     ] {
         let source = format!("PREFIX : <urn:payments:> {q}");
         let schema = sparq_merkle_suite::columns::NUMERIC_SCHEMA;
-        let program = crate::plan::Program::compile(&source, 2, 1, schema, &mut Default::default());
+        let program =
+            crate::plan::Program::compile(&source, 2, 32, schema, &mut Default::default());
         let program = program.unwrap_or_else(|e| panic!("{e:?} {q}"));
         assert_eq!(program.single(), single, "{q}");
     }
@@ -350,6 +376,21 @@ impl Link for Tap {
         self.inner.receive(from)
     }
 }
+/// Run a step of the protocol on its own, and return what each party sent.
+fn step(f: impl Fn(&mut Party<'_>) + Sync) -> [Log; 3] {
+    let (taps, logs) = Tap::trio(None);
+    std::thread::scope(|s| {
+        for (id, mut link) in taps.into_iter().enumerate() {
+            let f = &f;
+            s.spawn(move || {
+                f(&mut Party::join(id, &mut link, &[7; 32], [[0; 32]; 2])
+                    .unwrap()
+                    .0)
+            });
+        }
+    });
+    logs
+}
 fn sizes(log: &Log) -> Vec<usize> {
     log.lock().unwrap().iter().map(Vec::len).collect()
 }
@@ -402,6 +443,49 @@ fn a_wrong_contribution_stops_before_anything_is_open() {
     ] {
         assert!(results.iter().all(Result::is_err));
     }
+}
+
+/// The coefficients are known to all parties, so without the random factor a
+/// failed check would open a function of the wires.
+#[test]
+fn a_failed_check_opens_a_random_value() {
+    let (_, key) = &*SUMS;
+    let opened = || {
+        let logs = step(|party| {
+            // Only the constant wire is set, which breaks some constraints.
+            let mut z = vec![Share::default(); key.template.variables];
+            z[0] = party.public(Fr::ONE);
+            let mut coefficients = Stream::new(&[1; 32], b"rows");
+            let result = Rows::new(key).check(party, &z, &mut coefficients, |_| true);
+            assert_eq!(result, Err(Error::Proof));
+        });
+        // The masks of the three last messages cancel.
+        let last = |log: &Log| decode::<Fr>(log.lock().unwrap().last().unwrap()).unwrap();
+        logs.iter().map(last).sum::<Fr>()
+    };
+    let (first, second) = (opened(), opened());
+    assert!(first != Fr::ZERO && second != Fr::ZERO);
+    assert_ne!(first, second);
+}
+
+/// Two proofs from the same wires share no element.
+#[test]
+fn each_proof_has_new_blinders() {
+    let (r, key) = &*SUMS;
+    let session = key.joint(r, &r.domain).unwrap();
+    let proof = || {
+        let out = Mutex::new(None);
+        step(|party| {
+            let z = vec![party.public(Fr::ONE); key.template.variables];
+            let proof = session.prove(party, &z, Rows::new(key)).unwrap();
+            *out.lock().unwrap() = Some(proof);
+        });
+        out.into_inner().unwrap().unwrap()
+    };
+    let (first, second) = (proof(), proof());
+    assert_ne!(first.a, second.a);
+    assert_ne!(first.b, second.b);
+    assert_ne!(first.c, second.c);
 }
 
 /// The steps before the first check hide values only if both holders of each

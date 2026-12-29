@@ -81,7 +81,8 @@ pub(super) struct Party<'a> {
 }
 
 fn to_bytes<T: CanonicalSerialize>(values: &[T]) -> Vec<u8> {
-    let mut out = vec![];
+    let size = values.iter().map(|v| v.compressed_size()).sum();
+    let mut out = Vec::with_capacity(size);
     for v in values {
         v.serialize_compressed(&mut out).expect("vector");
     }
@@ -163,6 +164,9 @@ impl<'a> Party<'a> {
         self.traffic.bytes += message.len();
         self.link.send(to, message)
     }
+    fn receive(&mut self, from: usize) -> Result<Secret<u8>> {
+        self.link.receive(from).map(Zeroizing::new)
+    }
 
     /// A value that all parties know.
     pub fn public(&self, v: Fr) -> Share {
@@ -190,7 +194,7 @@ impl<'a> Party<'a> {
         let (next, prev) = (self.next(), self.prev());
         self.send(prev, to_bytes(&own))?;
         self.traffic.rounds += 1;
-        let theirs = Zeroizing::new(from_bytes(&self.link.receive(next)?, own.len())?);
+        let theirs = Zeroizing::new(from_bytes(&self.receive(next)?, own.len())?);
         Ok(secret(own.iter().zip(&*theirs).map(|(a, b)| [*a, *b])))
     }
     /// This party's summand of a product.
@@ -210,7 +214,8 @@ impl<'a> Party<'a> {
             return Ok(starts.collect());
         }
         // Join steps in pairs, solve the shorter runs, then fill the gaps.
-        let mut pairs = Zeroizing::new(vec![]);
+        let steps = runs.iter().map(|r| r.len()).sum();
+        let mut pairs = Zeroizing::new(Vec::with_capacity(steps));
         for run in runs {
             for (i, two) in run.chunks_exact(2).enumerate() {
                 pairs.push((two[1][0], two[0][1]));
@@ -234,7 +239,7 @@ impl<'a> Party<'a> {
             })
             .collect();
         let solved = self.run(&halves)?;
-        let mut pairs = Zeroizing::new(vec![]);
+        let mut pairs = Zeroizing::new(Vec::with_capacity(steps));
         for (run, done) in runs.iter().zip(&solved) {
             let gaps = run.iter().skip(2).step_by(2);
             pairs.extend(gaps.zip(done.iter()).map(|(step, x)| (step[0], *x)));
@@ -261,7 +266,7 @@ impl<'a> Party<'a> {
         let (next, prev) = (self.next(), self.prev());
         self.send(next, to_bytes(&own))?;
         self.traffic.rounds += 1;
-        let missing: Vec<Fr> = from_bytes(&self.link.receive(prev)?, own.len())?;
+        let missing: Vec<Fr> = from_bytes(&self.receive(prev)?, own.len())?;
         Ok(shares
             .iter()
             .zip(missing)
@@ -316,7 +321,7 @@ impl<'a> Party<'a> {
                 Ok(own)
             }
             1 => {
-                let own = Zeroizing::new(from_bytes(&self.link.receive(0)?, n)?);
+                let own = Zeroizing::new(from_bytes(&self.receive(0)?, n)?);
                 Ok(secret(own.iter().map(|v| [*v, Fr::ZERO])))
             }
             _ => Ok(secret((0..n).map(|_| [Fr::ZERO, self.seeds[1].field()]))),
@@ -335,7 +340,7 @@ impl<'a> Party<'a> {
                 Ok(own)
             }
             1 => {
-                let own = words_from_bytes(&self.link.receive(0)?, n, 4)?;
+                let own = words_from_bytes(&self.receive(0)?, n, 4)?;
                 Ok(secret(own.iter().map(|v| [*v, [0; 4]])))
             }
             _ => Ok(secret((0..n).map(|_| [[0; 4], self.seeds[1].words()]))),
@@ -356,7 +361,7 @@ impl<'a> Party<'a> {
         let (next, prev) = (self.next(), self.prev());
         self.send(prev, words_to_bytes(&own, width))?;
         self.traffic.rounds += 1;
-        let theirs = words_from_bytes(&self.link.receive(next)?, own.len(), width)?;
+        let theirs = words_from_bytes(&self.receive(next)?, own.len(), width)?;
         Ok(secret(own.iter().zip(&*theirs).map(|(a, b)| [*a, *b])))
     }
     /// Field shares of single bits. `bits` lists a word and a position.

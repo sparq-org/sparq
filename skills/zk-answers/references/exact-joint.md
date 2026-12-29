@@ -30,7 +30,7 @@ ASK over joins, SUM, COUNT, COUNT DISTINCT and thresholds on them, and SELECT qu
 `Approved::joint` refuses these with `Error::UnsupportedQuery` or `Error::UnsupportedChecks`:
 
 - SELECT queries with several possible rows, because which row is filled would tell who contributed it
-- SELECT queries that can return a signed term, such as MIN, MAX and SAMPLE over a credential's values, because the parties see only its hash..
+- SELECT queries that can return a signed term, such as MIN, MAX and SAMPLE over a credential's values, because the parties see only its hash.
 - CONSTRUCT, the fixed age check and requests for one credential
 - queries whose circuit takes a value from the prover that the parties cannot compute on shares, such as AVG
 - the linkable method, holder binding, status lists and pre-agreed input commitments

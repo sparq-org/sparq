@@ -589,8 +589,8 @@ impl Session<'_> {
                     }
                 }
                 Step::Products(ids) => {
-                    let mut pairs = Zeroizing::new(vec![]);
-                    let mut rest = Zeroizing::new(vec![]);
+                    let mut pairs = Zeroizing::new(Vec::with_capacity(ids.len()));
+                    let mut rest = Zeroizing::new(Vec::with_capacity(ids.len()));
                     for rule in ids.iter().map(rule) {
                         if let Rule::Product { out, a, b, c } = rule {
                             pairs.push((linear(a, z), linear(b, z)));
@@ -605,8 +605,9 @@ impl Session<'_> {
                 Step::Runs(runs) => {
                     // Write each product as u * prev + v. First the products
                     // that v needs, and the start of each run.
-                    let mut pairs = Zeroizing::new(vec![]);
-                    let mut forms = Zeroizing::new(vec![]);
+                    let total = runs.iter().map(Vec::len).sum();
+                    let mut pairs = Zeroizing::new(Vec::with_capacity(total));
+                    let mut forms = Zeroizing::new(Vec::with_capacity(total));
                     for (i, prev) in runs.iter().flatten() {
                         let Rule::Product { a, b, c, .. } = rule(i) else {
                             return Err(Error::Plan);
@@ -639,8 +640,8 @@ impl Session<'_> {
                     }
                 }
                 Step::Slow(ids) => {
-                    let mut tests = Zeroizing::new(vec![]);
-                    let mut splits = Zeroizing::new(vec![]);
+                    let mut tests = Zeroizing::new(Vec::with_capacity(ids.len()));
+                    let mut splits = Zeroizing::new(Vec::with_capacity(ids.len()));
                     for rule in ids.iter().map(rule) {
                         match rule {
                             Rule::Nonzero { out, value } => tests.push((*out, linear(value, z))),
