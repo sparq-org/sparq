@@ -250,6 +250,15 @@ instance. See the [Kubernetes and ECS recipes](../../deploy/lws-handover.md)
 and the native storage guide for the Rust `drain::Drain` API. Clients that never
 finish a request cannot hold the lock beyond the [time limits](references/native-storage.md#time-limits).
 
+Solid startup resumes interrupted blob cleanup before seeding. If a delete fails,
+startup logs the error, keeps its marker and continues with the next key. Every deletion,
+including orphan reconciliation, first commits an index marker and respects
+snapshot pins. By default cleanup runs inline. Native integrations can call
+`CompositeStore::delay_reclaims(delay, drain)` once before
+`Store::finish_reclaims()` to share a timer queue with the orphan sweep.
+`ReconcileReport::queued` counts delayed candidates separately from deletes.
+Draining stops the worker. Recovered markers wait the full delay again.
+
 ### How to run the P0-9 measurement
 
 From the repository root, select a disk-backed scratch directory and inspect its
