@@ -1,38 +1,33 @@
 #!/usr/bin/env python3
 """What must the single required `ci-fast` job run for this change?
 
-    ci_fast_scope.py                 # writes the step outputs ci-fast.yml consumes
+    ci_fast_scope.py                      # writes the step outputs ci-fast.yml consumes
     ci_fast_scope.py --base origin/main   # locally: the tier, why, and what to run
-    ci_fast_scope.py --everything "<why>" # the metadata-free whole set
+    ci_fast_scope.py --everything "<why>" # the whole set, with WHY as the reason
 
 ONE place decides two things, in this order:
 
-  1. RUST. Can the diff affect any Rust build or test at all? Decided from PATHS and the
-     CLOSURE layer alone (no crate is changed and none is affected), so a prose,
-     orchestration, deploy-only or CI-only diff pays no toolchain, no cache and no cargo.
-     CI-only means a `.github/**`, `scripts/**`, `deny.toml` or `supply-chain/**` path
-     proven to be read neither by this job nor by any crate — see `_CI_ONLY_ROOTS`, this
-     file's own narrower view of a trigger table `ci_select` keeps wide for everyone else.
-  2. TIER. `full` for the audited `_FULL_TIER` path list below and for every uncertainty;
-     `quick` otherwise. `quick` tests the DIRECTLY CHANGED crates; `full` tests everything
-     affected that this check tests today.
+  1. RUST. Can the diff affect any Rust build or test at all? A path can only through a
+     crate that reads it: its own crate directory under `crates/`, or an attribution in
+     ci/path-ownership.toml — plus the handful of files at `_EVERYTHING_PATHS` that
+     belong to no crate and redefine the build for all of them. Every other path has no
+     reader, and scripts/ci_audit_inputs.py is what makes that true: it requires every
+     out-of-crate input of a crate to be declared in that map, so an undeclared read is a
+     finding there rather than a silent narrowing here. (`ci_select.py` keeps its wider
+     trigger table unchanged — every other workflow reads it.)
+  2. TIER. `full` for the audited `_FULL_TIER` crate list below and for every
+     uncertainty; `quick` otherwise. `quick` lints and tests the DIRECTLY CHANGED crates;
+     `full` tests their reverse closure within what this check tests today.
 
-EVERY UNCERTAINTY TAKES `EVERYTHING`, a constant set that needs no cargo metadata: a
-narrowed set derived from a graph we have just said we do not trust would be a check that
-goes green having run nothing. `outputs()` raises rather than return a full tier with
-nothing to lint or test. The uncertainties are: the merge queue (which must see the whole
-set on the queue ref), a pull request into any branch but main, an empty diff, a changed
-crate manifest or vendored crate (features unify over the whole build, so either can
-change code the dependency graph calls unaffected), a `scripts/*.py` that shadows a
-standard-library module, a checkout that is not GitHub's two-parent test merge, and any
-error at all.
+EVERY UNCERTAINTY TAKES `everything()`: a constant set that needs no cargo metadata — a
+set narrowed through a dependency graph we have just said we do not trust would be a check
+that goes green having run nothing — UNION every workspace member the diff touches, so the
+widest answer never runs less than a narrow one would. `outputs()` raises rather than return
+a full tier with nothing at all to run.
 
-THE COPY THAT RUNS. ci-fast.yml runs this file FROM THE MERGE'S FIRST PARENT, with
-`python3 -I`, so neither this selector's own rules nor its import path are the pull
-request's to rewrite: a diff that drops its own crate from `_FULL_TIER`, or adds a
-`scripts/<stdlib name>.py`, is planned by the base copy against the merged tree. If that
-copy cannot be extracted, the whole set runs. Rewriting ci-fast.yml itself is outside what
-this can reach: only review or a ruleset-level required workflow covers that.
+THE PLAN IS MADE BY THE BASE COMMIT'S COPY of this file and of `ci_select.py`, against the
+merged tree (ci-fast.yml): the rules that decide what a pull request must run are not the
+pull request's own to rewrite (docs/branch-protection.md).
 """
 
 from __future__ import annotations
@@ -43,18 +38,18 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import ci_exact_evaluator_paths  # noqa: E402
 import ci_select  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
 # Every crate whose tests this required check runs today. `full` runs the affected
 # subset of exactly this set, so the tier can never test LESS than today for a diff
-# that reaches one of them. Kept in step with ci-fast.yml by test_ci_fast_scope.py.
+# that reaches one of them. Kept in step with ci-main.yml by test_ci_fast_scope.py.
 CORE_CRATES = [
     "sparq-core", "sparq-substrate", "sparq-engine", "sparq-cli", "sparq-server",
     "sparq-lws-core", "sparq-lws-authn", "sparq-lws-authn-saml",
@@ -65,52 +60,72 @@ NEXTEST_TODAY = {*CORE_CRATES, "sparq-reason"}
 #: Crates this check tests through a command line of their OWN, never under nextest.
 DEDICATED = {"sparq-merkle-suite", "sparq-zkrdf"}
 #: EVERY crate this check can run anything for. The whole set, as a CONSTANT: every
-#: fallback below needs an affected set without asking cargo for the dependency graph —
-#: either because the graph is what failed, or because a manifest change is exactly the
-#: case where the graph is not to be trusted. Pinned against the workflow and against the
-#: real workspace by test_ci_fast_scope.py.
+#: fallback needs an affected set without asking cargo for the dependency graph — either
+#: because the graph is what failed, or because the change is exactly the case where the
+#: graph is not to be trusted. Pinned against the workflow and against the real workspace
+#: by test_ci_fast_scope.py.
 EVERYTHING = sorted({*NEXTEST_TODAY, *DEDICATED, "sparq-conformance"})
 #: Members with no doctestable library: `cargo test -p <them> --doc` exits non-zero with
 #: "no library targets found in package", so they are never on the `--doc` command line.
-#: test_ci_fast_scope.py derives this from real cargo metadata, so it cannot drift.
+#: test_ci_fast_scope.py derives this from the crate tree, so it cannot drift.
 NO_DOCTESTS = {"sparq-bench", "sparq-cli", "sparq-py"}
-#: The guard suites this job runs itself (m3): their own files, plus the one checker that
-#: is not already a full-tier path. Everything else they read is on `_FULL_TIER`, so a
-#: change to it is a full tier and runs them anyway.
-_GUARD_INPUTS = ("scripts/tests/", "scripts/check-nextest-slow-list.py",
-                 ".github/workflows/ci-main.yml")
+#: The guard suites this job runs itself, and what they read. Python only and no
+#: cargo, so they can run on a tier that promises no toolchain — and they must, because
+#: they are what stands between a mistake in the tables here and a check that narrows
+#: itself. On the full tier they always run.
+GUARD_SUITES = ("scripts.tests.test_ci_fast_scope", "scripts.tests.test_path_ownership",
+                "scripts.tests.test_ci_exact_evaluator_paths")
+_GUARD_INPUTS = ("scripts/", ".github/workflows/", ".github/actions/")
 #: What the unsafe register and its count ratchet are derived from. Checked from the
 #: diff this selector already has, rather than from a second path filter reading a capped
 #: file list out of the API.
 _UNSAFE_INPUTS = ("crates/", "compliance/memsafety/unsafe-register.md",
                   "bench/unsafe-snapshot.json", "scripts/unsafe-gate.py",
                   ".github/workflows/ci-fast.yml", ".github/workflows/ci-main.yml")
-#: The guard suites this job runs (m3). Their own inputs are `_GUARD_INPUTS` plus the
-#: full-tier paths, so a change to any of them runs them.
-GUARD_SUITES = ("scripts.tests.test_ci_fast_scope", "scripts.tests.test_path_ownership")
 
 # ---------------------------------------------------------------------------
-# THE AUDITED FULL-TIER PATH LIST. One entry per surface, with the reason it may
-# never run the narrow tier. A path matching ANY entry forces tier=full.
+# WHAT REDEFINES THE BUILD FOR EVERY CRATE. These files belong to no crate, so no
+# closure can report what they reach: a diff touching ANY of them runs the whole set.
+# Checked over every path of the diff, not the first one that matches something.
+# ---------------------------------------------------------------------------
+_EVERYTHING_PATHS: list[tuple[str, str]] = [
+    ("Cargo.toml", "the workspace manifest: members, shared versions, lints and profiles"),
+    ("rust-toolchain", "the compiler pin affects all codegen"),
+    ("rust-toolchain.toml", "the compiler pin affects all codegen"),
+    (".cargo/**", "global rustflags, registries and build config"),
+    ("clippy.toml", "what the lint step enforces in every crate"),
+    (".clippy.toml", "what the lint step enforces in every crate"),
+    ("vendor/**", "a vendored crate is built into the graph the whole workspace resolves"),
+    # The gate's own definition, the files the plan is made from, and the tables they
+    # read. A diff that reaches one of them changes the deciding, not just the decided.
+    (".github/workflows/ci-fast.yml", "the required check's own definition"),
+    (".github/workflows/ci-main.yml", "the same suite's post-merge definition"),
+    ("scripts/ci_fast_scope.py", "this selector"),
+    ("scripts/ci_select.py", "the affected-set selector underneath"),
+    ("ci/path-ownership.toml", "the ownership map this selection rests on"),
+    ("scripts/ci_audit_inputs.py", "the audit that makes every out-of-crate read declared"),
+    (".config/nextest.toml", "the test-runner profiles, including the slow list"),
+    # The scripts this job's own steps run, whose legs are keyed on a crate rather than
+    # on the script: a change to one of them is not visible in any closure either.
+    ("scripts/fetch-conformance.sh", "the pinned W3C suite fetch the ratchet reads"),
+    ("scripts/lib/fetch-retry.sh", "the retry helper that fetch sources"),
+    ("scripts/ci-free-disk.sh", "the disk the full tier's build needs"),
+]
+
+# ---------------------------------------------------------------------------
+# THE AUDITED FULL-TIER CRATE LIST. One entry per surface, with the reason it may never
+# run the narrow tier. A path matching ANY entry forces tier=full.
 #
 # A `/**` suffix is a directory prefix (the directory itself or anything under it);
 # a `*` elsewhere is an fnmatch wildcard; any other entry is an exact repo path.
 #
-# ALSO-COVERED-ELSEWHERE: `vendor/`, `.cargo/`, `ci/path-ownership.toml`, `Cargo.toml`,
-# `Cargo.lock` and `rust-toolchain*` are already `ci_select._FULL_TRIGGERS`, so the
-# selector returns mode=full for them and `plan()` maps that to tier=full on its own.
-# They are STILL named here: this list is the statement of record for what the required
-# check will not narrow, and it must not depend on another file's trigger table staying
-# as wide as it is today. The `.github/**` and `scripts/**` entries below are the
-# opposite case — the trigger table is WIDER than this check needs, and these entries
-# are the whole of what this check keeps from those roots (see _CI_ONLY_ROOTS).
+# NO EXEMPTIONS. The three crates whose entries say so are listed WHOLE, with no
+# per-module carve-out, because none could be justified: every one of their source files
+# names at least one of access control, crypto, keys, sessions, stored bytes or the
+# network (measured over all of them; test_ci_fast_scope.py re-runs that scan and reds if
+# an exemption is added while it still finds nothing clean). An exemption needs that
+# proof, not a reason in prose.
 # ---------------------------------------------------------------------------
-#
-# NO EXEMPTIONS. The three crates below are listed WHOLE, with no carve-out, because none
-# could be justified: every one of their source files names at least one of access
-# control, crypto, keys, sessions, stored bytes or the network (measured over all of
-# them; test_ci_fast_scope.py re-runs that scan and reds if an exemption is added while
-# it still finds nothing clean). An exemption needs that proof, not a reason in prose.
 _FULL_TIER: list[tuple[str, str]] = [
     # -- the storage substrate every evaluator and server reads ---------------
     ("crates/sparq-core/**",
@@ -118,16 +133,10 @@ _FULL_TIER: list[tuple[str, str]] = [
     ("crates/sparq-substrate/**",
      "the shared zero-overhead eval substrate the engine and every reasoner link"),
     # -- authentication, authorisation, access control, policy ----------------
-    # WHOLE CRATES, not a list of their auth modules. The per-module list this replaced
-    # left these on the QUICK tier (each checked against that list): the ACP/WAC rule files
-    # `sparq-solid/rules/*.n3`, the auth view's materializer `sparq-solid/src/materialize.rs`,
-    # the session-query rewriter `sparq-solid/src/rewrite.rs`, the DPoP replay store
-    # `sparq-lws-core/src/redis_replay.rs`, `sparq-server/src/http.rs` and the
-    # `#[cfg(feature = "authn-saml")]` blocks in `sparq-lws-core/src/lws/mod.rs`. A module
-    # list can only be as right as the last person to read all of them, and a NEW file
-    # defaulted to quick. These three crates are a networked storage server, its HTTP
-    # surface and the authorisation decision layer over them; too much of each is access
-    # control, sessions, storage or network for the narrow tier to be trustworthy.
+    # WHOLE CRATES, not a list of their auth modules: a module list can only be as right
+    # as the last person to read all of them, and a NEW file defaults to quick. These
+    # three are a networked storage server, its HTTP surface and the authorisation
+    # decision layer over them (see NO EXEMPTIONS above).
     ("crates/sparq-solid/**", "the WAC/ACP/ODRL decision layer and the auth view"),
     ("crates/sparq-lws-core/**",
      "the Linked Web Storage server: authentication, access control, sessions and storage"),
@@ -151,7 +160,6 @@ _FULL_TIER: list[tuple[str, str]] = [
     ("crates/sparq-canon/**", "RDF canonicalisation — every commitment is taken over its output"),
     ("crates/sparq-query-protocol/**", "the query/proof wire protocol"),
     ("crates/sparq-mpc/**", "the multi-party computation protocols"),
-    ("zk/**", "the detached evaluator and its guests"),
     # -- what decodes bytes nobody in this repo wrote --------------------------
     ("crates/sparq-hdt/**", "a binary archive format decoded from untrusted bytes"),
     ("crates/sparq-parse/**", "compressed result frames decoded from untrusted bytes"),
@@ -163,31 +171,6 @@ _FULL_TIER: list[tuple[str, str]] = [
     ("crates/sparq-fedclient/**", "outbound federated fetches to remote endpoints"),
     ("crates/sparq-serve/**", "the serving core's snapshot ring"),
     ("crates/sparq-mcp/**", "an exposed protocol server"),
-    # -- what redefines what "green" means for every crate --------------------
-    ("Cargo.toml", "workspace members, shared dependency versions, lints and profiles"),
-    ("*/Cargo.toml", "a crate manifest: features are unified over the whole build"),
-    ("Cargo.lock",
-     "resolved dependency versions feed every build and are attributable to no crate"),
-    ("rust-toolchain", "the compiler pin affects all codegen"),
-    ("rust-toolchain.toml", "the compiler pin affects all codegen"),
-    (".cargo/**", "global rustflags, registries and build config"),
-    ("vendor/**", "a vendored crate is built into the graph the whole workspace resolves"),
-    # -- the selection itself, and the runner config it drives ---------------
-    (".github/workflows/ci-fast.yml", "the required check's own definition"),
-    (".github/workflows/ci-main.yml", "the same suite's post-merge definition"),
-    (".github/actions/zk-exact-setup/**", "the local action a step of this job runs"),
-    ("scripts/ci_fast_scope.py", "this selector"),
-    ("scripts/ci_select.py", "the affected-set selector underneath"),
-    ("scripts/ci_exact_evaluator_*.py", "the evaluator-leg selector and its evidence writer"),
-    ("scripts/ci_audit_inputs.py", "the out-of-crate-input audit the selection rests on"),
-    ("scripts/unsafe-gate.py", "the unsafe register and count ratchet"),
-    ("scripts/fetch-conformance.sh", "the pinned W3C suite fetch the ratchet reads"),
-    ("scripts/ci-free-disk.sh", "the disk the full tier's build needs"),
-    ("scripts/lib/fetch-retry.sh", "the retry helper that fetch sources"),
-    ("scripts/tests/test_ci_exact_evaluator_paths.py", "a wiring test this job runs"),
-    ("scripts/tests/_workflow_trigger_paths.py", "that wiring test's own helper module"),
-    ("ci/path-ownership.toml", "the ownership map the selection reads"),
-    (".config/nextest.toml", "the test-runner profiles, including the slow list"),
 ]
 
 #: THE RULE FOR A NEW CRATE. A crate whose role touches access control, authentication,
@@ -198,71 +181,14 @@ _FULL_TIER: list[tuple[str, str]] = [
 #: test_ci_fast_scope.py asserts that every crate matching the LWS, ZK and policy families
 #: is covered, so a new crate in one of those families cannot be forgotten.
 
-# ---------------------------------------------------------------------------
-# THE CI-ONLY ROOTS. `.github/**`, `scripts/**`, `deny.toml` and `supply-chain/**` are
-# unconditional full-run triggers in `ci_select._FULL_TRIGGERS`, which this file leaves
-# exactly as it is — every other workflow reads that table. For THIS check they are
-# over-broad: a workflow- or script-only pull request is the commonest no-Rust change
-# after prose, and almost nothing under those roots is read by this job or by any crate.
-# `deny.toml` and `supply-chain/**` are cargo-deny and cargo-vet configuration; this job
-# runs neither (supply-chain.yml does, on its own trigger).
-#
-# A path under one of these roots has no Rust effect for this check when ALL of:
-#   1. it is not on `_FULL_TIER` above, which names this workflow, the local action a
-#      step of it runs, every script it runs plus what those import, and the nextest
-#      config. test_ci_fast_scope.py re-derives that set FROM ci-fast.yml and reds if a
-#      step ever runs a script the list omits, so the list cannot silently fall behind;
-#   2. no crate reads it. A crate read of a path under these roots must be declared in
-#      ci/path-ownership.toml, and scripts/ci_audit_inputs.py no longer accepts "it is a
-#      full-run trigger" as the proof for them — an undeclared read is a finding. A
-#      declared path is NOT inert here, so the check keeps running everything for it;
-#   3. nothing about the path is uncertain: a `safe = true` verdict is the map's own
-#      proof of inertness, any other verdict, any reader and any error means full.
-# ---------------------------------------------------------------------------
-_CI_ONLY_ROOTS = ("deny.toml", "supply-chain/", ".github/", "scripts/")
 
+def _match(path: str, table: list[tuple[str, str]]) -> str | None:
+    """The reason `path` matches `table`, or None. FIRST MATCH WINS.
 
-def _under_ci_only_root(path: str) -> bool:
-    return any(path == root.rstrip("/") or path.startswith(root) if root.endswith("/")
-               else path == root for root in _CI_ONLY_ROOTS)
-
-
-def _evaluator_input(path: str) -> bool:
-    """Does the evaluator-leg selector count `path` among its own inputs?
-
-    That leg's steps are keyed on `role`, not on the tier, so a path it reacts to still
-    sets up toolchains and builds — it is not inert here however little Rust it looks
-    like. Read from that selector rather than copied, so its list stays the one place.
+    `fnmatchcase` (never the case-folding `fnmatch`), whose `*` crosses `/`, so
+    `crates/sparq-zk*/**` covers `crates/sparq-zk-compose/src/lib.rs`.
     """
-    ep = ci_exact_evaluator_paths
-    return path.startswith(ep.EXACT_PREFIXES) or path in ep.EXACT_FILES
-
-
-def ci_only_inert(path: str, map_entries: list[dict]) -> bool:
-    """Is `path` a CI-only path proven to leave every Rust build and test here alone?
-
-    Fail-closed in every direction: a path outside the roots, on the full-tier list, an
-    input of the evaluator leg, an input of the guards this job runs, attributed to a
-    crate, or carrying an additional reader is NOT inert.
-    """
-    if not _under_ci_only_root(path) or full_tier_match(path) is not None:
-        return False
-    if _evaluator_input(path) or path.startswith(_GUARD_INPUTS):
-        return False
-    verdict = ci_select.apply_ownership_map(path, map_entries)
-    if verdict is not None and verdict[0] != "safe":
-        return False
-    return not ci_select.additional_readers(path, map_entries)
-
-
-def full_tier_match(path: str) -> str | None:
-    """The reason `path` is on the full-tier list, or None.
-
-    FIRST MATCH WINS. `fnmatchcase` (never the case-folding `fnmatch`), whose `*` crosses
-    `/`, so `crates/sparq-zk*/**` covers `crates/sparq-zk-compose/src/lib.rs` and
-    `*/Cargo.toml` covers every crate manifest at any depth.
-    """
-    for pattern, reason in _FULL_TIER:
+    for pattern, reason in table:
         if pattern.endswith("/**"):
             root = pattern[:-3]
             hit = fnmatch.fnmatchcase(path, root) or fnmatch.fnmatchcase(path, root + "/*")
@@ -271,6 +197,99 @@ def full_tier_match(path: str) -> str | None:
         if hit:
             return reason
     return None
+
+
+def full_tier_match(path: str) -> str | None:
+    """The reason `path` may not run the narrow tier, or None."""
+    return _match(path, _FULL_TIER)
+
+
+def everything_match(path: str) -> str | None:
+    """The reason `path` makes the whole set run, or None."""
+    return _match(path, _EVERYTHING_PATHS)
+
+
+def _under(path: str, directory: str) -> bool:
+    """Is `path` that directory itself, or something inside it?"""
+    return path == directory or path.startswith(directory.rstrip("/") + "/")
+
+
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=root, check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def _members(root: Path) -> dict[str, str]:
+    """`crates/<dir>` -> package name, read from the manifests of the tree being planned.
+
+    The directory is what attributes a path to a crate; the name is what `-p` takes. A
+    manifest this cannot read is left out, and `_changed_crates` then raises for any path
+    in that directory: the check widens and cargo reports the manifest. Empty for a tree
+    with no crates at all, and `everything()` then keeps its whole constant set rather
+    than filtering it against nothing.
+    """
+    out: dict[str, str] = {}
+    for manifest in sorted((root / "crates").glob("*/Cargo.toml")):
+        try:
+            with manifest.open("rb") as handle:
+                name = tomllib.load(handle).get("package", {}).get("name")
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+        if isinstance(name, str):
+            out[f"crates/{manifest.parent.name}"] = name
+    return out
+
+
+def _lock_records(text: str) -> tuple[dict[tuple, tuple], dict[str, tuple]]:
+    """What a Cargo.lock resolves: (external packages, the packages with no source).
+
+    Each maps to everything the lock says of it, its dependency edges included. An edge is
+    written as short as the lock allows (`foo`, `foo 1.2.3` once there are two versions,
+    then the source as well), so each is resolved to the package it names before it is
+    compared; otherwise a second version of `foo` would look like a change to every
+    package that uses the first. An edge to a package of this repo is its name alone.
+    """
+    packages = tomllib.loads(text).get("package", [])
+    by_name: dict[str, list[dict]] = {}
+    for package in packages:
+        by_name.setdefault(package["name"], []).append(package)
+
+    def edge(entry: str) -> tuple:
+        name, version, source = (entry.split(" ", 2) + [None, None])[:3]
+        source = source.strip("()") if source else None
+        found = [p for p in by_name.get(name, [])
+                 if version in (None, p["version"])
+                 and (source is None or p.get("source", "").split("#")[0] == source.split("#")[0])]
+        if len(found) != 1:
+            raise ci_select.SelectorError(f"Cargo.lock: {entry!r} names {len(found)} packages")
+        target = found[0]
+        return (name, target["version"], target["source"]) if target.get("source") else (name,)
+
+    externals, local = {}, {}
+    for p in packages:
+        edges = frozenset(edge(entry) for entry in p.get("dependencies", []))
+        if p.get("source"):
+            externals[p["name"], p["version"], p["source"]] = (p.get("checksum"), edges)
+        else:
+            local[p["name"]] = (p["version"], edges)
+    return externals, local
+
+
+def _lock_changes(root: Path, base: str) -> set[str] | None:
+    """The packages of this repo whose own Cargo.lock record this change edits, or None
+    when an EXTERNAL package the base resolved is gone or differs in anything.
+
+    None is attributable to no crate and takes the whole set. Otherwise every external
+    package is as it was, the diff only ADDS some, and what it can change is reachable
+    through the crates whose records or files it edits. A lock that cannot be read raises,
+    which is itself an uncertainty.
+    """
+    before, ours_before = _lock_records(_git(root, "show", f"{base}:Cargo.lock"))
+    after, ours = _lock_records((root / "Cargo.lock").read_text(encoding="utf-8"))
+    if any(after.get(key) != record for key, record in before.items()):
+        return None
+    return {name for name in ours_before.keys() | ours.keys()
+            if ours_before.get(name) != ours.get(name)}
 
 
 # ---------------------------------------------------------------------------
@@ -287,8 +306,8 @@ _SLOW_ENTRY = re.compile(
 def slow_tests(root: Path = ROOT) -> list[dict[str, str]]:
     """The `[sparq.slow-tests] entries` of .config/nextest.toml, in order.
 
-    Parsed with a regex rather than tomllib so the one file both nextest and this
-    selector read needs no third-party dependency on any runner.
+    Parsed with a regex rather than tomllib so the entries keep their order and their
+    one-line-per-entry shape, which check-nextest-slow-list.py reads the same way.
     """
     text = (root / ".config/nextest.toml").read_text(encoding="utf-8")
     block = re.search(r"(?ms)^\[sparq\.slow-tests\]\s*$.*?^entries\s*=\s*\[(.*?)^\]\s*$", text)
@@ -331,115 +350,152 @@ class Plan:
         """Does the diff reach one of `prefixes`? An unknown diff reaches everything."""
         if self.paths is None:
             return True
-        return any(p == x.rstrip("/") or p.startswith(x) if x.endswith("/") else p == x
+        return any(_under(p, x) if x.endswith("/") else p == x
                    for p in self.paths for x in prefixes)
 
 
-def everything(reason: str) -> Plan:
-    """The whole set, derived from no metadata at all (see the module docstring).
+def everything(reason: str, paths: list[str] | None = None, root: Path = ROOT) -> Plan:
+    """The whole set: every crate this check can run anything for, PLUS every workspace
+    member `paths` touches, so the widest answer never runs less than a narrow one would.
 
-    `changed` is the nextest set and `affected` the whole of `EVERYTHING`, which is what
-    `outputs()` reads for the legs with a command line of their own, so this runs exactly
-    what a push to main runs: the core crates and sparq-reason under nextest, the SAML
-    pass, the slow list, the Merkle parity, the zkRDF pair and the W3C ratchet.
+    `paths` only ever ADDS crates here, so a best-effort list is welcome (`_touched`). The
+    plan itself carries no diff, and every step keyed on one runs.
+
+    Derived from NO cargo metadata: a fallback is exactly the case where the dependency
+    graph is what cannot be trusted. A listed crate with no manifest in the tree being
+    planned is dropped — naming it with `-p` would exit 101 and say nothing about this
+    change.
     """
-    return Plan("full", True, reason, sorted(NEXTEST_TODAY), list(EVERYTHING), None)
+    members = _members(root)
+    names = set(members.values())
+    touched = {name for path in paths or [] for directory, name in members.items()
+               if _under(path, directory)}
+
+    def keep(crates: set[str] | list[str]) -> list[str]:
+        return sorted((set(crates) & names if names else set(crates)) | touched)
+
+    return Plan("full", True, reason, keep(NEXTEST_TODAY), keep(EVERYTHING))
 
 
-def _diff_paths(root: Path, base: str | None = None) -> list[str]:
-    """The paths this change brings to the base branch.
+def _diff(root: Path, base: str | None = None) -> tuple[str, list[str]]:
+    """(the commit this change is measured against, the paths it brings to it).
 
     On a pull request GitHub checks out a two-parent TEST MERGE and `GITHUB_SHA` is that
-    merge, so the diff is first-parent..HEAD; anything else is not the checkout this
-    selector was written for and takes `everything()`. `--base <ref>` is the local mode
-    and diffs that ref's merge base instead.
+    merge, so the base is its first parent; anything else is not the checkout this
+    selector was written for and is an uncertainty. `--base <ref>` is the local mode and
+    uses that ref's merge base instead.
     """
     if base is not None:
-        merge_base = subprocess.run(["git", "merge-base", base, "HEAD"], cwd=root,
-                                    check=True, capture_output=True, text=True).stdout.strip()
-        return ci_select.git_changed_paths(merge_base, "HEAD", str(root))
-    line = subprocess.run(
-        ["git", "rev-list", "--parents", "-n", "1", "HEAD"],
-        cwd=root, check=True, capture_output=True, text=True,
-    ).stdout.split()
+        merge_base = _git(root, "merge-base", base, "HEAD")
+        return merge_base, ci_select.git_changed_paths(merge_base, "HEAD", str(root))
+    line = _git(root, "rev-list", "--parents", "-n", "1", "HEAD").split()
     if len(line) != 3 or line[0] != os.environ.get("GITHUB_SHA"):
         raise ci_select.SelectorError("HEAD is not this run's two-parent test merge")
-    return ci_select.git_changed_paths(line[1], "HEAD", str(root))
+    return line[1], ci_select.git_changed_paths(line[1], "HEAD", str(root))
 
 
-def _shadows_stdlib(paths: list[str]) -> str | None:
-    """A `scripts/*.py` named like a standard-library module, or None.
+def _touched(root: Path) -> list[str] | None:
+    """What HEAD brings to its first parent, or None: the best effort for `everything()`.
 
-    `python3 scripts/<x>.py` puts `scripts/` first on the import path, so such a file
-    changes what this selector's own imports resolve to. ci-fast.yml runs the base copy
-    under `python3 -I` so it cannot be the one affected, and this makes the file visible
-    instead of merely harmless: the whole set runs and the diff says why.
+    Right for the test merge of a pull request and for a merge queue's commit alike. It is
+    never what a NARROW answer rests on; that is `_diff`, which checks the checkout first.
     """
-    for p in paths:
-        parts = p.split("/")
-        if len(parts) == 2 and parts[0] == "scripts" and p.endswith(".py"):
-            if parts[1][:-3] in sys.stdlib_module_names:
-                return p
-    return None
+    try:
+        return ci_select.git_changed_paths("HEAD^1", "HEAD", str(root))
+    except Exception:
+        return None
+
+
+def _changed_crates(paths: list[str], members: dict[str, str],
+                    ownership: list[dict]) -> set[str]:
+    """The workspace members this diff changes.
+
+    THE OWNERSHIP MAP IS READ FIRST, wherever the path sits: what it attributes to crates
+    counts for those crates even outside `crates/`, and its `readers` entries only ever
+    add. The crate DIRECTORY the path sits in counts too, and is dropped only for a
+    `safe = true` path — the map's own proof that nothing reads it. A name the map gives
+    that is no member of the tree raises, because an attribution this cannot honour has to
+    widen the check rather than shrink it. So does a path under `crates/` that nothing
+    accounts for: its crate's manifest is missing or unreadable, and "no crate reads it"
+    is then the one thing this cannot say.
+    """
+    names = set(members.values())
+    out: set[str] = set()
+    for path in paths:
+        verdict = ci_select.apply_ownership_map(path, ownership)
+        declared = list(ci_select.additional_readers(path, ownership))
+        if verdict is None or verdict[0] != "safe":
+            declared += verdict[1] if verdict else []
+            owner = next((name for directory, name in members.items()
+                          if _under(path, directory)), None)
+            if owner is not None:
+                out.add(owner)
+            elif verdict is None and not declared and _under(path, "crates"):
+                raise ci_select.SelectorError(
+                    f"{path} is in no crate this tree has a readable manifest for")
+        for crate in declared:
+            if crate not in names:
+                raise ci_select.SelectorError(
+                    f"ci/path-ownership.toml gives {path} to {crate}, which is no member")
+            out.add(crate)
+    return out
 
 
 def plan(root: Path = ROOT, base: str | None = None) -> Plan:
     """The tier for this change. Every uncertainty answers `everything()`."""
     event = os.environ.get("GITHUB_EVENT_NAME", "")
     if base is None and event != "pull_request":
-        # merge_group is the queue's own ref: the whole set, every time. Any other event
-        # is not a shape this selector knows, which is itself an uncertainty.
-        return everything(f"{event or 'unknown'} event: the whole set runs")
+        # merge_group is the queue's own ref, whose diff is not this selector's shape:
+        # the whole set runs there, every time. Any other event is not a shape it knows at
+        # all, which is itself an uncertainty.
+        return everything(f"{event or 'unknown'} event: the whole set runs",
+                          _touched(root), root)
+    if base is None and os.environ.get("GITHUB_BASE_REF") != "main":
+        return everything("not a pull request into main: its result would stay on the "
+                          "commit after a retarget", _touched(root), root)
+    paths: list[str] | None = None
     try:
-        if base is None and os.environ.get("GITHUB_BASE_REF") != "main":
-            return everything("not a pull request into main: its result would stay on the "
-                              "commit after a retarget")
-        paths = _diff_paths(root, base)
+        base_rev, paths = _diff(root, base)
         if not paths:
-            return everything("empty diff")
-        # BEFORE anything is taken off the diff: a `scripts/<stdlib name>.py` the diff ADDS
-        # is imported instead of the standard library by everything this job runs from that
-        # directory, and the inert filter below would drop it as an unread script.
-        if (shadow := _shadows_stdlib(paths)) is not None:
-            return everything(f"{shadow} shadows a standard-library module")
+            return everything("empty diff", paths, root)
+        # EVERY path, not the first that matches something: one of these redefines the
+        # build wherever it sits in the diff.
+        for path in paths:
+            if (why := everything_match(path)) is not None:
+                return everything(f"{path}: {why}", paths, root)
         ownership = ci_select.load_ownership_map(str(root / "ci/path-ownership.toml"))
-        # CI-ONLY paths come off the diff FIRST (see _CI_ONLY_ROOTS): each one is proven
-        # to be read neither by this job nor by any crate, so it changes no Rust build or
-        # test here. Dropping them before the selector also stops one of them widening a
-        # mixed diff to the full tier through `ci_select`'s broader trigger table.
-        kept = [p for p in paths if not ci_only_inert(p, ownership)]
-        if not kept:
-            return Plan("none", False,
-                        "no Rust effect: only CI paths this job and every crate ignore",
+        members = _members(root)
+        changed = _changed_crates(paths, members, ownership)
+        if "Cargo.lock" in paths:
+            edited = _lock_changes(root, base_rev)
+            if edited is None:
+                return everything("Cargo.lock: an external package the base resolved is "
+                                  "gone or differs", paths, root)
+            changed |= edited  # one that is no member raises below
+        if not changed:
+            # No crate reads any of it, so no Rust build or test here can see it: no
+            # toolchain, no cache, no cargo. Not even `cargo metadata`, which under a
+            # pinned rust-toolchain.toml is all three — so this decision is reached
+            # BEFORE the dependency graph is ever asked for.
+            return Plan("none", False, "no Rust effect: no crate reads the changed paths",
                         paths=paths)
-        forced = next(((p, why) for p in kept if (why := full_tier_match(p))), None)
-        # A manifest or a vendored crate is the case where the dependency graph itself is
-        # what changed: features unify over the whole build, so the closure that graph
-        # reports is not evidence about what this diff can reach.
-        if forced and (forced[0].endswith("Cargo.toml") or forced[0].startswith("vendor/")):
-            return everything(f"{forced[0]}: {forced[1]}")
-        # The NO-RUST decision comes next and still reads PATHS ONLY — `classify_change`
-        # takes no cargo metadata by design — so a prose / orchestration / deploy-only
-        # diff never reaches `cargo metadata` and the job installs no toolchain, restores
-        # no cache and runs no cargo at all. An inert class is exactly the proof ci.yml,
-        # feature-matrix.yml and codeql.yml already skip their whole Rust matrix on.
-        change_class = ci_select.classify_change(kept, ownership)
-        if not forced and change_class in ci_select._INERT_CLASSES:
-            return Plan("none", False, f"no Rust effect: {change_class}", paths=paths)
-        selection = ci_select.select(kept, ci_select.load_metadata(None, str(root)), ownership)
-        changed = sorted(set(selection.changed_crates) & set(selection.all_members))
-        if selection.mode != "selected":
-            return everything(selection.reason)
+        workspace = ci_select.parse_workspace(ci_select.load_metadata(None, str(root)))
+        if not changed <= workspace.members:
+            raise ci_select.SelectorError(
+                f"not workspace members: {sorted(changed - workspace.members)}")
+        affected = sorted(set().union(*(ci_select.reverse_closure(crate, workspace.reverse_adj)
+                                        for crate in changed)) & workspace.members)
+        # By CRATE and not only by path: a file the ownership map gives to a listed crate
+        # sits outside that crate's directory, and so does its Cargo.lock record.
+        homes = [directory for directory, name in members.items() if name in changed]
+        forced = next(((p, why) for p in [*paths, *homes] if (why := full_tier_match(p))), None)
         if forced:
-            return Plan("full", True,
-                        f"{forced[0]} is on the full-tier list ({forced[1]})",
-                        changed, selection.affected, paths)
-        if not changed and not selection.affected:
-            return Plan("none", False, f"no Rust effect: {selection.reason}", paths=paths)
-        return Plan("quick", True, f"quick tier: {selection.reason}",
-                    changed, selection.affected, paths)
+            return Plan("full", True, f"{forced[0]} is on the full-tier list ({forced[1]})",
+                        sorted(changed), affected, paths)
+        return Plan("quick", True, f"quick tier: {' '.join(sorted(changed))} changed",
+                    sorted(changed), affected, paths)
     except Exception as exc:  # fail closed: an error never narrows the check
-        return everything(f"selection failed: {exc}")
+        return everything(f"selection failed: {exc}", paths or _touched(root), root)
 
 
 def _packages(crates: list[str]) -> str:
@@ -450,68 +506,50 @@ def _filterset(crates: list[str]) -> str:
     return " + ".join(f"package(={crate})" for crate in crates)
 
 
-def _widen(crates: set[str]) -> set[str]:
-    """The FULL tier's package set: the whole core set once any core crate is in it.
-
-    Cargo unifies features over the packages on one command line, so a narrower set can
-    resolve a dependency's features differently from the workspace build. The full tier
-    pays for the whole core set to keep that question out of it; the quick tier does not,
-    which is one of the things docs/branch-protection.md records it as giving up.
-    """
-    return crates | set(CORE_CRATES) if crates & set(CORE_CRATES) else crates
-
-
 def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
     """Every step output ci-fast.yml's single `ci-fast` job reads.
 
-    Raises when the full tier has nothing to lint or test. A full tier is what this check
-    answers with whenever it cannot prove a narrower set is enough, so a full tier that
-    runs no clippy and no tests is not a conservative answer — it is a green check over an
-    empty command line, which is the one failure mode this selector may not have.
+    Raises when a full tier has nothing to run at all. A full tier is what this check
+    answers with whenever it cannot prove a narrower set is enough, so one that runs no
+    clippy, no tests and none of the dedicated legs is not a conservative answer — it is a
+    green check over an empty command line, which is the one failure mode this selector
+    may not have.
     """
     scope = set(p.scope)
-    # clippy: the affected crates among today's set, plus any directly changed member
-    # outside it. EXCLUDED, and left to ci.yml's nightly `clippy --workspace`: a changed
-    # path that is no workspace member at all (vendor/**, fuzz/, gui/src-tauri/, zk/** —
-    # none can be named with `-p` here) and every non-host feature leg (the wasm32-target
-    # clippy runs). Every workspace member does build on a plain Linux runner with its
-    # default features — that is what ci.yml's `clippy --workspace --all-targets` is.
-    clippy: set[str] = set()
-    if p.rust:
-        clippy = (set(p.affected) & NEXTEST_TODAY) | set(p.changed)
-        if p.tier == "full":
-            clippy = _widen(clippy)
-    # nextest: in `full` always BUILD the whole core package set, as this check does
-    # today — a smaller set resolves different dependency features — and narrow with -E.
+    # clippy: the affected crates among today's set, plus every directly changed member.
+    # EXCLUDED, and left to ci.yml's nightly `clippy --workspace`: a changed path that is
+    # no workspace member at all (vendor/**, fuzz/, gui/src-tauri/, zk/** — none can be
+    # named with `-p` here) and every non-host feature leg (the wasm32-target clippy
+    # runs). Every workspace member does build on a plain Linux runner with its default
+    # features — that is what ci.yml's `clippy --workspace --all-targets` is.
+    clippy = sorted((set(p.affected) & NEXTEST_TODAY) | set(p.changed)) if p.rust else []
+    # nextest: the closure within today's set on `full`, the changed crates on `quick`.
+    # The crates with a command line of their own are left off both.
+    tested = set(p.changed) - DEDICATED
     if p.tier == "full":
-        tested = ((set(p.affected) & NEXTEST_TODAY)
-                  | (set(p.changed) - NEXTEST_TODAY - DEDICATED))
+        tested |= set(p.affected) & NEXTEST_TODAY
+    packages = sorted(tested)
+    if p.tier == "full" and packages:
+        # `--profile ci` runs the slow list; those binaries fork real processes and have
+        # a single-threaded step of their own below, so they come off this leg by name.
+        expression = f"({_filterset(packages)}) and not ({slow_filterset(root)})"
     else:
-        tested = set(p.changed) - DEDICATED
-    tested_sorted = sorted(tested)
-    if not tested:
-        packages: list[str] = []
-        expression = ""
-    elif p.tier == "full":
-        packages = sorted(_widen(tested))
-        expression = f"({_filterset(tested_sorted)}) and not ({slow_filterset(root)})"
-    else:
-        packages = tested_sorted
-        expression = _filterset(tested_sorted)  # profile.quick's default-filter drops the slow list
-    if p.tier == "full" and not (clippy and packages):
+        expression = _filterset(packages)  # profile.quick's default-filter drops the list
+    merkle = "sparq-merkle-suite" in scope
+    zkrdf = "sparq-zkrdf" in scope
+    # The W3C ratchet keys on the REVERSE CLOSURE in both tiers, exactly as this check
+    # does today, so an engine change still runs it in the quick tier.
+    conformance = "sparq-conformance" in set(p.affected)
+    if p.tier == "full" and not (clippy or packages or merkle or zkrdf or conformance):
         raise ci_select.SelectorError(
-            f"full tier with nothing to run (clippy={sorted(clippy)}, packages={packages}): "
-            f"a full tier means the narrow set could not be proven enough, so an empty "
-            f"command line here would be a green check that ran nothing. Reason was: {p.reason}")
-    # The guard suites and the input audit cost seconds, but they are not free, and a
-    # prose-only pull request has nothing for them to check: nothing they read changed,
-    # and the push to main runs all of them on every merge.
-    guards = p.tier == "full" or p.touches(_GUARD_INPUTS)
+            f"full tier with nothing to run (changed={p.changed}, affected={p.affected}): "
+            f"a full tier means a narrow set could not be proven enough, so an empty "
+            f"command line here would be a green check that ran nothing. Reason: {p.reason}")
     return {
         "tier": p.tier,
         "rust": str(p.rust).lower(),
         "profile": "ci" if p.tier == "full" else "quick",
-        "clippy": _packages(sorted(clippy)),
+        "clippy": _packages(clippy),
         "clippy_any": str(bool(clippy)).lower(),
         "packages": _packages(packages),
         # `cargo test --doc` needs a library to have doctests in: naming a member without
@@ -528,20 +566,17 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
         "lws_saml": str("sparq-lws-core" in scope).lower(),
         "lws_saml_tests": str(p.tier == "full" and "sparq-lws-core" in scope).lower(),
         "durable": str(p.tier == "full" and "sparq-lws-core" in scope).lower(),
-        "merkle": str("sparq-merkle-suite" in scope).lower(),
-        "zkrdf": str("sparq-zkrdf" in scope).lower(),
-        # The W3C ratchet keys on the REVERSE CLOSURE in both tiers, exactly as this
-        # check does today, so an engine change still runs it in the quick tier.
-        "conformance": str("sparq-conformance" in set(p.affected)).lower(),
+        "merkle": str(merkle).lower(),
+        "zkrdf": str(zkrdf).lower(),
+        "conformance": str(conformance).lower(),
         # The unsafe register's own inputs, from this diff rather than a second filter.
         "unsafe_register": str(p.touches(_UNSAFE_INPUTS)).lower(),
-        "guards": str(guards).lower(),
+        "guards": str(p.tier == "full" or p.touches(_GUARD_INPUTS)).lower(),
         # The input audit shells out to `cargo metadata`, which with a pinned
         # rust-toolchain.toml is itself a toolchain install — exactly what a diff with no
-        # Rust effect may not pay for. It keys on `rust` alone, which costs nothing: what
-        # it reads is crate sources and the ownership map, and every one of those is a
-        # Rust path or on the full-tier list, so a change to any of them has rust=true.
-        # (`ci-main.yml`'s `lint` job runs it after every merge regardless.)
+        # Rust effect may not pay for. It keys on `rust` alone, which costs nothing: the
+        # audit reads crate sources and the ownership map, and a change to either has
+        # rust=true. (`ci-main.yml`'s `lint` job runs it after every merge regardless.)
         "audit": str(p.rust).lower(),
     }
 
@@ -589,14 +624,21 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--repo-root", metavar="DIR", default=None,
                         help="the working tree to plan (default: this file's own repo), so "
                              "ci-fast.yml can run the base commit's copy against the merge")
+    parser.add_argument("--tables-root", metavar="DIR", default=None,
+                        help="read the slow list from DIR instead of --repo-root, for a "
+                             "rerun after the merged tree's own copy could not be used")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     root = Path(args.repo_root).resolve() if args.repo_root else ROOT
-    p = everything(args.everything) if args.everything else plan(root, args.base)
-    values = outputs(p, root)
+    tables = Path(args.tables_root).resolve() if args.tables_root else root
+    if args.everything:
+        p = everything(args.everything, _touched(root), root)
+    else:
+        p = plan(root, args.base)
+    values = outputs(p, tables)
     print(f"{p.reason}\ntier={p.tier} rust={p.rust}")
     print(f"directly changed: {' '.join(p.changed) or 'none'}")
     print(f"affected: {' '.join(p.affected) or 'none'}")

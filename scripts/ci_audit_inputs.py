@@ -141,10 +141,9 @@ class Residual:
 KNOWN_RESIDUALS: tuple[Residual, ...] = ()
 
 # --- roots a full-run trigger no longer proves -------------------------------
-# The required check's own selector (scripts/ci_fast_scope.py `_CI_ONLY_ROOTS`) may
-# now treat a path under these roots as having no Rust effect, because that check
-# runs no cargo-deny and no cargo-vet and reads only the handful of workflow,
-# action and script paths its own audited list names. So "it is a §4.1 full-run
+# The required check's own selector (scripts/ci_fast_scope.py) treats a path under these
+# roots as having no Rust effect, because that check runs no cargo-deny and no cargo-vet
+# and reads only the handful of workflow, action and script paths its own table names. So "it is a §4.1 full-run
 # trigger" has stopped being a PROOF that a crate read of such a path is covered:
 # the trigger still forces the full matrix in ci_select (every other workflow), but
 # ci-fast would skip the reading crate's tests. A read under these roots must
@@ -152,7 +151,7 @@ KNOWN_RESIDUALS: tuple[Residual, ...] = ()
 # input, which is what ci_fast_scope then reads to keep the path out of its inert
 # set. Everything else in the trigger table (Cargo.lock, Cargo.toml,
 # rust-toolchain*, .cargo/, ci/path-ownership.toml) is still a proof: those are on
-# ci_fast_scope's full-tier list too.
+# ci_fast_scope's own everything table too, or it compares them itself (Cargo.lock).
 _TRIGGER_IS_NOT_A_PROOF: tuple[str, ...] = ("deny.toml", "supply-chain/", ".github/", "scripts/")
 
 
@@ -217,12 +216,30 @@ def fetched_roots(repo_root: str) -> set[str]:
     return roots
 
 
+def _walk_rs(base: str) -> list[str]:
+    """Every `.rs` file under `base`, THROUGH directory symlinks (m5).
+
+    A fixture or module directory that is a symlink is still a directory this crate
+    compiles from, and `os.walk` leaves those unopened by default — so their reads would
+    never be audited. A realpath set stops a link that points back at an ancestor.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for dirpath, dirs, names in os.walk(base, followlinks=True):
+        real = os.path.realpath(dirpath)
+        if real in seen:
+            dirs[:] = []
+            continue
+        seen.add(real)
+        out += [os.path.join(dirpath, n) for n in names if n.endswith(".rs")]
+    return out
+
+
 def _crate_source_files(repo_root: str, crate_reldir: str) -> list[str]:
     base = os.path.join(repo_root, crate_reldir)
     files: list[str] = []
     for sub in _SCAN_SUBDIRS:
-        for dirpath, _dirs, names in os.walk(os.path.join(base, sub)):
-            files += [os.path.join(dirpath, n) for n in names if n.endswith(".rs")]
+        files += _walk_rs(os.path.join(base, sub))
     for extra in _SCAN_FILES + _manifest_build_files(base):
         p = os.path.join(base, extra)
         if os.path.isfile(p):
@@ -252,9 +269,8 @@ def _manifest_build_files(crate_dir_abs: str) -> tuple[str, ...]:
     out = [named]
     parent = os.path.dirname(named)
     if parent:
-        for dirpath, _dirs, names in os.walk(os.path.join(crate_dir_abs, parent)):
-            rel = os.path.relpath(dirpath, crate_dir_abs)
-            out += [os.path.join(rel, n) for n in names if n.endswith(".rs")]
+        out += [os.path.relpath(f, crate_dir_abs)
+                for f in _walk_rs(os.path.join(crate_dir_abs, parent))]
     return tuple(dict.fromkeys(out))
 
 
@@ -350,8 +366,13 @@ def scan_refs(repo_root: str, crate_roots: dict[str, str]) -> list[Ref]:
     refs: list[Ref] = []
     seen: set[tuple[str, str]] = set()
 
+    real_root = os.path.realpath(repo_root)
+
     def add(crate: str, src_abs: str, resolved_abs: str, kind: str, dynamic: bool) -> None:
-        resolved = _rel(repo_root, resolved_abs)
+        # THROUGH SYMLINKS (m5): a path that is inside the crate only by name but
+        # resolves elsewhere in the repo is an out-of-crate read like any other, and the
+        # place a diff would name it is where it really is.
+        resolved = _rel(real_root, os.path.realpath(resolved_abs))
         crate_dir = None
         for reldir, name in crate_roots.items():
             if name == crate:
@@ -369,6 +390,11 @@ def scan_refs(repo_root: str, crate_roots: dict[str, str]) -> list[Ref]:
     for crate_reldir, crate_name in crate_roots.items():
         crate_dir_abs = os.path.join(repo_root, crate_reldir)
         for src_abs in _crate_source_files(repo_root, crate_reldir):
+            # A source file that is inside the crate only by name — a symlink, or a file
+            # under a symlinked directory — is compiled from wherever it really is, and
+            # that is the path a diff names (m5). `add` drops it if it stays in the crate.
+            if os.path.realpath(src_abs) != os.path.abspath(src_abs):
+                add(crate_name, src_abs, src_abs, "symlink", dynamic=False)
             try:
                 with open(src_abs, encoding="utf-8", errors="replace") as fh:
                     text = fh.read()

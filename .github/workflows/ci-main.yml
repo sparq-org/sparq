@@ -13,8 +13,11 @@ name: ci-main
 #
 # WHAT RUNS HERE: the per-job layout — lint, test (the core crates), test-zkrdf,
 # test-reason, conformance, the backing matrix and the detached evaluator's docs. Between
-# them they cover every leg the pull-request job can run, and more: the backing matrix and
-# the `[sparq.slow-tests]` list (docs/branch-protection.md records what that costs).
+# them they run every leg of the required job's own CONSTANT set, and more: the backing
+# matrix, the `[sparq.slow-tests]` list and the full differential grid. What they do NOT
+# run is a crate outside that set: the pull-request job lints and tests whichever member
+# its diff changes, and after the merge the nightly workspace suites are what covers one
+# (docs/branch-protection.md records both halves).
 #
 # NO SUMMARY JOB. Nothing reads one: scripts/main_health.py and nightly-alerts.yml key on
 # this workflow's own conclusion, and the ruleset requires `ci-fast`, which a pull request
@@ -49,16 +52,10 @@ env:
   # The engine's id-fold differential walks a three-axis grid; unset, it walks every
   # pair of axes, and this selects the three-way corners too. Set wherever the suites
   # run AFTER a merge and deliberately NOT on the pull-request check, whose budget is
-  # the point. (The engine test that reads it comes from the slow-tests lane; until
-  # that lands this variable is inert.) scripts/tests/test_ci_fast_scope.py pins which
-  # side of the split sets it.
+  # the point: crates/sparq-engine/src/exec/id_groups_tests.rs reads it, so the corners
+  # are skipped on BOTH tiers of the gate (docs/branch-protection.md records that).
+  # scripts/tests/test_ci_fast_scope.py pins which side of the split sets it.
   SPARQ_FULL_DIFFERENTIALS: "1"
-  # The engine's id-fold differential walks a three-axis grid; unset, it walks every
-  # pair of axes, and this selects the three-way corners too. Set wherever the suites
-  # run AFTER a merge and deliberately NOT on the pull-request check, whose budget is
-  # the point. (The engine test that reads it comes from the slow-tests lane; until
-  # that lands this variable is inert.) scripts/tests/test_ci_fast_scope.py pins which
-  # side of the split sets it.
   CARGO_NET_RETRY: "10"
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "line-tables-only"

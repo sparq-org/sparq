@@ -145,40 +145,20 @@ class EvaluatorDocumentationGate(unittest.TestCase):
         self.assertTrue(selector.requires_execution("pull_request", "", HEAD, "evaluator-docs"))
         self.assertTrue(selector.requires_execution("workflow_dispatch", "", "", "evaluator-docs"))
 
-    def test_pull_request_classifies_the_test_merge_against_its_first_parent(self):
-        # On a pull request the required check is the single `ci-fast` job, so the
-        # first-parent shell lives there; `evaluator-docs` only runs off that path.
+    def test_a_pull_request_does_not_classify_or_build_the_evaluator_docs(self):
+        """These legs are keyed on this classifier rather than on the required check's
+        tier, so in that one job they would set up a second toolchain and build rustdoc
+        for a diff the tier had called inert. They run after the merge; what a pull
+        request keeps is the wiring test, as one of the gate's guards."""
         gate = workflow_jobs(CI_FAST)["ci-fast"]
-        step = next(s for s in gate.split("\n      - ")
-                    if s.startswith("name: Classify evaluator documentation inputs\n"))
-        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
-        with tempfile.TemporaryDirectory() as tmp:
-            git = Path(tmp) / "git"
-            git.write_text(r'''#!/bin/sh
-case "$1:$4" in
-    "rev-parse:$EXACT_HEAD_SHA^2") [ "$HAS_MERGE_PARENT" = true ] ;;
-    "rev-parse:$EXACT_HEAD_SHA^1") printf '%s\n' "$FIRST_PARENT" ;;
-    fetch:origin) [ "$5:$6" = "$FIRST_PARENT:$EXACT_HEAD_SHA" ] ;;
-    diff:-z)
-        [ "$5:$6" = "$FIRST_PARENT:$EXACT_HEAD_SHA" ] || exit 1
-        printf '%s\0' "$CHANGED_PATH"
-        ;;
-    *) exit 1 ;;
-esac
-''')
-            git.chmod(0o755)
-            output = Path(tmp) / "output"
-            for merge, path, expected in (("true", "docs/design.md", "false"),
-                                          ("true", "zk/sparql-evaluator/host/src/lib.rs", "true"),
-                                          ("false", "docs/design.md", "true")):
-                with self.subTest(merge=merge, path=path):
-                    output.write_text("")
-                    subprocess.run(["bash", "-e", "-c", script], cwd=ROOT, check=True, capture_output=True,
-                                   env=dict(os.environ, PATH=f"{tmp}{os.pathsep}{os.environ['PATH']}",
-                                            GITHUB_EVENT_NAME="pull_request", GITHUB_OUTPUT=str(output),
-                                            EXACT_HEAD_SHA=HEAD, EXACT_BASE_SHA="c" * 40, FIRST_PARENT=BASE,
-                                            HAS_MERGE_PARENT=merge, CHANGED_PATH=path))
-                    self.assertEqual(output.read_text().splitlines()[0], f"required={expected}")
+        for absent in ("ci_exact_evaluator_paths.py", "zk-exact-setup", "cargo doc",
+                       "EXACT_HEAD_SHA", "steps.docs.outputs"):
+            with self.subTest(absent):
+                self.assertNotIn(absent, gate)
+        self.assertIn("scripts.tests.test_ci_exact_evaluator_paths", gate)
+        # ...and the one copy that does classify compares against the push's own base.
+        docs = workflow_jobs(CI_MAIN)["evaluator-docs"]
+        self.assertIn("          EXACT_BASE_SHA: ${{ github.event.before }}\n", docs)
 
     def test_required_job_runs_both_strict_builds_and_html_check_when_selected(self):
         docs = workflow_jobs(CI_MAIN)["evaluator-docs"]
@@ -254,9 +234,8 @@ esac
         self.assertEqual(re.findall(r"^    (?:if|needs):.*$", gate, re.M), [])
         self.assertNotIn("toJSON(needs)", gate)
         self.assertNotIn("needs.", gate)
-        for command in ("python3 scripts/ci_exact_evaluator_paths.py --scope evaluator-docs",
-                        "cargo test --locked -p sparq-zkrdf",
-                        "test_ci_exact_evaluator_paths.py"):
+        for command in ("cargo test --locked -p sparq-zkrdf",
+                        "scripts.tests.test_ci_exact_evaluator_paths"):
             with self.subTest(command):
                 self.assertIn(command, gate)
 

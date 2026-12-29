@@ -14,23 +14,25 @@ name: ci-fast
 # runs on the push to main. NOTHING on main produces a check of this name.
 #
 # TIERS (scripts/ci_fast_scope.py is the one place that decides):
-#   * `none`  — no Rust effect. No toolchain, no cache, no cargo.
+#   * `none`  — no crate reads anything in the diff. No toolchain, no cache, no cargo.
 #   * `quick` — an ordinary diff: clippy on the affected crates among this check's set
 #     plus every directly changed member, and the tests of the DIRECTLY CHANGED crates
 #     under the `quick` nextest profile (the `[sparq.slow-tests]` list left out).
-#   * `full`  — everything this check tests today: the audited full-tier path list
-#     (sparq-core, sparq-substrate, the whole LWS/Solid/server estate, every policy,
-#     crypto, parser and transport crate, the ZK estate, manifests, the toolchain pin,
-#     the selection itself) and EVERY uncertainty, including the merge queue.
+#   * `full`  — the audited full-tier crate list (sparq-core, sparq-substrate, the whole
+#     LWS/Solid/server estate, every policy, crypto, parser and transport crate, the ZK
+#     estate) and EVERY uncertainty: the reverse closure within what this check tests,
+#     every changed member, and — where the closure reaches the crate they belong to —
+#     the `[sparq.slow-tests]` binaries and the SAML feature set.
 # What `quick` gives up is listed in docs/branch-protection.md.
 #
 # MERGE QUEUE: the queue's required check is also `ci-fast`, and on `merge_group` the
-# selector returns the whole set, so the queue sees everything this check can run on the
-# queue ref — not a tier narrowed from a diff.
+# planner has no first-parent diff to read, so it answers with the constant whole set —
+# every crate this check tests today, not a tier narrowed from a diff.
 #
-# SELECTION: the reverse-dependency closure of the changed crates plus the audited
-# ci/path-ownership.toml, with the fail-closed constant set for every uncertainty. Steps
-# skip, never the job, so the one required job always concludes with a real verdict.
+# SELECTION: the reverse-dependency closure of the changed crates, attributed through
+# crate directories and the audited ci/path-ownership.toml, with the fail-closed constant
+# set for every uncertainty. Steps skip, never the job, so the one required job always
+# concludes with a real verdict.
 #
 # SCOPE: the heavy suites (full-workspace matrix, coverage, wasm, MSRV, SHACL/inference
 # conformance, fuzz, …) run nightly and on dispatch in their own workflows; they do not
@@ -58,12 +60,18 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+  # This job tests whichever crate a pull request changes, the Noir ones included, and
+  # installs neither nargo nor bb. Their live tests FAIL without the tools unless the
+  # workflow declares that, and then each prints a named skip. zk-toolchain.yml, which
+  # installs both, is where they run.
+  SPARQ_ZK_ALLOW_MISSING_TOOLCHAIN: "1"
 
 jobs:
   ci-fast:
     name: ci-fast
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Room for a cold cache together with a change to every crate, as a version bump is.
+    timeout-minutes: 120
     permissions:
       contents: read
     steps:
@@ -74,21 +82,21 @@ jobs:
       # outputs. It classifies the diff from PATHS ALONE before it ever calls cargo, so a
       # change with no Rust effect leaves every step below skipped.
       #
-      # IT RUNS THE BASE COMMIT'S COPY, under `python3 -I`. The selector's own rules — the
-      # full-tier list, the ownership map, which paths are CI-only — decide what this very
-      # pull request has to run, so running the pull request's copy of them lets a diff
-      # narrow its own check: dropping its crate from the list, or adding a
-      # `scripts/<stdlib name>.py` that shadows an import, both read as "nothing to do".
-      # `git archive` of the first parent is the base copy (fetch-depth 2 has it) and `-I`
-      # keeps the working tree off the import path. Rewriting THIS FILE is still outside what
-      # the selector can see; only review or a ruleset-level required workflow covers that
+      # THE PLAN IS MADE BY THE BASE COMMIT'S COPY of the planner, against the merged
+      # tree, under `python3 -I`: the rules that decide what a pull request must run are
+      # not the pull request's own to rewrite. `git archive` of the first parent extracts
+      # THE PLANNER FILES BY NAME plus `ci/` and `.config/` (fetch-depth 2 has that
+      # commit), and `-I` keeps the working tree off the import path
       # (docs/branch-protection.md).
       #
-      # A STEP WHOSE OUTPUT IS UNSET IS SKIPPED, so a base copy that predates an output this
-      # file reads would report green with nothing run. Every `steps.plan.outputs` name in
-      # this file must therefore be in the plan. If the base copy is missing, fails or
-      # leaves one out, the pull request's own copy emits the whole set, and a name missing
-      # from that plan too fails the job.
+      # A STEP WHOSE OUTPUT IS UNSET IS SKIPPED, so a plan that predates an output this
+      # file reads would report green with nothing run: every `steps.plan.outputs` name in
+      # this file must be in the plan, and a plan missing one is refused whole.
+      #   * base copy absent, or its plan missing a name  -> this branch's copy, whole set
+      #     (the only way a pull request that ADDS an output can ever be green);
+      #   * base copy cannot plan this change             -> the base copy again, whole
+      #     set and the crates this change touches, reading the base's own tables;
+      #   * that fails too                                -> the job fails.
       - name: What must this change run?
         id: plan
         run: |
@@ -103,26 +111,33 @@ jobs:
               grep -q "^$name=" "$plan" || { echo "the plan has no '$name'"; return 1; }
             done
           }
-          from_base() {
-            local base dir
-            base=$(git rev-parse --verify --quiet "HEAD^1") || return 1
-            git cat-file -e "$base:$planner" 2>/dev/null || return 1
-            dir=$(mktemp -d) || return 1
-            git archive "$base" scripts ci | tar -x -C "$dir" || return 1
-            echo "planning with $planner from $base"
-            GITHUB_OUTPUT="$plan" python3 -I "$dir/$planner" --repo-root "$PWD" || return 1
-            complete
-          }
-          : > "$plan"
-          if ! from_base; then
+          planned_by() {
             : > "$plan"
-            GITHUB_OUTPUT="$plan" python3 -I "$planner" --everything "the base commit has no selector this workflow can use"
+            GITHUB_OUTPUT="$plan" python3 -I "$@"
+          }
+          base=$(git rev-parse --verify --quiet "HEAD^1") || base=
+          dir=
+          if [ -n "$base" ] && git cat-file -e "$base:$planner" 2>/dev/null; then
+            dir=$(mktemp -d)
+            echo "planning with $planner from $base"
+            git archive "$base" scripts/ci_fast_scope.py scripts/ci_select.py ci .config \
+              | tar -x -C "$dir" || dir=
+          fi
+          if [ -z "$dir" ]; then
+            planned_by "$planner" --everything "the base commit has no planner this workflow can use"
+          elif ! planned_by "$dir/$planner" --repo-root "$PWD"; then
+            planned_by "$dir/$planner" --repo-root "$PWD" --tables-root "$dir" \
+              --everything "the base commit's planner could not plan this change" \
+              || { echo "::error::the base planner cannot plan even the whole set"; exit 1; }
+          fi
+          if ! complete; then
+            planned_by "$planner" --everything "the plan left out an output this workflow reads"
             complete || { echo "::error::ci_fast_scope.py does not write every output ci-fast.yml reads"; exit 1; }
           fi
           cat "$plan" >> "$GITHUB_OUTPUT"
       # The unsafe register and its count ratchet, keyed on the plan's own diff rather
-      # than on a second path filter reading a file list the API caps. Off the
-      # pull-request path the `lint` job of ci-main.yml runs the same three checks.
+      # than on a second path filter reading a file list the API caps. After the merge the
+      # `lint` job of ci-main.yml runs the same three checks.
       - name: Verify unsafe register and count ratchet
         if: steps.plan.outputs.unsafe_register == 'true'
         run: |
@@ -130,14 +145,15 @@ jobs:
           python3 scripts/unsafe-gate.py --verify-register
           python3 scripts/unsafe-gate.py --check
       # THE GUARDS ON THIS SELECTION, inside the required check rather than beside it:
-      # the planner's own suite, the ownership map's, and the slow list's checker. They
-      # are seconds of Python, and they are what stands between a mistake in the tables
-      # above and a check that narrows itself. They run whenever anything they read could
-      # have moved and always on the full tier, so a prose-only change pays nothing.
+      # the planner's own suite, the ownership map's, the wiring test for the detached
+      # evaluator's own path list, and the slow list's checker. They are Python only
+      # and no cargo, and they are what stands between a mistake in the planner's tables
+      # and a check that narrows itself. They run whenever anything under scripts/ or
+      # .github/ moves and always on the full tier, so a prose-only change pays nothing.
       - name: The selection's own guards
         if: steps.plan.outputs.guards == 'true'
         run: |
-          python3 -m unittest scripts.tests.test_ci_fast_scope scripts.tests.test_path_ownership
+          python3 -m unittest scripts.tests.test_ci_fast_scope scripts.tests.test_path_ownership scripts.tests.test_ci_exact_evaluator_paths
           python3 scripts/check-nextest-slow-list.py --self-test
           python3 scripts/check-nextest-slow-list.py
       # The selection in this job is only as sound as the ownership map. `!cancelled()`
@@ -155,8 +171,8 @@ jobs:
           cargo --version
           cargo clippy --version
       # `shared-key` and not the job id: a key with the job id in it could only ever be
-      # written by a job called `ci-fast`, and on main this job runs no cargo. The `test`
-      # job below saves THIS key from main and warms it for every leg this job can run.
+      # written by a job called `ci-fast`, and nothing on main is called that. ci-main.yml's
+      # `test` job saves THIS key and warms it for the legs this job runs most.
       - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         if: steps.plan.outputs.rust == 'true'
         with:
@@ -220,17 +236,17 @@ jobs:
           [ -n "$PASS" ] && [ "$TOTAL" -ge "$RATCHET" ] || { echo "::error::conformance regressed below the ratchet ($TOTAL < $RATCHET)"; exit 1; }
 
       # --- tests --------------------------------------------------------------------
-      # The core crates' test binaries are large; some runner images start nearly full.
-      # The quick tier builds a handful of crates and does not need the 2-minute reclaim;
-      # if it ever does run out, it fails loudly rather than passing.
+      # The core crates' test binaries are large and some runner images start nearly full,
+      # so the full tier reclaims space first. The quick tier builds a handful of crates
+      # and skips it; if it ever does run out, it fails loudly rather than passing.
       - name: Free runner disk
         if: steps.plan.outputs.tier == 'full'
         run: ./scripts/ci-free-disk.sh
       # PINNED. .config/nextest.toml carries a `[sparq.slow-tests]` table that nextest
       # itself does not define and tolerates, and `profile.quick`'s `default-filter`
       # must keep intersecting an `-E` expression. Both are properties of the runner
-      # version, so the version is pinned here and in every other job of this file
-      # rather than floating to whatever is newest on the day.
+      # version, so the version is pinned here and in ci-main.yml's jobs rather than
+      # floating to whatever is newest on the day.
       - name: Install cargo-nextest
         if: steps.plan.outputs.tests_any == 'true'
         uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
@@ -299,52 +315,6 @@ jobs:
           cargo test --locked -p sparq-zkrdf --test method -- \
             --ignored --exact "$test_name" --format pretty --color never | tee "$RUNNER_TEMP/zkrdf-ask.log"
           grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/zkrdf-ask.log"
-
-      # --- the detached evaluator's documentation ------------------------------------
-      # LAST because .github/actions/zk-exact-setup installs a toolchain of its own, and
-      # because its own classifier — not the tier — decides whether it runs, so it must
-      # not be able to disturb anything above it. Its CARGO_* variables are set per STEP
-      # so the gate's rust-cache key stays identical to ci.yml's.
-      - name: Test evaluator path classification and required check wiring
-        run: python3 -m unittest discover -s scripts/tests -p 'test_ci_exact_evaluator_paths.py'
-      - name: Classify evaluator documentation inputs
-        id: docs
-        env:
-          EXACT_HEAD_SHA: ${{ github.sha }}
-        run: |
-          # Use the test merge's first parent. Unavailable parents leave the
-          # base empty, which makes the classifier require the builds.
-          EXACT_BASE_SHA=
-          if git rev-parse --verify --quiet "$EXACT_HEAD_SHA^2" >/dev/null; then
-            EXACT_BASE_SHA=$(git rev-parse --verify --quiet "$EXACT_HEAD_SHA^1") || EXACT_BASE_SHA=
-          fi
-          export EXACT_BASE_SHA
-          python3 scripts/ci_exact_evaluator_paths.py --scope evaluator-docs
-      - name: Require explicit documentation classification
-        env:
-          DOCS_REQUIRED: ${{ steps.docs.outputs.required }}
-        run: |
-          case "$DOCS_REQUIRED" in
-            true) ;;
-            false) echo "No detached evaluator documentation inputs changed." ;;
-            *) echo "Missing or invalid evaluator documentation classification" >&2; exit 1 ;;
-          esac
-      - name: Set up exact evaluator toolchains
-        if: steps.docs.outputs.required == 'true'
-        uses: ./.github/actions/zk-exact-setup
-        with:
-          cache-key: zk-evaluator-docs-risc0-3.0.6-rust-1.97.0
-      - name: Check detached evaluator documentation
-        if: steps.docs.outputs.required == 'true'
-        env:
-          RUSTDOCFLAGS: '-D warnings'
-          CARGO_BUILD_JOBS: 2
-          CARGO_TARGET_DIR: ${{ github.workspace }}/zk/sparql-evaluator/target
-          RISC0_BUILD_LOCKED: 1
-        run: |
-          cargo doc --locked --manifest-path zk/sparql-evaluator/Cargo.toml --workspace --no-deps --features phase-cycles
-          cargo doc --locked --manifest-path zk/sparql-evaluator/Cargo.toml --workspace --no-deps --all-features
-          python3 zk/sparql-evaluator/scripts/check_adapter_doc_links.py "$CARGO_TARGET_DIR/doc"
 
       # LAST of the gate's own steps, deliberately. `cargo fmt --all -- --check` FAILS on
       # main today (the deferred one-time workspace reformat has not landed — see

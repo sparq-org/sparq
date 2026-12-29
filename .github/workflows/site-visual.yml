@@ -108,6 +108,8 @@ jobs:
           if [ "${{ steps.vr.outcome }}" = "failure" ]; then
             echo "::warning::site-visual (ADVISORY) failed — inspect the visual-regression-diffs artifact. Intentional change? Refresh baselines in this PR: npm run vr:update"
             echo "## site-visual: ADVISORY FAIL — see the visual-regression-diffs artifact" >> "$GITHUB_STEP_SUMMARY"
-          else
+          elif [ "${{ steps.vr.outcome }}" = "success" ]; then
             echo "## site-visual: baselines match" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "## site-visual: the comparison did not run" >> "$GITHUB_STEP_SUMMARY"
           fi

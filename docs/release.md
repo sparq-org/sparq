@@ -286,8 +286,8 @@ Pushing the tag triggers `.github/workflows/release.yml`:
    advisory, so their failures open an issue but do not hold a release.
 
    **Expect it to refuse the first time, and that is not a fault.** The version commit lands
-   on `main` and the tag job starts within seconds, while the suites it asks about need an
-   hour or more; on that first pass nothing is red and several suites simply have no answer
+   on `main` and the tag job starts within seconds, while the suites it asks about take
+   far longer; on that first pass nothing is red and several suites simply have no answer
    yet. The gate prints one of four things, and each names its own next step:
 
    - `NOT READY YET … Still running, or unreadable` — wait, then run the tag job again with
