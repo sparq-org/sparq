@@ -388,6 +388,11 @@ crates = ["sparq-e2ee-ng"]
 pattern = "site/specs/sparql-crdt.typ"
 crates = ["sparq-crdt"]
 
+# sparq-shaclc runs this proposal's examples and grammar in tests/spec_examples.rs.
+[[map]]
+pattern = "site/specs/shacl-compact-extended.typ"
+crates = ["sparq-shaclc"]
+
 # ---------------------------------------------------------------------------
 # ADDITIONAL-READERS (`readers`, sq-m4bxc [FABLE-5]) — sibling-crate inputs read
 # across a boundary where a real cargo dep edge would be a forbidden CYCLE, so no
