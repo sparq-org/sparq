@@ -251,6 +251,22 @@ direction. Its **subject is the blocker** and its object the task that waits, so
 `kb:task-sq-8thu pkg:blockedBy ?waiting` gives the rows above. For what a task waits on, use
 `pkg:dependsOn`.
 
+## CITE — findings with their source (`--citations`)
+
+```bash
+cargo run -p sparq-kb --features query --bin pkg-query -- --citations
+```
+
+This runs the canned query `finding-provenance` and prints one line for each Finding, with its
+`prov:wasDerivedFrom` source as a citation and its section when there is one:
+`<label> [source: <name>] (<section>)`. Only these lines go to stdout. The executed SPARQL and the
+measured metrics go to stderr: how many findings and citations there are, how many citations are
+fabricated (their source is not in the graph) and the resolution rate.
+
+`--sparql-only`, `--tree`, `--no-tree`, `--extra-graph` and `--close` work as usual. `--query`,
+`--sparql`, `--arg` and `--json` are refused: the query is fixed and takes no argument, and the
+JSON envelope has no field for a citation.
+
 ## The natural-language tool (agent flavor) — `sq-ve5dy`
 
 Instead of writing the SPARQL yourself, you can delegate the whole round-trip to a
@@ -407,4 +423,5 @@ Run: `cargo test -p sparq-kb --features literature,literature-live --test core_c
   `crates/sparq-kb/src/query/citations.rs` — `render_citations(&graph, &rows)` renders
   `prov:wasDerivedFrom` sources from `FINDING_PROVENANCE` rows as `[source: label]`
   citations; returns `CitationReport` with `CitationMetrics` (resolution-rate + fabricated-count).
-  Gate: `crates/sparq-kb/tests/citations.rs`.
+  On the command line: `pkg-query --citations`. Gates: `crates/sparq-kb/tests/citations.rs`
+  (renderer) and `crates/sparq-kb/tests/pkg_query_cli.rs` (command).

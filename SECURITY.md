@@ -126,6 +126,16 @@ is **deferred and not implemented** to a production standard. It provides **no
 confidentiality, correctness, attestation, or malicious-security guarantee** today and
 must not be used to protect real data across distrusting parties.
 
+### `sparq-gpu` — excluded, because nothing can reach it
+
+`sparq-gpu` is a parked measurement prototype. It is outside this policy and has **no threat
+model**, by decision and not by omission. It is not published, it is in no released artifact, and
+no other crate in the workspace depends on it, so no query, document or request can reach its code.
+A test in the crate fails when one of these facts changes. The reasons, and what would end the
+exclusion, are in
+[`research/gpu-threat-model-deferral.md`](./research/gpu-threat-model-deferral.md). This says
+nothing about whether the crate is safe to use: do not run it on data that you do not trust.
+
 ### Other capability crates
 
 The opt-in capability crates (`sparq-geo`, `sparq-text`, `sparq-vectors`, `sparq-rsp`,

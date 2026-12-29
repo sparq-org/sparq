@@ -51,9 +51,10 @@ is precisely what creates the boundary worth modelling.
 Two exposures exist **today** and are not deferred by this record. Neither is a
 reason to write the model now; both are reasons not to read §2 as "no risk".
 
-1. **Supply chain.** The workspace declares no `default-members`, so a bare
-   `cargo build` / `cargo test` at the root builds `sparq-gpu` — and with it the
-   `wgpu`/`naga` tree — just as `--workspace` does. Ten crates in that tree
+1. **Supply chain.** `sparq-gpu` is not in the workspace's `default-members`, so
+   a bare `cargo build` / `cargo test` at the root leaves it out. `--workspace`,
+   which the full gate and CI use, builds it, and with it the `wgpu`/`naga` tree.
+   Ten crates in that tree
    (`wgpu`, `wgpu-core`, the three `wgpu-core-deps-*`, `wgpu-hal`,
    `wgpu-naga-bridge`, `wgpu-types`, `naga`, `naga-types`) carry
    `safe-to-deploy` **exemptions** — i.e. are accepted without an audit record — in
@@ -61,6 +62,15 @@ reason to write the model now; both are reasons not to read §2 as "no risk".
    the *build and developer* environment, not to any shipped artifact, and it is
    governed by the existing `cargo-deny`/`cargo-vet` lanes rather than by this
    bead.
+
+   **Decision (#4701): keep the exemptions.** Several more crates, such as the
+   Windows and Objective-C bindings below `wgpu-hal`, are in the lockfile and
+   exempted for `sparq-gpu` alone. Auditing them would be work for code that
+   ships in nothing. An exemption names one exact version, so an update still
+   needs a visible change. The other way to end this cost is to delete the
+   crate, and that is the question of [`gpu-verdict.md`](gpu-verdict.md) §5, not
+   of this record. If the trigger in §4 fires, the exemptions have to become
+   audits first (G-7).
 2. **Assurance signal.** The crate's correctness tests **skip-pass** when no
    adapter is present (`Gpu::new()` returns `None`), which is the normal case on
    CI; it carries a coverage floor of `0` (`bench/coverage-floor.json`, note in
@@ -164,10 +174,9 @@ that skip-passes on the CI that would gate it (§3.2).
    under `cargo test -p sparq-gpu`, which runs in the workspace test lane. A
    `scripts/`-level gate would also catch a PR that deletes the crate's tests
    wholesale; a crate-local test was chosen as the smaller change.
-3. **§3's two live exposures** are recorded here but owned by nobody. If either
-   deserves its own bead — particularly §3.2, since it silently weakens the
-   assurance story for a crate that is otherwise well-tested on paper — that is
-   a maintainer call, not something this record should decide.
+3. **§3's second exposure** is recorded here and stated in
+   [`ASSURANCE.md`](../ASSURANCE.md), but nobody owns it. The first one is
+   decided in §3.1.
 
 ## 8. Honesty notes
 
