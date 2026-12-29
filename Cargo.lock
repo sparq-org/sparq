@@ -6341,6 +6341,7 @@ dependencies = [
 name = "sparq-vectors"
 version = "0.1.10"
 dependencies = [
+ "blake3",
  "getrandom 0.3.4",
  "instant-distance",
  "memmap2",
