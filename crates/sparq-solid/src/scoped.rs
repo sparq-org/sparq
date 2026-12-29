@@ -215,7 +215,7 @@ pub(crate) fn named_by(effects: &[UpdateEffect], graph: &Graph) -> Option<Vec<(T
         }
     }
     let held = |n: Term| {
-        let stored = graph.named_graph(&n).is_some();
+        let stored = graph.named_graph_index(&n).is_some();
         (n, stored)
     };
     Some(names.into_iter().map(held).collect())
@@ -315,7 +315,7 @@ impl Retained {
             if is_indexed(iri) || self.deps.is_named(iri) {
                 touched.docs.insert(iri.to_owned());
             }
-            if !loader::is_control_graph(iri) && *held != after.named_graph(name).is_some() {
+            if !loader::is_control_graph(iri) && *held != after.named_graph_index(name).is_some() {
                 touched.origins.insert(iri_origin(iri).to_owned());
             }
         }

@@ -1839,11 +1839,6 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 version = "0.5.1"
 criteria = "safe-to-deploy"
 
-[[exemptions.num-bigint-dig]]
-version = "0.8.6"
-criteria = "safe-to-deploy"
-notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
-
 [[exemptions.num-complex]]
 version = "0.4.6"
 criteria = "safe-to-deploy"
@@ -2458,11 +2453,6 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 [[exemptions.robust]]
 version = "1.2.0"
 criteria = "safe-to-deploy"
-
-[[exemptions.rsa]]
-version = "0.9.10"
-criteria = "safe-to-deploy"
-notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.rstar]]
 version = "0.12.2"

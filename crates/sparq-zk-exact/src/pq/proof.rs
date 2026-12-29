@@ -159,6 +159,7 @@ fn prove_selected(
     let z = relation.assign_with(key.circuit().variables(), cfg!(feature = "fast-prover"))?;
     let proof = key.prove(&z, METHOD.as_bytes()).map_err(|_| Error::Proof)?;
     let evidence = Evidence {
+        pseudonym: None,
         graph,
         select,
         answer,
@@ -179,6 +180,9 @@ pub fn verify(req: &Request, e: &Evidence) -> Result<()> {
 fn verify_admitted(req: &Request, plan: &crate::Plan, e: &Evidence) -> Result<()> {
     if req.input_commitment.is_some_and(|k| e.commitment != k) {
         return Err(Error::Commitment);
+    }
+    if e.pseudonym.is_some() {
+        return Err(Error::Encoding);
     }
     let k = decode_field(&e.commitment)?;
     let release = if let Some(p) = &plan.program {

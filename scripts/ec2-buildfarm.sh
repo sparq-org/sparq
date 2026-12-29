@@ -244,7 +244,7 @@ self_test() {
   # user-data contains BOTH orphan-proof mechanisms, the shutdown=terminate companion is set
   # at run-instances (asserted separately), and BOTH feature states + the GATING clippy flag.
   local ud; ud="$(render_userdata pull/1/head)"
-  _grep() { if printf '%s' "$ud" | grep -q -e "$2"; then _check "$1" y y; else _check "$1" n y; fi; }
+  _grep() { if grep -q -e "$2" <<< "$ud"; then _check "$1" y y; else _check "$1" n y; fi; }
   _grep "ud: detached sleep watchdog"   "( sleep ${MAX_LIFETIME_SEC}; shutdown -h now ) &"
   _grep "ud: systemd-run watchdog"      "systemd-run --on-active=${MAX_LIFETIME_SEC}s"
   _grep "ud: clippy -D warnings gating" "-D warnings"
@@ -278,7 +278,7 @@ orphan_check() { # <region> <apply:0|1>
   local -a kill_set; mapfile -t kill_set < <(printf '%s\n' "${ids[@]}" | drop_excluded)
   local ex
   for ex in "${NEVER_TOUCH[@]}"; do
-    if printf '%s\n' "${ids[@]}" | grep -qxF "$ex"; then
+    if printf '%s\n' "${ids[@]}" | grep -xF "$ex" >/dev/null; then
       log "WARNING: protected $ex carries the buildfarm tag — HARD-EXCLUDED, NOT terminating."
     fi
   done

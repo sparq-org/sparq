@@ -197,7 +197,7 @@ cmd_wait_result() {
   local deadline=$(( $(date +%s) + maxmin*60 )) out
   while [ "$(date +%s)" -lt "$deadline" ]; do
     out="$($AWS ec2 get-console-output --instance-id "$iid" --output text 2>&1 || true)"
-    if echo "$out" | grep -q 'END SPARQ_BENCH_RESULT'; then
+    if grep -q 'END SPARQ_BENCH_RESULT' <<< "$out"; then
       echo "$out" | sed -n '/=== SPARQ_BENCH_RESULT/,/=== END SPARQ_BENCH_RESULT ===/p'
       return 0
     fi
