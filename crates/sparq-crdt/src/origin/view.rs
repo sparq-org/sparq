@@ -2,7 +2,7 @@
 //! requests on it.
 
 use super::keys::decode_recorded;
-use super::{request, UpdateError};
+use super::{request, service, UpdateError};
 use crate::envelope::{Admission, DeltaEnvelope, Limits};
 use crate::id::EnvelopeId;
 use crate::quad::CanonicalQuad;
@@ -12,7 +12,10 @@ use crate::CrdtError;
 use oxrdf::vocab::rdf;
 use oxrdf::{BlankNode, GraphName, NamedNode, NamedOrBlankNode, Quad, Term};
 use sparq_core::Graph;
-use sparq_engine::{where_update_effects, QueryBudget, UpdateEffect};
+use sparq_engine::{
+    parse_versioned_query, query_with_budget, where_update_effects, QueryBudget, QueryResult,
+    UpdateEffect,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::Ordering;
@@ -73,7 +76,20 @@ impl QueryView {
         }
     }
 
-    /// The dataset, for [`sparq_engine::query`] and the like.
+    /// Evaluates a `SELECT` or `ASK` query on this view alone: one with `SERVICE`, also a
+    /// silent one, is an error, whatever features the engine was built with.
+    pub fn query(&self, query: &str, budget: &QueryBudget) -> Result<QueryResult, String> {
+        let parser = spargebra::SparqlParser::new();
+        let (parsed, _) = parse_versioned_query(parser, query).map_err(|e| e.to_string())?;
+        if service::in_query(&parsed) {
+            return Err(service::REASON.into());
+        }
+        query_with_budget(&self.graph, query, budget)
+    }
+
+    /// The dataset, for other entry points of [`sparq_engine`]. These do not check for
+    /// `SERVICE`: with its `service` feature, the engine sends such a part of a query to
+    /// the endpoint that the query names.
     pub fn graph(&self) -> &Graph {
         &self.graph
     }
