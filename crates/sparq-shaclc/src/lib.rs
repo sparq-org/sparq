@@ -53,7 +53,8 @@ pub const DEFAULT_BASE: &str = "urn:x-base:default";
 /// Both parsers accept 64 open brackets in a valid document. Each `{`, `(`,
 /// `[` or `<<(` token counts once. Deeper input can end in a [`ShaclcError`]
 /// with code `"MAXDEPTH"` because the parsers count recursive productions.
-/// [`write()`] reserves one level for the shape body.
+/// [`write()`] reserves one level for the shape body. It does not count an array
+/// around triple terms, so its documents have at most 65 open brackets.
 pub const MAX_NESTING: usize = 1 + raw::shaclc12ext::MAX_PRINT_DEPTH;
 
 /// At this depth copying a triple term into a residual would recurse too far.

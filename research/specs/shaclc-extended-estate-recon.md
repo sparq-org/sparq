@@ -12,7 +12,7 @@
 | Source grammar, one file for both profiles | `crates/sparq-shaclc/grammar/shaclc12ext.shuttle` | `tests/provenance_drift.rs` pins it to the generated parsers |
 | Strict and extended parsers | `src/raw/shaclc12.rs`, `src/raw/shaclc12ext.rs` (generated) | `tests/conformance.rs`: each fixture against Turtle read by `oxttl` |
 | Strict rejection of the four extensions | the strict parse tables lack them | every `tests/fixtures/extended/` document is rejected |
-| Writer for both profiles | `write()` in `src/lib.rs` | `tests/roundtrip.rs`, `tests/random_documents.rs` |
+| Writer for both profiles | `write()` in `src/lib.rs` | `tests/roundtrip.rs`, `tests/random_documents.rs`, `tests/nesting.rs`, `tests/writer_contract.rs` |
 | A second, hand-written parser | `crates/sparq-shacl/src/scs.rs`, feature `scs` | `tests/differential_scs.rs` compares the two |
 
 `scs` covers the W3C surface only: no triple terms, directional strings,
@@ -49,7 +49,9 @@ Other differences, all stated in the specification: ill-formed shapes are not
 checked; `owl` is predeclared; an
 IRI may contain `=`; prefixed names admit supplementary-plane letters; the
 `owl:imports` subject is the base in force at the directive; the ontology IRI has no
-fragment.
+fragment; an escape in an IRI
+may not denote an excluded character; a parser may reject nesting beyond 64 open
+brackets.
 
 ## Left open
 

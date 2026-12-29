@@ -790,8 +790,8 @@ A writer turns a graph into a document. It may also accept a preferred document 
 prefixes; both affect only the choice between documents that satisfy this section.
 
 #req("SCE-WRITE-1") If a writer returns a document, it MUST be a document of the writer's
-profile, and a parser of that profile MUST map it, for any initial base, to a graph isomorphic
-to the input.
+profile, and a parser of that profile that accepts its nesting (SCE-PARSE-3) MUST map it, for
+any initial base, to a graph isomorphic to the input.
 
 #req("SCE-WRITE-2") Otherwise the writer MUST report a refusal. It MUST NOT return part of a
 document, and MUST NOT drop or change a triple in order to succeed.
@@ -800,13 +800,13 @@ document, and MUST NOT drop or change a triple in order to succeed.
 writer could not write. If the input has no `d rdf:type owl:Ontology` with `d` an IRI
 without a fragment, the residual is the whole graph, even if empty. Otherwise the residual
 MUST be non-empty and the writer MUST be able to write the remaining graph if it still
-contains such a triple. A refusal MAY identify the whole graph as such or include triples
-too deeply nested to copy in the residual count alone.
+contains such a triple. A refusal MAY identify the whole graph as such. For triples of the
+residual with a depth of 64 or more, it MAY give only their number.
 
 The #dfn[depth] of a triple is the number of blank nodes on the shortest path from an IRI
 subject to its subject, plus the number of triple terms in its object, nested ones included.
-Follow triples from subject to object and count all the cells of one RDF list as one blank
-node. A triple with an IRI subject and a literal object thus has depth zero.
+Follow triples from subject to object, and count all the cells of one well-formed RDF list as
+one blank node if no cell has other triples. A triple with an IRI subject and a literal object thus has depth zero.
 
 #req("SCE-WRITE-4") A writer MUST return a document for every graph whose IRIs have no `.`
 or `..` path segments and that a parser of its profile returns for a document in which
@@ -934,7 +934,8 @@ This section describes the sparq repository on 29 December 2026.
   [Strict and extended writer], [`write` in `crates/sparq-shaclc`],
     [covered by the tests below],
   [Strict parser], [feature `scs` of `crates/sparq-shacl`],
-    [covers only the W3C surface and keeps dot segments when it resolves an IRI],
+    [covers only the W3C surface, with differences in detail; for example, it keeps dot segments
+      when it resolves an IRI],
 )
 
 In `sparq-shaclc`, `MAX_NESTING` is 64. The parsers count entries to recursive productions,
