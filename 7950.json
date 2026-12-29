@@ -1,0 +1,14 @@
+{
+ "pr": 7950,
+ "sha": "4c0506703cb19f9d9614207154e89870dd61f1cb",
+ "title": "feat(e2ee-sync): invite members with bytes",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGWKrJjpdwEfL8jZHyRJ3CRG",
+ "joined": "2026-12-29T22:11:08.350197+00:00",
+ "hold_from": "2026-12-29T22:11:08.350197+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
