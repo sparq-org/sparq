@@ -380,6 +380,7 @@ pub struct Plan {
     pub(crate) rows: usize,
     pub(crate) run: [u8; 32],
     source: Option<[u8; 32]>,
+    checked: bool,
 }
 
 fn refuse<T>(what: impl Into<String>) -> Result<T, MpcError> {
@@ -483,7 +484,29 @@ impl Plan {
             rows: shape.rows,
             run,
             source: None,
+            checked: false,
         })
+    }
+
+    /// Enables the experimental checked protocol. Each transmitted pair-count
+    /// store must have an amount width of at most 53 bits. The check concerns
+    /// the computation on the holder shares, not the truth of the inputs.
+    /// This mode has had no external review.
+    pub fn with_checks(mut self) -> Result<Self, MpcError> {
+        for (join, sizes) in self.steps.iter().zip(&self.sizes) {
+            for &(holder, _) in &sizes.steps {
+                if join.bits(holder).is_some_and(|bits| bits > 53) {
+                    return refuse("security checked requires at most 53 amount bits per register store");
+                }
+            }
+        }
+        self.checked = true;
+        Ok(self)
+    }
+
+    /// Whether this plan requests proofs before opening the answer.
+    pub fn is_checked(&self) -> bool {
+        self.checked
     }
 
     /// Binds the plan to a hash of what the rows were computed from.
@@ -695,6 +718,9 @@ impl Plan {
             Output::Total => "output total\n".to_string(),
             Output::Above(limit) => format!("output above:{limit}\n"),
         };
+        if self.checked {
+            out += "security checked\n";
+        }
         let hex = |bytes: &[u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
         out += &format!("run {}\n", hex(&self.run));
         if let Some(source) = self.source() {
@@ -713,11 +739,12 @@ impl Plan {
     /// layout rows                optional, `columns` or `rows`, otherwise choose by cost
     /// max-value 1000000
     /// output above:100000        or `output total`
+    /// security checked        optional, see Plan::with_checks
     /// run 00ff…                  the run identifier, 64 hexadecimal digits
     /// source ffee…               optional source hash, 64 hexadecimal digits
     /// ```
     ///
-    /// The `source`, `distinct` and `layout` lines may each occur anywhere, at most once.
+    /// The `source`, `distinct`, `security` and `layout` lines may each occur anywhere, at most once.
     /// Empty lines and lines that start with `#` are skipped. `groups` is 1 if it is left out.
     ///
     /// The text has no version. A text from an older build is read and gets the sizes of this
@@ -726,6 +753,7 @@ impl Plan {
     pub fn from_text(text: &str) -> Result<Plan, MpcError> {
         let mut layout = None;
         let mut distinct = false;
+        let mut checked = false;
         let (mut fact, mut joins, mut groups) = (None, vec![], None);
         let (mut max_value, mut output, mut run, mut source) = (None, None, None, None);
         for line in text.lines().map(str::trim) {
@@ -744,6 +772,7 @@ impl Plan {
                     .collect::<Result<Vec<usize>, _>>()
             };
             let repeated = match (name, &values[..]) {
+                ("security", ["checked"]) => std::mem::replace(&mut checked, true),
                 ("distinct", ["facts"]) => std::mem::replace(&mut distinct, true),
                 ("fact", limits) => fact.replace(sizes(limits)?).is_some(),
                 ("register", [weight, limits @ ..]) => {
@@ -801,7 +830,7 @@ impl Plan {
             run.ok_or_else(|| missing("run"))?,
         )?;
         plan.source = source;
-        Ok(plan)
+        if checked { plan.with_checks() } else { Ok(plan) }
     }
 }
 

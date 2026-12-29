@@ -95,6 +95,9 @@ pub struct Slot {
     pub binding: Signature,
     pub entries: [Option<Entry>; MAX_ENTRIES],
     pub status_digest: Fr,
+    pub status_list: usize,
+    pub status_root: usize,
+    pub status_rest: usize,
     pub paths: [Path; MAX_ENTRIES],
     /// Registry leaf position and siblings (post-quantum).
     pub registry_index: u32,
@@ -126,6 +129,9 @@ impl Slot {
             binding: Default::default(),
             entries: [None; MAX_ENTRIES],
             status_digest: Default::default(),
+            status_list: 0,
+            status_root: 0,
+            status_rest: 0,
             paths: Default::default(),
             registry_index: 0,
             registry_path: [[Fr::from(0); 3]; registry::DEPTH],
@@ -252,6 +258,7 @@ pub struct Relation {
     pub statement: Statement,
     pub slots: Vec<Slot>,
     pub blinder: Scalar,
+    pub pseudonym: crate::pseudonym::Opening,
     /// Blinder of the post-quantum hash commitment.
     pub pq_blinder: Fr,
     /// The signed digests that several holders agreed on. A value for a slot
@@ -266,6 +273,7 @@ impl Relation {
             statement: Statement::blank(shape.clone()),
             slots: vec![Slot::blank(); shape.slots as usize],
             blinder: Default::default(),
+            pseudonym: Default::default(),
             pq_blinder: Default::default(),
             agreed: None,
         }
@@ -344,6 +352,11 @@ impl ConstraintSynthesizer<Fr> for Relation {
             }
             None => Bit::FALSE,
         };
+        let shared_key = public
+            .pseudonym
+            .as_ref()
+            .map(|words| self.pseudonym.enforce(&cs, words))
+            .transpose()?;
         let mut db = crate::plan::Database::default();
         let mut prior: Vec<Prior> = vec![];
         let mut messages = vec![];
@@ -371,8 +384,12 @@ impl ConstraintSynthesizer<Fr> for Relation {
             // Exactly one real tuple per live slot. No selection for padding.
             let mut chosen = constant(0);
             let mut choices = constant(0);
+            let mut issuer_position = constant(0);
             for (i, row) in public.issuers.iter().enumerate() {
                 let weight = Wire::from(boolean(slot.selected && slot.index == i)?);
+                if x.shape.signed {
+                    issuer_position += &weight * Fr::from((i + 1) as u64);
+                }
                 choices += &weight;
                 chosen += weight * row;
             }
@@ -463,6 +480,10 @@ impl ConstraintSynthesizer<Fr> for Relation {
                 .map(alloc)
                 .collect::<Result<Vec<_>>>()?;
             let holder = pair(slot.holder)?;
+            if let Some(key) = &shared_key {
+                holder[0].conditional_enforce_equal(&key.x, &live)?;
+                holder[1].conditional_enforce_equal(&key.y, &live)?;
+            }
             for w in salt
                 .iter()
                 .chain(&header)
@@ -473,7 +494,16 @@ impl ConstraintSynthesizer<Fr> for Relation {
                 w.conditional_enforce_equal(&zero, &off)?;
             }
             check_times(&stamps, &public.times, &live)?;
-            let status = if x.shape.status {
+            let status = if x.shape.signed {
+                status::signed::check(
+                    &cs,
+                    slot,
+                    &live,
+                    &issuer_position,
+                    &public.snapshots,
+                    &x.shape,
+                )?
+            } else if x.shape.status {
                 status::check(
                     cs.clone(),
                     &slot.entries,
@@ -481,6 +511,7 @@ impl ConstraintSynthesizer<Fr> for Relation {
                     &live,
                     &allow,
                     &public.snapshots,
+                    None,
                 )?
             } else {
                 let d = alloc(slot.status_digest)?;

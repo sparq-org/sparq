@@ -1,7 +1,7 @@
 //! Credential-suite adapter. Authentication and term encodings have one source.
 
 use crate::{
-    interp::{Cell, CredentialCells, Dataset, EncodeTerm, Word},
+    interp::{Cell, CellSource, CredentialCells, Dataset, EncodeTerm, Word},
     Error,
 };
 use oxrdf::{GraphName, NamedNode, Quad, Term};
@@ -92,13 +92,32 @@ impl Credential {
         if profile.ecdsa_bounds().is_some() {
             return Err(Error::Invalid("credential suite mismatch".into()));
         }
+        require_one_member([self.suite(), profile.suite()])?;
         let cells = self.cells(credential_index)?;
         check_profile(&self.quads()?, &self.metadata()?, profile)?;
         Ok(cells)
     }
+    pub(crate) fn suite(&self) -> &'static str {
+        if self.is_indexed() {
+            crate::request::INDEXED_SUITE
+        } else {
+            crate::request::SUITE
+        }
+    }
+
+    pub(crate) fn is_indexed(&self) -> bool {
+        sparq_merkle_suite::indexed::matches(&self.credential.proof_config)
+    }
+    fn verify(&self) -> bool {
+        if self.is_indexed() {
+            sparq_merkle_suite::indexed::verify(&self.credential, &self.issuer)
+        } else {
+            suite::verify(&self.credential, &self.issuer)
+        }
+    }
     /// Verify before generating a witness; the circuit independently checks it.
     pub fn cells(&self, credential_index: u32) -> Result<CredentialCells, Error> {
-        if !suite::verify(&self.credential, &self.issuer) {
+        if !self.verify() {
             return Err(Error::Invalid(
                 "credential suite signature or opening".into(),
             ));
@@ -108,7 +127,17 @@ impl Credential {
         {
             return Err(Error::Invalid("issuer membership shape".into()));
         }
-        open_cells(self.quads()?, credential_index)
+        let quads = self.quads()?;
+        let source = if self.is_indexed() {
+            let content =
+                crate::credential_content::content_value_of(&quads, self.credential.count)?;
+            CellSource::Indexed(credential_issuer(&quads)?, content.digest()?)
+        } else {
+            CellSource::Poseidon
+        };
+        let mut cells = open_cells(quads, credential_index)?;
+        cells.source = source;
+        Ok(cells)
     }
     pub(crate) fn quads(&self) -> Result<Vec<Quad>, Error> {
         oxttl::NQuadsParser::new()
@@ -117,13 +146,18 @@ impl Credential {
             .collect()
     }
     pub fn metadata(&self) -> Result<sparq_merkle_suite::metadata::Metadata, Error> {
-        sparq_merkle_suite::metadata::from_configuration(
-            &self.credential.proof_config,
-            &self.issuer,
-        )
-        .map_err(suite_error)
+        let read = if self.is_indexed() {
+            sparq_merkle_suite::indexed::metadata
+        } else {
+            sparq_merkle_suite::metadata::from_configuration
+        };
+        read(&self.credential.proof_config, &self.issuer).map_err(suite_error)
     }
     pub fn signed_message(&self) -> Result<Fr, Error> {
+        if self.is_indexed() {
+            return sparq_merkle_suite::indexed::signed_message(&self.credential, &self.issuer)
+                .map_err(suite_error);
+        }
         let config: [u8; 32] = Sha256::digest(self.credential.proof_config.as_bytes()).into();
         Ok(suite::signed_message(
             self.credential.salt,
@@ -148,7 +182,7 @@ impl Credential {
     pub fn trust_member(&self) -> Result<crate::envelope_policy::TrustMember, Error> {
         #[cfg(test)]
         TRUST_MEMBER_CHECKS.set(TRUST_MEMBER_CHECKS.get() + 1);
-        if !suite::verify(&self.credential, &self.issuer) {
+        if !self.verify() {
             return Err(Error::Invalid(
                 "credential suite signature or opening".into(),
             ));
@@ -168,14 +202,32 @@ impl Credential {
         &self,
         trust_members: &[crate::envelope_policy::TrustMember],
     ) -> Result<(crate::envelope_policy::CanonicalSet, u32, Vec<Word>), Error> {
-        Self::authorization_path_for_member(&self.trust_member()?, trust_members)
+        Self::authorization_path_for_member(&self.trust_member()?, trust_members, self.suite_id())
     }
 
-    pub(crate) fn authorization_path_for_member(
+    /// The member identifier that this credential's trust leaf carries.
+    fn suite_id(&self) -> Fr {
+        if self.is_indexed() {
+            sparq_merkle_suite::indexed::suite_id()
+        } else {
+            sparq_merkle_suite::poseidon::suite_id()
+        }
+    }
+
+    pub(crate) fn authorize(
+        &self,
         member: &crate::envelope_policy::TrustMember,
         trust_members: &[crate::envelope_policy::TrustMember],
     ) -> Result<(crate::envelope_policy::CanonicalSet, u32, Vec<Word>), Error> {
-        use crate::envelope_policy::{canonical_set_membership, trust_member_digest};
+        Self::authorization_path_for_member(member, trust_members, self.suite_id())
+    }
+
+    fn authorization_path_for_member(
+        member: &crate::envelope_policy::TrustMember,
+        trust_members: &[crate::envelope_policy::TrustMember],
+        suite_id: Fr,
+    ) -> Result<(crate::envelope_policy::CanonicalSet, u32, Vec<Word>), Error> {
+        use crate::envelope_policy::{canonical_set_membership, member_digest};
         if !trust_members.iter().any(|m| {
             m.issuer == member.issuer
                 && m.verification_method == member.verification_method
@@ -185,9 +237,9 @@ impl Credential {
         }
         let leaves = trust_members
             .iter()
-            .map(trust_member_digest)
+            .map(|m| member_digest(m, suite_id))
             .collect::<Result<Vec<_>, _>>()?;
-        let result = canonical_set_membership(&leaves, trust_member_digest(member)?)?;
+        let result = canonical_set_membership(&leaves, member_digest(member, suite_id)?)?;
         if result.0.depth > ISSUER_DEPTH {
             return Err(Error::Capacity("issuer set depth".into()));
         }
@@ -223,7 +275,10 @@ impl Credential {
             return Err(Error::Invalid("issuer membership shape".into()));
         }
         let member = self.trust_member()?;
-        let mut node = field(crate::envelope_policy::trust_member_digest(&member)?)?;
+        let mut node = field(crate::envelope_policy::member_digest(
+            &member,
+            self.suite_id(),
+        )?)?;
         for (i, sibling) in self.issuer_siblings.iter().enumerate() {
             node = if (self.issuer_index >> i) & 1 == 0 {
                 sparq_zk::poseidon2::hash(&[node, *sibling])
@@ -324,7 +379,10 @@ pub(crate) fn open_cells(
         }
         quads.push(opened_row(&terms, scope)?);
     }
-    Ok(CredentialCells { quads })
+    Ok(CredentialCells {
+        quads,
+        source: CellSource::Poseidon,
+    })
 }
 
 pub(crate) fn vc_subject(quads: &[Quad]) -> Result<oxrdf::NamedOrBlankNode, Error> {
@@ -414,6 +472,29 @@ pub fn credential_graph(request_digest: Word, index: u32) -> Result<Cell, Error>
     ))
 }
 
+/// This method uses the one-member option in MRK-35.
+pub(crate) fn require_one_member<T: Eq>(members: impl IntoIterator<Item = T>) -> Result<(), Error> {
+    let mut members = members.into_iter();
+    if members
+        .next()
+        .is_some_and(|first| members.any(|member| member != first))
+    {
+        return Err(Error::Invalid("credential opening suite".into()));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_graph_sources(cells: &[CredentialCells]) -> Result<(), Error> {
+    require_one_member(cells.iter().map(|c| std::mem::discriminant(&c.source)))?;
+    let mut seen = CredentialIdentities::default();
+    for cell in cells {
+        if let CellSource::Indexed(issuer, content) = &cell.source {
+            seen.insert(issuer.clone(), *content)?;
+        }
+    }
+    Ok(())
+}
+
 /// Assemble credential graph views and the reserved issuer graph.
 /// The envelope supplies issuer cells authenticated against the stored trust set.
 pub fn assemble_dataset(
@@ -421,6 +502,7 @@ pub fn assemble_dataset(
     issuers: &[Cell],
     request_digest: Word,
 ) -> Result<Dataset, Error> {
+    check_graph_sources(credentials)?;
     if credentials.len() != issuers.len() {
         return Err(Error::Invalid("verified issuer count".into()));
     }
@@ -483,6 +565,7 @@ pub(crate) fn messages_for_plan(
     if credentials.len() > plan.bounds().credentials as usize {
         return Err(Error::Capacity("credential dataset".into()));
     }
+    crate::indexed::check_admission(plan, credentials)?;
     checked_messages(credentials)
 }
 
@@ -508,6 +591,7 @@ pub(crate) fn distinct_credentials(credentials: &[Credential]) -> Result<(), Err
     if credentials.len() < 2 {
         return Ok(());
     }
+    require_one_member(credentials.iter().map(Credential::suite))?;
     let mut seen = CredentialIdentities::default();
     for credential in credentials {
         seen.insert(
@@ -545,7 +629,7 @@ pub fn assemble_issuer_dataset(
         let index = u32::try_from(index).map_err(|_| Error::Capacity("credential scope".into()))?;
         opened.push(credential.cells(index)?);
         let member = credential.trust_member()?;
-        Credential::authorization_path_for_member(&member, trust_members)?;
+        credential.authorize(&member, trust_members)?;
         issuers.push(SuiteEncoder.encode(&Term::NamedNode(member.issuer))?);
     }
     let mut dataset = assemble_dataset(&opened, &issuers, request_digest)?;

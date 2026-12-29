@@ -222,7 +222,11 @@ pub(crate) fn open(
     plan.check_final_shape()?;
     let member = plan.issuer_suite();
     if plan.commitment_hash() != CommitmentHash::Sha256
-        || plan.opening_profile().ecdsa_bounds().is_some()
+        || matches!(
+            plan.opening_profile(),
+            crate::capacity::OpeningProfile::Indexed { .. }
+                | crate::capacity::OpeningProfile::EcdsaRdfc2019(_)
+        )
     {
         return Err(Error::Unsupported("post-quantum opening profile".into()));
     }
@@ -320,6 +324,7 @@ pub(crate) fn render(
         salt,
         &opening.envelope,
         Slots {
+            out: String::new(),
             cells: &opening.cells,
             input_commitment: opening.commitment,
             revealed,

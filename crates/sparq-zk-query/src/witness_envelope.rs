@@ -231,12 +231,12 @@ pub(crate) fn authorize(
     policy: &PolicyInput,
     envelope: &EnvelopeInputs,
 ) -> Result<(Vec<Credential>, Vec<Cell>), Error> {
+    crate::credential::require_one_member(credentials.iter().map(Credential::is_indexed))?;
     credentials
         .iter()
         .map(|credential| {
             let member = credential.trust_member()?;
-            let (set, index, path) =
-                Credential::authorization_path_for_member(&member, &policy.trust_members)?;
+            let (set, index, path) = credential.authorize(&member, &policy.trust_members)?;
             if set.root != envelope.issuer_root || set.depth != envelope.issuer_depth {
                 return Err(Error::Invalid("issuer membership root".into()));
             }
@@ -263,7 +263,8 @@ pub fn prover_toml_enveloped(
         evidence,
         revealed,
     } = input;
-    let envelope: EnvelopeInputs = envelope_policy::derive(policy)?.into();
+    let envelope: EnvelopeInputs =
+        envelope_policy::derive_for(policy, plan.opening_profile())?.into();
     envelope.validate()?;
     let (credentials, _) = authorize(credentials, policy, &envelope)?;
     render_authorized(
@@ -325,6 +326,7 @@ pub(crate) fn render_authorized(
     salt: Word,
     input: CanonicalInput<'_>,
 ) -> Result<String, Error> {
+    crate::indexed::check_admission(plan, credentials)?;
     let CanonicalInput {
         public: envelope,
         evidence,
@@ -345,6 +347,13 @@ pub(crate) fn render_authorized(
             canonical_envelope: true,
         },
     )?;
+    if plan.opens_scans_by_index() {
+        // Partial openings have no holder consumer or holder evidence slots.
+        if !evidence.holders.is_empty() {
+            return Err(Error::Invalid("holder evidence coverage".into()));
+        }
+        return Ok(out);
+    }
     let empty = json!({"pk":{"x":"0","y":"0"},"sig":{"present":false,"r":{"x":"0","y":"0"},"s":"0","e":"0","e_k":"0"}});
     let mut holders = vec![empty; cap];
     let message = envelope_policy::holder_message(&digest);

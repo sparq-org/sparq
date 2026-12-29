@@ -104,6 +104,31 @@ pub fn open_slot_selected<let N:u32,let C:u32,
     open_slot_inner::<N,C,H,S,V,F,1>(raw,proof,count,active,quad_bound,credential_index,digest,mode,revealed,policy,evidence,holders)
 }
 
+/// The requested checks of one opened credential after its issuer is authorized.
+pub(crate) fn check_selected_policy<let N:u32,let C:u32,
+    let H:u32,let S:u32,let V:u32,let F:u32>(
+    c:crate::suite_metadata::OpenedCredential<N>,issuer:crate::term::TermCell,policy:PublicPolicy,
+    evidence:CredentialEvidence<N>,holders:[HolderEvidence;C],
+) -> [bool;C] {
+    let mut used=[false;C];
+    if (H==1)&crate::envelope::holder_applies(issuer,policy) {
+        assert(evidence.holder_slot<C,"holder evidence slot");
+        crate::envelope::check_holder_key(c,holders[evidence.holder_slot].pk);
+        used[evidence.holder_slot]=true;
+    }
+    if (S==1)&policy.status_required {
+        crate::envelope::check_status_slots(c,policy.snapshot_root,policy.snapshot_depth,policy.allow_missing_status,
+            status_evidence(c,evidence.status));
+    }
+    if (V==1)&policy.validity_required {
+        crate::envelope::check_validity(c,policy.now,ValidityOpening{
+            from:BoundedVec::from_parts_unchecked(evidence.validity.from,evidence.validity.from_len),
+            until:BoundedVec::from_parts_unchecked(evidence.validity.until,evidence.validity.until_len)});
+    }
+    if F==1 {crate::envelope::check_freshness(c,policy.freshness_required,policy.earliest_created);}
+    used
+}
+
 fn open_slot_inner<let N:u32,let C:u32,
     let H:u32,let S:u32,let V:u32,let F:u32,let SELECTED:u32>(
     raw:[QuadOpening;N],proof:BoundedCredentialProof<N>,
@@ -124,21 +149,7 @@ fn open_slot_inner<let N:u32,let C:u32,
         issuer=crate::envelope::authorize_issuer(c,policy.issuer_root,policy.issuer_depth,crate::envelope::suite_key(proof.pk),
             Membership{index:proof.issuer_index,siblings:proof.issuer_siblings});
         crate::ops_core_suite::check_revealed_issuer(mode,active,issuer.enc(),revealed[3]);
-        if (H==1)&crate::envelope::holder_applies(issuer,policy) {
-            assert(evidence.holder_slot<C,"holder evidence slot");
-            crate::envelope::check_holder_key(c,holders[evidence.holder_slot].pk);
-            used[evidence.holder_slot]=true;
-        }
-        if (S==1)&policy.status_required {
-            crate::envelope::check_status_slots(c,policy.snapshot_root,policy.snapshot_depth,policy.allow_missing_status,
-                status_evidence(c,evidence.status));
-        }
-        if (V==1)&policy.validity_required {
-            crate::envelope::check_validity(c,policy.now,ValidityOpening{
-                from:BoundedVec::from_parts_unchecked(evidence.validity.from,evidence.validity.from_len),
-                until:BoundedVec::from_parts_unchecked(evidence.validity.until,evidence.validity.until_len)});
-        }
-        if F==1 {crate::envelope::check_freshness(c,policy.freshness_required,policy.earliest_created);}
+        used=check_selected_policy::<N,C,H,S,V,F>(c,issuer,policy,evidence,holders);
         view=crate::ops_core_suite::convert_authenticated(c,credential_index,digest);
     }
     crate::ops_core_suite::check_signature(active,mode,proof,message);

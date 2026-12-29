@@ -62,6 +62,7 @@ pub fn prover_toml(
     salt: [u8; 32],
     issuer_root: [u8; 32],
 ) -> Result<String, Error> {
+    plan.access_for_mode(crate::plan::GenerationMode::Suite)?;
     crate::credential_graphs::check_issuer_registry(plan, credentials)?;
     crate::witness::prover_toml_suite_fixture(plan, credentials, trace, digest, salt, issuer_root)
 }

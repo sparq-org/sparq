@@ -48,9 +48,11 @@ IRI for `STRDT` and public integer positions for `SUBSTR`. The plan binds
 the exact RDF spelling of these public arguments. `SHA256`, `SHA384` and
 `SHA512` accept private simple literals and return lowercase hexadecimal.
 `IRI` and its alias `URI` accept a private column. Relative strings use
-the public query `BASE`, whose exact value is committed in the plan.
-A normalized path beginning with `//` requires an authority in the
-resolved IRI. An ambiguous relative path produces an expression error.
+the public query `BASE`, whose exact value is committed in the plan. They follow
+[RFC 3986 section 5.2](https://www.rfc-editor.org/rfc/rfc3986#section-5.2). An
+absolute IRI keeps its dot segments. A normalized path beginning with `//`
+requires an authority in the resolved IRI. An ambiguous relative path produces an
+expression error.
 
 The plan binds the standard library's Unicode mappings for private
 `UCASE` and `LCASE`. Both preserve the input language tag.
@@ -188,6 +190,11 @@ expression has the value that the circuit gives the same private operands.
 The interpreter returns `Error::Capacity` in these cases. `IF` and `COALESCE`
 evaluate every branch over private operands, so an unused branch can refuse.
 Over constants and `VALUES` only the selected branch counts.
+
+A number of more than 512 digits refuses with `digits of a number`. The count
+includes a sign and leading and trailing zeros, but no exponent. The limit
+applies to every numeric literal that is read, to `STRDT` with a numeric
+datatype and to every cast of a string, also to `xsd:string` and `xsd:boolean`.
 
 Ordinary numeric comparisons use the fixed comparison key and the
 request's full object width for scalar reads. `credential::SCALAR_CAPACITY`

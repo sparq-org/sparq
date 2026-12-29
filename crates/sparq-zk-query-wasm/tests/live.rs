@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 /// The proof contracts. Each file proves on one thread, so files run side by side.
 /// Compiler agreement over the corpus programs runs in `compiler-agreement-part.mjs`.
-const PROOFS: [&str; 8] = [
+const PROOFS: [&str; 9] = [
     "scripts/live-tests.mjs",
     "scripts/targets-live.mjs",
     "scripts/consumer-live.mjs",
@@ -14,6 +14,7 @@ const PROOFS: [&str; 8] = [
     "test/disclosure.live.js",
     "test/revealed.live.js",
     "test/scan.live.js",
+    "test/indexed.live.js",
     "test/layout.live.js",
 ];
 const PROOF_JOBS: &str = "3";

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://w3id.org/sparq/vcq/parameters/exact-g16-v2.schema.json",
   "title": "Parameters of urn:sparq:vcq:method:exact-g16:v2",
-  "$comment": "columnSchema holds the ASCII bytes of a schema word from Table 3 of the columnar credentials specification, in the order LICENCE3, LICWIDE3, NUMERIC4, INDEXED3, TEXTMAP1, IRIPATH2. EXACT-9: minCredentials is at least 1 for the query forms and operators that the requirement lists.",
+  "$comment": "columnSchema holds the ASCII bytes of a schema word from Table 3 of the columnar credentials specification, in the order LICENCE3, LICWIDE3, NUMERIC4, INDEXED3, TEXTMAP1, IRIPATH2. EXACT-9: minCredentials is at least 1 for the query forms and operators that the requirement lists, and with pseudonym.",
   "type": "object",
   "required": ["profile", "schema", "columnSchema", "allowedTypes", "maxCredentials", "minCredentials"],
   "additionalProperties": false,
@@ -26,6 +26,27 @@
     "allowedTypes": {
       "const": ["https://licensing.example/vocab#DrivingLicence"]
     },
+    "dataConditions": {
+      "description": "The exact list required by the plan, in wire-name order. Omit when empty.",
+      "type": "array",
+      "enum": [
+        ["no-blank-key"],
+        ["short-iri"],
+        ["short-text"],
+        ["total-range"],
+        ["no-blank-key", "short-iri"],
+        ["no-blank-key", "short-text"],
+        ["no-blank-key", "total-range"],
+        ["short-iri", "short-text"],
+        ["short-iri", "total-range"],
+        ["short-text", "total-range"],
+        ["no-blank-key", "short-iri", "short-text"],
+        ["no-blank-key", "short-iri", "total-range"],
+        ["no-blank-key", "short-text", "total-range"],
+        ["short-iri", "short-text", "total-range"],
+        ["no-blank-key", "short-iri", "short-text", "total-range"]
+      ]
+    },
     "maxCredentials": {
       "type": "integer",
       "minimum": 1,
@@ -35,6 +56,78 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 4
+    },
+    "pseudonym": {
+      "type": "object",
+      "required": ["label", "uses"],
+      "additionalProperties": false,
+      "properties": {
+        "label": {
+          "type": "string",
+          "pattern": "^[ -~]{1,128}$"
+        },
+        "uses": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 255
+        }
+      }
+    },
+    "signedStatus": {
+      "type": "object",
+      "required": ["maxAgeSeconds", "lists"],
+      "additionalProperties": false,
+      "properties": {
+        "maxAgeSeconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "lists": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "required": ["issuer", "url", "purpose", "bits", "asOf", "expires", "roots", "signature"],
+            "additionalProperties": false,
+            "properties": {
+              "issuer": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 15
+              },
+              "url": {
+                "type": "string"
+              },
+              "purpose": {
+                "enum": ["revocation", "suspension"]
+              },
+              "bits": {
+                "type": "integer",
+                "minimum": 131072,
+                "maximum": 1048576
+              },
+              "asOf": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "expires": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "roots": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]+$"
+              },
+              "signature": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{128}$"
+              }
+            }
+          }
+        }
+      }
     }
   },
   "allOf": [

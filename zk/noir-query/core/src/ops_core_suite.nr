@@ -9,7 +9,7 @@ use crate::ops_core::Dataset;
 use crate::ops_core_profile::{ResourceOpening, QuadOpening, optional_digest, optional_object};
 
 pub global VERIFIED_ISSUER_ENCODING: Field = 0x123638c7d0d692091a7783e94d513e977d9c478fd3fe9a6a6f735080310f0bcf;
-fn check_input_predicate(enc:Field) { assert(enc != VERIFIED_ISSUER_ENCODING, "credential verifiedIssuer assertion"); }
+pub(crate) fn check_input_predicate(enc:Field) { assert(enc != VERIFIED_ISSUER_ENCODING, "credential verifiedIssuer assertion"); }
 pub(crate) fn issuer_predicate() -> TermCell {
     TermCell {bound:true,kind:1,enc:VERIFIED_ISSUER_ENCODING,key_class:0,key:0,dt:0,lang:0,scope:0}
 }
@@ -361,6 +361,9 @@ fn check_inactive_bounded<let N:u32>(
     assert(credential_index < 0xffffffff,"credential scope capacity");
     let quads=crate::suite_entry::open_credential_digest_quads(crate::ops_core_profile::normalize(credentials,0),credential_index+1);
     for n in 0..N {for p in 0..4 {quads[n][p].assert_padding();}}
+    check_bounded_proof_padding(proof);
+}
+pub(crate) fn check_bounded_proof_padding<let N:u32>(proof:BoundedCredentialProof<N>) {
     crate::ops_core_profile::assert_absent_metadata(proof.created,proof.method);
     check_proof_padding(proof.salt,proof.salts,proof.config,proof.pk,proof.r,proof.s,proof.e,proof.e_k,
         proof.issuer_index,proof.issuer_siblings);
@@ -803,4 +806,20 @@ fn table_identity_ignores_the_authenticated_value_key() {
     let right=crate::suite_entry::open_bounded_cell(raw,0);
     assert(crate::table::same_term(table_cell(left),table_cell(right)));
     assert(!crate::table::equal_cell(table_cell(left),table_cell(right)));
+}
+
+/// The indexed header supplies the message for both path and full openings.
+/// Keep the same four revealed blocks as open_profile_bounded_mode. The caller
+/// checks the signature of the hidden mode with check_signature, and the issuer
+/// word after the membership proof.
+pub(crate) fn check_indexed_words<let N:u32>(proof:BoundedCredentialProof<N>,signature_mode:u8,
+    revealed:RevealedWords,message:Field,key:Field,method:Field) {
+    if signature_mode==1 {
+        assert_unrevealed(revealed);
+    } else {
+        assert(message==revealed[0],"revealed credential message");
+        assert(key==revealed[1],"revealed credential key");
+        assert(method==revealed[2],"revealed credential method");
+        assert((proof.r.x==0)&(proof.r.y==0)&(proof.s==0)&(proof.e==0)&(proof.e_k==0),"revealed signature witness padding");
+    }
 }

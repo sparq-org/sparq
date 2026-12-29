@@ -102,9 +102,10 @@ _:proof <https://w3id.org/security#proofPurpose> <https://w3id.org/security#asse
 _:proof <https://w3id.org/security#verificationMethod> <https://issuer.example/#key> .
 ```
 
-Issuance and proving refuse a missing configuration, any other statement and a graph
-literal with a control character (except line feed and carriage return), U+FFFE or
-U+FFFF. This argument is a configuration carrier, not status enforcement.
+For indexed issuance, use the same statements with the typed cryptosuite name
+`schnorr-poseidon2-merkle-pos-2026`. Both suites require the complete configuration
+and refuse additional statements. Only the ordinary member applies the MRK-62
+exclusions to graph literals. Use `acceptedSnapshots` for status enforcement.
 
 ### Credential envelope
 
@@ -134,6 +135,43 @@ catalogued combinations prove.
   `wide`. The wide profile admits up to 256 UTF-8 bytes for resources,
   datatype IRIs and object spellings and 128 bytes for language tags.
   It requires a matching catalogue entry.
+- `openingProfile: 'indexed'` and `'indexed-presence'` select the indexed
+  credential suite `schnorr-poseidon2-merkle-pos-2026` and open a plan's scans
+  against its signed index tree. Both require `openedRun`, the opened-run
+  capacity per credential and scan, between 1 and 64; both are part of the plan
+  hash, so an indexed request needs its own catalogue entry. Issue the
+  credentials with that cryptosuite in `status.proofConfigNQuads`. The two have
+  separate admission rules. `'indexed'` opens a scan whose pattern has a
+  constant predicate with a variable subject, or three constants, in a plan
+  with no closed-graph operator and no envelope consumer beyond issuer
+  authorization; `SELECT` and `LIMIT`/`OFFSET` are both eligible, and any other
+  plan or pattern falls back to full recomputation with the same answer.
+  `'indexed-presence'` opens every scan pattern except a constant subject with a
+  variable predicate or object, but only in such a plan that is an `ASK` with no
+  `LIMIT`/`OFFSET`, and refuses anything else with
+  `presence requires positive ASK`. Neither admits
+  `holderBinding`: that combination refuses with `indexed holder binding`, and a
+  holder-bound request uses `long-objects` instead. A run longer than
+  `openedRun` is an `opened run` capacity refusal, never a truncation, under
+  either profile. For an `ASK` with one scan, no `VALUES` and no filter other
+  than one pushed interval, `'indexed-presence'` first selects the first
+  qualifying quad of each credential in primary-tree order and applies
+  `openedRun` to that selection; `'indexed'` counts the whole selected run
+  before any `LIMIT`/`OFFSET` slices it. So two matching triples prove under
+  presence with `openedRun: 1` and refuse under range. Where a plan opens its
+  scans, the presented credentials must come from pairwise different issuers; a
+  repeated issuer refuses with `indexed issuer repeated`. An accepted proof thus
+  tells the verifier, also in hidden mode, that the issuers differ and that no
+  scan selected more than `openedRun` triples of one credential; tell the holder
+  before asking for consent. Where an indexed plan
+  falls back to full recomputation, two credentials are admitted only when
+  their issuers or their unsalted content differ; the same quads issued twice
+  by one issuer refuse with `CREDENTIAL_NOT_ADMITTED_ERROR`.
+  Issuance under this cryptosuite requires a `cred:credentialSubject` on the
+  credential root, refuses an object literal whose timezone only the legacy
+  key reading accepts (`indexed timezone reading`), and requires any
+  `dcterms:created` in the proof configuration to be a zoned `xsd:dateTime`
+  (`indexed creation time`).
 
 ```js
 const holder = holderKeygen();            // holder keeps secretKeyHex

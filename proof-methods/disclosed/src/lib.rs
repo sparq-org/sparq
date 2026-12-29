@@ -18,14 +18,14 @@
 //! verifier-agreed commitment can be answered by either method. The input
 //! commitment of a presentation is that value.
 //!
-//! Where SPARQL 1.1 permits more than one result (OFFSET or LIMIT without a
-//! strict ORDER BY, REDUCED, SAMPLE, GROUP_CONCAT, floating-point aggregates),
-//! the holder makes the choice through the set of credentials it sends (the
-//! relation orders them by document hash, so their order does not matter), and
-//! the verifier accepts exactly the result the shared evaluator computes for
-//! that set. The method publishes no rule for which permitted
-//! result that is, so a verifier that needs one particular result writes a
-//! query whose result is unique.
+//! Both use [canonical SELECT answers](auth::canonical_select). Missing time
+//! zones mean UTC. Unordered bags use term order and break blank-node ties
+//! with bounded RDFC-1.0. With ORDER BY, rows tied on every key and differing
+//! only in blank nodes reveal the order of the credential's own labels.
+//! Both forms number blank nodes from `_:b0` on first use in the final rows.
+//! The choice of rows for LIMIT or OFFSET without ORDER BY, the value of
+//! SAMPLE, GROUP_CONCAT order, the rounding of floating-point aggregates and
+//! duplicate removal by REDUCED remain open.
 //!
 //! This crate works over the internal v5 [`Request`] and [`Journal`]. Its
 //! [`present`], [`reevaluate`] and [`verify`] are building blocks: they bind

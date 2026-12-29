@@ -297,7 +297,10 @@ pub(crate) fn open<'a>(
         dataset
             .issuers
             .push(SuiteEncoder.encode(&opening.issuer.clone().into())?);
-        dataset.cells.push(CredentialCells { quads });
+        dataset.cells.push(CredentialCells {
+            quads,
+            source: crate::interp::CellSource::Ecdsa,
+        });
         dataset.openings.push(opening);
     }
     dataset.commitment = commit_messages(&messages, salt);

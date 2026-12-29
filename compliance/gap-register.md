@@ -55,7 +55,7 @@ ruleset verification against `docs/branch-protection.md` (**`sq-sto1`**).
 **Closed cross-cutting gaps (cited as evidence across slices — do NOT re-propose):** GX-1 cargo-deny
 advisories PR-gate (`sq-toze.2`, closed by #210; CVSS-4.0 blocker `sq-q8de` resolved) · GX-2 per-release
 SBOM + VEX (`sq-toze.3`) · GX-3 `.well-known/security.txt` RFC 9116 (`sq-toze.4`) · GX-5 unsafe-justification
-register + cargo-geiger ratchet (`sq-toze.6`, owned by memsafety) · GX-6 CONTRIBUTING secure-coding section
+register + site check (`sq-toze.6`, owned by memsafety) · GX-6 CONTRIBUTING secure-coding section
 (`sq-toze.7`) · GX-7 cargo-auditable / cargo-vet (`sq-toze.8`, landed via #210 — bead still open as a
 watch item).
 
@@ -67,10 +67,10 @@ watch item).
 
 | ID | Gap | Sev | Bead |
 |---|---|---|---|
-| ~~MS-G2~~ | ~~No first-party `clippy::undocumented_unsafe_blocks` lint~~ — **CLOSED (sq-8wbn).** `#![warn(clippy::undocumented_unsafe_blocks)]` is now crate-root on all 5 unsafe crates; the `-D warnings` gate mechanically rejects any undocumented `unsafe` (tree verified clippy-clean). | — | CLOSED |
+| ~~MS-G2~~ | ~~No first-party `clippy::undocumented_unsafe_blocks` lint~~ — **CLOSED (sq-8wbn).** `#![warn(clippy::undocumented_unsafe_blocks)]` is set on unsafe-bearing libraries and locally on test and example targets; the `-D warnings` gate mechanically rejects any undocumented `unsafe` (tree verified clippy-clean). | — | CLOSED |
 | ~~MS-G3~~ | ~~No standalone AddressSanitizer lane outside cargo-fuzz~~ — **CLOSED (sq-hybl).** `.github/workflows/asan.yml` runs the deterministic mmap corruption corpus under `-Zsanitizer=address` (nightly, non-blocking). | — | CLOSED |
 | MS-G4 | No formal verification / model-checking of the unsafe mmap validators (Kani/Prusti) — assurance ceiling, not a defect. Partly addressed: a Kani bounded-proof of the `.spqv` validator exists (sq-hkud); the dict validator awaits an `&[u8]`-seam refactor. | P2 | `sq-toze` (Kani follow-up on dict validator) |
-| MS-G5 | Cross-doc unsafe-count drift (`research/threat-model.md` says 42, register/ratchet say 44 after sq-vkz7) | P2 | `sq-toze` (sync threat-model count) |
+| ~~MS-G5~~ | ~~Cross-doc unsafe-count drift~~ — **CLOSED.** Use `python3 scripts/unsafe-gate.py --check` for the live and register counts. See [MS-G5](memsafety/gap-register.md). | — | CLOSED |
 
 ### ASVS — applicable controls PASS; external verification AUDIT-READY
 

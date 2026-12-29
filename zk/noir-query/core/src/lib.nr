@@ -98,3 +98,6 @@ pub mod suite_pq;
 
 pub mod ops_construct;
 mod ops_construct_tests;
+
+// Opt-in member that opens single quads by position (Merkle paths and sorted ranges).
+pub mod indexed;

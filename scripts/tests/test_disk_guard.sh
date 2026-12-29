@@ -74,11 +74,12 @@ exit 1   # no processes matched
 EOF
   chmod +x "${BIN}/pgrep"
 }
-# Stub pgrep that reports a live cargo build referencing the sandbox main checkout.
+# Leave a long tail after the live build so the check has to drain the pipe.
 write_busy_pgrep() {
   cat >"${BIN}/pgrep" <<EOF
 #!/usr/bin/env bash
 echo "4242 cargo build --manifest-path ${MAIN}/Cargo.toml"
+printf '%*s\n' "$((1 << 20))" 'other build'
 exit 0
 EOF
   chmod +x "${BIN}/pgrep"

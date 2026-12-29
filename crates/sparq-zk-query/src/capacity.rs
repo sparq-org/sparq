@@ -68,6 +68,12 @@ pub enum OpeningProfile {
     Extended,
     /// Resource, object and datatype IRIs use up to 256 bytes, language tags up to 128.
     Wide,
+    /// Indexed suite. Selector and value reads use the full object backing. Presence admits
+    /// true positive ASK only.
+    Indexed {
+        run: u32,
+        presence: bool,
+    },
     EcdsaRdfc2019(EcdsaBounds),
 }
 
@@ -103,6 +109,13 @@ pub struct OpeningLimits {
 }
 
 impl OpeningProfile {
+    pub const fn suite(self) -> &'static str {
+        match self {
+            Self::Indexed { .. } => crate::request::INDEXED_SUITE,
+            Self::EcdsaRdfc2019(_) => crate::request::ECDSA_SUITE,
+            _ => crate::request::SUITE,
+        }
+    }
     pub const fn ecdsa_bounds(self) -> Option<EcdsaBounds> {
         match self {
             Self::EcdsaRdfc2019(bounds) => Some(bounds),
@@ -115,12 +128,16 @@ impl OpeningProfile {
             Self::LongObjects => "long-objects",
             Self::Extended => "extended",
             Self::Wide => "wide",
+            Self::Indexed {
+                presence: false, ..
+            } => "indexed",
+            Self::Indexed { presence: true, .. } => "indexed-presence",
             Self::EcdsaRdfc2019(_) => "ecdsa-rdfc-2019",
         }
     }
     pub const fn limits(self) -> OpeningLimits {
         let (resource, object, method) = match self {
-            Self::Solid => (64, 65, 32),
+            Self::Solid | Self::Indexed { .. } => (64, 65, 32),
             Self::LongObjects => (64, 137, 32),
             Self::Extended => (128, 160, 128),
             Self::Wide => (256, 256, 128),
@@ -137,7 +154,11 @@ impl OpeningProfile {
         OpeningLimits {
             resource,
             object,
-            scalar: 32,
+            scalar: if matches!(self, Self::Indexed { .. }) {
+                object
+            } else {
+                32
+            },
             datatype,
             language,
             created: 32,

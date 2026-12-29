@@ -774,10 +774,12 @@ fn cmd_recompress(args: &[String]) {
     }
     // Read-only: the source is only read (several readers may share it; a live server's
     // directory is refused).
-    let g = sparq_core::Graph::open_read_only(std::path::Path::new(src)).unwrap_or_else(|e| {
-        eprintln!("open error: {e}");
-        std::process::exit(1);
-    });
+    let g = sparq_core::Graph::open_read_only(std::path::Path::new(src))
+        .and_then(with_named_open)
+        .unwrap_or_else(|e| {
+            eprintln!("open error: {e}");
+            std::process::exit(1);
+        });
     let t = Instant::now();
     with_emit_v2(v2, || g.save_compressed(std::path::Path::new(dst))).unwrap_or_else(|e| {
         eprintln!("save error: {e}");
@@ -822,10 +824,12 @@ fn cmd_compact(args: &[String]) {
     };
     let path = std::path::Path::new(dir);
     // `open` replays the WAL into the live overlay (and heals any interrupted prior compaction).
-    let mut g = sparq_core::Graph::open(path).unwrap_or_else(|e| {
-        eprintln!("open error ({dir}): {e}");
-        std::process::exit(1);
-    });
+    let mut g = sparq_core::Graph::open(path)
+        .and_then(with_named_open)
+        .unwrap_or_else(|e| {
+            eprintln!("open error ({dir}): {e}");
+            std::process::exit(1);
+        });
     let before = g.len();
     let t = Instant::now();
     // (sq-x32t) ERASURE-GRADE vacuum: atomic, crash-safe rewrite of the on-disk store
@@ -1705,10 +1709,12 @@ fn cmd_query_mmap(args: &[String]) {
 
     let t = Instant::now();
     // Read-only (a shared lock): several readers may query one index side by side.
-    let g = sparq_core::Graph::open_read_only(std::path::Path::new(dir)).unwrap_or_else(|e| {
-        eprintln!("open error: {e}");
-        std::process::exit(1);
-    });
+    let g = sparq_core::Graph::open_read_only(std::path::Path::new(dir))
+        .and_then(with_named_open)
+        .unwrap_or_else(|e| {
+            eprintln!("open error: {e}");
+            std::process::exit(1);
+        });
     eprintln!(
         "opened {} triples (indexes MEMORY-MAPPED) in {:.3}s | store-heap ~{:.2} GB (mmap'd perms not counted), dict ~{:.2} GB",
         g.len(),
@@ -1771,6 +1777,13 @@ fn die_unknown_format(format: &str) -> ! {
         if cfg!(feature = "hdt") { " | hdt" } else { "" }
     );
     std::process::exit(2);
+}
+
+/// A store opened with all its named graphs, so that one that cannot be opened is an open error
+/// here rather than a failure part-way through the command.
+#[cfg(feature = "mmap")]
+fn with_named_open(graph: sparq_core::Graph) -> std::io::Result<sparq_core::Graph> {
+    graph.open_all_named().map(|()| graph)
 }
 
 /// Opens a possibly compressed document as a streaming reader. gzip, bzip2 and zstd are
@@ -3066,10 +3079,12 @@ fn cmd_bench_mmap(args: &[String]) {
     let mode = args.get(5).map(String::as_str).unwrap_or("count");
     let t = Instant::now();
     // Read-only (a shared lock): several readers may bench one index side by side.
-    let mut g = sparq_core::Graph::open_read_only(std::path::Path::new(dir)).unwrap_or_else(|e| {
-        eprintln!("open error: {e}");
-        std::process::exit(1);
-    });
+    let mut g = sparq_core::Graph::open_read_only(std::path::Path::new(dir))
+        .and_then(with_named_open)
+        .unwrap_or_else(|e| {
+            eprintln!("open error: {e}");
+            std::process::exit(1);
+        });
     eprintln!("opened {} triples (mmap) in {:.3}s | committed heap ~{:.3} GB", g.len(), t.elapsed().as_secs_f64(), g.heap_bytes() as f64 / 1e9);
     // Load-time decompression mode: decode compressed perms to raw RAM before querying.
     if args.get(6).map(String::as_str) == Some("decompress") {

@@ -3,10 +3,13 @@
 use crate::{
     capacity::OpeningLimits,
     interp::{row_key, Cell, CredentialCells, EncodeTerm, ResultValue, Trace},
-    plan::{Operator, Parameter, Plan, ResultForm, Schema, Slot},
+    plan::{GenerationMode, Operator, Parameter, Plan, ResultForm, Schema, Slot},
     Error,
 };
 use std::{collections::HashMap, fmt::Write};
+
+#[path = "witness_indexed.rs"]
+mod indexed;
 
 /// A research execution input, including private pair indices for indexed joins.
 /// The method layer supplies its stored request digest.
@@ -18,6 +21,7 @@ pub fn prover_toml(
     request_digest: [u8; 32],
     presentation_salt: [u8; 32],
 ) -> Result<String, Error> {
+    plan.access_for_mode(GenerationMode::Operator)?;
     prover_toml_with_scan_dataset(
         plan,
         credentials,
@@ -299,7 +303,26 @@ fn prover_toml_with_scan_dataset(
         .iter()
         .any(|node| matches!(node.operator, Operator::Scan(_)))
     {
-        append_scan_hints(plan, encoder, trace, &scan_dataset(), &mut out)?;
+        let access = plan.indexed();
+        if access.scans.is_empty() {
+            append_scan_hints(plan, encoder, trace, &scan_dataset(), &mut out)?;
+        } else {
+            let params = crate::interp::parameter_cells(plan.parameters(), encoder)?;
+            for scan in &access.scans {
+                let mut rows = vec![];
+                let run = access.run.unwrap() as usize;
+                for c in 0..plan.capacity().credentials as usize {
+                    if let Some(slot) = credentials.get(c) {
+                        for i in indexed::offsets(plan, &access, scan, &slot.quads, &params)? {
+                            let [s, p, o, _] = slot.quads[i];
+                            rows.push(Some([s, p, o]));
+                        }
+                    }
+                    rows.resize((c + 1) * run, None);
+                }
+                append_one_scan(plan, encoder, trace, &rows, &mut out, scan.node)?;
+            }
+        }
     }
     crate::witness_closed::append_join_pairs(plan, trace, &mut out)?;
     Ok(out)
@@ -337,69 +360,82 @@ fn append_scan_hints(
     dataset: &[Option<[Cell; 3]>],
     out: &mut String,
 ) -> Result<(), Error> {
-    for (node_id, node) in plan.nodes().iter().enumerate() {
-        let Operator::Scan(pattern) = &node.operator else {
-            continue;
-        };
-        let mut constants = [Cell::default(); 3];
-        for (p, slot) in pattern.iter().enumerate() {
-            if let Slot::Parameter(id) = slot {
-                let Parameter::Term(term) = &plan.parameters()[*id as usize] else {
-                    return Err(Error::Invalid("scan term parameter".into()));
-                };
-                constants[p] = encoder.encode(term)?;
-            }
-        }
-        let mut target = vec![0; dataset.len()];
-        let mut source = vec![0; node.output.capacity as usize];
-        let mut seen = vec![false; source.len()];
-        let rows = &trace.tables[node_id].rows;
-        let mut positions = HashMap::with_capacity(rows.len());
-        for (r, row) in rows.iter().enumerate() {
-            positions.entry(row_key(row)).or_insert(r);
-        }
-        for (i, triple) in dataset.iter().enumerate() {
-            let Some(triple) = triple else { continue };
-            let mut row = vec![Cell::default(); node.output.variables.len()];
-            let mut matches = true;
-            for (p, slot) in pattern.iter().enumerate() {
-                match slot {
-                    Slot::Parameter(_) => matches &= triple[p].same_term(constants[p]),
-                    Slot::Variable(v) => {
-                        let col = node
-                            .output
-                            .variables
-                            .iter()
-                            .position(|a| a == v)
-                            .expect("scan column");
-                        matches &= row[col].bind_scan_cell(triple[p]);
-                    }
-                }
-            }
-            if !matches {
-                continue;
-            }
-            if let Some(&r) = positions.get(&row_key(&row)) {
-                target[i] = r as u32;
-                if !seen[r] {
-                    source[r] = i as u32;
-                    seen[r] = true;
-                }
-            }
-        }
-        writeln!(
-            out,
-            "target_{node_id} = {}",
-            array(target.iter().map(u32::to_string))
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "source_{node_id} = {}",
-            array(source.iter().map(u32::to_string))
-        )
-        .unwrap();
+    for node_id in 0..plan.nodes().len() {
+        append_one_scan(plan, encoder, trace, dataset, out, node_id)?;
     }
+    Ok(())
+}
+
+fn append_one_scan(
+    plan: &Plan,
+    encoder: &impl EncodeTerm,
+    trace: &Trace,
+    dataset: &[Option<[Cell; 3]>],
+    out: &mut String,
+    node_id: usize,
+) -> Result<(), Error> {
+    let node = &plan.nodes()[node_id];
+    let Operator::Scan(pattern) = &node.operator else {
+        return Ok(());
+    };
+    let mut constants = [Cell::default(); 3];
+    for (p, slot) in pattern.iter().enumerate() {
+        if let Slot::Parameter(id) = slot {
+            let Parameter::Term(term) = &plan.parameters()[*id as usize] else {
+                return Err(Error::Invalid("scan term parameter".into()));
+            };
+            constants[p] = encoder.encode(term)?;
+        }
+    }
+    let mut target = vec![0; dataset.len()];
+    let mut source = vec![0; node.output.capacity as usize];
+    let mut seen = vec![false; source.len()];
+    let rows = &trace.tables[node_id].rows;
+    let mut positions = HashMap::with_capacity(rows.len());
+    for (r, row) in rows.iter().enumerate() {
+        positions.entry(row_key(row)).or_insert(r);
+    }
+    for (i, triple) in dataset.iter().enumerate() {
+        let Some(triple) = triple else { continue };
+        let mut row = vec![Cell::default(); node.output.variables.len()];
+        let mut matches = true;
+        for (p, slot) in pattern.iter().enumerate() {
+            match slot {
+                Slot::Parameter(_) => matches &= triple[p].same_term(constants[p]),
+                Slot::Variable(v) => {
+                    let col = node
+                        .output
+                        .variables
+                        .iter()
+                        .position(|a| a == v)
+                        .expect("scan column");
+                    matches &= row[col].bind_scan_cell(triple[p]);
+                }
+            }
+        }
+        if !matches {
+            continue;
+        }
+        if let Some(&r) = positions.get(&row_key(&row)) {
+            target[i] = r as u32;
+            if !seen[r] {
+                source[r] = i as u32;
+                seen[r] = true;
+            }
+        }
+    }
+    writeln!(
+        out,
+        "target_{node_id} = {}",
+        array(target.iter().map(u32::to_string))
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "source_{node_id} = {}",
+        array(source.iter().map(u32::to_string))
+    )
+    .unwrap();
     Ok(())
 }
 
@@ -543,6 +579,7 @@ pub fn prover_toml_suite_fixture_with_envelope(
     presentation_salt: [u8; 32],
     envelope: &crate::statement::EnvelopeInputs,
 ) -> Result<String, Error> {
+    plan.access_for_mode(GenerationMode::Suite)?;
     prover_toml_authenticated_mode(
         plan,
         credentials,
@@ -566,6 +603,7 @@ pub fn prover_toml_suite_fixture_revealed(
     presentation_salt: [u8; 32],
     envelope: &crate::statement::EnvelopeInputs,
 ) -> Result<String, Error> {
+    plan.access_for_mode(GenerationMode::Suite)?;
     let revealed = revealed_inputs(plan, credentials)?;
     prover_toml_authenticated_mode(
         plan,
@@ -592,7 +630,12 @@ fn revealed_inputs(
         .iter()
         .map(crate::credential::Credential::trust_member)
         .collect::<Result<Vec<_>, _>>()?;
-    crate::statement::RevealedInputs::verify(&signatures, &issuers, &members)
+    crate::statement::RevealedInputs::verify_for_profile(
+        plan.opening_profile(),
+        &signatures,
+        &issuers,
+        &members,
+    )
 }
 
 struct Authentication<'a> {
@@ -626,6 +669,8 @@ fn prover_toml_authenticated_mode(
     plan.check_credential_counts(&cells.iter().map(|c| c.quads.len()).collect::<Vec<_>>())?;
     let input_commitment = crate::credential::dataset_commitment(credentials, presentation_salt)?;
     let capacities = plan.credential_quad_capacities();
+    let access = plan.validated_access()?;
+    let mut index_inputs = String::new();
     let mut raw = vec![];
     let mut proofs = vec![];
     for (c, &capacity) in capacities.iter().enumerate() {
@@ -634,7 +679,20 @@ fn prover_toml_authenticated_mode(
             .map(crate::credential::Credential::quads)
             .transpose()?
             .unwrap_or_default();
-        raw.push(quad_openings(quads, capacity)?);
+        if access.run.is_some() {
+            indexed::render(
+                &mut index_inputs,
+                plan,
+                &access,
+                c,
+                credential,
+                &quads,
+                cells.get(c),
+            )?;
+        }
+        if access.scans.is_empty() {
+            raw.push(quad_openings(quads, capacity)?);
+        }
         if let Some(credential) = credential {
             if !canonical_envelope && credential.issuer_root()? != issuer_root {
                 return Err(Error::Invalid("issuer membership root".into()));
@@ -694,6 +752,7 @@ fn prover_toml_authenticated_mode(
         presentation_salt,
         envelope,
         Slots {
+            out: index_inputs,
             cells: &cells,
             input_commitment,
             revealed,
@@ -706,6 +765,7 @@ fn prover_toml_authenticated_mode(
 }
 
 struct Slots<'a> {
+    out: String,
     cells: &'a [CredentialCells],
     input_commitment: [u8; 32],
     revealed: Option<&'a crate::statement::RevealedInputs>,
@@ -725,6 +785,7 @@ fn render_slots(
 ) -> Result<String, Error> {
     use crate::credential::SuiteEncoder;
     let Slots {
+        mut out,
         cells,
         input_commitment,
         revealed,
@@ -763,7 +824,6 @@ fn render_slots(
             scan_dataset
         },
     )?;
-    let mut out = String::new();
     for line in base.lines() {
         if line.starts_with("credentials = ") {
             for (c, credential) in raw.iter().enumerate() {
@@ -1024,6 +1084,7 @@ fn lexical_read(
         .get(cell)
         .map(crate::interp::Lexical::spellings)
         .unwrap_or_else(|| cell.opening.parts());
+    crate::numeric::check_digits(parts[0], parts[1])?;
     let fields = opening_fields(cell.bound, cell.kind, parts, &cell.key[1..], widths)?;
     Ok(json_toml(&serde_json::Value::Object(
         fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
@@ -1092,9 +1153,9 @@ fn opening_fields(
     key: &[u8],
     [capacity, datatype, language]: [usize; 3],
 ) -> Result<[(&'static str, serde_json::Value); 9], Error> {
-    let pad = |text: &str, capacity: usize| -> Result<Vec<u8>, Error> {
+    let pad = |text: &str, capacity: usize, name: &str| -> Result<Vec<u8>, Error> {
         if text.len() > capacity {
-            return Err(Error::Capacity("term opening bytes".into()));
+            return Err(Error::Capacity(name.into()));
         }
         let mut bytes = text.as_bytes().to_vec();
         bytes.resize(capacity, 0);
@@ -1102,13 +1163,19 @@ fn opening_fields(
     };
     Ok([
         ("bound", bound.into()),
-        ("datatype", pad(dt, datatype)?.into()),
+        (
+            "datatype",
+            pad(dt, datatype, "term opening datatype bytes")?.into(),
+        ),
         ("datatype_len", dt.len().into()),
         ("key", key.to_vec().into()),
         ("kind", kind.into()),
-        ("language", pad(lang, language)?.into()),
+        (
+            "language",
+            pad(lang, language, "term opening language bytes")?.into(),
+        ),
         ("language_len", lang.len().into()),
-        ("lexical", pad(text, capacity)?.into()),
+        ("lexical", pad(text, capacity, "term opening bytes")?.into()),
         ("lexical_len", text.len().into()),
     ])
 }
@@ -1220,6 +1287,7 @@ pub(crate) fn render_ecdsa(
         salt,
         envelope,
         Slots {
+            out: String::new(),
             cells: &dataset.cells,
             input_commitment: dataset.commitment,
             canonical_envelope: true,
@@ -1256,9 +1324,12 @@ mod tests {
         let term = SuiteEncoder
             .encode(&NamedNode::new_unchecked("urn:term").into())
             .unwrap();
-        let credentials = [CredentialCells {
-            quads: vec![[term, term, term, Cell::default()]],
-        }];
+        let credentials = [CredentialCells::supplied(vec![[
+            term,
+            term,
+            term,
+            Cell::default(),
+        ]])];
         let trace = evaluate(&plan, &credentials, &SuiteEncoder).unwrap();
         let before = SCAN_DATASET_BUILDS.get();
         let input =
@@ -1295,7 +1366,7 @@ mod tests {
             quads.push([subject, predicate, object, Cell::default()]);
         }
         quads.push(quads[0]);
-        let credentials = [CredentialCells { quads }];
+        let credentials = [CredentialCells::supplied(quads)];
         let dataset = padded_scan_dataset(&credentials, [64]);
         let trace = evaluate(&plan, &credentials, &SuiteEncoder).unwrap();
         let mut hints = String::new();

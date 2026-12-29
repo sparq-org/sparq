@@ -22,6 +22,15 @@ is the first source to declare `SourceEvidence::IssuerAuthenticated` tuples with
 names its guest relation as the authenticity enforcer; that is a source declaration, exercised
 by that one receipt and not by any receipt for the other five tuples.
 
+## Credential SELECT results
+
+The V5 adapter checks [canonical SELECT bags](authenticated-rdf-model.md#select-results).
+It checks the projection, term spellings, row order and first-use blank labels
+before releasing a claim. The V3 exact adapter keeps its encoded string order
+and RDFC-1.0 labels. The low-level V5 evaluator also accepts `ORDER BY`. When
+all keys tie and only blank nodes differ, the credential's own labels decide
+the order, which is visible even after first-use numbering.
+
 ## API
 
 ```toml
@@ -282,9 +291,9 @@ subjects and objects of the active graph, including literals, or from an explici
 endpoint term even if it is absent. A named graph scopes both the steps and the
 zero-length domain. Default paths see the merged credential claims.
 `GRAPH vcq:verifiedIssuers` can traverse the method-derived issuer assertions,
-and `GRAPH ?g` evaluates the path separately in each named graph. The separate
-V5 authenticated RDF evaluator refuses `GRAPH` in its host profile.
-[V5 authenticated RDF evaluator profile](vcq-authenticated-rdf-adapter.md).
+and `GRAPH ?g` evaluates the path separately in each named graph. The
+[V5 adapter](vcq-authenticated-rdf-adapter.md) admits `GRAPH` for
+`CredentialNamedGraphs` requests.
 
 The default planner sizes direct step scans from the credential bounds. A
 step made of alternatives can include each edge once per arm, so the plan
@@ -478,7 +487,7 @@ verifiers call `Statement::for_answer` on the presented answer. A presentation n
 supplies the digest. `Layout::reconstruct` (supplied-cell programs) has no such words
 and refuses a nonzero digest.
 
-SELECT answers follow the canonical row order. ORDER BY keys compare by value within
+Circuit SELECT answers follow the canonical row order. ORDER BY keys compare by value within
 the groups numeric, string, boolean, dateTime, date and language string, then all
 other literals. Ties and unordered results use canonical term order.
 `encode_for_plan` refuses another order. Blank nodes are labelled `b0`, `b1` and so
@@ -650,9 +659,10 @@ wiring is available through `codegen::generate_enveloped`; its private evidence
 contains raw fields, while sealed suite cells remain internal.
 
 `codegen::generate` selects the canonical envelope consumer. `generate_enveloped`
-is its explicit spelling. For suite-opening controls without the canonical dataset,
-use `generate_suite_fixture` with `prover_toml_suite_fixture` or
-`prover_toml_suite_fixture_revealed`; operator fixtures remain separate.
+is its explicit spelling. Indexed plans require this mode for both generation and rendering.
+For original Merkle suite controls use `generate_suite_fixture` with
+`prover_toml_suite_fixture` or `prover_toml_suite_fixture_revealed`.
+Construct unauthenticated operator fixtures with `interp::CredentialCells::supplied(quads)` instead of a struct literal.
 `prover_toml_authenticated_with_envelope` consumes canonical trust-member paths at
 the stored issuer depth, including singleton paths. It renders empty private evidence.
 `prover_toml_enveloped` instead takes an `EnvelopeInput` containing typed policy,

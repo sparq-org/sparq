@@ -493,12 +493,16 @@ fn cast(op: Op, input: &Term) -> Result<Option<Term>, Error> {
         }
         _ => return Ok(None),
     };
+    let string = l.datatype() == xsd::STRING;
+    if string {
+        // The circuit reads the number in a string for every target.
+        check_digits(l.value().trim_matches(SPACE), xsd::DECIMAL.as_str())?;
+    }
     if op == Op::CastString {
         return Ok(string_text(l).map(|text| Literal::new_simple_literal(text).into()));
     }
     // Read a string in the lexical space of the target.
     let read;
-    let string = l.datatype() == xsd::STRING;
     let l = if string {
         let target = match op {
             Op::CastInteger => xsd::INTEGER,
@@ -508,7 +512,6 @@ fn cast(op: Op, input: &Term) -> Result<Option<Term>, Error> {
             _ => xsd::BOOLEAN,
         };
         read = Literal::new_typed_literal(l.value().trim_matches(SPACE), target);
-        check_digits(read.value(), target.as_str())?;
         &read
     } else {
         l
@@ -651,10 +654,15 @@ mod tests {
         check_digits(&wider, xsd::STRING.as_str()).unwrap();
         check_digits(&wider.replace("00", "0:"), double).unwrap();
         let text: Term = Literal::new_simple_literal(wider).into();
-        assert!(matches!(
-            cast(Op::CastDouble, &text),
-            Err(Error::Capacity(_))
-        ));
-        assert_eq!(cast(Op::CastString, &text).unwrap(), Some(text.clone()));
+        for op in [
+            Op::CastString,
+            Op::CastBoolean,
+            Op::CastInteger,
+            Op::CastDecimal,
+            Op::CastFloat,
+            Op::CastDouble,
+        ] {
+            assert!(matches!(cast(op, &text), Err(Error::Capacity(_))));
+        }
     }
 }

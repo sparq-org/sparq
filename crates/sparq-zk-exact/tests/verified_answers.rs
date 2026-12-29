@@ -43,20 +43,46 @@ fn verified_answers() {
         let stored = StoredRequest::create(req.clone(), &verifier, [7; 32]).unwrap();
         let received = StoredRequest::read(stored.bytes(), req.issuers.clone(), &approved).unwrap();
         let start = Instant::now();
-        let bytes = received
-            .present_many(
-                &approved,
-                &req.domain,
-                wallet,
-                &Inputs::default(),
-                ReleaseSlot {
-                    at: 2,
-                    clock: &Clock(Cell::new(1)),
-                    consent: &|_, _| true,
-                },
-                |_| Some((0..wallet.len()).collect()),
-            )
-            .unwrap();
+        let inputs = Inputs {
+            allow_conditions: true,
+            ..Default::default()
+        };
+        let select = |_: &Request| Some((0..wallet.len()).collect());
+        let presentation = received.present_many(
+            &approved,
+            &req.domain,
+            wallet,
+            &inputs,
+            ReleaseSlot {
+                at: 2,
+                clock: &Clock(Cell::new(1)),
+                consent: &|r, e| e.conditions == r.checks.conditions,
+            },
+            select,
+        );
+        if presentation == Err(Error::Refused) {
+            // Check the local reason before counting a scheduled refusal.
+            let err = approved
+                .prove_many(
+                    received.request(),
+                    &req.domain,
+                    wallet,
+                    &inputs,
+                    select,
+                    |_, _| true,
+                )
+                .err()
+                .unwrap();
+            assert!(
+                matches!(
+                    err,
+                    Error::OutsideConditions(_) | Error::TooManyRows | Error::Capacity
+                ),
+                "{err:?}"
+            );
+            return None;
+        }
+        let bytes = presentation.unwrap();
         let holder = start.elapsed();
         let store = Store::default();
         let start = Instant::now();
@@ -70,6 +96,7 @@ fn verified_answers() {
         );
         assert_eq!(store.0.get(), Some(stored.request().challenge));
         assert_eq!(answer.session, [7; 32]);
+        assert_eq!(answer.conditions, req.checks.conditions);
         assert_eq!(
             stored.verify(&verifier, &bytes, &req.domain, &store),
             Err(Error::Replay)

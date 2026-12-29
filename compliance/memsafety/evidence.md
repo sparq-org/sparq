@@ -19,33 +19,33 @@ ls -d crates/*/ | wc -l
 ```
 
 **The sets overlap.** To see which crates have the attribute, omit the final `| wc -l`
-from the first command. Compare that list with the keys under `crates` in
-[`bench/unsafe-snapshot.json`](../../bench/unsafe-snapshot.json). Some crates carry
+from the first command. Compare that list with the crates reported by
+`python3 scripts/unsafe-gate.py --check`. Some crates carry
 neither a source `forbid` attribute nor a counted unsafe site. Others appear in both
 sets because the attribute applies to a particular feature configuration or target.
 
 **sparq-py** sets `#![cfg_attr(not(feature = "arrow"), forbid(unsafe_code))]`.
-Under `arrow` it uses `deny` so its four Arrow FFI sites are allowed with `// SAFETY:` notes.
+Under `arrow` it uses `deny` so its Arrow FFI sites are allowed with `// SAFETY:` notes.
 
 Counting allocators in separately compiled targets fall outside the library's
 `forbid` attribute.
 
-- **sparq-lws-core** has 12 sites in two examples and an integration test (sq-gg0qq.2).
-- **sparq-reason** has 14 sites in `tests/n3_builtin_alloc.rs` and
+- **sparq-lws-core** has sites in two examples and an integration test (sq-gg0qq.2).
+- **sparq-reason** has sites in `tests/n3_builtin_alloc.rs` and
   `tests/n3_input_fact_memory.rs` (GH #6833 / #7173).
-- **sparq-solid** has 7 sites in `tests/auth_resource_enumeration_memory.rs` (GH #7175).
-- **sparq-mpc** has 7 sites in `tests/federated_binding_allocation.rs` (GH #7227).
+- **sparq-solid** has sites in `tests/auth_resource_enumeration_memory.rs` (GH #7175).
+- **sparq-mpc** has sites in `tests/federated_binding_allocation.rs` (GH #7227).
 
-**sparq-engine** has four shipped cancellation-pointer sites plus four test-only allocator
-sites, all registered and ratcheted (sq-kq9ia). **sparq-lws-wasm** uses `deny(unsafe_code)`
-at the root with a single `#[allow(unsafe_code)] pub mod memory;` for the four sites in its
+**sparq-engine** registers both shipped cancellation-pointer sites and test-only allocator
+sites (sq-kq9ia). **sparq-lws-wasm** uses `deny(unsafe_code)`
+at the root with a single `#[allow(unsafe_code)] pub mod memory;` for the sites in its
 bounded `#[global_allocator]`. The compiler still rejects `unsafe` elsewhere in the crate
 (sq-wubkf).
 
 ## MS-2 — per-site register
 
 Reproduce the complete list of locations, check the rows against that list, and
-compare the live counts with the per-crate ceilings in `bench/unsafe-snapshot.json`.
+compare the live counts with the per-crate ceilings derived from the register rows.
 
 ```sh
 python3 scripts/unsafe-gate.py --list
@@ -59,24 +59,20 @@ Every row carries the site kind, the invariant relied on, and how it is bounded 
 ## MS-3 — gating ratchet
 
 ```sh
-python3 scripts/unsafe-gate.py --check    # → "unsafe-count ratchet: PASS"; exit 0
+python3 scripts/unsafe-gate.py --self-test
+python3 scripts/unsafe-gate.py --check    # prints register and live counts, then unsafe-register: PASS
 ```
-CI wiring — `.github/workflows/ci.yml`, job `unsafe-register:`:
-```yaml
-  unsafe-register:
-    name: unsafe-register (count ratchet)
-    steps:
-      - name: Ratchet first-party unsafe count against the snapshot
-        run: python3 scripts/unsafe-gate.py --check
-```
-No `continue-on-error`, so a ratchet regression reds the run. The required `ci-fast`
-check also runs `--self-test`, `--verify-register` and `--check`, as a step of its single
-job, on pull requests changing `crates/**/*.rs`, the register, snapshot, checker or its
-workflows; `ci-main.yml`'s `lint` job runs them after every merge. A failure reds the
-required check itself. `ci.yml` retains nightly + dispatch
-coverage. An added `unsafe` site stays red until: (1) a register row is added, (2) a `// SAFETY:` comment is
-added in source, (3) `scripts/unsafe-gate.py --seed` re-seeds `bench/unsafe-snapshot.json`
-— all three land in the same reviewable diff.
+
+`--check` performs the same one-to-one comparison as `--verify-register`.
+It reports the number of rows in each crate and the total alongside the source
+scan. Even a move between functions that leaves both totals unchanged requires
+a corresponding register edit. A new site needs both its row and an inline
+`// SAFETY:` comment.
+
+The required `ci-fast` job runs these commands for changes to Rust sources under
+`crates/`, the register, the checker and its helpers, or the fast and main workflows.
+The `ci-main.yml` lint job repeats them after merges. The `unsafe-register` job
+in `ci.yml` also runs nightly and on dispatch.
 
 ## MS-4 — cargo-geiger (informational, NOT the gate)
 
@@ -103,12 +99,6 @@ Because the workspace gate is `cargo clippy --all-targets -- -D warnings` (MS-10
 `// SAFETY:` comment **fails CI**. Verified clippy-clean on the live tree
 (`cargo clippy -p sparq-core --all-targets` → no `undocumented_unsafe_blocks` diagnostics).
 
-```sh
-for c in sparq-core sparq-vectors sparq-cli sparq-zk-compose sparq-bench sparq-engine; do
-  echo -n "$c: "; grep -rn '// SAFETY:' crates/$c/src | wc -l; done
-# sparq-core: 51  sparq-vectors: 13  sparq-cli: 3  sparq-zk-compose: 3
-# sparq-bench: 2  sparq-engine: 4  → ≥ each crate's source unsafe count
-```
 For examples, see the `sparq-core` register rows for `from_utf8_unchecked` in
 `dict.rs` (`rd_str`) and the `Send` and `Sync` implementations for `SlotPtr` in
 `dict.rs` and `dictspill.rs`. Each argument sits directly above the corresponding site.
@@ -212,7 +202,7 @@ The parser/planner/executor/reasoner/SHACL layers are in the MS-1 forbid list (o
 ### Verified-but-noted inconsistencies (for the auditor)
 
 1. **Former cross-doc unsafe-count drift (MS-G5).** Use the `sparq-core` row from
-   `--check` for live and snapshot counts. The register lists the individual sites,
+   `--check` for live and registered counts. The register lists the individual sites,
    including the Windows `publish_rename` / `MoveFileExW` call.
 2. The register's former `undocumented_unsafe_blocks` enforcement sentence (which once
    overstated lint enforcement, MS-G2) is now **accurate**: the lint IS enabled crate-root

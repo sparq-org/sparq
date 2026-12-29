@@ -19,8 +19,19 @@ use crate::{
 };
 
 pub const METHOD: &str = "urn:sparq:vcq:method:noir-query:v2";
+/// Provisional method identifier for both indexed profiles, including full openings.
+pub const INDEXED_METHOD: &str = "urn:sparq:vcq:method:noir-query-pos:v1";
+/// The method identifier of an opening profile. Every profile outside the
+/// indexed member keeps the original identifier.
+pub fn method(profile: OpeningProfile) -> &'static str {
+    match profile {
+        OpeningProfile::Indexed { .. } => INDEXED_METHOD,
+        _ => METHOD,
+    }
+}
 pub const DIALECT: &str = "urn:sparq:sparql11";
 pub const PROFILE: &str = "urn:sparq:vcq:noir-query:poseidon2-cells:v1";
+pub const INDEXED_SUITE: &str = "urn:sparq:cryptosuite:schnorr-poseidon2-merkle-pos-2026";
 pub const SUITE: &str = "urn:sparq:cryptosuite:schnorr-poseidon2-merkle-2026";
 pub const ECDSA_SUITE: &str = "urn:sparq:cryptosuite:ecdsa-rdfc-2019";
 const BACKEND: &str = "urn:sparq:noir:beta.21:bb:5.0.0-nightly.20260324";
@@ -109,6 +120,7 @@ pub(crate) fn shaped_plan(
         plan = plan.with_credential_quad_bounds(quad_bounds)?;
     }
     plan.check_final_shape()?;
+    plan.validated_access()?;
     Ok(plan)
 }
 
@@ -125,7 +137,7 @@ pub fn descriptor(plan: &Plan, key: &[u8]) -> Result<MethodDescriptor, Error> {
         parameters.extend(n.to_be_bytes());
     }
     MethodDescriptor::new(
-        Identifier::new(METHOD).map_err(Error::Protocol)?,
+        Identifier::new(method(plan.opening_profile())).map_err(Error::Protocol)?,
         1,
         Identifier::new(PROFILE).map_err(Error::Protocol)?,
         Digest32::new(Sha256::digest(parameters).into()).map_err(Error::Protocol)?,
@@ -400,7 +412,7 @@ impl Request {
         if profile.ecdsa_bounds().is_some() {
             return Err(Error::Invalid("use Request::new_ecdsa".into()));
         }
-        let envelope = crate::envelope_policy::derive(&policy)?.into();
+        let envelope = crate::envelope_policy::derive_for(&policy, profile)?.into();
         let mut request = Self::new_inner_with_profile(
             stored,
             bounds,
@@ -444,7 +456,10 @@ impl Request {
         }
         let (envelope, pq_policy) = match authorization {
             Some(Authorization::PostQuantum(policy)) => {
-                if opening_profile.ecdsa_bounds().is_some() {
+                if matches!(
+                    opening_profile,
+                    OpeningProfile::Indexed { .. } | OpeningProfile::EcdsaRdfc2019(_)
+                ) {
                     return Err(Error::Invalid("credential suite mismatch".into()));
                 }
                 (Some(policy.inputs()?), Some(policy))
@@ -479,10 +494,10 @@ impl Request {
             return Err(Error::Unsupported("evaluation mode".into()));
         }
         if envelope.is_some() {
-            let suite = if opening_profile.ecdsa_bounds().is_some() {
-                ECDSA_SUITE.to_owned()
-            } else {
+            let suite = if issuer_suite.post_quantum() {
                 format!("urn:sparq:cryptosuite:{}", issuer_suite.name())
+            } else {
+                opening_profile.suite().to_owned()
             };
             if requirements.source_evidence() != SourceEvidence::IssuerAuthenticated
                 || !requirements
@@ -652,6 +667,7 @@ impl Request {
             SignatureMode::Hidden => Ok(Vec::new()),
             SignatureMode::Revealed => {
                 self.check_revealed_count(credentials.len())?;
+                crate::indexed::check_admission(&self.plan()?, credentials)?;
                 crate::credential::distinct_credentials(credentials)?;
                 crate::statement::RevealedSignature::collect(credentials, &self.issuer_policy)
             }
@@ -679,7 +695,8 @@ impl Request {
             .envelope_policy
             .as_ref()
             .ok_or_else(|| Error::Invalid("issuer policy".into()))?;
-        crate::statement::RevealedInputs::verify(
+        crate::statement::RevealedInputs::verify_for_profile(
+            self.opening_profile,
             signatures,
             &self.issuer_policy,
             &policy.trust_members,
@@ -731,7 +748,7 @@ impl Request {
                 // No active slot can use this root: revealed_count is bound to zero.
                 envelope_policy::derive_with_root(input, crate::statement::number(1), 0)?.into()
             } else {
-                envelope_policy::derive(input)?.into()
+                envelope_policy::derive_for(input, self.opening_profile)?.into()
             }
         } else {
             self.envelope
@@ -818,7 +835,11 @@ fn canonical_request(request: &Request, plan: &Plan) -> Result<String, Error> {
     );
     triple("_:r", &format!("{VCQ}query"), literal(stored.query()));
     triple("_:r", &format!("{VCQ}proofMethod"), "_:m".into());
-    triple("_:m", &format!("{VCQ}method"), format!("<{METHOD}>"));
+    triple(
+        "_:m",
+        &format!("{VCQ}method"),
+        format!("<{}>", method(plan.opening_profile())),
+    );
     triple("_:m", &format!("{VCQ}verificationKey"), bytes(&request.key));
     // The local structural encoding is an explicitly named method parameter,
     // never substituted for the request's RDF canonicalization.
@@ -831,7 +852,10 @@ fn canonical_request(request: &Request, plan: &Plan) -> Result<String, Error> {
         "storedRequestEncoding":sparq_query_protocol::LOCAL_ENCODING_PROFILE,
         "storedRequest":URL_SAFE_NO_PAD.encode(sparq_query_protocol::encode_stored_request(stored)),
     });
-    if let Some(bytes) = plan.opening_profile().ecdsa_bounds() {
+    if let OpeningProfile::Indexed { run, .. } = plan.opening_profile() {
+        parameters["bounds"]["openedRun"] = serde_json::json!(run);
+        parameters["suite"] = serde_json::json!(INDEXED_SUITE);
+    } else if let Some(bytes) = plan.opening_profile().ecdsa_bounds() {
         parameters["bounds"]["documentBytes"] = serde_json::json!(bytes.document_bytes);
         parameters["bounds"]["configBytes"] = serde_json::json!(bytes.config_bytes);
     }

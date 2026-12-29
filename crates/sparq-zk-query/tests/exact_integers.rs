@@ -686,3 +686,38 @@ fn unordered_families_have_no_order_and_double_spelling_follows_the_engine() {
         ("STR({x})", "1E10^double", "0", Engine),
     ]);
 }
+
+/// The circuit reads at most 512 digits of a number. A computed string reaches
+/// that limit through a cast or a new datatype, whatever the later use.
+#[test]
+fn a_longer_number_in_a_computed_string_is_refused() {
+    let rdf = "<urn:s> <urn:p> \"1\" .\n";
+    for operation in [
+        "STRDT(?z, xsd:double)",
+        "STRDT(?z, xsd:decimal)",
+        "xsd:boolean(?z)",
+        "xsd:string(?z)",
+        "xsd:double(?z)",
+    ] {
+        for (zeros, refused) in [(511, false), (512, true)] {
+            let query = format!(
+                "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT ?r {{ ?s <urn:p> ?x \
+                 BIND(CONCAT(?x, \".{}\") AS ?z) BIND({operation} AS ?r) }}",
+                "0".repeat(zeros)
+            );
+            match run(&query, rdf) {
+                Ok(_) => assert!(!refused, "{operation}"),
+                Err(e) => {
+                    assert_eq!(e, Error::Capacity("digits of a number".into()));
+                    assert!(refused, "{operation}");
+                }
+            }
+        }
+    }
+    // Text that stays text has no such limit.
+    let text = format!(
+        "SELECT ?z {{ ?s <urn:p> ?x BIND(CONCAT(?x, \".{}\") AS ?z) }}",
+        "0".repeat(512)
+    );
+    run(&text, rdf).unwrap();
+}

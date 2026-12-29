@@ -242,9 +242,11 @@ fn malformed_cells_and_graphs_are_refused() {
 #[test]
 fn cross_credential_join_and_decimal_range_preserve_exact_rows() {
     let mut data = fixture();
-    data.push(CredentialCells {
-        quads: vec![quad(&iri("urn:a"), &iri("urn:q"), &iri("urn:group"))],
-    });
+    data.push(CredentialCells::supplied(vec![quad(
+        &iri("urn:a"),
+        &iri("urn:q"),
+        &iri("urn:group"),
+    )]));
     let p = lower("SELECT ?s WHERE {?s <urn:p> ?x . ?s <urn:q> ?y}", BOUNDS).unwrap();
     match evaluate(&p, &data, &FixtureEncoder).unwrap().result {
         ResultValue::Select { rows, .. } => assert_eq!(
@@ -287,14 +289,12 @@ fn released_blank_nodes_have_result_local_labels() {
     let mut data = vec![];
     for scope in [1, 2] {
         blank.scope = scope;
-        data.push(CredentialCells {
-            quads: vec![[
-                blank,
-                FixtureEncoder.encode(&iri("urn:p")).unwrap(),
-                FixtureEncoder.encode(&integer(1)).unwrap(),
-                Cell::default(),
-            ]],
-        });
+        data.push(CredentialCells::supplied(vec![[
+            blank,
+            FixtureEncoder.encode(&iri("urn:p")).unwrap(),
+            FixtureEncoder.encode(&integer(1)).unwrap(),
+            Cell::default(),
+        ]]));
     }
     let p = lower("SELECT ?s WHERE {?s <urn:p> ?x}", BOUNDS).unwrap();
     let trace = evaluate(&p, &data, &FixtureEncoder).unwrap();
@@ -468,7 +468,7 @@ fn plain_string_identity_ignores_unused_key_classes() {
         cells[2] = SuiteEncoder.encode(&term).unwrap();
         cells[2].key_class = class;
         cells[2].key = [0; 32];
-        let data = [CredentialCells { quads: vec![cells] }];
+        let data = [CredentialCells::supplied(vec![cells])];
         assert_eq!(
             evaluate_with_vocabulary(&plan, &data, &SuiteEncoder, vec![term.clone()])
                 .unwrap()
@@ -493,7 +493,7 @@ fn plain_string_equality_class_is_derived_from_its_datatype() {
     assert_eq!(
         evaluate_with_vocabulary(
             &plan,
-            &[CredentialCells { quads: vec![cells] }],
+            &[CredentialCells::supplied(vec![cells])],
             &SuiteEncoder,
             vec![term]
         )

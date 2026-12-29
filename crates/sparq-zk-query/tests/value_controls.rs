@@ -286,6 +286,37 @@ fn an_optional_condition_compares_by_the_operator_table() {
     );
     let y = text("y");
     program.separates(&[&typed("1", "integer"), &y], &[&typed("x", "integer"), &y]);
+    // The left side of the OPTIONAL holds a string without a value.
+    let query = |x: &str| {
+        Program::new(&format!(
+            "SELECT ?x ?y {{ VALUES ?x {{ \"{x}\" }} OPTIONAL {{ ?s <urn:p> ?y FILTER(?x != \"b\") }} }}"
+        ))
+    };
+    let cases = [("a", "a", true), (r"a\uFFFE", "a\u{fffe}", false)].map(|(name, x, kept)| {
+        let program = query(name);
+        let (credential, trace) = program.trace(&[&y]);
+        let ResultValue::Select { rows, .. } = &trace.result else {
+            panic!("SELECT program")
+        };
+        assert_eq!((rows.len(), rows[0][1].bound), (1, kept), "{name}");
+        let input = program.input(&credential, &trace);
+        program.prover.execute(&input, "honest").unwrap();
+        (
+            program,
+            credential,
+            trace,
+            SuiteEncoder.encode(&text(x)).unwrap(),
+        )
+    });
+    // Neither program accepts the row of the other one.
+    for (own, other) in [(0, 1), (1, 0)] {
+        let (program, credential, _, x) = &cases[own];
+        let (_, _, trace, from) = &cases[other];
+        let mut trace = trace.clone();
+        replace(&mut trace, *from, *x);
+        let altered = program.input(credential, &trace);
+        assert_execution_refused(&program.prover, &altered, "altered", "");
+    }
     support::complete(gate);
 }
 

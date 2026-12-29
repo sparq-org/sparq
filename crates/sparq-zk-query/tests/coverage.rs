@@ -379,12 +379,9 @@ fn assert_noir_reference(reference: &str, rejection: bool) {
     assert!(function
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'_'));
-    let source = std::fs::read_to_string(
-        root()
-            .join("zk/noir-query/core/src")
-            .join(format!("{module}.nr")),
-    )
-    .expect("referenced Noir module");
+    let directory = root().join("zk/noir-query/core/src");
+    let source = std::fs::read_to_string(directory.join(format!("{module}.nr")))
+        .expect("referenced Noir module");
     let declaration = format!("fn {function}(");
     let preceding = source
         .split_once(&declaration)

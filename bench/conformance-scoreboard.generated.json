@@ -1,5 +1,5 @@
 {
-  "description": "Machine-readable derivation of the central conformance registry (crates/sparq-conformance/src/scoreboard.rs scoreboard::SUITES): every conformance suite sparq ratchets, with its ratchet floor (may only RISE), floor basis, CI job, and runner command. Rows with is_extension=true are HONESTLY sparq-extension ratchets, NOT standards-conformance claims — their floors are in a different unit (assertions, not spec pass-counts) and are NEVER summed into totals.conformance_floor_total. Committed as bench/conformance-scoreboard.generated.json and drift-guarded: tests/scoreboard_export.rs regenerates and byte-compares, so this mirror cannot silently drift from the Rust source of truth.",
+  "description": "Machine-readable derivation of the central conformance registry (crates/sparq-conformance/src/scoreboard.rs scoreboard::SUITES): every conformance suite sparq ratchets, with its ratchet floor (may only RISE), floor basis, CI job, and runner command. Count suites and sum ratchet_floor only where is_extension=false for standards conformance. Extension assertions have different units. Committed as bench/conformance-scoreboard.generated.json and drift-guarded: tests/scoreboard_export.rs regenerates and byte-compares, so this mirror cannot silently drift from the Rust source of truth.",
   "schema": "sparq.conformance-scoreboard/v1",
   "suites": [
     {
@@ -390,6 +390,51 @@
         "crate": "sparq-solid",
         "kind": "crate-test",
         "target": "conformance_acp"
+      }
+    },
+    {
+      "ci_job": "solid-conformance",
+      "command": "cargo test -p sparq-solid --test conformance_solid_specification_tests",
+      "family": "Solid WAC",
+      "floor_basis": "case",
+      "is_extension": false,
+      "label": "Solid WAC upstream tests",
+      "note": "access decisions under the requests of the upstream Solid WAC suites; not an HTTP conformance run",
+      "ratchet_floor": 631,
+      "runner": {
+        "crate": "sparq-solid",
+        "kind": "crate-test",
+        "target": "conformance_solid_specification_tests"
+      }
+    },
+    {
+      "ci_job": "solid-conformance",
+      "command": "cargo test -p sparq-solid --test conformance_solid_specification_tests",
+      "family": "Solid ACP",
+      "floor_basis": "case",
+      "is_extension": false,
+      "label": "Solid WAC upstream tests, as ACP",
+      "note": "the same requests against the ACRs the upstream harness writes for an ACP server",
+      "ratchet_floor": 607,
+      "runner": {
+        "crate": "sparq-solid",
+        "kind": "crate-test",
+        "target": "conformance_solid_specification_tests"
+      }
+    },
+    {
+      "ci_job": "solid-conformance",
+      "command": "cargo test -p sparq-solid --test conformance_solid_acp",
+      "family": "Solid ACP",
+      "floor_basis": "case",
+      "is_extension": false,
+      "label": "Solid ACP upstream examples",
+      "note": "the reference implementation's unit tests and the ACP draft's examples",
+      "ratchet_floor": 126,
+      "runner": {
+        "crate": "sparq-solid",
+        "kind": "crate-test",
+        "target": "conformance_solid_acp"
       }
     },
     {
@@ -878,11 +923,5 @@
       }
     }
   ],
-  "title": "sparq conformance scoreboard",
-  "totals": {
-    "conformance_floor_total": 8084,
-    "conformance_suites": 46,
-    "extension_assertion_total": 20009,
-    "extension_suites": 11
-  }
+  "title": "sparq conformance scoreboard"
 }

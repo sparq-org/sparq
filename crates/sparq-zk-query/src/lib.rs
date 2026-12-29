@@ -17,6 +17,7 @@ pub mod driver;
 pub mod ecdsa;
 pub mod envelope_policy;
 mod float_output;
+mod indexed;
 pub mod interp;
 pub mod interp_closed_group;
 mod interp_closed_join;

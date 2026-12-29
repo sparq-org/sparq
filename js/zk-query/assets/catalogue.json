@@ -723,6 +723,52 @@
           "rowsPerTable": 4
         }
       }
+    },
+    {
+      "planHash": "18f36439649fcce4e7a8505c1f61a9a89cb8d4f0cd7416ffdd5c69fee836563e",
+      "packageName": "query_18f36439649fcce4e7a8505c1f61a9a89cb8d4f0cd7416ffdd5c69fee836563e",
+      "acir": "18f36439649fcce4e7a8505c1f61a9a89cb8d4f0cd7416ffdd5c69fee836563e.json",
+      "vk": "18f36439649fcce4e7a8505c1f61a9a89cb8d4f0cd7416ffdd5c69fee836563e.vk.hex",
+      "acirSha256": "0d586202d44ba0ce20499e12364eb9350b660752e82c3adc29c4d6e701658ddb",
+      "vkSha256": "aa9af719d8d4293a49d21973ffb661378feff5560292dd69a4d0b96c2d22ffbd",
+      "buildInputSha256": "565da2774f0a74f8bfdc37dd2d9848474372ac523c8dab82428e39110938e37c",
+      "wasmProving": false,
+      "example": {
+        "name": "indexed-presence",
+        "query": "ASK {?s <urn:p> ?o}",
+        "bounds": {
+          "credentials": 1,
+          "quadsPerCredential": 8,
+          "rowsPerTable": 2
+        },
+        "envelope": {
+          "openingProfile": "indexed-presence",
+          "openedRun": 1
+        }
+      }
+    },
+    {
+      "planHash": "3686cd0a7a0131f0aa8cd257c3164a04623d5e2cb28c2925820d938ae9dce2b1",
+      "packageName": "query_3686cd0a7a0131f0aa8cd257c3164a04623d5e2cb28c2925820d938ae9dce2b1",
+      "acir": "3686cd0a7a0131f0aa8cd257c3164a04623d5e2cb28c2925820d938ae9dce2b1.json",
+      "vk": "3686cd0a7a0131f0aa8cd257c3164a04623d5e2cb28c2925820d938ae9dce2b1.vk.hex",
+      "acirSha256": "492e9acfeffb0bcac64eab464860de40d2f08f21fbee949569df0b488fecf594",
+      "vkSha256": "cb9c8b3064db0d0282509733b4ae8f9f9c20a3dfd3561c3a74c2a944087d52eb",
+      "buildInputSha256": "7ae9bd23c71c5588f19cd38d803519a68ad3a9311866f3762781f831cb45f20a",
+      "wasmProving": false,
+      "example": {
+        "name": "indexed-range",
+        "query": "ASK {?s <urn:p> ?o}",
+        "bounds": {
+          "credentials": 1,
+          "quadsPerCredential": 8,
+          "rowsPerTable": 2
+        },
+        "envelope": {
+          "openingProfile": "indexed",
+          "openedRun": 1
+        }
+      }
     }
   ],
   "sourceBundleSha256": "a51f03cccd4cf109c66670a585c312d285b7b0db585976a096f407c25c532114",

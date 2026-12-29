@@ -75,8 +75,7 @@ fi
 
 # Strip line comments so the explanatory '// DO NOT re-add browserName: "wry"' note is not a hit,
 # then look for an ACTIVE `browserName:` capability assignment.
-if grep -vE '^\s*//' "$HARNESS" | grep -qE 'browserName\s*:\s*["'\'']'; then
-  OFFENDING="$(grep -nvE '^\s*//' "$HARNESS" | grep -E 'browserName\s*:\s*["'\'']' | head -1)"
+if OFFENDING="$(grep -nvE '^\s*//' "$HARNESS" | grep -E 'browserName\s*:\s*["'\'']' | sed -n '1p')"; then
   error "REGRESSION (bead sq-t6492 / issue #1740): gui/e2e/run-e2e.mjs sets a hard-coded browserName \
 capability — this reinstates the WebKitGTK 'Failed to match capabilities' failure (WebKit rejects a \
 supplied browserName that != the driver's 'MiniBrowser'). OMIT browserName from the capabilities. \
@@ -91,7 +90,7 @@ echo "  regression guard : PASS — run-e2e.mjs does not hard-code a browserName
 WEBKIT_APT_FULL="$(dpkg-query -W -f='${Version}' webkitgtk-webdriver 2>/dev/null \
   || dpkg-query -W -f='${Version}' webkit2gtk-driver 2>/dev/null || echo "")"
 WEBKIT_VER="$(printf '%s' "$WEBKIT_APT_FULL" | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+' || echo "")"
-WKWD_BANNER="$(WebKitWebDriver --version 2>&1 | head -1 || echo "unknown")"
+WKWD_BANNER="$(WebKitWebDriver --version 2>&1 | sed -n '1p' || echo "unknown")"
 
 if [ -z "$TAURI_DRIVER_VERSION" ]; then
   TAURI_DRIVER_VERSION="$(tauri-driver --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || echo "")"

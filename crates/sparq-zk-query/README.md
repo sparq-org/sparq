@@ -7,6 +7,7 @@ Research grade, externally unaudited, unpublished and opt-in. The default compil
 Public bounds select the smallest fitting credential, quad and table buckets. The key reveals capacities and query structure. Private counts cannot change buckets. Overflow stops proof preparation.
 Separate public quad limits select the ordered credential-slot buckets. The largest bounds allow four credentials, 256 quads per credential and 64 result rows. A direct scan feeding a private sort, GROUP_CONCAT or keyed GROUP BY reserves the complete public dataset capacity even with smaller explicit table buckets.
 `OpeningProfile` selects compact `Solid` bounds, `LongObjects` for holder Multikey lexicals, `Extended` for larger resource identifiers or `Wide` for 256-byte IRIs (including datatypes), 256-byte objects and 128-byte language tags. The plan hash binds these limits and envelope consumers.
+[Indexed openings](../../skills/zk-query-proofs/SKILL.md) use `OpeningProfile::Indexed { run, presence }` and the provisional `request::INDEXED_METHOD`. `Plan::opens_scans_by_index` reports whether the plan uses paths or sorted ranges. Other eligible plans open the whole credential.
 The compiler follows each [derived term](../../skills/zk-query-proofs/references/noir-expressions.md) through joins and projections and rejects widths above 8192 bytes per component. SUM and AVG promote to float or double only for a float or double member and add in canonical table order. An unbound operand, an expression error or a bound nonnumeric member leaves the total unbound. SUM over no rows is zero, and AVG is zero when no row has a value. For equal values, MIN keeps the first term and MAX the last in canonical input order.
 Constants are public parameters. The plan hash binds wiring, schemas, bounds and buckets, envelope consumers, checks, generation mode, constant classes and specialized RDF terms.
 Case and floating-point plans bind digests of Unicode mappings and rounding scales generated with the pinned Rust toolchain. Upgrades can change plan hashes. Rebuild the host and catalogue together.
@@ -32,6 +33,7 @@ Invalid literals and language-tagged strings have no effective boolean value.
 
 Present one suite in holder order. Each default graph needs one VerifiableCredential root with one issuer IRI and at least one `cred:credentialSubject`. Omit `vcq:verifiedIssuer` throughout.
 Both modes reject equal issuer and content pairs (`Error::DuplicateCredential`), even with fresh Merkle salts or ECDSA proof times. Revealed ECDSA exposes the document hash. Merkle content digests stay private.
+Indexed profiles require the canonical envelope. Presence and range scans admit one credential per issuer and enforce `run` per scan and credential. Full indexed openings apply the shared issuer and content check.
 The default graph merges claims. `GRAPH ?g` ranges over request-scoped credential graphs and the reserved `<https://w3id.org/sparq/vcq#verifiedIssuers>` graph of issuer assertions.
 
 EXISTS and NOT EXISTS carry captures through projection and OPTIONAL into nested tests. The planner refuses observable unordered slices and SAMPLE/MIN/MAX captures. A join can use a group key while returning an unrelated MAX. COUNT and unrelated OPTIONAL labels with LIMIT 1 remain available.
@@ -42,8 +44,7 @@ Nonempty negated property sets deduplicate endpoint pairs per direction and foll
 Private step scans cover the dataset by default, including disconnected edges. The reachability table must still fit even when the released answer is smaller.
 See the [property path profile](../../skills/zk-query-proofs/references/query-method-contracts.md#property-paths) for capacity and composition limits.
 
-Status paths carry actual bit-tree depth; active paths constrain unused siblings to zero. Admission checks
-path length before bounded padding. The public accepted-snapshot set depth is separate.
+Status paths carry actual bit-tree depth; active paths constrain unused siblings to zero. Admission checks path length before bounded padding. The public accepted-snapshot set depth is separate.
 
 ## 🚀 Host contracts
 

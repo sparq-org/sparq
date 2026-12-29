@@ -612,7 +612,7 @@ pub(crate) fn call(op: TermOp, args: &[&Term]) -> Result<Option<Term>, Error> {
     Ok(if op.number() {
         crate::numeric::evaluate(op, input, extra.first().copied())?
     } else if op.text_pair() {
-        pair(op, input, extra[0])
+        pair(op, input, extra[0])?
     } else if op == TermOp::SubStr {
         substring(input, slice(extra))
     } else if op == TermOp::MakeIri {
@@ -783,7 +783,15 @@ fn substring(input: &Term, range: Option<(u32, u32)>) -> Option<Term> {
     Some(tagged(&result, a.language()))
 }
 
-fn pair(op: TermOp, left: &Term, right: &Term) -> Option<Term> {
+fn pair(op: TermOp, left: &Term, right: &Term) -> Result<Option<Term>, Error> {
+    if let (TermOp::StrDt, Some(text), Term::NamedNode(dt)) = (op, text_literal(left), right) {
+        // The circuit reads the new literal for its comparison key.
+        crate::numeric::check_digits(text.value(), dt.as_str())?;
+    }
+    Ok(joined(op, left, right))
+}
+
+fn joined(op: TermOp, left: &Term, right: &Term) -> Option<Term> {
     let a = text_literal(left)?;
     if op == TermOp::StrDt {
         let Term::NamedNode(dt) = right else {

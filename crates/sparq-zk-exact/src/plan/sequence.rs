@@ -70,6 +70,15 @@ impl Node {
         }
     }
 
+    // Bounds and tie coverage must follow exactly the same direct copies.
+    pub(super) fn same_order_operand(&self, key: Var, v: Var) -> bool {
+        key == v
+            || self.scan_source(key).is_some_and(|(_, origin)| {
+                self.scan_source(v)
+                    .is_some_and(|(_, source)| origin == source)
+            })
+    }
+
     // An inherited rank still refers to its old operand if a subquery
     // hides the key and a later BIND reuses its name.
     pub(super) fn projects_order_key(&self, v: Var) -> bool {
@@ -78,12 +87,7 @@ impl Node {
                 let Expr::Term(Atom::Var(k)) = e else {
                     return false;
                 };
-                *k == v
-                    || input.scan_source(*k).is_some_and(|(_, key)| {
-                        input
-                            .scan_source(v)
-                            .is_some_and(|(_, source)| key == source)
-                    })
+                input.same_order_operand(*k, v)
             }),
             Op::Extend(k, _, a) => *k != v && a.projects_order_key(v),
             Op::Project(a) => self.schema.contains(&v) && a.projects_order_key(v),
