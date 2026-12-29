@@ -34,11 +34,12 @@ Both are on by default. A user that needs one platform turns the default off.
 - NitroTPM documents have other measurements and aren't tested yet.
 - Not externally audited.
 
-## 🧪 Tests
+## 📚 Learn more
 
-`cargo test -p sparq-attest`. The tests sign with their own certificate authority and RSA keys.
+`cargo test -p sparq-attest` runs the tests. They sign with their own certificate authority and RSA keys.
 `tests/support` is also compiled by the tests in `proof-methods`, so format it with this crate's edition.
+The [record on running in confidential machines](../../research/lws-confidential-computing.md) says who uses the crate and why.
 
-## 📄 License
+## License
 
-MIT OR Apache-2.0.
+MIT OR Apache-2.0, like the workspace.
