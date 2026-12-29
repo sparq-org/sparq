@@ -1,30 +1,9 @@
-//! L2 — syntactic OWL 2 EL / QL / RL profile-membership checker.
+//! L2 routes the small ALCH model to the fragment reasoners in `check.rs`.
 //!
-//! 🤖 SPARQ agent. Bead sq-pbz04.4.2. Implements a purely SYNTACTIC
-//! grammar walk over a [`crate::model::Ontology`] — terminating by construction, no
-//! semantic reasoning — to decide membership in the three principal tractable OWL 2
-//! profiles per the W3C OWL 2 Profiles specification:
-//! `<https://www.w3.org/TR/owl2-profiles/>`.
-//!
-//! # Design
-//! Each profile is checked by its own linear scan over the axiom list (up to three
-//! independent passes — `check_el`/`check_ql`/`check_rl`): each axiom is routed to that
-//! profile's grammar predicate, which recursively validates the class-expression tree.
-//! Termination is
-//! guaranteed by the structural finiteness of [`crate::model::ClassExpression`]; no
-//! memoization or cycle guard is needed (L1 extraction already rejects cyclic
-//! class-expression encodings). The checker returns `Membership::NotIn` on the FIRST
-//! violation — not a full list — so callers get a fast "is this ontology in EL/QL/RL?"
-//! decision without scanning the whole axiom set.
-//!
-//! # Honest scope (L1 ALCH fragment)
-//! The L1 extractor admits only a subset of OWL 2 syntax; the profile checker inherits
-//! this scope. Constructs outside L1 (cardinality restrictions, data properties, nominal
-//! classes, inverse properties) cause L1 extraction to fail before this code runs, so
-//! those ontologies yield `Membership::Unknown` from [`profiles_from_extraction`] rather
-//! than `Membership::NotIn`. Within the admitted ALCH fragment the grammar rules are
-//! implemented per the W3C OWL 2 Profiles specification (2012-12-11). This covers a
-//! narrow slice of the full 414-case `ProfileIdentificationTest` conformance suite.
+//! [`profiles`] checks only the expression and axiom grammars and stops at the
+//! first violation per profile. A routing match leaves the OWL 2 DL prerequisites
+//! unchecked. Use [`crate::owl2dl::check_profiles`] for the full profile check,
+//! including DL violations, global restrictions and incomplete checks.
 //!
 //! # References
 //! - OWL 2 EL §2: `<https://www.w3.org/TR/owl2-profiles/#OWL_2_EL>`

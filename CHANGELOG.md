@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **OWL 2 EL, QL and RL membership** on the full structural model in `sparq-reason-dl`.
+  `owl2dl::check_profiles` combines the OWL 2 DL report with the profile grammars and
+  EL property chain restrictions. It reports violations with source triple indices,
+  including the first missing range per chain. Profiles share bounded messages and
+  group repeated findings per axiom. Exhausting the EL range budget leaves membership
+  undecided unless a violation is known. The RDF mapping accepts OWL 1 data range
+  enumerations and distinguishes ontology property targets from ontology headers.
+  Both W3C profile tag directions use this check.
+  ALCH reasoner routing is unchanged.
 - **Indexed GeoSPARQL joins** use an installed spatial provider for common-point
   relations and bounded metric distances between disconnected groups. The provider
   bounds its tree walk by the target layer size. If the provider declines after
