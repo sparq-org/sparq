@@ -3,26 +3,24 @@
 //!
 //! ## The gap this closes
 //!
-//! The lean wasm JSON-LD ingest path ([`Store::load`] with `"jsonld"`, sq-dvyi) drives
-//! `oxjsonld` with **no** `LoadDocumentCallback`. A document whose `@context` is a URL
-//! rather than an inline object — which is how essentially every real Verifiable
-//! Credential is written (`"@context": "https://www.w3.org/2018/credentials/v1"`) —
-//! therefore fails to parse with `No LoadDocumentCallback has been set to load remote
-//! contexts`. That is what the site's VC import surface hit (sq-3p0z / PR #1091) and
-//! worked around with an inline-`@context` sample plus an import-as-Turtle path.
+//! The wasm JSON-LD ingest path ([`Store::load`] with `"jsonld"`, sq-dvyi) loads no remote
+//! documents. A document whose `@context` is a URL rather than an inline object — which is
+//! how essentially every real Verifiable Credential is written
+//! (`"@context": "https://www.w3.org/2018/credentials/v1"`) — therefore fails to load. That
+//! is what the site's VC import surface hit (sq-3p0z / PR #1091) and worked around with an
+//! inline-`@context` sample plus an import-as-Turtle path.
 //!
 //! ## What this module does — and, precisely, what it does not
 //!
-//! It installs a `LoadDocumentCallback` backed by a **caller-supplied map** of
+//! It installs a `DocumentLoader` backed by a **caller-supplied map** of
 //! `contextUrl -> contextDocumentText`. Resolution is **fail-closed**: a URL the caller
 //! did not supply is refused with an error naming that URL. The supplied map *is* the
 //! allowlist, so enabling this feature grants the wasm module **no ambient network** —
 //! it never opens a socket, and the bundle links no HTTP/fetch code. This matches the
 //! deny-by-default posture `sparq_jsonld::NoopLoader` documents for the native pipeline.
 //!
-//! **The fetching stays in JS, and that is a constraint, not a preference.** `oxjsonld`'s
-//! `LoadDocumentCallback` is a *synchronous* `Fn(&str, &_) -> Result<JsonLdRemoteDocument, _>`
-//! (`oxjsonld::SliceJsonLdParser::with_load_document_callback`). The browser's `fetch` is
+//! **The fetching stays in JS, and that is a constraint, not a preference.**
+//! [`DocumentLoader::load_document`] is *synchronous*. The browser's `fetch` is
 //! async and cannot be awaited from inside a synchronous Rust callback running on the wasm
 //! stack, so a "fetch-backed loader" cannot live on this side of the boundary at all
 //! (short of synchronous `XMLHttpRequest`, which blocks the main thread and is deprecated).
@@ -37,40 +35,12 @@
 
 use std::collections::HashMap;
 
-use oxjsonld::{JsonLdParser, JsonLdRemoteDocument};
-
-use sparq_core::dict::{Dict, Id};
 use sparq_core::Graph;
+use sparq_jsonld::{DocumentLoader, JsonLdError, JsonLdErrorCode, RemoteDocument};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
 use crate::Store;
-
-/// Bound what `oxjsonld` can be made to do before it parses anything: the recursion (nesting and
-/// term-definition chains) of each of the document and the supplied contexts, on its own and all
-/// together, since remote contexts are processed inside the context that names them, and the memory
-/// and work that they take together. Returns the size of them all.
-fn check_untrusted(text: &str, contexts: &HashMap<String, String>) -> Result<usize, String> {
-    use sparq_jsonld::untrusted::{check_untrusted_jsonld, check_untrusted_jsonld_with_contexts};
-    let mut total = 0;
-    let mut remote = Vec::with_capacity(contexts.len());
-    for (url, document) in contexts {
-        total += check_untrusted_jsonld(document.as_bytes())
-            .map_err(|e| format!("remote @context <{url}> is refused: {e}"))?
-            .total();
-        remote.push((url.as_str(), document.as_bytes()));
-    }
-    total += check_untrusted_jsonld_with_contexts(text.as_bytes(), 0, &remote)
-        .map_err(|e| format!("invalid JSON-LD: {e}"))?
-        .total();
-    let budget = 2 * sparq_jsonld::json::MAX_UNTRUSTED_NESTING;
-    if total > budget {
-        return Err(format!(
-            "the document and its supplied contexts together nest or chain term definitions more than {budget} deep"
-        ));
-    }
-    Ok(remote.iter().fold(text.len(), |sum, (_, document)| sum + document.len()))
-}
 
 /// Turns the JS `contexts` argument — an ordered `[[url, documentText], …]` array, the same
 /// pair-array shape `Store::serialize`'s `prefixes` argument uses — into the lookup map the
@@ -100,13 +70,29 @@ fn contexts_from_pairs(contexts: &js_sys::Array) -> Result<HashMap<String, Strin
     Ok(map)
 }
 
+/// The supplied map IS the allowlist: an unknown URL is an error that names it, so the caller
+/// knows exactly which context it still has to fetch and pass in.
+struct Supplied(HashMap<String, String>);
+
+impl DocumentLoader for Supplied {
+    fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError> {
+        match self.0.get(url) {
+            Some(document) => Ok(RemoteDocument::new(document.as_str(), url)),
+            None => Err(JsonLdError::with_detail(
+                JsonLdErrorCode::LoadingRemoteContextFailed,
+                format!(
+                    "remote @context <{url}> was not supplied to loadJsonLdWithContexts (no network is available to the wasm module; fetch it in JS and pass it in the `contexts` array)"
+                ),
+            )),
+        }
+    }
+}
+
 /// Parses `text` as JSON-LD, resolving remote `@context` references from `contexts` only.
 ///
-/// The pure, natively-testable core of [`Store::load_jsonld_with_contexts`]: it interns
-/// straight into a [`Dict`] + triple vector and hands them to [`Graph::from_parts`], which
-/// is the same shape `sparq_core::Graph::parse_to_triples` builds for the no-callback
-/// JSON-LD arm. Named graphs (a JSON-LD `@graph` with an outer `@id`) are **folded into the
-/// default graph**, matching [`Store::load`].
+/// The pure, natively-testable core of [`Store::load_jsonld_with_contexts`]. Named graphs (a
+/// JSON-LD `@graph` with an outer `@id`) are **folded into the default graph**, matching
+/// [`Store::load`].
 ///
 /// A referenced context URL absent from `contexts` makes the parse fail with a message
 /// naming that URL — the fail-closed allowlist behaviour, never a silent partial parse.
@@ -114,43 +100,7 @@ pub(crate) fn parse_jsonld_with_contexts(
     text: &str,
     contexts: HashMap<String, String>,
 ) -> Result<Graph, String> {
-    let mut dict = Dict::new();
-    let mut triples: Vec<[Id; 3]> = Vec::new();
-
-    // `oxjsonld` recurses per nesting level and per term-definition link, so bound the document
-    // and every context (which the host fetched from a URL the document named) first.
-    let length = check_untrusted(text, &contexts)?;
-    let parser = JsonLdParser::new()
-        .for_slice(text.as_bytes())
-        .with_load_document_callback(move |url, _options| {
-            match contexts.get(url) {
-                Some(document) => Ok(JsonLdRemoteDocument {
-                    document: document.as_bytes().to_vec(),
-                    document_url: url.to_string(),
-                }),
-                // Fail-closed: the supplied map IS the allowlist. Name the URL so the
-                // caller knows exactly which context it still has to fetch and pass in.
-                None => Err(format!(
-                    "remote @context <{}> was not supplied to loadJsonLdWithContexts (no network is available to the wasm module; fetch it in JS and pass it in the `contexts` array)",
-                    url
-                )
-                .into()),
-            }
-        });
-
-    for quad in sparq_jsonld::untrusted::limited(length, parser) {
-        let quad = quad?;
-        let subject = match &quad.subject {
-            oxrdf::NamedOrBlankNode::NamedNode(n) => oxrdf::Term::NamedNode(n.clone()),
-            oxrdf::NamedOrBlankNode::BlankNode(b) => oxrdf::Term::BlankNode(b.clone()),
-        };
-        let s = dict.intern(&subject);
-        let p = dict.intern(&oxrdf::Term::NamedNode(quad.predicate.clone()));
-        let o = dict.intern(&quad.object);
-        triples.push([s, p, o]);
-    }
-
-    Ok(Graph::from_parts(dict, triples))
+    Graph::load_jsonld_with_loader(text, None, &Supplied(contexts))
 }
 
 #[wasm_bindgen]
@@ -173,7 +123,7 @@ impl Store {
     /// carry is an `Err` (`JsError`) naming that URL — the module has no network, so it
     /// cannot and does not go and get it. The supplied map is the whole allowlist.
     /// Consequently this method never performs I/O; it is the *parse* half of a
-    /// fetch-then-parse split forced by `oxjsonld`'s synchronous `LoadDocumentCallback`
+    /// fetch-then-parse split forced by a synchronous `DocumentLoader`
     /// (see the module docs). A malformed `contexts` element (not a 2-string array) also
     /// throws rather than being skipped.
     ///
@@ -304,11 +254,11 @@ mod tests {
     }
 
     /// A nested/second-level remote context (a supplied context that itself references
-    /// another by URL) resolves through the SAME callback — the recursion is oxjsonld's,
-    /// which is precisely why this routes through its `LoadDocumentCallback` rather than
+    /// another by URL) resolves through the SAME loader — the recursion is the
+    /// processor's, which is precisely why this routes through a `DocumentLoader` rather than
     /// rewriting the document's `@context` before parsing.
     #[test]
-    fn nested_remote_context_resolves_through_the_same_callback() {
+    fn nested_remote_context_resolves_through_the_same_loader() {
         let outer = r#"{"@context": ["https://example.org/inner.jsonld", {"nick": "http://schema.org/alternateName"}]}"#;
         let doc = r#"{
           "@context": "https://example.org/outer.jsonld",
@@ -326,8 +276,8 @@ mod tests {
         assert_eq!(g.len(), 2, "both the inner- and outer-defined terms resolved");
     }
 
-    /// Over-deep input is an `Err`, never a stack overflow: the parser recurses per nesting
-    /// level, so the document and every context the host fetched for it are bounded first.
+    /// Over-deep input is an `Err`, never a stack overflow, in the document and in every context
+    /// that the host fetched for it.
     #[test]
     fn over_deep_document_or_context_is_err() {
         let deep = format!("{}1{}", r#"{"http://e.example/p":"#.repeat(1_000), "}".repeat(1_000));
@@ -355,15 +305,15 @@ mod tests {
         let Err(err) = parse_jsonld_with_contexts(&chain, HashMap::new()) else {
             panic!("a long term-definition chain must be refused");
         };
-        assert!(err.contains("chain"), "{}", err);
+        assert!(err.contains("too deeply"), "{}", err);
         let mut contexts = HashMap::new();
         contexts.insert(url.to_string(), chain);
         let Err(err) = parse_jsonld_with_contexts(doc, contexts) else {
             panic!("a long term-definition chain in a context must be refused");
         };
-        assert!(err.contains(url) && err.contains("chain"), "{}", err);
+        assert!(err.contains("too deeply"), "{}", err);
 
-        // Contexts that are each within the bound but add up past it are refused together.
+        // Contexts within the bound load, also several after one another.
         let mut contexts = HashMap::new();
         let links = sparq_jsonld::json::MAX_UNTRUSTED_NESTING - 10;
         for n in 0..3 {
@@ -373,10 +323,11 @@ mod tests {
                 format!("{{\"@context\":{{{terms}\"c{n}t{links}\":\"http://e.example/\"}}}}"),
             );
         }
-        let Err(err) = parse_jsonld_with_contexts(doc, contexts) else {
-            panic!("contexts adding up past the budget must be refused");
-        };
-        assert!(err.contains("together"), "{}", err);
+        let all = r#"{"@context": ["c0.jsonld", "c1.jsonld", "c2.jsonld"], "c0t0": 1, "c2t0": 2}"#
+            .replace("\"c0.", "\"https://example.org/c0.")
+            .replace("\"c1.", "\"https://example.org/c1.")
+            .replace("\"c2.", "\"https://example.org/c2.");
+        assert_eq!(parse_jsonld_with_contexts(&all, contexts).unwrap().len(), 2);
     }
 
     /// Malformed JSON is still an `Err` (the loader changes context resolution only, not

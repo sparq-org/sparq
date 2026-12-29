@@ -20,9 +20,10 @@ fuzz_target!(|data: &[u8]| {
     };
     let limits = ToRdfLimits {
         max_depth: 24,
-        max_context_work: 512,
+        max_context_work: 2048,
         max_bytes: 1 << 16,
         max_quads: 128,
+        max_memory: 1 << 22,
     };
     if let Ok(quads) = to_rdf_with_limits(&doc, &options, &NoopLoader, limits) {
         assert!(quads.len() <= limits.max_quads);

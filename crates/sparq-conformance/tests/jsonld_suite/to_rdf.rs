@@ -1,26 +1,19 @@
 //! sq-oy1f.40 — the W3C JSON-LD 1.1 `toRdf` lane runner (split out of the
 //! former monolithic `tests/jsonld_suite.rs`).
 //!
-//! JSON-LD 1.1 entries use native sparq-jsonld conversion, with canonical RDF
-//! dataset comparison, exact negative codes, and positive syntax acceptance.
-//! Legacy 1.0-only entries retain their previous sparq-core/oxjsonld path.
+//! Entries run through native sparq-jsonld conversion, with canonical RDF dataset
+//! comparison, exact negative codes, and positive syntax acceptance. Each entry must also
+//! load into a sparq-core Graph just as the processor converts it without options, so the
+//! count describes what sparq loads and not only a library call.
 
 use super::common::*;
+use oxrdf::dataset::CanonicalizationAlgorithm::Unstable;
+use sparq_core::Graph;
+use sparq_jsonld::{Json, JsonLdError, JsonLdErrorCode, JsonLdOptions, NoopLoader, ProcessingMode};
 use std::path::Path;
 
 /// Run the toRdf category. Returns the scoreboard.
 pub fn run_tordf(root: &Path) -> Score {
-    run(root, false)
-}
-
-/// Measure Graph ingest over the same manifest, separately from native API EARL.
-/// Unsupported options are not emulated: the shipping parser receives the input
-/// and base only. Negatives require rejection; Graph exposes no W3C error code.
-pub fn run_tordf_ingest(root: &Path) -> Score {
-    run(root, true)
-}
-
-fn run(root: &Path, ingest: bool) -> Score {
     let mut s = Score::default();
     let entries = match read_manifest(root, "toRdf") {
         Ok(e) => e,
@@ -31,106 +24,100 @@ fn run(root: &Path, ingest: bool) -> Score {
     };
     for e in &entries {
         // These legacy generalized-RDF fixtures have no oxrdf dataset representation.
-        if !ingest && e.requires.as_deref() == Some("GeneralizedRdf") {
+        if e.requires.as_deref() == Some("GeneralizedRdf") {
             s.skip();
             continue;
         }
-        let input_path = root.join(&e.input);
-        let text = match std::fs::read_to_string(&input_path) {
-            Ok(t) => t,
-            Err(why) => {
-                s.fail(&e.id, format!("read input: {why}"));
-                continue;
-            }
-        };
-        let base = doc_base(e);
-        // Keep the legacy compatibility lane; 1.1 uses the native document processor.
-        let parsed = if ingest
-            || e.spec_version.as_deref() == Some("json-ld-1.0")
-            || e.processing_mode.as_deref() == Some("json-ld-1.0")
-        {
-            parse_jsonld_dataset(&text, &base)
-        } else {
-            let options = match native_options(root, e) {
-                Ok(options) => options,
-                Err(why) => {
-                    s.fail(&e.id, why);
-                    continue;
-                }
-            };
-            let loader = super::remote::ManifestLoader::new(root, e);
-            let outcome = sparq_jsonld::Json::parse(&text)
-                .map_err(|e| {
-                    sparq_jsonld::JsonLdError::with_detail(
-                        sparq_jsonld::JsonLdErrorCode::LoadingDocumentFailed,
-                        e.to_string(),
-                    )
-                })
-                .and_then(|input| native_dataset(&input, &options, &loader));
-            if e.is_negative {
-                let want = e.expect_error_code.as_deref().unwrap_or("");
-                match outcome {
-                    Err(error) if error.code().as_str() == want => s.pass(&e.id),
-                    other => s.fail(&e.id, format!("expected {want}, got {other:?}")),
-                }
-                continue;
-            }
-            outcome.map_err(|e| e.to_string())
-        };
-        if e.is_negative {
-            // A NegativeEvaluationTest passes iff the parse fails (sparq
-            // rejects the malformed/illegal document).
-            match parsed {
-                Err(_) => s.pass(&e.id),
-                Ok(_) => s.fail(&e.id, "negative test parsed without error".into()),
-            }
-            continue;
-        }
-        let Some(expect) = &e.expect else {
-            if e.types
-                .iter()
-                .any(|kind| kind.ends_with(":PositiveSyntaxTest"))
-            {
-                match parsed {
-                    Ok(_) => s.pass(&e.id),
-                    Err(why) => s.fail(&e.id, why),
-                }
-            } else {
-                s.fail(&e.id, "positive evaluation has no expected output".into());
-            }
-            continue;
-        };
-        let got = match parsed {
-            Ok(ds) => ds,
-            Err(why) => {
-                s.fail(&e.id, format!("parse: {why}"));
-                continue;
-            }
-        };
-        let exp_text = match std::fs::read_to_string(root.join(expect)) {
-            Ok(t) => t,
-            Err(why) => {
-                s.fail(&e.id, format!("read expect: {why}"));
-                continue;
-            }
-        };
-        let want = match nquads_to_canonical_dataset(&exp_text) {
-            Ok(ds) => ds,
-            Err(why) => {
-                s.fail(&e.id, format!("parse expect: {why}"));
-                continue;
-            }
-        };
-        if got == want {
-            s.pass(&e.id);
-        } else {
-            s.fail(
-                &e.id,
-                format!("RDF mismatch ({} vs {} quads)", got.len(), want.len()),
-            );
+        match check(root, e) {
+            Ok(()) => s.pass(&e.id),
+            Err(why) => s.fail(&e.id, why),
         }
     }
     s
+}
+
+fn check(root: &Path, e: &Entry) -> Result<(), String> {
+    let text = std::fs::read_to_string(root.join(&e.input)).map_err(|e| format!("read input: {e}"))?;
+    let options = native_options(root, e)?;
+    let loader = super::remote::ManifestLoader::new(root, e);
+    let input = Json::parse(&text).map_err(|e| {
+        JsonLdError::with_detail(JsonLdErrorCode::LoadingDocumentFailed, e.to_string())
+    });
+    loads_alike(&text, &input, &doc_base(e))?;
+    let outcome = input.and_then(|input| native_dataset(&input, &options, &loader));
+    if e.is_negative {
+        let want = e.expect_error_code.as_deref().unwrap_or("");
+        return match outcome {
+            Err(error) if error.code().as_str() == want => Ok(()),
+            other => Err(format!("expected {want}, got {other:?}")),
+        };
+    }
+    let got = outcome.map_err(|why| format!("parse: {why}"))?;
+    let Some(expect) = &e.expect else {
+        return match e.types.iter().any(|kind| kind.ends_with(":PositiveSyntaxTest")) {
+            true => Ok(()),
+            false => Err("positive evaluation has no expected output".into()),
+        };
+    };
+    let want = std::fs::read_to_string(root.join(expect)).map_err(|e| format!("read expect: {e}"))?;
+    let want = nquads_to_canonical_dataset(&want).map_err(|why| format!("parse expect: {why}"))?;
+    match got == want {
+        true => Ok(()),
+        false => Err(format!("RDF mismatch ({} vs {} quads)", got.len(), want.len())),
+    }
+}
+
+/// The shipping loader takes a document and its base only, and refuses remote contexts. So must
+/// the processor's side of this comparison, whatever options the entry has.
+fn loads_alike(text: &str, input: &Result<Json, JsonLdError>, base: &str) -> Result<(), String> {
+    let mut options = JsonLdOptions::default();
+    options.base = Some(base.into());
+    let processor = input
+        .clone()
+        .and_then(|input| native_dataset(&input, &options, &NoopLoader));
+    match (Graph::load_dataset_with_base(text, "jsonld", base), processor) {
+        (Err(got), Err(want)) if got.contains(want.code().as_str()) => Ok(()),
+        (Ok(graph), Ok(want)) if graph_dataset(&graph) == want => Ok(()),
+        (graph, want) => Err(format!(
+            "Graph differs from the processor: {:?} vs {want:?}",
+            graph.map(|graph| graph_dataset(&graph))
+        )),
+    }
+}
+
+/// A loaded graph as a canonical dataset. RDF 1.2 base directions are left out, because the
+/// processor's own RDF model has none.
+fn graph_dataset(graph: &Graph) -> oxrdf::Dataset {
+    use oxrdf::{GraphName, Literal, NamedOrBlankNode, Quad, Term};
+    let node = |term| match term {
+        Term::NamedNode(n) => NamedOrBlankNode::from(n),
+        Term::BlankNode(b) => b.into(),
+        other => panic!("{other} is no node"),
+    };
+    let mut dataset = oxrdf::Dataset::new();
+    let mut add = |name: GraphName, graph: &Graph| {
+        for [s, p, o] in graph.iter_ids() {
+            let Term::NamedNode(p) = graph.dict().term(p) else {
+                panic!("the predicate is an IRI")
+            };
+            let mut o = graph.dict().term(o);
+            if let Term::Literal(literal) = &o {
+                if literal.direction().is_some() {
+                    let language = literal.language().unwrap();
+                    o = Literal::new_language_tagged_literal(literal.value(), language)
+                        .unwrap()
+                        .into();
+                }
+            }
+            dataset.insert(&Quad::new(node(graph.dict().term(s)), p, o, name.clone()));
+        }
+    };
+    add(GraphName::DefaultGraph, graph);
+    for (name, graph) in graph.named() {
+        add(node(name.clone()).into(), graph);
+    }
+    dataset.canonicalize(Unstable);
+    dataset
 }
 
 pub(super) fn native_options(
@@ -139,6 +126,9 @@ pub(super) fn native_options(
 ) -> Result<sparq_jsonld::JsonLdOptions, String> {
     let mut options = sparq_jsonld::JsonLdOptions::default();
     options.base = Some(doc_base(e));
+    if [&e.processing_mode, &e.spec_version].contains(&&Some("json-ld-1.0".into())) {
+        options.processing_mode = ProcessingMode::JsonLd10;
+    }
     options.rdf_direction = match e
         .options
         .get("rdfDirection")
@@ -157,26 +147,9 @@ pub(super) fn native_options(
     Ok(options)
 }
 
-/// Convert the native RDF model to the canonical dataset used by the W3C oracle.
-pub fn native_dataset(
-    input: &sparq_jsonld::Json,
-    options: &sparq_jsonld::JsonLdOptions,
-    loader: &dyn sparq_jsonld::DocumentLoader,
-) -> Result<oxrdf::Dataset, sparq_jsonld::JsonLdError> {
-    let quads = sparq_jsonld::to_rdf::to_rdf(input, options, loader)?;
-    let mut dataset = oxrdf::Dataset::new();
-    for q in quads {
-        dataset.insert(&quad::as_ox_quad(q)?);
-    }
-    dataset.canonicalize(oxrdf::dataset::CanonicalizationAlgorithm::Unstable);
-    Ok(dataset)
-}
-
-#[path = "quad.rs"]
-pub(super) mod quad;
 
 #[test]
-fn ingest_uses_shipping_parser_and_counts_every_entry() {
+fn every_kind_of_entry_gets_a_verdict() {
     let fixture = crate::earl_fixture::Fixture::new();
     fixture.write("empty.jsonld", "[]");
     fixture.write("empty.nq", "");
@@ -189,20 +162,23 @@ fn ingest_uses_shipping_parser_and_counts_every_entry() {
         {"@id":"#negative", "input":"invalid.jsonld", "@type":"jld:NegativeEvaluationTest", "expectErrorCode":"loading document failed"},
         {"@id":"#generalized", "input":"empty.jsonld", "expect":"empty.nq", "requires":"GeneralizedRdf"},
         {"@id":"#missing", "input":"absent", "expect":"empty.nq"},
+        {"@id":"#mismatch", "input":"empty.jsonld", "expect":"direction.nq"},
         {"@id":"#direction", "input":"direction.jsonld", "expect":"direction.nq", "option":{"rdfDirection":"i18n-datatype"}, "requires":"I18nDatatype"}
     ]})).unwrap());
-    let score = run_tordf_ingest(fixture.root());
-    assert_eq!((score.pass, score.fail, score.skip), (4, 2, 0));
+    let score = run_tordf(fixture.root());
+    assert_eq!((score.pass, score.fail, score.skip), (4, 2, 1));
     assert_eq!(
         score.passed,
-        ["#generalized", "#negative", "#ok", "#syntax"]
-            .map(str::to_owned)
-            .into()
+        ["#direction", "#negative", "#ok", "#syntax"].map(str::to_owned).into()
     );
-    assert_eq!(score.failures[0].0, "#missing");
-    assert_eq!(score.failures[1].0, "#direction");
-    // Native API handles the direction option; substituting it for Graph must fail this test.
-    let score = run_tordf(fixture.root());
-    assert_eq!((score.pass, score.fail, score.skip), (4, 1, 1));
-    assert!(score.passed.contains("#direction"));
+}
+
+#[test]
+fn a_loader_that_differs_from_the_processor_fails_the_entry() {
+    let doc = r#"{"@id":"urn:g","@graph":{"@id":"urn:s","urn:p":[1,{"@value":"x","@language":"he","@direction":"rtl"}]}}"#;
+    let other = r#"{"@id":"urn:s","urn:p":[1,{"@value":"x","@language":"he"}]}"#;
+    assert_eq!(loads_alike(doc, &Ok(Json::parse(doc).unwrap()), "urn:b"), Ok(()));
+    for (text, processed) in [(doc, other), (doc, "1"), ("1", doc)] {
+        assert!(loads_alike(text, &Ok(Json::parse(processed).unwrap()), "urn:b").is_err());
+    }
 }
