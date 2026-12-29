@@ -17,21 +17,33 @@ There is exactly **one** required status check (maintainer decision, 2026-10-05)
 
 | Required check | Workflow | What it covers |
 |---|---|---|
-| **`ci-fast`** | [`.github/workflows/ci-fast.yml`](../.github/workflows/ci-fast.yml) | Clippy `-D warnings`, the unsafe register/count ratchet, the out-of-crate-input audit, nextest and doctests, the W3C SPARQL conformance ratchet, the frozen SHA Merkle suite, the native zkRDF tests with the published ASK exchange, and the detached evaluator's rustdoc. **On a pull request this is ONE job** of that exact name: it plans the change and runs the steps its tier calls for, in one runner and one target directory, with no aggregating job. **On push to `main`, `merge_group` and dispatch** the per-job layout runs instead (`lint`, `test`, `test-zkrdf`, `test-reason`, `conformance`, `evaluator-docs`) and the `ci-fast` job reports their verdict through `needs`. |
+| **`ci-fast`** | [`.github/workflows/ci-fast.yml`](../.github/workflows/ci-fast.yml) | Clippy `-D warnings`, the unsafe register/count ratchet, the out-of-crate-input audit, the selection's own guards, nextest and doctests, the W3C SPARQL conformance ratchet, the frozen SHA Merkle suite, the native zkRDF tests with the published ASK exchange, and the detached evaluator's rustdoc. It is **ONE job** of that exact name: it plans the change and runs the steps its tier calls for, in one runner and one target directory, with no aggregating job and nothing to wait for. |
 
-`ci-fast` is the ONLY job in that workflow with that name, and it is `if: always()`, so
-it is never skipped — a skipped required check reads as *satisfied* to branch protection,
-and two jobs of one name on a commit could let one shadow the other. Every other job in
-the file carries `if: github.event_name != 'pull_request'` and is therefore skipped on a
-pull request without ever claiming a runner; none of them is required, so their `skipped`
-check-runs satisfy nothing.
+**Two files, and why.** `ci-fast.yml` is triggered by `pull_request` and `merge_group`
+only, and holds that one job with **no `if:`, no `needs:` and no job-level concurrency**.
+A required check must be one that cannot be *satisfied* without running, and there are two
+ways to lose that: a skipped check-run reads as satisfied to branch protection, and GitHub
+documents that on cancellation it re-evaluates a running job's `if:` and keeps the job whose
+condition is still true — so even `if: always()` would hold a runner for every superseded
+push. A job with no condition at all has neither property.
+
+The per-job layout that used to share the file — `lint`, `test`, `test-zkrdf`,
+`test-reason`, `conformance`, `evaluator-docs` and the storage backings — now lives in
+[`.github/workflows/ci-main.yml`](../.github/workflows/ci-main.yml), triggered by the push
+to `main` and by dispatch. It has **no job named `ci-fast`**: two check-runs of the
+required name on one commit would let one shadow the other, and branch protection names a
+context, not a workflow. Nothing reads a `ci-fast` check-run on `main`
+(`scripts/main_health.py` and `nightly-alerts.yml` key on the workflow's own conclusion),
+so that file produces no such check and needs no summary job.
 
 `strict_required_status_checks_policy` is `false` (PRs need not be rebased onto `main`
 before merging).
 
-**Merge queue.** `ci-fast` runs on `merge_group` too, where the per-job layout does the
-work and the `ci-fast` job reports it — so the queue's required check is a real verdict
-over main's full set, not the narrowed pull-request tier.
+**Merge queue.** `ci-fast` runs on `merge_group` too, in the same one job, and there the
+plan takes the **everything** set unconditionally: the queued commit is what lands, and no
+narrowing from a pull request's diff applies to it. Its concurrency group keys on
+`github.event.pull_request.number || github.ref`, which in the queue is the queue's own
+ref, so a pull-request push can never cancel a queued commit's run.
 
 ### The two pull-request tiers
 
@@ -41,21 +53,36 @@ path list, each entry with the reason it may never be narrowed.
 
 | Tier | When | What runs |
 |---|---|---|
-| **none** | The diff has no Rust effect at all — either the change class is one `ci.yml`, `feature-matrix.yml` and `codeql.yml` already skip their whole Rust matrix on, or every path is CI-only (below). Decided from PATHS ONLY, before `cargo metadata` is ever called. | The python checks (unsafe register where its paths changed, the input audit, the wiring tests). No toolchain, no cache restore, no cargo. |
-| **full** | Any audited full-tier path, **and every uncertainty** — an unattributable path, a stacked pull request, an empty diff, a selector error. | Everything this check tests today, for every crate in the affected reverse-dependency closure, in the one job, ordered cheapest-first so a defect reds early. |
+| **none** | The diff has no Rust effect at all — either the change class is one `ci.yml`, `feature-matrix.yml` and `codeql.yml` already skip their whole Rust matrix on, or every path is CI-only (below). Decided from PATHS ONLY, before `cargo metadata` is ever called. | The evaluator's own classification steps, and the unsafe register or the selection's guards where their inputs changed. No toolchain, no cache restore, no cargo. |
+| **full** | Any audited full-tier path, **and every uncertainty** — an unattributable path, a stacked pull request, an empty diff, a selector error, a crate manifest, `vendor/**`, the merge queue. | Everything this check tests today, in the one job, ordered cheapest-first so a defect reds early. An uncertainty takes a fixed **everything** set that needs no dependency graph at all: narrowing through the graph is exactly what must not happen when the graph is what changed or could not be read. A full tier with nothing to run is an **error**, not a pass. |
 | **quick** | Everything else. | The static checks; clippy `-D warnings` on the affected crates among this check's own set plus every directly changed workspace member; the W3C ratchet when the closure reaches `sparq-conformance`; and the tests of the **directly changed** crates under the `quick` nextest profile. |
 
 The full-tier list is: `crates/sparq-core`, `crates/sparq-substrate`; every
 authentication / authorisation / access-control / policy surface (`sparq-lws-authn*`,
-`sparq-policy`, `sparq-trust`, `sparq-wac-oracle`, and the named auth/ACL modules of
-`sparq-lws-core`, `sparq-solid` and `sparq-server`); the ZK and proof estate
+`sparq-policy`, `sparq-trust`, `sparq-wac-oracle`, `sparq-secprop-vocab`, and — **whole,
+with no carve-out** — `sparq-lws-core`, `sparq-solid`, `sparq-server`, every other
+`sparq-lws-*` crate, `sparq-lws-crypt`, `sparq-lws-blob-fs` and `sparq-e2ee-ng`); the
+format decoders and network transports that parse untrusted bytes (`sparq-hdt`,
+`sparq-parse`, `sparq-jsonld`, `sparq-shaclc`, `sparq-terse`, `sparq-http3`,
+`sparq-fedclient`, `sparq-serve`, `sparq-mcp`); the ZK and proof estate
 (`sparq-zk*`, `sparq-zkrdf`, `sparq-merkle-suite`, `sparq-vc`, `sparq-canon`,
 `sparq-query-protocol`, `sparq-mpc`, `zk/**`); `vendor/**`; any `Cargo.toml`,
 `Cargo.lock`, `rust-toolchain*` or `.cargo/**`; and the selection machinery itself
-(`ci-fast.yml`, `ci_fast_scope.py`, `ci_select.py`, `ci_exact_evaluator_paths.py`,
+(`ci-fast.yml`, `ci-main.yml`, `ci_fast_scope.py`, `ci_select.py`,
+`ci_exact_evaluator_paths.py`,
 `ci_audit_inputs.py`, `unsafe-gate.py`, `ci/path-ownership.toml`, `.config/nextest.toml`).
 A `Cargo.lock`-only diff is deliberately **full**: a resolved-version change feeds every
 build and is attributable to no crate.
+
+Those crates are listed **whole** rather than by their auth modules because a module list
+is only as right as the last person to read all of them, and a *new* file in one would
+default to the narrow tier. There are no exemptions: every source file of
+`sparq-lws-core`, `sparq-solid` and `sparq-server` names at least one of access control,
+crypto, keys, sessions, stored bytes or the network, so no module of them could be *shown*
+to be free of those roles — `test_ci_fast_scope.py` re-runs that scan and reds if an
+exemption is ever added while it still finds nothing clean. **The rule for a new crate:**
+anything that touches access control, authentication, crypto or keys, sessions, stored
+bytes, or the network goes on this list as a whole-crate entry before it merges.
 
 ### CI-only paths
 
@@ -66,13 +93,15 @@ script-only pull request is the commonest no-Rust change after prose and almost 
 under them is read by this job or by any crate. Such a path counts as having **no Rust
 effect** unless one of three proofs says otherwise:
 
-- it is on the full-tier list — `ci-fast.yml`, the local action a step of it runs, every
-  script it runs plus what those source, call or import, and `.config/nextest.toml`. That
-  part of the list is **re-derived from the workflow** by `test_ci_fast_scope.py`, which
-  reds if a step starts running a script the list does not name; or
+- it is on the full-tier list — both workflow files, the local action a step of it runs,
+  every script it runs plus what those source, call or import, and `.config/nextest.toml`.
+  That part of the list is **re-derived from the workflow** by `test_ci_fast_scope.py`,
+  which reds if a step starts running a script no proof covers; or
+- it is an input of the selection's own guards (`scripts/tests/**`,
+  `check-nextest-slow-list.py`, `ci-main.yml`), which the job runs as a step; or
 - the detached evaluator's own selector
   ([`scripts/ci_exact_evaluator_paths.py`](../scripts/ci_exact_evaluator_paths.py)) counts
-  it among its inputs. That leg's steps are keyed on the event, not on the tier, so a
+  it among its inputs. That leg's steps run unconditionally in the one job, so a
   path it reacts to still sets up toolchains and builds — `ci_fast_scope.py` reads its
   list rather than copying it; or
 - a crate reads it, which must be declared in
@@ -87,18 +116,25 @@ runs neither, and `supply-chain.yml` keeps its own trigger.
 
 ### What the quick tier gives up
 
-Honestly, and only on the quick tier — the full tier and every push to `main` still run
-all of it:
+Honestly, and only on the quick tier. The **full tier** runs all of it in the one job; the
+push to `main` runs the per-job layout over the same core set *plus* the storage backings
+and the slow list. Neither is the whole workspace: `cargo test --workspace`,
+`clippy --workspace --all-features` and the other ratchets are `ci.yml`, nightly.
 
 - **The reverse-dependency closure.** Quick tests the crates the diff changed, not every
   crate that depends on them. A `sparq-engine` change runs the engine's own tests and the
   1229-test W3C ratchet, but not `sparq-server`'s or `sparq-solid`'s suites.
 - **The `[sparq.slow-tests]` list** in [`.config/nextest.toml`](../.config/nextest.toml) —
   today the `durable_restart` and `backup_restore` binaries, which fork real servers,
-  SIGKILL them and restore backups single-threaded. Each entry carries its reason and the
-  ci-fast step that still runs it on `main`;
-  `scripts/check-nextest-slow-list.py` fails if the list, the `quick` profile's filter
-  and that step ever disagree, so nothing on it can quietly stop being run before a merge.
+  SIGKILL them and restore backups single-threaded. Each filter names its exact package
+  AND its exact binary (`package(=p) & binary(=b)`), because nextest's bare `binary(x)` is
+  a substring match over every crate's test binaries. Each entry carries its reason and the
+  `ci-main.yml` step that still runs it after the merge;
+  `scripts/check-nextest-slow-list.py` fails if the list, the `quick` profile's filter,
+  main's own `-E` exclusions and that step's **command** ever disagree — it checks what the
+  step runs, not just that a step of that name exists, so dropping a `--test <binary>` or
+  adding a `|| true` to it is caught. Nothing on the list can quietly stop being run
+  before a merge.
 - **Feature unification over the whole workspace.** Quick builds only the changed
   packages, so a feature a wider build would unify differently is resolved differently;
   the full tier always builds the complete core package set for exactly that reason, and
@@ -122,8 +158,13 @@ all of it:
   `zk/**` are full-tier paths, so their tests still run; their *lint* is nightly.
 
 The required job restores a `rust-cache` entry under the explicit `shared-key`
-`ci-fast-gate`, which `main`'s `test` job saves — a key carrying the job id could only
-ever be written by a job called `ci-fast`, and on `main` that job runs no cargo. That
+`ci-fast-gate`, which `ci-main.yml`'s `test` job saves. Without a shared key the entry
+would carry the job id, so only a job called `ci-fast` could ever have written it — and
+there is no such job on `main`. `shared-key` *replaces* the job-id component of the key and
+the workflow's file name is not a component of it, which is why the two still meet across
+the split — the repository already relies on that: `ci.yml`'s `lint` and `conformance` jobs
+carry `shared-key: lint` / `conformance` precisely to meet the same-named jobs in the other
+file, and those jobs (now in `ci-main.yml`) still derive those keys from their job ids. That `test`
 job's last step builds (without running) the conformance, zkRDF and sparq-reason legs and
 runs the `lint` job's clippy command lines verbatim, so the saved entry covers every leg
 a pull request can reach, not just the core tests. The clippy lines are there because
@@ -136,6 +177,33 @@ workflow that installs it: `.config/nextest.toml` carries a `[sparq.slow-tests]`
 that nextest itself does not define and tolerates, and the `quick` profile's
 `default-filter` must keep intersecting an `-E` expression — both are properties of the
 runner version, so it does not float to whatever is newest on the day.
+
+### The selection checks itself, inside the gate
+
+Three things the required job does with its own machinery, rather than leaving them to a
+non-blocking lane:
+
+- **The guards run in the gate.** When a diff touches `scripts/tests/**`,
+  `check-nextest-slow-list.py` or `ci-main.yml`, and on **every full tier**, the job runs
+  `test_ci_fast_scope.py`, `test_path_ownership.py` and the slow-list checker (including
+  its own self-test) before anything else. They are seconds of python and invoke no cargo
+  at all, and on a docs-only pull request they do not run. (A diff that edits the
+  selection machinery is a *full* tier anyway — `ci_select`'s trigger table treats every
+  `scripts/**` path as a full run and this check does not narrow that — so such a pull
+  request gets the guards and the whole suite.) They also remain in the non-blocking
+  `docs-quality` lane, which covers the diffs that do not reach the gate.
+- **The input audit keys on `rust` alone.** With a pinned `rust-toolchain.toml`, a bare
+  `cargo metadata` is itself a toolchain install, so it may not run in the `none` tier.
+  Everything the audit reads is a Rust path or on the full-tier list, so `rust` is true
+  whenever any of it moves; `ci-main.yml`'s `lint` job runs the audit after every merge.
+- **The planner that decides is the base commit's copy.** The job extracts `scripts/` and
+  `ci/path-ownership.toml` from the merge's first parent and runs that copy with
+  `python3 -I`, so neither the selector's own rules nor its import path come from the
+  change being judged. If the base copy cannot be extracted, or has no selector, the
+  **everything** set runs.
+- **An author can get the same answer.** `python3 scripts/ci_fast_scope.py --base
+  origin/main` prints the tier, the reason for it, the crates it selected, and the exact
+  commands the job would run.
 
 ### Everything else is non-blocking
 

@@ -34,7 +34,7 @@ on:
       - asan
       - Benchmarks
       - CI
-      - ci-fast
+      - ci-main
       - codeql
       - container-scan
       - datalog-souffle

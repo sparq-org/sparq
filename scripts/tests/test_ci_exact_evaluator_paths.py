@@ -41,6 +41,8 @@ EXACT_INPUTS = ["zk/sparql-evaluator/fixtures/case.json", "crates/sparq-engine/s
 ROOT = Path(__file__).resolve().parents[2]
 EVALUATOR = ROOT / "zk/sparql-evaluator"
 CI_FAST = ROOT / ".github/workflows/ci-fast.yml"
+#: The per-job layout the required check used to share a file with.
+CI_MAIN = ROOT / ".github/workflows/ci-main.yml"
 EXACT_WORKFLOW = ROOT / ".github/workflows/zk-exact-evaluator.yml"
 
 
@@ -179,10 +181,11 @@ esac
                     self.assertEqual(output.read_text().splitlines()[0], f"required={expected}")
 
     def test_required_job_runs_both_strict_builds_and_html_check_when_selected(self):
-        docs = workflow_jobs(CI_FAST)["evaluator-docs"]
-        header, body = docs.split("    steps:\n", 1)
-        # Main-only: on a pull request the single `ci-fast` job runs these same steps.
-        self.assertIn("    if: github.event_name != 'pull_request'\n", header)
+        docs = workflow_jobs(CI_MAIN)["evaluator-docs"]
+        _header, body = docs.split("    steps:\n", 1)
+        # The whole of ci-main.yml runs after the merge, so the job carries no condition;
+        # on a pull request the single `ci-fast` job runs these same steps.
+        self.assertEqual(re.findall(r"^    if:.*$", docs, re.M), [])
         self.assertNotIn("continue-on-error:", docs)
         steps = body.split("\n      - ")
         self.assertIn("fetch-depth: 2", steps[0])
@@ -197,7 +200,8 @@ esac
         self.assertIn("        id: changes\n", classify)
         self.assertIn("        run: python3 scripts/ci_exact_evaluator_paths.py --scope evaluator-docs\n", classify)
         self.assertIn("          EXACT_HEAD_SHA: ${{ github.sha }}\n", classify)
-        self.assertIn("          EXACT_BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.before }}\n", classify)
+        # merge_group reaches ci-fast.yml only, so main's copy reads the push's own base.
+        self.assertIn("          EXACT_BASE_SHA: ${{ github.event.before }}\n", classify)
         self.assertIn("          DOCS_REQUIRED: ${{ steps.changes.outputs.required }}\n", guard)
         ordered = [classify, guard, setup, rustdoc]
         self.assertEqual([step for step in steps if step in ordered], ordered)
@@ -215,7 +219,7 @@ esac
         self.assertNotIn("check_adapter_doc_links.py", EXACT_WORKFLOW.read_text())
 
     def test_missing_or_invalid_classification_fails_the_docs_job(self):
-        docs = workflow_jobs(CI_FAST)["evaluator-docs"]
+        docs = workflow_jobs(CI_MAIN)["evaluator-docs"]
         step = next(s for s in docs.split("\n      - ")
                     if s.startswith("name: Require explicit documentation classification\n"))
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
@@ -226,40 +230,35 @@ esac
                 self.assertEqual(result.returncode, 0 if accepted else 1)
 
     def test_native_zkrdf_and_published_exchange_run_together(self):
-        jobs = workflow_jobs(CI_FAST)
+        jobs = workflow_jobs(CI_MAIN)
         job = jobs["test-zkrdf"]
         self.assertNotIn("    needs:", job)
         self.assertNotIn("continue-on-error:", job)
-        # Main-only; on a pull request the gate runs the same two commands, gated on the
-        # plan's zkRDF output, which test_ci_fast_scope.py checks.
-        self.assertEqual(set(re.findall(r"(?m)^ +if: .*$", job)),
-                         {"    if: github.event_name != 'pull_request'"})
-        for body in (job, jobs["ci-fast"]):
+        # It runs after the merge with no condition of its own; on a pull request the one
+        # `ci-fast` job runs the same two commands, gated on the plan's zkRDF output,
+        # which test_ci_fast_scope.py checks.
+        self.assertEqual(set(re.findall(r"(?m)^ +if: .*$", job)), set())
+        for body in (job, workflow_jobs(CI_FAST)["ci-fast"]):
             self.assertIn("run: cargo test --locked -p sparq-zkrdf\n", body)
             self.assertIn("test_name=published_ask_exchange_checks_acceptance_and_refusal_codes", body)
             self.assertIn('--ignored --exact "$test_name"', body)
             self.assertIn("grep -E '^test result: ok\\. 1 passed; 0 failed; 0 ignored;'", body)
         self.assertNotIn("cargo test --locked -p sparq-zkrdf\n", jobs["test"])
 
-    def test_documentation_and_zkrdf_results_control_required_check(self):
-        """On main the required check is only as good as the jobs it waits for."""
+    def test_the_required_check_runs_these_legs_itself(self):
+        """There is no aggregator left to wait on. The required check reports only what
+        its own job ran, so the documentation and zkRDF legs must be steps of that job —
+        a verdict assembled from `needs:` could be satisfied by a skipped dependency."""
         gate = workflow_jobs(CI_FAST)["ci-fast"]
         self.assertIn("    name: ci-fast\n", gate)
-        self.assertEqual(re.findall(r"^    if: .+$", gate, re.M), ["    if: always()"])
-        self.assertIn("          NEEDS: ${{ toJSON(needs) }}\n", gate)
-        needs = re.search(r"^    needs: \[(.+)\]$", gate, re.M).group(1).split(", ")
-        script = textwrap.dedent(
-            gate.split("name: Verdict of the jobs this event ran\n", 1)[1]
-                .split("        run: |\n", 1)[1])
-        for required in ("evaluator-docs", "test-zkrdf"):
-            self.assertIn(required, needs)
-            for status in ("success", "failure", "cancelled", "skipped"):
-                with self.subTest(job=required, status=status):
-                    results = {job: {"result": status if job == required else "success"} for job in needs}
-                    result = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True,
-                                            env=dict(os.environ, NEEDS=json.dumps(results)))
-                    self.assertEqual(result.returncode, 0 if status == "success" else 1, result.stderr)
-                    self.assertIn(f"{required}: {status}", result.stdout)
+        self.assertEqual(re.findall(r"^    (?:if|needs):.*$", gate, re.M), [])
+        self.assertNotIn("toJSON(needs)", gate)
+        self.assertNotIn("needs.", gate)
+        for command in ("python3 scripts/ci_exact_evaluator_paths.py --scope evaluator-docs",
+                        "cargo test --locked -p sparq-zkrdf",
+                        "test_ci_exact_evaluator_paths.py"):
+            with self.subTest(command):
+                self.assertIn(command, gate)
 
 
 class ExactEvaluatorSelection(unittest.TestCase):

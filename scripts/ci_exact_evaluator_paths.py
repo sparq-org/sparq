@@ -34,6 +34,13 @@ EXACT_FILES = {
 # short `evaluator-guards` job only, so it has no classifier mirror here. The genuine guest
 # and proof jobs are post-merge. scripts/tests/test_pr_trigger_policy.py holds that policy.
 SCOPES = ("exact-evaluator", "evaluator-docs")
+# The required check's wiring, which the `evaluator-docs` job's own test pins. It is split
+# across TWO files: ci-fast.yml is the required check (pull requests and the merge queue)
+# and ci-main.yml runs the same suite after the merge and holds this job.
+DOCS_WIRING_FILES = frozenset({
+    ".github/workflows/ci-fast.yml",
+    ".github/workflows/ci-main.yml",
+})
 # On pull requests these dependencies need the executor check alone. Other events
 # retain the full evaluator input set for both jobs.
 EXECUTOR_ONLY_PR_PREFIXES = (
@@ -45,7 +52,7 @@ def relevant_path(path: str, scope: str = "exact-evaluator") -> bool:
     if scope not in SCOPES:
         raise ValueError(f"unknown selection scope: {scope!r}")
     return (path.startswith(EXACT_PREFIXES) or path in EXACT_FILES
-            or (scope == "evaluator-docs" and path == ".github/workflows/ci-fast.yml"))
+            or (scope == "evaluator-docs" and path in DOCS_WIRING_FILES))
 
 
 def execution_requirements(event: str, base: str, head: str,

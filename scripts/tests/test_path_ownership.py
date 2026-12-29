@@ -492,6 +492,80 @@ class ScanRefsTests(unittest.TestCase):
             self.assertNotIn(("crate-a", "crates/crate-a/README.md"), resolved)
 
 
+class RootLiteralScanTests(unittest.TestCase):
+    """Reads of the four roots a full-run trigger does NOT prove coverage for.
+
+    `.github/`, `scripts/`, `supply-chain/` and `deny.toml` are the roots the required
+    check may treat as having no Rust effect, so a crate that reads one of them must be
+    attributed in the map — and the scan that finds such a read has to see the shapes a
+    `..`-climbing literal scan cannot: a bare join segment, a path inside a shell line
+    with spaces in it, a path behind a format placeholder, and a build script the
+    manifest renamed.
+    """
+
+    def _scan(self, sources: dict[str, str], manifest: str = 'name = "crate-a"\n',
+              extra: tuple[str, ...] = ()) -> set[tuple[str, str]]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "crates" / "crate-a").mkdir(parents=True)
+            (root / "crates" / "crate-a" / "Cargo.toml").write_text(manifest)
+            for name in ("scripts", ".github/workflows", "supply-chain"):
+                (root / name).mkdir(parents=True)
+            (root / "scripts" / "fetch-x.sh").write_text("")
+            (root / ".github" / "workflows" / "nightly.yml").write_text("")
+            (root / "supply-chain" / "audits.toml").write_text("")
+            (root / "deny.toml").write_text("")
+            for rel, code in sources.items():
+                path = root / "crates" / "crate-a" / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(code)
+            for rel in extra:
+                (root / "crates" / "crate-a" / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / "crates" / "crate-a" / rel).write_text("")
+            roots = audit.enumerate_crates(str(root))
+            return {(r.crate, r.resolved) for r in audit.scan_refs(str(root), roots)}
+
+    def test_bare_join_segment_is_a_read_of_the_root(self):
+        found = self._scan({"tests/t.rs": 'let p = repo_root().join("scripts").join(name);\n'})
+        self.assertIn(("crate-a", "scripts"), found)
+
+    def test_path_inside_a_shell_line_is_found(self):
+        found = self._scan({"tests/t.rs":
+                            'Command::new("bash").current_dir("../..")\n'
+                            '    .args(["-c", "cd ../.. && ./scripts/fetch-x.sh --check"]);\n'})
+        self.assertIn(("crate-a", "scripts/fetch-x.sh"), found)
+
+    def test_placeholder_prefixed_path_is_found(self):
+        found = self._scan({"tests/t.rs": 'format!("{root}/.github/workflows/nightly.yml");\n'})
+        self.assertIn(("crate-a", ".github/workflows/nightly.yml"), found)
+
+    def test_supply_chain_and_deny_are_found(self):
+        found = self._scan({"tests/t.rs": 'read("supply-chain/audits.toml"); read("deny.toml");\n'})
+        self.assertIn(("crate-a", "supply-chain/audits.toml"), found)
+        self.assertIn(("crate-a", "deny.toml"), found)
+
+    def test_renamed_build_script_is_scanned(self):
+        """`build = "build/main.rs"`: a build script the `build.rs` scan never opens."""
+        found = self._scan({"build/main.rs": 'println!("cargo:rerun-if-changed=scripts/fetch-x.sh");\n',
+                            "build/helper.rs": 'let _ = "supply-chain/audits.toml";\n'},
+                           manifest='name = "crate-a"\nbuild = "build/main.rs"\n')
+        self.assertIn(("crate-a", "scripts/fetch-x.sh"), found)
+        self.assertIn(("crate-a", "supply-chain/audits.toml"), found)
+
+    def test_a_renamed_build_script_is_invisible_without_the_manifest_key(self):
+        """The same file, with no `build =` key: outside every scanned sub-tree."""
+        found = self._scan({"build/main.rs": 'let _ = "scripts/fetch-x.sh";\n'})
+        self.assertNotIn(("crate-a", "scripts/fetch-x.sh"), found)
+
+    def test_comments_and_absent_paths_are_not_reads(self):
+        found = self._scan({"tests/t.rs":
+                            '//! see scripts/fetch-x.sh for the pin\n'
+                            '// run .github/workflows/nightly.yml\n'
+                            'let _ = "scripts/absent.sh";\n'
+                            'let _ = "my-scripts/fetch-x.sh";\n'})
+        self.assertFalse({r for r in found if r[1] != "crates/crate-a"}, found)
+
+
 class RealWorkspaceAuditTests(unittest.TestCase):
     """Live audit of the REAL workspace: the shipped map must fully cover it."""
 

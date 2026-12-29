@@ -51,6 +51,10 @@ ALLOWED_ON_PULL_REQUEST = {
 
 # Every workflow this policy moved off pull requests and onto main.
 MOVED_TO_MAIN = (
+    # The required check's own suite after the merge: the per-job layout, the storage
+    # backings and the slow list. ci-fast.yml keeps the pull-request and merge-queue legs
+    # and is ONE job, so neither file can produce a skippable `ci-fast` check-run.
+    "ci-main.yml",
     "proof-methods.yml", "gui.yml", "js.yml", "python.yml", "site-e2e.yml",
     "site-e2e-hero.yml", "site-visual.yml", "windows-store.yml", "lws-conformance.yml",
     "vectors-aarch64.yml", "xpath-differential.yml", "notation3tests.yml", "docs.yml",
@@ -138,7 +142,7 @@ class PostMergeLanes(unittest.TestCase):
         # scripts/main_health.py's SUITES is what a release tag is checked against; it must
         # not name a lane that no longer runs post-merge, nor drift from this policy.
         both_legs = {"zk-toolchain.yml", "zk-exact-evaluator.yml"}
-        extra = set(main_health.SUITES) - set(MOVED_TO_MAIN) - both_legs - {"ci-fast.yml"}
+        extra = set(main_health.SUITES) - set(MOVED_TO_MAIN) - both_legs
         self.assertEqual(sorted(extra), [])
         # The advisory lanes are deliberately out: their findings are swallowed by design.
         self.assertEqual(sorted(set(MOVED_TO_MAIN) - set(main_health.SUITES)),

@@ -62,13 +62,15 @@ from lib.workflow_triggers import trigger_paths  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github/workflows"
 
-# The suites whose green-ness defines a healthy main. `ci-fast` is the one required check,
-# so it is here too: a merge that reds it on main is the same emergency. Advisory lanes
+# The suites whose green-ness defines a healthy main. `ci-main` is here because it runs the
+# required check's own suite again after the merge, over the per-job layout: a merge that
+# reds it is the same emergency. (`ci-fast.yml` itself runs on pull requests and in the
+# merge queue only, so it has no run on main to read.) Advisory lanes
 # (deploy-lint, deploy-terraform-lint) are deliberately absent — their findings are
 # swallowed by design, so they cannot be red. scripts/tests/test_pr_trigger_policy.py keeps
 # this list inside the set of workflows that run post-merge.
 SUITES = (
-    "ci-fast.yml",
+    "ci-main.yml",
     "zk-toolchain.yml",
     "zk-exact-evaluator.yml",
     "zk-native-composition.yml",

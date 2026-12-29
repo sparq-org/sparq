@@ -47,6 +47,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # The engine's id-fold differential walks a three-axis grid; unset, it walks every
+  # pair of axes, and this selects the three-way corners too. Set wherever the suites
+  # run AFTER a merge and deliberately NOT on the pull-request check, whose budget is
+  # the point. (The engine test that reads it comes from the slow-tests lane; until
+  # that lands this variable is inert.) scripts/tests/test_ci_fast_scope.py pins which
+  # side of the split sets it.
+  SPARQ_FULL_DIFFERENTIALS: "1"
   # sq-shacl-flake: harden EVERY job against transient crates.io
   # registry download hiccups. A `curl failed` mid-download of a single crate
   # (observed: `download of al/lo/allocator-api2 failed`) aborts the build and,
@@ -822,7 +829,7 @@ jobs:
           rustup show active-toolchain
       - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
-          # = the former job-derived key, which ci-fast.yml's `lint` job also resolves to.
+          # = the former job-derived key, which ci-main.yml's `lint` job also resolves to.
           shared-key: lint
           # Save on main only (canonical note on the `build-archive` cache step).
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -1045,7 +1052,7 @@ jobs:
           rustup show active-toolchain
       - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
-          # = the former job-derived key, which ci-fast.yml's `conformance` job also resolves to.
+          # = the former job-derived key, which ci-main.yml's `conformance` job also resolves to.
           shared-key: conformance
           # Save on main only (canonical note on the `build-archive` cache step).
           save-if: ${{ github.ref == 'refs/heads/main' }}

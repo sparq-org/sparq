@@ -92,7 +92,7 @@ class Ref:
     crate: str  # the reading crate (workspace-member name)
     src: str  # repo-relative source file the reference lives in
     resolved: str  # repo-relative POSIX target ('.' == the workspace root)
-    kind: str  # "include" | "path_attr" | "manifest_join" | "named_path"
+    kind: str  # "include"|"path_attr"|"manifest_join"|"named_path"|"root_literal"
     dynamic: bool  # True => `resolved` is a prefix (a non-literal join followed)
 
 
@@ -223,11 +223,39 @@ def _crate_source_files(repo_root: str, crate_reldir: str) -> list[str]:
     for sub in _SCAN_SUBDIRS:
         for dirpath, _dirs, names in os.walk(os.path.join(base, sub)):
             files += [os.path.join(dirpath, n) for n in names if n.endswith(".rs")]
-    for extra in _SCAN_FILES:
+    for extra in _SCAN_FILES + _manifest_build_files(base):
         p = os.path.join(base, extra)
         if os.path.isfile(p):
             files.append(p)
     return files
+
+
+def _manifest_build_files(crate_dir_abs: str) -> tuple[str, ...]:
+    """The build script a manifest names with `build = "..."`, and its directory.
+
+    `build.rs` is only the DEFAULT name. A crate whose manifest says
+    `build = "build/main.rs"` has a build script the `build.rs` entry of _SCAN_FILES
+    never opens — and a build script's reads are test inputs like any other. When the
+    named script sits in a directory of its own, every `.rs` beside it is scanned too,
+    since a build script splits into modules like anything else.
+    """
+    manifest = os.path.join(crate_dir_abs, "Cargo.toml")
+    try:
+        with open(manifest, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return ()
+    match = re.search(r"(?m)^\s*build\s*=\s*\"([^\"]+)\"", text)
+    if not match:
+        return ()
+    named = match.group(1)
+    out = [named]
+    parent = os.path.dirname(named)
+    if parent:
+        for dirpath, _dirs, names in os.walk(os.path.join(crate_dir_abs, parent)):
+            rel = os.path.relpath(dirpath, crate_dir_abs)
+            out += [os.path.join(rel, n) for n in names if n.endswith(".rs")]
+    return tuple(dict.fromkeys(out))
 
 
 def _rel(repo_root: str, abspath: str) -> str:
@@ -270,6 +298,39 @@ def _named_paths(text: str, crate_dir: str, src_dir: str) -> set[str]:
             base = os.path.join(crate_dir, *[".."] * climbed)
             found |= {os.path.normpath(os.path.join(base, seg)) for seg in named if "../" not in seg}
     return {p for p in found if os.path.exists(p) and not (crate_dir + os.sep).startswith(p + os.sep)}
+
+
+# The four roots a full-run TRIGGER does not prove coverage for (_TRIGGER_IS_NOT_A_PROOF,
+# above): the required check may treat a diff confined to them as having no Rust effect, so
+# a crate that READS one of them must be attributed in ci/path-ownership.toml. The scan for
+# those four is therefore deliberately the widest one here. _named_paths only resolves a
+# literal that climbs with `..`, has no spaces, and is a path on its own — so it does not
+# see `root().join("scripts")`, `current_dir("../..")` or a shell line like
+# `bash -c "cd ../.. && ./scripts/x.sh"`. This one looks INSIDE every non-comment literal,
+# spaces and all, and treats a bare `"scripts"`/`".github"`/`"supply-chain"` join segment as
+# a read of that root. It is a widening, not a proof of completeness: a path assembled from
+# variables or `concat!` is still invisible to any text scan, which is why the ownership map
+# is the authority and this is the net under it.
+_ROOT_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])(?:\.{1,2}/)*"
+    r"((?:\.github|scripts|supply-chain)/[A-Za-z0-9_./-]+|deny\.toml)")
+_ROOT_SEGMENTS = (".github", "scripts", "supply-chain")
+# Any double-quoted literal, escapes included — _STR_RE stops at a space, this must not.
+_STR_ANY_RE = re.compile(r"\"((?:[^\"\\\n]|\\.)*)\"")
+# A format placeholder, and the separator after it: `{base}/scripts/x` names scripts/x.
+_PLACEHOLDER_RE = re.compile(r"\{[^}\n]*\}/?")
+
+
+def _root_literals(text: str, repo_root: str) -> set[str]:
+    """Existing paths under the four roots that any string literal in `text` names."""
+    found: set[str] = set()
+    for literal in _STR_ANY_RE.findall(_COMMENT_LINE_RE.sub("", text)):
+        if literal in _ROOT_SEGMENTS:
+            found.add(os.path.join(repo_root, literal))
+            continue
+        for match in _ROOT_PATH_RE.finditer(_PLACEHOLDER_RE.sub(" ", literal)):
+            found.add(os.path.join(repo_root, match.group(1)))
+    return {p for p in found if os.path.exists(p)}
 
 
 def _pathlike(seg: str) -> bool:
@@ -336,6 +397,8 @@ def scan_refs(repo_root: str, crate_roots: dict[str, str]) -> list[Ref]:
             for path in sorted(_named_paths(text, crate_dir_abs, src_dir)):
                 if not _rel(repo_root, path).startswith("../"):  # not a file of this repository
                     add(crate_name, src_abs, path, "named_path", dynamic=False)
+            for path in sorted(_root_literals(text, repo_root)):
+                add(crate_name, src_abs, path, "root_literal", dynamic=False)
     return refs
 
 
