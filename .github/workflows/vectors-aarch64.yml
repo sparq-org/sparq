@@ -28,7 +28,8 @@
 # This lane exercises both the default exact/DiskANN/PQ kernels and the
 # opt-in HNSW kernel. The ordered tests also force scalar dispatch.
 #
-# TRIGGERS — POST-MERGE: the push to `main`, plus `workflow_dispatch`; deliberately NO
+# TRIGGERS — POST-MERGE: `workflow_dispatch`, which post-merge.yml uses after merges that touch
+# its inputs (ci/post-merge.toml); deliberately NO
 # `pull_request`, NO `merge_group` and NO nightly `schedule`:
 #   • An arm build is one of the larger runner claims here and this lane is not a required
 #     check, so it no longer taxes the pull-request queue. A break on main opens this lane's
@@ -40,23 +41,14 @@
 #     queue re-run would tax EVERY enqueue (including doc-only ones) with an arm build.
 #   • no `schedule`: an unwatched nightly is a lane that can die quietly — `miri.yml`'s own
 #     DEAD-LANE POST-MORTEM is 22 consecutive verdict-less nights nobody alarmed on. A red
-#     here should be attributable to a specific diff, so the lane lives on the PR + push path.
-#     `workflow_dispatch` covers the on-demand case (e.g. after a toolchain bump).
+#     here should be attributable to a few merges, so the lane runs only after one that touches
+#     its inputs, or by hand (e.g. after a toolchain bump).
 #
 # Third-party actions are pinned by full commit SHA (supply-chain hardening); the trailing
 # `# vX.Y.Z` comment is what Dependabot follows to bump the pin.
 name: vectors-aarch64
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "crates/sparq-vectors/**"
-      - ".github/workflows/vectors-aarch64.yml"
-      - ".config/nextest.toml"
-      - "Cargo.lock"
-      - "Cargo.toml"
-      - "rust-toolchain.toml"
   workflow_dispatch:
 
 # Least-privilege: this lane only reads the repo and runs tests.
@@ -92,7 +84,7 @@ jobs:
     # a runner class the repo does not otherwise prove available.
     runs-on: ubuntu-24.04-arm
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-5' || format('{0}-neon', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-5' || format('{0}-neon', github.run_id) }}
       queue: max
     # Generous ceiling: a cold arm build of the sparq-vectors test binaries plus the crate's two
     # heavy 50k recall tests. A hang fails with a clear timeout rather than running away.

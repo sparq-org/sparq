@@ -360,6 +360,51 @@ def build():
     for name, rec in FIXED.items():
         labels[name] = dict(rec)
 
+    with open(os.path.join(BENCH, "serialize", "result-rows.tsv"), encoding="utf-8") as fh:
+        sizes = {shape: int(n) for shape, n in
+                 (line.split() for line in fh if not line.startswith("#"))}
+    for shape, desc, content in (
+        ("mixed", "mixed terms", "IRIs, repeated blank nodes, directional strings and integers"),
+        ("escaped", "long escaped text", "quotes, delimiters, tabs and newlines"),
+        ("sparse", "sparse bindings", "two bound variables out of twelve"),
+    ):
+        for fmt in ("JSON", "XML", "CSV", "TSV"):
+            labels[f"write_select_{shape}_{fmt.lower()}_ns_per_row"] = {
+                "label": f"Write SELECT {fmt} — {desc}", "suite": "Result writing",
+                "dataset": f"{sizes[shape]:,} rows with {content}",
+                "query": f"Serialize materialized SELECT rows as {fmt}",
+                "unit": "ns/row"}
+    for key, fmt in (("ntriples", "N-Triples"), ("turtle", "Turtle"), ("rdfxml", "RDF/XML"),
+                     ("jsonld", "JSON-LD"), ("nquads", "N-Quads"), ("trig", "TriG")):
+        labels[f"write_construct_{key}_ns_per_triple"] = {
+            "label": f"Write CONSTRUCT {fmt}", "suite": "Result writing",
+            "dataset": f"{sizes['construct']:,} triples with blank nodes, directional strings, integers and escaped text",
+            "query": f"Serialize a materialized CONSTRUCT graph as {fmt}", "unit": "ns/triple"}
+
+    for key, label, query, unit in (
+        ("serve_publish_ns", "Publish a snapshot", "Publish and advance one pod epoch", "ns/publish"),
+        ("serve_ring_rebuild_ns", "Rebuild the generation ring",
+         "Replay 16 publications with four retained predecessors", "ns/rebuild"),
+    ):
+        labels[key] = {"label": label, "suite": "Server core",
+                       "dataset": "Eight prebuilt graph snapshots, one writer",
+                       "query": query, "unit": unit}
+    labels["server_count_us_per_request"] = {
+        "label": "Warm COUNT request", "suite": "Server core",
+        "dataset": "40,000 triples, one in-process client",
+        "query": "POST a full-graph COUNT and read the response body", "unit": "µs/request"}
+
+    for key, fmt, count in (("ntriples", "N-Triples", "35,000"), ("turtle", "Turtle", "25,000")):
+        labels[f"wasm_load_{key}_ns_per_triple"] = {
+            "label": f"WebAssembly load — {fmt}", "suite": "WebAssembly",
+            "dataset": f"{count} synthetic {fmt} triples",
+            "query": "Store.load under Node, release-wasm", "unit": "ns/triple"}
+    for key, desc in (("star_3", "three-pattern star"), ("filter_age", "age filter")):
+        labels[f"wasm_query_{key}"] = {
+            "label": f"WebAssembly query — {desc}", "suite": "WebAssembly",
+            "dataset": "25,000 synthetic Turtle triples",
+            "query": f"Store.query under Node, release-wasm, {desc}", "unit": "µs"}
+
     # 2) qlever-synthetic engine queries -> "Synthetic: <desc>, <mode>".
     for s in stems("qlever-synthetic/queries"):
         desc = SYN_DESC.get(s, s.replace("_", " "))

@@ -21,7 +21,7 @@ try {
     const run = spawnSync(process.execPath, [path.join(HERE, "size.mjs"), out], { encoding: "utf8" });
     assert.equal(run.status, 0, run.stderr);
     const envelope = JSON.parse(await readFile(out, "utf8"));
-    assert.equal(envelope.bundles.length, 4);
+    assert.equal(envelope.bundles.length, 5);
     const present = envelope.bundles.find((row) => row.crate === "sparq-rsp-wasm");
     assert.deepEqual(
       { status: present.status, raw_bytes: present.raw_bytes, sha256: present.sha256 },

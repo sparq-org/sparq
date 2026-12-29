@@ -57,6 +57,11 @@
   features: "iri-fast"
   test: true
 
+- name: "sparq-core (iri-resolution)"
+  crate: "sparq-core"
+  features: "iri-resolution"
+  test: true
+
 # sq-wihld (survey §A1): opt-in per-block Bloom filters on the high-NDV
 # leading column of a block-compressed permutation. OFF by default (lean core); this
 # leg runs the bloom equivalence + block-skip tests (compress::tests::bloom_*).
