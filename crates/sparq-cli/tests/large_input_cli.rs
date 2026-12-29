@@ -17,7 +17,7 @@ fn large() -> String {
 
 fn write(tag: &str, text: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let path = dir.join(format!("large-input-cli-{tag}.nt"));
+    let path = dir.join(format!("large-input-cli-{tag}-{}.nt", std::process::id()));
     std::fs::write(&path, text).expect("write N-Triples fixture");
     path
 }
@@ -63,11 +63,12 @@ fn redirected_standard_input_loads_as_through_the_reader() {
     let text = large();
     let path = write("redirected", &text);
     assert_eq!(rows(&redirected(&path, "3", 0)), "20");
-    // One thread always takes the reader. Whether that starts at the cursor of the shell or opens
-    // the file anew depends on the platform.
+    // Reading the file anew would include the row already consumed by the caller.
     let second = text.find('\n').unwrap() as u64 + 1;
-    let expected = rows(&redirected(&path, "1", second));
-    assert_eq!(rows(&redirected(&path, "3", second)), expected);
+    for threads in ["1", "3"] {
+        assert_eq!(rows(&redirected(&path, threads, second)), "19");
+        assert_eq!(rows(&redirected(&path, threads, text.len() as u64)), "0");
+    }
     std::fs::remove_file(path).unwrap();
 }
 
@@ -75,15 +76,24 @@ fn redirected_standard_input_loads_as_through_the_reader() {
 fn invalid_large_files_keep_the_error_and_the_exit_code() {
     let invalid = "<urn:s> <urn:p> .\n";
     for (tag, text) in [
+        ("small", invalid.to_owned()),
         ("first", format!("{invalid}{}", large())),
         ("last", format!("{}{invalid}", large())),
     ] {
         let path = write(tag, &text);
-        let expected = piped(&path, "3");
-        let message = String::from_utf8(expected.stderr).unwrap();
-        let message = message.strip_prefix("error loading /dev/stdin: ").unwrap();
-        assert!(!message.trim().is_empty());
+        // Use the reader itself as the reference. Two CLI paths could both
+        // lose the same part of the diagnostic.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let message = pool.install(|| {
+            sparq_core::Graph::load_reader_parallel(text.as_bytes(), "ntriples")
+                .err()
+                .unwrap()
+        });
         for (name, output) in [
+            ("/dev/stdin", piped(&path, "3")),
             ("/dev/stdin", redirected(&path, "3", 0)),
             (
                 path.to_str().unwrap(),
@@ -93,7 +103,11 @@ fn invalid_large_files_keep_the_error_and_the_exit_code() {
             assert_eq!(output.status.code(), Some(1), "{tag} {name}");
             assert!(output.stdout.is_empty(), "{tag} {name}");
             let stderr = String::from_utf8(output.stderr).unwrap();
-            assert_eq!(stderr, format!("error loading {name}: {message}"), "{tag}");
+            assert_eq!(
+                stderr,
+                format!("error loading {name}: {message}\n"),
+                "{tag}"
+            );
         }
         std::fs::remove_file(path).unwrap();
     }

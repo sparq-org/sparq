@@ -1,13 +1,20 @@
-//! Parses large files of one-line statements without holding their text. Each
-//! worker reads the chunk that it is about to parse, and the dictionaries of one
-//! batch of chunks are merged while the next batch is parsed. Term ids follow
-//! first occurrences, so they do not depend on the chunks.
+//! With `mmap` and `parallel` on Unix, try regular files of at least 8 MiB
+//! at offset zero. N-Triples can use any number of workers. Turtle needs
+//! one worker, the default parser (`native-ttl` off) and one statement
+//! per line after any leading directives. The first statement must end
+//! within the first 2 MiB. Uncertain cuts or scope force a full parse.
 //!
-//! Two limits of what this saves:
-//! - A chunk ends at a newline, so a line is held in full however long it is. A
-//!   file without newlines is one chunk. If it is invalid too, a caller such as
-//!   [`Graph::load_file`](crate::Graph::load_file) then reads it in full again.
-//! - The dictionaries and rows of two batches can be in memory at once.
+//! Each worker reads its own chunk. Chunks end at a newline or EOF, so
+//! even a line as long as the file stays in memory in full. While one
+//! batch merges, the next can parse. The dictionaries and rows of both
+//! batches can be live alongside the accumulated graph. If reserving
+//! space for the estimated row count fails, the vector grows as needed.
+//!
+//! Positional reads preserve the cursor. Reject a changed length, mtime
+//! or ctime and recheck each cut at a newline. On failure,
+//! [`Graph::load_file`](crate::Graph::load_file) buffers the whole file.
+//! Callers with a streaming reader can use
+//! [`Graph::load_file_in_chunks`](crate::Graph::load_file_in_chunks) instead.
 
 use super::PARALLEL_MIN_BYTES;
 use crate::{
@@ -88,14 +95,14 @@ impl<'a> FileText<'a> {
         Some(buffer)
     }
 
-    /// Reads one of the [`chunks`](Self::chunks) after `start`, unless it no longer
-    /// follows a newline.
-    fn chunk<'b>(&self, start: usize, range: &Range, buffer: &'b mut Vec<u8>) -> Option<&'b [u8]> {
-        if range.start == start {
+    /// Read the preceding byte along with the chunk so a changed
+    /// boundary cannot turn a line suffix into a new statement.
+    fn chunk<'b>(&self, separator: u8, range: &Range, buffer: &'b mut Vec<u8>) -> Option<&'b [u8]> {
+        if range.start == 0 {
             return self.read(range, buffer);
         }
         let bytes = self.read(&(range.start - 1..range.end), buffer)?;
-        bytes.strip_prefix(b"\n")
+        bytes.strip_prefix(&[separator])
     }
 
     /// The offset after the first newline at or after `from`, or the length. A
@@ -138,7 +145,7 @@ impl<'a> FileText<'a> {
 
     fn ntriples(&self) -> Option<Merge> {
         merge_chunks(&self.chunks(0), |chunk, buffer| {
-            let bytes = self.chunk(0, chunk, buffer)?;
+            let bytes = self.chunk(b'\n', chunk, buffer)?;
             let mut dict = Dict::with_capacity(nt_partial_capacity(bytes.len()));
             let rows = nt::parse_chunk(bytes, &mut dict).ok()?;
             Some((dict, rows))
@@ -172,14 +179,18 @@ impl<'a> FileText<'a> {
         if start == head.len() || std::str::from_utf8(&head[..start]).is_err() {
             return None;
         }
+        // A directive can share a line with the first statement. Recheck
+        // that boundary against the header, including when it was a newline.
+        let first = head[..start].last().copied().unwrap_or(b'\n');
+        let separator = |offset| if offset == start { first } else { b'\n' };
         let chunks = self.chunks(start).into_iter().map(|chunk| {
-            let bytes = self.chunk(start, &chunk, &mut buffer)?;
+            let bytes = self.chunk(separator(chunk.start), &chunk, &mut buffer)?;
             let newlines = count_chunk(bytes)?;
             Some((chunk, newlines + usize::from(!bytes.ends_with(b"\n"))))
         });
         let chunks = chunks.collect::<Option<Vec<_>>>()?;
         merge_chunks(&chunks, |(chunk, lines), buffer| {
-            let bytes = self.chunk(start, chunk, buffer)?;
+            let bytes = self.chunk(separator(chunk.start), chunk, buffer)?;
             std::str::from_utf8(bytes).ok()?;
             parse_group(&directives, bytes, *lines)
         })
@@ -335,6 +346,16 @@ mod tests {
     fn small_files_and_other_formats_are_not_chunked() {
         let dir = ScratchDir::create(&std::env::temp_dir(), "formats").unwrap();
         let path = dir.path().join("data");
+        // Even a line that spans the whole file is one chunk at the threshold.
+        let comment = "#".repeat(PARALLEL_MIN_BYTES);
+        for len in [PARALLEL_MIN_BYTES - 1, PARALLEL_MIN_BYTES] {
+            std::fs::write(&path, &comment[..len]).unwrap();
+            let file = File::open(&path).unwrap();
+            let ranges = FileText::new(&file).unwrap().chunks(0);
+            assert_eq!(ranges.len(), 1);
+            assert_eq!(ranges[0], 0..len);
+            assert_eq!(parse(&file, "nt").is_some(), len == PARALLEL_MIN_BYTES);
+        }
         // Valid in each of the formats.
         let row = "<urn:s> <urn:p> <urn:o> .\n";
         let text = row.repeat(PARALLEL_MIN_BYTES.div_ceil(row.len()));
@@ -357,6 +378,13 @@ mod tests {
         let file = File::open(&path).unwrap();
         let old = FileText::new(&file).unwrap();
         assert_eq!(old.parse("nt").unwrap().1.len(), 100);
+        // The old prefix is valid on its own. Only the length differs.
+        let prefix = FileText {
+            len: text.len() / 2,
+            ..old
+        };
+        assert_eq!(prefix.ntriples().unwrap().finish().1.len(), 50);
+        assert!(prefix.parse("nt").is_none());
         // Each time decides alone.
         for i in 0..4 {
             let mut other = old;
@@ -391,23 +419,56 @@ mod tests {
     }
 
     #[test]
+    fn a_short_read_discards_the_batches_already_parsed() {
+        let dir = ScratchDir::create(&std::env::temp_dir(), "short-read").unwrap();
+        let path = dir.path().join("data");
+        let line = b"<urn:s> <urn:p> <urn:o> .\n";
+        std::fs::write(&path, line.repeat(4)).unwrap();
+        let file = File::options().read(true).write(true).open(&path).unwrap();
+        let old = FileText::new(&file).unwrap();
+        in_pool(1, || {
+            let ranges = old.chunks(0);
+            let parsed = std::sync::atomic::AtomicUsize::new(0);
+            let result = merge_chunks(&ranges, |range, buffer| {
+                if range.start == ranges[1].start {
+                    file.set_len((range.end - 1) as u64).unwrap();
+                }
+                let chunk = old.chunk(b'\n', range, buffer)?;
+                let mut dict = Dict::new();
+                let rows = nt::parse_chunk(chunk, &mut dict).ok()?;
+                parsed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some((dict, rows))
+            });
+            assert!(result.is_none());
+            assert_eq!(parsed.into_inner(), 1);
+            assert!(old.ntriples().is_none());
+        });
+    }
+
+    #[test]
     fn chunks_follow_a_newline() {
         let dir = ScratchDir::create(&std::env::temp_dir(), "newline").unwrap();
         let path = dir.path().join("data");
-        std::fs::write(&path, "head\nchunk\n").unwrap();
+        let text = b"head\nchunk\n";
+        std::fs::write(&path, text).unwrap();
         let file = File::open(&path).unwrap();
         let file = FileText::new(&file).unwrap();
+        let mut buffer = Vec::new();
         for start in 0..file.len {
-            let mut buffer = Vec::new();
             let range = start..file.len;
-            let text = &b"head\nchunk\n"[start..];
-            // Something else may precede the first chunk.
-            assert_eq!(file.chunk(start, &range, &mut buffer), Some(text));
+            let suffix = &text[start..];
+            let next = file.chunk(b'\n', &range, &mut buffer);
+            assert_eq!(next, (start == 0 || start == 5).then_some(suffix));
             if start > 0 {
-                let next = file.chunk(0, &range, &mut buffer);
-                assert_eq!(next, (start == 5).then_some(text));
+                // The first statement may follow an inline directive.
+                assert_eq!(
+                    file.chunk(text[start - 1], &range, &mut buffer),
+                    Some(suffix)
+                );
             }
         }
+        std::fs::write(&path, "head chunk\n").unwrap();
+        assert!(file.chunk(b'\n', &(5..file.len), &mut buffer).is_none());
     }
 
     #[test]
@@ -449,9 +510,19 @@ mod tests {
         let dir = ScratchDir::create(&std::env::temp_dir(), "scope").unwrap();
         let path = dir.path().join("data");
         in_pool(1, || {
+            // A header may end at the start of a line or beside its first statement.
+            for separator in ["", " ", "\n"] {
+                let text = format!("@prefix : <http://a/> .{separator}:s :p :o .\n:s :p :o2 .");
+                std::fs::write(&path, text).unwrap();
+                let file = File::open(&path).unwrap();
+                let parsed = FileText::new(&file).unwrap().parse("ttl").unwrap();
+                assert_eq!(parsed.1.len(), 2);
+            }
             for line in [
                 "@prefix : <http://b/> .",
                 "PREFIX : <http://b/>",
+                "VeRsIoN\"1.2\"PREFIX : <http://b/> :s :p :o .",
+                ":s :p :o .VERSION'1.2'PREFIX : <http://b/> :s :p :o .",
                 "# note",
                 "",
             ] {
@@ -465,7 +536,8 @@ mod tests {
                     let file = File::open(&path).unwrap();
                     let file = FileText::new(&file).unwrap();
                     // A line before the first statement belongs to the header.
-                    assert_eq!(file.parse("ttl").is_some(), at == 1, "{line} {at}");
+                    let header = at == 1 && !line.to_ascii_lowercase().contains("version");
+                    assert_eq!(file.parse("ttl").is_some(), header, "{line} {at}");
                     let offset = lines[..at].iter().map(|line| line.len() + 1).sum();
                     let chunks = file.chunks(lines[0].len() + 1);
                     starts += usize::from(chunks.iter().any(|chunk| chunk.start == offset));

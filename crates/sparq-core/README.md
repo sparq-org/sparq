@@ -50,14 +50,11 @@ Ownership checks are advisory; concurrently creating nested stores or racing fil
 
 ## ✨ Features
 
-- **RDF parsing & ingest** — load Turtle, N-Triples, N-Quads and TriG from a `&str` or any
-  `Read`. Opt into `jsonld` or `rdfxml` for JSON-LD or RDF/XML. With `mmap`,
-  `Graph::load_file(path, format)` loads a UTF-8 file and folds named graphs into the
-  default graph. With `parallel`, on Unix, it reads large N-Triples files in chunks, and on one
-  thread also Turtle files with one statement per line, unless `native-ttl` is enabled. It
-  buffers other files. `Graph::load_file_in_chunks` returns `None` for those instead. For
-  compressed input, pass a gzip, bzip2 or zstd decoder to `load_reader*`.
-  There is no automatic detection or decompression ([guide](../../skills/data-formats/SKILL.md)).
+- **RDF parsing & ingest** — load Turtle, N-Triples, N-Quads and TriG from `&str` or `Read`. Opt into `jsonld` or `rdfxml` for JSON-LD or RDF/XML.
+  With `mmap`, `Graph::load_file` folds named graphs into the default graph. On Unix with `parallel`, chunks require a regular file of at least 8 MiB at offset zero.
+  N-Triples works on any thread count. Turtle needs one thread, `native-ttl` off, one statement per line after any directives and the first statement within 2 MiB.
+  A line can fill a whole chunk or file. Two batches of dictionaries and rows can coexist with the graph. A failed row reservation is skipped.
+  On failure `load_file` buffers the file. `Graph::load_file_in_chunks` returns `None` instead. Supply your own decoder to [stream compressed input](../../skills/data-formats/SKILL.md).
 - **Opt-in validated fast ingest** — the `iri-fast` feature (OFF by default) has the byte-level
   N-Triples/N-Quads loader validate every IRI against RFC-3987 through a prefix-memoized fast
   path in front of `oxiri` — accepting *exactly* what `oxiri` accepts (a mandatory

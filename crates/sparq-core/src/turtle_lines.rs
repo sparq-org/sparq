@@ -668,6 +668,25 @@ mod tests {
     }
 
     #[test]
+    fn version_changes_decline_before_replaying_a_header() {
+        let header = b"@prefix : <http://a/> .\n";
+        for keyword in [
+            "VERSION \"1.2\"",
+            "veRSion'1.2'",
+            "Version# comment\n\"1.2\"",
+        ] {
+            let change = format!("{keyword} PREFIX : <http://b/> :s :p :o .\n");
+            assert!(leading_directives(change.as_bytes()).is_none());
+            assert!(parse_group(header, change.as_bytes(), 1).is_none());
+            let body = format!(":s :p :o .\n  {change}");
+            assert!(count_block(body.as_bytes(), 0).is_none());
+            let joined = format!(":s :p :o .{change}");
+            assert!(parse_group(header, joined.as_bytes(), 1).is_none());
+        }
+        assert_eq!(count_block(b":a :p :x .\n:version :p :y .\n", 0), Some(2));
+    }
+
+    #[test]
     fn invalid_utf8_in_any_part_of_a_repeated_line_declines() {
         let row = "<urn:s> a <urn:test#name> .\n";
         let mut body = row.repeat(2).into_bytes();

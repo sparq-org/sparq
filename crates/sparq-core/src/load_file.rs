@@ -8,11 +8,14 @@ mod chunks;
 
 impl Graph {
     /// Loads one UTF-8 file with the same format names and default-graph semantics as
-    /// [`load_str`](Self::load_str). Requires the `mmap` feature. On Unix with `parallel`,
-    /// a large regular file of N-Triples is parsed in chunks and not held as a whole. On one
-    /// thread this includes Turtle with one statement per line, unless `native-ttl` is enabled.
-    /// Any other input is buffered first, and so is invalid input. For streaming input, see
-    /// [`load_reader`](Self::load_reader).
+    /// [`load_str`](Self::load_str). Requires `mmap`. With `parallel` on Unix, regular files of
+    /// at least 8 MiB can load in chunks. N-Triples works on any number of threads. Turtle
+    /// needs one thread, `native-ttl` off and one statement per line after any directives.
+    /// The first Turtle statement must end within the first 2 MiB.
+    ///
+    /// Each line stays in memory in full. Two batches of partial dictionaries and rows can
+    /// coexist. If chunks do not work, including on invalid input, this buffers the entire
+    /// file. For a streaming fallback, try [`Self::load_file_in_chunks`] first.
     ///
     /// File errors propagate unchanged. Invalid UTF-8, unknown formats and RDF parse
     /// errors return [`io::ErrorKind::InvalidData`].
@@ -341,8 +344,15 @@ mod tests {
             invalid[at] = 0xff;
             std::fs::write(&path, invalid).unwrap();
             let expected = std::fs::read_to_string(&path).unwrap_err();
-            let error = pools[1].install(|| Graph::load_file(&path, "ttl").err().unwrap());
-            assert_eq!(error.to_string(), expected.to_string());
+            for pool in &pools {
+                pool.install(|| {
+                    let file = File::open(&path).unwrap();
+                    assert!(Graph::load_file_in_chunks(&file, "ttl").is_none());
+                    let error = Graph::load_file(&path, "ttl").err().unwrap();
+                    assert_eq!(error.kind(), expected.kind());
+                    assert_eq!(error.to_string(), expected.to_string());
+                });
+            }
         }
     }
 }

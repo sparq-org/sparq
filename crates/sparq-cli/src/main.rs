@@ -1810,13 +1810,23 @@ enum Compression {
     Zstd,
 }
 
+// Opening these paths can start a new cursor at byte zero. Read the
+// original stream so a caller can consume a prefix before invoking us.
+fn is_stdin(path: &str) -> bool {
+    cfg!(unix) && matches!(path, "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")
+}
+
 /// Loads a large uncompressed file of N-Triples in chunks, several at a time. `None`
 /// leaves it to the reader, which also reports any error. With one rayon thread the
 /// reader is better, as it parses beside the reads and the merge.
 fn load_in_chunks(path: &str, format: &str) -> Option<sparq_core::Graph> {
     // Opening and closing a pipe would disturb its writer.
     let regular = || std::fs::metadata(path).is_ok_and(|meta| meta.is_file());
-    if rayon::current_num_threads() == 1 || split_compression(path).1.is_some() || !regular() {
+    if is_stdin(path)
+        || rayon::current_num_threads() == 1
+        || split_compression(path).1.is_some()
+        || !regular()
+    {
         return None;
     }
     sparq_core::Graph::load_file_in_chunks(&std::fs::File::open(path).ok()?, format)
@@ -1836,6 +1846,9 @@ fn split_compression(path: &str) -> (&str, Option<Compression>) {
 fn open_reader(path: &str) -> std::io::Result<Box<dyn std::io::Read + Send>> {
     #[cfg(test)]
     post_load_tests::record(post_load_tests::Event::Reader);
+    if is_stdin(path) {
+        return Ok(Box::new(std::io::stdin()));
+    }
     let file = std::fs::File::open(path)?;
     Ok(match split_compression(path).1 {
         Some(Compression::Gzip) => Box::new(flate2::read::MultiGzDecoder::new(file)),
@@ -2033,7 +2046,7 @@ fn load_quiet_raw(path: &str, format: &str) -> sparq_core::Graph {
         let dataset = matches!(format, "nquads" | "n-quads" | "trig" | "application/trig");
         // Hand the core loader the file so it can read ranges in parallel and
         // release the input before merging dictionaries and building indexes.
-        if !dataset && split_compression(path).1.is_none() {
+        if !dataset && !is_stdin(path) && split_compression(path).1.is_none() {
             return sparq_core::Graph::load_file(path, format)
                 .unwrap_or_else(|e| die(e.to_string()));
         }

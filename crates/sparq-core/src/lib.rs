@@ -13534,6 +13534,12 @@ mod tests {
             "VERSION \"1.2\"",
             "version '1.2' PREFIX : <http://b/> :s :p :o .",
             ":s :p :o .Version\"1.2\"@prefix x: <http://y/> .",
+            "vErSiOn# note\n'1.2'BASE<http://b/>",
+            ":s :p 42.VERSION'1.2'PREFIX x:<http://y/>",
+            ":s :p <<( :s x:p <<( :a :b :o )>> )>> .",
+            "BASE<http://b/>PREFIX x:<http://y/>",
+            "@prefix x:<http://y/>.@base<http://b/>.",
+            ":déjà x:p \"猫\" .",
             "@prefix nonsense .",
             "BASE<a b>",
             ":s :p .",
@@ -13594,6 +13600,25 @@ mod tests {
             if random(3) == 0 {
                 text.truncate(text.trim_end().len());
             }
+            // Damage a token or a separator, also inside the directive snapshot.
+            for _ in 0..[0, 0, 1, 2][random(4)] {
+                let mut at = random(text.len());
+                while !text.is_char_boundary(at) {
+                    at -= 1;
+                }
+                let chars = b".:#@{}<>\\\"'()[]\r\n\t |1Vxp";
+                let ch = char::from(chars[random(chars.len())]);
+                match random(3) {
+                    0 => text.insert(at, ch),
+                    1 => {
+                        text.remove(at);
+                    }
+                    _ => {
+                        text.remove(at);
+                        text.insert(at, ch);
+                    }
+                }
+            }
             let target = [2, 5, 64][random(3)];
             split[usize::from(trig)] += usize::from(chunks_match_serial(&text, trig, target));
         }
@@ -13633,6 +13658,16 @@ mod tests {
     fn a_version_is_not_delimited() {
         for text in ["VERSION \"1.2\" .", "version<a>", "Version <a> :s :p :o ."] {
             assert_eq!(next_sparql_directive_end(text.as_bytes(), 0), None, "{text}");
+        }
+        // Both scanners must see the directive after a dot, even without a space.
+        for keyword in ["vERsIon'1.2'", "VERSION\"1.2\"", "Version# note\n'1.2'"] {
+            let change = format!("{keyword} PREFIX : <http://b/> :s :p :o .");
+            assert!(turtle_unit_end(change.as_bytes(), 0).is_none());
+            let joined = format!(":s :p :o .{change}");
+            assert!(next_terminator(joined.as_bytes(), 0).is_none());
+            assert!(!is_one_statement(joined.as_bytes()));
+            let block = format!("{SCOPE_HEADER}:x :p :o . {{ {change} }}");
+            assert!(trig_chunks(block.as_bytes(), 2).is_none());
         }
         assert_eq!(next_sparql_directive_end(b"BASE<version>", 0), Some(13));
     }
