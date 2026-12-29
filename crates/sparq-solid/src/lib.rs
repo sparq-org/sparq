@@ -901,7 +901,8 @@ impl PodStore {
 
     /// [`PodStore::existing_provenance`] after a rebuild of the origins `replaced` names for
     /// writes to the access-control documents `written`: no other origin's resources, and no
-    /// other `.acr`, changed.
+    /// other `.acr`, changed. The resource of a written `.acr` is judged also when the view does
+    /// not read the document, since a WAC view derives no origin again for it.
     fn prune_provenance(&mut self, replaced: &[(String, Vec<[Term; 3]>)], written: &[String]) {
         let before = std::mem::take(&mut self.acr_controlled);
         let was = |r: &str| before.contains(r);
@@ -917,9 +918,10 @@ impl PodStore {
         if !self.acp_context.0.is_empty() {
             let resources = loader::ResourceGraphs::of(&self.graph);
             self.acp_context.0.retain(|r| {
-                !replaced
+                let derived = replaced
                     .iter()
-                    .any(|(origin, _)| origin == loader::iri_origin(r))
+                    .any(|(origin, _)| origin == loader::iri_origin(r));
+                !(derived || changed.contains_key(r))
                     || resources.holds(r)
                     || (controlled(r) && was(r))
             });

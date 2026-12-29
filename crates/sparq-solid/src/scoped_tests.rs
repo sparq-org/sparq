@@ -893,6 +893,44 @@ fn a_scoped_rebuild_follows_the_recorded_creators() {
     assert_equals_fresh(&store, true, "facts of a resource that is gone");
 }
 
+/// A WAC view reads no `.acr`, so writing one derives no origin again; the facts of the resource
+/// it governs go all the same.
+#[test]
+fn a_wac_view_forgets_the_facts_that_go_with_an_acr() {
+    let mut store = ready(false, 6, "");
+    let (resource, creator) = ("https://pod0.ex/e", agent(2));
+    let own = format!("{resource}.acr");
+    let control = format!("<{own}> <{ACP}accessControl> [ ] .");
+    store.put_acl(&own, &control, "turtle").expect("puts");
+    let mut staged = store.acp_context.0.clone();
+    staged.set_creator(resource, creator.as_str());
+    store
+        .commit_update(&[], Some(staged), false, true)
+        .expect("commits");
+    let target = spargebra::algebra::GraphTarget::NamedNode(NamedNode::new_unchecked(resource));
+    let effects = [sparq_engine::UpdateEffect::Drop(target)];
+    let staged = store.staged_provenance(&effects).expect("stages");
+    let rebuild = store.provenance_rebuilds(&staged);
+    store
+        .commit_update(&effects, staged, false, rebuild)
+        .expect("commits");
+    assert!(store.acp_context.0.creator(resource).is_some());
+
+    // A rebuild for another document clears the origins the drop left to be derived.
+    let other = "https://pod1.ex/";
+    let owner = format!(
+        "<#o> a <{ACL}Authorization> ; <{ACL}default> <{other}> ;\n\
+           <{ACL}agent> <{creator}> ; <{ACL}mode> <{ACL}Read> ."
+    );
+    store.put_acl(&format!("{other}.acl"), &owner, "turtle").expect("puts");
+    assert!(store.acp_context.0.creator(resource).is_some());
+
+    store.delete_acl(&own).expect("deletes");
+    assert_eq!(how(&store), (Some(0), None));
+    assert!(store.acp_context.0.creator(resource).is_none());
+    assert_equals_fresh(&store, false, "facts of a resource that is gone");
+}
+
 /// The check behind the token a rebuild takes may have been made for the other model: the
 /// rebuild makes it again, and replaces nothing.
 #[test]
