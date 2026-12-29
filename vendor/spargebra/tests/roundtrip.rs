@@ -244,11 +244,19 @@ mod tests {
         }
     }
 
+    // Debug PEG frames need extra space (see size_limits.rs). Exercise
+    // both parser and printer on an ordinary 2 MiB stack in release builds.
+    fn query_thread() -> std::thread::Builder {
+        std::thread::Builder::new().stack_size(if cfg!(debug_assertions) {
+            64 << 20
+        } else {
+            2 << 20
+        })
+    }
+
     #[test]
     fn deep_subselects_use_the_enclosing_braces() {
-        // Give the unoptimized parser the same stack as size_limits.rs.
-        std::thread::Builder::new()
-            .stack_size(64 << 20)
+        query_thread()
             .spawn(|| {
                 query(&format!(
                     "{}?s ?p ?o{}",
@@ -263,8 +271,7 @@ mod tests {
 
     #[test]
     fn redundant_delimiters_do_not_exhaust_the_nesting_limit() {
-        std::thread::Builder::new()
-            .stack_size(64 << 20)
+        query_thread()
             .spawn(|| {
                 let graphs = |n, body: &str| {
                     format!(
@@ -291,6 +298,37 @@ mod tests {
                         ")".repeat(128)
                     ));
                 }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn deep_and_wide_groups_keep_their_spelling() {
+        query_thread()
+            .spawn(|| {
+                let level = format!("{}MINUS {{", "GRAPH ?g{}".repeat(240));
+                let text = format!(
+                    "SELECT (SUM(?s) AS ?q) {{ {}{} }}",
+                    level.repeat(120),
+                    "}".repeat(120)
+                );
+                let printed = text.parse::<Query>().unwrap().to_string();
+                let level = format!("{}MINUS {{ ", "GRAPH ?g {  } ".repeat(240));
+                let expected = format!(
+                    "SELECT (SUM(?s) AS ?q) WHERE {{ {}{}",
+                    level.repeat(120),
+                    " }".repeat(121)
+                );
+                assert_eq!(printed, expected);
+
+                // Exercise the independent limit on operator depth, too.
+                query(&format!("SELECT ({}?s AS ?x) {{}}", "?s + ".repeat(509)));
+                query(&format!(
+                    "SELECT ?s {{ ?s ?p ?o {} }}",
+                    "OPTIONAL {} ".repeat(510)
+                ));
             })
             .unwrap()
             .join()
@@ -554,19 +592,41 @@ mod tests {
     fn a_narrower_projection_under_ask_is_a_subquery() {
         // The algebra has no marker distinguishing the implicit SELECT * of
         // ASK from a caller-supplied subquery. Retain every non-star list.
-        let Query::Select { pattern, .. } = "SELECT ?s { ?s ?p ?o }".parse::<Query>().unwrap()
-        else {
-            unreachable!()
-        };
-        let q = Query::Ask {
-            dataset: None,
-            pattern,
-            base_iri: None,
-        };
-        assert_eq!(
-            q.to_string().parse::<Query>().unwrap(),
-            "ASK { SELECT ?s { ?s ?p ?o } }".parse::<Query>().unwrap()
-        );
+        for suffix in ["", " ORDER BY DESC(?o) LIMIT 1 OFFSET 2"] {
+            let select = format!("SELECT ?s {{ ?s ?p ?o }}{suffix}");
+            let Query::Select { pattern, .. } = select.parse::<Query>().unwrap() else {
+                unreachable!()
+            };
+            // A subquery's order is lost when it becomes a multiset. A
+            // caller-supplied slice must stay inside, with the ordering.
+            for (keyword, q) in [
+                (
+                    "ASK",
+                    Query::Ask {
+                        dataset: None,
+                        pattern: pattern.clone(),
+                        base_iri: None,
+                    },
+                ),
+                (
+                    "CONSTRUCT {}",
+                    Query::Construct {
+                        template: Vec::new(),
+                        dataset: None,
+                        pattern: pattern.clone(),
+                        base_iri: None,
+                    },
+                ),
+            ] {
+                let expected = format!("{keyword} WHERE {{ {select} }}");
+                assert_eq!(
+                    q.to_string().parse::<Query>().unwrap(),
+                    expected.parse::<Query>().unwrap(),
+                    "{q}"
+                );
+            }
+            update(&format!("DELETE {{ ?s ?p ?o }} WHERE {{ {select} }}"));
+        }
     }
 
     #[test]

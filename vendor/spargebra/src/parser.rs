@@ -481,6 +481,8 @@ fn path_length(path: &PropertyPathExpression) -> usize {
 
 /// Levels of `path`, counting each operator and step as one.
 fn path_depth(path: &PropertyPathExpression) -> usize {
+    #[cfg(test)]
+    print_visit();
     1 + match path {
         PropertyPathExpression::NamedNode(_) | PropertyPathExpression::NegatedPropertySet(_) => 0,
         PropertyPathExpression::Reverse(p)
@@ -495,6 +497,16 @@ fn path_depth(path: &PropertyPathExpression) -> usize {
 
 /// Levels of `expression`, through the patterns of any `EXISTS` in it.
 fn expression_depth(expression: &Expression) -> usize {
+    expression_depth_with_groups(expression, &|_, _| {})
+}
+
+fn expression_depth_with_groups(
+    expression: &Expression,
+    group: &impl Fn(&GraphPattern, usize),
+) -> usize {
+    let expression_depth = |expr: &Expression| expression_depth_with_groups(expr, group);
+    #[cfg(test)]
+    print_visit();
     let deepest = |all: &[Expression]| all.iter().map(expression_depth).max().unwrap_or(0);
     1 + match expression {
         Expression::NamedNode(_)
@@ -521,12 +533,24 @@ fn expression_depth(expression: &Expression) -> usize {
         Expression::If(a, b, c) => {
             expression_depth(a).max(expression_depth(b)).max(expression_depth(c))
         }
-        Expression::Exists(pattern) => pattern_depth(pattern),
+        Expression::Exists(pattern) => pattern_depth_with_groups(pattern, group),
     }
 }
 
 /// Levels of `pattern`, through the expressions and paths in it.
-pub(super) fn pattern_depth(pattern: &GraphPattern) -> usize {
+fn pattern_depth(pattern: &GraphPattern) -> usize {
+    pattern_depth_with_groups(pattern, &|_, _| {})
+}
+
+/// The printer also needs the depths below standalone Group nodes.
+pub(super) fn pattern_depth_with_groups(
+    pattern: &GraphPattern,
+    group: &impl Fn(&GraphPattern, usize),
+) -> usize {
+    let pattern_depth = |p: &GraphPattern| pattern_depth_with_groups(p, group);
+    let expression_depth = |expr: &Expression| expression_depth_with_groups(expr, group);
+    #[cfg(test)]
+    print_visit();
     1 + match pattern {
         GraphPattern::Bgp { .. } | GraphPattern::Values { .. } => 0,
         GraphPattern::Path { path, .. } => path_depth(path),
@@ -548,13 +572,17 @@ pub(super) fn pattern_depth(pattern: &GraphPattern) -> usize {
                 OrderExpression::Asc(e) | OrderExpression::Desc(e) => expression_depth(e),
             })
             .fold(pattern_depth(inner), usize::max),
-        GraphPattern::Group { inner, aggregates, .. } => aggregates
-            .iter()
-            .map(|(_, aggregate)| match aggregate {
-                AggregateExpression::CountSolutions { .. } => 0,
-                AggregateExpression::FunctionCall { expr, .. } => expression_depth(expr),
-            })
-            .fold(pattern_depth(inner), usize::max),
+        GraphPattern::Group { inner, aggregates, .. } => {
+            let depth = pattern_depth(inner);
+            group(inner, depth);
+            aggregates
+                .iter()
+                .map(|(_, aggregate)| match aggregate {
+                    AggregateExpression::CountSolutions { .. } => 0,
+                    AggregateExpression::FunctionCall { expr, .. } => expression_depth(expr),
+                })
+                .fold(depth, usize::max)
+        }
         GraphPattern::Graph { inner, .. }
         | GraphPattern::Project { inner, .. }
         | GraphPattern::Distinct { inner }
@@ -1105,6 +1133,8 @@ pub(super) fn projection_scope(pattern: &GraphPattern) -> HashSet<Variable> {
 }
 
 pub(super) fn are_variables_bound(expression: &Expression, variables: &HashSet<Variable>) -> bool {
+    #[cfg(test)]
+    print_visit();
     match expression {
         Expression::NamedNode(_)
         | Expression::Literal(_)

@@ -502,21 +502,21 @@ reserved names itself is refused in that case too. `tests/update_prologue.rs` co
 
 ## 20. Print one level of solution modifiers at a time
 
-`Display` in `src/algebra.rs` reverses the order of `build_select` once per
-query level. A second slice, projection, duplicate modifier or ordering
-starts a subquery. In particular, printing an outer `LIMIT 1` over an inner
-`LIMIT 5` preserves both limits. The other query forms use their own
-projection rules, and an update's `WHERE` prints a group graph pattern.
+`src/algebra.rs` reverses `build_select` once per query level. Repeated
+modifiers start a subquery. A narrower projection under ASK or CONSTRUCT
+keeps its LIMIT with its ORDER BY. SPARQL has no syntax for an empty
+projection over a pattern with variables, so it prints as `*`.
 
-The printer restores aggregate calls at their uses within each SELECT,
-keeps grouping, HAVING and trailing VALUES in order, and preserves expression
-precedence and graph pattern scope. Long filters, paths, unions and triples
-blocks follow the association rule in §17. Deep queries reuse delimiters
-to stay within the nesting limit. The grammar and public algebra are unchanged.
+Each SELECT restores its own aggregate calls, grouping, HAVING and VALUES.
+The printer preserves expression precedence, group scope and §17's tree
+shapes. It caches subtree facts for one rendering to avoid repeated walks.
 
-`tests/roundtrip.rs` compares the parsed algebra before and after printing.
-The workspace adds seeded cases in `sparq-metamorph`, the W3C query and
-update corpus in `sparq-conformance`, and a `PodStore` comparison in
-`sparq-solid`. Fresh aggregate variables are compared by binding position
-and use. The tests also identify the internal names and caller-built shapes
-which have no exact spelling in SPARQL.
+In `src/update.rs`, `WITH <g>` denotes one default graph with `named: None`,
+and `USING <g>` denotes one with `named: Some([])`. In `src/term.rs`, when
+Unicode preprocessing would read a literal backslash followed by `u` or
+`U` as a codepoint escape, the printer spells the letter as `\u0075` or
+`\u0055`.
+
+`tests/roundtrip.rs` compares reparsed algebra. The workspace also checks
+seeded inputs, the W3C suites and a `PodStore` rewrite. Fresh aggregate
+names are compared by binding position and use.
