@@ -34,6 +34,9 @@ published crate enabling a removed feature of another published crate.
 USAGE
 =====
   python3 scripts/publish-strip.py --check   # report what would be stripped, write nothing
+  python3 scripts/publish-strip.py --check-tree  # can the manifests be stripped, does the guide
+                                             # list each published crate, and is the parser
+                                             # fork asked for by its version? (no tomlkit)
   python3 scripts/publish-strip.py           # rewrite the manifests (CI release only)
   python3 scripts/publish-strip.py --with-vendored   # + the sparq-spargebra fork
                                              # (bootstrap publish and dry runs)
@@ -41,20 +44,25 @@ USAGE
 Run it in a throwaway checkout (or `git stash`/`git checkout -- .` afterwards), then
 `cargo publish --allow-dirty ...`. Never commit the stripped manifests.
 
-Needs `tomlkit` (format-preserving TOML):
+Everything but `--check-tree` needs `tomlkit` (format-preserving TOML):
 `python3 -m pip install --require-hashes -r .github/requirements/publish-strip.txt`.
 """
 
 from __future__ import annotations
 
 import argparse
+import re
 import sys
+import tomllib
 from pathlib import Path
+
+from workspace_members import workspace_members
 
 try:
     import tomlkit
-except ImportError:  # pragma: no cover
-    sys.exit("publish-strip: needs tomlkit (python3 -m pip install tomlkit==0.13.3)")
+except ImportError:
+    tomlkit = None  # main() stops unless --check-tree is all that is asked
+GUIDE = "book/src/getting-started/rust-crates.md"
 
 DEP_KEYS = ("dependencies", "build-dependencies", "dev-dependencies")
 TARGET_KEYS = ("bin", "example", "test", "bench")
@@ -81,12 +89,13 @@ def _real_name(key, spec):
     return str(key)
 
 
-def load_workspace(root: Path):
-    ws = tomlkit.parse((root / "Cargo.toml").read_text(encoding="utf-8"))
+def load_workspace(root: Path, parse=None):
+    parse = parse or tomlkit.parse
+    ws = parse((root / "Cargo.toml").read_text(encoding="utf-8"))
     members = {}
-    for member in ws["workspace"]["members"]:
-        path = root / str(member) / "Cargo.toml"
-        doc = tomlkit.parse(path.read_text(encoding="utf-8"))
+    for member in workspace_members(root, ws["workspace"]):
+        path = root / member / "Cargo.toml"
+        doc = parse(path.read_text(encoding="utf-8"))
         publish = doc["package"].get("publish")
         publishable = publish is not False and publish != []
         members[str(doc["package"]["name"])] = (path, doc, publishable)
@@ -108,6 +117,8 @@ def plan(members):
     """Compute, per publishable crate, the dep keys and features to strip."""
     unpublished = {name for name, (_, _, pub) in members.items() if not pub}
     published = {name for name, (_, _, pub) in members.items() if pub}
+    if not published:
+        raise StripError("workspace contains no publishable crates")
     # dep key -> real package, per crate (normal/build only; dev handled separately).
     removed_deps: dict[str, set[str]] = {}
     dev_removed: dict[str, set[str]] = {}
@@ -229,14 +240,12 @@ def trim_workspace(root: Path, members, with_vendored: bool):
     enable stripped features cannot fail the packaging-time dependency resolution."""
     path = root / "Cargo.toml"
     ws = tomlkit.parse(path.read_text(encoding="utf-8"))
-    keep = {
-        str(members[name][0].parent.relative_to(root))
-        for name, (_, _, pub) in members.items()
-        if pub
-    }
-    for key in ("members", "default-members"):
-        if key in ws["workspace"]:
-            ws["workspace"][key] = [m for m in ws["workspace"][key] if str(m) in keep]
+    # Materialise the expanded paths: leaving a glob here would re-admit private crates.
+    keep = [p.parent.relative_to(root).as_posix() for p, _, pub in members.values() if pub]
+    workspace = ws["workspace"]
+    workspace["members"] = keep
+    if "default-members" in workspace:
+        workspace["default-members"] = [m for m in workspace["default-members"] if m in keep]
     # --with-vendored: path-dependency forks outside the workspace (vendor/spargebra ->
     # sparq-spargebra) join it, so `cargo publish --workspace [--dry-run]` packages them
     # first and verifies their dependants against the local copy. Used for the first
@@ -326,9 +335,50 @@ def apply(members, removed_deps, dev_removed, removed_feats):
         path.write_text(tomlkit.dumps(doc), encoding="utf-8")
 
 
+def tree_problems(root: Path) -> list[str]:
+    """What a change to any manifest, skill or guide page can break here."""
+    members = load_workspace(root, tomllib.loads)
+    problems = []
+    try:
+        plan(members)
+    except StripError as error:
+        problems.append(str(error))
+    published = {name for name, (_, _, pub) in members.items() if pub}
+    page = (root / GUIDE).read_text(encoding="utf-8")
+    rows = re.findall(r"^\| \[`(sparq-[a-z0-9-]+)`\](.*)", page, re.MULTILINE)
+    named = {name for name, _ in rows}
+    problems += [f"{GUIDE}: no row for the published crate {name}" for name in sorted(published - named)]
+    problems += [f"{GUIDE}: {name} has a row but is not published" for name in sorted(named - published)]
+    for name, rest in rows:
+        guide = re.search(r"/blob/main/(skills/[^)#]+)", rest)
+        if not guide:
+            problems.append(f"{GUIDE}: the row of {name} links no usage guide")
+        elif not (root / guide[1]).is_file():
+            problems.append(f"{GUIDE}: the row of {name} links {guide[1]}, which does not exist")
+    return problems + parser_problems(root)
+
+
+def parser_problems(root: Path) -> list[str]:
+    """A build here takes the parser fork by path, whatever version is asked for. A crate from
+    crates.io takes it by version, and an older one has no `resolve_iri_reference`."""
+    workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+    asked = workspace.get("dependencies", {}).get("spargebra", {})
+    if asked.get("package") != "sparq-spargebra" or not {"path", "version"} <= asked.keys():
+        return ["Cargo.toml: the workspace dependency spargebra is not the fork sparq-spargebra"]
+    fork = tomllib.loads((root / asked["path"] / "Cargo.toml").read_text(encoding="utf-8"))["package"]
+    if (fork["name"], fork["version"]) != (asked["package"], asked["version"]):
+        return [f"Cargo.toml: spargebra asks for {asked['package']} {asked['version']}, but "
+                f"{asked['path']} holds {fork['name']} {fork['version']}"]
+    if tuple(map(int, asked["version"].split("."))) < (0, 4, 7):
+        return [f"Cargo.toml: spargebra {asked['version']} has no resolve_iri_reference"]
+    return []
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--check", action="store_true", help="report only; write nothing")
+    parser.add_argument("--check-tree", action="store_true",
+                        help="check the manifests, the guide's crate table and the parser fork; needs no tomlkit")
     parser.add_argument(
         "--with-vendored",
         action="store_true",
@@ -336,10 +386,18 @@ def main(argv=None) -> int:
     )
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     args = parser.parse_args(argv)
-    members = load_workspace(args.root)
+    if args.check_tree:
+        problems = tree_problems(args.root)
+        print(f"publish-strip: {len(problems)} problem(s) in the tree")
+        for problem in problems:
+            print(f"  - {problem}")
+        return 1 if problems else 0
+    if tomlkit is None:
+        sys.exit("publish-strip: needs tomlkit (python3 -m pip install tomlkit==0.13.3)")
     try:
+        members = load_workspace(args.root)
         removed_deps, dev_removed, removed_feats = plan(members)
-    except StripError as error:
+    except (OSError, ValueError, StripError) as error:
         print(f"publish-strip: REFUSING: {error}", file=sys.stderr)
         return 1
     for name in sorted(removed_feats):

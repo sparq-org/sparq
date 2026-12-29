@@ -390,7 +390,7 @@ verifier relies on issuers deduplicating triples before signing.
 
 **Answers cover only the credentials the holder presents.** The holder can omit other eligible credentials, changing counts, rankings and absence. Set `min_credentials` to at least one for non-monotone plans. Admission conservatively requires this for negation, MINUS, OPTIONAL, groups, aggregates, slicing (including ORDER BY with LIMIT), IF and existence or compound Boolean values. For completeness use an issuer-certified collection or an agreed dataset. Include a credential count in the query if the verifier needs to see it.
 
-Upgrade both endpoints together to experimental, externally unaudited `algebra-bn254-v13` for direct public inputs on all exact shapes, including age and linkable answers. Regenerate setup, recompute the pinned digest of every status snapshot, pin the compiler revision with the full artifact and verifier key digests in trusted configuration and recreate requests.
+Upgrade both endpoints together to experimental, externally unaudited `algebra-bn254-v14` for every exact shape, including age and linkable answers. Regenerate setup, pin the compiler revision with the full artifact and verifier key digests in trusted configuration and recreate requests. Method identifiers stay unchanged.
 The setup header omits the compiler revision. Your application must check trusted revision metadata before calling `ReleaseSlot::receive`, which rejects earlier profiles before download and validates the key. `Incoming` takes only the verifier key pin. When pinning the full artifact, compare its SHA-256 with the trusted digest inside `fetch` before returning the bytes.
 Local matrix validation checks the actual order. For stored requests call `StoredRequest::check_profile(bytes)?` before setup retrieval or `HolderCache::prefetch`. It checks the size limit, exact compact JSON round trip, `QueryRequest` type and a single exact proof method with the current profile. Duplicate members fail this check.
 Use compact JSON with object keys recursively sorted as in RFC 8785 (by UTF-16 code units), including inside arrays. Sorting by code point gives a different order for supplementary characters. The profile screen follows the active JSON number backend. Only the full reader checks the typed request. Keep array order and duplicates in result rows. This rule also covers RDF JSON parameters, SELECT statement inputs and presentations, even with `serde_json/preserve_order`.
@@ -479,9 +479,14 @@ The routing driver includes both native schemes alongside hidden age,
 join-absence, payment-bag and group-count. `Approved::constraints()` reports
 the matrix size. Linkable proof bytes include all digest and signature pairs.
 
+### Joint exact answers
+
+Several holders can answer one request without showing each other their credentials. Three computing parties make the proof on secret shares with `Approved::joint`, `joint::Session::contribute`, `joint::Session::compute` and `StoredRequest::present_joint`. The verifier's code and the presentation are the ordinary ones.
+Soundness does not depend on the parties. Privacy needs at least two honest parties and a third that follows the protocol. Read [how to run it, what it covers and who learns what](references/exact-joint.md).
+
 ### General exact queries
 
-The [v13 upgrade](#exact-bounded-answers) applies to every schema, including closed
+The [v14 upgrade](#exact-bounded-answers) applies to every schema, including closed
 IRI projections. Mixed profiles fail before wallet selection. The upgrade itself
 preserves [signed credential encodings](../merkle-credentials/SKILL.md#signed-tables).
 Use fresh issuance for [name views](references/exact-order.md#signed-name-views)
@@ -491,6 +496,8 @@ credentials and regenerate their setup and pins. Read `Width::encoding` before
 using numeric bounds for [terminal products](references/exact-order.md#terminal-products) or signed views.
 `Setup::generate()` still selects the age and issuer template.
 Use `Setup::generate_for(&request)?` for general queries and set the maximum credential count, check flags and `max_results` before setup. The public template query travels in the artifact. Use public example constants.
+The circuit reserves `min(live_bound, max_results)` released rows up to 256 and proves the full cardinality. Keep `Error::TooManyRows` local. It precedes consent, and the scheduled service reports only a refusal.
+When `ResourceReport::public_tail` is true, the verifier reconstructs the core bag from the presented columns and replays [eligible final expressions and order](references/exact-order.md#final-projections) under the native evaluation budget. Both endpoints derive the split from the request.
 The holder recompiles this query and compares the actual request's algebra, page selection, variable wiring and bounds with the validated template. A new challenge, policy values or different scalar constants can reuse a key if the shape matches. Never select a plan from wallet contents.
 Use [`HolderCache::with_limits(n, bytes)`](references/exact-prover.md#holder-memory) for a count and byte budget. The defaults are eight artifacts and one GiB of tables.
 `ReleaseSlot::receive_with_cache` fetches the full artifact. A new key can reuse a local matrix across verifier pins when the public synthesis inputs match. A tight deadline can reveal prior use. Budget for cold validation and keep a separate cache per trust context. `receive` disables approval retention. Only the default shape uses the process-wide base matrix. Either path initializes it on first use.
@@ -607,7 +614,7 @@ A direct VALUES column keeps input order for SAMPLE and GROUP_CONCAT. SAMPLE tak
 For `NUMERIC4` use the canonical compact build as the parity reference. Other index sets may visit tied terms in a different order.
 Use [complete ranks for ordered answers](references/exact-order.md#ordering-and-aggregates). Direct copies retain scan order through transparent projections. On a complete release the verifier can order a visible quantity if the primary rank fixes every other projected value. Otherwise break quantity ties by signed object then subject if needed. DISTINCT retains the best complete rank even for hidden keys. Unresolved ties refuse before setup.
 For an observable private cut at least one ORDER BY key must depend on a value that the query leaves free. The planner follows live operands through BIND, SELECT aliases and projections to the operator that binds them, including joins, UNION, OPTIONAL, groups, paths and GRAPH. Constants, a VALUES column with one value and variables pinned by a FILTER supply nothing. For example, `ORDER BY (1)` refuses and so does `FILTER(?x=5) ORDER BY ?x`.
-The check reads the query and the schema, never the wallet or the request policy. It does not decide whether a filter can match, so an admitted page can be empty. Complete tie order still applies. With one credential, a direct subject order uses all signed words. Both `Setup::generate_for` and request admission check the signed table’s 256-byte issuer IRI limit. Recheck admission and setup loading when changing compiler revisions within v13.
+The check reads the query and the schema, never the wallet or the request policy. It does not decide whether a filter can match, so an admitted page can be empty. Complete tie order still applies. With one credential, a direct subject order uses all signed words. Both `Setup::generate_for` and request admission check the signed table’s 256-byte issuer IRI limit. Recheck admission and setup loading when changing compiler revisions within v14.
 Restrict SAMPLE to public choices, one possible occurrence or a fixed identity. An independent SELECT inside EXISTS starts a fresh scope and can sample public VALUES. A private mask that distinguishes individual members rules out that choice.
 Omit repeated GROUP BY alias keys. Rebuild setup, pins and requests for affected aggregates, copies, ordered releases and windows.
 See [ordering, aggregates and wide string projections](references/exact-order.md)

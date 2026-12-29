@@ -330,7 +330,7 @@ fn unbound_members_and_argument_errors_have_different_effects() {
         assert_eq!(row[3], int(5));
         assert_eq!(
             term_of(&graph, &local, row[4]),
-            Some(Literal::new_simple_literal("5|2").into())
+            (!fail).then(|| Literal::new_simple_literal("5|2").into())
         );
     }
 }
@@ -907,4 +907,27 @@ fn limits_choose_the_path() {
     });
     let cancelled = crate::QueryBudget::cancelled_by(std::sync::Arc::new(true.into()));
     assert!(run(&cancelled).is_err());
+}
+
+#[test]
+fn group_concat_rejects_blank_nodes_and_triple_terms_in_both_id_folds() {
+    let (inner, vars, aggs) = group(
+        "SELECT (GROUP_CONCAT(?v) AS ?a) (GROUP_CONCAT(DISTINCT ?v) AS ?b) WHERE { ?s <urn:p> ?v }",
+    );
+    for member in ["_:b", "<<( <urn:s> <urn:p> 1 )>>"] {
+        let data = format!("<urn:s> <urn:p> 'ok', {member} .");
+        let graph = Graph::load_str(&data, "turtle").unwrap();
+        let mut local = LocalVocab::for_dataset(&graph);
+        let scan = try_group_scan(&graph, &mut local, &inner, &vars, &aggs).unwrap().unwrap();
+        assert_eq!(terms(&graph, &local, &scan.rows), [[None, None]], "{data}");
+        let input = eval_modified(&graph, &mut local, &inner).unwrap();
+        let rows = try_group_rows(&graph, &mut local, &input, &vars, &aggs).unwrap().unwrap();
+        assert_eq!(terms(&graph, &local, &rows), [[None, None]], "{data}");
+        let (inner, vars, aggs) = group(
+            "SELECT (GROUP_CONCAT(COALESCE(?v)) AS ?a) (GROUP_CONCAT(DISTINCT COALESCE(?v)) AS ?b) WHERE { ?s <urn:p> ?v }",
+        );
+        let input = eval_modified(&graph, &mut local, &inner).unwrap();
+        let rows = try_group_rows(&graph, &mut local, &input, &vars, &aggs).unwrap().unwrap();
+        assert_eq!(terms(&graph, &local, &rows), [[None, None]], "{data}");
+    }
 }

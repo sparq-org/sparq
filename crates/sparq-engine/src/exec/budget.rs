@@ -58,6 +58,8 @@ pub(in crate::exec) struct Limits {
     extra_bytes: usize,
     temporal_year_range: Option<(i64, i64)>,
     strict_numeric_capacity: bool,
+    canonical_answers: bool,
+    full_comparison: bool,
     ebv_semantics: crate::EbvSemantics,
     cancel: Option<CancelPtr>,
     /// The query can start over with its ordinary plan ([`with_query_budget`]).
@@ -76,6 +78,8 @@ const OFF: Limits = Limits {
     extra_bytes: 0,
     temporal_year_range: None,
     strict_numeric_capacity: false,
+    canonical_answers: false,
+    full_comparison: false,
     ebv_semantics: crate::EbvSemantics::Rec2013,
     cancel: None,
     restartable: false,
@@ -197,6 +201,8 @@ fn install(b: &QueryBudget, ebv_semantics: crate::EbvSemantics, restartable: boo
             extra_bytes: 0,
             temporal_year_range: b.temporal_year_range,
             strict_numeric_capacity: b.strict_numeric_capacity,
+            canonical_answers: b.canonical_answers,
+            full_comparison: b.strict_numeric_capacity || b.canonical_answers,
             ebv_semantics,
             cancel,
             restartable,
@@ -287,6 +293,11 @@ pub(crate) fn with_ordinary_plans<T>(f: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(ORDINARY_PLANS.with(|o| o.replace(true)));
     f()
+}
+
+#[inline]
+pub(crate) fn canonical_answers() -> bool {
+    ACTIVE.with(|a| a.get().canonical_answers)
 }
 
 pub(super) fn ebv_semantics() -> crate::EbvSemantics {
@@ -845,6 +856,12 @@ pub(in crate::exec) fn working_set_limited() -> bool {
         let limits = a.get();
         limits.max_rows != usize::MAX || limits.max_bytes != usize::MAX
     })
+}
+
+/// These modes need both RDF operands, including their datatype and lexical form.
+#[inline]
+pub(super) fn full_comparison() -> bool {
+    ACTIVE.with(|a| a.get().full_comparison)
 }
 
 /// Repeating a SERVICE request or a caller's callback can have observable

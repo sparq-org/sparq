@@ -54,7 +54,7 @@ rdfxml = ["sparq-core/rdfxml"]
 # Dependency features may still be enabled by other workspace members. The shipping
 # RDF writers are enabled independently for syntax C14N and Eval; library defaults stay lean.
 # When OFF the runner compiles to a single self-SKIP `#[test]`; when ON it drives the suite
-# through the REAL parse (oxjsonld via sparq-core) + write (serialize-rdf via
+# through the REAL parse (sparq-core) + write (serialize-rdf via
 # sparq-engine) paths and asserts the pinned floors. Forwards to both upstream
 # features and links `oxjsonld` directly (to re-parse the writer's JSON-LD output
 # back to RDF for the fromRdf semantic-equivalence comparison).

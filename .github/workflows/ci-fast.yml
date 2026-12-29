@@ -78,7 +78,38 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
-      # THE ONE DECISION POINT, and the first step: everything below is keyed on its
+      # A repeated run checks out the original merge. The pull ref may lag main too.
+      - name: A re-run tests main as it is now
+        id: refresh
+        if: github.event_name == 'pull_request' && github.run_attempt > 1
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$PR_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse --verify HEAD^2)" = "$PR_HEAD"
+          git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
+          main=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')
+          # Fetch just enough history to merge the two commits, even on an old branch. Both
+          # are named by their hash: git does not deepen a branch whose tip it already has.
+          ready=false
+          for depth in 32 128 512 2048; do
+            git fetch --no-tags --depth="$depth" origin "$main" "$PR_HEAD"
+            if base=$(git merge-base "$main" "$PR_HEAD"); then
+              # A shallow side branch can hide a closer common ancestor.
+              roots=$(git rev-list --max-parents=0 "$main" "$PR_HEAD" --not "$base")
+              if [ -z "$roots" ]; then ready=true; break; fi
+            fi
+          done
+          if ! "$ready"; then echo "Cannot verify the merge base on main" >&2; exit 1; fi
+          tree=$(git merge-tree --write-tree "$main" "$PR_HEAD")
+          merge=$(git -c user.name=ci-fast -c user.email=ci-fast@invalid \
+            commit-tree "$tree" -p "$main" -p "$PR_HEAD" -m "Test the pull request on current main")
+          git checkout --quiet --detach "$merge"
+          test "$(git show -s --format=%P HEAD)" = "$main $PR_HEAD"
+          git diff --quiet HEAD --
+          echo "merge=$merge" >> "$GITHUB_OUTPUT"
+      # THE ONE DECISION POINT: everything below is keyed on its
       # outputs. It classifies the diff from PATHS ALONE before it ever calls cargo, so a
       # change with no Rust effect leaves every step below skipped.
       #
@@ -99,8 +130,12 @@ jobs:
       #   * that fails too                                -> the job fails.
       - name: What must this change run?
         id: plan
+        env:
+          REFRESHED_MERGE: ${{ steps.refresh.outputs.merge }}
         run: |
           set -uo pipefail
+          # The planner verifies HEAD against the SHA of the merge it must test.
+          if [ -n "${REFRESHED_MERGE:-}" ]; then export GITHUB_SHA="$REFRESHED_MERGE"; fi
           planner=scripts/ci_fast_scope.py
           plan="$RUNNER_TEMP/plan"
           names=$(grep -oE 'steps\.plan\.outputs\.[a-z_]+' .github/workflows/ci-fast.yml | sed 's/.*\.//' | sort -u)
@@ -185,10 +220,24 @@ jobs:
           else
             echo "no manifest, no lock and not the check itself changed"
           fi
-      # Counts that any new crate, attribute or test moves. A stale one fails the site build
-      # and the documentation checks of every later change. Reads files only.
+      # Records that an ordinary change elsewhere makes stale: a new crate, a test, a raised
+      # floor or a renamed file. A stale one fails the site build or the checks of every later
+      # change. They read files only. docs-quality.yml leaves them to this step.
       - name: The recorded counts match their sources
-        run: scripts/ci-new-failure.sh python3 scripts/verify-paper-evidence.py
+        run: |
+          rc=0
+          for check in \
+            "verify-paper-evidence.py --strict" \
+            "coverage-gate.py --check-tracked" \
+            "coverage-presence.py --check" \
+            "check-inference-report-drift.py" \
+            "check-feature-test-execution.py --check" \
+            "ci_audit_inputs.py --map-only" \
+            "publish-strip.py --check-tree"
+          do
+            scripts/ci-new-failure.sh python3 scripts/$check || rc=1
+          done
+          exit "$rc"
       # `shared-key` and not the job id: a key with the job id in it could only ever be
       # written by a job called `ci-fast`, and nothing on main is called that. ci-main.yml's
       # `test` job saves THIS key and warms it for the legs this job runs most.

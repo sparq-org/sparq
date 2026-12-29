@@ -485,7 +485,7 @@ fn groups_charge_only_retained_values_and_count_every_member_once() {
 
 #[cfg(not(feature = "vectorized"))]
 #[test]
-fn distinct_keys_count_even_when_the_concat_is_empty() {
+fn distinct_keys_count_even_when_the_concat_has_no_answer() {
     let data: String = (0..16)
         .map(|i| format!("<urn:s> <urn:p> <<( <urn:x> <urn:y> {i} )>> .\n"))
         .collect();
@@ -508,10 +508,7 @@ fn distinct_keys_count_even_when_the_concat_is_empty() {
             let mut local = LocalVocab::for_dataset(&graph);
             let result = id_groups::try_group_rows(&graph, &mut local, &b, &[], &aggs)?;
             if let Some(rows) = &result {
-                assert_eq!(
-                    term_of(&graph, &local, rows[0][0]),
-                    Some(Term::Literal(Literal::new_simple_literal("")))
-                );
+                assert_eq!(rows[0][0], NO_ID);
             }
             Ok(result.is_some())
         });

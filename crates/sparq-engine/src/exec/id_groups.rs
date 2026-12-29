@@ -117,6 +117,7 @@ impl<'q> Plan<'q> {
             AggregateFunction::Count => Fold::Count,
             AggregateFunction::Sum => Fold::Sum,
             AggregateFunction::Avg => Fold::Avg,
+            AggregateFunction::Min | AggregateFunction::Max if budget::canonical_answers() => return None,
             AggregateFunction::Min => Fold::Min,
             AggregateFunction::Max => Fold::Max,
             AggregateFunction::Sample => Fold::Sample,
@@ -564,14 +565,14 @@ impl<'a> Terms<'a> {
         Ok(Answer::Member(best.map_or(NO_ID, |best| best.id)))
     }
 
-    /// Adds a member to a GROUP_CONCAT. A term without a string form is skipped.
+    /// Returns false for a bound member without a string form.
     fn append(
         &self,
         id: Id,
         sep: &str,
         text: &mut Option<String>,
         meter: &mut Meter,
-    ) -> Result<(), crate::BudgetExceeded> {
+    ) -> Result<bool, crate::BudgetExceeded> {
         use std::fmt::Write;
         let before = text.as_ref().map_or(0, String::len);
         let mut push = |parts: std::fmt::Arguments| {
@@ -590,12 +591,12 @@ impl<'a> Terms<'a> {
             Some(dict::TermParts::Lit { value, .. }) => push(format_args!("{value}")),
             Some(dict::TermParts::Iri { prefix, suffix }) => push(format_args!("{prefix}{suffix}")),
             _ => {
-                if let Some(value) = value_str(&self.value(id, meter)?) {
-                    push(format_args!("{value}"));
-                }
+                let Some(value) = string_form(&self.value(id, meter)?) else { return Ok(false) };
+                push(format_args!("{value}"));
             }
         }
-        meter.read(text.as_ref().map_or(0, String::len) - before)
+        meter.read(text.as_ref().map_or(0, String::len) - before)?;
+        Ok(true)
     }
 }
 
@@ -655,7 +656,9 @@ impl Work {
             Fold::Concat(sep) => {
                 let mut text = None;
                 for id in bound {
-                    terms.append(id, sep, &mut text, meter)?;
+                    if !terms.append(id, sep, &mut text, meter)? {
+                        return Ok(Answer::New(Value::Error));
+                    }
                 }
                 Answer::New(Value::Term(Term::Literal(Literal::new_simple_literal(text.unwrap_or_default()))))
             }
@@ -732,12 +735,16 @@ fn fold_values<'a>(
     let mut sum = Some(Num::Int(0));
     let mut best: Option<(Computed, Option<Dec>)> = None;
     let mut text: Option<String> = None;
+    // GROUP_CONCAT has no answer once one member has failed or has no string form.
+    let mut failed = false;
     let mut live = scratch;
     computed::evaluate(members, eval, &mut live, |value, live| {
         match value {
             Computed::Value(Value::Unbound) => return true,
             Computed::Value(Value::Error) => {
                 sum = None;
+                failed = true;
+                text = None;
                 return true;
             }
             _ => {}
@@ -771,24 +778,27 @@ fn fold_values<'a>(
                 }
             }
             Fold::Sample if best.is_none() => best = Some((value, None)),
-            Fold::Concat(sep) => {
+            Fold::Concat(sep) if !failed => {
                 // DISTINCT still retains the key of a member without a string form.
                 let owned;
                 let s = match &value {
                     Computed::Text(s, _) => Some(s.as_ref()),
                     Computed::Iri(iri) => Some(*iri),
                     Computed::Value(v) => {
-                        owned = value_str(v);
+                        owned = string_form(v);
                         owned.as_deref()
                     }
                 };
-                if let Some(s) = s {
-                    if let Some(text) = &mut text {
+                match (s, &mut text) {
+                    (None, _) => {
+                        failed = true;
+                        text = None;
+                    }
+                    (Some(s), Some(text)) => {
                         text.push_str(sep);
                         text.push_str(s);
-                    } else {
-                        text = Some(s.to_owned());
                     }
+                    (Some(s), None) => text = Some(s.to_owned()),
                 }
             }
             _ => {}
@@ -814,6 +824,7 @@ fn fold_values<'a>(
         Fold::Min | Fold::Max | Fold::Sample => {
             Answer::New(best.map_or(Value::Unbound, |(v, _)| v.into()))
         }
+        Fold::Concat(_) if failed => Answer::New(Value::Error),
         Fold::Concat(_) => Answer::New(Value::Term(Term::Literal(Literal::new_simple_literal(
             text.unwrap_or_default(),
         )))),
