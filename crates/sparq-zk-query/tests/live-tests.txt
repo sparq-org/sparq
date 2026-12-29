@@ -98,5 +98,7 @@ live tests/proofs.rs::pq_ml_dsa_request_round_trip
 live tests/solid_paths.rs::pq_checks_issuer_signature
 live tests/solid_paths.rs::pq_checks_released_message
 live tests/solid_paths.rs::pq_checks_released_key
+live tests/solid_paths.rs::pq_checks_released_method
+live tests/solid_paths.rs::pq_checks_released_issuer
 live tests/solid_paths.rs::pq_checks_signed_holder_literal
 live tests/solid_paths.rs::pq_checks_issuer_membership

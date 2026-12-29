@@ -16,6 +16,9 @@ use crate::{
     envelope_policy::{self, CanonicalSet, PolicyInput, PublicPolicy},
     interp::{Cell, CredentialCells, Dataset, EncodeTerm, Word},
     plan::IssuerSuite,
+    revealed::{
+        check_count, resolve_issuers, RecordIdentifiers, RevealedInputs, Source, MERKLE_ROOT,
+    },
     Error,
 };
 use oxrdf::{NamedNode, Quad, Term};
@@ -333,38 +336,54 @@ pub type Presentation = crate::presentation::Presentation<ReleasedSignature>;
 /// One released ML-DSA-44 signature as presented beside the proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleasedSignature {
+    pub identifiers: RecordIdentifiers,
     pub key: Box<[u8; member_mldsa::KEY_BYTES]>,
     pub message: Word,
     pub signature: Vec<u8>,
 }
 
 /// Verifier check for `mldsa44-poseidon2-merkle-2026`: every released
-/// signature verifies natively, and the proof's public revealed messages and
-/// keys are exactly these messages and key encodings, in order.
+/// signature verifies natively under the listed key of its verification method.
+/// The proof's public blocks are exactly these messages, key encodings and the
+/// term hashes of the verification methods and listed issuers, in order.
 pub fn verify_released(
     signatures: &[ReleasedSignature],
-) -> Result<crate::statement::RevealedInputs, Error> {
-    if signatures.len() > crate::capacity::MAX_CREDENTIALS as usize {
-        return Err(Error::Capacity("revealed credential count".into()));
-    }
-    let mut messages = Vec::with_capacity(signatures.len());
-    let mut keys = Vec::with_capacity(signatures.len());
-    for s in signatures {
+    members: &[PqTrustMember],
+) -> Result<RevealedInputs, Error> {
+    check_count(signatures.len())?;
+    let records: Vec<_> = signatures
+        .iter()
+        .map(|s| (&s.identifiers, member_mldsa::key_word(&s.key)))
+        .collect();
+    let issuers = resolve_issuers(
+        &records,
+        (MERKLE_ROOT, IssuerSuite::MlDsa44.name()),
+        Source::Policy,
+        members
+            .iter()
+            .map(|m| (&m.issuer, &m.verification_method, m.key_word)),
+    )?;
+    let mut inputs = RevealedInputs::default();
+    for (s, issuer) in signatures.iter().zip(issuers) {
         let message = credential::field(s.message)?;
         if !member_mldsa::verify_message(&s.key, message, &s.signature) {
             return Err(Error::Invalid("revealed credential signature".into()));
         }
         // As for the default member's revealed mode, an exact repeat refuses
         // here and the circuit checks identity on the private openings.
-        if messages.contains(&s.message) {
+        if inputs.messages.contains(&s.message) {
             return Err(Error::DuplicateCredential);
         }
-        messages.push(s.message);
         let key = member_mldsa::key_cell(&s.key).map_err(suite_error)?;
         // The suite cell encoding, as in the default member's revealed mode.
-        keys.push(suite::field_bytes(key.enc));
+        inputs.push(
+            s.message,
+            suite::field_bytes(key.enc),
+            &s.identifiers.verification_method,
+            &issuer,
+        )?;
     }
-    Ok(crate::statement::RevealedInputs::from_parts(messages, keys))
+    Ok(inputs)
 }
 
 /// Released signatures of ML-DSA-44 credentials, in presentation order.
@@ -373,6 +392,10 @@ pub fn released_signatures(credentials: &[PqCredential]) -> Result<Vec<ReleasedS
         .iter()
         .map(|c| match &c.issuer {
             PqIssuer::MlDsa44 { key, signature } => Ok(ReleasedSignature {
+                identifiers: RecordIdentifiers::merkle(
+                    IssuerSuite::MlDsa44.name(),
+                    c.trust_member()?.verification_method,
+                ),
                 key: key.clone(),
                 message: suite::field_bytes(c.signed_message()?),
                 signature: signature.clone(),

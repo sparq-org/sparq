@@ -8,10 +8,7 @@ name: deploy-lint
 
 on:
   push:
-    paths:
-      - "deploy/**"
-      - ".github/workflows/deploy-lint.yml"
-  pull_request:
+    branches: [main]
     paths:
       - "deploy/**"
       - ".github/workflows/deploy-lint.yml"
@@ -22,8 +19,8 @@ permissions:
 
 # One run per PR or branch and event; a newer push cancels the superseded run.
 concurrency:
-  group: deploy-lint-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
-  cancel-in-progress: true
+  group: deploy-lint-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   confidential-space-recipe:
@@ -45,9 +42,12 @@ jobs:
   helm-validate:
     name: Helm lint, render, and schema validation (advisory)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-6' || format('{0}-helm-validate', github.run_id) }}
+      queue: max
     steps:
       - name: Checkout
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install checksum-pinned validators
         run: |

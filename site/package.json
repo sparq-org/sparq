@@ -15,6 +15,7 @@
     "prebuild": "node scripts/sync-wasm.mjs && node scripts/bundle-wasm-esm.mjs && node scripts/sync-benchmarks.mjs && node scripts/sync-zk-catalog.mjs && node scripts/build-papers.mjs && node scripts/build-specs.mjs",
     "build": "next build --webpack",
     "postbuild": "node scripts/check-bundle.mjs",
+    "build:dev-react": "rm -rf .next && cross-env NODE_ENV=development SPARQ_DEV_REACT_EXPORT=1 next build --webpack && rm -rf .next",
     "check:bundle": "node scripts/check-bundle.mjs",
     "build:tauri": "cross-env NEXT_PUBLIC_BASE_PATH= npm run build",
     "start": "npx --yes serve out",
