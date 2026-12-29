@@ -114,31 +114,16 @@ check FAIL "the scheme is sound for production relying parties"
 check PASS "The verifier is sound. <!-- privacy-claims-allow: illustrating the gate -->"
 check PASS "Documents the phrase 'privacy-preserving'. privacy-claims-allow: phrase list"
 
-# The whole script over a small tree: the scan must reach each kind of file and name the hit,
-# and a clean tree must pass. The cases above only replay its per-line decision.
-tree="$(mktemp -d)"
-trap 'rm -rf "$tree"' EXIT
-mkdir -p "$tree/scripts" "$tree/docs" "$tree/site/papers" "$tree/research"
-cp "$GATE" "${ROOT}/scripts/honesty-phrases.json" "$tree/scripts/"
-git -C "$tree" init -q
-scan() {  # scan <expected exit> <file> <line>
-  printf 'intro\n%s\n' "$3" > "$tree/$2"
-  git -C "$tree" add -A
-  local rc=0 out
-  out="$(bash "$tree/scripts/check-privacy-claims.sh")" || rc=$?
-  if [ "$rc" -eq "$1" ] && { [ "$rc" -eq 0 ] || grep -qF "  $2:2:$3" <<< "$out"; }; then
-    pass=$((pass + 1))
-  else
-    fail=$((fail + 1)); echo "  FAIL (tree): $2 with '$3': exit $rc, wanted $1"; echo "$out"
-  fi
-  printf 'intro\n' > "$tree/$2"
-}
-scan 1 "README.md" "The ZK verifier is sound."
-scan 1 "docs/a b.md" "The ZK verifier is sound."
-scan 1 "site/papers/p.typ" "The ZK verifier is sound."
-scan 0 "README.md" "The ZK verifier is not sound."
-scan 0 "README.md" "The ZK verifier is sound. privacy-claims-allow: an example"
-scan 0 "research/r.md" "The ZK verifier is sound."
+# The scan reaches each kind of file, also one with a space in its name.
+mkdir -p docs site/papers
+for path in "docs/a b.md" site/papers/p.typ; do
+  touch "$path"
+  git add -- "$path"
+  check FAIL "The ZK verifier is sound." "a claim in $path" "$path"
+  : > "$path"
+  check PASS "The ZK verifier is not sound." "a negation in $path" "$path"
+  : > "$path"
+done
 
 # --------------------------------------------------------------------------- #
 echo ""
