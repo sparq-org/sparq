@@ -31,7 +31,7 @@ graph, and refuse any other, including an expiry or a proof value:
   time zone (`Z` or an offset, including `-00:00`)
 
 Issuance canonicalizes an equivalent configuration. Verification requires the
-canonical text. Issuance and verification of every member also refuse a document literal that
+canonical text. Only the original Ed25519/SHA-256 and Schnorr/Poseidon2 members apply MRK-62. They refuse a document literal that
 contains U+0000 to U+0009, U+000B, U+000C, U+000E to U+001F, U+007F, U+FFFE or U+FFFF.
 
 For blank-node hashing and canonical output every member uses
@@ -150,6 +150,118 @@ vectors cross-checked by `crates/sparq-zk/tests/hbs_noir_vectors.rs`) and
 `zk/noir-query/core/src/suite_pq.nr` (member openings and holder binding).
 Poseidon2 is not an approved LMS hash: the construction is LMS-shaped, not a
 conforming RFC 8554 implementation.
+
+## The indexed member
+
+`indexed::{issue, issue_deterministic, verify, signed_message, metadata, matches,
+suite_id}` is the indexed revision `schnorr-poseidon2-merkle-pos-2026`
+(`indexed::NAME`). See the PI member in the
+[Merkle cryptosuite specification](../../site/specs/zk-merkle-cryptosuite.typ).
+
+Build the complete proof configuration with
+`sparq_merkle_suite::configuration(indexed::NAME, &method, created)`.
+The ordinary and indexed members each require their own suite name, both when
+issuing a credential and when verifying it. Reissue credentials signed with
+a shorter configuration.
+
+**Suite identifier.** `indexed::suite_id()` is the member's own name hashed under
+the shared length-bound byte hash of the Poseidon2 member,
+`hash_bytes(SUITE_DOMAIN, "schnorr-poseidon2-merkle-pos-2026")`, mirrored in Noir
+as the pinned `INDEXED_SUITE_ID` and checked against the Rust value by
+`crates/sparq-merkle-suite/tests/noir_pin.rs`.
+
+Below, `P(..)` is the member's Poseidon2 field hash over the listed field
+elements, in that order.
+
+**Trees.** The primary tree is the Poseidon2 member's, unchanged: the strictly
+increasing private quad hashes of the canonical document. The index tree is a
+second tree over the **same** quad hashes in the P-O-S index-key order
+
+```text
+(identity(p), key(o), identity(o), identity(s), identity(g))
+```
+
+compared as unsigned 32-byte big-endian field integers. Both trees use the same
+`leaf(quad_hash, salt, position) = P(LEAF_DOMAIN, quad_hash, P(SALT_DOMAIN, salt,
+position))`, the same `P(NODE_DOMAIN, left, right)` node hash and the same minimal
+tree with zero padding. There is **no tree discriminator in the leaf salt**: the
+two trees are distinguished by their place in the signed message, not by their
+leaves, and the same quad at the same position in both trees has the same leaf.
+
+**Signed message.** One Schnorr signature over
+
+```text
+P(MESSAGE_DOMAIN, suite_id, salt, count,
+  P(primary_root, index_root, issuer_digest),
+  config_high, config_low, metadata_digest)
+```
+
+where `config_high`/`config_low` are the two 16-byte halves of the SHA-256 digest
+of the canonical proof configuration, high half first, `metadata_digest` is the
+Poseidon2 member's proof-metadata frame, and `issuer_digest` is the framed
+resource digest of the single `cred:issuer` IRI. The two roots are **folded
+together with the issuer digest** rather than signed as two separate message
+fields, so their order is part of the member: a holder cannot present the index
+root for the primary root.
+
+**Issuance refusals**, by design and not by capacity: a quad outside the default
+graph; a missing or repeated `VerifiableCredential` root; a missing or repeated
+`cred:issuer` IRI on that root; a credential root with no
+`cred:credentialSubject`; the reserved `vcq:verifiedIssuer` predicate; and an
+object literal of the unrepresentable or floating-point comparison class. The
+first of those two classes has no side of an interval; the second sorts outside
+every exact class while the query language still compares it against them, so an
+interval over an exact class could pass over it. A repeated index key is refused
+too, though it cannot arise while two distinct terms have distinct identities.
+Verification refuses a credential root with no `cred:credentialSubject` as well,
+because it rebuilds the index tree to recompute the signed message.
+
+**Timezone reading.** The legacy timezone reading of the comparison key is
+reserved for the two older suite identifiers. This member admits an object
+literal only where the current reading gives it the same key
+(`indexed timezone reading`), so the two readings agree on everything it signs
+and the index order never depends on the legacy one.
+
+**Creation time.** Where the proof configuration carries
+`dcterms:created`, its object is an `xsd:dateTime` literal whose comparison key
+under the current reading carries the zoned date-time class `0x03`; anything
+else is `indexed creation time`. `indexed::metadata` computes that key with the
+current reading, and it is the one helper issuance and message reconstruction
+take the proof metadata from. The admitted set is again one on which the two
+readings agree, so the signed metadata digest does not depend on which of them a
+caller applies. `metadata::from_configuration` keeps the legacy reading for the
+two older identifiers.
+
+**Interval rule.** A query interval over the index order is admitted only within
+one comparison class, and only for the decimal (`0x01`) and calendar-day (`0x08`)
+classes. Everything else keeps the whole predicate group as the opened run.
+
+**Issuer assumptions.** A verifier of an opening relies on the issuer for the
+index tree being sorted by that key over the **whole** signed set, exactly as it
+already relies on the issuer for the signed count. The circuit checks strict
+ascent only between adjacent *opened* leaves. A plan that opens its scans by
+index also admits one credential per issuer across its occupied slots; a full
+opening under the same profile admits two credentials only when their issuers or
+their content values (the quad count and the sorted unsalted quad hashes, MRK-35)
+differ, so the same quads issued twice under different tree salts are one
+credential.
+
+**Test vector.** `crates/sparq-merkle-suite/tests/indexed-vector.json` pins one
+complete issuance: the canonical document and configuration, the key and issuance
+seed bytes, the suite identifier, salt, count, both roots, issuer digest,
+metadata digest, the signed message, and one leaf with its position and sibling
+path. `the_signed_message_binds_both_roots_and_the_issuer_digest` in
+`crates/sparq-merkle-suite/tests/indexed.rs` reconstructs every one of those
+values from the document, configuration and seeds and compares them against that file, so the vector
+cannot drift from the implementation.
+
+`indexed::Index::build(&document, salt)` is private holder material. `root()` is
+the index root, `issuer_digest()` the signed issuer digest, `offsets()` maps each
+index position to its offset in the credential's quad-hash-ordered document, and
+`path(position)` returns that leaf's siblings. Positions and paths stay in the
+witness. The leaves are salted. The query method's openings over these trees, and what they do and
+do not establish, are in the
+[zk-query-proofs skill](../zk-query-proofs/SKILL.md).
 
 ## Comparison keys
 

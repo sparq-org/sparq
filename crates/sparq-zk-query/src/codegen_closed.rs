@@ -717,31 +717,13 @@ fn emit_reads(i: usize, plan: &Plan, inputs: &mut String, out: &mut String) {
         )
         .unwrap();
         let columns = array(site.columns.iter().map(usize::to_string));
-        if site.profiled() {
-            let checker = if site.identity_strings {
-                "check_identity_profiled"
-            } else {
-                "check_profiled"
-            };
-            writeln!(
-                out,
-                "    core::ops_core_reads::{checker}(t{}, {name}, {columns}, {}, parameters);",
-                site.input,
-                array(site.profiles.iter().map(u32::to_string))
-            )
-            .unwrap();
-        } else {
-            let checker = if site.identity_strings {
-                "check_identity_equalities"
-            } else {
-                "check_with_parameters"
-            };
-            writeln!(
-                out,
-                "    core::ops_core_reads::{checker}(t{}, {name}, {columns}, parameters);",
-                site.input
-            )
-            .unwrap();
-        }
+        let (checker, extra) =
+            crate::codegen::read_checker(plan, site.identity_strings, &site.profiles);
+        writeln!(
+            out,
+            "    core::ops_core_reads::{checker}(t{}, {name}, {columns}, {extra}parameters);",
+            site.input
+        )
+        .unwrap();
     }
 }
