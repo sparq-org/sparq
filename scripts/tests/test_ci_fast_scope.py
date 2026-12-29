@@ -252,6 +252,7 @@ class Plan(PlannerCase):
             "crates/sparq-lws-core/src/auth.rs",
             "crates/sparq-lws-core/src/lws/mod.rs",
             "crates/sparq-lws-core/src/store/blob.rs",
+            "crates/sparq-attest/src/nitro.rs",
             "crates/sparq-lws-crypt/src/lib.rs",
             "crates/sparq-mcp/src/lib.rs",
             "crates/sparq-merkle-suite/src/lib.rs",

@@ -44,12 +44,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sparq_proved_evaluator_model::authenticated_rdf::{self as auth, Journal, Request};
 
+pub use sparq_attest::nitro;
 pub use sparq_proved_evaluator_model::Rejected;
 
 pub mod azure_vbs;
 pub mod confidential_space;
 pub mod http;
-pub mod nitro;
 pub mod protocol;
 
 /// Proof-method identifier, with its version.
@@ -61,6 +61,11 @@ pub const EVIDENCE_KIND: &str = "attestation";
 /// The `parameters` platform [`verify`] implements; see
 /// [`confidential_space::PLATFORM`] for the other.
 pub const PLATFORM: &str = "aws-nitro";
+
+/// The model's rejection for one from a platform verifier.
+fn platform_rejection(rejected: sparq_attest::Rejected) -> Rejected {
+    Rejected(rejected.0)
+}
 
 /// What a presentation states: the evaluation result and its input commitment.
 pub type Statement = Journal;
@@ -145,7 +150,8 @@ pub fn verify(
         ));
     }
     auth::bind_journal(statement, request)?;
-    let document = nitro::verify(&proof.attestation, &policy.root, now_ms, policy.max_age_ms)?;
+    let document = nitro::verify(&proof.attestation, &policy.root, now_ms, policy.max_age_ms)
+        .map_err(platform_rejection)?;
     let pcr0 = document
         .pcrs
         .iter()

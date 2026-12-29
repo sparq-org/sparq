@@ -12,7 +12,10 @@ use p384::ecdsa::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use x509_cert::Certificate;
 
-use crate::Rejected;
+use crate::{
+    Rejected,
+    certificate::{key_usage, validate_path},
+};
 
 /// The AWS Nitro Enclaves root certificate G1, as published at
 /// <https://aws-nitro-enclaves.amazonaws.com/AWS_NitroEnclaves_Root-G1.zip>.
@@ -366,72 +369,10 @@ fn pcr_map(value: Value) -> Result<Vec<(u64, Vec<u8>)>, Rejected> {
     Ok(pcrs)
 }
 
-/// Validates the path from `leaf` through `intermediates` to `root` at
-/// `unix_seconds`, accepting only certificate signatures in `algorithms`.
-/// `expired` is the rejection for a certificate outside its validity period.
-pub(crate) fn validate_path(
-    algorithms: &[&dyn rustls_pki_types::SignatureVerificationAlgorithm],
-    root: &[u8],
-    intermediates: &[Vec<u8>],
-    leaf: &[u8],
-    unix_seconds: u64,
-    expired: &'static str,
-) -> Result<(), Rejected> {
-    use rustls_pki_types::{CertificateDer, UnixTime};
-    use webpki::Error;
-
-    let root = CertificateDer::from(root);
-    let anchor = webpki::anchor_from_trusted_cert(&root)
-        .map_err(|_| Rejected("malformed trusted root certificate"))?;
-    let intermediates: Vec<CertificateDer<'_>> = intermediates
-        .iter()
-        .map(|der| CertificateDer::from(der.as_slice()))
-        .collect();
-    let leaf = CertificateDer::from(leaf);
-    let leaf =
-        webpki::EndEntityCert::try_from(&leaf).map_err(|_| Rejected("malformed certificate"))?;
-    leaf.verify_for_usage(
-        algorithms,
-        &[anchor],
-        &intermediates,
-        UnixTime::since_unix_epoch(std::time::Duration::from_secs(unix_seconds)),
-        AnyExtendedKeyUsage,
-        None,
-        None,
-    )
-    .map(|_| ())
-    .map_err(|error| {
-        Rejected(match error {
-            Error::CertExpired { .. } | Error::CertNotValidYet { .. } => expired,
-            Error::PathLenConstraintViolated => {
-                "attestation chain exceeds a path length constraint"
-            }
-            Error::UnsupportedCriticalExtension => {
-                "attestation certificate has an unsupported critical extension"
-            }
-            Error::InvalidSignatureForPublicKey => "certificate signature does not verify",
-            _ => "attestation certificate chain does not verify",
-        })
-    })
-}
-
 fn valid_at(cert: &Certificate, unix_seconds: u64) -> bool {
     let validity = &cert.tbs_certificate.validity;
     validity.not_before.to_unix_duration().as_secs() <= unix_seconds
         && unix_seconds <= validity.not_after.to_unix_duration().as_secs()
-}
-
-/// The Nitro attestation profile assigns no meaning to extended key usage, so
-/// any well-formed list is accepted.
-struct AnyExtendedKeyUsage;
-
-impl webpki::ExtendedKeyUsageValidator for AnyExtendedKeyUsage {
-    fn validate(&self, purposes: webpki::KeyPurposeIdIter<'_, '_>) -> Result<(), webpki::Error> {
-        for purpose in purposes {
-            purpose?;
-        }
-        Ok(())
-    }
 }
 
 fn is_ca(cert: &Certificate) -> bool {
@@ -443,22 +384,6 @@ fn is_ca(cert: &Certificate) -> bool {
         ext.extn_id == const_oid::db::rfc5280::ID_CE_BASIC_CONSTRAINTS
             && BasicConstraints::from_der(ext.extn_value.as_bytes()).is_ok_and(|bc| bc.ca)
     })
-}
-
-pub(crate) fn key_usage(
-    cert: &Certificate,
-) -> Result<Option<x509_cert::ext::pkix::KeyUsage>, Rejected> {
-    let Some(extensions) = &cert.tbs_certificate.extensions else {
-        return Ok(None);
-    };
-    extensions
-        .iter()
-        .find(|ext| ext.extn_id == const_oid::db::rfc5280::ID_CE_KEY_USAGE)
-        .map(|ext| {
-            x509_cert::ext::pkix::KeyUsage::from_der(ext.extn_value.as_bytes())
-                .map_err(|_| Rejected("malformed certificate key usage"))
-        })
-        .transpose()
 }
 
 fn key_of(cert: &Certificate) -> Result<VerifyingKey, Rejected> {

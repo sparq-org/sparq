@@ -17,6 +17,10 @@
       "had_integration_dir": true,
       "min_tests": 46
     },
+    "sparq-attest": {
+      "had_integration_dir": true,
+      "min_tests": 10
+    },
     "sparq-bench": {
       "had_integration_dir": false,
       "min_tests": 0,

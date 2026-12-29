@@ -872,7 +872,7 @@ criteria = "safe-to-run"
 [[exemptions.der_derive]]
 version = "0.7.3"
 criteria = "safe-to-deploy"
-notes = "Detached proof-methods workspace (publish=false research crates: TEE attestation verifier, CBOR/COSE and X.509 parsing, Nitro Secure Module and vsock on the enclave side); no trusted-import audit available upstream."
+notes = "X.509 parsing in sparq-attest (publish=false attestation verifiers) and in the detached proof-methods workspace; no trusted-import audit available upstream."
 
 [[exemptions.deranged]]
 version = "0.5.8"
@@ -1056,7 +1056,7 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 [[exemptions.flagset]]
 version = "0.4.7"
 criteria = "safe-to-deploy"
-notes = "Detached proof-methods workspace (publish=false research crates: TEE attestation verifier, CBOR/COSE and X.509 parsing, Nitro Secure Module and vsock on the enclave side); no trusted-import audit available upstream."
+notes = "X.509 parsing in sparq-attest (publish=false attestation verifiers) and in the detached proof-methods workspace; no trusted-import audit available upstream."
 
 [[exemptions.flatbuffers]]
 version = "26.12.11"
@@ -2990,12 +2990,12 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 [[exemptions.tls_codec]]
 version = "0.4.2"
 criteria = "safe-to-deploy"
-notes = "Detached proof-methods workspace (publish=false research crates: TEE attestation verifier, CBOR/COSE and X.509 parsing, Nitro Secure Module and vsock on the enclave side); no trusted-import audit available upstream."
+notes = "X.509 parsing in sparq-attest (publish=false attestation verifiers) and in the detached proof-methods workspace; no trusted-import audit available upstream."
 
 [[exemptions.tls_codec_derive]]
 version = "0.4.2"
 criteria = "safe-to-deploy"
-notes = "Detached proof-methods workspace (publish=false research crates: TEE attestation verifier, CBOR/COSE and X.509 parsing, Nitro Secure Module and vsock on the enclave side); no trusted-import audit available upstream."
+notes = "X.509 parsing in sparq-attest (publish=false attestation verifiers) and in the detached proof-methods workspace; no trusted-import audit available upstream."
 
 [[exemptions.tokio]]
 version = "1.55.0"
@@ -3516,7 +3516,7 @@ notes = "RustCrypto/dalek AEAD+X25519 stack pulled in by the opt-in, publish=fal
 [[exemptions.x509-cert]]
 version = "0.2.5"
 criteria = "safe-to-deploy"
-notes = "Detached proof-methods workspace (publish=false research crates: TEE attestation verifier, CBOR/COSE and X.509 parsing, Nitro Secure Module and vsock on the enclave side); no trusted-import audit available upstream."
+notes = "X.509 parsing in sparq-attest (publish=false attestation verifiers) and in the detached proof-methods workspace; no trusted-import audit available upstream."
 
 [[exemptions.x509-parser]]
 version = "0.18.1"

@@ -137,7 +137,7 @@ The full-tier list is: `crates/sparq-core`, `crates/sparq-substrate`; every
 authentication / authorisation / access-control / policy surface (`sparq-lws-authn*`,
 `sparq-policy`, `sparq-trust`, `sparq-wac-oracle`, `sparq-secprop-vocab`, and — **whole,
 with no carve-out** — `sparq-lws-core`, `sparq-solid`, `sparq-server`, every other
-`sparq-lws-*` crate, `sparq-lws-crypt`, `sparq-lws-blob-fs` and `sparq-e2ee-ng`); the
+`sparq-lws-*` crate, `sparq-lws-crypt`, `sparq-lws-blob-fs`, `sparq-attest` and `sparq-e2ee-ng`); the
 format decoders and network transports that parse untrusted bytes (`sparq-hdt`,
 `sparq-parse`, `sparq-jsonld`, `sparq-n3-patch`, `sparq-shaclc`, `sparq-terse`, `sparq-http3`,
 `sparq-fedclient`, `sparq-serve`, `sparq-mcp`); the ZK and proof estate

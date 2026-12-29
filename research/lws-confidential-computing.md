@@ -366,7 +366,7 @@ valid. The issuing service enforces expiry. Locally:
 - measure lifetimes from the relative `expires_in` value and a monotonic clock, when one is given;
 - where only an absolute expiry exists, subtract the existing 300-second credential margin (#7559);
 - allow 60 seconds of future skew when verifying evidence, matching `MAX_FUTURE_SECS` and
-  `MAX_FUTURE_MS` in `proof-methods/tee`.
+  `MAX_FUTURE_MS` in `crates/sparq-attest`.
 
 A host that pauses or slows the VM can stretch the DEK TTL. Local expiry bounds an honest host, not a
 hostile one.
@@ -653,15 +653,15 @@ Together they do not show a durable attested server. That claim waits for the AW
 The server normally **produces** evidence, and the cloud verifies it. We verify evidence in three
 other places: release tests, a deployment preflight, and clients later.
 
-| Existing part | Reuse |
-| --- | --- |
-| `nitro::verify` | Nitro document signature, chain and age. NitroTPM documents need their own fixtures before use, since their measurements differ. |
-| `confidential_space::verify_token`, `Jwks`, `TrustPolicy` | Token signature, time and policy checks |
-| `TokenRequest`, `TokenAttester` | Requests to the launcher socket, adapted to async |
-| `gcp/build-image.sh`, `gcp/run.sh` | Deterministic image assembly; VM flags for the recipe |
+The verifiers are in the leaf crate [`sparq-attest`](../crates/sparq-attest/README.md) (**D8**), which the
+server's crates and the separate `proof-methods` workspace both use. It has no proof dependency.
 
-They sit in the separate `proof-methods` workspace beside proof dependencies. **D8** moves the
-platform-only code into a leaf crate that both sides use, without changing its behaviour.
+| Part | Where | Reuse |
+| --- | --- | --- |
+| `nitro::verify` | `sparq-attest` | Nitro document signature, chain and age. NitroTPM documents need their own fixtures before use, since their measurements differ. |
+| `confidential_space::verify_token`, `Jwks`, `TrustPolicy` | `sparq-attest` | Token signature, time and policy checks |
+| `confidential_space::TokenRequest` | `sparq-attest` | The request to the launcher socket. The synchronous `TokenAttester` and its HTTP framing stay in `proof-methods/tee`; the server needs an async client. |
+| `gcp/build-image.sh`, `gcp/run.sh` | `proof-methods/tee` | Deterministic image assembly; VM flags for the recipe |
 
 ## 9. Follow-up tasks
 

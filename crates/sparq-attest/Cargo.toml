@@ -1,0 +1,60 @@
+# Platform attestation verifiers, shared by the native LWS key providers and the TEE proof
+# method in the separate `proof-methods` workspace. It must not depend on either.
+[package]
+name = "sparq-attest"
+version = "0.1.0"
+publish = false
+# The edition of proof-methods, whose tests compile the test harness in tests/support: both
+# workspaces must format it alike.
+edition = "2024"
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Verifiers for AWS Nitro and Google Confidential Space attestation evidence"
+readme = "README.md"
+
+[features]
+default = ["nitro", "confidential-space"]
+# AWS Nitro attestation documents, and the X.509 path checks they need.
+nitro = [
+    "dep:ciborium",
+    "dep:const-oid",
+    "dep:der",
+    "dep:p384",
+    "dep:rustls-pki-types",
+    "dep:rustls-webpki",
+    "dep:sha2",
+    "dep:x509-cert",
+]
+# Confidential Space token requests and attestation tokens.
+confidential-space = ["dep:base64", "dep:ring", "dep:serde", "dep:serde_json"]
+
+[dependencies]
+base64 = { version = "0.22.1", optional = true }
+ciborium = { version = "0.2.2", optional = true }
+const-oid = { version = "0.9", features = ["db"], optional = true }
+der = { version = "0.7", optional = true }
+p384 = { version = "0.14", features = ["ecdsa"], optional = true }
+ring = { version = "0.17.14", optional = true }
+rustls-pki-types = { version = "1.12", default-features = false, features = ["std"], optional = true }
+rustls-webpki = { version = "0.103.15", default-features = false, features = ["std", "ring"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
+x509-cert = { version = "0.2.5", optional = true }
+
+[dev-dependencies]
+base64 = "0.22.1"
+p384 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
+# The test certificate builder still uses the signature 2 key traits.
+signature = "2"
+x509-cert = { version = "0.2.5", features = ["builder", "hazmat"] }
+
+[[test]]
+name = "nitro"
+required-features = ["nitro"]
+
+[[test]]
+name = "confidential_space"
+required-features = ["confidential-space"]

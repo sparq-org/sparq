@@ -18,6 +18,10 @@
     "sparq-arrow": {
       "floor": 84
     },
+    "sparq-attest": {
+      "floor": 0,
+      "seed_pending": true
+    },
     "sparq-canon": {
       "floor": 93,
       "note": "[OPUS-4.8] sq-qcnn.14: RDFC-1.0 / RDF Dataset Canonicalization crate. Measured with DEFAULT features (lib.rs public API surface: parse_nquads, issue_quads_with, canonicalize_quads_with, issue_triples, graph_triples, canonicalize_graph_content + helpers). sq-qcnn.14 added DIRECT, EXACT-VALUE unit tests over all previously-uncovered public functions and integration tests in tests/rdf12_triple_term_canon.rs covering the rdf12-triple-terms profile (canonicalize_graph_content_rdf12, canonicalize_graph_content_rdf12_with::<Sha384>, empty graph). Lifted measured line% 79.04 -> 95.03; floor = floor(measured) - 2 margin = 93. Conservative work-box seed; CI's --check-robust is the ratchet of record. The rdf12.rs module is gated behind the `rdf12-triple-terms` cargo feature and is measured separately under the nightly mutation lane (see bench/mutants-baseline.json sparq-canon entry)."
