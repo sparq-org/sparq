@@ -32,15 +32,12 @@ mode for "drive my deployed server / a third-party endpoint".
 
 Within the app, work is organised into persistent, cross-session **workspaces** (§2a) —
 each with its own imported data, SPARQL editor state, optional natural-language querying
-(gated on a user-supplied model API key), and live inference-mode toggles. Credentials and
-Solid are handled via **feature-customised workspace types** (§2b), a proposal for
-maintainer review.
+(gated on a user-supplied model API key), and live inference-mode toggles. A Credentials workspace opens on the Credentials tool. The Solid workspace is a proposal (§2b).
 
 This record (1) records the framework decision + why (shipped), (2) defines the workspace
 model and the per-workspace feature surface, (3) defines the MVP/phase feature set (early
 phases shipped), (4) gives a maintenance / architecture plan (component sharing with the
-site, CI, tests, releases, versioning), and (5) proposes credential/Solid handling for
-review.
+site, CI, tests, releases, versioning), and (5) describes the Credentials tool and the Solid proposal.
 
 ## Honesty preamble (load-bearing, non-negotiable)
 
@@ -244,9 +241,8 @@ GUI framework decision and several phases have **shipped to `main`**. What exist
   the COOP/COEP service-worker registration is basePath-aware for the Tauri webview.
 
 What is **still greenfield**: there is no `uniffi` / `cargo-ndk` / `xcframework` in the tree
-(the mobile leg is unstarted), and the persistent **workspace model**, the per-workspace
-**inference toggles**, **in-workspace NLQ**, and **credential/Solid workspace types** below
-are **proposed** — they are the remaining design surface this revision adds.
+(the mobile leg is unstarted). The persistent **workspace model**, the per-workspace
+**inference toggles** and the **Credentials** workspace are available. In-workspace NLQ and the Solid workspace remain proposals.
 
 ### The reuse surface that already exists
 
@@ -403,8 +399,7 @@ A workspace is a named, persisted bundle of:
    active only when the user supplies a model API key.
 4. **Inference-mode toggles** — per-workspace on/off switches for RDFS / OWL-RL / N3 closure
    (see below).
-5. **A workspace *type*** — see §2b: the type selects which feature surfaces and credential
-   handling the workspace exposes.
+5. **An optional workspace type** selects the opening tool (§2b).
 
 ### How workspaces persist, switch, and isolate
 
@@ -465,35 +460,35 @@ rows while answering the wrong question (the site's genai page already says this
 key is a credential and is handled per §2b (workspace-scoped, OS-keychain, never persisted in
 plaintext workspace metadata).
 
-## 2b. Credential & Solid handling — feature-customised workspace types (proposal for review)
+## 2b. Credentials workspace and Solid proposal
 
 <!-- [OPUS-4.8] sq-uau8 — proposal per maintainer #757 ("Perhaps we have different types of
      workspaces customised based on the features enabled? Could you propose the right
      approach"). Realised by impl beads sq-tlo2 (cred/Solid) + sq-3p0z (VC import, #822). -->
 
-Maintainer #757 asked specifically: *"I haven't thought as much about how credentials, or
-Solid would be handled. Perhaps we have different types of workspaces that are set up in a
-way that is customised based on the features that are enabled? Could you propose the right
-approach here."* This section is that proposal — **design-for-review, options + a
-recommendation, not over-committed.**
+### Verifiable Credentials workspace (#3250)
 
-### The core idea: a workspace *type* selects features + a credential profile
+The workspace switcher creates and marks Credentials workspaces. The optional
+`type: "credentials"` opens the Credentials tab on creation, switch and reload.
+It changes neither the available tools nor how the workspace stores its RDF.
+An unfamiliar type behaves like an ordinary workspace and survives a save.
 
-Rather than one monolithic workspace with every toggle, a workspace has a **type** chosen at
-creation that customises (a) which feature panels are shown, and (b) what credentials the
-workspace is allowed to hold and how they are stored. Proposed types:
+Credentials is a live tool in every workspace. It runs bounded SELECTs over the
+default and named graphs, lists each credential once and shows up to 200.
+It includes credentials inside presentations and excludes the presentations.
+Text and date filters narrow this list. Date states use the device clock and
+explicit offsets, with a visible UTC assumption for dates without a zone.
+Named credentials open in Browse or Forms. Query this credential puts a SELECT
+in the Query editor without running it. Recent queries keeps the previous text.
 
-| Workspace type | Data sources | Credentials it holds | Feature panels it adds | Tier honesty |
-|---|---|---|---|---|
-| **Local / scratch** (default) | local files + plain URLs | *none* (optional NLQ key, OS-keychain) | the core workbench (editor, results, inference toggles) | all `live` / `live-new-wasm` |
-| **Endpoint** | a remote SPARQL 1.1 endpoint | optional bearer token (read/write) | the shipped connect panel + subscriptions + health (`sq-2mke`/`sq-9ij6`/`sq-he72`) | `live` against the user's own server |
-| **Solid** (proposed) | Pod resources behind a WebID | a Solid OIDC session (DPoP token) | login, Pod data-source browser, WAC/ACP-aware querying | see below — engine restriction is `live`, the auth flow is new |
-| **Verifiable-Credentials** (proposed) | imported / dragged-in VCs | the VCs themselves (signed docs) + optional issuer keys | a VC import + query surface (`sq-3p0z`, #822) | see below — query is `live`; ZK over them is **not externally audited** |
-
-A workspace's type is **mostly additive** to the base workbench: a Solid or VC workspace is
-a Local workspace plus a credential profile and one or two extra panels. This keeps the core
-lean (the repo's opt-in-feature discipline) and means a user who never touches Solid never
-sees its UI or its credential prompts.
+The existing Import drawer handles files, drops, URLs and pasted text. Both hosts
+use the same six bundled JSON-LD contexts and refuse other context URLs offline.
+The browser uses `Store.loadDatasetWithContexts` and the desktop parser uses a
+local document callback. Both preserve proof graphs and leave context URLs
+inside JSON literals alone.
+The workbench refuses signed JWT and SD-JWT envelopes without decoding them.
+It displays claims and the presence of proofs and status entries. It performs
+no signature, proof, status-list or schema checks and holds no issuer keys.
 
 ### Credential storage — the cross-cutting rule
 
@@ -531,46 +526,11 @@ header, never logged) — extend that discipline to all credential types.
   WAC/ACP — an honest upgrade, but only once the live auth flow exists. Until then, the Solid
   workspace type is **proposed**, not shipped.
 
-### Verifiable-Credentials workspace (proposed; relates to #822 + `sq-3p0z` + `sq-1s2.5`)
-
-- **The ask (#822 / `sq-3p0z`).** Let a user **import VCs (drag-drop or URL) and run SPARQL
-  queries over them.** A VC is an RDF document (or a JSON-LD doc that maps to RDF), so the
-  base capability — load it into a workspace graph and query it — is **just the existing
-  ingest path** and is `live`. The new GUI work is the **import surface** (drag-drop zone,
-  URL fetch, a "credentials" view listing imported VCs with issuer/subject/validity), and
-  parsing the common VC envelopes (JSON-LD VC, and recognising — not necessarily verifying —
-  SD-JWT-VC / JWT-VC forms).
-- **Verification vs. querying — keep them distinct (honesty).** *Querying* over VC triples
-  is `live`. *Cryptographically verifying* a VC's signature, or producing a **zero-knowledge
-  proof** about it, is the separate VC/ZK estate (`sq-1s2.5` configurable
-  commitment/circuit/signature framework; `sparq-zk` / `sparq-zk-compose`). That estate is
-  **research-grade, internally re-audited, and NOT externally audited** — external
-  accredited-cryptographer sign-off is **pending** (`sq-qhy4`). So a VC workspace may show
-  "imported, parsed, queryable" as a `live` fact, but must **not** present "verified" or any
-  ZK property as a production guarantee; any verify/ZK affordance carries the existing
-  not-externally-audited caveat (the `scripts/check-privacy-claims.sh` gate enforces this on
-  user-facing copy). **Recommendation:** ship VC *import + query* first (`live`, low risk),
-  and treat in-app VC *verification* / ZK-over-VCs as a later, explicitly-caveated phase
-  riding the `sq-1s2.5` estate — do not couple the simple import surface to the unaudited
-  crypto.
-
-### Recommendation (credential/Solid)
-
-Adopt the **feature-customised workspace-type** model the maintainer floated. Concretely:
-ship **Local** and **Endpoint** types first (both are essentially the already-shipped
-surfaces, re-housed under a workspace); add a **VC** type as **import + query only** (`live`,
-no crypto coupling); and treat the **Solid** type as a spike-gated proposal whose engine half
-(`sparq-solid` rewrite) is feasible-now but whose live OIDC/DPoP auth flow is the real new
-work. Store every secret in the OS keychain, never in workspace metadata. Keep types
-additive so the core stays lean and a user only ever sees the credential UI for the features
-they opted into.
-
 ## 2c. Feature set — MVP and later phases (MVP + Phase 2 shipped)
 
 The GUI is **not greenfield in features**: the site already has a genuinely-live in-tab
 SPARQL engine and ~20 showcase surfaces, and the MVP workbench + server-connect phases have
-**shipped** (§0). The remaining job is the workspace model (§2a), the credential/Solid types
-(§2b), and the later-phase showcases — not building a playground from zero.
+**shipped** (§0). See §2a for workspaces and §2b for Credentials and the Solid proposal.
 
 ### Engine capability → GUI feature → current tier
 
@@ -666,11 +626,8 @@ b. **Per-workspace inference-mode toggles (`sq-tp1m`)** — RDFS/OWL-RL/N3 on/of
 c. **In-workspace NLQ gated on a user-supplied API key (`sq-96o1`)** — the native
    `sparq-nlq` loop fronted by the user's key; model-backed/native tier, NOT a silent
    live-upgrade of the captured `walkthrough`. Depends on (a).
-d. **Credential/Solid handling via feature-customised workspace types (`sq-tlo2`)** — the
-   §2b proposal; itself design-first, then impl beads. Relates to `sq-1s2.5`.
-e. **Drag-drop / import Verifiable Credentials and query over them (`sq-3p0z`, #822)** — the
-   VC workspace's import + query surface; `live` query, ZK-over-VCs explicitly later +
-   caveated.
+d. **Solid workspace** remains a proposal (§2b).
+e. **Credentials** supports import and query on both hosts (§2b).
 
 ### Phase 3 — visualisation + heavier showcases going live (proposed)
 
@@ -839,8 +796,7 @@ does not re-open it.
 - **Proposed (design-for-review — this revision's new surface):** the persistent
   cross-session **workspace model** + Tauri local persistence (`sq-atb0`); per-workspace
   **inference toggles** (`sq-tp1m`); in-workspace **NLQ** gated on a user-supplied key
-  (`sq-96o1`); **credential/Solid feature-customised workspace types** (`sq-tlo2`) and the
-  **VC import + query** surface (`sq-3p0z`, #822); plus the Phase-3 viz/heavy-showcase beads
+  (`sq-96o1`); **Solid workspace** (`sq-tlo2`); plus the Phase-3 viz/heavy-showcase beads
   (`sq-lyp8` / `sq-zeai` / `sq-6v53` / `sq-9w4t`) and the still-greenfield **mobile** leg
   (no `uniffi`/`cargo-ndk` yet).
 - **Hard `needs:user` blockers (cannot be designed away):** Apple notarization / Windows

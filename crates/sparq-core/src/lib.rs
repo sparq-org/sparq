@@ -1247,6 +1247,17 @@ impl Graph {
         Ok(Self::from_parts(dict, triples))
     }
 
+    /// Like [`load_jsonld_with_loader`](Self::load_jsonld_with_loader), with named graphs kept, as
+    /// in [`load_dataset`](Self::load_dataset).
+    #[cfg(feature = "jsonld")]
+    pub fn load_jsonld_dataset_with_loader(
+        text: &str,
+        base: Option<&str>,
+        loader: &dyn sparq_jsonld::DocumentLoader,
+    ) -> Result<Graph, String> {
+        jsonld::load_dataset(text, base, loader)
+    }
+
     /// [`parse_to_triples`](Self::parse_to_triples) with a base IRI for resolving the
     /// document's relative IRIs (Turtle / TriG; the line-based formats have no
     /// relative IRIs and ignore `base`). Parses serially — base-IRI documents are
@@ -17655,6 +17666,8 @@ mod tests {
         .unwrap();
         let mut parent = Graph::open(&dir).unwrap();
         let (_, mut child) = parent.pop_named().expect("one named graph");
+        // Open the slot now: a first access after the swap would panic, not return an error.
+        child.try_graph().unwrap();
         let tree = std::sync::Arc::clone(&parent.tree);
         // Hold the permit, then start the writer: it blocks before its first check.
         let permit = tree.write_permit();

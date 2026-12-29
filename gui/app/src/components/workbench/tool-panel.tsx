@@ -27,6 +27,7 @@ import { STREAMING_TOOL_OVERRIDE } from "@/components/workbench/streaming-tool.m
 import { SERVER_TOOL_OVERRIDE } from "@/components/workbench/server-tool.meta";
 import { ODRL_TOOL_OVERRIDE } from "@/components/workbench/odrl-tool.meta";
 import { PLAN_TOOL_OVERRIDE } from "@/components/workbench/plan-explorer.meta";
+import { CREDENTIALS_TOOL_OVERRIDE } from "./credentials-tool.meta";
 import { BUILDER_TOOL_OVERRIDE } from "@/components/workbench/builder-tool.meta";
 import { ToolStub } from "@/components/workbench/tool-stub";
 import { applyToolOverride, toolById, type ToolDef, type ToolOverride } from "@/data/tools";
@@ -94,6 +95,8 @@ const BrowseTool = lazyPanel(() =>
   import("@/components/workbench/browse-tool").then((m) => ({ default: m.BrowseTool })),
 );
 
+const CredentialsTool = lazyPanel(() => import("./credentials-tool"));
+
 interface ToolPanelEntry {
   Component: ComponentType;
   /** The optional honesty-metadata override the panel's `.meta.ts` owns (undefined = none yet). */
@@ -109,6 +112,7 @@ const TOOL_PANELS: Record<string, ToolPanelEntry> = {
   builder: { Component: BuilderTool, override: BUILDER_TOOL_OVERRIDE },
   overview: { Component: OverviewTool },
   browse: { Component: BrowseTool },
+  credentials: { Component: CredentialsTool, override: CREDENTIALS_TOOL_OVERRIDE },
   shacl: { Component: ShaclTool },
   // [GPT-5.6] sq-lsp7k.1.2 — invocation-only chunk shared by desktop and hosted web.
   forms: { Component: FormsTool },

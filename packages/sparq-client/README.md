@@ -142,6 +142,13 @@ and the browser's transport rules, as classified `SafetyWarning`s (each with a s
   wasm-pack glue needs at load time (`window.location`, dynamic `import()`), both guarded so
   the module is importable under `tsc` / Node type-checking.
 
+## Workspace type
+
+`newWorkspace(name, query, "credentials")` creates a workspace that the GUI opens
+on Credentials. Omit the last argument for an ordinary workspace. The switcher
+reads `workspaceSummary(ws).type`. The storage backends preserve unfamiliar type
+strings across edits without assigning them a special opening tool.
+
 ## Consumption (repo-root npm workspaces) — `sq-jpki`
 
 The repo now has **repo-root npm workspaces** (a root `package.json` with a `workspaces` field

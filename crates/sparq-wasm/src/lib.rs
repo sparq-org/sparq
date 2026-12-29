@@ -107,13 +107,7 @@ mod forms;
 #[cfg(feature = "canon")]
 mod canon;
 
-// sq-yz27r (#3251): the opt-in `Store.loadJsonLdWithContexts(text, contexts)`
-// binding — JSON-LD ingest for a document whose `@context` is given by URL (a Verifiable
-// Credential's `"@context": "https://www.w3.org/2018/credentials/v1"`), which the
-// loaderless `load(_, "jsonld")` path rejects. Behind the non-default `jsonld-contexts`
-// feature so the lean bundle is unchanged; the module adds a `#[wasm_bindgen] impl Store`
-// method that installs a `DocumentLoader` over a caller-supplied context map. Fail-closed, and it opens no socket — see the module docs for why the fetch has to
-// stay on the JS side.
+// Graph and dataset loaders share a caller-supplied map of JSON-LD context documents.
 #[cfg(feature = "jsonld-contexts")]
 mod jsonld_context;
 

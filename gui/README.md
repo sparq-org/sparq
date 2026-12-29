@@ -108,6 +108,29 @@ until it is stopped, another workspace is opened, or the page is closed. Every w
 one tick. Large updates are pushed in slices that let the browser work in between, and updates
 that arrive meanwhile wait their turn in order.
 
+## Credentials
+
+Open **Credentials** in any workspace, or choose **Credentials workspace** in the
+switcher to start there each time you open that workspace. All tools stay available.
+**Load sample credentials** adds two invented examples to the current store.
+
+Use **Import** to open, drop, paste or load a credential by URL. Choose JSON-LD
+when pasting JSON. The browser and desktop use the same [offline contexts](app/src/lib/contexts/)
+for credentials v1 and v2, DID v1, Data Integrity v1 and v2, and Multikey v1.
+Both hosts accept only those six context URLs. Fetching other contexts could
+tell a third party which credentials you hold.
+For an unknown URL, put the context in the document or use Turtle or N-Quads.
+
+The list merges the default and named graphs by credential node. Filters apply to
+the first 200 credentials. Dates are compared with the device clock, using UTC
+when a zone is absent. A proof or status entry only indicates what the data contains.
+The workbench does not check signatures, proofs, status lists or schemas. It refuses
+JWT and SD-JWT credentials without decoding them.
+
+Open a named credential in **Browse** or **Forms**, or choose **Query this credential**
+to put a SELECT in the Query editor without running it. Recover the previous editor
+text from **Recent queries**.
+
 ## The direct native engine link (desktop)
 
 `src-tauri/src/engine.rs` is the concrete proof of the design's embedding decision: a native

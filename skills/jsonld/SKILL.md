@@ -30,8 +30,8 @@ JSON-LD document processing, RDF writing and Graph ingest are distinct surfaces:
    still the engine's own, so this skill says which is which for every surface.
 3. **Graph JSON-LD ingest** — `Graph::load_str`, `load_file`, `load_dataset` and their variants
    run the native conversion, with random labels for unlabelled blank nodes. So do the CLI
-   and the server, for files too. They refuse remote contexts, unless `Graph::load_jsonld_with_loader` gives
-   them a `DocumentLoader`. A string with a language and a base direction becomes an RDF 1.2
+   and the server, for files too. They refuse remote contexts. `Graph::load_jsonld_with_loader`, and
+   `load_jsonld_dataset_with_loader` to keep named graphs, take a `DocumentLoader` for them. A string with a language and a base direction becomes an RDF 1.2
    `rdf:dirLangString`. `Graph::load_reader` reads the
    whole document first. The conversion's own limits apply to every loader: nesting and chains
    of term definitions of about 128, context work, memory for very many small values, and the
@@ -323,6 +323,14 @@ Every surface below serialises **from a `Graph`** through the engine's RDF-first
 where noted; for the full-Compaction and Framing forms that writer is itself an adapter over the
 native pipeline (`sq-oy1f.41`, above). Source of truth: `research/jsonld-interop-matrix.md`.
 
+### Workbench (browser and desktop)
+
+Choose JSON-LD when pasting into Import. The [workbench](../../gui/README.md#credentials)
+resolves credential v1/v2, DID v1, Data Integrity v1/v2 and Multikey v1 context URLs
+from bundled documents. It preserves named graphs, including proof graphs. Inline
+other contexts or import Turtle or N-Quads. Credentials lists and queries the RDF
+without checking signatures or decoding JWTs.
+
 ### Native CLI (`sparq-cli`, `jsonld` default-on)
 
 The `jsonld` feature is **on by default** in the CLI binary (a maintainer-directed
@@ -377,6 +385,11 @@ profile-specific variant ETag exactly when the bytes differ
 (`NegotiatedFormat::serves_stored_verbatim` / `variant_suffix`).
 
 ### wasm / npm (`@sparq-org/sparq`, JSON-LD opt-in)
+
+The `jsonld-contexts` feature in the default npm builds accepts context documents
+as `[[url, documentText], …]`. Call `Store.loadDatasetWithContexts(text, contexts)`
+to keep named graphs or `Store.loadJsonLdWithContexts(text, contexts)` to fold them
+into the default graph. Both throw on missing context URLs and never fetch them.
 
 The lean wasm bundle keeps JSON-LD **opt-in** (the `jsonld` / `serialize-rdf` cargo
 features on `sparq-wasm`) so the default browser byte-floor stays small. When built with
