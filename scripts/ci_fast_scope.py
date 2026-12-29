@@ -117,6 +117,7 @@ _EVERYTHING_PATHS: list[tuple[str, str]] = [
     ("scripts/ci_select.py", "the affected-set selector underneath"),
     ("ci/path-ownership.toml", "the ownership map this selection rests on"),
     ("scripts/ci_audit_inputs.py", "the audit that makes every out-of-crate read declared"),
+    ("scripts/workspace_members.py", "the member list that audit reads"),
     (".config/nextest.toml", "the test-runner profiles, including the slow list"),
     # The scripts this job's own steps run, whose legs are keyed on a crate rather than
     # on the script: a change to one of them is not visible in any closure either.
