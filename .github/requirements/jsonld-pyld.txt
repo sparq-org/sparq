@@ -1,5 +1,9 @@
-# Hash-pinned PyLD for the third-party faithfulness check in ci.yml `jsonld-conformance`
-# (scripts/check-jsonld-pyld.py, sq-oy1f.35). Installed with `pip install --require-hashes -r`.
+# Hash-pinned pyld for the JSON-LD read-back check in ci.yml `jsonld-conformance` (sq-oy1f.35).
+# pyld is the second JSON-LD processor that expands sparq's compacted and framed output there;
+# no cargo test needs it. Installed with `pip install --require-hashes -r`.
+#
+# A new version can change crates/sparq-jsonld/tests/pyld/known-differences.json; update both
+# together.
 #
 # Generated (do not hand-edit the body below) — regenerate after a version bump:
 #   printf 'pyld==3.3.0\n' > jsonld-pyld.in

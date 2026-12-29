@@ -450,27 +450,19 @@ pub fn run_streaming(
     schedule: &[bool],
 ) -> Vec<Tuple> {
     let mut join = StreamJoin::new(join_vars.iter().cloned(), opts);
-    let mut li = 0usize;
-    let mut ri = 0usize;
+    let mut left = left.iter().cloned();
+    let mut right = right.iter().cloned();
     let mut out = Vec::new();
     for &take_left in schedule {
-        if take_left && li < left.len() {
-            out.extend(join.push_left(left[li].clone()));
-            li += 1;
-        } else if !take_left && ri < right.len() {
-            out.extend(join.push_right(right[ri].clone()));
-            ri += 1;
+        if take_left {
+            out.extend(left.next().into_iter().flat_map(|t| join.push_left(t)));
+        } else {
+            out.extend(right.next().into_iter().flat_map(|t| join.push_right(t)));
         }
     }
     // Drain whatever the schedule did not cover (schedule is a hint, not a guarantee).
-    while li < left.len() {
-        out.extend(join.push_left(left[li].clone()));
-        li += 1;
-    }
-    while ri < right.len() {
-        out.extend(join.push_right(right[ri].clone()));
-        ri += 1;
-    }
+    out.extend(left.flat_map(|t| join.push_left(t)));
+    out.extend(right.flat_map(|t| join.push_right(t)));
     out
 }
 
@@ -875,5 +867,83 @@ mod tests {
         let oracle = blocking_hash_join(&[l], &[r], &jv(&["s"]));
         assert_eq!(oracle.len(), 1);
         assert_eq!(merged, &oracle[0]);
+    }
+
+    // ---- The key and spill-line formats keep the separators BETWEEN values only. Without the
+    //      key separator, ("a", "bc") and ("ab", "c") would join.
+    #[test]
+    fn key_and_spill_line_separate_the_values() {
+        let row = t(&[("x", "a"), ("y", "bc")]);
+        assert_eq!(row.key(&jv(&["x", "y"])).unwrap(), "a\u{1f}bc");
+        assert_eq!(row.encode(), "x\u{1f}a\u{1e}y\u{1f}bc");
+        let other = t(&[("x", "ab"), ("y", "c")]);
+        assert!(blocking_hash_join(&[row], &[other], &jv(&["x", "y"])).is_empty());
+    }
+
+    /// A join on `?k` that has taken `left` and `right` rows, given by their key values.
+    fn join_after(budget: usize, store: SpillStore, left: &[&str], right: &[&str]) -> StreamJoin {
+        let mut join = StreamJoin::new(
+            jv(&["k"]),
+            StreamJoinOptions {
+                mem_budget_tuples: budget,
+                spill_store: store,
+            },
+        );
+        for k in left {
+            join.push_left(t(&[("k", k)]));
+        }
+        for k in right {
+            join.push_right(t(&[("k", k)]));
+        }
+        for side in [&join.left, &join.right] {
+            let held: usize = side.mem.values().map(Vec::len).sum();
+            assert_eq!(side.resident, held, "resident count tracks the live tuples");
+        }
+        join
+    }
+
+    // ---- The budget is inclusive, and it counts the tuples of both sides together.
+    #[test]
+    fn spills_only_above_the_budget() {
+        let mem = SpillStore::Memory;
+        for (left, right) in [(2, 0), (0, 2), (1, 1)] {
+            let keys = ["a", "b", "c"];
+            assert!(!join_after(2, mem, &keys[..left], &keys[..right]).spilled());
+            assert!(join_after(2, mem, &keys[..left + 1], &keys[..right]).spilled());
+            assert!(join_after(2, mem, &keys[..left], &keys[..right + 1]).spilled());
+        }
+    }
+
+    // ---- The victim is the largest bucket of either side; a tie goes to the left side.
+    #[test]
+    fn spills_the_largest_bucket_and_the_left_one_on_a_tie() {
+        let sides = |join: &StreamJoin| (join.left.spilled.len(), join.right.spilled.len());
+        let mem = SpillStore::Memory;
+        let left = join_after(3, mem, &["a", "a", "a"], &["b"]);
+        assert_eq!((sides(&left), left.spilled()), ((1, 0), true));
+        let right = join_after(3, mem, &["a"], &["b", "b", "b"]);
+        assert_eq!((sides(&right), right.spilled()), ((0, 1), true));
+        let tie = join_after(3, mem, &["a", "a"], &["b", "b"]);
+        assert_eq!(sides(&tie), (1, 0));
+    }
+
+    // ---- Dropping the join removes the temp files of its spilled runs.
+    #[test]
+    fn dropping_the_join_removes_its_spill_files() {
+        let join = join_after(1, SpillStore::TempFile, &["a", "b", "c"], &[]);
+        let files: Vec<std::path::PathBuf> = join
+            .left
+            .spilled
+            .values()
+            .flatten()
+            .map(|run| match run {
+                SpillRun::File(path) => path.clone(),
+                SpillRun::Memory(_) => panic!("expected a temp file"),
+            })
+            .collect();
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().all(|f| f.exists()));
+        drop(join);
+        assert!(files.iter().all(|f| !f.exists()));
     }
 }
