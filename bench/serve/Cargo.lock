@@ -1155,6 +1155,7 @@ dependencies = [
  "oxiri",
  "oxjsonld",
  "oxrdf",
+ "oxrdfxml",
  "oxttl",
  "quick-xml",
  "rayon",

@@ -905,8 +905,7 @@ class Wiring(unittest.TestCase):
         self.assertEqual(sorted(gate), ["merge_group", "pull_request"])
         self.assertEqual(gate["pull_request"]["types"], ["opened", "synchronize", "reopened"])
         main = self.main.get("on", self.main.get(True))
-        self.assertEqual(sorted(main), ["push", "workflow_dispatch"])
-        self.assertEqual(main["push"]["branches"], ["main"])
+        self.assertEqual(sorted(main), ["workflow_dispatch"])  # see ci/post-merge.toml
         self.assertEqual(sorted(self.main["jobs"]), sorted(MAIN_JOBS))
 
     def test_neither_file_puts_a_second_check_called_ci_fast_on_a_commit(self):
@@ -1294,7 +1293,7 @@ class Wiring(unittest.TestCase):
         self.assertEqual(step["if"], "steps.plan.outputs.zk_exact == 'true'")
         self.assertEqual(step["run"].splitlines(), [
             "filterset=$(python3 scripts/check-exact-tests.py pr-filter)",
-            'cargo nextest run --locked -p sparq-zk-exact --profile ci --no-fail-fast -E "$filterset"',
+            'cargo nextest run --locked -p sparq-zk-exact --profile ci --retries 0 --no-fail-fast -E "$filterset"',
         ])
         local = ci_fast_scope._local_commands(ci_fast_scope.outputs(ci_fast_scope.everything("why")))
         self.assertIn(" && ".join(step["run"].splitlines()), local)
@@ -1323,6 +1322,22 @@ class Wiring(unittest.TestCase):
                     else:
                         source = source[decl.end():].split("\n" + decl[1] + "}", 1)[0]
                 self.assertRegex(source, rf"(?m)^\s*#\[test\]\s+fn {re.escape(function)}\(")
+
+    def test_the_full_exact_suites_accept_no_missing_or_ignored_test(self):
+        checker = ci_fast_scope.ROOT / "scripts/check-exact-tests.py"
+        names = runpy.run_path(str(checker))["SUITES"]["ordered-json"]
+        good = [f"test {name} ... ok" for name in names]
+        summary = f"test result: ok. {len(names)} passed; 0 failed; 0 ignored"
+        for lines, code in (
+            ([*good, summary], 0),
+            ([*good[1:], summary], 1),
+            (good, 1),
+            ([*good, "test another ... ignored, slow", summary], 1),
+        ):
+            with self.subTest(lines=lines):
+                run = subprocess.run([sys.executable, str(checker), "ordered-json"], text=True,
+                                     input="\n".join(lines) + "\n", capture_output=True)
+                self.assertEqual(run.returncode, code)
 
     def test_nothing_swallowed_runs_before_a_step_that_gates(self):
         """A `continue-on-error` step that failed is recorded `conclusion: success`, so

@@ -3,11 +3,16 @@ use sha2::{Digest, Sha256};
 use sparq_merkle_suite::{metadata, poseidon as p, Fr};
 use sparq_zk::{poseidon2, sig};
 const DOC: &str = "<urn:a> <urn:p> <urn:o> .\n<urn:b> <urn:p> <urn:o> .\n";
-const CONFIG: &str =
-    "<urn:p> <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n";
+fn config(created: Option<&str>) -> String {
+    let method = oxrdf::NamedNode::new_unchecked("urn:method");
+    sparq_merkle_suite::configuration(p::SCHNORR_POSEIDON2_MERKLE_2026, &method, created)
+}
 fn fixture() -> (p::Credential, sig::SecretKey) {
     let key = sig::SecretKey::from_seed(19);
-    (p::issue(DOC, CONFIG, &key, Fr::from(7u64)).unwrap(), key)
+    (
+        p::issue(DOC, &config(None), &key, Fr::from(7u64)).unwrap(),
+        key,
+    )
 }
 fn message(c: &p::Credential, key: &sig::SecretKey, suite: Fr) -> Fr {
     let config: [u8; 32] = Sha256::digest(c.proof_config.as_bytes()).into();
@@ -79,8 +84,13 @@ fn verify_rejects_another_configuration() {
 #[test]
 fn creation_metadata_is_verified_before_exposure() {
     let key = sig::SecretKey::from_seed(19);
-    let config=format!("{CONFIG}<urn:p> <http://purl.org/dc/terms/created> \"2026-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n");
-    let mut c = p::issue(DOC, &config, &key, Fr::from(7u64)).unwrap();
+    let mut c = p::issue(
+        DOC,
+        &config(Some("2026-01-01T00:00:00Z")),
+        &key,
+        Fr::from(7u64),
+    )
+    .unwrap();
     let opened = p::verify_and_open(&c, &key.public_key()).unwrap();
     assert_eq!(
         metadata::timestamp(opened.created.as_ref()),
@@ -106,7 +116,8 @@ fn creation_metadata_is_verified_before_exposure() {
     assert!(p::verify_and_open(&c, &key.public_key()).is_err());
     let unknown = p::issue(
         DOC,
-        &format!("{CONFIG}<urn:p> <http://purl.org/dc/terms/created> \"unknown\" .\n"),
+        // Valid, and finer than the millisecond key.
+        &config(Some("2026-01-01T00:00:00.0001Z")),
         &key,
         Fr::from(7u64),
     )

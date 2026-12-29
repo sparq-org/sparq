@@ -6,11 +6,18 @@ use spargebra::{
     algebra::{Expression as E, GraphPattern as G, OrderExpression},
     term::{NamedNodePattern, TermPattern, TriplePattern},
 };
+use sparq_proved_evaluator_model::authenticated_rdf as auth;
+
+/// Parse a query under the SPARQL 1.2 rules that every method shares.
+fn algebra(query: &str) -> Outcome<Query> {
+    auth::check_query(query).map_err(|_| Rejection::UnsupportedQuery)?;
+    SparqlParser::new()
+        .parse_query(query)
+        .map_err(|_| Rejection::UnsupportedQuery)
+}
 
 pub(crate) fn parse(query: &str) -> Outcome<Query> {
-    let query = SparqlParser::new()
-        .parse_query(query)
-        .map_err(|_| Rejection::UnsupportedQuery)?;
+    let query = algebra(query)?;
     if query.dataset().is_some() || !matches!(query, Query::Ask { .. } | Query::Select { .. }) {
         return Err(Rejection::UnsupportedQuery);
     }
@@ -29,6 +36,8 @@ pub(crate) fn check(
     let profile = zkrdf::extended_profile(method);
     let extended = profile.is_some();
     if exact {
+        // The shared rules come first, so a refused query is not a size error.
+        auth::check_query(&req.query).map_err(|_| Rejection::UnsupportedQuery)?;
         sparq_zk_exact::Plan::bounded(&req.query, 1, req.max_result_size).map_err(|e| match e {
             sparq_zk_exact::Error::Capacity => Rejection::Capacity,
             _ => Rejection::UnsupportedQuery,
@@ -40,9 +49,7 @@ pub(crate) fn check(
         zkrdf::admit(profile, &req.query)?;
     }
     let query = if exact || extended {
-        SparqlParser::new()
-            .parse_query(&req.query)
-            .map_err(|_| Rejection::UnsupportedQuery)?
+        algebra(&req.query)?
     } else {
         parse(&req.query)?
     };
@@ -344,6 +351,46 @@ mod tests {
                 Err(Rejection::UnsupportedQuery)
             );
         }
+    }
+}
+
+#[test]
+fn exact_answers_follow_the_shared_query_rules() {
+    let mut method = ZkRdf.declaration();
+    method.iri = sparq_zk_exact::METHOD;
+    method.suite = sparq_merkle_suite::columns::SUITE;
+    method.result_kind = ResultKind::Exact;
+    method.disclosure = Disclosure::OnlyResult;
+    let checked = |query: &str| {
+        let request = Request {
+            query: query.into(),
+            challenge: [0; 32],
+            audience: "urn:audience".into(),
+            valid_from: 0,
+            valid_until: 1,
+            max_presentation_bytes: 1 << 20,
+            max_result_size: 4,
+            keys: Vec::new(),
+            modes: Vec::new(),
+            methods: Vec::new(),
+            commitment: None,
+            required_checks: Vec::new(),
+        };
+        check(&request, &method, None).map(drop)
+    };
+    for query in [
+        "ASK { ?s <urn:p> ?o MINUS { ?s <urn:q> ?z } }",
+        "ASK { ?s <urn:p> ?o FILTER EXISTS { ?s <urn:q> ?z } }",
+        "VERSION '1.2' ASK { ?s <urn:p> ?o }",
+    ] {
+        assert_eq!(checked(query), Ok(()), "{query}");
+    }
+    for query in [
+        "ASK { ?s <urn:p> ?o FILTER EXISTS { ?s <urn:q> ?z MINUS { ?s <urn:r> ?z } } }",
+        "ASK { ?s <urn:p> ?o FILTER NOT EXISTS { ?s <urn:q> ?z MINUS { ?s <urn:r> ?z } } }",
+        "VERSION '1.1' ASK { ?s <urn:p> ?o }",
+    ] {
+        assert_eq!(checked(query), Err(Rejection::UnsupportedQuery), "{query}");
     }
 }
 

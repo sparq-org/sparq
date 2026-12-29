@@ -1,0 +1,55 @@
+{
+  "cases": 194809,
+  "differences": [
+    {
+      "cases": "flatten#t0026",
+      "count": 1,
+      "reason": "Neither side is wrong. The input is valid under JSON-LD 1.0 rules only (its suite entry says specVersion json-ld-1.0). pyld applies the 1.1 check that an IRI-shaped term expands to itself in its 1.0 mode too."
+    },
+    {
+      "cases": "expand#t0026",
+      "count": 1,
+      "reason": "Neither side is wrong. The input is valid under JSON-LD 1.0 rules only (its suite entry says specVersion json-ld-1.0). pyld applies the 1.1 check that an IRI-shaped term expands to itself in its 1.0 mode too."
+    },
+    {
+      "cases": "expand#t0071",
+      "count": 1,
+      "reason": "Neither side is wrong. The input is valid under JSON-LD 1.0 rules only (its suite entry says specVersion json-ld-1.0). pyld applies the 1.1 check that an IRI-shaped term expands to itself in its 1.0 mode too."
+    },
+    {
+      "cases": "toRdf#te026",
+      "count": 1,
+      "reason": "Neither side is wrong. The input is valid under JSON-LD 1.0 rules only (its suite entry says specVersion json-ld-1.0). pyld applies the 1.1 check that an IRI-shaped term expands to itself in its 1.0 mode too."
+    },
+    {
+      "cases": "toRdf#te071",
+      "count": 1,
+      "reason": "Neither side is wrong. The input is valid under JSON-LD 1.0 rules only (its suite entry says specVersion json-ld-1.0). pyld applies the 1.1 check that an IRI-shaped term expands to itself in its 1.0 mode too."
+    },
+    {
+      "cases": "expand#t0122",
+      "count": 1,
+      "reason": "Limit of the specification's algorithms: the input's `@id` expands to null, compaction has to write `\"@id\": null`, and expansion rejects that. pyld compacts it the same way."
+    },
+    {
+      "cases": "toRdf#te122",
+      "count": 1,
+      "reason": "Limit of the specification's algorithms: the input's `@id` expands to null, compaction has to write `\"@id\": null`, and expansion rejects that. pyld compacts it the same way."
+    },
+    {
+      "cases": "toRdf#twf02*",
+      "count": 451,
+      "reason": "pyld defect: it drops a property whose IRI contains a space. Expansion step 13.3 drops only a key that is neither a keyword nor contains a colon."
+    },
+    {
+      "cases": "* compact#tc014*",
+      "count": 4,
+      "reason": "pyld defect: a type-scoped context `[null]` loses the previous context, so terms of a nested node are dropped. The same context written as `null` works. Context Processing step 5.1 keeps the previous context for both."
+    },
+    {
+      "cases": "* compact#tc018*",
+      "count": 6,
+      "reason": "pyld defect: a type-scoped context `[null]` loses the previous context, so terms of a nested node are dropped. The same context written as `null` works. Context Processing step 5.1 keeps the previous context for both."
+    }
+  ]
+}

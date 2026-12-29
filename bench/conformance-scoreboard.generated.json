@@ -323,7 +323,7 @@
       "is_extension": false,
       "label": "GeoSPARQL Compliance Benchmark",
       "note": "external 206-query community corpus, not an official OGC ETS; fixture-gated; RDFS materialization, accessor functions and query rewrite enabled",
-      "ratchet_floor": 143,
+      "ratchet_floor": 144,
       "runner": {
         "crate": "sparq-geo",
         "feature": "geosparql_rewrite,geof_accessors",
@@ -684,7 +684,7 @@
       "is_extension": false,
       "label": "SPARQL 1.1 Service Description + Graph Store Protocol",
       "note": "the GET /sparql (no query) Service-Description advertises exactly the formats/languages/versions/features the server genuinely implements (no over-advertising), PLUS a GET/PUT/POST/DELETE Graph-Store-Protocol round-trip (named + default graph, indirect + direct identification) verifying store state after each op; absent-graph 200-empty read is a documented divergence, NOT summed in",
-      "ratchet_floor": 39,
+      "ratchet_floor": 40,
       "runner": {
         "crate": "sparq-conformance",
         "feature": "federation-descriptors",
@@ -896,7 +896,7 @@
   ],
   "title": "sparq conformance scoreboard",
   "totals": {
-    "conformance_floor_total": 8505,
+    "conformance_floor_total": 8507,
     "conformance_suites": 47,
     "extension_assertion_total": 20009,
     "extension_suites": 11

@@ -1644,3 +1644,30 @@ fn regularity_does_not_order_hierarchy_edges() {
         "{v:?}"
     );
 }
+
+/// A nested expression that nothing shares is not kept: only copies of a shared part count
+/// towards the limit, and a chain above a large shared part does not multiply it.
+#[test]
+fn a_chain_above_shared_parts_costs_only_the_shared_parts() {
+    let body = |restrictions: usize, unions: usize| {
+        let mut body =
+            String::from(":r a owl:ObjectProperty . :B a owl:Class . :A rdfs:subClassOf _:n0 .");
+        let last = restrictions + unions;
+        for i in 0..last {
+            let next = i + 1;
+            body.push_str(&if i < restrictions {
+                format!("_:n{i} a owl:Restriction ; owl:onProperty :r ; owl:allValuesFrom _:n{next} .")
+            } else {
+                format!("_:n{i} a owl:Class ; owl:unionOf ( _:n{next} _:n{next} ) .")
+            });
+        }
+        body.push_str(&format!("_:n{last} a owl:Class ; owl:complementOf :B ."));
+        body
+    };
+    ok(&body(40, 16));
+    let (d, t) = parse(&body(40, 23));
+    assert_eq!(
+        extract(&d, &t).unwrap_err().kind,
+        ExtractErrorKind::Unsupported
+    );
+}

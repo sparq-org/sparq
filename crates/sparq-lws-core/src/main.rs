@@ -1022,7 +1022,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .with_graceful_shutdown(listeners.clone().stopped());
                 // axum waits without limit for connections that are still busy, so apply the TLS
-                // path's limit here. The connections left behind end with the process.
+                // path's limit here. It runs each connection in its own task, which dropping
+                // `serve` does not stop: an abandoned request runs on, also during the final
+                // compaction, until the process exits.
                 tokio::select! {
                     served = async { serve.await } => served?,
                     () = async {
@@ -1038,7 +1040,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     };
     let lock = storage_shutdown.clone();
-    let result = drain.run(serving, shutdown_signal(), storage_shutdown.compact()).await;
+    let result = storage_shutdown.run(&drain, serving, shutdown_signal()).await;
     finish(&drain, lock, result)
 }
 
@@ -1073,6 +1075,43 @@ fn report_bound_listener(address: std::net::SocketAddr, scheme: &str) -> std::io
         stdout.flush()?;
     }
     Ok(())
+}
+
+/// The log of an encrypted server: warnings, and the outcome of every re-encryption pass.
+#[cfg(feature = "crypt")]
+fn crypt_log<W>(writer: W) -> impl tracing::Subscriber + Send + Sync
+where
+    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
+    use tracing_subscriber::{
+        filter::{LevelFilter, Targets},
+        layer::SubscriberExt,
+    };
+    let filter = Targets::new()
+        .with_default(LevelFilter::WARN)
+        .with_target("sparq_lws_core::crypt_http", LevelFilter::INFO);
+    tracing_subscriber::fmt()
+        .with_max_level(LevelFilter::INFO)
+        .with_writer(writer)
+        .finish()
+        .with(filter)
+}
+
+/// How long an interrupted blob cleanup may hold up serving. What it leaves stays claimed
+/// for the next start, history sweep or re-encryption pass.
+const BOOT_RECLAIM_LIMIT: Duration = Duration::from_secs(10);
+
+/// Finish the reclaims a stop cut short, for at most [`BOOT_RECLAIM_LIMIT`]. A claim may
+/// outlive its base blob: this recovers its insert records even when no history worker will run.
+async fn resume_reclaims(store: &impl Store) {
+    if store.exclusive().is_ok()
+        && !matches!(
+            tokio::time::timeout(BOOT_RECLAIM_LIMIT, store.finish_reclaims()).await,
+            Ok(Ok(()))
+        )
+    {
+        eprintln!("solid: interrupted blob cleanup remains pending");
+    }
 }
 
 fn drain_from_env() -> Result<Drain, &'static str> {
@@ -1125,10 +1164,8 @@ where
 {
     #[cfg(feature = "crypt")]
     if storage.crypt_enabled() {
-        let _ = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
-            .with_writer(std::io::stderr)
-            .try_init();
+        use tracing_subscriber::util::SubscriberInitExt;
+        let _ = crypt_log(std::io::stderr).try_init();
         // One coordinator per index. Sharing for reconciliation happens only after assembly.
         let sparq = SharedStore::new(sparq);
         let blob = storage
@@ -1294,6 +1331,7 @@ where
         let app = with_overload_layers_and_cors(mount(lws), overload_config, cors.clone());
         return Ok(NativeApp { app, cors, query_path });
     }
+    resume_reclaims(&store).await;
     // Dev/conformance seeding (gated): write the test users' WebID profiles + the container tree the
     // Solid CTH dereferences to bootstrap. Done BEFORE the store is moved into the LDP state; a seeding
     // failure aborts boot (better than a half-seeded store). In identity mode the seed mints id-host
@@ -1376,6 +1414,8 @@ where
         AclCache::with_max_entry_ttl(acl_cache_capacity, jwks_cache_ttl.as_secs() as i64)
     };
     ldp.set_acl_cache(acl_cache);
+    #[cfg(feature = "sparql-endpoint")]
+    ldp.set_sparql_limits(sparq_lws_core::SparqlLimits::default().with_env()?)?;
 
     // Identity-host serving (when configured) rides the same AppState — the gate is mounted by the
     // router assembly; the namespace refusal is mounted regardless.

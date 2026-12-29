@@ -3,17 +3,19 @@
 
 A pull request should merge quickly. The org has a fixed pool of runners, and the
 ONE required check is `ci-fast`: every other workflow is informational, so running it before
-the merge buys queue time, not a gate. The heavy informational lanes therefore run on the
-push to main, and this file is the policy that stops that queue growing back unnoticed:
+the merge buys queue time, not a gate. The heavy informational lanes therefore run on main
+after merges, one run for several of them (ci/post-merge.toml, scripts/post_merge_batch.py), and
+this file is the policy that stops that queue growing back unnoticed:
 
   * ALLOWED_ON_PULL_REQUEST is the complete list, each entry with the reason it earned a
     place. Adding a `pull_request:` trigger to any other workflow fails here.
-  * MOVED_TO_MAIN is what left, and each entry must keep a `push` leg on main, a
-    `workflow_dispatch` handle so an author can still run it on a branch before merging, and
-    a concurrency group that never cancels a run already going on main.
-  * A workflow with BOTH legs must list, under `push`, every path its `pull_request` leg
-    lists — otherwise narrowing the pull-request filter would also narrow what main sees.
-  * Every job a push to main starts waits for one of LANE_COUNT runner lanes, so the suites
+  * Every suite in ci/post-merge.toml has a `workflow_dispatch` trigger, which starts it on main
+    and lets an author run it on a branch before merging; no push trigger for main; and a
+    concurrency group that never cancels a run already going on main. ON_EVERY_PUSH is the
+    complete list of what a push to main still starts.
+  * The table must list every path that a suite's `pull_request` leg lists — otherwise narrowing
+    the pull-request filter would also narrow what main sees.
+  * Every job a merge starts waits for one of LANE_COUNT runner lanes, so the suites
     of a merge cannot hold the runners the next pull request needs. OUTSIDE_THE_LANES is
     the complete list of exceptions. ci-main's short jobs take turns the same way, in
     groups of their own.
@@ -27,6 +29,7 @@ import copy
 from fnmatch import fnmatch
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -35,6 +38,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "scripts" / "tests")]
 import main_health  # noqa: E402
+from lib import post_merge  # noqa: E402
 from _yaml_seam import yaml_or_local_skip  # noqa: E402
 
 yaml = yaml_or_local_skip()
@@ -61,20 +65,26 @@ ALLOWED_ON_PULL_REQUEST = {
                          "main push; moving it needs that rework first",
 }
 
-# Every workflow this policy moved off pull requests and onto main.
-MOVED_TO_MAIN = (
-    # The required check's own suite after the merge: the per-job layout, the storage
-    # backings and the slow list. ci-fast.yml keeps the pull-request and merge-queue legs
-    # and is ONE job, so neither file can produce a skippable `ci-fast` check-run.
-    "ci-main.yml",
-    "zk-exact-engine.yml",
-    "gui.yml", "python.yml", "site-e2e.yml",
-    "site-e2e-hero.yml", "site-visual.yml", "windows-store.yml", "lws-conformance.yml",
-    "lws-flip-drill.yml",
-    "vectors-aarch64.yml", "xpath-differential.yml", "notation3tests.yml", "docs.yml",
-    "sparql-crdt-lean.yml", "zk-sparql-lean.yml", "vc-api-interop.yml",
-    "zk-native-composition.yml", "deploy-lint.yml", "deploy-terraform-lint.yml",
-)
+# The suites that run on main after merges: ci/post-merge.toml. It must name every suite of the
+# release gate (scripts/main_health.py's SUITES) and these, so that none drops out unnoticed.
+TABLE = post_merge.suites()
+BESIDES_THE_RELEASE_SUITES = frozenset({
+    "actionlint.yml", "bench.yml", "container-scan.yml", "deploy-lint.yml",
+    "deploy-terraform-lint.yml", "docs-quality.yml", "pages.yml", "pkg-ingest.yml",
+    "supply-chain.yml", "vectorized-feature-off.yml"})
+# The workflows that still start on every push to main, and why.
+ON_EVERY_PUSH = {
+    "post-merge.yml": "starts the suites that are due",
+    "release-plz.yml": "tags the version commit and keeps the Release-PR current",
+    "codeql.yml": "operationally disabled, as above",
+}
+# The suites that also keep a schedule: each looks for something that changes outside this
+# repository. Any other suite would only repeat its last run.
+KEEPS_A_SCHEDULE = {
+    "container-scan.yml": "advisories against the packages of the base image",
+    "supply-chain.yml": "advisories against the dependencies",
+    "notation3tests.yml": "the suite it runs is the newest commit of another repository",
+}
 
 # How many runners the post-merge suites may hold together. A lane is a job-level concurrency
 # group that every workflow shares, so it runs one job at a time. This is the one place that
@@ -101,16 +111,18 @@ OUTSIDE_THE_LANES = {
     "release-plz.yml:release-plz-release": RELEASE_PLZ,
     "pages.yml:deploy": "short, and the workflow's own `pages` group already runs one at a time",
     "nightly-alerts.yml:alert": "seconds long, and it reports the suites that have finished",
+    "post-merge.yml:start": "short, one at a time, and it starts the suites",
+    "post-merge.yml:alerts": "short, and it reports the suites that have finished",
 }
 # Jobs that can hold a lane for hours: nothing else may wait behind one. (The `forge-suite`
 # job has a longer limit than these but does not come near it.)
 ALONE_IN_A_LANE = frozenset({
     "zk-toolchain.yml:query-package", "zk-toolchain.yml:query-hosted",
     "zk-exact-evaluator.yml:exact-evaluator"})
-# Jobs of those workflows that a push never starts, and the one event that does.
-NOT_STARTED_BY_A_PUSH = {
+# Jobs of those workflows that a merge never starts, and the one event that does. post-merge.yml
+# starts the suites by `workflow_dispatch` too, but sets no input.
+NOT_STARTED_BY_A_MERGE = {
     "gui.yml:tauri-e2e-probe": "workflow_dispatch",
-    "lws-conformance.yml:blob-object": "workflow_dispatch",
     "zk-toolchain.yml:query-full": "workflow_dispatch",
     "zk-exact-evaluator.yml:evaluator-guards": "pull_request",
     "zk-exact-evaluator.yml:verifier-tests": "pull_request",
@@ -147,15 +159,15 @@ class PullRequestQueue(unittest.TestCase):
     def test_main_still_sees_every_input_a_pull_request_filter_sees(self):
         for name, doc in documents().items():
             events = triggers(doc)
-            if "pull_request" not in events or "push" not in events:
+            if "pull_request" not in events or name not in TABLE:
                 continue
             with self.subTest(workflow=name):
-                pr, push = events["pull_request"] or {}, events["push"] or {}
-                if "paths" not in push:
+                if any(entry.paths is None for entry in TABLE[name]):
                     continue  # unfiltered: main sees every change already
                 self.assertLessEqual(
-                    set(pr.get("paths", [])), set(push["paths"]),
-                    f"{name}: narrowing the pull_request filter also narrowed main's")
+                    set((events["pull_request"] or {}).get("paths", ["**"])),
+                    set(post_merge.suite_paths(name)),
+                    f"{name}: a pull request starts it, but the same change on main does not")
 
 
 class PostMergeLanes(unittest.TestCase):
@@ -187,57 +199,65 @@ class PostMergeLanes(unittest.TestCase):
     def test_the_feature_off_check_runs_when_its_inputs_change(self):
         events = triggers(documents()["vectorized-feature-off.yml"])
         self.assertIsNone(events["workflow_dispatch"])
-        self.assertEqual(set(events["push"]["paths"]), {
+        self.assertEqual(set(post_merge.suite_paths("vectorized-feature-off.yml")), {
             "**/*.rs", "**/Cargo.toml", "Cargo.lock", "rust-toolchain*", ".cargo/**",
             "js/package.json", "crates/sparq-wasm/npm.toml",
             ".github/workflows/vectorized-feature-off.yml",
             "scripts/check-vectorized-feature-off.py",
             "scripts/tests/test_vectorized_feature_off.py"})
 
-    def test_every_moved_lane_still_runs_on_main_and_by_hand(self):
+    def test_the_table_has_no_mistake(self):
+        text = post_merge.TABLE.read_text(encoding="utf-8")
+        self.assertEqual(post_merge.read_entries(text)[1], [])
+        self.assertEqual(set(TABLE), set(main_health.SUITES) | BESIDES_THE_RELEASE_SUITES)
+        # ci-main answers soon; the long proofs run once a day at most.
+        self.assertEqual([entry.hours for entry in TABLE["ci-main.yml"]], [1])
+        for name in ("zk-toolchain.yml", "zk-exact-evaluator.yml"):
+            self.assertEqual({entry.hours for entry in TABLE[name]}, {24}, name)
+
+    def test_every_path_in_the_table_exists(self):
+        # A misspelled or renamed path would keep its suite from ever starting for that file.
+        root = post_merge.TABLE.parents[1]
+        tracked = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], check=True,
+                                 stdout=subprocess.PIPE, text=True).stdout.split("\0")
+        self.assertEqual([(name, path) for name in TABLE for path in post_merge.suite_paths(name)
+                          if not any(map(post_merge.glob(path.removeprefix("!")).match, tracked))],
+                         [])
+
+    def test_what_a_push_to_main_starts(self):
+        self.assertEqual({name for name, doc in documents().items()
+                          if starts_on_a_push_to_main(doc)}, set(ON_EVERY_PUSH),
+                         "a suite that runs after merges belongs in ci/post-merge.toml")
+
+    def test_every_suite_can_be_started_on_main_and_by_hand(self):
         docs = documents()
-        for name in MOVED_TO_MAIN:
+        for name in TABLE:
             with self.subTest(workflow=name):
                 events = triggers(docs[name])
-                self.assertNotIn("pull_request", events)
-                self.assertEqual((events["push"] or {}).get("branches"), ["main"])
-                self.assertIn("workflow_dispatch", events,
-                              "an author must be able to run this on a branch before merging")
+                self.assertIn("workflow_dispatch", events)
+                self.assertNotIn(name, ON_EVERY_PUSH)
+                self.assertFalse(starts_on_a_push_to_main(docs[name]))
+                for field in ((events["workflow_dispatch"] or {}).get("inputs") or {}).values():
+                    # post-merge.yml sets no input, so what it starts is the plain suite.
+                    self.assertFalse(field.get("required"))
+                    self.assertIn(field.get("default"), ("", False))
 
-    def test_a_burst_of_merges_collapses_without_killing_a_running_suite(self):
-        # One run at a time per workflow per ref, only the newest waiting run kept, and never
-        # cancel the run already going on main.
+    def test_only_a_suite_that_watches_the_outside_has_a_schedule(self):
         docs = documents()
-        for name in MOVED_TO_MAIN:
+        self.assertEqual({name for name in TABLE if "schedule" in triggers(docs[name])},
+                         set(KEEPS_A_SCHEDULE))
+
+    def test_a_run_going_on_main_is_never_cancelled(self):
+        # One run at a time per workflow per ref, and only the newest waiting run kept. A pull
+        # request's new push still supersedes the old run, so there the flag is an expression.
+        docs = documents()
+        for name in TABLE:
             with self.subTest(workflow=name):
                 concurrency = docs[name]["concurrency"]
-                self.assertEqual(concurrency["group"],
-                                 f"{name.removesuffix('.yml')}-${{{{ github.ref }}}}")
-                self.assertIs(concurrency["cancel-in-progress"], False)
-
-    def test_the_lanes_kept_on_both_legs_do_not_cancel_a_run_on_main(self):
-        # These still run on pull requests, where a new push SHOULD supersede the old run, so
-        # the flag is an expression rather than a constant.
-        docs = documents()
-        for name in ("zk-toolchain.yml", "zk-exact-evaluator.yml", "js.yml",
-                     "proof-methods.yml"):
-            with self.subTest(workflow=name):
-                concurrency = docs[name]["concurrency"]
-                self.assertEqual(concurrency["cancel-in-progress"],
-                                 "${{ github.ref != 'refs/heads/main' }}")
-                self.assertEqual(concurrency["group"],
-                                 f"{name.removesuffix('.yml')}-${{{{ github.ref }}}}")
-
-    def test_the_release_gate_watches_the_lanes_that_moved(self):
-        # scripts/main_health.py's SUITES is what a release tag is checked against; it must
-        # not name a lane that no longer runs post-merge, nor drift from this policy.
-        both_legs = {"zk-toolchain.yml", "zk-exact-evaluator.yml", "js.yml",
-                     "proof-methods.yml"}
-        extra = set(main_health.SUITES) - set(MOVED_TO_MAIN) - both_legs
-        self.assertEqual(sorted(extra), [])
-        # The advisory lanes are deliberately out: their findings are swallowed by design.
-        self.assertEqual(sorted(set(MOVED_TO_MAIN) - set(main_health.SUITES)),
-                         ["deploy-lint.yml", "deploy-terraform-lint.yml"])
+                self.assertIn(concurrency["cancel-in-progress"],
+                              (False, "${{ github.ref != 'refs/heads/main' }}"))
+                if name != "pages.yml":  # one site, whatever the branch
+                    self.assertIn("github.ref", concurrency["group"])
 
 
 def listed(value) -> list:
@@ -258,8 +278,9 @@ def starts_on_a_push_to_main(doc: dict) -> bool:
 
 
 def started_by_a_merge(docs: dict[str, dict]) -> set[str]:
-    """The workflows a push to main starts, and those that start when one of these ends."""
-    started = {name for name, doc in docs.items() if starts_on_a_push_to_main(doc)}
+    """What a push to main starts, the suites post-merge.yml starts, and what starts when one of
+    these ends."""
+    started = {name for name, doc in docs.items() if starts_on_a_push_to_main(doc)} | set(TABLE)
     while True:
         ended = {docs[name].get("name") for name in started}
         more = {name for name, doc in docs.items() if ended & set(
@@ -300,19 +321,17 @@ def sharing_problems(docs: dict[str, dict]) -> list[str]:
     return problems
 
 
-def lane_group(workflow: str, lane: str, job_id: str, matrix: bool) -> str:
-    """Use the shared lane on a merge, otherwise a name no other job has.
+def lane_group(name: str, lane: str, job_id: str, matrix: bool) -> str:
+    """The one accepted group: the lane for a run on main, else a name no other job has.
 
-    The job id is written out because `github.job` is empty until the job's steps run.
+    A suite of ci/post-merge.toml runs there by dispatch, any other workflow by a push. The job
+    id is written out because `github.job` is empty until the job's steps run.
     """
     own = (f"format('{{0}}-{job_id}-{{1}}', github.run_id, strategy.job-index)" if matrix
            else f"format('{{0}}-{job_id}', github.run_id)")
-    condition = "github.event_name == 'push'"
-    if workflow == "zk-exact-engine.yml":
-        # Dispatch on main must queue the same three jobs in the same lane.
-        condition = "github.ref == 'refs/heads/main'"
-        lane = "'post-merge-lane-5'"
-    return f"${{{{ {condition} && {lane} || {own} }}}}"
+    on_main = ("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
+               if name in TABLE else "github.event_name == 'push'")
+    return f"${{{{ {on_main} && {lane} || {own} }}}}"
 
 
 def lanes_open_to(name: str) -> tuple[str, frozenset[str]]:
@@ -390,7 +409,7 @@ def lane_problems(docs: dict[str, dict]) -> list[str]:
             problems.append(f"{name}: a run that holds a lane waits for its own jobs forever")
         for job_id, job in doc["jobs"].items():
             where = f"{name}:{job_id}"
-            if name not in merged or where in OUTSIDE_THE_LANES or where in NOT_STARTED_BY_A_PUSH:
+            if name not in merged or where in OUTSIDE_THE_LANES or where in NOT_STARTED_BY_A_MERGE:
                 if name in merged:
                     exceptions.add(where)
                 if names_a_lane(job):
@@ -410,16 +429,17 @@ def lane_problems(docs: dict[str, dict]) -> list[str]:
     problems += [f"{lane}: no job uses it"
                  for lane in sorted((LANES | CI_MAIN_SHORTS) - set(holders))]
     stale = ALONE_IN_A_LANE - {user for users in holders.values() for user in users}
-    stale |= (set(OUTSIDE_THE_LANES) | set(NOT_STARTED_BY_A_PUSH)) - exceptions
+    stale |= (set(OUTSIDE_THE_LANES) | set(NOT_STARTED_BY_A_MERGE)) - exceptions
     return problems + [f"{entry}: listed as an exception, but gone" for entry in sorted(stale)]
 
 
 def spread_over(job: dict, systems, lane=None, runs_on="${{ matrix.os }}", **more) -> None:
-    """Run `job`, which has a lane and no matrix, once for each of `systems`."""
+    """Run windows-store's `job`, which has a lane and no matrix, once for each of `systems`."""
     lane = lane or re.search(rf"'({LANE}[^']*)'", job["concurrency"]["group"])[1]
     job["strategy"] = {"matrix": {**({} if systems is None else {"os": systems}), **more}}
     job["runs-on"] = runs_on
-    job["concurrency"]["group"] = lane_group(f"'{lane}'", "store-tests", matrix=True)
+    job["concurrency"]["group"] = lane_group(
+        "windows-store.yml", f"'{lane}'", "store-tests", matrix=True)
 
 
 class RunnerLanes(unittest.TestCase):
@@ -431,23 +451,24 @@ class RunnerLanes(unittest.TestCase):
     def test_every_post_merge_job_waits_for_a_declared_lane(self):
         self.assertEqual(lane_problems(self.docs), [])
 
-    def test_exact_jobs_do_the_same_work_on_dispatch_and_push(self):
-        self.assertNotIn("github.event_name", str(self.docs["zk-exact-engine.yml"]["jobs"]))
-
     def test_no_two_workflows_or_pull_requests_share_a_group(self):
         self.assertEqual(sharing_problems(self.docs), [])
 
     def test_every_release_suite_is_covered(self):
         self.assertLessEqual(set(main_health.SUITES), started_by_a_merge(self.docs))
 
-    def test_a_job_listed_as_not_started_by_a_push_is_not(self):
-        for entry, event in NOT_STARTED_BY_A_PUSH.items():
+    def test_a_job_listed_as_not_started_by_a_merge_is_not(self):
+        for entry, event in NOT_STARTED_BY_A_MERGE.items():
             with self.subTest(entry):
                 name, job_id = entry.split(":")
                 condition = self.docs[name]["jobs"][job_id]["if"]
                 self.assertNotIn("||", condition)
-                self.assertIn(f"github.event_name == '{event}'",
-                              [term.strip() for term in condition.split("&&")])
+                terms = [term.strip() for term in condition.split("&&")]
+                self.assertIn(f"github.event_name == '{event}'", terms)
+                if event == "workflow_dispatch":
+                    # test_every_suite_can_be_started_on_main_and_by_hand: false by default.
+                    inputs = triggers(self.docs[name])["workflow_dispatch"]["inputs"]
+                    self.assertTrue({f"inputs.{field}" for field in inputs} & set(terms))
 
     def test_each_way_to_break_a_lane_is_reported(self):
         def store(docs):
@@ -458,6 +479,9 @@ class RunnerLanes(unittest.TestCase):
 
         def rows(docs):
             return docs["gui.yml"]["jobs"]["tauri-build"]
+
+        on_main = (r"github\.event_name == 'workflow_dispatch' && "
+                   r"github\.ref == 'refs/heads/main' && ")
 
         def regroup(job, old, new):
             group = job["concurrency"]["group"]
@@ -479,7 +503,13 @@ class RunnerLanes(unittest.TestCase):
              lambda docs: rows(docs)["strategy"]["matrix"]["include"][0].pop("lane")),
             # Other events would wait in main's lanes, or legs and jobs would share a name.
             ("store-tests: the group is",
-             lambda docs: regroup(store(docs), r"github\.event_name == 'push' && ", "")),
+             lambda docs: regroup(store(docs), on_main, "")),
+            # A dispatch on a branch would wait in main's lanes.
+            ("store-tests: the group is",
+             lambda docs: regroup(store(docs), r"github\.ref == 'refs/heads/main' && ", "")),
+            # Nothing would hold the lane: no push starts this suite.
+            ("store-tests: the group is",
+             lambda docs: regroup(store(docs), on_main, "github.event_name == 'push' && ")),
             ("store-tests: the group is",
              lambda docs: regroup(store(docs), r"format\(.*\)", "github.job")),
             ("tauri-build: the group is",
@@ -535,7 +565,7 @@ class RunnerLanes(unittest.TestCase):
             ("ci-main.yml:lint: without `queue: max`",
              lambda docs: lint(docs)["concurrency"].pop("queue")),
             ("ci-main.yml:lint: the group is",
-             lambda docs: regroup(lint(docs), r"github\.event_name == 'push' && ", "")),
+             lambda docs: regroup(lint(docs), on_main, "")),
             ("ci-main.yml:lint: the group is",
              lambda docs: regroup(lint(docs), CI_MAIN_SHORT + r"\d+", f"{LANE}1")),
             ("store-tests: the group is",
@@ -604,6 +634,44 @@ class RunnerLanes(unittest.TestCase):
                              ({"branches-ignore": ["main"]}, False)):
             with self.subTest(push=push):
                 self.assertIs(starts_on_a_push_to_main({"on": {"push": push}}), starts)
+
+
+class Starter(unittest.TestCase):
+    """post-merge.yml: the one workflow that may start others on main."""
+
+    def setUp(self):
+        self.doc = documents()["post-merge.yml"]
+
+    def test_it_runs_after_each_merge_and_every_hour(self):
+        events = triggers(self.doc)
+        self.assertEqual(events["push"], {"branches": ["main"]})
+        [cron] = events["schedule"]
+        self.assertRegex(cron["cron"], r"^[1-9]\d* \* \* \* \*$")
+        self.assertEqual(self.doc["concurrency"], {
+            # Its own group for each event: a merge must not replace a waiting hourly run.
+            "group": "post-merge-${{ github.ref }}-${{ github.event_name }}-"
+                     "${{ inputs.all && 'all' || 'due' }}",
+            "cancel-in-progress": False})
+
+    def test_its_jobs_hold_only_the_rights_they_need(self):
+        self.assertEqual(self.doc["permissions"], {"contents": "read"})
+        jobs = self.doc["jobs"]
+        self.assertEqual({job_id: job["permissions"] for job_id, job in jobs.items()}, {
+            "start": {"contents": "read", "actions": "write", "checks": "read"},
+            "alerts": {"contents": "read", "actions": "read", "checks": "read",
+                       "issues": "write"}})
+        self.assertEqual(jobs["start"]["if"], "github.ref == 'refs/heads/main'")
+        self.assertEqual(jobs["alerts"]["if"],
+                         "github.ref == 'refs/heads/main' && github.event_name != 'push'")
+        # The whole history, or no commit is an ancestor; and never two at once.
+        self.assertEqual(jobs["start"]["steps"][0]["with"]["fetch-depth"], 0)
+        self.assertEqual(jobs["start"]["concurrency"], {
+            "group": "post-merge-start-${{ github.ref }}", "queue": "max"})
+        for job in jobs.values():
+            checkout, step = job["steps"]
+            self.assertIs(checkout["with"]["persist-credentials"], False)
+            self.assertNotIn("${{", step["run"])
+            self.assertNotIn("continue-on-error", step)
 
 
 class DocsQualityCostFilter(unittest.TestCase):

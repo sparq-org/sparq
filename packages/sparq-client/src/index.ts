@@ -725,7 +725,8 @@ function matchSelect(
  * strategy `@sparq-org/sparq`'s `SparqStore.match` uses: each of subject/predicate/object/graph
  * is either a wildcard (a fresh `?s`/`?p`/`?o`/`?g` variable) or an inlined constant
  * N-Triples term. The graph wildcard spans the default graph AND every named graph. Returns
- * the matching rows as SPARQL-JSON bindings. Throws if a constant is not exactly one
+ * the matching quads as SPARQL-JSON bindings of `s`, `p`, `o` and, in a named graph, `g`,
+ * constants included. Throws if a constant is not exactly one
  * N-Triples IRI, blank-node or literal token (triple terms are not accepted).
  */
 export function matchQuads(
@@ -736,7 +737,15 @@ export function matchQuads(
   graph: MatchTerm = null,
 ): SparqlBinding[] {
   const json = store.query(matchSelect(subject, predicate, object, graph));
-  return (JSON.parse(json) as SparqlResults).results.bindings;
+  // A constant is not a variable of the query, so the engine does not return it: put it back. A
+  // blank node is left out, because SPARQL matches any node there, not the one named.
+  const constants: SparqlBinding = {};
+  for (const [name, term] of Object.entries({ s: subject, p: predicate, o: object, g: graph })) {
+    const parsed = term?.trim() ? parseMatchTerm(term.trim()) : undefined;
+    if (parsed && parsed.type !== "bnode") constants[name] = parsed;
+  }
+  const { bindings } = (JSON.parse(json) as SparqlResults).results;
+  return bindings.map((row) => ({ ...constants, ...row }));
 }
 
 /**
@@ -1172,6 +1181,7 @@ export {
   type DecompressedDatasetBytes,
   datasetCodecFromContentType,
   datasetCodecFromName,
+  collectByteStream,
   decompressDatasetBytes,
   sniffDatasetCodec,
 } from "./decompress.js";
@@ -1193,3 +1203,11 @@ export function formatTerm(t: SparqlTerm | undefined): string {
   }
   return `"${t.value}"`;
 }
+
+// Keyboard and screen-reader behaviour of the two frontends' tab lists and command palettes.
+export {
+  onTablistKeyDown,
+  rovingTabIndex,
+  selectedOptionStore,
+  type TablistKeyEvent,
+} from "./a11y.js";

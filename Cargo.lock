@@ -5622,12 +5622,14 @@ dependencies = [
  "flate2",
  "memmap2",
  "mimalloc",
+ "oxiri",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "rayon",
  "serde_json",
  "sparq-core",
  "sparq-engine",
+ "sparq-engine-service",
  "sparq-hdt",
  "sparq-reason",
  "sparq-reason-el",
@@ -5635,6 +5637,7 @@ dependencies = [
  "sparq-shacl",
  "sparq-spargebra",
  "sparq-terse",
+ "ureq",
  "zstd",
 ]
 
@@ -5844,6 +5847,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-fedplan-wasm"
+version = "0.1.10"
+dependencies = [
+ "getrandom 0.3.4",
+ "oxrdf 0.3.3",
+ "serde",
+ "serde_json",
+ "sparq-fedplan",
+ "wasm-bindgen",
+ "wasm-bindgen-test",
+]
+
+[[package]]
 name = "sparq-forms"
 version = "0.1.10"
 dependencies = [
@@ -5864,6 +5880,7 @@ dependencies = [
  "crs-definitions",
  "geo",
  "geo-types",
+ "i_overlay 4.5.2",
  "i_overlay 7.0.2",
  "oxrdf 0.3.3",
  "proj4rs",
@@ -6064,7 +6081,6 @@ dependencies = [
 name = "sparq-lws-core"
 version = "0.1.0"
 dependencies = [
- "async-lock",
  "async-trait",
  "aws-lc-rs",
  "axum",
@@ -6072,6 +6088,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "form_urlencoded",
+ "fs4",
  "futures-util",
  "getrandom 0.2.17",
  "getrandom 0.3.4",
@@ -6321,6 +6338,7 @@ dependencies = [
  "sparq-arrow",
  "sparq-core",
  "sparq-engine",
+ "sparq-jsonld",
  "sparq-reason",
  "sparq-spargebra",
  "sparq-text",
@@ -6617,7 +6635,9 @@ dependencies = [
 name = "sparq-text"
 version = "0.1.10"
 dependencies = [
+ "icu_normalizer",
  "oxrdf 0.3.3",
+ "percent-encoding",
  "proptest",
  "rand 0.10.1",
  "rayon",
@@ -6636,6 +6656,7 @@ name = "sparq-text-wasm"
 version = "0.1.10"
 dependencies = [
  "getrandom 0.3.4",
+ "oxrdf 0.3.3",
  "sparq-core",
  "sparq-engine",
  "sparq-text",
@@ -6732,6 +6753,7 @@ dependencies = [
  "js-sys",
  "oxjsonld",
  "oxrdf 0.3.3",
+ "oxttl 0.2.3",
  "serde_json",
  "sparq-canon",
  "sparq-core",

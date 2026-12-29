@@ -101,6 +101,7 @@ prover::coins::tests::repeated_entropy_is_bound_to_every_input
 prover::map::tests::checks_every_row_including_repeated_forms
 prover::tests::fresh_blinding_and_wrong_witness
 tests::e2e
+tests::checks::checked_exchange
 oversized_setup_reports_the_size_before_refusing_admission_and_generation
 """.split()
 
@@ -177,15 +178,20 @@ def main():
     # and doctests. An empty target is fine, an empty run is not.
     passed = Counter()
     nonempty = False
+    ignored = []
     for line in sys.stdin:
         print(line, end="", flush=True)
         if match := re.fullmatch(r"test (\S+) \.\.\. ok\n?", line):
             passed[match[1]] += 1
         if re.match(r"test result: ok\. [1-9][0-9]* passed;", line):
             nonempty = True
+        if match := re.match(r"test (.+?) \.\.\. ignored", line):
+            ignored.append(match[1])
 
     if not nonempty:
         sys.exit("Missing a successful nonempty test summary")
+    if ignored:
+        sys.exit("The full suites run every test, but these were ignored\n" + "\n".join(ignored))
     missing = [name for name in SUITES[args.suite] if passed[name] != 1]
     if missing:
         sys.exit("Expected one passing result for each of these tests\n" + "\n".join(missing))

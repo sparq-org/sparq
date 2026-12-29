@@ -74,7 +74,8 @@ NO_DOCTESTS = {"sparq-bench", "sparq-cli", "sparq-py"}
 #: they are what stands between a mistake in the tables here and a check that narrows
 #: itself. On the full tier they always run.
 GUARD_SUITES = ("scripts.tests.test_ci_fast_scope", "scripts.tests.test_path_ownership",
-                "scripts.tests.test_ci_exact_evaluator_paths")
+                "scripts.tests.test_ci_exact_evaluator_paths",
+                "scripts.tests.test_ci_new_failure")
 _GUARD_INPUTS = ("scripts/", ".github/workflows/", ".github/actions/")
 #: What the unsafe register and its count ratchet are derived from. Checked from the
 #: diff this selector already has, rather than from a second path filter reading a capped
@@ -603,14 +604,15 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
         # rust-toolchain.toml is itself a toolchain install — exactly what a diff with no
         # Rust effect may not pay for. It keys on `rust` alone, which costs nothing: the
         # audit reads crate sources and the ownership map, and a change to either has
-        # rust=true. (`ci-main.yml`'s `lint` job runs it after every merge regardless.)
+        # rust=true. (`ci-main.yml`'s `lint` job runs it after merges regardless.)
         "audit": str(p.rust).lower(),
     }
 
 
 #: What to run locally for a tier, printed by `--base`. One line per step the job runs.
 def _local_commands(values: dict[str, str]) -> list[str]:
-    out = []
+    out = ["python3 scripts/verify-paper-evidence.py",
+           "python3 scripts/rust-dependency-graphs.py locks  # if a Cargo.toml or Cargo.lock changed"]
     if values["clippy_any"] == "true":
         out.append(f"cargo clippy {values['clippy']} --all-targets -- -D warnings")
     if values["lws_saml"] == "true":
@@ -620,14 +622,14 @@ def _local_commands(values: dict[str, str]) -> list[str]:
                    f"--no-fail-fast -E \"{values['filterset']}\"")
     if values["zk_exact"] == "true":
         out.append("filterset=$(python3 scripts/check-exact-tests.py pr-filter) && "
-                   'cargo nextest run --locked -p sparq-zk-exact --profile ci --no-fail-fast -E "$filterset"')
+                   'cargo nextest run --locked -p sparq-zk-exact --profile ci --retries 0 --no-fail-fast -E "$filterset"')
     if values["doc_packages"]:
         out.append(f"cargo test {values['doc_packages']} --doc")
     if values["lws_saml_tests"] == "true":
         out.append("cargo nextest run -p sparq-lws-core --features authn-saml "
                    f"--profile {values['profile']} --no-fail-fast -E \"not ({values['slow']})\"")
     if values["durable"] == "true":
-        out.append("cargo test -p sparq-lws-core --test durable_restart --test backup_restore"
+        out.append("cargo test -p sparq-lws-core --test durable_restart --test backup_restore --test lockdown"
                    " --no-fail-fast -- --test-threads=1")
     if values["merkle"] == "true":
         out.append("cargo test -p sparq-merkle-suite --locked --test sha_parity")
@@ -676,7 +678,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"affected: {' '.join(p.affected) or 'none'}")
     if args.base:
         print("\nrun locally:")
-        print("\n".join(f"  {line}" for line in _local_commands(values)) or "  nothing")
+        print("\n".join(f"  {line}" for line in _local_commands(values)))
         return 0
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
         fh.writelines(f"{key}={value}\n" for key, value in values.items())

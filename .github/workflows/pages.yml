@@ -76,7 +76,8 @@ on:
     # so it triggers this rebuild) and (b) the "Seed Pages dashboard" push, whose commit
     # message carries [skip ci] (so it never re-triggers). The `concurrency: pages` group
     # below already serialises any overlapping main+benchmark-data runs into one live deploy.
-    branches: [main, benchmark-data]
+    # For (1), post-merge.yml starts this workflow on main (ci/post-merge.toml).
+    branches: [benchmark-data]
   workflow_dispatch:
 
 # Least-privilege (Scorecard TokenPermissions): read by default; the deploy job
@@ -98,7 +99,7 @@ jobs:
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/benchmark-data'
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-3' || format('{0}-build', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-3' || format('{0}-build', github.run_id) }}
       queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -147,6 +148,13 @@ jobs:
         uses: ./.github/actions/wasm-bundle
         with:
           bundle: text
+
+      # Build the federated query planner bundle (crates/sparq-fedplan-wasm) that the federation
+      # demo on /capabilities loads when it opens. Handled like the W-text bundle above.
+      - name: Provide the federation planner wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: fedplan
 
       # sq-gum8 — install the Typst CLI so the paper-factory build step
       # (site/scripts/build-papers.mjs, run by `prebuild`) can compile site/papers/*.typ
