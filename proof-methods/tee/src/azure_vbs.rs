@@ -39,6 +39,8 @@
 //! ([`MIN_ENCLAVE_SVN`]) with every change that affects security. RS256, the
 //! TPM's RSA quote and the VBS report's RSA-PSS signature are not post-quantum.
 
+use std::collections::BTreeMap;
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -47,6 +49,8 @@ use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sparq_proved_evaluator_model::authenticated_rdf::{self as auth, Request};
+
+pub use sparq_vcq_tee_vbs_request::{FAMILY_ID, IMAGE_ID, rp_data};
 
 use crate::confidential_space::Jwks;
 use crate::{METHOD_VERSION, Rejected, Statement, TeeProof, statement_digest};
@@ -60,11 +64,7 @@ pub const MAX_TOKEN_BYTES: usize = 65_536;
 pub const ENCLAVE_DEBUG_FLAGS: u64 = 0x7;
 /// Lowest enclave security version accepted, whatever the policy says. Version
 /// 1 was the prototype, with an earlier interface.
-pub const MIN_ENCLAVE_SVN: u64 = 2;
-/// `enclaveFamilyId` of the enclave: "sparq-vcq-tee", zero padded to 16 bytes.
-pub const FAMILY_ID: [u8; 16] = *b"sparq-vcq-tee\0\0\0";
-/// `enclaveImageId` of the enclave: "vbs-rung1", zero padded to 16 bytes.
-pub const IMAGE_ID: [u8; 16] = *b"vbs-rung1\0\0\0\0\0\0\0";
+pub const MIN_ENCLAVE_SVN: u64 = sparq_vcq_tee_vbs_request::ENCLAVE_SVN as u64;
 /// SHA-256 of the DER of "Microsoft Root Certificate Authority 2011" (SHA-1
 /// thumbprint 8f43288ad272f3103b6fb1428485ea3014c0bcfe).
 pub const MICROSOFT_ROOT_2011_SHA256: [u8; 32] = [
@@ -73,25 +73,25 @@ pub const MICROSOFT_ROOT_2011_SHA256: [u8; 32] = [
 ];
 const MAX_FUTURE_SECS: u64 = 60;
 
-/// BASE64URL(statement digest || request nonce): the `rp_data` the enclave
-/// requires and the token must carry.
-pub fn rp_data(digest: &[u8; 32], nonce: &[u8; 32]) -> String {
-    let mut bound = [0u8; 64];
-    bound[..32].copy_from_slice(digest);
-    bound[32..].copy_from_slice(nonce);
-    URL_SAFE_NO_PAD.encode(bound)
-}
-
 /// Token signing keys of an MAA instance whose certificates chain to a pinned
 /// root. There is no way to build one from unchecked keys.
 #[derive(Clone, Debug)]
-pub struct SigningKeys(Jwks);
+pub struct SigningKeys {
+    keys: Jwks,
+    /// By key id, the last second at which the key's whole chain is valid.
+    /// [`verify_token`] refuses the key after it.
+    valid_until: BTreeMap<String, u64>,
+}
 
 impl SigningKeys {
     /// Reads `<instance>/certs` and keeps the RSA keys whose `x5c` chain ends
     /// at the certificate with SHA-256 `root_sha256`
     /// ([`MICROSOFT_ROOT_2011_SHA256`]) and is valid at `now_ms`. MAA also lists
     /// a self-signed key for each instance, which is dropped here.
+    ///
+    /// The root also certifies keys of other Microsoft services, and the chain
+    /// does not say which service a key belongs to. Take `certs` only from the
+    /// instance itself, over authenticated TLS, never from the holder.
     ///
     /// # Errors
     /// A malformed key set, or no key whose chain passes.
@@ -101,31 +101,41 @@ impl SigningKeys {
         let keys = set["keys"]
             .as_array()
             .ok_or(Rejected("malformed JSON Web Key Set"))?;
-        let trusted: Vec<&serde_json::Value> = keys
-            .iter()
-            .filter(|key| check_key_chain(key, root_sha256, now_ms / 1000).is_ok())
-            .collect();
+        let mut trusted = Vec::new();
+        let mut valid_until = BTreeMap::new();
+        for key in keys {
+            if let Ok(until) = check_key_chain(key, root_sha256, now_ms / 1000) {
+                trusted.push(key);
+                if let Some(kid) = key["kid"].as_str() {
+                    valid_until.insert(kid.to_owned(), until);
+                }
+            }
+        }
         if trusted.is_empty() {
             return Err(Rejected("no signing key chains to the pinned root"));
         }
         let trusted = serde_json::json!({ "keys": trusted }).to_string();
-        Jwks::from_json(trusted.as_bytes()).map(Self)
+        Ok(Self {
+            keys: Jwks::from_json(trusted.as_bytes())?,
+            valid_until,
+        })
     }
 
     /// The ids of the keys that passed.
     pub fn key_ids(&self) -> impl Iterator<Item = &str> {
-        self.0.key_ids()
+        self.keys.key_ids()
     }
 }
 
 /// Checks one key's `x5c` (leaf first) up to the pinned root: RFC 5280 path
 /// validation, `keyCertSign` on each issuing certificate, `digitalSignature` on
-/// the leaf, and that the leaf certifies this key's `n` and `e`.
+/// the leaf, and that the leaf certifies this key's `n` and `e`. Returns the
+/// last second at which every certificate below the root is valid.
 fn check_key_chain(
     key: &serde_json::Value,
     root_sha256: &[u8; 32],
     now_s: u64,
-) -> Result<(), Rejected> {
+) -> Result<u64, Rejected> {
     let ders: Vec<Vec<u8>> = key["x5c"]
         .as_array()
         .ok_or(Rejected("signing key has no certificate chain"))?
@@ -154,12 +164,18 @@ fn check_key_chain(
         x509_cert::Certificate::from_der(der)
             .map_err(|_| Rejected("malformed signing key certificate"))
     };
-    for issuing in intermediates.iter().chain([root]) {
-        if !crate::nitro::key_usage(&parse(issuing)?)?.is_some_and(|usage| usage.key_cert_sign()) {
-            return Err(Rejected("signing key issuer may not sign certificates"));
-        }
-    }
+    let until = |cert: &x509_cert::Certificate| {
+        let not_after = cert.tbs_certificate.validity.not_after;
+        not_after.to_unix_duration().as_secs()
+    };
+    parse(root).and_then(|root| may_certify(&root))?;
     let leaf = parse(leaf)?;
+    let mut valid_until = until(&leaf);
+    for issuing in intermediates {
+        let issuing = parse(issuing)?;
+        may_certify(&issuing)?;
+        valid_until = valid_until.min(until(&issuing));
+    }
     if !crate::nitro::key_usage(&leaf)?.is_some_and(|usage| usage.digital_signature()) {
         return Err(Rejected("signing key certificate may not sign tokens"));
     }
@@ -188,7 +204,14 @@ fn check_key_chain(
     if certified.0.as_bytes() != trimmed(&n) || certified.1.as_bytes() != trimmed(&e) {
         return Err(Rejected("certificate is for another signing key"));
     }
-    Ok(())
+    Ok(valid_until)
+}
+
+fn may_certify(issuing: &x509_cert::Certificate) -> Result<(), Rejected> {
+    match crate::nitro::key_usage(issuing)? {
+        Some(usage) if usage.key_cert_sign() => Ok(()),
+        _ => Err(Rejected("signing key issuer may not sign certificates")),
+    }
 }
 
 /// What the `azure-vbs` verifier accepts.
@@ -210,13 +233,16 @@ pub struct TrustPolicy {
     pub allow_debug_enclave: bool,
     /// Accepted `aikPubHash` values for TPM attestation keys that MAA did not
     /// validate (`aikValidated` false), as it reports for an Azure vTPM key on
-    /// the `/attest/Tpm` endpoint. The verifier obtains the value when it
-    /// enrols the machine, over a channel it trusts. The boot log and so the
-    /// enclave report are vouched for by this key. Empty: accept only keys that
-    /// MAA validated.
+    /// the `/attest/Tpm` endpoint. The boot log and so the enclave report are
+    /// vouched for by this key, so the verifier has to establish by itself that
+    /// it belongs to a genuine TPM: from the key's certificate, checked up to
+    /// Azure's vTPM certificate authority, or from the Azure control plane. A
+    /// token or a value from the holder does not show that. Empty: accept only
+    /// keys that MAA validated.
     pub aik_pub_hashes: Vec<String>,
-    /// Accept a machine booted without Secure Boot (needed for test-signed
-    /// enclaves, which load only with test signing on).
+    /// Test only: accept a machine booted without Secure Boot, as test-signed
+    /// enclaves need. The attestation then proves nothing about the enclave
+    /// against someone who controls the machine and its test signing key.
     pub allow_no_secure_boot: bool,
 }
 
@@ -343,9 +369,17 @@ pub fn verify_token(
         .ok_or(Rejected("attestation token names no key"))?;
     let (n, e) = policy
         .keys
-        .0
+        .keys
         .rsa_key(&kid)
         .ok_or(Rejected("attestation token key is not trusted"))?;
+    if policy
+        .keys
+        .valid_until
+        .get(&kid)
+        .is_none_or(|until| now_ms / 1000 > *until)
+    {
+        return Err(Rejected("signing key certificate is outside its validity"));
+    }
     let signature = URL_SAFE_NO_PAD
         .decode(signature_b64)
         .map_err(|_| Rejected("malformed attestation token signature"))?;

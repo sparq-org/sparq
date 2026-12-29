@@ -11,6 +11,16 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 
+/// `enclaveFamilyId` of the enclave: "sparq-vcq-tee", zero padded to 16 bytes.
+pub const FAMILY_ID: [u8; 16] = *b"sparq-vcq-tee\0\0\0";
+/// `enclaveImageId` of the enclave: "vbs-rung1", zero padded to 16 bytes.
+pub const IMAGE_ID: [u8; 16] = *b"vbs-rung1\0\0\0\0\0\0\0";
+/// `enclaveSvn` of the enclave and the lowest that the verifier accepts. Raise
+/// it with every change that affects security.
+pub const ENCLAVE_SVN: u32 = 2;
+/// Domain tag of the statement digest, as `sparq_vcq_tee::STATEMENT_DIGEST_TAG`.
+pub const STATEMENT_DIGEST_TAG: &[u8] = b"sparq:vcq:tee-attestation:journal:v1\0";
+
 /// Domain tag of the report the enclave makes to measure report generation and
 /// to show its identity. A [`ReportSigned`] encoding starts with `{`, so
 /// no request hashes to the same data.

@@ -12,9 +12,9 @@
 //! talks to the TPM and MAA.
 //!
 //! Besides that report the enclave makes only the probe report, over a constant.
-//! It never reports over data the host chooses. Raise `security_version` with
-//! every change to this image or its dependencies that affects security, and
-//! `sparq_vcq_tee::azure_vbs::MIN_ENCLAVE_SVN` with it.
+//! It never reports over data the host chooses. Raise `ENCLAVE_SVN` in
+//! `sparq_vcq_tee_vbs_request` with every change to this image or its
+//! dependencies that affects security; the verifier requires it.
 //!
 //! This is a Rust `std` cdylib: the Windows API imports of the standard
 //! library are redirected to `vertdll.dll` by import libraries that
@@ -39,7 +39,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sparq_proved_evaluator_model::authenticated_rdf::{Request, SignedCredential};
-use sparq_vcq_tee_vbs_request::{probe_report_data, report_data, rp_data};
+use sparq_vcq_tee_vbs_request::{
+    ENCLAVE_SVN, FAMILY_ID, IMAGE_ID, STATEMENT_DIGEST_TAG, probe_report_data, report_data, rp_data,
+};
 
 type Hresult = i32;
 
@@ -96,20 +98,16 @@ pub static __enclave_config: ImageEnclaveConfig64 = ImageEnclaveConfig64 {
     number_of_imports: 0,
     import_list: 0,
     import_entry_size: 0,
-    // "sparq-vcq-tee" / "vbs-rung1", zero padded.
-    family_id: *b"sparq-vcq-tee\0\0\0",
-    image_id: *b"vbs-rung1\0\0\0\0\0\0\0",
+    family_id: FAMILY_ID,
+    image_id: IMAGE_ID,
     image_version: 1,
-    // Keep in step with `sparq_vcq_tee::azure_vbs::MIN_ENCLAVE_SVN`.
-    security_version: 2,
+    security_version: ENCLAVE_SVN,
     enclave_size: 0x1000_0000,
     number_of_threads: 4,
     // IMAGE_ENCLAVE_FLAG_PRIMARY_IMAGE
     enclave_flags: 1,
 };
 
-/// Domain tag of `sparq_vcq_tee::statement_digest`.
-const STATEMENT_DOMAIN: &[u8] = b"sparq:vcq:tee-attestation:journal:v1\0";
 /// `sparq_vcq_tee::protocol::MAX_MESSAGE_BYTES`.
 const MAX_INPUT: u64 = 1 << 20;
 const MAX_REQUEST: u64 = 8 << 20;
@@ -345,7 +343,7 @@ unsafe fn evaluate(call: &mut EvaluateCall) -> Result<u64, (u32, i32)> {
     };
     let json = serde_json::to_vec(&statement).map_err(|_| (ERR_INPUT, 0))?;
     let mut hash = Sha256::new();
-    hash.update(STATEMENT_DOMAIN);
+    hash.update(STATEMENT_DIGEST_TAG);
     hash.update(&json);
     let digest: [u8; 32] = hash.finalize().into();
     call.digest = digest;

@@ -23,9 +23,13 @@ enclave signing key.
 
 The token names the enclave by author, image and family identifiers and a
 security version. It carries no measurement of the image. The signer therefore
-vouches that the image runs this relation, and raises `security_version` in
-`enclave-std/src/lib.rs` together with `azure_vbs::MIN_ENCLAVE_SVN` on every
-change that affects security.
+vouches that the image runs this relation, and raises `ENCLAVE_SVN` in
+`request/src/lib.rs` on every change that affects security. A real enclave
+signing key must never be on a holder's machine.
+
+The Microsoft root also certifies keys of other services. Fetch
+`<instance>/certs` from the instance over authenticated TLS, never from the
+holder. A key is refused once a certificate in its chain has expired.
 
 `verify` consumes nothing: a token verifies again until it is `max_age_ms` old.
 Accept each request nonce once where a presentation must be single use.
@@ -34,12 +38,16 @@ Two fields of `TrustPolicy` depend on the machine:
 
 - `aik_pub_hashes`: MAA's `/attest/Tpm` endpoint reports `aikValidated: false`
   for the Azure vTPM attestation key. The verifier then accepts only the keys it
-  lists here by `aikPubHash`, a value it obtains when it enrols the machine. The
-  TPM quote, and through the measured boot log the VBS report's signing key,
-  rest on that key.
-- `allow_no_secure_boot`: a test-signed enclave loads only with
-  `bcdedit /set testsigning on`, which needs Secure Boot off. A production
-  enclave needs Microsoft's Trusted Signing for VBS enclaves.
+  lists here by `aikPubHash`. The TPM quote, and through the measured boot log
+  the VBS report's signing key, rest on that key, so the verifier must establish
+  that it belongs to a genuine TPM: check the key's certificate up to Azure's
+  vTPM certificate authority, or read the key from the Azure control plane. A
+  token from the holder is not enough.
+- `allow_no_secure_boot`: test only, like `allow_debug_enclave`. A test-signed
+  enclave loads only with `bcdedit /set testsigning on`, which needs Secure Boot
+  off, and `build-std.ps1` keeps the test signing key on the machine. Whoever
+  controls that machine can then attest anything. A production enclave needs
+  Microsoft's Trusted Signing for VBS enclaves.
 
 ## Running it (Windows, VBS enabled, test signing on)
 
@@ -52,7 +60,8 @@ C:\work\bin\sparq-vcq-tee-vbs.exe bench --enclave C:\work\bin\sparq_vcq_tee_vbs_
   --aik-pub-hash <aikPubHash> --allow-no-secure-boot
 ```
 
-`attest-once` writes a token whose claims show the machine's `aikPubHash`.
+`attest-once` writes a token whose claims show the machine's `aikPubHash`, which
+is enough for a test run on a machine of your own.
 The host needs an Azure AD token for the MAA instance (from the VM's managed
 identity via IMDS); TPM attestation is not offered in every MAA region.
 MAA's documented example request uses `att_type` `vbs`; the service accepts

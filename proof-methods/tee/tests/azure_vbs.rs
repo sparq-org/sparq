@@ -366,6 +366,26 @@ fn only_keys_that_chain_to_the_pinned_root_are_kept() {
     assert!(keys_from(&[good], &ca, now).is_err(), "another root");
 }
 
+#[test]
+fn a_key_is_refused_once_its_chain_has_expired() {
+    let statement = statement();
+    let later = now_ms() + 2 * 3600 * 1000;
+    let token = proof(&claims(&statement, later / 1000));
+    let result = azure_vbs::verify(&request(), &statement, &token, &policy(), later);
+    assert_eq!(
+        reason(result),
+        "signing key certificate is outside its validity"
+    );
+}
+
+#[test]
+fn the_enclave_hashes_statements_under_the_shared_tag() {
+    assert_eq!(
+        sparq_vcq_tee::STATEMENT_DIGEST_TAG,
+        sparq_vcq_tee_vbs_request::STATEMENT_DIGEST_TAG
+    );
+}
+
 /// Checks a saved `<instance>/certs` document against Microsoft's root:
 /// `SPARQ_VBS_CERTS=certs.json cargo test -- --ignored saved_key_set`.
 #[test]
