@@ -1,0 +1,14 @@
+{
+ "pr": 7937,
+ "sha": "653bf3511281c34c1cc1107d62bbb86e41e99f67",
+ "title": "test(engine): build the engine tests with the vectorized feature again (#7937)",
+ "message": "#7928 put the switch for the full differentials into id_groups_tests, which\nis not compiled with `vectorized`, but two other test modules read it. So\n`cargo clippy --all-targets --all-features` failed. The switch now sits\nbeside the test modules.\n\nClaude-Session: https://claude.ai/code/session_01KLrUevrsM4fUNdKNRMvThw\n",
+ "thread": "",
+ "joined": "2026-12-29T21:29:17.546531+00:00",
+ "hold_from": "2026-12-29T21:29:17.546531+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
