@@ -18,20 +18,18 @@
 //!   errors**; and
 //! * the predicate grammar spans comparisons, arithmetic, `BOUND`/`COALESCE`
 //!   (unbound-tolerant forms), the term-inspection functions
-//!   `STR`/`LANG`/`DATATYPE`/`isIRI`/`isLiteral`, and the error-absorbing connectives
-//!   `&&`/`||`/`!`.
+//!   `STR`/`LANG`/`DATATYPE`/`isIRI`/`isLiteral`, and the logical operators `&&`, `||`,
+//!   and `!`. Both `&&` and `||` can absorb an error in one operand. `!` propagates it.
 //!
 //! The grammar deliberately excludes everything that voids the metamorphic relations
 //! (TLP scope preconditions): no `RAND`/`NOW`/`UUID`/`STRUUID`/`BNODE`
 //! (nondeterminism), no `EXISTS`/`NOT EXISTS` (spec ambiguity), and no blank nodes in
 //! the data (cross-engine label comparison is meaningless — see [`crate::differential`]).
 //!
-//! Grammar note: the term-inspection atoms are exactly the ones `predicate_atom`
-//! emits — `STR`, `LANG`, `DATATYPE`, `isIRI`, and `isLiteral`. The language-tagged
-//! literals (`"…"@fr`) the data mix emits are inspected by the `LANG(?v) = "fr"`
-//! atom, itself full three-outcome fuel: true on a lang-tagged literal, false on any
-//! other literal (`LANG` returns `""`), and a **type error** on an IRI. Any new
-//! function must be added in `predicate_atom` so this list, the TLP scope
+//! In `predicate_atom`, `LANG(?v) = "fr"` is true for the generated French literals,
+//! false for untagged literals and an error for IRIs. `isLiteral(?v)` returns a
+//! boolean because the pattern always binds `?v`.
+//! Add new functions in `predicate_atom` so this list, the TLP scope
 //! preconditions ([`crate::tlp`]), the exclusion list above, and the paper's §6.1
 //! grammar description (`site/papers/sparql-logic-bugs.typ`) stay in lockstep.
 //! sq-996jn (grammar note lineage: sq-b89wc)

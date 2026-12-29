@@ -231,11 +231,15 @@ fn extrema_break_ties_by_term_and_skip_unbound() {
         let q = format!(
             "SELECT (MIN(?v) AS ?min) (MAX(?v) AS ?max) WHERE {{ VALUES ?v {{ {values} }} }}"
         );
-        assert_eq!(
-            run(&graph, &q, &canonical()),
-            [vec![least, greatest]],
-            "{q}"
-        );
+        // A computed argument follows the same order as a stored one.
+        let computed = q.replace("(?v)", "(COALESCE(?v))");
+        for q in [q, computed] {
+            assert_eq!(
+                run(&graph, &q, &canonical()),
+                [vec![least.clone(), greatest.clone()]],
+                "{q}"
+            );
+        }
     }
 }
 

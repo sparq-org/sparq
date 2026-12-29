@@ -274,3 +274,41 @@ fn selected_holder_refuses_an_unknown_feature_tag() {
     let evidence=HolderEvidence {pk:point,sig:crate::envelope::Signature{present:false,r:point,s:0,e:0,e_k:0}};
     check_selected_holders::<2,1>([0;32],[false],[evidence]);
 }
+
+/// The indexed fallback opens its own signed message, then checks the same
+/// envelope as open_slot_inner on the complete, authenticated document.
+pub(crate) fn consume_indexed<let N:u32,let C:u32,let H:u32,let S:u32,let V:u32,let F:u32>(
+    c:crate::suite_metadata::OpenedCredential<N>,proof:BoundedCredentialProof<N>,
+    policy:PublicPolicy,evidence:CredentialEvidence<N>,holders:[HolderEvidence;C],
+    mode:u8,revealed:crate::ops_core_suite::RevealedWords,
+) -> (crate::term::TermCell,[bool;C]) {
+    let mut used=[false;C];
+    // `envelope::check_issuer` with the indexed member's own trust leaf.
+    crate::envelope::check_credential(c);
+    let issuer=crate::envelope::required_property(c,c.credential_subject(),crate::term::iri_issuer());
+    let method=c.verification_method();
+    assert((issuer.kind()==1)&method.bound()&(method.kind()==1),"issuer identity kind");
+    let key=crate::suite_metadata::multikey_cell(proof.pk);
+    assert(crate::term::same_term(c.verification_key(),key)&(c.verification_key().enc()==key.enc()),
+        "verification key opening differs");
+    let leaf=crate::indexed::trusted_key_leaf(issuer,method,proof.pk);
+    assert(crate::envelope::set_merkle_root(leaf,Membership{index:proof.issuer_index,siblings:proof.issuer_siblings},
+        policy.issuer_depth)==policy.issuer_root,"issuer authorization set");
+    crate::ops_core_suite::check_revealed_issuer(mode,true,issuer.enc(),revealed[3]);
+    if (H==1)&crate::envelope::holder_applies(issuer,policy) {
+        assert(evidence.holder_slot<C,"holder evidence slot");
+        crate::envelope::check_holder_key(c,holders[evidence.holder_slot].pk);
+        used[evidence.holder_slot]=true;
+    }
+    if (S==1)&policy.status_required {
+        crate::envelope::check_status_slots(c,policy.snapshot_root,policy.snapshot_depth,policy.allow_missing_status,
+            status_evidence(c,evidence.status));
+    }
+    if (V==1)&policy.validity_required {
+        crate::envelope::check_validity(c,policy.now,ValidityOpening{
+            from:BoundedVec::from_parts_unchecked(evidence.validity.from,evidence.validity.from_len),
+            until:BoundedVec::from_parts_unchecked(evidence.validity.until,evidence.validity.until_len)});
+    }
+    if F==1 {crate::envelope::check_freshness(c,policy.freshness_required,policy.earliest_created);}
+    (issuer,used)
+}

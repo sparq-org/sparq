@@ -40,7 +40,9 @@ let admitted = admit(cred, &rules, &session, &target);
 # }
 ```
 
-From `sparq-solid` (`--features trust-graph`), `PodStore::admit_trust_credential_with_rule` runs the
+From `sparq-solid` (`--features trust-graph`), `PodStore::admit_trust_credential` admits a
+credential under the store's own `TrustStore` policy, remembers the verdict and retracts it when
+the policy or the credential changes; `PodStore::admit_trust_credential_with_rule` runs the
 gate and installs the derived `auth:*` grants into `<urn:sparq:auth>` on top of the unchanged WAC/ACP
 view; `--features trust-graph-did` forwards the DID issuer-key binding (`sq-pfae.3`).
 
