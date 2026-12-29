@@ -443,15 +443,11 @@ fn main() {
         ),
     ];
     for (name, issuer, holder, status, bounds, created) in variants {
-        let mut config=format!("<urn:proof> <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n<urn:proof> <https://w3id.org/security#verificationMethod> <urn:method:{issuer}> .\n");
-        if let Some(t) = created {
-            writeln!(
-                config,
-                "<urn:proof> <http://purl.org/dc/terms/created> {} .",
-                time(t)
-            )
-            .unwrap();
-        }
+        let config = sparq_merkle_suite::configuration(
+            p::SCHNORR_POSEIDON2_MERKLE_2026,
+            &oxrdf::NamedNode::new_unchecked(format!("urn:method:{issuer}")),
+            created,
+        );
         let issuer_key = key(issuer);
         let mut document = document(name, issuer, holder, status, bounds);
         if name == "last_status" || name == "last_until" {

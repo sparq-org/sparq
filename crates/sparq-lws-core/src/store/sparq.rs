@@ -199,6 +199,12 @@ impl From<super::sparql::BuildError> for SparqError {
 /// retains the WAC/ACP ACL-document graphs the (future) access-evaluation step reads.
 #[async_trait]
 pub trait SparqClient: Send + Sync {
+    /// Snapshot of every record IRI and the blob key it names, including retained bodies.
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    async fn blob_records(&self) -> Result<Vec<(String, String)>, SparqError> {
+        Err(SparqError::Unsupported)
+    }
+
     /// The lifecycle lease retained by this backend. Clones share the same `Arc` and wrappers
     /// forward their inner client's lease, including when building a new composite store.
     fn lifecycle(&self) -> std::sync::Arc<super::Lifecycle>;
@@ -797,7 +803,7 @@ impl Meta {
 }
 
 fn is_append_directory(iri: &str) -> bool {
-    iri.strip_prefix("urn:x-sparq-lws:appends/")
+    iri.strip_prefix(super::APPEND_ROOT)
         .and_then(|tail| tail.strip_suffix('/'))
         .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
@@ -1015,6 +1021,22 @@ impl InMemorySparqClient {
 
 #[async_trait]
 impl SparqClient for InMemorySparqClient {
+    /// Snapshot of every record IRI and the blob key it names, including retained bodies.
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    async fn blob_records(&self) -> Result<Vec<(String, String)>, SparqError> {
+        let index = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        Ok(index
+            .meta
+            .map
+            .iter()
+            .filter(|(_, meta)| !meta.blob_key.is_empty())
+            .map(|(iri, meta)| (iri.clone(), meta.blob_key.clone()))
+            .collect())
+    }
+
     fn lifecycle(&self) -> std::sync::Arc<super::Lifecycle> {
         self.lifecycle.clone()
     }
@@ -1373,7 +1395,7 @@ impl SparqClient for InMemorySparqClient {
         if let Some(trash) = index.trash.get_mut(iri) {
             trash.meta = meta.clone();
         }
-        index.meta.insert(iri.to_owned(), meta);
+        index.replace_meta(iri, meta);
         index
             .fold_predecessors
             .insert(iri.to_owned(), expected.blob_key.clone());

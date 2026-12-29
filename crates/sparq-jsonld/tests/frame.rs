@@ -96,6 +96,17 @@ fn explicit_and_default_fill() {
         r#"{"@context": {"ex": "http://ex/"}, "@type": "ex:T", "ex:missing": {}}"#,
     );
     assert_eq!(out2.get("ex:missing"), Some(&Json::Raw("null".to_string())));
+    // It is no value, so a map container has no entry for it.
+    for container in ["@index", "@id", "@type", "@language"] {
+        for missing in ["{}", r#"{"@default":"@null"}"#] {
+            let frame = format!(
+                r#"{{"@context":{{"q":{{"@id":"http://ex/q","@container":"{container}"}}}},"@type":"http://ex/T","http://ex/q":{missing}}}"#
+            );
+            let out = run(input, &frame);
+            let filled = out.get("q").or(out.get("http://ex/q")).map(text);
+            assert_eq!(filled.as_deref(), Some("null"), "{frame}: {}", text(&out));
+        }
+    }
 }
 
 /// Named-graph framing: a matched subject that names a graph embeds the graph's
@@ -165,6 +176,70 @@ fn bnode_embed_pruning() {
     // The shared bnode keeps a label so the two references stay linked.
     let shared_text = text(&out);
     assert!(shared_text.contains("_:"), "shared bnode label kept: {shared_text}");
+}
+
+/// A JSON literal is data, also where it looks like framed output.
+#[test]
+fn json_literals_stay_as_they_are() {
+    for literal in [
+        r#"{"@preserve":[1]}"#,
+        r#"[1,null]"#,
+        "null",
+        r#"["@null"]"#,
+        r#"{"a":{"@id":"_:b","n":null},"c":[{"@id":"_:b"}]}"#,
+    ] {
+        for term in [r#"{"@id":"http://ex/q","@type":"@json"}"#, r#""http://ex/q""#] {
+            for embed in ["@once", "@last"] {
+                let out = run(
+                    &format!(
+                        r#"{{"@id":"http://ex/a","http://ex/q":{{"@value":{literal},"@type":"@json"}},"http://ex/p":{{"@id":"_:b","http://ex/r":1}}}}"#
+                    ),
+                    &format!(r#"{{"@context":{{"q":{term}}},"@embed":"{embed}","@id":"http://ex/a"}}"#),
+                );
+                let q = out.get("q").expect("q");
+                let value = if term.contains("@json") { q } else { q.get("@value").expect("@value") };
+                assert_eq!(text(value), text(&parse(literal)));
+            }
+        }
+    }
+}
+
+/// A default is written like any other value: under a term that reads it as itself.
+#[test]
+fn a_default_reads_back_from_json_and_list_terms() {
+    let list = r#"{"@id":"http://ex/q","@container":"@list"}"#;
+    let json = r#"{"@id":"http://ex/q","@type":"@json"}"#;
+    let literal = r#"{"@value":[1],"@type":"@json"}"#;
+    for (term, default, key, compacted, arrays) in [
+        (json, literal, "q", "[1]", "[1]"),
+        (json, r#"{"@value":"x"}"#, "http://ex/q", r#""x""#, r#"["x"]"#),
+        (list, r#"{"@list":[1]}"#, "q", "[1]", "[1]"),
+        (list, "1", "http://ex/q", "1", "[1]"),
+        (r#""http://ex/q""#, r#""@null""#, "q", "null", "[]"),
+        (r#"{"@id":"http://ex/q","@type":"@none"}"#, r#""@null""#, "q", "null", "[]"),
+        (list, r#"["@null",{"@list":["a"]}]"#, "q", r#"["a"]"#, r#"["a"]"#),
+        (r#""http://ex/q""#, "[1,2]", "q", "[1,2]", "[1,2]"),
+    ] {
+        for (compact_arrays, expected) in [(true, compacted), (false, arrays)] {
+            let mut options = JsonLdOptions::default();
+            options.compact_arrays = compact_arrays;
+            let out = run_opts(
+                r#"{"@id":"http://ex/a","@type":"http://ex/T"}"#,
+                &format!(
+                    r#"{{"@context":{{"q":{term}}},"@type":"http://ex/T","http://ex/q":{{"@default":{default}}}}}"#
+                ),
+                &options,
+                &FrameOptions::default(),
+            )
+            .expect("frame ok");
+            let node = match out.get("@graph") {
+                Some(Json::Arr(nodes)) => &nodes[0],
+                _ => &out,
+            };
+            let value = node.get(key).unwrap_or_else(|| panic!("{key} in {}", text(&out)));
+            assert_eq!(text(value), expected, "{default} under {term}: {}", text(&out));
+        }
+    }
 }
 
 /// `@embed: @never` emits a node reference; `@embed: @always` re-embeds at every

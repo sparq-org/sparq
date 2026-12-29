@@ -121,6 +121,19 @@ pub fn leaf(quad: &Quad) -> Option<[u8; 32]> {
     Some(Sha256::digest(&bytes).into())
 }
 
+/// Whether the suite admits the literal of `quad`, if it has one.
+///
+/// Control characters other than line feed and carriage return, U+007F, U+FFFE
+/// and U+FFFF are excluded, because RDFC-1.0 encoders that escape them
+/// differently can issue different blank-node labels.
+#[must_use]
+pub fn portable(quad: &Quad) -> bool {
+    !matches!(&quad.object, Term::Literal(literal) if literal.value().contains(|c| matches!(
+        c,
+        '\0'..='\u{9}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{7f}' | '\u{fffe}' | '\u{ffff}'
+    )))
+}
+
 /// The Merkle root over leaves in strictly increasing byte order.
 ///
 /// The leaf row is padded with all-zero leaves to the next power of two; an inner

@@ -59,11 +59,15 @@ use crate::exec::{
     apply_update_dataset, prepare_parsed, DatasetOverride, ParsedQuery, PrepareError, QueryForm,
     UpdateDatasetError, UsingOverride,
 };
+#[cfg(feature = "http2")]
+use crate::client_progress::SocketProgress;
+use crate::client_progress::{ClientProgress, ObservedStream};
 use crate::negotiate::{
     negotiate_graph, negotiate_graph_or_406, negotiate_or_406, Format, GraphFormat,
 };
 use crate::results;
 use crate::slow_query::{Held, Queued, SlowQueries, Timer};
+use crate::stream_pin::{PinnedSender, StalePins, StreamPin};
 
 // ---------------------------------------------------------------------------
 // SPARQL extension functions (opt-in `geo` cargo feature)
@@ -274,6 +278,24 @@ pub struct ServerConfig {
     pub max_body_bytes: usize,
     /// Maximum in-flight requests; excess requests are shed with 429.
     pub max_concurrent: usize,
+    /// How many streamed JSON SELECTs may stay paused for longer than
+    /// [`stale_stream_timeout`](Self::stale_stream_timeout). `0` allows none. Default 4.
+    pub max_stale_streams: usize,
+    /// How long the client of a streamed JSON SELECT may accept no bytes while its stream is all
+    /// that keeps a superseded store generation in memory. Default 60 seconds; `None` never cuts
+    /// a client off for this.
+    ///
+    /// It matters only when the store is written during the response and the rest of the result
+    /// is too large to buffer (8 MiB, or `max_query_bytes` if smaller). Any bytes the client's
+    /// system acknowledges restart the time, so a client that keeps accepting them is never cut
+    /// off, however slow.
+    /// A client that pauses for longer needs one of the
+    /// [`max_stale_streams`](Self::max_stale_streams) permits until it reads again; without one
+    /// its response is truncated with reason `snapshot-pressure`.
+    ///
+    /// The cost is memory: a slow client that keeps reading holds its generation until its
+    /// result is evaluated or `query_timeout` ends it.
+    pub stale_stream_timeout: Option<Duration>,
     /// (sq-2gqr) **Slow-loris guard — connection header-read deadline.** The maximum
     /// time a freshly-accepted HTTP/1 connection may take to transmit its COMPLETE request-header
     /// block. A client that dribbles headers byte-by-byte (the classic slow-loris) otherwise holds
@@ -913,6 +935,9 @@ impl Default for ServerConfig {
             adaptive_commit: true,
             max_body_bytes: 1024 * 1024, // 1 MiB
             max_concurrent: 32,
+            // #3119: as many again as the generations the ring keeps for itself.
+            max_stale_streams: sparq_serve::DEFAULT_RETAIN,
+            stale_stream_timeout: Some(Duration::from_secs(60)),
             // sq-2gqr: a 15s header-read deadline closes the slow-loris hole ON by
             // default. `axum::serve` configures hyper's auto-Builder WITHOUT a timer, so hyper's
             // own 30s header_read_timeout default is inert (it requires a Timer) — meaning the
@@ -1154,6 +1179,8 @@ impl ServerConfig {
     /// writer-side WHERE deadline that bounds writer-queue head-of-line blocking from a slow
     /// UPDATE; seconds, `0`/unset disables — the update WHERE budget is then the plain
     /// `query_timeout`), `SPARQ_MAX_BODY_BYTES`, `SPARQ_MAX_CONCURRENT`,
+    /// `SPARQ_MAX_STALE_STREAMS`, `SPARQ_STALE_STREAM_TIMEOUT` (seconds; `0` disables,
+    /// default 60),
     /// `SPARQ_HEADER_READ_TIMEOUT` (sq-2gqr: the slow-loris connection header-read
     /// deadline in seconds; `0` disables, default 15),
     /// `SPARQ_BODY_READ_TIMEOUT` (sq-lodb: the slow-body request-body read/idle
@@ -1194,6 +1221,12 @@ impl ServerConfig {
         }
         if let Some(n) = env_parse::<usize>("SPARQ_MAX_CONCURRENT") {
             cfg.max_concurrent = n.max(1);
+        }
+        if let Some(n) = env_parse::<usize>("SPARQ_MAX_STALE_STREAMS") {
+            cfg.max_stale_streams = n;
+        }
+        if let Some(secs) = env_parse::<u64>("SPARQ_STALE_STREAM_TIMEOUT") {
+            cfg.stale_stream_timeout = (secs > 0).then(|| Duration::from_secs(secs));
         }
         // sq-2gqr: slow-loris header-read deadline (seconds); `0` disables it (an
         // unbounded header read, the pre-fix behaviour), anything else sets the deadline.
@@ -1927,8 +1960,8 @@ pub(crate) const TIMEOUT_GRACE: Duration = Duration::from_secs(2);
 
 /// A request's pinned generation: holding this `Arc` keeps the generation's immutable
 /// snapshot alive no matter how far the writer publishes past it. Pinned ONCE per
-/// request and kept for the lifetime of response production (streamed bodies included —
-/// see `chunked_response`), so every response is snapshot-consistent with its start.
+/// request and kept until the result no longer needs the store, so every response (streamed
+/// bodies included) is snapshot-consistent with its start.
 pub type PinnedGen = Arc<Generation<Graph>>;
 
 /// The catch-all pod: the visibility scope every query implicitly reads, and the
@@ -2648,6 +2681,13 @@ fn spawn_server_writer(
     Arc::new(Writer::spawn(ring, applier, config))
 }
 
+/// A handle on the ring that serves requests. Under `backup` it follows an online restore, and is
+/// weak so that a streaming worker cannot keep the writer, and its lock on a durable store, alive.
+#[cfg(not(feature = "backup"))]
+pub(crate) type ServingRing = Arc<GenerationRing<Graph>>;
+#[cfg(feature = "backup")]
+pub(crate) type ServingRing = std::sync::Weak<ArcSwap<ServingCore>>;
+
 #[derive(Clone)]
 pub struct AppState {
     /// The generation ring (Wave A1): lock-free `current()`, bounded retention.
@@ -2739,6 +2779,8 @@ pub struct AppState {
     /// the cap is on authorization builds in flight rather than per lane.
     #[cfg(feature = "solid-authz")]
     authz_build_pool: Arc<crate::solid_authz::AuthBuildPool>,
+    /// Limits on streamed SELECTs that keep a superseded generation alive for a slow client.
+    pub(crate) stale_pins: Arc<StalePins>,
     /// Admission control for streamed read bodies (SELECT JSON, CONSTRUCT / DESCRIBE)
     /// and authorization-query workers. The `concurrency_limit` layer releases its slot
     /// as soon as the handler returns the `Response`, but a streamed body's worker
@@ -3139,6 +3181,13 @@ impl AppState {
         let authz_build_concurrency = config.solid_authz_build_concurrency.max(1);
         #[cfg(feature = "solid-authz")]
         let authz_build_wait = config.solid_authz_build_wait;
+        #[cfg(feature = "backup")]
+        let core = Arc::new(ArcSwap::from_pointee(ServingCore { ring, writer }));
+        #[cfg(feature = "backup")]
+        let serving = Arc::downgrade(&core);
+        #[cfg(not(feature = "backup"))]
+        let serving = Arc::clone(&ring);
+        let stale_pins = Arc::new(StalePins::new(serving, &config));
         Ok(Self {
             #[cfg(feature = "templates")]
             templates,
@@ -3149,7 +3198,7 @@ impl AppState {
             #[cfg(not(feature = "backup"))]
             writer,
             #[cfg(feature = "backup")]
-            core: Arc::new(ArcSwap::from_pointee(ServingCore { ring, writer })),
+            core,
             config,
             commits: Arc::new(tokio::sync::watch::channel(0).0),
             subs: Arc::new(crate::subscriptions::SubscriptionCounters::default()),
@@ -3176,6 +3225,7 @@ impl AppState {
                 authz_build_concurrency,
                 authz_build_wait,
             )),
+            stale_pins,
             stream_workers: Arc::new(tokio::sync::Semaphore::new(stream_worker_cap)),
         })
     }
@@ -3343,7 +3393,7 @@ impl AppState {
     /// the default accessor a zero-cost field borrow.
     #[cfg(not(feature = "backup"))]
     #[inline(always)]
-    fn ring(&self) -> &GenerationRing<Graph> {
+    pub(crate) fn ring(&self) -> &GenerationRing<Graph> {
         &self.ring
     }
 
@@ -3353,7 +3403,7 @@ impl AppState {
     /// opt-in path.
     #[cfg(feature = "backup")]
     #[inline(always)]
-    fn ring(&self) -> Arc<GenerationRing<Graph>> {
+    pub(crate) fn ring(&self) -> Arc<GenerationRing<Graph>> {
         self.core.load().ring.clone()
     }
 
@@ -5478,6 +5528,7 @@ where
             }
         };
 
+        let (stream, socket) = ObservedStream::new(stream);
         let io = TokioIo::new(stream);
         // sq-lodb: apply the (optional) slow-body read/idle deadline around this
         // connection's clone of the router, then hand the composed tower service to hyper.
@@ -5485,6 +5536,7 @@ where
         let service = ServiceBuilder::new()
             .layer(Extension(ConnectInfo(remote)))
             .layer(body_timeout_layer.clone())
+            .map_response(move |response| ClientProgress::attach(response, &socket))
             .service(app.clone());
         let hyper_service = TowerToHyperService::new(service);
         let signal_tx = signal_tx.clone();
@@ -5646,6 +5698,7 @@ where
         let signal_tx = signal_tx.clone();
         let close_rx = close_tx.subscribe();
         let tls_acceptor = tls_acceptor.clone();
+        let (stream, socket) = ObservedStream::new(stream);
         tokio::spawn(async move {
             if let Some(acceptor) = tls_acceptor {
                 // A peer that never completes TLS must not prevent shutdown from draining. The
@@ -5661,8 +5714,7 @@ where
                     Ok(stream) => {
                         serve_auto_connection(
                             stream,
-                            remote,
-                            TransportScheme::Https,
+                            Peer { remote, transport: TransportScheme::Https, socket },
                             app,
                             header_read_timeout,
                             body_read_timeout,
@@ -5677,8 +5729,7 @@ where
             } else {
                 serve_auto_connection(
                     stream,
-                    remote,
-                    TransportScheme::Http,
+                    Peer { remote, transport: TransportScheme::Http, socket },
                     app,
                     header_read_timeout,
                     body_read_timeout,
@@ -5699,12 +5750,19 @@ where
     Ok(())
 }
 
+/// What [`serve_auto_connection`] tells the requests and responses of one connection about it.
+#[cfg(feature = "http2")]
+struct Peer {
+    remote: std::net::SocketAddr,
+    transport: TransportScheme,
+    socket: Arc<SocketProgress>,
+}
+
 /// sq-oprna.6: one auto-detected HTTP/1.1 or HTTP/2 connection.
 #[cfg(feature = "http2")]
 async fn serve_auto_connection<I>(
     stream: I,
-    remote: std::net::SocketAddr,
-    transport: TransportScheme,
+    Peer { remote, transport, socket }: Peer,
     app: Router,
     header_read_timeout: Option<Duration>,
     body_read_timeout: Option<Duration>,
@@ -5725,6 +5783,7 @@ async fn serve_auto_connection<I>(
         .layer(Extension(ConnectInfo(remote)))
         .layer(Extension(transport))
         .layer(body_timeout_layer)
+        .map_response(move |response| ClientProgress::attach(response, &socket))
         .service(app);
     let hyper_service = TowerToHyperService::new(service);
     let io = TokioIo::new(stream);
@@ -7073,7 +7132,8 @@ async fn run_query_pinned(
                 };
                 let query = prepared.query;
                 held.slow = slow.map(Timer::hand_off);
-                return stream_select_json(gen, query, budget, shape, allow, held, &config).await;
+                let pin = StreamPin { gen, stale: Arc::clone(&state.stale_pins) };
+                return stream_select_json(pin, query, budget, shape, allow, held, &config).await;
             }
             let cfg = config.clone();
             let pquery = prepared.query;
@@ -7091,7 +7151,7 @@ async fn run_query_pinned(
                 let _slow = queued.map(Queued::start);
                 with_engine_scope_allow(&allow, || {
                     if let Some(select) = select {
-                        render_select(&gen, &select, fmt, head_only, &budget, &cfg)
+                        render_select(gen.snapshot(), &select, fmt, head_only, &budget, &cfg)
                     } else {
                         let answer = match small {
                             Some(value) => Ok(value),
@@ -7381,26 +7441,19 @@ async fn await_update_worker(
 /// second whole-result copy (T16). `Content-Length` is known up front (the chunks are
 /// fully evaluated before the response starts), so the response framing is identical to
 /// the buffered path. The other formats go through the materialised `QueryResult`.
-///
-/// Takes the request's pinned generation (not a bare `&Graph`) so the streamed JSON body
-/// can keep the generation pinned until the last chunk is written — the stream stays
-/// snapshot-consistent with query START even if the writer publishes past it mid-response.
 fn render_select(
-    gen: &PinnedGen,
+    graph: &Graph,
     select: &str,
     fmt: Format,
     head_only: bool,
     budget: &QueryBudget,
     config: &ServerConfig,
 ) -> Response {
-    let graph = gen.snapshot();
     let ct = fmt.select_content_type();
     let body = match fmt {
         // SELECT projections fold in --max-results (`make_budget(_, true)`) → name it.
         Format::Json => match sparq_engine::query_json_chunks_with_budget(graph, select, budget) {
-            Ok(chunks) => {
-                return chunked_response(StatusCode::OK, ct, chunks, head_only, gen.clone())
-            }
+            Ok(chunks) => return chunked_response(StatusCode::OK, ct, chunks, head_only),
             Err(e) => return engine_error_response(&e, config, true),
         },
         // CSV/TSV/XML: a GET streams through `stream_select_rendered`; this buffered arm
@@ -7429,17 +7482,20 @@ const STREAM_CHANNEL_CAP: usize = 4;
 /// How long a streaming worker waits on a full channel before it re-checks the deadline and
 /// the cancel flag. Bounds how late a stalled-reader abort can fire, not the send rate: a
 /// free slot wakes the worker at once.
-const STREAM_SEND_POLL: Duration = Duration::from_millis(50);
+pub(crate) const STREAM_SEND_POLL: Duration = Duration::from_millis(50);
 
 /// Why a streaming worker stopped handing chunks to the response body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SendStop {
+pub(crate) enum SendStop {
     /// The receiver is gone: the client disconnected, or the handler gave up on it.
     Closed,
     /// The client stopped reading and the read wall-clock cap passed.
     Deadline,
     /// The query was cancelled (`DELETE /queries/{id}`) while the worker waited.
     Cancelled,
+    /// The client paused for too long while its stream held a superseded generation (see
+    /// [`crate::stream_pin`]).
+    Stalled,
 }
 
 impl SendStop {
@@ -7451,6 +7507,7 @@ impl SendStop {
             SendStop::Closed => None,
             SendStop::Deadline => Some("query budget exceeded (timeout)"),
             SendStop::Cancelled => Some("query budget exceeded (cancelled)"),
+            SendStop::Stalled => Some("query budget exceeded (snapshot-pressure)"),
         }
     }
 
@@ -7459,6 +7516,7 @@ impl SendStop {
             SendStop::Closed => "client disconnected",
             SendStop::Deadline => "client stopped reading before the query deadline",
             SendStop::Cancelled => "query cancelled while the client was not reading",
+            SendStop::Stalled => "client stopped reading a superseded store generation",
         }
     }
 }
@@ -7476,6 +7534,8 @@ struct StreamOutcome {
     complete: std::sync::atomic::AtomicBool,
     /// The engine-style abort message for a stream that ended without a terminal item.
     stop: std::sync::OnceLock<String>,
+    /// Shows a waiting SELECT worker that a slow client is still reading.
+    client: Arc<ClientProgress>,
 }
 
 impl StreamOutcome {
@@ -7514,11 +7574,11 @@ impl StreamOutcome {
 /// deadline plus [`TIMEOUT_GRACE`] — and the cancel flag is the query's own (set only with the
 /// `query-registry` feature).
 #[derive(Clone, Default)]
-struct SendLimits {
+pub(crate) struct SendLimits {
     deadline: Option<std::time::Instant>,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
-    /// With the slow-query log on: the nanoseconds spent in [`SendLimits::send`], which is
-    /// time the client took, not the query.
+    /// With the slow-query log on: the nanoseconds [`SendLimits::reserve`] waited for a free
+    /// slot, which is time the client took, not the query.
     stalled: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
@@ -7546,66 +7606,75 @@ impl SendLimits {
         }
     }
 
-    /// Sends `item`, waiting while the channel is full, until the receiver is dropped, the
-    /// deadline passes or the query is cancelled. The shared replacement for `blocking_send`
-    /// on both streamed read paths (SELECT JSON and CONSTRUCT / DESCRIBE).
+    /// Waits up to `wait` for a free slot; `Ok(None)` means the channel is still full.
     ///
     /// The cancel flag and the deadline are checked before EVERY send, not only while waiting:
     /// a client that keeps draining must not let a cancelled or over-time render run on and
     /// still report completion.
-    ///
-    /// Timer use: only a send with a deadline waits on a tokio timer (a server with a query
-    /// timeout already needs the runtime's time driver for its read cap). Without one, the
-    /// send never touches tokio time, so an embedding runtime built without `enable_time()`
-    /// works: with no cancel flag either it is a plain `blocking_send`; with a cancel flag it
-    /// polls `try_reserve` with a short `std::thread::sleep` backoff.
-    fn send<T>(&self, tx: &tokio::sync::mpsc::Sender<T>, item: T) -> Result<(), SendStop> {
-        let Some(stalled) = &self.stalled else {
-            return self.send_untimed(tx, item);
-        };
-        let start = std::time::Instant::now();
-        let sent = self.send_untimed(tx, item);
-        stalled.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        sent
+    pub(crate) fn reserve<'a, T>(
+        &self,
+        tx: &'a tokio::sync::mpsc::Sender<T>,
+        wait: Duration,
+    ) -> Result<Option<tokio::sync::mpsc::Permit<'a, T>>, SendStop> {
+        use tokio::sync::mpsc::error::TrySendError;
+        let wait = self.check()?.min(wait);
+        match tx.try_reserve() {
+            Ok(slot) => return Ok(Some(slot)),
+            Err(TrySendError::Closed(())) => return Err(SendStop::Closed),
+            Err(TrySendError::Full(())) if wait.is_zero() => return Ok(None),
+            Err(TrySendError::Full(())) => {}
+        }
+        let start = self.stalled.as_ref().map(|_| std::time::Instant::now());
+        let slot = block_on_for(tx.reserve(), wait);
+        if let (Some(stalled), Some(start)) = (&self.stalled, start) {
+            let waited = start.elapsed().as_nanos() as u64;
+            stalled.fetch_add(waited, std::sync::atomic::Ordering::Relaxed);
+        }
+        match slot {
+            // The wait may have outlived the deadline or crossed a cancel: check again before
+            // the slot is used (dropping it frees it).
+            Some(Ok(slot)) => self.check().map(|_| Some(slot)),
+            Some(Err(_)) => Err(SendStop::Closed),
+            None => Ok(None),
+        }
     }
 
-    fn send_untimed<T>(&self, tx: &tokio::sync::mpsc::Sender<T>, item: T) -> Result<(), SendStop> {
-        use tokio::sync::mpsc::error::TrySendError;
-        if self.deadline.is_none() && self.cancel.is_none() {
-            return tx.blocking_send(item).map_err(|_| SendStop::Closed);
-        }
-        let mut backoff = Duration::from_millis(1);
+    /// Sends `item`, waiting while the channel is full, until the receiver is dropped, the
+    /// deadline passes or the query is cancelled.
+    fn send<T>(&self, tx: &tokio::sync::mpsc::Sender<T>, item: T) -> Result<(), SendStop> {
         loop {
-            let wait = self.check()?;
-            // Wait for a free slot (or the poll interval) without sending, so the item is kept
-            // for the retry.
-            let rt = match self.deadline {
-                Some(_) => tokio::runtime::Handle::try_current().ok(),
-                None => None,
-            };
-            let permit = match rt {
-                Some(rt) => match rt.block_on(tokio::time::timeout(wait, tx.reserve())) {
-                    Ok(Ok(permit)) => permit,
-                    Ok(Err(_)) => return Err(SendStop::Closed),
-                    Err(_elapsed) => continue,
-                },
-                // Timer-free: no deadline (cancel-only), or no runtime (unit tests).
-                None => match tx.try_reserve() {
-                    Ok(permit) => permit,
-                    Err(TrySendError::Closed(())) => return Err(SendStop::Closed),
-                    Err(TrySendError::Full(())) => {
-                        std::thread::sleep(backoff.min(wait));
-                        backoff = (backoff * 2).min(STREAM_SEND_POLL);
-                        continue;
-                    }
-                },
-            };
-            // The wait for the slot may have outlived the deadline or crossed a cancel:
-            // check again before the item is handed over (dropping the permit frees the slot).
-            self.check()?;
-            permit.send(item);
-            return Ok(());
+            if let Some(slot) = self.reserve(tx, STREAM_SEND_POLL)? {
+                slot.send(item);
+                return Ok(());
+            }
         }
+    }
+}
+
+/// Drives `future` on this blocking thread for at most `limit`; `None` if it is still pending.
+///
+/// Parks the thread instead of using a tokio timer, so a streaming worker also runs on an
+/// embedding runtime built without `enable_time()`, and a free slot still wakes it at once.
+fn block_on_for<F: std::future::Future>(future: F, limit: Duration) -> Option<F::Output> {
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Arc::new(Unpark(std::thread::current())).into();
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    let end = std::time::Instant::now() + limit;
+    loop {
+        if let std::task::Poll::Ready(out) = future.as_mut().poll(&mut cx) {
+            return Some(out);
+        }
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        std::thread::park_timeout(left);
     }
 }
 
@@ -7624,7 +7693,7 @@ const TRAILER_TRUNCATED: &str = "x-sparq-truncated";
 /// indistinguishable — from the body's side — from a worker that finished, and the body would
 /// then advertise a truncated result as complete. Channel-closed-without-a-marker therefore
 /// MEANS truncated.
-enum StreamItem {
+pub(crate) enum StreamItem {
     /// One serialised SPARQL-results-JSON chunk, in order.
     Chunk(Bytes),
     /// The engine returned `Ok` — every chunk of the complete result has been handed over.
@@ -7647,6 +7716,8 @@ fn truncation_reason(e: &str) -> &'static str {
         "max-bytes"
     } else if e.contains("query budget exceeded (cancelled)") {
         "cancelled"
+    } else if e.contains("query budget exceeded (snapshot-pressure)") {
+        "snapshot-pressure"
     } else {
         "error"
     }
@@ -7707,6 +7778,11 @@ fn qvalue_is_positive(raw: &str) -> bool {
     }
 }
 
+/// A chunk of twice this size or more goes to the connection in pieces, so that a slow client's
+/// progress shows even where the socket is not observed (HTTP/3): the parallel serialiser emits
+/// chunks of many megabytes.
+const BODY_PIECE_BYTES: usize = 64 * 1024;
+
 /// (sq-7d3dj.26) Where a [`StreamingJsonBody`] is in its lifecycle.
 #[derive(Clone, Copy)]
 enum BodyState {
@@ -7745,7 +7821,7 @@ enum BodyState {
 ///    design forbids.
 /// 2. **A signal the client cannot miss.** If the client negotiated trailers (`TE: trailers`)
 ///    the body closes normally and emits `X-Sparq-Truncated: <reason>` (`deadline` | `max-rows`
-///    | `max-bytes` | `cancelled` | `panic` | `error`), or `X-Sparq-Complete: true` on the happy
+///    | `max-bytes` | `cancelled` | `snapshot-pressure` | `panic` | `error`), or `X-Sparq-Complete: true` on the happy
 ///    path. If it did not — hyper would drop a trailers frame anyway — the body instead FAILS
 ///    the frame, which aborts the chunked stream without its terminating zero-length chunk, so
 ///    the client sees a transport error. Either way the truncation is loud.
@@ -7861,7 +7937,15 @@ impl http_body::Body for StreamingJsonBody {
                         }
                     };
                     match item {
-                        StreamItem::Chunk(bytes) => {
+                        StreamItem::Chunk(mut bytes) => {
+                            this.outcome.client.piece_taken();
+                            // The rest keeps at least one piece, so the document-closing bytes
+                            // stay together at its end.
+                            if this.held.is_none() && bytes.len() >= 2 * BODY_PIECE_BYTES {
+                                let piece = bytes.split_to(BODY_PIECE_BYTES);
+                                this.queued.push_front(StreamItem::Chunk(bytes));
+                                return Poll::Ready(Some(Ok(http_body::Frame::data(piece))));
+                            }
                             if Self::closes_document(&bytes) {
                                 // Mechanism 1: withhold the closing bytes until the worker
                                 // confirms the result is complete.
@@ -7953,7 +8037,7 @@ pub(crate) fn stream_workers_exhausted() -> Response {
 /// `http-server` SKILL): a streamed body cannot retroactively become a 413/503, but it can
 /// never be mistaken for a complete result either.
 async fn stream_select_json(
-    gen: PinnedGen,
+    pin: StreamPin,
     // (sq-7d3dj.34.1) The query PARSED ONCE in `prepare` — the engine runs it via
     // `query_json_stream_prepared_with_budget` without re-parsing (the HTTP floor win).
     query: sparq_engine::PreparedQuery,
@@ -7980,9 +8064,10 @@ async fn stream_select_json(
         let mut slow = held.slow.take().map(Queued::start);
         limits.stalled = slow.as_mut().map(Timer::stall_counter);
         with_engine_scope_allow(&allow, || {
-            let graph = gen.snapshot();
+            let StreamPin { gen, stale } = pin;
+            let mut sender = PinnedSender::new(&gen, &stale, &limits, &tx, &worker_outcome.client);
             let mut stopped = false;
-            let mut sink = |chunk: String| match limits.send(&tx, StreamItem::Chunk(Bytes::from(chunk.into_bytes()))) {
+            let mut sink = |chunk: String| match sender.push(chunk) {
                 Ok(()) => std::ops::ControlFlow::Continue(()),
                 // The client disconnected (or a HEAD request stopped reading), or it stopped
                 // reading past the deadline, or the query was cancelled. Record why and
@@ -7993,11 +8078,23 @@ async fn stream_select_json(
                     std::ops::ControlFlow::Break(())
                 }
             };
-            let result = sparq_engine::query_json_stream_prepared_with_budget(graph, &query, &budget, &mut sink);
+            let result = sparq_engine::query_json_stream_prepared_with_budget(gen.snapshot(), &query, &budget, &mut sink);
             // A stopped stream is missing chunks, so it must never claim completion: post no
             // marker and let the body report the closed channel with the recorded reason.
             if stopped {
                 return;
+            }
+            // The rest is owned text: release the generation before waiting for the client.
+            let backlog = sender.finish();
+            drop(gen);
+            if let Some(slow) = &mut slow {
+                slow.release_snapshot();
+            }
+            for piece in backlog {
+                if let Err(stop) = limits.send(&tx, StreamItem::Chunk(piece)) {
+                    worker_outcome.record_stop(stop);
+                    return;
+                }
             }
             // (sq-7d3dj.26) ALWAYS post a terminal marker: the body side treats
             // "channel closed without one" as a truncation, so the completion claim can only
@@ -8013,8 +8110,6 @@ async fn stream_select_json(
                     None => worker_outcome.record_stop(stop),
                 }
             }
-            // `gen` (the generation pin) is held until the worker returns, so every snapshot
-            // borrow above is valid for the whole streamed evaluation.
         });
     });
 
@@ -8090,6 +8185,7 @@ async fn stream_select_json(
                 std::collections::VecDeque::with_capacity(2);
             queued.push_back(StreamItem::Chunk(first));
             queued.push_back(StreamItem::Chunk(second));
+            let client = Arc::clone(&outcome.client);
             let body = axum::body::Body::new(StreamingJsonBody {
                 queued,
                 rx: Some(rx),
@@ -8100,7 +8196,8 @@ async fn stream_select_json(
             });
             let builder = Response::builder()
                 .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, ct);
+                .header(header::CONTENT_TYPE, ct)
+                .extension(client);
             // RFC 9110 §6.6.1: announce the trailer fields that may follow the body, so a
             // client knows to look for the completeness verdict. Only for a client that
             // negotiated them — hyper drops the frame otherwise.
@@ -8350,7 +8447,13 @@ where
         let mut slow = held.slow.take().map(Queued::start);
         limits.stalled = slow.as_mut().map(Timer::stall_counter);
         with_engine_scope_allow(&allow, || {
-            match eval(gen.snapshot(), &budget) {
+            let result = eval(gen.snapshot(), &budget);
+            // The result owns its terms: release the generation before waiting for the client.
+            drop(gen);
+            if let Some(slow) = &mut slow {
+                slow.release_snapshot();
+            }
+            match result {
                 // Nothing has been rendered yet, so this still maps to the right status.
                 // If the error cannot be delivered (cancelled, past the deadline), record it.
                 Err(e) => {
@@ -8380,8 +8483,6 @@ where
                     }
                 }
             }
-            // `gen` is held until the worker returns, so the snapshot borrow above is valid
-            // for the whole evaluation.
         });
     });
 
@@ -8584,6 +8685,14 @@ mod chunk_sink_tests {
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let limits = SendLimits { cancel: Some(cancel), ..SendLimits::default() };
         assert_eq!(limits.send(&tx, 1), Err(SendStop::Cancelled));
+    }
+
+    /// The reason a client sees when it is cut off for holding a superseded generation.
+    #[test]
+    fn a_stalled_stream_reports_snapshot_pressure() {
+        let outcome = StreamOutcome::default();
+        outcome.record_stop(SendStop::Stalled);
+        assert_eq!(outcome.truncation(), "snapshot-pressure");
     }
 
     /// A reader that keeps draining must not let a cancelled render carry on: the cancel flag
@@ -8796,6 +8905,7 @@ mod truncation_safety_tests {
     /// What draining a body to its end produced.
     struct Drained {
         body: Vec<u8>,
+        largest_frame: usize,
         trailers: Option<HeaderMap>,
         /// The body FAILED a frame — hyper aborts the chunked stream without its terminating
         /// zero-length chunk, so the client sees a transport error.
@@ -8830,7 +8940,7 @@ mod truncation_safety_tests {
             state: BodyState::Streaming,
             outcome: Arc::default(),
         };
-        let mut out = Drained { body: Vec::new(), trailers: None, failed: false };
+        let mut out = Drained { body: Vec::new(), largest_frame: 0, trailers: None, failed: false };
         loop {
             let frame =
                 std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await;
@@ -8841,7 +8951,10 @@ mod truncation_safety_tests {
                     return out;
                 }
                 Some(Ok(frame)) => match frame.into_data() {
-                    Ok(data) => out.body.extend_from_slice(&data),
+                    Ok(data) => {
+                        out.largest_frame = out.largest_frame.max(data.len());
+                        out.body.extend_from_slice(&data);
+                    }
                     Err(frame) => out.trailers = frame.into_trailers().ok(),
                 },
             }
@@ -8864,6 +8977,24 @@ mod truncation_safety_tests {
             .expect("a complete stream must parse as JSON");
         assert_eq!(out.trailer(TRAILER_COMPLETE).as_deref(), Some("true"));
         assert_eq!(out.trailer(TRAILER_TRUNCATED), None);
+    }
+
+    /// A chunk of several megabytes goes out in bounded pieces, and its closing bytes are still
+    /// withheld as a whole until the worker reports completion.
+    #[tokio::test]
+    async fn a_large_closing_chunk_is_sent_in_pieces_and_still_withheld() {
+        // One byte past a piece boundary: a plain split would cut through the closing bytes.
+        let fill = " ".repeat(3 * BODY_PIECE_BYTES + 1 - TAIL.len());
+        let document = format!("{HEAD}{fill}{TAIL}");
+        let items = |end| vec![chunk(HEAD), chunk(&format!("{fill}{TAIL}")), end];
+
+        let out = drain(items(StreamItem::Done), true).await;
+        assert_eq!(out.text(), document);
+        assert!(out.largest_frame < 2 * BODY_PIECE_BYTES, "a {} byte frame", out.largest_frame);
+
+        let out = drain(items(StreamItem::Failed("query budget exceeded (timeout)".into())), true).await;
+        assert!(out.body.len() > BODY_PIECE_BYTES, "the pieces before the last are sent");
+        assert_eq!(out.text().trim_end(), HEAD, "no part of the closing chunk's rows is sent");
     }
 
     /// THE LOAD-BEARING CASE. The engine's streaming scan appends `]}}` when its cooperative
@@ -10178,7 +10309,8 @@ fn rewrite_update(update: &str, over: &UsingOverride, redact: bool) -> Result<St
         UpdateDatasetError::BadGraphUri(msg) => bad_request(&msg),
         UpdateDatasetError::UsingConflict => bad_request(
             "the 'using-graph-uri' / 'using-named-graph-uri' parameters must not be combined with \
-             an in-update USING / USING NAMED / WITH clause (SPARQL 1.1 Protocol §2.2)",
+             an in-update USING / USING NAMED / WITH clause (SPARQL 1.1 Protocol §2.2), nor with \
+             ADD, COPY or MOVE, which have no WHERE clause",
         ),
     })
 }
@@ -10353,28 +10485,19 @@ pub(crate) fn text_response(
 /// response carries the same `Content-Type`/`Content-Length` headers — and, by the
 /// engine's chunking contract, byte-identical body content — as the buffered path.
 /// HEAD mirrors GET: same headers, empty body.
-///
-/// `pin` is the generation the chunks were evaluated against; the body stream owns it,
-/// so the generation stays pinned until the response finishes (or the client goes away)
-/// — the ring can never let the snapshot's memory go while the body is in flight. Today
-/// the chunks are fully materialised strings, so this is belt-and-braces; it becomes
-/// load-bearing the moment chunks evaluate lazily (Wave D push/pull streaming).
+/// The chunks own their text, so the body holds no store generation.
 fn chunked_response(
     status: StatusCode,
     content_type: &str,
     chunks: Vec<String>,
     head_only: bool,
-    pin: PinnedGen,
 ) -> Response {
     let len: usize = chunks.iter().map(String::len).sum();
     let body = if head_only {
         axum::body::Body::empty()
     } else {
         axum::body::Body::from_stream(futures_util::stream::iter(chunks.into_iter().map(
-            move |c| {
-                let _pinned_for_stream_lifetime = &pin;
-                Ok::<_, std::convert::Infallible>(Bytes::from(c.into_bytes()))
-            },
+            |c| Ok::<_, std::convert::Infallible>(Bytes::from(c.into_bytes())),
         )))
     };
     Response::builder()
@@ -12536,7 +12659,7 @@ mod inline_probe_tests {
                     let got = check_inline(run).await;
                     // Invoke the regular worker directly on the same snapshot and budget.
                     let expected = stream_select_json(
-                        raw.current(),
+                        StreamPin { gen: raw.current(), stale: Arc::clone(&raw.stale_pins) },
                         crate::exec::prepare(&text).unwrap().query,
                         make_budget(&raw.config, true),
                         StreamShape {
@@ -14307,6 +14430,30 @@ mod from_env_tests {
         assert_eq!(
             cfg.max_subscriptions_per_conn, 20,
             "SPARQ_MAX_SUBSCRIPTIONS_PER_CONN must set max_subscriptions_per_conn",
+        );
+    }
+
+    #[test]
+    fn from_env_reads_sparq_max_stale_streams() {
+        let _env = env_guard();
+        std::env::set_var("SPARQ_MAX_STALE_STREAMS", "0");
+        let result = ServerConfig::from_env();
+        std::env::remove_var("SPARQ_MAX_STALE_STREAMS");
+        assert_eq!(result.unwrap().max_stale_streams, 0, "0 is a valid value: no permits");
+    }
+
+    #[test]
+    fn from_env_reads_sparq_stale_stream_timeout() {
+        let _env = env_guard();
+        for (value, expected) in [("0", None), ("7", Some(std::time::Duration::from_secs(7)))] {
+            std::env::set_var("SPARQ_STALE_STREAM_TIMEOUT", value);
+            let result = ServerConfig::from_env();
+            std::env::remove_var("SPARQ_STALE_STREAM_TIMEOUT");
+            assert_eq!(result.unwrap().stale_stream_timeout, expected, "0 turns the limit off");
+        }
+        assert_eq!(
+            ServerConfig::default().stale_stream_timeout,
+            Some(std::time::Duration::from_secs(60))
         );
     }
 
