@@ -491,7 +491,16 @@ class Finding:
 
 # --------------------------------------------------------------------------- #
 # Small helpers
+#
+# What one file's text says is a function of that text alone, so every reader below that
+# takes only text (and the file's path) keeps its answer. The checker's own tests check the
+# whole tree again for each planted fault, and only the planted file is new to it. Anything
+# that looks at the disk, or at two files together, is worked out afresh each time.
 # --------------------------------------------------------------------------- #
+
+
+#: A run of characters none of which can begin a comment or a literal.
+PLAIN_CODE_RE = re.compile(r"""[^/r"']+""")
 
 
 @functools.lru_cache(maxsize=None)
@@ -510,11 +519,17 @@ def strip_noncode(text: str) -> str:
     out: list[str] = []
     i, n = 0, len(text)
     while i < n:
+        plain = PLAIN_CODE_RE.match(text, i)
+        if plain:
+            out.append(plain.group(0))
+            i = plain.end()
+            continue
         c = text[i]
         if c == "/" and i + 1 < n and text[i + 1] == "/":
-            while i < n and text[i] != "\n":
-                out.append(" ")
-                i += 1
+            end = text.find("\n", i)
+            end = n if end < 0 else end
+            out.append(" " * (end - i))
+            i = end
             continue
         if c == "/" and i + 1 < n and text[i + 1] == "*":
             depth = 0
@@ -653,6 +668,8 @@ def comment_start(line: str) -> int:
     A `//` inside a string literal is skipped, so a marker quoted in a fixture
     string is not an exemption.
     """
+    if "//" not in line:
+        return -1
     in_str = False
     i = 0
     while i < len(line) - 1:
@@ -730,6 +747,13 @@ def basename_of(literal: str) -> str:
 # --------------------------------------------------------------------------- #
 
 
+@functools.lru_cache(maxsize=None)
+def _only_lines(text: str, keep: frozenset[int]) -> str:
+    """`text` with every line whose 1-based number is not in `keep` left blank."""
+    return "\n".join(line if i in keep else ""
+                     for i, line in enumerate(text.splitlines(), 1))
+
+
 @dataclass
 class Unit:
     """One scanned source file, and the lines of it that are TEST code.
@@ -746,12 +770,7 @@ class Unit:
     scope: set[int] | None = None
 
     def scoped_text(self) -> str:
-        if self.scope is None:
-            return self.text
-        return "\n".join(
-            line if (i + 1) in self.scope else ""
-            for i, line in enumerate(self.text.splitlines())
-        )
+        return self.text if self.scope is None else _only_lines(self.text, frozenset(self.scope))
 
 
 @dataclass
@@ -761,13 +780,14 @@ class Trees:
     findings: list[Finding] = field(default_factory=list)
 
 
-def _item_span(lines: list[str], code_lines: list[str],
-               attr: int) -> tuple[int, int] | str:
+@functools.lru_cache(maxsize=None)
+def _item_span(text: str, attr: int) -> tuple[int, int] | str:
     """The line span (0-based, inclusive) of the item annotated at line `attr`.
 
     Returns a `(start, end)` pair, or a string describing a shape this reader does
     not model — which the caller turns into a SCAN error rather than skipping.
     """
+    lines, code_lines = text.splitlines(), strip_noncode(text).splitlines()
     i = attr + 1
     while i < len(lines) and ATTR_OR_BLANK_RE.match(lines[i]):
         i += 1
@@ -807,13 +827,10 @@ MOD_DECL_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
 PATH_ATTR_RE = re.compile(r'^\s*#\[path\s*=\s*"([^"]+)"\]')
 
 
-def _mod_targets(root: Path, rel: str, text: str, out: Trees) -> list[str]:
-    """Every `mod NAME;` child file of `rel`, as repository-relative paths.
-
-    Used on a file that is test code in FULL: its children are too, and nothing in
-    them carries a `cfg(test)` attribute of its own to find them by.
-    """
-    found: list[str] = []
+@functools.lru_cache(maxsize=None)
+def _mod_decls(text: str) -> tuple[tuple[str, str | None, tuple[str, ...], int], ...]:
+    """(name, its `#[path]`, the inline modules around it, 1-based line) of each `mod NAME;`."""
+    found = []
     code = strip_noncode(text)
     # Each inline module adds a directory to the ordinary Rust module path.
     # Read the whole blanked file so raw strings and block comments cannot invent
@@ -830,11 +847,23 @@ def _mod_targets(root: Path, rel: str, text: str, out: Trees) -> list[str]:
             continue
         attrs = text[m.start(1):m.end(1)]
         pm = re.search(r'\#\[path\s*=\s*"([^"]+)"\]', attrs)
-        target = _mod_file(root, rel, name, pm.group(1) if pm else None,
-                           tuple(n for n, _ in parents))
+        found.append((name, pm.group(1) if pm else None, tuple(n for n, _ in parents),
+                      line_of(code, m.start()) + 1))
+    return tuple(found)
+
+
+def _mod_targets(root: Path, rel: str, text: str, out: Trees) -> list[str]:
+    """Every `mod NAME;` child file of `rel`, as repository-relative paths.
+
+    Used on a file that is test code in FULL: its children are too, and nothing in
+    them carries a `cfg(test)` attribute of its own to find them by.
+    """
+    found: list[str] = []
+    for name, explicit_path, inline, line in _mod_decls(text):
+        target = _mod_file(root, rel, name, explicit_path, inline)
         if target is None:
             out.findings.append(
-                Finding(f"{rel}:{line_of(code, m.start()) + 1}", "SCAN",
+                Finding(f"{rel}:{line}", "SCAN",
                         f"`mod {name};` in a test-only file resolves to no "
                         "file; the module's tests would not be scanned")
             )
@@ -845,6 +874,15 @@ def _mod_targets(root: Path, rel: str, text: str, out: Trees) -> list[str]:
     return found
 
 
+@functools.lru_cache(maxsize=None)
+def _cfg_test_lines(text: str) -> tuple[tuple[int, str], ...]:
+    """(0-based line, its code) wherever a cfg attribute names `test`."""
+    if not CFG_TEST_ANY_RE.search(text):
+        return ()
+    return tuple((i, code) for i, code in enumerate(map(code_of, text.splitlines()))
+                 if CFG_TEST_ANY_RE.search(code))
+
+
 def _src_scope(root: Path, pkg: str, rel: str, text: str,
                out: Trees) -> tuple[set[int], list[str]]:
     """The test-only line numbers of a `src` file, plus the files it pulls in with
@@ -852,15 +890,7 @@ def _src_scope(root: Path, pkg: str, rel: str, text: str,
     lines = text.splitlines()
     scope: set[int] = set()
     extra: list[str] = []
-    if not CFG_TEST_ANY_RE.search(text):
-        # No cfg attribute names `test` anywhere, so there is no region to find and
-        # no reason to pay for the whole-file literal scan.
-        return scope, extra
-    code_lines = strip_noncode(text).splitlines()
-    for i, line in enumerate(lines):
-        code = code_of(line)
-        if not CFG_TEST_ANY_RE.search(code):
-            continue
+    for i, code in _cfg_test_lines(text):
         if CFG_TEST_INNER_RE.match(code):
             return set(range(1, len(lines) + 1)), extra
         if not CFG_TEST_OUTER_RE.match(code):
@@ -871,7 +901,7 @@ def _src_scope(root: Path, pkg: str, rel: str, text: str,
                         "wrongly, so model it here first")
             )
             continue
-        span = _item_span(lines, code_lines, i)
+        span = _item_span(text, i)
         if isinstance(span, str):
             out.findings.append(Finding(f"{rel}:{i + 1}", "SCAN", span))
             continue
@@ -1447,140 +1477,155 @@ def check_completion(trees: Trees, sites: list["Site"]) -> list[Finding]:
     run time; this rule names the line before any lane runs.
     """
     findings: list[Finding] = []
-    by_file: dict[str, list[Site]] = {}
+    by_file: dict[str, list[int]] = {}
     for site in sites:
         if site.key in LEDGER_EXCLUSIONS:
             continue
-        by_file.setdefault(site.key.rsplit(":", 1)[0], []).append(site)
+        rel, line = site.key.rsplit(":", 1)
+        by_file.setdefault(rel, []).append(int(line))
     units = {u.rel: u for u in trees.files}
     # Read every completion, even in files with no gate call. A helper, closure,
     # macro or initializer cannot close a test's obligation on its behalf.
     for unit in trees.files:
-        if unit.rel in HELPER_MODULES:
-            continue
-        code = strip_noncode(unit.text)
-        calls = list(COMPLETE_CALL_RE.finditer(code))
-        if not calls:
-            continue
-        spans = fn_spans(unit.text)
-        lines = unit.text.splitlines()
-        call_lines = {line_of(code, call.start()) for call in calls}
-        final_calls: set[int] = set()
-        for head, end, _name in spans:
-            if not is_test_fn(lines, head) or not any(head <= ln <= end for ln in call_lines):
-                continue
-            body = fn_body(code, head)
-            if body is None:
-                continue
-            stmts = statements(code, body[0] + 1, body[1])
-            if stmts and code[stmts[-1][0]:stmts[-1][1]].strip() == "Ok(())":
-                stmts.pop()
-            if stmts:
-                a, b = stmts[-1]
-                match = COMPLETE_CALL_RE.match(code, a, b)
-                if match and code[a:b].rstrip().endswith(";"):
-                    final_calls.add(match.start())
-        for call in calls:
-            if call.start() not in final_calls:
-                findings.append(Finding(
-                    f"{unit.rel}:{line_of(code, call.start()) + 1}", "G",
-                    "`support::complete(token)` must be the LAST statement of a "
-                    "`#[test]` function; helpers and other contexts cannot complete it"))
-    for rel, file_sites in sorted(by_file.items()):
-        text = units[rel].text
-        lines = text.splitlines()
-        code = strip_noncode(text)
-        spans = fn_spans(text)
-        per_fn: dict[int, list[Site]] = {}
-        for site in file_sites:
-            ln = int(site.key.rsplit(":", 1)[1]) - 1
-            owner = [sp for sp in spans if sp[0] <= ln <= sp[1]]
-            if not owner or not is_test_fn(lines, owner[0][0]):
-                findings.append(
-                    Finding(site.key, "G",
-                            "a gate call outside a `#[test]` function: the ledger key "
-                            "must belong to exactly one test, which completes it")
-                )
-                continue
-            per_fn.setdefault(owner[0][0], []).append(site)
-        for head, fsites in sorted(per_fn.items()):
-            name = next(n for a, _b, n in spans if a == head)
-            if re.search(r"#\[\s*should_panic\b", test_attrs(lines, head)):
-                findings.append(Finding(fsites[0].key, "G",
-                                        "a live test must assert the expected error, not use "
-                                        "#[should_panic]: an uncompleted token also panics"))
-            if len(fsites) > 1:
-                findings.append(
-                    Finding(fsites[1].key, "G",
-                            f"`{name}` calls the gate more than once; one gate call per "
-                            "live test, so each completion closes exactly one site")
-                )
-                continue
-            site = fsites[0]
-            body = fn_body(code, head)
-            if body is None:
-                continue
-            stmts = statements(code, body[0] + 1, body[1])
-            site_line = int(site.key.rsplit(":", 1)[1]) - 1
-            site_pos = sum(len(x) + 1 for x in code.split("\n")[:site_line])
-            gm = GATE_SITE_RE.search(code, site_pos)
-            k = _stmt_containing(stmts, gm.start()) if gm else None
-            if k is None:
-                findings.append(Finding(site.key, "G", "the gate call is not a statement "
-                                        "of the test body itself"))
-                continue
-            gate_stmt = " ".join(code[stmts[k][0]:stmts[k][1]].split())
-            calls = list(COMPLETE_CALL_RE.finditer(code, body[0], body[1]))
-            last = len(stmts) - 1
-            if last > k and " ".join(code[stmts[last][0]:stmts[last][1]].split()) == "Ok(())":
-                last -= 1
-            last_stmt = " ".join(code[stmts[last][0]:stmts[last][1]].split())
-            want = "support::complete(<token>)"
-            if not calls:
-                findings.append(
-                    Finding(site.key, "G",
-                            f"`{name}` passes the gate but never calls `{want}`; the "
-                            "ledger would hold an entry and no completion")
-                )
-                continue
-            if len(calls) > 1:
-                findings.append(
-                    Finding(f"{rel}:{line_of(code, calls[1].start()) + 1}", "G",
-                            f"`{name}` closes its gate site more than once")
-                )
-                continue
-            if last <= k or not COMPLETE_CALL_RE.match(last_stmt) or not last_stmt.endswith(";"):
-                findings.append(
-                    Finding(f"{rel}:{line_of(code, calls[0].start()) + 1}", "G",
-                            f"`{want}` must be the LAST statement of `{name}`, after "
-                            "every assertion; here it is followed by "
-                            f"{last_stmt[:60]!r}")
-                )
-                continue
-            tok = re.match(r"\S+\(\s*([A-Za-z_]\w*)\s*\)\s*;$", last_stmt)
-            bound = set(re.findall(r"\b([a-z_]\w*)\b", gate_stmt.split("=", 1)[0]))
-            for a, b in stmts[k + 1:last]:
-                st = " ".join(code[a:b].split())
-                rb = re.match(r"let\s+(?:mut\s+)?([a-z_]\w*)\s*=\s*([a-z_]\w*)\b", st)
-                if rb and rb.group(2) in bound:
-                    bound.add(rb.group(1))
-            if not tok or tok.group(1) not in bound:
-                findings.append(
-                    Finding(f"{rel}:{line_of(code, calls[0].start()) + 1}", "G",
-                            f"`{name}` completes a value that is not the token its "
-                            "gate call returned")
-                )
-                continue
-            for a, b in stmts[k + 1:last]:
-                em = EARLY_EXIT_RE.search(code, a, b)
-                if em:
-                    findings.append(
-                        Finding(f"{rel}:{line_of(code, em.start()) + 1}", "G",
-                                f"an early exit in `{name}` after its gate: this path "
-                                "leaves an entry and no completion. Assert instead")
-                    )
-                    break
+        if unit.rel not in HELPER_MODULES:
+            findings.extend(_misplaced_completions(unit.rel, unit.text))
+    for rel, gate_lines in sorted(by_file.items()):
+        findings.extend(_unclosed_gates(rel, units[rel].text, tuple(gate_lines)))
     return findings
+
+
+@functools.lru_cache(maxsize=None)
+def _misplaced_completions(rel: str, text: str) -> tuple[Finding, ...]:
+    """The `support::complete(` calls that are not the last statement of a test."""
+    findings: list[Finding] = []
+    code = strip_noncode(text)
+    calls = list(COMPLETE_CALL_RE.finditer(code))
+    if not calls:
+        return ()
+    spans = fn_spans(text)
+    lines = text.splitlines()
+    call_lines = {line_of(code, call.start()) for call in calls}
+    final_calls: set[int] = set()
+    for head, end, _name in spans:
+        if not is_test_fn(lines, head) or not any(head <= ln <= end for ln in call_lines):
+            continue
+        body = fn_body(code, head)
+        if body is None:
+            continue
+        stmts = statements(code, body[0] + 1, body[1])
+        if stmts and code[stmts[-1][0]:stmts[-1][1]].strip() == "Ok(())":
+            stmts.pop()
+        if stmts:
+            a, b = stmts[-1]
+            match = COMPLETE_CALL_RE.match(code, a, b)
+            if match and code[a:b].rstrip().endswith(";"):
+                final_calls.add(match.start())
+    for call in calls:
+        if call.start() not in final_calls:
+            findings.append(Finding(
+                f"{rel}:{line_of(code, call.start()) + 1}", "G",
+                "`support::complete(token)` must be the LAST statement of a "
+                "`#[test]` function; helpers and other contexts cannot complete it"))
+    return tuple(findings)
+
+
+@functools.lru_cache(maxsize=None)
+def _unclosed_gates(rel: str, text: str, gate_lines: tuple[int, ...]) -> tuple[Finding, ...]:
+    """What is wrong with how each gate call of one file (by 1-based line) is closed."""
+    findings: list[Finding] = []
+    lines = text.splitlines()
+    code = strip_noncode(text)
+    spans = fn_spans(text)
+    per_fn: dict[int, list[int]] = {}
+    for line in gate_lines:
+        ln = line - 1
+        owner = [sp for sp in spans if sp[0] <= ln <= sp[1]]
+        if not owner or not is_test_fn(lines, owner[0][0]):
+            findings.append(
+                Finding(f"{rel}:{line}", "G",
+                        "a gate call outside a `#[test]` function: the ledger key "
+                        "must belong to exactly one test, which completes it")
+            )
+            continue
+        per_fn.setdefault(owner[0][0], []).append(line)
+    for head, fsites in sorted(per_fn.items()):
+        name = next(n for a, _b, n in spans if a == head)
+        if re.search(r"#\[\s*should_panic\b", test_attrs(lines, head)):
+            findings.append(Finding(f"{rel}:{fsites[0]}", "G",
+                                    "a live test must assert the expected error, not use "
+                                    "#[should_panic]: an uncompleted token also panics"))
+        if len(fsites) > 1:
+            findings.append(
+                Finding(f"{rel}:{fsites[1]}", "G",
+                        f"`{name}` calls the gate more than once; one gate call per "
+                        "live test, so each completion closes exactly one site")
+            )
+            continue
+        site = f"{rel}:{fsites[0]}"
+        body = fn_body(code, head)
+        if body is None:
+            continue
+        stmts = statements(code, body[0] + 1, body[1])
+        site_line = fsites[0] - 1
+        site_pos = sum(len(x) + 1 for x in code.split("\n")[:site_line])
+        gm = GATE_SITE_RE.search(code, site_pos)
+        k = _stmt_containing(stmts, gm.start()) if gm else None
+        if k is None:
+            findings.append(Finding(site, "G", "the gate call is not a statement "
+                                    "of the test body itself"))
+            continue
+        gate_stmt = " ".join(code[stmts[k][0]:stmts[k][1]].split())
+        calls = list(COMPLETE_CALL_RE.finditer(code, body[0], body[1]))
+        last = len(stmts) - 1
+        if last > k and " ".join(code[stmts[last][0]:stmts[last][1]].split()) == "Ok(())":
+            last -= 1
+        last_stmt = " ".join(code[stmts[last][0]:stmts[last][1]].split())
+        want = "support::complete(<token>)"
+        if not calls:
+            findings.append(
+                Finding(site, "G",
+                        f"`{name}` passes the gate but never calls `{want}`; the "
+                        "ledger would hold an entry and no completion")
+            )
+            continue
+        if len(calls) > 1:
+            findings.append(
+                Finding(f"{rel}:{line_of(code, calls[1].start()) + 1}", "G",
+                        f"`{name}` closes its gate site more than once")
+            )
+            continue
+        if last <= k or not COMPLETE_CALL_RE.match(last_stmt) or not last_stmt.endswith(";"):
+            findings.append(
+                Finding(f"{rel}:{line_of(code, calls[0].start()) + 1}", "G",
+                        f"`{want}` must be the LAST statement of `{name}`, after "
+                        "every assertion; here it is followed by "
+                        f"{last_stmt[:60]!r}")
+            )
+            continue
+        tok = re.match(r"\S+\(\s*([A-Za-z_]\w*)\s*\)\s*;$", last_stmt)
+        bound = set(re.findall(r"\b([a-z_]\w*)\b", gate_stmt.split("=", 1)[0]))
+        for a, b in stmts[k + 1:last]:
+            st = " ".join(code[a:b].split())
+            rb = re.match(r"let\s+(?:mut\s+)?([a-z_]\w*)\s*=\s*([a-z_]\w*)\b", st)
+            if rb and rb.group(2) in bound:
+                bound.add(rb.group(1))
+        if not tok or tok.group(1) not in bound:
+            findings.append(
+                Finding(f"{rel}:{line_of(code, calls[0].start()) + 1}", "G",
+                        f"`{name}` completes a value that is not the token its "
+                        "gate call returned")
+            )
+            continue
+        for a, b in stmts[k + 1:last]:
+            em = EARLY_EXIT_RE.search(code, a, b)
+            if em:
+                findings.append(
+                    Finding(f"{rel}:{line_of(code, em.start()) + 1}", "G",
+                            f"an early exit in `{name}` after its gate: this path "
+                            "leaves an entry and no completion. Assert instead")
+                )
+                break
+    return tuple(findings)
 
 
 # --------------------------------------------------------------------------- #
@@ -1629,36 +1674,39 @@ def discover(trees: Trees) -> tuple[dict[str, TestFn], set[str], set[str], dict[
     for unit in trees.files:
         if unit.rel in helper_rels:
             continue
-        text = unit.scoped_text()
-        if "#[test]" not in text.replace(" ", ""):
-            continue
-        lines = text.splitlines()
-        code = strip_noncode(text)
-        clines = code.splitlines()
-        spans = fn_spans(text)
-        bodies = {n: "\n".join(clines[a:b + 1]) for a, b, n in spans}
-        # One lint pass per file; an A1 hit (a spawned tool, shell or launcher)
-        # marks the function that holds it, and callers follow by the fixpoint.
-        a1_lines = {int(f.where.rsplit(":", 1)[1]) - 1
-                    for f in lint_file(unit.rel, text, honour_exempt=False)
-                    if f.rule == "A1"}
-        spawning = {n for a, b, n in spans if any(a <= ln <= b for ln in a1_lines)}
-        reach = _reaching(bodies, DRIVER_REF_RE)
-        if spawning:
-            reach |= _reaching(bodies, re.compile(
-                r"\bfn\s+(?:" + "|".join(map(re.escape, sorted(spawning))) + r")\b"))
         pkg = _crate_of(unit.rel)
-        for a, b, n in spans:
-            if not is_test_fn(lines, a):
-                continue
+        for line, n, is_gated, is_routed in _tests_of(unit.rel, unit.scoped_text()):
             ident = f"{pkg}/{_ident(unit.rel, n)}"
-            lines_of.setdefault(ident, []).append(a + 1)
-            tests[ident] = TestFn(ident, unit.rel, a + 1, n)
-            if GATE_SITE_RE.search(bodies[n]):
+            lines_of.setdefault(ident, []).append(line)
+            tests[ident] = TestFn(ident, unit.rel, line, n)
+            if is_gated:
                 gated.add(ident)
-            if n in reach:
+            if is_routed:
                 routed.add(ident)
     return tests, gated, routed, lines_of
+
+
+@functools.lru_cache(maxsize=None)
+def _tests_of(rel: str, text: str) -> tuple[tuple[int, str, bool, bool], ...]:
+    """(1-based line, name, calls the gate, reaches nargo/bb) of each `#[test]` in a file."""
+    if "#[test]" not in text.replace(" ", ""):
+        return ()
+    lines = text.splitlines()
+    clines = strip_noncode(text).splitlines()
+    spans = fn_spans(text)
+    bodies = {n: "\n".join(clines[a:b + 1]) for a, b, n in spans}
+    # One lint pass per file; an A1 hit (a spawned tool, shell or launcher)
+    # marks the function that holds it, and callers follow by the fixpoint.
+    a1_lines = {int(f.where.rsplit(":", 1)[1]) - 1
+                for f in lint_file(rel, text, honour_exempt=False)
+                if f.rule == "A1"}
+    spawning = {n for a, b, n in spans if any(a <= ln <= b for ln in a1_lines)}
+    reach = _reaching(bodies, DRIVER_REF_RE)
+    if spawning:
+        reach |= _reaching(bodies, re.compile(
+            r"\bfn\s+(?:" + "|".join(map(re.escape, sorted(spawning))) + r")\b"))
+    return tuple((a + 1, n, bool(GATE_SITE_RE.search(bodies[n])), n in reach)
+                 for a, _b, n in spans if is_test_fn(lines, a))
 
 
 def check_declared(root: Path, trees: Trees) -> list[Finding]:
@@ -1760,28 +1808,34 @@ def _permissive_arms(trees: Trees, idents: set[str]) -> list[Finding]:
         want.setdefault(f"crates/{pkg}/{path}", set()).add(name)
     for unit in trees.files:
         names = want.get(unit.rel)
-        if not names:
-            continue
-        text = unit.scoped_text()
-        lines = text.splitlines()
-        code = strip_noncode(text)
-        clines = code.splitlines()
-        for a, b, n in fn_spans(text):
-            if n not in names:
-                continue
-            for i in range(a, b + 1):
-                if exempt(lines, i):
-                    continue
-                if any(rx.search(clines[i]) for rx in PERMISSIVE_RES):
-                    findings.append(Finding(f"{unit.rel}:{i + 1}", "C1", _C1_MSG))
-            lo = sum(len(x) + 1 for x in clines[:a])
-            hi = sum(len(x) + 1 for x in clines[:b + 1])
-            for m in ARM_RE.finditer(code, lo, hi):
-                ok, _end = _arm_accepts(code, m.end())
-                ln = line_of(code, m.start())
-                if ok and not exempt(lines, ln):
-                    findings.append(Finding(f"{unit.rel}:{ln + 1}", "C1", _C1_MSG))
+        if names:
+            findings.extend(_permissive_arms_of(unit.rel, unit.scoped_text(), frozenset(names)))
     return findings
+
+
+@functools.lru_cache(maxsize=None)
+def _permissive_arms_of(rel: str, text: str, names: frozenset[str]) -> tuple[Finding, ...]:
+    """CHECK C1 over the functions called `names` in one file."""
+    findings: list[Finding] = []
+    lines = text.splitlines()
+    code = strip_noncode(text)
+    clines = code.splitlines()
+    for a, b, n in fn_spans(text):
+        if n not in names:
+            continue
+        for i in range(a, b + 1):
+            if exempt(lines, i):
+                continue
+            if any(rx.search(clines[i]) for rx in PERMISSIVE_RES):
+                findings.append(Finding(f"{rel}:{i + 1}", "C1", _C1_MSG))
+        lo = sum(len(x) + 1 for x in clines[:a])
+        hi = sum(len(x) + 1 for x in clines[:b + 1])
+        for m in ARM_RE.finditer(code, lo, hi):
+            ok, _end = _arm_accepts(code, m.end())
+            ln = line_of(code, m.start())
+            if ok and not exempt(lines, ln):
+                findings.append(Finding(f"{rel}:{ln + 1}", "C1", _C1_MSG))
+    return tuple(findings)
 
 
 _C1_MSG = ("this `structural` test reaches the driver route without the gate, and this "
@@ -1808,10 +1862,15 @@ def check_helpers(root: Path) -> list[Finding]:
     return findings
 
 
+@functools.lru_cache(maxsize=None)
+def _annotations(text: str) -> int:
+    return sum(1 for line in text.splitlines() if annotation(line))
+
+
 def check_ratchet(trees: Trees) -> list[Finding]:
     counts: dict[str, int] = {}
     for unit in trees.files:
-        n = sum(1 for line in unit.scoped_text().splitlines() if annotation(line))
+        n = _annotations(unit.scoped_text())
         if n:
             counts[unit.rel] = n
     findings: list[Finding] = []
@@ -1849,52 +1908,60 @@ def inventory(trees: Trees) -> tuple[list[Site], list[Finding]]:
             continue
         # The INVENTORY reads the whole file, never the lint scope: a gate call the
         # region reader did not see is still a call the lane must reach.
-        scoped = unit.text
-        lines = scoped.splitlines()
-        callers = fn_spans(scoped)
-        # Match on text with comments AND string literals blanked: the over-matching
-        # regex would otherwise read a panic message that says "the holder gate (..."
-        # as a call site. Blanking preserves every offset, so the argument below is
-        # still read from the real line.
-        for i, code in enumerate(strip_noncode(scoped).splitlines()):
-            for m in GATE_SITE_RE.finditer(code):
-                # The ledger key is the CALL SITE, exactly as `#[track_caller]` and
-                # `std::panic::Location` record it: the workspace-relative path of
-                # this file and the line the call starts on.
-                key = f"{unit.rel}:{i + 1}"
-                at = key
-                arg = joined_arg(lines, i, m.end())
-                lit = re.match(r'"((?:[^"\\]|\\.)*)"', arg)
-                if not lit:
-                    findings.append(
-                        Finding(at, "INV",
-                                "the gate's first argument is not a string literal "
-                                f"({arg[:48]!r}); a skip or panic line must name "
-                                "something a reader can find in the source")
-                    )
-                    continue
-                if trees.binary_of.get(unit.rel) is None:
-                    findings.append(
-                        Finding(at, "INV",
-                                "the cargo test target for this file cannot be "
-                                "determined (not tests/<name>.rs, tests/<name>/main.rs, "
-                                "a [[test]] path, or src test code)")
-                    )
-                    continue
-                if key in seen:
-                    findings.append(
-                        Finding(at, "INV",
-                                f"two gate calls share the call site {key!r} (already "
-                                f"at {seen[key]}), so one cannot be told from the "
-                                "other in the ledger; put them on separate lines")
-                    )
-                    continue
-                seen[key] = at
-                caller = next((name for start, end, name in callers
-                               if start <= i <= end), None)
-                ident = f"{_crate_of(unit.rel)}/{_ident(unit.rel, caller)}" if caller else None
-                sites.append(Site(key=key, where=at, ident=ident))
+        for line, bad_arg, caller in _gate_calls(unit.text):
+            # The ledger key is the CALL SITE, exactly as `#[track_caller]` and
+            # `std::panic::Location` record it: the workspace-relative path of
+            # this file and the line the call starts on.
+            key = f"{unit.rel}:{line}"
+            at = key
+            if bad_arg is not None:
+                findings.append(
+                    Finding(at, "INV",
+                            "the gate's first argument is not a string literal "
+                            f"({bad_arg!r}); a skip or panic line must name "
+                            "something a reader can find in the source")
+                )
+                continue
+            if trees.binary_of.get(unit.rel) is None:
+                findings.append(
+                    Finding(at, "INV",
+                            "the cargo test target for this file cannot be "
+                            "determined (not tests/<name>.rs, tests/<name>/main.rs, "
+                            "a [[test]] path, or src test code)")
+                )
+                continue
+            if key in seen:
+                findings.append(
+                    Finding(at, "INV",
+                            f"two gate calls share the call site {key!r} (already "
+                            f"at {seen[key]}), so one cannot be told from the "
+                            "other in the ledger; put them on separate lines")
+                )
+                continue
+            seen[key] = at
+            ident = f"{_crate_of(unit.rel)}/{_ident(unit.rel, caller)}" if caller else None
+            sites.append(Site(key=key, where=at, ident=ident))
     return sites, findings
+
+
+@functools.lru_cache(maxsize=None)
+def _gate_calls(text: str) -> tuple[tuple[int, str | None, str | None], ...]:
+    """(1-based line, its first argument if that is NOT a string literal, the function
+    around it) of each gate call in a file.
+
+    Matched on text with comments AND string literals blanked: the over-matching regex
+    would otherwise read a panic message that says "the holder gate (..." as a call site.
+    Blanking preserves every offset, so the argument is still read from the real line.
+    """
+    calls = []
+    lines = text.splitlines()
+    for i, code in enumerate(strip_noncode(text).splitlines()):
+        for m in GATE_SITE_RE.finditer(code):
+            arg = joined_arg(lines, i, m.end())
+            literal = re.match(r'"((?:[^"\\]|\\.)*)"', arg)
+            caller = next((name for a, b, name in fn_spans(text) if a <= i <= b), None)
+            calls.append((i + 1, None if literal else arg[:48], caller))
+    return tuple(calls)
 
 
 # --------------------------------------------------------------------------- #
@@ -2146,7 +2213,8 @@ def check_workflow(root: Path) -> list[Finding]:
     if not path.is_file():
         return [Finding(WORKFLOW_REL, "D", "workflow is missing")]
     raw = path.read_text(encoding="utf-8")
-    doc = yaml.safe_load(raw) or {}
+    # The same safe loader, in C where PyYAML has it.
+    doc = yaml.load(raw, getattr(yaml, "CSafeLoader", yaml.SafeLoader)) or {}
     jobs = doc.get("jobs") or {}
     if not jobs:
         return [Finding(WORKFLOW_REL, "D", "workflow declares no jobs")]

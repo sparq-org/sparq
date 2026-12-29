@@ -367,7 +367,8 @@ harder and where the external audit is load-bearing.
     re-opens the whole estate, and it is exactly a hint-and-verify *relation-adequacy* obligation
     — the **same** method as `ieee754` `new()` (§4). Differential-testable now; mechanizable at M3.
   - *Completeness* — an honest proof verifies (differential/positive controls).
-  - *Zero-knowledge* — the proof leaks nothing beyond the public statement. This is a
+  - *Zero-knowledge* — the obligation is to show that the proof reveals nothing beyond
+    the public statement. This is a
     **simulation** argument, **not** reachable by the value-level differential method; it needs a
     cryptographic proof (simulator construction) and is squarely audit territory.
 - **`sparq-mpc` (honest-majority, semi-honest Shamir).**

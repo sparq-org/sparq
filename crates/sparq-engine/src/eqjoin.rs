@@ -1,89 +1,28 @@
-//! (sq-7d3dj.30.7) Equality-FILTER → value-join unification, behind the
-//! opt-in `value-join` cargo feature (OFF by default; when off none of this compiles
-//! and the conjunctive path is byte-identical to before).
+//! Join variable-disjoint components on mandatory FILTER equalities. Only
+//! top-level conjuncts may supply keys. Component-local filters run with their
+//! component and all cross-component filters run on the joined rows.
 //!
-//! 🤖 SPARQ agent. A conjunctive group whose triple patterns split into variable-
-//! disjoint connected components, glued only by a `FILTER` equality between two
-//! variables (`FILTER(?a = ?b)` — SP2Bench q05a/q12a's star-intersection shape), is
-//! currently evaluated as the full cross product of the components with the `=`
-//! re-evaluated per emitted row. This pass evaluates each component separately and
-//! joins them with a HASH JOIN keyed on the equality instead, turning an
-//! `O(|L| × |R|)` product into `O(|L| + |R| + |output|)` for the keyable rows.
+//! Equal operands must meet in a bucket even when their RDF terms differ.
+//! Numeric keys include promotion to float when required. Temporal keys retain
+//! the family, timezone presence and exact instant. The residual FILTER
+//! rechecks every candidate, including hash collisions. Unkeyed operands fall
+//! back to pairwise evaluation. Neither path changes the projected terms.
 //!
-//! A residual `FILTER(?v = literal)` in a one- or two-pattern BGP can seed the indexes
-//! ([`try_literal_seed`]). Each candidate id binds the same variable in every
-//! pattern. The resulting bags are disjoint on that id, which is restored
-//! before the original FILTER runs. No literal is substituted in the algebra.
+//! Each component and join step is budgeted at its own width. A join charges
+//! candidate pairs cumulatively across filter batches, including rejected pairs
+//! and fallback comparisons. This can be stricter than the capped product,
+//! which checks each seed block separately, so a query that exceeds a cap here
+//! starts over with the product plan (`budget::keep_ordinary_plan`).
 //!
-//! ## Why an id-keyed join would be WRONG, and what is done instead
-//!
-//! SPARQL `=` is VALUE equality, not term identity: `"01"^^xsd:integer =
-//! "1.0"^^xsd:decimal` is TRUE with two different dictionary ids, comparing
-//! incompatible types is a TYPE ERROR (the row is eliminated), and high-precision
-//! `xsd:decimal`s that collapse to one `f64` must NOT be reported equal (the
-//! sq-lr2ii class). The pass is sound by a two-layer construction:
-//!
-//! 1. **No false negatives** — each row's join key ([`JKey`], via [`key_of`]) is
-//!    chosen so that whenever the engine's own evaluator ([`equal_expr`]) would
-//!    return TRUE for a pair, the two keys are EQUAL. Per term class:
-//!    IRIs / blank nodes / unknown-datatype / ill-formed literals can only be
-//!    `=`-TRUE via term identity → keyed by dictionary id. Keyable numeric
-//!    operands use the same rounded image, even for decimals excluded from
-//!    the comparison cache. We key on canonicalised `f64` bits (`-0.0` folded into
-//!    `+0.0`); `xsd:string` by string value; language-tagged literals by
-//!    (lowercased tag, value); well-formed `xsd:boolean` by parsed value. Rows
-//!    with no provable key — local-vocab ids, RDF 1.2 triple terms,
-//!    value-comparable temporals (`xsd:dateTime`/`dateTimeStamp`/`date`, where
-//!    different lexicals can denote one instant), floats, NaN, invalid numeric
-//!    lexicals and values beyond arithmetic capacity — fall into a [`JKey::Hard`]
-//!    class that is paired by running the EXACT evaluator (`equal_expr`) against
-//!    every row of the other side: exactly today's semantics for those rows.
-//! 2. **False positives are rechecked** — the pass NEVER consumes the FILTER: the
-//!    original filter expressions (including the equality) are re-applied verbatim
-//!    over the joined rows, so a key collision (e.g. two distinct high-precision
-//!    decimals sharing an `f64`) is eliminated by the same `equal_expr` /
-//!    `cmp_decimal_str` exact recheck that runs today — the sq-lr2ii decline
-//!    machinery is inherited, not re-implemented.
-//!
-//! The candidate pair set is therefore a duplicate-free superset of the surviving
-//! pairs and a subset of the full product, and the verbatim residual FILTER pass
-//! reduces it to exactly today's multiset. (Row ORDER may differ from the
-//! product-order path, as with any join reorder; SPARQL solution sequences are
-//! unordered until `ORDER BY`.)
-//!
-//! ## Component join eligibility (everything else declines to the existing path)
-//!
-//! * The group is conjunctive (`is_conjunctive`) with ≥ 2 patterns and no RDF 1.2
-//!   quoted-triple patterns.
-//! * Every group FILTER is a TOTAL expression ([`expr_total`]): built only from
-//!   variables/constants, the logical + comparison + arithmetic operators, `IN`,
-//!   `IF`, `COALESCE`, `BOUND` and `sameTerm` — no function calls (`RAND`/`UUID`/
-//!   `BNODE` are row-nondeterministic, custom functions and `EXISTS` can raise
-//!   evaluation errors). Totality means a filter can neither hard-error nor
-//!   observe evaluation order, which is what makes splitting the filter list
-//!   across components (and re-ordering it around the join) result-invariant.
-//! * At least one filter has a TOP-LEVEL conjunct `?a = ?b` (possibly inside a
-//!   conjunction) whose variables are pattern variables of two DIFFERENT
-//!   connected components. Top-level-conjunct position matters: a surviving row
-//!   needs that conjunct to be TRUE (false and type-error both eliminate), which
-//!   is exactly join semantics. An equality under `||` / `!` / `IF` is never used
-//!   as a key.
-//! * Any row or byte cap can be retried with the verbatim plan
-//!   (`budget::keep_ordinary_plan()`): those debits are plan-shaped, so
-//!   exceeding a cap here must not decide the query. The join charges its
-//!   inputs and output like any other. A deadline or cancellation flag alone
-//!   does not depend on the plan, and the join loops poll it. Strict numeric
-//!   capacity and a temporal year range decline. With the `zk` feature, an armed proof trace
-//!   also declines (the recorded FILTER obligation set must cover the full
-//!   product-side operand stream, exactly as `columnar_filter` I2 declines).
-//!
-//! Filters whose variables all live inside ONE component are pushed into that
-//! component's evaluation (`eval_flat_conjunctive`, so sargable pushdown still
-//! applies); every other filter — including the join equalities — stays residual
-//! and runs verbatim after the joins.
+//! For ASK or LIMIT a trial join can read just the leading blocks. If too few
+//! rows survive, discard that result and join the full inputs from the start.
+//! Literal seeding is separate. It restores each stored id before filtering.
 
 use super::*;
+use rustc_hash::FxBuildHasher;
 use std::cell::Cell;
+use std::hash::BuildHasher;
+use std::rc::Rc;
 
 thread_local! {
     /// Test-only kill switch: `true` forces both optimizations to decline, so
@@ -105,6 +44,7 @@ thread_local! {
     static PROBE_BATCHES: Cell<usize> = const { Cell::new(0) };
     static PROBE_EDGES: Cell<usize> = const { Cell::new(0) };
     static PEAK_ROWS: Cell<usize> = const { Cell::new(0) };
+    static PUSHED: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -136,6 +76,7 @@ fn fired() -> u64 {
 }
 
 /// All plans can change the row stream seen by a filter, budget or proof trace.
+/// Each caller asks for the working-set policy once it has a plan.
 pub(super) fn eligible(patterns: &[TriplePattern], filters: &[Expression]) -> bool {
     !DISABLED.with(Cell::get)
         && filter_reordering_allowed()
@@ -369,14 +310,11 @@ pub(super) fn try_ask(
             budget::check(0)?;
         }
     }
-    let bindings = execute_component_join(graph, local, plan, true)?;
+    let bindings = execute_component_join(graph, local, plan, 1, true)?;
     Ok(Some(!bindings.rows.is_empty()))
 }
 
-/// The value-join attempt over a flattened conjunctive group. `Ok(None)` = declined
-/// (the caller runs the verbatim path); `Ok(Some(b))` = the complete, filtered result
-/// of the group (residual filters already applied). See the module docs for the
-/// eligibility conditions and the soundness argument.
+/// Evaluate a complete group, including its residual filters, or decline.
 pub(super) fn try_eq_component_join(
     graph: &Graph,
     local: &mut LocalVocab,
@@ -386,107 +324,305 @@ pub(super) fn try_eq_component_join(
     let Some(plan) = component_join_plan(patterns, filters) else {
         return Ok(None);
     };
-    execute_component_join(graph, local, plan, false).map(Some)
+    execute_component_join(graph, local, plan, usize::MAX, false).map(Some)
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct JoinTrace {
+    pub(crate) leading: bool,
+    pub(crate) stopped: bool,
+}
+
+// Keep the cap flags aligned with trace nodes, including after a failed query.
+thread_local! {
+    static JOIN_TRACE: std::cell::RefCell<Vec<JoinTrace>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(super) fn trace_enter(idx: usize) {
+    JOIN_TRACE.with_borrow_mut(|joins| {
+        joins.truncate(idx);
+        joins.push(JoinTrace::default());
+    });
+}
+
+pub(crate) fn join_trace(idx: usize) -> JoinTrace {
+    JOIN_TRACE.with_borrow(|joins| joins[idx])
+}
+
+/// The same join under the contract of `try_capped`: the rows are a sub-multiset
+/// of the full result, and fewer than `cap` of them are the complete result.
+pub(super) fn try_capped_component_join(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    group: &GraphPattern,
+    patterns: &[TriplePattern],
+    filters: &[Expression],
+    cap: usize,
+) -> Result<Option<Bindings>, String> {
+    let Some(plan) = component_join_plan(patterns, filters) else {
+        return Ok(None);
+    };
+    eval_operator(graph, group, &[], || {
+        let rows = if cap == 0 {
+            Bindings::unsorted(collect_vars(patterns), vec![])
+        } else {
+            execute_component_join(graph, local, plan, cap, false)?
+        };
+        if trace::enabled() && rows.rows.len() >= cap {
+            JOIN_TRACE.with_borrow_mut(|joins| joins.last_mut().unwrap().stopped = true);
+        }
+        Ok(rows)
+    })
+    .map(Some)
+}
+
+impl ComponentJoin {
+    fn prepare(&self, graph: &Graph) -> Result<Vec<Vec<Prepared>>, String> {
+        self.components
+            .iter()
+            .map(|c| prepare_bgp(graph, &c.patterns))
+            .collect()
+    }
+
+    pub(crate) fn describe_cap(
+        &self,
+        graph: &Graph,
+        cap: Option<usize>,
+        label: &mut String,
+    ) -> Result<(), String> {
+        use std::fmt::Write;
+        if let Some(cap) = cap {
+            let prepared = self.prepare(graph)?;
+            let unit = if cap == 1 { "row" } else { "rows" };
+            let _ = write!(label, " (stops at {cap} {unit})");
+            if !prepared.iter().flatten().any(|p| p.unsatisfiable)
+                && self
+                    .components
+                    .iter()
+                    .zip(&prepared)
+                    .any(|(c, p)| uses_leading_block(c, p, cap))
+            {
+                label.push_str(" (joins leading blocks first)");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn uses_leading_block(component: &Component, prepared: &[Prepared], cap: usize) -> bool {
+    (1..=CAPPED_SEED_BLOCK).contains(&cap)
+        && prepared[goo_seed(prepared)].est > CAPPED_SEED_BLOCK
+        && bgp_uses_binary(&component.patterns)
+}
+
+/// Only the final join can stop at the cap. ASK can also use one checked pair of ids.
 fn execute_component_join(
     graph: &Graph,
     local: &mut LocalVocab,
     plan: ComponentJoin,
+    cap: usize,
     ask: bool,
 ) -> Result<Bindings, String> {
+    record_probe();
+    let components = &plan.components;
+    let empty = || {
+        let vars = components
+            .iter()
+            .flat_map(|c| collect_vars(&c.patterns))
+            .collect();
+        Ok(Bindings::unsorted(vars, vec![]))
+    };
+    let prepared = plan.prepare(graph)?;
+    if prepared.iter().flatten().any(|p| p.unsatisfiable) {
+        return empty();
+    }
+
+    // Smallest first, like the greedy plan, so an empty component spares the rest.
+    let est = |i: usize| prepared[i][goo_seed(&prepared[i])].est;
+    let mut order: Vec<usize> = (0..components.len()).collect();
+    order.sort_by_key(|&i| est(i));
+    let mut parts: Vec<Option<Rc<Bindings>>> = vec![None; components.len()];
+    for sampling in [true, false] {
+        for &i in &order {
+            if parts[i].is_some()
+                || (sampling && uses_leading_block(&components[i], &prepared[i], cap))
+            {
+                continue;
+            }
+            let Component { patterns, filters } = &components[i];
+            let rows = eval_flat_conjunctive(graph, local, patterns, filters.clone(), None)?;
+            budget::check_with_width(rows.rows.len(), rows.vars.len())?;
+            if rows.rows.is_empty() {
+                return empty();
+            }
+            parts[i] = Some(Rc::new(rows));
+        }
+        if parts.iter().all(Option::is_some) {
+            break;
+        }
+        let mut blocks = Vec::with_capacity(parts.len());
+        for (i, part) in parts.iter().enumerate() {
+            blocks.push(match part {
+                Some(rows) => rows.clone(),
+                None => Rc::new(leading_block(graph, local, &components[i], &prepared[i])?),
+            });
+        }
+        if blocks.iter().all(|b| !b.rows.is_empty()) {
+            if trace::enabled() {
+                JOIN_TRACE.with_borrow_mut(|joins| joins.last_mut().unwrap().leading = true);
+            }
+            let found = join_components(graph, local, &plan, blocks, cap, ask, true)?;
+            if found.rows.len() >= cap {
+                return Ok(found);
+            }
+        }
+    }
+    join_components(
+        graph,
+        local,
+        &plan,
+        parts.into_iter().flatten().collect(),
+        cap,
+        ask,
+        false,
+    )
+}
+
+/// The solutions of one component from the first block of its seed scan.
+fn leading_block(
+    graph: &Graph,
+    local: &LocalVocab,
+    component: &Component,
+    prepared: &[Prepared],
+) -> Result<Bindings, String> {
+    let (mut scans, residual) = split_sargable(graph, &component.patterns, &component.filters);
+    let mut patterns = component.patterns.clone();
+    let i = goo_seed(prepared);
+    let filter = scans[i];
+    // Joined blocks can issue index probes for every seed row.
+    let block = if patterns.len() == 1 {
+        CAPPED_SEED_BLOCK
+    } else {
+        ASK_PROBE_LIMIT
+    };
+    let mut rows = scan_to_bindings(
+        graph,
+        &prepared[i].id_pat,
+        &prepared[i].pos_vars,
+        goo_seed_sort(prepared, i, filter.map(|(c, _)| c)),
+        filter,
+        Some(block),
+        #[cfg(feature = "semijoin-bitmap")]
+        None,
+    );
+    patterns.remove(i);
+    scans.remove(i);
+    if !patterns.is_empty() {
+        rows = eval_flat_binary::<true>(graph, &patterns, &scans, &[], None, Some(rows))?
+            .unwrap_or_else(|| Bindings::unsorted(collect_vars(&component.patterns), vec![]));
+    }
+    for f in &residual {
+        apply_filter(graph, local, &mut rows, f)?;
+    }
+    budget::check_with_width(rows.rows.len(), rows.vars.len())?;
+    Ok(rows)
+}
+
+/// Merges the relations along the equality edges, then multiplies any left over.
+/// An edge inside one merged relation is only rechecked by the residual filters,
+/// which run on the output of the last step. `cap` also applies to that step.
+/// A `trial` that reaches a row or byte limit returns the rows found so far.
+fn join_components(
+    graph: &Graph,
+    local: &LocalVocab,
+    plan: &ComponentJoin,
+    parts: Vec<Rc<Bindings>>,
+    cap: usize,
+    ask: bool,
+    trial: bool,
+) -> Result<Bindings, String> {
     let ComponentJoin {
-        components,
         residual,
         var_comp,
         edges,
+        ..
     } = plan;
-    record_probe();
-
-    let n_comps = components.len();
-    let mut clusters: Vec<Option<Bindings>> = Vec::with_capacity(n_comps);
-    for component in components {
-        let b = eval_flat_conjunctive(
-            graph,
-            local,
-            &component.patterns,
-            component.filters,
-            None,
-        )?;
-        budget::check_with_width(b.rows.len(), b.vars.len())?;
-        clusters.push(Some(b));
-    }
-
-    // Merge clusters along the equality edges (each merge is one value join). An
-    // edge whose endpoints already share a cluster stays a residual recheck only.
-    let mut cluster_of_comp: Vec<usize> = (0..n_comps).collect();
+    let mut relation_of: Vec<usize> = (0..parts.len()).collect();
+    let mut relations: Vec<_> = parts.into_iter().map(Some).collect();
+    let mut steps = relations.len() - 1;
     loop {
-        let mut merged = false;
-        for (a, b) in &edges {
-            let ca = cluster_of_comp[var_comp[a]];
-            let cb = cluster_of_comp[var_comp[b]];
-            if ca == cb {
-                continue;
-            }
-            let left = clusters[ca].take().expect("live cluster");
-            let right = clusters[cb].take().expect("live cluster");
-            if ask {
-                // A matching ID is only a candidate (e.g. NaN). On a
-                // miss reuse both relations in the ordinary value join.
-                if let (Some(lc), Some(rc)) = (left.col(a), right.col(b)) {
-                    let sample: FxHashSet<_> = left
-                        .rows
+        // Smallest inputs first, so the order of the filters cannot decide
+        // whether an intermediate result fits the budget.
+        let size = |v| relations[relation_of[var_comp[v]]].as_ref().map_or(0, |r| r.rows.len());
+        let edge = edges
+            .iter()
+            .filter(|(a, b)| relation_of[var_comp[a]] != relation_of[var_comp[b]])
+            .min_by_key(|(a, b)| size(a).saturating_mul(size(b)));
+        let (l, r) = match edge {
+            Some((a, b)) => (relation_of[var_comp[a]], relation_of[var_comp[b]]),
+            None => {
+                let l = relation_of[0];
+                (
+                    l,
+                    *relation_of
                         .iter()
-                        .take(CAPPED_SEED_BLOCK)
-                        .map(|row| row[lc])
-                        .collect();
-                    for (i, row) in right.rows.iter().enumerate() {
-                        if i.is_multiple_of(4096) {
-                            budget::check(0)?;
-                        }
-                        let id = row[rc];
-                        if sample.contains(&id) {
-                            if let Some(witness) =
-                                checked_endpoint(graph, local, a, b, id, &residual[0])?
-                            {
-                                #[cfg(test)]
-                                ASK_WITNESS.set(true);
-                                return Ok(witness);
-                            }
-                            break;
-                        }
+                        .find(|&&r| r != l)
+                        .expect("two relations"),
+                )
+            }
+        };
+        let mut left = relations[l].take().expect("live relation");
+        let mut right = relations[r].take().expect("live relation");
+        let mut on = edge.and_then(|(a, b)| Some((left.col(a)?, right.col(b)?)));
+        if let (true, Some((a, b)), Some((lc, rc))) = (ask, edge, on) {
+            // A matching ID is only a candidate (e.g. NaN). On a
+            // miss reuse both relations in the ordinary value join.
+            let sample: FxHashSet<_> = left
+                .rows
+                .iter()
+                .take(ASK_PROBE_LIMIT)
+                .map(|row| row[lc])
+                .collect();
+            budget::check(0)?;
+            for row in right.rows.iter().take(ASK_PROBE_LIMIT) {
+                let id = row[rc];
+                if sample.contains(&id) {
+                    if let Some(witness) = checked_endpoint(graph, local, a, b, id, &residual[0])? {
+                        #[cfg(test)]
+                        ASK_WITNESS.set(true);
+                        return Ok(witness);
                     }
+                    break;
                 }
             }
-            let joined = value_join(graph, local, left, a, right, b)?;
-            budget::check_with_width(joined.rows.len(), joined.vars.len())?;
-            clusters[ca] = Some(joined);
-            for c in cluster_of_comp.iter_mut() {
-                if *c == cb {
-                    *c = ca;
-                }
-            }
-            merged = true;
-            break;
         }
-        if !merged {
-            break;
+        // Index the smaller side. A capped join can then stop partway through the other.
+        if left.rows.len() < right.rows.len() {
+            std::mem::swap(&mut left, &mut right);
+            on = on.map(|(lc, rc)| (rc, lc));
+        }
+        steps -= 1;
+        let vars = left.vars.iter().chain(&right.vars).cloned().collect();
+        let (filters, cap) = if steps == 0 {
+            (&residual[..], cap)
+        } else {
+            (&[][..], usize::MAX)
+        };
+        let mut out = JoinOutput::new(graph, local, vars, filters, cap);
+        out.trial = trial;
+        match on {
+            Some(on) => value_join(&left, &right, on, &mut out)?,
+            None => product(&left, &right, &mut out)?,
+        }
+        let joined = out.finish()?;
+        if steps == 0 {
+            return Ok(joined);
+        }
+        relations[l] = Some(Rc::new(joined));
+        for c in relation_of.iter_mut().filter(|c| **c == r) {
+            *c = l;
         }
     }
-
-    // Any clusters still unconnected cross-product exactly as today (join of
-    // variable-disjoint relations), then the residual filters run verbatim — the
-    // join equalities among them are the exact recheck that kills key collisions.
-    let mut live = clusters.into_iter().flatten();
-    let mut b = live.next().expect("at least one cluster");
-    for next in live {
-        b = join_bindings(b, next);
-        budget::check_with_width(b.rows.len(), b.vars.len())?;
-    }
-    for f in &residual {
-        apply_filter(graph, local, &mut b, f)?;
-    }
-    Ok(b)
 }
 
 /// TOTAL filter expressions: evaluation can neither return a hard `Err` nor observe
@@ -581,69 +717,60 @@ fn expr_vars(e: &Expression, out: &mut FxHashSet<Variable>) {
     }
 }
 
-/// A row's join key. The load-bearing property (module docs): whenever the engine's
-/// evaluator would return TRUE for `=` on a pair of bound terms, their keys are
-/// EQUAL — so keyed hashing never loses a pair, and the residual FILTER recheck
-/// removes any collision the coarser key admits.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+/// Hash hits are candidates. The residual filters always decide equality.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum JKey {
-    /// No provable key: pair via the exact evaluator against every opposite row.
     Hard,
-    /// Term identity is the only TRUE route (IRI, blank node, unknown/ill-formed
-    /// literal classes): the dictionary id.
+    NaN,
     Term(Id),
-    /// Canonicalised floating image for candidate selection. The residual
-    /// FILTER rechecks numeric equality, including decimal collisions.
     Num(u64),
-    /// `xsd:string` (plain literals included — RDF 1.1 gives them this datatype):
-    /// the string VALUE, robust to any dictionary-level spelling split.
-    Str(String),
-    /// Language-tagged literal: (lowercased tag, value) — tags compare
-    /// case-insensitively.
-    LangLit(String, String),
-    /// Well-formed `xsd:boolean` VALUE (`"1"` and `"true"` are `=`-equal).
+    Float(u32),
+    Temporal(u64),
+    LangLit(u64),
+    Triple(Id, Id),
     Bool(bool),
 }
 
-/// `is_numeric_dt` by datatype-IRI string (the dict's `term_parts` hands out the
-/// datatype without materialising a `Literal`): the numeric-datatype family whose
-/// `=` is decided by VALUE, exactly the set `lit_kind` sends to `Num::of_literal`.
-fn is_numeric_datatype(dt: &str) -> bool {
-    sparq_core::is_integer_datatype(dt)
-        || dt == xsd::DECIMAL.as_str()
-        || dt == xsd::DOUBLE.as_str()
-        || dt == xsd::FLOAT.as_str()
-}
-
-/// Classifies one bound id into its [`JKey`]. Mirrors the evaluator's dispatch
-/// order in `equal_expr`: the numeric-cache route first (`eval_numeric` reads the
-/// same cache), then the temporal cache (value-comparable ⇒ `Hard`), then the term
-/// classes. Local-vocab ids (query-computed terms) are `Hard` — the local vocab is
-/// not consulted here, and BGP rows never contain them anyway.
 fn key_of(graph: &Graph, id: Id) -> JKey {
     if id == NO_ID || is_local(id) {
         return JKey::Hard;
     }
     if let Some(v) = graph.numeric_value(id) {
-        // An `xsd:float` is `=`-equal to every integer/decimal that ROUNDS to it in the float
-        // tier (`"0.1"^^xsd:float = 0.1`), whose cached f64 differs from the float's, so no
-        // f64-bits key covers it: pair it through the exact evaluator.
         if !dict::is_inline(id)
             && matches!(graph.dict().term_parts(id), dict::TermParts::Lit { datatype, .. } if datatype == xsd::FLOAT.as_str())
         {
-            return JKey::Hard;
+            return float_key(v as f32);
         }
         return numeric_key(v);
     }
-    if graph.temporal_value(id).is_some() {
-        return JKey::Hard;
-    }
-    // Inline-integer ids never reach here (`numeric_value` is total for them).
     match graph.dict().term_parts(id) {
         dict::TermParts::Iri { .. } | dict::TermParts::Blank(_) => JKey::Term(id),
-        dict::TermParts::Triple(_) => JKey::Hard,
-        dict::TermParts::Lit { value, datatype, lang } => {
-            literal_key(id, value, datatype, lang.map(|tag| dict::split_lang_dir(tag).0))
+        // Triple objects compare by value, subjects and predicates by identity.
+        dict::TermParts::Triple([s, p, _]) => JKey::Triple(s, p),
+        dict::TermParts::Lit {
+            value,
+            datatype,
+            lang,
+        } => {
+            if lang.is_none() && is_nan_lexical(value, datatype) {
+                return JKey::NaN;
+            }
+            if datatype == xsd::DATE.as_str()
+                || datatype == xsd::DATE_TIME.as_str()
+                || datatype == xsd::DATE_TIME_STAMP.as_str()
+            {
+                return graph.exact_temporal_value(id).map_or(JKey::Hard, |t| {
+                    JKey::Temporal(
+                        FxBuildHasher.hash_one((t.kind as u8, t.timeline.equality_key())),
+                    )
+                });
+            }
+            literal_key(
+                id,
+                value,
+                datatype,
+                lang.map(|tag| dict::split_lang_dir(tag).0),
+            )
         }
     }
 }
@@ -652,14 +779,34 @@ fn numeric_key(value: f64) -> JKey {
     JKey::Num(if value == 0.0 { 0 } else { value.to_bits() })
 }
 
-/// Shared by stored and constant literals after numeric and temporal handling.
-/// The evaluator compares the language tag independently of the base direction.
+fn float_key(value: f32) -> JKey {
+    JKey::Float(if value == 0.0 { 0 } else { value.to_bits() })
+}
+
+/// Only needed when the other operand is an xs:float. Promote exact values
+/// directly from the lexical to avoid rounding twice at an f32 midpoint.
+fn promoted_key(graph: &Graph, id: Id, bits: u64) -> Option<JKey> {
+    let v = f64::from_bits(bits);
+    let narrow = v as f32;
+    if dict::is_inline(id) || f64::from(narrow) == v {
+        return Some(float_key(narrow));
+    }
+    let dict::TermParts::Lit {
+        value, datatype, ..
+    } = graph.dict().term_parts(id)
+    else {
+        return None;
+    };
+    // A double compares with the widened float. No float widens to this value.
+    if datatype == xsd::DOUBLE.as_str() {
+        return None;
+    }
+    value.parse().ok().map(float_key)
+}
+
 fn literal_key(id: Id, value: &str, datatype: &str, lang: Option<&str>) -> JKey {
     if let Some(tag) = lang {
-        return JKey::LangLit(tag.to_ascii_lowercase(), value.to_string());
-    }
-    if datatype == xsd::STRING.as_str() {
-        return JKey::Str(value.to_string());
+        return JKey::LangLit(FxBuildHasher.hash_one((tag.to_ascii_lowercase(), value)));
     }
     if datatype == xsd::BOOLEAN.as_str() {
         return match value {
@@ -668,18 +815,18 @@ fn literal_key(id: Id, value: &str, datatype: &str, lang: Option<&str>) -> JKey 
             _ => JKey::Term(id),
         };
     }
-    // A rounded decimal can still select a superset of candidates. This path
-    // serves both stored values and constants, and never decides equality.
-    if datatype == xsd::DECIMAL.as_str() {
-        if let Some(image) = sparq_core::numeric_literal_f64(value, datatype) {
-            return numeric_key(image);
-        }
+    if datatype == xsd::STRING.as_str() {
+        return JKey::Term(id);
     }
-    // Leave invalid lexicals, NaN and values beyond capacity to the evaluator.
-    if is_numeric_datatype(datatype) {
+    if datatype == xsd::DECIMAL.as_str() {
+        return sparq_core::numeric_literal_f64(value, datatype).map_or(JKey::Hard, numeric_key);
+    }
+    if datatype == xsd::FLOAT.as_str()
+        || datatype == xsd::DOUBLE.as_str()
+        || sparq_core::is_integer_datatype(datatype)
+    {
         return JKey::Hard;
     }
-    // Only term identity can make the remaining datatypes compare equal.
     JKey::Term(id)
 }
 
@@ -793,9 +940,11 @@ pub(crate) fn literal_seed_plan<'a>(
         .dict()
         .lookup_lit(lit.value(), dt.as_str(), lit.language());
     match constant_key(id, lit) {
-        JKey::Hard => return Ok(None),
+        JKey::Hard | JKey::NaN | JKey::Temporal(_) | JKey::Float(_) | JKey::Triple(..) => {
+            return Ok(None);
+        }
         // Plain and explicit xsd:string share a dictionary representation.
-        JKey::Term(_) | JKey::Str(_) => plan.ids.push(id),
+        JKey::Term(_) => plan.ids.push(id),
         JKey::Bool(b) => {
             for value in if b { ["true", "1"] } else { ["false", "0"] } {
                 plan.ids
@@ -840,7 +989,7 @@ pub(super) fn try_literal_seed(
         let mut groups = GroupStream::new(graph, anchor, 2);
         while let Some((id, _)) = groups.next() {
             let candidate = key_of(graph, id);
-            if candidate == *key || candidate == JKey::Hard {
+            if candidate == *key || matches!(candidate, JKey::Hard | JKey::Float(_)) {
                 // Bound repeated probes without truncating a value bucket.
                 if plan.ids.len() == plan.ids.inline_size() {
                     return Ok(None);
@@ -894,117 +1043,287 @@ pub(super) fn try_literal_seed(
     Ok(Some(result.unwrap_or_else(empty)))
 }
 
-/// Hash-joins two variable-disjoint relations on `left.?lv = right.?rv` under SPARQL
-/// VALUE-equality semantics: keyable rows go through an id-free [`JKey`] hash table;
-/// [`JKey::Hard`] rows are paired by the exact evaluator against every opposite row
-/// (today's semantics for exactly those rows). Emits `left ++ right` rows; the
-/// caller's residual FILTER pass performs the exact recheck on every emitted pair.
-fn value_join(
-    graph: &Graph,
-    local: &LocalVocab,
-    left: Bindings,
-    lv: &Variable,
-    right: Bindings,
-    rv: &Variable,
-) -> Result<Bindings, String> {
-    let (Some(lc), Some(rc)) = (left.col(lv), right.col(rv)) else {
-        // Defensive: an edge variable missing from its relation (cannot happen for
-        // BGP-derived bindings) — fall back to the generic join (cross product).
-        return Ok(join_bindings(left, right));
-    };
-    // Rows only hold ids. A key, its table entry and any text of its own are
-    // extra memory that the cross product does without.
-    let mut scratch_bytes = 0usize;
-    let mut keys_of = |rows: &[Row], col: usize| -> Result<Vec<JKey>, String> {
-        let mut keys = Vec::with_capacity(budget::cap_alloc(rows.len()));
-        for (i, row) in rows.iter().enumerate() {
-            let key = key_of(graph, row[col]);
-            scratch_bytes += size_of::<JKey>()
-                + size_of::<(&JKey, Vec<u32>)>()
-                + match &key {
-                    JKey::Str(value) => value.len(),
-                    JKey::LangLit(tag, value) => tag.len() + value.len(),
-                    _ => 0,
-                };
-            keys.push(key);
-            if (i + 1).is_multiple_of(4096) || i + 1 == rows.len() {
-                budget::charge_scratch(scratch_bytes);
-                budget::check(0)?;
-            }
-        }
-        Ok(keys)
-    };
-    let lkeys = keys_of(&left.rows, lc)?;
-    let rkeys = keys_of(&right.rows, rc)?;
+/// Output of one join. Charges every candidate row to the budget at the width of
+/// the output, before the filters can discard it.
+struct JoinOutput<'a> {
+    graph: &'a Graph,
+    local: &'a LocalVocab<'a>,
+    filters: &'a [Expression],
+    cap: usize,
+    /// Filter this many candidates at once. Only a capped join filters before the end.
+    batch: usize,
+    pending: Bindings,
+    kept: Vec<Row>,
+    /// Pairs taken from the table or the product, or compared by the evaluator.
+    /// Each stands for a row of the product, and every output row is one of them,
+    /// so charging them all bounds the work as well as the output.
+    pairs: usize,
+    limited: bool,
+    /// Stop at a row or byte limit instead of failing.
+    trial: bool,
+    polls: usize,
+}
 
-    let mut out_vars = left.vars.clone();
-    out_vars.extend(right.vars.iter().cloned());
-    let mut rows: Vec<Row> = Vec::new();
-    // Charges the output while it grows.
-    let emit = |rows: &mut Vec<Row>, l: &Row, r: &Row| -> Result<(), String> {
-        let mut row = l.clone();
-        row.extend_from_slice(r);
-        rows.push(row);
-        if rows.len().is_multiple_of(4096) {
-            budget::check_with_width(rows.len(), out_vars.len())?;
+impl<'a> JoinOutput<'a> {
+    fn new(
+        graph: &'a Graph,
+        local: &'a LocalVocab<'a>,
+        vars: Vec<Variable>,
+        filters: &'a [Expression],
+        cap: usize,
+    ) -> Self {
+        Self {
+            graph,
+            local,
+            filters,
+            cap,
+            batch: if cap == usize::MAX {
+                cap
+            } else {
+                cap.min(CAPPED_SEED_BLOCK)
+            },
+            pending: Bindings::unsorted(vars, vec![]),
+            kept: vec![],
+            pairs: 0,
+            limited: budget::working_set_limited(),
+            trial: false,
+            polls: 0,
+        }
+    }
+
+    fn charge(&self) -> Result<(), String> {
+        budget::check_with_width(self.pairs, self.pending.vars.len())
+    }
+
+    #[inline]
+    fn poll(&mut self) -> Result<(), String> {
+        self.polls += 1;
+        if self.polls.is_multiple_of(4096) {
+            self.charge()?;
         }
         Ok(())
-    };
-
-    // Keyed rows: build on the right, probe with the left.
-    let mut table: FxHashMap<&JKey, Vec<u32>> = FxHashMap::default();
-    for (ri, k) in rkeys.iter().enumerate() {
-        if !matches!(k, JKey::Hard) {
-            table.entry(k).or_default().push(ri as u32);
-        }
-    }
-    for (li, lk) in lkeys.iter().enumerate() {
-        if matches!(lk, JKey::Hard) {
-            continue;
-        }
-        if let Some(idx) = table.get(lk) {
-            for &ri in idx {
-                emit(&mut rows, &left.rows[li], &right.rows[ri as usize])?;
-            }
-        }
     }
 
-    // Hard rows: exact evaluator against every opposite row. The three loops
-    // partition the product — keyed×keyed above, hard-left×all, keyed-left×hard-right
-    // — so no pair is emitted twice.
-    let scratch = Bindings::unsorted(vec![lv.clone(), rv.clone()], Vec::new());
-    let (ea, eb) = (Expression::Variable(lv.clone()), Expression::Variable(rv.clone()));
-    let pair_true = |ida: Id, idb: Id| -> Result<bool, String> {
-        Ok(effective_boolean(&equal_expr(graph, local, &scratch, &[ida, idb], &ea, &eb)?, local.ebv_semantics))
-    };
-    for (li, lk) in lkeys.iter().enumerate() {
-        if !matches!(lk, JKey::Hard) {
-            continue;
-        }
-        budget::check(0)?;
-        let ida = left.rows[li][lc];
-        for (ri, rrow) in right.rows.iter().enumerate() {
-            if pair_true(ida, rrow[rc])? {
-                emit(&mut rows, &left.rows[li], &right.rows[ri])?;
+    /// Finish a short batch before a further pair would exceed either limit.
+    #[inline]
+    fn next_pair(&mut self) -> Result<bool, String> {
+        let next = self.pairs.saturating_add(1);
+        if self.limited && !budget::fits(next, self.pending.vars.len()) {
+            if self.trial
+                || (self.cap != usize::MAX && !self.pending.rows.is_empty() && self.flush()?)
+            {
+                return Ok(false);
             }
+            budget::check_with_width(next, self.pending.vars.len())?;
         }
+        self.pairs = next;
+        self.poll()?;
+        Ok(true)
     }
-    for (ri, rk) in rkeys.iter().enumerate() {
-        if !matches!(rk, JKey::Hard) {
-            continue;
+
+    /// Adds a pair that is already counted. `true` once the cap is reached.
+    #[inline]
+    fn push(&mut self, left: &Row, right: &Row) -> Result<bool, String> {
+        #[cfg(test)]
+        PUSHED.set(PUSHED.get() + 1);
+        let mut row = left.clone();
+        row.extend_from_slice(right);
+        self.pending.rows.push(row);
+        if self.pending.rows.len() < self.batch {
+            return Ok(false);
         }
+        self.flush()
+    }
+
+    fn flush(&mut self) -> Result<bool, String> {
+        self.charge()?;
+        for f in self.filters {
+            if self.pending.rows.is_empty() {
+                break;
+            }
+            apply_filter(self.graph, self.local, &mut self.pending, f)?;
+        }
+        if self.kept.is_empty() {
+            std::mem::swap(&mut self.kept, &mut self.pending.rows);
+        } else {
+            self.kept.append(&mut self.pending.rows);
+        }
+        self.batch = self.batch.saturating_mul(2).min(CAPPED_SEED_BLOCK_2);
+        Ok(self.kept.len() >= self.cap)
+    }
+
+    fn finish(mut self) -> Result<Bindings, String> {
+        self.flush()?;
+        self.kept.truncate(self.cap);
+        self.pending.rows = self.kept;
+        Ok(self.pending)
+    }
+}
+
+/// Build in reverse so each chain visits duplicates in input order.
+struct JoinIndex {
+    buckets: FxHashMap<JKey, (usize, usize)>,
+    next: Vec<usize>,
+}
+
+impl JoinIndex {
+    /// Memory per row. The product plan has no index, so this counts towards the byte cap.
+    const ROW_BYTES: usize = size_of::<(JKey, (usize, usize))>() + size_of::<usize>();
+
+    /// `held` counts the indexes alive with this one. A trial fails here as well,
+    /// because the full join indexes at least as many rows.
+    fn new(len: usize, held: usize) -> Result<Self, String> {
+        budget::charge_scratch(len.saturating_mul(held * Self::ROW_BYTES));
         budget::check(0)?;
-        let idb = right.rows[ri][rc];
-        for (li, lk) in lkeys.iter().enumerate() {
-            if matches!(lk, JKey::Hard) {
+        Ok(Self {
+            buckets: FxHashMap::with_capacity_and_hasher(len, FxBuildHasher),
+            next: vec![usize::MAX; len],
+        })
+    }
+
+    fn promoted(right: &Bindings, rc: usize, out: &mut JoinOutput) -> Result<Self, String> {
+        let mut index = Self::new(right.rows.len(), 2)?;
+        for (ri, row) in right.rows.iter().enumerate().rev() {
+            out.poll()?;
+            let JKey::Num(bits) = key_of(out.graph, row[rc]) else {
                 continue;
+            };
+            if let Some(k) = promoted_key(out.graph, row[rc], bits) {
+                index.insert(k, ri);
             }
-            if pair_true(left.rows[li][lc], idb)? {
-                emit(&mut rows, &left.rows[li], &right.rows[ri])?;
+        }
+        Ok(index)
+    }
+
+    fn insert(&mut self, key: JKey, row: usize) {
+        let (first, len) = self.buckets.entry(key).or_insert((usize::MAX, 0));
+        self.next[row] = *first;
+        *first = row;
+        *len += 1;
+    }
+
+    fn get(&self, key: JKey) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(self.buckets.get(&key).map(|&(i, _)| i), |&i| {
+            (self.next[i] != usize::MAX).then_some(self.next[i])
+        })
+    }
+
+    /// When average bucket size suggests a full join may not fit, check
+    /// actual bucket hits before allocating rows. Only counted pairs can fail.
+    fn check_fanout(&self, left: &Bindings, lc: usize, out: &mut JoinOutput) -> Result<(), String> {
+        let width = out.pending.vars.len();
+        let product = left.rows.len().saturating_mul(self.next.len());
+        if self.buckets.is_empty() || budget::fits(product / self.buckets.len(), width) {
+            return Ok(());
+        }
+        let mut pairs = 0usize;
+        for row in &left.rows {
+            out.poll()?;
+            if let Some(&(_, n)) = self.buckets.get(&key_of(out.graph, row[lc])) {
+                pairs = pairs.saturating_add(n);
+                if !budget::fits(pairs, width) {
+                    return budget::check_with_width(pairs, width);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Join variable-disjoint relations on `left[lc] = right[rc]`.
+/// The residual FILTER rechecks every emitted pair.
+fn value_join(
+    left: &Bindings,
+    right: &Bindings,
+    (lc, rc): (usize, usize),
+    out: &mut JoinOutput,
+) -> Result<(), String> {
+    if left.rows.is_empty() || right.rows.is_empty() {
+        return Ok(());
+    }
+    let (graph, local) = (out.graph, out.local);
+    let mut table = JoinIndex::new(right.rows.len(), 1)?;
+    let mut hard = Vec::new();
+    let mut has_floats = false;
+    let mut has_numbers = false;
+    for (ri, row) in right.rows.iter().enumerate().rev() {
+        out.poll()?;
+        match key_of(graph, row[rc]) {
+            JKey::Hard => hard.push(ri),
+            JKey::NaN => continue,
+            key => {
+                has_floats |= matches!(key, JKey::Float(_));
+                has_numbers |= matches!(key, JKey::Num(_));
+                table.insert(key, ri);
             }
         }
     }
-    Ok(Bindings::unsorted(out_vars, rows))
+
+    if out.limited && !out.trial && out.cap == usize::MAX {
+        table.check_fanout(left, lc, out)?;
+    }
+    hard.reverse();
+    let scratch = Bindings::unsorted(
+        vec![left.vars[lc].clone(), right.vars[rc].clone()],
+        Vec::new(),
+    );
+    let [ea, eb] = [0, 1].map(|i| Expression::Variable(scratch.vars[i].clone()));
+    let pair_true = |ida: Id, idb: Id| -> Result<bool, String> {
+        let value = equal_expr(graph, local, &scratch, &[ida, idb], &ea, &eb)?;
+        Ok(effective_boolean(&value, local.ebv_semantics))
+    };
+    let mut promoted = None;
+    for lrow in &left.rows {
+        out.poll()?;
+        let key = key_of(graph, lrow[lc]);
+        if key == JKey::NaN {
+            continue;
+        }
+        // Mixed float pairs use a separate lookup, disjoint from same-tier hits.
+        let extra = match key {
+            JKey::Num(bits) if has_floats => {
+                promoted_key(graph, lrow[lc], bits).map(|k| table.get(k))
+            }
+            JKey::Float(_) if has_numbers => {
+                if promoted.is_none() {
+                    promoted = Some(JoinIndex::promoted(right, rc, out)?);
+                }
+                promoted.as_ref().map(|index| index.get(key))
+            }
+            _ => None,
+        };
+        for ri in table.get(key).chain(extra.into_iter().flatten()) {
+            if !out.next_pair()? || out.push(lrow, &right.rows[ri])? {
+                return Ok(());
+            }
+        }
+        // A hard left row checks all right rows. Other rows check only hard ones.
+        let all = key == JKey::Hard;
+        let n = if all { right.rows.len() } else { hard.len() };
+        for ri in (0..n).map(|i| if all { i } else { hard[i] }) {
+            let rrow = &right.rows[ri];
+            if !out.next_pair()? || (pair_true(lrow[lc], rrow[rc])? && out.push(lrow, rrow)?) {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The cross product, as in `cross_product` but charged and capped.
+fn product(left: &Bindings, right: &Bindings, out: &mut JoinOutput) -> Result<(), String> {
+    if out.cap == usize::MAX {
+        let rows = left.rows.len().saturating_mul(right.rows.len());
+        out.pending.rows.reserve(budget::cap_alloc(rows));
+    }
+    for lrow in &left.rows {
+        for rrow in &right.rows {
+            if !out.next_pair()? || out.push(lrow, rrow)? {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1023,7 +1342,10 @@ mod tests {
 
     /// Order-independent result bag: each row as sorted `var=term` cells, rows sorted.
     fn bag(g: &Graph, q: &str) -> Vec<Vec<String>> {
-        let r = query(g, q).unwrap();
+        result_bag(query(g, q).unwrap())
+    }
+
+    fn result_bag(r: crate::QueryResult) -> Vec<Vec<String>> {
         let mut bag: Vec<Vec<String>> = r
             .rows
             .iter()
@@ -1351,8 +1673,8 @@ mod tests {
             assert_eq!(
                 scans,
                 [
-                    [None, Some(iri_id(&g, "urn:status")), object],
                     [None, Some(iri_id(&g, "urn:user")), None],
+                    [None, Some(iri_id(&g, "urn:status")), object],
                 ]
             );
             assert!(assert_on_off_equal(&g, &q).is_empty());
@@ -1849,7 +2171,7 @@ mod tests {
         assert_eq!(on.len(), 2, "bag: {:?}", on);
     }
 
-    // ---- temporals are the Hard class: exact evaluator pairs them ----
+    // ---- temporal equality ----
     #[test]
     fn temporal_values_pair_exactly() {
         let g = load(concat!(
@@ -1988,22 +2310,721 @@ mod tests {
         assert_eq!(out.len(), 1, "bag: {:?}", out);
     }
 
+    /// `n` subjects with `:p` and `n` others with `:q`, valued by `left` and `right`.
+    fn two_sides(
+        n: usize,
+        left: impl Fn(usize) -> String,
+        right: impl Fn(usize) -> String,
+    ) -> Graph {
+        let mut ttl = PFX.to_owned();
+        for i in 0..n {
+            ttl.push_str(&format!(
+                "ex:l{i} ex:p {} . ex:r{i} ex:q {} .\n",
+                left(i),
+                right(i)
+            ));
+        }
+        Graph::load_str(&ttl, "turtle").unwrap()
+    }
+
+    const TWO_SIDES: &str = "?a ex:p ?x . ?b ex:q ?y FILTER(?x = ?y)";
+
+    fn rows_budget(rows: usize) -> QueryBudget {
+        QueryBudget {
+            max_rows: Some(rows),
+            ..Default::default()
+        }
+    }
+
+    fn bytes_budget(rows: usize, width: usize) -> QueryBudget {
+        QueryBudget {
+            max_bytes: Some(rows * width * budget::BYTES_PER_ID),
+            ..Default::default()
+        }
+    }
+
+    /// What one indexed row costs, in ids. It exceeds the width of these joins.
+    const INDEX_IDS: usize = JoinIndex::ROW_BYTES / budget::BYTES_PER_ID;
+
     #[test]
-    fn declines_for_the_ordinary_plan_under_a_cap() {
-        let g = load("<http://ex/a> <http://ex/p> \"v\" .\n<http://ex/b> <http://ex/q> \"v\" .\n");
-        let q = format!(
-            "{PFX} SELECT ?x ?y WHERE {{ <http://ex/a> ex:p ?x . <http://ex/b> ex:q ?y . FILTER(?x = ?y) }}"
-        );
-        for cap in [
-            QueryBudget { max_rows: Some(1_000_000), ..Default::default() },
-            QueryBudget { max_bytes: Some(1_000_000), ..Default::default() },
+    fn runs_under_a_working_set_budget_that_the_product_exceeds() {
+        for g in [
+            two_sides(100, |i| i.to_string(), |i| format!("{i}.0")),
+            // One large bucket has only one matching probe.
+            two_sides(100, |i| i.to_string(), |_| "1".into()),
         ] {
-            let run = || query_with_budget(&g, &q, &cap).unwrap().rows.len();
+            let q = format!("{PFX} SELECT * WHERE {{ {TWO_SIDES} }}");
+            for budget in [rows_budget(100), bytes_budget(100, INDEX_IDS)] {
+                let before = fired();
+                assert_eq!(query_with_budget(&g, &q, &budget).unwrap().rows.len(), 100);
+                assert!(fired() > before);
+                set_disabled(true);
+                let product = query_with_budget(&g, &q, &budget);
+                set_disabled(false);
+                assert!(product.is_err(), "the product must exceed {budget:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn budgets_stop_a_join_that_blows_up() {
+        // Every pair matches, or needs the evaluator and never matches.
+        let same = |_| "1".to_owned();
+        let time = |year: usize| move |_| format!("\"{year}-13-01\"^^xsd:date");
+        for g in [
+            two_sides(200, same, same),
+            two_sides(200, time(2001), time(2002)),
+        ] {
+            for body in [
+                TWO_SIDES,
+                "?a ex:p ?x . ?b ex:q ?y FILTER(?x = ?y && ?a = ?b)",
+            ] {
+                let q = format!("{PFX} SELECT * WHERE {{ {body} }}");
+                for (budget, cause) in [
+                    (rows_budget(39_999), "max-rows"),
+                    (bytes_budget(39_999, 4), "max-bytes"),
+                    (rows_budget(199), "max-rows"),
+                ] {
+                    let before = fired();
+                    PUSHED.set(0);
+                    let err = query_with_budget(&g, &q, &budget).unwrap_err();
+                    assert!(err.contains(cause), "{err}");
+                    assert!(fired() > before);
+                    assert_eq!(PUSHED.get(), 0, "refused before building rows");
+                }
+                assert!(query_with_budget(&g, &q, &rows_budget(40_000)).is_ok());
+            }
+        }
+    }
+
+    /// A cap filters in batches. The pairs that the filters discard must still count.
+    #[test]
+    fn budgets_stop_a_capped_join_that_discards_its_pairs() {
+        let same = |_| "1".to_owned();
+        let date = |_| "\"2001-13-01\"^^xsd:date".to_owned();
+        let no_pair = "?a ex:p ?x . ?b ex:q ?y FILTER(?x = ?y && ?a = ?b)";
+        // 200 joined rows times the 200 rows of a third component.
+        let no_triple = "?a ex:p ?x . ?b ex:q ?y . ?c ex:q ?z \
+             FILTER(?x = ?y) FILTER(?a = ?c || ?a = ?b)";
+        for (g, body) in [
+            (two_sides(200, same, same), no_pair),
+            (two_sides(200, date, date), no_pair),
+            (two_sides(200, |i| i.to_string(), |i| i.to_string()), no_triple),
+        ] {
+            for q in [
+                format!("ASK {{ {body} }}"),
+                format!("SELECT * WHERE {{ {body} }} LIMIT 1"),
+                format!("SELECT * WHERE {{ {{ {body} }} UNION {{ ?a ex:none ?z }} }} LIMIT 1"),
+                format!("SELECT * WHERE {{ {body} }}"),
+            ] {
+                let q = format!("{PFX} {q}");
+                let before = fired();
+                let err = query_with_budget(&g, &q, &rows_budget(39_999)).unwrap_err();
+                assert!(err.contains("max-rows"), "{err}: {q}");
+                // Each pair counts once, also when the evaluator accepts it.
+                let r = query_with_budget(&g, &q, &rows_budget(40_000)).unwrap();
+                assert!(r.rows.is_empty(), "{q}");
+                assert!(fired() > before, "{q}");
+            }
+        }
+    }
+
+    /// The product compares ids under `id-filter-fastpath`, see
+    /// `filtered_triple_terms_use_dictionary_identity`.
+    #[cfg(not(feature = "id-filter-fastpath"))]
+    #[test]
+    fn triple_terms_join_by_the_value_inside_them() {
+        let g = Graph::load_str(
+            &format!(
+                "{PFX} ex:a ex:p <<( ex:x ex:r 1 )>> . ex:b ex:q <<( ex:x ex:r 1.0 )>> , <<( ex:x ex:r 2 )>> ."
+            ),
+            "turtle",
+        )
+        .unwrap();
+        let rows = assert_on_off_equal(&g, &format!("{PFX} SELECT ?a ?b WHERE {{ {TWO_SIDES} }}"));
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
+    fn language_tags_join_in_any_case() {
+        // The parsers fold tags, but a graph can be built from a dictionary.
+        let mut dict = dict::Dict::new();
+        let [a, b, p, q] = ["a", "b", "p", "q"].map(|n| dict.intern_iri(&format!("http://ex/{n}")));
+        let tag = oxrdf::vocab::rdf::LANG_STRING.as_str();
+        let [upper, lower] = ["EN", "en"].map(|l| dict.intern_lit("x", tag, Some(l)));
+        assert_ne!(upper, lower);
+        let g = Graph::from_parts(dict, vec![[a, p, upper], [b, q, lower]]);
+        let rows = assert_on_off_equal(&g, &format!("{PFX} SELECT ?a ?b WHERE {{ {TWO_SIDES} }}"));
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
+    fn a_wide_component_is_charged_before_it_joins() {
+        // One pair matches, so only the inputs reach the limit.
+        let g = two_sides(300, |i| i.to_string(), |i| (1000 * i).to_string());
+        let q = format!("{PFX} SELECT * WHERE {{ {TWO_SIDES} }}");
+        let run = |rows| query_with_budget(&g, &q, &rows_budget(rows));
+        assert_eq!(run(300).unwrap().rows.len(), 1);
+        assert!(run(299).is_err());
+    }
+
+    #[test]
+    fn an_empty_component_spares_the_budget_of_the_others() {
+        // The first two patterns have 900 solutions.
+        let g = two_sides(300, |i| i.to_string(), |i| (i % 100).to_string());
+        for empty in ["ex:l0 ex:p ?c . ?c ex:q ?z", "?c ex:none ?x"] {
+            let q = format!("{PFX} SELECT * WHERE {{ ?a ex:q ?y . ?b ex:q ?y . {empty} . ex:l0 ex:p ?w FILTER(?y = ?w) }}");
             let before = fired();
-            assert_eq!(crate::with_ordinary_plans(run), 1);
-            assert_eq!(fired(), before);
-            assert_eq!(run(), 1);
-            assert_eq!(fired(), before + 1);
+            let r = query_with_budget(&g, &q, &rows_budget(300));
+            assert!(r.unwrap().rows.is_empty(), "{q}");
+            assert!(fired() > before);
+            let others = q.replace(empty, "");
+            assert!(query_with_budget(&g, &others, &rows_budget(300)).is_err());
+        }
+    }
+
+    #[test]
+    fn the_join_polls_its_limits_between_comparisons_and_candidates() {
+        let time = |year: usize| move |_| format!("\"{year}-13-01\"^^xsd:date");
+        let same = |_| "1".to_owned();
+        let q = format!("{PFX} SELECT * WHERE {{ {TWO_SIDES} }}");
+        // Too few input rows for a poll of their own. The flag is raised by a poll
+        // within the pair loop, which a check after the join would not do.
+        for g in [
+            two_sides(500, time(2001), time(2002)),
+            two_sides(500, same, same),
+        ] {
+            let polled = 501..250_000;
+            let r = bind_join_run_grouping::cancel_at(polled, 0, |b| query_with_budget(&g, &q, b));
+            assert_eq!(r.unwrap_err(), "query budget exceeded (cancelled)");
+        }
+    }
+
+    #[test]
+    fn a_cap_stops_the_join_before_it_exceeds_a_budget() {
+        // Ten values shared by all pairs. The full join has 25 million rows. The
+        // first block of the larger case cannot match because of its values.
+        for skip in [0, 2000] {
+            let g = two_sides(
+                5000,
+                |i| {
+                    if i < skip {
+                        format!("ex:n{i}")
+                    } else {
+                        (i % 10).to_string()
+                    }
+                },
+                |i| (i % 10).to_string(),
+            );
+            for q in [
+                format!("ASK {{ {TWO_SIDES} }}"),
+                format!("ASK {{ {{ {TWO_SIDES} }} UNION {{ ?a ex:none ?z }} }}"),
+                format!("SELECT * WHERE {{ {TWO_SIDES} FILTER(?a != ?b) }} LIMIT 7"),
+                format!(
+                    "SELECT * WHERE {{ {{ {TWO_SIDES} }} OPTIONAL {{ ?a ex:none ?z }} }} LIMIT 7"
+                ),
+                format!("SELECT * WHERE {{ {TWO_SIDES} }} OFFSET 1500 LIMIT 7"),
+            ] {
+                let want = if q.contains("LIMIT") { 7 } else { 1 };
+                let q = format!("{PFX} {q}");
+                let before = fired();
+                let r = query_with_budget(&g, &q, &rows_budget(20_000));
+                assert_eq!(
+                    r.unwrap_or_else(|e| panic!("{e}: {q}")).rows.len(),
+                    want,
+                    "{q}"
+                );
+                assert!(fired() > before, "{q}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_growing_batch_leaves_room_for_the_pairs_already_seen() {
+        // The filter rejects the first 1000 pairs and accepts the next 1000. A
+        // second batch of twice the size would exceed the limit.
+        let g = two_sides(100, |_| "1".to_owned(), |_| "1".to_owned());
+        let first: Vec<_> = (0..10).map(|i| format!("ex:l{i}")).collect();
+        let first = first.join(", ");
+        let q = format!(
+            "{PFX} SELECT * WHERE {{ {TWO_SIDES} FILTER(?a NOT IN ({first}) || ?a = ?b) }} LIMIT 1000"
+        );
+        let r = query_with_budget(&g, &q, &rows_budget(2500));
+        assert_eq!(r.unwrap().rows.len(), 1000);
+    }
+
+    #[test]
+    fn a_cap_reads_only_the_leading_block_when_it_matches() {
+        let g = two_sides(5000, |i| i.to_string(), |i| i.to_string());
+        let q = format!("{PFX} SELECT ?a WHERE {{ {TWO_SIDES} }} LIMIT 3");
+        // The full components alone would exceed this budget.
+        assert_eq!(
+            query_with_budget(&g, &q, &rows_budget(1200))
+                .unwrap()
+                .rows
+                .len(),
+            3
+        );
+        assert!(query_with_budget(&g, &q.replace(" LIMIT 3", ""), &rows_budget(1200)).is_err());
+    }
+
+    #[test]
+    fn leading_blocks_that_reach_a_budget_leave_the_answer_to_the_full_join() {
+        // The match lies past the first block of ?b. The full join reaches it with
+        // its first ?a, but the two blocks have more pairs than the budget.
+        let g = two_sides(5000, |_| "1".into(), |_| "1".into());
+        let filter = "FILTER(?b = ex:r4000 || ?a = ?b)";
+        let q = format!("{PFX} ASK {{ {TWO_SIDES} {filter} }}");
+        let r = query_with_budget(&g, &q, &rows_budget(20_000)).unwrap();
+        assert_eq!(r.rows.len(), 1);
+        let q = format!("{PFX} ASK {{ {TWO_SIDES} FILTER(?a = ?b) }}");
+        assert!(query_with_budget(&g, &q, &rows_budget(20_000)).is_err());
+    }
+
+    #[test]
+    fn the_order_of_the_filters_does_not_decide_whether_a_join_fits() {
+        let mut ttl = format!("{PFX} ex:c ex:r \"2\" .\n");
+        for i in 0..300 {
+            ttl.push_str(&format!("ex:l{i} ex:p \"1\" . ex:r{i} ex:q \"1\" .\n"));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        for filters in [
+            "FILTER(?x = ?y) FILTER(?y = ?z)",
+            "FILTER(?y = ?z) FILTER(?x = ?y)",
+        ] {
+            let q = format!("{PFX} SELECT * {{ ?a ex:p ?x . ?b ex:q ?y . ?c ex:r ?z {filters} }}");
+            let r = query_with_budget(&g, &q, &rows_budget(10_000)).unwrap();
+            assert!(r.rows.is_empty());
+        }
+    }
+
+    #[test]
+    fn analyze_mentions_leading_blocks_only_when_they_were_joined() {
+        // The first block of ?a holds no subject with ex:s.
+        let mut ttl = PFX.to_owned();
+        for i in 0..5000 {
+            ttl.push_str(&format!("ex:l{i} ex:p \"v{i}\" . ex:r{i} ex:q \"v{i}\" .\n"));
+        }
+        for i in 0..12_000 {
+            ttl.push_str(&format!("ex:l{} ex:s \"w{i}\" .\n", 3000 + i % 2000));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        for (extra, joined) in [("", true), ("?a ex:s ?w", false)] {
+            let q = format!("{PFX} SELECT * {{ {TWO_SIDES} {extra} }} LIMIT 1");
+            let plan = crate::explain_analyze_with_budget(&g, &q, &rows_budget(1_000_000)).unwrap();
+            assert_eq!(plan.contains("joined leading blocks first"), joined, "{plan}");
+        }
+    }
+
+    #[test]
+    fn analyze_with_only_a_deadline_or_cancel_flag_respects_the_limit() {
+        let g = two_sides(40, |_| "1".into(), |_| "1".into());
+        let q = format!("{PFX} SELECT * WHERE {{ {TWO_SIDES} }} LIMIT 7");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        for budget in [
+            QueryBudget {
+                deadline: Some(deadline),
+                ..Default::default()
+            },
+            QueryBudget::default().with_cancel(Default::default()),
+        ] {
+            let plan = crate::explain_analyze_with_budget(&g, &q, &budget).unwrap();
+            assert!(plan.contains("rows=7 "), "{plan}");
+            assert!(plan.contains("stopped at cap 7"), "{plan}");
+        }
+    }
+
+    #[cfg(feature = "explain-json")]
+    #[test]
+    fn analyze_of_limit_zero_traces_an_empty_join() {
+        let g = two_sides(3, |i| i.to_string(), |i| i.to_string());
+        let q = format!("{PFX} SELECT * WHERE {{ {TWO_SIDES} }} LIMIT 0");
+        for budget in [rows_budget(0), bytes_budget(0, 4)] {
+            let plan = crate::explain_plan_analyze_with_budget(&g, &q, &budget).unwrap();
+            assert_eq!(plan.actual, Some(0));
+            assert!(plan.operator.contains("component value join"));
+            assert!(plan.operator.contains("stopped at cap 0"));
+            assert_eq!(plan.q_error, None);
+        }
+    }
+
+    #[test]
+    fn explain_reports_the_effective_join_cap() {
+        let values = |i: usize| i.to_string();
+        let small = two_sides(3, values, values);
+        let large = two_sides(1500, values, values);
+        let q = format!("{PFX} SELECT * WHERE {{ {TWO_SIDES} }}");
+        for (g, request, cap, leading) in [
+            (&small, format!("{q} LIMIT 2"), 2, false),
+            (&large, format!("{q} LIMIT 5000"), 5000, false),
+            (&large, format!("{q} OFFSET 5000 LIMIT 1"), 5001, false),
+            (&large, format!("{q} OFFSET 1023 LIMIT 1"), 1024, true),
+            (&large, format!("{q} OFFSET 1024 LIMIT 1"), 1025, false),
+            (&large, format!("{PFX} ASK {{ {TWO_SIDES} }}"), 1, true),
+        ] {
+            let check = |plan: &str| {
+                assert!(plan.contains("component value join"), "{plan}");
+                assert_eq!(plan.contains("leading blocks first"), leading, "{plan}");
+                assert!(plan.contains(&format!("stops at {cap} row")), "{plan}");
+                assert!(!plan.contains("small LIMIT"), "{plan}");
+            };
+            check(&crate::explain(g, &request).unwrap());
+            #[cfg(feature = "explain-json")]
+            check(&crate::explain_plan(g, &request).unwrap().to_json());
+        }
+        let union = format!("{PFX} SELECT ?a WHERE {{ {{ {TWO_SIDES} }} UNION {{ ?a ex:q ?x }} }}");
+        for plan in [
+            crate::explain(&large, &q).unwrap(),
+            crate::explain(&large, &union).unwrap(),
+            crate::explain_analyze(&large, &format!("{q} LIMIT 7")).unwrap(),
+            crate::explain_analyze(&large, &format!("{PFX} ASK {{ {TWO_SIDES} }}")).unwrap(),
+        ] {
+            assert!(!plan.contains("leading blocks first"), "{plan}");
+            assert!(!plan.contains("stops at"), "{plan}");
+            assert!(plan.contains("component value join"), "{plan}");
+        }
+        let limited = format!("{union} LIMIT 7");
+        assert!(crate::explain(&large, &limited)
+            .unwrap()
+            .contains("leading blocks first"));
+        let plan = crate::explain_analyze(&large, &limited).unwrap();
+        assert!(plan.contains("leading blocks first"), "{plan}");
+        assert!(plan.contains("stopped at cap 7"), "{plan}");
+        #[cfg(feature = "explain-json")]
+        {
+            let plan = crate::explain_plan_analyze(&large, &limited).unwrap();
+            assert!(plan.operator.contains("leading blocks first"), "{plan:?}");
+        }
+    }
+
+    #[cfg(feature = "explain-json")]
+    #[test]
+    fn partial_joins_do_not_contribute_to_q_error() {
+        let g = two_sides(40, |_| "1".into(), |_| "1".into());
+        for (body, budget) in [
+            (TWO_SIDES.to_owned(), rows_budget(2000)),
+            (
+                format!("{{ {TWO_SIDES} }} UNION {{ ?a ex:none ?z }}"),
+                QueryBudget::default(),
+            ),
+        ] {
+            let q = format!("{PFX} SELECT * WHERE {{ {body} }} LIMIT 7");
+            let plan = crate::explain_plan_analyze_with_budget(&g, &q, &budget).unwrap();
+            assert_eq!(plan.actual, Some(7));
+            assert_eq!(plan.estimated, Some(1600.0));
+            assert_eq!(plan.max_q_error(), None, "{plan:?}");
+            assert!(plan.operator.contains("stopped at cap 7"), "{plan:?}");
+            let text = crate::explain_analyze_with_budget(&g, &q, &budget).unwrap();
+            assert!(text.contains("stopped at cap 7"), "{text}");
+        }
+
+        // One rejection in the first batch makes the next batch overshoot.
+        let q = format!("{PFX} SELECT * WHERE {{ {TWO_SIDES} FILTER(?a != ex:l0 || ?b != ex:r0) }} OFFSET 2 LIMIT 5");
+        let plan = crate::explain_plan_analyze_with_budget(&g, &q, &rows_budget(2000)).unwrap();
+        assert_eq!(plan.actual, Some(7));
+        assert!(plan.operator.contains("stopped at cap 7"), "{plan:?}");
+        assert_eq!(plan.max_q_error(), None);
+
+        let q = format!("{PFX} SELECT * WHERE {{ {TWO_SIDES} }} LIMIT 2000");
+        let plan = crate::explain_plan_analyze_with_budget(&g, &q, &rows_budget(2000)).unwrap();
+        assert_eq!(plan.actual, Some(1600));
+        assert_eq!(plan.q_error, Some(1.0));
+        assert!(!plan.operator.contains("stopped at cap"));
+    }
+
+    #[test]
+    fn a_capped_batch_shrinks_to_the_remaining_pair_budget() {
+        let g = two_sides(40, |_| "1".into(), |_| "1".into());
+        let q =
+            format!("{PFX} ASK {{ {TWO_SIDES} FILTER((?a = ex:l34 && ?b = ex:r39) || ?a = ?b) }}");
+        assert!(crate::ask_with_budget(&g, &q, &bytes_budget(1400, 4)).unwrap());
+        for (rows, bytes, cause) in [
+            (1500, 1600, None),
+            (1600, 1500, None),
+            (1400, 1400, None),
+            (1399, 1600, Some("max-rows")),
+            (1600, 1399, Some("max-bytes")),
+        ] {
+            let budget = QueryBudget {
+                max_rows: Some(rows),
+                ..bytes_budget(bytes, 4)
+            };
+            let result = crate::ask_with_budget(&g, &q, &budget);
+            if let Some(cause) = cause {
+                assert!(result.unwrap_err().contains(cause));
+            } else {
+                assert!(result.unwrap(), "{rows}, {bytes}");
+            }
+        }
+    }
+
+    #[test]
+    fn exact_temporal_joins_fit_one_pair_per_value() {
+        let digits = "0123456789".repeat(50);
+        let mut aliases = vec![
+            ("2000-01-01Z", "2000-01-01+00:00", "date"),
+            ("2000-01-01", "2000-01-01", "date"),
+            ("2000-01-01+14:00", "1999-12-31-10:00", "date"),
+            ("2000-01-01T00:00:00Z", "1999-12-31T24:00:00Z", "dateTime"),
+            ("2000-01-01T00:00:00", "1999-12-31T24:00:00.000", "dateTime"),
+            (
+                "-0002-06-01T02:00:00Z",
+                "-0002-05-31T22:00:00-04:00",
+                "dateTime",
+            ),
+        ]
+        .into_iter()
+        .map(|(l, r, dt)| (format!("\"{l}\"^^xsd:{dt}"), format!("\"{r}\"^^xsd:{dt}")))
+        .collect::<Vec<_>>();
+        for i in 1..10 {
+            aliases.push((
+                format!("\"2000-01-01T00:00:00.{digits}{i}Z\"^^xsd:dateTime"),
+                format!("\"2000-01-01T05:30:00.{digits}{i}000+05:30\"^^xsd:dateTimeStamp"),
+            ));
+        }
+        let n = aliases.len();
+        let g = two_sides(
+            n,
+            |i| aliases[i].0.clone(),
+            |i| aliases[n - 1 - i].1.clone(),
+        );
+        let q = format!("{PFX} SELECT * WHERE {{ {TWO_SIDES} }}");
+        let full = general_bag(&g, &q);
+        assert_eq!(full.len(), n);
+        for budget in [rows_budget(n), bytes_budget(n, INDEX_IDS)] {
+            assert_eq!(
+                result_bag(query_with_budget(&g, &q, &budget).unwrap()),
+                full
+            );
+            for cap in [1, n, n + 1] {
+                assert_limit(&g, &q, &budget, cap, &full);
+            }
+        }
+    }
+
+    #[test]
+    fn keyed_misses_fit_the_input_budget() {
+        let time = |year| move |i| format!("\"{year}-01-01T00:00:{i:02}Z\"^^xsd:dateTime");
+        let float = |frac| move |i| format!("\"{i}.{frac}\"^^xsd:float");
+        let double = |_| "0.1e0".to_owned();
+        let single = |_| "\"0.1\"^^xsd:float".to_owned();
+        let nan = |_| "\"NaN\"^^xsd:float".to_owned();
+        for g in [
+            two_sides(50, time(2001), time(2002)),
+            two_sides(50, float(5), float(25)),
+            two_sides(50, double, single),
+            two_sides(50, single, double),
+            two_sides(50, nan, nan),
+        ] {
+            let q = format!("{PFX} SELECT * WHERE {{ {TWO_SIDES} }}");
+            let full = general_bag(&g, &q);
+            assert!(full.is_empty());
+            for budget in [rows_budget(50), bytes_budget(50, 2 * INDEX_IDS)] {
+                assert_limit(&g, &q, &budget, 1, &full);
+                assert!(query_with_budget(&g, &q, &budget).unwrap().rows.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn analyze_of_a_limit_fits_the_budget_of_its_query() {
+        let g = two_sides(3000, |i| (i % 10).to_string(), |i| (i % 10).to_string());
+        let q = format!("{PFX} SELECT * WHERE {{ {TWO_SIDES} }} LIMIT 7");
+        let budget = rows_budget(20_000);
+        assert_eq!(query_with_budget(&g, &q, &budget).unwrap().rows.len(), 7);
+        let plan = crate::explain_analyze_with_budget(&g, &q, &budget).unwrap();
+        assert!(plan.contains("Total: 7 result row(s)"), "{plan}");
+        // Without such a limit the trace has the counts of the full join.
+        let plan = crate::explain_analyze(&g, &q).unwrap();
+        assert!(plan.contains("rows=900000 "), "{plan}");
+    }
+
+    /// A LIMIT returns a sub-multiset of the full result, and all of it if it can.
+    fn assert_limit(g: &Graph, q: &str, budget: &QueryBudget, cap: usize, full: &[Vec<String>]) {
+        let some = result_bag(query_with_budget(g, &format!("{q} LIMIT {cap}"), budget).unwrap());
+        assert_eq!(some.len(), cap.min(full.len()), "{q} LIMIT {cap}");
+        let mut rest = full.iter();
+        assert!(some.iter().all(|r| rest.any(|f| f == r)), "{q} LIMIT {cap}");
+    }
+
+    #[test]
+    fn leading_blocks_keep_their_joins_and_filters() {
+        let mut ttl = PFX.to_owned();
+        for i in 0..2500 {
+            ttl.push_str(&format!(
+                "ex:l{i} a ex:L ; ex:p ex:v{i} . ex:v{i} ex:n {0} . ex:r{i} a ex:R ; ex:q ex:w{1} . ex:w{1} ex:m {1}.0 .\n",
+                i * 7 % 2500,
+                i / 2,
+            ));
+        }
+        let left = "?a a ex:L ; ex:p ?v . ?v ex:n ?x";
+        let right = "?b a ex:R ; ex:q ?w . ?w ex:m ?y";
+        for compressed in [false, true] {
+            let g = Graph::load_str(&ttl, "turtle").unwrap();
+            let g = if compressed { g.into_compressed() } else { g };
+            for filter in [
+                "?x = ?y",
+                "?x = ?y && ?a != ?b) FILTER(?x > 900) FILTER(?a != ex:l3",
+                "?x = ?y) FILTER(?x > ?y",
+            ] {
+                let q = format!("{PFX} SELECT * WHERE {{ {left} . {right} FILTER({filter}) }}");
+                let full = bag(&g, &q);
+                assert_eq!(
+                    full.len(),
+                    if filter.contains("> ?y") {
+                        0
+                    } else if filter.contains("900") {
+                        698
+                    } else {
+                        2500
+                    }
+                );
+                for cap in [1, 40, 1024, 1500, 2501] {
+                    assert_limit(&g, &q, &QueryBudget::default(), cap, &full);
+                }
+            }
+        }
+    }
+
+    /// Every class of term that `=` treats differently, against the evaluator over
+    /// the plain product, with and without a cap and a budget.
+    #[test]
+    fn randomized_joins_match_the_product_under_caps_and_budgets() {
+        let terms = [
+            "0",
+            "1",
+            "01",
+            "1.0",
+            "-0.0",
+            "1e0",
+            "\"1\"^^xsd:float",
+            "0.1",
+            "\"0.1\"^^xsd:float",
+            "0.1e0",
+            "9007199254740993",
+            "9007199254740992",
+            "9007199254740992.0",
+            "1.00000000000000001",
+            "\"1\"^^xsd:byte",
+            "\" 1\"^^xsd:integer",
+            "\"x\"^^xsd:integer",
+            "\"NaN\"^^xsd:double",
+            "\"NaN\"^^xsd:float",
+            "\"INF\"^^xsd:double",
+            "\"INF\"^^xsd:float",
+            "true",
+            "\"1\"^^xsd:boolean",
+            "\"maybe\"^^xsd:boolean",
+            "\"a\"",
+            "\"a\"^^xsd:string",
+            "\"a\"@en",
+            "\"a\"@EN",
+            "\"a\"@fr",
+            "\"a\"@en--ltr",
+            "\"1\"",
+            "\"1\"^^ex:dt",
+            "\"2020-01-01T00:00:00Z\"^^xsd:dateTime",
+            "\"2020-01-01T00:00:00\"^^xsd:dateTime",
+            "\"2020-01-01T01:00:00+01:00\"^^xsd:dateTime",
+            "\"2020-01-01T00:00:00Z\"^^xsd:dateTimeStamp",
+            "\"2020-13-01T00:00:00Z\"^^xsd:dateTime",
+            "\"2020-01-01\"^^xsd:date",
+            "\"2020-01-01Z\"^^xsd:date",
+            "\"2020-01-01T14:00:01\"^^xsd:dateTime",
+            "\"P1Y\"^^xsd:duration",
+            "\"P12M\"^^xsd:duration",
+            "\"00:00:00Z\"^^xsd:time",
+            "\"2020Z\"^^xsd:gYear",
+            "4611686293305294849",
+            "4611686293305294849.0",
+            "4611686293305294848.000000001",
+            "\"4611686293305294849\"^^xsd:float",
+            "\"4611686568183201792\"^^xsd:double",
+            "\"-0.0\"^^xsd:float",
+            "\"-INF\"^^xsd:double",
+            "\"-INF\"^^xsd:float",
+            "\"-0002-06-01T00:00:00.1000Z\"^^xsd:dateTime",
+            "\"-0002-05-31T20:00:00.1-04:00\"^^xsd:dateTime",
+            "\"1999-12-31T24:00:00.000Z\"^^xsd:dateTime",
+            "\"2000-01-01T00:00:00+00:00\"^^xsd:dateTimeStamp",
+            "\"2000-01-01T00:00:00\"^^xsd:dateTimeStamp",
+            "\"2000-01-01T00:00:00.000000000000000000000000001\"^^xsd:dateTime",
+            "\"2000-01-01T00:00:00.000000000000000000000000001000\"^^xsd:dateTime",
+            "\"2000-01-01T00:00:00.000000000000000000000000002\"^^xsd:dateTime",
+            "\"2000-01-01+14:00\"^^xsd:date",
+            "\"1999-12-31-10:00\"^^xsd:date",
+            "\"-0002-06-01\"^^xsd:date",
+            "\"2001-02-29\"^^xsd:date",
+            "\"9223372036854775807-01-01T00:00:00Z\"^^xsd:dateTime",
+            "9223372036854775808",
+            "9223372036854775808.0",
+            "340282366920938463463374607431768211456",
+            "340282366920938463463374607431768211456.0",
+            "0.1000000000000000000000000000000000000000001",
+            "ex:a",
+            "ex:b",
+            "_:c",
+        ];
+        let mut state = 2798_u64;
+        let mut draw = |n: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 32) as usize % n
+        };
+        // The first graph has every pair of terms.
+        for trial in 0..5 {
+            let mut ttl = PFX.to_owned();
+            for i in 0..if trial == 0 { terms.len() } else { 18 } {
+                let [p, q, r] = if trial == 0 {
+                    [i; 3]
+                } else {
+                    [0; 3].map(|_| draw(terms.len()))
+                }
+                .map(|t| terms[t]);
+                let s = draw(20);
+                ttl.push_str(&format!(
+                    "ex:l{s} ex:p {p} ; ex:t ex:o{} . ex:r{s} ex:q {q} .\n",
+                    i % 4
+                ));
+                if i % 6 == 0 {
+                    ttl.push_str(&format!("ex:m{s} ex:r {r} .\n"));
+                }
+            }
+            let g = Graph::load_str(&ttl, "turtle").unwrap();
+            let g = if trial % 3 == 0 {
+                g.into_compressed()
+            } else {
+                g
+            };
+            for body in [
+                TWO_SIDES.to_owned(),
+                "?a ex:p ?x ; ex:t ?t . ?b ex:q ?y FILTER(?y = ?x && ?a != ex:l3)".to_owned(),
+                "?a ex:p ?x . ?b ex:q ?y . ?c ex:r ?z FILTER(?x = ?y) FILTER(?z = ?y)".to_owned(),
+                "?a ex:p ?x . ?b ex:q ?y . ?c ex:r ?z FILTER(?x = ?y) FILTER(?x = ?z && ?z = ?y || ?a = ex:l1)".to_owned(),
+                format!("{{ {TWO_SIDES} }} UNION {{ ?a ex:r ?x }}"),
+                format!("{{ {TWO_SIDES} }} OPTIONAL {{ ?a ex:t ?t }}"),
+                format!("{{ {TWO_SIDES} }} BIND(?x AS ?z)"),
+                format!("{{ {TWO_SIDES} }} {{ ?a ex:t ?t }}"),
+                format!("{{ {TWO_SIDES} }} MINUS {{ ?a ex:t ex:o1 }}"),
+                format!("{{ SELECT DISTINCT ?x ?y {{ {TWO_SIDES} }} }}"),
+                format!("{{ SELECT ?x (COUNT(*) AS ?n) {{ {TWO_SIDES} }} GROUP BY ?x }}"),
+                format!("{{ SELECT ?a ?b {{ {TWO_SIDES} }} ORDER BY ?a }}"),
+                "?a ex:p ?v FILTER EXISTS { ?c ex:p ?x . ?b ex:q ?y FILTER(?x = ?y && ?x = ?v) }".to_owned(),
+                "?a ex:p ?x FILTER EXISTS { { ?c ex:p ?x . ?b ex:q ?y FILTER(?x = ?y) } UNION { ?a ex:none ?b } }".to_owned(),
+            ] {
+                let q = format!("{PFX} SELECT * WHERE {{ {body} }}");
+                let full = general_bag(&g, &q);
+                let budget = rows_budget(200_000);
+                let before = fired();
+                for budget in [&QueryBudget::default(), &budget] {
+                    assert_eq!(result_bag(query_with_budget(&g, &q, budget).unwrap()), full, "{q}\n{ttl}");
+                    let ask = q.replace("SELECT * WHERE", "ASK");
+                    assert_eq!(crate::ask_with_budget(&g, &ask, budget).unwrap(), !full.is_empty(), "{ask}\n{ttl}");
+                    for cap in [0, 1, 3, full.len(), full.len() + 1] {
+                        assert_limit(&g, &q, budget, cap, &full);
+                    }
+                }
+                assert!(fired() > before || body.contains("EXISTS"), "{q}");
+            }
         }
     }
 
@@ -2198,6 +3219,7 @@ mod tests {
             "<http://ex/s> <http://ex/value> <http://ex/m> .",
             "<http://ex/s> <http://ex/value> <http://ex/n> .",
         ) {
+            #[allow(clippy::single_element_loop)] // without dp-planner
             for q in [
                 &paths,
                 #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
@@ -2753,19 +3775,20 @@ mod tests {
 
     #[cfg(feature = "id-filter-fastpath")]
     #[test]
-    fn filtered_triple_terms_use_dictionary_identity() {
+    fn filtered_triple_terms_compare_by_value() {
         for (object, equal) in [
-            ("1", true),
-            ("1.0", false),
-            ("2", false),
-            (r#""one""#, false),
+            ("1", Some(true)),
+            ("1.0", Some(true)),
+            ("2", Some(false)),
+            // Comparing a number with a string is an error for both operators.
+            (r#""one""#, None),
         ] {
             let g = Graph::load_str(
                 &format!("{PFX} ex:s ex:p <<( ex:x ex:r 1 )>> ; ex:q <<( ex:x ex:r {object} )>> ."),
                 "turtle",
             )
             .unwrap();
-            for (op, expected) in [("!=", !equal), ("=", equal)] {
+            for (op, expected) in [("!=", equal == Some(false)), ("=", equal == Some(true))] {
                 let body = format!("{{ ?s ex:p ?a ; ex:q ?b FILTER(?a {op} ?b) }}");
                 let q = format!("{PFX} SELECT ?s WHERE {body}");
                 let rows = assert_declines(&g, &q);
@@ -2834,13 +3857,19 @@ mod tests {
         // dictionary): `numeric_value` decodes them directly, and the keys agree.
         assert_eq!(key_of(&g, id_of("-0.0")), key_of(&g, dict::INLINE_BASE));
         // Strings key by value, language-tagged by (lowercased tag, value).
-        assert_eq!(key_of(&g, id_of("\"str\"")), JKey::Str("str".to_string()));
-        assert_eq!(key_of(&g, id_of("\"tag\"")), JKey::LangLit("en".to_string(), "tag".to_string()));
+        let string = id_of("\"str\"");
+        assert_eq!(key_of(&g, string), JKey::Term(string));
+        assert_eq!(
+            key_of(&g, id_of("\"tag\"")),
+            literal_key(NO_ID, "tag", "", Some("en"))
+        );
         // Well-formed booleans key by value: "true" and "1" agree.
         assert_eq!(key_of(&g, id_of("\"true\"")), JKey::Bool(true));
         assert_eq!(key_of(&g, id_of("\"1\"^^<http://www.w3.org/2001/XMLSchema#boolean>")), JKey::Bool(true));
-        // Value-comparable temporals are the Hard class.
-        assert_eq!(key_of(&g, id_of("2020-01-01T00:00:00Z")), JKey::Hard);
+        assert!(matches!(
+            key_of(&g, id_of("2020-01-01T00:00:00Z")),
+            JKey::Temporal(_)
+        ));
         // Raw padding is invalid. The exact fallback differs from the
         // ordinary numeric key; term identity remains available through Hard.
         assert_eq!(key_of(&g, id_of("\" 7\"")), JKey::Hard);

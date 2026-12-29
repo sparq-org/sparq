@@ -61,6 +61,9 @@ in the same microsecond still need the full comparison. Legacy `Timeline`/`Tempo
 and `Graph::temporal_value` contain approximate floating values; vector/cache consumers
 retain them, but query equality/order must use the exact keys. `year_within_capacity`
 checks an explicit year range separately from ordinary datatype validity.
+For a parsed `ExactTemporal` value `t`, use `(t.kind as u8, t.timeline.equality_key())`
+as a hash key for equality. It includes timezone presence, whole seconds adjusted for
+any offset, and fractional digits with trailing zeros removed.
 Malformed Unicode returns `None` without slicing panics. `dateTimeStamp` requires a timezone.
 Raw RDF temporal literals undergo no XML preprocessing; string casts are separate constructors.
 `Graph::open` ignores legacy `numerics.bin`/`temporals.bin` and both v2 caches,
@@ -186,6 +189,7 @@ Add the dependency (HDT is a separate, native-only crate):
 # Cargo.toml
 [dependencies]
 sparq-core = "0.1"            # default features include `parallel` (native)
+sparq-codec = "0.1"           # OPTIONAL — only if you load .gz / .bz2 / .zst files
 sparq-hdt  = "0.1"            # OPTIONAL — only if you load .hdt archives
 # To filter an HDT during its SPO decode instead of building the full Graph:
 # sparq-hdt = { version = "0.1", features = ["load-filter"] }
@@ -204,9 +208,8 @@ use sparq_core::Graph;
 //   `sparq-cli` and `sparq-server` BINARIES enable `jsonld` by DEFAULT (a maintainer-directed
 //   exception), so they read/write JSON-LD out of the box; a library embedder opts in explicitly.
 //   Every JSON-LD loader (`load_reader` included: it reads JSON-LD whole first) refuses, with an
-//   `Err` and before parsing, a document whose arrays and objects nest more than 128 levels deep,
-//   whose `@context` chains term definitions more than 128 long or holds an array of more than
-//   128 entries, or that uses `@import` (`sparq_jsonld::untrusted`).
+//   `Err`, a document whose arrays and objects nest about 128 levels deep, whose `@context` chains
+//   term definitions that long, or that expands far beyond its size.
 //   sq-f47w1 (survey §B1): RDF/XML ("rdfxml"/"rdf-xml"/"application/rdf+xml")
 //   likewise needs the OPT-IN `rdfxml` feature on `sparq-core` (OFF by default — it links
 //   `oxrdfxml`/`quick-xml`, kept off the lean wasm bundle); without it those strings error
@@ -487,6 +490,25 @@ pub fn graph_from_reader_timed<R: BufRead>(reader: R, t: &mut StageTimings) -> R
 pub fn save(graph: &Graph, path: impl AsRef<Path>) -> Result<(), Error>
 ```
 
+`sparq-codec`, compressed files for any loader that takes a reader:
+
+```rust
+#[non_exhaustive] pub enum Codec { Gzip, Bzip2, Zstd }
+impl Codec { pub fn from_path(path: impl AsRef<Path>) -> Option<Codec> }  // .gz .bz2 .zst .zstd, any case
+pub fn split_extension(path: &str) -> (&str, Option<Codec>)               // "a.nt.gz" -> ("a.nt", Gzip)
+
+// READ: the codec is detected by content. `open` also takes `zstd --long` frames, and reports
+// an empty or cut-off file as truncated when its name says it is compressed.
+pub fn open(path: impl AsRef<Path>) -> io::Result<Reader<File>>
+impl<R: Read> Reader<R> { pub fn new(inner: R) -> io::Result<Self>; pub fn codec(&self) -> Option<Codec> }
+
+// WRITE: `None` passes bytes through. `finish` writes the trailer.
+impl<W: Write> Writer<W> {
+    pub fn new(inner: W, codec: Option<Codec>) -> io::Result<Self>;
+    pub fn finish(self) -> io::Result<W>;
+}
+```
+
 ## Common recipes
 
 **1. Load a compressed N-Triples dump with the fast parallel streaming path.**
@@ -494,9 +516,7 @@ Decompress on the fly and parse in parallel without ever holding the full text:
 
 ```rust
 use sparq_core::Graph;
-let file = std::fs::File::open("dump.nt.gz")?;
-let reader = flate2::read::MultiGzDecoder::new(file);     // .bz2 -> bzip2::read::MultiBzDecoder
-                                                          // .zst -> zstd::stream::read::Decoder::new
+let reader = sparq_codec::open("dump.nt.gz")?;            // gzip, bzip2, zstd or plain, by content
 let g = Graph::load_reader_parallel(reader, "ntriples")?; // N-Triples gets the pipelined parser
 ```
 
@@ -540,7 +560,7 @@ assert_eq!(label_stats.triples, labels.len());
 
 ```rust
 use std::path::Path;
-let reader = flate2::read::MultiGzDecoder::new(std::fs::File::open("huge.nt.gz")?);
+let reader = sparq_codec::open("huge.nt.gz")?;
 // stream-parse + external-sort the six permutations onto disk; ~16M triples per spill run:
 sparq_core::Graph::build_external(reader, "ntriples", Path::new("/data/idx"), 16_000_000)?;
 let g = sparq_core::Graph::open(Path::new("/data/idx"))?;   // query with indexes memory-mapped
@@ -723,7 +743,7 @@ expanded `@id`. The compaction is **lossless** — every coercion is invertible 
 `@context`, so a JSON-LD-to-RDF round-trip reconstructs the original dataset (list cells typed
 `rdf:List`, referenced from another graph, naming a graph or used as a type stay explicit nodes;
 `rdf:JSON` literals stay typed strings with their exact lexical form; a predicate whose `@vocab`
-suffix holds a `:` keeps its full IRI; an empty named graph is kept as `{"@id":…,"@graph":[]}`; when a `@type` map would hold a node object, which sparq's oxjsonld reader cannot load, the output is redone with that context's `@type` containers removed, and the emitted `@context` shows it). *Scope:* this is the fromRdf-then-compact (serialise) path — sparq always
+suffix holds a `:` keeps its full IRI; an empty named graph is kept as `{"@id":…,"@graph":[]}`; when a `@type` map would hold a node object, which some processors cannot read, the output is redone with that context's `@type` containers removed, and the emitted `@context` shows it). *Scope:* this is the fromRdf-then-compact (serialise) path — sparq always
 emits RDF, so the input is a `Graph`, not an arbitrary remote document. Scoped and type-scoped
 contexts, `@propagate` and `@protected` follow the W3C algorithm; a remote `@context` or `@import` is
 never fetched, so such a context yields the lossless expanded document instead (JSON-LD
@@ -1211,7 +1231,7 @@ Rules that follow:
 - **JSON-LD W3C conformance is RATCHETED (honest baseline, not 100%).** A ratcheted W3C
   JSON-LD 1.1 conformance gate (sq-oy1f.2 + sq-3uos5 + sq-oy1f.19 + sq-oy1f) drives the official
   `w3c/json-ld-api` suite AND the SEPARATE `w3c/json-ld-framing` suite through the real paths:
-  **toRdf** through the `jsonld` parser (oxjsonld), and **fromRdf**, **expand**, **flatten**,
+  **toRdf**, whose result each entry's load into a `Graph` must equal, and **fromRdf**, **expand**, **flatten**,
   **compact** + **frame** through the **native `sparq-jsonld` document pipeline**
   (`sparq_jsonld::from_rdf()` sq-oy1f.28 / `expand()` sq-kk1mq / `flatten()` sq-oy1f.26 /
   `compact::compact()` sq-oy1f.27 / `frame::frame()` sq-oy1f.29). **toRdf** compares the parsed
@@ -1222,10 +1242,8 @@ Rules that follow:
   are JSON-LD normal forms / a SELECT+RESHAPE (they drop/merge/prune/fill), so the oracle anchors on
   the expected document, not the input; **fromRdf** additionally keeps the round-trip leg where
   §8.1 is lossless. The floors only RISE; they reflect ACTUAL current pass
-  counts, not full conformance — the
-  remaining toRdf divergences are documented oxjsonld limits (remote/`@import` `@context` needs a
-  `LoadDocumentCallback`; `expandContext`/`rdfDirection` options not applied; a few
-  base-normalization edge cases + leniently-accepted negative tests), and fromRdf skips the
+  counts, not full conformance. Every toRdf case that JSON-LD 1.1 applies to passes. A `Graph` load
+  takes no `expandContext` or `rdfDirection` and refuses remote contexts, and fromRdf skips the
   one JSON-LD-1.0-only positive. The **compact** lane was RE-PINNED off the old engine-writer
   self-reparse oracle (which measured RDF losslessness of `graph_to_jsonld_compact`, not the
   Compaction Algorithm) onto the spec algorithm against the expected document, a strictly

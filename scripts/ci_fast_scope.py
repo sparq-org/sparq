@@ -68,7 +68,11 @@ EVERYTHING = sorted({*NEXTEST_TODAY, *DEDICATED, "sparq-conformance"})
 #: Members with no doctestable library: `cargo test -p <them> --doc` exits non-zero with
 #: "no library targets found in package", so they are never on the `--doc` command line.
 #: test_ci_fast_scope.py derives this from the crate tree, so it cannot drift.
-NO_DOCTESTS = {"sparq-bench", "sparq-cli", "sparq-py"}
+NO_DOCTESTS = {
+    "sparq-bench",
+    "sparq-cli",
+    "sparq-py",
+}
 #: The LWS server is linted and tested WITH its opt-in SAML suite: the released binary has
 #: it, it only adds code, and one build then runs every test of the crate, a new SAML test
 #: included. Every command line that names the crate takes the feature, or it would build
@@ -82,6 +86,9 @@ GUARD_SUITES = ("scripts.tests.test_ci_fast_scope", "scripts.tests.test_path_own
                 "scripts.tests.test_ci_exact_evaluator_paths",
                 "scripts.tests.test_ci_new_failure")
 _GUARD_INPUTS = ("scripts/", ".github/workflows/", ".github/actions/")
+#: A crate joins the workspace by its directory alone. Its manifest runs the guards, so a
+#: new sensitive crate that is missing from `_FULL_TIER` turns this check red.
+_CRATE_MANIFEST = re.compile(r"crates/[^/]+/Cargo\.toml")
 #: What the unsafe register and its count ratchet are derived from. Checked from the
 #: diff this selector already has, rather than from a second path filter reading a capped
 #: file list out of the API.
@@ -110,6 +117,7 @@ _EVERYTHING_PATHS: list[tuple[str, str]] = [
     ("scripts/ci_select.py", "the affected-set selector underneath"),
     ("ci/path-ownership.toml", "the ownership map this selection rests on"),
     ("scripts/ci_audit_inputs.py", "the audit that makes every out-of-crate read declared"),
+    ("scripts/workspace_members.py", "the member list that audit reads"),
     (".config/nextest.toml", "the test-runner profiles, including the slow list"),
     # The scripts this job's own steps run, whose legs are keyed on a crate rather than
     # on the script: a change to one of them is not visible in any closure either.
@@ -168,6 +176,7 @@ _FULL_TIER: list[tuple[str, str]] = [
     # The zkRDF entry comes FIRST: first match wins, and `sparq-zk*` would swallow it.
     ("crates/sparq-zkrdf/**", "the zkRDF verifier and the published-proof exchange"),
     ("crates/sparq-zk*/**", "the ZK prover/verifier estate"),
+    ("crates/sparq-whir/**", "the hash-based proof system of the exact engine"),
     ("crates/sparq-merkle-suite/**", "the frozen SHA Merkle suite a published proof commits to"),
     ("crates/sparq-vc/**", "verifiable credentials"),
     ("crates/sparq-canon/**", "RDF canonicalisation — every commitment is taken over its output"),
@@ -175,6 +184,7 @@ _FULL_TIER: list[tuple[str, str]] = [
     ("crates/sparq-mpc/**", "the multi-party computation protocols"),
     # -- what decodes bytes nobody in this repo wrote --------------------------
     ("crates/sparq-hdt/**", "a binary archive format decoded from untrusted bytes"),
+    ("crates/sparq-codec/**", "compressed RDF files decoded from untrusted bytes"),
     ("crates/sparq-parse/**", "compressed result frames decoded from untrusted bytes"),
     ("crates/sparq-jsonld/**", "the JSON-LD document pipeline"),
     ("crates/sparq-shaclc/**", "the SHACL compact-syntax parser"),
@@ -498,6 +508,8 @@ def plan(root: Path = ROOT, base: str | None = None) -> Plan:
                 return everything(f"{path}: {why}", paths, root, base_rev)
         ownership = ci_select.load_ownership_map(str(root / "ci/path-ownership.toml"))
         members = _members(root)
+        if not members:
+            raise ci_select.SelectorError("no readable workspace members under crates/")
         changed = _changed_crates(paths, members, ownership)
         if "Cargo.lock" in paths:
             moved, same_externals = _lock_changes(root, base_rev)
@@ -617,7 +629,8 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
         "conformance": str(conformance).lower(),
         # The unsafe register's own inputs, from this diff rather than a second filter.
         "unsafe_register": str(p.touches(_UNSAFE_INPUTS)).lower(),
-        "guards": str(p.tier == "full" or p.touches(_GUARD_INPUTS)).lower(),
+        "guards": str(p.tier == "full" or p.touches(_GUARD_INPUTS)
+                      or any(map(_CRATE_MANIFEST.fullmatch, p.paths))).lower(),
         # The input audit shells out to `cargo metadata`, which with a pinned
         # rust-toolchain.toml is itself a toolchain install — exactly what a diff with no
         # Rust effect may not pay for. It keys on `rust` alone, which costs nothing: the
@@ -629,7 +642,13 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
 
 #: What to run locally for a tier, printed by `--base`. One line per step the job runs.
 def _local_commands(values: dict[str, str]) -> list[str]:
-    out = ["python3 scripts/verify-paper-evidence.py",
+    out = ["python3 scripts/verify-paper-evidence.py --strict",
+           "python3 scripts/coverage-gate.py --check-tracked",
+           "python3 scripts/coverage-presence.py --check",
+           "python3 scripts/check-inference-report-drift.py",
+           "python3 scripts/check-feature-test-execution.py --check",
+           "python3 scripts/ci_audit_inputs.py --map-only",
+           "python3 scripts/publish-strip.py --check-tree",
            "python3 scripts/rust-dependency-graphs.py locks  # if a Cargo.toml or Cargo.lock changed"]
     if values["clippy_any"] == "true":
         out.append(f"cargo clippy {values['clippy']} {values['clippy_features']} "

@@ -102,7 +102,7 @@ const _: () = assert!(METHOD_VERSION == v3::VERSION);
 /// Parameter-set id for the fixed default V3 policy.
 pub const PARAMETER_SET: &str = "urn:sparq:vcq:params:risc0-exact:v3-default-policy";
 /// Backend pin: the vendored RISC Zero SDK version and the Succinct receipt kind.
-pub const BACKEND_PIN: &str = "urn:sparq:vcq:backend:risc0-zkvm:3.0.6:succinct";
+pub const BACKEND_PIN: &str = "urn:sparq:vcq:backend:risc0-zkvm:3.2.0:succinct";
 /// Query dialect: SPARQL 1.1 under the pinned V3 graph-result engine snapshot.
 pub const QUERY_DIALECT: &str = "urn:sparq:vcq:dialect:sparq-sparql11-graph-results:v3";
 /// Query fragment: queries the V3 static admission accepts.

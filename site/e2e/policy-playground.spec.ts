@@ -9,7 +9,7 @@ import type { Page } from "@playwright/test";
 import { SCENARIOS } from "../src/lib/policy";
 import { test, expect, gotoAppReady } from "./support";
 
-const GLUE = "**/wasm/policy/sparq_policy_wasm.js";
+const GLUE = "**/wasm/policy/sparq_policy_wasm.js*";
 const bundleBuilt = existsSync(
   fileURLToPath(new URL("../public/wasm/policy/sparq_policy_wasm_bg.wasm", import.meta.url)),
 );
@@ -167,10 +167,12 @@ test.describe("policy playground", () => {
 
   test("without the engine it shows captured decisions, says so, and can retry", async ({ page }) => {
     let loads = 0;
+    const urls = new Set<string>();
     let release!: () => void;
     const pending = new Promise<void>((resolve) => { release = resolve; });
     await page.route(GLUE, async (route) => {
       loads += 1;
+      urls.add(route.request().url());
       if (loads === 3) await pending;
       if (loads <= 3) return route.fulfill({ status: 404 });
       return route.fulfill({ contentType: "text/javascript", body: STAND_IN });
@@ -200,6 +202,7 @@ test.describe("policy playground", () => {
 
     await page.keyboard.press("Enter");
     await expect(demo.getByText("Runs in your tab")).toBeVisible();
+    expect(urls.size, "a browser may answer the same URL from its failed import").toBe(loads);
     await expect(decision.getByRole("button", { name: "Engine loaded" })).toBeFocused();
     await expect(decision.getByText("DENY")).toBeVisible();
   });

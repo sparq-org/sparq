@@ -46,7 +46,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Format
-        run: cargo fmt --manifest-path proof-methods/Cargo.toml -p sparq-vcq-disclosed -p sparq-vcq-tee -p sparq-verifiable-aggregate -p sparq-zk-answers -p sparq-mpc-proved-input --check
+        run: cargo fmt --manifest-path proof-methods/Cargo.toml -p sparq-vcq-disclosed -p sparq-vcq-tee -p sparq-vcq-tee-vbs -p sparq-vcq-tee-vbs-enclave-std -p sparq-vcq-tee-vbs-request -p sparq-verifiable-aggregate -p sparq-zk-answers -p sparq-mpc-proved-input --check
 
       - name: Tests
         run: cargo test --locked --release --manifest-path proof-methods/Cargo.toml --all-features

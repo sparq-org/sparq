@@ -133,7 +133,15 @@ impl ValidateService {
     /// and constraint.
     #[must_use]
     pub fn with_budget(mut self, budget: QueryBudget) -> Self {
-        self.budget = budget;
+        // The caller's query dialect does not apply to the shapes' queries.
+        self.budget = QueryBudget {
+            #[cfg(not(target_arch = "wasm32"))]
+            deadline: budget.deadline,
+            max_rows: budget.max_rows,
+            max_bytes: budget.max_bytes,
+            cancel: budget.cancel,
+            ..QueryBudget::unlimited()
+        };
         self
     }
 
@@ -156,7 +164,7 @@ impl ValidateService {
         let vars = request.vars().to_vec();
         let mut rows = Vec::new();
         let mut row = vec![None; group.columns];
-        crate::limits::with_budget(&self.budget, || {
+        crate::with_query_budget(self.budget.clone(), |_| {
             let limits = crate::limits::Limits::current();
             for (i, result) in results.iter().enumerate() {
                 if i % 1024 == 0 && limits.stopped(rows.len()) {
@@ -194,8 +202,8 @@ impl ValidateService {
                  or register the service with shapes",
             )?,
         };
-        let report = detached(|| {
-            crate::limits::with_budget(&self.budget, || {
+        let report = crate::with_query_budget(self.budget.clone(), |_| {
+            detached(|| {
                 let model = ShapesModel::parse(shapes);
                 #[cfg(feature = "shacl-af")]
                 if self.domain == crate::FactDomain::AssertedPlusInferred {
@@ -239,8 +247,11 @@ fn detached<T: Send>(f: impl FnOnce() -> T + Send) -> Result<T, String> {
         .stack_size(8 << 20)
         .build()
         .map_err(|e| e.to_string())?;
-    Ok(std::thread::scope(|s| s.spawn(|| pool.install(f)).join())
-        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+    let limits = crate::limits::Limits::current();
+    Ok(
+        std::thread::scope(|s| s.spawn(|| pool.install(|| limits.scope(f))).join())
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+    )
 }
 
 #[cfg(target_arch = "wasm32")]

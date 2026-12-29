@@ -21,8 +21,10 @@ SPEC = importlib.util.spec_from_file_location(
 selector = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(selector)
 BASE, HEAD = "a" * 40, "b" * 40
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
+import side_checks  # noqa: E402
 from _workflow_trigger_paths import classifier_globs, suite_paths, trigger_paths  # noqa: E402
+from workspace_members import workspace_members  # noqa: E402
 EXACT_INPUTS = ["zk/sparql-evaluator/fixtures/case.json", "crates/sparq-engine/src/exec.rs",
                 "crates/sparq-core/Cargo.toml", "crates/sparq-substrate/src/lib.rs",
                 "crates/sparq-vc/src/ecdsa.rs",
@@ -68,14 +70,6 @@ def _owning_workspace(crate: Path, data: dict):
     return None
 
 
-def _members(crate: Path, data: dict):
-    for pattern in data.get("workspace", {}).get("members", []):
-        matches = sorted(p for p in crate.glob(pattern) if (p / "Cargo.toml").is_file())
-        if not matches:
-            raise AssertionError(f"workspace member {pattern!r} in {crate} matches no crate")
-        yield from matches
-
-
 def _path_deps(crate: Path, data: dict):
     """Yield every local crate one manifest can build, resolving `workspace = true`."""
     tables = [(data.get(k, {}), crate) for k in DEP_KINDS]
@@ -107,7 +101,9 @@ def path_closure(seeds):
             continue
         seen.add(crate)
         data = _manifest(crate)
-        todo += list(_members(crate, data))
+        # A standalone guest has [package] and [workspace] but no other members.
+        if "workspace" in data and ("members" in data["workspace"] or "package" not in data):
+            todo.extend(crate / m for m in workspace_members(crate, data["workspace"]))
         todo += [crate / m for m in data.get("package", {}).get("metadata", {})
                  .get("risc0", {}).get("methods", [])]
         todo += list(_path_deps(crate, data))
@@ -245,7 +241,7 @@ class ExactEngine(unittest.TestCase):
     def test_the_run_on_main_covers_engine_and_adapter_inputs(self):
         paths = suite_paths("zk-exact-engine.yml")
         self.assertFalse(any(path.startswith("!") for path in paths))
-        for crate in ("sparq-zk-exact", "sparq-core", "sparq-engine", "sparq-substrate",
+        for crate in ("sparq-zk-exact", "sparq-zk-exact-wasm", "sparq-whir", "sparq-core", "sparq-engine", "sparq-substrate",
                       "sparq-merkle-suite", "sparq-zk", "sparq-canon"):
             self.assertIn(f"crates/{crate}/**", paths)
         for path in ("vendor/spargebra/**", "vendor/spargebra-shim/**", "proof-methods/answers/**",
@@ -254,13 +250,11 @@ class ExactEngine(unittest.TestCase):
             self.assertIn(path, paths)
         for script in re.findall(r"(?:python3|bash) (scripts/\S+)", ENGINE_WORKFLOW.read_text()):
             self.assertIn(script, paths)
-        for lint in (trigger_paths(ROOT / ".github/workflows/actionlint.yml", "pull_request"),
-                     suite_paths("actionlint.yml")):
-            self.assertIn(".github/workflows/**", lint)
+        self.assertIn(".github/workflows/**", side_checks.SETS["workflows"])  # actionlint's inputs
 
     def test_whole_suite_on_each_backend(self):
         jobs = workflow_jobs(ENGINE_WORKFLOW)
-        self.assertEqual(set(jobs), {"portable", "arkworks", "compact"})
+        self.assertEqual(set(jobs), {"portable", "arkworks", "bindings", "compact"})
         for backend, flags in (("portable", ""), ("arkworks", " --release --no-default-features")):
             job = jobs[backend]
             self.assertNotRegex(job, r"(?m)^ +(?:if|continue-on-error|matrix):")
@@ -273,6 +267,16 @@ class ExactEngine(unittest.TestCase):
         self.assertIn("bash scripts/tests/test_exact_routing.sh --no-default-features", jobs["arkworks"])
         for suite in ("test_exact_blinding", "test_bench_routing"):
             self.assertIn(f"python3 scripts/tests/{suite}.py", jobs["arkworks"])
+
+    def test_the_bindings_run_natively_in_node_and_in_a_browser(self):
+        job = workflow_jobs(ENGINE_WORKFLOW)["bindings"]
+        self.assertNotRegex(job, r"(?m)^ +(?:if|continue-on-error):")
+        for command in ("cargo test --locked --release -p sparq-whir -p sparq-zk-exact-wasm",
+                        "wasm-pack test --node --release",
+                        "wasm-pack test --node --release -- --locked -- --include-ignored",
+                        'node tests/js/node.mjs "$RUNNER_TEMP"',
+                        'node tests/js/browser.mjs "$RUNNER_TEMP"'):
+            self.assertRegex(job, rf"(?m)^ +(?:run: )?{re.escape(command)}$")
 
     def test_compact_step_requires_both_suites_and_a_successful_cargo_run(self):
         job = workflow_jobs(ENGINE_WORKFLOW)["compact"]
@@ -434,8 +438,8 @@ class ExactEvaluatorSelection(unittest.TestCase):
         proof, repeat = jobs["exact-evaluator"], jobs["guest-reproducibility"]
         self.assertIn("\n    timeout-minutes: 180\n", proof)
         self.assertIn("\n    timeout-minutes: 90\n", repeat)
-        self.assertIn("cache-key: zk-exact-evaluator-risc0-3.0.6-rust-1.97.0", proof)
-        self.assertIn("cache-key: zk-guest-reproducibility-risc0-3.0.6-rust-1.97.0", repeat)
+        self.assertIn("cache-key: zk-exact-evaluator-risc0-3.2.0-rust-1.97.0", proof)
+        self.assertIn("cache-key: zk-guest-reproducibility-risc0-3.2.0-rust-1.97.0", repeat)
         self.assertNotIn("sparq-guest-determinism", proof)
         self.assertNotIn("ci_exact_evaluator_evidence.py", repeat)
         self.assertIn("ci_exact_evaluator_evidence.py", proof)
@@ -447,8 +451,8 @@ class ExactEvaluatorSelection(unittest.TestCase):
     def test_both_jobs_require_shared_toolchain_action(self):
         jobs = workflow_jobs(EXACT_WORKFLOW)
         for name, output, key in (
-            ("exact-evaluator", "proof_required", "zk-exact-evaluator-risc0-3.0.6-rust-1.97.0"),
-            ("guest-reproducibility", "required", "zk-guest-reproducibility-risc0-3.0.6-rust-1.97.0"),
+            ("exact-evaluator", "proof_required", "zk-exact-evaluator-risc0-3.2.0-rust-1.97.0"),
+            ("guest-reproducibility", "required", "zk-guest-reproducibility-risc0-3.2.0-rust-1.97.0"),
         ):
             with self.subTest(job=name):
                 steps = jobs[name].split("\n      - ")[1:]
@@ -487,10 +491,10 @@ class ExactEvaluatorSelection(unittest.TestCase):
             self.assertEqual([line.strip() for line in header.splitlines()
                               if line.strip() and not line.strip().startswith("#")], expected)
         install = steps[0]
-        for digest, archive in (("615d961bfb81d318db5071d7548389c850e324ac7f421c075176daf26082a60a", "cli.tgz"),
+        for digest, archive in (("76a7b1459ebbf5ec664f8ab4d7b8d69735eaa993ec0fa444156e581aec03dbfc", "cli.tgz"),
                                 ("100b597d605b706bec94e1d32bfaaf5851df8d75173f986d4b56a3e90916be53", "rust.tar.gz")):
             self.assertIn(f'echo "{digest}  $tool_root/{archive}" | sha256sum --check --strict', install)
-        self.assertIn("https://github.com/risc0/risc0/releases/download/v3.0.6/", install)
+        self.assertIn("https://github.com/risc0/risc0/releases/download/v3.2.0/", install)
         self.assertIn("https://github.com/risc0/rust/releases/download/r0.1.97.0/", install)
         for export in ('echo "$tool_root/bin" >> "$GITHUB_PATH"',
                        'echo "RISC0_HOME=$tool_root/home" >> "$GITHUB_ENV"',
@@ -510,9 +514,7 @@ class ExactEvaluatorSelection(unittest.TestCase):
                                     "pull_request"), suite_paths("zk-exact-evaluator.yml")):
             self.assertIn(".github/actions/zk-exact-setup/**", paths)
         self.assertTrue(selector.relevant_path(".github/actions/zk-exact-setup/action.yml"))
-        for paths in (trigger_paths(ROOT / ".github/workflows/actionlint.yml", "pull_request"),
-                      suite_paths("actionlint.yml")):
-            self.assertIn(".github/actions/**", paths)
+        self.assertIn(".github/actions/**", side_checks.SETS["workflows"])  # actionlint's inputs
 
     def test_workflow_always_creates_the_gate_and_checks_classification(self):
         workflow = (Path(__file__).parents[2] / ".github/workflows/zk-exact-evaluator.yml").read_text()

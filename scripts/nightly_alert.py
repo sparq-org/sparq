@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Keep one open issue per workflow that has failed on main.
 
-Run by .github/workflows/nightly-alerts.yml after a run of a watched workflow on main completes:
-a scheduled one, one a push started, or one of the suites that post-merge.yml starts by
-`workflow_dispatch` (ci/post-merge.toml). Any other dispatch is somebody's own experiment and is
-ignored. One issue per workflow, whichever event failed: the record is keyed by the workflow's
-file name, and a later run of any of these events closes the episode. A run that was replaced while it waited concludes `cancelled` with no failed job
-and records nothing (see handle's "superseded or stopped" branch).
+nightly-alerts.yml handles outright failures. After each merge and on the hourly schedule,
+post-merge.yml runs `--catch-up` for every watched workflow. It checks for recoveries,
+advisory failures, timeouts and failures that sent no completion event to nightly-alerts.yml.
+
+Scheduled runs, pushes and dispatches of suites in ci/post-merge.toml share one issue per
+workflow file. A person's dispatch counts only when it does the same work as the suite.
 
 The description is status only and is rewritten each time: the jobs that failed and have not
 passed since, with the latest error text. A job leaves that list only by passing; one that
@@ -16,8 +16,8 @@ was skipped stays, marked as not run since. Comments are for news:
     overwrites it: those lanes try new inputs each night, so a later pass proves nothing
     about it, and their issue never claims a recovery;
   * a job that had not failed before in this episode, or a failure after a recorded pass.
-    An episode ends when every listed job has passed. The numbered shards of one job count
-    as that job here: which shard draws the failing test changes from night to night. A job
+    The issue closes when every listed job has passed, except on fuzz lanes. Numbered
+    shards count as one job because the failing test can move between shards. A job
     that passes and fails again while others stay red is silent by design.
 
 Runs can finish out of order (a long run outlasts the next one). A job that a newer completed run
@@ -28,11 +28,6 @@ run that was superseded or stopped by a person, which is not a failure.
 
 Comments carry a hidden marker and are posted before the description that records them, so a
 retry posts what is missing and nothing twice. Any API error is fatal.
-
-`--catch-up` handles the suites of ci/post-merge.toml whose newest finished runs no issue mentions
-yet. A run that a workflow's own token started does not start nightly-alerts.yml when it ends, so
-post-merge.yml calls this after each merge and once an hour. The token has an hourly limit of
-requests that the whole repository shares, so one listing serves every suite but the slow ones.
 
     GITHUB_REPOSITORY=owner/repo scripts/nightly_alert.py <run id> | --catch-up [--dry-run]
 """
@@ -45,22 +40,27 @@ import os
 import re
 import subprocess
 
+import main_health
 from lib import post_merge
 from lib.bot_issues import BOT, api, api_pages, fence, open_bot_issues
 from lib.run_outcomes import job_timed_out, no_runner_took_it, stopped_from_outside
 
 # Lanes that try new inputs every night.
 MOVING = {"differential.yml", "differential-update.yml", "fuzz.yml", "metamorph.yml"}
-# The events .github/workflows/nightly-alerts.yml starts this script for. The last one counts
-# only for the suites that post-merge.yml starts.
 WATCHED_EVENTS = ("schedule", "push", "workflow_dispatch")
-# --catch-up leaves a run alone for the first of these times, so that it does not race
-# nightly-alerts.yml. GitHub starts scheduled runs late or skips them, so a run counts for a day.
-# A pass costs a request at every call, so without an open issue to clear it counts for less. But
-# a run can pass with a red job in it (`continue-on-error`), and the slow suites below run again
-# only after weeks, so their passes count for the day too.
+# These workflows also run on a schedule or push. A dispatch listing would miss them.
+# The wiring tests check both sets against the workflows.
+SCHEDULED = {
+    "codeql.yml", "container-scan.yml", "miri.yml", "notation3tests.yml", "post-merge.yml",
+    "release-train.yml", "scorecard.yml", "slsa-builder-pin-review.yml", "supply-chain.yml",
+}
+# Only a job with continue-on-error can fail inside a passing run.
+ADVISORY = {
+    "ci.yml", "gui.yml", "mutants.yml", "nightly-full-sweep.yml",
+    "site-e2e-hero.yml", "site-visual.yml",
+}
+# Give the immediate failure alert a head start. Other results have no competing writer.
 CATCH_UP_AFTER, CATCH_UP_UNTIL = timedelta(minutes=30), timedelta(days=1)
-CATCH_UP_PASS_UNTIL = timedelta(hours=2)
 # A run is listed by when it was created. It may wait and work for a day before it finishes, and
 # these for longer.
 CATCH_UP_RUNNING, CATCH_UP_SLOW = timedelta(days=1), {"mutants.yml": timedelta(days=14)}
@@ -95,8 +95,14 @@ def code(text: str) -> str:
     return "`" + text.replace("`", "'") + "`"
 
 
+def attempt_url(run: dict) -> str:
+    # A retry keeps the run id and URL. Its result still needs to reach the issue.
+    url = run["html_url"]
+    return url if run["run_attempt"] == 1 else f"{url}/attempts/{run['run_attempt']}"
+
+
 def link(run: dict) -> str:
-    return f"[{run['created_at'][:10]}]({run['html_url']})"
+    return f"[{run['created_at'][:10]}]({attempt_url(run)})"
 
 
 def read_run(run: dict) -> tuple[dict, dict]:
@@ -109,6 +115,10 @@ def read_run(run: dict) -> tuple[dict, dict]:
         if outcome == "success":
             verdicts.setdefault(name, {"state": "passed", "run": run["id"]})
         if outcome not in ("failure", "timed_out", "cancelled"):
+            continue
+        # A job that never got a runner cannot have hit its execution limit.
+        if (run["conclusion"] == outcome == "cancelled" and job.get("runner_id") == 0
+                and not job.get("runner_name") and job.get("steps") == []):
             continue
         notes = [a["message"] or "" for a in api_pages(f"check-runs/{job['id']}/annotations")
                  if a["annotation_level"] == "failure"]
@@ -164,16 +174,19 @@ def newer_runs(run: dict) -> list[dict]:
                   key=lambda r: r["id"])
 
 
+def issue_state(issue: dict) -> dict:
+    # Only the first match counts. Job names and error text further down are not ours.
+    found = STATE_RE.search(issue["body"] or "")
+    try:
+        return json.loads(found[1]) if found else {}
+    except ValueError:
+        return {}
+
+
 def find_issue(lane: str, issues: list[dict] | None = None) -> tuple[dict | None, dict]:
-    """The lane's open issue and the state recorded in its description. Only the first
-    match counts: job names and error text further down are not ours. `issues`: the open
-    ones, when the caller has just read them."""
+    """The lane's open issue and the state recorded in its description."""
     for issue in open_bot_issues() if issues is None else issues:
-        found = STATE_RE.search(issue["body"] or "")
-        try:
-            state = json.loads(found[1]) if found else {}
-        except ValueError:
-            state = {}
+        state = issue_state(issue)
         if state.get("lane") == lane:
             return issue, state
         if not state and issue["title"].startswith(f"[nightly] {lane} "):
@@ -205,8 +218,9 @@ def render(lane: str, latest: dict, state: dict, errors: dict, findings: int) ->
     # `>` is escaped so that no job name can end the HTML comment early.
     packed = json.dumps(state, ensure_ascii=False).replace(">", "\\u003e")
     lines = [
-        "> 🤖 Kept current by `.github/workflows/nightly-alerts.yml`, which overwrites this "
-        "description. Close the issue when the lane is healthy and its findings are settled.",
+        "> 🤖 Updated by `scripts/nightly_alert.py`. "
+        + ("Close this issue once the findings are settled." if lane in MOVING else
+           "This issue closes when all failing jobs have passed."),
         f"<!-- nightly-alert {packed} -->", "", status, "",
         f"- **Latest run:** {link(latest)}, `{latest['conclusion']}`, on `{latest['event']}`, "
         f"commit {latest['head_sha']}",
@@ -242,7 +256,8 @@ def render(lane: str, latest: dict, state: dict, errors: dict, findings: int) ->
 
 
 def handle(run: dict, dry_run: bool = False, issues: list[dict] | None = None) -> str:
-    """Bring the lane's issue up to date with one completed run; returns what was done."""
+    """Update one issue. Catch-up supplies its open issues and only the newest verdict
+    plus any later cancellations, so it has already ruled out a newer verdict."""
     lane = lane_of(run)
     if not watched(run):
         return f"{lane}: started by hand, nothing to record"
@@ -254,7 +269,7 @@ def handle(run: dict, dry_run: bool = False, issues: list[dict] | None = None) -
     issue, old = find_issue(lane, issues)
     if issue is None and run["conclusion"] == "success" and not open_jobs(verdicts):
         return f"{lane}: passing, no open issue"
-    newer = newer_runs(run)
+    newer = newer_runs(run) if issues is None else []
     for other in newer:
         verdicts.pop(WHOLE_RUN, None)
         for job in api_pages(f"actions/runs/{other['id']}/jobs", "jobs"):
@@ -293,9 +308,13 @@ def handle(run: dict, dry_run: bool = False, issues: list[dict] | None = None) -
     posted = {m[1] for c in (api_pages(f"issues/{issue['number']}/comments") if issue else [])
               if c["user"]["login"] == BOT and (m := MARK_RE.match(c["body"]))}
     findings = sum(mark.startswith("finding") for mark in posted | set(comments))
-    body = render(lane, latest, {"lane": lane, "since": since, "jobs": jobs}, errors, findings)
+    # A late alert links to the newest run, but has only processed its own attempt.
+    state = {"lane": lane, "since": since, "jobs": jobs, "handled": attempt_url(run)}
+    body = render(lane, latest, state, errors, findings)
     todo = [f"<!-- nightly-alert {mark} -->\n{text}" for mark, text in comments.items()
             if mark not in posted]
+    close = (run["conclusion"] == "success" and not open_jobs(jobs)
+             and lane not in MOVING and not findings)
     if dry_run:
         return "\n\n=== comment ===\n".join([body, *todo])
 
@@ -303,10 +322,19 @@ def handle(run: dict, dry_run: bool = False, issues: list[dict] | None = None) -
     if issue is None:
         issue = api("issues", "POST", title=f"[nightly] {lane} failures on main", body=body)
         action = "opened"
+        if issues is not None:
+            issues.append(issue)
     for text in todo:
         api(f"issues/{issue['number']}/comments", "POST", body=text)
     if action == "updated":
-        api(f"issues/{issue['number']}", "PATCH", body=body)
+        fields = {"state": "closed"} if close else {}
+        api(f"issues/{issue['number']}", "PATCH", body=body, **fields)
+        if close:
+            action = "closed"
+            if issues is not None:
+                issues.remove(issue)
+        else:
+            issue["body"] = body
     return f"{lane}: {action} #{issue['number']}, {len(todo)} comment(s)"
 
 
@@ -316,17 +344,32 @@ def catch_up(dry_run: bool = False) -> bool:
 
     def created(running: timedelta) -> str:
         return f"{now - CATCH_UP_UNTIL - running:%Y-%m-%dT%H:%M:%SZ}"
+
     issues = open_bot_issues()
     # Closed ones too: closing one must not make the next call open another for the same run.
-    known = "\n".join(i["body"] or "" for i in issues + api_pages(
+    closed = api_pages(
         f"issues?state=closed&creator=github-actions%5Bbot%5D&since={created(CATCH_UP_RUNNING)}")
-        if i["user"]["login"] == BOT)
+    known = set()
+    for issue in issues + closed:
+        if issue["user"]["login"] != BOT or "pull_request" in issue:
+            continue
+        if handled := issue_state(issue).get("handled"):
+            known.add(handled)
+        else:
+            # Older issues recorded attempts only as links.
+            known.update(re.findall(r"\]\(([^)]+)\)", issue["body"] or ""))
+
+    # Share one listing across dispatches. Only scheduled and long-running workflows
+    # need their own listing. A repository-wide push listing includes unrelated runs.
     listed = {}
-    for path, running in {"actions": CATCH_UP_RUNNING, **{
-            f"actions/workflows/{lane}": time for lane, time in CATCH_UP_SLOW.items()}}.items():
+    sources = {"actions": CATCH_UP_RUNNING}
+    for lane in sorted(SCHEDULED | CATCH_UP_SLOW.keys()):
+        sources[f"actions/workflows/{lane}"] = CATCH_UP_SLOW.get(lane, CATCH_UP_RUNNING)
+    for path, running in sources.items():
+        event = "&event=workflow_dispatch" if path == "actions" else ""
         try:
             listed |= {run["id"]: run for run in api_pages(
-                f"{path}/runs?branch=main&event=workflow_dispatch&status=completed"
+                f"{path}/runs?branch=main{event}&status=completed"
                 f"&created=%3E%3D{created(running)}", "workflow_runs")}
         except UNEXPECTED as error:
             print(f"::error::{path}: its runs could not be listed: {error}")
@@ -336,22 +379,28 @@ def catch_up(dry_run: bool = False) -> bool:
         if watched(run):
             lanes.setdefault(lane_of(run), []).append(run)
     for lane, runs in lanes.items():
-        fresh = issues
+        pending = []
         for run in runs:
-            if f"({run['html_url']})" in known:
+            result = run["conclusion"]
+            if result not in (*VERDICTS, "cancelled"):
+                continue
+            if attempt_url(run) in known:
                 break
             age = now - datetime.fromisoformat(run["updated_at"])
-            no_news = (run["conclusion"] == "success" and lane not in CATCH_UP_SLOW
-                       and find_issue(lane, issues)[0] is None)
-            if CATCH_UP_AFTER <= age <= (CATCH_UP_PASS_UNTIL if no_news else CATCH_UP_UNTIL):
-                try:
-                    print(handle(run, dry_run, fresh))
-                except UNEXPECTED as error:
-                    print(f"::error::{lane}: {error}")
-                    ok = False
-                fresh = None  # it may have opened or changed the suite's issue
-            if run["conclusion"] in VERDICTS:
-                break  # it judges every older run
+            if result == "success" and lane not in ADVISORY and find_issue(lane, issues)[0] is None:
+                break
+            immediate_alert = result not in ("success", "cancelled")
+            if age <= CATCH_UP_UNTIL and (not immediate_alert or age >= CATCH_UP_AFTER):
+                pending.append(run)
+            if result in VERDICTS:
+                break  # only cancellations need the previous verdict too
+        # Keep a later timeout as the latest run, even if the previous verdict also failed.
+        for run in reversed(pending):
+            try:
+                print(handle(run, dry_run, issues))
+            except UNEXPECTED as error:
+                print(f"::error::{lane}: {error}")
+                ok = False
     return ok
 
 
@@ -359,12 +408,14 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("run_id", type=int, nargs="?")
     ap.add_argument("--catch-up", action="store_true",
-                    help="handle the recent runs of ci/post-merge.toml's suites instead")
+                    help="handle recent runs of all watched workflows on main")
     ap.add_argument("--dry-run", action="store_true",
                     help="print the description and comments; write nothing")
     args = ap.parse_args()
     if args.catch_up == (args.run_id is not None):
         ap.error("give a run id or --catch-up")
+    if args.dry_run and not os.environ.get("GITHUB_REPOSITORY"):
+        os.environ["GITHUB_REPOSITORY"] = main_health.remote_url()
     if args.catch_up:
         raise SystemExit(0 if catch_up(args.dry_run) else 1)
     print(handle(api(f"actions/runs/{args.run_id}"), args.dry_run))

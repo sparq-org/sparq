@@ -97,7 +97,7 @@ class ProvenanceControls(unittest.TestCase):
                             self.check()
 
     def test_resolved_edge_packages_must_be_the_exact_vendor_paths(self):
-        versions = {"risc0-zkvm": "3.0.6", "risc0-zkos-v1compat": "2.2.3"}
+        versions = {"risc0-zkvm": "3.2.0", "risc0-zkos-v1compat": "2.2.3"}
         metadata = {"resolve": {"nodes": [{"id": name} for name in versions]},
                     "packages": [{"name": name, "id": name, "version": version, "source": None,
                                   "manifest_path": str(self.root / f"{name}-{version}" / "Cargo.toml")}
@@ -135,7 +135,7 @@ class ProvenanceControls(unittest.TestCase):
         inventory = self.root / "UPSTREAM.json"
         data = json.loads(inventory.read_text())
         package = next(p for p in data["packages"] if p["name"] == "risc0-zkvm")
-        patch = self.root / "risc0-zkvm-3.0.6.patch"
+        patch = self.root / "risc0-zkvm-3.2.0.patch"
         content = patch.read_bytes().replace(b"a/Cargo.toml", b"a/nested/Cargo.toml")
         content = content.replace(b"b/Cargo.toml", b"b/nested/Cargo.toml")
         self.assertNotEqual(content, patch.read_bytes())

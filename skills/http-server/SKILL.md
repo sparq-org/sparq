@@ -585,8 +585,8 @@ curl -G http://127.0.0.1:3030/sparql \
 > read with `Accept: application/ld+json` is served as the engine's *flattened* JSON-LD (a
 > `{"@graph": […]}` node-object document that `toRdf`-round-trips to the same graph), and a GSP
 > `PUT`/`POST` with `Content-Type: application/ld+json` is parsed into the store via the engine's
-> JSON-LD parser (a body nesting arrays and objects more than 128 levels deep, or chaining `@context` term
-> definitions more than 128 long, is a `400`). Toggleable off via `--no-default-features --features server`: then
+> JSON-LD parser (a body nesting arrays and objects about 128 levels deep, or chaining `@context` term
+> definitions that long, is a `400`). Toggleable off via `--no-default-features --features server`: then
 > `application/ld+json` is unrecognised — a Graph Store read that accepts only it falls back to a
 > supported graph format, a CONSTRUCT/DESCRIBE is a `406`, and a write body in it is a plain `415`
 > — byte-identical to a JSON-LD-disabled build. The service description lists JSON-LD as a result
@@ -637,12 +637,13 @@ curl -G http://127.0.0.1:3030/sparql \
 
 <!-- value-join: comment separates the two adjacent blockquotes (markdownlint MD028). -->
 
-> **Default-on equality value join (`value-join` feature).** The server's default set also
-> lights sparq-engine's equality value join: `FILTER(?a = ?b)` across otherwise disconnected
-> pattern groups runs as a hash join instead of a cross product, under the query deadline and
-> for ASK and LIMIT too. `--max-query-rows` and `--max-query-bytes` count its inputs, keys and
-> output. If they exceed a cap, eligible queries retry once with the original plan.
-> The original FILTER rechecks every joined row.
+> **Default-on equality value join (`value-join` feature).** A `FILTER(?a = ?b)` across
+> disconnected pattern groups can use a hash join, including for ASK and LIMIT. Date
+> and dateTime keys retain exact fractional seconds and timezone presence. The original
+> FILTER rechecks candidates. Both `--max-query-rows` and `--max-query-bytes` apply to
+> each input, the hash index and the cumulative pairs considered by each join, including
+> exact fallback comparisons and pairs rejected by filters. If they exceed a cap, eligible
+> queries retry once with the original plan. ANALYZE honors the cap under a deadline alone. A count marked `stopped at cap` has no q-error.
 
 **2. EXPLAIN a query plan (no execution) or analyze (execute + per-operator trace).**
 `text/plain` response. Use `explain` / `explain=plan` (or `Accept: text/x-sparq-explain`)
@@ -1312,6 +1313,9 @@ fewer typos, higher `score`, preferred language, then text.
 With the optional `complete-rank` feature, `rank=importance` sets `score` to the IRI's PageRank
 in the default graph. Predicate-only IRIs score zero. Without `rank`, every score is zero.
 An unsupported `rank`, including `importance` without the feature, returns `400`.
+
+Eight completions run at a time and the others wait. A request that gets no answer within the query
+timeout returns `503`; the first one after a write builds the index again, which can take that long.
 
 ```sh
 cargo run -p sparq-server --features complete -- data.ttl --complete

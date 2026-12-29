@@ -449,7 +449,7 @@ jobs:
           done
 
   wasm:
-    name: wasm build (sparq-wasm + sparq-reason-wasm + sparq-rsp-wasm + sparq-text-wasm + sparq-shacl-wasm + sparq-solid)
+    name: wasm build (sparq-wasm + sparq-reason-wasm + sparq-rsp-wasm + sparq-text-wasm + sparq-forms-wasm + sparq-shacl-wasm + sparq-solid)
     runs-on: ubuntu-latest
     concurrency:
       group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-wasm', github.run_id) }}
@@ -482,7 +482,7 @@ jobs:
       - name: clippy (wasm32 target, shacl feature, deny warnings)
         run: cargo clippy -p sparq-wasm --target wasm32-unknown-unknown --all-targets --features shacl -- -D warnings
       # sq-dvyi: also build + clippy WITH the opt-in `jsonld` feature (the
-      # site REPL's JSON-LD upload/URL path) so the oxjsonld-linked surface is
+      # site REPL's JSON-LD upload/URL path) so the JSON-LD surface is
       # gate-protected on wasm32. The DEFAULT bundle stays JSON-LD-free (perf floor).
       # The site builds `shacl,jsonld` together, so the combined feature set is built too.
       - name: Build sparq-wasm for the browser target (jsonld feature)
@@ -493,8 +493,8 @@ jobs:
         run: cargo clippy -p sparq-wasm --target wasm32-unknown-unknown --all-targets --features jsonld -- -D warnings
       # sq-yz27r (#3251): also build + clippy WITH the opt-in
       # `jsonld-contexts` feature (the `Store::loadJsonLdWithContexts` binding, which
-      # installs an oxjsonld LoadDocumentCallback over a host-supplied context map so a
-      # VC naming its `@context` by URL parses in-tab). It links `oxjsonld` DIRECTLY
+      # installs a document loader over a host-supplied context map so a
+      # VC naming its `@context` by URL parses in-tab). It names `sparq-jsonld` directly
       # rather than only through sparq-core, so the wasm32 build of that surface needs
       # its own gate step. NOT in the published bundle (build:wasm) yet; the DEFAULT
       # bundle stays byte-identical (module is fully cfg'd out).
@@ -590,6 +590,10 @@ jobs:
         run: cargo build -p sparq-text-wasm --target wasm32-unknown-unknown
       - name: clippy (wasm32 target, sparq-text-wasm, deny warnings)
         run: cargo clippy -p sparq-text-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - name: Build sparq-forms-wasm for the browser target
+        run: cargo build -p sparq-forms-wasm --target wasm32-unknown-unknown
+      - name: clippy (wasm32 target, sparq-forms-wasm, deny warnings)
+        run: cargo clippy -p sparq-forms-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
       # The federated query planner bundle (sparq-fedplan behind a JSON API). Single feature state.
       - name: Build sparq-fedplan-wasm for the browser target
         run: cargo build -p sparq-fedplan-wasm --target wasm32-unknown-unknown
@@ -627,6 +631,12 @@ jobs:
         run: cargo build -p sparq-dl-wasm --target wasm32-unknown-unknown
       - name: clippy (wasm32 target, sparq-dl-wasm, deny warnings)
         run: cargo clippy -p sparq-dl-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+      # The post-quantum answer bindings. Not in wasm-deps-guard.sh: the proof stack
+      # links rayon, which runs on the calling thread on wasm32.
+      - name: Build sparq-zk-exact-wasm for the browser target
+        run: cargo build -p sparq-zk-exact-wasm --target wasm32-unknown-unknown
+      - name: clippy (wasm32 target, sparq-zk-exact-wasm, deny warnings)
+        run: cargo clippy -p sparq-zk-exact-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
       # The ODRL evaluator bundle behind the site's usage-control demo. One feature state.
       - name: Build sparq-policy-wasm for the browser target
         run: cargo build -p sparq-policy-wasm --target wasm32-unknown-unknown
@@ -672,6 +682,9 @@ jobs:
       - name: Headless wasm tests (wasm-pack test --node)
         working-directory: crates/sparq-wasm
         run: wasm-pack test --node
+      - name: Test Store.deriveForm in Node
+        working-directory: crates/sparq-wasm
+        run: wasm-pack test --node --features forms
       # sq-yqi1 (#162): run the headless wasm tests WITH the shacl feature
       # so the real exported `Store::validate(...)` binding is exercised in a genuine
       # wasm runtime (conforming + violating reports + the JsError parse-error arm).
@@ -730,6 +743,9 @@ jobs:
       # `cargo build --target wasm32` never runs.
       - name: Headless wasm tests (sparq-text-wasm, wasm-pack test --node)
         working-directory: crates/sparq-text-wasm
+        run: wasm-pack test --node
+      - name: Headless wasm tests (sparq-forms-wasm, wasm-pack test --node)
+        working-directory: crates/sparq-forms-wasm
         run: wasm-pack test --node
       # Drive the REAL #[wasm_bindgen] FederationPlanner export
       # (crates/sparq-fedplan-wasm/tests/web.rs), including the thrown Error the native
@@ -1916,13 +1932,13 @@ jobs:
             conformance-scoreboard.md
 
   jsonld-conformance:
-    # Native sparq-jsonld API operations and a separate non-EARL Graph/oxjsonld
-    # ingest ratchet share the pinned toRdf manifest. HTML and remote documents
+    # Native sparq-jsonld API operations. Each toRdf entry must also load into a
+    # sparq-core Graph with the same result. HTML and remote documents
     # use native API operations with local manifest responses; framing uses the
     # separate pinned w3c/json-ld-framing suite. The opt-in jsonld-suite feature
     # enables this runner; the generic workspace build compiles its self-SKIP test.
     # Every floor is sourced from src/floors/<lane>.rs by the runner, central
-    # scoreboard and grep gate below. Ingest also enforces its failure ceiling.
+    # scoreboard and grep gate below.
     name: W3C JSON-LD 1.1 conformance (ratcheted API and framing suites)
     runs-on: ubuntu-latest
     concurrency:
@@ -2005,8 +2021,6 @@ jobs:
             echo "$n"
           }
           TORDF_FLOOR=$(floor_of to_rdf)
-          TORDF_INGEST_FLOOR=$(floor_of to_rdf_ingest)
-          TORDF_INGEST_CEILING=$(sed -nE 's/^pub const FAIL_CEILING: usize = ([0-9]+);/\1/p' crates/sparq-conformance/src/floors/to_rdf_ingest.rs)
           FROMRDF_FLOOR=$(floor_of from_rdf)
           COMPACT_FLOOR=$(floor_of compact)
           FRAME_FLOOR=$(floor_of frame)
@@ -2024,11 +2038,6 @@ jobs:
           fi
           # runner prints: "TOTAL toRdf <pass> <fail> <skip> (floor F)"
           TORDF_PASS=$(grep -E '^TOTAL toRdf ' jsonld-conformance.out | awk '{print $3}' | head -1)
-          TORDF_INGEST_PASS=$(grep -E '^TOTAL toRdf-ingest ' jsonld-conformance.out | awk '{print $3}' | head -1)
-          TORDF_INGEST_FAIL=$(grep -E '^TOTAL toRdf-ingest ' jsonld-conformance.out | awk '{print $4}' | head -1)
-          echo "JSON-LD Graph/oxjsonld ingest pass: ${TORDF_INGEST_PASS:-unknown} (floor $TORDF_INGEST_FLOOR); fail: ${TORDF_INGEST_FAIL:-unknown} (ceiling $TORDF_INGEST_CEILING); excluded from EARL"
-          [ -n "$TORDF_INGEST_PASS" ] && [ "$TORDF_INGEST_PASS" -ge "$TORDF_INGEST_FLOOR" ] || { echo "::error::JSON-LD toRdf-ingest regressed below the ratchet"; exit 1; }
-          [ -n "$TORDF_INGEST_FAIL" ] && [ -n "$TORDF_INGEST_CEILING" ] && [ "$TORDF_INGEST_FAIL" -le "$TORDF_INGEST_CEILING" ] || { echo "::error::JSON-LD toRdf-ingest failure ceiling exceeded"; exit 1; }
           FROMRDF_PASS=$(grep -E '^TOTAL fromRdf ' jsonld-conformance.out | awk '{print $3}' | head -1)
           COMPACT_PASS=$(grep -E '^TOTAL compact ' jsonld-conformance.out | awk '{print $3}' | head -1)
           FRAME_PASS=$(grep -E '^TOTAL frame ' jsonld-conformance.out | awk '{print $3}' | head -1)
@@ -3163,8 +3172,8 @@ jobs:
     # sites per crate (a hermetic, build-free source scan that strips comments/strings)
     # and FAILS if any crate rose above its committed snapshot in bench/unsafe-snapshot.json
     # without a corresponding compliance/memsafety/unsafe-register.md update + re-seed.
-    # The site check also rejects stale locations, missing rows and duplicates,
-    # including source moves that leave per-crate counts unchanged.
+    # The site check also rejects stale site names, missing rows and duplicates,
+    # including changes that leave per-crate counts unchanged.
     # Unlike `geiger` this is a hard gate (no continue-on-error). No cargo
     # build / cargo-geiger needed: geiger cannot run the virtual workspace manifest and
     # is too heavy/flaky for a gating lane (hence its `|| true`); the deterministic
