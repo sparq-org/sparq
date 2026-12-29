@@ -200,7 +200,7 @@ pub(super) fn try_join(
                 return Ok(b);
             }
             let prepared = prepare_bgp(graph, patterns)?;
-            eval_bgp_binary_capped(graph, local, patterns, filters, cap, prepared)
+            eval_bgp_binary_capped(graph, local, patterns, filters, cap, prepared, None)
         })
         .map(Some);
     }

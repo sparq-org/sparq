@@ -41,6 +41,7 @@ pub mod http;
 mod limits;
 mod reclaim;
 pub mod reconcile;
+mod replica;
 pub mod sparq;
 pub mod sparql;
 // SystemTime ↔ `xsd:dateTime` round-trip for the `pss:modified` index timestamp (jx3c). Kept in the
@@ -66,6 +67,8 @@ pub struct Lifecycle {
     /// Set when a drain or shutdown begins. A re-encryption pass ends before its next body or reclaim.
     #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
     pub(crate) crypt_stop: std::sync::atomic::AtomicBool,
+    #[cfg(all(feature = "log-shipping", not(target_arch = "wasm32")))]
+    role: replica::Role,
     held: std::sync::atomic::AtomicBool,
     /// The backend has stopped for good: every later operation fails until the process restarts.
     #[cfg(not(target_arch = "wasm32"))]
@@ -970,7 +973,12 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
     /// 1 → 0), never a decision — authorization has already run upstream of every caller (see
     /// [`body_cache`]'s no-bypass argument). `Ok(None)` means the blob is absent — see
     /// [`read_through`](Self::read_through) for why that is usually a benign race.
-    async fn try_fetch_body(&self, iri: &str, meta: &ResourceMeta) -> ServerResult<Option<Bytes>> {
+    async fn fetch_snapshot_bytes(
+        &self,
+        iri: &str,
+        meta: &ResourceMeta,
+    ) -> ServerResult<Option<Bytes>> {
+        self.check_decoder(&meta.blob_key)?;
         let scope = self.body_scope(iri).await?;
         let scoped = self.blob.requires_envelope();
         // Plaintext history can restore an immutable body at a new resource IRI.
@@ -1040,7 +1048,10 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
     }
 
     async fn maybe_fold_appends(&self, iri: &str, meta: &ResourceMeta, body: &Bytes) {
-        if meta.append_seq < APPEND_FOLD_THRESHOLD || !sparq::appendable(&meta.content_type) {
+        if self.lifecycle.is_replica()
+            || meta.append_seq < APPEND_FOLD_THRESHOLD
+            || !sparq::appendable(&meta.content_type)
+        {
             return;
         }
         let now = crate::clock::now();
@@ -1144,6 +1155,7 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
                     self.maybe_fold_appends(iri, &meta, &body).await;
                     return Ok(Resource { body, meta });
                 }
+                Err(e) if self.lifecycle.is_replica() => return Err(e),
                 Ok(None) | Err(ServerError::ResourceChanged) => {}
                 Err(e) => return Err(e),
             }
@@ -1155,7 +1167,7 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
             let current = self.get_meta_mapped(iri).await?;
             if current.blob_key == meta.blob_key {
                 // The index still points at the missing blob: not a race, a real inconsistency.
-                return Err(ServerError::Storage("byte/index inconsistency".into()));
+                return Err(self.lifecycle.missing_object());
             }
             meta = current;
         }
@@ -1225,6 +1237,7 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
                 chunk
                     .iter()
                     .map(|record| async move {
+                        self.check_decoder(&record.blob_key)?;
                         self.blob
                             .get_scoped(scope, &record.blob_key)
                             .await
@@ -1480,6 +1493,7 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
     // Reserve before the backend can expose the key to a listing. The caller
     // retains the guard until the index operation has settled.
     fn reserve_blob_key(&self, iri: &str) -> ServerResult<(String, BlobReservation<'_>)> {
+        self.lifecycle.require_writer().map_err(map_sparq)?;
         let key = Self::mint_blob_key(iri, self.blob.requires_envelope())?;
         let guard = self
             .lifecycle
@@ -1762,6 +1776,7 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
         self.delete(member, None).await
     }
     async fn sweep_history(&self, now: std::time::SystemTime, limit: usize) -> ServerResult<usize> {
+        self.lifecycle.require_writer().map_err(map_sparq)?;
         let versions_before = now
             .checked_sub(self.history.versions_retention)
             .unwrap_or(std::time::UNIX_EPOCH);
@@ -2356,7 +2371,7 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
         let current = self.get_meta_mapped(iri).await?;
         if current.blob_key == meta.blob_key {
             // The index still points at the missing blob: not a race, a real inconsistency.
-            return Err(ServerError::Storage("byte/index inconsistency".into()));
+            return Err(self.lifecycle.missing_object());
         }
         Err(ServerError::ResourceChanged)
     }

@@ -223,6 +223,62 @@ pub mod distinct_pushdown_testing {
     }
 }
 
+/// Test-only surface for the streamed joins of [`query_json_stream_with_budget`]. The
+/// settings and counters belong to the current thread. NOT part of the stable query API.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub mod stream_pipeline_testing {
+    use crate::exec::stream_pipeline::testing::{CONFIG, STATS};
+
+    /// Enables/disables streamed joins, returning the previous value.
+    pub fn set_enabled(v: bool) -> bool {
+        let mut config = CONFIG.get();
+        let previous = std::mem::replace(&mut config.enabled, v);
+        CONFIG.set(config);
+        previous
+    }
+
+    /// Sets the rows of the first and the largest block, and the estimated number of
+    /// solutions from which a query is streamed. Returns the previous values.
+    pub fn set_blocks(first: usize, max: usize, min_rows: usize) -> (usize, usize, usize) {
+        let mut config = CONFIG.get();
+        let previous = (config.block_first, config.block_max, config.min_rows);
+        (config.block_first, config.block_max, config.min_rows) = (first, max, min_rows);
+        CONFIG.set(config);
+        previous
+    }
+
+    /// Sets the number of rows from which a step may use the worker pool. Returns the
+    /// previous value.
+    pub fn set_parallel_rows(rows: usize) -> usize {
+        let mut config = CONFIG.get();
+        let previous = std::mem::replace(&mut config.parallel_rows, rows);
+        CONFIG.set(config);
+        previous
+    }
+
+    /// Clears the counters.
+    pub fn reset_stats() {
+        STATS.take();
+    }
+
+    /// Steps that ran on the worker pool since the last [`reset_stats`].
+    pub fn parallel_steps() -> usize {
+        STATS.get().parallel
+    }
+
+    /// Queries streamed, blocks finished and joined rows before filtering.
+    pub fn stats() -> (usize, usize, usize) {
+        let s = STATS.get();
+        (s.streamed, s.blocks, s.joined)
+    }
+
+    /// Hash, merge and bind joins that sent blocks since the last [`reset_stats`].
+    pub fn joins() -> [usize; 3] {
+        STATS.get().joins
+    }
+}
+
 /// Test-only: runs `f` with the plans whose intermediate results row and byte
 /// caps have always measured, so a differential test can compare them with the
 /// plans that [`QueryBudget`] caps normally try first. Queries without such a
@@ -743,6 +799,7 @@ pub trait SpatialProvider: Send + Sync {
     /// Real batches start at zero and run in order. Decline on a stale or different
     /// dictionary, unsupported relation, or any doubt. Serving a join assumes
     /// the registered functions are deterministic and agree with this index.
+    /// Only called with the default feature `spatial-join`.
     fn join_candidates(
         &self,
         _query: &SpatialJoinQuery<'_>,
@@ -1514,10 +1571,10 @@ pub fn query_json_prepared_with_budget(
 /// streamed body never holds a second whole-result copy in memory.
 const JSON_CHUNK_BYTES: usize = 64 * 1024;
 
-/// [`query_json_with_budget`] as an ordered sequence of chunks whose concatenation is
-/// **byte-identical** to the single-string result — the server streams these as one
-/// HTTP body instead of concatenating a giant `String` (T16), which removes the
-/// second whole-result copy from peak memory on large SELECTs.
+/// [`query_json_with_budget`] as an ordered sequence of chunks — the server streams these
+/// as one HTTP body instead of concatenating a giant `String` (T16), which removes the
+/// second whole-result copy from peak memory on large SELECTs. The concatenation is the
+/// document of [`query_json_stream_with_budget`], including its order of solutions.
 pub fn query_json_chunks_with_budget(graph: &Graph, sparql: &str, budget: &QueryBudget) -> Result<Vec<String>, String> {
     let prepared = PreparedQuery::parse(sparql)?;
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
@@ -1538,23 +1595,20 @@ pub fn query_json_chunks_with_budget(graph: &Graph, sparql: &str, budget: &Query
     })
 }
 
-/// Streams the SPARQL-JSON serialisation of a SELECT (or ASK) result, invoking `sink` for
-/// each serialised chunk **as it is produced** rather than materialising the whole
-/// `Vec<String>` first ([`query_json_chunks_with_budget`]).
+/// Passes each chunk of a SELECT or ASK result in SPARQL JSON to `sink`.
+/// Use [`query_json_chunks_with_budget`] to collect the chunks instead.
 ///
-/// [OPUS-4.8] (sq-7d3dj.34.2) This is the TTFB-streaming entry point: the server sinks each
-/// chunk straight onto the HTTP socket, so the results header + early solutions are written
-/// before the whole result is serialised — and, for the single-pattern scan fast path,
-/// before the scan even finishes. The concatenation of the chunks handed to `sink` is
-/// **byte-identical** to [`query_json_with_budget`] for the same query and budget.
+/// A scan or a large final hash, merge or index probe join can emit solutions
+/// during evaluation. The native engine can apply row filters, projection,
+/// DISTINCT, REDUCED, OFFSET and LIMIT across blocks and UNION branches.
+/// For a deterministic query, concatenating the chunks gives the bytes of
+/// [`query_json_with_budget`] with the same plan. Use `ORDER BY` to specify
+/// an order across plans. Sorting and grouping stay buffered.
 ///
-/// `sink` returns [`std::ops::ControlFlow::Break`] to stop early (the consumer went away —
-/// e.g. the HTTP client disconnected); the engine then abandons the remaining work. A
-/// cooperative budget (row / byte cap or deadline) that trips is returned as `Err` exactly
-/// as on the buffered path, but note that on this streaming path some chunks may already
-/// have been handed to `sink` (and flushed to the socket) when the trip is detected — a
-/// post-first-byte trip cannot change the already-sent HTTP status, so the caller truncates
-/// the body (see the server's `stream_select_json`).
+/// Return [`std::ops::ControlFlow::Break`] to stop delivery and further probe work.
+/// A budget failure returns `Err`. If delivery has begun, the partial document
+/// has no closing delimiter. A plan that can still trigger a retry under a row
+/// or byte cap finishes evaluation before it sends a chunk.
 pub fn query_json_stream_with_budget(
     graph: &Graph,
     sparql: &str,

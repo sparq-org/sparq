@@ -51,7 +51,7 @@ fn the_guest_accepts_what_the_relation_accepts() {
     assert_eq!(journal, evaluate(&witness).unwrap());
 }
 
-/// The guest replaces the number library that P-256 uses too.
+/// The guest replaces the hash function, but not the field code of P-256.
 #[test]
 #[ignore = "needs RISC0_SERVER_PATH"]
 fn the_guest_checks_p256_signatures() {
@@ -61,7 +61,7 @@ fn the_guest_checks_p256_signatures() {
     let mut witness = changed(|w| {
         w.credentials.request.policy.cryptosuite = Cryptosuite::EcdsaRdfc2019;
         w.credentials.request.policy.authorization[0].public_key =
-            key.verifying_key().to_encoded_point(true).as_bytes().to_vec();
+            key.verifying_key().to_sec1_point(true).as_bytes().to_vec();
         for c in &mut w.credentials.dataset.credentials {
             c.proof_config = c.proof_config.replace("eddsa-rdfc-2022", "ecdsa-rdfc-2019");
             let message = [hash(&c.proof_config), hash(&c.document)].concat();

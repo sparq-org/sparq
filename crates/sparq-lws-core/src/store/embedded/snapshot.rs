@@ -18,13 +18,61 @@ use super::{
 pub(in crate::store) struct Snapshots {
     data: PathBuf,
     pins: RwLock<HashSet<String>>,
+    #[cfg(feature = "log-shipping")]
+    latest: RwLock<Option<(String, sparq_core::shipping::Position)>>,
 }
 
 impl EmbeddedSparqClient {
+    #[cfg(feature = "log-shipping")]
+    /// Open a journal-shipping writer and load the retained snapshot pins.
+    pub fn open_shipping_writer(
+        data: &Path,
+        config: sparq_core::shipping::ShipConfig,
+    ) -> io::Result<Self> {
+        // The journal holds what the index holds, so it is just as private.
+        match owner_only_dirs().create(data.join("ship")) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        let graph = open_index(data, |index| Graph::open_writer(index, config))?;
+        Self::with_snapshots(data, graph)
+    }
+
+    #[cfg(feature = "log-shipping")]
+    /// A memory-only handle to this writer's publication. It does not keep the directory open.
+    pub fn ship_reader(&self) -> Option<sparq_core::shipping::ShipReader> {
+        self.feed.clone()
+    }
+
+    #[cfg(feature = "log-shipping")]
+    /// Timestamp and position of the newest retained shipping snapshot, sampled from memory.
+    pub fn latest_shipping_image(&self) -> Option<(String, sparq_core::shipping::Position)> {
+        self.lifecycle
+            .snapshots
+            .as_ref()?
+            .latest
+            .read()
+            .expect("image position")
+            .clone()
+    }
+
     /// Open the native `index/` and load all retained snapshot pins under its
     /// writer lock. Call after validating the data directory's format marker.
     pub fn open_data_dir(data: &Path) -> io::Result<Self> {
-        let graph = open_index(data)?;
+        let graph = open_index(data, |index| {
+            let graph = Graph::open_or_create(index, &Graph::new());
+            // The ordinary open refuses a writer marker before touching any data.
+            // Only the explicit downgrade can admit it, under the core's lock.
+            #[cfg(feature = "log-shipping")]
+            if matches!(&graph, Err(e) if e.kind() == io::ErrorKind::InvalidInput) {
+                return Graph::open_without_shipping(index);
+            }
+            graph
+        })?;
+        Self::with_snapshots(data, graph)
+    }
+
+    fn with_snapshots(data: &Path, graph: Graph) -> io::Result<Self> {
         let snapshots = Snapshots::load(data)?;
         Self::with_lifecycle(
             graph,
@@ -49,7 +97,7 @@ impl EmbeddedSparqClient {
                 graph.compact().map_err(|e| engine_err("compact", e))?;
                 let keys = image_blob_keys(graph)?;
                 snapshots
-                    .publish(keys)
+                    .publish(keys, graph)
                     .map_err(|e| engine_err("snapshot", e.to_string()))
             })
             .await
@@ -93,7 +141,28 @@ impl EmbeddedSparqClient {
                 "snapshot format.json differs from the data directory",
             ));
         }
-        let keys = read_keys(&dir)?;
+        let (graph, keys) = Self::read_image(&dir)?;
+        Ok((without_ended_inserts(&graph)?, keys))
+    }
+
+    /// Verify a copied shipping snapshot, including its blob inventory and
+    /// position. Unlike a restore it keeps every record, because the writer's journal continues
+    /// from exactly this image. The offline installer also checks the object backend and
+    /// format before invoking the core's replica bootstrap.
+    #[cfg(feature = "log-shipping")]
+    pub fn open_shipping_image(dir: &Path) -> io::Result<(Graph, HashSet<String>)> {
+        check_dir(dir)?;
+        let (graph, keys) = Self::read_image(dir)?;
+        if graph.shipping_history()?.position().to_string()
+            != fs::read_to_string(dir.join("position"))?
+        {
+            return Err(invalid("image position does not match its index"));
+        }
+        Ok((graph, keys))
+    }
+
+    fn read_image(dir: &Path) -> io::Result<(Graph, HashSet<String>)> {
+        let keys = read_keys(dir)?;
         check_dir(&dir.join("index"))?;
         let graph = Graph::open_read_only(&dir.join("index"))?;
         // The whole image is restored, so a named graph that does not open fails here.
@@ -101,7 +170,7 @@ impl EmbeddedSparqClient {
         if image_blob_keys(&graph).map_err(io::Error::other)? != keys {
             return Err(invalid("snapshot blob keys do not match its index"));
         }
-        Ok((without_ended_inserts(&graph)?, keys))
+        Ok((graph, keys))
     }
 }
 
@@ -136,8 +205,8 @@ fn without_ended_inserts(graph: &Graph) -> io::Result<Graph> {
     Ok(image)
 }
 
-/// Open or create `<data>/index`, owner-only when this call creates it.
-fn open_index(data: &Path) -> io::Result<Graph> {
+/// Open or create `<data>/index` with `open`, owner-only when this call creates it.
+fn open_index(data: &Path, open: impl FnOnce(&Path) -> io::Result<Graph>) -> io::Result<Graph> {
     let index = data.join("index");
     #[cfg(unix)]
     let fresh = {
@@ -156,7 +225,7 @@ fn open_index(data: &Path) -> io::Result<Graph> {
         }
         fresh
     };
-    let graph = Graph::open_or_create(&index, &Graph::new())?;
+    let graph = open(&index)?;
     // Narrowed under the lock rather than created ahead of it: an empty directory at this
     // path could hide the staging of a swap another process is part way through.
     #[cfg(unix)]
@@ -230,6 +299,8 @@ impl Snapshots {
     fn load(data: &Path) -> io::Result<Self> {
         let root = data.join("snapshots");
         let mut pins = HashSet::new();
+        #[cfg(feature = "log-shipping")]
+        let mut latest = None;
         match check_dir(&root) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
@@ -241,6 +312,15 @@ impl Snapshots {
                     if timestamp(name) {
                         check_dir(&entry.path())?;
                         pins.extend(read_keys(&entry.path())?);
+                        #[cfg(feature = "log-shipping")]
+                        if entry.path().join("position").try_exists()?
+                            && latest.as_ref().is_none_or(|(id, _): &(String, _)| {
+                                (name.len(), name) > (id.len(), id.as_str())
+                            })
+                        {
+                            let position = fs::read_to_string(entry.path().join("position"))?;
+                            latest = Some((name.to_owned(), position.parse()?));
+                        }
                     } else if name.strip_prefix(PENDING).is_some_and(timestamp) {
                         // Left by a stop while copying. The writer lock is held, so
                         // no other process is still writing it.
@@ -254,6 +334,8 @@ impl Snapshots {
         Ok(Self {
             data: data.to_owned(),
             pins: RwLock::new(pins),
+            #[cfg(feature = "log-shipping")]
+            latest: RwLock::new(latest),
         })
     }
 
@@ -261,7 +343,7 @@ impl Snapshots {
         self.pins.read().expect("snapshot pins").contains(key)
     }
 
-    fn publish(&self, keys: HashSet<String>) -> io::Result<String> {
+    fn publish(&self, keys: HashSet<String>, _graph: &Graph) -> io::Result<String> {
         let root = self.data.join("snapshots");
         match owner_only_dirs().create(&root) {
             Ok(()) => File::open(&self.data)?.sync_all()?,
@@ -287,6 +369,15 @@ impl Snapshots {
             // allow later commits to change the retained image.
             check_dir(&self.data.join("index"))?;
             copy_index(&self.data.join("index"), &stage.join("index"))?;
+            #[cfg(feature = "log-shipping")]
+            let position = if let Some(feed) = _graph.ship_reader() {
+                let position = feed.head().map_err(io::Error::other)?.history.position();
+                Graph::mark_shipping_image(&stage.join("index"))?;
+                write_synced(&stage.join("position"), position.to_string().as_bytes())?;
+                Some(position)
+            } else {
+                None
+            };
             write_synced(
                 &stage.join("format.json"),
                 &fs::read(self.data.join("format.json"))?,
@@ -311,6 +402,10 @@ impl Snapshots {
             // Pin before the actor processes another detach, even when the
             // parent sync fails or the HTTP caller has already disconnected.
             self.pins.write().expect("snapshot pins").extend(keys);
+            #[cfg(feature = "log-shipping")]
+            if let Some(position) = position {
+                *self.latest.write().expect("image position") = Some((id.clone(), position));
+            }
             File::open(&root)?.sync_all()
         })();
         if result.is_err() {

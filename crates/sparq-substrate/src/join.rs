@@ -253,6 +253,24 @@ pub fn merge_join<B: Budget>(
     budget: &B,
     out: &mut Vec<Row>,
 ) {
+    merge_join_blocks(left, lk, right, rk, extra_shared, right_only, budget, out, |_| false);
+}
+
+/// As [`merge_join`], with an opportunity to drain `out` after each match.
+/// Return true to stop, including in the middle of a key group.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn merge_join_blocks<B: Budget>(
+    left: &[Row],
+    lk: usize,
+    right: &[Row],
+    rk: usize,
+    extra_shared: &[(usize, usize)],
+    right_only: &[usize],
+    budget: &B,
+    out: &mut Vec<Row>,
+    mut drain: impl FnMut(&mut Vec<Row>) -> bool,
+) {
     let (l, r) = (left, right);
     let (mut i, mut j) = (0, 0);
     while i < l.len() && j < r.len() {
@@ -293,6 +311,9 @@ pub fn merge_join<B: Budget>(
                                 row.push(rrow[rc]);
                             }
                             out.push(row);
+                            if drain(out) {
+                                return;
+                            }
                         }
                     }
                 }
@@ -376,6 +397,18 @@ pub fn probe_emit(
     out: &mut Vec<Row>,
 ) {
     let matches = probe_matches(prow, keys, tables);
+    emit_matches(prow, matches, build, probe_only, out);
+}
+
+/// Append a run (or a slice of a run) returned by [`probe_matches`].
+#[inline]
+pub fn emit_matches(
+    prow: &Row,
+    matches: &[usize],
+    build: &[Row],
+    probe_only: &[usize],
+    out: &mut Vec<Row>,
+) {
     if matches.is_empty() {
         return;
     }

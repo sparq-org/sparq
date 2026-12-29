@@ -53,7 +53,7 @@ pub fn compact(typ: &str, claims: serde_json::Value) -> Witness {
         "urn:authority".into(),
         "urn:key".into(),
         key.verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .to_vec(),
         SignedCredential {

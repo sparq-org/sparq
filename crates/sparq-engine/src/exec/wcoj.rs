@@ -531,12 +531,17 @@ pub(super) fn scan_to_bindings_from(
     Bindings::new(vars, rows, sorted_by)
 }
 
+#[cfg(test)]
 pub(super) fn merge_join(left: Bindings, right: Bindings, jv: &Variable) -> Bindings {
-    merge_join_ref(&left, &right, jv)
+    merge_join_to(&left, &right, jv, None)
 }
 
-// Borrow rows so the capped caller can reuse its RHS without cloning it.
-pub(super) fn merge_join_ref(left: &Bindings, right: &Bindings, jv: &Variable) -> Bindings {
+pub(super) fn merge_join_to(
+    left: &Bindings,
+    right: &Bindings,
+    jv: &Variable,
+    sink: Option<&mut JoinSink>,
+) -> Bindings {
     let lk = left.col(jv).unwrap();
     let rk = right.col(jv).unwrap();
     let mut out_vars = left.vars.clone();
@@ -555,7 +560,16 @@ pub(super) fn merge_join_ref(left: &Bindings, right: &Bindings, jv: &Variable) -
     // The sorted-merge probe loop lives in the shared substrate (sq-hknqs); the engine supplies
     // the `Bindings`-derived key columns + its thread-local query budget, monomorphically.
     let mut rows = Vec::new();
-    sjoin::merge_join(&left.rows, lk, &right.rows, rk, &extra_shared, &right_only, &EngineBudget, &mut rows);
+    if let Some(sink) = sink {
+        let mut blocks = sink.begin(stream_pipeline::Join::Merge, &out_vars);
+        sjoin::merge_join_blocks(
+            &left.rows, lk, &right.rows, rk, &extra_shared, &right_only, &EngineBudget, &mut rows,
+            |rows| blocks.full(rows),
+        );
+        blocks.flush(&mut rows);
+    } else {
+        sjoin::merge_join(&left.rows, lk, &right.rows, rk, &extra_shared, &right_only, &EngineBudget, &mut rows);
+    }
     Bindings::new(out_vars, rows, Some(jv.clone()))
 }
 
@@ -680,19 +694,30 @@ fn try_partitioned_build(build: &[Row], keys: &sjoin::JoinKeys) -> Option<Vec<sj
     )
 }
 
+#[cfg(all(test, feature = "parallel"))]
 pub(super) fn hash_join(left: Bindings, right: Bindings) -> Bindings {
     hash_join_ref(&left, &right)
 }
 
-// Borrow rows so the capped caller can reuse its RHS without cloning it.
+#[cfg(all(test, feature = "parallel"))]
 pub(super) fn hash_join_ref(left: &Bindings, right: &Bindings) -> Bindings {
     hash_join_with_parallelism(left, right, true)
 }
 
+#[cfg(any(all(test, feature = "parallel"), feature = "dp-planner"))]
 pub(super) fn hash_join_with_parallelism(
     left: &Bindings,
     right: &Bindings,
     _parallel: bool,
+) -> Bindings {
+    hash_join_to(left, right, _parallel, None)
+}
+
+pub(super) fn hash_join_to(
+    left: &Bindings,
+    right: &Bindings,
+    _parallel: bool,
+    sink: Option<&mut JoinSink>,
 ) -> Bindings {
     // Build the hash table on the smaller side.
     let (build, probe) = if left.rows.len() <= right.rows.len() {
@@ -750,7 +775,7 @@ pub(super) fn hash_join_with_parallelism(
                 .enumerate()
                 .map(|(i, row)| (row[bk], i as u32))
                 .collect();
-            let rows = probe_unique_batches(&probe.rows, |chunk, out| {
+            let rows = probe_unique_batches(&probe.rows, sink, &out_vars, |chunk, out| {
                 for row in chunk {
                     if let Some(&i) = offsets.get(&row[pk]) {
                         out.push(merge_rows(
@@ -783,7 +808,7 @@ pub(super) fn hash_join_with_parallelism(
         && tables[0].len() == build.rows.len()
         && !budget::keep_ordinary_plan()
     {
-        let rows = probe_unique_batches(&probe.rows, |chunk, out| {
+        let rows = probe_unique_batches(&probe.rows, sink, &out_vars, |chunk, out| {
             sjoin::hash_probe_serial(
                 chunk,
                 &keys,
@@ -794,6 +819,40 @@ pub(super) fn hash_join_with_parallelism(
                 out,
             );
         });
+        return Bindings::unsorted(out_vars, rows);
+    }
+    if let Some(sink) = sink.filter(|_| !budget::replanned()) {
+        let mut blocks = sink.begin(stream_pipeline::Join::Hash, &out_vars);
+        let mut rows = Vec::new();
+        let key = match keys.key_cols.as_slice() {
+            [(_, col)] => Some(*col),
+            _ => None,
+        };
+        let mut append = |blocks: &mut stream_pipeline::Blocks, row: &Row, mut hits: &[usize]| {
+            while !hits.is_empty() {
+                let n = hits.len().min(blocks.room(rows.len())).min(1024);
+                let (part, rest) = hits.split_at(n);
+                sjoin::emit_matches(row, part, &build.rows, &keys.right_only, &mut rows);
+                if blocks.full(&mut rows) || (!rest.is_empty() && budget::exhausted(0)) {
+                    return true;
+                }
+                hits = rest;
+            }
+            false
+        };
+        let find = |chunk: &[Row], start: usize, found: &mut Vec<_>| {
+            let mut at = start;
+            // Adjacent rows of an index scan often have the same posting.
+            for run in chunk.chunk_by(|a, b| key.is_some_and(|k| a[k] == b[k])) {
+                let hits = sjoin::probe_matches(&run[0], &keys, &tables);
+                if !hits.is_empty() {
+                    found.extend((at..at + run.len()).map(|i| (i, hits)));
+                }
+                at += run.len();
+            }
+        };
+        blocks.probe(&probe.rows, find, &mut append);
+        blocks.flush(&mut rows);
         return Bindings::unsorted(out_vars, rows);
     }
     // The probe is read-only over the (partitioned) table, so for a large probe side build the
@@ -869,7 +928,12 @@ pub(super) fn hash_join_with_parallelism(
 const PROBE_BATCH: usize = 256;
 
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-fn probe_unique_batches<T>(probe: &[T], emit: impl Fn(&[T], &mut Vec<Row>)) -> Vec<Row> {
+fn probe_unique_batches<T>(
+    mut probe: &[T],
+    sink: Option<&mut JoinSink>,
+    vars: &[Variable],
+    emit: impl Fn(&[T], &mut Vec<Row>),
+) -> Vec<Row> {
     #[cfg(test)]
     indexed_probe_tests::BATCHED_PROBE.set(true);
     if budget::exhausted(0) {
@@ -877,11 +941,23 @@ fn probe_unique_batches<T>(probe: &[T], emit: impl Fn(&[T], &mut Vec<Row>)) -> V
     }
     let limits = budget::snapshot();
     let mut rows = Vec::new();
-    for chunk in probe.chunks(PROBE_BATCH) {
+    let mut blocks = sink
+        .filter(|_| !budget::replanned())
+        .map(|s| s.begin(stream_pipeline::Join::Hash, vars));
+    while !probe.is_empty() {
+        let n = blocks.as_ref().map_or(PROBE_BATCH, |b| b.room(rows.len()).min(PROBE_BATCH));
+        let (chunk, rest) = probe.split_at(n.min(probe.len()));
+        probe = rest;
         if let Err(cause) = limits.worker_check(rows.len()) {
             return budget::failed_worker_rows(cause);
         }
         emit(chunk, &mut rows);
+        if blocks.as_mut().is_some_and(|b| b.full(&mut rows)) {
+            break;
+        }
+    }
+    if let Some(mut blocks) = blocks {
+        blocks.flush(&mut rows);
     }
     if budget::exhausted(rows.len()) {
         Vec::new()
@@ -999,6 +1075,7 @@ fn sort_bind_rows(rows: &mut [Row], rk: usize) {
 /// Index-nested-loop join on one shared variable. Seek ascending key runs
 /// in the bound probe's index when it groups them after the fixed prefix.
 /// The pattern must have distinct variables.
+#[cfg(test)]
 pub(super) fn bind_join(
     graph: &Graph,
     result: Bindings,
@@ -1008,27 +1085,28 @@ pub(super) fn bind_join(
     pp: usize,
     filt: Option<(usize, ScanCmp)>,
 ) -> Result<Bindings, String> {
-    bind_join_from((graph, graph.store()), result, id_pat, pos_vars, rk, pp, filt)
+    bind_join_to((graph, graph.store()), result, id_pat, pos_vars, (rk, pp), filt, None)
 }
 
-pub(super) fn bind_join_from(
+pub(super) fn bind_join_to(
     source: (&Graph, &sparq_core::store::TripleStore),
     result: Bindings,
     id_pat: &IdPattern,
     pos_vars: &[Option<Variable>; 3],
-    rk: usize,
-    pp: usize,
+    key: (usize, usize),
     filt: Option<(usize, ScanCmp)>,
+    sink: Option<&mut JoinSink>,
 ) -> Result<Bindings, String> {
     let mut remaining = usize::MAX;
-    bind_join_bounded::<false>(
+    bind_join_inner::<false>(
         source,
         result,
         id_pat,
         pos_vars,
-        (rk, pp),
+        key,
         filt,
         (&mut remaining, |_| true, |_| true),
+        sink,
     )
     .map(|result| result.expect("unbounded join cannot decline"))
 }
@@ -1036,7 +1114,21 @@ pub(super) fn bind_join_from(
 /// A speculative plan may discard the whole join before a skewed key
 /// expands. The trial allowance counts the raw product even when the
 /// next join rejects a key. It is separate from sticky budget failures.
+#[cfg(any(test, feature = "dp-planner"))]
 pub(super) fn bind_join_bounded<const TRIAL: bool>(
+    source: (&Graph, &sparq_core::store::TripleStore),
+    result: Bindings,
+    id_pat: &IdPattern,
+    pos_vars: &[Option<Variable>; 3],
+    key: (usize, usize),
+    filt: Option<(usize, ScanCmp)>,
+    trial: (&mut usize, impl FnMut(&[Id; 3]) -> bool, impl Fn(&Variable) -> bool),
+) -> Result<Option<Bindings>, String> {
+    bind_join_inner::<TRIAL>(source, result, id_pat, pos_vars, key, filt, trial, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_join_inner<const TRIAL: bool>(
     (graph, store): (&Graph, &sparq_core::store::TripleStore),
     mut result: Bindings,
     id_pat: &IdPattern,
@@ -1048,6 +1140,7 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
         impl FnMut(&[Id; 3]) -> bool,
         impl Fn(&Variable) -> bool,
     ),
+    sink: Option<&mut JoinSink>,
 ) -> Result<Option<Bindings>, String> {
     // Stale metadata must never split a key across runs. The input is owned,
     // so sorting it in place needs neither per-key postings nor a row index.
@@ -1091,6 +1184,7 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
     let mut col = id_pat.iter().flatten().count();
     let mut cursor = 0;
     let mut out_rows: Vec<Row> = Vec::new();
+    let mut blocks = sink.map(|s| s.begin(stream_pipeline::Join::Bind, &out_vars));
     // The join key occupies one triple slot. Reuse the other two slots
     // across all matches, including runs that span multiple budget polls.
     let mut values = [NO_ID; 2];
@@ -1104,7 +1198,7 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
     const POLL_INTERVAL: usize = 1024;
     let share_polls = TRIAL && filt.is_none() && !budget::working_set_limited();
     let mut until_poll = 0;
-    for (i, run) in result.rows.chunk_by(|a, b| a[rk] == b[rk]).enumerate() {
+    'probe: for (i, run) in result.rows.chunk_by(|a, b| a[rk] == b[rk]).enumerate() {
         let run_start = out_rows.len();
         if !share_polls || batch.is_none() || until_poll == 0 {
             if budget::exhausted(run_start) {
@@ -1195,7 +1289,7 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
                     bind_join_run_grouping::observe_scan(source.perm);
                 }
                 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-                if !TRIAL {
+                if !TRIAL && blocks.is_none() {
                     if let Some(rows) =
                         project_bind_batch(&result.rows, batch.as_ref(), pp, &new_positions, filt)
                     {
@@ -1242,7 +1336,11 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
             }
             let mut rest = run;
             while !rest.is_empty() {
-                let (chunk, tail) = rest.split_at(rest.len().min(until_poll));
+                let mut take = rest.len().min(until_poll);
+                if let Some(b) = &blocks {
+                    take = take.min(b.room(out_rows.len()));
+                }
+                let (chunk, tail) = rest.split_at(take);
                 if let Some(slot) = reuse {
                     out_rows.extend(chunk.iter().map(|row| {
                         let mut out = row.clone();
@@ -1251,6 +1349,9 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
                     }));
                 } else {
                     sjoin::bind_combine_rows(chunk, new_vals, &mut out_rows);
+                }
+                if blocks.as_mut().is_some_and(|b| b.full(&mut out_rows)) {
+                    break 'probe;
                 }
                 until_poll -= chunk.len();
                 if until_poll == 0 {
@@ -1264,6 +1365,9 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
                 rest = tail;
             }
         }
+    }
+    if let Some(mut blocks) = blocks {
+        blocks.flush(&mut out_rows);
     }
     // The last run has no following poll. Charge the full intermediate
     // before a residual filter or another join can shrink it.
@@ -1304,6 +1408,14 @@ pub(super) fn cross_product_ref(left: &Bindings, right: &Bindings) -> Bindings {
 /// var, else hash); when a shared column can be unbound (from OPTIONAL / UNION /
 /// VALUES UNDEF), it falls back to a correct solution-compatibility nested loop.
 pub(super) fn join_bindings(left: Bindings, right: Bindings) -> Bindings {
+    join_bindings_to(left, right, None)
+}
+
+pub(super) fn join_bindings_to(
+    left: Bindings,
+    right: Bindings,
+    sink: Option<&mut JoinSink>,
+) -> Bindings {
     let (out_vars, shared, right_only) = join_layout(&left, &right);
     if shared.is_empty() {
         return cross_product(left, right);
@@ -1328,21 +1440,23 @@ pub(super) fn join_bindings(left: Bindings, right: Bindings) -> Bindings {
         }
     };
     if bound {
+        #[allow(unused_mut)]
+        let mut sink = sink.filter(|s| s.admits(left.rows.len(), right.rows.len()));
         if let (Some(lv), Some(rv)) = (&left.sorted_by, &right.sorted_by) {
             if lv == rv && right.col(lv).is_some() {
                 let jv = lv.clone();
-                return merge_join(left, right, &jv);
+                return merge_join_to(&left, &right, &jv, sink);
             }
         }
         // Both direct joins need a parallel-sized probe. Keep smaller
         // inputs on the serial hash path without entering either one.
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
         if left.rows.len().max(right.rows.len()) >= PAR_THRESHOLD {
-            if let Some(out) = try_direct_join(&mut left, &mut right, &shared) {
+            if let Some(out) = try_direct_join(&mut left, &mut right, &shared, sink.as_deref_mut()) {
                 return out;
             }
         }
-        return hash_join(left, right);
+        return hash_join_to(&left, &right, true, sink);
     }
     let mut rows = Vec::new();
     for lrow in &left.rows {
@@ -1366,6 +1480,7 @@ fn try_direct_join(
     left: &mut Bindings,
     right: &mut Bindings,
     shared: &[(usize, usize)],
+    sink: Option<&mut JoinSink>,
 ) -> Option<Bindings> {
     use rayon::prelude::*;
 
@@ -1452,6 +1567,16 @@ fn try_direct_join(
     wcoj_tests::DIRECT_SLOTS.set(heads.len());
     let (vars, _, cols) = join_layout(build, probe);
     let limits = budget::snapshot();
+    let first = |row: &Row| {
+        let key = row[pk];
+        if sparse {
+            by_id.get(&key).copied().unwrap_or(u32::MAX)
+        } else if (lo..=hi).contains(&key) {
+            heads[(key - lo) as usize]
+        } else {
+            u32::MAX
+        }
+    };
     // Poll by input position even on misses, without changing Rayon's
     // splits. Bound the copy per match by checking the actual build row
     // widths above and the probe columns appended by merge_rows.
@@ -1461,15 +1586,43 @@ fn try_direct_join(
             bind_join_run_grouping::observe_poll(0);
             limits.worker_check(0)?;
         }
-        let key = row[pk];
-        Ok(if sparse {
-            by_id.get(&key).copied().unwrap_or(u32::MAX)
-        } else if (lo..=hi).contains(&key) {
-            heads[(key - lo) as usize]
-        } else {
-            u32::MAX
-        })
+        Ok(first(row))
     };
+    let append = |rows: &mut Vec<Row>,
+                  row: &Row,
+                  mut i: u32,
+                  mut blocks: Option<&mut stream_pipeline::Blocks>| {
+        while i != u32::MAX {
+            // One probe can match the entire build.
+            if rows.len().is_multiple_of(PROBE_BATCH) {
+                limits.worker_check(rows.len())?;
+            }
+            rows.push(merge_rows(&build.rows[i as usize], row, &[], &cols));
+            if blocks.as_mut().is_some_and(|b| b.full(rows)) {
+                return Ok(true);
+            }
+            i = next[i as usize];
+        }
+        Ok(false)
+    };
+    if let Some(sink) = sink.filter(|_| !budget::replanned()) {
+        let mut blocks = sink.begin(stream_pipeline::Join::Hash, &vars);
+        let mut rows = Vec::new();
+        let find = |chunk: &[Row], start: usize, found: &mut Vec<(usize, u32)>| {
+            found.extend(chunk.iter().enumerate().filter_map(|(i, row)| {
+                let head = first(row);
+                (head != u32::MAX).then_some((start + i, head))
+            }));
+        };
+        blocks.probe(&probe.rows, find, |blocks, row, head| {
+            append(&mut rows, row, head, Some(blocks)).unwrap_or_else(|cause| {
+                budget::record_worker_failure(cause);
+                true
+            })
+        });
+        blocks.flush(&mut rows);
+        return Some(Bindings::unsorted(vars, rows));
+    }
     // With a unique build key each probe slot suffices for its output.
     // Mark misses with an empty row (matches always include the key).
     let rows = if distinct == n {
@@ -1497,15 +1650,7 @@ fn try_direct_join(
             .with_min_len(2048)
             .enumerate()
             .try_fold(Vec::new, |mut rows, (pos, row)| {
-                let mut i = lookup(pos, row)?;
-                while i != u32::MAX {
-                    // One probe can match the entire build.
-                    if rows.len().is_multiple_of(PROBE_BATCH) {
-                        limits.worker_check(rows.len())?;
-                    }
-                    rows.push(merge_rows(&build.rows[i as usize], row, &[], &cols));
-                    i = next[i as usize];
-                }
+                append(&mut rows, row, lookup(pos, row)?, None)?;
                 Ok(rows)
             })
             .try_reduce(Vec::new, |mut a, mut b| {
@@ -1645,6 +1790,7 @@ pub(super) fn try_project_tree(
     filters: &[Option<(usize, ScanCmp)>],
     projection: Option<&[Variable]>,
     _sibling: Option<(&Bindings, bool)>,
+    _sink: Option<&mut JoinSink>,
 ) -> Option<Bindings> {
     let out = try_project_scans(graph, prepared, tree, filters, None, _sibling);
     if out.is_some() || projection.is_some() {
@@ -1652,7 +1798,7 @@ pub(super) fn try_project_tree(
     }
     #[cfg(feature = "parallel")]
     if let crate::dp::JoinTree::Join(l, r) = tree {
-        return try_scan_join(graph, prepared, l, r, filters, _sibling);
+        return try_scan_join(graph, prepared, l, r, filters, _sibling, _sink);
     }
     None
 }
@@ -1673,6 +1819,7 @@ fn try_scan_join(
     right: &crate::dp::JoinTree,
     filters: &[Option<(usize, ScanCmp)>],
     sibling: Option<(&Bindings, bool)>,
+    sink: Option<&mut JoinSink>,
 ) -> Option<Bindings> {
     use crate::dp::JoinTree::Leaf;
 
@@ -1709,9 +1856,9 @@ fn try_scan_join(
     // Keep the evaluated subtree, even if the runtime shape declines.
     let leaf = eval_join_tree(graph, prepared, &Leaf(i), filters, None);
     Some(if scan_first {
-        join_bindings(leaf, input)
+        join_bindings_to(leaf, input, sink)
     } else {
-        join_bindings(input, leaf)
+        join_bindings_to(input, leaf, sink)
     })
 }
 
@@ -2751,7 +2898,7 @@ pub(super) mod indexed_probe_tests {
             ..Default::default()
         };
         budget::with_query_budget(&cap, crate::EbvSemantics::Rec2013, true, || {
-            let out = try_scan_join(&graph, &prepared, &Leaf(0), &Leaf(1), &[], None);
+            let out = try_scan_join(&graph, &prepared, &Leaf(0), &Leaf(1), &[], None, None);
             assert!(out.is_some());
             assert!(!budget::replanned());
         });
@@ -3208,7 +3355,7 @@ pub(super) mod indexed_probe_tests {
                 };
                 budget::RESTARTS.set(0);
                 budget::with_query_budget(&limit, EbvSemantics::Rec2013, true, || {
-                    let out = try_direct_join(&mut build(), &mut probe(), &[(0, 0)]);
+                    let out = try_direct_join(&mut build(), &mut probe(), &[(0, 0)], None);
                     if budget::RESTARTS.get() > 0 {
                         assert!(out.is_none());
                     } else if cap == bytes {
@@ -3244,7 +3391,7 @@ pub(super) mod indexed_probe_tests {
                 }
                 let mut build = Bindings::unsorted(vec![key.clone(); width], rows);
                 budget::with_query_budget(&limit, crate::EbvSemantics::Rec2013, true, || {
-                    assert!(try_direct_join(&mut build, &mut probe, &[(0, 0)]).is_none());
+                    assert!(try_direct_join(&mut build, &mut probe, &[(0, 0)], None).is_none());
                     assert!(!budget::replanned());
                 });
             }
@@ -3307,7 +3454,7 @@ pub(super) mod indexed_probe_tests {
             let expected = hash_join_with_parallelism(&l, &r, false);
             let (_, shared, _) = join_layout(&l, &r);
             let actual = budget::with_budget(limits, || {
-                let out = try_direct_join(&mut l, &mut r, &shared);
+                let out = try_direct_join(&mut l, &mut r, &shared, None);
                 assert_eq!(out.is_some(), eligible);
                 out.unwrap_or_else(|| join_bindings(l, r))
             });
@@ -3322,7 +3469,7 @@ pub(super) mod indexed_probe_tests {
         use crate::{BudgetExceeded, QueryFailure};
 
         budget::with_budget(limits, || {
-            let out = try_direct_join(build, probe, &[(0, 0)]).unwrap();
+            let out = try_direct_join(build, probe, &[(0, 0)], None).unwrap();
             assert!(out.rows.is_empty());
             assert_eq!(
                 budget::failure(),
@@ -3361,7 +3508,7 @@ pub(super) mod indexed_probe_tests {
                         bind_join_run_grouping::cancel_at(0..1, skip, |limits| {
                             budget::with_budget(limits, || {
                                 let out =
-                                    try_direct_join(&mut build, &mut probe, &[(0, 0)]).unwrap();
+                                    try_direct_join(&mut build, &mut probe, &[(0, 0)], None).unwrap();
                                 if narrow && skip > batches {
                                     budget::check(out.rows.len()).unwrap();
                                     assert_eq!(out.vars, expected.vars);
@@ -4437,7 +4584,7 @@ pub(super) fn try_keyed_star(
                 return Some(Bindings::unsorted(vars, Vec::new()));
             }
             let subjects: FxHashSet<_> = keys.rows.iter().map(|row| row[0]).collect();
-            let rows = probe_unique_batches(edges, |chunk, out| {
+            let rows = probe_unique_batches(edges, None, &[], |chunk, out| {
                 for &[_, source, target] in chunk {
                     if subjects.contains(&target) {
                         out.push(Row::from_slice(&[target, source]));

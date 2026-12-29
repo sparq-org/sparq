@@ -16,7 +16,7 @@ sha2 = "0.10"
 ciborium = "0.2.2"
 x509-cert = "0.2.5"
 der = "0.7"
-p384 = { version = "0.13", features = ["ecdsa"] }
+p384 = { version = "0.14", features = ["ecdsa"] }
 const-oid = { version = "0.9", features = ["db"] }
 # RFC 5280 path validation (path length, critical extensions, validity).
 rustls-webpki = { version = "0.103.15", default-features = false, features = ["std", "ring"] }
@@ -40,9 +40,9 @@ host = ["dep:vsock", "sparq-vcq-disclosed/fixtures"]
 [dev-dependencies]
 sparq-vcq-disclosed = { path = "../disclosed", features = ["fixtures"] }
 x509-cert = { version = "0.2.5", features = ["builder", "hazmat"] }
-p384 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
-rand_core = { version = "0.6", features = ["getrandom"] }
-sha2 = { version = "0.10", features = ["oid"] }
+p384 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
+# The test certificate builder still uses the signature 2 key traits.
+signature = "2"
 
 [[bin]]
 name = "sparq-vcq-tee-enclave"

@@ -130,6 +130,42 @@ fn both_backends_check_the_same_pairing_equation() {
 }
 
 #[test]
+fn subgroup_and_scalar_boundaries() {
+    // These compressed points are on the curves but outside the prime-order groups.
+    let mut g1 = [0; 48];
+    g1[0] = 0x80;
+    assert!(bool::from(
+        bls12_381::G1Affine::from_compressed_unchecked(&g1).is_some()
+    ));
+    assert!(decompress(&g1).is_none());
+    assert!(guest::decompress(&g1).is_none());
+    let mut g2 = [0; 96];
+    g2[0] = 0x80;
+    g2[95] = 2;
+    assert!(bool::from(
+        bls12_381::G2Affine::from_compressed_unchecked(&g2).is_some()
+    ));
+    assert!(Key::from_bytes(&g2).is_none());
+    assert!(guest::Key::from_bytes(&g2).is_none());
+
+    g1[0] = 0xc0;
+    g2[0] = 0xc0;
+    g2[95] = 0;
+    assert_eq!(decompress(&g1), Some(Point::identity()));
+    assert_eq!(guest::decompress(&g1), Some(guest::Point::identity()));
+    assert!(Key::from_bytes(&g2).is_none());
+    assert!(guest::Key::from_bytes(&g2).is_none());
+    let order: [u8; 32] =
+        hex::decode("73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001")
+            .unwrap()
+            .try_into()
+            .unwrap();
+    for bad in [[0; 32], order, [255; 32]] {
+        assert!(crate::bbs::SecretKey::from_bytes(&bad).is_err());
+    }
+}
+
+#[test]
 fn encodings_outside_the_group_or_field_are_refused_by_both_backends() {
     use guest as other;
     let point = |bytes: &[u8; 48]| {

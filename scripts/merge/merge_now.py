@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
-import fcntl
+import json
 import os
 import subprocess
 import sys
@@ -17,20 +17,22 @@ from merge_queue import (
     ERRORS,
     FAST,
     HERE,
-    QUEUE,
+    MAIN_HOLD,
     REPO,
     RUNNING,
     SHA,
     STALE,
     STALE_DOCS,
     STALE_FILES,
+    STATE,
     WAITS,
+    Busy,
     GitHub,
+    Lease,
     crates,
     docs_check,
     entry_path,
     invalid,
-    load,
     newest_docs,
     now,
     reviewed_link,
@@ -127,12 +129,8 @@ def main_status(gh: GitHub, fixes: bool) -> None:
     raise Refused("no completed ci-main verdict on main", WAITS)
 
 
-def main_hold() -> None:
-    try:
-        hold = (HERE / "main-hold.txt").read_text(encoding="utf-8").strip()
-    except FileNotFoundError:
-        return
-    if hold:
+def main_hold(files: dict) -> None:
+    if hold := files.get(MAIN_HOLD, "").strip():
         raise Refused(f"main is broken, waiting for {hold[:200]}", WAITS)
 
 
@@ -264,21 +262,20 @@ def authorize(gh: GitHub, pr: int, sha: str, title: str, message: str) -> str:
     files = gh.files(pr, pull["changed_files"])
     fixes = os.environ.get("FIXES_MAIN") == "1"
     if not fixes:
-        main_hold()
+        main_hold(STATE.read())
     main_status(gh, fixes)
     release_version(gh, main)
     release_labels(gh)
     reviews(gh, pr)
     check_stale(gh, main, files, run, pull)
 
-    # The REST merge pins the head only. Serialize the last reads and the PUT
-    # independently of the drain lock, and refuse if either side has moved.
-    QUEUE.mkdir(exist_ok=True)
-    with (QUEUE / ".landing").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise Refused("another merge is finishing, drain again", WAITS) from None
+    # The REST merge pins the head only. The lease keeps every other project out from
+    # the last reads until the squash is confirmed. A drain passes its own.
+    token = os.environ.get("QUEUE_LEASE", "")
+    lease = Lease(STATE, token)
+    try:
+        if not token:
+            lease.take()
         final = reviewed(gh, pr, sha)
         latest = final_checks(gh, final, fixes, reason)
         if (run["id"], run["run_attempt"]) != (latest["id"], latest["run_attempt"]):
@@ -288,8 +285,12 @@ def authorize(gh: GitHub, pr: int, sha: str, title: str, message: str) -> str:
             raise Refused("GitHub is still checking whether this merges", RUNNING)
         if state not in ("clean", "unstable", "has_hooks") or final["mergeable"] is not True:
             raise Refused(f"mergeable_state is {state}, inspect the PR")
+        shared = STATE.read()
+        lease.confirm(shared)
+        if not fixes:
+            main_hold(shared)
         if "QUEUE_MAIN" in os.environ:
-            queued = load(entry_path(pr))
+            queued = json.loads(shared.get(entry_path(pr), "null"))
             if (not queued or queued["sha"] != sha or queued["title"] != title
                     or queued["message"] != message or queued["fixes_main"] != os.environ["FIXES_MAIN"]
                     or queued.get("side_check_ok", "") != reason
@@ -305,6 +306,11 @@ def authorize(gh: GitHub, pr: int, sha: str, title: str, message: str) -> str:
         if reason:
             print(f"#{pr} docs-quality exception: {reason}")
         return result["sha"]
+    except Busy as busy:
+        raise Refused(f"another merge is finishing, drain again: {busy}", WAITS) from None
+    finally:
+        if lease.until:
+            lease.release()
 
 
 def main(args: list[str]) -> int:

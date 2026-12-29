@@ -6,11 +6,9 @@
 // graph — a flat list of triples — into the compact text. It is the DISPLAY
 // direction only: shapes graph (Turtle / RDF, parsed by the wasm engine) -> SCS.
 //
-// The PARSE direction (SCS text -> shapes triples) is a from-scratch grammar
-// (ANTLR `SHACLC.g4`, ~117 rules with path expressions + prefix scoping) and is
-// the engine's job — tracked separately as a sparq-shacl bead (#796 parse slice),
-// NOT done here. Forcing a half-working hand-rolled parser into the site would be
-// dishonest; a clean serializer is the bounded, high-value slice.
+// The PARSE direction (SCS text -> shapes triples) is the engine's job, NOT done here:
+// the wasm binding `Store.parseShaclCompact` runs the strict parser of the
+// `sparq-shaclc` crate, which is generated from a grammar.
 //
 // Scope honesty: this serializer covers the SHACL Core constructs the compact
 // grammar expresses — node shapes, `sh:targetClass`/`sh:targetNode`/

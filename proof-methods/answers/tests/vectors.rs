@@ -207,7 +207,7 @@ fn issuer_pointer_includes_nested_blank_nodes_in_both_suites() {
     assert!(ec_derived.document.contains("London"));
     assert!(ec_derived.document.contains("England"));
     assert!(!ec_derived.document.contains("omit"));
-    let issuer_pk = issuer.verifying_key().to_encoded_point(true);
+    let issuer_pk = issuer.verifying_key().to_sec1_point(true);
     for document in [
         ec_derived.document.clone(),
         ec_derived.document.replace("London", "Paris"),
@@ -286,10 +286,7 @@ fn rdfc_issuers_sign_escaped_bytes_for_v5() {
         ),
         (
             auth::Cryptosuite::EcdsaRdfc2019,
-            ec.verifying_key()
-                .to_encoded_point(true)
-                .as_bytes()
-                .to_vec(),
+            ec.verifying_key().to_sec1_point(true).as_bytes().to_vec(),
             sign_p256(&doc, "urn:key", &ec).unwrap(),
         ),
         (
@@ -367,10 +364,7 @@ fn signed_label_fixture(
     let issuer_pk = if is_bbs {
         bbs.public_key().to_bytes().to_vec()
     } else {
-        ec.verifying_key()
-            .to_encoded_point(true)
-            .as_bytes()
-            .to_vec()
+        ec.verifying_key().to_sec1_point(true).as_bytes().to_vec()
     };
     let config = sparq_vc::ProofConfig::new("urn:key")
         .to_triples(suite.token())
@@ -410,7 +404,7 @@ fn signed_label_fixture(
             Value::Bytes(sig.to_bytes().to_vec())
         };
         let mut pk = vec![0x80, 0x24];
-        pk.extend(scoped.verifying_key().to_encoded_point(true).as_bytes());
+        pk.extend(scoped.verifying_key().to_sec1_point(true).as_bytes());
         header.extend(&pk);
         header.extend(Sha256::digest(MANDATORY));
         let signatures = lines
@@ -571,4 +565,29 @@ fn json_and_v5_bind_the_same_mldsa44_verification_method() {
         verify(&vc),
         Err(VcBridgeError::MalformedVcJson(_))
     ));
+}
+
+#[test]
+fn rdfc_and_jwt_signature_bytes() {
+    let key = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+    let document = parse("<urn:s> <urn:p> <urn:o> .\n");
+    let rdf = sparq_zk_answers::sign_p256(&document, "urn:key", &key).unwrap();
+    let jwt = sparq_zk_answers::sign_vc_jwt(r#"{"iss":"urn:i"}"#, "urn:key", &key).unwrap();
+    assert_eq!(
+        URL_SAFE_NO_PAD.encode(&rdf.signature),
+        "ChlpGfxTphpdgL-E7wV12HszaGIE41CCsnqaTURZ6OUP0Xx2xvB19u_1zD5CufVlpQc2sbu53a0TUDywBYsOMw"
+    );
+    assert_eq!(
+        format!(
+            "{}.{}.{}",
+            jwt.proof_config,
+            jwt.document,
+            URL_SAFE_NO_PAD.encode(&jwt.signature)
+        ),
+        concat!(
+            "eyJhbGciOiJFUzI1NiIsImtpZCI6InVybjprZXkiLCJ0eXAiOiJ2Yytqd3QifQ.",
+            "eyJpc3MiOiJ1cm46aSJ9.",
+            "8g16WSniAAkener57ks3RSYMz9QuXzJSMwEigT-WsSkZgM8BFyT5dZwkLRBQr42WHm5_hItYtfw06Lc43BmlKg",
+        )
+    );
 }

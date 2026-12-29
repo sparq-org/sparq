@@ -77,6 +77,7 @@ fn ordered_reads_allowed(graph: &Graph) -> bool {
 
 /// Filter pushdown can change which operands are evaluated. Each caller
 /// checks the working-set policy once it has a plan.
+#[cfg(any(feature = "algebra-rewrite", feature = "value-join", feature = "spatial-join"))]
 fn filter_reordering_allowed() -> bool {
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
@@ -585,6 +586,9 @@ impl Bindings {
 
 mod entry;
 pub use self::entry::*;
+#[path = "stream_pipeline.rs"]
+pub(crate) mod stream_pipeline;
+use self::stream_pipeline::{JoinSink, Sink};
 
 mod dispatch;
 pub(crate) use self::dispatch::*;
@@ -613,6 +617,7 @@ pub(crate) mod service_reader_transport;
 mod sargable;
 pub(crate) use self::sargable::*;
 
+#[cfg(feature = "spatial-join")]
 pub(crate) mod spatial_join;
 mod spatial_pushdown;
 use self::spatial_pushdown::*;

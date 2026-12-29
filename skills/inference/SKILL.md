@@ -775,23 +775,54 @@ let rows = sparq_engine::query_prepared(&graph, &prepared)?;
   binary counts no QL row toward its standards total. See the [QL README](../../crates/sparq-reason-ql/README.md)
   for scope and [CLI guide](../cli/SKILL.md) for invocation details.
 
-## OWL 2 Direct Semantics (`sparq-reason-dl`, separate opt-in crate — all five layers built: L1 model, L2 profile checker, L3 ALCH tableau, L4 dispatch, L5 conformance arm)
+## OWL 2 Direct Semantics (`sparq-reason-dl`)
 
-The three profile reasoners above (RL / EL / QL) each cover a *tractable* OWL fragment; **OWL 2 Direct Semantics** (the model-theoretic DL semantics) covers the boolean heart of DL — arbitrary `⊔` / `¬` / `∀` — that none of them can reach. `sparq-reason-dl` is a **separate opt-in crate** building a **layered, fail-closed Direct-Semantics checker**; **all five layers are built: L1 (structural model + extractor), L2 (syntactic EL/QL/RL profile checker), L3 (ALCH tableau — the first layer that does semantic reasoning), L4 (the fragment-dispatch `DirectChecker` + entailment-by-refutation, behind the crate's opt-in `dispatch` feature, bead sq-pbz04.4.4), and L5 (the `sparq-conformance` DIRECT-arm behind that crate's opt-in `dl-direct` feature, bead sq-pbz04.4.5)**. HONEST SCOPE: this is **not** full OWL 2 DL (SROIQ(D) satisfiability is 2NEXPTIME-complete and deliberately out of scope) — it is a scoped **ALCH-fragment** effort, sound/complete only within the argued fragment. L1 delivers:
+The opt-in crate provides the full OWL 2 structural model in `sparq_reason_dl::owl2dl`
+and a smaller ALCH model for fragment reasoning. For [OWL 2 EL, QL and RL membership](https://www.w3.org/TR/owl2-profiles/),
+use the full model. Given the dictionary and triples from `Graph::parse_to_triples`,
+run these checks together without any Cargo features.
+
+```rust
+use sparq_reason_dl::owl2dl;
+
+let onto = owl2dl::extract(&dict, &triples)?;
+let dl = owl2dl::check_dl(&dict, &onto);
+let report = owl2dl::check_profiles(&dict, &onto, &dl);
+for (name, profile) in [("EL", report.el), ("QL", report.ql), ("RL", report.rl)] {
+    println!("{name} {:?}", profile.verdict());
+    for v in profile.violations {
+        println!("{:?} {} at {:?}", v.kind, v.message, v.source);
+    }
+}
+```
+
+`ProfileReport` holds three `ProfileCheck` values. A DL or profile violation gives
+`Some(false)` even if another check remains open. With no violations, an empty
+`unchecked` list gives `Some(true)` and any open check gives `None`. Source indices
+refer to the original triples. Each grammar finding appears once per axiom, construct
+and entity. Profiles share matching `ProfileViolation.message` values as `Arc<str>`.
+An ellipsis marks shortened text. Use `source` to retrieve the full terms.
+
+EL checks that each range imposed on a chain head applies to its last property.
+Profiles §2.2.6 defines the relation through simple SubObjectPropertyOf axioms
+only, so the check ignores `owl:equivalentProperty`. Each failing chain gets one
+diagnostic for the first missing range in axiom order. It cites the chain triples
+and the first source index of the range axiom. If the check reaches
+`owl2dl::EL_CHAIN_RANGE_BUDGET`, EL keeps completed findings and records an
+`Unchecked` entry. An unloaded import can supply a missing range, so the checker
+leaves that rule open without fetching the import.
+
+**ALCH extraction (L1)**
 
 - **A structural OWL model** (`sparq_reason_dl::model`) — `Axiom` / `ClassExpression` / `ObjectPropertyExpression` typed enums for the ALCH fragment: named classes, `owl:Thing`/`owl:Nothing`, `owl:intersectionOf` (⊓), `owl:unionOf` (⊔), `owl:complementOf` (¬), `owl:someValuesFrom` (∃R.C) and `owl:allValuesFrom` (∀R.C) over **named object properties**; GCIs, `owl:equivalentClass`, `owl:disjointWith`, `rdfs:subPropertyOf`, `rdfs:domain`/`rdfs:range`, and a ground ABox. Purely structural — **no semantics attached at L1**.
-- **A FAIL-CLOSED reverse RDF mapping** — `extract(&Dict, &[[Id; 3]]) -> Result<Ontology, ExtractError>` maps the `(Dict, triples)` substrate into the model per the W3C *Mapping to RDF Graphs* tables restricted to ALCH. **A single out-of-fragment or malformed triple aborts the WHOLE extraction** with a typed `ExtractError`, rather than being silently dropped: the (future) checker must never reason over a graph it only *partially* understood — a dropped axiom can flip a consistency verdict. Understood in full, or refused. The rejection taxonomy has five arms — `OutOfFragment` (cardinality / nominals / inverses / `owl:sameAs` / property characteristics / chains / keys), `DataConstruct` (datatypes / data properties — no concrete domain in L1), `MalformedList`, `MalformedClassExpression`, `Unclassifiable` (an undeclared predicate that cannot be mapped soundly) — while annotations, declarations, and ontology headers are recognised and ignored.
+- **A FAIL-CLOSED reverse RDF mapping** — `extract(&Dict, &[[Id; 3]]) -> Result<Ontology, ExtractError>` maps the `(Dict, triples)` substrate into the model per the W3C *Mapping to RDF Graphs* tables restricted to ALCH. **A single out-of-fragment or malformed triple aborts the WHOLE extraction** with a typed `ExtractError`, rather than being silently dropped: the checker must never reason over a graph it only *partially* understood — a dropped axiom can flip a consistency verdict. Understood in full, or refused. The rejection taxonomy has five arms — `OutOfFragment` (cardinality / nominals / inverses / `owl:sameAs` / property characteristics / chains / keys), `DataConstruct` (datatypes / data properties — no concrete domain in L1), `MalformedList`, `MalformedClassExpression`, `Unclassifiable` (an undeclared predicate that cannot be mapped soundly) — while annotations, declarations, and ontology headers are recognised and ignored.
 - **Forward RDF renderer** (`render`, bead sq-pbz04.4.7) — `render_to_triples(&Ontology, &mut Dict) -> Vec<[Id; 3]>` maps the structural model BACK to OWL RDF triples (the inverse of `extract`), enabling full-fragment round-trip testing (`RDF → extract → render → extract` yields the same structural model; blank-node identity may differ but `Ontology: PartialEq` holds). `render_to_turtle(&Ontology, &mut Dict) -> String` serialises the same output to minimal Turtle for human-readable diagnostics. No extra dependencies; always compiled (not feature-gated). The round-trip invariant is checked at TWO tiers: the hand-written `render::tests` fragments (incl. two regression cases for the sq-pbz04.4.17 fix below), and — belt-and-suspenders — EVERY ontology document of the W3C DIRECT-arm corpus via `inference::dl_suite::run_render_roundtrip_arm` in `sparq-conformance` (opt-in `dl-direct` feature, bead sq-pbz04.4.17; `RenderRoundTripReport` with EXACT-pinned counts — `DL_RENDER_ROUNDTRIP_FLOOR` — and a hard EMPTY-violations assertion: a mis-render is a REAL fidelity bug, never a pinnable divergence). The corpus arm's first run CAUGHT and fixed one: a named-composite `EquivalentClasses(A, expr)` used to render as an INLINE backbone on `A`, which re-extracts differently whenever `A` is referenced elsewhere (14 corpus mismatches) and refuses outright on a self-referential definition (`WebOnt-someValuesFrom-003`); the renderer now always emits the explicit `A owl:equivalentClass _:b` shape, which round-trips both origins. sq-pbz04.4.18 completes the corpus sweep with `run_render_roundtrip_rdf_based_arm`, the same invariant over the DISJOINT **RDF-BASED-only** slice (`test:RDF-BASED` without `test:DIRECT`), pinned separately via `DL_RDF_BASED_ROUNDTRIP_FLOOR`. Admissible because the round trip is purely syntactic — it makes no semantics claim, so no reasoning verdict is ever attributed to an RDF-BASED test. MEASURED, correcting the bead's "several hundred more documents" estimate: **479 of the export's 493 cases are DUAL-tagged** and were already covered, so the slice is just **7 cases / 13 documents** (+1.9%); 10 round-trip, 3 are refused at L1, and violations are 0 — it found no new fidelity bug. Coverage is exhaustive over the ELIGIBLE slice — every non-`Rejected` case that carries a recognised check kind (consistency / inconsistency / positive- or negative-entailment / profile-identification) and is sanctioned `test:DIRECT` and/or `test:RDF-BASED` — NOT over the raw export: the 1 case tagged with NEITHER semantics, and any case carrying no recognised check kind, is selected by neither arm and its documents stay unmeasured.
 
-**L2 — syntactic EL/QL/RL profile-membership checker (`profile`, bead sq-pbz04.4.2):** NOW
-BUILT. `profile::profiles(onto: &Ontology) -> ProfileSet` runs a purely syntactic grammar walk
-(W3C OWL 2 Profiles §2/§3/§4) over the structural model and returns a `ProfileSet` with three
-fields — `el`, `ql`, `rl` — each a `Membership` enum: `Membership::In` (all axioms pass),
-`Membership::NotIn(reason)` (first violation, fail-fast), or `Membership::Unknown(err)`
-(extraction failure, only from `profile::profiles_from_extraction(&Result<Ontology, ExtractError>)`).
-Convenience methods: `Membership::is_in()` / `is_not_in()` / `is_unknown()`;
-`ProfileSet::in_all()` / `in_any()`. An empty ontology is `In` all three profiles. Terminating
-by construction — no semantic reasoning, just a grammar walk over the finite acyclic structural model.
+**ALCH routing (L2).** `profile::profiles(&onto)` checks the small model for
+`DirectChecker`. Its `ProfileSet` has `el`, `ql` and `rl` fields. `Membership::In` means
+the ALCH grammar matched. `Membership::NotIn(reason)` gives the first grammar mismatch.
+`profile::profiles_from_extraction` returns `Membership::Unknown` on extraction failure.
+Use `owl2dl::check_profiles` to include the OWL 2 DL prerequisites and profile restrictions.
 
 **L3 — terminating ALCH tableau (`nnf` + `tableau`, bead sq-pbz04.4.3):** NOW BUILT — the
 consistency / class-satisfiability core. `tableau::consistency(&Ontology, Budget)` and
@@ -883,31 +914,20 @@ one with RDF 1.2 triple terms. This holds for premise and conclusion, which must
 declarations are tolerated. **`owl:imports`** is never followed: an importing premise gets only `Inconsistent` and `Entailed`, an importing conclusion only
 `NotEntailed`, and the rest is `Unknown(ImportsNotLoaded)`.
 
-**L5 — the conformance DIRECT-arm (`sparq-conformance`, opt-in `dl-direct` feature, bead
-sq-pbz04.4.5):** NOW BUILT. `inference::dl_suite::run_direct_arm` runs the DIRECT-sanctioned
-arm of the OWL WG export (`tests/w3c/owl2/all.rdf`) with **tri-state accounting
-`{Pass, Fail, OutOfFragment(reason)}` — an abstention is NEVER a pass**: a
-profile-identification lane (the L2 checker vs the export's POSITIVE `test:profile` tags
-ONLY — the explicit-negative `owl:NegativePropertyAssertion` direction was MEASURED and not
-adopted, because L2's `In` is fragment-grammar membership and cannot refute full-profile
-membership (runner module docs); nothing inferred from a missing tag; the `test:species`
-DL/FULL check stays deferred) and a Direct
-consistency/inconsistency/entailment lane (the L4 `DirectChecker` under a PINNED
-deterministic count budget). Floors are EXACT-pinned in `tests/dl_suite.rs`
-(`DL_PROFILE_FLOOR` / `DL_DIRECT_FLOOR`, `==` not `>=`, so abstention-inflation and
-regression both fail), mirrored as **`sparq extension`** scoreboard rows labelled **scoped
-fragment — NOT full OWL 2 DL**, never folded into standards-conformance totals; the
-dual-tagged tests' RDF-Based runs stay in the RL `owl_suite` / `el-suite` lanes (separate
-semantics). Functional-syntax-only inputs (27 cases) and `owl:imports` are OutOfScope;
-`test:status test:Rejected` is excluded.
+**Conformance (L5).** With `sparq-conformance` feature `dl-direct`,
+`inference::dl_suite::run_direct_arm` checks the Direct arm of `tests/w3c/owl2/all.rdf`.
+Both positive `test:profile` tags and explicit negative property assertions use
+`owl2dl::check_profiles` on the input or premise. A missing tag implies nothing.
+The runner excludes imports and functional-syntax-only inputs. For an import-free
+input, malformed OWL structures or conflicting or missing property kinds exclude
+membership. Unparsed triples and unsupported constructs leave it undecided.
 
-**Scoped-fragment decision table — NOT full OWL 2 DL (grounded in code).** Deferral ledger
-(live source of truth): `sparq-conformance/tests/dl_suite.rs` — `DOCUMENTED_DIVERGENCES`
-(2 named rows; audited mechanisms M5/M6; M1–M4 FIXED and removed from the pin),
-abstention counters `DL_DIRECT_ABSTAINED` / `DL_PROFILE_ABSTAINED`, pass floors
-`DL_DIRECT_FLOOR` / `DL_PROFILE_FLOOR` — all EXACT-pinned (`==` not `>=`; both inflation and
-regression fail CI). Design record: `research/owl2-direct-semantics-scoping.md`.
-sq-pbz04.4.6
+The profile lanes count passes, disagreements or pipeline errors, abstentions and
+exclusions separately. Only a definite expected verdict passes. See
+`crates/sparq-conformance/tests/dl_suite.rs` for the exact counts and the positive
+case and rule table `PROFILE_DIVERGENCES`. Direct reasoning uses `DirectChecker`
+with a deterministic count budget and separate `DOCUMENTED_DIVERGENCES`.
+These measurements are sparq extensions in the scoreboard.
 
 **L1 extraction boundary** (`extract.rs` `ExtractError` — one out-of-fragment triple refuses
 the whole graph, never a partial extraction):
@@ -947,15 +967,8 @@ what it abstains on goes to `owl2dl::entails`):
 | A future axiom kind without an argued encoding (none expressible today) | Never | `UnencodedConclusion` |
 | Deterministic count budget exhausted mid-search | Never | `ResourceBudget` |
 
-Constructs outside the ALCH layers — inverse roles, cardinality/functionality, nominals,
-transitivity, `sameAs`/`differentFrom`, datatypes, keys — are each **rejected there, never
-mis-mapped**, and left to `owl2dl`. What still gets no verdict is in the deferral ledger: `sparq-conformance/tests/dl_suite.rs`
-(`DOCUMENTED_DIVERGENCES`, `DL_DIRECT_ABSTAINED`, `DL_PROFILE_ABSTAINED`) and the design
-record `research/owl2-direct-semantics-scoping.md`.
-
-**Full OWL 2 DL front end (`sparq_reason_dl::owl2dl`, issue #7031, in progress).** The
-ALCH layers above are being extended to OWL 2 DL (SROIQ(D)) by a hypertableau reasoner.
-Its first layer is built: `owl2dl::extract(&dict, &triples)` reads the whole OWL 2 RDF
+**Full OWL 2 front end (`sparq_reason_dl::owl2dl`).** The ALCH extraction boundary
+above applies to the small model. `owl2dl::extract(&dict, &triples)` reads the OWL 2 RDF
 mapping (inverses, cardinalities, nominals, `hasSelf`, chains, keys, datatypes and facets,
 `sameAs`/`differentFrom`, negative assertions, n-ary disjointness) into a typed
 `owl2dl::Ontology`, every axiom carrying the input triple indices it came from. It stays

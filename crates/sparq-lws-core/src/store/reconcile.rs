@@ -244,6 +244,10 @@ pub async fn reconcile_orphans<S: SparqClient + ?Sized, B: BlobStore + ?Sized>(
     blob: &B,
     opts: &ReconcileOptions,
 ) -> Result<ReconcileReport, ReconcileError> {
+    sparq
+        .lifecycle()
+        .require_writer()
+        .map_err(ReconcileError::ReferencedSet)?;
     // 1. The referenced set FIRST (fail-closed): if this errors we abort and delete NOTHING.
     let referenced: HashSet<String> = sparq
         .referenced_blob_keys()
@@ -1317,13 +1321,17 @@ mod tests {
     async fn referenced_set_error_aborts_and_deletes_nothing() {
         // Fail-closed: if the referenced-set query fails we must NOT delete (a failed query is NOT
         // "nothing is referenced"). The blob list is never even consulted.
-        let sparq = FailingSparq;
+        let sparq = FailingSparq::default();
         let blob = InMemoryBlobStore::new();
         blob.put_with_time("orphan", Bytes::from_static(b"x"), ago(3600))
             .unwrap();
 
         let err = reconcile_orphans(&sparq, &blob, &opts()).await.unwrap_err();
-        assert!(matches!(err, ReconcileError::ReferencedSet(_)));
+        assert!(matches!(
+            err,
+            ReconcileError::ReferencedSet(SparqError::Backend(message))
+                if message == "simulated referenced-set failure"
+        ));
         assert!(
             blob.exists("orphan").await.unwrap(),
             "a failed referenced-set query must abort the sweep without deleting"
@@ -1926,13 +1934,14 @@ mod tests {
         }
     }
 
-    /// A SPARQ client whose `referenced_blob_keys` always errors (the fail-closed test). All other
-    /// methods are unreachable in this test, so they panic.
-    struct FailingSparq;
+    /// An ordinary backend whose first index query fails. The role check
+    /// reads the local lifecycle before asking for the referenced set.
+    #[derive(Default)]
+    struct FailingSparq(std::sync::Arc<crate::store::Lifecycle>);
     #[async_trait::async_trait]
     impl SparqClient for FailingSparq {
         fn lifecycle(&self) -> std::sync::Arc<crate::store::Lifecycle> {
-            unreachable!()
+            self.0.clone()
         }
 
         async fn get_meta(&self, _: &str) -> Result<ResourceMeta, SparqError> {

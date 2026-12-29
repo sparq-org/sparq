@@ -91,7 +91,16 @@ async fn drain(body: axum::body::Body) -> Drained {
 /// Runs `QUERY` against the capped server through the REAL router, with or without a
 /// `TE: trailers` negotiation, and drains the response.
 async fn truncated_response(te_trailers: bool) -> (axum::http::response::Parts, Drained) {
-    let app = router(AppState::with_config(big_graph(), capped_config()));
+    response(big_graph(), capped_config(), QUERY, te_trailers).await
+}
+
+async fn response(
+    graph: Graph,
+    config: ServerConfig,
+    query: &'static str,
+    te_trailers: bool,
+) -> (axum::http::response::Parts, Drained) {
+    let app = router(AppState::with_config(graph, config));
     let mut request = axum::http::Request::builder()
         .method(axum::http::Method::POST)
         .uri("/sparql")
@@ -101,11 +110,45 @@ async fn truncated_response(te_trailers: bool) -> (axum::http::response::Parts, 
         request = request.header(axum::http::header::TE, "trailers");
     }
     let response = app
-        .oneshot(request.body(axum::body::Body::from(QUERY)).unwrap())
+        .oneshot(request.body(axum::body::Body::from(query)).unwrap())
         .await
         .unwrap();
     let (parts, body) = response.into_parts();
     (parts, drain(body).await)
+}
+
+#[tokio::test]
+async fn final_join_limits_before_and_after_the_first_chunk() {
+    const JOIN: &str = "SELECT ?s ?o WHERE { ?s <urn:p> ?k . ?k <urn:q> ?o }";
+    let mut nt = String::new();
+    for i in 0..17_000 {
+        let k = if i < 500 { 0 } else { i };
+        nt.push_str(&format!(
+            "<urn:s{i}> <urn:p> <urn:k{k}> .\n<urn:k{k}> <urn:q> <urn:o{i}> .\n"
+        ));
+    }
+    for (rows, bytes, reason) in [
+        (Some(50), None, None),
+        (Some(24_000), None, Some("max-rows")),
+        (None, Some(288_000), Some("max-bytes")),
+    ] {
+        let config = ServerConfig {
+            max_query_rows: rows,
+            max_query_bytes: bytes,
+            ..ServerConfig::default()
+        };
+        let graph = Graph::load_str(&nt, "ntriples").unwrap();
+        let (parts, out) = response(graph, config, JOIN, true).await;
+        let Some(reason) = reason else {
+            assert_eq!(parts.status, axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+            continue;
+        };
+        assert_eq!(parts.status, axum::http::StatusCode::OK);
+        assert!(!out.bytes.is_empty() && !out.bytes.ends_with(b"]}}"));
+        let trailers = out.trailers.unwrap();
+        assert_eq!(trailers["x-sparq-truncated"], reason);
+        assert!(!trailers.contains_key("x-sparq-complete"));
+    }
 }
 
 /// THE LOAD-BEARING TEST. A forced mid-stream row-cap abort yields a body that fails JSON

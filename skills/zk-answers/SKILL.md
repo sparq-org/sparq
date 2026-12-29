@@ -127,6 +127,8 @@ proofs. The circuit keeps its own row order and blank numbering.
   pin for this journal format. These methods use bearer credentials.
 - For P-256 `ecdsa-rdfc-2019`, put `sign_p256(&triples, method, &key)?` in
   `Wallet::ecdsa` and pin the compressed SEC1 bytes with `Key::P256Rdfc`.
+  Use a `p256::ecdsa::SigningKey` from `p256` 0.14 for `sign_p256`, `sign_vc_jwt`
+  and `sd::issue`. Get the point with `key.verifying_key().to_sec1_point(true)`.
   Offer `FullDisclosureEcdsa` or configure the receipt or replay adapter with
   `.with_suite(VmSuite::EcdsaRdfc2019)`. The verifier pins the suite per key.
 - For compact ES256 use `Key::Es256` with a compressed P-256 key. Import

@@ -1,6 +1,12 @@
 //! (sq-v0b8, #796) SHACL Compact Syntax (SCS) PARSER — text → SHACL
 //! shapes triples.
 //!
+//! DEPRECATED (#3709): the products parse the compact syntax with the generated
+//! parser of the `sparq-shaclc` crate, and new code should call its
+//! `parse_strict`. This hand-written parser stays for one more release as a
+//! fallback, and as the oracle that `sparq-shaclc/tests/differential_scs.rs`
+//! compares the generated parser with.
+//!
 //! This is the *parse* direction of the W3C SHACL Compact Syntax (the
 //! display/serialise direction shipped client-side in the site, #860). A
 //! recursive-descent parser over the W3C `SHACLC.g4` grammar that emits the same
@@ -79,12 +85,17 @@ impl std::error::Error for ScsError {}
 /// A document-level `BASE` directive overrides `base` for subsequent IRIs.
 ///
 /// `base` must hold only characters allowed in an `IRIREF`. More than 64 nested brackets is an error.
+#[deprecated(
+    note = "use `parse_strict` of the `sparq-shaclc` crate, then `sparq_shacl::graph_from_triples`"
+)]
+#[allow(deprecated)]
 pub fn parse_to_graph(text: &str, base: &str) -> Result<Graph, ScsError> {
     Ok(graph_from_triples(parse(text, base)?))
 }
 
 /// Parses a SHACL Compact Syntax document into its shapes triples (resolving
 /// relative IRIs against `base`). The lower-level seam behind [`parse_to_graph`].
+#[deprecated(note = "use `parse_strict` of the `sparq-shaclc` crate")]
 pub fn parse(text: &str, base: &str) -> Result<Vec<Triple>, ScsError> {
     let tokens = lex(text)?;
     check_nesting(&tokens)?;
@@ -1640,6 +1651,7 @@ fn remove_dot_segments(path: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
 

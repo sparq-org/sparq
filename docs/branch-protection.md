@@ -42,9 +42,23 @@ before merging).
 [`scripts/merge/merge-clean.sh <PR> <reviewed-sha> <title> [message-file]`](../scripts/merge/merge-clean.sh)
 as soon as the full head SHA has passed review. Run it again when the checks end.
 Each call drains the shared queue. Only a confirmed merge of your PR returns zero.
-Keep the scripts together in one shared directory. The adjacent `queue/` decides the order.
-The scripts also read `main-hold.txt` and can run `cancel-stale-runs.py`.
 Use `merge_queue.py list` to see who needs to act and `merge_queue.py leave <PR>` to withdraw.
+Take the scripts from current `main`. Keep them together in one directory. They run an
+adjacent `cancel-stale-runs.py` if there is one.
+
+Every project that merges into `main` shares one state, the branch `claude/merge-queue-state`.
+It has the entries, a lease and a hold, and no workflows, so a change starts no checks.
+Do not delete or edit it. Each change is one commit on top of the state it was made from. If
+another session was faster, GitHub refuses the push and the script tries again from the new state.
+
+- **Lease.** Only its holder can merge, from the last read of `main` until GitHub confirms the
+  squash. A drain keeps it for all its merges. If a session dies, its lease ends after at most
+  ten minutes. Nobody has to clear it: run the same command again.
+- **Hold.** If `main` is broken, run `merge_queue.py hold "<what is broken, and the PR that fixes it>"`.
+  Every merge then waits, in every project. The fix merges with `FIXES_MAIN=1`. Afterwards run
+  `merge_queue.py resume`.
+
+A session that cannot read or change this state cannot merge.
 
 The local queue waits for `ci-fast` and the newest `docs-quality.yml` run on the
 reviewed head. A missing, successful or skipped docs run is fine. Fix a failure,

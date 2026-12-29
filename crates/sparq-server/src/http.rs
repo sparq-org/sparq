@@ -8005,11 +8005,9 @@ pub(crate) fn stream_workers_exhausted() -> Response {
 
 /// (sq-7d3dj.34.2) Streams a SELECT result as SPARQL-results JSON.
 ///
-/// The engine runs on a `spawn_blocking` worker and hands each ~64 KiB chunk
-/// ([`sparq_engine::query_json_stream_with_budget`]) to a bounded channel; the HTTP body
-/// drains the channel, so the results header + early solutions reach the socket **before the
-/// whole result is serialised** (TTFB). The concatenation of the streamed body is
-/// byte-identical to the buffered [`render_select`] JSON path.
+/// The worker passes complete rows to a bounded channel. A scan or a large
+/// final join can deliver its first solutions before evaluation finishes, in
+/// the order of the buffered plan. See [`sparq_engine::query_json_stream_with_budget`].
 ///
 /// **Status vs. first byte.** We await the FIRST channel item before committing a status, so
 /// a failure detected *before any byte is written* — a parse error, or a cooperative budget /

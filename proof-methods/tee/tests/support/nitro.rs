@@ -10,15 +10,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ciborium::Value;
 use der::Encode;
 use p384::ecdsa::signature::Signer;
-use p384::ecdsa::{DerSignature, Signature, SigningKey};
-use rand_core::OsRng;
+use p384::ecdsa::{DerSignature, Signature, SigningKey, VerifyingKey};
+use p384::elliptic_curve::Generate;
 use sparq_vcq_tee::protocol::Attester;
 use sparq_vcq_tee::{Rejected, TrustPolicy};
 use x509_cert::builder::{Builder, CertificateBuilder, Profile};
 use x509_cert::der::asn1::UtcTime;
 use x509_cert::name::Name;
 use x509_cert::serial_number::SerialNumber;
-use x509_cert::spki::SubjectPublicKeyInfoOwned;
+use x509_cert::spki::{self, SubjectPublicKeyInfoOwned};
 use x509_cert::time::{Time, Validity};
 
 pub const PCR0: [u8; 48] = [0x42; 48];
@@ -51,26 +51,65 @@ pub fn window(start_ms: u64, secs: u64) -> Validity {
     }
 }
 
+// Keep the same X.509 builder and DER format as the verifier. Its signing traits
+// predate P-384 0.14, so pass public keys and the final signature through DER.
+pub struct CertSigner<'a>(&'a SigningKey);
+
+#[derive(Clone)]
+pub struct CertKey(VerifyingKey);
+
+impl signature::Keypair for CertSigner<'_> {
+    type VerifyingKey = CertKey;
+
+    fn verifying_key(&self) -> CertKey {
+        CertKey(*self.0.verifying_key())
+    }
+}
+
+impl spki::EncodePublicKey for CertKey {
+    fn to_public_key_der(&self) -> spki::Result<der::Document> {
+        use p384::pkcs8::EncodePublicKey;
+        let encoded = self.0.to_public_key_der().unwrap();
+        Ok(der::Document::try_from(encoded.as_bytes())?)
+    }
+}
+
+impl spki::SignatureAlgorithmIdentifier for CertSigner<'_> {
+    type Params = der::AnyRef<'static>;
+
+    const SIGNATURE_ALGORITHM_IDENTIFIER: spki::AlgorithmIdentifier<Self::Params> =
+        spki::AlgorithmIdentifier {
+            oid: der::oid::db::rfc5912::ECDSA_WITH_SHA_384,
+            parameters: None,
+        };
+}
+
 pub fn cert_with(
     profile: Profile,
     subject: &str,
     key: &SigningKey,
     signer: &SigningKey,
     validity: Validity,
-    extend: impl FnOnce(&mut CertificateBuilder<'_, SigningKey>),
+    extend: impl FnOnce(&mut CertificateBuilder<'_, CertSigner<'_>>),
 ) -> Vec<u8> {
-    let spki = SubjectPublicKeyInfoOwned::from_key(*key.verifying_key()).unwrap();
+    let spki = SubjectPublicKeyInfoOwned::from_key(CertKey(*key.verifying_key())).unwrap();
+    let issuer = CertSigner(signer);
     let mut builder = CertificateBuilder::new(
         profile,
         SerialNumber::from(1u32),
         validity,
         Name::from_str(subject).unwrap(),
         spki,
-        signer,
+        &issuer,
     )
     .unwrap();
     extend(&mut builder);
-    builder.build::<DerSignature>().unwrap().to_der().unwrap()
+    let signature: DerSignature = signer.sign(&builder.finalize().unwrap());
+    builder
+        .assemble(der::asn1::BitString::from_bytes(signature.as_bytes()).unwrap())
+        .unwrap()
+        .to_der()
+        .unwrap()
 }
 
 pub fn sub_ca(issuer: &str, path_len_constraint: Option<u8>) -> Profile {
@@ -101,9 +140,9 @@ pub struct TestNitro {
 
 impl TestNitro {
     pub fn new() -> Self {
-        let root_key = SigningKey::random(&mut OsRng);
-        let mid_key = SigningKey::random(&mut OsRng);
-        let leaf_key = SigningKey::random(&mut OsRng);
+        let root_key = SigningKey::generate();
+        let mid_key = SigningKey::generate();
+        let leaf_key = SigningKey::generate();
         let root = cert(Profile::Root, "CN=test-root", &root_key, &root_key);
         let intermediate = cert(
             sub_ca("CN=test-root", None),
