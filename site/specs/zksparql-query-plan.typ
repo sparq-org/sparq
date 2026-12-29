@@ -638,7 +638,7 @@ Values pass through each aggregate to its output. If a needed column is in the s
 
 The condition of a Filter or LeftJoin #dfn[hides errors], and so do the operands of an And or Or that hides them. No other expression does. A constant read through IF or COALESCE is read as their result is. A #dfn[marked constant] is one of these.
 
-- An invalid `xsd:string` or valid `xsd:dateTimeStamp` that is an operand of a comparison or IN, except an operand of an ordering with an exact tree and, where the comparison or IN hides errors, an invalid `xsd:string` operand of `=` or IN and any operand of `=` with an exact tree
+- An invalid `xsd:string` or valid `xsd:dateTimeStamp` that is an operand of a comparison or IN, except an operand of an ordering with an exact tree and, where the comparison or IN hides errors, any operand of `=` with an exact tree and an invalid `xsd:string` that is an operand of `=` or IN directly, without IF or COALESCE
 - An invalid `xsd:string` read as an effective boolean value
 
 = Release record <sec-plan-release>

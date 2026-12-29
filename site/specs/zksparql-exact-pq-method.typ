@@ -77,6 +77,8 @@ Notation follows #exact("EXACT-4") and #cite("ZKSPARQL-ANSWERS") (Answers). In a
   [#exact("EXACT-7"), last row],[Agreed k],[Replaced],[#rref("PQX-25")],
   [#exact("EXACT-8")],[Key derivation, registry sizes],[Amended],[#rref("PQX-23")],
   [#exact("EXACT-12"), Artifact row],[Shape limits],[Amended],[#rref("PQX-14")],
+  [#exact("EXACT-12"), Slice and Group rows],[Work with S>1],[Amended],[#rref("PQX-15")],
+  [#exact("EXACT-14"), Order row],[Subject sort keys],[Amended],[#rref("PQX-15")],
   [#exact("EXACT-17")],[Proof bytes],[Replaced],[#rref("PQX-22")],
   [#exact("EXACT-18")–#exact("EXACT-20")],[Constraint system, verification key],[Replaced],[#rref("PQX-15")–#rref("PQX-17"), #rref("PQX-23"), #rref("PQX-30")],
   [#exact("EXACT-21")],[Import],[Replaced],[#rref("PQX-8")],
@@ -249,7 +251,7 @@ The argument is a zero-knowledge sumcheck for the rows of a compiled constraint 
 
 == Constraint system <sec-pqx-constraints>
 
-#rid("PQX-15") Both parties MUST compile the relation of #rref("PQX-24") for the shape of the request (#exact("EXACT-16")) into the matrices A, B and C that `pq_template` of #cite("ENGINE") defines, with n rows and v columns. Column 0 holds the constant 1, columns 1 to ℓ the public inputs `u₁,…,u_ℓ` (#rref("PQX-26")) and the others the private assignment. A row holds if `ab=c`. The matrices compute sort keys, their ranges and their ties, and select the row of MIN, MAX and a Slice with LIMIT 1 and no OFFSET, as `pq_template` does, in place of #exact("EXACT-34") and of the rules for S>1 in #exact("EXACT-46").
+#rid("PQX-15") Both parties MUST compile the relation of #rref("PQX-24") for the shape of the request (#exact("EXACT-16")) into the matrices A, B and C that `pq_template` of #cite("ENGINE") defines, with n rows and v columns. Column 0 holds the constant 1, columns 1 to ℓ the public inputs `u₁,…,u_ℓ` (#rref("PQX-26")) and the others the private assignment. A row holds if `ab=c`. The matrices compute sort keys, their ranges and their ties, and select the row of MIN, MAX and a Slice with LIMIT 1 and no OFFSET, as `pq_template` does, in place of #exact("EXACT-34") and of the rules for S>1 in #exact("EXACT-46"). For every S, the work of #exact("EXACT-12") is that of S=1, and ORDER BY keys that are subjects of `NUMERIC4` scans use their #col("COL-49") subject keys without a limit of 30 bytes.
 
 == Compiled system <sec-pqx-compiled>
 

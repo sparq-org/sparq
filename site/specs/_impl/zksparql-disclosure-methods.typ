@@ -119,6 +119,5 @@ At sparq revision `941bc2de2`:
   `authenticated_rdf::sd`) uses the BBS module of `sparq-zkrdf`, which follows
   draft-irtf-cfrg-bbs-signatures-15.
 
-At `ae013b892` (pull request 7565, not merged) full disclosure frames the dataset string of
-#link("../zksparql-zkvm-method/#req-zkvm-15")[ZKVM-15] step 3. The code does not yet use the identifier
-`urn:sparq:vcq:method:full-disclosure:v4`. It names version 1.
+At `3ecb1ba21` (not merged) full disclosure uses `urn:sparq:vcq:method:full-disclosure:v4` and frames
+the dataset string of #link("../zksparql-zkvm-method/#req-zkvm-15")[ZKVM-15] step 3.

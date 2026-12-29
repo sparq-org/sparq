@@ -320,7 +320,7 @@ The #dfn[integer range] is −2⁶³ to 2⁶³−1. Refuse SUM and AVG of intege
   table.header([Domain],[Rule]),
   [Text],[Inputs and outputs of text functions have ≤12 UTF-8 bytes each for text and tag. These functions, casts and DATATYPE exclude possible family 9 operands. These are all objects except those of `schema:birthDate`, page 5, pages 1–4 under `LICENCE3` and pages 1, 2, 6 and 7 under `NUMERIC4`. Case conversion requires ASCII. STR excludes typed inputs and takes max(text,IRI). URI encoding triples lengths and CONCAT adds them. Casts exclude strings.],
   [GROUP_CONCAT],[Exclude typed and IRI inputs. Require separator≤12 and `n·text+max(n−1,0)·separator≤12` bytes.],
-  [Order],[Require text inputs as above and exclude durations. Sorting and extrema require IRIs ≤30 bytes, except, with S=1, subjects of `NUMERIC4` scans with #col("COL-49") subject keys. MIN and MAX forbid possible blanks.],
+  [Order],[Require text inputs as above and exclude durations. Sorting and extrema require IRIs ≤30 bytes, except ORDER BY keys that are subjects of `NUMERIC4` scans with #col("COL-49") subject keys. With S>1 Create 8 (#rref("EXACT-39")) limits these. MIN and MAX forbid possible blanks.],
   [Blank],[Possible for graph variables, template blanks, variable endpoints of a zero-length path, and subjects and objects of triple patterns except those of pages 2–4, of pages 1, 6 and 7 under `NUMERIC4` and objects of page 5 and `schema:birthDate`. COALESCE and IF inherit it from operands.],
 )
 
@@ -605,7 +605,7 @@ Admit GROUP_CONCAT of a VALUES column under any filters and SAMPLE of one over a
   [R7],[Simple string],[Value],
 )
 
-The offset of a live row MUST lie in 0…2²⁴⁰−1 if the key can be an IRI. With S>1 it MUST lie in 0…2¹⁰⁸−1 for R7 and, if the key cannot be an IRI, in 0…2¹²⁸−1. With S=1, subject keys under #col("COL-49") replace the IRI offset.
+The offset of a live row MUST lie in 0…2²⁴⁰−1 unless the compiled program fixes that the key is no IRI. With S>1 it MUST lie in 0…2¹⁰⁸−1 for R7 and, if the program fixes this, in 0…2¹²⁸−1. With S=1, subject keys under #col("COL-49") replace the IRI offset.
 
 #rid("EXACT-35") CONSTRUCT MUST allocate fresh template blanks per solution. Break ties by one bit per template triple in template order, 1 if the triple is produced, and by variable identities, using zeros on failure.
 
@@ -663,7 +663,7 @@ The #dfn[distinct bound] δ(N,v) is 0 if node N does not bind v, and otherwise t
 
 #table(columns: (27%,1fr),
   table.header([Stage],[Failures and exclusions]),
-  [Create 8 (values)],[Exclude value uses of floats, doubles, integer derivatives, invalid or unsupported XSD forms, zoned dates and durations, except as #rref("EXACT-32") and #rref("EXACT-48") define them. Exclude mixed local/zoned comparisons and reads outside COL Table 7.],
+  [Create 8 (values)],[Exclude value uses of floats, doubles, integer derivatives, invalid or unsupported XSD forms, zoned dates and durations, except as #rref("EXACT-32") and #rref("EXACT-48") define them. Exclude mixed local/zoned comparisons, reads outside COL Table 7 and, with S>1, sort keys that are IRIs above 30 bytes.],
   [Create 8 (results)],[Exclude overflow, inexact rescaling, failed reconstruction, excess blanks and incompatible order or results.],
 )
 
