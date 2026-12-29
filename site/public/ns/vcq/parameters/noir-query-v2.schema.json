@@ -17,7 +17,7 @@
   "additionalProperties": false,
   "properties": {
     "inputSuite": {
-      "enum": ["schnorr-poseidon2-merkle-2026", "ecdsa-rdfc-2019", "lms-poseidon2-merkle-2026"]
+      "enum": ["schnorr-poseidon2-merkle-2026", "ecdsa-rdfc-2019", "lms-poseidon2-merkle-2026", "mldsa44-poseidon2-merkle-2026"]
     },
     "hash": {
       "const": "urn:sparq:vcq:noir-query:poseidon2-cells:v1"
@@ -151,7 +151,7 @@
         "required": ["inputSuite"],
         "properties": {
           "inputSuite": {
-            "const": "lms-poseidon2-merkle-2026"
+            "enum": ["lms-poseidon2-merkle-2026", "mldsa44-poseidon2-merkle-2026"]
           }
         }
       },

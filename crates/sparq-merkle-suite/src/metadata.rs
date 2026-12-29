@@ -48,77 +48,57 @@ pub fn key_cell(key: &sig::PublicKey) -> Result<p::TermCell, Error> {
 /// Proof metadata extracted from the exact canonical configuration.
 #[derive(Clone, Debug)]
 pub struct Metadata {
-    /// Absent creation is None; unsupported lexical values remain bound terms.
+    /// The zoned creation time from the proof, when present.
     pub created: Option<Term>,
     /// The verification key's Multikey literal.
     pub verification_key: p::TermCell,
-    /// Verification-method IRI from the proof, when present.
+    /// Verification-method IRI from the proof; a checked configuration has one.
     pub verification_method: Option<Term>,
     /// Signed metadata commitment.
     pub digest: Fr,
 }
-/// Extract metadata before issuance/verification. This helper alone does not verify a signature.
+/// Check that `configuration` is a canonical proof configuration of the
+/// Schnorr member and read its metadata. This does not verify a signature.
 pub fn from_configuration(configuration: &str, key: &sig::PublicKey) -> Result<Metadata, Error> {
-    from_configuration_with_key(configuration, key_cell(key)?)
+    from_configuration_with_key(
+        configuration,
+        p::SCHNORR_POSEIDON2_MERKLE_2026,
+        key_cell(key)?,
+    )
 }
-/// Metadata for any suite member, given that member's verification-key cell.
+/// Metadata for the member named `suite`, given its verification-key cell.
 pub fn from_configuration_with_key(
     configuration: &str,
+    suite: &str,
     key: p::TermCell,
 ) -> Result<Metadata, Error> {
-    let quads = oxttl::NQuadsParser::new()
-        .for_slice(configuration.as_bytes())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| Error("configuration parsing rejected"))?;
-    let proof = quads
-        .iter()
-        .find(|q| q.predicate.as_str() == "https://w3id.org/security#cryptosuite")
-        .ok_or(Error("proof suite absent"))?;
-    let creation = quads
-        .iter()
-        .filter(|q| q.predicate.as_str() == "http://purl.org/dc/terms/created")
-        .collect::<Vec<_>>();
-    if creation.len() > 1
-        || creation.iter().any(|q| {
-            q.subject != proof.subject
-                || q.graph_name != proof.graph_name
-                || !matches!(q.object, Term::Literal(_))
-        })
-    {
-        return Err(Error("creation metadata is not a singleton proof literal"));
-    }
-    let created = creation.first().map(|q| q.object.clone());
-    let methods = quads
-        .iter()
-        .filter(|q| q.predicate.as_str() == "https://w3id.org/security#verificationMethod")
-        .collect::<Vec<_>>();
-    if methods.len() > 1
-        || methods.iter().any(|q| {
-            q.subject != proof.subject
-                || q.graph_name != proof.graph_name
-                || !matches!(q.object, Term::NamedNode(_))
-        })
-    {
-        return Err(Error("verification method is not a singleton proof IRI"));
-    }
-    let verification_method = methods.first().map(|q| q.object.clone());
-    let method_enc = verification_method
-        .as_ref()
-        .map(|t| p::term_cell(t, 0).map(|c| c.enc))
-        .transpose()?
-        .unwrap_or(Fr::from(0u64));
-    let created_enc = created
-        .as_ref()
-        .map(|t| p::term_cell(t, 0).map(|c| c.enc))
-        .transpose()?
-        .unwrap_or(Fr::from(0u64));
-    let digest = poseidon2::hash(&[Fr::from(METADATA_DOMAIN), created_enc, key.enc, method_enc]);
+    let checked = crate::canonical::check_configuration(
+        configuration,
+        suite,
+        &crate::CANONICALIZATION_LIMITS,
+    )?;
+    let created = checked.created.map(Term::Literal);
+    let method = Term::NamedNode(checked.method);
+    let digest = digest(created.as_ref(), &key, &method)?;
     Ok(Metadata {
         created,
         verification_key: key,
-        verification_method,
+        verification_method: Some(method),
         digest,
     })
+}
+/// Signed metadata commitment; an absent creation time contributes zero.
+pub fn digest(created: Option<&Term>, key: &p::TermCell, method: &Term) -> Result<Fr, Error> {
+    let created = created.map_or(Ok(Fr::from(0u64)), |term| {
+        p::term_cell(term, 0).map(|cell| cell.enc)
+    })?;
+    let method = p::term_cell(method, 0)?.enc;
+    Ok(poseidon2::hash(&[
+        Fr::from(METADATA_DOMAIN),
+        created,
+        key.enc,
+        method,
+    ]))
 }
 /// Synthetic blank graph name, separate from issuer-supplied blank-node labels.
 pub fn graph_name(request: [u128; 2], index: u32) -> Result<p::TermCell, Error> {
@@ -197,7 +177,10 @@ pub const VOCABULARY: &[(&str, &str)] = &[
         "CONFIDENCE_METHOD",
         "https://www.w3.org/2018/credentials#confidenceMethod",
     ),
-    ("VERIFIED_ISSUER", "https://w3id.org/sparq/vcq#verifiedIssuer"),
+    (
+        "VERIFIED_ISSUER",
+        "https://w3id.org/sparq/vcq#verifiedIssuer",
+    ),
 ];
 
 /// Exact UTC milliseconds of a representable zoned date-time; otherwise unknown.

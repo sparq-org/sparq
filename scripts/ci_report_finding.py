@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Turn a nightly fuzz lane's log into a report that outlives the log.
 
-Reads the shared failure contract of the seeded fuzzers (`MISMATCH`, `VIOLATION` or
-`ENGINE-FAILURE seed=N` lines, one summary line, then a `FIRST FAILING CASE:` block) and
+Reads the seeded fuzzers' `MISMATCH`, `UNREVIEWED-SPLIT`, `VIOLATION` or `ENGINE-FAILURE`
+lines with `seed=N`, one summary line and a `FIRST FAILING CASE:` block, then
 writes the failing seeds, the replay command and the first failing case
 
   * in full to the job summary, and
@@ -29,7 +29,7 @@ from pathlib import Path
 
 from lib.bot_issues import fence
 
-SEED_RE = re.compile(r"^(?:MISMATCH|VIOLATION|ENGINE-FAILURE) seed=(\d+)\b", re.MULTILINE)
+SEED_RE = re.compile(r"^(?:MISMATCH|UNREVIEWED-SPLIT|VIOLATION|ENGINE-FAILURE) seed=(\d+)\b", re.MULTILINE)
 SUMMARY_RE = re.compile(r"^(?:fuzz\[\w+\]|update-fuzz|metamorph) seeds .*$", re.MULTILINE)
 CRASH_RE = re.compile(r"^.*(?:panicked at |Test unit written to ).*$|^(?:SUMMARY|Base64): .*$",
                       re.MULTILINE)

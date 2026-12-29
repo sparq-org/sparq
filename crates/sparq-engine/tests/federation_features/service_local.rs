@@ -70,6 +70,29 @@ fn column(res: &sparq_engine::QueryResult, name: &str) -> Vec<String> {
     res.rows.iter().filter_map(|r| r[i].as_ref().map(|t| t.to_string())).collect()
 }
 
+/// A handler may leave a cell unbound. `algebra-rewrite` must not read
+/// `OPTIONAL` with `!BOUND` as an anti-join then.
+#[test]
+fn optional_handler_rows_with_unbound_cells_survive_not_bound() {
+    let mut reg = LocalServiceRegistry::new();
+    reg.register(HANDLER, |_req| {
+        Ok(LocalServiceRows::new(
+            vec![var("s"), var("name")],
+            vec![
+                vec![Some(iri("http://ex/alice")), Some(lit("Alice"))],
+                vec![Some(iri("http://ex/bob")), None],
+            ],
+        ))
+    });
+    let g = local_graph();
+    let q = format!(
+        "PREFIX ex: <http://ex/> SELECT ?s WHERE {{ ?s a ex:Person
+           OPTIONAL {{ SERVICE <{HANDLER}> {{ ?s ex:name ?name }} }} FILTER(!BOUND(?name)) }}"
+    );
+    let res = with_local_services(&reg, || query(&g, &q)).expect("local SERVICE");
+    assert_eq!(column(&res, "s"), ["<http://ex/bob>"]);
+}
+
 #[test]
 fn handler_rows_join_with_the_surrounding_query() {
     let g = local_graph();

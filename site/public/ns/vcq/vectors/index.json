@@ -163,7 +163,7 @@
       "status": "not yet published"
     },
     {
-      "set": "Appendix A: component vectors (A.1 to A.4)",
+      "set": "Appendix A: component vectors (A.1 to A.5)",
       "document": "zk-merkle-cryptosuite",
       "section": "sec-mrk-vectors",
       "requirements": [
@@ -178,6 +178,7 @@
         "MRK-48",
         "MRK-53",
         "MRK-58",
+        "MRK-65",
         "ENC-10"
       ],
       "files": [

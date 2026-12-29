@@ -48,7 +48,7 @@ pub enum GraphFormat {
     Turtle,
     /// `application/rdf+xml` — RDF/XML. sq-rt6v.
     RdfXml,
-    /// `application/ld+json` — JSON-LD 1.1 (the engine's flattened serialisation).
+    /// `application/ld+json` — JSON-LD 1.1: flattened, or the form the `profile` names.
     /// sq-oy1f.1. OPT-IN: only a participant in negotiation when the server is
     /// built with the `jsonld` feature (which links the engine's `serialize-rdf` writer);
     /// without it the variant does not exist, so `application/ld+json` is unrecognised and
