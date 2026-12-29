@@ -234,7 +234,7 @@ pub struct Client<S> {
     /// them, and the store cannot be read again without them.
     pub(crate) unstored: BTreeMap<CommitId, TopicKey>,
     /// What own commits contain.
-    own_contents: HashSet<ContentId>,
+    pub(crate) own_contents: HashSet<ContentId>,
     /// Own replica ids under which a commit is known that this store did not make.
     pub(crate) shared: BTreeSet<ReplicaId>,
     /// Transitions that count or did.
@@ -647,6 +647,7 @@ impl<S: Store> Client<S> {
             return Ok(());
         };
         let id = held.opened.id();
+        let waiting = repo.quarantined();
         let report = repo.admit(held.opened.clone());
         if let (Some(kept), Some(content)) = (self.kept.get_mut(&id), held.content()) {
             kept.content = Some(content);
@@ -656,7 +657,20 @@ impl<S: Store> Client<S> {
             + report.rejected.len()
             + report.before_base.len();
         self.held.insert(id, held);
-        for id in report.superseded {
+        // When several sealings wait for the same parents, admission reports
+        // only the one that enters the history. All copies of that content
+        // have the same parents and leave quarantine together.
+        let mut released = HashSet::new();
+        if repo.quarantined() < waiting {
+            for id in report.accepted.iter().chain(&report.superseded) {
+                if repo.contains(id) {
+                    if let Some((_, content)) = self.held.get(id).and_then(Held::content) {
+                        released.insert(content);
+                    }
+                }
+            }
+        }
+        for &id in &report.superseded {
             let is_transition = self.settle(id, false);
             changes.accepted.remove(&id);
             changes.superseded.insert(id);
@@ -686,24 +700,30 @@ impl<S: Store> Client<S> {
         for id in report.evicted.into_iter().chain(evicted) {
             self.evict(id);
         }
-        // The rest is held as long as it is of use: the history has it, in case a
-        // transition learnt later counts it, or something here builds on it. Copies of a
-        // commit are neither, and everybody who can read it can make them.
-        let settled = matches!(report.status, Status::Duplicate | Status::Superseded);
-        let known = self.repo.as_ref().is_some_and(|r| r.contains(&id));
         if self.unstored.remove(&id).is_some() {
             self.keep_with_parents(id)?;
         }
-        let kept = self.kept.contains_key(&id);
-        if settled && (kept || !known) && !self.is_parent_of_held(&id) {
-            self.held.remove(&id);
+        // Keep a superseded commit while the history can still count it.
+        // Leave aliases available to keep_with_parents until the whole
+        // report has been processed.
+        if let Some(repo) = &self.repo {
+            for id in report.superseded {
+                if !repo.contains(&id) {
+                    self.held.remove(&id);
+                }
+            }
+            if report.status != Status::Quarantined
+                && (!repo.contains(&id) || self.kept.contains_key(&id))
+            {
+                self.held.remove(&id);
+            }
+            if !released.is_empty() {
+                self.held.retain(|id, held| {
+                    repo.contains(id) || held.content().is_none_or(|(_, c)| !released.contains(&c))
+                });
+            }
         }
         Ok(())
-    }
-
-    fn is_parent_of_held(&self, id: &CommitId) -> bool {
-        let mut held = self.held.values().filter_map(|h| h.opened.commit());
-        held.any(|commit| commit.parents.contains(id))
     }
 
     /// Take note if this store does not know a commit that was made with the same replica
@@ -1185,6 +1205,50 @@ mod tests {
         assert_eq!(topic.wanted.len(), MAX_PENDING);
     }
 
+    fn reseal(a: &Client<MemoryStore>, k_read: &Secret32, record: &CommitRecord) -> CommitRecord {
+        let scope = a.scope(Epoch(0));
+        let context = BlockContext {
+            repo: scope.repo,
+            branch: scope.branch,
+            epoch: scope.epoch,
+            kind: ObjectKind::Commit,
+        };
+        let opened = record.sealed.open(k_read, &scope).unwrap();
+        let plain = opened.commit().unwrap().encode();
+        let mut copy = record.clone();
+        copy.sealed.commit = seal_object(k_read, &context, &ObjectId::random(), &plain).unwrap();
+        copy
+    }
+
+    #[test]
+    fn copies_leave_memory_when_their_parent_arrives() {
+        let keys = Keys::new();
+        let mut b = keys.open(MemoryStore::default());
+        let mut other = keys.open(MemoryStore::default());
+        let missing = update(&mut other, "INSERT DATA { <urn:s> <urn:p> 0 }");
+        let waiting = update(&mut other, "INSERT DATA { <urn:s> <urn:p> 1 }");
+        admit(&mut b, &waiting);
+
+        for i in 0..3 {
+            let mut a = keys.open(MemoryStore::default());
+            let parent = update(&mut a, "INSERT DATA { <urn:s> <urn:p> 2 }");
+            let child = update(&mut a, "INSERT DATA { <urn:s> <urn:p> 3 }");
+            admit(&mut b, &child);
+            for _ in 0..8 {
+                admit(&mut b, &reseal(&a, &keys.epochs[0].1, &child));
+            }
+            assert_eq!(b.repo.as_ref().unwrap().quarantined(), 10);
+            admit(&mut b, &parent);
+            assert_eq!(b.repo.as_ref().unwrap().quarantined(), 1);
+            assert_eq!(b.held.len(), 1, "round {i}");
+            assert!(b.held.contains_key(&waiting.sealed.id().unwrap()));
+            assert_eq!(b.kept.len(), 2 * (i + 1));
+        }
+        admit(&mut b, &missing);
+        assert!(b.held.is_empty());
+        assert_eq!(b.graph().len(), 4);
+    }
+
     /// Whoever can read a commit can seal it again, and then it has another id that
     /// later commits may name. A client needs both to read its store again.
     #[test]
@@ -1195,15 +1259,6 @@ mod tests {
         let mut b = keys.open(MemoryStore::default());
         let one = update(&mut a, "INSERT DATA { <urn:s> <urn:p> 1 }");
         let two = update(&mut a, "INSERT DATA { <urn:s> <urn:p> 2 }");
-        let scope = a.scope(Epoch(0));
-        let context = BlockContext {
-            repo: scope.repo,
-            branch: scope.branch,
-            epoch: scope.epoch,
-            kind: ObjectKind::Commit,
-        };
-        let opened = two.sealed.open(k_read, &scope).unwrap();
-        let plain = opened.commit().unwrap().encode();
         admit(&mut b, &one);
 
         // Which of two ids is settled first can depend on which one is lower.
@@ -1211,8 +1266,7 @@ mod tests {
             let id = |record: &CommitRecord| record.sealed.id().unwrap();
             let mut again = two.clone();
             while id(&again) == id(&two) || (id(&again) < id(&two)) != lower {
-                let object = ObjectId::random();
-                again.sealed.commit = seal_object(k_read, &context, &object, &plain).unwrap();
+                again = reseal(&a, k_read, &two);
             }
             let mut b = keys.open(b.store.clone());
             admit(&mut b, &again);

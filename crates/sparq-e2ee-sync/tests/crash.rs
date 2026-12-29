@@ -291,6 +291,356 @@ fn a_restored_store_keeps_the_order_of_lost_edits() {
     assert_eq!(rows(&a), rows(&b));
 }
 
+/// The original publishes dot 2 for one quad. A backup uses it offline for
+/// another, and learns only afterwards that the epoch ended.
+fn offline_copy(replace: bool) -> (World, SharedBroker, Disk, Client<Disk>) {
+    let (mut world, broker, disk) = (World::new(2), broker(), Disk::default());
+    let (mut a, mut original) = (world.client(0), world.open(disk.clone(), 1));
+    insert(&mut original, 1, 1);
+    let backup = disk.copy();
+    insert(&mut original, 7, 7);
+    sync(&mut original, &broker);
+    sync(&mut a, &broker);
+
+    let mut b = world.open(backup.clone(), 1);
+    insert(&mut b, 8, 8);
+    if replace {
+        b.edit([quad(9, 9)], [quad(8, 8)]).unwrap();
+    }
+    drop(b);
+    let keys = world.add_epoch(1);
+    world
+        .begin(&mut a, keys, &[0, 1], HistoryPolicy::ForwardOnly)
+        .unwrap();
+    sync(&mut a, &broker);
+    let mut b = reopen(&world, &backup);
+    sync(&mut b, &broker);
+    (world, broker, backup, b)
+}
+
+fn expected_rows(world: &World, subjects: &[u64]) -> Vec<String> {
+    let mut expected = world.client(0);
+    expected
+        .edit(subjects.iter().map(|&i| quad(i, i)), [])
+        .unwrap();
+    rows(&expected)
+}
+
+#[test]
+fn a_dot_used_for_another_quad_does_not_hide_a_lost_add() {
+    let (world, _, disk, b) = offline_copy(false);
+    assert_eq!(rows(&b), expected_rows(&world, &[1, 7]));
+    let lost = b.lost_writes().unwrap();
+    assert_eq!(lost.len(), 1);
+    assert_eq!(lost[0].inserted[0].to_quad(), quad(8, 8));
+    assert_eq!(reopen(&world, &disk).lost_writes().unwrap(), lost);
+}
+
+#[test]
+fn a_restored_store_removes_only_its_own_reissued_add() {
+    let (world, broker, _, mut b) = offline_copy(true);
+    let issued = b.reissue_lost().unwrap();
+    assert!(b.skipped().is_empty(), "{:?}", b.skipped());
+    assert_eq!(issued.len(), 2);
+    assert_eq!(rows(&b), expected_rows(&world, &[1, 7, 9]));
+    assert!(b.lost_writes().unwrap().is_empty());
+    sync(&mut b, &broker);
+    let mut reader = world.client(0);
+    reader.import(&world.publisher(1, 0)).unwrap();
+    sync(&mut reader, &broker);
+    assert!(reader.skipped().is_empty());
+    assert_eq!(rows(&reader), rows(&b));
+}
+
+/// A second store writes one more edit on a broker that the admin never sees.
+fn close_without_edits(world: &mut World, disk: &Disk, shared: bool) -> SharedBroker {
+    let (mut a, main) = (world.client(0), broker());
+    let keys = world.add_epoch(1);
+    world
+        .begin(&mut a, keys, &[0, 1], HistoryPolicy::ForwardOnly)
+        .unwrap();
+    sync(&mut a, &main);
+    let mut b = reopen(world, disk);
+    if shared {
+        let mut original = world.open(disk.copy(), 1);
+        insert(&mut original, 5, 5);
+        let other = broker();
+        sync(&mut original, &other);
+        sync(&mut b, &other);
+    }
+    sync(&mut b, &main);
+    assert!(rows(&b).is_empty());
+    main
+}
+
+#[test]
+fn an_interrupted_reissue_keeps_the_deletion() {
+    let (mut world, disk) = (World::new(2), Disk::default());
+    let mut b = world.open(disk.clone(), 1);
+    insert(&mut b, 1, 1);
+    b.edit([quad(2, 2)], [quad(1, 1)]).unwrap();
+    drop(b);
+    close_without_edits(&mut world, &disk, true);
+    let expected = expected_rows(&world, &[2]);
+    for writes in 0.. {
+        let backup = disk.copy();
+        let mut b = reopen(&world, &backup);
+        backup.fail_after(Some(writes));
+        let result = b.reissue_lost();
+        drop(b);
+        backup.fail_after(None);
+        let mut b = reopen(&world, &backup);
+        b.reissue_lost().unwrap();
+        assert_eq!(rows(&b), expected, "after {writes} writes");
+        assert!(b.lost_writes().unwrap().is_empty());
+        if result.is_ok() {
+            break;
+        }
+        assert!(matches!(result, Err(Error::StoreIo(_))));
+    }
+}
+
+#[test]
+fn three_dependent_edits_survive_every_write_of_a_reissue() {
+    for shared in [false, true] {
+        let (mut world, disk) = (World::new(2), Disk::default());
+        let mut b = world.open(disk.clone(), 1);
+        b.edit([quad(4, 4), quad(1, 1)], []).unwrap();
+        b.edit([quad(2, 2)], [quad(1, 1)]).unwrap();
+        b.edit([quad(3, 3)], [quad(2, 2)]).unwrap();
+        drop(b);
+        close_without_edits(&mut world, &disk, shared);
+        let expected = expected_rows(&world, &[3, 4]);
+        for writes_through in [false, true] {
+            for writes in 0.. {
+                let backup = disk.copy();
+                let mut b = reopen(&world, &backup);
+                backup.writes_through.set(writes_through);
+                backup.fail_after(Some(writes));
+                let result = b.reissue_lost();
+                drop(b);
+                backup.fail_after(None);
+                let mut b = reopen(&world, &backup);
+                let already = b.unpublished();
+                let issued = b.reissue_lost().unwrap();
+                assert_eq!(already.len() + issued.len(), 3, "after {writes} writes");
+                drop(b);
+                let mut b = reopen(&world, &backup);
+                assert_eq!(b.unpublished().len(), 3);
+                assert!(b.gaps().is_empty());
+                assert_eq!(rows(&b), expected);
+                assert!(b.lost_writes().unwrap().is_empty());
+                assert!(b.reissue_lost().unwrap().is_empty());
+                if result.is_ok() {
+                    assert_eq!(writes, 3 + usize::from(shared));
+                    break;
+                }
+                assert!(matches!(result, Err(Error::StoreIo(_))));
+            }
+        }
+    }
+}
+
+#[test]
+fn deleting_a_reissued_add_does_not_bring_it_back() {
+    let (world, broker, disk, mut b) = offline_copy(false);
+    assert_eq!(b.reissue_lost().unwrap().len(), 1);
+    sync(&mut b, &broker);
+    let mut other = world.client(0);
+    other.import(&world.publisher(1, 0)).unwrap();
+    sync(&mut other, &broker);
+    other.edit([], [quad(8, 8)]).unwrap().unwrap();
+    sync(&mut other, &broker);
+    sync(&mut b, &broker);
+    drop(b);
+
+    let mut b = reopen(&world, &disk);
+    assert!(b.lost_writes().unwrap().is_empty());
+    assert!(b.reissue_lost().unwrap().is_empty());
+    assert_eq!(rows(&b), expected_rows(&world, &[1, 7]));
+}
+
+#[test]
+fn an_unknown_shared_dot_does_not_suppress_a_later_add() {
+    let (mut world, broker, disk) = (World::new(2), broker(), Disk::default());
+    let mut original = world.open(disk.clone(), 1);
+    insert(&mut original, 1, 1);
+    let backup = disk.copy();
+    // A deletion gives away that the id is shared without using dot 2.
+    original.edit([], [quad(1, 1)]).unwrap();
+    sync(&mut original, &broker);
+    let mut a = world.client(0);
+    sync(&mut a, &broker);
+    let keys = world.add_epoch(1);
+    world
+        .begin(&mut a, keys, &[0, 1], HistoryPolicy::ForwardOnly)
+        .unwrap();
+    sync(&mut a, &broker);
+    original.import(&world.publisher(1, 1)).unwrap();
+    sync(&mut original, &broker);
+    insert(&mut original, 7, 7);
+
+    let mut b = world.open(backup.clone(), 1);
+    insert(&mut b, 8, 8);
+    b.edit([], [quad(8, 8)]).unwrap();
+    b.import(&world.publisher(1, 1)).unwrap();
+    sync(&mut b, &broker);
+    assert_eq!(b.reissue_lost().unwrap().len(), 2);
+    assert!(rows(&b).is_empty());
+    sync(&mut b, &broker);
+    sync(&mut original, &broker);
+    sync(&mut b, &broker);
+    let expected = expected_rows(&world, &[7]);
+    assert_eq!(rows(&b), expected);
+    assert_eq!(rows(&original), expected);
+    assert!(b.skipped().is_empty() && original.skipped().is_empty());
+    let mut b = reopen(&world, &backup);
+    assert!(b.reissue_lost().unwrap().is_empty());
+    assert_eq!(rows(&b), expected);
+}
+
+/// A copy supplied dot 2 for quad 8. This store removed it but never added it,
+/// so there is no replacement dot. The original still has dot 2 to spend.
+#[test]
+fn an_unmoved_shared_dot_is_removed_only_if_live_for_that_quad() {
+    for remove_live in [false, true] {
+        let (mut world, main, disk) = (World::new(2), broker(), Disk::default());
+        let mut original = world.open(disk.clone(), 1);
+        insert(&mut original, 1, 1);
+        sync(&mut original, &main);
+        let backup = disk.copy();
+        let mut b = world.open(backup.clone(), 1);
+        let mut copy = world.open(disk.copy(), 1);
+        insert(&mut copy, 8, 8);
+        let other = broker();
+        sync(&mut copy, &other);
+        sync(&mut b, &other);
+        let mut remove = vec![quad(8, 8)];
+        if remove_live {
+            remove.push(quad(1, 1));
+        }
+        b.edit([], remove).unwrap().unwrap();
+        // This store now has a second replica id. It too is shared.
+        let mut copy = world.open(backup.copy(), 1);
+        insert(&mut copy, 6, 6);
+        sync(&mut copy, &other);
+        sync(&mut b, &other);
+
+        let mut a = world.client(0);
+        sync(&mut a, &main);
+        let keys = world.add_epoch(1);
+        world
+            .begin(&mut a, keys, &[0, 1], HistoryPolicy::ForwardOnly)
+            .unwrap();
+        sync(&mut a, &main);
+        for client in [&mut original, &mut b] {
+            client.import(&world.publisher(keys, 1)).unwrap();
+            sync(client, &main);
+        }
+        let count = usize::from(remove_live);
+        assert_eq!(b.lost_writes().unwrap().len(), count);
+        assert_eq!(b.reissue_lost().unwrap().len(), count);
+        assert_eq!(b.unpublished().len(), count);
+        drop(b);
+        let mut b = reopen(&world, &backup);
+        assert!(b.lost_writes().unwrap().is_empty());
+        assert!(b.reissue_lost().unwrap().is_empty());
+        insert(&mut original, 7, 7);
+        sync(&mut b, &main);
+        sync(&mut original, &main);
+        sync(&mut b, &main);
+        let expected = if remove_live { &[7][..] } else { &[1, 7][..] };
+        assert_eq!(rows(&b), expected_rows(&world, expected));
+        assert_eq!(rows(&original), rows(&b));
+        assert!(b.skipped().is_empty() && original.skipped().is_empty());
+    }
+}
+
+#[test]
+fn a_removal_follows_an_add_through_two_changes_of_replica() {
+    let (mut world, disk) = (World::new(2), Disk::default());
+    let mut b = world.open(disk.clone(), 1);
+    insert(&mut b, 1, 1);
+    b.edit([], [quad(1, 1)]).unwrap();
+    drop(b);
+    let main = close_without_edits(&mut world, &disk, true);
+    let mut b = reopen(&world, &disk);
+    disk.fail_after(Some(2)); // new replica and the add, but not the removal
+    assert!(matches!(b.reissue_lost(), Err(Error::StoreIo(_))));
+    disk.fail_after(None);
+    drop(b);
+    let mut b = reopen(&world, &disk);
+    assert_eq!(b.lost_writes().unwrap().len(), 1);
+    let mut copy = reopen(&world, &disk.copy());
+    insert(&mut copy, 6, 6);
+    let other = broker();
+    sync(&mut copy, &other);
+    sync(&mut b, &other);
+
+    let mut a = world.client(0);
+    a.import(&world.publisher(1, 0)).unwrap();
+    sync(&mut a, &main);
+    let key = world.add_epoch(2);
+    world
+        .begin(&mut a, key, &[0, 1], HistoryPolicy::ForwardOnly)
+        .unwrap();
+    sync(&mut a, &main);
+    b.import(&world.publisher(key, 1)).unwrap();
+    sync(&mut b, &main);
+    let lost = b.lost_writes().unwrap();
+    assert_eq!(lost.len(), 1);
+    assert_eq!(lost[0].epoch.0, 1);
+    disk.fail_after(Some(2));
+    assert!(matches!(b.reissue_lost(), Err(Error::StoreIo(_))));
+    disk.fail_after(None);
+    drop(b);
+
+    let access = [0, 1, key].map(|key| world.publisher(key, 1));
+    let mut b = Client::open(disk, world.branch(), &access, Settings::default()).unwrap();
+    assert_eq!(rows(&b), expected_rows(&world, &[1]));
+    assert_eq!(b.reissue_lost().unwrap().len(), 1);
+    assert!(rows(&b).is_empty());
+    assert!(b.gaps().is_empty() && b.lost_writes().unwrap().is_empty());
+}
+
+#[test]
+fn a_refused_envelope_changes_nothing() {
+    let (mut world, broker, disk) = (World::new(2), broker(), Disk::default());
+    let mut b = world.open(disk.clone(), 1);
+    insert(&mut b, 1, 1);
+    // Another publisher uses the same second dot. Its signature is not evidence
+    // of another store of this member, and its counters are no higher.
+    let mut a = world.open(disk.copy(), 0);
+    insert(&mut a, 7, 7);
+    sync(&mut a, &broker);
+    // The first edit would be accepted. The second would be skipped.
+    b.edit([], [quad(1, 1)]).unwrap();
+    b.edit([quad(8, 8), quad(9, 9)], []).unwrap();
+    let keys = world.add_epoch(1);
+    world
+        .begin(&mut a, keys, &[0, 1], HistoryPolicy::ForwardOnly)
+        .unwrap();
+    sync(&mut a, &broker);
+    b.import(&world.publisher(keys, 1)).unwrap();
+    sync(&mut b, &broker);
+
+    let before = disk.copy();
+    let lost = b.lost_writes().unwrap();
+    assert_eq!(lost.len(), 2);
+    let at = b.frontier().cloned();
+    assert!(matches!(
+        b.reissue_lost(),
+        Err(Error::Crdt(sparq_crdt::CrdtError::DuplicateDot { .. }))
+    ));
+    assert_eq!(b.frontier(), at.as_ref());
+    assert!(b.skipped().is_empty() && b.unpublished().is_empty());
+    assert_eq!(disk.names(), before.names());
+    for name in disk.names() {
+        assert_eq!(disk.read(&name).unwrap(), before.read(&name).unwrap());
+    }
+    assert_eq!(reopen(&world, &disk).lost_writes().unwrap(), lost);
+}
+
 /// What has to be found again after a crash is not lost.
 #[test]
 fn an_edit_whose_parent_is_gone_is_not_lost() {

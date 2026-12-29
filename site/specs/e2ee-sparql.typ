@@ -687,9 +687,15 @@ This replaces the replica's state, unlike the epoch change of SPARQL-CRDT.
   the client #must first ask the user to confirm, because the administrator key may have been stolen. A writer that is not a publisher of the
   current epoch cannot do this, and its client #must say so. A new epoch #mustnot change the dot of an
   existing quad or reuse a dot for another quad. If the replica identifier of the old envelope is in use by
-  another store (`ED-13`), its dots can already stand for other quads. The writer then uses its new replica
-  identifier with new dots for `adds`, and adds the new dots to those entries of `removes` that contain
-  the old ones.
+  another store (`ED-13`), its dots can already stand for other quads. The writer #must then use its new
+  replica identifier and a fresh dot for each entry of `adds`. In `removes` it #must replace each dot
+  it has moved for that quad, now or earlier, with its newest dot. It #must put each replacement dot
+  in `basis`. It #must keep any other dot of a replica identifier shared with another store if and
+  only if the dot is live for the same quad in the current dataset. It #must keep dots of other
+  replica identifiers unchanged.
+  It #must omit entries of `removes` that have no dots left. If the edit is empty, it #mustnot publish
+  an envelope or list the edit as lost again. A writer #mustnot report an edit as made again if its
+  own dataset skips the new envelope.
 ]
 
 If Bob adds a reading while Alice removes him, the reading does not count unless the transition commit

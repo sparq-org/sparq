@@ -15,7 +15,7 @@ use sparq_e2ee_ng::{Error, Result};
 pub(crate) const CLIENT: &str = "client";
 const OWN: &str = "own-";
 const OTHER: &str = "commit-";
-const VERSION: u64 = 0;
+const VERSION: u64 = 1;
 
 /// Name of the record of a commit. The client's own ones cannot be fetched
 /// again, so they are told apart by name, even if damaged.
@@ -51,6 +51,10 @@ pub(crate) struct Used {
     /// The user gave up on it after it stopped counting. The record stays, so that
     /// its identities stay used.
     pub(crate) discarded: bool,
+    /// Local write order, including across replica changes and competing epochs.
+    pub(crate) order: u64,
+    /// The previous attempt at this edit. Stored atomically with the new one.
+    pub(crate) replaces: Option<CommitId>,
 }
 
 /// One sealed commit.
@@ -166,6 +170,10 @@ impl CommitRecord {
             fields.push((8, enc_uint(own.sequence)));
             fields.push((9, enc_uint(own.counter)));
             fields.push((10, enc_uint(own.discarded.into())));
+            fields.push((11, enc_uint(own.order)));
+            if let Some(id) = own.replaces {
+                fields.push((12, enc_bytes(id.as_bytes())));
+            }
         }
         enc_map(fields)
     }
@@ -176,6 +184,7 @@ impl CommitRecord {
         let (mut version, mut epoch, mut topic, mut commit) = (None, None, None, None);
         let (mut operations, mut snapshot) = (None, None);
         let (mut replica, mut sequence, mut counter, mut discarded) = (None, None, None, None);
+        let (mut order, mut replaces) = (None, None);
         let mut r = Reader::new(bytes, limits(bytes));
         read_struct_map(&mut r, |r, key| {
             match key {
@@ -192,6 +201,8 @@ impl CommitRecord {
                 8 => sequence = Some(r.uint()?),
                 9 => counter = Some(r.uint()?),
                 10 => discarded = Some(r.uint()? != 0),
+                11 => order = Some(r.uint()?),
+                12 => replaces = Some(CommitId(r.bytes_fixed()?)),
                 _ => return Ok(false),
             }
             Ok(true)
@@ -205,6 +216,8 @@ impl CommitRecord {
                 sequence: missing(sequence)?,
                 counter: missing(counter)?,
                 discarded: missing(discarded)?,
+                order: missing(order)?,
+                replaces,
             }),
         };
         Ok(CommitRecord {

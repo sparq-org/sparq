@@ -6,8 +6,8 @@ use crate::record::{commit_name, ClientRecord, Used, CLIENT};
 use crate::{Client, Error, Store};
 use oxrdf::Quad;
 use sparq_crdt::{
-    Admission, CanonicalQuad, DeltaEnvelope, Dot, EnvelopeId, EvaluationContext, LocalDelta,
-    ReplicaId, SkolemBase,
+    Admission, CanonicalQuad, DatasetState, DeltaEnvelope, Dot, EnvelopeId, EvaluationContext,
+    LocalDelta, ReplicaId, SkolemBase,
 };
 use sparq_e2ee_ng::crdt::DELTA_LIMITS;
 use sparq_e2ee_ng::envelope::{BlockContext, ObjectKind};
@@ -35,6 +35,48 @@ pub struct LostWrite {
     pub inserted: Vec<CanonicalQuad>,
     /// Quads it removed.
     pub removed: Vec<CanonicalQuad>,
+}
+
+type Edit = (CommitId, DeltaEnvelope);
+
+fn live(state: &DatasetState, quad: &CanonicalQuad, dot: &Dot) -> bool {
+    state.dots(quad).is_some_and(|dots| dots.contains(dot))
+}
+
+/// A dot can have moved several times. The other store may have used the
+/// same old dot for a different quad, so only follow moves of this quad.
+#[derive(Default)]
+struct Moves(BTreeMap<Dot, (CanonicalQuad, Dot)>);
+
+impl Moves {
+    fn latest<'a>(&'a self, quad: &CanonicalQuad, mut dot: &'a Dot) -> &'a Dot {
+        while let Some((moved, next)) = self.0.get(dot) {
+            if moved != quad {
+                break;
+            }
+            dot = next;
+        }
+        dot
+    }
+
+    fn record(&mut self, old: &DeltaEnvelope, new: &DeltaEnvelope) -> Result<(), Error> {
+        // LocalDelta has one add per quad. Reissuing keeps every add, and
+        // DeltaEnvelope orders both lists by canonical quad first.
+        let damaged = Error::Store("a replacement changed the added quads");
+        if old.adds().len() != new.adds().len() {
+            return Err(damaged);
+        }
+        for (a, b) in old.adds().iter().zip(new.adds()) {
+            if a.quad != b.quad {
+                return Err(damaged);
+            }
+            if a.dot != b.dot {
+                self.0
+                    .insert(a.dot.clone(), (a.quad.clone(), b.dot.clone()));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<S: Store> Client<S> {
@@ -110,10 +152,10 @@ impl<S: Store> Client<S> {
         prepare: impl FnOnce(&Self, &EnvelopeId, &Admission) -> Result<LocalDelta, Error>,
     ) -> Result<Option<CommitId>, Error> {
         self.check_writable()?;
-        self.check_lineage()?;
+        let replica = self.author_replica();
         // Not from the dataset, which can lose changes again.
-        let (sequence, counter) = self.used.get(&self.replica).copied().unwrap_or_default();
-        let id = EnvelopeId::new(self.replica.clone(), next(sequence)?)?;
+        let (sequence, counter) = self.used.get(&replica).copied().unwrap_or_default();
+        let id = EnvelopeId::new(replica.clone(), next(sequence)?)?;
         let (epoch, _) = self.current_topic().ok_or(Error::NotReady)?;
         let crdt = self.data.state().crdt();
         let admission = Admission::new(crdt.dataset().clone(), epoch.0);
@@ -122,10 +164,15 @@ impl<S: Store> Client<S> {
             return Ok(None);
         }
         let envelope = delta.seal(crdt.state(), &admission, &id, counter, &DELTA_LIMITS)?;
-        self.write(&envelope).map(Some)
+        self.use_replica(replica)?;
+        self.write(&envelope, None).map(Some)
     }
 
-    fn write(&mut self, envelope: &DeltaEnvelope) -> Result<CommitId, Error> {
+    fn write(
+        &mut self,
+        envelope: &DeltaEnvelope,
+        replaces: Option<CommitId>,
+    ) -> Result<CommitId, Error> {
         let key = self.current_topic().ok_or(Error::NotReady)?;
         let repo = self.repo.as_ref().ok_or(Error::NotReady)?;
         let draft = repo
@@ -147,6 +194,8 @@ impl<S: Store> Client<S> {
                 sequence,
                 counter,
                 discarded: false,
+                order: self.own_contents.len() as u64,
+                replaces,
             },
         )
     }
@@ -212,14 +261,15 @@ impl<S: Store> Client<S> {
     /// made under the present one. If it has more, this store was copied or replaced by
     /// an old copy. If it lacks some, each later edit would have to list what it does
     /// have, until that no longer fits.
-    fn check_lineage(&mut self) -> Result<(), Error> {
+    fn author_replica(&self) -> ReplicaId {
         let (_, counter) = self.used.get(&self.replica).copied().unwrap_or_default();
         let clock = self.data.state().crdt().state().context().clock();
         let unbroken = clock.get(&self.replica).copied().unwrap_or(0);
         if unbroken < counter || !self.is_only_ours(&self.replica) {
-            self.renew_replica()?;
+            random_replica()
+        } else {
+            self.replica.clone()
         }
-        Ok(())
     }
 
     /// Whether nothing is known that another store did under an own replica id. If there
@@ -232,10 +282,13 @@ impl<S: Store> Client<S> {
             && crdt.state().context().max_counter(replica) <= counter
     }
 
-    fn renew_replica(&mut self) -> Result<(), Error> {
+    fn use_replica(&mut self, replica: ReplicaId) -> Result<(), Error> {
+        if replica == self.replica {
+            return Ok(());
+        }
         let record = ClientRecord {
             trust: self.branch.trust,
-            replica: random_replica(),
+            replica,
         };
         self.save(CLIENT, &record.encode(), true)?;
         self.replica = record.replica;
@@ -245,7 +298,8 @@ impl<S: Store> Client<S> {
     // ----- lost writes -----------------------------------------------------
 
     /// The edits of this client that do not count and whose effect is not in the
-    /// dataset, in the order they were made. Show them to the user, who chooses
+    /// dataset, in the order they were made. Only the latest attempt is listed,
+    /// and only if none counts or waits for parents. Show them to the user, who chooses
     /// between [`Self::reissue_lost`] and [`Self::discard_lost`].
     ///
     /// If there are [`Self::conflicting_transitions`], ask before making them again:
@@ -264,18 +318,72 @@ impl<S: Store> Client<S> {
         Ok(self.lost()?.into_iter().map(write).collect())
     }
 
-    fn lost(&self) -> Result<Vec<(CommitId, DeltaEnvelope)>, Error> {
-        let mut lost = Vec::new();
-        for (id, kept) in &self.kept {
-            let undecided = kept.own.as_ref().is_some_and(|own| !own.discarded);
-            // One that waits for its parents is not lost.
-            if undecided && self.verdict(kept) == Some(false) {
-                let envelope = self.envelope(kept.topic, &self.record(id)?.sealed)?;
-                lost.extend(envelope.filter(|e| self.would_change(e)).map(|e| (*id, e)));
+    fn lost(&self) -> Result<Vec<Edit>, Error> {
+        let (mut edits, moved) = self.candidates()?;
+        let state = self.data.state().crdt().state();
+        edits.retain(|(_, edit)| self.would_change(state, edit, &moved));
+        Ok(edits)
+    }
+
+    /// The newest attempt in each family that stopped counting, in the order
+    /// of the original edits. A removal may only become necessary when an
+    /// earlier add is made again, so check its effect at the point of use.
+    fn candidates(&self) -> Result<(Vec<Edit>, Moves), Error> {
+        let mut own: Vec<_> = self
+            .kept
+            .iter()
+            .filter_map(|(id, kept)| Some((*id, kept, kept.own.as_ref()?)))
+            .collect();
+        own.sort_unstable_by_key(|(_, _, used)| used.order);
+        let mut families = BTreeMap::new();
+        for (id, kept, used) in own {
+            let (first, lost) = match used.replaces {
+                Some(old) => families
+                    .remove(&old)
+                    .ok_or(Error::Store("broken replacement link"))?,
+                None => (used.order, true),
+            };
+            families.insert(
+                id,
+                (
+                    first,
+                    lost && self.verdict(kept) == Some(false) && !used.discarded,
+                ),
+            );
+        }
+        let mut tips: Vec<_> = families
+            .into_iter()
+            .filter_map(|(id, (first, lost))| lost.then_some((first, id)))
+            .collect();
+        tips.sort_unstable();
+        let mut edits = Vec::new();
+        for (_, id) in tips {
+            if let Some(edit) = self.stored_envelope(&id)? {
+                edits.push((id, edit));
             }
         }
-        lost.sort_by(|(_, a), (_, b)| (a.origin(), a.sequence()).cmp(&(b.origin(), b.sequence())));
-        Ok(lost)
+
+        let mut moved = Moves::default();
+        if edits.iter().any(|(_, edit)| !edit.removes().is_empty()) {
+            for (id, kept) in &self.kept {
+                let Some(old) = kept.own.as_ref().and_then(|own| own.replaces) else {
+                    continue;
+                };
+                let replica = |id: &CommitId| self.kept[id].own.as_ref().map(|o| &o.replica);
+                if replica(&old) != replica(id) {
+                    let read = |id| {
+                        self.stored_envelope(id)?
+                            .ok_or(Error::Store("missing edit"))
+                    };
+                    moved.record(&read(&old)?, &read(id)?)?;
+                }
+            }
+        }
+        Ok((edits, moved))
+    }
+
+    fn stored_envelope(&self, id: &CommitId) -> Result<Option<DeltaEnvelope>, Error> {
+        self.envelope(self.kept[id].topic, &self.record(id)?.sealed)
     }
 
     /// The change in a commit; `None` for a transition or an empty commit.
@@ -307,74 +415,111 @@ impl<S: Store> Client<S> {
         Ok(Some(self.data.state().crdt().decode(key.0, &payload)?))
     }
 
-    /// Whether the dataset lacks some effect of a change.
-    fn would_change(&self, envelope: &DeltaEnvelope) -> bool {
-        let state = self.data.state().crdt().state();
-        let unseen = |dot: &Dot| !state.context().contains(dot);
-        let live = |quad, dot| state.dots(quad).is_some_and(|dots| dots.contains(dot));
-        envelope.adds().iter().any(|add| unseen(&add.dot))
-            || envelope.removes().iter().any(|remove| {
-                remove
-                    .dots
-                    .iter()
-                    .any(|dot| unseen(dot) || live(&remove.quad, dot))
-            })
+    /// Only our own replica ids can be shared with a copy of this store.
+    fn shared_dot(&self, dot: &Dot) -> bool {
+        self.used.contains_key(dot.replica()) && !self.is_only_ours(dot.replica())
     }
 
-    /// Make the [lost writes](Self::lost_writes) again in the current epoch, as the
-    /// same changes: they still do not undo what others did meanwhile. Returns the
-    /// new commits.
+    /// A shared dot in the context may represent an unrelated edit.
+    fn would_change(&self, state: &DatasetState, edit: &DeltaEnvelope, moved: &Moves) -> bool {
+        let context = state.context();
+        let ours = self.is_only_ours(edit.origin());
+        edit.adds().iter().any(|add| {
+            if ours {
+                !context.contains(&add.dot)
+            } else {
+                !live(state, &add.quad, &add.dot)
+            }
+        }) || edit.removes().iter().any(|remove| {
+            remove.dots.iter().any(|old| {
+                let dot = moved.latest(&remove.quad, old);
+                live(state, &remove.quad, dot)
+                    || (ours && !self.shared_dot(dot) && !context.contains(dot))
+            })
+        })
+    }
+
+    /// Make the [lost writes](Self::lost_writes) again in the current epoch.
+    /// For a shared replica id, give adds fresh dots and follow those moves in
+    /// later removals, even after a restart. Returns the new commits.
     pub fn reissue_lost(&mut self) -> Result<Vec<CommitId>, Error> {
         self.check_writable()?;
-        if !self.is_only_ours(&self.replica) {
-            self.renew_replica()?;
-        }
         let (epoch, _) = self.current_topic().ok_or(Error::NotReady)?;
-        let mut commits = Vec::new();
-        let mut moved = BTreeMap::new();
-        for (id, lost) in self.lost()? {
-            // Competing epochs can both have closed without the same change.
-            if !self.would_change(&lost) {
+        let replica = if self.is_only_ours(&self.replica) {
+            self.replica.clone()
+        } else {
+            random_replica()
+        };
+        let edits = self.replacements(epoch, &replica)?;
+        if edits.iter().any(|(_, edit)| edit.origin() == &replica) {
+            self.use_replica(replica)?;
+        }
+        edits
+            .into_iter()
+            .map(|(id, edit)| self.write(&edit, Some(id)))
+            .collect()
+    }
+
+    /// Check the whole batch before the first store write. Each removal sees
+    /// the earlier replacements, just as it will when the commits are replayed.
+    fn replacements(&self, epoch: Epoch, replica: &ReplicaId) -> Result<Vec<Edit>, Error> {
+        let (edits, mut moved) = self.candidates()?;
+        let mut replacements = Vec::new();
+        if edits.is_empty() {
+            return Ok(replacements);
+        }
+        let crdt = self.data.state().crdt();
+        let mut state = crdt.state().clone();
+        let mut used = self.used.clone();
+        for (id, lost) in edits {
+            if !self.would_change(&state, &lost, &moved) {
                 continue;
             }
             let ours = self.is_only_ours(lost.origin());
-            let origin = if ours { lost.origin() } else { &self.replica };
-            let (sequence, mut counter) = self.used.get(origin).copied().unwrap_or_default();
+            let origin = if ours { lost.origin() } else { replica };
+            let (sequence, counter) = used.entry(origin.clone()).or_default();
+            *sequence = next(*sequence)?;
             let mut adds = lost.adds().to_vec();
             if !ours {
-                // Another store can have used the same dots for something else.
                 for add in &mut adds {
-                    counter = next(counter)?;
-                    let dot = Dot::new(origin.clone(), counter)?;
-                    moved.insert(std::mem::replace(&mut add.dot, dot.clone()), dot);
+                    *counter = next(*counter)?;
+                    add.dot = Dot::new(origin.clone(), *counter)?;
                 }
             }
             let (mut basis, mut removes) = (lost.basis().clone(), lost.removes().to_vec());
             for remove in &mut removes {
-                // It may remove what an earlier one of these edits added.
-                let new = remove.dots.iter().filter_map(|dot| moved.get(dot));
-                let new: Vec<Dot> = new.cloned().collect();
-                new.iter().for_each(|dot| basis.insert(dot.clone()));
-                remove.dots.extend(new);
+                remove.dots.retain_mut(|dot| {
+                    let latest = moved.latest(&remove.quad, dot);
+                    if latest != dot {
+                        basis.insert(latest.clone());
+                        *dot = latest.clone();
+                        true
+                    } else {
+                        !self.shared_dot(dot) || live(&state, &remove.quad, dot)
+                    }
+                });
             }
+            removes.retain(|remove| !remove.dots.is_empty());
+            // would_change requires an add or at least one surviving removal.
             let envelope = DeltaEnvelope::new(
                 lost.dataset().clone(),
                 epoch.0,
                 origin.clone(),
-                next(sequence)?,
+                *sequence,
                 basis,
                 adds,
                 removes,
             )?;
-            // What fails here would be skipped by every replica.
-            self.data.state().crdt().decode(epoch, &envelope.encode())?;
-            commits.push(self.write(&envelope)?);
+            // is_only_ours ensures that our next sequence is beyond the
+            // frontier. Decoding alone cannot detect a live dot conflict.
+            crdt.decode(epoch, &envelope.encode())?;
+            state.apply(&envelope)?;
             if !ours {
-                // The dataset does not show that this one was made again.
-                self.discard(&id)?;
+                moved.record(&lost, &envelope)?;
             }
+            replacements.push((id, envelope));
         }
-        Ok(commits)
+        Ok(replacements)
     }
 
     /// Give up the [lost writes](Self::lost_writes).
@@ -463,6 +608,8 @@ impl<S: Store> Client<S> {
             sequence,
             counter,
             discarded: false,
+            order: self.own_contents.len() as u64,
+            replaces: None,
         };
         self.append(key, &draft, Some(&admin), own)
     }

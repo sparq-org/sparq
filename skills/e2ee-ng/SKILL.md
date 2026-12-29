@@ -295,11 +295,15 @@ println!("at {:?}, missing {:?}", answer.at, answer.gaps);
   before the `sync`: members then wait for an epoch that nobody can fetch.
 - `EpochClosed` from `begin_epoch`: another device of the admin began that epoch. `sync` and follow it.
 - If `conflicting_transitions()` is not empty, two devices began the same epoch, or somebody else has
-  the admin key. Begin another epoch, since the losing one may have been meant to remove a member.
-- `lost_writes()` lists own edits that the new epoch does not count. Ask the user, then call
-  `reissue_lost()` or `discard_lost()`.
-- Never run two copies of one store. After restoring a backup, `sync` before the first edit: the
-  client then goes on under a new replica id.
+  the admin key. Members agree once they have access to both epochs. Begin another
+  epoch, since the losing one may have been meant to remove a member.
+- `lost_writes()` lists only the latest attempt at an outstanding edit. If any attempt counts
+  or still waits for parents, none is listed. Ask the user before calling `reissue_lost()` or
+  `discard_lost()`. After an interrupted reissue, reopen the store and retry.
+- Never run two copies of one store. After restoring a backup, `sync` before the first edit.
+  When the client detects a shared replica id, it makes lost adds again under a new id.
+  Removals follow the new dots and keep other shared dots only where live for the same quad.
+  The client checks all replacements against a copy of the local dataset before storing any.
 
 ## Replicating a branch
 

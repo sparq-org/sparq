@@ -338,6 +338,90 @@ fn members_agree_on_one_of_two_competing_epochs() {
     }
 }
 
+/// Each admin device ends the epoch with a different writer's edit. Let the
+/// writer on the winning side learn of the losing transition first.
+#[test]
+fn a_replacement_is_not_lost_when_the_original_counts_again() {
+    let mut world = World::new(3);
+    let brokers = [broker(), broker()];
+    let disks = [Disk::default(), Disk::default()];
+    let keys = [world.add_epoch(1), world.add_epoch(1)];
+    let transitions = [0, 1].map(|i| {
+        let mut b = world.open(disks[i].clone(), i + 1);
+        insert(&mut b, i as u64, i as u64);
+        let mut original = world.open(disks[i].copy(), i + 1);
+        insert(&mut original, 7, 7);
+        sync(&mut original, &brokers[i]);
+        sync(&mut b, &brokers[i]); // the replica id is shared
+        let mut a = world.client(0);
+        sync(&mut a, &brokers[i]);
+        let id = world.begin(&mut a, keys[i], &[0, 1, 2], FORWARD).unwrap();
+        sync(&mut a, &brokers[i]);
+        id
+    });
+
+    let mut observer = world.client(0);
+    for i in 0..2 {
+        observer.import(&world.publisher(keys[i], 0)).unwrap();
+        sync(&mut observer, &brokers[i]);
+    }
+    let conflicts = observer.conflicting_transitions();
+    assert_eq!(conflicts.len(), 1);
+    let winner = usize::from(conflicts.contains(&transitions[0]));
+    let loser = 1 - winner;
+    let disk = &disks[winner];
+    let member = winner + 1;
+    let mut b = world.open(disk.clone(), member);
+    b.import(&world.publisher(keys[loser], member)).unwrap();
+    sync(&mut b, &brokers[loser]);
+    let replacement = b.reissue_lost().unwrap();
+    assert_eq!(replacement.len(), 1);
+    assert_eq!(rows(&b).len(), 3);
+
+    b.import(&world.publisher(keys[winner], member)).unwrap();
+    let report = sync(&mut b, &brokers[winner]);
+    assert!(report.superseded.contains(&replacement[0]));
+    let access = [0, keys[0], keys[1]].map(|key| world.publisher(key, member));
+    for _ in 0..2 {
+        assert_eq!(rows(&b), rows(&observer));
+        assert_eq!(b.frontier(), observer.frontier());
+        assert!(b.lost_writes().unwrap().is_empty());
+        assert!(b.reissue_lost().unwrap().is_empty());
+        assert!(b.unpublished().is_empty());
+        b = Client::open(disk.clone(), world.branch(), &access, Settings::default()).unwrap();
+    }
+}
+
+#[test]
+fn only_the_latest_of_repeatedly_lost_edits_is_offered() {
+    let mut world = World::new(2);
+    let (broker, disk) = (broker(), Disk::default());
+    let (mut a, mut b) = (world.client(0), world.open(disk.clone(), 1));
+    let mut last = insert(&mut b, 1, 1);
+    let mut access = vec![world.publisher(0, 1)];
+    for epoch in 1..=3 {
+        let key = world.add_epoch(epoch);
+        world.begin(&mut a, key, &[0, 1], FORWARD).unwrap();
+        sync(&mut a, &broker);
+        access.push(world.publisher(key, 1));
+        b = Client::open(disk.clone(), world.branch(), &access, Settings::default()).unwrap();
+        sync(&mut b, &broker);
+        let lost = b.lost_writes().unwrap();
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].commit, last);
+        if epoch == 3 {
+            b.discard_lost().unwrap();
+        } else {
+            let issued = b.reissue_lost().unwrap();
+            assert_eq!(issued.len(), 1);
+            last = issued[0];
+        }
+    }
+    let mut b = Client::open(disk, world.branch(), &access, Settings::default()).unwrap();
+    assert!(b.lost_writes().unwrap().is_empty());
+    assert!(b.reissue_lost().unwrap().is_empty());
+}
+
 /// More edits than a plain replica would accept as a gap: in causal order, how
 /// many of them stopped counting does not matter.
 #[test]
