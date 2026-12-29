@@ -211,4 +211,40 @@ impl Plan {
         h.pop();
         Ok(h)
     }
+
+    /// One party's summand of [`Self::quotient`] for a product that three
+    /// parties hold in replicated shares. `rows` lists this party's two
+    /// components of A, both of B and one of C. The summand mixes its inputs,
+    /// so it must not leave the party without a mask.
+    pub(super) fn summand(&self, rows: [Zeroizing<Vec<Fr>>; 5]) -> Zeroizing<Vec<Fr>> {
+        let mut rows = rows;
+        let n = rows[0].len();
+        rows.par_iter_mut().enumerate().for_each(|(i, x)| {
+            butterfly::<true>(x, &self.inverse);
+            if i < 4 {
+                x.par_iter_mut()
+                    .zip(&self.twist)
+                    .with_min_len(512)
+                    .for_each(|(v, w)| *v *= w);
+                butterfly::<false>(x, &self.forward);
+            }
+        });
+        let [mut a, a1, b, b1, c] = rows;
+        (a.par_iter_mut(), a1.par_iter(), b.par_iter(), b1.par_iter())
+            .into_par_iter()
+            .with_min_len(512)
+            .for_each(|(x, x1, y, y1)| *x = *x * (*y + y1) + *x1 * y);
+        butterfly::<true>(&mut a, &self.inverse);
+        // The last coefficients of the three summands cancel.
+        let mut h = Zeroizing::new(Vec::new());
+        (0..n - 1)
+            .into_par_iter()
+            .with_min_len(512)
+            .map(|i| {
+                let j = rev(i, n);
+                c[j] * self.scale - a[j] * self.untwist[j]
+            })
+            .collect_into_vec(&mut h);
+        h
+    }
 }

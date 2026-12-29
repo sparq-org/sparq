@@ -3,31 +3,12 @@
 # [OPUS-4.8] sq-v286.3 (child of the automated-semantic-release epic sq-v286).
 # Design record: research/release-ci-design.md (§2 tool selection, §5/§6 sequencing).
 #
-# 🤖 SPARQ agent. This file configures release-plz's version + changelog POLICY.
-# It was authored under sq-v286.3 as inert configuration; sq-v286.4 then added the
-# release-plz WORKFLOW (.github/workflows/release-plz.yml) that ACTIVATES it, plus the
-# two tag-only handoff keys near the bottom of [workspace] (git_release_enable = false,
-# publish = false) that this file's keys take effect through. It still does NOT touch
-# release.yml / dist.yml / publish.yml (those stay sibling-owned); the handoff is via the
-# `vX.Y.Z` tag only.
-#
-# Why this file exists — the one workspace decision release-plz forces
-# (design §2 "The one workspace decision release-plz forces"):
-# release-plz DEFAULTS TO INDEPENDENT per-crate versions, but sparq uses a
-# single LOCKED workspace version (every crate inherits
-# [workspace.package] version in the root Cargo.toml via
-# `version.workspace = true`). To preserve that locked model, every publishable
-# crate is placed in ONE `version_group` ("sparq") below: release-plz assigns
-# all packages that share a version_group the SAME (highest computed) next
-# version, so they keep bumping together — e.g. 0.1.0 -> 0.2.0 in lockstep —
-# instead of drifting to per-crate versions. Without this, adoption would
-# silently start versioning the publishable crates independently.
+# The release train prepares the version and changelog. This configuration
+# controls the guarded tag handoff and the locked crates.io publish set.
 
 [workspace]
-# Automate the version + changelog that docs/release.md §1–§2 do by hand today
-# (the core argument for adoption: the hand-maintained CHANGELOG.md [Unreleased]
-# section has gone stale — design §1). changelog_update / git_release_enable /
-# semver_check default to true; set explicitly for clarity.
+# These options apply to a manual release-plz update. The train runs
+# scripts/release_prepare.py and does not invoke release-plz release-pr.
 changelog_update = true
 # Layer cargo-semver-checks API-break detection on top of conventional-commit
 # parsing (design §2 point 2) — catches a real API break shipped under a
@@ -35,42 +16,15 @@ changelog_update = true
 semver_check = true
 # One workspace-wide SemVer tag (NOT release-plz's multi-package default of
 # `{{ package }}-v{{ version }}`). A single `vX.Y.Z` tag is what the existing
-# release.yml / dist.yml fire on (their `tags: ['v*']` trigger) and matches the
+# release.yml fires on (its `tags: ['v*']` trigger) and matches the
 # locked single-version model. Disable tags by default because release-plz processes
 # each crate separately; otherwise every crate tries to create the same tag. The
 # dependency-final sparq-cli entry below is the sole tag anchor. [GPT-5.6]
 git_tag_name = "v{{ version }}"
 git_tag_enable = false
 
-# [OPUS-4.8] sq-owci — tolerate the four tracked-yet-gitignored artifacts on a fresh checkout.
-# WHY THIS EXISTS: on every `push: main`, `release-plz release-pr` (the Release-PR job in
-# .github/workflows/release-plz.yml) ABORTED its `determine next versions` step with
-#   "the working directory of this project has uncommitted changes. If these files are both
-#    committed and in .gitignore, either delete them or remove them from .gitignore.
-#    [".beads/interactions.jsonl", "bench/wikidata-8b/STATUS.md",
-#     "inference-conformance-report.md", "zk/compose/STATUS.md"]"
-# (live: run 27867775455). release-plz reuses cargo's VCS dirty-check, which treats a file that
-# is BOTH committed AND matched by a .gitignore rule as "uncommitted" — independently of any
-# real source change. On a fresh CI checkout those four files are the ONLY thing it flags, so the
-# Release-PR step failed on every main push, perennially marking this (non-gating) workflow red
-# and masking real CI signal (the `tag` job is unaffected — `release-plz release` does no such
-# check, hence it has always succeeded).
-#
-# allow_dirty = true makes `release-plz release-pr`/`update` proceed despite a dirty tree (per
-# release-plz config docs). It is SAFE here and does NOT mask a release regression: the four
-# offending paths are committed-but-ignored, so there is no diff content to fold into the
-# Release-PR — release-plz still computes versions from the conventional-commit history exactly
-# as before, it just stops treating the ignore-rule shadow as a blocker.
-#
-# [OPUS-4.8] sq-l8imt UPDATE: the root-cause repo-hygiene fix has now landed for 3 of the 4
-# paths — bench/wikidata-8b/STATUS.md and zk/compose/STATUS.md are untracked (git rm --cached,
-# still .gitignore'd as generated reports), and inference-conformance-report.md is removed from
-# .gitignore (AGENTS.md §"Conformance" says it IS committed). The 4th, .beads/interactions.jsonl,
-# is a runtime log under the orchestrator/maintainer-only .beads/ tree; untracking it (git rm
-# --cached .beads/interactions.jsonl) is left as a maintainer action. UNTIL that single remaining
-# untrack is done, this file is still committed-AND-ignored, so allow_dirty stays as the safety
-# net (harmless to keep — see sq-l8imt). After the maintainer untracks it, `git ls-files -ci
-# --exclude-standard` will be empty and allow_dirty may optionally be reverted.
+# Preserve the local update workaround for tracked, ignored files (sq-owci).
+# The release-plz release command does not use the update dirty-tree check.
 allow_dirty = true
 
 # --- Tag-only handoff to release.yml (activated by the release-plz WORKFLOW) -----------
@@ -104,12 +58,8 @@ git_release_enable = false
 #   `crates` job reverts to attest-only over the .crate bytes — "the point of adoption".
 publish = false
 
-# [GPT-6] #3399 / recovery bootstrap: crates.io is still empty, and the existing `v0.1.0`,
-# `v0.1.1`, and `v0.1.2` tags are incomplete immutable history. Use git tags as the version baseline
-# until the first complete registry publish; the manual cross-ecosystem version PR targets
-# v0.1.3. The post-bootstrap flip is atomic: `git_only = false` together with `publish = true`
-# and the pre-wired crates.io OIDC step in release-plz.yml. Generated Cargo Release-PRs must
-# still be augmented with matching npm manifest + shared-lock versions before merge.
+# Use tags until the dependency-first bootstrap in docs/release.md §4.
+# A crates.io flip requires git_only = false, publish = true and OIDC together.
 git_only = true
 
 # --- The locked version_group: the crates.io publish set ---------------------------
