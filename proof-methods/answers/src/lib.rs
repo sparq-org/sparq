@@ -35,7 +35,7 @@ pub use sparq_query_protocol::{
 };
 pub use sparq_zkrdf::ResultKind;
 pub use vm::ZkVm;
-pub use zkrdf::{ZkRdf, ZkRdfAskV3, ZkRdfMatches, ZkRdfTypedMatches};
+pub use zkrdf::{ZkRdf, ZkRdfAskV3, ZkRdfCompactMatches, ZkRdfMatches, ZkRdfTypedMatches};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand_core::{OsRng, RngCore};
@@ -86,9 +86,22 @@ pub enum Rejection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
+    /// The verifier receives a proof that the issuer signatures are valid.
     Hidden,
+    /// The verifier checks the issuer signatures itself, either from records
+    /// or on the credentials in the evidence.
     Revealed,
-    Disclosed,
+}
+
+impl Mode {
+    /// Mode of evidence that carries credentials under this suite. A derived
+    /// BBS proof hides the signature. Every other suite sends one to check.
+    pub(crate) fn of_credentials(suite: VmSuite) -> Self {
+        match suite {
+            VmSuite::Bbs2023 => Self::Hidden,
+            _ => Self::Revealed,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -191,6 +204,7 @@ impl AnswerPresentation {
         if self.method == sparq_zkrdf::ask_v3_iri()
             || self.method == sparq_zkrdf::matches_iri()
             || self.method == sparq_zkrdf::typed_matches_iri()
+            || self.method == sparq_zkrdf::compact_matches_iri()
         {
             sparq_zkrdf::encode_presentation(self)
         } else {
