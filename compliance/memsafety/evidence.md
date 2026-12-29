@@ -76,9 +76,10 @@ CI wiring — `.github/workflows/ci.yml`, job `unsafe-register:`:
         run: python3 scripts/unsafe-gate.py --check
 ```
 No `continue-on-error`, so a ratchet regression reds the run. The required `ci-fast`
-workflow also runs `--self-test`, `--verify-register` and `--check` in `lint` on PRs
-changing `crates/**/*.rs`, the register, snapshot, checker or its workflows; non-PR
-runs always check. A failure blocks its aggregator. `ci.yml` retains nightly + dispatch
+check also runs `--self-test`, `--verify-register` and `--check`, as a step of its single
+job, on pull requests changing `crates/**/*.rs`, the register, snapshot, checker or its
+workflows; `ci-main.yml`'s `lint` job runs them after every merge. A failure reds the
+required check itself. `ci.yml` retains nightly + dispatch
 coverage. An added `unsafe` site stays red until: (1) a register row is added, (2) a `// SAFETY:` comment is
 added in source, (3) `scripts/unsafe-gate.py --seed` re-seeds `bench/unsafe-snapshot.json`
 — all three land in the same reviewable diff.
