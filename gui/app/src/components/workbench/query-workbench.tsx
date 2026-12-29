@@ -80,7 +80,7 @@ import type { ToolOverride } from "@/data/tools";
 // [OPUS-4.8] sq-ixc3.10 — the Query tool contributes its operational verbs (run / EXPLAIN /
 // EXPLAIN ANALYZE / re-run a recent query) to the Cmd-K spine while it is mounted.
 import { useRegisterPaletteCommands } from "@/components/workbench/command-palette";
-import { useWorkbench } from "@/components/workbench/workbench-context";
+import { useHandoff, useWorkbench } from "@/components/workbench/workbench-context";
 import {
   pushRecentQuery,
   previewQuery,
@@ -121,7 +121,7 @@ const DEFAULT_PAGE_SIZE = 100;
 // changes — paging itself never re-extracts the table. NOTE this paginates over the rows the
 // engine ALREADY streamed into JS; demand-driven query EVALUATION up to the current page needs
 // a pull-iterator exec model the engine lacks today (gated — see results.ts / gui-design.md).
-function SelectTable({
+export function SelectTable({
   results,
   inferred,
 }: {
@@ -527,7 +527,7 @@ function ResultBody({
   if (outcome.kind === "cancelled") {
     return (
       <p className="p-3 text-sm text-muted-foreground" data-result-kind="cancelled">
-        Run stopped.
+        Run stopped.{outcome.note && ` ${outcome.note}`}
       </p>
     );
   }
@@ -695,10 +695,21 @@ export function QueryWorkbench() {
     setRecentQueries((prev) => pushRecentQuery(prev, q, Date.now()));
   }, []);
 
+  const handoff = useHandoff("query");
+  const [appliedHandoff, setAppliedHandoff] = React.useState(0);
+  const [handedQuery, setHandedQuery] = React.useState<string | null>(null);
   // Hydrate once per workspace id, preserving in-progress edits within the same workspace.
   if (workspace && loadedWorkspaceId !== workspace.id) {
     setLoadedWorkspaceId(workspace.id);
     setQuery(workspace.editor.query);
+  } else if (handoff && handoff.seq !== appliedHandoff) {
+    // A query opened from another tool replaces the editor text, which stays in Recent queries.
+    // It waits for the restore above, so the text it replaces is the saved one. A query another
+    // tool put here that nobody changed is not worth a place in that short list.
+    setAppliedHandoff(handoff.seq);
+    if (query !== handedQuery) setRecentQueries((prev) => pushRecentQuery(prev, query, handoff.at));
+    setHandedQuery(handoff.query);
+    setQuery(handoff.query);
   }
 
   // Write back only after restore has hydrated the editor, so the default cannot overwrite it.
@@ -878,7 +889,9 @@ export function QueryWorkbench() {
               variant="destructive"
               size="sm"
               onClick={onStop}
-              disabled={!running}
+              // Not `disabled`: the pressed button would drop the keyboard focus.
+              aria-disabled={!running}
+              className="aria-disabled:cursor-default aria-disabled:opacity-50"
               title="Stop the current run"
             >
               <Square className="size-3.5" />

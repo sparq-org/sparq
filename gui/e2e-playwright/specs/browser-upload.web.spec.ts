@@ -274,9 +274,11 @@ test.describe("browser-upload (sq-eydh9)", () => {
     // The import drawer should open automatically (GlobalDropOverlay calls setOpen(true)).
     const drawer = page.locator("[data-import-drawer]");
     await expect(drawer).toBeVisible();
-
-    // The store must have grown by at least the 2 triples from fixture-a (non-vacuous).
-    // Wait for the import to complete by polling the store via the Query tool.
+    // It shows the outcome of the files it was handed.
+    await expect(drawer.locator('[data-import-feedback="ok"]')).toBeVisible();
+    await expect(drawer.locator('[data-file-row="drop-fixture-a.ttl"]')).toContainText(
+      "2 quads imported",
+    );
     await page.getByRole("button", { name: "Close import drawer" }).click();
     await expect(drawer).not.toBeVisible();
 
