@@ -1,129 +1,55 @@
-//! sq-rh4gu (epic sq-pbz04) — a **RIF-Core** front-end over the N3
-//! forward-chaining rule engine.
+//! [RIF-Core](https://www.w3.org/TR/rif-core/) Horn rules (`rif-core`).
 //!
-//! RIF-Core is the W3C *Rule Interchange Format* **Core** dialect — the
-//! **monotone Horn-rule** common subset of RIF-BLD (Basic Logic Dialect) and
-//! RIF-PRD (Production Rule Dialect). This module accepts a RIF-Core rule set as
-//! a faithful *in-engine representation* (the `Document` / `Rule` / `Atom` /
-//! `Term` types below), **validates** it (range-restriction / DATALOG safety),
-//! and **lowers** it to the existing N3 rule model so the proven
-//! `reason_n3` forward chainer computes its closure. Reasoning is engaged only
-//! behind the opt-in `rif-core` cargo feature — the lean default build carries
-//! zero RIF code.
+//! [`Document::closure`] checks range restriction and lowers the resolved
+//! rules directly to the id-level kernel shared with Datalog and compiled N3.
+//! [`Document::to_n3_source`] exports the same facts, implications and builtin
+//! calls as N3. Both entry points run the checks in [`Document::validate`].
 //!
-//! ## Scope — RIF-Core, the MONOTONE Horn subset (honest boundary)
+//! # Rule forms
 //!
-//! This is **RIF-Core**, not full RIF-BLD or RIF-PRD. Specifically:
+//! A rule with an empty body asserts its ground head as facts. Other rules
+//! have a conjunction of positive [`Atom::Frame`], [`Atom::Member`] and
+//! [`Atom::Subclass`] patterns, body equalities and [`Builtin`] calls.
+//! Every variable in the head must be bound. A predicate requires every
+//! argument bound. A function requires its inputs bound and can bind a
+//! fresh output or check an existing value. See [`UNIMPLEMENTED`] for the
+//! boundary of the supported dialect.
 //!
-//! * **Conditions**: a conjunction (`And`) of positive atoms — frame (`o[p->v]`),
-//!   membership (`o # c`), subclass (`c1 ## c2`) atoms,
-//!   plus **externally-defined builtin** calls ([`Builtin`]). `Equal` (`a = b`)
-//!   atoms are permitted in rule BODIES only (see Equal-atom semantics below).
-//!   No `Or`, no existentials in the body beyond the implicit universal closure,
-//!   no negation.
-//! * **Rules**: `Forall ?v… ( head :- body )` Horn implications with a single
-//!   (conjunctive) head. The head's atoms and variables are **range-restricted**
-//!   by the body (validated — see below).
-//! * **Facts**: ground atoms (a rule with an empty/`True` body).
+//! # Equality
 //!
-//! ## Equal-atom semantics — body-only, resolved at COMPILE TIME by substitution
+//! A body `Equal` is resolved by substitution before evaluation. It does
+//! not read `owl:sameAs` facts. The following checks repeat until stable.
 //!
-//! sq-pbz04.5.4 / sq-26vwp — RIF-Core is an important
-//! special case for `Equal` (`a = b`) atoms: unlike RIF-BLD (which permits equality
-//! in heads and applies **congruence closure** / equality-propagating semantics),
-//! **RIF-Core forbids `Equal` in rule conclusions** and gives body equality
-//! **ground-identity** semantics — two terms are equal iff they are identical after
-//! variable substitution (structural/syntactic equality over RDF terms), and `t = t`
-//! is ALWAYS true (reflexivity).
+//! * Identical terms contribute no bindings. In particular, `?x = ?x`
+//!   alone cannot bind a head variable.
+//! * `?x = t` substitutes `t` throughout the rule, including its head.
+//!   `?x = ?y` unifies the names, so both positions must match the same term.
+//! * Distinct ground numeric literals are compared by value across XSD
+//!   numeric types, with facet checks and exact comparison of large
+//!   integers and decimals. An unequal pair makes the rule vacuous.
+//!   Even a vacuous rule must pass the range checks.
+//! * An undecidable comparison returns [`RifError::DistinctGroundEqual`].
+//!   This includes distinct nonnumeric terms, invalid numeric forms, NaN
+//!   and a comparison of an out-of-range exact value with a float or double.
+//!   An equality in the head returns [`RifError::EqualInConclusion`].
 //!
-//! Body `Equal` atoms are resolved **at validate / lower time by
-//! substitution / unification** (`resolve_body_equalities`), NOT by matching an
-//! `owl:sameAs` triple at runtime. Equality is a *built-in identity relation*; it is
-//! deliberately kept SEPARATE from the `owl:sameAs` RDF vocabulary — conflating the
-//! two is unsound (an asserted `owl:sameAs` *data* triple must not license a RIF
-//! equality, and a genuine `?x = ?y` must not depend on an `owl:sameAs` assertion).
-//! The following rewrites are applied to a **fixpoint**, so NO `Equal` atom ever
-//! reaches N3 lowering:
+//! # Builtins and lists
 //!
-//! 1. **`t = t` (identical after substitution)** — trivially true; the atom is
-//!    ELIMINATED and contributes NO bindings for range-restriction. A head variable
-//!    bound SOLELY by a `?x = ?x` atom is therefore rejected `UnboundHeadVar`
-//!    (unifying a variable with itself binds nothing).
-//! 2. **`?x = t` (one side a variable, the other any term)** — `t` is SUBSTITUTED
-//!    for `?x` throughout the rule (head + body). The variable becomes
-//!    **bound-by-substitution**: `?x # C :- ?x = <a>` derives `<a> # C`
-//!    unconditionally, and the UnboundHeadVar sweep correctly treats `?x` as bound.
-//! 3. **`?x = ?y` (two distinct variables)** — UNIFIED: one name is renamed to the
-//!    other throughout the rule, so the two occurrences collapse to one variable and
-//!    the join naturally requires the SAME node. `?x # Self :- ?x mgr ?y , ?x = ?y`
-//!    fires exactly for the individuals that manage themselves — with no `owl:sameAs`
-//!    assertion needed (reflexivity honoured) and without over-firing on distinct
-//!    nodes that merely carry an `owl:sameAs` triple.
-//! 4. **`t1 = t2` (two distinct NON-variable terms)** — sq-anyad:
-//!    decided by **NUMERIC value-space equality** when BOTH sides are well-formed
-//!    numeric literals, via the SHARED substrate comparator
-//!    `sparq_substrate::numeric::Num::cmp_relational` (sq-v5evr, issue #1646 —
-//!    the same comparator this crate's `compare`, `datalog` and `dtype` paths
-//!    already drive, so the RIF front-end cannot diverge from them). Across
-//!    the XSD numeric tiers `"1"^^xsd:integer = "1.0"^^xsd:decimal` is TRUE, so
-//!    the atom is ELIMINATED exactly like `t = t`; `"1"^^xsd:integer =
-//!    "2"^^xsd:integer` is FALSE, which makes the body UNSATISFIABLE — the rule
-//!    is still range-restriction checked and then dropped at lowering, deriving
-//!    nothing (vacuously true, and monotone: it could never have contributed a
-//!    fact).
-//!    The shared tower is exact only within an `i128` mantissa, so a WELL-FORMED
-//!    `xsd:integer`/`xsd:decimal` beyond that range is classified out of it. Such a
-//!    pair is NOT left undecidable: when both sides are exact-tier lexicals they are
-//!    compared EXACTLY by `sparq_substrate::numeric::cmp_plain_decimal` (string
-//!    arithmetic, arbitrary precision, no `f64` promotion), so
-//!    `"+1<39 digits>" = "1<39 digits>"` is TRUE and an unequal huge pair is vacuous.
-//!
-//!    Everything else stays fail-closed with [`RifError::DistinctGroundEqual`] —
-//!    the NON-numeric literal-equality half (`pred:boolean-equal`,
-//!    `pred:literal-not-identical` over strings/booleans/dates), an IRI or `List`
-//!    operand, an ill-formed numeric lexical — including a lexical outside the value
-//!    space of its declared derived integer datatype, so `"-1"^^xsd:positiveInteger`
-//!    and `"128"^^xsd:byte` are REFUSED rather than decided — a `NaN` operand (for which
-//!    `cmp_relational` reports a type error rather than a verdict), and an
-//!    out-of-tower exact-tier value paired with an `xsd:float`/`xsd:double` operand
-//!    (which would need the float's exact decimal expansion). Those stay deferred;
-//!    the front-end refuses rather than answering incorrectly.
-//!    Because substitution runs to a fixpoint
-//!    FIRST, a chained `?x = ?y , ?y = "2"^^xsd:decimal` reduces both sides to the
-//!    constant and the ground-identity / value-space checks are re-run on the
-//!    substituted terms.
-//!
-//! `Equal` in a HEAD is rejected with [`RifError::EqualInConclusion`] (a Core
-//! syntactic restriction relative to RIF-BLD).
-//!
-//! **EXPLICITLY EXCLUDED** (RIF-Core is monotone, so these would break
-//! monotonicity and are *not* in the dialect): negation-as-failure / `Naf`, the
-//! RIF-PRD production constructs (`Assert`/`Retract`/`Modify` actions, conflict
-//! resolution, the `Negation` strong negation of RIF-BLD), function symbols in
-//! the *logic* sense (uninterpreted functions / `Frame`-nesting beyond what Core
-//! allows), and aggregation. This front-end **rejects** any attempt to use a
-//! negative or nonmonotonic construct rather than silently mis-evaluating it.
-//! Because every rule is a positive Horn implication and the chainer only ever
-//! *adds* facts, the closure is **monotone**: adding facts to the input can only
-//! add conclusions, never retract one. See [`Document::closure`].
-//!
-//! ## Builtins (RIF-Core's `func:`/`pred:` externals) — with SAFETY enforced
-//!
-//! RIF-Core imports a standard set of datatype / numeric / string / list
-//! builtins from XPath/XQuery 1.0 Functions & Operators (the
-//! `rif-builtin-function`/`rif-builtin-predicate` IRIs). [`Builtin`] models the
-//! subset this front-end implements; each lowers to the equivalent N3
-//! `math:`/`string:`/`list:` builtin the chainer already evaluates. **Builtin
-//! safety / range-restriction is enforced**: a builtin may compute a value into a
-//! variable only when its *inputs* are range-restricted (bound by a positive body
-//! atom), and a head variable must likewise be bound by a positive body atom.
-//! [`Document::validate`] **rejects** an unsafe rule (returning [`RifError`])
-//! instead of letting the chainer loop or over-derive on unbound builtin inputs.
-//!
-//! Unimplemented RIF features are reported as documented out-of-scope (the
-//! [`UNIMPLEMENTED`] list), never faked.
+//! A builtin step resolves only its own variables into N3 terms. The N3
+//! matcher supplies comparisons, functions, list membership, unification
+//! and term-size checks. Intermediate lists have evaluation-local ids.
+//! Stored lists and structural patterns use the term chainer directly,
+//! including shared RDF cells on output. The same path preserves the N3
+//! meaning of reserved predicates in frames and empty conclusions. Names
+//! that can change N3 tokenization (such as IRI escapes) and lists past
+//! the parser's nesting limit use the original source path.
 
-use crate::n3::Term as N3Term;
+use crate::n3::bounded::{self, Truncation};
+use crate::n3::kernel::{
+    CTerm, CompiledRule, FactStore, Kernel, PatternStep, RuleCtx, Step, StratumEnd, TermStep,
+    TermTable,
+};
+use crate::n3::{self, parser, Term as N3Term};
 use crate::xsd_facets::integer_facet_bounds;
 use sparq_core::dict::{Dict, Id};
 // sq-anyad — the SHARED value-space numeric tower: the RIF Equal-atom
@@ -698,6 +624,10 @@ impl Document {
     ///   rule whose body is value-space UNSATISFIABLE (`1 = 2`), so an unsafe rule
     ///   is still reported rather than silently swallowed by the vacuity.
     pub fn validate(&self) -> Result<(), RifError> {
+        self.checked_rules(drop)
+    }
+
+    fn checked_rules(&self, mut emit: impl FnMut(Rule)) -> Result<(), RifError> {
         for rule in &self.rules {
             // Head atoms must be positive and must NOT be Equal.
             // sq-pbz04.5.4: RIF-Core forbids Equal in conclusions.
@@ -712,19 +642,12 @@ impl Document {
                     _ => {}
                 }
             }
-            // sq-26vwp — resolve body `Equal` atoms by compile-time
-            // substitution / unification FIRST. The returned rule has NO body `Equal`
-            // atoms: each is eliminated (`t = t`), substituted (`?x = t`), or unified
-            // (`?x = ?y`); a distinct-ground `t1 = t2` fails closed with
-            // `DistinctGroundEqual` here (before range-restriction). Substitution DOES
-            // bind — a head var bound solely by `?x = t` is now genuinely bound; a head
-            // var bound solely by `?x = ?x` is now genuinely unbound (correctly caught
-            // by the UnboundHeadVar sweep below).
-            // sq-anyad — the `satisfiable` flag is deliberately IGNORED
-            // here: a value-space-unsatisfiable body (`1 = 2`) still gets the full
-            // range-restriction sweep, so an unsafe rule is reported loudly instead of
-            // being excused by its vacuity. Only lowering acts on the flag.
-            let resolved = resolve_body_equalities(rule)?.rule;
+            // Equal may bind a variable or make the rule vacuous. Check
+            // range restriction even on an unsatisfiable body.
+            let Resolved {
+                rule: resolved,
+                satisfiable,
+            } = resolve_body_equalities(rule)?;
             // Walk the RESOLVED body left to right, growing the set of bound variables.
             // A positive atom binds all its variables (matched against facts). A
             // FUNCTION builtin requires its input args bound and then binds its
@@ -786,6 +709,9 @@ impl Document {
                     return Err(RifError::UnboundHeadVar { var: v.clone() });
                 }
             }
+            if satisfiable {
+                emit(resolved);
+            }
         }
         Ok(())
     }
@@ -797,22 +723,8 @@ impl Document {
     /// Returns [`RifError`] if validation fails (so a caller cannot run an unsafe
     /// document by going straight to lowering).
     pub fn to_n3_source(&self) -> Result<String, RifError> {
-        self.validate()?;
         let mut out = String::new();
-        for rule in &self.rules {
-            // sq-26vwp — lower the RESOLVED rule (body `Equal` atoms
-            // substituted/unified away). A rule whose body becomes empty after
-            // resolution (e.g. `?x # C :- ?x = <a>`) is an unconditional FACT.
-            let resolved = resolve_body_equalities(rule)?;
-            // sq-anyad — a body `Equal` that reduced to two numerically
-            // UNEQUAL ground literals (`1 = 2`) makes the body unsatisfiable: the rule
-            // is VACUOUS, so it emits nothing at all. Dropping it is exact (it could
-            // never have fired) and preserves monotonicity. This check precedes the
-            // empty-body case so `s # C :- 1 = 2` is NOT mistaken for a fact.
-            if !resolved.satisfiable {
-                continue;
-            }
-            let rule = resolved.rule;
+        self.checked_rules(|rule| {
             if rule.body.is_empty() {
                 // Fact(s): emit each head atom as a ground triple.
                 for h in &rule.head {
@@ -823,7 +735,7 @@ impl Document {
             } else {
                 out.push_str("{ ");
                 for atom in &rule.body {
-                    out.push_str(&lower_body_atom(atom));
+                    out.push_str(&n3_triple(&lower_body_atom(atom)));
                     out.push_str(" . ");
                 }
                 out.push_str("} => { ");
@@ -834,27 +746,173 @@ impl Document {
                 }
                 out.push_str("} .\n");
             }
-        }
+        })?;
         Ok(out)
     }
 
-    /// Compute the **monotone** forward-chaining closure of the document and
-    /// return the entailed ground triples interned into `dict`. This validates,
-    /// lowers to N3, and drives the existing `reason_n3` forward chainer.
-    ///
-    /// MONOTONE: every rule is a positive Horn implication and the chainer only
-    /// ever *adds* facts, so adding input facts can only add conclusions — never
-    /// retract one.
+    /// Return the validated document's monotone closure in `dict`.
+    /// Rules lower directly to id-level steps. See the module documentation
+    /// for the treatment of lists in stored triples.
     pub fn closure(&self, dict: &mut Dict) -> Result<Vec<[Id; 3]>, RifError> {
-        let src = self.to_n3_source()?;
-        // The N3 engine is the proven monotone Horn chainer; reuse it wholesale.
-        // A lowering bug surfaces as a parse error from a valid document, which we
-        // surface as a Nonmonotonic-flavoured internal error (should never happen
-        // for a validated document — covered by the unit tests).
-        // own-run: separate-entry (a RIF closure is its own top-level N3 run)
-        crate::reason_n3(dict, &src).map_err(|e| RifError::Nonmonotonic {
-            what: format!("internal lowering error: {}", e),
+        let run = Truncation::top_level();
+        let result = match self.lower()? {
+            Lowered::Kernel(parsed) => evaluate(dict, parsed, &run),
+            Lowered::Structural(parsed) => n3::structural_closure(dict, parsed, &run),
+            // own-run: separate-entry (validation permits names that change N3 tokenization)
+            Lowered::Source => crate::reason_n3(dict, &self.to_n3_source()?),
+        };
+        result.map_err(|e| RifError::Nonmonotonic {
+            what: format!("internal lowering error: {e}"),
         })
+    }
+
+    fn lower(&self) -> Result<Lowered, RifError> {
+        let mut parsed = parser::Parsed {
+            facts: Vec::new(),
+            rules: Vec::new(),
+            backward_rules: Vec::new(),
+            base: String::new(),
+        };
+        let mut structural = false;
+        let mut lexical = false;
+        self.checked_rules(|rule| {
+            let mut conclusion: Vec<_> = rule
+                .head
+                .iter()
+                .map(|h| h.positive_to_n3().expect("validated head"))
+                .collect();
+            let depth = usize::from(!rule.body.is_empty());
+            for t in conclusion.iter_mut().flatten() {
+                lexical |= !normalize(t, depth);
+                structural |= matches!(t, N3Term::List(_));
+            }
+            if rule.body.is_empty() {
+                parsed.facts.extend(conclusion);
+                return;
+            }
+            let mut premise = Vec::new();
+            for atom in &rule.body {
+                let mut pat = lower_body_atom(atom);
+                for t in &mut pat {
+                    lexical |= !normalize(t, 1);
+                }
+                if !matches!(atom, Atom::Builtin { .. }) {
+                    structural |=
+                        !n3::is_join_atom(&pat) || pat.iter().any(|t| matches!(t, N3Term::List(_)));
+                }
+                premise.push(pat);
+            }
+            if conclusion.is_empty() {
+                // N3 reads the empty formula as true, leaving an asserted implication.
+                structural = true;
+                parsed.facts.push([
+                    N3Term::Formula(premise),
+                    N3Term::Iri(parser::LOG_IMPLIES.into()),
+                    N3Term::Lit("true".into(), parser::XSD_BOOLEAN.into(), None),
+                ]);
+            } else {
+                parsed.rules.push(n3::Rule {
+                    premise,
+                    conclusion,
+                });
+            }
+        })?;
+        Ok(if lexical {
+            Lowered::Source
+        } else if structural {
+            Lowered::Structural(parsed)
+        } else {
+            Lowered::Kernel(parsed)
+        })
+    }
+}
+
+enum Lowered {
+    Kernel(parser::Parsed),
+    Structural(parser::Parsed),
+    Source,
+}
+
+// Validation checks bindings. A name that changes tokenization still needs
+// the lexer. In N3 the rdf:nil IRI denotes the empty list.
+fn normalize(t: &mut N3Term, depth: usize) -> bool {
+    let iri = |i: &str| !i.contains(|c: char| c <= ' ' || r#"<>"{}|^\`"#.contains(c));
+    match t {
+        N3Term::Iri(i) if i == parser::RDF_NIL => {
+            *t = N3Term::List(Vec::new());
+            true
+        }
+        N3Term::Iri(i) => iri(i),
+        N3Term::Lit(_, dt, _) => iri(dt),
+        N3Term::Var(v) => v
+            .chars()
+            .all(|c| !c.is_ascii() || c.is_ascii_alphanumeric() || matches!(c, '_' | '-')),
+        N3Term::List(ms) => {
+            bounded::enter_nesting(depth + 1).is_ok()
+                && ms.iter_mut().all(|m| normalize(m, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+fn evaluate(
+    dict: &mut Dict,
+    parsed: parser::Parsed,
+    run: &Truncation,
+) -> Result<Vec<[Id; 3]>, String> {
+    let mut terms = TermTable::new(run);
+    let mut store = FactStore::default();
+    for f in &parsed.facts {
+        store.insert(f.each_ref().map(|t| terms.intern(t)));
+    }
+    let mut compiled = Vec::with_capacity(parsed.rules.len());
+    let mut syms = Vec::new();
+    let mut triple = |atom: &[N3Term; 3], ctx: &mut RuleCtx| {
+        atom.each_ref().map(|t| match t {
+            N3Term::Var(v) => CTerm::Var(ctx.slot(v)),
+            t => {
+                let i = syms.len();
+                syms.push(terms.intern(t));
+                CTerm::Const(i as u32)
+            }
+        })
+    };
+    for rule in &parsed.rules {
+        let mut ctx = RuleCtx::default();
+        let mut steps = Vec::new();
+        let mut join_steps = Vec::new();
+        let mut needs_full = false;
+        for pat in &rule.premise {
+            if n3::is_join_atom(pat) {
+                join_steps.push(steps.len());
+                let mut pattern = PatternStep::new(triple(pat, &mut ctx), &mut ctx.bound);
+                if n3::reads_outside_joins(pat) {
+                    pattern.virtual_list = Some(TermStep::new(pat.clone(), &mut ctx));
+                    needs_full = true;
+                }
+                steps.push(Step::Pattern(pattern));
+            } else {
+                steps.push(Step::Builtin(TermStep::new(pat.clone(), &mut ctx)));
+            }
+        }
+        let conclusion = rule
+            .conclusion
+            .iter()
+            .map(|t| triple(t, &mut ctx))
+            .collect();
+        compiled.push(CompiledRule {
+            steps,
+            join_steps,
+            conclusion,
+            n_slots: ctx.n_slots,
+            needs_full,
+        });
+    }
+    let mut kernel = Kernel::new(&syms, run);
+    kernel.terms = Some(&mut terms);
+    match kernel.run_stratum(dict, &mut store, compiled.iter())? {
+        StratumEnd::Closed => terms.finish(dict, &store),
+        StratumEnd::ListFact => n3::structural_closure(dict, parsed, run),
     }
 }
 
@@ -878,16 +936,10 @@ fn require_bound(terms: &[Term], bound: &BTreeSet<String>) -> Result<(), RifErro
 /// contains NO body `Equal` atoms; a stray `Equal` would make `positive_to_n3`
 /// return `None`, and the `expect` below fails closed rather than emitting an
 /// unsound `owl:sameAs` triple. sq-26vwp
-fn lower_body_atom(atom: &Atom) -> String {
+fn lower_body_atom(atom: &Atom) -> [N3Term; 3] {
     match atom {
         Atom::Builtin { op, args } => lower_builtin(*op, args),
-        other => {
-            let t = other.positive_to_n3().expect(
-                "resolved body atom is a positive Frame/Member/Subclass (Equal atoms are \
-                 resolved away before lowering; sq-26vwp)",
-            );
-            n3_triple(&t)
-        }
+        other => other.positive_to_n3().expect("resolved positive atom"),
     }
 }
 
@@ -1182,66 +1234,37 @@ fn term_contains_var(t: &Term, v: &str) -> bool {
 /// Lower a builtin call to its N3 builtin triple. Predicate builtins become
 /// `arg0 math:lessThan arg1` etc.; function builtins become
 /// `( in0 in1 ) math:sum out`.
-fn lower_builtin(op: Builtin, args: &[Term]) -> String {
-    let n3 = |t: &Term| n3_term(&t.to_n3());
-    match op {
-        // numeric predicates
-        Builtin::NumericEqual => bin(&n3(&args[0]), MATH, "equalTo", &n3(&args[1])),
-        Builtin::NumericLessThan => bin(&n3(&args[0]), MATH, "lessThan", &n3(&args[1])),
-        Builtin::NumericGreaterThan => bin(&n3(&args[0]), MATH, "greaterThan", &n3(&args[1])),
-        Builtin::NumericNotLessThan => bin(&n3(&args[0]), MATH, "notLessThan", &n3(&args[1])),
-        Builtin::NumericNotGreaterThan => bin(&n3(&args[0]), MATH, "notGreaterThan", &n3(&args[1])),
-        // string predicates
-        Builtin::StringContains => bin(&n3(&args[0]), STRING, "contains", &n3(&args[1])),
-        Builtin::StringStartsWith => bin(&n3(&args[0]), STRING, "startsWith", &n3(&args[1])),
-        Builtin::StringEndsWith => bin(&n3(&args[0]), STRING, "endsWith", &n3(&args[1])),
-        // list predicate: `?list list:member ?x` — subject is the list (arg0),
-        // object the candidate member (arg1).
-        Builtin::ListContains => bin(&n3(&args[0]), LIST, "member", &n3(&args[1])),
-        // numeric functions: ( a b ) math:sum out
-        Builtin::NumericAdd => func2(&n3(&args[0]), &n3(&args[1]), MATH, "sum", &n3(&args[2])),
-        Builtin::NumericSubtract => {
-            func2(&n3(&args[0]), &n3(&args[1]), MATH, "difference", &n3(&args[2]))
-        }
-        Builtin::NumericMultiply => {
-            func2(&n3(&args[0]), &n3(&args[1]), MATH, "product", &n3(&args[2]))
-        }
-        Builtin::NumericDivide => {
-            func2(&n3(&args[0]), &n3(&args[1]), MATH, "quotient", &n3(&args[2]))
-        }
-        // string functions
-        Builtin::StringConcat => {
-            func2(&n3(&args[0]), &n3(&args[1]), STRING, "concatenation", &n3(&args[2]))
-        }
-        Builtin::StringLength => bin(&n3(&args[0]), STRING, "length", &n3(&args[1])),
-        // list function: list list:length out
-        Builtin::ListLength => bin(&n3(&args[0]), LIST, "length", &n3(&args[1])),
-        // sq-pbz04.5.2 — 5 new soundly-mapped builtins:
-        // pred:numeric-not-equal: a math:notEqualTo b
-        Builtin::NumericNotEqual => bin(&n3(&args[0]), MATH, "notEqualTo", &n3(&args[1])),
-        // func:upper-case: s string:upperCase out
-        Builtin::StringUpperCase => bin(&n3(&args[0]), STRING, "upperCase", &n3(&args[1])),
-        // func:lower-case: s string:lowerCase out
-        Builtin::StringLowerCase => bin(&n3(&args[0]), STRING, "lowerCase", &n3(&args[1])),
-        // func:encode-for-uri: s string:encodeForUri out
-        Builtin::StringEncodeForUri => bin(&n3(&args[0]), STRING, "encodeForUri", &n3(&args[1])),
-        // func:concatenate (variadic lists): ( L1 L2 ... ) list:append out
-        Builtin::ListConcatenate => {
-            let n_inputs = args.len() - 1;
-            let input_terms: Vec<String> = args[..n_inputs].iter().map(n3).collect();
-            format!("( {} ) <{}append> {}", input_terms.join(" "), LIST, n3(&args[n_inputs]))
-        }
-    }
-}
-
-/// `s <ns#local> o`.
-fn bin(s: &str, ns: &str, local: &str, o: &str) -> String {
-    format!("{} <{}{}> {}", s, ns, local, o)
-}
-
-/// `( a b ) <ns#local> out` — a binary functional builtin.
-fn func2(a: &str, b: &str, ns: &str, local: &str, out: &str) -> String {
-    format!("( {} {} ) <{}{}> {}", a, b, ns, local, out)
+fn lower_builtin(op: Builtin, args: &[Term]) -> [N3Term; 3] {
+    let (ns, name) = match op {
+        Builtin::NumericEqual => (MATH, "equalTo"),
+        Builtin::NumericLessThan => (MATH, "lessThan"),
+        Builtin::NumericGreaterThan => (MATH, "greaterThan"),
+        Builtin::NumericNotLessThan => (MATH, "notLessThan"),
+        Builtin::NumericNotGreaterThan => (MATH, "notGreaterThan"),
+        Builtin::NumericNotEqual => (MATH, "notEqualTo"),
+        Builtin::NumericAdd => (MATH, "sum"),
+        Builtin::NumericSubtract => (MATH, "difference"),
+        Builtin::NumericMultiply => (MATH, "product"),
+        Builtin::NumericDivide => (MATH, "quotient"),
+        Builtin::StringContains => (STRING, "contains"),
+        Builtin::StringStartsWith => (STRING, "startsWith"),
+        Builtin::StringEndsWith => (STRING, "endsWith"),
+        Builtin::StringConcat => (STRING, "concatenation"),
+        Builtin::StringLength => (STRING, "length"),
+        Builtin::StringUpperCase => (STRING, "upperCase"),
+        Builtin::StringLowerCase => (STRING, "lowerCase"),
+        Builtin::StringEncodeForUri => (STRING, "encodeForUri"),
+        Builtin::ListLength => (LIST, "length"),
+        Builtin::ListContains => (LIST, "member"),
+        Builtin::ListConcatenate => (LIST, "append"),
+    };
+    let (object, inputs) = args.split_last().expect("validated arity");
+    let subject = if inputs.len() == 1 && !op.is_variadic() {
+        inputs[0].to_n3()
+    } else {
+        N3Term::List(inputs.iter().map(Term::to_n3).collect())
+    };
+    [subject, N3Term::Iri(format!("{ns}{name}")), object.to_n3()]
 }
 
 /// Render one N3 triple `s p o`.
@@ -1322,6 +1345,46 @@ mod tests {
             OxT::Literal(l) => l.value().to_string(),
             other => other.to_string(),
         })
+    }
+
+    #[test]
+    fn term_step_refuses_the_same_oversized_argument_as_n3() {
+        use crate::n3::{reason_n3_with_limits, ClosureLimits, NegationCycles};
+
+        let mut doc = Document::new();
+        doc.push(Rule::implies(
+            vec![Atom::Member {
+                obj: var("out"),
+                class: iri("urn:C"),
+            }],
+            vec![Atom::Builtin {
+                op: Builtin::StringConcat,
+                args: vec![
+                    Term::string("x".repeat(160)),
+                    Term::string("y".repeat(160)),
+                    var("out"),
+                ],
+            }],
+        ));
+        let limits = ClosureLimits {
+            max_term_bytes: 256,
+            ..ClosureLimits::default()
+        };
+        let mut dict = Dict::new();
+        let run = Truncation::top_level_with(limits);
+        let Lowered::Kernel(parsed) = doc.lower().unwrap() else {
+            panic!("scalar builtin must lower to a kernel step");
+        };
+        let got = evaluate(&mut dict, parsed, &run).unwrap_err();
+        let expected = reason_n3_with_limits(
+            &mut Dict::new(),
+            &doc.to_n3_source().unwrap(),
+            NegationCycles::Reject,
+            limits,
+        )
+        .unwrap_err();
+        assert!(expected.contains("max_term_bytes"));
+        assert_eq!(got, expected);
     }
 
     #[test]

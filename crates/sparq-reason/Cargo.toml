@@ -52,17 +52,9 @@ profile = []
 # (facet validation is dtype-resident by design, per the design record §4 seam
 # decision) — see the module doc for the byte-identical-behaviour ledger.
 d-entail = ["sparq-substrate/numeric"]
-# sq-rh4gu (epic sq-pbz04) — OPT-IN RIF-Core front-end: the W3C RIF
-# *Core* dialect (the MONOTONE Horn-rule common subset of RIF-BLD/PRD) as a rule
-# front-end over the existing N3 forward chainer. `rif::Document` validates a
-# RIF-Core rule set for DATALOG safety / range-restriction and lowers it to N3 so
-# the proven `reason_n3` chainer computes its monotone closure (no NAF — RIF-Core
-# is monotone by definition). NON-DEFAULT by design — when off the `rif` module is
-# cfg'd out entirely (the lean default build carries zero RIF code; the byte/bundle
-# ratchets are unchanged, and sparq-reason is never in the wasm dependency graph
-# anyway). Pure-Rust, reuses the in-tree N3 engine — no new deps, no new Profile
-# variant (so no cfg-gated match-arm churn in any consumer crate).
-rif-core = []
+# RIF-Core validates Horn rules and runs them on the shared id-level kernel.
+# Builtins use the N3 term evaluator without enabling the compiled N3 subset.
+rif-core = ["sparq-substrate/rows", "sparq-substrate/join"]
 # sq-pbz04.5.3 — OPT-IN RIF/XML importer: parse the W3C RIF-Core XML
 # presentation syntax into `rif::Document` with Or-split / Exists-flatten desugaring
 # and a fail-closed taxonomy (ImportDirective / NonCoreElement / UnknownExternal /
@@ -104,39 +96,12 @@ substrate-join = ["dep:smallvec", "sparq-substrate/rows", "sparq-substrate/join"
 # `numeric` (the exact Num/Dec tower the f64-collapse recheck needs) slices ONLY when
 # enabled — NO new transitive crate.
 substrate-compare = ["sparq-substrate/compare", "sparq-substrate/numeric"]
-# sq-zgbso.3 (epic sq-zgbso, issue #1582) — OPT-IN id-level COMPILED-rule
-# evaluation for the scoped N3 subset the Solid access-control rules use: `n3::compiled`
-# lowers N3 rule text (parsed ONCE by the existing `n3::parser`) to a rule IR whose
-# constants are a symbol table pre-interned into the caller's `Dict`, then runs a
-# semi-naive forward fixpoint DIRECTLY over `[Id; 3]` facts on the SHARED
-# `sparq-substrate::join` hash-join kernels (`build_table` + `hash_probe_serial` /
-# `probe_emit` — the same monomorphic bodies the SPARQL engine and the RDFS
-# materialiser drive; NO third join implementation, NO `Box<dyn>`). This removes the
-# per-call fact round-trip (graph -> N3 text -> re-parse -> String-term fixpoint) that
-# `reason_n3` pays; the result-equivalence oracle is tests/compiled_equivalence.rs
-# (closure set-equality vs `reason_n3` on the WAC/ACP/ODRL-spike rule corpus).
-# NON-DEFAULT by design (the substrate-join posture): when off, the module is cfg'd out
-# entirely — the lean default build carries zero of it and the byte/bundle ratchets are
-# unchanged. Pulls the substrate `rows` + `join` slices ONLY when enabled — NO new
-# transitive crate (`sparq-core`/`smallvec`/`rustc-hash`/`regex` are already in-tree).
+# Compile the Solid access-control subset of N3 once and bind constants per
+# dictionary. The shared id-level rules kernel uses substrate joins and the
+# N3 closure limits. The compiler and specialized steps are opt-in.
 compiled-rules = ["dep:smallvec", "sparq-substrate/rows", "sparq-substrate/join"]
-# sq-6tykl.3 (epic sq-6tykl, RDFox-parity BIG ROCK, Phase 1) — OPT-IN
-# STRATIFIED DATALOG rules: a small native rule dialect (design record
-# research/stratified-datalog-rules.md — the maintainer's open question 4 resolved to a
-# native RDFox-modelled surface) with NOT (negation as failure) and AGGREGATE COUNT
-# atoms plus a minimal exact-numeric FILTER, a stratification CHECKER (programs with a
-# recursion cycle through NOT/AGGREGATE are rejected loudly — the checked replacement
-# for the N3 compiled path's caller-discipline stratification), and a non-incremental
-# per-stratum evaluator. Joins drive the SHARED `sparq-substrate::join` kernels (the
-# compiled-rules posture: NO third join implementation, only a thin layout adapter);
-# FILTER numerics delegate to the shared substrate `numeric` tower. Correctness oracle:
-# the in-module differential suite vs an independent naive substitution evaluator on
-# fixtures + seed-randomised graphs. NON-DEFAULT by design — when off the `datalog`
-# module is cfg'd out entirely (the lean default build carries zero of it; the
-# byte/bundle ratchets are unchanged, and sparq-reason is never in the wasm dependency
-# graph anyway). Pulls the substrate `rows` + `join` slices ONLY when enabled — NO new
-# transitive crate. Semi-naive per-stratum eval, SUM/MIN/MAX/AVG and incremental
-# maintenance are LATER PHASES, beaded from the design record.
+# Stratified Datalog with grouped NOT, aggregation, numeric FILTER and
+# incremental maintenance. Reuses the rules kernel without the N3 compiler.
 datalog = ["sparq-substrate/rows", "sparq-substrate/join"]
 # [Kern] kern/quoted-triple-infer (first increment) — OPT-IN QUOTED-TRIPLE (RDF 1.2
 # reifier) inference for the OWL 2 RL profile: the reif-dtr destructure / reif-ctr

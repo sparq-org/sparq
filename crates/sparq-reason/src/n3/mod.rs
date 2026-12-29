@@ -103,6 +103,8 @@
 // is compiled (this hook is the module's only footprint in the default build).
 #[cfg(feature = "compiled-rules")]
 pub mod compiled;
+#[cfg(any(feature = "compiled-rules", feature = "datalog", feature = "rif-core"))]
+pub(crate) mod kernel;
 mod model;
 pub mod parser;
 // [OPUS-5] sq-xqchl.2 (GH #3143) — the crate's single N3 writer (terms, statements, and
@@ -1906,6 +1908,19 @@ fn materialize_n3<K: KeyMode>(
     let (facts, steps, _) =
         run_closure(parsed, None, None, truncated, mode, cycles, None)?.top_level();
     intern_closure::<K>(dict, &facts, &steps)
+}
+
+/// Structural facts need the term chainer and its shared list expansion.
+#[cfg(feature = "rif-core")]
+pub(crate) fn structural_closure(
+    dict: &mut Dict,
+    parsed: parser::Parsed,
+    run: &Truncation,
+) -> Result<Vec<[Id; 3]>, String> {
+    let (facts, steps, _) =
+        run_closure(parsed, None, None, run, StepMode::None, NegationCycles::Reject, None)?
+            .top_level();
+    Ok(intern_closure::<NoKeys>(dict, &facts, &steps)?.closure)
 }
 
 // The scheduler scans this map to append new generators. Borrowed
@@ -5896,7 +5911,7 @@ fn reads_store_outside_joins(premise: &[[Term; 3]]) -> bool {
 }
 
 /// [`reads_store_outside_joins`] for one premise atom.
-fn reads_outside_joins(p: &[Term; 3]) -> bool {
+pub(crate) fn reads_outside_joins(p: &[Term; 3]) -> bool {
     let not_a_list_term = |t: &Term| !matches!(t, Term::List(_));
     match relation(&p[1]).store_read() {
         StoreRead::Nothing | StoreRead::Joins => false,
@@ -5977,7 +5992,7 @@ fn order_premise(premise: &[[Term; 3]]) -> Vec<[Term; 3]> {
 /// Whether a premise pattern is a JOIN atom (matched against stored facts), by its
 /// relation's [`StoreRead`] declaration. A virtual relation is a join unless its subject is
 /// written as a list term (then it only computes over that term).
-fn is_join_atom(pat: &[Term; 3]) -> bool {
+pub(crate) fn is_join_atom(pat: &[Term; 3]) -> bool {
     match relation(&pat[1]).store_read() {
         StoreRead::Joins => true,
         StoreRead::VirtualList => !matches!(&pat[0], Term::List(_)),

@@ -497,6 +497,29 @@ fn filter_double_comparison() {
 }
 
 #[test]
+fn filter_operators_compare_numeric_values_and_drop_unordered_rows() {
+    let mut d = Dict::new();
+    let [s, value, matched] = ["s", "value", "matched"].map(|v| iri(&mut d, v));
+    let [low, zero, nan] = ["-1.5", "-0.0", "NaN"]
+        .map(|v| d.intern_lit(v, "http://www.w3.org/2001/XMLSchema#double", None));
+    let high = int(&mut d, 1);
+    let facts = [low, zero, high, nan, s].map(|v| [s, value, v]);
+    for (op, expected) in [
+        ("=", vec![zero]),
+        ("!=", vec![low, high]),
+        ("<", vec![low]),
+        ("<=", vec![low, zero]),
+        (">", vec![high]),
+        (">=", vec![zero, high]),
+    ] {
+        let src = format!("{P}[?s, ex:matched, ?v] :- [?s, ex:value, ?v], FILTER(?v {op} 0) .");
+        let got = derived(&mut d, &facts, &src);
+        let want = expected.into_iter().map(|v| [s, matched, v]).collect();
+        assert_eq!(got, want, "{op}");
+    }
+}
+
+#[test]
 fn filter_nan_fails_row() {
     let mut d = Dict::new();
     let (a, value) = (iri(&mut d, "a"), iri(&mut d, "value"));
@@ -1076,7 +1099,7 @@ fn non_numeric_value_fails_row() {
     let mut d = Dict::new();
     let (g, value, total) = (iri(&mut d, "g"), iri(&mut d, "value"), iri(&mut d, "total"));
     let (two, text) = (int(&mut d, 2), s(&mut d, "not numeric"));
-    let facts = vec![[g, value, two], [g, value, text]];
+    let facts = vec![[g, value, two], [g, value, text], [g, value, g]];
     let got = derived(
         &mut d,
         &facts,
@@ -2267,4 +2290,97 @@ fn souffle_translation_is_pinned() {
     // A triple under a predicate no atom reads is outside the comparison projection.
     assert!(t.covers([a, edge, b]) && t.covers([a, ty, node]));
     assert!(!t.covers([a, iri(&mut d, "weight"), b]));
+}
+
+#[cfg(feature = "compiled-rules")]
+#[test]
+fn compiled_and_datalog_match_the_substitution_oracle() {
+    use crate::n3::compiled;
+
+    let mut rng = Lcg(0xe5ad_fad3);
+    let (mut blocked, mut permitted) = (false, false);
+    for case in 0..48 {
+        let mut d = Dict::new();
+        let mut facts = random_graph(&mut d, rng.next(100_000), 6, 5 + rng.next(10));
+        let (x, y) = if rng.next(2) == 0 {
+            ("?x", "?y")
+        } else {
+            ("?y", "?x")
+        };
+        let via = if rng.next(2) == 0 { "reach" } else { "edge" };
+        let watched = ["edge", "reach", "open"][rng.next(3) as usize];
+        facts.push([
+            iri(&mut d, "config"),
+            iri(&mut d, "watch"),
+            iri(&mut d, watched),
+        ]);
+
+        // A variable predicate reads every stratum. Keep its rule downstream
+        // of negation, and reuse ?w in two independent negative groups.
+        let dl = format!(
+            "{P}
+            [?x, ex:reach, ?y] :- [{x}, ex:edge, {y}] .
+            [?x, ex:reach, ?z] :- [?x, ex:reach, ?y], [?y, ex:reach, ?z] .
+            [?x, ex:loop, ?x] :- [?x, ex:edge, ?x] .
+            [?x, ex:open, ?y] :- [?x, ex:reach, ?y],
+                NOT {{ [?x, ex:{via}, ?w], [?w, ex:loop, ?w] }},
+                NOT {{ [?y, ex:edge, ?w], [?w, ex:edge, ?x] }} .
+            [?x, ex:seen, ?y] :- [ex:config, ex:watch, ?p], [?x, ?p, ?y] ."
+        );
+        let n3 = format!(
+            "{P}@prefix log: <http://www.w3.org/2000/10/swap/log#> .
+            {{ {x} ex:edge {y} }} => {{ ?x ex:reach ?y }} .
+            {{ ?x ex:reach ?y . ?y ex:reach ?z }} => {{ ?x ex:reach ?z }} .
+            {{ ?x ex:edge ?x }} => {{ ?x ex:loop ?x }} .
+            {{ ?x ex:reach ?y .
+               ?S log:notIncludes {{ ?x ex:{via} ?w . ?w ex:loop ?w }} .
+               ?S log:notIncludes {{ ?y ex:edge ?w . ?w ex:edge ?x }} }}
+                => {{ ?x ex:open ?y }} .
+            {{ ex:config ex:watch ?p . ?x ?p ?y }} => {{ ?x ex:seen ?y }} ."
+        );
+
+        let program = parse_program(&mut d, &dl).unwrap();
+        let strata = stratify(&d, &program).unwrap();
+        let rules = compiled::compile(&n3).unwrap();
+        assert!(strata.n_strata() > 1 && rules.n_strata() > 1);
+        let expected = oracle::eval_naive(&mut d, &facts, &program, &strata);
+        let actual: FxHashSet<_> = eval(&mut d, &facts, &program)
+            .unwrap()
+            .into_iter()
+            .collect();
+        let ids = compiled::eval(&mut d, &facts, &rules).unwrap();
+        assert_eq!(actual, expected, "Datalog case {case}\n{dl}");
+        assert_eq!(
+            ids.into_iter().collect::<FxHashSet<_>>(),
+            expected,
+            "N3 case {case}\n{n3}"
+        );
+        let (reach, open) = (iri(&mut d, "reach"), iri(&mut d, "open"));
+        for &[s, p, o] in &expected {
+            if p == reach {
+                permitted |= expected.contains(&[s, open, o]);
+                blocked |= !expected.contains(&[s, open, o]);
+            }
+        }
+    }
+    assert!(blocked && permitted);
+}
+
+#[test]
+fn aggregate_table_wider_than_a_triple() {
+    let mut d = Dict::new();
+    let [a, b, c, x, y, edge, data, count] =
+        ["a", "b", "c", "x", "y", "edge", "data", "count"].map(|v| iri(&mut d, v));
+    let facts = [[a, edge, b], [b, edge, c], [c, data, x], [c, data, y]];
+    let got = derived(
+        &mut d,
+        &facts,
+        &format!(
+            "{P}[?a, ex:count, ?n] :- [?a, ex:edge, ?b],
+             AGGREGATE([?a, ex:edge, ?b], [?b, ex:edge, ?c], [?c, ex:data, ?v]
+                       ON ?a ?b ?c BIND COUNT(?v) AS ?n),
+             NOT [?c, ex:edge, ?w], FILTER(?n > 1) ."
+        ),
+    );
+    assert_eq!(got, FxHashSet::from_iter([[a, count, int(&mut d, 2)]]));
 }
