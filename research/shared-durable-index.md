@@ -2,8 +2,8 @@
 # A shared durable index for N instances of the Solid/LWS server (sq-54zxy)
 
 > **Status: DESIGN RECORD, partly built.** The first slice (§6.1 to §6.8) is built behind the
-> `log-shipping` feature of `sparq-core` and `sparq-lws-core`, and so is the planned handover
-> (§6.9). Stages 2 and 3 (§7, §8) are not.
+> `log-shipping` feature of `sparq-core` and `sparq-lws-core`, and so are the planned handover
+> (§6.9) and the snapshot download (§6.5). Stages 2 and 3 (§7, §8) are not.
 >
 > Issue: **#3212** · Blocks: phase P2b of **#7187** (list of P2b items in **#7190**) ·
 > Origin: **#1248** item 4 · Related: **#918** (backup, change stream, point-in-time
@@ -383,7 +383,7 @@ report both, so an operator can size the cap to outlast a bootstrap.
 
 ### 6.4 On the wire
 
-Two routes, off unless their own token is configured, with the bearer check of `/admin/snapshot`.
+Three routes, off unless their own token is configured, with the bearer check of `/admin/snapshot`.
 Like that route they take only `POST`, with the parameters in the body, so a resource at either
 path can still be read:
 
@@ -393,6 +393,7 @@ path can still be read:
 | `POST /admin/ship`, timeline `T`, after `S` | `200`: entries from `S + 1`, in the format of §6.3. Waits for a bounded time when there is nothing new, then `204` |
 | The same, `(T, S)` older than what is kept | `410` |
 | The same, `(T, S)` not on this writer's history | `409` |
+| `POST /admin/ship/image`, a snapshot's timestamp and a byte offset | `200`: that snapshot as one stream, from the offset on. `410` when it is not there or the log no longer continues it |
 
 The feed **never returns an entry after the published position**, and reads no byte after its
 offset. An entry is in the file before the commit has finished, and a checkpoint can delay or
@@ -409,13 +410,30 @@ Stage 2 does.
 
 ### 6.5 Replica
 
-**Bootstrap.** Take an online snapshot on the writer and copy its directory to the replica by
-hand. A command verifies the image and saves a fork of it into the replica's data directory. The
-role `root-replica` is the first file written there, as `claim_store` does for `root`, so an
-interrupted copy is never a directory that a writer may open. Start the replica with
-`SOLID_SERVER_REPLICA_OF=<writer URL>`; without that setting it refuses to start. When it gets
-`409` or `410`, or a check fails, it **stops serving, reports not ready with the reason, and keeps
-its directory**. Task 8 adds a download and a bootstrap while the process runs.
+**Bootstrap.** Take an online snapshot on the writer. A replica that starts without an index
+downloads the newest one, or a command takes a copy made by hand. Either verifies the image and
+saves a fork of it into the replica's data directory. The role `root-replica` is the first file
+written there, as `claim_store` does for `root`, so an interrupted copy is never a directory that a
+writer may open. After a download the finished index is renamed into place, so an interrupted
+start begins again. Start the replica with `SOLID_SERVER_REPLICA_OF=<writer URL>`; without that
+setting it refuses to start. When it gets `409`, or a check fails, it **stops serving, reports not
+ready with the reason, and keeps its directory**.
+
+**Download.** The feed token already grants the whole index, so the route needs no other one. It
+only sends published snapshots that the log still continues. It never takes one, because that costs
+the writer a compaction, so an operator has to schedule them. An index can have a directory for
+each resource, and one request per file would be slow, so the image is one stream: names, sizes,
+bytes and a checksum per file, in a fixed order. A published snapshot never changes, so an
+interrupted download goes on at its last byte. The replica accepts only names that stay inside a
+snapshot directory.
+
+**Too far behind (`410`).** The running replica downloads the newest image and puts it in place of
+its content in one actor job, with the crash-safe swap that a compaction uses. The actor, the
+router and every cache go on, as after an entry that changes a lot. Before the swap the core checks
+that the image's history includes the replica's own position. The replica then loses nothing. If
+not, the writer may have lost commits, for example by a restore, and only an operator may discard
+what is left of them. So `409` never starts a download. Rejected: a new directory and a new router
+inside the process, which would have to move open requests, locks and caches for the same result.
 
 **Apply.** For each batch of entries:
 
@@ -586,7 +604,8 @@ ones that have to be equal.
 13. Duplicated, reordered, missing, truncated, bit-flipped and foreign entries. None is
     applied.
 14. A bootstrap stopped at every step. No writer, of this build or an older one, opens what is
-    left.
+    left. A running replica stopped at every step of moving to a newer image reopens with its old
+    state or the new one. An image without the replica's position is refused.
 
 **Reclaim** (`sparq-lws-core`, task 4):
 
@@ -885,7 +904,7 @@ others and may start at any time, but must be merged before task 5.
 | 5 | `sparq-lws-core` | Writer side: the setting, the two routes with their own token, the fingerprint, snapshots marked as images, restore, metrics. Tests 2 and 8 again, over HTTP | 2, 4 |
 | 6 | `sparq-lws-core` | Replica mode on the object backend: bootstrap command, pull loop, strict reads, refusal of writes, fingerprint check, `e1-` refusal, query deadline, `503` for missing bytes and failed reads, start-up checks, deployment guide and `SKILL.md`. Tests 16 to 25 | 3, 4, 5 |
 | 7 | `sparq-core`, `sparq-lws-core`, `sparq-lws-blob-object` | Planned handover (built): snapshot lists in the blob store first, then the route and commands of §6.9 with the tests there | 6 |
-| 8 | `sparq-lws-core` | Snapshot download route, and a bootstrap into a new directory while the process runs | 6 |
+| 8 | `sparq-core`, `sparq-lws-core` | Snapshot download route, a first start from it, and a newer image in place of the index while the process runs (built, §6.5). Tests: a download cut at every byte, changed bytes and names, a snapshot removed in the middle, revoked access, encryption | 6 |
 | 9 | `sparq-lws-core` | Bounded mode and position tokens. Tests: refusal at the limit, a suspended clock, a wall clock that jumps, and a token from before a writer restart, a restore and a bootstrap | 6 |
 | 10 | `sparq-lws-core` | Notifications from applied frames; list the multi-commit LWS operations, then replicas in LWS mode | 6 |
 | 11 | `sparq-lws-blob-object`, `sparq-lws-core` | Conditional put, conditional update and the startup probe, tested against a scripted store and one real compatible server. First use: an owner object that a writer claims at open and reads before each batch of deletes | 4 |

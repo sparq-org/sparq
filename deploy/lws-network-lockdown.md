@@ -46,10 +46,10 @@ private management path with TLS.
 - `/admin/snapshot` and `/admin/drain` have an operator token each and exist only while that
   token is set. Leave the token unset to remove the route. Inject each token from a secret
   manager and never reuse one for another purpose.
-- `/admin/ship` and `/admin/ship/head`, in builds with `log-shipping`, exist only while
-  `SOLID_SERVER_SHIP_TOKEN` is set. They hand a read replica the index: names, metadata,
+- `/admin/ship`, `/admin/ship/head` and `/admin/ship/image`, in builds with `log-shipping`,
+  exist only while `SOLID_SERVER_SHIP_TOKEN` is set. They hand a read replica the index: names, metadata,
   access-control documents, RDF and, with encryption, wrapped data keys, but no stored
-  bodies. Leave the token unset without replicas. With them, allow the route only from the
+  bodies. Leave the token unset without replicas. With them, allow the routes only from the
   replicas over TLS, and protect the token and each replica's data volume like the
   writer's own index.
 - `/admin/handover`, on a writer with the feed, takes the drain token. Whoever holds that

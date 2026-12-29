@@ -222,8 +222,10 @@ across restarts. Each writer open starts a new timeline.
    reports the published history and oldest retained predecessor. Request
    `reader.read_after(replica.shipping_history()?.position(), byte_budget)?`.
    Pass each nonempty batch to `replica.apply_shipped(&bytes)?`. After a durable
-   error reopen and resume at the recovered position. For `ReadError::Gone` or
-   `ReadError::NotOnHistory`, bootstrap again. Protect the feed like the full store.
+   error reopen and resume at the recovered position. For `ReadError::Gone`, call
+   `replica.advance_replica(&newer_image)?`. It replaces the content in place and refuses
+   an image that lacks one of the replica's commits. For `ReadError::NotOnHistory`,
+   bootstrap into another directory. Protect the feed like the full store.
 
 To move the writer, call `writer.hand_over_writer(position)?` once a replica has applied
 that position. `false` means that another commit came first. Afterwards the writer only

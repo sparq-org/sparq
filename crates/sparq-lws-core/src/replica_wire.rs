@@ -1,4 +1,4 @@
-//! A loopback relay with independent switches for the two private routes.
+//! A loopback relay with independent switches for the private routes.
 //! It can hold an answer after the writer has sampled its published head,
 //! or forward the next request to a writer restarted on a different port.
 
@@ -35,6 +35,11 @@ struct Routes {
     http: Client,
     head: watch::Sender<Mode>,
     feed: watch::Sender<Mode>,
+    image: watch::Sender<Mode>,
+    /// After how many bytes the next downloads break off.
+    cuts: Mutex<std::collections::VecDeque<usize>>,
+    /// The body of each download request.
+    downloads: Mutex<Vec<serde_json::Value>>,
     hold: Mutex<Option<Hold>>,
     polls: watch::Sender<usize>,
     heads: watch::Sender<usize>,
@@ -52,6 +57,9 @@ impl Relay {
             http: site.http.clone(),
             head: watch::channel(Mode::Pass).0,
             feed: watch::channel(Mode::Pass).0,
+            image: watch::channel(Mode::Pass).0,
+            cuts: Mutex::default(),
+            downloads: Mutex::default(),
             hold: Mutex::default(),
             polls: watch::channel(0).0,
             heads: watch::channel(0).0,
@@ -73,6 +81,7 @@ impl Relay {
     pub async fn stop(self) {
         self.feed(Mode::Pass);
         self.head(Mode::Pass);
+        self.image(Mode::Pass);
         self.listener.stop().await;
     }
 
@@ -86,6 +95,18 @@ impl Relay {
 
     pub fn head(&self, mode: Mode) {
         self.routes.head.send_replace(mode);
+    }
+
+    pub fn image(&self, mode: Mode) {
+        self.routes.image.send_replace(mode);
+    }
+
+    pub fn cut_downloads(&self, after: &[usize]) {
+        self.routes.cuts.lock().unwrap().extend(after);
+    }
+
+    pub fn downloads(&self) -> Vec<serde_json::Value> {
+        self.routes.downloads.lock().unwrap().clone()
     }
 
     pub fn hold_next_answer(&self) -> Pending {
@@ -148,6 +169,7 @@ impl Routes {
                 self.polls.send_modify(|n| *n += 1);
                 &self.feed
             }
+            IMAGE => &self.image,
             _ => return StatusCode::NOT_FOUND.into_response(),
         };
         let mut control = gate.subscribe();
@@ -163,7 +185,12 @@ impl Routes {
         if let Some(name) = req.headers().get("x-sparq-replica") {
             request = request.header("x-sparq-replica", name.clone());
         }
-        let request = request.body(to_bytes(req.into_body(), 4096).await.unwrap());
+        let ask = to_bytes(req.into_body(), 4096).await.unwrap();
+        if path == IMAGE {
+            let ask = serde_json::from_slice(&ask).unwrap();
+            self.downloads.lock().unwrap().push(ask);
+        }
+        let request = request.body(ask);
         let Ok(reply) = request.send().await else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
@@ -187,8 +214,27 @@ impl Routes {
         // A feed long poll may have started before the pause.
         match *control.wait_for(|v| *v != Mode::Pause).await.unwrap() {
             Mode::Error(code) => return code.into_response(),
+            // The end of a snapshot stream is its number of entries, the start its format.
+            Mode::Corrupt if path == IMAGE => {
+                let middle = bytes.len() / 2;
+                bytes[middle] ^= 1;
+            }
             Mode::Corrupt if !bytes.is_empty() => bytes[0] ^= 1,
             _ => {}
+        }
+        if path == IMAGE {
+            if let Some(cut) = self.cuts.lock().unwrap().pop_front() {
+                bytes.truncate(cut);
+                // Let the first part leave before the connection breaks.
+                let parts = futures_util::stream::unfold(Some(bytes), |part| async move {
+                    if let Some(bytes) = part {
+                        return Some((Ok(Bytes::from(bytes)), None));
+                    }
+                    sleep(Duration::from_millis(50)).await;
+                    Some((Err(io::Error::other("cut off")), None))
+                });
+                return result.body(axum::body::Body::from_stream(parts)).unwrap();
+            }
         }
         result.body(axum::body::Body::from(bytes)).unwrap()
     }

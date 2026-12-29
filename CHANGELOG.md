@@ -19,6 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Drain::ready` now takes a closure that can run again after a pause.
 - **sparq-core (`log-shipping`):** `Graph::hand_over_writer` and `Graph::promote_replica` pass
   the writer role on at an exact position.
+- **sparq-lws-core (`log-shipping`):** a replica loads the writer's newest snapshot by itself,
+  over the new private route `POST /admin/ship/image`: at its first start, when its data
+  directory has no index, and while it runs, when it is too far behind for the retained journal
+  (before, it stopped and needed a new directory). An interrupted download goes on where it
+  stopped. Schedule snapshots on the writer. For Rust hosts: `ReplicaAccess::advance` and
+  `EmbeddedSparqClient::shipping_image`.
+- **sparq-core (`log-shipping`):** `Graph::advance_replica` moves an open replica to a newer
+  image of its writer.
 - **OWL 2 EL, QL and RL membership** on the full structural model in `sparq-reason-dl`.
   `owl2dl::check_profiles` combines the OWL 2 DL report with the profile grammars and
   EL property chain restrictions. It reports violations with source triple indices,

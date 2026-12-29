@@ -219,6 +219,8 @@ fn revocation_is_immediate_on_every_replica_including_warm_acl_caches() {
     });
 }
 
+#[path = "download_tests.rs"]
+mod download;
 #[path = "handover_tests.rs"]
 mod handover;
 #[path = "replica_wire.rs"]
@@ -254,6 +256,17 @@ async fn stopped(site: &Site, server: &Server, reason: &str) {
     .unwrap_or_else(|_| panic!("readiness never reported {reason}"));
     assert_eq!(body(site.live(server, "/livez").await).await, "live\n");
     refused(site.read(server, "/item").await).await;
+}
+
+/// Wait until `replica` serves again. Its index moves a moment before it says so.
+async fn ready(site: &Site, replica: &Server) {
+    timeout(Duration::from_secs(10), async {
+        while site.live(replica, "/readyz").await.status() != StatusCode::OK {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the replica never became ready");
 }
 
 #[test]
@@ -507,7 +520,7 @@ fn stalls_refuse_before_auth_and_the_writer_and_replica_share_proof_marks() {
 }
 
 #[test]
-fn lost_retention_and_invalid_batches_stop_without_discarding_the_directory() {
+fn lost_retention_waits_and_invalid_batches_stop_without_discarding_the_directory() {
     run(async {
         let site = Site::new();
         let cfg = site.config(
@@ -529,7 +542,8 @@ fn lost_retention_and_invalid_batches_stop_without_discarding_the_directory() {
             StatusCode::GONE
         );
         let (dir, replica) = site.follow(&image, &writer.listener.url, 800).await;
-        stopped(&site, &replica, "410").await;
+        // Its first snapshot is the only one there.
+        stopped(&site, &replica, "waiting for a snapshot").await;
         replica.stop().await;
         assert_eq!(role(&dir.0.join("index")), "root-replica");
         let graph = Graph::open_replica(&dir.0.join("index")).unwrap();

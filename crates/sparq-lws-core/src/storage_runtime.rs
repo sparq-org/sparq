@@ -654,7 +654,7 @@ impl StorageConfig {
             // The feed only reads the log, and replicas need it while changes are refused. Its
             // `POST` would count as a change behind the drain.
             let app = native.behind(drain);
-            let app = self.with_shipping_routes(app, &index, _base_url, followers.clone())?;
+            let app = self.with_shipping_routes(app, &index, _base_url, followers.clone(), drain.clone())?;
             Ok(self.with_handover_route(app, index, followers, drain.clone()))
         }
         #[cfg(not(feature = "log-shipping"))]

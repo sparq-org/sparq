@@ -5,6 +5,7 @@ use super::super::{
     ENV_REPLICA_OF, ENV_REPLICA_WAIT,
 };
 use super::positive;
+use sparq_core::shipping::Position;
 use sparq_lws_core::store::EmbeddedSparqClient;
 use std::{fs, io, path::Path, sync::Arc, time::Duration};
 use url::{Host, Url};
@@ -138,18 +139,7 @@ impl StorageConfig {
         }
         let encrypted = self.encryption_enabled();
         let url = self.blob_url.as_deref();
-        let marker = format(image, encrypted, url)?;
-        let (graph, keys) = EmbeddedSparqClient::open_shipping_image(image)?;
-        let position = graph.shipping_history()?.position();
-        let blobs = self.native_blobs(None)?;
-        super::super::snapshot_objects::verify(&blobs, keys).await?;
-        if encrypted {
-            // Check the KEK against an isolated copy without retiring any
-            // writer keys or upgrading the replica's format.
-            let index = EmbeddedSparqClient::over(graph.try_fork()?).map_err(io::Error::other)?;
-            self.encrypt(Arc::new(index), blobs).await?;
-        }
-        drop(graph);
+        let (marker, position) = self.check_image(image).await?;
         sparq_lws_core::store::embedded::owner_only_dirs()
             .recursive(true)
             .create(data)?;
@@ -168,5 +158,24 @@ impl StorageConfig {
             return Err(invalid("replica format was replaced during bootstrap"));
         }
         Ok(())
+    }
+
+    /// Check all that a new replica needs from the snapshot in `image`: its format, that it is
+    /// complete, each body in the object store and the keys. Returns its format and position.
+    pub(super) async fn check_image(&self, image: &Path) -> io::Result<(Vec<u8>, Position)> {
+        let encrypted = self.encryption_enabled();
+        let url = self.blob_url.as_deref();
+        let marker = format(image, encrypted, url)?;
+        let (graph, keys) = EmbeddedSparqClient::open_shipping_image(image)?;
+        let position = graph.shipping_history()?.position();
+        let blobs = self.native_blobs(None)?;
+        super::super::snapshot_objects::verify(&blobs, keys).await?;
+        if encrypted {
+            // Check the KEK against an isolated copy without retiring any
+            // writer keys or upgrading the replica's format.
+            let index = EmbeddedSparqClient::over(graph.try_fork()?).map_err(io::Error::other)?;
+            self.encrypt(Arc::new(index), blobs).await?;
+        }
+        Ok((marker, position))
     }
 }

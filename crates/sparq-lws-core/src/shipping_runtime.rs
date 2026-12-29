@@ -2,8 +2,8 @@
 //! All settings used on the request path are captured before binding the listener.
 
 use super::{
-    invalid, validate_format, StorageConfig, ENV_BLOB_URL, ENV_RECLAIM_DELAY, ENV_REPLICA_CA_FILE,
-    ENV_REPLICA_NAME, ENV_REPLICA_OF, ENV_REPLICA_WAIT, ENV_SHIP_MAX_BYTES, ENV_SHIP_TOKEN,
+    invalid, StorageConfig, ENV_BLOB_URL, ENV_RECLAIM_DELAY, ENV_REPLICA_CA_FILE, ENV_REPLICA_NAME,
+    ENV_REPLICA_OF, ENV_REPLICA_WAIT, ENV_SHIP_MAX_BYTES, ENV_SHIP_TOKEN,
 };
 use axum::Router;
 use sha2::{Digest, Sha256};
@@ -21,8 +21,12 @@ use std::{
 mod client;
 #[path = "replica_config.rs"]
 pub(super) mod config;
+#[path = "replica_download.rs"]
+mod download;
 #[path = "handover_routes.rs"]
 pub(super) mod handover;
+#[path = "image_stream.rs"]
+mod image;
 #[path = "handover_runtime.rs"]
 mod offline;
 #[path = "replica_runtime.rs"]
@@ -168,21 +172,22 @@ impl StorageConfig {
         self.shipping.as_ref().map_or(Duration::ZERO, |s| s.delay)
     }
 
-    // Hash the validated format fields in a fixed order. Credentials and the
-    // origin used to reach the private feed are deliberately excluded.
     pub(super) fn fingerprint(&self, base_url: &str) -> io::Result<String> {
         let data = self
             .data_dir
             .as_ref()
             .ok_or_else(|| invalid("shipping needs a data directory"))?;
-        let format = std::fs::read(data.join("format.json"))?;
-        let major = validate_format(&format, self.encryption_enabled(), self.blob_url.as_deref())?;
-        if (major == 2) != self.encryption_enabled() {
-            return Err(invalid("encryption setting differs from format.json"));
-        }
+        config::format(data, self.encryption_enabled(), self.blob_url.as_deref())?;
+        self.configured_fingerprint(base_url)
+    }
+
+    // Hash the format fields in a fixed order. Credentials and the
+    // origin used to reach the private feed are deliberately excluded.
+    fn configured_fingerprint(&self, base_url: &str) -> io::Result<String> {
         let pod = self.crypt.as_ref().and_then(|crypt| crypt.pod.as_deref());
         // validate_format fixes schema and index at 1, and binds the blob
         // major to either plaintext (1) or envelope-v1 (2).
+        let major = if self.encryption_enabled() { 2 } else { 1 };
         let fields = (
             1,
             1,
@@ -208,6 +213,7 @@ impl StorageConfig {
         client: &EmbeddedSparqClient,
         base_url: &str,
         followers: Arc<wire::Followers>,
+        drain: Drain,
     ) -> io::Result<Router> {
         let Some(settings) = &self.shipping else {
             return Ok(app);
@@ -224,6 +230,7 @@ impl StorageConfig {
             replay_id: settings.replay_id.get().cloned(),
             delay: settings.delay,
             max_bytes: settings.log.max_bytes,
+            drain,
         };
         Ok(writer.routes(app))
     }

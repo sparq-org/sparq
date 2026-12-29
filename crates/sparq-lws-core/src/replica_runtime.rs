@@ -3,6 +3,7 @@
 
 use super::{
     client::{Failure, Writer},
+    download::Refresh,
     invalid, StorageConfig, ENV_REPLICA_WAIT,
 };
 use axum::{
@@ -36,6 +37,10 @@ const MAX_POSITION_WAITERS: usize = 1024;
 // Probes do not compete with clients for a place.
 const MAX_PROBE_WAITERS: usize = 16;
 const RETRY: Duration = Duration::from_millis(100);
+const TOO_OLD: &str = "too far behind for the writer's log (410)";
+/// Before another download when the last one was too old before the log could continue it.
+const REFRESH_AGAIN: Duration = Duration::from_secs(5);
+const REFRESH_LONGEST: Duration = Duration::from_secs(300);
 
 #[derive(Clone)]
 struct Gate {
@@ -74,6 +79,14 @@ impl StorageConfig {
             history: history.clone(),
             feed_timed_out: false,
         }));
+        let refresh = Refresh {
+            data: self
+                .data_dir
+                .clone()
+                .ok_or_else(|| invalid("missing replica data directory"))?,
+            encrypted: self.encryption_enabled(),
+            blob_url: self.blob_url.clone(),
+        };
         let (calls, requests) = mpsc::channel(MAX_POSITION_WAITERS);
         let gate = Gate {
             cors: native.cors.clone(),
@@ -91,7 +104,7 @@ impl StorageConfig {
                 () = drain.draining() => "replica draining",
                 () = progress.closed() => return,
                 reason = heads(&writer, requests) => reason,
-                reason = pull(&writer, &index, &access, history, &progress) => reason,
+                reason = pull(&writer, &index, &access, &refresh, history, &progress) => reason,
             };
             eprintln!("replica: {reason}");
             let _ = progress.send_replace(Err(reason));
@@ -119,7 +132,7 @@ async fn heads(writer: &Writer, mut requests: mpsc::Receiver<Answer>) -> &'stati
         }
         let answer = match writer.head().await {
             Ok(position) => Some(position),
-            Err(Failure::Retry | Failure::Timeout) => None,
+            Err(Failure::Retry | Failure::Timeout | Failure::Gone) => None,
             Err(Failure::Stop(reason)) => return reason,
         };
         for send in group {
@@ -133,6 +146,7 @@ async fn pull(
     writer: &Writer,
     index: &EmbeddedSparqClient,
     access: &ReplicaAccess,
+    refresh: &Refresh,
     mut history: History,
     progress: &watch::Sender<Status>,
 ) -> &'static str {
@@ -141,14 +155,19 @@ async fn pull(
     loop {
         match writer.head().await {
             Ok(_) => break,
-            Err(Failure::Retry | Failure::Timeout) => sleep(RETRY).await,
+            Err(Failure::Retry | Failure::Timeout | Failure::Gone) => sleep(RETRY).await,
             Err(Failure::Stop(reason)) => return reason,
         }
     }
+    let mut again = Duration::ZERO;
     loop {
         match writer.pull(history.position()).await {
-            Ok(None) => set_feed_timeout(progress, false),
+            Ok(None) => {
+                again = Duration::ZERO;
+                set_feed_timeout(progress, false);
+            }
             Ok(Some(batch)) => {
+                again = Duration::ZERO;
                 history = match access.apply(index, batch).await {
                     Ok(applied) => applied,
                     Err(error) => {
@@ -166,6 +185,26 @@ async fn pull(
                 sleep(RETRY).await;
             }
             Err(Failure::Retry) => sleep(RETRY).await,
+            // Too far behind for the log. The writer's history still includes this position,
+            // or it would have answered 409, so nothing is lost with the old content.
+            Err(Failure::Gone) => {
+                let _ = progress.send_replace(Err(TOO_OLD));
+                sleep(again).await;
+                again = (again * 2).clamp(REFRESH_AGAIN, REFRESH_LONGEST);
+                history = match refresh
+                    .run(writer, index, access, |state| {
+                        let _ = progress.send_replace(Err(state));
+                    })
+                    .await
+                {
+                    Ok(history) => history,
+                    Err(reason) => return reason,
+                };
+                let _ = progress.send_replace(Ok(Progress {
+                    history: history.clone(),
+                    feed_timed_out: false,
+                }));
+            }
             Err(Failure::Stop(reason)) => return reason,
         }
     }
@@ -208,10 +247,13 @@ fn permitted(request: &Request) -> bool {
         LIVEZ_PATH | READYZ_PATH => matches!(*method, Method::GET | Method::HEAD),
         "/" | "/{*path}" => {
             let path = request.uri().path();
-            // Operator middleware can also run on a wildcard. The two
+            // Operator middleware can also run on a wildcard. The three
             // shipping URLs still name ordinary Solid resources on GET.
             read && (!path.starts_with("/admin/")
-                || matches!(path, super::wire::HEAD | super::wire::FEED))
+                || matches!(
+                    path,
+                    super::wire::HEAD | super::wire::FEED | super::wire::IMAGE
+                ))
         }
         "/.versions/"
         | "/.versions/{*member}"
@@ -253,7 +295,12 @@ impl Gate {
         if !permitted(&request) {
             return self.refusal(&request, StatusCode::MISDIRECTED_REQUEST.into_response());
         }
-        if path != LIVEZ_PATH && !matches!(timeout(self.wait, self.strict(path == READYZ_PATH)).await, Ok(Ok(()))) {
+        if path != LIVEZ_PATH
+            && !matches!(
+                timeout(self.wait, self.strict(path == READYZ_PATH)).await,
+                Ok(Ok(()))
+            )
+        {
             let reason = if path == READYZ_PATH {
                 match &*self.applied.borrow() {
                     Err(reason) => *reason,

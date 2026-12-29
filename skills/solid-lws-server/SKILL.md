@@ -267,21 +267,23 @@ and each replica its own data directory. Share the object store, Redis replay
 database, public base URL, encryption and authentication settings. Use
 ordinary DPoP on replicas. They refuse startup with DPoP-SK enabled.
 Route all of `/admin/` to the writer.
-`SOLID_SERVER_SHIP_TOKEN` enables `POST /admin/ship/head` and `POST /admin/ship`
-on the writer. Use at least 32 random printable ASCII characters without
+`SOLID_SERVER_SHIP_TOKEN` enables `POST /admin/ship/head`, `POST /admin/ship`
+and `POST /admin/ship/image` on the writer. Use at least 32 random printable ASCII characters without
 spaces, distinct from the snapshot and drain credentials. Set retention with
 `SOLID_SERVER_SHIP_MAX_BYTES` and `SOLID_SERVER_RECLAIM_DELAY_SECS`.
 
 On each replica set the same feed token and `SOLID_SERVER_REPLICA_OF` to the
 private writer origin. For a private certificate authority, point
 `SOLID_SERVER_REPLICA_CA_FILE` at its PEM bundle on the replica.
-Run `sparq-lws-core bootstrap-replica <copied-snapshot>`
-once, then start the binary normally. The writer's reclaim delay must exceed
+Take a snapshot on the writer and start the replica with an empty data
+directory: it loads that snapshot over the private route. To copy it by hand
+instead, run `sparq-lws-core bootstrap-replica <copied-snapshot>` once. The writer's reclaim delay must exceed
 `SOLID_SERVER_REPLICA_WAIT_MS` plus the query deadline. Check `/readyz` before
 routing reads. Every read checks a fresh writer head before authentication.
 Replicas refuse mutations and notification channels with 421. A full
-position wait queue, stalled read or unavailable object gets 503. Feed 409
-or 410 means the replica needs a fresh image. This gives read-your-writes
+position wait queue, stalled read or unavailable object gets 503. A replica
+that is too far behind loads the newest snapshot by itself. Feed 409 means that it
+has commits the writer lacks: it stops and needs an empty directory. This gives read-your-writes
 and immediate indexed WAC revocation on a continuous history. It provides
 no offline reads or failover. To move the writer to another host, name each
 replica with `SOLID_SERVER_REPLICA_NAME`, send `POST /admin/handover` with the drain

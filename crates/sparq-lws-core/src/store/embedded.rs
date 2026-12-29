@@ -222,6 +222,14 @@ impl ActorGraph {
             self.version_members.remove(member);
         }
     }
+
+    /// Derive again what is kept beside the graph, after its whole content was replaced.
+    #[cfg(feature = "log-shipping")]
+    fn refresh_all(&mut self) {
+        self.version_members = version_names(&self.graph);
+        self.repeated = repeated_names(&self.graph);
+        self.blob_references = Default::default();
+    }
 }
 
 impl std::ops::Deref for ActorGraph {
@@ -403,6 +411,17 @@ fn version_names(graph: &Graph) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
+/// The names with several slots.
+fn repeated_names(graph: &Graph) -> std::collections::HashSet<oxrdf::Term> {
+    graph
+        .named()
+        .iter()
+        .enumerate()
+        .filter(|(i, (name, _))| graph.named_graph_index(name) != Some(*i))
+        .map(|(_, (name, _))| name.clone())
+        .collect()
+}
+
 /// The actor thread's body: run jobs one at a time until the channel closes.
 ///
 /// A panicking job POISONS the actor — it is caught (so the panic never unwinds out of the thread
@@ -418,13 +437,7 @@ fn version_names(graph: &Graph) -> std::collections::BTreeSet<String> {
 fn actor_loop(graph: Graph, mut rx: mpsc::UnboundedReceiver<Job>, lifecycle: &super::Lifecycle) {
     let mut graph = ActorGraph {
         version_members: version_names(&graph),
-        repeated: graph
-            .named()
-            .iter()
-            .enumerate()
-            .filter(|(i, (name, _))| graph.named_graph_index(name) != Some(*i))
-            .map(|(_, (name, _))| name.clone())
-            .collect(),
+        repeated: repeated_names(&graph),
         graph,
         blob_references: Default::default(),
         stopped: false,

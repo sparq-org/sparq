@@ -99,6 +99,51 @@ impl ReplicaAccess {
         index: &EmbeddedSparqClient,
         entries: Vec<u8>,
     ) -> Result<History, SparqError> {
+        self.change(index, move |graph| {
+            graph
+                .apply_shipped(&entries)
+                .map_err(|e| engine_err("apply shipped", e.to_string()))?;
+            // apply_shipped keeps the decoded operations private. WTX2
+            // encodes an IRI slot as tag 0, a u32 length and the raw
+            // name, even for DROP. Check the tag too so a version IRI
+            // in ordinary text does not trigger a rebuild.
+            let prefix = crate::store::history::VERSIONS.as_bytes();
+            if entries
+                .windows(5 + prefix.len())
+                .any(|slot| slot[0] == 0 && &slot[5..] == prefix)
+            {
+                graph.version_members = super::version_names(graph);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Continue from the index of a newer snapshot of the writer, in place. `image` is its
+    /// directory, checked before with [`EmbeddedSparqClient::open_shipping_image`]. It is kept
+    /// until the change has ended, also when the caller goes away.
+    ///
+    /// Refused, without a change, when this replica has commits that the snapshot lacks.
+    pub async fn advance(
+        &self,
+        index: &EmbeddedSparqClient,
+        image: impl AsRef<Path> + Send + 'static,
+    ) -> Result<History, SparqError> {
+        self.change(index, move |graph| {
+            graph
+                .advance_replica(&image.as_ref().join("index"))
+                .map_err(|e| engine_err("newer snapshot", e.to_string()))?;
+            graph.refresh_all();
+            Ok(())
+        })
+        .await
+    }
+
+    async fn change(
+        &self,
+        index: &EmbeddedSparqClient,
+        job: impl FnOnce(&mut super::ActorGraph) -> Result<(), SparqError> + Send + 'static,
+    ) -> Result<History, SparqError> {
         if !Arc::ptr_eq(&self.lifecycle, &index.lifecycle) {
             return Err(SparqError::Backend(
                 "replica gate belongs to another store".into(),
@@ -118,20 +163,7 @@ impl ReplicaAccess {
             actor
                 .call_barrier(move |graph| {
                     refuse_frozen(graph)?;
-                    graph
-                        .apply_shipped(&entries)
-                        .map_err(|e| engine_err("apply shipped", e.to_string()))?;
-                    // apply_shipped keeps the decoded operations private. WTX2
-                    // encodes an IRI slot as tag 0, a u32 length and the raw
-                    // name, even for DROP. Check the tag too so a version IRI
-                    // in ordinary text does not trigger a rebuild.
-                    let prefix = crate::store::history::VERSIONS.as_bytes();
-                    if entries
-                        .windows(5 + prefix.len())
-                        .any(|slot| slot[0] == 0 && &slot[5..] == prefix)
-                    {
-                        graph.version_members = super::version_names(graph);
-                    }
+                    job(graph)?;
                     graph
                         .shipping_history()
                         .map_err(|e| engine_err("applied history", e.to_string()))
@@ -139,7 +171,7 @@ impl ReplicaAccess {
                 .await
         })
         .await
-        .map_err(|e| engine_err("replica apply task", e.to_string()))?
+        .map_err(|e| engine_err("replica change task", e.to_string()))?
     }
 }
 

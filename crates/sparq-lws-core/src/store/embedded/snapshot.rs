@@ -82,6 +82,27 @@ impl EmbeddedSparqClient {
             .clone()
     }
 
+    #[cfg(feature = "log-shipping")]
+    /// Directory and position of the retained shipping snapshot `timestamp`, or `None` when
+    /// there is none. Reads its files, so call it where blocking is allowed.
+    pub fn shipping_image(
+        &self,
+        timestamp: &str,
+    ) -> io::Result<Option<(PathBuf, sparq_core::shipping::Position)>> {
+        let Some(snapshots) = self.lifecycle.snapshots.as_ref() else {
+            return Ok(None);
+        };
+        if !self::timestamp(timestamp) {
+            return Ok(None);
+        }
+        let dir = snapshots.root().join(timestamp);
+        match fs::read_to_string(dir.join("position")) {
+            Ok(position) => Ok(Some((dir, position.parse()?))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Open the native `index/` and load all retained snapshot pins under its
     /// writer lock. Call after validating the data directory's format marker.
     pub fn open_data_dir(data: &Path) -> io::Result<Self> {

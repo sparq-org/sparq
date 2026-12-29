@@ -21,7 +21,7 @@ metadata and, with encryption, wrapped data keys.
 
 | Writer variable | Default | Effect |
 | --- | --- | --- |
-| `SOLID_SERVER_SHIP_TOKEN` | unset | Use a random bearer token of at least 32 printable ASCII characters without spaces, distinct from the snapshot and drain tokens. It enables both routes and grants access to the whole index. |
+| `SOLID_SERVER_SHIP_TOKEN` | unset | Use a random bearer token of at least 32 printable ASCII characters without spaces, distinct from the snapshot and drain tokens. It enables the three routes below and grants access to the whole index. |
 | `SOLID_SERVER_SHIP_MAX_BYTES` | 1073741824 | Positive size cap in bytes for the retained journal. Old closed segments are removed first. The active segment can exceed the cap for one large frame. |
 | `SOLID_SERVER_RECLAIM_DELAY_SECS` | 60 with shipping, zero otherwise | Positive seconds from a committed reclaim marker until deletion can start. Snapshot pins still protect bytes. |
 | `SOLID_SERVER_SNAPSHOT_TOKEN` | unset | Separate credential to take [online snapshots](native-storage.md#online-snapshots). |
@@ -34,9 +34,9 @@ fingerprint. A binary built without `log-shipping` rejects shipping settings.
 ### Private POST routes
 
 Send `Authorization: Bearer <feed token>`. Other methods still address Solid
-resources at these paths. A bad credential gets `401`. Both routes keep
-answering while the writer drains or [hands over](#move-the-writer-to-a-replica),
-until its listener closes.
+resources at these paths. A bad credential gets `401`. The routes keep
+answering while the writer [hands over](#move-the-writer-to-a-replica). The first
+two also do so in a drain, until its listener closes.
 
 - `POST /admin/ship/head` needs no body. It reads memory only and returns JSON.
   `position` is the published position as 32 lowercase hexadecimal timeline
@@ -56,6 +56,16 @@ until its listener closes.
   A cursor ahead of the writer or outside its history gives `409`. An
   expired cursor gives `410`. A storage failure gives `503`. A replica with a
   name sends it as `x-sparq-replica`. A malformed name gives `400`.
+- `POST /admin/ship/image` takes JSON such as
+  `{"timestamp":"1798761600000000000","offset":0}`. A `200` contains the
+  [online snapshot](native-storage.md#online-snapshots) of that time as one
+  binary stream with a checksum for each file, from that byte on. Its
+  `Content-Length` says how much follows, so an interrupted download can go on
+  where it stopped. `410` means that this snapshot is not there or that the feed
+  no longer reaches back to it. An offset beyond the end gives `400`. Two
+  downloads run at once. Another one gets `429`. A client that takes nothing for a
+  minute loses its place, and a drain ends all downloads. The route never takes a
+  snapshot.
 
 ### Writer restarts and restore
 
@@ -121,9 +131,9 @@ network and use TLS. Never route the feed back through a pool of replicas.
 
 | Replica variable | Default | Effect |
 | --- | --- | --- |
-| `SOLID_SERVER_DATA_DIR` | unset | Required local directory for this replica only. Use a new or empty directory at bootstrap. |
+| `SOLID_SERVER_DATA_DIR` | unset | Required local directory for this replica only. A new or empty one is filled from the writer at the first start. |
 | `SOLID_SERVER_REPLICA_OF` | unset | Writer HTTPS origin with no path, credentials, query or fragment. HTTP is accepted only for a literal loopback IP. The client follows no redirects. |
-| `SOLID_SERVER_SHIP_TOKEN` | unset | Same private token as the writer. Set it for bootstrap and for serving. |
+| `SOLID_SERVER_SHIP_TOKEN` | unset | Same private token as the writer. |
 | `SOLID_SERVER_REPLICA_NAME` | unset | Name of this replica: 1 to 64 ASCII letters, digits, `-`, `_` and `.`. A [handover](#move-the-writer-to-a-replica) waits for replicas by name, so give each its own. Requires `SOLID_SERVER_REPLICA_OF`. |
 | `SOLID_SERVER_REPLICA_CA_FILE` | unset | Path to a PEM certificate bundle for a private authority. Only the writer client trusts these certificates in addition to the bundled public roots. An unreadable, empty or invalid bundle prevents startup. TLS certificate and hostname checks stay on. |
 | `SOLID_SERVER_REPLICA_WAIT_MS` | 5000 | Positive total wait in milliseconds for a fresh head and catch-up, including repeated calls. |
@@ -137,9 +147,9 @@ the replica unready. The delay lets queries finish reading an older view
 while the writer replaces its objects. A missing object still fails the
 read. Keep any independent object expiry policy away from these keys.
 
-If you enable encryption, bootstrap each replica from an encrypted image
-with the matching key provider. A previous plaintext replica stops on the
-changed fingerprint. Even if an encrypted key reaches the resource reader,
+If you enable encryption, start each replica in a new directory with the
+matching key provider, from a snapshot taken since. A previous plaintext
+replica stops on the changed fingerprint. Even if an encrypted key reaches the resource reader,
 it refuses both `e1-` and `$pool$e1-` keys without a decoder.
 
 Leave writer settings for snapshots, admin drain, retention and reclaim
@@ -150,9 +160,9 @@ LWS mode and an attached ODRL gate are refused.
 
 1. Start the writer with the shared settings and both distinct operator
    tokens. Take an online snapshot with `POST /admin/snapshot` and the
-   snapshot bearer token. Keep it pinned. Copy the complete
-   `<data>/snapshots/<timestamp>/` directory to a private location on the
-   replica host. Protect this copy like the writer's index. The bodies
+   snapshot bearer token. Keep it, and repeat this from time to time: a
+   replica can start only from a snapshot that the retained journal still
+   continues. The head route reports such a one as `resumable`. The bodies
    stay in the shared store.
 2. On the replica host, load the shared settings and the feed secret. For
    example, with the installed binary on the path, run
@@ -160,23 +170,32 @@ LWS mode and an attached ODRL gate are refused.
    ```sh
    export SOLID_SERVER_DATA_DIR=/srv/solid/replica-1
    export SOLID_SERVER_REPLICA_OF=https://writer.internal.example
-   sparq-lws-core bootstrap-replica /srv/import/copied-snapshot
    sparq-lws-core
    ```
 
-   Bootstrap checks the copied index, position, format, blob manifest,
+   If the data directory has no index yet, the replica first loads the
+   writer's newest snapshot. It waits while the writer does not answer or
+   has no suitable snapshot, and says so in its log. An interrupted
+   download goes on where it stopped, and an interrupted start begins again.
+   The replica then checks the index, position, format, blob manifest,
    object presence and configured key provider. Like restore, it checks up to
    64 objects at once and stops on the first missing object or error.
-   On Unix, bootstrap creates the data directory and `index/` with mode
+   **The port opens only after all this**, so give a startup probe enough
+   time. A directory that holds data of a writer is refused.
+   On Unix, the server creates the data directory and `index/` with mode
    `0700`. An existing empty data directory keeps its mode. Startup warns
    if other users have access. Compaction preserves the index permissions.
-   Bootstrap installs the `root-replica` role before copying graph data.
-   It does not contact the writer. A partial installation cannot open as
-   a writer. Retry into another empty directory. A completed replica can
-   restart in place using its original settings. It refuses writer mode,
-   `restore-snapshot` and `forget-snapshot`.
+   A replica restarts in place with its original settings. It refuses
+   writer mode, `restore-snapshot` and `forget-snapshot`.
    On graceful shutdown it folds the local journal into the index without
    changing the applied position. On restart it pulls from that position.
+
+   To carry the snapshot over yourself, for example with a slow connection,
+   copy the complete `<data>/snapshots/<timestamp>/` directory to a private
+   place on the replica host and protect it like the writer's index. Then run
+   `sparq-lws-core bootstrap-replica <that directory>` before the first start.
+   It makes the same checks and does not contact the writer. If it is
+   interrupted, begin again with another empty directory.
 3. Check `GET /readyz` before adding this host to the proxy. Repeat for
    each replica. Route resource GET, HEAD and OPTIONS and read-only
    `/sparql` queries to ready hosts. POST queries use
@@ -214,11 +233,19 @@ per read. A transfer can continue while data arrives. If a feed timeout
 prevents catch-up, `/readyz` reports `writer feed timed out` while the
 replica retries.
 
+A replica that was away for so long that the writer's journal no longer
+reaches back to it loads the newest snapshot while it runs, and puts it in
+place of its index in one step. Until then it refuses reads, and `/readyz` says
+what it is doing. It keeps its old index until the new one is complete, so leave
+free space for two more copies of the index. It never does this when it holds
+commits that the writer does not have, because the writer may have lost them.
+
 | Observation | Action |
 | --- | --- |
 | `421 Misdirected Request` | A write, subscription, channel or unsupported route reached a replica. Fix proxy routing. The replica refused it before reading the body or authenticating. |
 | `503` with `Retry-After` | A fresh position could not be confirmed in time, or a required body, ACL or insert could not be read. Wait and retry. A position refusal consumes no proof. After authentication the client needs a fresh DPoP proof. A replay-store failure also refuses authentication. |
-| `/livez` works but `/readyz` returns `503` | Inspect the readiness body. Temporary transport problems are retried. A feed `409` or `410`, rejected token, invalid frame or failed configuration check stops replication and leaves the directory intact. Remove the host from service. Correct settings before restarting. For lost history or a changed encryption format, bootstrap a fresh writer image in another directory. |
+| `/livez` works but `/readyz` returns `503` | Inspect the readiness body. Temporary transport problems are retried. A feed `409`, rejected token, invalid frame or snapshot, or failed configuration check stops replication and leaves the directory intact. Remove the host from service. Correct settings before restarting. For lost history or a changed encryption format, start again with an empty directory. |
+| `/readyz` reports `waiting for a snapshot that the writer's log continues` | Take a snapshot on the writer. |
 
 The same `SOLID_SERVER_CORS_ORIGINS` policy applies to the replica's
 `421` and `503` replies. Browser clients from allowed origins can see the
@@ -292,7 +319,7 @@ instead, but only when no promoted directory has started yet.
 
 | Setting in the request | Default | Effect |
 | --- | --- | --- |
-| `wait_for` | required | Names of the replicas to wait for. Any other replica may need a new image from the new writer. |
+| `wait_for` | required | Names of the replicas to wait for. Any other replica may need a snapshot of the new writer, and waits until there is one. |
 | `time_limit_secs` | 60 | How long changes may be refused, from 1 to 3600. |
 | `without_missing` | `false` | At the time limit, go on without the missing replicas if at least one of those named is there. |
 
@@ -329,7 +356,9 @@ the image and returns its keys. Check those objects before installation.
 Open an installed directory with `EmbeddedSparqClient::open_replica` and read
 `replica_history()`. Pass the serving `LdpState` to `ReplicaAccess::for_server`.
 Use the resulting handle's `query_deadline()` when checking the reclaim delay.
-`ReplicaAccess::apply` takes the same change gate as a local mutation.
+`ReplicaAccess::apply` takes the same change gate as a local mutation, and so
+does `ReplicaAccess::advance`, which continues from a newer image in place.
+On the writer, `EmbeddedSparqClient::shipping_image` finds a snapshot's directory.
 `Lifecycle::is_replica` identifies this role. `Drain::draining()` lets
 background workers stop at handoff. Expose `ServerError::BytesUnavailable`
 as a retryable refusal. Use `ldp::cors::decorate_common` for refusals outside

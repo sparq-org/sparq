@@ -202,7 +202,8 @@ async fn serving_replicas_follow_the_writer_to_another_host_and_back() {
     let (b, c) = (host(&a), host(&a));
     let mut on_a = a.boot_with(&WRITER).await;
     a.put("/item.txt", "0".into(), "text/plain").await;
-    bootstrap(&a, &[&b, &c]).await;
+    bootstrap(&a, &[&b]).await;
+    // `c` has an empty directory and loads the same snapshot by itself.
     let mut on_b = b.boot_with(&following(&a, "b")).await;
     let mut on_c = c.boot_with(&following(&a, "c")).await;
 

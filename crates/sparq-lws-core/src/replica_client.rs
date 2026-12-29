@@ -10,6 +10,8 @@ use url::Url;
 pub(super) enum Failure {
     Retry,
     Timeout,
+    /// The writer no longer has what was asked for.
+    Gone,
     Stop(&'static str),
 }
 
@@ -79,6 +81,20 @@ impl Writer {
     }
 
     pub(super) async fn head(&self) -> Result<Position, Failure> {
+        self.state()
+            .await?
+            .position
+            .parse()
+            .map_err(|_| Failure::Stop("invalid writer position"))
+    }
+
+    /// The newest snapshot, if the writer still has every entry after it.
+    pub(super) async fn latest_image(&self) -> Result<Option<String>, Failure> {
+        let image = self.state().await?.latest_image;
+        Ok(image.filter(|i| i.resumable).map(|i| i.timestamp))
+    }
+
+    async fn state(&self) -> Result<wire::Head, Failure> {
         let reply = self.request(wire::HEAD).timeout(self.wait).send().await?;
         if reply.status() != StatusCode::OK {
             return Err(status(reply.status()));
@@ -96,9 +112,17 @@ impl Writer {
                 "writer reclaim delay must exceed replica wait plus query deadline",
             ));
         }
-        head.position
-            .parse()
-            .map_err(|_| Failure::Stop("invalid writer position"))
+        Ok(head)
+    }
+
+    /// The stream of the snapshot `timestamp` from `offset` on.
+    pub(super) async fn image(&self, timestamp: &str, offset: u64) -> Result<Response, Failure> {
+        let ask = wire::Download {
+            timestamp: timestamp.to_owned(),
+            offset,
+        };
+        let reply = self.request(wire::IMAGE).json(&ask).send().await?;
+        self.from_this_store(reply)
     }
 
     pub(super) async fn pull(&self, after: Position) -> Result<Option<Vec<u8>>, Failure> {
@@ -107,19 +131,25 @@ impl Writer {
             request = request.header(wire::REPLICA, name);
         }
         let reply = request.send().await?;
-        match reply.status() {
-            StatusCode::NO_CONTENT => return Ok(None),
-            StatusCode::OK => {}
-            other => return Err(status(other)),
+        if reply.status() == StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        let reply = self.from_this_store(reply)?;
+        // The batching target is soft for one large journal entry. The
+        // SPQSHIP1 length field bounds a single entry (including framing).
+        limited(reply, u64::from(u32::MAX) + 20).await.map(Some)
+    }
+
+    fn from_this_store(&self, reply: Response) -> Result<Response, Failure> {
+        if reply.status() != StatusCode::OK {
+            return Err(status(reply.status()));
         }
         if reply.headers().get(wire::FINGERPRINT).map(|v| v.as_bytes())
             != Some(self.fingerprint.as_bytes())
         {
             return Err(Failure::Stop("feed store fingerprint differs"));
         }
-        // The batching target is soft for one large journal entry. The
-        // SPQSHIP1 length field bounds a single entry (including framing).
-        limited(reply, u64::from(u32::MAX) + 20).await.map(Some)
+        Ok(reply)
     }
 }
 
@@ -127,7 +157,7 @@ fn status(code: StatusCode) -> Failure {
     match code {
         StatusCode::REQUEST_TIMEOUT => Failure::Timeout,
         StatusCode::CONFLICT => Failure::Stop("writer rejected replica history (409)"),
-        StatusCode::GONE => Failure::Stop("writer discarded required entries (410)"),
+        StatusCode::GONE => Failure::Gone,
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
             Failure::Stop("writer refused the shipping token")
         }

@@ -795,6 +795,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         #[cfg(feature = "embedded-sparq")]
         "embedded" => {
+            #[cfg(feature = "log-shipping")]
+            storage.seed_replica(&base_url).await?;
             let (sparq, blob) = storage.open_embedded().await?;
             storage_shutdown.retain(&storage, &sparq);
             let (native, start) = build_app_for_backend(

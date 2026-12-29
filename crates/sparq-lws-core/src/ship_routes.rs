@@ -1,8 +1,9 @@
 //! Authenticated operator routes. Only the published reader has access to the
 //! log. In particular, a segment's filesystem length is never a commit boundary.
 
+use super::image;
 use axum::{
-    body::to_bytes,
+    body::{to_bytes, Body, Bytes},
     extract::Request,
     http::{header, HeaderValue, Method, StatusCode},
     middleware::{from_fn, Next},
@@ -11,21 +12,26 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sparq_core::shipping::{Inclusion, Position, ReadError, ShipReader};
-use sparq_lws_core::{operator::OperatorToken, store::EmbeddedSparqClient};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use sparq_lws_core::{drain::Drain, operator::OperatorToken, store::EmbeddedSparqClient};
+use std::{collections::BTreeMap, io, sync::Arc, time::Duration};
 use tokio::{
-    sync::watch,
+    sync::{mpsc, watch, Semaphore},
     time::{sleep, timeout, Instant},
 };
 
 pub(crate) const HEAD: &str = "/admin/ship/head";
 pub(crate) const FEED: &str = "/admin/ship";
+pub(crate) const IMAGE: &str = "/admin/ship/image";
 pub(crate) const FINGERPRINT: &str = "x-sparq-store";
 /// The configured name of the replica that asks. A header, because the body refuses fields
 /// that an older writer does not know.
 pub(crate) const REPLICA: &str = "x-sparq-replica";
 const BATCH_BYTES: usize = 4 << 20;
 const LONG_POLL: Duration = Duration::from_millis(500);
+/// Downloads that run at once. Their reads compete with commits for the disk.
+const MAX_DOWNLOADS: usize = 2;
+/// How long a download waits for a client that takes nothing.
+const STALLED: Duration = Duration::from_secs(60);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,6 +47,14 @@ impl From<Position> for Cursor {
             after: p.seq,
         }
     }
+}
+
+/// Which snapshot to send, and from which byte of its stream.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Download {
+    pub timestamp: String,
+    pub offset: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -129,25 +143,28 @@ pub(crate) struct Writer {
     pub replay_id: Option<String>,
     pub delay: Duration,
     pub max_bytes: u64,
+    pub drain: Drain,
 }
 
 impl Writer {
     pub(crate) fn routes(self, app: Router) -> Router {
         let writer = Arc::new(self);
+        let downloads = Arc::new(Semaphore::new(MAX_DOWNLOADS));
         app.layer(from_fn(move |request: Request, next: Next| {
             let writer = writer.clone();
+            let downloads = downloads.clone();
             async move {
                 let path = request.uri().path();
-                if request.method() != Method::POST || !matches!(path, HEAD | FEED) {
+                if request.method() != Method::POST || !matches!(path, HEAD | FEED | IMAGE) {
                     return next.run(request).await;
                 }
                 if let Err(response) = writer.token.authorize(request.headers()) {
                     return response;
                 }
-                let mut response = if path == HEAD {
-                    writer.head()
-                } else {
-                    writer.feed(request).await
+                let mut response = match path {
+                    HEAD => writer.head(),
+                    FEED => writer.feed(request).await,
+                    _ => writer.image(request, downloads).await,
                 };
                 response
                     .headers_mut()
@@ -167,8 +184,7 @@ impl Writer {
             .map(|(timestamp, position)| Image {
                 timestamp,
                 position: position.to_string(),
-                resumable: position.seq >= head.oldest.seq
-                    && head.history.classify(position) == Inclusion::Included,
+                resumable: resumable(&head, position),
             });
         Json(Head {
             position: head.history.position().to_string(),
@@ -188,14 +204,9 @@ impl Writer {
             Some(Ok(name)) if super::config::is_name(name) => Some(name.to_owned()),
             Some(_) => return StatusCode::BAD_REQUEST.into_response(),
         };
-        let bytes = match timeout(Duration::from_secs(2), to_bytes(request.into_body(), 1024)).await
-        {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(_)) => return StatusCode::BAD_REQUEST.into_response(),
-            Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
-        };
-        let Ok(cursor) = serde_json::from_slice::<Cursor>(&bytes) else {
-            return StatusCode::BAD_REQUEST.into_response();
+        let cursor = match parameters::<Cursor>(request).await {
+            Ok(cursor) => cursor,
+            Err(status) => return status.into_response(),
         };
         let Ok(after) = format!("{}.{}", cursor.timeline, cursor.after).parse::<Position>() else {
             return StatusCode::BAD_REQUEST.into_response();
@@ -228,5 +239,88 @@ impl Writer {
                 StatusCode::SERVICE_UNAVAILABLE.into_response()
             }
         }
+    }
+
+    /// Send a snapshot that the log still continues. The feed token already grants the whole
+    /// index, so this grants nothing new. It never takes a snapshot: that is the operator's.
+    async fn image(&self, request: Request, downloads: Arc<Semaphore>) -> Response {
+        let ask = match parameters::<Download>(request).await {
+            Ok(ask) => ask,
+            Err(status) => return status.into_response(),
+        };
+        let Ok(place) = downloads.try_acquire_owned() else {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        };
+        let Ok(head) = self.reader.head() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let images = self.images.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            let Some((dir, position)) = images.shipping_image(&ask.timestamp)? else {
+                return Ok(None);
+            };
+            let length = image::length(&dir)?;
+            io::Result::Ok(Some((dir, position, length)))
+        });
+        let (dir, length) = match found.await {
+            Ok(Ok(Some((dir, position, length)))) if resumable(&head, position) => (dir, length),
+            Ok(Ok(_)) => return StatusCode::GONE.into_response(),
+            // An operator can remove a snapshot at any time.
+            Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => {
+                return StatusCode::GONE.into_response()
+            }
+            Ok(Err(_)) | Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+        let Some(left) = length.checked_sub(ask.offset) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let (pieces, mut sent) = mpsc::channel::<io::Result<Bytes>>(2);
+        let drain = self.drain.clone();
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let _place = place;
+            let result = image::send(&dir, ask.offset, |piece| {
+                runtime.block_on(async {
+                    tokio::select! {
+                        () = drain.draining() => Err(io::ErrorKind::Interrupted.into()),
+                        taken = timeout(STALLED, pieces.send(Ok(piece.into()))) => match taken {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(_)) => Err(io::ErrorKind::BrokenPipe.into()),
+                            Err(_) => Err(io::ErrorKind::TimedOut.into()),
+                        },
+                    }
+                })
+            });
+            if let Err(error) = result {
+                // Ends the response early, so that the replica sees that something is missing.
+                let _ = pieces.try_send(Err(error));
+            }
+        });
+        let body = Body::from_stream(futures_util::stream::poll_fn(move |cx| sent.poll_recv(cx)));
+        (
+            [
+                (FINGERPRINT, self.fingerprint.clone()),
+                (header::CONTENT_LENGTH.as_str(), left.to_string()),
+                (
+                    header::CONTENT_TYPE.as_str(),
+                    "application/octet-stream".into(),
+                ),
+            ],
+            body,
+        )
+            .into_response()
+    }
+}
+
+/// Whether the log still has every entry after `position`.
+fn resumable(head: &sparq_core::shipping::ShipHead, position: Position) -> bool {
+    position.seq >= head.oldest.seq && head.history.classify(position) == Inclusion::Included
+}
+
+async fn parameters<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, StatusCode> {
+    match timeout(Duration::from_secs(2), to_bytes(request.into_body(), 1024)).await {
+        Ok(Ok(bytes)) => serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST),
+        Ok(Err(_)) => Err(StatusCode::BAD_REQUEST),
+        Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
     }
 }

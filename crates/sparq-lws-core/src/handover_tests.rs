@@ -271,11 +271,13 @@ fn a_missing_replica_keeps_the_writer_unless_the_operator_goes_on_without_it() {
         // The other one has missed entries that the new writer does not have.
         relay.target(&writer);
         relay.feed(Mode::Pass);
-        stopped(&site, &on_c, "410").await;
+        stopped(&site, &on_c, "waiting for a snapshot").await;
         on_c.stop().await;
         assert!(site.writing(&c, false).promote(&token).await.is_err());
-        let image = b.0.join("snapshots").join(site.snapshot(&writer).await);
-        let (_c, on_c) = site.join(&image, &writer.listener.url, "c", false).await;
+        site.snapshot(&writer).await;
+        let cfg = site.named(&c, relay.url(), "c", false);
+        let on_c = site.boot(&cfg, false).await;
+        ready(&site, &on_c).await;
         assert_eq!(body(site.read(&on_c, "/item").await).await, "two");
         on_c.stop().await;
         writer.stop().await;

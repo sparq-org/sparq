@@ -14,7 +14,7 @@ use auth_fixture::{KeyKit, BASE_URL, ISSUER, WEBID};
 use axum::{http::StatusCode, Router};
 use bytes::Bytes;
 use reqwest::{Client, Method, RequestBuilder, Response};
-use shipping::wire::{Cursor, Head, FEED, HEAD};
+use shipping::wire::{Cursor, Head, FEED, HEAD, IMAGE};
 use solid_oidc_verifier::{config::VerifierConfig, verifier::Verifier};
 use sparq_core::{shipping::Position, Graph, TxnOp};
 use sparq_lws_core::{
@@ -194,6 +194,7 @@ impl Site {
     ) -> Result<Server, Box<dyn std::error::Error>> {
         let backend = self.replay.connect();
         cfg.bind_replay(&backend)?;
+        cfg.seed_replica(BASE_URL).await?;
         let (index, blobs) = cfg.open_embedded().await?;
         if seed {
             let raw = cfg.native_blobs(None).unwrap();
@@ -424,7 +425,7 @@ fn writer_http_requires_its_own_token_and_exposes_retention_from_memory() {
         let site = Site::new();
         let writer = site.boot(&site.writer(false), true).await;
         let server = &writer.listener;
-        for path in [HEAD, FEED] {
+        for path in [HEAD, IMAGE, FEED] {
             let url = format!("{}{path}", server.url);
             for token in [None, Some(SNAP), Some("wrong")] {
                 let request = site.http.post(&url);
@@ -446,8 +447,8 @@ fn writer_http_requires_its_own_token_and_exposes_retention_from_memory() {
                 .unwrap();
             assert_eq!(read.status(), StatusCode::OK);
             assert_eq!(read.text().await.unwrap(), "actual Solid resource");
-            if path == HEAD {
-                for name in [HEAD, "/admin/ship/"] {
+            if path != FEED {
+                for name in [path, "/admin/ship/"] {
                     assert!(site
                         .signed(&writer, Method::DELETE, name)
                         .send()
@@ -750,6 +751,8 @@ fn http_feed_stops_at_the_published_offset_during_and_after_failed_checkpoint() 
         let site = Site::new();
         let index = site.data.0.join("index");
         let mut graph = Graph::open_writer(&index, Default::default()).unwrap();
+        let drain = Drain::new(None).unwrap();
+        drain.ready(|| None);
         let writer = shipping::wire::Writer {
             token: sparq_lws_core::operator::OperatorToken::new(SECRET),
             reader: graph.ship_reader().unwrap(),
@@ -761,9 +764,8 @@ fn http_feed_stops_at_the_published_offset_during_and_after_failed_checkpoint() 
             replay_id: None,
             delay: Duration::from_secs(60),
             max_bytes: 1 << 30,
+            drain: drain.clone(),
         };
-        let drain = Drain::new(None).unwrap();
-        drain.ready(|| None);
         let server = Listener::start(writer.routes(Router::new()), drain).await;
         let start = site
             .head(&server)
