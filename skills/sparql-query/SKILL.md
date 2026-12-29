@@ -394,6 +394,12 @@ Missing timezones mean UTC in comparisons of `xsd:dateTime` or `xsd:date` values
 Dates start at local midnight. The terms, `TZ`, `TIMEZONE`, joins, grouping,
 `DISTINCT`, `MINUS` and `sameTerm` retain their usual behavior.
 
+The comparison operators recognize numbers, `xsd:string`, `xsd:boolean`,
+`xsd:dateTime`, `xsd:date` and language-tagged strings. Well-typed literals of two
+of these kinds are unequal, so `1 = "a"` is `false`. Comparing distinct literals
+is an error if either has another datatype or is ill-typed. `<` and `>` do not
+apply to language-tagged strings.
+
 ```rust
 use sparq_engine::{canonical, query_with_budget, QueryBudget};
 let budget = QueryBudget { canonical_answers: true, ..Default::default() };
