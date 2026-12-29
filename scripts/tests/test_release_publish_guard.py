@@ -1580,6 +1580,16 @@ class TestGuardOnARealGitRepository(unittest.TestCase):
 class TestPublishableDependencyClosure(unittest.TestCase):
     """A registry package cannot retain workspace-only shipped dependency edges."""
 
+    def test_unmatched_member_pattern_refuses_publication(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._fixture(root, dependency_publishable=True, dependency_version="0.2.0")
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["crates/*", "missing/*"]\n'
+                '[workspace.package]\nversion = "0.2.0"\n')
+            with self.assertRaisesRegex(interval_guard.GuardRefusal, "missing"):
+                interval_guard.publishable_crates(root)
+
     def test_release_runbook_order_matches_the_live_dependency_graph(self) -> None:
         crates = interval_guard.publishable_crates(REPO_ROOT)
         expected = [crate.name for crate in interval_guard.publish_order(crates)]

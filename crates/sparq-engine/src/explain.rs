@@ -82,16 +82,24 @@ pub fn explain_analyze_with_budget(graph: &Graph, sparql: &str, budget: &QueryBu
         return Err("EXPLAIN ANALYZE supports SELECT and ASK queries only (use EXPLAIN for CONSTRUCT/DESCRIBE)".into());
     }
 
-    let mut out = String::new();
-    let _ = writeln!(out, "EXPLAIN ANALYZE ({form}) — plan below, then the per-operator execution trace.");
-    let _ = writeln!(out, "Plan:");
-    // Replay budget-dependent declines without charging planning to execution.
-    exec::budget::with_budget(budget, || {
-        render_pattern(PlanGraphs::new(graph), &pattern, &mut out, 1, matches!(q, Query::Ask { .. }))
-    })?;
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
+    let render = || {
+        let mut out = String::new();
+        let _ = writeln!(out, "EXPLAIN ANALYZE ({form}) — plan below, then the per-operator execution trace.");
+        let _ = writeln!(out, "Plan:");
+        render_pattern(PlanGraphs::new(graph), &pattern, &mut out, 1, matches!(q, Query::Ask { .. }))?;
+        Ok::<_, String>(out)
+    };
+    // Replay budget-dependent declines without charging planning to execution.
+    let repeatable = exec::budget::repeatable(budget, q);
+    let mut plan = Some(exec::budget::with_query_budget(budget, semantics, repeatable, render)?);
     // Execute under the budget with the operator trace installed.
-    exec::budget::with_query_budget(budget, semantics, || {
+    exec::budget::with_query_budget(budget, semantics, repeatable, || {
+        let mut out = match plan.take() {
+            Some(plan) => plan,
+            // That plan exceeded a cap. This attempt runs the ordinary one.
+            None => exec::budget::with_budget(budget, render)?,
+        };
         let _tguard = exec::trace::install();
         #[cfg(not(target_arch = "wasm32"))]
         let start = std::time::Instant::now();

@@ -1,90 +1,48 @@
-# Conventional-Commits PR-title validator — bead sq-v286.5. 🤖 SPARQ agent.
+# What only an edit of a pull request can change: its title, and which issues it would close.
+# docs-quality.yml checks both for every new commit. This job repeats them, without the rest,
+# when the title, the description or the base is edited.
 #
-# WHY (the release-plz prerequisite): release-plz (release-plz.yml, #792) infers the
-# semver bump from the Conventional-Commit history. Because `main` merges PRs with
-# "Squash and merge", the PR TITLE becomes the squash commit's SUBJECT — so the title
-# is the thing release-plz / git-cliff actually parse to decide patch-vs-minor-vs-major.
-# A non-conventional title (e.g. "design: …") parses as a non-bumping commit and is
-# silently dropped from the changelog + version computation. This check validates the
-# PR title against the Conventional-Commits grammar so the squash subject is always a
-# release-plz-parseable conventional commit.
+# THE TITLE becomes the subject of the squash commit, and release-plz reads that: `feat` raises
+# the minor version, `fix` and `perf` the patch version, `!` before the colon the major one. It
+# leaves out a commit whose subject has no such form.
 #
-# ALLOWED TYPES (the `types:` input below, == the Conventional-Commits standard set the
-# repo already uses — see `git log` / merged PR titles):
-#   feat      → release-plz cuts a MINOR bump (new functionality)
-#   fix       → PATCH bump (bug fix)
-#   perf      → PATCH bump
-#   docs ci chore test refactor build style revert → NO version bump (housekeeping)
-# MAJOR bumps use the Conventional-Commits BREAKING-CHANGE convention, BOTH forms of
-# which the conventional-commits parser this action wraps recognise:
-#   • a `!` after the type/scope in the TITLE — e.g.  `feat!: drop the legacy planner`
-#     or  `feat(sparq-core)!: …`  → release-plz cuts a MAJOR bump.
-#   • a `BREAKING CHANGE:` (or `BREAKING-CHANGE:`) footer in the PR BODY / commit body.
-# Exercising `feat!:` / `BREAKING CHANGE` is the second half of sq-v286.5: it is how a
-# release-plz-driven MAJOR is requested once we are post-1.0.
+# ISSUES. Write `Closes #N` for each full fix. GitHub closes it on merge into `main`. For partial
+# work, write `Addresses #N` and say what remains. Never close an epic, an issue with open
+# sub-issues, or one waiting for a person. The same rule applies to commit messages.
 #
-# GATING POSTURE — ADVISORY (deliberate, NOT a hard gate yet).
-# The check NAME below contains the whole word "advisory" and is declared in
-# .github/advisory-registry.json; it is not a required check, so a non-conventional title
-# reports a red ✗ here as a SIGNAL but CANNOT block the merge.
-# WHY advisory and not hard: a hard gate would have to be true of every in-flight PR
-# title the moment it lands, and at authoring time open PR #207 ("design: sparq logo
-# redesign proposals …") uses a non-standard `design:` type, so a hard gate would
-# spuriously red an unrelated, already-open PR — the #748-class "a new gating job breaks
-# the train for everyone" risk this repo guards against. The repo's titles are ALREADY
-# ~98% conventional (only #207 open, and historically only #689 `bench:` / #752
-# `docs/ci:`), so promotion to a HARD gate is a small follow-up: once the stragglers are
-# renamed/merged, drop the " (advisory)" suffix from the job NAME below (no logic change)
-# and delete its registry entry (and add it to the ruleset's required checks if wanted).
+# Not a required check: its name says "advisory", and .github/advisory-registry.json lists it.
 name: pr-title
 
-# Title is only meaningful on a pull_request. Re-validate when the title changes
-# (`edited`) and on (re)open. NOT on `synchronize`: a push cannot change the title,
-# so a run per push only spent a runner to repeat the last verdict. The check is
-# advisory (not required), so a head commit with no fresh run blocks nothing.
-# NOT on merge_group: a merge_group ref has no PR title to validate.
 on:
   pull_request:
-    types: [opened, edited, reopened]
+    types: [edited]
 
-# Least privilege: the validator only READS the PR (its title) to post the check result.
 permissions:
+  contents: read
+  issues: read
   pull-requests: read
 
-# One validation per PR; cancel a superseded run when the title is edited again quickly.
+# Only the latest revision needs a verdict.
 concurrency:
   group: pr-title-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   validate:
-    # NAME carries the "advisory" token (see the GATING POSTURE note above).
     name: conventional-commits (advisory)
     runs-on: ubuntu-latest
     steps:
-      # sq-v286.5: amannn/action-semantic-pull-request, SHA-pinned to the
-      # v6.1.1 commit (the repo SHA-pins ALL actions; code-scanning=0). Verified the tag
-      # peels to this commit via `gh api .../git/ref/tags/v6.1.1 --jq .object.sha`.
-      - name: Validate PR title is a Conventional Commit
-        uses: amannn/action-semantic-pull-request@66e72920af32222769c386d81f89656ebcb6d6d5 # v6.1.4
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The Conventional-Commits standard type set the repo uses. `feat!:` /
-          # `feat(scope)!:` and a `BREAKING CHANGE:` footer are recognised by the
-          # underlying conventional-commits parser regardless of this list — the `!`
-          # / footer mark the MAJOR break, the type still has to be one of these.
-          types: |
-            feat
-            fix
-            docs
-            chore
-            ci
-            test
-            refactor
-            perf
-            build
-            style
-            revert
-          # A scope is optional — e.g. both `feat: …` and `feat(sparq-core): …` are fine.
-          requireScope: false
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Validate PR title is a Conventional Commit
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: python3 scripts/side_checks.py title
+      - name: Check which issues the merge closes
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ github.event.pull_request.number }}
+        run: python3 scripts/check-issue-links.py "$PR"

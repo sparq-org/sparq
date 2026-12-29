@@ -23,7 +23,8 @@
 //! Spec: <https://www.w3.org/TR/json-ld11-api/#expansion-algorithm>.
 
 use crate::context::iri::{is_absolute_iri, is_blank_node};
-use crate::context::{is_keyword, ActiveContext, Direction, Override};
+use crate::context::memo::{Local, Memo, Mode};
+use crate::context::{is_keyword, ActiveContext, Direction, Override, ScopedContext};
 use crate::error::{JsonLdError, JsonLdErrorCode as E};
 use crate::fx::FxMap;
 use crate::json::{position, Json};
@@ -31,6 +32,9 @@ use crate::loader::DocumentLoader;
 use crate::options::JsonLdOptions;
 use crate::to_rdf::limits;
 use std::borrow::Cow;
+use std::cell::LazyCell;
+use std::ops::Deref;
+use std::sync::Arc;
 
 /// Environment threaded through the recursion.
 struct Ctx<'a> {
@@ -41,15 +45,37 @@ struct Ctx<'a> {
     /// Only the document result can have its sole @graph unwrapped. @set
     /// passes its result through, whereas array items and @included do not.
     document_result: bool,
+    /// The contexts applied so far.
+    memo: &'a Memo,
 }
 
 impl Ctx<'_> {
+    /// Applies a term's scoped context to `active`.
+    fn scope(
+        &self,
+        active: &ActiveContext,
+        (context, base_url): &Scoped,
+        mode: Mode,
+    ) -> Result<ActiveContext, JsonLdError> {
+        let context = Local::Scoped(context);
+        self.memo.apply(active, context, base_url.as_ref(), mode, self.loader, self.options)
+    }
+
     fn nested(&self) -> Self {
         Self {
             document_result: false,
             ..*self
         }
     }
+}
+
+/// A term's scoped context and the base URL that it is processed with.
+type Scoped = (Arc<ScopedContext>, Option<Arc<str>>);
+
+/// The scoped context of `term`, if it is defined with one.
+fn scoped(active: &ActiveContext, term: &str) -> Option<Scoped> {
+    let definition = active.term_definition(term)?;
+    Some((definition.context.clone()?, definition.base_url.clone()))
 }
 
 /// **Expansion** (JSON-LD 1.1 API §5.1). Expands `input` (an in-memory JSON-LD document)
@@ -93,12 +119,55 @@ pub(crate) fn expand_remote(
     Ok((expanded, remote.document_url))
 }
 
-fn expand_document(
-    input: &Json,
+/// Expands the items that `next` yields as those of one top-level array, or with a `context` as
+/// those of the `@graph` in an object that has nothing else. Hands each result to `each` before
+/// it asks for the next one. Such nodes need no top-level post-processing.
+pub(crate) fn expand_items(
+    options: &JsonLdOptions,
+    loader: &dyn DocumentLoader,
+    context: Option<&Json>,
+    mut next: impl FnMut() -> Result<Option<Json>, JsonLdError>,
+    mut each: impl FnMut(Json) -> Result<(), JsonLdError>,
+) -> Result<(), JsonLdError> {
+    let mut active_context = initial_context(options, loader, None)?;
+    let base = active_context.original_base_url.clone();
+    let ctx = Ctx {
+        loader,
+        options,
+        ordered: options.ordered,
+        document_result: true,
+        memo: &Memo::default(),
+    };
+    let _object = context.map(|_| crate::context::budget::nest()).transpose()?;
+    if let Some(local) = context {
+        let (local, mode) = (Local::Embedded(local), Mode::new(false, true));
+        active_context = ctx.memo.apply(&active_context, local, base.as_ref(), mode, loader, options)?;
+    }
+    let _array = crate::context::budget::nest()?;
+    while let Some(item) = next()? {
+        let expanded = expand_element(
+            &ctx.nested(),
+            &active_context,
+            context.map(|_| "@graph"),
+            &item,
+            base.as_ref(),
+            options.frame_expansion,
+            false,
+        )?;
+        drop(item);
+        if let Some(expanded) = expanded {
+            each(expanded)?;
+        }
+    }
+    Ok(())
+}
+
+/// The active context that a document starts with.
+fn initial_context(
     options: &JsonLdOptions,
     loader: &dyn DocumentLoader,
     remote: Option<&crate::loader::RemoteDocument>,
-) -> Result<Json, JsonLdError> {
+) -> Result<ActiveContext, JsonLdError> {
     let document_url = remote
         .map(|d| d.document_url.as_str())
         .or(options.base.as_deref());
@@ -121,7 +190,7 @@ fn expand_document(
             .as_deref()
             .is_some_and(|base| Some(base) != document_url)
     {
-        active_context.base_iri = options.base.clone();
+        active_context.base_iri = options.base.as_deref().map(Arc::from);
     }
 
     // §5.1 step 6: if expandContext is set, fold it in first. A map carrying an @context
@@ -134,19 +203,30 @@ fn expand_document(
         active_context =
             active_context.process(&Json::Str(url.clone()), Some(url), loader, options)?;
     }
+    Ok(active_context)
+}
 
+fn expand_document(
+    input: &Json,
+    options: &JsonLdOptions,
+    loader: &dyn DocumentLoader,
+    remote: Option<&crate::loader::RemoteDocument>,
+) -> Result<Json, JsonLdError> {
+    let active_context = initial_context(options, loader, remote)?;
+    let document_url = active_context.original_base_url.clone();
     let ctx = Ctx {
         loader,
         options,
         ordered: options.ordered,
         document_result: true,
+        memo: &Memo::default(),
     };
     let expanded = expand_element(
         &ctx,
         &active_context,
         None,
         input,
-        document_url,
+        document_url.as_ref(),
         options.frame_expansion,
         false,
     )?;
@@ -172,11 +252,12 @@ fn expand_element(
     active_context: &ActiveContext,
     active_property: Option<&str>,
     element: &Json,
-    base_url: Option<&str>,
+    base_url: Option<&Arc<str>>,
     frame_expansion: bool,
     from_map: bool,
 ) -> Result<Option<Json>, JsonLdError> {
     let _nested = crate::context::budget::nest()?;
+    crate::context::budget::check()?;
     // step 1: null expands to null.
     if element.is_null() {
         return Ok(None);
@@ -184,9 +265,7 @@ fn expand_element(
     // step 2: @default active property forces non-frame semantics for this element.
     let frame_expansion = active_property != Some("@default") && frame_expansion;
     // step 3: a property-scoped context (the local @context on active property's definition).
-    let prop_scoped: Option<(Json, Option<String>)> = active_property
-        .and_then(|ap| active_context.term_definition(ap))
-        .and_then(|td| td.context().cloned().map(|c| (c, td.base_url.clone())));
+    let prop_scoped = active_property.and_then(|ap| scoped(active_context, ap));
 
     match element {
         // step 5: an array expands element-wise.
@@ -240,15 +319,8 @@ fn expand_element(
             // terms, as in step 8. The text says so only there, but other processors allow
             // it in both places, and compaction writes such documents.
             let processed;
-            let ac = if let Some((sctx, sbase)) = &prop_scoped {
-                processed = active_context.process_scoped(
-                    sctx,
-                    sbase.as_deref(),
-                    true,
-                    true,
-                    ctx.loader,
-                    ctx.options,
-                )?;
+            let ac = if let Some(scope) = &prop_scoped {
+                processed = ctx.scope(active_context, scope, Mode::new(true, true))?;
                 &processed
             } else {
                 active_context
@@ -268,10 +340,10 @@ fn expand_map(
     active_context: &ActiveContext,
     active_property: Option<&str>,
     element: &Json,
-    base_url: Option<&str>,
+    base_url: Option<&Arc<str>>,
     frame_expansion: bool,
     from_map: bool,
-    prop_scoped: Option<(Json, Option<String>)>,
+    prop_scoped: Option<Scoped>,
 ) -> Result<Option<Json>, JsonLdError> {
     // Most objects bring no context of their own, so the active context is borrowed until a
     // step replaces it.
@@ -290,20 +362,15 @@ fn expand_map(
 
     // step 8: apply a property-scoped context (override protected — it was already validated
     // at definition time, so it may legally redefine a protected term).
-    if let Some((sctx, sbase)) = &prop_scoped {
-        context = Cow::Owned(context.process_scoped(
-            sctx,
-            sbase.as_deref(),
-            true,
-            true,
-            ctx.loader,
-            ctx.options,
-        )?);
+    if let Some(scope) = &prop_scoped {
+        context = Cow::Owned(ctx.scope(&context, scope, Mode::new(true, true))?);
     }
 
     // step 9: a local @context on the element.
     if let Some(local) = element.get("@context") {
-        context = Cow::Owned(context.process(local, base_url, ctx.loader, ctx.options)?);
+        let (local, mode) = (Local::Embedded(local), Mode::new(false, true));
+        let applied = ctx.memo.apply(&context, local, base_url, mode, ctx.loader, ctx.options)?;
+        context = Cow::Owned(applied);
     }
 
     // step 10: @type values expand against the context before any type-scoped one.
@@ -311,55 +378,45 @@ fn expand_map(
 
     // step 11: apply type-scoped contexts (propagate: false).
     let mut scoped_context: Option<ActiveContext> = None;
-    let mut type_keys = keys_expanding_to(type_scoped_context, element, "@type");
-    if type_keys.iter().any(|key| {
-        type_names(element.get(key).unwrap()).any(|term| {
+    let mut types = members_expanding_to(type_scoped_context, element, "@type");
+    if types.iter().any(|&(_, value)| {
+        type_names(value).any(|term| {
             type_scoped_context
                 .term_definition(term)
                 .is_some_and(|td| td.context().is_some())
         })
     }) {
         // A scoped context can also change which of the remaining keys are types.
-        for key in sorted_keys(element, true) {
+        for (key, value) in sorted_obj(element, true) {
             if !scoped_context.as_ref().unwrap_or(type_scoped_context).key_is(key, "@type") {
                 continue;
             }
-            let mut terms: Vec<&str> = type_names(element.get(key).unwrap()).collect();
+            let mut terms: Vec<&str> = type_names(value).collect();
             terms.sort_unstable();
             for term in terms {
-                let definition = type_scoped_context.term_definition(term);
-                let Some((definition, scoped)) = definition.and_then(|d| Some((d, d.context()?)))
-                else {
+                let Some(scope) = scoped(type_scoped_context, term) else {
                     continue;
                 };
-                scoped_context = Some(
-                    scoped_context
-                        .as_ref()
-                        .unwrap_or(type_scoped_context)
-                        .process_scoped(
-                            scoped,
-                            definition.base_url.as_deref(),
-                            false,
-                            false,
-                            ctx.loader,
-                            ctx.options,
-                        )?,
-                );
+                let active = scoped_context.as_ref().unwrap_or(type_scoped_context);
+                scoped_context = Some(ctx.scope(active, &scope, Mode::new(false, false))?);
             }
         }
-        type_keys = keys_expanding_to(
+        types = members_expanding_to(
             scoped_context.as_ref().unwrap_or(type_scoped_context),
             element,
             "@type",
         );
     }
     let active_context = scoped_context.as_ref().unwrap_or(type_scoped_context);
+    if let Json::Obj(members) = element {
+        crate::context::budget::charge_text(active_context.iris_size(), members.len() + 1)?;
+    }
 
     // step 12: input type — the @json detection for a sibling @value entry, from the last
     // value of the first type entry.
-    let input_type = type_keys.first().and_then(|key| match element.get(key) {
-        Some(Json::Arr(a)) => a.last().and_then(Json::as_str),
-        other => other.and_then(Json::as_str),
+    let input_type = types.first().and_then(|&(_, value)| match value {
+        Json::Arr(a) => a.last().and_then(Json::as_str),
+        other => other.as_str(),
     });
     let input_is_json = input_type.is_some_and(|t| active_context.key_is(t, "@json"));
 
@@ -403,7 +460,7 @@ fn expand_object(
     type_scoped_context: &ActiveContext,
     active_property: Option<&str>,
     element: &Json,
-    base_url: Option<&str>,
+    base_url: Option<&Arc<str>>,
     frame_expansion: bool,
     input_is_json: bool,
     result: &mut Vec<(String, Json)>,
@@ -411,7 +468,19 @@ fn expand_object(
 ) -> Result<(), JsonLdError> {
     let mut nests = Vec::new();
     let nested = ctx.nested();
+    // Cleanup drops free-floating and null value objects. Check the input so that an @type
+    // before an alias of @value works too.
+    let dropped = LazyCell::new(|| {
+        limits::active()
+            && matches!(element, Json::Obj(entries) if entries.iter().any(|(k, v)| {
+                (free_floating(active_property, frame_expansion)
+                    || (!input_is_json && v.is_null()))
+                    && active_context.key_is(k, "@value")
+            }))
+    });
     for (key, value) in sorted_obj(element, ctx.ordered) {
+        // A null value expands no element, which would check this.
+        crate::context::budget::check()?;
         // step 13.1: @context was already consumed.
         if key == "@context" {
             continue;
@@ -428,9 +497,7 @@ fn expand_object(
         if is_keyword(&expanded_property) {
             // step 13.4: @nest defers to step 14 (needs the ORIGINAL key).
             if expanded_property == "@nest" {
-                if !nests.contains(key) {
-                    nests.push(key.clone());
-                }
+                nests.push((key, value));
                 continue;
             }
             // step 13.4.1: no keyword may appear as a reverse property map entry.
@@ -459,7 +526,7 @@ fn expand_object(
                 type_scoped_context,
                 active_property,
                 &expanded_property,
-                element,
+                &dropped,
                 value,
                 base_url,
                 frame_expansion,
@@ -535,30 +602,20 @@ fn expand_object(
     }
 
     // step 14: process deferred @nest keys into the same result.
-    for nest_key in nests {
+    for (nest_key, value) in nests {
         // sq-oy1f.45 — §5.1.2 step 14: apply any property-scoped context
         // declared on the @nest-aliased term (tc037/tc038).  The context is applied with
         // override_protected = true and propagate = true so that term definitions from the
         // nest's scoped context remain visible when descending into child node objects
         // (e.g. the `agent → @nest` alias in tc038 must be visible inside `aut`'s value).
-        let nest_ctx_and_base: Option<(Json, Option<String>)> = active_context
-            .term_definition(&nest_key)
-            .and_then(|td| td.context().cloned().map(|c| (c, td.base_url.clone())));
         let nest_processed;
-        let nest_active: &ActiveContext = if let Some((sctx, sbase)) = &nest_ctx_and_base {
-            nest_processed = active_context.process_scoped(
-                sctx,
-                sbase.as_deref(),
-                true,  // override_protected: may redefine protected terms
-                true,  // propagate: keep context in child nodes (not a type-scoped ctx)
-                ctx.loader,
-                ctx.options,
-            )?;
+        let nest_active: &ActiveContext = if let Some(scope) = scoped(active_context, nest_key) {
+            nest_processed = ctx.scope(active_context, &scope, Mode::new(true, true))?;
             &nest_processed
         } else {
             active_context
         };
-        for nv in element.get(&nest_key).map(items).unwrap_or_default() {
+        for nv in items(value) {
             if !matches!(nv, Json::Obj(_)) || has_key_expanding_to(active_context, nv, "@value") {
                 return Err(JsonLdError::new(E::InvalidNestValue));
             }
@@ -587,9 +644,9 @@ fn expand_keyword(
     type_scoped_context: &ActiveContext,
     active_property: Option<&str>,
     expanded_property: &str,
-    element: &Json,
+    dropped: &dyn Deref<Target = bool>,
     value: &Json,
-    base_url: Option<&str>,
+    base_url: Option<&Arc<str>>,
     frame_expansion: bool,
     input_is_json: bool,
     result: &mut Vec<(String, Json)>,
@@ -671,14 +728,7 @@ fn expand_keyword(
                 _ => {
                     // step 13.4.4: @type expands against the type-scoped context
                     // (vocab + relative).
-                    // Cleanup drops free-floating and null value objects. Check
-                    // the input so @type before an alias of @value works too.
-                    let dropped = limits::active()
-                        && matches!(element, Json::Obj(entries) if entries.iter().any(|(k, v)| {
-                            (free_floating(active_property, frame_expansion)
-                                || (!input_is_json && v.is_null()))
-                                && active_context.key_is(k, "@value")
-                        }));
+                    let dropped = **dropped;
                     for t in type_values(value, frame_expansion)? {
                         // Validation still needs to distinguish a single @json
                         // type from multiple types. Further IRIs would be discarded.
@@ -691,7 +741,7 @@ fn expand_keyword(
                             if !dropped {
                                 limits::materialize(iri.len())?;
                             }
-                            add_value(result, "@type", Json::Str(iri));
+                            node_fields.push(result, "@type", Json::Str(iri));
                         }
                     }
                 }
@@ -739,7 +789,7 @@ fn expand_keyword(
                 }
             }
             for item in items {
-                add_value(result, "@included", item);
+                node_fields.push(result, "@included", item);
             }
         }
         "@value" => {
@@ -885,7 +935,7 @@ fn expand_property_value(
     active_context: &ActiveContext,
     key: &str,
     value: &Json,
-    base_url: Option<&str>,
+    base_url: Option<&Arc<str>>,
     frame_expansion: bool,
     container: &[String],
 ) -> Result<Option<Json>, JsonLdError> {
@@ -954,18 +1004,8 @@ fn expand_property_value(
                 active_context
             });
             if has("@type") {
-                let scoped = map_context
-                    .term_definition(index)
-                    .and_then(|itd| itd.context().cloned().map(|c| (c, itd.base_url.clone())));
-                if let Some((sctx, sbase)) = scoped {
-                    map_context = Cow::Owned(map_context.process_scoped(
-                        &sctx,
-                        sbase.as_deref(),
-                        false,
-                        true,
-                        ctx.loader,
-                        ctx.options,
-                    )?);
+                if let Some(scope) = scoped(&map_context, index) {
+                    map_context = Cow::Owned(ctx.scope(&map_context, &scope, Mode::new(false, true))?);
                 }
             }
 
@@ -1149,6 +1189,17 @@ impl NodeFields {
             all.extend(as_array(value));
         }
         Ok(())
+    }
+
+    /// Adds one item to the array of the keyword `key`.
+    fn push(&mut self, members: &mut Vec<(String, Json)>, key: &str, item: Json) {
+        match position(members, key, &mut self.positions) {
+            Some(at) => match &mut members[at].1 {
+                Json::Arr(all) => all.push(item),
+                other => *other = Json::Arr(vec![std::mem::take(other), item]),
+            },
+            None => members.push((key.to_string(), Json::Arr(vec![item]))),
+        }
     }
 
     /// Appends a value to the reverse property `key`, whose first value pays for the key if
@@ -1387,18 +1438,6 @@ fn wrap_container(key: &str, value: Json) -> Result<Json, JsonLdError> {
     Ok(Json::Obj(vec![(key.to_string(), array_of(value))]))
 }
 
-/// The keys of a map, in insertion order, or lexicographically sorted when `ordered`.
-fn sorted_keys(element: &Json, ordered: bool) -> Vec<&String> {
-    let mut keys: Vec<_> = match element {
-        Json::Obj(m) => m.iter().map(|(k, _)| k).collect(),
-        _ => Vec::new(),
-    };
-    if ordered {
-        keys.sort();
-    }
-    keys
-}
-
 /// The (key, value) members of a map, in insertion order, or sorted by key when `ordered`.
 fn sorted_obj(element: &Json, ordered: bool) -> Vec<(&String, &Json)> {
     let mut members: Vec<_> = match element {
@@ -1450,22 +1489,16 @@ fn has_key_expanding_to(active_context: &ActiveContext, element: &Json, keyword:
     matches!(element, Json::Obj(m) if m.iter().any(|(k, _)| active_context.key_is(k, keyword)))
 }
 
-/// The keys of `element` that IRI-expand (vocab) to `keyword`, in lexicographical order.
-fn keys_expanding_to<'a>(
+/// The members of `element` whose keys IRI-expand (vocab) to `keyword`, in lexicographical order.
+fn members_expanding_to<'a>(
     active_context: &ActiveContext,
     element: &'a Json,
     keyword: &str,
-) -> Vec<&'a String> {
-    let mut keys = match element {
-        Json::Obj(m) => m
-            .iter()
-            .map(|(k, _)| k)
-            .filter(|k| active_context.key_is(k, keyword))
-            .collect(),
-        _ => Vec::new(),
-    };
-    keys.sort();
-    keys
+) -> Vec<(&'a String, &'a Json)> {
+    let mut members = sorted_obj(element, false);
+    members.retain(|(k, _)| active_context.key_is(k, keyword));
+    members.sort_by_key(|&(k, _)| k);
+    members
 }
 
 /// The container mapping of `active_property` in `active_context`, or an empty slice.
@@ -1500,29 +1533,6 @@ fn charge_property(members: &[(String, Json)], key: &str) -> Result<(), JsonLdEr
         limits::materialize(key.len() + 1)?;
     }
     Ok(())
-}
-
-/// Appends `value` to the array stored at `key` (JSON-LD `addValue` with `propertyIsArray`):
-/// expansion always accumulates property values into an array. An array `value` contributes
-/// each of its items.
-fn add_value(members: &mut Vec<(String, Json)>, key: &str, value: Json) {
-    if let Json::Arr(items) = value {
-        for it in items {
-            add_value(members, key, it);
-        }
-        return;
-    }
-    match members.iter_mut().find(|(k, _)| k == key) {
-        Some((_, Json::Arr(a))) => a.push(value),
-        Some((_, other)) => {
-            let old = std::mem::replace(other, Json::Arr(Vec::new()));
-            if let Json::Arr(a) = other {
-                a.push(old);
-                a.push(value);
-            }
-        }
-        None => members.push((key.to_string(), Json::Arr(vec![value]))),
-    }
 }
 
 /// Prepends `value` to the array stored at `key`: the index-map steps place the (re-)expanded
@@ -1601,23 +1611,6 @@ mod tests {
     }
 
     #[test]
-    fn add_value_accumulates_into_arrays() {
-        let mut m = Vec::new();
-        add_value(&mut m, "p", Json::Str("a".into()));
-        add_value(&mut m, "p", Json::Str("b".into()));
-        // An array value contributes each of its items.
-        add_value(&mut m, "p", Json::Arr(vec![Json::Str("c".into())]));
-        assert_eq!(
-            obj_get(&m, "p"),
-            Some(&Json::Arr(vec![
-                Json::Str("a".into()),
-                Json::Str("b".into()),
-                Json::Str("c".into()),
-            ]))
-        );
-    }
-
-    #[test]
     fn set_obj_overwrites_in_place() {
         let mut m = Vec::new();
         set_obj(&mut m, "k", raw("1"));
@@ -1645,9 +1638,9 @@ mod tests {
             unreachable!()
         };
         for (ordered, indices) in [(false, [0, 1, 2]), (true, [1, 2, 0])] {
-            let keys = sorted_keys(&obj, ordered);
-            assert_eq!(keys.len(), indices.len());
-            for (key, index) in keys.iter().zip(indices) {
+            let sorted = sorted_obj(&obj, ordered);
+            assert_eq!(sorted.len(), indices.len());
+            for ((key, _), index) in sorted.iter().zip(indices) {
                 assert_eq!(key.as_str(), members[index].0);
                 assert_eq!(key.as_ptr(), members[index].0.as_ptr());
             }

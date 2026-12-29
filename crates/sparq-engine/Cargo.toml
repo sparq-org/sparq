@@ -339,7 +339,7 @@ algebra-rewrite = []
 # collisions eliminated by the same sq-lr2ii machinery that runs today). Only the component
 # hash join requires a cross-component equality. Separately, a mandatory residual literal
 # equality can seed indexed scans of one or two patterns. Both paths decline non-total
-# filters (function calls), triple-term patterns and an armed budget or zk trace.
+# filters (function calls), triple-term patterns and an armed zk trace.
 # OPT-IN and OFF by default: when off, zero of this code compiles and the
 # conjunctive path is byte-identical. No new dependencies, no `unsafe`.
 value-join = []
@@ -397,7 +397,7 @@ required-features = ["vectorized"]
 [dependencies]
 # `version` alongside `path`: cargo uses the path locally and the version on crates.io
 # (required to publish — crates.io strips `path`).
-sparq-core = { path = "../sparq-core", version = "0.1.10", default-features = false }
+sparq-core = { path = "../sparq-core", version = "0.1.10", default-features = false, features = ["iri-resolution"] }
 # [OPUS-4.8] sq-ev41x + sq-hknqs + sq-vezew (epic sq-qonbz): the shared id-level evaluation
 # substrate — the numeric value tower (`Num` / `Dec` / `as_numeric` + XSD lexical helpers,
 # Phase 2), the four id-tuple join kernels (merge / hash / bind / leapfrog-trie behind the
@@ -415,7 +415,7 @@ oxrdf.workspace = true
 spargebra.workspace = true
 # Relative-IRI resolution for IRI()/URI() against the query's BASE (already in the
 # dependency tree via spargebra/oxrdf).
-oxiri = "0.2"
+oxiri = "=0.2.11"
 rustc-hash.workspace = true
 smallvec.workspace = true
 rayon = { workspace = true, optional = true }

@@ -60,10 +60,8 @@ def execution_requirements(event: str, base: str, head: str,
     """Return executor/proof requirements, failing closed on uncertain diffs."""
     if scope not in SCOPES:
         raise ValueError(f"unknown selection scope: {scope!r}")
-    # A push to main is NEVER narrowed by a diff. The post-merge concurrency group keeps only
-    # the newest waiting run, so a replaced run's commits are covered by the run that takes its
-    # place — but `github.event.before` is the PREVIOUS PUSH, not the previous RUN, so a
-    # diff-narrowed batch would classify only the last push and drop the rest. Run in full.
+    # A run on main is NEVER narrowed by a diff: it covers every merge since the suite last ran
+    # (scripts/post_merge_batch.py), and its event does not name them. Run in full.
     if event not in {"pull_request", "merge_group"}:
         return True, True
     if not all(re.fullmatch(r"[0-9a-fA-F]{40}", sha) and set(sha) != {"0"}

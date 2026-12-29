@@ -52,6 +52,12 @@ pub mod trust_wire;
 // Design record: research/odrl-pattern-scoped-targets-2026-07.md.
 #[cfg(feature = "pattern-scope")]
 pub mod pattern_scope;
+// issue #2730: ODRL targets that are part of a graph, read from the policy document.
+#[cfg(all(feature = "pattern-scope", feature = "odrl-bridge"))]
+pub mod pattern_asset;
+// issue #3054: the masked-replica cache and the write generations that keep it current.
+#[cfg(feature = "pattern-scope")]
+mod scope_cache;
 mod rewrite;
 mod scoped;
 // sq-cnuqd (issue #1569): the BOUNDED, SHARDED, `&self`-readable session cache
@@ -262,7 +268,10 @@ pub struct PodStore {
     /// ([`PodStore::update_as`], [`PodStore::put_acl`], …), or — for a caller that makes the
     /// view and the stored provenance follow its edit itself — through
     /// [`PodStore::graph_unchecked_mut`].
-    graph: Graph,
+    graph: StoreGraph,
+    /// The masked replicas and datasets built from `graph` (issue #3054).
+    #[cfg(feature = "pattern-scope")]
+    scope_caches: pattern_scope::ScopeCaches,
     auth: Arc<AuthIndex>,
     epoch: u64,
     // sq-j8qtt (issue #1570): the PERSISTENT structural ACL index — the
@@ -360,6 +369,13 @@ pub struct PodStore {
     /// How many rebuilds were scoped, and how many fell back to a full run.
     rebuilds: (u64, u64),
 }
+
+/// The store's dataset. With `pattern-scope`, every mutable borrow is counted, so a masked
+/// replica is never served after a write to what it copies.
+#[cfg(feature = "pattern-scope")]
+type StoreGraph = scope_cache::VersionedGraph;
+#[cfg(not(feature = "pattern-scope"))]
+type StoreGraph = Graph;
 
 /// The owned session-cache key: the request dimensions ([`Session`] is borrowed, so the
 /// cache owns `String` copies) plus the [`Mode`]. sq-3jtd.6 added the issuer
@@ -527,6 +543,7 @@ impl PodStore {
     /// [`fork`](Graph::fork) of it. A directory-backed input removes reserved slots through
     /// durable drops, retaining its root; if that cannot complete, it uses a fork instead.
     /// Only views materialized by this store are served.
+    #[cfg_attr(not(feature = "pattern-scope"), allow(clippy::useless_conversion))]
     pub fn new(mut graph: Graph) -> PodStore {
         if graph.check_writable().is_err() {
             graph = graph.fork();
@@ -536,7 +553,9 @@ impl PodStore {
             loader::strip_reserved_graphs(&mut graph).expect("a fork is in memory");
         }
         PodStore {
-            graph,
+            graph: graph.into(),
+            #[cfg(feature = "pattern-scope")]
+            scope_caches: Default::default(),
             auth: Arc::new(AuthIndex::default()),
             epoch: 0,
             acl_index: OnceLock::new(), // sq-j8qtt: built lazily on first decide
@@ -1779,9 +1798,7 @@ impl PodStore {
         let grants = |m: Mode| {
             self.odrl.grants(session, m, target) && !self.auth.denies(session, m, target)
         };
-        self.statically_covered.contains(target)
-            && !self.auth.is_withheld(target)
-            && (mode == Mode::Read || !self.group_docs().contains(target))
+        self.odrl_eligible(mode, target)
             && match mode {
                 // `Append` through a `Write` grant needs that grant to stand, an explicit deny
                 // of `Write` included, as well as no deny of `Append` itself.
@@ -1791,6 +1808,14 @@ impl PodStore {
                 }
                 _ => grants(mode),
             }
+    }
+
+    /// Whether an attached permission may grant `mode` on `target`, whoever asks.
+    #[cfg(feature = "odrl-bridge")]
+    fn odrl_eligible(&self, mode: Mode, target: &str) -> bool {
+        self.statically_covered.contains(target)
+            && !self.auth.is_withheld(target)
+            && (mode == Mode::Read || !self.group_docs().contains(target))
     }
 
     /// The provenance an update with `effects` stages (see [`lifecycle`]): the creator and
@@ -1860,15 +1885,16 @@ impl PodStore {
             .scoped
             .as_ref()
             .and_then(|_| scoped::named_by(effects, &self.graph));
+        let graph = self.graph_for_commit(effects);
         #[cfg(test)]
         let committed = update_path_tests::injected_failure_before_commit()
             .map_err(|e| sparq_engine::ApplyError {
                 applied: false,
                 message: e,
             })
-            .and_then(|()| sparq_engine::apply_effects_checked(&mut self.graph, effects));
+            .and_then(|()| sparq_engine::apply_effects_checked(graph, effects));
         #[cfg(not(test))]
-        let committed = sparq_engine::apply_effects_checked(&mut self.graph, effects);
+        let committed = sparq_engine::apply_effects_checked(graph, effects);
         // A commit that applied everything in memory and still failed: the worst case.
         #[cfg(test)]
         let committed = committed.and_then(|()| {
@@ -1923,6 +1949,33 @@ impl PodStore {
             }
         }
         Ok(())
+    }
+
+    /// The dataset, borrowed to apply `effects`: only the graphs they name lose their masked
+    /// replicas.
+    #[cfg(feature = "pattern-scope")]
+    fn graph_for_commit(&mut self, effects: &[sparq_engine::UpdateEffect]) -> &mut Graph {
+        use sparq_engine::UpdateEffect;
+        use spargebra::algebra::GraphTarget;
+        let named: Option<Vec<Term>> = effects
+            .iter()
+            .map(|effect| match effect {
+                UpdateEffect::Delta { slot, .. } => slot.clone(),
+                UpdateEffect::Create(name) => Some(name.clone()),
+                UpdateEffect::Clear(GraphTarget::NamedNode(n))
+                | UpdateEffect::Drop(GraphTarget::NamedNode(n)) => Some(Term::NamedNode(n.clone())),
+                UpdateEffect::Clear(_) | UpdateEffect::Drop(_) => None,
+            })
+            .collect();
+        match named {
+            Some(named) => self.graph.write_only(named),
+            None => &mut self.graph,
+        }
+    }
+
+    #[cfg(not(feature = "pattern-scope"))]
+    fn graph_for_commit(&mut self, _: &[sparq_engine::UpdateEffect]) -> &mut Graph {
+        &mut self.graph
     }
 
     /// What `retained` records as touched once an update changed the graphs `named` lists (with
@@ -2223,7 +2276,7 @@ impl PodStore {
     /// the shard past the call, so the (potentially long) query runs with the lock released.
     /// Generation pinning (#1584): the `auth` snapshot is pinned ONCE per call, so a racing
     /// re-materialization never yields a half-old/half-new set.
-    fn session_sets(&self, s: &Session, mode: Mode) -> SessionSets {
+    fn static_sets(&self, s: &Session, mode: Mode) -> SessionSets {
         let key = (
             s.agent.map(str::to_owned),
             s.client.map(str::to_owned),
@@ -2232,7 +2285,13 @@ impl PodStore {
             mode,
         );
         let auth = Arc::clone(&self.auth);
-        let sets = self.cache.get_or_compute(&key, |entry| entry.fill(&auth, s, mode));
+        self.cache.get_or_compute(&key, |entry| entry.fill(&auth, s, mode))
+    }
+
+    /// [`PodStore::static_sets`] with the attached ODRL policies applied: what `s` may
+    /// access as whole graphs.
+    fn session_sets(&self, s: &Session, mode: Mode) -> SessionSets {
+        let sets = self.static_sets(s, mode);
         // Attached ODRL policies apply on top of the cached static set (issue #6743): a
         // permission adds a stored graph, a prohibition removes one.
         #[cfg(feature = "odrl-bridge")]
@@ -2266,9 +2325,31 @@ impl PodStore {
     /// Fail-closed like [`PodStore::accessible`]: an un-materialized store or a
     /// grant-less session yields a view over the empty graph set, under which every
     /// graph is indistinguishable from absent.
+    ///
+    /// A graph an attached pattern rule leaves partly visible is not in it, since a view
+    /// shows a graph whole or not at all; `scoped_dataset` (feature `pattern-scope`) gives
+    /// the dataset that has its visible part.
     pub fn view_for(&self, s: &Session, mode: Mode) -> DatasetView<'_> {
-        let named = self.accessible_set(s, mode);
+        #[cfg_attr(not(feature = "pattern-scope"), allow(unused_mut))]
+        let mut named = self.accessible_set(s, mode);
+        // The other modes are already gone from a partly visible graph.
+        #[cfg(feature = "pattern-scope")]
+        if mode == Mode::Control {
+            for (name, _) in self.pattern_scopes(s, mode) {
+                Arc::make_mut(&mut named).remove(&name);
+            }
+        }
         DatasetView { base: &self.graph, named, default: DefaultGraphMode::Empty }
+    }
+
+    /// Run `f` under the view a query by `s` in `mode` evaluates in: [`PodStore::view_for`],
+    /// or the masked dataset when an attached pattern rule leaves some graph partly visible.
+    fn with_query_view<T>(&self, s: &Session, mode: Mode, f: impl FnOnce(&DatasetView) -> T) -> T {
+        #[cfg(feature = "pattern-scope")]
+        if let Some(masked) = self.pattern_dataset(s, mode) {
+            return f(&masked.view());
+        }
+        f(&self.view_for(s, mode))
     }
 
     /// Evaluate `sparql` as `session`: apply the spec-conformant read-path rewrite
@@ -2329,7 +2410,7 @@ impl PodStore {
     /// ```
     pub fn query_as(&self, s: &Session, mode: Mode, sparql: &str) -> Result<QueryResult, String> {
         let wrapped = wrap_read(sparql)?;
-        sparq_engine::query_view(&self.view_for(s, mode), &wrapped)
+        self.with_query_view(s, mode, |v| sparq_engine::query_view(v, &wrapped))
     }
 
     /// [`PodStore::query_as`], returning the SPARQL 1.1 JSON results serialization
@@ -2350,7 +2431,9 @@ impl PodStore {
         budget: &sparq_engine::QueryBudget,
     ) -> Result<String, String> {
         let wrapped = wrap_read(sparql)?;
-        sparq_engine::query_json_view_with_budget(&self.view_for(s, mode), &wrapped, budget)
+        self.with_query_view(s, mode, |v| {
+            sparq_engine::query_json_view_with_budget(v, &wrapped, budget)
+        })
     }
 
     /// ASK as `session` through the view path ([`sparq_engine::ask_view`]): `true`
@@ -2359,7 +2442,7 @@ impl PodStore {
     /// `solid-sparql-query` union-default opt-in like [`PodStore::query_as`].
     pub fn ask_as(&self, s: &Session, mode: Mode, sparql: &str) -> Result<bool, String> {
         let wrapped = wrap_read(sparql)?;
-        sparq_engine::ask_view(&self.view_for(s, mode), &wrapped)
+        self.with_query_view(s, mode, |v| sparq_engine::ask_view(v, &wrapped))
     }
 
     /// [`PodStore::query_as`] over the **v1 rewrite path**: inject a `FROM NAMED`
@@ -2383,9 +2466,18 @@ impl PodStore {
     ///
     /// As [`PodStore::query_as`].
     pub fn query_as_rewrite(&self, s: &Session, mode: Mode, sparql: &str) -> Result<QueryResult, String> {
-        let allowed = self.accessible(s, mode);
-        let rewritten = rewrite_for(sparql, &allowed)?;
-        sparq_engine::query(&self.graph, &rewritten)
+        self.with_query_view(s, mode, |v| {
+            let mut allowed: Vec<NamedNode> = v
+                .named
+                .iter()
+                .filter_map(|n| match n {
+                    Term::NamedNode(n) => Some(n.clone()),
+                    _ => None,
+                })
+                .collect();
+            allowed.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+            sparq_engine::query(v.base, &rewrite_for(sparql, &allowed)?)
+        })
     }
 
     /// Apply a SPARQL Update as `session`, **enforcing write access control** — the
@@ -2553,12 +2645,20 @@ impl PodStore {
         // anything is applied (fail-closed); this static check fails fast.
         let auth = Arc::clone(&self.auth);
         let upd = sparq_engine::parse_update_rec2013(sparql)?;
+        #[cfg(all(feature = "pattern-scope", feature = "odrl-bridge"))]
+        if self.pattern_update(s, sparql, &upd, acp, budget)? {
+            return Ok(());
+        }
         // Every pattern the update evaluates runs under the session's read view, the same
         // graph set `view_for` gives a query, so an unreadable graph is never evaluated.
         // Only a `DELETE`/`INSERT … WHERE` evaluates one, so the view is fetched only then.
         let reads = update::evaluates_patterns(&upd).then(|| self.accessible_set(s, Mode::Read));
         if let Some(reads) = &reads {
-            update::scope_reads(&upd, reads)?;
+            #[cfg(feature = "pattern-scope")]
+            let partial = !self.pattern_scopes(s, Mode::Read).is_empty();
+            #[cfg(not(feature = "pattern-scope"))]
+            let partial = false;
+            update::scope_reads(&upd, reads, partial)?;
         }
         // Attached policies grant changes to data only: in a request that also manages graphs
         // (`CLEAR`, `DROP`, `CREATE`, `LOAD`, `COPY`, `MOVE`), every write rests on the static
@@ -2787,7 +2887,10 @@ impl PodStore {
         if let Some(retained) = &mut self.scoped {
             retained.overlaid = true;
         }
-        self.may_install_grants().then_some(&mut self.graph)
+        if !self.may_install_grants() {
+            return None;
+        }
+        Some(&mut self.graph)
     }
 
     /// Rebuild the bridged grants from the ledger's baseline, as [`PodStore::grant_view`]
@@ -3218,6 +3321,43 @@ impl PodStore {
     #[cfg(feature = "odrl-bridge")]
     pub fn attach_odrl_policy(&mut self, policy: sparq_policy::ValidatedPolicy) -> Result<(), String> {
         self.odrl.attach(policy)
+    }
+
+    /// Attach the ODRL policy the document `policy_graph` states (its default graph), with
+    /// its pattern assets: a rule may target part of a graph, a [`pattern_asset`], as well as
+    /// a graph or a collection. Issue #2730.
+    ///
+    /// The policy is evaluated per request as with [`PodStore::attach_odrl_policy`], and a
+    /// prohibition on a pattern asset holds whatever grants the rest of the graph. For a
+    /// session it applies to:
+    ///
+    /// - every query entry point evaluates over a dataset without the hidden triples, so no
+    ///   query form can observe them;
+    /// - the graph is not one the session may access as a whole ([`PodStore::decide`],
+    ///   [`PodStore::accessible`], [`PodStore::view_for`] and `WAC-Allow` say no), since a
+    ///   caller acting on a yes could serve or change all of it. Serve the visible part from
+    ///   [`PodStore::scoped_dataset`];
+    /// - an update's `WHERE` matches only what the session's queries see, and each triple an
+    ///   update inserts or deletes must be one the session may change: none under a
+    ///   prohibition of a read or change action. The graph cannot be cleared, dropped, copied
+    ///   or moved, nor be involved in a request of several operations with a `WHERE`.
+    ///
+    /// A permission on one covers its triples, on the graphs a whole-graph permission could
+    /// apply to, and grants no mode on the graph itself: `odrl:read` shows them to queries,
+    /// `odrl:append` lets updates insert them, `odrl:modify` with `odrl:delete` insert and
+    /// delete them.
+    ///
+    /// The document's `odrl:partOf` statements about collections its rules target are
+    /// recorded too, as [`PodStore::add_odrl_asset_membership`] would, so a rule on a
+    /// collection covers the pattern assets in it. `policy_graph` is trusted input, as there.
+    ///
+    /// # Errors
+    ///
+    /// As [`PodStore::attach_odrl_policy`]; also when the document does not parse as a policy
+    /// or states a malformed pattern asset. Nothing is attached then.
+    #[cfg(all(feature = "pattern-scope", feature = "odrl-bridge"))]
+    pub fn attach_odrl_policy_graph(&mut self, policy_graph: &Graph) -> Result<(), String> {
+        self.odrl.attach_graph(policy_graph)
     }
 
     /// Record trusted `asset odrl:partOf collection` evidence for attached policies.

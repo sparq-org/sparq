@@ -53,6 +53,12 @@
     "sparq-e2ee-ng": {
       "floor": 92
     },
+    "sparq-e2ee-ng-broker": {
+      "floor": 92
+    },
+    "sparq-e2ee-sync": {
+      "floor": 92
+    },
     "sparq-engine-serialize": {
       "floor": 90,
       "note": "[OPUS-4.8] sq-qcnn.33: raised floor 88->90. Added DIRECT, value-asserting unit tests for previously-uncovered public functions and code paths in serialize.rs, compact.rs, and frame.rs: write_iri keep-existing-best arm (bns.len()>=ns.len() guard), escape_iri control-char/special-char branch, write_term_full lang-tagged and non-xsd:string typed-literal arms + Triple arm (quoted-triple), write_trig_pretty abbreviate=false named-graph path + blank-node named-graph arm, graph_to_trig_pretty direct call; parse_context_json trailing-chars guard; JsonParser::parse_number + parse_array comma arm + parse_string escape sequences (quote, backslash, forward-slash, \\uXXXX, multi-byte UTF-8, control escapes); Embed::parse Json::Raw(true/false) arms; Flags::updated_by top-level @omitDefault; match_type wildcard @type:{} + match-none @type:[] + array @type:[T1,T2]. Measured line% 92.99 (4601/4948) WITH --features serialize-rdf,streaming-serialization; floor = floor(92.99) - 2 margin = 90. Conservative work-box seed; CI's --check-robust is the ratchet of record. [SONNET-4.6] sq-qcnn.33"
@@ -170,6 +176,10 @@
       "floor": 90,
       "note": "[OPUS-4.8] sq-bif.7: OPT-IN ODRL usage-control policy. The stateless evaluator (parse/eval/compare/hierarchy) is default-on; measured WITH --features count-enforcement (the stateful odrl:count counter-store modules count/count_file/count_backend + their #![cfg(feature)] integration tests — see scripts/coverage.sh measure() case; a default build compiles that surface out). Measured line% 92.79 (1429/1540); floor = floor(measured) - 2 margin. Conservative work-box seed; CI's --check-robust is the ratchet of record."
     },
+    "sparq-policy-wasm": {
+      "floor": 0,
+      "note": "wasm bundle (cdylib+rlib). Its #[wasm_bindgen] API is tested by `wasm-pack test --node`, which native llvm-cov does not see. Floor 0, presence-gated; not measured by scripts/coverage.sh."
+    },
     "sparq-prov": {
       "floor": 98,
       "note": "[OPUS-4.8] sq-qcnn.20: OPT-IN W3C PROV-O lineage. CONSTRUCT/UPDATE lineage core is default-on; measured WITH --features reason. sq-qcnn.20 raised line% from 96.70 to 100.00 (all lines hit in both feature states); floor = floor(100) - 2 = 98. Mutations killed: fnv1a XOR-fold (^= -> |= in lib.rs) killed by minted_iri_has_exact_known_value; civil_from_days century-correction (+ doe/36524 -> - doe/36524) killed by year_2100_first_century_correction_date; reason.rs hash mix killed by exact_content_addressed_iris_for_dog_setup_proof. Provably-equivalent survivors (~53): all is_multi_op/has_top_level_semicolon guard mutations (two-pass design — any is_multi_op mis-track causes early has_top_level_semicolon call which independently re-scans to the correct answer); strip_prologue loop-bound guard (i <= rest.len() is always true, unreachable branch); pre-epoch civil_from_days branches (era < 0 paths only reachable for dates before 0000-01-01, no SPARQL xsd:dateTime uses those); year-2400+ civil_from_days branch (doe/146096 term only changes for Gregorian era >= 2, i.e. after ~2800-03-01). Conservative work-box seed; CI is the ratchet of record."
@@ -277,6 +287,10 @@
     },
     "sparq-zk-compose": {
       "floor": 85
+    },
+    "sparq-zk-exact": {
+      "floor": 0,
+      "note": "The full exact proof suites run in zk-exact-engine. A short suite runs in ci-fast on crate changes and when the planner falls back to everything. The shared coverage shards do not repeat the proof suites serially. The test count and required test names are checked separately."
     },
     "sparq-zk-query": {
       "floor": 84
