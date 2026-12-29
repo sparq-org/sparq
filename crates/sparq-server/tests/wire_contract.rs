@@ -680,9 +680,20 @@ async fn class_429_concurrency_shed() {
         }
     }
     const SLOW: &str = "PREFIX ex: <http://ex/> SELECT * WHERE { ?a ex:e ?b . ?c ex:e ?d . ?e ex:e ?f }";
+    // How long this keeps probing for the `429`, and how finely. The window is what a
+    // loaded runner gets to hand the occupying request its slot; the interval only decides
+    // how soon after that the probe notices.
+    const PROBE_INTERVAL: Duration = Duration::from_millis(50);
+    const PROBES: u32 = 100;
+    const WINDOW: Duration = Duration::from_millis(PROBE_INTERVAL.as_millis() as u64 * PROBES as u64);
     let config = ServerConfig {
         max_concurrent: 1,
-        query_timeout: Some(Duration::from_secs(30)),
+        // The occupying query runs on the blocking pool, so the test's runtime cannot be
+        // dropped until this budget expires — it is the whole cost of the test. The budget
+        // only has to OUTLAST the probing below: the occupant is spawned before the first
+        // probe, so its budget starts no earlier than the window does and the slot is still
+        // held at the last probe.
+        query_timeout: Some(WINDOW + Duration::from_secs(1)),
         ..ServerConfig::default()
     };
     let base = spawn_with(&ttl, config).await;
@@ -695,8 +706,8 @@ async fn class_429_concurrency_shed() {
             .await;
     });
     let mut shed = None;
-    for _ in 0..50 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    for _ in 0..PROBES {
+        tokio::time::sleep(PROBE_INTERVAL).await;
         let resp = client()
             .get(format!("{base}/sparql"))
             .query(&[("query", "SELECT ?s WHERE { ?s <http://ex/e> ?o } LIMIT 1")])
