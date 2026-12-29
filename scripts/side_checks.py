@@ -46,7 +46,7 @@ from lib.post_merge import glob, pattern_ok  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 
 #: What decides what runs. A change to any of these runs everything.
-DECIDING = ("scripts/side_checks.py", "scripts/lib/post_merge.py",
+DECIDING = ("scripts/side_checks.py", "scripts/lib/__init__.py", "scripts/lib/post_merge.py",
             ".github/workflows/docs-quality.yml")
 #: The named sets.
 SETS = {

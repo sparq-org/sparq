@@ -169,7 +169,7 @@ jobs:
           node --test site/test/repo-links.test.mjs
 
           # THE CRATE TREE: what is measured and what ci-fast selects follow the workspace.
-          # needs: tools crates/**
+          # needs: tools crates/** bench/coverage-floor.json
           python3 scripts/tests/test_coverage_shards.py
           python3 scripts/tests/test_feature_matrix_assemble.py
           python3 scripts/tests/test_ci_select.py
