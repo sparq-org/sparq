@@ -1,0 +1,14 @@
+{
+ "pr": 7955,
+ "sha": "324a147634d11c032331f87059ec7632cf1ddf59",
+ "title": "feat(lws): keep each snapshot's key list in the object store",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNHYNnUxLEctS3Hgm5rL7by",
+ "joined": "2026-12-29T22:23:46.477445+00:00",
+ "hold_from": "2026-12-29T22:23:46.477445+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
