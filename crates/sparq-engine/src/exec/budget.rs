@@ -509,17 +509,17 @@ pub(crate) fn exhausted(rows: usize) -> bool {
         return true;
     }
     if let Some(cancel) = a.cancel {
-        // SAFETY: `CancelPtr`'s nested-frame invariant keeps this pointer
-        // owned by a live QueryBudget, also when restoring a parent frame.
-        // Relaxed is sufficient because cancellation gates control flow only;
-        // it never publishes or guards a shared query buffer. If that changes,
-        // the load/store pair must become Acquire/Release.
         #[cfg(test)]
         let pulse = PULSE_ANY_POLL.get().then(worker_pulse).flatten();
         #[cfg(test)]
         if let Some(flag) = &pulse {
             flag.store(true, Ordering::Relaxed);
         }
+        // SAFETY: `CancelPtr`'s nested-frame invariant keeps this pointer
+        // owned by a live QueryBudget, also when restoring a parent frame.
+        // Relaxed is sufficient because cancellation gates control flow only;
+        // it never publishes or guards a shared query buffer. If that changes,
+        // the load/store pair must become Acquire/Release.
         if unsafe { cancel.0.as_ref() }.load(Ordering::Relaxed) {
             #[cfg(test)]
             if let Some(flag) = pulse {
