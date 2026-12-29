@@ -1989,10 +1989,10 @@ class Wiring(unittest.TestCase):
         self.assertTrue(would_run(step, values))
 
     def test_the_full_differential_grid_runs_after_the_merge_and_not_before(self):
-        """The engine's id-fold differential walks every PAIR of its three axes by
-        default and the three-way corners only when this is set. The required check's
-        budget is the reason it is unset there — on BOTH tiers, which
-        docs/branch-protection.md records; every run after a merge sets it."""
+        """The largest differentials run a sample of their expensive cases by default and
+        all of them only when this is set. The required check's budget is the reason it is
+        unset there — on BOTH tiers, which docs/branch-protection.md records; every run
+        after a merge sets it."""
         flag = "SPARQ_FULL_DIFFERENTIALS"
         self.assertNotIn(flag, self.text, "the pull-request check must not pay for the corners")
         for path in (MAIN_FILE, ci_fast_scope.ROOT / ".github/workflows/ci.yml"):

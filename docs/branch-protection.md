@@ -220,10 +220,10 @@ and the slow list. Neither is the whole workspace: `cargo test --workspace`,
   non-host feature legs (the wasm32-target clippy runs) stay in `ci.yml`. `vendor/**` selects
   the whole set on the original run. `zk/**` is inert here and its own suites,
   including the detached evaluator's rustdoc, run after the merge.
-- **The three-way corners of the engine's id-fold differential.** `SPARQ_FULL_DIFFERENTIALS`
-  is set wherever the suites run after a merge and deliberately **not** in the gate, on
-  either tier: without it `crates/sparq-engine/src/exec/id_groups_tests.rs` walks every
-  pair of its three axes but not the three-way corners.
+- **Every combination of the largest differentials.** `SPARQ_FULL_DIFFERENTIALS` is set
+  wherever the suites run after a merge and deliberately **not** in the gate, on either
+  tier. Without it a few tests of `sparq-engine`, and one of `sparq-solid`, run all of
+  their cheap cases and a sample of the expensive ones; each test says which.
 - **Proof tests.** A dependency change alone leaves the proof suites to `main` on
   either tier. A verified repeat also skips them for direct changes. Full Clippy
   still compiles each affected proof crate, including both for a shared input.

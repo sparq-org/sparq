@@ -550,6 +550,8 @@ fn evaluation_limits_keep_the_general_path() {
 
 /// Compare the same column layout and input order in both loops. A private
 /// pool lets the bypass cover every worker without affecting other tests.
+/// The parallel size reads the same four rows again and again, so without
+/// `SPARQ_FULL_DIFFERENTIALS` it runs a sample of the expressions.
 #[test]
 fn filter_bind_select_and_order_match_with_borrowing_disabled() {
     let graph = graph();
@@ -575,7 +577,11 @@ fn filter_bind_select_and_order_match_with_borrowing_disabled() {
                 b.rows.iter().cycle().take(n).cloned().collect(),
             )
         };
-        for &source in EXPRESSIONS.iter().chain(NUMERIC) {
+        for (i, &source) in EXPRESSIONS.iter().chain(NUMERIC).enumerate() {
+            let sampled = i % 8 == 0 || source == "LANG(?x)";
+            if n > b.rows.len() && !sampled && !super::id_groups_tests::full_differential_grid() {
+                continue;
+            }
             // SELECT expressions and BIND lower to the same Extend operator.
             let e = expression(source);
             let (expression, variable) =
