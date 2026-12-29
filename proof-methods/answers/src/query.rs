@@ -104,43 +104,26 @@ pub(crate) fn check(
                 {
                     return Err(Rejection::ResultForm);
                 }
-                // The exact method and both zkRDF matches profiles use lexical
-                // N-Triples order. The circuit numbers blanks before its
-                // public sort.
-                if !exact
-                    && method.iri != sparq_zk_query::request::METHOD
-                    && !matches!(
-                        profile,
-                        Some(sparq_zkrdf::Profile::Matches | sparq_zkrdf::Profile::TypedMatches)
-                    )
+                // Authenticated matches fill the limit or refuse.
+                if extended
+                    && matches!(pattern, G::Slice { length: Some(n), .. } if *n != rows.len())
                 {
-                    auth::check_select(&query, variables, rows)
-                        .map_err(|_| Rejection::ResultForm)?;
+                    return Err(Rejection::ResultForm);
+                }
+                // The circuit numbers blanks before its public sort.
+                if method.iri != sparq_zk_query::request::METHOD {
+                    // The exact method declares its own ORDER BY sequence.
+                    let check = if exact {
+                        auth::check_select_with_method_order
+                    } else {
+                        auth::check_select
+                    };
+                    check(&query, variables, rows).map_err(|_| Rejection::ResultForm)?;
                     return Ok(patterns);
                 }
-                let inner = if exact {
-                    // An exact slice can return fewer rows than its limit.
-                    let mut inner = pattern;
-                    while let G::Distinct { inner: a }
-                    | G::Reduced { inner: a }
-                    | G::Slice { inner: a, .. } = inner
-                    {
-                        inner = a;
-                    }
-                    inner
-                } else {
-                    let pattern = match pattern {
-                        G::Slice {
-                            inner,
-                            length: Some(n),
-                            ..
-                        } if extended && *n == rows.len() => inner.as_ref(),
-                        other => other,
-                    };
-                    match pattern {
-                        G::Distinct { inner } => inner.as_ref(),
-                        _ => pattern,
-                    }
+                let inner = match pattern {
+                    G::Distinct { inner } => inner.as_ref(),
+                    _ => pattern,
                 };
                 let G::Project {
                     variables: expected,

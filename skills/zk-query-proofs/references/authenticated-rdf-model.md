@@ -166,6 +166,9 @@ names in code-point order. The check accepts either order for rows that
 differ only in blank nodes. It checks adjacent rows for
 bags and for `ORDER BY` on projected variables. An expression or a hidden
 key leaves only the order check to the method's evidence.
+`check_select_with_method_order` leaves the order of every `ORDER BY` query to
+that evidence. Use it for a method that declares its own sequence, such as the
+exact method.
 
 ## Commitment and journal
 

@@ -176,16 +176,23 @@ fn inner(profile: Profile, req: &Request, digest: Digest) -> QueryRequest {
     }
 }
 
+// The proof keeps its own row sequence. The envelope shows canonical row order.
 fn answer(result: NativeAnswer) -> Answer {
     match result {
         NativeAnswer::Ask(value) => Answer::Ask(value),
         NativeAnswer::Construct { nquads } => Answer::Construct { nquads },
         NativeAnswer::Select { variables, rows } => Answer::Select {
             variables,
-            rows: rows
-                .into_iter()
-                .map(|row| row.into_iter().map(|t| Some(t.to_string())).collect())
-                .collect(),
+            rows: {
+                let mut rows: Vec<Vec<_>> = rows
+                    .into_iter()
+                    .map(|row| row.into_iter().map(Some).collect())
+                    .collect();
+                rows.sort_by(|a, b| sparq_engine::canonical::row_order(a, b, None));
+                rows.into_iter()
+                    .map(|row| row.into_iter().map(|t| t.map(|t| t.to_string())).collect())
+                    .collect()
+            },
         },
     }
 }

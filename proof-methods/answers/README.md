@@ -203,10 +203,10 @@ blank nodes differ, the credential's own label order is visible.
 
 `verify` returns `Rejection::ResultForm` for a wrong projection, row width,
 term spelling, language tag case, first-use label or checkable row order.
-Three encodings keep their own checks. The circuit numbers blank nodes before
-the public sort, so `_:b1` can appear before `_:b0`. The exact method and both
-zkRDF matches profiles sort N-Triples strings, so `"a"` can appear before
-`<urn:z>`.
+The zkRDF matches methods sort the proved rows into this order for the answer.
+The exact method follows it too, but declares its own sequence for `ORDER BY`
+queries, which its proof establishes. The circuit keeps its own check. It
+numbers blank nodes before the public sort, so `_:b1` can appear before `_:b0`.
 
 ### Full and selective disclosure
 

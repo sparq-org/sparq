@@ -133,7 +133,7 @@ mod mldsa;
 pub mod sd;
 pub use crate::v3::credential::canonical_select;
 #[cfg(not(target_os = "zkvm"))]
-pub use crate::v3::credential::check_select;
+pub use crate::v3::credential::{check_select, check_select_with_method_order};
 #[cfg(not(target_os = "zkvm"))]
 pub use dataset::query_shape;
 pub use dataset::{EBV_SEMANTICS, check_dataset_query, check_query, contains_graph};

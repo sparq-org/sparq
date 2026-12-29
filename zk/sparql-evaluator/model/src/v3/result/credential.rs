@@ -129,6 +129,31 @@ pub fn check_select(
     variables: &[String],
     rows: &[Vec<Option<String>>],
 ) -> Result<(), Rejected> {
+    check_table(query, variables, rows, false)
+}
+
+/// As [`check_select`], for a method that declares its own order for ORDER BY
+/// queries. The order of their rows is left to the method's evidence. Bags
+/// still follow the canonical row order.
+///
+/// # Errors
+/// As [`check_select`], except for the order of ORDER BY rows.
+#[cfg(not(target_os = "zkvm"))]
+pub fn check_select_with_method_order(
+    query: &spargebra::Query,
+    variables: &[String],
+    rows: &[Vec<Option<String>>],
+) -> Result<(), Rejected> {
+    check_table(query, variables, rows, true)
+}
+
+#[cfg(not(target_os = "zkvm"))]
+fn check_table(
+    query: &spargebra::Query,
+    variables: &[String],
+    rows: &[Vec<Option<String>>],
+    method_order: bool,
+) -> Result<(), Rejected> {
     use spargebra::algebra::{Expression, GraphPattern as G, OrderExpression};
     use std::collections::HashMap;
 
@@ -163,6 +188,7 @@ pub fn check_select(
     // Only an OrderBy directly inside the outer projection orders this table.
     // Never look through a second projection into a subquery.
     let keys = match inner.as_ref() {
+        G::OrderBy { .. } if method_order => None,
         G::OrderBy { expression, .. } => expression
             .iter()
             .map(|condition| {

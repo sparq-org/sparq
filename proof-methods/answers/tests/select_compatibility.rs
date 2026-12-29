@@ -1,4 +1,4 @@
-//! SELECT forms fixed by the other proof methods.
+//! SELECT forms of the circuit and of the zkRDF matches methods.
 #[allow(dead_code)]
 #[path = "../examples/answers/scenario.rs"]
 mod scenario;
@@ -66,11 +66,11 @@ fn circuit_numbers_blank_nodes_before_sorting_the_released_rows() {
 }
 
 #[test]
-fn zkrdf_matches_release_literals_before_iris() {
+fn zkrdf_matches_release_iris_before_literals() {
     let doc = format!("{VC}<urn:account> <urn:p> <urn:z> .\n<urn:account> <urn:p> \"a\" .\n");
     let key = sparq_zkrdf::bbs::SecretKey::generate();
     use sparq_zkrdf::Profile;
-    let methods: [(&dyn ProofMethod, _, _); 2] = [
+    let methods: [(&dyn ProofMethod, _, _); 3] = [
         (
             &ZkRdfMatches,
             Profile::Matches,
@@ -80,6 +80,11 @@ fn zkrdf_matches_release_literals_before_iris() {
             &ZkRdfTypedMatches,
             Profile::TypedMatches,
             Key::BbsTypedMatches(key.public_key()),
+        ),
+        (
+            &ZkRdfCompactMatches,
+            Profile::CompactMatches,
+            Key::BbsCompactMatches(key.public_key()),
         ),
     ];
     for (method, profile, public) in methods {
@@ -99,7 +104,7 @@ fn zkrdf_matches_release_literals_before_iris() {
             accepted.result,
             Answer::Select {
                 variables: vec!["v".into()],
-                rows: vec![vec![Some("\"a\"".into())], vec![Some("<urn:z>".into())]],
+                rows: vec![vec![Some("<urn:z>".into())], vec![Some("\"a\"".into())]],
             }
         );
     }
