@@ -1294,6 +1294,11 @@ What the server exposes, all discoverable from the storage description
   (`authn-saml`). `LwsConfig::register_suite` offers one (never for a token type an offered
   suite takes), `LwsConfig::suites` lists them, and the metadata lists their token and
   identifier types. `SOLID_SERVER_LWS_AUTHN` picks among the suites built in.
+  Rust suites using `sparq_lws_authn::jose` exchange `p256::PublicKey` from `p256` 0.14.
+  The SAML `TrustKey::P256` and SSI `MultikeyPublic::P256` variants carry the
+  same type. With a `p256::ecdsa::SigningKey`, use `jose::sign_es256(&key, message)`
+  for the same deterministic signature as `EcKey::sign`. Call `to_bytes()` on the
+  result for raw JWS bytes. The server's signing key files still use P-256 JWKs.
   Storage requests take `Authorization: Bearer <access token>`; a missing or bad token
   gets `401` with `WWW-Authenticate: Bearer resource_metadata="…", realm="…", as_uri="…"`.
   For paths without dot segments, each challenge names RFC 9728 metadata for the exact

@@ -4,6 +4,8 @@
 mod attested;
 mod circuit;
 mod disclosure;
+#[path = "../../../crates/sparq-lws-authn/src/es256.rs"]
+mod es256;
 mod exact;
 mod query;
 mod request;

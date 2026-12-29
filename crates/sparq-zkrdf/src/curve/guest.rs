@@ -1,7 +1,7 @@
 //! The backend for the zkVM guest. The guest patches `bls12_381` to a fork
 //! whose field operations are zkVM instructions.
 use bls12_381::{G1Affine, G2Affine, G2Projective};
-use elliptic_curve::hash2curve::ExpandMsgXmd;
+use hash2curve::ExpandMsgXmd;
 
 mod field;
 mod g1;

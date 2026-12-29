@@ -3,7 +3,6 @@
 //! uses the same core operations under a separate identifier (section 3.8).
 use crate::curve::{self, scalar_bytes, text, Key, Point, Scalar, Term};
 use crate::{Error, Result};
-use elliptic_curve::hash2curve::{ExpandMsg, ExpandMsgXmd, Expander};
 use ff::Field;
 // The guest backend has methods of its own with these names.
 #[cfg_attr(target_os = "zkvm", allow(unused_imports))]
@@ -14,7 +13,6 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 
-type Xmd = ExpandMsgXmd<Sha256>;
 const API: &[u8] = b"BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_H2G_HM2S_";
 pub(crate) const RDF: &[u8] = b"BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_V1_";
 const P1: &str = "a8ce256102840821a3e94ea9025e4662b205762f9776b3a766c872b948f1fd225e7c59698588e70d11406d161b4e28c9";
@@ -55,7 +53,7 @@ impl SecretKey {
     // Derive the issuer's order key once per issuance. Only this
     // profile-specific key is used to authenticate individual lines.
     pub(crate) fn statement_order(&self, header: &[u8]) -> impl Fn(&str) -> [u8; 32] {
-        use hmac::{Hmac, Mac};
+        use hmac::{Hmac, KeyInit, Mac};
         let mut derive = Hmac::<Sha256>::new_from_slice(&scalar_bytes(&self.0))
             .expect("HMAC accepts any key length");
         derive.update(b"SPARQ_ZKRDF_LINE_ORDER_KEY_");
@@ -230,9 +228,7 @@ fn generators(api: &'static [u8], count: usize) -> Vec<Arc<Generator>> {
     let dst = [api, b"SIG_GENERATOR_DST_"].concat();
     let expand = |input: &[&[u8]]| {
         let mut out = [0; 48];
-        Xmd::expand_message(input, &[&seed_dst], 48)
-            .unwrap()
-            .fill_bytes(&mut out);
+        curve::expand_message(input, &seed_dst, &mut out);
         out
     };
     let mut sequence = found.unwrap_or_else(|| Sequence {
