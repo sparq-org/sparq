@@ -427,6 +427,11 @@ class Cancelled(AlertCase):
         self.handle(2, "success", job("a", "success"))
         self.assertIn("passes again", self.body)
 
+    def test_a_run_with_a_job_still_waiting_for_a_runner_lane_files_nothing(self):
+        # `gh run rerun` can reopen a run between its completion event and this read.
+        self.handle(1, None, job("done", "failure", "boom"), job("waiting", None))
+        self.assertEqual(self.github.issues, [])
+
     def test_other_conclusions(self):
         self.handle(1, "timed_out", job("a", "timed_out"))
         self.handle(3, "skipped", lane="fuzz.yml")
@@ -669,9 +674,9 @@ class Wiring(unittest.TestCase):
         self.assertFalse({"ref", "repository"} & set(checkout["with"]))
         self.assertIs(checkout["with"]["persist-credentials"], False)
         self.assertEqual(step["env"]["RUN_ID"], "${{ github.event.workflow_run.id }}")
-        self.assertEqual(alert["concurrency"], {
-            "group": "nightly-alerts-${{ github.event.workflow_run.workflow_id }}",
-            "cancel-in-progress": False})
+        # One group for every alert, so two of one lane never race. `queue: max` keeps all
+        # that wait; the default would cancel all but the newest and lose their failures.
+        self.assertEqual(alert["concurrency"], {"group": "nightly-alerts", "queue": "max"})
         self.assertNotIn("${{", step["run"])
         self.assertNotIn("continue-on-error", step)
 

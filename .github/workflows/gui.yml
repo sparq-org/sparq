@@ -112,6 +112,9 @@ jobs:
   gui-app:
     name: "operational GUI frontend (build, lint, typecheck, mocked-IPC e2e)"
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-4' || format('{0}-gui-app', github.run_id) }}
+      queue: max
     timeout-minutes: 35
     outputs:
       exported: ${{ steps.export.outcome }}
@@ -244,6 +247,9 @@ jobs:
   tauri-build:
     name: "GUI build + clippy (${{ matrix.label }}${{ (matrix.label == 'arm64-darwin' || matrix.label == 'x64-darwin') && ', advisory' || '' }})"
     runs-on: ${{ matrix.os }}
+    concurrency:
+      group: ${{ github.event_name == 'push' && matrix.lane || format('{0}-tauri-build-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     continue-on-error: ${{ matrix.label == 'arm64-darwin' || matrix.label == 'x64-darwin' }}
     timeout-minutes: 45
     strategy:
@@ -254,11 +260,11 @@ jobs:
       # requests at all, so the former PR-only x64-Linux subset is gone with the trigger.
       matrix:
         include:
-          - { os: macos-15, label: arm64-darwin }
-          - { os: macos-15-intel, label: x64-darwin }
-          - { os: ubuntu-latest, label: x64-linux }
-          - { os: ubuntu-24.04-arm, label: arm64-linux }
-          - { os: windows-latest, label: win-x64 }
+          - { os: macos-15, label: arm64-darwin, lane: post-merge-lane-5 }
+          - { os: macos-15-intel, label: x64-darwin, lane: post-merge-lane-6 }
+          - { os: ubuntu-latest, label: x64-linux, lane: post-merge-lane-3 }
+          - { os: ubuntu-24.04-arm, label: arm64-linux, lane: post-merge-lane-7 }
+          - { os: windows-latest, label: win-x64, lane: post-merge-lane-8 }
     defaults:
       run:
         working-directory: gui/src-tauri
@@ -395,6 +401,9 @@ jobs:
     needs: gui-app
     if: ${{ !cancelled() && needs.gui-app.outputs.exported == 'success' }}
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-6' || format('{0}-tauri-e2e', github.run_id) }}
+      queue: max
     continue-on-error: true
     timeout-minutes: 40
     env:

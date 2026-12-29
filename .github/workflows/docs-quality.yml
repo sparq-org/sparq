@@ -169,6 +169,9 @@ jobs:
   quick-gates:
     name: docs-quality quick-gates
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-7' || format('{0}-quick-gates', github.run_id) }}
+      queue: max
     # `dorny/paths-filter` lists a pull request's files through the API, which needs
     # `pull-requests: read`; a job-level block replaces the workflow's, so repeat `contents`.
     permissions:
@@ -1206,6 +1209,9 @@ jobs:
   quick-advisory:
     name: docs-quality quick-advisory (advisory)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-5' || format('{0}-quick-advisory', github.run_id) }}
+      queue: max
     continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

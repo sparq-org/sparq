@@ -176,6 +176,9 @@ jobs:
     # regression in them cannot accept a forged proof. forge-suite is the pre-merge leg.
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-1' || format('{0}-query-package', github.run_id) }}
+      queue: max
     # Rebuilds the whole catalogue (including the Solid targets), then runs every live
     # Node contract and the WebAssembly proofs a few at a time, then compiler agreement serially.
     timeout-minutes: 240
@@ -253,6 +256,9 @@ jobs:
     # Post-merge only, for the same reason as query-package.
     if: needs.forge-suite.outputs.zk == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-4' || format('{0}-query-hosted', github.run_id) }}
+      queue: max
     timeout-minutes: 180
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -331,6 +337,9 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: zk forge + anchor suite (nargo/bb)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-3' || format('{0}-forge-suite', github.run_id) }}
+      queue: max
     # The estate proof sweep retains its independent timeout.
     timeout-minutes: 360
     outputs:

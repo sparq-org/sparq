@@ -19,6 +19,9 @@ permissions:
 jobs:
   w3c-suites:
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-w3c-suites', github.run_id) }}
+      queue: max
     timeout-minutes: 30
     env:
       CARGO_BUILD_JOBS: 2

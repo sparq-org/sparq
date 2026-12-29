@@ -113,6 +113,9 @@ jobs:
   changes:
     name: detect rust changes (codeql)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-3' || format('{0}-changes', github.run_id) }}
+      queue: max
     permissions:
       contents: read
       pull-requests: read
@@ -202,6 +205,9 @@ jobs:
       (github.event_name != 'pull_request' || github.event.pull_request.draft != true) &&
       needs.changes.outputs.rust_changed == 'true'
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-4' || format('{0}-analyze-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     timeout-minutes: 45
     permissions:
       # Upload the SARIF results to the code-scanning dashboard.

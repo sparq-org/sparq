@@ -26,6 +26,9 @@ jobs:
   helm-validate:
     name: Helm lint, render, and schema validation (advisory)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-6' || format('{0}-helm-validate', github.run_id) }}
+      queue: max
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

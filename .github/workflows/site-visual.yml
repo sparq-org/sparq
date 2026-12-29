@@ -46,6 +46,9 @@ jobs:
   site-visual:
     name: visual key layouts (container-pinned, advisory)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-6' || format('{0}-site-visual', github.run_id) }}
+      queue: max
     # On the job, not on a step: a step-level one records the job as passed, and
     # nightly-alerts reads job conclusions, so a failure would never open an issue.
     continue-on-error: true

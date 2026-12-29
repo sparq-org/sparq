@@ -284,6 +284,15 @@ merging: `gui`, the rest of `js`, `python`, the site suites, `windows-store`, `l
 and native-composition lanes, the deploy lints and the proving jobs. None of them is required,
 so none can shadow `ci-fast`.
 
+**Runner lanes.** A push to `main` starts many jobs at once, and GitHub gives runners to the
+oldest job first. So that a new pull request does not wait behind them, each of those jobs
+waits its turn in one of a fixed set of lanes: a job-level concurrency group
+`post-merge-lane-<n>` that all workflows share, with `queue: max` so that nothing waiting is
+cancelled. A lane holds one runner. On every other event the group is the job's own, so
+nothing waits. A job waiting for a lane has no verdict yet. `ci-main` and a few short jobs
+stay outside; `scripts/tests/test_pr_trigger_policy.py` declares the number of lanes, lists
+those exceptions, and fails when a new post-merge job names no lane.
+
 A pull request therefore no longer shows what only those suites catch: a crate change that
 breaks the receipt verifier, `proof-methods` or a JavaScript package it feeds, the Solid
 conformance scores, and the Windows, mapped and owned storage backings. Dispatch the suite on

@@ -18,6 +18,9 @@ concurrency:
 jobs:
   proofs:
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-4' || format('{0}-proofs', github.run_id) }}
+      queue: max
     timeout-minutes: 15
     defaults:
       run:

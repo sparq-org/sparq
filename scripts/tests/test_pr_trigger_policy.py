@@ -13,12 +13,18 @@ push to main, and this file is the policy that stops that queue growing back unn
     a concurrency group that never cancels a run already going on main.
   * A workflow with BOTH legs must list, under `push`, every path its `pull_request` leg
     lists — otherwise narrowing the pull-request filter would also narrow what main sees.
+  * Every job a push to main starts waits for one of LANE_COUNT runner lanes, so the suites
+    of a merge cannot hold the runners the next pull request needs. OUTSIDE_THE_LANES is
+    the complete list of exceptions.
 
 Run: python3 scripts/tests/test_pr_trigger_policy.py
 """
 from __future__ import annotations
 
+import copy
+from fnmatch import fnmatch
 from pathlib import Path
+import re
 import sys
 import unittest
 
@@ -63,6 +69,28 @@ MOVED_TO_MAIN = (
     "sparql-crdt-lean.yml", "zk-sparql-lean.yml", "vc-api-interop.yml",
     "zk-native-composition.yml", "deploy-lint.yml", "deploy-terraform-lint.yml",
 )
+
+# How many runners the post-merge suites may hold together. A lane is a job-level concurrency
+# group that every workflow shares, so it runs one job at a time. This is the one place that
+# declares the number; to change it, move the jobs between lanes too.
+LANE_COUNT = 8
+LANE = "post-merge-lane-"
+LANES = frozenset(f"{LANE}{number}" for number in range(1, LANE_COUNT + 1))
+
+# What runs after a merge without waiting for a lane, and why: `<file>` or `<file>:<job>`.
+OUTSIDE_THE_LANES = {
+    "ci-main.yml": "saves the cache pull requests restore, and stops merging when red",
+    "pages.yml:deploy": "short, and the workflow's own `pages` group already runs one at a time",
+    "nightly-alerts.yml": "one short job per finished suite, all in one group of their own",
+}
+# Jobs of those workflows that a push never starts, and the one event that does.
+NOT_STARTED_BY_A_PUSH = {
+    "gui.yml:tauri-e2e-probe": "workflow_dispatch",
+    "lws-conformance.yml:blob-object": "workflow_dispatch",
+    "zk-toolchain.yml:query-full": "workflow_dispatch",
+    "zk-exact-evaluator.yml:evaluator-guards": "pull_request",
+    "zk-exact-evaluator.yml:verifier-tests": "pull_request",
+}
 
 
 def triggers(doc: dict) -> dict:
@@ -151,6 +179,169 @@ class PostMergeLanes(unittest.TestCase):
         # The advisory lanes are deliberately out: their findings are swallowed by design.
         self.assertEqual(sorted(set(MOVED_TO_MAIN) - set(main_health.SUITES)),
                          ["deploy-lint.yml", "deploy-terraform-lint.yml"])
+
+
+def starts_on_a_push_to_main(doc: dict) -> bool:
+    events = triggers(doc)
+    if "push" not in events:
+        return False
+    push = events["push"] or {}
+    if "branches" in push:
+        return any(fnmatch("main", pattern) for pattern in push["branches"])
+    if "branches-ignore" in push:
+        return not any(fnmatch("main", pattern) for pattern in push["branches-ignore"])
+    return not {"tags", "tags-ignore"} & set(push)  # tags alone: no branch starts it
+
+
+def started_by_a_merge(docs: dict[str, dict]) -> set[str]:
+    """The workflows a push to main starts, and those that start when one of them ends."""
+    pushed = {name for name, doc in docs.items() if starts_on_a_push_to_main(doc)}
+    ended = {docs[name].get("name") for name in pushed}
+    return pushed | {name for name, doc in docs.items() if ended & set(
+        (triggers(doc).get("workflow_run") or {}).get("workflows", []))}
+
+
+def lane_group(lane: str, job_id: str, matrix: bool) -> str:
+    """The one accepted group: the lane on a push, else a name no other job has.
+
+    The job id is written out because `github.job` is empty until the job's steps run.
+    """
+    own = (f"format('{{0}}-{job_id}-{{1}}', github.run_id, strategy.job-index)" if matrix
+           else f"format('{{0}}-{job_id}', github.run_id)")
+    return f"${{{{ github.event_name == 'push' && {lane} || {own} }}}}"
+
+
+def lanes_of(where: str, job_id: str, job: dict) -> tuple[set[str], list[str]]:
+    """(the lanes this job's legs wait for, what is wrong with how it waits)."""
+    concurrency = job.get("concurrency")
+    if not isinstance(concurrency, dict):
+        return set(), [f"{where}: no lane"]
+    problems = []
+    if "uses" in job:
+        problems.append(f"{where}: a called workflow holds a runner for each of its own jobs")
+    if concurrency.get("queue") != "max":
+        problems.append(f"{where}: without `queue: max` a waiting job cancels the one before it")
+    if concurrency.get("cancel-in-progress", False) is not False:
+        problems.append(f"{where}: cancel-in-progress would stop another suite's job")
+    group = str(concurrency.get("group"))
+    matrix = (job.get("strategy") or {}).get("matrix")
+    literal = re.search(rf"'({LANE}[^']*)'", group)
+    if literal:
+        lanes, named = {literal[1]}, f"'{literal[1]}'"
+    elif isinstance(matrix, dict) and set(matrix) == {"include"}:
+        lanes, named = {str(row.get("lane")) for row in matrix["include"]}, "matrix.lane"
+    else:
+        lanes, named = set(), "'<lane>'"
+    expected = lane_group(named, job_id, matrix is not None)
+    if group != expected:
+        problems.append(f"{where}: the group is {group!r}, expected {expected!r}")
+    problems += [f"{where}: {lane} is not a declared lane" for lane in sorted(lanes - LANES)]
+    return lanes, problems
+
+
+def lane_problems(docs: dict[str, dict]) -> list[str]:
+    problems, used, exceptions = [], set(), set()
+    merged = started_by_a_merge(docs)
+    for name, doc in docs.items():
+        if LANE in str(doc.get("concurrency")):
+            problems.append(f"{name}: a run that holds a lane waits for its own jobs forever")
+        for job_id, job in doc["jobs"].items():
+            where = f"{name}:{job_id}"
+            excepted = {name, where} & (set(OUTSIDE_THE_LANES) | set(NOT_STARTED_BY_A_PUSH))
+            exceptions |= excepted
+            if name not in merged or excepted:
+                if LANE in str(job.get("concurrency")):
+                    problems.append(f"{where}: names a lane but is listed as outside, or no push starts it")
+                continue
+            lanes, wrong = lanes_of(where, job_id, job)
+            used |= lanes
+            problems += wrong
+        if name in merged and name not in OUTSIDE_THE_LANES and not doc.get("concurrency"):
+            # One run at a time keeps each lane's queue far below the 100 GitHub allows.
+            problems.append(f"{name}: no workflow-level group")
+    problems += [f"{lane}: no job uses it" for lane in sorted(LANES - used)]
+    stale = (set(OUTSIDE_THE_LANES) | set(NOT_STARTED_BY_A_PUSH)) - exceptions
+    return problems + [f"{entry}: listed as an exception, but gone" for entry in sorted(stale)]
+
+
+class RunnerLanes(unittest.TestCase):
+    """The suites a merge starts hold at most LANE_COUNT runners between them."""
+
+    def setUp(self):
+        self.docs = documents()
+
+    def test_every_post_merge_job_waits_for_a_declared_lane(self):
+        self.assertEqual(lane_problems(self.docs), [])
+
+    def test_every_release_suite_is_covered(self):
+        self.assertLessEqual(set(main_health.SUITES), started_by_a_merge(self.docs))
+
+    def test_a_job_listed_as_not_started_by_a_push_is_not(self):
+        for entry, event in NOT_STARTED_BY_A_PUSH.items():
+            with self.subTest(entry):
+                name, job_id = entry.split(":")
+                condition = self.docs[name]["jobs"][job_id]["if"]
+                self.assertNotIn("||", condition)
+                self.assertIn(f"github.event_name == '{event}'",
+                              [term.strip() for term in condition.split("&&")])
+
+    def test_each_way_to_break_a_lane_is_reported(self):
+        def store(docs):
+            return docs["windows-store.yml"]["jobs"]["store-tests"]
+
+        def rows(docs):
+            return docs["gui.yml"]["jobs"]["tauri-build"]
+
+        def regroup(job, old, new):
+            group = job["concurrency"]["group"]
+            job["concurrency"]["group"] = re.sub(old, new, group)
+            self.assertNotEqual(job["concurrency"]["group"], group)
+
+        a_lane = {"group": f"{LANE}1", "queue": "max"}
+        faults = (
+            ("no lane", lambda docs: store(docs).pop("concurrency")),
+            ("without `queue: max`", lambda docs: store(docs)["concurrency"].pop("queue")),
+            ("cancel-in-progress",
+             lambda docs: store(docs)["concurrency"].update({"cancel-in-progress": True})),
+            (f"{LANE}{LANE_COUNT + 1} is not a declared lane",
+             lambda docs: regroup(store(docs), LANE + r"\d+", f"{LANE}{LANE_COUNT + 1}")),
+            ("None is not a declared lane",
+             lambda docs: rows(docs)["strategy"]["matrix"]["include"][0].pop("lane")),
+            # Other events would wait in main's lanes, or legs and jobs would share a name.
+            ("store-tests: the group is",
+             lambda docs: regroup(store(docs), r"github\.event_name == 'push' && ", "")),
+            ("store-tests: the group is",
+             lambda docs: regroup(store(docs), r"format\(.*\)", "github.job")),
+            ("tauri-build: the group is",
+             lambda docs: regroup(rows(docs), r"strategy\.job-index", "github.ref")),
+            ("waits for its own jobs", lambda docs: docs["gui.yml"].update(concurrency=a_lane)),
+            ("no workflow-level group", lambda docs: docs["gui.yml"].pop("concurrency")),
+            ("asan.yml", lambda docs: docs["asan.yml"].update({"on": {"push": None}})),
+            ("listed as outside",
+             lambda docs: docs["ci-main.yml"]["jobs"]["lint"].update(concurrency=a_lane)),
+            ("listed as an exception, but gone",
+             lambda docs: docs["pages.yml"]["jobs"].pop("deploy")),
+            (f"{LANE}{LANE_COUNT}: no job uses it", lambda docs: [
+                regroup(job, f"{LANE}{LANE_COUNT}", f"{LANE}1")
+                for doc in docs.values() for job in doc["jobs"].values()
+                if f"{LANE}{LANE_COUNT}" in str(job.get("concurrency"))]
+                + [row.update(lane=f"{LANE}1")
+                   for row in rows(docs)["strategy"]["matrix"]["include"]]),
+        )
+        for message, put_in in faults:
+            with self.subTest(message):
+                docs = copy.deepcopy(self.docs)
+                put_in(docs)
+                found = lane_problems(docs)
+                self.assertTrue(any(message in problem for problem in found), found)
+
+    def test_which_triggers_a_push_to_main_starts(self):
+        for push, starts in ((None, True), ({"branches": ["main"]}, True),
+                             ({"branches": ["m*"]}, True), ({"paths": ["a"]}, True),
+                             ({"branches": ["next"]}, False), ({"tags": ["v*"]}, False),
+                             ({"branches-ignore": ["main"]}, False)):
+            with self.subTest(push=push):
+                self.assertIs(starts_on_a_push_to_main({"on": {"push": push}}), starts)
 
 
 class DocsQualityCostFilter(unittest.TestCase):

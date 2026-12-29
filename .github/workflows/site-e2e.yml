@@ -60,6 +60,9 @@ jobs:
   site-e2e:
     name: lint + unit + zk-prewarm smoke
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-site-e2e', github.run_id) }}
+      queue: max
     timeout-minutes: 20
     defaults:
       run:

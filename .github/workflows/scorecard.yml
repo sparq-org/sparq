@@ -44,6 +44,9 @@ jobs:
   analysis:
     name: Scorecard analysis
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-analysis', github.run_id) }}
+      queue: max
     permissions:
       # Needed for GitHub OIDC token (Scorecard publishes the result to the public
       # OpenSSF dashboard, which backs the badge). No `security-events: write`: we no

@@ -165,6 +165,9 @@ jobs:
     if: github.event_name != 'pull_request'
     name: real exact-dataset guest and proof
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-2' || format('{0}-exact-evaluator', github.run_id) }}
+      queue: max
     # Genuine proving dominates this job and its time varies with the hosted runner.
     timeout-minutes: 180
     steps:
@@ -287,6 +290,9 @@ jobs:
     if: github.event_name != 'pull_request'
     name: guest execution reproducibility
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-7' || format('{0}-guest-reproducibility', github.run_id) }}
+      queue: max
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
