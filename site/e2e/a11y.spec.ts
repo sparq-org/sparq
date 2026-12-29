@@ -32,13 +32,13 @@
 // seeded random, hermetic network, web-first waiters — inherited from the shared `test`).
 //
 // WASM PREREQ. One state needs the in-tab engine (home RESULTS): it SKIPS when the lean wasm
-// bundle is absent (the light site-e2e CI lane builds no Rust toolchain). The wasm-FREE states
+// bundle is absent. The wasm-FREE states
 // (home idle, /download release+no-release) run on every lane. Run the full set after
 // `npm run sync-wasm`.
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test, expect, BasePage } from "./support";
-import { assertA11y, writeSeedBaseline, WCAG_TAGS } from "./support/a11y";
+import { assertA11y, SEED, writeSeedBaseline, WCAG_TAGS } from "./support/a11y";
 
 // The lean wasm bundle the home runner + /try REPL load at runtime (gitignored build artifact,
 // synced into public/wasm/ by `sync-wasm`). Its presence gates the two engine-dependent states.
@@ -112,6 +112,22 @@ test.describe("a11y · /download", () => {
   });
 });
 
+// ── /capabilities with a recorded terminal session open. ZERO tier. ─────────────────────────────
+test.describe("a11y · /capabilities", () => {
+  for (const { slug, tile, lastStep } of [
+    { slug: "cli", tile: /sparq-cli/, lastStep: "query-mmap session" },
+    { slug: "python", tile: /import sparq/, lastStep: "save and open session" },
+  ]) {
+    test(`${slug} session open — WCAG 2.1 AA`, async ({ page }) => {
+      const capabilities = new BasePage(page);
+      await capabilities.goto("capabilities/");
+      await page.getByRole("button", { name: tile }).click();
+      await expect(page.getByRole("group", { name: lastStep })).toBeVisible();
+      await assertA11y(page, `capabilities:${slug}-open`);
+    });
+  }
+});
+
 // ── Non-vacuity: the scanner must CATCH a deliberately unlabelled icon-button (§3.1). ────────────
 // If axe were silently disabled/misconfigured, every gate above would pass vacuously. This injects
 // a real WCAG-A "button-name" failure (a button whose only child is an aria-hidden icon → no
@@ -148,5 +164,13 @@ test.describe("a11y · harness non-vacuity", () => {
     expect(buttonName && (buttonName.impact === "serious" || buttonName.impact === "critical")).toBe(
       true,
     );
+
+    // ...and that the GATE the tests above call rejects it, so a no-op assertA11y goes red here
+    // (#3778). Not while seeding: this scan would replace the measured home:idle counts.
+    if (!SEED) {
+      await expect(
+        assertA11y(page, "home:idle", { include: "#a11y-nonvacuity-probe" }),
+      ).rejects.toThrow(/must be ZERO/);
+    }
   });
 });

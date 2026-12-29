@@ -19,6 +19,9 @@ identifier, with `movedTo` in place of `level`.
 The output depends on identifiers, headings, indexes and keywords alone, so a wording change
 leaves it unchanged.
 
+A document in NO_INDEX has no requirement index: its requirements follow its sections in number
+order and bind one conformance class.
+
 The script also compares each index with the definitions. It fails when an index names an
 undefined requirement, omits a defined one or gives another section, and when two documents
 define one identifier.
@@ -46,6 +49,7 @@ INDEX = r"requirement index"
 ID_HEAD = r"^(ID|Identifier|Requirements?|Applicable requirements)$"
 CLASS_HEAD = r"^(Class(es)?( and U roles)?|Binds|Roles)$"
 EVERY = {"All", "Both"}
+NO_INDEX = {"zksparql-query-plan"}
 
 problems = []
 
@@ -69,6 +73,8 @@ def class_codes(cell):
 
 def index_of(src):
     """Requirement index: id -> (classes or None, sections, moved-to id or None), and class order."""
+    if src.slug in NO_INDEX:
+        return {rid: ([], [], None) for _, rid in src.rids}, []
     start, end = src.section(src.find_section(INDEX))
     entries, order = {}, []
     for table in src.tables(start, end):
@@ -151,6 +157,8 @@ def main():
         known[rec["id"]] = rec["document"]
     # An index can also name a requirement of a sibling document, or one that it calls withdrawn.
     for src, entries in indexed:
+        if src.slug in NO_INDEX:
+            continue
         start, end = src.section(src.find_section(INDEX))
         text = src.text[start:end]
         for name in entries:
