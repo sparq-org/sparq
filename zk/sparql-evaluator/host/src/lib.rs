@@ -38,6 +38,10 @@ pub mod authenticated_rdf;
 #[cfg(feature = "vcq-authenticated")]
 pub mod vcq_authenticated;
 
+/// Proofs that a holder's input to an MPC run follows from its credentials, over a separate guest.
+#[cfg(feature = "mpc-input")]
+pub mod mpc_input;
+
 /// Public presentation contains only the cryptographic receipt and its journal.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
