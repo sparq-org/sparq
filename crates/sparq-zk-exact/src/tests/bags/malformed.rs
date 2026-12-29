@@ -489,6 +489,9 @@ fn signed_order_words_cannot_move_a_row_of_another_issuer() {
             t.subject_keys[AMOUNT][0] = words(s);
         });
         assert_eq!(answers(sorted, &honest, &odd), want, "{s}");
+        // The same as a second key, after equal numbers.
+        let second = "SELECT ?s { ?s :amount ?x } ORDER BY ?x ?s LIMIT 1";
+        assert_eq!(answers(second, &honest, &odd), want, "{s}");
     }
     // An identity beyond 30 bytes does not show the order of the term.
     let long = issue(2, &"z".repeat(27), &integer("1"));

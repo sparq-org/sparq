@@ -364,6 +364,16 @@ fn a_primary_subject_key_does_not_replace_the_object_tie_break() {
     let doc = issue(1, &[("s", "1", "integer"), ("s", "01", "integer")]);
     for (key, words) in [("?s ?x", 0), ("?x", columns::table::IRI_WORDS)] {
         let r = numeric_request(&format!("SELECT ?s ?x {{ ?s :p ?x }} ORDER BY {key}"), 4);
+        let one = numeric_request(&r.query[PREFIX.len()..], 1).explain();
+        assert_eq!(one.first_failure, None);
+        assert_eq!(
+            one.comparison_bits,
+            if words == 0 {
+                (1 + columns::table::IRI_WORDS) * 247
+            } else {
+                247 + (columns::table::QUANTITY_WORDS + words) * 250
+            }
+        );
         let report = r.explain();
         assert_eq!(report.first_failure, None);
         // Several credentials order a subject by its term, in one word, and add
@@ -793,6 +803,9 @@ fn object_copies_use_one_public_tie_or_one_signed_key() {
     for projection in ["?s ?x", "?x ?s"] {
         for (modifier, dedup) in [("", 0), ("DISTINCT ", 4)] {
             let query = format!("SELECT {modifier}{projection} {{ ?s :p ?x }} ORDER BY ?s");
+            let one = numeric_request(&query, 1).explain();
+            assert_eq!(one.first_failure, None, "{query}");
+            assert_eq!(one.comparison_bits, columns::table::IRI_WORDS * 247 + dedup);
             let full = pairs * (247 + dedup);
             for (suffix, comparisons) in [
                 ("", 0),
