@@ -49,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **sparq-cli, sparq-server:** default builds read RDF/XML files. The streaming and external
   loaders of `sparq-core` read it too, where they took such a file for N-Triples.
+- **sparq-cli:** `--shapes` reads files named `.rdf` and `.owl` as RDF/XML.
 - **sparq-cli:** `dump` exits 2 for an unknown option, and for one without an
   effect on the chosen format. It ignored them.
 - **sparq-reason:** `MaterializedN3Graph` maintains stratified `log:notIncludes`
@@ -62,8 +63,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Valid documents that lost or misread statements, such as node objects in `@type`
   maps, now load in full. Documents that are invalid JSON-LD and used to load can now
   fail, for example those with an invalid term definition or conflicting indexes. So do
-  those nested more than 128 levels deep, those with a chain of more than 128 term
-  definitions that each need the next, and those with a number beyond the range of a
+  those nested about 128 or more levels deep, where a chain of term definitions that
+  each need the next counts as nesting, and those with a number beyond the range of a
   double. A document reaches a work limit if its contexts or base IRI expand it to far
   more text than it has, or if a large context, or the scoped contexts of its terms, apply
   in very many different ways, and a large document one of memory if it is little else
