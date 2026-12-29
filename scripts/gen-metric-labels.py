@@ -13,6 +13,7 @@
 #   dict_bytes_per_term, wasm_bundle_bytes                 -> pipeline / memory metrics
 #   <q-stem>_<mode>_us       (mode in count|materialize|json) from bench/qlever-synthetic/queries
 #   op_<q-stem>_<mode>_us                                   from bench/operators/queries
+#   op_<q-stem>_{allocs,peak_heap_bytes}                     from bench/alloc-track
 #   sp2b_<q>_<mode>_us, watdiv_<q>_<mode>_us, bsbm_<q>_<mode>_us, dbpsb_<q>_<mode>_us
 #   lubm_<q>_count_us                                       (count-only; reasoning suite)
 #
@@ -44,6 +45,9 @@ MODES = {
 }
 # LUBM is count-only (reasoning suite asserts solution counts; see ci-bench lubm hook).
 
+RESOURCE_CORPUS = "synthetic social graph, fixed 200,000 entities, four workers"
+ALLOC_CORPUS = "synthetic social graph, fixed 2,000 entities, one worker"
+
 # --- non-query (pipeline / memory) metrics: fixed, hand-curated from ci-bench.sh -------------
 # These are NOT per-query, so they carry no <mode> suffix; keyed by their exact metric name.
 FIXED = {
@@ -63,6 +67,58 @@ FIXED = {
         "label": "Store size — bytes per triple",
         "suite": "Memory / Size", "dataset": "synthetic (primary SCALE)",
         "query": "triple-store memory layout footprint", "unit": "bytes"},
+    "comp_store_bytes_per_triple": {
+        "label": "Compressed store in memory — bytes per triple",
+        "suite": "Memory / Size", "dataset": "synthetic (primary SCALE)",
+        "query": "in-memory heap after compression", "unit": "bytes"},
+    "disk_index_bytes_per_triple": {
+        "label": "Raw index on disk — bytes per triple",
+        "suite": "Memory / Size", "dataset": RESOURCE_CORPUS,
+        "query": "saved file sizes divided by distinct triples", "unit": "bytes"},
+    "comp_disk_index_bytes_per_triple": {
+        "label": "Compressed index on disk — bytes per triple",
+        "suite": "Memory / Size", "dataset": RESOURCE_CORPUS,
+        "query": "saved file sizes with compressed permutations per distinct triple", "unit": "bytes"},
+    "load_peak_rss_bytes": {
+        "label": "Load — peak resident memory",
+        "suite": "Memory / Size", "dataset": RESOURCE_CORPUS,
+        "query": "peak RSS during the in-memory load", "unit": "bytes"},
+    "build_peak_rss_bytes": {
+        "label": "External build — peak resident memory",
+        "suite": "Memory / Size", "dataset": RESOURCE_CORPUS,
+        "query": "peak RSS with dictionary spill and bounded sort runs", "unit": "bytes"},
+    "cli_binary_bytes": {
+        "label": "Release CLI binary size",
+        "suite": "Memory / Size", "dataset": "native release build",
+        "query": "file size of the measured sparq-cli executable", "unit": "bytes"},
+    "introspect_build_allocs": {
+        "label": "Schema discovery — allocations",
+        "suite": "Introspection", "dataset": "fixed person graph",
+        "query": "build the class and predicate profiles", "unit": "count"},
+    "sim_most_similar_allocs": {
+        "label": "Most similar entities — allocations",
+        "suite": "Similarity", "dataset": "fixed person graph",
+        "query": "rank neighbours by unweighted Jaccard similarity", "unit": "count"},
+    "nlq_ask_allocs": {
+        "label": "Offline question answering — allocations",
+        "suite": "NLQ", "dataset": "fixed person graph",
+        "query": "generate, repair and execute a query with fixed replies", "unit": "count"},
+    "vectors_diskann_build_allocs": {
+        "label": "DiskANN build — allocations",
+        "suite": "Vectors", "dataset": "seeded four-dimensional vectors",
+        "query": "construct and open the Vamana graph", "unit": "count"},
+    "vectors_diskann_query_allocs": {
+        "label": "DiskANN search — allocations",
+        "suite": "Vectors", "dataset": "seeded four-dimensional vectors",
+        "query": "three top-eight searches checked against exhaustive search", "unit": "count"},
+    "op_allocs_total": {
+        "label": "Operator suite — total allocations",
+        "suite": "Operators", "dataset": ALLOC_CORPUS,
+        "query": "sum of allocation counts for one call of each query", "unit": "count"},
+    "op_peak_heap_bytes": {
+        "label": "Operator suite — largest peak live heap",
+        "suite": "Operators", "dataset": ALLOC_CORPUS,
+        "query": "maximum additional live heap across operator queries", "unit": "bytes"},
     "store_bytes_per_triple_small": {
         "label": "Store size — bytes per triple (fixed small corpus)",
         "suite": "Memory / Size", "dataset": "synthetic, fixed 50k-entity corpus (deterministic)",
@@ -324,6 +380,51 @@ def build():
     for name, rec in FIXED.items():
         labels[name] = dict(rec)
 
+    with open(os.path.join(BENCH, "serialize", "result-rows.tsv"), encoding="utf-8") as fh:
+        sizes = {shape: int(n) for shape, n in
+                 (line.split() for line in fh if not line.startswith("#"))}
+    for shape, desc, content in (
+        ("mixed", "mixed terms", "IRIs, repeated blank nodes, directional strings and integers"),
+        ("escaped", "long escaped text", "quotes, delimiters, tabs and newlines"),
+        ("sparse", "sparse bindings", "two bound variables out of twelve"),
+    ):
+        for fmt in ("JSON", "XML", "CSV", "TSV"):
+            labels[f"write_select_{shape}_{fmt.lower()}_ns_per_row"] = {
+                "label": f"Write SELECT {fmt} — {desc}", "suite": "Result writing",
+                "dataset": f"{sizes[shape]:,} rows with {content}",
+                "query": f"Serialize materialized SELECT rows as {fmt}",
+                "unit": "ns/row"}
+    for key, fmt in (("ntriples", "N-Triples"), ("turtle", "Turtle"), ("rdfxml", "RDF/XML"),
+                     ("jsonld", "JSON-LD"), ("nquads", "N-Quads"), ("trig", "TriG")):
+        labels[f"write_construct_{key}_ns_per_triple"] = {
+            "label": f"Write CONSTRUCT {fmt}", "suite": "Result writing",
+            "dataset": f"{sizes['construct']:,} triples with blank nodes, directional strings, integers and escaped text",
+            "query": f"Serialize a materialized CONSTRUCT graph as {fmt}", "unit": "ns/triple"}
+
+    for key, label, query, unit in (
+        ("serve_publish_ns", "Publish a snapshot", "Publish and advance one pod epoch", "ns/publish"),
+        ("serve_ring_rebuild_ns", "Rebuild the generation ring",
+         "Replay 16 publications with four retained predecessors", "ns/rebuild"),
+    ):
+        labels[key] = {"label": label, "suite": "Server core",
+                       "dataset": "Eight prebuilt graph snapshots, one writer",
+                       "query": query, "unit": unit}
+    labels["server_count_us_per_request"] = {
+        "label": "Warm COUNT request", "suite": "Server core",
+        "dataset": "40,000 triples, one in-process client",
+        "query": "POST a full-graph COUNT and read the response body", "unit": "µs/request"}
+
+    for key, fmt, count in (("ntriples", "N-Triples", "35,000"), ("turtle", "Turtle", "25,000")):
+        labels[f"wasm_load_{key}_ns_per_triple"] = {
+            "label": f"WebAssembly load — {fmt}", "suite": "WebAssembly",
+            "dataset": f"{count} synthetic {fmt} triples",
+            "query": "Store.load under Node, release-wasm", "unit": "ns/triple"}
+    for key, desc in (("star_3", "three-pattern star"), ("filter_age", "age filter")):
+        labels[f"wasm_query_{key}"] = {
+            "label": f"WebAssembly query — {desc}", "suite": "WebAssembly",
+            "dataset": "25,000 synthetic Turtle triples",
+            "query": f"Store.query under Node, release-wasm, {desc}", "unit": "µs"}
+
     # 2) qlever-synthetic engine queries -> "Synthetic: <desc>, <mode>".
     for s in stems("qlever-synthetic/queries"):
         desc = SYN_DESC.get(s, s.replace("_", " "))
@@ -338,6 +439,12 @@ def build():
         labels.update(mode_records(
             "op_" + s, "Operator", "Operators",
             "synthetic social graph (sparq-bench dump)", desc))
+        for suffix, label, unit in (("allocs", "allocations", "count"),
+                                    ("peak_heap_bytes", "peak live heap", "bytes")):
+            labels[f"op_{s}_{suffix}"] = {
+                "label": f"Operator — {desc}, {label}",
+                "suite": "Operators", "dataset": ALLOC_CORPUS, "query": desc, "unit": unit,
+            }
 
     # 4) SP2Bench (per-commit + heavy) -> "SP2Bench <q> — <desc>, <mode>".
     for sub, heavy in (("sp2b/queries", False), ("sp2b/queries-heavy", True)):
@@ -604,10 +711,8 @@ def build():
     # synthetic typed schema (no external data, no network, offline fixed-completion stub LLM), so
     # byte-stable across machines (NOT wall-clock). These are the gate (run.sh self-assertion vs
     # bench/nlq/expected.tsv) and the dashboard's GenAI family card data. The `nlq` token / "NL→SPARQL"
-    # suite both route the metrics to the dashboard's `genai` FAMILY (familyOf). HONESTY: offline
-    # deterministic core only — LIVE exec-accuracy on a canonical host is a SEPARATE concern (sq-qidj/
-    # sq-g0lw, EC2-blocked) and the sibling sim/introspect GenAI suites need the gitignored olympics.nt
-    # (NOT in CI); both are EC2/dataset-gathered, not in this feed.
+    # suite both route the metrics to the dashboard's `genai` family. The fixed
+    # retrieval allocation counts above use a separate graph.
     NLQ_DATASET = ("synthetic typed graph generated in-example at N=2000 entities "
                    "(rdf:type/rdfs:label/ex:age per entity); deterministic, no external data, "
                    "offline stub LLM (no `live` feature, no network)")

@@ -100,7 +100,11 @@ Run the LocalFileSystem contract and router tests with:
 cargo test -p sparq-lws-core --features blob-object,test-support --test blob_object
 ```
 
-The opt-in MinIO test requires the dependency's `aws` feature and an empty,
+`tests/restart_planes.rs` restarts the real executable over the same store after
+SIGTERM and SIGKILL, then sweeps a planted orphan. With `crypt` it repeats that
+over encrypted bodies.
+
+The MinIO tests require the dependency's `aws` feature and an empty,
 dedicated bucket/prefix. Test variables have no defaults: `LWS_BLOB_TEST_URL`
 is its `s3://bucket/unique-prefix` URL; `LWS_BLOB_TEST_ENDPOINT` is the HTTP
 MinIO endpoint; `LWS_BLOB_TEST_ACCESS_KEY` and `LWS_BLOB_TEST_SECRET_KEY` supply
@@ -109,6 +113,9 @@ not configure the server binary.
 
 ```sh
 cargo test -p sparq-lws-core \
-  --features blob-object,test-support,sparq-lws-blob-object/aws \
-  --test blob_object minio_contract_router_and_orphan_sweep -- --ignored
+  --features blob-object,crypt,test-support,sparq-lws-blob-object/aws \
+  --test blob_object --test restart_planes minio_ -- --ignored
 ```
+
+The `lws object-store integration` job in `lws-conformance.yml` starts a pinned
+MinIO and runs them.

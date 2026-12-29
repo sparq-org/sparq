@@ -7,46 +7,40 @@ Each control in [`controls.md`](./controls.md) is backed here by the **exact** f
 test, or CI job, plus the command an auditor re-runs to confirm it. Paths are
 repo-relative. No timing is recorded (NON-CANONICAL EC2 box).
 
-## MS-1 — confined unsafe surface (62 `forbid` crates, 12 unsafe-bearing crates, 84 total)
+## MS-1 — confined unsafe surface
+
+Count first-party crates carrying a source `forbid(unsafe_code)` attribute, then all
+first-party crate directories. The attribute check counts each crate once and ignores
+mentions in doc comments.
 
 ```sh
 grep -rlE '^\s*#!?\[[^]]*forbid\(unsafe_code\)' crates/ --include='*.rs' | sed 's#crates/##;s#/.*##' | sort -u | wc -l
+ls -d crates/*/ | wc -l
 ```
-→ **62 crates** carry a `forbid(unsafe_code)` attribute in their source (the command above is the
-authoritative generated list; it matches attributes only, so a doc comment that merely mentions
-`forbid(unsafe_code)` does not count a crate). **sparq-py** is the conditional case —
-`#![cfg_attr(not(feature = "arrow"), forbid(unsafe_code))]`, `deny`-level under `arrow` so its
-four Arrow FFI sites are allowed with `// SAFETY:` notes.)
 
-```sh
-ls -d crates/*/ | wc -l       # → 84 total crates
-```
-Accounting (**the crates do NOT partition cleanly — the two sets overlap, so do not add them**):
-of **84 total** crates, **62** carry a source `forbid(unsafe_code)` and **12** are unsafe-bearing
-in `bench/unsafe-snapshot.json` (sparq-core, sparq-vectors, sparq-engine, sparq-py, sparq-cli,
-sparq-zk-compose, sparq-bench, sparq-lws-core, sparq-lws-wasm, sparq-reason, sparq-solid, sparq-mpc). FIVE crates appear in BOTH sets:
-**sparq-py** (conditional `forbid`, above), and
-**sparq-lws-core** (src + bin `forbid`-clean; its 12 counted sites are counting allocators in two
-example harnesses under `examples/` and one integration test under `tests/`, likewise outside the
-crate-root `forbid` — sq-gg0qq.2), and
-**sparq-reason** (lib `forbid`-clean; its 14 counted sites are test-only counting allocators in
-`tests/n3_builtin_alloc.rs` and `tests/n3_input_fact_memory.rs`, outside the crate-root `forbid` —
-GH #6833 / #7173), and
-**sparq-solid** (lib `forbid`-clean; its 7 counted sites are a test-only counting allocator in
-`tests/auth_resource_enumeration_memory.rs`, outside the crate-root `forbid` — GH #7175), and
-**sparq-mpc** (lib `forbid`-clean; its 7 counted sites are a test-only counting allocator in
-`tests/federated_binding_allocation.rs`, outside the crate-root `forbid` — GH #7227).
-The remaining 15 crates carry neither a source `forbid` attribute nor counted unsafe: sparq-acbench,
-sparq-conformance-floors, sparq-difftest, sparq-kb, sparq-lws-authn-saml, sparq-lws-blob-key,
-sparq-lws-blob-object, sparq-merkle-suite, sparq-metamorph, sparq-secprop-vocab, sparq-wrapper,
-sparq-zk-acir, sparq-zk-query, sparq-zk-query-wasm and sparq-zk-result-wasm
-(62 + 12 − 5 + 15 = 84). `sparq-engine` is now an
-unsafe-bearing library: its four shipped cancellation-pointer sites plus four test-only allocator
-sites are registered and ratcheted. sq-kq9ia. **sparq-lws-wasm** is one of the 12
-unsafe-bearing crates and deliberately absent from the `forbid` set: its four sites are a
-SHIPPING bounded `#[global_allocator]` (the only way to bound wasm32 linear memory), so its root is
-`deny(unsafe_code)` plus a single `#[allow(unsafe_code)] pub mod memory;` — every other module in
-the crate still fails to compile on `unsafe`. sq-wubkf.
+**The sets overlap.** To see which crates have the attribute, omit the final `| wc -l`
+from the first command. Compare that list with the keys under `crates` in
+[`bench/unsafe-snapshot.json`](../../bench/unsafe-snapshot.json). Some crates carry
+neither a source `forbid` attribute nor a counted unsafe site. Others appear in both
+sets because the attribute applies to a particular feature configuration or target.
+
+**sparq-py** sets `#![cfg_attr(not(feature = "arrow"), forbid(unsafe_code))]`.
+Under `arrow` it uses `deny` so its four Arrow FFI sites are allowed with `// SAFETY:` notes.
+
+Counting allocators in separately compiled targets fall outside the library's
+`forbid` attribute.
+
+- **sparq-lws-core** has 12 sites in two examples and an integration test (sq-gg0qq.2).
+- **sparq-reason** has 14 sites in `tests/n3_builtin_alloc.rs` and
+  `tests/n3_input_fact_memory.rs` (GH #6833 / #7173).
+- **sparq-solid** has 7 sites in `tests/auth_resource_enumeration_memory.rs` (GH #7175).
+- **sparq-mpc** has 7 sites in `tests/federated_binding_allocation.rs` (GH #7227).
+
+**sparq-engine** has four shipped cancellation-pointer sites plus four test-only allocator
+sites, all registered and ratcheted (sq-kq9ia). **sparq-lws-wasm** uses `deny(unsafe_code)`
+at the root with a single `#[allow(unsafe_code)] pub mod memory;` for the four sites in its
+bounded `#[global_allocator]`. The compiler still rejects `unsafe` elsewhere in the crate
+(sq-wubkf).
 
 ## MS-2 — per-site register
 

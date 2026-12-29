@@ -38,7 +38,7 @@ pub enum ShapeError {
     },
     /// The pinned parser rejected the query.
     Parse,
-    /// A VERSION declaration contradicts the REC 2013 profile.
+    /// A VERSION declaration contradicts the relation's SPARQL version.
     Version,
     /// Static V3 admission rejected the query, with its existing diagnostic.
     ///
@@ -52,7 +52,7 @@ impl fmt::Display for ShapeError {
         match self {
             Self::QueryBytes { len } => write!(f, "query of {len} bytes exceeds the V3 bound"),
             Self::Parse => f.write_str("SPARQL parse rejected"),
-            Self::Version => f.write_str("query VERSION contradicts REC 2013 profile"),
+            Self::Version => f.write_str("query VERSION contradicts the relation's SPARQL version"),
             Self::NotAdmitted(rejected) => fmt::Display::fmt(rejected, f),
         }
     }
@@ -71,13 +71,24 @@ impl std::error::Error for ShapeError {}
 /// Returns [`ShapeError`] for an oversized, unparsable, VERSION-contradicting
 /// or statically unadmitted query.
 pub fn query_shape(query: &str) -> Result<QueryShape, ShapeError> {
+    classify(query, |prepared| {
+        prepared
+            .resolve_ebv_semantics(Some(EbvSemantics::Rec2013))
+            .map(drop)
+            .map_err(|_| ShapeError::Version)
+    })
+}
+
+/// As [`query_shape`], with the caller's check between parsing and admission.
+pub(crate) fn classify(
+    query: &str,
+    check: impl FnOnce(&PreparedQuery) -> Result<(), ShapeError>,
+) -> Result<QueryShape, ShapeError> {
     if query.len() > MAX_QUERY_BYTES {
         return Err(ShapeError::QueryBytes { len: query.len() });
     }
     let prepared = PreparedQuery::parse(query).map_err(|_| ShapeError::Parse)?;
-    prepared
-        .resolve_ebv_semantics(Some(EbvSemantics::Rec2013))
-        .map_err(|_| ShapeError::Version)?;
+    check(&prepared)?;
     admit_query(prepared.query(), DatasetProfile::GraphResultsBlankFree)
         .map_err(ShapeError::NotAdmitted)?;
     Ok(match prepared.query() {

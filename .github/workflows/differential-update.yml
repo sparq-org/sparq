@@ -47,8 +47,9 @@
 # Every other divergence FAILS (strict); a listed update class without a detector in
 # update_fuzz.rs also stays strict, with a loud warning — never a silent skip.
 #
-# TRIGGER — NIGHTLY/HEAVY tier ONLY (schedule + workflow_dispatch), like
-# differential.yml / shacl-diff-fuzz.yml: this workflow never produces a check-run
+# TRIGGER — HEAVY tier ONLY: on main at most once a day, when a crate changed since its last run,
+# and once a week anyway, because each run tries new seeds (ci/post-merge.toml); and by hand.
+# Like differential.yml / shacl-diff-fuzz.yml: this workflow never produces a check-run
 # on a PR head commit.
 #
 # Third-party actions are pinned by full commit SHA (supply-chain hardening); the
@@ -67,11 +68,6 @@ on:
         description: "seeds for the advancing shard (the fixed-window shard keeps 2000)"
         required: false
         default: ""
-  # Daily heavy tier. 04:37 UTC — offset from ci.yml coverage (03:17),
-  # differential.yml (03:53), fuzz.yml / zk-toolchain.yml (04:23), miri.yml /
-  # shacl-diff-fuzz.yml (05:11) per the existing nightly stagger convention.
-  schedule:
-    - cron: "37 4 * * *"
 
 permissions:
   contents: read
@@ -95,6 +91,9 @@ jobs:
   differential-update:
     name: nightly UPDATE differential (sparq vs Oxigraph, ${{ matrix.name }})
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-differential-update-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     timeout-minutes: 45
     strategy:
       # Run both shards even if one finds a bug.

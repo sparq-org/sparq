@@ -292,7 +292,7 @@ export class Store {
      * carry is an `Err` (`JsError`) naming that URL — the module has no network, so it
      * cannot and does not go and get it. The supplied map is the whole allowlist.
      * Consequently this method never performs I/O; it is the *parse* half of a
-     * fetch-then-parse split forced by `oxjsonld`'s synchronous `LoadDocumentCallback`
+     * fetch-then-parse split forced by a synchronous `DocumentLoader`
      * (see the module docs). A malformed `contexts` element (not a 2-string array) also
      * throws rather than being skipped.
      *
@@ -622,7 +622,9 @@ export class Store {
  * ```
  *
  * A chunk may end anywhere, also inside a token or a UTF-8 character: the store is the one
- * `Store.load` builds from the whole document.
+ * `Store.load` builds from the whole document. Triple terms may nest 128 deep. `Store.load`
+ * may refuse other nesting in Turtle, such as that of collections, where this does not. This
+ * refuses a `"""` or `'''` string inside a triple term, which `Store.load` may accept.
  */
 export class StoreLoader {
     free(): void;

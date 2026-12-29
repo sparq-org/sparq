@@ -25,9 +25,7 @@ publish = false
 [features]
 default = []
 # sq-lsp7k.17: bounded missing-answer explanation for one BGP.
-# The public surface and its direct spargebra dependency do not exist unless
-# explicitly requested.
-why-not = ["dep:spargebra"]
+why-not = []
 # Map a sparq-reason `why()` proof tree → PROV-O RDF (the `reason` module). Pulls
 # sparq-reason with its `explain` feature (the `ProofTree`/`ProofNode` surface).
 reason = ["dep:sparq-reason"]
@@ -41,8 +39,8 @@ oxrdf = { workspace = true }
 # Prefix-compacted Turtle output for `Derivation` and `UpdateDerivation`.
 # sq-ijw35: promoted from the test-only dependency below; no new crate.
 oxttl = { workspace = true }
-# Parsed BGP algebra, only for the opt-in missing-answer explainer.
-spargebra = { workspace = true, optional = true }
+# Update labels and the opt-in missing-answer explainer share the engine's algebra.
+spargebra.workspace = true
 # Reasoner proof trees (`why()`), only under the `reason` feature. `explain` is the
 # sparq-reason feature that exposes ProofTree/ProofNode; default-features stay on
 # (parallel materialization) — sparq-prov never enters the wasm graph.

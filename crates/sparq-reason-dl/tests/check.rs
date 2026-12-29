@@ -1943,3 +1943,63 @@ fn a_structural_typing_on_its_own_is_not_entailed() {
          _:l a rdf:List ; rdf:first :A ; rdf:rest rdf:nil . rdf:nil a rdf:List .";
     assert_eq!(verdict(premise, conclusion), EntailmentVerdict::Entailed);
 }
+
+/// Union lists that name the next node twice double the expression at every level. Neither
+/// layer expands them: the check abstains.
+#[test]
+fn shared_operands_that_expand_without_limit_abstain() {
+    let mut body = String::from(":a a _:n0 .");
+    for i in 0..60 {
+        let next = i + 1;
+        body.push_str(&format!("_:n{i} owl:unionOf ( _:n{next} _:n{next} ) ."));
+    }
+    body.push_str("_:n60 owl:complementOf :B .");
+    let (verdict, _) = check(&body);
+    assert!(
+        matches!(verdict, ConsistencyVerdict::Unknown(UnknownReason::OutOfFragment(_))),
+        "{verdict:?}"
+    );
+}
+
+/// `:a` in a chain of restrictions over union lists that name the next node twice.
+fn deep_chain_over_shared_unions(restrictions: usize, unions: usize) -> String {
+    let mut body = String::from(":r a owl:ObjectProperty . :a a _:n0 .");
+    let last = restrictions + unions;
+    for i in 0..last {
+        let next = i + 1;
+        body.push_str(&if i < restrictions {
+            format!("_:n{i} a owl:Restriction ; owl:onProperty :r ; owl:allValuesFrom _:n{next} .")
+        } else {
+            format!("_:n{i} a owl:Class ; owl:unionOf ( _:n{next} _:n{next} ) .")
+        });
+    }
+    body.push_str(&format!("_:n{last} a owl:Class ; owl:complementOf :B . :B a owl:Class ."));
+    body
+}
+
+/// Neither reasoner may hold a copy of a large nested expression for every level above it.
+#[test]
+fn large_expressions_under_deep_chains_are_decided() {
+    let (verdict, _) = check(&deep_chain_over_shared_unions(480, 16));
+    assert!(verdict.is_consistent(), "{verdict:?}");
+}
+
+/// Anonymous individuals in a conclusion roll up into one nested class expression, which
+/// obeys the same depth cap as a written one.
+#[test]
+fn long_anonymous_chains_in_a_conclusion_abstain() {
+    let chain = |links: usize| {
+        let mut body = String::from(":a :p _:b0 .");
+        for i in 0..links {
+            body.push_str(&format!("_:b{i} :p _:b{} .", i + 1));
+        }
+        body
+    };
+    let premise = ":p a owl:ObjectProperty . :a :p :a .";
+    let with = |links| entail(premise, &format!("{premise} {}", chain(links))).0;
+    assert!(with(100).is_entailed(), "{:?}", with(100));
+    assert!(matches!(
+        with(20_000),
+        EntailmentVerdict::Unknown(UnknownReason::ConclusionAnonymousIndividual(_))
+    ));
+}

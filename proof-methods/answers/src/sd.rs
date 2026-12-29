@@ -10,6 +10,7 @@ use crate::disclosure::{configuration, credential_root};
 use ciborium::Value as Cbor;
 use oxrdf::{Term, Triple};
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+use rand_core::{OsRng, RngCore};
 use sha2::{Digest as _, Sha256};
 use sparq_proved_evaluator_model::authenticated_rdf::RDFC_LIMITS;
 use sparq_proved_evaluator_model::authenticated_rdf::sd::{
@@ -37,7 +38,7 @@ pub(crate) fn default_graph_quads(doc: &[Triple]) -> Outcome<Vec<oxrdf::Quad>> {
     })
 }
 
-// The view commitment and transport retain the original V5 encoding.
+// The view commitment and transport of `selective-disclosure:v1` retain this encoding.
 pub(crate) fn canonical(doc: &[Triple]) -> Outcome<String> {
     sparq_canon::canonicalize_quads_bounded_with::<Sha256>(&default_graph_quads(doc)?, &RDFC_LIMITS)
         .map_err(|_| Rejection::Credential)

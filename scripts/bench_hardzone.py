@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Hard-zone benchmark gate — median-of-history regression check (bench.yml, main pushes).
+# Hard-zone benchmark gate — median-of-history regression check (bench.yml on main).
 #
 # WHY — github-action-benchmark's fail-on-alert compares each metric against the SINGLE previous
 # benchmark-data point. On shared GitHub-hosted runners a one-off slow-runner environment shift
@@ -250,6 +250,17 @@ RESOLUTION_QUANTA: dict[str, float] = {"s": 0.001, "milli": 1.0}
 DETERMINISTIC_UNITS = {"bytes", "count", "chars", "fixtures", "gates", "rows", "triples"}
 DETERMINISTIC_NAME_RE = re.compile(r"(_bytes|_count|_chars|_deficit|_gates|_rows|_triples)$")
 
+# Exclude these exact trends from history comparisons and the missing-suite
+# census. Other timings and the deterministic wasm size keep their gates.
+TREND_ONLY = re.compile(
+    r"(?:load_peak_rss_bytes|build_peak_rss_bytes|cli_binary_bytes|op_peak_heap_bytes"
+    r"|op_q[0-9]+_[a-z0-9_]+_(?:allocs|peak_heap_bytes)"
+    r"|write_select_(?:mixed|escaped|sparse)_(?:json|xml|csv|tsv)_ns_per_row"
+    r"|write_construct_(?:ntriples|turtle|rdfxml|jsonld|nquads|trig)_ns_per_triple"
+    r"|serve_publish_ns|serve_ring_rebuild_ns|server_count_us_per_request"
+    r"|wasm_load_(?:ntriples|turtle)_ns_per_triple|wasm_query_(?:star_3|filter_age)_us)"
+)
+
 # Direction: `*_per_s` metrics store raw throughput => LARGER is better (ratio = median/current).
 LARGER_IS_BETTER_RE = re.compile(r"_per_s$")
 
@@ -305,6 +316,8 @@ def history_values(series: list[dict], window: int = HISTORY_WINDOW) -> dict[str
 
 
 def is_deterministic(name: str, unit: str) -> bool:
+    if TREND_ONLY.fullmatch(name):
+        return False
     if unit:
         return unit in DETERMINISTIC_UNITS
     return bool(DETERMINISTIC_NAME_RE.search(name))
@@ -640,7 +653,8 @@ def evaluate(current: list[dict], hist: dict[str, list]) -> tuple[int, dict]:
         if name is not None:
             current_by_name[name] = row
 
-    gateable = {n for n, pts in hist.items() if len(pts) >= MIN_HISTORY}
+    gateable = {n for n, pts in hist.items()
+                if len(pts) >= MIN_HISTORY and not TREND_ONLY.fullmatch(n)}
     disappeared = sorted(n for n in gateable if n not in current_by_name)
     disappeared_frac = (len(disappeared) / len(gateable)) if gateable else 0.0
 
@@ -657,6 +671,8 @@ def evaluate(current: list[dict], hist: dict[str, list]) -> tuple[int, dict]:
         val = float(val)
         if val < 0:
             invalid.append((name, f"negative current measurement ({val:g}) — fail-closed"))
+            continue
+        if TREND_ONLY.fullmatch(name):
             continue
         pts = hist.get(name)
         if not pts:
@@ -997,10 +1013,7 @@ def emit_report(report: dict) -> None:
                # [#4559] a zero-boundary move never fails the run any more, so the SUMMARY is
                # the only place it stays visible — it must make the run "notable".
                or report.get("improved_to_zero") or report.get("zero_crossing")
-               or report.get("resolution_exempt")
-               # A row relieved by re-measurement stops failing the run, so — exactly like the
-               # zero-boundary case above — the step summary becomes the place it stays visible.
-               or report.get("remeasure_relieved"))
+               or report.get("resolution_exempt"))
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if notable and summary_path:
         with open(summary_path, "a", encoding="utf-8") as f:
@@ -1199,6 +1212,8 @@ def _quiet(fn, *a, **kw):
 
 
 def self_test() -> int:
+    from unittest.mock import patch
+
     failures: list[str] = []
     checks = 0
 
@@ -1977,16 +1992,31 @@ def self_test() -> int:
             {"entries": {"sparq engine": _series([[("q_us", 1000.0)]] * 5)}}) + ";",
             encoding="utf-8")
         trail19 = Path(td19) / "report.json"
-        rc, out = _quiet(run_gate, str(res19), str(prev19), "sparq engine", str(trail19),
-                         lambda: [{"name": "q_us", "value": 1010.0, "unit": "us"}], 1)
+        summary19 = Path(td19) / "summary.md"
+        with patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary19)):
+            rc, out = _quiet(run_gate, str(res19), str(prev19), "sparq engine", str(trail19),
+                             lambda: [{"name": "q_us", "value": 1010.0, "unit": "us"}], 1)
+        summary = summary19.read_text(encoding="utf-8") if summary19.exists() else ""
         payload19 = json.loads(trail19.read_text(encoding="utf-8"))
-        check(rc == 0 and "::error" not in out
-              and "did NOT reproduce" in out
+        check(rc == 0
               and [r["name"] for r in payload19["floor_exempt_hard"]] == ["q_us"]
               and "NOT REPRODUCED" in payload19["floor_exempt_hard"][0]["note"]
               and payload19["floor_exempt_hard"][0]["current"] == 2400.0,
-              "end-to-end: an unreproduced breach exits 0, is ::warning'd not ::error'd, and "
-              "rides the durable trail carrying its ORIGINAL reading")
+              "an unreproduced breach exits 0 and keeps its original reading in the JSON trail")
+        # The annotation and report used to mask each other's deletion (#5057).
+        check("::error" not in out and any(line.startswith(
+              "::warning title=bench hard zone — breach did NOT reproduce, watch only::"
+              "q_us (first 2.40x, re-measured 1.01x) ") for line in out.splitlines()),
+              "the workflow warning names the relieved metric and both ratios")
+        check("first 2400 (2.40x) -> best-of-1 1010 (1.01x) vs median 1000" in out
+              and "**Re-measured — breach did NOT reproduce (watch-only):**\n"
+                  "| `q_us` | first read 2400 (2.40x) | best of 1 re-measurement(s) "
+                  "1010 (1.01x) | median 1000 |" in summary,
+              "the relieved block shows both readings in stdout and the step summary")
+        header = ("1 gated >= 2.0x median (1 of them NOT REPRODUCED on re-measurement, "
+                  "0 confirmed).")
+        check(header in out and header in summary,
+              "the header counts relieved rows in the originally measured hard band")
         # ...and the same fixture with a REPRODUCING re-measure still exits 1 and ::error::s.
         rc, out = _quiet(run_gate, str(res19), str(prev19), "sparq engine", None,
                          lambda: [{"name": "q_us", "value": 2300.0, "unit": "us"}], 1)

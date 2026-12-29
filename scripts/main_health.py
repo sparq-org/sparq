@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Is `main` green, and may this commit be released? Read-only, `gh api` REST only.
 
-Only `ci-fast` gates a merge. Every other suite runs AFTER the merge, on the push to main,
-so a regression those suites catch reaches main before anyone sees it. Two callers need an
-answer from here, and they are asking different questions:
+Only `ci-fast` gates a merge. Every other suite runs AFTER the merge, once for several merges
+(scripts/post_merge_batch.py), so a regression those suites catch reaches main before anyone
+sees it. Two callers need an answer from here, and they are asking different questions:
 
   * the merge script, before it merges the next pull request — `scripts/main_health.py`
     reports, per suite, the newest run on `main` itself, whatever its status, and when that
     run has reached no verdict, the last verdict before it and the merges since the last
-    green one (the suspects for a revert);
+    green one (the suspects for a revert). A pass from before the newest merges is reported
+    as one: the suite has not run on them yet;
   * the release path — `scripts/main_health.py --commit <sha>` allows a tag only when every
     suite has a PASSING RUN ON THAT EXACT COMMIT.
 
@@ -69,6 +70,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lib import post_merge  # noqa: E402
 from lib.bot_issues import gh  # noqa: E402
 from lib.release_tags import Unreadable as TagUnreadable  # noqa: E402
 from lib.release_tags import release_tag_exists, workspace_version  # noqa: E402
@@ -93,6 +95,7 @@ WORKFLOWS = ROOT / ".github/workflows"
 SUITES = (
     "ci-main.yml",
     "zk-toolchain.yml",
+    "zk-exact-engine.yml",
     "zk-exact-evaluator.yml",
     "zk-native-composition.yml",
     "proof-methods.yml",
@@ -231,7 +234,7 @@ def job_notes(job_id: int) -> tuple[str, ...]:
     data = rest(f"check-runs/{job_id}/annotations?per_page=100")
     if not isinstance(data, list):
         raise Unreadable(f"job {job_id}: no annotation list")
-    return tuple(a["message"] for a in data if a.get("annotation_level") == "failure")
+    return tuple(a["message"] or "" for a in data if a.get("annotation_level") == "failure")
 
 
 # Job conclusions that are something going wrong, as opposed to a pass or a skip.
@@ -397,10 +400,34 @@ def suspects(runs: list[dict], newest: dict) -> tuple[int, list[dict]]:
     return max(int(compared.get("total_commits") or 0), len(merges)), merges[:SUSPECT_LIMIT]
 
 
+@functools.lru_cache(maxsize=None)
+def merged_since(commit: str) -> tuple[int, tuple[str, ...] | None]:
+    """(how many merges main has on top of this commit, the files they changed); None for the
+    files when the comparison does not list them all."""
+    compared = rest(f"compare/{commit}...main")
+    files = compared.get("files")
+    if compared.get("status") not in ("ahead", "identical") or files is None or len(files) >= 300:
+        return int(compared.get("total_commits") or 0), None
+    return int(compared["total_commits"]), tuple(
+        name for f in files for name in (f["filename"], f.get("previous_filename")) if name)
+
+
+def untested(workflow: str, commit: str) -> str:
+    """What was merged after the commit this suite passed on, when the suite reads any of it."""
+    try:
+        count, files = merged_since(commit)
+    except Unreadable:
+        return "cannot tell what was merged since"
+    if files is not None and not any(post_merge.matches(entry.paths, files)
+                                     for entry in post_merge.suites().get(workflow, ())):
+        return ""
+    return f"not run yet on what the {count} merge(s) since then changed"
+
+
 def health(workflow: str) -> dict:
     """One suite's newest run on main, and what to look at when it is not green."""
     report = {"workflow": workflow, "state": UNKNOWN, "commit": None, "run": None,
-              "note": "", "suspects": [], "suspect_count": 0, "rerun": None}
+              "note": "", "suspects": [], "suspect_count": 0, "rerun": None, "untested": ""}
     try:
         runs = suite_runs(workflow)
     except Unreadable as error:
@@ -428,6 +455,8 @@ def health(workflow: str) -> dict:
                                f"{previous['head_sha'][:12]}")
     if report["state"] != PASSED:
         report["suspect_count"], report["suspects"] = suspects(runs, newest)
+    else:
+        report["untested"] = report["note"] = untested(workflow, newest["head_sha"])
     return report
 
 
@@ -530,8 +559,11 @@ def render(reports: list[dict], commit: str | None) -> str:
             lines.append(f"         run {report['run']}")
     overall = worst(r["state"] for r in reports)
     if overall == PASSED:
-        lines.append("Every suite passed." if not commit else
-                     f"Every suite has a passing run on {commit[:12]}. It may be released.")
+        behind = [r["workflow"] for r in reports if r.get("untested")]
+        lines.append(f"Every suite has a passing run on {commit[:12]}. It may be released."
+                     if commit else "Every suite passed." if not behind else
+                     "Every suite passed the last time it ran. Not yet known to pass with the "
+                     "newest merges: " + ", ".join(behind) + ".")
         return "\n".join(lines)
     red = [r for r in reports if r["state"] == RED]
     unknown = [r for r in reports if r["state"] == UNKNOWN]

@@ -152,7 +152,7 @@ index 1e3e2d5..f5561bf 100644
      let mut out: Vec<String> = Vec::new();
 
 diff --git a/packages/gen-rs/src/runtime.inc.rs b/packages/gen-rs/src/runtime.inc.rs
-index 86edab4..12a29fe 100644
+index 86edab4..28b1068 100644
 --- a/packages/gen-rs/src/runtime.inc.rs
 +++ b/packages/gen-rs/src/runtime.inc.rs
 @@ -154,7 +154,12 @@ fn unesc_u(s: &str) -> Result<String, BadCodePoint> {
@@ -169,3 +169,14 @@ index 86edab4..12a29fe 100644
          i = j + w;
      }
      out.push_str(&s[i..]);
+@@ -381,5 +386,8 @@ fn is_plain_absolute(rel: &str) -> bool {
+         return false;
+     }
+-    // conservative: fall back to the full algorithm if any dot segment may exist
+-    !rel[i..].contains("./") && !rel.ends_with("/.") && !rel.ends_with("/..")
++    // A dot segment can be the whole path or end just before a query or fragment.
++    // Leave possible matches to the full resolver, which also splits off the authority.
++    let rest = &rel[i + 1..];
++    let hier = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
++    !hier.contains("./") && !hier.ends_with('.')
+ }

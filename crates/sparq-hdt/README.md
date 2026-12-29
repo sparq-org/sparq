@@ -53,8 +53,8 @@ export direction over `save` (sq-8ju74).
   decompressed once, interned into the sparq dictionary, and memoized in a flat
   per-section table (shared-section terms are translated once even when used as
   both subject and object) — the term set is never materialized twice.
-- HDT term shapes covered: IRIs, blank nodes, plain / language-tagged / datatyped
-  literals (lang tags normalized to lowercase, matching sparq's other loaders).
+- HDT covers IRIs, blank nodes, plain and typed literals, and language-tagged literals (tags lowercased as in other loaders).
+  Stores saved from HDT by earlier versions keep `rdf:langString` for literals with a base direction. Convert the HDT file again if it contains such literals.
 - **Compressed containers** (`.hdt.gz` / `.hdt.zst` / `.hdt.bz2`): detected by magic bytes —
   not file names — in every entry point and stream-decompressed by `sparq-codec`. The default
   flate2 backend is pure-Rust `miniz_oxide`; the opt-in, native-only `zlib-ng` cargo

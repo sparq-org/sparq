@@ -11,7 +11,7 @@ name: ci-fast
 # carries NO `if:` and NO `needs:`: it cannot be skipped, and nothing about it survives a
 # cancellation. Everything that used to share this file — lint, test, test-zkrdf,
 # test-reason, conformance, the backing matrix, the evaluator docs — is ci-main.yml now and
-# runs on the push to main. NOTHING on main produces a check of this name.
+# runs on main after merges. NOTHING on main produces a check of this name.
 #
 # TIERS (scripts/ci_fast_scope.py is the one place that decides):
 #   * `none`  — no crate reads anything in the diff. No toolchain, no cache, no cargo.
@@ -78,7 +78,38 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
-      # THE ONE DECISION POINT, and the first step: everything below is keyed on its
+      # A repeated run checks out the original merge. The pull ref may lag main too.
+      - name: A re-run tests main as it is now
+        id: refresh
+        if: github.event_name == 'pull_request' && github.run_attempt > 1
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$PR_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse --verify HEAD^2)" = "$PR_HEAD"
+          git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
+          main=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')
+          # Fetch just enough history to merge the two commits, even on an old branch. Both
+          # are named by their hash: git does not deepen a branch whose tip it already has.
+          ready=false
+          for depth in 32 128 512 2048; do
+            git fetch --no-tags --depth="$depth" origin "$main" "$PR_HEAD"
+            if base=$(git merge-base "$main" "$PR_HEAD"); then
+              # A shallow side branch can hide a closer common ancestor.
+              roots=$(git rev-list --max-parents=0 "$main" "$PR_HEAD" --not "$base")
+              if [ -z "$roots" ]; then ready=true; break; fi
+            fi
+          done
+          if ! "$ready"; then echo "Cannot verify the merge base on main" >&2; exit 1; fi
+          tree=$(git merge-tree --write-tree "$main" "$PR_HEAD")
+          merge=$(git -c user.name=ci-fast -c user.email=ci-fast@invalid \
+            commit-tree "$tree" -p "$main" -p "$PR_HEAD" -m "Test the pull request on current main")
+          git checkout --quiet --detach "$merge"
+          test "$(git show -s --format=%P HEAD)" = "$main $PR_HEAD"
+          git diff --quiet HEAD --
+          echo "merge=$merge" >> "$GITHUB_OUTPUT"
+      # THE ONE DECISION POINT: everything below is keyed on its
       # outputs. It classifies the diff from PATHS ALONE before it ever calls cargo, so a
       # change with no Rust effect leaves every step below skipped.
       #
@@ -99,8 +130,12 @@ jobs:
       #   * that fails too                                -> the job fails.
       - name: What must this change run?
         id: plan
+        env:
+          REFRESHED_MERGE: ${{ steps.refresh.outputs.merge }}
         run: |
           set -uo pipefail
+          # The planner verifies HEAD against the SHA of the merge it must test.
+          if [ -n "${REFRESHED_MERGE:-}" ]; then export GITHUB_SHA="$REFRESHED_MERGE"; fi
           planner=scripts/ci_fast_scope.py
           plan="$RUNNER_TEMP/plan"
           names=$(grep -oE 'steps\.plan\.outputs\.[a-z_]+' .github/workflows/ci-fast.yml | sed 's/.*\.//' | sort -u)
@@ -152,14 +187,16 @@ jobs:
       # .github/ moves and always on the full tier, so a prose-only change pays nothing.
       - name: The selection's own guards
         if: steps.plan.outputs.guards == 'true'
+        env:
+          TMPDIR: /dev/shm
         run: |
-          python3 -m unittest scripts.tests.test_ci_fast_scope scripts.tests.test_path_ownership scripts.tests.test_ci_exact_evaluator_paths
+          python3 -m unittest scripts.tests.test_ci_fast_scope scripts.tests.test_path_ownership scripts.tests.test_ci_exact_evaluator_paths scripts.tests.test_ci_new_failure
           python3 scripts/check-nextest-slow-list.py --self-test
           python3 scripts/check-nextest-slow-list.py
       # The selection in this job is only as sound as the ownership map. `!cancelled()`
       # so a clippy or test failure below still gets this reported in the same run. It
       # shells out to `cargo metadata`, so it is keyed on the plan too: a prose-only
-      # change moves nothing it reads, and the push to main runs it on every merge.
+      # change moves nothing it reads, and ci-main.yml runs it on main after merges.
       - name: Every out-of-crate test input is declared
         if: steps.plan.outputs.audit == 'true' && !cancelled()
         run: python3 -I scripts/ci_audit_inputs.py
@@ -170,6 +207,23 @@ jobs:
         run: |
           cargo --version
           cargo clippy --version
+      # The locks of the workspaces outside the root one: a new dependency of a crate under
+      # crates/ makes each lock that contains the crate stale, and their own suites run after
+      # the merge. It reads the change itself rather than the plan, and an unreadable change
+      # counts as one that needs the check.
+      - name: Every Cargo.lock fits its manifests
+        run: |
+          set -euo pipefail
+          changed=$(git diff --no-renames --name-only HEAD^1 HEAD) || changed=Cargo.lock
+          if grep -qE '(^|/)Cargo\.(toml|lock)$|^scripts/(rust-dependency-graphs\.py|ci-new-failure\.sh)$' <<<"$changed"; then
+            scripts/ci-new-failure.sh python3 scripts/rust-dependency-graphs.py locks
+          else
+            echo "no manifest, no lock and not the check itself changed"
+          fi
+      # Counts that any new crate, attribute or test moves. A stale one fails the site build
+      # and the documentation checks of every later change. Reads files only.
+      - name: The recorded counts match their sources
+        run: scripts/ci-new-failure.sh python3 scripts/verify-paper-evidence.py
       # `shared-key` and not the job id: a key with the job id in it could only ever be
       # written by a job called `ci-fast`, and nothing on main is called that. ci-main.yml's
       # `test` job saves THIS key and warms it for the legs this job runs most.
@@ -180,13 +234,20 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # --- clippy first: it is the cheapest step that reds on a real defect ----------
+      # `clippy_features` builds the LWS server's opt-in SAML suite in, as the tests below do.
       - name: clippy (deny warnings, affected and changed crates)
         if: steps.plan.outputs.clippy_any == 'true'
-        run: cargo clippy ${{ steps.plan.outputs.clippy }} --all-targets -- -D warnings
-      # The LWS server's opt-in SAML suite: its integration code is behind `authn-saml`.
-      - name: clippy (deny warnings, LWS server with the SAML suite)
-        if: steps.plan.outputs.lws_saml == 'true'
-        run: cargo clippy -p sparq-lws-core --features authn-saml --all-targets -- -D warnings
+        run: >-
+          cargo clippy ${{ steps.plan.outputs.clippy }} ${{ steps.plan.outputs.clippy_features }}
+          --all-targets -- -D warnings
+      # The same server as it builds by default. Its test code without SAML is ci-main's.
+      # The same packages and one test target resolve the features of every other crate as
+      # above, so only the server is checked again.
+      - name: clippy (deny warnings, LWS server without the SAML suite)
+        if: steps.plan.outputs.lws_default == 'true'
+        run: >-
+          cargo clippy ${{ steps.plan.outputs.clippy }}
+          --lib --bins --test storage_boot -- -D warnings
 
       # --- the W3C ratchet: unchanged command, unchanged floor ----------------------
       # It keys on the REVERSE CLOSURE in both tiers, so an engine change still runs it.
@@ -248,7 +309,7 @@ jobs:
       # version, so the version is pinned here and in ci-main.yml's jobs rather than
       # floating to whatever is newest on the day.
       - name: Install cargo-nextest
-        if: steps.plan.outputs.tests_any == 'true'
+        if: steps.plan.outputs.tests_any == 'true' || steps.plan.outputs.zk_exact == 'true'
         uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: nextest@0.9.108
@@ -256,52 +317,70 @@ jobs:
       # `--profile quick` = the same retries with the `[sparq.slow-tests]` list left out.
       # A retried-then-passed test is reported FLAKY in the summary; a test failing every
       # attempt reds the job under both profiles.
+      #
+      # `features` builds the LWS server's SAML suite in, so one build and one run cover the
+      # crate's tests and every test the feature adds. ci-main.yml also runs the crate's
+      # suite without it. Every later step that reuses this build passes the same packages
+      # and features: another selection resolves other features and compiles it all again.
+      # `--tests` leaves the examples out: nextest links them all and runs none, and clippy
+      # compiles them above.
+      #
+      # TMPDIR in memory: the journal and durability suites sync small files thousands of
+      # times and mostly wait for the runner's disk. ci-main.yml runs them on a real one.
       - name: Tests (nextest)
         if: steps.plan.outputs.tests_any == 'true'
         env:
           FILTERSET: ${{ steps.plan.outputs.filterset }}
+          TMPDIR: /dev/shm
         run: >-
-          cargo nextest run ${{ steps.plan.outputs.packages }}
-          --profile ${{ steps.plan.outputs.profile }} --no-fail-fast --no-tests=pass
+          cargo nextest run ${{ steps.plan.outputs.packages }} ${{ steps.plan.outputs.features }}
+          --tests --profile ${{ steps.plan.outputs.profile }} --no-fail-fast --no-tests=pass
           -E "$FILTERSET"
-      # FULL TIER AND MAIN ONLY. This leg recompiles sparq-lws-core under a second
-      # feature set and then runs that crate's whole suite a second time, and every path
-      # the SAML suite is about — authentication, authorisation, access control, policy —
-      # is on the full-tier list, so a quick-tier diff cannot reach one. What the quick
-      # tier gives up is a non-auth change that breaks the crate under `authn-saml`
-      # alone; the SAML clippy leg above still builds that feature set on every tier.
-      #
-      # `-E` and not the profile alone: under `--profile ci` nothing would otherwise keep
-      # the slow list out of this leg, and those binaries fork real servers and must run
-      # single-threaded in the dedicated step below. The expression is rendered from the
-      # same `[sparq.slow-tests]` table, so there is still one list.
-      - name: Tests (LWS server with the SAML suite)
-        if: steps.plan.outputs.lws_saml_tests == 'true'
-        env:
-          SLOW: ${{ steps.plan.outputs.slow }}
-        run: >-
-          cargo nextest run -p sparq-lws-core --features authn-saml
-          --profile ${{ steps.plan.outputs.profile }} --no-fail-fast -E "not ($SLOW)"
-      # Real Unix processes: one crash run in each protocol mode, with no nextest retries.
+      # No retries: these tests use no network, so a second attempt could only hide a
+      # proof that fails for some random coins.
+      - name: Exact proofs (short suite)
+        if: steps.plan.outputs.zk_exact == 'true'
+        run: |
+          filterset=$(python3 scripts/check-exact-tests.py pr-filter)
+          cargo nextest run --locked -p sparq-zk-exact --profile ci --retries 0 --no-fail-fast -E "$filterset"
+      # Real Unix processes: one crash run in each protocol mode, and never a retry.
       # These are the `[sparq.slow-tests]` list, so the quick tier leaves them out and
-      # only the full tier and main run them. The shared boot helpers stay covered by
-      # storage_boot in the nextest steps above.
-      - name: Durable restart, SIGKILL and offline restore (Solid and LWS)
+      # only the full tier and main run them. nextest gives each test a process of its own,
+      # so they may run side by side; each has its own directory and port. The lockdown tests
+      # run with nothing beside them (.config/nextest.toml). The shared boot
+      # helpers stay covered by storage_boot in the nextest step above.
+      - name: Durable restart, SIGKILL, offline restore and lockdown (Solid and LWS)
         if: steps.plan.outputs.durable == 'true'
         timeout-minutes: 15
-        run: cargo test -p sparq-lws-core --test durable_restart --test backup_restore --no-fail-fast -- --test-threads=1
+        env:
+          SLOW: ${{ steps.plan.outputs.slow }}
+          TMPDIR: /dev/shm
+        run: >-
+          cargo nextest run ${{ steps.plan.outputs.packages }} ${{ steps.plan.outputs.features }}
+          --tests --profile ci --retries 0 --no-fail-fast -E "$SLOW"
       # `doc_packages` and not `packages`: a command line of ONLY lib-less members exits
       # 101 with "no library targets found in package", and the quick tier's set is
       # whatever the diff touched — sparq-cli, sparq-bench and sparq-py have no library.
       - name: Doctests (nextest does not run these)
         if: steps.plan.outputs.doc_packages != ''
-        run: cargo test ${{ steps.plan.outputs.doc_packages }} --doc
+        run: cargo test ${{ steps.plan.outputs.doc_packages }} ${{ steps.plan.outputs.features }} --doc
       - name: Frozen SHA Merkle suite compatibility
         if: steps.plan.outputs.merkle == 'true'
         run: cargo test -p sparq-merkle-suite --locked --test sha_parity
       - name: Run the zkRDF unit, integration and documentation tests
         if: steps.plan.outputs.zkrdf == 'true'
         run: cargo test --locked -p sparq-zkrdf
+      - name: Count the instructions of products with private scalars
+        if: steps.plan.outputs.zkrdf == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends valgrind
+          test_name=curve::tests::secret_products_take_the_same_instructions_for_every_scalar
+          cargo test --locked -p sparq-zkrdf --lib -- \
+            --ignored --exact "$test_name" --format pretty --color never | tee "$RUNNER_TEMP/zkrdf-count.log"
+          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/zkrdf-count.log"
       - name: Exchange zkRDF ASK proofs with the published verifier
         if: steps.plan.outputs.zkrdf == 'true'
         shell: bash
@@ -322,10 +401,15 @@ jobs:
       # before the test legs, a swallowed failure would make every later step's implicit
       # `success()` the only thing standing between a formatting nit and a green check
       # with no tests run. Flip to gating (drop continue-on-error) once that reformat
-      # merges, and it can move back up.
+      # merges, and it can move back up. It names the changed files that are not formatted.
       - name: rustfmt (non-blocking until the workspace reformat lands)
         if: steps.plan.outputs.rust == 'true'
         continue-on-error: true # swallow-ok: until the workspace reformat lands (above)
         run: |
           cargo fmt --version
-          cargo fmt --all -- --check
+          git diff --name-only --diff-filter=d HEAD^1 HEAD -- 'crates/*.rs' | sort > "$RUNNER_TEMP/changed"
+          # rustfmt follows `mod` lines into other files, so keep only the changed ones.
+          xargs -r -d '\n' -a "$RUNNER_TEMP/changed" rustfmt --check -l | sed "s|^$PWD/||" \
+            | sort -u | comm -12 - "$RUNNER_TEMP/changed" > "$RUNNER_TEMP/unformatted"
+          cat "$RUNNER_TEMP/unformatted"
+          test ! -s "$RUNNER_TEMP/unformatted"

@@ -86,7 +86,7 @@ const META: Record<LazyDemoSlug, RowMeta> = {
   },
   federation: {
     caveat:
-      "Captured-output walkthrough: the federation crates are opt-in native code (never in the wasm bundles), so the selection and plans are the real sparq-fedplan planner's verbatim output over the declared fixture — deterministic estimates, not a live multi-endpoint run and not benchmark numbers.",
+      "Runs the sparq-fedplan planner live via its own wasm bundle, lazy-loaded on expand. It plans over the descriptors on the page and never contacts an endpoint: executing the plan (SERVICE, brTPF/TPF) stays in the native crates. Estimates are abstract planner units, not measurements.",
     readme: `${REPO_URL}/tree/main/crates/sparq-fedplan`,
     skill: `${REPO_URL}/blob/main/skills/federated-planning/SKILL.md`,
   },
@@ -116,7 +116,7 @@ const META: Record<LazyDemoSlug, RowMeta> = {
   },
   policy: {
     caveat:
-      "Captured-output walkthrough: sparq-policy is an opt-in native crate (evaluate() is pure Rust, no I/O) the wasm bundles never carry, so each Permit/Deny decision is the real evaluate() output for that (policy, request) pair — pinned by a named crate test — replayed rather than run in your tab. Single-node ODRL; the federated ODRL→MPC composition is deferred.",
+      "Runs live via the optional policy wasm bundle, lazy-loaded on expand: the sparq-policy evaluator itself, on one node. Fail-closed: anything it cannot prove is a deny. Driving a federated MPC query from ODRL is not built.",
     readme: `${REPO_URL}/tree/main/crates/sparq-policy`,
     skill: `${REPO_URL}/blob/main/skills/usage-control-policy/SKILL.md`,
   },
@@ -331,7 +331,7 @@ export function CapabilityDemoBody({
   const Icon = surface?.icon;
 
   return (
-    <div data-demo-body={slug} className={cn("lg:col-span-2", !open && "hidden")}>
+    <div data-demo-body={slug} className={cn("min-w-0 lg:col-span-2", !open && "hidden")}>
       <div className="rounded-[var(--radius-lg)] border bg-muted/20 p-4 sm:p-5">
         {/* Body header — re-anchors the now full-width demo to its tile and carries the
             flagship's "full showcase" link + a nearby collapse control (the toggle button now
