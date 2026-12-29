@@ -162,7 +162,7 @@ a freshly built `js/wasm/sparq_wasm.d.ts`:
 npm run check:wasm-types              # FAILS if src/generated/sparq_wasm.d.ts has drifted
 ```
 
-`check:wasm-types` is wired into the `gui.yml` `site-with-shared-client` job (which builds the
+`check:wasm-types` is wired into the `gui.yml` `gui-app` job (which has the
 bundle); where no fresh bundle is present it SKIPs cleanly (exit 0), so a checkout
 without one is unaffected. After a binding change, re-sync the tracked copy and commit
 it:
@@ -182,8 +182,8 @@ npm install    # from here or from the repo root; this is a workspace member
 npm test       # node --test over test/*.test.mjs, through the ts-loader
 ```
 
-The gating lane for this package is the **`gui.yml` `site-with-shared-client` job**
-(first steps: `npm install` → `npm run typecheck` → `npm test`), which carries no
+The gating lane for this package is the **`gui.yml` `gui-app` job**
+(before its bundle steps: `npm install` → `npm run typecheck` → `npm test`), which carries no
 `.github/advisory-registry.json` declaration and therefore gates. **`js.yml` never runs this
 suite** — it covers `js/`, `packages/rdfjs-conformance`, `packages/eyereasoner-compat` and
 `packages/solid-server` only — so a green `js` check is not evidence about anything here.

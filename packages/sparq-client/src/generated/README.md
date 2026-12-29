@@ -19,9 +19,9 @@ the generated d.ts has to be checked in — hence this tracked file.
 
 ## Keeping it honest (no silent drift)
 
-`npm run check:wasm-types` (`scripts/check-wasm-types.mjs`, wired into the `gui.yml`
-`site-with-shared-client` job, which builds the bundle) rebuilds `js/wasm/sparq_wasm.d.ts` and
-asserts this tracked copy is **byte-identical** to it. A binding change that is not
+`npm run check:wasm-types` (`scripts/check-wasm-types.mjs`, wired into the `gui.yml` `gui-app`
+job, which has the bundle) asserts this tracked copy is **byte-identical** to the built
+`js/wasm/sparq_wasm.d.ts`. A binding change that is not
 re-synced here therefore fails CI rather than rotting silently. The older
 `typecheck:conformance` guard (which proved the *hand mirror* was a subset of the generated
 `Store`) is obsolete now that the mirror is gone and the generated type IS the export.
