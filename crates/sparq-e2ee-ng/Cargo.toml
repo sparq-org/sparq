@@ -52,7 +52,7 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 zeroize = { version = "1", features = ["zeroize_derive"] }
 subtle = "2"
 # Feature `crdt` only: the delta envelopes and the state that commits are replayed into.
-sparq-crdt = { path = "../sparq-crdt", optional = true }
+sparq-crdt = { path = "../sparq-crdt", default-features = false, optional = true }
 
 [dev-dependencies]
 hex = "0.4"

@@ -1,0 +1,12 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": false,
+    "types": [],
+    "target": "es2022",
+    "lib": ["es2022", "esnext.disposable", "dom", "dom.iterable"],
+    "module": "nodenext"
+  },
+  "files": ["types.ts"]
+}

@@ -151,6 +151,9 @@ jobs:
       - uses: ./.github/actions/wasm-bundle
         with:
           bundle: lws
+      - uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: e2ee
 
       # sq-fvz8: install the FULL workspace from the repo ROOT, not just the
       # `js/` member. The cross-language Solid differential oracle (test/solid-differential
@@ -232,6 +235,14 @@ jobs:
           cargo build --locked -p sparq-lws-core --features authn-saml
           SPARQ_NATIVE_TEST_BINARY="$GITHUB_WORKSPACE/target/debug/sparq-lws-core" npm test
           npm run check:package
+
+      # Members in headless Chromium, and the broker daemon on this machine.
+      - name: encrypted sync package (types, transport, browser)
+        working-directory: packages/e2ee-sync
+        run: |
+          npx playwright install --only-shell chromium
+          npm run build:broker
+          npm test
 
       # Publish guardrail + git-pin verification (sq-bkag): `prepare` wired, the
       # `files` allowlist intact, and the packed tarball actually ships dist/ + wasm/
