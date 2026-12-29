@@ -59,19 +59,20 @@ fn sample_graph() -> Graph {
     Graph::load_str(&nt, "nt").expect("valid N-Triples")
 }
 
-/// Materialise every term of every triple — the UB site. `Dict::term` resolves the record
-/// and copies each component `&str` out of the mmap'd blob into an owned `Term`, so a
-/// non-UTF-8 byte or a hostile offset/varint is dereferenced HERE; on the pre-fix code this
-/// is UB (or an index-OOB panic). Strictly covers the id set `exercise`'s lookup loop
-/// re-touches, so it is the whole memory-safety surface of an opened graph.
+/// Materialise and format every term of every triple, and check that the text is UTF-8.
+/// `Dict::term` copies each component out of the mmap'd blob, so a hostile offset or varint
+/// is dereferenced here. Copying does not decode, though: a loader that stopped validating
+/// the blob would go unnoticed without the check on the text.
 ///
-/// The corruption sweeps assert ONLY that safety contract (see `assert_safe` — a
-/// successful-but-different decode is allowed), so they call this instead of `exercise`
-/// and skip building, N-Triples-formatting and sorting a dump they never compare.
+/// The corruption sweeps assert only safety (see `assert_safe`: a successful but different
+/// decode is allowed), so they call this instead of `exercise` and skip building and sorting
+/// a dump they never compare.
 fn materialise(g: &Graph) {
     for t in g.iter_ids() {
         for &id in &t {
-            std::hint::black_box(g.dict().term(id));
+            let text = g.dict().term(id).to_string();
+            let bytes = std::hint::black_box(text.as_bytes());
+            assert!(std::str::from_utf8(bytes).is_ok(), "term {id} is not UTF-8");
         }
     }
 }
@@ -193,10 +194,10 @@ fn assert_safe(dir: &Path, _reference: &[[String; 3]], what: &str) {
 /// every point "pristine except this one file" — exactly what a fresh copy-then-mutate
 /// produced, for one file write per case instead of re-copying the whole store each time.
 ///
-/// `restore_and_audit` puts the swept file back and then PROVES that premise: every other
-/// store file must still be byte-identical to the pristine one. Were `Graph::open` ever to
-/// rewrite a sidecar in place, cases would start drifting off the pristine base — so the
-/// audit turns that into a loud failure instead of a silently weakened sweep.
+/// `restore_and_audit` puts the swept file back and then PROVES that premise: the directory
+/// holds the same files with the same bytes as the pristine one, and opens to the same graph.
+/// Were `Graph::open` ever to rewrite or add a file, cases would start drifting off the
+/// pristine base, or all be refused, which the sweep accepts. The audit makes that fail.
 struct Scratch {
     dir: std::path::PathBuf,
 }
@@ -212,21 +213,21 @@ impl Scratch {
         std::fs::write(self.dir.join(file.file_name().unwrap()), bytes).unwrap();
     }
 
-    fn restore_and_audit(&self, pristine: &Path, swept: &Path) {
-        for file in store_files(pristine) {
-            let name = file.file_name().unwrap();
-            let want = std::fs::read(&file).unwrap();
-            if file == swept {
-                std::fs::write(self.dir.join(name), &want).unwrap();
-                continue;
-            }
-            assert_eq!(
-                std::fs::read(self.dir.join(name)).unwrap(),
-                want,
+    fn restore_and_audit(&self, pristine: &Path, swept: &Path, reference: &[[String; 3]]) {
+        self.put(swept, &std::fs::read(swept).unwrap());
+        let names = |dir: &Path| -> std::collections::BTreeSet<_> {
+            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect()
+        };
+        assert_eq!(names(&self.dir), names(pristine), "opening a corrupt store added or removed a file");
+        for name in names(pristine) {
+            assert!(
+                std::fs::read(self.dir.join(&name)).unwrap() == std::fs::read(pristine.join(&name)).unwrap(),
                 "opening a corrupt store rewrote {} — the sweep is no longer running against the pristine base",
                 name.to_string_lossy()
             );
         }
+        let restored = Graph::open(&self.dir).expect("the restored store must open");
+        assert!(exercise(&restored) == reference, "the restored store must hold the same graph");
     }
 }
 
@@ -300,7 +301,7 @@ fn corruption_sweep(mode: SaveMode) {
             pos += stride;
         }
 
-        scratch.restore_and_audit(&pristine, file);
+        scratch.restore_and_audit(&pristine, file, &reference);
     }
     std::fs::remove_dir_all(&tmp).unwrap();
 }
@@ -357,6 +358,8 @@ fn dict_blob_non_utf8_is_rejected_not_ub() {
     let pristine = tmp.join("pristine");
     let g = sample_graph();
     g.save(&pristine).unwrap();
+    // The first open adds the log files, so the copy below starts with them in place.
+    let reference = exercise(&Graph::open(&pristine).expect("pristine store must open"));
 
     // Walk the blob; for each byte, set it to 0xFF (a standalone 0xFF is never valid UTF-8)
     // and require that opening + materialising every term is SAFE (Err, or — impossible
@@ -389,7 +392,7 @@ fn dict_blob_non_utf8_is_rejected_not_ub() {
         pos += 7; // stride so the test stays fast but still hits string payloads
     }
     assert!(saw_rejection, "no blob corruption was rejected — the oracle is vacuous");
-    scratch.restore_and_audit(&pristine, &blob);
+    scratch.restore_and_audit(&pristine, &blob, &reference);
     std::fs::remove_dir_all(&tmp).unwrap();
 }
 
@@ -446,7 +449,7 @@ fn quoted_triple_wrong_kind_component_is_safe_not_panic() {
         flipped[pos] = pristine_bytes[pos];
         pos += 1;
     }
-    scratch.restore_and_audit(&pristine, &blob);
+    scratch.restore_and_audit(&pristine, &blob, &reference);
     std::fs::remove_dir_all(&tmp).unwrap();
 }
 
