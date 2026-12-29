@@ -121,10 +121,10 @@
 #     STALE — the floor is 1.88, at/above sparq-hdt's 1.87 — so the legs now exist in
 #     .github/feature-matrix.d/{sparq-cli,sparq-hdt}.yml and the former silent gaps
 #     (tests/hdt_cli.rs, tests/hdt_write_cli.rs, tests/write_roundtrip.rs) gate normally.
-#   • `live` (sparq-nlq) / `embeddings` (sparq-vectors): enable a REAL network client
-#     (reqwest against the Anthropic / OpenAI-compatible endpoints). They are off in CI
-#     by contract (the eval harness runs on recorded fixtures) and must not open a
-#     socket on a runner, so they are not built/tested here.
+#   • `live` (sparq-nlq): enables a REAL network client. Its one test calls a paid API, and
+#     no leg may open a socket to an external host (the eval harness runs on recorded
+#     fixtures). `embeddings` and `literature-live` do have legs: their live tests are
+#     #[ignore]d and the rest are hermetic.
 #   • `mimalloc` (sparq-cli, default-ON) is not opt-in; it is exercised by the default
 #     build already.
 #   • sq-evb1: `sparq-reason-el` (the opt-in OWL 2 EL classifier) is a
@@ -187,7 +187,7 @@ jobs:
       # Leg COUNT, so `opt-in-features` can skip instead of exploding on an empty matrix.
       legs: ${{ steps.assemble.outputs.legs }}
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -207,19 +207,16 @@ jobs:
         # sq-ldg8c (design §4): mechanizes the sq-vya1 GUARD as a HARD gate.
         # Reds THIS gating job if a leg carries `tier: check` while the detector still finds
         # feature-gated test code / a `cfg(not(feature))` brace (and no reviewed
-        # `tier-reason:` override), OR if any sensitive feature has no `test: true` leg, OR if a
-        # declared feature has tests of its own but nothing in CI runs them and the C1 allowlist
-        # below gives no reason. So a
+        # `tier-reason:` override), OR if any sensitive feature has no `test: true` leg. So a
         # future feature-gated test added under a demoted feature re-promotes it at the next
         # run — the ratchet. Fail-closed: a detector/IO error classifies a leg SENSITIVE (keep
         # the full leg), never a silent demotion. Stdlib + the PyYAML installed above; it
         # scans crates/ (checked out above). At ZERO annotations this is a no-op green.
         run: python3 scripts/feature-matrix-tiers.py --enforce
       - name: Structural guard C1 — feature-gated test execution (sq-qcnn.31)
-        # sq-qcnn.31: Fail-closed guard — every feature-gated test module or
-        # target (tests/ files with #![cfg(feature = "F")] inner attributes, OR [[test]]/
-        # [[bench]] Cargo.toml entries with required-features) MUST map to a CI executor
-        # (a feature-matrix leg, a coverage.sh case arm) or an explicit entry in
+        # sq-qcnn.31: Fail-closed guard — every feature-gated test MUST map to a CI executor
+        # (a feature-matrix leg, a coverage.sh case arm, a workflow `cargo test` line) or an
+        # explicit entry in
         # scripts/check-feature-test-execution.allowlist.json. A gated test with no
         # executor and no allowlist entry fails this gating job immediately — silently-
         # never-running tests are structurally impossible from the first commit they are
@@ -358,7 +355,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # PR-controlled build code runs in this job — never leave it the
           # persisted GITHUB_TOKEN in .git/config (PR #3511 review).
@@ -460,7 +457,7 @@ jobs:
       matrix:
         shard: [engine, rest]
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -543,7 +540,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Cargo build-time code runs here — no persisted token (PR #3511 review).
           persist-credentials: false
@@ -574,6 +571,12 @@ jobs:
         run: cargo build -p sparq-lws-core --no-default-features
       - name: Test core tier — route absence plus LDP CRUD and WAC
         run: cargo test -p sparq-lws-core --no-default-features
+      - name: Test storage selection with the embedded store but no blob backend
+        # The tests under cfg(all(embedded-sparq, not(blob-fs))) are in these two targets. Both
+        # features are default-on.
+        run: >-
+          cargo test -p sparq-lws-core --no-default-features --features embedded-sparq
+          --bins --test storage_boot
       - name: Assert endpoint-only dependencies are absent from the core tier
         run: |
           set -euo pipefail
@@ -602,7 +605,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Cargo build-time code runs here — no persisted token (PR #3511 review).
           persist-credentials: false
@@ -635,6 +638,12 @@ jobs:
         run: cargo build -p sparq-server --no-default-features
       - name: Test (-p sparq-server --no-default-features) — the still-compiled pure-serialiser suites
         run: cargo test -p sparq-server --no-default-features
+      - name: Test the server without its other default features
+        # The tests under cfg(not(jsonld)), cfg(not(explain-json)) and cfg(not(service)).
+        run: >-
+          cargo test -p sparq-server --no-default-features
+          --features server,federation-descriptors --test jsonld_content_negotiation
+          --test explain_metrics --test federation_descriptors
       - name: Rustdoc (-p sparq-server --no-default-features, -D warnings)
         # sq-d661l: the repo-wide rustdoc gate (ci.yml) runs --all-features, where
         # an intra-doc link from an ALWAYS-compiled doc-comment to a `server`-gated item
@@ -669,7 +678,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Cargo build-time code runs here — no persisted token (PR #3511 review).
           persist-credentials: false
@@ -704,7 +713,11 @@ jobs:
         run: cargo test -p sparq-geo --no-default-features
       - name: Doctests (-p sparq-geo --no-default-features --doc) — sq-wo5jw regression lane
         run: cargo test -p sparq-geo --no-default-features --doc
+      - name: Test sparq-text without its default-on engine (tests/no_engine.rs)
+        if: ${{ !cancelled() }} # another crate: a sparq-geo failure must not hide this one
+        run: cargo test -p sparq-text --no-default-features
       - name: Rustdoc (-p sparq-geo --no-default-features, -D warnings)
+        if: ${{ !cancelled() }}
         # The repo-wide rustdoc gate runs --all-features, where an intra-doc link from
         # an always-compiled doc-comment to an `engine`-gated item RESOLVES — the break
         # only surfaces in the engine-less doc build (bit geof.rs -> registry::geof_registry,
@@ -713,6 +726,7 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc -p sparq-geo --no-deps --no-default-features
       - name: Clippy (--no-default-features --all-targets -D warnings)
+        if: ${{ !cancelled() }}
         run: cargo clippy -p sparq-geo --no-default-features --all-targets -- -D warnings
 
   # sq-s1uy (epic sq-dnko): THE load-bearing Phase-0 deliverable. Assert the
@@ -726,7 +740,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Cargo build-time code runs here — no persisted token (PR #3511 review).
           persist-credentials: false

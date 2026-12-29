@@ -1,0 +1,10 @@
+# Feature-matrix fragment for `sparq-metamorph`. Fields, naming rules and the two-file scope rule:
+# see README.md in this directory. Adding, renaming or dropping a leg also changes
+# scripts/tests/feature-matrix-legnames.golden.txt.
+
+# Executor for src/driver.rs: request building, presets and a loopback one-shot server. The
+# tests against external engines (tests/preset_live_conformance.rs) are #[ignore]d.
+- name: "sparq-metamorph (protocol-drivers)"
+  crate: "sparq-metamorph"
+  features: "protocol-drivers"
+  test: true

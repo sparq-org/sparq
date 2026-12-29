@@ -30,8 +30,8 @@
   features: "sketch"
   test: true
 
-# The TBox and lexical measures are separate gated modules with their own tests.
-- name: "sparq-sim (tbox + lexical)"
+# Executor for the `tbox` and `lexical` unit tests in src/lib.rs.
+- name: "sparq-sim (tbox, lexical)"
   crate: "sparq-sim"
   features: "tbox,lexical"
   test: true

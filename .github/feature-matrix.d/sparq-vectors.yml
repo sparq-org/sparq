@@ -120,8 +120,16 @@
   features: "metadata-sidecar,spqv-provenance"
   test: true
 
-# The in-RAM delta sidecar and the persisted delta format (tests/delta.rs, delta_persist.rs).
-- name: "sparq-vectors (delta)"
+# Executor for src/delta.rs and tests/delta*.rs, and for the vec_predicate.rs tests that need
+# `spqv-provenance` as well.
+- name: "sparq-vectors (delta, spqv-provenance + predicate filters)"
   crate: "sparq-vectors"
-  features: "delta"
+  features: "delta,filtered-ann,vec-predicate,spqv-provenance"
+  test: true
+
+# Executor for the `from_env_*` tests in src/embed.rs, which only read environment variables.
+# The one test that calls an endpoint is #[ignore]d, so this leg opens no socket.
+- name: "sparq-vectors (embeddings)"
+  crate: "sparq-vectors"
+  features: "embeddings"
   test: true

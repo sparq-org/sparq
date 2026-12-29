@@ -30,9 +30,9 @@
   features: "concept"
   test: true
 
-# The single-buffer N-Quads bridge and the non-standard triple-term suite run only with these
-# features on. They do not interact, so one leg covers both.
-- name: "sparq-canon (bridge-lowcopy + rdf12-triple-terms)"
+# Executor for the RDF 1.2 triple-term canonicalisation suites (src/rdf12.rs, tests/rdf12_*.rs)
+# and the low-copy bridge test in src/lib.rs.
+- name: "sparq-canon (rdf12-triple-terms, bridge-lowcopy)"
   crate: "sparq-canon"
-  features: "bridge-lowcopy,rdf12-triple-terms"
+  features: "rdf12-triple-terms,bridge-lowcopy"
   test: true

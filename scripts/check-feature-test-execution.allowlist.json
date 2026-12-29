@@ -1,46 +1,12 @@
 {
   "schema": "sparq-check-fte-allowlist/v1",
-  "note": "Each entry documents a known gap: a feature-gated test with no CI executor. Every entry MUST have a written reason. Remove an entry only by ADDING a CI executor that covers it (a feature-matrix leg or coverage.sh case arm). Do NOT use this file to silence a new test's coverage requirement — add the executor instead.",
+  "note": "Each entry documents a known gap: the feature-gated tests of one file that no CI executor runs. Every entry MUST have a written reason. Once a CI executor covers the test (a feature-matrix leg, a coverage.sh case arm or a workflow cargo test line), the check fails until the entry is deleted. Do NOT use this file to silence a new test's coverage requirement — add the executor instead.",
   "allowlist": [
     {
-      "crate": "sparq-kb",
-      "features": ["literature-live"],
-      "reason": "literature-live opens a real network connection to the Anthropic API. Live-network tests are never run in CI by contract (the eval harness uses recorded fixtures). Excluded by the same policy as nlq/live and embeddings (see feature-matrix.yml SCOPE comment)."
-    },
-    {
-      "crate": "sparq-lws-crypt",
-      "features": ["aws-kms", "azure-kv"],
-      "reason": "tests/dependency_boundary.rs is gated on EITHER provider (cfg(any(...))), and the aws-kms and azure-kv legs each run it. This guard reads any() as needing every feature at once, which no leg enables."
-    },
-    {
-      "crate": "sparq-metamorph",
-      "features": ["protocol-drivers"],
-      "reason": "tests/preset_live_conformance.rs is an opt-in probe that drives the driver presets against EXTERNAL SPARQL engines (Blazegraph, GraphDB, QLever, MillenniumDB, Fuseki, Oxigraph, Virtuoso) named by SPARQ_METAMORPH_* environment variables. Every test is #[ignore]d and additionally self-skips when its endpoint variable is unset, so no CI executor can ever make one run — the same live-network-off-in-CI contract as sparq-kb/literature-live, nlq/live and vectors/embeddings (see feature-matrix.yml SCOPE comment). This is NOT a coverage gap to be closed with a leg: bit-rot protection already exists, because ci.yml's workspace-wide `cargo clippy --workspace --all-targets --all-features -- -D warnings` compiles and lints the file. The pure request-building layer the presets configure is unit-tested without sockets in src/driver.rs."
-    },
-    {
       "crate": "sparq-nlq",
+      "test": "tests/exec_accuracy.rs",
       "features": ["live"],
-      "reason": "live opens a real network connection to a hosted model. Live-network tests are never run in CI by contract; the recorded-fixture suite covers the same request and response handling. ci.yml's all-features clippy compiles and lints it."
-    },
-    {
-      "crate": "sparq-reason-wasm",
-      "features": ["d-entail"],
-      "reason": "The feature forwards to sparq-reason, whose own legs and the entailment conformance suite test D-entailment. In this crate it only decides whether an error message lists the profile name. ci.yml's all-features clippy compiles and lints it."
-    },
-    {
-      "crate": "sparq-vectors",
-      "features": ["approx-ann"],
-      "reason": "No feature-matrix leg for sparq-vectors approx-ann yet. The feature pulls the heavy instant-distance HNSW crate; building it in the feature-matrix lane requires verifying it stays within the CI wall-clock budget. Tracked gap: add a sparq-vectors (approx-ann) leg. Affected tests: hybrid.rs, hybrid_olympics.rs, olympics.rs, recall.rs, throughput.rs."
-    },
-    {
-      "crate": "sparq-vectors",
-      "features": ["approx-ann", "filtered-ann"],
-      "reason": "No feature-matrix leg covers both approx-ann and filtered-ann together (overfetch.rs). The existing vec-predicate,filtered-ann leg lacks approx-ann. Tracked gap: extend an existing leg or add a new one."
-    },
-    {
-      "crate": "sparq-vectors",
-      "features": ["approx-ann", "vec-predicate"],
-      "reason": "No feature-matrix leg covers both approx-ann and vec-predicate (vec_predicate_approx.rs). The existing vec-predicate legs lack approx-ann. Tracked gap: add a combined leg."
+      "reason": "Its one test is #[ignore]d and calls a paid external API. Off in CI by contract (the eval harness uses recorded fixtures); see the feature-matrix.yml SCOPE comment."
     }
   ]
 }
