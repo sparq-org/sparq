@@ -936,7 +936,9 @@ const SYNCS_DIRS: bool = !cfg!(windows);
 
 /// How many syncs a compaction of `graphs` small named graphs makes with one of them changed.
 fn compaction_syncs(graphs: usize) -> usize {
-    let root = scratch(&format!("sync-count-{graphs}"));
+    // Two tests count the same number of graphs, and may run at once.
+    let whole = staged_sync::FORCED.get() == Some(true);
+    let root = scratch(&format!("sync-count-{graphs}-{whole}"));
     let dir = root.join("g");
     let nq: String = (0..graphs)
         .map(|i| format!("<http://ex/s> <http://ex/p> <http://ex/o> <http://ex/g{i}> .\n"))

@@ -200,6 +200,37 @@ leave the whole update committed; callers must reopen before accepting further w
 Compaction packs sparse named slots throughout the tree even when no graph has pending
 triples, reclaiming both interior holes and the allocation cursor left by trailing drops.
 
+### Log-shipped stores
+
+Enable `sparq-core/log-shipping` (off by default, implies `mmap`). Use
+`Graph::open_writer(&data.join("index"), ShipConfig::default())` with
+`sparq_core::shipping::ShipConfig`. Reserve the sibling `ship/` for its retained
+journal frames. The byte limits `segment_bytes` and `max_bytes` default to 16 MiB
+and 1 GiB. Both must be positive. Rotation removes the oldest closed segments
+as necessary and retains a single oversized entry.
+
+Use the journal protocol above for every update. The writer manages the reserved
+graph `urn:x-sparq:position` and refuses updates targeting it, including a drop of
+all graphs. Use `graph.shipping_history()?.classify(position)` to test inclusion
+across restarts. Each writer open starts a new timeline.
+
+1. Between groups, call `writer.save_shipping_image(&image)?` for a new image,
+   or `Graph::mark_shipping_image(&copy)?` on a complete checkpointed copy.
+2. Call `Graph::bootstrap_replica(&image, &dest)?` with an absent destination.
+   Reopen with `Graph::open_replica(&dest)?`.
+3. Get a cloneable reader with `writer.ship_reader().unwrap()`. Its `head()?`
+   reports the published history and oldest retained predecessor. Request
+   `reader.read_after(replica.shipping_history()?.position(), byte_budget)?`.
+   Pass each nonempty batch to `replica.apply_shipped(&bytes)?`. After a durable
+   error reopen and resume at the recovered position. For `ReadError::Gone` or
+   `ReadError::NotOnHistory`, bootstrap again. Protect the feed like the full store.
+
+Ordinary writable opens refuse protected markers. With the feature enabled,
+`Graph::open_read_only` can read closed writers, replicas and images.
+`Graph::open_without_shipping` explicitly returns a writer to ordinary use.
+Ordinary saves and restores produce `root` stores. Turning shipping back on starts
+an unrelated history. Compaction and vacuum preserve the role and retained feed.
+
 ## Quickstart
 
 Add the dependency (HDT is a separate, native-only crate):
@@ -954,7 +985,9 @@ Rules that follow:
   `restore_into_durable` into a directory is then refused when it holds another root store, a
   store without a marker, a marker that cannot be read, or a held lock file, and only after
   those checks recovers an interrupted swap of it. A store saved before markers counts as a
-  root by its dictionary or manifest file and is marked on its next writable open. These
+  root by its dictionary or manifest file and is marked on its next writable open. A saved
+  named graph's directory copied out of its store is an ordinary store too, and is marked
+  `root` then. These
   checks see what is on disk when they run; they reserve nothing. Separate processes creating
   nested stores (one inside the other's directory) at the same time are not supported.
 - **Recovery touches only its own staging.** A swap (`compact`, `vacuum`, the restores, a
