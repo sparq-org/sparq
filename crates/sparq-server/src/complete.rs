@@ -19,6 +19,7 @@ use sparq_core::dict::{split_lang_dir, TermParts};
 use sparq_core::Graph;
 use sparq_serve::Generation;
 use sparq_text::{CompletionIndex, CompletionQuery, MAX_COMPLETION_EDITS};
+use tokio::sync::Semaphore;
 
 use crate::http::{
     auth_gate, await_worker, json_error, text_response, timeout_response, AppState, Operation,
@@ -32,9 +33,25 @@ const MAX_PREFIX_BYTES: usize = 1024;
 /// Every matching label is compared with every range.
 const MAX_LANGUAGE_RANGES: usize = 16;
 
-/// Only entry selection takes the lock. Each build runs on the blocking pool.
-#[derive(Default)]
-pub(crate) struct CompletionCache(Mutex<Option<Arc<Completions>>>);
+/// How many completions run at once. A search takes milliseconds, so this is about the slow ones: a
+/// client stops waiting at the query timeout, but its search or index build cannot stop.
+const MAX_WORKERS: usize = 8;
+
+pub(crate) struct CompletionCache {
+    /// Only entry selection takes the lock. Each build runs on the blocking pool.
+    current: Mutex<Option<Arc<Completions>>>,
+    /// A worker holds its permit until it ends, also after its client got a timeout.
+    workers: Arc<Semaphore>,
+}
+
+impl Default for CompletionCache {
+    fn default() -> Self {
+        Self {
+            current: Mutex::default(),
+            workers: Arc::new(Semaphore::new(MAX_WORKERS)),
+        }
+    }
+}
 
 #[derive(Default)]
 struct Completions {
@@ -47,7 +64,7 @@ struct Completions {
 
 impl CompletionCache {
     fn get(&self, pin: &PinnedGen, deadline: Option<Instant>) -> Option<Arc<Completions>> {
-        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = current.as_ref() {
             if entry.generation.as_ptr() == Arc::as_ptr(pin) {
                 return Some(entry.clone());
@@ -67,7 +84,7 @@ impl CompletionCache {
 
     #[cfg(feature = "backup")]
     pub(crate) fn clear(&self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
 
@@ -180,7 +197,8 @@ fn answer(graph: &Graph, completions: &Completions, request: &Request) -> String
 ///
 /// `404` unless enabled, `401` without the read token, `403` where per-user graph permissions
 /// are on, `400` for a missing or malformed parameter. Building and searching run on the
-/// blocking pool under the query timeout.
+/// blocking pool under the query timeout, [`MAX_WORKERS`] at a time; a request that gets no turn
+/// before the timeout is a `503`.
 pub(crate) async fn complete_endpoint(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -203,10 +221,19 @@ pub(crate) async fn complete_endpoint(
         Ok(request) => request,
         Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
     };
+    let deadline = (state.config().query_timeout).and_then(|t| Instant::now().checked_add(t));
+    let turn = Arc::clone(&state.completions().workers).acquire_owned();
+    let permit = match deadline {
+        Some(deadline) => match tokio::time::timeout_at(deadline.into(), turn).await {
+            Ok(permit) => permit,
+            Err(_elapsed) => return timeout_response(state.config()),
+        },
+        None => turn.await,
+    };
     let pin = state.current();
     let worker = state.clone();
-    let deadline = (state.config().query_timeout).and_then(|t| Instant::now().checked_add(t));
     let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let config = worker.config();
         let Some(completions) = worker.completions().get(&pin, deadline) else {
             return timeout_response(config);
@@ -290,7 +317,28 @@ mod tests {
         };
         let state = AppState::with_config(Graph::load_str("", "nt").unwrap(), config);
         assert_eq!(lookup(&state, "").await.0, StatusCode::FORBIDDEN);
-        assert!(state.completions().0.lock().unwrap().is_none());
+        assert!(state.completions().current.lock().unwrap().is_none());
+    }
+
+    /// Workers that outlive their requests do not add up: the next request waits, and times out.
+    #[tokio::test]
+    async fn a_request_without_a_free_worker_times_out() {
+        let config = ServerConfig {
+            complete: true,
+            query_timeout: Some(std::time::Duration::from_millis(50)),
+            ..ServerConfig::default()
+        };
+        let state = AppState::with_config(Graph::load_str("", "nt").unwrap(), config);
+        let workers = Arc::clone(&state.completions().workers);
+        let busy = workers
+            .acquire_many_owned(MAX_WORKERS as u32)
+            .await
+            .unwrap();
+        assert_eq!(lookup(&state, "").await.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(state.completions().current.lock().unwrap().is_none());
+        drop(busy);
+        assert_eq!(lookup(&state, "").await.0, StatusCode::OK);
+        assert_eq!(state.completions().workers.available_permits(), MAX_WORKERS);
     }
 
     #[test]
