@@ -71,8 +71,8 @@ use crate::field::Fp;
 use crate::join::{candidate_pairs, BatchedHiddenInput, HiddenValueJoin};
 use crate::joint_mac::MacSource;
 use crate::oblivious_join::{
-    check_slot_work_budget, classify_tag, decode_opened_limbs, partial_result_from_slots,
-    OutputSlot, PayloadRow, PayloadWidths, SlotPlan,
+    check_slot_limbs_cap, classify_tag, decode_opened_limbs, partial_result_from_slots, OutputSlot,
+    PayloadRow, PayloadWidths, SlotPlan, MAX_SLOT_WORK,
 };
 use crate::partial::{MpcError, PartialResult};
 use crate::shamir::{MacSession, ShamirBackend};
@@ -406,10 +406,11 @@ pub fn experimental_tamper_evident_equal_through(
 /// The result, the candidates and the bound rules are the same, and the parties learn which
 /// candidate pairs match. Three things differ:
 ///
-/// - Each holder shares its keys and all its payload rows before any match is opened, so that it
-///   cannot choose a payload to fit the matches. The rows that match nothing are never opened.
-/// - Each holder packs its own columns. The parties learn the packed width of the longest row of
-///   each holder, where the twin shows that of the longest joined row.
+/// - Each holder shares the keys and payloads of all its rows that occur in a candidate before
+///   any match is opened, so that it cannot choose a payload to fit the matches. The candidates
+///   are public. The rows that match nothing are never opened.
+/// - Each holder packs its own columns. The parties learn, for each holder, the packed width of
+///   its longest row in a candidate, where the twin shows that of the longest joined row.
 /// - Each pair looks like a match with probability `1/p` when it is none. See
 ///   [`crate::joint_mac`] for this, the model and the limits.
 ///
@@ -452,14 +453,19 @@ fn joint_join(
 
 /// The public shape of a join in which each holder packs its own payload.
 pub(crate) struct JointPlan<'p> {
+    /// The candidates, as positions in [`SidePlan::rows`] of the two sides.
     pairs: Vec<(usize, usize)>,
     bound: usize,
     sides: [SidePlan<'p>; 2],
 }
 
-/// One holder's rows, and how it packs them.
+/// The rows that one holder shares, and how it packs them.
 struct SidePlan<'p> {
     input: &'p BatchedHiddenInput,
+    /// The rows that occur in a candidate, in increasing order. There are at most as many as
+    /// candidates, and so at most `bound`.
+    rows: Vec<usize>,
+    /// The packing of `rows`.
     packing: SlotPlan<'p>,
 }
 
@@ -479,17 +485,38 @@ impl<'p> JointPlan<'p> {
         join.preflight_output_shape(arity, bound)?;
         join.preflight_candidate_bound(left, right, bound)?;
         let pairs = candidate_pairs(&left.binding, &right.binding, left.len(), right.len())?;
-        let side = |input: &'p BatchedHiddenInput| -> Result<SidePlan<'p>, MpcError> {
-            let rows: Vec<&[Option<Term>]> = input.rows.iter().map(|r| r.1.as_slice()).collect();
+        let side = |input: &'p BatchedHiddenInput,
+                    mut rows: Vec<usize>|
+         -> Result<SidePlan<'p>, MpcError> {
+            rows.sort_unstable();
+            rows.dedup();
+            let cells: Vec<&[Option<Term>]> =
+                rows.iter().map(|&i| input.rows[i].1.as_slice()).collect();
             let widths = PayloadWidths::derived(input.payload_vars.len())
-                .resolve_rows(rows.iter().copied())?;
-            let packing = SlotPlan::decide(rows, widths, bound, n, t)?;
-            Ok(SidePlan { input, packing })
+                .resolve_rows(cells.iter().copied())?;
+            let packing = SlotPlan::decide(cells, widths, bound, n, t)?;
+            Ok(SidePlan {
+                input,
+                rows,
+                packing,
+            })
         };
-        let sides = [side(left)?, side(right)?];
-        // Each side is within the budget; so must the slots be that hold both.
+        let sides = [
+            side(left, pairs.iter().map(|&(i, _)| i).collect())?,
+            side(right, pairs.iter().map(|&(_, j)| j).collect())?,
+        ];
+        let position = |side: usize, row: usize| {
+            let rows: &[usize] = &sides[side].rows;
+            rows.binary_search(&row).expect("the row is in a candidate")
+        };
+        let pairs = pairs
+            .iter()
+            .map(|&(i, j)| (position(0, i), position(1, j)))
+            .collect();
+        // Each side is within the limits; so must the slots be that hold both.
         let width = sides.iter().map(|s| s.packing.limb_capacity()).sum();
-        check_slot_work_budget(bound, width, n, t)?;
+        check_slot_limbs_cap(width)?;
+        check_joint_work_budget(bound, width, n, t)?;
         Ok(JointPlan {
             pairs,
             bound,
@@ -498,23 +525,68 @@ impl<'p> JointPlan<'p> {
     }
 }
 
-/// One holder's shared rows: a key and the packed payload for each.
+/// Refuse a join without a dealer whose messages would hold more than [`MAX_SLOT_WORK`] field
+/// elements. The count is an upper bound, from public sizes only.
+///
+/// A checked multiplication reduces two products. For each, `2t + 1` parties share a value, and
+/// the check of a sharing takes a message between any two parties. The multiplications are those
+/// for the MACs of the inputs, the match bits, the selection, and `t + 1` shuffles in a row.
+fn check_joint_work_budget(
+    bound: usize,
+    limbs: usize,
+    parties: usize,
+    threshold: usize,
+) -> Result<(), MpcError> {
+    /// More than [`is_zero_bit`] uses for one candidate.
+    const PER_MATCH_BIT: u64 = 80;
+    let work = || -> Option<u64> {
+        let (b, n, t) = (bound as u64, parties as u64, threshold as u64);
+        let row = (limbs as u64).checked_add(1)?;
+        // A Waksman network has at most this many switches.
+        let switches = b.checked_mul(u64::from(b.max(1).next_power_of_two().ilog2()))?;
+        let inputs = b.checked_mul(row)?.checked_mul(2)?;
+        let selection = b.checked_mul(row)?;
+        let matches = b.checked_mul(PER_MATCH_BIT)?;
+        // Every switch moves a row, and its control bit is shared and checked.
+        let shuffles = switches
+            .checked_mul(t + 1)?
+            .checked_mul(row.checked_add(2)?)?;
+        inputs
+            .checked_add(selection)?
+            .checked_add(matches)?
+            .checked_add(shuffles)?
+            .checked_mul(2 * (2 * t + 1))?
+            .checked_mul(n * n)
+    };
+    match work() {
+        Some(work) if work <= MAX_SLOT_WORK => Ok(()),
+        other => Err(MpcError::Protocol(format!(
+            "join without a dealer: B={bound} slots of 1 + {limbs} limbs between {parties} \
+             parties take up to {} field elements in messages, more than the MAX_SLOT_WORK \
+             budget of {MAX_SLOT_WORK}; refusing before anything is shared",
+            other.map_or_else(|| "2^64 or more".to_string(), |work| work.to_string()),
+        ))),
+    }
+}
+
+/// One holder's shared rows: a key and the packed payload for each row of [`SidePlan::rows`].
 struct SharedSide {
     keys: Vec<AuthenticatedShare>,
     payload: Vec<AuthenticatedShare>,
 }
 
-/// The holder of one side shares its keys and its packed rows.
+/// The holder of one side shares the keys and the packed payload of its rows in candidates.
 fn share_side<S: MacSource>(
     session: &mut MacSession<'_, S>,
     side: &SidePlan<'_>,
 ) -> Result<SharedSide, MpcError> {
     let mut limbs = Vec::new();
-    for i in 0..side.input.len() {
+    for i in 0..side.rows.len() {
         limbs.extend(side.packing.padded_slot_limbs(i)?);
     }
+    let keys: Vec<Fp> = side.rows.iter().map(|&i| side.input.rows[i].0).collect();
     Ok(SharedSide {
-        keys: share_keys(session, side.input)?,
+        keys: session.share_inputs(None, &keys)?,
         payload: session.share_inputs(None, &limbs)?,
     })
 }
