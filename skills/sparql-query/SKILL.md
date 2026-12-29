@@ -80,7 +80,7 @@ methods documented in [data formats](../data-formats/named-accessors.md).
 ```toml
 [dependencies]
 sparq-core = "0.1"
-sparq-engine = "0.1"   # default features: parallel, regex, digest
+sparq-engine = "0.1"   # default features: parallel, regex, digest, canonical-answers
 oxrdf = { version = "0.3", features = ["rdf-12"] }   # only if you build Terms yourself
 ```
 
@@ -440,6 +440,8 @@ triple/predicate/bucket/byte counts for operational checks.
 ### Canonical answers
 
 Set `QueryBudget.canonical_answers` to `true` at evaluation time. It defaults to `false`.
+The setting and `sparq_engine::canonical` need the feature `canonical-answers`, which is on by
+default. With `default-features = false`, add it by name.
 Missing timezones mean UTC in comparisons of `xsd:dateTime` or `xsd:date` values.
 Dates start at local midnight. The terms, `TZ`, `TIMEZONE`, joins, grouping,
 `DISTINCT`, `MINUS` and `sameTerm` retain their usual behavior.
@@ -1734,7 +1736,8 @@ SPARQL Update `USING` identity behavior.
   });
   # Ok::<(), String>(())
   ```
-- **Default cargo features** (`parallel`, `regex`, `digest`): `regex` powers REGEX/REPLACE; `digest`
+- **Default cargo features** (`parallel`, `regex`, `digest`, `canonical-answers`): `canonical-answers`
+  adds [canonical answers](#canonical-answers); `regex` powers REGEX/REPLACE; `digest`
   powers MD5/SHA*; `parallel` enables rayon scan/join/sort/aggregate. The **wasm** crate
   (`sparq-wasm`) disables defaults, so on `wasm32-unknown-unknown` REGEX/hash builtins and
   `QueryBudget::deadline` are absent (`max_rows` still works) unless `sparq-wasm` forwards its

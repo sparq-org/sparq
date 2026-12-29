@@ -1,3 +1,5 @@
+#![cfg(feature = "canonical-answers")]
+
 use oxrdf::{Literal, Term};
 use sparq_core::Graph;
 use sparq_engine::canonical::row_order;
