@@ -31,23 +31,16 @@ fn app() -> Router {
 }
 
 fn canonical(value: &Value) -> String {
-    // The test signer uses an independent JSON-LD expansion implementation.
+    // Sign the input directly with the offline fixtures.
     let text = value.to_string();
-    let documents = context_documents();
-    let quads = oxjsonld::JsonLdParser::new()
-        .for_slice(text.as_bytes())
-        .with_load_document_callback(move |url, _| {
-            Ok(oxjsonld::JsonLdRemoteDocument {
-                document: documents
-                    .get(url)
-                    .expect("static test context")
-                    .as_bytes()
-                    .to_vec(),
-                document_url: url.into(),
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+    let contexts = OfflineContexts::from_documents(context_documents()).unwrap();
+    let quads = sparq_jsonld::quads::to_quads(
+        &text,
+        None,
+        &contexts,
+        sparq_jsonld::to_rdf::ToRdfLimits::for_input_len(text.len()),
+    )
+    .unwrap();
     sparq_canon::canonicalize_quads_with::<Sha256>(&quads).unwrap()
 }
 

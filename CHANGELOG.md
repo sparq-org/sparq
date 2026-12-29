@@ -57,6 +57,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Solid server and credentials:** `sparq-lws-core`, the `vc-api` feature of `sparq-vc` and the
+  `vc-bridge` feature of `sparq-zk` convert JSON-LD to RDF with `sparq-jsonld`, like every `Graph`
+  loader, instead of `oxjsonld`. Documents give the same RDF as before, except where that parser
+  departed from JSON-LD 1.1.
+  - **Signatures:** the RDF of some numbers changes, so a signature that sparq made over one no
+    longer verifies, while one made as the specification says now does. These are whole numbers from
+    10^20 up to 10^21, which become an `xsd:integer`, and `xsd:double` values that need 16 or more
+    significant digits, which are rounded to a 64-bit float and then to 16 digits.
+  - **Solid documents** can also change where a relative IRI is resolved against an `@base` with `.`
+    or `..` segments, where a compact IRI uses a term that is no prefix, in `@type` maps with scoped
+    contexts, and at a blank node label that is not valid RDF, whose statements are now kept. A node
+    with two different `@index` values and a term that maps to no IRI are refused.
+    The nesting limit is about 125 levels instead of 128.
+  - Reading a stored JSON-LD document in another format can list its statements in another order.
+- **sparq-jsonld:** the number `-0.0` typed as `xsd:double` becomes `0.0E0`, as the specification says.
+
 - **sparq-server:** paused clients no longer keep superseded store generations in memory
   indefinitely while the store is being written. Materialised results release their generation
   before sending. A streamed JSON SELECT buffers a bounded remainder; if a larger one's client

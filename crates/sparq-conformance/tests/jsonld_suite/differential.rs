@@ -1,7 +1,9 @@
 //! Non-EARL comparison. Disagreement needs evidence before either parser gets credit.
 use super::{common::*, remote::ManifestLoader, to_rdf};
 use oxrdf::{dataset::CanonicalizationAlgorithm::Unstable, Dataset};
-use sparq_jsonld::{DocumentLoader, Json, JsonLdOptions, NoopLoader};
+use sparq_jsonld::{
+    quads::to_quads, to_rdf::ToRdfLimits, DocumentLoader, Json, JsonLdOptions, NoopLoader,
+};
 use std::{fs, path::Path};
 
 #[path = "fixtures.rs"]
@@ -178,6 +180,33 @@ fn positives(root: &Path) -> Report {
                     .map(|s| nquads_to_canonical_dataset(s).unwrap()),
             )
         };
+        // Compare the shipping interface under the same base and deny-all loader.
+        // Manifest-only options (e.g. generalized RDF) belong to the oracle below.
+        let quads = checked(&text, Some(&doc_base(&e)), &NoopLoader);
+        match e.id.as_str() {
+            // JSON-LD API §5.2, RFC 3986 §5.2: remove dot segments when resolving paths.
+            // §5.1: the type map key supplies the scoped context in c013.
+            // §§8.2–8.3: a malformed list item omits rdf:first but keeps the cell in li12.
+            "#t0122" | "#t0123" | "#te062" | "#te091" | "#tc013" | "#tli12" => {
+                assert_eq!(quads.as_ref().unwrap(), want.as_ref().unwrap(), "{}", e.id);
+                if e.id == "#tli12" {
+                    assert!(ox.as_ref().unwrap_err().starts_with("Invalid @base"));
+                } else {
+                    assert_ne!(quads.as_ref().unwrap(), ox.as_ref().unwrap(), "{}", e.id);
+                }
+            }
+            // §4.2: the expanded term definition lacks @prefix. This 1.0 fixture
+            // expects prefix expansion, but in 1.1 xsd:date is already an IRI.
+            "#te014" => {
+                let nq = expected
+                    .as_ref()
+                    .unwrap()
+                    .replace("<http://www.w3.org/2001/XMLSchema#date>", "<xsd:date>");
+                assert_eq!(quads.unwrap(), nquads_to_canonical_dataset(&nq).unwrap());
+                assert_eq!(ox.as_ref().unwrap(), want.as_ref().unwrap());
+            }
+            _ => parity(&e.id, &quads, &ox),
+        }
         let oracle = match want.as_ref() {
             Some(ds) => Oracle::Dataset(ds),
             None if e.types.iter().any(|t| t.ends_with(":PositiveSyntaxTest")) => {
@@ -319,17 +348,20 @@ fn manifest_covers_legacy_generalized_syntax_and_option_cases() {
 }
 
 #[test]
-fn rdf12_direction_is_preserved_only_by_current_ingest() {
+fn checked_quads_preserve_rdf12_direction() {
     let mut rows = Report::default();
     for dir in ["rtl", "ltr"] {
         let doc = format!(
             r#"{{"@id":"urn:s","urn:p":{{"@value":"v","@language":"en","@direction":"{dir}"}}}}"#
         );
         let expected = format!(r#"<urn:s> <urn:p> "v"@en--{dir} ."#);
+        let ox = jsonld_to_canonical_dataset(&doc, "urn:base");
+        let quads = checked(&doc, Some("urn:base"), &NoopLoader);
+        assert_eq!(quads, ox);
         rows.record(
             dir,
             native(&doc, &JsonLdOptions::default(), &NoopLoader),
-            jsonld_to_canonical_dataset(&doc, "urn:base"),
+            ox,
             Oracle::Dataset(&nquads_to_canonical_dataset(&expected).unwrap()),
         );
     }
@@ -340,4 +372,158 @@ fn rdf12_direction_is_preserved_only_by_current_ingest() {
             ("ltr".into(), Verdict::OxjsonldRight)
         ]
     );
+}
+
+fn checked(text: &str, base: Option<&str>, loader: &dyn DocumentLoader) -> Outcome {
+    to_quads(text, base, loader, ToRdfLimits::for_input_len(text.len()))
+        .map(|quads| {
+            let mut ds = Dataset::from_iter(quads);
+            ds.canonicalize(Unstable);
+            ds
+        })
+        .map_err(|e| e.to_string())
+}
+
+fn parity(id: &str, quads: &Outcome, ox: &Outcome) {
+    // Syntax errors need not have the same wording.
+    if !(quads.is_err() && ox.is_err()) {
+        assert_eq!(quads, ox, "{id}");
+    }
+}
+
+#[test]
+fn repeated_values_preserve_the_dataset() {
+    // JSON-LD API §7.2 merges identical values within one property.
+    // Separate top-level nodes can still emit the same statement twice.
+    let text = r#"[{"@id":"urn:s","urn:p":["a","a","b","a"]},{"@id":"urn:s","urn:p":"a"}]"#;
+    let ox = oxjsonld::JsonLdParser::new()
+        .for_slice(text)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let quads = to_quads(text, None, &NoopLoader, ToRdfLimits::default()).unwrap();
+    let values = |rows: &[oxrdf::Quad]| {
+        rows.iter()
+            .map(|q| q.object.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        values(&ox),
+        [r#""a""#, r#""a""#, r#""b""#, r#""a""#, r#""a""#]
+    );
+    assert_eq!(values(&quads), [r#""a""#, r#""b""#, r#""a""#]);
+    assert_eq!(Dataset::from_iter(ox), Dataset::from_iter(quads));
+}
+
+#[test]
+fn number_spellings_in_canonical_nquads() {
+    // JSON-LD API §§8.2, 8.6: integer below 10^21, double mantissas
+    // rounded to 15 fractional digits. The reference preserves decimal digits.
+    for (number, coercion, old, new) in [
+        ("1.0", None, "1 integer", "1 integer"),
+        ("1e3", None, "1000 integer", "1000 integer"),
+        ("1E21", None, "1.0E21 double", "1.0E21 double"),
+        (
+            "1e20",
+            None,
+            "1.0E20 double",
+            "100000000000000000000 integer",
+        ),
+        (
+            "1e20",
+            Some("decimal"),
+            "1.0E20 decimal",
+            "100000000000000000000 decimal",
+        ),
+        ("0.1", None, "1.0E-1 double", "1.0E-1 double"),
+        ("-0.0", None, "0 integer", "0 integer"),
+        ("-0.0", Some("double"), "0.0E0 double", "0.0E0 double"),
+        (
+            "1.2345678901234567",
+            None,
+            "1.2345678901234567E0 double",
+            "1.234567890123457E0 double",
+        ),
+        (
+            "1.2345678901234567",
+            Some("decimal"),
+            "1.2345678901234567E0 decimal",
+            "1.234567890123457E0 decimal",
+        ),
+        (
+            "9007199254740993",
+            None,
+            "9007199254740993 integer",
+            "9007199254740993 integer",
+        ),
+        (
+            "9007199254740993.0",
+            None,
+            "9007199254740993 integer",
+            "9007199254740992 integer",
+        ),
+        (
+            "9007199254740993",
+            Some("double"),
+            "9.007199254740993E15 double",
+            "9.007199254740992E15 double",
+        ),
+        (
+            "999999999999999999999",
+            None,
+            "9.99999999999999999999E20 double",
+            "999999999999999999999 integer",
+        ),
+        (
+            "999999999999999999999",
+            Some("double"),
+            "9.99999999999999999999E20 double",
+            "1.0E21 double",
+        ),
+    ] {
+        const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+        let expected = |item: &str| {
+            let (value, datatype) = item.split_once(' ').unwrap();
+            format!("<urn:s> <urn:p> \"{value}\"^^<{XSD}{datatype}> .\n")
+        };
+        let value = match coercion {
+            None => number.to_string(),
+            Some(dt) => format!(r#"{{"@value":{number},"@type":"{XSD}{dt}"}}"#),
+        };
+        let doc = format!(r#"{{"@id":"urn:s","urn:p":{value}}}"#);
+        let ox = oxjsonld::JsonLdParser::new()
+            .for_slice(doc.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let quads = to_quads(
+            &doc,
+            None,
+            &NoopLoader,
+            ToRdfLimits::for_input_len(doc.len()),
+        )
+        .unwrap();
+        assert_eq!(
+            sparq_canon::canonicalize_quads(&ox).unwrap(),
+            expected(old),
+            "{doc}"
+        );
+        assert_eq!(
+            sparq_canon::canonicalize_quads(&quads).unwrap(),
+            expected(new),
+            "{doc}"
+        );
+    }
+}
+
+#[test]
+fn invalid_blank_label_is_reissued() {
+    // JSON-LD API §§7.2, 7.4: issue a legal identifier for each distinct blank node.
+    let doc = r#"{"@id":"urn:s","urn:p":{"@id":"_:bad label"}}"#;
+    let got = checked(doc, Some("urn:base"), &NoopLoader).unwrap();
+    assert_eq!(
+        got,
+        nquads_to_canonical_dataset("<urn:s> <urn:p> _:x .").unwrap()
+    );
+    assert!(jsonld_to_canonical_dataset(doc, "urn:base")
+        .unwrap()
+        .is_empty());
 }

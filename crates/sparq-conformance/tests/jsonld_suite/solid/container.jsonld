@@ -1,0 +1,11 @@
+{
+  "@context": {
+    "ldp": "http://www.w3.org/ns/ldp#",
+    "contains": {"@id": "ldp:contains", "@type": "@id"},
+    "ex": "https://pod.example/ns#"
+  },
+  "@id": "", "@type": "ldp:BasicContainer",
+  "contains": {"@set": ["one", "./two", "../other/three"]},
+  "ex:order": {"@list": [{"@id": "one"}, {"@id": "two"}]},
+  "ex:stats": {"ex:count": 3, "ex:ratio": 0.1, "ex:public": false}
+}

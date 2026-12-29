@@ -57,6 +57,13 @@ expanded.write(&mut output);
   `to_rdf_sink_str` reads a top-level array from its text one item at a time, and also the
   `@graph` array of an object that has only a `@context` before it.
 
+- Enable the default-off `oxrdf` feature for `quads::to_quads(text, base, loader, limits)`.
+  It collects checked RDF 1.2 quads, including graph names and directional strings,
+  in traversal order. It checks the base IRI and limits the text of repeated terms.
+  Invalid resource IRIs or language tags drop the affected statements. An invalid
+  literal datatype fails conversion. Valid blank node labels survive, and other
+  labels each get a fresh blank node.
+
 ### Document loading
 
 `DocumentLoader` supplies all remote documents, contexts and imports. The default

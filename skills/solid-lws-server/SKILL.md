@@ -872,8 +872,12 @@ curl -H 'Accept: application/ld+json' https://solid.example/alice/profile/card
 curl -H 'Accept: application/n-triples' https://solid.example/alice/profile/card
 ```
 
-A JSON-LD body whose arrays and objects nest more than 128 levels deep, or whose
-`@context` chains term definitions more than 128 long (or holds an array of more than 128
+The server reads UTF-8 JSON-LD with `sparq-jsonld`, resolving relative IRIs against
+the resource IRI and refusing remote contexts. Only default-graph triples enter
+the resource. Nested nodes can precede their links in re-serialised output.
+
+A JSON-LD body whose arrays and objects nest more than about 125 levels deep, or whose
+`@context` chains term definitions more than about 125 long (or holds an array of more than 128
 entries), is a `400`, on every write path and in the wasm build alike. So is a body in any RDF
 format that would expand to far more text than was sent (one long prefix, base, `@vocab` or subject used
 many times), or that nests RDF 1.2 triple terms more than 128 deep. An N3 or SPARQL Update `PATCH` that does either is refused like any other invalid patch. So

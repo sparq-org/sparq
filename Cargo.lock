@@ -5744,6 +5744,7 @@ dependencies = [
  "quick-xml 0.41.0",
  "rustc-hash 2.1.5",
  "serde_json",
+ "sparq-canon",
  "sparq-conformance-floors",
  "sparq-core",
  "sparq-engine",
@@ -6087,6 +6088,7 @@ version = "0.1.10"
 dependencies = [
  "html5ever",
  "oxiri",
+ "oxrdf 0.3.3",
  "quick-xml 0.41.0",
 ]
 
@@ -6227,7 +6229,6 @@ dependencies = [
  "js-sys",
  "mimalloc",
  "oxiri",
- "oxjsonld",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "p256",
@@ -6827,7 +6828,6 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "ml-dsa",
- "oxjsonld",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "p256",
@@ -6920,7 +6920,6 @@ dependencies = [
  "bs58",
  "ed25519-dalek",
  "getrandom 0.4.2",
- "oxjsonld",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "p256",

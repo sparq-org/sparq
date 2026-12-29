@@ -1,0 +1,13 @@
+{
+  "@context": {
+    "acl": "http://www.w3.org/ns/auth/acl#",
+    "target": {"@id": "acl:accessTo", "@type": "@id"},
+    "agent": {"@id": "acl:agent", "@type": "@id"},
+    "mode": {"@id": "acl:mode", "@type": "@vocab", "@container": "@set"}
+  },
+  "@graph": [
+    {"@id": "#owner", "@type": "acl:Authorization", "target": ["", "./file"],
+     "agent": "../profile/card#me", "mode": ["acl:Read", "acl:Control"]},
+    {"@id": "_:reader", "target": "?revision=1", "mode": "acl:Read"}
+  ]
+}
