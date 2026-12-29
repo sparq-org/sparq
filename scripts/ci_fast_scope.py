@@ -68,7 +68,11 @@ EVERYTHING = sorted({*NEXTEST_TODAY, *DEDICATED, "sparq-conformance"})
 #: Members with no doctestable library: `cargo test -p <them> --doc` exits non-zero with
 #: "no library targets found in package", so they are never on the `--doc` command line.
 #: test_ci_fast_scope.py derives this from the crate tree, so it cannot drift.
-NO_DOCTESTS = {"sparq-bench", "sparq-cli", "sparq-py"}
+NO_DOCTESTS = {
+    "sparq-bench",
+    "sparq-cli",
+    "sparq-py",
+}
 #: The guard suites this job runs itself, and what they read. Python only and no
 #: cargo, so they can run on a tier that promises no toolchain — and they must, because
 #: they are what stands between a mistake in the tables here and a check that narrows
@@ -491,6 +495,8 @@ def plan(root: Path = ROOT, base: str | None = None) -> Plan:
                 return everything(f"{path}: {why}", paths, root, base_rev)
         ownership = ci_select.load_ownership_map(str(root / "ci/path-ownership.toml"))
         members = _members(root)
+        if not members:
+            raise ci_select.SelectorError("no readable workspace members under crates/")
         changed = _changed_crates(paths, members, ownership)
         if "Cargo.lock" in paths:
             moved, same_externals = _lock_changes(root, base_rev)

@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -40,6 +41,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve
 import ci_fast_scope  # noqa: E402
 import ci_select  # noqa: E402
 from _yaml_seam import yaml_or_local_skip  # noqa: E402
+from workspace_members import workspace_members  # noqa: E402
 
 yaml = yaml_or_local_skip()
 GATE_FILE = ci_fast_scope.ROOT / ".github/workflows/ci-fast.yml"
@@ -182,29 +184,45 @@ class Plan(unittest.TestCase):
     def test_every_audited_full_tier_path_takes_the_full_tier(self):
         """A `_FULL_TIER` entry that matched nothing would silently narrow the check."""
         samples = {
-            "crates/sparq-core/src/store.rs", "crates/sparq-substrate/src/join.rs",
-            "crates/sparq-lws-authn/src/lib.rs", "crates/sparq-lws-authn-saml/src/lib.rs",
-            "crates/sparq-lws-crypt/src/lib.rs", "crates/sparq-lws-blob-fs/src/lib.rs",
-            "crates/sparq-e2ee-ng/src/lib.rs",
-            "crates/sparq-e2ee-ng-broker/src/lib.rs", "crates/sparq-e2ee-sync/src/lib.rs",
-            "crates/sparq-crdt/src/lib.rs",
-            "crates/sparq-policy/src/lib.rs", "crates/sparq-trust/src/lib.rs",
-            "crates/sparq-wac-oracle/src/lib.rs", "crates/sparq-secprop-vocab/src/lib.rs",
+            "crates/sparq-canon/src/lib.rs",
             "crates/sparq-control-name/src/lib.rs",
-            "crates/sparq-lws-core/src/auth.rs", "crates/sparq-lws-core/src/store/blob.rs",
-            "crates/sparq-lws-core/src/lws/mod.rs",
-            "crates/sparq-solid/src/loader.rs", "crates/sparq-solid/rules/acp-a.n3",
-            "crates/sparq-server/src/http.rs",
-            "crates/sparq-zk/src/lib.rs", "crates/sparq-zk-compose/src/lib.rs",
-            "crates/sparq-zkrdf/src/lib.rs", "crates/sparq-merkle-suite/src/lib.rs",
-            "crates/sparq-vc/src/lib.rs", "crates/sparq-canon/src/lib.rs",
-            "crates/sparq-query-protocol/src/lib.rs", "crates/sparq-mpc/src/lib.rs",
-            "crates/sparq-hdt/src/lib.rs", "crates/sparq-parse/src/lib.rs",
-            "crates/sparq-jsonld/src/lib.rs", "crates/sparq-shaclc/src/lib.rs",
-            "crates/sparq-terse/src/lib.rs", "crates/sparq-http3/src/lib.rs",
-            "crates/sparq-fedclient/src/lib.rs", "crates/sparq-serve/src/lib.rs",
+            "crates/sparq-core/src/store.rs",
+            "crates/sparq-crdt/src/lib.rs",
+            "crates/sparq-e2ee-ng-broker/src/lib.rs",
+            "crates/sparq-e2ee-ng/src/lib.rs",
+            "crates/sparq-e2ee-sync/src/lib.rs",
             "crates/sparq-engine-service/src/service.rs",
+            "crates/sparq-fedclient/src/lib.rs",
+            "crates/sparq-hdt/src/lib.rs",
+            "crates/sparq-http3/src/lib.rs",
+            "crates/sparq-jsonld/src/lib.rs",
+            "crates/sparq-lws-authn-saml/src/lib.rs",
+            "crates/sparq-lws-authn/src/lib.rs",
+            "crates/sparq-lws-blob-fs/src/lib.rs",
+            "crates/sparq-lws-core/src/auth.rs",
+            "crates/sparq-lws-core/src/lws/mod.rs",
+            "crates/sparq-lws-core/src/store/blob.rs",
+            "crates/sparq-lws-crypt/src/lib.rs",
             "crates/sparq-mcp/src/lib.rs",
+            "crates/sparq-merkle-suite/src/lib.rs",
+            "crates/sparq-mpc/src/lib.rs",
+            "crates/sparq-parse/src/lib.rs",
+            "crates/sparq-policy/src/lib.rs",
+            "crates/sparq-query-protocol/src/lib.rs",
+            "crates/sparq-secprop-vocab/src/lib.rs",
+            "crates/sparq-serve/src/lib.rs",
+            "crates/sparq-server/src/http.rs",
+            "crates/sparq-shaclc/src/lib.rs",
+            "crates/sparq-solid/rules/acp-a.n3",
+            "crates/sparq-solid/src/loader.rs",
+            "crates/sparq-substrate/src/join.rs",
+            "crates/sparq-terse/src/lib.rs",
+            "crates/sparq-trust/src/lib.rs",
+            "crates/sparq-vc/src/lib.rs",
+            "crates/sparq-wac-oracle/src/lib.rs",
+            "crates/sparq-zk-compose/src/lib.rs",
+            "crates/sparq-zk/src/lib.rs",
+            "crates/sparq-zkrdf/src/lib.rs",
         }
         for path in sorted(samples):
             with self.subTest(path):
@@ -521,6 +539,13 @@ class Plan(unittest.TestCase):
         self.assertNotIn("sparq-zkrdf", p.affected)
         self.assertIn("sparq-core", p.affected)
 
+    def test_empty_member_scan_cannot_clear_a_diff_as_having_no_rust_effect(self):
+        with patch.object(ci_fast_scope, "_members", return_value={}):
+            plan = self.plan_for("README.md")
+        self.assertEqual(plan.tier, "full")
+        self.assertIn("no readable workspace members", plan.reason)
+        self.assertEqual(plan.affected, ci_fast_scope.EVERYTHING)
+
     def test_no_fallback_can_report_green_with_nothing_run(self):
         """THE BLOCKER THIS FILE EXISTS FOR. `tier == "full"` with an empty package set
         turns every step off, and a job whose steps all skip is GREEN. So each fallback
@@ -755,6 +780,45 @@ class Plan(unittest.TestCase):
         self.assertIn("cargo clippy", buf.getvalue())
 
 
+class WorkspaceMembers(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for name in ("b", "a"):
+            path = self.root / "crates" / name
+            path.mkdir(parents=True)
+            (path / "Cargo.toml").touch()
+
+    def test_glob_is_sorted_and_ignores_files_and_duplicate_paths(self):
+        (self.root / "crates/README.md").touch()
+        self.assertEqual(workspace_members(self.root, {"members": ["crates/*", "crates/a"]}),
+                         ["crates/a", "crates/b"])
+
+    def test_exclude_applies_to_globs_but_explicit_members_win(self):
+        ws = {"members": ["crates/*"], "exclude": ["crates/a"]}
+        self.assertEqual(workspace_members(self.root, ws), ["crates/b"])
+        ws["members"].append("crates/a")
+        self.assertEqual(workspace_members(self.root, ws), ["crates/a", "crates/b"])
+
+    def test_directory_without_manifest_fails_unless_excluded(self):
+        (self.root / "crates/empty").mkdir()
+        ws = {"members": ["crates/*"]}
+        with self.assertRaisesRegex(ValueError, "empty.*Cargo.toml"):
+            workspace_members(self.root, ws)
+        ws["exclude"] = ["crates/empty"]
+        self.assertEqual(workspace_members(self.root, ws), ["crates/a", "crates/b"])
+
+    def test_a_missing_match_fails_even_when_another_pattern_resolves(self):
+        with self.assertRaisesRegex(ValueError, "missing"):
+            workspace_members(self.root, {"members": ["crates/*", "missing/*"]})
+
+    def test_empty_workspace_is_an_error(self):
+        for ws in ({}, {"members": []}, {"members": ["crates/*"], "exclude": ["crates"]}):
+            with self.subTest(ws=ws), self.assertRaises(ValueError):
+                workspace_members(self.root, ws)
+
+
 class WorkspaceFacts(unittest.TestCase):
     """Pinned against the real workspace, read off the TREE and never from cargo: the
     guards that run this file can fire on a tier that promises no toolchain at all."""
@@ -768,9 +832,8 @@ class WorkspaceFacts(unittest.TestCase):
     def test_the_crate_directories_are_the_workspace_members(self):
         """The attribution rule is `crates/<dir>` -> the manifest's package name, so a
         member living anywhere else would be invisible to it."""
-        block = re.search(r"members\s*=\s*\[([^\]]*)\]",
-                          (ci_fast_scope.ROOT / "Cargo.toml").read_text())
-        listed = re.findall(r'"([^"]+)"', block[1])
+        root = ci_fast_scope.ROOT
+        listed = workspace_members(root, tomllib.loads((root / "Cargo.toml").read_text())["workspace"])
         self.assertGreater(len(listed), 50, "the workspace manifest was not found")
         self.assertEqual(sorted(self.members), sorted(listed))
         self.assertEqual([d for d, name in self.members.items() if d != f"crates/{name}"], [])
