@@ -158,6 +158,12 @@ The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_
   unbound), `sol.iter()` over the bound `(VariableRef, &Term)` pairs (unbound cells skipped),
   `&sol[var]` (panicking `Index`), plus `variables()` / `values()` / `len()` / `is_empty()`. Use it
   for ergonomic Rust Oxigraph interop / migration; the underlying `{vars, rows}` layout is unchanged.
+- Parsing refuses, with an ordinary syntax error, a request whose operators nest more than 512 levels
+  deep (256 on wasm32) or whose prefixes and repeated terms expand to far more text than it contains.
+  Long chains of `||`, `&&`, `UNION`, `|` or joined groups (also `GRAPH`, `VALUES` and sub-`SELECT`)
+  are not limited. Each `OPTIONAL`, `MINUS`, `BIND` or `LATERAL` in a group counts as a level, and so
+  does each computed column of a `SELECT`, each computed key of a `GROUP BY` and each join in a run
+  that has a `SERVICE`.
 - `pub struct QueryBudget { pub deadline: Option<Instant> /*native only*/, pub max_rows: Option<usize>, pub max_bytes: Option<usize>, pub temporal_year_range: Option<(i64, i64)>, pub strict_numeric_capacity: bool, pub cancel: Option<Arc<AtomicBool>> }`
   — `QueryBudget::unlimited()` is the no-op default. `max_rows` caps the working-set ROW count;
   `max_bytes` (`sq-s5is`) is the byte-accounted companion — it prices row WIDTH
@@ -357,7 +363,7 @@ and the per-operator **q-error** = `max(est/actual, actual/est)`; 1.0 is a perfe
 worse in either direction). `PlanNode::to_json()` emits a hand-written JSON projection (no serde dep);
 `PlanNode::max_q_error()` is the whole-plan worst. `SlowQueryRing::new(n)` is a bounded ring keeping the
 N worst-by-wall-time analyzed plans (`record` / `push` / `slowest` / `to_json`) for an ops slow-query
-view. Honest boundaries: only BGP nodes carry an estimate (the only operators the planner sizes);
+view; `slowest_with_time` adds when each was pushed. Honest boundaries: only BGP nodes carry an estimate (the only operators the planner sizes);
 q-error is `None` when either side is 0; `nanos` are always 0 on wasm32.
 
 Under the same `explain-json` feature, `plan.to_mermaid()` and `plan.to_dot()` return

@@ -192,8 +192,8 @@ mod tamper {
     /// **POSITIVE detection test (sq-7q9i, WI-2; was the `…_flips_secure_
     /// equality_verdict_undetected` pin).** The secure-equality primitive
     /// (`HiddenValueJoin::secure_equal`) opens `m = d·r` at degree `2t` and
-    /// reports `m == 0` as the match bit. We reproduce that EXACT primitive from
-    /// the public `shamir` ops. WI-2 routes the degree-`2t` open through the WI-1
+    /// reports `m == 0` as the match bit. We rebuild its product from the public
+    /// `shamir` ops, without the sharing of zero, which does not change what is detected. WI-2 routes the degree-`2t` open through the WI-1
     /// Reed–Solomon checker, so when redundancy is present at degree `2t`
     /// (`n > 2t+1`) tampering one product share is now DETECTED rather than
     /// silently flipping the verdict.
@@ -677,8 +677,8 @@ mod robust_props {
             .collect()
     }
 
-    /// Reproduce the EXACT secure-equality open (`m = d·r` at degree `2t`) for
-    /// honest-majority party counts and assert the WI-2 boundary as a PROPERTY:
+    /// Open the secure-equality product (`m = d·r` at degree `2t`, without the
+    /// sharing of zero, which does not change what is detected) for honest-majority party counts and assert the WI-2 boundary as a PROPERTY:
     /// whenever `n > 2t+1` (redundancy at degree `2t`) a single tampered product
     /// share is DETECTED (abort) — never a silently flipped verdict. Even `n`
     /// gives `2t+1 = n−1 < n` (one redundant share), which is the regime the

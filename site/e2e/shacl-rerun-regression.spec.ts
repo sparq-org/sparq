@@ -25,7 +25,7 @@
 //
 // WASM PREREQ. The validator loads the shacl-enabled wasm bundle from `public/wasm/` (a gitignored
 // build artifact synced from `js`'s `build:wasm`, which builds `--features shacl,…` so `validate`
-// exists). The light site-e2e CI lane has no Rust toolchain to build it, so this whole spec SKIPS
+// exists). A local run may not have built it, so this whole spec SKIPS
 // when the bundle is absent and runs in full when present. Run after `npm run sync-wasm`:
 //   npx playwright install chromium && npm run test:e2e
 // [OPUS-4.8] sq-ymr2e.1 — runs under the shared hermetic + deterministic `test` (e2e/support):
@@ -46,8 +46,8 @@ const WASM_BUNDLE = fileURLToPath(
   new URL("../public/wasm/sparq_wasm_bg.wasm", import.meta.url),
 );
 
-// Skip the whole file when the wasm bundle has not been built/synced — the light CI lane does
-// not produce it, and a validator that cannot load the engine is not the thing under test.
+// Skip the whole file when the wasm bundle has not been built/synced:
+// a validator that cannot load the engine is not the thing under test.
 test.skip(
   !existsSync(WASM_BUNDLE),
   "wasm bundle absent (public/wasm/sparq_wasm_bg.wasm) — run `npm run sync-wasm` after `(cd ../js && npm run build:wasm)`",
