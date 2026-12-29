@@ -82,6 +82,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **sparq-engine:** a streamed SELECT with `ORDER BY` skips the sort if the last join already
+  gives the solutions in that order. The first solutions leave earlier, and `LIMIT` ends the
+  join early (#2811).
 - **Workspace Rust callers** now use `p256` 0.14. The JOSE, SAML and SSI helpers
   in `sparq-lws-authn` and its suites use `p256::PublicKey`. The ECDSA helpers in
   `sparq-vc` and `sparq-zk-answers` use `p256::ecdsa::VerifyingKey` and

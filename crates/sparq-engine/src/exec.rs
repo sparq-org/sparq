@@ -589,7 +589,7 @@ pub use self::entry::*;
 pub(crate) mod answer_part;
 #[path = "stream_pipeline.rs"]
 pub(crate) mod stream_pipeline;
-use self::stream_pipeline::{JoinSink, Sink};
+use self::stream_pipeline::{JoinSink, Probe, Sink};
 
 mod dispatch;
 pub(crate) use self::dispatch::*;

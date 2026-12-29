@@ -75,6 +75,25 @@ choose which solutions a slice keeps. Different plans, including the server's
 inline path, can have different orders. Request `ORDER BY` for an ordering
 guarantee across plans.
 
+### ORDER BY without a sort
+
+The last join gives its solutions in the order of its probe rows. If these
+already satisfy the ORDER BY keys, the solutions need no sort and can stream
+(#2811). This is checked on the rows with the comparison that the sort uses.
+The plan and the order of the ids prove nothing, because only small integers
+have ids in value order.
+
+Every key has to be a variable of the probe rows. A few rows from the whole
+table rule out most tables at once. The other rows are compared only when the
+join has found many solutions for its size, or as many as LIMIT and OFFSET need.
+Until then, and if a row is out of order, the solutions are kept and sorted as
+usual. A bind join repeats a run of rows with the same join value for each
+match, so rows of one run must not differ in a key.
+
+Ties come in the order of the join, as after the usual stable sort. UNION and
+the canonical answer mode are always sorted. LIMIT ends the join early, so a
+query can now pass under a cap that its full join exceeds.
+
 The final joined table is never stored in full on this path. Its inputs and
 indexes still take space. DISTINCT can retain one key per unique solution.
 The collecting API also retains the encoded chunks. The callback API hands

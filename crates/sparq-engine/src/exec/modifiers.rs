@@ -907,6 +907,69 @@ pub(super) fn id_sort_cell<'g>(graph: &'g Graph, local: &LocalVocab, id: Id) -> 
     sort_cell_val(Value::Term(term))
 }
 
+/// The columns to sort by, and whether each is descending. `None` if a key is not one of `vars`.
+pub(super) fn sort_columns(
+    vars: &[Variable],
+    keys: &[OrderExpression],
+) -> Option<Vec<(bool, usize)>> {
+    let column = |key: &OrderExpression| {
+        let (desc, e) = match key {
+            OrderExpression::Asc(e) => (false, e),
+            OrderExpression::Desc(e) => (true, e),
+        };
+        let Expression::Variable(v) = e else {
+            return None;
+        };
+        Some((desc, vars.iter().position(|x| x == v)?))
+    };
+    keys.iter().map(column).collect()
+}
+
+/// Compares two rows like [`order_bindings`].
+pub(super) fn cmp_columns(
+    graph: &Graph,
+    local: &LocalVocab,
+    columns: &[(bool, usize)],
+    a: &Row,
+    b: &Row,
+) -> Ordering {
+    columns.iter().fold(Ordering::Equal, |order, &(desc, c)| {
+        order.then_with(|| {
+            let order = cmp_ids(graph, local, a[c], b[c]);
+            if desc {
+                order.reverse()
+            } else {
+                order
+            }
+        })
+    })
+}
+
+fn cmp_ids(graph: &Graph, local: &LocalVocab, a: Id, b: Id) -> Ordering {
+    if a == b || (dict::is_inline(a) && dict::is_inline(b)) {
+        return a.cmp(&b);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if [a, b]
+        .iter()
+        .all(|&id| id != NO_ID && !is_local(id) && !dict::is_inline(id))
+    {
+        let parts = |id| match graph.dict().term_parts(id) {
+            dict::TermParts::Iri { prefix, suffix } => Some([prefix.as_bytes(), suffix.as_bytes()]),
+            _ => None,
+        };
+        if let (Some(a), Some(b)) = (parts(a), parts(b)) {
+            return order_keys::cmp_joined(a, b);
+        }
+    }
+    cmp_sort_cells(
+        graph,
+        local,
+        &id_sort_cell(graph, local, a),
+        &id_sort_cell(graph, local, b),
+    )
+}
+
 pub(super) fn order_general(
     graph: &Graph,
     local: &LocalVocab,

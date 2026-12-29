@@ -294,7 +294,8 @@ SELECT/ASK entry points (each has `_prepared`, `_with_budget`, and `_view` varia
   SELECT can emit solutions while its last hash, merge or index probe join runs.
   Projection, row filters, DISTINCT, REDUCED, OFFSET and LIMIT can run across blocks
   and UNION branches. The native engine preserves the chosen plan's solution order.
-  Use `ORDER BY` to specify the order across plans. Sorting and grouping stay buffered.
+  Use `ORDER BY` to specify the order across plans. It streams too if the last join reads
+  its rows in that order already. Other sorting and grouping stay buffered.
   Returning `std::ops::ControlFlow::Break(())` stops delivery and further probe work.
   A budget failure returns `Err` and leaves any partial document unclosed. A plan
   that might be retried under a cap finishes evaluation before it sends a chunk.

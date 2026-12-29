@@ -99,6 +99,7 @@ pub(super) struct Sink<'s> {
     skip: usize,
     remaining: usize,
     distinct: bool,
+    order: Option<&'s [OrderExpression]>,
     prefix: Option<Bindings>,
     doc: Option<Box<Document>>,
     part: Option<&'s mut Part>,
@@ -273,7 +274,13 @@ impl<'s> Sink<'s> {
         let P::Project { inner, variables } = body else {
             return None;
         };
-        if remaining < config.min_rows
+        let (order, inner) = match inner.as_ref() {
+            P::OrderBy { inner, expression } => (Some(expression.as_slice()), inner.as_ref()),
+            inner => (None, inner),
+        };
+        // The input of an ordered join is complete before it starts, so an early end always pays.
+        let least = if order.is_some() { 1 } else { config.min_rows };
+        if remaining < least
             || !supported(inner, true)
             || variables
                 .iter()
@@ -288,6 +295,7 @@ impl<'s> Sink<'s> {
             skip,
             remaining,
             distinct,
+            order,
             prefix: None,
             doc: None,
             part,
@@ -328,10 +336,27 @@ impl<'s> Sink<'s> {
             budget::check_with_width(b.rows.len(), b.vars.len())?;
             return Ok(b);
         }
+        if let GraphPattern::OrderBy { inner, expression } = inner {
+            let mut b = self.sorted_input(graph, local, inner)?;
+            order_bindings(graph, local, &mut b, expression, None)?;
+            return Ok(b);
+        }
         let projection =
             cfg!(all(feature = "dp-planner", not(feature = "yannakakis"))).then_some(self.vars);
         eval_operator(graph, inner, &[], || {
             eval_pattern_to(graph, local, inner, projection, Some(self))
+        })
+    }
+
+    /// The input of an ORDER BY. It is empty if the join gave the rows in order.
+    pub(super) fn sorted_input(
+        &mut self,
+        graph: &Graph,
+        local: &mut LocalVocab,
+        inner: &GraphPattern,
+    ) -> Result<Bindings, String> {
+        eval_operator(graph, inner, &[], || {
+            eval_pattern_to(graph, local, inner, None, Some(self))
         })
     }
 
@@ -543,20 +568,42 @@ impl<'a, 's> JoinSink<'a, 's> {
             && !budget::exhausted(0)
     }
 
-    pub(super) fn begin<'b>(&'b mut self, kind: Join, vars: &[Variable]) -> Blocks<'b, 's> {
-        self.streamed = true;
-        testing::count(|s| s.joins[kind as usize] += 1);
+    /// `None` if the answer needs another order than the join gives.
+    pub(super) fn begin<'b>(
+        &'b mut self,
+        kind: Join,
+        vars: &[Variable],
+        probe: Probe<'b>,
+    ) -> Option<Blocks<'b, 's>> {
+        let config = testing::CONFIG.get();
+        let first = config.block_first.max(1);
+        let (order, next) = match self.sink.order {
+            None => (None, first),
+            Some(keys) => {
+                let order = Order {
+                    columns: sort_columns(probe.vars, keys)?,
+                    probe,
+                };
+                // A few rows from everywhere rule out most tables.
+                let step = order.probe.rows.len() / 64 + 1;
+                if !order.holds(
+                    self.graph,
+                    self.local,
+                    order.probe.rows.iter().step_by(step),
+                ) {
+                    return None;
+                }
+                // Reading all sort keys only pays if many solutions follow, or no more.
+                let wanted = self.sink.skip.saturating_add(self.sink.remaining);
+                let many = (order.probe.rows.len() / 8).max(first);
+                (Some(order), wanted.min(many))
+            }
+        };
         let union = self.sink.prefix.as_ref().map(|b| {
             let extra = vars.iter().filter(|v| !b.vars.contains(v)).count();
             (b.rows.len(), b.vars.len() + extra)
         });
-        if !self.sink.started() {
-            testing::count(|s| s.streamed += 1);
-            let head = json_layout(self.sink.vars, |_| None).0;
-            self.sink.doc = Some(Box::new(Document::new(head, self.sink.distinct)));
-        }
-        let config = testing::CONFIG.get();
-        Blocks {
+        let mut blocks = Blocks {
             graph: self.graph,
             local: self.local,
             residual: self.residual,
@@ -567,11 +614,52 @@ impl<'a, 's> JoinSink<'a, 's> {
             layout: Layout::new(self.sink.vars, vars),
             batch: Bindings::unsorted(vars.to_vec(), vec![]),
             sink: self.sink,
+            streamed: &mut self.streamed,
+            kind,
+            order,
+            pool: Pool::default(),
             union,
             total: 0,
-            next: config.block_first.max(1),
+            next,
             max: config.block_max.max(1),
+        };
+        if blocks.order.is_none() {
+            blocks.start();
         }
+        Some(blocks)
+    }
+}
+
+/// The input that a join reads row by row. Its solutions have the same order.
+pub(super) struct Probe<'a> {
+    pub(super) vars: &'a [Variable],
+    pub(super) rows: &'a [Row],
+    /// Set if the rows of a run with the same value in this column can come more than once.
+    pub(super) run: Option<usize>,
+}
+
+/// An ORDER BY that the probe rows may satisfy already.
+struct Order<'a> {
+    columns: Vec<(bool, usize)>,
+    probe: Probe<'a>,
+}
+
+impl Order<'_> {
+    fn holds<'r>(
+        &self,
+        graph: &Graph,
+        local: &LocalVocab,
+        mut rows: impl Iterator<Item = &'r Row>,
+    ) -> bool {
+        let Some(mut last) = rows.next() else {
+            return true;
+        };
+        rows.all(|row| {
+            let order = cmp_columns(graph, local, &self.columns, last, row);
+            let same_run = self.probe.run.is_some_and(|c| last[c] == row[c]);
+            last = row;
+            order.is_eq() || (order.is_lt() && !same_run)
+        })
     }
 }
 
@@ -586,6 +674,11 @@ pub(super) struct Blocks<'a, 's> {
     layout: Layout,
     batch: Bindings,
     sink: &'a mut Sink<'s>,
+    streamed: &'a mut bool,
+    kind: Join,
+    /// To be checked before the first block leaves.
+    order: Option<Order<'a>>,
+    pool: Pool,
     union: Option<(usize, usize)>,
     total: usize,
     next: usize,
@@ -593,9 +686,40 @@ pub(super) struct Blocks<'a, 's> {
 }
 
 impl Blocks<'_, '_> {
+    fn start(&mut self) {
+        *self.streamed = true;
+        testing::count(|s| s.joins[self.kind as usize] += 1);
+        if !self.sink.started() {
+            testing::count(|s| s.streamed += 1);
+            let head = json_layout(self.sink.vars, |_| None).0;
+            self.sink.doc = Some(Box::new(Document::new(head, self.sink.distinct)));
+        }
+    }
+
+    /// Takes the rows once there are enough of them. Returns whether to stop.
     #[inline]
     pub(super) fn full(&mut self, rows: &mut Vec<Row>) -> bool {
-        rows.len() >= self.next && self.flush(rows)
+        rows.len() >= self.next && self.take(rows)
+    }
+
+    fn take(&mut self, rows: &mut Vec<Row>) -> bool {
+        if let Some(order) = self.order.take() {
+            let (graph, local, probe) = (self.graph, self.local, order.probe.rows);
+            // Each part reads one row of the next.
+            let part = |r: Range<usize>| order.holds(graph, local, probe[r.start..=r.end].iter());
+            let all = |holds: bool| holds.then_some(()).ok_or(Stop::Full);
+            let pairs = 0..probe.len().saturating_sub(1);
+            if self.pool.run(pairs, part, all).is_ok() {
+                self.start();
+            }
+        }
+        if !*self.streamed {
+            // All rows stay here to be sorted.
+            testing::count(|s| s.joined = rows.len());
+            self.next = rows.len().saturating_add(self.max);
+            return budget::check_with_width(rows.len(), self.batch.vars.len()).is_err();
+        }
+        self.flush(rows)
     }
 
     pub(super) fn room(&self, used: usize) -> usize {
@@ -619,8 +743,7 @@ impl Blocks<'_, '_> {
                 find(&rows[r.clone()], r.start, &mut found);
                 found
             };
-            let pool = &mut self.sink.doc.as_mut().unwrap().pool;
-            let looked_up = pool.run(start..end, work, |part| {
+            let looked_up = self.pool.run(start..end, work, |part| {
                 parts.push(part);
                 Ok(())
             });
@@ -638,7 +761,11 @@ impl Blocks<'_, '_> {
         }
     }
 
+    /// The last rows. They stay in `rows` if the order was not checked or didn't fit.
     pub(super) fn flush(&mut self, rows: &mut Vec<Row>) -> bool {
+        if !*self.streamed {
+            return false;
+        }
         if (!rows.is_empty() || self.sink.prefix.is_some()) && !self.sink.stopped() {
             testing::count(|s| {
                 s.blocks += usize::from(!rows.is_empty());
@@ -663,10 +790,7 @@ impl Blocks<'_, '_> {
             }
             // Keep the next filter on this thread if the workers are occupied.
             #[cfg(feature = "parallel")]
-            if self.next >= PAR_THRESHOLD
-                && !self.residual.is_empty()
-                && !self.sink.doc.as_mut().unwrap().pool.has_room()
-            {
+            if self.next >= PAR_THRESHOLD && !self.residual.is_empty() && !self.pool.has_room() {
                 self.next = PAR_THRESHOLD - 1;
             }
         }

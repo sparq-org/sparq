@@ -91,7 +91,8 @@ pub(super) fn eval_modifiers(
                     // threshold, use bounded selection instead of a full stable sort.
                     // Result is byte-identical to the full-sort+slice path. sq-7d3dj.30.2
                     if cap <= TOP_K_ORDER_BY_THRESHOLD && !budget::canonical_answers() {
-                        if let Some(mut b) = try_topk_orderby(graph, local, inner, cap)? {
+                        let output = sink.as_deref_mut();
+                        if let Some(mut b) = try_topk_orderby(graph, local, inner, cap, output)? {
                             slice_bindings(&mut b, *start, *length);
                             return Ok(b);
                         }
@@ -176,14 +177,18 @@ pub(super) fn try_topk_orderby(
     local: &mut LocalVocab,
     inner: &GraphPattern,
     row_budget: usize,
+    sink: Option<&mut Sink>,
 ) -> Result<Option<Bindings>, String> {
     match inner {
-        GraphPattern::Project { inner: proj_inner, variables } => {
-            Ok(try_topk_orderby(graph, local, proj_inner, row_budget)?
-                .map(|b| project_bindings(b, variables)))
-        }
+        GraphPattern::Project {
+            inner: proj_inner,
+            variables,
+        } => Ok(
+            try_topk_orderby(graph, local, proj_inner, row_budget, sink)?
+                .map(|b| project_bindings(b, variables)),
+        ),
         GraphPattern::Reduced { inner: red_inner } => {
-            try_topk_orderby(graph, local, red_inner, row_budget)
+            try_topk_orderby(graph, local, red_inner, row_budget, sink)
         }
         GraphPattern::OrderBy { inner: ord_inner, expression } => {
             // (sq-artifact-keeper-topk) Try the index-ordered seed path
@@ -201,7 +206,10 @@ pub(super) fn try_topk_orderby(
             if let Some(b) = try_string_scan(graph, local, ord_inner, expression, row_budget)? {
                 return Ok(Some(b));
             }
-            let mut b = eval_modified(graph, local, ord_inner)?;
+            let mut b = match sink {
+                Some(sink) => sink.sorted_input(graph, local, ord_inner)?,
+                None => eval_modified(graph, local, ord_inner)?,
+            };
             // Use the top-k path only when the budget is strictly less than n;
             // otherwise the heap adds overhead with no benefit.
             let use_topk = b.rows.len() > row_budget;
@@ -2104,7 +2112,7 @@ fn capped_hash_join_to(
     #[cfg(test)]
     capped_rhs_tests::observe(6);
     let mut rows = Vec::new();
-    let mut blocks = sink.map(|s| s.begin(stream_pipeline::Join::Hash, &vars));
+    let mut blocks = probe_blocks(sink, &vars, left);
     'probe: for l in &left.rows {
         let mut i = heads[bucket(l, false)];
         while i != u32::MAX {

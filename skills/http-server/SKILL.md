@@ -378,7 +378,9 @@ a plain lookup under any limit. A single-chunk result keeps its
 A scan or a large final hash, merge or index probe join can send solutions during
 evaluation. Row filters, projection, DISTINCT, REDUCED, OFFSET and LIMIT can operate
 on blocks, including across UNION branches. The worker uses the ordinary plan's
-probe order. Use `ORDER BY` for a particular ordering. Sorting, grouping, OPTIONAL
+probe order. Use `ORDER BY` for a particular ordering. It needs no sort if the rows that
+the last join reads are in that order already, such as a number that a range FILTER reads
+from the index. Other sorting, grouping, OPTIONAL
 and plans that may retry under a row or byte cap finish evaluation before delivery.
 
 The server can still return `400`, `413` or `503` for a failure detected before the first

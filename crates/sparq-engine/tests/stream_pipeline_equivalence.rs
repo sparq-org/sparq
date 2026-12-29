@@ -1134,3 +1134,259 @@ fn the_multiset_check_notices_changes() {
     assert!(!is_sub_multiset(&rows("aab"), &rows("abc")));
     assert!(!is_sub_multiset(&rows("ad"), &rows("abc")));
 }
+
+// ─── ORDER BY that the join satisfies ─────────────────────────────────────────
+
+/// One thread gives the terms their ids in the order of the text.
+fn load_in_order(nt: &str) -> Graph {
+    let load = || Graph::load_str(nt, "ntriples").expect("load");
+    #[cfg(feature = "parallel")]
+    return rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .expect("pool")
+        .install(load);
+    #[cfg(not(feature = "parallel"))]
+    load()
+}
+
+/// Nodes with a small number and three links each. Their ids have the order of `names`.
+fn ordered_nodes(names: &[usize]) -> Graph {
+    let mut nt = String::new();
+    for n in names {
+        let _ = writeln!(nt, "<http://e/n{n:05}> <http://e/id> \"{n}\" .");
+    }
+    for n in 0..names.len() {
+        let _ = writeln!(
+            nt,
+            "<http://e/n{n:05}> <http://e/v> \"{}\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+            n * 7 % 50
+        );
+        for i in 1..4 {
+            let _ = writeln!(
+                nt,
+                "<http://e/n{n:05}> <http://e/r> <http://e/m{}> .",
+                n * i % 90
+            );
+        }
+        // Most of these belong to nodes without a number.
+        let other = if n % 153 == 0 { n } else { n + names.len() };
+        if n % 3 == 0 {
+            let _ = writeln!(nt, "<http://e/n{other:05}> <http://e/rare> \"{n}\" .");
+        }
+        if n < 60 {
+            let _ = writeln!(
+                nt,
+                "<http://e/n{n:05}> <http://e/few> <http://e/n{:05}> .",
+                n / 2
+            );
+        }
+        if n % 3 == 0 {
+            let _ = writeln!(nt, "<http://e/n{n:05}> <http://e/some> \"{n}\" .");
+        }
+    }
+    load_in_order(&nt)
+}
+
+#[test]
+fn a_join_in_the_wanted_order_is_not_sorted() {
+    let names: Vec<usize> = (0..3000).collect();
+    let g = ordered_nodes(&names);
+    // One pair is not in order. It can be where the check of one part ends and the next begins.
+    let nearly = [249, 511, 2001].map(|n| {
+        let mut names = names.clone();
+        names.swap(n, n + 1);
+        ordered_nodes(&names)
+    });
+    let links = "?a :v ?v . ?a :r ?m";
+    let queries = [
+        (format!("SELECT * {{ {links} }} ORDER BY ?a"), true),
+        (format!("SELECT ?m {{ {links} }} ORDER BY ?a"), true),
+        (
+            format!("SELECT DISTINCT ?m ?v {{ {links} }} ORDER BY ?a"),
+            true,
+        ),
+        (
+            format!("SELECT * {{ {links} FILTER(?v + 1 > 20) }} ORDER BY ?a"),
+            true,
+        ),
+        (format!("SELECT * {{ {links} }} ORDER BY DESC(?a)"), false),
+        (format!("SELECT * {{ {links} }} ORDER BY ?m"), false),
+        (format!("SELECT * {{ {links} }} ORDER BY STR(?a)"), false),
+        (format!("SELECT * {{ {links} }} ORDER BY ?a ?none"), false),
+        (
+            format!("SELECT * {{ {{ {links} }} UNION {{ {links} }} }} ORDER BY ?a"),
+            false,
+        ),
+    ];
+    serial_and_parallel(|mode| {
+        let _blocks = Blocks::of(8, 64);
+        for (query, fits) in &queries {
+            for slice in [None, Some((40, 33)), Some((0, 5)), Some((100_000, 5))] {
+                let some = slice.is_none_or(|(limit, _)| limit > 0);
+                let ran = check(mode, &g, query, slice);
+                assert_eq!(ran.joins, usize::from(*fits && some), "{query} {slice:?}");
+                for g in &nearly {
+                    assert_eq!(check(mode, g, query, slice).joins, 0, "{query} {slice:?}");
+                }
+            }
+        }
+    });
+}
+
+/// Such a join repeats all rows with the same `?k` for each match of `?k`.
+#[test]
+fn repeated_runs_are_sorted() {
+    let g = ordered_nodes(&(0..3000).collect::<Vec<_>>());
+    let _blocks = Blocks::of(8, 64);
+    for (order, fits) in [("?k", true), ("?k ?x", false)] {
+        let query = format!("SELECT * {{ ?x :few ?k . ?k :r ?m }} ORDER BY {order}");
+        let ran = check("runs", &g, &query, None);
+        assert_eq!((ran.joins, ran.rows), (usize::from(fits), 176), "{query}");
+        assert_eq!(streaming::joins(), [0, 0, 2 * usize::from(fits)], "{query}");
+    }
+}
+
+/// Rows that wait for the sort count towards the limits while the join runs.
+#[test]
+fn rows_held_to_be_sorted_stop_at_the_limit() {
+    // One pair is not in order. A look at a few rows doesn't show it.
+    let mut nt = String::from("<http://e/x0000> <http://e/a> <http://e/k1000> .\n<http://e/x0002> <http://e/a> <http://e/k1000> .\n");
+    for i in 0..1300 {
+        let _ = writeln!(
+            nt,
+            "<http://e/x{i:04}> <http://e/a> <http://e/k{}> .",
+            i.max(1000)
+        );
+    }
+    for i in 0..1400 {
+        let _ = writeln!(
+            nt,
+            "<http://e/y{i:04}> <http://e/b> <http://e/k{}> .",
+            i.max(1000)
+        );
+    }
+    let g = load_in_order(&nt);
+    let _blocks = Blocks::of(8, 64);
+    let query = "PREFIX : <http://e/> SELECT * { ?x :a ?k . ?y :b ?k } ORDER BY ?k ?x";
+    let budget = QueryBudget {
+        max_rows: Some(9000),
+        ..QueryBudget::unlimited()
+    };
+    assert_eq!(check_budget(&g, query, &budget), (0, true));
+    let joined = streaming::stats().2;
+    assert!((9000..12_000).contains(&joined), "{joined} rows");
+}
+
+/// This option breaks ties by the other columns, which the join doesn't do.
+#[cfg(feature = "canonical-answers")]
+#[test]
+fn canonical_answers_are_still_sorted() {
+    let g = ordered_nodes(&(0..3000).collect::<Vec<_>>());
+    let _blocks = Blocks::of(8, 64);
+    let query = "PREFIX : <http://e/> SELECT * { ?a :v ?v . ?a :r ?m } ORDER BY ?a";
+    let budget = QueryBudget {
+        canonical_answers: true,
+        ..QueryBudget::unlimited()
+    };
+    assert_ne!(
+        query_json_with_budget(&g, query, &budget),
+        query_json(&g, query)
+    );
+    assert_eq!(check_budget(&g, query, &budget), (0, false));
+}
+
+#[test]
+fn numbers_in_index_order_are_not_sorted() {
+    let g = ordered_nodes(&(0..3000).rev().collect::<Vec<_>>());
+    let _blocks = Blocks::of(8, 64);
+    for (order, fits) in [("?v", true), ("?v ?a", false), ("DESC(?v)", false)] {
+        let query =
+            format!("SELECT * {{ ?a :v ?v . ?a :some ?i FILTER(?v > 3) }} ORDER BY {order}");
+        assert_eq!(
+            check("numbers", &g, &query, None).joins,
+            usize::from(fits),
+            "{query}"
+        );
+        check("numbers", &g, &query, Some((20, 10)));
+    }
+    // Reading all sort keys doesn't pay for a few solutions, unless they are all that is wanted.
+    let few = "SELECT * { ?a :v ?v . ?a :rare ?i FILTER(?v > 3) } ORDER BY ?v";
+    for (slice, fits) in [
+        (None, false),
+        (Some((100, 0)), false),
+        (Some((10, 0)), true),
+    ] {
+        let ran = check("numbers", &g, few, slice);
+        assert_eq!(ran.joins, usize::from(fits), "{slice:?}");
+        assert!((10..20).contains(&ran.rows));
+    }
+}
+
+/// Random joins and sort keys over ids in and out of the order of their terms.
+#[test]
+fn random_orders_match_the_sorted_result() {
+    serial_and_parallel(|mode| {
+        let mut x = 0xd1b5_4a32_d192_ed03u64;
+        let mut below = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) % n
+        };
+        let mut streamed = 0;
+        for round in 0..16 {
+            let mut nt = String::new();
+            // An earlier mention gives a node a smaller id.
+            for i in 0..round % 3 {
+                let _ = writeln!(
+                    nt,
+                    "<http://e/n{:03}> <http://e/x> \"{i}\" .",
+                    100 + below(400)
+                );
+            }
+            for n in 0..600 {
+                let _ = writeln!(nt, "<http://e/n{n:03}> <http://e/x> \"{n}\" .");
+            }
+            for (p, triples) in [60, 300, 500, 700].into_iter().enumerate() {
+                for _ in 0..triples {
+                    let s = below(24) * below(25);
+                    let _ = match below(4) {
+                        0 if p != 2 => writeln!(nt, "<http://e/n{s:03}> <http://e/p{p}> \"{}\" .", below(50)),
+                        1 if p != 2 => writeln!(nt, "<http://e/n{s:03}> <http://e/p{p}> \"{}\"^^<http://www.w3.org/2001/XMLSchema#integer> .", below(50)),
+                        _ => writeln!(nt, "<http://e/n{s:03}> <http://e/p{p}> <http://e/n{:03}> .", below(600)),
+                    };
+                }
+            }
+            let mut g = load_in_order(&nt);
+            if round % 4 == 3 {
+                g = g.into_compressed();
+            }
+            let _blocks = Blocks::of(1 + below(20) as usize, 1 + below(200) as usize);
+            for _ in 0..25 {
+                let mut body = format!("?v0 :p{} ?v1 ", below(4));
+                for v in 2..3 + below(2) {
+                    let _ = match below(2) {
+                        0 => write!(body, ". ?v{} :p{} ?v{v} ", below(v), 1 + below(3)),
+                        _ => write!(body, ". ?v{v} :p{} ?v{} ", 1 + below(3), below(v)),
+                    };
+                }
+                if below(4) == 0 {
+                    body.push_str("FILTER(?v0 != ?v1) ");
+                }
+                let mut keys = format!("?v{}", below(6) % 5 % 3);
+                if below(5) == 0 {
+                    keys = format!("DESC({keys})");
+                }
+                if below(2) == 0 {
+                    let _ = write!(keys, " ?v{}", below(3));
+                }
+                let form = ["SELECT *", "SELECT ?v1", "SELECT DISTINCT ?v2 ?v0"][below(3) as usize];
+                let slice = (below(2) == 0).then(|| (below(300) as usize, below(60) as usize));
+                let query = format!("{form} {{ {body} }} ORDER BY {keys}");
+                streamed += check(&format!("{mode} round {round}"), &g, &query, slice).joins;
+            }
+        }
+        assert!(streamed > 30, "only {streamed} queries were streamed");
+    });
+}
