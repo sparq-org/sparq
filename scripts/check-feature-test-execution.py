@@ -866,7 +866,7 @@ def check(
                     crate, test_id, count, gate, " in a bin target" if target == "bin" else ""
                 )
             )
-    findings = ["\n  ".join(tests) + "\n    " + fix for fix, tests in by_remedy.items()]
+    findings = ["\n  - ".join(tests) + "\n    " + fix for fix, tests in by_remedy.items()]
     findings += [
         "STALE: allowlist entry {}/{} {{{}}} matches no unmapped test\n"
         "    Fix: delete it from scripts/check-feature-test-execution.allowlist.json".format(
@@ -953,7 +953,7 @@ def main() -> int:
         "check-feature-test-execution: FAIL — {} finding(s):".format(len(findings))
     )
     for f in findings:
-        print("  {}".format(f))
+        print("  - {}".format(f))
     print()
     print(
         "Only for a feature-gated test that needs credentials or an external service: add "
