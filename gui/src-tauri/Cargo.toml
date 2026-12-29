@@ -66,9 +66,7 @@ federation = ["sparq-engine/service"]
 # policy's own per-request verdict (sparq_policy::decide) next to the ungated results.
 # OFF by default for the same lean-build reasons as `hdt`/`federation`: it pulls the optional
 # research-track sparq-policy evaluator + sparq-solid's read rewrite. The desktop release
-# build turns it ON; the webview/wasm target never links these crates (the tool degrades
-# honestly to a native-only message in the browser). Lean builds register a stub that fails
-# loudly with a rebuild hint (odrl.rs).
+# build turns it on. Lean builds return a rebuild hint. The browser loads sparq-policy-wasm.
 odrl = ["dep:sparq-policy", "dep:sparq-solid", "dep:oxrdf"]
 # [GPT-5.6] sq-1cnox — native SHACL-to-form derivation for the Forms tool. OFF by
 # default so the standalone desktop shell stays lean unless a release explicitly
@@ -117,10 +115,8 @@ sparq-engine = { path = "../../crates/sparq-engine", features = ["serialize-rdf"
 # sparq Graph; the wasm read-replica cannot). Pulled in only under this crate's `hdt` feature.
 sparq-hdt = { path = "../../crates/sparq-hdt", optional = true }
 
-# [FABLE-5] sq-ixc3.15 — opt-in native-only ODRL usage-control stack for the ODRL policy tool:
-# the sparq-policy evaluator (parse/validate a Turtle policy + decide each request) and
-# sparq-solid's read rewrite (the `PodStore::query_json_as` view path the gated panes reuse).
-# Pulled in only under this crate's `odrl` feature.
+# The desktop policy preview uses the native ODRL stack.
+# The odrl feature enables the evaluator and the same read rewrite as PodStore.
 sparq-policy = { path = "../../crates/sparq-policy", optional = true }
 sparq-solid = { path = "../../crates/sparq-solid", optional = true }
 

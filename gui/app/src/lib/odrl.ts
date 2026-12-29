@@ -2,15 +2,17 @@
 
 // [FABLE-5] sq-ixc3.15 — pure helpers + fixtures for the ODRL policy tool.
 //
-// The ODRL usage-control stack (the sparq-policy evaluator + sparq-solid's read rewrite)
-// is NOT in the in-tab wasm bundle, so the tool is NATIVE-ONLY: the desktop shell
-// runs the whole round-trip in one Rust command (`odrl_preview`, gui/src-tauri/src/odrl.rs) and
-// the hosted web build degrades HONESTLY with the message below — never a fabricated decision.
-//
-// Everything here is a PURE function or a constant (no React, no IPC) so the pane-diff logic
-// and the fail-closed messaging are unit-testable in the node test runner.
-
 import type { SparqlResults } from "@sparq/client";
+
+export type OdrlPreviewArgs = {
+  dataset: string;
+  format: string;
+  policy: string;
+  action: string;
+  target: string;
+  requesters: string[];
+  query: string;
+};
 
 /**
  * One requester's pane — byte-for-byte the Rust `OdrlPane` (gui/src-tauri/src/odrl.rs): the
@@ -41,17 +43,6 @@ export interface OdrlPreviewResult {
   ungated_json: string;
   panes: OdrlPane[];
 }
-
-/**
- * The honest web-build degradation message (the tools.ts taxonomy's "native-only" framing):
- * the ODRL evaluator + enforcement store are not in the in-tab wasm bundle, and pretending
- * otherwise would fabricate an access decision. Shown instead of running.
- */
-export const WEB_ODRL_MESSAGE =
-  "The ODRL policy tool is native-only: the in-tab WASM bundle ships neither the ODRL " +
-  "evaluator (sparq-policy) nor the usage-control enforcement store (sparq-solid). Run this " +
-  "tool in the sparq desktop app, where the whole evaluate-and-preview round-trip executes " +
-  "on the native engine with fail-closed named-graph gating.";
 
 /** The ODRL actions the request form offers (label → full IRI). */
 export const ODRL_ACTIONS: ReadonlyArray<{ label: string; iri: string }> = [
@@ -143,8 +134,5 @@ export function hiddenGraphs(
  * FIRST, then the parser's verbatim reason (never paraphrased, never hidden).
  */
 export function describeMalformedPolicy(reason: string): string {
-  return (
-    "Malformed policy — denying everything (fail-closed). Nothing is granted; every " +
-    `requester sees zero rows. Parser: ${reason}`
-  );
+  return `Malformed policy — denying everything (fail-closed). No graphs are granted. ${reason}`;
 }

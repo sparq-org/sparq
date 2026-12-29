@@ -93,6 +93,10 @@
       "had_integration_dir": true,
       "min_tests": 150
     },
+    "sparq-fedclient-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 4
+    },
     "sparq-fedplan": {
       "had_integration_dir": true,
       "min_tests": 50
@@ -233,6 +237,10 @@
     "sparq-prov": {
       "had_integration_dir": true,
       "min_tests": 30
+    },
+    "sparq-prov-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 3
     },
     "sparq-py": {
       "had_integration_dir": true,

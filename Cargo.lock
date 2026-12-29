@@ -6071,6 +6071,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-fedclient-wasm"
+version = "0.1.10"
+dependencies = [
+ "getrandom 0.3.4",
+ "oxiri",
+ "oxttl 0.2.3",
+ "serde",
+ "serde_json",
+ "sparq-core",
+ "sparq-fedclient",
+ "sparq-fedplan",
+ "wasm-bindgen",
+ "wasm-bindgen-test",
+]
+
+[[package]]
 name = "sparq-fedplan"
 version = "0.1.10"
 dependencies = [
@@ -6602,7 +6618,10 @@ name = "sparq-policy-wasm"
 version = "0.1.10"
 dependencies = [
  "getrandom 0.3.4",
+ "serde_json",
+ "sparq-core",
  "sparq-policy",
+ "sparq-solid",
  "wasm-bindgen",
  "wasm-bindgen-test",
 ]
@@ -6618,6 +6637,22 @@ dependencies = [
  "sparq-engine",
  "sparq-reason",
  "sparq-spargebra",
+]
+
+[[package]]
+name = "sparq-prov-wasm"
+version = "0.1.10"
+dependencies = [
+ "getrandom 0.3.4",
+ "js-sys",
+ "oxrdf 0.3.3",
+ "serde",
+ "serde_json",
+ "sparq-core",
+ "sparq-engine",
+ "sparq-prov",
+ "wasm-bindgen",
+ "wasm-bindgen-test",
 ]
 
 [[package]]

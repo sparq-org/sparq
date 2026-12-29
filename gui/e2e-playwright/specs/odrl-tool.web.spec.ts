@@ -1,36 +1,43 @@
 // [FABLE-5] sq-ixc3.15 — ODRL policy tool spec (web persona).
-//
-// Runs under the chromium-web project (*.web.spec.ts pattern): NO Tauri globals, pure browser
-// persona. The ODRL stack (sparq-policy evaluator + sparq-solid enforcement store) is NOT in
-// the in-tab wasm bundle, so in the browser the tool must degrade HONESTLY: the native-only
-// message is shown and the run trigger is disabled — never a fabricated decision, never a
-// silent no-op. The tier chip carries the `live-native` framing.
-//
-// Determinism rules: NO waitForTimeout; web-first assertions only; stable selectors.
 
 import { webTest as test, webExpect as expect } from "../support/index.ts";
+import { policyChecks } from "../support/insights.ts";
 
-test.describe("odrl-tool (web persona)", () => {
-  // The webPersona auto-fixture navigates to "/" and waits for engine ready before each test.
+test("checks conflicts and compares both ways as the policy changes", async ({ page }) => {
+  await policyChecks(page);
+});
 
-  test("degrades honestly in the browser: native-only note shown, run disabled", async ({
-    page,
-  }) => {
-    await page.locator('[data-tool="odrl"]').click();
+test("the browser runs the preview and gates each named graph for each requester", async ({ page }) => {
+  await page.locator('[data-tool="odrl"]').click();
+  await expect(page.locator("[data-odrl-tier]")).toContainText(/wasm/i);
+  await expect(page.locator("[data-odrl-verdict-note]")).toContainText("does not enforce");
+  const run = page.locator("[data-odrl-run]");
+  await expect(run).toBeEnabled();
+  await run.click();
 
-    // The honest degradation note names the native-only reality.
-    const note = page.locator("[data-odrl-web-note]");
-    await expect(note).toBeVisible();
-    await expect(note).toContainText(/native-only/i);
-    await expect(note).toContainText(/desktop/i);
+  const a = page.locator("[data-odrl-pane-a]");
+  const b = page.locator("[data-odrl-pane-b]");
+  const all = page.locator("[data-odrl-pane-ungated]");
+  await expect(page.locator('[data-odrl-decision-a="deny"]')).toBeVisible();
+  await expect(a).toContainText("Public report");
+  await expect(a).not.toContainText("Secret memo");
+  await expect(page.locator("[data-odrl-hidden-a]")).toContainText("http://example.org/secret");
+  await expect(page.locator('[data-odrl-decision-b="allow"]')).toBeVisible();
+  await expect(b).toContainText("Secret memo");
+  await expect(all).toContainText("Secret memo");
 
-    // The run trigger is disabled — the browser cannot produce a real decision.
-    await expect(page.locator("[data-odrl-run]")).toBeDisabled();
+  await page.locator("[data-odrl-policy]").fill("bad @turtle");
+  await expect(a).toHaveCount(0);
+  await run.click();
+  await expect(page.locator("[data-odrl-policy-error]")).toContainText(/denying everything/i);
+  await expect(a).toContainText("(0 rows)");
+  await expect(b).toContainText("(0 rows)");
+  await expect(all).toContainText("Secret memo");
+});
 
-    // The honesty tier chip carries the live-native framing (dot + label).
-    await expect(page.locator("[data-odrl-tier]")).toContainText(/native/i);
-
-    // The authoring surfaces still render (author in the browser, run on desktop).
-    await expect(page.locator("[data-odrl-policy]")).toBeVisible();
-  });
+test("the browser preview says that it cannot run SERVICE", async ({ page }) => {
+  await page.locator('[data-tool="odrl"]').click();
+  await page.locator("[data-odrl-query]").fill("ASK { SERVICE SILENT <https://example.org/sparql> { ?s ?p ?o } }");
+  await page.locator("[data-odrl-run]").click();
+  await expect(page.locator("[data-odrl-error]")).toContainText("cannot run SERVICE");
 });
