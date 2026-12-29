@@ -20,6 +20,7 @@ from _yaml_seam import yaml_or_local_skip  # noqa: E402
 yaml = yaml_or_local_skip()
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
 SCRIPT = ROOT / "scripts/check-release-source.py"
 spec = importlib.util.spec_from_file_location("release_source", SCRIPT)
 guard = importlib.util.module_from_spec(spec)
@@ -131,8 +132,16 @@ class TestSourceIdentity(unittest.TestCase):
                     self.validate()
                 self.write(manifest, original)
 
+    def test_unresolved_member_list_refuses(self):
+        for members in ('["crates/*", "missing/*"]', "[]"):
+            with self.subTest(members=members):
+                self.write("Cargo.toml", f'[workspace]\nmembers = {members}\n'
+                           '[workspace.package]\nversion = "0.1.2"\n')
+                with self.assertRaises(ValueError):
+                    self.validate()
+
     def test_private_implementation_crates_can_version_independently(self):
-        self.write("Cargo.toml", '[workspace]\nmembers = ["crates/sparq-py", "crates/private"]\n'
+        self.write("Cargo.toml", '[workspace]\nmembers = ["crates/*"]\n'
                    '[workspace.package]\nversion = "0.1.2"\n')
         self.write("crates/private/Cargo.toml", '[package]\nname = "private"\n'
                    'version = "0.0.1"\npublish = false\n')

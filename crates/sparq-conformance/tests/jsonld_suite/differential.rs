@@ -1,7 +1,7 @@
 //! Non-EARL comparison. Disagreement needs evidence before either parser gets credit.
 use super::{common::*, remote::ManifestLoader, to_rdf};
 use oxrdf::{dataset::CanonicalizationAlgorithm::Unstable, Dataset};
-use sparq_jsonld::{DocumentLoader, Json, JsonLdOptions, NoopLoader, ProcessingMode};
+use sparq_jsonld::{DocumentLoader, Json, JsonLdOptions, NoopLoader};
 use std::{fs, path::Path};
 
 #[path = "fixtures.rs"]
@@ -124,7 +124,7 @@ impl Report {
 fn native(text: &str, options: &JsonLdOptions, loader: &dyn DocumentLoader) -> Outcome {
     let input = Json::parse(text).map_err(|e| e.to_string())?;
     // to_rdf performs expansion itself, including expandContext and remote loading.
-    to_rdf::native_dataset(&input, options, loader).map_err(|e| e.to_string())
+    native_dataset(&input, options, loader).map_err(|e| e.to_string())
 }
 
 fn positives(root: &Path) -> Report {
@@ -136,11 +136,6 @@ fn positives(root: &Path) -> Report {
     {
         let text = fs::read_to_string(root.join(&e.input)).unwrap();
         let mut opts = to_rdf::native_options(root, &e).unwrap();
-        if e.processing_mode.as_deref() == Some("json-ld-1.0")
-            || e.spec_version.as_deref() == Some("json-ld-1.0")
-        {
-            opts.processing_mode = ProcessingMode::JsonLd10;
-        }
         let loader = ManifestLoader::new(root, &e);
         let ox = jsonld_to_canonical_dataset(&text, &doc_base(&e));
         let expected = e
@@ -164,11 +159,11 @@ fn positives(root: &Path) -> Report {
                             q.predicate = RdfTerm::iri("urn:diff:placeholder");
                             insert_generalized(
                                 &mut ds,
-                                to_rdf::quad::as_ox_quad(q).unwrap(),
+                                as_ox_quad(q).unwrap(),
                                 &label,
                             );
                         } else {
-                            ds.insert(&to_rdf::quad::as_ox_quad(q).unwrap());
+                            ds.insert(&as_ox_quad(q).unwrap());
                         }
                     }
                     ds.canonicalize(Unstable);

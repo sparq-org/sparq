@@ -10,8 +10,8 @@
 # is materially larger than the ABox and deletion maintenance has real re-derivation work.
 #
 # WHY the OLYMPICS vocabulary (not LUBM's univ-bench IRIs): the driver for this suite is
-# the EXISTING, unmodified example crates/sparq-reason/examples/incremental_olympics_bench.rs
-# (the bead forbids touching sparq-reason source), and that example SYNTHESIZES its TBox
+# the example crates/sparq-reason/examples/incremental_olympics_bench.rs
+# which synthesizes its TBox
 # over the olympics vocabulary (foaf:Person / dbo:team / oly:athlete / ...). Feeding it
 # actual univ-bench IRIs would make every rule a no-op and the deletion workload vacuous.
 # So the generator emits LUBM-class DATA SHAPE bound to the vocabulary the driver's TBox

@@ -292,7 +292,7 @@ export class Store {
      * carry is an `Err` (`JsError`) naming that URL — the module has no network, so it
      * cannot and does not go and get it. The supplied map is the whole allowlist.
      * Consequently this method never performs I/O; it is the *parse* half of a
-     * fetch-then-parse split forced by `oxjsonld`'s synchronous `LoadDocumentCallback`
+     * fetch-then-parse split forced by a synchronous `DocumentLoader`
      * (see the module docs). A malformed `contexts` element (not a 2-string array) also
      * throws rather than being skipped.
      *
