@@ -60,6 +60,7 @@ let json = sparq_engine::query_json(&g, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?
   values into algebra and reject unknown placeholders, binder outputs and invalid
   term positions. `PreparedQuery::parse_with_transform` runs after binding and before
   optimization. Capacity checks use the transformed, unoptimized algebra. [Query guide](../../skills/sparql-query/SKILL.md).
+- **Programmatic algebra** — `PreparedQuery::from_query_with_versions(query, versions)?.optimize()` applies the same optional pass as `parse`, retaining the supplied algebra for numeric and temporal capacity limits.
 - **Query-result cache** *(opt-in `result-cache`, OFF by default)* — bounded LRU
   `cache::ResultCache` keys SELECT/ASK by query algebra, caller graph version and resolved EBV semantics. The caller must advance its `u64` version on every mutation; `is_cacheable` rejects volatile functions,
   SERVICE and custom functions/aggregates. [Cache contract](../../skills/sparql-query/SKILL.md).
