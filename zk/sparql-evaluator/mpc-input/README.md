@@ -31,6 +31,9 @@ and semi-honest computing parties.
 6. The verifier gets the holder's commitments from a trusted computing party's
    `Outcome::commitments` and calls `mpc_input::verify` with its own request and statement.
 
+Draw a new random salt in `PrivateCredentials` for each proof. The credential commitments of
+two proofs with the same salt, credentials and policy are equal, which links the runs.
+
 ```bash
 cargo run --release --manifest-path proof-methods/Cargo.toml -p sparq-mpc-proved-input \
   --example flatmates -- "$NEW_FOLDER"
@@ -39,6 +42,10 @@ cargo run --release --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-prov
 ```
 
 Pass `cycles` as the last argument to count the guest's cycles without making a proof.
+
+CI runs the guest in the executor and makes no proof. It exports no image of this guest
+either, so a verifier has to build and approve one. The ignored test
+`a_real_proof_verifies_only_for_its_own_run` makes a proof and needs a large machine.
 
 ## What the relation checks
 
@@ -93,7 +100,8 @@ branch and table in the statement. It has no store, opening or commitment.
   group gets a padding group.
 - The word limits bound the group count. A holder can have up to 8,192 fact bins
   and 131,072 words per register part, including packed amounts. Each part across
-  both tables can contain at most 400,000 words.
+  both tables can contain at most 400,000 words. Long group terms lower this,
+  because the guest reads them with the words. `statement` counts both.
 - Each holder needs one to four credentials within the
   [credential limits](../../../skills/zk-query-proofs/references/authenticated-rdf-model.md).
   This also applies to a holder with no rows.
@@ -101,6 +109,8 @@ branch and table in the statement. It has no store, opening or commitment.
   can return up to 4,096 rows.
 - The request carries the query as text. The SPARQL printer leaves out some brackets.
   `statement` rejects queries that change meaning when printed and parsed again.
+- A property path sequence with an optional step, such as `<urn:a>/<urn:b>*`, is
+  [not covered](../../../skills/zk-query-proofs/references/nullable-paths.md).
 - A key term, group or value must be an IRI or a literal. A blank node in the
   credentials rules out a query with `EXISTS` or `NOT EXISTS`.
 
@@ -110,6 +120,12 @@ on credentials, rows and terms. The host also limits witness size and guest cycl
 ## What a proof does not show
 
 - That the holder has no other credentials that belong in the run.
-- That two holders use different credentials.
+- That the holder chose its credentials before it learned the run identifier.
+- That a fact counts once. It counts for each credential that states it, also when two
+  holders have the same credential or one holder has a reissued one. Only two credentials
+  with the same document are refused.
 - That a credential is still valid, or that the holder is its subject.
 - That the computing parties compute the answer correctly from the inputs.
+
+The receipt also has a `control_id`, which says something about how long the guest ran.
+See the [evaluator's limits](../README.md).

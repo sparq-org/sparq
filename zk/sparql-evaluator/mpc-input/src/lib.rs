@@ -4,7 +4,7 @@
 //! the rows, and commits to each of the three parts of each shared table. The commitments alone say
 //! nothing about where the rows came from. [`evaluate`] checks, for all tables of one holder:
 //!
-//! 1. The holder has credentials that are signed by keys the verifier listed, and no two are the same.
+//! 1. The holder has credentials that are signed by keys the verifier listed, and no two documents are the same.
 //! 2. The rows of each table's query on the graphs of these credentials keep to the public limits.
 //! 3. The parts encode exactly these rows, including the effect of a register used locally.
 //! 4. The commitments open to the three parts.
@@ -21,9 +21,10 @@
 //!
 //! # Not established
 //!
-//! A holder can leave credentials out. Two holders can use the same credential. The status and the
-//! validity period of a credential are not checked, and neither is who presents it. The computing
-//! parties can still compute a wrong answer from correct inputs.
+//! A holder can leave credentials out, and can choose them after it learns the run identifier. A fact
+//! that is in two credentials counts twice, also when one holder has both. The status and the validity
+//! period of a credential are not checked, and neither is who presents it. The computing parties can
+//! still compute a wrong answer from correct inputs.
 
 mod encoding;
 
@@ -38,8 +39,7 @@ use std::fmt;
 /// Version of the witness and the journal.
 pub const VERSION: u32 = 1;
 /// The largest witness that the guest reads.
-pub const MAX_WITNESS_BYTES: usize =
-    auth::MAX_WITNESS_BYTES + 3 * 8 * encoding::MAX_WORDS + (1 << 18);
+pub const MAX_WITNESS_BYTES: usize = auth::MAX_WITNESS_BYTES + encoding::MAX_TABLE_BYTES;
 
 /// Why a witness is not accepted. The reason stays with the holder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -511,3 +511,65 @@ fn empty_bins_need_zero_rows_values_and_indicators() {
         opening.parts[0][at] = 0;
     }
 }
+
+#[test]
+fn each_part_has_only_field_elements() {
+    let (statement, rows, mut fact) = holder_zero(Own::ZeroRows);
+    for part in &mut fact.parts[1..] {
+        part.iter_mut().for_each(|word| *word = 0);
+    }
+    let zero = (16..fact.parts[0].len())
+        .find(|&at| fact.parts[0][at] == 0)
+        .unwrap();
+    for part in 0..3 {
+        // The sum is right, because P is another way to write zero.
+        fact.parts[part][zero] = P;
+        assert_eq!(
+            check(&statement, &rows, std::slice::from_ref(&fact), sha256),
+            Err(Rejected("a word is not a field element")),
+            "part {part}"
+        );
+        fact.parts[part][zero] = 0;
+    }
+    check(&statement, &rows, &[fact], sha256).unwrap();
+}
+
+#[test]
+fn cells_have_the_terms_that_the_engine_takes() {
+    let (statement, rows, fact) = holder_zero(Own::ZeroRows);
+    let why = |row: usize, column: usize, term: &str| {
+        let mut rows = rows.clone();
+        rows[row][column] = Some(term.to_owned());
+        check(&statement, &rows, std::slice::from_ref(&fact), sha256).unwrap_err()
+    };
+    let fact_row = rows.len() - 3;
+    for datatype in ["decimal", "int", "nonNegativeInteger", "string"] {
+        let six = format!("\"6\"^^<http://www.w3.org/2001/XMLSchema#{datatype}>");
+        let number = Rejected("a value is not a whole number that the engine can add");
+        assert_eq!(why(fact_row, 3, &six), number, "{datatype}");
+    }
+    for (row, column) in [(0, 1), (fact_row, 1), (fact_row, 2), (fact_row, 3)] {
+        let blank = Rejected("a cell is not an IRI or a literal");
+        assert_eq!(why(row, column, "_:b0"), blank, "row {row} column {column}");
+    }
+    let unlisted = Rejected("a row has a group that is not in the list");
+    assert_eq!(why(fact_row, 2, "<urn:g2>"), unlisted);
+}
+
+#[test]
+fn the_list_of_groups_fits_the_plan() {
+    let (mut statement, rows, fact) = holder_zero(Own::ZeroRows);
+    let mut why = |list: &[&str]| {
+        let Shape::Fact { groups, .. } = &mut statement.tables[1].shape else {
+            unreachable!()
+        };
+        *groups = list.iter().map(ToString::to_string).collect();
+        check(&statement, &rows, std::slice::from_ref(&fact), sha256).err()
+    };
+    assert_eq!(why(&["<urn:g0>", "<urn:g1>"]), None);
+    let twice = Rejected("the list of groups has a term twice");
+    assert_eq!(why(&["<urn:g0>", "<urn:g0>"]), Some(twice));
+    let too_many = Rejected("the list of groups does not fit the query");
+    assert_eq!(why(&["<urn:g0>", "<urn:g1>", "<urn:g2>"]), Some(too_many));
+    assert_eq!(why(&[]), Some(too_many));
+}

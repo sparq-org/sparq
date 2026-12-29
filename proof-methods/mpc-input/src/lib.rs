@@ -5,8 +5,8 @@
 //! [`sparq_mpc_input`]. The host crate of `zk/sparql-evaluator` proves and verifies it.
 
 use oxrdf::NamedNode;
-use spargebra::algebra::{Expression, GraphPattern};
-use spargebra::term::NamedNodePattern;
+use spargebra::algebra::{Expression, GraphPattern, PropertyPathExpression};
+use spargebra::term::{NamedNodePattern, TermPattern};
 use spargebra::{Query, SparqlParser};
 use sparq_mpc::three_party::sparql::{self, Limits, SumQuery};
 use sparq_mpc::three_party::{Layout, Opening as EngineOpening, Output, Plan, Weight};
@@ -15,6 +15,8 @@ use sparq_proved_evaluator_model::{DatasetAuthority, ProofContract, v3};
 
 /// The graph that the credential relation adds to name the issuers.
 const ISSUERS: &str = "https://w3id.org/sparq/vcq#verifiedIssuers";
+/// How the parser starts the label of a node between two steps of a property path.
+const PATH_MARK: &str = "#sparq-path#";
 
 /// Converts one private opening from [`sparq_mpc::three_party::share_rows_with_openings`].
 /// For the fact table, keep just the bins of join zero in the engine's key order.
@@ -168,6 +170,11 @@ fn without_issuers(mut query: Query) -> Result<String, Rejected> {
     else {
         return Err(unknown);
     };
+    if has_nullable_step(inner) {
+        return Err(Rejected(
+            "a path with an optional step in a sequence is not covered",
+        ));
+    }
     let graph = Expression::Variable(graph.clone());
     let issuers = Expression::NamedNode(NamedNode::new_unchecked(ISSUERS));
     let expr = Expression::Not(Box::new(Expression::Equal(
@@ -181,13 +188,56 @@ fn without_issuers(mut query: Query) -> Result<String, Rejected> {
     };
     // The parser marks the nodes inside a property path, and the printer drops the mark. The label
     // without it occurs nowhere else in the query.
-    let unmarked = |query: &Query| format!("{query:?}").replace("#sparq-path#", "");
+    let unmarked = |query: &Query| format!("{query:?}").replace(PATH_MARK, "");
     let text = query.to_string();
     match SparqlParser::new().parse_query(&text) {
         Ok(read) if unmarked(&read) == unmarked(&query) => Ok(text),
         _ => Err(Rejected(
             "the text of the query has another meaning than the query",
         )),
+    }
+}
+
+/// Whether a sequence has a step that can match without a triple, as in `<urn:a>/<urn:b>*`.
+///
+/// The evaluator's admission refuses these by the mark on the node between the steps. The printed text
+/// has no marks, so this has to look at the parsed query. Paths in `EXISTS` are refused in any case.
+fn has_nullable_step(pattern: &GraphPattern) -> bool {
+    use GraphPattern as G;
+    let inside = |term: &TermPattern| matches!(term, TermPattern::BlankNode(node) if node.as_str().starts_with(PATH_MARK));
+    match pattern {
+        G::Path {
+            subject,
+            path,
+            object,
+        } => (inside(subject) || inside(object)) && is_nullable(path),
+        G::Bgp { .. } | G::Values { .. } => false,
+        G::Join { left, right }
+        | G::LeftJoin { left, right, .. }
+        | G::Lateral { left, right }
+        | G::Union { left, right }
+        | G::Minus { left, right } => has_nullable_step(left) || has_nullable_step(right),
+        G::Filter { inner, .. }
+        | G::Graph { inner, .. }
+        | G::Extend { inner, .. }
+        | G::OrderBy { inner, .. }
+        | G::Project { inner, .. }
+        | G::Distinct { inner }
+        | G::Reduced { inner }
+        | G::Slice { inner, .. }
+        | G::Group { inner, .. }
+        | G::Service { inner, .. } => has_nullable_step(inner),
+    }
+}
+
+fn is_nullable(path: &PropertyPathExpression) -> bool {
+    use PropertyPathExpression as P;
+    match path {
+        P::NamedNode(_) | P::NegatedPropertySet(_) => false,
+        P::ZeroOrMore(_) | P::ZeroOrOne(_) => true,
+        P::Reverse(inner) | P::OneOrMore(inner) => is_nullable(inner),
+        P::Sequence(left, right) => is_nullable(left) && is_nullable(right),
+        P::Alternative(left, right) => is_nullable(left) || is_nullable(right),
     }
 }
 

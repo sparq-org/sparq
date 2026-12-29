@@ -1,4 +1,4 @@
-//! Runs the MPC input guest in the executor. This makes no proof.
+//! Runs the MPC input guest in the executor. Only the last test makes a proof, and CI skips it.
 //!
 //! The fixture is `holder-0.json` from the example `flatmates` in `proof-methods/mpc-input`. Its issuer,
 //! credentials and amounts are synthetic. It needs a new copy when the encoding or the witness changes.
@@ -6,7 +6,8 @@
 
 use risc0_zkvm::{Executor, ExecutorEnv, ExitCode, ExternalProver, SessionInfo};
 use sparq_mpc_input::{Journal, Witness, check_journal, evaluate};
-use sparq_proved_evaluator::mpc_input::embedded_artifact;
+use sparq_proved_evaluator::AcceptedGuest;
+use sparq_proved_evaluator::mpc_input::{embedded_artifact, embedded_pin, prove, verify};
 
 /// The message of `reject` in `methods/guest-mpc-input`, as the SDK shows it.
 const ABORT: &str = "Guest panicked: the MPC input does not follow from the credentials";
@@ -61,4 +62,44 @@ fn the_guest_refuses_a_changed_witness() {
         let errors = execute(&witness).err().unwrap_or_else(|| panic!("{what}: accepted"));
         assert!(errors.iter().any(|e| e == ABORT), "{what}: {errors:?}");
     }
+}
+
+/// CI runs all ignored tests, so this one also needs a variable.
+#[test]
+#[ignore = "makes a real proof, which needs RISC0_SERVER_PATH, a large machine and SPARQ_REAL_PROOF=1"]
+fn a_real_proof_verifies_only_for_its_own_run() {
+    if std::env::var_os("SPARQ_REAL_PROOF").is_none_or(|v| v != "1") {
+        eprintln!("skipped: SPARQ_REAL_PROOF is not 1");
+        return;
+    }
+    let r0vm = std::env::var_os("RISC0_SERVER_PATH").expect("RISC0_SERVER_PATH names r0vm 3.0.6");
+    let guest =
+        AcceptedGuest::from_artifact(embedded_artifact().to_vec(), &embedded_pin()).unwrap();
+    let (commitments, witness) = fixture();
+    let (request, statement) = (&witness.credentials.request, &witness.statement);
+    let proof = prove(&witness, r0vm.as_ref(), &guest).unwrap();
+    let journal = verify(&proof, request, statement, &commitments, &guest).unwrap();
+    assert_eq!(journal, evaluate(&witness).unwrap());
+
+    let mut other_nonce = request.clone();
+    other_nonce.nonce[0] ^= 1;
+    assert!(verify(&proof, &other_nonce, statement, &commitments, &guest).is_err());
+    let mut other_run = statement.clone();
+    other_run.run[0] ^= 1;
+    assert!(verify(&proof, request, &other_run, &commitments, &guest).is_err());
+    let mut other_commitments = commitments.clone();
+    other_commitments[0][0][0] ^= 1;
+    assert!(verify(&proof, request, statement, &other_commitments, &guest).is_err());
+    // Another accepted image.
+    let exact = sparq_proved_evaluator::embedded_artifact();
+    let pin = sparq_proved_evaluator::embedded_pin();
+    let other_guest = AcceptedGuest::from_artifact(exact.to_vec(), &pin).unwrap();
+    assert!(verify(&proof, request, statement, &commitments, &other_guest).is_err());
+    // A receipt that fails only its own check: the journal still says what the verifier expects.
+    let mut unproved = proof;
+    let risc0_zkvm::InnerReceipt::Succinct(inner) = &mut unproved.receipt.inner else {
+        panic!("the proof is succinct")
+    };
+    inner.seal[0] ^= 1;
+    assert!(verify(&unproved, request, statement, &commitments, &guest).is_err());
 }

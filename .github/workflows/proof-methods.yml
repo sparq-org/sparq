@@ -19,6 +19,11 @@ on:
   push:
     branches: [main]
     paths:
+      # The MPC input proof compares its rows with the engine's. Pull requests for the engine
+      # do not wait for this lane.
+      - "crates/sparq-core/**"
+      - "crates/sparq-engine/**"
+      - "crates/sparq-substrate/**"
       - "proof-methods/**"
       - "crates/sparq-zk-query/**"
       - "crates/sparq-zkrdf/**"

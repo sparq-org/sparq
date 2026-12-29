@@ -529,6 +529,13 @@ class ExactEvaluatorSelection(unittest.TestCase):
                 self.assertIn(f"{native.relative_to(ROOT).as_posix()}/**", paths)
                 self.assertIn("proof-methods/**", paths)
 
+    def test_engine_changes_on_main_run_the_mpc_input_tests(self):
+        paths = trigger_paths(ROOT / ".github/workflows/proof-methods.yml", "push")
+        closure = path_closure([ROOT / "proof-methods/mpc-input"])
+        for crate in ("crates/sparq-core", "crates/sparq-engine", "crates/sparq-substrate"):
+            self.assertIn((ROOT / crate).resolve(), closure)
+            self.assertIn(f"{crate}/**", paths)
+
     def test_trigger_paths_never_returns_a_partial_list(self):
         with tempfile.TemporaryDirectory() as tmp:
             workflow = Path(tmp) / "workflow.yml"

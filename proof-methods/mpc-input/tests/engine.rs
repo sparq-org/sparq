@@ -765,6 +765,47 @@ fn each_way_to_cheat_is_refused() {
     assert_eq!(merged, "each credential needs its own graph");
 }
 
+/// The verifier compares every public part with its own.
+#[test]
+fn a_journal_about_something_else_is_refused() {
+    let (witness, commitments) = witness(&cases()[0]);
+    let journal = evaluate(&witness).unwrap();
+    let request = &witness.credentials.request;
+    let statement = &witness.statement;
+    check_journal(&journal, request, statement, &commitments).unwrap();
+    let other = "the proof is about something else";
+
+    // The request ties the proof to the keys of the issuers.
+    let mut own_key = request.clone();
+    own_key.policy.authorization[0].public_key = SigningKey::from_bytes(&[8; 32])
+        .verifying_key()
+        .to_bytes()
+        .to_vec();
+    let mut nonce = request.clone();
+    nonce.nonce[0] ^= 1;
+    for (what, request) in [("key", &own_key), ("nonce", &nonce)] {
+        let why = check_journal(&journal, request, statement, &commitments).unwrap_err();
+        assert_eq!(why.0, other, "{what}");
+    }
+
+    let mut version = journal.clone();
+    version.version += 1;
+    let why = check_journal(&version, request, statement, &commitments).unwrap_err();
+    assert_eq!(why.0, other);
+
+    let mut holder = statement.clone();
+    holder.holder += 1;
+    let why = check_journal(&journal, request, &holder, &commitments).unwrap_err();
+    assert_eq!(why.0, other);
+
+    let mut changed = commitments.clone();
+    changed[0][2][3] ^= 1;
+    for commitments in [&changed[..], &commitments[..1], &[]] {
+        let why = check_journal(&journal, request, statement, commitments).unwrap_err();
+        assert_eq!(why.0, other);
+    }
+}
+
 /// A holder lowers the total with a value that acts as a negative number.
 #[test]
 fn a_negative_value_is_refused() {
@@ -813,6 +854,48 @@ fn statements_say_what_is_not_covered() {
         refused(&pairs, limits(20_000, &[])),
         "the table is too large for this proof"
     );
+    // The words fit, but not together with the terms of the groups.
+    let grouped = "SELECT ?g (SUM(?v) AS ?t) WHERE { GRAPH ?m { ?p <urn:applies> <urn:flat> }
+        GRAPH ?w { ?p <urn:pay> ?v ; <urn:group> ?g } } GROUP BY ?g";
+    let many_groups = |length: usize| {
+        let terms: Vec<_> = (0..24_000).map(|n| format!("{n:0length$}")).collect();
+        let terms: Vec<_> = terms.iter().map(String::as_str).collect();
+        let mut limits = limits(4, &terms);
+        limits.fact_rows = vec![4, 4];
+        limits.register_rows = vec![vec![4, 0]];
+        limits
+    };
+    let query = SumQuery::parse(grouped).unwrap();
+    let short = many_groups(5);
+    let plan = query.plan(&short, [42; 32]).unwrap();
+    statement(&query, &short, &plan, 1).unwrap();
+    assert_eq!(
+        refused(grouped, many_groups(94)),
+        "the tables are too large for this proof"
+    );
+    // The model's own admission does not cover these, and the printed text would hide it.
+    for (path, covered) in [
+        ("<urn:job>/<urn:next>", true),
+        ("<urn:job>/<urn:next>+", true),
+        ("<urn:next>*", true),
+        ("<urn:job>/<urn:next>*", false),
+        ("<urn:next>?/<urn:job>", false),
+        ("^(<urn:job>/(<urn:next>|<urn:next>*))", false),
+    ] {
+        for body in [
+            format!("?p {path} ?j . ?j <urn:pay> ?v"),
+            format!("?p <urn:pay> ?v OPTIONAL {{ ?p {path} ?j }}"),
+        ] {
+            let text =
+                format!("SELECT (SUM(?v) AS ?t) WHERE {{ {APPLIES} GRAPH ?w {{ {body} }} }}");
+            let query = SumQuery::parse(&text).unwrap();
+            let limits = limits(4, &[]);
+            let plan = query.plan(&limits, [42; 32]).unwrap();
+            let why = statement(&query, &limits, &plan, 1).err().map(|e| e.0);
+            let refused = "a path with an optional step in a sequence is not covered";
+            assert_eq!(why, (!covered).then_some(refused), "{body}");
+        }
+    }
     let nested = "SELECT (SUM(?v) AS ?t) WHERE { GRAPH ?m { ?p <urn:a> <urn:b> }
         GRAPH ?w { ?p <urn:pay> ?v
             FILTER EXISTS { ?p <urn:x> ?x OPTIONAL { ?x <urn:y> ?y } } } }";

@@ -20,6 +20,10 @@ const MAX_FACT_BINS: usize = 2 * sparq_proved_evaluator_model::MAX_ROWS as usize
 const MAX_REGISTER_WORDS: usize = 1 << 17;
 /// The most words of one part of all tables together.
 pub(crate) const MAX_WORDS: usize = 400_000;
+/// The most bytes that the statement and the openings take in the guest's input.
+pub(crate) const MAX_TABLE_BYTES: usize = 3 * 8 * MAX_WORDS + (1 << 18);
+/// The part of [`MAX_TABLE_BYTES`] for the query of the statement and all fields of a fixed size.
+const FIXED_BYTES: usize = 1 << 14;
 const TOO_LARGE: Rejected = Rejected("the table is too large for this proof");
 const INVALID_OPENING: Rejected = Rejected("invalid table opening");
 const COMMITMENT_TAG: &[u8] = b"sparq-mpc/three-party-commitment/1\0";
@@ -204,12 +208,28 @@ fn commitments(
 /// # Errors
 /// Rejects a table that this relation does not cover, and tables that are too large together.
 pub fn check_sizes(tables: &[Table]) -> Result<(), Rejected> {
-    let mut words = 0u64;
+    let too_large = Rejected("the tables are too large for this proof");
+    let mut words = 0;
+    // The guest's input has a length before each string, and fills up its last word.
+    let mut terms = 0;
     for table in tables {
-        words = words
-            .checked_add(table.shape.words()? as u64)
-            .filter(|&n| n <= MAX_WORDS as u64)
-            .ok_or(Rejected("the tables are too large for this proof"))?;
+        words += table.shape.words()?;
+        if let Shape::Fact {
+            bins,
+            max_rows,
+            groups,
+            ..
+        } = &table.shape
+        {
+            // One bin for each distinct key.
+            terms += 4 * *bins.min(max_rows) as usize;
+            for group in groups {
+                terms += 4 + group.len().next_multiple_of(4);
+            }
+        }
+        if words > MAX_WORDS || 3 * 8 * words + terms > MAX_TABLE_BYTES - FIXED_BYTES {
+            return Err(too_large);
+        }
     }
     Ok(())
 }
