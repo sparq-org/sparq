@@ -47,7 +47,7 @@ const n = store.count("SELECT ?s WHERE { ?s a <http://ex/Person> }"); // lazy, n
   `crypto.getRandomValues` entropy) are compiled OUT of the lean default bundle,
   where they fail with an `"unsupported SPARQL function"` `JsError`. The published
   npm bundles enable all three.
-- **Opt-in JSON-LD, SHACL, lazy counts.** `"jsonld"` parsing links `oxjsonld` and is **OFF by default** to keep the
+- **Opt-in JSON-LD, SHACL, lazy counts.** `"jsonld"` parsing is **OFF by default** to keep the
   lean bundle small (`--features jsonld`). The `shacl` feature (also OFF) exposes the stateless
   `Store.validate(data, shapes, format)` and `Store.validateStore(shapes, format)` for the live store.
   The `count()` family reads the sorted indexes lazily.

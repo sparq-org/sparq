@@ -482,7 +482,7 @@ jobs:
       - name: clippy (wasm32 target, shacl feature, deny warnings)
         run: cargo clippy -p sparq-wasm --target wasm32-unknown-unknown --all-targets --features shacl -- -D warnings
       # sq-dvyi: also build + clippy WITH the opt-in `jsonld` feature (the
-      # site REPL's JSON-LD upload/URL path) so the oxjsonld-linked surface is
+      # site REPL's JSON-LD upload/URL path) so the JSON-LD surface is
       # gate-protected on wasm32. The DEFAULT bundle stays JSON-LD-free (perf floor).
       # The site builds `shacl,jsonld` together, so the combined feature set is built too.
       - name: Build sparq-wasm for the browser target (jsonld feature)
@@ -493,8 +493,8 @@ jobs:
         run: cargo clippy -p sparq-wasm --target wasm32-unknown-unknown --all-targets --features jsonld -- -D warnings
       # sq-yz27r (#3251): also build + clippy WITH the opt-in
       # `jsonld-contexts` feature (the `Store::loadJsonLdWithContexts` binding, which
-      # installs an oxjsonld LoadDocumentCallback over a host-supplied context map so a
-      # VC naming its `@context` by URL parses in-tab). It links `oxjsonld` DIRECTLY
+      # installs a document loader over a host-supplied context map so a
+      # VC naming its `@context` by URL parses in-tab). It names `sparq-jsonld` directly
       # rather than only through sparq-core, so the wasm32 build of that surface needs
       # its own gate step. NOT in the published bundle (build:wasm) yet; the DEFAULT
       # bundle stays byte-identical (module is fully cfg'd out).
@@ -1926,13 +1926,13 @@ jobs:
             conformance-scoreboard.md
 
   jsonld-conformance:
-    # Native sparq-jsonld API operations and a separate non-EARL Graph/oxjsonld
-    # ingest ratchet share the pinned toRdf manifest. HTML and remote documents
+    # Native sparq-jsonld API operations. Each toRdf entry must also load into a
+    # sparq-core Graph with the same result. HTML and remote documents
     # use native API operations with local manifest responses; framing uses the
     # separate pinned w3c/json-ld-framing suite. The opt-in jsonld-suite feature
     # enables this runner; the generic workspace build compiles its self-SKIP test.
     # Every floor is sourced from src/floors/<lane>.rs by the runner, central
-    # scoreboard and grep gate below. Ingest also enforces its failure ceiling.
+    # scoreboard and grep gate below.
     name: W3C JSON-LD 1.1 conformance (ratcheted API and framing suites)
     runs-on: ubuntu-latest
     concurrency:
@@ -2015,8 +2015,6 @@ jobs:
             echo "$n"
           }
           TORDF_FLOOR=$(floor_of to_rdf)
-          TORDF_INGEST_FLOOR=$(floor_of to_rdf_ingest)
-          TORDF_INGEST_CEILING=$(sed -nE 's/^pub const FAIL_CEILING: usize = ([0-9]+);/\1/p' crates/sparq-conformance/src/floors/to_rdf_ingest.rs)
           FROMRDF_FLOOR=$(floor_of from_rdf)
           COMPACT_FLOOR=$(floor_of compact)
           FRAME_FLOOR=$(floor_of frame)
@@ -2034,11 +2032,6 @@ jobs:
           fi
           # runner prints: "TOTAL toRdf <pass> <fail> <skip> (floor F)"
           TORDF_PASS=$(grep -E '^TOTAL toRdf ' jsonld-conformance.out | awk '{print $3}' | head -1)
-          TORDF_INGEST_PASS=$(grep -E '^TOTAL toRdf-ingest ' jsonld-conformance.out | awk '{print $3}' | head -1)
-          TORDF_INGEST_FAIL=$(grep -E '^TOTAL toRdf-ingest ' jsonld-conformance.out | awk '{print $4}' | head -1)
-          echo "JSON-LD Graph/oxjsonld ingest pass: ${TORDF_INGEST_PASS:-unknown} (floor $TORDF_INGEST_FLOOR); fail: ${TORDF_INGEST_FAIL:-unknown} (ceiling $TORDF_INGEST_CEILING); excluded from EARL"
-          [ -n "$TORDF_INGEST_PASS" ] && [ "$TORDF_INGEST_PASS" -ge "$TORDF_INGEST_FLOOR" ] || { echo "::error::JSON-LD toRdf-ingest regressed below the ratchet"; exit 1; }
-          [ -n "$TORDF_INGEST_FAIL" ] && [ -n "$TORDF_INGEST_CEILING" ] && [ "$TORDF_INGEST_FAIL" -le "$TORDF_INGEST_CEILING" ] || { echo "::error::JSON-LD toRdf-ingest failure ceiling exceeded"; exit 1; }
           FROMRDF_PASS=$(grep -E '^TOTAL fromRdf ' jsonld-conformance.out | awk '{print $3}' | head -1)
           COMPACT_PASS=$(grep -E '^TOTAL compact ' jsonld-conformance.out | awk '{print $3}' | head -1)
           FRAME_PASS=$(grep -E '^TOTAL frame ' jsonld-conformance.out | awk '{print $3}' | head -1)
