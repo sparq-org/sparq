@@ -597,22 +597,33 @@ mod tests {
         }
         let g = graph(&data);
         let q = "PREFIX : <http://ex/> SELECT * { ?a :p ?b . ?b :q ?c . ?c :r ?d . ?d :s ?e }";
-        let budget = crate::QueryBudget {
-            max_rows: Some(350),
-            ..Default::default()
+        let check = |max_rows| {
+            let budget = crate::QueryBudget {
+                max_rows: Some(max_rows),
+                ..Default::default()
+            };
+            let run = || {
+                let _guard = install();
+                let rows = crate::query_with_budget(&g, q, &budget).map(|r| r.rows.len());
+                (rows, take())
+            };
+            let expected = crate::with_ordinary_plans(run);
+            let actual = run();
+            assert_eq!(actual.1.steps.len(), 4);
+            assert_eq!(actual, expected);
+            actual.0
         };
-        let run = || {
-            let _guard = install();
-            assert_eq!(
-                crate::query_with_budget(&g, q, &budget).unwrap().rows.len(),
-                300
-            );
-            take()
-        };
-        let expected = crate::with_ordinary_plans(run);
-        let actual = run();
-        assert_eq!(actual.steps.len(), 4);
-        assert_eq!(actual, expected);
+
+        // Only the greedy plan fits at 350 rows. A refusal by the DP
+        // plan must also leave the trace of just one attempt.
+        #[cfg(feature = "dp-planner")]
+        {
+            assert_eq!(check(350).unwrap_err(), "query budget exceeded (max-rows)");
+            assert_eq!(check(400), Ok(300));
+            assert_eq!(crate::without_dp_planner(|| check(350)), Ok(300));
+        }
+        #[cfg(not(feature = "dp-planner"))]
+        assert_eq!(check(350), Ok(300));
     }
 
     #[test]

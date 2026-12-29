@@ -736,15 +736,14 @@ pub(super) fn hash_join_with_parallelism(
         && budget::active()
         && !budget::evaluation_capacity_active()
         // Keep Rayon's row-level splitting for large multi-worker probes.
-        && (probe.rows.len() < PAR_THRESHOLD || rayon::current_num_threads() == 1)
-        && !budget::keep_ordinary_plan();
+        && (probe.rows.len() < PAR_THRESHOLD || rayon::current_num_threads() == 1);
     // For a serial probe with strictly increasing build IDs, one row
     // offset per ID replaces the tuple keys and posting lists. The
     // smaller side fits in u32 because both inputs are below PAR_THRESHOLD.
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     if batched && probe.rows.len() < PAR_THRESHOLD && keys.key_cols.len() == 1 {
         let (bk, pk) = keys.key_cols[0];
-        if build.rows.is_sorted_by(|a, b| a[bk] < b[bk]) {
+        if build.rows.is_sorted_by(|a, b| a[bk] < b[bk]) && !budget::keep_ordinary_plan() {
             let offsets: FxHashMap<_, _> = build
                 .rows
                 .iter()
@@ -779,7 +778,11 @@ pub(super) fn hash_join_with_parallelism(
     #[cfg(all(test, feature = "parallel"))]
     indexed_probe_tests::BUILD_TABLES.set(tables.len());
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-    if batched && tables.len() == 1 && tables[0].len() == build.rows.len() {
+    if batched
+        && tables.len() == 1
+        && tables[0].len() == build.rows.len()
+        && !budget::keep_ordinary_plan()
+    {
         let rows = probe_unique_batches(&probe.rows, |chunk, out| {
             sjoin::hash_probe_serial(
                 chunk,
@@ -1683,7 +1686,6 @@ fn try_scan_join(
         || filters.get(i).is_some_and(Option::is_some)
         || !distinct_pattern_vars(&p.pos_vars)
         || !can_project_scans()
-        || budget::keep_ordinary_plan()
     {
         return None;
     }
@@ -1709,6 +1711,24 @@ fn try_scan_join(
     } else {
         join_bindings(input, leaf)
     })
+}
+
+/// The shared input was evaluated before we knew whether either probe
+/// would run. Charge it when the probe first selects a different plan.
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+fn keep_ordinary_probe(input: &Bindings) -> bool {
+    if !budget::working_set_limited() {
+        return false;
+    }
+    if budget::keep_ordinary_plan() {
+        return true;
+    }
+    budget::charge_intermediate(input.rows.len(), input.vars.len());
+    false
 }
 
 /// A sibling can bind the same subject multiple times. Read each
@@ -1842,6 +1862,19 @@ pub(super) fn sparse_subjects<'a, const COL: usize>(
             .zip(starts)
             .map(move |(row, i)| (row, anchor.get(i).is_some_and(|r| r[2] == row[COL]))),
     )
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+fn chain_capacity(estimate: usize, width: usize) -> usize {
+    if !budget::working_set_limited() {
+        return estimate;
+    }
+    let _width = budget::row_width(width);
+    budget::cap_alloc(estimate)
 }
 
 /// For two predicate scans linked object-to-subject, a unique build key
@@ -2041,7 +2074,11 @@ fn project_unique_chain(
     let sparse = selected.is_some_and(|count| probe.est - data.len() + count <= search_limit);
     let mut table = Vec::new();
     if !sparse {
-        budget::charge_scratch(span.saturating_mul(size_of::<Id>()));
+        // The build can still reveal an unbound value or a repeated key.
+        // Decline a table that would not fit before allocating or retrying.
+        if !budget::scratch_fits(span.saturating_mul(size_of::<Id>())) {
+            return None;
+        }
         if budget::exhausted(0) {
             return Some(Bindings::unsorted(vars, Vec::new()));
         }
@@ -2075,6 +2112,9 @@ fn project_unique_chain(
             }
         }
     }
+    if budget::keep_ordinary_plan() {
+        return None;
+    }
     #[cfg(test)]
     wcoj_tests::CHAIN_BUILD.set((table.len(), verify.len()));
     if budget::exhausted(0) {
@@ -2085,10 +2125,7 @@ fn project_unique_chain(
     } else {
         probe.est
     };
-    {
-        let _width = budget::row_width(vars.len());
-        rows.reserve(budget::cap_alloc(estimate));
-    }
+    rows.reserve(chain_capacity(estimate, vars.len()));
     #[cfg(test)]
     wcoj_tests::CHAIN_CAPACITY.set(rows.capacity());
     if !defer {
@@ -2154,7 +2191,10 @@ fn project_sparse_matches(graph: &Graph, p: &Prepared, input: &Bindings) -> Opti
     let scan = graph.store().scan_perm(&p.id_pat, perm)?;
     #[cfg(test)]
     wcoj_tests::observe_scan(p.id_pat);
-    if scan.rows.len() <= input.rows.len() || scan.rows[0][col] == NO_ID {
+    if scan.rows.len() <= input.rows.len()
+        || scan.rows[0][col] == NO_ID
+        || keep_ordinary_probe(input)
+    {
         return None;
     }
     #[cfg(test)]
@@ -2361,7 +2401,7 @@ fn project_object_matches(
         *head = i as u16;
         *len += 1;
     }
-    if prefer_indexed_probe(n, distinct) {
+    if prefer_indexed_probe(n, distinct) || keep_ordinary_probe(input) {
         return None;
     }
     // When every key spilled, probe the full-ID table directly.
@@ -2528,6 +2568,13 @@ fn try_retain_merge(left: &mut Bindings, right: &mut Bindings) -> Option<Vec<Row
         return None;
     }
 
+    // With a cap the ordinary merge can also stop when the keys run
+    // out. Retaining rows would still walk the long tail of the data.
+    let mid = data.rows.len() / 2;
+    if budget::working_set_limited() && keys.len() < mid && keys.last()?[0] < data.rows[mid][0] {
+        return None;
+    }
+
     // Verify the order before mutating anything. NO_ID sorts first
     // and requires the compatibility join.
     if keys.first()?[0] == NO_ID
@@ -2581,6 +2628,167 @@ pub(super) mod indexed_probe_tests {
         atomic::{AtomicBool, Ordering},
         Arc,
     };
+
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+    #[test]
+    fn chain_reservation_only_limits_the_working_set() {
+        use std::time::{Duration, Instant};
+
+        let estimate = (1 << 20) + 7;
+        let deadline = QueryBudget {
+            deadline: Some(Instant::now() + Duration::from_secs(60)),
+            ..Default::default()
+        };
+        let cancelled = QueryBudget::cancelled_by(Arc::new(AtomicBool::new(false)));
+        let rows = QueryBudget {
+            max_rows: Some(10),
+            ..Default::default()
+        };
+        let bytes = QueryBudget {
+            max_bytes: Some(27 * size_of::<Id>()),
+            ..Default::default()
+        };
+        for (limit, expected) in [
+            (deadline, estimate),
+            (cancelled, estimate),
+            (rows, 11),
+            (bytes, 10),
+        ] {
+            budget::with_budget(&limit, || {
+                budget::set_width(2);
+                assert_eq!(chain_capacity(estimate, 3), expected);
+                assert_eq!(budget::set_width(1), 2 * size_of::<Id>());
+            });
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn only_unique_hash_probes_request_a_retry() {
+        let probe = Bindings::unsorted(
+            vec![Variable::new("k").unwrap()],
+            vec![Row::from_slice(&[1]); PROBE_BATCH],
+        );
+        let limit = QueryBudget {
+            max_rows: Some(10),
+            ..Default::default()
+        };
+        for (keys, unique) in [([1, 1], false), ([1, 2], true), ([2, 1], true)] {
+            let build = Bindings::unsorted(
+                probe.vars.clone(),
+                keys.iter().map(|k| Row::from_slice(&[*k])).collect(),
+            );
+            budget::RESTARTS.set(0);
+            budget::with_query_budget(&limit, crate::EbvSemantics::Rec2013, true, || {
+                BATCHED_PROBE.take();
+                hash_join_with_parallelism(&build, &probe, true);
+                assert_eq!(BATCHED_PROBE.take(), unique && budget::RESTARTS.get() == 0);
+                assert!(budget::failure().is_some());
+            });
+            assert_eq!(budget::RESTARTS.take(), usize::from(unique));
+        }
+    }
+
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+    #[test]
+    fn scan_join_declines_without_requesting_a_retry() {
+        use crate::dp::JoinTree::Leaf;
+
+        // Two shared columns rule out the probes. An unbound first key also
+        // keeps the wide leaf on the ordinary scan when the join falls back.
+        let (mut dict, mut rows) =
+            Graph::parse_to_triples("<urn:s> <urn:p> <urn:o> .", "ntriples").unwrap();
+        let wide = dict.intern_iri("urn:wide");
+        let subject = rows[0][0];
+        rows.push([NO_ID, wide, rows[0][2]]);
+        for i in 0..PAR_THRESHOLD {
+            rows.push([subject, wide, dict.intern_blank(&i.to_string())]);
+        }
+        let graph = Graph::from_parts(dict, rows);
+        let patterns = wcoj_tests::bgp("SELECT * { ?s <urn:p> ?o . ?s <urn:wide> ?o }");
+        let prepared = prepare_bgp(&graph, &patterns).unwrap();
+        let cap = QueryBudget {
+            max_rows: Some(10),
+            ..Default::default()
+        };
+        budget::with_query_budget(&cap, crate::EbvSemantics::Rec2013, true, || {
+            let out = try_scan_join(&graph, &prepared, &Leaf(0), &Leaf(1), &[], None);
+            assert!(out.is_some());
+            assert!(!budget::replanned());
+        });
+    }
+
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+    #[test]
+    fn chain_asks_only_after_checking_the_table_and_build_keys() {
+        let patterns = wcoj_tests::bgp("SELECT * { ?s <urn:link> ?k . ?k <urn:p> ?v }");
+        for bound in [false, true] {
+            let (mut dict, mut rows) = Graph::parse_to_triples(
+                "<urn:s> <urn:link> <urn:k> .\n<urn:k> <urn:p> <urn:v> .",
+                "ntriples",
+            )
+            .unwrap();
+            let link = dict.intern_iri("urn:link");
+            let other = dict.intern_iri("urn:other");
+            let first = dict.intern_iri("urn:k");
+            rows.push([if bound { other } else { NO_ID }, link, other]);
+            let graph = Graph::from_parts(dict, rows);
+            if !graph.store().has_perm(sparq_core::store::Perm::Pso) {
+                return;
+            }
+            let prepared = prepare_bgp(&graph, &patterns).unwrap();
+            let bytes = (other - first + 1) as usize * size_of::<Id>();
+            for max in [bytes - 1, bytes] {
+                let limit = QueryBudget {
+                    max_bytes: Some(max),
+                    ..Default::default()
+                };
+                budget::with_query_budget(&limit, crate::EbvSemantics::Rec2013, true, || {
+                    let out = project_unique_chain(&graph, &prepared[0], &prepared[1], None);
+                    let accepted = bound && max == bytes;
+                    assert_eq!(budget::replanned(), accepted);
+                    assert_eq!(out.map(|b| b.rows.len()), accepted.then_some(1));
+                    assert!(budget::failure().is_none());
+                });
+            }
+        }
+    }
+
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+    #[test]
+    fn accepted_scan_probes_charge_the_input_even_without_matches() {
+        let data: String = (0..2 * BIND_PROBE_COST + 1)
+            .map(|i| format!("<urn:s{i}> <urn:p> <urn:o{i}> .\n"))
+            .collect();
+        let graph = Graph::load_str(&data, "nt").unwrap();
+        if !graph.store().has_perm(sparq_core::store::Perm::Pso) {
+            return;
+        }
+        let patterns = wcoj_tests::bgp("SELECT * { ?s <urn:p> ?o }");
+        let prepared = prepare_bgp(&graph, &patterns).unwrap();
+        let cap = QueryBudget {
+            max_bytes: Some(size_of::<Id>()),
+            ..Default::default()
+        };
+        for var in ["s", "o"] {
+            let input = Bindings::unsorted(
+                vec![Variable::new(var).unwrap()],
+                vec![Row::from_slice(&[Id::MAX]), Row::from_slice(&[Id::MAX - 1])],
+            );
+            budget::RESTARTS.set(0);
+            budget::with_query_budget(&cap, crate::EbvSemantics::Rec2013, true, || {
+                let out = if var == "s" {
+                    project_sparse_matches(&graph, &prepared[0], &input)
+                } else {
+                    project_object_matches(&graph, &prepared[0], &input, None)
+                };
+                let first = budget::RESTARTS.get() == 0;
+                assert_eq!(out.is_some(), first);
+                assert_eq!(budget::failure().is_some(), first);
+            });
+            assert_eq!(budget::RESTARTS.take(), 1);
+        }
+    }
 
     fn pool(threads: usize) -> rayon::ThreadPool {
         rayon::ThreadPoolBuilder::new()
@@ -4585,20 +4793,22 @@ pub(super) fn try_project_scans(
     };
     // Count both comparisons and emitted rows so long gaps and large
     // products both poll.
-    let mut steps = 0usize;
-    let mut exhausted = |n| {
+    // Keep the counter in the merge loop even when the width guard is active.
+    #[inline(always)]
+    fn exhausted(steps: &mut usize, n: usize) -> bool {
         let poll = steps.is_multiple_of(BATCH);
-        steps += 1;
+        *steps += 1;
         if !poll {
             return false;
         }
         #[cfg(test)]
         wcoj_tests::observe_merge_poll();
         budget::exhausted(n)
-    };
+    }
+    let mut steps = 0usize;
     'merge: while let (Some(a), Some(b)) = (l.first(), r.first()) {
         let stop = if batch_rows {
-            exhausted(rows.len())
+            exhausted(&mut steps, rows.len())
         } else {
             budget::exhausted(rows.len())
         };
@@ -4616,7 +4826,7 @@ pub(super) fn try_project_scans(
                 // Preserve left-major order and every pair of duplicate keys.
                 for x in &l[..nl] {
                     for y in &r[..nr] {
-                        if batch_rows && exhausted(rows.len()) {
+                        if batch_rows && exhausted(&mut steps, rows.len()) {
                             break 'merge;
                         }
                         // A key-only side contributes no payload. Otherwise

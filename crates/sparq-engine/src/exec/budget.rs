@@ -172,7 +172,7 @@ impl Drop for Guard<'_> {
     }
 }
 
-fn install(b: &QueryBudget) -> Guard<'_> {
+fn install(b: &QueryBudget, ebv_semantics: crate::EbvSemantics, restartable: bool) -> Guard<'_> {
     let cancel = b
         .cancel
         .as_ref()
@@ -197,9 +197,9 @@ fn install(b: &QueryBudget) -> Guard<'_> {
             extra_bytes: 0,
             temporal_year_range: b.temporal_year_range,
             strict_numeric_capacity: b.strict_numeric_capacity,
-            ebv_semantics: b.ebv_semantics.unwrap_or_default(),
+            ebv_semantics,
             cancel,
-            restartable: false,
+            restartable,
             replanned: false,
         })
     });
@@ -230,29 +230,34 @@ pub(crate) fn with_query_budget<T>(
 ) -> T {
     #[cfg(feature = "zk")]
     let repeatable = repeatable && !crate::zk::enabled();
-    let mut restartable = repeatable
+    let restartable = repeatable
         && (b.max_rows.is_some() || b.max_bytes.is_some())
         && !ORDINARY_PLANS.with(Cell::get);
-    loop {
-        let _scope = install(b);
-        ACTIVE.with(|a| {
-            let mut limits = a.get();
-            limits.ebv_semantics = semantics;
-            limits.restartable = restartable;
-            a.set(limits);
-        });
+    {
+        let _scope = install(b, semantics, restartable);
         let result = f();
-        let capped = matches!(
-            failure(),
-            Some(QueryFailure::Budget(BudgetExceeded::Rows | BudgetExceeded::Bytes))
-        );
-        if !capped || !replanned() {
+        if !replanned()
+            || !matches!(
+                failure(),
+                Some(QueryFailure::Budget(
+                    BudgetExceeded::Rows | BudgetExceeded::Bytes
+                ))
+            )
+        {
             return result;
         }
-        #[cfg(test)]
-        RESTARTS.with(|n| n.set(n.get() + 1));
-        restartable = false;
     }
+    retry(b, semantics, f)
+}
+
+// Keep the second execution out of the path through a successful query.
+// The first result and its budget frame have both gone out of scope.
+#[cold]
+fn retry<T>(b: &QueryBudget, semantics: crate::EbvSemantics, f: impl FnOnce() -> T) -> T {
+    #[cfg(test)]
+    RESTARTS.with(|n| n.set(n.get() + 1));
+    let _scope = install(b, semantics, false);
+    f()
 }
 
 #[cfg(test)]
@@ -294,7 +299,7 @@ pub(super) fn ebv_semantics() -> crate::EbvSemantics {
 /// callbacks, keeps each borrowed cancellation owner alive, and restores idle
 /// OFF/None after a top-level call. Aborting panics have no continuation.
 pub(crate) fn with_budget<T>(b: &QueryBudget, f: impl FnOnce() -> T) -> T {
-    let _guard = install(b);
+    let _guard = install(b, b.ebv_semantics.unwrap_or_default(), false);
     f()
 }
 
@@ -846,6 +851,9 @@ pub(in crate::exec) fn working_set_limited() -> bool {
 /// effects. Check the executed algebra once, including nested expressions.
 pub(crate) fn repeatable(b: &QueryBudget, query: &spargebra::Query) -> bool {
     use spargebra::Query;
+    if b.max_rows.is_none() && b.max_bytes.is_none() {
+        return true;
+    }
     let (Query::Select { pattern, .. }
     | Query::Ask { pattern, .. }
     | Query::Construct { pattern, .. }
@@ -883,8 +891,16 @@ pub(crate) fn repeatable_pattern(b: &QueryBudget, pattern: &spargebra::algebra::
             }
         }
     }
-    (b.max_rows.is_none() && b.max_bytes.is_none())
-        || crate::algebra_walk::all_pattern(pattern, &mut Repeatable)
+    if b.max_rows.is_none() && b.max_bytes.is_none() {
+        return true;
+    }
+    // A projection over a basic graph pattern has no calls to repeat.
+    let inner = match pattern {
+        GraphPattern::Project { inner, .. } => inner.as_ref(),
+        _ => pattern,
+    };
+    matches!(inner, GraphPattern::Bgp { .. })
+        || crate::algebra_walk::all_pattern(inner, &mut Repeatable)
 }
 
 /// Avoid opening index ranges for a plan that cannot be used.
@@ -938,7 +954,22 @@ pub(in crate::exec) fn charge_intermediate(rows: usize, width_in_ids: usize) {
     }
 }
 
-/// The same for the `bytes` of a lookup structure that the ordinary plan
+/// Check a proposed lookup table before a probe commits to using it.
+#[cfg(any(
+    test,
+    feature = "value-join",
+    all(
+        not(target_arch = "wasm32"),
+        any(not(feature = "vectorized"), feature = "parallel")
+    )
+))]
+#[inline]
+pub(super) fn scratch_fits(bytes: usize) -> bool {
+    let limits = ACTIVE.with(Cell::get);
+    bytes.saturating_add(limits.extra_bytes) <= limits.max_bytes
+}
+
+/// Charge the `bytes` of a lookup structure that the ordinary plan
 /// does not build. It holds no rows, so it only counts towards the byte cap.
 /// The bitmaps in `compose` and `next_keys` are covered by their input
 /// charge, since each uses at most one row's size per input row.
@@ -952,8 +983,7 @@ pub(in crate::exec) fn charge_intermediate(rows: usize, width_in_ids: usize) {
 ))]
 #[inline]
 pub(in crate::exec) fn charge_scratch(bytes: usize) {
-    let limits = ACTIVE.with(|a| a.get());
-    if limits.replanned && bytes.saturating_add(limits.extra_bytes) > limits.max_bytes {
+    if replanned() && !scratch_fits(bytes) {
         EXCEEDED.with(|e| {
             if e.get().is_none() {
                 e.set(Some(BudgetExceeded::Bytes));

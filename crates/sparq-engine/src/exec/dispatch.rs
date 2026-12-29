@@ -3033,7 +3033,7 @@ fn can_narrow_join(patterns: &[TriplePattern], residual: &[Expression], vars: &[
             return false;
         }
     }
-    !budget::keep_ordinary_plan()
+    !budget::ordinary_plan_required()
 }
 
 /// Evaluates a flattened conjunctive group (triple `patterns` + group `filters`).

@@ -315,7 +315,6 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
     if !MIXED
         && matches!(output, BgpOutput::PlainSelect(_))
         && prepared.iter().any(|p| p.est >= YANNAKAKIS_MIN_REL)
-        && !budget::keep_ordinary_plan()
     {
         return eval_bgp_yannakakis(graph, patterns, pat_filters).map(Some);
     }

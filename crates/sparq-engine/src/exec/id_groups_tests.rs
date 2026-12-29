@@ -347,7 +347,7 @@ fn reading_rows_reaches_the_deadline_check() {
     let run = || try_group_rows(&graph, &mut LocalVocab::for_dataset(&graph), &b, &vars, &aggs);
     assert_eq!(run().unwrap().unwrap().len(), 1);
     let cancelled = crate::QueryBudget::cancelled_by(std::sync::Arc::new(true.into()));
-    budget::with_query_budget(&cancelled, Default::default(), || {
+    budget::with_query_budget(&cancelled, Default::default(), true, || {
         assert!(run().unwrap_err().contains("cancelled"));
     });
 }

@@ -801,6 +801,48 @@ fn grouped_scan_charges_members_and_keeps_streaming_folds() {
 }
 
 #[test]
+fn limited_exists_and_integer_order_keep_the_input_boundary() {
+    use super::{exists_join::BATCHED, order_keys::READS};
+    use crate::BudgetExceeded;
+
+    let g = numbers(512, 0);
+    for suffix in ["", "LIMIT 17"] {
+        let q = prepare(&format!(
+            "SELECT ?x {{ :l :p ?x FILTER EXISTS {{ :l :p ?x }} }} ORDER BY DESC(?x) {suffix}"
+        ));
+        let ordered = |limit: &QueryBudget| {
+            crate::query_prepared_with_budget_detailed(&g, &q, limit).map(|r| r.rows)
+        };
+        BATCHED.set(0);
+        let expected = ordered(&QueryBudget::unlimited()).unwrap();
+        assert_eq!(expected.len(), if suffix.is_empty() { 512 } else { 17 });
+        assert!(BATCHED.take() > 0);
+        for (cap, count, cause) in [
+            (Cap::Rows, 512, BudgetExceeded::Rows),
+            (
+                Cap::Bytes,
+                512 * size_of::<super::Id>(),
+                BudgetExceeded::Bytes,
+            ),
+        ] {
+            let limit = capped(cap, count);
+            assert_eq!(
+                crate::with_ordinary_plans(|| ordered(&limit)).unwrap(),
+                expected
+            );
+            READS.set(0);
+            assert_eq!(ordered(&limit).unwrap(), expected);
+            assert!(READS.take() >= 512);
+            assert_eq!(BATCHED.take(), 0);
+            assert_eq!(
+                ordered(&capped(cap, count - 1)),
+                Err(QueryFailure::Budget(cause))
+            );
+        }
+    }
+}
+
+#[test]
 fn declined_plans_do_not_retry() {
     use super::bind_join_run_grouping::RANGE_CHECKED;
     let check = |g: &Graph, text: &str, rows, bytes| {
@@ -847,9 +889,25 @@ fn declined_plans_do_not_retry() {
         8,
     );
 
+    let projected = "SELECT ?x { ?s :p ?x ; :q ?y ; :p ?z FILTER(?x > 0) }";
     crate::with_dp_planner_budget(1, || {
         check(&g, "SELECT * { ?s :p ?x ; :q ?y ; :p ?z }", 6, 48);
+        check(&g, projected, 6, 48);
     });
+}
+
+#[test]
+fn projected_join_can_retry_after_enumeration() {
+    // Different leading subjects keep the ordered leaf merge from
+    // requesting a retry of its own. The first scan exceeds either cap.
+    let g = load(":a :p 1,2,3,4 ; :q 3,4,5,6 .".to_owned());
+    let q = prepare("SELECT ?x { ?a :p ?x . ?b :q ?x . ?c :p ?x . ?d :q ?x FILTER(?x > 0) }");
+    for limit in [capped(Cap::Rows, 1), capped(Cap::Bytes, 8)] {
+        let expected = ordinary(&g, &q, &limit);
+        assert!(expected.is_err());
+        assert_eq!(run(&g, &q, &limit), expected);
+        assert_eq!(RESTARTS.take(), 1);
+    }
 }
 
 #[test]

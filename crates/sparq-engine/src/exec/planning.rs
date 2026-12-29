@@ -498,8 +498,8 @@ pub(super) fn eval_bgp_dp(
         BgpOutput::General(_) => None,
     };
     let (tree, single_key, access) = plan_bgp_dp(graph, prepared, cfg, plain_select)?;
-    // A plain SELECT that exhausts the enumeration budget keeps the greedy plan.
-    if plain_select.is_some() && budget::keep_ordinary_plan() {
+    // A declined enumeration leaves both forms of SELECT on the greedy plan.
+    if !matches!(output, BgpOutput::General(None)) && budget::keep_ordinary_plan() {
         return None;
     }
     let result = if let DpAccess::Indexed(cost) = access {
