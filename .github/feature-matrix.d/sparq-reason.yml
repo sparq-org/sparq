@@ -101,3 +101,10 @@
   crate: "sparq-reason"
   features: "quoted-triples"
   test: true
+
+# #3041: the N3 parser generated from grammar/n3.shuttle. The leg compares it with the
+# hand-written parser on random documents (tests/n3_shuttle.rs).
+- name: "sparq-reason (n3-shuttle)"
+  crate: "sparq-reason"
+  features: "n3-shuttle"
+  test: true

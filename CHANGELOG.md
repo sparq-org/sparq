@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **sparq-reason:** the opt-in feature `n3-shuttle` adds a second N3 parser,
+  `n3::generated`, generated from a grammar. Tests compare it with the hand-written parser,
+  which stays in use everywhere. (#3041)
 - **OWL 2 EL, QL and RL membership** on the full structural model in `sparq-reason-dl`.
   `owl2dl::check_profiles` combines the OWL 2 DL report with the profile grammars and
   EL property chain restrictions. It reports violations with source triple indices,

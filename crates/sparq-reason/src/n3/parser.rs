@@ -45,6 +45,8 @@ pub const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 pub const XSD_DECIMAL: &str = "http://www.w3.org/2001/XMLSchema#decimal";
 pub const XSD_DOUBLE: &str = "http://www.w3.org/2001/XMLSchema#double";
 pub const XSD_BOOLEAN: &str = "http://www.w3.org/2001/XMLSchema#boolean";
+pub(super) const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
+pub(super) const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
 
 /// A parsed N3 document: ground/rule statements separated by the caller.
 pub struct Parsed {
@@ -194,11 +196,11 @@ fn parse_charged(
             // The document's own quantifier scope is a formula's: charged like one, and
             // given back once the parse is done.
             p.charge(frame)?;
-            p.quants.push(Default::default());
+            p.open_scope();
         }
         let parsed = parse_document(&mut p, base, extra, replace_facts);
         if quoted {
-            p.quants.pop();
+            p.close_scope();
             p.release(frame);
         }
         parsed
@@ -217,7 +219,18 @@ fn parse_document(
     extra: impl IntoIterator<Item = [Term; 3]>,
     replace_facts: bool,
 ) -> Result<Parsed, String> {
-    let mut facts = p.document()?;
+    let facts = p.document()?;
+    classify(p, base, facts, extra, replace_facts)
+}
+
+/// The document's statements `facts` split into facts, forward rules and backward rules.
+pub(super) fn classify(
+    p: &mut Parser<'_>,
+    base: &str,
+    mut facts: Vec<[Term; 3]>,
+    extra: impl IntoIterator<Item = [Term; 3]>,
+    replace_facts: bool,
+) -> Result<Parsed, String> {
     // The document's own statements come first; with `replace_facts`, those left facts
     // once the rules are taken out are dropped.
     let own = if replace_facts { facts.len() } else { 0 };
@@ -494,12 +507,12 @@ fn rewrite_term(t: &mut Term, into_formulae: bool, f: &impl Fn(&mut Term)) {
     }
 }
 
-struct Parser<'a> {
+pub(super) struct Parser<'a> {
     // Keep the validated text for slicing spans and the byte view for scanning.
     source: &'a str,
     s: &'a [u8],
     i: usize,
-    base: String,
+    pub(super) base: String,
     // Prefix names are unescaped spans of the source. Resolve the first
     // directly and use the table only for additional declarations.
     first_prefix: Option<(&'a str, String)>,
@@ -542,7 +555,7 @@ enum Shared {
 }
 
 impl<'a> Parser<'a> {
-    fn new(src: &'a str) -> Parser<'a> {
+    pub(super) fn new(src: &'a str) -> Parser<'a> {
         Parser {
             source: src,
             s: src.as_bytes(),
@@ -659,7 +672,7 @@ impl<'a> Parser<'a> {
 
     /// `iri` resolved against the base, charged: its bound before it is resolved, settled
     /// to its length after.
-    fn resolved(&mut self, iri: &str) -> Result<String, String> {
+    pub(super) fn resolved(&mut self, iri: &str) -> Result<String, String> {
         let bound = if self.base.is_empty() || has_scheme(iri) {
             iri.len()
         } else {
@@ -796,29 +809,35 @@ impl<'a> Parser<'a> {
                 Some(b'<') => self.read_iriref()?,
                 _ => self.read_prefixed_name()?,
             };
-            // A universal is keyed by its FULL IRI under an unforgeable prefix (GH #5391):
-            // two `@forAll` IRIs sharing a local name stay two variables, and no source
-            // quickvar can spell it (a `.` cannot occur in a VARNAME), so none can collide
-            // with or capture it. A formula-level one is named per mention ([`Self::quantified`]).
-            let term = if universal && self.quants.len() > 1 {
-                let name = self.new_string(&[FORMULA_UNIVERSAL])?;
-                self.node(Term::Var(name))?
-            } else if universal {
-                let name = self.new_string(&[UNIVERSAL_VAR, &iri])?;
-                self.node(Term::Var(name))?
-            } else {
-                let local = iri.rsplit(['#', '/']).next().unwrap_or(&iri);
-                let name = self.new_string(&["__ex_", local])?;
-                self.node(Term::Blank(name))?
-            };
-            self.charge(std::mem::size_of::<(String, Term)>())?; // the map entry
-            self.quants.last_mut().expect("scope stack").insert(iri, term);
+            self.quantify(universal, iri)?;
             self.ws();
             if !self.eat(b',') {
                 break;
             }
         }
         self.eat_dot();
+        Ok(())
+    }
+
+    /// Declare `iri` universal or existential in the innermost open scope.
+    pub(super) fn quantify(&mut self, universal: bool, iri: String) -> Result<(), String> {
+        // A universal is keyed by its FULL IRI under an unforgeable prefix (GH #5391):
+        // two `@forAll` IRIs sharing a local name stay two variables, and no source
+        // quickvar can spell it (a `.` cannot occur in a VARNAME), so none can collide
+        // with or capture it. A formula-level one is named per mention ([`Self::quantified`]).
+        let term = if universal && self.quants.len() > 1 {
+            let name = self.new_string(&[FORMULA_UNIVERSAL])?;
+            self.node(Term::Var(name))?
+        } else if universal {
+            let name = self.new_string(&[UNIVERSAL_VAR, &iri])?;
+            self.node(Term::Var(name))?
+        } else {
+            let local = iri.rsplit(['#', '/']).next().unwrap_or(&iri);
+            let name = self.new_string(&["__ex_", local])?;
+            self.node(Term::Blank(name))?
+        };
+        self.charge(std::mem::size_of::<(String, Term)>())?; // the map entry
+        self.quants.last_mut().expect("scope stack").insert(iri, term);
         Ok(())
     }
 
@@ -845,7 +864,7 @@ impl<'a> Parser<'a> {
 
     /// The term the IRI `iri` (charged) reads as: its quantified stand-in, the empty list
     /// for `rdf:nil`, or the IRI.
-    fn iri_term(&mut self, iri: String) -> Result<Term, String> {
+    pub(super) fn iri_term(&mut self, iri: String) -> Result<Term, String> {
         if let Some(q) = self.quantified(&iri)? {
             self.release(iri.len());
             return Ok(q);
@@ -1244,7 +1263,7 @@ impl<'a> Parser<'a> {
         Ok(base)
     }
 
-    fn fresh_pathvar(&mut self) -> Result<Term, String> {
+    pub(super) fn fresh_pathvar(&mut self) -> Result<Term, String> {
         // Path steps mint EXISTENTIALS (cwm prints them as bnodes); inside a
         // rule premise the blank→variable rewrite turns them into join vars.
         self.pathvar += 1;
@@ -1291,8 +1310,8 @@ impl<'a> Parser<'a> {
                 };
                 if self.peek() == Some(b'@') && !["a", "is", "has", "of", "true", "false"].into_iter().any(verb) {
                     // `?D@de` (euler-era language cast on a variable): ignore.
-                    self.i += 1;
-                    self.scan_name();
+                    let tag = self.language_tag()?;
+                    self.release(tag.len());
                 }
                 self.node(Term::Var(v))
             }
@@ -1534,21 +1553,7 @@ impl<'a> Parser<'a> {
             None => return Err(format!("bad token '{tok}' at {start}")),
         };
         let Some(mut ns) = self.namespace(pfx) else {
-            if self.strict {
-                return Err(format!("unknown prefix '{pfx}:'"));
-            }
-            // cwm resolves the well-known SWAP/RDF prefixes without declaration.
-            if let Some(ns) = well_known_prefix(pfx) {
-                return self.new_string(&[ns, local]);
-            }
-            if !pfx.is_empty() {
-                return Err(format!("unknown prefix '{pfx}:'"));
-            }
-            // An undeclared default prefix reads as @prefix : <#>.
-            let ns = self.resolved("#")?;
-            let out = self.new_string(&[&ns, local]);
-            self.release(ns.len());
-            return out;
+            return self.undeclared_name(pfx, local);
         };
         // Only a charged parse needs to reborrow the namespace after mutating the parser.
         if self.left.is_some() {
@@ -1556,6 +1561,43 @@ impl<'a> Parser<'a> {
             ns = self.namespace(pfx).expect("declared prefix");
         }
         Ok(expand_name(ns, local))
+    }
+
+    /// Expand a prefixed name whose prefix the document has not declared.
+    pub(super) fn undeclared_name(&mut self, pfx: &str, local: &str) -> Result<String, String> {
+        if self.strict {
+            return Err(format!("unknown prefix '{pfx}:'"));
+        }
+        // cwm resolves the well-known SWAP/RDF prefixes without declaration.
+        if let Some(ns) = well_known_prefix(pfx) {
+            return self.new_string(&[ns, local]);
+        }
+        if !pfx.is_empty() {
+            return Err(format!("unknown prefix '{pfx}:'"));
+        }
+        // An undeclared default prefix reads as @prefix : <#>.
+        let ns = self.resolved("#")?;
+        let out = self.new_string(&[&ns, local]);
+        self.release(ns.len());
+        out
+    }
+
+    /// LANGTAG: `@[a-zA-Z]+('-'[a-zA-Z0-9]+)*`. The canonical form is lowercase.
+    fn language_tag(&mut self) -> Result<String, String> {
+        self.i += 1;
+        let mut lang = self.read_name()?;
+        let valid = !lang.is_empty()
+            && lang.split('-').enumerate().all(|(k, part)| {
+                !part.is_empty()
+                    && part.bytes().all(|c| {
+                        c.is_ascii_alphabetic() || (k > 0 && c.is_ascii_digit())
+                    })
+            });
+        if !valid {
+            return Err(format!("invalid language tag '@{lang}'"));
+        }
+        lang.make_ascii_lowercase();
+        Ok(lang)
     }
 
     /// Skip a name.
@@ -1673,24 +1715,11 @@ impl<'a> Parser<'a> {
             let dt = self.read_iri_or_prefixed()?;
             self.node(Term::Lit(val, dt, None))
         } else if self.peek() == Some(b'@') {
-            self.i += 1;
-            let mut lang = self.read_name()?;
-            // LANGTAG: [a-zA-Z]+('-'[a-zA-Z0-9]+)*; canonical form is lowercase.
-            let valid = !lang.is_empty()
-                && lang.split('-').enumerate().all(|(k, part)| {
-                    !part.is_empty()
-                        && part.bytes().all(|c| {
-                            c.is_ascii_alphabetic() || (k > 0 && c.is_ascii_digit())
-                        })
-                });
-            if !valid {
-                return Err(format!("invalid language tag '@{lang}'"));
-            }
-            lang.make_ascii_lowercase();
-            let dt = self.new_string(&["http://www.w3.org/1999/02/22-rdf-syntax-ns#langString"])?;
+            let lang = self.language_tag()?;
+            let dt = self.new_string(&[RDF_LANG_STRING])?;
             self.node(Term::Lit(val, dt, Some(lang)))
         } else {
-            let dt = self.new_string(&["http://www.w3.org/2001/XMLSchema#string"])?;
+            let dt = self.new_string(&[XSD_STRING])?;
             self.node(Term::Lit(val, dt, None))
         }
     }
@@ -1754,7 +1783,7 @@ impl<'a> Parser<'a> {
         self.node(Term::Lit(txt, dt, None))
     }
 
-    fn enter(&mut self) -> Result<(), String> {
+    pub(super) fn enter(&mut self) -> Result<(), String> {
         self.depth += 1;
         if let Err(e) = super::bounded::enter_nesting(self.depth) {
             let message = e.message().to_string();
@@ -1769,7 +1798,7 @@ impl<'a> Parser<'a> {
         self.eat(b'{');
         // formula-local quantifier scope (released when the formula closes)
         self.charge(std::mem::size_of::<std::collections::HashMap<String, Term>>())?;
-        self.quants.push(Default::default());
+        self.open_scope();
         let mut triples = Vec::new();
         loop {
             self.ws();
@@ -1789,9 +1818,9 @@ impl<'a> Parser<'a> {
                 self.statement(&mut triples)?;
             }
         }
-        self.quants.pop();
+        self.close_scope();
         self.release(std::mem::size_of::<std::collections::HashMap<String, Term>>());
-        self.depth -= 1;
+        self.leave();
         if triples.is_empty() {
             // `{}` IS the literal true (N3 CG: the empty graph holds vacuously).
             return self.fixed_lit("true", XSD_BOOLEAN);
@@ -1826,7 +1855,7 @@ impl<'a> Parser<'a> {
             return Err(format!("expected '>>' closing a quoted triple at byte {}", self.i));
         }
         self.i += 2;
-        self.depth -= 1;
+        self.leave();
         self.charge(super::bounded::TERM_NODE_BYTES)?;
         Ok(Term::Triple(Box::new([s, p, o])))
     }
@@ -1845,7 +1874,7 @@ impl<'a> Parser<'a> {
             }
             items.push(self.term(out)?);
         }
-        self.depth -= 1;
+        self.leave();
         // A collection is a FIRST-CLASS list term (N3 semantics); `()` = rdf:nil
         // = the empty list.
         self.node(Term::List(items))
@@ -1877,11 +1906,26 @@ impl<'a> Parser<'a> {
             let named = &out[i][j];
             self.copy(named)?
         };
-        self.depth -= 1;
+        self.leave();
         Ok(node)
     }
 
-    fn fresh_bnode(&mut self) -> Result<Term, String> {
+    /// A nested construct closes.
+    pub(super) fn leave(&mut self) {
+        self.depth -= 1;
+    }
+
+    /// A formula opens its quantifier scope.
+    pub(super) fn open_scope(&mut self) {
+        self.quants.push(Default::default());
+    }
+
+    /// A formula closes its quantifier scope.
+    pub(super) fn close_scope(&mut self) {
+        self.quants.pop();
+    }
+
+    pub(super) fn fresh_bnode(&mut self) -> Result<Term, String> {
         self.bnode += 1;
         self.numbered_blank("_b", self.bnode)
     }
@@ -1942,7 +1986,7 @@ fn iri_or_nil(iri: String) -> Term {
     }
 }
 
-fn expand_name(ns: &str, local: &str) -> String {
+pub(super) fn expand_name(ns: &str, local: &str) -> String {
     let mut out = String::with_capacity(ns.len().saturating_add(local.len()));
     out.push_str(ns);
     out.push_str(local);

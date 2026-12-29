@@ -54,7 +54,7 @@ let g = Graph::from_parts(dict, triples);
   Quantified implications match only asserted rules, including those with an empty premise.
   Use `reason_n3_terms` for universal facts, `reason_n3_query` for projections and
   `reason_n3_pass_all` for closure plus rules. See the [inference guide](../../skills/inference/SKILL.md)
-  for containment, proof trees and `ClosureLimits`.
+  for containment, proof trees and `ClosureLimits`. `n3-shuttle` adds a generated second parser.
 - **[RIF-Core](https://www.w3.org/TR/rif-core/)** (opt-in `rif-core`) — `rif::Document::closure`
   validates range restriction and runs Horn rules on the shared id-level rules kernel.
   Body equality resolves by substitution and numeric value comparison. Builtins use

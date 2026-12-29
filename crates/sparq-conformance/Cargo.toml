@@ -79,6 +79,11 @@ native-ttl-suite = ["sparq-core/native-ttl"]
 # floor. Pure-Rust, no new third-party deps.
 d-entail = ["sparq-reason/d-entail"]
 
+# #3041: compare the generated N3 parser with the hand-written one on the files of the N3
+# suites (`tests/n3_shuttle_suite.rs`). Without the feature the test only says that it is
+# skipped.
+n3-shuttle = ["sparq-reason/n3-shuttle"]
+
 # sq-rh4gu (epic sq-pbz04) — the RIF-Core EXPRESSIVITY ratchet (the
 # crate-local `tests/rif_core_suite.rs` runner). OPT-IN and OFF by default so the
 # default `cargo test -p sparq-conformance` and the `--workspace` shards neither

@@ -96,6 +96,8 @@ pub fn reason_n3_proof(dict: &mut Dict, src: &str)
     -> Result<(Vec<[Id;3]>, Vec<ProofStep>), String>;          // EYE --proof analogue; each step also carries conclusion_key / premise_keys (N3 statement_keys, taken before list expansion + interning)
 pub fn reason_n3_proof_run(dict: &mut Dict, src: &str) -> Result<N3ProofRun, String>; // { closure, closure_keys (every fact, asserted too), steps } — for explain::n3_proof_tree
 pub fn reason_n3_terms(src: &str, base: Option<&str>) -> Result<N3Closure, String>; // term-level, no Dict
+#[cfg(feature = "n3-shuttle")] // a second parser, generated from grammar/n3.shuttle, to check n3::parser
+pub fn n3::generated::parse_with_base(src: &str, base: &str) -> Result<n3::parser::Parsed, String>; // no @keywords
 // N3Closure { facts, derived, n_rules, n_backward_rules, warnings: Vec<String> } — `warnings`
 // carries the stratification diagnostic of an opted-in negation cycle (see below).
 // Every N3 entry point STRATIFIES store-scoped negation automatically (GH #6201): a rule whose
