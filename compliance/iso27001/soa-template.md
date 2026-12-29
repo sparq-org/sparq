@@ -162,7 +162,7 @@ gap (see [`gap-register.md`](./gap-register.md)).
 | A.8.13 | Information backup | N/A(op) | Backup of operator data is operator-owned | `<FILL-IN>` | `<FILL-IN>` | `<FILL-IN>` | `<FILL-IN>` |
 | A.8.14 | Redundancy of information processing facilities | N/A(op) | Availability/redundancy of a running deployment is operator-owned | `<FILL-IN>` | `<FILL-IN>` | `<FILL-IN>` | `<FILL-IN>` |
 | A.8.15 | Logging | AUDIT-READY | Logging present + hygiene standard (`CONTRIBUTING.md`); structured-log/retention policy of a deployment is operator-owned | `<FILL-IN>` | `<FILL-IN>` | `<FILL-IN>` | `<FILL-IN>` |
-| A.8.16 | Monitoring activities | IMPL(repo) / N/A(op) | Repo-side CI monitors every push + Scorecard + daily watchdog; runtime monitoring of a deployment is operator-owned | `<FILL-IN>` | `<FILL-IN>` | `<FILL-IN>` | `<FILL-IN>` |
+| A.8.16 | Monitoring activities | IMPL(repo) / N/A(op) | Repo-side CI monitors every change + Scorecard + daily watchdog; runtime monitoring of a deployment is operator-owned | `<FILL-IN>` | `<FILL-IN>` | `<FILL-IN>` | `<FILL-IN>` |
 | A.8.17 | Clock synchronization | N/A(op) | Operator infrastructure control | `<FILL-IN>` | `<FILL-IN>` | `<FILL-IN>` | `<FILL-IN>` |
 | A.8.18 | Use of privileged utility programs | IMPL | Distroless `nonroot` image — no shell / no package manager / no privileged utilities (`Dockerfile`) | `<FILL-IN>` | `<FILL-IN>` | `<FILL-IN>` | `<FILL-IN>` |
 | A.8.19 | Installation of software on operational systems | IMPL | Reproducible pinned build (base digest, `Cargo.lock`, SHA-pinned actions, SLSA-attested); CIS-Docker hardening (`compliance/cis/`) | `<FILL-IN>` | `<FILL-IN>` | `<FILL-IN>` | `<FILL-IN>` |

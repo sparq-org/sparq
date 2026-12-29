@@ -86,10 +86,10 @@
 #
 # AUTO-RATCHET-DOWN (the floor only tightens by itself) — see bench.yml "Auto-ratchet" step
 # -----------------------------------------------------------------------------------------
-# On push to main (only), AFTER the gate passes, the workflow runs `perf-gate.py --update-baseline`
+# On main (only), AFTER the gate passes, the workflow runs `perf-gate.py --update-baseline`
 # which lowers any floor a genuine improvement beat, writes bench/perf-baseline.json, and — if it
-# changed — commits it back to main with [skip ci] in the message (anti-loop: the bench workflow
-# ignores pushes that only touch this path / carry [skip ci], so the commit can't re-trigger itself).
+# changed — commits it back to main with [skip ci] in the message (anti-loop: ci/post-merge.toml
+# leaves this path out of the bench suite's paths, so the commit can't start the bench again).
 #
 # RAISE a floor (deliberate regression — e.g. a wasm bump from a new feature) — EXPLICIT ONLY
 # -------------------------------------------------------------------------------------------
