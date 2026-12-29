@@ -157,6 +157,7 @@ _FULL_TIER: list[tuple[str, str]] = [
     ("crates/sparq-e2ee-sync/**", "the encrypted sync client: keys, stored bytes and its broker link"),
     ("crates/sparq-crdt/**", "the replication journal and the decoder of peers' envelopes"),
     ("crates/sparq-policy/**", "the policy engine"),
+    ("crates/sparq-policy-wasm/**", "the policy engine as a browser module"),
     ("crates/sparq-trust/**", "the trust graph that admits principals"),
     ("crates/sparq-wac-oracle/**", "the Web Access Control decision oracle"),
     ("crates/sparq-control-name/**",

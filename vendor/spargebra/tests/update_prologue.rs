@@ -53,10 +53,12 @@ fn trailing_base_is_resolved_once() {
 #[test]
 fn trailing_bases_cost_the_same_as_leading_bases() {
     let bases = "BASE <a/>\n".repeat(3_000);
-    assert_eq!(
-        parse(&format!("BASE <http://h/> CLEAR ALL ; {bases}")),
-        parse(&format!("BASE <http://h/> {bases} CLEAR ALL")),
-    );
+    let trailing = parse(&format!("BASE <http://h/> CLEAR ALL ; {bases}"));
+    let leading = parse(&format!("BASE <http://h/> {bases} CLEAR ALL"));
+    assert_eq!(trailing.base_iri, leading.base_iri);
+    assert_eq!(trailing.operations, leading.operations);
+    assert_eq!(trailing.base_of(0).unwrap().as_str(), "http://h/");
+    assert!(leading.operation_bases.is_empty());
 }
 
 #[test]
@@ -142,5 +144,55 @@ fn graph_copies_are_told_from_written_inserts() {
         let parsed = parse(update);
         assert_eq!(count(&parsed), copies, "{update}");
         assert_eq!(count(&parse(&parsed.to_string())), copies, "{update}");
+    }
+}
+
+#[test]
+fn empty_templates_print_as_insert() {
+    for input in ["INSERT {} WHERE { ?s ?p ?o }", "DELETE WHERE {}"] {
+        let update = parse(input);
+        let printed = update.to_string();
+        assert!(printed.starts_with("INSERT { }"), "{printed}");
+        assert_eq!(parse(&printed), update);
+    }
+}
+
+#[test]
+fn operation_bases_round_trip() {
+    use rand::{Rng, SeedableRng};
+    use std::fmt::Write;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+    for _ in 0..100 {
+        let mut input = String::from("CLEAR DEFAULT ; ");
+        let mut expected = vec![None];
+        for i in 0..rng.random_range(2..10) {
+            let base = format!("http://e/{i}/");
+            write!(input, "BASE <{base}> PREFIX x: <ns/> ").unwrap();
+            let (op, count) = match rng.random_range(0..6) {
+                0 => ("ADD x:g TO DEFAULT", 1),
+                1 => ("COPY DEFAULT TO x:g", 2),
+                2 => ("MOVE x:g TO <h>", 3),
+                3 => ("INSERT {} WHERE { ?s x:p ?o }", 1),
+                4 => ("DELETE WHERE {}", 1),
+                _ => ("INSERT { <s> x:p ?i } WHERE { BIND(IRI('o') AS ?i) }", 1),
+            };
+            input.push_str(op);
+            input.push_str(" ; CLEAR GRAPH x:g ; ");
+            expected.extend(std::iter::repeat_n(Some(base), count + 1));
+        }
+        let parsed = parse(&input);
+        let printed = parsed.to_string();
+        assert_eq!(
+            printed.matches("BASE <").count(),
+            input.matches("BASE <").count()
+        );
+        assert_eq!(parse(&printed), parsed);
+        assert_eq!(expected.len(), parsed.operations.len());
+        for (index, base) in expected.iter().enumerate() {
+            assert_eq!(
+                parsed.base_of(index).map(oxiri::Iri::as_str),
+                base.as_deref()
+            );
+        }
     }
 }
