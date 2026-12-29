@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 from ci_exact_evaluator_paths import relevant_path
-from release_prepare import Plan, git, prepare, semver
+from release_prepare import NoChanges, Plan, git, prepare, semver
 
 from lib.release_files import DELTA, PIN, checked_pin
 
@@ -57,8 +57,8 @@ def refresh_input(path: str) -> bool:
     """Changes on main that invalidate a prepared version even without a release commit."""
     p = PurePosixPath(path)
     return (
-        relevant_path(path)
-        or path in ALLOWED_FILES
+        (relevant_path(path) and p.suffix.lower() != ".md")
+        or path in {"CHANGELOG.md", DELTA, PIN}
         or p.name in ALLOWED_NAMES
         or p.name.endswith(".lock")
         or p.name in {"npm-shrinkwrap.json", "pnpm-lock.yaml", "release-plz.toml", "Nargo.toml"}
@@ -70,6 +70,17 @@ def refresh_input(path: str) -> bool:
             "scripts/lib/release_cargo.py",
         }
     )
+
+
+def ancestor(repo, older, newer):
+    if not SHA.fullmatch(older) or not SHA.fullmatch(newer):
+        return False
+    status = subprocess.run(
+        ["git", "-C", str(repo), "merge-base", "--is-ancestor", older, newer], check=False
+    )
+    if status.returncode not in (0, 1):
+        status.check_returncode()
+    return status.returncode == 0
 
 
 def title(version):
@@ -96,7 +107,7 @@ class Generation:
         )
 
     def artifact(self, tree):
-        return f"release-patch-{self.attempt}-{self.stamp}-{self.previous or 'none'}-{tree}"
+        return f"release-patch-{self.attempt}-{self.stamp}-{self.base}-{self.previous or 'none'}-{tree}"
 
 
 def generation(repo: Path, head: str) -> Generation:
@@ -170,6 +181,55 @@ def verify_tree(repo: Path, plan: Plan, tree: str):
         blob = subprocess.check_output(["git", "-C", str(repo), "cat-file", "blob", actual[name]])
         if blob != data:
             raise Foreign(f"{name}: branch differs from regenerated release")
+
+
+def current(repo: Path, head: str, original: Plan, main: str, latest: Plan | None = None) -> bool:
+    """Can this verified single commit land unchanged on main?
+
+    Used identically for the commit about to be pushed and for an open PR.
+    A clean merge alone would miss a changed dependency or changelog input.
+    """
+    if original.base == main:
+        return True
+    if not ancestor(repo, original.base, main):
+        return False
+    paths = git(repo, "diff", "--no-renames", "--name-only", "-z", original.base, main, "--")
+    if any(refresh_input(path) for path in paths.split("\0") if path):
+        return False
+    try:
+        if latest is None or latest.day != original.day or latest.version != original.version:
+            latest = prepare(repo, main, original.version, original.day)
+    except NoChanges:
+        return False
+    if (
+        latest.current != original.current
+        or latest.tag != original.tag
+        or latest.changes != original.changes
+        or not latest.fingerprints
+        or not all(latest.fingerprints.values())
+        or latest.fingerprints != original.fingerprints
+    ):
+        return False
+
+    # Compare the entire predicted squash delta to regeneration on newer main,
+    # including modes, and retain the exact artifact-bound guest pin.
+    result = subprocess.run(
+        ["git", "-C", str(repo), "merge-tree", "--write-tree", main, head],
+        stdout=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if result.returncode == 1:  # merge conflict
+        return False
+    result.check_returncode()
+    tree = result.stdout.strip()
+    if not SHA.fullmatch(tree):
+        raise ValueError("cannot identify prospective merge tree")
+    try:
+        verify_tree(repo, latest, tree)
+    except Foreign:
+        return False
+    return git(repo, "rev-parse", f"{tree}:{PIN}") == git(repo, "rev-parse", f"{head}:{PIN}")
 
 
 def apply_patch(repo: Path, plan: Plan, patch: Path) -> str:
