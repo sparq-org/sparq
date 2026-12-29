@@ -1414,6 +1414,8 @@ where
         AclCache::with_max_entry_ttl(acl_cache_capacity, jwks_cache_ttl.as_secs() as i64)
     };
     ldp.set_acl_cache(acl_cache);
+    #[cfg(feature = "sparql-endpoint")]
+    ldp.set_sparql_limits(sparq_lws_core::SparqlLimits::default().with_env()?)?;
 
     // Identity-host serving (when configured) rides the same AppState — the gate is mounted by the
     // router assembly; the namespace refusal is mounted regardless.

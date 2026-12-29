@@ -132,6 +132,13 @@ const SD_INPUT_FORMATS: &[&str] = &[
     "http://www.w3.org/ns/formats/RDF_XML",
 ];
 
+/// JSON-LD, which a build with the `jsonld` feature both returns and parses.
+const SD_JSON_LD: &[&str] = if cfg!(feature = "jsonld") {
+    &["http://www.w3.org/ns/formats/JSON-LD"]
+} else {
+    &[]
+};
+
 /// A negotiated descriptor response: the serialised body plus its `Content-Type`.
 pub struct Descriptor {
     pub content_type: &'static str,
@@ -428,10 +435,10 @@ fn sd_ntriples(
     }
 
     // ---- Result formats the server can RETURN, and input RDF formats it can PARSE.
-    for f in SD_RESULT_FORMATS {
+    for f in SD_RESULT_FORMATS.iter().chain(SD_JSON_LD) {
         let _ = writeln!(out, "{svc} <{}> {} .", sd("resultFormat"), iri(f));
     }
-    for f in SD_INPUT_FORMATS {
+    for f in SD_INPUT_FORMATS.iter().chain(SD_JSON_LD) {
         let _ = writeln!(out, "{svc} <{}> {} .", sd("inputFormat"), iri(f));
     }
 
