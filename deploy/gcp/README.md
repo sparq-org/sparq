@@ -19,6 +19,9 @@ Two service specs:
 | `sparq-server.yaml` | `ghcr.io/sparq-org/sparq-server` | 3030 | `GET /health` | Available |
 | `sparq-lws.yaml` | `ghcr.io/sparq-org/sparq-lws-core` | 3000 | `GET /livez` + `GET /readyz` | Activates once sq-lmz40 ships |
 
+For an attested-key evaluation of the LWS server on a Confidential VM (not yet run), see
+[`confidential-space/`](./confidential-space/README.md).
+
 ---
 
 ## Secure-defaults notice (R1/R2/R4/R9)

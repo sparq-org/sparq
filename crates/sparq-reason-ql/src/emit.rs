@@ -31,7 +31,7 @@ use crate::cq::{ConjunctiveQuery, CqError, ValuesBlock};
 use crate::dllite::rdf_type_iri;
 use crate::perfectref::{Atom, Cq, Term};
 use crate::dllite::Role;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use spargebra::algebra::GraphPattern;
 use spargebra::term::{GroundTerm, Literal, NamedNode, NamedNodePattern, TermPattern, TriplePattern, Variable};
 
@@ -319,11 +319,26 @@ fn cq_to_bgp(cq: &Cq) -> GraphPattern {
     let rdf_type = NamedNodePattern::NamedNode(rdf_type_iri());
     let mut fresh_ids: FxHashMap<u32, u32> = FxHashMap::default();
     let mut next_fresh = 0u32;
+    // The query can have a variable with such a name itself.
+    let mut taken: FxHashSet<String> = cq.answer.iter().cloned().collect();
+    for atom in &cq.atoms {
+        let terms = match atom {
+            Atom::Class { arg, .. } => [arg, arg],
+            Atom::Role { s, o, .. } => [s, o],
+        };
+        taken.extend(terms.into_iter().filter_map(|t| match t {
+            Term::Var(v) => Some(v.clone()),
+            _ => None,
+        }));
+    }
     let mut fresh_name = |id: u32| {
         // Memoise: an internal Unbound id maps to ONE stable per-Bgp variable name (small local
         // index, so emitted names are compact and order-stable). Equal ids → the same variable,
         // preserving the shared-existential JOIN; distinct ids → distinct variables.
         let n = *fresh_ids.entry(id).or_insert_with(|| {
+            while taken.contains(&format!("__ql{next_fresh}")) {
+                next_fresh += 1;
+            }
             let cur = next_fresh;
             next_fresh += 1;
             cur

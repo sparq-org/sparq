@@ -11,18 +11,12 @@
 
 mod support;
 
-use support::Outcome;
-
 use oxrdf::Term;
-use sparq_core::Graph;
 use sparq_shacl::eval_node_expression_result;
 use sparq_shacl::view::GraphView;
 use std::collections::BTreeMap;
-use std::path::{Path as FsPath, PathBuf};
-
-const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
-const MF: &str = "http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#";
-const SHT: &str = "http://www.w3.org/ns/shacl-test#";
+use support::manifest::{iri, object, suite_root, Entry, Scoreboard, MF, SHT};
+use support::Outcome;
 
 /// Pass-rate floor: the number of `sht:EvalNodeExpr` entries the crate's REAL
 /// node-expression evaluation gets right at the pinned suite commit
@@ -50,51 +44,18 @@ const EXPECTED_FAILURES: &[(&str, &str, &str)] = &[
     ("shnex-sparql/seconds-example", "00", "0"),
 ];
 
-fn suite_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/shacl/data-shapes/shacl12-test-suite/tests/node-expr")
-}
-
 #[test]
 fn w3c_shacl_node_expr_suite() {
-    let root = suite_root();
-    if !root.exists() {
-        eprintln!(
-            "SKIP: W3C SHACL node-expr suite not present at {} — run crates/sparq-shacl/fetch-shacl-tests.sh",
-            root.display()
-        );
+    let Some(root) = suite_root("shacl12-test-suite/tests/node-expr") else {
         return;
-    }
-    let mut score = Scoreboard::default();
-    walk_manifest(&root.join("manifest.ttl"), &root, &mut score);
-
-    let (mut pass, mut fail, mut skip) = (0, 0, 0);
-    println!("\nW3C SHACL node-expr suite scoreboard");
-    println!("{:<28} {:>5} {:>5} {:>5}", "group", "pass", "fail", "skip");
-    for (group, c) in &score.by_group {
-        println!("{group:<28} {:>5} {:>5} {:>5}", c.pass, c.fail, c.skip);
-        pass += c.pass;
-        fail += c.fail;
-        skip += c.skip;
-    }
-    println!("{:<28} {pass:>5} {fail:>5} {skip:>5}", "TOTAL");
-    if !score.failures.is_empty() {
-        println!("\nfailing tests:");
-        for (id, why) in &score.failures {
-            println!("  {id}: {why}");
-        }
-    }
-    if !score.skips.is_empty() {
-        println!("\nskipped (unsupported form / harness):");
-        for (id, why) in &score.skips {
-            println!("  {id}: {why}");
-        }
-    }
-    let suite = format!("{}/", file_iri(&root.canonicalize().unwrap()));
+    };
+    let mut score = Scoreboard::new(&root);
+    score.walk(&root.join("manifest.ttl"), run_entry);
+    let [pass, _, skip] = score.report("W3C SHACL node-expr suite");
     let failures: BTreeMap<&str, &str> = score
         .failures
         .iter()
-        .map(|(id, why)| (id.strip_prefix(&suite).unwrap_or(id), why.as_str()))
+        .map(|(id, why)| (id.as_str(), why.as_str()))
         .collect();
     let decimal = |value: &str| -> Term {
         oxrdf::Literal::new_typed_literal(value, oxrdf::vocab::xsd::DECIMAL).into()
@@ -115,117 +76,13 @@ fn w3c_shacl_node_expr_suite() {
     );
 }
 
-#[derive(Default)]
-struct Counts {
-    pass: usize,
-    fail: usize,
-    skip: usize,
-}
-
-#[derive(Default)]
-struct Scoreboard {
-    by_group: BTreeMap<String, Counts>,
-    failures: Vec<(String, String)>,
-    skips: Vec<(String, String)>,
-}
-
-impl Scoreboard {
-    fn record(&mut self, group: &str, id: &str, outcome: Outcome) {
-        support::earl(id, &outcome);
-        let e = self.by_group.entry(group.to_string()).or_default();
-        match outcome {
-            Outcome::Pass => e.pass += 1,
-            Outcome::Fail(why) => {
-                e.fail += 1;
-                self.failures.push((id.to_string(), why));
-            }
-            Outcome::Skip(why) => {
-                e.skip += 1;
-                self.skips.push((id.to_string(), why));
-            }
-        }
+fn run_entry(entry: &Entry) -> Result<Outcome, String> {
+    if !entry.is_a("EvalNodeExpr") {
+        return Ok(Outcome::Skip("not sht:EvalNodeExpr".into()));
     }
-}
-
-fn file_iri(path: &FsPath) -> String {
-    format!("file://{}", path.display())
-}
-
-fn load(path: &FsPath) -> Result<Graph, String> {
-    let text =
-        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    sparq_shacl::load_turtle_with_base(&text, &file_iri(path))
-}
-
-/// Recursively walks `mf:include`s; runs every `sht:EvalNodeExpr` entry.
-fn walk_manifest(path: &FsPath, root: &FsPath, score: &mut Scoreboard) {
-    let path = match path.canonicalize() {
-        Ok(p) => p,
-        Err(_) => return,
-    };
-    let group = path
-        .parent()
-        .and_then(|d| d.strip_prefix(root).ok())
-        .map(|p| {
-            if p.as_os_str().is_empty() {
-                ".".to_string()
-            } else {
-                p.display().to_string()
-            }
-        })
-        .unwrap_or_else(|| "?".into());
-    let g = match load(&path) {
-        Ok(g) => g,
-        Err(e) => {
-            score.record(
-                &group,
-                &path.display().to_string(),
-                Outcome::Fail(format!("parse: {e}")),
-            );
-            return;
-        }
-    };
-    let view = GraphView::new(&g);
-    let manifests: Vec<Term> = view
-        .triples(None, Some(RDF_TYPE), Some(&iri(&format!("{MF}Manifest"))))
-        .into_iter()
-        .map(|[s, _, _]| s)
-        .collect();
-    for m in &manifests {
-        for inc in view.objects(m, &format!("{MF}include")) {
-            if let Term::NamedNode(n) = &inc {
-                if let Some(p) = n.as_str().strip_prefix("file://") {
-                    walk_manifest(FsPath::new(p), root, score);
-                }
-            }
-        }
-        for head in view.objects(m, &format!("{MF}entries")) {
-            for entry in view.list(&head) {
-                let id = match &entry {
-                    Term::NamedNode(n) => n.as_str().to_string(),
-                    other => other.to_string(),
-                };
-                let outcome = run_entry(&g, &view, &entry);
-                score.record(&group, &id, outcome);
-            }
-        }
-    }
-}
-
-fn run_entry(g: &Graph, view: &GraphView, entry: &Term) -> Outcome {
-    let is_eval = view
-        .objects(entry, RDF_TYPE)
-        .iter()
-        .any(|t| matches!(t, Term::NamedNode(n) if n.as_str() == format!("{SHT}EvalNodeExpr")));
-    if !is_eval {
-        return Outcome::Skip("not sht:EvalNodeExpr".into());
-    }
-    let Some(action) = view.object(entry, &format!("{MF}action")) else {
-        return Outcome::Skip("no mf:action".into());
-    };
-    let Some(expr) = view.object(&action, &format!("{SHT}nodeExpr")) else {
-        return Outcome::Skip("no sht:nodeExpr".into());
-    };
+    let view = entry.view;
+    let action = entry.object(MF, "action")?;
+    let expr = object(view, &action, SHT, "nodeExpr")?;
     // The focus node: sht:focusNode on the action, else (when the expression
     // supplies its own focus) a placeholder — these entries set their own focus.
     let focus = view
@@ -240,19 +97,17 @@ fn run_entry(g: &Graph, view: &GraphView, entry: &Term) -> Outcome {
 
     // Drive the crate's parse + fallible evaluation. The test graph is both the data
     // and the shapes graph (the suite declares filter shapes inline).
-    let actual = eval_node_expression_result(g, g, &expr, &focus, &scope);
-    let Some(expected_term) = view.object(entry, &format!("{MF}result")) else {
-        return Outcome::Fail("no mf:result".into());
-    };
+    let actual = eval_node_expression_result(entry.graph, entry.graph, &expr, &focus, &scope);
+    let expected_term = entry.object(MF, "result")?;
     if expected_term == iri(&format!("{SHT}Failure")) {
-        return match actual {
+        return Ok(match actual {
             Err(_) => Outcome::Pass,
             Ok(nodes) => Outcome::Fail(format!("expected evaluation failure, got {nodes:?}")),
-        };
+        });
     }
     let actual = match actual {
         Ok(nodes) => nodes,
-        Err(error) => return Outcome::Fail(format!("evaluation failure: {error}")),
+        Err(error) => return Ok(Outcome::Fail(format!("evaluation failure: {error}"))),
     };
     let expected = view.list(&expected_term);
     // The suite README: output order must match `mf:result` exactly unless the
@@ -262,15 +117,17 @@ fn run_entry(g: &Graph, view: &GraphView, entry: &Term) -> Outcome {
         view.object(&action, &format!("{SHT}ignoreOrder")),
         Some(Term::Literal(l)) if l.value() == "true"
     );
-    if seq_eq(&actual, &expected) || (ignore_order && multiset_eq(&actual, &expected)) {
-        Outcome::Pass
-    } else if multiset_eq(&actual, &expected) {
-        Outcome::Fail(format!(
+    Ok(
+        if seq_eq(&actual, &expected) || (ignore_order && multiset_eq(&actual, &expected)) {
+            Outcome::Pass
+        } else if multiset_eq(&actual, &expected) {
+            Outcome::Fail(format!(
             "same nodes in a different order, and the entry does not set sht:ignoreOrder: expected {expected:?}, got {actual:?}"
         ))
-    } else {
-        Outcome::Fail(mismatch(&expected, &actual))
-    }
+        } else {
+            Outcome::Fail(mismatch(&expected, &actual))
+        },
+    )
 }
 
 fn mismatch(expected: &[Term], actual: &[Term]) -> String {
@@ -318,8 +175,4 @@ fn multiset_eq(a: &[Term], b: &[Term]) -> bool {
 /// A stable string key for multiset bookkeeping (term Debug is stable per kind).
 fn key(t: &Term) -> String {
     format!("{:?}", t)
-}
-
-fn iri(s: &str) -> Term {
-    Term::NamedNode(oxrdf::NamedNode::new_unchecked(s))
 }

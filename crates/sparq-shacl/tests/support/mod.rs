@@ -1,4 +1,5 @@
-//! Helpers shared by the W3C SHACL suite runners (`mod support;`).
+//! Helpers shared by the W3C SHACL suite runners (`mod support;`): the manifest walker
+//! and scoreboard (`manifest`), the report comparison (`report`) and the EARL sink.
 //!
 //! The EARL sink: when `SPARQ_EARL_OUT` names a file, each runner appends one
 //! `<test IRI>\t<passed|failed>` line per manifest entry it ran.
@@ -8,6 +9,9 @@
 
 // Each runner binary uses a subset of these helpers.
 #![allow(dead_code)]
+
+pub mod manifest;
+pub mod report;
 
 use std::io::Write;
 
@@ -49,9 +53,7 @@ pub fn expected_failure(
     data: &sparq_core::Graph,
     shapes: &sparq_core::Graph,
 ) -> Option<bool> {
-    let failure = "http://www.w3.org/ns/shacl-test#Failure";
-    matches!(expected, oxrdf::Term::NamedNode(n) if n.as_str() == failure)
-        .then(|| sparq_shacl::validate_strict(data, shapes).is_err())
+    is_failure(expected).then(|| sparq_shacl::validate_strict(data, shapes).is_err())
 }
 
 pub const NOT_REJECTED: &str =
@@ -63,6 +65,9 @@ pub fn expected_failure_shacl10(
     data: &sparq_core::Graph,
     shapes: &sparq_core::Graph,
 ) -> Option<bool> {
-    matches!(expected, oxrdf::Term::NamedNode(n) if n.as_str() == "http://www.w3.org/ns/shacl-test#Failure")
-        .then(|| sparq_shacl::validate_strict_shacl10(data, shapes).is_err())
+    is_failure(expected).then(|| sparq_shacl::validate_strict_shacl10(data, shapes).is_err())
+}
+
+fn is_failure(expected: &oxrdf::Term) -> bool {
+    *expected == manifest::iri(&format!("{}Failure", manifest::SHT))
 }

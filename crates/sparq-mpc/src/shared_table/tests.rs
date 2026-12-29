@@ -481,6 +481,17 @@ fn a_table_from_other_party_parameters_is_refused() {
 }
 
 #[test]
+fn the_memory_budget_counts_parties_rows_and_width() {
+    let mut d = dealer(4, 1);
+    let c = TableCircuit::new(&mut d).unwrap();
+    let rows = MAX_TABLE_SHARES / 4 / 8;
+    assert!(c.check_shares(rows, 8).is_ok());
+    assert!(c.check_shares(rows + 1, 8).is_err());
+    assert!(c.check_shares(rows, 9).is_err());
+    assert!(c.check_shares(usize::MAX, usize::MAX).is_err());
+}
+
+#[test]
 fn size_guards_accept_the_limit_and_refuse_the_next_size() {
     assert!(check_rows(MAX_TABLE_ROWS).is_ok());
     assert!(check_rows(MAX_TABLE_ROWS + 1).is_err());
