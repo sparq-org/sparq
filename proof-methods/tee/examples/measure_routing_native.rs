@@ -25,6 +25,8 @@
 
 #[path = "support/local.rs"]
 mod local;
+#[path = "../../routing_output.rs"]
+mod routing_output;
 
 use local::now_ms;
 use serde_json::{Value, json};
@@ -130,6 +132,6 @@ fn main() {
         if let Some(label) = &label {
             line["label"] = label.as_str().into();
         }
-        println!("{RESULT_MARKER}{line}");
+        routing_output::emit(&line);
     }
 }

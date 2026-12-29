@@ -33,10 +33,9 @@
 //! server reads); this binary wire is the compact alternative a body-carrying transport emits.
 //! What is load-bearing and tested here is
 //! that the binary form is **lossless** (`decode_bindings(encode_bindings(b)) == b` for every
-//! binding set, including literals with embedded `=`, whitespace, and newlines that the text
-//! wire could not carry on a single line) and that the **text form matches the server's parser
-//! grammar** (the same `position=term` grammar the server's `parse_bindings` reads), so a
-//! client emitting either wire is understood by the existing server.
+//! binding set, whatever its variable names). The sparq server reads the **text** form only.
+//! Its grammar is [`sparq_engine::brtpf`], which the server's parser also uses, and
+//! `tests/brtpf_loopback.rs` sends blocks to a real server.
 //!
 //! The binary container carries a 4-byte magic + a 1-byte format version so a future wire
 //! revision is detectable rather than silently misparsed, and [`decode_bindings`] validates
@@ -45,7 +44,9 @@
 //!
 //! sq-6ihg — Fable re-review when available.
 
-use crate::source::{FragBinding, FragTerm};
+use sparq_engine::brtpf::{write_mapping, Position};
+
+use crate::source::{FragBinding, FragPattern, FragTerm};
 
 /// The 4-byte magic prefixing a binary brTPF binding block: ASCII `"bTPF"`. Lets a reader
 /// reject a buffer that is not a binding block before interpreting any length.
@@ -195,21 +196,7 @@ fn read_term(buf: &[u8], pos: &mut usize) -> Result<FragTerm, WireError> {
     }
 }
 
-// ─── brTPF position slot keys (the text wire's vocabulary) ─────────────────────────────
-
-/// The short slot key (`s`/`p`/`o`) the server's text wire uses for a brTPF position, if `name`
-/// is one of the reserved subject/predicate/object slots (long or short form). A binding pair
-/// over any other variable name has no brTPF text-wire position; the binary wire carries it
-/// regardless. brTPF maps a pattern's *variables*; a caller that already speaks the position
-/// vocabulary (`s`/`p`/`o`) round-trips through the text wire too.
-fn position_key(name: &str) -> Option<&'static str> {
-    match name {
-        "subject" | "s" => Some("s"),
-        "predicate" | "p" => Some("p"),
-        "object" | "o" => Some("o"),
-        _ => None,
-    }
-}
+// ─── binary header slots ───────────────────────────────────────────────────────────────
 
 /// The header flag bit for a name that is EXACTLY a canonical short position key (`s`/`p`/`o`).
 /// Only the canonical short form earns the no-name-bytes header slot, because a decoded position
@@ -250,8 +237,7 @@ fn canonical_position_flag(name: &str) -> Option<u8> {
 /// term drops the N-Triples framing (`<>` / `""` / `^^<>`) the text wire repeats, carrying its
 /// bare lexical bytes length-prefixed instead. A binding over an arbitrary (non-position)
 /// variable name still round-trips losslessly via the EXTRA section, so the wire carries any
-/// [`FragBinding`] — including literal terms with embedded `=`, whitespace, or newlines that the
-/// line-oriented text wire cannot represent on a single line.
+/// [`FragBinding`].
 ///
 /// The **empty mapping μ₀** (a binding with no pairs) does not restrict a fragment, so it is
 /// SKIPPED here exactly as the server's `parse_bindings` skips an all-blank line — the block a
@@ -370,36 +356,47 @@ pub fn decode_bindings(buf: &[u8]) -> Result<Vec<FragBinding>, WireError> {
     Ok(out)
 }
 
-// ─── public API: text-wire writer (the server's existing line format) ──────────────────
+// ─── public API: text-wire writer ───────────────────────────────────────────────────────
 
-/// Serialise a brTPF binding block to the **line-oriented text wire** the sparq server parses
-/// (`sq-dxhb`'s `parse_bindings`): one mapping per line; within a line, space-separated
-/// `position=term` pairs, where `position` is the short `s`/`p`/`o` and `term` is the N-Triples
-/// form. Only the reserved subject/predicate/object slots are representable on this wire (the
-/// brTPF position vocabulary); a binding pair whose variable name is NOT one of those is dropped
-/// from the TEXT form (it has no brTPF position to map to) — the binary wire is the lossless
-/// transport for arbitrary variable names. An empty mapping (μ₀) emits no line.
+/// Serialises a binding block for `pattern` to the text form the sparq server parses
+/// ([`sparq_engine::brtpf`]). A binding maps variable names to terms, so each variable of the
+/// pattern that a binding covers becomes that position's `position=term` pair.
 ///
-/// This is the human-readable / `GET ?values=` carrier; [`encode_bindings`] is the compact
-/// alternative the bead adds. A client picks one per request; the server understands the text
-/// form today.
-pub fn encode_bindings_text(bindings: &[FragBinding]) -> String {
-    let mut lines: Vec<String> = Vec::with_capacity(bindings.len());
-    for b in bindings {
-        let mut pairs: Vec<String> = Vec::with_capacity(3);
-        // Emit subject, then predicate, then object — a deterministic, parser-friendly order.
-        for want in ["s", "p", "o"] {
-            for (name, term) in b {
-                if position_key(name) == Some(want) {
-                    pairs.push(format!("{want}={}", term.to_ntriples()));
-                }
-            }
+/// The result is empty when the block does not restrict the pattern: when it has no
+/// bindings, or when one of them shares no variable with the pattern and is therefore
+/// compatible with every triple. The request then carries no block at all.
+pub fn encode_bindings_text(pattern: &FragPattern, bindings: &[FragBinding]) -> String {
+    let mut block = String::new();
+    for binding in bindings {
+        let pairs = bound_positions(pattern, binding);
+        if pairs.is_empty() {
+            return String::new();
         }
-        if !pairs.is_empty() {
-            lines.push(pairs.join(" "));
-        }
+        write_mapping(
+            &mut block,
+            pairs.into_iter().map(|(at, term)| (at, term.to_ntriples())),
+        );
     }
-    lines.join("\n")
+    block
+}
+
+/// The positions of `pattern` whose variables `binding` covers, with their terms.
+pub(crate) fn bound_positions<'a>(
+    pattern: &FragPattern,
+    binding: &'a FragBinding,
+) -> Vec<(Position, &'a FragTerm)> {
+    [
+        (Position::Subject, &pattern.subject),
+        (Position::Predicate, &pattern.predicate),
+        (Position::Object, &pattern.object),
+    ]
+    .into_iter()
+    .filter_map(|(position, term)| {
+        let var = term.as_var()?;
+        let (_, bound) = binding.iter().find(|(name, _)| name == var)?;
+        Some((position, bound))
+    })
+    .collect()
 }
 
 // ─── tests ──────────────────────────────────────────────────────────────────────────────
@@ -407,12 +404,23 @@ pub fn encode_bindings_text(bindings: &[FragBinding]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source::PatternTerm;
 
     fn iri(s: &str) -> FragTerm {
         FragTerm::Iri(s.to_string())
     }
     fn lit(s: &str) -> FragTerm {
         FragTerm::Literal(s.to_string())
+    }
+    fn var(s: &str) -> PatternTerm {
+        PatternTerm::Var(s.to_string())
+    }
+    fn pattern(s: PatternTerm, p: PatternTerm, o: PatternTerm) -> FragPattern {
+        FragPattern::new(s, p, o)
+    }
+    /// `?s ?p ?o`.
+    fn spo() -> FragPattern {
+        pattern(var("s"), var("p"), var("o"))
     }
 
     /// A small heterogeneous block: a subject IRI, a predicate IRI, an object literal, plus a
@@ -445,10 +453,9 @@ mod tests {
     }
 
     #[test]
-    fn binary_carries_chars_the_text_wire_cannot() {
-        // A literal containing '=', a space, a tab, AND a newline — none survive the one-mapping-
-        // per-line, position=term text wire, but the length-prefixed binary wire carries them
-        // exactly.
+    fn binary_carries_any_character() {
+        // A literal containing a raw newline, which N-Triples (and so the text wire) must escape;
+        // the length-prefixed binary wire carries it exactly.
         let nasty = vec![vec![("o".to_string(), lit("\"a = b\tc\nd\""))]];
         let bytes = encode_bindings(&nasty);
         assert_eq!(decode_bindings(&bytes).unwrap(), nasty);
@@ -467,7 +474,7 @@ mod tests {
             })
             .collect();
         let bin = encode_bindings(&block).len();
-        let txt = encode_bindings_text(&block).len();
+        let txt = encode_bindings_text(&spo(), &block).len();
         assert!(
             bin < txt,
             "binary wire ({bin} B) must be more compact than text ({txt} B)"
@@ -478,7 +485,7 @@ mod tests {
     fn empty_block_round_trips_as_empty() {
         let bytes = encode_bindings(&[]);
         assert_eq!(decode_bindings(&bytes).unwrap(), Vec::<FragBinding>::new());
-        assert_eq!(encode_bindings_text(&[]), "");
+        assert_eq!(encode_bindings_text(&spo(), &[]), "");
     }
 
     #[test]
@@ -523,62 +530,51 @@ mod tests {
         ];
         let back = decode_bindings(&encode_bindings(&block)).unwrap();
         assert_eq!(back, vec![vec![("s".to_string(), iri("http://ex/a"))]]);
-        // The text wire likewise emits a single line.
-        assert_eq!(encode_bindings_text(&block), "s=<http://ex/a>");
     }
 
     #[test]
-    fn text_wire_matches_the_server_grammar() {
-        // The text form is the server's `position=term` line grammar: short s/p/o keys, N-Triples
-        // terms, one mapping per line, deterministic s→p→o order within a line.
-        let block = vec![vec![
-            ("o".to_string(), lit("\"Carol\"@en")),
-            ("s".to_string(), iri("http://ex/carol")),
-        ]];
-        assert_eq!(
-            encode_bindings_text(&block),
-            "s=<http://ex/carol> o=\"Carol\"@en"
+    fn text_wire_puts_each_variable_at_its_position_in_the_pattern() {
+        // The variable names say nothing about the positions: `?s` is the object here.
+        let knows = pattern(
+            var("x"),
+            PatternTerm::Bound(iri("http://ex/knows")),
+            var("s"),
         );
-        let two = vec![
-            vec![("s".to_string(), iri("http://ex/alice"))],
+        let block = vec![
+            vec![
+                ("s".to_string(), lit("\"Carol Smith\"@en")),
+                ("other".to_string(), iri("http://ex/ignored")),
+                ("x".to_string(), iri("http://ex/alice")),
+            ],
             vec![("s".to_string(), iri("http://ex/bob"))],
         ];
         assert_eq!(
-            encode_bindings_text(&two),
-            "s=<http://ex/alice>\ns=<http://ex/bob>"
+            encode_bindings_text(&knows, &block),
+            "s=<http://ex/alice> o=\"Carol Smith\"@en\no=<http://ex/bob>"
+        );
+        // A repeated variable binds both of its positions.
+        assert_eq!(
+            encode_bindings_text(&pattern(var("x"), var("p"), var("x")), &block[..1]),
+            "s=<http://ex/alice> o=<http://ex/alice>"
+        );
+        assert_eq!(
+            encode_bindings_text(&spo(), &[vec![("p".to_string(), iri("http://ex/knows"))]]),
+            "p=<http://ex/knows>"
         );
     }
 
-    // sq-3dyje.6 (mutation-kill): position_key must map EACH of the three brTPF
-    // slots, in BOTH long and short spellings. cargo-mutants showed the `"predicate" | "p"`
-    // arm could be deleted with no test noticing: no existing test binds a predicate slot,
-    // so a predicate binding silently vanished from the text wire (and the header flag from
-    // the binary wire). Pin every slot with a term unique to it so a dropped/misrouted arm
-    // is observable in the exact rendered output.
     #[test]
-    fn text_wire_renders_all_three_position_slots_both_spellings() {
-        // Short spellings s/p/o, out of order — deterministic s→p→o output, every slot present.
-        let short = vec![vec![
-            ("o".to_string(), iri("http://ex/obj")),
-            ("p".to_string(), iri("http://ex/pred")),
-            ("s".to_string(), iri("http://ex/subj")),
-        ]];
-        assert_eq!(
-            encode_bindings_text(&short),
-            "s=<http://ex/subj> p=<http://ex/pred> o=<http://ex/obj>",
-            "each of s/p/o must render; deleting the predicate arm drops p="
-        );
-        // Long spellings subject/predicate/object map to the SAME s/p/o slots.
-        let long = vec![vec![
-            ("subject".to_string(), iri("http://ex/subj")),
-            ("predicate".to_string(), iri("http://ex/pred")),
-            ("object".to_string(), iri("http://ex/obj")),
-        ]];
-        assert_eq!(
-            encode_bindings_text(&long),
-            "s=<http://ex/subj> p=<http://ex/pred> o=<http://ex/obj>",
-            "long forms subject/predicate/object route to the s/p/o slots"
-        );
+    fn text_wire_sends_no_block_when_a_binding_does_not_restrict_the_pattern() {
+        let alice = vec![("s".to_string(), iri("http://ex/alice"))];
+        let unrelated = vec![("person".to_string(), iri("http://ex/dave"))];
+        for block in [
+            vec![],
+            vec![unrelated.clone()],
+            vec![alice.clone(), unrelated],
+            vec![alice, vec![]],
+        ] {
+            assert_eq!(encode_bindings_text(&spo(), &block), "");
+        }
     }
 
     #[test]
@@ -589,16 +585,6 @@ mod tests {
         let block = vec![vec![("p".to_string(), iri("http://ex/pred"))]];
         let back = decode_bindings(&encode_bindings(&block)).expect("decode");
         assert_eq!(back, block, "a predicate-only mapping round-trips exactly");
-    }
-
-    #[test]
-    fn text_wire_drops_non_position_variables() {
-        // A binding over a variable that is not a brTPF position has no text-wire slot, so the
-        // text form omits it (the binary wire is the lossless carrier for arbitrary names).
-        let block = vec![vec![("person".to_string(), iri("http://ex/dave"))]];
-        assert_eq!(encode_bindings_text(&block), "");
-        // …but binary keeps it.
-        assert_eq!(decode_bindings(&encode_bindings(&block)).unwrap(), block);
     }
 
     #[test]
@@ -691,6 +677,6 @@ mod tests {
     fn blank_node_term_round_trips_both_wires() {
         let block = vec![vec![("s".to_string(), FragTerm::Blank("b0".to_string()))]];
         assert_eq!(decode_bindings(&encode_bindings(&block)).unwrap(), block);
-        assert_eq!(encode_bindings_text(&block), "s=_:b0");
+        assert_eq!(encode_bindings_text(&spo(), &block), "s=_:b0");
     }
 }

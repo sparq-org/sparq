@@ -117,11 +117,24 @@ class PublishStripTest(unittest.TestCase):
         members = strip.load_workspace(REPO_ROOT)
         removed_deps, _, removed_feats = strip.plan(members)
         published = {n for n, (_, _, pub) in members.items() if pub}
+        self.assertIn("sparq-reason-ql", removed_deps["sparq-cli"])
+        self.assertIn("ql", removed_feats["sparq-cli"])
         for name in published:
             self.assertNotIn("default", removed_feats[name], name)
             for dep in removed_deps[name]:
                 self.assertNotIn(dep, published, f"{name} strips published crate {dep}")
 
+    def test_parser_dependency_requires_the_fork_with_iri_resolution(self) -> None:
+        workspace = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text())["workspace"]
+        parser = workspace["dependencies"]["spargebra"]
+        manifest = REPO_ROOT / parser["path"] / "Cargo.toml"
+        fork = tomllib.loads(manifest.read_text())["package"]
+        self.assertEqual(parser["package"], "sparq-spargebra")
+        self.assertEqual(parser["package"], fork["name"])
+        # Local path builds can succeed even if a packaged consumer can
+        # still select a version without resolve_iri_reference.
+        self.assertEqual(parser["version"], fork["version"])
+        self.assertGreaterEqual(tuple(map(int, parser["version"].split("."))), (0, 4, 7))
 
     def test_book_crate_table_matches_publish_set(self) -> None:
         members = strip.load_workspace(REPO_ROOT)

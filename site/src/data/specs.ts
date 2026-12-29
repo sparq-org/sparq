@@ -338,6 +338,29 @@ export const SPECS: Spec[] = [
     blurb:
       "A proposal, partly implemented by the opt-in sparq-crdt crate, for named-graph-aware replicated RDF datasets: dotted add-wins observed-remove state, mandatory origin skolemisation, evaluate-at-origin SPARQL Update compilation, a canonical out-of-band delta journal, precisely scoped dataset convergence, and separate replica, delta-relay, and origin-evaluator conformance classes.",
   },
+  // Issue #2722. Its examples and grammar are run by crates/sparq-shaclc/tests/spec_examples.rs.
+  {
+    slug: "shacl-compact-extended",
+    source: "shacl-compact-extended.typ",
+    title: "SHACL Compact Syntax 1.2, Extended",
+    shortName: "shacl-compact-extended",
+    status: "unofficial",
+    date: "2026-12-29",
+    editors: "Jesse Wright · the sparq project",
+    blurb:
+      "A complete grammar for the SHACL Compact Syntax, the triples each production states, and what a writer guarantees. It adds triple terms, directional language strings and reifier constraints to the W3C Editor's Draft, and four extensions that a strict parser rejects.",
+  },
+  {
+    slug: "e2ee-sparql",
+    source: "e2ee-sparql.typ",
+    title: "E2EE-SPARQL: Querying End-to-End Encrypted RDF on the Client",
+    shortName: "e2ee-sparql",
+    status: "unofficial",
+    date: "2026-12-24",
+    editors: "Jesse Wright · the sparq project",
+    blurb:
+      "End-to-end encrypted RDF that clients decrypt and query locally: a mandatory profile for encrypted files on ordinary storage, an optional relay profile for several writers, the encryption of SPARQL-CRDT deltas, and a table of what each party learns. No external cryptographic review exists, and no server evaluates SPARQL over ciphertext.",
+  },
   {
     slug: "trust-expression",
     source: "trust-expression.typ",
