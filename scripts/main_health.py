@@ -59,6 +59,7 @@ prints the commands for a person or an agent to run.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import functools
 import json
 import os
@@ -120,6 +121,9 @@ PASSED, RED, UNKNOWN = "passed", "red", "unknown"
 # How many of a workflow's runs this script reads. Past that bound the answer is unknown,
 # never green.
 RUN_LIMIT = 100
+# How many runs before a silent one are read for the last verdict. Telling a replaced run from
+# one that hit its time limit takes a request per job, and a burst of merges leaves dozens.
+LOOK_BACK = 10
 SHA_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 EXIT = {PASSED: 0, RED: 1, UNKNOWN: 2}
 
@@ -375,7 +379,8 @@ def worst(states) -> str:
 
 def suspects(runs: list[dict], newest: dict) -> tuple[int, list[dict]]:
     """(how many merges since the last green run, the first SUSPECT_LIMIT of them)."""
-    green = next((r for r in runs if run_state(r) == PASSED), None)
+    # The conclusion alone says "passed"; `run_state` would read the jobs of every run since.
+    green = next((r for r in runs if r.get("conclusion") == "success"), None)
     if green is None:
         return 0, []
     try:
@@ -407,9 +412,10 @@ def health(workflow: str) -> dict:
         report["rerun"] = newest["id"]
     if report["state"] == UNKNOWN:
         # The newest run says nothing, so say what the last thing to say anything said.
-        previous = next((r for r in runs[1:] if run_state(r) in (PASSED, RED)), None)
+        previous = next((r for r in runs[1:LOOK_BACK + 1] if run_state(r) in (PASSED, RED)),
+                        None)
         if previous is None:
-            report["note"] += "; no earlier verdict on main either"
+            report["note"] += f"; no verdict in the {LOOK_BACK} runs before it either"
         else:
             state = run_state(previous)
             report["last_verdict"] = {"state": state, "commit": previous["head_sha"],
@@ -603,7 +609,10 @@ def main(argv: list[str] | None = None) -> int:
         except TagUnreadable as error:
             print(f"Cannot tell whether this version is tagged ({error}); "
                   f"judging the commit rather than assuming there is nothing to do.")
-    reports = [release_state(w, args.commit) if args.commit else health(w) for w in suites]
+    # Every read is a separate request and the suites are independent. `map` keeps the order.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        reports = list(pool.map(
+            lambda w: release_state(w, args.commit) if args.commit else health(w), suites))
     print(json.dumps(reports, indent=2) if args.json else render(reports, args.commit))
     return EXIT[worst(r["state"] for r in reports)]
 

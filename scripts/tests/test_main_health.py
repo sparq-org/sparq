@@ -391,7 +391,7 @@ class Health(HealthCase):
         self.github.replaced("js.yml", 1, A)
         code, out = self.cli("--workflow", "js.yml")
         self.assertEqual(code, 2, out)
-        self.assertIn("no earlier verdict on main either", out)
+        self.assertIn("no verdict in the 10 runs before it either", out)
 
     def test_a_suite_with_no_run_at_all_is_unknown_not_green(self):
         code, out = self.cli("--workflow", "js.yml")
