@@ -217,8 +217,8 @@ A protocol subset (read, HEAD, create, conditional PUT and DELETE, `304`, contai
 delete) runs on A and on each new process. Process logs land in `--out` (default
 `target/lws-flip-drill`). `python3 crates/sparq-lws-core/conformance/test-flip-drill.py` checks
 with misbehaving fake servers that these requirements can fail. The
-[`lws-flip-drill`](../../../.github/workflows/lws-flip-drill.yml) workflow runs both when the
-server or its storage changes, except on draft PR heads.
+[`lws-flip-drill`](../../../.github/workflows/lws-flip-drill.yml) workflow runs both after a
+merge that changes the server or its storage. Dispatch it on a branch to run it before merging.
 
 ## LWS.net builtin ratchet
 
