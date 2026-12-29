@@ -45,8 +45,7 @@ escapes, queries and fragments. A path that would start with `//` after
 merging without an authority is invalid. Under `BASE <urn:/x>`, `<.//y>`
 fails to parse and `IRI(".//y")` or `URI(".//y")` leaves a projected cell
 unbound. Explicit `<//y>` and `<urn://y>` both name `<urn://y>`.
-UPDATE resolves parsed IRI references, but its WHERE expressions do not
-yet receive the operation's BASE. Use absolute strings in those calls.
+UPDATE does the same with the BASE in force at each operation.
 For the same behavior in Rust, enable the default-off `sparq-core/iri-resolution`
 feature. It re-exports `spargebra::resolve_iri_reference` from the vendored
 SPARQL parser (`sparq-spargebra` starting with `0.4.7`).
@@ -307,8 +306,12 @@ An operation can end with `;` followed by new `PREFIX` or `BASE` declarations.
 For example, `BASE <http://a/> CLEAR GRAPH <g> ; BASE <b/> CLEAR GRAPH <g>`
 addresses `http://a/g` then `http://a/b/g`. Declarations stay in force until
 replaced. A trailing prologue is valid. A leading `;` or a later `VERSION` is
-a syntax error. Use absolute strings in update expressions such as `IRI("urn:o")`
-and `URI("urn:o")`.
+a syntax error. In each operation, `IRI("x")` and `URI("x")` use the base in
+scope there, including in prepared updates and rendered templates. Absolute
+IRIs keep their dot segments. Use `update.base_of(index)` to inspect the
+parsed base. When editing the algebra, keep `operation_bases` aligned with
+`operations` or leave it empty when all operations use `base_iri`.
+An empty pair of templates prints as `INSERT { }` before `WHERE` or `USING`.
 
 - `update(&Graph, &str) -> Result<Graph, String>` — returns a NEW graph (O(n) rebuild).
 - `update_in_place(&mut Graph, &str) -> Result<(), String>` — incremental delta-overlay, O(batch);
@@ -1200,21 +1203,20 @@ SPARQL Update `USING` identity behavior.
   side (`tests/antijoin_static_decline_differential.rs`). The `antijoin-static-decline` feature that
   used to gate this check is kept for existing manifests and has no effect.
 - **Id-level term-identity FILTER fast path** is the non-default `id-filter-fastpath` cargo feature
-  (bead `sq-7d3dj.30.11`). Compiled `=` and `!=` filters can compare non-literal columns
-  and IRI constants by ID. Subject and predicate positions qualify. A possible literal
+  (bead `sq-7d3dj.30.11`). Compiled `=` and `!=` filters can compare IRIs and blank nodes
+  by ID. Subject and predicate positions qualify. A possible literal or triple term
   binding in any branch rules out this shortcut. Equal bound IDs can also short-circuit
   equality for literals, with exceptions such as NaN. Distinct IDs of possible literals
   still go through value comparison, including numeric promotion.
   **Predicate-range widening (`sq-1ivw7`)** also admits object variables of constant predicates
-  when `Graph::predicate_has_literal_object` finds no literal in the current snapshot.
+  when the current snapshot contains only IRI and blank node objects for that predicate.
   A basic graph pattern without residual filters skips classification, including under ASK.
   A FILTER outside a GRAPH block cannot use the outer graph's predicate ranges to classify
   objects bound inside the block. A FILTER inside the block uses that graph's own ranges.
   **Opt-in comparison limits.** The ID comparison resolves IRI constants in the graph dictionary.
   An IRI bound only in the query-local vocabulary, such as a graph name, can therefore
-  fail to match the same IRI in a filter. Distinct RDF 1.2 triple terms in literal-free
-  columns compare by ID even when their objects have equal numeric values. Leave the
-  feature off when these comparisons need value semantics.
+  fail to match the same IRI in a filter. RDF 1.2 triple terms compare their objects
+  by value, so `1` and `1.0` compare equal there.
   **Snapshot soundness:** a prepared query in sparq is parse-only (`PreparedQuery` carries
   algebra, no plan); each evaluation borrows an immutable `&Graph` snapshot (a server request pins a
   generation), so the check is re-run against the LIVE graph every eval — an UPDATE inserting a
