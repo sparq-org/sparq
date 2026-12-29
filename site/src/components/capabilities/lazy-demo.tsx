@@ -7,7 +7,7 @@
 // 8 separate /surface/* routes onto ONE route. If those demo components were imported
 // statically, the route's first-load bundle would carry ALL of them at once — including the
 // in-browser ZK prover (@noir-lang/noir_js + @aztec/bb.js, ~MB) and the geo/vector
-// walkthroughs — making the "lighter" gallery HEAVIER than the 14 pages it replaces.
+// demos — making the "lighter" gallery HEAVIER than the 14 pages it replaces.
 //
 // THE FIX. Every demo is wrapped in `next/dynamic(..., { ssr: false })`, and the dynamic
 // component is only RENDERED once its row is expanded (`mounted` flips true on first open).
@@ -54,7 +54,7 @@ function DemoSkeleton({ label }: { label: string }) {
 // keep the heavy bb.js / noir_js graph isolated to the ZK chunk alone.
 const DEMOS = {
   geosparql: dynamic(
-    () => import("@/components/geosparql-walkthrough").then((m) => m.GeosparqlWalkthrough),
+    () => import("@/components/geosparql-demo").then((m) => m.GeosparqlDemo),
     { ssr: false, loading: () => <DemoSkeleton label="GeoSPARQL" /> },
   ),
   "full-text": dynamic(
@@ -62,7 +62,7 @@ const DEMOS = {
     { ssr: false, loading: () => <DemoSkeleton label="full-text" /> },
   ),
   vector: dynamic(
-    () => import("@/components/vector-walkthrough").then((m) => m.VectorWalkthrough),
+    () => import("@/components/vector-demo").then((m) => m.VectorDemo),
     { ssr: false, loading: () => <DemoSkeleton label="vector" /> },
   ),
   genai: dynamic(

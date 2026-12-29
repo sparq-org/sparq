@@ -1,9 +1,8 @@
 # Exact ordering and projection rules
 
-Upgrade both endpoints to experimental, externally unaudited `algebra-bn254-v14`.
-Regenerate pre-v14 setup, pins and stored requests. Existing v14 requests
-with no [data conditions](exact-queries.md#data-conditions) keep their shapes
-and pins. Method IDs and signed columns are unchanged. Mixed profiles fail
+Upgrade both endpoints to experimental, externally unaudited `algebra-bn254-v15`.
+Regenerate pre-v15 setup, pins and stored requests. Method identifiers
+and signed columns are unchanged. Mixed profiles fail
 before selection. See [IRIPATH2 migration](#relative-iris).
 
 Set `max_results` before setup. The shape reserves `min(live_bound, max_results)`
@@ -84,7 +83,9 @@ that can return only one row is fixed too. A key built only from constants
 and fixed variables refuses. For example, `FILTER(?x=5) ORDER BY ?x LIMIT 1`
 refuses, while `ORDER BY ?x ?s` is admitted. Equality fixes a value but not
 its spelling. After `FILTER(?x=1)` the key `sameTerm(?x,1)` can still
-separate integer `1` from decimal `1.0`.
+separate integer `1` from decimal `1.0`. Likewise, a filter that fixes a
+dateTime instant leaves its spelling and time zone free. Use `sameTerm`
+in the filter when the written form matters.
 
 This check catches orders that are constant by accident. It does not
 simplify keys or decide whether a filter can match. For example, `?x-?x`

@@ -8,7 +8,7 @@
 //! always holds and a crash can only ever leave the *benign* opposite: **bytes with no index row**.
 //! Those are ORPHANS — they cost disk but are never observable through the LDP surface (a read goes
 //! index-first, so it never sees them). The composite store reclaims superseded and deleted bytes
-//! INLINE right after the index commit that drops their reference, so in steady state orphans come
+//! through the reclaim queue after the index commit that drops their reference, so in steady state orphans come
 //! only from: a crash (or a failed best-effort blob delete) between that commit and the reclaim; a
 //! write or create whose index commit fails (e.g. a missing parent), orphaning the bytes it already
 //! PUT; and a concurrent same-IRI writer whose superseded key the winning commit never observed. This
@@ -24,7 +24,7 @@
 //!    there are none — see Finding 2), then for each delete candidate RE-CHECKS it against that fresh
 //!    set AND RE-STATS its current `last_modified` + `generation` ([`BlobStore::stat`]) — see the
 //!    snapshot-staleness race below,
-//! 5. deletes a candidate **iff** it is STILL unreferenced (fresh index) AND STILL old enough (fresh
+//! 5. submits a candidate for reclaim **iff** it is STILL unreferenced (fresh index) AND STILL old enough (fresh
 //!    stat, not rewritten): a VERSIONED candidate via an ATOMIC compare-and-delete
 //!    ([`BlobStore::delete_if_unchanged`]) that removes the key only while its current `generation` (a
 //!    true write version) still equals the SNAPSHOT witness; a VERSIONLESS candidate (no native write
@@ -136,6 +136,7 @@ use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
 
 use super::blob::{BlobEntry, BlobError, BlobStore};
+use super::reclaim::{self, Outcome};
 use super::sparq::{SparqClient, SparqError};
 
 /// The default grace window: an unreferenced blob younger than this is PROTECTED (it may be a
@@ -167,10 +168,10 @@ impl Default for ReconcileOptions {
 /// The outcome of one reconciler sweep. Counts partition the scanned blobs so the totals reconcile in
 /// BOTH modes:
 /// - `scanned == referenced + orphaned`, and
-/// - `orphaned == deleted + would_delete + too_young + skipped_unknown_age + skipped_revalidated +
+/// - `orphaned == deleted + queued + would_delete + too_young + skipped_unknown_age + skipped_revalidated +
 ///   delete_errors`.
 ///
-/// The deletable orphans split by mode: a real run increments [`deleted`](Self::deleted), a dry run
+/// A real run increments [`deleted`](Self::deleted) or [`queued`](Self::queued). A dry run
 /// increments [`would_delete`](Self::would_delete) (it touches nothing) — so the partition invariant
 /// holds whether or not deletes ran. [`skipped_revalidated`](Self::skipped_revalidated) is the
 /// fresh-recheck disposition (Finding 1): a candidate that, at delete time, turned out to be referenced
@@ -182,10 +183,12 @@ pub struct ReconcileReport {
     /// Blobs referenced at classification time. Inserts belonging to an orphaned
     /// document can subsequently be removed as part of that document's reclaim.
     pub referenced: usize,
-    /// Unreferenced blobs (orphan candidates) — the sum of the six dispositions below.
+    /// Unreferenced blobs (orphan candidates) — the sum of the dispositions below.
     pub orphaned: usize,
     /// Orphans that were old enough, passed the fresh re-check, and were DELETED (0 on a dry run).
     pub deleted: usize,
+    /// Accepted for delayed cleanup, including candidates already waiting.
+    pub queued: usize,
     /// Orphans that WOULD be deleted but were not, because this was a dry run. The dry-run counterpart
     /// of [`deleted`](Self::deleted): on a real run this is always 0, on a dry run it carries the
     /// deletable count (so the partition holds in both modes and operators see what a real run would
@@ -230,8 +233,8 @@ pub enum ReconcileError {
 
 /// Run ONE orphaned-bytes reconciliation sweep over the two storage seams.
 ///
-/// Lists every stored blob, diffs it against SPARQ's referenced-key set, and deletes the unreferenced
-/// blobs that are older than `opts.grace`. Returns a [`ReconcileReport`]; idempotent and safe to
+/// Lists every stored blob, diffs it against SPARQ's referenced-key set, and submits unreferenced
+/// blobs older than `opts.grace` to the reclaim queue. Returns a [`ReconcileReport`]; idempotent and safe to
 /// re-run. See the module docs for the crash-consistency model + the grace-window rationale.
 ///
 /// `now` is taken from the wall clock; ages are `now - last_modified` (saturating, so a clock skew that
@@ -504,12 +507,13 @@ async fn reconcile_batch<S: SparqClient + ?Sized, B: BlobStore + ?Sized>(
 
         // A candidate the shared eligibility refused (rewritten / version-mismatch) is revalidated in BOTH
         // modes — never counted as deletable.
-        let plan = match plan {
+        let generation = match plan {
             DeletePlan::SkipRevalidated => {
                 report.skipped_revalidated += 1;
                 continue;
             }
-            deletable => deletable,
+            DeletePlan::DeleteCas(generation) => Some(generation),
+            DeletePlan::DeleteUnconditional => None,
         };
 
         if opts.dry_run {
@@ -521,69 +525,15 @@ async fn reconcile_batch<S: SparqClient + ?Sized, B: BlobStore + ?Sized>(
             continue;
         }
 
-        // A stop after removing the document's row, but before beginning its
-        // reclaim, leaves its append records referenced. Claim that document
-        // before deleting its base bytes so interrupted cleanup can be resumed.
-        let append_reclaim = match sparq.exists(&super::append_dir(&key)).await {
-            Ok(false) => false,
-            Ok(true) => match sparq.begin_reclaim(&key).await {
-                Ok(true) => true,
-                Ok(false) => {
-                    report.skipped_revalidated += 1;
-                    continue;
-                }
-                Err(_) => {
-                    report.delete_errors += 1;
-                    continue;
-                }
-            },
-            Err(_) => {
-                report.delete_errors += 1;
-                continue;
-            }
-        };
-        let deleted = match plan {
-            // The atomic compare-and-delete on the SNAPSHOT generation. `delete_if_unchanged` removes the
-            // key ONLY while its current `generation` still equals the witness, with the compare + remove in
-            // ONE critical section. This CLOSES the residual stat→delete TOCTOU (Finding 1) AND is
-            // clock-independent (the HIGH fix): a recreate that rewrites the bytes after our fresh stat bumps
-            // the generation — even in the same `SystemTime` tick — so the CAS sees the mismatch and returns
-            // `false` (recorded `skipped_revalidated`, NOT deleted). A genuine backend failure is recorded
-            // under `delete_errors` and the sweep CONTINUES (one bad key never aborts the whole GC).
-            DeletePlan::DeleteCas(snapshot_gen) => {
-                blob.delete_if_unchanged(&key, snapshot_gen).await
-            }
-            // The versionless unconditional-delete path (safe under unique-per-write keys). A backend delete
-            // failure is recorded and the sweep CONTINUES.
-            DeletePlan::DeleteUnconditional => blob.delete(&key).await.map(|_| true),
-            // Unreachable: SkipRevalidated `continue`d above.
-            DeletePlan::SkipRevalidated => {
-                unreachable!("revalidated candidates were already skipped")
-            }
-        };
-        match deleted {
-            Ok(true) => {
-                if append_reclaim
-                    && (super::reclaim_append_records(sparq, blob, &key)
-                        .await
-                        .is_err()
-                        || sparq.end_reclaim(&key).await.is_err())
-                {
-                    report.delete_errors += 1;
-                } else {
-                    report.deleted += 1;
-                }
-            }
-            Ok(false) => {
-                if append_reclaim {
-                    let _ = sparq.end_reclaim(&key).await;
-                }
-                report.skipped_revalidated += 1;
-            }
+        // Even an old orphan might have lost its last reference only just now.
+        match reclaim::claim(sparq, blob, &key, generation).await {
+            Ok(Outcome::Deleted) => report.deleted += 1,
+            Ok(Outcome::Kept) => report.skipped_revalidated += 1,
+            #[cfg(not(target_arch = "wasm32"))]
+            Ok(Outcome::Queued) => report.queued += 1,
             Err(_) => report.delete_errors += 1,
         }
     }
-
     Ok(())
 }
 
@@ -592,18 +542,8 @@ async fn clean_pinned_appends<S: SparqClient + ?Sized, B: BlobStore + ?Sized>(
     blob: &B,
     key: &str,
 ) -> Result<(), ()> {
-    // begin_reclaim checks the live graph atomically, including holds and
-    // history. A snapshot pin protects the bytes only, never the live edges.
-    if sparq
-        .exists(&super::append_dir(key))
-        .await
-        .map_err(|_| ())?
-        && sparq.begin_reclaim(key).await.map_err(|_| ())?
-    {
-        super::reclaim_append_records(sparq, blob, key)
-            .await
-            .map_err(|_| ())?;
-        sparq.end_reclaim(key).await.map_err(|_| ())?;
+    if sparq.exists(&super::append_dir(key)).await.map_err(|_| ())? {
+        reclaim::claim(sparq, blob, key, None).await.map_err(|_| ())?;
     }
     Ok(())
 }
@@ -687,11 +627,12 @@ where
                 Ok(report) => {
                     eprintln!(
                         "reconciler sweep complete: scanned={} orphaned={} deleted={} \
-                         would_delete={} too_young={} skipped_unknown_age={} \
+                         queued={} would_delete={} too_young={} skipped_unknown_age={} \
                          skipped_revalidated={} delete_errors={}",
                         report.scanned,
                         report.orphaned,
                         report.deleted,
+                        report.queued,
                         report.would_delete,
                         report.too_young,
                         report.skipped_unknown_age,
@@ -886,9 +827,10 @@ mod tests {
         assert_eq!(report.deleted, 1); // only "old-orphan"
                                        // "young-orphan" + "undated-orphan"(now) are both inside the 60s window ⇒ too_young.
         assert_eq!(report.too_young, 2);
-        // The SIX dispositions of an orphan must sum to `orphaned` (the full partition).
+        // The dispositions of an orphan must sum to `orphaned` (the full partition).
         assert_eq!(
             report.deleted
+                + report.queued
                 + report.would_delete
                 + report.too_young
                 + report.skipped_unknown_age
@@ -961,6 +903,7 @@ mod tests {
         // The partition invariant must hold in DRY-RUN mode too.
         assert_eq!(
             report.deleted
+                + report.queued
                 + report.would_delete
                 + report.too_young
                 + report.skipped_unknown_age
@@ -1251,6 +1194,7 @@ mod tests {
         // The partition holds in dry-run mode.
         assert_eq!(
             report.deleted
+                + report.queued
                 + report.would_delete
                 + report.too_young
                 + report.skipped_unknown_age
@@ -1323,6 +1267,7 @@ mod tests {
         // The partition still holds.
         assert_eq!(
             report.deleted
+                + report.queued
                 + report.would_delete
                 + report.too_young
                 + report.skipped_unknown_age

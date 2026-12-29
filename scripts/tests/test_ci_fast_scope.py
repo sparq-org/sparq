@@ -245,6 +245,7 @@ class Plan(PlannerCase):
             "crates/sparq-mcp/src/lib.rs",
             "crates/sparq-merkle-suite/src/lib.rs",
             "crates/sparq-mpc/src/lib.rs",
+            "crates/sparq-n3-patch/src/lib.rs",
             "crates/sparq-parse/src/lib.rs",
             "crates/sparq-policy-wasm/src/lib.rs",
             "crates/sparq-policy/src/lib.rs",

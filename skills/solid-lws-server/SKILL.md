@@ -250,6 +250,15 @@ instance. See the [Kubernetes and ECS recipes](../../deploy/lws-handover.md)
 and the native storage guide for the Rust `drain::Drain` API. Clients that never
 finish a request cannot hold the lock beyond the [time limits](references/native-storage.md#time-limits).
 
+Solid startup resumes interrupted blob cleanup before seeding. If a delete fails,
+startup logs the error, keeps its marker and continues with the next key. Every deletion,
+including orphan reconciliation, first commits an index marker and respects
+snapshot pins. By default cleanup runs inline. Native integrations can call
+`CompositeStore::delay_reclaims(delay, drain)` once before
+`Store::finish_reclaims()` to share a timer queue with the orphan sweep.
+`ReconcileReport::queued` counts delayed candidates separately from deletes.
+Draining stops the worker. Recovered markers wait the full delay again.
+
 ### How to run the P0-9 measurement
 
 From the repository root, select a disk-backed scratch directory and inspect its
@@ -670,7 +679,8 @@ proof fails because its `jti` is replay-protected. A valid token proves identity
 but does not bypass WAC; the applicable resource or inherited container ACL
 must grant the requested `acl:Read`, `acl:Write`, `acl:Append`, or
 `acl:Control` mode. An N3 `PATCH` with a `solid:where` or `solid:deletes` reads the target, so
-it needs `acl:Read` too (`acl:Control` for an `.acl`). A `PUT`'s or `PATCH`'s response carries
+it needs `acl:Read` too (`acl:Control` for an `.acl`). The patch must have the type
+`solid:InsertDeletePatch`; without it the answer is `422`. A `PUT`'s or `PATCH`'s response carries
 the new `ETag` only to a writer that may read the target. An insert-only `PATCH` by a writer
 without `acl:Read` stores N-Triples lines beside the document, without reading or rewriting
 its bytes. Readers see those lines in its Turtle, N-Triples or N-Quads representation,

@@ -52,7 +52,7 @@ pub(crate) fn enter(label: String) -> usize {
         d.set(v + 1);
         v
     });
-    NODES.with(|n| {
+    let index = NODES.with(|n| {
         let mut n = n.borrow_mut();
         n.push(Node {
             label,
@@ -63,7 +63,11 @@ pub(crate) fn enter(label: String) -> usize {
             est: None,
         });
         n.len() - 1
-    })
+    });
+    // Every node needs its own cap flags, whichever operator opened it.
+    #[cfg(feature = "value-join")]
+    super::eqjoin::trace_enter(index);
+    index
 }
 
 pub(crate) fn exit(idx: usize, rows: usize, nanos: u64) {
@@ -97,6 +101,27 @@ pub(crate) fn set_est(idx: usize, est: f64) {
             node.est = Some(est);
         }
     });
+}
+
+/// Commit the input order and direction only once the plan finishes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn rename(index: usize, label: String) {
+    NODES.with_borrow_mut(|nodes| {
+        if let Some(node) = nodes.get_mut(index) {
+            node.label = label;
+        }
+    });
+}
+
+/// Discard the children of a path group when the written order takes over.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn checkpoint() -> usize {
+    NODES.with_borrow(Vec::len)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn rewind(mark: usize) {
+    NODES.with_borrow_mut(|nodes| nodes.truncate(mark));
 }
 
 /// Drains the recorded nodes (pre-order). Call before the guard drops.

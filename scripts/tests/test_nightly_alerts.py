@@ -530,13 +530,13 @@ class Cancelled(AlertCase):
         self.assertEqual(self.github.issues[0].get("state"), "closed")
 
     def test_catch_up_distinguishes_a_timeout_from_a_replaced_run(self):
-        self.finished(28, "cancelled", 0, "miri.yml", "schedule")
+        self.finished(28, "cancelled", 0, "codeql.yml", "schedule")
         self.github.jobs[28] = [job("slow", "cancelled", self.TIMEOUT, runner_id=42)]
         self.finished(29, "cancelled", 0, "post-merge.yml", "push")
         self.github.jobs[29] = [job("waiting", "cancelled", self.SUPERSEDED, runner_id=0)]
         self.catch_up()
         self.assertEqual([i["title"] for i in self.github.issues],
-                         ["[nightly] miri.yml failures on main"])
+                         ["[nightly] codeql.yml failures on main"])
         self.assertIn(self.TIMEOUT, self.body)
         self.assertIn("[`slow`](https://x.test/28/job/0)", self.body)
         self.assertNotIn("check-runs/2900/annotations", self.github.asked)

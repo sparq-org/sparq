@@ -125,6 +125,10 @@ fn select_bindings(
     if let Some(b) = filter_probe::try_root(graph, local, pattern, false)? {
         return Ok(b);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        local.path_groups = path_group::projected(pattern) && path_group::enabled(pattern);
+    }
     eval_query_root(graph, local, pattern)
 }
 
@@ -930,6 +934,10 @@ pub fn eval_ask(graph: &Graph, pattern: &GraphPattern) -> Result<bool, String> {
     if let Some(b) = filter_probe::try_root(graph, &mut local, &simplified, true)? {
         budget::check(b.rows.len())?;
         return Ok(!b.rows.is_empty());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        local.path_groups = path_group::enabled(&simplified);
     }
     let sliced = GraphPattern::Slice {
         inner: Box::new(simplified.into_owned()),

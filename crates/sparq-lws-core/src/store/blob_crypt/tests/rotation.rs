@@ -31,6 +31,50 @@ async fn reencrypt_reports_unfinished_cleanup_and_retries_even_for_a_current_env
     assert_eq!(f.backend.list().await.unwrap().len(), 1);
 }
 
+/// A replaced body whose deletion is delayed is no failure to re-encrypt, but the pass is not
+/// complete while it exists either.
+#[tokio::test]
+async fn reencrypt_reports_replaced_bodies_that_wait_for_their_deletion() {
+    let delay = std::time::Duration::from_secs(60);
+    let f = Fixture::new();
+    // Unlike the fixture's store, this one shares the index's lifecycle, as a server's does.
+    let plain = CompositeStore::new((*f.index).clone(), f.backend.clone());
+    plain
+        .write(ALICE, Bytes::from_static(b"base"), "text/turtle")
+        .await
+        .unwrap();
+    plain
+        .append(ALICE, Bytes::from_static(b"insert"))
+        .await
+        .unwrap();
+    let store = plain
+        .encrypt_blobs(f.provider.clone(), CryptScheme::Solid, f.options())
+        .await
+        .unwrap();
+    let drain = crate::drain::Drain::new(None).unwrap();
+    store.delay_reclaims(delay, drain.clone()).unwrap();
+    drain.ready(|| None);
+    let pod = BlobScope(POD.into());
+    for _ in 0..2 {
+        let error = store.reencrypt(&pod).await.unwrap_err().to_string();
+        let expected = "0 bodies not re-encrypted; 2 replaced plaintext bodies of any pod wait";
+        assert!(error.contains(expected), "{error}");
+        assert!(has_plaintext(&f).await);
+    }
+    tokio::time::pause();
+    tokio::time::advance(delay * 2).await;
+    tokio::time::resume();
+    tokio::time::timeout(delay / 2, async {
+        while !f.index.reclaiming().await.unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the claims were carried out");
+    store.reencrypt(&pod).await.unwrap();
+    assert!(!has_plaintext(&f).await);
+}
+
 /// Whether any stored object is still plaintext.
 async fn has_plaintext(f: &Fixture) -> bool {
     let mut found = false;
