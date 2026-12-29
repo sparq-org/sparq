@@ -477,3 +477,24 @@ tests here run those on a thread with a larger stack. Release builds are within 
 `tests/size_limits.rs` covers each limit, the shapes on both sides of it, nested
 constructs and long lists that must be read in time, and ordinary long requests that
 must still parse.
+
+## 20. Print one level of solution modifiers at a time
+
+`Display` in `src/algebra.rs` reverses the order of `build_select` once per
+query level. A second slice, projection, duplicate modifier or ordering
+starts a subquery. In particular, printing an outer `LIMIT 1` over an inner
+`LIMIT 5` preserves both limits. The other query forms use their own
+projection rules, and an update's `WHERE` prints a group graph pattern.
+
+The printer restores aggregate calls at their uses within each SELECT,
+keeps grouping, HAVING and trailing VALUES in order, and preserves expression
+precedence and graph pattern scope. Long filters, paths, unions and triples
+blocks follow the association rule in §17. Deep queries reuse delimiters
+to stay within the nesting limit. The grammar and public algebra are unchanged.
+
+`tests/roundtrip.rs` compares the parsed algebra before and after printing.
+The workspace adds seeded cases in `sparq-metamorph`, the W3C query and
+update corpus in `sparq-conformance`, and a `PodStore` comparison in
+`sparq-solid`. Fresh aggregate variables are compared by binding position
+and use. The tests also identify the internal names and caller-built shapes
+which have no exact spelling in SPARQL.

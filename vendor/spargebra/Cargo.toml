@@ -80,6 +80,10 @@ path = "tests/custom_aggregate_distinct.rs"
 name = "size_limits"
 path = "tests/size_limits.rs"
 
+[[test]]
+name = "roundtrip"
+path = "tests/roundtrip.rs"
+
 [dependencies.oxilangtag]
 version = "0.1"
 

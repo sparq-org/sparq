@@ -4,6 +4,45 @@ pub use oxrdf::{BlankNode, Literal, NamedNode, NamedOrBlankNode, Term, Triple, V
 use std::fmt;
 use std::fmt::Write;
 
+/// With the Unicode pre-pass, even the second backslash of an escaped
+/// backslash starts a codepoint escape. Spell the following u/U as its
+/// codepoint so that the pre-pass restores the intended literal token.
+pub(crate) fn sparql_term<'a>(term: impl Into<oxrdf::TermRef<'a>>) -> impl fmt::Display {
+    SparqlTerm(term.into())
+}
+
+struct SparqlTerm<'a>(oxrdf::TermRef<'a>);
+
+impl fmt::Display for SparqlTerm<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(feature = "standard-unicode-escaping")]
+        if let oxrdf::TermRef::Literal(literal) = self.0 {
+            if literal.value().contains(r"\u") || literal.value().contains(r"\U") {
+                let token = literal.to_string();
+                if crate::parser::unescape_unicode_codepoints(&token) == token {
+                    return f.write_str(&token);
+                }
+                return f.write_str(
+                    &token
+                        .replace(r"\\u", r"\\\u0075")
+                        .replace(r"\\U", r"\\\u0055"),
+                );
+            }
+        }
+        #[cfg(all(feature = "standard-unicode-escaping", feature = "sparql-12"))]
+        if let oxrdf::TermRef::Triple(t) = self.0 {
+            return write!(
+                f,
+                "<<( {} {} {} )>>",
+                t.subject,
+                t.predicate,
+                Self(t.object.as_ref())
+            );
+        }
+        self.0.fmt(f)
+    }
+}
+
 /// The union of [IRIs](https://www.w3.org/TR/rdf11-concepts/#dfn-iri), [literals](https://www.w3.org/TR/rdf11-concepts/#dfn-literal) and [triples](https://www.w3.org/TR/rdf11-concepts/#dfn-rdf-triple).
 ///
 /// The default string formatter is returning an N-Triples, Turtle, and SPARQL compatible representation.
@@ -20,7 +59,7 @@ impl fmt::Display for GroundTerm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NamedNode(node) => node.fmt(f),
-            Self::Literal(literal) => literal.fmt(f),
+            Self::Literal(literal) => sparql_term(literal).fmt(f),
             #[cfg(feature = "sparql-12")]
             Self::Triple(triple) => write!(
                 f,
@@ -437,7 +476,7 @@ impl fmt::Display for TermPattern {
                 }
                 term.fmt(f)
             }
-            Self::Literal(term) => term.fmt(f),
+            Self::Literal(term) => sparql_term(term).fmt(f),
             #[cfg(feature = "sparql-12")]
             Self::Triple(triple) => write!(f, "<<( {triple} )>>"),
             Self::Variable(var) => var.fmt(f),
@@ -584,7 +623,7 @@ impl fmt::Display for GroundTermPattern {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NamedNode(term) => term.fmt(f),
-            Self::Literal(term) => term.fmt(f),
+            Self::Literal(term) => sparql_term(term).fmt(f),
             Self::Variable(var) => var.fmt(f),
             #[cfg(feature = "sparql-12")]
             Self::Triple(triple) => write!(f, "<<( {triple} )>>"),

@@ -2,7 +2,46 @@
 
 use crate::term::*;
 use oxrdf::LiteralRef;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+
+// Invert parser::not_empty_fold. Above LONGEST_LEFT_CHAIN, only flatten a
+// tree built by pairing adjacent operands in rounds. Otherwise preserve any
+// longer left spine by keeping its first part in parentheses or braces.
+fn chain<T>(mut root: &T, split: impl Fn(&T) -> Option<(&T, &T)> + Copy) -> Vec<&T> {
+    use crate::parser::LONGEST_LEFT_CHAIN;
+
+    fn paired<'a, T>(
+        node: &'a T,
+        split: impl Fn(&T) -> Option<(&T, &T)> + Copy,
+        operands: &mut Vec<&'a T>,
+    ) -> Option<usize> {
+        if let Some((a, b)) = split(node) {
+            let left = paired(a, split, operands)?;
+            let right = paired(b, split, operands)?;
+            (left.is_power_of_two() && right <= left).then_some(left + right)
+        } else {
+            operands.push(node);
+            Some(1)
+        }
+    }
+
+    let mut operands = Vec::new();
+    if paired(root, split, &mut operands).is_some_and(|n| n > LONGEST_LEFT_CHAIN) {
+        return operands;
+    }
+    operands.clear();
+    while operands.len() + 1 < LONGEST_LEFT_CHAIN {
+        let Some((left, right)) = split(root) else {
+            break;
+        };
+        operands.push(right);
+        root = left;
+    }
+    operands.push(root);
+    operands.reverse();
+    operands
+}
 
 /// A [property path expression](https://www.w3.org/TR/sparql11-query/#defn_PropertyPathExpr).
 #[derive(Eq, PartialEq, Debug, Clone, Hash)]
@@ -18,6 +57,52 @@ pub enum PropertyPathExpression {
 }
 
 impl PropertyPathExpression {
+    // PathAlternative, PathSequence, PathEltOrInverse, PathElt, PathPrimary
+    // in increasing precedence. Only deep patterns need the minimal spelling.
+    fn fmt_compact(&self, f: &mut fmt::Formatter<'_>, minimum: u8) -> fmt::Result {
+        let level = match self {
+            Self::Alternative(..) => 1,
+            Self::Sequence(..) => 2,
+            Self::Reverse(_) => 3,
+            Self::ZeroOrMore(_) | Self::OneOrMore(_) | Self::ZeroOrOne(_) => 4,
+            Self::NamedNode(_) | Self::NegatedPropertySet(_) => return fmt::Display::fmt(self, f),
+        };
+        if level < minimum {
+            f.write_str("(")?;
+        }
+        match self {
+            Self::Alternative(..) | Self::Sequence(..) => {
+                let steps = chain(self, |p| match (level, p) {
+                    (1, Self::Alternative(a, b)) | (2, Self::Sequence(a, b)) => Some((a, b)),
+                    _ => None,
+                });
+                for (i, step) in steps.into_iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(if level == 1 { " | " } else { " / " })?;
+                    }
+                    step.fmt_compact(f, level + 1)?;
+                }
+            }
+            Self::Reverse(p) => {
+                f.write_str("^")?;
+                p.fmt_compact(f, 4)?;
+            }
+            Self::ZeroOrMore(p) | Self::OneOrMore(p) | Self::ZeroOrOne(p) => {
+                p.fmt_compact(f, 5)?;
+                f.write_str(match self {
+                    Self::ZeroOrMore(_) => "*",
+                    Self::OneOrMore(_) => "+",
+                    _ => "?",
+                })?;
+            }
+            _ => (),
+        }
+        if level < minimum {
+            f.write_str(")")?;
+        }
+        Ok(())
+    }
+
     /// Formats using the [SPARQL S-Expression syntax](https://jena.apache.org/documentation/notes/sse.html).
     pub(crate) fn fmt_sse(&self, f: &mut impl fmt::Write) -> fmt::Result {
         match self {
@@ -267,62 +352,228 @@ impl Expression {
     }
 }
 
+// Aggregate calls are replaced with fresh variables by the parser. Expand
+// those variables at their uses, only within the SELECT that binds them.
+type AggregateMap<'a> = BTreeMap<&'a Variable, (usize, &'a AggregateExpression)>;
+
+#[derive(Clone, Copy, Default)]
+struct FormatContext<'a> {
+    calls: Option<&'a AggregateMap<'a>>,
+    end: usize,
+    tree_depth: usize,
+}
+
+impl<'a> FormatContext<'a> {
+    // A legal flat expression, path or UNION can exceed the parser's
+    // delimiter budget when every operator gets its own parentheses.
+    fn for_pattern(pattern: &GraphPattern) -> Self {
+        Self {
+            tree_depth: crate::parser::pattern_depth(pattern),
+            ..Self::default()
+        }
+    }
+
+    fn compact(self) -> bool {
+        self.tree_depth >= crate::parser::MAX_RECURSION_DEPTH
+    }
+
+    fn position(self, var: &Variable) -> Option<usize> {
+        let &(index, _) = self.calls?.get(var)?;
+        (index < self.end).then_some(index)
+    }
+
+    // An EXISTS inside an argument can refer to a previously read call.
+    // Shrinking the range also terminates on cyclic, caller-built bindings.
+    fn get(self, var: &Variable) -> Option<Sparql<'a, AggregateExpression>> {
+        let &(index, call) = self.calls?.get(var)?;
+        (index < self.end).then_some(Sparql(call, Self { end: index, ..self }))
+    }
+}
+
+struct Sparql<'a, T>(&'a T, FormatContext<'a>);
+
 impl fmt::Display for Expression {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NamedNode(node) => node.fmt(f),
-            Self::Literal(l) => l.fmt(f),
-            Self::Variable(var) => var.fmt(f),
-            Self::Or(a, b) => write!(f, "({a} || {b})"),
-            Self::And(a, b) => write!(f, "({a} && {b})"),
-            Self::Equal(a, b) => {
-                write!(f, "({a} = {b})")
-            }
-            Self::SameTerm(a, b) => {
-                write!(f, "sameTerm({a}, {b})")
-            }
-            Self::Greater(a, b) => {
-                write!(f, "({a} > {b})")
-            }
-            Self::GreaterOrEqual(a, b) => write!(f, "({a} >= {b})"),
-            Self::Less(a, b) => {
-                write!(f, "({a} < {b})")
-            }
-            Self::LessOrEqual(a, b) => write!(f, "({a} <= {b})"),
-            Self::In(a, b) => {
-                write!(f, "({a} IN ")?;
-                write_arg_list(b, f)?;
-                f.write_str(")")
-            }
-            Self::Add(a, b) => {
-                write!(f, "{a} + {b}")
-            }
-            Self::Subtract(a, b) => {
-                write!(f, "{a} - {b}")
-            }
-            Self::Multiply(a, b) => {
-                write!(f, "{a} * {b}")
-            }
-            Self::Divide(a, b) => {
-                write!(f, "{a} / {b}")
-            }
-            Self::UnaryPlus(e) => write!(f, "+{e}"),
-            Self::UnaryMinus(e) => write!(f, "-{e}"),
-            Self::Not(e) => match e.as_ref() {
-                Self::Exists(p) => write!(f, "NOT EXISTS {{ {p} }}"),
-                e => write!(f, "!{e}"),
+        Sparql(self, FormatContext::default()).fmt(f)
+    }
+}
+
+impl<'a> fmt::Display for Sparql<'a, Expression> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use Expression as E;
+
+        let expr = |e: &'a Expression| Self(e, self.1);
+        let wrap = !self.1.compact() && self.precedence() <= Precedence::Relational;
+        if wrap {
+            f.write_str("(")?;
+        }
+        match self.0 {
+            E::NamedNode(node) => node.fmt(f),
+            E::Literal(l) => sparql_term(l).fmt(f),
+            E::Variable(var) => match self.1.get(var) {
+                Some(aggregate) => aggregate.fmt(f),
+                None => var.fmt(f),
             },
-            Self::FunctionCall(function, parameters) => {
+            E::Or(a, b) => self.binary(f, a, " || ", b),
+            E::And(a, b) => self.binary(f, a, " && ", b),
+            E::Equal(a, b) => self.binary(f, a, " = ", b),
+            E::SameTerm(a, b) => write!(f, "sameTerm({}, {})", expr(a), expr(b)),
+            E::Greater(a, b) => self.binary(f, a, " > ", b),
+            E::GreaterOrEqual(a, b) => self.binary(f, a, " >= ", b),
+            E::Less(a, b) => self.binary(f, a, " < ", b),
+            E::LessOrEqual(a, b) => self.binary(f, a, " <= ", b),
+            E::In(a, b) => {
+                expr(a).operand(f, expr(a).precedence() <= Precedence::Relational)?;
+                f.write_str(" IN ")?;
+                write_arg_list(b.iter().map(expr), f)
+            }
+            E::Add(a, b) => self.binary(f, a, " + ", b),
+            E::Subtract(a, b) => self.binary(f, a, " - ", b),
+            E::Multiply(a, b) => self.binary(f, a, " * ", b),
+            E::Divide(a, b) => self.binary(f, a, " / ", b),
+            E::UnaryPlus(e) | E::UnaryMinus(e) | E::Not(e) => {
+                if let E::Not(_) = self.0 {
+                    if let E::Exists(p) = e.as_ref() {
+                        return write!(f, "NOT EXISTS {}", SparqlGroup(p, self.1));
+                    }
+                    if self.1.compact() {
+                        match e.as_ref() {
+                            E::Equal(a, b) => return self.binary(f, a, " != ", b),
+                            E::In(a, b) => {
+                                expr(a)
+                                    .operand(f, expr(a).precedence() <= Precedence::Relational)?;
+                                f.write_str(" NOT IN ")?;
+                                return write_arg_list(b.iter().map(expr), f);
+                            }
+                            _ => (),
+                        }
+                    }
+                    f.write_str("!")?;
+                } else if matches!(self.0, E::UnaryPlus(_)) {
+                    f.write_str("+")?;
+                } else {
+                    f.write_str("-")?;
+                }
+                // A sign takes a primary expression. Only SPARQL 1.2 allows
+                // another unary expression directly after '!'.
+                let nested = matches!(e.as_ref(), E::UnaryPlus(_) | E::UnaryMinus(_) | E::Not(_))
+                    && !(cfg!(feature = "sparql-12") && matches!(self.0, E::Not(_)));
+                expr(e).operand(f, nested || expr(e).precedence() < Precedence::Unary)
+            }
+            E::FunctionCall(function, parameters) => {
                 write!(f, "{function}")?;
-                write_arg_list(parameters, f)
+                write_arg_list(parameters.iter().map(expr), f)
             }
-            Self::Bound(v) => write!(f, "BOUND({v})"),
-            Self::Exists(p) => write!(f, "EXISTS {{ {p} }}"),
-            Self::If(a, b, c) => write!(f, "IF({a}, {b}, {c})"),
-            Self::Coalesce(parameters) => {
+            E::Bound(v) => write!(f, "BOUND({v})"),
+            E::Exists(p) => write!(f, "EXISTS {}", SparqlGroup(p, self.1)),
+            E::If(a, b, c) => write!(f, "IF({}, {}, {})", expr(a), expr(b), expr(c)),
+            E::Coalesce(parameters) => {
                 f.write_str("COALESCE")?;
-                write_arg_list(parameters, f)
+                write_arg_list(parameters.iter().map(expr), f)
             }
+        }?;
+        if wrap {
+            f.write_str(")")?;
+        }
+        Ok(())
+    }
+}
+
+// Both the arithmetic operators and the logical connectives associate to
+// the left. Comparisons may not be chained. Keep the established parentheses
+// on logical/relational expressions unless nesting depth is at a premium.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Precedence {
+    Or,
+    And,
+    Relational,
+    Additive,
+    Multiplicative,
+    Unary,
+}
+
+impl Sparql<'_, Expression> {
+    fn precedence(&self) -> Precedence {
+        use Expression as E;
+        use Precedence as P;
+
+        match self.0 {
+            E::Or(..) => P::Or,
+            E::And(..) => P::And,
+            E::Equal(..)
+            | E::Greater(..)
+            | E::GreaterOrEqual(..)
+            | E::Less(..)
+            | E::LessOrEqual(..)
+            | E::In(..) => P::Relational,
+            E::Not(e) if self.1.compact() && matches!(e.as_ref(), E::Equal(..) | E::In(..)) => {
+                P::Relational
+            }
+            E::Add(..) | E::Subtract(..) => P::Additive,
+            E::Multiply(..) | E::Divide(..) => P::Multiplicative,
+            _ => P::Unary,
+        }
+    }
+
+    fn binary(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        left: &Expression,
+        op: &str,
+        right: &Expression,
+    ) -> fmt::Result {
+        let level = self.precedence();
+        if self.1.compact() && level <= Precedence::And {
+            let operands = chain(self.0, |e| match (level, e) {
+                (Precedence::And, Expression::And(a, b))
+                | (Precedence::Or, Expression::Or(a, b)) => Some((a, b)),
+                _ => None,
+            });
+            for (i, operand) in operands.into_iter().enumerate() {
+                if i > 0 {
+                    f.write_str(op)?;
+                }
+                let operand = Sparql(operand, self.1);
+                operand.operand(f, operand.precedence() <= level)?;
+            }
+            return Ok(());
+        }
+        let lhs = Sparql(left, self.1);
+        let rhs = Sparql(right, self.1);
+        lhs.operand(
+            f,
+            lhs.precedence() < level
+                || (level == Precedence::Relational && lhs.precedence() == level),
+        )?;
+        f.write_str(op)?;
+        rhs.operand(f, rhs.precedence() <= level)
+    }
+
+    fn operand(&self, f: &mut fmt::Formatter<'_>, parentheses: bool) -> fmt::Result {
+        if parentheses && (self.1.compact() || self.precedence() > Precedence::Relational) {
+            write!(f, "({self})")
+        } else {
+            fmt::Display::fmt(self, f)
+        }
+    }
+
+    fn constraint(&self, f: &mut fmt::Formatter<'_>, keyword: &str) -> fmt::Result {
+        use Expression as E;
+
+        if self.1.compact()
+            && (matches!(
+                self.0,
+                E::Bound(_)
+                    | E::If(..)
+                    | E::Coalesce(_)
+                    | E::FunctionCall(..)
+                    | E::Exists(_)
+                    | E::SameTerm(..)
+            ) || matches!(self.0, E::Not(e) if matches!(e.as_ref(), E::Exists(_))))
+        {
+            write!(f, "{keyword} {self}")
+        } else {
+            write!(f, "{keyword}({self})")
         }
     }
 }
@@ -670,74 +921,415 @@ pub enum GraphPattern {
 
 impl fmt::Display for GraphPattern {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Bgp { patterns } => {
+        Sparql(self, FormatContext::for_pattern(self)).fmt(f)
+    }
+}
+
+// A SubSelect may occupy the whole GroupGraphPattern. Preserve existing
+// braces for ordinary queries. Reuse one pair for update WHERE and when
+// doubling each subselect's braces could exceed the parser's depth limit.
+pub(crate) struct SparqlGroup<'a>(&'a GraphPattern, FormatContext<'a>);
+
+impl<'a> SparqlGroup<'a> {
+    pub(crate) fn write_update(
+        pattern: &'a GraphPattern,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        Self(pattern, FormatContext::for_pattern(pattern)).write(f, true)
+    }
+
+    fn write(&self, f: &mut fmt::Formatter<'_>, reuse_braces: bool) -> fmt::Result {
+        use GraphPattern as G;
+
+        let pattern = Sparql(self.0, self.1);
+        match self.0 {
+            G::Slice { .. }
+            | G::Distinct { .. }
+            | G::Reduced { .. }
+            | G::Project { .. }
+            | G::OrderBy { .. }
+                if reuse_braces =>
+            {
+                fmt::Display::fmt(&pattern, f)
+            }
+            G::Group { .. } => fmt::Display::fmt(&pattern, f),
+            _ => write!(f, "{{ {pattern} }}"),
+        }
+    }
+}
+
+impl fmt::Display for SparqlGroup<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write(
+            f,
+            self.1.tree_depth > crate::parser::MAX_RECURSION_DEPTH / 2,
+        )
+    }
+}
+
+impl<'a> Sparql<'a, GraphPattern> {
+    // A FILTER applies to its enclosing group. Keep a nested filter (including
+    // the parser's Join(empty, Filter) from §6) in its own group.
+    fn before_operator(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if nested_filter(self.0) {
+            write!(f, "{{ {self} }}")
+        } else {
+            fmt::Display::fmt(self, f)
+        }
+    }
+
+    // Reverse GroupGraphPatternSub. A triples block may itself be a Join of
+    // paths and BGPs. Keep a block intact, including after a BIND or VALUES.
+    fn items(&self, filter: Option<&'a Expression>) -> (Vec<GroupItem<'a>>, CallOrder) {
+        use GraphPattern as G;
+        use GroupItem as I;
+
+        let mut p = self.0;
+        let mut items = Vec::new();
+        let mut separators = 0;
+        let mut next_block = false;
+        loop {
+            let (item, prefix) = match p {
+                _ if triples_block(p) => (I::Triples(p), None),
+                _ if (!items.is_empty() || filter.is_some()) && nested_filter(p) => {
+                    (I::First(p), None)
+                }
+                G::Join { left, right } => {
+                    let item = if triples_block(right) {
+                        I::Triples(right)
+                    } else {
+                        I::Join(right)
+                    };
+                    (item, Some(left))
+                }
+                G::Extend {
+                    inner,
+                    variable,
+                    expression,
+                } => (I::Bind(variable, expression), Some(inner)),
+                G::LeftJoin {
+                    left,
+                    right,
+                    expression,
+                } => (I::Optional(right, expression.as_ref()), Some(left)),
+                G::Minus { left, right } => (I::Minus(right), Some(left)),
+                #[cfg(feature = "sep-0006")]
+                G::Lateral { left, right } => (I::Lateral(right), Some(left)),
+                _ => (I::First(p), None),
+            };
+            let block = matches!(item, I::Triples(_));
+            separators += usize::from(block && next_block);
+            next_block = block;
+            items.push(item);
+            let Some(left) = prefix else { break };
+            p = left;
+        }
+
+        // The parser hoists all FILTERs and conjoins them in source order.
+        // Put them back between adjacent blocks when possible: braces there
+        // would split a shared blank node label across different groups.
+        let filters = match filter {
+            Some(expr) if separators > 1 || self.1.end > 0 => chain(expr, |e| match e {
+                Expression::And(a, b) => Some((a, b)),
+                _ => None,
+            }),
+            Some(expr) => vec![expr],
+            None => Vec::new(),
+        };
+
+        // Aggregate bindings are ordered by first occurrence in the text.
+        // Merge the two ordered lists, emitting a FILTER introducing a call
+        // before an item that needs the call to have been seen.
+        let mut order = CallOrder::default();
+        if self.1.end == 0 && filters.is_empty() {
+            items.reverse();
+            return (items, order);
+        }
+        let mut ordered = Vec::with_capacity(items.len() + filters.len());
+        let mut conditions = filters
+            .into_iter()
+            .map(I::Filter)
+            .map(|c| (c.calls(self.1), c))
+            .peekable();
+        for item in items.into_iter().rev() {
+            let calls = item.calls(self.1);
+            while let Some((prior, condition)) = conditions.next_if(|(prior, _)| {
+                prior.required < calls.required
+                    || (matches!(item, I::Triples(_))
+                        && matches!(ordered.last(), Some(I::Triples(_))))
+            }) {
+                order.append(prior);
+                ordered.push(condition);
+            }
+            order.append(calls);
+            ordered.push(item);
+        }
+        for (prior, condition) in conditions {
+            order.append(prior);
+            ordered.push(condition);
+        }
+        (ordered, order)
+    }
+
+    fn sequence(&self, f: &mut fmt::Formatter<'_>, filter: Option<&'a Expression>) -> fmt::Result {
+        let mut previous_block = false;
+        for (i, item) in self.items(filter).0.into_iter().enumerate() {
+            if i != 0 {
+                f.write_str(" ")?;
+            }
+            item.write(f, self.1, previous_block)?;
+            previous_block = matches!(item, GroupItem::Triples(_));
+        }
+        Ok(())
+    }
+
+    fn calls(&self) -> CallOrder {
+        use GraphPattern as G;
+
+        match self.0 {
+            G::Filter { inner, expr } => Sparql(inner.as_ref(), self.1).items(Some(expr)).1,
+            G::Graph { inner, .. } | G::Service { inner, .. } => {
+                Sparql(inner.as_ref(), self.1).calls()
+            }
+            G::Union { left, right } => {
+                let mut order = Sparql(left.as_ref(), self.1).calls();
+                order.append(Sparql(right.as_ref(), self.1).calls());
+                order
+            }
+            G::Join { .. } | G::Extend { .. } | G::Minus { .. } | G::LeftJoin { .. } => {
+                self.items(None).1
+            }
+            #[cfg(feature = "sep-0006")]
+            G::Lateral { .. } => self.items(None).1,
+            // Subselects own their aggregates.
+            _ => CallOrder::default(),
+        }
+    }
+}
+
+// Range of aggregate binding positions in a piece of syntax. If A and B
+// are calls 0 and 1, printing A+B needs no earlier calls, whereas B alone
+// needs A to have appeared first.
+#[derive(Clone, Copy, Default)]
+struct CallOrder {
+    required: usize,
+    end: usize,
+}
+
+impl CallOrder {
+    fn append(&mut self, other: Self) {
+        if other.required > self.end {
+            self.required = other.required;
+        }
+        self.end = self.end.max(other.end);
+    }
+}
+
+enum GroupItem<'a> {
+    First(&'a GraphPattern),
+    Triples(&'a GraphPattern),
+    Join(&'a GraphPattern),
+    Bind(&'a Variable, &'a Expression),
+    Filter(&'a Expression),
+    Optional(&'a GraphPattern, Option<&'a Expression>),
+    Minus(&'a GraphPattern),
+    #[cfg(feature = "sep-0006")]
+    Lateral(&'a GraphPattern),
+}
+
+impl GroupItem<'_> {
+    fn calls(&self, bindings: FormatContext<'_>) -> CallOrder {
+        if bindings.end == 0 {
+            return CallOrder::default();
+        }
+        match *self {
+            Self::First(p) | Self::Join(p) | Self::Minus(p) => Sparql(p, bindings).calls(),
+            #[cfg(feature = "sep-0006")]
+            Self::Lateral(p) => Sparql(p, bindings).calls(),
+            Self::Bind(_, expr) | Self::Filter(expr) => {
+                let mut order = CallOrder::default();
+                expr.walk(&mut |e| match e {
+                    Expression::Variable(v) => {
+                        if let Some(index) = bindings.position(v) {
+                            order.append(CallOrder {
+                                required: index,
+                                end: index + 1,
+                            });
+                        }
+                    }
+                    Expression::Exists(p) => order.append(Sparql(p.as_ref(), bindings).calls()),
+                    _ => (),
+                });
+                order
+            }
+            Self::Optional(p, condition) => Sparql(p, bindings).items(condition).1,
+            Self::Triples(_) => CallOrder::default(),
+        }
+    }
+
+    fn write(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        bindings: FormatContext<'_>,
+        after_triples: bool,
+    ) -> fmt::Result {
+        use GraphPattern as G;
+
+        let pattern = |p| Sparql(p, bindings);
+        let group = |p| SparqlGroup(p, bindings);
+        match *self {
+            Self::First(p) => pattern(p).before_operator(f),
+            Self::Filter(expr) => Sparql(expr, bindings).constraint(f, "FILTER"),
+            Self::Triples(p) if after_triples => write!(f, "{}", group(p)),
+            Self::Triples(p) => write_triples(p, bindings, f),
+            Self::Join(right) => match right {
+                // Otherwise the right operand could modify the left one.
+                G::Join { .. }
+                | G::LeftJoin { .. }
+                | G::Minus { .. }
+                | G::Extend { .. }
+                | G::Filter { .. } => write!(f, "{}", group(right)),
+                #[cfg(feature = "sep-0006")]
+                G::Lateral { .. } => write!(f, "{}", group(right)),
+                _ => write!(f, "{}", pattern(right)),
+            },
+            Self::Bind(variable, expr) => {
+                write!(f, "BIND({} AS {variable})", Sparql(expr, bindings))
+            }
+            Self::Optional(right, Some(expr)) => {
+                f.write_str("OPTIONAL { ")?;
+                pattern(right).sequence(f, Some(expr))?;
+                f.write_str(" }")
+            }
+            Self::Optional(right @ G::Filter { .. }, None) => {
+                // A top-level FILTER would become the OPTIONAL condition.
+                write!(f, "OPTIONAL {{ {} }}", group(right))
+            }
+            Self::Optional(right, None) => write!(f, "OPTIONAL {}", group(right)),
+            Self::Minus(right) => write!(f, "MINUS {}", group(right)),
+            #[cfg(feature = "sep-0006")]
+            Self::Lateral(right) => write!(f, "LATERAL {}", group(right)),
+        }
+    }
+}
+
+fn nested_filter(p: &GraphPattern) -> bool {
+    use GraphPattern as G;
+
+    matches!(p, G::Filter { .. })
+        || matches!(p, G::Join { left, right }
+            if matches!(left.as_ref(), G::Bgp { patterns } if patterns.is_empty())
+                && matches!(right.as_ref(), G::Filter { .. }))
+}
+
+// Invert build_bgp. Adjacent triples coalesce into a single BGP.
+// A Join which is not one of the parser's fold shapes needs a separator.
+fn triples_block(pattern: &GraphPattern) -> bool {
+    use GraphPattern as G;
+
+    match pattern {
+        G::Bgp { patterns } => !patterns.is_empty(),
+        G::Path { .. } => true,
+        G::Join { .. } => {
+            let mut previous_bgp = false;
+            chain(pattern, |p| match p {
+                G::Join { left, right } => Some((left, right)),
+                _ => None,
+            })
+            .into_iter()
+            .all(|p| match p {
+                G::Bgp { patterns } if !previous_bgp && !patterns.is_empty() => {
+                    previous_bgp = true;
+                    true
+                }
+                G::Path { .. } => {
+                    previous_bgp = false;
+                    true
+                }
+                _ => false,
+            })
+        }
+        _ => false,
+    }
+}
+
+fn write_triples(
+    p: &GraphPattern,
+    bindings: FormatContext<'_>,
+    f: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
+    if let GraphPattern::Join { left, right } = p {
+        write_triples(left, bindings, f)?;
+        f.write_str(" ")?;
+        write_triples(right, bindings, f)
+    } else {
+        write!(f, "{}", Sparql(p, bindings))
+    }
+}
+
+impl<'a> fmt::Display for Sparql<'a, GraphPattern> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use GraphPattern as G;
+
+        let pattern = |p: &'a GraphPattern| Self(p, self.1);
+        let group = |p: &'a GraphPattern| SparqlGroup(p, self.1);
+        match self.0 {
+            G::Bgp { patterns } => {
                 for pattern in patterns {
                     write!(f, "{pattern} .")?
                 }
                 Ok(())
             }
-            Self::Path {
+            G::Path {
                 subject,
                 path,
                 object,
-            } => write!(f, "{subject} {path} {object} ."),
-            Self::Join { left, right } => {
-                match right.as_ref() {
-                    Self::LeftJoin { .. }
-                    | Self::Minus { .. }
-                    | Self::Extend { .. }
-                    | Self::Filter { .. } => {
-                        // The second block might be considered as a modification of the first one.
-                        write!(f, "{left} {{ {right} }}")
-                    }
-                    #[cfg(feature = "sep-0006")]
-                    Self::Lateral { .. } => {
-                        write!(f, "{left} {{ {right} }}")
-                    }
-                    _ => write!(f, "{left} {right}"),
-                }
-            }
-            Self::LeftJoin {
-                left,
-                right,
-                expression,
             } => {
-                if let Some(expr) = expression {
-                    write!(f, "{left} OPTIONAL {{ {right} FILTER({expr}) }}")
+                write!(f, "{subject} ")?;
+                if self.1.compact() {
+                    path.fmt_compact(f, 1)?;
                 } else {
-                    write!(f, "{left} OPTIONAL {{ {right} }}")
+                    path.fmt(f)?;
                 }
+                write!(f, " {object} .")
+            }
+            G::Join { .. } | G::Extend { .. } | G::LeftJoin { .. } | G::Minus { .. } => {
+                self.sequence(f, None)
             }
             #[cfg(feature = "sep-0006")]
-            Self::Lateral { left, right } => {
-                write!(f, "{left} LATERAL {{ {right} }}")
+            G::Lateral { .. } => self.sequence(f, None),
+            G::Filter { expr, inner } => pattern(inner).sequence(f, Some(expr)),
+            G::Union { left, right } if !self.1.compact() => {
+                write!(f, "{} UNION {}", group(left), group(right))
             }
-            Self::Filter { expr, inner } => {
-                write!(f, "{inner} FILTER({expr})")
+            G::Union { .. } => {
+                let arms = chain(self.0, |p| match p {
+                    G::Union { left, right } => Some((left, right)),
+                    _ => None,
+                });
+                for (i, arm) in arms.into_iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" UNION ")?;
+                    }
+                    group(arm).fmt(f)?;
+                }
+                Ok(())
             }
-            Self::Union { left, right } => write!(f, "{{ {left} }} UNION {{ {right} }}"),
-            Self::Graph { name, inner } => {
-                write!(f, "GRAPH {name} {{ {inner} }}")
+            G::Graph { name, inner } => {
+                write!(f, "GRAPH {name} {}", group(inner))
             }
-            Self::Extend {
-                inner,
-                variable,
-                expression,
-            } => write!(f, "{inner} BIND({expression} AS {variable})"),
-            Self::Minus { left, right } => write!(f, "{left} MINUS {{ {right} }}"),
-            Self::Service {
+            G::Service {
                 name,
                 inner,
                 silent,
             } => {
                 if *silent {
-                    write!(f, "SERVICE SILENT {name} {{ {inner} }}")
+                    write!(f, "SERVICE SILENT {name} {}", group(inner))
                 } else {
-                    write!(f, "SERVICE {name} {{ {inner} }}")
+                    write!(f, "SERVICE {name} {}", group(inner))
                 }
             }
-            Self::Values {
+            G::Values {
                 variables,
                 bindings,
             } => {
@@ -758,11 +1350,15 @@ impl fmt::Display for GraphPattern {
                 }
                 f.write_str(" }")
             }
-            Self::Group {
+            G::Group {
                 inner,
                 variables,
                 aggregates,
             } => {
+                if variables.is_empty() && aggregates.is_empty() {
+                    // A global group with no output columns has one empty row.
+                    return f.write_str("{SELECT * WHERE { }}");
+                }
                 f.write_str("{SELECT")?;
                 for (a, v) in aggregates {
                     write!(f, " ({v} AS {a})")?;
@@ -779,14 +1375,11 @@ impl fmt::Display for GraphPattern {
                 }
                 f.write_str("}")
             }
-            p => write!(
-                f,
-                "{{ {} }}",
-                SparqlGraphRootPattern {
-                    pattern: p,
-                    dataset: None
-                }
-            ),
+            p => {
+                f.write_str("{ ")?;
+                SparqlGraphRootPattern::Select(p, None).write(f, self.1.tree_depth)?;
+                f.write_str(" }")
+            }
         }
     }
 }
@@ -1209,114 +1802,314 @@ fn lookup_triple_pattern_variables<'a>(
     }
 }
 
-pub(crate) struct SparqlGraphRootPattern<'a> {
-    pattern: &'a GraphPattern,
-    dataset: Option<&'a QueryDataset>,
+// Query::Ask and Query::Construct use build_select's implicit SELECT *.
+// DESCRIBE can also have an explicit projection. An update WHERE, in
+// contrast, is a GroupGraphPattern with no implicit modifiers at all.
+pub(crate) enum SparqlGraphRootPattern<'a> {
+    Select(&'a GraphPattern, Option<&'a QueryDataset>),
+    Describe(&'a GraphPattern, Option<&'a QueryDataset>),
+    Where(&'a GraphPattern, Option<&'a QueryDataset>),
 }
 
-impl<'a> SparqlGraphRootPattern<'a> {
-    pub fn new(pattern: &'a GraphPattern, dataset: Option<&'a QueryDataset>) -> Self {
-        Self { pattern, dataset }
+struct GroupClause<'a> {
+    inner: &'a GraphPattern,
+    variables: &'a [Variable],
+    aggregates: &'a [(Variable, AggregateExpression)],
+    having: Option<&'a Expression>,
+    values: Option<&'a GraphPattern>,
+}
+
+impl<'a> GroupClause<'a> {
+    // VALUES is joined *after* HAVING but before the projection expressions.
+    // Only take these nodes when a Group really follows. An ordinary FILTER
+    // or inline VALUES in the WHERE can keep its original spelling.
+    fn from_pattern(mut pattern: &'a GraphPattern) -> Option<Self> {
+        let mut values = None;
+        if let GraphPattern::Join { left, right } = pattern {
+            if matches!(right.as_ref(), GraphPattern::Values { .. }) {
+                values = Some(right.as_ref());
+                pattern = left;
+            }
+        }
+        let mut having = None;
+        if let GraphPattern::Filter { inner, expr } = pattern {
+            having = Some(expr);
+            pattern = inner;
+        }
+        if let GraphPattern::Group {
+            inner,
+            variables,
+            aggregates,
+        } = pattern
+        {
+            Some(Self {
+                inner,
+                variables,
+                aggregates,
+                having,
+                values,
+            })
+        } else {
+            None
+        }
     }
+
+    // Rewriters can hide the last aggregate or project a variable which
+    // is not a group key. In either case keep the Group as a subselect:
+    // omitting the last call would turn a global group into ordinary rows.
+    fn can_inline(
+        &self,
+        scope: &GraphPattern,
+        columns: &[Variable],
+        expressions: &[Option<&Expression>],
+        order: &[OrderExpression],
+    ) -> bool {
+        let mut visible = crate::parser::projection_scope(scope);
+        for (column, expr) in columns.iter().zip(expressions) {
+            if let Some(expr) = expr {
+                if !crate::parser::are_variables_bound(expr, &visible)
+                    || !visible.insert(column.clone())
+                {
+                    return false;
+                }
+            } else if !visible.contains(column) {
+                return false;
+            }
+        }
+        if !self.variables.is_empty() {
+            return true;
+        }
+        let names: BTreeSet<_> = self.aggregates.iter().map(|(v, _)| v).collect();
+        let mut used = columns.iter().any(|v| names.contains(v));
+        for expr in expressions.iter().filter_map(|e| *e).chain(self.having) {
+            expr.lookup_used_variable(&mut |v| used |= names.contains(v));
+        }
+        for condition in order {
+            condition.lookup_used_variables(&mut |v| used |= names.contains(v));
+        }
+        if !used {
+            self.inner
+                .lookup_used_variables(&mut |v| used |= names.contains(v));
+        }
+        used
+    }
+}
+
+// Only consecutive Extends in reverse column order can have come from
+// this list. Taking an earlier column out of order would reorder BINDs.
+fn take_extensions<'a>(
+    child: &mut &'a GraphPattern,
+    columns: &[Variable],
+    mut accepts: impl FnMut(&'a Variable, &'a Expression) -> bool,
+) -> Vec<Option<&'a Expression>> {
+    let mut expressions = vec![None; columns.len()];
+    let mut end = columns.len();
+    while let GraphPattern::Extend {
+        inner,
+        variable,
+        expression,
+    } = *child
+    {
+        let Some(index) = columns[..end].iter().rposition(|v| v == variable) else {
+            break;
+        };
+        if !accepts(variable, expression) {
+            break;
+        }
+        expressions[index] = Some(expression);
+        end = index;
+        *child = inner;
+    }
+    expressions
+}
+
+fn projection_expressions<'a>(
+    child: &mut &'a GraphPattern,
+    columns: &[Variable],
+    select: bool,
+) -> Vec<Option<&'a Expression>> {
+    let mut base = *child;
+    while let GraphPattern::Extend { inner, .. } = base {
+        base = inner;
+    }
+    let grouped = GroupClause::from_pattern(base).is_some();
+    let mut used = BTreeSet::new();
+    take_extensions(child, columns, |variable, expression| {
+        if !select {
+            // DESCRIBE IRIs are lowered to constant extensions. Keep them
+            // as BINDs where possible to retain the names.
+            return grouped && matches!(expression, Expression::NamedNode(_));
+        }
+        // Preserve the existing BIND spelling for reused aliases. Grouped
+        // projections must keep them above the Group.
+        if !grouped {
+            if used.contains(variable) {
+                return false;
+            }
+            expression.lookup_used_variable(&mut |v| {
+                used.insert(v);
+            });
+        }
+        true
+    })
+}
+
+// An implicit projection may be elided only if reparsing the star recreates
+// it. Rewriters can put a narrower subselect directly under ASK or CONSTRUCT.
+fn is_star(variables: &[Variable], inner: &GraphPattern) -> bool {
+    let mut scope = Vec::new();
+    inner.on_in_scope_variable(|v| scope.push(v));
+    scope.sort_unstable();
+    scope.dedup();
+    variables.iter().eq(scope)
 }
 
 impl fmt::Display for SparqlGraphRootPattern<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut distinct = false;
-        let mut reduced = false;
-        let mut order = None;
-        let mut start = 0;
-        let mut length = None;
-        let mut project = Vec::new();
+        let (Self::Select(p, _) | Self::Describe(p, _) | Self::Where(p, _)) = self;
+        self.write(f, crate::parser::pattern_depth(p))
+    }
+}
 
-        let mut child = self.pattern;
-        loop {
+impl SparqlGraphRootPattern<'_> {
+    fn write(&self, f: &mut fmt::Formatter<'_>, tree_depth: usize) -> fmt::Result {
+        use GraphPattern as G;
+
+        let (mut child, dataset) = match *self {
+            Self::Select(p, d) | Self::Describe(p, d) | Self::Where(p, d) => (p, d),
+        };
+        let select = matches!(self, Self::Select(..));
+
+        // Invert parser::build_select once, in order. No slot can consume
+        // another node further down the tree. Remaining modifiers print as
+        // a braced subselect through GraphPattern::fmt.
+        let mut slice = None;
+        if let G::Slice {
+            inner,
+            start,
+            length,
+        } = child
+        {
+            slice = Some((*start, *length));
+            child = inner;
+        }
+        if select {
+            f.write_str("SELECT")?;
             match child {
-                GraphPattern::OrderBy { inner, expression } => {
-                    order = Some(expression);
+                G::Distinct { inner } => {
+                    f.write_str(" DISTINCT")?;
                     child = inner;
                 }
-                GraphPattern::Project { inner, variables } if project.is_empty() => {
-                    project.extend(variables.iter().map(|v| (v, None)));
+                G::Reduced { inner } => {
+                    f.write_str(" REDUCED")?;
                     child = inner;
                 }
-                GraphPattern::Distinct { inner } => {
-                    distinct = true;
-                    child = inner;
+                _ => (),
+            }
+        } else if matches!(self, Self::Describe(..)) {
+            f.write_str("DESCRIBE")?;
+        }
+        let explicit = !matches!(self, Self::Where(..));
+        let mut columns = &[][..];
+        if let G::Project { inner, variables } = child {
+            if explicit {
+                columns = variables;
+                child = inner;
+            } else if is_star(variables, inner) {
+                child = inner;
+            }
+        }
+        let mut order = &[][..];
+        if let G::OrderBy { inner, expression } = child {
+            order = expression;
+            child = inner;
+        }
+
+        let mut expressions = Vec::new();
+        let mut group = None;
+        let mut calls = BTreeMap::new();
+        if explicit && !columns.is_empty() {
+            expressions = projection_expressions(&mut child, columns, select);
+            group = GroupClause::from_pattern(child).filter(|g| {
+                (select || g.aggregates.is_empty())
+                    && g.can_inline(child, columns, &expressions, order)
+            });
+            if let Some(g) = &group {
+                calls.extend(
+                    g.aggregates
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (v, a))| (v, (i, a))),
+                );
+                child = g.inner;
+            }
+        }
+        let bindings = FormatContext {
+            calls: Some(&calls),
+            end: calls.len(),
+            tree_depth,
+        };
+        if explicit && columns.is_empty() {
+            f.write_str(" *")?;
+        }
+        for (variable, expression) in columns.iter().zip(expressions) {
+            if let Some(expr) = expression {
+                if select {
+                    write!(f, " ({} AS {variable})", Sparql(expr, bindings))?;
+                } else {
+                    write!(f, " {expr}")?;
                 }
-                GraphPattern::Reduced { inner } => {
-                    reduced = true;
-                    child = inner;
-                }
-                GraphPattern::Slice {
-                    inner,
-                    start: s,
-                    length: l,
-                } => {
-                    start = *s;
-                    length = *l;
-                    child = inner;
-                }
-                GraphPattern::Extend {
-                    inner,
-                    expression,
-                    variable,
-                } if project.iter().any(|(v, _)| *v == variable)
-                    && !project.iter().any(|(_, expr)| {
-                        expr.is_some_and(|expr: &Expression| {
-                            let mut found = false;
-                            expr.lookup_used_variable(&mut |v| found |= v == variable);
-                            found
-                        })
-                    }) =>
-                {
-                    // This simplification only works if the extended variable is in the projection and not used in another expression of the projection.
-                    project
-                        .iter_mut()
-                        .find(|(v, _)| *v == variable)
-                        .ok_or(fmt::Error)?
-                        .1 = Some(expression);
-                    child = inner
-                }
-                p => {
-                    f.write_str("SELECT")?;
-                    if distinct {
-                        f.write_str(" DISTINCT")?;
-                    }
-                    if reduced {
-                        f.write_str(" REDUCED")?;
-                    }
-                    if project.is_empty() {
-                        f.write_str(" *")?;
-                    } else {
-                        for (variable, expr) in project {
-                            if let Some(expr) = expr {
-                                write!(f, " ({expr} AS {variable})")
-                            } else {
-                                write!(f, " {variable}")
-                            }?;
-                        }
-                    }
-                    if let Some(dataset) = self.dataset {
-                        write!(f, " {dataset}")?;
-                    }
-                    write!(f, " WHERE {{ {p} }}")?;
-                    if let Some(order) = order {
-                        f.write_str(" ORDER BY")?;
-                        for c in order {
-                            write!(f, " {c}")?;
-                        }
-                    }
-                    if start > 0 {
-                        write!(f, " OFFSET {start}")?;
-                    }
-                    if let Some(length) = length {
-                        write!(f, " LIMIT {length}")?;
-                    }
-                    return Ok(());
+            } else if let Some(agg) = bindings.get(variable) {
+                // A caller-built Project can name the aggregate directly.
+                write!(f, " ({agg} AS {variable})")?;
+            } else {
+                write!(f, " {variable}")?;
+            }
+        }
+        if let Some(dataset) = dataset {
+            if select {
+                f.write_str(" ")?;
+            }
+            write!(f, "{dataset}")?;
+        }
+        let keys = group.as_ref().map_or(&[][..], |g| g.variables);
+        let expressions = take_extensions(&mut child, keys, |_, expr| {
+            !matches!(expr, Expression::Variable(_))
+        });
+        write!(f, " WHERE {}", SparqlGroup(child, bindings))?;
+        if !keys.is_empty() {
+            f.write_str(" GROUP BY")?;
+            for (key, expression) in keys.iter().zip(expressions) {
+                if let Some(expr) = expression {
+                    write!(f, " ({} AS {key})", Sparql(expr, bindings))?;
+                } else if let Some(agg) = bindings.get(key) {
+                    write!(f, " {agg}")?;
+                } else {
+                    write!(f, " {key}")?;
                 }
             }
         }
+        if let Some(expr) = group.as_ref().and_then(|g| g.having) {
+            write!(f, " HAVING ({})", Sparql(expr, bindings))?;
+        }
+        if !order.is_empty() {
+            f.write_str(" ORDER BY")?;
+            for c in order {
+                write!(f, " {}", Sparql(c, bindings))?;
+            }
+        }
+        if let Some((start, length)) = slice {
+            if start > 0 || length.is_none() {
+                write!(f, " OFFSET {start}")?;
+            }
+            if let Some(length) = length {
+                write!(f, " LIMIT {length}")?;
+            }
+        }
+        if let Some(values) = group.and_then(|g| g.values) {
+            write!(f, " {values}")?;
+        }
+        Ok(())
     }
 }
 
@@ -1384,48 +2177,39 @@ impl AggregateExpression {
 
 impl fmt::Display for AggregateExpression {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::CountSolutions { distinct } => {
-                if *distinct {
-                    f.write_str("COUNT(DISTINCT *)")
-                } else {
-                    f.write_str("COUNT(*)")
-                }
-            }
-            Self::FunctionCall {
-                name:
-                    AggregateFunction::GroupConcat {
-                        separator: Some(separator),
-                    },
-                expr,
-                distinct,
-            } => {
-                if *distinct {
-                    write!(
-                        f,
-                        "GROUP_CONCAT(DISTINCT {}; SEPARATOR = {})",
-                        expr,
-                        LiteralRef::new_simple_literal(separator)
-                    )
-                } else {
-                    write!(
-                        f,
-                        "GROUP_CONCAT({}; SEPARATOR = {})",
-                        expr,
-                        LiteralRef::new_simple_literal(separator)
-                    )
-                }
-            }
-            Self::FunctionCall {
+        Sparql(self, FormatContext::default()).fmt(f)
+    }
+}
+
+impl fmt::Display for Sparql<'_, AggregateExpression> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            AggregateExpression::CountSolutions { distinct } => f.write_str(if *distinct {
+                "COUNT(DISTINCT *)"
+            } else {
+                "COUNT(*)"
+            }),
+            AggregateExpression::FunctionCall {
                 name,
                 expr,
                 distinct,
             } => {
+                write!(f, "{name}(")?;
                 if *distinct {
-                    write!(f, "{name}(DISTINCT {expr})")
-                } else {
-                    write!(f, "{name}({expr})")
+                    f.write_str("DISTINCT ")?;
                 }
+                Sparql(expr, self.1).fmt(f)?;
+                if let AggregateFunction::GroupConcat {
+                    separator: Some(separator),
+                } = name
+                {
+                    write!(
+                        f,
+                        "; SEPARATOR = {}",
+                        sparql_term(LiteralRef::new_simple_literal(separator))
+                    )?;
+                }
+                f.write_str(")")
             }
         }
     }
@@ -1518,9 +2302,15 @@ impl OrderExpression {
 
 impl fmt::Display for OrderExpression {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Asc(e) => write!(f, "ASC({e})"),
-            Self::Desc(e) => write!(f, "DESC({e})"),
+        Sparql(self, FormatContext::default()).fmt(f)
+    }
+}
+
+impl fmt::Display for Sparql<'_, OrderExpression> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            OrderExpression::Asc(e) => write!(f, "ASC({})", Sparql(e, self.1)),
+            OrderExpression::Desc(e) => write!(f, "DESC({})", Sparql(e, self.1)),
         }
     }
 }

@@ -238,7 +238,7 @@ impl fmt::Display for Query {
                 write!(
                     f,
                     "{}",
-                    SparqlGraphRootPattern::new(pattern, dataset.as_ref())
+                    SparqlGraphRootPattern::Select(pattern, dataset.as_ref())
                 )
             }
             Self::Construct {
@@ -255,14 +255,7 @@ impl fmt::Display for Query {
                     write!(f, "{triple} . ")?;
                 }
                 f.write_str("}")?;
-                if let Some(dataset) = dataset {
-                    dataset.fmt(f)?;
-                }
-                write!(
-                    f,
-                    " WHERE {{ {} }}",
-                    SparqlGraphRootPattern::new(pattern, None)
-                )
+                SparqlGraphRootPattern::Where(pattern, dataset.as_ref()).fmt(f)
             }
             Self::Describe {
                 dataset,
@@ -272,15 +265,7 @@ impl fmt::Display for Query {
                 if let Some(base_iri) = base_iri {
                     writeln!(f, "BASE <{}>", base_iri.as_str())?;
                 }
-                f.write_str("DESCRIBE *")?;
-                if let Some(dataset) = dataset {
-                    dataset.fmt(f)?;
-                }
-                write!(
-                    f,
-                    " WHERE {{ {} }}",
-                    SparqlGraphRootPattern::new(pattern, None)
-                )
+                SparqlGraphRootPattern::Describe(pattern, dataset.as_ref()).fmt(f)
             }
             Self::Ask {
                 dataset,
@@ -291,14 +276,7 @@ impl fmt::Display for Query {
                     writeln!(f, "BASE <{base_iri}>")?;
                 }
                 f.write_str("ASK")?;
-                if let Some(dataset) = dataset {
-                    dataset.fmt(f)?;
-                }
-                write!(
-                    f,
-                    " WHERE {{ {} }}",
-                    SparqlGraphRootPattern::new(pattern, None)
-                )
+                SparqlGraphRootPattern::Where(pattern, dataset.as_ref()).fmt(f)
             }
         }
     }
