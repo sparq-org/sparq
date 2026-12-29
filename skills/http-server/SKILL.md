@@ -1321,7 +1321,7 @@ With `--solid-authz`, the endpoint refuses authorized reads with `403` because i
 Each request reads one immutable generation. The server caches one generation's index and scores.
 The first request builds the index on the blocking pool and the first ranked request computes
 PageRank. Concurrent requests share those results. After an update or restore, the next request
-uses the new graph, including deletions. A build in progress can finish after a request times out.
+uses the new graph, including deletions.
 
 **5d. Triple Pattern Fragments / LDF source endpoint (OPT-IN, `sq-bzh1`).** A server can expose
 itself as a low-cost [Linked Data Fragments](http://linkeddatafragments.org/) /

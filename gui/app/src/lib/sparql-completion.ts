@@ -46,12 +46,15 @@ export const MAX_COMPLETIONS = 20;
 /** Label characters worth rendering: a label in the data can be any length. */
 const MAX_DETAIL = 200;
 
-const NAME = "[\\p{L}\\p{N}_\\u00B7\\u0300-\\u036F\\u203F-\\u2040-]";
+// A variable name has no hyphen: `?a-1` is a subtraction.
+const VARNAME = "[\\p{L}\\p{N}_\\u00B7\\u0300-\\u036F\\u203F-\\u2040]";
+const NAME = `(?:${VARNAME}|-)`;
 const IRI_BEFORE = /<([^\s<>"{}|\\^`]*)$/;
-const VARIABLE_BEFORE = new RegExp(`(?<![\\p{L}\\p{N}_)>?$])[?$](${NAME}*)$`, "u");
+const VARIABLE_BEFORE = new RegExp(`(?<![\\p{L}\\p{N}_)>?$])[?$](${VARNAME}*)$`, "u");
 const PREFIXED_BEFORE = new RegExp(`(?<![\\p{L}\\p{N}_:?$@-])((?:${NAME}|\\.)*:(?:${NAME}|[.:%])*)$`, "u");
 const WORD_BEFORE = new RegExp(`(?<![\\p{L}\\p{N}_:?$@%-])((?:\\p{L}${NAME}*)?)$`, "u");
 const DECLARATION_BEFORE = /(?:^|\s)PREFIX\s+$/i;
+const VARIABLE_AFTER = new RegExp(`^${VARNAME}+`, "u");
 const NAME_AFTER = new RegExp(`^${NAME}+`, "u");
 const PREFIXED_AFTER = new RegExp(`^(?:${NAME}|[:%]|\\.(?=${NAME}))+`, "u");
 const IRI_AFTER = /^[^\s<>"{}|\\^`]*>?/;
@@ -87,7 +90,7 @@ export function completionContext(text: string, caret: number): CompletionContex
   let match = IRI_BEFORE.exec(before);
   if (match) return context("iri", match, IRI_AFTER);
   match = VARIABLE_BEFORE.exec(before);
-  if (match) return context("variable", match, NAME_AFTER);
+  if (match) return context("variable", match, VARIABLE_AFTER);
   match = PREFIXED_BEFORE.exec(before);
   if (match) return match[1].startsWith("_:") ? null : context("prefixed", match, PREFIXED_AFTER);
   match = WORD_BEFORE.exec(before);
