@@ -7,10 +7,12 @@
 //!                [--persist DIR]
 //!                [--auth-token TOKEN] [--auth-token-read]
 //!                [--query-timeout SECS] [--update-where-timeout SECS] [--max-body-bytes N] [--max-concurrent N]
+//!                [--max-stale-streams N] [--stale-stream-timeout SECS]
 //!                [--max-results N] [--max-query-rows N] [--max-decompress-ratio N]
 //!                [--max-subscriptions N] [--max-subscriptions-per-conn N]
 //!                [--complete]
 //!                [--service-allow HOST|*.SUFFIX]... [--service-allow-file PATH]
+//!                [--jsonld-document IRI PATH]...
 //!                [--cors-allow-origin ORIGIN]... [--cors-allow-origin-file PATH]
 //!                [--tls-cert FILE --tls-key FILE]
 //!                [--http3 [--http3-addr HOST:PORT]]
@@ -69,7 +71,7 @@
 //!
 //! With no DATA_FILE the server starts with an empty default graph (still answers queries —
 //! they just return no rows). The format defaults to `turtle`; pass `--format ntriples |
-//! nquads | trig` to match the file.
+//! nquads | trig | jsonld | rdfxml` to match the file.
 //!
 //! Hardening flags (T15 + sq-ebii) — defaults in brackets; each flag overrides the matching
 //! `SPARQ_*` environment variable (see crates/sparq-server/README.md and the four-limit
@@ -87,6 +89,11 @@
 //!                             unchanged. [on, env SPARQ_ADAPTIVE_COMMIT=0 to disable]
 //!   --max-body-bytes N        maximum request body in bytes              [1048576, env SPARQ_MAX_BODY_BYTES]
 //!   --max-concurrent N        maximum in-flight requests (429 beyond)    [32, env SPARQ_MAX_CONCURRENT]
+//!   --stale-stream-timeout S  how many SECONDS a client may pause while its streamed SELECT keeps a
+//!                             superseded store generation in memory; a client that keeps accepting bytes
+//!                             is never cut off by it; 0 disables   [60, env SPARQ_STALE_STREAM_TIMEOUT]
+//!   --max-stale-streams N     how many such clients may pause for longer than that
+//!                             (0 = none)                           [4, env SPARQ_MAX_STALE_STREAMS]
 //!   --header-read-timeout S   [sq-2gqr] slow-loris guard: max SECONDS a connection may take
 //!                             to send its complete request-header block (closes the connection +
 //!                             frees the concurrency slot if exceeded), 0 disables
@@ -155,6 +162,14 @@
 //!                             its client (by default a placeholder), wherever warnings are
 //!                             logged (--verbose, or --audit-log). [env SPARQ_LOG_FULL_REQUESTS=1]
 //!
+//! Slow-query log (feature `explain-json`, on in the default build):
+//!   --slow-query-ms N         record queries and updates that take at least N ms, with their
+//!                             plan, at the write-gated `GET /admin/slow-queries`. Text and full
+//!                             plan labels only with --log-full-requests. 0 off
+//!                                                                        [off, env SPARQ_SLOW_QUERY_MS]
+//!   --slow-query-ring N       how many to retain, slowest first (1 to 1024)
+//!                                                                        [32, env SPARQ_SLOW_QUERY_RING]
+//!
 //! Access audit log (opt-in `audit-log` cargo feature — see skills/http-server/SKILL.md
 //! "Access audit log"; CDMC CD-2 / ISO 27001 A.8.15 / EU CRA logging):
 //!   --audit-log               emit a structured per-query access-audit `tracing` record under
@@ -196,8 +211,21 @@ use sparq_server::{bind_posture, router, AppState, AuthPosture, BindPosture, Ser
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// The stack of each worker and blocking thread, and of those that a large query is spread over.
+/// Reading and evaluating a query recurses once per level of its operators, which the parser limits.
+/// The default of 2 MiB is enough for that limit in a release build; this leaves a margin.
+const THREAD_STACK: usize = 8 << 20;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    sparq_engine::set_worker_stack_size(THREAD_STACK);
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(THREAD_STACK)
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // sq-toze.36 (cert gap GX-13): the `--health-probe` subcommand is the
     // Dockerfile HEALTHCHECK's check. The runtime image is distroless (no shell, no curl/wget),
     // so the server probes its OWN loopback /health endpoint and exits 0 (healthy) / non-zero
@@ -232,6 +260,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // surfaces here as a clean config error (the `?` turns the String into the boxed
     // error main returns -> a one-line message to stderr + non-zero exit), not a panic.
     let mut config = ServerConfig::from_env()?;
+    #[cfg(feature = "explain-json")]
+    let (mut slow_query_ms, mut slow_query_ring) = (
+        env_number("SPARQ_SLOW_QUERY_MS").unwrap_or(0),
+        env_number("SPARQ_SLOW_QUERY_RING").unwrap_or(32),
+    );
     #[cfg(feature = "shacl")]
     let mut shacl_shapes_path = std::env::var_os("SPARQ_SHACL_SHAPES").map(std::path::PathBuf::from);
     // sq-4w18: collect SERVICE egress allowlist entries from the CLI; they
@@ -299,6 +332,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let n: usize = parse_flag(&mut args, "--max-concurrent")?;
                 config.max_concurrent = n.max(1);
             }
+            "--max-stale-streams" => {
+                config.max_stale_streams = parse_flag(&mut args, "--max-stale-streams")?
+            }
+            "--stale-stream-timeout" => {
+                let secs: u64 = parse_flag(&mut args, "--stale-stream-timeout")?;
+                config.stale_stream_timeout = (secs > 0).then(|| Duration::from_secs(secs));
+            }
             // sq-2gqr: slow-loris connection header-read deadline (seconds); 0 disables
             // it (unbounded header read — the pre-fix behaviour). Default 15s. See
             // ServerConfig::header_read_timeout.
@@ -359,6 +399,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // SPARQ_LOG_FULL_REQUESTS. Also logs error details drawn from the request or the data
             // in full, wherever warnings are logged (--verbose, or --audit-log).
             "--log-full-requests" => config.redact_logs = false,
+            // The slow-query log behind GET /admin/slow-queries (0 = off).
+            #[cfg(feature = "explain-json")]
+            "--slow-query-ms" => slow_query_ms = parse_flag(&mut args, "--slow-query-ms")?,
+            #[cfg(feature = "explain-json")]
+            "--slow-query-ring" => slow_query_ring = parse_flag(&mut args, "--slow-query-ring")?,
             // sq-0bxp: opt in to the per-query access audit log (CDMC CD-2). Emits a
             // structured `tracing` record per request under target `sparq_server::audit` (route
             // it with RUST_LOG). Only present with the `audit-log` cargo feature.
@@ -558,6 +603,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 service_allow_file =
                     Some(args.next().ok_or("--service-allow-file requires a path")?);
             }
+            // A JSON-LD context or frame that requests may name in a Link header. Repeatable.
+            #[cfg(feature = "jsonld")]
+            "--jsonld-document" => {
+                const USAGE: &str = "--jsonld-document requires an IRI and a file path";
+                let (iri, path) = (args.next().ok_or(USAGE)?, args.next().ok_or(USAGE)?);
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("--jsonld-document {path}: {e}"))?;
+                let added = config.jsonld_documents.add(&iri, text);
+                added.map_err(|e| format!("--jsonld-document: {e}"))?;
+            }
             // sq-o7o0 (ASVS V14.5.3): first-party CORS origin allowlist. Repeatable:
             // each value adds one exact origin (`https://app.example.org`). With NO allowlist
             // (the default) NO CORS headers are emitted (a cross-origin browser read is blocked).
@@ -582,6 +637,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     ""
                 };
+                let jsonld = if cfg!(feature = "jsonld") {
+                    " [--jsonld-document IRI PATH]..."
+                } else {
+                    ""
+                };
                 // sq-lsp7k.5.2: surface the OPT-IN facet-count endpoint flag.
                 let facets = if cfg!(feature = "facets") {
                     " [--facets]"
@@ -603,6 +663,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // sq-r868: surface the SHACL validate endpoint flag (feature shacl).
                 let shacl = if cfg!(feature = "shacl") {
                     " [--shacl] [--shacl-guard --shacl-shapes FILE]"
+                } else {
+                    ""
+                };
+                let slow_query = if cfg!(feature = "explain-json") {
+                    " [--slow-query-ms N] [--slow-query-ring N]"
                 } else {
                     ""
                 };
@@ -646,12 +711,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "usage: sparq-server [--addr HOST:PORT] [--allow-remote] [--persist DIR] \
                      [--auth-token TOKEN] [--auth-token-read] [--format FMT] \
                      [--query-timeout SECS] [--update-where-timeout SECS] [--no-adaptive-commit] [--header-read-timeout SECS] \
-                     [--max-body-bytes N] [--max-concurrent N] \
+                     [--max-body-bytes N] [--max-concurrent N] [--max-stale-streams N] [--stale-stream-timeout SECS] \
                      [--max-results N] [--max-query-rows N] [--max-query-bytes N] [--max-decompress-ratio N] \
                      [--max-subscriptions N] \
-                     [--max-subscriptions-per-conn N]{time_travel}{service}{facets}{complete}{brtpf}{shacl}{n3_patch}{terse}{templates}{backup}{change_stream} \
+                     [--max-subscriptions-per-conn N]{time_travel}{service}{jsonld}{facets}{complete}{brtpf}{shacl}{n3_patch}{terse}{templates}{backup}{change_stream} \
                      [--cors-allow-origin ORIGIN]... [--cors-allow-origin-file PATH] [--verbose] \
-                     [--log-full-requests]{http3} [DATA_FILE]\n  \
+                     [--log-full-requests]{slow_query}{http3} [DATA_FILE]\n  \
                      or: sparq-server --health-probe [--health-probe-addr HOST:PORT]\n\n  \
                      HEALTH-PROBE: --health-probe (the container HEALTHCHECK) connects to an \
                      already-running server's /health on 127.0.0.1:3030 (override with \
@@ -733,7 +798,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("--shacl-shapes: cannot read {}: {e}", path.display()))?;
         let format = match path.extension().and_then(|s| s.to_str()).unwrap_or("") {
-            "nt" => "ntriples", "nq" => "nquads", "trig" => "trig", _ => "turtle",
+            "nt" => "ntriples", "nq" => "nquads", "trig" => "trig",
+            "rdf" | "owl" => "rdfxml",
+            _ => "turtle",
         };
         let shapes = Graph::load_str(&text, format)
             .map_err(|e| format!("--shacl-shapes: failed to load {} as {format}: {e}", path.display()))?;
@@ -820,9 +887,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Graph::load_str("", "turtle").map_err(|e| format!("init: {e}"))?
         }
         (Some(path), false) => {
-            let text = std::fs::read_to_string(path)?;
             eprintln!("loading {path} ({format}) ...");
-            Graph::load_str(&text, &format).map_err(|e| format!("failed to load {path}: {e}"))?
+            Graph::load_file(path, &format).map_err(|e| format!("failed to load {path}: {e}"))?
         }
         (None, false) => {
             eprintln!("no data file given — starting with an empty default graph");
@@ -931,7 +997,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     eprintln!("loaded {} triples", graph.len());
     eprintln!(
-        "guards: query-timeout={} update-where-timeout={} header-read-timeout={} body-read-timeout={} max-body-bytes={} max-concurrent={} max-results={} \
+        "guards: query-timeout={} update-where-timeout={} header-read-timeout={} body-read-timeout={} max-body-bytes={} max-concurrent={} max-stale-streams={} stale-stream-timeout={} max-results={} \
          max-query-rows={} max-query-bytes={} max-decompress-ratio={}x max-subscriptions={} \
          max-subscriptions-per-conn={}",
         config
@@ -951,6 +1017,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_or("off".into(), |t| format!("{}s", t.as_secs())),
         config.max_body_bytes,
         config.max_concurrent,
+        config.max_stale_streams,
+        config
+            .stale_stream_timeout
+            .map_or("off".into(), |t| format!("{}s", t.as_secs())),
         config.max_results.map_or("off".into(), |n| n.to_string()),
         // sq-ebii/sq-s5is: memory caps (row + byte) + decompression-ratio cap.
         config
@@ -991,6 +1061,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             dir.display()
         ),
         None => eprintln!("persistence: OFF — in-memory only (updates are LOST on restart; pass --persist DIR to enable)"),
+    }
+    #[cfg(feature = "explain-json")]
+    if slow_query_ms > 0 {
+        eprintln!(
+            "slow-query log: ON (GET /admin/slow-queries, write-gated): threshold={slow_query_ms}ms text={}",
+            if config.redact_logs { "redacted" } else { "full" },
+        );
     }
     // sq-o5bi / sq-ft7u: surface the online backup/restore posture at startup, including
     // whether the restore (on-start or via /admin/restore?persist=true) writes THROUGH to the
@@ -1105,6 +1182,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // sq-7cxr: `try_with_config` surfaces a durable-open error (corrupt persist dir,
     // unwritable path) as a clean startup error + non-zero exit, rather than panicking.
     let state = AppState::try_with_config(graph, config)?;
+    #[cfg(feature = "explain-json")]
+    let state = if slow_query_ms > 0 {
+        state.with_slow_query_log(Duration::from_millis(slow_query_ms), slow_query_ring)
+    } else {
+        state
+    };
     let app = router(state);
 
     // sq-oprna.6: a complete PEM pair opts the HTTP/2-capable TCP listener into TLS;
@@ -1374,6 +1457,13 @@ fn parse_health_probe(args: impl Iterator<Item = String>) -> Result<Option<Strin
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_PROBE_ADDR.to_string());
     Ok(Some(addr))
+}
+
+/// The number in the environment variable `name`; an unset or malformed one is ignored, as in
+/// `ServerConfig::from_env`.
+#[cfg(feature = "explain-json")]
+fn env_number<T: std::str::FromStr>(name: &str) -> Option<T> {
+    std::env::var(name).ok()?.trim().parse().ok()
 }
 
 fn parse_flag<T: std::str::FromStr>(

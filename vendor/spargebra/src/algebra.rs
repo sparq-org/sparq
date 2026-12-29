@@ -437,7 +437,7 @@ pub enum Function {
     HasLangDir,
     #[cfg(feature = "sparql-12")]
     StrLangDir,
-    #[cfg(feature = "sep-0002")]
+    #[cfg(feature = "sep-0002-algebra")]
     Adjust,
     Custom(NamedNode),
 }
@@ -510,7 +510,7 @@ impl Function {
             Function::HasLangDir => f.write_str("haslangdir"),
             #[cfg(feature = "sparql-12")]
             Function::StrLangDir => f.write_str("strlangdir"),
-            #[cfg(feature = "sep-0002")]
+            #[cfg(feature = "sep-0002-algebra")]
             Self::Adjust => f.write_str("adjust"),
             Self::Custom(iri) => write!(f, "{iri}"),
         }
@@ -584,7 +584,7 @@ impl fmt::Display for Function {
             Function::HasLangDir => f.write_str("hasLANGDIR"),
             #[cfg(feature = "sparql-12")]
             Function::StrLangDir => f.write_str("STRLANGDIR"),
-            #[cfg(feature = "sep-0002")]
+            #[cfg(feature = "sep-0002-algebra")]
             Self::Adjust => f.write_str("ADJUST"),
             Self::Custom(iri) => iri.fmt(f),
         }

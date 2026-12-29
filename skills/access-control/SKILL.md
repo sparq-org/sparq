@@ -93,7 +93,7 @@ store.materialize_wac()?;                 // run the N3 rules → install <urn:s
 let q = "SELECT ?title WHERE { ?s <https://ex.dev/ns#title> ?title }";
 
 // WebID / client / issuer are all CALLER-ASSERTED — sparq-solid does NOT authenticate them.
-// `now` is the request clock (xsd:dateTime), used only by time-windowed conditional grants.
+// `now` is the request clock (xsd:dateTime), used by time-windowed grants and attached ODRL policies.
 let alice =
     Session { agent: Some("https://alice.ex/card#me"), client: None, issuer: None, now: None };
 let authorized = store.query_as(&alice, Mode::Read, q)?;            // alice's authorized graphs
@@ -111,9 +111,21 @@ Materialize the authorization view from the access-control documents, then enfor
 - `store.materialize_wac()` / `store.materialize_acp() -> Result<MaterializeStats, _>` —
   run the N3 rules to (re)install `<urn:sparq:auth>`. ACP uses one three-stratum
   in-memory reasoning run; `MaterializeStats::strata_facts` reports its term-level closure
-  size after each stratum, before RDF list expansion and interning. On `wasm32-unknown-unknown` the
-  informational `MaterializeStats::millis` is reported as `0.0` (no `std::time::Instant`);
-  the auth view is identical (sq-7agop).
+  size after each stratum, before RDF list expansion and interning. `millis` is split into
+  `assemble_millis` (rules + reasoning input, and for a `PodStore` method the resource
+  enumeration before it), `reason_millis` (the fixpoint) and `install_millis` (filtering and
+  installing the view); `index_millis`, outside `millis`, is the time the `PodStore` methods
+  then spend pruning provenance, recording static coverage, replaying bridged grants and
+  rebuilding the session index (`0.0` from the free functions). After an access-control write
+  the store may re-derive only a part of the view (`scoped_origins`, `fallback`; see
+  `put_acl`), and `strata_facts` is then the sum over the parts. `store.last_rebuild() ->
+  Option<&MaterializeStats>` returns the timings of the last successful WAC/ACP rebuild,
+  including one a `put_acl`/`delete_acl` or an update that rebuilds the view ran. An update
+  that changes rules also materializes them on a fork first; that check is not recorded, so
+  `last_rebuild` shows about half of such an update's reasoning work.
+  `examples/acl_write_bench.rs` reports that split for a `put_acl`. On
+  `wasm32-unknown-unknown` every informational timing is reported as `0.0` (no
+  `std::time::Instant`); the auth view is identical (sq-7agop).
 - `store.set_auth_limits(ClosureLimits)` / `store.auth_limits() -> ClosureLimits` /
   `default_auth_limits() -> ClosureLimits` — the **reasoning allowance** every authorization
   materialization of that store runs under (see
@@ -165,7 +177,20 @@ Materialize the authorization view from the access-control documents, then enfor
   only its own nodes (subject a blank node or an IRI in the document), name no minted
   `urn:skolem:`/`urn:sparq:` IRI anywhere, name no reserved principal (`auth:`/`solidx:`, or
   an IRI containing `&client=`) as agent, member, origin, client or issuer, and use no
-  `auth:`/`solidx:` predicate or class. Under ACP, an `.acr` that uses (as an access
+  `auth:`/`solidx:` predicate or class. An `.acr` may also use only
+  the ACP terms the rules evaluate: ACP's authorization-graph properties; an attribute
+  value that is an IRI and, if an `acp:` individual, one implemented for that attribute
+  (`PublicAgent`, `AuthenticatedAgent`, `CreatorAgent`, `OwnerAgent`; `PublicClient`;
+  `PublicIssuer`), so not `AuthenticatedClient`, `AuthenticatedIssuer` or the WAC classes
+  `acl:AuthenticatedAgent`/`foaf:Agent`; and, in the `acl:`/`acp:` namespaces, the modes
+  `acl:Read`, `Write`, `Append`, `Control`. It may not declare a sub-property of an `acp:`
+  term. On a matcher (a node with an attribute or the type `acp:Matcher`, or used by
+  `allOf`/`anyOf`/`noneOf`, in any document) a predicate of another vocabulary counts as
+  an ACP §4.5 condition and is not accepted either, except `rdf:type` and annotations
+  (`rdfs:`, `dcterms:`, `dc:`, `skos:`, `prov:`); on any other node it is ignored.
+  `acp:access`, with which some clients state a policy for the `.acr` itself, is accepted
+  while that policy is in a loaded document and has no `acp:deny`; it grants nothing here.
+  Under ACP, an `.acr` that uses (as an access
   control, policy or matcher) a node of a rejected `.acr`, **or a node no loaded document
   defines**, is withheld with it, to a fixpoint (see
   [Unresolved references](#unresolved-references-and-cross-pod-policy-links)). `put_acl*` and
@@ -250,16 +275,25 @@ Materialize the authorization view from the access-control documents, then enfor
   agent-unconstrained and granted `auth:Public`, i.e. everyone including anonymous).
   Opt-in `acp-vc` feature — the **trust-the-issuer** backend that populates the map:
   `VcRequirement::new(requirement, issuer_did, credential_type).with_claim(pred, obj)` plus
-  `VerifiedCredentials::admit_data_integrity(credential_triples, proof, resolver, reqs)`,
+  `VerifiedCredentials::admit_data_integrity(credential_triples, proof, resolver, now, reqs)`,
   which verifies a W3C Data Integrity `eddsa-rdfc-2022` proof via `sparq-vc` and records the
   requirements the credential satisfies for its `credentialSubject` — refused
   (`VcAdmitError::AmbiguousSubject`, nothing recorded) unless the graph names exactly ONE
   distinct subject, since the proof binds to the RDFC-1.0 CANONICAL form and a two-subject
   credential would otherwise bind its holding to whichever subject was presented first.
+  `now` is your clock as an `xsd:dateTimeStamp` (`2026-06-01T12:00:00Z`). The whole
+  credential is refused unless the proof purpose is `assertionMethod`
+  (`VcAdmitError::Purpose`), `now` is within the proof's `created`/`expires` and the
+  credential's `validFrom`/`validUntil` (or `issuanceDate`/`expirationDate`) period
+  (`Validity`), the graph has one `VerifiableCredential` node (`AmbiguousCredential`) and
+  its `issuer` is the signer's DID (`IssuerMismatch`). `credential_type` is read from that
+  node and claims from the subject. A graph with no `VerifiableCredential` node is still
+  accepted: the type is then read from the subject and the issuer may be absent.
   **Honest scope:**
   authenticity + integrity + non-repudiation ONLY — it reveals the whole credential to the
   verifier and makes **no** privacy, unlinkability, zero-knowledge or selective-disclosure
-  claim; revocation and expiry are not checked (a holding lasts until re-materialization).
+  claim; revocation is not checked and expiry only at `now` (a holding lasts until
+  re-materialization).
   The zero-knowledge backend (prove an attribute without revealing the credential) is NOT
   wired: it needs the ZK estate, whose external accredited-cryptographer audit is PENDING
   (`sq-qhy4`).
@@ -278,13 +312,17 @@ Materialize the authorization view from the access-control documents, then enfor
   `FROM <http://www.w3.org/ns/solid/sparql#union-default-graph>` (the spec-minted
   `UNION_DEFAULT_GRAPH_IRI`), which makes the default graph the union of the authorized named
   graphs **for that request only** (a pure function of the query's dataset clause — no
-  cross-request state leak). An explicit `GRAPH ?g` / `GRAPH <g>` pattern is unaffected either
-  way. Semantics + honest scope:
-  - the reserved IRI is a **signal, never a graph name**: it is stripped from BOTH `FROM`
-    and `FROM NAMED` positions before evaluation and never binds `GRAPH ?g`. In `FROM NAMED`
-    position it is treated as **absent** (stripped, not intersected) so `GRAPH ?g` keeps
-    ranging over the full authorized set (draft: "when only the reserved IRI is given, the
-    named-graph set remains the authorized set");
+  cross-request state leak).
+  - In `FROM NAMED` the reserved IRI is treated as absent, with or without the opt-in: a
+    query that names only this IRI there behaves as if it had no `FROM NAMED` clause. Other
+    listed names still apply.
+  - With the opt-in, another `FROM` adds nothing. Without `FROM NAMED`, `GRAPH` ranges over
+    all readable graphs. With `FROM NAMED`, only the listed readable graphs match, even
+    for `GRAPH <g> { }`. The default graph remains the full readable union.
+  - With the opt-in and multiple `GRAPH ?g` patterns, the rewrite rejects a query if the
+    number of distinct non-reserved `FROM NAMED` names times the number of variable `GRAPH`
+    patterns exceeds 65,536, or the total length of these names times that number exceeds
+    4 MiB. Patterns inside `EXISTS` and subqueries count too.
   - **fail-closed, exact-match**: a near-miss IRI is a normal (absent, per-pod-model) dataset
     reference that contributes nothing and never widens — it does NOT silently enable the
     union default graph. At this string API there is no "malformed opt-in value" (the signal
@@ -295,7 +333,9 @@ Materialize the authorization view from the access-control documents, then enfor
     wrap; the engine view keeps its `Empty` default graph — no `UnionOfVisible` engine mode
     is added, design record §5.4(a)). Default public surface: `UNION_DEFAULT_GRAPH_IRI`
     (const) + `wrap_for_view_opt_in(sparql) -> Result<String, _>` (the spec-conformant
-    read-path rewrite, the differential oracle for the enforcement path).
+    read-path rewrite, the differential oracle for the enforcement path). With the opt-in,
+    `DESCRIBE` yields no triples because the rewrite drops the dataset
+    clause and the view's default graph is empty.
   - **security invariant (preserved by the flip):** empty-by-default is strictly MORE
     conservative than union-always — it can only ever REMOVE a bare pattern's default-graph
     solutions, never add graphs. Both variants evaluate over exactly the session's authorized
@@ -303,12 +343,10 @@ Materialize the authorization view from the access-control documents, then enfor
     default-graph choice changes what the *default graph* sees, never *which* graphs are
     readable, so it cannot widen the readable set.
   - **legacy escape hatch:** the opt-in `legacy-union-default-graph` feature (OFF by default)
-    reinstates the pre-flip union-always default (a bare pattern ranges over the authorized
-    union) for downstream deployments that relied on that idiom and need to migrate on their
-    own schedule; new code should use `GRAPH ?g` or the spec-minted opt-in.
-  - **conformance:** the query-semantics conformance class of the spec is vendored + run in
-    `crates/sparq-solid/tests/conformance_solid_sparql_query.rs` (upstream suite in
-    `jeswr/solid-sparql-query:test-suite/query-semantics/`) and passes all 15 cases.
+    makes `PodStore` reads use a union default and leaves the reserved IRI uninterpreted.
+    Direct calls to `wrap_for_view_opt_in` still interpret it.
+  - The query-semantics runner in `crates/sparq-solid/tests/conformance_solid_sparql_query.rs`
+    runs all 15 vendored cases and passes them.
 - `store.query_as_rewrite(&Session, Mode, sparql)` — the v1 **`FROM NAMED` rewrite**
   portability path: enforces the same policy on any standard SPARQL 1.1 engine (one
   deliberate semantic difference noted in-source: a caller `FROM <g>` can only restrict
@@ -345,8 +383,9 @@ Materialize the authorization view from the access-control documents, then enfor
   request-size cap does not cover all of them: `INSERT`/`DELETE DATA` carry their triples
   inline (a text cap *does* bound those; `CREATE` adds one empty-graph entry), but
   `CLEAR`/`DROP` cost whatever
-  the targeted graphs already hold — their bound is authorization, since `NAMED`/`ALL`
-  escalates to the all-graphs wildcard and a targeted `CLEAR GRAPH <g>` needs write on `g` —
+  the targeted graphs already hold — their bound is authorization, since `NAMED`
+  escalates to the all-graphs wildcard, a targeted `CLEAR GRAPH <g>` needs write on `g` and
+  `ALL` is refused —
   and `LOAD` reads a file whose size is independent of the update text (refused entirely
   unless an allowlisted base is installed via `sparq_engine::with_load_base`). A caller
   wanting a hard ceiling on those must add it itself. A budget can only add a failure mode,
@@ -370,18 +409,27 @@ Materialize the authorization view from the access-control documents, then enfor
   authorization** — the server authorizes the request itself (e.g. `decide(.., Mode::Control)`)
   and `update_as` remains the session-checked write path. Always-present API (no cargo gate;
   mirrors `update_as`/`decide` — adds no dependency).
-  **Scale (issue #1571, sq-b7k7u):** an atomic single-`.acl`/`.acr` write still
-  re-materializes the whole auth view (the incremental materializer is deferred), but the
-  session-cache invalidation is **diff-based** (sq-b7k7u fix): `reindex_with`
-  diffs old vs new `AuthIndex` per-origin and invalidates exactly the origins whose (allow,
-  deny, cond) buckets changed — so a write to one pod does **not** cold-start every other
-  pod's cached view, and cross-origin dependencies (WAC `acl:agentGroup` membership hosted on
-  a different pod, foreign-subject grant triples, ACP cross-document policy/matcher
-  indirection) are caught automatically: if a write at origin A changes B's effective grants,
-  B's new index buckets differ → B is invalidated too. If the matcher maps change (not
-  origin-bucketed), it falls back to a full cache clear. A differential property test asserts
-  the scoped-cache state equals a from-scratch rebuild after every write (incl. the
-  fail-open-critical revoke direction and cross-origin agentGroup revoke).
+  **Scale (issues #1571, #5579):** the first write to an access-control or group document
+  after a `materialize_*` call rebuilds the whole auth view, and keeps what it needs for the
+  next ones: they re-derive only the origins (`scheme://authority`) the write affects, being
+  the written document's and those of every document that uses it (an `acl:agentGroup`
+  document, an ACP policy or matcher document), and invalidate only their slices of the
+  cached sessions. The view, index and stored provenance are exactly those of a full rebuild
+  (a property test compares them after every write of random sequences). Where that cannot be
+  shown the store falls back to a full rebuild, with the same result:
+  `last_rebuild()` gives `scoped_origins` (how many origins were re-derived, `None` for a
+  full run), `fallback: Option<ScopeFallback>` (why a write's rebuild was a full one), and
+  the running totals `scoped_rebuilds` / `fallback_rebuilds`. The reasons are
+  `NoRetainedState` (that first write; also after `graph_unchecked_mut`, a changed
+  allowance or budget, a failed commit or a wildcard `CLEAR`/`DROP`), `SharedDocument` (more
+  than one origin uses the written document), `SharedMatcher` (an exception matcher of an
+  unaffected origin would accept someone else), `RejectionMarks` (the store's first rejected
+  `.acl` appears or its last one goes), `OpaqueOrigin` (a `urn:` name), `ManyOrigins` (over a
+  quarter of them), `Allowance` (the store is near its allowance or budget, which only a full
+  run may refuse) and `RunFailed`. A store whose rules are written keeps a second copy of the
+  view in memory. With a bridged ODRL or trust grant installed, the view graph and index are
+  rebuilt whole (no reasoning), and with `odrl-bridge` compiled in each write also copies the
+  view as the refresh baseline. `rematerialize_after_edit` always rebuilds in full.
   The same origin-partitioned index makes `decide` cost one pod's grants, not the whole store.
 - `store.accessible(&Session, Mode) -> Arc<Vec<NamedNode>>` /
   `store.accessible_set(...)` / `store.view_for(...) -> DatasetView` /
@@ -444,15 +492,16 @@ Materialize the authorization view from the access-control documents, then enfor
   principal, `Control` holders included (the legitimate route to author an ACL is a
   `Control`-gated write of the governed resource's own ACL, never a child mint — so the
   create path stays uniformly closed). The guard is deliberately broader than the exact-case
-  suffix the resolver derives: case variants (`secret.ACL`), the container-child trailing
-  slash (`secret.acl/`), the bare `.acl`/`.acr`, and percent-encoded spellings (`secret%2Eacl`,
+  suffix the resolver derives: case variants (`secret.ACL`), trailing slashes and dots
+  (`secret.acl/`, `secret.acl.`), the bare `.acl`/`.acr`, and percent-encoded spellings (`secret%2Eacl`,
   `secret.ac%6C`, double-encoded, or a smuggled `%2F`) are all refused; a mid-path `.acl`
   (`x.acl/child`) and a name that merely contains `acl` are not. Unusable child names (empty,
   `.`/`..`, any decoded path separator) and a non-slash-terminated `container` are refused
   the same way. **The refusal is DEFINITIVE (`Resolved` ⇒ 403), never retryable** — it does
   not depend on the ACL state, so a transient/`Unloaded` condition can never downgrade it to
   "try again". When the name is benign the decision is exactly `decide(container, mode)`,
-  fail-closed contract unchanged. `mode` is what the create verb requires on the CONTAINER
+  fail-closed contract unchanged. The predicate lives in the dependency-free `sparq-control-name`
+  crate, which the LWS server's create paths use too. `mode` is what the create verb requires on the CONTAINER
   (`Append` for POST, `Write` for a PUT-create); this crate's rules do not materialize WAC's
   `Write` ⇒ `Append` subsumption, so ask for the mode you mean. `is_control_document_name`
   is public so a resource server applies the SAME predicate at its own mint chokepoint and
@@ -517,18 +566,24 @@ materialization succeeds. Trust admission methods return view-write failures thr
 their existing `Result` and disable the view in the same way. Policy refusals remain
 successful results carrying `BridgeOutcome.refused`; they are distinct from I/O errors.
 
-- `store.materialize_odrl_permission(&Policy, &Request) -> Result<BridgeOutcome, String>` — **opt-in**
+- With `odrl-bridge`, call `store.attach_odrl_policy(policy)?` with a trusted `ValidatedPolicy`
+  to evaluate permissions and prohibitions for each session and clock. Record trusted
+  collection changes with `store.add_odrl_asset_membership(asset, collection)` and
+  `store.remove_odrl_asset_membership(asset, collection)`. Changes apply on the next request.
+  `store.detach_odrl_policies()` clears all attached policies and their membership evidence.
+  See [usage-control-policy](../usage-control-policy/SKILL.md) for eligibility and mode mapping.
+- `store.materialize_odrl_permission(&ValidatedPolicy, &Request) -> Result<BridgeOutcome, String>` — **opt-in**
   (`odrl-bridge` feature, OFF by default; sq-h3uk): run the `sparq-policy` ODRL
-  evaluator and, on a *definite Permit*, materialize the equivalent `principal auth:<mode>
+  evaluator and, on a *lasting Permit*, materialize the equivalent `principal auth:<mode>
   graph` grant into the auth view, then reindex — so this same enforcement path applies it.
   Fail-closed (Deny / unmapped action / partyless / targetless → no grant). See the
   [`usage-control-policy`](../usage-control-policy/SKILL.md) skill for the action→mode mapping.
-- `store.materialize_odrl_prohibition(&Policy, &Request)` / `materialize_odrl_policy(...)` —
+- `store.materialize_odrl_prohibition(&ValidatedPolicy, &Request)` / `materialize_odrl_policy(...)` —
   same opt-in feature (sq-w693): a matched ODRL **Prohibition** materializes the dual
   `principal auth:deny<Mode> graph` triple, honoured by this enforcement under **deny-overrides**
   (`∪ allow ∖ ∪ deny` — a deny beats any allow for the same principal+target+mode). `…_policy`
   does both sides at once. Same fail-closed rules; no new enforcement engine.
-- `store.materialize_odrl_policy_for_each(&Policy, &[Request])` — `materialize_odrl_policy` for a
+- `store.materialize_odrl_policy_for_each(&ValidatedPolicy, &[Request])` — `materialize_odrl_policy` for a
   batch of requests with one auth-view write and one index rebuild for the whole batch (outcomes
   parallel to the requests). `store.auth_generation()` counts index rebuilds.
 - **Loud refusal of an unimplementable `odrl:conflict` strategy** (sq-ihqbl): the bridge
@@ -540,12 +595,9 @@ successful results carrying `BridgeOutcome.refused`; they are distinct from I/O 
   **deliberate divergence** from the ODRL 2.2 IM default of `invalid`, not a spec default the bridge is
   following (the ODRL Formal Semantics CG report supplies no conflict default either — its
   conflict-resolution machinery is explicitly pending). See the `usage-control-policy` skill.
-- `store.materialize_odrl_permission_conditional(&Policy, &Request) -> Result<BridgeOutcome, String>` —
-  **opt-in** (`odrl-bridge`): the same one-shot grant as `materialize_odrl_permission`. It
-  no longer persists recipient/assignee/`dateTime` constraints as re-checked
-  `auth:ConditionalGrant` heads, which could grant a session `decide` denies; a
-  clock-bounded permission stores nothing (per-request evaluation: #6743). See the
-  `usage-control-policy` skill.
+- `store.materialize_odrl_permission_conditional(&ValidatedPolicy, &Request)` stores the
+  same one-shot grant as `materialize_odrl_permission`. Use `attach_odrl_policy` for
+  recipient sets, time windows or grants subject to prohibitions.
 - `odrl_bridge::materialize_odrl_n3(&mut Graph, policy_ttl: &str, &Request) -> Result<BridgeOutcome, String>`
   (and `materialize_odrl_n3_with_budget(…, AuthBudget)`, the twin that takes the
   whole-decision budget its five closures are charged against instead of
@@ -596,9 +648,10 @@ successful results carrying `BridgeOutcome.refused`; they are distinct from I/O 
   refusal for policy input is a source over `max_input_bytes`, reported as `InputBytes`
   before parsing.
   The existing aggregate decision-work allowance still bounds all closures.
-- `store.refresh_odrl_grant(&Policy, &Request, BridgeKind)` / `refresh_odrl_grants()` —
+- `store.refresh_odrl_grant(&ValidatedPolicy, &Request, BridgeKind)` / `refresh_odrl_grants()` —
   **opt-in** (`odrl-bridge`; sq-dpk4): re-evaluate **bridged** ODRL grants when
-  the policy changes and **retract** the ones that no longer hold (a withdrawn permission, a
+  the policy changes (pass the new version under the same policy IRI; entries are tracked per
+  policy and `(kind, action, target, party)`) and **retract** the ones that no longer hold (a withdrawn permission, a
   lapsed time window, a re-evaluation that now Denies) while preserving static WAC/ACP grants
   and still-valid bridged grants. Bridged triples are tracked in a ledger and mirrored into a
   provenance graph `<urn:sparq:auth-bridged>` (`AUTH_BRIDGED_GRAPH`) so they are structurally
@@ -618,8 +671,8 @@ successful results carrying `BridgeOutcome.refused`; they are distinct from I/O 
   sq-3jtd.6: the `issuer` field is the third matcher dimension (ACP only — WAC ignores it)
   and is a STRING MATCH on a caller-asserted issuer, **not** an authentication step (see
   "What this is — and is NOT"). sq-0q7n: `now` is the request clock (an
-  `xsd:dateTime` lexical string), consulted **only** by time-windowed conditional grants —
-  a windowed grant with `now == None` fails closed; set it with `Session::at(now)`.
+  `xsd:dateTime` lexical string) for time-windowed grants and attached ODRL policies.
+  Set it with `Session::at(now)`. A missing clock leaves a time constraint unknown.
   `Mode::{Read, Write, Append, Control}`; `wac_fixture()` / `acp_fixture()` (bundled demo
   pods).
 - `triple_principal(agent, client, issuer) -> String` / `pair_principal(agent, client) ->
@@ -1116,7 +1169,7 @@ over-cap name after lowering its budget. A refused addition leaves the installed
 place and grants nothing to the refused resource.
 
 **The whole decision.** Because `ClosureLimits` is per closure, an ACP view's three strata and
-a bridged ODRL policy's five strata could each spend the full allowance. One crate-internal
+a bridged ODRL policy's five strata could each spend the full allowance. One
 `AuthLedger` wraps `sparq_core::meter::Ledger` and the store's `AuthBudget`.
 WAC and ACP share it between input assembly and every stratum of one materialization;
 the ODRL bridge shares it across its strata. Each closure runs through `eval_metered` under the
@@ -1141,7 +1194,7 @@ that already tells an allowance refusal from a deny needs no second check.
 > with shared operands describes exponentially many operand nodes. Past either, the WHOLE
 > policy is refused (`sparq_policy::constraint_budget_refusal` names which), and every caller
 > here is fail-closed on that: the bridge materializes nothing and the server's ODRL lane
-> answers 400.
+> answers 400 for its own parser limits or malformed policies, and 503 when the shared request input ledger is exhausted.
 
 ## Trust-graph authorisation PoC — sq-pfae (issue #940, opt-in `trust-graph`)
 
@@ -1220,7 +1273,9 @@ path, `sq-wvne`). The ZK estate it composes with is externally **unaudited**
 operator-asserted by default (`trust:issuerKey` hex, the live forgery vector D′); the **opt-in
 `did` feature** (`sq-pfae.3`) lets a rule bind its key from a `trust:issuerDid` instead —
 `sparq_trust::{DidKeyResolver, DidWebResolver, resolve_rule_keys}`, `did:key` offline self-cert +
-a pluggable `did:web` fetcher (no HTTP client forced on the default build). This **narrows** D′ but
+a pluggable `did:web` fetcher (no HTTP client forced on the default build). A `did:web` value
+must be the DID URL of one verification method (`did:web:gov.example#key-1`), which the document
+lists under `assertionMethod` with the DID as its controller; a bare `did:web` DID is refused. This **narrows** D′ but
 is no absolute anchor: `did:key` is self-certifying, `did:web` only as strong as host/TLS. Open
 problems are respected as documented limitations, never solved: `sq-tu4e` (no in-reasoner NAF over
 derived facts; `revoked` is input-only; no deny-on-disagreement) and `sq-wvne` (ZK privacy) are
@@ -1435,13 +1490,23 @@ worked example is the golden test: empty under Alice's strict preference, non-em
 chains — `secx:AdversaryModel` (`Malicious ⊐ Covert ⊐ SemiHonest`) and `secx:CorruptionThreshold`
 (`DishonestMajority ⊐ HonestMajority ⊐ SuperHonestMajority`, ordered by how much corruption is
 *tolerated*) — with `secx:requiresAdversaryModel` / `secx:requiresCorruptionThreshold` as their
-leftOperands. `secx:assumption` stays human-facing PROVENANCE: this reasoner keys only on
-`(dimension, level)`, so an `secx:assumption secx:SemiHonest` triple alone can never be discharged.
+leftOperands.
 `sparq-mpc` ships its per-protocol levels as `crates/sparq-mpc/ontologies/secprop-mpc-methods.ttl`
 (behind its default-OFF `secprop-annotations` feature, surfaced as `sparq_mpc::secprop::annotations_n3()`),
 so `requiresAdversaryModel gteq secx:Malicious` mechanically excludes **every** `sparq-mpc` protocol
 while `gteq secx:SemiHonest` admits them — the exclusion is computed by THIS reasoner, not by a
 crate-local predicate (end-to-end test `crates/sparq-mpc/tests/secprop_admissibility.rs`).
+
+**Forbidding an assumption (#3610).** `secx:forbidsAssumption odrl:eq X` requires that the method does
+not rest on assumption `X` (`secx:SemiHonest`, `secx:HonestMajority`, `secx:IssuerHonesty`, …); write one
+constraint per assumption. It is met only if the annotations state `M secx:doesNotAssume X` and no
+assertion of `M` records `secx:assumption X`. `admissible` also refuses any constraint that has more
+than one left operand, operator or right operand. A method that says nothing about `X` is refused, because a
+missing annotation does not show that the assumption is absent; so is one whose annotations contradict
+each other. Any operator but `odrl:eq` is refused. The rules are `ASSUMPTION_RULES`. No method in the
+bundled sparq-zk and `sparq-mpc` graphs states `secx:doesNotAssume` yet, so such a constraint excludes
+all of them. The dual-leaf methods record `secx:IssuerHonesty`, and every `sparq-mpc` protocol records `secx:SemiHonest` and
+`secx:HonestMajority`. These are recorded claims, not proofs.
 
 ### Property-admissibility PRE-CHECK in the admission gate — opt-in `secprop-precheck` (sq-dt5hv Phase 5 + sq-nrwqs Phase 5.1, design §5b)
 
@@ -1450,8 +1515,9 @@ crate-local predicate (end-to-end test `crates/sparq-mpc/tests/secprop_admissibi
 wires the admissibility reduction above into the REAL admission path as an **optional pre-admission check**.
 The `preference: Option<&AdmissibilityPreference>` carries the requester's machine-reasonable **ODRL privacy
 preference** — the presented proof's `method_iri` (the `zk:scheme`/`zk:cryptosuite` the registry records)
-and a `constraints: Vec<AdmissibilityConstraint>`, each a **structured** `gteq` constraint of two validated
-IRIs (`left_operand` = a `secx:requires…` operand, `right_operand` = the required level).
+and a `constraints: Vec<AdmissibilityConstraint>`, each a **structured** constraint of two validated
+IRIs (`left_operand` = a `secx:requires…` operand, `right_operand` = the required level, compared with
+`gteq`; or `left_operand` = `secx:forbidsAssumption`, `right_operand` = the assumption, with `eq`).
 
 **Phase 5.1 (sq-nrwqs) — bundled annotations + structured policy = tamper-resistant.** The caller supplies
 **no raw N3 at all**: the method's `secprop` property annotations are resolved from the bundled, drift-pinned
@@ -1555,7 +1621,7 @@ bit, verifies the list's OWN issuer signature over its RDFC-1.0 commitment — t
 *verified* graph and run the identical freshness + bit logic. **Fail-closed**: an unsigned / bad-signature /
 wrong-key / unresolvable-issuer list VC, or a verified graph with no `encodedList`, all yield
 `LiveStatus::Unknown` (deny) — never trusted. The trusted key is caller-supplied, or bound from a
-status-authority `did:key`/`did:web` issuer DID via `VerifyingLiveStatusCheck::with_did_issuer(.., did_resolver,
+status-authority `did:key`/`did:web` DID URL via `VerifyingLiveStatusCheck::with_did_issuer(.., did_resolver,
 authority_did, ..)` (the `did` feature, same binding the admission gate uses). Research-grade, externally
 **UNAUDITED** (`sq-qhy4`): a verified issuer signature, NOT a privacy/unlinkability guarantee.
 
@@ -1614,3 +1680,32 @@ principal model, sq-3jtd.6); workspace v0.1.0, opt-in (depends on nothing in
 the workspace), native-side. Conservative WAC/ACP sub-cases are noted in design §4.4; perf
 is measured by `cargo run -p sparq-solid --example bench` and NOT baked into docs. Code
 carries review markers pending re-review.)_
+
+## Sharing a request ledger with ingestion
+
+`AuthLedger::new(AuthBudget)` starts input counters and the request deadline.
+Use `AuthLedger::with_source_limit(budget, transport_bytes)` for an HTTP dataset,
+then `with_dataset_bytes` around `Graph::load_metered` and `union_metered`.
+Dataset rows have a separate source-sized fact account; projection does not charge
+facts again. `max_input_facts` continues to bound assembled materializer input.
+`load_document(text, format, iri)` parses one authorization document;
+`document_refusal(error, iri)` names that document in its tagged refusal.
+`core()` is crate-private. `spent(dim)` permits read-only inspection.
+
+Pass this ledger to `store.materialize_wac_in` or `materialize_acp_in`, using the
+store's budget. Input assembly enumerates resources once against its input
+allowance; provenance pruning has a separate allowance with the same deadline.
+`checkpoint()` checks that deadline. `input_refusal(Exceeded)` returns the usual
+tagged request refusal. `AuthAllowance::PolicyInput` identifies policy budgets.
+`group_docs()` is the conservative set used for update invalidation;
+`input_group_docs()` borrows the generation-cached set selected using the loader's
+full WAC rejection analysis. Reindexing invalidates it alongside `group_docs()`.
+ACP views return an empty set because they do not consume WAC group documents.
+
+Dataset terms use the dataset retention ceiling; the materializer keeps its
+control/group term-size cap. Dataset byte retention is bounded by 64 times the transport source cap;
+`with_policy_bytes` has a separate cumulative ceiling of thirty-two times that cap.
+Trusted callers of these scoped methods must retain the parser's tighter phase
+limits via `with_phase_limits(default_policy_limits_for(...), ...)`. Each policy
+parse and membership phase gets its own graph-sized allowance. ODRL evaluations
+retain their independent lane bound, separate from earlier closure work.

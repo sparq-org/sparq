@@ -1225,7 +1225,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "sparq-canon"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "base16ct",
  "digest 0.10.7",
@@ -1241,19 +1241,21 @@ dependencies = [
 
 [[package]]
 name = "sparq-core"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "hashbrown 0.17.2",
  "memchr",
+ "oxiri",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "rayon",
  "rustc-hash",
+ "sparq-spargebra",
 ]
 
 [[package]]
 name = "sparq-engine"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "md-5",
  "oxiri",
@@ -1272,7 +1274,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-merkle-suite"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "ark-ff",
  "ed25519-dalek",
@@ -1281,16 +1283,18 @@ dependencies = [
  "getrandom 0.4.2",
  "hmac",
  "ml-dsa",
+ "oxiri",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "sha2 0.10.9",
  "sparq-canon",
+ "sparq-core",
  "sparq-zk",
 ]
 
 [[package]]
 name = "sparq-spargebra"
-version = "0.4.6"
+version = "0.4.8"
 dependencies = [
  "oxilangtag",
  "oxiri",
@@ -1302,7 +1306,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-substrate"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "hashbrown 0.17.2",
  "oxrdf 0.3.3",
@@ -1313,7 +1317,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -1443,6 +1447,7 @@ name = "vcq-vectors-gen"
 version = "0.0.0"
 dependencies = [
  "ed25519-dalek",
+ "ml-dsa",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "serde_json",

@@ -326,24 +326,22 @@ where
     // registered via `…/receive` is on the same registry the LDP emit path fans to), the base URL,
     // AND the store + parsed-ACL cache — the last of which is what lets the subscribe/receive seams
     // run the SAME per-resource WAC check as a GET of the topic.
-    use crate::describe::{capability, entry, SSD};
+    use crate::describe::{capability, entry, patch_support, SSD};
     let base = ldp.base_url().trim_end_matches('/');
     let storage = format!("{base}/");
     catalog.service(entry("storage-root", "StorageRoot", storage));
-    catalog.service(entry(
-        "storage-description",
-        "StorageDescription",
-        format!("{base}{WELL_KNOWN_SOLID_PATH}"),
-    ));
     catalog.capability(capability(
         &format!("{SSD}AccessControl"),
         serde_json::json!({
             "model": {"@id": format!("{SSD}WAC")}
         }),
     ));
-    catalog.capability(capability(&format!("{SSD}PatchSupport"), serde_json::json!({
-        "format": [{"source": "text/turtle", "patchType": crate::ldp::handler::ACCEPT_PATCH_TYPES.split(',').map(str::trim).collect::<Vec<_>>()}]
-    })));
+    catalog.capability(patch_support(
+        "text/turtle",
+        crate::ldp::handler::ACCEPT_PATCH_TYPES
+            .split(',')
+            .map(str::trim),
+    ));
 
     // The full LDP method set, shared by the wildcard `/{*path}` route AND the explicit `/` (root)
     // route. The `/{*path}` wildcard does NOT match the empty path, so the storage root needs its own
@@ -418,22 +416,30 @@ where
                 .route(
                     crate::crdt::SOLID_TICKETS,
                     post(crate::crdt::solid_ticket::<S>).layer(
-                        axum::middleware::from_fn_with_state(
-                            auth.clone(), auth_middleware::<J, R>,
-                        ),
+                        axum::middleware::from_fn_with_state(auth.clone(), auth_middleware::<J, R>),
                     ),
                 )
-                .route(crate::crdt::SOLID_SOCKET, get(crate::crdt::solid_socket::<S>))
+                .route(
+                    crate::crdt::SOLID_SOCKET,
+                    get(crate::crdt::solid_socket::<S>),
+                )
                 .with_state(crdt)
                 .layer(axum::extract::DefaultBodyLimit::max(8192))
-                .layer(axum::middleware::from_fn_with_state(cors.clone(), cors_middleware)),
+                .layer(axum::middleware::from_fn_with_state(
+                    cors.clone(),
+                    cors_middleware,
+                )),
         );
     }
 
     let history = ldp.store.history_config();
     crate::history_http::catalog(&mut catalog, base, false, &history);
-    if history.enabled() {
+    if history.enabled() || cfg!(feature = "crypt") {
         let mut routes = Router::new();
+        #[cfg(feature = "crypt")]
+        for path in crate::crypt_http::PATHS {
+            routes = routes.route(path, post(crate::crypt_http::solid::<S>));
+        }
         for (enabled, path) in [
             (history.versions, "/.versions/"),
             (history.trash, "/.trash/"),
@@ -477,9 +483,7 @@ where
         );
         query.extras.insert(
             "conformsTo".into(),
-            serde_json::json!([
-                "https://jeswr.github.io/solid-specs/specs/access-controlled-query/"
-            ]),
+            serde_json::json!([crate::describe::ACQ_PROFILE]),
         );
         catalog.service(query);
         let sparql = Router::new()
@@ -506,7 +510,7 @@ where
         format!("{base}{SUBSCRIPTION_PATH}"),
     );
     notification.extras.insert(
-        format!("{}channelType", crate::describe::SSD),
+        format!("{}channelType", crate::describe::NOTIFY),
         serde_json::json!({"@id": crate::notifications::ws::WEBSOCKET_CHANNEL_2023_TYPE}),
     );
     catalog.service(notification);

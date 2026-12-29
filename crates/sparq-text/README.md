@@ -7,7 +7,7 @@
 
 Opt-in **full-text search over literals** for the
 [sparq](https://github.com/sparq-org/sparq) RDF engine: a small, owned BM25 inverted index
-over a `Graph`'s string literals, prefix completion over IRIs and common RDF labels,
+over a `Graph`'s string literals, completion over IRIs and labels,
 plus `text:` **magic predicates** that run text search inside plain SPARQL.
 
 A **separate crate** by design (the `sparq-geo` shape): the engine and the lean wasm
@@ -82,9 +82,11 @@ let r = query_text(&graph, r#"
   against an independent from-scratch reference scorer, wired into the central
   scoreboard as a `sparq extension` ratchet — **honestly NOT a standards-conformance
   claim** (no normative full-text-over-RDF / BM25 suite exists).
-- **IRI and label completion** — `CompletionIndex::build(&graph)` indexes IRIs, local
-  names, `rdfs:label`, and `skos:prefLabel`. `complete(prefix, k, scores)` does
-  deterministic case-insensitive matching with caller-injected scores; no fuzzy matching.
+- **IRI and label completion** — `CompletionIndex::build(&graph)` covers IRIs in default graph
+  triples, local names and labels (by default `rdfs:label` and `skos:prefLabel`). Blank nodes are excluded.
+  `complete(&graph, &query)` supports typo tolerance, language preferences and caller-supplied scores.
+  For PageRank, enable `rank` and pass `importance(&graph)` via `CompletionQuery::scores`.
+  Call `apply_delta` for every batch of inserts and deletes or rebuild. Refresh scores after updates.
 - **Index metrics / phrase positions** — `len`, `token_count`, and `total_postings` count documents, distinct tokens, and token/document posting pairs. The cheap default (`TextIndex::build`) stores **no**
   positions (8 B per pair); `build_with_positions` enables `phrase` /
   `phrase_near`. A phrase query against a positionless index is a **hard query error**

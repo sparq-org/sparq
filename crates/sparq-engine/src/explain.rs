@@ -118,7 +118,7 @@ pub fn explain_analyze_with_budget(graph: &Graph, sparql: &str, budget: &QueryBu
 pub(crate) fn query_form_pattern(q: &Query) -> (&'static str, Cow<'_, GraphPattern>) {
     match q {
         Query::Select { pattern, .. } => ("SELECT", Cow::Borrowed(pattern)),
-        Query::Ask { pattern, .. } => ("ASK", Cow::Owned(exec::ask_plan(pattern))),
+        Query::Ask { pattern, .. } => ("ASK", exec::ask_plan(pattern)),
         Query::Construct { pattern, .. } => ("CONSTRUCT", Cow::Borrowed(pattern)),
         Query::Describe { pattern, .. } => ("DESCRIBE", Cow::Borrowed(pattern)),
     }

@@ -77,6 +77,9 @@ impl CmpOp {
 /// temporal constant).
 #[derive(Clone, Copy)]
 pub(crate) enum ScanCmp<'a> {
+    /// A predicate is always an IRI, so dictionary identity is exact.
+    #[cfg(feature = "algebra-rewrite")]
+    Predicate(Id),
     Num(NumCmp),
     /// `value OP temporal-constant`. A row passes when the comparison is DECIDABLE and
     /// satisfies the operator; an indeterminate (mixed-timezone window), cross-family
@@ -92,6 +95,8 @@ impl ScanCmp<'_> {
     /// Human-readable comparison for EXPLAIN output, e.g. `> 28`.
     pub(crate) fn render(&self) -> String {
         match *self {
+            #[cfg(feature = "algebra-rewrite")]
+            ScanCmp::Predicate(id) => format!("predicate ID = {id}"),
             ScanCmp::Num(c) => c.render(),
             ScanCmp::Temp(op, t, _) => format!("{} exact temporal {:?}", op.render(), t.timeline),
         }
@@ -102,6 +107,8 @@ impl ScanCmp<'_> {
     #[inline]
     pub(super) fn test_id(&self, graph: &Graph, id: Id) -> bool {
         match *self {
+            #[cfg(feature = "algebra-rewrite")]
+            ScanCmp::Predicate(expected) => id == expected,
             ScanCmp::Num(c) => graph.numeric_value(id).is_some_and(|x| c.test(x)),
             ScanCmp::Temp(op, t, approx) => temporal_cmp_of_id(graph, id, t, approx).is_some_and(|o| op.eval(o)),
         }
@@ -116,7 +123,7 @@ impl ScanCmp<'_> {
 pub(super) fn inline_pass_values(cmp: ScanCmp) -> Option<(u32, u32)> {
     let cmp = match cmp {
         ScanCmp::Num(c) => c,
-        ScanCmp::Temp(..) => return None,
+        _ => return None,
     };
     let max = (dict::INLINE_BASE - 1) as i64;
     let (lo, hi): (i64, i64) = match cmp {

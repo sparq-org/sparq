@@ -300,12 +300,21 @@ pub(super) fn nnp_var_ref(p: &NamedNodePattern) -> Option<&Variable> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static UNION_REWRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Restricts positive patterns by IRI bindings without crossing scopes.
 /// Both ordinary SIP and the theta anti-join seed path use this admission rule.
 /// Other algebra uses ordinary evaluation: constant replacement is not selection
 /// through binding, negative, nullable-domain, or solution-modifier boundaries.
 pub(super) fn subst_pattern(p: &GraphPattern, sub: &FxHashMap<Variable, oxrdf::NamedNode>) -> Option<GraphPattern> {
     use GraphPattern as G;
+    #[cfg(test)]
+    if matches!(p, G::Union { .. }) {
+        UNION_REWRITTEN.set(true);
+    }
     Some(match p {
         G::Bgp { patterns } => G::Bgp {
             patterns: patterns.iter().map(|tp| subst_triple(tp, sub)).collect::<Option<Vec<_>>>()?,
@@ -388,7 +397,7 @@ pub(super) fn subst_nnp(p: &NamedNodePattern, sub: &FxHashMap<Variable, oxrdf::N
 
 /// Restricting a scan or stopping a join can skip calls. Exclude extensions,
 /// volatile functions and builtins that eval_function_inner cannot execute.
-fn can_skip_call(f: &spargebra::algebra::Function) -> bool {
+pub(super) fn can_skip_call(f: &spargebra::algebra::Function) -> bool {
     use spargebra::algebra::Function as F;
     match f {
         F::Regex | F::Replace => cfg!(feature = "regex"),

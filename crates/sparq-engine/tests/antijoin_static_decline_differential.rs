@@ -1,31 +1,10 @@
-//! (sq-7d3dj.30.20) Differential + non-vacuity tests for the anti-join STATIC
-//! early-decline (`antijoin-static-decline` feature).
+//! (sq-7d3dj.30.20) Tests for `OPTIONAL { B FILTER(F) } FILTER(!bound(?nb))` negations whose
+//! condition has no correlation the anti-join can seed from.
 //!
-//! # What the feature does
-//!
-//! The correlated (theta) anti-join recogniser `try_theta_antijoin` exists only to SEED the
-//! right scan sideways from a var-to-var correlation in an `OPTIONAL { … FILTER(F) }
-//! FILTER(!bound(?nb))` condition. On the SP2Bench-q07 shape the condition is a BARE
-//! `!bound(?doc4)` with NO seedable correlation, so the recogniser would evaluate the
-//! (dominant, expensive) mandatory LEFT side, discover `correlations.is_empty()`, and DECLINE
-//! — after which the cold `Filter{LeftJoin}` fallback RE-EVALUATES that same left side. The
-//! feature adds a purely STATIC pre-check (`seedable_inner_vars`, over the left/right
-//! variable SETS, no graph access) so the recogniser declines BEFORE the left side is touched,
-//! removing the redundant second evaluation.
-//!
-//! # Why the assertions are a real differential
-//!
-//! The load-bearing invariant is BAG-RESULT-EQUIVALENCE. The feature is a pure evaluation-
-//! ORDERING change: every early-decline yields the identical cold-plan result, and when a
-//! correlation exists the path is byte-identical. So for EVERY query the result with the
-//! recogniser ON must equal the result with it forced OFF (the cold `Filter{LeftJoin}` ground
-//! truth) — and this must hold in BOTH compile-time feature states. `theta_antijoin_testing`
-//! lets us force the recogniser off at runtime, giving a true in-binary differential.
-//!
-//! Non-vacuity (feature-ON build only): the early-decline gate must actually FIRE on the q07
-//! shape (`early_declined() > 0`) and must NOT fire on a genuinely correlated q06 shape
-//! (`early_declined() == 0`, so a real correlation is never lost). A mutation check confirms the
-//! equivalence assertion is not trivially true.
+//! The engine decides that from the variable sets, evaluates the left side once and runs the
+//! ordinary plan on it. Each query must give the same solutions, or the same error, as with
+//! the anti-join switched off. The exception is an empty left side: the answer is empty
+//! whatever the right side does, so the right side is not evaluated.
 
 use sparq_core::Graph;
 use sparq_engine::{query, theta_antijoin_testing};
@@ -148,9 +127,8 @@ fn q06_shape_correlated_equivalence() {
     assert!(!cold.is_empty(), "q06 fixture produced no rows — fixture is degenerate");
 }
 
-/// NON-VACUITY (feature-ON build only): the static early-decline gate FIRES on the q07 shape
+/// NON-VACUITY: the static early-decline gate FIRES on the q07 shape
 /// and does NOT fire on the correlated q06 shape.
-#[cfg(feature = "antijoin-static-decline")]
 #[test]
 fn early_decline_fires_on_q07_not_on_q06() {
     // Must run with the recogniser enabled so the gate is reached.
@@ -169,6 +147,61 @@ fn early_decline_fires_on_q07_not_on_q06() {
     assert_eq!(early_q06, 0, "static early-decline WRONGLY fired on a genuinely correlated q06 shape");
 
     theta_antijoin_testing::set_enabled(prev);
+}
+
+const NEGATION: &str = "\
+  SELECT ?s ?o ?v WHERE { ?s ex:p ?o . ?o ex:LEFT ?z
+    OPTIONAL { ?s ex:q ?v OPTIONAL { ?v ex:r ?w RIGHT } FILTER(!bound(?w)) }
+    FILTER(!bound(?v)) }";
+
+fn negation_graph() -> Graph {
+    load(
+        "ex:a ex:p ex:x . ex:b ex:p ex:x . ex:c ex:p ex:x . ex:x ex:l 1 , 2 .
+         ex:a ex:q ex:k . ex:k ex:r ex:m . ex:b ex:q ex:n .",
+    )
+}
+
+fn outcome(g: &Graph, left: &str, right: &str) -> Result<usize, String> {
+    let q = NEGATION.replace("LEFT", left).replace("RIGHT", right);
+    query(g, &format!("{PFX}{q}")).map(|r| r.rows.len())
+}
+
+/// An error on the right side is reported exactly when the left side has a solution.
+#[test]
+fn an_empty_left_side_leaves_the_right_side_unevaluated() {
+    let g = negation_graph();
+    let bad = "FILTER(ex:unknown(?w))";
+    theta_antijoin_testing::reset_stats();
+    assert_eq!(outcome(&g, "l", ""), Ok(4));
+    assert_eq!(outcome(&g, "none", ""), Ok(0));
+    assert_eq!(outcome(&g, "none", bad), Ok(0));
+    let live = outcome(&g, "l", bad);
+    assert_eq!(theta_antijoin_testing::early_declined(), 4);
+    let prev = theta_antijoin_testing::set_enabled(false);
+    assert_eq!(outcome(&g, "l", bad), live);
+    assert!(live.is_err());
+    theta_antijoin_testing::set_enabled(prev);
+}
+
+/// The result keeps every variable of the pattern when no solution survives.
+#[test]
+fn an_empty_left_side_keeps_the_header() {
+    let q = NEGATION.replace("LEFT", "none").replace("RIGHT", "").replace("?s ?o ?v", "*");
+    let g = negation_graph();
+    let live = query(&g, &format!("{PFX}{q}")).unwrap();
+    let prev = theta_antijoin_testing::set_enabled(false);
+    let general = query(&g, &format!("{PFX}{q}")).unwrap();
+    theta_antijoin_testing::set_enabled(prev);
+    assert_eq!(live.vars, general.vars);
+}
+
+/// Each operator appears once in the measured plan, with the left side under its OPTIONAL.
+#[test]
+fn the_left_side_is_evaluated_once() {
+    let g = negation_graph();
+    let q = NEGATION.replace("LEFT", "l").replace("RIGHT", "");
+    let plan = sparq_engine::explain_analyze(&g, &format!("{PFX}{q}")).unwrap();
+    assert_eq!(plan.matches("(2 patterns, 0 filters)").count(), 1, "{plan}");
 }
 
 /// MUTATION check: the equivalence oracle is not trivially true. Deliberately compare the q07

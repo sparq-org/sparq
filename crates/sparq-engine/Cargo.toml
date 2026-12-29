@@ -59,26 +59,11 @@ persistent-stats = []
 # `cross_version_resave_round_trips_losslessly`) drive `save_compressed` in V2 emit mode
 # through the real open/query path. Implies `sparq-core/spqcprm2` (which implies mmap).
 spqcprm2 = ["sparq-core/spqcprm2"]
-# [FABLE-5] (sq-jnb1e) Characteristic-set ANCHOR-INCIDENCE metadata for the DISTINCT
-# predicate-projection semijoin (SP2Bench q09). The default-on anchor+probe block scan
-# (sq-7d3dj.30.10) proves each candidate predicate P relates NO anchor member by clipping
-# and galloping P's join-value block against the anchor set — for q09's value-typed
-# predicates (dc:title, foaf:homepage, rdfs:seeAlso …) that is a large no-hit scan
-# (~250k rows/query touched to answer 4 predicates). This feature precomputes, per anchor
-# join position, the SET of predicates that DO relate an anchor member (one range-restricted
-# scan over the anchor's id window), so a candidate P absent from that set is pruned by an
-# O(1) membership test instead of the block scan. RESULT-IDENTICAL: the set is exact, so it
-# only ever prunes a PROVABLY-EMPTY existence check; a P in the set still takes the exact
-# scan. Conservatively DECLINES on a graph with a pending update overlay (the derived set is
-# built against the base index only — incremental maintenance is out of scope). OPT-IN and
-# OFF by default: the default native build and the wasm bundle carry zero incidence code and
-# pull in ZERO new dependencies. [FABLE-5]
-cs-anchor-incidence = []
 # [FABLE-5] (sq-lk3aw.4) EXACT-candidate spatial pushdown: adds the
 # `SpatialProvider::candidates_exact` certification seam (`SpatialExactQuery`) and
-# teaches the spatial FILTER pushdown to (a) recognise the previously-unpushable
-# `geof:sfContains(REGION, ?g)` constant-region-first operand order and (b) SKIP the
-# residual `geof:` DE-9IM refinement when the provider CERTIFIES an exact answer set
+# teaches the spatial FILTER pushdown, for `geof:sfWithin(?g, REGION)` and
+# `geof:sfContains(REGION, ?g)`, to SKIP the residual `geof:` DE-9IM refinement when the
+# provider CERTIFIES an exact answer set
 # AND every surviving row's binding is certified (a not-indexed binding always keeps
 # the residual FILTER — see `apply_spatial_pushdown_exact`'s soundness argument).
 # Result-identical by construction (differential vs the post-hoc path); driven
@@ -208,22 +193,9 @@ dp-planner = []
 # byte-identical. Pulls in ZERO new dependencies and contains no `unsafe`. The end-to-end q07
 # win is a measured HYPOTHESIS for the canonical perf host (sq-7d3dj.30.6), NOT a baked-in number.
 cluster-materialize = []
-# [OPUS-4.8] (sq-7d3dj.30.20) Anti-join STATIC decline: eliminate a redundant re-evaluation
-# of the mandatory LEFT side when the correlated (theta) anti-join recogniser (`try_theta_antijoin`)
-# must fall back to the cold `Filter{LeftJoin}` plan. Profiling SP2Bench q07 showed its dominant
-# outer 5-pattern BGP evaluated TWICE: q07 rewrites to `Filter(!bound ?doc3, LeftJoin(A, B,
-# Some(!bound ?doc4)))`; the recogniser passes its shape gate, eagerly evaluates `A` (the ~30ms
-# outer BGP), partitions the OPTIONAL condition, finds NO seedable var-to-var correlation (a bare
-# `!bound` negation), and DECLINES — discarding the computed `A`, so the cold fallback recomputes
-# it. This feature adds a PURELY STATIC pre-check (`in_scope_vars(left)` + `certain_vars(right)`,
-# no graph access) that decides "no seedable correlation" BEFORE the left side is evaluated, so the
-# recogniser declines EARLY and the single cold evaluation is the only one. It is a pure evaluation-
-# ORDERING change: when a correlation DOES exist the path is byte-identical, and every decline
-# produces the identical cold-plan result — so it is BAG-RESULT-EQUIVALENT to the feature-off build
-# (differentially tested in BOTH states, tests/antijoin_static_decline_differential.rs; the W3C
-# ratchet runs with it ON). OPT-IN and OFF by default: when off, zero of this code compiles and the
-# default native + wasm builds are byte-identical. Pulls in ZERO new dependencies and contains no
-# `unsafe`. The end-to-end q07 win is a measured HYPOTHESIS for the canonical perf host, NOT baked in.
+# No effect. The static check it used to gate (sq-7d3dj.30.20: evaluate the left side of an
+# uncorrelated `OPTIONAL` + `!bound` negation once, not twice) is now always on. Kept so that
+# manifests naming the feature still build.
 antijoin-static-decline = []
 # [OPUS-4.8] (sq-a9cn) Materialised-view / query-result cache: a bounded, version-aware
 # LRU (`cache::ResultCache`) that stores a SELECT/ASK `QueryResult` keyed by `(parsed
@@ -306,8 +278,8 @@ explain-json = []
 # scan, which DROPS a row whose join key is absent before it enters the join. The filter
 # is membership-EXACT (no false positives), so it removes ONLY rows that would fail the
 # downstream join: the RESULT is identical to the feature-off path, just fewer rows
-# scanned. OPT-IN and OFF by default: when off, the `semijoin` module and its single call
-# site compile EMPTY, so the default native + wasm builds are byte-identical. Pulls in
+# scanned. The binary join prefilter is opt-in. Native DISTINCT scans also use
+# the internal membership structure independently of this feature. Pulls in
 # ZERO new dependencies (sparq-core + rustc-hash are already direct deps) and contains no
 # `unsafe`. The payoff (intermediate-row-count and end-to-end-latency reduction on
 # star/snowflake workloads) is a measurable HYPOTHESIS to confirm on the canonical perf
@@ -425,7 +397,7 @@ required-features = ["vectorized"]
 [dependencies]
 # `version` alongside `path`: cargo uses the path locally and the version on crates.io
 # (required to publish — crates.io strips `path`).
-sparq-core = { path = "../sparq-core", version = "0.1.8", default-features = false }
+sparq-core = { path = "../sparq-core", version = "0.1.10", default-features = false, features = ["iri-resolution"] }
 # [OPUS-4.8] sq-ev41x + sq-hknqs + sq-vezew (epic sq-qonbz): the shared id-level evaluation
 # substrate — the numeric value tower (`Num` / `Dec` / `as_numeric` + XSD lexical helpers,
 # Phase 2), the four id-tuple join kernels (merge / hash / bind / leapfrog-trie behind the
@@ -438,12 +410,12 @@ sparq-core = { path = "../sparq-core", version = "0.1.8", default-features = fal
 # here, not optionally — `oxrdf` and `rustc-hash` (which `numeric`/`join` pull) are already in
 # the engine's dep tree and `compare` is pure-`std`, so this pulls no new crate and the lean
 # wasm bundle delta is only the moved code itself.
-sparq-substrate = { path = "../sparq-substrate", version = "0.1.8", default-features = false, features = ["numeric", "join", "compare"] }
+sparq-substrate = { path = "../sparq-substrate", version = "0.1.10", default-features = false, features = ["numeric", "join", "compare"] }
 oxrdf.workspace = true
 spargebra.workspace = true
 # Relative-IRI resolution for IRI()/URI() against the query's BASE (already in the
 # dependency tree via spargebra/oxrdf).
-oxiri = "0.2"
+oxiri = "=0.2.11"
 rustc-hash.workspace = true
 smallvec.workspace = true
 rayon = { workspace = true, optional = true }
@@ -458,14 +430,14 @@ serde_json = { version = "1", optional = true }
 # (which forwards to its own `serialize-rdf`/`streaming-serialization`), so the default + wasm
 # builds never compile it or its transitive `sparq-jsonld` dependency — the byte-identical
 # feature-off contract is preserved. `default-features = false`: an empty (feature-off) build.
-sparq-engine-serialize = { path = "../sparq-engine-serialize", version = "0.1.8", optional = true, default-features = false }
+sparq-engine-serialize = { path = "../sparq-engine-serialize", version = "0.1.10", optional = true, default-features = false }
 # [OPUS-4.8] (sq-6vshe.4) Seam A2 of the facade split: the SPARQL 1.1 federated-SERVICE client
 # (`service` module — HTTP transport, SPARQL-Results JSON/XML parse, bound-join batching, SSRF
 # egress policy) moved to this internal sub-crate, re-exported through the facade (src/lib.rs + the
 # `service` feature above). OPTIONAL + pulled in ONLY by `service` (which forwards to its own
 # `service` feature), so the default + wasm builds never compile it or its ureq/serde/serde_json/
 # quick-xml stack — the byte-identical feature-off contract is preserved. `default-features = false`.
-sparq-engine-service = { path = "../sparq-engine-service", version = "0.1.8", optional = true, default-features = false }
+sparq-engine-service = { path = "../sparq-engine-service", version = "0.1.10", optional = true, default-features = false }
 md-5 = { version = "0.11", optional = true }
 sha1 = { version = "0.11", optional = true }
 sha2 = { version = "0.11", optional = true }
@@ -498,7 +470,7 @@ getrandom = { version = "0.3", optional = true, features = ["wasm_js"] }
 # external (out-of-core) build paths — the tests need sparq-core's mmap feature even
 # though the library itself doesn't. `dict-spill` adds the spilled-dictionary build's
 # byte-identity differential (tests/dict_spill_differential.rs).
-sparq-core = { path = "../sparq-core", version = "0.1.8", features = ["mmap", "parallel", "dict-spill"] }
+sparq-core = { path = "../sparq-core", version = "0.1.10", features = ["mmap", "parallel", "dict-spill"] }
 rayon.workspace = true
 # [OPUS-4.8] (sq-7d3dj.30.1) DEV-only re-listing of the ALREADY-present `spargebra` dep so
 # tests/rewrite_pass.rs can parse a query to RAW `spargebra` algebra (the un-rewritten
@@ -510,7 +482,7 @@ rayon.workspace = true
 spargebra = { workspace = true, features = ["sep-0002"] }
 # The cs-planner q-error gate builds its characteristic-set tables through the
 # dict-id accessor (dev-only; the library never depends on introspection).
-sparq-introspect = { path = "../sparq-introspect", version = "0.1.8" }
+sparq-introspect = { path = "../sparq-introspect", version = "0.1.10" }
 # [FABLE-5] sq-3dyje.3: property-based eval tests (tests/proptest_eval.rs — engine ≡
 # naive reference / join-order invariance / ORDER BY laws). DEV/TEST ONLY, exactly like
 # the sparq-core + sparq-substrate proptest dev-deps: it never appears in [dependencies]

@@ -27,6 +27,21 @@ sparq-server = { path = "../../crates/sparq-server" }
 # conformance loopback harness). The client side needs no async.
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "sync", "time", "io-util"] }
 
+# In-process request and result-writing probes share the server build.
+[dev-dependencies]
+axum = { version = "0.8", default-features = false }
+tower = { version = "0.5", features = ["util"] }
+oxrdf = { version = "0.3", features = ["rdf-12"] }
+oxrdfio = { version = "0.2", features = ["rdf-12"] }
+serde_json = "1"
+sparesults = { version = "0.3", features = ["sparql-12"] }
+sparq-engine = { path = "../../crates/sparq-engine", features = ["serialize-rdf"] }
+
+[[example]]
+name = "ci_series"
+path = "src/series.rs"
+test = true
+
 [[bin]]
 name = "serve_throughput"
 path = "src/main.rs"

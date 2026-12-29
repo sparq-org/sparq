@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the LWS.net conformance harness (https://github.com/langsamu/LWS.net) with the YAML-LD
+# Run the LWS.net conformance harness (https://github.com/lws-contrib/LWS.net) with the YAML-LD
 # suite definition from elf-pavlik/lws-test-suite (branch yaml), as lws-contrib/dagger-workspace
 # does, against sparq-lws-core in LWS open mode (the harness sends no credentials).
 #
@@ -27,7 +27,9 @@ mkdir -p "$OUT"
 # YAML-LD -> N-Triples, mounted as the harness's embedded suite definition (Resources/new.ttl).
 conv="$OUT/convert"
 mkdir -p "$conv"
-if [ ! -d "$conv/node_modules/jsonld" ]; then
+# A restored Rust cache can bring node_modules back as empty folders, so look for the files.
+if [ ! -f "$conv/node_modules/jsonld/package.json" ] || [ ! -f "$conv/node_modules/yaml/package.json" ]; then
+  rm -rf "$conv/node_modules"
   (cd "$conv" && npm init -y >/dev/null && npm install --silent jsonld@8.3.3 yaml@2.9.1 >/dev/null)
 fi
 cat > "$conv/convert.mjs" <<'JS'

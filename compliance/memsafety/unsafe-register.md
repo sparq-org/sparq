@@ -74,44 +74,44 @@ Recurring invariant shorthands used below:
 
 | File:line | Kind | Invariant relied on | Why sound / how bounded |
 |---|---|---|---|
-| `src/lib.rs:440` | slice reinterpret (read) | page-align; numeric cache body is whole f64 | The body starts after the aligned `NUMERICS_MAGIC` header; `n = body.len()/8`. Open checks the header and total size == `NUMERICS_MAGIC.len() + dict.len()*8` before the slice is exposed. |
-| `src/lib.rs:544` | ptr read | page-align; instant section is `n` f64 at offset 0 | `i < n` checked at the call; f64 at `base+i`. |
-| `src/lib.rs:636` | slice reinterpret (read) | page-align; instants are `n` f64 at offset 0 | `n = mapped_len`; materialises the cells. |
-| `src/lib.rs:757` | slice reinterpret (write) | POD-bytes | reinterpret the f64 column as bytes to write `temporals-v3.bin`. |
-| `src/lib.rs:2915` | slice reinterpret (read) | page-align; perm0 is whole `[u32;3]` rows | `n` from `map_perm`; map outlives the loop. Written by us above. |
-| `src/lib.rs:3343` | slice reinterpret (read) | page-align; perm0 is whole `[u32;3]` rows | same invariants as the perm0 read above (external-build path). |
-| `src/lib.rs:5605` | FFI call (Win32 `MoveFileExW`) | both arguments are NUL-terminated UTF-16 buffers, checked for interior NULs before termination, that outlive the call; the call only reads them | one synchronous call per attempt with no retained pointers; the return value is checked and a zero return reads `std::io::Error::last_os_error()`. At most 9 attempts for sharing violations/access denied. |
-| `src/lib.rs:9119` | slice reinterpret (write) | POD-bytes | reinterpret the f64 numerics cache as bytes to write `numerics-v3.bin`. |
-| `src/lib.rs:9158` | slice reinterpret (write) | POD-bytes | (sq-7ph8) `stream_write_numerics` flush: reinterprets a reusable `Vec<f64>` BLOCK as bytes for `write_all`. (a) `buf` is a live `Vec<f64>` of `buf.len()` elems; `size_of_val(&buf[..]) = len*8` covers the initialised contiguous region exactly. (b) target `u8` has align 1; the f64 source is over-aligned — no misalignment. (c) bytes are only READ (passed to `write_all`), never written through the alias. (d) the `&[u8]` is consumed inside the closure before `buf.clear()`; no provenance/lifetime escape past the source borrow. (e) NATIVE-endian reinterpret, identical to `write_numerics` it replaces and symmetric with the native-endian READ at `NumData::as_slice`: write-native + read-native round-trips on the same arch (the established cache contract; the cache is rebuilt, never shipped cross-arch). Test `streamed_caches_byte_identical_to_dense` asserts byte-identity to the dense write. **GX-5**. |
-| `src/lib.rs:9204` | slice reinterpret (write) | POD-bytes | (sq-7ph8) `stream_write_temporals` flush_f: reinterprets a reusable `Vec<f64>` instant BLOCK as bytes for `write_all`. Same invariants (a)–(e) as `stream_write_numerics` above: full-length `len*8` byte view of a live `Vec<f64>`, `u8` align 1, read-only, no escape, native-endian — symmetric with the native-endian temporal read (`temporals-v3.bin` first `n` f64; `TempData::lookup` / `TempData::fork`) and byte-identical to `write_temporals`. The trailing flag-byte column is written from a `Vec<u8>` (no unsafe). **GX-5**. |
-| `src/lib.rs:9344` | `_mm_prefetch` (x86_64) | hint-only | prefetch is defined for any address; the hint is dropped on a bad one — cannot fault. |
-| `src/lib.rs:9349` | `prfm` asm (aarch64) | hint-only | `prfm pldl1keep` is a hint; `nostack, preserves_flags`; cannot fault or write memory/regs. |
-| `src/lib.rs:9404` | ptr `add` (prefetch arg) | `id-1 < remap.len()` for every dict id | only computes an address for the hint-only `prefetch_read`; never dereferenced here. |
-| `src/lib.rs:10470` | ptr `add` (prefetch arg) | `id-1 < remap.len()` | same as the prefetch pointer computation above (other build path). |
-| `src/lib.rs:10600` | `MmapMut::map_mut` | own-for-lifetime; freshly-written perm file | read-write map of a perm file of whole `[u32;3]` rows we just wrote. |
-| `src/lib.rs:10604` | mut slice reinterpret | page-align; POD-bytes | `len/4` u32; exclusively owned (the `MmapMut`); rayon writes are disjoint by index. |
-| `src/lib.rs:9585` | slice reinterpret (read) | page-align; whole `[u32;3]` rows; map outlives the slice | `compress_perm_file_in_place` (sq-vkz7). `extsort::map_perm` returns `(Mmap, n)` with `n = len/12`, so the `n` `[u32;3]` rows are fully in-bounds and the base is ≥ 4-byte u32-aligned (page-aligned mmap). The raw SPO perm was written by this build (whole rows, sorted+deduped) and is read-only here — the `Mmap` (`map`) is held for the whole row-streaming loop and is not mutated through any other alias for the slice's lifetime; it is `drop`ped only *after* the slice's last use, before the file is renamed. `n==0` (empty perm) returns early without forming the slice. |
-| `src/lib.rs:13686` | `std::env::set_var` | single-threaded test that removes the variable before normal return | The `build_external_quads_bounded_open_writers` test sets `SPARQ_QUADS_SPILL_MAX_OPEN` to exercise the bounded writer pool. No other thread reads the env in the test. Edition-2024 made `set_var` `unsafe`. |
-| `src/lib.rs:13690` | `std::env::remove_var` | same single-threaded test, variable removed before normal return | The test removes the variable after the build call without saving or restoring any prior value. Edition-2024 made `remove_var` `unsafe`. |
+| `src/lib.rs:449` | slice reinterpret (read) | page-align; numeric cache body is whole f64 | The body starts after the aligned `NUMERICS_MAGIC` header; `n = body.len()/8`. Open checks the header and total size == `NUMERICS_MAGIC.len() + dict.len()*8` before the slice is exposed. |
+| `src/lib.rs:553` | ptr read | page-align; instant section is `n` f64 at offset 0 | `i < n` checked at the call; f64 at `base+i`. |
+| `src/lib.rs:645` | slice reinterpret (read) | page-align; instants are `n` f64 at offset 0 | `n = mapped_len`; materialises the cells. |
+| `src/lib.rs:766` | slice reinterpret (write) | POD-bytes | reinterpret the f64 column as bytes to write `temporals-v3.bin`. |
+| `src/lib.rs:2975` | slice reinterpret (read) | page-align; perm0 is whole `[u32;3]` rows | `n` from `map_perm`; map outlives the loop. Written by us above. |
+| `src/lib.rs:3403` | slice reinterpret (read) | page-align; perm0 is whole `[u32;3]` rows | same invariants as the perm0 read above (external-build path). |
+| `src/lib.rs:5665` | FFI call (Win32 `MoveFileExW`) | both arguments are NUL-terminated UTF-16 buffers, checked for interior NULs before termination, that outlive the call; the call only reads them | one synchronous call per attempt with no retained pointers; the return value is checked and a zero return reads `std::io::Error::last_os_error()`. At most 9 attempts for sharing violations/access denied. |
+| `src/lib.rs:9191` | slice reinterpret (write) | POD-bytes | reinterpret the f64 numerics cache as bytes to write `numerics-v3.bin`. |
+| `src/lib.rs:9230` | slice reinterpret (write) | POD-bytes | (sq-7ph8) `stream_write_numerics` flush: reinterprets a reusable `Vec<f64>` BLOCK as bytes for `write_all`. (a) `buf` is a live `Vec<f64>` of `buf.len()` elems; `size_of_val(&buf[..]) = len*8` covers the initialised contiguous region exactly. (b) target `u8` has align 1; the f64 source is over-aligned — no misalignment. (c) bytes are only READ (passed to `write_all`), never written through the alias. (d) the `&[u8]` is consumed inside the closure before `buf.clear()`; no provenance/lifetime escape past the source borrow. (e) NATIVE-endian reinterpret, identical to `write_numerics` it replaces and symmetric with the native-endian READ at `NumData::as_slice`: write-native + read-native round-trips on the same arch (the established cache contract; the cache is rebuilt, never shipped cross-arch). Test `streamed_caches_byte_identical_to_dense` asserts byte-identity to the dense write. **GX-5**. |
+| `src/lib.rs:9276` | slice reinterpret (write) | POD-bytes | (sq-7ph8) `stream_write_temporals` flush_f: reinterprets a reusable `Vec<f64>` instant BLOCK as bytes for `write_all`. Same invariants (a)–(e) as `stream_write_numerics` above: full-length `len*8` byte view of a live `Vec<f64>`, `u8` align 1, read-only, no escape, native-endian — symmetric with the native-endian temporal read (`temporals-v3.bin` first `n` f64; `TempData::lookup` / `TempData::fork`) and byte-identical to `write_temporals`. The trailing flag-byte column is written from a `Vec<u8>` (no unsafe). **GX-5**. |
+| `src/lib.rs:9474` | `_mm_prefetch` (x86_64) | hint-only | prefetch is defined for any address; the hint is dropped on a bad one — cannot fault. |
+| `src/lib.rs:9479` | `prfm` asm (aarch64) | hint-only | `prfm pldl1keep` is a hint; `nostack, preserves_flags`; cannot fault or write memory/regs. |
+| `src/lib.rs:9534` | ptr `add` (prefetch arg) | `id-1 < remap.len()` for every dict id | only computes an address for the hint-only `prefetch_read`; never dereferenced here. |
+| `src/lib.rs:10739` | ptr `add` (prefetch arg) | `id-1 < remap.len()` | same as the prefetch pointer computation above (other build path). |
+| `src/lib.rs:10853` | `MmapMut::map_mut` | own-for-lifetime; freshly-written perm file | read-write map of a perm file of whole `[u32;3]` rows we just wrote. |
+| `src/lib.rs:10857` | mut slice reinterpret | page-align; POD-bytes | `len/4` u32; exclusively owned (the `MmapMut`); rayon writes are disjoint by index. |
+| `src/lib.rs:9718` | slice reinterpret (read) | page-align; whole `[u32;3]` rows; map outlives the slice | `compress_perm_file_in_place` (sq-vkz7). `extsort::map_perm` returns `(Mmap, n)` with `n = len/12`, so the `n` `[u32;3]` rows are fully in-bounds and the base is ≥ 4-byte u32-aligned (page-aligned mmap). The raw SPO perm was written by this build (whole rows, sorted+deduped) and is read-only here — the `Mmap` (`map`) is held for the whole row-streaming loop and is not mutated through any other alias for the slice's lifetime; it is `drop`ped only *after* the slice's last use, before the file is renamed. `n==0` (empty perm) returns early without forming the slice. |
+| `src/lib.rs:14213` | `std::env::set_var` | single-threaded test that removes the variable before normal return | The `build_external_quads_bounded_open_writers` test sets `SPARQ_QUADS_SPILL_MAX_OPEN` to exercise the bounded writer pool. No other thread reads the env in the test. Edition-2024 made `set_var` `unsafe`. |
+| `src/lib.rs:14217` | `std::env::remove_var` | same single-threaded test, variable removed before normal return | The test removes the variable after the build call without saving or restoring any prior value. Edition-2024 made `remove_var` `unsafe`. |
 | `src/store.rs:109` | slice reinterpret (read) | page-align; whole `[u32;3]` triples | `n = len/12`; mmap base ≥ 4-byte u32 align. |
-| `src/store.rs:792` | slice reinterpret (write) | POD-bytes | reinterpret contiguous `[u32;3]` rows as bytes for `crate::write_fresh`. |
+| `src/store.rs:1404` | slice reinterpret (write) | POD-bytes | reinterpret contiguous `[u32;3]` rows as bytes for `crate::write_fresh`. |
 | `src/backing.rs:78` | `MmapOptions::map` | own-for-lifetime | Shared read-only map site for dictionary, cache and permutation files above the internal threshold; existing directory pins retain ownership. Small files are decoded into owned typed vectors. |
-| `src/dict.rs:508` | `from_utf8_unchecked` | bytes came from a `&str` we wrote / a validated dict | TRUSTED path only — the untrusted mmap path uses `rd_str_checked` and is validated at open (sq-znld). |
-| `src/dict.rs:768` | slice reinterpret (read) | page-align; LE u64 array | `len/8`; mmap base ≥ 8. **B5** (validated at open). |
-| `src/dict.rs:787` | slice reinterpret (read) | page-align; LE u32 array | `len/4`; mmap base ≥ 4. **B5** (validated at open). |
-| `src/dict.rs:2588` | slice reinterpret (write) | POD-bytes (`T: Copy`, u32/u64) | `write_pod_slice` reinterprets the POD array as bytes for `fs::write`. |
-| `src/dict.rs:2838` | `unsafe impl Send for SlotPtr` | `SlotPtr` (`*mut Id`) only ever touches its own disjoint slot | the parallel scatter routes each `(shard,id)` slot to exactly one shard — no aliasing, no reads until the scope ends. |
-| `src/dict.rs:2841` | `unsafe impl Sync for SlotPtr` | same as the `Send` impl above | shared read of `Copy` raw-pointer handles; the writes they perform are disjoint. |
-| `src/dict.rs:2859` | ptr `write` (scatter) | `i < len`; slot owned by this shard | bounded by `assert!`/`debug_assert!` on `lid<stride` & `i<len`; covered by `miri`. |
-| `src/dict.rs:3058` | `Vec::set_len` | all `total` slots initialised exactly once | the shard slices partition `[0,total)` and each fills its slice fully; covered by `miri`. |
-| `src/dictspill.rs:125` | `sysconf` FFI | pure query | `_SC_PHYS_PAGES`/`_SC_PAGE_SIZE`; negative ⇒ "unsupported", handled. |
-| `src/dictspill.rs:145` | `statvfs` FFI | zeroed out-param + NUL-terminated path; checked return | `statvfs` is a plain C struct (sound to zero-init); path from a validated `CString`; return checked. |
-| `src/dictspill.rs:233` | `from_utf8_unchecked` | bytes written from a `&str` in `serialize_termparts` | round-trips our own serialisation — never untrusted input. |
-| `src/dictspill.rs:238` | `from_utf8_unchecked` | same as the `from_utf8_unchecked` row above (the `rest` tail) | our own serialisation. |
-| `src/dictspill.rs:754` | `unsafe impl Send for SlotPtr` | `*mut u64` only touches its own hash-routed slot | disjoint writes, no reads until the parallel scope ends. |
-| `src/dictspill.rs:757` | `unsafe impl Sync for SlotPtr` | same as the `Send` impl above | `Copy` handle shared; writes disjoint. |
-| `src/dictspill.rs:772` | ptr `write` (scatter) | `i < len`; slot hash-routed to this shard | `debug_assert!(i<len)`; disjoint by hash routing. (`dict-spill` feature ⇒ outside the `miri` lane; covered by the deterministic corruption oracle + fuzz.) |
-| `src/nt.rs:567` | `from_utf8_unchecked` | **`CHUNK-UTF8`** — the chunk buffer was proved valid UTF-8 by `validate_chunk_utf8` at the entry point, and the span ends are ASCII delimiters, hence character boundaries | The `nt` module has exactly TWO entry points (`parse_chunk`, `parse_quads_chunk`) and both validate the whole chunk on their first line, before any byte is scanned; every span this module cuts is bounded by a byte the scanner matched against an ASCII constant (`<` `>` `"` `\` `_` `:` `.` `@`, whitespace, `is_ascii_alphanumeric()`), and UTF-8 is self-synchronising, so those indices are character boundaries. Bounded by: `debug_assert!` re-check of the full precondition on EVERY call in debug/test builds; the `miri` lane (this module is default-features, no mmap — squarely in scope); `parse_chunk_rejects_invalid_utf8` / `parse_quads_chunk_rejects_invalid_utf8` pin the entry-point validation, `multibyte_spans_at_every_delimiter_round_trip` / `escaped_and_multibyte_literal_span_round_trips` / `language_tag_terminated_by_multibyte_errors_cleanly` pin the boundary argument at each delimiter. NOT a **B5** site: the input is an in-memory chunk that is fully validated in-process before any unchecked access, so hostile input yields a clean `Err` with a byte offset, never UB. See the full `CHUNK-UTF8` argument in the source doc-comment. (sq-7d3dj.21) [OPUS-5] |
+| `src/dict.rs:581` | `from_utf8_unchecked` | bytes came from a `&str` we wrote / a validated dict | TRUSTED path only — the untrusted mmap path uses `rd_str_checked` and is validated at open (sq-znld). |
+| `src/dict.rs:830` | slice reinterpret (read) | page-align; LE u64 array | `len/8`; mmap base ≥ 8. **B5** (validated at open). |
+| `src/dict.rs:849` | slice reinterpret (read) | page-align; LE u32 array | `len/4`; mmap base ≥ 4. **B5** (validated at open). |
+| `src/dict.rs:2666` | slice reinterpret (write) | POD-bytes (`T: Copy`, u32/u64) | `write_pod_slice` reinterprets the POD array as bytes for `fs::write`. |
+| `src/dict.rs:2935` | `unsafe impl Send for SlotPtr` | `SlotPtr` (`*mut Id`) only ever touches its own disjoint slot | the parallel scatter routes each `(shard,id)` slot to exactly one shard — no aliasing, no reads until the scope ends. |
+| `src/dict.rs:2938` | `unsafe impl Sync for SlotPtr` | same as the `Send` impl above | shared read of `Copy` raw-pointer handles; the writes they perform are disjoint. |
+| `src/dict.rs:2985` | ptr `write` (scatter) | `i < len`; slot owned by this shard | bounded by `assert!`/`debug_assert!` on `lid<stride` & `i<len`; covered by `miri`. |
+| `src/dict.rs:3184` | `Vec::set_len` | all `total` slots initialised exactly once | the shard slices partition `[0,total)` and each fills its slice fully; covered by `miri`. |
+| `src/dictspill.rs:123` | `sysconf` FFI | pure query | `_SC_PHYS_PAGES`/`_SC_PAGE_SIZE`; negative ⇒ "unsupported", handled. |
+| `src/dictspill.rs:143` | `statvfs` FFI | zeroed out-param + NUL-terminated path; checked return | `statvfs` is a plain C struct (sound to zero-init); path from a validated `CString`; return checked. |
+| `src/dictspill.rs:231` | `from_utf8_unchecked` | bytes written from a `&str` in `serialize_termparts` | round-trips our own serialisation — never untrusted input. |
+| `src/dictspill.rs:236` | `from_utf8_unchecked` | same as the `from_utf8_unchecked` row above (the `rest` tail) | our own serialisation. |
+| `src/dictspill.rs:732` | `unsafe impl Send for SlotPtr` | `*mut u64` only touches its own hash-routed slot | disjoint writes, no reads until the parallel scope ends. |
+| `src/dictspill.rs:735` | `unsafe impl Sync for SlotPtr` | same as the `Send` impl above | `Copy` handle shared; writes disjoint. |
+| `src/dictspill.rs:753` | ptr `write` (scatter) | `i < len`; slot hash-routed to this shard | `debug_assert!(i<len)`; disjoint by hash routing. (`dict-spill` feature ⇒ outside the `miri` lane; covered by the deterministic corruption oracle + fuzz.) |
+| `src/nt.rs:597` | `from_utf8_unchecked` | **`CHUNK-UTF8`** — the chunk buffer was proved valid UTF-8 by `validate_chunk_utf8` at the entry point, and the span ends are ASCII delimiters, hence character boundaries | The `nt` module has exactly TWO entry points (`parse_chunk`, `parse_quads_chunk`) and both validate the whole chunk on their first line, before any byte is scanned; every span this module cuts is bounded by a byte the scanner matched against an ASCII constant (`<` `>` `"` `\` `_` `:` `.` `@`, whitespace, `is_ascii_alphanumeric()`), and UTF-8 is self-synchronising, so those indices are character boundaries. Bounded by: `debug_assert!` re-check of the full precondition on EVERY call in debug/test builds; the `miri` lane (this module is default-features, no mmap — squarely in scope); `parse_chunk_rejects_invalid_utf8` / `parse_quads_chunk_rejects_invalid_utf8` pin the entry-point validation, `multibyte_spans_at_every_delimiter_round_trip` / `escaped_and_multibyte_literal_span_round_trips` / `language_tag_terminated_by_multibyte_errors_cleanly` pin the boundary argument at each delimiter. NOT a **B5** site: the input is an in-memory chunk that is fully validated in-process before any unchecked access, so hostile input yields a clean `Err` with a byte offset, never UB. See the full `CHUNK-UTF8` argument in the source doc-comment. (sq-7d3dj.21) [OPUS-5] |
 | `src/extsort.rs:15` | slice reinterpret (write) | POD-bytes | `as_bytes` over `[Id;3]` for writing a run. |
 | `src/extsort.rs:38` | `unchecked_advise_range` | read-only map, range already consumed | `DontNeed`/`FreeReusable` only drops the resident copy of clean file pages; never read again. |
 | `src/extsort.rs:86` | `Mmap::map` | own-for-lifetime | run files written by us, not mutated during the merge. |
@@ -136,12 +136,12 @@ re-derived from `scripts/unsafe-gate.py --list`. [OPUS-5]
 
 | File:line | Kind | Invariant relied on | Why sound / how bounded |
 |---|---|---|---|
-| `src/store.rs:213` | mut slice reinterpret | `words` is u32-aligned, holds ≥ `len` bytes; region exclusively owned | `AlignedBytes::from_vec` over-allocates to a word boundary (`len.div_ceil(4)` u32s); `copy_from_slice` fills exactly `len` bytes of the freshly-allocated, unaliased buffer. |
-| `src/store.rs:221` | slice reinterpret (read) | u32-aligned, ≥ `len` initialised bytes | `AlignedBytes::as_bytes` reads the bytes copied in above; base ≥ 4-byte aligned by construction (review 1874). |
-| `src/store.rs:291` | `Mmap::map` (`open_backing`) | own-for-lifetime | the SINGLE read-backing map site, shared by `VectorStore::open` (`.spqv`) and `DiskAnnIndex::open` (`.spqg`); `open_validated` bounds every offset afterwards. Native-only — wasm32 takes the owned-bytes branch. **B5**. |
-| `src/store.rs:779` | slice reinterpret (write) | f32 has no invalid bit patterns; `align(f32) ≥ align(u8)` | `finalize`: the f32 data section → LE bytes for `write_all`; big-endian hosts are rejected by the WRITER (`create`/`create_inner`). The READER accepts them: `open_validated` validates the complete little-endian structure first and only then byte-swaps the dense f32 words into owned aligned storage (sq-i7w), so no `unsafe` site gains a new precondition. |
-| `src/store.rs:1065` | slice reinterpret (read) | `start` is a multiple of 4 ⇒ f32-aligned; range validated in `open` | `slot_vector`: the backing is u32-aligned for BOTH branches — page-aligned map, or `AlignedBytes` (review 1874 fixed a UB align bug here); `debug_assert_eq!` checks it; f32 accepts any bit pattern. **B5**. |
-| `src/store.rs:1585` | slice reinterpret (write) | f32 no invalid patterns; align ok | the streaming builder's `put`: f32→LE bytes for `write_all` after `validate_vector`. |
+| `src/store.rs:218` | mut slice reinterpret | `words` is u32-aligned, holds ≥ `len` bytes; region exclusively owned | `AlignedBytes::as_bytes_mut`: both constructors (`from_slice`, and `read_store` in `store/authenticated.rs`) allocate `len.div_ceil(4)` zeroed u32s, so `len` bytes are in bounds and initialised; `&mut self` makes the borrow exclusive; every byte pattern is a valid u32. |
+| `src/store.rs:224` | slice reinterpret (read) | u32-aligned, ≥ `len` initialised bytes | `AlignedBytes::as_bytes` reads those same words, zeroed when allocated; base ≥ 4-byte aligned by construction (review 1874). |
+| `src/store.rs:294` | `Mmap::map` (`open_backing`) | own-for-lifetime | the SINGLE read-backing map site, shared by `VectorStore::open` (`.spqv`) and `DiskAnnIndex::open` (`.spqg`); `open_validated` bounds every offset afterwards. Native-only — wasm32 takes the owned-bytes branch. **B5**. |
+| `src/store.rs:789` | slice reinterpret (write) | f32 has no invalid bit patterns; `align(f32) ≥ align(u8)` | `finalize`: the f32 data section → LE bytes for `write_all`; big-endian hosts are rejected by the WRITER (`create`/`create_inner`). The READER accepts them: `open_validated` validates the complete little-endian structure first and only then byte-swaps the dense f32 words into owned aligned storage (sq-i7w), so no `unsafe` site gains a new precondition. |
+| `src/store.rs:1078` | slice reinterpret (read) | `start` is a multiple of 4 ⇒ f32-aligned; range validated in `open` | `slot_vector`: the backing is u32-aligned for BOTH branches — page-aligned map, or `AlignedBytes` (review 1874 fixed a UB align bug here); `debug_assert_eq!` checks it; f32 accepts any bit pattern. **B5**. |
+| `src/store.rs:1604` | slice reinterpret (write) | f32 no invalid patterns; align ok | the streaming builder's `put`: f32→LE bytes for `write_all` after `validate_vector`. |
 | `src/diskann.rs:441` | slice reinterpret (read) | f32 no invalid patterns; align ok | build path: f32→LE bytes copied into the fixed-width record; LE target asserted; borrows `b.vectors`. |
 | `src/diskann.rs:788` | slice reinterpret (read) | `start` a multiple of 4 ⇒ f32-aligned; range validated in `open_validated` | `node_vector`: `debug_assert_eq!` checks alignment; both backings are ≥ 4-byte aligned; f32 accepts any bit pattern; borrows the backing. **B5**. |
 | `src/simd.rs:85` | ordered SIMD dispatch | the compiled kernel's ISA is available | `active_kernel()` checks AVX2 and FMA on x86_64 or NEON on aarch64. All other targets only compile the scalar arm. The test mask can only disable SIMD. |
@@ -156,9 +156,9 @@ re-derived from `scripts/unsafe-gate.py --list`. [OPUS-5]
 
 | File:line | Kind | Invariant relied on | Why sound / how bounded |
 |---|---|---|---|
-| `src/main.rs:1069` | `Mmap::map` | own-for-lifetime | read-only map of a perm file held open for the call. |
-| `src/main.rs:1072` | slice reinterpret (read) | page-align; whole `[u32;3]` rows | `n = len/12`; `n==0` handled. CLI utility over a file the operator named. |
-| `src/main.rs:1817` (`mimalloc`) | C declaration of `mi_collect` | `void mi_collect(bool force)` in `mimalloc.h` | The same feature links the global allocator. The call takes a boolean by value, accepts no pointers and leaves live allocations valid. |
+| `src/main.rs:1071` | `Mmap::map` | own-for-lifetime | read-only map of a perm file held open for the call. |
+| `src/main.rs:1074` | slice reinterpret (read) | page-align; whole `[u32;3]` rows | `n = len/12`; `n==0` handled. CLI utility over a file the operator named. |
+| `src/main.rs:1943` (`mimalloc`) | C declaration of `mi_collect` | `void mi_collect(bool force)` in `mimalloc.h` | The same feature links the global allocator. The call takes a boolean by value, accepts no pointers and leaves live allocations valid. |
 
 ### `sparq-zk-compose` — 3 sites (cross-process advisory file locks)
 
@@ -172,7 +172,7 @@ re-derived from `scripts/unsafe-gate.py --list`. [OPUS-5]
 
 | File:line | Kind | Invariant relied on | Why sound / how bounded |
 |---|---|---|---|
-| `src/main.rs:399` | `getrusage` FFI | `rusage` is a plain C struct (sound to zero-init); `getrusage(RUSAGE_SELF, &mut ru)` writes only into the valid out-param | return checked before any field read. Bench-only binary, not shipped. |
+| `src/main.rs:401` | `getrusage` FFI | `rusage` is a plain C struct (sound to zero-init); `getrusage(RUSAGE_SELF, &mut ru)` writes only into the valid out-param | return checked before any field read. Bench-only binary, not shipped. |
 
 ### `sparq-py` — 4 sites (opt-in PyO3 binding; the Arrow C-Data-Interface stream-capsule bridge) [OPUS-4.8]
 
@@ -218,8 +218,8 @@ pointer cleanup. [GPT-5.6]
 |---|---|---|---|
 | `src/exec/budget.rs:25` | `unsafe impl Send for CancelPtr` | `AtomicBool: Sync`; allocation remains live | moving the shared pointer to a worker is sound because `Guard<'a>` borrows the owning `QueryBudget` through every scoped rayon join and the pointer is only atomically loaded. |
 | `src/exec/budget.rs:29` | `unsafe impl Sync for CancelPtr` | `AtomicBool: Sync`; all shared access is atomic | no mutation or non-atomic access occurs through the pointer; the lifetime-bound guard keeps the allocation live. |
-| `src/exec/budget.rs:116` | `NonNull::as_ref` in `Limits::why` (called by `Limits::hit`) | live, aligned `AtomicBool` from `Arc::as_ref` | `NonNull::from` preserves the reference's alignment/provenance; the snapshot cannot outlive the guard's scoped rayon work. Direct false/true assertions cover this poll. |
-| `src/exec/budget.rs:426` | `NonNull::as_ref` in `budget::exhausted` | live, aligned `AtomicBool` from `Arc::as_ref` | the installing thread holds `Guard<'a>` until the query returns, then clears the pointer before the borrowed budget may drop. Direct and cross-thread cancellation tests cover this poll. |
+| `src/exec/budget.rs:122` | `NonNull::as_ref` in `Limits::why` (called by `Limits::worker_check`) | live, aligned `AtomicBool` from `Arc::as_ref` | `NonNull::from` preserves the reference's alignment/provenance; the snapshot cannot outlive the guard's scoped rayon work. Direct false/true assertions cover this poll. |
+| `src/exec/budget.rs:434` | `NonNull::as_ref` in `budget::exhausted` | live, aligned `AtomicBool` from `Arc::as_ref` | the installing thread holds `Guard<'a>` until the query returns, then clears the pointer before the borrowed budget may drop. Direct and cross-thread cancellation tests cover this poll. |
 
 (sq-my8wd.4.) The other 4 sites live entirely in one integration test,
 `tests/federation_features/service_stream_bounded.rs`, which pins the DoS-relevant invariant of streaming
@@ -439,10 +439,11 @@ scripts/unsafe-gate.py --list         # file:line:text of every counted site
 
 The **`unsafe-register (count ratchet)`** CI lane (`.github/workflows/ci.yml`) runs
 `--self-test`, `--verify-register` and `--check` nightly (and on `workflow_dispatch`);
-the required `ci-fast` workflow runs the same commands in its `lint` job on PRs
-changing `crates/**/*.rs`, this register, the snapshot, checker or either workflow.
-All Rust paths are included so tests, examples and newly unsafe-bearing crates are
-covered. Non-PR `ci-fast` runs always check. A failure blocks the `ci-fast` aggregator;
+the required `ci-fast` check runs the same commands as a step of its single job, on
+pull requests changing `crates/**/*.rs`, this register, the snapshot, the checker or
+either workflow, and `ci-main.yml`'s `lint` job runs them after every merge. All Rust
+paths are included so tests, examples and newly unsafe-bearing crates are covered.
+A failure reds the required check itself (there is no aggregator between them);
 the separate `unsafe report (cargo-geiger, informational)` lane remains visibility-only.
 A change that adds an `unsafe` site requires a register row here, a `// SAFETY:` comment
 in source, and a snapshot re-seed — all three changes land in the same reviewable diff.

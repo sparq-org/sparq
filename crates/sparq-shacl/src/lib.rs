@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)] // sq-emay: crate has zero `unsafe`
 
 mod eval;
+mod expansion;
 mod functions;
 // (sq-uz0) sh:shapesGraph / owl:imports shapes-graph ASSEMBLY
 // (W3C SHACL §§3.1/3.3 (shapes-graph)) — OPT-IN behind the `imports` cargo feature so the base
@@ -12,8 +13,10 @@ mod functions;
 // a pure traversal over `GraphView` + `Dict` the crate already uses.
 #[cfg(feature = "imports")]
 pub mod imports;
+mod limits;
 pub mod model;
 mod node_expr;
+mod parameters;
 pub mod path;
 mod report;
 #[cfg(any(feature = "shacl-af", feature = "sparql-rl"))]
@@ -32,6 +35,9 @@ pub mod rules12;
 // (and the default + wasm bundles) carry zero parser code when off.
 #[cfg(feature = "scs")]
 pub mod scs;
+// (sq-lsp7k.2.3) Validation results as query rows, behind `validate-service`.
+#[cfg(feature = "validate-service")]
+pub mod service;
 mod sparql;
 #[cfg(feature = "sparql-rl")]
 pub mod sparql_rl;
@@ -272,7 +278,7 @@ pub fn validate_strict_shacl10(
     data: &Graph,
     shapes: &Graph,
 ) -> Result<ValidationReport, ShaclFailure> {
-    let mut model = ShapesModel::parse(shapes);
+    let mut model = ShapesModel::parse_as(shapes, report::SeverityPolicy::Shacl10);
     model
         .pre_binding_failures
         .extend(sparql::legacy_failures(&model));
@@ -369,7 +375,8 @@ pub fn count_focus_nodes(data: &Graph, model: &ShapesModel) -> usize {
 
 /// (sq-7d3dj.33.1) The calling thread's monotonically-increasing count of
 /// `sh:sparql` constraint query executions the validator has run (one per engine
-/// query). Thread-local so a `validate` on one thread is not perturbed by a
+/// query). A projection evaluated directly against graph indexes adds zero.
+/// Thread-local so a `validate` on one thread is not perturbed by a
 /// concurrent `validate` on another; snapshot and read the delta on the SAME thread.
 ///
 /// Its purpose is a perf / anti-vacuity check: with focus-node batching the delta

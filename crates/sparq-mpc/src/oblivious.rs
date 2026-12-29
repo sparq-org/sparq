@@ -25,12 +25,12 @@
 //! - **The set-returning oblivious-join OUTPUT path** — oblivious-SHUFFLE the
 //!   matched rows then reveal only a padded prefix, so the per-pair match graph
 //!   (leak L2, §4.1) is destroyed before anything opens.
-//! - **~linear joins** — ORQ-style sort-merge join-aggregation (bead sq-ujz8),
+//! - **~linear joins** — sort-merge joins on shared tables ([`crate::sort_merge_join`]),
 //!   reducing the candidate equality work of [`crate::join::HiddenValueJoin::batched_join`].
 //!
 //! Those downstream operators are tracked as their own beads — this module is the
 //! *substrate* they build on, not the operators themselves: see **sq-ujz8**
-//! (ORQ-style oblivious sort-merge join-aggregation) and **sq-jnkm** (oblivious
+//! ([`crate::sort_merge_join`]) and **sq-jnkm** (oblivious
 //! result-size protection + match-bit aggregation, which consumes [`shuffle`]).
 //!
 //! ## What this module IS (sound today) vs what it scopes out (stated, not faked)
@@ -53,9 +53,7 @@
 //! simulation uses (the routing layer / dealer holds the sampled permutation) —
 //! a switch over two *sharings* is a **swap of two share-vectors**: pure local
 //! relabeling, **zero multiplications, stays degree `t`, needs no degree
-//! reduction**. That is exactly why the shuffle is buildable today on the
-//! current Shamir machinery (which has only a single non-reducing product —
-//! [`crate::shamir::mul_shares_raw`]) whereas a generic secure comparator is not.
+//! reduction**. A comparison on shared keys does need multiplications; see [`crate::shared_table`].
 //! (A deployed shuffle keeps the control bits **secret**, replacing each local
 //! swap by the arithmetic conditional swap `x' = x + b·(y − x)` — 1 multiplication
 //! per switch — at the SAME obliviousness; that modelled cost is [`ShuffleCost`].
@@ -67,8 +65,7 @@
 //! that biases the realizable permutation distribution** (the "Benes — biased"
 //! caveat the bead/design record §3 flag); full support is tested for small `n`).
 //!
-//! ### Oblivious sort — the SUBSTRATE (data-independent access pattern) is real;
-//! ### the secret-key comparator is HONESTLY out of scope on this backend
+//! ### Oblivious sort — the network, without a comparator over secret keys
 //!
 //! [`sort_by`] runs a **Batcher odd-even mergesort network** ([`SortingNetwork`]):
 //! a `O(n log² n)` sequence of *compare-exchange* gates whose `(i, j)` index
@@ -77,16 +74,10 @@
 //! data-independent in the tests). This network — the data-oblivious access
 //! pattern — is the substrate the bead asks for, and it is real.
 //!
-//! Each compare-exchange needs a **secure comparison** `a < b` over two *secret*
-//! `F_p` values plus a conditional swap. A secure comparison (Rabbit eprint
-//! 2021/119 / edaBits Crypto'20) is a bit-decomposition that consumes a
-//! **multiplication CHAIN**, which needs DN07/ATLAS **degree reduction** — and the
-//! current backend has only a *single* non-reducing product (`mul_shares_raw`).
-//! So a comparator over genuinely-secret values is **NOT buildable on this
-//! backend yet** — it is gated on the BGW/DN degree-reduction round (bead
-//! **sq-dvuc**) and the secure greater-than primitive built on it (bead
-//! **sq-rrz4**); tracked, not faked. We therefore expose the sort against a
-//! [`Comparator`] seam and ship two honest instantiations:
+//! A [`Comparator`] returns its verdict as a plain `bool`, so [`sort_by`] cannot keep the
+//! order of secret keys hidden. To sort by a *secret* key use
+//! [`crate::shared_table::TableCircuit::sort`]: it runs the same network with a comparison
+//! and a swap on shares, and opens neither. Here there are two instantiations:
 //!
 //! - [`sort_with_keys`] — sorts rows by a **disclosed / public** sort key. The
 //!   *values* stay secret-shared and are obliviously permuted; only the public
@@ -95,22 +86,18 @@
 //! - `SimulatedSecretComparator` — for the in-process simulation / differential
 //!   tests ONLY (`#[cfg(any(test, feature = "insecure-test-rng"))]`): it
 //!   reconstructs the two values to compare. **This LEAKS the comparison result
-//!   and is NOT secure** — it stands in for the unbuilt secure comparator purely
-//!   so the sort *network* and its obliviousness (the substrate) can be tested
-//!   end-to-end. Its name and gate are the warning; no security is claimed.
-//!
-//! This is the empirical-honesty line the design record demands: the **shuffle**
-//! and the **sort network / access-pattern obliviousness** are delivered for real;
-//! the **secret-key comparator** is truthfully gated on degree reduction rather
-//! than faked.
+//!   and is NOT secure** — it exists so the sort *network* and its access pattern can be
+//!   tested on shared values.
 //!
 //! ## Communication / round complexity (MODELLED — the crate is an in-process
 //! ## simulation; these are counted, NOT measured)
 //!
-//! [`ShuffleCost`] / [`SortCost`] report the cost a REAL deployment would pay, per
-//! the design record §5.2 metric triple (rounds, bytes/party, switch/compare
-//! count). The simulation runs in one process so wall-clock here is NOT an MPC
-//! latency; only these counts are load-bearing:
+//! [`ShuffleCost`] / [`SortCost`] model the switches (or comparators) of the
+//! DEPLOYED network, per the design record §5.2 metric triple (rounds, bytes/party,
+//! switch/compare count). They leave out the input sharings, the degree reduction of
+//! each switch multiplication, the multiplications inside each sort comparison, and
+//! agreeing on the secret control bits. The simulation runs in one process so
+//! wall-clock here is NOT an MPC latency; only these counts are load-bearing:
 //!
 //! - **Shuffle (Waksman/Beneš, `n` items):** `O(n log n)` conditional swaps;
 //!   network **depth** `2·⌈log₂ n⌉ − 1` layers → that many communication rounds
@@ -483,12 +470,12 @@ struct WaksmanLevel {
 ///
 /// - **Input switch `k`** (`k < half`) carries inputs `2k` (low) and `2k+1`
 ///   (high). Its two outputs are TOP slot `k` and BOTTOM slot `k`. When it PASSES,
-///   low→TOP[k], high→BOTTOM[k]; when it SWAPS, low→BOTTOM[k], high→TOP[k].
+///   low→`TOP[k]`, high→`BOTTOM[k]`; when it SWAPS, low→`BOTTOM[k]`, high→`TOP[k]`.
 /// - **Odd trailing input** `m-1` (only when `odd`) has no switch: it is TOP slot
 ///   `half` (= TOP slot `top_len-1`).
 /// - **Output switch `k`** (`0 <= k < half`) serves outputs `2k` (low) and `2k+1`
-///   (high), fed by TOP slot `k` and BOTTOM slot `k`. When it PASSES, TOP[k]→low,
-///   BOTTOM[k]→high; when it SWAPS, the reverse.
+///   (high), fed by TOP slot `k` and BOTTOM slot `k`. When it PASSES, `TOP[k]`→low,
+///   `BOTTOM[k]`→high; when it SWAPS, the reverse.
 /// - **Odd trailing output** `m-1` (only when `odd`) is fed by TOP slot `half`.
 ///
 /// ## Algorithm (alternating-path / "looping")
@@ -689,7 +676,8 @@ fn solve_waksman_level(
 
 /// MODELLED communication / round cost of one [`shuffle`] over `n` items, for a
 /// REAL deployment (the in-process simulation does not pay it). Counted, never
-/// measured — see the module cost note. No hard-coded numbers: derived from `n`.
+/// measured — see the module cost note, which also lists what it leaves out. No
+/// hard-coded numbers: derived from `n`.
 ///
 /// This is also what [`crate::randomness::DistributedRandomness::oblivious_shuffle`]
 /// reports, and a source that shuffles by some other construction fills it in
@@ -980,7 +968,11 @@ pub fn rerandomise_sharings(
 /// polynomial and there is nothing to reject. Like the PRSS check it names the
 /// POSITION only: the two values compared are a share and a function of `t + 1`
 /// shares, so printing either would put secret-shared data in a log.
-fn require_shufflable_column(col: &SecretColumn, n: usize, t: usize) -> Result<(), MpcError> {
+pub(crate) fn require_shufflable_column(
+    col: &SecretColumn,
+    n: usize,
+    t: usize,
+) -> Result<(), MpcError> {
     // The layout a switch moves is PUBLIC metadata, so it has to be uniform before
     // the permutation is drawn: reference width and point vector come from entry 0.
     let width = col.first().map(|e| e.len()).unwrap_or(0);
@@ -1169,7 +1161,8 @@ fn uniform_below(dealer: &mut ShamirDealer, bound: u64) -> Result<u64, MpcError>
 // =====================================================================
 
 /// MODELLED cost of one [`sort_by`] over `n` items (Batcher odd-even mergesort).
-/// Counted, not measured. No hard-coded numbers: derived from `n`.
+/// Counted, not measured — see the module cost note, which also lists what it leaves
+/// out. No hard-coded numbers: derived from `n`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SortCost {
     /// Items sorted.
@@ -1200,7 +1193,8 @@ pub type SortWithKeysResult = (SecretColumn, Vec<Fp>, AccessPattern, SortCost);
 /// `(i, j)` index pairs (the obliviousness substrate); the comparator decides the
 /// swap. Different impls have different security: the disclosed-key path is
 /// [`sort_with_keys`] (sound); the test-only `SimulatedSecretComparator` (insecure)
-/// stands in for the unbuilt secure comparator.
+/// only exercises the network. The sort by a secret key,
+/// [`crate::shared_table::TableCircuit::sort`], does not go through this trait.
 pub trait Comparator {
     /// `true` iff the sharings at `i` and `j` must be swapped to sort ascending
     /// (i.e. the value at `i` is greater than the value at `j`). Implementations
@@ -1218,8 +1212,8 @@ pub trait Comparator {
 ///
 /// The access pattern is the obliviousness substrate the bead asks for: the
 /// sequence of compared/swapped index pairs is **independent of the secret data**.
-/// Whether the *comparator* is secure is the comparator's responsibility (and is
-/// gated on degree reduction for genuinely-secret keys — see the module note).
+/// Whether the *comparator* is secure is the comparator's responsibility, and its verdict
+/// is a plain `bool`. For secret keys use [`crate::shared_table::TableCircuit::sort`].
 pub fn sort_by<C: Comparator>(mut col: SecretColumn, cmp: &C) -> Result<SortByResult, MpcError> {
     let n = col.len();
     let net = SortingNetwork::try_new(n)?;
@@ -1243,7 +1237,7 @@ pub fn sort_by<C: Comparator>(mut col: SecretColumn, cmp: &C) -> Result<SortByRe
 /// pattern is fully data-oblivious. (Bitonic is the power-of-two alternative;
 /// odd-even mergesort handles arbitrary `n` in the same complexity class — the
 /// design record §3 names both, vs the asymptotically-better Hamada radix sort
-/// which needs the unbuilt bit-decomposition.)
+/// which is not built.)
 #[derive(Debug, Clone)]
 pub struct SortingNetwork {
     n: usize,
@@ -1405,11 +1399,7 @@ fn gates_with_layers(
 /// access PATTERN over the sharings is still the fixed network — the payload
 /// permutation reveals nothing the public keys did not already.
 ///
-/// For a *hidden*-key sort (keys secret), drive [`sort_by`] with a secure
-/// [`Comparator`] — which needs the degree-reduction-gated secure comparison (bead
-/// sq-rrz4, itself gated on the degree-reduction round sq-dvuc); the only in-crate
-/// `Comparator` over secret values today is the test-only insecure
-/// `SimulatedSecretComparator`.
+/// For a *hidden*-key sort use [`crate::shared_table::TableCircuit::sort`].
 pub fn sort_with_keys(col: SecretColumn, keys: Vec<Fp>) -> Result<SortWithKeysResult, MpcError> {
     if col.len() != keys.len() {
         return Err(MpcError::Protocol(format!(
@@ -1441,8 +1431,7 @@ pub fn sort_with_keys(col: SecretColumn, keys: Vec<Fp>) -> Result<SortWithKeysRe
 /// **INSECURE, simulation/test-only** comparator that reconstructs the two values
 /// to compare. Gated behind `#[cfg(any(test, feature = "insecure-test-rng"))]`.
 ///
-/// It stands in for the unbuilt secure comparator (Rabbit / edaBits bit-
-/// decomposition, which needs DN07/ATLAS degree reduction the backend lacks) so
+/// It exists so
 /// the sort NETWORK and its data-independent access pattern (the substrate) can be
 /// exercised end-to-end on genuinely secret-shared values. **It LEAKS the
 /// comparison outcome and reconstructs intermediate values — NO security is
@@ -1465,8 +1454,8 @@ impl SimulatedSecretComparator {
 #[cfg(any(test, feature = "insecure-test-rng"))]
 impl Comparator for SimulatedSecretComparator {
     fn must_swap(&self, col: &SecretColumn, i: usize, j: usize) -> Result<bool, MpcError> {
-        // INSECURE: reconstruct both values and compare in the clear. The explicit
-        // stand-in for the unbuilt secure comparator (gated on degree reduction).
+        // INSECURE: reconstruct both values and compare in the clear. An explicit
+        // test-only shortcut; the comparison on shares is in `shared_table`.
         let a = crate::robust::reconstruct_robust(&col[i], self.threshold)?;
         let b = crate::robust::reconstruct_robust(&col[j], self.threshold)?;
         Ok(a.value() > b.value())

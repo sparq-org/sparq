@@ -60,12 +60,17 @@ pass (`GateIsTheOnlyPath`, `AcquisitionLint`).
 """
 from __future__ import annotations
 
+import concurrent.futures
+import contextlib
+import io
+import multiprocessing
 import re
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import traceback
 import unittest
 from pathlib import Path
 import importlib.util
@@ -245,9 +250,19 @@ EVASIONS: dict[str, str] = {
 
 
 def run_script(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [sys.executable, str(SCRIPT), *args], capture_output=True, text=True, check=False
-    )
+    """Run the checker's CLI entry point in this process.
+
+    Keeping the checker in-process shares its per-text caches with whatever this process
+    has already checked, and skips an interpreter start per case.
+    `RealTree.test_the_command_line_reports_the_same_result` covers the real process.
+    """
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            code = checker.main(list(args))
+        except SystemExit as exc:
+            code = exc.code
+    return subprocess.CompletedProcess(args, code, out.getvalue(), err.getvalue())
 
 
 def copy_tree(tmp: str, full_src: bool = False) -> Path:
@@ -263,6 +278,35 @@ def copy_tree(tmp: str, full_src: bool = False) -> Path:
     for rel in SRC_TREES:
         shutil.copytree(REPO / rel, root / rel)
     return root
+
+
+def _planted(case: tuple[str, str]) -> tuple[int, str, str]:
+    """Check one copied tree in which `rel` has been replaced by `text`."""
+    rel, text = case
+    with tempfile.TemporaryDirectory() as tmp:
+        root = copy_tree(tmp)
+        (root / rel).write_text(text, encoding="utf-8")
+        try:
+            proc = run_script("--check", "--root", str(root))
+        except Exception:  # keep the case's name: it fails in the caller's subTest
+            return -1, "", traceback.format_exc()
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def planted(cases: list[tuple[str, str, str]]) -> list[tuple[str, subprocess.CompletedProcess[str]]]:
+    """`(label, result)` for each `(label, rel, text)` case of a sweep.
+
+    Every case is one whole-tree check in pure Python over a temporary copy of its own, so
+    a sweep of them runs over the machine's cores instead of one after another. The caller
+    still asserts on every case, in order, under its own `subTest`.
+    """
+    ctx = multiprocessing.get_context("fork")  # keeps the loaded checker module
+    with concurrent.futures.ProcessPoolExecutor(mp_context=ctx) as pool:
+        results = pool.map(_planted, [(rel, text) for _, rel, text in cases])
+    return [
+        (label, subprocess.CompletedProcess(label, code, out, err))
+        for (label, _, _), (code, out, err) in zip(cases, results)
+    ]
 
 
 class SelfTest(unittest.TestCase):
@@ -287,6 +331,22 @@ class RealTree(unittest.TestCase):
             f"the checker must not ship failing:\n{proc.stdout}\n{proc.stderr}",
         )
 
+    def test_the_command_line_reports_the_same_result(self):
+        """`run_script` skips the process boundary; this covers it, exit code included."""
+        missing = ("--verify-ledger", str(REPO / "no-such-ledger.txt"))
+        for args, code in ((("--check",), 0), (missing, 1)):
+            with self.subTest(args):
+                proc = subprocess.run(
+                    [sys.executable, str(SCRIPT), *args],
+                    capture_output=True, text=True, check=False,
+                )
+                here = run_script(*args)
+                self.assertEqual(proc.returncode, code, proc.stderr)
+                self.assertEqual(
+                    (proc.returncode, proc.stdout, proc.stderr),
+                    (here.returncode, here.stdout, here.stderr),
+                )
+
     def test_the_inventory_is_not_empty(self):
         """A grep that matched nothing would make every check vacuously green."""
         proc = run_script("--check")
@@ -302,13 +362,12 @@ class RealTree(unittest.TestCase):
 
 class AcquisitionLint(unittest.TestCase):
     def test_each_evasion_class_turns_the_check_red(self):
-        for label, body in EVASIONS.items():
-            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
-                root = copy_tree(tmp)
-                (root / "crates/sparq-zk-compose/tests/planted_evasion.rs").write_text(
-                    body, encoding="utf-8"
-                )
-                proc = run_script("--check", "--root", str(root))
+        cases = [
+            (label, "crates/sparq-zk-compose/tests/planted_evasion.rs", body)
+            for label, body in EVASIONS.items()
+        ]
+        for label, proc in planted(cases):
+            with self.subTest(label):
                 self.assertEqual(
                     proc.returncode,
                     1,
@@ -987,6 +1046,18 @@ class LaneWiring(unittest.TestCase):
     def setUp(self):
         self.text = (REPO / WORKFLOW).read_text(encoding="utf-8")
 
+    def weakened_workflows(self, cases):
+        """`planted` cases that each replace one anchor in the lane's workflow.
+
+        The anchor check stays here, in the parent, so a moved anchor still fails by
+        name rather than turning into a tree that happens to be red for another reason.
+        """
+        out = []
+        for label, old, new in cases:
+            self.assertIn(old, self.text, f"{label}: anchor moved")
+            out.append((label, WORKFLOW, self.text.replace(old, new, 1)))
+        return out
+
     def test_hosted_query_requires_both_native_lender_tests(self):
         import yaml  # noqa: PLC0415
 
@@ -1029,7 +1100,7 @@ class LaneWiring(unittest.TestCase):
                     self.assertEqual(step["shell"], "bash", step.get("name"))
 
     def test_a_shell_or_defaults_on_the_verify_step_turns_the_check_red(self):
-        for label, old, new in (
+        cases = (
             ("a swallowing shell",
              f"      - name: {VERIFY_STEP}\n        run:",
              f'      - name: {VERIFY_STEP}\n        shell: "true {{0}}"\n        run:'),
@@ -1037,14 +1108,9 @@ class LaneWiring(unittest.TestCase):
              "    runs-on: ubuntu-latest",
              '    defaults:\n      run:\n        shell: "true {0}"\n'
              "    runs-on: ubuntu-latest"),
-        ):
-            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
-                root = copy_tree(tmp)
-                wf = root / WORKFLOW
-                text = wf.read_text(encoding="utf-8")
-                self.assertIn(old, text, label)
-                wf.write_text(text.replace(old, new, 1), encoding="utf-8")
-                proc = run_script("--check", "--root", str(root))
+        )
+        for label, proc in planted(self.weakened_workflows(cases)):
+            with self.subTest(label):
                 self.assertEqual(proc.returncode, 1, f"{label}: {proc.stdout}")
                 self.assertIn("[D]", proc.stderr)
 
@@ -1091,7 +1157,7 @@ class LaneWiring(unittest.TestCase):
             "        run: python3 scripts/check-zk-toolchain-gate.py --verify-ledger "
             '"${{ github.workspace }}/.zk-live-ledger-${{ github.run_id }}-${{ github.run_attempt }}.txt" --profile estate'
         )
-        for label, old, new in (
+        cases = (
             ("an if:", run_line, "        if: always()\n" + run_line),
             ("continue-on-error", run_line, "        continue-on-error: true\n" + run_line),
             ("an env", run_line, "        env:\n          X: '1'\n" + run_line),
@@ -1111,14 +1177,9 @@ class LaneWiring(unittest.TestCase):
                 "    env:\n",
                 "    env:\n      SPARQ_ZK_ALLOW_MISSING_TOOLCHAIN: '1'\n",
             ),
-        ):
-            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
-                root = copy_tree(tmp)
-                wf = root / WORKFLOW
-                text = wf.read_text(encoding="utf-8")
-                self.assertIn(old, text, f"{label}: anchor moved")
-                wf.write_text(text.replace(old, new, 1), encoding="utf-8")
-                proc = run_script("--check", "--root", str(root))
+        )
+        for label, proc in planted(self.weakened_workflows(cases)):
+            with self.subTest(label):
                 self.assertEqual(
                     proc.returncode,
                     1,

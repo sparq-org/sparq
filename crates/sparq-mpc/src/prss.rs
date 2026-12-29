@@ -101,7 +101,7 @@
 //! `r = 0` happens with probability `1/p ≈ 2^−61`; the honest fix is to detect it
 //! and redraw at a fresh counter. But **no party can evaluate `r`** (that is the
 //! whole point), so a real deployment must run a *distributed zero-test* on `[r]`
-//! — design record §1 part 1 / §5 item 4, still a follow-on bead. This module
+//! — design record §1 part 1 / §5 item 4; [`crate::coin_toss`] has one. This module
 //! therefore does the rejection **centrally**, using the simulation's access to
 //! every seed. That check is a **SIMULATION ARTEFACT**: it is exactly the step
 //! that does not carry over to a real federation, and it is why
@@ -159,13 +159,14 @@
 //! the distributed-coin-toss fallback (design §2.2 / §5 item 2) rather than
 //! silently building an impractical setup.
 
-use crate::chacha::ChaCha20Csprng;
 use crate::field::Fp;
 use crate::oblivious::{SecretColumn, ShuffleCost};
 use crate::partial::MpcError;
 use crate::randomness::{DistributedRandomness, RandomnessModel};
 use crate::rng::MpcRng;
 use crate::shamir::{eval_poly, lagrange_weights_at, lagrange_zero_weights, Share};
+use chacha20::rand_core::{Rng, SeedableRng};
+use chacha20::ChaCha20Rng;
 use sha2::{Digest, Sha512};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -190,7 +191,7 @@ const PRF_SHUFFLE_RESHARE_DOMAIN: &[u8] = b"sparq-mpc/prss/v1/shuffle-reshare";
 /// record's own "borderline" point, §6 Q1) and refuses `n ≥ 10`
 /// (`C(10, 4) = 210`). Past this ceiling the correct tool is the distributed
 /// **coin-toss** (design §2.2: no combinatorial setup, `O(n)` per party, at the
-/// cost of one interactive round per batch), which is a separate follow-on bead —
+/// cost of interaction), which [`crate::coin_toss::CoinTossRandomness`] implements —
 /// so this constructor refuses rather than build a setup nobody can run.
 pub const MAX_PRSS_SEEDS: usize = 128;
 
@@ -819,11 +820,11 @@ impl PrssRandomness {
 ///
 /// Fails closed for `n` above the field modulus `P`, which the rejection sampler
 /// cannot serve unbiasedly — unreachable for a real column, guarded anyway.
-fn fisher_yates(stream: &mut PrfStream, n: usize) -> Result<Vec<usize>, MpcError> {
+pub(crate) fn fisher_yates(stream: &mut dyn MpcRng, n: usize) -> Result<Vec<usize>, MpcError> {
     let p = crate::field::P;
     if n as u128 > p as u128 {
         return Err(MpcError::Protocol(format!(
-            "PRSS resharing shuffle: column length {n} exceeds field modulus P = {p}; \
+            "random permutation: column length {n} exceeds field modulus P = {p}; \
              cannot sample an unbiased permutation"
         )));
     }
@@ -839,11 +840,11 @@ fn fisher_yates(stream: &mut PrfStream, n: usize) -> Result<Vec<usize>, MpcError
 /// modular reduction is unbiased. Requires `1 <= bound <= P`: the sampler draws
 /// uniform field elements in `[0, P)`, so a larger `bound` would make the
 /// rejection limit `0` and the loop would never terminate — it is refused instead.
-fn uniform_below_stream(stream: &mut PrfStream, bound: u64) -> Result<u64, MpcError> {
+fn uniform_below_stream(stream: &mut dyn MpcRng, bound: u64) -> Result<u64, MpcError> {
     let p = crate::field::P;
     if bound == 0 || bound > p {
         return Err(MpcError::Protocol(format!(
-            "PRSS resharing shuffle: bound {bound} is not in 1..={p}; cannot \
+            "random permutation: bound {bound} is not in 1..={p}; cannot \
              rejection-sample without bias"
         )));
     }
@@ -951,8 +952,8 @@ fn prf_fp(key: &[u8; 32], ctr: u64) -> Fp {
 ///
 /// A domain-separated SHA-512 **key derivation** — `SHA-512(domain ‖ key ‖ ctr)`,
 /// with `key` and `ctr` fixed-length so no two distinct `(key, ctr)` pairs share
-/// a preimage — keys a fresh ChaCha20 stream ([`crate::chacha`], the same vetted
-/// generator the masking CSPRNG uses), from which uniform field elements are
+/// a preimage — keys a fresh ChaCha20 stream (the generator the masking CSPRNG
+/// uses, [`crate::rng::SecureRng`]), from which uniform field elements are
 /// drawn by [`MpcRng::next_fp`]'s rejection sampler (uniform over `F_p`, no
 /// modulo bias).
 ///
@@ -975,15 +976,15 @@ fn prf_stream(domain: &[u8], key: &[u8; 32], ctr: u64) -> PrfStream {
     digest[..].zeroize();
 
     PrfStream {
-        inner: ChaCha20Csprng::from_seed(*stream_key),
+        inner: ChaCha20Rng::from_seed(*stream_key),
     }
 }
 
 /// One PRF invocation's keystream, wrapped so the crate's uniform rejection
 /// sampler ([`MpcRng::next_fp`]) applies unchanged. The generator's key schedule
-/// is scrubbed when this is dropped (`ChaCha20Csprng` is `ZeroizeOnDrop`).
+/// is scrubbed when this is dropped (`ChaCha20Rng` is `ZeroizeOnDrop`).
 struct PrfStream {
-    inner: ChaCha20Csprng,
+    inner: ChaCha20Rng,
 }
 
 impl MpcRng for PrfStream {
@@ -1093,16 +1094,15 @@ impl DistributedRandomness for PrssRandomness {
     /// **Honestly refused.** PRSS is a *correlated-randomness generator*, not an
     /// input-sharing protocol: it produces a sharing of a value nobody chose,
     /// which is precisely the wrong shape for "a holder shares the secret it
-    /// already has". Dealer-less VSS is a distinct construction (pairwise
-    /// consistency / Feldman, composing with [`crate::robust`] on the output side)
-    /// and a distinct follow-on bead — design record §3 / §5 item 3. Faking it
+    /// already has". Dealer-less VSS is a distinct construction (design
+    /// record §3), implemented by [`crate::coin_toss::CoinTossRandomness`]. Faking it
     /// with an unverified plain sharing would silently drop the verification that
     /// is the entire point, so this returns
     /// [`MpcError::NotYetImplemented`] instead.
     fn vss_own_input(&mut self, _secret: Fp) -> Result<Vec<Share>, MpcError> {
         Err(MpcError::not_yet(
             "dealer-less VSS input sharing (PRSS generates correlated randomness, \
-             it does not verifiably share a holder's own input)",
+             it does not verifiably share a holder's own input; coin_toss::CoinTossRandomness does)",
             "sq-yyro follow-on: research/mpc-distributed-randomness-design.md §3 / §5 item 3",
         ))
     }

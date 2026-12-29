@@ -45,13 +45,143 @@ export function termFromSparqlJson(term: SparqlJsonTerm): RDF.Term {
   }
 }
 
+type JsonRow = Record<string, SparqlJsonTerm>;
+
+function compactTerm(type: SparqlJsonTerm['type'], rawValue: string, datatype?: string): SparqlJsonTerm {
+  const value = detached(rawValue);
+  return datatype === undefined ? { type, value } : { type, value, datatype };
+}
+
+interface CompactField {
+  name: string;
+  type: SparqlJsonTerm['type'];
+  datatype?: string;
+  prefix: string;
+  suffix: string;
+}
+
+// V8 can store captures and slices as views of the whole chunk. Slicing
+// a prefixed string flattens the concatenation into term-sized storage.
+function detached(value: string): string {
+  return (' ' + value).slice(1);
+}
+
+// An integer key can allocate indexed storage up to that key on every row.
+// Keep single digits bounded and leave larger decimal names to JSON.parse.
+function isMultiDigitIndex(name: string): boolean {
+  return name.length > 1 && /^[1-9]\d+$/.test(name);
+}
+
+// Keep the loop over verified captures separate from layout discovery.
+// The first row can reuse the object prepared for the field parser.
+function appendMatchedRows(values: RegExpExecArray, layout: CompactField[], rows: JsonRow[], row: JsonRow): void {
+  let capture = 1;
+  while (capture < values.length) {
+    const terms: JsonRow = capture === 1 ? row : {};
+    for (let j = 0; j < layout.length; j++) {
+      const column = layout[j]!;
+      terms[column.name] = compactTerm(column.type, values[capture++]!, column.datatype);
+    }
+    rows.push(terms);
+  }
+}
+
+/**
+ * Read a prefix of complete rows in the serializer's compact layout. Each
+ * field must match in full at the current position. Escapes,
+ * language tags and other layouts go through JSON.parse from the start of that row.
+ */
+function parseRowBatch(buf: string, start: number, end: number): JsonRow[] | undefined {
+  // Wrapping a large chunk in array brackets can exceed the string length limit.
+  const maxBatch = 128 * 1024;
+  if (buf.length > maxBatch) return undefined;
+  // Accept only unescaped JSON strings, excluding raw control characters.
+  const field = /"([^"\\\x00-\x1f]*)":\{"type":"(uri|bnode|literal)","value":"([^"\\\x00-\x1f]*)"(?:,"datatype":"([^"\\\x00-\x1f]*)")?\}/y;
+  const value = /([^"\\\x00-\x1f]*)"/y;
+  // Remember the exact text around each lexical value in the first row.
+  const layout: CompactField[] = [];
+  let repeated: RegExp | undefined;
+  const rows: JsonRow[] = [];
+  batch: while (buf[start] === '{') {
+    const row: JsonRow = {};
+    let i = start + 1;
+    let matching = true;
+    let size = 0;
+    if (repeated) repeated.lastIndex = i;
+    const values = repeated?.exec(buf);
+    if (values) {
+      i += values[0].length;
+    } else for (;;) {
+      const known = matching && size < layout.length ? layout[size] : undefined;
+      const pos = known ? i + known.prefix.length : i;
+      value.lastIndex = pos;
+      if (
+        known && buf.slice(i, pos) === known.prefix && value.test(buf) &&
+        buf.slice(value.lastIndex, value.lastIndex + known.suffix.length) === known.suffix
+      ) {
+        row[known.name] = compactTerm(known.type, buf.slice(pos, value.lastIndex - 1), known.datatype);
+        i = value.lastIndex + known.suffix.length;
+      } else {
+        // Only a matching prefix inherits the first row's duplicate-name check.
+        // On any difference, check this and all remaining fields individually.
+        matching = false;
+        field.lastIndex = i;
+        const match = field.exec(buf);
+        // Leave duplicates and inherited names (including __proto__) to JSON.parse.
+        if (!match || match[1]! in row || isMultiDigitIndex(match[1]!)) break batch;
+        const type = match[2] as SparqlJsonTerm['type'];
+        const datatype = match[4] === undefined ? undefined : detached(match[4]);
+        row[match[1]!] = compactTerm(type, match[3]!, datatype);
+        i = field.lastIndex;
+        if (!rows.length) {
+          const suffix = datatype === undefined ? '}' : `,"datatype":"${datatype}"}`;
+          const prefix = buf.slice(match.index, i - suffix.length - match[3]!.length - 1);
+          layout.push({ name: match[1]!, type, datatype, prefix, suffix });
+        }
+      }
+      size++;
+      if (buf[i] !== ',') break;
+      i++;
+    }
+    // Validate the final delimiter before emitting any part of a match.
+    if (buf[i++] !== '}') break;
+    if (i !== end && buf[i] !== ',') break;
+    if (values) {
+      appendMatchedRows(values, layout, rows, row);
+    } else {
+      rows.push(row);
+    }
+    if (i === end) return rows;
+
+    // Combine field checks only after two rows agree on the whole layout.
+    // Cap the source row length (which also bounds the number of captures)
+    // and leave short batches on the simpler path.
+    if (rows.length === 2 && matching && size === layout.length && i - start <= 1024 && end - i >= 4096) {
+      // Names and datatypes are literal text. Only the unescaped value
+      // captures vary, each ending at its first quote. Require the closing
+      // brace so a row with extra fields goes through the field parser.
+      const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const fields = layout.map(col => escape(col.prefix) + value.source + escape(col.suffix));
+      // Share a match array across adjacent rows. A short tail or any
+      // mismatch leaves the field parser at the start of the group.
+      const group = Array(4).fill(fields.join(',')).join('\\},\\{');
+      repeated = new RegExp(group + '(?=\\})', 'y');
+    }
+    start = i + 1;
+  }
+
+  const rest = JSON.parse(`[${buf.slice(start, end)}]`) as JsonRow[];
+  if (!rest.every((row) => row !== null && typeof row === 'object' && !Array.isArray(row))) return undefined;
+  return rows.length ? rows.concat(rest) : rest;
+}
+
 /**
  * Incremental parser for a *chunked* SPARQL 1.1 JSON results document (the
  * engine's chunk sequence concatenates to one valid document): feed chunks
  * with `push()`, get back the solution rows completed by each chunk. Holds at
  * most one chunk plus a partial row in memory — never the whole document.
- * Rows are extracted with a string-aware brace scanner, so it stays correct
- * even if a future engine splits a chunk mid-row.
+ * Parse whole-row chunks in one batch. For arbitrary splits a string-aware
+ * scanner emits the completed rows and keeps the unfinished one.
  */
 export class SparqlJsonRowsParser {
   #buf = '';
@@ -79,6 +209,26 @@ export class SparqlJsonRowsParser {
       }
       this.#buf = this.#buf.slice(start + '"bindings":['.length);
       this.#inBindings = true;
+    }
+    // queryChunks flushes after a row, with the comma on the next chunk.
+    // A brace alone cannot prove alignment (it may close a term or be text).
+    // Only consume the buffer if the entire candidate parses as row objects.
+    const buf = this.#buf;
+    const start = buf[0] === ',' ? 1 : 0;
+    const final = buf.endsWith(']}}');
+    const end = final ? buf.length - 3 : buf.length;
+    if (buf[start] === '{' && buf[end - 1] === '}') {
+      try {
+        const rows = parseRowBatch(buf, start, end);
+        if (rows) {
+          this.#buf = '';
+          this.#done = final;
+          return rows;
+        }
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        // A partial last row and malformed JSON are distinguished by the scanner.
+      }
     }
     return this.#scanRows();
   }

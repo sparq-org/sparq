@@ -21,6 +21,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 
+import { makeScrollersFocusable } from "./scrollable-html.mjs";
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SITE = resolve(__dirname, "..");
 const REPO_ROOT = resolve(SITE, ".."); // [OPUS-4.8] sq-mraf: to invoke the shared gates.
@@ -179,13 +181,12 @@ function runBuildBoundaryHonestyScan(papers) {
 // present) but never checks that a record's `value` still MATCHES its committed source — a
 // ratchet/floor rise, or a rename, silently republishes a STALE number. This step runs
 // scripts/verify-paper-evidence.py at the build boundary: every environment=canonical record
-// must carry a machine-verified `binding` (json-pointer / rust-anchor / doc-anchor) whose
+// must carry a machine-verified `binding` (kinds: see the verifier's header) whose
 // source resolves AND whose value matches, OR sit on the shrink-only allowlist
 // (scripts/paper-evidence-binding-allowlist.json). FAIL-CLOSED: a drifted value, a
 // missing/renamed source, or a grown allowlist ABORTS the build (no artifact written).
 //
-// HONEST SCOPE (do not oversell): the verifier is MECHANICAL — value<->source EQUALITY /
-// EXISTENCE only. A semantic overclaim (a true number framed misleadingly) is NOT caught here;
+// HONEST SCOPE (do not oversell): the verifier is MECHANICAL — value<->source match only. A semantic overclaim (a true number framed misleadingly) is NOT caught here;
 // that stays the Stage-5 claims<->evidence human review (skills/academic-paper/SKILL.md,
 // sq-dxi3). It does not touch the ZK/MPC posture (external audit pending, sq-qhy4).
 function runEvidenceBindingVerifier() {
@@ -241,7 +242,7 @@ function compilePaper(typst, paper, evidenceJson) {
   // Extract just the <body> inner HTML so the React route can inject it as a fragment.
   const full = readFileSync(htmlOut, "utf8");
   const body = full.match(/<body[^>]*>([\s\S]*)<\/body>/i);
-  const fragment = body ? body[1] : full;
+  const fragment = makeScrollersFocusable(body ? body[1] : full);
   // [OPUS-4.8] sq-d8or — stamp the build-time provenance header (invisible HTML comment).
   writeFileSync(htmlOut, generatedHeader(paper.source) + fragment, "utf8");
 

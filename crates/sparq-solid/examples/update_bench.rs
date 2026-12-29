@@ -10,28 +10,12 @@
 use sparq_core::Graph;
 use sparq_solid::fixture::{wac_fixture_sized, ALICE};
 use sparq_solid::{PodStore, Session};
-use std::time::Instant;
+#[path = "support/mod.rs"]
+mod support;
+use support::{report, time};
 
 const TITLE: &str = "https://ex.dev/ns#title";
 const ACL: &str = "http://www.w3.org/ns/auth/acl#";
-
-fn report(label: &str, mut ms: Vec<f64>) {
-    ms.sort_by(f64::total_cmp);
-    let q = |p: f64| ms[((ms.len() - 1) as f64 * p).round() as usize];
-    println!(
-        "{label:44} n={:5}  median {:9.4} ms  p10 {:9.4}  p90 {:9.4}",
-        ms.len(),
-        q(0.5),
-        q(0.1),
-        q(0.9)
-    );
-}
-
-fn time(mut f: impl FnMut()) -> f64 {
-    let t = Instant::now();
-    f();
-    t.elapsed().as_secs_f64() * 1e3
-}
 
 fn main() {
     let n: usize = std::env::args()

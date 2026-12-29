@@ -1,6 +1,8 @@
 # Pod-scoped (incremental) materialization of the Solid auth view
 
-Status: **design-for-review** (research record). Nothing here is implemented. This record
+Status: **implemented** (issue #5579; `crates/sparq-solid/src/scoped.rs` and `deps.rs`),
+except where §11 says otherwise. The sections before it are the design as reviewed, and
+describe the code as it was then. This record
 decides *whether and how* a `put_acl`/`delete_acl` at origin `O` can re-derive only `O`'s
 slice of `<urn:sparq:auth>` instead of re-running the whole-store N3 materializer, and it
 records a **negative result about the obvious design** that the implementation must not
@@ -74,7 +76,10 @@ either
 
 - `?r solidx:ownAcl ?acl . ?auth solidx:inDoc ?acl . … ?auth acl:accessTo ?r` — `ownAcl` is
   loader-emitted by naming convention, `<R>` ↦ `<R + ".acl">` (`loader.rs:229-232`), so
-  `origin(?acl) = origin(?r)` by construction; or
+  `origin(?acl) = origin(?r)` by construction, except for a resource with no path below its
+  authority: `<https://a.ex>` ↦ `<https://a.ex.acl>`, which `iri_origin` files at another
+  origin. `ControlDeps::closure` therefore takes, at each origin, the control documents of
+  the resources there as well as those stored there; or
 - `?r solidx:inheritedAcl ?acl . ?r solidx:inheritsFrom ?c . … ?auth acl:default ?c` —
   `inheritedAcl` walks `solidx:parent` (`wac.n3:27-33`), and `parent` is emitted by the
   loader from `parent_iri`, **only when the parent is itself a resource**.
@@ -286,9 +291,22 @@ A `put_acl` today costs:
 Pod-scoping term 2 alone leaves 1, 3 and 4 at `O(all)`. Terms 1 and 4 have their own fixes
 (§8 P2, P6) and term 3 needs the splice (§5.4). **No implementation bead should land before
 a profile attributes the write path across these four.** If term 2 does not dominate, the
-priority order changes and this design is the wrong first move. The repo has no solid write
-benchmark today (`crates/sparq-bench/benches` has none; `crates/sparq-solid/examples/bench.rs`
-is a read-path harness) — building one is P0.
+priority order changes and this design is the wrong first move. Building that profile is P0:
+`MaterializeStats` now times the four terms (`assemble_millis`, `reason_millis`,
+`install_millis`, `index_millis`) and `crates/sparq-solid/examples/acl_write_bench.rs`
+reports them for a `put_acl` over a configurable number of pods.
+
+The fields map onto the terms with two folds, which a reading of the profile must undo:
+
+- `assemble_millis` is term 1 **plus** the store's resource enumeration
+  (`loader::resources`, run before the materialization): a separate `O(all resources)` walk
+  that builds every container chain, and that P2 would not fix. To separate them, time the
+  free `materialize_wac`/`materialize_acp` on the same dataset: it does no enumeration.
+- `index_millis` is term 4 **plus** the store's post-install bookkeeping: provenance
+  pruning, static-coverage recording and bridged-grant replay.
+
+They are folded, not split into more fields, so `millis` stays the sum of the three phases
+the materialization itself runs and the free functions report the same fields as the store.
 
 ### 5.2 The document dependency graph
 
@@ -305,6 +323,19 @@ assembly:
   be dropped only once P3 lands per-triple/document-qualified provenance **and** the
   split-node regression (§7 (7)) is green. Treat the edge as load-bearing until then — P4
   must not assume case (C) is eliminated.
+
+**Update (#5312, #5579).** The index is `crates/sparq-solid/src/deps.rs`. It keeps one entry
+per stored access-control document and is brought up to date for the documents a write
+changes, not rebuilt. An edge follows every control document of the system a document names,
+in any position, and for WAC the documents its `acl:agentGroup` values name; a group
+document's own references are not followed, as it contributes only its members. There is **no
+shared-subject edge**: the loader now rejects a control document that describes a node of
+another document (P3), so case (C) cannot arise. References to documents that are not stored
+are edges too, since creating the document changes the referrer. A written document changes
+the slice of its own origin and of its governed resource's: they differ for a resource with
+no path (`https://a.ex` is governed by `https://a.ex.acl`). A write is looked up in the state
+before it and in the state after it: only the first shows a reference it drops, only the
+second one it adds.
 
 `closure(O)` = documents at `O` (control graphs and, for the resource/container facts, `O`'s
 graph names) ∪ reachable set. Also needed: the **reverse** map, so a write to a group
@@ -490,3 +521,38 @@ slips or is declined, P4 ships with that edge retained.
 - ACP coverage of the rules was read at the source; the `odrl-bridge` feature adds a second
   grant source that replays onto the static baseline (`lib.rs:468-473`). Its interaction with
   a spliced view is **not analysed here** and needs its own pass before P6.
+
+## 11. As implemented (#5579)
+
+`PodStore` keeps, from the last rebuild an access-control write ran, the document index, the
+view's slices by origin, and for each slice the candidates its documents add to the global
+seeds. A write derives the slices of the origins it affects, one evaluation of the unchanged
+rules per origin over that origin's resource graphs and closure, and installs the difference.
+Where it departs from §5:
+
+- **State is built by the first write**, not by `materialize_*`: a store whose rules are never
+  written keeps no copy of its view, and pays nothing.
+- **Affected origins are found from documents and resources**, not from the written document
+  alone: a resource that began or ended, or whose recorded creator or owner changed, since the
+  last rebuild marks its origin too, so a scoped rebuild picks up what a full one would.
+- **The view is patched** through the graph's delta overlay, and rebuilt from the slices when
+  the overlay has grown as large as the view, or when bridged grants sit on top of it.
+  Reasoning dominated the profile (§5.1), but every term grew with the store.
+- **The index is patched** (§5.5). The per-origin diff no longer has a full index to compare
+  with, so every origin derived again is invalidated in the session cache.
+- **The candidate seeds are attributed to origins**, which is what lets a scoped run tell
+  whether the store-wide sets changed. They reach the view only through exception matchers
+  that accept a whole class: if they changed and an origin that was not derived has such a
+  matcher, the rebuild runs in full; otherwise the derived slices are widened with them.
+- **Aggregate budgets still hold for the whole store.** The charge of a full run is bounded
+  from the last full run and the scoped runs since; when the bound is over a limit, the full
+  run decides. Without that, writes could bring a store to where it cannot be rebuilt.
+- **Fallbacks** are those of §5.6, plus the change of the store-wide rejected-ACL marks, a
+  write affecting more than a quarter of the origins, the budget bound above, and any failure
+  of a scoped run. `ScopeFallback` names them.
+- **Not scoped**: `rematerialize_after_edit`, the rollback of a failed write, and anything
+  after an edit through `graph_unchecked_mut`. Finding an origin's graphs (§8 P2) is one pass
+  over the graph names, and with `odrl-bridge` compiled in the refresh baseline is a copy of
+  the view; neither reasons.
+
+The property test of §7 is `crates/sparq-solid/src/scoped_tests.rs`.

@@ -17,7 +17,7 @@
 #
 # ADVISORY: this lane measures, it does not gate. The run step never fails on
 # test outcomes, and an unreachable codeberg.org records "unmeasured" in the
-# summary and exits 0 — an external host's availability must never red a PR.
+# summary and exits 0 — an external host's availability must never red this lane.
 # There is no pass-count floor yet; add `--min-pass N` only once a measured
 # baseline exists (the first run's summary records the count and the suite SHA).
 #
@@ -37,22 +37,15 @@ on:
         required: false
         default: ""
   schedule:
-    # Weekly, Mondays 05:11 UTC — offset from the nightly heavy-tier stagger.
+    # Weekly, Mondays 05:11 UTC: the suite is upstream's `main`, which moves without a merge here.
     - cron: "11 5 * * 1"
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "crates/sparq-reason/src/n3/**"
-      - "crates/sparq-conformance/src/notation3tests.rs"
-      - "crates/sparq-conformance/src/bin/notation3tests.rs"
-      - ".github/workflows/notation3tests.yml"
 
 permissions:
   contents: read
 
 concurrency:
   group: notation3tests-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -61,17 +54,20 @@ env:
 
 jobs:
   notation3tests:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: notation3tests (advisory)
     runs-on: ubuntu-24.04
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-8' || format('{0}-notation3tests', github.run_id) }}
+      queue: max
     timeout-minutes: 60
-    continue-on-error: true
+    # A broken build must fail the weekly run and the one after a merge, or nightly-alerts.yml
+    # cannot see it. The run STEP already swallows test outcomes and an unreachable host.
+    continue-on-error: false
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Cache cargo artifacts
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 

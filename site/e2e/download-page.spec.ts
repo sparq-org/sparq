@@ -33,7 +33,7 @@ const API_LIST_GLOB   = "**/api.github.com/repos/sparq-org/sparq/releases*";
 const RELEASES_URL    = "https://github.com/sparq-org/sparq/releases";
 const LATEST_DL       = "https://github.com/sparq-org/sparq/releases/latest/download";
 
-// The light site-e2e CI lane builds no wasm bundle — any wasm fetch 404s benignly.
+// A local run may have no wasm bundle — any wasm fetch 404s benignly.
 const BENIGN_RESOURCE_404 = /Failed to load resource:.*\b404\b/i;
 // Blocking the service worker throws a benign TypeError about 'scope' — filter it.
 const BENIGN_SW_BLOCK = /reading 'scope'|ServiceWorker.*(register|controller)/i;
@@ -245,7 +245,7 @@ test("state-B: latest-404 + list-empty — all controls degrade to 'No release y
   await expect(packages.locator("pre[tabindex='0'][aria-label$='install commands']")).toHaveCount(5);
   const registryLinks = [
     ["sparq-cli on crates.io", "https://crates.io/crates/sparq-cli"],
-    ["Browse the sparq crate family", "https://crates.io/search?q=sparq-"],
+    ["What each published crate does", "/guide/getting-started/rust-crates.html"],
     ["sparq-rdf on PyPI", "https://pypi.org/project/sparq-rdf/"],
     ["@sparq-org/sparq on npm", "https://www.npmjs.com/package/@sparq-org/sparq"],
     ["@sparq-org/solid-server on npm", "https://www.npmjs.com/package/@sparq-org/solid-server"],

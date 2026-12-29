@@ -87,15 +87,19 @@
 //! candidates unconditionally, which leaked every old orphan forever on a versionless backend — the bug
 //! this path fixes.
 //!
-//! The grace period is the safety crux. There is an inverse race to the delete-orphan case: a *write
-//! in progress* PUTs its bytes and has NOT YET committed its index row — for that instant the blob is
-//! unreferenced but is NOT an orphan, it is about to become live. Deleting it would corrupt an
-//! in-flight write (the index row would land pointing at bytes the reconciler just deleted). The grace
-//! window closes that race: the sweep only GCs a blob whose `last_modified` is older than `grace`, so a
-//! freshly-written-but-not-yet-committed blob is always protected (a write commits its index far
-//! inside the window). The default is 1 hour — comfortably longer than any single write's
-//! byte-then-index gap (even with retries/backpressure) yet short enough that orphans don't accumulate
-//! for long. It is configurable for tests + operators.
+//! There is an inverse race to the delete-orphan case: a *write in progress* PUTs its bytes and has
+//! NOT YET committed its index row. For that instant the blob is unreferenced but is NOT an orphan, it
+//! is about to become live. Two guards close that race:
+//! - **Reservations.** A composite write reserves its key on the shared index lifecycle before it
+//!   PUTs and keeps it through the index commit. The sweep skips a reserved key. It reserves each
+//!   candidate itself BEFORE the fresh reference query and keeps it until the delete is done, so a key
+//!   that is neither reserved, referenced nor pinned then can never become live. This holds for any
+//!   grace window and any blob clock, but only among writers in this process that share the lifecycle.
+//! - **Grace.** The sweep only GCs a blob whose `last_modified` is older than `grace`. This is what
+//!   protects the writers of another process, and a remote index whose commit may land after its
+//!   request gave up. The default is 1 hour — comfortably longer than any single write's
+//!   byte-then-index gap (even with retries/backpressure) yet short enough that orphans don't
+//!   accumulate for long. It is configurable for tests + operators.
 //!
 //! A blob whose backend reports NO `last_modified` is NEVER GC'd (fail-closed — we cannot prove it is
 //! old enough to be safe), and counted as `skipped_unknown_age`.
@@ -109,7 +113,7 @@
 //!   referenced / too-young / undated) returns its report WITHOUT the second query, so a transient SPARQ
 //!   error on that re-fetch can never fail a sweep that had nothing unsafe to do anyway.
 //! - **Idempotent + safe to re-run.** A second run over the same state finds the just-deleted orphans
-//!   gone, so it deletes nothing. Concurrent writes are protected by the grace window. The order
+//!   gone, so it deletes nothing. Concurrent writes are protected by their reservations and the grace window. The order
 //!   (referenced-set THEN list) means a blob created+committed between the two steps is simply seen as
 //!   referenced or not-yet-listed — never wrongly deleted.
 //! - A per-blob delete failure is recorded (`delete_errors`) and the sweep CONTINUES — one bad key
@@ -295,9 +299,30 @@ async fn reconcile_batch<S: SparqClient + ?Sized, B: BlobStore + ?Sized>(
     // versioned candidate keeps the strictly-stronger atomic CAS path (defence-in-depth for any backend
     // where a key COULD be reused). Versionless candidates are still collected here so they go through the
     // SAME fresh referenced-set re-check (Finding 1 part a) before any delete.
-    let mut candidates: Vec<Candidate> = Vec::new();
+    let lifecycle = sparq.lifecycle();
+    let mut candidates = Vec::new();
     for entry in stored {
         if referenced.contains(&entry.key) {
+            report.referenced += 1;
+            continue;
+        }
+        if lifecycle.pinned(&entry.key) {
+            // Only a snapshot keeps these bytes. A document that ended without its
+            // reclaim may still have an append directory, with later inserts the
+            // snapshot does not name.
+            if !opts.dry_run
+                && entry
+                    .last_modified
+                    .is_some_and(|ts| now.duration_since(ts).is_ok_and(|age| age >= opts.grace))
+            {
+                if let Some(_reservation) = lifecycle.try_reserve(&entry.key) {
+                    if clean_pinned_appends(sparq, blob, &entry.key).await.is_err() {
+                        report.orphaned += 1;
+                        report.delete_errors += 1;
+                        continue;
+                    }
+                }
+            }
             report.referenced += 1;
             continue;
         }
@@ -331,11 +356,21 @@ async fn reconcile_batch<S: SparqClient + ?Sized, B: BlobStore + ?Sized>(
             Some(snapshot_gen) => CandidateWitness::Versioned(snapshot_gen),
             None => CandidateWitness::Versionless,
         };
-        candidates.push(Candidate {
-            key: entry.key,
-            snapshot_ts,
-            witness,
-        });
+        // Acquire before the fresh query. A writer that has already released
+        // its guard has committed or abandoned publication. A writer still
+        // holding it wins, independently of the listing timestamp.
+        let Some(reservation) = lifecycle.try_reserve(&entry.key) else {
+            report.skipped_revalidated += 1;
+            continue;
+        };
+        candidates.push((
+            Candidate {
+                key: entry.key,
+                snapshot_ts,
+                witness,
+            },
+            reservation,
+        ));
     }
 
     // FINDING 2: short-circuit when there is NOTHING to delete. The pre-delete fresh referenced-set
@@ -366,15 +401,15 @@ async fn reconcile_batch<S: SparqClient + ?Sized, B: BlobStore + ?Sized>(
     // re-confirmed against a fresh stat before the delete, so the WHOLE decision chain is anchored to ONE
     // consistent generation observation (FINDING 1) and a rewrite landing ANYWHERE — list→stat OR
     // stat→delete — is caught.
-    for candidate in candidates {
+    for (candidate, _reservation) in candidates {
         let Candidate {
             key,
             snapshot_ts,
             witness,
         } = candidate;
         // (a) Re-check referenced-ness against the FRESH index set: a recreate may have committed a row
-        // pointing at this key since the snapshot.
-        if referenced_fresh.contains(&key) {
+        // pointing at this key since the snapshot, or a retained snapshot may have pinned it.
+        if referenced_fresh.contains(&key) || lifecycle.pinned(&key) {
             report.skipped_revalidated += 1;
             continue;
         }
@@ -549,6 +584,27 @@ async fn reconcile_batch<S: SparqClient + ?Sized, B: BlobStore + ?Sized>(
         }
     }
 
+    Ok(())
+}
+
+async fn clean_pinned_appends<S: SparqClient + ?Sized, B: BlobStore + ?Sized>(
+    sparq: &S,
+    blob: &B,
+    key: &str,
+) -> Result<(), ()> {
+    // begin_reclaim checks the live graph atomically, including holds and
+    // history. A snapshot pin protects the bytes only, never the live edges.
+    if sparq
+        .exists(&super::append_dir(key))
+        .await
+        .map_err(|_| ())?
+        && sparq.begin_reclaim(key).await.map_err(|_| ())?
+    {
+        super::reclaim_append_records(sparq, blob, key)
+            .await
+            .map_err(|_| ())?;
+        sparq.end_reclaim(key).await.map_err(|_| ())?;
+    }
     Ok(())
 }
 
@@ -1334,14 +1390,16 @@ mod tests {
     /// A SPARQ client whose `referenced_blob_keys` returns the EMPTY set on the first call (the
     /// start-of-sweep snapshot) and a configured non-empty set on every subsequent call (the pre-delete
     /// fresh re-check) — modelling a recreate that committed an index row mid-sweep at a reused
-    /// deterministic key. Only `referenced_blob_keys` is reachable in these tests; the rest panic.
+    /// deterministic key. Only lifecycle and reference queries are used.
     struct ToggleReferencedSparq {
         fresh: HashSet<String>,
+        lifecycle: std::sync::Arc<crate::store::Lifecycle>,
         calls: std::sync::atomic::AtomicUsize,
     }
     impl ToggleReferencedSparq {
         fn new<I: IntoIterator<Item = &'static str>>(fresh: I) -> Self {
             Self {
+                lifecycle: Default::default(),
                 fresh: fresh.into_iter().map(str::to_string).collect(),
                 calls: std::sync::atomic::AtomicUsize::new(0),
             }
@@ -1350,7 +1408,7 @@ mod tests {
     #[async_trait::async_trait]
     impl SparqClient for ToggleReferencedSparq {
         fn lifecycle(&self) -> std::sync::Arc<crate::store::Lifecycle> {
-            unreachable!()
+            self.lifecycle.clone()
         }
 
         async fn get_meta(&self, _: &str) -> Result<ResourceMeta, SparqError> {
@@ -1720,14 +1778,15 @@ mod tests {
 
     /// A SPARQ client whose `referenced_blob_keys` returns the EMPTY set on the FIRST call (the
     /// start-of-sweep snapshot) and ERRORS on every later call — to prove the pre-delete fresh re-fetch
-    /// is SKIPPED when there are no delete candidates (Finding 2). Only `referenced_blob_keys` is
-    /// reachable; the rest panic.
+    /// is SKIPPED when there are no delete candidates (Finding 2). Only lifecycle and reference queries are used.
     struct SecondCallFailsSparq {
+        lifecycle: std::sync::Arc<crate::store::Lifecycle>,
         calls: std::sync::atomic::AtomicUsize,
     }
     impl SecondCallFailsSparq {
         fn new() -> Self {
             Self {
+                lifecycle: Default::default(),
                 calls: std::sync::atomic::AtomicUsize::new(0),
             }
         }
@@ -1738,7 +1797,7 @@ mod tests {
     #[async_trait::async_trait]
     impl SparqClient for SecondCallFailsSparq {
         fn lifecycle(&self) -> std::sync::Arc<crate::store::Lifecycle> {
-            unreachable!()
+            self.lifecycle.clone()
         }
 
         async fn get_meta(&self, _: &str) -> Result<ResourceMeta, SparqError> {

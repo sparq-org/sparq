@@ -13,13 +13,12 @@
 # `secx:AssuranceLevel` claim (`secx:Claimed`), so a `secx:requiresAssurance`
 # preference is discharged for it the same way the sparq-zk adapter derives one.
 #
-# WHY A LEVEL AND NOT JUST AN ASSUMPTION (#6186). `secx:assumption` is human-facing
-# PROVENANCE: the shared N3 admissibility reasoner
-# (crates/sparq-trust/src/admissibility.rs) keys strictly on (dimension, level) via
-# `secx:overDimension` + `secx:atLeast`, so an `secx:assumption secx:SemiHonest`
-# triple alone can never be discharged by an ODRL preference. Every block below
-# therefore carries BOTH: the `secx:level` the reasoner reads, and the
-# `secx:assumption` a human reads. Nothing recomputes the exclusion crate-locally —
+# WHY A LEVEL AND AN ASSUMPTION (#6186, #3610). The shared N3 admissibility reasoner
+# (crates/sparq-trust/src/admissibility.rs) reads the `secx:level` for a
+# `secx:requires… gteq` constraint and the `secx:assumption` for a
+# `secx:forbidsAssumption eq` constraint, so every block below carries BOTH. No block
+# states `secx:doesNotAssume`, so a constraint that forbids an assumption not listed
+# here is refused, not passed. Nothing recomputes the exclusion crate-locally —
 # `sparq_trust::admissible` is the one reasoner.
 #
 # WHAT IT IS NOT. It RECORDS claims + their epistemic basis; it is NOT a proof of any
@@ -29,13 +28,11 @@
 #
 # HONESTY RULES APPLIED HERE.
 #   1. NO sparq-mpc protocol is annotated `secx:Malicious`. The IT-MAC-hardened
-#      modules (`auth_compare`, `auth_disclose`) are a REAL but PARTIAL hardening
-#      over their semi-honest twins; their own docs (`auth_disclose` module docs,
-#      "Integrity coverage is NOT total", and skills/mpc) say neither is AXIS-1
-#      `Malicious` today. Until `shamir::MacSession` gains both-operand gate
-#      verification, the honest AXIS-1
-#      level for every protocol here is `secx:SemiHonest`. The hardening that IS
-#      delivered is recorded in prose (`rdfs:comment`), not as a level.
+#      modules (`auth_compare`, `auth_disclose`, `auth_join`) verify both operands of every
+#      multiplication and every opened value, but only in the trusted-dealer model and
+#      without external review (their module docs, "Security tier", and skills/mpc). The
+#      AXIS-1 level for every protocol here therefore stays `secx:SemiHonest`. The
+#      hardening is recorded in prose (`rdfs:comment`), not as a level.
 #   2. NO protocol is annotated `secx:Covert` either: covert security means a stated
 #      deterrence probability ε, which no module claims. `AdversaryModel::Covert` is
 #      EXPRESSIBLE in `backend.rs` and PROVIDED by nothing.
@@ -108,15 +105,15 @@ mpc:hidden-value-join-v1
 
 # ════════════════════════════════════════════════════════════════════════════
 # mpc:auth-compare-v1 — the IT-MAC comparison chain (src/auth_compare.rs
-# malicious_greater_than / malicious_threshold). Threads an information-theoretic
-# MAC through every gate and MAC-checks the verdict before opening it, aborting on a
-# tampered OPEN at the minimal n = 2t+1 — a real hardening. NOT annotated
-# secx:Malicious, per auth_disclose's module docs ("Integrity coverage is NOT total") and
-# skills/mpc/SKILL.md: neither twin is AXIS-1 Malicious today).
+# experimental_tamper_evident_greater_than / experimental_tamper_evident_threshold).
+# Threads an information-theoretic
+# MAC through every gate and checks both operands of each gate and the verdict before
+# opening it, at the minimal n = 2t+1. NOT annotated secx:Malicious: the guarantee is in
+# the trusted-dealer model and has no external review (honesty rule 1).
 # ════════════════════════════════════════════════════════════════════════════
 
 mpc:auth-compare-v1
-  rdfs:comment "IT-MAC-hardened (tamper-evident-with-abort) secure greater-than over secret operands. The hardening catches a tampered OPEN, not an arbitrary deviating party, so AXIS-1 stays SemiHonest until MacSession gains both-operand (Chida-et-al. style) gate verification. Unanimous abort, never identifiable abort, never guaranteed output."@en-GB ;
+  rdfs:comment "IT-MAC-hardened (tamper-evident-with-abort) secure greater-than over secret operands. Every multiplication gate and the verdict are MAC-checked before the verdict is opened, in the trusted-dealer model and without external review, so AXIS-1 stays SemiHonest. Selective abort, never identifiable abort, never guaranteed output."@en-GB ;
   secx:hasProperty
     [ secx:property secx:AdversaryModel ; secx:level secx:SemiHonest ;
       secx:assurance secx:Claimed ; secx:auditStatus secx:ExternalSignOffPending ;
@@ -130,12 +127,31 @@ mpc:auth-compare-v1
 # ════════════════════════════════════════════════════════════════════════════
 # mpc:auth-disclose-threshold-v1 — the IT-MAC threshold disclosure over an EXISTING
 # sharing (src/auth_disclose.rs
-# experimental_tamper_evident_disclose_threshold_verdict). Its own docs state the
-# tier outright: "AXIS-1 is NOT `Malicious` today".
+# experimental_tamper_evident_disclose_threshold_verdict). Same model and same caveats as
+# mpc:auth-compare-v1, and the sum it is given is taken as correct.
 # ════════════════════════════════════════════════════════════════════════════
 
 mpc:auth-disclose-threshold-v1
-  rdfs:comment "EXPERIMENTAL tamper-evident-with-abort threshold disclosure. Its own docs state that integrity coverage is not total, so AXIS-1 is SemiHonest: do NOT deploy it as the integrity tier against a malicious party. Confidentiality (only the verdict bit is disclosed) is unaffected by the integrity gap."@en-GB ;
+  rdfs:comment "EXPERIMENTAL tamper-evident-with-abort threshold disclosure. Every multiplication gate and every opened value are MAC-checked before the open, in the trusted-dealer model and without external review, so AXIS-1 stays SemiHonest: do NOT deploy it as the integrity tier against a malicious party. The input sum is taken as given."@en-GB ;
+  secx:hasProperty
+    [ secx:property secx:AdversaryModel ; secx:level secx:SemiHonest ;
+      secx:assurance secx:Claimed ; secx:auditStatus secx:ExternalSignOffPending ;
+      secx:assumption secx:SemiHonest ] ,
+    [ secx:property secx:CorruptionThreshold ; secx:level secx:HonestMajority ;
+      secx:assurance secx:Claimed ; secx:auditStatus secx:ExternalSignOffPending ;
+      secx:assumption secx:HonestMajority ] ,
+    [ secx:property secx:AssuranceLevel ; secx:level secx:Claimed ;
+      secx:auditStatus secx:ExternalSignOffPending ] .
+
+# ════════════════════════════════════════════════════════════════════════════
+# mpc:auth-join-v1 — the IT-MAC equality test and hidden-value joins (src/auth_join.rs
+# experimental_tamper_evident_equal / experimental_tamper_evident_batched_join /
+# experimental_tamper_evident_fully_oblivious_batched_join). Same model and same caveats as
+# mpc:auth-compare-v1; the dealer also shuffles, and the holders' inputs are taken as given.
+# ════════════════════════════════════════════════════════════════════════════
+
+mpc:auth-join-v1
+  rdfs:comment "EXPERIMENTAL tamper-evident-with-abort equality test and hidden-value joins. Every multiplication gate and every opened value are MAC-checked before the open, in the trusted-dealer model and without external review, so AXIS-1 stays SemiHonest. The inputs, the masks and the shuffle are the dealer's. Selective abort, never identifiable abort, never guaranteed output."@en-GB ;
   secx:hasProperty
     [ secx:property secx:AdversaryModel ; secx:level secx:SemiHonest ;
       secx:assurance secx:Claimed ; secx:auditStatus secx:ExternalSignOffPending ;

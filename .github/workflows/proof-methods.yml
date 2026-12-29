@@ -1,31 +1,20 @@
-# Tests for the detached proof-methods workspace.
+# Tests for the detached proof-methods workspace. `ci-fast` does not build this workspace, so a
+# pull request that edits it runs them before merging; changes to the crates it depends on are
+# tested on main.
 name: proof-methods
 
 on:
   workflow_dispatch:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "proof-methods/**"
-      - "crates/sparq-zk-query/**"
-      - "zk/sparql-evaluator/model/**"
-      - "vendor/spargebra-shim/**"
-      - ".github/workflows/proof-methods.yml"
-  push:
-    branches: [main]
-    paths:
-      - "proof-methods/**"
-      - "crates/sparq-zk-query/**"
-      - "zk/sparql-evaluator/model/**"
-      - "vendor/spargebra-shim/**"
-      - ".github/workflows/proof-methods.yml"
 
 permissions:
   contents: read
 
 concurrency:
   group: proof-methods-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -33,13 +22,14 @@ env:
 
 jobs:
   test:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: proof-methods tests
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-5' || format('{0}-test', github.run_id) }}
+      queue: max
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -49,17 +39,22 @@ jobs:
           rustup component add clippy rustfmt
           rustup target add wasm32-unknown-unknown
 
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           key: proof-methods
           workspaces: proof-methods
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Format
-        run: cargo fmt --manifest-path proof-methods/Cargo.toml -p sparq-vcq-disclosed -p sparq-vcq-tee -p sparq-verifiable-aggregate -p sparq-zk-answers --check
+        run: cargo fmt --manifest-path proof-methods/Cargo.toml -p sparq-vcq-disclosed -p sparq-vcq-tee -p sparq-verifiable-aggregate -p sparq-zk-answers -p sparq-mpc-proved-input --check
 
       - name: Tests
         run: cargo test --locked --release --manifest-path proof-methods/Cargo.toml --all-features
+
+      - name: Test answer encoding with insertion-ordered JSON
+        run: |
+          cargo test --locked --release --manifest-path proof-methods/Cargo.toml \
+            -p sparq-zk-answers --features sparq-zk-query/ordered-json --lib
 
       - name: Clippy
         run: cargo clippy --locked --release --manifest-path proof-methods/Cargo.toml --all-features --all-targets -- -D warnings
@@ -72,6 +67,7 @@ jobs:
           python3 -m py_compile proof-methods/vole/acir_to_sieve.py proof-methods/vole/circuits/gen.py proof-methods/vole/quicksilver_run.py
           bash -n proof-methods/vole/bench.sh
           python3 -m unittest proof-methods/vole/test_acir_to_sieve.py
+          python3 proof-methods/vole/test_blake3_f2.py
           python3 -m py_compile proof-methods/acir/blake3_leaf.py proof-methods/acir/tamper.py
           bash -n proof-methods/acir/run.sh
           bash -n proof-methods/acir/gates.sh
@@ -83,6 +79,11 @@ jobs:
           cargo run --locked --release --manifest-path proof-methods/Cargo.toml -p sparq-vcq-disclosed --example measure --features fixtures -- 3
           cargo run --locked --release --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers --example measure_answers -- 1
 
+      - name: Exact answers report the backend they were built with
+        env:
+          EXPECTED: portable
+        run: bash scripts/tests/test_exact_routing.sh
+
       - name: Aggregate wasm build and clippy
         run: |
           cargo build --locked --release --manifest-path proof-methods/Cargo.toml -p sparq-verifiable-aggregate --target wasm32-unknown-unknown --features wasm
@@ -92,10 +93,12 @@ jobs:
         with:
           node-version: '24'
 
+      - uses: ./.github/actions/wasm-bindgen
+        with:
+          lockfile: proof-methods/Cargo.lock
+
       - name: Aggregate Node smoke
         run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("proof-methods/aggregate/Cargo.toml", "rb"))["dependencies"]["wasm-bindgen"]["version"].removeprefix("="))')
-          cargo install wasm-bindgen-cli --version "$version" --locked
           python3 proof-methods/aggregate/tests/test_license_notices.py
           proof-methods/aggregate/build-node.sh "$RUNNER_TEMP/aggregate-node"
           mkdir "$RUNNER_TEMP/aggregate-dist"

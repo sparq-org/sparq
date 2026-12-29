@@ -24,6 +24,8 @@
 //! prefixes must be declared, and PN_LOCAL/LANGTAG/escape rules are enforced
 //! (the TurtleTests suite passes 297/297 in this mode).
 
+use std::borrow::Cow;
+
 use super::model::{Rule, Term};
 use super::serialize::{
     formula_universal, CONCLUSION_UNIVERSAL, FORMULA_UNIVERSAL, PREMISE_BLANK_VAR, PREMISE_UNIVERSAL, UNIVERSAL_VAR,
@@ -493,10 +495,15 @@ fn rewrite_term(t: &mut Term, into_formulae: bool, f: &impl Fn(&mut Term)) {
 }
 
 struct Parser<'a> {
+    // Keep the validated text for slicing spans and the byte view for scanning.
+    source: &'a str,
     s: &'a [u8],
     i: usize,
     base: String,
-    prefixes: std::collections::HashMap<String, String>,
+    // Prefix names are unescaped spans of the source. Resolve the first
+    // directly and use the table only for additional declarations.
+    first_prefix: Option<(&'a str, String)>,
+    prefixes: std::collections::HashMap<&'a str, String>,
     /// `@forAll`/`@forSome` quantifier scopes (document level at index 0, one
     /// frame per open formula): resolved IRI → the Var/Blank it stands for.
     quants: Vec<std::collections::HashMap<String, Term>>,
@@ -520,6 +527,10 @@ struct Parser<'a> {
     left: Option<usize>,
     /// A charged parse's whole allowance, which a release never raises `left` past.
     allowance: usize,
+    #[cfg(test)]
+    plain_terms: usize,
+    #[cfg(test)]
+    plain_statements: usize,
 }
 
 /// A term every statement of a `;` / `,` list shares ([`Parser::share`]).
@@ -533,9 +544,11 @@ enum Shared {
 impl<'a> Parser<'a> {
     fn new(src: &'a str) -> Parser<'a> {
         Parser {
+            source: src,
             s: src.as_bytes(),
             i: 0,
             base: String::new(),
+            first_prefix: None,
             prefixes: Default::default(),
             quants: vec![Default::default()],
             strict: false,
@@ -546,6 +559,10 @@ impl<'a> Parser<'a> {
             stopped: None,
             left: None,
             allowance: 0,
+            #[cfg(test)]
+            plain_terms: 0,
+            #[cfg(test)]
+            plain_statements: 0,
         }
     }
 
@@ -690,8 +707,9 @@ impl<'a> Parser<'a> {
     fn peek(&self) -> Option<u8> {
         self.s.get(self.i).copied()
     }
+    // Probe the current byte. The enclosing production skips whitespace and
+    // comments once before testing alternatives at the same token boundary.
     fn eat(&mut self, b: u8) -> bool {
-        self.ws();
         if self.peek() == Some(b) {
             self.i += 1;
             true
@@ -699,14 +717,12 @@ impl<'a> Parser<'a> {
             false
         }
     }
-    fn starts_with(&mut self, kw: &str) -> bool {
-        self.ws();
+    fn starts_with(&self, kw: &str) -> bool {
         self.s[self.i..].starts_with(kw.as_bytes())
     }
     /// Case-insensitive keyword test (the SPARQL-style `PREFIX`/`BASE`
     /// directives are case-insensitive in Turtle), as a WHOLE token.
-    fn starts_with_ci(&mut self, kw: &str) -> bool {
-        self.ws();
+    fn starts_with_ci(&self, kw: &str) -> bool {
         let end = self.i + kw.len();
         if end > self.s.len() {
             return false;
@@ -737,6 +753,12 @@ impl<'a> Parser<'a> {
                     return Err("@keywords is not Turtle".into());
                 }
                 self.directive_keywords()?;
+            } else if let Some(triple) = self.plain_statement() {
+                #[cfg(test)]
+                {
+                    self.plain_statements += 1;
+                }
+                out.push(triple);
             } else {
                 self.statement(&mut out)?;
             }
@@ -781,6 +803,7 @@ impl<'a> Parser<'a> {
             };
             self.charge(std::mem::size_of::<(String, Term)>())?; // the map entry
             self.quants.last_mut().expect("scope stack").insert(iri, term);
+            self.ws();
             if !self.eat(b',') {
                 break;
             }
@@ -817,12 +840,11 @@ impl<'a> Parser<'a> {
             self.release(iri.len());
             return Ok(q);
         }
-        if iri == RDF_NIL {
-            // `rdf:nil` IS the empty list (N3 semantics).
-            self.release(iri.len());
-            return self.node(Term::List(Vec::new()));
+        let term = iri_or_nil(iri);
+        if matches!(term, Term::List(_)) {
+            self.release(RDF_NIL.len());
         }
-        self.node(Term::Iri(iri))
+        self.node(term)
     }
 
     fn directive_prefix(&mut self) -> Result<(), String> {
@@ -832,8 +854,17 @@ impl<'a> Parser<'a> {
         let pfx = self.read_pname_prefix()?;
         self.ws();
         let iri = self.read_iriref()?;
-        self.charge(std::mem::size_of::<(String, String)>())?; // the map entry
-        self.prefixes.insert(pfx, iri);
+        // Preserve the per-declaration charge for both storage locations,
+        // including redeclarations, even though the key now borrows its text.
+        self.charge(std::mem::size_of::<(String, String)>())?;
+        match &mut self.first_prefix {
+            None => self.first_prefix = Some((pfx, iri)),
+            Some((name, ns)) if *name == pfx => *ns = iri,
+            Some(_) => {
+                self.prefixes.insert(pfx, iri);
+            }
+        }
+        self.ws();
         let dotted = self.eat(b'.');
         if self.strict && at_form != dotted {
             return Err("'@prefix' needs a final '.'; SPARQL-style PREFIX must not have one".into());
@@ -846,6 +877,7 @@ impl<'a> Parser<'a> {
         self.ws();
         // read_iriref already resolves the new base against the current one.
         self.base = self.read_iriref()?;
+        self.ws();
         let dotted = self.eat(b'.');
         if self.strict && at_form != dotted {
             return Err("'@base' needs a final '.'; SPARQL-style BASE must not have one".into());
@@ -869,6 +901,7 @@ impl<'a> Parser<'a> {
             }
             self.charge(std::mem::size_of::<String>())?; // the set entry
             kws.insert(name);
+            self.ws();
             if !self.eat(b',') {
                 break;
             }
@@ -889,7 +922,6 @@ impl<'a> Parser<'a> {
     /// its triples were already emitted while reading the subject; N3 also
     /// allows a bare subject (`:a .`, `{:b} .` — zero predicates).
     fn statement(&mut self, out: &mut Vec<[Term; 3]>) -> Result<(), String> {
-        self.ws();
         let bracket_subject = self.peek() == Some(b'[');
         let subj = self.term(out)?;
         if self.strict
@@ -897,7 +929,6 @@ impl<'a> Parser<'a> {
         {
             return Err(format!("invalid Turtle subject {subj:?}"));
         }
-        self.ws();
         if matches!(self.peek(), Some(b'.') | Some(b'}') | None)
             && (if self.strict {
                 bracket_subject
@@ -926,7 +957,6 @@ impl<'a> Parser<'a> {
         let mut subj = Shared::Owned(subj);
         let mut first = None;
         loop {
-            self.ws();
             let (pred, swapped) = self.verb(out)?;
             let mut pred = Shared::Owned(pred);
             loop {
@@ -944,8 +974,10 @@ impl<'a> Parser<'a> {
             if !self.eat(b';') {
                 break;
             }
-            while self.eat(b';') {} // `;;` is legal (empty list items)
             self.ws();
+            while self.eat(b';') {
+                self.ws(); // `;;` is legal (empty list items)
+            }
             if matches!(self.peek(), Some(b'.') | Some(b']') | Some(b'}') | None) {
                 break; // trailing `;`
             }
@@ -958,7 +990,6 @@ impl<'a> Parser<'a> {
     /// classic N3 inverse-predicate syntax `is EXPR of` (object and subject
     /// trade places); `has EXPR` is the explicit forward form.
     fn verb(&mut self, _out: &mut Vec<[Term; 3]>) -> Result<(Term, bool), String> {
-        self.ws();
         if !self.strict {
             if self.starts_with("=>") {
                 self.i += 2;
@@ -1007,7 +1038,6 @@ impl<'a> Parser<'a> {
         if !self.strict {
             if self.keyword("is") {
                 let pred = self.term(_out)?;
-                self.ws();
                 if !self.keyword("of") {
                     return Err(format!("expected 'of' after 'is <pred>' at byte {}", self.i));
                 }
@@ -1038,10 +1068,8 @@ impl<'a> Parser<'a> {
         false
     }
 
-    /// Consume `kw` when it stands as a whole token (followed by whitespace);
-    /// under `@keywords`, the explicit `@kw` form is always a keyword.
+    /// Consume a whole keyword at the cursor, including the explicit `@kw` form.
     fn keyword(&mut self, kw: &str) -> bool {
-        self.ws();
         let at = self.peek() == Some(b'@');
         let start = self.i + usize::from(at);
         let end = start + kw.len();
@@ -1058,17 +1086,115 @@ impl<'a> Parser<'a> {
     }
 
     // ---- terms ---------------------------------------------------------------
-    /// A term, including N3 path expressions: `node (! pred | ^ pred)*`. `A!P` is the object
+    /// Parse a term and leave the cursor at the next token in both dialects.
+    #[inline]
+    fn term(&mut self, out: &mut Vec<[Term; 3]>) -> Result<Term, String> {
+        let base = match self.plain_term() {
+            Some(term) => term,
+            None => self.atom(out)?,
+        };
+        self.ws();
+        if !self.strict && matches!(self.peek(), Some(b'!' | b'^')) {
+            return self.path(base, out);
+        }
+        Ok(base)
+    }
+
+    /// Mixed statements still benefit from reading individual IRIs.
+    #[inline]
+    fn plain_term(&mut self) -> Option<Term> {
+        if !self.plain_terms_allowed() {
+            return None;
+        }
+        let mut at = self.i;
+        let (ns, local) = self.plain_iri(&mut at)?;
+        let term = iri_or_nil(expand_name(ns, local));
+        self.i = at;
+        #[cfg(test)]
+        {
+            self.plain_terms += 1;
+        }
+        Some(term)
+    }
+
+    fn plain_terms_allowed(&self) -> bool {
+        // Only the general reader charges allocations and substitutes quantified IRIs.
+        self.left.is_none() && !self.strict && self.quants.len() == 1 && self.quants[0].is_empty()
+    }
+
+    /// Only bare, dot-terminated IRI triples can bypass the statement grammar.
+    /// Probe on a local cursor so a path, list or comment can resume at the
+    /// original subject without undoing allocations or parser state.
+    fn plain_statement(&mut self) -> Option<[Term; 3]> {
+        if !self.plain_terms_allowed() {
+            return None;
+        }
+        let mut at = self.i;
+        let sub = self.plain_iri(&mut at)?;
+        // In verb position, <= takes priority even if a closing '>' follows.
+        if self.s[at..].starts_with(b"<=") {
+            return None;
+        }
+        let pred = self.plain_iri(&mut at)?;
+        let obj = self.plain_iri(&mut at)?;
+        if self.s.get(at) != Some(&b'.') {
+            return None;
+        }
+        let row = [sub, pred, obj].map(|(ns, local)| iri_or_nil(expand_name(ns, local)));
+        self.i = at + 1;
+        Some(row)
+    }
+
+    /// Borrow a short declared name ending in whitespace or an IRIREF
+    /// needing no resolution or escapes. Leave other tokens to the full lexer.
+    #[inline]
+    fn plain_iri(&self, at: &mut usize) -> Option<(&str, &str)> {
+        let start = *at;
+        let (ns, local, mut end) = match *self.s.get(start)? {
+            b'<' if self.base.is_empty() => {
+                let end = start + 1 + iriref_span(&self.s[start + 1..]);
+                if self.s.get(end) != Some(&b'>') {
+                    return None;
+                }
+                ("", &self.source[start + 1..end], end + 1)
+            }
+            b':' | b'a'..=b'z' | b'A'..=b'Z' => {
+                // Both statement and term probes can precede pname_token.
+                // Bound their combined work even when the delimiter is late.
+                let probe = &self.s[..self.s.len().min(start + 16)];
+                let mut colon = start;
+                while probe.get(colon)?.is_ascii_alphanumeric() {
+                    colon += 1;
+                }
+                if probe[colon] != b':' {
+                    return None;
+                }
+                let local = colon + 1;
+                let end = local
+                    + probe[local..].iter().position(|&c| {
+                        !c.is_ascii_alphanumeric() && !matches!(c, b'_' | b'-' | b':')
+                    })?;
+                if !is_ws_byte(probe[end]) {
+                    return None;
+                }
+                let ns = self.namespace(&self.source[start..colon])?;
+                (ns, &self.source[local..end], end)
+            }
+            _ => return None,
+        };
+        while self.s.get(end).is_some_and(|&c| is_ws_byte(c)) {
+            end += 1;
+        }
+        *at = end;
+        Some((ns, local))
+    }
+
+    /// Continue an N3 path expression `node (! pred | ^ pred)*`. `A!P` is the object
     /// reached by `A P ?o`; `A^P` is the subject reaching `A` via `?s P A`. Each step
     /// introduces a fresh variable and emits the connecting triple into `out` (so paths in
     /// rule premises join correctly).
-    fn term(&mut self, out: &mut Vec<[Term; 3]>) -> Result<Term, String> {
-        let mut base = self.atom(out)?;
-        if self.strict {
-            return Ok(base); // paths are not Turtle
-        }
+    fn path(&mut self, mut base: Term, out: &mut Vec<[Term; 3]>) -> Result<Term, String> {
         loop {
-            self.ws();
             match self.peek() {
                 Some(b'!') => {
                     self.i += 1;
@@ -1095,6 +1221,7 @@ impl<'a> Parser<'a> {
                 }
                 _ => break,
             }
+            self.ws();
         }
         Ok(base)
     }
@@ -1151,6 +1278,7 @@ impl<'a> Parser<'a> {
             Some(b'_') => {
                 // _:label
                 self.i += 1;
+                self.ws();
                 self.eat(b':');
                 let label = self.read_blank_label()?;
                 self.node(Term::Blank(label))
@@ -1197,44 +1325,61 @@ impl<'a> Parser<'a> {
         }
     }
 
+    // IRIREFs and prefixed names only stop at ASCII delimiters or escapes.
+    // Check the boundaries on the original str without revalidating its contents.
+    fn token_span(&self, start: usize) -> Result<&'a str, String> {
+        self.source
+            .get(start..self.i)
+            .ok_or_else(|| "invalid UTF-8 token boundary".to_string())
+    }
+
+    /// Each escape contributes a character to the scratch string. With none
+    /// the entire token is still a slice of the input, even for an empty IRI.
+    fn finish_token(&self, start: usize, mut decoded: String) -> Result<Cow<'a, str>, String> {
+        let tail = self.token_span(start)?;
+        if decoded.is_empty() {
+            Ok(Cow::Borrowed(tail))
+        } else {
+            decoded.push_str(tail);
+            Ok(Cow::Owned(decoded))
+        }
+    }
+
     fn read_iriref(&mut self) -> Result<String, String> {
+        let iri = self.iriref_token()?;
+        self.resolved(&iri)
+    }
+
+    fn iriref_token(&mut self) -> Result<Cow<'a, str>, String> {
         if !self.eat(b'<') {
             return Err(format!("expected IRI at byte {}", self.i));
         }
+        let mut start = self.i;
         let mut iri = String::new();
         loop {
+            self.i += iriref_span(&self.s[self.i..]);
             let Some(c) = self.peek() else { return Err("unterminated IRI".into()) };
             match c {
                 b'>' => {
+                    let value = self.finish_token(start, iri)?;
                     self.i += 1;
-                    break;
+                    return Ok(value);
                 }
                 b'\\' => {
                     // only \uXXXX / \UXXXXXXXX are legal inside an IRIREF —
                     // and the DECODED character is held to the same charset.
+                    iri.push_str(self.token_span(start)?);
                     self.i += 1;
                     let ch = self.read_unicode_escape()?;
-                    if (ch as u32) <= 0x20 || matches!(ch, '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`') {
+                    if forbidden_iri_char(ch) {
                         return Err(format!("escaped character {ch:?} is not allowed in an IRI"));
                     }
                     iri.push(ch);
+                    start = self.i;
                 }
-                // IRIREF excludes control chars, space and <>"{}|^`
-                0x00..=0x20 | b'<' | b'"' | b'{' | b'}' | b'|' | b'^' | b'`' => {
-                    return Err(format!("illegal character 0x{c:02x} in IRI"));
-                }
-                _ => {
-                    let len = utf8_len(c);
-                    iri.push_str(
-                        std::str::from_utf8(&self.s[self.i..self.i + len])
-                            .map_err(|e| e.to_string())?,
-                    );
-                    self.i += len;
-                }
+                _ => return Err(format!("illegal character 0x{c:02x} in IRI")),
             }
         }
-        // `iri` is a scratch copy of the token; what is kept is its resolved form
-        self.resolved(&iri)
     }
 
     /// `\uXXXX` or `\UXXXXXXXX` with the backslash already consumed.
@@ -1255,28 +1400,25 @@ impl<'a> Parser<'a> {
         char::from_u32(cp).ok_or_else(|| format!("invalid code point U+{cp:X}"))
     }
 
-    fn read_pname_prefix(&mut self) -> Result<String, String> {
+    fn read_pname_prefix(&mut self) -> Result<&'a str, String> {
         // read up to ':' (dots are legal inside a prefix name: `e.g:`)
         let start = self.i;
         while self.i < self.s.len() && self.s[self.i] != b':' && !is_ws_byte(self.s[self.i]) {
             self.i += 1;
         }
-        // Unreachable on valid UTF-8 now that the scan only stops on ASCII bytes
-        // (always char boundaries), but the parser must REPORT, never panic.
-        let end = self.i;
         if self.peek() != Some(b':') {
             return Err(format!("expected ':' after prefix name at byte {}", self.i));
         }
+        let pfx = self.token_span(start)?;
         self.i += 1;
-        let pfx = std::str::from_utf8(&self.s[start..end]).map_err(|e| e.to_string())?;
-        self.new_string(&[pfx])
+        // A borrowed prefix costs the same parse allowance as an owned one.
+        self.charge(pfx.len())?;
+        Ok(pfx)
     }
 
-    /// A prefixed name (or, under `@keywords`, a bare word), expanded: the IRI it names,
-    /// charged before the expansion is allocated. The token itself is read into a scratch
-    /// buffer no larger than it.
-    fn read_prefixed_name(&mut self) -> Result<String, String> {
+    fn pname_token(&mut self) -> Result<Cow<'a, str>, String> {
         let start = self.i;
+        let mut span = start;
         let mut tok = String::new();
         while self.i < self.s.len() {
             let c = self.s[self.i];
@@ -1287,6 +1429,7 @@ impl<'a> Parser<'a> {
             }
             if c == b'\\' {
                 // PN_LOCAL_ESC: the escaped punctuation char, literally.
+                tok.push_str(self.token_span(span)?);
                 self.i += 1;
                 let Some(e) = self.peek() else { return Err("truncated pname escape".into()) };
                 if !br"_~.-!$&'()*+,;=/?#@%".contains(&e) {
@@ -1294,8 +1437,11 @@ impl<'a> Parser<'a> {
                 }
                 tok.push(e as char);
                 self.i += 1;
+                span = self.i;
                 continue;
             }
+            // A colon cannot be escaped in PN_LOCAL_ESC.
+            let after_colon = self.strict && self.i > start && self.s[self.i - 1] == b':';
             if c == b'.' {
                 // a dot is part of the name only when followed by another
                 // name character (`:a.b` yes; `:a. ` no — statement dot).
@@ -1307,10 +1453,9 @@ impl<'a> Parser<'a> {
                 if !cont {
                     break;
                 }
-                if self.strict && tok.ends_with(':') {
+                if after_colon {
                     return Err("local name cannot start with '.'".into());
                 }
-                tok.push('.');
                 self.i += 1;
                 continue;
             }
@@ -1324,7 +1469,7 @@ impl<'a> Parser<'a> {
                     if !ok {
                         return Err("bad %-sequence in prefixed name".into());
                     }
-                } else if c == b'-' && tok.ends_with(':') {
+                } else if c == b'-' && after_colon {
                     return Err("local name cannot start with '-'".into());
                 } else if c.is_ascii()
                     && !c.is_ascii_alphanumeric()
@@ -1333,50 +1478,59 @@ impl<'a> Parser<'a> {
                     return Err(format!("character '{}' must be escaped in a local name", c as char));
                 }
             }
-            let len = utf8_len(c);
-            tok.push_str(std::str::from_utf8(&self.s[self.i..self.i + len]).map_err(|e| e.to_string())?);
-            self.i += len;
+            self.i += 1;
         }
-        let tok = tok.as_str();
-        let Some((pfx, local)) = tok.split_once(':') else {
-            // a BARE word: legal only under `@keywords` (cwm) — it reads as
-            // `:word` in the default prefix unless declared a keyword.
-            if self.keywords.as_ref().is_some_and(|kws| !tok.is_empty() && !kws.contains(tok)) {
-                return self.expand("", tok);
+        self.finish_token(span, tok)
+    }
+
+    fn namespace(&self, prefix: &str) -> Option<&str> {
+        match &self.first_prefix {
+            Some((name, ns)) if *name == prefix => Some(ns),
+            _ => self.prefixes.get(prefix).map(String::as_str),
+        }
+    }
+
+    /// Expand a prefixed name or a bare word under `@keywords`. Only the
+    /// expanded IRI is kept, and is charged before allocation.
+    fn read_prefixed_name(&mut self) -> Result<String, String> {
+        let start = self.i;
+        let token = self.pname_token()?;
+        let tok = token.as_ref();
+        // A prefix ends at the first ASCII colon, always a UTF-8 boundary.
+        let (pfx, local) = match tok.bytes().position(|b| b == b':') {
+            Some(i) => (&tok[..i], &tok[i + 1..]),
+            None if self
+                .keywords
+                .as_ref()
+                .is_some_and(|kws| !tok.is_empty() && !kws.contains(tok)) =>
+            {
+                ("", tok)
             }
-            return Err(format!("bad token '{tok}' at {start}"));
+            None => return Err(format!("bad token '{tok}' at {start}")),
         };
-        if !self.prefixes.contains_key(pfx) {
+        let Some(mut ns) = self.namespace(pfx) else {
             if self.strict {
                 return Err(format!("unknown prefix '{pfx}:'"));
             }
-            // cwm's reference outputs use the well-known SWAP/RDF prefixes
-            // without declaring them — resolve those like cwm does.
+            // cwm resolves the well-known SWAP/RDF prefixes without declaration.
             if let Some(ns) = well_known_prefix(pfx) {
                 return self.new_string(&[ns, local]);
             }
             if !pfx.is_empty() {
                 return Err(format!("unknown prefix '{pfx}:'"));
             }
-        }
-        self.expand(pfx, local)
-    }
-
-    /// `local` in the namespace of the prefix `pfx`, charged before it is allocated. An
-    /// undeclared default prefix reads as `@prefix : <#>.` (cwm/EYE: document-local names).
-    fn expand(&mut self, pfx: &str, local: &str) -> Result<String, String> {
-        let Some(n) = self.prefixes.get(pfx).map(String::len) else {
+            // An undeclared default prefix reads as @prefix : <#>.
             let ns = self.resolved("#")?;
             let out = self.new_string(&[&ns, local]);
             self.release(ns.len());
             return out;
         };
-        self.charge(n.saturating_add(local.len()))?;
-        let ns = &self.prefixes[pfx];
-        let mut out = String::with_capacity(n + local.len());
-        out.push_str(ns);
-        out.push_str(local);
-        Ok(out)
+        // Only a charged parse needs to reborrow the namespace after mutating the parser.
+        if self.left.is_some() {
+            self.charge(ns.len().saturating_add(local.len()))?;
+            ns = self.namespace(pfx).expect("declared prefix");
+        }
+        Ok(expand_name(ns, local))
     }
 
     /// Skip a name.
@@ -1745,6 +1899,43 @@ fn has_scheme(iri: &str) -> bool {
     })
 }
 
+/// In N3, rdf:nil denotes the empty list even when written as an IRI.
+fn iri_or_nil(iri: String) -> Term {
+    if iri == RDF_NIL {
+        Term::List(Vec::new())
+    } else {
+        Term::Iri(iri)
+    }
+}
+
+fn expand_name(ns: &str, local: &str) -> String {
+    let mut out = String::with_capacity(ns.len().saturating_add(local.len()));
+    out.push_str(ns);
+    out.push_str(local);
+    out
+}
+
+const fn forbidden_iri_char(ch: char) -> bool {
+    ch <= ' ' || matches!(ch, '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`')
+}
+
+/// Bytes before the next IRIREF terminator, escape or forbidden character.
+fn iriref_span(bytes: &[u8]) -> usize {
+    const STOP: [bool; 256] = {
+        let mut table = [false; 256];
+        let mut i = 0;
+        while i < table.len() {
+            table[i] = i as u8 == b'\\' || forbidden_iri_char(i as u8 as char);
+            i += 1;
+        }
+        table
+    };
+    bytes
+        .iter()
+        .position(|&c| STOP[c as usize])
+        .unwrap_or(bytes.len())
+}
+
 /// Byte-level whitespace test for the byte-wise lexer — ONLY ASCII bytes count.
 /// In valid UTF-8 the byte values 0x85 / 0xA0 occur exclusively as CONTINUATION
 /// bytes of a multibyte character, yet read as U+0085 NEL / U+00A0 NBSP through
@@ -1754,7 +1945,7 @@ fn has_scheme(iri: &str) -> bool {
 /// not token whitespace in Turtle/N3 anyway, so restricting to ASCII both fixes
 /// the split and matches the spec.
 fn is_ws_byte(b: u8) -> bool {
-    b.is_ascii() && (b as char).is_whitespace()
+    matches!(b, b' ' | b'\t'..=b'\r')
 }
 
 fn utf8_len(b: u8) -> usize {
@@ -2022,6 +2213,292 @@ pub(super) mod parse_surface_tests {
 
     fn iri(s: &str) -> Term {
         Term::Iri(s.into())
+    }
+
+    fn charged_parser(src: &str) -> Parser<'_> {
+        let mut p = Parser::new(src);
+        p.left = Some(usize::MAX);
+        p.allowance = usize::MAX;
+        p
+    }
+
+    #[test]
+    fn plain_iris_match_charged_terms_and_decline_without_consuming_input() {
+        for (src, direct) in [
+            ("<αβ>!<p> ^ <q> .", true),
+            ("<>^^<type> .", true),
+            ("<http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> .", true),
+            (": \t# comment\n.", true),
+            (":abc_-:3 ! :p .", true),
+            (":12345678901234 .", true),
+            (":123456789012345 .", false),
+            (":12345678901234é .", false),
+            ("x2:key\r\n.", true),
+            ("true:value .", true),
+            ("true .", false),
+            ("_:label .", false),
+            (":a.b .", false),
+            (":last.", false),
+            (":é .", false),
+            (r":a\!b .", false),
+            ("other:term .", false),
+            ("<< ?s ?p ?o >> .", false),
+            (r"<a\u0042é\U0001F600> .", false),
+            (r"<a\u003e> .", false),
+            ("<unterminated", false),
+            ("<a b> .", false),
+            (r"<a\u005cb> .", false),
+        ] {
+            let mut fast = Parser::new(src);
+            let mut general = charged_parser(src);
+            for p in [&mut fast, &mut general] {
+                p.first_prefix = Some(("", "urn:".into()));
+                p.prefixes.insert("x2", "urn:two:".into());
+                p.prefixes.insert("true", "urn:bool:".into());
+            }
+            let (mut rows, mut expected) = (vec![], vec![]);
+            assert_eq!(fast.term(&mut rows), general.term(&mut expected), "{src}");
+            assert_eq!((fast.i, rows), (general.i, expected), "{src}");
+            assert_eq!(fast.plain_terms, usize::from(direct), "{src}");
+            assert_eq!(general.plain_terms, 0);
+        }
+        // Both parsers use the same IRIREF scanner. Check its forbidden bytes
+        // independently, including the corresponding Unicode escapes.
+        for b in (0..=b' ').chain(*b"<\"{}|^`") {
+            for src in [format!("<a{}b>", b as char), format!("<a\\u{b:04x}b>")] {
+                let mut p = Parser::new(&src);
+                assert!(p.term(&mut vec![]).is_err(), "{src:?}");
+                assert_eq!(p.plain_terms, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn plain_iris_leave_long_prefixed_names_to_the_lexer() {
+        let long = "abcdef0123456789".repeat(8);
+        for (prefix, local) in [("key", long.as_str()), (long.as_str(), "value")] {
+            for suffix in [".", " .", ".more .", ", 'other' ."] {
+                let src = format!(
+                    "@prefix : <urn:> . @prefix {prefix}: <urn:key:> . :s :p {prefix}:{local}{suffix}"
+                );
+                let mut fast = Parser::new(&src);
+                let expected = charged_parser(&src).document().unwrap();
+                assert_eq!(fast.document().unwrap(), expected, "{src}");
+                assert_eq!(fast.plain_statements, 0, "{src}");
+                // Only the short subject and predicate take the term shortcut.
+                assert_eq!(fast.plain_terms, 2, "{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn plain_iris_observe_declarations_scopes_and_dialect() {
+        for (src, strict, direct) in [
+            (
+                "@prefix : <x> . :s :p :o . @prefix : <y> . :s :p :o .",
+                false,
+                2,
+            ),
+            (
+                "<s><-p><o>. <x> <p> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> .",
+                false,
+                2,
+            ),
+            ("<s> <=> <o> .", false, 0),
+            ("<s> <- <p> <o> .", false, 0),
+            ("<s> <p> <o>!<q> .", false, 0),
+            ("<s> <p> <o>, <b> ; <q> <c> .", false, 0),
+            ("<s> <p> # comment\n <o> .", false, 0),
+            ("<s> <p> <o>", false, 0),
+            ("@base <http://ex/> . <s> <p> <o> .", false, 0),
+            ("@forAll <s> . <s> <p> <o> .", false, 0),
+            ("@forSome <o> . <s> <p> <o> .", false, 0),
+            ("{ <s> <p> <o> } => { <x> <y> <z> } .", false, 0),
+            ("@prefix : <x> . :s :p :-bad .", true, 0),
+        ] {
+            let mut fast = Parser::new(src);
+            let mut general = charged_parser(src);
+            fast.strict = strict;
+            general.strict = strict;
+            assert_eq!(fast.document(), general.document(), "{src}");
+            assert_eq!(fast.plain_statements, direct, "{src}");
+            assert_eq!(general.plain_statements, 0);
+        }
+    }
+
+    #[test]
+    fn terms_stop_at_the_next_token_and_only_n3_continues_paths() {
+        let one = Term::Blank("__path1".into());
+        let two = Term::Blank("__path2".into());
+        for gap in [" ", "\t# ignored ! ^\r\n", "\u{b}\u{c}", " # é\n # .\n"] {
+            for strict in [false, true] {
+                for suffix in ["", "! <p> ^ <q>", "^^ <dt>"] {
+                    let src = format!("<s>{gap}{}{gap};", suffix.replace(' ', gap));
+                    let mut p = Parser::new(&src);
+                    p.strict = strict;
+                    let mut rows = Vec::new();
+                    let term = p.term(&mut rows).unwrap();
+                    if !strict && suffix.starts_with('!') {
+                        assert_eq!(term, two);
+                        assert_eq!(
+                            rows,
+                            [
+                                [iri("s"), iri("p"), one.clone()],
+                                [two.clone(), iri("q"), one.clone()],
+                            ]
+                        );
+                    } else {
+                        assert_eq!(term, iri("s"));
+                        assert!(rows.is_empty());
+                    }
+                    let next = if strict && !suffix.is_empty() {
+                        suffix.as_bytes()[0]
+                    } else {
+                        b';'
+                    };
+                    assert_eq!(p.peek(), Some(next), "{src:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn token_probes_leave_separators_to_the_enclosing_production() {
+        let mut p = Parser::new(" # comment\n@prefix");
+        assert!(!p.starts_with("@prefix"));
+        assert!(!p.starts_with_ci("BASE"));
+        assert!(!p.keyword("is"));
+        assert!(!p.eat(b'@'));
+        assert_eq!(p.i, 0);
+        p.ws();
+        assert!(p.starts_with("@prefix"));
+
+        let turtle = |s: &str| parse_turtle_with_base(s, "").map(|p| p.facts);
+        for src in [
+            "@base <urn:base> . @prefix e: <urn:> . e:s e:p e:o , e:r ; ; a e:t ; .",
+            "PrEfIx e: <urn:> _ :s e:p e:o .",
+            r"@prefix ÅѠ: <urn:é/> . ÅѠ:β\.🙂 ÅѠ:p <é\u00E9Ѡ> .",
+            "[ <p> <o> ] <q> ( <a> <b> ) .",
+            "@forAll <x> , <y> . <x> is <p> of <y> .",
+            "@keywords a , is , of . [ id <s> <p> <o> ] @is <q> @of <t> .",
+        ] {
+            let spaced = src.replace(' ', " # separator\n");
+            assert_eq!(parse(&spaced).unwrap().facts, parse(src).unwrap().facts);
+            assert_eq!(turtle(&spaced), turtle(src));
+        }
+    }
+
+    #[test]
+    fn unescaped_iri_tokens_borrow_the_source_and_match_decoded_tokens() {
+        // The delimiter after each spelling belongs to the enclosing production.
+        for (plain, escaped, expected) in [
+            ("<é/Ѡ🙂>", r"<\u00E9/Ѡ\U0001F642>", "é/Ѡ🙂"),
+            ("<aβb>", r"<\u0061β\u0062>", "aβb"),
+            ("é:Ѡ.x-y", r"é:Ѡ\.x\-y", "é:Ѡ.x-y"),
+            ("e:_%23", r"e:\_%23", "e:_%23"),
+        ] {
+            for strict in [false, true] {
+                for (spelling, borrowed) in [(plain, true), (escaped, false)] {
+                    let text = format!("{spelling};");
+                    let mut p = Parser::new(&text);
+                    p.strict = strict;
+                    let token = if spelling.starts_with('<') {
+                        p.iriref_token()
+                    } else {
+                        p.pname_token()
+                    }
+                    .unwrap();
+                    assert_eq!(token, expected);
+                    assert_eq!(matches!(token, Cow::Borrowed(_)), borrowed, "{text}");
+                    assert_eq!(p.peek(), Some(b';'));
+                }
+            }
+        }
+        assert!(matches!(
+            Parser::new("<>").iriref_token(),
+            Ok(Cow::Borrowed(""))
+        ));
+    }
+
+    #[test]
+    fn inline_namespace_matches_the_map_through_redeclarations() {
+        // Declare an unused prefix first to force all the tested names
+        // through the map. Equal offsets make diagnostics comparable too.
+        let extra = "@prefix unused: <urn:other:> . ";
+        for (name, body) in [
+            (
+                "",
+                r#":s :p :o, :a:b . @prefix : <new/> . :s :p "x"^^:dt ."#,
+            ),
+            (
+                "é",
+                r"é:s é:p é:a\#b . @prefix éx: <urn:q:> . éx:s é:p é:x:y .",
+            ),
+            (
+                "e.g",
+                "e.g:s e.g:p e.g:o . @prefix e.g: <#> . e.g:s a e.g:v .",
+            ),
+            ("a", "a:s a a:o . @prefix ab: <urn:q:> . ab:s a:p ab:x ."),
+            (
+                "p",
+                "@prefix q: <urn:q:> . q:x p:y q:z . PREFIX p: <urn:new:> p:s q:p p:o .",
+            ),
+            (
+                "p",
+                "{ @prefix p: <urn:inner:> . p:x p:y p:z } => { p:s p:p p:o } .",
+            ),
+            (
+                "rdf",
+                "rdf:s rdf:type rdf:nil . @prefix rdf: <urn:next:> . rdf:s a rdf:o .",
+            ),
+            ("", "@keywords a, is . s a o ."),
+            ("e", "@forAll e:s . { e:s e:p e:o } => { e:s e:q e:o } ."),
+            ("e", "e:s e:p missing:o ."),
+            ("e", "e:s e:p bad ."),
+        ] {
+            let doc = format!("@prefix {name}: <urn:first:> . {body}");
+            let direct = format!("{}{doc}", " ".repeat(extra.len()));
+            let mapped = format!("{extra}{doc}");
+            for (strict, limit) in [(false, None), (true, None), (false, Some(usize::MAX))] {
+                let run = |src: &str, in_map| {
+                    let mut p = Parser::new(src);
+                    p.strict = strict;
+                    p.left = limit;
+                    p.allowance = limit.unwrap_or(0);
+                    let result = p.document();
+                    let entry = p.prefixes.get_key_value(name);
+                    assert_eq!(entry.is_some(), in_map, "{src}");
+                    if let Some((key, _)) = entry {
+                        assert!(src.as_bytes().as_ptr_range().contains(&key.as_ptr()));
+                    }
+                    result
+                };
+                assert_eq!(run(&direct, false), run(&mapped, true), "{doc}");
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_expansion_charges_decoded_terms_and_keeps_escaped_delimiters() {
+        let prefix = "@prefix e: <urn:> . ";
+        let expected = [[iri("urn:é"), iri("urn:p"), iri("urn:a#Ѡ;b")]];
+        let fits = std::mem::size_of::<(String, String)>()
+            + "e".len()
+            + "urn:".len()
+            + expected[0]
+                .iter()
+                .map(super::super::bounded::term_bytes)
+                .sum::<usize>();
+        for body in [r"e:é e:p e:a\#Ѡ\;b .", r"<urn:\u00e9> e:p <urn:a#Ѡ;b> ."] {
+            let src = format!("{prefix}{body}");
+            assert_eq!(parse_turtle_with_base(&src, "").unwrap().facts, expected);
+            let charged = |n| parse_charged_checked(&src, "", std::iter::empty(), Some(n));
+            let Ok(doc) = charged(fits) else {
+                panic!("{src} should fit")
+            };
+            assert_eq!(doc.facts, expected);
+            assert!(matches!(charged(fits - 1), Err(ParseFailure::Resource(_))));
+        }
     }
 
     #[test]

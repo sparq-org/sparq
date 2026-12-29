@@ -20,6 +20,7 @@ fn main() -> Result<(), Error> {
         )?,
     ];
     let request = QueryRequest {
+        profile: sparq_zkrdf::Profile::Ask,
         query: "ASK WHERE {
             ?person <urn:worksFor> <urn:company> .
             ?person <urn:age> ?age .

@@ -390,6 +390,7 @@ fn reason_kind(reason: &UnknownReason) -> String {
         UnknownReason::ConclusionAnonymousIndividual(_) => {
             "conclusion anonymous individual (non-rollable existential shape)"
         }
+        UnknownReason::ImportsNotLoaded => "unloaded owl:imports",
         // `UnknownReason` is #[non_exhaustive]; a future variant is still an abstention.
         _ => "other typed abstention",
     };
@@ -1298,7 +1299,7 @@ mod tests {
     <test:identifier rdf:datatype="http://www.w3.org/2001/XMLSchema#string">case-out-of-fragment</test:identifier>
     <test:status rdf:resource="http://www.w3.org/2007/OWL/testOntology#Approved"/>
     <test:semantics rdf:resource="http://www.w3.org/2007/OWL/testOntology#DIRECT"/>
-    <test:rdfXmlPremiseOntology rdf:datatype="http://www.w3.org/2001/XMLSchema#string">&lt;rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:owl="http://www.w3.org/2002/07/owl#" xml:base="http://example.org/"&gt;&lt;owl:Ontology/&gt;&lt;rdf:Description rdf:about="a"&gt;&lt;owl:sameAs rdf:resource="b"/&gt;&lt;/rdf:Description&gt;&lt;/rdf:RDF&gt;</test:rdfXmlPremiseOntology>
+    <test:rdfXmlPremiseOntology rdf:datatype="http://www.w3.org/2001/XMLSchema#string">&lt;rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:owl="http://www.w3.org/2002/07/owl#" xml:base="http://example.org/"&gt;&lt;owl:Ontology/&gt;&lt;rdf:Description rdf:about="a"&gt;&lt;p xmlns="http://example.org/" rdf:resource="b"/&gt;&lt;/rdf:Description&gt;&lt;/rdf:RDF&gt;</test:rdfXmlPremiseOntology>
   </test:TestCase>
   <test:TestCase rdf:about="http://ex/case-inconsistent">
     <rdf:type rdf:resource="http://www.w3.org/2007/OWL/testOntology#InconsistencyTest"/>
@@ -1325,7 +1326,7 @@ mod tests {
     #[test]
     fn mini_export_end_to_end() {
         let report = run_direct_arm(MINI_EXPORT).expect("mini export parses");
-        // Reasoning lane: the in-fragment consistent case passes; the owl:sameAs case
+        // Reasoning lane: the in-fragment consistent case passes; the undeclared-property case
         // abstains (L1 refuses — fail-closed, NOT a pass); the ¬A ≡ A case is
         // inconsistent via the real ALCH tableau.
         assert_eq!(report.reasoning_cases, 3);
@@ -1383,7 +1384,7 @@ mod tests {
     /// Direct unit test of `run_render_roundtrip_arm` over the same mini export the
     /// Direct-arm end-to-end test uses: 4 documents (three premises + one input); the
     /// three in-fragment documents round-trip through the REAL
-    /// `extract → render_to_triples → extract` pipeline; the `owl:sameAs` premise is
+    /// `extract → render_to_triples → extract` pipeline; the undeclared-property premise is
     /// refused by L1 — and a refusal is NEVER counted as a round-trip.
     #[test]
     fn render_roundtrip_arm_mini_export() {
@@ -1426,7 +1427,7 @@ mod tests {
             "&lt;rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
              xmlns:owl=\"http://www.w3.org/2002/07/owl#\" xml:base=\"http://example.org/\"&gt;\
              &lt;owl:Ontology/&gt;&lt;rdf:Description rdf:about=\"a\"&gt;\
-             &lt;owl:sameAs rdf:resource=\"b\"/&gt;&lt;/rdf:Description&gt;&lt;/rdf:RDF&gt;",
+             &lt;p xmlns=\"http://example.org/\" rdf:resource=\"b\"/&gt;&lt;/rdf:Description&gt;&lt;/rdf:RDF&gt;",
             "not xml at all",
         );
         let report = run_render_roundtrip_arm(&export).expect("mini export parses");

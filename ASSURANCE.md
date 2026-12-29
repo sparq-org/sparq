@@ -18,7 +18,7 @@ on `main` ([`docs/branch-protection.md`](docs/branch-protection.md)): `clippy -D
 nextest + doctests on the core crates, and the W3C SPARQL conformance ratchet. The heavy
 suites — the full workspace build + tests, every conformance / coverage / unsafe-count
 ratchet, the opt-in feature matrix, fuzzing and formal verification — run **nightly and on
-demand** against `main`; supply-chain also runs on every push to `main`. (**CodeQL is
+demand** against `main`; supply-chain also runs after merges to `main`. (**CodeQL is
 disabled** since 2026-07-18; see §11.) So:
 
 1. Open any merged PR and look at its **checks list** — green `ci-fast` means the fast core
@@ -201,17 +201,20 @@ and fuzzing are complemented by [Kani](https://model-checking.github.io/kani/) b
 checking: for *every* byte buffer up to a small bound, the format validators return cleanly and
 never panic or read out of bounds, plus pure id-encoding invariants. The harnesses live behind
 `#[cfg(kani)]` in [`crates/sparq-core/src/dict.rs`](crates/sparq-core/src/dict.rs) and
-[`crates/sparq-vectors/src/store.rs`](crates/sparq-vectors/src/store.rs); they deliberately
-target the mmap-*free* seam that the real mmap path delegates to.
+[`crates/sparq-vectors/src/store.rs`](crates/sparq-vectors/src/store.rs) (its header-block
+parsers in `spqv_provenance.rs` and `fingerprint.rs`); they deliberately
+target the mmap-*free* seam that the real mmap path delegates to. The proofs leave
+out error formatting and replace the standard library's UTF-8 check and the two vector-file
+header-block parsers with stubs that return any verdict; each of those parsers has its own proof.
 
 - **See it run:** [`kani.yml`](.github/workflows/kani.yml), nightly + on demand. Locally:
-  `cargo kani -p <crate> --harness <name>`.
+  `cargo kani -p <crate> <features> --harness <name>`, with each suite's `features` from
+  [`ci/formal-verification.toml`](ci/formal-verification.toml).
 - **Green means:** every harness verified exhaustively **within its bound** — the "no input in
   the bounded domain was missed" guarantee a fuzz corpus cannot give.
 - **Limits (important):** these are **bounded** proofs over small buffers, informational
-  (nightly, not a PR gate), and Kani cannot model mmap/file-I/O/FFI. At the time of writing the
-  two slowest harnesses exceed the lane's time budget and are honestly reported as TIMEOUT
-  (bead `sq-og8u8`). Kani complements, never replaces, the fuzz/oracle/ASan coverage.
+  (nightly, not a PR gate), and Kani cannot model mmap/file-I/O/FFI. Kani complements,
+  never replaces, the fuzz/oracle/ASan coverage.
 
 ## 7. Test-quality ratchets: coverage floors + mutation ceilings
 
@@ -243,8 +246,10 @@ in *both* states. The ON side: [`feature-matrix.yml`](.github/workflows/feature-
 builds + tests + clippy-gates each opt-in feature set (assembled from
 [`.github/feature-matrix.d/`](.github/feature-matrix.d/)), plus a
 `--no-default-features` server leg. The OFF side:
-[`vectorized-feature-off.yml`](.github/workflows/vectorized-feature-off.yml) asserts the
-default build is genuinely feature-free — down to a **byte-identical** wasm artifact check.
+[`vectorized-feature-off.yml`](.github/workflows/vectorized-feature-off.yml) asserts that no
+`vectorized` code is in the default build: the resolved features, a cfg audit, and a **poisoned
+build** in which every file of that feature is a compile error and the wasm bundles must still
+compile.
 
 - **See it run:** the per-leg `opt-in <name>` check-runs on any PR touching those crates.
 - **Green means:** every feature builds, tests and lints in both states; the core stayed lean.
@@ -374,7 +379,7 @@ and the public **OpenSSF Scorecard** ([`scorecard.yml`](.github/workflows/scorec
 | Coverage floors hold | `bash scripts/coverage.sh` then `python3 scripts/coverage-gate.py --check-robust` |
 | No overclaiming docs | `bash scripts/check-privacy-claims.sh` |
 | Parsers survive hostile input | `cargo +nightly fuzz run parse_rdf_str` (from `fuzz/`) |
-| Bounded proofs | `cargo kani -p sparq-vectors --harness open_from_bytes_never_panics` |
+| Bounded proofs | `cargo kani -p sparq-vectors -Z stubbing --harness open_from_bytes_never_panics` |
 | Product journeys | `npx playwright test` (from `gui/e2e-playwright/`) |
 
 Questions this page doesn't answer are welcome as issues; security concerns go through

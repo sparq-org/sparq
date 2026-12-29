@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 // ---- Algebra dispatch ---------------------------------------------------------
 
@@ -24,7 +25,7 @@ fn eval_modifiers(
     let _query_now = query_now::scope();
     match p {
         GraphPattern::Project { inner, variables } => {
-            let b = eval_modified(graph, local, inner)?;
+            let b = eval_project_input(graph, local, inner, variables)?;
             Ok(project_bindings(b, variables))
         }
         GraphPattern::Distinct { inner } => {
@@ -117,6 +118,10 @@ fn eval_modifiers(
                     }
                 }
             }
+            #[cfg(not(any(target_arch = "wasm32", feature = "vectorized")))]
+            if let Some(b) = id_groups::try_group_scan(graph, local, inner, variables, aggregates)? {
+                return Ok(b);
+            }
             let b = eval_graph_pattern(graph, local, inner)?;
             group_aggregate(graph, local, b, variables, aggregates)
         }
@@ -173,6 +178,10 @@ pub(super) fn try_topk_orderby(
             // which case the existing materialize-then-select path below runs
             // unchanged.
             if let Some(b) = try_topk_orderby_indexed(graph, local, ord_inner, expression, row_budget)? {
+                return Ok(Some(b));
+            }
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            if let Some(b) = try_string_scan(graph, local, ord_inner, expression, row_budget)? {
                 return Ok(Some(b));
             }
             let mut b = eval_modified(graph, local, ord_inner)?;
@@ -688,10 +697,6 @@ pub(super) fn try_distinct_pushdown(
     // instead of per-branch removes the second full anchor scan+sort. Keyed by the anchor's
     // prepared id-pattern + join position, which fully determines the set.
     let mut anchor_cache: AnchorCache = FxHashMap::default();
-    // (sq-jnb1e) Opt-in predicate-incidence cache: shared across branches so the two
-    // q09 semijoins (subject- and object-join) each build their incidence set at most once.
-    #[cfg(feature = "cs-anchor-incidence")]
-    let mut incidence_cache: IncidenceCache = FxHashMap::default();
 
     for branch in &branches {
         match branch_distinct_values(
@@ -700,8 +705,6 @@ pub(super) fn try_distinct_pushdown(
             pvar,
             &seen,
             &mut anchor_cache,
-            #[cfg(feature = "cs-anchor-incidence")]
-            &mut incidence_cache,
         )? {
             Some((new_ids, scanned)) => {
                 total_scanned = total_scanned.saturating_add(scanned);
@@ -787,12 +790,12 @@ pub(super) fn collect_var_ids_sorted(graph: &Graph, id_pat: &IdPattern, target_p
         let mut out: Vec<Id> = Vec::new();
         let mut i = 0usize;
         while i < rows.len() {
-            if budget::exhausted(out.len()) {
+            if distinct_scan_exhausted(out.len()) {
                 return None;
             }
             let v = rows[i][k];
             out.push(v);
-            i += rows[i..].partition_point(|r| r[k] <= v).max(1);
+            i += equal_run_len(&rows[i..], |r| r[k] <= v);
         }
         // `out` is strictly increasing by construction (each pushed value exceeds the
         // previous block's) — already sorted + deduped.
@@ -801,7 +804,7 @@ pub(super) fn collect_var_ids_sorted(graph: &Graph, id_pat: &IdPattern, target_p
     // Not sorted by `target_pos`: collect then sort+dedup.
     let mut out: Vec<Id> = Vec::with_capacity(rows.len());
     for (n, r) in rows.iter().enumerate() {
-        if n & 4095 == 0 && budget::exhausted(out.len()) {
+        if n & DISTINCT_POLL_MASK == 0 && budget::exhausted(out.len()) {
             return None;
         }
         out.push(r[k]);
@@ -814,7 +817,7 @@ pub(super) fn collect_var_ids_sorted(graph: &Graph, id_pat: &IdPattern, target_p
 /// (sq-7d3dj.30.10) Existence check for the loose semi-join: does the
 /// join-sorted `block` (join value at column `jk`) share ANY id with `anchor`? Drives from
 /// whichever side is shorter and early-exits on the first common id:
-/// * anchor ≥ block: gallop the block's DISTINCT join values, O(1) hash-probe each into
+/// * anchor ≥ block: gallop the block's DISTINCT join values, test each for membership in
 ///   the anchor (the original per-value probe — best when the block is short or hits fast);
 /// * anchor <  block: walk the (shorter) sorted anchor, binary-searching each member into
 ///   the block's join column over a monotonically shrinking window (`O(|anchor|·log|block|)`
@@ -823,7 +826,7 @@ pub(super) fn collect_var_ids_sorted(graph: &Graph, id_pat: &IdPattern, target_p
 /// Both strategies are exact and order-independent; the choice only affects work, never the
 /// boolean. `examined` (distinct values touched) feeds the diagnostic scan counter.
 pub(super) fn block_intersects_anchor(block: &[[Id; 3]], jk: usize, anchor: &AnchorSet) -> (bool, usize) {
-    // Cost model: the hash gallop touches ~`distinct(block)` values at O(1) each; the
+    // Cost model: the block scan touches ~`distinct(block)` values at O(1) each; the
     // anchor walk does `|anchor|` binary searches at O(log|block|) each. Prefer the anchor
     // walk only when it is strictly cheaper — i.e. when the anchor is small enough that
     // `|anchor|·log|block|` beats the block's distinct-value count (bounded by `block.len()`).
@@ -832,16 +835,16 @@ pub(super) fn block_intersects_anchor(block: &[[Id; 3]], jk: usize, anchor: &Anc
     let log_block = usize::BITS as usize - block_len.leading_zeros() as usize; // ~ceil(log2)
     let anchor_driven = block_len > 0 && anchor.sorted.len().saturating_mul(log_block.max(1)) < block_len;
     if !anchor_driven {
-        // Gallop the block's distinct join values; O(1) hash membership.
+        // Check membership once for each distinct join value in the block.
         let mut examined = 0usize;
         let mut bi = 0usize;
         while bi < block.len() {
             let jv = block[bi][jk];
             examined += 1;
-            if anchor.hash.contains(&jv) {
+            if anchor.contains(jv) {
                 return (true, examined);
             }
-            bi += block[bi..].partition_point(|r| r[jk] <= jv).max(1);
+            bi += equal_run_len(&block[bi..], |r| r[jk] <= jv);
         }
         (false, examined)
     } else {
@@ -878,22 +881,26 @@ pub(super) fn skipscan_distinct(graph: &Graph, id_pat: &IdPattern, target_pos: u
         return None;
     }
     let k = order.iter().position(|&c| c == target_pos)?;
-    let rows = scan.rows.as_ref();
+    skipscan_rows(&scan.rows, |r| r[k])
+}
+
+fn skipscan_rows(
+    rows: &[[Id; 3]],
+    mut key: impl FnMut(&[Id; 3]) -> Id,
+) -> Option<(Vec<Id>, usize)> {
     let mut out: Vec<Id> = Vec::new();
-    let mut scanned = 0usize;
     let mut i = 0usize;
     while i < rows.len() {
-        if budget::exhausted(out.len()) {
+        if distinct_scan_exhausted(out.len()) {
             return None;
         }
-        let v = rows[i][k];
+        let v = key(&rows[i]);
         out.push(v);
-        scanned += 1;
-        // Gallop to the end of this value's contiguous block (all rows[i..] have
-        // `col >= v`, so `col <= v` is exactly the v-block).
-        let block_len = rows[i..].partition_point(|r| r[k] <= v).max(1);
-        i += block_len;
+        // A projected value can span most of the index. Search the suffix
+        // directly to avoid probing a long run twice.
+        i += rows[i..].partition_point(|r| key(r) <= v).max(1);
     }
+    let scanned = out.len();
     Some((out, scanned))
 }
 
@@ -944,7 +951,6 @@ pub(super) fn branch_distinct_values(
     pvar: &Variable,
     seen: &FxHashSet<Id>,
     anchor_cache: &mut AnchorCache,
-    #[cfg(feature = "cs-anchor-incidence")] incidence_cache: &mut IncidenceCache,
 ) -> Result<Option<(Vec<Id>, usize)>, String> {
     if !is_conjunctive(branch) {
         return Ok(None);
@@ -983,8 +989,6 @@ pub(super) fn branch_distinct_values(
             pvar,
             seen,
             anchor_cache,
-            #[cfg(feature = "cs-anchor-incidence")]
-            incidence_cache,
         ),
         _ => Ok(None),
     }
@@ -1024,7 +1028,6 @@ pub(super) fn two_pattern_distinct(
     pvar: &Variable,
     seen: &FxHashSet<Id>,
     anchor_cache: &mut AnchorCache,
-    #[cfg(feature = "cs-anchor-incidence")] incidence_cache: &mut IncidenceCache,
 ) -> Result<Option<(Vec<Id>, usize)>, String> {
     let (idp0, pv0, uns0) = prepare_pattern(graph, &patterns[0])?;
     let (idp1, pv1, uns1) = prepare_pattern(graph, &patterns[1])?;
@@ -1039,8 +1042,6 @@ pub(super) fn two_pattern_distinct(
             *ppos,
             seen,
             anchor_cache,
-            #[cfg(feature = "cs-anchor-incidence")]
-            incidence_cache,
         ),
         ([], [ppos]) => probe_anchor_distinct(
             graph,
@@ -1049,8 +1050,6 @@ pub(super) fn two_pattern_distinct(
             *ppos,
             seen,
             anchor_cache,
-            #[cfg(feature = "cs-anchor-incidence")]
-            incidence_cache,
         ),
         _ => Ok(None),
     }
@@ -1059,12 +1058,12 @@ pub(super) fn two_pattern_distinct(
 /// Prepared-pattern triple `(id_pat, pos_vars, unsat)` passed by reference.
 pub(super) type PreparedRef<'a> = (&'a IdPattern, &'a [Option<Variable>; 3], bool);
 
-/// (sq-7d3dj.30.10) The anchor membership set, in BOTH forms needed by the
-/// per-predicate existence probe: a `hash` set for O(1) membership, and the same ids
-/// `sorted` ascending so a large block can be clipped to the anchor's id window and the
-/// smaller side can drive a galloping intersection.
+/// Exact membership for probing, with sorted IDs for clipping and intersection.
 pub(super) struct AnchorSet {
-    pub(super) hash: FxHashSet<Id>,
+    #[cfg(not(target_arch = "wasm32"))]
+    members: crate::semijoin::KeyFilter,
+    #[cfg(target_arch = "wasm32")]
+    members: FxHashSet<Id>,
     pub(super) sorted: Vec<Id>,
 }
 
@@ -1088,86 +1087,13 @@ pub(super) fn cached_anchor_ids(
         return Some(v.clone());
     }
     let sorted = collect_var_ids_sorted(graph, anchor_ip, anchor_jpos)?;
-    let hash: FxHashSet<Id> = sorted.iter().copied().collect();
-    let set = std::rc::Rc::new(AnchorSet { hash, sorted });
+    #[cfg(not(target_arch = "wasm32"))]
+    let members = crate::semijoin::KeyFilter::from_sorted(&sorted);
+    #[cfg(target_arch = "wasm32")]
+    let members = sorted.iter().copied().collect();
+    let set = std::rc::Rc::new(AnchorSet { members, sorted });
     cache.insert(key, set.clone());
     Some(set)
-}
-
-/// Anchor pattern and join position, probe join position and optional bound id.
-/// For a predicate projection the probe join position determines the remaining
-/// subject or object slot, so the last two fields distinguish both position and id.
-#[cfg(feature = "cs-anchor-incidence")]
-pub(super) type IncidenceCache =
-    FxHashMap<(IdPattern, usize, usize, Option<Id>), Option<FxHashSet<Id>>>;
-
-/// (sq-jnb1e) The set of predicates that relate ANY anchor member at the probe's
-/// canonical join position `probe_jpos` (0=subject or 2=object) — a characteristic-set-style
-/// incidence summary. Computed by ONE range-restricted scan over the anchor's id window: the
-/// first unbound column must be `probe_jpos`, so the matching triples in `[a_min, a_max]`
-/// form a contiguous range. Checking actual anchor membership within it gives exactly
-/// `{ predicate(t) : t matches probe_ip and t[probe_jpos] ∈ anchor }`.
-///
-/// SOUNDNESS. This set is EXACT on the base index: a predicate P is in it iff a matching triple
-/// uses P with an anchor member at `probe_jpos`, i.e. iff the (anchor ⋈ probe-on-P) branch is
-/// non-empty. So `P ∉ set` ⇒ that branch contributes no solution ⇒ P can be pruned WITHOUT
-/// scanning P's block, and `P ∈ set` still takes the exact per-block scan. Pruning only
-/// provably-empty checks makes the DISTINCT answer identical to the block-scan path.
-///
-/// Returns `None` (caller keeps the exact block scan for every P) when:
-/// * the graph carries a pending-update overlay — the derived set is built against the base
-///   index only, and incremental maintenance is out of scope, so we DECLINE conservatively
-///   rather than risk a stale prune;
-/// * `probe_jpos` is the predicate slot (1) — a predicate never joins to the anchor here;
-/// * no permutation sorted by `probe_jpos` is built (e.g. the compact wasm index);
-/// * the scan exceeds the query budget.
-#[cfg(feature = "cs-anchor-incidence")]
-pub(super) fn anchor_probe_incidence(
-    graph: &Graph,
-    anchor: &AnchorSet,
-    probe_jpos: usize,
-    probe_ip: &IdPattern,
-) -> Option<FxHashSet<Id>> {
-    // Conservative invalidation: a delta-overlay means the base-index incidence may be stale
-    // (an inserted triple could add a predicate; a deleted one could remove the last member
-    // relation). We do not maintain the set incrementally, so decline and let the exact scan
-    // (which reads the overlay-merged rows) answer every candidate.
-    if graph.store().has_overlay() {
-        return None;
-    }
-    if probe_jpos == 1 || anchor.sorted.is_empty() {
-        return None;
-    }
-    let (a_min, a_max) = (anchor.sorted[0], anchor.sorted[anchor.sorted.len() - 1]);
-    // Keep the probe's bound prefix. On compact indexes scan_sorted can fall back
-    // to a different order, so check the first unbound column before clipping.
-    let scan = graph.store().scan_sorted(probe_ip, probe_jpos);
-    let order = scan.perm.order();
-    let jk = order.iter().position(|&c| probe_ip[c].is_none())?;
-    if order[jk] != probe_jpos {
-        return None;
-    }
-    // Predicate lives at whichever column of this perm is canonical position 1.
-    let pk = order.iter().position(|&c| c == 1)?;
-    let rows = scan.rows.as_ref();
-    // Restrict to the anchor id window `[a_min, a_max]` with two binary searches: rows outside
-    // it can never carry an anchor member at the join column, so they cannot contribute a
-    // predicate to the incidence set.
-    let lo = rows.partition_point(|r| r[jk] < a_min);
-    let hi = rows.partition_point(|r| r[jk] <= a_max);
-    let window = &rows[lo..hi];
-    let mut inc: FxHashSet<Id> = FxHashSet::default();
-    for (n, r) in window.iter().enumerate() {
-        if n & 4095 == 0 && budget::exhausted(inc.len()) {
-            return None;
-        }
-        // Only rows whose join value is an ACTUAL anchor member contribute (the window can
-        // include non-member ids that merely fall inside `[a_min, a_max]`).
-        if anchor.hash.contains(&r[jk]) {
-            inc.insert(r[pk]);
-        }
-    }
-    Some(inc)
 }
 
 /// (sq-7d3dj.30.10) The "pattern-trick" strategy for the loose semi-join: iterate
@@ -1273,7 +1199,6 @@ pub(super) fn probe_anchor_distinct(
     ppos: usize,
     seen: &FxHashSet<Id>,
     anchor_cache: &mut AnchorCache,
-    #[cfg(feature = "cs-anchor-incidence")] incidence_cache: &mut IncidenceCache,
 ) -> Result<Option<(Vec<Id>, usize)>, String> {
     let (probe_ip, probe_pv, probe_uns) = probe;
     let (anchor_ip, anchor_pv, anchor_uns) = anchor;
@@ -1296,7 +1221,7 @@ pub(super) fn probe_anchor_distinct(
     if jpos == ppos {
         return Ok(None);
     }
-    // The anchor's join-variable membership set (hash + sorted), shared across the
+    // The anchor's join-variable membership set, shared across the
     // pushdown's UNION branches (SP2Bench q09's two branches share the same anchor).
     let a = match cached_anchor_ids(graph, anchor_ip, anchor_jpos, anchor_cache) {
         Some(s) => s,
@@ -1319,48 +1244,22 @@ pub(super) fn probe_anchor_distinct(
     if let Some((new, scanned)) = maybe_anchor_driven(graph, probe_ip, ppos, jpos, &a, seen)? {
         return Ok(Some((new, scanned)));
     }
-    // We need a permutation ordered `[..bound, P, J, ..]` so a `?p`-block is sorted by the
+    // We need a permutation ordered `[P, J, ..]` so a `?p`-block is sorted by the
     // join variable (bounding the per-block existence scan). `scan_sorted(ppos)` only
     // pins the FIRST unbound column, so choose the exact permutation ourselves.
     let third = 3 - ppos - jpos;
-    // With a constant, scan its range in predicate then join order. The runtime
-    // incidence toggle compares pruning against this same exact block scan.
-    let conditioned =
-        cfg!(feature = "cs-anchor-incidence") && ppos == 1 && probe_ip[third].is_some();
-    let (order, kp, jk) = if conditioned {
-        ([third, ppos, jpos], 1, 2)
-    } else {
-        ([ppos, jpos, third], 0, 1)
-    };
-    let want = perm_for_order(order).ok_or("no such permutation")?;
+    let want = perm_for_order([ppos, jpos, third]).ok_or("no such permutation")?;
     let scan = match graph.store().scan_perm(probe_ip, want) {
         Some(s) => s,
         // Permutation not built (e.g. the compact wasm index) or the pattern's bound
         // positions are not a prefix in it → decline (fall back to the full path).
         None => return Ok(None),
     };
-    // `scan_perm` guarantees the bound prefix; P and J follow it in that order.
+    // `scan_perm` guarantees that order.
+    let (kp, jk) = (0, 1);
     debug_assert_eq!(scan.perm.order()[kp], ppos);
     debug_assert_eq!(scan.perm.order()[jk], jpos);
     let rows = scan.rows.as_ref();
-    // (sq-jnb1e, sq-3m7qw) OPT-IN predicate incidence, conditioned on the probe's extra
-    // bound position. Only triples satisfying that constraint contribute to the set, so an
-    // absent predicate provably has no hit. Non-predicate projections use the exact scan.
-    #[cfg(feature = "cs-anchor-incidence")]
-    let incidence = if anchor_incidence::enabled() && ppos == 1 {
-        let key = (*anchor_ip, anchor_jpos, jpos, probe_ip[third]);
-        // Repeated UNION branches can reuse either a set or a declined scan.
-        let inc = incidence_cache
-            .entry(key)
-            .or_insert_with(|| anchor_probe_incidence(graph, &a, jpos, probe_ip))
-            .as_ref();
-        if inc.is_some() {
-            anchor_incidence::note_built();
-        }
-        inc
-    } else {
-        None
-    };
     let mut out: Vec<Id> = Vec::new();
     let mut scanned = 0usize;
     let mut i = 0usize;
@@ -1371,26 +1270,12 @@ pub(super) fn probe_anchor_distinct(
             return Ok(None);
         }
         let pv_id = rows[i][kp];
-        let block_len = rows[i..].partition_point(|r| r[kp] <= pv_id).max(1);
+        let block_len = equal_run_len(&rows[i..], |r| r[kp] <= pv_id);
         let block = &rows[i..i + block_len];
         i += block_len;
         // Already emitted by an earlier branch — no re-check needed.
         if seen.contains(&pv_id) {
             continue;
-        }
-        // (sq-jnb1e) Incidence prune: when the precomputed set is available and does
-        // NOT contain this predicate, the (anchor ⋈ probe-on-`pv_id`) branch is provably empty
-        // — skip the whole block WITHOUT the clip+gallop scan (one metadata consultation counts
-        // as one unit of examination). A `pv_id` IN the set falls through to the exact block
-        // scan below. Toggling incidence preserves this scan's row order. Across builds
-        // the DISTINCT set is the same, but row order may differ without ORDER BY.
-        #[cfg(feature = "cs-anchor-incidence")]
-        if let Some(inc) = incidence {
-            if !inc.contains(&pv_id) {
-                scanned += 1;
-                anchor_incidence::note_pruned(1);
-                continue;
-            }
         }
         // The block is join-variable-sorted, so its join range is [first, last]. When that
         // range is DISJOINT from the anchor set's id range, no anchor member can occur in
@@ -1412,7 +1297,7 @@ pub(super) fn probe_anchor_distinct(
         let clipped = &block[cs..ce];
         // Existence: does any join value in the clipped block belong to the anchor set?
         // Drive from whichever side is shorter: gallop the clipped block's distinct values
-        // with an O(1) hash probe when the block (post-clip) is the shorter side; otherwise
+        // with a membership test when the block (post-clip) is the shorter side; otherwise
         // walk the sorted anchor and binary-search each member into the block. Early-exit
         // on the first common id. (sq-7d3dj.30.10)
         let (hit, examined) = block_intersects_anchor(clipped, jk, &a);
@@ -1538,7 +1423,11 @@ fn try_capped(
             }
             // Multi-pattern (or residual-FILTER) conjunctive shape: the block-driven
             // capped join chain.
-            eval_bgp_binary_capped(graph, local, &patterns, &filters, cap)
+            if !bgp_uses_binary(&patterns) || !extract_quoted_constraints(&patterns).1.is_empty() {
+                return Ok(None); // Cycles and triple-term decomposition need a different plan.
+            }
+            let prepared = prepare_bgp(graph, &patterns)?;
+            eval_bgp_binary_capped(graph, local, &patterns, &filters, cap, prepared).map(Some)
         }
         GraphPattern::Union { left, right } => {
             // Left branch first; the right branch is only touched when the left did
@@ -1653,7 +1542,13 @@ fn try_capped(
                     // This untraced BGP is already flat. Borrow it for the
                     // ordinary plan, retaining the operator's budget checks.
                     budget::check(0)?;
-                    direct = Some(eval_flat_conjunctive(graph, local, patterns, Vec::new())?);
+                    direct = Some(eval_flat_conjunctive(
+                        graph,
+                        local,
+                        patterns,
+                        Vec::new(),
+                        None,
+                    )?);
                     false
                 }
                 G::Bgp { .. } | G::Join { .. } | G::Union { .. } | G::Filter { .. } | G::Path { .. } => true,
@@ -1767,33 +1662,24 @@ pub(super) const CAPPED_SEED_BLOCK_2: usize = 65_536;
 /// each block's actual cardinality and sort metadata. Pinning a cached hash build
 /// to the RHS can change row order, which the multiset contract allows.
 ///
-/// Returns `None` (caller falls back to full evaluation) for the shapes the binary
-/// chain does not cover: cyclic (WCOJ / LFTJ) BGPs and quoted-triple (RDF 1.2)
-/// constraint decompositions.
+/// The caller supplies a prepared binary group without triple-term constraints.
 pub(super) fn eval_bgp_binary_capped(
     graph: &Graph,
     local: &mut LocalVocab,
     patterns: &[TriplePattern],
     filters: &[Expression],
     cap: usize,
-) -> Result<Option<Bindings>, String> {
-    if !bgp_uses_binary(patterns) {
-        return Ok(None); // Only a root slice can try capped LFTJ.
-    }
-    let (_, constraints) = extract_quoted_constraints(patterns);
-    if !constraints.is_empty() {
-        return Ok(None); // triple-term decomposition: keep the full path
-    }
+    prepared: Vec<Prepared>,
+) -> Result<Bindings, String> {
     let (pat_filters, residual) = split_sargable(graph, patterns, filters);
     let pfilter = |i: usize| -> Option<(usize, ScanCmp)> { pat_filters.get(i).copied().flatten() };
-    let prepared = prepare_bgp(graph, patterns)?;
     if prepared.iter().any(|p| p.unsatisfiable) {
-        return Ok(Some(Bindings::unsorted(collect_vars(patterns), vec![])));
+        return Ok(Bindings::unsorted(collect_vars(patterns), vec![]));
     }
     if cap == 0 {
         // Zero rows requested: an empty partial answer is valid under the contract
         // (`|result| >= cap` — the caller's slice truncates to nothing either way).
-        return Ok(Some(Bindings::unsorted(collect_vars(patterns), vec![])));
+        return Ok(Bindings::unsorted(collect_vars(patterns), vec![]));
     }
     let seed = goo_seed(&prepared);
     let seed_sort_col = goo_seed_sort(&prepared, seed, pfilter(seed).map(|(c, _)| c));
@@ -1861,7 +1747,7 @@ pub(super) fn eval_bgp_binary_capped(
                 result.vars.iter().filter(|v| prepared[i].var_pos(v).is_some()).cloned().collect();
             if connecting.len() == 1
                 && distinct_pattern_vars(&prepared[i].pos_vars)
-                && result.rows.len().saturating_mul(8) < prepared[i].est
+                && prepared[i].prefer_bind(result.rows.len())
             {
                 let jv = &connecting[0];
                 let rk = result.col(jv).unwrap();
@@ -1927,10 +1813,7 @@ pub(super) fn eval_bgp_binary_capped(
         // block's `result` layout — the BGP variables) so the id fast path fires on capped fused
         // BGP+FILTER shapes too. Drain-safe as in `eval_flat_conjunctive`.
         #[cfg(feature = "id-filter-fastpath")]
-        let idfast_cols = {
-            let bgp = GraphPattern::Bgp { patterns: patterns.to_vec() };
-            nonliteral_filter_cols(graph, &bgp, &result)
-        };
+        let idfast_cols = residual_filter_cols(graph, patterns, &result, &residual);
         for f in &residual {
             if result.rows.is_empty() {
                 break;
@@ -1952,7 +1835,7 @@ pub(super) fn eval_bgp_binary_capped(
         }
         start = end;
     }
-    Ok(Some(acc.unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![]))))
+    Ok(acc.unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![])))
 }
 
 // Conservative private allowance for retained scan and index storage, not a
@@ -2306,12 +2189,7 @@ pub(super) fn count_single_filtered(
 /// streamed from the sorted indexes. Returns `None` (fall back to full evaluation)
 /// for non-star shapes (e.g. 3+-pattern chains, where the product formula overcounts).
 pub(super) fn count_pushdown(graph: &Graph, inner: &GraphPattern) -> Option<usize> {
-    if !is_conjunctive(inner) {
-        return None;
-    }
-    let mut patterns = Vec::new();
-    let mut filters = Vec::new();
-    flatten_conjunction(inner, &mut patterns, &mut filters);
+    let (patterns, filters) = scan_conjunction(inner)?;
 
     if patterns.len() == 1 {
         let (id_pat, pos_vars, unsat) = prepare_pattern(graph, &patterns[0]).ok()?;
@@ -2339,7 +2217,7 @@ pub(super) fn count_pushdown(graph: &Graph, inner: &GraphPattern) -> Option<usiz
     // Prepare every pattern; each must have distinct in-pattern vars (no repeated var,
     // so a group-count per value is well defined).
     let mut prepared: Vec<(IdPattern, [Option<Variable>; 3])> = Vec::with_capacity(patterns.len());
-    for p in &patterns {
+    for p in patterns.iter() {
         let (ip, pv, unsat) = prepare_pattern(graph, p).ok()?;
         if unsat {
             return Some(0);
@@ -2573,8 +2451,8 @@ pub(super) fn eval_graph_named_pref(
                     inner,
                 )?;
                 let gid = value_to_id(graph, local, &Value::Term(gname.clone()));
-                // Resolve this graph's columns into the shared `?g`-first schema (set on the first
-                // graph; every named sub-graph yields the same `inner` schema, so it is stable).
+                // Resolve this graph's columns into the shared `?g`-first schema, set on the first
+                // graph and extended below.
                 let schema = out_vars.get_or_insert_with(|| {
                     let mut s = Vec::with_capacity(b.vars.len() + 1);
                     s.push(v.clone());
@@ -2607,8 +2485,15 @@ pub(super) fn eval_graph_named_pref(
                         }
                     }
                 }
-                // Map each row into the shared schema (column positions can differ per graph only
-                // if the inner schema ever reordered — it does not — so this is a cheap permute).
+                // A relation without rows can lack variables of `inner`, because evaluation may stop
+                // before the scan that binds them. So a later graph can bring new columns.
+                for var in &b.vars {
+                    if !schema.contains(var) {
+                        schema.push(var.clone());
+                        out_rows.iter_mut().for_each(|row| row.push(NO_ID));
+                    }
+                }
+                // Map each row into the shared schema.
                 // Precompute schema-column -> position-in-`b.vars` ONCE per binding-set (instead of
                 // an O(vars) linear `position(..)` search per (row, var) cell — an O(rows·vars²)
                 // hotspot on large `GRAPH ?g` scans), then map each row with O(1) indexed lookups.
@@ -2774,12 +2659,12 @@ fn eval_graph_pattern_inner(
     graph: &Graph, local: &mut LocalVocab, p: &GraphPattern, minus_operand: bool,
 ) -> Result<Bindings, String> {
     if !local.substitute_exists_domains {
-        return eval_graph_pattern_unsubstituted(graph, local, p);
+        return eval_graph_pattern_unsubstituted(graph, local, p, None);
     }
     let bindings = if exists_domain::independent_projected_set(p, &local.correlation, minus_operand) {
         exists_domain::eval_projected_set(graph, local, p)?
     } else {
-        eval_graph_pattern_unsubstituted(graph, local, p)?
+        eval_graph_pattern_unsubstituted(graph, local, p, None)?
     };
     // Charge the materialized intermediate before capture filtering and
     // projection reduce it. Tracing then sees the actual substituted output.
@@ -2787,7 +2672,12 @@ fn eval_graph_pattern_inner(
     Ok(exists_domain::restrict(graph, local, bindings))
 }
 
-pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalVocab, p: &GraphPattern) -> Result<Bindings, String> {
+pub(super) fn eval_graph_pattern_unsubstituted(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    p: &GraphPattern,
+    projection: Option<&[Variable]>,
+) -> Result<Bindings, String> {
     budget::check(0)?; // coarse cooperative cancellation: once per operator entry
     if !local.substitute_exists_domains && is_conjunctive(p) {
         let mut patterns = Vec::new();
@@ -2803,7 +2693,7 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
         if let Some(b) = eqjoin::try_eq_component_join(graph, local, &patterns, &filters)? {
             return Ok(b);
         }
-        return eval_flat_conjunctive(graph, local, &patterns, filters);
+        return eval_flat_conjunctive(graph, local, &patterns, filters, projection);
     }
     match p {
         GraphPattern::Bgp { patterns } => eval_bgp(graph, patterns),
@@ -2849,14 +2739,8 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
             if let Some(b) = try_theta_antijoin(graph, local, expr, inner)? {
                 return Ok(b);
             }
-            let mut b = eval_graph_pattern(graph, local, inner)?;
-            #[cfg(feature = "id-filter-fastpath")]
-            {
-                let cols = nonliteral_filter_cols(graph, inner, &b);
-                with_idfast_nonlit_cols(cols, || apply_filter(graph, local, &mut b, expr))?;
-            }
-            #[cfg(not(feature = "id-filter-fastpath"))]
-            apply_filter(graph, local, &mut b, expr)?;
+            let mut b = eval_filter_input(graph, local, inner, expr)?;
+            filter_solutions(graph, local, inner, &mut b, expr)?;
             Ok(b)
         }
         GraphPattern::Join { left, right } => {
@@ -2902,18 +2786,7 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
             // NOT recorded as a FilterObligation (see zk module docs).
             #[cfg(feature = "zk")]
             let _zk = crate::zk::op_scope(crate::zk::Op::Optional);
-            let l = eval_graph_pattern(graph, local, left)?;
-            // Bind-join pushdown for `… OPTIONAL { SERVICE { … } }`: the SERVICE may
-            // only be the RIGHT (preserved) side of a left join — pushing the left's
-            // bound join vars restricts the remote relation, then the SAME
-            // `left_outer_join` reattaches it, so OPTIONAL semantics are unchanged
-            // (a left row with no remote match still survives, unbound). (sq-sjkj)
-            #[cfg(feature = "service")]
-            if let Some(r) = try_bound_join_service(graph, local, &l, right)? {
-                return left_outer_join(graph, local, l, r, expression.as_ref());
-            }
-            let r = eval_graph_pattern(graph, local, right)?;
-            left_outer_join(graph, local, l, r, expression.as_ref())
+            eval_optional(graph, local, left, right, expression.as_ref(), None)
         }
         GraphPattern::Union { left, right } => {
             #[cfg(feature = "zk")]
@@ -2981,6 +2854,63 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
     }
 }
 
+/// Apply a FILTER to the solutions of `inner`, from which the static term-kind
+/// analysis learns the columns whose equality is ID equality.
+pub(super) fn filter_solutions(
+    graph: &Graph,
+    local: &LocalVocab,
+    _inner: &GraphPattern,
+    b: &mut Bindings,
+    expr: &Expression,
+) -> Result<(), String> {
+    #[cfg(feature = "id-filter-fastpath")]
+    {
+        let cols = nonliteral_filter_cols(graph, _inner, b);
+        with_idfast_nonlit_cols(cols, || apply_filter(graph, local, b, expr))
+    }
+    #[cfg(not(feature = "id-filter-fastpath"))]
+    apply_filter(graph, local, b, expr)
+}
+
+/// Pass the projection only to its immediate input. A modifier between
+/// them, or a correlated EXISTS, may still read columns outside SELECT.
+fn eval_project_input(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    inner: &GraphPattern,
+    _vars: &[Variable],
+) -> Result<Bindings, String> {
+    #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
+    if !local.substitute_exists_domains
+        && matches!(
+            inner,
+            GraphPattern::Bgp { .. } | GraphPattern::Filter { .. } | GraphPattern::Join { .. }
+        )
+    {
+        return eval_operator(graph, inner, &[], || {
+            eval_graph_pattern_unsubstituted(graph, local, inner, Some(_vars))
+        });
+    }
+    eval_modified(graph, local, inner)
+}
+
+/// Keep the full width for working-set accounting. A residual filter
+/// must be evaluable using only projected variables.
+#[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
+fn can_narrow_join(patterns: &[TriplePattern], residual: &[Expression], vars: &[Variable]) -> bool {
+    if vars.len() > Row::new().inline_size()
+        || budget::working_set_limited()
+        || !flat_dp_candidate(patterns)
+    {
+        return false;
+    }
+    if residual.is_empty() {
+        return true;
+    }
+    let visible = vars.iter().cloned().collect();
+    residual.iter().all(|f| filter_scope_ok(f, &visible))
+}
+
 /// Evaluates a flattened conjunctive group (triple `patterns` + group `filters`).
 ///
 /// Extracted VERBATIM from the `is_conjunctive` arm of [`eval_graph_pattern_inner`]
@@ -2994,6 +2924,7 @@ pub(super) fn eval_flat_conjunctive(
     local: &mut LocalVocab,
     patterns: &[TriplePattern],
     filters: Vec<Expression>,
+    projection: Option<&[Variable]>,
 ) -> Result<Bindings, String> {
     let (mut b, residual) = if bgp_uses_binary(patterns) {
         let (pat_filters, residual) = split_sargable(graph, patterns, &filters);
@@ -3003,13 +2934,20 @@ pub(super) fn eval_flat_conjunctive(
         let seeded = eqjoin::try_literal_seed(graph, local, patterns, &pat_filters, &residual)?;
         #[cfg(not(feature = "value-join"))]
         let seeded = None;
-        let bound = match seeded {
-            Some(b) => b,
+        let bound = match (seeded, projection) {
+            (Some(b), _) => b,
+            #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
+            (None, Some(vars)) if can_narrow_join(patterns, &residual, vars) => eval_flat_select(
+                graph,
+                patterns,
+                &pat_filters,
+                BgpOutput::General(Some(vars)),
+            )?,
             // The optional Yannakakis prepass cost-gates the unseeded binary join.
             #[cfg(feature = "yannakakis")]
-            None => eval_bgp_yannakakis(graph, patterns, &pat_filters)?,
+            (None, _) => eval_bgp_yannakakis(graph, patterns, &pat_filters)?,
             #[cfg(not(feature = "yannakakis"))]
-            None => eval_bgp_binary(graph, patterns, &pat_filters)?,
+            (None, _) => eval_bgp_binary(graph, patterns, &pat_filters)?,
         };
         (bound, residual)
     } else {
@@ -3022,10 +2960,7 @@ pub(super) fn eval_flat_conjunctive(
     // set). Drain-safe: `with_idfast_nonlit_cols` drains on the first consuming `apply_filter`, so
     // a nested EXISTS on a different layout sees the empty default. Built once (cheap) and reused.
     #[cfg(feature = "id-filter-fastpath")]
-    let idfast_cols = {
-        let bgp = GraphPattern::Bgp { patterns: patterns.to_vec() };
-        nonliteral_filter_cols(graph, &bgp, &b)
-    };
+    let idfast_cols = residual_filter_cols(graph, patterns, &b, &residual);
     for f in &residual {
         // Spatial pushdown (sq-mg9): if this residual FILTER is a pushable geof:
         // predicate and a SpatialProvider is installed, pre-restrict the rows to the
@@ -3750,7 +3685,31 @@ pub(super) fn filter_scope_ok(e: &Expression, bound: &FxHashSet<Variable>) -> bo
     }
 }
 
+/// Count and streaming scan checks only read the patterns. Borrow a flat BGP
+/// so the single-pattern scan can decline a join without copying its triples.
+pub(super) fn scan_conjunction(
+    p: &GraphPattern,
+) -> Option<(Cow<'_, [TriplePattern]>, Vec<Expression>)> {
+    if let GraphPattern::Bgp { patterns } = p {
+        return Some((Cow::Borrowed(patterns), Vec::new()));
+    }
+    if !is_conjunctive(p) {
+        return None;
+    }
+    let mut patterns = Vec::new();
+    let mut filters = Vec::new();
+    flatten_conjunction(p, &mut patterns, &mut filters);
+    Some((Cow::Owned(patterns), filters))
+}
+
+#[cfg(test)]
+thread_local! {
+    static FLATTENED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(crate) fn flatten_conjunction(p: &GraphPattern, patterns: &mut Vec<TriplePattern>, filters: &mut Vec<Expression>) {
+    #[cfg(test)]
+    FLATTENED.set(true);
     match p {
         GraphPattern::Bgp { patterns: tps } => patterns.extend(tps.iter().cloned()),
         GraphPattern::Join { left, right } => {
@@ -3762,5 +3721,345 @@ pub(crate) fn flatten_conjunction(p: &GraphPattern, patterns: &mut Vec<TriplePat
             filters.push(expr.clone());
         }
         _ => unreachable!(),
+    }
+}
+
+#[test]
+fn flat_ask_counts_without_flattening() {
+    let g = Graph::load_str("<urn:a> <urn:p> 1, 2 ; <urn:q> 3 .", "turtle").unwrap();
+    for (body, answer, flattened) in [
+        ("<urn:a> <urn:p> 1", true, false),
+        ("<urn:b> <urn:p> 1", false, false),
+        ("?s <urn:p> ?x . ?s <urn:q> ?y", true, false),
+        ("?s <urn:p> ?x FILTER(?x > 2)", false, true),
+    ] {
+        FLATTENED.take();
+        assert_eq!(
+            crate::ask(&g, &format!("ASK {{ {body} }}")).unwrap(),
+            answer
+        );
+        assert_eq!(FLATTENED.take(), flattened, "{body}");
+    }
+}
+
+#[test]
+fn flat_json_scan_declines_joins_without_flattening() {
+    let g = Graph::load_str("<urn:a> <urn:p> 1, 2 ; <urn:q> 3 .", "turtle").unwrap();
+    for (body, handled, flattened, rows) in [
+        ("?s <urn:p> ?n", true, false, 2),
+        ("?s <urn:p> ?n . ?s <urn:q> ?x", false, false, 2),
+        ("?s <urn:p> ?n FILTER(?n > 1)", true, true, 1),
+        ("?s <urn:p> ?n OPTIONAL { ?s <urn:r> ?x }", false, false, 2),
+    ] {
+        let text = format!("SELECT ?s WHERE {{ {body} }}");
+        let q = crate::PreparedQuery::parse(&text).unwrap();
+        let spargebra::Query::Select { pattern, .. } = q.query() else {
+            unreachable!()
+        };
+        let mut json = String::new();
+        FLATTENED.take();
+        let result = single_pattern_scan_json_emit(&g, pattern, None, &mut |chunk| {
+            json.push_str(&chunk);
+            ControlFlow::Continue(())
+        });
+        assert_eq!(result.is_some(), handled, "{body}");
+        assert_eq!(FLATTENED.take(), flattened, "{body}");
+        if !handled {
+            assert!(json.is_empty());
+            json = crate::query_json(&g, &text).unwrap();
+        }
+        let expected = crate::query(&g, &text).unwrap();
+        assert_eq!(expected.len(), rows, "{body}");
+        assert_eq!(json, crate::json::to_sparql_json(&expected));
+    }
+}
+
+#[cfg(all(test, feature = "dp-planner", not(feature = "yannakakis")))]
+#[test]
+fn projected_join_respects_filter_scope_and_budget() {
+    use crate::QueryBudget;
+    use spargebra::{Query, SparqlParser};
+
+    let graph = Graph::load_str(
+        "@prefix x: <http://example.org/> .
+         x:s x:a 1, 3 ; x:b 2, 4 ; x:c 5, 6 ; x:d 7 ; x:e 8 .
+         x:t x:a 1 ; x:b 2 ; x:c 6 ; x:d 7 ; x:e 9 .",
+        "turtle",
+    )
+    .unwrap();
+    for (filter, limited, narrow, count) in [
+        ("", false, true, 9),
+        // A split sharing both ?s and ?a declines indexed execution.
+        // The generic root join must still receive the projection.
+        ("?s x:a ?a", false, true, 9),
+        ("FILTER(?a < ?b)", false, true, 7),
+        ("FILTER(?a < ?b && ?c = 6)", false, false, 4),
+        ("FILTER(?a < ?b)", true, false, 7),
+    ] {
+        let query = format!(
+            "PREFIX x: <http://example.org/> SELECT ?b ?a WHERE {{
+                ?s x:a ?a ; x:b ?b ; x:c ?c ; x:d ?d ; x:e ?e . {filter} }}"
+        );
+        let Query::Select { pattern, .. } = SparqlParser::new().parse_query(&query).unwrap() else {
+            panic!()
+        };
+        let GraphPattern::Project { inner, variables } = &pattern else {
+            panic!()
+        };
+        let budget = QueryBudget {
+            max_bytes: limited.then_some(1 << 20),
+            // Also exercise the interruptible plain SELECT path.
+            ..QueryBudget::cancelled_by(Default::default())
+        };
+        budget::with_budget(&budget, || {
+            let mut local = LocalVocab::for_dataset(&graph);
+            let full = eval_graph_pattern(&graph, &mut local, inner).unwrap();
+            assert_eq!(full.vars.len(), 6);
+            let expected = project_bindings(full, variables);
+            assert_eq!(expected.rows.len(), count);
+            let input = eval_project_input(&graph, &mut local, inner, variables).unwrap();
+            assert_eq!(input.rows.iter().all(|row| !row.spilled()), narrow);
+            assert_eq!(project_bindings(input, variables).rows, expected.rows);
+            let actual = eval_modified(&graph, &mut local, &pattern).unwrap();
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.rows, expected.rows);
+        });
+        NARROW_JOINS.set(0);
+        let result = crate::query_with_budget(&graph, &query, &budget).unwrap();
+        assert_eq!(NARROW_JOINS.get(), usize::from(narrow));
+        assert_eq!(result.rows.len(), count);
+    }
+}
+
+impl AnchorSet {
+    #[inline]
+    fn contains(&self, id: Id) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.members.contains(id);
+        #[cfg(target_arch = "wasm32")]
+        self.members.contains(&id)
+    }
+}
+
+const DISTINCT_POLL_MASK: usize = 4095;
+
+/// Preserve every working-set check. With just a deadline or cancellation
+/// flag, poll in batches as in the unsorted scan.
+#[inline]
+fn distinct_scan_exhausted(rows: usize) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if rows & DISTINCT_POLL_MASK != 0 && !budget::working_set_limited() {
+        return false;
+    }
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    distinct_scan_tests::POLLS.set(distinct_scan_tests::POLLS.get() + 1);
+    budget::exhausted(rows)
+}
+
+/// Length of the first equal-key run in a nonempty sorted slice. Check
+/// the next row first, then double the search window to bracket the end
+/// and binary search just the remaining gap.
+#[inline]
+pub(super) fn equal_run_len(rows: &[[Id; 3]], same: impl FnMut(&[Id; 3]) -> bool) -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut same = same;
+        if rows.len() == 1 || !same(&rows[1]) {
+            return 1;
+        }
+        let mut hi = 2;
+        while hi < rows.len() && same(&rows[hi]) {
+            hi *= 2;
+        }
+        // Index zero and every power of two below hi matched.
+        let lo = hi / 2 + 1;
+        lo + rows[lo..hi.min(rows.len())].partition_point(same)
+    }
+    #[cfg(target_arch = "wasm32")]
+    rows.partition_point(same).max(1)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod distinct_scan_tests {
+    use super::*;
+
+    #[test]
+    fn distinct_skipscan_bounds_key_reads_on_long_runs() {
+        for len in [1023, 1024, 1025] {
+            let rows: Vec<_> = (0..4)
+                .flat_map(|p| (0..len).map(move |s| [p, s, 0]))
+                .collect();
+            let mut reads = 0;
+            let (ids, scanned) = skipscan_rows(&rows, |r| {
+                reads += 1;
+                r[0]
+            })
+            .unwrap();
+            assert_eq!(ids, [0, 1, 2, 3]);
+            assert_eq!(scanned, ids.len());
+            // One run head and at most one binary search per distinct key.
+            let bound = ids.len() * (2 + rows.len().next_power_of_two().ilog2() as usize);
+            assert!(
+                reads <= bound,
+                "run length {len}: {reads} reads exceed {bound}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_search_stays_local_and_stops_at_first_change() {
+        for len in [1, 2, 3, 4, 5, 7, 8, 9, 63, 64, 65, 1023, 1024, 1025] {
+            let mut rows = vec![[0, 7, 0]; len];
+            for tail in [0, 1, 4096] {
+                rows.resize(len + tail, [0, Id::MAX, 0]);
+                for (i, row) in rows.iter_mut().enumerate() {
+                    row[0] = i as Id;
+                }
+                let end = equal_run_len(&rows, |r| {
+                    assert!(r[0] as usize <= len.next_power_of_two());
+                    r[1] <= 7
+                });
+                assert_eq!(end, len);
+            }
+        }
+    }
+
+    fn assert_same_rows(
+        graph: &Graph,
+        query: &str,
+        eligible: bool,
+        limits: &crate::QueryBudget,
+    ) -> Vec<String> {
+        use crate::distinct_pushdown_testing as pushdown;
+
+        let run = |enabled| {
+            let prev = pushdown::set_enabled(enabled);
+            pushdown::reset_stats();
+            POLLS.set(0);
+            let result = crate::query_with_budget(graph, query, limits);
+            pushdown::set_enabled(prev);
+            assert_eq!(pushdown::stats().0, enabled && eligible);
+            let mut rows: Vec<_> = result
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[0].as_ref().unwrap().to_string())
+                .collect();
+            rows.sort();
+            rows
+        };
+        let expected = run(false);
+        assert_eq!(run(true), expected);
+        expected
+    }
+
+    thread_local! {
+        pub(super) static POLLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn distinct_scans_batch_deadline_checks_and_match_full_evaluation() {
+        use std::fmt::Write;
+        use std::time::{Duration, Instant};
+
+        let limits = crate::QueryBudget {
+            deadline: Some(Instant::now() + Duration::from_secs(60)),
+            ..Default::default()
+        };
+        // Pin the polling boundary independently of the implementation's mask.
+        for (distinct, polls) in [(4096, 1), (4097, 2)] {
+            let mut data = String::new();
+            for i in 0..distinct {
+                writeln!(data, "<urn:s{i}> <urn:p> {i} .").unwrap();
+                writeln!(data, "<urn:t> <urn:q> {i} .").unwrap();
+            }
+            let graph = Graph::load_str(&data, "turtle").unwrap();
+            for query in [
+                "SELECT DISTINCT ?v WHERE { ?s ?p ?v }",
+                "SELECT DISTINCT ?p WHERE { ?s <urn:p> ?v . ?t ?p ?v }",
+            ] {
+                assert_same_rows(&graph, query, true, &limits);
+                assert_eq!(POLLS.get(), polls, "{distinct} distinct keys in {query}");
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_scans_keep_working_set_checks_and_honor_cancellation() {
+        use crate::QueryBudget;
+
+        let graph = Graph::load_str("<urn:s> <urn:p> 1, 2, 3, 4 .", "turtle").unwrap();
+        for (max_rows, max_bytes, cancel, polls) in [
+            (Some(1), None, None, 3),
+            (None, Some(budget::BYTES_PER_ID), None, 3),
+            (None, None, Some(std::sync::Arc::new(true.into())), 1),
+        ] {
+            let limits = QueryBudget {
+                max_rows,
+                max_bytes,
+                cancel,
+                ..Default::default()
+            };
+            for anchor in [false, true] {
+                budget::with_budget(&limits, || {
+                    POLLS.set(0);
+                    let pattern = &[None; 3];
+                    if anchor {
+                        assert!(collect_var_ids_sorted(&graph, pattern, 2).is_none());
+                    } else {
+                        assert!(skipscan_distinct(&graph, pattern, 2).is_none());
+                    }
+                    assert_eq!(POLLS.get(), polls);
+                    assert!(budget::exhausted(0));
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_anchor_membership_matches_full_join_for_dense_and_sparse_ids() {
+        use std::fmt::Write;
+
+        for sparse in [false, true] {
+            let mut data = String::new();
+            for i in 0..320 {
+                writeln!(data, "<urn:s{i}> <urn:member> {} .", 2 * i).unwrap();
+                // Long and singleton runs in holes between anchor members.
+                for j in 0..=i % 9 {
+                    writeln!(data, "<urn:x{j}> <urn:miss> {} .", 2 * i + 1).unwrap();
+                }
+            }
+            data.push_str(
+                "<urn:x> <urn:member> 128 ; <urn:hit> 63, 65, 128, 638 ; <urn:far> <urn:z> .",
+            );
+            if sparse {
+                // Mixing a dictionary ID with inline integers rules out a bitmap.
+                data.push_str("\n<urn:x> <urn:member> <urn:z> .");
+            }
+            let g = Graph::load_str(&data, "turtle").unwrap();
+            let pred = Term::NamedNode(oxrdf::NamedNode::new("urn:member").unwrap());
+            let anchor = cached_anchor_ids(
+                &g,
+                &[None, Some(g.id_of(&pred).unwrap()), None],
+                2,
+                &mut AnchorCache::default(),
+            )
+            .unwrap();
+            assert_eq!(anchor.members.is_bitmap(), !sparse);
+            assert_eq!(anchor.sorted.len(), 320 + usize::from(sparse));
+            for i in 0..640 {
+                assert_eq!(anchor.contains(dict::INLINE_BASE + i), i % 2 == 0);
+            }
+
+            for (extra, eligible) in [("", true), ("FILTER(?s != ?t)", false)] {
+                let query = format!(
+                    "SELECT DISTINCT ?p WHERE {{ ?s <urn:member> ?v . ?t ?p ?v . {extra} }}"
+                );
+                let expected =
+                    assert_same_rows(&g, &query, eligible, &crate::QueryBudget::unlimited());
+                assert!(!expected.iter().any(|p| p == "<urn:miss>"));
+                assert!(expected.iter().any(|p| p == "<urn:hit>"));
+            }
+        }
     }
 }

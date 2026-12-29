@@ -6,6 +6,7 @@
 // wasm builds are byte-identical (no new deps).
 #[cfg(feature = "result-cache")]
 pub mod cache;
+pub mod brtpf;
 // [FABLE-5] (sq-7d3dj.30.14) Membership-cluster pre-materialisation for the greedy BGP
 // planner (SP2Bench q07). NON-DEFAULT `cluster-materialize` feature — when off, zero of
 // this code compiles and the default native + wasm builds are byte-identical. Pure
@@ -216,31 +217,6 @@ pub mod distinct_pushdown_testing {
     }
 }
 
-/// Test-only surface for the OPT-IN characteristic-set anchor-incidence prune (bead
-/// `sq-jnb1e`, the `cs-anchor-incidence` feature): toggle the prune and read whether it fired
-/// plus how many candidate predicates it eliminated, so the differential acceptance test can
-/// compare the incidence-pruned block scan against the exact scan within one binary. NOT part
-/// of the stable query API. [FABLE-5]
-#[cfg(feature = "cs-anchor-incidence")]
-#[doc(hidden)]
-pub mod anchor_incidence_testing {
-    /// Enables/disables the incidence prune on the current thread, returning the previous
-    /// value.
-    pub fn set_enabled(v: bool) -> bool {
-        crate::exec::anchor_incidence::set_enabled(v)
-    }
-
-    /// Clears the per-query incidence statistics.
-    pub fn reset_stats() {
-        crate::exec::anchor_incidence::reset_stats()
-    }
-
-    /// `(incidence_built, predicates_pruned)` since the last [`reset_stats`].
-    pub fn stats() -> (bool, usize) {
-        crate::exec::anchor_incidence::stats()
-    }
-}
-
 /// Test/measurement hooks for the correlated (theta) anti-join — the
 /// `OPTIONAL … FILTER(!bound(?nb))` negation idiom with a correlated inner FILTER
 /// (bead sq-7d3dj.30.9, SP2Bench q06). A semantics-preserving perf optimisation that
@@ -266,12 +242,8 @@ pub mod theta_antijoin_testing {
         crate::exec::theta_antijoin::stats()
     }
 
-    /// [OPUS-4.8] (sq-7d3dj.30.20) Number of anti-join shapes the STATIC early-decline gate
-    /// (opt-in `antijoin-static-decline`) rejected BEFORE evaluating the mandatory left side
-    /// since the last [`reset_stats`] — i.e. the redundant left evaluations the feature saved.
-    /// Compiled only with the feature on; the differential test asserts it is `> 0` on the
-    /// SP2Bench-q07 shape (the gate fired) and `0` on a correlated (q06) shape (it did not).
-    #[cfg(feature = "antijoin-static-decline")]
+    /// Number of `OPTIONAL` + `!bound` negations since the last [`reset_stats`] that had no
+    /// correlation to seed from, and so ran the ordinary plan with one left evaluation.
     pub fn early_declined() -> usize {
         crate::exec::theta_antijoin::early_declined()
     }
@@ -557,16 +529,16 @@ pub(crate) mod chunk_select;
 // (CIDR'26 "Not Yannakakis"; research/optimization-techniques.md §1.1/§2(a)). The binary
 // BGP executor builds a membership filter over a join's connecting-variable ids and
 // passes it to the next pattern's scan, dropping rows whose join key cannot match before
-// they enter the join. INTERNAL (`pub(crate)`) — the executor's only consumer is
-// `exec.rs`, so no public surface is added. NON-DEFAULT `semijoin-bitmap` feature: when
-// off, zero of this code compiles and the default native + wasm builds are byte-identical
-// (no new dependencies — sparq-core + rustc-hash are already direct deps; no `unsafe`).
+// they enter the join. The scan prefilter requires `semijoin-bitmap`.
+// Native DISTINCT scans also use the private KeyFilter to represent an
+// already sorted set of anchor IDs. They need no join prefilter or changes
+// to the query plan.
 //
 // [OPUS-4.8] (sq-5zf8i, survey §A4) The same module also hosts the PURE join-tree topology
 // (`build_join_tree`) of the opt-in `yannakakis` Yannakakis bottom-up full-semijoin prepass
 // for acyclic BGPs, which reuses `KeyFilter` for the exact membership test; `yannakakis`
 // implies `semijoin-bitmap`, so the module is available whenever the prepass is.
-#[cfg(feature = "semijoin-bitmap")]
+#[cfg(any(feature = "semijoin-bitmap", not(target_arch = "wasm32")))]
 pub(crate) mod semijoin;
 
 // [OPUS-4.8] (sq-xj29q) Oxigraph-shaped per-solution view over `QueryResult` —
@@ -608,8 +580,14 @@ pub enum SpatialQuery<'a> {
     /// `inclusive` distinguishes `<=` (true) from `<` (false); the provider may
     /// ignore it and return a (still-correct) superset.
     DistanceWithin { point_wkt: &'a str, radius: f64, unit_iri: &'a str, inclusive: bool },
-    /// `geof:sfWithin(?g, box)` / `geof:sfIntersects(?g, box)` — a window/range
-    /// scan. `arg_wkt` is the constant geometry's lexical form.
+    /// A `geof:` relation that holds only between geometries with a common point
+    /// (`sfIntersects`, `sfWithin`, `sfContains`, `sfTouches`, `ehMeet`, `rcc8ec`, …)
+    /// between the variable and a constant, in EITHER operand order — a window/range
+    /// scan. `arg_wkt` is the constant geometry's lexical form. The candidates must
+    /// cover every indexed geometry that intersects it, not only those within it.
+    /// Two EMPTY geometries are `sfEquals` without intersecting, so a provider must not
+    /// report an empty geometry as [indexed](SpatialProvider::is_indexed), or must return
+    /// it as a candidate when the constant is empty.
     BboxIntersects { arg_wkt: &'a str },
 }
 
@@ -667,7 +645,7 @@ pub trait SpatialProvider: Send + Sync {
     fn is_indexed(&self, term: &Term) -> bool;
 
     /// The ID-LEVEL indexed universe: the dictionary ids of the geometries this
-    /// index holds an opinion on — the exact id-set of the terms for which
+    /// index holds an opinion on — ids of terms for which
     /// [`is_indexed`](Self::is_indexed) returns `true` — returned ONLY when that
     /// set was resolved against the SAME dict identified by `dict_ptr`
     /// (`std::ptr::from_ref(graph.dict()) as usize`), else `None`.
@@ -675,9 +653,9 @@ pub trait SpatialProvider: Send + Sync {
     /// This lets the pushdown replace a per-row `Term` materialisation +
     /// `is_indexed` hash with a pure `FxHashSet<Id>` lookup on the scanned
     /// column. It is a PURE OPTIMISATION of the `is_indexed` decision: for a row
-    /// whose binding id is `i`, `set.contains(&i)` MUST equal
-    /// `is_indexed(&graph.dict().term(i))` — same keep/drop verdict, so the result
-    /// is byte-identical to the per-row path. The FRESHNESS contract is
+    /// whose binding id is `i`, `set.contains(&i)` MUST imply
+    /// `is_indexed(&graph.dict().term(i))`. Leaving an indexed id out is safe: its rows
+    /// stay for the exact `geof:` FILTER. The FRESHNESS contract is
     /// load-bearing: an id-set only maps to the right terms against the dict it
     /// came from, so the provider returns `Some` ONLY when certain the dict
     /// matches and `None` on ANY doubt — whereupon the engine uses the per-row
@@ -735,6 +713,9 @@ pub trait SpatialProvider: Send + Sync {
 /// uninstalled when the closure returns. Composes with [`with_functions`] (you
 /// want BOTH: the registry does the exact refinement, the index the pushdown) in
 /// either nesting order. [OPUS-4.8]
+///
+/// If the `geof:` function is not registered, a query that evaluates its FILTER fails.
+/// When the index leaves no row to evaluate, the result is empty instead.
 pub fn with_spatial_index<T>(idx: std::sync::Arc<dyn SpatialProvider>, f: impl FnOnce() -> T) -> T {
     let _guard = exec::spatial::install(idx);
     f()
@@ -811,9 +792,28 @@ pub use rustc_hash::FxHashSet;
 /// installed thread-locally and propagated into the engine's rayon workers),
 /// and uninstalled when the closure returns. Composes with [`with_functions`]
 /// in either nesting order.
+///
+/// Start queries from threads of your own, not from tasks on Rayon's global pool. There, a thread
+/// that waits for part of one query can start another, which then sees the first one's view. The
+/// same holds for every other `with_*` scope.
 pub fn with_view<T>(v: &DatasetView, f: impl FnOnce() -> T) -> T {
     let _guard = exec::view::install(v);
     f()
+}
+
+/// Whether the current scope applies a dataset view's empty default graph.
+/// This follows [`with_view`] on the calling thread and returns false in a
+/// named `GRAPH` scope. It does not inspect the store's contents.
+///
+/// ```
+/// use sparq_engine::{DatasetView, DefaultGraphMode, view_empties_default_graph, with_view};
+/// let data = sparq_core::Graph::new();
+/// let view = DatasetView { base: &data, named: Default::default(), default: DefaultGraphMode::Empty };
+/// assert!(with_view(&view, view_empties_default_graph));
+/// assert!(!view_empties_default_graph());
+/// ```
+pub fn view_empties_default_graph() -> bool {
+    exec::view::default_is_empty()
 }
 
 /// [`query`] restricted to a [`DatasetView`]: `GRAPH` only sees the view's
@@ -974,6 +974,8 @@ impl PreparedQuery {
     /// # Errors
     /// Rejects unsupported labels or announcements requiring different EBV rules.
     pub fn from_query_with_versions(query: Query, versions: Vec<String>) -> Result<Self, String> {
+        #[cfg(feature = "zk")]
+        zk::record_preparation();
         let prepared = Self {
             query,
             versions,
@@ -1121,6 +1123,8 @@ impl PreparedQuery {
 impl From<Query> for PreparedQuery {
     /// Wraps already-parsed (or programmatically built / rewritten) algebra.
     fn from(query: Query) -> PreparedQuery {
+        #[cfg(feature = "zk")]
+        zk::record_preparation();
         PreparedQuery {
             query,
             versions: Vec::new(),
@@ -1222,6 +1226,20 @@ pub fn update_in_place_prepared_with_budget(
     budget: &QueryBudget,
 ) -> Result<(), String> {
     update::update_in_place_algebra_with_budget(graph, &prepared.update, None, None, budget)
+}
+
+/// Sets the stack of the threads that share the work of a large query, for a program that answers
+/// untrusted queries. Call it before the first query: `false` means that the threads exist already.
+/// Without the `parallel` feature there are none.
+#[doc(hidden)]
+pub fn set_worker_stack_size(bytes: usize) -> bool {
+    #[cfg(feature = "parallel")]
+    return rayon::ThreadPoolBuilder::new().stack_size(bytes).build_global().is_ok();
+    #[cfg(not(feature = "parallel"))]
+    {
+        let _ = bytes;
+        false
+    }
 }
 
 /// Executes a SPARQL query string against a graph, materialising the solutions.
@@ -3533,9 +3551,8 @@ mod tests {
     /// pre-serialize gate has passed and while the body is still being produced — exactly
     /// the mid-serialize window a deadline falls into, and `budget::exhausted` treats the
     /// two identically. Covers BOTH branches: a below-threshold result (the cooperative
-    /// serial loop) and a >`PAR_THRESHOLD` one (the rayon fan-out, where the whole set is
-    /// already serialised when the trip is seen, so only the post-serialization gate can
-    /// catch it).
+    /// serial loop) and a >`PAR_THRESHOLD` one (the Rayon fan-out, where cancellation
+    /// during delivery must stop the remaining already-encoded fragments).
     #[test]
     fn json_serialize_is_budget_bounded_mid_stream() {
         use std::ops::ControlFlow;
@@ -4312,10 +4329,7 @@ mod tests {
 // [FABLE-5] (sq-lsp7k.10) Named parameterized SPARQL templates — the shared definition +
 // typed-JSON-binding layer under the server's REST template store and the MCP
 // `template_invoke` tool. NON-DEFAULT `templates` feature (builds on `params`); when off,
-// zero of this code compiles. Declared at the END of this file deliberately: inserting a
-// compiled-out declaration mid-file would shift `line!()`/`Location` values of the
-// always-compiled code below it and move feature-OFF wasm bytes for no reason (the
-// vectorized-feature-off gate's drift class).
+// zero of this code compiles.
 #[cfg(feature = "templates")]
 #[cfg_attr(docsrs, doc(cfg(feature = "templates")))]
 pub mod templates;

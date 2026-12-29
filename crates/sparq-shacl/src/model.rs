@@ -1,20 +1,75 @@
 //! The shapes model: parsing a shapes graph into [`Shape`] structs with their
 //! targets, paths and constraint components.
 
+use crate::parameters::{parse_declaration, ComponentParameter};
 use crate::path::Path;
+use crate::report::SeverityPolicy;
 use crate::view::{GraphView, RDFS_SUBCLASS_OF, RDF_TYPE};
 use oxrdf::Term;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
+use sparq_core::dict::Id;
 use sparq_core::Graph;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub const SH: &str = "http://www.w3.org/ns/shacl#";
+/// The local names of the parameters of the built-in constraint components.
+const BUILT_IN_PARAMETERS: [&str; 47] = [
+    "and",
+    "class",
+    "closed",
+    "datatype",
+    "disjoint",
+    "equals",
+    "expression",
+    "flags",
+    "hasValue",
+    "ignoredProperties",
+    "in",
+    "languageIn",
+    "lessThan",
+    "lessThanOrEquals",
+    "maxCount",
+    "maxExclusive",
+    "maxInclusive",
+    "maxLength",
+    "maxListLength",
+    "memberShape",
+    "minCount",
+    "minExclusive",
+    "minInclusive",
+    "minLength",
+    "minListLength",
+    "node",
+    "nodeByExpression",
+    "nodeKind",
+    "not",
+    "or",
+    "pattern",
+    "property",
+    "qualifiedMaxCount",
+    "qualifiedMinCount",
+    "qualifiedValueShape",
+    "qualifiedValueShapesDisjoint",
+    "reificationRequired",
+    "reifierShape",
+    "rootClass",
+    "singleLine",
+    "someValue",
+    "sparql",
+    "subsetOf",
+    "uniqueLang",
+    "uniqueMembers",
+    "uniqueValuesFor",
+    "xone",
+];
 const RDFS_CLASS: &str = "http://www.w3.org/2000/01/rdf-schema#Class";
 /// (sq-c1v3e) The datatype the SHACL syntax rules give every
 /// count/length parameter (`sh:minCount`, `sh:maxLength`, …).
 const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 
 pub(crate) fn sh(local: &str) -> String {
-    format!("{SH}{local}")
+    [SH, local].concat()
 }
 
 /// How a shape selects its focus nodes.
@@ -136,8 +191,10 @@ pub enum Component {
         min: Option<u64>,
         max: Option<u64>,
         disjoint: bool,
-        /// Sibling qualified value shapes (for sh:qualifiedValueShapesDisjoint).
-        siblings: Vec<usize>,
+        /// The qualified value shapes of all property shapes of the parent, each
+        /// after the id of its property shape. Those of the other property
+        /// shapes are the siblings for sh:qualifiedValueShapesDisjoint.
+        siblings: Arc<[(usize, usize)]>,
     },
     Closed {
         ignored: Vec<Term>,
@@ -176,12 +233,12 @@ pub enum Component {
     /// A SPARQL-based constraint COMPONENT (SHACL §6) that activated on
     /// this shape because the shape uses the component's parameter predicates.
     /// `component` indexes `ShapesModel::components`; `args` are the bound
-    /// parameter values, parallel to the component's `parameters` (one term each
-    /// — the first object found for a mandatory parameter; `None` for an absent
-    /// optional one). The validator pre-binds each as `$paramName`.
+    /// parameter values, each with its index into the component's `parameters` (an
+    /// absent optional one has no entry). A component with a sole parameter has one occurrence
+    /// per value of it. The validator pre-binds each as `$paramName`.
     CustomSparql {
         component: usize,
-        args: Vec<Option<Term>>,
+        args: Vec<(usize, Term)>,
         /// Index into the model's `path_validators` store of a
         /// per-shape validator with the shape's property path substituted for `$PATH`
         /// query variable (SHACL §6.3), present only when the shape is a PROPERTY
@@ -251,22 +308,6 @@ impl ComponentMeta {
     }
 }
 
-/// A declared `sh:parameter` of a SPARQL-based constraint component
-/// (SHACL §6.2): its predicate (`sh:path`), the pre-bound variable name and
-/// whether it is `sh:optional`.
-#[derive(Debug, Clone)]
-pub(crate) struct ComponentParameter {
-    /// The parameter's predicate IRI (`sh:path` of the parameter) — a shape
-    /// "uses" the parameter by carrying a triple with this predicate.
-    pub predicate: String,
-    /// The pre-bound variable name (`$name`): the parameter's `sh:name`, else the
-    /// local name of its predicate IRI (SHACL §6.2.1).
-    pub var: String,
-    /// `sh:optional true` — the parameter need not be present for the component
-    /// to activate (a mandatory parameter must be present).
-    pub optional: bool,
-}
-
 impl PreparedComponentValidator {
     /// Whether the validator query text references the `$PATH` / `?PATH` query
     /// variable — i.e. it must be re-parsed per property shape with the shape's
@@ -303,6 +344,8 @@ pub(crate) struct ComponentDef {
     /// The component's node (for diagnostics / `sh:sourceConstraintComponent`).
     pub node: Term,
     pub parameters: Vec<ComponentParameter>,
+    /// How many of `parameters` are not optional.
+    pub mandatory: usize,
     /// Generic validator (`sh:validator`) — used when no kind-specific one fits.
     pub validator: Option<PreparedComponentValidator>,
     /// `sh:nodeValidator` — preferred for node shapes.
@@ -413,6 +456,108 @@ pub struct Shape {
     pub(crate) deactivated_expr: Option<usize>,
 }
 
+impl Shape {
+    /// The shape at `node` without constraints: what it is before its statements are read.
+    fn new(node: Term) -> Shape {
+        Shape {
+            node,
+            path: None,
+            targets: Vec::new(),
+            components: Vec::new(),
+            component_meta: Vec::new(),
+            qualified_min_meta: Vec::new(),
+            qualified_max_meta: Vec::new(),
+            severity: sh("Violation"),
+            messages: Vec::new(),
+            deactivated: false,
+            conditions: Vec::new(),
+            property_children: Vec::new(),
+            value_expr: None,
+            value_constant: None,
+            default_constant: None,
+            default_expr: None,
+            deactivated_expr: None,
+        }
+    }
+}
+
+/// Puts the records of a batch of shapes in nested order. [`ShapesModel::shape_id`]
+/// parses one shape after the other, while the records of a shape belong
+/// at the place where the first shape that refers to it does so.
+struct RecordOrder {
+    first: usize,
+    /// The first referrer of each shape in the batch.
+    referrers: Vec<usize>,
+    /// The start of each shape and each first reference, with the record
+    /// counts at that point and the shape referred to.
+    marks: Vec<([usize; 2], Option<usize>)>,
+    /// The index in `marks` of the start of each shape parsed so far.
+    starts: Vec<usize>,
+}
+
+impl RecordOrder {
+    fn new(referrers: Vec<usize>, first: usize) -> Self {
+        Self {
+            first,
+            referrers,
+            marks: Vec::new(),
+            starts: Vec::new(),
+        }
+    }
+
+    fn start_shape(&mut self, at: [usize; 2]) {
+        self.starts.push(self.marks.len());
+        self.marks.push((at, None));
+    }
+
+    fn refer(&mut self, id: usize, at: [usize; 2]) {
+        let current = self.first + self.starts.len() - 1;
+        // The batch root has no referrer inside the batch.
+        let Some(index) = id.checked_sub(self.first).filter(|&i| i > 0) else {
+            return;
+        };
+        if self.referrers.get(index) == Some(&current) {
+            self.referrers[index] = usize::MAX;
+            self.marks.push((at, Some(id)));
+        }
+    }
+
+    fn restore(
+        self,
+        ill_formed: &mut Vec<IllFormedConstruct>,
+        failures: &mut Vec<PreBindingFailure>,
+    ) {
+        let base = self.marks[0].0;
+        if [ill_formed.len(), failures.len()] == base {
+            return;
+        }
+        // The records between two marks move together.
+        let mut order = Vec::with_capacity(self.marks.len());
+        let mut pending = vec![0];
+        while let Some(mark) = pending.pop() {
+            order.push(mark);
+            if let Some((_, Some(child))) = self.marks.get(mark + 1) {
+                pending.push(mark + 1);
+                pending.push(self.starts[child - self.first]);
+            }
+        }
+        self.reorder(ill_formed, 0, &order);
+        self.reorder(failures, 1, &order);
+    }
+
+    fn reorder<T>(&self, records: &mut Vec<T>, kind: usize, order: &[usize]) {
+        let base = self.marks[0].0[kind];
+        let end = records.len();
+        let mut moved: Vec<Option<T>> = records.drain(base..).map(Some).collect();
+        for &mark in order {
+            let start = self.marks[mark].0[kind];
+            let stop = self.marks.get(mark + 1).map_or(end, |(at, _)| at[kind]);
+            let segment = moved[start - base..stop - base].iter_mut();
+            records.extend(segment.filter_map(Option::take));
+        }
+    }
+}
+
 /// All shapes parsed from a shapes graph, indexed densely (cycle-safe).
 pub struct ShapesModel {
     #[cfg(feature = "shacl-af")]
@@ -420,6 +565,12 @@ pub struct ShapesModel {
     pub shapes: Vec<Shape>,
     pub(crate) source: Graph,
     by_node: FxHashMap<Term, usize>,
+    /// Set while [`Self::shape_id`] parses a batch of shapes.
+    records: Option<RecordOrder>,
+    /// Subjects of the statements that some `rdf:reifies` object names.
+    reified: rustc_hash::FxHashSet<oxrdf::NamedOrBlankNode>,
+    /// Nodes [`Self::register_expression_shapes`] has already walked.
+    expression_nodes: rustc_hash::FxHashSet<Term>,
     /// Shapes that have at least one target — the validation entry points.
     pub targeted: Vec<usize>,
     /// SPARQL-based constraints (`sh:sparql`), referenced by [`Component::Sparql`].
@@ -435,20 +586,16 @@ pub struct ShapesModel {
     /// [`Component::CustomSparql`]. The registry is keyed (for activation) on the
     /// mandatory parameter predicates each component declares.
     pub(crate) components: Vec<ComponentDef>,
+    /// The `(component, parameter)` indexes that each parameter predicate belongs to.
+    parameter_index: FxHashMap<Id, Vec<(usize, usize)>>,
     /// (sq-wys) Per-shape `sh:propertyValidator`s re-parsed with the
     /// shape's path substituted for the `$PATH` query variable (SHACL §6.3),
     /// referenced by [`Component::CustomSparql`]'s `path_validator` index. Kept
     /// off the public `Component` enum so the (crate-private) prepared-validator
     /// type is not exposed (same pattern as `sparql` / `expressions`).
     pub(crate) path_validators: Vec<PreparedComponentValidator>,
-    /// (sq-vg3y) Precomputed `sh:closed sh:ByTypes` property closures
-    /// (SHACL-1.2 §4.8.1 `collectProperties`): for each shapes-graph node, the
-    /// IRI properties reachable via `sh:property/sh:path` transitively through
-    /// `rdfs:subClassOf` / inbound `sh:targetClass` / `sh:node`. This
-    /// shapes-graph traversal is data-independent, so it is resolved ONCE here
-    /// (only when at least one ByTypes-closed shape exists) and unioned per value
-    /// node at eval time. Empty when no shape uses `sh:closed sh:ByTypes`.
-    pub(crate) by_types_closures: FxHashMap<Term, Vec<String>>,
+    /// The results of [`Self::by_types_nodes`] so far.
+    by_types_nodes: std::sync::Mutex<FxHashMap<String, Arc<FxHashSet<Term>>>>,
     /// (sq-mk9n, `shacl-af`) Parsed `sh:expression` node expressions,
     /// referenced by [`Component::Expression`]. Kept off the public `Component`
     /// enum so the (crate-private) node-expression type is not exposed.
@@ -479,6 +626,13 @@ pub struct ShapesModel {
     /// [`crate::validate_strict`] reports them as a failure (the W3C test-suite
     /// `sht:Failure` outcome). Empty for a well-formed shapes graph.
     pub(crate) ill_formed: Vec<IllFormedConstruct>,
+    /// How many of `ill_formed` are about the parameters of constraint components.
+    ill_formed_parameters: usize,
+    /// Whether a path or expression beyond the [`crate::expansion`] limits was left out.
+    /// Nothing may then depend on a node conforming.
+    pub(crate) incomplete: bool,
+    /// The constraints from the second and later values of components' sole parameters.
+    further_constraints: usize,
 }
 
 /// A SHACL-SPARQL processing failure: an admission violation recorded during
@@ -507,31 +661,74 @@ pub struct IllFormedConstruct {
 
 impl ShapesModel {
     pub fn parse(shapes_graph: &Graph) -> ShapesModel {
+        Self::parse_as(shapes_graph, SeverityPolicy::Shacl12)
+    }
+
+    /// [`Self::parse`] under the syntax rules of the given SHACL version.
+    pub(crate) fn parse_as(shapes_graph: &Graph, version: SeverityPolicy) -> ShapesModel {
         let g = GraphView::new(shapes_graph);
-        let mut m = ShapesModel {
+        crate::expansion::take_exceeded();
+        let mut m = crate::expansion::shared(&g, || Self::parse_graph(shapes_graph, version));
+        m.incomplete |= crate::expansion::take_exceeded();
+        m
+    }
+
+    /// A model without shapes.
+    fn new(source: Graph) -> ShapesModel {
+        ShapesModel {
             shapes: Vec::new(),
-            source: shapes_graph.fork(),
+            source,
             #[cfg(feature = "shacl-af")]
             rule_entailment: false,
             by_node: FxHashMap::default(),
+            records: None,
+            reified: Default::default(),
+            expression_nodes: Default::default(),
             targeted: Vec::new(),
             sparql: Vec::new(),
             select_exprs: Vec::new(),
             components: Vec::new(),
+            parameter_index: FxHashMap::default(),
             path_validators: Vec::new(),
-            by_types_closures: FxHashMap::default(),
+            by_types_nodes: Default::default(),
             #[cfg(feature = "shacl-af")]
             expressions: Vec::new(),
             pre_binding_failures: Vec::new(),
-            conformance_disallows: parse_conformance_disallows(&g),
+            conformance_disallows: None,
             ill_formed: Vec::new(),
-        };
+            ill_formed_parameters: 0,
+            incomplete: false,
+            further_constraints: 0,
+        }
+    }
+
+    fn parse_graph(shapes_graph: &Graph, version: SeverityPolicy) -> ShapesModel {
+        let g = GraphView::new(shapes_graph);
+        let mut m = Self::new(shapes_graph.fork());
+        m.conformance_disallows = parse_conformance_disallows(&g);
+        m.reified = g
+            .triples(None, Some(RDF_REIFIES), None)
+            .into_iter()
+            .filter_map(|[_, _, o]| match o {
+                Term::Triple(t) => Some(t.subject),
+                _ => None,
+            })
+            .collect();
 
         // SHACL §6: discover SPARQL-based constraint components FIRST, so
         // shape parsing can activate them against the parameter predicates a shape uses.
         // (sq-0mjfd) A component validator with an unsound pre-binding is
         // recorded as a failure (surfaced by `validate_strict`).
-        m.components = discover_components(&g, &mut m.pre_binding_failures);
+        m.components =
+            discover_components(&g, version, &mut m.pre_binding_failures, &mut m.ill_formed);
+        m.ill_formed_parameters = m.ill_formed.len();
+        for (c, component) in m.components.iter().enumerate() {
+            for (p, parameter) in component.parameters.iter().enumerate() {
+                if let Some(predicate) = g.pred_id(&parameter.predicate) {
+                    m.parameter_index.entry(predicate).or_default().push((c, p));
+                }
+            }
+        }
 
         // Unsupported entailment declarations remain strict failures. With
         // shacl-af, recognized SHACL 1.2 rule regimes execute before validation.
@@ -595,59 +792,8 @@ impl ShapesModel {
             .is_empty()
             || !g.subjects_of(&sh("conformsToShape")).is_empty()
         {
-            // Built-in constraint-component parameters, plus user-declared ones.
-            let mut parameters: rustc_hash::FxHashSet<String> = [
-                "and",
-                "class",
-                "closed",
-                "datatype",
-                "disjoint",
-                "equals",
-                "expression",
-                "flags",
-                "hasValue",
-                "ignoredProperties",
-                "in",
-                "languageIn",
-                "lessThan",
-                "lessThanOrEquals",
-                "maxCount",
-                "maxExclusive",
-                "maxInclusive",
-                "maxLength",
-                "maxListLength",
-                "memberShape",
-                "minCount",
-                "minExclusive",
-                "minInclusive",
-                "minLength",
-                "minListLength",
-                "node",
-                "nodeByExpression",
-                "nodeKind",
-                "not",
-                "or",
-                "pattern",
-                "property",
-                "qualifiedMaxCount",
-                "qualifiedMinCount",
-                "qualifiedValueShape",
-                "qualifiedValueShapesDisjoint",
-                "reificationRequired",
-                "reifierShape",
-                "rootClass",
-                "singleLine",
-                "someValue",
-                "sparql",
-                "subsetOf",
-                "uniqueLang",
-                "uniqueMembers",
-                "uniqueValuesFor",
-                "xone",
-            ]
-            .into_iter()
-            .map(sh)
-            .collect();
+            let mut parameters: FxHashSet<String> =
+                BUILT_IN_PARAMETERS.iter().map(|name| sh(name)).collect();
             parameters.extend(
                 m.components
                     .iter()
@@ -678,27 +824,18 @@ impl ShapesModel {
             if children.len() < 2 {
                 continue;
             }
-            let mut quals: Vec<(usize, Vec<usize>)> = Vec::new(); // (child, its qualified shapes)
+            let mut quals: Vec<(usize, usize)> = Vec::new(); // (child, its qualified shape)
             for &c in &children {
-                let qs: Vec<usize> = m.shapes[c]
-                    .components
-                    .iter()
-                    .filter_map(|comp| match comp {
-                        Component::Qualified { shape, .. } => Some(*shape),
-                        _ => None,
-                    })
-                    .collect();
-                quals.push((c, qs));
+                quals.extend(m.shapes[c].components.iter().filter_map(|comp| match comp {
+                    Component::Qualified { shape, .. } => Some((c, *shape)),
+                    _ => None,
+                }));
             }
-            for (child, _) in &quals {
-                let siblings: Vec<usize> = quals
-                    .iter()
-                    .filter(|(c, _)| c != child)
-                    .flat_map(|(_, qs)| qs.iter().copied())
-                    .collect();
-                for comp in &mut m.shapes[*child].components {
-                    if let Component::Qualified { siblings: s, .. } = comp {
-                        *s = siblings.clone();
+            let quals: Arc<[(usize, usize)]> = quals.into();
+            for child in children {
+                for comp in &mut m.shapes[child].components {
+                    if let Component::Qualified { siblings, .. } = comp {
+                        *siblings = quals.clone();
                     }
                 }
             }
@@ -712,28 +849,155 @@ impl ShapesModel {
         #[cfg(feature = "shacl-af")]
         m.parse_expression_constraints(shapes_graph);
 
-        // (sq-vg3y) Resolve the data-independent `sh:closed sh:ByTypes`
-        // property closures once (only if any shape uses that mode).
-        if m.shapes.iter().any(|s| {
-            s.components
-                .iter()
-                .any(|c| matches!(c, Component::Closed { by_types: true, .. }))
-        }) {
-            m.by_types_closures = compute_by_types_closures(&g);
-        }
-
         // Validation entry points: shapes with targets.
         m.targeted = (0..m.shapes.len())
             .filter(|&i| !m.shapes[i].targets.is_empty())
             .collect();
+        m.check_parameter_values(&g);
         m
     }
 
-    /// (sq-vg3y) The precomputed `sh:closed sh:ByTypes` property closure
-    /// for a shapes-graph node, or `None` if the node pulls in no properties (e.g.
-    /// a data class with no shapes-graph footprint). See [`Self::by_types_closures`].
-    pub(crate) fn by_types_closure(&self, node: &Term) -> Option<&Vec<String>> {
-        self.by_types_closures.get(node)
+    /// "Shapes that do not conform with the constraints declared for the parameters are
+    /// ill-formed": checks the parameter values that shapes give to constraint components
+    /// against the declarations, as far as [`is_value_check`] constraints decide it.
+    fn check_parameter_values(&mut self, g: &GraphView) {
+        if self.components.is_empty() {
+            return;
+        }
+        let already_recorded = self.ill_formed.len();
+        let unconstrained: FxHashSet<Id> = ["path", "optional", "name", "description", "order"]
+            .map(sh)
+            .iter()
+            .map(String::as_str)
+            .chain([RDF_TYPE])
+            .filter_map(|predicate| g.pred_id(predicate))
+            .collect();
+        // One shape per constrained declaration node, with nothing but its value checks.
+        let mut declarations = Self::new(self.source.fork());
+        let mut members_read = 0;
+        'components: for component in &self.components {
+            for parameter in &component.parameters {
+                // Built-in parameters have their own syntax rules, and vocabularies that
+                // declare them can be stricter.
+                let built_in = parameter.predicate.strip_prefix(SH);
+                if built_in.is_some_and(|name| BUILT_IN_PARAMETERS.contains(&name)) {
+                    continue;
+                }
+                for node in &parameter.nodes {
+                    if declarations.by_node.contains_key(node)
+                        || g.predicate_ids(node).is_subset(&unconstrained)
+                    {
+                        continue;
+                    }
+                    // Declarations can share a list, and each reads it.
+                    let within_limit = ["datatype", "nodeKind", "languageIn", "in"]
+                        .iter()
+                        .flat_map(|list| g.objects(node, &sh(list)))
+                        .all(|list| {
+                            let members = g.list(&list).len();
+                            crate::expansion::count(&mut members_read, members, g)
+                        });
+                    if !within_limit {
+                        self.ill_formed.push(IllFormedConstruct {
+                            node: node.clone(),
+                            predicate: sh("parameter"),
+                            message: "the parameter declarations list too many values to check"
+                                .to_string(),
+                        });
+                        break 'components;
+                    }
+                    let mut shape = Shape::new(node.clone());
+                    shape.path = Some(Path::Predicate(parameter.predicate.clone()));
+                    shape.deactivated = g.objects(node, &sh("deactivated")).iter().any(
+                        |o| !matches!(o, Term::Literal(l) if matches!(l.value(), "false" | "0")),
+                    );
+                    declarations.parse_value_ranges(g, node, &mut shape.components);
+                    declarations.parse_value_sets(g, node, &mut shape.components);
+                    shape.components.retain(is_value_check);
+                    self.attach_component_meta(g, node, &mut shape);
+                    let id = declarations.shapes.len();
+                    declarations.by_node.insert(node.clone(), id);
+                    declarations.shapes.push(shape);
+                }
+            }
+        }
+        // A declaration that is also in `self.shapes` has these on record already.
+        self.ill_formed.extend(
+            declarations
+                .ill_formed
+                .iter()
+                .filter(|construct| !self.by_node.contains_key(&construct.node))
+                .cloned(),
+        );
+
+        let mut uses: Vec<(&Term, &ComponentParameter)> = Vec::new();
+        for shape in &self.shapes {
+            let mut previous = None;
+            for occurrence in &shape.components {
+                let Component::CustomSparql {
+                    component, args, ..
+                } = occurrence
+                else {
+                    continue;
+                };
+                // The occurrences for the values of a sole parameter are adjacent.
+                if previous.replace(*component) == Some(*component) {
+                    continue;
+                }
+                let parameters = &self.components[*component].parameters;
+                uses.extend(args.iter().map(|(p, _)| (&shape.node, &parameters[*p])));
+            }
+        }
+        let violations = crate::eval::violating(
+            &declarations,
+            uses.into_iter().map(|(node, parameter)| {
+                let ids = parameter.nodes.iter();
+                let ids = ids.filter_map(|n| declarations.by_node.get(n).copied());
+                ((node, parameter), node, ids)
+            }),
+        );
+        for (node, parameter) in violations {
+            self.ill_formed.push(IllFormedConstruct {
+                node: node.clone(),
+                predicate: parameter.predicate.clone(),
+                message: format!(
+                    "the value of <{}> violates the constraints that its parameter declares",
+                    parameter.predicate
+                ),
+            });
+        }
+        self.ill_formed_parameters += self.ill_formed.len() - already_recorded;
+    }
+
+    /// The shapes-graph nodes for which `sh:closed sh:ByTypes` allows `property`,
+    /// by the `collectProperties` algorithm of SHACL 1.2 §4.8.1 read backwards.
+    /// A node allows the paths of its property shapes and what its superclasses,
+    /// the shapes that target it by class and the shapes it names via
+    /// `sh:node` allow.
+    pub(crate) fn by_types_nodes(&self, property: &str) -> Arc<FxHashSet<Term>> {
+        if let Some(nodes) = self.by_types_nodes.lock().unwrap().get(property) {
+            return nodes.clone();
+        }
+        let g = GraphView::new(&self.source);
+        let path = iri(property);
+        let mut pending: Vec<Term> = g
+            .subjects(&sh("path"), &path)
+            .iter()
+            .filter(|shape| g.object(shape, &sh("path")).as_ref() == Some(&path))
+            .flat_map(|shape| g.subjects(&sh("property"), shape))
+            .collect();
+        let mut nodes = FxHashSet::default();
+        while let Some(node) = pending.pop() {
+            if nodes.insert(node.clone()) {
+                pending.extend(g.subjects(RDFS_SUBCLASS_OF, &node));
+                pending.extend(g.objects(&node, &sh("targetClass")));
+                pending.extend(g.subjects(&sh("node"), &node));
+            }
+        }
+        let nodes = Arc::new(nodes);
+        let mut known = self.by_types_nodes.lock().unwrap();
+        known.insert(property.to_string(), nodes.clone());
+        nodes
     }
 
     /// (sq-0mjfd) The SHACL-SPARQL pre-binding FAILURES discovered while
@@ -759,6 +1023,13 @@ impl ShapesModel {
     /// construct-local; it is NOT a full SHACL-of-SHACL syntax check (README).
     pub fn ill_formed(&self) -> &[IllFormedConstruct] {
         &self.ill_formed
+    }
+
+    /// Whether an ill-formed construct or a rejected query makes the verdicts of shapes
+    /// unreliable. Breaches of the parameter rules of constraint components do not count:
+    /// they are reported, and the rest of the model stands.
+    pub(crate) fn has_unreliable_shapes(&self) -> bool {
+        self.ill_formed.len() > self.ill_formed_parameters || !self.pre_binding_failures.is_empty()
     }
 
     /// (sq-11a) Records one ill-formed construct (see [`Self::ill_formed`]).
@@ -841,32 +1112,12 @@ impl ShapesModel {
 
     /// Intern a shape or rule's conditions and their shape-class superclasses.
     pub(crate) fn condition_ids(&mut self, g: &GraphView, owner: &Term) -> Vec<usize> {
-        let mut conditions = Vec::new();
-        let is_shape_class = |node: &Term| {
-            g.is_instance_of(node, &iri(&sh("ShapeClass")))
-                || (g.is_instance_of(node, &iri(&sh("NodeShape")))
-                    && g.is_instance_of(node, &iri(RDFS_CLASS)))
-        };
-        let mut visited = rustc_hash::FxHashSet::default();
         for condition in g.objects(owner, &sh("condition")) {
             if !matches!(condition, Term::NamedNode(_) | Term::BlankNode(_)) {
                 self.record_ill_formed(owner, "condition", "expected a shape".into());
-                continue;
             }
-            if is_shape_class(&condition) {
-                let mut pending = g.objects(&condition, RDFS_SUBCLASS_OF);
-                while let Some(class) = pending.pop() {
-                    if visited.insert(class.clone()) {
-                        if is_shape_class(&class) {
-                            conditions.push(class.clone());
-                        }
-                        pending.extend(g.objects(&class, RDFS_SUBCLASS_OF));
-                    }
-                }
-            }
-            conditions.push(condition);
         }
-        crate::view::dedup(conditions)
+        condition_terms(g, owner)
             .iter()
             .map(|condition| self.shape_id(g, condition))
             .collect()
@@ -905,7 +1156,7 @@ impl ShapesModel {
         // Register any inline filter shapes the expressions reference (best-effort)
         // so `sh:filterShape` / function filter shapes resolve at eval time.
         for (_, expr, is_nbe) in &pending {
-            self.register_expression_shapes(shapes_graph, expr, 0);
+            self.register_expression_shapes(shapes_graph, expr);
             // A `sh:nodeByExpression` whose expression names a node shape as a
             // constant IRI must have that shape parsed so conformance can be
             // checked at eval time (it may not be a target-bearing root).
@@ -968,29 +1219,34 @@ impl ShapesModel {
     /// constraint parse does, so a `findFirst`/`matchAll`/`nodesMatching`/
     /// `filterShape` over an anonymous `[ … ]` shape resolves at eval time.
     pub(crate) fn register_node_expr_shapes(&mut self, shapes_graph: &Graph, expr: &Term) {
-        self.register_expression_shapes(shapes_graph, expr, 0);
+        self.register_expression_shapes(shapes_graph, expr);
     }
 
     /// Walks an expression term registering inline `sh:filterShape` / function
     /// filter shapes (`shnex:`/`sh:` `findFirst`/`matchAll`/`nodesMatching`) as
-    /// shapes so they resolve. Depth-bounded against pathological cyclic graphs.
-    fn register_expression_shapes(&mut self, shapes_graph: &Graph, term: &Term, depth: usize) {
-        if depth > 64 || matches!(term, Term::Literal(_)) {
-            return;
-        }
-        let g = GraphView::new(shapes_graph);
+    /// shapes so they resolve. Each node is walked once per model.
+    fn register_expression_shapes(&mut self, shapes_graph: &Graph, expr: &Term) {
         const SHNEX: &str = "http://www.w3.org/ns/shacl-node-expr#";
-        for local in ["filterShape", "findFirst", "matchAll", "nodesMatching"] {
-            for pred in [format!("{SHNEX}{local}"), sh(local)] {
-                if let Some(shape_term) = g.object(term, &pred) {
+        let g = GraphView::new(shapes_graph);
+        let predicates: Vec<String> = ["filterShape", "findFirst", "matchAll", "nodesMatching"]
+            .into_iter()
+            .flat_map(|local| [format!("{SHNEX}{local}"), sh(local)])
+            .collect();
+        let mut pending = vec![expr.clone()];
+        while let Some(term) = pending.pop() {
+            if matches!(term, Term::Literal(_)) || !self.expression_nodes.insert(term.clone()) {
+                continue;
+            }
+            for pred in &predicates {
+                if let Some(shape_term) = g.object(&term, pred) {
                     self.ensure_shape(shapes_graph, &shape_term);
                 }
             }
-        }
-        // Recurse into nested operand expressions / list members.
-        for (_, obj) in g.predicate_objects(term) {
-            if matches!(obj, Term::BlankNode(_)) {
-                self.register_expression_shapes(shapes_graph, &obj, depth + 1);
+            // Nested operand expressions and list members, first one on top.
+            for (_, operand) in g.predicate_objects(&term).into_iter().rev() {
+                if matches!(operand, Term::BlankNode(_)) {
+                    pending.push(operand);
+                }
             }
         }
     }
@@ -1015,44 +1271,66 @@ impl ShapesModel {
             return Some(id);
         }
         let g = GraphView::new(shapes_graph);
-        Some(self.shape_id(&g, node))
+        let before = crate::expansion::take_exceeded();
+        let id = self.shape_id(&g, node);
+        self.incomplete |= crate::expansion::take_exceeded();
+        if before {
+            crate::expansion::exceed();
+        }
+        Some(id)
     }
 
-    /// The id of the shape rooted at `node`, parsing it (and, recursively, the
-    /// shapes it references) on first sight. A placeholder breaks cycles.
+    /// The id of the shape rooted at `node`, parsing it and the shapes it
+    /// refers to on first sight.
     fn shape_id(&mut self, g: &GraphView, node: &Term) -> usize {
+        let at = self.record_counts();
         if let Some(&id) = self.by_node.get(node) {
+            if let Some(records) = &mut self.records {
+                records.refer(id, at);
+            }
             return id;
         }
-        let id = self.shapes.len();
-        self.by_node.insert(node.clone(), id);
-        self.shapes.push(Shape {
-            node: node.clone(),
-            path: None,
-            targets: Vec::new(),
-            components: Vec::new(),
-            component_meta: Vec::new(),
-            qualified_min_meta: Vec::new(),
-            qualified_max_meta: Vec::new(),
-            severity: sh("Violation"),
-            messages: Vec::new(),
-            deactivated: false,
-            conditions: Vec::new(),
-            property_children: Vec::new(),
-            value_expr: None,
-            value_constant: None,
-            default_constant: None,
-            default_expr: None,
-            deactivated_expr: None,
-        });
-        let mut parsed = self.parse_shape(g, node);
-        // (sq-pb0wm) Resolve per-constraint-statement RDF-1.2
-        // reified-annotation overrides AFTER the components are built, so the
-        // parallel `component_meta` vector is index-aligned with `components`. A
-        // no-op (and cheap) when the shape carries no `{| … |}` annotation.
-        self.attach_component_meta(g, node, &mut parsed);
-        self.shapes[id] = parsed;
-        id
+        // Every shape reachable from here gets its id first, depth first in
+        // the order `parse_shape` refers to them. The parse below then finds
+        // each reference registered, cyclic ones included.
+        let first = self.shapes.len();
+        let mut referrers = Vec::new();
+        let mut pending = vec![(node.clone(), first)];
+        while let Some((node, referrer)) = pending.pop() {
+            if self.by_node.contains_key(&node) {
+                continue;
+            }
+            let id = self.shapes.len();
+            let refs = shape_refs(g, &node).into_iter().rev();
+            pending.extend(refs.map(|child| (child, id)));
+            referrers.push(referrer);
+            self.by_node.insert(node.clone(), id);
+            self.shapes.push(Shape::new(node));
+        }
+        let batch = first..self.shapes.len();
+        let outer = self.records.replace(RecordOrder::new(referrers, first));
+        for id in batch {
+            let at = self.record_counts();
+            if let Some(records) = &mut self.records {
+                records.start_shape(at);
+            }
+            let node = self.shapes[id].node.clone();
+            let mut parsed = self.parse_shape(g, &node);
+            // (sq-pb0wm) Resolve per-constraint-statement RDF-1.2
+            // reified-annotation overrides AFTER the components are built, so the
+            // parallel `component_meta` vector is index-aligned with `components`. A
+            // no-op (and cheap) when the shape carries no `{| … |}` annotation.
+            self.attach_component_meta(g, &node, &mut parsed);
+            self.shapes[id] = parsed;
+        }
+        if let Some(records) = std::mem::replace(&mut self.records, outer) {
+            records.restore(&mut self.ill_formed, &mut self.pre_binding_failures);
+        }
+        first
+    }
+
+    fn record_counts(&self) -> [usize; 2] {
+        [self.ill_formed.len(), self.pre_binding_failures.len()]
     }
 
     /// (sq-pb0wm) Populates `shape.component_meta` (index-aligned with
@@ -1077,7 +1355,12 @@ impl ShapesModel {
         // Short-circuit: nothing reifies a statement of this shape ⇒ no overrides.
         // (`rdf:reifies` objects are triple-terms; we only need the cheap presence
         // check that SOME reifier names this shape node as the triple subject.)
-        if !shape_has_reified_statement(g, node) {
+        let subject = match node {
+            Term::NamedNode(n) => n.clone().into(),
+            Term::BlankNode(b) => b.clone().into(),
+            _ => return,
+        };
+        if !self.reified.contains(&subject) {
             return;
         }
         for (i, comp) in shape.components.iter().enumerate() {
@@ -1134,7 +1417,183 @@ impl ShapesModel {
         }
     }
 
+    /// The value type, count, range and string constraints of `node`.
+    fn parse_value_ranges(&mut self, g: &GraphView, node: &Term, c: &mut Vec<Component>) {
+        // (sq-vg3y) `sh:datatype` / `sh:nodeKind` accept either a single
+        // IRI or the SHACL-1.2 disjunctive SHACL-list form (`( a b )`). `iri_set`
+        // returns the IRI set for either spelling; an empty set (e.g. a literal
+        // object, or an ill-formed list) contributes no constraint.
+        for o in g.objects(node, &sh("datatype")) {
+            // (sq-11a) Recorded when ill-formed; built as before.
+            self.check_iri_or_iri_list(g, node, "datatype", &o);
+            let dts = iri_set(g, &o);
+            if !dts.is_empty() {
+                c.push(Component::Datatype(dts));
+            }
+        }
+        for o in g.objects(node, &sh("nodeKind")) {
+            // (sq-11a) Recorded when ill-formed; built as before.
+            self.check_iri_or_iri_list(g, node, "nodeKind", &o);
+            let kinds = iri_set(g, &o);
+            // (sq-ehq4g) Each kind must be one of the SIX sh:* node
+            // kinds (SHACL §4.6.1); recorded when not, then built as before (an
+            // unknown kind matches no value node at eval, unchanged).
+            for kind in &kinds {
+                if !is_node_kind_iri(kind) {
+                    self.record_ill_formed(
+                        node,
+                        "nodeKind",
+                        format!(
+                            "the value of sh:nodeKind must be one of the six sh:* node kinds, got <{}>",
+                            kind
+                        ),
+                    );
+                }
+            }
+            if !kinds.is_empty() {
+                c.push(Component::NodeKind(kinds));
+            }
+        }
+        for (pred, ctor) in [
+            ("minCount", Component::MinCount as fn(u64) -> Component),
+            ("maxCount", Component::MaxCount as fn(u64) -> Component),
+            ("minLength", Component::MinLength as fn(u64) -> Component),
+            ("maxLength", Component::MaxLength as fn(u64) -> Component),
+        ] {
+            for o in g.objects(node, &sh(pred)) {
+                // (sq-11a / sq-c1v3e) Recorded when not an
+                // xsd:integer-typed integer literal; built exactly as before (a
+                // `"3"^^xsd:string` still builds the component leniently).
+                self.check_integer_literal(node, pred, &o);
+                if let Term::Literal(l) = &o {
+                    if let Ok(n) = l.value().parse::<u64>() {
+                        c.push(ctor(n));
+                    }
+                }
+            }
+        }
+        for (pred, ctor) in [
+            (
+                "minExclusive",
+                Component::MinExclusive as fn(Term) -> Component,
+            ),
+            (
+                "minInclusive",
+                Component::MinInclusive as fn(Term) -> Component,
+            ),
+            (
+                "maxExclusive",
+                Component::MaxExclusive as fn(Term) -> Component,
+            ),
+            (
+                "maxInclusive",
+                Component::MaxInclusive as fn(Term) -> Component,
+            ),
+        ] {
+            for o in g.objects(node, &sh(pred)) {
+                // (sq-11a) A non-literal range comparand is ill-formed
+                // (syntax rule: a literal); recorded, and still built as before
+                // (at eval nothing compares against it, unchanged).
+                if !matches!(o, Term::Literal(_)) {
+                    self.record_ill_formed(
+                        node,
+                        pred,
+                        format!("the value of sh:{} must be a literal", pred),
+                    );
+                }
+                c.push(ctor(o));
+            }
+        }
+        // (sq-11a) A non-literal sh:flags is ill-formed (syntax rule: a
+        // string literal); recorded, then ignored exactly as before. (An
+        // uncompilable REGEX stays an eval-time diagnostic, NOT a failure — the
+        // documented Rust-vs-XPath regex-dialect boundary, sq-lz99x.)
+        if let Some(o) = g.object(node, &sh("flags")) {
+            if !matches!(o, Term::Literal(_)) {
+                self.record_ill_formed(
+                    node,
+                    "flags",
+                    "the value of sh:flags must be a string literal".to_string(),
+                );
+            }
+        }
+        let flags = g.str_object(node, &sh("flags"));
+        for o in g.objects(node, &sh("pattern")) {
+            if let Term::Literal(l) = &o {
+                c.push(Component::Pattern {
+                    source: l.value().to_string(),
+                    flags: flags.clone(),
+                });
+            } else {
+                // (sq-11a) Recorded, then skipped exactly as before.
+                self.record_ill_formed(
+                    node,
+                    "pattern",
+                    "the value of sh:pattern must be a string literal".to_string(),
+                );
+            }
+        }
+        for o in g.objects(node, &sh("languageIn")) {
+            // (sq-11a) The value must be a well-formed SHACL list of
+            // literals; recorded when not, then built leniently as before.
+            match g.list_strict(&o) {
+                Some(members) if members.iter().all(|m| matches!(m, Term::Literal(_))) => {}
+                Some(_) => self.record_ill_formed(
+                    node,
+                    "languageIn",
+                    "every member of the sh:languageIn list must be a string literal".to_string(),
+                ),
+                None => self.record_ill_formed(
+                    node,
+                    "languageIn",
+                    "the value of sh:languageIn must be a well-formed SHACL list".to_string(),
+                ),
+            }
+            let tags: Vec<String> = g
+                .list(&o)
+                .into_iter()
+                .filter_map(|t| match t {
+                    Term::Literal(l) => Some(l.value().to_string()),
+                    _ => None,
+                })
+                .collect();
+            c.push(Component::LanguageIn(tags));
+        }
+        if matches!(g.object(node, &sh("uniqueLang")), Some(Term::Literal(l)) if l.value() == "true")
+        {
+            c.push(Component::UniqueLang);
+        }
+    }
+
+    /// `sh:singleLine`, `sh:hasValue` and `sh:in`.
+    fn parse_value_sets(&mut self, g: &GraphView, node: &Term, c: &mut Vec<Component>) {
+        // (sq-sx15d) `sh:singleLine true` (SHACL 1.2): string values must
+        // contain no line-break characters. `sh:singleLine false` (or any non-true
+        // object) imposes no constraint.
+        if matches!(g.object(node, &sh("singleLine")), Some(Term::Literal(l)) if l.value() == "true")
+        {
+            c.push(Component::SingleLine);
+        }
+        for o in g.objects(node, &sh("hasValue")) {
+            c.push(Component::HasValue(o));
+        }
+        for o in g.objects(node, &sh("in")) {
+            // (sq-11a) The value must be a well-formed SHACL list;
+            // recorded when not, then built leniently (truncated tail) as before.
+            if g.list_strict(&o).is_none() {
+                self.record_ill_formed(
+                    node,
+                    "in",
+                    "the value of sh:in must be a well-formed SHACL list".to_string(),
+                );
+            }
+            let members = g.list(&o);
+            c.push(Component::In(members));
+        }
+    }
+
     fn parse_shape(&mut self, g: &GraphView, node: &Term) -> Shape {
+        let g = &NodeView::new(g, node);
         // (sq-11a) An unparsable `sh:path` expression (or more than one
         // `sh:path` value — the syntax rules require exactly one) is ill-formed:
         // recorded for the strict channel, then skipped exactly as before (the
@@ -1316,150 +1775,7 @@ impl ShapesModel {
                 _ => c.push(Component::Class(o)),
             }
         }
-        // (sq-vg3y) `sh:datatype` / `sh:nodeKind` accept either a single
-        // IRI or the SHACL-1.2 disjunctive SHACL-list form (`( a b )`). `iri_set`
-        // returns the IRI set for either spelling; an empty set (e.g. a literal
-        // object, or an ill-formed list) contributes no constraint.
-        for o in g.objects(node, &sh("datatype")) {
-            // (sq-11a) Recorded when ill-formed; built as before.
-            self.check_iri_or_iri_list(g, node, "datatype", &o);
-            let dts = iri_set(g, &o);
-            if !dts.is_empty() {
-                c.push(Component::Datatype(dts));
-            }
-        }
-        for o in g.objects(node, &sh("nodeKind")) {
-            // (sq-11a) Recorded when ill-formed; built as before.
-            self.check_iri_or_iri_list(g, node, "nodeKind", &o);
-            let kinds = iri_set(g, &o);
-            // (sq-ehq4g) Each kind must be one of the SIX sh:* node
-            // kinds (SHACL §4.6.1); recorded when not, then built as before (an
-            // unknown kind matches no value node at eval, unchanged).
-            for kind in &kinds {
-                if !is_node_kind_iri(kind) {
-                    self.record_ill_formed(
-                        node,
-                        "nodeKind",
-                        format!(
-                            "the value of sh:nodeKind must be one of the six sh:* node kinds, got <{}>",
-                            kind
-                        ),
-                    );
-                }
-            }
-            if !kinds.is_empty() {
-                c.push(Component::NodeKind(kinds));
-            }
-        }
-        for (pred, ctor) in [
-            ("minCount", Component::MinCount as fn(u64) -> Component),
-            ("maxCount", Component::MaxCount as fn(u64) -> Component),
-            ("minLength", Component::MinLength as fn(u64) -> Component),
-            ("maxLength", Component::MaxLength as fn(u64) -> Component),
-        ] {
-            for o in g.objects(node, &sh(pred)) {
-                // (sq-11a / sq-c1v3e) Recorded when not an
-                // xsd:integer-typed integer literal; built exactly as before (a
-                // `"3"^^xsd:string` still builds the component leniently).
-                self.check_integer_literal(node, pred, &o);
-                if let Term::Literal(l) = &o {
-                    if let Ok(n) = l.value().parse::<u64>() {
-                        c.push(ctor(n));
-                    }
-                }
-            }
-        }
-        for (pred, ctor) in [
-            (
-                "minExclusive",
-                Component::MinExclusive as fn(Term) -> Component,
-            ),
-            (
-                "minInclusive",
-                Component::MinInclusive as fn(Term) -> Component,
-            ),
-            (
-                "maxExclusive",
-                Component::MaxExclusive as fn(Term) -> Component,
-            ),
-            (
-                "maxInclusive",
-                Component::MaxInclusive as fn(Term) -> Component,
-            ),
-        ] {
-            for o in g.objects(node, &sh(pred)) {
-                // (sq-11a) A non-literal range comparand is ill-formed
-                // (syntax rule: a literal); recorded, and still built as before
-                // (at eval nothing compares against it, unchanged).
-                if !matches!(o, Term::Literal(_)) {
-                    self.record_ill_formed(
-                        node,
-                        pred,
-                        format!("the value of sh:{} must be a literal", pred),
-                    );
-                }
-                c.push(ctor(o));
-            }
-        }
-        // (sq-11a) A non-literal sh:flags is ill-formed (syntax rule: a
-        // string literal); recorded, then ignored exactly as before. (An
-        // uncompilable REGEX stays an eval-time diagnostic, NOT a failure — the
-        // documented Rust-vs-XPath regex-dialect boundary, sq-lz99x.)
-        if let Some(o) = g.object(node, &sh("flags")) {
-            if !matches!(o, Term::Literal(_)) {
-                self.record_ill_formed(
-                    node,
-                    "flags",
-                    "the value of sh:flags must be a string literal".to_string(),
-                );
-            }
-        }
-        let flags = g.str_object(node, &sh("flags"));
-        for o in g.objects(node, &sh("pattern")) {
-            if let Term::Literal(l) = &o {
-                c.push(Component::Pattern {
-                    source: l.value().to_string(),
-                    flags: flags.clone(),
-                });
-            } else {
-                // (sq-11a) Recorded, then skipped exactly as before.
-                self.record_ill_formed(
-                    node,
-                    "pattern",
-                    "the value of sh:pattern must be a string literal".to_string(),
-                );
-            }
-        }
-        for o in g.objects(node, &sh("languageIn")) {
-            // (sq-11a) The value must be a well-formed SHACL list of
-            // literals; recorded when not, then built leniently as before.
-            match g.list_strict(&o) {
-                Some(members) if members.iter().all(|m| matches!(m, Term::Literal(_))) => {}
-                Some(_) => self.record_ill_formed(
-                    node,
-                    "languageIn",
-                    "every member of the sh:languageIn list must be a string literal".to_string(),
-                ),
-                None => self.record_ill_formed(
-                    node,
-                    "languageIn",
-                    "the value of sh:languageIn must be a well-formed SHACL list".to_string(),
-                ),
-            }
-            let tags: Vec<String> = g
-                .list(&o)
-                .into_iter()
-                .filter_map(|t| match t {
-                    Term::Literal(l) => Some(l.value().to_string()),
-                    _ => None,
-                })
-                .collect();
-            c.push(Component::LanguageIn(tags));
-        }
-        if matches!(g.object(node, &sh("uniqueLang")), Some(Term::Literal(l)) if l.value() == "true")
-        {
-            c.push(Component::UniqueLang);
-        }
+        self.parse_value_ranges(g, node, c);
         // (sq-sx15d) `sh:equals` / `sh:disjoint` / `sh:lessThan` /
         // `sh:lessThanOrEquals` / `sh:subsetOf` carry a comparand SHACL property
         // PATH in SHACL 1.2 (often an RDF-list sequence), not just a predicate
@@ -1494,29 +1810,7 @@ impl ShapesModel {
         for o in g.objects(node, &sh("rootClass")) {
             c.push(Component::RootClass(o));
         }
-        // (sq-sx15d) `sh:singleLine true` (SHACL 1.2): string values must
-        // contain no line-break characters. `sh:singleLine false` (or any non-true
-        // object) imposes no constraint.
-        if matches!(g.object(node, &sh("singleLine")), Some(Term::Literal(l)) if l.value() == "true")
-        {
-            c.push(Component::SingleLine);
-        }
-        for o in g.objects(node, &sh("hasValue")) {
-            c.push(Component::HasValue(o));
-        }
-        for o in g.objects(node, &sh("in")) {
-            // (sq-11a) The value must be a well-formed SHACL list;
-            // recorded when not, then built leniently (truncated tail) as before.
-            if g.list_strict(&o).is_none() {
-                self.record_ill_formed(
-                    node,
-                    "in",
-                    "the value of sh:in must be a well-formed SHACL list".to_string(),
-                );
-            }
-            let members = g.list(&o);
-            c.push(Component::In(members));
-        }
+        self.parse_value_sets(g, node, c);
         // (sq-vg3y) `sh:maxListLength` / `sh:minListLength` (SHACL-1.2):
         // value nodes must be SHACL lists with at most / at least N members.
         for (pred, ctor) in [
@@ -1760,7 +2054,7 @@ impl ShapesModel {
                     g.object(node, &sh("qualifiedValueShapesDisjoint")),
                     Some(Term::Literal(l)) if l.value() == "true"
                 ),
-                siblings: Vec::new(),
+                siblings: Arc::default(),
             });
         }
 
@@ -1812,53 +2106,90 @@ impl ShapesModel {
 
         // SHACL §6: activate each declared constraint component whose
         // MANDATORY parameter predicates the shape all uses. The bound parameter
-        // values (one object per parameter; `None` for an absent optional one)
-        // are captured now and pre-bound as `$paramName` at evaluation time.
+        // values are captured now and pre-bound as `$paramName` at evaluation time.
         // The shape's SPARQL property-path form, used for `$PATH` pre-binding on
         // property-shape component activations (computed once).
         let path_pp = shape_path.as_ref().and_then(Path::to_sparql_property_path);
-        // Collect activations first: the `self.components` borrow below is
-        // immutable, so the per-shape `$PATH` re-parse (which pushes into
-        // `self.path_validators`) is deferred to after the loop.
-        let mut activations: Vec<(usize, Vec<Option<Term>>, Option<PreparedComponentValidator>)> =
-            Vec::new();
-        for (cidx, comp) in self.components.iter().enumerate() {
-            let mut args: Vec<Option<Term>> = Vec::with_capacity(comp.parameters.len());
-            let mut activates = true;
-            for p in &comp.parameters {
-                let value = g.object(node, &p.predicate);
-                if value.is_none() && !p.optional {
-                    activates = false;
-                    break;
+        // The values of the parameters in use, per component.
+        let mut used: BTreeMap<usize, BTreeMap<usize, Arc<[Term]>>> = BTreeMap::new();
+        if !self.parameter_index.is_empty() {
+            for predicate in g.predicate_ids(node) {
+                let mut values: Option<Arc<[Term]>> = None;
+                for &(c, p) in self.parameter_index.get(&predicate).into_iter().flatten() {
+                    let predicate = &self.components[c].parameters[p].predicate;
+                    let values = values.get_or_insert_with(|| g.objects(node, predicate).into());
+                    used.entry(c).or_default().insert(p, values.clone());
                 }
-                args.push(value);
             }
-            if activates && !comp.parameters.is_empty() {
-                // On a property shape, pre-bind `$PATH` (SHACL §6.3):
-                // re-parse the chosen validator with the shape's property-path
-                // expression substituted for the `$PATH` query variable. `$PATH`
-                // is a property PATH (not a term), so — like the §5.2 `sh:sparql`
-                // path — it is a textual substitution rather than a VALUES row.
-                let path_validator = path_pp.as_deref().and_then(|pp| {
+        }
+        let mut repeated: Vec<IllFormedConstruct> = Vec::new();
+        let mut left_out: Vec<IllFormedConstruct> = Vec::new();
+        for (component, used) in used {
+            let comp = &self.components[component];
+            let sole = comp.parameters.len() == 1;
+            if !sole {
+                for (&p, _) in used.iter().filter(|(_, values)| values.len() > 1) {
+                    repeated.push(IllFormedConstruct {
+                        node: node.clone(),
+                        predicate: comp.parameters[p].predicate.clone(),
+                        message: format!(
+                            "more than one value for a parameter of {}, which has several parameters",
+                            comp.node
+                        ),
+                    });
+                }
+            }
+            let mandatory = used.keys().filter(|&&p| !comp.parameters[p].optional);
+            if mandatory.count() < comp.mandatory {
+                continue;
+            }
+            // On a property shape, pre-bind `$PATH` (SHACL §6.3):
+            // re-parse the chosen validator with the shape's property-path
+            // expression substituted for the `$PATH` query variable. `$PATH`
+            // is a property PATH (not a term), so — like the §5.2 `sh:sparql`
+            // path — it is a textual substitution rather than a VALUES row.
+            let path_validator = path_pp
+                .as_deref()
+                .and_then(|pp| {
                     comp.validator_for(true)
                         .filter(|v| v.references_path())
                         .and_then(|v| v.with_path(pp))
+                })
+                .map(|v| {
+                    self.path_validators.push(v);
+                    self.path_validators.len() - 1
                 });
-                activations.push((cidx, args, path_validator));
+            let mut occurrence = |args: Vec<(usize, Term)>| {
+                shape.components.push(Component::CustomSparql {
+                    component,
+                    args,
+                    path_validator,
+                });
+            };
+            if sole {
+                // Each value of a sole parameter declares its own constraint. Many components
+                // can share the parameter, so the number of further ones is limited.
+                let values = &used[&0];
+                let further = values.len() - 1;
+                let all = crate::expansion::count(&mut self.further_constraints, further, g);
+                if !all {
+                    left_out.push(IllFormedConstruct {
+                        node: node.clone(),
+                        predicate: comp.parameters[0].predicate.clone(),
+                        message: format!("too many values for the parameter of {}", comp.node),
+                    });
+                }
+                for value in &values[..if all { values.len() } else { 1 }] {
+                    occurrence(vec![(0, value.clone())]);
+                }
+            } else {
+                let first = |(p, values): (usize, Arc<[Term]>)| Some((p, values.first()?.clone()));
+                occurrence(used.into_iter().filter_map(first).collect());
             }
         }
-        for (cidx, args, path_validator) in activations {
-            let path_validator = path_validator.map(|v| {
-                let idx = self.path_validators.len();
-                self.path_validators.push(v);
-                idx
-            });
-            shape.components.push(Component::CustomSparql {
-                component: cidx,
-                args,
-                path_validator,
-            });
-        }
+        self.ill_formed_parameters += repeated.len();
+        self.ill_formed.extend(repeated);
+        self.ill_formed.extend(left_out);
 
         shape
     }
@@ -2090,20 +2421,99 @@ fn iri(s: &str) -> Term {
 /// a triple-term via `?r rdf:reifies <<( s p o )>>` (the `{| … |}` annotation).
 const RDF_REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
 
-/// (sq-pb0wm) Cheap presence check: does ANY reifier in the shapes
-/// graph reify a triple whose subject is this shape node? `rdf:reifies` objects
-/// are triple-terms ([`Term::Triple`]); we scan the (few) `rdf:reifies` triples
-/// and test the embedded triple's subject. Lets [`ShapesModel::attach_component_meta`]
-/// skip the per-component triple reconstruction for the common un-annotated shape.
-fn shape_has_reified_statement(g: &GraphView, node: &Term) -> bool {
-    let want: oxrdf::NamedOrBlankNode = match node {
-        Term::NamedNode(n) => n.clone().into(),
-        Term::BlankNode(b) => b.clone().into(),
-        _ => return false,
+/// The conditions of a shape or rule, each after its shape-class superclasses.
+fn condition_terms(g: &GraphView, owner: &Term) -> Vec<Term> {
+    let mut conditions = Vec::new();
+    let is_shape_class = |node: &Term| {
+        g.is_instance_of(node, &iri(&sh("ShapeClass")))
+            || (g.is_instance_of(node, &iri(&sh("NodeShape")))
+                && g.is_instance_of(node, &iri(RDFS_CLASS)))
     };
-    g.triples(None, Some(RDF_REIFIES), None)
-        .into_iter()
-        .any(|[_, _, o]| matches!(&o, Term::Triple(t) if t.subject == want))
+    let mut visited = rustc_hash::FxHashSet::default();
+    for condition in g.objects(owner, &sh("condition")) {
+        if !matches!(condition, Term::NamedNode(_) | Term::BlankNode(_)) {
+            continue;
+        }
+        if is_shape_class(&condition) {
+            let mut pending = g.objects(&condition, RDFS_SUBCLASS_OF);
+            while let Some(class) = pending.pop() {
+                if visited.insert(class.clone()) {
+                    if is_shape_class(&class) {
+                        conditions.push(class.clone());
+                    }
+                    pending.extend(g.objects(&class, RDFS_SUBCLASS_OF));
+                }
+            }
+        }
+        conditions.push(condition);
+    }
+    crate::view::dedup(conditions)
+}
+
+/// A [`GraphView`] that looks up only the predicates one node has. A shape has
+/// few of the many predicates that its parse asks for.
+struct NodeView<'v> {
+    view: &'v GraphView<'v>,
+    node: &'v Term,
+    predicates: rustc_hash::FxHashSet<Term>,
+}
+
+impl<'v> NodeView<'v> {
+    fn new(view: &'v GraphView<'v>, node: &'v Term) -> Self {
+        let statements = view.predicate_objects(node).into_iter();
+        Self {
+            view,
+            node,
+            predicates: statements.map(|(p, _)| p).collect(),
+        }
+    }
+
+    fn objects(&self, s: &Term, p: &str) -> Vec<Term> {
+        if s == self.node && !self.predicates.contains(&iri(p)) {
+            return Vec::new();
+        }
+        self.view.objects(s, p)
+    }
+
+    fn object(&self, s: &Term, p: &str) -> Option<Term> {
+        self.objects(s, p).into_iter().next()
+    }
+}
+
+impl<'v> std::ops::Deref for NodeView<'v> {
+    type Target = GraphView<'v>;
+
+    fn deref(&self) -> &Self::Target {
+        self.view
+    }
+}
+
+/// The shapes that the shape at `node` refers to, in the order in which
+/// [`ShapesModel::parse_shape`] asks for them.
+fn shape_refs(g: &GraphView, node: &Term) -> Vec<Term> {
+    let g = &NodeView::new(g, node);
+    let mut out = condition_terms(g, node);
+    for local in [
+        "targetWhere",
+        "memberShape",
+        "not",
+        "and",
+        "or",
+        "xone",
+        "node",
+        "someValue",
+        "property",
+        "reifierShape",
+        "qualifiedValueShape",
+    ] {
+        let objects = g.objects(node, &sh(local));
+        if matches!(local, "and" | "or" | "xone") {
+            out.extend(objects.iter().flat_map(|list| g.list(list)));
+        } else {
+            out.extend(objects);
+        }
+    }
+    out
 }
 
 /// (sq-pb0wm) The per-statement [`ComponentMeta`] for the constraint
@@ -2199,84 +2609,37 @@ fn closed_ignored(g: &GraphView, node: &Term) -> Vec<Term> {
     }
 }
 
-/// (sq-vg3y) Precompute the `sh:closed sh:ByTypes` `collectProperties`
-/// closure (SHACL-1.2 §4.8.1) for every node mentioned in the shapes graph. For a
-/// starting node S the closure is the union of the IRI properties reachable via
-/// `sh:property/sh:path` from S and, recursively, from S's `rdfs:subClassOf`
-/// objects, the shapes that target S via `sh:targetClass`, and the node shapes S
-/// references via `sh:node`. The traversal is cycle-guarded (each node expanded at
-/// most once per starting node) and reads ONLY the shapes graph (the per-value
-/// `rdf:type` step happens at eval time). Nodes whose closure is empty are
-/// omitted, so a `get` miss means "no properties".
-fn compute_by_types_closures(g: &GraphView) -> FxHashMap<Term, Vec<String>> {
-    // Candidate starting nodes: every subject and object in the shapes graph (a
-    // data class T is looked up here too, so we must cover object positions).
-    let mut nodes: rustc_hash::FxHashSet<Term> = rustc_hash::FxHashSet::default();
-    for [s, _, o] in g.triples(None, None, None) {
-        if !matches!(s, Term::Literal(_)) {
-            nodes.insert(s);
-        }
-        if !matches!(o, Term::Literal(_)) {
-            nodes.insert(o);
-        }
-    }
-    let mut out: FxHashMap<Term, Vec<String>> = FxHashMap::default();
-    for start in nodes {
-        let mut props: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
-        let mut visited: rustc_hash::FxHashSet<Term> = rustc_hash::FxHashSet::default();
-        let mut stack = vec![start.clone()];
-        while let Some(s) = stack.pop() {
-            if !visited.insert(s.clone()) {
-                continue;
-            }
-            collect_properties(g, &s, &mut props, &mut stack);
-        }
-        if !props.is_empty() {
-            out.insert(start, props.into_iter().collect());
-        }
-    }
-    out
-}
-
-/// One step of the `collectProperties` algorithm (SHACL-1.2 §4.8.1): add the IRI
-/// properties reachable from `s` via `sh:property/sh:path`, and push the nodes the
-/// recursion continues into (`rdfs:subClassOf` objects, inbound `sh:targetClass`
-/// subjects, `sh:node` objects) onto `stack`. Cycle-avoidance is the caller's
-/// `visited` set. Reads only the shapes graph.
-fn collect_properties(
-    g: &GraphView,
-    s: &Term,
-    props: &mut rustc_hash::FxHashSet<String>,
-    stack: &mut Vec<Term>,
-) {
-    const RDFS_SUBCLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
-    // IRI properties reached via sh:property/sh:path.
-    for ps in g.objects(s, &sh("property")) {
-        if let Some(Term::NamedNode(n)) = g.object(&ps, &sh("path")) {
-            props.insert(n.as_str().to_string());
-        }
-    }
-    // rdfs:subClassOf objects (superclasses).
-    for sup in g.objects(s, RDFS_SUBCLASS_OF) {
-        stack.push(sup);
-    }
-    // Shapes that target s via sh:targetClass.
-    for sub in g.subjects(&sh("targetClass"), s) {
-        stack.push(sub);
-    }
-    // Node shapes referenced via sh:node.
-    for n in g.objects(s, &sh("node")) {
-        stack.push(n);
-    }
+/// Whether a constraint is decided by a value alone, without data, other shapes or
+/// queries. Parsing evaluates only these.
+fn is_value_check(c: &Component) -> bool {
+    matches!(
+        c,
+        Component::Datatype(_)
+            | Component::NodeKind(_)
+            | Component::MinExclusive(_)
+            | Component::MinInclusive(_)
+            | Component::MaxExclusive(_)
+            | Component::MaxInclusive(_)
+            | Component::MinLength(_)
+            | Component::MaxLength(_)
+            | Component::Pattern { .. }
+            | Component::LanguageIn(_)
+            | Component::SingleLine
+            | Component::HasValue(_)
+            | Component::In(_)
+    )
 }
 
 /// SHACL §6.2: discover the `sh:ConstraintComponent` declarations in
 /// the shapes graph and compile their parameters + validators. A component is
 /// kept only if it has at least one parameter and at least one usable validator
 /// (a generic / node / property validator with a parsable `sh:ask`/`sh:select`).
+/// Broken parameter rules are recorded in `ill_formed` either way.
 fn discover_components(
     g: &GraphView,
+    version: SeverityPolicy,
     failures: &mut Vec<PreBindingFailure>,
+    ill_formed: &mut Vec<IllFormedConstruct>,
 ) -> Vec<ComponentDef> {
     let mut out = Vec::new();
     // SHACL §6.2: a component node is a SHACL instance of sh:ConstraintComponent —
@@ -2284,7 +2647,7 @@ fn discover_components(
     // (the W3C suite declares `ex:ConstraintComponent rdfs:subClassOf
     // sh:ConstraintComponent` and types components with that subclass).
     for node in g.instances_of(&iri(&sh("ConstraintComponent"))) {
-        let parameters = parse_component_parameters(g, &node);
+        let parameters = parse_declaration(g, &node, version, ill_formed);
         if parameters.is_empty() {
             continue; // a parameter-less component cannot activate by predicate use
         }
@@ -2308,6 +2671,7 @@ fn discover_components(
         }
         out.push(ComponentDef {
             node,
+            mandatory: parameters.iter().filter(|p| !p.optional).count(),
             parameters,
             validator,
             node_validator,
@@ -2365,43 +2729,6 @@ fn check_component_validators(
             });
         }
     }
-}
-
-/// Parses a component's `sh:parameter` list (SHACL §6.2.1). Each parameter node
-/// carries `sh:path` (its predicate) and optionally `sh:optional`/`sh:name`. A
-/// parameter with no IRI `sh:path` is skipped (a component cannot key on it).
-fn parse_component_parameters(g: &GraphView, node: &Term) -> Vec<ComponentParameter> {
-    let mut params = Vec::new();
-    for p in g.objects(node, &sh("parameter")) {
-        let predicate = match g.object(&p, &sh("path")) {
-            Some(Term::NamedNode(n)) => n.as_str().to_string(),
-            _ => continue,
-        };
-        // The pre-bound variable name is the LOCAL NAME of the
-        // parameter's `sh:path` IRI (SHACL §6.2.1: "the values of these parameters
-        // [...] pre-bound [...] using the local name of the IRI of sh:path"), NOT
-        // `sh:name` — which is only a human-readable display label. The W3C
-        // `propertyValidator-select-001` test makes this load-bearing: its
-        // parameter is `sh:path ex:lang ; sh:name "language"` yet the validator
-        // query references `$lang` (the path local name), so binding `$language`
-        // would leave `$lang` unbound and the constraint would never fire.
-        let var = local_name(&predicate);
-        let optional = matches!(
-            g.object(&p, &sh("optional")),
-            Some(Term::Literal(l)) if l.value() == "true"
-        );
-        params.push(ComponentParameter {
-            predicate,
-            var,
-            optional,
-        });
-    }
-    params
-}
-
-/// The local name of an IRI: the substring after the last `#` or `/`.
-fn local_name(iri: &str) -> String {
-    iri.rsplit(['#', '/']).next().unwrap_or(iri).to_string()
 }
 
 /// Parses one validator (`pred` = `sh:validator` / `sh:nodeValidator` /

@@ -141,6 +141,9 @@ curl -H "Authorization: Bearer <your-token>" \
 is not yet published. The template is structurally complete and valid but the image will not
 resolve until sq-lmz40 merges.
 
+Before production, apply the [network lockdown](../lws-network-lockdown.md): operator routes off the public
+listener, storage reachable only by the server's identity, and audit logging on.
+
 > **Note on replicas:** sparq-lws-core uses an in-memory DPoP-jti replay store. The canonical
 > image contract does not promise the opt-in `redis-replay` build feature, so this template
 > hard-pins `maxReplicas: 1`. A separately built Redis-enabled image and reviewed template
@@ -164,6 +167,85 @@ az deployment group create \
   --template-file deploy/azure/lws/main.bicep \
   --parameters solidTrustedIssuer="https://YOUR-OIDC-ISSUER"
 ```
+
+---
+
+## Customer-managed blob encryption keys (Azure Key Vault)
+
+Build the LWS image with `--features crypt-azure-kv` and set
+`SOLID_SERVER_CRYPT_PROVIDER=azure-kv` plus `SOLID_SERVER_CRYPT_AZURE_KEY_URL` to the
+versionless key URL (`https://<vault>/keys/<name>`). The server calls `wrapKey`/`unwrapKey`
+with a managed identity; `SOLID_SERVER_CRYPT_AZURE_WRAP_ALG` chooses `RSA-OAEP-256`
+(default) or `A256KW`, the latter for an AES key on Managed HSM. Set
+`AZURE_CLIENT_ID` to the client id of the user-assigned identity that holds the grant below.
+App Service and Container Apps always need it: without it they answer for the system-assigned
+identity, even when only a user-assigned one is attached. A virtual machine needs it when it
+has more than one identity.
+
+**Choosing the algorithm.** Both keep data keys confidential and bind each genuine wrapped key
+to its pod and storage scheme. Only `A256KW` also authenticates it. `RSA-OAEP-256` is
+public-key encryption, so someone who can write the index volume **and** read the RSA public
+key (any principal with `keys/read`) can install a wrapped key holding a data key they chose.
+The server would then encrypt that pod's new bodies under a key they know. Use `A256KW` on
+Managed HSM where that matters; otherwise restrict write access to the index and `keys/read`
+on the vault.
+
+`crypt-key-vault-access.bicep` grants that identity the two data-plane operations the provider
+calls on a Key Vault key:
+
+```bash
+az deployment group create --resource-group sparq-lws-rg \
+  --template-file deploy/azure/crypt-key-vault-access.bicep \
+  --parameters vaultName=<VAULT> keyName=blob-kek \
+               workloadPrincipalId=<IDENTITY_PRINCIPAL_ID> rbacAuthorization=true
+```
+
+On an RBAC vault the assignment is scoped to the single key and uses the built-in **Key Vault
+Crypto Service Encryption User** role: read key metadata, wrap and unwrap. On a legacy
+access-policy vault the snippet writes a policy listing only `wrapKey` and `unwrapKey`;
+access policies cannot be scoped to one key, which is a reason to prefer an RBAC vault.
+
+Neither path grants a human principal `unwrapKey`, and neither removes a grant that already
+exists. The Key Vault Administrator, Key Vault Crypto Officer and Key Vault Crypto User roles
+all include it, so review who holds them, and who can assign roles, on this vault.
+
+A Managed HSM does not use Azure RBAC for keys, so the Bicep file does not apply to it. Assign
+the equivalent local role on the one key instead, and set
+`SOLID_SERVER_CRYPT_AZURE_WRAP_ALG=A256KW`:
+
+```bash
+az keyvault key create --hsm-name <HSM> --name blob-kek \
+  --kty oct-HSM --size 256 --ops wrapKey unwrapKey
+az keyvault role assignment create --hsm-name <HSM> --scope /keys/blob-kek \
+  --role "Managed HSM Crypto Service Encryption User" \
+  --assignee-object-id <IDENTITY_PRINCIPAL_ID> --assignee-principal-type ServicePrincipal
+```
+
+**Rotation.** A new key version in the vault applies to new data keys at once. Existing records
+keep the version that wrapped them, which must stay enabled until POST `/admin/crypt/rewrap`
+answers 204, or, if it times out first, the server log says `key rewrap complete` for it: that
+wraps each data key again under the current version. Give the server the
+versionless key URL, or the pinned version keeps being used.
+
+To move to a different key, also from Key Vault to Managed HSM, grant the identity both keys,
+set `SOLID_SERVER_CRYPT_AZURE_PREVIOUS_KEY_URL` to the old key URL and
+`SOLID_SERVER_CRYPT_AZURE_KEY_URL` to the new one, and restart. `SOLID_SERVER_CRYPT_AZURE_WRAP_ALG`
+names the algorithm of the new key; each record states its own. After the rewrap succeeds,
+unset the previous key, restart, and remove its grant. Keep the previous key or version enabled
+for as long as a backup or online snapshot from before the rewrap may be restored.
+
+Only the public Azure cloud is supported: the token audience is fixed to `vault.azure.net` or
+`managedhsm.azure.net`, so a vault in a sovereign cloud refuses the server's token.
+
+Key Vault's wrap operations accept no additional authenticated data, so the server seals a
+commitment to the pod and storage scheme alongside the data key inside the wrapped block and
+checks it after unwrapping; a data key it issued for one pod fails closed under another pod's
+context.
+
+Turn on the vault's `AuditEvent` diagnostic setting so each `unwrapKey` is auditable. **The
+sparq index directory holds the RDF graph in plaintext on disk**, so it must sit on a
+CMK-encrypted Azure Disk; byte-plane encryption does not protect against a root
+administrator on the running host.
 
 ---
 

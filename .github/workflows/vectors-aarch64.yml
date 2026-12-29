@@ -28,51 +28,27 @@
 # This lane exercises both the default exact/DiskANN/PQ kernels and the
 # opt-in HNSW kernel. The ordered tests also force scalar dispatch.
 #
-# TRIGGERS — gating on the PR head, with push-to-`main` as the post-merge net; deliberately
-# NO `merge_group` and NO nightly `schedule`:
+# TRIGGERS — POST-MERGE: `workflow_dispatch`, which post-merge.yml uses after merges that touch
+# its inputs (ci/post-merge.toml); deliberately NO
+# `pull_request`, NO `merge_group` and NO nightly `schedule`:
+#   • An arm build is one of the larger runner claims here and this lane is not a required
+#     check, so it no longer taxes the pull-request queue. A break on main opens this lane's
+#     issue through .github/workflows/nightly-alerts.yml, and `scripts/main_health.py` names the
+#     merges since it last passed. Dispatch it on a branch before merging a vectors change.
 #   • `merge_group` is dropped for the reason docs/branch-protection.md §"Merge-queue subset —
 #     the maintainer-directed risk posture (2026-07-18)" records for `formal-verification.yml`
-#     / `fuzz.yml` / `bench.yml`: the lane already ran and GATED on the PR head, and GitHub does
-#     not support `paths` filters on `merge_group`, so a queue re-run would tax EVERY enqueue (including
-#     doc-only ones) with an arm build for no new signal. It is not a required check, so its
-#     absence from `merge_group` blocks nothing.
-#     The residual risk is the accepted one: a break only a specific QUEUED COMBINATION could
-#     produce is caught by the `push`-to-`main` run below, then reverted / fixed forward.
+#     / `fuzz.yml` / `bench.yml`: GitHub does not support `paths` filters on `merge_group`, so a
+#     queue re-run would tax EVERY enqueue (including doc-only ones) with an arm build.
 #   • no `schedule`: an unwatched nightly is a lane that can die quietly — `miri.yml`'s own
 #     DEAD-LANE POST-MORTEM is 22 consecutive verdict-less nights nobody alarmed on. A red
-#     here should be attributable to a specific diff, so the lane lives on the PR + push path.
-#     `workflow_dispatch` covers the on-demand case (e.g. after a toolchain bump).
+#     here should be attributable to a few merges, so the lane runs only after one that touches
+#     its inputs, or by hand (e.g. after a toolchain bump).
 #
 # Third-party actions are pinned by full commit SHA (supply-chain hardening); the trailing
 # `# vX.Y.Z` comment is what Dependabot follows to bump the pin.
 name: vectors-aarch64
 
 on:
-  pull_request:
-    # `ready_for_review`: the default types
-    # are only opened/synchronize/reopened, so without it the un-draft moment would run nothing
-    # and the head would keep whatever this lane concluded while the PR was a draft.
-    types: [opened, synchronize, reopened, ready_for_review]
-    # NOTE: this list is duplicated verbatim under `push` below. GitHub Actions does NOT
-    # support YAML anchors/aliases in workflow files, so the two copies must be kept in sync
-    # by hand — keep them identical.
-    paths:
-      - "crates/sparq-vectors/**"
-      - ".github/workflows/vectors-aarch64.yml"
-      - ".config/nextest.toml"
-      - "Cargo.lock"
-      - "Cargo.toml"
-      - "rust-toolchain.toml"
-  push:
-    branches: [main]
-    # Keep identical to the `pull_request` paths above (no YAML anchors in Actions).
-    paths:
-      - "crates/sparq-vectors/**"
-      - ".github/workflows/vectors-aarch64.yml"
-      - ".config/nextest.toml"
-      - "Cargo.lock"
-      - "Cargo.toml"
-      - "rust-toolchain.toml"
   workflow_dispatch:
 
 # Least-privilege: this lane only reads the repo and runs tests.
@@ -80,8 +56,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: vectors-aarch64-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: vectors-aarch64-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -102,18 +78,19 @@ env:
 
 jobs:
   neon:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: sparq-vectors tests (aarch64/NEON)
     # GitHub-hosted aarch64 Linux runner — the EXACT label build-matrix.yml's `arm64-linux`
     # release tier and gui.yml's `arm64-linux` row already use, so this lane cannot drift onto
     # a runner class the repo does not otherwise prove available.
     runs-on: ubuntu-24.04-arm
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-5' || format('{0}-neon', github.run_id) }}
+      queue: max
     # Generous ceiling: a cold arm build of the sparq-vectors test binaries plus the crate's two
     # heavy 50k recall tests. A hang fails with a clear timeout rather than running away.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # ---- NON-VACUITY GUARD 1: the host really is aarch64 with NEON ----
       # The whole value of this lane is the HOST. If the runner label is ever changed, aliased,
@@ -162,7 +139,7 @@ jobs:
       # SHA-pinned install-action MUST carry an explicit `with: tool:` — the SHA pin drops the
       # `@<tool>` ref selector and the action would install NOTHING (scripts/check-install-action-tool.py).
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: nextest
 

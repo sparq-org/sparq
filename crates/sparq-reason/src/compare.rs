@@ -272,19 +272,19 @@ impl CompareTerm for IdTerm<'_> {
         // `Value::literal_kind` exactly: Numeric tracks the `as_f64` membership, now
         // DATATYPE-AWARE (a lexical ill-formed FOR its datatype like "1.5"^^xsd:integer is
         // NOT numeric and sorts as Other/lexical, matching `of_literal`); ill-formed
-        // numeric/temporal lexicals classify as Other (a kind mixing value-ordered and
+        // numeric/boolean/temporal lexicals classify as Other (a kind mixing value-ordered and
         // lexical-fallback pairs is intransitive).
         if is_inline(self.id) {
             return LiteralKind::Numeric; // an inline id IS a well-formed xsd:integer
         }
         match self.kind() {
-            Kind::Bool(_) => LiteralKind::Boolean,
+            Kind::Bool(Some(_)) => LiteralKind::Boolean,
             Kind::Num(_) if self.as_f64().is_some() => LiteralKind::Numeric,
             Kind::Str(_) => LiteralKind::String,
             Kind::Lang(..) => LiteralKind::Lang,
             Kind::DateTime(Some(_)) => LiteralKind::DateTime,
             Kind::Date(Some(_)) => LiteralKind::Date,
-            // Ill-formed numerics/temporals, other-XSD, unknown datatypes (and the
+            // Ill-formed numerics/booleans/temporals, other-XSD, unknown datatypes (and the
             // unreachable non-literal case — `compare_terms` gates on the class).
             _ => LiteralKind::Other,
         }
@@ -612,6 +612,65 @@ mod tests {
         let snapshot = ids.clone();
         sort_ids(&d, &mut ids);
         assert_eq!(ids, snapshot);
+    }
+
+    /// The order laws over every pair and triple of a pool with both valid and ill-formed
+    /// lexicals. A cycle can make [`sort_ids`] panic, since `slice::sort_by` requires a
+    /// total order.
+    #[test]
+    fn compare_ids_is_a_total_order() {
+        let mut d = Dict::new();
+        let mut ids = vec![0, d.intern_blank("b0"), iri(&mut d, "http://ex/a")];
+        for (datatype, lexicals) in [
+            ("boolean", "0 1 false true maybe 2 TRUE"),
+            ("integer", "0 -0 +1 2 10 9007199254740992 9007199254740993 170141183460469231731687303715884105728 abc 1.5"),
+            // Two decimals whose scales cannot be aligned in i128, and (below) the double
+            // that lies strictly between them.
+            ("decimal", "0.1 1.0 1701411834604692317316873037158841057.27 1701411834604692352734621658681180161 1e0"),
+            ("double", "NaN INF -INF -0.0 0.1 1 9007199254740992 1.7014118346046924E36 inf"),
+            ("float", "NaN INF 0.1 16777217 1E39 nan"),
+            ("dateTime", "2024-03-15T12:00:00-01:00 2024-03-15T14:00:00+01:00 2024-03-15T13:00:00 2024-03-15T24:00:00 2024-03-16T03:00:00 garbage"),
+            ("dateTimeStamp", "2024-03-15T13:00:00Z 2024-03-15T13:00:00"),
+            ("date", "2024-03-15 2024-03-15Z 2024-03-15+14:00 2024-03-14-12:00 2024-13-01"),
+            ("time", "13:00:00 13:00:00Z 14:00:00+01:00 noon"),
+            ("duration", "P1Y P12M P30D x"),
+            ("string", "1 2 10 true a"),
+        ] {
+            let datatype = format!("{XSD_PREFIX}{datatype}");
+            ids.extend(lexicals.split(' ').map(|v| lit(&mut d, v, &datatype)));
+        }
+        ids.extend(["1", "10", "x"].map(|v| lit(&mut d, v, "http://ex/unknown")));
+        for tag in ["en", "fr", "en--ltr", "en--rtl"] {
+            ids.extend(["a", "b"].map(|v| {
+                d.intern_lit(v, "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString", Some(tag))
+            }));
+        }
+        for object in ids.clone().into_iter().skip(1) {
+            let object = d.term(object);
+            ids.push(d.intern(&Term::Triple(Box::new(Triple::new(
+                NamedNode::new_unchecked("http://ex/s"),
+                NamedNode::new_unchecked("http://ex/p"),
+                object,
+            )))));
+        }
+        let order: Vec<Vec<Ordering>> =
+            ids.iter().map(|&a| ids.iter().map(|&b| compare_ids(&d, a, b)).collect()).collect();
+        let show = |i: usize| if ids[i] == 0 { "unbound".into() } else { d.term(ids[i]).to_string() };
+        let mut bad = Vec::new();
+        for i in 0..ids.len() {
+            for j in 0..ids.len() {
+                assert_eq!(order[i][j], order[j][i].reverse(), "{} / {}", show(i), show(j));
+                for k in 0..ids.len() {
+                    if order[i][j] != Ordering::Greater
+                        && order[j][k] != Ordering::Greater
+                        && order[i][k] == Ordering::Greater
+                    {
+                        bad.push(format!("{} <= {} <= {}", show(i), show(j), show(k)));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} cycles, first: {:#?}", bad.len(), &bad[..bad.len().min(12)]);
     }
 
     /// ANTI-DRIFT pin: `num_of_parts` (the borrowed-parts mirror) agrees with the

@@ -23,6 +23,7 @@ const PRE: &str = r#"
     @prefix owl: <http://www.w3.org/2002/07/owl#> .
     @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
     @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+    @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
 "#;
 
 /// Parse one Turtle document.
@@ -196,9 +197,9 @@ fn rl_divergence_guard_does_not_mask_inconsistency() {
 
 #[test]
 fn rl_pr1_punning_abstains() {
-    // :A is used both as a class (:x a :A) and as an individual (:A a :B) — usage-level
-    // punning violates the Theorem PR1 preconditions, so BOTH verdicts are withheld.
-    let (verdict, branch) = check(":x a :A . :A a :B .");
+    // :A is used both as a class (:x a :A) and as an individual (:A a :B): Theorem PR1 does
+    // not cover the input, so the RL branch withholds BOTH verdicts.
+    let (verdict, branch) = check_starved(":x a :A . :A a :B .");
     assert!(
         matches!(
             verdict,
@@ -505,23 +506,49 @@ fn fall_through_keeps_the_owner_abstention_when_the_tableau_abstains() {
 }
 
 #[test]
-fn pr1_punning_does_not_fall_through() {
-    // Rule 3, the SOUNDNESS PIN of this bead: the PR1 punning abstention is a
-    // well-formedness refusal, not an incompleteness guard — under punning the L1 shadow is
-    // one arbitrary reading of an input that is not an OWL 2 DL ontology, so the tableau's
-    // verdict on that shadow is a verdict on a DIFFERENT ontology. It must keep abstaining
-    // even with a full budget. A fall-through that forgets this exception turns this into
-    // Consistent/AlchTableau; that is the mutation this assertion catches.
-    let (verdict, branch) = check(":x a :A . :A a :B .");
-    assert!(
-        matches!(
-            verdict,
-            ConsistencyVerdict::Unknown(UnknownReason::RlPr1Preconditions(_))
+fn punned_input_is_decided_with_each_use_on_its_own() {
+    // #4588: OWL 2 DL lets an IRI be a class, an object property and an individual at once
+    // (Structural Specification 5.8.1), and the Direct Semantics gives each use its own
+    // extension. Theorem PR1 does not cover such input, the tableau does.
+    for (body, expected) in [
+        (":x a :A . :A a :B .", ConsistencyVerdict::Consistent),
+        // The class :A and the individual :A have nothing to do with each other.
+        (
+            ":A rdfs:subClassOf owl:Nothing . :A a :B .",
+            ConsistencyVerdict::Consistent,
         ),
-        "expected RlPr1Preconditions to survive the fall-through, got {:?}",
-        verdict
+        (
+            ":x a :A . :A a :B . :B rdfs:subClassOf owl:Nothing .",
+            ConsistencyVerdict::Inconsistent,
+        ),
+        // A class that is also an object property.
+        (
+            ":P a owl:Class , owl:ObjectProperty . :x a :P . :x :P :y .",
+            ConsistencyVerdict::Consistent,
+        ),
+        (
+            ":P a owl:Class , owl:ObjectProperty . :P rdfs:subClassOf owl:Nothing . \
+             :x :P :y .",
+            ConsistencyVerdict::Consistent,
+        ),
+        (
+            ":P a owl:Class , owl:ObjectProperty . :P rdfs:domain owl:Nothing . \
+             :x a :P . :x :P :y .",
+            ConsistencyVerdict::Inconsistent,
+        ),
+    ] {
+        assert_eq!(check(body), (expected, Branch::AlchTableau), "{}", body);
+    }
+    // Sameness of the individuals says nothing about the classes of the same names, unlike
+    // under the RDF-Based Semantics.
+    assert_eq!(
+        entail(
+            ":A a owl:Class , owl:NamedIndividual . :B a owl:Class , owl:NamedIndividual . \
+             :x a :A . :A owl:sameAs :B .",
+            ":x a :B .",
+        ),
+        (EntailmentVerdict::NotEntailed, Branch::OwlDlHypertableau)
     );
-    assert_eq!(branch, Branch::RlMaterialization);
 }
 
 #[test]
@@ -704,8 +731,8 @@ fn alch_budget_exhaustion_abstains() {
 
 #[test]
 fn extraction_failure_fails_closed() {
-    // owl:inverseOf is outside the L1 fragment: refused BEFORE any branch runs.
-    let (verdict, branch) = check(":p owl:inverseOf :q .");
+    // A predicate of unknown kind has no reading in either model.
+    let (verdict, branch) = check(":a :p _:b . :a :p \"x\" .");
     assert!(
         matches!(
             verdict,
@@ -715,6 +742,39 @@ fn extraction_failure_fails_closed() {
         verdict
     );
     assert_eq!(branch, Branch::Extraction);
+}
+
+#[test]
+fn what_alch_cannot_express_is_asked_of_the_owl_dl_reasoner() {
+    let prefix = ":p a owl:ObjectProperty . :q a owl:ObjectProperty . :p owl:inverseOf :q . ";
+    assert_eq!(
+        check(prefix),
+        (ConsistencyVerdict::Consistent, Branch::OwlDlHypertableau)
+    );
+    let clash = format!("{prefix} :q rdfs:range owl:Nothing . :a :q :b .");
+    assert_eq!(
+        check(&clash),
+        (ConsistencyVerdict::Inconsistent, Branch::OwlDlHypertableau)
+    );
+    // The caller's budget bounds that reasoner too, and the first abstention is kept.
+    let (verdict, branch) = check_starved(&clash);
+    assert!(
+        matches!(
+            verdict,
+            ConsistencyVerdict::Unknown(UnknownReason::OutOfFragment(_))
+        ),
+        "{:?}",
+        verdict
+    );
+    assert_eq!(branch, Branch::Extraction);
+    // An undeclared property is read as an annotation: a clash without the triple is a clash
+    // with it, but a model without it may not be one.
+    let partial = ":A a owl:Class . :A :note \"x\" . :a a [ a owl:Class ; owl:oneOf ( :b ) ] . ";
+    assert!(check(partial).0.is_unknown());
+    assert_eq!(
+        check(&format!("{partial} :a owl:differentFrom :b .")).0,
+        ConsistencyVerdict::Inconsistent
+    );
 }
 
 // -------------------------------------------------------------------------------------------
@@ -923,22 +983,277 @@ fn entailment_subproperty_mixed_conclusion_aggregates() {
 
 #[test]
 fn entailment_out_of_fragment_inputs_fail_closed() {
-    // Premise outside the fragment.
-    let (v, b) = entail(":p owl:inverseOf :q .", ":A rdfs:subClassOf :B .");
-    assert!(
-        matches!(v, EntailmentVerdict::Unknown(UnknownReason::OutOfFragment(_))),
-        "premise: expected OutOfFragment, got {:?}",
-        v
+    let undeclared = ":a :p _:b . :a :p \"x\" .";
+    for (premise, conclusion) in [
+        (undeclared, ":A rdfs:subClassOf :B ."),
+        (":A rdfs:subClassOf :B .", undeclared),
+    ] {
+        let (v, b) = entail(premise, conclusion);
+        assert!(
+            matches!(
+                v,
+                EntailmentVerdict::Unknown(UnknownReason::OutOfFragment(_))
+            ),
+            "{} |= {}: expected OutOfFragment, got {:?}",
+            premise,
+            conclusion,
+            v
+        );
+        assert_eq!(b, Branch::Extraction);
+    }
+}
+
+/// #7691: Structural Specification 5.8.1 (puns) and 2.4 (reserved vocabulary), and graphs the
+/// RDF mapping does not read.
+const NOT_OWL_2_DL: &[&str] = &[
+    ":A a owl:Class , rdfs:Datatype .",
+    ":A a owl:Class , rdfs:Datatype . :A rdfs:subClassOf :B .",
+    ":A a owl:Class , rdfs:Datatype . :x a :A . :A a :B .",
+    ":A a rdfs:Datatype . :A rdfs:subClassOf :B .",
+    ":p a owl:ObjectProperty , owl:DatatypeProperty . :a a :A .",
+    ":p a owl:ObjectProperty , owl:AnnotationProperty . :a a :A .",
+    ":p a owl:DatatypeProperty , owl:AnnotationProperty . :a a :A .",
+    ":d a owl:DatatypeProperty . :A rdfs:subClassOf \
+     [ a owl:Restriction ; owl:onProperty :d ; owl:someValuesFrom :B ] . :B a owl:Class .",
+    "owl:Thing a :A .",
+    ":a a rdf:Statement .",
+    ":A rdfs:subClassOf rdfs:Resource .",
+    "rdf:type rdfs:domain :A .",
+    "rdf:type a :A . :A a :B . :x a :A .",
+    "owl:imports a owl:ObjectProperty . :a owl:imports :b .",
+    ":p a owl:ObjectProperty . :a :p rdf:nil .",
+    "xsd:date a rdfs:Datatype .",
+    "rdfs:Class owl:equivalentClass owl:Class .",
+    ":a a rdf:List ; rdf:first :b .",
+    ":a a rdf:List ; rdf:rest rdf:nil .",
+    ":l rdf:first :b ; rdf:rest rdf:nil .",
+    "_:x a owl:Class .",
+    ":l rdf:first :b .",
+    ":r owl:onProperty :p .",
+    "_:x a rdfs:Class .",
+    "_:x a owl:ObjectProperty .",
+    // Not OWL 2 at all, whatever else the graph says.
+    ":a rdfs:label <<( :a :b :c )>> . :x a :A .",
+    ":a rdfs:label <<( :a :b :c )>> . :A a owl:Class , rdfs:Datatype . :x a :A .",
+];
+
+#[test]
+fn what_owl_2_dl_forbids_is_not_decided() {
+    for body in NOT_OWL_2_DL {
+        let (v, b) = check(body);
+        assert!(v.is_unknown(), "{body}: {v:?}");
+        assert_eq!(b, Branch::Extraction, "{body}");
+        for (premise, conclusion) in [
+            (*body, ":a a :Z ."),
+            (*body, ":a a owl:Thing ."),
+            (*body, ""),
+            (":a a :A .", *body),
+            (":a a owl:Nothing .", *body),
+        ] {
+            let (v, b) = entail(premise, conclusion);
+            assert!(v.is_unknown(), "{premise} |= {conclusion}: {v:?}");
+            assert_eq!(b, Branch::Extraction, "{premise} |= {conclusion}");
+        }
+    }
+    // Nor by the OWL 2 DL reasoner, for input outside ALCH.
+    let (v, _) = check(
+        ":p a owl:ObjectProperty . :q a owl:ObjectProperty . :p owl:inverseOf :q . \
+         owl:Thing a :A . :a :p :b .",
     );
-    assert_eq!(b, Branch::Extraction);
-    // Conclusion outside the fragment.
-    let (v, b) = entail(":A rdfs:subClassOf :B .", ":p owl:inverseOf :q .");
-    assert!(
-        matches!(v, EntailmentVerdict::Unknown(UnknownReason::OutOfFragment(_))),
-        "conclusion: expected OutOfFragment, got {:?}",
-        v
+    assert!(v.is_unknown(), "{v:?}");
+}
+
+#[test]
+fn an_illegal_pun_may_be_split_between_premise_and_conclusion() {
+    for (premise, conclusion) in [
+        (":A a rdfs:Datatype .", ":A a owl:Class ."),
+        (":x a :A .", ":A a rdfs:Datatype ."),
+        (":A a owl:Class .", ":A a rdfs:Datatype ."),
+        (":p a owl:ObjectProperty .", ":p a owl:DatatypeProperty ."),
+        (":p a owl:AnnotationProperty .", ":p a owl:ObjectProperty ."),
+        (":p a owl:AnnotationProperty . :a :p :b .", ":p a owl:ObjectProperty . :a :p :b ."),
+        (":p a owl:ObjectProperty . :a a :A .", ":p a owl:AnnotationProperty . :a :p :b ."),
+        // The premise makes `:p` an object property only by using it as one.
+        (
+            ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B ] .",
+            ":p a owl:DatatypeProperty .",
+        ),
+    ] {
+        let (v, _) = entail(premise, conclusion);
+        assert!(v.is_unknown(), "{premise} |= {conclusion}: {v:?}");
+    }
+}
+
+/// The W3C case `WebOnt-miscellaneous-301`: no declaration makes `:n` an annotation property.
+#[test]
+fn an_undeclared_property_is_not_taken_for_an_annotation() {
+    let (v, _) = entail(":a a owl:Thing ; :n \"foo\" .", ":a a owl:Thing ; :n \"bar\" .");
+    assert_ne!(v, EntailmentVerdict::Entailed);
+}
+
+/// Structural Specification 9.6 and 10.2: axioms about annotation properties say nothing.
+#[test]
+fn an_annotation_property_is_not_taken_for_a_role() {
+    for body in [
+        "rdfs:label rdfs:domain :A . :A rdfs:subClassOf owl:Nothing . :a rdfs:label \"x\" .",
+        ":n a owl:AnnotationProperty ; rdfs:domain :A . :A rdfs:subClassOf owl:Nothing . \
+         :a :n :b .",
+        ":n a owl:AnnotationProperty ; rdfs:range :A . :A rdfs:subClassOf owl:Nothing . \
+         :a :n :b .",
+    ] {
+        let (v, _) = check(body);
+        assert_eq!(v, ConsistencyVerdict::Consistent, "{body}");
+    }
+    for conclusion in [
+        ":n rdfs:domain :A .",
+        ":n rdfs:range :A .",
+        ":n rdfs:subPropertyOf rdfs:label .",
+        ":n rdfs:subPropertyOf :n2 .",
+        "rdfs:label rdfs:domain :A .",
+    ] {
+        let premise = ":n a owl:AnnotationProperty . :n2 a owl:AnnotationProperty . :a a :A .";
+        let (v, _) = entail(premise, conclusion);
+        assert_eq!(v, EntailmentVerdict::Entailed, "{conclusion}");
+    }
+}
+
+#[test]
+fn what_owl_2_dl_allows_is_still_decided_by_the_alch_layers() {
+    for body in [
+        // A class or a property may be an individual, and a class a property.
+        ":x a :A . :A a :B .",
+        ":p a owl:ObjectProperty , :B . :a :p :b .",
+        ":p a owl:ObjectProperty . :a :p :b . :x a :p .",
+        // Annotations go on anything.
+        ":n a owl:AnnotationProperty . \
+         :D a rdfs:Datatype ; :n :D ; rdfs:label \"a\" . :x a :B .",
+        "owl:Thing rdfs:label \"thing\" . rdf:type rdfs:comment \"type\" . :x a :B .",
+        // Built-in entities may be declared as what they are.
+        "owl:Thing a owl:Class . owl:Nothing a owl:Class . xsd:integer a rdfs:Datatype . \
+         rdfs:label a owl:AnnotationProperty . owl:topObjectProperty a owl:ObjectProperty . \
+         :x a owl:Thing .",
+        // The older typings beside the OWL ones.
+        ":A a rdfs:Class , owl:Class . :D a rdfs:Class , rdfs:Datatype . \
+         :p a rdf:Property , owl:ObjectProperty . :a :p :b ; a :A .",
+        "<http://o> a owl:Ontology ; owl:versionInfo \"1\" ; owl:versionIRI <http://o/1> . \
+         :x a owl:NamedIndividual , :A .",
+        // Undeclared names, where only the ALCH mapping settles what they are.
+        ":p rdfs:domain :A .",
+        ":p rdfs:subPropertyOf :q .",
+        ":A a rdfs:Class .",
+        ":A a rdfs:Class . :A rdfs:subClassOf :B .",
+        ":A a rdfs:Class , owl:Class . \
+         :x a [ a rdfs:Class , owl:Class ; owl:unionOf ( :A [ a owl:Class ; owl:complementOf :A ] ) ] .",
+        ":A a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B . :x a :A .",
+        ":A owl:onProperty :p ; owl:someValuesFrom :B .",
+        ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B ] .",
+        ":p a owl:ObjectProperty . :A rdfs:subClassOf [ owl:onProperty :p ; owl:allValuesFrom :B ] .",
+        ":p a owl:ObjectProperty . :x a :p .",
+        // Two ontologies in one graph.
+        "<http://o> a owl:Ontology . <http://o2> a owl:Ontology . :x a :A .",
+        "<http://o> a owl:Ontology . <http://o2> a owl:Ontology ; owl:versionIRI <http://o2/1> . \
+         :x a :A .",
+        // Annotations on parts of an axiom.
+        ":p a owl:ObjectProperty . :x a [ a owl:Restriction ; rdfs:label \"r\" ; \
+         owl:onProperty :p ; owl:someValuesFrom [ owl:unionOf ( :A :B ) ; rdfs:comment \"u\" ] ] .",
+    ] {
+        let (v, b) = check(body);
+        assert_eq!(v, ConsistencyVerdict::Consistent, "{body}");
+        assert_ne!(b, Branch::OwlDlHypertableau, "{body}");
+        for (premise, conclusion) in [(body, body), ("", body)] {
+            let (v, b) = entail(premise, conclusion);
+            assert!(!v.is_unknown(), "{premise} |= {conclusion}");
+            assert_ne!(b, Branch::OwlDlHypertableau, "{premise} |= {conclusion}");
+        }
+        let (v, b) = entail(body, ":a a :Z .");
+        assert_eq!((v, b), (EntailmentVerdict::NotEntailed, Branch::AlchTableau), "{body}");
+    }
+    // The approved W3C case `owl2-rl-anonymous-individual`.
+    let (v, b) = check("_:x a owl:NamedIndividual , :A .");
+    assert_eq!(v, ConsistencyVerdict::Consistent);
+    assert_ne!(b, Branch::OwlDlHypertableau);
+}
+
+/// Nesting past the limit of the full OWL 2 mapping, not of the ALCH one.
+#[test]
+fn a_graph_too_deep_for_the_owl_dl_mapping_is_still_checked() {
+    let nested = |inner: &str| {
+        let mut class = inner.to_string();
+        for _ in 0..40 {
+            class = format!(
+                "[ a owl:Class ; owl:unionOf ( :C [ a owl:Restriction ; owl:onProperty :p ;
+                   owl:someValuesFrom [ a owl:Class ; owl:complementOf {class} ] ] ) ]"
+            );
+        }
+        format!(":p a owl:ObjectProperty . :A rdfs:subClassOf {class} . :x a :A .")
+    };
+    let (v, b) = check(&nested(":B"));
+    assert_eq!(v, ConsistencyVerdict::Consistent);
+    assert_ne!(b, Branch::Extraction);
+    let unions = "[ a owl:Class ; owl:unionOf ( :C ".repeat(80) + ":B" + &" ) ]".repeat(80);
+    let (v, _) = check(&format!(":A rdfs:subClassOf {unions} . :x a :A ."));
+    assert_eq!(v, ConsistencyVerdict::Consistent);
+    for (body, more) in [
+        (nested(":B"), ":A a owl:Class , rdfs:Datatype ."),
+        (nested(":B"), ":B a rdfs:Datatype ."),
+        (nested(":B"), ":p a owl:DatatypeProperty ."),
+        (nested(":B"), ":l rdf:first :b ."),
+        (nested("rdfs:Resource"), ""),
+        (nested("[ a owl:Restriction ; owl:onProperty rdf:type ; owl:allValuesFrom :B ]"), ""),
+    ] {
+        let (v, b) = check(&format!("{body} {more}"));
+        assert!(v.is_unknown(), "{more}: {v:?}");
+        assert_eq!(b, Branch::Extraction, "{more}");
+        let (v, _) = entail(&body, more);
+        assert!(v.is_unknown(), "|= {more}: {v:?}");
+    }
+}
+
+#[test]
+fn the_node_budget_reaches_the_owl_dl_reasoner() {
+    let body = ":p a owl:ObjectProperty . \
+                :a a [ a owl:Restriction ; owl:onProperty :p ; owl:minCardinality 60 ] .";
+    assert!(check(body).0.is_consistent());
+    let starved = DirectChecker::with_budget(Budget {
+        max_nodes: 1,
+        ..Budget::default()
+    });
+    let (mut dict, triples) = parse(body);
+    assert!(starved.consistency(&mut dict, &triples).verdict.is_unknown());
+}
+
+#[test]
+fn an_unloaded_import_limits_the_verdicts() {
+    let import = "<http://o> a owl:Ontology ; owl:imports <http://other> . ";
+    let missing = ConsistencyVerdict::Unknown(UnknownReason::ImportsNotLoaded);
+    for body in [":a a :A . :A rdfs:subClassOf :B .", ":a a :A . :A a :B ."] {
+        assert!(check(body).0.is_consistent());
+        assert_eq!(check(&format!("{import}{body}")).0, missing, "{body}");
+    }
+    let clash = format!("{import} :a a :A . :A rdfs:subClassOf owl:Nothing .");
+    assert!(check(&clash).0.is_inconsistent());
+
+    let premise = ":a a :A . :A rdfs:subClassOf :B .";
+    let importing = format!("{import}{premise}");
+    let missing = EntailmentVerdict::Unknown(UnknownReason::ImportsNotLoaded);
+    assert!(entail(&importing, ":a a :B .").0.is_entailed());
+    assert_eq!(entail(&importing, ":a a :C .").0, missing);
+    assert_eq!(entail(premise, &format!("{import} :a a :B .")).0, missing);
+    assert!(entail(premise, &format!("{import} :a a :C .")).0.is_not_entailed());
+}
+
+#[test]
+fn entailment_outside_alch_is_asked_of_the_owl_dl_reasoner() {
+    let premise = ":p a owl:ObjectProperty . :q a owl:ObjectProperty . \
+                   :p owl:inverseOf :q . :a :p :b .";
+    assert_eq!(
+        entail(premise, ":b :q :a ."),
+        (EntailmentVerdict::Entailed, Branch::OwlDlHypertableau)
     );
-    assert_eq!(b, Branch::Extraction);
+    assert_eq!(
+        entail(premise, ":a :q :b ."),
+        (EntailmentVerdict::NotEntailed, Branch::OwlDlHypertableau)
+    );
 }
 
 #[test]
@@ -1106,23 +1421,20 @@ fn entailment_conclusion_bnode_rollable_notentailed_is_sound() {
 }
 
 #[test]
-fn entailment_conclusion_bnode_shared_abstains_never_notentailed() {
-    // NEGATIVE PROBE: `_:x` is SHARED between two property assertions (`a p _:x` and `b p _:x`)
-    // — a non-tree shape. The rolling-up is not applicable, so the checker must ABSTAIN
-    // fail-closed, NEVER emit a skolem-constant NotEntailed.
-    let premise = ":p a owl:ObjectProperty . :a a :A . :b a :A .";
+fn entailment_conclusion_bnode_shared_is_decided_with_a_nominal() {
+    // `_:x` is SHARED between two property assertions: ALCH has no class expression for it,
+    // the OWL 2 DL reasoner has one with a nominal. Some common successor has to exist, not a
+    // particular one.
+    let decl = ":p a owl:ObjectProperty . :a a :A . :b a :A .";
     let conclusion = ":p a owl:ObjectProperty . :a :p _:x . :b :p _:x .";
-    let (v, b) = entail(premise, conclusion);
-    assert!(
-        matches!(
-            v,
-            EntailmentVerdict::Unknown(UnknownReason::ConclusionAnonymousIndividual(_))
-        ),
-        "shared conclusion bnode must abstain (ConclusionAnonymousIndividual), got {:?}",
-        v
+    assert_eq!(
+        entail(decl, conclusion),
+        (EntailmentVerdict::NotEntailed, Branch::OwlDlHypertableau)
     );
-    assert!(!v.is_not_entailed(), "must NOT be a skolem NotEntailed");
-    assert_eq!(b, Branch::AlchTableau);
+    assert_eq!(
+        entail(&format!("{decl} :a :p :c . :b :p :c ."), conclusion),
+        (EntailmentVerdict::Entailed, Branch::OwlDlHypertableau)
+    );
 }
 
 #[test]
@@ -1145,22 +1457,19 @@ fn entailment_conclusion_bnode_cyclic_abstains_never_notentailed() {
 }
 
 #[test]
-fn entailment_conclusion_bnode_named_successor_abstains() {
-    // NEGATIVE PROBE: an anonymous individual with a NAMED successor (`a p _:x . _:x q :c .`)
-    // would roll up only through a nominal `{c}`, which is out of the ALCH fragment — abstain.
-    let premise = ":p a owl:ObjectProperty . :q a owl:ObjectProperty . :a a :A .";
+fn entailment_conclusion_bnode_named_successor_is_decided_with_a_nominal() {
+    // An anonymous individual with a NAMED successor (`a p _:x . _:x q :c .`).
+    let decl = ":p a owl:ObjectProperty . :q a owl:ObjectProperty . :a a :A .";
     let conclusion = ":p a owl:ObjectProperty . :q a owl:ObjectProperty . \
                       :a :p _:x . _:x :q :c .";
-    let (v, _) = entail(premise, conclusion);
-    assert!(
-        matches!(
-            v,
-            EntailmentVerdict::Unknown(UnknownReason::ConclusionAnonymousIndividual(_))
-        ),
-        "named-successor conclusion bnode must abstain, got {:?}",
-        v
+    assert_eq!(
+        entail(decl, conclusion),
+        (EntailmentVerdict::NotEntailed, Branch::OwlDlHypertableau)
     );
-    assert!(!v.is_not_entailed());
+    assert_eq!(
+        entail(&format!("{decl} :a :p :b . :b :q :c ."), conclusion),
+        (EntailmentVerdict::Entailed, Branch::OwlDlHypertableau)
+    );
 }
 
 #[test]
@@ -1406,32 +1715,80 @@ fn bottom_property_entailment() {
     );
 }
 
-/// Positions with no sound ALCH rewrite stay REFUSED (fail-closed abstention), and the TOP
-/// properties stay refused everywhere exactly as before #4762.
+/// The top properties, and the uses of the bottom ones with no ALCH rewrite: read as ordinary
+/// names nowhere, decided by the OWL 2 DL reasoner where it has an encoding.
 #[test]
-fn bottom_property_unsupported_positions_and_top_properties_stay_refused() {
+fn top_properties_and_other_bottom_property_uses_are_decided() {
+    let r = ":r a owl:ObjectProperty . :C a owl:Class .";
+    let on = |p: &str, rest: &str| format!("[ a owl:Restriction ; owl:onProperty {p} ; {rest} ]");
+    let top_some = on("owl:topObjectProperty", "owl:someValuesFrom owl:Thing");
+    let top_all = on("owl:topObjectProperty", "owl:allValuesFrom :C");
+    let not_c = "[ a owl:Class ; owl:complementOf :C ]";
+    for (body, consistent) in [
+        // New-Feature-TopObjectProperty-001: every element is related to every element.
+        (
+            format!(":i a [ a owl:Class ; owl:complementOf {top_some} ] ."),
+            false,
+        ),
+        (format!(":i a {top_all} . :j a :C ."), true),
+        (format!(":i a {top_all} . :j a {not_c} ."), false),
+        (":x owl:topObjectProperty :y .".into(), true),
+        (":r rdfs:subPropertyOf owl:topObjectProperty .".into(), true),
+        (
+            "owl:bottomObjectProperty rdfs:subPropertyOf owl:topObjectProperty .".into(),
+            true,
+        ),
+        // A property below the bottom one is empty.
+        (
+            ":r rdfs:subPropertyOf owl:bottomObjectProperty .".into(),
+            true,
+        ),
+        (
+            ":r rdfs:subPropertyOf owl:bottomObjectProperty . :a :r :b .".into(),
+            false,
+        ),
+        ("owl:bottomObjectProperty rdfs:domain :C .".into(), true),
+        ("owl:bottomObjectProperty rdfs:range :C .".into(), true),
+    ] {
+        let expected = if consistent {
+            ConsistencyVerdict::Consistent
+        } else {
+            ConsistencyVerdict::Inconsistent
+        };
+        let (v, b) = check(&format!("{r} {body}"));
+        assert_eq!(v, expected, "{}", body);
+        assert_eq!(b, Branch::OwlDlHypertableau, "{}", body);
+    }
+    // Every element's relation to every other is entailed; nothing else is.
+    let premise = format!("{r} :a a :C .");
+    assert_eq!(
+        entail(&premise, ":a owl:topObjectProperty :b .").0,
+        EntailmentVerdict::Entailed
+    );
+    assert_eq!(
+        entail(&premise, ":a :r :b .").0,
+        EntailmentVerdict::NotEntailed
+    );
+}
+
+/// What neither layer reads or encodes still gets no verdict.
+#[test]
+fn unsupported_built_in_property_uses_stay_refused() {
     for body in [
-        // bottom as a SUPER-property forces `r` empty — not expressible, refused.
-        ":r rdfs:subPropertyOf owl:bottomObjectProperty . :a :r :b .",
-        "owl:bottomObjectProperty rdfs:domain :A .",
-        "owl:bottomObjectProperty rdfs:range :A .",
-        // cardinality over it is out of fragment like every cardinality.
-        ":i a [ owl:onProperty owl:bottomObjectProperty ; owl:minCardinality 1 ] .",
-        // ill-typed data filler.
+        // An ill-typed data filler.
         ":i a [ owl:onProperty owl:bottomDataProperty ; owl:someValuesFrom :C ] .",
-        // ⊥ sub, but the super is the top property — still refused.
-        "owl:bottomObjectProperty rdfs:subPropertyOf owl:topObjectProperty .",
-        // The top properties (New-Feature-TopObjectProperty-001 in shape, and the rest).
-        ":i a [ owl:complementOf [ owl:onProperty owl:topObjectProperty ; \
-                                   owl:someValuesFrom owl:Thing ] ] .",
-        ":i a [ owl:onProperty owl:topObjectProperty ; owl:allValuesFrom :C ] .",
-        "owl:topObjectProperty a owl:ObjectProperty . :x owl:topObjectProperty :y .",
         ":x owl:topDataProperty \"v\" .",
-        ":r rdfs:subPropertyOf owl:topObjectProperty .",
+        // OWL 2 DL allows a cardinality restriction on simple properties only, which the top
+        // and bottom ones are not (Structural Specification 11.1).
+        ":i a [ a owl:Restriction ; owl:onProperty owl:bottomObjectProperty ; \
+                owl:minCardinality 1 ] .",
     ] {
         let (v, b) = check(body);
         assert!(
-            matches!(v, ConsistencyVerdict::Unknown(UnknownReason::OutOfFragment(_))),
+            matches!(
+                v,
+                ConsistencyVerdict::Unknown(UnknownReason::OutOfFragment(_))
+            ),
             "expected an OutOfFragment abstention for {:?}, got {:?}",
             body,
             v
@@ -1553,4 +1910,96 @@ fn bottom_property_assertions_with_incompatible_declarations_are_refused() {
         check(":r a owl:ObjectProperty . :a :r :b . :a a owl:Nothing .").0,
         ConsistencyVerdict::Inconsistent
     );
+}
+
+/// #7686: a structural typing nothing else in the graph describes is not an empty conclusion.
+#[test]
+fn a_structural_typing_on_its_own_is_not_entailed() {
+    let verdict = |premise: &str, conclusion: &str| {
+        let (mut dict, premise, conclusion) = parse_two(premise, conclusion);
+        DirectChecker::new()
+            .entailment(&mut dict, &premise, &conclusion)
+            .verdict
+    };
+    let premise = ":A a owl:Class . :a a :A .";
+    for conclusion in [
+        ":a a rdf:List .",
+        ":a a rdf:Property .",
+        ":a a :A , rdf:List .",
+    ] {
+        assert!(
+            matches!(
+                verdict(premise, conclusion),
+                EntailmentVerdict::Unknown(_)
+            ),
+            "{conclusion}"
+        );
+    }
+    // Beside what it describes, the typing adds nothing.
+    let conclusion = ":p a rdf:Property , owl:ObjectProperty . \
+         :d a rdf:Property , owl:DatatypeProperty . \
+         :n a rdf:Property , owl:AnnotationProperty . \
+         :A rdfs:subClassOf [ a owl:Class ; owl:unionOf _:l ] . \
+         _:l a rdf:List ; rdf:first :A ; rdf:rest rdf:nil . rdf:nil a rdf:List .";
+    assert_eq!(verdict(premise, conclusion), EntailmentVerdict::Entailed);
+}
+
+/// Union lists that name the next node twice double the expression at every level. Neither
+/// layer expands them: the check abstains.
+#[test]
+fn shared_operands_that_expand_without_limit_abstain() {
+    let mut body = String::from(":a a _:n0 .");
+    for i in 0..60 {
+        let next = i + 1;
+        body.push_str(&format!("_:n{i} owl:unionOf ( _:n{next} _:n{next} ) ."));
+    }
+    body.push_str("_:n60 owl:complementOf :B .");
+    let (verdict, _) = check(&body);
+    assert!(
+        matches!(verdict, ConsistencyVerdict::Unknown(UnknownReason::OutOfFragment(_))),
+        "{verdict:?}"
+    );
+}
+
+/// `:a` in a chain of restrictions over union lists that name the next node twice.
+fn deep_chain_over_shared_unions(restrictions: usize, unions: usize) -> String {
+    let mut body = String::from(":r a owl:ObjectProperty . :a a _:n0 .");
+    let last = restrictions + unions;
+    for i in 0..last {
+        let next = i + 1;
+        body.push_str(&if i < restrictions {
+            format!("_:n{i} a owl:Restriction ; owl:onProperty :r ; owl:allValuesFrom _:n{next} .")
+        } else {
+            format!("_:n{i} a owl:Class ; owl:unionOf ( _:n{next} _:n{next} ) .")
+        });
+    }
+    body.push_str(&format!("_:n{last} a owl:Class ; owl:complementOf :B . :B a owl:Class ."));
+    body
+}
+
+/// Neither reasoner may hold a copy of a large nested expression for every level above it.
+#[test]
+fn large_expressions_under_deep_chains_are_decided() {
+    let (verdict, _) = check(&deep_chain_over_shared_unions(480, 16));
+    assert!(verdict.is_consistent(), "{verdict:?}");
+}
+
+/// Anonymous individuals in a conclusion roll up into one nested class expression, which
+/// obeys the same depth cap as a written one.
+#[test]
+fn long_anonymous_chains_in_a_conclusion_abstain() {
+    let chain = |links: usize| {
+        let mut body = String::from(":a :p _:b0 .");
+        for i in 0..links {
+            body.push_str(&format!("_:b{i} :p _:b{} .", i + 1));
+        }
+        body
+    };
+    let premise = ":p a owl:ObjectProperty . :a :p :a .";
+    let with = |links| entail(premise, &format!("{premise} {}", chain(links))).0;
+    assert!(with(100).is_entailed(), "{:?}", with(100));
+    assert!(matches!(
+        with(20_000),
+        EntailmentVerdict::Unknown(UnknownReason::ConclusionAnonymousIndividual(_))
+    ));
 }

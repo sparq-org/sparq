@@ -19,6 +19,7 @@ request digest and consume the challenge.
 | `disclosed` | `urn:sparq:vcq:method:disclosed-reevaluation:v1` | disclosed credentials |
 | `vole` (scripts, not a crate) | prototype for `urn:sparq:vcq:method:vole-designated-verifier` | zero-knowledge proof, interactive, designated verifier |
 | [`aggregate`](aggregate/README.md) | joint count, sum and comparison with signed commitments | publicly verifiable release, verdict or refusal |
+| [`mpc-input`](../zk/sparql-evaluator/mpc-input/README.md) | what a holder of a three-party MPC run proves about its input | zero-knowledge proof that the shared input follows from signed credentials |
 | `tee` | `urn:sparq:vcq:method:tee-attestation:v1`, platforms `aws-nitro` and `gcp-confidential-space` | attestation |
 
 ## One driving licence across issuance methods
@@ -186,18 +187,39 @@ cargo run --release --manifest-path proof-methods/Cargo.toml \
   -p sparq-vcq-disclosed --example measure --features fixtures -- 31
 ```
 
-`measure` prints one `SPARQ-BENCH-RESULT ` line per query and credential
-count, followed by a JSON object: issuer, holder and verifier times in
+`measure` prints one line per query and credential count. Each line starts
+with `SPARQ-BENCH-RESULT`, a space and a JSON object with issuer, holder and verifier times in
 milliseconds (median and quartiles) and presentation sizes, over the Q1–Q5
 set in `disclosed/src/fixtures.rs`, which the `tee` driver also uses.
 `answers`'s `measure_answers` example prints the same lines for full
 disclosure, selective disclosure (`ecdsa-sd-2023`, `bbs-2023`) and zkRDF
 through the answer protocol, over the same credentials with one issuer each.
-Selective disclosure and zkRDF admit only a true positive ASK, so it also
-measures the nearest positive ASK form of each query (`equivalent_of`) and
-reports each refusal with `admitted: false` and its reason.
+This driver uses the true-ASK `ZkRdf` profile. It measures positive ASK
+variants (`equivalent_of`) and reports refusals with `admitted: false`.
+The separate [`ZkRdfMatches` extension](answers/README.md#zkrdf) authenticates
+individual SELECT and CONSTRUCT matches with `AuthenticatedMatches`.
+It requires separate issuance with `sparq_zkrdf::Profile::Matches.issue` and
+`Key::BbsMatches`. The ASK driver still uses `sparq_zkrdf::issue` and
+`Key::Bbs`. It includes all matching witnesses in its selected credentials.
+For single-witness ASK use `ZkRdfAskV3`, `sparq_zkrdf::Profile::AskV3.issue`
+and `Key::BbsAskV3`.
+For integer and timestamp casts of typed constants, use
+`ZkRdfTypedMatches`, `sparq_zkrdf::Profile::TypedMatches.issue` and
+`Key::BbsTypedMatches`. This method also returns `AuthenticatedMatches`.
+A holder can use `ZkRdfMatches.available()` to skip rows missing an
+OPTIONAL witness or a provable operand. Verification uses the original
+offer and only counts positive matches. Selection accounts for envelope
+size. Wallet-dependent refusals use `ZkRdf(ResultNotProvable)`.
+Duplicate counts are lower bounds. By default, hidden equality is visible
+and a projection can reveal join partners across rows. To skip conflicting
+rows and separate independent hidden bindings, use
+`ZkRdfMatches.separate_masks()` at the holder. Without DISTINCT the number
+and shape of witnesses are visible. Original ASK positions reveal lexical
+rank. Newly issued matches and ASK v3 credentials use a keyed order.
+Stable statement positions can still link presentations.
+The verifier trusts issuers to deduplicate signed triples.
 `bench-methods.sh [reps]` builds and runs both drivers, prints only those
-lines and ends with a `SPARQ-BENCH-DONE ` status line.
+lines and ends with a `SPARQ-BENCH-DONE` status line.
 
 The routing set compares the methods on the case each is routed to: a
 driving licence from a licensing authority

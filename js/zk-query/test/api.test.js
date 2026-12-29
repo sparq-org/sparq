@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
 import { issuerKeygen, testIssuerKeygen, issue, testIssue, request, prove, verify } from '../index.js';
-import { canonicalGraph, issueFixture, trustMembers } from '../scripts/test-credentials.mjs';
+import { canonicalGraph, issueFixture, proofConfiguration, trustMembers } from '../scripts/test-credentials.mjs';
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/authenticated.json', import.meta.url)));
 const vector = JSON.parse(readFileSync(new URL('./fixtures/issuance.json', import.meta.url)));
 const clone = x => structuredClone(x);
@@ -24,10 +24,28 @@ test('production issuance draws fresh randomness and test issuance refuses produ
   const issuer = issuerKeygen(), other = issuerKeygen();
   assert.notEqual(issuer.secretKeyHex, other.secretKeyHex);
   assert.throws(() => issuerKeygen(vector.issuerSeedHex), /seed/);
-  const input = { issuer, graphNQuads: vector.graphNQuads };
+  const input = { issuer, graphNQuads: vector.graphNQuads, status: proofConfiguration('urn:method') };
   assert.notEqual(issue(input).saltHex, issue(input).saltHex);
   assert.throws(() => testIssue({ ...input, seedHex: vector.seedHex }), /test issuer/);
   assert.throws(() => issue({ ...input, seedHex: vector.seedHex }), /seed/);
+});
+test('issuance requires the complete proof configuration', () => {
+  const issuer = testIssuerKeygen(vector.issuerSeedHex);
+  const issueWith = status => testIssue({ issuer, graphNQuads: vector.graphNQuads, seedHex: vector.seedHex, status });
+  assert.throws(() => issueWith(undefined), /proof configuration/);
+  const { proofConfigNQuads } = proofConfiguration('urn:method', '2026-11-13T00:00:00Z');
+  assert.match(issueWith({ proofConfigNQuads }).proofConfigNQuads, /assertionMethod/);
+  for (const [from, to] of [
+    ['#assertionMethod>', '#authentication>'],
+    ['00:00:00Z', '00:00:00'],
+    ['^^<https://w3id.org/security#cryptosuiteString>', ''],
+    ['_:proof <https://w3id.org/security#verificationMethod> <urn:method> .\n', ''],
+    [/$/, '_:proof <https://w3id.org/security#expiration> "2030-01-01T00:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n'],
+  ]) {
+    const changed = proofConfigNQuads.replace(from, to);
+    assert.notEqual(changed, proofConfigNQuads);
+    assert.throws(() => issueWith({ proofConfigNQuads: changed }), /configuration/);
+  }
 });
 test('stored request derives its plan and refuses uncatalogued plans and unsupported policies', () => {
   const r = fixture.request;
@@ -49,7 +67,9 @@ test('signature mode is bound to the stored request and shares the catalogue pla
   assert.throws(() => withMode('other'), /unknown variant/);
   const host = createRequire(import.meta.url)('../wasm/sparq_zk_query_wasm.cjs');
   const presentation = { ...fixture.presentation, requestDigest: revealed.digest, signatureMode: 0 };
-  const malformed = { message: '', publicKey: '', signatureHex: '' };
+  const malformed = {
+    securingMechanism: '', cryptosuite: '', verificationMethod: '', message: '', publicKey: '', signatureHex: '',
+  };
   const statement = (signatureMode, revealedSignatures) => host.hostCall('statement', JSON.stringify({
     request: revealed, presentation: { ...presentation, signatureMode, revealedSignatures },
   }));

@@ -389,6 +389,7 @@ _LANE_SEEDS: dict[str, list[str]] = {
         "sparq-reason-wasm",
         "sparq-rsp-wasm",
         "sparq-text-wasm",
+        "sparq-fedplan-wasm",
         "sparq-shacl-wasm",
         "sparq-dl-wasm",
         "sparq-introspect",
@@ -807,21 +808,25 @@ def validate_map(
 def _run(cmd: list[str], cwd: str | None = None) -> str:
     try:
         out = subprocess.run(
-            cmd, cwd=cwd, check=True, capture_output=True, text=True, timeout=180
+            cmd, cwd=cwd, check=True, capture_output=True, text=True, timeout=180,
+            errors="surrogateescape",  # a file name need not be UTF-8
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
-        raise SelectorError(f"command failed: {' '.join(cmd)}: {exc}") from exc
+        detail = (getattr(exc, "stderr", None) or "").strip()
+        raise SelectorError(f"command failed: {' '.join(cmd)}: {exc}" + (f"\n{detail}" if detail else "")) from exc
     return out.stdout
 
 
 def git_changed_paths(base: str, head: str, repo_root: str | None) -> list[str]:
     # Three-dot = diff against the merge-base; --no-renames reports a move as
-    # delete+add so BOTH crate dirs are attributed (design §3.1).
+    # delete+add so BOTH crate dirs are attributed (design §3.1). `-z` because the plain
+    # form QUOTES a name holding a quote, a control character or any non-ASCII byte, and a
+    # quoted name sits in no crate directory, so its change would be attributed to nothing.
     out = _run(
-        ["git", "diff", "--name-only", "--no-renames", f"{base}...{head}"],
+        ["git", "diff", "-z", "--name-only", "--no-renames", f"{base}...{head}"],
         cwd=repo_root,
     )
-    return [ln for ln in out.splitlines() if ln.strip()]
+    return [path for path in out.split("\0") if path]
 
 
 def load_metadata(metadata_file: str | None, repo_root: str | None) -> dict:

@@ -1,0 +1,88 @@
+# post-merge — starts the suites that run on main after merges.
+#
+# A merge starts this short workflow and not the suites. scripts/post_merge_batch.py reads
+# ci/post-merge.toml and starts, on main's newest commit, each suite whose inputs changed since
+# the commit it last ran on, and not more often than the table says. One run of a suite so
+# covers several merges. The hourly run, which GitHub may start late or skip,
+# starts what was not due yet at the last merge.
+#
+# Start every suite that has not run on main's newest commit, whatever changed:
+#   gh workflow run post-merge.yml --ref main -f all=true
+# See what the script would do: python3 scripts/post_merge_batch.py --dry-run
+name: post-merge
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      all:
+        description: Start every suite that has not run on main's newest commit
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# The newest waiting run is enough: each one looks at everything since the suites last ran. But
+# the next merge must not replace a waiting hourly run, which also records the failures, or a
+# waiting request for every suite. So each has its own group.
+concurrency:
+  group: post-merge-${{ github.ref }}-${{ github.event_name }}-${{ inputs.all && 'all' || 'due' }}
+  cancel-in-progress: false
+
+jobs:
+  start:
+    name: start the suites that are due
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # One at a time, so that no two of them start the same suite.
+    concurrency:
+      group: post-merge-start-${{ github.ref }}
+      queue: max
+    permissions:
+      contents: read # main's history and the release tags
+      actions: write # read each suite's runs, and start it
+      checks: read # the jobs' error annotations: only they tell a time limit from a replaced run
+    steps:
+      # The full history, without file contents outside these folders.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          sparse-checkout: |
+            ci
+            scripts
+          persist-credentials: false
+      - name: Start the suites that are due
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALL: ${{ inputs.all && 'yes' || '' }}
+        run: python3 scripts/post_merge_batch.py ${ALL:+--all}
+
+  # GitHub's documentation does not say whether nightly-alerts.yml starts when a suite that this
+  # workflow's token started has finished. This job records what that workflow missed.
+  alerts:
+    name: record the failures no alert has recorded
+    if: github.ref == 'refs/heads/main' && github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read # the script
+      actions: read # the runs and their jobs
+      checks: read # the jobs' error annotations
+      issues: write # the suites' issues
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: |
+            ci
+            scripts
+          persist-credentials: false
+      - name: Open or update the suites' issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/nightly_alert.py --catch-up

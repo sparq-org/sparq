@@ -26,7 +26,8 @@
 //! `A` and `B` share a *certain* variable. Those three conditions are exactly what
 //! makes `Filter(!bound(?v), LeftJoin(A,B))` and `Minus(A,B)` coincide (they differ
 //! only when `A` and `B` share no bound variable, or when `?v` is merely optional in
-//! `B`; both are excluded here).
+//! `B`; both are excluded here). No variable of a `SERVICE` is certain, as its
+//! solutions may leave any binding out.
 //!
 //! **Conservatism is load-bearing.** Any shape that does not *exactly* meet a
 //! rewrite's conditions is returned VERBATIM — the un-rewritten algebra is the
@@ -352,7 +353,7 @@ fn fold_and(conjuncts: Vec<Expression>) -> Option<Expression> {
 /// `Some((v, iri))` iff `e` is `?v = <iri>` / `<iri> = ?v` / `sameTerm(?v, <iri>)`
 /// / `sameTerm(<iri>, ?v)`. **IRI-only**: a `Literal` operand (numeric or plain)
 /// returns `None` and is never rewritten (the `sq-lr2ii` avoidance contract).
-fn as_iri_equality(e: &Expression) -> Option<(&Variable, &NamedNode)> {
+pub(crate) fn as_iri_equality(e: &Expression) -> Option<(&Variable, &NamedNode)> {
     let (a, b) = match e {
         Expression::Equal(a, b) | Expression::SameTerm(a, b) => (a.as_ref(), b.as_ref()),
         _ => return None,
@@ -622,10 +623,9 @@ impl<'a> CertainVars<'a> {
                     v == var && bindings.iter().all(|row| row.get(i).is_some_and(|cell| cell.is_some()))
                 })
             }
-            // SILENT SERVICE may yield the unit solution (nothing certain).
-            GraphPattern::Service { inner, silent, .. } => {
-                !silent && certain_vars(inner).contains(var)
-            }
+            // The rows come from a remote endpoint or a local handler. Either may
+            // leave out a binding, whatever the group says.
+            GraphPattern::Service { .. } => false,
         }
     }
 
@@ -691,7 +691,7 @@ impl<'a> CertainVars<'a> {
                     .all(|row| row.get(i).is_some_and(|cell| cell.is_some()))
                     && test(v)
             }),
-            GraphPattern::Service { inner, silent, .. } => !silent && certain_vars(inner).any(test),
+            GraphPattern::Service { .. } => false,
             GraphPattern::Union { .. }
             | GraphPattern::Project { .. }
             | GraphPattern::Group { .. } => self.collect().into_iter().any(test),
@@ -1022,6 +1022,31 @@ mod tests {
             true
         }));
         assert_eq!(probes, 1, "stop probing after the first match");
+    }
+
+    /// A SERVICE solution can lack any variable of its group, so none is a witness
+    /// for the anti-join, and none is the shared variable it needs.
+    #[test]
+    fn antijoin_takes_no_certain_variable_from_a_service() {
+        let filter = "FILTER(!BOUND(?x))";
+        for silent in ["", "SILENT "] {
+            let service = format!("SERVICE {silent}<http://ex/endpoint>");
+            for body in [
+                format!("?s a ex:T OPTIONAL {{ {service} {{ ?s ex:p ?x }} }} {filter}"),
+                format!("{service} {{ ?s a ex:T }} OPTIONAL {{ ?s ex:p ?x }} {filter}"),
+                format!("?s a ex:T OPTIONAL {{ ?y ex:p ?x {service} {{ ?s ex:q ?y }} }} {filter}"),
+            ] {
+                let raw = parse(&format!("{PFX} SELECT * WHERE {{ {body} }}"));
+                assert_eq!(rewrite_query(raw.clone()), raw, "{body}");
+            }
+            // The triple patterns beside the SERVICE still qualify.
+            let body = format!(
+                "?s a ex:T OPTIONAL {{ ?s ex:p ?x {service} {{ ?s ex:q ?y }} }} {filter}"
+            );
+            let raw = parse(&format!("{PFX} SELECT * WHERE {{ {body} }}"));
+            let rewritten = format!("{:?}", rewrite_query(raw));
+            assert!(rewritten.contains("Minus"), "{rewritten}");
+        }
     }
 
     // ---- REGRESSION (soundness, PR #1735 review finding #2): `certain_vars`'

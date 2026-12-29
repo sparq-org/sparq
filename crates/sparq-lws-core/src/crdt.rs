@@ -17,7 +17,8 @@ use sparq_lws_ysync::{Access, Agent, Authorizer, Fault, Limits, LogFile, Relay, 
 
 use crate::auth::VerifiedToken;
 use crate::authz::wac::{Decision, WacAuthorizer};
-use crate::authz::{mode_for_operation, AccessMode};
+use crate::authz::AccessMode;
+use crate::drain::Drain;
 use crate::error::ServerError;
 use crate::ldp::handler::{delete_handler, post_handler, LdpState};
 use crate::lws::{self, access::Action, LwsRequest, LwsState};
@@ -125,78 +126,62 @@ fn request(method: Method, path: String, body: Bytes) -> LwsRequest {
     }
 }
 
+/// Stands for any log file of `room` in an access check: it is governed by the ACL the room's
+/// members inherit. No request path carries a `?`, so no resource, and no ACL of its own, can have
+/// this name.
+fn any_member(room: &str) -> String {
+    format!("{room}?member")
+}
+
+/// Whether `agent` holds `mode` on `target`, which is `room` or a member of it. An attached policy
+/// gate is asked about the room, whose verdict covers every room capability.
+#[cfg_attr(not(feature = "odrl-authz"), allow(unused_variables))]
+async fn solid_allows<S: Store>(
+    state: &LdpState<S>,
+    room: &str,
+    target: &str,
+    mode: AccessMode,
+    agent: &Agent,
+) -> Result<bool, Fault> {
+    let allowed = matches!(
+        WacAuthorizer::with_cache(&state.store, state.base_url(), &state.acl_cache)
+            .authorize(target, mode, Some(&agent.subject), agent.origin.as_deref())
+            .await
+            .map_err(|_| Fault::Store)?,
+        Decision::Allow(_)
+    );
+    #[cfg(feature = "odrl-authz")]
+    let allowed = crate::authz::odrl::compose(
+        state.odrl_gate.as_deref(),
+        room,
+        Some(&agent.subject),
+        mode,
+        allowed,
+    );
+    Ok(allowed)
+}
+
 #[async_trait]
 impl<S: Store + 'static> Authorizer for Backend<S> {
     async fn access(&self, room: &str, agent: &Agent) -> Result<Access, Fault> {
         match self {
             Self::Solid(state) => {
                 room_path(state.base_url(), room)?;
-                let auth =
-                    WacAuthorizer::with_cache(&state.store, state.base_url(), &state.acl_cache);
-                let read = matches!(
-                    auth.authorize(
-                        room,
-                        AccessMode::Read,
-                        Some(&agent.subject),
-                        agent.origin.as_deref()
-                    )
-                    .await
-                    .map_err(|_| Fault::Store)?,
-                    Decision::Allow(_)
-                );
-                #[cfg(feature = "odrl-authz")]
-                let read = crate::authz::odrl::compose(
-                    state.odrl_gate.as_deref(),
-                    room,
-                    Some(&agent.subject),
-                    AccessMode::Read,
-                    read,
-                );
-                if !read {
+                if !solid_allows(state, room, room, AccessMode::Read, agent).await? {
                     return Ok(Access {
                         read: false,
                         write: false,
                         delete: false,
                     });
                 }
-                let write = matches!(
-                    auth.authorize(
-                        room,
-                        AccessMode::Append,
-                        Some(&agent.subject),
-                        agent.origin.as_deref()
-                    )
-                    .await
-                    .map_err(|_| Fault::Store)?,
-                    Decision::Allow(_)
-                );
-                #[cfg(feature = "odrl-authz")]
-                let write = crate::authz::odrl::compose(
-                    state.odrl_gate.as_deref(),
-                    room,
-                    Some(&agent.subject),
-                    AccessMode::Append,
-                    write,
-                );
-                let delete = matches!(
-                    auth.authorize(
-                        room,
-                        mode_for_operation("DELETE", room, false),
-                        Some(&agent.subject),
-                        agent.origin.as_deref(),
-                    )
-                    .await
-                    .map_err(|_| Fault::Store)?,
-                    Decision::Allow(_)
-                );
-                #[cfg(feature = "odrl-authz")]
-                let delete = crate::authz::odrl::compose(
-                    state.odrl_gate.as_deref(),
-                    room,
-                    Some(&agent.subject),
-                    AccessMode::Write,
-                    delete,
-                );
+                // Each bit repeats what the ordinary handler checks: `post_handler` asks for
+                // Append on the container; `delete_handler` asks for Write on the member and on
+                // its container. An ACL's `accessTo` and `default` rules can differ, so neither
+                // half of the delete check stands in for the other.
+                let write = solid_allows(state, room, room, AccessMode::Append, agent).await?;
+                let member = any_member(room);
+                let delete = solid_allows(state, room, room, AccessMode::Write, agent).await?
+                    && solid_allows(state, room, &member, AccessMode::Write, agent).await?;
                 Ok(Access {
                     read: state.store.exists(room).await.map_err(|_| Fault::Store)?,
                     write,
@@ -416,6 +401,8 @@ pub(crate) struct CrdtState<S: Store> {
     socket_url: String,
     cors: crate::ldp::cors::CorsPolicy,
     connections: Arc<tokio::sync::Semaphore>,
+    /// Registered with the process drain by the first admitted socket.
+    settle: std::sync::OnceLock<()>,
 }
 
 impl<S: Store + 'static> CrdtState<S> {
@@ -431,6 +418,7 @@ impl<S: Store + 'static> CrdtState<S> {
             socket_url,
             cors,
             connections,
+            settle: Default::default(),
         })
     }
 
@@ -450,6 +438,7 @@ impl<S: Store + 'static> CrdtState<S> {
             )),
             socket_url: socket_url(&state.cfg.base_url, LWS_SOCKET),
             cors: state.cfg.cors.clone(),
+            settle: Default::default(),
         })
     }
 }
@@ -469,8 +458,8 @@ pub(crate) fn register(catalog: &mut crate::describe::ServiceCatalog, base: &str
         format!("{}{path}", base.trim_end_matches('/')),
     );
     entry.extras.insert(
-        "profile".into(),
-        json!(format!("{}y-protocol-v1", crate::describe::SSD)),
+        "conformsTo".into(),
+        json!([format!("{}y-protocol-v1", crate::describe::SSD)]),
     );
     entry.extras.insert(
         "roomTemplate".into(),
@@ -594,9 +583,11 @@ pub(crate) async fn solid_socket<S: Store + 'static>(
     State(state): State<Arc<CrdtState<S>>>,
     Query(query): Query<Join>,
     headers: HeaderMap,
+    drain: Option<Extension<Drain>>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    upgrade(state, query, headers, ws).await
+    let drain = drain.map(|Extension(d)| (d, None));
+    upgrade(state, query, headers, ws, drain).await
 }
 
 async fn upgrade<S: Store + 'static>(
@@ -604,6 +595,7 @@ async fn upgrade<S: Store + 'static>(
     query: Join,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
+    drain: Option<(Drain, Option<LwsState<S>>)>,
 ) -> Response {
     if let Some(origin) = headers.get(header::ORIGIN) {
         let Ok(origin) = origin.to_str() else {
@@ -630,7 +622,7 @@ async fn upgrade<S: Store + 'static>(
     let max = state.relay.limits().message_bytes.saturating_mul(2);
     ws.max_message_size(max)
         .max_frame_size(max)
-        .on_upgrade(move |socket| serve(state, query, socket))
+        .on_upgrade(move |socket| serve(state, query, socket, drain))
 }
 
 pub(crate) async fn lws_socket<S: Store + 'static>(state: &LwsState<S>, req: Request) -> Response {
@@ -648,6 +640,11 @@ pub(crate) async fn lws_socket<S: Store + 'static>(state: &LwsState<S>, req: Req
         query,
         parts.headers,
         ws,
+        // The relay holds the LWS state weakly; the settle step must keep it alive.
+        parts
+            .extensions
+            .remove()
+            .map(|drain| (drain, Some(state.detached()))),
     )
     .await
 }
@@ -692,7 +689,43 @@ fn receive_fault(error: axum::Error) -> Option<Fault> {
     }
 }
 
-async fn serve<S: Store + 'static>(state: Arc<CrdtState<S>>, query: Join, mut socket: WebSocket) {
+/// How long the drain waits for rooms to store accepted edits: the relay's longest retry delay.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn serve<S: Store + 'static>(
+    state: Arc<CrdtState<S>>,
+    query: Join,
+    mut socket: WebSocket,
+    drain: Option<(Drain, Option<LwsState<S>>)>,
+) {
+    // An upgraded connection can still submit mutations after its HTTP handler returns.
+    // Finish the current frame, then leave the room before the checkpoint.
+    let _hold = match &drain {
+        Some((drain, _)) => match drain.admit() {
+            Some(guard) => Some(guard),
+            None => return,
+        },
+        None => None,
+    };
+    let stopping = crate::drain::begun(drain.map(|(drain, owner)| {
+        // Edits the relay accepted are stored before the checkpoint, unless the store keeps
+        // failing. Listeners may drop the router before then, so the step owns the state.
+        state.settle.get_or_init(|| {
+            let relay = state.relay.clone();
+            drain.before_checkpoint(Box::pin(async move {
+                let _owner = owner;
+                let unstored = relay.settle(SETTLE_TIMEOUT).await;
+                if !unstored.is_empty() {
+                    eprintln!(
+                        "  DRAIN: collaboration edits not stored before the checkpoint, in rooms: {}",
+                        unstored.join(", ")
+                    );
+                }
+            }));
+        });
+        drain
+    }));
+    tokio::pin!(stopping);
     let Ok(_permit) = state.connections.clone().try_acquire_owned() else {
         close(&mut socket, Fault::Capacity).await;
         return;
@@ -726,6 +759,14 @@ async fn serve<S: Store + 'static>(state: Arc<CrdtState<S>>, query: Join, mut so
     let fault = loop {
         tokio::select! {
             biased;
+            () = &mut stopping => {
+                state.relay.leave(&session).await;
+                let _ = send(&mut socket, Message::Close(Some(CloseFrame {
+                    code: 1012,
+                    reason: "Service restart".into(),
+                }))).await;
+                return;
+            }
             _ = session.ended.changed() => break Some(session.ended.borrow().unwrap_or(Fault::Store)),
             _ = recheck.tick() => {
                 match tokio::time::timeout(Duration::from_secs(2), state.relay.recheck(&session)).await {

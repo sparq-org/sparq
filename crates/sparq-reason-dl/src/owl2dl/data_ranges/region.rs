@@ -13,7 +13,7 @@
 use super::cuts::{Cuts, Segment};
 use super::rat::Rat;
 use super::strings::{self, Space, F};
-use crate::owl2dl::datatypes::{Value, TEMPORAL_SORTS};
+use crate::owl2dl::datatypes::{Rational, RationalKey, Value, TEMPORAL_SORTS};
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 use std::collections::BTreeSet;
@@ -433,6 +433,32 @@ impl Region {
         } else {
             None
         }
+    }
+
+    /// The values of the set, ascending, when it has at most `max` and each is an integer or
+    /// one of the finitely many values added outside the cuts; `None` otherwise.
+    pub(crate) fn values(&self, max: usize) -> Option<Vec<Value>> {
+        let n = usize::try_from(self.count(max as u128 + 1)?).ok()?;
+        if n > max {
+            return None;
+        }
+        let mut out: BTreeSet<Value> = self.ord.iter().flat_map(|c| c.plus.clone()).collect();
+        let reals = &self.ord[Sp::Real.index()];
+        for seg in reals.sorts[0].segments() {
+            let (Some(lo), Some(hi)) = seg.integers() else {
+                return None;
+            };
+            let mut k = lo;
+            while k <= hi {
+                let v = Value::Real(RationalKey(Rational::new(k.to_i128()?, 1)?));
+                if !reals.minus.contains(&v) {
+                    out.insert(v);
+                }
+                k += 1;
+            }
+        }
+        // A value of another kind is counted but not listed.
+        (out.len() == n).then(|| out.into_iter().collect())
     }
 
     /// Whether `v` is in the set; `None` when an automaton could not be built.

@@ -135,23 +135,36 @@ pub(super) fn try_theta_antijoin(
         }
     }
 
-    // (sq-7d3dj.30.20) Static early-decline: this path exists ONLY to SEED the
-    // right scan sideways from a var-to-var correlation in the OPTIONAL condition. If no
-    // conjunct of `cond` can be such a seedable correlation — decided PURELY STATICALLY from
-    // the left/right variable SETS, no graph access — the path would evaluate the mandatory
-    // left side and then decline (`correlations.is_empty()` below), forcing the cold
-    // `Filter{LeftJoin}` fallback to RE-EVALUATE that same left side. SP2Bench q07 is exactly
-    // this case (its OPTIONAL condition is a bare `!bound(?doc4)`), and its left side is the
-    // dominant ~30ms outer BGP — so the redundant second evaluation is the query's residual.
-    // Declining HERE, before the left side is touched, removes the wasted evaluation. This is a
-    // pure evaluation-ORDERING change: it declines exactly the same shapes the
-    // `correlations.is_empty()` check below would (that check is total over `cond` and does not
-    // depend on any left ROW), and a decline always yields the identical cold-plan result, so it
-    // is BAG-RESULT-EQUIVALENT to the feature-off build. OPT-IN; when off, byte-identical.
-    #[cfg(feature = "antijoin-static-decline")]
-    if seedable_inner_vars(cond, left, &b_certain).next().is_none() {
+    // This path exists to seed the right scan from a correlation in the OPTIONAL
+    // condition. The variable sets alone decide whether there is one; it is the
+    // `correlations.is_empty()` test below without the left rows. When there is
+    // none, run the ordinary plan here on a left side evaluated once. Falling
+    // through would evaluate it twice.
+    if !local.substitute_exists_domains
+        && seedable_inner_vars(cond, left, &b_certain).next().is_none()
+    {
         theta_antijoin::record_early_decline();
-        return Ok(None);
+        #[cfg(not(target_arch = "wasm32"))]
+        let witness = compose::unmatched_witness(local, filter_expr);
+        #[cfg(target_arch = "wasm32")]
+        let witness: Option<Variable> = None;
+        let mut b = eval_operator(graph, inner, &[], || {
+            budget::check(0)?;
+            let l = eval_graph_pattern(graph, local, left)?;
+            // No solution can survive, so leave the right side unevaluated.
+            if l.rows.is_empty() {
+                let mut vars = l.vars;
+                for v in in_scope_vars(right) {
+                    if !vars.contains(&v) {
+                        vars.push(v);
+                    }
+                }
+                return Ok(Bindings::unsorted(vars, Vec::new()));
+            }
+            compose::eval_optional_from(graph, local, l, right, Some(cond), witness.as_ref())
+        })?;
+        apply_filter(graph, local, &mut b, filter_expr)?;
+        return Ok(Some(b));
     }
 
     // Evaluate the mandatory left side once.
@@ -359,40 +372,24 @@ pub(super) fn try_theta_antijoin(
         if left_b.rows.len() >= PAR_THRESHOLD {
             use rayon::prelude::*;
             let limits = budget::snapshot();
-            let fns = functions::snapshot();
-            let vw = view::snapshot();
-            let spx = spatial::snapshot();
-            // (sq-lsp7k.2.2) Keep LOCAL SERVICE handlers visible on the worker too:
-            // a worker that missed the registry would dial the IRI instead of answering it.
-            #[cfg(feature = "service-local")]
-            let lsv = local_services::snapshot();
-            #[cfg(not(target_arch = "wasm32"))]
-            let qn = query_now::snapshot(); // sq-98w7z.1: keep NOW() pinned on workers
-            let qb = query_base_snapshot(); // keep BASE visible to IRI()/URI() on workers
-            let verdicts: Vec<bool> = left_b
+            let state = WorkerState::capture();
+            let verdicts = left_b
                 .rows
                 .par_iter()
-                .map(|lrow| {
+                .map_init(|| state.enter(), |_, lrow| {
                     // One non-tripping `Instant` read per row under a deadline budget, and
                     // a single `on` test when no budget is installed.
                     if let Some(why) = limits.why(0) {
                         return Err((Some(why), format!("query budget exceeded ({})", why)));
                     }
-                    let _fns = functions::worker_install(&fns);
-                    let _vw = view::worker_install(&vw);
-                    let _spx = spatial::worker_install(&spx);
-                    #[cfg(feature = "service-local")]
-                    let _lsv = local_services::worker_install(&lsv);
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let _qn = query_now::worker_install(qn);
-                    let _qb = query_base_worker_install(&qb);
                     eliminated(lrow).map_err(|message| (None, message))
                 })
                 .collect::<Result<Vec<bool>, (Option<crate::BudgetExceeded>, String)>>()
                 .map_err(|(cause, message)| {
                     if let Some(cause) = cause { budget::record_worker_failure(cause); }
                     message
-                })?;
+                });
+            let verdicts = state.finish(verdicts)?;
 
             // Serial ordered build + budget truncation: identical to the serial probe
             // loop's `if !matched { push } ; break on budget` — the survivor prefix and
@@ -959,36 +956,18 @@ pub(super) fn extend_bindings(graph: &Graph, local: &mut LocalVocab, mut b: Bind
         use rayon::prelude::*;
         let lv: &LocalVocab = local;
         let bref = &b;
-        // Thread-local extension-function registry and dataset view: snapshot +
-        // per-item re-install (free when neither is installed) — see the FILTER
-        // branch (the view matters here via EXISTS in the expression).
-        let fns = functions::snapshot();
-        let vw = view::snapshot();
-        let spx = spatial::snapshot(); // sq-mg9: keep the spatial index visible under EXISTS re-entry.
-        // (sq-lsp7k.2.2) Keep LOCAL SERVICE handlers visible on the worker too:
-        // a worker that missed the registry would dial the IRI instead of answering it.
-        #[cfg(feature = "service-local")]
-        let lsv = local_services::snapshot();
-        #[cfg(not(target_arch = "wasm32"))]
-        let qn = query_now::snapshot(); // sq-98w7z.1: keep NOW() pinned on workers
-        let qb = query_base_snapshot(); // keep BASE visible to IRI()/URI() on workers
-        b.rows
+        let state = WorkerState::capture();
+        let resolved = b
+            .rows
             .par_iter()
             .enumerate()
-            .map(|(i, row)| {
-                let _fns = functions::worker_install(&fns);
-                let _vw = view::worker_install(&vw);
-                let _spx = spatial::worker_install(&spx);
-                #[cfg(feature = "service-local")]
-                let _lsv = local_services::worker_install(&lsv);
-                #[cfg(not(target_arch = "wasm32"))]
-                let _qn = query_now::worker_install(qn);
-                let _qb = query_base_worker_install(&qb);
+            .map_init(|| state.enter(), |_, (i, row)| {
                 let _row = RowIndex::enter(i);
                 let v = eval_scalar(graph, lv, bref, row, &compiled)?;
                 Ok(value_to_id_readonly(graph, lv, &v))
             })
-            .collect::<Result<Vec<_>, String>>()?
+            .collect::<Result<Vec<_>, String>>();
+        state.finish(resolved)?
     } else {
         let mut out = Vec::with_capacity(b.rows.len());
         for (i, row) in b.rows.iter().enumerate() {

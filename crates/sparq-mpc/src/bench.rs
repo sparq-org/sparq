@@ -19,14 +19,12 @@
 //! The crate is a single-process multi-party SIMULATION, so wall-clock is not a
 //! meaningful cross-`N` MPC cost (design record §5). The harness instead emits the
 //! **deterministic modelled communication** per matrix cell:
-//! `bytes_per_party`, `round_count` (sequential upper bound + batched lower
-//! bound), and `multiplications` — counted analytically from the protocol
+//! `bytes_per_party`, logical rounds (sequential and batched), and
+//! `multiplications` — counted analytically from the protocol
 //! structure via [`crate::metrics::CommCounter`], reproducible run-to-run.
 //!
-//! Every cost cell co-runs the REAL primitive (the cumulative-sum aggregate, the
-//! hidden-value equality join, the oblivious shuffle/sort) so a fast-but-wrong
-//! cell is caught — correctness gates cost (design record §5.4). The cost itself
-//! is the modelled count, NOT the simulation's wall-clock.
+//! [`run_matrix`] computes estimates only. With `insecure-test-rng` and without `--json`,
+//! the example also runs correctness checks for the sum, join, shuffle and sort.
 //!
 //! ## The matrix axes (design record §5.1)
 //!
@@ -36,15 +34,18 @@
 //!   one. The degree-`t` aggregate carries RS redundancy (robust for most `n`);
 //!   the degree-`2t` equality/join open is **semi-honest-only at `n = 2t+1`** (odd
 //!   `n`, zero redundancy). So the security axis is a *function of `(n, primitive,
-//!   t)`*, recorded per cell — see [`CellSecurity`].
+//!   t)`*, recorded per cell — see [`CellSecurity`]. The other half of this axis is
+//!   [`Integrity`]: the aggregate and the join also have a cell for their form with IT-MACs,
+//!   at the same `N` and scale, so what the checks cost can be read off the matrix.
 //! - **AXIS 2 — number of parties `N`:** `{2, 3, 5, 7}` (the bead's set), with
 //!   `t = ⌊(n−1)/2⌋`. Even `N` (here 2) exercises the abort-vs-robust boundary at
 //!   degree `2t`; odd `N` the semi-honest-only equality boundary.
-//! - **AXIS 3 — query class:** the representative operations —
-//!   [`QueryClass::CumulativeSumAggregate`] (the £100k case — zero-round linear
-//!   baseline), [`QueryClass::HiddenValueEquiJoin`] (the cost center —
-//!   `|L|·|R|` equalities), and the oblivious
-//!   [`QueryClass::ObliviousShuffle`] / [`QueryClass::ObliviousSort`] substrate.
+//! - **AXIS 3 — query class.** The unchecked sum adds shares locally and opens the
+//!   result in one round. The hidden join tests every pair of keys. Both operations
+//!   also have checked variants. The other classes are shuffle, sort and bounded path.
+//! - **Network condition.** [`MatrixResults::networks`] defaults to [`DEFAULT_NETWORKS`].
+//!   For each profile, [`MatrixCell::modelled_network_time`] estimates times for the sum
+//!   and join from their counters. The matrix contains no network measurements.
 //!
 //! ## Output schema
 //!
@@ -53,15 +54,20 @@
 //! (hand-written, no `serde` dependency — the crate stays dependency-minimal) via
 //! [`MatrixResults::to_json`], so downstream tooling consumes the generated data
 //! rather than any hard-coded figure. The example binary
-//! (`examples/mpc_bench_matrix.rs`) prints both the JSON and a human table.
+//! (`examples/mpc_bench_matrix.rs`) prints a table and JSON by default and only JSON with `--json`.
 
+use crate::auth_join::{checks_to_open_equalities, open_equalities};
+use crate::authenticated::{auth_sub, auth_sum};
 use crate::backend::{MaliciousSecurity, MpcBackend, OperatorClass, PreprocessingCost, TrustModel};
 use crate::field::Fp;
 use crate::join::{HiddenKeyedRows, HiddenValueJoin};
 use crate::metrics::CommCounter;
+use crate::netprofiles::NetemProfile;
 use crate::oblivious::{shuffle, sort_with_keys, SecretColumn};
 use crate::partial::{HolderId, MpcError};
-use crate::shamir::{ShamirBackend, ShamirDealer};
+use crate::shamir::{MacSession, ShamirBackend, ShamirDealer};
+use crate::wan::network_time_for_rounds;
+use std::time::Duration;
 
 /// The representative SPARQL/MPC operation a matrix row benchmarks (AXIS 3).
 /// Each maps to a real primitive in the crate so correctness co-gates the cost.
@@ -173,6 +179,30 @@ impl CellSecurity {
     }
 }
 
+/// Whether a cell's protocol checks what it opens (the other half of AXIS 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Integrity {
+    /// The semi-honest protocol. What it opens is protected by share redundancy alone,
+    /// where there is any: see [`CellSecurity`].
+    Unchecked,
+    /// Every sharing carries an IT-MAC, and a batched check runs before each open
+    /// ([`crate::shamir::MacSession::mac_check_and_open`]). A deviation by up to `t` compute
+    /// parties leads to an abort, in the trusted-dealer model and without an external review
+    /// (sq-qhy4). The registry does not report this as malicious security, so the cell's
+    /// [`CellSecurity`] stays that of the backend's own operator.
+    TamperEvident,
+}
+
+impl Integrity {
+    /// Stable identifier for the JSON schema / table.
+    pub fn id(self) -> &'static str {
+        match self {
+            Integrity::Unchecked => "unchecked",
+            Integrity::TamperEvident => "experimental-tamper-evident",
+        }
+    }
+}
+
 /// RS/Berlekamp–Welch correction budget `e = ⌊(n − degree − 1)/2⌋` at a given
 /// reconstruction `degree`, or `0` when there is no redundancy (`n <= degree+1`).
 /// Mirrors `ShamirBackend::rs_correction_budget` (which is private), kept local so
@@ -199,13 +229,63 @@ pub struct MatrixCell {
     pub scale: usize,
     /// AXIS 1: the ACTUAL per-operator security at this `(n, t)`.
     pub security: CellSecurity,
+    /// AXIS 1: whether this is the protocol with IT-MACs.
+    pub integrity: Integrity,
     /// The deterministic modelled communication for this cell.
     pub comm: CommCounter,
     /// Backend-declared offline cost, evaluated against this cell's modeled operation counts.
     pub declared_preprocessing: PreprocessingCost,
 }
 
+/// Network time estimates for two schedules under the model in [`crate::wan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelledNetworkTime {
+    /// Independent operations share their message rounds.
+    pub batched: Duration,
+    /// Operations send messages one after the other.
+    pub sequential: Duration,
+}
+
 impl MatrixCell {
+    /// Add the one-way delay for each round to the time to send one party's bytes at the
+    /// profile rate. A zero rate adds no sending time. Input sharing counts towards
+    /// bytes only.
+    ///
+    /// [`Self::rounds_sequential`] and [`Self::rounds_batched`] count multiplication
+    /// and opening separately. An unchecked join multiplies locally and adds a sharing
+    /// of zero before opening. Only the opening sends messages. This costs one round
+    /// per equality, or one for the whole nonempty batch. The checked join still
+    /// needs a degree reduction, so it uses the counter's rounds including checks.
+    ///
+    /// Returns `None` if both delay and rate are zero. Shuffle, sort and bounded path
+    /// also return `None` because their counters omit re-sharings.
+    pub fn modelled_network_time(
+        self,
+        network: &NetemProfile,
+    ) -> Result<Option<ModelledNetworkTime>, MpcError> {
+        let has_estimate = match self.query_class {
+            QueryClass::CumulativeSumAggregate | QueryClass::HiddenValueEquiJoin => true,
+            QueryClass::ObliviousShuffle
+            | QueryClass::ObliviousSort
+            | QueryClass::HiddenBoundedPath => false,
+        };
+        if !has_estimate || (network.delay_ms == 0 && network.rate_kbit == 0) {
+            return Ok(None);
+        }
+        let (batched, sequential) = match (self.query_class, self.integrity) {
+            (QueryClass::HiddenValueEquiJoin, Integrity::Unchecked) => {
+                let openings = self.comm.open_rounds;
+                (u64::from(openings != 0), openings)
+            }
+            _ => (self.rounds_batched()?, self.rounds_sequential()?),
+        };
+        let time = |rounds| network_time_for_rounds(&self.comm, rounds, network);
+        Ok(Some(ModelledNetworkTime {
+            batched: time(batched)?,
+            sequential: time(sequential)?,
+        }))
+    }
+
     /// Modelled bytes per party (the cross-`N`-comparable on-wire cost).
     ///
     /// Fallible for the same reason the counter's own totals are: the figure is a
@@ -218,7 +298,7 @@ impl MatrixCell {
     pub fn rounds_sequential(self) -> Result<u64, MpcError> {
         self.comm.total_rounds()
     }
-    /// Batched round count (lower bound, independent ops collapsed).
+    /// Batched logical rounds. See [`Self::modelled_network_time`] for message rounds.
     pub fn rounds_batched(self) -> Result<u64, MpcError> {
         self.comm.batched_rounds()
     }
@@ -244,6 +324,8 @@ impl MatrixCell {
 pub struct MatrixResults {
     /// The party counts (AXIS 2) the matrix swept.
     pub party_counts: Vec<usize>,
+    /// The networks to model a time for, in [`Self::to_json`] and [`Self::to_table`].
+    pub networks: Vec<NetemProfile>,
     /// One cell per (query class × N × scale) combination.
     pub cells: Vec<MatrixCell>,
 }
@@ -256,25 +338,38 @@ impl MatrixResults {
     ///   "note": "single-process simulation; network cost MODELLED not measured",
     ///   "field_bytes": 8,
     ///   "party_counts": [2,3,5,7],
+    ///   "networks": [{"id": "lan", "one_way_delay_ms": D, "rate_kbit": K}],
     ///   "cells": [
     ///     {"query_class": "...", "parties": N, "threshold": t, "scale": s,
     ///      "security": "honest-majority/semi-honest-only",
+    ///      "integrity": "unchecked",
     ///      "trust_model": "...", "malicious_security": "...",
     ///      "bytes_per_party": B, "total_bytes": TB,
     ///      "rounds_sequential": R, "rounds_batched": Rb,
     ///      "multiplications": M, "field_elements_opened": O,
-    ///      "field_elements_shared": S, "offline_bytes": OB,
+    ///      "field_elements_shared": S, "field_elements_reshared": RS,
+    ///      "coin_tosses": C, "offline_bytes": OB,
     ///      "declared_preprocessing": {"basis": "declared-model",
-    ///        "items": I, "bytes_per_party": PB}}
+    ///        "items": I, "bytes_per_party": PB},
+    ///      "modelled_network_time": [{"basis": "modelled", "network": "lan",
+    ///        "batched_us": TB, "sequential_us": TS}]}
     ///   ]
     /// }
     /// ```
+    /// `integrity` is [`Integrity::id`]. In a row with IT-MACs the three security fields are
+    /// still what the registry reports for the operator, not a claim about that row's
+    /// protocol. Only those rows count re-sharings and coin tosses.
+    ///
     /// `declared_preprocessing` estimates the backend's declared offline budget
     /// using the cell's modeled multiplications and ordering comparisons. It is
     /// not a measurement. No preprocessing gives explicit zeros; unknown byte
     /// costs or overflowing estimates give JSON `null`. `offline_bytes` is the
     /// legacy total-byte projection (declared bytes per party times parties),
     /// also `null` when unknown or overflowing.
+    ///
+    /// `modelled_network_time` has one entry per network, in microseconds rounded down, from
+    /// [`MatrixCell::modelled_network_time`]. It is not a measurement. Where that gives `None`,
+    /// both times are `null`.
     pub fn to_json(&self) -> Result<String, MpcError> {
         let mut s = String::new();
         s.push_str("{\n");
@@ -294,6 +389,17 @@ impl MatrixResults {
             s.push_str(&n.to_string());
         }
         s.push_str("],\n");
+        let networks: Vec<String> = self
+            .networks
+            .iter()
+            .map(|network| {
+                format!(
+                    "{{\"id\": \"{}\", \"one_way_delay_ms\": {}, \"rate_kbit\": {}}}",
+                    json_network_id(network.id), network.delay_ms, network.rate_kbit
+                )
+            })
+            .collect();
+        s.push_str(&format!("  \"networks\": [{}],\n", networks.join(", ")));
         s.push_str("  \"cells\": [\n");
         for (i, c) in self.cells.iter().enumerate() {
             let comma = if i + 1 < self.cells.len() { "," } else { "" };
@@ -304,20 +410,41 @@ impl MatrixResults {
                 .declared_preprocessing
                 .estimate_bytes_per_party(c.multiplications(), c.comparisons());
             let offline_bytes = bytes_per_party.and_then(|b| b.checked_mul(c.parties as u64));
+            let times = self
+                .networks
+                .iter()
+                .map(|network| {
+                    let time = c.modelled_network_time(network)?;
+                    let micros = |time: Option<Duration>| {
+                        time.map_or_else(|| "null".to_string(), |time| time.as_micros().to_string())
+                    };
+                    Ok(format!(
+                        "{{\"basis\": \"modelled\", \"network\": \"{}\", \"batched_us\": {}, \
+                         \"sequential_us\": {}}}",
+                        json_network_id(network.id),
+                        micros(time.map(|time| time.batched)),
+                        micros(time.map(|time| time.sequential)),
+                    ))
+                })
+                .collect::<Result<Vec<_>, MpcError>>()?;
             s.push_str(&format!(
                 "    {{\"query_class\": \"{}\", \"parties\": {}, \"threshold\": {}, \
-                 \"scale\": {}, \"security\": \"{}\", \"trust_model\": \"{}\", \
+                 \"scale\": {}, \"security\": \"{}\", \"integrity\": \"{}\", \
+                 \"trust_model\": \"{}\", \
                  \"malicious_security\": \"{}\", \"bytes_per_party\": {}, \
                  \"total_bytes\": {}, \"rounds_sequential\": {}, \"rounds_batched\": {}, \
                  \"multiplications\": {}, \"field_elements_opened\": {}, \
-                 \"field_elements_shared\": {}, \"offline_bytes\": {}, \
+                 \"field_elements_shared\": {}, \"field_elements_reshared\": {}, \
+                 \"coin_tosses\": {}, \"offline_bytes\": {}, \
                  \"declared_preprocessing\": {{\"basis\": \"declared-model\", \
-                 \"items\": {}, \"bytes_per_party\": {}}}}}{}\n",
+                 \"items\": {}, \"bytes_per_party\": {}}}, \
+                 \"modelled_network_time\": [{}]}}{}\n",
                 c.query_class.id(),
                 c.parties,
                 c.threshold,
                 c.scale,
                 c.security.label(),
+                c.integrity.id(),
                 trust_id(c.security.trust_model),
                 mal_id(c.security.malicious_security),
                 c.bytes_per_party()?,
@@ -327,9 +454,12 @@ impl MatrixResults {
                 c.multiplications(),
                 c.comm.field_elements_opened,
                 c.comm.field_elements_shared,
+                c.comm.field_elements_reshared,
+                c.comm.coin_tosses,
                 json_estimate(offline_bytes),
                 json_estimate(items),
                 json_estimate(bytes_per_party),
+                times.join(", "),
                 comma,
             ));
         }
@@ -345,7 +475,7 @@ impl MatrixResults {
              network cost MODELLED not measured.\n\n",
         );
         s.push_str(&format!(
-            "{:<26} {:>3} {:>3} {:>7} {:>10} {:>9} {:>9} {:>7}  {}\n",
+            "{:<26} {:>3} {:>3} {:>7} {:>10} {:>9} {:>9} {:>7}  {:<27}  {}\n",
             "query_class",
             "N",
             "t",
@@ -354,13 +484,14 @@ impl MatrixResults {
             "rounds",
             "rnd(bat)",
             "mults",
+            "integrity",
             "security (actual, per-operator)"
         ));
-        s.push_str(&"-".repeat(110));
+        s.push_str(&"-".repeat(139));
         s.push('\n');
         for c in &self.cells {
             s.push_str(&format!(
-                "{:<26} {:>3} {:>3} {:>7} {:>10} {:>9} {:>9} {:>7}  {}\n",
+                "{:<26} {:>3} {:>3} {:>7} {:>10} {:>9} {:>9} {:>7}  {:<27}  {}\n",
                 c.query_class.id(),
                 c.parties,
                 c.threshold,
@@ -369,11 +500,60 @@ impl MatrixResults {
                 c.rounds_sequential()?,
                 c.rounds_batched()?,
                 c.multiplications(),
+                c.integrity.id(),
                 c.security.label(),
             ));
         }
+        for network in &self.networks {
+            s.push_str(&self.modelled_time_table(network)?);
+        }
         Ok(s)
     }
+
+    /// The cells with a modelled time on `network`, in a table of their own.
+    fn modelled_time_table(&self, network: &NetemProfile) -> Result<String, MpcError> {
+        let mut s = format!(
+            "\nMODELLED network time (from the counters above, nothing was timed): {}.\n\n\
+             {:<26} {:>3} {:>7}  {:<27} {:>16} {:>19}\n{}\n",
+            network.label,
+            "query_class",
+            "N",
+            "scale",
+            "integrity",
+            "batched time",
+            "sequential time",
+            "-".repeat(103),
+        );
+        for c in &self.cells {
+            if let Some(time) = c.modelled_network_time(network)? {
+                s.push_str(&format!(
+                    "{:<26} {:>3} {:>7}  {:<27} {:>13.3} ms {:>16.3} ms\n",
+                    c.query_class.id(),
+                    c.parties,
+                    c.scale,
+                    c.integrity.id(),
+                    time.batched.as_secs_f64() * 1e3,
+                    time.sequential.as_secs_f64() * 1e3,
+                ));
+            }
+        }
+        Ok(s)
+    }
+}
+
+// Unlike the other identifiers, a network id can be supplied by the caller.
+fn json_network_id(id: &str) -> String {
+    use std::fmt::Write;
+    let mut escaped = String::with_capacity(id.len());
+    for c in id.chars() {
+        match c {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\0'..='\u{1f}' => write!(escaped, "\\u{:04x}", c as u32).unwrap(),
+            _ => escaped.push(c),
+        }
+    }
+    escaped
 }
 
 fn json_estimate(value: Option<u64>) -> String {
@@ -412,8 +592,8 @@ fn model_aggregate(n: usize) -> Result<CommCounter, MpcError> {
 }
 
 /// Model the hidden-value all-pairs equi-join over `|L| = |R| = scale` rows/holder:
-/// `scale²` mutually-independent secret-shared equality tests, each = 3 deals
-/// (key_L, key_R, mask) + 1 multiplication + 1 open. This is the cost center: the
+/// `scale²` mutually-independent secret-shared equality tests, each = 4 deals
+/// (key_L, key_R, mask, random zero) + 1 multiplication + 1 open. This is the cost center: the
 /// opens / mults grow as the PRODUCT of the row counts (the round-count explosion
 /// the literature flags).
 /// `scale²` is a product of a caller-chosen number with itself, so it is counted
@@ -423,6 +603,38 @@ fn model_hidden_join(n: usize, scale: usize) -> Result<CommCounter, MpcError> {
     let pairs = crate::oblivious_join::checked_candidate_pairs(scale, scale)?;
     let mut c = CommCounter::new(n);
     c.record_independent_equalities(pairs as u64)?;
+    Ok(c)
+}
+
+/// Model [`check_aggregate_tamper_evident`]: the MAC key, one deal with a MAC per holder, a
+/// free sum, one batched check and one open.
+fn model_aggregate_tamper_evident(n: usize, t: usize) -> Result<CommCounter, MpcError> {
+    let mut c = CommCounter::new(n);
+    c.record_deal()?;
+    c.record_authenticated_deals(n as u64)?;
+    c.record_mac_check(t)?;
+    c.record_open()?;
+    Ok(c)
+}
+
+/// Model [`check_hidden_join_tamper_evident`]: the MAC key, then for each of the `scale²`
+/// pairs three deals with MACs (key_L, key_R, mask), one authenticated multiplication and one
+/// open, and the batched checks.
+fn model_hidden_join_tamper_evident(
+    n: usize,
+    t: usize,
+    scale: usize,
+) -> Result<CommCounter, MpcError> {
+    let pairs = crate::oblivious_join::checked_candidate_pairs(scale, scale)? as u64;
+    let mut c = CommCounter::new(n);
+    c.record_deal()?;
+    // `checked_candidate_pairs` caps `pairs` far below `u64::MAX / 3`.
+    c.record_authenticated_deals(3 * pairs)?;
+    c.record_authenticated_mults(pairs, t)?;
+    for _ in 0..checks_to_open_equalities(pairs) {
+        c.record_mac_check(t)?;
+    }
+    c.record_opens(pairs)?;
     Ok(c)
 }
 
@@ -483,10 +695,11 @@ fn model_bounded_path(n: usize, scale: usize) -> Result<CommCounter, MpcError> {
 // wrong cost cell is caught). Needs a seeded backend (caller supplies it).
 // =============================================================================
 
-/// Run the REAL cumulative-sum aggregate over `n` holders' private values and
-/// assert it reconstructs the plaintext sum — the correctness gate for the
-/// aggregate cost cell (design record §5.4: differential correctness alongside
-/// every cost cell). Returns the reconstructed sum.
+/// Run the REAL cumulative-sum aggregate over `n` holders' private values and return
+/// the reconstructed sum, for the caller to compare with the plaintext sum — the
+/// correctness gate for the aggregate cost cell (design record §5.4: differential
+/// correctness alongside every cost cell). The sum is taken in the field: the caller
+/// keeps the true sum of `values` below `p`.
 pub fn check_aggregate(backend: &ShamirBackend, values: &[u64]) -> Result<u64, MpcError> {
     use crate::backend::MpcBackend;
     let mut dealer = backend.dealer();
@@ -535,6 +748,56 @@ pub fn check_hidden_join(backend: &ShamirBackend, scale: usize) -> Result<usize,
         }
     }
     Ok(matches)
+}
+
+/// Run the REAL aggregate with IT-MACs over `values` and return the reconstructed sum: the
+/// correctness gate for the aggregate's [`Integrity::TamperEvident`] cell. The caller keeps the
+/// true sum below `p`, as for [`check_aggregate`].
+pub fn check_aggregate_tamper_evident(
+    backend: &ShamirBackend,
+    values: &[u64],
+) -> Result<u64, MpcError> {
+    let mut dealer = backend.dealer();
+    let mut session = dealer.new_mac_session();
+    tamper_evident_sum(&mut session, values)
+}
+
+fn tamper_evident_sum(session: &mut MacSession, values: &[u64]) -> Result<u64, MpcError> {
+    let shares: Vec<_> = values
+        .iter()
+        .map(|&v| session.authenticated_share(Fp::new(v)))
+        .collect();
+    let opened = session.mac_check_and_open(&[auth_sum(&shares)?])?;
+    Ok(opened[0].value())
+}
+
+/// Count matches over the tables of [`check_hidden_join`] with IT-MACs: the correctness gate
+/// for the join's [`Integrity::TamperEvident`] cell. Like that function it is a match count and
+/// not a join operator, and it shares both keys again for every pair, so that the two cells
+/// differ in the checks alone.
+pub fn check_hidden_join_tamper_evident(
+    backend: &ShamirBackend,
+    scale: usize,
+) -> Result<usize, MpcError> {
+    crate::oblivious_join::checked_candidate_pairs(scale, scale)?;
+    let mut dealer = backend.dealer();
+    let mut session = dealer.new_mac_session();
+    tamper_evident_matches(&mut session, scale)
+}
+
+fn tamper_evident_matches(session: &mut MacSession, scale: usize) -> Result<usize, MpcError> {
+    let left = synthetic_table(HolderId::new("left"), scale);
+    let right = synthetic_table(HolderId::new("right"), scale);
+    let mut differences = Vec::with_capacity(scale * scale);
+    for (lkey, _) in &left.rows {
+        for (rkey, _) in &right.rows {
+            let l = session.authenticated_share(*lkey);
+            let r = session.authenticated_share(*rkey);
+            differences.push(auth_sub(&l, &r)?);
+        }
+    }
+    let verdicts = open_equalities(session, &differences)?;
+    Ok(verdicts.into_iter().filter(|&equal| equal).count())
 }
 
 /// Build a `scale`-row hidden-keyed table with keys `0..scale` and no payload
@@ -682,17 +945,14 @@ fn multiset_eq(a: &[Fp], b: &[Fp]) -> bool {
 /// The party counts the bead asks for (AXIS 2): `{2, 3, 5, 7}`.
 pub const DEFAULT_PARTIES: &[usize] = &[2, 3, 5, 7];
 
-/// Build ONE matrix cell: read the actual security off the backend, model the
+/// The default network profiles for [`run_matrix`].
+pub const DEFAULT_NETWORKS: [NetemProfile; 2] = [NetemProfile::lan(), NetemProfile::wan()];
+
+/// Build ONE matrix cell of the semi-honest protocols: read the actual security off the backend, model the
 /// cost analytically, and (for the aggregate / join) record nothing that needs
 /// RNG — the cost is pure structure. The seeded backend is used by the SEPARATE
 /// correctness gates ([`check_aggregate`] etc.), not here.
 pub fn cell(query_class: QueryClass, n: usize, scale: usize) -> Result<MatrixCell, MpcError> {
-    let t = (n - 1) / 2;
-    // Read the ACTUAL per-operator security at this (n, t) off a fresh production
-    // backend (no RNG drawn — `operator_descriptor` is pure). This is the honest
-    // security axis: never a requested model.
-    let backend = ShamirBackend::new(n)?;
-    let security = CellSecurity::read(&backend, query_class.operator_class());
     let comm = match query_class {
         QueryClass::CumulativeSumAggregate => model_aggregate(n)?,
         QueryClass::HiddenValueEquiJoin => model_hidden_join(n, scale)?,
@@ -700,19 +960,58 @@ pub fn cell(query_class: QueryClass, n: usize, scale: usize) -> Result<MatrixCel
         QueryClass::ObliviousSort => model_sort(n, scale)?,
         QueryClass::HiddenBoundedPath => model_bounded_path(n, scale)?,
     };
+    build_cell(query_class, n, scale, Integrity::Unchecked, comm)
+}
+
+/// Build ONE matrix cell of the protocols with IT-MACs. A query class that has no such
+/// protocol in this crate is refused, not modelled.
+pub fn tamper_evident_cell(
+    query_class: QueryClass,
+    n: usize,
+    scale: usize,
+) -> Result<MatrixCell, MpcError> {
+    let t = ShamirBackend::new(n)?.threshold();
+    let comm = match query_class {
+        QueryClass::CumulativeSumAggregate => model_aggregate_tamper_evident(n, t)?,
+        QueryClass::HiddenValueEquiJoin => model_hidden_join_tamper_evident(n, t, scale)?,
+        QueryClass::ObliviousShuffle
+        | QueryClass::ObliviousSort
+        | QueryClass::HiddenBoundedPath => {
+            return Err(MpcError::not_yet(
+                &format!("a protocol with IT-MACs for {}", query_class.id()),
+                "sq-km34",
+            ))
+        }
+    };
+    build_cell(query_class, n, scale, Integrity::TamperEvident, comm)
+}
+
+fn build_cell(
+    query_class: QueryClass,
+    n: usize,
+    scale: usize,
+    integrity: Integrity,
+    comm: CommCounter,
+) -> Result<MatrixCell, MpcError> {
+    // Read the ACTUAL per-operator security at this (n, t) off a fresh production
+    // backend (no RNG drawn — `operator_descriptor` is pure). This is the honest
+    // security axis: never a requested model.
+    let backend = ShamirBackend::new(n)?;
+    let security = CellSecurity::read(&backend, query_class.operator_class());
     Ok(MatrixCell {
         query_class,
         parties: n,
-        threshold: t,
+        threshold: backend.threshold(),
         scale,
         security,
+        integrity,
         comm,
         declared_preprocessing: backend.info().requires_preprocessing,
     })
 }
 
 /// Run the full matrix over the given party counts and per-class scales, emitting
-/// every cell. Scales are CAPPED small (the in-process counting tier; the heavy
+/// every cell, with [`DEFAULT_NETWORKS`]. Scales are CAPPED small (the in-process counting tier; the heavy
 /// scale-out is the EC2 bead sq-hoaj). The hidden join uses `scale²` equalities,
 /// so its scale is deliberately the smallest.
 ///
@@ -732,6 +1031,17 @@ pub fn run_matrix(
         // The hidden-value join needs n >= 2t+1 for the equality test — always
         // true at t = ⌊(n−1)/2⌋, so every N is covered.
         cells.push(cell(QueryClass::HiddenValueEquiJoin, n, join_scale)?);
+        // The same two operations with IT-MACs, for the cost of the checks.
+        cells.push(tamper_evident_cell(
+            QueryClass::CumulativeSumAggregate,
+            n,
+            1,
+        )?);
+        cells.push(tamper_evident_cell(
+            QueryClass::HiddenValueEquiJoin,
+            n,
+            join_scale,
+        )?);
         cells.push(cell(QueryClass::ObliviousShuffle, n, shuffle_scale)?);
         cells.push(cell(QueryClass::ObliviousSort, n, shuffle_scale)?);
         // The hidden bounded property path (sq-py8h.5): models |E| = shuffle_scale
@@ -740,6 +1050,7 @@ pub fn run_matrix(
     }
     Ok(MatrixResults {
         party_counts: party_counts.to_vec(),
+        networks: DEFAULT_NETWORKS.to_vec(),
         cells,
     })
 }
@@ -834,8 +1145,8 @@ mod tests {
     fn matrix_builds_over_all_party_counts() {
         let r = run_matrix(DEFAULT_PARTIES, 4, 8).unwrap();
         // 5 query classes (aggregate, hidden join, shuffle, sort, bounded path)
-        // × 4 party counts = 20 cells.
-        assert_eq!(r.cells.len(), DEFAULT_PARTIES.len() * 5);
+        // and the first two again with IT-MACs, for each party count.
+        assert_eq!(r.cells.len(), DEFAULT_PARTIES.len() * 7);
         // Every party count present.
         for &n in DEFAULT_PARTIES {
             assert!(r.cells.iter().any(|c| c.parties == n));
@@ -929,7 +1240,7 @@ mod tests {
 
     #[test]
     fn hidden_join_batched_rounds_below_sequential() {
-        // The all-pairs equalities are independent → the batched lower bound is far
+        // The all-pairs equalities are independent → the batched logical rounds are far
         // below the sequential upper bound (the design record's round-batching point).
         let c = cell(QueryClass::HiddenValueEquiJoin, 5, 4).unwrap();
         assert!(
@@ -951,6 +1262,133 @@ mod tests {
         );
     }
 
+    /// The openings, gates, checks and dealt shares of the two models with IT-MACs, against
+    /// counters kept by the dealer and the session while the real protocol runs. The largest
+    /// scale needs a check midway. The run keeps no count of rounds, so those are not compared.
+    #[test]
+    fn the_tamper_evident_models_count_what_the_protocol_does() {
+        type Protocol = fn(&mut MacSession, usize) -> usize;
+        let sum: Protocol = |session, n| {
+            let values: Vec<u64> = (1..=n as u64).collect();
+            tamper_evident_sum(session, &values).unwrap() as usize
+        };
+        let join: Protocol = |session, scale| tamper_evident_matches(session, scale).unwrap();
+        for n in [2usize, 3, 5, 7] {
+            let mut runs = vec![
+                (QueryClass::CumulativeSumAggregate, n, sum, n * (n + 1) / 2),
+                (QueryClass::HiddenValueEquiJoin, 1, join, 1),
+                (QueryClass::HiddenValueEquiJoin, 4, join, 4),
+            ];
+            if n == 3 {
+                runs.push((QueryClass::HiddenValueEquiJoin, 91, join, 91));
+            }
+            for (class, scale, protocol, expected) in runs {
+                let backend = ShamirBackend::new_seeded(n, 0x7A3).unwrap();
+                let mut dealer = backend.dealer();
+                let mut session = dealer.new_mac_session();
+                assert_eq!(protocol(&mut session, scale), expected);
+                let multiplied = session.multiplied as u64;
+                let checks = session.values_checked_and_opened_for_test();
+                drop(session);
+
+                let model = tamper_evident_cell(class, n, scale).unwrap().comm;
+                let case = format!("{class:?} n={n} scale={scale}");
+                assert_eq!(checks.len() > 1, scale == 91, "{case}");
+                assert_eq!(model.coin_tosses, checks.len() as u64, "{case}");
+                let opened: usize = checks.iter().map(|&(_, opened)| 2 + opened).sum();
+                assert_eq!(model.field_elements_opened, opened as u64, "{case}");
+                // Two per gate, and the check's own `s·σ`.
+                assert_eq!(
+                    model.multiplications,
+                    2 * multiplied + checks.len() as u64,
+                    "{case}"
+                );
+                // The dealer counts the re-sharings of a reduction as sharings.
+                assert_eq!(
+                    model.field_elements_shared + model.field_elements_reshared,
+                    (dealer.dealt * n) as u64,
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// The semi-honest join model against the same dealer counter.
+    #[test]
+    fn the_unchecked_join_model_deals_what_the_protocol_deals() {
+        for n in [2usize, 3, 5, 7] {
+            let backend = ShamirBackend::new_seeded(n, 0x7A4).unwrap();
+            let join = HiddenValueJoin::new(backend.clone());
+            let mut dealer = backend.dealer();
+            for (a, b) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
+                join.secure_equal(&mut dealer, Fp::new(a), Fp::new(b))
+                    .unwrap();
+            }
+            let model = cell(QueryClass::HiddenValueEquiJoin, n, 2).unwrap().comm;
+            assert_eq!(model.field_elements_shared, (dealer.dealt * n) as u64);
+            assert_eq!((model.field_elements_reshared, model.coin_tosses), (0, 0));
+        }
+    }
+
+    #[test]
+    fn the_tamper_evident_references_agree_with_the_plaintext_and_cap_their_scale() {
+        let backend = ShamirBackend::new_seeded(5, 0x7A5).unwrap();
+        assert_eq!(
+            check_aggregate_tamper_evident(&backend, &[10, 20, 30]).unwrap(),
+            60
+        );
+        assert_eq!(check_hidden_join_tamper_evident(&backend, 6).unwrap(), 6);
+        let err = check_hidden_join_tamper_evident(&backend, 1 << 10).unwrap_err();
+        assert!(matches!(&err, MpcError::Protocol(m) if m.contains("MAX_OUTPUT_BOUND")));
+        assert!(tamper_evident_cell(QueryClass::HiddenValueEquiJoin, 5, 1 << 10).is_err());
+    }
+
+    /// Each check adds five batched rounds. The join needs one check, and a second one from
+    /// scale 91. A class without a checked protocol gets no cell.
+    #[test]
+    fn each_check_adds_five_rounds_and_only_existing_protocols_are_modelled() {
+        for &n in DEFAULT_PARTIES {
+            for (scale, checks) in [(1usize, 1), (16, 1), (90, 1), (91, 2)] {
+                let plain = cell(QueryClass::HiddenValueEquiJoin, n, scale).unwrap();
+                let checked =
+                    tamper_evident_cell(QueryClass::HiddenValueEquiJoin, n, scale).unwrap();
+                assert_eq!(
+                    checked.rounds_batched().unwrap(),
+                    plain.rounds_batched().unwrap() + 5 * checks
+                );
+                assert!(checked.bytes_per_party().unwrap() > plain.bytes_per_party().unwrap());
+                // The registry's answer for the operator, not a claim for the checked form.
+                assert_eq!(checked.security, plain.security);
+            }
+        }
+        for class in [
+            QueryClass::ObliviousShuffle,
+            QueryClass::ObliviousSort,
+            QueryClass::HiddenBoundedPath,
+        ] {
+            assert!(matches!(
+                tamper_evident_cell(class, 3, 4),
+                Err(MpcError::NotYetImplemented { .. })
+            ));
+        }
+    }
+
+    /// What `research/mpc-malicious-security-design.md` says about traffic: the checked join
+    /// sends more than twice the bytes from three parties on, and the ratio grows with `t`.
+    #[test]
+    fn the_checked_join_sends_more_than_twice_the_bytes_from_three_parties() {
+        for scale in [8usize, 16, 64] {
+            let ratio = |n| {
+                let class = QueryClass::HiddenValueEquiJoin;
+                let plain = cell(class, n, scale).unwrap();
+                let checked = tamper_evident_cell(class, n, scale).unwrap();
+                checked.bytes_per_party().unwrap() as f64 / plain.bytes_per_party().unwrap() as f64
+            };
+            assert!(ratio(2) < 2.0 && 2.0 < ratio(3));
+            assert!(ratio(3) < ratio(5) && ratio(5) < ratio(7));
+        }
+    }
+
     // --- JSON schema is well-formed and carries the honest tier label. -----
     #[test]
     fn json_carries_honest_tier_label_and_cells() {
@@ -961,6 +1399,139 @@ mod tests {
         assert!(json.contains("\"offline_bytes\": 0"));
         assert!(json.contains("hidden_value_equi_join"));
         assert!(json.contains("\"field_bytes\": 8"));
+        assert_eq!(json.matches("\"integrity\": \"unchecked\"").count(), 5);
+        let checked = "\"integrity\": \"experimental-tamper-evident\"";
+        assert_eq!(json.matches(checked).count(), 2);
+        assert_eq!(json.matches("\"coin_tosses\": 1,").count(), 2);
+    }
+
+    /// The aggregate and the join, against the time model written out: a delay per round, and the
+    /// bytes of one party at the rate. One kbit/s is one bit per millisecond.
+    #[test]
+    fn the_modelled_time_is_the_delay_of_the_rounds_and_the_sending_of_the_bytes() {
+        let network = NetemProfile {
+            delay_ms: 7,
+            rate_kbit: 8,
+            ..NetemProfile::wan()
+        };
+        let matrix = run_matrix(DEFAULT_PARTIES, 4, 8).unwrap();
+        let mut modelled = 0;
+        for c in &matrix.cells {
+            let complete = matches!(
+                c.query_class,
+                QueryClass::CumulativeSumAggregate | QueryClass::HiddenValueEquiJoin
+            );
+            let time = c.modelled_network_time(&network).unwrap();
+            assert_eq!(time.is_some(), complete, "{c:?}");
+            let Some(time) = time else { continue };
+            modelled += 1;
+            let sending = c.bytes_per_party().unwrap();
+            let millis = |rounds| Duration::from_millis(7 * rounds + sending);
+            if c.query_class == QueryClass::HiddenValueEquiJoin
+                && c.integrity == Integrity::Unchecked
+            {
+                assert_eq!(time.batched, millis(1));
+                assert_eq!(time.sequential, millis(16));
+            } else {
+                assert_eq!(time.batched, millis(c.rounds_batched().unwrap()));
+                assert_eq!(time.sequential, millis(c.rounds_sequential().unwrap()));
+            }
+            let nothing = c.modelled_network_time(&NetemProfile::loopback());
+            assert_eq!(nothing.unwrap(), None);
+        }
+        assert_eq!(modelled, 4 * DEFAULT_PARTIES.len());
+    }
+
+    #[test]
+    fn wan_join_delay_counts_only_message_rounds() {
+        let class = QueryClass::HiddenValueEquiJoin;
+        let unchecked = cell(class, 3, 4).unwrap();
+        let checked = tamper_evident_cell(class, 3, 4).unwrap();
+        assert_eq!(unchecked.rounds_batched().unwrap(), 2);
+        assert_eq!(unchecked.rounds_sequential().unwrap(), 32);
+
+        // Sixteen pairs. The checked join adds one five-round check to its products and opens.
+        for (join, batched_ms, sequential_ms) in [
+            (unchecked, 50, 800),
+            (checked, 350, 1850),
+            (cell(class, 3, 0).unwrap(), 0, 0),
+        ] {
+            let time = join
+                .modelled_network_time(&NetemProfile::wan())
+                .unwrap()
+                .unwrap();
+            // The WAN profile sends one byte in 80 ns.
+            let sending = Duration::from_nanos(80 * join.bytes_per_party().unwrap());
+            assert_eq!(time.batched, Duration::from_millis(batched_ms) + sending);
+            assert_eq!(time.sequential, Duration::from_millis(sequential_ms) + sending);
+        }
+    }
+
+    #[test]
+    fn custom_network_ids_are_escaped_in_profiles_and_cell_times() {
+        let mut matrix = run_matrix(&[3], 2, 4).unwrap();
+        matrix.networks = vec![NetemProfile {
+            id: "a\"b\\c\n",
+            ..NetemProfile::lan()
+        }];
+        let json = matrix.to_json().unwrap();
+        let escaped = r#""a\"b\\c\u000a""#;
+        assert!(json.contains(&format!("\"id\": {escaped},")));
+        let entry = format!("\"network\": {escaped},");
+        assert_eq!(json.matches(&entry).count(), matrix.cells.len());
+    }
+
+    #[test]
+    fn delay_and_rate_can_each_be_modelled_alone() {
+        let cell = cell(QueryClass::CumulativeSumAggregate, 3, 1).unwrap();
+        let mut profile = NetemProfile::loopback();
+        profile.delay_ms = 7;
+        let delay = cell.modelled_network_time(&profile).unwrap().unwrap();
+        assert_eq!(delay.batched, Duration::from_millis(7));
+        profile.delay_ms = 0;
+        profile.rate_kbit = 8;
+        let sending = cell.modelled_network_time(&profile).unwrap().unwrap();
+        // Three input deals and one opening, each one field element per party.
+        let bytes = 4 * crate::metrics::FIELD_BYTES as u64;
+        assert_eq!(sending.batched, Duration::from_millis(bytes));
+    }
+
+    /// The modelled times stand under a name of their own, one entry per network.
+    #[test]
+    fn the_output_names_every_modelled_time_as_modelled() {
+        let mut matrix = run_matrix(&[3], 2, 4).unwrap();
+        matrix.networks = vec![NetemProfile::wan()];
+        let time = matrix.cells[0]
+            .modelled_network_time(&NetemProfile::wan())
+            .unwrap()
+            .unwrap();
+        let json = matrix.to_json().unwrap();
+        assert!(json.contains(
+            "\"networks\": [{\"id\": \"wan\", \"one_way_delay_ms\": 50, \"rate_kbit\": 100000}]"
+        ));
+        let entry = "\"modelled_network_time\": [{\"basis\": \"modelled\", \"network\": \"wan\", ";
+        assert_eq!(json.matches(entry).count(), matrix.cells.len());
+        assert!(json.contains(&format!(
+            "{entry}\"batched_us\": {}, \"sequential_us\": {}}}]}}",
+            time.batched.as_micros(),
+            time.sequential.as_micros()
+        )));
+        let unknown = format!("{entry}\"batched_us\": null, \"sequential_us\": null}}]}}");
+        assert_eq!(json.matches(&unknown).count(), 3);
+
+        let table = matrix.to_table().unwrap();
+        let (_, modelled) = table.split_once("MODELLED network time").unwrap();
+        assert!(modelled.contains("nothing was timed): WAN"));
+        assert!(modelled.contains("batched time"));
+        assert!(modelled.contains("sequential time"));
+        // Four of the seven cells.
+        assert_eq!(modelled.matches(" ms\n").count(), 4);
+
+        matrix.networks.clear();
+        assert!(matrix
+            .to_json()
+            .unwrap()
+            .contains("\"modelled_network_time\": []"));
     }
 
     #[test]
@@ -975,7 +1546,7 @@ mod tests {
             .lines()
             .filter(|line| line.contains("\"query_class\""))
             .collect();
-        assert_eq!(rows.len(), 20);
+        assert_eq!(rows.len(), DEFAULT_PARTIES.len() * 7);
         for row in rows {
             assert!(row.contains("\"declared_preprocessing\": {\"basis\": \"declared-model\", \"items\": 0, \"bytes_per_party\": 0}"));
             assert!(row.contains("\"offline_bytes\": 0,"));
@@ -1000,6 +1571,7 @@ mod tests {
             c.declared_preprocessing = cost;
             let json = MatrixResults {
                 party_counts: vec![3],
+                networks: Vec::new(),
                 cells: vec![c],
             }
             .to_json()
@@ -1026,6 +1598,7 @@ mod tests {
             };
             let json = MatrixResults {
                 party_counts: vec![3],
+                networks: Vec::new(),
                 cells: vec![c],
             }
             .to_json()

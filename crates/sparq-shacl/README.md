@@ -7,11 +7,11 @@
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
 </p>
 
-Opt-in **SHACL Core + SHACL-SPARQL (`sh:sparql`)** validation over
-[`sparq_core::Graph`]s. Core constraints run at the dictionary-id level via direct,
-index-backed permutation scans (no SPARQL round-trip; terms materialise only at the
-report boundary); `sh:sparql` routes its `sh:select` through `sparq-engine`. Reports:
-`conforms` + per-result detail; `to_turtle()` / `to_ntriples()` (W3C report graph), `to_json()`, and `to_text()`.
+Opt-in **SHACL Core + SHACL-SPARQL** validation over [`sparq_core::Graph`]s.
+Core checks use dictionary IDs. For multiple IRI targets, a sole `sh:sparql` constraint can use default
+graph indexes for outgoing projections with an optional object test. Single-edge `EXISTS` and `NOT EXISTS`
+probes require a node shape, indexed targets and no pending updates. Only engine calls count toward
+`sparql_constraint_executions()`. Reports support `to_turtle()`, `to_ntriples()`, `to_json()` and `to_text()`.
 
 Like `sparq-reason`, this crate is **isolated**: `sparq-core` / `sparq-engine` never depend on
 it, so the core engine and the default wasm bundle carry zero SHACL code. The browser/JS
@@ -67,8 +67,8 @@ and call `validate_with_model`. CLI: `cargo run -p sparq-shacl --example validat
 - **SHACL-SPARQL + custom §6 components** — `sh:sparql` (§5.2, results carry
   `sh:sourceConstraint`; `$this`/`$value` pre-binding propagates into UNION branches,
   sibling joins and projecting sub-SELECTs, sq-mue75) and SPARQL-based constraint
-  *components* (`sh:ConstraintComponent` + `sh:parameter`/`sh:validator`, §6), pinned
-  by the W3C `sparql/*` sub-suites.
+  *components* (`sh:ConstraintComponent` + `sh:parameter`/`sh:validator`, §6), with their syntax
+  rules and the constraints parameters declare on their values. Pinned by the W3C `sparql/*` suites.
 - **SHACL 1.2 node expressions** — in both feature states,
   `eval_node_expression_result(data, shapes, expr, focus, &scope)` distinguishes empty results
   from failures. `sum` preserves decimal precision within capacity. Custom bodies work in SPARQL functions.
@@ -89,9 +89,11 @@ and call `validate_with_model`. CLI: `cargo run -p sparq-shacl --example validat
 - **SHACL Compact Syntax parser (opt-in `scs`)** — `parse_scs(text, base)` / `parse_scs_to_graph(text, base)` turn a
   [W3C SHACL Compact Syntax](https://w3c.github.io/shacl/shacl-compact-syntax/) document into shapes triples `validate` consumes;
   round-trips **32/32** vendored W3C fixtures graph-isomorphically; zero new deps. Off ⇒ none compiles.
-- **SPARQL-RL (opt-in `sparql-rl`, default off)** — `sparql_rl::{parse, check_well_formed, stratify, infer, infer_with_limits}` provide syntax, variable-scope checks, dependency stratification and delta-driven recursive inference over one incremental working graph. Earlier bindings restrict cyclic delta joins and matches inside triple terms. Deterministic XSD casts in FILTER preserve delta evaluation. IMPORTS is refused. See the usage skill and module docs for limits and pinned conformance.
+- **SPARQL-RL (opt-in `sparql-rl`, default off)** — `sparql_rl::{parse, check_well_formed, stratify, infer, infer_with_limits}` provide syntax, well-formedness checks, dependency stratification and delta-driven recursive inference over one incremental working graph. Earlier bindings restrict cyclic delta joins and matches inside triple terms. Deterministic XSD casts in FILTER preserve delta evaluation. IMPORTS is refused. See the usage skill and module docs for limits and pinned conformance.
 - **Shapes-graph assembly (opt-in `imports`)** — `resolve_shapes_graph`/`resolve_imports`:
   `sh:shapesGraph` + cycle-guarded `owl:imports` closure via a caller-supplied loader. Off ⇒ none compiles.
+- **Validation inside a query (opt-in `validate-service`)** — `service::ValidateService` answers
+  `SERVICE <urn:sparq:shacl:validate>` with one row per result, in the SHACL results vocabulary.
 
 ## 📚 Learn more
 
@@ -104,16 +106,14 @@ and call `validate_with_model`. CLI: `cargo run -p sparq-shacl --example validat
 ## Scope and non-goals
 
 `validate_strict` returns `Err(ShaclFailure)` for inadmissible SHACL-SPARQL
-pre-binding, malformed shapes, unsupported entailment regimes, and declared rule
-execution failures. Default validation follows SHACL 1.2 admission rules;
-`validate_strict_shacl10` uses Appendix A admission, counts even nested results at any
-severity and ignores shape-owned `sh:condition` during evaluation. SHACL 1.2 rule entailments
-use `rules12` with `shacl-af`. `validate` exposes processing-failure diagnostics.
-These checks are not a complete SHACL-of-SHACL validation pass.
-SHACL-SPARQL constraints may query the shapes graph through `$shapesGraph`.
-SHACL 1.2 SPARQL rules may query the asserted base graph as `<urn:graph:base>`.
-Results are not deduplicated across traversal
-routes (a nested shape reports once per parent route); re-entrant recursion conforms.
+pre-binding, malformed shapes, unsupported entailment regimes, and declared rule execution failures.
+Default validation follows SHACL 1.2 admission rules; `validate_strict_shacl10` uses Appendix A
+admission, counts even nested results at any severity and ignores shape-owned `sh:condition` during
+evaluation. SHACL 1.2 rule entailments use `rules12` with `shacl-af`. `validate` exposes
+processing-failure diagnostics. These checks are not a complete SHACL-of-SHACL validation pass.
+SHACL-SPARQL constraints may query the shapes graph through `$shapesGraph`, and SHACL 1.2 SPARQL
+rules the asserted base graph as `<urn:graph:base>`. Results are not deduplicated across traversal routes
+(a nested shape reports once per parent route); re-entrant recursion conforms. Paths and node expressions nest 64 levels.
 
 ## License
 

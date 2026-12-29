@@ -227,7 +227,14 @@ class MemoryTest(unittest.TestCase):
             path = Path(tmp) / "data.ttl"
             path.touch()
             docker = Path(tmp) / "docker"
-            docker.write_text('#!/bin/sh\ncase "$1" in run) echo "$*" >> "$LOG";; ps) echo running;; esac\n')
+            docker.write_text(
+                "#!/bin/bash\n"
+                'if [[ $1 == inspect ]]; then echo true; fi\n'
+                "[[ $1 == run ]] || exit 0\n"
+                'echo "$*" >> "$LOG"\n'
+                'while [[ $# -gt 1 && $1 != --cidfile ]]; do shift; done\n'
+                'if [[ $1 == --cidfile ]]; then echo test-id > "$2"; fi\n'
+            )
             docker.chmod(0o755)
             log = Path(tmp) / "calls"
             for engine, runs in [("qlever", 2), ("virtuoso", 1)]:

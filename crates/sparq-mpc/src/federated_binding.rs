@@ -11,7 +11,7 @@
 //! *buildable* M4 v1 is the **verifier-side-attestation interim** — the Artemis
 //! commit-and-prove anchor (signature verified OUTSIDE the SNARK, only the
 //! commitment linked to the proof) combined with Dutta authenticated-input MPC —
-//! and is a different thing from the genuinely unsolved Q1 join (verifying a
+//! and is a different thing from the open Q1 join (verifying a
 //! signature over a *secret-shared* witness in-circuit), which stays a DEFERRED,
 //! audit-gated spike in [`crate::proof`].
 //!
@@ -262,6 +262,15 @@ pub enum BindingError {
     /// The proof's `public_inputs` differ from the reconstruction at word
     /// `word_index` (0-based, in the layout documented on this module).
     PublicInputMismatch { word_index: usize },
+    /// The holder, or its key, is not on the roster of the run
+    /// ([`RunTerms`](crate::signed_outcome::RunTerms)).
+    NotOnRoster { holder: HolderId },
+    /// A holder on the roster has no commitment, signature or opening.
+    MissingHolder { holder: HolderId },
+    /// The holder's signature over `what` does not verify.
+    BadSignature { holder: HolderId, what: &'static str },
+    /// The opening does not match the commitment the holder signed.
+    OpeningMismatch { holder: HolderId },
 }
 
 impl std::fmt::Display for BindingError {
@@ -321,6 +330,18 @@ impl std::fmt::Display for BindingError {
             ),
             BindingError::PublicInputMismatch { word_index } => {
                 write!(f, "public_inputs differ from the reconstruction at word {word_index}")
+            }
+            BindingError::NotOnRoster { holder } => {
+                write!(f, "holder {holder} is not on the roster with this key")
+            }
+            BindingError::MissingHolder { holder } => {
+                write!(f, "holder {holder} is on the roster but missing")
+            }
+            BindingError::BadSignature { holder, what } => {
+                write!(f, "holder {holder}: the {what} signature does not verify")
+            }
+            BindingError::OpeningMismatch { holder } => {
+                write!(f, "holder {holder}: the opening does not match the signed commitment")
             }
         }
     }

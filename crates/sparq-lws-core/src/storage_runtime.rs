@@ -4,6 +4,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use sparq_lws_core::drain::Drain;
 #[cfg(all(feature = "embedded-sparq", feature = "blob-fs"))]
 use sparq_lws_core::store::blob_fs::FsBlobStore;
 #[cfg(all(feature = "embedded-sparq", feature = "blob-object"))]
@@ -11,29 +12,239 @@ use sparq_lws_core::store::blob_object::{ObjectBlobAdapter, ObjectBlobStore};
 #[cfg(feature = "embedded-sparq")]
 use sparq_lws_core::store::{BlobEntry, BlobError, BlobStore, InMemoryBlobStore};
 
+#[cfg(feature = "embedded-sparq")]
+#[path = "snapshot_runtime.rs"]
+mod snapshot;
+
+const ENV_SNAPSHOT_TOKEN: &str = "SOLID_SERVER_SNAPSHOT_TOKEN";
 const ENV_BLOB_URL: &str = "SOLID_SERVER_BLOB_URL";
 const ENV_BLOB_OPTIONS: &str = "SOLID_SERVER_BLOB_OPTIONS";
 
 const ENV_DATA_DIR: &str = "SOLID_SERVER_DATA_DIR";
 const ENV_SPARQ_DIR: &str = "SOLID_SERVER_SPARQ_DIR";
 const ENV_BACKEND: &str = "PSS_SPARQ_BACKEND";
+const ENV_WAL_BYTES: &str = "SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES";
 const ENV_WAIT: &str = "SOLID_SERVER_WAIT_FOR_LOCK_SECS";
 const ENV_ALLOW_INCONSISTENT: &str = "SOLID_SERVER_ALLOW_INCONSISTENT_DURABILITY";
 const ENV_CRYPT_PROVIDER: &str = "SOLID_SERVER_CRYPT_PROVIDER";
 #[cfg(feature = "crypt")]
 const ENV_CRYPT_KEK: &str = "SOLID_SERVER_CRYPT_LOCAL_KEK_FILE";
 #[cfg(feature = "crypt")]
+const ENV_PREVIOUS_KEK: &str = "SOLID_SERVER_CRYPT_LOCAL_PREVIOUS_KEK_FILE";
+#[cfg(feature = "crypt")]
 const ENV_CRYPT_TTL: &str = "SOLID_SERVER_CRYPT_DEK_TTL_SECS";
 #[cfg(feature = "crypt")]
 const ENV_CRYPT_SCOPE: &str = "SOLID_SERVER_CRYPT_POD_SCOPE";
+#[cfg(feature = "crypt-aws-kms")]
+const ENV_CRYPT_AWS_KEY_ID: &str = "SOLID_SERVER_CRYPT_AWS_KMS_KEY_ID";
+#[cfg(feature = "crypt-aws-kms")]
+const ENV_PREVIOUS_AWS_KEY_ID: &str = "SOLID_SERVER_CRYPT_AWS_KMS_PREVIOUS_KEY_ID";
+#[cfg(feature = "crypt-aws-kms")]
+const ENV_CRYPT_AWS_REGION: &str = "SOLID_SERVER_CRYPT_AWS_KMS_REGION";
+#[cfg(feature = "crypt-aws-kms")]
+const ENV_CRYPT_AWS_ENDPOINT: &str = "SOLID_SERVER_CRYPT_AWS_KMS_ENDPOINT";
+#[cfg(feature = "crypt-azure-kv")]
+const ENV_CRYPT_AZURE_KEY_URL: &str = "SOLID_SERVER_CRYPT_AZURE_KEY_URL";
+#[cfg(feature = "crypt-azure-kv")]
+const ENV_PREVIOUS_AZURE_KEY_URL: &str = "SOLID_SERVER_CRYPT_AZURE_PREVIOUS_KEY_URL";
+#[cfg(feature = "crypt-azure-kv")]
+const ENV_CRYPT_AZURE_WRAP_ALG: &str = "SOLID_SERVER_CRYPT_AZURE_WRAP_ALG";
+
+/// The key-encryption key the selected provider will use. Only the variants whose
+/// build feature is enabled exist, so an unbuilt provider cannot be constructed.
+#[cfg(feature = "crypt")]
+#[derive(Debug)]
+enum CryptKeys {
+    Local {
+        kek_file: PathBuf,
+        previous_kek_file: Option<PathBuf>,
+    },
+    #[cfg(feature = "crypt-aws-kms")]
+    AwsKms(sparq_lws_crypt::AwsKmsOptions),
+    #[cfg(feature = "crypt-azure-kv")]
+    AzureKeyVault(sparq_lws_crypt::AzureKeyVaultOptions),
+}
 
 #[cfg(feature = "crypt")]
 #[derive(Debug)]
 struct CryptConfig {
-    kek_file: PathBuf,
+    keys: CryptKeys,
     ttl: Duration,
     lws: bool,
     pod: Option<String>,
+}
+
+/// The one provider type the encrypted runtime is generic over. Selection is a
+/// runtime choice, so the decorator holds the provider behind a shared trait
+/// object rather than one concrete type per build.
+#[cfg(feature = "crypt")]
+pub(super) type SelectedKeyProvider = std::sync::Arc<dyn sparq_lws_crypt::KeyProvider>;
+
+#[cfg(feature = "crypt")]
+impl CryptKeys {
+    /// Construct the configured provider, validating the local KEK file or the
+    /// cloud key reference before any blob is written.
+    fn provider(&self) -> io::Result<SelectedKeyProvider> {
+        match self {
+            Self::Local {
+                kek_file,
+                previous_kek_file,
+            } => {
+                let mut provider = sparq_lws_crypt::LocalKeyProvider::from_file(kek_file)
+                    .map_err(|error| invalid(format!("{ENV_CRYPT_KEK}: {error}")))?;
+                if let Some(path) = previous_kek_file {
+                    provider = provider
+                        .with_previous_file(path)
+                        .map_err(|error| invalid(format!("{ENV_PREVIOUS_KEK}: {error}")))?;
+                }
+                Ok(std::sync::Arc::new(provider))
+            }
+            #[cfg(feature = "crypt-aws-kms")]
+            Self::AwsKms(options) => Ok(std::sync::Arc::new(
+                sparq_lws_crypt::AwsKmsKeyProvider::from_env(options.clone())
+                    .map_err(|error| self.boot_error(error))?,
+            )),
+            #[cfg(feature = "crypt-azure-kv")]
+            Self::AzureKeyVault(options) => Ok(std::sync::Arc::new(
+                sparq_lws_crypt::AzureKeyVaultKeyProvider::from_env(options.clone())
+                    .map_err(|error| self.boot_error(error))?,
+            )),
+        }
+    }
+
+    /// Say which settings to check when the provider cannot be built or used. The
+    /// service's own error code is in the warning log.
+    fn boot_error(&self, error: impl std::fmt::Display) -> io::Error {
+        let (provider, settings) = match self {
+            Self::Local { .. } => ("local", format!("{ENV_CRYPT_KEK} and {ENV_PREVIOUS_KEK}")),
+            #[cfg(feature = "crypt-aws-kms")]
+            Self::AwsKms(_) => (
+                "aws-kms",
+                format!(
+                    "the workload credentials (AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or \
+                     AWS_CONTAINER_CREDENTIALS_FULL_URI or AWS_CONTAINER_CREDENTIALS_RELATIVE_URI \
+                     with any AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE), {ENV_CRYPT_AWS_KEY_ID}, \
+                     {ENV_PREVIOUS_AWS_KEY_ID}, {ENV_CRYPT_AWS_REGION}, {ENV_CRYPT_AWS_ENDPOINT} and the key's grants"
+                ),
+            ),
+            #[cfg(feature = "crypt-azure-kv")]
+            Self::AzureKeyVault(_) => (
+                "azure-kv",
+                format!(
+                    "the managed identity (IDENTITY_ENDPOINT, IDENTITY_HEADER, AZURE_CLIENT_ID), \
+                     {ENV_CRYPT_AZURE_KEY_URL}, {ENV_PREVIOUS_AZURE_KEY_URL}, \
+                     {ENV_CRYPT_AZURE_WRAP_ALG} and the key's grants"
+                ),
+            ),
+        };
+        io::Error::other(format!(
+            "{ENV_CRYPT_PROVIDER}={provider}: {error}; check {settings}"
+        ))
+    }
+}
+
+/// Read the selected provider's key settings. The provider name has already been
+/// checked against the features this binary was built with.
+#[cfg(feature = "crypt")]
+fn crypt_keys(
+    provider: &str,
+    mut var: impl FnMut(&str) -> Option<String>,
+    path: impl Fn(Option<String>) -> Option<PathBuf>,
+) -> io::Result<CryptKeys> {
+    let required = |value: Option<String>, key: &str| {
+        value
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| invalid(format!("{key} is required for provider={provider}")))
+    };
+    let optional = |value: Option<String>| {
+        value
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    #[cfg(not(any(feature = "crypt-aws-kms", feature = "crypt-azure-kv")))]
+    let _ = (&required, &optional);
+    match provider {
+        #[cfg(feature = "crypt-aws-kms")]
+        "aws-kms" => {
+            let key_id = required(var(ENV_CRYPT_AWS_KEY_ID), ENV_CRYPT_AWS_KEY_ID)?;
+            // A key ARN already names its region; anything else must say so.
+            let region = match optional(var(ENV_CRYPT_AWS_REGION)) {
+                Some(region) => region,
+                None => sparq_lws_crypt::AwsKmsOptions::region_from_key_arn(&key_id)
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "{ENV_CRYPT_AWS_REGION} is required unless {ENV_CRYPT_AWS_KEY_ID} is a key ARN"
+                        ))
+                    })?,
+            };
+            // The region is part of the default endpoint's host name.
+            if !region
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            {
+                return Err(invalid(format!(
+                    "{ENV_CRYPT_AWS_REGION} is not a region name"
+                )));
+            }
+            let mut options = sparq_lws_crypt::AwsKmsOptions::new(key_id, region);
+            options.previous_key_id = optional(var(ENV_PREVIOUS_AWS_KEY_ID));
+            // One endpoint serves both keys, and KMS re-encrypts within a region only.
+            if options
+                .previous_key_id
+                .as_deref()
+                .and_then(sparq_lws_crypt::AwsKmsOptions::region_from_key_arn)
+                .is_some_and(|region| region != options.region)
+            {
+                return Err(invalid(format!(
+                    "{ENV_PREVIOUS_AWS_KEY_ID} must be in the region of {ENV_CRYPT_AWS_KEY_ID}"
+                )));
+            }
+            if let Some(endpoint) = optional(var(ENV_CRYPT_AWS_ENDPOINT)) {
+                options.endpoint = endpoint;
+            }
+            options
+                .validate()
+                .map_err(|error| invalid(format!("{ENV_CRYPT_AWS_ENDPOINT}: {error}")))?;
+            Ok(CryptKeys::AwsKms(options))
+        }
+        #[cfg(feature = "crypt-azure-kv")]
+        "azure-kv" => {
+            let key_url = required(var(ENV_CRYPT_AZURE_KEY_URL), ENV_CRYPT_AZURE_KEY_URL)?;
+            let algorithm = match optional(var(ENV_CRYPT_AZURE_WRAP_ALG)) {
+                None => sparq_lws_crypt::WrapAlgorithm::RsaOaep256,
+                Some(value) => sparq_lws_crypt::WrapAlgorithm::parse(&value).map_err(|_| {
+                    invalid(format!(
+                        "{ENV_CRYPT_AZURE_WRAP_ALG} must be RSA-OAEP-256 or A256KW"
+                    ))
+                })?,
+            };
+            let mut options = sparq_lws_crypt::AzureKeyVaultOptions::new(key_url, algorithm);
+            let valid = |options: &sparq_lws_crypt::AzureKeyVaultOptions, key| {
+                options.validate().map_err(|_| {
+                    invalid(format!(
+                        "{key} must be https://<vault-host>/keys/<name>, optionally with a version"
+                    ))
+                })
+            };
+            valid(&options, ENV_CRYPT_AZURE_KEY_URL)?;
+            options.previous_key_url = optional(var(ENV_PREVIOUS_AZURE_KEY_URL));
+            valid(&options, ENV_PREVIOUS_AZURE_KEY_URL)?;
+            Ok(CryptKeys::AzureKeyVault(options))
+        }
+        _ => Ok(CryptKeys::Local {
+            kek_file: path(var(ENV_CRYPT_KEK)).ok_or_else(|| {
+                invalid(format!("{ENV_CRYPT_KEK} is required for provider=local"))
+            })?,
+            previous_kek_file: var(ENV_PREVIOUS_KEK)
+                .map(|raw| {
+                    path(Some(raw))
+                        .ok_or_else(|| invalid(format!("{ENV_PREVIOUS_KEK} must be a path")))
+                })
+                .transpose()?,
+        }),
+    }
 }
 
 pub(super) struct StorageConfig {
@@ -42,10 +253,15 @@ pub(super) struct StorageConfig {
     sparq_dir: Option<PathBuf>,
     #[cfg(feature = "embedded-sparq")]
     blob_url: Option<String>,
+    #[cfg(feature = "embedded-sparq")]
+    snapshot_token: Option<String>,
     #[cfg(all(feature = "embedded-sparq", feature = "blob-object"))]
     blob_options: std::collections::BTreeMap<String, String>,
     #[cfg(feature = "embedded-sparq")]
     wait: Duration,
+    /// Compact while serving once the logs reach this size. `None` runs no such check.
+    #[cfg(feature = "embedded-sparq")]
+    wal_bytes: Option<u64>,
     allow_inconsistent: bool,
     #[cfg(feature = "crypt")]
     crypt: Option<CryptConfig>,
@@ -71,7 +287,10 @@ impl StorageConfig {
             Ok(value) => Some(value),
             Err(std::env::VarError::NotUnicode(_))
                 if key.starts_with("SOLID_SERVER_CRYPT_")
-                    || matches!(key, ENV_BLOB_URL | ENV_BLOB_OPTIONS) =>
+                    || matches!(
+                        key,
+                        ENV_BLOB_URL | ENV_BLOB_OPTIONS | ENV_WAL_BYTES | ENV_SNAPSHOT_TOKEN
+                    ) =>
             {
                 // Invalid provider bytes must never silently select the plaintext default.
                 invalid_key = Some(key.to_owned());
@@ -92,6 +311,19 @@ impl StorageConfig {
         };
         let data_dir = path(var(ENV_DATA_DIR));
         let sparq_dir = path(var(ENV_SPARQ_DIR));
+        let snapshot_token = var(ENV_SNAPSHOT_TOKEN);
+        if let Some(token) = &snapshot_token {
+            if data_dir.is_none() {
+                return Err(invalid(format!(
+                    "{ENV_SNAPSHOT_TOKEN} requires {ENV_DATA_DIR}"
+                )));
+            }
+            if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+                return Err(invalid(format!(
+                    "{ENV_SNAPSHOT_TOKEN} requires a nonempty visible ASCII token"
+                )));
+            }
+        }
         let blob_url = var(ENV_BLOB_URL);
         let blob_options = var(ENV_BLOB_OPTIONS);
         #[cfg(not(feature = "blob-object"))]
@@ -158,40 +390,46 @@ impl StorageConfig {
                 ))
             })?),
         };
+        let wal_bytes = var(ENV_WAL_BYTES)
+            .map(|raw| raw.trim().parse::<u64>())
+            .transpose()
+            .map_err(|_| {
+                invalid(format!(
+                    "{ENV_WAL_BYTES} must be a byte count, or 0 for off"
+                ))
+            })?
+            .filter(|bytes| *bytes > 0);
         #[cfg(not(feature = "embedded-sparq"))]
-        let _ = wait;
+        let _ = (wait, wal_bytes);
         let allow_inconsistent = var(ENV_ALLOW_INCONSISTENT).as_deref() == Some("1");
         let provider = var(ENV_CRYPT_PROVIDER).unwrap_or_else(|| "none".into());
-        let encrypted = match provider.trim().to_ascii_lowercase().as_str() {
-            "none" => false,
-            "local" => {
-                #[cfg(not(feature = "crypt"))]
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!("{ENV_CRYPT_PROVIDER}=local is not built; enable the `crypt` feature"),
-                ));
-                #[cfg(feature = "crypt")]
-                true
-            }
-            "aws-kms" | "azure-kv" => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!("{ENV_CRYPT_PROVIDER}={provider} is not built"),
-                ))
-            }
+        let provider = provider.trim().to_ascii_lowercase();
+        // Each provider has its own build feature, so a runtime selection the binary
+        // cannot honour aborts the boot instead of falling back to plaintext.
+        let (feature, built) = match provider.as_str() {
+            "none" => ("", true),
+            "local" => ("crypt", cfg!(feature = "crypt")),
+            "aws-kms" => ("crypt-aws-kms", cfg!(feature = "crypt-aws-kms")),
+            "azure-kv" => ("crypt-azure-kv", cfg!(feature = "crypt-azure-kv")),
             _ => {
                 return Err(invalid(format!(
                     "{ENV_CRYPT_PROVIDER} must be none, local, aws-kms or azure-kv"
                 )))
             }
         };
-        #[cfg(not(feature = "crypt"))]
-        let _ = encrypted;
+        if !built {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "{ENV_CRYPT_PROVIDER}={provider} is not built; enable the `{feature}` feature"
+                ),
+            ));
+        }
         #[cfg(feature = "crypt")]
-        let crypt = if encrypted {
-            let kek_file = path(var(ENV_CRYPT_KEK)).ok_or_else(|| {
-                invalid(format!("{ENV_CRYPT_KEK} is required for provider=local"))
-            })?;
+        let crypt = if provider == "none" {
+            None
+        } else {
+            let keys = crypt_keys(&provider, &mut var, path)?;
             let ttl = match var(ENV_CRYPT_TTL) {
                 None => sparq_lws_core::store::blob_crypt::DEFAULT_DEK_TTL,
                 Some(raw) => Duration::from_secs(raw.trim().parse::<u64>().map_err(|_| {
@@ -207,14 +445,12 @@ impl StorageConfig {
                 )));
             }
             Some(CryptConfig {
-                kek_file,
+                keys,
                 ttl,
                 pod,
                 lws: var("SOLID_SERVER_PROTOCOL")
                     .is_some_and(|value| value.trim().eq_ignore_ascii_case("lws")),
             })
-        } else {
-            None
         };
         Ok(Self {
             backend: backend.unwrap_or_else(|| {
@@ -229,10 +465,14 @@ impl StorageConfig {
             sparq_dir,
             #[cfg(feature = "embedded-sparq")]
             blob_url,
+            #[cfg(feature = "embedded-sparq")]
+            snapshot_token,
             #[cfg(all(feature = "embedded-sparq", feature = "blob-object"))]
             blob_options,
             #[cfg(feature = "embedded-sparq")]
             wait,
+            #[cfg(feature = "embedded-sparq")]
+            wal_bytes,
             allow_inconsistent,
             #[cfg(feature = "crypt")]
             crypt,
@@ -278,19 +518,26 @@ impl StorageConfig {
         &self,
         index: std::sync::Arc<dyn sparq_lws_core::store::SparqClient>,
         blob: B,
-    ) -> io::Result<
-        sparq_lws_core::store::blob_crypt::EncryptingBlobStore<
-            B,
-            sparq_lws_crypt::LocalKeyProvider,
-        >,
-    > {
-        use sparq_lws_core::store::blob_crypt::{CryptOptions, CryptScheme, EncryptingBlobStore};
+    ) -> io::Result<sparq_lws_core::store::blob_crypt::EncryptingBlobStore<B, SelectedKeyProvider>>
+    {
         let crypt = self
             .crypt
             .as_ref()
             .ok_or_else(|| invalid("encryption is not configured"))?;
-        let provider = sparq_lws_crypt::LocalKeyProvider::from_file(&crypt.kek_file)
-            .map_err(|error| invalid(format!("{ENV_CRYPT_KEK}: {error}")))?;
+        self.encrypt_with(crypt, crypt.keys.provider()?, index, blob)
+            .await
+    }
+
+    #[cfg(feature = "crypt")]
+    async fn encrypt_with<B: sparq_lws_core::store::BlobStore>(
+        &self,
+        crypt: &CryptConfig,
+        provider: SelectedKeyProvider,
+        index: std::sync::Arc<dyn sparq_lws_core::store::SparqClient>,
+        blob: B,
+    ) -> io::Result<sparq_lws_core::store::blob_crypt::EncryptingBlobStore<B, SelectedKeyProvider>>
+    {
+        use sparq_lws_core::store::blob_crypt::{CryptOptions, CryptScheme, EncryptingBlobStore};
         let mut options = CryptOptions::default();
         options.ttl = crypt.ttl;
         let scheme = if crypt.lws {
@@ -298,10 +545,12 @@ impl StorageConfig {
         } else {
             CryptScheme::Solid
         };
-        // Opening validates the KEK and current keys; other keys unwrap on first read.
+        // Opening checks which KEK every record names and unwraps the newest, or proves a
+        // remote key usable when there are none yet. The format marker, which
+        // provider `none` cannot reopen, is only upgraded after that succeeds.
         let encrypted = EncryptingBlobStore::new(blob, provider, index, scheme, options)
             .await
-            .map_err(io::Error::other)?;
+            .map_err(|error| crypt.keys.boot_error(error))?;
         #[cfg(feature = "embedded-sparq")]
         if let Some(data) = &self.data_dir {
             upgrade_blob_format(data, self.blob_url.as_deref())?;
@@ -344,18 +593,21 @@ impl StorageConfig {
     pub async fn open_embedded(
         &self,
     ) -> io::Result<(sparq_lws_core::store::EmbeddedSparqClient, NativeBlobs)> {
-        self.open_embedded_with(self.has_data_dir(), |path| {
-            #[cfg(feature = "blob-object")]
-            if let Some(url) = &self.blob_url {
-                return ObjectBlobStore::from_url(url, &self.blob_options)
-                    .map(|store| NativeBlobs::Object(ObjectBlobAdapter(store)))
-                    .map_err(|_| invalid(format!(
-                        "cannot configure {ENV_BLOB_URL}: check the URL, provider build feature and {ENV_BLOB_OPTIONS}"
-                    )));
-            }
-            make_blobs(path)
-        })
-        .await
+        self.open_embedded_with(self.has_data_dir(), |path| self.native_blobs(path))
+            .await
+    }
+
+    #[cfg(feature = "embedded-sparq")]
+    fn native_blobs(&self, path: Option<&std::path::Path>) -> io::Result<NativeBlobs> {
+        #[cfg(feature = "blob-object")]
+        if let Some(url) = &self.blob_url {
+            return ObjectBlobStore::from_url(url, &self.blob_options)
+                .map(|store| NativeBlobs::Object(ObjectBlobAdapter(store)))
+                .map_err(|_| invalid(format!(
+                    "cannot configure {ENV_BLOB_URL}: check the URL, provider build feature and {ENV_BLOB_OPTIONS}"
+                )));
+        }
+        make_blobs(path)
     }
 
     /// The constructor is injected so tests can exercise the boot order with durable test bytes.
@@ -380,11 +632,9 @@ impl StorageConfig {
             use sparq_lws_core::store::EmbeddedSparqClient;
             if let Some(data) = data_dir {
                 prepare_format(&data, encrypted, blob_url.as_deref())?;
-                let client = open_with_retry(
-                    &data.join("index"),
-                    wait,
-                    EmbeddedSparqClient::open_or_create,
-                )?;
+                let client = crate::lock_wait::open_with_retry(&data.join("index"), wait, |_| {
+                    EmbeddedSparqClient::open_data_dir(&data)
+                })?;
                 // A prior holder may have upgraded the marker while this boot waited.
                 prepare_format(&data, encrypted, blob_url.as_deref())?;
                 Ok(client)
@@ -534,37 +784,6 @@ pub(super) fn make_blobs(path: Option<&std::path::Path>) -> io::Result<NativeBlo
         ));
     }
     Ok(NativeBlobs::InMemory(InMemoryBlobStore::new()))
-}
-
-#[cfg(feature = "embedded-sparq")]
-fn open_with_retry<T>(
-    dir: &std::path::Path,
-    wait: Duration,
-    mut open: impl FnMut(&std::path::Path) -> io::Result<T>,
-) -> io::Result<T> {
-    let started = std::time::Instant::now();
-    let mut backoff = Duration::from_millis(10);
-    loop {
-        match open(dir) {
-            Ok(value) => return Ok(value),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                let remaining = wait.saturating_sub(started.elapsed());
-                if remaining.is_zero() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        format!(
-                            "cannot acquire data-directory index lock {} (inside {}/sparq.lock): {error}",
-                            dir.with_extension("lock").display(),
-                            dir.display()
-                        ),
-                    ));
-                }
-                std::thread::sleep(backoff.min(remaining));
-                backoff = (backoff * 2).min(Duration::from_millis(250));
-            }
-            Err(error) => return Err(error),
-        }
-    }
 }
 
 #[cfg(feature = "embedded-sparq")]
@@ -740,11 +959,197 @@ fn validate_format(bytes: &[u8], encrypted: bool, blob_url: Option<&str>) -> io:
     Ok(major)
 }
 
+/// Space to leave free on top of a compaction's own copy, for what else writes to the volume.
+#[cfg(feature = "embedded-sparq")]
+const COMPACT_MARGIN: u64 = 64 * 1024 * 1024;
+#[cfg(feature = "embedded-sparq")]
+const WAL_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+#[cfg(feature = "embedded-sparq")]
+const WAL_CHECK_MAX_DELAY: Duration = Duration::from_secs(3600);
+
+/// The size of the files under `index`, or of its `wal.log` files alone, counted until it
+/// reaches `limit`. Checkpoints and swaps run meanwhile: what vanishes counts as zero.
+#[cfg(feature = "embedded-sparq")]
+fn index_bytes(index: &std::path::Path, logs_only: bool, limit: u64) -> io::Result<u64> {
+    fn present<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+        match result {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            other => other.map(Some),
+        }
+    }
+    let mut total = 0u64;
+    let mut pending = vec![index.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let Some(entries) = present(std::fs::read_dir(dir))? else {
+            continue;
+        };
+        for entry in entries {
+            let Some(entry) = present(entry)? else {
+                continue;
+            };
+            let Some(kind) = present(entry.file_type())? else {
+                continue;
+            };
+            if kind.is_dir() {
+                pending.push(entry.path());
+            }
+            if logs_only && !(kind.is_file() && entry.file_name() == "wal.log") {
+                continue;
+            }
+            let Some(meta) = present(entry.metadata())? else {
+                continue;
+            };
+            // Many small graphs take far more blocks than bytes.
+            #[cfg(unix)]
+            let blocks = std::os::unix::fs::MetadataExt::blocks(&meta).saturating_mul(512);
+            #[cfg(not(unix))]
+            let blocks = 0;
+            total = total.saturating_add(meta.len().max(if logs_only { 0 } else { blocks }));
+            if total >= limit {
+                return Ok(total);
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// The directory above the index, where a compaction stages its copy.
+#[cfg(feature = "embedded-sparq")]
+struct Staging {
+    /// Whether the index is on another device or is a mount point itself: no rename can put
+    /// the copy in place.
+    unreachable: bool,
+    /// Bytes this process may still write there, or `None` when the platform cannot say.
+    free: Option<u64>,
+}
+
+/// Whether `mountinfo` (the format of `/proc/self/mountinfo`) lists `path`, which must be
+/// canonical, as a mount point. A bind mount from the same filesystem has the device number
+/// of its parent directory, so only this list tells.
+#[cfg(all(feature = "embedded-sparq", target_os = "linux"))]
+fn is_mount_point(mountinfo: &[u8], path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    // The kernel writes these four bytes of a path as an octal escape, and no others.
+    let mut escaped = Vec::new();
+    for &byte in path.as_os_str().as_bytes() {
+        match byte {
+            b' ' | b'\t' | b'\n' | b'\\' => escaped.extend(format!("\\{byte:03o}").bytes()),
+            _ => escaped.push(byte),
+        }
+    }
+    mountinfo
+        .split(|byte| *byte == b'\n')
+        .any(|line| line.split(|byte| *byte == b' ').nth(4) == Some(&escaped))
+}
+
+#[cfg(feature = "embedded-sparq")]
+impl Staging {
+    fn of(index: &std::path::Path) -> Self {
+        let index = index.canonicalize().unwrap_or_else(|_| index.to_owned());
+        let parent = index.parent().unwrap_or(&index);
+        #[cfg(unix)]
+        let unreachable = {
+            let device = |path: &std::path::Path| {
+                std::fs::metadata(path).map(|meta| std::os::unix::fs::MetadataExt::dev(&meta))
+            };
+            matches!((device(&index), device(parent)), (Ok(a), Ok(b)) if a != b)
+        };
+        #[cfg(not(unix))]
+        let unreachable = false;
+        #[cfg(target_os = "linux")]
+        let unreachable = unreachable
+            || std::fs::read("/proc/self/mountinfo")
+                .is_ok_and(|info| is_mount_point(&info, &index));
+        #[cfg(any(unix, windows))]
+        let free = fs4::available_space(parent).ok();
+        #[cfg(not(any(unix, windows)))]
+        let free = None;
+        Self { unreachable, free }
+    }
+}
+
+/// Compact once the logs reach `threshold`. A resource update can grow only a named graph's
+/// log, so all of them count. Walks the index off the actor. A compaction writes a second
+/// copy of the index and renames it into place: it is skipped when `staging` says that
+/// either cannot work.
+#[cfg(feature = "embedded-sparq")]
+async fn compact_if_due(
+    client: &sparq_lws_core::store::EmbeddedSparqClient,
+    index: &std::path::Path,
+    threshold: u64,
+    staging: impl FnOnce(&std::path::Path) -> Staging + Send + 'static,
+) -> Result<(), String> {
+    let index = index.to_owned();
+    let due = tokio::task::spawn_blocking(move || {
+        if index_bytes(&index, true, threshold)? < threshold {
+            return Ok(None);
+        }
+        // The logs being folded in are part of this size.
+        let size = index_bytes(&index, false, u64::MAX)?;
+        let needed = size.saturating_add(size / 4).saturating_add(COMPACT_MARGIN);
+        Ok(Some((needed, staging(&index))))
+    })
+    .await
+    .unwrap_or_else(|error| Err(io::Error::other(error)));
+    let (needed, staging) = match due {
+        Err(error) => return Err(format!("size check failed: {error}")),
+        Ok(None) => return Ok(()),
+        Ok(Some(due)) => due,
+    };
+    if staging.unreachable {
+        return Err(
+            "skipped: the index directory is a mount point or on another device than its \
+             parent; mount the volume above the index"
+                .into(),
+        );
+    }
+    if let Some(free) = staging.free.filter(|free| *free < needed) {
+        return Err(format!(
+            "skipped: it needs {needed} bytes free beside the index, which has {free}"
+        ));
+    }
+    eprintln!("  STORAGE: WAL compaction started; index requests wait until it ends");
+    let started = std::time::Instant::now();
+    let result = client.compact().await;
+    let seconds = started.elapsed().as_secs_f64();
+    result.map_err(|error| format!("failed after {seconds:.1} seconds: {error}"))?;
+    eprintln!("  STORAGE: WAL compaction complete after {seconds:.1} seconds");
+    Ok(())
+}
+
+/// Run `check` at a steady interval, waiting twice as long after each failure in a row: a
+/// compaction holds all index requests while it writes, also when it then fails.
+#[cfg(feature = "embedded-sparq")]
+async fn watch_wal<F>(mut check: impl FnMut() -> F) -> std::convert::Infallible
+where
+    F: std::future::Future<Output = Result<(), String>>,
+{
+    let mut delay = WAL_CHECK_INTERVAL;
+    loop {
+        tokio::time::sleep(delay).await;
+        delay = match check().await {
+            Ok(()) => WAL_CHECK_INTERVAL,
+            Err(reason) => {
+                let next = (delay * 2).min(WAL_CHECK_MAX_DELAY);
+                eprintln!(
+                    "  STORAGE: WARNING: WAL compaction {reason}; next check in {} seconds",
+                    next.as_secs()
+                );
+                next
+            }
+        };
+    }
+}
+
 /// Own the final embedded handle across listener drain, background-task stop and compaction.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct StorageShutdown {
     #[cfg(feature = "embedded-sparq")]
-    client: Option<sparq_lws_core::store::EmbeddedSparqClient>,
+    durable: Option<(
+        sparq_lws_core::store::EmbeddedSparqClient,
+        PathBuf,
+        Option<u64>,
+    )>,
 }
 
 impl StorageShutdown {
@@ -754,27 +1159,69 @@ impl StorageShutdown {
         config: &StorageConfig,
         client: &sparq_lws_core::store::EmbeddedSparqClient,
     ) {
-        if config.index_is_durable() {
-            self.client = Some(client.clone());
+        if let Some(index) = config
+            .data_dir
+            .as_ref()
+            .map(|d| d.join("index"))
+            .or_else(|| config.sparq_dir.clone())
+        {
+            self.durable = Some((client.clone(), index, config.wal_bytes));
         }
     }
 
-    pub async fn run<F>(
-        self,
-        serving: F,
-        reconcile_task: Option<tokio::task::JoinHandle<()>>,
-    ) -> Result<(), Box<dyn std::error::Error>>
-    where
-        F: std::future::Future<Output = Result<(), Box<dyn std::error::Error>>>,
-    {
-        let served = serving.await;
-        if let Some(task) = reconcile_task {
-            task.abort();
-            let _ = task.await;
+    /// Compact the index when its logs grow, until a drain or shutdown begins. Then stop key
+    /// maintenance too: at once and not at the checkpoint, so that a rewrap request ends within
+    /// the time that admitted requests get.
+    #[cfg(feature = "embedded-sparq")]
+    async fn maintain(&self, drain: &Drain) {
+        let Some((client, index, threshold)) = &self.durable else {
+            return;
+        };
+        let watch = async {
+            match threshold {
+                Some(threshold) => {
+                    watch_wal(|| compact_if_due(client, index, *threshold, Staging::of)).await
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = drain.draining() => {}
+            never = watch => match never {},
         }
+        #[cfg(feature = "crypt")]
+        sparq_lws_core::store::SparqClient::lifecycle(client)
+            .stop_crypt()
+            .await;
+    }
+
+    /// Serve behind `drain` with the index's own maintenance beside it, then compact.
+    pub async fn run(
+        self,
+        drain: &Drain,
+        serving: impl std::future::Future<Output = Result<(), Box<dyn std::error::Error>>>,
+        signal: impl std::future::Future<Output = bool>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "embedded-sparq")]
-        if let Some(client) = self.client {
-            // No timeout: the actor must finish its job and join before the lock is released.
+        {
+            let index = self.clone();
+            let run = drain.run(serving, signal, self.compact());
+            tokio::join!(run, index.maintain(drain)).0
+        }
+        #[cfg(not(feature = "embedded-sparq"))]
+        drain.run(serving, signal, self.compact()).await
+    }
+
+    pub async fn compact(self) -> Result<(), Box<dyn std::error::Error>> {
+        #[cfg(feature = "embedded-sparq")]
+        if let Some((client, _, _)) = self.durable {
+            // Usually over by now (see `maintain`). Nothing may write after the checkpoint.
+            #[cfg(feature = "crypt")]
+            sparq_lws_core::store::SparqClient::lifecycle(&client)
+                .stop_crypt()
+                .await;
+            // Graph::compact checkpoints and fsyncs the image and parent directory under
+            // the index lock. The last handle (including any serving reads) joins the actor.
             let result = client.compact().await;
             if let Err(error) = &result {
                 eprintln!("  SHUTDOWN: embedded index compaction failed: {error}");
@@ -782,7 +1229,7 @@ impl StorageShutdown {
             drop(client);
             result?;
         }
-        served
+        Ok(())
     }
 }
 

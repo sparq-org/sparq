@@ -57,6 +57,11 @@
   features: "iri-fast"
   test: true
 
+- name: "sparq-core (iri-resolution)"
+  crate: "sparq-core"
+  features: "iri-resolution"
+  test: true
+
 # sq-wihld (survey §A1): opt-in per-block Bloom filters on the high-NDV
 # leading column of a block-compressed permutation. OFF by default (lean core); this
 # leg runs the bloom equivalence + block-skip tests (compress::tests::bloom_*).
@@ -81,4 +86,10 @@
 - name: "sparq-core (overlay-deleted-projections)"
   crate: "sparq-core"
   features: "overlay-deleted-projections"
+  test: true
+
+# Executor for the unit tests in src/eliasfano.rs and src/shared.rs.
+- name: "sparq-core (elias-fano, shared)"
+  crate: "sparq-core"
+  features: "elias-fano,shared"
   test: true

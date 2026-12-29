@@ -101,7 +101,7 @@ cargo run -p sparq-shacl --example validate -- data.ttl shapes.ttl --turtle
 
 ## SPARQL-RL (opt-in)
 
-The default-off `sparql-rl` feature exposes parsing, inScope/inUse checks,
+The default-off `sparql-rl` feature exposes parsing, well-formedness checks,
 stratification and `infer`/`infer_with_limits`. Inference returns only new
 triples and uses one incremental working graph; IMPORTS is refused. It adds no
 dependencies and is independent of `shacl-af`. Recursive delta occurrences join
@@ -146,7 +146,8 @@ pub fn validate_with_model(data: &Graph, model: &ShapesModel) -> ValidationRepor
 // case), ANY sh:entailment declaration (no entailment regime is supported — the
 // SHACL §3.4 unsupported-regime failure), and (feature `shacl-af`) an
 // sh:expression / sh:nodeByExpression structural node expression that does not
-// build. Construct-local checks, NOT a full SHACL-of-SHACL pass;
+// build. Broken constraint-component declarations and uses are listed under
+// "Custom SPARQL-based constraint component" below. Construct-local checks, NOT a full SHACL-of-SHACL pass;
 // ShaclFailure.ill_formed / ShapesModel::ill_formed() carry (node, predicate,
 // message). `validate` instead SKIPS all of the above unchanged (its never-fails
 // contract) and (sq-c1v3e) surfaces each record as a ShapeDiagnostic in
@@ -187,7 +188,8 @@ direction of the W3C SCS (`sparq_shacl::scs::…`, re-exported at the crate root
 
 ```rust
 // Parse SCS text -> SHACL shapes triples (relative IRIs + the owl:Ontology subject
-// resolve against `base`; pass DEFAULT_BASE for the no-`BASE` convention).
+// resolve against `base`; pass DEFAULT_BASE for the no-`BASE` convention;
+// it must hold only characters allowed in an IRIREF). More than 64 nested brackets is an error.
 pub fn parse_scs(text: &str, base: &str) -> Result<Vec<oxrdf::Triple>, ScsError>;
 
 // Same, then build a queryable Graph ready to feed `validate`.
@@ -237,6 +239,44 @@ pub struct ShapesGraphResolution {
     pub unresolved: Vec<String>, // IRIs the loader declined (honest record)
 }
 ```
+
+**Validation results as query rows** *(opt-in feature `validate-service`, sq-lsp7k.2.3)* —
+`sparq_shacl::service::ValidateService` answers `SERVICE <urn:sparq:shacl:validate>` in process
+(the engine's `service-local` handlers), so results join, filter and aggregate with the data:
+
+```rust
+use sparq_shacl::service::ValidateService;
+let data = std::sync::Arc::new(data);
+let mut services = sparq_engine::LocalServiceRegistry::new();
+ValidateService::new(data.clone())         // one per query: it validates once per shapes graph
+    .with_shapes(std::sync::Arc::new(shapes)) // or `?v sh:shapesGraph <g>` in the query
+    .with_budget(budget.clone())           // the engine does not pass its own budget on
+    .register(&mut services);              // `.with_domain(FactDomain::…)` with `shacl-af`
+sparq_engine::with_local_services(&services, || sparq_engine::query_with_budget(&data, r#"
+    PREFIX sh: <http://www.w3.org/ns/shacl#>
+    SELECT ?team (COUNT(?v) AS ?n) WHERE {
+      SERVICE <urn:sparq:shacl:validate> { ?v sh:focusNode ?f ; sh:resultSeverity sh:Violation }
+      ?f <http://ex.org/team> ?team
+    } GROUP BY ?team"#, &budget))?;
+```
+
+- The group is a flat list of patterns about ONE result: `sh:focusNode`, `sh:resultPath`,
+  `sh:value`, `sh:resultMessage`, `sh:resultSeverity`, `sh:sourceShape`, `sh:sourceConstraint`,
+  `sh:sourceConstraintComponent`, `rdf:type`. Any other predicate, a second subject, `OPTIONAL`,
+  `FILTER` or a path is a query error. Write those around the `SERVICE`.
+- An absent path, value or source constraint leaves its variable UNBOUND and keeps the row. A
+  constant, a blank node or a repeated variable is a test that an absent value fails, so
+  `sh:value []` keeps only results with a value. Do that, or test `BOUND(?x)`, before joining
+  the data on a value or path: an unbound variable joins with everything.
+- `sh:resultMessage` gives one row per message; count results with `COUNT(DISTINCT ?v)`.
+- A path other than a single predicate is a blank node. With `sh:shapesGraph <g>` it is the
+  `sh:path` node in `GRAPH <g>`.
+- Shapes with an ill-formed or unsupported construct are an error, as rows carry no diagnostics.
+- A deadline or cancellation stops validation at the next focus node or inside a shape's query,
+  with the usual `query budget exceeded (…)` error. `max_rows` also caps the results.
+- **The service validates the default graph it was created with.** `FROM`, `GRAPH` and a dataset
+  view around it do not restrict it, so give it only data the query's author may read.
+  `sparq-server` does not register it for that reason. `sparq-cli --features shacl` does.
 
 **Generated SCS 1.2 + extended parser — the `sparq-shaclc` crate** *(opt-in by
 being a separate crate; epic sq-tonhr)* — rdf-shuttle-generated strict/extended
@@ -307,10 +347,14 @@ and a `sh:uniqueMembers` violation lists one sub-result per duplicated member
 affects `sh:conforms` and the W3C suite compares only top-level result fields —
 so it is empty for every other component. `to_turtle` nests each detail as a
 `sh:ValidationResult` blank node under `sh:detail`; `to_text` indents them.
+`sh:memberShape` details nest up to 64 levels; a deeper result has none.
 
 `Path` (`sparq_shacl::Path`) — `Predicate | Inverse | Sequence | Alternative |
 ZeroOrMore | OneOrMore | ZeroOrOne`; `path.to_turtle()` gives the Turtle path
-expression used in `sh:resultPath`.
+expression used in `sh:resultPath`. A path or node expression may nest 64 levels.
+A deeper one is an ill-formed construct, and so is one that refers to the same
+blank nodes so often that its parsed form is far larger than the shapes graph.
+References between shapes have no such limit.
 
 ## Common recipes
 
@@ -379,20 +423,27 @@ let shapes = Graph::load_str(r#"
 let report = sparq_shacl::validate(&data, &shapes);   // source_component ends with "SPARQLConstraintComponent"
 ```
 
-*Focus-node batching (perf, sq-7d3dj.33.1).* Semantically each `sh:sparql` constraint
-is "run per focus node", but the engine evaluates it for **all** of a shape's focus
-nodes in ONE query: a single multi-row `VALUES ?this { … }` is injected (chunked at
-10 000 foci), executed once, and the solution rows are grouped by `?this` to build the
-per-focus results. This replaces the old O(N_focus × full-query) per-focus loop (which
-re-materialised the whole BGP for every focus node — quadratic) with O(1) queries per
-shape; the report is byte-for-byte identical. A constraint whose TOP-level form is
-NOT per-focus-equivalent — a `LIMIT`/`OFFSET`, a `GROUP BY`/aggregate not keyed on
-`$this` (an implicit single group or `GROUP BY ?other`), or `REDUCED` — falls back to
-the per-focus path automatically. Queries with subqueries, EXISTS or nested
-solution modifiers also use the per-focus path, as do queries using
-`$currentShape` or `$shapesGraph`. `sparq_shacl::sparql_constraint_executions()`
-exposes a per-thread `sh:sparql` query-execution counter (snapshot the delta across a
-`validate` call) so a perf guard can assert the batched path fired.
+*Focus-node batching (sq-7d3dj.33.1).* For a shape with multiple IRI targets
+and a sole `sh:sparql` constraint, a plain projection over `$this <p> ?object`
+can read the graph index directly. A second triple `?object <q> <constant>`
+can test membership with fixed IRIs. The same solution mapping handles
+messages, paths, failures and repeated results, even when the projection
+omits the object. On a node shape with no pending data updates, the validator
+can also probe a single edge for IRI targets read directly from the index
+using `SELECT $this WHERE { FILTER NOT EXISTS { $this <p> ?object } }`. This works
+with either `EXISTS` or `NOT EXISTS` and with the focus at either end of the
+edge. The other endpoint must be a distinct variable. Each matching focus
+produces one result regardless of how many neighbors it has.
+
+Direct scans require the store's default graph and no
+dataset clause. The validator can choose a batched engine query for selective
+joins or when pending updates make repeated point scans expensive.
+
+Other eligible queries use a multi-row `VALUES ?this` table and group solutions
+by focus. The validator uses individual queries for unbatchable cases such as
+a top-level `LIMIT`, global aggregates, `REDUCED`, `$currentShape` or `$shapesGraph`.
+Compare `sparq_shacl::sparql_constraint_executions()` before and after validation
+on the same thread to count engine calls. Direct index lookups contribute zero.
 
 **SHACL-1.2 core constraints (always on, no feature flag).** The disjunctive
 *set* spellings of `sh:datatype` / `sh:nodeKind` — `sh:datatype ( xsd:string
@@ -522,6 +573,38 @@ shape is a property shape, the chosen validator references `$PATH`, and the
 substituted query re-parses — otherwise `None` and the component's shared
 (path-free) validator is used as-is. Each `$paramName` variable is the LOCAL
 NAME of the parameter's `sh:path` IRI (not its `sh:name` display label, §6.2.1).
+
+A component with one parameter applies once per value: `ex:maxLen 3, 5` is two
+constraints. With several parameters, a shape may have one value for each. Every
+component needs at least one parameter without `sh:optional true`. When components
+share a parameter, the constraints from its further values are limited in number, and a
+shape beyond the limit is ill-formed. So is a declaration beyond the limit on list members
+that all declarations together may name.
+
+A parameter declaration is also a property shape over its values. With
+`sh:parameter [ sh:path ex:maxLen ; sh:datatype xsd:integer ; sh:minInclusive 1 ]`, a
+shape that says `ex:maxLen 0` is ill-formed. The check uses only the built-in constraints
+that a value decides alone (type, range, length, `sh:pattern`, `sh:languageIn`,
+`sh:singleLine`, `sh:hasValue`, `sh:in`), never counts, classes, other shapes, SPARQL or
+custom components. It skips declarations of built-in parameters such as `sh:nodeKind`. A
+declaration takes no parameters from other components or superclasses.
+
+`validate_strict` rejects these, and `validate` reports each as a diagnostic:
+
+- a component that is not an IRI or has no mandatory parameter
+- a parameter without exactly one IRI `sh:path`, or an `sh:optional` that is not one
+  `xsd:boolean`
+- a parameter name that is no SPARQL variable name, is reserved, or is used twice. SHACL
+  1.2 reserves `this`, `path`, `PATH`, `value`, `message` and `failure`.
+  `validate_strict_shacl10` reserves `shapesGraph` and `currentShape` instead of the last two
+- a shape with two values for a parameter of a component that has several, or with a
+  value that breaks its declaration
+- an `sh:labelTemplate` that is not a string or language-tagged string. Templates are
+  for display, so reports never use them
+
+`validate` still applies such a component as far as it can be read. When two parameters share a
+name, or one is named `this` or `value`, a variable has two values: do not rely on the results.
+Inference rules (`rules12`) refuse a shapes graph with such a component.
 
 **Relative-IRI test files / a base IRI** — `Graph::load_str` exposes no base, so use:
 

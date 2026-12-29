@@ -12,14 +12,12 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
-
-use crate::http::AppState;
 
 /// Upper bounds (seconds) of the fixed query-latency histogram buckets
 /// (cumulative; `+Inf` is implicit via `_count`).
@@ -123,11 +121,15 @@ fn endpoint_label(path: &str) -> &'static str {
 /// Outermost middleware: times every request and records it (endpoint label ×
 /// final status) once the response — including hardening-layer rejections like
 /// 429/413 — is known.
-pub(crate) async fn track(State(state): State<AppState>, req: Request, next: Next) -> Response {
+pub(crate) async fn track(
+    State(metrics): State<Arc<Metrics>>,
+    req: Request,
+    next: Next,
+) -> Response {
     let endpoint = endpoint_label(req.uri().path());
     let start = std::time::Instant::now();
     let resp = next.run(req).await;
-    state.metrics().record_request(endpoint, resp.status().as_u16(), start.elapsed());
+    metrics.record_request(endpoint, resp.status().as_u16(), start.elapsed());
     resp
 }
 

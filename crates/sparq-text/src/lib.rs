@@ -8,16 +8,23 @@ pub mod complete;
 #[cfg(feature = "fuzzy")]
 pub mod fuzzy;
 pub mod index;
+#[cfg(feature = "rank")]
+pub mod rank;
 #[cfg(feature = "engine")]
 pub mod rewrite;
 #[cfg(feature = "highlight")]
 pub mod snippet;
 pub mod tokenize;
 
-pub use complete::{Candidate, CandidateKind, CompletionIndex};
+pub use complete::{
+    Candidate, CandidateKind, CompletionConfig, CompletionIndex, CompletionQuery,
+    CompletionScores, MAX_COMPLETION_EDITS,
+};
 #[cfg(feature = "fuzzy")]
 pub use fuzzy::{FuzzyError, FuzzyHit, DEFAULT_MAX_DISTANCE, MAX_DISTANCE};
 pub use index::{Hit, TermStats, TextIndex};
+#[cfg(feature = "rank")]
+pub use rank::{importance, Scores};
 #[cfg(feature = "engine")]
 pub use rewrite::{prepare_text, query_text, query_text_with_budget, rewrite_query};
 #[cfg(feature = "highlight")]

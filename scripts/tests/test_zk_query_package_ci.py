@@ -10,6 +10,7 @@ import tempfile
 import unittest
 import re
 
+from _workflow_trigger_paths import suite_paths
 from _yaml_seam import yaml_or_local_skip
 
 yaml = yaml_or_local_skip()
@@ -53,6 +54,15 @@ class PackageExecution(unittest.TestCase):
                     job["steps"][-1]["shell"] = "python"
                 self.assertTrue(any(f.where == "query-package" for f in gate.check_query_workflow(ROOT, doc)))
 
+    def test_bridge_runs_every_live_contract_file(self):
+        package = ROOT / "js/zk-query"
+        live = {str(path.relative_to(package)) for pattern in ("test/*.live.js", "scripts/*-live.mjs", "scripts/live-tests.mjs")
+                for path in package.glob(pattern)}
+        bridge = (ROOT / "crates/sparq-zk-query-wasm/tests/live.rs").read_text()
+        listed = re.findall(r'"((?:scripts|test)/[^"]+)"', bridge)
+        self.assertEqual(sorted(listed), sorted(live))
+        self.assertIn("[&PROOFS[..], &AGREEMENT[..]]", bridge)
+
     def test_package_ledger_partitions_the_complete_inventory(self):
         trees = gate.collect(ROOT)
         self.assertEqual(trees.findings, [])
@@ -71,8 +81,11 @@ class PackageExecution(unittest.TestCase):
     def test_package_paths_and_catalogue_cache_survive_workflow_merges(self):
         events = self.doc.get("on", self.doc.get(True))
         required = {"crates/sparq-zk-query-wasm/**", "js/zk-query/**", "js/zk-shared/**"}
-        for event in ("pull_request", "push"):
-            self.assertLessEqual(required, set(events[event]["paths"]))
+        # query-package is post-merge, so ci/post-merge.toml must list its inputs;
+        # the narrower pull_request leg starts forge-suite alone and must NOT list them.
+        self.assertLessEqual(required, set(suite_paths("zk-toolchain.yml")))
+        self.assertEqual(required & set(events["pull_request"]["paths"]),
+                         {"crates/sparq-zk-query-wasm/**"})
         detection = next(s for s in self.doc["jobs"]["forge-suite"]["steps"] if s.get("id") == "changes")["run"]
         expression = re.search(r"'(\^\([^\n]+)'", detection).group(1)
         for path in ("crates/sparq-zk-query-wasm/src/lib.rs", "js/zk-query/index.js", "js/zk-shared/runtime.mjs"):

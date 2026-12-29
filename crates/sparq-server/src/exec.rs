@@ -130,7 +130,75 @@ pub fn prepare_with_dataset(
     sparql: &str,
     over: &DatasetOverride,
 ) -> Result<Prepared, PrepareError> {
-    let (mut parsed, version) = sparq_engine::parse_versioned_query(SparqlParser::new(), sparql)
+    let request = prepare_parsed(ParsedQuery::parse(sparql), over)?;
+    Ok(Prepared {
+        form: request.form,
+        runnable: request.runnable(),
+        query: request.query,
+    })
+}
+
+/// Keep the original text and its parse together for one request. POST
+/// classification needs the syntax outcome before dataset selection.
+pub(crate) struct ParsedQuery<'a> {
+    pub(crate) text: &'a str,
+    result: Result<(Query, Vec<String>), sparq_engine::VersionedParseError>,
+}
+
+#[cfg(all(test, feature = "server"))]
+thread_local! {
+    pub(crate) static RUNNABLE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static QUERY_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl<'a> ParsedQuery<'a> {
+    pub(crate) fn parse(text: &'a str) -> Self {
+        #[cfg(all(test, feature = "server"))]
+        QUERY_PARSES.set(QUERY_PARSES.get() + 1);
+        Self {
+            text,
+            result: sparq_engine::parse_versioned_query(SparqlParser::new(), text),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn syntax_rejected(&self) -> bool {
+        self.result.as_ref().is_err_and(|e| e.is_syntax())
+    }
+}
+
+/// A validated request. Only string-based engine calls need an owned query.
+pub(crate) struct PreparedRequest<'a> {
+    pub(crate) form: QueryForm,
+    pub(crate) query: sparq_engine::PreparedQuery,
+    original: Option<&'a str>,
+}
+
+impl PreparedRequest<'_> {
+    pub(crate) fn runnable(&self) -> String {
+        #[cfg(all(test, feature = "server"))]
+        RUNNABLE_BUILDS.set(RUNNABLE_BUILDS.get() + 1);
+        if let Some(text) = self.original {
+            return text.to_owned();
+        }
+
+        // Display includes the rewritten dataset. VERSION labels live separately.
+        use std::fmt::Write;
+        let mut text = String::new();
+        for label in self.query.versions() {
+            writeln!(text, "VERSION \"{label}\"").expect("writing to a String");
+        }
+        write!(text, "{}", self.query.query()).expect("writing to a String");
+        text
+    }
+}
+
+pub(crate) fn prepare_parsed<'a>(
+    input: ParsedQuery<'a>,
+    over: &DatasetOverride,
+) -> Result<PreparedRequest<'a>, PrepareError> {
+    let (mut parsed, version) = input
+        .result
         .map_err(|e| PrepareError::Malformed(e.to_string()))?;
     let form = match parsed {
         Query::Select { .. } => QueryForm::Select,
@@ -138,25 +206,18 @@ pub fn prepare_with_dataset(
         Query::Construct { .. } => QueryForm::Construct,
         Query::Describe { .. } => QueryForm::Describe,
     };
-    let runnable = if over.is_empty() {
-        sparql.to_string()
+    let original = if over.is_empty() {
+        Some(input.text)
     } else {
         set_query_dataset(&mut parsed, over.to_query_dataset()?);
-        // Re-serialise the rewritten algebra: spargebra's `Display` re-emits the FROM / FROM
-        // NAMED clauses, and the engine re-parses this string (the CONSTRUCT / DESCRIBE path).
-        let announcements = version.iter().map(|label| format!("VERSION \"{label}\"\n")).collect::<String>();
-        format!("{announcements}{parsed}")
+        None
     };
-    // (sq-7d3dj.34.1) Carry the algebra we JUST parsed (the original query, or — under
-    // a dataset override — the rewritten one, which `runnable` was serialised FROM, so the two
-    // denote the same query) so the SELECT / ASK floor path executes it prepared, without the
-    // engine re-parsing `runnable`.
     let query = sparq_engine::PreparedQuery::from_query_with_versions(parsed, version)
         .map_err(PrepareError::Malformed)?;
-    Ok(Prepared {
+    Ok(PreparedRequest {
         form,
-        runnable,
         query,
+        original,
     })
 }
 
@@ -218,7 +279,8 @@ pub enum UpdateDatasetError {
     /// A `using-graph-uri` / `using-named-graph-uri` value was not a valid absolute IRI.
     BadGraphUri(String),
     /// The protocol `using-*` parameters were supplied alongside an update operation that already
-    /// carries an in-string `USING` / `USING NAMED` / `WITH` clause — a protocol error (§2.2).
+    /// carries an in-string `USING` / `USING NAMED` / `WITH` clause — a protocol error (§2.2) — or an
+    /// `ADD`, `COPY` or `MOVE`, which has no WHERE clause to re-scope.
     UsingConflict,
 }
 
@@ -228,6 +290,9 @@ pub enum UpdateDatasetError {
 /// * No override → returns the update verbatim (the common path; no parse, no rewrite).
 /// * Override present, but some operation already carries an in-string `USING`/`USING NAMED`/`WITH`
 ///   clause → [`UpdateDatasetError::UsingConflict`] (the protocol error; the HTTP layer answers 400).
+/// * Override present and some operation is an `ADD`, `COPY` or `MOVE` → the same error. They have no
+///   WHERE clause to re-scope. The parser writes them as an insert that reads the source graph, so
+///   re-scoping that would copy nothing while `COPY` and `MOVE` still drop graphs.
 /// * Otherwise the override's `USING`/`USING NAMED` dataset is injected into every `DeleteInsert`
 ///   operation (data-only operations — `INSERT DATA`, `LOAD`, `CLEAR`, … — have no WHERE clause to
 ///   re-scope and are left untouched), and the rewritten update is re-serialised for the engine.
@@ -245,10 +310,11 @@ pub fn apply_update_dataset(
     // §2.2: it is an error to supply the protocol params when ANY operation already names its WHERE
     // dataset in-string (USING / USING NAMED / WITH — all encoded as `using: Some(..)`).
     if parsed.operations.iter().any(|op| {
-        matches!(
-            op,
-            GraphUpdateOperation::DeleteInsert { using: Some(_), .. }
-        )
+        op.is_graph_copy()
+            || matches!(
+                op,
+                GraphUpdateOperation::DeleteInsert { using: Some(_), .. }
+            )
     }) {
         return Err(UpdateDatasetError::UsingConflict);
     }
@@ -258,6 +324,8 @@ pub fn apply_update_dataset(
             *using = Some(dataset.clone());
         }
     }
+    // The IRIs are absolute by now, and one BASE cannot stand for several.
+    parsed.base_iri = None;
     Ok(parsed.to_string())
 }
 
@@ -471,6 +539,23 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "server")]
+    #[test]
+    fn syntax_rejected_matches_the_query_grammar_before_preparation() {
+        for text in [
+            "VERSION 'unsupported' ASK {}",
+            "PREFIX ex: <urn:> VERSION '1.2' SELECT * { ?s ex:p ?o }",
+            "VERSION '1.1' CLEAR DEFAULT",
+            "SELECT * WHERE {",
+        ] {
+            assert_eq!(
+                ParsedQuery::parse(text).syntax_rejected(),
+                SparqlParser::new().parse_query(text).is_err(),
+                "{text}"
+            );
+        }
+    }
+
     // Protocol dataset rewriting must retain query VERSION metadata.
     #[test]
     fn version_survives_protocol_dataset_rewrite_and_conflicts_reject() {
@@ -520,6 +605,62 @@ mod tests {
             assert!(sparq_engine::parse_update_rec2013(&retained).is_err());
         }
         assert!(apply_update_dataset("VERSION '1.1' INSERT {?s <urn:q> ?o} WHERE {?s <urn:p> ?o}", &over).is_ok());
+    }
+
+    #[test]
+    fn using_override_refuses_graph_copies() {
+        let over = UsingOverride {
+            default: vec!["http://e/g".into()],
+            named: vec![],
+        };
+        for op in ["ADD", "COPY", "MOVE", "MOVE SILENT"] {
+            for (from, to) in [("<urn:a>", "<urn:b>"), ("DEFAULT", "<urn:b>"), ("<urn:a>", "DEFAULT")] {
+                let update = format!("CLEAR GRAPH <urn:c> ; {op} {from} TO {to}");
+                assert!(
+                    matches!(
+                        apply_update_dataset(&update, &over),
+                        Err(UpdateDatasetError::UsingConflict)
+                    ),
+                    "{update}"
+                );
+                assert!(apply_update_dataset(&update, &UsingOverride::default()).is_ok());
+            }
+        }
+        // The same insert, written in the request, reads the dataset that the parameters name.
+        let insert = "INSERT { GRAPH <urn:b> { ?s ?p ?o } } WHERE { ?s ?p ?o }";
+        assert!(apply_update_dataset(insert, &over)
+            .unwrap()
+            .contains("USING <http://e/g>"));
+    }
+
+    #[test]
+    fn using_override_preserves_iris_across_bases() {
+        let over = UsingOverride {
+            default: vec!["http://e/g".into()],
+            named: vec![],
+        };
+        let text = r#"INSERT { <http://e/a/../b> <http://e/p> ?o } WHERE { ?s <http://e/p> ?o } ;
+            BASE <http://e/> INSERT { <s> <p> ?x } WHERE { BIND(IRI(<o>) AS ?x) } ;
+            BASE <sub/> INSERT { <s> <p> ?y } WHERE { BIND(URI("http://e/o") AS ?y) }"#;
+        let rewritten = apply_update_dataset(text, &over).unwrap();
+        let mut graph = Graph::new();
+        sparq_engine::update_in_place(
+            &mut graph,
+            "INSERT DATA { GRAPH <http://e/g> { <urn:s> <http://e/p> <urn:o> } }",
+        )
+        .unwrap();
+        sparq_engine::update_in_place(&mut graph, &rewritten).unwrap();
+        assert!(sparq_engine::ask(
+            &graph,
+            "ASK { <http://e/a/../b> <http://e/p> <urn:o> .
+                   <http://e/s> <http://e/p> <http://e/o> .
+                   <http://e/sub/s> <http://e/sub/p> <http://e/o> }"
+        )
+        .unwrap());
+        assert!(sparq_engine::parse_update_rec2013(&rewritten)
+            .unwrap()
+            .base_iri
+            .is_none());
     }
 
     #[test]

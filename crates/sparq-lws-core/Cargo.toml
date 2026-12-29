@@ -14,6 +14,7 @@ publish = false
 
 [dependencies]
 sparq-lws-blob-key = { path = "../sparq-lws-blob-key" }
+sparq-control-name = { path = "../sparq-control-name" }
 futures-util = "0.3"
 # HTTP framework: axum on hyper 1.x + tokio (spike §4). The closest structural analogue to the
 # framework-agnostic LDP handler seam in prod-solid-server. The `ws` feature enables the
@@ -119,6 +120,10 @@ tower = "0.5"
 oxrdf.workspace = true
 oxttl.workspace = true
 oxjsonld.workspace = true
+# Dependency-free JSON-LD crate, on every target: `check_untrusted_jsonld` bounds a JSON-LD
+# body's recursion before `oxjsonld` parses it, and the native storage description frames its
+# output with it.
+sparq-jsonld = { path = "../sparq-jsonld" }
 # Async trait support for the Store / SparqClient / BlobStore seams.
 async-trait = "0.1"
 bytes = "1"
@@ -146,10 +151,9 @@ thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # sq-r1ei8: the query-only Solid endpoint is a separately removable
-# surface. All three direct dependency edges stay inactive in the core tier.
+# surface. Both direct dependency edges stay inactive in the core tier.
 form_urlencoded = { version = "1", optional = true }
 spargebra = { workspace = true, optional = true }
-async-lock = { version = "3", optional = true }
 # Cryptographically-strong OS randomness for the unique-per-write blob-key suffix (the root fix that
 # retires the deterministic-key race class — see `store::CompositeStore::mint_blob_key`). `getrandom`
 # is the de-facto OS-RNG crate and is ALREADY resolved in the non-dev tree (transitively via
@@ -227,8 +231,6 @@ sparq-lws-blob-fs = { path = "../sparq-lws-blob-fs", optional = true }
 sparq-lws-crypt = { path = "../sparq-lws-crypt", optional = true }
 tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"], optional = true }
-# Existing default-member JSON-LD processor for compact storage-description output.
-sparq-jsonld = { path = "../sparq-jsonld" }
 # Linked Web Storage (`src/lws/`): ES256 access tokens, did:key / CID / OpenID Connect subject
 # tokens and RFC 9421 notification signatures. p256 and reqwest are already in the resolved graph
 # (p256 as a dev-dependency, reqwest via solid-oidc-verifier), so these entries add no new crate.
@@ -251,6 +253,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc
 solid-oidc-verifier = { git = "https://github.com/jeswr/solid-oidc-verifier", rev = "89c896249a726398b78302fd2f65eef0a82af681", features = ["network"] }
 sparq-core = { path = "../sparq-core", features = ["mmap"], optional = true }
 sparq-engine = { path = "../sparq-engine", optional = true }
+# The free-space query before a size-triggered compaction. `sparq-core/mmap` already links it.
+fs4 = { workspace = true, optional = true }
 # sq-elg47: the ODRL usage-control evaluator behind the OPT-IN `odrl-authz`
 # read/query gate seam (`authz::odrl`) — the native reach to the sparq-policy /
 # sparq-solid odrl-bridge estate. An in-workspace path dep (std-only; its
@@ -277,10 +281,11 @@ sparq-trust = { path = "../sparq-trust", optional = true }
 # already a transitive dep of sparq-trust, so the feature adds no crate; making it an optional
 # normal dep rather than an unconditional dev-dep keeps the research ZK estate out of the
 # default `cargo test` of this core crate. Run with `--features trust-graph`.
-sparq-zk = { path = "../sparq-zk", version = "0.1.8", optional = true }
+sparq-zk = { path = "../sparq-zk", version = "0.1.10", optional = true }
 pin-project-lite = "0.2"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "tokio", "server-auto", "server-graceful"] }
+http-body = "1"
 http-body-util = "0.1"
 sha2 = "0.10"
 base64 = "0.22"
@@ -366,13 +371,19 @@ h2 = "0.4"
 # The feature-gated HTTP/3 integration test drives a real h3 client against the
 # production LDP router. These stay test-only; the server implementation contains
 # direct h3 use in the shared `sparq-http3` bridge.
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
 
 
 [features]
 # Native envelope encryption, like authn-saml: explicitly enabled at build and runtime.
 crypt = ["dep:sparq-lws-crypt", "dep:tracing", "dep:tracing-subscriber"]
+# Customer-managed keys in a cloud KMS (P1-3), one feature per provider so a deployment
+# links only the provider it uses and the default build links neither. Each adds the
+# matching default-off feature on `sparq-lws-crypt`; `SOLID_SERVER_CRYPT_PROVIDER` then
+# selects it at runtime, and a selection this binary was not built with aborts the boot.
+crypt-aws-kms = ["crypt", "sparq-lws-crypt/aws-kms"]
+crypt-azure-kv = ["crypt", "sparq-lws-crypt/azure-kv"]
 # Optional native object-store adapter; provider features are selected on its dependency.
 blob-object = ["dep:sparq-lws-blob-object"]
 # Reusable backend contract suite for downstream adapters.
@@ -410,12 +421,11 @@ redis-replay = ["dep:redis", "dep:r2d2"]
 # the in-memory double — explicit runtime selection, fail-safe). Disable with
 # `--no-default-features` to build the engine-free profile.
 # See `sparq_lws_core::store::embedded` and `research/lws-design-records.md` §3.
-embedded-sparq = ["dep:sparq-core", "dep:sparq-engine"]
+embedded-sparq = ["dep:sparq-core", "dep:sparq-engine", "dep:fs4"]
 # sq-r1ei8: default-on full-tier query surface. The route, handler,
 # protocol parser, and engine dependencies are all compiled out together; this
 # is independent of `embedded-sparq`, which remains an internal LDP store backend.
 sparql-endpoint = [
-    "dep:async-lock",
     "dep:form_urlencoded",
     "dep:spargebra",
     "dep:sparq-core",

@@ -52,10 +52,10 @@
 //!   `NotEntailed` — e.g. `WebOnt-AnnotationProperty-002` (whose `ap` edge is an annotation, so
 //!   its conclusion `_:x owl:Thing` is an unanchored free-existential root) shifts from a
 //!   coincidental skolem pass to an honest abstention.
-//! - **M3 — reserved vocabulary treated as plain names.** OWL-Full-shaped axioms over
-//!   reserved IRIs (`rdfs:Class ≡ owl:Class`, `owl:imports` domain/range, `rdf:type`
-//!   domain) extract as ordinary names; the legacy dual-tagged expectation assumes the
-//!   reserved semantics.
+//! - **M3 — FIXED (#7691).** Axioms over reserved IRIs (`rdfs:Class ≡ owl:Class`,
+//!   `owl:imports` domain/range, `rdf:type` domain) were read as ordinary names, where the
+//!   legacy expectation assumes their RDF-Based meaning. Such a graph is not an OWL 2 DL
+//!   ontology (the export gives these cases the species FULL only), and now abstains.
 //! - **M4 — FIXED (sq-pbz04.4.12).** Orphan/cyclic `rdf:first`/`rdf:rest` cells (including
 //!   `rdf:nil rdf:rest _:b`, cyclic lists) and unconsumed anonymous class-expression
 //!   backbones now correctly refuse extraction (`MalformedList` /
@@ -315,7 +315,22 @@ mod gated {
     /// abstained (the top properties remain refused). No previously-answered row moved: the
     /// rewrite fires only where the unchanged public `extract` refuses, and the fail set is
     /// unchanged.
-    pub const DL_DIRECT_FLOOR: usize = 229;
+    ///
+    /// Re-pinned by #7682 (every abstention is asked of the OWL 2 DL hypertableau): +300
+    /// (229 → 529), composition 268 consistency + 96 inconsistency + 156 positive- + 9
+    /// negative-entailment. Nine of the rows had been graduated earlier by the backjumping of
+    /// #7515, whose rise was not pinned. The fail set is unchanged, row for row: M3, M5 and M6
+    /// are verdicts of the ALCH layers, which the hypertableau never overrides.
+    /// Re-pinned by #7172 (at-most joins): +1 consistency row that had exhausted the budget
+    /// (529 → 530).
+    /// UNCHANGED at 530 by #7691 (no verdict on graphs outside OWL 2 DL), composition-shifted
+    /// to 268 consistency + 96 inconsistency + 157 positive- + 9 negative-entailment.
+    /// `WebOnt-I5.2-010` and `WebOnt-I5.3-014` lose a consistency pass: they use `rdf:Bag`,
+    /// `rdf:_1` and `rdf:type` as entities and have the species FULL only, so the verdict was
+    /// right by luck. `WebOnt-Restriction-005-direct` (species DL) gains one consistency and one
+    /// positive-entailment pass, from the `rdfs:Class` typing beside `owl:Restriction` that
+    /// Table 5 of the RDF mapping drops. M3 leaves the fail set.
+    pub const DL_DIRECT_FLOOR: usize = 530;
 
     /// Abstained (fail-closed OutOfFragment / guard / deferred / budget) row totals,
     /// EXACT-pinned so the tri-state accounting is closed: profile lane, then the four
@@ -373,9 +388,15 @@ mod gated {
     /// is why the two deltas are exactly equal and opposite.
     /// Re-pinned by #4762: −2 (427 → 425) — the two bottom-property inconsistency rows
     /// graduated into [`DL_DIRECT_FLOOR`] (inconsistency abstained 96 → 94).
-    pub const DL_DIRECT_ABSTAINED: usize = 425;
+    /// Re-pinned by #7682: −300 (425 → 125), the rows graduated into [`DL_DIRECT_FLOOR`].
+    /// 62 consistency + 17 inconsistency + 39 positive- + 7 negative-entailment remain.
+    /// Re-pinned by #7172: −1 (125 → 124), a consistency row.
+    /// Re-pinned by #7691: +3 (124 → 127), the wrong verdicts of M3; the two rows lost and the
+    /// two gained in [`DL_DIRECT_FLOOR`] cancel out. 62 consistency + 17 inconsistency + 41
+    /// positive- + 7 negative-entailment remain.
+    pub const DL_DIRECT_ABSTAINED: usize = 127;
 
-    /// Audited, PINNED divergence rows (module docs — mechanisms M3/M5/M6): every row
+    /// Audited, PINNED divergence rows (module docs — mechanisms M5/M6): every row
     /// where a checker verdict contradicts the export expectation, keyed by the
     /// runner's row key. EXACT set equality is asserted: an UNPINNED new fail and a
     /// STALE entry that stops failing both turn the lane RED (the el-suite /
@@ -391,21 +412,9 @@ mod gated {
         // non-rollable conclusion bnode (e.g. WebOnt-AnnotationProperty-002's
         // free-existential root) abstains fail-closed, never a wrong verdict.
         //
-        // --- M3: reserved vocabulary treated as plain names ---
-        (
-            "owl2-dl/positive-entailment: WebOnt-Class-001",
-            "M3 — conclusion `rdfs:Class owl:equivalentClass owl:Class` is an \
-             OWL-Full-shaped reserved-vocabulary axiom",
-        ),
-        (
-            "owl2-dl/positive-entailment: WebOnt-imports-010",
-            "M3 — conclusion gives owl:imports a domain/range (reserved vocabulary)",
-        ),
-        (
-            "owl2-dl/positive-entailment: WebOnt-I5.3-014",
-            "M3 — premise gives rdf:type an rdfs:domain (reserved vocabulary); the \
-             expected subclass conclusion needs that OWL-Full reading",
-        ),
+        // M3 (reserved vocabulary treated as plain names) FIXED by #7691 — `WebOnt-Class-001`,
+        // `WebOnt-imports-010` and `WebOnt-I5.3-014` are not OWL 2 DL ontologies and ABSTAIN.
+        //
         // M4 (orphan/cyclic list and unconsumed backbone) FIXED by sq-pbz04.4.12 —
         // WebOnt-I5.5-003/-004/-006/-007 now correctly ABSTAIN (OutOfFragment refusal)
         // instead of producing wrong Consistent / Entailed verdicts.
@@ -537,7 +546,7 @@ mod gated {
     /// `report.violations` is EMPTY: whenever L1 extraction succeeds, `render_to_triples`'
     /// output MUST re-extract to an equal structural model — a violation is a REAL
     /// renderer/extractor fidelity bug and is NOT pinnable as an acceptable divergence
-    /// (unlike the M3/M5/M6 semantic-expectation divergences of the reasoning lanes).
+    /// (unlike the M5/M6 semantic-expectation divergences of the reasoning lanes).
     /// The counts are EXACT-pinned so the arm cannot silently go vacuous.
     #[test]
     fn dl_render_roundtrip_corpus() {

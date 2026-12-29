@@ -29,8 +29,8 @@ all-features = true
 # feature. It is NO LONGER unconsumed: `sparq-engine` depends on it unconditionally
 # (features numeric + join + compare) and `sparq-reason` depends on it (numeric, plus
 # rows/join behind its own features), so it IS compiled into the lean default / feature-OFF
-# wasm bundle. A change to code behind those features moves `wasm_bundle_bytes` and may need
-# a feature-off declaration (bench/feature-off-declarations/) like any engine change (#3806).
+# wasm bundle. A change to code behind those features moves `wasm_bundle_bytes` like any
+# engine change (#3806).
 
 [features]
 # DEFAULT-OFF by construction: the lean core/engine/wasm build must compile NONE of this
@@ -83,7 +83,7 @@ overhead = ["join", "numeric", "compare"]
 # `version` alongside `path`: cargo uses the path locally and the version on crates.io
 # (required to publish — crates.io strips `path`). sparq-core is the ONLY dependency: this
 # crate sits at the leaf, below the engine, so the reasoners can reach it without a cycle.
-sparq-core = { path = "../sparq-core", version = "0.1.8", default-features = false }
+sparq-core = { path = "../sparq-core", version = "0.1.10", default-features = false }
 # Inline small rows (avoid a heap allocation per solution row / join key). Same crate the
 # engine already uses for its `Row`/`Key` aliases, so the representation is byte-identical.
 smallvec.workspace = true
