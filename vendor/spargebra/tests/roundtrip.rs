@@ -149,6 +149,10 @@ mod tests {
         ] {
             query(text);
         }
+        // The parser names aggregates at random, so compare their order in the text.
+        let text = "SELECT ?k WHERE { ?x ?p ?o . } GROUP BY COUNT(?x) (SUM(?o) AS ?k)";
+        let printed = text.parse::<Query>().unwrap().to_string();
+        assert!(printed.ends_with(&text[24..]), "{printed}");
     }
 
     #[test]
@@ -569,7 +573,7 @@ mod tests {
         use spargebra::algebra::{Expression, GraphPattern as G};
         use spargebra::term::Variable;
         let x = Variable::new("x").unwrap();
-        let q = Query::Select {
+        let mut q = Query::Select {
             dataset: None,
             pattern: G::Project {
                 inner: Box::new(G::Extend {
@@ -592,6 +596,34 @@ mod tests {
             q.to_string().parse::<Query>().unwrap(),
             expected.parse::<Query>().unwrap()
         );
+        // A repeated key is one column of that subquery.
+        let Query::Select { pattern, .. } = &mut q else {
+            unreachable!()
+        };
+        let G::Project { inner, .. } = pattern else {
+            unreachable!()
+        };
+        let G::Extend { inner, .. } = inner.as_mut() else {
+            unreachable!()
+        };
+        let G::Group { variables, .. } = inner.as_mut() else {
+            unreachable!()
+        };
+        variables.push(Variable::new("key").unwrap());
+        let expected = expected.replace("BY ?key", "BY ?key ?key");
+        assert_eq!(
+            q.to_string().parse::<Query>().unwrap(),
+            expected.parse::<Query>().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_group_key_adds_no_nesting() {
+        let open = "GRAPH ?g { ".repeat(127);
+        let close = " }".repeat(127);
+        query(&format!(
+            "SELECT ?k {{ {open}?x ?p ?o{close} FILTER(?x) }} GROUP BY (?x AS ?k)"
+        ));
     }
 
     #[test]

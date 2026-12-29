@@ -3,7 +3,7 @@
 use crate::term::*;
 use oxrdf::LiteralRef;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::ptr;
 
@@ -1556,8 +1556,12 @@ impl<'a> fmt::Display for Sparql<'a, GraphPattern> {
                 for (a, v) in aggregates {
                     write!(f, " ({} AS {a})", Sparql(v, context))?;
                 }
+                let mut listed = BTreeSet::new();
                 for b in variables {
-                    write!(f, " {b}")?;
+                    // A key may repeat, a column may not.
+                    if listed.insert(b) {
+                        write!(f, " {b}")?;
+                    }
                 }
                 let body = Sparql(inner.as_ref(), self.1.cache.context(inner));
                 write!(f, " WHERE {{ {body} }}")?;
@@ -2101,6 +2105,14 @@ fn take_extensions<'a>(
     mut accepts: impl FnMut(&'a Variable, &'a Expression) -> bool,
 ) -> Vec<Option<&'a Expression>> {
     let mut expressions = vec![None; columns.len()];
+    if !matches!(child, GraphPattern::Extend { .. }) {
+        return expressions;
+    }
+    // An alias must be new where it is introduced. Repeated columns read it later.
+    let mut first = HashMap::with_capacity(columns.len());
+    for (i, column) in columns.iter().enumerate() {
+        first.entry(column).or_insert(i);
+    }
     let mut end = columns.len();
     while let GraphPattern::Extend {
         inner,
@@ -2108,8 +2120,7 @@ fn take_extensions<'a>(
         expression,
     } = *child
     {
-        // An alias must be new where it is introduced. Repeated columns read it later.
-        let Some(index) = columns.iter().position(|v| v == variable).filter(|&i| i < end) else {
+        let Some(index) = first.get(variable).copied().filter(|&i| i < end) else {
             break;
         };
         if !accepts(variable, expression) {
@@ -2282,9 +2293,7 @@ impl SparqlGraphRootPattern<'_> {
             write!(f, "{dataset}")?;
         }
         let keys = group.as_ref().map_or(&[][..], |g| g.variables);
-        let expressions = take_extensions(&mut child, keys, |_, expr| {
-            !matches!(expr, Expression::Variable(_))
-        });
+        let expressions = take_extensions(&mut child, keys, |_, _| true);
         write!(f, " WHERE {}", SparqlGroup(child, bindings))?;
         if !keys.is_empty() {
             f.write_str(" GROUP BY")?;
