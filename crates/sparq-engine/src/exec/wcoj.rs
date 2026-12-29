@@ -828,20 +828,13 @@ pub(super) fn hash_join_to(
             [(_, col)] => Some(*col),
             _ => None,
         };
-        let limits = budget::snapshot();
         let mut append = |blocks: &mut stream_pipeline::Blocks, row: &Row, mut hits: &[usize]| {
             while !hits.is_empty() {
                 let n = hits.len().min(blocks.room(rows.len())).min(1024);
                 let (part, rest) = hits.split_at(n);
                 sjoin::emit_matches(row, part, &build.rows, &keys.right_only, &mut rows);
-                if blocks.full(&mut rows) {
+                if blocks.full(&mut rows) || (!rest.is_empty() && budget::exhausted(0)) {
                     return true;
-                }
-                if !rest.is_empty() {
-                    if let Err(cause) = limits.worker_check(0) {
-                        budget::record_worker_failure(cause);
-                        return true;
-                    }
                 }
                 hits = rest;
             }
@@ -931,6 +924,7 @@ pub(super) fn hash_join_to(
     Bindings::unsorted(out_vars, rows)
 }
 
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 const PROBE_BATCH: usize = 256;
 
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
