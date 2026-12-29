@@ -6239,6 +6239,7 @@ dependencies = [
  "sparq-core",
  "sparq-engine",
  "sparq-reason",
+ "sparq-secprop-vocab",
  "sparq-shacl",
  "sparq-spargebra",
  "ureq",

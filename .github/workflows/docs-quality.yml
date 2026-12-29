@@ -252,6 +252,11 @@ jobs:
           # needs: tools crates/sparq-kb/**
           python3 scripts/tests/test_yamlld_compile.py
 
+          # needs: tools Cargo.toml crates/sparq-kb/** crates/*/Cargo.toml crates/*/README.md
+          # needs: crates/sparq-conformance/src/scoreboard.rs vendor/*/Cargo.toml
+          # needs: bench/conformance-scoreboard.generated.json research/**/*.md skills/**/SKILL.md
+          python3 scripts/tests/test_ingest_pkg.py
+
           # needs: tools inference-conformance-report.md
           python3 scripts/check-inference-report-drift.py --self-test
 

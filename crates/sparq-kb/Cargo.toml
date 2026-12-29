@@ -101,6 +101,11 @@ percent-encoding = { workspace = true, optional = true }
 # entry; default build stays socket-free. sq-tzars.1
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"], optional = true }
 
+[dev-dependencies]
+# The published `secx:` vocabulary (Turtle, no code). A test compares the assurance levels in
+# the shapes and in the YAML-LD compiler with it.
+sparq-secprop-vocab = { path = "../sparq-secprop-vocab" }
+
 # The `pkg-query` helper binary (sq-2m6zm.3): one command to introspect → ground →
 # ask over the ingested PKG. It needs the `query` module (engine), so it is only
 # built when the default-OFF `query` feature is on — `required-features` keeps the

@@ -310,3 +310,28 @@ fn ruleset_concatenates_the_parts() {
     assert!(rs.contains("secx:overDimension"), "leftOperand→dimension map present");
     assert!(rs.contains("secx:violates ?c"), "assumption rules present");
 }
+
+/// The fact base repeats the order of the assurance axis. It must be the order that the
+/// published vocabulary gives in `secx:AssuranceAxis` (issue #3260).
+#[test]
+fn assurance_order_agrees_with_the_published_axis() {
+    let list = sparq_secprop_vocab::SECPROP_EXT_TTL
+        .split_once("secx:AssuranceAxis a skos:OrderedCollection")
+        .and_then(|(_, rest)| rest.split_once("skos:memberList ("))
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(list, _)| list.split_whitespace().collect::<Vec<_>>())
+        .expect("the vocabulary lists the assurance axis");
+    assert_eq!(list.len(), 3, "the axis has three levels: {list:?}");
+    let facts: Vec<Vec<&str>> = LEVEL_ORDERS
+        .lines()
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    for pair in list.windows(2) {
+        assert!(
+            facts.contains(&vec![pair[0], "secx:strongerThan", pair[1], "."]),
+            "LEVEL_ORDERS must say that {} is stronger than {}",
+            pair[0],
+            pair[1],
+        );
+    }
+}
