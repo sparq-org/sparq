@@ -58,6 +58,7 @@ _EXEC_PATH_CHILDREN = (
     "crates/sparq-engine/src/exists_domain.rs",
     "crates/sparq-engine/src/numeric_capacity.rs",
     "crates/sparq-engine/src/nullable_path_tests.rs",
+    "crates/sparq-engine/src/stream_pipeline.rs",
 )
 _LIB_RS = "crates/sparq-engine/src/lib.rs"
 _CHUNK_RS = "crates/sparq-engine/src/chunk.rs"
