@@ -68,7 +68,11 @@ EVERYTHING = sorted({*NEXTEST_TODAY, *DEDICATED, "sparq-conformance"})
 #: Members with no doctestable library: `cargo test -p <them> --doc` exits non-zero with
 #: "no library targets found in package", so they are never on the `--doc` command line.
 #: test_ci_fast_scope.py derives this from the crate tree, so it cannot drift.
-NO_DOCTESTS = {"sparq-bench", "sparq-cli", "sparq-py"}
+NO_DOCTESTS = {
+    "sparq-bench",
+    "sparq-cli",
+    "sparq-py",
+}
 #: The LWS server is linted and tested WITH its opt-in SAML suite: the released binary has
 #: it, it only adds code, and one build then runs every test of the crate, a new SAML test
 #: included. Every command line that names the crate takes the feature, or it would build
@@ -82,6 +86,9 @@ GUARD_SUITES = ("scripts.tests.test_ci_fast_scope", "scripts.tests.test_path_own
                 "scripts.tests.test_ci_exact_evaluator_paths",
                 "scripts.tests.test_ci_new_failure")
 _GUARD_INPUTS = ("scripts/", ".github/workflows/", ".github/actions/")
+#: A crate joins the workspace by its directory alone. Its manifest runs the guards, so a
+#: new sensitive crate that is missing from `_FULL_TIER` turns this check red.
+_CRATE_MANIFEST = re.compile(r"crates/[^/]+/Cargo\.toml")
 #: What the unsafe register and its count ratchet are derived from. Checked from the
 #: diff this selector already has, rather than from a second path filter reading a capped
 #: file list out of the API.
@@ -157,6 +164,7 @@ _FULL_TIER: list[tuple[str, str]] = [
     ("crates/sparq-e2ee-sync/**", "the encrypted sync client: keys, stored bytes and its broker link"),
     ("crates/sparq-crdt/**", "the replication journal and the decoder of peers' envelopes"),
     ("crates/sparq-policy/**", "the policy engine"),
+    ("crates/sparq-policy-wasm/**", "the policy engine as a browser module"),
     ("crates/sparq-trust/**", "the trust graph that admits principals"),
     ("crates/sparq-wac-oracle/**", "the Web Access Control decision oracle"),
     ("crates/sparq-control-name/**",
@@ -497,6 +505,8 @@ def plan(root: Path = ROOT, base: str | None = None) -> Plan:
                 return everything(f"{path}: {why}", paths, root, base_rev)
         ownership = ci_select.load_ownership_map(str(root / "ci/path-ownership.toml"))
         members = _members(root)
+        if not members:
+            raise ci_select.SelectorError("no readable workspace members under crates/")
         changed = _changed_crates(paths, members, ownership)
         if "Cargo.lock" in paths:
             moved, same_externals = _lock_changes(root, base_rev)
@@ -561,6 +571,8 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
     # runs). Every workspace member does build on a plain Linux runner with its default
     # features — that is what ci.yml's `clippy --workspace --all-targets` is.
     clippy = sorted((set(p.affected) & NEXTEST_TODAY) | set(p.changed)) if p.rust else []
+    if p.tier == "full" and "sparq-zkrdf" in p.affected:
+        clippy = sorted({*clippy, "sparq-zkrdf"})  # its tests stay off below: at least compile it
     # nextest: the closure within today's set on `full`, the changed crates on `quick`.
     # The crates with a command line of their own are left off both.
     tested = set(p.changed) - DEDICATED
@@ -574,10 +586,12 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
     else:
         expression = _filterset(packages)  # profile.quick's default-filter drops the list
     merkle = "sparq-merkle-suite" in scope
-    zkrdf = "sparq-zkrdf" in scope
-    # Dependency changes reach the full proof suites after the merge. A fallback
-    # uses the whole set, which also accounts for a removed or renamed crate.
-    zk_exact = "sparq-zk-exact" in (p.affected if p.fallback else p.changed)
+    # Both build the store or the curves on their own, with features no other step uses. A
+    # change to a dependency reaches them after the merge (ci-main.yml, zk-exact-engine.yml).
+    # A fallback uses the whole set, which also accounts for a removed or renamed crate.
+    alone = p.affected if p.fallback else p.changed
+    zkrdf = "sparq-zkrdf" in alone
+    zk_exact = "sparq-zk-exact" in alone
     # The W3C ratchet keys on the REVERSE CLOSURE in both tiers, exactly as this check
     # does today, so an engine change still runs it in the quick tier.
     conformance = "sparq-conformance" in set(p.affected)
@@ -612,7 +626,8 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
         "conformance": str(conformance).lower(),
         # The unsafe register's own inputs, from this diff rather than a second filter.
         "unsafe_register": str(p.touches(_UNSAFE_INPUTS)).lower(),
-        "guards": str(p.tier == "full" or p.touches(_GUARD_INPUTS)).lower(),
+        "guards": str(p.tier == "full" or p.touches(_GUARD_INPUTS)
+                      or any(map(_CRATE_MANIFEST.fullmatch, p.paths))).lower(),
         # The input audit shells out to `cargo metadata`, which with a pinned
         # rust-toolchain.toml is itself a toolchain install — exactly what a diff with no
         # Rust effect may not pay for. It keys on `rust` alone, which costs nothing: the

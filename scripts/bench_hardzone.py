@@ -102,6 +102,15 @@
 #     which is exactly why the exemption still emits a ::warning and the full per-metric table
 #     into GITHUB_STEP_SUMMARY instead of passing quietly. The exemption never covers fail-closed
 #     numeric errors or the disappeared-metrics breakage check.
+#   * SAME-RUNNER CHECK: after a valid retry still fails, --baseline-cmd measures the last
+#     published commit and this build back to back. Only a small direction-adjusted gap
+#     can excuse a timing breach. The original reading still goes to Store and soft triage.
+#     To stop successive small gaps excusing cumulative drift, charge the gap against the
+#     worse of the last point and the recent median, relative to the best sustained median
+#     in retained history. A result already in the watch band on that basis stays fatal.
+#     This can miss a small slowdown during contention. Unlike perf-gate.py's committed
+#     byte floors, the anchor expires with the series. Slow changes that never trip the
+#     existing hard band are outside this check. Consecutive slow runners can still fail.
 #   * TRANSPARENCY: every metric >= WATCH_RATIO (1.75x) median is printed as a table either way,
 #     to stdout and (when anything is notable) to GITHUB_STEP_SUMMARY — load-bearing because this
 #     gate runs BEFORE the Store step: on a hard-zone failure nothing is published and Store's
@@ -130,6 +139,7 @@ import json
 import math
 import os
 import re
+import shlex
 import statistics
 import subprocess
 import sys
@@ -153,6 +163,8 @@ DISAPPEAR_FAIL_FRACTION = 0.30  # > 30% of gateable metrics missing from results
 # regression, and each extra attempt costs another full suite run for a strictly smaller marginal
 # gain. It is only ever paid on a run that is ALREADY about to fail.
 DEFAULT_REMEASURE_K = 1
+# Allow less than a tenth of the hard band's headroom for jitter between adjacent runs.
+BASELINE_LIMIT = 1.10
 
 # NOISE FLOOR — UNIT-AWARE ALLOW-LIST of (unit, floor) pairs. A metric is floor-exempt
 # (watch-only, never a hard fail alone, excluded from the uniform-shift computations) ONLY if
@@ -421,16 +433,26 @@ def best_reading(values: list[float], larger_better: bool) -> float:
     return max(values) if larger_better else min(values)
 
 
-def _rows_by_name(rows: list[dict]) -> dict[str, float]:
-    """{name: value} for the finite, non-negative numeric rows of a bench-results.json payload."""
-    out: dict[str, float] = {}
-    for row in rows or []:
-        if not isinstance(row, dict):
-            continue
-        name, val = row.get("name"), row.get("value")
-        if isinstance(name, str) and _is_num(val) and float(val) >= 0:
-            out[name] = float(val)
-    return out
+def _trail_row(r: tuple, units: dict, note: str) -> dict:
+    """Soft triage needs the original comparison even when a later reading clears it."""
+    return {"name": r[0], "current": r[1], "previous": r[2],
+            "ratio_pct": round(r[4] * 100.0, 1), "unit": units.get(r[0], ""), "note": note}
+
+
+def _timing_reading(rows: list, side: str, name: str, unit: str) -> float:
+    if not isinstance(rows, list):
+        raise ValueError(f"missing or invalid {side} results")
+    hits = [r for r in rows if isinstance(r, dict) and r.get("name") == name]
+    if not hits:
+        raise ValueError(f"metric missing from {side} results")
+    if len(hits) != 1:
+        raise ValueError(f"duplicate metric in {side} results")
+    if hits[0].get("unit") != unit:
+        raise ValueError(f"unit mismatch in {side} results")
+    value = hits[0].get("value")
+    if not _is_num(value) or value <= 0:
+        raise ValueError(f"invalid {side} reading (expected a positive finite number)")
+    return float(value)
 
 
 def apply_remeasurement(report: dict, remeasure_fn, k: int = 1) -> None:
@@ -527,10 +549,13 @@ def apply_remeasurement(report: dict, remeasure_fn, k: int = 1) -> None:
             log(f"re-measurement attempt failed ({e!r}) — no row is relieved by it")
             continue
         attempts += 1
-        by_name = _rows_by_name(fresh)
         for name in wanted:
-            if name in by_name:
-                readings[name].append(by_name[name])
+            try:
+                value = _timing_reading(fresh, "re-measurement", name, report["units"][name])
+            except ValueError as exc:
+                log(f"{name}: {exc}")
+                continue
+            readings[name].append(value)
     report["remeasure_attempts"] = attempts
     report["remeasure_readings"] = readings
     still_hard, relieved = [], []
@@ -565,13 +590,11 @@ def apply_remeasurement(report: dict, remeasure_fn, k: int = 1) -> None:
     report["hard"] = still_hard
     report["remeasure_relieved"] = relieved
     for r, best, new_ratio, n_re in relieved:
-        report["floor_exempt_hard"].append({
-            "name": r[0], "current": r[1], "previous": r[2],
-            "ratio_pct": round(r[4] * 100.0, 1), "unit": report.get("units", {}).get(r[0], ""),
-            "note": (f"NOT REPRODUCED — re-measured {n_re}x after the suite; best reading "
-                     f"{best:.6g} is {new_ratio:.2f}x median (< {HARD_RATIO:g}x). Watch-only for "
-                     f"the gate; the ORIGINAL {r[4]:.2f}x reading is what the trend publishes."),
-        })
+        report["floor_exempt_hard"].append(_trail_row(
+            r, report["units"],
+            f"NOT REPRODUCED — re-measured {n_re}x after the suite; best reading "
+            f"{best:.6g} is {new_ratio:.2f}x median (< {HARD_RATIO:g}x). Watch-only for "
+            f"the gate; the ORIGINAL {r[4]:.2f}x reading is what the trend publishes."))
 
 
 def remeasure_via_shell(cmd: str, out_path: str):
@@ -603,6 +626,99 @@ def remeasure_via_shell(cmd: str, out_path: str):
         return payload if isinstance(payload, list) else []
 
     return _fn
+
+
+def baseline_via_command(cmd: str):
+    """The command takes a commit and metric names and returns both result lists on stdout."""
+    def measure(commit: str, names: list[str]) -> dict:
+        # Pass data as arguments. A fresh pipe cannot contain a previous run's results.
+        proc = subprocess.run([*shlex.split(cmd), commit, *names], stdout=subprocess.PIPE,
+                              text=True, check=False)
+        if proc.returncode:
+            reason = proc.stdout.strip().splitlines()
+            detail = reason[-1][:200] if reason else "no results"
+            raise ValueError(f"baseline command failed (exit {proc.returncode}): {detail}")
+        try:
+            return json.loads(proc.stdout)
+        except ValueError as exc:
+            raise ValueError("baseline command returned invalid JSON") from exc
+    return measure
+
+
+def _history_drift(values: list, median: float, larger: bool) -> float:
+    """A single lucky sample must not set the floor or conceal a sustained rise."""
+    if any(not _is_num(v) or v < 0 for v in values):
+        raise ValueError("invalid retained history")
+    width = min(HISTORY_WINDOW, len(values))
+    medians = [statistics.median(values[i:i + width]) for i in range(len(values) - width + 1)]
+    anchor = best_reading(medians, larger)
+    recent = min(values[-1], median) if larger else max(values[-1], median)
+    if not _is_num(anchor) or anchor <= 0 or recent <= 0:
+        raise ValueError("no positive historical reference for cumulative drift")
+    return anchor / recent if larger else recent / anchor
+
+
+def apply_baseline(report: dict, series: list[dict], baseline_fn) -> None:
+    """Only positive evidence can remove a reproduced timing breach from the hard set."""
+    if baseline_fn is None or not report["hard"] or report["uniform_shift"]:
+        return
+    failures = report["baseline_failures"] = {}
+    relieved = report["baseline_relieved"] = {}
+    wanted = {}
+    for row in report["hard"]:
+        name, current, median, _, _, deterministic, larger, *_ = row
+        unit = report["units"][name]
+        if deterministic:
+            failures[name] = "deterministic measurement"
+        elif median <= 0 or current <= 0:
+            failures[name] = "zero median or current reading"
+        elif not (larger or unit in {"us", "s", "ns/byte"}
+                  or (unit == "ratio" and name == "hdt_vs_ntgz_load_s")):
+            failures[name] = "not a recognised timing measurement"
+        elif len(report.get("remeasure_readings", {}).get(name, [])) < 2:
+            failures[name] = "missing or invalid re-measurement"
+        else:
+            wanted[name] = row
+    if not wanted:
+        return
+
+    latest = sorted(series, key=lambda entry: entry.get("date", 0))[-1]
+    commit = latest.get("commit")
+    sha = commit.get("id") if isinstance(commit, dict) else None
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        failures.update(dict.fromkeys(wanted, "missing or invalid last published commit id"))
+        return
+    try:
+        pair = baseline_fn(sha, list(wanted))
+        if not isinstance(pair, dict):
+            raise ValueError("invalid baseline comparison (expected a JSON object)")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:  # sticky-failure-allow: the rows stay in report["hard"], which fails the run
+        failures.update(dict.fromkeys(wanted, str(exc)))
+        return
+
+    history = history_values(series, window=len(series))
+    for name, row in wanted.items():
+        unit, larger = report["units"][name], row[6]
+        try:
+            base = _timing_reading(pair.get("baseline"), "baseline", name, unit)
+            fresh = _timing_reading(pair.get("current"), "current", name, unit)
+            drift = _history_drift(history[name], row[2], larger)
+        except ValueError as exc:
+            failures[name] = str(exc)
+            continue
+        # A lucky third reading cannot erase the two breaches that triggered this run.
+        readings = report["remeasure_readings"][name] + [fresh]
+        ratio = base / min(readings) if larger else max(readings) / base
+        detail = (f"same runner at {sha[:12]}, current {fresh:.6g} vs baseline {base:.6g}, "
+                  f"worst ratio {ratio:.3f}x")
+        if ratio >= BASELINE_LIMIT:
+            failures[name] = f"{detail} (need < {BASELINE_LIMIT:g}x)"
+        elif drift * max(1.0, ratio) >= WATCH_RATIO:
+            failures[name] = f"{detail}, cumulative drift reaches the {WATCH_RATIO:g}x watch band"
+        else:
+            relieved[name] = detail
+            report["floor_exempt_hard"].append(_trail_row(row, report["units"], detail))
+    report["hard"] = [r for r in report["hard"] if r[0] not in relieved]
 
 
 def evaluate(current: list[dict], hist: dict[str, list]) -> tuple[int, dict]:
@@ -773,19 +889,15 @@ def evaluate(current: list[dict], hist: dict[str, list]) -> tuple[int, dict]:
     # alone) and need exactly the same durable record. bench-triage.py consumes `floor_exempt_hard`
     # positionally and only reads {name,current,previous,ratio_pct,unit,note}, so widening the
     # producer needs no change there — the `note` carries which exemption applied.
-    def _trail_row(r: tuple, note: str) -> dict:
-        return {"name": r[0], "current": r[1], "previous": r[2],
-                "ratio_pct": round(r[4] * 100.0, 1), "unit": units.get(r[0], ""), "note": note}
-
     floor_exempt_hard = [
-        _trail_row(r, f"floor-exempt hard-band (>= {HARD_RATIO:g}x median-of-history; "
-                      f"watch-only for the gate)")
+        _trail_row(r, units, f"floor-exempt hard-band (>= {HARD_RATIO:g}x median-of-history; "
+                             f"watch-only for the gate)")
         for r in floor_exempt_rows if r[4] >= HARD_RATIO
     ] + [
-        _trail_row(r, f"resolution-exempt hard-band (>= {HARD_RATIO:g}x median-of-history on the "
-                      f"point estimate, but the metric's measurement quantum of "
-                      f"{quanta.get(r[0], 0.0):g} {units.get(r[0], '')} cannot prove it; "
-                      f"watch-only for the gate)")
+        _trail_row(r, units, f"resolution-exempt hard-band (>= {HARD_RATIO:g}x median-of-history "
+                             f"on the point estimate, but the metric's measurement quantum of "
+                             f"{quanta.get(r[0], 0.0):g} {units.get(r[0], '')} cannot prove it; "
+                             f"watch-only for the gate)")
         for r in resolution_exempt_rows
     ]
 
@@ -871,20 +983,23 @@ def _gating_label(floor: bool, res: bool) -> str:
     return "hard-zone"
 
 
-def _table_lines(entries: list[tuple], markdown: bool) -> list[str]:
+def _table_lines(entries: list[tuple], markdown: bool, paired: dict) -> list[str]:
     """Render [(name, cur, med, n, ratio, det, larger_better, floor, resolution)] rows."""
     out = []
     if markdown:
         out.append("| metric | current | median (n) | ratio | direction | gating |")
         out.append("|---|---:|---:|---:|---|---|")
         for name, cur, med, n, ratio, _det, lb, floor, res in sorted(entries, key=lambda t: -t[4]):
+            label = "same runner — watch only" if name in paired else _gating_label(floor, res)
             out.append(f"| `{name}` | {cur:.6g} | {med:.6g} (n={n}) | {ratio:.2f}x |"
                        f" {'larger-is-better' if lb else 'smaller-is-better'} |"
-                       f" {_gating_label(floor, res)} |")
+                       f" {label} |")
     else:
         out.append(f"  {'metric':<60} {'current':>14} {'median(n)':>18} {'ratio':>7}")
         for name, cur, med, n, ratio, _det, lb, floor, res in sorted(entries, key=lambda t: -t[4]):
             suffix = "  [larger-is-better]" if lb else ""
+            if name in paired:
+                suffix += "  [same runner — watch only]"
             if floor:
                 suffix += "  [under noise floor — watch only]"
             if res:
@@ -898,14 +1013,21 @@ def render_report(report: dict, markdown: bool) -> list[str]:
     h2 = "## " if markdown else ""
     lines: list[str] = [f"{h2}bench hard zone — median-of-history gate"]
     relieved = report.get("remeasure_relieved") or []
+    paired = report.get("baseline_relieved", {})
     # Report the hard band as MEASURED (confirmed + relieved), never only the confirmed count:
     # after the confirmation pass `report["hard"]` holds the reproduced rows alone, so quoting it
     # as "N gated >= HARD_RATIOx" would silently under-report what this run actually measured.
+    measured = len(report["hard"]) + len(relieved) + len(paired)
+    counts = []
+    if relieved:
+        counts.append(f"{len(relieved)} of them NOT REPRODUCED on re-measurement")
+    if paired:
+        counts.append(f"{len(paired)} cleared by baseline")
+    if counts:
+        counts.append(f"{len(report['hard'])} confirmed")
     lines.append(f"{report['compared']} metrics compared; {len(report['watch'])} >= "
-                 f"{WATCH_RATIO}x median; {len(report['hard']) + len(relieved)} gated >= "
-                 f"{HARD_RATIO}x median"
-                 + (f" ({len(relieved)} of them NOT REPRODUCED on re-measurement, "
-                    f"{len(report['hard'])} confirmed)." if relieved else "."))
+                 f"{WATCH_RATIO}x median; {measured} gated >= {HARD_RATIO}x median"
+                 + (f" ({', '.join(counts)})." if counts else "."))
     if relieved:
         lines.append("")
         lines.append("**Re-measured — breach did NOT reproduce (watch-only):**" if markdown
@@ -923,12 +1045,18 @@ def render_report(report: dict, markdown: bool) -> list[str]:
                      f"decides whether the row may RED the run; see apply_remeasurement)")
     if report.get("remeasure_skipped"):
         lines.append(f"  re-measurement skipped: {report['remeasure_skipped']}")
+    if paired or report.get("baseline_failures"):
+        lines.append("")
+        lines.extend(f"- Warning — `{name}` is watch-only, {detail}."
+                     for name, detail in paired.items())
+        lines.extend(f"- Baseline did not clear `{name}` — {reason}."
+                     for name, reason in report["baseline_failures"].items())
     if report["watch"]:
         lines.append("")
         lines.append(f"**Watch band (>= {WATCH_RATIO}x median):**" if markdown
                      else f"metrics >= {WATCH_RATIO}x their median of the last up-to-"
                           f"{HISTORY_WINDOW} published values:")
-        lines.extend(_table_lines(report["watch"], markdown))
+        lines.extend(_table_lines(report["watch"], markdown, paired))
     if report["floor_exempt"]:
         floor_watch = sum(1 for r in report["floor_exempt"] if r[4] >= WATCH_RATIO)
         lines.append(f"{len(report['floor_exempt'])} noisy metric(s) under their unit's noise "
@@ -1071,13 +1199,18 @@ def emit_report(report: dict) -> None:
               f"The ORIGINAL reading is still what the trend publishes, it stays in the watch "
               f"table, and it is routed via the --report-out JSON into the soft-triage deduped "
               f"bench-flake issue — the durable trail that survives the median rebasing.")
+    for name, detail in report.get("baseline_relieved", {}).items():
+        print(f"::warning title=bench hard zone — same-runner comparison::{name}: {detail}. "
+              "Watch only. The original reading remains in the trend and triage report.")
     if report["hard"] and not report["uniform_shift"]:
         for name, cur, med, n, ratio, _det, lb, _floor, _res in report["hard"]:
             direction = "median/current (larger-is-better)" if lb else "current/median"
+            reason = report.get("baseline_failures", {}).get(name)
             print(f"::error title=bench hard zone::{name} is {ratio:.2f}x its "
                   f"median-of-{n} history ({direction}: {cur:.6g} vs median {med:.6g}) — "
                   f"at/above the {HARD_RATIO}x hard threshold, and the uniform-shift exemption "
-                  f"does not apply. Treating as a real regression.")
+                  "does not apply. " + (f"Baseline did not clear it: {reason}."
+                                       if reason else "Treating as a real regression."))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1104,12 +1237,16 @@ def build_parser() -> argparse.ArgumentParser:
                     help=f"how many independent re-measurements to attempt "
                          f"(default {DEFAULT_REMEASURE_K}); readings are combined "
                          f"least-regressed-wins, direction-aware")
+    ap.add_argument("--baseline-cmd",
+                    help="on a reproduced timing failure, append the last published commit "
+                         "and metric names to this command (no shell). Expect a JSON object "
+                         "with baseline and current benchmark result arrays on stdout.")
     return ap
 
 
 def run_gate(results_path: str, prev_data_path: str, suite: str,
              report_out: str | None = None, remeasure_fn=None,
-             remeasure_k: int = DEFAULT_REMEASURE_K) -> int:
+             remeasure_k: int = DEFAULT_REMEASURE_K, baseline_fn=None) -> int:
     rp = Path(results_path)
     if not rp.exists():
         print(f"::error title=bench hard zone::results file {results_path} is absent — the "
@@ -1160,6 +1297,7 @@ def run_gate(results_path: str, prev_data_path: str, suite: str,
     # code all describe the SAME, final decision — a relieved row must never be ::error::'d.
     if code != 0:
         apply_remeasurement(report, remeasure_fn, remeasure_k)
+        apply_baseline(report, series, baseline_fn)
         code = gate_exit_code(report)
     emit_report(report)
     if report_out:
@@ -1173,7 +1311,7 @@ def run_gate(results_path: str, prev_data_path: str, suite: str,
              "resolution_quanta": RESOLUTION_QUANTA,
              "floor_exempt_hard": report["floor_exempt_hard"]},
             indent=2) + "\n", encoding="utf-8")
-        log(f"report JSON ({len(report['floor_exempt_hard'])} floor-exempt hard-band row(s)) "
+        log(f"report JSON ({len(report['floor_exempt_hard'])} watch-only hard-band row(s)) "
             f"written to {report_out}")
     if code == 0 and not report["hard"] and not report["uniform_shift"]:
         log(f"hard zone clean: {report['compared']} metrics compared against their "
@@ -1209,6 +1347,203 @@ def _quiet(fn, *a, **kw):
     with contextlib.redirect_stdout(buf):
         res = fn(*a, **kw)
     return res, buf.getvalue()
+
+
+def _test_baseline(check) -> None:
+    sha = "13ac" * 10
+
+    def compare(value=216, retry=214, base=210, fresh=212, *, name="q_us", unit="us",
+                history=None, commit=sha, change=None):
+        series = _series([[(name, v)] for v in (history or [100] * 5)])
+        series[0]["commit"] = {"id": "e" * 40}
+        if commit is not None:
+            series[-1]["commit"] = {"id": commit}
+        _, report = evaluate(_cur([(name, value)], unit), history_values(series))
+        apply_remeasurement(report, lambda: _cur([(name, retry)], unit))
+        pair = {"baseline": _cur([(name, base)], unit), "current": _cur([(name, fresh)], unit)}
+        if change:
+            change(pair)
+        calls = []
+
+        def measure(revision, metrics):
+            calls.append((revision, metrics))
+            return pair
+
+        apply_baseline(report, series, measure)
+        return (gate_exit_code(report), calls, report.get("baseline_failures", {}).get(name, ""),
+                report["floor_exempt_hard"])
+
+    code, calls, _, trail = compare()
+    check(code == 0 and calls == [(sha, ["q_us"])] and len(trail) == 1
+          and trail[0]["current"] == 216 and trail[0]["previous"] == 100
+          and trail[0]["ratio_pct"] == 216 and sha[:12] in trail[0]["note"],
+          "baseline: matching slow builds relieve a timing breach with its original evidence")
+    for args, label in [
+        ({"base": 100}, "confirmed regression"),
+        ({"value": 220, "base": 200}, "exact 1.10 boundary on original"),
+        ({"retry": 220, "base": 200}, "slow retry"),
+        ({"fresh": 220, "base": 200}, "slow paired current"),
+    ]:
+        code, calls, reason, trail = compare(**args)
+        check(code == 1 and calls and "need < 1.1x" in reason and not trail,
+              f"baseline: {label} stays fatal")
+    check(compare(value=219, base=200)[0] == 0, "baseline: just below the bound can pass")
+    for bad in (None, "HEAD", "f" * 39, "0" * 40 + ";", ["a" * 40]):
+        code, calls, reason, _ = compare(commit=bad)
+        check(code == 1 and not calls and "last published commit id" in reason,
+              f"baseline: missing or invalid commit {bad!r} never falls back to an older point")
+    for args, label in [
+        ({"unit": "bytes"}, "deterministic measurement"),
+        ({"unit": "milli"}, "not a recognised timing"),
+        ({"unit": "s", "history": [0] * 5}, "zero median"),
+        ({"retry": None}, "invalid re-measurement"),
+        ({"retry": 0}, "invalid re-measurement"),
+    ]:
+        code, calls, reason, trail = compare(**args)
+        check(code == 1 and not calls and label in reason and not trail,
+              f"baseline: {label} cannot be cleared")
+    code, calls, _, trail = compare(value=float("nan"))
+    check(code == 1 and not calls and not trail, "baseline: invalid original remains fatal")
+    code, calls, _, trail = compare(retry=130)
+    check(code == 0 and not calls and "NOT REPRODUCED" in trail[0]["note"],
+          "baseline: a successful first retry avoids the baseline build")
+
+    for side in ("baseline", "current"):
+        for bad in (0, -3, True, None, "212", float("nan"), float("inf"), 10**400):
+            code, _, reason, trail = compare(change=lambda p: p[side][0].update(value=bad))
+            check(code == 1 and not trail and f"invalid {side} reading" in reason,
+                  f"baseline: {side} rejects {str(bad)[:8]}")
+        for change, why in [
+            (lambda p: p.pop(side), f"invalid {side} results"),
+            (lambda p: p[side][0].update(name="other"), f"missing from {side}"),
+            (lambda p: p[side].extend(p[side]), f"duplicate metric in {side}"),
+            (lambda p: p[side][0].update(unit="s"), f"unit mismatch in {side}"),
+        ]:
+            code, _, reason, trail = compare(change=change)
+            check(code == 1 and not trail and why in reason, f"baseline: {why}")
+
+    throughput = dict(name="rsp_x_triples_per_s", unit="triples_per_s", value=40, retry=42,
+                      fresh=41)
+    check(compare(**throughput, base=35)[0] == 0 and compare(**throughput, base=44)[0] == 1,
+          "baseline: larger throughput helps, a collapse against the baseline fails")
+    creeping = [100] * 5 + [106, 114, 124, 135, 148, 160, 167]
+    code, _, reason, _ = compare(value=320, retry=320, fresh=320, base=300, history=creeping)
+    check(code == 1 and "cumulative drift" in reason,
+          "baseline: small steps plus the paired gap cannot evade the retained median")
+    code, _, reason, _ = compare(value=224, retry=223, fresh=222, base=230,
+                                 history=[100] * 5 + [216])
+    check(code == 1 and "cumulative drift" in reason,
+          "baseline: yesterday's relieved breach cannot excuse another breach today")
+    for past, reason in [
+        ([None] + [100] * 5, "invalid retained history"),
+        ([0] * 5 + [100] * 5, "no positive historical reference"),
+    ]:
+        code, _, why, trail = compare(history=past)
+        check(code == 1 and reason in why and not trail, f"baseline: {reason} blocks relief")
+    check(compare(history=[1] + [100] * 6)[0] == 0,
+          "baseline: a lone low history point cannot set the drift reference")
+    check("cumulative drift" in compare(**throughput, base=40,
+          history=[200] * 5 + [100] * 5)[2],
+          "baseline: the fastest sustained throughput anchors cumulative drift")
+
+    # Only one of two reproduced breaches has a usable comparison.
+    series = _series([[(n, 100) for n in "abcdefgh"]] * 5)
+    series[-1]["commit"] = {"id": sha}
+    current = _cur([("a", 210), ("b", 211), ("c", 100), ("d", 100), ("e", 100), ("f", 100)])
+    _, report = evaluate(current, history_values(series))
+    apply_remeasurement(report, lambda: current)
+    apply_baseline(report, series, lambda *_: {"current": current, "baseline": current[:1]})
+    check(gate_exit_code(report) == 1 and [r[0] for r in report["hard"]] == ["b"]
+          and [r["name"] for r in report["floor_exempt_hard"]] == ["a"]
+          and "metric missing" in report["baseline_failures"]["b"],
+          "baseline: one relieved row cannot clear a missing sibling")
+    for rows, label in [(current + _cur([("bad", -1)]), "invalid reading"),
+                        (current[:-1], "suite breakage")]:
+        _, report = evaluate(rows, history_values(series))
+        apply_remeasurement(report, lambda: rows)
+        apply_baseline(report, series, lambda *_: {"current": rows, "baseline": rows})
+        check(gate_exit_code(report) == 1 and not report["hard"],
+              f"baseline: relieving every timing row preserves {label}")
+
+
+def _test_baseline_cli(check) -> None:
+    """Exercise the real argument parser, both commands, annotations and report handoff."""
+    with tempfile.TemporaryDirectory(prefix="bench-hardzone-cli-") as td:
+        root = Path(td)
+        name = "lubm_q04_count_us"
+        siblings = [("lubm_q01_count_us", 100), ("lubm_q14_count_us", 10), ("op_a_us", 100),
+                    ("op_b_us", 100), ("op_c_us", 100)]
+        series = _series([[(name, 100), *siblings]] * 5)
+        series[-1]["commit"] = {"id": "ab" * 20}
+        series[0]["commit"] = {"id": "cd" * 20}
+        entries = {"decoy": [series[0]], "sparq engine": series[::-1]}
+        (root / "prev.js").write_text("window.BENCHMARK_DATA = " + json.dumps({"entries": entries}))
+        current = _cur([(name, 216), ("lubm_q01_count_us", 165), ("lubm_q14_count_us", 21),
+                        *siblings[2:]])
+        original = json.dumps(current)
+        (root / "run.json").write_text(original)
+        (root / "retry.json").write_text(json.dumps(_cur([(name, 213)])))
+        (root / "pair.json").write_text(json.dumps(
+            {"baseline": _cur([(name, 211)]), "current": _cur([(name, 214)])}))
+        stub = root / "stub.py"
+        stub.write_text(
+            "import json, sys\nfrom pathlib import Path\n"
+            "Path('calls').write_text(json.dumps(sys.argv[1:]))\n"
+            "print(Path('pair.json').read_text())\n"
+            "sys.exit(7 if Path('failed').exists() else 0)\n")
+        args = [sys.executable, "-B", str(Path(__file__).resolve()),
+                "--results", "run.json", "--prev-data", "prev.js", "--report-out", "trail.json",
+                "--remeasure-cmd", "cp retry.json recheck.json", "--remeasure-out", "recheck.json",
+                "--baseline-cmd", shlex.join([sys.executable, "stub.py"])]
+
+        def run():
+            return subprocess.run(args, cwd=root, capture_output=True, text=True, check=False,
+                                  env=dict(os.environ, GITHUB_STEP_SUMMARY=str(root / "summary")))
+
+        proc = run()
+        calls = root / "calls"
+        trail = json.loads((root / "trail.json").read_text())["floor_exempt_hard"]
+        summary = (root / "summary").read_text()
+        check(proc.returncode == 0 and calls.exists() and json.loads(calls.read_text())
+              == ["ab" * 20, name] and (root / "run.json").read_text() == original,
+              "baseline CLI: newest matching suite point, only the failing row, unchanged input")
+        check(any(line.startswith("::warning title=bench hard zone — same-runner comparison::" + name)
+                  for line in proc.stdout.splitlines()) and "::error" not in proc.stdout
+              and f"Warning — `{name}`" in summary and "1 cleared by baseline" in summary
+              and "1 gated >= 2.0x" in summary and "216" in summary
+              and "same runner — watch only" in summary,
+              "baseline CLI: the relieved LUBM row warns in the annotation and summary")
+        check([(r["name"], r["current"], r["previous"], r["ratio_pct"], r["unit"]) for r in trail]
+              == [("lubm_q14_count_us", 21, 10, 210, "us"), (name, 216, 100, 216, "us")],
+              "baseline CLI: the durable trail keeps both original readings")
+
+        (root / "failed").touch()
+        proc = run()
+        check(proc.returncode == 1 and "baseline command failed (exit 7)" in proc.stdout
+              and f"::error title=bench hard zone::{name}" in proc.stdout
+              and name not in (root / "trail.json").read_text(),
+              "baseline CLI: a build failure discards even a relieving payload")
+        (root / "failed").unlink()
+        (root / "pair.json").write_text("{bad")
+        proc = run()
+        check(proc.returncode == 1 and "baseline command returned invalid JSON" in proc.stdout,
+              "baseline CLI: malformed output fails closed")
+        (root / "pair.json").write_text("[]")
+        proc = run()
+        check(proc.returncode == 1 and "invalid baseline comparison" in proc.stdout,
+              "baseline CLI: a list of unpaired readings cannot clear a breach")
+        calls.unlink(missing_ok=True)
+        (root / "retry.json").write_text(json.dumps(_cur([(name, 105)])))
+        proc = run()
+        check(proc.returncode == 0 and not calls.exists() and "NOT REPRODUCED" in proc.stdout,
+              "baseline CLI: a recovered re-measurement runs no baseline command")
+        for label, retry in [("unit mismatch", _cur([(name, 105)], "s")),
+                             ("duplicate", _cur([(name, 215), (name, 105)]))]:
+            (root / "retry.json").write_text(json.dumps(retry))
+            proc = run()
+            check(proc.returncode == 1 and not calls.exists()
+                  and "invalid re-measurement" in proc.stdout,
+                  f"baseline CLI: {label} in the retry cannot clear a row")
 
 
 def self_test() -> int:
@@ -2048,6 +2383,9 @@ def self_test() -> int:
           and ns19.remeasure_out == "bench-results-remeasure.json",
           "parser exposes --remeasure-cmd/--remeasure-k/--remeasure-out with documented defaults")
 
+    _test_baseline(check)
+    _test_baseline_cli(check)
+
     # 20. SELF-TEST ANNOTATION CONTAINMENT (class-level guard). Every fixture above drives the
     #     real emitter, and Actions promotes ANY `::error::`/`::warning::` line to a real
     #     annotation no matter who printed it — so a fixture leak is indistinguishable from a
@@ -2074,12 +2412,16 @@ def self_test() -> int:
 
 def main(argv: list[str]) -> int:
     if "--self-test" in argv:
-        return self_test()
+        # Fixture failures must never be appended to the live job summary.
+        from unittest.mock import patch
+        with patch.dict(os.environ, GITHUB_STEP_SUMMARY=""):
+            return self_test()
     args = build_parser().parse_args(argv)
     fn = (remeasure_via_shell(args.remeasure_cmd, args.remeasure_out)
           if args.remeasure_cmd else None)
+    baseline = baseline_via_command(args.baseline_cmd) if args.baseline_cmd else None
     return run_gate(args.results, args.prev_data, args.suite, args.report_out,
-                    remeasure_fn=fn, remeasure_k=args.remeasure_k)
+                    remeasure_fn=fn, remeasure_k=args.remeasure_k, baseline_fn=baseline)
 
 
 if __name__ == "__main__":

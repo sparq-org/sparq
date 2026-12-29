@@ -1,4 +1,4 @@
-//! Bound the native evaluation of a closed SELECT before preparing it.
+//! Bound native evaluation of a closed SELECT or public suffix before preparing it.
 //! Each unary operator has at most its input cardinality, except a
 //! keyless group. Keep at least one evaluation for constant expressions.
 use super::*;
@@ -73,6 +73,7 @@ pub(in crate::plan) struct Budget {
     peak: usize,
     work: usize,
     vars: BTreeMap<Variable, Size>,
+    input_rows: Option<usize>,
 }
 
 impl Budget {
@@ -85,10 +86,51 @@ impl Budget {
         b
     }
 
+    // Before wallet access the VALUES leaf stands for every possible
+    // released input. Use the same expression accounting as for real rows.
+    pub(super) fn tail(
+        template: &Query,
+        rows: usize,
+        inputs: impl Iterator<Item = (Variable, bounds::Column)>,
+    ) -> Self {
+        let Query::Select {
+            pattern, base_iri, ..
+        } = template
+        else {
+            unreachable!()
+        };
+        let rows = rows.max(1);
+        let mut b = Self {
+            base: base_iri.as_ref().map_or(0, |iri| iri.as_str().len()),
+            input_rows: Some(rows),
+            ..Self::default()
+        };
+        b.charge(bytes(3), rows); // ordinal
+        for (v, input) in inputs {
+            let size = b.charge(
+                Size {
+                    lexical: input.bytes,
+                    annotation: input.annotation,
+                    non_ascii: input.unicode,
+                    scale: input.scale,
+                },
+                rows,
+            );
+            b.vars.insert(v, size);
+        }
+        b.node(pattern);
+        b
+    }
+
+    pub(super) fn encoded_cell(&self, v: &Variable) -> usize {
+        let size = self.vars[v];
+        128 + 6 * (size.lexical + size.annotation)
+    }
+
     pub(super) fn check(&self, report: &mut ResourceReport) -> Result<()> {
         report.check("public intermediate bytes", self.peak, MAX_QUERY_BYTES)?;
-        report.work = self.work;
-        report.check("work", self.work, 100_000)?;
+        report.work = report.work.saturating_add(self.work);
+        report.check("work", report.work, 100_000)?;
         Ok(())
     }
 
@@ -111,6 +153,9 @@ impl Budget {
                 variables,
                 bindings,
             } => {
+                if let Some(rows) = self.input_rows {
+                    return rows;
+                }
                 for row in bindings {
                     for (v, t) in variables.iter().zip(row) {
                         let size = match t {
@@ -144,6 +189,14 @@ impl Budget {
             G::Filter { inner, expr } => {
                 let rows = self.node(inner);
                 self.test(expr, rows);
+                rows
+            }
+            G::OrderBy { inner, expression } => {
+                let rows = self.node(inner);
+                for key in expression {
+                    let (OrderExpression::Asc(e) | OrderExpression::Desc(e)) = key;
+                    self.expr(e, rows);
+                }
                 rows
             }
             G::Distinct { inner } => self.node(inner),

@@ -50,6 +50,7 @@ export const HEAVY_MODULE_SUFFIXES = [
   "-> @/components/federation-playground",
   "-> @/components/zk-car-hire",
   "-> @/components/mpc-demo",
+  "-> @/components/policy-playground",
   // The Home hero's in-browser SPARQL runner — pulls the editors + @sparq/client engine wasm glue.
   "-> @/components/home/hero-runner",
   // [GPT-5] #3606 — the hero's optional Graph view must remain a nested split point so its SVG

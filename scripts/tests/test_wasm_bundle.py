@@ -173,6 +173,8 @@ class Wiring(unittest.TestCase):
         for workflow in ("gui.yml", "pages.yml"):
             with self.subTest(workflow=workflow):
                 self.assertLessEqual({"geo", "vectors"}, used[workflow])
+        for workflow in ("pages.yml", "site-e2e.yml", "nightly-full-sweep.yml"):
+            self.assertIn("policy", used[workflow], workflow)
         # A package published or released is always built from source in that run.
         self.assertFalse({"publish.yml", "release.yml"} & used.keys())
 

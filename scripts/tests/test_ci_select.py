@@ -400,6 +400,17 @@ class FailClosedMainTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(obj["mode"], "full")
 
+    def test_empty_or_unresolved_workspace_members_fail_full(self):
+        meta = _synthetic_meta()
+        changed = self._write("crates/app/src/lib.rs\n", suffix=".txt")
+        for ids in ([], [*meta["workspace_members"], "crates/*"]):
+            with self.subTest(ids=ids):
+                path = self._write(json.dumps(dict(meta, workspace_members=ids)))
+                _, obj = self._run_main(["--metadata-file", path, "--changed-file", changed,
+                                         "--repo-root", ROOT])
+                self.assertEqual(obj["mode"], "full")
+                self.assertIn("workspace_members", obj["reason"])
+
     def test_nonexistent_metadata_file_fails_full(self):
         changed = self._write("crates/app/src/lib.rs\n", suffix=".txt")
         code, obj = self._run_main(["--metadata-file", "/no/such/meta.json",
@@ -1209,6 +1220,14 @@ class RealMetadataShapeTests(unittest.TestCase):
             for seed in seeds:
                 self.assertIn(seed, ws.members,
                               f"{lane} seed {seed!r} is not a workspace member")
+
+    def test_policy_bundle_runs_wasm(self):
+        for crate in ("sparq-policy-wasm", "sparq-policy"):
+            with self.subTest(crate=crate):
+                sel = cs.select([f"crates/{crate}/src/lib.rs"], self.meta)
+                self.assertEqual(sel.mode, "selected")
+                self.assertIn("sparq-policy-wasm", sel.affected)
+                self.assertTrue(cs.lane_runs(sel, cs._LANE_SEEDS["wasm"]))
 
     def test_geo_and_vector_prs_run_their_wasm_bundles_without_core_fuzz(self):
         for crate in ("sparq-geo", "sparq-vectors"):

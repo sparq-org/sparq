@@ -32,6 +32,7 @@ BUNDLES = {
     "fedplan": ("sparq-fedplan-wasm", "release-wasm", "js", "build:fedplan-wasm", ("crates/sparq-fedplan-wasm/pkg",)),
     "geo": ("sparq-geo-wasm", "release-wasm", "js", "build:geo-wasm", ("crates/sparq-geo-wasm/pkg",)),
     "vectors": ("sparq-vectors-wasm", "release-wasm", "js", "build:vectors-wasm", ("crates/sparq-vectors-wasm/pkg",)),
+    "policy": ("sparq-policy-wasm", "release-wasm", "js", "build:policy-wasm", ("crates/sparq-policy-wasm/pkg",)),
     "eye": ("sparq-reason-wasm", "release", "packages/eyereasoner-compat", "build:wasm", ("packages/eyereasoner-compat/wasm",)),
     "lws": ("sparq-lws-wasm", "release-wasm", "packages/solid-server", "build:lws-wasm", ("packages/solid-server/wasm",)),
 }
