@@ -1367,9 +1367,11 @@ impl CompareTerm for Value {
         // mixing value-ordered and type-error pairs is intransitive — the very bug this rank
         // removes; pre-sq-74oy4 the lenient `as_num` wrongly kept such a lexical Numeric).
         // A computed boolean (whose f64 view is 0.0/1.0) classifies as Boolean, keeping it in
-        // one kind with boolean LITERALS (both order `false < true` via `strict_cmp`).
+        // one kind with boolean LITERALS (both order `false < true` via `strict_cmp`). An
+        // ill-formed boolean is Other: "1" = "true" by value, but "maybe" is lexically
+        // between them, so keeping it in the Boolean kind made the order cyclic.
         match lit_kind(self) {
-            LitKind::Bool(_) => LiteralKind::Boolean,
+            LitKind::Bool(Some(_)) => LiteralKind::Boolean,
             LitKind::Num(_) if as_num(self).is_some() || beyond_tower_lexical(self).is_some() => {
                 LiteralKind::Numeric
             }
@@ -1377,7 +1379,7 @@ impl CompareTerm for Value {
             LitKind::Lang(..) => LiteralKind::Lang,
             LitKind::DateTime(Some(_)) => LiteralKind::DateTime,
             LitKind::Date(Some(_)) => LiteralKind::Date,
-            // Ill-formed numerics/temporals, other-XSD, unknown datatypes (and the
+            // Ill-formed numerics/booleans/temporals, other-XSD, unknown datatypes (and the
             // unreachable non-literal case — `compare_terms` gates on the class).
             _ => LiteralKind::Other,
         }
@@ -2279,6 +2281,15 @@ pub(super) fn plain_min1(f: f64) -> String {
     }
 }
 
+/// [`plain_min1`] with the shortest digits that identify the `f32`.
+fn plain_min1_f32(f: f32) -> String {
+    if f.fract() == 0.0 && f.abs() < 1e15 {
+        format!("{f:.1}")
+    } else {
+        format!("{f}")
+    }
+}
+
 /// Trim computed decimal fractional zeros beyond the first fractional digit.
 /// Spellings without a fractional part stay unchanged, following the approved
 /// W3C SPARQL results. Cast results retain their separate source-type conventions.
@@ -2557,9 +2568,18 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
             Num::Int(i) => typed(format!("{i}.0"), dt),
             // decimal -> keeps its lexical
             Num::Dec(d) => typed(d.lexical(), dt),
-            // float/double -> plain decimal form with >= 1 fraction digit
-            Num::Float(f) => typed(plain_min1(f as f64), dt),
-            Num::Double(f) => typed(plain_min1(f), dt),
+            // float/double -> plain decimal form with >= 1 fraction digit. Round to the target
+            // type first: the text of a double would be rounded a second time when it is read
+            // back as a float. INF and NaN keep their XSD names.
+            Num::Float(_) | Num::Double(_) => {
+                let n = if is_flt { Num::Float(n.f32()) } else { Num::Double(n.f64()) };
+                let lexical = match n {
+                    Num::Float(f) if f.is_finite() => plain_min1_f32(f),
+                    Num::Double(f) if f.is_finite() => plain_min1(f),
+                    _ => n.lexical(),
+                };
+                typed(lexical, dt)
+            }
         });
     }
     Some(match src_str() {

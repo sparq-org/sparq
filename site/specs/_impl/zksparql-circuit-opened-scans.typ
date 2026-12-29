@@ -28,7 +28,7 @@ revision, lists them as the set "Opened-scan cases" with the status "not yet pub
 
 === Planned vectors for the circuit method's R1 under the indexed profiles
 
-R1 of Table 12 of the circuit method includes, for this extension, holder binding under
+R1 of Table 11 of the circuit method includes, for this extension, holder binding under
 `indexed` and under `indexed-presence`, each for an entry of a configuration with the
 indexed member that a revision registers and that the request otherwise admits, and each
 refused (credential check) by `Supports` under CIRC-18, since the object capacity of these

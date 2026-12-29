@@ -17,7 +17,7 @@ use sparq_core::temporal::ExactTemporal;
 use sparq_core::Graph;
 use sparq_substrate::numeric::{cmp_decimal_parts, parse_xsd_f32};
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -29,8 +29,6 @@ const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 /// a triple-term via `?r rdf:reifies <<( s p o )>>`. Used by `sh:reifierShape`.
 const RDF_REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
 
-#[cfg(test)]
-use std::cell::Cell;
 #[cfg(test)]
 thread_local! {
     /// (sq-7d3dj.33.1) Test-only: when set, `batch_query` skips
@@ -50,6 +48,8 @@ thread_local! {
     static IDFAST_WALKS: Cell<u64> = const { Cell::new(0) };
     /// Dictionary lookups required because a validation frame had no focus id hint.
     static FOCUS_LOOKUPS: Cell<u64> = const { Cell::new(0) };
+    /// Test-only: replaces [`NATIVE_DEPTH`].
+    static FORCE_NATIVE_DEPTH: Cell<Option<usize>> = const { Cell::new(None) };
     /// Property visits that enter the recursion guard.
     static PROPERTY_FRAMES: Cell<usize> = const { Cell::new(0) };
     /// Predicate sets retained across focus nodes by the last validation.
@@ -123,6 +123,9 @@ pub(crate) fn validate_graph(
     let mut v = Validator::new(data, shapes, severity);
     let mut out = Vec::new();
     for &sid in &shapes.targeted {
+        if v.limits.stopped(out.len()) {
+            break;
+        }
         // (sq-7d3dj.33.1) Enumerate this shape's focus nodes ONCE, then
         // prepare its indexed or grouped `sh:sparql` plan for the focus walk.
         // Non-batchable constraints and uncovered foci use individual queries.
@@ -161,6 +164,8 @@ pub(crate) fn validate_graph(
     // Unlike the shapes-graph targets above this is discovered per-data-graph, so
     // it is handled here rather than as a per-shape `Target`.
     v.validate_data_shape_targets(shapes, &mut out);
+    // The last focus node can exceed the result cap.
+    v.limits.stopped(out.len());
     #[cfg(test)]
     CLOSED_CACHE_ENTRIES.with(|n| n.set(v.closed.len()));
     (out, v.diagnostics)
@@ -206,7 +211,38 @@ pub(crate) fn conforms_node(
     node: &Term,
     severity: SeverityPolicy,
 ) -> bool {
-    Validator::new(data, shapes, severity).conforms(node, sid) == Conformance::Conforms
+    struct Leave;
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            NESTED_CHECKS.with(|n| n.set(n.get() - 1));
+        }
+    }
+    let nested = NESTED_CHECKS.with(|n| n.replace(n.get() + 1));
+    let _leave = Leave;
+    let mut v = Validator::new(data, shapes, severity);
+    if nested > 0 {
+        // The checks inside a check share its call stack.
+        v.max_depth = 0;
+    }
+    v.conforms(node, sid) == Conformance::Conforms
+}
+
+/// The keys of the checks in which the node violates one of the shapes, with the shapes
+/// graph as the data graph. The shapes have nothing but value checks, and the first
+/// violation settles a key.
+pub(crate) fn violating<'m, K, I: IntoIterator<Item = usize>>(
+    shapes: &'m ShapesModel,
+    checks: impl Iterator<Item = (K, &'m Term, I)>,
+) -> Vec<K> {
+    let mut v = Validator::new(&shapes.source, shapes, SeverityPolicy::Shacl12);
+    checks
+        .filter_map(|(key, node, sids)| {
+            let violated = sids
+                .into_iter()
+                .any(|sid| v.violates_a_value_check(sid, node));
+            violated.then_some(key)
+        })
+        .collect()
 }
 
 #[cfg(feature = "shacl-af")]
@@ -349,6 +385,15 @@ impl ValueNodes<'_> {
         Self::Ids(path.values_ids(ranges, id))
     }
 
+    /// Each value on its own.
+    fn split(&self) -> Vec<Self> {
+        match self {
+            Self::Focus(f) => vec![Self::Focus(f)],
+            Self::Terms(terms) => terms.iter().map(|t| Self::Terms(vec![t.clone()])).collect(),
+            Self::Ids(ids) => ids.iter().map(|&id| Self::Ids(vec![id])).collect(),
+        }
+    }
+
     /// The Term form, converting from ids on first use (then cached in place).
     fn materialize(&mut self, g: &GraphView) -> &[Term] {
         if let ValueNodes::Ids(ids) = self {
@@ -376,7 +421,7 @@ struct ClassClosure {
 }
 
 /// Properties common to every value of this constraint. In ByTypes mode
-/// the value's own types can supply additional properties.
+/// [`ShapesModel::by_types_nodes`] supplies more.
 fn closed_base<'a>(
     shapes: &'a ShapesModel,
     sid: usize,
@@ -395,9 +440,6 @@ fn closed_base<'a>(
     let shape = &shapes.shapes[sid];
     if by_types {
         names.push(crate::view::RDF_TYPE);
-        if let Some(props) = shapes.by_types_closure(&shape.node) {
-            names.extend(props.iter().map(String::as_str));
-        }
     } else {
         for &child in &shape.property_children {
             if let Some(Path::Predicate(p)) = &shapes.shapes[child].path {
@@ -408,14 +450,165 @@ fn closed_base<'a>(
     names
 }
 
+/// How many shapes refer to each other on the call stack before
+/// [`Validator::run_frames`] continues with frames on the heap.
+const NATIVE_DEPTH: usize = 8;
+
+/// How many `sh:memberShape` levels keep their `sh:detail` results.
+const MAX_MEMBER_DETAILS: usize = 64;
+
+thread_local! {
+    /// How many [`conforms_node`] calls are active, one inside the other.
+    static NESTED_CHECKS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The (focus, shape) pairs being validated, outermost first.
+#[derive(Default)]
+struct InProgress {
+    pairs: Vec<(Term, usize)>,
+    /// The position of each pair beyond [`Self::SCANNED`], by shape.
+    deep: FxHashMap<usize, FxHashMap<Term, usize>>,
+}
+
+impl InProgress {
+    /// A scan of this many pairs costs no more than a hash lookup.
+    const SCANNED: usize = 32;
+
+    fn position(&self, node: &Term, sid: usize) -> Option<usize> {
+        self.pairs
+            .iter()
+            .take(Self::SCANNED)
+            .position(|(n, s)| *s == sid && n == node)
+            .or_else(|| self.deep.get(&sid)?.get(node).copied())
+    }
+
+    fn push(&mut self, node: Term, sid: usize) {
+        if self.pairs.len() >= Self::SCANNED {
+            let position = self.pairs.len();
+            let by_node = self.deep.entry(sid).or_default();
+            by_node.insert(node.clone(), position);
+        }
+        self.pairs.push((node, sid));
+    }
+
+    fn pop(&mut self) {
+        let Some((node, sid)) = self.pairs.pop() else {
+            return;
+        };
+        if self.pairs.len() >= Self::SCANNED {
+            if let Some(by_node) = self.deep.get_mut(&sid) {
+                by_node.remove(&node);
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.pairs.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pairs.is_empty()
+    }
+}
+
+/// What the referring component needs from a nested check.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wanted {
+    Conformance,
+    /// The results themselves, as results of the referring shape.
+    Results,
+    /// The results for the `sh:detail` of a `sh:memberShape` result.
+    MemberResults,
+}
+
+/// A nested check that a [`Frame`] waits for.
+struct Request {
+    sid: usize,
+    focus: Term,
+    focus_id: Option<Option<Id>>,
+    wanted: Wanted,
+}
+
+/// The completed form of a [`Request`].
+#[derive(Clone)]
+struct Answer {
+    outcome: Conformance,
+    results: Vec<ValidationResult>,
+    failures: Vec<Term>,
+    reentry: usize,
+}
+
+/// The nested checks of the component that a [`Frame`] is evaluating.
+#[derive(Default)]
+struct Step {
+    answers: FxHashMap<(usize, Term), Answer>,
+    requests: Vec<Request>,
+    requested: FxHashSet<(usize, Term)>,
+    /// The shapes computed by `sh:nodeByExpression`, with the failures.
+    #[cfg(feature = "shacl-af")]
+    computed: Option<(ComputedShapes, Vec<Term>)>,
+}
+
+/// Each value node with the shapes that it has to conform to.
+#[cfg(feature = "shacl-af")]
+type ComputedShapes = Vec<(Term, Vec<usize>)>;
+
+/// One [`Validator::validate_shape_at`] call kept on the heap. It evaluates one
+/// component at a time. A component whose nested checks are not all
+/// answered is evaluated again when they are, except that a nested
+/// [`Wanted::Results`] check adds to the results of its caller directly.
+struct Frame {
+    request: Request,
+    /// The focus id once the value nodes are known.
+    ready: Option<Option<Id>>,
+    /// The value nodes, or `None` for the focus itself.
+    values: Option<ValueNodes<'static>>,
+    next: usize,
+    step: Step,
+    waiting: std::vec::IntoIter<Request>,
+    out: Vec<ValidationResult>,
+    /// The number of results in `out` that belong to the callers.
+    first_result: usize,
+    failures: Vec<Term>,
+    reentry: usize,
+    member_depth: usize,
+}
+
+impl Frame {
+    fn new(request: Request, member_depth: usize) -> Self {
+        Self {
+            request,
+            ready: None,
+            values: None,
+            next: 0,
+            step: Step::default(),
+            waiting: Vec::new().into_iter(),
+            out: Vec::new(),
+            first_result: 0,
+            failures: Vec::new(),
+            reentry: usize::MAX,
+            member_depth,
+        }
+    }
+}
+
 struct Validator<'a> {
     data: GraphView<'a>,
     ranges: PredicateRanges<'a>,
     shapes: &'a ShapesModel,
     severity: SeverityPolicy,
+    limits: crate::limits::Limits,
     /// (focus, shape) pairs currently being validated — the recursion guard for
     /// cyclic sh:node / sh:property references (re-entry counts as conforming).
-    stack: Vec<(Term, usize)>,
+    stack: InProgress,
+    /// Nested [`Self::validate_shape_at`] calls below the outermost one, and how
+    /// many are allowed before [`Self::run_frames`] takes over.
+    depth: usize,
+    max_depth: usize,
+    /// Set while [`Self::run_frames`] evaluates one step of a frame.
+    step: Option<Step>,
+    /// How many `sh:memberShape` checks enclose the current one.
+    member_depth: usize,
     /// Conformance memo, indexed by shape id. Stores only completed checks
     /// independent of the call stack. See [`Self::conforms_at`].
     memo: Vec<FxHashMap<Term, Conformance>>,
@@ -490,9 +683,11 @@ struct Validator<'a> {
     /// re-hashes a predicate IRI string.
     compiled_comparands: Vec<FxHashMap<usize, PathIds>>,
     /// (sq-j9hls) Dictionary ids of shapes-graph constants
-    /// (`sh:hasValue` / `sh:in` members), memoised per term (`None` = absent
+    /// (`sh:hasValue`), memoised per term (`None` = absent
     /// from the data dictionary — such a constant can exactly-equal no data id).
     term_ids: FxHashMap<Term, Option<Id>>,
+    /// The data ids of each `sh:in` list, keyed by `(shape id, component index)`.
+    in_lists: FxHashMap<(usize, usize), Rc<FxHashSet<Id>>>,
     /// The current top-level shape selected just one distinct focus.
     single_focus: bool,
     /// Fixed closed shapes share allowed predicate IDs within this data dictionary.
@@ -536,7 +731,15 @@ impl<'a> Validator<'a> {
             ranges: PredicateRanges::new(data, 0),
             shapes,
             severity,
-            stack: Vec::new(),
+            limits: crate::functions::limits(),
+            stack: InProgress::default(),
+            depth: 0,
+            #[cfg(not(test))]
+            max_depth: NATIVE_DEPTH,
+            #[cfg(test)]
+            max_depth: FORCE_NATIVE_DEPTH.with(Cell::get).unwrap_or(NATIVE_DEPTH),
+            step: None,
+            member_depth: 0,
             memo: vec![FxHashMap::default(); shapes.shapes.len()],
             min_reentry: usize::MAX,
             regexes: FxHashMap::default(),
@@ -553,6 +756,7 @@ impl<'a> Validator<'a> {
             class_closures: FxHashMap::default(),
             compiled_comparands,
             term_ids: FxHashMap::default(),
+            in_lists: FxHashMap::default(),
             single_focus: false,
             closed: FxHashMap::default(),
         }
@@ -710,7 +914,7 @@ impl<'a> Validator<'a> {
     /// forwarded to [`Self::validate_shape_at`] (see there); the recursion-guard /
     /// memo logic is unchanged.
     fn conforms_at(&mut self, node: &Term, node_id: Option<Option<Id>>, sid: usize) -> Conformance {
-        if let Some(i) = self.stack.iter().position(|(n, s)| n == node && *s == sid) {
+        if let Some(i) = self.stack.position(node, sid) {
             // Recursive re-entry: treat as conforming, and record how deep the
             // cycle reaches so the frames above it skip the memo.
             self.min_reentry = self.min_reentry.min(i);
@@ -719,22 +923,43 @@ impl<'a> Validator<'a> {
         if let Some(&cached) = self.memo[sid].get(node) {
             return cached;
         }
+        if self.step.is_some() {
+            return match self.answer(sid, node, node_id, Wanted::Conformance) {
+                Some(answer) => answer.outcome,
+                None => Conformance::Failed,
+            };
+        }
         let depth = self.stack.len();
         let saved = std::mem::replace(&mut self.min_reentry, usize::MAX);
-        self.stack.push((node.clone(), sid));
+        self.stack.push(node.clone(), sid);
         let mut tmp = Vec::new();
         let failures_before = crate::functions::failure_count();
-        self.validate_shape_at(sid, node, node_id, &mut tmp);
+        self.validate_nested(sid, node, node_id, &mut tmp);
         self.stack.pop();
         // Propagate cycle reach to the enclosing frame.
         let reentry = self.min_reentry;
         self.min_reentry = saved.min(reentry);
-        if crate::functions::failure_count() != failures_before {
+        let failed = crate::functions::failure_count() != failures_before;
+        self.conclude(sid, node, depth, reentry, failed, &tmp)
+    }
+
+    /// The outcome of a completed check, memoised unless it depends on an
+    /// enclosing one. `depth` is the guard depth of the check itself.
+    fn conclude(
+        &mut self,
+        sid: usize,
+        node: &Term,
+        depth: usize,
+        reentry: usize,
+        failed: bool,
+        results: &[ValidationResult],
+    ) -> Conformance {
+        if failed {
             return Conformance::Failed;
         }
         let outcome = if self
             .severity
-            .conforms(&tmp, self.shapes.conformance_disallows())
+            .conforms(results, self.shapes.conformance_disallows())
         {
             Conformance::Conforms
         } else {
@@ -901,10 +1126,14 @@ impl<'a> Validator<'a> {
         self.term_id(t).is_some_and(|tid| ids.contains(&tid))
     }
 
-    /// Id twin of the per-value `sh:in` membership check (`any(equal_value)`): RDF-term
-    /// equality, so id equality.
-    fn in_list_id(&mut self, v: Id, list: &[Term]) -> bool {
-        list.iter().any(|m| self.term_id(m) == Some(v))
+    /// The data ids of the members of an `sh:in` list. Membership is RDF-term equality,
+    /// so id equality.
+    fn in_list_ids(&mut self, sid: usize, comp_idx: usize, list: &[Term]) -> Rc<FxHashSet<Id>> {
+        let data = self.data;
+        let ids = self.in_lists.entry((sid, comp_idx));
+        Rc::clone(
+            ids.or_insert_with(|| Rc::new(list.iter().filter_map(|m| data.id_of(m)).collect())),
+        )
     }
 
     /// For fixed closed shapes, materialize terms only for disallowed pairs.
@@ -953,18 +1182,213 @@ impl<'a> Validator<'a> {
     /// results (the cycle is treated as conforming, exactly as `conforms` does),
     /// so a cyclic member never recurses unboundedly.
     fn member_details(&mut self, node: &Term, sid: usize) -> Vec<ValidationResult> {
-        if self.stack.iter().any(|(n, s)| n == node && *s == sid) {
+        if self.stack.position(node, sid).is_some() {
             return Vec::new();
         }
-        self.stack.push((node.clone(), sid));
+        if self.step.is_some() {
+            return self
+                .answer(sid, node, None, Wanted::MemberResults)
+                .map_or_else(Vec::new, |answer| answer.results);
+        }
+        self.stack.push(node.clone(), sid);
+        self.member_depth += 1;
         let mut tmp = Vec::new();
-        self.validate_shape(sid, node, &mut tmp);
+        self.validate_nested(sid, node, None, &mut tmp);
+        self.member_depth -= 1;
         self.stack.pop();
         tmp
     }
 
     fn validate_shape(&mut self, sid: usize, focus: &Term, out: &mut Vec<ValidationResult>) {
         self.validate_shape_at(sid, focus, None, out);
+    }
+
+    /// The answer to a nested check of the current [`Step`], or `None` after noting
+    /// that the step needs it.
+    fn answer(
+        &mut self,
+        sid: usize,
+        node: &Term,
+        node_id: Option<Option<Id>>,
+        wanted: Wanted,
+    ) -> Option<Answer> {
+        let step = self.step.as_mut()?;
+        let key = (sid, node.clone());
+        let Some(answer) = step.answers.get(&key) else {
+            if step.requested.insert(key) {
+                step.requests.push(Request {
+                    sid,
+                    focus: node.clone(),
+                    focus_id: node_id,
+                    wanted,
+                });
+            }
+            return None;
+        };
+        self.min_reentry = self.min_reentry.min(answer.reentry);
+        for failure in &answer.failures {
+            crate::functions::record_failure(failure);
+        }
+        Some(answer.clone())
+    }
+
+    /// [`Self::validate_shape_at`] with every nested check on the heap. The
+    /// results, their order and the memo are the same.
+    fn run_frames(
+        &mut self,
+        sid: usize,
+        focus: &Term,
+        focus_id: Option<Option<Id>>,
+        out: &mut Vec<ValidationResult>,
+    ) {
+        let caller_meta = self.active_meta.take();
+        let caller_reentry = self.min_reentry;
+        let caller_member_depth = self.member_depth;
+        let root = Request {
+            sid,
+            focus: focus.clone(),
+            focus_id,
+            wanted: Wanted::Results,
+        };
+        let mut frame = Frame::new(root, caller_member_depth);
+        // The limits count the results that the caller already has.
+        frame.out = std::mem::take(out);
+        frame.first_result = frame.out.len();
+        let mut callers: Vec<Frame> = Vec::new();
+        loop {
+            if let Some(request) = frame.waiting.next() {
+                if request.wanted == Wanted::Conformance
+                    && self.memo[request.sid].contains_key(&request.focus)
+                {
+                    continue;
+                }
+                let member_depth =
+                    frame.member_depth + usize::from(request.wanted == Wanted::MemberResults);
+                self.stack.push(request.focus.clone(), request.sid);
+                let mut nested = Frame::new(request, member_depth);
+                if nested.request.wanted == Wanted::Results {
+                    nested.out = std::mem::take(&mut frame.out);
+                    nested.first_result = nested.out.len();
+                }
+                callers.push(std::mem::replace(&mut frame, nested));
+                continue;
+            }
+            if !self.run_step(&mut frame) {
+                continue;
+            }
+            let Some(caller) = callers.pop() else {
+                break;
+            };
+            let mut done = std::mem::replace(&mut frame, caller);
+            self.stack.pop();
+            let failed = !done.failures.is_empty();
+            let Request {
+                sid, focus, wanted, ..
+            } = done.request;
+            if wanted == Wanted::Results {
+                if failed {
+                    done.out.truncate(done.first_result);
+                }
+                frame.out = done.out;
+                frame.failures.append(&mut done.failures);
+                frame.reentry = frame.reentry.min(done.reentry);
+                continue;
+            }
+            let depth = self.stack.len();
+            let (outcome, results) = match wanted {
+                Wanted::Conformance => (
+                    self.conclude(sid, &focus, depth, done.reentry, failed, &done.out),
+                    Vec::new(),
+                ),
+                _ => (Conformance::Conforms, done.out),
+            };
+            let answer = Answer {
+                outcome,
+                results,
+                failures: done.failures,
+                reentry: done.reentry,
+            };
+            frame.step.answers.insert((sid, focus), answer);
+        }
+        self.active_meta = caller_meta;
+        self.min_reentry = caller_reentry.min(frame.reentry);
+        self.member_depth = caller_member_depth;
+        for failure in &frame.failures {
+            crate::functions::record_failure(failure);
+        }
+        *out = frame.out;
+    }
+
+    /// Finds the value nodes of `frame` or evaluates its next component. Returns
+    /// true when the frame is complete.
+    fn run_step(&mut self, frame: &mut Frame) -> bool {
+        let Request {
+            sid,
+            focus,
+            focus_id,
+            ..
+        } = &frame.request;
+        self.step = Some(std::mem::take(&mut frame.step));
+        self.min_reentry = usize::MAX;
+        self.member_depth = frame.member_depth;
+        let kept = frame.out.len();
+        let mut applies = true;
+        let evaluates = frame.ready.is_some();
+        let (values, failures) = crate::functions::capture_failures(|| match frame.ready {
+            Some(fid) => {
+                let mut values = frame.values.take().unwrap_or(ValueNodes::Focus(focus));
+                if frame.next < self.shapes.shapes[*sid].components.len() {
+                    self.eval_occurrence(*sid, focus, fid, frame.next, &mut values, &mut frame.out);
+                }
+                values
+            }
+            None => match self.value_nodes(*sid, focus, *focus_id, kept) {
+                Some((fid, values)) => {
+                    frame.ready = Some(fid);
+                    values
+                }
+                None => {
+                    applies = false;
+                    ValueNodes::Focus(focus)
+                }
+            },
+        });
+        frame.values = match values {
+            ValueNodes::Focus(_) => None,
+            ValueNodes::Terms(terms) => Some(ValueNodes::Terms(terms)),
+            ValueNodes::Ids(ids) => Some(ValueNodes::Ids(ids)),
+        };
+        let mut step = self.step.take().unwrap_or_default();
+        let repeats = step.requests.iter().any(|r| r.wanted != Wanted::Results);
+        if repeats {
+            frame.out.truncate(kept);
+            frame.waiting = std::mem::take(&mut step.requests).into_iter();
+            step.requested.clear();
+            frame.step = step;
+            return false;
+        }
+        frame.waiting = step.requests.into_iter();
+        frame.failures.extend(failures);
+        frame.reentry = frame.reentry.min(self.min_reentry);
+        frame.next += usize::from(evaluates);
+        let last = self.shapes.shapes[*sid].components.len();
+        !applies || (frame.next >= last && frame.waiting.len() == 0)
+    }
+
+    /// [`Self::validate_shape_at`] for a shape that another one refers to.
+    fn validate_nested(
+        &mut self,
+        sid: usize,
+        focus: &Term,
+        focus_id: Option<Option<Id>>,
+        out: &mut Vec<ValidationResult>,
+    ) {
+        if self.depth >= self.max_depth {
+            return self.run_frames(sid, focus, focus_id, out);
+        }
+        self.depth += 1;
+        self.validate_shape_at(sid, focus, focus_id, out);
+        self.depth -= 1;
     }
 
     /// (sq-7d3dj.33.4) [`Self::validate_shape`] with an optional focus-id
@@ -986,9 +1410,6 @@ impl<'a> Validator<'a> {
         // `components` / `component_meta` are gone. (sq-7d3dj.33.4)
         let shapes: &'a ShapesModel = self.shapes;
         let shape = &shapes.shapes[sid];
-        if shape.deactivated {
-            return;
-        }
         // (sq-1jemy) Make nested shape evaluation TRANSPARENT to the
         // caller's per-statement annotation override. Every recursing composite
         // (`sh:node` / `sh:not` / `sh:and|or|xone` / qualified / member /
@@ -1002,12 +1423,66 @@ impl<'a> Validator<'a> {
         // carry the nested shape's own metas) and restoring it on exit lets
         // the override survive the recursion for the composite's OWN result.
         let caller_meta = self.active_meta.take();
+        if let Some((fid, mut values)) = self.value_nodes(sid, focus, focus_id, out.len()) {
+            for i in 0..shape.components.len() {
+                self.eval_occurrence(sid, focus, fid, i, &mut values, out);
+            }
+        }
+        // (sq-1jemy) Hand the caller's per-statement override back
+        // (see the take() above): the composite arm that recursed into this
+        // frame reads it in `result()` after we return.
+        self.active_meta = caller_meta;
+    }
+
+    /// Whether a value of `focus` violates shape `sid`, whose constraints each look at one
+    /// value at a time, except `sh:hasValue`.
+    fn violates_a_value_check(&mut self, sid: usize, focus: &Term) -> bool {
+        let shapes: &'a ShapesModel = self.shapes;
+        let Some((fid, mut values)) = self.value_nodes(sid, focus, None, 0) else {
+            return false;
+        };
+        let mut single = values.split();
+        let mut results = Vec::new();
+        let components = shapes.shapes[sid].components.iter().enumerate();
+        for (i, component) in components {
+            let together = matches!(component, Component::HasValue(_));
+            let groups = if together {
+                std::slice::from_mut(&mut values)
+            } else {
+                &mut single[..]
+            };
+            for group in groups {
+                self.eval_occurrence(sid, focus, fid, i, group, &mut results);
+                if !results.is_empty() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// The id of `focus` in the data and the value nodes of shape `sid`, or `None`
+    /// when the shape does not apply to `focus`, or when a limit stops the validation
+    /// with this many `results`.
+    #[allow(clippy::type_complexity)]
+    fn value_nodes<'f>(
+        &mut self,
+        sid: usize,
+        focus: &'f Term,
+        focus_id: Option<Option<Id>>,
+        results: usize,
+    ) -> Option<(Option<Id>, ValueNodes<'f>)> {
+        let shapes: &'a ShapesModel = self.shapes;
+        let shape = &shapes.shapes[sid];
         #[cfg(test)]
         let focus_id = if FORCE_NO_IDFAST.with(Cell::get) {
             Some(None) // pretend the focus is unresolved → full Term-level route
         } else {
             focus_id
         };
+        if shape.deactivated || self.limits.stopped(results) {
+            return None;
+        }
         // The focus node's dictionary id, resolved AT MOST ONCE per (shape, focus)
         // validation (the Term-level route paid one dictionary hash per graph
         // lookup instead). `None` = absent from the data graph.
@@ -1024,15 +1499,13 @@ impl<'a> Validator<'a> {
             if matches!(deactivated.as_slice(), [Term::Literal(l)]
                 if l.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#boolean" && matches!(l.value(), "true" | "1"))
             {
-                self.active_meta = caller_meta;
-                return;
+                return None;
             }
         }
         if self.has_shape_conditions(sid)
             && !self.meets_conditions(&shape.conditions, focus, Some(fid))
         {
-            self.active_meta = caller_meta;
-            return;
+            return None;
         }
         let mut values = match &shape.path {
             Some(path) => match (&self.compiled_paths[sid], fid) {
@@ -1061,6 +1534,24 @@ impl<'a> Validator<'a> {
             }
             values = ValueNodes::Terms(crate::view::dedup(terms));
         }
+        Some((fid, values))
+    }
+
+    /// Evaluates the component at index `i` of shape `sid`.
+    fn eval_occurrence(
+        &mut self,
+        sid: usize,
+        focus: &Term,
+        fid: Option<Id>,
+        i: usize,
+        values: &mut ValueNodes,
+        out: &mut Vec<ValidationResult>,
+    ) {
+        if self.limits.stopped(out.len()) {
+            return;
+        }
+        let shapes: &'a ShapesModel = self.shapes;
+        let shape = &shapes.shapes[sid];
         // (sq-pb0wm) Per-constraint-statement RDF-1.2 reified-annotation
         // overrides, PARALLEL to `components`. A `{| sh:deactivated true |}` on a
         // single constraint statement suppresses ONLY that occurrence (the shape
@@ -1069,28 +1560,29 @@ impl<'a> Validator<'a> {
         // occurrence's results. `result()` reads `self.active_meta` (set here) to
         // apply the message/severity override; deactivation is handled by skipping
         // the component outright.
-        for (i, comp) in shape.components.iter().enumerate() {
-            // Index access with a default fallback: a component WITHOUT a parallel
-            // meta entry (should never happen — the vectors are kept index-aligned)
-            // is treated as un-annotated rather than silently skipped (a `zip` would
-            // truncate the longer vector and lose the trailing component). (sq-pb0wm)
-            let meta = shape.component_meta.get(i);
-            if meta.is_some_and(ComponentMeta::is_deactivated) {
-                continue; // this constraint occurrence is deactivated (sq-pb0wm)
-            }
-            // Set the active per-statement override so `result()` (used by every
-            // Core component arm) can apply a per-occurrence message/severity.
-            self.active_meta = match meta {
-                Some(m) if !m.is_empty() => Some(m.clone()),
-                _ => None,
-            };
-            self.eval_component(sid, Focus::Known(focus, fid), i, &mut values, comp, out);
-            self.active_meta = None;
+        // Index access with a default fallback: a component WITHOUT a parallel
+        // meta entry (should never happen — the vectors are kept index-aligned)
+        // is treated as un-annotated rather than silently skipped (a `zip` would
+        // truncate the longer vector and lose the trailing component). (sq-pb0wm)
+        let meta = shape.component_meta.get(i);
+        if meta.is_some_and(ComponentMeta::is_deactivated) {
+            return; // this constraint occurrence is deactivated (sq-pb0wm)
         }
-        // (sq-1jemy) Hand the caller's per-statement override back
-        // (see the take() above): the composite arm that recursed into this
-        // frame reads it in `result()` after we return.
-        self.active_meta = caller_meta;
+        // Set the active per-statement override so `result()` (used by every
+        // Core component arm) can apply a per-occurrence message/severity.
+        self.active_meta = match meta {
+            Some(m) if !m.is_empty() => Some(m.clone()),
+            _ => None,
+        };
+        let comp = &shape.components[i];
+        match comp {
+            #[cfg(feature = "shacl-af")]
+            Component::Expression(_) | Component::NodeByExpression(_) => {
+                self.eval_expression(sid, focus, values.materialize(&self.data), comp, out);
+            }
+            _ => self.eval_component(sid, Focus::Known(focus, fid), i, values, comp, out),
+        }
+        self.active_meta = None;
     }
 
     /// A result owned by shape `sid` for `focus`. (sq-pb0wm) When a
@@ -1430,8 +1922,9 @@ impl<'a> Validator<'a> {
                 }
                 Component::In(list) => {
                     tick_idfast_ext();
+                    let members = self.in_list_ids(sid, comp_idx, list);
                     for &v in ids {
-                        if !self.in_list_id(v, list) {
+                        if !members.contains(&v) {
                             out.push(self.result(
                                 sid,
                                 focus(),
@@ -1820,6 +2313,10 @@ impl<'a> Validator<'a> {
                 // way, so only the comparand WALK is id-level here.
                 let others = self.comparand_terms(sid, comp_idx, fid, p, focus);
                 for v in values {
+                    // The pairs can far outnumber the values.
+                    if self.limits.stopped(out.len()) {
+                        break;
+                    }
                     for o in &others {
                         if !matches!(cmp_terms(v, o), Some(Ordering::Less)) {
                             out.push(self.result(
@@ -1836,6 +2333,10 @@ impl<'a> Validator<'a> {
             Component::LessThanOrEquals(p) => {
                 let others = self.comparand_terms(sid, comp_idx, fid, p, focus);
                 for v in values {
+                    // The pairs can far outnumber the values.
+                    if self.limits.stopped(out.len()) {
+                        break;
+                    }
                     for o in &others {
                         if !matches!(cmp_terms(v, o), Some(Ordering::Less | Ordering::Equal)) {
                             out.push(self.result(
@@ -2055,19 +2556,28 @@ impl<'a> Validator<'a> {
                     // recursion undefined and the validator treats a cycle as satisfied), so we
                     // skip it — emitting no further results — and record the cycle reach so any
                     // enclosing `conforms` frame skips its memo. Mirrors `conforms`'s guard. 1616.
-                    if let Some(i) = self.stack.iter().position(|(n, s)| n == v && *s == *child) {
+                    if let Some(i) = self.stack.position(v, *child) {
                         self.min_reentry = self.min_reentry.min(i);
+                        continue;
+                    }
+                    // An id inherited from a path can differ from the id of
+                    // the materialized focus even when the terms are equal.
+                    let hint = (!needs_focus_id_check(v) && v == focus).then_some(fid);
+                    if let Some(step) = &mut self.step {
+                        step.requests.push(Request {
+                            sid: *child,
+                            focus: v.clone(),
+                            focus_id: hint,
+                            wanted: Wanted::Results,
+                        });
                         continue;
                     }
                     #[cfg(test)]
                     PROPERTY_FRAMES.with(|n| n.set(n.get() + 1));
                     let first_result = out.len();
                     let failures_before = crate::functions::failure_count();
-                    self.stack.push((v.clone(), *child));
-                    // An id inherited from a path can differ from the id of
-                    // the materialized focus even when the terms are equal.
-                    let hint = (!needs_focus_id_check(v) && v == focus).then_some(fid);
-                    self.validate_shape_at(*child, v, hint, out);
+                    self.stack.push(v.clone(), *child);
+                    self.validate_nested(*child, v, hint, out);
                     self.stack.pop();
                     if crate::functions::failure_count() != failures_before {
                         out.truncate(first_result);
@@ -2081,17 +2591,23 @@ impl<'a> Validator<'a> {
                 disjoint,
                 siblings,
             } => {
-                let count =
-                    count_conforming(values.iter().map(|v| match self.conforms(v, *shape) {
+                let count = count_conforming(values.iter().map(|v| {
+                    match self.conforms(v, *shape) {
                         Conformance::Conforms if *disjoint => {
-                            match count_conforming(siblings.iter().map(|&s| self.conforms(v, s))) {
+                            match count_conforming(
+                                siblings
+                                    .iter()
+                                    .filter(|(property, _)| *property != sid)
+                                    .map(|&(_, s)| self.conforms(v, s)),
+                            ) {
                                 Some(0) => Conformance::Conforms,
                                 Some(_) => Conformance::Nonconforming,
                                 None => Conformance::Failed,
                             }
                         }
                         outcome => outcome,
-                    }));
+                    }
+                }));
                 let Some(count) = count.map(|n| n as u64) else {
                     return;
                 };
@@ -2168,19 +2684,23 @@ impl<'a> Validator<'a> {
 
                 // A value supplied by sh:values can have outgoing triples
                 // even if the focus itself is absent from the dictionary.
-                let base = names();
+                let base: FxHashSet<_> = names().into_iter().collect();
+                let shape = &self.shapes.shapes[sid].node;
                 for v in values {
-                    let mut allowed: FxHashSet<_> = base.iter().copied().collect();
-                    if *by_types {
-                        for ty in self.data.objects(v, crate::view::RDF_TYPE) {
-                            if let Some(props) = self.shapes.by_types_closure(&ty) {
-                                allowed.extend(props.iter().map(String::as_str));
-                            }
-                        }
-                    }
+                    let types = if *by_types {
+                        self.data.objects(v, crate::view::RDF_TYPE)
+                    } else {
+                        Vec::new()
+                    };
+                    let allowed_by_types = |p: &str| {
+                        let nodes = self.shapes.by_types_nodes(p);
+                        nodes.contains(shape) || types.iter().any(|ty| nodes.contains(ty))
+                    };
                     for (p, o) in self.data.predicate_objects(v) {
                         if let Term::NamedNode(p) = p {
-                            if !allowed.contains(p.as_str()) {
+                            if !base.contains(p.as_str())
+                                && !(*by_types && allowed_by_types(p.as_str()))
+                            {
                                 out.push(self.closed_result(sid, focus, p, o));
                             }
                         }
@@ -2254,7 +2774,9 @@ impl<'a> Validator<'a> {
                              does not conform to the member shape"
                                 .into(),
                         );
-                        r.details = details;
+                        if self.member_depth < MAX_MEMBER_DETAILS {
+                            r.details = details;
+                        }
                         out.push(r);
                     }
                 }
@@ -2368,10 +2890,28 @@ impl<'a> Validator<'a> {
                 path_validator.map(|i| &self.shapes.path_validators[i]),
                 out,
             ),
+            #[cfg(feature = "shacl-af")]
+            Component::Expression(_) | Component::NodeByExpression(_) => {
+                self.eval_expression(sid, focus, values, comp, out);
+            }
+        }
+    }
+
+    /// The components with a node expression. The expression can check other
+    /// shapes, so it runs outside the large frame of [`Self::eval_component`].
+    #[cfg(feature = "shacl-af")]
+    fn eval_expression(
+        &mut self,
+        sid: usize,
+        focus: &Term,
+        values: &[Term],
+        comp: &Component,
+        out: &mut Vec<ValidationResult>,
+    ) {
+        match comp {
             // (sq-mk9n, `shacl-af`) `sh:expression`
             // (`sh:ExpressionConstraintComponent`): a value node is violated when
             // the node expression does NOT evaluate to `{ true }` for that value.
-            #[cfg(feature = "shacl-af")]
             Component::Expression(idx) => {
                 let data = self.data.graph();
                 let expr = &self.shapes.expressions[*idx];
@@ -2405,29 +2945,39 @@ impl<'a> Validator<'a> {
             // node-shape expression.) Result-set evaluation borrows the model
             // immutably, so the (value → shape ids) work is collected up front and
             // the recursion-safe `conforms` (which needs `&mut self`) runs after.
-            #[cfg(feature = "shacl-af")]
             Component::NodeByExpression(idx) => {
-                let mut checks: Vec<(Term, Vec<usize>)> = Vec::with_capacity(values.len());
-                {
-                    let data = self.data.graph();
-                    let expr = &self.shapes.expressions[*idx];
-                    for v in values {
-                        let shape_terms = crate::rules::eval_parsed_expr(
-                            data,
-                            self.shapes,
-                            expr,
-                            v,
-                            self.severity,
-                        );
-                        // Resolve each computed shape term to a parsed shape id. An
-                        // unparsed term (no such shape) is skipped — lenient, per
-                        // this crate's policy.
-                        let sids: Vec<usize> = shape_terms
+                let kept = self.step.as_mut().and_then(|step| step.computed.take());
+                let (checks, failures) = kept.unwrap_or_else(|| {
+                    crate::functions::capture_failures(|| {
+                        let data = self.data.graph();
+                        let expr = &self.shapes.expressions[*idx];
+                        values
                             .iter()
-                            .filter_map(|s| self.shapes.by_node(s))
-                            .collect();
-                        checks.push((v.clone(), sids));
-                    }
+                            .map(|v| {
+                                let shape_terms = crate::rules::eval_parsed_expr(
+                                    data,
+                                    self.shapes,
+                                    expr,
+                                    v,
+                                    self.severity,
+                                );
+                                // Resolve each computed shape term to a parsed shape id. An
+                                // unparsed term (no such shape) is skipped — lenient, per
+                                // this crate's policy.
+                                let sids: Vec<usize> = shape_terms
+                                    .iter()
+                                    .filter_map(|s| self.shapes.by_node(s))
+                                    .collect();
+                                (v.clone(), sids)
+                            })
+                            .collect()
+                    })
+                });
+                for failure in &failures {
+                    crate::functions::record_failure(failure);
+                }
+                if let Some(step) = &mut self.step {
+                    step.computed = Some((checks.clone(), failures));
                 }
                 for (v, sids) in checks {
                     for s in sids {
@@ -2447,6 +2997,7 @@ impl<'a> Validator<'a> {
                     }
                 }
             }
+            _ => {}
         }
     }
 
@@ -2552,6 +3103,9 @@ impl<'a> Validator<'a> {
         }
         self.ranges = PredicateRanges::new(self.data.graph(), ids.len());
         for &id in ids {
+            if self.limits.stopped(out.len()) {
+                break;
+            }
             let term = OnceCell::new();
             let focus = Focus::Indexed(id, &term);
             for &(child, components) in &properties {
@@ -2598,9 +3152,17 @@ impl<'a> Validator<'a> {
             // append results even when this is the only targeted shape.
             let sole_batch =
                 self.shapes.targeted.len() == 1 && self.data.pred_id(&sh("shape")).is_none();
-            plan.emit_targets(&mut ranges, sole_batch, ids, constraint, stamp, out);
+            for ids in ids.chunks(self.limits.stride(ids.len())) {
+                if self.limits.stopped(out.len()) {
+                    break;
+                }
+                plan.emit_targets(&mut ranges, sole_batch, ids, constraint, stamp, out);
+            }
         } else if let Some(test) = prepared.indexed_exists(ranges.data, constraint) {
             for &id in ids {
+                if self.limits.stopped(out.len()) {
+                    break;
+                }
                 if let Some((node, fields)) = test.solution(&mut ranges, id, constraint) {
                     out.push(stamp(node, fields));
                 }
@@ -2685,7 +3247,7 @@ impl<'a> Validator<'a> {
         focus: &Term,
         values: &[Term],
         cidx: usize,
-        args: &[Option<Term>],
+        args: &[(usize, Term)],
         path_validator: Option<&PreparedComponentValidator>,
         out: &mut Vec<ValidationResult>,
     ) {
@@ -2713,11 +3275,9 @@ impl<'a> Validator<'a> {
 
         // Parameter pre-bindings, common to every value node / the SELECT run.
         // `$paramName` ← bound arg; absent optionals contribute no binding.
-        let param_bindings = comp
-            .parameters
+        let param_bindings = args
             .iter()
-            .zip(args.iter())
-            .filter_map(|(p, arg)| arg.as_ref().map(|term| (p.var.as_str(), term)));
+            .map(|(p, term)| (comp.parameters[*p].var.as_str(), term));
         // `$PATH` (SHACL §6.3): a property PATH, not a term, so it cannot ride the
         // VALUES table the `$this`/`$value`/`$paramName` bindings use. Instead the
         // chosen validator is RE-PARSED per property shape with the path's SPARQL
@@ -3775,6 +4335,46 @@ mod tests {
             assert_eq!(format!("{report:?}"), format!("{reference:?}"));
             assert_eq!(report.results.len(), violations);
             assert_eq!(report.conforms, violations == 0);
+        }
+    }
+
+    /// Every way in which one shape refers to another, with cycles, shared shapes,
+    /// repeated values and statement overrides.
+    #[test]
+    fn heap_frames_match_the_call_stack() {
+        let shapes = ttl("
+            ex:A sh:targetClass ex:T ; sh:message 'A' ;
+                sh:property [ sh:path ex:next ; sh:minCount 1 ; sh:node ex:A ],
+                            [ sh:path ex:next ; sh:property ex:Name ; sh:not ex:Bad ] ;
+                sh:property ex:Name, ex:Members, ex:Loop ;
+                sh:node ex:B {| sh:message 'node of A' ; sh:severity sh:Warning |} .
+            ex:B sh:or ( ex:Bad ex:Named ex:C ) ; sh:xone ( ex:Named ex:C ) ; sh:and ( ex:B ex:C ex:C ) .
+            ex:C sh:property [ sh:path ex:next ; sh:someValue ex:Bad ] ; sh:node ex:A .
+            ex:Name sh:path ex:name ; sh:minCount 1 ; sh:datatype ex:none .
+            ex:Named sh:property ex:Name ; sh:deactivated false .
+            ex:Bad sh:in ( ex:b ) ; sh:condition ex:Gate .
+            ex:Gate sh:property [ sh:path ex:next ; sh:maxCount 1 ] .
+            ex:Loop sh:path ex:next ; sh:property ex:Loop, ex:Name .
+            ex:Members sh:path ex:list ; sh:memberShape ex:Member .
+            ex:Member sh:property [ sh:path ex:name ; sh:minCount 1 ], ex:Members ; sh:node ex:Bad .
+            ex:Q sh:targetNode ex:a, ex:b ;
+                sh:property [ sh:path ex:next ; sh:qualifiedValueShape ex:Bad ;
+                              sh:qualifiedMinCount 1 ; sh:qualifiedValueShapesDisjoint true ],
+                            [ sh:path ex:next ; sh:qualifiedValueShape ex:Gate ;
+                              sh:qualifiedMaxCount 0 ; sh:qualifiedValueShapesDisjoint true ],
+                            [ sh:path ex:next ; sh:reifierShape ex:Named ] .
+            ex:W sh:targetWhere ex:Gate ; sh:node ex:Bad .");
+        let data = ttl("
+            ex:a a ex:T ; ex:next ex:b, ex:c ; ex:list ( ex:b ex:b ex:c ) .
+            ex:b a ex:T ; ex:next ex:a {| ex:name 'r' |} ; ex:name 'b' .
+            ex:c a ex:T ; ex:next ex:c {| ex:by ex:a |} ; ex:list ( ex:a ) .");
+        let native = format!("{:?}", crate::validate(&data, &shapes));
+        assert!(native.contains("QualifiedMaxCount") && native.contains("node of A"));
+        for depth in 0..4 {
+            FORCE_NATIVE_DEPTH.with(|d| d.set(Some(depth)));
+            let heap = format!("{:?}", crate::validate(&data, &shapes));
+            FORCE_NATIVE_DEPTH.with(|d| d.set(None));
+            assert_eq!(heap, native, "call depth {depth}");
         }
     }
 

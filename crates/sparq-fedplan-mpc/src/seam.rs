@@ -6,8 +6,9 @@
 //! logic**. Phase 2 (sq-fix4) makes the **source-selection adapter** real (it lives in
 //! [`crate::selection`]). Phase 3 (sq-i1wh2) makes the **disclosed/hidden routing pass** real
 //! (it lives in [`crate::routing`]). Phase 4 (sq-pwr.2) makes the **leakage-envelope assembly +
-//! dual ratification** real (it lives in [`crate::envelope`]). Phase 5 (sq-1fo4) lands only its
-//! *canonicalisation* half in [`crate::binding`]; its **soundness** half stays a deferred stub: a
+//! dual ratification** real (it lives in [`crate::envelope`]). Phase 5 has the plan commitment
+//! (sq-1fo4, [`crate::binding`]) and the signed binding (#4853, [`crate::signed_plan`]); its
+//! **proof** step stays a deferred stub: a
 //! function with its real signature returning `Err(`[`SeamError::Deferred`]`)` naming the phase
 //! and the gates it waits on. The stub **compiles and is callable**, performs NO MPC, reveals
 //! NOTHING, and never panics (no `todo!()` / `unimplemented!()`): a caller gets an honest typed
@@ -24,11 +25,13 @@
 //!   [`ratify_envelope`](crate::ratify_envelope) — Phase 4 (**implemented**, sq-pwr.2): collect
 //!   what the chosen routing reveals into a declared [`LeakageEnvelope`], then the holder
 //!   fail-closed + verifier dual ratification. See [`crate::envelope`].
-//! * [`commit_plan`](crate::commit_plan) + [`revalidate_plan`](crate::revalidate_plan) — Phase 5
-//!   (**canonicalisation half only**, sq-1fo4): a deterministic, domain-separated commitment to
-//!   the produced plan and a fail-closed re-validation of a recomputed plan against it. The
-//!   soundness half, [`bind_plan_to_proof`](crate::bind_plan_to_proof), is **deferred**. See
-//!   [`crate::binding`].
+//! * [`commit_plan`](crate::commit_plan) + [`revalidate_plan`](crate::revalidate_plan) — Phase 5a
+//!   (sq-1fo4): a deterministic, domain-separated commitment to the produced plan and a
+//!   fail-closed re-validation of a recomputed plan against it. See [`crate::binding`].
+//! * [`accept_plan`](crate::accept_plan) — Phase 5b (#4853): each holder and the verifier
+//!   recompute the plan and get the parameters that put it into the signed run terms. See
+//!   [`crate::signed_plan`].
+//! * [`bind_plan_to_proof`](crate::bind_plan_to_proof) — Phase 5c, the proof step: **deferred**.
 //!
 //! NONE of these makes a soundness/privacy claim; the privacy-bearing posture is research-grade
 //! and audit-gated (sq-9hrn / sq-qhy4). See the crate `README.md` and
@@ -40,6 +43,8 @@ use std::collections::BTreeSet;
 
 use sparq_mpc::backend::OperatorClass;
 use sparq_mpc::pipeline::OperatorRouting;
+
+use crate::binding::PlanDivergence;
 
 /// Which seam phase a [`SeamError`] came from. Naming the phase in the error value (not just a
 /// doc-comment) keeps the failure auditable at the call site — the same honesty discipline as
@@ -60,7 +65,7 @@ pub enum SeamPhase {
     SourceCombination,
     /// Phase 5 — the untrusted-plan binding + soundness re-validation
     /// ([`commit_plan`](crate::commit_plan) / [`revalidate_plan`](crate::revalidate_plan) /
-    /// the still-deferred [`bind_plan_to_proof`](crate::bind_plan_to_proof)). sq-1fo4.
+    /// [`accept_plan`](crate::accept_plan) / the still-deferred [`bind_plan_to_proof`](crate::bind_plan_to_proof)). sq-1fo4.
     PlanBinding,
 }
 
@@ -80,7 +85,7 @@ impl SeamPhase {
 /// The seam's error type. [`SeamError::Deferred`] is the honest typed channel a *deferred* phase
 /// stub returns (it carries the [`SeamPhase`] and the `gated_on` issues/audits, so a caller learns
 /// WHY the phase is unavailable rather than hitting a panic or a fabricated result). It is
-/// returned today by [`bind_plan_to_proof`](crate::bind_plan_to_proof) — Phase 5's soundness half,
+/// returned today by [`bind_plan_to_proof`](crate::bind_plan_to_proof) — Phase 5's proof step,
 /// which stays gated on the collaborative proof plus the sq-qhy4 / sq-9hrn audits.
 /// [`SeamError::DescriptorMismatch`] is the *real* error variant
 /// — the implemented source-selection adapter (Phase 2), the routing pass (Phase 3), and the
@@ -128,6 +133,19 @@ pub enum SeamError {
         /// The predicate it reads.
         predicate: String,
     },
+    /// The plan that the planner claims is not the one the caller recomputed. The list is never
+    /// empty. Returned by [`accept_plan`](crate::accept_plan).
+    PlanDiverged(Vec<PlanDivergence>),
+    /// The run has another number of operators than the plan, or its operator at `index` has
+    /// another label, route or class, or does not read the private input as the plan says. Returned by [`plan_query`](crate::plan_query) and
+    /// [`accept_plan`](crate::accept_plan).
+    RunRoutedDifferently {
+        /// The first position at which the two differ.
+        index: usize,
+    },
+    /// A holder's disclosure policy or the verifier's budget refuses the plan. Never holds
+    /// [`RatificationOutcome::Ratified`]. Returned by [`accept_plan`](crate::accept_plan).
+    PlanNotRatified(RatificationOutcome),
 }
 
 impl std::fmt::Display for SeamError {
@@ -163,6 +181,27 @@ impl std::fmt::Display for SeamError {
                 "sparq-fedplan-mpc: operator {operator} reads {predicate}, which no pattern of \
                  this BGP asks for; route it over the selection of the whole query"
             ),
+            // The entries name predicates of the query, so they stay out of a message that may
+            // end up in a log.
+            SeamError::PlanDiverged(divergences) => write!(
+                f,
+                "sparq-fedplan-mpc: the claimed plan differs from the recomputed one in {} place(s)",
+                divergences.len()
+            ),
+            SeamError::RunRoutedDifferently { index } => write!(
+                f,
+                "sparq-fedplan-mpc: operator {index} of the run is not the one in the plan, is \
+                 routed differently or reads something else"
+            ),
+            SeamError::PlanNotRatified(outcome) => {
+                let detail = match outcome {
+                    RatificationOutcome::Ratified => "no reason given",
+                    RatificationOutcome::HolderRejected { detail, .. }
+                    | RatificationOutcome::ParticipationMismatch { detail, .. }
+                    | RatificationOutcome::VerifierRejected { detail, .. } => detail,
+                };
+                write!(f, "sparq-fedplan-mpc: the plan is not ratified: {detail}")
+            }
         }
     }
 }

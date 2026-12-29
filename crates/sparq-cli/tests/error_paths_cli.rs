@@ -157,6 +157,21 @@ fn reason_datalog_without_the_feature_exits_2() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Without the opt-in `reason-profile` feature, `reason --profile` names it instead of running an
+/// unprofiled closure. The feature-ON half lives in `reason_profile_cli.rs`.
+#[cfg(not(feature = "reason-profile"))]
+#[test]
+fn reason_profile_without_the_feature_exits_2() {
+    let dir = scratch("reason-profile-without-feature");
+    let data = write_nt(&dir);
+    assert_contract(
+        &["reason", s(&data), "ntriples", "owl", "--profile"],
+        2,
+        "opt-in `reason-profile` cargo feature",
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// (sq-p4zci) A bare `datalog` with no rules file is a USAGE error naming the
 /// syntax, in BOTH feature states — the rules-file argument is not optional, and falling through
 /// to the profile parser would report the far less useful "unknown reasoning profile". The
@@ -170,5 +185,19 @@ fn reason_datalog_without_a_rules_file_exits_2() {
         2,
         "--reason datalog:<rules.dlog>",
     );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// (sq-lsp7k.2.3) `--shapes` without a file is a usage error in both feature states.
+/// Without the opt-in `shacl` feature the flag is refused by name, not ignored.
+#[test]
+fn shapes_flag_misuse_exits_2() {
+    let dir = scratch("shapes-flag");
+    let data = write_nt(&dir);
+    let query = "ASK { ?s ?p ?o }";
+    assert_contract(&["query", s(&data), "ntriples", query, "--shapes"], 2, "needs a SHACL shapes file");
+    assert_contract(&["query-mmap", s(&dir), query, "--shapes"], 2, "needs a SHACL shapes file");
+    #[cfg(not(feature = "shacl"))]
+    assert_contract(&["query", s(&data), "ntriples", query, "--shapes", s(&data)], 2, "opt-in `shacl` cargo feature");
     let _ = std::fs::remove_dir_all(dir);
 }

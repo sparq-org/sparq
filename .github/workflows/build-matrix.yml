@@ -105,6 +105,7 @@ jobs:
     # Native npm assembly requires arm64-linux too when requested.
     # `binary` mode (dist.yml) stays all-blocking: scripts/sparq-launch.sh falls back across
     # tiers, so a missing tier there could select a binary the CPU cannot run.
+    # swallow-ok: only the soft archive rows described above; `hashes` re-checks the rest.
     continue-on-error: ${{ inputs.mode == 'archive' && matrix.soft && !(inputs.solid-server-native && matrix.tier == 'arm64-linux') }}
     strategy:
       fail-fast: false
@@ -113,7 +114,7 @@ jobs:
           # ---- Apple ----
           # Apple silicon (M1-M4): ONE binary, no target-cpu (Darwin baseline already enables
           # every Apple-silicon feature - measured; see research/hardware/optimization-findings.md).
-          - { tier: arm64-darwin,     os: macos-14,         target: aarch64-apple-darwin,      cpu: "",          ext: "", soft: false }
+          - { tier: arm64-darwin,     os: macos-15,         target: aarch64-apple-darwin,      cpu: "",          ext: "", soft: false }
           # Intel Macs: x86-64-v3 (every Intel Mac since ~2015 / Haswell has AVX2).
           # macos-*-intel is the supported Intel runner line (the retired macos-13 label is gone).
           - { tier: x64-darwin,       os: macos-15-intel,   target: x86_64-apple-darwin,       cpu: x86-64-v3,   ext: "", soft: false }
@@ -132,7 +133,7 @@ jobs:
           # Windows on ARM - cross-compiled from the x64 runner (MSVC cross-links; no cross/QEMU).
           - { tier: win-arm64,        os: windows-latest,   target: aarch64-pc-windows-msvc,   cpu: "",          ext: ".exe", soft: true }
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
       - name: Install Rust + target
@@ -144,7 +145,7 @@ jobs:
       # INTO the released binary, so the shipped artifact is self-describing for post-build audit
       # (`cargo audit bin <file>` / `auditable info <file>`). Negligible size cost; no runtime overhead.
       - name: Install cargo-auditable
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: cargo-auditable
       - name: Build sparq-cli + sparq-server (${{ matrix.cpu || 'default-cpu' }})

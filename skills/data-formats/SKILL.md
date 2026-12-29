@@ -55,7 +55,9 @@ dictionary entries survive deletion and compaction.
 representation, including the existing checked BCE range. For exact value decisions,
 use `temporal::ExactTimeline`, `ExactTemporal`, or `Graph::exact_temporal_value(id)`.
 These borrow the original fraction and compare integer seconds plus lexical digits,
-without allocation; work is linear in literal length. Legacy `Timeline`/`Temporal`
+without allocation; work is linear in literal length. `ExactTimeline::whole_micros()`
+gives an integer that never contradicts `compare_total`, for abbreviated sort keys; values
+in the same microsecond still need the full comparison. Legacy `Timeline`/`Temporal`
 and `Graph::temporal_value` contain approximate floating values; vector/cache consumers
 retain them, but query equality/order must use the exact keys. `year_within_capacity`
 checks an explicit year range separately from ordinary datatype validity.
@@ -200,11 +202,24 @@ use sparq_core::Graph;
 //   without it those strings also error rather than mis-parsing. sq-oy1f.4: the
 //   `sparq-cli` and `sparq-server` BINARIES enable `jsonld` by DEFAULT (a maintainer-directed
 //   exception), so they read/write JSON-LD out of the box; a library embedder opts in explicitly.
+//   Every JSON-LD loader (`load_reader` included: it reads JSON-LD whole first) refuses, with an
+//   `Err` and before parsing, a document whose arrays and objects nest more than 128 levels deep,
+//   whose `@context` chains term definitions more than 128 long or holds an array of more than
+//   128 entries, or that uses `@import` (`sparq_jsonld::untrusted`).
 //   sq-f47w1 (survey §B1): RDF/XML ("rdfxml"/"rdf-xml"/"application/rdf+xml")
 //   likewise needs the OPT-IN `rdfxml` feature on `sparq-core` (OFF by default — it links
 //   `oxrdfxml`/`quick-xml`, kept off the lean wasm bundle); without it those strings error
 //   rather than mis-parsing. RDF/XML has no named-graph syntax, so it loads via `load_str` /
 //   `parse_to_triples` (not the dataset path), serial-only (XML is not line-delimited).
+//   A document that would expand to far more text than it contains (`<!ENTITY>` definitions, a long
+//   namespace or value used many times) or that nests triple terms more than 128 or elements
+//   more than 2,048 deep, or has more than 1,000 attributes on an element or 1,000 namespace
+//   declarations in scope, is refused with an `Err`. Namespace entities such as `&owl;` are unaffected.
+//   Turtle, TriG, N-Triples and N-Quads loaders have no such limit, since bulk loads trust their
+//   input. For an untrusted document call `sparq_core::untrusted::check_untrusted(bytes, format,
+//   base)` first (feature `untrusted-rdf`, implied by `rdfxml`). Code that calls `oxttl` or
+//   `oxrdfxml` itself has the same checks in `sparq_jsonld::rdf_text` and
+//   `sparq_core::untrusted::rdfxml`.
 let ttl = r#"@prefix ex: <http://ex/> .
 ex:alice ex:knows ex:bob ."#;
 let g = Graph::load_str(ttl, "turtle").expect("parse");

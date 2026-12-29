@@ -99,3 +99,10 @@
   crate: "sparq-kb"
   features: "literature,validate"
   test: true
+
+# Executor for tests/core_connector.rs and the command-runner tests in
+# src/literature/extract_live.rs. They use fixtures and local processes, not the network.
+- name: "sparq-kb (literature-live)"
+  crate: "sparq-kb"
+  features: "literature-live"
+  test: true
