@@ -10,6 +10,7 @@ use crate::disclosure::{configuration, credential_root};
 use ciborium::Value as Cbor;
 use oxrdf::{Term, Triple};
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+use rand_core::{OsRng, RngCore};
 use sha2::{Digest as _, Sha256};
 use sparq_proved_evaluator_model::authenticated_rdf::RDFC_LIMITS;
 use sparq_proved_evaluator_model::authenticated_rdf::sd::{
