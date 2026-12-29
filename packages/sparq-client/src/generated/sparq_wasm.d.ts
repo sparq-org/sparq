@@ -138,16 +138,14 @@ export class Store {
      */
     count(sparql: string): number;
     /**
-     * sq-q4apb (#2396): derives one complete `FormDescription`
-     * (SHACL-to-form, DASH widget scoring) from serialized workspace snapshots —
-     * the hosted-web half of the GUI forms bridge (desktop uses the Tauri
-     * `derive_form` command; `forms-bridge.ts` feature-detects this method).
+     * Derives a `FormDescription` from serialized data and shapes.
+     * Validation requires the separate forms workspace.
      *
      * `data` / `shapes` are RDF documents in `format` (the syntaxes
      * [`Store::load`] accepts; named graphs are preserved dataset-style).
      * `focus` is an absolute IRI or a `_:`-prefixed blank-node label.
      * `options_json` is the snake_case `{"mode": "edit"|"view", "shape"?: …}`
-     * object described in the module docs. Stateless one-shot: the receiver's
+     * object. Stateless one-shot: the receiver's
      * stored triples are not consulted.
      *
      * Returns the derived `FormDescription` as its serde JSON string, verbatim
@@ -155,10 +153,7 @@ export class Store {
      * groups, or widgets). Errors — an unparseable graph, focus, shape, or
      * options document — throw a `JsError`; there is no demo-data fallback.
      *
-     * Available only when the crate is built with the OPT-IN `forms` feature —
-     * the hosted `/app` + site bundle (js `build:wasm`) enables it; the lean
-     * default bundle does not, and there this method is simply absent (which is
-     * exactly what `forms-bridge.ts` feature-detects).
+     * Available with the `forms` feature.
      */
     deriveForm(data: string, shapes: string, focus: string, format: string, options_json: string): string;
     /**
@@ -429,27 +424,6 @@ export class Store {
      * materialised inside wasm before the first batch; the bound is on the JS-side copy.
      */
     queryQuadsChunks(sparql: string, batch_size: number): QuadChunks;
-    /**
-     * Reviews an edit to a derived form on a copy-on-write overlay, without
-     * changing this store: validates the edited values, optionally checks the whole
-     * result against all shapes (guard mode), and returns the one SPARQL update
-     * that commits exactly what was reviewed, to run with
-     * [`updateInPlace`](Self::update_in_place).
-     *
-     * `request_json` is
-     * `{"focus": node, "form"?: options, "edit"?: {"before"?, "edited"?, "patch"?},
-     * "options"?: {"guard"?, "rederive"?, "working_copy"?, "load_working_copy"?},
-     * "data"?, "shapes"?, "format"?}`. `form` takes the [`deriveForm`](Self::derive_form)
-     * options and `edit` the descriptions it returned with `"blank_nodes": "source"`.
-     * Unlike `deriveForm`, a request without `data` is about THIS store's triples, so
-     * the live workspace need not be serialized for each edit; `shapes` defaults to
-     * the data graph. Returns the `sparq_forms::Review` serde JSON verbatim: an edit
-     * that cannot be written has `refusals`, which is not the same as one with
-     * nothing to write.
-     *
-     * Available only with the OPT-IN `forms` feature.
-     */
-    reviewForm(request_json: string): string;
     /**
      * sq-fe1s / sq-ixc3.5: serialises the store's contents to a **Turtle**,
      * **TriG**, or **JSON-LD** document string.
@@ -730,7 +704,6 @@ export interface InitOutput {
     readonly store_queryCursor: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly store_queryQuads: (a: number, b: number, c: number) => [number, number, number, number];
     readonly store_queryQuadsChunks: (a: number, b: number, c: number, d: number) => [number, number, number];
-    readonly store_reviewForm: (a: number, b: number, c: number) => [number, number, number, number];
     readonly store_serialize: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly store_serializeCompact: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly store_serializeFramed: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];

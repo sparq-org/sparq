@@ -462,7 +462,7 @@ jobs:
           done
 
   wasm:
-    name: wasm build (sparq-wasm + sparq-reason-wasm + sparq-rsp-wasm + sparq-text-wasm + sparq-shacl-wasm + sparq-solid)
+    name: wasm build (sparq-wasm + sparq-reason-wasm + sparq-rsp-wasm + sparq-text-wasm + sparq-forms-wasm + sparq-shacl-wasm + sparq-solid)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -600,6 +600,10 @@ jobs:
         run: cargo build -p sparq-text-wasm --target wasm32-unknown-unknown
       - name: clippy (wasm32 target, sparq-text-wasm, deny warnings)
         run: cargo clippy -p sparq-text-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - name: Build sparq-forms-wasm for the browser target
+        run: cargo build -p sparq-forms-wasm --target wasm32-unknown-unknown
+      - name: clippy (wasm32 target, sparq-forms-wasm, deny warnings)
+        run: cargo clippy -p sparq-forms-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
       # The federated query planner bundle (sparq-fedplan behind a JSON API). Single feature state.
       - name: Build sparq-fedplan-wasm for the browser target
         run: cargo build -p sparq-fedplan-wasm --target wasm32-unknown-unknown
@@ -677,6 +681,9 @@ jobs:
       - name: Headless wasm tests (wasm-pack test --node)
         working-directory: crates/sparq-wasm
         run: wasm-pack test --node
+      - name: Test Store.deriveForm in Node
+        working-directory: crates/sparq-wasm
+        run: wasm-pack test --node --features forms
       # sq-yqi1 (#162): run the headless wasm tests WITH the shacl feature
       # so the real exported `Store::validate(...)` binding is exercised in a genuine
       # wasm runtime (conforming + violating reports + the JsError parse-error arm).
@@ -735,6 +742,9 @@ jobs:
       # `cargo build --target wasm32` never runs.
       - name: Headless wasm tests (sparq-text-wasm, wasm-pack test --node)
         working-directory: crates/sparq-text-wasm
+        run: wasm-pack test --node
+      - name: Headless wasm tests (sparq-forms-wasm, wasm-pack test --node)
+        working-directory: crates/sparq-forms-wasm
         run: wasm-pack test --node
       # Drive the REAL #[wasm_bindgen] FederationPlanner export
       # (crates/sparq-fedplan-wasm/tests/web.rs), including the thrown Error the native

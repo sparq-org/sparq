@@ -1,3 +1,4 @@
+#![cfg(feature = "review")]
 //! RDF 1.2 annotations and base directions, `sh:values`, display labels and the
 //! classes a new value can have.
 

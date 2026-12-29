@@ -1,0 +1,59 @@
+import { withBasePath } from "./base-path.js";
+
+interface Workspace {
+  deriveForm(focus: string, options: string, shapes?: string): string;
+  reviewForm(request: string): string;
+  free(): void;
+}
+
+type Constructor = new (data: string, format: string) => Workspace;
+
+let attempt = 0;
+async function loadForms(): Promise<Constructor> {
+  const base = withBasePath("/wasm/forms/sparq_forms_wasm");
+  // Browsers remember failed imports by URL. A retry needs a fresh one.
+  const glue = base + ".js" + (attempt ? "?retry=" + attempt : "");
+  try {
+    const mod = await import(/* webpackIgnore: true */ glue);
+    await mod.default({ module_or_path: base + "_bg.wasm" });
+    return mod.FormWorkspace;
+  } catch (cause) {
+    attempt++;
+    throw new Error("Could not load the forms bundle. Try again.", { cause });
+  }
+}
+
+/** One tool owns one parsed snapshot. Only a derivation can replace it. */
+export function createFormCache(load = loadForms) {
+  let loading: Promise<Constructor> | undefined;
+  let current: { data: string; format: string; workspace: Workspace } | undefined;
+  let generation = 0;
+
+  function release() {
+    current?.workspace.free();
+    current = undefined;
+  }
+
+  return {
+    async derive(data: string, shapes: string, focus: string, format: string, options: string) {
+      const ticket = ++generation;
+      if (current?.data !== data || current.format !== format) release();
+      loading ??= load().catch((cause) => {
+        loading = undefined;
+        throw cause;
+      });
+      const FormWorkspace = await loading;
+      if (ticket !== generation) throw new Error("Form request superseded.");
+      current ??= { data, format, workspace: new FormWorkspace(data, format) };
+      return current.workspace.deriveForm(focus, options, shapes === data ? undefined : shapes);
+    },
+    review(request: string, data: string) {
+      if (!current || current.data !== data) throw new Error("The form workspace changed.");
+      return current.workspace.reviewForm(request);
+    },
+    free() {
+      generation++;
+      release();
+    },
+  };
+}

@@ -1,3 +1,4 @@
+#![cfg(feature = "review")]
 //! Live-validation coverage for `derive_form_validated` (sq-lsp7k.1.3).
 
 use oxrdf::{NamedNode, Term};

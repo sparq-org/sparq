@@ -127,13 +127,29 @@ tags are lower-cased as the store does. One bad term or path refuses the whole e
 
 ### Hosts
 
-Feature `host` adds `sparq_forms::host::{derive, review}`: JSON strings in, serde
-JSON out. The Tauri commands `derive_form`/`review_form` and the wasm methods
-`Store.deriveForm`/`Store.reviewForm` (see
-[`javascript-wasm`](../javascript-wasm/SKILL.md)) both call it, so a renderer gets
-the same document from either. Each serialized data or shapes graph goes through
-`sparq_core::untrusted::check_untrusted` before dataset loading. A refusal names
-the graph and the limit it exceeded.
+`review` is a default feature. Disable default features for derivation alone,
+including annotations, labels, computed values and class choices. Feature `host`
+adds `host::derive`, `HostOptions::from_json` and `host::Workspace::new(data, format)`.
+Use `HostOptions::from_fields` with an existing JSON reader. Each supplied RDF
+document goes through `sparq_core::untrusted::check_untrusted` before loading.
+Without `review`, requesting validation is an error.
+
+With both features, `host::review` and `Workspace::review` accept a JSON
+`ReviewRequest`. The desktop commands are `derive_form` and `review_form`.
+The web workbench loads [sparq-forms-wasm](../../crates/sparq-forms-wasm/README.md)
+on first derivation. Keep one `new FormWorkspace(data, format)` per snapshot.
+
+- `deriveForm(focus, optionsJson, shapes?)` returns `FormDescription` JSON. Pass
+  `{"validate":true,"blank_nodes":"source"}` as JSON text for editing. Omit
+  `shapes` to use the held graph or supply a document in the same format.
+- `reviewForm(requestJson)` returns `Review` JSON. Omit `data` to review against
+  the snapshot. A request with its own data uses it for that call only.
+  `shapes` defaults to the chosen data graph. Request format defaults to N-Quads.
+- Call `free()` when replacing the workspace. Apply the reviewed update through
+  the store after checking the epoch, refusals and guard results.
+
+The [npm Store](../javascript-wasm/SKILL.md) exposes stateless `deriveForm`
+with feature `forms`. Validation and review require the separate workspace.
 
 ## The description
 

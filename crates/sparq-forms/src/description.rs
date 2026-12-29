@@ -6,7 +6,6 @@
 //! form, and the model round-trips through JSON losslessly (`Deserialize` is
 //! derived so the F6 agent surface can echo edits back).
 
-use crate::changes::ChangeSet;
 use oxrdf::{BaseDirection, Term};
 use serde::{Deserialize, Serialize};
 
@@ -120,6 +119,40 @@ pub struct ShapeChoice {
     pub label: Option<String>,
     /// Why the shape applies.
     pub via: ShapeVia,
+}
+
+/// One triple, structured for JSON consumers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TripleRef {
+    pub subject: TermRef,
+    /// The predicate IRI, without angle brackets.
+    pub predicate: String,
+    pub object: TermRef,
+}
+
+/// Triples to add to and remove from the default graph.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeSet {
+    #[serde(default)]
+    pub added: Vec<TripleRef>,
+    #[serde(default)]
+    pub removed: Vec<TripleRef>,
+}
+
+impl ChangeSet {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty()
+    }
+
+    #[cfg(feature = "review")]
+    pub(crate) fn refs_mut(&mut self) -> impl Iterator<Item = &mut TermRef> {
+        self.added
+            .iter_mut()
+            .chain(&mut self.removed)
+            .flat_map(|triple| [&mut triple.subject, &mut triple.object])
+    }
 }
 
 /// The kind of a form group (renderers may style them differently).
@@ -354,6 +387,7 @@ pub struct Suggestion {
     pub update: Option<String>,
 }
 
+#[cfg(feature = "review")]
 /// Why an edit could not be written, in a form a program can branch on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -379,6 +413,7 @@ pub enum RefusalReason {
     Annotation,
 }
 
+#[cfg(feature = "review")]
 /// An edit that was not turned into an update, and why.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Refusal {
@@ -395,6 +430,7 @@ pub struct Refusal {
     pub value: Option<TermRef>,
 }
 
+#[cfg(feature = "review")]
 impl Refusal {
     pub(crate) fn new(reason: RefusalReason, message: impl Into<String>) -> Self {
         Refusal {
@@ -407,12 +443,14 @@ impl Refusal {
     }
 }
 
+#[cfg(feature = "review")]
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
     }
 }
 
+#[cfg(feature = "review")]
 impl std::error::Error for Refusal {}
 
 /// One field of the form (per property shape, or per off-shape predicate).
@@ -453,7 +491,7 @@ pub struct FormField {
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub hidden: bool,
     /// `dash:composite true` on the property shape: the values are parts of this
-    /// node, so removing one also deletes its own triples (see [`crate::review`]).
+    /// node, so removing one also deletes its own triples.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub composite: bool,
     /// `sh:defaultValue` on the property shape, carried verbatim: the seed

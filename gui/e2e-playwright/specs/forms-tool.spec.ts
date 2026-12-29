@@ -6,9 +6,14 @@ const EX = "http://example.org/";
 
 test.describe("forms-tool (desktop persona)", () => {
   test.beforeEach(async ({ page }) => {
+    const fetched: string[] = [];
+    page.on("request", (req) => {
+      if (req.url().includes("sparq_forms_wasm")) fetched.push(req.url());
+    });
     await page.locator('[data-tool="forms"]').click();
     await expect(page.locator('[data-tool-panel="forms"]')).toBeVisible();
     await expect(page.locator('[data-form-field="Workspace name"]')).toBeVisible();
+    expect(fetched).toEqual([]);
   });
 
   test("focus, mode, and shape changes re-invoke Tauri with the complete workspace request", async ({

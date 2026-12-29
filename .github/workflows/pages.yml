@@ -147,6 +147,10 @@ jobs:
         uses: ./.github/actions/wasm-bundle
         with:
           bundle: text
+      - name: Provide the GUI forms wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: forms
 
       # Build the federated query planner bundle (crates/sparq-fedplan-wasm) that the federation
       # demo on /capabilities loads when it opens. Handled like the W-text bundle above.

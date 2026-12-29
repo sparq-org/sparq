@@ -51,8 +51,8 @@ const n = store.count("SELECT ?s WHERE { ?s a <http://ex/Person> }"); // lazy, n
   lean bundle small (`--features jsonld`). The `shacl` feature (also OFF) exposes the stateless
   `Store.validate(data, shapes, format)` and `Store.validateStore(shapes, format)` for the live store.
   The `count()` family reads the sorted indexes lazily.
-- **[Forms](../../skills/shacl-forms/SKILL.md)** (`forms`, full npm bundles). `store.deriveForm` shows annotations,
-  labels, computed values, direction and concrete classes. `store.reviewForm` checks a draft against the live store before commit.
+- **[Forms](../../skills/shacl-forms/SKILL.md)** (`forms`, full npm bundles). `store.deriveForm` derives a description from snapshots.
+  `"validate": true` throws. Use [FormWorkspace](../sparq-forms-wasm/README.md) for validation and editing.
 - **Opt-in serialiser.** The `serialize-rdf` feature (OFF by default) exposes
   `Store.serialize(format, pretty, indent, abbreviate, prefixes?)` — the store's contents
   as a **Turtle** (default graph), **TriG** (whole dataset), or **JSON-LD** (whole dataset)

@@ -1,3 +1,4 @@
+#![cfg(feature = "review")]
 //! `review`: live validation of an edit, guard mode, the commit update, `dash:composite`
 //! and working copies. Every update a review returns is run, so these tests hold
 //! the promise that what was shown is what gets written.

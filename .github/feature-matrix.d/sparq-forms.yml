@@ -2,5 +2,5 @@
 # Run the shared web and desktop JSON contract tests.
 - name: "sparq-forms (host)"
   crate: "sparq-forms"
-  features: "host"
+  features: "host,review"
   test: true

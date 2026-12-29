@@ -1,6 +1,7 @@
 // [GPT-5.6] sq-3eukz — focused host-routing tests for workspace-derived Forms descriptions.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createFormCache } from "./forms-wasm.js";
 
 import {
   deriveFormWith,
@@ -215,4 +216,83 @@ test("a missing review bridge and a malformed review are errors", async () => {
     () => review(REVIEW.replace('"added":[]', '"added":[{}]')),
     /Review\.changes\.added\[0\]/,
   );
+});
+
+function fixture() {
+  const parsed: string[] = [];
+  const freed: string[] = [];
+  class Workspace {
+    data: string;
+    constructor(data: string) {
+      parsed.push(data);
+      this.data = data;
+    }
+    deriveForm(focus: string, options: string, shapes?: string) {
+      assert.equal(shapes, undefined);
+      assert.deepEqual(JSON.parse(options), EDIT_OPTIONS);
+      return focus;
+    }
+    reviewForm(request: string) { return this.data + request; }
+    free() { freed.push(this.data); }
+  }
+  return { parsed, freed, Workspace };
+}
+
+function derive(cache: ReturnType<typeof createFormCache>, data: string, focus = "urn:a") {
+  return cache.derive(data, data, focus, "nquads", JSON.stringify(EDIT_OPTIONS));
+}
+
+test("each snapshot is parsed once across focus changes and reviews", async () => {
+  const { parsed, Workspace } = fixture();
+  const cache = createFormCache(async () => Workspace);
+  await derive(cache, "first");
+  assert.equal(await derive(cache, "first", "urn:b"), "urn:b");
+  assert.equal(cache.review("edit", "first"), "firstedit");
+  assert.equal(cache.review("again", "first"), "firstagain");
+  await derive(cache, "second");
+  assert.deepEqual(parsed, ["first", "second"]);
+  assert.throws(() => cache.review("late", "first"), /workspace changed/);
+});
+
+test("replacing a snapshot frees the previous workspace and closing frees the last", async () => {
+  const { freed, Workspace } = fixture();
+  const cache = createFormCache(async () => Workspace);
+  await derive(cache, "first");
+  await derive(cache, "second");
+  assert.deepEqual(freed, ["first"]);
+  cache.free();
+  assert.deepEqual(freed, ["first", "second"]);
+});
+
+test("loading is lazy and a failed load can be retried", async () => {
+  const { Workspace } = fixture();
+  let attempts = 0;
+  const cache = createFormCache(async () => {
+    if (++attempts === 1) throw new Error("offline");
+    return Workspace;
+  });
+  assert.equal(attempts, 0);
+  await assert.rejects(derive(cache, "first"), /offline/);
+  assert.equal(await derive(cache, "first"), "urn:a");
+  assert.equal(attempts, 2);
+});
+
+test("a slow load drops superseded focus and workspace requests", async () => {
+  const { parsed, Workspace } = fixture();
+  let finish!: () => void;
+  const loading = new Promise<void>((resolve) => { finish = resolve; });
+  const cache = createFormCache(async () => {
+    await loading;
+    return Workspace;
+  });
+  const old = derive(cache, "old");
+  const earlier = derive(cache, "new");
+  const latest = derive(cache, "new", "urn:b");
+  finish();
+  await Promise.all([
+    assert.rejects(old, /superseded/),
+    assert.rejects(earlier, /superseded/),
+    latest.then((focus) => assert.equal(focus, "urn:b")),
+  ]);
+  assert.deepEqual(parsed, ["new"]);
 });

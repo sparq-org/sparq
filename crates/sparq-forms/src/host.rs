@@ -1,16 +1,13 @@
-//! JSON request handling shared by the hosts that serve forms to a browser: the
-//! Tauri commands and the `sparq-wasm` bridge (feature `host`).
-//!
-//! Both hosts pass strings in and return the serde JSON of a [`FormDescription`]
-//! or [`Review`] verbatim, so what a renderer receives does not depend on where
-//! it runs.
-//!
-//! [`FormDescription`]: crate::FormDescription
-//! [`Review`]: crate::Review
+//! JSON requests shared by the desktop and wasm hosts. Feature `host` enables
+//! derivation. Editing and validation also need `review`.
 
-use crate::{BlankNodeLabels, FormEdit, FormOptions, Mode, ReviewOptions, WidgetRegistry};
+use crate::{BlankNodeLabels, FormOptions, Mode, WidgetRegistry};
+#[cfg(feature = "review")]
+use crate::{FormEdit, ReviewOptions};
 use oxrdf::Term;
-use serde::{Deserialize, Serialize};
+#[cfg(feature = "review")]
+use serde::Deserialize;
+use serde::Serialize;
 use serde_json::Value;
 use sparq_core::Graph;
 use sparq_shacl::ShapesModel;
@@ -46,43 +43,54 @@ impl HostOptions {
             .as_object()
             .ok_or("Form options must be a JSON object.")?;
         let member = |name: &str| object.get(name).filter(|value| !value.is_null());
-        let mode = match member("mode") {
-            None => Mode::Edit,
-            Some(mode) => match mode.as_str() {
-                Some("edit") => Mode::Edit,
-                Some("view") => Mode::View,
-                _ => {
-                    return Err(format!(
-                        "Unsupported form mode {mode}; expected \"edit\" or \"view\"."
-                    ))
-                }
-            },
+        let string = |name| {
+            member(name)
+                .map(|v| {
+                    v.as_str()
+                        .ok_or_else(|| format!("Invalid {name} option {v}; expected a string."))
+                })
+                .transpose()
         };
-        let shape = member("shape")
-            .map(|shape| match shape.as_str() {
-                Some(shape) => parse_node(shape, "shape"),
-                None => Err(format!(
-                    "Invalid shape option {shape}; expected an IRI or _:label string."
-                )),
+        let validate = member("validate")
+            .map(|v| {
+                v.as_bool()
+                    .ok_or_else(|| format!("Invalid validate option {v}; expected a boolean."))
             })
-            .transpose()?;
-        let validate = match member("validate") {
-            None => false,
-            Some(validate) => validate.as_bool().ok_or_else(|| {
-                format!("Invalid validate option {validate}; expected a boolean.")
-            })?,
-        };
-        let blank_nodes = match member("blank_nodes") {
-            None => BlankNodeLabels::Renamed,
-            Some(labels) => match labels.as_str() {
-                Some("renamed") => BlankNodeLabels::Renamed,
-                Some("source") => BlankNodeLabels::Source,
-                _ => {
-                    return Err(format!(
-                    "Unsupported blank_nodes option {labels}; expected \"renamed\" or \"source\"."
+            .transpose()?
+            .unwrap_or(false);
+        Self::from_fields(
+            string("mode").map_err(|_| "Unsupported form mode; expected a string.")?,
+            string("shape")?,
+            string("blank_nodes")?,
+            validate,
+        )
+    }
+
+    /// Read the same fields when the host has its own JSON reader.
+    pub fn from_fields(
+        mode: Option<&str>,
+        shape: Option<&str>,
+        blank_nodes: Option<&str>,
+        validate: bool,
+    ) -> Result<Self, String> {
+        let mode = match mode {
+            None | Some("edit") => Mode::Edit,
+            Some("view") => Mode::View,
+            Some(other) => {
+                return Err(format!(
+                    "Unsupported form mode {other:?}; expected edit or view."
                 ))
-                }
-            },
+            }
+        };
+        let shape = shape.map(|node| parse_node(node, "shape")).transpose()?;
+        let blank_nodes = match blank_nodes {
+            None | Some("renamed") => BlankNodeLabels::Renamed,
+            Some("source") => BlankNodeLabels::Source,
+            Some(other) => {
+                return Err(format!(
+                    "Unsupported blank_nodes option {other:?}; expected renamed or source."
+                ))
+            }
         };
         Ok(HostOptions {
             form: FormOptions {
@@ -110,33 +118,64 @@ pub fn derive(
     format: &str,
     options: &HostOptions,
 ) -> Result<String, String> {
-    let data_graph = load(data, format, "data")?;
-    // The workspace sends one snapshot as both.
-    let own_shapes;
-    let shapes_graph = if shapes == data {
-        &data_graph
-    } else {
-        own_shapes = load(shapes, format, "shapes")?;
-        &own_shapes
-    };
-    let focus = parse_node(focus, "focus")?;
-    let model = ShapesModel::parse(shapes_graph);
-    let derive = if options.validate {
-        crate::derive_form_validated
-    } else {
-        crate::derive_form_with_model
-    };
-    let form = derive(
-        &data_graph,
-        shapes_graph,
-        &model,
-        &focus,
-        &options.form,
-        &WidgetRegistry::dash(),
-    );
-    to_json(&form)
+    Workspace::new(data, format)?.derive(focus, options, (shapes != data).then_some(shapes))
 }
 
+/// A parsed data graph shared by successive form requests.
+pub struct Workspace {
+    data: Graph,
+    format: String,
+}
+
+impl Workspace {
+    /// Check and load the snapshot once.
+    pub fn new(data: &str, format: &str) -> Result<Self, String> {
+        Ok(Self {
+            data: load(data, format, "data")?,
+            format: format.into(),
+        })
+    }
+
+    /// Use the data graph as shapes unless a separate document is supplied.
+    pub fn derive(
+        &self,
+        focus: &str,
+        options: &HostOptions,
+        shapes: Option<&str>,
+    ) -> Result<String, String> {
+        let own_shapes = shapes
+            .map(|text| load(text, &self.format, "shapes"))
+            .transpose()?;
+        let shapes_graph = own_shapes.as_ref().unwrap_or(&self.data);
+        let focus = parse_node(focus, "focus")?;
+        let model = ShapesModel::parse(shapes_graph);
+        let derive = if options.validate {
+            #[cfg(not(feature = "review"))]
+            return Err("Form validation requires the review feature.".into());
+            #[cfg(feature = "review")]
+            crate::derive_form_validated
+        } else {
+            crate::derive_form_with_model
+        };
+        let form = derive(
+            &self.data,
+            shapes_graph,
+            &model,
+            &focus,
+            &options.form,
+            &WidgetRegistry::dash(),
+        );
+        to_json(&form)
+    }
+
+    /// Review a request against this snapshot unless it supplies its own data.
+    #[cfg(feature = "review")]
+    pub fn review(&self, request: &str) -> Result<String, String> {
+        review(request, Some(&self.data))
+    }
+}
+
+#[cfg(feature = "review")]
 /// One [`crate::review`] call as JSON.
 #[derive(Debug, Deserialize)]
 pub struct ReviewRequest {
@@ -160,10 +199,12 @@ pub struct ReviewRequest {
     pub options: ReviewOptions,
 }
 
+#[cfg(feature = "review")]
 fn nquads() -> String {
     "nquads".into()
 }
 
+#[cfg(feature = "review")]
 /// Runs the [`ReviewRequest`] in `request`, and returns the [`crate::Review`] as
 /// JSON. `store` is the data graph for a request that carries none.
 pub fn review(request: &str, store: Option<&Graph>) -> Result<String, String> {
@@ -207,4 +248,13 @@ pub fn review(request: &str, store: Option<&Graph>) -> Result<String, String> {
 
 fn to_json(value: &impl Serialize) -> Result<String, String> {
     serde_json::to_string(value).map_err(|error| format!("Could not serialize the form: {error}"))
+}
+
+#[cfg(all(test, not(feature = "review")))]
+#[test]
+fn derivation_only_host_rejects_validation() {
+    let options = HostOptions::from_json(&serde_json::json!({"validate": true})).unwrap();
+    let error = derive("", "", "urn:a", "turtle", &options).unwrap_err();
+    assert!(error.contains("requires the review feature"), "{error}");
+    assert!(derive("", "", "urn:a", "turtle", &HostOptions::default()).is_ok());
 }

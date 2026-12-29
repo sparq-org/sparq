@@ -14,6 +14,7 @@ import { FormRenderer } from "@/components/workbench/form-renderer";
 import { useFormDraft, type StoredForm } from "@/components/workbench/use-form-draft";
 import { useKeptFocus } from "@/components/workbench/use-kept-focus";
 import { useHandoff } from "@/components/workbench/workbench-context";
+import { createFormCache } from "@/lib/forms-wasm";
 import { formLeaveDecision } from "@/lib/form-draft";
 import { FORM_RESOURCE_LIMIT, useEngine, type FormResource } from "@/lib/engine-context";
 import {
@@ -55,8 +56,9 @@ export function FormsTool() {
     snapshotStore,
     listFormResources,
     listFormDrafts,
-    wasmDeriveForm,
   } = useEngine();
+  const [web] = React.useState(() => createFormCache());
+  React.useEffect(() => () => web.free(), [web]);
   const [selection, setSelection] = React.useState<DeriveSelection | null>(null);
   // The form derived from the workspace, or one pasted as JSON; at most one is set.
   const [stored, setStored] = React.useState<StoredForm | null>(null);
@@ -124,7 +126,7 @@ export function FormsTool() {
       ? derivation.state : { kind: "deriving" };
   }
 
-  const form = useFormDraft(stored, deriveState.kind === "deriving");
+  const form = useFormDraft(stored, deriveState.kind !== "ready", web.review);
   const dirty = manual ? manual.edited : form.dirty;
   if (leave && !dirty) setLeave(null);
 
@@ -174,7 +176,10 @@ export function FormsTool() {
   // and shapes input on both hosts, so a store epoch, focus, mode, or shape change replaces the
   // entire validated description returned by Tauri/wasm.
   React.useEffect(() => {
-    if (!ready || selection === null || snapshot === null) return;
+    if (!ready || selection === null || snapshot === null) {
+      web.free();
+      return;
+    }
 
     const generation = ++requestGeneration.current;
     let cancelled = false;
@@ -187,7 +192,7 @@ export function FormsTool() {
         shape: selection.shape,
         format: "nquads",
       },
-      wasmDeriveForm,
+      web.derive,
     )
       .then((result) => {
         if (cancelled || generation !== requestGeneration.current) return;
@@ -222,7 +227,7 @@ export function FormsTool() {
     return () => {
       cancelled = true;
     };
-  }, [ready, selection, snapshot, storeEpoch, wasmDeriveForm]);
+  }, [ready, selection, snapshot, storeEpoch, web]);
 
   const loadManualJson = () => {
     try {
@@ -332,6 +337,17 @@ export function FormsTool() {
                 {deriveState.message}
               </p>
             ) : null}
+            {deriveState.kind === "error" && selection && snapshot !== null ? (
+              <Button
+                type="button" size="sm" variant="outline"
+                onClick={() => {
+                  pickerRef.current?.focus();
+                  setSelection({ ...selection });
+                }}
+              >
+                Retry form
+              </Button>
+            ) : null}
             {ready && resources.length === 0 ? (
               <p className="mt-2 text-xs text-muted-foreground" data-form-no-resources>
                 The active workspace has no subject resources to use as a form focus.
@@ -418,7 +434,7 @@ export function FormsTool() {
                 />
               </>
             ) : form.session ? (
-              <>
+              <div hidden={deriveState.kind === "error"} className="space-y-3">
                 {form.session.draft.mode === "edit" ? (
                   <FormDraftPanel form={form} savedCopies={draftGraphs(selection?.focus)} />
                 ) : null}
@@ -433,7 +449,7 @@ export function FormsTool() {
                     />
                   </ApplySuggestionContext>
                 </fieldset>
-              </>
+              </div>
             ) : null}
           </div>
         </div>

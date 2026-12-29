@@ -1,3 +1,4 @@
+#![cfg(feature = "review")]
 //! Form edit → SPARQL Update integration tests. sq-wn788
 
 use oxrdf::{Literal, NamedNode, Term};

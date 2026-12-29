@@ -188,10 +188,12 @@ pub(crate) fn rename_blank_nodes(
 ) -> std::collections::HashMap<String, String> {
     let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     normalize_form(form, &mut names);
+    #[cfg(feature = "review")]
     normalize_validation(form, &mut names);
     names
 }
 
+#[cfg(feature = "review")]
 fn normalize_validation(
     form: &mut FormDescription,
     names: &mut std::collections::HashMap<String, String>,
@@ -603,7 +605,7 @@ fn annotate(
         return;
     }
     // An annotation can only be written where its value can.
-    let mode = match crate::diff::writable_predicate(field) {
+    let mode = match writable_predicate(field) {
         Some(_) => opts.mode,
         None => Mode::View,
     };
@@ -624,7 +626,7 @@ fn annotate(
             },
             _ => return,
         };
-        let Some(triple) = crate::changes::triple_from_terms(triple).map(Term::from) else {
+        let Some(triple) = crate::terms::triple_from_terms(triple).map(Term::from) else {
             continue;
         };
         let mut reifiers = data.subjects(RDF_REIFIES, &triple);
@@ -1026,4 +1028,19 @@ fn term_of_ref(r: &TermRef) -> Term {
 
 fn term_ref_is(t: &Term, r: &TermRef) -> bool {
     TermRef::from_term(t) == *r
+}
+
+/// The predicate an edit of this field writes, or `None` when it is read-only,
+/// inverse or has a complex path.
+pub(crate) fn writable_predicate(field: &FormField) -> Option<&str> {
+    (field.editable && !field.inverse)
+        .then(|| bare_predicate(&field.path))
+        .flatten()
+}
+
+/// The IRI of a path that is a single `<...>` token, or `None` for a complex
+/// path. Whether that IRI is valid is checked separately.
+pub(crate) fn bare_predicate(path: &str) -> Option<&str> {
+    let iri = path.strip_prefix('<')?.strip_suffix('>')?;
+    (!iri.is_empty() && !iri.contains(['<', '>'])).then_some(iri)
 }

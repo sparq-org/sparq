@@ -1,5 +1,5 @@
 //! The JSON surface the desktop and wasm hosts share.
-#![cfg(feature = "host")]
+#![cfg(all(feature = "host", feature = "review"))]
 
 use serde_json::{json, Value};
 use sparq_core::Graph;

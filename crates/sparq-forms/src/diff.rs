@@ -2,6 +2,7 @@
 //! sq-wn788
 
 use crate::changes::{render_update, Changes};
+pub(crate) use crate::derive::{bare_predicate, writable_predicate};
 use crate::derive::RDF_REIFIES;
 use crate::field_path::parse_field_path;
 use crate::{FormDescription, FormField, FormValue, Refusal, RefusalReason, TermRef};
@@ -439,19 +440,4 @@ fn blank_labels(form: &FormDescription, out: &mut HashSet<String>) {
 
 pub(crate) fn fields(form: &FormDescription) -> impl Iterator<Item = &FormField> {
     form.groups.iter().flat_map(|group| group.fields.iter())
-}
-
-/// The predicate an edit of this field writes, or `None` when it is read-only,
-/// inverse or has a complex path.
-pub(crate) fn writable_predicate(field: &FormField) -> Option<&str> {
-    (field.editable && !field.inverse)
-        .then(|| bare_predicate(&field.path))
-        .flatten()
-}
-
-/// The IRI of a path that is a single `<...>` token, or `None` for a complex
-/// path. Whether that IRI is valid is checked separately (see [`resolve`]).
-pub(crate) fn bare_predicate(path: &str) -> Option<&str> {
-    let iri = path.strip_prefix('<')?.strip_suffix('>')?;
-    (!iri.is_empty() && !iri.contains(['<', '>'])).then_some(iri)
 }

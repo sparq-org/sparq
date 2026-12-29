@@ -47,7 +47,8 @@ serde_json = { version = "1", optional = true }
 getrandom = { version = "0.3", features = ["wasm_js"] }
 
 [features]
-default = []
+default = ["review"]
+review = []
 # `sparq_forms::host`: the JSON request handling the desktop and wasm hosts share.
 host = ["dep:serde_json", "sparq-core/untrusted-rdf"]
 

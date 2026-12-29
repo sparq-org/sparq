@@ -88,8 +88,8 @@ function messageOf(cause: unknown): string {
 }
 
 /** `deriving`: a newer `stored` is on its way, so this one must not be edited or committed. */
-export function useFormDraft(stored: StoredForm | null, deriving: boolean) {
-  const { run, wasmReviewForm } = useEngine();
+export function useFormDraft(stored: StoredForm | null, deriving: boolean, wasmReviewForm: WasmReviewForm) {
+  const { run } = useEngine();
   const { recordUpdateSnapshot } = useWorkspace();
   const [session, setSession] = React.useState<Session | null>(stored && startSession(stored));
   const [checking, setChecking] = React.useState(false);
@@ -103,13 +103,16 @@ export function useFormDraft(stored: StoredForm | null, deriving: boolean) {
   const [previousStored, setPreviousStored] = React.useState(stored);
   if (previousStored !== stored) {
     setPreviousStored(stored);
+    setChecking(false);
+    if (!stored || !session || !sameTarget(stored, session.baseline)) setNotice(null);
     if (!stored || !session || !dirty || session.committing || !sameTarget(stored, session.baseline)) {
       setSession(stored && startSession(stored));
     } else if (sameValues(stored.description, session.baseline.description)) {
-      // The store changed, but not what this form shows.
-      setSession({ ...session, baseline: stored, conflict: null });
+      // Keep the edits, but check them against the new snapshot.
+      setChecking(true);
+      setSession({ ...session, baseline: stored, conflict: null, review: null });
     } else {
-      setSession({ ...session, conflict: stored });
+      setSession({ ...session, conflict: stored, review: null });
     }
   }
 
@@ -138,6 +141,13 @@ export function useFormDraft(stored: StoredForm | null, deriving: boolean) {
     },
   ));
 
+  // Invalidate even a queued keystroke when the target or workspace changes.
+  const revision = React.useRef(0);
+  React.useLayoutEffect(() => () => {
+    request(null);
+    revision.current++;
+  }, [request, stored, deriving]);
+
   const about = ({ data, focus, shape }: StoredForm) => ({ data, focus, shape });
   const base = (from: Session): ReviewFormRequest => ({
     ...about(from.baseline),
@@ -150,10 +160,18 @@ export function useFormDraft(stored: StoredForm | null, deriving: boolean) {
     request({ ...review, webReview: wasmReviewForm });
   };
 
+  const recheck = React.useEffectEvent(() => {
+    if (!session || session.baseline !== stored || !dirty || session.conflict) return;
+    request({ request: base(session), replace: false, webReview: wasmReviewForm });
+  });
+  React.useLayoutEffect(() => {
+    if (!deriving) recheck();
+  }, [stored, deriving]);
+
   const change = (draft: FormDescription) => {
     if (!session) return;
     setNotice(null);
-    const next = { ...session, draft };
+    const next = { ...session, draft, review: null };
     setSession(next);
     if (session.conflict) return; // checked once the person has chosen which data to build on
     const rederive = needsRederive(draft);
@@ -232,7 +250,9 @@ export function useFormDraft(stored: StoredForm | null, deriving: boolean) {
 
   /** A review of the draft as it is, shown in the form; null when it cannot be written. */
   const reviewNow = async (current: Session, options: ReviewFormRequest["options"]) => {
+    const ticket = revision.current;
     const review = await reviewForm({ ...base(current), options }, wasmReviewForm);
+    if (ticket !== revision.current) throw new Error("The form changed during review.");
     setSession((latest) => latest && {
       ...latest, draft: withValidation(latest.draft, review.description), review,
     });

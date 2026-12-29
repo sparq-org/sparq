@@ -9,6 +9,18 @@ use oxrdf::{BaseDirection, BlankNode, Literal, NamedNode, NamedOrBlankNode, Term
 const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
 const RDF_DIR_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString";
 
+pub(crate) fn triple_from_terms([subject, predicate, object]: [Term; 3]) -> Option<Triple> {
+    let subject = match subject {
+        Term::NamedNode(iri) => NamedOrBlankNode::from(iri),
+        Term::BlankNode(node) => node.into(),
+        Term::Literal(_) | Term::Triple(_) => return None,
+    };
+    let Term::NamedNode(predicate) = predicate else {
+        return None;
+    };
+    Some(Triple::new(subject, predicate, object))
+}
+
 impl TermRef {
     /// The RDF term this reference names, or a message saying why it names none:
     /// an invalid IRI (term or datatype), blank-node label, language tag or direction,
@@ -98,6 +110,7 @@ impl TermRef {
 
 /// Renders a term for a SPARQL template or pattern. `blank` names each blank
 /// node, also inside triple terms: `_:label`, or the variable bound to it.
+#[cfg(feature = "review")]
 pub(crate) fn render_term(term: &Term, blank: &impl Fn(&BlankNode) -> String) -> String {
     match term {
         Term::NamedNode(iri) => iri.to_string(),
@@ -112,6 +125,7 @@ pub(crate) fn render_term(term: &Term, blank: &impl Fn(&BlankNode) -> String) ->
     }
 }
 
+#[cfg(feature = "review")]
 pub(crate) fn render_subject(
     subject: &NamedOrBlankNode,
     blank: &impl Fn(&BlankNode) -> String,
@@ -123,6 +137,7 @@ pub(crate) fn render_subject(
 }
 
 /// Collects the blank nodes of a term, also inside triple terms.
+#[cfg(feature = "review")]
 pub(crate) fn blank_nodes_of<'a>(term: &'a Term, out: &mut Vec<&'a BlankNode>) {
     match term {
         Term::BlankNode(node) => out.push(node),
@@ -136,6 +151,7 @@ pub(crate) fn blank_nodes_of<'a>(term: &'a Term, out: &mut Vec<&'a BlankNode>) {
     }
 }
 
+#[cfg(feature = "review")]
 fn render_literal(literal: &Literal) -> String {
     let text = format!("\"{}\"", escape_literal(literal.value()));
     if let Some(language) = literal.language() {
@@ -369,6 +385,7 @@ fn unescape(raw: &str, string: bool) -> Option<String> {
     Some(out)
 }
 
+#[cfg(feature = "review")]
 fn escape_literal(value: &str) -> String {
     value
         .chars()
@@ -386,6 +403,7 @@ fn escape_literal(value: &str) -> String {
         .collect()
 }
 
+#[cfg(feature = "review")]
 fn unicode_escape(c: char) -> String {
     let n = c as u32;
     if n <= 0xffff {

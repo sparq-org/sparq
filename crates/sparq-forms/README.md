@@ -1,9 +1,7 @@
 # sparq-forms
 
-Headless **SHACL-to-form derivation** for sparq: a pure function from
-(data graph, shapes graph, focus node, mode) to a serde-JSON **`FormDescription`**
-— DASH-compatible auto-generated data-entry/edit forms, with **no GUI
-dependencies** (wasm-able by construction).
+Derive a DASH-compatible `FormDescription` from SHACL shapes, data and a focus node.
+The model serializes to JSON and works without GUI dependencies, including on wasm32.
 
 > Design record: `research/competitive-feature-analysis-2026-07.md` §3.
 
@@ -37,6 +35,13 @@ assert_eq!(field.widget.editor.as_deref(),
 ```
 
 ## ✨ Features
+
+The default `review` feature enables validation, suggestions, edit diffs, update
+writing, cascades and working copies. Set `default-features = false` for derivation
+alone, including annotations, labels, computed values and class choices.
+The independent `host` feature adds JSON requests and `host::Workspace` for reusing
+a parsed snapshot. It checks RDF nesting and expansion before loading documents.
+Without `review`, requesting `"validate": true` is an error.
 
 - **Shape selection** — `sh:targetNode`, `sh:targetClass` / implicit class
   targets (matched against the focus node's `rdf:type` with `rdfs:subClassOf`
@@ -94,17 +99,11 @@ assert_eq!(field.widget.editor.as_deref(),
   results. This powers the writable MCP tool `apply_form_edit`. `MAX_CHANGES` bounds one edit.
 - **Working copies** — keep edits in a named graph as unasserted triple terms until
   they are applied or discarded.
-- **Host layer** (feature `host`) — the JSON request handling the desktop and
-  wasm hosts share. Both check data and shapes for RDF expansion and nesting
-  limits before loading a workspace snapshot.
 - **Pure edit diff** — `FormDiff::between` lists added and removed values.
   `try_sparql_update` returns `Ok(None)` for an unchanged form. It refuses invalid
   terms or paths, read-only, inverse and complex fields, existing blank nodes and
   dropped annotations. Use `review` when the data graph is needed to select a blank
   node or check which reifier triples can go. Triple terms may nest up to 128 levels.
-- **Headless & opt-in** — consumes `sparq-shacl`'s shapes model; no GUI deps;
-  builds for `wasm32-unknown-unknown`; nothing in the default workspace
-  depends on it, so the engine core stays lean.
 
 ## 📚 Learn more
 

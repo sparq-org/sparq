@@ -2,46 +2,14 @@
 
 use crate::description::{Refusal, RefusalReason, TermRef};
 use crate::sort::sort_by_key;
+pub(crate) use crate::terms::triple_from_terms;
 use crate::terms::{blank_nodes_of, render_subject, render_term};
+pub(crate) use crate::{ChangeSet, TripleRef};
 use oxrdf::{BlankNode, NamedNode, NamedOrBlankNode, Term, Triple};
-use serde::{Deserialize, Serialize};
 use sparq_core::Graph;
 use sparq_engine::{QueryBudget, UpdateEffect};
 use sparq_shacl::view::GraphView;
 use std::collections::{BTreeSet, HashMap, HashSet};
-
-/// One triple, structured for JSON consumers.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TripleRef {
-    pub subject: TermRef,
-    /// The predicate IRI, without angle brackets.
-    pub predicate: String,
-    pub object: TermRef,
-}
-
-/// Triples to add to and remove from the default graph.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ChangeSet {
-    #[serde(default)]
-    pub added: Vec<TripleRef>,
-    #[serde(default)]
-    pub removed: Vec<TripleRef>,
-}
-
-impl ChangeSet {
-    pub fn is_empty(&self) -> bool {
-        self.added.is_empty() && self.removed.is_empty()
-    }
-
-    pub(crate) fn refs_mut(&mut self) -> impl Iterator<Item = &mut TermRef> {
-        self.added
-            .iter_mut()
-            .chain(&mut self.removed)
-            .flat_map(|triple| [&mut triple.subject, &mut triple.object])
-    }
-}
 
 /// Bound on the triples one edit may change, so a cascade or a hostile request
 /// cannot produce an update of unbounded size.
@@ -184,18 +152,6 @@ fn to_triple(reference: &TripleRef) -> Result<Triple, Refusal> {
         .map_err(|_| refuse(format!("<{}> is not an absolute IRI", reference.predicate)))?;
     triple_from_terms([subject, predicate.into(), object])
         .ok_or_else(|| refuse("A literal cannot be a subject".into()))
-}
-
-pub(crate) fn triple_from_terms([subject, predicate, object]: [Term; 3]) -> Option<Triple> {
-    let subject = match subject {
-        Term::NamedNode(iri) => NamedOrBlankNode::from(iri),
-        Term::BlankNode(node) => node.into(),
-        Term::Literal(_) | Term::Triple(_) => return None,
-    };
-    let Term::NamedNode(predicate) = predicate else {
-        return None;
-    };
-    Some(Triple::new(subject, predicate, object))
 }
 
 fn triple_terms(triple: &Triple) -> [Term; 3] {

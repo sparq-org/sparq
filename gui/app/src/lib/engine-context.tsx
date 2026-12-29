@@ -421,23 +421,6 @@ export interface EngineContextValue {
   /** The working copies of form edits stored in the active workspace. */
   listFormDrafts: () => FormDraftSummary[];
   /**
-   * Review an edited form with the optional sparq-wasm `Store.reviewForm`, over the live
-   * asserted store. `null` when the bundle lacks the method. Never changes the store.
-   */
-  wasmReviewForm: (requestJson: string) => string | null;
-  /**
-   * [GPT-5.6] sq-3eukz — invoke the optional sparq-wasm `Store.deriveForm` method against the
-   * live runtime. Returns `null` when that feature-detected method is absent; otherwise returns
-   * the host's snake_case FormDescription JSON (or throws its derivation error).
-   */
-  wasmDeriveForm: (
-    data: string,
-    shapes: string,
-    focus: string,
-    format: string,
-    optionsJson: string,
-  ) => string | null;
-  /**
    * [OPUS-4.8] sq-tp1m (#757) — the active per-workspace INFERENCE regime (query-time entailment).
    * `"off"` runs plain SPARQL; `"rdfs"` / `"owl-rl"` forward-chain the deductive closure (via the
    * real `sparq-reason` W-reason bundle) so a query matches entailed triples too. This is the
@@ -1607,42 +1590,6 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
-  const wasmReviewForm = React.useCallback((requestJson: string): string | null => {
-    const store = storeRef.current as unknown as {
-      reviewForm?: (requestJson: string) => string;
-    } | null;
-    return typeof store?.reviewForm === "function" ? store.reviewForm(requestJson) : null;
-  }, []);
-
-  // [GPT-5.6] sq-3eukz — structural feature detection keeps the GUI independently buildable
-  // until the opt-in wasm forms binding lands. Preserve the receiver when invoking wasm-bindgen.
-  const wasmDeriveForm = React.useCallback(
-    (
-      data: string,
-      shapes: string,
-      focus: string,
-      format: string,
-      optionsJson: string,
-    ): string | null => {
-      const store = storeRef.current;
-      if (!store) return null;
-      const derive = (
-        store as unknown as {
-          deriveForm?: (
-            data: string,
-            shapes: string,
-            focus: string,
-            format: string,
-            optionsJson: string,
-          ) => string;
-        }
-      ).deriveForm;
-      if (typeof derive !== "function") return null;
-      return derive.call(store, data, shapes, focus, format, optionsJson);
-    },
-    [],
-  );
-
   // [OPUS-4.8] sq-ixc3.13 — whether the native loader IPC is reachable (inside the Tauri shell).
   // The runtime is fixed for the session; use a server snapshot without desktop capabilities
   // so static-export hydration matches before reading the Tauri bridge.
@@ -1675,8 +1622,6 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       nativeLoaderAvailable,
       listFormResources,
       listFormDrafts,
-      wasmDeriveForm,
-      wasmReviewForm,
       snapshotStore,
       storeEpoch,
       dataKey,
@@ -1709,8 +1654,6 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       nativeLoaderAvailable,
       listFormResources,
       listFormDrafts,
-      wasmDeriveForm,
-      wasmReviewForm,
       snapshotStore,
       storeEpoch,
       dataKey,

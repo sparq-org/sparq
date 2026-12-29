@@ -7,30 +7,43 @@
 // boxing it would cost callers more than its size does.
 #![allow(clippy::result_large_err)]
 
+#[cfg(feature = "review")]
 mod cascade;
+#[cfg(feature = "review")]
 mod changes;
 mod decorate;
 mod derive;
 pub mod description;
+#[cfg(feature = "review")]
 pub mod diff;
+#[cfg(feature = "review")]
 mod field_path;
 #[cfg(feature = "host")]
 pub mod host;
+#[cfg(feature = "review")]
 mod review;
 mod sort;
+#[cfg(feature = "review")]
 mod suggest;
 mod terms;
+#[cfg(feature = "review")]
 mod validate;
 pub mod widgets;
+#[cfg(feature = "review")]
 pub mod working_copy;
 
-pub use changes::{ChangeSet, TripleRef, MAX_CHANGES};
+#[cfg(feature = "review")]
+pub use changes::MAX_CHANGES;
 pub use description::{
-    ClassChoice, ComputedValues, Constraints, FormDescription, FormField, FormGroup, FormValue,
-    GroupKind, Instantiable, Mode, Refusal, RefusalReason, ShapeChoice, ShapeVia, Suggestion,
-    SuggestionKind, TermRef, ValidationHint, WidgetChoice,
+    ChangeSet, ClassChoice, ComputedValues, Constraints, FormDescription, FormField, FormGroup,
+    FormValue, GroupKind, Instantiable, Mode, ShapeChoice, ShapeVia, Suggestion, SuggestionKind,
+    TermRef, TripleRef, ValidationHint, WidgetChoice,
 };
+#[cfg(feature = "review")]
+pub use description::{Refusal, RefusalReason};
+#[cfg(feature = "review")]
 pub use diff::{to_sparql_update, try_sparql_update, FieldValueDiff, FormDiff};
+#[cfg(feature = "review")]
 pub use review::{
     review, review_changes, FormEdit, GuardReport, Review, ReviewOptions, Violation,
     WorkingCopyUpdates, INVALID_VALUE,
@@ -67,7 +80,7 @@ pub enum BlankNodeLabels {
     #[default]
     Renamed,
     /// The labels of the data and shapes graphs, so that a renderer can hand an
-    /// edited description or a shape choice back. [`review`] needs these.
+    /// edited description or a shape choice back. Review needs these.
     Source,
 }
 
@@ -138,6 +151,7 @@ fn derive_raw(
     )
 }
 
+#[cfg(feature = "review")]
 /// Derives a form and attaches live SHACL results, with suggested repairs,
 /// without mutating `data`.
 ///

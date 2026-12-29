@@ -1,6 +1,6 @@
 // [GPT-5.6] sq-3eukz — runtime-selected adapters for deriving the Forms tool from the live
 // workspace. Desktop uses the Tauri `derive_form` command; hosted web uses the optional
-// sparq-wasm `Store.deriveForm` method. The adapter never reconstructs FormDescription content.
+// forms workspace bundle. The adapter never reconstructs FormDescription content.
 
 import { nativeDeriveForm, nativeReviewForm, hasNativeForms } from "./tauri-ipc.js";
 import { parseFormReview, type FormReview } from "./form-draft.js";
@@ -12,14 +12,14 @@ import {
   type TermRef,
 } from "./form-description.js";
 
-/** The positional sparq-wasm `Store.deriveForm` contract, when that optional method exists. */
+/** Derive from a snapshot, loading the web workspace on demand. */
 export type WasmDeriveForm = (
   data: string,
   shapes: string,
   focus: string,
   format: string,
   optionsJson: string,
-) => string | null;
+) => string | null | Promise<string>;
 
 /** Everything a host needs to derive one whole FormDescription. */
 export interface DeriveFormRequest {
@@ -107,10 +107,8 @@ export async function deriveFormWith(
     return { description: parseFormDescription(json), source: "desktop" };
   }
 
-  const json = await Promise.resolve(
-    adapters.webDerive(
-      req.data, req.shapes, focus, format, JSON.stringify(formOptions(req)),
-    ),
+  const json = await adapters.webDerive(
+    req.data, req.shapes, focus, format, JSON.stringify(formOptions(req)),
   );
   if (json === null) throw new FormsBridgeUnavailableError();
   return { description: parseFormDescription(json), source: "web" };
@@ -128,11 +126,11 @@ export async function deriveForm(
   });
 }
 
-/** The sparq-wasm `Store.reviewForm` contract, when that optional method exists. */
-export type WasmReviewForm = (requestJson: string) => string | null;
+/** Review against the snapshot used for derivation. */
+export type WasmReviewForm = (requestJson: string, data: string) => string | null;
 
 export interface ReviewFormRequest {
-  /** The workspace as N-Quads. Only sent to the desktop host; the web host reads its live store. */
+  /** The workspace as N-Quads. Only sent to the desktop host; the web host checks it against its cache. */
   data: string;
   focus: TermRef;
   shape?: TermRef;
@@ -172,7 +170,7 @@ export async function reviewFormWith(
     ? await adapters.desktopReview(
         JSON.stringify({ ...request, data: req.data, format: "nquads" }),
       )
-    : adapters.webReview(JSON.stringify(request));
+    : adapters.webReview(JSON.stringify(request), req.data);
   if (json === null) throw new FormsBridgeUnavailableError();
   return parseFormReview(json);
 }
