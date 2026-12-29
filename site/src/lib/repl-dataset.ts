@@ -32,7 +32,7 @@ export function isDatasetFormat(format: string): boolean {
 
 // [OPUS-4.8] sq-dvyi: the RDF formats the wasm engine's `load`/`loadDataset` accept,
 // keyed by file extension. Lives here (not in the React component) so it is framework-
-// free and unit-testable. JSON-LD is parsed engine-side (oxjsonld) in the lean wasm
+// free and unit-testable. JSON-LD is parsed engine-side in the lean wasm
 // bundle. The component renders these as the upload/URL format choices.
 export const FORMAT_OPTIONS: { value: string; label: string; exts: string[] }[] = [
   { value: "turtle", label: "Turtle (.ttl)", exts: ["ttl", "turtle"] },
