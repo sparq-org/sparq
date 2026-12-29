@@ -593,7 +593,7 @@ For data reads use GROUP BY, COUNT, SUM, AVG, SAMPLE, GROUP_CONCAT, DISTINCT and
 For MIN and MAX use a grouping key, canonical integer VALUES, publicly eligible boolean VALUES or a direct `NUMERIC4` quantity.
 ORDER BY accepts ASC or DESC expressions. Literal families sort as numbers, booleans, dateTimes, dates, short plain
 strings and short tagged strings, in that order. Private IRI order keys
-must fit thirty bytes unless a signed subject key applies. A wide SELECT on a direct scan can
+must fit thirty bytes unless the query uses one credential and its signed subject key applies. A wide SELECT on a direct scan can
 order a complete single-column bag using released terms, including long IRIs and direct copies.
 This also works for compact birth dates. A potentially distinguishing private blank key refuses.
 For mixed-zone dateTimes, relational comparison is indeterminate within
@@ -603,7 +603,7 @@ A direct VALUES column keeps input order for SAMPLE and GROUP_CONCAT. SAMPLE tak
 For `NUMERIC4` use the canonical compact build as the parity reference. Other index sets may visit tied terms in a different order.
 Use [complete ranks for ordered answers](references/exact-order.md#ordering-and-aggregates). Direct copies retain scan order through transparent projections. On a complete release the verifier can order a visible quantity if the primary rank fixes every other projected value. Otherwise break quantity ties by signed object then subject if needed. DISTINCT retains the best complete rank even for hidden keys. Unresolved ties refuse before setup.
 For an observable private cut at least one ORDER BY key must depend on a value that the query leaves free. The planner follows live operands through BIND, SELECT aliases and projections to the operator that binds them, including joins, UNION, OPTIONAL, groups, paths and GRAPH. Constants, a VALUES column with one value and variables pinned by a FILTER supply nothing. For example, `ORDER BY (1)` refuses and so does `FILTER(?x=5) ORDER BY ?x`.
-The check reads the query and the schema, never the wallet or the request policy. It does not decide whether a filter can match, so an admitted page can be empty. Complete tie order still applies. A direct subject order uses all signed words. Both `Setup::generate_for` and request admission check the signed table’s 256-byte issuer IRI limit. Recheck admission and setup loading when changing compiler revisions within v13.
+The check reads the query and the schema, never the wallet or the request policy. It does not decide whether a filter can match, so an admitted page can be empty. Complete tie order still applies. With one credential, a direct subject order uses all signed words. Both `Setup::generate_for` and request admission check the signed table’s 256-byte issuer IRI limit. Recheck admission and setup loading when changing compiler revisions within v13.
 Restrict SAMPLE to public choices, one possible occurrence or a fixed identity. An independent SELECT inside EXISTS starts a fresh scope and can sample public VALUES. A private mask that distinguishes individual members rules out that choice.
 Omit repeated GROUP BY alias keys. Rebuild setup, pins and requests for affected aggregates, copies, ordered releases and windows.
 See [ordering, aggregates and wide string projections](references/exact-order.md)
