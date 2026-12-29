@@ -52,6 +52,7 @@ test("unknown contexts are refused by URL, including nested and scoped reference
   const url = "https://missing.example/vocab";
   for (const value of [
     { "@context": url },
+    { "@context": "https://missing.example/vocab>" },
     { "@context": [V2, url] },
     { "@context": { "@import": url } },
     { "@graph": [{ "@context": url }] },
@@ -220,6 +221,16 @@ test("an import in a JSON literal is data", () => {
   const [row] = select(load(JSON.stringify(envelopes.literalImport)), "SELECT ?o WHERE { <urn:pass> <urn:schema> ?o }");
   assert.equal(row.o.type, "literal");
   assert.deepEqual(JSON.parse(row.o.value), envelopes.literalImport.schema);
+});
+
+test("contexts that define the same protected terms can be used together", () => {
+  const text = JSON.stringify({ "@context": [V2, "https://w3id.org/security/data-integrity/v2"], id: "urn:c", type: "VerifiableCredential" });
+  assert.equal(load(text).ask("ASK { <urn:c> a <https://www.w3.org/2018/credentials#VerifiableCredential> }"), true);
+});
+
+test("a byte order mark in a paste changes nothing", () => {
+  assert.ok(loadWithContexts(Store, "\uFEFF" + fixture("v2.jsonld")));
+  assert.throws(() => loadWithContexts(Store, "\uFEFF" + JSON.stringify(envelopes.bare)), /Signed JWT credentials/);
 });
 
 test("a known context can be imported", () => {

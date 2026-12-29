@@ -53,6 +53,8 @@ function namesContext(document: object) {
 }
 
 export function loadWithContexts(Store: WasmStoreCtor, text: string, format = "jsonld", preserve = true) {
+  // A paste can keep the byte order mark that reading a file removes.
+  text = text.replace(/^\uFEFF/, "");
   const start = text.trimStart();
   if (/^eyJ[\w-]*\.[\w-]+\.[\w-]*(?:~|$)/.test(start.trimEnd())) throw new Error(JWT_MESSAGE);
   if (!start.startsWith("{") && !start.startsWith("[")) return null;
@@ -70,7 +72,7 @@ export function loadWithContexts(Store: WasmStoreCtor, text: string, format = "j
   } catch (error) {
     if (format !== "jsonld") return null;
     const message = error instanceof Error ? error.message : String(error);
-    const missing = /remote @context <([^>]*)> was not supplied/.exec(message);
+    const missing = /remote @context <(.*)> was not supplied/s.exec(message);
     if (missing) throw unknown(missing[1]);
     throw error;
   }

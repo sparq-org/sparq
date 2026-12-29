@@ -49,6 +49,8 @@ pub struct ResourceReport {
     pub steps: Vec<Intermediate>,
     pub expressions: Vec<Width>,
     pub public_projection: bool,
+    /// Both endpoints evaluate a SELECT suffix on the released core bag.
+    pub public_tail: bool,
     /// Why a previously ordinary closed SELECT needed a folded template.
     /// A successful fold still leaves `first_failure` empty.
     pub ordinary_failure: Option<String>,
@@ -216,10 +218,12 @@ impl ResourceReport {
         }
         if let Some(names) = &p.names {
             let head = p.blank().select.unwrap().json().to_string().len();
-            let row = 3 + names
-                .iter()
-                .map(|name| term + 4 + 6 * name.len())
-                .sum::<usize>();
+            let row = 3
+                + p.tail.as_ref().map_or(0, |tail| tail.extra_bytes)
+                + names
+                    .iter()
+                    .map(|name| term + 4 + 6 * name.len())
+                    .sum::<usize>();
             self.encoded_bytes = head + row * self.result_rows;
         } else if p.construct() {
             let row = term + 2 * columns::WIDE_IRI_BYTES + 64;

@@ -1,5 +1,5 @@
 use sparq_core::Graph;
-use sparq_jsonld::json::{check_nesting, Json, MAX_UNTRUSTED_NESTING};
+use sparq_jsonld::json::Json;
 use sparq_jsonld::{DocumentLoader, JsonLdError, JsonLdErrorCode, RemoteDocument};
 use std::cell::OnceCell;
 
@@ -118,23 +118,23 @@ pub(super) fn parse(text: &str, format: &str, preserve: bool) -> Result<Graph, I
     let jsonld = matches!(format, "jsonld" | "json-ld" | "application/ld+json");
     if start.starts_with(['{', '['])
         && (jsonld || text.contains("data:") || text.contains("\\u"))
-        && check_nesting(text.as_bytes(), MAX_UNTRUSTED_NESTING).is_ok()
     {
-        if let Ok(value) = Json::parse(text) {
-            let result = load(text, preserve);
-            // A pasted envelope can arrive with the default format still selected.
-            if let Ok(graph) = &result {
-                // An envelope whose terms no context defines leaves no statements. In a JSON
-                // literal it is data.
-                if sparq_engine::ask(graph, ENVELOPE_QUERY)?
-                    || (has_envelope(&value) && !sparq_engine::ask(graph, LITERAL_QUERY)?)
-                {
-                    return Err(ImportError::Refused(JWT.into()));
-                }
+        // Free this tree before the document loads: it can take many times the text.
+        let raw_envelope = (text.contains("Enveloped") || text.contains("\\u"))
+            && Json::parse(text).is_ok_and(|value| has_envelope(&value));
+        let result = load(text, preserve);
+        // A pasted envelope can arrive with the default format still selected.
+        if let Ok(graph) = &result {
+            // An envelope whose terms no context defines leaves no statements. In a JSON
+            // literal it is data.
+            if sparq_engine::ask(graph, ENVELOPE_QUERY)?
+                || (raw_envelope && !sparq_engine::ask(graph, LITERAL_QUERY)?)
+            {
+                return Err(ImportError::Refused(JWT.into()));
             }
-            if jsonld {
-                return result;
-            }
+        }
+        if jsonld {
+            return result;
         }
     }
     plain(text, format, preserve)
@@ -223,6 +223,16 @@ mod tests {
         for (url, _) in CONTEXTS {
             let text = format!(r#"{{"@context":"{url}","id":"urn:s","urn:p":"here"}}"#);
             assert!(import(&text).unwrap().contains("<urn:s> <urn:p>"));
+        }
+        for context in [
+            serde_json::json!({"@version":1.1,"@import":CONTEXTS[1].0}),
+            // Both of these define the same protected terms.
+            serde_json::json!([CONTEXTS[0].0, CONTEXTS[2].0]),
+        ] {
+            let doc = serde_json::json!({"@context":context,"id":"urn:c","type":"VerifiableCredential"});
+            assert!(import(&doc.to_string())
+                .unwrap()
+                .contains("credentials#VerifiableCredential"));
         }
         let url = "https://missing.example/context";
         for doc in [

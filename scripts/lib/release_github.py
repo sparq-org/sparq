@@ -13,7 +13,7 @@ from urllib.parse import quote
 import main_health
 
 from lib import bot_issues
-from lib.release_branch import APP, BRANCH, SHA, Foreign, title
+from lib.release_branch import APP, BRANCH, SHA, Foreign, ancestor, title
 
 REPO = "sparq-org/sparq"
 LABEL = "release:landing"
@@ -70,20 +70,6 @@ def check_app():
     with app_token():
         result = json.loads(bot_issues.gh("api", "installation/repositories?per_page=1"))
         require(result["total_count"] > 0 and result["repositories"], "installation token required")
-
-
-def variables():
-    with app_token():
-        rows = listing("actions/variables", "variables")
-    values = {}
-    for row in rows:
-        name, value = row["name"], row["value"]
-        require(
-            isinstance(name, str) and isinstance(value, str) and name not in values,
-            "invalid repository variables",
-        )
-        values[name] = value
-    return values
 
 
 def ref(name):
@@ -188,14 +174,15 @@ def ci_fast(number, head):
     )
 
 
-def build_evidence(info, tree):
+def build_evidence(repo, info, tree):
     run = read(f"actions/runs/{info.run}")
     if not (
         run["path"] == ".github/workflows/release-train.yml"
         and run["event"] in ("schedule", "workflow_dispatch")
         and run["head_repository"]["full_name"] == REPO
         and run["head_branch"] == "main"
-        and run["head_sha"] == info.base
+        # The event can predate checkout. The artifact binds the selected base.
+        and ancestor(repo, run["head_sha"], info.base)
     ):
         raise Foreign("commit does not identify a release-train build on main")
     name = info.artifact(tree)

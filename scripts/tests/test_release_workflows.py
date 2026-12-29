@@ -44,15 +44,12 @@ class ReleaseWorkflows(unittest.TestCase):
     def test_release_suites_are_hard_gates(self):
         job = workflow("docs-quality")["jobs"]["quick-gates"]
         self.unconditional(job)
-        suite = step(job, name="Self-test release train and registry publication")
-        self.unconditional(suite)
-        self.assertEqual(
-            suite["run"].splitlines(),
-            [
-                f"python3 scripts/tests/test_release_{name}.py"
-                for name in ("prepare", "content", "train", "registry", "workflows")
-            ],
-        )
+        (checks,) = [s for s in job["steps"] if "side_checks.py run" in s.get("shell", "")]
+        self.unconditional(checks)
+        for name in ("prepare", "content", "train", "registry", "workflows"):
+            command = f"python3 scripts/tests/test_release_{name}.py"
+            with self.subTest(command=command):
+                self.assertEqual(checks["run"].splitlines().count(command), 1)
 
     def test_main_only_dispatch_and_schedule(self):
         triggers = events(self.train)
@@ -72,7 +69,14 @@ class ReleaseWorkflows(unittest.TestCase):
         self.assertEqual(
             job["if"], "github.repository == 'sparq-org/sparq' && github.ref == 'refs/heads/main'"
         )
-        self.assertEqual(set(job["permissions"].values()), {"read"})
+        self.assertEqual(
+            job["permissions"],
+            {"contents": "read", "actions": "read", "checks": "read", "pull-requests": "read"},
+        )
+        checkout = job["steps"][0]
+        self.unconditional(checkout)
+        self.assertEqual(checkout["uses"].split("@")[0], "actions/checkout")
+        self.assertEqual(checkout["with"], {"ref": "main", "fetch-depth": 0, "persist-credentials": False})
         decision = step(job, id="decision")
         self.unconditional(decision)
         self.assertEqual(decision["run"], "python3 scripts/release_train.py decide")
@@ -90,6 +94,7 @@ class ReleaseWorkflows(unittest.TestCase):
         self.assertEqual(build["if"], "needs.decide.outputs.action == 'REFRESH'")
         self.assertEqual(build["permissions"], {"contents": "read"})
         self.assertNotRegex(str(build).lower(), r"secrets|github\.token|gh_token|train_token")
+        self.assertEqual(build["env"]["BASE"], "${{ needs.decide.outputs.base }}")
         steps = build["steps"]
         for item in steps:
             self.unconditional(item)
@@ -139,7 +144,13 @@ class ReleaseWorkflows(unittest.TestCase):
                 "${{ steps.app-token.outputs.token || secrets.RELEASE_PLZ_TOKEN }}",
             )
             self.assertEqual(writer["env"]["DRY_RUN"], "${{ needs.decide.outputs.dry_run }}")
-            self.assertEqual(job["steps"][1]["with"]["ref"], "${{ needs.decide.outputs.base }}")
+            self.assertEqual(
+                job["steps"][1]["with"],
+                {"ref": "${{ needs.decide.outputs.base }}", "fetch-depth": 0, "persist-credentials": False},
+            )
+            self.assertEqual(writer["env"]["BASE"], "${{ needs.decide.outputs.base }}")
+            for key in ("RELEASE_TRAIN", "RELEASE_APPROVAL", "RELEASE_MAINTAINER"):
+                self.assertEqual(writer["env"][key], "${{ vars." + key + " }}")
             for item in job["steps"][1:]:
                 cond = live
                 if item.get("id") == "app-token":
