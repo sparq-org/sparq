@@ -6053,16 +6053,72 @@ fn staging_scratch(staging: &std::path::Path) -> std::path::PathBuf {
 /// Makes the `kind` staging directory `staging` of the store `id`, carrying its record from the
 /// moment it has its name: made under its scratch name, given its record, synced, then renamed.
 /// A scratch directory a crash left there holds nothing but (part of) a record, and is removed
-/// first; anything else there is refused.
+/// first; anything else there is refused. On Unix it takes the group and permissions
+/// of `replaces`, the directory the swap puts it in place of, as a replaced file's successor
+/// takes its permissions ([`create_dir_like`]).
 #[cfg(feature = "mmap")]
-fn create_staging(staging: &std::path::Path, kind: &str, id: &str) -> std::io::Result<()> {
+fn create_staging(
+    staging: &std::path::Path,
+    kind: &str,
+    id: &str,
+    replaces: &std::path::Path,
+) -> std::io::Result<()> {
     let scratch = staging_scratch(staging);
     remove_staging_scratch(staging, kind)?;
     fault_point("create", staging)?;
-    std::fs::create_dir(&scratch)?;
+    #[cfg(unix)]
+    create_dir_like(&scratch, replaces)?;
+    #[cfg(not(unix))]
+    {
+        let _ = replaces;
+        std::fs::create_dir(&scratch)?;
+    }
     mark_staging(&scratch, kind, id)?;
     publish_rename(&scratch, staging)?;
     fsync_dir(staging.parent().unwrap_or_else(|| std::path::Path::new(".")))
+}
+
+/// Makes the directory `new` with the group and permissions of the directory `like`. It is its
+/// owner's alone until then, and changed through a handle opened without following a link, so
+/// one put in its place is refused instead of its target being changed.
+#[cfg(all(feature = "mmap", unix))]
+fn create_dir_like(new: &std::path::Path, like: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    std::fs::DirBuilder::new().mode(0o700).create(new)?;
+    fault_point("adopt", new)?;
+    let dir = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(new)?;
+    take_group_and_mode(&dir, &std::fs::metadata(like)?)
+}
+
+/// Gives the open directory `dir` the group and permissions of `like`, and its owner full
+/// access: a swap has to write there, whatever the old directory allowed. A mode that is right
+/// already is left alone, since some mounts present one fixed mode and refuse every change.
+#[cfg(all(feature = "mmap", unix))]
+fn take_group_and_mode(dir: &std::fs::File, like: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::{fchown, MetadataExt, PermissionsExt};
+    let mut mode = (like.mode() & 0o7777) | 0o700;
+    if dir.metadata()?.gid() != like.gid() && fchown(dir, None, Some(like.gid())).is_err() {
+        mode = mode_for_another_group(mode);
+    }
+    if dir.metadata()?.mode() & 0o7777 != mode {
+        let set = |mode| dir.set_permissions(PermissionsExt::from_mode(mode));
+        // Some systems and service sandboxes refuse only the setgid bit, and that is no reason
+        // to refuse the swap.
+        set(mode).or_else(|e| if mode & 0o2000 != 0 { set(mode & !0o2000) } else { Err(e) })?;
+    }
+    Ok(())
+}
+
+/// `mode` for a directory that could not be given the group it was meant for. That group's
+/// members are now among the other users, so those and the group it has instead get only what
+/// both had. The setgid bit was for the group it lost.
+#[cfg(all(feature = "mmap", unix))]
+fn mode_for_another_group(mode: u32) -> u32 {
+    let both = (mode >> 3) & mode & 0o007;
+    (mode & !0o2077) | (both << 3) | both
 }
 
 /// Removes the scratch directory a crash left while `staging` was being made
@@ -7166,7 +7222,7 @@ where
     remove_staging(&old_dir, "compact-old", Some(&id), dir).map_err(unchanged)?;
     // Build + sync the new base FIRST. A failure here leaves `dir` untouched (fail-closed) —
     // the two renames below have not started, so the old durable store is intact.
-    create_staging(&new_dir, "compact-new", &id).map_err(unchanged)?;
+    create_staging(&new_dir, "compact-new", &id, dir).map_err(unchanged)?;
     // From here to `finish`, every sync below `new_dir` is left to one barrier (`staged_sync`),
     // which knows only the files written as a `FreshFile`: `write_new_base` may put no others
     // there, save empty ones.

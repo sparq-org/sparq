@@ -230,6 +230,8 @@ Without a data directory, the native binary uses in-memory blobs.
 
 See [native storage](references/native-storage.md) for the `format.json` contract,
 `EmbeddedSparqClient::open_or_create` / `compact`, lock ownership and shutdown.
+On Unix the server creates [owner-only storage directories](references/native-storage.md#owner-only-storage-directories)
+and logs a warning when an existing data directory is accessible by other users.
 Journal checkpoints can upgrade the index's named-graph manifest. With the outside
 lock held, graceful shutdown packs eligible small named graphs in a clean restored index.
 Keep a pre-upgrade backup or save a fresh index image with the current build before

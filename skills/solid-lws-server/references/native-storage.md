@@ -50,6 +50,40 @@ lock never opens or sweeps blobs. `SOLID_SERVER_WAIT_FOR_LOCK_SECS`
 `WouldBlock` with bounded backoff until that duration, then reports the lock path.
 Other errors fail immediately.
 
+## Owner-only storage directories
+
+On Unix, every storage directory the server creates has mode `0700`: a missing
+`SOLID_SERVER_DATA_DIR` (and missing parents), `index/`, `blobs/` and its fan-out,
+`snapshots/` and the unfinished snapshots in it. Compaction and
+`restore-snapshot` give the replacement index directory the group and mode of the
+one they replace. If the server may not give it that group, the group it has instead
+gets the access all other users have. The lock files beside the index are created `0600`. On other platforms
+the platform's default permissions apply.
+`store::embedded::owner_only_dirs()` returns the `DirBuilder` used here.
+
+Directories that already exist keep the mode the operator set. When an existing
+data directory is accessible by users other than its owner and group, boot logs
+one warning naming the directory and its mode, and continues. Remove that access
+with `chmod o-rwx <data>`. Group access is not reported, because Kubernetes grants
+it through `fsGroup`, which the Helm chart sets. By default Kubernetes adds that access to
+everything in the volume at every mount, so `index/`, `blobs/` and `snapshots/` do not
+stay `0700`. With the chart's `fsGroupChangePolicy: OnRootMismatch` they do, unless a
+volume that already holds data is mounted with a root that lacks the expected group or
+access, such as a restored copy.
+
+`index/` is made owner-only just after it is first created. If the server stops between
+those two steps, `index/` keeps the default mode, and later boots treat that as the
+operator's choice. After an interrupted first boot, stop the server and run
+`chmod 700 <data>/index`.
+
+A directory from an earlier release keeps its previous mode. To narrow one, stop the
+server and run `chmod 700 <data>/index <data>/blobs <data>/snapshots` for those that
+exist.
+
+A `file://` object location is not covered, nor is a directory you create for a
+restored archive. `tar -p` gives that directory the mode of the archived one, so the
+restore steps below make it owner-only after extraction.
+
 ## Embedded snapshot reopen and lock handles
 
 With `embedded-sparq`, `EmbeddedSparqClient::open(dir)` opens a saved graph and
@@ -236,6 +270,7 @@ if ! wait "$server_pid"; then
 fi
 data_dir=/srv/solid/data
 archive=/srv/backups/solid-data.tar
+umask 077
 tar -cpf "$archive" -C "$data_dir" .
 ```
 
@@ -259,6 +294,7 @@ Credentials are not stored in `format.json`.
    archive=/srv/backups/solid-data.tar
    restored_dir=$(mktemp -d /srv/solid/restored.XXXXXXXX)
    tar -xpf "$archive" -C "$restored_dir"
+   chmod 700 "$restored_dir"
    ```
 
 2. Check extraction succeeded and the root contains `format.json`, `index/`
