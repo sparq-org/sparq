@@ -9,7 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7943, which is before it: they conflict",
+ "note": "waits for #7957, which is before it: both change crates/sparq-reason/",
  "side_check_ok": "",
  "state": "waiting"
 }
