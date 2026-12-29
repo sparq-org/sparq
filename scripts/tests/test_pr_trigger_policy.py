@@ -80,7 +80,7 @@ BESIDES_THE_RELEASE_SUITES = frozenset({
 DAILY_CHECKS = dict.fromkeys((
     "asan.yml", "ci.yml", "datalog-souffle.yml", "differential.yml", "differential-update.yml",
     "feature-matrix.yml", "formal-verification.yml", "fuzz.yml", "kani.yml", "metamorph.yml",
-    "nightly-full-sweep.yml", "shacl-diff-fuzz.yml"), 24) | {"mutants.yml": 168}
+    "nightly-full-sweep.yml", "shacl-diff-fuzz.yml"), 24) | {"mutants.yml": 672}
 # The workflows that still start on every push to main, and why.
 ON_EVERY_PUSH = {
     "post-merge.yml": "starts the suites that are due",
@@ -142,7 +142,7 @@ OUTSIDE_THE_LANES = {
     "post-merge.yml:alerts": "short, and it reports the suites that have finished",
     "feature-matrix-report.yml:report": "short, and it reports a run that has finished",
     # It would hold a lane for days. `max-parallel` limits it instead: MUTANT_RUNNERS.
-    "mutants.yml:mutants-nightly-advisory": "once a week, on its own few runners",
+    "mutants.yml:mutants-nightly-advisory": "every four weeks, on its own few runners",
 }
 MUTANT_RUNNERS = 2
 # Release suites that can hold a lane for hours: only another of them may wait behind one. (The
@@ -578,7 +578,7 @@ def spread_over(job: dict, systems, lane=None, runs_on="${{ matrix.os }}", **mor
 class RunnerLanes(unittest.TestCase):
     """The suites a merge starts hold at most LANE_COUNT runners between them, and a Mac.
 
-    ci-main's groups and the weekly mutation sweep come on top."""
+    ci-main's groups and the mutation sweep come on top."""
 
     def setUp(self):
         self.docs = documents()

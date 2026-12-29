@@ -298,7 +298,7 @@ def _comment_block():
         "(--seed will not raise it without --allow-higher). caught_pct is recorded for humans "
         "but the GATE is the surviving COUNT (stable: caught% has a moving denominator).",
         "Tiering: cargo-mutants rebuilds + reruns the suite ONCE PER MUTANT, so it is far too "
-        "slow for per-commit. It runs once a week at most — .github/workflows/mutants.yml, "
+        "slow for per-commit. It runs once in four weeks at most — .github/workflows/mutants.yml, "
         "and is ADVISORY (non-gating: the "
         "lane name contains \"advisory\" so the ci-summary aggregator excludes it) until this "
         "baseline is fully seeded across the workspace, then it ratchets to gating. It is NOT "

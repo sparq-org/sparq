@@ -224,13 +224,13 @@ line coverage must stay at or above its committed floor
 no-compile monotonicity check plus a per-crate test-*presence* check
 ([`scripts/coverage-gate.py`](scripts/coverage-gate.py),
 [`scripts/coverage-presence.py`](scripts/coverage-presence.py)) run alongside the measured
-shards. **Mutation ceilings**: weekly `cargo-mutants` runs enforce a per-crate
+shards. **Mutation ceilings**: `cargo-mutants` runs, at most every four weeks, enforce a per-crate
 *surviving-mutant ceiling* that only ever falls ([`scripts/mutants-gate.py`](scripts/mutants-gate.py)
 against [`bench/mutants-baseline.json`](bench/mutants-baseline.json)) — catching tests that
 execute a line but never assert on it.
 
 - **See it run:** the coverage jobs in [`ci.yml`](.github/workflows/ci.yml) (gating); the
-  mutation job runs once a week at most (`mutants.yml`). Locally: `bash scripts/coverage.sh` then
+  mutation job runs once in four weeks at most (`mutants.yml`). Locally: `bash scripts/coverage.sh` then
   `python3 scripts/coverage-gate.py --check-robust`.
 - **Green means:** no crate below floor, no floor lowered vs `main`, presence counts met; no
   crate above its mutant ceiling.

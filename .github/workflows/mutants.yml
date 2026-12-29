@@ -1,6 +1,6 @@
 # mutants — the cargo-mutants sweep over the workspace: would a test notice if this line changed?
 #
-# WHEN: at most once a week, when something merged since the last sweep. post-merge.yml starts it
+# WHEN: at most once in four weeks, when something merged since the last sweep. post-merge.yml starts it
 # (ci/post-merge.toml). It is the largest single runner claim in the repository, so nothing else
 # starts it as a side effect. By hand: gh workflow run mutants.yml --ref <branch>
 name: mutants

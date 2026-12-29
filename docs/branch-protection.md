@@ -247,7 +247,7 @@ was merged since their last run (see "Suites on `main` run once for several merg
 | Workflow | When it runs |
 |---|---|
 | `ci.yml` (full workspace build/test, wasm, MSRV, all conformance ratchets, coverage, geiger, container smoke) | daily + `workflow_dispatch` |
-| `mutants.yml` (the cargo-mutants sweep) | at most once a week, after a merge + `workflow_dispatch` |
+| `mutants.yml` (the cargo-mutants sweep) | at most once in four weeks, after a merge + `workflow_dispatch` |
 | `feature-matrix.yml` (opt-in feature legs) | daily + `workflow_dispatch` |
 | `fuzz.yml` (cargo-fuzz + differential smoke), `differential.yml`, `differential-update.yml`, `metamorph.yml` | daily, and once a week without a change, because every run tries new inputs + `workflow_dispatch` |
 | `kani.yml`, `asan.yml`, `shacl-diff-fuzz.yml` | daily + `workflow_dispatch` |
@@ -335,7 +335,7 @@ waits its turn in one of a fixed set of lanes: a job-level concurrency group
 keeps the jobs of a lane from cancelling each other. The Mac jobs have a lane to themselves,
 because they can wait long for a machine. The daily checks have two lanes of their own, so however
 many are due, two of their jobs run at a time (and one on a Mac), and no other suite waits behind them.
-The weekly mutation sweep would hold a lane for days, so it has two runners outside the lanes
+The mutation sweep would hold a lane for days, so it has two runners outside the lanes
 instead. A new run of the same workflow still
 cancels a waiting job where the workflow itself sets `cancel-in-progress`. A job waiting for
 a lane has no verdict yet. `ci-main` does not wait behind the other suites: its `test` job has

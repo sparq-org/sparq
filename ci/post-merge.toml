@@ -592,8 +592,8 @@ paths = [
   ".github/workflows/metamorph.yml",
 ]
 
-# The largest single claim on the runners, so once a week at most. It runs the tests of nearly
-# every crate, and they read files all over the repository.
+# The largest single claim on the runners, and advisory, so once in four weeks at most.
+# It runs the tests of nearly every crate, and they read files all over the repository.
 [[suite]]
 workflow = "mutants.yml"
-hours = 168
+hours = 672
