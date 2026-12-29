@@ -584,6 +584,12 @@ between it and native builds. Build the bindings from source.
 - JSON binary members use multibase `u`. Encode the bytes from `pinIssuers` for
   `trustList.content`. Pass the raw bytes to `readPinned` and `restorePinned`.
   Native issuers encode keys, credentials and registrations with `wire::encode_*`.
+- To sign data in JavaScript, call `issueCredentials(schema, method, seed, documents)` with a
+  tag such as `LICENCE3`, a random 32-byte seed and N-Triples documents of one issuer in the
+  [signed-table profile](../merkle-credentials/SKILL.md#signed-tables). Each document needs one
+  root with the types `cred:VerifiableCredential` and `DrivingLicence`. Parse the result for
+  `issuers` and `credentials`. Every call starts a new registry, so sign all documents of a
+  registry together. `minRegistry` counts them.
 - `Refused` is the holder's only error for a request. Keep verifier diagnostics local.
 
 ### General exact queries

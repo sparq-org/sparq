@@ -22,7 +22,7 @@ const METHOD: &str = "urn:key:1";
 const QUERY: &str = r#"PREFIX schema: <https://schema.org/> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 ASK { ?driver schema:birthDate ?dob . FILTER(?dob <= "2009-05-23"^^xsd:date) }"#;
 
-fn document(checked: bool) -> String {
+pub fn document(checked: bool) -> String {
     let mut text = r#"<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
 <urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://licensing.example/vocab#DrivingLicence> .
 <urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:authority:1> .

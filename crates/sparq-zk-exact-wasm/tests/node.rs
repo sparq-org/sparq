@@ -346,6 +346,52 @@ async fn holder_binding_status_and_pinned_lists() {
     assert!(holder_multikey(vec![9; 31]).is_err());
 }
 
+/// All three parties in JavaScript: nothing here comes from a native issuer.
+#[wasm_bindgen_test]
+async fn credentials_issued_in_javascript_answer_a_request() {
+    let host = Host::new();
+    let documents = |dob: &str| vec![common::document(false).replace("2009-05-23", dob)];
+    let issue = |seed: u8, dob: &str| -> serde_json::Value {
+        let issued = issue_credentials("LICENCE3", "urn:key:1", vec![seed; 32], documents(dob));
+        serde_json::from_str(&issued.map_err(message).unwrap()).unwrap()
+    };
+    let refused = issue_credentials(
+        "LICENCE3",
+        "urn:key:1",
+        vec![1; 31],
+        documents("2001-01-01"),
+    );
+    assert_eq!(refused.map_err(message), Err("Encoding".into()));
+    for (dob, answer) in [("2001-01-01", true), ("2019-01-01", false)] {
+        let issued = issue(7, dob);
+        let issuers = issued["issuers"].as_str().unwrap();
+        let mut template = common::issue(false).template();
+        template["issuers"] = serde_json::from_str(issuers).unwrap();
+        let verifier = VerifierRequest::create(&template.to_string(), &SESSION)
+            .map_err(message)
+            .unwrap();
+        let request = HolderRequest::read(&verifier.carrier(), issuers)
+            .map_err(message)
+            .unwrap();
+        let present = |issued: &serde_json::Value| {
+            let mut wallet = Wallet::new();
+            let text = |name: &str| issued["credentials"][0][name].as_str().unwrap().to_owned();
+            wallet
+                .import_credential(&text("credential"), &text("registration"))
+                .map_err(message)
+                .unwrap();
+            let mut p = Present::new(&host);
+            p.min_registry = 1;
+            p.run(&request, &wallet)
+        };
+        // The same document from a key that the verifier does not trust.
+        assert_eq!(present(&issue(8, dob)), Err("Refused".into()));
+        let bytes = present(&issued).unwrap();
+        let accepted = host.verify(&verifier, &bytes, "store").await.unwrap();
+        assert_eq!(accepted["answer"], answer, "{dob}");
+    }
+}
+
 /// Second step of three. `examples/cross.rs` makes the request and a native
 /// presentation first, and checks the presentation written here afterwards.
 #[wasm_bindgen_test]
