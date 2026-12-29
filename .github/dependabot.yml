@@ -122,7 +122,7 @@ updates:
   # crates/sparq-lws-core, js/zk-query, js/zk-result and
   # zk/noir-query/compiler-agreement — stand alone outside the workspace; see
   # scripts/tests/test_dependabot_coverage.py for why they are deliberately
-  # excluded.) So the member-directory entry had no lock to resolve against, and
+  # excluded. scripts/js-sbom has an entry of its own below.) So the member-directory entry had no lock to resolve against, and
   # `site` / `gui/app` / `gui/e2e*` / `packages/*` — the large majority of the JS
   # dependency surface — had NO Dependabot coverage at all.
   # Pointing at the workspaces root fixes both: npm-workspaces support walks every

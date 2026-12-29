@@ -46,8 +46,8 @@
 #     macros are NOT scanned.
 #   - Executor feature sets are per crate: features that only workspace unification turns
 #     on are not credited, so such a test needs its own executor.
-#   - An `#[ignore]`d test and a test for another operating system count as run by any
-#     executor that compiles their features.
+#   - An `#[ignore]`d test, and one for another operating system, another architecture or
+#     Miri, count as run by any executor that compiles their features.
 #   - A gate given through ``cfg_attr`` is not read.
 #   - A command after a waived ``set +e`` still counts as an executor.
 #
