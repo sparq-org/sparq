@@ -462,6 +462,118 @@ fn nominals_with_blocking_are_decided() {
     assert_eq!(verdict(&one), Consistency::Inconsistent);
 }
 
+// ---- backjumping and expansion --------------------------------------------------------------
+
+fn exactly(n: u32, r: &str, c: &str) -> String {
+    format!(
+        "[ a owl:Restriction ; owl:onProperty {r} ; owl:qualifiedCardinality \"{n}\"^^xsd:nonNegativeInteger ; owl:onClass {c} ]"
+    )
+}
+
+fn not(c: &str) -> String {
+    format!("[ a owl:Class ; owl:complementOf {c} ]")
+}
+
+/// An alternative that is left out is refuted for a reason. Forgetting it takes what the other
+/// alternatives derive for certain, and shows as a subsumption that has a countermodel.
+#[test]
+fn what_rules_out_an_alternative_is_remembered() {
+    // Two nodes known to be unequal, by an inequality or by their labels.
+    // `:c :r :a , [] . :a :r :a , []` with the same two neighbours: `c` is in `A`, not in `B`.
+    let body = format!(
+        "{DECL} :r rdfs:domain {} . :A rdfs:subClassOf {} . :B owl:equivalentClass {} . :a :r :b .",
+        exactly(2, ":r", &has_value("[ owl:inverseOf :r ]", ":a")),
+        some(":r", "owl:Thing"),
+        object_one_of(":a :b")
+    );
+    assert!(!entails_sub(&body, "A", "B"));
+    // Two disjoint labels, each with its own reason.
+    // `:a a :C ; :r :a , :b . :b a :A ; :r :a , :b`.
+    let body = format!(
+        "{DECL} :r rdfs:domain [ a owl:Restriction ; owl:onProperty :r ; owl:hasSelf true ] ;
+         rdfs:range [ a owl:Class ; owl:unionOf ( :A {} ) ] . :B owl:equivalentClass :A .
+         :B owl:disjointWith :C . :C rdfs:subClassOf {} . :a a {} .",
+        object_one_of(":a"),
+        some("[ owl:inverseOf :r ]", ":D"),
+        exactly(2, ":r", &has_value(":r", ":a"))
+    );
+    assert!(!unsat(&body, "C"));
+    // A data range outside the neighbour's. `x` in `B` with the value 5.
+    let small = int_range(1, 3);
+    let body = format!(
+        "{DECL} :d a owl:DatatypeProperty .
+         :a a :C , [ a owl:Class ; owl:unionOf ( :A :B ) ] , {} , {} . :A rdfs:subClassOf {} .
+         :C rdfs:subClassOf [ a owl:Class ; owl:unionOf ( :D {} ) ] .",
+        not(":D"),
+        dsome(":d", "xsd:integer"),
+        dall(":d", &small),
+        dall(
+            ":d",
+            &format!("[ a rdfs:Datatype ; owl:datatypeComplementOf {small} ]")
+        )
+    );
+    assert_eq!(verdict(&body), Consistency::Consistent);
+}
+
+/// A refuted merge is kept only while both nodes exist: their numbers are used again.
+#[test]
+fn a_refuted_merge_goes_with_its_nodes() {
+    // `a` has two further neighbours without an `s`-neighbour, and is not in `B` itself.
+    let body = format!(
+        "{DECL} :s a owl:FunctionalProperty . :A owl:equivalentClass {} , {} .
+         :a :r :a ; :s :a .",
+        exactly(2, ":r", &all(":s", ":B")),
+        object_one_of(":a")
+    );
+    assert!(!entails_sub(&body, "A", "B"));
+}
+
+/// Taking back a concept can unblock a node, or take the neighbour of a restriction.
+#[test]
+fn backtracking_expands_what_a_concept_had_blocked() {
+    // `x` in `D` outside `C`: some `y :s x` has an `s`-neighbour outside `D`, but `s` is
+    // functional.
+    let inv = "[ owl:inverseOf :s ]";
+    let body = format!(
+        "{DECL} :s a owl:FunctionalProperty . :B owl:equivalentClass {} .
+         {} rdfs:subClassOf :D . :C owl:equivalentClass {} . {} rdfs:subClassOf :C .
+         :A owl:disjointWith :C .",
+        some(":r", ":C"),
+        max(1, inv, ":A"),
+        min(1, ":s", ":C"),
+        all(inv, &all(":s", ":D"))
+    );
+    assert!(entails_sub(&body, "D", "C"));
+}
+
+fn within(max_steps: u64, body: &str) -> Consistency {
+    let (d, t) = Graph::parse_to_triples(&format!("{PRE}{body}"), "turtle").unwrap();
+    let budget = Budget {
+        max_steps,
+        ..Budget::default()
+    };
+    check(&d, &extract(&d, &t).unwrap(), budget).consistency
+}
+
+/// Every edge to `:hub`, the first individual, leaves the nodes looked at before settled.
+#[test]
+fn a_shared_neighbour_does_not_restart_the_expansion() {
+    let members: String = (0..1_000).map(|i| format!(":x{i} a :A . ")).collect();
+    let body = format!(
+        ":hub a owl:NamedIndividual . {DECL} :A rdfs:subClassOf {} . {members}",
+        has_value(":r", ":hub")
+    );
+    assert_eq!(within(50_000, &body), Consistency::Consistent);
+}
+
+/// Every node looked at for the expansion is counted, not only what is done to it.
+#[test]
+fn looking_at_a_node_takes_a_step() {
+    let members: String = (0..1_000).map(|i| format!(":x{i} a :A . ")).collect();
+    assert!(matches!(within(2_500, &members), Consistency::Unknown(_)));
+    assert_eq!(within(5_000, &members), Consistency::Consistent);
+}
+
 // ---- keys -------------------------------------------------------------------------------
 
 #[test]
@@ -708,17 +820,12 @@ fn clauses_wider_than_the_variable_cap_are_refused() {
 
 #[test]
 fn inner_work_and_node_budgets_answer_unknown() {
-    // The at-most clique search over 12 distinct successors is inner work: a step budget
-    // that the rule applications alone fit in still runs out.
-    let succ: String = (0..12)
-        .map(|i| format!(":i{i} a owl:NamedIndividual . :a :r :i{i} . "))
-        .collect();
-    let diff: String = (0..12)
-        .flat_map(|i| (i + 1..12).map(move |j| format!(":i{i} owl:differentFrom :i{j} . ")))
-        .collect();
+    // Counting the 24 neighbours again after each merge down to three is inner work: a step
+    // budget that the rule applications alone fit in still runs out.
     let body = format!(
-        "{PRE}{DECL} {succ} {diff} :a a {} .",
-        max(11, ":r", "owl:Thing")
+        "{PRE}{DECL} {} :a a {} .",
+        neighbours(24),
+        max(3, ":r", "owl:Thing")
     );
     let (d, t) = Graph::parse_to_triples(&body, "turtle").unwrap();
     let o = extract(&d, &t).unwrap();
@@ -726,7 +833,7 @@ fn inner_work_and_node_budgets_answer_unknown() {
         &d,
         &o,
         Budget {
-            max_steps: 300,
+            max_steps: 600,
             max_nodes: 100_000,
         },
     );
@@ -754,6 +861,62 @@ fn inner_work_and_node_budgets_answer_unknown() {
         r.consistency,
         Consistency::Unknown(UnknownReason::ResourceBudget)
     );
+}
+
+/// `:a` with `n` named `:r`-neighbours.
+fn neighbours(n: usize) -> String {
+    (0..n)
+        .map(|i| format!(":i{i} a owl:NamedIndividual . :a :r :i{i} . "))
+        .collect()
+}
+
+/// `≤n` over many more neighbours than `n`: the default budget covers counting them, not
+/// listing the sets of `n + 1`.
+#[test]
+fn an_at_most_restriction_over_many_neighbours_is_decided() {
+    let crowd = |n: u32, more: &str| {
+        consistent(&format!(
+            "{DECL} {} :a a {} . {more}",
+            neighbours(24),
+            max(n, ":r", "owl:Thing")
+        ))
+    };
+    assert!(crowd(24, ""));
+    assert!(crowd(8, ""));
+    assert!(!crowd(8, &format!(":a a {} .", min(9, ":r", ":A"))));
+    let distinct: String = (0..9)
+        .flat_map(|i| (0..i).map(move |j| format!(":i{i} owl:differentFrom :i{j} . ")))
+        .collect();
+    assert!(!crowd(8, &distinct));
+}
+
+/// `k` neighbours in each of `:A`, `:B` and `:C`, at most `n` in all, where `:A` and `:B`
+/// share nothing: `2k` are needed, and `:C`'s can always join the others.
+#[test]
+fn neighbours_that_cannot_be_merged_are_counted_apart() {
+    let steps = |k: u32, n: u32, apart: &str, max_steps: u64| {
+        let of = |c| min(k, ":r", c);
+        let body = format!(
+            "{DECL} {apart} :a a {} , {} , {} , {} .",
+            of(":A"),
+            of(":B"),
+            of(":C"),
+            max(n, ":r", "owl:Thing")
+        );
+        within(max_steps, &body)
+    };
+    let disjoint = ":A owl:disjointWith :B .";
+    assert_eq!(steps(6, 11, disjoint, 10_000), Consistency::Inconsistent);
+    assert_eq!(steps(6, 12, disjoint, 10_000), Consistency::Consistent);
+    // Only a successor shows that `:A` and `:B` are disjoint, so each pair has to be tried,
+    // but once.
+    let hidden = format!(
+        ":A rdfs:subClassOf {} . :B rdfs:subClassOf {} .",
+        some(":s", ":D"),
+        all(":s", "[ owl:complementOf :D ]")
+    );
+    assert_eq!(steps(4, 7, &hidden, 100_000), Consistency::Inconsistent);
+    assert_eq!(steps(4, 8, &hidden, 100_000), Consistency::Consistent);
 }
 
 #[test]
@@ -832,7 +995,7 @@ fn the_budget_bounds_blocking_work() {
     let (d, t) = Graph::parse_to_triples(&format!("{PRE}{}", counter(12)), "turtle").unwrap();
     let o = extract(&d, &t).unwrap();
     let budget = Budget {
-        max_steps: 200_000,
+        max_steps: 50_000,
         max_nodes: 100_000,
     };
     let r = Reasoner::new(&d, &o, budget).unwrap();
@@ -930,6 +1093,9 @@ fn int_range(lo: i64, hi: i64) -> String {
     )
 }
 
+/// The strings "a" and "b", as a range whose values are counted but not listed.
+const LETTER: &str = "[ a rdfs:Datatype ; owl:onDatatype xsd:string ; owl:withRestrictions ( [ xsd:pattern \"[ab]\" ] ) ]";
+
 fn one_of(lits: &[&str]) -> String {
     format!("[ a rdfs:Datatype ; owl:oneOf ( {} ) ]", lits.join(" "))
 }
@@ -948,17 +1114,17 @@ fn is_datatype_unknown(c: &Consistency) -> bool {
 
 #[test]
 fn an_undecided_alternative_does_not_force_the_next() {
-    // `E` is satisfiable (its four values alternate 1, 2 round a four-cycle of `≉`) but the
+    // `E` is satisfiable (its four values alternate "a", "b" round a four-cycle of `≉`) but the
     // datatype check does not decide it. `A ⊑ E ⊔ B` must not give `A ⊑ B`: closing the `E`
     // branch as undecided is not a proof that `B` is forced.
     let cycle = format!(
         ":g a owl:DatatypeProperty . :d owl:propertyDisjointWith :e . :e owl:propertyDisjointWith :f .
          :f owl:propertyDisjointWith :g . :g owl:propertyDisjointWith :d .
          :A rdfs:subClassOf [ a owl:Class ; owl:unionOf ( [ a owl:Class ; owl:intersectionOf ( {} {} {} {} ) ] :B ) ] .",
-        dsome(":d", &int_range(1, 2)),
-        dsome(":e", &int_range(1, 2)),
-        dsome(":f", &int_range(1, 2)),
-        dsome(":g", &int_range(1, 2))
+        dsome(":d", LETTER),
+        dsome(":e", LETTER),
+        dsome(":f", LETTER),
+        dsome(":g", LETTER)
     );
     let body = format!("{PRE}{DDECL} {cycle}");
     let (d, t) = Graph::parse_to_triples(&body, "turtle").unwrap();
@@ -1460,6 +1626,22 @@ fn ill_typed_literals_are_inconsistent() {
     );
 }
 
+/// Values that must differ, in different small integer ranges: the ranges are listed and
+/// searched.
+#[test]
+fn distinct_values_of_overlapping_integer_ranges_are_assigned() {
+    let over = |d: (i64, i64), e: (i64, i64)| {
+        verdict(&format!(
+            "{DDECL} :d owl:propertyDisjointWith :e . :a a {} , {} .",
+            dmin(2, ":d", &int_range(d.0, d.1)),
+            dmin(2, ":e", &int_range(e.0, e.1))
+        ))
+    };
+    // Four values in [1, 3], and in [1, 4] with two on either side.
+    assert_eq!(over((1, 2), (2, 3)), Consistency::Inconsistent);
+    assert_eq!(over((1, 3), (2, 4)), Consistency::Consistent);
+}
+
 #[test]
 fn undecidable_datatype_questions_answer_unknown() {
     // An XSD pattern with a block escape.
@@ -1479,14 +1661,15 @@ fn undecidable_datatype_questions_answer_unknown() {
     // An rdf:XMLLiteral literal (its XML content is not checked).
     let c = verdict(&format!("{DDECL} :a :d \"<b>x</b>\"^^rdf:XMLLiteral ."));
     assert!(is_datatype_unknown(&c), "{c:?}");
-    // A component of the `≉` graph that is neither peelable nor a clique: y and w each
-    // differ from z₁ ≠ z₂ but not from each other, all in [1, 2]. (It is unsatisfiable:
-    // z₁, z₂ take both values.) The check must not guess.
+    // A component of the `≉` graph that is neither peelable nor a clique, over values that
+    // are counted but not listed: y and w each differ from z₁ ≠ z₂ but not from each other,
+    // all in {"a", "b"}. (It is unsatisfiable: z₁, z₂ take both values.) The check must not
+    // guess.
     let path = format!(
         ":d owl:propertyDisjointWith :e . :f owl:propertyDisjointWith :e . :X rdfs:subClassOf {} , {} , {} .",
-        dmin(2, ":e", &int_range(1, 2)),
-        dsome(":d", &int_range(1, 2)),
-        dsome(":f", &int_range(1, 2))
+        dmin(2, ":e", LETTER),
+        dsome(":d", LETTER),
+        dsome(":f", LETTER)
     );
     let (_, r) = run(&format!("{DDECL} {path} :a a :X ."));
     assert!(is_datatype_unknown(&r.consistency), "{:?}", r.consistency);

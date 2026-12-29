@@ -233,6 +233,13 @@ impl ProofConfig {
         proof_options::check(self).map(|_| ())
     }
 
+    /// The compact term for `proof_purpose`, given as one of
+    /// [`SUPPORTED_PURPOSE_TERMS`](crate::SUPPORTED_PURPOSE_TERMS) or as its `@id`.
+    /// `None` for any other purpose.
+    pub fn purpose_term(&self) -> Option<&'static str> {
+        proof_options::purpose_term(&self.proof_purpose)
+    }
+
     /// Validate the options and build the unsigned Data Integrity configuration.
     /// The caller selects the suite and is responsible for its additional rules.
     pub fn to_triples(&self, suite: &str) -> Result<Vec<Triple>, ProofOptionError> {
@@ -401,10 +408,10 @@ fn sign_checked(
 /// ([`VcError::SignatureInvalid`]) if the triples were changed, a different key
 /// signed, or the proof config disagrees with what was signed.
 ///
-/// A successful verify is a signature check only: it does not decide whether the
-/// key is authorized for the purpose, or whether the purpose, `domain`,
-/// `challenge`, or `created` are the ones the caller expects. Check those on the
-/// returned [`VerifiedProof::config`].
+/// The resolver receives the complete verification method and the proof purpose, and
+/// decides whether the key is authorized for that purpose. A successful verify does not
+/// decide whether the purpose, `domain`, `challenge`, `created` or `expires` are the
+/// ones the caller expects. Check those on the returned [`VerifiedProof::config`].
 ///
 /// # Errors
 ///
@@ -520,7 +527,10 @@ fn verify_checked<R: DidResolver>(
 ) -> Result<VerifiedProof, VcError> {
     // Resolve the verificationMethod to an Ed25519 key.
     let vk = resolver
-        .resolve_str(&proof.config.verification_method)
+        .resolve_method(
+            &proof.config.verification_method,
+            &proof.config.proof_purpose,
+        )
         .map_err(VcError::Did)?;
     // Decode the proofValue.
     let sig = decode_proof_value(&proof.proof_value)?;

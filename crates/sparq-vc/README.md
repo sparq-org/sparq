@@ -30,8 +30,8 @@ Both Multikey and proof value use `u`-prefixed unpadded base64url Multibase.
 Only the key includes the multicodec prefix. Use
 `decode_mldsa44_proof_value(&proof.proof_value)` to read the raw signature.
 See the [draft vectors](tests/w3c_mldsa44_rdfc.rs). Use
-`ProofConfig::with_expires` to sign an expiration time. Applications must
-check the time window themselves.
+`ProofConfig::with_expires` to sign an expiration time. Applications check the
+time window with `check_validity(now, created, expires)`.
 
 ## ECDSA verification
 
@@ -55,7 +55,9 @@ See the [published-vector tests](tests/w3c_ecdsa_rdfc.rs).
 - All RDFC suites use Appendix A for blank-node hashing and signature input.
   Re-sign proofs that used unescaped U+FFFE or U+FFFF in literals.
 - **Status:** research-grade, not externally audited; only a typed subset of proof options is supported.
-- A passing `verify` shows integrity under the resolved key — **not** issuer key authorization, freshness, credential status, confidentiality or selective disclosure. Those checks are the caller's.
+- A passing `verify` shows integrity under a key which the resolver authorized for the proof purpose — **not** that the signer is the issuer you expect, freshness, credential status, confidentiality or selective disclosure. Those checks are the caller's. `credential::issuer` reads the issuer of a credential graph and `check_validity` compares times.
+- The default-off `jsonld` feature adds `jsonld::check(&document, &contexts)`, which bounds JSON-LD expansion and refuses members that expansion would drop from the signed RDF, and `jsonld::expand`, which returns the checked expansion.
+- **Breaking:** `DidResolver` implementations provide `resolve_method(verification_method, proof_purpose)` in place of `resolve(&Did)`. `DidWebResolver` requires a DID URL with a fragment and reads only that method. The document must have the DID as its `id` and list the method for the purpose. The method must have the DID as its `controller` and be neither expired nor revoked. `DidKeyResolver` refuses a fragment that does not repeat the key.
 - **Proof options are validated first:** `sign`, `verify` and the graph wrappers reject a non-absolute `verificationMethod`, an unsupported `proofPurpose` or an invalid `xsd:dateTime` in `created` or `expires` with `VcError::InvalidProofOption` before canonicalizing, signing or resolving a DID (`ProofConfig::validate`).
 - **Breaking:** compact `proofPurpose` terms now hash as their VC v2 `@context` IRIs. Only `assertionMethod` proofs are unaffected; re-sign proofs made with the other four terms or an absolute-IRI purpose (no fallback).
 - **Breaking:** the proof configuration now hashes `created` as `dcterms:created` and `cryptosuite` as a `sec:cryptosuiteString` literal, matching the W3C test vectors. Re-sign proofs made with the earlier `sec:created` / plain-literal mapping (no fallback).
