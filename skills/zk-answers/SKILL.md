@@ -501,6 +501,8 @@ The zero knowledge of masked WHIR has no published proof.
    the private preimages in `Inputs::holder_secrets`, never derived from a classic key.
 4. Call `present_pq(origin, &wallet, &inputs, slot, select)` with an authenticated
    origin. Consent follows self-verification. Timing can reveal cached queries.
+   `pq::prove` gives the holder `Error::TooManyRows` when the answer exceeds
+   `max_results`. Keep it local. `present_pq` reports only a refusal.
    Call `pq::forget_keys()` after all concurrent requests finish to clear the cache.
 5. Call `verify_pq(bytes, domain, store)` on the verifier's original request with a
    durable shared `AcceptOnce` store. Credit only the accepted session. After restart

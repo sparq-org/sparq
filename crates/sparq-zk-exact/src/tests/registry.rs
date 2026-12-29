@@ -791,6 +791,62 @@ fn registry_proofs_verify_and_bind_everything() {
 }
 
 #[test]
+fn registry_releases_are_bounded_and_have_a_public_tail() {
+    use crate::pq::{prove, verify};
+    let extra = "<urn:x> <https://schema.org/name> \"Zoë\" .\n";
+    let (issuers, wallet) = wallet(columns::SCHEMA, &[(1, age(1, &[]) + extra)]);
+    let q = "PREFIX schema: <https://schema.org/> \
+             SELECT ?v (UCASE(?v) AS ?out) { ?s schema:name ?v }";
+    let mut r = pq_request(issuers.clone(), q);
+    r.max_results = 4;
+    let r = keyed(r);
+    assert!(r.explain().public_tail);
+    let run = |r: &Request| {
+        prove(
+            r,
+            &r.domain,
+            &wallet,
+            &chosen(),
+            |_| Some(vec![0]),
+            |_, _| true,
+        )
+    };
+    let good = run(&r).unwrap();
+    verify(&r, &good).unwrap();
+    let rows = good.select.clone().unwrap().rows;
+    assert_eq!(rows.len(), 2);
+    let word = |s: &str| Some(oxrdf::Literal::new_simple_literal(s).into());
+    let zoe = rows.iter().position(|r| r[0] == word("Zoë")).unwrap();
+    assert_eq!(rows[zoe][1], word("ZOË"));
+    // Neither a computed cell nor a proven one can change, and no row can go.
+    type Rows = Vec<Vec<Option<oxrdf::Term>>>;
+    let changes: [fn(&mut Rows, usize); 4] = [
+        |rows, i| rows[i][1] = rows[i][0].clone(),
+        |rows, i| rows[i][0] = rows[i][1].clone(),
+        |rows, i| rows[i] = rows[1 - i].clone(),
+        |rows, i| drop(rows.remove(i)),
+    ];
+    for change in changes {
+        let mut bad = good.clone();
+        change(&mut bad.select.as_mut().unwrap().rows, zoe);
+        assert!(verify(&r, &bad).is_err());
+    }
+    // The holder learns that the answer is too long. The service does not say.
+    let mut small = pq_request(issuers.clone(), q);
+    small.max_results = 1;
+    assert!(matches!(
+        run(&keyed(small.clone())),
+        Err(Error::TooManyRows)
+    ));
+    let stored = crate::service::StoredRequest::create_pq(small, [3; 32]).unwrap();
+    let local = crate::service::StoredRequest::read_pq(stored.bytes(), issuers).unwrap();
+    let clock = Clock::new(5);
+    let origin = local.request().domain.clone();
+    let reply = local.present_pq(&origin, &wallet, &chosen(), clock.slot(), |_| Some(vec![0]));
+    assert!(matches!(reply, Err(Error::Refused)));
+}
+
+#[test]
 fn registry_requests_hold_sixteen_issuers() {
     use crate::service::StoredRequest;
     let docs: Vec<_> = (1..=16).map(|i| (i, age(i, &["2009-05-23"]))).collect();
@@ -1594,13 +1650,7 @@ mod odd_rows {
 
     // The facts `b` cannot change a regular answer `honest` in either slot
     // order after `edit`.
-    fn unmoved(
-        a: &str,
-        b: &str,
-        edit: impl FnOnce(&mut Table, &Table),
-        query: &str,
-        honest: bool,
-    ) {
+    fn unmoved(a: &str, b: &str, edit: impl FnOnce(&mut Table, &Table), query: &str, honest: bool) {
         let (issuers, wallet) = credentials(columns::SCHEMA, a, b, edit);
         let query = format!("PREFIX n: <https://schema.org/> PREFIX : <urn:> {query}");
         let mut r = pq_request(issuers, &query);
@@ -1648,7 +1698,13 @@ mod odd_rows {
             let (a, b) = (fact(9, a), fact(1, b));
             unmoved(&a, &b, |_, _| (), &query, false);
             for value in [-Fr::from(1), -Fr::from(1u128 << 108)] {
-                unmoved(&a, &b, |t, _| t.pages[CATEGORY][0][5] = value, &query, false);
+                unmoved(
+                    &a,
+                    &b,
+                    |t, _| t.pages[CATEGORY][0][5] = value,
+                    &query,
+                    false,
+                );
             }
         }
     }
