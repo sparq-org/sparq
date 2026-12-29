@@ -84,14 +84,12 @@ ordering, index-derived leaf salts, minimal binary trees with zero padding, and
 suite/count/configuration-bound signed messages with an explicit proof-metadata frame. It reuses the existing Poseidon2
 and Baby Jubjub implementations rather than maintaining another primitive body.
 
-The frozen zkVM model retains its own SHA implementation. **Every new caller
-uses this crate**; the model file is included directly only by the test oracle.
-The original SHA member uses the frozen datatype profile. The successor shares
-the extended comparison keys with Poseidon2 and derives leaf salts from the
-issuance salt and each position in strict quad-hash order. Literal frames bind
-the original RDF term along with its comparison key. The successor's quad
-encoder accepts the RDFC-1.0 term profile, which excludes triple terms and
-directional language-tagged literals.
+The frozen zkVM model retains its own SHA implementation. **Every new caller uses this crate**; the
+model file is included directly only by the test oracle. The original SHA member uses the frozen
+datatype profile. The successor shares the extended comparison keys with Poseidon2 and derives leaf
+salts from the issuance salt and each position in strict quad-hash order. Literal frames bind the
+original RDF term along with its comparison key. The successor's quad encoder accepts the RDFC-1.0
+term profile, which excludes triple terms and directional language-tagged literals.
 
 `tests/sha_parity.rs` checks the actual model source against this crate over fixed
 vectors and generated data, including issuance and verification. It runs in the
@@ -99,12 +97,11 @@ required `ci-fast` job. Consolidation is tracked by
 [#7391](https://github.com/sparq-org/sparq/issues/7391) at the next guest re-freeze.
 The model, guests, detached lockfiles and evidence remain untouched.
 
-Proof creation and the verification-method IRI are lifted into the signed metadata
-frame together with the actual verification key's Multikey literal. Native
-`verify_and_open` verifies before exposing those fields. Noir's authenticated
-openers return opaque cells, the derived root and exact timestamp information;
-status and validity policy remain the envelope lane's responsibility. The private
-Multikey codec is documented in the usage skill and design record.
+Proof creation and the verification-method IRI are lifted into the signed metadata frame together
+with the actual verification key's Multikey literal. Native `verify_and_open` verifies before
+exposing those fields. Noir's authenticated openers return opaque cells, the derived root and exact
+timestamp information; status and validity policy remain the envelope lane's responsibility. The
+private Multikey codec is documented in the usage skill and design record.
 
 The [signed table schema](../../skills/merkle-credentials/SKILL.md#signed-tables) defines public lexical limits. Reissue prior companions under `LICENCE3` or use `columns::issue_for` with `LICWIDE3`, `NUMERIC4`, `INDEXED3` or `TEXTMAP1` for larger hidden credentials. For [relative IRIs](../../skills/zk-answers/references/exact-order.md#relative-iris), issue a fresh `IRIPATH2` companion with `columns::REFERENCE_SCHEMA`. This replaces provisional `IRIPATH1`. The [column companion](../sparq-zk-exact/README.md) signs the licence graph digest, complete date column, unique subject date when available and check fields. Use `columns::issue_with_times` for proof instants. For explicit linkability use [native signatures](../../skills/merkle-credentials/SKILL.md#revealed-column-signatures). Only the ML-DSA-44 issuer signature is post-quantum. Groth16 soundness remains classical. The stable digest and signature allow every verifier and the issuer to link presentations.
 

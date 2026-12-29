@@ -905,8 +905,7 @@ class Wiring(unittest.TestCase):
         self.assertEqual(sorted(gate), ["merge_group", "pull_request"])
         self.assertEqual(gate["pull_request"]["types"], ["opened", "synchronize", "reopened"])
         main = self.main.get("on", self.main.get(True))
-        self.assertEqual(sorted(main), ["push", "workflow_dispatch"])
-        self.assertEqual(main["push"]["branches"], ["main"])
+        self.assertEqual(sorted(main), ["workflow_dispatch"])  # see ci/post-merge.toml
         self.assertEqual(sorted(self.main["jobs"]), sorted(MAIN_JOBS))
 
     def test_neither_file_puts_a_second_check_called_ci_fast_on_a_commit(self):

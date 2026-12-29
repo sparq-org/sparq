@@ -6,33 +6,6 @@ on:
   workflow_dispatch:
   merge_group:
     types: [checks_requested]
-  push:
-    branches: [main]
-    # A superset of relevant_path() in scripts/ci_native_composition_paths.py (a test keeps
-    # the two equal), so no main push that can change this lane's answer is filtered out.
-    # The in-job classifier no longer narrows a push: see that script's requires_execution.
-    paths:
-      - 'zk/native-composition/**'
-      - 'crates/sparq-canon/**'
-      - 'crates/sparq-core/**'
-      - 'vendor/spargebra/**'
-      - '.cargo/**'
-      - 'rust-toolchain*'
-      - '.github/workflows/ci-summary.yml'
-      - '.github/workflows/zk-native-composition.yml'
-      - 'Cargo.toml'
-      - 'bench/zk-bindings/corpus.py'
-      - 'bench/zk-bindings/inventory.json'
-      - 'bench/zk-bindings/native_ci.py'
-      - 'bench/zk-bindings/protocol.json'
-      - 'bench/zk-bindings/run.py'
-      - 'bench/zk-bindings/test_harness.py'
-      - 'bench/zk-bindings/test_native_ci.py'
-      - 'scripts/ci_native_composition_paths.py'
-      - 'scripts/ci_summary_gate.py'
-      - 'scripts/tests/test_ci_native_composition_paths.py'
-      - 'scripts/tests/test_ci_summary_gate.py'
-      - 'supply-chain/config.toml'
 
 permissions:
   contents: read
@@ -50,7 +23,7 @@ jobs:
     name: native credential and circuit composition
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-6' || format('{0}-native-composition', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-6' || format('{0}-native-composition', github.run_id) }}
       queue: max
     timeout-minutes: 60
     steps:

@@ -518,6 +518,8 @@ impl Approved {
     /// Local evidence only. Selection permits wallet access. Consent
     /// follows successful proving and self-verification. Use the scheduled
     /// presentation service for transport, time, size and replay checks.
+    /// Keep [Error::TooManyRows] local. It precedes consent, and the
+    /// presentation service maps it to the same refusal as other declines.
     pub fn prove(
         &self,
         req: &Request,
@@ -578,7 +580,10 @@ impl Approved {
             selected.sort_unstable_by_key(|c| c.message);
         }
         self.prove_selected(req, &plan, &selected, inputs)
-            .map_err(|_| Error::Refused)
+            .map_err(|e| match e {
+                Error::TooManyRows => e,
+                _ => Error::Refused,
+            })
     }
 
     fn prove_selected(

@@ -1181,6 +1181,7 @@ export {
   type DecompressedDatasetBytes,
   datasetCodecFromContentType,
   datasetCodecFromName,
+  collectByteStream,
   decompressDatasetBytes,
   sniffDatasetCodec,
 } from "./decompress.js";

@@ -1,7 +1,7 @@
 # sparq patches on top of i_overlay 4.5.2
 
 `src` is the source of the `i_overlay-4.5.2` crate from crates.io with the three changes
-below. `geo` uses this version for polygon overlays and buffers; the root
+below. `sparq-geo` uses this version for polygon overlays, and `geo` for buffers; the root
 `[patch.crates-io]` table routes it here. The upstream test data, readme images and
 example files are left out. The published crate has no licence text, so `LICENSE-MIT` and
 `LICENSE-APACHE` are copied from the upstream repository at the commit of the release.
@@ -32,4 +32,4 @@ height one grid step at a time, which could take millions of steps for a long se
 ## Upstream
 
 Not yet offered upstream. Remove this directory and the `[patch.crates-io]` entry once `geo`
-uses a release with these changes.
+and `sparq-geo` use a release with these changes.

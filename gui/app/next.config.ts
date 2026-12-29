@@ -1,5 +1,6 @@
 import path from "node:path";
 import type { NextConfig } from "next";
+import pkg from "./package.json";
 
 // [OPUS-4.8] sq-ixc3.8 / sq-ixc3.9 — static-export config for the DISTINCT operational GUI
 // frontend (NOT the marketing site). This app builds to a backend-free `out/` tree consumed by
@@ -31,6 +32,8 @@ const nextConfig: NextConfig = {
   // one AGENTS.md at its root.
   agentRules: false,
   output: "export",
+  // Shown in the "Report a problem" dialog. The desktop shell's version is bumped with it.
+  env: { NEXT_PUBLIC_APP_VERSION: pkg.version },
   // Only emit basePath/assetPrefix when there IS a prefix. An empty basePath must not be set as
   // `assetPrefix: ""` either — leaving both unset is exactly the root-relative behaviour the
   // Tauri webview needs.

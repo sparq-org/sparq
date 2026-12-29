@@ -192,6 +192,8 @@ pub(crate) struct Program {
     // the compact dictionary order. None requires complete ranks.
     object_tie: Option<usize>,
     public_order: Option<bool>,
+    // Request-derived native suffix. Only core columns are circuit outputs.
+    tail: Option<public::Tail>,
     projection: Option<projection::Projection>,
     product: Option<product::Product>,
     resolver: Option<sparq_merkle_suite::columns::reference::Resolver>,
@@ -325,6 +327,7 @@ impl Program {
             && self.requires_selection == other.requires_selection
             && self.projection == other.projection
             && self.text == other.text
+            && self.tail == other.tail
     }
 }
 
@@ -352,6 +355,7 @@ fn structurally_equal_programs_can_have_different_parameters() {
             release_scan: _,
             object_tie: _,
             public_order: _,
+            tail,
             product: _,
             resolver: _,
             limit: _,
@@ -370,6 +374,7 @@ fn structurally_equal_programs_can_have_different_parameters() {
         assert_eq!(params, &b.params);
         assert_eq!(names, &b.names);
         assert_eq!(source, &b.source);
+        assert_eq!(tail, &b.tail);
         assert_eq!(
             usize::from(*requires_selection != b.requires_selection)
                 + usize::from(*projection != b.projection)
@@ -1935,7 +1940,9 @@ impl Test {
 }
 impl Program {
     pub(crate) fn ordered_result(&self) -> bool {
-        self.ordered || self.public_order.is_some()
+        self.ordered
+            || self.public_order.is_some()
+            || self.tail.as_ref().is_some_and(public::Tail::ordered)
     }
     pub fn compile(
         source: &str,
@@ -1980,6 +1987,34 @@ impl Program {
             Query::Select { pattern, .. } => public::take_order(pattern, profile, inspect),
             _ => None,
         };
+        // Keep the closed profile and the established single-column tie
+        // rules. A new suffix must pass domain analysis on the actual core.
+        // If it cannot, the original algebra still gets its ordinary path.
+        let mut tail_failure = None;
+        if !inspect && public_order.is_none() {
+            if let Some((core, tail)) = public::Tail::split(&query) {
+                let mut trial = report.clone();
+                match Self::lower(
+                    source,
+                    core,
+                    max,
+                    Compiler::new(&mut trial, profile, slots),
+                    None,
+                    None,
+                    Some(tail),
+                ) {
+                    Ok((mut program, _)) => {
+                        program.requires_selection |= sliced;
+                        *report = trial;
+                        return Ok(program);
+                    }
+                    // Prefer the native budget diagnostic only when this
+                    // split was eligible and ordinary lowering also fails.
+                    Err(e) if trial.public_tail => tail_failure = Some((trial, e)),
+                    Err(_) => (),
+                }
+            }
+        }
         // Prefer the registered v11 layout where the original grammar
         // used it, including patterns in dead branches. Only a lowering
         // failure can trigger a fold. A semantic mismatch always refuses.
@@ -1996,6 +2031,7 @@ impl Program {
                     ..Compiler::new(&mut ordinary, profile, slots)
                 },
                 public_order,
+                None,
                 None,
             ) {
                 Ok(lowered) => {
@@ -2026,7 +2062,15 @@ impl Program {
             original_rows
                 .as_ref()
                 .or_else(|| closed.as_ref().map(|n| &n.result)),
-        )?;
+            None,
+        )
+        .map_err(|error| match tail_failure {
+            Some((trial, e)) => {
+                *report = trial;
+                e
+            }
+            None => error,
+        })?;
         lowered.0.requires_selection |= sliced;
         match closed {
             Some(native) => native.check_fold(lowered),
@@ -2047,6 +2091,7 @@ impl Program {
         mut compiler: Compiler<'_>,
         public_order: Option<bool>,
         native: Option<&sparq_engine::QueryResult>,
+        tail: Option<public::Tail>,
     ) -> Result<(Self, Option<Release>)> {
         let profile = compiler.profile;
         let wide = profile != sparq_merkle_suite::columns::SCHEMA;
@@ -2198,7 +2243,7 @@ impl Program {
                 }
             }
             let bound = root.bound * items.len();
-            if items.len() > 32 || bound > 256 {
+            if items.len() > 32 {
                 return Err(Error::Capacity);
             }
             output = vec![0, 1, 2];
@@ -2236,18 +2281,29 @@ impl Program {
         if let Some(key) = release_scan {
             compiler.charge_scan_order(root.bound, key)?;
         }
+        // Bound the public prefix only. The root retains every physical
+        // row, including the live bits summed at the release boundary.
         let limit = if names.is_some() || !output.is_empty() {
-            root.live
+            root.live.min(max as usize)
         } else {
             0
         };
         let public = root.reads.is_empty() && !compiler.named_graphs;
+        // Specialized terminal images and closed queries have their own
+        // reconstruction rules. Their source domains do not describe an
+        // arbitrary intermediate SELECT.
+        if tail.is_some()
+            && (public
+                || text.is_some()
+                || projection.is_some()
+                || product.is_some()
+                || resolver.is_some())
+        {
+            return Err(NO);
+        }
         compiler.report.result_rows = limit;
         if names.is_none() && output.is_empty() {
             compiler.report.result_rows = 1;
-        }
-        if !public && limit > 0 {
-            compiler.report.check("result rows", limit, max as usize)?;
         }
         if root.reads.contains(&0) {
             let size = table::page_capacity(0, profile);
@@ -2257,7 +2313,6 @@ impl Program {
                 100_000,
             )?;
         }
-        compiler.charge(root.bound * limit * output.len().max(1))?;
         compiler.report.check("result rows", limit, 256)?;
         compiler
             .report
@@ -2313,6 +2368,7 @@ impl Program {
             profile,
             private: !public,
             public_order,
+            tail,
             projection,
             label_capacity: 5,
             blanks: vec![true; output.len()],
@@ -2321,14 +2377,15 @@ impl Program {
             release_scan,
             object_tie: None,
             root,
-            params: compiler.params,
+            params: std::mem::take(&mut compiler.params),
             names,
             source: source.into(),
             limit,
             output,
             slots: compiler.slots,
         };
-        let (blanks, object_tie) = bounds::check(&program, compiler.report, is_folded)?;
+        compiler.charge(program.release_work())?;
+        let (blanks, object_tie) = bounds::check(&mut program, compiler.report, is_folded)?;
         program.object_tie = object_tie;
         if !is_folded && !public {
             let blank_columns = blanks.iter().filter(|b| **b).count();
@@ -2362,7 +2419,7 @@ impl Program {
                 program
                     .evaluate_public()
                     .map_err(|e| match e {
-                        Error::Capacity => Error::Capacity,
+                        Error::TooManyRows | Error::Capacity => Error::Capacity,
                         _ => NO,
                     })?
                     .1,
@@ -2371,11 +2428,6 @@ impl Program {
             None
         };
         compiler.report.answer(&program, public_answer.as_ref())?;
-        if program.limit > 0 {
-            compiler
-                .report
-                .check("result rows", compiler.report.result_rows, max as usize)?;
-        }
         Ok((program, public_answer))
     }
 }

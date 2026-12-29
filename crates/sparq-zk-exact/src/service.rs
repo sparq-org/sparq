@@ -882,9 +882,9 @@ fn canonical_json_request_matches_the_default_profile() {
     let (bytes, digest) = request_bytes(&req).unwrap();
     assert_eq!(
         format!("{:x}", Sha256::digest(&bytes)),
-        "2b3197bc92f88de1796031fd9bf85a0ff03d85f38ef46c2e325c1d722ed47c7c"
+        "6491ea106c09653864d546c1402c83f4ffc7c1508d50aaa874976f87f79306c1"
     );
-    assert_eq!(mb(&digest), "usKpqmjrj5T7r9khJrkN1ygMMp02eGijRoqIP6ftluew");
+    assert_eq!(mb(&digest), "uq4eUsEk0ecpGud4HgmwiuTUecyRL3gVfUV_nUszaHes");
     StoredRequest::check_profile(&bytes).unwrap();
     let parse = |b: &[u8]| StoredRequest::parse(b, req.issuers.clone(), None, [1; 32]);
     let parsed = parse(&bytes).unwrap();
@@ -936,7 +936,7 @@ fn canonical_json_select_preserves_row_order_and_multiplicity() {
     let bytes = presentation(&req, &e);
     assert_eq!(
         format!("{:x}", Sha256::digest(&bytes)),
-        "4c46067e8e6e304e51b6896ef0bd53cbc8500d581dfd8b94643439c6f64d236f"
+        "080f8b13b014b6f2e6b41d1f5b235bea5a8c5cbb5a4d65281b41836e55df3186"
     );
     let doc: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(crate::Select::read(&doc["result"]).unwrap(), select);
@@ -953,8 +953,8 @@ fn canonical_json_select_preserves_row_order_and_multiplicity() {
     assert_eq!(
         statement.context,
         [
-            Fr::from(0xce9b40f2f157a0a319412a3de0274898_u128),
-            Fr::from(0x773d748b8d9ca661983f5d3ae573b232_u128),
+            Fr::from(0xd929b9b27238919b249d52385ead0488_u128),
+            Fr::from(0xf64b75a45c0eee4ee842f5a6775976b9_u128),
         ]
     );
 }

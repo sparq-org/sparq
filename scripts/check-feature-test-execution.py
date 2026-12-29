@@ -37,7 +37,8 @@
 #   3. `cargo test` / `cargo nextest run|archive` lines in .github/workflows/*.yml. A
 #      `--lib` / `--test T` line covers only those targets; a line with a test-name
 #      filter covers nothing (it runs a subset). Nor does a command whose failure is
-#      discarded, or one behind `if: false` or `continue-on-error`.
+#      discarded, or one behind `if: false` or `continue-on-error`, or one in a workflow
+#      that only a person starts (dispatch-only and not named in ci/post-merge.toml).
 #   4. Explicit allowlist: scripts/check-feature-test-execution.allowlist.json. Each entry
 #      covers the tests of one file behind one feature set, with a written reason.
 #
@@ -91,6 +92,9 @@ try:
 except ImportError:  # pragma: no cover
     sys.stderr.write("error: PyYAML is required (pip install pyyaml)\n")
     sys.exit(2)
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lib import post_merge  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CRATES_DIR = REPO_ROOT / "crates"
@@ -329,16 +333,20 @@ def _is_inert(scope: dict) -> bool:
 def workflow_commands(workflow_dir: Path, registry: dict) -> list[tuple[str, str]]:
     """Return ``(working_directory, command_line)`` for every run: line that gates.
 
-    Skips comments, ``echo`` lines, jobs declared in the advisory registry, dispatch-only
-    workflows, and whatever is switched off or may fail without failing its job.
+    Skips comments, ``echo`` lines, jobs declared in the advisory registry, workflows that
+    only a person starts, and whatever is switched off or may fail without failing its job.
+    A dispatch-only workflow named in the tree's ci/post-merge.toml is started on main.
     Continuations are joined, and ``$NAME`` is replaced by a workflow/job/step env value.
     """
     advisory = {(e.get("workflow"), e.get("job_id")) for e in registry.values()}
+    table = workflow_dir.parents[1] / "ci" / "post-merge.toml"
+    started = post_merge.read_entries(table.read_text(encoding="utf-8"))[0] if table.exists() else {}
     commands: list[tuple[str, str]] = []
     for path in sorted(workflow_dir.glob("*.yml")):
         doc = yaml.safe_load(path.read_text(encoding="utf-8"))
         triggers = doc.get(True, doc.get("on"))  # YAML 1.1 reads a bare `on` as true
-        if set([triggers] if isinstance(triggers, str) else triggers) <= {"workflow_dispatch"}:
+        by_hand = set([triggers] if isinstance(triggers, str) else triggers) <= {"workflow_dispatch"}
+        if by_hand and path.name not in started:
             continue
         for job_id, job in doc["jobs"].items():
             if (path.name, job_id) in advisory or _is_inert(job):
