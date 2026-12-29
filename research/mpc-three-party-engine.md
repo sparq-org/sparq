@@ -1090,7 +1090,7 @@ The numbered references cover sharing, binning, reordering and related systems.
     <https://www.sciencedirect.com/science/article/pii/S0304397507001570>
 16. Boneh, Boyle, Corrigan-Gibbs, Gilboa, Ishai. Zero-Knowledge Proofs on Secret-Shared Data via Fully
     Linear PCPs. CRYPTO 2019. <https://doi.org/10.1007/978-3-030-26954-8_3>
-17. Boyle, Gilboa, Ishai, Nof. Practical Fully Secure Three-Party Computation via Sublinear Distributed
+17. Boyle, Gilboa, Ishai, Nof. Practical Fully Secure Three-Party Computation via Sublinear Distributed <!-- privacy-claims-allow: title of a cited paper -->
     Zero-Knowledge Proofs. CCS 2019. <https://doi.org/10.1145/3319535.3363227>
 18. Brüggemann, Schneider. When Trying to Catch Cheaters Breaks the MPC. EUROCRYPT 2026, LNCS 16543,
     pp. 457–487. <https://eprint.iacr.org/2026/234>
