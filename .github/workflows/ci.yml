@@ -47,6 +47,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # The engine's id-fold differential walks a three-axis grid; unset, it walks every
+  # pair of axes, and this selects the three-way corners too. Set wherever the suites
+  # run AFTER a merge and deliberately NOT on the pull-request check, whose budget is
+  # the point: crates/sparq-engine/src/exec/id_groups_tests.rs reads it, so the corners
+  # are skipped on BOTH tiers of the gate (docs/branch-protection.md records that).
+  # scripts/tests/test_ci_fast_scope.py pins which side of the split sets it.
+  SPARQ_FULL_DIFFERENTIALS: "1"
   # sq-shacl-flake: harden EVERY job against transient crates.io
   # registry download hiccups. A `curl failed` mid-download of a single crate
   # (observed: `download of al/lo/allocator-api2 failed`) aborts the build and,
@@ -130,7 +137,7 @@ jobs:
     name: build + archive test binaries (+ doctests once)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # sq-c76x: reclaim ~20-30 GB of pre-installed SDKs/toolchains BEFORE the
       # build + `nextest archive` write. The stock ubuntu-latest runner ships ~14 GB free
       # on `/`; the archive (.tar.zst of every workspace test binary) plus the warm
@@ -174,7 +181,7 @@ jobs:
       # item 2) lets a residual transient binary race self-heal. SHA-pinned install
       # action (a pin already vetted elsewhere in this workflow).
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: nextest
       # Build + ARCHIVE the whole workspace test set once. `--all-targets`
@@ -330,7 +337,7 @@ jobs:
           - name: bulk 3/3
             partition: "count:3/3"
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # sq-c76x: reclaim ~20-30 GB BEFORE downloading/extracting the nextest
       # archive and running the shard. This is the PRIMARY site of the `No space left on
       # device` bulk-shard failures: the bulk shards `--extract-to .` the archived
@@ -349,7 +356,7 @@ jobs:
           rustup default stable
           rustup show active-toolchain
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: nextest
       - name: Download nextest archive
@@ -449,6 +456,7 @@ jobs:
             echo "::warning::shard '${{ matrix.name }}' attempt $attempt failed (exit $rc) — reclaiming disk and retrying once (sq-c76x transient self-heal)."
             # Reclaim disk again in case the first attempt was a `No space left` race
             # that left partial extraction/diagnostics behind; the script is best-effort.
+            # swallow-ok: the retry below decides the shard.
             ./scripts/ci-free-disk.sh --always || true
             attempt=$((attempt + 1))
           done
@@ -457,7 +465,7 @@ jobs:
     name: wasm build (sparq-wasm + sparq-reason-wasm + sparq-rsp-wasm + sparq-text-wasm + sparq-shacl-wasm + sparq-solid)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           targets: wasm32-unknown-unknown
@@ -775,9 +783,8 @@ jobs:
       # keep compiling to wasm32 with the default features and its wasm graph must stay
       # memmap2-free (the bead's acceptance criterion, asserted below with `cargo tree`).
       # `open_from_bytes` (`.spqv` AND `.spqg`) is the filesystem-less read path there. clippy
-      # is LIB-ONLY (no --all-targets): the dev-deps pull sparq-core's `mmap` feature, whose
-      # wasm32 lint surface is out of this lane's scope — the crate's own wasm-cfg'd code is
-      # fully covered by the lib check.
+      # covers the library and `tests/wasm.rs` (no --all-targets): the other tests need
+      # dev-dependencies that do not build for wasm32.
       - name: Build sparq-vectors for the wasm32 target
         run: cargo build -p sparq-vectors --target wasm32-unknown-unknown
       - name: Assert memmap2 is absent from the sparq-vectors wasm32 graph
@@ -787,7 +794,16 @@ jobs:
             exit 1
           fi
       - name: clippy (wasm32 target, sparq-vectors, deny warnings)
-        run: cargo clippy -p sparq-vectors --target wasm32-unknown-unknown -- -D warnings
+        run: cargo clippy -p sparq-vectors --target wasm32-unknown-unknown --lib --test wasm -- -D warnings
+      # sq-139hh (#3349): RUN the filesystem-free read path in a wasm runtime. `wasm-pack test`
+      # always builds every test target and the crate's other tests are native-only, so this uses
+      # the wasm-bindgen runner that the wasm-pack steps above downloaded for the locked version.
+      - name: Headless wasm test (sparq-vectors open_from_bytes + search)
+        run: |
+          runner=$(find ~/.cache/.wasm-pack -name wasm-bindgen-test-runner -print -quit)
+          [ -n "$runner" ] || { echo "::error::no wasm-bindgen-test-runner in the wasm-pack cache"; exit 1; }
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=$runner \
+            cargo test -p sparq-vectors --target wasm32-unknown-unknown --test wasm
       # The client of encrypted repositories keeps compiling for the browser. There is no
       # bundle: its store and transport traits block, which only a worker may do. No clippy,
       # as it needs the engine's default features, and those are not warning-free here.
@@ -805,7 +821,7 @@ jobs:
     name: clippy (gate) + fmt (non-blocking)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust (preinstalled stable, rustfmt+clippy)
         # CI-economy (2026-07-18 directive): the ubuntu runner image
         # ships a rustup stable toolchain; the SHA-pinned action's `rustup
@@ -818,7 +834,7 @@ jobs:
           rustup show active-toolchain
       - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
-          # = the former job-derived key, which ci-fast.yml's `lint` job also resolves to.
+          # = the former job-derived key, which ci-main.yml's `lint` job also resolves to.
           shared-key: lint
           # Save on main only (canonical note on the `build-archive` cache step).
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -893,7 +909,7 @@ jobs:
         run: |
           cargo fmt --version
           cargo fmt --all --check
-        continue-on-error: true
+        continue-on-error: true # swallow-ok: until the workspace reformat lands (above)
 
   msrv:
     # sq-ucwf: ENFORCE the declared MSRV. The workspace pins
@@ -944,7 +960,7 @@ jobs:
       # Cargo.toml `rust-version`.
       RUSTUP_TOOLCHAIN: "1.88"
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust (pinned MSRV toolchain 1.88)
         # PR #3511 review finding 4: this gate was VACUOUS — the
         # pre-existing step was the SHA-pinned action with a trailing `# 1.88`
@@ -1029,7 +1045,7 @@ jobs:
     name: W3C SPARQL conformance (ratchet >= 1229 pass+divergence)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust (preinstalled stable)
         # CI-economy (2026-07-18 directive): the ubuntu runner image
         # ships a rustup stable toolchain; the SHA-pinned action's `rustup
@@ -1041,7 +1057,7 @@ jobs:
           rustup show active-toolchain
       - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
-          # = the former job-derived key, which ci-fast.yml's `conformance` job also resolves to.
+          # = the former job-derived key, which ci-main.yml's `conformance` job also resolves to.
           shared-key: conformance
           # Save on main only (canonical note on the `build-archive` cache step).
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -1174,7 +1190,7 @@ jobs:
     name: W3C SHACL conformance (ratchet — core >= 98, sparql >= 5; full 1.2 ratchets in-runner)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust (preinstalled stable)
         # CI-economy (2026-07-18 directive): the ubuntu runner image
         # ships a rustup stable toolchain; the SHA-pinned action's `rustup
@@ -1311,7 +1327,7 @@ jobs:
     name: W3C/OGC GeoSPARQL conformance (ratcheted topology, query-rewrite and benchmark)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust (preinstalled stable)
         # CI-economy (2026-07-18 directive): the ubuntu runner image
         # ships a rustup stable toolchain; the SHA-pinned action's `rustup
@@ -1469,7 +1485,7 @@ jobs:
     name: Solid WAC/ACP conformance (ratchet — wac >= 13, acp >= 13)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust (preinstalled stable)
         # CI-economy (2026-07-18 directive): the ubuntu runner image
         # ships a rustup stable toolchain; the SHA-pinned action's `rustup
@@ -1569,7 +1585,7 @@ jobs:
     name: SolidLab ODRL conformance (ratcheted pass count)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust (preinstalled stable)
         # CI-economy (2026-07-18 directive): the ubuntu runner image
         # ships a rustup stable toolchain; the SHA-pinned action's `rustup
@@ -1667,7 +1683,7 @@ jobs:
     name: sparq-text BM25 differential oracle (extension ratchet — assertions >= 18750)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust (preinstalled stable)
         # CI-economy (2026-07-18 directive): the ubuntu runner image
         # ships a rustup stable toolchain; the SHA-pinned action's `rustup
@@ -1768,7 +1784,7 @@ jobs:
     name: sparq-rsp RSP expressivity / SRBench correctness (extension ratchet — assertions >= 149)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust (preinstalled stable)
         # CI-economy (2026-07-18 directive): the ubuntu runner image
         # ships a rustup stable toolchain; the SHA-pinned action's `rustup
@@ -1858,7 +1874,7 @@ jobs:
     name: W3C JSON-LD 1.1 conformance (ratcheted API and framing suites)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust (preinstalled stable)
         # CI-economy (2026-07-18 directive): the ubuntu runner image
         # ships a rustup stable toolchain; the SHA-pinned action's `rustup
@@ -1974,6 +1990,17 @@ jobs:
           REMOTE_DOC_PASS=$(grep -E '^TOTAL remote-doc ' jsonld-conformance.out | awk '{print $3}' | head -1)
           [ -n "$HTML_PASS" ] && [ "$HTML_PASS" -ge "$HTML_FLOOR" ] || { echo "::error::JSON-LD HTML regressed below the ratchet"; exit 1; }
           [ -n "$REMOTE_DOC_PASS" ] && [ "$REMOTE_DOC_PASS" -ge "$REMOTE_DOC_FLOOR" ] || { echo "::error::JSON-LD remote documents regressed below the ratchet"; exit 1; }
+      # sq-oy1f.35 (#2910): an independent processor must read every compacted and framed suite
+      # output the way sparq does. The suites and PyLD are pinned, so this gates on full
+      # agreement. The test binary from the step above is reused.
+      - name: PyLD reads sparq's compacted and framed output identically
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pyld"
+          "$RUNNER_TEMP/pyld/bin/pip" install --require-hashes -r .github/requirements/jsonld-pyld.txt
+          SPARQ_JSONLD_PYLD_OUT="$RUNNER_TEMP/jsonld-outputs.jsonl" \
+            cargo test -p sparq-conformance --features jsonld-suite --test jsonld_suite \
+            -- --exact gated::jsonld_conformance_ratchet
+          "$RUNNER_TEMP/pyld/bin/python" scripts/check-jsonld-pyld.py "$RUNNER_TEMP/jsonld-outputs.jsonl"
       - name: Emit consolidated conformance scoreboard
         # Render the ONE central scoreboard index (all suites + floors across crates)
         # into this job's step summary, so the JSON-LD job surfaces where it sits in
@@ -2006,7 +2033,7 @@ jobs:
     name: SERVICE-federation harness (in-process loopback smoke + egress scoping)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust (preinstalled stable)
         # CI-economy (2026-07-18 directive): the ubuntu runner image
         # ships a rustup stable toolchain; the SHA-pinned action's `rustup
@@ -2160,7 +2187,7 @@ jobs:
     name: Inference conformance (ratchet >= 1967 pass+divergence)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust (preinstalled stable)
         # CI-economy (2026-07-18 directive): the ubuntu runner image
         # ships a rustup stable toolchain; the SHA-pinned action's `rustup
@@ -2469,6 +2496,9 @@ jobs:
           echo "OWL 2 DL profile-identification pass: ${PROFILE_PASS:-unknown} (pinned: $PROFILE_FLOOR); direct pass: ${DIRECT_PASS:-unknown} (pinned: $DIRECT_FLOOR)"
           [ -n "$PROFILE_PASS" ] && [ "$PROFILE_PASS" -ge "$PROFILE_FLOOR" ] || { echo "::error::OWL 2 DL profile-identification regressed below the pinned floor ($PROFILE_PASS < $PROFILE_FLOOR)"; exit 1; }
           [ -n "$DIRECT_PASS" ] && [ "$DIRECT_PASS" -ge "$DIRECT_FLOOR" ] || { echo "::error::OWL 2 DL direct lane regressed below the pinned floor ($DIRECT_PASS < $DIRECT_FLOOR)"; exit 1; }
+      - name: Quoted-triple opacity in the EL closure
+        # No other lane selects this test, which needs `el-suite`.
+        run: cargo test -p sparq-conformance --features el-suite --test quoted_triple_opacity
       - name: Upload report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -2489,8 +2519,11 @@ jobs:
     #   - shard-partition guard (sq-p0hcd): FAIL if SHARD_GROUPS no longer partitions
     #     PER_COMMIT_CRATES exactly, so a crate added to the per-commit set can never be
     #     silently dropped from every shard (which would leave it un-gated).
+    #   - untracked-crate gate (#6121): FAIL if a crate under crates/ has no floor row, or a
+    #     floor that no shard measures. This gate and the presence gate also run on every PR
+    #     in docs-quality.yml, so a new crate is caught before it merges.
     # The heavy per-crate line-% MEASUREMENT moved to the `coverage-measure` MATRIX below.
-    name: coverage floors (presence + monotonicity + shard-partition, no compile)
+    name: coverage floors (presence + untracked + monotonicity + shard-partition, no compile)
     # Never on the nightly schedule (the heavy tier is coverage-nightly).
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
@@ -2502,7 +2535,7 @@ jobs:
       contents: read
       issues: read
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Test-presence gate (fast, no compile)
         run: python3 scripts/coverage-presence.py --check
       - name: Shard-partition guard (fast, no compile)
@@ -2510,6 +2543,8 @@ jobs:
         # extra/overlapping crate) — a missing crate would be measured by NO shard and thus
         # SILENTLY UN-GATED. Reproduced locally: bash scripts/coverage.sh --check-shards.
         run: ./scripts/coverage.sh --check-shards
+      - name: Untracked-crate gate (fast, no compile)
+        run: python3 scripts/coverage-gate.py --check-tracked
       - name: Coverage-floor MONOTONICITY gate (ratchet only rises, fast, no compile)
         # sq-neq8: FAIL if THIS branch LOWERS/DROPS any crate's coverage floor
         # vs origin/main. --check-robust only compares measured-vs-floor, so a floor
@@ -2558,9 +2593,9 @@ jobs:
     # is ~97% TEST-EXECUTION-bound (instrumented compile ~16-26s; the pole is the test run),
     # so the lever is splitting the TEST EXECUTION across runners (nextest --partition) and
     # MERGING each partition's .profraw into one coverage-identical report — NOT a per-shard
-    # rebuild. This matrix therefore drops to the 3 remaining (non-engine) shards; engine is
+    # rebuild. This matrix therefore holds only the non-engine shards; engine is
     # gated identically by the merge job's `coverage-gate.py --check`.
-    name: coverage ratchet (shard ${{ matrix.shard }}/3)
+    name: coverage ratchet (shard ${{ matrix.shard }}/4)
     # Per-commit tier: runs on workflow_dispatch; the nightly schedule runs the heavier
     # coverage-nightly tier instead.
     needs: coverage-floors
@@ -2582,9 +2617,10 @@ jobs:
     strategy:
       fail-fast: false   # one failing shard must NOT cancel the others (want all verdicts)
       matrix:
-        shard: [1, 2, 3]   # sq-piapk: was [1,2,3,4]; engine (old shard 1) split out
+        # One leg per SHARD_GROUPS entry (pinned by scripts/tests/test_coverage_shards.py).
+        shard: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # sq-czlh: reclaim ~20-30 GB of pre-installed SDKs/toolchains BEFORE the
       # instrumented build. cargo-llvm-cov compiles the workspace per-crate with coverage
       # instrumentation AND writes a `.profraw` per test, on a runner that starts with only
@@ -2656,7 +2692,7 @@ jobs:
         # sq-tool-pin: taiki-e/install-action picks the tool from its @<tool> ref;
         # SHA-pinning (our code-scanning=0 policy) drops that ref, so an explicit `with: tool:`
         # is MANDATORY — without it install-action installs NOTHING and `cargo llvm-cov` ENOENTs.
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # cargo-llvm-cov
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # cargo-llvm-cov
         with:
           tool: cargo-llvm-cov
       - name: Measure + enforce per-crate coverage (shard ${{ matrix.shard }}, max-remeasure gate)
@@ -2749,7 +2785,7 @@ jobs:
       matrix:
         part: [1, 2, 3]
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Free runner disk before instrumented build
         run: ./scripts/ci-free-disk.sh --always
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
@@ -2777,15 +2813,14 @@ jobs:
         # sq-tool-pin: explicit `with: tool:` is MANDATORY when SHA-pinning
         # install-action (the @<tool> ref is dropped by the pin). Both tools are needed:
         # llvm-cov for instrumentation, nextest for the partitioning.
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # cargo-llvm-cov
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # cargo-llvm-cov
         with:
           tool: cargo-llvm-cov,nextest
       - name: Fetch W3C fixtures (engine tests need them)
-        # Mirror coverage.sh's fixture fetch: some engine tests reference the pinned SPARQL
+        # Some engine tests reference the pinned SPARQL
         # fixtures; fetch idempotently so no engine test SKIPS for absence (which would drop
-        # its lines from the merged number). Best-effort — a fetch WARN is non-fatal.
-        run: |
-          ./scripts/fetch-conformance.sh      || echo "WARN: SPARQL fixture fetch failed"
+        # its lines from the merged number). A failed fetch therefore fails the lane.
+        run: ./scripts/fetch-conformance.sh
       - name: Compile + run partition ${{ matrix.part }}/3 (--no-report, emit .profraw)
         run: ./scripts/coverage-engine-shard.sh run ${{ matrix.part }} 3
       - name: Upload partition ${{ matrix.part }} .profraw
@@ -2818,7 +2853,7 @@ jobs:
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Free runner disk before instrumented build
         run: ./scripts/ci-free-disk.sh --always
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
@@ -2840,7 +2875,7 @@ jobs:
           # Save on main only (canonical note on the `build-archive` cache step).
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-llvm-cov + nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # cargo-llvm-cov
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # cargo-llvm-cov
         with:
           tool: cargo-llvm-cov,nextest
       - name: Build instrumented engine objects (for `report`, no test run)
@@ -2968,7 +3003,7 @@ jobs:
     outputs:
       fresh: ${{ steps.gate.outputs.fresh }}
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: scripts
@@ -2992,6 +3027,10 @@ jobs:
     # gate driver reads the summary's `tier` and applies nightly_floor automatically.
     # Triggered by the `schedule:` cron (or manual dispatch), and only when the
     # nightly-gate finds no verified heavy completion at this HEAD (or manual force).
+    #
+    # Sharded like coverage-measure, because one serial loop over every crate no longer fits
+    # the timeout. The engine split pipeline does not run here, so coverage.sh adds its crate
+    # to the last shard. ci_nightly_freshness.py matches the legs by this constant name.
     name: coverage (nightly, full incl. heavy vectors)
     needs: nightly-gate
     if: needs.nightly-gate.outputs.fresh == 'true'
@@ -3000,9 +3039,14 @@ jobs:
     # RUSTFLAGS (see coverage-measure above and the env: block at the top of this file).
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    strategy:
+      fail-fast: false
+      max-parallel: 2   # runners are shared; the nightly has no deadline
+      matrix:
+        shard: [1, 2, 3, 4]
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # sq-czlh: reclaim ~20-30 GB of pre-installed SDKs/toolchains BEFORE the
       # FULL-tier instrumented build. This nightly job adds the heavy sparq-vectors 50k
       # recall/diskann tests on top of the per-crate llvm-cov instrumentation + per-test
@@ -3033,7 +3077,7 @@ jobs:
         # sq-tool-pin: explicit `with: tool:` is MANDATORY when SHA-pinning
         # install-action — the @<tool> ref is dropped by the SHA pin, so without this the
         # tool is silently NOT installed and `cargo llvm-cov` ENOENTs (see per-commit job).
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # cargo-llvm-cov
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # cargo-llvm-cov
         with:
           tool: cargo-llvm-cov
       - name: Test-presence gate
@@ -3048,6 +3092,7 @@ jobs:
         # the 60-min nightly budget (re-measures touch only the offending crates).
         env:
           COVERAGE_TIER: nightly
+          COVERAGE_SHARD: ${{ matrix.shard }}
         run: |
           set -o pipefail
           ./scripts/coverage.sh
@@ -3056,7 +3101,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: coverage-summary-nightly
+          name: coverage-summary-nightly-${{ matrix.shard }}
           path: target/coverage/coverage-summary.json
 
   mutants-nightly-advisory:
@@ -3272,11 +3317,9 @@ jobs:
           # UNMUTATED baseline first and aborts the whole sweep if it fails — a feature set
           # nobody has ever executed could cost the crate its run.
           # DELIBERATELY OUT, each with a reason. The ceiling therefore still carries
-          # trivially-surviving mutants from these, and must be re-tightened as they gain legs:
-          #   • shacl / backup / n3-patch — NO CI executor runs their suites (shacl + backup
-          #     are explicit entries in scripts/check-feature-test-execution.allowlist.json).
-          #     They COMPILE (the gating workspace `--all-features` clippy proves that much),
-          #     but "compiles" is not "passes", and this lane cannot risk the baseline run.
+          # trivially-surviving mutants from these, and must be re-tightened as they are added:
+          #   • shacl / backup / n3-patch — their legs are newer than this set. Add them once
+          #     the legs have a record of passing: this lane cannot risk the baseline run.
           #   • http2 / http3 — transport plumbing (TLS / a second UDP listener) with few
           #     mutable lines, whose socket + TLS test cost every mutant would then pay.
           #   • zlib-ng — a flate2 backend swap; no leg, and no sparq-server code of its own.
@@ -3433,7 +3476,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Free runner disk before mutation build
         # cargo-mutants builds the workspace many times (one rebuild per mutant); reclaim
         # space first like coverage-nightly. Best-effort, no-ops on absent paths.
@@ -3453,7 +3496,7 @@ jobs:
           # Save on main only (canonical note on the `build-archive` cache step).
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-mutants
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # cargo-mutants
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # cargo-mutants
         with:
           tool: cargo-mutants@25.3.1
       - name: Run cargo-mutants for this crate + ratchet against the baseline
@@ -3568,7 +3611,7 @@ jobs:
     name: unsafe-register (count ratchet)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Self-test the unsafe register verifier
         run: python3 scripts/unsafe-gate.py --self-test
       - name: Match every register row to a live unsafe site
@@ -3601,7 +3644,7 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust (preinstalled stable)
         # CI-economy (2026-07-18 directive): the ubuntu runner image
         # ships a rustup stable toolchain; the SHA-pinned action's `rustup
@@ -3617,7 +3660,7 @@ jobs:
           # Save on main only (canonical note on the `build-archive` cache step).
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-geiger
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: cargo-geiger
         continue-on-error: true
@@ -3650,7 +3693,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build image (load into the local daemon)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0

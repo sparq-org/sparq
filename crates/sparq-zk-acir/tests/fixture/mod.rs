@@ -207,15 +207,37 @@ impl Fixture {
             public: Vec::new(),
             evidence,
         };
-        fixture.reconstruct()?;
+        let terms = x["resultTerms"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|t| t.as_str().unwrap().parse().unwrap())
+            .collect::<Vec<_>>();
+        // A raw trace whose computed terms are not listed keeps a zero digest.
+        if fixture.release(&terms).is_err() {
+            fixture.reconstruct()?;
+        }
         Ok(fixture)
+    }
+    /// Fix the result digest from the released RDF, as a prover does.
+    pub fn release(&mut self, terms: &[oxrdf::Term]) -> Result<Answer, Error> {
+        let vocabulary = release_vocabulary(&self.credentials, terms)?;
+        let answer = self.trace.release(&self.plan, &vocabulary, &SuiteEncoder)?;
+        self.reconstruct()?;
+        Ok(answer)
     }
     pub fn reconstruct(&mut self) -> Result<(), Error> {
         self.public = self.public_for(&self.trace)?;
         Ok(())
     }
     fn public_for(&self, trace: &Trace) -> Result<Vec<u8>, Error> {
-        self.statement(self.commitment()?, trace.witness_result(&self.plan)?)
+        self.statement(Statement {
+            request_digest: DIGEST,
+            input_commitment: self.commitment()?,
+            signature_mode: 1,
+            result: trace.witness_result(&self.plan)?,
+            result_digest: trace.result_digest,
+        })
     }
 
     pub fn commitment(&self) -> Result<[u8; 32], Error> {
@@ -229,20 +251,16 @@ impl Fixture {
         let answer = Answer::release(&self.trace.result, &self.plan, &vocabulary, &SuiteEncoder)?;
         let commitment = self.commitment()?;
         let start = Instant::now();
-        let expected = self.statement(commitment, answer.encode_for_plan(&self.plan)?)?;
+        let expected = self.statement(Statement::for_answer(
+            &self.plan, DIGEST, commitment, 1, &answer,
+        )?)?;
         if expected != self.public {
             return Err(Error::Invalid("released statement mismatch".into()));
         }
         Ok(start.elapsed())
     }
 
-    fn statement(&self, input_commitment: [u8; 32], result: ResultValue) -> Result<Vec<u8>, Error> {
-        let statement = Statement {
-            request_digest: DIGEST,
-            input_commitment,
-            signature_mode: 1,
-            result,
-        };
+    fn statement(&self, statement: Statement) -> Result<Vec<u8>, Error> {
         let envelope = envelope_policy::derive(&self.policy)?.into();
         Ok(statement::public_input_bytes(
             &Layout::new(&self.plan)

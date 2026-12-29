@@ -352,14 +352,21 @@ fn capped_rhs_exact_fit_and_nonfitting_lifetime() {
 #[test]
 fn capped_rhs_many_relations_respect_storage_allowance() {
     for n in [5usize, 8] {
-        let mut ttl = String::new();
+        // The same triples, in the same order, written the way the rest of this file
+        // writes them: prefixed names and one predicate-object list per subject. The
+        // parser's share of this test is what the document's LENGTH costs, and spelling
+        // `<urn:s:70000>` once per relation instead of once per triple halves it.
+        use std::fmt::Write;
+        let mut ttl = String::from("@prefix s: <urn:s:> .\n@prefix p: <urn:p> .\n@prefix d: <urn:d:> .\n");
         for i in 0..70_000 {
+            write!(ttl, "s:{i}").unwrap();
             for j in 0..n {
-                ttl.push_str(&format!("<urn:s:{i}> <urn:p{j}> {i} .\n"));
+                write!(ttl, "{} p:{j} {i}", if j == 0 { "" } else { " ;" }).unwrap();
             }
+            ttl.push_str(" .\n");
         }
         for i in 0..8192 {
-            ttl.push_str(&format!("<urn:d:{i}> <urn:dead> <urn:o> .\n"));
+            writeln!(ttl, "d:{i} <urn:dead> <urn:o> .").unwrap();
         }
         let graph = Graph::load_str(&ttl, "turtle").unwrap();
         let patterns: String = (0..n).map(|j| format!("?s <urn:p{j}> ?o . ")).collect();
