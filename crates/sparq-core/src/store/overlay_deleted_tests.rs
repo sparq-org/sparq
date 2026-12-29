@@ -637,6 +637,71 @@ fn merge_tolerates_inconsistent_base_rows() {
     }
 }
 
+#[cfg(feature = "mmap")]
+#[test]
+fn ordered_batches_keep_the_tail_when_a_deleted_row_is_missing() {
+    use super::PermData;
+    use crate::compress::BLOCK;
+    use std::ops::ControlFlow;
+    use std::sync::Arc;
+
+    // The update was checked against SPO. Give POS a different last
+    // row, a shorter range, or an extra row at the end of a block.
+    let base: Vec<_> = (1..=600).map(|i| [2 * i, 1, 2 * i]).collect();
+    for compressed in [false, true] {
+        for (size, missing, replace) in [
+            (600, 599, true),
+            (600, 598, true),
+            (600, 599, false),
+            (BLOCK + 1, BLOCK, true),
+            (BLOCK, 0, true),
+            (2, 0, false),
+            (1, 0, true),
+        ] {
+            let mut store = TripleStore::from_triples(base[..size].to_vec());
+            let deleted = base[missing];
+            let mut rows: Vec<_> = base[..size].iter().map(|&[s, p, o]| [p, o, s]).collect();
+            rows.remove(missing);
+            if replace {
+                rows.push([1, 2000, 2000]);
+            }
+            if size == BLOCK {
+                rows.push([1, 2002, 2002]);
+            }
+            Arc::get_mut(&mut store.perms).unwrap()[Perm::Pos as usize] = PermData::Owned(rows);
+            let dir = std::env::temp_dir().join(oxrdf::BlankNode::default().as_str());
+            store.save_with(&dir, compressed).unwrap();
+            let mut store = TripleStore::open(&dir, None).unwrap();
+            store.apply_delta(&[], &[deleted]);
+            assert_eq!(store.estimate(&[None, Some(1), Some(deleted[2])]), 0);
+            let pattern = [None; 3];
+            let expected = store.scan_perm(&pattern, Perm::Pos).unwrap();
+            let mut seen = Vec::new();
+            let flow = store.scan_perm_batches(&pattern, Perm::Pos, |batch| {
+                seen.extend_from_slice(&batch.rows);
+                ControlFlow::Continue(())
+            });
+            assert_eq!(flow, Some(ControlFlow::Continue(())));
+            assert_eq!(
+                seen.len(),
+                expected.rows.len(),
+                "{compressed} {size} {missing}"
+            );
+            assert_eq!(seen, *expected.rows);
+            let flow = store.scan_perm_batches(&pattern, Perm::Pos, |batch| {
+                if batch.rows.last() == expected.rows.last() {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            });
+            assert_eq!(flow, Some(ControlFlow::Break(())));
+            drop(store);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}
+
 #[test]
 fn short_run_splits_at_the_base_block_boundary() {
     use crate::compress::BLOCK;

@@ -4561,6 +4561,46 @@ fn bind_runs_coalesce_only_contiguous_matches() {
     not(target_arch = "wasm32")
 ))]
 #[test]
+fn unbound_probe_objects_keep_both_joins_on_the_ordinary_path() {
+    use sparq_core::store::Perm;
+
+    let (dict, mut rows) = Graph::parse_to_triples(
+        "@prefix : <urn:> . :a :p :b . :c :p :b . :b :link :d .",
+        "trig",
+    )
+    .unwrap();
+    let probe = dict.lookup_iri("urn:p");
+    let patterns = wcoj_tests::bgp("PREFIX : <urn:> SELECT * { ?s :p ?o . ?o :link ?v }");
+    for bound in [true, false] {
+        if !bound {
+            rows.iter_mut().find(|row| row[1] == probe).unwrap()[2] = NO_ID;
+        }
+        let graph = Graph::from_parts(dict.clone(), rows.clone());
+        if !graph.store().has_perm(Perm::Pso) {
+            return;
+        }
+        let prepared = prepare_bgp(&graph, &patterns).unwrap();
+        let build = &prepared[1];
+        let probe = &prepared[0];
+        let input = eval_join_tree(&graph, &prepared, &crate::dp::JoinTree::Leaf(1), &[], None);
+        assert_eq!(
+            project_unique_chain(&graph, build, probe, None).is_some(),
+            bound
+        );
+        assert_eq!(
+            project_object_matches(&graph, probe, &input, None).is_some(),
+            bound
+        );
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
 fn pending_projected_ranges_match_materialized_joins() {
     use crate::dp::JoinTree::Leaf;
     use sparq_core::store::Perm;

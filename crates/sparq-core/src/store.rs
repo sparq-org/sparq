@@ -206,6 +206,16 @@ impl Clone for LinearPasses {
     }
 }
 
+// Most point lookups miss both projections after an unrelated update.
+// A disjoint range needs no binary search in either one.
+fn projected_range(rows: &[[Id; 3]], lo: [Id; 3], hi: [Id; 3]) -> &[[Id; 3]] {
+    if rows.first().is_none_or(|row| *row > hi) || rows.last().is_some_and(|row| *row < lo) {
+        return &[];
+    }
+    let tail = &rows[lower_bound(rows, &lo)..];
+    &tail[..upper_bound(tail, &hi)]
+}
+
 impl Overlay {
     /// All of `added` projected into `perm` column order and SORTED in it — computed
     /// ONCE per permutation and reused until `added` changes (sq-7d3dj.16).
@@ -226,10 +236,15 @@ impl Overlay {
             return &self.added; // SPO: `added` is already the projection, already sorted
         }
         self.added_by_perm[perm as usize].get_or_init(|| {
-            let mut rows: Vec<[Id; 3]> =
-                self.added.iter().map(|t| [t[order[0]], t[order[1]], t[order[2]]]).collect();
-            rows.sort_unstable();
-            rows.into()
+            // The iterator knows the final length. Collect into the shared
+            // allocation so the first lookup need not copy the sorted rows.
+            let mut rows: std::sync::Arc<[[Id; 3]]> = self
+                .added
+                .iter()
+                .map(|t| [t[order[0]], t[order[1]], t[order[2]]])
+                .collect();
+            std::sync::Arc::get_mut(&mut rows).unwrap().sort_unstable();
+            rows
         })
     }
 
@@ -280,7 +295,7 @@ impl Overlay {
 
     fn deleted_count(&self, perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> usize {
         match self.deleted_projection(perm) {
-            Some(rows) => upper_bound(rows, &hi) - lower_bound(rows, &lo),
+            Some(rows) => projected_range(rows, lo, hi).len(),
             None => self
                 .project_deleted(perm)
                 .filter(|r| lo <= *r && *r <= hi)
@@ -290,7 +305,7 @@ impl Overlay {
 
     fn deleted_rows(&self, perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> Cow<'_, [[Id; 3]]> {
         if let Some(rows) = self.deleted_projection(perm) {
-            return Cow::Borrowed(&rows[lower_bound(rows, &lo)..upper_bound(rows, &hi)]);
+            return Cow::Borrowed(projected_range(rows, lo, hi));
         }
         let mut rows: Vec<_> = self
             .project_deleted(perm)
@@ -324,10 +339,7 @@ impl Overlay {
     /// perm-sorted projection located by two binary searches — O(log k + m) on k
     /// insertions and m matches, and allocation-free.
     fn added_rows(&self, perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> &[[Id; 3]] {
-        let rows = self.added_sorted(perm);
-        let start = rows.partition_point(|r| *r < lo);
-        let end = rows.partition_point(|r| *r <= hi);
-        &rows[start..end]
+        projected_range(self.added_sorted(perm), lo, hi)
     }
 
     fn merge<'a>(
@@ -2025,9 +2037,17 @@ impl TripleStore {
         };
 
         let mut add = overlay.added_rows(perm, lo, hi);
-        // Tombstones are distinct base triples. If they cover the entire base,
-        // the sorted insertions are the complete result in every permutation.
-        if overlay.deleted.len() == base.len() {
+        // Deletions are checked against SPO. Fresh orders share its rows,
+        // but a separately opened order may lack a deleted row even if
+        // its length agrees. Use an upper bound in that case.
+        let known_deleted = overlay.deleted.len();
+        #[cfg(feature = "mmap")]
+        let known_deleted = if self.reopened && perm != Perm::Spo {
+            0
+        } else {
+            known_deleted
+        };
+        if known_deleted == base.len() {
             return add.chunks(BLOCK).try_for_each(emit);
         }
         let deleted = overlay.deleted_rows(perm, lo, hi);
@@ -2035,12 +2055,12 @@ impl TripleStore {
         if add.is_empty() && del.is_empty() {
             return base.visit_range(lo, hi, emit);
         }
-        // Only count accepted batches so a visitor break on the last
-        // batch remains distinguishable from normal completion.
-        let mut remaining = self.len();
+        let mut remaining = (base.len() + add.len()).saturating_sub(known_deleted);
+        // Count accepted batches so a visitor break on the last batch
+        // remains distinguishable from normal completion.
         let mut deliver = |rows: &[[Id; 3]]| {
             emit(rows)?;
-            remaining -= rows.len();
+            remaining = remaining.saturating_sub(rows.len());
             if remaining == 0 {
                 ControlFlow::Break(())
             } else {
@@ -2141,7 +2161,7 @@ impl TripleStore {
             None => base,
             Some(ov) => {
                 let (add, del) = ov.count_correction(perm, lo, hi);
-                base + add - del
+                (base + add).saturating_sub(del)
             }
         }
     }
