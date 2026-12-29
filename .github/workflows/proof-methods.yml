@@ -1,26 +1,17 @@
-# Tests for the detached proof-methods workspace.
+# Tests for the detached proof-methods workspace. `ci-fast` does not build this workspace, so a
+# pull request that edits it runs them before merging; changes to the crates it depends on are
+# tested on main.
 name: proof-methods
 
 on:
   workflow_dispatch:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "proof-methods/**"
-      - "crates/sparq-zk-query/**"
-      - "crates/sparq-zkrdf/**"
-      - "zk/sparql-evaluator/model/**"
-      - "zk/sparql-evaluator/mpc-input/**"
-      - "crates/sparq-mpc/**"
-      - "crates/sparq-canon/**"
-      - "vendor/spargebra/**"
-      - "vendor/spargebra-shim/**"
-      - ".github/workflows/proof-methods.yml"
   push:
     branches: [main]
     paths:
-      # The MPC input proof compares its rows with the engine's. Pull requests for the engine
-      # do not wait for this lane.
+      # The MPC input proof compares its rows with the engine's.
       - "crates/sparq-core/**"
       - "crates/sparq-engine/**"
       - "crates/sparq-substrate/**"
@@ -33,6 +24,7 @@ on:
       - "crates/sparq-canon/**"
       - "vendor/spargebra/**"
       - "vendor/spargebra-shim/**"
+      - ".github/actions/wasm-bindgen/**"
       - ".github/workflows/proof-methods.yml"
 
 permissions:
@@ -40,7 +32,7 @@ permissions:
 
 concurrency:
   group: proof-methods-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -48,8 +40,6 @@ env:
 
 jobs:
   test:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: proof-methods tests
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -87,6 +77,7 @@ jobs:
           python3 -m py_compile proof-methods/vole/acir_to_sieve.py proof-methods/vole/circuits/gen.py proof-methods/vole/quicksilver_run.py
           bash -n proof-methods/vole/bench.sh
           python3 -m unittest proof-methods/vole/test_acir_to_sieve.py
+          python3 proof-methods/vole/test_blake3_f2.py
           python3 -m py_compile proof-methods/acir/blake3_leaf.py proof-methods/acir/tamper.py
           bash -n proof-methods/acir/run.sh
           bash -n proof-methods/acir/gates.sh
@@ -107,10 +98,12 @@ jobs:
         with:
           node-version: '24'
 
+      - uses: ./.github/actions/wasm-bindgen
+        with:
+          lockfile: proof-methods/Cargo.lock
+
       - name: Aggregate Node smoke
         run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("proof-methods/aggregate/Cargo.toml", "rb"))["dependencies"]["wasm-bindgen"]["version"].removeprefix("="))')
-          cargo install wasm-bindgen-cli --version "$version" --locked
           python3 proof-methods/aggregate/tests/test_license_notices.py
           proof-methods/aggregate/build-node.sh "$RUNNER_TEMP/aggregate-node"
           mkdir "$RUNNER_TEMP/aggregate-dist"

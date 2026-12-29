@@ -25,7 +25,9 @@ OUT_DIR="${OUT_DIR:-sbom}"
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 
-CDX_NPM="@cyclonedx/cyclonedx-npm@5.0.0"
+# Locked in scripts/js-sbom, where Dependabot sees it (#3378).
+npm ci --prefix "$REPO_ROOT/scripts/js-sbom" --ignore-scripts --no-audit --no-fund
+CDX_NPM="$REPO_ROOT/scripts/js-sbom/node_modules/.bin/cyclonedx-npm"
 ROOT_LOCK="$REPO_ROOT/package-lock.json"
 if [ ! -f "$ROOT_LOCK" ]; then
   echo "ERROR: repo-root $ROOT_LOCK not found — cannot derive JS member locks for SBOM" >&2
@@ -127,7 +129,7 @@ generate_member() {
   prepare_lock "$member"
   echo "==> generating CycloneDX SBOMs for $label (${VERSION})"
   echo "    -> strict runtime tree (--omit dev): $runtime_out"
-  ( cd "$member_dir" && npx --yes "$CDX_NPM" \
+  ( cd "$member_dir" && "$CDX_NPM" \
       --spec-version 1.5 \
       --output-format JSON \
       --package-lock-only \
@@ -140,7 +142,7 @@ generate_member() {
   # output. The strict runtime view above does not use this flag. The superset guard below proves
   # the relaxed development pass cannot silently omit a shipped component.
   echo "    -> full build tree (including dev dependencies): $dev_out"
-  ( cd "$member_dir" && npx --yes "$CDX_NPM" \
+  ( cd "$member_dir" && "$CDX_NPM" \
       --spec-version 1.5 \
       --output-format JSON \
       --package-lock-only \

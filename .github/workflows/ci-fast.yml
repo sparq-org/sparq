@@ -1,59 +1,58 @@
 name: ci-fast
 
-# ci-fast — the ONE required check (docs/branch-protection.md). Fast and self-contained.
+# ci-fast — the ONE required check (docs/branch-protection.md). One job, one runner.
 #
-# WHAT: one workflow whose jobs are ordinary `needs:` edges — no cross-workflow polling.
-# One aggregating job named `ci-fast` is the check the ruleset requires:
-#   * lint        — clippy -D warnings + path-filtered unsafe register/count checks
-#                   (fmt is informational: see below)
-#   * test        — nextest + doctests on the core crates, default features
-#   * test-zkrdf  — full native zkRDF tests and published ASK exchange
-#   * test-reason — nextest + doctests on sparq-reason, default features
-#   * conformance — the W3C SPARQL conformance ratchet, the same command + floor as ci.yml
-#   * evaluator-docs — strict detached evaluator rustdoc and HTML links on relevant diffs
-#   * ci-fast     — `if: always()`; green iff every job above concluded `success`
-# An independent backing-mode matrix runs the complete storage suite on every change
-# that can reach sparq-core; it is deliberately outside the required aggregator's
-# dependencies.
+# WHAT THIS FILE MAY NOT BE. A required check must be a check that cannot be SATISFIED
+# without running: a skipped check-run reads as satisfied to branch protection, and a job
+# that survives its own run's cancellation holds a runner for every superseded push —
+# GitHub DOCUMENTS that on cancellation it re-evaluates a running job's `if:` and keeps the
+# job whose
+# condition is still true. So there is exactly ONE job here, it is named `ci-fast`, and it
+# carries NO `if:` and NO `needs:`: it cannot be skipped, and nothing about it survives a
+# cancellation. Everything that used to share this file — lint, test, test-zkrdf,
+# test-reason, conformance, the backing matrix, the evaluator docs — is ci-main.yml now and
+# runs on the push to main. NOTHING on main produces a check of this name.
 #
-# SELECTION: a pull request runs a job's tests only for crates its diff can reach.
-# scripts/ci_fast_scope.py decides, from the reverse-dependency closure and the audited
-# ci/path-ownership.toml. Whatever it cannot prove unaffected runs, and so does
-# everything on push, merge_group and dispatch. Jobs skip at the STEP level, so a job
-# with nothing to run still concludes `success` and the aggregator needs no special case.
+# TIERS (scripts/ci_fast_scope.py is the one place that decides):
+#   * `none`  — no crate reads anything in the diff. No toolchain, no cache, no cargo.
+#   * `quick` — an ordinary diff: clippy on the affected crates among this check's set
+#     plus every directly changed member, and the tests of the DIRECTLY CHANGED crates
+#     under the `quick` nextest profile (the `[sparq.slow-tests]` list left out).
+#   * `full`  — the audited full-tier crate list (sparq-core, sparq-substrate, the whole
+#     LWS/Solid/server estate, every policy, crypto, parser and transport crate, the ZK
+#     estate) and EVERY uncertainty: the reverse closure within what this check tests,
+#     every changed member, and — where the closure reaches the crate they belong to —
+#     the `[sparq.slow-tests]` binaries and the SAML feature set.
+# What `quick` gives up is listed in docs/branch-protection.md.
+#
+# MERGE QUEUE: the queue's required check is also `ci-fast`, and on `merge_group` the
+# planner has no first-parent diff to read, so it answers with the constant whole set —
+# every crate this check tests today, not a tier narrowed from a diff.
+#
+# SELECTION: the reverse-dependency closure of the changed crates, attributed through
+# crate directories and the audited ci/path-ownership.toml, with the fail-closed constant
+# set for every uncertainty. Steps skip, never the job, so the one required job always
+# concludes with a real verdict.
 #
 # SCOPE: the heavy suites (full-workspace matrix, coverage, wasm, MSRV, SHACL/inference
-# conformance, fuzz, …) run nightly and on dispatch in their own workflows (ci.yml,
-# feature-matrix.yml, fuzz.yml, …); they do not block merges.
-#
-# CORE CRATES: kept in ONE env var below so the core-crate steps cannot drift apart.
-# sparq-reason is named on its own (lint and `test-reason`): it is not a core crate.
+# conformance, fuzz, …) run nightly and on dispatch in their own workflows; they do not
+# block merges.
 on:
   pull_request:
     # Not ready_for_review: drafts run this workflow too, so marking one ready would only
     # repeat the run for the same head.
     types: [opened, synchronize, reopened]
-  push:
-    branches: [main]
   merge_group:
-  workflow_dispatch:
 
 permissions:
   contents: read
 
-# A new push to a PR replaces the PR's older jobs. Those groups are PER JOB, and the
-# aggregator is in none: it is `if: always()`, so it still needs a runner after its run is
-# superseded, and with one group for the whole run the replacement could not even queue its
-# jobs until then. On main the running run finishes and only the newest waiting one is kept,
-# so main always gets a complete result. merge_group / dispatch runs are never replaced.
+# One job, so one group. A new push to the pull request replaces the run; a merge_group
+# run is keyed on the queue's own ref, which no other run shares.
 concurrency:
-  group: ci-fast-${{ github.event_name == 'push' && github.ref || github.run_id }}
-  cancel-in-progress: false
+  group: ci-fast-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
-# Same build env as ci.yml (copied verbatim, see the sq-6vshe.1 note there): no
-# incremental, thin debuginfo, lld. Keeping it IDENTICAL also keeps Swatinem/rust-cache's
-# env hash identical, so the `lint` / `conformance` jobs here can restore the caches that
-# ci.yml's same-named jobs save from main.
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -61,274 +60,144 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
-  CORE_CRATES: >-
-    -p sparq-core -p sparq-substrate -p sparq-engine -p sparq-cli
-    -p sparq-server -p sparq-lws-core -p sparq-lws-authn -p sparq-lws-authn-saml
-    -p sparq-lws-authn-openid -p sparq-lws-authn-ssi
-    -p sparq-solid
+  # This job tests whichever crate a pull request changes, the Noir ones included, and
+  # installs neither nargo nor bb. Their live tests FAIL without the tools unless the
+  # workflow declares that, and then each prints a named skip. zk-toolchain.yml, which
+  # installs both, is where they run.
+  SPARQ_ZK_ALLOW_MISSING_TOOLCHAIN: "1"
 
 jobs:
-  lint:
-    name: lint (clippy core crates; fmt non-blocking)
+  ci-fast:
+    name: ci-fast
     runs-on: ubuntu-latest
-    concurrency:
-      group: ci-fast-lint-${{ github.event.pull_request.number || github.run_id }}
-      cancel-in-progress: true
-    timeout-minutes: 25
+    # Room for a cold cache together with a change to every crate, as a version bump is.
+    timeout-minutes: 120
     permissions:
       contents: read
-      pull-requests: read
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           fetch-depth: 2
-      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
-        id: unsafe
-        if: github.event_name == 'pull_request'
-        with:
-          filters: |
-            register:
-              - 'crates/**/*.rs'
-              - 'compliance/memsafety/unsafe-register.md'
-              - 'bench/unsafe-snapshot.json'
-              - 'scripts/unsafe-gate.py'
-              - '.github/workflows/ci-fast.yml'
-              - '.github/workflows/ci.yml'
-      # Include tests/examples and future unsafe-bearing crates, not just today's
-      # snapshot keys. Off the PR path, always run the same checks as ci.yml.
+      # THE ONE DECISION POINT, and the first step: everything below is keyed on its
+      # outputs. It classifies the diff from PATHS ALONE before it ever calls cargo, so a
+      # change with no Rust effect leaves every step below skipped.
+      #
+      # THE PLAN IS MADE BY THE BASE COMMIT'S COPY of the planner, against the merged
+      # tree, under `python3 -I`: the rules that decide what a pull request must run are
+      # not the pull request's own to rewrite. `git archive` of the first parent extracts
+      # THE PLANNER FILES BY NAME plus `ci/` and `.config/` (fetch-depth 2 has that
+      # commit), and `-I` keeps the working tree off the import path
+      # (docs/branch-protection.md).
+      #
+      # A STEP WHOSE OUTPUT IS UNSET IS SKIPPED, so a plan that predates an output this
+      # file reads would report green with nothing run: every `steps.plan.outputs` name in
+      # this file must be in the plan, and a plan missing one is refused whole.
+      #   * base copy absent, or its plan missing a name  -> this branch's copy, whole set
+      #     (the only way a pull request that ADDS an output can ever be green);
+      #   * base copy cannot plan this change             -> the base copy again, whole
+      #     set and the crates this change touches, reading the base's own tables;
+      #   * that fails too                                -> the job fails.
+      - name: What must this change run?
+        id: plan
+        run: |
+          set -uo pipefail
+          planner=scripts/ci_fast_scope.py
+          plan="$RUNNER_TEMP/plan"
+          names=$(grep -oE 'steps\.plan\.outputs\.[a-z_]+' .github/workflows/ci-fast.yml | sed 's/.*\.//' | sort -u)
+          [ -n "$names" ] || { echo "::error::no plan outputs found in ci-fast.yml"; exit 1; }
+          complete() {
+            local name
+            for name in $names; do
+              grep -q "^$name=" "$plan" || { echo "the plan has no '$name'"; return 1; }
+            done
+          }
+          planned_by() {
+            : > "$plan"
+            GITHUB_OUTPUT="$plan" python3 -I "$@"
+          }
+          base=$(git rev-parse --verify --quiet "HEAD^1") || base=
+          dir=
+          if [ -n "$base" ] && git cat-file -e "$base:$planner" 2>/dev/null; then
+            dir=$(mktemp -d)
+            echo "planning with $planner from $base"
+            git archive "$base" scripts/ci_fast_scope.py scripts/ci_select.py ci .config \
+              | tar -x -C "$dir" || dir=
+          fi
+          if [ -z "$dir" ]; then
+            planned_by "$planner" --everything "the base commit has no planner this workflow can use"
+          elif ! planned_by "$dir/$planner" --repo-root "$PWD"; then
+            planned_by "$dir/$planner" --repo-root "$PWD" --tables-root "$dir" \
+              --everything "the base commit's planner could not plan this change" \
+              || { echo "::error::the base planner cannot plan even the whole set"; exit 1; }
+          fi
+          if ! complete; then
+            planned_by "$planner" --everything "the plan left out an output this workflow reads"
+            complete || { echo "::error::ci_fast_scope.py does not write every output ci-fast.yml reads"; exit 1; }
+          fi
+          cat "$plan" >> "$GITHUB_OUTPUT"
+      # The unsafe register and its count ratchet, keyed on the plan's own diff rather
+      # than on a second path filter reading a file list the API caps. After the merge the
+      # `lint` job of ci-main.yml runs the same three checks.
       - name: Verify unsafe register and count ratchet
-        if: github.event_name != 'pull_request' || steps.unsafe.outputs.register == 'true'
+        if: steps.plan.outputs.unsafe_register == 'true'
         run: |
           python3 scripts/unsafe-gate.py --self-test
           python3 scripts/unsafe-gate.py --verify-register
           python3 scripts/unsafe-gate.py --check
+      # THE GUARDS ON THIS SELECTION, inside the required check rather than beside it:
+      # the planner's own suite, the ownership map's, the wiring test for the detached
+      # evaluator's own path list, and the slow list's checker. They are Python only
+      # and no cargo, and they are what stands between a mistake in the planner's tables
+      # and a check that narrows itself. They run whenever anything under scripts/ or
+      # .github/ moves and always on the full tier, so a prose-only change pays nothing.
+      - name: The selection's own guards
+        if: steps.plan.outputs.guards == 'true'
+        run: |
+          python3 -m unittest scripts.tests.test_ci_fast_scope scripts.tests.test_path_ownership scripts.tests.test_ci_exact_evaluator_paths
+          python3 scripts/check-nextest-slow-list.py --self-test
+          python3 scripts/check-nextest-slow-list.py
+      # The selection in this job is only as sound as the ownership map. `!cancelled()`
+      # so a clippy or test failure below still gets this reported in the same run. It
+      # shells out to `cargo metadata`, so it is keyed on the plan too: a prose-only
+      # change moves nothing it reads, and the push to main runs it on every merge.
+      - name: Every out-of-crate test input is declared
+        if: steps.plan.outputs.audit == 'true' && !cancelled()
+        run: python3 -I scripts/ci_audit_inputs.py
       # rust-toolchain.toml pins the compiler (+ clippy/rustfmt); the first cargo call
       # materialises it. Print it so a lint disagreement names its own compiler.
       - name: Rust (pinned by rust-toolchain.toml)
+        if: steps.plan.outputs.rust == 'true'
         run: |
           cargo --version
           cargo clippy --version
+      # `shared-key` and not the job id: a key with the job id in it could only ever be
+      # written by a job called `ci-fast`, and nothing on main is called that. ci-main.yml's
+      # `test` job saves THIS key and warms it for the legs this job runs most.
       - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        if: steps.plan.outputs.rust == 'true'
         with:
+          shared-key: ci-fast-gate
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Which of these crates can the change affect?
-        id: scope
-        run: python3 scripts/ci_fast_scope.py $CORE_CRATES -p sparq-reason
-      - name: clippy (deny warnings, core crates)
-        if: steps.scope.outputs.any == 'true'
-        run: cargo clippy $CORE_CRATES --all-targets -- -D warnings
-      # sparq-reason is not a core crate; its tests run in `test-reason`. Lint them here
-      # too, with -D warnings, as the core crates' are (#6914).
-      - name: clippy (deny warnings, sparq-reason incl. test targets)
-        if: contains(format(' {0} ', steps.scope.outputs.affected), ' sparq-reason ')
-        run: cargo clippy -p sparq-reason --all-targets -- -D warnings
+
+      # --- clippy first: it is the cheapest step that reds on a real defect ----------
+      - name: clippy (deny warnings, affected and changed crates)
+        if: steps.plan.outputs.clippy_any == 'true'
+        run: cargo clippy ${{ steps.plan.outputs.clippy }} --all-targets -- -D warnings
       # The LWS server's opt-in SAML suite: its integration code is behind `authn-saml`.
       - name: clippy (deny warnings, LWS server with the SAML suite)
-        if: contains(format(' {0} ', steps.scope.outputs.affected), ' sparq-lws-core ')
+        if: steps.plan.outputs.lws_saml == 'true'
         run: cargo clippy -p sparq-lws-core --features authn-saml --all-targets -- -D warnings
-      # Informational: `cargo fmt --all -- --check` FAILS on main today (the deferred
-      # one-time workspace reformat has not landed — see rustfmt.toml and ci.yml's lint
-      # job). Flip to gating (drop continue-on-error) once that reformat merges.
-      - name: rustfmt (non-blocking until the workspace reformat lands)
-        continue-on-error: true
-        run: |
-          cargo fmt --version
-          cargo fmt --all -- --check
-      # The selection in every job is only as sound as the ownership map. Last, and also
-      # after a clippy failure, so one run reports both.
-      - name: Every out-of-crate test input is declared
-        if: '!cancelled()'
-        run: python3 scripts/ci_audit_inputs.py
 
-  test:
-    name: test (core crates, default features)
-    runs-on: ubuntu-latest
-    concurrency:
-      group: ci-fast-test-${{ github.event.pull_request.number || github.run_id }}
-      cancel-in-progress: true
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          fetch-depth: 2
-      - name: Rust (pinned by rust-toolchain.toml)
-        run: cargo --version
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Which of these crates can the change affect?
-        id: core
-        run: python3 scripts/ci_fast_scope.py $CORE_CRATES
-      - name: Can the change affect the Merkle suite?
-        id: merkle
-        run: python3 scripts/ci_fast_scope.py sparq-merkle-suite
-      # The core crates' test binaries are large; some runner images start nearly full.
-      - name: Free runner disk
-        if: steps.core.outputs.any == 'true'
-        run: ./scripts/ci-free-disk.sh
-      - name: Install cargo-nextest
-        if: steps.core.outputs.any == 'true'
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
-        with:
-          tool: nextest
-      # `--profile ci` = the retry policy in .config/nextest.toml (a retried-then-passed
-      # test is reported FLAKY in the summary, a test failing every attempt reds the job).
-      - name: Tests (nextest)
-        if: steps.core.outputs.any == 'true'
-        # Always build the full package set: a smaller one would resolve different
-        # dependency features. The filter then runs only the affected crates' tests.
-        env:
-          AFFECTED: ${{ steps.core.outputs.filterset }}
-        run: cargo nextest run $CORE_CRATES --profile ci --no-fail-fast -E "($AFFECTED) and not binary(durable_restart) and not binary(backup_restore)"
-      - name: Tests (LWS server with the SAML suite)
-        if: contains(format(' {0} ', steps.core.outputs.affected), ' sparq-lws-core ')
-        run: cargo nextest run -p sparq-lws-core --features authn-saml --profile ci --no-fail-fast -E 'not binary(durable_restart) and not binary(backup_restore)'
-      # Real Unix processes: one crash run in each protocol mode, with no nextest retries.
-      # The shared boot helpers remain covered by storage_boot in the nextest steps above.
-      - name: Durable restart, SIGKILL and offline restore (Solid and LWS)
-        if: contains(format(' {0} ', steps.core.outputs.affected), ' sparq-lws-core ')
-        timeout-minutes: 15
-        run: cargo test -p sparq-lws-core --test durable_restart --test backup_restore --no-fail-fast -- --test-threads=1
-      - name: Doctests (nextest does not run these)
-        if: steps.core.outputs.any == 'true'
-        run: cargo test $CORE_CRATES --doc
-      - name: Frozen SHA Merkle suite compatibility
-        if: steps.merkle.outputs.any == 'true'
-        run: cargo test -p sparq-merkle-suite --locked --test sha_parity
-
-  # The complete native suite and historical exchange share a build
-  # and run independently of the core and LWS test time budget.
-  test-zkrdf:
-    name: test (zkRDF and published ASK exchange)
-    runs-on: ubuntu-latest
-    concurrency:
-      group: ci-fast-test-zkrdf-${{ github.event.pull_request.number || github.run_id }}
-      cancel-in-progress: true
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          fetch-depth: 2
-      - name: Rust (pinned by rust-toolchain.toml)
-        run: cargo --version
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Which of these crates can the change affect?
-        id: scope
-        run: python3 scripts/ci_fast_scope.py sparq-zkrdf
-      - name: Run the zkRDF unit, integration and documentation tests
-        if: steps.scope.outputs.any == 'true'
-        run: cargo test --locked -p sparq-zkrdf
-      - name: Exchange zkRDF ASK proofs with the published verifier
-        if: steps.scope.outputs.any == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          published=2c349fdfc9790f71531be1211a82bc328ef6aff6
-          if ! git cat-file -e "$published^{commit}" 2>/dev/null; then
-            git fetch --no-tags --depth=1 origin "$published"
-          fi
-          test_name=published_ask_exchange_checks_acceptance_and_refusal_codes
-          cargo test --locked -p sparq-zkrdf --test method -- \
-            --ignored --exact "$test_name" --format pretty --color never | tee "$RUNNER_TEMP/zkrdf-ask.log"
-          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/zkrdf-ask.log"
-
-  test-backing:
-    name: storage backing (${{ matrix.backing }})
-    runs-on: ubuntu-latest
-    concurrency:
-      group: ci-fast-test-backing-${{ matrix.backing }}-${{ github.event.pull_request.number || github.run_id }}
-      cancel-in-progress: true
-    timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        backing: [mapped, owned]
-    env:
-      RUSTFLAGS: '--cfg sparq_backing="${{ matrix.backing }}"'
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          fetch-depth: 2
-      - name: Rust (pinned by rust-toolchain.toml)
-        run: cargo --version
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Which of these crates can the change affect?
-        id: scope
-        run: python3 scripts/ci_fast_scope.py sparq-core
-      - name: Free runner disk
-        if: steps.scope.outputs.any == 'true'
-        run: ./scripts/ci-free-disk.sh
-      - name: Complete storage suite
-        if: steps.scope.outputs.any == 'true'
-        run: cargo test -p sparq-core --features mmap,dict-spill
-
-  # sparq-reason is not a core crate, but its tests load other crates' rule files (for
-  # example sparq-solid's .n3 rules), so a change elsewhere can break them (#6914). Its
-  # own job runs in parallel with `test`, so ci-fast's wall time does not grow.
-  test-reason:
-    name: test (sparq-reason, default features)
-    runs-on: ubuntu-latest
-    concurrency:
-      group: ci-fast-test-reason-${{ github.event.pull_request.number || github.run_id }}
-      cancel-in-progress: true
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          fetch-depth: 2
-      - name: Rust (pinned by rust-toolchain.toml)
-        run: cargo --version
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Which of these crates can the change affect?
-        id: scope
-        run: python3 scripts/ci_fast_scope.py sparq-reason
-      - name: Free runner disk
-        if: steps.scope.outputs.any == 'true'
-        run: ./scripts/ci-free-disk.sh
-      - name: Install cargo-nextest
-        if: steps.scope.outputs.any == 'true'
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
-        with:
-          tool: nextest
-      - name: Tests (nextest)
-        if: steps.scope.outputs.any == 'true'
-        run: cargo nextest run -p sparq-reason --profile ci --no-fail-fast
-      - name: Doctests (nextest does not run these)
-        if: steps.scope.outputs.any == 'true'
-        run: cargo test -p sparq-reason --doc
-
-  conformance:
-    name: W3C SPARQL conformance (ratchet >= 1229 pass+divergence)
-    runs-on: ubuntu-latest
-    concurrency:
-      group: ci-fast-conformance-${{ github.event.pull_request.number || github.run_id }}
-      cancel-in-progress: true
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          fetch-depth: 2
-      - name: Rust (pinned by rust-toolchain.toml)
-        run: cargo --version
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Which of these crates can the change affect?
-        id: scope
-        run: python3 scripts/ci_fast_scope.py sparq-conformance
+      # --- the W3C ratchet: unchanged command, unchanged floor ----------------------
+      # It keys on the REVERSE CLOSURE in both tiers, so an engine change still runs it.
+      # Byte-for-byte the `conformance` job's steps below, including ci.yml's one-retry
+      # transient self-heal (a crates.io hiccup before the report is written is not a
+      # regression) and the SAME floor. Raise every copy together; never lower one.
       - name: Fetch W3C test suites (pinned)
-        if: steps.scope.outputs.any == 'true'
+        if: steps.plan.outputs.conformance == 'true'
         run: ./scripts/fetch-conformance.sh
-      # Same command as ci.yml's `conformance` job, including its one-retry transient
-      # self-heal (a crates.io hiccup before the report is written is not a regression).
       - name: Run conformance suite
-        if: steps.scope.outputs.any == 'true'
+        if: steps.plan.outputs.conformance == 'true'
         run: |
           set -uo pipefail
           MAX_ATTEMPTS=2
@@ -349,12 +218,10 @@ jobs:
             attempt=$((attempt + 1))
           done
       - name: Summarize
-        if: steps.scope.outputs.any == 'true'
+        if: steps.plan.outputs.conformance == 'true'
         run: cat conformance-report.md >> "$GITHUB_STEP_SUMMARY"
-      # The floor is the SAME number as ci.yml's `conformance` job. Raise both together;
-      # never lower it.
       - name: Enforce ratchet (pass+divergence count must not regress)
-        if: steps.scope.outputs.any == 'true'
+        if: steps.plan.outputs.conformance == 'true'
         run: |
           RATCHET=1229
           if [ ! -s conformance-report.md ] || ! grep -qE '^## Overall' conformance-report.md; then
@@ -368,86 +235,97 @@ jobs:
           echo "pass: ${PASS:-unknown} + documented divergences: ${DIV:-0} = $TOTAL (ratchet: $RATCHET)"
           [ -n "$PASS" ] && [ "$TOTAL" -ge "$RATCHET" ] || { echo "::error::conformance regressed below the ratchet ($TOTAL < $RATCHET)"; exit 1; }
 
-  evaluator-docs:
-    name: Detached evaluator documentation
-    runs-on: ubuntu-latest
-    concurrency:
-      group: ci-fast-evaluator-docs-${{ github.event.pull_request.number || github.run_id }}
-      cancel-in-progress: true
-    timeout-minutes: 45
-    env:
-      CARGO_BUILD_JOBS: 2
-      CARGO_TARGET_DIR: ${{ github.workspace }}/zk/sparql-evaluator/target
-      RISC0_BUILD_LOCKED: 1
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      # --- tests --------------------------------------------------------------------
+      # The core crates' test binaries are large and some runner images start nearly full,
+      # so the full tier reclaims space first. The quick tier builds a handful of crates
+      # and skips it; if it ever does run out, it fails loudly rather than passing.
+      - name: Free runner disk
+        if: steps.plan.outputs.tier == 'full'
+        run: ./scripts/ci-free-disk.sh
+      # PINNED. .config/nextest.toml carries a `[sparq.slow-tests]` table that nextest
+      # itself does not define and tolerates, and `profile.quick`'s `default-filter`
+      # must keep intersecting an `-E` expression. Both are properties of the runner
+      # version, so the version is pinned here and in ci-main.yml's jobs rather than
+      # floating to whatever is newest on the day.
+      - name: Install cargo-nextest
+        if: steps.plan.outputs.tests_any == 'true'
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
-          persist-credentials: false
-          fetch-depth: 2
-
-      - name: Test evaluator path classification and required check wiring
-        run: python3 -m unittest discover -s scripts/tests -p 'test_ci_exact_evaluator_paths.py'
-
-      - name: Classify evaluator documentation inputs
-        id: changes
+          tool: nextest@0.9.108
+      # `--profile ci` (full) = the retry policy in .config/nextest.toml and EVERY test;
+      # `--profile quick` = the same retries with the `[sparq.slow-tests]` list left out.
+      # A retried-then-passed test is reported FLAKY in the summary; a test failing every
+      # attempt reds the job under both profiles.
+      - name: Tests (nextest)
+        if: steps.plan.outputs.tests_any == 'true'
         env:
-          EXACT_BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.before }}
-          EXACT_HEAD_SHA: ${{ github.sha }}
+          FILTERSET: ${{ steps.plan.outputs.filterset }}
+        run: >-
+          cargo nextest run ${{ steps.plan.outputs.packages }}
+          --profile ${{ steps.plan.outputs.profile }} --no-fail-fast --no-tests=pass
+          -E "$FILTERSET"
+      # FULL TIER AND MAIN ONLY. This leg recompiles sparq-lws-core under a second
+      # feature set and then runs that crate's whole suite a second time, and every path
+      # the SAML suite is about — authentication, authorisation, access control, policy —
+      # is on the full-tier list, so a quick-tier diff cannot reach one. What the quick
+      # tier gives up is a non-auth change that breaks the crate under `authn-saml`
+      # alone; the SAML clippy leg above still builds that feature set on every tier.
+      #
+      # `-E` and not the profile alone: under `--profile ci` nothing would otherwise keep
+      # the slow list out of this leg, and those binaries fork real servers and must run
+      # single-threaded in the dedicated step below. The expression is rendered from the
+      # same `[sparq.slow-tests]` table, so there is still one list.
+      - name: Tests (LWS server with the SAML suite)
+        if: steps.plan.outputs.lws_saml_tests == 'true'
+        env:
+          SLOW: ${{ steps.plan.outputs.slow }}
+        run: >-
+          cargo nextest run -p sparq-lws-core --features authn-saml
+          --profile ${{ steps.plan.outputs.profile }} --no-fail-fast -E "not ($SLOW)"
+      # Real Unix processes: one crash run in each protocol mode, with no nextest retries.
+      # These are the `[sparq.slow-tests]` list, so the quick tier leaves them out and
+      # only the full tier and main run them. The shared boot helpers stay covered by
+      # storage_boot in the nextest steps above.
+      - name: Durable restart, SIGKILL and offline restore (Solid and LWS)
+        if: steps.plan.outputs.durable == 'true'
+        timeout-minutes: 15
+        run: cargo test -p sparq-lws-core --test durable_restart --test backup_restore --no-fail-fast -- --test-threads=1
+      # `doc_packages` and not `packages`: a command line of ONLY lib-less members exits
+      # 101 with "no library targets found in package", and the quick tier's set is
+      # whatever the diff touched — sparq-cli, sparq-bench and sparq-py have no library.
+      - name: Doctests (nextest does not run these)
+        if: steps.plan.outputs.doc_packages != ''
+        run: cargo test ${{ steps.plan.outputs.doc_packages }} --doc
+      - name: Frozen SHA Merkle suite compatibility
+        if: steps.plan.outputs.merkle == 'true'
+        run: cargo test -p sparq-merkle-suite --locked --test sha_parity
+      - name: Run the zkRDF unit, integration and documentation tests
+        if: steps.plan.outputs.zkrdf == 'true'
+        run: cargo test --locked -p sparq-zkrdf
+      - name: Exchange zkRDF ASK proofs with the published verifier
+        if: steps.plan.outputs.zkrdf == 'true'
+        shell: bash
         run: |
-          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            # Use the test merge's first parent. Unavailable parents leave the
-            # base empty, which makes the classifier require the builds.
-            EXACT_BASE_SHA=
-            if git rev-parse --verify --quiet "$EXACT_HEAD_SHA^2" >/dev/null; then
-              EXACT_BASE_SHA=$(git rev-parse --verify --quiet "$EXACT_HEAD_SHA^1") || EXACT_BASE_SHA=
-            fi
-            export EXACT_BASE_SHA
+          set -euo pipefail
+          published=2c349fdfc9790f71531be1211a82bc328ef6aff6
+          if ! git cat-file -e "$published^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$published"
           fi
-          python3 scripts/ci_exact_evaluator_paths.py --scope evaluator-docs
+          test_name=published_ask_exchange_checks_acceptance_and_refusal_codes
+          cargo test --locked -p sparq-zkrdf --test method -- \
+            --ignored --exact "$test_name" --format pretty --color never | tee "$RUNNER_TEMP/zkrdf-ask.log"
+          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/zkrdf-ask.log"
 
-      - name: Require explicit documentation classification
-        env:
-          DOCS_REQUIRED: ${{ steps.changes.outputs.required }}
+      # LAST of the gate's own steps, deliberately. `cargo fmt --all -- --check` FAILS on
+      # main today (the deferred one-time workspace reformat has not landed — see
+      # rustfmt.toml and ci.yml's lint job), so this is the one swallowed step here; put
+      # before the test legs, a swallowed failure would make every later step's implicit
+      # `success()` the only thing standing between a formatting nit and a green check
+      # with no tests run. Flip to gating (drop continue-on-error) once that reformat
+      # merges, and it can move back up.
+      - name: rustfmt (non-blocking until the workspace reformat lands)
+        if: steps.plan.outputs.rust == 'true'
+        continue-on-error: true # swallow-ok: until the workspace reformat lands (above)
         run: |
-          case "$DOCS_REQUIRED" in
-            true) ;;
-            false) echo "No detached evaluator documentation inputs changed." ;;
-            *) echo "Missing or invalid evaluator documentation classification" >&2; exit 1 ;;
-          esac
-
-      - name: Set up exact evaluator toolchains
-        if: steps.changes.outputs.required == 'true'
-        uses: ./.github/actions/zk-exact-setup
-        with:
-          cache-key: zk-evaluator-docs-risc0-3.0.6-rust-1.97.0
-
-      - name: Check detached evaluator documentation
-        if: steps.changes.outputs.required == 'true'
-        env:
-          RUSTDOCFLAGS: '-D warnings'
-        run: |
-          cargo doc --locked --manifest-path zk/sparql-evaluator/Cargo.toml --workspace --no-deps --features phase-cycles
-          cargo doc --locked --manifest-path zk/sparql-evaluator/Cargo.toml --workspace --no-deps --all-features
-          python3 zk/sparql-evaluator/scripts/check_adapter_doc_links.py "$CARGO_TARGET_DIR/doc"
-
-  ci-fast:
-    # THE check a ruleset would require. `always()` so it reports a verdict even when a
-    # need failed or was cancelled (a skipped required check would otherwise read as
-    # "pending" forever, or worse, as satisfied).
-    name: ci-fast
-    needs: [lint, test, test-zkrdf, test-reason, conformance, evaluator-docs]
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: All jobs succeeded
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-        run: |
-          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          bad=$(echo "$NEEDS" | jq -r '[to_entries[] | select(.value.result != "success") | .key] | join(", ")')
-          if [ -n "$bad" ]; then
-            echo "::error::ci-fast: not successful: $bad"
-            exit 1
-          fi
-          echo "ci-fast: all jobs succeeded"
+          cargo fmt --version
+          cargo fmt --all -- --check

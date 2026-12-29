@@ -11,8 +11,8 @@
 // (`npm run sync:wasm-types`) fails CI rather than rotting. The mirror cannot reappear,
 // because the export IS the generated type and this check proves it matches the engine.
 //
-// CI-safe: where the wasm bundle has NOT been built (the bare `shared-client` typecheck
-// job), `js/wasm/sparq_wasm.d.ts` is absent — the guard then SKIPS with a clear message and
+// CI-safe: where the wasm bundle has NOT been built (a bare checkout or its
+// typecheck), `js/wasm/sparq_wasm.d.ts` is absent — the guard then SKIPS with a clear message and
 // exit 0, exactly as the old conformance guard ran only in the bundle-building job. The
 // `site-with-shared-client` job (which runs `js/npm run build:wasm`) runs it for real.
 

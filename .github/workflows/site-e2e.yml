@@ -33,14 +33,6 @@ on:
   # would NOT re-run the lane to catch it — and BOTH legs here are path-filtered, so there
   # is no unfiltered main-push catch-all either (unlike js.yml). That is the exact
   # gui.yml/#1081 blind-spot class, so the root workspace inputs are listed too.
-  pull_request:
-    # + ready_for_review so the un-draft moment re-runs this lane.
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "site/**"
-      - "package.json"
-      - "package-lock.json"
-      - ".github/workflows/site-e2e.yml"
   push:
     branches: [main]
     paths:
@@ -48,6 +40,7 @@ on:
       - "package.json"
       - "package-lock.json"
       - ".github/workflows/site-e2e.yml"
+  workflow_dispatch:
 
 # Least-privilege default (Scorecard TokenPermissions): read-only; this lane never writes.
 permissions:
@@ -55,13 +48,11 @@ permissions:
 
 # One in-flight run per PR/branch; cancel a superseded run.
 concurrency:
-  group: site-e2e-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: site-e2e-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   site-e2e:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: lint + unit + zk-prewarm smoke
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -70,6 +61,11 @@ jobs:
         working-directory: site
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      # Hard grep gate (#3773, #5692). First, and not through npm, so a violation is
+      # reported before any install.
+      - name: Determinism gate (no waitForTimeout under site/e2e)
+        run: bash e2e/support/no-timeout-gate.sh
 
       # sq-jpki.1 — repo-root npm workspaces: `site/` is now a workspace member
       # and the per-member `site/package-lock.json` was dropped as redundant. The single
@@ -154,5 +150,9 @@ jobs:
       - name: Build paper fragments (Typst → src/generated/papers)
         run: npm run build-papers
 
+      # The whole chromium project, including the axe WCAG 2.1 AA ratchet (e2e/a11y.spec.ts,
+      # bench/a11y-baseline.json) and the shared-harness smoke
+      # (e2e/support/foundation.smoke.spec.ts). Both used to run a second time in a workflow
+      # of their own on the same paths.
       - name: ZK prover pre-warm smoke test + site e2e (headless Chromium)
         run: npm run test:e2e

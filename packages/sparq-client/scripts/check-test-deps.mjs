@@ -12,7 +12,7 @@
 //   * js.yml never ran these tests in the first place — it runs `npm test` in js/,
 //     packages/rdfjs-conformance, packages/eyereasoner-compat and packages/solid-server,
 //     but not packages/sparq-client. Its green says nothing about this suite either way.
-//   * The suite IS covered by CI: the gui.yml `shared TS client typecheck` job runs
+//   * The suite IS covered by CI: the gui.yml `site-with-shared-client` job runs
 //     `npm install && npm run typecheck && npm test` here, and that job carries no
 //     .github/advisory-registry.json declaration, so it GATES.
 //   * There is no seek-bzip decode gap. seek-bzip 2.0.0 decodes both reference fixtures in
@@ -79,7 +79,7 @@ console.error(
     "",
     "This package is a repo-root npm workspace member, so an install run elsewhere in the",
     "workspace (js/, site/) does not populate its dependencies. Install as the gating",
-    ".github/workflows/gui.yml `shared TS client typecheck` job does:",
+    ".github/workflows/gui.yml `site-with-shared-client` job does:",
     "",
     "    npm install        # from packages/sparq-client, or from the repo root",
     "",

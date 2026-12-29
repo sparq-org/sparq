@@ -105,6 +105,7 @@ jobs:
     # Native npm assembly requires arm64-linux too when requested.
     # `binary` mode (dist.yml) stays all-blocking: scripts/sparq-launch.sh falls back across
     # tiers, so a missing tier there could select a binary the CPU cannot run.
+    # swallow-ok: only the soft archive rows described above; `hashes` re-checks the rest.
     continue-on-error: ${{ inputs.mode == 'archive' && matrix.soft && !(inputs.solid-server-native && matrix.tier == 'arm64-linux') }}
     strategy:
       fail-fast: false

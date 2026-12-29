@@ -1,9 +1,8 @@
 // SDK guest compilation with explicit source-path remapping.
 // zkp-14.5: the optional V5 guest reuses this child build. The exact
 // guest keeps its flags, target subdirectory, manifest, lock and constants in
-// `methods.rs`, so the feature is intended not to change its bytes or image ID
-// (pending a byte comparison against the previous build; not yet measured).
-use std::{env, fs, path::PathBuf};
+// `methods.rs`, so the feature is intended not to change its bytes or image ID.
+use std::{env, fs, path::PathBuf, thread};
 
 /// One independently locked guest workspace and the names generated for it.
 struct Guest {
@@ -129,11 +128,11 @@ fn main() {
         out,
         cargo_home,
     };
-    build.guest(&EXACT);
+    let mut guests = vec![&EXACT];
     let mut sources = SOURCES.to_vec();
     // Cargo fingerprints enabled features itself; a feature change reruns this script.
     if env::var_os("CARGO_FEATURE_AUTHENTICATED_RDF").is_some() {
-        build.guest(&AUTHRDF);
+        guests.push(&AUTHRDF);
         sources.extend(AUTHRDF_SOURCES);
     }
     if env::var_os("CARGO_FEATURE_MPC_INPUT").is_some() {
@@ -142,10 +141,17 @@ fn main() {
         sources.extend(["zk/sparql-evaluator/mpc-input", "zk/sparql-evaluator/methods/guest-mpc-input"]);
     }
     if env::var_os("CARGO_FEATURE_PHASE_CYCLES").is_some() {
-        build.guest(&AUTHRDF_PHASES);
-        build.guest(&CANON_CHECK);
+        guests.extend([&AUTHRDF_PHASES, &CANON_CHECK]);
         sources.push("zk/sparql-evaluator/methods/guest-canon");
     }
+    // Each guest has its own lock, target subdirectory and outputs, and Cargo
+    // locks the shared `CARGO_HOME`; a failed build panics its thread and fails this script.
+    thread::scope(|scope| {
+        for guest in guests {
+            let build = &build;
+            scope.spawn(move || build.guest(guest));
+        }
+    });
     for source in sources {
         println!("cargo:rerun-if-changed={}", build.repo.join(source).display());
     }
@@ -204,7 +210,7 @@ impl Build {
             command.env("CARGO_BUILD_JOBS", jobs);
         }
         let status = command.status().expect("real guest compilation process");
-        assert!(status.success(), "real guest compilation failed");
+        assert!(status.success(), "guest build failed: {}", guest.stem());
         let user = fs::read(
             target
                 .join("riscv32im-risc0-zkvm-elf/release")
