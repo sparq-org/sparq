@@ -29,6 +29,8 @@ const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 100;
 /// Longer than any prefix a person types, and short enough to keep a typo search cheap.
 const MAX_PREFIX_BYTES: usize = 1024;
+/// Every matching label is compared with every range.
+const MAX_LANGUAGE_RANGES: usize = 16;
 
 /// Only entry selection takes the lock. Each build runs on the blocking pool.
 #[derive(Default)]
@@ -107,14 +109,19 @@ impl Request {
         if rank.is_some_and(|r| r != "importance" || !cfg!(feature = "complete-rank")) {
             return Err("unsupported completion rank");
         }
+        let languages: Vec<String> = (params.get("lang").map(String::as_str).unwrap_or_default())
+            .split(',')
+            .map(|range| range.trim().to_owned())
+            .filter(|range| !range.is_empty())
+            .take(MAX_LANGUAGE_RANGES + 1)
+            .collect();
+        if languages.len() > MAX_LANGUAGE_RANGES {
+            return Err("too many language ranges");
+        }
         Ok(Self {
             prefix,
             limit: limit.min(MAX_LIMIT),
-            languages: (params.get("lang").map(String::as_str).unwrap_or_default())
-                .split(',')
-                .map(|range| range.trim().to_owned())
-                .filter(|range| !range.is_empty())
-                .collect(),
+            languages,
             max_edits,
             distinct,
             #[cfg(feature = "complete-rank")]

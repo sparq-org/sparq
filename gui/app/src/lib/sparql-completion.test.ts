@@ -99,6 +99,8 @@ test("offers the query's other variables once, in order, with the typed sigil", 
   assert.deepEqual(local(`${query}?n|`), ["?name"]);
   assert.deepEqual(local(`${query}$P|`), ["$person", "$p"]);
   assert.deepEqual(local(`${query}?|`), ["?name", "?person", "?p", "?s", "?q"]);
+  // A dot or a minus right behind a variable is not part of its name.
+  assert.deepEqual(local("SELECT ?na| { ?s foaf:name ?name. ?s ?p ?nab-1 }"), ["?name", "?nab"]);
   // Editing the only use of a variable must not offer the variable itself.
   assert.deepEqual(local("SELECT ?na|me"), []);
   assert.deepEqual(local("SELECT ?name| WHERE { ?s ?p ?name }"), []);

@@ -1224,7 +1224,7 @@ serves it. Feature on but flag off gives `404`; feature off compiles no route or
 |---|---|---|
 | `q` | required, up to 1024 bytes | what has been typed |
 | `limit` | `20`, at most `100` | candidates to return |
-| `lang` | any | language ranges, best first, comma-separated (`en,de`); labels in other languages are left out, untagged ones stay |
+| `lang` | any | up to 16 language ranges, best first, comma-separated (`en,de`); labels in other languages are left out, untagged ones stay |
 | `fuzzy` | `0` | typos to tolerate, `0` to `2` (one from three typed characters, two from six, counted after the last `/`, `#` or `:`) |
 | `distinct` | `false` | `true` returns each IRI once, as its best match |
 | `rank` | omitted | `importance` requests PageRank scores (feature `complete-rank`) |

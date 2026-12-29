@@ -191,7 +191,7 @@ impl CompletionIndex {
             if let TermParts::Iri { prefix, suffix } = parts {
                 if occurs[id as usize] {
                     for (key, source) in iri_keys(&format!("{prefix}{suffix}")) {
-                        index.insert(key, Entry { id, source });
+                        index.keys.entry(key).or_default().push(Entry { id, source });
                     }
                 }
             }
@@ -206,11 +206,16 @@ impl CompletionIndex {
                 for row in scan.rows.iter() {
                     let [subject, _, object] = scan.to_spo(row);
                     if let Some((key, entry)) = label_entry(graph, subject, rank, object) {
-                        index.insert(key, entry);
+                        index.keys.entry(key).or_default().push(entry);
                     }
                 }
                 ControlFlow::Continue(())
             });
+        }
+        // Sorting each list once keeps a key shared by many entities linear to build.
+        for entries in index.keys.values_mut() {
+            entries.sort_unstable();
+            entries.dedup();
         }
         index
     }
