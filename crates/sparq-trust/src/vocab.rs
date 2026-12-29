@@ -54,8 +54,9 @@ pub const SOURCE_CLASS: &str = "https://sparq.dev/ns/trust#Source";
 /// `trust:issuerKey` — verification key the source signs with (aligns with
 /// `zk:issuerKey`).
 pub const ISSUER_KEY: &str = "https://sparq.dev/ns/trust#issuerKey";
-/// `trust:issuerDid` — the source's DID, resolved to its verifying key by a pluggable
-/// DID resolver (`did:key` / `did:web`; the `crate::did` module, opt-in `did` feature).
+/// `trust:issuerDid` — the source's `did:key`, or the `did:web` URL of one verification
+/// method including its fragment, resolved to its verifying key by a pluggable DID
+/// resolver (the `crate::did` module, opt-in `did` feature).
 /// A rule may name its issuer by `trust:issuerDid` INSTEAD of the operator-asserted
 /// `trust:issuerKey` hex — the `sq-pfae.3` issuer-key-binding term that narrows forgery
 /// vector D′.
