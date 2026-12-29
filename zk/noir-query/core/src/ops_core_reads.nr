@@ -313,3 +313,38 @@ fn equality_rejects_date_class_for_invalid_day() {swap_temporal_class(false,fals
 fn equality_rejects_missing_date_time_class() {swap_temporal_class(true,true);}
 #[test(should_fail_with="key disagrees with lexical form")]
 fn equality_rejects_date_time_class_for_invalid_day() {swap_temporal_class(true,false);}
+
+/// Reads under an indexed opening. The key is checked against the opened
+/// datatype over the full object backing, so the admitted datatypes are the
+/// suite's whole key domain rather than a compiled column profile.
+pub fn check_indexed<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32>(
+    input:Table<R,V>,raw:[[BoundedTermOpening<L,41,1>;K];R],columns:[u32;K],parameters:[crate::table::TermCell;P]) {
+    check_indexed_mode::<R,V,K,L,P,0>(input,raw,columns,parameters);
+}
+pub fn check_identity_indexed<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32>(
+    input:Table<R,V>,raw:[[BoundedTermOpening<L,41,1>;K];R],columns:[u32;K],parameters:[crate::table::TermCell;P]) {
+    check_indexed_mode::<R,V,K,L,P,1>(input,raw,columns,parameters);
+}
+fn check_indexed_mode<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let IDENTITY_STRINGS:u32>(
+    input:Table<R,V>,raw:[[BoundedTermOpening<L,41,1>;K];R],columns:[u32;K],parameters:[crate::table::TermCell;P]) {
+    assert(input.len<=R,"read table capacity");
+    for k in 0..K {
+        assert(columns[k]<V,"read column");
+        for r in 0..R {
+            let cell=input.rows[r][columns[k]];
+            let mut public=false;
+            for p in 0..P {public=public | equal_cell(cell,parameters[p]);}
+            let identity_only=(IDENTITY_STRINGS==1) & (cell.dt==crate::suite_constants::DT_STRING);
+            if (r<input.len) & cell.bound & (cell.kind==3) & !public & !identity_only {
+                let checked=crate::envelope::from_suite_cell(crate::term::open_indexed_literal(raw[r][k]).cell());
+                assert(equal_cell(checked,cell),"read opening differs from input cell");
+            } else {
+                let opening=raw[r][k];
+                assert(!opening.bound & (opening.kind==0) & (opening.lexical_len==0)
+                    & (opening.datatype_len==0) & (opening.language_len==0)
+                    & (opening.lexical==[0;L]) & (opening.datatype==[0;41])
+                    & (opening.language==[0;1]) & (opening.key==[0;31]),"unused read opening padding");
+            }
+        }
+    }
+}

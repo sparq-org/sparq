@@ -345,7 +345,7 @@ An empty pair of templates prints as `INSERT { }` before `WHERE` or `USING`.
   replay it onto a second (e.g. durable mirror) graph WITHOUT re-executing the text. Use this when
   mirroring a sequence of updates so non-deterministic functions (`NOW()`/`RAND()`/`UUID()`/`BNODE()`)
   and `LOAD <remote>` are not re-rolled on the second graph (the server's `--persist` path uses it).
-  Durable application syncs one journal frame before materialization and calls `finish_txn()`;
+  Durable application syncs one journal frame, with graph creations and removals, before materialization and calls `finish_txn()`;
   WALs and named layout are flushed at checkpoint before retained frames are discarded.
   A failure after that commit point requires reopen and may recover the entire update.
 - `where_update_effects(&Graph, &spargebra::Update, reads, &QueryBudget) -> Result<Option<Vec<UpdateEffect>>, String>`
@@ -360,6 +360,11 @@ Prepared (parse/plan once, execute many):
 - `PreparedQuery::parse(&str) -> Result<PreparedQuery, String>` (also `FromStr`, and
   `From<spargebra::Query>` for programmatically built algebra); `query_prepared`, `ask_prepared`,
   `count_prepared`, `construct_prepared`, `describe_prepared` (+ `_with_budget`).
+- After rewriting parsed algebra, use `PreparedQuery::from_query_with_versions(query, versions)?.optimize()`
+  to validate VERSION labels and apply the same optional pass as `parse`. Numeric and temporal
+  capacity checks use the supplied algebra before optimization. Without `algebra-rewrite`,
+  `optimize()` leaves the query unchanged. For a restricted dataset, execute with
+  `with_view(&view, || query_prepared(view.base, &prepared))`.
 - `PreparedQuery::parse_with_transform(sparql, transform)` applies a caller-supplied
   `fn(Query) -> Query` to the parsed algebra before the opt-in `algebra-rewrite`
   pass and retains VERSION announcements. With `params` enabled, each `bind`
@@ -1237,8 +1242,8 @@ SPARQL Update `USING` identity behavior.
   extension, the optimizer keeps the original `OPTIONAL` to preserve callback order.
   Supported unary XSD constructors run before extension lookup and allow both strategies.
   The optimizer preserves the original `OPTIONAL` for captured bindings,
-  active `strict_numeric_capacity` or `temporal_year_range` limits, and conditions containing
-  `EXISTS`, volatile builtins, unknown functions or unsupported cast arities. The same applies
+  active `strict_numeric_capacity`, `temporal_year_range` or `canonical_answers`, and conditions
+  containing `EXISTS`, volatile builtins, unknown functions or unsupported cast arities. The same applies
   when a builtin is unavailable in the current build or the `zk` recorder is active.
   Each surviving row is emitted **once**
   (multiplicity preserved), and any shape/scope miss (e.g. `?nb` also bound on the left, or no seedable
@@ -1578,8 +1583,8 @@ SPARQL Update `USING` identity behavior.
   value stay distinct. A projected variable retains its stored term, e.g.
   `"1"^^xsd:boolean` when the constant was `true`. The algebra rewrite remains IRI-only.
   Both optimizations require mandatory equality conjuncts, filters without function calls or
-  EXISTS, no triple-term patterns, no strict numeric capacity or temporal year range, and no
-  proof trace. Date and dateTime keys distinguish the family and timezone presence, adjust
+  EXISTS, no triple-term patterns, no strict numeric capacity, temporal year range or
+  canonical answers, and no proof trace. Date and dateTime keys distinguish the family and timezone presence, adjust
   for offsets and preserve every significant fractional digit. Float comparisons include
   candidates from numeric promotion. The join polls deadlines and cancellation flags.
   Row and byte limits apply to each component and the cumulative candidate pairs of each

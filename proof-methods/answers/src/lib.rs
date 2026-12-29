@@ -113,6 +113,11 @@ pub enum Disclosure {
     Credentials,
     MatchingStatements,
     MaskedStatements,
+    /// The result, that no two credentials share an issuer and that no scan
+    /// selected more statements of one credential than the request's run limit.
+    OpenedScans,
+    /// [`Self::Signatures`] and [`Self::OpenedScans`].
+    SignaturesAndOpenedScans,
 }
 
 /// Scope of the common ASK/SELECT fragment.
@@ -144,7 +149,9 @@ impl Declaration {
             Disclosure::OnlyResult
             | Disclosure::ResultAndConditions
             | Disclosure::Signatures
-            | Disclosure::Credentials => self.suite == sd::SUITE,
+            | Disclosure::Credentials
+            | Disclosure::OpenedScans
+            | Disclosure::SignaturesAndOpenedScans => self.suite == sd::SUITE,
         }
     }
 }
@@ -160,6 +167,7 @@ pub struct Wallet {
     pub bbs: Vec<sd::BaseCredential>,
     pub selective: Vec<sd::BaseCredential>,
     pub circuit: Vec<Credential>,
+    pub indexed: Vec<Credential>,
     pub columns: Vec<sparq_zk_exact::Imported>,
     /// Opt in to the exact method's explicitly declared data conditions.
     pub allow_conditions: bool,

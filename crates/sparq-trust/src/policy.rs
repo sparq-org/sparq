@@ -71,7 +71,7 @@ impl ControlGate {
 /// One reified admission rule (§2.3.1): admit statements matching `shape` from
 /// `source` (verified against `issuer_key`), within `scope`, no staler than
 /// `fresh_within`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustRule {
     /// `trust:source` — the named attesting authority IRI.
     pub source: NamedNode,
@@ -101,7 +101,7 @@ pub struct TrustRule {
 
 /// A `trust:forShape` SHACL node-shape: the node naming the shape plus the triples
 /// that define it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShapeRef {
     /// The `sh:NodeShape` node (an IRI for an external shape, or a blank node for an
     /// inline / desugared shape).

@@ -95,14 +95,18 @@ before evaluation, and checks the request's key table and the credentials'
 counts and sizes before copying either. Its evidence is publicly verifiable:
 anyone holding the request can check it, so it is transferable.
 
-Where SPARQL 1.1 permits more than one result (OFFSET or LIMIT without an
-ORDER BY that strictly orders the solutions, REDUCED, SAMPLE, GROUP_CONCAT,
-floating-point aggregates), `disclosed` fixes the choice as follows: the holder
-chooses through the set of credentials it sends (the relation orders them by
-document hash, so their order does not matter), and the verifier accepts only
-the result the shared evaluator computes for that set. The
-method publishes no rule for which permitted result that is, so a verifier must
-not rely on it.
+The V5 methods and full disclosure use [canonical answers](../skills/zk-query-proofs/references/authenticated-rdf-model.md#select-results).
+A missing time zone means UTC. Unordered SELECT bags use term order and
+break blank-node ties by where the nodes occur in the table, then with
+whole-table RDFC-1.0 labels. With `ORDER BY`, rows
+tied on every key that differ only in blank nodes follow the credential's
+own label order. That order is visible. Both forms number blank nodes from
+`_:b0` on first use in the final table.
+
+The verifier accepts only the result computed for the supplied credentials.
+The choice of rows for `LIMIT` or `OFFSET` without `ORDER BY`, the value of
+`SAMPLE`, the order in `GROUP_CONCAT`, the rounding of floating-point
+aggregates and duplicate removal by `REDUCED` remain open.
 
 `vole` proves the ACIR of the `zk/compose` circuits with QuickSilver instead
 of UltraHonk, so both proof systems can be compared on the same statement; see
