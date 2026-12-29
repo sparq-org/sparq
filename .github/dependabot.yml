@@ -47,7 +47,11 @@ updates:
 
   # ---- GitHub Actions ----
   - package-ecosystem: github-actions
-    directory: "/"
+    # "/" reads only .github/workflows, so the composite actions are named as well. One entry,
+    # so that a shared pin moves in both in one PR.
+    directories:
+      - "/"
+      - "/.github/actions/*"
     schedule:
       interval: weekly
       day: monday
@@ -177,6 +181,19 @@ updates:
           - version-update:semver-major
           - version-update:semver-minor
           - version-update:semver-patch
+
+  # The CycloneDX generator behind the published JS SBOMs (scripts/gen-js-sbom.sh).
+  - package-ecosystem: npm
+    directory: "/scripts/js-sbom"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "javascript"
 
   # ---- pip (the `sparq` Python bindings build/test deps) ----
   - package-ecosystem: pip

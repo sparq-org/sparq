@@ -51,6 +51,7 @@ on:
       - "gui/app/package.json"
       - "gui/e2e/package.json"
       - "gui/e2e-playwright/package.json"
+      - ".github/actions/wasm-bindgen/**"
       - ".github/workflows/js.yml"
   push:
     branches: [main]
@@ -69,36 +70,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # The publish jobs run `npm ci` with npm >= 11.5.1 (the trusted-publishing floor), which
-  # refuses a package-lock.json that cannot satisfy every manifest, optional dependencies
-  # included; the npm bundled with Node 22 here did not. v0.1.7's npm publish failed on exactly
-  # that. Every PR that touches an npm workspace manifest or the lock (a release version PR
-  # always does) runs this with the publish npm, so the tagged tree is known to install before
-  # it is tagged.
-  npm-lock:
-    name: npm ci with the publish npm
-    # Off draft PR heads, like the js job: ready_for_review runs it on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-      - name: Pin npm CLI >= 11.5.1 (same floor as publish.yml)
-        run: |
-          npm install -g 'npm@^11.5.1'
-          npm --version
-      # --dry-run still validates the lock against every workspace manifest, without downloads
-      # or lifecycle scripts. js/ is where publish.yml's npm job installs from.
-      - name: npm ci (repo root and js/)
-        run: |
-          npm ci --dry-run --ignore-scripts
-          cd js && npm ci --dry-run --ignore-scripts
-
   js:
     # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
@@ -130,6 +101,21 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+
+      # The publish jobs run `npm ci` with npm >= 11.5.1 (the trusted-publishing floor), which
+      # refuses a package-lock.json that cannot satisfy every manifest, optional dependencies
+      # included; the npm bundled with Node 22 here did not, and v0.1.7's npm publish failed on
+      # exactly that. Every PR that touches an npm workspace manifest or the lock (a release
+      # version PR always does) runs this, so the tagged tree is known to install before it is
+      # tagged. --dry-run still validates the lock against every manifest, without downloads or
+      # lifecycle scripts. js/ is where publish.yml's npm job installs from.
+      - name: npm ci with the publish npm (repo root and js/)
+        working-directory: .
+        run: |
+          publish_npm() { npx --yes 'npm@^11.5.1' "$@"; }
+          publish_npm --version
+          publish_npm ci --dry-run --ignore-scripts
+          cd js && publish_npm ci --dry-run --ignore-scripts
 
       # PR #3511 review finding 5: the redundant second cargo cache was
       # REMOVED. The Swatinem/rust-cache above (shared-key: site-wasm) already caches
@@ -177,7 +163,10 @@ jobs:
       # gate. A root install hoists them into the workspace node_modules where the test (and
       # the `js`-member build) both resolve them. js/package.json is untouched, so the
       # published-client SBOM stays clean (runtime tree = {fzstd} only).
-      - name: Install npm dependencies (full workspace, from repo root)
+      #
+      # This install is also the build: `prepare` of js/ and packages/eyereasoner-compat runs
+      # their `npm run build` when dist/ + wasm/ are absent, as on a git-pinned install.
+      - name: Install npm dependencies (full workspace, from repo root) and build
         working-directory: .
         run: |
           npm ci
@@ -204,9 +193,6 @@ jobs:
           NODE
           git diff --exit-code -- package-lock.json gui/app/package.json site/package.json
 
-      - name: Build (wasm-pack + tsc)
-        run: npm run build
-
       - name: Test (node --test)
         run: npm test
 
@@ -222,14 +208,13 @@ jobs:
           npm run typecheck
           npm test
 
-      # sq-ohnj1 (#1499): the eye-js migration package. Build its wasm bundle
+      # sq-ohnj1 (#1499): the eye-js migration package. The install above built its wasm bundle
       # (crates/sparq-reason-wasm) + tsc + the classic-`<script>` IIFE bundle (
-      # sq-xqchl.3, esbuild), run the eye-js socrates acceptance + overload/stub + IIFE suite,
+      # sq-xqchl.3, esbuild); run the eye-js socrates acceptance + overload/stub + IIFE suite,
       # and verify the tarball ships dist/ + the wasm engine. wasm-pack is installed above.
-      - name: eye-js compat package (build + test + guardrail)
+      - name: eye-js compat package (test + guardrail)
         working-directory: packages/eyereasoner-compat
         run: |
-          npm run build
           npm test
           npm run check:package
 
@@ -279,10 +264,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           targets: wasm32-unknown-unknown
-      - name: Install pinned binding generator
-        run: |
-          bindgen_version="$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock", "rb"))["package"] if p["name"] == "wasm-bindgen"))')"
-          cargo install wasm-bindgen-cli --version "=$bindgen_version" --locked -j 2
+      - uses: ./.github/actions/wasm-bindgen
       - name: Install pinned package dependencies
         run: npm ci --prefix js/zk-result --ignore-scripts
       - name: Build host bindings and fetch pinned CRS
@@ -307,10 +289,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           targets: wasm32-unknown-unknown
-      - name: Install pinned binding generator
-        run: |
-          bindgen_version="$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock", "rb"))["package"] if p["name"] == "wasm-bindgen"))')"
-          cargo install wasm-bindgen-cli --version "=$bindgen_version" --locked -j 2
+      - uses: ./.github/actions/wasm-bindgen
       - name: Install pinned package dependencies
         run: npm ci --prefix js/zk-query --ignore-scripts
       - name: Build host bindings and fetch pinned CRS

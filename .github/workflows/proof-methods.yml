@@ -11,6 +11,7 @@ on:
       - "crates/sparq-zkrdf/**"
       - "zk/sparql-evaluator/model/**"
       - "vendor/spargebra-shim/**"
+      - ".github/actions/wasm-bindgen/**"
       - ".github/workflows/proof-methods.yml"
   push:
     branches: [main]
@@ -20,6 +21,7 @@ on:
       - "crates/sparq-zkrdf/**"
       - "zk/sparql-evaluator/model/**"
       - "vendor/spargebra-shim/**"
+      - ".github/actions/wasm-bindgen/**"
       - ".github/workflows/proof-methods.yml"
 
 permissions:
@@ -74,6 +76,7 @@ jobs:
           python3 -m py_compile proof-methods/vole/acir_to_sieve.py proof-methods/vole/circuits/gen.py proof-methods/vole/quicksilver_run.py
           bash -n proof-methods/vole/bench.sh
           python3 -m unittest proof-methods/vole/test_acir_to_sieve.py
+          python3 proof-methods/vole/test_blake3_f2.py
           python3 -m py_compile proof-methods/acir/blake3_leaf.py proof-methods/acir/tamper.py
           bash -n proof-methods/acir/run.sh
           bash -n proof-methods/acir/gates.sh
@@ -94,10 +97,12 @@ jobs:
         with:
           node-version: '24'
 
+      - uses: ./.github/actions/wasm-bindgen
+        with:
+          lockfile: proof-methods/Cargo.lock
+
       - name: Aggregate Node smoke
         run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("proof-methods/aggregate/Cargo.toml", "rb"))["dependencies"]["wasm-bindgen"]["version"].removeprefix("="))')
-          cargo install wasm-bindgen-cli --version "$version" --locked
           python3 proof-methods/aggregate/tests/test_license_notices.py
           proof-methods/aggregate/build-node.sh "$RUNNER_TEMP/aggregate-node"
           mkdir "$RUNNER_TEMP/aggregate-dist"

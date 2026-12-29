@@ -118,8 +118,8 @@ jobs:
       - name: Install Playwright Chromium (+ OS deps)
         run: npx playwright install --with-deps chromium
 
-      # #3773 — the determinism grep gate is HARD-gated in site-e2e-foundation.yml's
-      # `determinism-gate` job (same `site/**` path filter). It used to run HERE too, inside
+      # #3773 — the determinism grep gate is HARD-gated in site-e2e.yml's
+      # `site-e2e` job (same `site/**` path filter). It used to run HERE too, inside
       # this advisory job, where the "HARD — must pass" comment it carried was simply false;
       # re-running it in a non-gating job gates nothing, so it is not duplicated.
 

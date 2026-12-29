@@ -71,6 +71,11 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
+      # Hard grep gate (#3773, #5692). First, and not through npm, so a violation is
+      # reported before any install.
+      - name: Determinism gate (no waitForTimeout under site/e2e)
+        run: bash e2e/support/no-timeout-gate.sh
+
       # sq-jpki.1 — repo-root npm workspaces: `site/` is now a workspace member
       # and the per-member `site/package-lock.json` was dropped as redundant. The single
       # lockfile is the repo-root `package-lock.json`, so the setup-node npm cache keys off
@@ -154,5 +159,9 @@ jobs:
       - name: Build paper fragments (Typst → src/generated/papers)
         run: npm run build-papers
 
+      # The whole chromium project, including the axe WCAG 2.1 AA ratchet (e2e/a11y.spec.ts,
+      # bench/a11y-baseline.json) and the shared-harness smoke
+      # (e2e/support/foundation.smoke.spec.ts). Both used to run a second time in a workflow
+      # of their own on the same paths.
       - name: ZK prover pre-warm smoke test + site e2e (headless Chromium)
         run: npm run test:e2e

@@ -140,16 +140,11 @@ jobs:
           version: v0.15.0
 
       # Build the lean wasm bundle (crates/sparq-wasm → js/wasm) that the live REPL loads.
-      # sq-jpki.1 — repo-root npm workspaces: `js/` is now a workspace member and the
-      # per-member lock was dropped; this `npm ci` (run in js/) installs the js member's closure
-      # FROM the repo-root `package-lock.json`. wasm-pack is already on PATH (installed above), so
-      # js/'s `prepare` git-pin build is satisfied. `npm run build:wasm` then (re)builds the lean
-      # bundle explicitly, exactly as before — the export tree this produces is unchanged.
+      # No `npm ci` here: the build needs none of js/'s dependencies, and the install's `prepare`
+      # hook would build every bundle once before this step builds it again.
       - name: Build sparq wasm bundle
         working-directory: js
-        run: |
-          npm ci
-          npm run build:wasm
+        run: npm run build:wasm
 
       # #7031 — build the OWL 2 DL bundle (crates/sparq-dl-wasm → js/wasm-dl) behind
       # `checkOwlDl`; the site's prebuild sync-wasm step copies it next to the self-hosted ESM
@@ -251,9 +246,10 @@ jobs:
       # collapsed to /app.)
       #
       # `npm install` at the repo root resolves the gui/app workspace member's deps from the
-      # repo-root package-lock (mirrors gui.yml's gui-app job); it does NOT touch the wasm bundle.
+      # repo-root package-lock (mirrors gui.yml's gui-app job); `--ignore-scripts`
+      # keeps the workspace `prepare` hooks from building wasm bundles nothing here ships.
       - name: Install gui/app workspace dependencies
-        run: npm install
+        run: npm install --ignore-scripts
       - name: Build the operational GUI frontend (hosted web target)
         working-directory: gui/app
         run: npm run build:web   # presync check + prebuild sync-wasm (js/wasm → public/wasm), then next build → out/ (basePath /app)

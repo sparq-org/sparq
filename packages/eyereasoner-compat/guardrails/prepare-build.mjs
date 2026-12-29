@@ -8,6 +8,9 @@ import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+// npm 10 runs a workspace's `prepare` even under --ignore-scripts; honour the flag here.
+if (process.env.npm_config_ignore_scripts === 'true') process.exit(0);
+
 const pkgDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const wasmArtifact = resolve(pkgDir, 'wasm', 'sparq_reason_wasm_bg.wasm');
 const distEntry = resolve(pkgDir, 'dist', 'index.js');

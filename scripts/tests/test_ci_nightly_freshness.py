@@ -85,8 +85,10 @@ def job(name, index, step=None, **changes):
 
 
 def completed_jobs():
-    return ([job(freshness.COVERAGE, 1, freshness.COVERAGE_STEP)]
-            + [job(f"{freshness.MUTATION} (shard-{i})", i + 2, freshness.MUTATION_STEP)
+    return ([job(f"{freshness.COVERAGE} ({i + 1})", i + 1, freshness.COVERAGE_STEP)
+             for i in range(freshness.COVERAGE_JOBS)]
+            + [job(f"{freshness.MUTATION} (shard-{i})", freshness.COVERAGE_JOBS + i + 1,
+                   freshness.MUTATION_STEP)
                for i in range(freshness.MUTATION_JOBS)])
 
 
@@ -261,7 +263,7 @@ class Admission(unittest.TestCase):
                     self.assertTrue(self.decide(FakeAPI([run()], {999: jobs}))[0])
 
     def test_omitted_optional_steps_are_incomplete_not_completion(self):
-        for index in [0, 1]:
+        for index in [0, freshness.COVERAGE_JOBS]:
             with self.subTest(index=index):
                 jobs = completed_jobs()
                 del jobs[index]["steps"]
@@ -307,7 +309,7 @@ class Admission(unittest.TestCase):
                     self.assertTrue(self.decide(FakeAPI([run()], {999: jobs}))[0])
 
     def test_duplicate_wrong_head_wrong_run_jobs_cannot_fill_matrix(self):
-        for field, value in [("id", 1), ("name", completed_jobs()[1]["name"]),
+        for field, value in [("id", 1), ("name", completed_jobs()[-2]["name"]),
                              ("head_sha", "b" * 40), ("run_id", 998)]:
             with self.subTest(field=field):
                 jobs = completed_jobs()
@@ -320,7 +322,9 @@ class Admission(unittest.TestCase):
     def test_mixed_skipped_matrix_and_missing_placeholders_block(self):
         for jobs in [skipped_jobs()[:1], skipped_jobs()[1:],
                      skipped_jobs() + [job(freshness.MUTATION + " (extra)", 3)],
-                     [job(freshness.COVERAGE, 1), skipped_jobs()[1]]]:
+                     [job(freshness.COVERAGE, 1), skipped_jobs()[1]],
+                     # The last legs' mutation work is done, but one coverage leg is a placeholder.
+                     skipped_jobs()[:1] + completed_jobs()[freshness.COVERAGE_JOBS:]]:
             with self.subTest(jobs=jobs):
                 self.assertTrue(self.decide(FakeAPI([run()], {999: jobs}))[0])
 
@@ -532,6 +536,7 @@ class ProductionWiring(unittest.TestCase):
         self.assertEqual(self.mutation["name"], freshness.MUTATION)
         coverage = self.jobs["coverage-nightly"]
         self.assertEqual(coverage["name"], freshness.COVERAGE)
+        self.assertEqual(len(coverage["strategy"]["matrix"]["shard"]), freshness.COVERAGE_JOBS)
         self.assertEqual(sum(s.get("name") == freshness.COVERAGE_STEP for s in coverage["steps"]), 1)
 
     def test_full_workflow_inventory_fits_bounded_job_reads_with_headroom(self):
