@@ -62,12 +62,14 @@
 //! triples only (the input data graph is never mutated); [`apply_rules`] returns
 //! that set, and [`expand`] returns a fresh graph of data ∪ inferred.
 
-use crate::model::{sh, ShapesModel};
+use crate::model::{sh, PreBindingFailure, ShapesModel};
 use crate::path::Path;
+use crate::sparql::{pre_bind_construct, prepare_construct};
 use crate::view::GraphView;
 use oxrdf::{NamedNode, NamedOrBlankNode, Term, Triple};
 use rustc_hash::FxHashSet;
 use sparq_core::Graph;
+use sparq_engine::PreparedQuery;
 use std::rc::Rc;
 
 use crate::report::SeverityPolicy;
@@ -100,11 +102,8 @@ enum RuleKind {
         predicate: NodeExpr,
         object: NodeExpr,
     },
-    /// `sh:SPARQLRule`: the (prefix-prepended) CONSTRUCT query text. Parsed per
-    /// run via the engine (CONSTRUCT is a graph-form query, not a SELECT, so it
-    /// does not go through the SELECT pre-binding path; `$this` is injected as a
-    /// `VALUES` table textually-safe at parse time via the algebra).
-    Sparql { construct: String },
+    /// `sh:SPARQLRule`: the CONSTRUCT query, which reads the focus node as `$this`.
+    Sparql { construct: PreparedQuery },
     /// `sh:values` value rule: a property shape with a single-predicate `sh:path`
     /// and an `sh:values` node expression. For each focus node `n`, infers
     /// `(n, predicate, v)` for every `v` in `Eval(values, n)`.
@@ -133,6 +132,8 @@ struct RuleSet {
     /// `(shape_id, rule)` pairs, sorted by `rule.order` ascending so the schedule
     /// is a single left-to-right pass over order groups.
     scheduled: Vec<(usize, Rc<Rule>)>,
+    /// The rules left out because their query breaks the pre-binding rules.
+    failures: Vec<PreBindingFailure>,
 }
 
 impl RuleSet {
@@ -146,10 +147,11 @@ impl RuleSet {
 
     fn parse_view(g: GraphView, model: &ShapesModel) -> RuleSet {
         let mut scheduled: Vec<(usize, Rc<Rule>)> = Vec::new();
+        let mut failures = Vec::new();
         for (sid, parents) in property_parents(model).iter().enumerate() {
             let shape_node = model.shapes[sid].node.clone();
             for rule_node in g.objects(&shape_node, &sh("rule")) {
-                if let Some(rule) = parse_rule(&g, model, &rule_node) {
+                if let Some(rule) = parse_rule(&g, model, &rule_node, &mut failures) {
                     scheduled.push((sid, Rc::new(rule)));
                 }
             }
@@ -181,7 +183,10 @@ impl RuleSet {
                 .partial_cmp(&b.1.order)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        RuleSet { scheduled }
+        RuleSet {
+            scheduled,
+            failures,
+        }
     }
 }
 
@@ -198,8 +203,14 @@ fn parse_order(g: &GraphView, node: &Term) -> f64 {
 /// Parses one rule node. `None` for a deactivated-irrelevant ill-formed rule
 /// (e.g. a `sh:SPARQLRule` with no `sh:construct`, or a `sh:TripleRule` missing a
 /// node expression) — ill-formed rules are skipped, matching this crate's lenient
-/// handling of ill-formed shapes.
-fn parse_rule(g: &GraphView, model: &ShapesModel, node: &Term) -> Option<Rule> {
+/// handling of ill-formed shapes. A CONSTRUCT that breaks the pre-binding rules is
+/// skipped too, and recorded in `failures`.
+fn parse_rule(
+    g: &GraphView,
+    model: &ShapesModel,
+    node: &Term,
+    failures: &mut Vec<PreBindingFailure>,
+) -> Option<Rule> {
     let order = parse_order(g, node);
     let deactivated = matches!(
         g.object(node, &sh("deactivated")),
@@ -216,8 +227,17 @@ fn parse_rule(g: &GraphView, model: &ShapesModel, node: &Term) -> Option<Rule> {
     // Rule kind: a sh:construct ⇒ SPARQLRule; sh:subject/predicate/object ⇒ TripleRule.
     let kind = if let Some(Term::Literal(l)) = g.object(node, &sh("construct")) {
         let prefixes = collect_rule_prefixes(g, node);
-        let construct = format!("{prefixes}\n{}", l.value());
-        RuleKind::Sparql { construct }
+        let construct = prepare_construct(&format!("{prefixes}\n{}", l.value()))?;
+        match construct {
+            Ok(construct) => RuleKind::Sparql { construct },
+            Err(violation) => {
+                failures.push(PreBindingFailure {
+                    node: node.clone(),
+                    message: violation.message(),
+                });
+                return None;
+            }
+        }
     } else {
         let subject = parse_node_expr(g, model, &g.object(node, &sh("subject"))?)?;
         let predicate = parse_node_expr(g, model, &g.object(node, &sh("predicate"))?)?;
@@ -289,6 +309,9 @@ pub struct Inference {
     /// True iff the [`MAX_ITERATIONS`] cap was hit before a fixpoint (the inferred
     /// set may be incomplete — an ill-behaved, non-terminating rule set).
     pub capped: bool,
+    /// The SPARQL rules that did not run because their query breaks the SHACL-SPARQL
+    /// pre-binding rules. The inferred set lacks what they would add.
+    pub failures: Vec<PreBindingFailure>,
 }
 
 /// Runs the SHACL-AF rule engine: parses every `sh:rule` of `shapes`/`model` and
@@ -323,7 +346,10 @@ fn run_rules(
 ) -> Inference {
     let ruleset = RuleSet::parse(shapes, model);
     if ruleset.scheduled.is_empty() {
-        return Inference::default();
+        return Inference {
+            failures: ruleset.failures,
+            ..Inference::default()
+        };
     }
 
     // The accumulated inferred-triple set (dedup + stable order).
@@ -382,6 +408,7 @@ fn run_rules(
         triples: inferred,
         iterations,
         capped,
+        failures: ruleset.failures,
     }
 }
 
@@ -649,16 +676,12 @@ fn fire_rule(
             }
             out
         }
-        RuleKind::Sparql { construct } => {
-            // Pre-bind $this to the focus node by injecting a VALUES table, then
-            // run the CONSTRUCT through the engine (graph-form query → Vec<Triple>).
-            match build_construct_with_this(construct, focus) {
-                Some(sparql) => crate::functions::limits()
-                    .construct(augmented, &sparql)
-                    .unwrap_or_default(),
-                None => Vec::new(),
-            }
-        }
+        RuleKind::Sparql { construct } => pre_bind_construct(construct.query(), &[("this", focus)])
+            .and_then(|bound| {
+                let bound = construct.with_query(bound);
+                crate::functions::limits().construct(augmented, &bound)
+            })
+            .unwrap_or_default(),
         RuleKind::Values { predicate, values } => {
             // (focus, predicate, v) for every value-expression result v. The focus
             // node is the subject, so it must be an IRI/blank node (else skipped).
@@ -678,31 +701,6 @@ fn fire_rule(
     }
 }
 
-/// Builds the CONSTRUCT query text with `$this` pre-bound to `focus` via a
-/// `VALUES` table appended to the WHERE clause. We append `VALUES (?this) {
-/// (<focus>) }` at the end of the (single, outermost) WHERE block. This is robust
-/// for the rule case because a CONSTRUCT's WHERE is a group graph pattern and a
-/// trailing VALUES joins with it. Returns `None` if the focus node has no SPARQL
-/// ground-term form (a blank node — rare as a rule focus).
-fn build_construct_with_this(construct: &str, focus: &Term) -> Option<String> {
-    let ground = match focus {
-        Term::NamedNode(n) => format!("<{}>", n.as_str()),
-        Term::Literal(l) => l.to_string(),
-        // A blank-node focus cannot be written in VALUES; such a rule is skipped
-        // for that focus (rule focus nodes are IRIs in practice).
-        Term::BlankNode(_) => return None,
-        #[allow(unreachable_patterns)]
-        _ => return None,
-    };
-    // Find the last `}` (end of the WHERE group) and inject the VALUES before it.
-    let close = construct.rfind('}')?;
-    let mut out = String::with_capacity(construct.len() + ground.len() + 32);
-    out.push_str(&construct[..close]);
-    out.push_str(&format!(" VALUES (?this) {{ ({ground}) }} "));
-    out.push_str(&construct[close..]);
-    Some(out)
-}
-
 /// The focus nodes of shape `sid` (its target nodes) over `view`. Mirrors the
 /// validator's own target selection so rules and constraints agree on targets.
 pub(crate) fn focus_nodes(
@@ -720,8 +718,11 @@ pub(crate) fn focus_nodes(
             Target::SubjectsOf(p) => out.extend(view.subjects_of(p)),
             Target::ObjectsOf(p) => out.extend(view.objects_of(p)),
             // (sq-rnkdh) SHACL 1.2 SPARQL-valued `sh:targetNode`: the
-            // node expression SELECTs the focus nodes (no `$this` to bind).
-            Target::Sparql(idx) => out.extend(model.select_exprs[*idx].eval_target(view.graph())),
+            // node expression SELECTs the focus nodes, with the shape as `$this`.
+            Target::Sparql(idx) => {
+                let shape = &model.shapes[sid].node;
+                out.extend(model.select_exprs[*idx].eval(view.graph(), shape));
+            }
             // (sq-rnkdh) SHACL 1.2 `sh:targetWhere`: every data-graph node
             // conforming to the inline shape. Conformance is checked through the
             // full validator (`conforms_node`), mirroring `sh:condition` gating.

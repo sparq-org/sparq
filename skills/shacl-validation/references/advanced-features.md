@@ -5,7 +5,7 @@ triples** *(opt-in feature `shacl-af`)*. A shape's rules infer new triples for t
 shape's focus nodes (its targets). Three rule types: `sh:TripleRule` (`sh:subject`
 / `sh:predicate` / `sh:object` node expressions — the inferred triples are the
 cartesian product of the three evaluated sets), `sh:SPARQLRule` (an `sh:construct`
-CONSTRUCT run per focus node with `$this` pre-bound), and the `sh:values` value
+CONSTRUCT run per focus node, blank nodes included, with `$this` pre-bound), and the `sh:values` value
 rule (a property shape with a single-predicate `sh:path` and an `sh:values` node
 expression infers `(focus, predicate, v)` per evaluated `v`). Rules honour
 `sh:condition` (fire only for focus nodes conforming to every condition shape),
@@ -38,6 +38,7 @@ let shapes = Graph::load_str(r#"
 // The INFERRED triples only (data is not mutated):
 let inf = sparq_shacl::apply_rules(&data, &shapes);   // -> sparq_shacl::Inference
 //   inf.triples : Vec<oxrdf::Triple>   inf.iterations : usize   inf.capped : bool
+//   inf.failures : Vec<PreBindingFailure>   the SPARQL rules left out, see below
 // Or get a fresh graph of data ∪ inferred, ready to query/validate:
 let expanded: Graph = sparq_shacl::expand(&data, &shapes);
 
@@ -47,6 +48,12 @@ use sparq_shacl::{validate_with_domain, FactDomain};
 let asserted = validate_with_domain(&data, &shapes, FactDomain::Asserted);
 let closure = validate_with_domain(&data, &shapes, FactDomain::AssertedPlusInferred);
 ```
+
+**`$this` in `sh:construct`** follows the pre-binding rules of every SHACL-SPARQL query. It is
+bound in each part of the pattern, such as nested groups, OPTIONAL filters and sub-SELECTs. If
+the pattern is nothing but a sub-SELECT, that must project `$this` for the template to use it.
+A rule whose query has MINUS or SERVICE, or binds `$this` with VALUES or `AS`, does not run and
+is listed in `inf.failures`. `validate_with_domain` adds these to the report's diagnostics.
 
 **Node-expression algebra** (operand of `sh:subject`/`sh:predicate`/`sh:object`,
 the `sh:values` value rule, and `sh:expression`): `sh:this` (focus node); a
@@ -65,7 +72,9 @@ nest.
 the focus; any other name resolves against a caller-supplied `Scope`, sq-u5rxj) —
 plus a custom `sh:SPARQLFunction` IRI applied to a `sh:list` of arguments
 (dispatched through the SPARQL engine with the ordered `sh:parameter` variables
-pre-bound). An unregistered function IRI is dropped (lenient), inferring nothing.
+pre-bound). An unregistered function IRI is dropped (lenient), inferring nothing. Queries in node
+expressions follow the pre-binding rules too: one that binds `$this`, a scope variable or a
+parameter itself is an error of `eval_node_expression_result`.
 
 **Caller-supplied variable scope (sq-u5rxj):** `eval_node_expression_with_scope(data,
 shapes, expr, focus, &Scope)` threads a `Scope` (`FxHashMap<String, Vec<Term>>`) of
@@ -155,7 +164,7 @@ pre-binding's deep-algebra arms (`push_values_down` over Group / Slice / Distinc
 Reduced / OrderBy / Minus-left / LeftJoin-left, plus the multi-scope arms — both
 UNION branches, sibling joins, both LATERAL sides, and a projecting sub-SELECT,
 sq-mue75 / GH #4291) and the
-fail-closed runtime-error paths (an inexpressible blank-node focus, a `SERVICE`-clause
+fail-closed runtime-error paths (a `SERVICE`-clause
 runtime query error) are pinned directly by the in-`src/sparql.rs` unit module
 (`sparql::tests`, sq-qcnn.1 / sq-mue75): each arm is asserted both structurally (the
 `VALUES` table lands BELOW the modifier / inside every branch so `$this`/`$value`/

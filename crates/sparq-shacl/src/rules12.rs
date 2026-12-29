@@ -12,6 +12,7 @@ use crate::view::GraphView;
 use oxrdf::{Literal, NamedNode, NamedOrBlankNode, Term, Triple};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::Graph;
+use sparq_engine::PreparedQuery;
 use std::cmp::Ordering;
 
 use crate::rule_schedule::{clock, saturate};
@@ -361,6 +362,7 @@ pub(crate) fn execute(
         triples,
         iterations,
         capped: false,
+        failures: Vec::new(),
     })
 }
 
@@ -497,10 +499,10 @@ fn fire(
                 if let Some(f) = focus {
                     bindings.push(("this", f));
                 }
-                out.extend(
-                    crate::sparql::construct_bound(data, query, &bindings)
-                        .map_err(|e| format!("{}: {e}", rule.node))?,
-                );
+                let triples = crate::sparql::pre_bind_construct(query, &bindings)
+                    .and_then(|bound| PreparedQuery::from_query_with_versions(bound, Vec::new()))
+                    .and_then(|bound| crate::functions::limits().construct(data, &bound));
+                out.extend(triples.map_err(|e| format!("{}: {e}", rule.node))?);
             }
             Ok(out)
         }
@@ -803,8 +805,11 @@ fn expression(
     if g.object(expr, &sh("select")).is_some() || g.object(expr, &sh("sparqlExpr")).is_some() {
         let q =
             crate::sparql::expression_query(&g, expr).ok_or("Invalid SPARQL node expression")?;
-        let bindings: Vec<_> = focus.map(|f| ("this", f)).into_iter().collect();
-        return crate::sparql::expression_bindings(&q, data, &bindings);
+        if let Some(focus) = focus {
+            q.check(&["this"]).map_err(|v| v.message())?;
+            return crate::sparql::expression_bindings(&q, data, &[("this", focus)]);
+        }
+        return crate::sparql::expression_bindings(&q, data, &[]);
     }
     Err(format!("Unsupported node expression {expr}"))
 }

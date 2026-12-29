@@ -156,13 +156,13 @@ impl Limits {
     pub(crate) fn construct(
         &self,
         data: &Graph,
-        query: &str,
+        query: &PreparedQuery,
     ) -> Result<Vec<oxrdf::Triple>, String> {
         #[cfg(feature = "query-budget")]
         if let Some(active) = &self.active {
-            return active.run(|b| sparq_engine::construct_with_budget(data, query, b));
+            return active.run(|b| sparq_engine::construct_prepared_with_budget(data, query, b));
         }
-        sparq_engine::construct(data, query)
+        sparq_engine::construct_prepared(data, query)
     }
 }
 

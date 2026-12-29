@@ -205,6 +205,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-shacl:** every SHACL-SPARQL query follows the pre-binding rules, not only
+  `sh:sparql` constraints and component validators. (#3408)
+  - A query in `sh:targetNode`, `sh:values` or another node expression that has MINUS or
+    binds `$this` itself is a failure of `validate_strict`.
+  - `$this` in the query of `sh:targetNode` is the shape, as in SHACL 1.2. It was a free
+    variable, so a query that selects `?this` now has to use another name.
+  - Component validators read `$currentShape` and `$shapesGraph`. ASK validators reported
+    violations that were none, and SELECT validators missed some.
+  - `sh:SPARQLRule` binds `$this` in every part of the query and for blank focus nodes.
+    Rules that read `$this` in a nested filter or a sub-SELECT inferred too little or too
+    much. A rule that breaks the pre-binding rules is listed in the new field
+    `Inference::failures`.
+  - `validate` leaves out a rejected query or component and adds a diagnostic with
+    component `sh:failure`. It said nothing.
 - **sparq-reason (N3):** `log:notEqualTo` no longer holds between a universal variable of
   the document and a term that one of its values equals. A rule filtered by it could
   conclude a universal statement that also covered the excluded value. Such a filter is

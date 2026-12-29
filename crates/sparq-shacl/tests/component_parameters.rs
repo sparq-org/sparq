@@ -621,3 +621,66 @@ fn many_uses_of_a_shared_list_are_limited() {
         .iter()
         .any(|c| c.message.contains(message)));
 }
+
+/// A shape can reach itself through a property while it uses a component. That ends, and
+/// gives the answers of a Core constraint in place of the component.
+#[test]
+fn a_component_in_a_recursive_shape_is_checked_like_a_core_constraint() {
+    let results = |target: &str, constraint: &str| {
+        let shapes = format!(
+            r#"ex:C a sh:ConstraintComponent ; sh:parameter [ sh:path ex:not ] ;
+                 sh:validator [ a sh:SPARQLAskValidator ; sh:ask "ASK {{ FILTER ($value != $not) }}" ] .
+               ex:S a sh:NodeShape ; sh:targetNode {target} ; {constraint} ;
+                 sh:property [ sh:path ex:knows ; sh:node ex:S ] .
+               ex:a ex:knows ex:b . ex:b ex:knows ex:c . ex:c ex:knows ex:a . ex:d ex:knows ex:e ."#
+        );
+        assert_well_formed(&shapes);
+        let report = lenient(&shapes);
+        let mut found: Vec<_> = report
+            .results
+            .iter()
+            .map(|r| {
+                let node = r.focus_node.to_string();
+                let nested = r.source_component.ends_with("#NodeConstraintComponent");
+                (node, if nested { "through ex:knows" } else { "itself" })
+            })
+            .collect();
+        found.sort();
+        found
+    };
+    let iri = |name: &str| format!("<http://example.org/{name}>");
+    for (forbidden, others) in [
+        ("ex:a", "ex:b ex:c ex:d ex:e"),
+        ("ex:b", "ex:a ex:c ex:d ex:e"),
+        ("ex:c", "ex:a ex:b ex:d ex:e"),
+        ("ex:e", "ex:a ex:b ex:c ex:d"),
+    ] {
+        for target in ["ex:a", "ex:a , ex:b , ex:c , ex:d"] {
+            let found = results(target, &format!("ex:not {forbidden}"));
+            let core = results(target, &format!("sh:in ( {others} )"));
+            assert_eq!(found, core, "{forbidden} from {target}");
+            let through = (iri("a"), "through ex:knows");
+            assert_eq!(found.contains(&through), forbidden != "ex:e");
+            assert_eq!(
+                found.contains(&(iri("a"), "itself")),
+                forbidden == "ex:a",
+                "{forbidden} from {target}"
+            );
+        }
+    }
+    assert_eq!(results("ex:a", "ex:not ex:e"), []);
+    let found = results("ex:d", "ex:not ex:e");
+    assert_eq!(found, [(iri("d"), "through ex:knows")]);
+}
+
+/// The declaration of a parameter can use the component that it belongs to.
+#[test]
+fn a_declaration_can_use_its_own_component() {
+    let shapes = component(
+        r#"sh:parameter [ a sh:PropertyShape ; sh:path ex:not ; ex:not "c" ] ;"#,
+        "ASK { FILTER ($value != $not) }",
+        r#"ex:not "a""#,
+    );
+    assert_well_formed(&shapes);
+    assert_eq!(violating(&lenient(&shapes)), [r#""a""#]);
+}

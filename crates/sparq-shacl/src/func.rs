@@ -678,6 +678,7 @@ impl Func {
                 )?)]
             }
             Op::Select(query) => {
+                let mut names = vec!["this".to_string()];
                 let mut owned = vec![("this".to_string(), focus.clone())];
                 for (name, values) in &scope.variables {
                     if name == "this" || oxrdf::Variable::new(name).is_err() {
@@ -686,6 +687,7 @@ impl Func {
                     if values.len() > 1 {
                         return Err("Scope variable has multiple nodes".into());
                     }
+                    names.push(name.clone());
                     if let Some(value) = values.first() {
                         owned.push((name.clone(), value.clone()));
                     }
@@ -698,8 +700,11 @@ impl Func {
                     if oxrdf::Variable::new(&name).is_err() {
                         return Err("Invalid argument variable".into());
                     }
+                    names.push(name.clone());
                     owned.push((name, value.term().clone()));
                 }
+                let names: Vec<_> = names.iter().map(String::as_str).collect();
+                query.check(&names).map_err(|v| v.message())?;
                 let bindings: Vec<_> = owned
                     .iter()
                     .map(|(name, value)| (name.as_str(), value))
@@ -743,6 +748,10 @@ impl Func {
                 params,
                 args,
             } => {
+                let query = crate::sparql::PreparedSelectExpr::build_select("", select)
+                    .ok_or("Invalid function SELECT")?;
+                let names: Vec<_> = params.iter().map(String::as_str).collect();
+                query.check(&names).map_err(|v| v.message())?;
                 let mut owned = Vec::new();
                 for (param, arg) in params.iter().zip(args) {
                     let value = eval(arg)?;
@@ -755,8 +764,6 @@ impl Func {
                         return Ok(Vec::new());
                     }
                 }
-                let query = crate::sparql::PreparedSelectExpr::build_select("", select)
-                    .ok_or("Invalid function SELECT")?;
                 let bindings: Vec<_> = owned.iter().map(|(n, v)| (*n, v)).collect();
                 crate::sparql::function_bindings(&query, graph, &bindings)?
             }

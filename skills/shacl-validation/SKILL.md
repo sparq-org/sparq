@@ -137,7 +137,8 @@ pub fn is_well_formed_literal(literal: &Literal) -> bool;
 // STRICT validation (sq-0mjfd): returns Err(ShaclFailure) for what a conformant
 // processor REJECTS (the W3C `sht:Failure` outcome) — an unsound SHACL-SPARQL
 // pre-binding (MINUS / SERVICE / VALUES mentioning a pre-bound name / AS
-// re-binding one), and (sq-11a) an ILL-FORMED shapes-graph construct: an unparsable
+// re-binding one) in an sh:sparql constraint, a component validator or the sh:select /
+// sh:sparqlExpr of sh:targetNode and sh:values, and (sq-11a) an ILL-FORMED shapes-graph construct: an unparsable
 // sh:path (or >1 sh:path values), a non-integer count/length (a NEGATIVE integer is
 // well-formed and stays a silent skip), a literal sh:datatype/sh:class/sh:nodeKind/
 // sh:pattern or a non-IRI list member, a malformed SHACL list (sh:in/and/or/xone/
@@ -419,8 +420,11 @@ a diagnostic and omits that row. `?value`→`sh:value` (defaults to the focus no
 when unprojected), `?path`→`sh:resultPath`, `?message`→`sh:resultMessage`; `{?var}` /
 `{$var}` templating in messages. A bound `?message` takes priority over constraint
 or validator messages, then component messages, then shape messages. Language tags
-are retained. `$currentShape` and `$shapesGraph` are pre-bound for `sh:sparql`;
-the latter identifies a queryable named graph containing the supplied shapes.
+are retained. `$currentShape` and `$shapesGraph` are pre-bound for `sh:sparql` and for the
+validators of custom components, unless the component has a parameter of that name;
+the latter identifies a queryable named graph containing the supplied shapes. A query that
+breaks the pre-binding rules never runs: `validate_strict` returns `Err`, and `validate`
+leaves the constraint or component out and adds a diagnostic with component `sh:failure`.
 Prefix declarations follow `owl:imports` and inverse `owl:versionIRI`; absent
 `sh:prefixes`, declarations on ontology/data/shapes/rules graph owners are used.
 For example:
@@ -535,7 +539,8 @@ Beyond `sh:targetNode`/`Class`/`SubjectsOf`/`ObjectsOf` + implicit class targets
 - **`sh:ShapeClass`** — a class that is ALSO a node shape; its instances (via the
   subclass closure) are implicit-class-targeted, no `rdfs:Class`+`sh:NodeShape` pair.
 - **SPARQL-valued targets / value nodes** — `sh:targetNode [ sh:select "…" ]` computes
-  focus nodes from the first result variable; on a property shape `sh:values [ sh:select
+  focus nodes from the first result variable, with `$this` = the shape itself (so a query
+  that selects `?this` gives only the shape; use another name). On a property shape `sh:values [ sh:select
   "…" ]` / `[ sh:sparqlExpr "EXPR" ]` COMPUTES the value nodes (with `$this` = focus
   node) in addition to the nodes reached by `sh:path`. Constant IRI/literal
   `sh:values` also supplement the path. `sh:defaultValue` (constant or SPARQL

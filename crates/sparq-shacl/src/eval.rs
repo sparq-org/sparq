@@ -857,7 +857,9 @@ impl<'a> Validator<'a> {
                     continue;
                 }
                 Target::Sparql(idx) => {
-                    out.extend(self.target_sparql_nodes(*idx));
+                    let expression = &self.shapes.select_exprs[*idx];
+                    let shape = &self.shapes.shapes[sid].node;
+                    out.extend(expression.eval(self.data.graph(), shape));
                     continue;
                 }
             };
@@ -888,15 +890,6 @@ impl<'a> Validator<'a> {
             .into_iter()
             .filter(|n| self.conforms(n, inner) == Conformance::Conforms)
             .collect()
-    }
-
-    /// (sq-rnkdh) The output nodes of a SPARQL-valued target node
-    /// expression (`sh:targetNode [ sh:select … ]`): the node expression is run
-    /// with no specific `$this` (there is no focus node yet — a target query
-    /// SELECTs the focus nodes), so `$this` is left unbound and the bindings of the
-    /// first result variable are the focus nodes.
-    fn target_sparql_nodes(&self, idx: usize) -> Vec<Term> {
-        self.shapes.select_exprs[idx].eval_target(self.data.graph())
     }
 
     /// (sq-rnkdh) SHACL 1.2 `sh:shape` data-graph targets: for every
@@ -3226,6 +3219,10 @@ impl<'a> Validator<'a> {
         let shape_messages = shape.messages.clone();
         let shape_node = shape.node.clone();
         let data = self.data.graph();
+        let variables = validator.shape_variables;
+        let graph_name = variables.graph_name();
+        // `$currentShape` and `$shapesGraph`, where the validator reads them.
+        let shape_bindings = variables.bindings(Some(&shape.node), graph_name.as_ref());
 
         match &validator.prepared {
             PreparedValidator::Ask(query) => {
@@ -3233,10 +3230,8 @@ impl<'a> Validator<'a> {
                 // violation reported on that value (SHACL §6.3).
                 for v in values {
                     let mut bindings: Vec<(&str, &Term)> = vec![("this", focus), ("value", v)];
-                    for (name, term) in param_bindings.clone() {
-                        bindings.push((name, term));
-                    }
-                    if crate::sparql::ask_violates(query, data, &bindings) {
+                    bindings.extend(param_bindings.clone().chain(shape_bindings.clone()));
+                    if crate::sparql::ask_violates(query, data, &bindings, variables.shapes_graph) {
                         let result_messages =
                             crate::sparql::substitute_message_bindings(&messages, &bindings);
                         let default_message = format!(
@@ -3266,14 +3261,13 @@ impl<'a> Validator<'a> {
             PreparedValidator::Select(query) => {
                 // One SELECT per focus node; each solution is a violation.
                 let mut bindings: Vec<(&str, &Term)> = vec![("this", focus)];
-                for (name, term) in param_bindings {
-                    bindings.push((name, term));
-                }
+                bindings.extend(param_bindings.chain(shape_bindings));
                 crate::sparql::select_validate(
                     query,
                     data,
                     focus,
                     &bindings,
+                    variables.shapes_graph,
                     &messages,
                     |fields| ValidationResult {
                         focus_node: focus.clone(),

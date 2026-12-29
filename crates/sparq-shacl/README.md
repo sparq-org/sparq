@@ -65,7 +65,7 @@ Run `cargo run -p sparq-shacl --example validate -- data.ttl shapes.ttl [--turtl
   lenient diagnostics. Only conforming candidates qualify for `sh:targetWhere`.
   A conforming `sh:someValue` candidate resolves the check even if another failed.
 - **SHACL-SPARQL and custom components** — `sh:sparql` (§5.2) reports `sh:sourceConstraint`.
-  Pre-binding `$this` and `$value` reaches UNION branches, sibling joins and projecting sub-SELECTs.
+  Pre-bound variables reach every part of a query, also in validators, targets and SPARQL rules.
   The W3C `sparql/*` suites cover `sh:ConstraintComponent`, `sh:parameter` and `sh:validator` (§6),
   including syntax and constraints on parameter values.
 - **SHACL 1.2 node expressions** — with or without `shacl-af`, `eval_node_expression_result`
@@ -111,7 +111,7 @@ Run `cargo run -p sparq-shacl --example validate -- data.ttl shapes.ttl [--turtl
 rule failures. `validate` reports diagnostics. Neither fully validates SHACL itself. Admission follows
 SHACL 1.2 by default. `validate_strict_shacl10` uses Appendix A, counts nested results at any severity
 and ignores shape-owned `sh:condition`. SHACL 1.2 rule entailment uses `rules12` with `shacl-af`.
-Constraints can query `$shapesGraph` and SPARQL rules can query the asserted `<urn:graph:base>`.
+Constraints and validators can query `$shapesGraph` and SPARQL rules can query the asserted `<urn:graph:base>`.
 Nested shapes report once per parent route. Re-entrant recursion conforms. Paths and node expressions
 nest up to 64 levels (`path::MAX_DEPTH`).
 

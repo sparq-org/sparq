@@ -212,11 +212,12 @@ fn validate_asserted_with_model(
         source_component: model::sh("failure"),
         message: "A SPARQL solution declared a SHACL processing failure".into(),
     }));
-    // (sq-c1v3e) Surface the parse-time ill-formed-construct records
-    // ([`ShapesModel::ill_formed`]) on the LENIENT path too, as report
+    // (sq-c1v3e) Surface the parse-time records of rejected queries and ill-formed
+    // constructs ([`ShapesModel::ill_formed`]) on the LENIENT path too, as report
     // diagnostics — visibility without failing: each construct is still skipped
     // and `conforms` is unaffected (diagnostics never contribute results). The
     // strict channel keeps turning the same records into `Err(ShaclFailure)`.
+    diagnostics.extend(pre_binding_diagnostics(model.pre_binding_failures()));
     diagnostics.extend(model.ill_formed().iter().map(|i| ShapeDiagnostic {
         source_shape: i.node.clone(),
         source_component: i.predicate.clone(),
@@ -228,6 +229,16 @@ fn validate_asserted_with_model(
         severity,
         model.conformance_disallows(),
     )
+}
+
+fn pre_binding_diagnostics(
+    failures: &[PreBindingFailure],
+) -> impl Iterator<Item = ShapeDiagnostic> + '_ {
+    failures.iter().map(|failure| ShapeDiagnostic {
+        source_shape: failure.node.clone(),
+        source_component: model::sh("failure"),
+        message: failure.message.clone(),
+    })
 }
 
 /// (sq-lsp7k.2.1) Validates over the selected [`FactDomain`].
@@ -258,7 +269,11 @@ pub fn validate_with_domain_and_model(
         FactDomain::AssertedPlusInferred => {
             let inference = rules::apply_rules_with_model(data, shapes, model);
             let expanded = rules::expand_graph(data, &inference.triples);
-            validate_with_model(&expanded, model)
+            let mut report = validate_with_model(&expanded, model);
+            report
+                .diagnostics
+                .extend(pre_binding_diagnostics(&inference.failures));
+            report
         }
     }
 }
