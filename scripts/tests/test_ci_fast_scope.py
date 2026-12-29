@@ -189,6 +189,7 @@ class Plan(unittest.TestCase):
             "crates/sparq-wac-oracle/src/lib.rs", "crates/sparq-secprop-vocab/src/lib.rs",
             "crates/sparq-lws-core/src/auth.rs", "crates/sparq-lws-core/src/store/blob.rs",
             "crates/sparq-lws-core/src/lws/mod.rs",
+            "crates/sparq-policy-wasm/src/lib.rs",
             "crates/sparq-solid/src/loader.rs", "crates/sparq-solid/rules/acp-a.n3",
             "crates/sparq-server/src/http.rs",
             "crates/sparq-zk/src/lib.rs", "crates/sparq-zk-compose/src/lib.rs",

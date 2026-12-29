@@ -147,6 +147,7 @@ _FULL_TIER: list[tuple[str, str]] = [
     ("crates/sparq-lws-*/**", "the Linked Web Storage estate: authn, blob storage, keys"),
     ("crates/sparq-e2ee-ng/**", "the opt-in end-to-end-encryption profile's primitives"),
     ("crates/sparq-policy/**", "the policy engine"),
+    ("crates/sparq-policy-wasm/**", "the policy engine as a browser module"),
     ("crates/sparq-trust/**", "the trust graph that admits principals"),
     ("crates/sparq-wac-oracle/**", "the Web Access Control decision oracle"),
     ("crates/sparq-secprop-vocab/**",
