@@ -485,6 +485,27 @@ class Cancelled(AlertCase):
         self.assertIn("passes again", self.body)
         self.assertEqual(len(self.github.issues), 1)
 
+    def test_catch_up_tracks_attempts_even_when_the_run_url_is_already_in_the_issue(self):
+        self.finished(29, "failure", 45)
+        self.github.jobs[29] = [job("mac", "cancelled", "The job was not acquired by Runner")]
+        self.catch_up()
+        self.assertIn("No runner accepted mac", self.body)
+        self.github.runs[29]["run_attempt"] = 2
+        self.github.jobs[29] = [job("mac", "failure", "the test failed")]
+        self.catch_up()
+        self.assertIn("the test failed", self.body)
+        self.assertNotIn("No runner accepted", self.body)
+        self.assertIn("https://x.test/29/attempts/2", self.body)
+        self.assertEqual(self.catch_up(), "")
+        self.github.runs[29].update(run_attempt=3, conclusion="success",
+                                    updated_at=(NOW - timedelta(hours=3)).isoformat())
+        self.github.jobs[29] = [job("mac", "success")]
+        self.catch_up()
+        self.assertIn("passes again", self.body)
+        self.assertIn("https://x.test/29/attempts/3", self.body)
+        self.assertEqual(self.catch_up(), "")
+        self.assertEqual(len(self.github.issues), 1)
+
     def test_the_catch_up_judges_a_suite_by_its_newest_verdict(self):
         out = self.catch_up((28, "failure", 100), (29, "success", 45), (30, "cancelled", 40))
         self.assertEqual(out.count("ci-main.yml:"), 2, out)  # not the older failure
