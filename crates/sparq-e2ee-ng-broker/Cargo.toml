@@ -1,0 +1,34 @@
+[package]
+name = "sparq-e2ee-ng-broker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Opt-in opaque broker for the sparq E2EE-NG profile: stores and routes encrypted blocks by topic, without the query engine, the CRDT or any read secret. RESEARCH-GRADE, NOT externally audited — production use gated by sq-qhy4."
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+publish = false
+
+[package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+# The only workspace dependency, without its optional features: the broker must not
+# link the query engine, the store or the CRDT (design §7). tests/boundary.rs checks
+# the resolved graph.
+sparq-e2ee-ng = { path = "../sparq-e2ee-ng", default-features = false }
+# Record checksums in the journal.
+sha2 = "0.10"
+# One process per journal.
+fs4 = { workspace = true }
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"
+
+[[bin]]
+name = "sparq-e2ee-ng-brokerd"
+path = "src/main.rs"

@@ -17,12 +17,12 @@ and [`CONTRIBUTING.md`](CONTRIBUTING.md) (the contributor-facing gate).
 on `main` ([`docs/branch-protection.md`](docs/branch-protection.md)): `clippy -D warnings`,
 nextest + doctests on the core crates, and the W3C SPARQL conformance ratchet. The heavy
 suites — the full workspace build + tests, every conformance / coverage / unsafe-count
-ratchet, the opt-in feature matrix, fuzzing and formal verification — run **nightly and on
-demand** against `main`; supply-chain also runs on every push to `main`. (**CodeQL is
+ratchet, the opt-in feature matrix, fuzzing and formal verification — run **on `main`, once a
+day at most, and on demand**; supply-chain also runs after merges to `main`. (**CodeQL is
 disabled** since 2026-07-18; see §11.) So:
 
 1. Open any merged PR and look at its **checks list** — green `ci-fast` means the fast core
-   gate passed. For everything else, look at the latest **nightly runs on `main`** in the
+   gate passed. For everything else, look at the latest **runs on `main`** in the
    Actions tab (`ci.yml`, `feature-matrix.yml`, `fuzz.yml`, `formal-verification.yml`,
    `supply-chain.yml`). Definition: [`.github/workflows/ci-fast.yml`](.github/workflows/ci-fast.yml).
 2. For the *"does it implement the specs?"* question, open the **conformance scoreboard**: the
@@ -33,8 +33,8 @@ disabled** since 2026-07-18; see §11.) So:
    `cargo clippy --workspace --exclude sparq-py --all-targets -- -D warnings`.
 
 Two honest qualifiers, up front: some heavyweight lanes (Kani proofs, Miri, ASan, long fuzz,
-the ZK toolchain suite, mutation testing) run **nightly, not per-PR**, so a green `gate` shows
-they were green on their *last scheduled run*, not on this exact commit; and the
+the ZK toolchain suite, mutation testing) run **after merges, not per-PR**, so a green `gate` shows
+they were green on their *last run on `main`*, not on this exact commit; and the
 `sparq-zk*` / `sparq-mpc` crates are **research scaffolds with no security guarantee yet** —
 see [What green does *not* mean](#what-green-does-not-mean).
 
@@ -43,11 +43,11 @@ see [What green does *not* mean](#what-green-does-not-mean).
 | Layer | Question it answers | Blocks a PR? |
 |---|---|---|
 | [W3C conformance ratchets](#1-w3c-conformance-ratchets) | Does it implement the specs? | yes |
-| [Independent oracles](#2-independent-oracles--differential-testing) | Would an independent implementation agree? | partly (nightly lanes) |
+| [Independent oracles](#2-independent-oracles--differential-testing) | Would an independent implementation agree? | partly (daily lanes) |
 | [Metamorphic self-checks](#3-metamorphic-self-checks-tlp--norec) | Is the engine internally consistent? | yes (self-tests) |
 | [Fuzzing](#4-fuzzing) | Does hostile input crash it? | yes (smoke tier) |
 | [Memory safety](#5-memory-safety-the-unsafe-register-miri-asan) | Is the `unsafe` surface bounded + justified? | yes (count ratchet) |
-| [Bounded proofs (Kani)](#6-bounded-mechanized-proofs-kani) | Is any input in a bounded domain missed? | no (nightly, informational) |
+| [Bounded proofs (Kani)](#6-bounded-mechanized-proofs-kani) | Is any input in a bounded domain missed? | no (daily, informational) |
 | [Test-quality ratchets](#7-test-quality-ratchets-coverage-floors--mutation-ceilings) | Do the tests actually assert? | coverage yes / mutation advisory |
 | [Both-feature-state builds](#8-both-feature-state-builds) | Does every opt-in feature build, on and off? | yes |
 | [End-to-end personas](#9-end-to-end-product-journeys-playwright-personas) | Does the product work for a user? | yes |
@@ -89,7 +89,7 @@ its invariant is *"an abstention is never counted as a pass"* — a floor cannot
 ## 2. Independent oracles + differential testing
 
 Where an independent implementation exists, sparq is checked **against it**, not against
-itself. (a) *SHACL*: a nightly differential fuzzer
+itself. (a) *SHACL*: a daily differential fuzzer
 ([`shacl-diff-fuzz.yml`](.github/workflows/shacl-diff-fuzz.yml), harness
 [`crates/sparq-shacl/tests/diff_fuzz.rs`](crates/sparq-shacl/tests/diff_fuzz.rs)) generates
 random shapes + data and validates through sparq **and** independent reference engines
@@ -109,7 +109,7 @@ unicode-aware corpus covering precisely the edges qt3 lacks (non-exact `op:numer
 `fn:substring` with `start < 1`, mixed int/float comparisons outside the i8 range, NUL-padded and
 multibyte strings, pre-1970 `xs:dateTime`) — the cases beads `sq-3x7dl.4`–`.7` fixed.
 
-- **See it run:** [`shacl-diff-fuzz.yml`](.github/workflows/shacl-diff-fuzz.yml) (nightly);
+- **See it run:** [`shacl-diff-fuzz.yml`](.github/workflows/shacl-diff-fuzz.yml) (daily, after a change);
   [`xpath-differential.yml`](.github/workflows/xpath-differential.yml) (the M1 oracle, plus a
   fault-injection self-test that fails the lane if a deliberately corrupted expected value still
   passes `nargo test`); the `nargo` unit-test lane now lives in the
@@ -121,7 +121,7 @@ multibyte strings, pre-1970 `xs:dateTime`) — the cases beads `sq-3x7dl.4`–`.
   repo's `KNOWN_FAILING` skip-list mechanism (the single source post-split — the former sparq
   `zk-toolchain.yml` array is retired) exists for beaded latent failures and is **currently
   empty** — no real package is being skipped.
-- **Limits:** the sparq lane is nightly (see qualifier above); oracle scope is bounded by what
+- **Limits:** the sparq lane is daily (see qualifier above); oracle scope is bounded by what
   the reference engines implement. The M1 xpath oracle is **verification, not proof**: its TCB is
   the (itself unaudited) sparq Rust XSD evaluator, the sampled corpus, and the trusted
   Noir→ACIR→Barretenberg lowering — `nargo test` exercises witness generation only. The
@@ -162,7 +162,7 @@ the **mmap on-disk store loader** (`graph_open`), which is exactly the surface M
 reach (§5).
 
 - **See it run:** [`fuzz.yml`](.github/workflows/fuzz.yml) — a short smoke budget per target
-  **gates every PR**; longer budgets run on push and nightly. Locally:
+  **gates every PR**; longer budgets run on `main`, daily after a change. Locally:
   `cargo +nightly fuzz run <target>` from `fuzz/`.
 - **Green means:** no crash/leak/timeout in the budget; on failure CI uploads the reproducer.
 - **Limits:** fuzzing is execution-based — it proves the inputs actually reached, in a bounded
@@ -185,7 +185,7 @@ corruption oracle, the `graph_open` fuzz target, and an **AddressSanitizer** lan
 
 - **See it run:** the `unsafe-register (count ratchet)` job in
   [`ci.yml`](.github/workflows/ci.yml) (gating, every PR); [`miri.yml`](.github/workflows/miri.yml)
-  and [`asan.yml`](.github/workflows/asan.yml) (nightly). Locally:
+  and [`asan.yml`](.github/workflows/asan.yml) (daily, after a change). Locally:
   `python3 scripts/unsafe-gate.py --check`.
 - **Green means:** no crate's unsafe count rose above its snapshot; no UB detected on the
   Miri-reachable surface; ASan-clean on the mmap surface.
@@ -207,13 +207,13 @@ target the mmap-*free* seam that the real mmap path delegates to. The proofs lea
 out error formatting and replace the standard library's UTF-8 check and the two vector-file
 header-block parsers with stubs that return any verdict; each of those parsers has its own proof.
 
-- **See it run:** [`kani.yml`](.github/workflows/kani.yml), nightly + on demand. Locally:
+- **See it run:** [`kani.yml`](.github/workflows/kani.yml), daily after a change + on demand. Locally:
   `cargo kani -p <crate> <features> --harness <name>`, with each suite's `features` from
   [`ci/formal-verification.toml`](ci/formal-verification.toml).
 - **Green means:** every harness verified exhaustively **within its bound** — the "no input in
   the bounded domain was missed" guarantee a fuzz corpus cannot give.
 - **Limits (important):** these are **bounded** proofs over small buffers, informational
-  (nightly, not a PR gate), and Kani cannot model mmap/file-I/O/FFI. Kani complements,
+  (daily, not a PR gate), and Kani cannot model mmap/file-I/O/FFI. Kani complements,
   never replaces, the fuzz/oracle/ASan coverage.
 
 ## 7. Test-quality ratchets: coverage floors + mutation ceilings
@@ -224,13 +224,13 @@ line coverage must stay at or above its committed floor
 no-compile monotonicity check plus a per-crate test-*presence* check
 ([`scripts/coverage-gate.py`](scripts/coverage-gate.py),
 [`scripts/coverage-presence.py`](scripts/coverage-presence.py)) run alongside the measured
-shards. **Mutation ceilings**: nightly `cargo-mutants` runs enforce a per-crate
+shards. **Mutation ceilings**: `cargo-mutants` runs, at most every four weeks, enforce a per-crate
 *surviving-mutant ceiling* that only ever falls ([`scripts/mutants-gate.py`](scripts/mutants-gate.py)
 against [`bench/mutants-baseline.json`](bench/mutants-baseline.json)) — catching tests that
 execute a line but never assert on it.
 
 - **See it run:** the coverage jobs in [`ci.yml`](.github/workflows/ci.yml) (gating); the
-  mutation job runs nightly. Locally: `bash scripts/coverage.sh` then
+  mutation job runs once in four weeks at most (`mutants.yml`). Locally: `bash scripts/coverage.sh` then
   `python3 scripts/coverage-gate.py --check-robust`.
 - **Green means:** no crate below floor, no floor lowered vs `main`, presence counts met; no
   crate above its mutant ceiling.
@@ -359,10 +359,10 @@ and the public **OpenSSF Scorecard** ([`scorecard.yml`](.github/workflows/scorec
   The authoritative wording is [`SECURITY.md`](SECURITY.md); §10's gate keeps every doc
   consistent with it.
 - **Kani proofs are bounded** (§6): exhaustive only up to a small input bound, on the
-  mmap-free seam, in an informational nightly lane.
-- **Nightly ≠ per-commit:** Kani, Miri, ASan, long-budget fuzz, the ZK toolchain suite,
-  SHACL differential fuzz and mutation testing run on schedule; a PR's green `gate` reflects
-  their last scheduled run.
+  mmap-free seam, in an informational daily lane.
+- **Daily ≠ per-commit:** Kani, Miri, ASan, long-budget fuzz, the ZK toolchain suite,
+  SHACL differential fuzz and mutation testing run on `main` after merges; a PR's green `gate` reflects
+  their last run on `main`.
 - **Conformance floors are floors:** the documented-divergence and not-yet-run lists in the
   reports are part of the claim — read them, they are deliberately not hidden.
 - **This is an experimental, pre-1.0 engine** ([`README.md`](README.md)): the assurance estate

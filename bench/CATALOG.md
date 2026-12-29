@@ -322,7 +322,7 @@ Notes on a few that need care:
   until dict-spill merges to public main** — see
   [`bench/wikidata-8b/RUNBOOK.md`](./wikidata-8b/RUNBOOK.md) §0 (hard launch gate)
   and `STATUS.md`. Do not launch without the budget + gate checks.
-- **CI tracking**: `bench.yml` runs `ci-bench` on every push to main (free
+- **CI tracking**: `bench.yml` runs `ci-bench` after merges to main (free
   runners, trend + large-regression alert, no hard-fail); `bench-ec2.yml` runs
   the heavier version on spot. **`bench-ec2.yml` is MANUAL DISPATCH ONLY** — its
   crons were retired in [#3784](https://github.com/sparq-org/sparq/issues/3784)

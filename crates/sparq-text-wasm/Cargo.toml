@@ -30,6 +30,7 @@ crate-type = ["cdylib", "rlib"]
 sparq-core = { path = "../sparq-core", default-features = false }
 sparq-engine = { path = "../sparq-engine", default-features = false }
 sparq-text = { path = "../sparq-text", default-features = false, features = ["engine"] }
+oxrdf.workspace = true
 wasm-bindgen = "0.2"
 
 # oxrdf (pulled transitively) uses `rand`/getrandom (blank-node ids). On wasm there is no

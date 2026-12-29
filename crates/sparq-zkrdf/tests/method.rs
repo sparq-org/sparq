@@ -1646,6 +1646,141 @@ fn overlapping_issuers_can_both_be_required_for_different_rows() {
     }
 }
 
+// Bound the recursion on flat lists below the limit of the parser.
+#[test]
+fn a_long_list_of_parts_or_operators_is_refused_before_it_overflows() {
+    let parts = [
+        ("BIND(1 AS ?k#) ", ""),
+        ("VALUES ?k# { 1 } ", ""),
+        ("OPTIONAL { ?s <urn:p#> ?k# } ", ""),
+    ];
+    // The parser balances a long list of conditions.
+    let conditions = "FILTER(?n > #) ";
+    let repeat = |part: &str, count: usize| -> String {
+        (0..count)
+            .map(|i| part.replace('#', &i.to_string()))
+            .collect()
+    };
+    for profile in [
+        Profile::Matches,
+        Profile::TypedMatches,
+        Profile::CompactMatches,
+    ] {
+        let admit = |query: &str| profile.declaration().admit(query);
+        for (before, after) in parts {
+            let query = |count| {
+                let (before, after) = (repeat(before, count), repeat(after, count));
+                format!("SELECT ?n {{ {before} ?s <urn:p> ?n {after} }}")
+            };
+            assert_eq!(admit(&query(100)), Ok(()), "{before}{after}");
+            assert_eq!(admit(&query(200)), Err(Error::Capacity), "{before}{after}");
+            assert!(admit(&query(1000)).is_err(), "{before}{after}");
+        }
+        // Each arm has the scope number of a tree that groups to the left.
+        let union = |arms: usize| vec!["{ ?s <urn:p> ?n }"; arms].join(" UNION ");
+        let select = |body: String| format!("SELECT ?n {{ {body} }}");
+        assert_eq!(admit(&select(union(64))), Ok(()));
+        for arms in [65, 200, 1000] {
+            assert_eq!(admit(&select(union(arms))), Err(Error::Capacity));
+        }
+        let groups = |count: usize| vec![format!("{{ {} }}", union(33)); count].join(" ");
+        assert_eq!(admit(&select(groups(4))), Ok(()));
+        assert_eq!(admit(&select(groups(5))), Err(Error::Capacity));
+    }
+    let filters = |count| {
+        format!(
+            "SELECT ?n {{ ?s <urn:p> ?n {} }}",
+            repeat(conditions, count)
+        )
+    };
+    for count in [100, 200, 1000] {
+        assert_eq!(
+            Profile::Matches.declaration().admit(&filters(count)),
+            Ok(())
+        );
+    }
+    let sum = |count| {
+        let sum = "1 + ".repeat(count);
+        format!("SELECT ?n {{ ?s <urn:p> ?n FILTER({sum} ?n > 2) }}")
+    };
+    let admit = |query: &str| Profile::CompactMatches.declaration().admit(query);
+    assert_eq!(admit(&sum(100)), Ok(()));
+    assert_eq!(admit(&sum(200)), Err(Error::Capacity));
+    assert!(admit(&sum(1000)).is_err());
+    // Proving and verifying recurse over the same algebra.
+    let key = SecretKey::generate();
+    let fact = "<urn:a> <urn:p> \"200\"^^<http://www.w3.org/2001/XMLSchema#integer> .";
+    for (before, after) in [(parts[0].0, ""), (parts[1].0, ""), ("", conditions)] {
+        let (before, after) = (repeat(before, 100), repeat(after, 100));
+        let query = format!("SELECT ?n {{ {before} ?s <urn:p> ?n {after} }}");
+        checked_select(&request(&query, &[&key]), &[(&key, document(0, fact))]);
+    }
+}
+
+#[test]
+fn a_blank_node_label_stays_within_one_basic_graph_pattern() {
+    for profile in [
+        Profile::Matches,
+        Profile::TypedMatches,
+        Profile::CompactMatches,
+    ] {
+        for split in ["BIND(1 AS ?k)", "VALUES ?k { 1 }", "BIND(STR(?r) AS ?k)"] {
+            let body = format!("{{ _:p <urn:role> ?r . {split} _:p <urn:clearance> ?c }}");
+            for head in ["SELECT ?r ?c", "CONSTRUCT { ?r <urn:has> ?c }"] {
+                let query = format!("{head} {body}");
+                assert_eq!(
+                    profile.declaration().admit(&query),
+                    Err(Error::UnsupportedQuery),
+                    "{query}"
+                );
+            }
+        }
+        for query in [
+            "SELECT ?r ?c { _:p <urn:role> ?r . FILTER(?r >= 1) _:p <urn:clearance> ?c }",
+            "SELECT ?r ?c { _:p <urn:role> ?r . BIND(1 AS ?k) _:q <urn:clearance> ?c }",
+            "SELECT ?r ?c { [] <urn:role> ?r . BIND(1 AS ?k) [] <urn:clearance> ?c }",
+            "CONSTRUCT { _:p <urn:has> ?c } { _:p <urn:role> ?r ; <urn:clearance> ?c }",
+        ] {
+            assert_eq!(profile.declaration().admit(query), Ok(()), "{query}");
+        }
+    }
+    let query = "SELECT * { _:p <urn:role> ?r . BIND(STR(?r) AS ?k) _:q <urn:clearance> ?c }";
+    let admit = |query: &str| Profile::CompactMatches.declaration().admit(query);
+    assert_eq!(admit(query), Ok(()));
+    assert_eq!(
+        admit(&query.replace("_:q", "_:p")),
+        Err(Error::UnsupportedQuery)
+    );
+    // A FILTER does not end the pattern, whatever precedes it.
+    let key = SecretKey::generate();
+    let facts = "<urn:a> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .
+        <urn:b> <urn:q> <urn:B> .
+        <urn:b> <urn:r> <urn:R> .
+        <urn:c> <urn:p> \"3\"^^<http://www.w3.org/2001/XMLSchema#integer> .
+        <urn:c> <urn:q> <urn:C> .
+        <urn:c> <urn:r> <urn:R> .";
+    let triples = "_:p <urn:p> ?n FILTER(?n > 1) ?s <urn:r> ?r FILTER(?n < 9) _:p <urn:q> ?c";
+    for start in [
+        "",
+        "BIND(1 AS ?k)",
+        "VALUES ?k { 1 }",
+        "{ ?t <urn:r> <urn:R> } UNION { ?t <urn:r> <urn:S> }",
+        "?t <urn:r> <urn:R> OPTIONAL { ?t <urn:q> ?u }",
+    ] {
+        let query = format!("SELECT DISTINCT ?n ?c {{ {start} {triples} }}");
+        let p = checked_select(&request(&query, &[&key]), &[(&key, document(0, facts))]);
+        let Answer::Select { rows, .. } = p.result else {
+            unreachable!()
+        };
+        assert_eq!(rows.len(), 1, "{query}");
+        assert_eq!(
+            rows[0][1],
+            NamedNode::new("urn:C").unwrap().into(),
+            "{query}"
+        );
+    }
+}
+
 #[test]
 fn filters_require_a_local_binding_in_every_active_branch() {
     let key = SecretKey::generate();
@@ -2122,7 +2257,7 @@ fn alternate_witnesses_in_one_credential_can_meet_the_byte_limit() {
                 assert_eq!(p.result, Answer::Ask(true));
                 p
             }
-            Profile::Matches | Profile::TypedMatches => {
+            Profile::Matches | Profile::TypedMatches | Profile::CompactMatches => {
                 checked_select(&req, &[(&key, both.clone())])
             }
         };

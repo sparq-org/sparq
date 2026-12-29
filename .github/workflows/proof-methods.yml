@@ -8,24 +8,6 @@ on:
   pull_request:
     paths:
       - "proof-methods/**"
-  push:
-    branches: [main]
-    paths:
-      # The MPC input proof compares its rows with the engine's.
-      - "crates/sparq-core/**"
-      - "crates/sparq-engine/**"
-      - "crates/sparq-substrate/**"
-      - "proof-methods/**"
-      - "crates/sparq-zk-query/**"
-      - "crates/sparq-zkrdf/**"
-      - "zk/sparql-evaluator/model/**"
-      - "zk/sparql-evaluator/mpc-input/**"
-      - "crates/sparq-mpc/**"
-      - "crates/sparq-canon/**"
-      - "vendor/spargebra/**"
-      - "vendor/spargebra-shim/**"
-      - ".github/actions/wasm-bindgen/**"
-      - ".github/workflows/proof-methods.yml"
 
 permissions:
   contents: read
@@ -43,7 +25,7 @@ jobs:
     name: proof-methods tests
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-5' || format('{0}-test', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-5' || format('{0}-test', github.run_id) }}
       queue: max
     timeout-minutes: 45
     steps:
@@ -69,6 +51,11 @@ jobs:
       - name: Tests
         run: cargo test --locked --release --manifest-path proof-methods/Cargo.toml --all-features
 
+      - name: Test answer encoding with insertion-ordered JSON
+        run: |
+          cargo test --locked --release --manifest-path proof-methods/Cargo.toml \
+            -p sparq-zk-answers --features sparq-zk-query/ordered-json --lib
+
       - name: Clippy
         run: cargo clippy --locked --release --manifest-path proof-methods/Cargo.toml --all-features --all-targets -- -D warnings
 
@@ -91,6 +78,11 @@ jobs:
           bash -n proof-methods/bench-methods.sh
           cargo run --locked --release --manifest-path proof-methods/Cargo.toml -p sparq-vcq-disclosed --example measure --features fixtures -- 3
           cargo run --locked --release --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers --example measure_answers -- 1
+
+      - name: Exact answers report the backend they were built with
+        env:
+          EXPECTED: portable
+        run: bash scripts/tests/test_exact_routing.sh
 
       - name: Aggregate wasm build and clippy
         run: |

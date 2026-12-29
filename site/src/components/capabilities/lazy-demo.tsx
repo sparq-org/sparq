@@ -78,8 +78,7 @@ const DEMOS = {
     { ssr: false, loading: () => <DemoSkeleton label="streaming RSP" /> },
   ),
   federation: dynamic(
-    () =>
-      import("@/components/federation-walkthrough").then((m) => m.FederationWalkthrough),
+    () => import("@/components/federation-playground").then((m) => m.FederationPlayground),
     { ssr: false, loading: () => <DemoSkeleton label="federation" /> },
   ),
   cli: dynamic(
@@ -99,7 +98,7 @@ const DEMOS = {
     { ssr: false, loading: () => <DemoSkeleton label="MPC federation" /> },
   ),
   policy: dynamic(
-    () => import("@/components/policy-walkthrough").then((m) => m.PolicyWalkthrough),
+    () => import("@/components/policy-playground").then((m) => m.PolicyPlayground),
     { ssr: false, loading: () => <DemoSkeleton label="ODRL usage control" /> },
   ),
 } satisfies Record<string, ComponentType>;

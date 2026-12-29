@@ -3,9 +3,9 @@
 # SCOPE (a non-publishing validate gate — deliberately, and PERMANENTLY):
 #   This workflow installs a PINNED mdbook, builds book/ through the shared
 #   scripts/build-guide.sh (which carries the broken-include "[ERROR]" log grep), runs
-#   `mdbook test`, and uploads the rendered book as a CI artifact. It runs POST-MERGE, on the
-#   push to main that touches the guide or ANY source the guide embeds, and on dispatch — so a
-#   broken include is caught before it can be PUBLISHED, which pages.yml does from main.
+#   `mdbook test`, and uploads the rendered book as a CI artifact. It runs POST-MERGE, after
+#   merges that touch the guide or ANY source the guide embeds (ci/post-merge.toml), and on
+#   dispatch. pages.yml, which publishes the guide, refuses a broken include by the same script.
 #
 # WHERE THE GUIDE IS ACTUALLY PUBLISHED (issue #5022 — decided, no longer a blocker):
 #   GitHub Pages exposes exactly ONE deploy slot, and pages.yml owns it (the Next.js
@@ -30,32 +30,6 @@
 name: docs
 
 on:
-  # sq-5f1s4 / sq-im8u / sq-g4h0c — self-guarding path filter: the build embeds
-  # source it does NOT live next to. `book/src/getting-started/install.md` does
-  # `{{#rustdoc_include ../../../crates/sparq-engine/examples/quickstart.rs:quickstart}}`;
-  # (as of sq-im8u) the guide pages `{{#include}}` canonical prose from `README.md`
-  # (`lead`/`quickstart-cli` anchors) and `skills/{zk-query-proofs,mpc}/SKILL.md`
-  # (`scaffold-caveat` anchors); and (as of sq-g4h0c) `capabilities.md` `{{#include}}`s the
-  # README `features-core`/`interfaces` anchors, whose repo-relative links are then rewritten by
-  # the `link-fixup` preprocessor `scripts/mdbook-rewrite-links.py` (wired in book.toml).
-  # `mdbook build`/`mdbook test` resolve every anchor AND run the preprocessor, so if an anchor
-  # were renamed/removed (or the example stopped compiling, or the preprocessor regressed) and
-  # the filter only watched `book/**`, the break would land on main undetected — no
-  # `book/`-touching commit would re-run this lane to catch it (the gui.yml/#1081 blind-spot
-  # class). So every embedded source AND the preprocessor are listed too. (mdBook EXITs 0 on a
-  # broken include — the build step greps the log for `[ERROR]` — so re-running THIS lane on a
-  # source/preprocessor edit is the only thing that catches it.)
-  push:
-    branches: [main]
-    paths:
-      - "book/**"
-      - "scripts/mdbook-rewrite-links.py"
-      - "scripts/build-guide.sh"
-      - "crates/sparq-engine/examples/quickstart.rs"
-      - "README.md"
-      - "skills/zk-query-proofs/SKILL.md"
-      - "skills/mpc/SKILL.md"
-      - ".github/workflows/docs.yml"
   workflow_dispatch:
 
 # Least-privilege (Scorecard TokenPermissions): read-only — this lane neither
@@ -71,7 +45,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-5' || format('{0}-build', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-5' || format('{0}-build', github.run_id) }}
       queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -358,7 +358,7 @@ fn check_rows(
                 .into_iter()
                 .find(|&(u, _)| u == b / size.bucket)
                 .expect("bin in a candidate bucket");
-            if !(own && spec.weight == Weight::Once) {
+            if !own || matches!(spec.weight, Weight::Pairs { .. }) {
                 expected[b] = row;
             }
         }
@@ -387,7 +387,7 @@ fn check_fact(sent: &mut Sent, plan: &Plan, tables: &Tables, part: usize) {
     let places = check_rows(sent, plan, tables, part);
     let own = |j: usize| {
         let spec = &plan.query.joins[j];
-        if spec.weight == Weight::Once
+        if !matches!(spec.weight, Weight::Pairs { .. })
             || spec.register_rows[h] == 0
             || spec.register_rows.iter().filter(|&&n| n > 0).count() == 1
         {
@@ -528,6 +528,7 @@ fn what_a_holder_sends_is_what_the_design_record_says() {
         (vec![PAIRS], 1),
         (vec![PAIRS], 3),
         (vec![Weight::Once], 3),
+        (vec![Weight::Absent], 3),
         (vec![PAIRS, Weight::Once, PAIRS], 3),
         (vec![Weight::Once], 33),
         (vec![Weight::Once, PAIRS], 1),
@@ -594,7 +595,7 @@ fn empty_bins_match_but_have_zero_values_indicators_and_amounts() {
         registers: vec![vec![vec![], vec![(1, 3)], vec![(1, 5)]]],
     };
     let rows = tables.rows();
-    for weight in [Weight::Once, PAIRS] {
+    for weight in [Weight::Once, Weight::Absent, PAIRS] {
         for (limit, together) in [(4, true), (5000, false)] {
             let groups = 16;
             let mut query = tables.query(&[weight], groups, Output::Total);
@@ -656,8 +657,10 @@ fn empty_bins_match_but_have_zero_values_indicators_and_amounts() {
                 }
             }
             let mut expected = vec![None; groups];
-            expected[0] = Some(if weight == PAIRS { 56 } else { 7 });
-            expected[1] = Some(0);
+            if weight != Weight::Absent {
+                expected[0] = Some(if weight == PAIRS { 56 } else { 7 });
+                expected[1] = Some(0);
+            }
             let outcomes = run_in_process(&plan, &rows).unwrap();
             assert_eq!(outcomes[0].answer, Answer::Totals(expected));
             query.layout = Layout::Rows;
@@ -692,6 +695,7 @@ fn a_chain_carries_weights_only_from_occupied_bins() {
         [Weight::Once, PAIRS],
         [PAIRS, Weight::Once],
         [Weight::Once; 2],
+        [Weight::Absent; 2],
     ] {
         let mut query = tables.query(&weights, 5, Output::Total);
         query.fact_rows[0] = 8;
@@ -964,7 +968,8 @@ fn own_register_vector(out: &mut String, mut tables: Tables, run: [u8; 32]) {
             let plan = check_plan(pairs, 33);
             assert_eq!(plan.parts, 3);
             *out += "# With 33 groups the holder shares three fact tables. Its rows are sorted by the\n";
-            *out += "# hash of the key. Each table takes the next rows, up to a third of the limit\n";
+            *out +=
+                "# hash of the key. Each table takes the next rows, up to a third of the limit\n";
             *out += "# (rounded up), and has its own bins, here of the size above.\n";
             *out += "pairs:15 holder 0 groups 33 output total\nlayout rows 3\n";
             for part in 0..3 {
@@ -995,7 +1000,7 @@ fn local_columns_are_shared_and_committed_without_a_register_store() {
     };
     let rows = tables.rows();
     for groups in [3, 33] {
-        for weight in [Weight::Once, PAIRS] {
+        for weight in [Weight::Once, Weight::Absent, PAIRS] {
             for layout in layouts(1, groups) {
                 let plan = Plan::new(
                     Query {

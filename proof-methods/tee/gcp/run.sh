@@ -4,15 +4,18 @@
 # workload image, collects the workload's result lines from the serial
 # console, and deletes the VM.
 #
-# usage: proof-methods/tee/gcp/run.sh IMAGE_REF [reps]
+# usage: proof-methods/tee/gcp/run.sh IMAGE_REF
 #   IMAGE_REF  the image by digest, REGISTRY/REPOSITORY@sha256:<hex>, as
-#              build-image.sh prints it; that digest is the approved image
-#              digest the workload's verifier accepts.
-#   reps       repetitions per query and credential count (default 21).
+#              build-image.sh prints it. The workload reports the digest its
+#              tokens state, and the run fails unless it is this one.
+#
+# The launch sets no container environment: a verifier refuses tokens from
+# such a launch. build-image.sh fixes the repetitions in the image.
 #
 # Writes one JSON object per (query, credentials) to $OUT
 # (default tee-attestation-gcp.jsonl), and the raw serial console to
-# $OUT.serial.log. Exits non-zero unless the workload reports success.
+# $OUT.serial.log. Exits non-zero unless the workload reports success and
+# every line states the digest of IMAGE_REF.
 #
 # Environment:
 #   PROJECT          (sparq-zk-paper-bench)
@@ -31,15 +34,14 @@
 # this script dies before its own cleanup.
 set -euo pipefail
 
-REF=${1:?usage: run.sh REGISTRY/REPOSITORY@sha256:<hex> [reps]}
-REPS=${2:-21}
+REF=${1:?usage: run.sh REGISTRY/REPOSITORY@sha256:<hex>}
+if [ $# -gt 1 ]; then
+  echo "run.sh takes only IMAGE_REF; set REPS for build-image.sh" >&2
+  exit 2
+fi
 DIGEST=${REF##*@}
 if [[ $REF != *@* || ! $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]; then
   echo "IMAGE_REF must name the image by digest (...@sha256:<64 hex>)" >&2
-  exit 2
-fi
-if [[ ! $REPS =~ ^[1-9][0-9]*$ ]]; then
-  echo "reps must be a positive integer" >&2
   exit 2
 fi
 PROJECT=${PROJECT:-sparq-zk-paper-bench}
@@ -83,7 +85,7 @@ gc compute instances create "$VM" \
   --scopes cloud-platform \
   --max-run-duration 2h \
   --instance-termination-action DELETE \
-  --metadata "tee-image-reference=$REF,tee-container-log-redirect=true,tee-env-REPS=$REPS,tee-env-IMAGE_DIGEST=$DIGEST" >&2
+  --metadata "tee-image-reference=$REF,tee-container-log-redirect=true" >&2
 CREATING=1
 
 # Poll the serial console. get-serial-port-output names the offset of the
@@ -120,11 +122,14 @@ tr -d '\r' < "$SERIAL" > "$OUT.serial.log"
 sed -n "s/.*$RESULT_MARKER//p" "$OUT.serial.log" > "$OUT"
 DONE=$(sed -n "s/.*$DONE_MARKER//p" "$OUT.serial.log" | tail -n 1)
 echo "$(wc -l < "$OUT") result lines in $OUT; done: ${DONE:-none}" >&2
-python3 -I - "$OUT" "$DONE" <<'PY'
+python3 -I - "$OUT" "$DONE" "$DIGEST" <<'PY'
 import json, sys
-path, done = sys.argv[1], sys.argv[2]
-for line in open(path):
-    json.loads(line)  # each result line must be one JSON object
-status = json.loads(done)["status"] if done else "missing"
-sys.exit(0 if status == "ok" else 1)
+path, done, digest = sys.argv[1:]
+done = json.loads(done) if done else {"status": "missing"}
+if done["status"] != "ok":
+    sys.exit(1)
+# Each result line must be one JSON object about the launched image.
+for entry in [done, *map(json.loads, open(path))]:
+    if entry["image_digest"] != digest:
+        sys.exit(f"the workload states image {entry['image_digest']}, not {digest}")
 PY
