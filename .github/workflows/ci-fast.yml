@@ -18,21 +18,13 @@ name: ci-fast
 #   * `quick` — an ordinary diff: clippy on the affected crates among this check's set
 #     plus every directly changed member, and the tests of the DIRECTLY CHANGED crates
 #     under the `quick` nextest profile (the `[sparq.slow-tests]` list left out).
-#   * `full`  — the audited full-tier crate list (sparq-core, sparq-substrate, the whole
-#     LWS/Solid/server estate, every policy, crypto, parser and transport crate, the ZK
-#     estate) and EVERY uncertainty: the reverse closure within what this check tests,
-#     every changed member, and — where the closure reaches the crate they belong to —
-#     the `[sparq.slow-tests]` binaries and the SAML feature set.
+#   * `full`  — listed crates, shared inputs and every uncertainty. Also tests affected
+#     dependents and runs the relevant slow tests. The planner selects the proof suites.
 # What `quick` gives up is listed in docs/branch-protection.md.
 #
-# Shared inputs select the whole build. Any change to rust-toolchain,
-# rust-toolchain.toml, .cargo/**, vendor/**, .github/workflows/ci-fast.yml,
-# scripts/ci_fast_scope.py or scripts/check-exact-tests.py also runs both proof
-# suites because these files control how proofs are built or tested.
-# The workspace manifest, lint and nextest settings, ci-main.yml, ci_select.py,
-# ownership map, audit, fetch and disk helpers leave unchanged suites to main.
-# A change to sparq-zk-exact or sparq-zkrdf runs that crate's suite. Uncertainty
-# runs both. On the full tier, Clippy compiles every affected proof crate.
+# Once an earlier attempt of this PR run passed, only the merge with main is new.
+# Repeat a known full plan with quick tests and full Clippy, including proof crates.
+# Dependent, slow and proof tests wait for main. Uncertainty still runs full.
 #
 # MERGE QUEUE: the queue's required check is also `ci-fast`, and on `merge_group` the
 # planner has no first-parent diff to read, so it answers with the constant whole set —
@@ -83,6 +75,7 @@ jobs:
     timeout-minutes: 120
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -141,6 +134,7 @@ jobs:
         id: plan
         env:
           REFRESHED_MERGE: ${{ steps.refresh.outputs.merge }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
           # The planner verifies HEAD against the SHA of the merge it must test.
@@ -192,8 +186,7 @@ jobs:
       # the planner's own suite, the ownership map's, the wiring test for the detached
       # evaluator's own path list, and the slow list's checker. They are Python only
       # and no cargo, and they are what stands between a mistake in the planner's tables
-      # and a check that narrows itself. They run whenever anything under scripts/ or
-      # .github/ moves and always on the full tier, so a prose-only change pays nothing.
+      # and a check that narrows itself. They run on every full build, including repeats.
       - name: The selection's own guards
         if: steps.plan.outputs.guards == 'true'
         env:
@@ -321,8 +314,7 @@ jobs:
 
       # --- tests --------------------------------------------------------------------
       # The core crates' test binaries are large and some runner images start nearly full,
-      # so the full tier reclaims space first. The quick tier builds a handful of crates
-      # and skips it; if it ever does run out, it fails loudly rather than passing.
+      # so the full tier reclaims space first. Quick tests link fewer binaries.
       - name: Free runner disk
         if: steps.plan.outputs.tier == 'full'
         run: ./scripts/ci-free-disk.sh
