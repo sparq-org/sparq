@@ -146,7 +146,7 @@ Each label of ENC #link("../zk-term-encodings/#tab-domains")[Table 4] (#enc("ENC
 
 + The largest possible answer exceeds `maxPresentationBytes` or 1,048,576 bytes.
 + The key bits that the program compares exceed 128 MiB at 160 bytes each.
-+ Evaluation under #rref("EXACT-49") or #rref("EXACT-52") exceeds 16,384 bytes in one term or 100,000 work units.
++ Evaluation under #rref("EXACT-49") exceeds 16,384 bytes in one term or 100,000 work units.
 
 == Compile the query <sec-exact-compile>
 
@@ -238,7 +238,7 @@ I and N recompute the live bound of the body, with the live bound of each node a
 
 J is the lesser of `maxResultSize` and the live bound of the root for SELECT and CONSTRUCT, and 0 for ASK. Refuse J above 256. If a CONSTRUCT query reads a page or contains GRAPH, also refuse `J·(576+max(1152,128+6p))>131,072`, where the longest parameter has p bytes in N-Triples syntax. An answer of more than J rows is refused, never shortened. For a query that reads neither a page nor GRAPH this happens at compilation.
 
-In the release row, r is the number of words in a record (#rref("EXACT-37")). For ASK and the products and `IRIPATH2` rows of #rref("EXACT-48"), m is 0. Otherwise m is 1, plus 1 with kind bits, plus 1 for an ordered release, plus W, or 2W with three words per cell. σ is the lesser of `aJ−J(J+1)/2` and the number of comparators of Batcher's merge exchange for a items (#cite("TAOCP3"), Algorithm 5.2.2M).
+In the release row, r is the number of words in a record (#rref("EXACT-37")). For ASK and the products and `IRIPATH2` rows of #rref("EXACT-48"), m is 0. Otherwise m is 1, plus 1 for a plain release with S=1, plus 1 for an ordered release, plus W, or 2W with three words per cell. A `TEXTMAP1` release has W=1. σ is the lesser of `aJ−J(J+1)/2` and the number of comparators of Batcher's merge exchange for a items (#cite("TAOCP3"), Algorithm 5.2.2M).
 
 With a wide schema word, compile an ASK over only a basic graph pattern of at least two triple patterns as follows.
 
@@ -352,9 +352,9 @@ Compile `+` over a `?` or `*` path as `*`. Reject other nullable children of `+`
 
 #table(columns: (24%,1fr),
   table.header([Shape test],[Fields]),
-  [Required],[S, hidden mode, holder/status/SELECT presence, ordering, output indices, J, parameter count, which parameters are IRIs, blank-capable result columns and label capacity (#rref("EXACT-37")), and a public tail (#rref("EXACT-52")) with its names and constants],
+  [Required],[S, hidden mode, holder/status/SELECT presence, ordering, output indices, J, parameter count, which parameters are IRIs, blank-capable result columns and label capacity (#rref("EXACT-37"))],
   [Program],[Schema word and shared specialized shape, or full indexed tree including pages, UNDEF positions, directions, separators and cuts],
-  [Ignored],[Names, spelling, parameter values, minimum-selection flag],
+  [Ignored],[Names, spelling, parameter values, minimum-selection flag, and a public tail (#rref("EXACT-52")), with which the fields above are those of its core],
 )
 
 == Order and schema-specific results <sec-exact-order>
@@ -463,19 +463,19 @@ Compile the table form, and every query under `LICENCE3`, as algebra. With a wid
 
 == Public tails <sec-exact-tail>
 
-#rid("EXACT-52") A #dfn[public tail] consists of the last operators of a query, which both parties evaluate on released rows. Compilation MUST split a SELECT query into a tail and a #dfn[core] by the steps below if it reads credential data or GRAPH, its outermost operator is a Project of at most 16 distinct variables and #rref("EXACT-46") does not make the parties sort R themselves. An expression #dfn[qualifies] if #rref("EXACT-49") permits it for a wide schema word and all variables in it, also in BOUND, are projected.
+#rid("EXACT-52") A #dfn[public tail] consists of the last operators of a query. Compilation MUST split a SELECT query into a tail and a #dfn[core] by the steps below if it reads credential data or GRAPH, its outermost operator is a Project of at most 16 distinct variables and #rref("EXACT-46") does not make the parties sort R themselves. An expression #dfn[qualifies] if #rref("EXACT-49") permits it for a wide schema word and all variables in it, also in BOUND, are projected. A tail evaluates its expressions under #rref("EXACT-49").
 
 + The tail takes the ORDER BY directly below the Project, if there is one. Each of its keys has to qualify.
-+ The tail then takes the BINDs that follow directly, from the top down, up to the first whose variable is not projected or whose expression does not qualify. The rest of the pattern is the #dfn[core pattern].
++ The tail then takes the BINDs, including SELECT expressions, that follow directly, from the top down, up to the first whose variable is not projected or whose expression does not qualify. The rest of the pattern is the #dfn[core pattern].
 + The core is the SELECT of the projected variables that no BIND of the tail defines, in their order, over the core pattern.
 + The tail holds at least one operator. Its BINDs define distinct variables that are not in scope in the core pattern. These and the variables in scope there number at most 16.
 + The core compiles without a release of #rref("EXACT-48"), and no core column that the tail reads can hold a blank (#rref("EXACT-14")).
-+ If the tail has an ORDER BY, every core column that can be bound is itself a key and either holds only IRIs and plain strings or is the output of a COUNT.
-+ No term in the evaluation of the tail can exceed 16,384 bytes, and its work added to that of the core is at most 100,000 units. Charge each input cell and each subexpression, for each of J rows, the greatest number of bytes that its value can have, at least 1. An input literal counts 128 bytes and an input IRI 256 unless #rref("EXACT-14") gives a smaller width.
++ If the tail has an ORDER BY, every core column that can be bound is itself a key and either holds only IRIs and plain strings or is the output of a COUNT, reached only through Project, FILTER and BIND of a variable alone. A column cannot be bound only if its variable is not in scope, if it is a VALUES column of UNDEF, or if it copies or unites such columns.
++ No term in the evaluation of the tail can exceed 16,384 bytes, and its work added to that of the core is at most 100,000 units, both under Appendix F.
 
-If a step fails, compile the query without a tail. Otherwise the program, J, the label capacity, the release words and #rref("EXACT-38") are those of the core. The #dfn[core result] is the canonical result of the core under #rref("EXACT-36") without an order. H MUST obtain R by evaluating the tail on the core result. V MUST remove the columns that the tail defines from R, take the canonical form of the remaining columns as the core result, evaluate the tail on it and refuse any difference from R.
+If a step fails, compile the query without a tail. The artifact and presentation limits apply after this choice, and an excess refuses the query. With a tail the program, J, the label capacity, the release words and #rref("EXACT-38") are those of the core. The #dfn[core result] is the canonical result of the core under #rref("EXACT-36") without an order. H MUST obtain R by evaluating the tail on the core result. V MUST remove the columns that the tail defines from R, take the canonical form of the remaining columns as the core result, evaluate the tail on it and refuse any difference from R.
 
-Without an ORDER BY, #rref("EXACT-36") orders the rows of R. With one, its keys do, and rows that tie on all keys are identical. Keys compare by the rank classes of #rref("EXACT-34"). IRIs and strings of any length compare by code points, and tagged strings by their lexical forms alone. NaN precedes all other numbers. All remaining literals follow R8 and compare by lexical form.
+Without an ORDER BY, #rref("EXACT-36") orders the rows of R. With one, its keys do in public order (#rref("EXACT-36")), and rows that tie on all keys are identical.
 
 == Proof representation <sec-exact-proof>
 
@@ -613,7 +613,7 @@ An overflow double has value `V=v·U`, family 15 and identity `2²³⁶+7·2¹²
 
 Admit GROUP_CONCAT of a VALUES column under any filters and SAMPLE of one over a public pattern without outer variables. Otherwise admit either only when a group has at most one row or the operand is constant or a grouping key.
 
-#rid("EXACT-34") Rank MUST count strictly preceding rows under lexicographic ASC/DESC keys. MIN, MAX and a Slice with LIMIT 1 and no OFFSET MUST compare the row that they select directly with each other live row of their input. For rank class Ri compute `key=i·2²⁴¹+offset`. The unscoped identity (#rref("EXACT-50")) of a live cell of family F with value V that ORDER BY, MIN or MAX compares MUST be `2¹²⁰+V` if F=7 and `2¹²⁰+V+F·2¹²⁵` if F>14.
+#rid("EXACT-34") Rank MUST count strictly preceding rows under lexicographic ASC/DESC keys. MIN, MAX and a Slice with LIMIT 1 and no OFFSET MUST compare the row that they select directly with each other live row of their input. For rank class Ri compute `key=i·2²⁴¹+offset`. The unscoped identity (#rref("EXACT-50")) of a live cell of family F with value V that ORDER BY, MIN or MAX compares MUST be `2¹²⁰+V` if F=7 and `2¹²⁰+V+F·2¹²⁵` if F>15.
 
 #table(columns: (30%,38%,1fr),
   table.header([Rank class],[Terms],[Offset]),
@@ -642,9 +642,11 @@ The offset of a live row MUST lie in 0…2²⁴⁰−1 unless the compiled progr
 
 == Canonical result and EncodeResult <sec-exact-result>
 
-#rid("EXACT-36") Both parties MUST apply #msec("sec-canonical-result") to a single result matching Q. Under #mreq("VCQ-ANS-4") this method orders the rows of a query with ORDER BY by the rank classes and offsets of #rref("EXACT-34") and then by the encounter order of #rref("EXACT-46"), or by #rref("EXACT-52") if a public tail has the ORDER BY. For CONSTRUCT round-trip canonical default-graph N-Quads under #cite("RDF-CANON").
+#rid("EXACT-36") Both parties MUST apply #msec("sec-canonical-result") to a single result matching Q. Under #mreq("VCQ-ANS-4") this method orders the rows of a query with ORDER BY by its keys and then by the encounter order of #rref("EXACT-46"). Keys compare in public order where both parties sort R themselves (#rref("EXACT-46")) or a public tail has the ORDER BY (#rref("EXACT-52")), and otherwise by the rank classes and offsets of #rref("EXACT-34"). For CONSTRUCT round-trip canonical default-graph N-Quads under #cite("RDF-CANON").
 
-+ For each SELECT blank permutation, stable-sort by rank, or zero if unordered, then by public row key and blank indices. For unordered results the public row key follows Answers’ canonical term order, unbound first. For ordered results it is empty or the projected object under #rref("EXACT-46"), which compares IRIs without angle brackets.
+The #dfn[public order] takes the rank classes of #rref("EXACT-34") in their order, then a last class of all other and all ill-formed literals. Valid literals of every XSD numeric type compare by exact value, NaN first. `xsd:dateTime` and `xsd:dateTimeStamp` compare by exact instant, and `xsd:date` by that of its midnight, with a missing timezone read as `Z` and placed first on a tie. IRIs and simple strings compare by code points. Tagged strings and the last class compare by the code points of their lexical forms alone.
+
++ For each SELECT blank permutation, stable-sort by the ORDER BY keys, if any, then by public row key and blank indices. For unordered results the public row key follows Answers’ canonical term order, unbound first. For ordered results it is empty or the projected object under #rref("EXACT-46"), which compares IRIs without angle brackets.
 + Choose the lexicographically least compact JSON. For ordered results V only checks first use and #rref("EXACT-38").
 
 #rid("EXACT-37") EncodeResult MUST return canonical bytes, the ASK boolean or nonemptiness bit and release words for QR, entry and canonical R. For a query with a public tail the release words are those of its core result (#rref("EXACT-52")).
@@ -902,7 +904,7 @@ EXACT-51 remains reserved after retirement.
 
 This section is non-normative.
 
-The initial draft dates from 16 December 2026. On 24 December 2026 #iri("urn:sparq:vcq:method:exact-g16:v2") with profile `algebra-bn254-v13` replaced #iri("urn:sparq:vcq:method:exact-g16:v1"), which is reserved and defined by this document at commit `3814be124c271c41cb33ac539ebf4fdb53679ad3`. It added public inputs, the fold, packed authorization digests, release records per row, #rref("EXACT-50") and Appendix E. On 28 December 2026 it took SPARQL 1.2 EBV, kind bits, the scope of minted blanks, zero codes for a false Date case, a snapshot digest of one permutation, the fold of the tail, three release words per cell and identities over family and value with S>1, direct comparison with a selected row, the identity of compared strings and the range of sort keys (#rref("EXACT-34")), the limit on nested Slice, MIN and MAX nodes (#rref("EXACT-9")) and shared coefficients in #rref("EXACT-19"). On 29 December 2026 profile `algebra-bn254-v14` replaced it. It bounds J by `maxResultSize`, charges a release for the words it moves (#rref("EXACT-12")), covers tagged strings in the identity rule of #rref("EXACT-34") and adds #rref("EXACT-52").
+The initial draft dates from 16 December 2026. On 24 December 2026 #iri("urn:sparq:vcq:method:exact-g16:v2") with profile `algebra-bn254-v13` replaced #iri("urn:sparq:vcq:method:exact-g16:v1"), which is reserved and defined by this document at commit `3814be124c271c41cb33ac539ebf4fdb53679ad3`. It added public inputs, the fold, packed authorization digests, release records per row, #rref("EXACT-50") and Appendix E. On 28 December 2026 it took SPARQL 1.2 EBV, kind bits, the scope of minted blanks, zero codes for a false Date case, a snapshot digest of one permutation, the fold of the tail, three release words per cell and identities over family and value with S>1, direct comparison with a selected row, the identity of compared strings and the range of sort keys (#rref("EXACT-34")), the limit on nested Slice, MIN and MAX nodes (#rref("EXACT-9")) and shared coefficients in #rref("EXACT-19"). On 29 December 2026 profile `algebra-bn254-v14` replaced it. It bounds J by `maxResultSize`, charges a release for the words it moves (#rref("EXACT-12")), covers tagged strings in the identity rule of #rref("EXACT-34") and adds #rref("EXACT-52") and Appendix F.
 
 = Appendix E. Status snapshots <sec-exact-snapshot>
 
@@ -917,6 +919,47 @@ This appendix is normative.
   [Digest],[The digest is the first word of `pi(root,u_hi,u_lo,EXACTSH3·2⁸+mask)` (#enc("ENC-9")), with u the URL digest of #col("COL-13"). It omits l, so lists that agree once positions from l read as 1 share a digest.],
   [Path],[Write the index in 13 base-3 digits, lowest first. Four select the bit within its leaf, nine the child positions from the leaves up.],
 )
+
+= Appendix F. Work of a public tail <sec-exact-widths>
+
+This appendix is normative. It counts the work of a tail in #rref("EXACT-52").
+
+A tail is charged for max(J,1) rows. Each row costs 3 units, plus the cost of every core column that the tail reads and of every subexpression, including each occurrence of a variable or constant and every branch. Nothing is dropped under #rref("EXACT-13"). A BIND and a key cost only their expressions. A value with lexical width l and annotation width a costs `max(1,l+max(a−64,0))`. Both widths count as term sizes for the limit of 16,384 bytes.
+
+The table gives l, a and the number s of fraction digits. An entry "operand" copies the same quantity of the first operand, and an empty entry is 0. Widths are in bytes, and a column without a width under #rref("EXACT-14") has the string width 128 and the IRI width 256.
+
+#table(columns: (30%,1fr,22%,17%),
+  table.header([Value],[l],[a],[s]),
+  [Core column],[The greatest of its string width, its IRI width, 128 if it can hold a typed literal and the width of each typed literal of Q in it, which adds the datatype IRI outside families 3, 4 and 10],[256 if it can hold a literal of family 9, otherwise 64, or its string width if greater and it can hold a tagged string],[The most digits it can have (#rref("EXACT-14"))],
+  [IRI in Q],[Its bytes],[],[],
+  [Literal in Q],[Bytes of its lexical form],[Bytes of its tag or datatype IRI],[Its digits for `xsd:decimal`],
+  [Comparisons, sameTerm, IN, AND, OR, NOT, BOUND, functions with a boolean result, STRLEN],[5],[],[],
+  [`+`, `−`],[max(384,s+3)],[],[Greatest of the operands],
+  [`×`],[max(384,s+3)],[],[Sum of the operands],
+  [`÷`],[384],[],[18],
+  [Signs, ABS],[max(384,s+3,operand)],[operand],[operand],
+  [SECONDS],[max(384,s+3)],[],[l of the operand],
+  [Cast to `xsd:decimal`],[s+3],[],[max(384,l of the operand)],
+  [CEIL, FLOOR, ROUND, YEAR, MONTH, DAY, HOURS, MINUTES, TZ, TIMEZONE, other casts],[max(384,operand)],[operand],[operand],
+  [IF, COALESCE],[Greatest of the possible results],[As l],[As l],
+  [STR, STRBEFORE, STRAFTER, SUBSTR],[operand],[operand],[operand],
+  [LANG, DATATYPE],[max(64,a of the operand)],[],[],
+  [STRLANG],[operand],[l of the second operand],[],
+  [STRDT],[operand],[l of the second operand],[l of the operand],
+  [CONCAT],[Sum of the operands],[Greatest of the operands],[],
+  [UCASE, LCASE],[The operand, times 6 unless it is ASCII],[operand],[operand],
+  [ENCODE_FOR_URI],[3 times the operand],[operand],[operand],
+  [REPLACE],[The operand times max(1,l of the replacement)],[operand],[operand],
+  [IRI],[operand, plus the bytes of BASE, plus 1],[],[],
+  [SHA256, SHA384, SHA512],[64, 96, 128],[],[],
+)
+
+BOUND costs nothing for its variable. A value counts as ASCII if it is one of these.
+
+- A literal of Q in ASCII
+- A core column that can hold neither an IRI nor a string outside ASCII
+- A result of IF, COALESCE or CONCAT whose possible results or operands all count as ASCII
+- A result of STR, STRBEFORE, STRAFTER, SUBSTR, STRLANG, STRDT, UCASE, LCASE, ENCODE_FOR_URI or REPLACE whose first operand counts as ASCII, for REPLACE also its replacement
 
 = References <sec-exact-refs>
 

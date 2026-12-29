@@ -449,7 +449,7 @@ Under ZV6, G6 yields hidden signatures. Revealed evidence transfers (@sec-sec-pr
 #table(
   columns: (1.35fr,0.55fr,0.55fr,2.65fr),
   table.header([Table 13 backend], [C], [Q], [Basis]),
-  [Succinct B1], [`+` (a) conjectured], [`+` (b) conjectured], [ZV6 assumes random oracles and RISC Zero’s conjectured soundness of 96 bits (RISC-V prover) and 99 bits (recursion) #cite("RISC0-SECURITY"). These figures rest on a proximity conjecture of the kind that #cite("CS-2025") refutes for some parameters. No proven bound or pinned recursion analysis applying #cite("QROM-ARGS") is known.],
+  [Succinct B1], [`+` (a) conjectured], [`+` (b) conjectured], [ZV6 assumes random oracles and the conjectured soundness that RISC Zero states for version 3.0, 96 bits (RISC-V prover) and 99 bits (recursion) #cite("RISC0-SECURITY"). No figures for version 3.2.0 are known. These figures rest on a proximity conjecture of the kind that #cite("CS-2025") refutes for some parameters. No proven bound or pinned recursion analysis applying #cite("QROM-ARGS") is known.],
   [Groth16 B1], [`+` (q)], [− (r)], [ZV6 needs inner B1, a correct verification circuit, honest secret setup and DL-BN254 (@sec-sec-groups). Shor defeats DL-BN254.],
   [Succinct B2], [open (c)], [open (c)], [Recursive receipts, control identifiers and outer fields lack analysis.],
   [Groth16 B2 per receipt], [`+` (s)], [`+` (t)], [ZV7/ZV9 assume perfect proof privacy despite soundness loss. Source inspection ties outer fields to version, image and journal #cite("RISC0-ZKVM").],
@@ -797,7 +797,7 @@ composition with the signature proofs through shared masks and one challenge, wh
     RISC Zero zkVM documentation, version 3.0.]),
 ("RISC0-ZKVM", [RISC Zero.
     #link("https://github.com/risc0/risc0/tree/v3.2.0")[_RISC Zero zkVM_].
-    Release v3.2.0, as distributed in `vendor/zk-sdk` of sparq.]),
+    Release v3.2.0, as distributed in `vendor/zk-sdk` of sparq at commit `30c3cfae3099b6e07ea98a8dbdb35f8d6c4e5219`.]),
 ("RS-GAPS", [Ben-Sasson, E.; Carmon, D.; Haböck, U.; Kopparty, S.; Saraf, S. #emph[On
     Proximity Gaps of Reed–Solomon Codes]. STOC 2026.
     https://doi.org/10.1145/3798129.3800827.]),

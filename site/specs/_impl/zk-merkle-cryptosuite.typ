@@ -234,3 +234,6 @@ At sparq commit `941bc2de2`, the `sha256_salted` module of
 `eddsa-sha256-merkle-salted-2026`. Conformance to
 #link("../zk-term-encodings/#req-enc-12")[ENC-12] remains unestablished for
 the `sha256` module and the zkVM authorization table (`zk/sparql-evaluator/model`).
+
+Conformance to #link("../zk-merkle-cryptosuite/#req-mrk-62")[MRK-62] remains unestablished for
+`lms-poseidon2-merkle-2026` and `mldsa44-poseidon2-merkle-2026`.

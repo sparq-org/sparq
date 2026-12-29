@@ -102,7 +102,7 @@ See #link(<impl-answers-method-specs>)[Appendix F] for shared request processing
   [#link("../zksparql-disclosure-methods/#sec-disc-hash")[In-proof hash]], [SHA-256 only.],
   [#link("../zksparql-disclosure-methods/#sec-disc-names")[Graph names and labels]], [Graph names use Poseidon2 on the request digest and index.
     Blank node labels count credentials from 1.],
-  [Result comparison], [The verifier compares the typed answer for equality. It sorts recomputed SELECT rows lexicographically by optional term strings and preserves variable order. Canonical comparison remains pending.],
+  [Result comparison], [The verifier compares the typed answer for equality. It sorts recomputed SELECT rows lexicographically by optional term strings and preserves variable order. Canonical comparison was pending at that date.],
 )
 
 Table 9 compares the 16 December 2026 implementation with the draft.

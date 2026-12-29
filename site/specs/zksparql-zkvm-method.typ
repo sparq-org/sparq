@@ -271,7 +271,7 @@ Key bytes follow the two-byte Multikey header (#msec("sec-key-conversion")). In 
 
 *Suite 1.* Compute the root from ordered quad hashes (#mrk("MRK-15"), #mrk("MRK-17")). Both d and m equal the 32-byte #mrk("MRK-18") signed message computed over the member name, tree salt, quad count, root and c. Set e to Hash(four-byte big-endian quad count ∥ root). G derives literal values from lexical form, datatype and any language tag (#enc("ENC-5")). Use comparison keys with the member profile's legacy timezone reading (#enc("ENC-4")) only to rebuild leaves. All literals supplied outside leaves, including constants and computed values, use the base key profile with #cite("XMLSCHEMA11-2") timezones. Suite 1 uses the checked configuration of #mrk("MRK-52"). G4 applies #rref("ZKVM-9"), including #mrk("MRK-29") and #mrk("MRK-30"), to the configuration hashed to c (#mrk("MRK-50") step 2).
 
-A revision can add a suite or backend with its interface to Table~4 or 6 respectively under the existing method IRI. Changing a registered row, any encoding or algorithm of this specification or #rref("ZKVM-24") requires a new method IRI (#mreq("VCQ-MTH-1")).
+A revision can add a suite or backend with its interface to Table~4 or 6 respectively under the existing method IRI. Once a guest has the approval of #rref("ZKVM-26") under a method IRI, changing or removing a registered row or changing any encoding or algorithm of this specification or #rref("ZKVM-24") requires a new method IRI (#mreq("VCQ-MTH-1")).
 
 *Table 5. Authorization rows by issuer policy (#rref("ZKVM-8"), #rref("ZKVM-19"), #rref("ZKVM-22"), #rref("ZKVM-23"))*
 
@@ -1035,11 +1035,11 @@ The first method draft dates to 14 December 2026. On 28 December 2026 version 6 
     IETF, STD 90, RFC 8259, December 2017.]),
   ("RISC0-ZKVM", [RISC Zero.
     #link("https://github.com/risc0/risc0/tree/v3.2.0")[_RISC Zero zkVM_].
-    Release v3.2.0, as distributed in `vendor/zk-sdk` of sparq.]),
+    Release v3.2.0, as distributed in `vendor/zk-sdk` of sparq at commit `30c3cfae3099b6e07ea98a8dbdb35f8d6c4e5219`.]),
   ("SERDE-JSON", [E. Tryzelaar and D. Tolnay.
     #link("https://docs.rs/serde_json/1.0.157/")[_serde\_json: a JSON serialization file format for Serde_].
     Rust crate, version 1.0.157, as locked with version 3.2.0 of the zkVM in
-    `zk/sparql-evaluator/Cargo.lock` of sparq.]),
+    `zk/sparql-evaluator/Cargo.lock` of sparq at the same commit.]),
   ("SPARQL12-QUERY", [W3C.
     #link("https://www.w3.org/TR/2026/WD-sparql12-query-20261008/")[_SPARQL 1.2 Query Language_].
     W3C Working Draft, 8 October 2026.]),
