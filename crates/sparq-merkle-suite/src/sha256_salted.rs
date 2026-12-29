@@ -1,25 +1,17 @@
 //! Research-grade Ed25519/SHA-256 suite with private per-leaf salts.
 use crate::{
-    check_cryptosuite, config_quads, keys::salted_sha256_comparison_key, sha256, Error,
-    SignedCredential, SALT_BYTES,
+    canonical::{canonical_config, canonical_document, check_configuration, check_document},
+    keys::salted_sha256_comparison_key,
+    sha256, Error, SignedCredential, CANONICALIZATION_LIMITS, SALT_BYTES,
 };
 use ed25519_dalek::{Signature, VerifyingKey, SIGNATURE_LENGTH};
 use hmac::{Hmac, Mac};
 use oxrdf::{GraphName, NamedOrBlankNode, Quad, Term};
 use sha2::{Digest, Sha256};
-use sparq_canon::{canonicalize_nquads_bounded, CanonicalizationLimits};
+use sparq_canon::CanonicalizationLimits;
 
 /// Data Integrity suite identifier and signed-message domain.
 pub const EDDSA_SHA256_MERKLE_SALTED_2026: &str = "eddsa-sha256-merkle-salted-2026";
-
-const CANONICALIZATION_LIMITS: CanonicalizationLimits = CanonicalizationLimits {
-    max_quads: 16_384,
-    max_input_bytes: 4 * 1024 * 1024,
-    // Leave space for the canonicalizer's conservative blank node relabeling allowance.
-    max_output_bytes: 5 * 1024 * 1024,
-    max_hndq_calls: 4_000,
-    max_permutation_steps: 20_000,
-};
 
 /// Unsalted digest of a canonical RDFC-1.0 quad for private ordering.
 /// Returns `None` for triple terms, directional language-tagged literals,
@@ -127,57 +119,11 @@ pub fn signed_message(
     )
 }
 
-fn canonicalize(
-    text: &str,
-    limits: &CanonicalizationLimits,
-    rejected: Error,
-) -> Result<String, Error> {
-    let canonical = canonicalize_nquads_bounded(text, limits).map_err(|_| rejected)?;
-    if canonical.len() > limits.max_input_bytes {
-        return Err(rejected);
-    }
-    Ok(canonical)
-}
-
-fn canonical_document(document: &str, limits: &CanonicalizationLimits) -> Result<String, Error> {
-    canonicalize(
-        document,
-        limits,
-        Error("document canonicalization rejected"),
-    )
-}
-
-fn canonical_config(proof_config: &str, limits: &CanonicalizationLimits) -> Result<String, Error> {
-    let text = canonicalize(
-        proof_config,
-        limits,
-        Error("configuration canonicalization rejected"),
-    )?;
-    let quads = config_quads(&text)?;
-    if quads
+fn quad_hashes(quads: &[Quad]) -> Result<Vec<[u8; 32]>, Error> {
+    quads
         .iter()
-        .any(|quad| quad.predicate.as_str() == "https://w3id.org/security#proofValue")
-    {
-        return Err(Error("configuration contains proofValue"));
-    }
-    check_cryptosuite(&quads, |literal| {
-        literal.value() == EDDSA_SHA256_MERKLE_SALTED_2026
-            && matches!(
-                literal.datatype().as_str(),
-                "http://www.w3.org/2001/XMLSchema#string"
-                    | "https://w3id.org/security#cryptosuiteString"
-            )
-    })?;
-    Ok(text)
-}
-
-fn quad_hashes(document: &str) -> impl Iterator<Item = Result<[u8; 32], Error>> + '_ {
-    oxttl::NQuadsParser::new()
-        .for_slice(document.as_bytes())
-        .map(|quad| {
-            let quad = quad.map_err(|_| Error("quad parsing rejected"))?;
-            quad_hash(&quad).ok_or(Error("quad object is outside the RDFC-1.0 profile"))
-        })
+        .map(|quad| quad_hash(quad).ok_or(Error("quad object is outside the RDFC-1.0 profile")))
+        .collect()
 }
 
 fn document_message(
@@ -196,12 +142,12 @@ fn document_message(
 
 /// Issue an ordered credential with `signature || salt` as its proof value bytes.
 /// The issuer supplies a fresh uniformly random 32-byte salt and shares it
-/// only with the holder. The proof configuration must name this suite with an
-/// `xsd:string` or `sec:cryptosuiteString` literal and omit `sec:proofValue`.
+/// only with the holder. The proof configuration must have exactly the members of
+/// [`crate::configuration`].
 ///
 /// # Errors
-/// Refuses malformed or unsupported documents, empty trees, and invalid proof
-/// configurations. Each input must fit the canonicalization size and work limits.
+/// Refuses malformed or unsupported documents, empty trees and invalid proof
+/// configurations. Each input must fit [`CANONICALIZATION_LIMITS`].
 pub fn issue(
     document: &str,
     proof_config: &str,
@@ -210,12 +156,20 @@ pub fn issue(
 ) -> Result<SignedCredential, Error> {
     use ed25519_dalek::Signer;
 
-    let document = canonical_document(document, &CANONICALIZATION_LIMITS)?;
-    let proof_config = canonical_config(proof_config, &CANONICALIZATION_LIMITS)?;
-    let mut rows = quad_hashes(&document)
+    let (document, quads) = canonical_document(
+        document,
+        EDDSA_SHA256_MERKLE_SALTED_2026,
+        &CANONICALIZATION_LIMITS,
+    )?;
+    let proof_config = canonical_config(
+        proof_config,
+        EDDSA_SHA256_MERKLE_SALTED_2026,
+        &CANONICALIZATION_LIMITS,
+    )?;
+    let mut rows: Vec<_> = quad_hashes(&quads)?
+        .into_iter()
         .zip(document.split_inclusive('\n'))
-        .map(|(hash, line)| Ok((hash?, line)))
-        .collect::<Result<Vec<_>, Error>>()?;
+        .collect();
     rows.sort_unstable_by_key(|(hash, _)| *hash);
     let hashes: Vec<_> = rows.iter().map(|(hash, _)| *hash).collect();
     let message = document_message(&hashes, &proof_config, &salt)?;
@@ -250,22 +204,17 @@ fn check_credential(
     let signature = Signature::from_slice(signature).map_err(|_| Error("signature encoding"))?;
     check_key_encoding(key)?;
 
-    let configuration = canonical_config(&credential.proof_config, limits)?;
-    if configuration != credential.proof_config {
-        return Err(Error("configuration is not canonical"));
-    }
-    let canonical = canonical_document(&credential.document, limits)?;
-    let mut lines = credential.document.split_inclusive('\n');
-    let mut sorted: Vec<_> = lines.by_ref().take(limits.max_quads).collect();
-    if lines.next().is_some() {
-        return Err(Error("document line capacity"));
-    }
-    sorted.sort_unstable();
-    if !sorted.into_iter().eq(canonical.split_inclusive('\n')) {
-        return Err(Error("document is not canonical"));
-    }
-    let hashes = quad_hashes(&credential.document).collect::<Result<Vec<_>, _>>()?;
-    let message = document_message(&hashes, &configuration, salt)?;
+    check_configuration(
+        &credential.proof_config,
+        EDDSA_SHA256_MERKLE_SALTED_2026,
+        limits,
+    )?;
+    let hashes = quad_hashes(&check_document(
+        &credential.document,
+        EDDSA_SHA256_MERKLE_SALTED_2026,
+        limits,
+    )?)?;
+    let message = document_message(&hashes, &credential.proof_config, salt)?;
     key.verify_strict(&message, &signature)
         .map_err(|_| Error("signature rejected"))
 }
@@ -283,9 +232,12 @@ mod tests {
     use ed25519_dalek::SigningKey;
 
     const DOCUMENT: &str = "<urn:s> <urn:p> <urn:o> .\n";
-    const CONFIG: &str =
-        "<urn:p> <https://w3id.org/security#cryptosuite> \"eddsa-sha256-merkle-salted-2026\" .\n";
     const CYCLE: &str = "_:c14n0 <urn:p> _:c14n1 .\n_:c14n1 <urn:p> _:c14n0 .\n";
+
+    fn config() -> String {
+        let method = oxrdf::NamedNode::new_unchecked("urn:method");
+        crate::configuration(EDDSA_SHA256_MERKLE_SALTED_2026, &method, None)
+    }
 
     #[test]
     fn proof_value_length_precedes_canonicalization() {
@@ -298,7 +250,7 @@ mod tests {
         for len in [0, 63, 64, 95, 96, 97] {
             credential.signature.resize(len, 0);
             let error = if len == 96 {
-                Error("configuration canonicalization rejected")
+                Error("configuration parsing rejected")
             } else {
                 Error("signature and salt length")
             };
@@ -312,7 +264,7 @@ mod tests {
     #[test]
     fn verifier_bounds_document_canonicalization_work() {
         let key = SigningKey::from_bytes(&[7; 32]);
-        let credential = issue(CYCLE, CONFIG, &key, [9; 32]).unwrap();
+        let credential = issue(CYCLE, &config(), &key, [9; 32]).unwrap();
         let pk = key.verifying_key();
         assert!(verify(&credential, &pk));
         let limits = CanonicalizationLimits {
@@ -334,42 +286,47 @@ mod tests {
     }
 
     #[test]
-    fn verifier_bounds_configuration_canonicalization_work() {
-        let key = SigningKey::from_bytes(&[7; 32]);
-        let credential = issue(DOCUMENT, &format!("{CONFIG}{CYCLE}"), &key, [9; 32]).unwrap();
-        let pk = key.verifying_key();
-        assert!(verify(&credential, &pk));
+    fn configurations_are_bounded() {
+        let suite = EDDSA_SHA256_MERKLE_SALTED_2026;
+        let text = config();
+        let limits = CanonicalizationLimits {
+            max_input_bytes: text.len() - 1,
+            ..CANONICALIZATION_LIMITS
+        };
+        assert!(check_configuration(&text, suite, &CANONICALIZATION_LIMITS).is_ok());
+        assert_eq!(
+            check_configuration(&text, suite, &limits).err(),
+            Some(Error("configuration byte capacity"))
+        );
         let limits = CanonicalizationLimits {
             max_permutation_steps: 7,
             ..CANONICALIZATION_LIMITS
         };
+        // Labels apart from the configuration's keep the cycle symmetric.
+        let text = text + &CYCLE.replace("c14n", "cycle");
         assert_eq!(
-            check_credential(&credential, &pk, &limits),
+            canonical_config(&text, suite, &limits),
             Err(Error("configuration canonicalization rejected"))
         );
-        let limits = CanonicalizationLimits {
-            max_hndq_calls: 1,
-            ..CANONICALIZATION_LIMITS
-        };
         assert_eq!(
-            check_credential(&credential, &pk, &limits),
-            Err(Error("configuration canonicalization rejected"))
+            canonical_config(&text, suite, &CANONICALIZATION_LIMITS),
+            Err(Error("configuration members"))
         );
     }
 
     #[test]
     fn canonicalization_bounds_raw_and_canonical_nquads_bytes() {
+        let text = |document: &str, limits: &_| {
+            canonical_document(document, EDDSA_SHA256_MERKLE_SALTED_2026, limits).map(|d| d.0)
+        };
         let input = format!("\n{DOCUMENT}");
         let limits = CanonicalizationLimits {
             max_input_bytes: DOCUMENT.len(),
             ..CANONICALIZATION_LIMITS
         };
+        assert_eq!(text(DOCUMENT, &limits).as_deref(), Ok(DOCUMENT));
         assert_eq!(
-            canonical_document(DOCUMENT, &limits).as_deref(),
-            Ok(DOCUMENT)
-        );
-        assert_eq!(
-            canonical_document(&input, &limits),
+            text(&input, &limits),
             Err(Error("document canonicalization rejected"))
         );
 
@@ -379,13 +336,13 @@ mod tests {
             max_input_bytes: canonical.len(),
             ..CANONICALIZATION_LIMITS
         };
-        assert_eq!(canonical_document(input, &limits).as_deref(), Ok(canonical));
+        assert_eq!(text(input, &limits).as_deref(), Ok(canonical));
         let limits = CanonicalizationLimits {
             max_input_bytes: input.len(),
             ..limits
         };
         assert_eq!(
-            canonical_document(input, &limits),
+            text(input, &limits),
             Err(Error("document canonicalization rejected"))
         );
     }
@@ -394,7 +351,7 @@ mod tests {
     fn verifier_bounds_physical_document_lines_before_sorting() {
         let signer = SigningKey::from_bytes(&[7; 32]);
         let key = signer.verifying_key();
-        let mut credential = issue(DOCUMENT, CONFIG, &signer, [9; 32]).unwrap();
+        let mut credential = issue(DOCUMENT, &config(), &signer, [9; 32]).unwrap();
         let limits = CanonicalizationLimits {
             max_quads: 1,
             ..CANONICALIZATION_LIMITS
@@ -428,7 +385,7 @@ mod tests {
         assert_eq!(check_key_encoding(&key), Err(Error("public key encoding")));
         let credential = SignedCredential {
             document: DOCUMENT.into(),
-            proof_config: CONFIG.into(),
+            proof_config: config(),
             signature: vec![0; SIGNATURE_LENGTH + SALT_BYTES],
         };
         assert_eq!(

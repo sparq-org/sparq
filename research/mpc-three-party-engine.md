@@ -5,8 +5,9 @@ review has been done, and the crate's security tier does not change (sq-qhy4).
 
 ## Why a second engine
 
-The Shamir engine (`shared_table`, `oblivious_join`) runs all parties in one process with a trusted
-dealer. It holds each key bit as its own field element, and it sorts with a comparison network. That
+The Shamir engine (`shared_table`, `oblivious_join`) runs all parties in one process, by default with
+a trusted dealer. Some of its entry points can use joint randomness of the parties instead
+(`coin_toss`). It holds each key bit as its own field element, and it sorts with a comparison network. That
 makes it a good reference for any number of parties. It is not a way to run a query between machines,
 or on large tables.
 
@@ -411,7 +412,8 @@ whose pattern joins blocks that a holder can evaluate alone:
 
 One `GRAPH` block is the fact table and shares a variable with every other block. The others are
 register tables. Each holder runs one SELECT query for each table on its own graphs. The module's
-documentation has the full class, and it refuses everything else, with the reason.
+documentation has the full class, and it refuses everything else, with the reason. Filters take the
+effective boolean value of SPARQL 1.2, and a `VERSION` other than "1.2" is refused.
 
 **Agreement.** Each holder fixes its rows before it learns the run identifier.
 `SumQuery::rows` records a hash of the exact query bytes and the group terms in

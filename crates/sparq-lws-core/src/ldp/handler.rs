@@ -36,12 +36,15 @@ use axum::response::{IntoResponse, Response};
 use axum::Extension;
 
 use oxrdf::{NamedNode, Triple};
+use sparq_control_name::is_control_document_name;
 
 use crate::acl_cache::AclCache;
 use crate::auth::VerifiedToken;
 use crate::authz::wac::{Decision, ReadDecision, WacAuthorizer};
 use crate::authz::wac_allow::wac_allow_header;
-use crate::authz::{mode_for_operation, AccessMode};
+use crate::authz::{
+    mode_for_operation, names_control_document, write_also_requires_control, AccessMode,
+};
 use crate::error::ServerError;
 use crate::ldp::conditional;
 use crate::ldp::content::{
@@ -55,6 +58,7 @@ use crate::ldp::patch::{
 };
 use crate::ldp::range::{self, RangeOutcome};
 use crate::ldp::target::{parse_target, LdpTarget};
+use crate::ldp::write_gate::WriteGate;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::notifications::ws::link_headers;
 #[cfg(not(target_arch = "wasm32"))]
@@ -149,13 +153,17 @@ pub struct LdpState<S: Store> {
     #[cfg(all(feature = "crdt-sync", not(target_arch = "wasm32")))]
     pub crdt_limits: sparq_lws_ysync::Limits,
     pub store: S,
-    /// [GPT-5.6] sq-r1ei8: request-local snapshot barrier shared by LDP writes
-    /// and the optional SPARQL endpoint. Queries hold a read guard while they
-    /// assemble and evaluate; every mutation holds a write guard, so one server
-    /// instance cannot expose a dataset assembled across an interleaved write.
-    /// Compiled out with `sparql-endpoint`, including its dependency.
+    /// The process lifecycle, when served behind [`crate::drain::Drain::wrap`]: background store
+    /// maintenance stops once a drain or shutdown begins, before the final checkpoint.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub drain: Option<crate::drain::Drain>,
+    /// Every change to a resource holds the gate from its precondition check to its commit.
+    pub(crate) writes: WriteGate,
+    /// What one `/sparql` query may use (see [`set_sparql_limits`](Self::set_sparql_limits)).
     #[cfg(feature = "sparql-endpoint")]
-    sparql_snapshot: async_lock::RwLock<()>,
+    pub(crate) sparql_limits: crate::SparqlLimits,
+    #[cfg(feature = "sparql-endpoint")]
+    pub(crate) sparql_slots: crate::sparql_view::CpuSlots,
     /// The server's public base URL. PRIVATE on purpose: [`discovery_link_values`] is a cache derived
     /// from it at construction, so a post-construction mutation of `base_url` would desync the two
     /// (the cached discovery `Link` headers would advertise the OLD storage-description URL while
@@ -237,8 +245,11 @@ impl<S: Store> LdpState<S> {
             let discovery_link_values = build_discovery_link_values(&base_url);
             Self {
                 store,
+                writes: WriteGate::default(),
                 #[cfg(feature = "sparql-endpoint")]
-                sparql_snapshot: async_lock::RwLock::new(()),
+                sparql_limits: Default::default(),
+                #[cfg(feature = "sparql-endpoint")]
+                sparql_slots: Default::default(),
                 base_url,
                 www_authenticate: DEFAULT_WWW_AUTHENTICATE.to_string(),
                 acl_cache: AclCache::new(crate::acl_cache::DEFAULT_ACL_CACHE_CAPACITY),
@@ -259,8 +270,12 @@ impl<S: Store> LdpState<S> {
             #[cfg(feature = "crdt-sync")]
             crdt_limits: crate::crdt::limits_from_env().expect("valid CRDT limits"),
             store,
+            drain: None,
+            writes: WriteGate::default(),
             #[cfg(feature = "sparql-endpoint")]
-            sparql_snapshot: async_lock::RwLock::new(()),
+            sparql_limits: Default::default(),
+            #[cfg(feature = "sparql-endpoint")]
+            sparql_slots: Default::default(),
             base_url,
             notifications,
             www_authenticate: DEFAULT_WWW_AUTHENTICATE.to_string(),
@@ -299,18 +314,12 @@ impl<S: Store> LdpState<S> {
         &self.base_url
     }
 
-    /// Hold the server-local dataset stable while the SPARQL handler assembles
-    /// and evaluates a query. LDP reads do not need the barrier: their existing
-    /// per-resource read plan is already internally consistent.
+    /// Bound what one `/sparql` query may use. Refused when the barrier budget is out of range.
     #[cfg(feature = "sparql-endpoint")]
-    pub(crate) async fn sparql_snapshot_read(&self) -> async_lock::RwLockReadGuard<'_, ()> {
-        self.sparql_snapshot.read().await
-    }
-
-    /// Serialize an LDP mutation against in-flight SPARQL dataset snapshots.
-    #[cfg(feature = "sparql-endpoint")]
-    pub(crate) async fn sparql_snapshot_write(&self) -> async_lock::RwLockWriteGuard<'_, ()> {
-        self.sparql_snapshot.write().await
+    pub fn set_sparql_limits(&mut self, limits: crate::SparqlLimits) -> Result<(), String> {
+        limits.validate()?;
+        self.sparql_limits = limits;
+        Ok(())
     }
 
     /// Replace the base URL, REBUILDING the derived discovery-link cache so the two never desync.
@@ -359,7 +368,8 @@ impl<S: Store> LdpState<S> {
         origin: Option<&str>,
     ) -> Result<std::collections::BTreeSet<AccessMode>, ServerError> {
         let required = mode_for_operation(method, &target.iri, target.is_container);
-        self.authorize_mode(target, required, token, origin).await
+        self.authorize_mode(&target.iri, required, token, origin)
+            .await
     }
 
     /// Single-pass READ authorization over ONE combined read-plan round-trip (read-2 —
@@ -473,25 +483,48 @@ impl<S: Store> LdpState<S> {
     /// sequential k+1 per-candidate probes (see [`authorize_planned_iri`](Self::authorize_planned_iri)).
     async fn authorize_mode(
         &self,
-        target: &LdpTarget,
+        target_iri: &str,
         required: AccessMode,
         token: &VerifiedToken,
         origin: Option<&str>,
     ) -> Result<std::collections::BTreeSet<AccessMode>, ServerError> {
         // An `.acl` resource is governed by Control regardless of the operation/content.
-        let required = if crate::authz::is_acl_resource(&target.iri) {
+        let required = if crate::authz::is_acl_resource(target_iri) {
             AccessMode::Control
         } else {
             required
         };
         match self
-            .authorize_planned_iri(&target.iri, required, token, origin)
+            .authorize_planned_iri(target_iri, required, token, origin)
             .await?
         {
             Decision::Allow(modes) => Ok(modes),
             Decision::Unauthenticated => Err(self.unauthenticated()),
             Decision::Forbidden => Err(ServerError::Forbidden),
         }
+    }
+
+    /// [`authorize_mode`](Self::authorize_mode) for a write that can create `target_iri`: where the
+    /// name is another spelling of an access-control document's, the requester needs `required` AND
+    /// `acl:Control` ([`write_also_requires_control`]).
+    pub(crate) async fn authorize_write(
+        &self,
+        target_iri: &str,
+        required: AccessMode,
+        token: &VerifiedToken,
+        origin: Option<&str>,
+    ) -> Result<std::collections::BTreeSet<AccessMode>, ServerError> {
+        let granted = self
+            .authorize_mode(target_iri, required, token, origin)
+            .await?;
+        if write_also_requires_control(target_iri) && !granted.contains(&AccessMode::Control) {
+            return Err(if token.web_id.is_none() {
+                self.unauthenticated()
+            } else {
+                ServerError::Forbidden
+            });
+        }
+        Ok(granted)
     }
 
     /// Run WAC for an EXPLICIT (`target_iri`, mode), where `target_iri` may be a synthetic container
@@ -587,6 +620,9 @@ impl<S: Store> LdpState<S> {
     /// unprovisioned store whose root container is absent) there is no container whose membership is
     /// being mutated, so the check is skipped — exactly as DELETE skips its parent check on a `None`
     /// nearest-parent. The access decision reads only ancestor `.acl` resources (never the target).
+    ///
+    /// A missing intermediate container whose name reads as an access-control document takes
+    /// `acl:Control`, as creating it by its own PUT does.
     async fn authorize_container_modification(
         &self,
         target_iri: &str,
@@ -597,7 +633,18 @@ impl<S: Store> LdpState<S> {
         if crate::authz::is_acl_resource(target_iri) {
             return Ok(());
         }
-        if let Some(container) = self.nearest_existing_container(target_iri).await? {
+        let nearest = self.nearest_existing_container(target_iri).await?;
+        // A missing ancestor container is created with the target, so its name takes the mode a PUT
+        // of that container would.
+        let first_missing = nearest.as_ref().map_or(self.base_url.len(), String::len);
+        for (slash, _) in target_iri.trim_end_matches('/').match_indices('/') {
+            let ancestor = &target_iri[..=slash];
+            if ancestor.len() > first_missing && names_control_document(ancestor) {
+                self.authorize_iri(ancestor, AccessMode::Control, token, origin)
+                    .await?;
+            }
+        }
+        if let Some(container) = nearest {
             self.authorize_iri(&container, AccessMode::Append, token, origin)
                 .await?;
         }
@@ -958,8 +1005,8 @@ async fn serve_read_once<S: Store>(
     add_acl_link(&mut out, &target);
     // WAC-Allow (Solid Protocol): advertise the requester's + the public's effective access modes for
     // this target. Both audiences were resolved by `authorize_read` above in the SAME pass as the
-    // access decision (no second ACL walk/read/parse) — `perms` is serialised directly.
-    let wac_allow = wac_allow_header(&perms);
+    // access decision (no second ACL walk/read/parse).
+    let wac_allow = wac_allow_header(&perms.advertised_for(&target.iri));
     set_str(&mut out, HeaderName::from_static("wac-allow"), &wac_allow);
 
     // READ preconditions (RFC 9110 §13), evaluated AFTER authorization (so a 304 can never leak the
@@ -1130,8 +1177,7 @@ pub async fn put_handler<S: Store>(
     // The name alone decides this refusal, before any lock is taken.
     let target = parse_target(&state.base_url, uri.path())?;
     refuse_repeated_slash_write(&state.base_url, &target)?;
-    #[cfg(feature = "sparql-endpoint")]
-    let _snapshot_guard = state.sparql_snapshot_write().await;
+    let _change = state.writes.change().await;
 
     // WAC for PUT — EXISTENCE-NON-DISCLOSURE (`research/lws-design-records.md` §6): a PUT requires
     // `acl:Write` on the TARGET's effective ACL (inherited via `acl:default` for a not-yet-existing
@@ -1149,13 +1195,16 @@ pub async fn put_handler<S: Store>(
     //    a server-opaque, collision-free name — the containment-mutating create primitive). Documented
     //    in the ADR.
     //  - **`.acl` target**: routes to `acl:Control` on the protected resource (managing access rules) —
-    //    `mode_for_operation`/`authorize` already override the mode to Control for an `.acl`.
+    //    `authorize_write` overrides the mode to Control for an `.acl`, and asks for Control as well
+    //    as Write for any other spelling of an access-control document's name.
     //
     // Authorize BEFORE any target-dependent `meta()`/existence probe (the V1 timing closure): the
     // under-authorized denial is returned with no observable dependence on whether the target exists,
     // and the access decision itself reads ONLY `.acl` resources (never the target's own bytes/meta).
     let origin = request_origin(&headers);
-    let granted = state.authorize("PUT", &target, &token, origin).await?;
+    let granted = state
+        .authorize_write(&target.iri, AccessMode::Write, &token, origin)
+        .await?;
 
     // V4 (`research/lws-design-records.md` §6): a conditional precondition is a
     // CONTENT/MEMBERSHIP-derived validator — a requester lacking `acl:Read` on the target must NOT
@@ -1288,8 +1337,7 @@ pub async fn post_handler<S: Store>(
     // The name alone decides this refusal, before any lock is taken.
     let container = parse_target(&state.base_url, uri.path())?;
     refuse_repeated_slash_write(&state.base_url, &container)?;
-    #[cfg(feature = "sparql-endpoint")]
-    let _snapshot_guard = state.sparql_snapshot_write().await;
+    let _change = state.writes.change().await;
     // WAC: a POST to a container requires `acl:Append` on the container (a writer also satisfies it).
     // Anonymous ⇒ 401, authenticated-but-unauthorized ⇒ 403. Authorize BEFORE the container-shape /
     // existence checks so an unauthorized caller cannot probe existence (the read-access POST cases
@@ -1359,46 +1407,39 @@ pub async fn post_handler<S: Store>(
 
     // The sanitised Slug STEM (the caller's name hint; `None` if no usable Slug). The mint uses it ONLY
     // as a prefix of an opaque, collision-free name (V2 — see `mint_child_iri`), so the final segment
-    // never equals the verbatim Slug. The `.acl`-intent guard below is checked against THIS STEM (the
-    // caller's intent) rather than the post-opaque minted IRI.
+    // never equals the verbatim Slug. The guard below is checked against the caller's intent (the Slug
+    // and this stem) rather than the post-opaque minted IRI.
     let slug = header_str(&headers, HeaderName::from_static("slug"));
     let stem = slug.and_then(sanitise_slug);
 
     // SECURITY (privilege-escalation guard): a POST authorizes only `acl:Append`/`Write` on the
-    // CONTAINER — never `acl:Control`. `sanitise_slug` keeps `.`, so a `Slug: secret.acl` carries the
-    // INTENT to mint an ACL auxiliary. Even though V2's opaque-suffix mint would now produce a benign
-    // `…/secret.acl-<opaque>` (which the WAC resolver — exact `.acl` suffix only — never reads as an
-    // ACL, so the escalation is already structurally defused), we STILL refuse the request: rejecting
-    // the INTENT keeps a single, clear contract — "an Append-only POST cannot author an `.acl`" — and
-    // is belt-and-braces against any future mint change that might preserve the suffix. A create of a
-    // `.acl` is a Control operation; the Control-gated PUT/PATCH of an `.acl` is the only legitimate
-    // path. The check is on the SANITISED STEM (the caller's intent, covering the case-variant
-    // `secret.ACL` via the case-insensitive `is_acl_auxiliary_suffix`).
+    // CONTAINER — never `acl:Control`. A Slug naming an access-control document carries the INTENT to
+    // mint one. The opaque suffix (V2) already keeps the minted name from being an `.acl` the WAC
+    // resolver reads, but we STILL refuse the request: rejecting the INTENT keeps a single, clear
+    // contract — "a POST cannot author an access-control document" — and holds under any future mint
+    // change that might preserve the suffix. The Control-gated PUT/PATCH is the only way to one.
+    //
+    // The rule is the one `sparq-solid` applies to a create (`is_control_document_name`: `.acl` and
+    // `.acr`, in any case or percent-encoding). It is asked of the Slug as sent, since sanitising
+    // drops the `%` of an encoded name, and of the sanitised stem, since sanitising can also join a
+    // suffix (`secret.a cl`).
     //
     // The denial uses the REQUESTER's denial shape — 401 + `WWW-Authenticate` for an anonymous caller,
     // 403 for an authenticated one — IDENTICAL to every other POST denial. (POST authorization already
     // ran above, so an anonymous caller without public `acl:Append` is already 401'd before here; this
-    // matters only for a PUBLIC-append container where an anonymous caller CAN reach this guard, and
-    // there the anonymous denial must still carry the auth challenge, not a bare 403 — keeping the
-    // denial surface uniform so the `.acl`-intent case is indistinguishable in shape from any other
-    // unauthorized POST. The guard is intent-based, not existence-based: `secret.acl` and `benign.acl`
-    // are refused regardless of what exists, so it is never an existence oracle.)
-    //
-    // SCOPE: `.acl` ONLY. A name ending in `.meta` is refused for every method by `parse_target`
-    // (it is where the LWS surface keeps a linkset record), and a POST never mints one: the minted
-    // name is the stem followed by an opaque suffix, so a `secret.meta` stem is harmless here. Any
-    // other auxiliary that becomes load-bearing MUST be guarded UNIFORMLY across
-    // POST/PUT/PATCH/DELETE/read — not POST-only (see `is_acl_auxiliary_suffix`).
-    if let Some(s) = &stem {
-        // Check the `.acl` suffix on the bare stem (a leaf segment with no scheme/slashes). A trailing
-        // `/` is not part of a sanitised stem, so this catches `secret.acl`/`secret.ACL` directly.
-        if crate::authz::is_acl_auxiliary_suffix(s) {
-            return Err(if token.web_id.is_none() {
-                state.unauthenticated()
-            } else {
-                ServerError::Forbidden
-            });
-        }
+    // matters only for a PUBLIC-append container where an anonymous caller CAN reach this guard.) The
+    // guard is intent-based, not existence-based: it never consults what exists, so it is never an
+    // existence oracle.
+    if [slug, stem.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(is_control_document_name)
+    {
+        return Err(if token.web_id.is_none() {
+            state.unauthenticated()
+        } else {
+            ServerError::Forbidden
+        });
     }
 
     // Mint the child IRI from the (guarded) stem: an opaque, collision-free name prefixed by the stem,
@@ -1472,8 +1513,7 @@ pub(crate) async fn delete_resource<S: Store>(
     headers: HeaderMap,
     trash_post: bool,
 ) -> Result<Response, ServerError> {
-    #[cfg(feature = "sparql-endpoint")]
-    let _snapshot_guard = state.sparql_snapshot_write().await;
+    let _change = state.writes.change().await;
     let target = parse_target(&state.base_url, uri.path())?;
 
     // WAC for DELETE (Solid WAC write-access matrix). Authorize BEFORE the existence check so an
@@ -1495,7 +1535,7 @@ pub(crate) async fn delete_resource<S: Store>(
     };
     let origin = request_origin(&headers);
     let granted = state
-        .authorize_mode(&target, target_mode, &token, origin)
+        .authorize_mode(&target.iri, target_mode, &token, origin)
         .await?;
     if !is_acl {
         let parent = state.nearest_existing_container(&target.iri).await?;
@@ -1680,8 +1720,7 @@ pub async fn patch_handler<S: Store>(
     // The name alone decides this refusal, before any lock is taken.
     let target = parse_target(&state.base_url, uri.path())?;
     refuse_repeated_slash_write(&state.base_url, &target)?;
-    #[cfg(feature = "sparql-endpoint")]
-    let _snapshot_guard = state.sparql_snapshot_write().await;
+    let _change = state.writes.change().await;
 
     // Select the PATCH language from the Content-Type (ABSENT ⇒ 400, unsupported ⇒ 415) and parse the
     // document. `text/n3` is the Solid N3 Patch; `application/sparql-update` is the INSERT/DELETE DATA
@@ -1706,7 +1745,8 @@ pub async fn patch_handler<S: Store>(
     // under-authorized requester:
     //  - an INSERT-ONLY patch (no `solid:deletes`) needs `acl:Append`;
     //  - a patch with ANY delete needs `acl:Write` (a delete removes existing triples);
-    //  - an `.acl` target needs `acl:Control` (the `authorize_mode` override).
+    //  - an `.acl` target needs `acl:Control` (the `authorize_mode` override); any other spelling of
+    //    an access-control document's name needs `acl:Control` too (`authorize_write`).
     //
     // This UNIFIES the prior create-vs-modify split (which authorized create-on-PATCH via
     // `authorize_create` = parent-`acl:Append`). That split was the **V3** existence oracle: an agent
@@ -1729,7 +1769,7 @@ pub async fn patch_handler<S: Store>(
         AccessMode::Append
     };
     let granted = state
-        .authorize_mode(&target, required, &token, origin)
+        .authorize_write(&target.iri, required, &token, origin)
         .await?;
 
     // V4 (`research/lws-design-records.md` §6) — the `solid:where` READ-gate. A patch carrying a
@@ -2774,32 +2814,6 @@ mod tests {
             iri: iri.to_string(),
             is_container: iri.ends_with('/'),
         }
-    }
-
-    #[cfg(feature = "sparql-endpoint")]
-    #[tokio::test]
-    async fn sparql_snapshot_read_guard_blocks_an_ldp_write_guard() {
-        // [GPT-5.6] sq-r1ei8 mutation witness: replacing the shared barrier
-        // with independent guards lets this writer finish during the snapshot.
-        let store = CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
-        let state = Arc::new(LdpState::new(store, "https://pod.example"));
-        let read = state.sparql_snapshot_read().await;
-        let writer_state = Arc::clone(&state);
-        let mut writer = tokio::spawn(async move {
-            let _write = writer_state.sparql_snapshot_write().await;
-        });
-
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(20), &mut writer)
-                .await
-                .is_err(),
-            "an LDP mutation must wait until the query snapshot is released"
-        );
-        drop(read);
-        tokio::time::timeout(std::time::Duration::from_secs(1), writer)
-            .await
-            .expect("writer resumes after the snapshot")
-            .expect("writer task completes");
     }
 
     fn link_values(headers: &HeaderMap) -> Vec<String> {

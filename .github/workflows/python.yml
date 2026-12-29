@@ -81,6 +81,11 @@ jobs:
         # NOTE: this lean wheel is built WITHOUT `--features arrow` and WITHOUT pyarrow, so
         # test_arrow.py auto-skips here; the dedicated `arrow` job below exercises that path.
         run: pytest crates/sparq-py/tests -q -m "not bench"
+      - name: Install IPython
+        # Only now: the run above shows that the package works without it.
+        run: pip install --require-hashes -r .github/requirements/python-notebook.txt
+      - name: Run notebook-magic tests
+        run: pytest crates/sparq-py/tests/test_notebook.py -q
 
   arrow:
     # sq-lt1ml (gh-910): the opt-in Arrow export lane. Builds the wheel WITH

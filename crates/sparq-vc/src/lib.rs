@@ -79,9 +79,11 @@
 //!   `keyAgreement` (which expand to `sec:…Method`) or with an absolute-IRI
 //!   purpose no longer verify and must be re-signed — there is no fallback.
 //!   Other bare purpose terms are now rejected. This is lexical validation only.
-//! - **Not checked by this signature-only API:** issuer/controller key
-//!   authorization, the expected purpose, `domain`, `challenge` or `created`
-//!   window, and credential status — enforce them on [`VerifiedProof::config`].
+//! - **Not checked by this signature-only API:** that the signer is the issuer you
+//!   expect, the expected purpose, `domain` or `challenge`, the `created` to `expires`
+//!   window (see [`check_validity`]), and credential status — enforce them on
+//!   [`VerifiedProof::config`]. The [`did::DidResolver`] decides whether the key is
+//!   authorized for the purpose.
 //!   Only [`ProofConfig`]'s typed fields are representable; a caller mapping a
 //!   JSON-LD `proof` node must itself reject proof options and `@context`
 //!   mappings outside that subset.
@@ -132,8 +134,12 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+pub mod credential;
 pub mod did;
 pub mod ecdsa;
+#[cfg(feature = "jsonld")]
+#[cfg_attr(docsrs, doc(cfg(feature = "jsonld")))]
+pub mod jsonld;
 pub mod mldsa;
 mod quantum;
 pub use mldsa::SUITE as MLDSA44_RDFC_2024;
@@ -145,7 +151,8 @@ mod proof_options;
 mod suite;
 
 pub use proof_options::{
-    validate_created, validate_created_zoned, ProofOptionError, SUPPORTED_PURPOSE_TERMS,
+    check_validity, validate_created, validate_created_zoned, ProofOptionError, ValidityError,
+    SUPPORTED_PURPOSE_TERMS,
 };
 #[cfg(feature = "vc-api")]
 pub use suite::api;

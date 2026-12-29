@@ -1,11 +1,12 @@
 //! Access-controlled LWS query view; the protocol implementation is shared with Solid.
 
 use super::{access::Action, method_not_allowed, problem, Agent, LwsRequest, LwsState};
-use crate::error::ServerError;
-use crate::ldp::content::{classify, parse_to_triples, RdfFormat};
-use crate::sparql_protocol::{self as protocol, AuthorizedDataset};
+use crate::error::{ServerError, ServerResult};
+use crate::ldp::content::{classify, RdfFormat};
+use crate::sparql_protocol as protocol;
+use crate::sparql_view::{self, CpuStage, Deadline, QueryRefusal, Surface, View, ViewSource};
 use crate::store::Store;
-use axum::http::{header, Method, StatusCode};
+use axum::http::{header, Method};
 use axum::response::Response;
 use bytes::Bytes;
 use oxrdf::NamedNode;
@@ -13,150 +14,14 @@ use std::collections::BTreeSet;
 
 pub(super) const PATH: &str = "/.lws/sparql";
 
-struct Document {
-    scope: usize,
-    name: NamedNode,
-    format: RdfFormat,
-    body: Bytes,
-}
-
-struct AssembledView {
-    graph_names: Vec<String>,
-    documents: Vec<Document>,
-}
-
-#[cfg(test)]
-pub(super) struct EvaluationGate {
-    entered: std::sync::Arc<tokio::sync::Semaphore>,
-    release: std::sync::mpsc::Receiver<()>,
-}
-
-#[cfg(test)]
-impl EvaluationGate {
-    fn wait(self) {
-        self.entered.add_permits(1);
-        let _ = self.release.recv_timeout(std::time::Duration::from_secs(5));
-    }
-}
-
-#[cfg(test)]
-pub(super) type ParsingGate = EvaluationGate;
-
 pub(super) async fn handle<S: Store + 'static>(
     state: &LwsState<S>,
     req: &LwsRequest,
     agent: &Agent,
 ) -> Response {
-    let deadline = state
-        .cfg
-        .sparql_timeout
-        .and_then(|within| std::time::Instant::now().checked_add(within));
-    let run = async {
-        if !matches!(req.method, Method::GET | Method::POST) {
-            return method_not_allowed("GET, POST");
-        }
-        let request = match req.method {
-            Method::GET => {
-                protocol::parse_parameters(req.query.as_deref().unwrap_or_default().as_bytes())
-            }
-            _ if req.header(header::CONTENT_TYPE).is_some_and(|ct| {
-                ct.split(';')
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .eq_ignore_ascii_case("application/sparql-update")
-            }) =>
-            {
-                return method_not_allowed("GET, POST")
-            }
-            _ => protocol::parse_post(req.query.as_deref(), &req.headers, &req.body),
-        };
-        let request = match request {
-            Ok(request) => request,
-            Err(protocol::ProtocolError::Update) => return method_not_allowed("GET, POST"),
-            Err(protocol::ProtocolError::Other(error)) => return protocol_error(error),
-        };
-        if request.is_update() {
-            return method_not_allowed("GET, POST");
-        }
-        let parsed = match protocol::prepare(request) {
-            Ok(parsed) => parsed,
-            Err(error) => return protocol_error(error),
-        };
-        let mut budget = sparq_engine::QueryBudget::unlimited();
-        budget.deadline = deadline;
-        let mut attempts = 0;
-        loop {
-            let barrier = attempts >= super::snapshot::OPTIMISTIC_ATTEMPTS;
-            let assemble_view = async {
-                let snapshot = state.store.snapshot(barrier).await?;
-                let assembled = assemble(state, agent, deadline).await;
-                let unchanged = snapshot.unchanged();
-                // Parsing and evaluation use only owned data. Release admission after
-                // validating assembly, including when this attempt returned an error.
-                drop(snapshot);
-                unchanged.then_some(assembled)
-            };
-            let assembled = if barrier {
-                match tokio::time::timeout(state.cfg.sparql_barrier_budget, assemble_view).await {
-                    Ok(assembled) => assembled,
-                    Err(_) => {
-                        return super::resources::retry_later(
-                            "the storage is too busy to assemble a consistent view now",
-                        )
-                    }
-                }
-            } else {
-                assemble_view.await
-            };
-            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-                return problem(StatusCode::GATEWAY_TIMEOUT, None);
-            }
-            let Some(assembled) = assembled else {
-                attempts += 1;
-                tokio::task::yield_now().await;
-                continue;
-            };
-            let view = match assembled {
-                Ok(view) => view,
-                Err(response) => return response,
-            };
-            let headers = req.headers.clone();
-            #[cfg(test)]
-            let parsing = state.sparql_parsing.lock().unwrap().take();
-            #[cfg(test)]
-            let evaluation = state.sparql_evaluation.lock().unwrap().take();
-            let answer = tokio::task::spawn_blocking(move || {
-                #[cfg(test)]
-                if let Some(gate) = parsing {
-                    gate.wait();
-                }
-                let dataset = parse_view(view)?;
-                #[cfg(test)]
-                if let Some(gate) = evaluation {
-                    gate.wait();
-                }
-                let mut selected = parsed;
-                selected.restrict_named(&dataset.graph_names);
-                protocol::evaluate(selected, &dataset, &headers, &budget, true)
-            })
-            .await;
-            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-                return problem(StatusCode::GATEWAY_TIMEOUT, None);
-            }
-            return match answer {
-                Ok(Ok(response)) => response,
-                Ok(Err(error)) => protocol_error(error),
-                Err(_) => problem(StatusCode::INTERNAL_SERVER_ERROR, None),
-            };
-        }
-    };
-    let mut response = match deadline {
-        Some(deadline) => tokio::time::timeout_at(deadline.into(), run)
-            .await
-            .unwrap_or_else(|_| problem(StatusCode::GATEWAY_TIMEOUT, None)),
-        None => run.await,
-    };
+    let mut response = respond(state, req, agent)
+        .await
+        .unwrap_or_else(|refusal| refusal.mark(problem(refusal.status(), refusal.detail())));
     super::add_link(
         response.headers_mut(),
         &state.cfg.storage(),
@@ -166,32 +31,87 @@ pub(super) async fn handle<S: Store + 'static>(
     response
 }
 
-fn protocol_error(error: ServerError) -> Response {
-    // Storage diagnostics never become a query response. Query syntax/negotiation errors
-    // concern only the supplied query and the caller's already assembled view.
-    let detail = match &error {
-        ServerError::BadRequest(message) | ServerError::UnsupportedMediaType(message) => {
-            Some(message.as_str())
+async fn respond<S: Store + 'static>(
+    state: &LwsState<S>,
+    req: &LwsRequest,
+    agent: &Agent,
+) -> Result<Response, QueryRefusal> {
+    let deadline = Deadline::new(&state.cfg.sparql);
+    let request = match req.method {
+        Method::GET => {
+            protocol::parse_parameters(req.query.as_deref().unwrap_or_default().as_bytes())
         }
-        _ => None,
+        Method::POST
+            if !req.header(header::CONTENT_TYPE).is_some_and(|ct| {
+                ct.split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .eq_ignore_ascii_case("application/sparql-update")
+            }) =>
+        {
+            protocol::parse_post(req.query.as_deref(), &req.headers, &req.body)
+        }
+        _ => return Ok(method_not_allowed("GET, POST")),
     };
-    problem(error.status(), detail)
+    let request = match request {
+        Err(protocol::ProtocolError::Update) => return Ok(method_not_allowed("GET, POST")),
+        request => request?,
+    };
+    if request.is_update() {
+        return Ok(method_not_allowed("GET, POST"));
+    }
+    let query = protocol::prepare(request)?;
+    let cpu = CpuStage {
+        slots: &state.sparql_slots,
+        admission: req.admission.clone(),
+        #[cfg(test)]
+        gates: std::mem::take(&mut *state.sparql_gates.lock().unwrap()),
+    };
+    sparql_view::answer(
+        &AgentView { state, agent },
+        query,
+        &req.headers,
+        &state.cfg.sparql,
+        deadline,
+        cpu,
+    )
+    .await
+}
+
+struct AgentView<'a, S: Store> {
+    state: &'a LwsState<S>,
+    agent: &'a Agent,
+}
+
+#[async_trait::async_trait]
+impl<S: Store + 'static> ViewSource for AgentView<'_, S> {
+    const SURFACE: Surface = Surface::Lws;
+
+    async fn collect(
+        &self,
+        barrier: bool,
+        deadline: Deadline,
+    ) -> Option<Result<View, QueryRefusal>> {
+        let snapshot = self.state.store.snapshot(barrier).await?;
+        let stopped = || deadline.passed() || !snapshot.unchanged();
+        let view = assemble(self.state, self.agent, stopped).await;
+        snapshot.unchanged().then_some(view)
+    }
 }
 
 async fn assemble<S: Store + 'static>(
     state: &LwsState<S>,
     agent: &Agent,
-    deadline: Option<std::time::Instant>,
-) -> Result<AssembledView, Response> {
+    stopped: impl Fn() -> bool,
+) -> Result<View, QueryRefusal> {
     let root = state.cfg.storage();
     let mut queue = vec![root.clone()];
     let mut seen = BTreeSet::new();
-    let mut names = Vec::new();
-    let mut documents = Vec::new();
-    let mut rdf_bytes = 0usize;
+    let mut view = View::new(&state.cfg.sparql);
     while let Some(uri) = queue.pop() {
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            return Err(problem(StatusCode::GATEWAY_TIMEOUT, None));
+        if stopped() {
+            return Err(QueryRefusal::Timeout);
         }
         if !uri.starts_with(&root)
             || super::names_record(&uri)
@@ -200,83 +120,57 @@ async fn assemble<S: Store + 'static>(
                 .strip_prefix(&root)
                 .is_some_and(|p| p.starts_with(".well-known/"))
             || !seen.insert(uri.clone())
-            || !state.visible(&uri)
         {
             continue;
+        }
+        // Set aside until a stuck change is put back: what it holds cannot be told now.
+        if !state.visible(&uri) {
+            return Err(QueryRefusal::Busy);
         }
         // Traverse containment regardless of permission on the container; membership itself
         // is never emitted, and a child may have its own independent grant.
         if uri.ends_with('/') {
-            let Ok(children) = state.store.list_children(&uri).await else {
-                continue;
-            };
-            queue.extend(children.into_iter().map(|child| child.as_str().to_string()));
-        }
-        if !state.allowed(Action::Read, &uri, agent).await {
-            continue;
-        }
-        let Ok(Some(meta)) = state.store.meta(&uri).await else {
-            continue;
-        };
-        let Ok(name) = NamedNode::new(uri.clone()) else {
-            continue;
-        };
-        let mut document = None;
-        if !uri.ends_with('/') {
-            if let Ok(format) = classify(Some(&meta.content_type)) {
-                // Account only authorized RDF, including malformed documents, before parsing.
-                let remaining = state.cfg.sparql_max_bytes.saturating_sub(rdf_bytes);
-                let Ok(body) = state.store.read_at(&uri, &meta).await else {
-                    continue;
-                };
-                if body.len() > remaining {
-                    return Err(problem(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        Some("query RDF byte limit exceeded"),
-                    ));
-                }
-                rdf_bytes += body.len();
-                document = Some((format, body));
+            let children = sparql_view::read(&uri, || state.store.list_children(&uri)).await?;
+            for child in children.into_iter().flatten() {
+                // Kept in `queue`, then in `seen`.
+                view.hold_name(child.as_str(), 1)?;
+                queue.push(child.as_str().to_string());
             }
         }
-        if names.len() >= state.cfg.sparql_max_resources {
-            return Err(problem(
-                StatusCode::INSUFFICIENT_STORAGE,
-                Some("query resource limit exceeded"),
-            ));
-        }
-        let scope = names.len();
-        names.push(uri);
-        if let Some((format, body)) = document {
-            documents.push(Document {
-                scope,
-                name,
-                format,
-                body,
-            });
-        }
+        let resource = sparql_view::read(&uri, || authorized_resource(state, agent, &uri)).await?;
+        let Some(document) = resource.flatten() else {
+            continue;
+        };
+        let Ok(name) = NamedNode::new(uri) else {
+            continue;
+        };
+        view.admit(name, document)?;
     }
-    Ok(AssembledView {
-        graph_names: names,
-        documents,
-    })
+    Ok(view)
 }
 
-fn parse_view(view: AssembledView) -> Result<AuthorizedDataset, ServerError> {
-    let mut nquads = String::new();
-    for Document {
-        scope,
-        name,
-        format,
-        body,
-    } in view.documents
-    {
-        let triples = parse_to_triples(format, &body, name.as_str()).unwrap_or_default();
-        for triple in protocol::scope_blank_nodes(triples, scope) {
-            protocol::write_quad(&mut nquads, &triple, &name);
-        }
+/// The resource at `uri` with its RDF document if it has one, or `None` when `agent` may not
+/// read it or nothing is there. A failed read or decision is an error, never `None`. Metadata that
+/// was read but does not parse denies, as in every access check.
+async fn authorized_resource<S: Store + 'static>(
+    state: &LwsState<S>,
+    agent: &Agent,
+    uri: &str,
+) -> ServerResult<Option<Option<(RdfFormat, Bytes)>>> {
+    match state.check(Action::Read, uri, agent).await {
+        Ok(true) => {}
+        Ok(false) | Err(ServerError::InvalidMetadata(_)) => return Ok(None),
+        Err(error) => return Err(error),
     }
-    protocol::dataset(&nquads, view.graph_names)
+    let Some(meta) = state.store.meta(uri).await? else {
+        return Ok(None);
+    };
+    let format = classify(Some(&meta.content_type)).ok();
+    let Some(format) = format.filter(|_| !uri.ends_with('/')) else {
+        return Ok(Some(None));
+    };
+    let body = state.store.read_at(uri, &meta).await?;
+    Ok(Some(Some((format, body))))
 }
 
 #[cfg(test)]
@@ -285,9 +179,12 @@ mod tests {
         access, records, test_store::FlakyStore, tokens, LwsConfig, ResourceMeta, LWS_JSON,
     };
     use super::*;
+    use crate::app::{with_overload_layers, OverloadConfig};
+    use crate::sparql_view::{CpuGate, CpuGates};
+    use crate::SparqlLimits;
     use axum::{
-        body::{to_bytes, Body, Bytes},
-        http::Request,
+        body::{to_bytes, Body},
+        http::{Request, StatusCode},
         Router,
     };
     use serde_json::{json, Value};
@@ -313,7 +210,7 @@ mod tests {
     ) -> (LwsState<FlakyStore>, Router) {
         let mut cfg = LwsConfig::new(BASE);
         cfg.owner = Some(WRITER.into());
-        cfg.sparql_timeout = Some(timeout);
+        cfg.sparql.timeout = Some(timeout);
         configure(&mut cfg);
         let state = LwsState::new(FlakyStore::new(), cfg).await.unwrap();
         for name in ["a", "b"] {
@@ -479,10 +376,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unreadable_decision_or_listing_fails_the_query_instead_of_dropping_a_graph() {
+        let (state, app) = fixture(Duration::from_secs(4)).await;
+        for (fault, of) in [
+            (
+                &state.store.fail_read_of,
+                super::super::meta_key(&format!("{BASE}/b")),
+            ),
+            (&state.store.fail_list_of, state.cfg.storage()),
+        ] {
+            *fault.lock().unwrap() = Some(of);
+            let response = query(&state, app.clone()).await;
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            *fault.lock().unwrap() = None;
+        }
+        assert_generation(query(&state, app).await).await;
+    }
+
+    /// Access checks deny on metadata that does not parse; a retry would never help.
+    #[tokio::test]
+    async fn malformed_metadata_denies_its_resource_and_fails_no_query() {
+        const STRANGER: &str = "https://id.example/stranger";
+        const GRAPHS: &str = "SELECT ?g { GRAPH ?g { ?s ?p ?o } }";
+        let (state, app) = fixture(Duration::from_secs(4)).await;
+        let record = super::super::meta_key(&format!("{BASE}/b"));
+        let malformed = Bytes::from_static(b"{not json");
+        state
+            .store
+            .write(&record, malformed, LWS_JSON)
+            .await
+            .unwrap();
+        for (who, graphs) in [
+            (READER, BTreeSet::from([format!("{BASE}/a")])),
+            (STRANGER, BTreeSet::new()),
+        ] {
+            let response = call(&state, app.clone(), who, "POST", PATH, GRAPHS).await;
+            assert_eq!(response.status(), StatusCode::OK, "{who}");
+            let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let data: Value = serde_json::from_slice(&bytes).unwrap();
+            let rows = data["results"]["bindings"].as_array().unwrap();
+            let seen = rows
+                .iter()
+                .map(|r| r["g"]["value"].as_str().unwrap().to_owned());
+            assert_eq!(seen.collect::<BTreeSet<_>>(), graphs, "{who}");
+        }
+    }
+
+    #[tokio::test]
     async fn writes_complete_when_barrier_assembly_spends_its_budget() {
         let budget = Duration::from_millis(100);
         let (state, app) = fixture_with(Duration::from_secs(4), |cfg| {
-            cfg.sparql_barrier_budget = budget;
+            cfg.sparql.barrier_budget = Some(budget);
         })
         .await;
         let body = Arc::new(Semaphore::new(0));
@@ -531,15 +475,21 @@ mod tests {
         let (state, app) = fixture(Duration::from_secs(4)).await;
         let entered = Arc::new(Semaphore::new(0));
         let (release, receiver) = std::sync::mpsc::channel();
-        let gate = EvaluationGate {
+        let gate = Some(CpuGate {
             entered: entered.clone(),
             release: receiver,
-        };
-        if parsing {
-            *state.sparql_parsing.lock().unwrap() = Some(gate);
+        });
+        *state.sparql_gates.lock().unwrap() = if parsing {
+            CpuGates {
+                parsing: gate,
+                evaluation: None,
+            }
         } else {
-            *state.sparql_evaluation.lock().unwrap() = Some(gate);
-        }
+            CpuGates {
+                parsing: None,
+                evaluation: gate,
+            }
+        };
         let reading = query_under_barrier(&state, app.clone()).await;
         tokio::time::timeout(Duration::from_secs(1), entered.acquire())
             .await
@@ -578,7 +528,7 @@ mod tests {
     #[tokio::test]
     async fn barrier_budget_includes_waiting_for_changes_to_drain() {
         let (state, app) = fixture_with(Duration::from_secs(3), |cfg| {
-            cfg.sparql_barrier_budget = Duration::from_millis(100);
+            cfg.sparql.barrier_budget = Some(Duration::from_millis(100));
         })
         .await;
         let gate = Arc::new(Semaphore::new(0));
@@ -613,7 +563,7 @@ mod tests {
         let (state, app) = fixture(Duration::from_millis(100)).await;
         let entered = Arc::new(Semaphore::new(0));
         let (release, receiver) = std::sync::mpsc::channel();
-        *state.sparql_evaluation.lock().unwrap() = Some(EvaluationGate {
+        state.sparql_gates.lock().unwrap().evaluation = Some(CpuGate {
             entered: entered.clone(),
             release: receiver,
         });
@@ -630,34 +580,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_query_waits_for_a_processor_within_its_deadline() {
+        let (state, app) = fixture(Duration::from_millis(500)).await;
+        let slots = state.sparql_slots.0.clone();
+        let all = u32::try_from(slots.available_permits()).unwrap();
+        let busy = slots.acquire_many(all).await.unwrap();
+        let response = query(&state, app.clone()).await;
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        drop(busy);
+        assert_generation(query(&state, app).await).await;
+    }
+
+    /// Work left behind by its request counts against both limits until it ends, and ends at the
+    /// engine's next check.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abandoned_work_keeps_its_permits_and_stops() {
+        let (state, app) = fixture(Duration::from_secs(20)).await;
+        let many: String = (0..1000)
+            .map(|n| format!("<urn:s{n}> <urn:p> <urn:o{n}> .\n"))
+            .collect();
+        let written = call(&state, app.clone(), WRITER, "PUT", "/a", &many).await;
+        assert!(written.status().is_success());
+        let slots = state.sparql_slots.0.clone();
+        let processors = slots.available_permits();
+        let app = with_overload_layers(app, OverloadConfig::new(1, None));
+        let entered = Arc::new(Semaphore::new(0));
+        let (release, receiver) = std::sync::mpsc::channel();
+        state.sparql_gates.lock().unwrap().evaluation = Some(CpuGate {
+            entered: entered.clone(),
+            release: receiver,
+        });
+        let request = {
+            let (state, app) = (state.clone(), app.clone());
+            // Left alone, it runs into the deadline.
+            let long = "SELECT (COUNT(*) AS ?n) { GRAPH ?g { ?a <urn:p> ?b . ?c <urn:p> ?d \
+                 FILTER(SHA512(SHA512(SHA512(SHA512(CONCAT(STR(?a), STR(?d)))))) = STR(?b)) } }";
+            tokio::spawn(async move { call(&state, app, READER, "POST", PATH, long).await })
+        };
+        entered.acquire().await.unwrap().forget();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert_eq!(slots.available_permits(), processors - 1);
+        let shed = query(&state, app.clone()).await;
+        assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while slots.available_permits() < processors {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the engine must stop when the request has gone");
+        assert_eq!(query(&state, app).await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn invalid_barrier_budgets_are_refused_before_storage_startup() {
-        for budget in [
-            Duration::ZERO,
-            records::LOCK_WAIT,
-            records::LOCK_WAIT + Duration::from_millis(1),
+        for (budget, refusal) in [
+            (Some(Duration::ZERO), "SOLID_SERVER_LWS_SPARQL_BARRIER_MS"),
+            (
+                Some(records::LOCK_WAIT),
+                "SOLID_SERVER_LWS_SPARQL_BARRIER_MS",
+            ),
+            (None, "an LWS query needs a barrier budget"),
         ] {
             let mut cfg = LwsConfig::new(BASE);
-            cfg.sparql_barrier_budget = budget;
+            cfg.sparql.barrier_budget = budget;
             let store = FlakyStore::new();
             let result = super::super::router(store.clone(), cfg).await;
             let error = result.expect_err("invalid barrier budget must prevent startup");
-            assert!(error.contains("SOLID_SERVER_LWS_SPARQL_BARRIER_MS"));
+            assert!(error.contains(refusal), "{error}");
             assert!(!store.exists(&format!("{BASE}/")).await.unwrap());
         }
-        assert_eq!(
-            LwsConfig::new(BASE).sparql_barrier_budget,
-            Duration::from_millis(500)
-        );
-        assert!(super::super::snapshot::validate_barrier_budget(Duration::from_nanos(1)).is_ok());
-        for invalid in ["", "0", "-1", "1.5", "2000", "2500", "x"] {
-            assert!(super::super::snapshot::parse_barrier_budget(invalid).is_err());
-        }
-        for ms in ["1", "150", "500", "1999"] {
-            assert_eq!(
-                super::super::snapshot::parse_barrier_budget(ms).unwrap(),
-                Duration::from_millis(ms.parse().unwrap())
-            );
-        }
+        let defaults = LwsConfig::new(BASE).sparql;
+        assert_eq!(defaults.barrier_budget, Some(Duration::from_millis(500)));
+        assert_eq!(defaults.max_resources, Some(10_000));
+        assert_eq!(defaults.max_bytes, Some(64 << 20));
+        let shortest = SparqlLimits {
+            barrier_budget: Some(Duration::from_nanos(1)),
+            ..Default::default()
+        };
+        assert!(shortest.validate().is_ok());
     }
 
     #[test]
@@ -669,14 +673,14 @@ mod tests {
             match case.as_str() {
                 "unset" | "empty" | "whitespace" => {
                     assert_eq!(
-                        cfg.unwrap().sparql_barrier_budget,
-                        Duration::from_millis(500)
+                        cfg.unwrap().sparql.barrier_budget,
+                        Some(Duration::from_millis(500))
                     );
                 }
                 "custom" => {
                     assert_eq!(
-                        cfg.unwrap().sparql_barrier_budget,
-                        Duration::from_millis(125)
+                        cfg.unwrap().sparql.barrier_budget,
+                        Some(Duration::from_millis(125))
                     );
                 }
                 "zero" => assert!(cfg.expect_err("zero must still be refused").contains(KEY)),
@@ -911,108 +915,5 @@ mod tests {
         .await;
         assert!(written.status().is_success());
         assert_generation(query(&state, app).await).await;
-    }
-
-    #[tokio::test]
-    async fn failed_enumeration_and_metadata_reads_omit_their_resources() {
-        let (state, app) = fixture(Duration::from_secs(5)).await;
-        *state.store.fail_read_of.lock().unwrap() =
-            Some(super::super::meta_key(&format!("{BASE}/a")));
-        let response = query(&state, app.clone()).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-        let result: Value = serde_json::from_slice(&bytes).unwrap();
-        let rows = result["results"]["bindings"].as_array().unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["g"]["value"], format!("{BASE}/b"));
-        state.store.fail_list.store(true, Ordering::SeqCst);
-        let response = query(&state, app).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-        let result: Value = serde_json::from_slice(&bytes).unwrap();
-        assert!(result["results"]["bindings"].as_array().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn recovery_publication_rebuilds_an_overlapping_query_view() {
-        let (state, app) = fixture(Duration::from_secs(5)).await;
-        let mut undo = Vec::new();
-        for name in ["a0/", "z/"] {
-            let container = format!("{BASE}/{name}");
-            state
-                .store
-                .create_in_container(&state.cfg.storage(), &container, Bytes::new(), LWS_JSON)
-                .await
-                .unwrap();
-            let child = format!("{container}r");
-            state
-                .store
-                .create_in_container(&container, &child, Bytes::new(), "text/plain")
-                .await
-                .unwrap();
-            undo.push(super::super::Undo::Locked { iri: child });
-            if name == "a0/" {
-                state
-                    .store
-                    .create_in_container(
-                        &state.cfg.storage(),
-                        &format!("{BASE}/middle"),
-                        Bytes::from_static(b"<urn:s> <urn:p> 0 ."),
-                        "text/turtle",
-                    )
-                    .await
-                    .unwrap();
-            }
-        }
-        // A recovery has restored the store and still holds both branches aside.
-        let hidden = state.hide_all(vec![super::super::Unsettled::new(undo)]);
-        let release = Arc::new(Semaphore::new(0));
-        *state.store.hold_next_read_reply_of.lock().unwrap() =
-            Some((format!("{BASE}/middle"), release.clone()));
-        let reading = {
-            let state = state.clone();
-            tokio::spawn(async move {
-                call(
-                    &state,
-                    app,
-                    READER,
-                    "POST",
-                    PATH,
-                    "SELECT ?g { GRAPH ?g {} }",
-                )
-                .await
-            })
-        };
-        wait_until(|| {
-            state
-                .store
-                .hold_next_read_reply_of
-                .lock()
-                .unwrap()
-                .is_none()
-        })
-        .await;
-        // The traversal skipped z/ and has not reached a0/ yet. They return together.
-        state.settle_hidden(hidden);
-        wait_until(|| state.visible(&format!("{BASE}/z/"))).await;
-        release.add_permits(1);
-        let response = reading.await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let data: Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
-                .unwrap();
-        let names: BTreeSet<_> = data["results"]["bindings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| row["g"]["value"].as_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(
-            names,
-            ["/", "/a", "/b", "/a0/", "/a0/r", "/middle", "/z/", "/z/r"]
-                .map(|path| format!("{BASE}{path}"))
-                .into_iter()
-                .collect()
-        );
     }
 }

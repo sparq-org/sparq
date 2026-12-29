@@ -135,7 +135,7 @@ def main():
         },
         "conditions": [
             "FILTER EXISTS and FILTER NOT EXISTS are admitted only when no credential in the presentation contains a blank node (model/src/v3/evaluate.rs).",
-            "The host rejects DESCRIBE, FROM and FROM NAMED in the request before proving and before verification (check_query_profile in host/src/authenticated_rdf.rs); the guest itself evaluates them. host_query_profile records that check.",
+            "The host rejects DESCRIBE, FROM and FROM NAMED in the request before proving and before verification (check_query_profile in host/src/authenticated_rdf.rs); the relation refuses them too. host_query_profile records that check.",
             "Results are exact SPARQL 1.1 answers over the default graph formed by the presented credentials; there are no named graphs.",
         ],
         "features": features,

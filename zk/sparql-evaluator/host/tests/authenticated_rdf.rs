@@ -130,24 +130,32 @@ fn prove_rejects_invalid_requests_and_credentials_before_any_executor() {
 
 #[test]
 fn describe_and_dataset_clauses_are_rejected_by_the_host_before_proving_and_verifying() {
-    // The relation evaluates these queries; the host rejects them on the
+    // The relation refuses these queries too. The host rejects them on the
     // request, before the executable, the receipt or the nonce store is used.
     let absent = Path::new("/nonexistent/sparq-authrdf-host-test/r0vm");
     let guest = auth_guest();
+    let admitted = fixture::witness(fixture::ASK_ISSUER, DatasetAuthority::HolderDeclared, NONCE);
+    let journal = auth::evaluate(&admitted).expect("native oracle");
     let cases = [
-        ("DESCRIBE ?s WHERE { ?s ?p ?o }", "DESCRIBE is outside the V5 query profile"),
+        (
+            "DESCRIBE ?s WHERE { ?s ?p ?o }",
+            "DESCRIBE is outside the V5 query profile",
+            "DESCRIBE is not admitted",
+        ),
         (
             "SELECT ?s FROM <urn:example:g> WHERE { ?s ?p ?o }",
             "FROM and FROM NAMED are outside the V5 query profile",
+            "dataset clauses are not admitted",
         ),
         (
             "ASK FROM NAMED <urn:example:g> { ?s ?p ?o }",
             "FROM and FROM NAMED are outside the V5 query profile",
+            "dataset clauses are not admitted",
         ),
     ];
-    for (query, error) in cases {
+    for (query, error, refusal) in cases {
         let witness = fixture::witness(query, DatasetAuthority::HolderDeclared, NONCE);
-        let journal = auth::evaluate(&witness).expect("the relation itself evaluates the query");
+        assert_eq!(auth::evaluate(&witness).unwrap_err().0, refusal, "{query}");
         assert_eq!(check_query_profile(&witness.request).unwrap_err(), Error(error));
         assert_eq!(prove_with_artifact(&witness, absent, &guest).unwrap_err(), Error(error));
         let bytes: Vec<u8> = risc0_zkvm::serde::to_vec(&journal)
@@ -343,9 +351,9 @@ fn mldsa44_solid_target_and_policy_controls() {
     reordered.dataset.credentials.reverse();
     assert_eq!(auth::evaluate(&reordered).unwrap(), journal);
     let mut changed = witness.request.clone();
-    changed.policy.mapping = auth::Mapping::ScopedCanonicalUnion;
+    changed.policy.evaluation.dataset.max_rows -= 1;
     assert!(auth::bind_journal(&journal, &changed).is_err());
-    assert!(check_query_profile(&changed).is_err());
+    check_query_profile(&witness.request).unwrap();
     journal.cryptosuite = "eddsa-rdfc-2022".into();
     assert!(auth::bind_journal(&journal, &witness.request).is_err());
     let mut wrong = witness.clone();

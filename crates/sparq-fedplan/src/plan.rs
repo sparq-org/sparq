@@ -231,7 +231,8 @@ pub fn plan_bgp(
     };
     let mut joined: Vec<usize> = vec![seed];
 
-    while !remaining.is_empty() {
+    // One join per remaining pattern: a counted loop, so it ends whatever the body does.
+    for _ in 1..n {
         // Prefer a CONNECTED pattern (shares a var with something already joined); only
         // if none is connected do we accept a Cartesian arm (smallest leaf).
         let cur_card = root.cardinality();
@@ -251,17 +252,15 @@ pub fn plan_bgp(
             );
             let better = match &best {
                 None => true,
-                Some((_, _, _, _, best_conn)) => {
+                Some((_, best_card, _, _, best_conn)) => {
                     // Connected always beats disconnected; within the same class, lower
-                    // output card wins; tie-break on pattern index for determinism.
+                    // output card wins. `remaining` stays in ascending pattern order, so
+                    // keeping the first of two equal candidates breaks ties on the lowest
+                    // index.
                     match (connected, best_conn) {
                         (true, false) => true,
                         (false, true) => false,
-                        _ => {
-                            let (_, best_card, ..) = best.as_ref().unwrap();
-                            card < *best_card
-                                || (card == *best_card && cand < best.as_ref().unwrap().0)
-                        }
+                        _ => card < *best_card,
                     }
                 }
             };
@@ -450,12 +449,12 @@ fn independence_estimate(
     let r = leaf_card[cand].max(1.0);
     // If the right shares a variable, the expected matches per left row ≈ r / ndv, with
     // ndv approximated by the larger of the two joined leaf cardinalities (a standard
-    // join-selectivity heuristic: out = l*r/max(|L|,|R|)). Bounded below by 1 result
-    // when any match is possible, above by the Cartesian product.
+    // join-selectivity heuristic: out = l*r/max(|L|,|R|)). ndv >= 1, so this is never
+    // above the Cartesian product.
     let any_left = joined.iter().map(|&j| leaf_card[j]).fold(1.0f64, f64::max);
     let ndv = any_left.max(r).max(1.0);
     let _ = bgp; // shape already validated by the caller's `connected` flag.
-    (l * r / ndv).clamp(0.0, l * r)
+    l * r / ndv
 }
 
 /// sq-jsuzr (survey C2). Predicate-selectivity-aware non-star join estimate.
@@ -468,8 +467,8 @@ fn independence_estimate(
 /// in the object position it is `Σ distinct_objects` (a multi-source union sums per source —
 /// the same union the leaf cardinality already is). The output is the textbook join estimate
 /// `out = |L|·|R| / max(ndv_L, ndv_R)` with `ndv_R` now the real per-predicate distinct count
-/// instead of the leaf-cardinality proxy, bounded below by 1 result and above by the Cartesian
-/// product (monotone, exactly like [`independence_estimate`]).
+/// instead of the leaf-cardinality proxy. `ndv_R` is at least 1, so the estimate is never above
+/// the Cartesian product (exactly like [`independence_estimate`]).
 ///
 /// Returns `None` — so the caller falls back to [`independence_estimate`] (max-leaf) — when the
 /// stat is unavailable: the candidate's predicate is not a bound IRI, the join variable is in
@@ -530,7 +529,7 @@ fn predicate_selectivity_estimate(
     if ndv == 0 {
         return None; // distinct count unknown for this predicate ⇒ max-leaf fallback.
     }
-    Some((l * r / ndv as f64).clamp(0.0, l * r))
+    Some(l * r / ndv as f64)
 }
 
 fn sum_cost(node: &JoinNode) -> f64 {
@@ -1072,6 +1071,101 @@ mod tests {
             "the connected :q stays the chosen next arm; the smaller disconnected :iso cannot overtake it"
         );
         assert_eq!(order[2], 2, "the Cartesian :iso is deferred to last");
+    }
+
+    /// The join order for one source whose subjects all carry `:a` once and every
+    /// `(predicate, multiplicity)` arm. Pattern 0 is `?s :a ?x`; the rest are given as
+    /// `(subject variable, predicate)`. `:iso` is a separate 12-row predicate.
+    fn star_order(arms: &[(&str, f64)], rest: &[(&str, &str)]) -> Vec<usize> {
+        let mut patterns = vec![TriplePattern::new(var("s"), iri("http://ex/a"), var("x"))];
+        for (i, (subject, p)) in rest.iter().enumerate() {
+            let object = format!("o{i}");
+            patterns.push(TriplePattern::new(
+                var(subject),
+                iri(&format!("http://ex/{p}")),
+                var(&object),
+            ));
+        }
+        let mut src = SourceDescriptor::builder(SourceId::new("S"))
+            .total_triples(100_000)
+            .predicate(pred("http://ex/a", 10, 10, 10))
+            .predicate(pred("http://ex/iso", 12, 12, 12));
+        for (p, multiplicity) in arms {
+            let rows = 10 * *multiplicity as u64;
+            src = src.predicate(pred(&format!("http://ex/{p}"), rows, 10, rows));
+        }
+        let srcs = [src
+            .char_set(CharSet {
+                predicates: std::iter::once("http://ex/a".to_string())
+                    .chain(arms.iter().map(|(p, _)| format!("http://ex/{p}")))
+                    .collect(),
+                subjects: 10,
+                avg_multiplicity: std::iter::once(1.0)
+                    .chain(arms.iter().map(|(_, m)| *m))
+                    .collect(),
+            })
+            .build()];
+        let bgp = Bgp::new(patterns);
+        let sel = select_sources(&bgp, &srcs);
+        plan_bgp(&bgp, &sel, &srcs, &PlanOptions::default())
+            .unwrap()
+            .join_order()
+    }
+
+    // ---- A connected arm wins over a Cartesian one even when its estimated OUTPUT is
+    //      larger (star: 10 subjects x 100 = 1000 rows; Cartesian: 10 x 12 = 120), in
+    //      either candidate order.
+    #[test]
+    fn connected_arm_wins_even_with_a_larger_output() {
+        assert_eq!(star_order(&[("b", 100.0)], &[("s", "b"), ("u", "iso")]), [0, 1, 2]);
+        assert_eq!(star_order(&[("b", 100.0)], &[("u", "iso"), ("s", "b")]), [0, 2, 1]);
+    }
+
+    // ---- Among connected arms the smallest estimated output is joined first, and equal
+    //      outputs keep the lower pattern index first.
+    #[test]
+    fn connected_arms_are_ordered_by_output_then_index() {
+        let arms = [("b", 5.0), ("c", 3.0), ("d", 4.0)];
+        assert_eq!(
+            star_order(&arms, &[("s", "b"), ("s", "c"), ("s", "d")]),
+            [0, 2, 3, 1]
+        );
+        let ties = [("b", 4.0), ("c", 4.0), ("d", 4.0)];
+        assert_eq!(
+            star_order(&ties, &[("s", "b"), ("s", "c"), ("s", "d")]),
+            [0, 1, 2, 3]
+        );
+    }
+
+    // ---- A hash join costs one retrieval of each side, and it streams only when the two
+    //      sides together are STRICTLY above the threshold.
+    #[test]
+    fn hash_join_costs_both_sides_and_streams_strictly_above_the_threshold() {
+        let bgp = Bgp::new(vec![
+            TriplePattern::new(var("s"), iri("http://ex/p"), var("o")),
+            TriplePattern::new(var("s"), iri("http://ex/q"), var("z")),
+        ]);
+        let srcs = [SourceDescriptor::builder(SourceId::new("S"))
+            .total_triples(10_000)
+            .predicate(pred("http://ex/p", 4000, 4000, 4000))
+            .predicate(pred("http://ex/q", 5000, 5000, 5000))
+            .build()];
+        let sel = select_sources(&bgp, &srcs);
+        for (stream_threshold, expected) in
+            [(9000.0, JoinAlgo::Hash), (8999.0, JoinAlgo::Streaming)]
+        {
+            let opts = PlanOptions {
+                request_cost: 50.0,
+                stream_threshold,
+                ..PlanOptions::default()
+            };
+            let tree = plan_bgp(&bgp, &sel, &srcs, &opts).unwrap();
+            let JoinNode::Join { algo, .. } = &tree.root else {
+                panic!("expected a join");
+            };
+            assert_eq!(*algo, expected, "threshold {stream_threshold}");
+            assert_eq!(tree.total_cost, 9000.0);
+        }
     }
 
     // ============================================================================

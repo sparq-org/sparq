@@ -152,6 +152,8 @@ _FULL_TIER: list[tuple[str, str]] = [
     ("crates/sparq-policy/**", "the policy engine"),
     ("crates/sparq-trust/**", "the trust graph that admits principals"),
     ("crates/sparq-wac-oracle/**", "the Web Access Control decision oracle"),
+    ("crates/sparq-control-name/**",
+     "the control-document name rule that decides which writes need Control"),
     ("crates/sparq-secprop-vocab/**",
      "the security-property IRIs every policy decision compares against"),
     # -- the ZK / proof estate and the formats its verifiers are bound to -----
