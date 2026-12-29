@@ -711,7 +711,7 @@ fn run(
 /// The fixed proving configuration of this harness, recorded in every record.
 fn proving_configuration() -> Value {
     json!({
-        "prover": "RISC Zero zkVM 3.0.6, r0vm external prover (CPU), dev mode off",
+        "prover": "RISC Zero zkVM 3.2.0, r0vm external prover (CPU), dev mode off",
         "segment_limit_po2": SEGMENT_LIMIT_PO2,
         "session_limit_cycles": SESSION_LIMIT,
         "receipt_kind": "succinct (segment receipts lifted and joined by recursion)",

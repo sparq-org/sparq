@@ -164,14 +164,14 @@ install_toolchains() {
     [[ $(sha256sum "$tarball" | cut -d' ' -f1) == "$want" ]] || { echo 'Node tarball digest mismatch' >&2; return 1; }
     mkdir -p "$tools/node" && tar -xJf "$tarball" -C "$tools/node" --strip-components=1 && rm -f "$tarball"
   fi
-  # RISC Zero 3.0.6 and its guest Rust, as .github/actions/zk-exact-setup/action.yml.
-  if ! "${RISC0_SERVER_PATH:-$tools/risc0/bin/r0vm}" --version 2>/dev/null | grep -q '3.0.6' &&
-     ! "$tools/risc0/bin/r0vm" --version 2>/dev/null | grep -q '3.0.6'; then
+  # RISC Zero 3.2.0 and its guest Rust, as .github/actions/zk-exact-setup/action.yml.
+  if ! "${RISC0_SERVER_PATH:-$tools/risc0/bin/r0vm}" --version 2>/dev/null | grep -q '3.2.0' &&
+     ! "$tools/risc0/bin/r0vm" --version 2>/dev/null | grep -q '3.2.0'; then
     local r=$tools/risc0
     mkdir -p "$r/bin" "$r/home/toolchains/v1.97.0-rust-x86_64-unknown-linux-gnu"
-    curl --fail -sS --location --retry 3 https://github.com/risc0/risc0/releases/download/v3.0.6/cargo-risczero-x86_64-unknown-linux-gnu.tgz -o "$r/cli.tgz"
+    curl --fail -sS --location --retry 3 https://github.com/risc0/risc0/releases/download/v3.2.0/cargo-risczero-x86_64-unknown-linux-gnu.tgz -o "$r/cli.tgz"
     curl --fail -sS --location --retry 3 https://github.com/risc0/rust/releases/download/r0.1.97.0/rust-toolchain-x86_64-unknown-linux-gnu.tar.gz -o "$r/rust.tar.gz"
-    echo "615d961bfb81d318db5071d7548389c850e324ac7f421c075176daf26082a60a  $r/cli.tgz" | sha256sum --check --strict
+    echo "76a7b1459ebbf5ec664f8ab4d7b8d69735eaa993ec0fa444156e581aec03dbfc  $r/cli.tgz" | sha256sum --check --strict
     echo "100b597d605b706bec94e1d32bfaaf5851df8d75173f986d4b56a3e90916be53  $r/rust.tar.gz" | sha256sum --check --strict
     tar -xzf "$r/cli.tgz" -C "$r/bin"
     tar -xzf "$r/rust.tar.gz" -C "$r/home/toolchains/v1.97.0-rust-x86_64-unknown-linux-gnu"
