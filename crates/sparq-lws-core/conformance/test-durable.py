@@ -515,8 +515,7 @@ class WorkflowTests(unittest.TestCase):
         job = lws.split("  touchstone:\n", 1)[1].split("  lws-net:\n", 1)[0]
         preamble = "\n".join(line for line in job.split("    steps:\n", 1)[0].splitlines()
                              if not line.lstrip().startswith("#"))
-        self.assertEqual(preamble, """    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
-    name: ${{ matrix.name }}
+        self.assertEqual(preamble, """    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: ${{ matrix.timeout }}
     strategy:

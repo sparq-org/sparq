@@ -39,7 +39,7 @@ class GuestDeterminismTests(unittest.TestCase):
         header = job.split("    steps:\n", 1)[0]
         self.assertEqual([line.strip() for line in header.splitlines()
                           if line.strip().startswith("if:")], [
-            "if: github.event_name != 'pull_request' || github.event.pull_request.draft != true",
+            "if: github.event_name != 'pull_request'",
         ])
         steps = job.split("\n      - ")
         matches = [step for step in steps if step.startswith(
