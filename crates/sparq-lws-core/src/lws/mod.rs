@@ -28,9 +28,9 @@
 pub mod access;
 pub mod authz_server;
 mod discovery;
-pub mod native_routing;
 pub mod index;
 mod intents;
+pub mod native_routing;
 pub use sparq_lws_authn::jose;
 pub mod notify;
 mod records;
@@ -38,13 +38,13 @@ mod records;
 pub(crate) use records::LOCK_WAIT;
 pub mod resources;
 #[cfg(feature = "sparql-endpoint")]
-mod sparql;
-#[cfg(feature = "sparql-endpoint")]
 mod snapshot;
+#[cfg(feature = "sparql-endpoint")]
+mod sparql;
 pub mod tokens;
-pub mod tracked;
 #[cfg(test)]
 mod touchstone_tests;
+pub mod tracked;
 
 #[cfg(test)]
 mod concurrent_listing_tests;
@@ -2721,6 +2721,23 @@ async fn route<S: Store + 'static>(state: &LwsState<S>, req: LwsRequest) -> Resp
     if crate::crdt::is_ticket(path) {
         return crate::crdt::lws_ticket(state, &req, &agent).await;
     }
+    #[cfg(feature = "crypt")]
+    if crate::crypt_http::PATHS.contains(&path) {
+        if req.method != Method::POST {
+            return method_not_allowed("POST");
+        }
+        let root = state.cfg.storage();
+        if !agent.is_authenticated() || !state.allowed(access::Action::Modify, &root, &agent).await
+        {
+            return state.deny(&agent);
+        }
+        if let Some(refused) = resources::set_aside(state, &root, &req.method) {
+            return refused;
+        }
+        return crate::crypt_http::serve(&state.store, &root, path, req.query.as_deref())
+            .await
+            .into_response();
+    }
     if crate::history_http::recognizes(path, true, &state.store.history_config()) {
         return crate::history_http::lws_handler(state, &req, &agent).await;
     }
@@ -3631,7 +3648,12 @@ pub(crate) mod test_store {
             let cycles = self.write_cycles.lock().unwrap().clone();
             if let Some(cycles) = cycles.filter(|cycles| cycles.uris.iter().any(|key| key == iri)) {
                 cycles.entered.add_permits(1);
-                cycles.release.acquire().await.expect("write cycle").forget();
+                cycles
+                    .release
+                    .acquire()
+                    .await
+                    .expect("write cycle")
+                    .forget();
             }
             if self.fail_write_of.lock().unwrap().as_deref() == Some(iri)
                 || self

@@ -1,6 +1,6 @@
 # cargo-deny supply-chain policy (sq-0sye) — practices mapped from
 # prod-solid-server onto this Rust workspace. Run by:
-#   - .github/workflows/supply-chain.yml          (gating, every push/PR)
+#   - .github/workflows/supply-chain.yml          (gating, after merges and nightly)
 #   - .github/workflows/dependency-monitoring.yml (daily advisories watchdog)
 # Locally: `cargo deny check` (install: `cargo install --locked cargo-deny`).
 #
