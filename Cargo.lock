@@ -5495,6 +5495,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-fedplan-wasm"
+version = "0.1.10"
+dependencies = [
+ "getrandom 0.3.4",
+ "oxrdf 0.3.3",
+ "serde",
+ "serde_json",
+ "sparq-fedplan",
+ "wasm-bindgen",
+ "wasm-bindgen-test",
+]
+
+[[package]]
 name = "sparq-forms"
 version = "0.1.10"
 dependencies = [
