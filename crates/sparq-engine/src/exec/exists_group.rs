@@ -13,9 +13,10 @@
 //! Each step holds at most the rows that the substituted evaluations hold
 //! together. If that is a lot, the group is evaluated per solution as before.
 
-use super::exists_join::{compares_literals_only, pair, single_pass};
+use super::exists_join::{certain, compares_literals_only, pair, single_pass, Plan as Pass};
 use super::*;
 use crate::algebra_walk::{all_pattern, Visitor};
+use std::borrow::Cow;
 
 #[cfg(test)]
 thread_local! {
@@ -572,12 +573,6 @@ impl Visitor for SameEitherWay {
     }
 }
 
-fn certain(p: &GraphPattern) -> FxHashSet<Variable> {
-    let mut vars = FxHashSet::default();
-    certain_vars(p, &mut vars);
-    vars
-}
-
 /// Could a keyed plan answer the test for some outer solutions?
 pub(super) fn applies(outer: &Bindings, pattern: &GraphPattern) -> bool {
     let example = |term: Term| -> FxHashMap<Variable, Term> {
@@ -735,7 +730,7 @@ fn any(
     for Alternative {
         planned,
         conditions,
-    } in &alternatives
+    } in alternatives
     {
         let open: Vec<usize> = (0..found.len()).filter(|&i| !found[i]).collect();
         if open.is_empty() {
@@ -745,15 +740,27 @@ fn any(
             keys.vars.clone(),
             open.iter().map(|&i| keys.rows[i].clone()).collect(),
         );
-        if compares_literals_only(graph, local, &keys, !planned.keys.is_empty(), conditions) {
+        let mut pass = Pass {
+            core: GraphPattern::Bgp {
+                patterns: Vec::new(),
+            },
+            conditions: conditions.into_iter().map(Cow::Borrowed).collect(),
+            computed: Vec::new(),
+            binds: false,
+        };
+        let correlated = !planned.keys.is_empty();
+        if !correlated && compares_literals_only(graph, local, &keys, &pass) {
             return Ok(None);
         }
-        let hits = match &planned.node {
-            Node::Leaf(p) => single_pass(graph, local, &keys, p, conditions)?,
+        let hits = match planned.node {
+            Node::Leaf(p) => {
+                pass.core = p;
+                single_pass(graph, local, &keys, &pass)?
+            }
             node => {
                 #[cfg(test)]
                 KEYED.set(KEYED.get() + 1);
-                keyed(graph, local, &keys, node, planned, conditions)?
+                keyed(graph, local, &keys, &node, correlated, &pass)?
             }
         };
         let Some(hits) = hits else {
@@ -771,8 +778,8 @@ fn keyed(
     local: &LocalVocab,
     keys: &Bindings,
     node: &Node,
-    planned: &Planned,
-    conditions: &[&Expression],
+    correlated: bool,
+    pass: &Pass,
 ) -> Result<Option<Vec<bool>>, String> {
     // The group computes terms of its own, so give both the same vocabulary.
     let mut vocab = local.nested();
@@ -790,10 +797,10 @@ fn keyed(
         TOO_LARGE.set(TOO_LARGE.get() + 1);
         return Ok(None);
     };
-    if !conditions.is_empty() {
-        return pair(graph, &vocab, &own, &table, conditions, true);
+    if !pass.conditions.is_empty() {
+        return pair(graph, &vocab, &own, &table, pass, true);
     }
-    if table.rows.is_empty() || planned.keys.is_empty() {
+    if table.rows.is_empty() || !correlated {
         return Ok(Some(vec![!table.rows.is_empty(); own.rows.len()]));
     }
     let shared = shared_columns(&own, &table);
