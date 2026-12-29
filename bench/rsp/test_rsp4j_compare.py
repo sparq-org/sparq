@@ -14,6 +14,7 @@
 #      Both directions are exercised (a corrupted count stream MUST fail the gate).
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
@@ -297,7 +298,28 @@ def test_windows_of():
         check("windows_of.agrees_with_naive(ts=%d,rng=%d)" % (ts, rng), got, naive)
 
 
+def test_registry_matches_gather():
+    bench = Path(HERE).parent
+    entries = json.loads((bench / "competitors.json").read_text())["competitors"]
+    entry = next(row for row in entries if row["id"] == "rsp4j-yasper")
+    gather = (bench / "rsp/gather-rsp4j.sh").read_text()
+    pins = dict(line.split("=", 1) for line in gather.splitlines() if line.startswith("RSP4J_"))
+    result = bench / "canonical-competitor-results/2026-07-11/rsp4j-yasper-count-match-20260711T104021Z.json"
+    envelope = json.loads(result.read_text())
+    recorded = envelope["engines"][entry["id"]]["version"]
+    for key in ("RSP4J_VERSION", "RSP4J_COMMIT"):
+        pin = pins[key].strip('"')
+        check("registry." + key, pin in entry["pinned_version"] and pin in recorded, True)
+    check("registry.repository", pins["RSP4J_REPO"].strip('"') in entry["install_recipe"], True)
+    check("registry.runner", entry["run_recipe"].startswith("bash bench/rsp/gather-rsp4j.sh "), True)
+    check("registry.verified", entry["unverified_pin"], False)
+    check("registry.verdict", envelope["verdict"], "COUNT-MATCHED")
+    check("registry.suite", entry["comparable_suites"][0]["sparq_suite"], envelope["suite"])
+    check("registry.engine", {r["engine"] for r in envelope["rows"]}, {entry["dashboard_engine_id"]})
+
+
 def main():
+    test_registry_matches_gather()
     test_parse_replay()
     test_ref_counts_match_oracle()
     test_map_reports()
