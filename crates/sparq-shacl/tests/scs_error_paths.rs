@@ -68,6 +68,17 @@ fn unterminated_string_is_error() {
 }
 
 #[test]
+fn line_break_in_a_short_string_is_error() {
+    for quote in ["\"", "'"] {
+        let shape = |quote: &str| {
+            format!("{PREFIX}shape ex:S {{ ex:p message={quote}one\ntwo{quote} . }}")
+        };
+        assert!(err(&shape(quote)).contains("line break"));
+        ok(&shape(&quote.repeat(3)));
+    }
+}
+
+#[test]
 fn invalid_string_escape_is_error() {
     let m = err(&format!(
         "{PREFIX}shape ex:S {{ ex:p message=\"bad \\q escape\" . }}"

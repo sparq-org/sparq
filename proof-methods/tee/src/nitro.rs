@@ -64,8 +64,9 @@ pub struct Document {
 /// Verifies `bytes` as an attestation document signed by a chain to `root`,
 /// dated no more than `max_age_ms` before `now_ms`, and returns its payload.
 ///
-/// Checks, in order: size; COSE_Sign1 shape and an ES384 protected header;
-/// payload fields; the timestamp's freshness; `cabundle[0]` equal to `root`;
+/// Checks, in order: size; COSE_Sign1 shape, a protected header naming only
+/// ES384 and an empty unprotected header; payload fields; the timestamp's
+/// freshness; `cabundle[0]` equal to `root`;
 /// `root` valid at the document's timestamp and at `now_ms`; every `cabundle`
 /// certificate a CA whose key usage includes certificate
 /// signing, and the leaf's key usage, if stated, including digital
@@ -169,11 +170,20 @@ pub fn verify(
 /// Protected header bytes, payload and signature of a COSE_Sign1.
 type CoseParts = (Vec<u8>, Vec<u8>, Vec<u8>);
 
+/// Decodes `bytes` as exactly one CBOR item, or gives `malformed`.
+fn one_item(mut bytes: &[u8], malformed: &'static str) -> Result<Value, Rejected> {
+    let value = ciborium::from_reader(&mut bytes).map_err(|_| Rejected(malformed))?;
+    if !bytes.is_empty() {
+        return Err(Rejected("attestation has bytes after a CBOR item"));
+    }
+    Ok(value)
+}
+
 /// Splits a COSE_Sign1 into its protected header bytes, payload and signature,
-/// and requires the protected header to be `{1: -35}` (ES384).
+/// and requires the protected header to be exactly `{1: -35}` (ES384) and the
+/// unprotected header to be empty.
 fn cose_sign1(bytes: &[u8]) -> Result<CoseParts, Rejected> {
-    let value: Value =
-        ciborium::from_reader(bytes).map_err(|_| Rejected("attestation is not CBOR"))?;
+    let value = one_item(bytes, "attestation is not CBOR")?;
     let value = match value {
         Value::Tag(COSE_SIGN1_TAG, inner) => *inner,
         Value::Tag(..) => return Err(Rejected("attestation has an unexpected CBOR tag")),
@@ -184,23 +194,34 @@ fn cose_sign1(bytes: &[u8]) -> Result<CoseParts, Rejected> {
     };
     let [protected, unprotected, payload, signature] =
         <[Value; 4]>::try_from(items).map_err(|_| Rejected("attestation is not a COSE_Sign1"))?;
-    let (Value::Bytes(protected), Value::Map(_), Value::Bytes(payload), Value::Bytes(signature)) =
-        (protected, unprotected, payload, signature)
+    let (
+        Value::Bytes(protected),
+        Value::Map(unprotected),
+        Value::Bytes(payload),
+        Value::Bytes(signature),
+    ) = (protected, unprotected, payload, signature)
     else {
         return Err(Rejected("attestation is not a COSE_Sign1"));
     };
-    let header: Value = ciborium::from_reader(protected.as_slice())
-        .map_err(|_| Rejected("malformed COSE protected header"))?;
+    if !unprotected.is_empty() {
+        return Err(Rejected("attestation has an unprotected header"));
+    }
+    let header = one_item(&protected, "malformed COSE protected header")?;
     let Value::Map(entries) = header else {
         return Err(Rejected("malformed COSE protected header"));
     };
-    let algorithm = entries.iter().find_map(|(key, value)| match key {
-        Value::Integer(key) if i128::from(*key) == 1 => Some(value),
-        _ => None,
-    });
-    match algorithm {
-        Some(Value::Integer(alg)) if i128::from(*alg) == i128::from(COSE_ES384) => {}
-        _ => return Err(Rejected("attestation is not signed with ES384")),
+    let [(Value::Integer(label), algorithm)] = entries.as_slice() else {
+        return Err(Rejected(
+            "attestation protected header is not the algorithm",
+        ));
+    };
+    if i128::from(*label) != 1 {
+        return Err(Rejected(
+            "attestation protected header is not the algorithm",
+        ));
+    }
+    if !matches!(algorithm, Value::Integer(alg) if i128::from(*alg) == i128::from(COSE_ES384)) {
+        return Err(Rejected("attestation is not signed with ES384"));
     }
     Ok((protected, payload, signature))
 }
@@ -231,8 +252,7 @@ struct Fields {
 
 impl Fields {
     fn parse(payload: &[u8]) -> Result<Self, Rejected> {
-        let value: Value = ciborium::from_reader(payload)
-            .map_err(|_| Rejected("attestation payload is not CBOR"))?;
+        let value = one_item(payload, "attestation payload is not CBOR")?;
         let Value::Map(entries) = value else {
             return Err(Rejected("attestation payload is not a map"));
         };

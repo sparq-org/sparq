@@ -77,6 +77,7 @@ SCAN_ROOT = os.path.join(REPO_ROOT, "crates")
 # The `unsafe` KEYWORD in statement/item position (not the `unsafe_code` lint name,
 # which has no following `{`/`fn`/`impl`/`trait`/`extern`).
 _KW = re.compile(r"\bunsafe\b(\s*\{|\s+fn\b|\s+impl\b|\s+trait\b|\s+extern\b)")
+_MATTERS = re.compile(r"unsafe|/\*|\*/")
 _CRATE_HEADING = re.compile(r"^#{1,6}\s+`(sparq-[\w-]+)`")
 _THEMATIC_BREAK = re.compile(r"([-*_])(?:[ \t]*\1){2,}")
 # One location per cell, optionally annotated with a feature as in
@@ -155,6 +156,10 @@ def enumerate_sites():
             in_block = False
             with open(path, errors="replace") as fh:
                 for lineno, raw in enumerate(fh, 1):
+                    # Such a line holds no site, and `_mask_line` would return `in_block`
+                    # as it got it: strings end with their line, block comments need a mark.
+                    if not _MATTERS.search(raw):
+                        continue
                     masked, in_block = _mask_line(raw, in_block)
                     if _KW.search(masked):
                         yield crate, rel, lineno, raw.rstrip()

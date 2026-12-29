@@ -100,7 +100,8 @@
 # TRIGGER (deliberately OFF the per-PR critical path — like miri.yml / asan.yml / the nightly
 # fuzz tier): Kani installs CBMC and does exponential symbolic exploration, so a cold run is
 # many minutes. This is a NIGHTLY formal-assurance safety net, not a per-PR tax.
-#   • schedule (nightly) — the standing bounded-proof safety net over the validators.
+#   • on main, once a day at most, when a crate changed since the last run (ci/post-merge.toml):
+#     the standing bounded-proof safety net over the validators.
 #   • workflow_dispatch  — on demand (used to smoke-test this lane on a branch).
 # There is intentionally NO pull_request / merge_group / push trigger, so this workflow creates
 # NO check-run on a PR head. This lane is INFORMATIONAL / NON-BLOCKING, exactly the nightly-safety-net posture
@@ -115,10 +116,6 @@ name: kani
 
 on:
   workflow_dispatch:
-  # Nightly safety net at 06:11 UTC — offset from ci.yml (03:17), fuzz/zk-toolchain (04:23),
-  # miri (05:11) and asan (05:41) so the heavy nightly lanes do not contend for one runner.
-  schedule:
-    - cron: "11 6 * * *"
 
 # Least-privilege: this lane only reads the repo + runs the model checker.
 permissions:
@@ -126,7 +123,7 @@ permissions:
 
 concurrency:
   group: kani-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -157,6 +154,9 @@ jobs:
   kani:
     name: kani ${{ matrix.suite.name }} (bounded proofs, informational)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-4' || format('{0}-kani-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     # Backstop only — the real control is the per-harness KANI_HARNESS_TIMEOUT above. Generous
     # so `cargo kani setup` (cold CBMC download) + per-harness codegen + the timeouts fit with
     # margin; a hung harness is cut by its own timeout long before this fires.

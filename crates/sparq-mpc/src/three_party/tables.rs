@@ -353,8 +353,9 @@ impl ZeroTests {
         round.from_previous += second.len().div_ceil(64);
     }
 
-    /// Ends the third round.
-    pub(crate) fn finish(&mut self, heard: &mut Heard) {
+    /// Ends the third round. For absence both sides complement the masked
+    /// result of the lookup. Its mask and every later formula stay the same.
+    pub(crate) fn finish(&mut self, heard: &mut Heard, absent: bool) {
         let [first, second] = &mut self.hidden;
         let others = [
             heard.next(first.len().div_ceil(64)),
@@ -362,7 +363,7 @@ impl ZeroTests {
         ];
         for (bits, others) in [first, second].into_iter().zip(&others) {
             for (row, bit) in bits.iter_mut().enumerate() {
-                *bit ^= others[row / 64] >> (row % 64) & 1;
+                *bit ^= (others[row / 64] >> (row % 64) & 1) ^ u64::from(absent);
             }
         }
     }

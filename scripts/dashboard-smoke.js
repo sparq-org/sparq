@@ -63,6 +63,18 @@ eq(D.suiteFor('op_q02_star3_count_us'), 'Operators', 'operator suite');
 ok(/materialize/.test(D.labelFor('op_q03_chain_materialize_us')), 'mode appears in materialize label');
 eq(D.suiteFor('load_s'), 'Pipeline', 'load_s -> Pipeline');
 eq(D.suiteFor('wasm_bundle_bytes'), 'Memory / Size', 'wasm_bundle_bytes -> Memory / Size');
+for (const [name, suite] of [
+  ['write_select_sparse_csv_ns_per_row', 'Result writing'],
+  ['write_construct_jsonld_ns_per_triple', 'Result writing'],
+  ['serve_publish_ns', 'Server core'],
+  ['serve_ring_rebuild_ns', 'Server core'],
+  ['server_count_us_per_request', 'Server core'],
+  ['wasm_load_turtle_ns_per_triple', 'WebAssembly'],
+  ['wasm_query_star_3_us', 'WebAssembly'],
+]) {
+  eq(D.suiteFor(name), suite, name + ' resolves to its timing suite');
+  eq(D.labelFor(name), labels[name.replace(/_us$/, '')].label, name + ' uses its generated label');
+}
 for (const name of ['disk_index_bytes_per_triple', 'comp_disk_index_bytes_per_triple',
                     'load_peak_rss_bytes', 'build_peak_rss_bytes', 'cli_binary_bytes']) {
   eq(D.suiteFor(name), 'Memory / Size', name + ' appears under memory and size');

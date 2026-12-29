@@ -379,6 +379,19 @@ per-guard mutation check (remove one `ensureExtended()`, rebuild, re-run) put
 the new fixtures red and the pre-existing suite green — confirming both that the
 new tests are non-vacuous and that the old suite was blind to the leak.
 
+### Not yet submitted: grammar changes for `jeswr/rdf-shuttle`
+
+`crates/sparq-shaclc/grammar/shaclc12ext.shuttle` differs from the grammar of the
+same name in `jeswr/rdf-shuttle` (`89bbe6d`). The changes marked D6 to D9 in its
+header concern the datatype registry, the empty array, `IMPORTS` and the
+parameters of node shapes. One range of `PN_CHARS_BASE` began at U+8C48 where
+U+F900 is meant, because a normalisation had replaced the literal character; the
+class now uses escapes. The recursive productions carry `@maxdepth` guards.
+`crates/sparq-shaclc/grammar/gen-rs.patch` changes the generator: the printer has a
+depth limit, an escape cannot bring an excluded character into an IRI, and an
+absolute IRI loses its dot segments in every position. The rules are in
+`site/specs/shacl-compact-extended.typ`.
+
 ### Why the LICENSE PR gates downstream work
 
 `jeswr/shaclc-1.2` carries **no LICENSE** at `main` (`bfcde2d`; GitHub reports
