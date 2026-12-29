@@ -5,7 +5,7 @@ use super::{
     eval::{alloc, any, BoundedField},
     Construct, Database, Program,
 };
-use crate::{r1cs::*, relation::Slot, Error, Result};
+use crate::{joint::tape::expose, r1cs::*, relation::Slot, Error, Result};
 use ark_bn254::Fr;
 use ark_ff::{BigInteger, Field, PrimeField};
 use ark_r1cs_std::prelude::*;
@@ -476,9 +476,46 @@ impl Program {
     pub fn evaluate_public(&self) -> Result<(bool, Release)> {
         self.evaluate(&[], crate::statement::dataset(&[], 0))
     }
-    /// `factor` is the dataset digest, as in [`Self::enforce`].
-    pub fn evaluate(&self, slots: &[Slot], factor: Fr) -> Result<(bool, Release)> {
-        let mut db = Database::default();
+    /// How many released words the query alone fixes.
+    pub fn fixed_words(&self) -> usize {
+        self.constants().len()
+    }
+    pub fn ask(&self) -> bool {
+        self.names.is_none() && !self.construct()
+    }
+    /// Whether the result is a truth value, or at most one row whose cells
+    /// [`Self::opened`] can read whatever the credentials hold. It reads the
+    /// released core, so no expression may be left to the verifier.
+    pub fn single(&self) -> bool {
+        let computed = |v: &usize| self.root.computed(*v);
+        let plain = !self.construct() && self.projection.is_none() && self.tail.is_none();
+        self.ask() || (plain && self.whole() && self.output.iter().all(computed))
+    }
+    /// The release for the released words of the only row, or for no row.
+    pub fn opened(&self, row: Option<&[[Fr; 3]]>) -> Result<Release> {
+        let Some(variables) = &self.names else {
+            return Ok(self.blank());
+        };
+        let known = self.known();
+        let read = |&words: &[Fr; 3]| {
+            if words == [Fr::from(0); 3] {
+                return Ok(None);
+            }
+            let term = match known.get(&words[0]) {
+                Some(t) => t.clone(),
+                None => computed(words[1], words[2])?,
+            };
+            let same = promotion::encode(&term).is_ok_and(|w| w == words);
+            same.then_some(Some(term)).ok_or(Error::Encoding)
+        };
+        let rows = row.map(|cells| cells.iter().map(read).collect::<Result<_>>());
+        self.release(Some(Select {
+            variables: variables.clone(),
+            rows: rows.transpose()?.into_iter().collect(),
+        }))
+    }
+    // The terms that the query itself or the vocabulary names, by identity.
+    fn known(&self) -> BTreeMap<Fr, Term> {
         let mut dictionary = BTreeMap::new();
         use oxrdf::vocab::{rdf, xsd};
         for dt in [
@@ -502,6 +539,12 @@ impl Program {
         for t in &self.params {
             dictionary.insert(promotion::encode(t).expect("parameter")[0], t.clone());
         }
+        dictionary
+    }
+    /// `factor` is the dataset digest, as in [`Self::enforce`].
+    pub fn evaluate(&self, slots: &[Slot], factor: Fr) -> Result<(bool, Release)> {
+        let mut db = Database::default();
+        let mut dictionary = self.known();
         for slot in slots {
             let _ = db.open(
                 &Cs::None,
@@ -560,22 +603,6 @@ impl Program {
                     Some(b.into())
                 } else if let Some(t) = dictionary.get(&id) {
                     Some(t.clone())
-                } else if k == Fr::from(INT) || k == Fr::from(DEC) || k == Fr::from(DEC_ZERO) {
-                    let bytes = (c.value.value()? + Fr::from(OFFSET))
-                        .into_bigint()
-                        .to_bytes_le();
-                    let value = u128::from_le_bytes(bytes[..16].try_into().unwrap());
-                    if value >= OFFSET * 2 {
-                        return Err(Error::Capacity);
-                    }
-                    let kind = if k == Fr::from(INT) {
-                        INT
-                    } else if k == Fr::from(DEC) {
-                        DEC
-                    } else {
-                        DEC_ZERO
-                    };
-                    Some(number(value as i128 - OFFSET as i128, kind))
                 } else {
                     Some(computed(k, c.value.value()?)?)
                 });
@@ -732,6 +759,16 @@ impl Program {
                     cells.push(words);
                 }
             }
+            expose(cs, |out, row| {
+                out.rows = rows.len();
+                if let (true, [only], [words]) = (self.whole(), &rows[..], &cells[..]) {
+                    let ids = words[2..].chunks_exact(2).map(|halves| &halves[0]);
+                    let cells = self.output.iter().map(|&v| only.get(v)).zip(ids);
+                    out.cells = cells
+                        .map(|(c, id)| [id, &c.kind, &c.value].map(row))
+                        .collect();
+                }
+            });
             for run in public[1..].chunks_exact(self.run_width()) {
                 if self.resolver.is_some() {
                     let mut count = constant(0);
@@ -999,6 +1036,14 @@ fn network(n: usize, limit: usize) -> Vec<(usize, usize)> {
 mod tests;
 
 fn computed(k: Fr, value: Fr) -> Result<Term> {
+    if let Some(kind) = [INT, DEC, DEC_ZERO].into_iter().find(|&n| k == n.into()) {
+        let bytes = (value + Fr::from(OFFSET)).into_bigint().to_bytes_le();
+        let value = u128::from_le_bytes(bytes[..16].try_into().unwrap());
+        if value >= OFFSET * 2 {
+            return Err(Error::Capacity);
+        }
+        return Ok(number(value as i128 - OFFSET as i128, kind));
+    }
     if k == Fr::from(promotion::DOUBLE) {
         let bytes = (value + Fr::from(OFFSET)).into_bigint().to_bytes_le();
         let biased = u128::from_le_bytes(bytes[..16].try_into().unwrap());
@@ -1015,7 +1060,10 @@ fn computed(k: Fr, value: Fr) -> Result<Term> {
         return Ok(Literal::from(value == Fr::from(1)).into());
     }
     if k == Fr::from(DURATION) {
-        return Ok(duration(small(value + Fr::from(1000)) as i32 - 1000));
+        let minutes = i32::try_from(small(value + Fr::from(1000)));
+        return minutes
+            .map(|n| duration(n - 1000))
+            .map_err(|_| Error::Encoding);
     }
     fn unpack(n: u128) -> Result<String> {
         let bytes = (0..12)

@@ -106,10 +106,11 @@ The portable prover chooses window widths from public bases, batches doublings, 
 
 ## 📚 Exchange and disclosures
 
+**Joint answers of several holders.** Two to four credentials of different holders can fill the slots of one request. From `Approved::joint` on, three computing parties derive the shared witness, open the answer once every constraint without it holds, check the rest and make one ordinary presentation for the unchanged verifier. Soundness is that of one holder's answer, even if all parties collude. Privacy assumes separate parties of which at most one is corrupt and follows the protocol. Two together can read every contribution. The parties learn the credential digests, which link joint answers over one credential, the answer, the commitment's blinder and whether the checks hold. The caller supplies confidential authenticated channels and decides on the release. Read the [guide](../../skills/zk-answers/references/exact-joint.md) for the supported queries and the [design record](../../research/zk-joint-answers.md), or run the `joint` example.
+
 Keep the original `StoredRequest::create(template, &owner, session)?`. Read via `StoredRequest::read(bytes, issuers, &approved)?` or `StoredRequest::read_pinned(bytes, list_bytes, &approved)?`, then `present_many(&approved, origin, &wallet, &inputs, slot, select)`. Authenticate the origin independently. Selection authorizes local processing.
 Use `service::ReleaseSlot { at, clock: &service::UtcClock, consent: &confirm }` with an absolute Unix second. Only a complete, self-verified candidate reaches `confirm(request, evidence)`. Return true to allow disclosure. Decline with `None` before wallet lookup.
-Call `verify` on the original with the owner key, domain and durable shared `AcceptOnce` store. Credit only `Acceptance::session`.
-The Unix store requires private storage, flock, directory sync and an authoritative monotone clock. Draft UTC seconds are inclusive.
+Call `verify` on the original with the owner key, domain and durable shared `AcceptOnce` store. Credit only `Acceptance::session`. The Unix store requires private storage, flock, directory sync and an authoritative monotone clock. Draft UTC seconds are inclusive.
 The comparison adapter uses one bearer and half-open windows. Companion registration under VCQ-AUT-1 remains open.
 
 The hidden method’s target disclosure is request, answer, result kind and fact of presentation. The presentation carries the full pinned list. Agreed commitments link exchanges.

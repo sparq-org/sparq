@@ -300,6 +300,10 @@ pub(crate) fn finish_open(summand: Vec<u64>, heard: &mut Heard) -> Vec<u64> {
 }
 
 pub(crate) fn random_seed() -> Result<[u64; 4], MpcError> {
+    #[cfg(test)]
+    if let Some(seed) = super::tests::fixed_seed() {
+        return Ok(seed);
+    }
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes)
         .map_err(|e| MpcError::Protocol(format!("no randomness from the system: {e}")))?;

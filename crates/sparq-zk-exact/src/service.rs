@@ -652,6 +652,17 @@ impl StoredRequest {
         Ok(bytes)
     }
 
+    /// The presentation of evidence that [`crate::joint::Session::compute`]
+    /// returned for this request. It has the form that [`Self::present`]
+    /// makes for one holder. The computing parties choose when to release it.
+    pub fn present_joint(&self, evidence: &Evidence) -> Result<Vec<u8>> {
+        let bytes = presentation(&self.request, evidence);
+        if bytes.len() > self.request.max_bytes as usize || bytes.len() > MAX_PRESENTATION {
+            return Err(Error::Capacity);
+        }
+        Ok(bytes)
+    }
+
     pub fn verify(
         &self,
         v: &VerifierKey,
