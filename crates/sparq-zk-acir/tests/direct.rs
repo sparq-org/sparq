@@ -105,10 +105,19 @@ fn literal_filter_equality_matches_the_method() {
 #[test]
 #[ignore = "requires the pinned native query toolchain"]
 fn literal_filter_equality_matches_generated_noir() {
-    for (f, expected) in literal_filter_cases() {
-        assert_eq!(f.trace.result, ResultValue::Ask(expected));
-        compare_with_noir(&[(f, None)]);
-    }
+    // Each case compiles its own program in its own directory.
+    let cases = Mutex::new(literal_filter_cases());
+    let next = || cases.lock().unwrap().next();
+    std::thread::scope(|scope| {
+        for _ in 0..std::thread::available_parallelism().unwrap().get() {
+            scope.spawn(|| {
+                while let Some((f, expected)) = next() {
+                    assert_eq!(f.trace.result, ResultValue::Ask(expected));
+                    compare_with_noir(&[(f, None)]);
+                }
+            });
+        }
+    });
 }
 
 #[test]

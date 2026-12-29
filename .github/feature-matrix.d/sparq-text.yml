@@ -17,3 +17,9 @@
   crate: "sparq-text"
   features: "highlight"
   test: true
+
+# PageRank completion scores are default-OFF; run their tests.
+- name: "sparq-text (rank)"
+  crate: "sparq-text"
+  features: "rank"
+  test: true
