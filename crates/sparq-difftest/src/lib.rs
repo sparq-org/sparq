@@ -1,58 +1,32 @@
-//! Engine-independent value normalisation for value-level SPARQL differential testing.
+//! Engine-independent comparison of SPARQL answers and admission decisions.
 //!
-//! This is **node A** of the value-level multi-oracle differential-testing DAG designed in
-//! `research/differential-testing-value-level.md` (bead `sq-qcnn.4`, epic `sq-qcnn`). It is a
-//! self-contained library for comparing SPARQL solution *values* across independent engines
-//! ("oracles"), so a query that returns the right *number* of rows with a **wrong bound value**
-//! (wrong number, wrong term, wrong datatype, wrong order within a tie) can no longer slip past
-//! a cardinality-only cross-check.
+//! The query differential in `sparq-bench fuzz` compares sparq with in-process Oxigraph
+//! and, with `--jena`, Apache Jena ARQ. The in-process adapters copy the term components
+//! into [`Term`]. The Jena adapter reads [`json`] bindings and graph cells. The fuzzer
+//! generates SELECT, ASK, CONSTRUCT and DESCRIBE queries and compares every pair of
+//! answers with [`answer::Answer::compare`].
 //!
-//! # The load-bearing independence constraint
+//! # Independence
 //!
-//! The comparison here **must not** reuse the engine-under-test's own value code (sparq's numeric
-//! tower or term comparator). If both sparq's and an oracle's results were canonicalised through
-//! sparq's own comparator, any bug in that comparator would apply identically to both sides and
-//! **cancel** — the differential would go blind exactly where it must see. So every rule below is
-//! implemented from the XSD spec on top of mature third-party exact arithmetic
-//! ([`num_bigint`] / [`bigdecimal`]), with **no dependency on any sparq crate**. This is a hard
-//! architectural property of the crate, enforced structurally by its dependency list.
+//! Canonicalising every engine's output with the engine under test could hide a shared
+//! error. This crate has no sparq dependencies. [`numeric`] uses [`num_bigint`] and
+//! [`bigdecimal`] for exact integers and decimals. [`temporal`] handles time zones and
+//! partial duration orders. [`filter`] supplies the value rules for independently
+//! checking reviewed departures, including cross-family equality and NaN.
 //!
-//! Honest caveat: an independent normaliser is itself new code and a bug surface of its own. It is
-//! only as good as its own tests (one direct unit test per public fn, per the coverage ratchet);
-//! the structural mitigation is the *second* independent oracle (a later DAG node), whose orthogonal
-//! value model makes a correlated normaliser bug far less likely to hide a real divergence. This
-//! crate raises the cost of a value bug surviving; it does not certify absence of bugs.
+//! # Comparison policy
 //!
-//! # Two comparison regimes
-//!
-//! The correct equality differs by term provenance (see the design record §3), and this crate
-//! exposes both so the harness-wiring layer (a later DAG node) can pick per query form:
-//!
-//! * **Strict RDF term equality** ([`term::term_equal_rdf`]) — a variable bound *directly* to a
-//!   term in the input graph must be the **same RDF term** in every engine; RDF does not
-//!   canonicalise lexical form on parse, so `"01"^^xsd:integer` stays distinct from
-//!   `"1"^^xsd:integer`. The only two RDF-1.1 equalities folded in are simple-literal ≡
-//!   `xsd:string` and case-insensitive language tags.
-//! * **Value-canonical keying** ([`term::canonical_key`]) — for a *computed* term both engines
-//!   should emit a canonical form, but they may differ in canonical *lexical* (`6` vs `6.0E0`,
-//!   `1.0` vs `1`); keying by exact **value** (arbitrary-precision int/decimal, canonical double,
-//!   UTC instant) makes cross-engine canonical-lexical variance — the dominant spurious-mismatch
-//!   source — not a false positive, while still catching a genuinely wrong value. This trades away
-//!   detection of a pure lexical-preservation difference, which the strict comparator covers.
-//!
-//! # What is here (and what is deliberately not)
-//!
-//! Implemented: the neutral term model + the two regimes ([`term`]); exact numeric value equality
-//! for arbitrary-precision integer / decimal and `xsd:double`/`float` incl. `INF`/`-INF`/`NaN`
-//! ([`numeric`]); `xsd:dateTime`/`date`/`duration` value comparison with timezone normalisation and
-//! the ±14h indeterminate window ([`temporal`]); a SPARQL-Results-JSON reader into the neutral
-//! `{var → term}` model ([`json`]); the multiset + `ORDER BY` sort-key-equivalence-class
-//! comparators ([`multiset`]); the admission-decision (allow/deny set) equivalence +
-//! fail-closed-asymmetry comparator ([`decision`]) shared by the trust/WAC/ODRL differential
-//! tests (a structural check, not a soundness proof); and cross-oracle **blank-node isomorphism**
-//! ([`iso`]) — RDFC-1.0 canonical labelling for `CONSTRUCT`/`DESCRIBE` graph results and for
-//! `SELECT` results projecting blank nodes, whose labels are engine-local and therefore comparable
-//! only up to a bijection.
+//! * [`term::term_equal_rdf`] preserves RDF lexical identity. [`multiset::rdf_multiset_equal`]
+//!   checks sparq's two serialisation paths with that rule.
+//! * The query differential uses [`term::canonical_key`] for both stored and computed
+//!   bindings because stores can change lexical forms. Its adapters fold derived integer
+//!   datatypes with [`numeric::fold_derived_integer`]. Pure spelling differences and distinctions
+//!   between those integer subtypes are outside this cross-store check.
+//! * [`answer::Table::compare`] checks headers, multiplicities and [`multiset`] ordering
+//!   up to ties. Windows without a total order check headers and cardinality only.
+//! * [`iso`] compares graph results and whole tables containing blank nodes under one
+//!   consistent relabelling per pair. The harness counts [`IsoError`] separately from agreement.
+//! * [`decision`] compares allow/deny sets and fail-closed asymmetry in policy harnesses.
 //!
 //! # Admission-decision overlap boundary
 //!
@@ -63,22 +37,10 @@
 //! Rejecting or normalising contradictory outcomes belongs to the producing policy harness and
 //! is a documented non-goal of this engine-independent comparator.
 //!
-//! # Who calls this (and who does not yet)
-//!
-//! `crates/sparq-bench`'s Oxigraph query fuzzer (`src/fuzz.rs`) is wired onto these comparators as
-//! of `sq-qcnn.5`: it bridges both engines' answers into this crate's neutral model (through
-//! `sparq-bench`'s own `neutral` module, a structural carrier→model conversion that decides no
-//! equality) and then compares by result form — [`multiset::multiset_equal`] for an un-ordered
-//! `SELECT`, [`multiset::order_by_equal`] under `ORDER BY`, [`iso::solutions_isomorphic`] for a
-//! blank-node-bearing solution table, and [`iso::graph_isomorphic`] for a `CONSTRUCT`/`DESCRIBE`
-//! graph. An [`IsoError`] is routed to a COUNTED triage bucket there, never read as agreement.
-//!
-//! Deliberately **not** here (separate DAG nodes / beads): the query/data generator extension
-//! (`sq-qcnn.6`) — so the fuzzer's `ASK` / `CONSTRUCT` comparators are wired and unit-tested but
-//! its generator does not emit those forms yet — and the pluggable second-oracle adapter
-//! (`sq-qcnn.8`).
 
+pub mod answer;
 pub mod decision;
+pub mod filter;
 pub mod iso;
 pub mod json;
 pub mod multiset;

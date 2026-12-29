@@ -14,21 +14,21 @@ fn renders_resource_term_kinds() {
     );
     assert_eq!(render_n3("bnode", "node-1", None, None, None), "_:node-1");
 
-    let triple = "<< <https://example.com/s> <https://example.com/p> \"object\" >>";
-    assert_eq!(render_n3("triple", triple, None, None, None), triple);
+    let triple = "<https://example.com/s> <https://example.com/p> \"object\"";
+    assert_eq!(render_n3("triple", triple, None, None, None), format!("<<( {triple} )>>"));
 }
 
 #[test]
-fn escapes_literal_backslashes_quotes_and_newlines_in_order() {
+fn escapes_literal_backslashes_quotes_and_line_breaks_in_order() {
     assert_eq!(
         render_n3(
             "literal",
-            "first\\\"line\nsecond",
+            "first\\\"line\nsecond\r",
             None,
             Some(XSD_STRING),
             None,
         ),
-        "\"first\\\\\\\"line\\nsecond\""
+        "\"first\\\\\\\"line\\nsecond\\r\""
     );
 }
 

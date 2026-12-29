@@ -50,6 +50,10 @@ g.ask("PREFIX ex: <http://ex/> ASK { ex:alice ex:knows ex:bob }")   # -> True
   extension, else `"turtle"`). **JSON-LD is on by default** (`format="jsonld"` and a
   `.jsonld` path both work, `@graph` named graphs preserved) — a wheel built with
   `--no-default-features` drops it (then `format="jsonld"` errors).
+- **Write RDF out.** `g.serialize(format=...)` gives Turtle, TriG, N-Quads, N-Triples and
+  every JSON-LD form, including compaction against a `context` and framing by a `frame`.
+  `sparq.expand` / `compact` / `flatten` / `frame` transform JSON-LD documents with pyld's
+  signatures and option names. Remote contexts need an explicit `documentLoader`.
 - **SPARQL Update, applied in place** — INSERT/DELETE DATA, DELETE/INSERT … WHERE,
   CLEAR/DROP/CREATE/ADD/COPY/MOVE. Named graphs are fully supported (GRAPH-scoped
   data and templates, USING (NAMED), graph management). `update()` / `reason()` /
@@ -72,6 +76,11 @@ g.ask("PREFIX ex: <http://ex/> ASK { ex:alice ex:knows ex:bob }")   # -> True
   Arc-shared snapshot (O(pending delta), not O(triples)); the original and copy
   mutate separately. `g.save("./mydb")` / `sparq.Graph.open("./mydb")` persist and
   reopen with memory-mapped indexes (out-of-core path).
+- **Notebook magic** — after `%load_ext sparq`, a cell that starts with `%%sparq g` runs its
+  SPARQL on the graph `g`, and `%%sparq http://…/sparql` on an endpoint. Bindings show as a
+  table, and `-o name` keeps them. Updates need `--update`. `pip install sparq-rdf[notebook]`
+  adds IPython; `import sparq` never needs it. See the
+  [notebook section](../../skills/python/SKILL.md#notebooks).
 - **GIL-friendly.** Long-running calls (load, query, update, reason, text search)
   release the GIL. `Graph.load` treats a `str` as a **file path** only when a file
   with that name exists and the string has no newline; `os.PathLike` is always a

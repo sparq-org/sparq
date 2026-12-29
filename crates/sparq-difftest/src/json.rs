@@ -3,8 +3,7 @@
 //! engine's in-memory types). sq-qcnn.4
 //!
 //! `SELECT` results become [`QueryResults::Solutions`]; `ASK` results become
-//! [`QueryResults::Boolean`]. Graph results (`CONSTRUCT`/`DESCRIBE`, which are N-Triples not JSON and
-//! need blank-node canonicalisation) are a separate DAG node (`sq-qcnn.7`) and are not read here.
+//! [`QueryResults::Boolean`]. The Jena adapter also uses [`parse_term`] for graph cells.
 
 use std::collections::BTreeMap;
 
@@ -47,10 +46,20 @@ fn err<T>(msg: impl Into<String>) -> Result<T, ParseError> {
 /// Parse a SPARQL-Results-JSON document (`SELECT` bindings or an `ASK` boolean).
 pub fn parse_results_json(s: &str) -> Result<QueryResults, ParseError> {
     let root: Value = serde_json::from_str(s).map_err(|e| ParseError(e.to_string()))?;
-    let obj = root.as_object().ok_or_else(|| ParseError("root is not an object".into()))?;
+    parse_results_value(&root)
+}
+
+/// Read the SPARQL Results JSON payload of an already decoded protocol message.
+pub fn parse_results_value(root: &Value) -> Result<QueryResults, ParseError> {
+    let obj = root
+        .as_object()
+        .ok_or_else(|| ParseError("root is not an object".into()))?;
 
     // ASK: a top-level "boolean".
     if let Some(b) = obj.get("boolean") {
+        if obj.contains_key("results") {
+            return err("both boolean and solutions present");
+        }
         return match b.as_bool() {
             Some(v) => Ok(QueryResults::Boolean(v)),
             None => err("\"boolean\" is not a boolean"),
@@ -74,6 +83,10 @@ pub fn parse_results_json(s: &str) -> Result<QueryResults, ParseError> {
         let name = v
             .as_str()
             .ok_or_else(|| ParseError("head.vars element is not a string".into()))?;
+        oxrdf::VariableRef::new(name).map_err(|e| ParseError(e.to_string()))?;
+        if vars.iter().any(|v| v == name) {
+            return err("duplicate head variable");
+        }
         vars.push(name.to_string());
     }
 
@@ -85,9 +98,14 @@ pub fn parse_results_json(s: &str) -> Result<QueryResults, ParseError> {
 
     let mut solutions = Vec::with_capacity(bindings.len());
     for row in bindings {
-        let row_obj = row.as_object().ok_or_else(|| ParseError("a binding row is not an object".into()))?;
+        let row_obj = row
+            .as_object()
+            .ok_or_else(|| ParseError("a binding row is not an object".into()))?;
         let mut sol = Solution::new();
         for (var, cell) in row_obj {
+            if !vars.contains(var) {
+                return err(format!("binding for undeclared variable {var}"));
+            }
             sol.insert(var.clone(), parse_term(cell)?);
         }
         solutions.push(sol);
@@ -96,24 +114,40 @@ pub fn parse_results_json(s: &str) -> Result<QueryResults, ParseError> {
 }
 
 /// Parse one RDF-term binding cell (`{type, value, datatype?, xml:lang?}`, or a nested `triple`).
-fn parse_term(cell: &Value) -> Result<Term, ParseError> {
+pub fn parse_term(cell: &Value) -> Result<Term, ParseError> {
     let ty = cell
         .get("type")
         .and_then(Value::as_str)
         .ok_or_else(|| ParseError("binding cell missing \"type\"".into()))?;
+    let metadata = |field: &str| cell.get(field).map(|_| str_field(cell, field)).transpose();
+    let lang = metadata("xml:lang")?;
+    let explicit_dt = metadata("datatype")?;
+    if !matches!(ty, "literal" | "typed-literal") && (lang.is_some() || explicit_dt.is_some()) {
+        return err("non-literal has literal metadata");
+    }
     match ty {
         "uri" | "iri" => {
             let v = str_field(cell, "value")?;
+            oxrdf::NamedNodeRef::new(v).map_err(|e| ParseError(e.to_string()))?;
             Ok(Term::Iri(v.to_string()))
         }
         "bnode" => {
             let v = str_field(cell, "value")?;
+            oxrdf::BlankNodeRef::new(v).map_err(|e| ParseError(e.to_string()))?;
             Ok(Term::Blank(v.to_string()))
         }
         "literal" | "typed-literal" => {
             let lexical = str_field(cell, "value")?.to_string();
-            let lang = cell.get("xml:lang").and_then(Value::as_str).map(str::to_string);
-            let explicit_dt = cell.get("datatype").and_then(Value::as_str);
+            if let Some(dt) = explicit_dt {
+                oxrdf::NamedNodeRef::new(dt).map_err(|e| ParseError(e.to_string()))?;
+            } else if ty == "typed-literal" {
+                return err("typed-literal missing datatype");
+            }
+            if let Some(tag) = lang {
+                oxrdf::Literal::new_language_tagged_literal("", tag)
+                    .map_err(|e| ParseError(e.to_string()))?;
+            }
+            let lang = lang.map(str::to_string);
             // `xml:lang` and `datatype` must agree: a language-tagged literal's datatype is
             // `rdf:langString`, and nothing else may carry that datatype. Reject either contradiction
             // rather than silently fabricate/override a term — masking invalid oracle output would let
@@ -141,10 +175,21 @@ fn parse_term(cell: &Value) -> Result<Term, ParseError> {
             })
         }
         "triple" => {
-            let v = cell.get("value").ok_or_else(|| ParseError("triple missing \"value\"".into()))?;
-            let s = parse_term(v.get("subject").ok_or_else(|| ParseError("triple missing subject".into()))?)?;
-            let p = parse_term(v.get("predicate").ok_or_else(|| ParseError("triple missing predicate".into()))?)?;
-            let o = parse_term(v.get("object").ok_or_else(|| ParseError("triple missing object".into()))?)?;
+            let v = cell
+                .get("value")
+                .ok_or_else(|| ParseError("triple missing \"value\"".into()))?;
+            let s = parse_term(
+                v.get("subject")
+                    .ok_or_else(|| ParseError("triple missing subject".into()))?,
+            )?;
+            let p = parse_term(
+                v.get("predicate")
+                    .ok_or_else(|| ParseError("triple missing predicate".into()))?,
+            )?;
+            let o = parse_term(
+                v.get("object")
+                    .ok_or_else(|| ParseError("triple missing object".into()))?,
+            )?;
             // RDF triple-term positional constraints (universal across RDF versions): the subject
             // cannot be a literal, and the predicate must be an IRI. Reject a structurally-invalid
             // triple rather than canonicalise non-conformant oracle output, which could mask a
@@ -170,6 +215,30 @@ fn str_field<'a>(cell: &'a Value, key: &str) -> Result<&'a str, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_protocol_cells_and_headers_fail_closed() {
+        use serde_json::json;
+        for bad in [
+            json!({"type":"literal","value":"a","xml:lang":7}),
+            json!({"type":"literal","value":"a","datatype":false}),
+            json!({"type":"literal","value":"a","datatype":"bad IRI"}),
+            json!({"type":"uri","value":"relative"}),
+            json!({"type":"uri","value":"urn:x","xml:lang":"en"}),
+            json!({"type":"bnode","value":""}),
+            json!({"type":"bnode","value":"with space"}),
+        ] {
+            assert!(parse_term(&bad).is_err(), "{bad}");
+        }
+        for bad in [
+            json!({"head":{"vars":["a","a"]},"results":{"bindings":[]}}),
+            json!({"head":{"vars":["?var"]},"results":{"bindings":[]}}),
+            json!({"head":{"vars":[]},"results":{"bindings":[{"a":{"type":"uri","value":"urn:x"}}]}}),
+            json!({"boolean":true,"results":{"bindings":[]}}),
+        ] {
+            assert!(parse_results_value(&bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn parse_ask_boolean() {
@@ -231,14 +300,19 @@ mod tests {
           } ] }
         }"#;
         let r = parse_results_json(doc).unwrap();
-        let QueryResults::Solutions { solutions, .. } = r else { panic!() };
+        let QueryResults::Solutions { solutions, .. } = r else {
+            panic!()
+        };
         assert!(matches!(solutions[0].get("t"), Some(Term::Triple(_))));
 
         // error paths.
         assert!(parse_results_json("not json").is_err());
         assert!(parse_results_json("[]").is_err());
         assert!(parse_results_json(r#"{"head":{}}"#).is_err());
-        assert!(parse_results_json(r#"{"results":{"bindings":[{"x":{"type":"mystery","value":"?"}}]}}"#).is_err());
+        assert!(parse_results_json(
+            r#"{"results":{"bindings":[{"x":{"type":"mystery","value":"?"}}]}}"#
+        )
+        .is_err());
     }
 
     #[test]
@@ -330,11 +404,14 @@ mod tests {
         );
         // …but an empty projection (valid `SELECT *` over a var-less pattern) is accepted, and
         // a well-formed all-string header round-trips its variable order.
-        let empty = parse_results_json(r#"{"head":{"vars":[]},"results":{"bindings":[]}}"#).unwrap();
+        let empty =
+            parse_results_json(r#"{"head":{"vars":[]},"results":{"bindings":[]}}"#).unwrap();
         assert!(matches!(empty, QueryResults::Solutions { ref vars, .. } if vars.is_empty()));
-        let two = parse_results_json(r#"{"head":{"vars":["a","b"]},"results":{"bindings":[]}}"#)
-            .unwrap();
-        let QueryResults::Solutions { vars, .. } = two else { panic!() };
+        let two =
+            parse_results_json(r#"{"head":{"vars":["a","b"]},"results":{"bindings":[]}}"#).unwrap();
+        let QueryResults::Solutions { vars, .. } = two else {
+            panic!()
+        };
         assert_eq!(vars, vec!["a", "b"]);
     }
 }

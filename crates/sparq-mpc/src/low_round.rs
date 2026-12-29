@@ -3,8 +3,8 @@
 //! [`crate::compare`] walks over the bits of a value one after the other, so its rounds grow
 //! with the bit length. The protocols here open one masked value and then work on public
 //! digits of it. [`crate::wan`] offers them as [`LogDepth`](crate::ComparisonFamily::LogDepth)
-//! and [`ConstantRound`](crate::ComparisonFamily::ConstantRound), and [`crate::text_match`]
-//! uses the equality test.
+//! and [`ConstantRound`](crate::ComparisonFamily::ConstantRound). [`crate::text_match`] uses the
+//! equality test, and [`crate::text_regex`] the lookup of a small integer.
 //!
 //! ## Words used here
 //!
@@ -58,6 +58,9 @@
 //! `q(u) = q(e + a)` is a public polynomial in `a`: a sum of the shared powers. This needs one
 //! opening and works for `u = 0`, which a multiplicative mask would not.
 //!
+//! Any function on the integers in `[0, m]` can be represented by a polynomial of degree
+//! at most `m`. [`crate::text_regex`] uses the same opening to compute shared class indicators.
+//!
 //! ## Equality
 //!
 //! To test whether `[d]` is zero, open `c = d + r mod p` for `r` uniform in `[0, p)`. Then
@@ -70,7 +73,7 @@
 //! once, so up to `t` parties see fresh random polynomials. The value itself is
 //!
 //! - uniform and independent of the secrets for the full-width masking, the equality test and
-//!   the zero test of a small integer, because the dealer draws from `[0, p)`.
+//!   the zero test or lookup of a small integer, because the dealer draws from `[0, p)`.
 //!   [`crate::compare`] states a statistical distance of `2^−61` for its masked opening, whose
 //!   mask is uniform in `[0, 2^61)`;
 //! - for the narrow masking, within statistical distance `2^−(60−k)` for any two pairs of
@@ -138,7 +141,10 @@ pub(crate) struct Session<'a> {
     cost: CommCounter,
     /// Every opened value, in order.
     #[cfg(test)]
-    opened: Vec<Fp>,
+    pub(crate) opened: Vec<Fp>,
+    /// How many values every call of [`Session::round`] opened and reduced.
+    #[cfg(test)]
+    pub(crate) rounds: Vec<(usize, usize)>,
 }
 
 impl<'a> Session<'a> {
@@ -152,11 +158,17 @@ impl<'a> Session<'a> {
             cost: CommCounter::new(backend.parties()),
             #[cfg(test)]
             opened: Vec::new(),
+            #[cfg(test)]
+            rounds: Vec::new(),
         })
     }
 
     pub(crate) fn cost(&self) -> CommCounter {
         self.cost
+    }
+
+    pub(crate) fn backend(&self) -> &'a ShamirBackend {
+        self.backend
     }
 
     pub(crate) fn dealer(&mut self) -> &mut ShamirDealer {
@@ -185,7 +197,7 @@ impl<'a> Session<'a> {
 
     /// One round: open every sharing in `opens` and reduce every degree-`2t` sharing in
     /// `products`.
-    fn round(
+    pub(crate) fn round(
         &mut self,
         opens: &[Sharing],
         products: &[Sharing],
@@ -200,7 +212,10 @@ impl<'a> Session<'a> {
             .map(|shares| self.backend.reconstruct(shares))
             .collect::<Result<_, _>>()?;
         #[cfg(test)]
-        self.opened.extend(&opened);
+        {
+            self.opened.extend(&opened);
+            self.rounds.push((opens.len(), products.len()));
+        }
         let reduced = products
             .iter()
             .map(|product| self.dealer.degree_reduce(product))
@@ -275,7 +290,7 @@ impl<'a> Session<'a> {
 
     /// Sharings of `1{u = 0}` for shared integers `u`, each with its largest possible value
     /// `m`, in one round. `products` are reduced in the same round.
-    fn zero_tests(
+    pub(crate) fn zero_tests(
         &mut self,
         counts: &[(Sharing, usize)],
         products: &[Sharing],
@@ -305,6 +320,47 @@ impl<'a> Session<'a> {
             tests.push(test);
         }
         Ok((tests, reduced))
+    }
+
+    /// Sharings of `1{class_of[x] = k}` for every shared integer `x` and every `k < classes`,
+    /// in one round. Every `x` must be below `class_of.len()`.
+    pub(crate) fn class_indicators(
+        &mut self,
+        values: &[&[Share]],
+        class_of: &[usize],
+        classes: usize,
+    ) -> Result<Vec<Vec<Sharing>>, MpcError> {
+        let mut powers = Vec::with_capacity(values.len());
+        let mut masked = Vec::with_capacity(values.len());
+        for x in values {
+            let shared = self.deal_powers(class_of.len() - 1)?;
+            masked.push(shamir::sub_shares(x, &shared[0])?);
+            powers.push(shared);
+        }
+        let (opened, _) = self.round(&masked, &[])?;
+        let interpolation = Interpolation::new(class_of, classes);
+        Ok(opened
+            .into_iter()
+            .zip(&powers)
+            .map(|(e, powers)| {
+                interpolation
+                    .shifted(e)
+                    .iter()
+                    .map(|coefficients| self.combine(coefficients, powers))
+                    .collect()
+            })
+            .collect())
+    }
+
+    /// `c_0 + Σ_j c_j·[a^j]` for public coefficients and the shared powers from `a` on.
+    fn combine(&self, coefficients: &[Fp], powers: &[Sharing]) -> Sharing {
+        let mut sum = self.constant(coefficients[0]);
+        for (c, power) in coefficients[1..].iter().zip(powers) {
+            for (sum, share) in sum.iter_mut().zip(power) {
+                sum.y = sum.y.add(share.y.mul(*c));
+            }
+        }
+        sum
     }
 
     /// `1{c < r}` for every instance, or `s·1{c < r}` where a sign `s` is given. All instances
@@ -660,11 +716,11 @@ struct Digits {
     sign: Option<Sharing>,
 }
 
-fn constant(n: usize, c: Fp) -> Sharing {
+pub(crate) fn constant(n: usize, c: Fp) -> Sharing {
     (1..=n as u64).map(|x| Share { x, y: c }).collect()
 }
 
-fn not(bit: &[Share]) -> Sharing {
+pub(crate) fn not(bit: &[Share]) -> Sharing {
     shamir::add_constant(&shamir::scale(bit, Fp::one().neg()), Fp::one())
 }
 
@@ -701,6 +757,61 @@ fn shift_polynomial(q: &[Fp], e: Fp) -> Vec<Fp> {
         }
     }
     shifted
+}
+
+/// The polynomials `f_k` of degree `m` with `f_k(x) = 1{class_of[x] = k}` on `x = 0..=m`.
+struct Interpolation<'a> {
+    class_of: &'a [usize],
+    classes: usize,
+    /// The coefficients of `Π_x (X − x)`, lowest first.
+    vanishing: Vec<Fp>,
+    /// `1 / Π_(y ≠ x) (x − y)` for every `x`.
+    weights: Vec<Fp>,
+}
+
+impl<'a> Interpolation<'a> {
+    fn new(class_of: &'a [usize], classes: usize) -> Self {
+        let points = || (0..class_of.len() as u64).map(Fp::new);
+        let mut vanishing = vec![Fp::one()];
+        for x in points() {
+            vanishing.insert(0, Fp::zero());
+            for i in 1..vanishing.len() {
+                vanishing[i - 1] = vanishing[i - 1].sub(x.mul(vanishing[i]));
+            }
+        }
+        let weights = points()
+            .map(|x| {
+                points()
+                    .filter(|y| *y != x)
+                    .fold(Fp::one(), |product, y| product.mul(x.sub(y)))
+                    .inv()
+            })
+            .collect();
+        Interpolation {
+            class_of,
+            classes,
+            vanishing,
+            weights,
+        }
+    }
+
+    /// The coefficients of `f_k(X + e)` for every `k`. Lagrange's formula, where the division
+    /// of the vanishing polynomial by each of its roots `x − e` is synthetic.
+    fn shifted(&self, e: Fp) -> Vec<Vec<Fp>> {
+        let degree = self.class_of.len() - 1;
+        let vanishing = shift_polynomial(&self.vanishing, e);
+        let mut polynomials = vec![vec![Fp::zero(); degree + 1]; self.classes];
+        for ((x, &class), weight) in (0..).zip(self.class_of).zip(&self.weights) {
+            let root = Fp::new(x).sub(e);
+            let mut quotient = Fp::zero();
+            for i in (0..=degree).rev() {
+                quotient = vanishing[i + 1].add(root.mul(quotient));
+                let sum = &mut polynomials[class][i];
+                *sum = sum.add(weight.mul(quotient));
+            }
+        }
+        polynomials
+    }
 }
 
 /// What [`Session::negative`] costs for `count` comparisons, from the parameters alone.
@@ -980,6 +1091,12 @@ mod tests {
                 session.all_zero(&[vec![shared]]).unwrap();
             });
         }
+        check_openings("class indicators", |session| {
+            let shared = session.dealer.share(Fp::new(5));
+            session
+                .class_indicators(&[&shared, &shared], &[0, 1, 0, 1, 0, 1, 0], 2)
+                .unwrap();
+        });
     }
 
     #[test]
@@ -1027,6 +1144,28 @@ mod tests {
             }
             let (tests, _) = session.zero_tests(&counts, &[]).unwrap();
             assert_eq!(open(&session, &tests), expected);
+        }
+    }
+
+    #[test]
+    fn every_small_integer_is_put_into_its_class() {
+        for n in [3, 5] {
+            let backend = backend(n);
+            for class_of in [&[0, 1][..], &[2, 0, 2, 1, 0], &[0, 0, 0]] {
+                let mut session = Session::new(&backend).unwrap();
+                let shared: Vec<_> = (0..class_of.len() as u64)
+                    .map(|x| session.dealer.share(Fp::new(x)))
+                    .collect();
+                let values: Vec<&[Share]> = shared.iter().map(Vec::as_slice).collect();
+                let found = session.class_indicators(&values, class_of, 3).unwrap();
+                for (indicators, &class) in found.iter().zip(class_of) {
+                    let mut expected = [0; 3];
+                    expected[class] = 1;
+                    assert_eq!(open(&session, indicators), expected, "{class_of:?}");
+                }
+                assert_eq!(session.cost().total_rounds().unwrap(), 1);
+                assert_eq!(session.cost().field_elements_opened, class_of.len() as u64);
+            }
         }
     }
 

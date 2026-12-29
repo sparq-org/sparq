@@ -250,20 +250,29 @@ fn did_web_bound_issuer_grants_read_through_an_in_memory_document() {
     // The DID document carries the SAME key as publicKeyMultibase (the did:key encoding).
     let mb = did_key_for(&pk).strip_prefix("did:key:").unwrap().to_string();
     let did = "did:web:gov.example";
+    let method = format!("{did}#k1");
     let url = DidWebResolver::<MapFetcher>::document_url("gov.example").unwrap();
     let doc = format!(
         r#"{{
           "id": "{did}",
           "verificationMethod": [
-            {{ "id": "{did}#k1", "type": "Multikey", "publicKeyMultibase": "{mb}" }}
-          ]
+            {{ "id": "{method}", "type": "Multikey", "controller": "{did}", "publicKeyMultibase": "{mb}" }}
+          ],
+          "assertionMethod": ["{method}"]
         }}"#
     );
     let mut map = HashMap::new();
     map.insert(url, doc);
     let resolver = DidWebResolver::new(MapFetcher(map));
 
-    let policy = gov_age_policy_graph(GOV_ISSUER, (vocab::ISSUER_DID, did), RESOURCE_X);
+    // The rule must name the method: a bare did:web DID does not select a key.
+    let bare = gov_age_policy_graph(GOV_ISSUER, (vocab::ISSUER_DID, did), RESOURCE_X);
+    assert!(matches!(
+        resolve_rule_keys(&bare, &resolver, ControlGate::assert_control_gated()),
+        Err(sparq_trust::policy::PolicyError::BadIssuerDid { .. })
+    ));
+
+    let policy = gov_age_policy_graph(GOV_ISSUER, (vocab::ISSUER_DID, &method), RESOURCE_X);
     let rules = resolve_rule_keys(&policy, &resolver, ControlGate::assert_control_gated()).unwrap();
     assert_eq!(
         rules[0].issuer_key, pk,
@@ -336,7 +345,7 @@ fn did_web_with_no_usable_key_rejects_the_policy() {
     let mut map = HashMap::new();
     map.insert(url, format!(r#"{{"id":"{did}"}}"#)); // keyless document
     let resolver = DidWebResolver::new(MapFetcher(map));
-    let policy = gov_age_policy_graph(GOV_ISSUER, (vocab::ISSUER_DID, did), RESOURCE_X);
+    let policy = gov_age_policy_graph(GOV_ISSUER, (vocab::ISSUER_DID, &format!("{did}#k1")), RESOURCE_X);
     let err = resolve_rule_keys(&policy, &resolver, ControlGate::assert_control_gated());
     assert!(
         matches!(err, Err(sparq_trust::policy::PolicyError::BadIssuerDid { .. })),

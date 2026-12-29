@@ -1414,6 +1414,20 @@ fn compatibility_typings_need_their_companions() {
     }
     ok(":x a rdf:Property, owl:ObjectProperty .");
     ok(":A a rdfs:Class, owl:Class .");
+    // Beside the typing of a class expression, `rdfs:Class` is as redundant as beside a name's.
+    for expression in [
+        "a owl:Class , rdfs:Class ; owl:unionOf ( :B :C )",
+        "a owl:Restriction , rdfs:Class ; owl:onProperty :p ; owl:someValuesFrom :B",
+    ] {
+        let (_, _, onto) = ok(&with_decls(&format!(
+            ":A rdfs:subClassOf [ {expression} ] ."
+        )));
+        assert_eq!(logical(&onto).len(), 1, "{expression}");
+    }
+    // The approved W3C case `owl2-rl-anonymous-individual`, an OWL 2 DL ontology by its tags.
+    let body = with_decls("_:x a owl:NamedIndividual , :A .");
+    assert_eq!(logical(&ok(&body).2).len(), 1);
+    assert_eq!(violations(&body), []);
     ok(&with_decls(
         ":A owl:equivalentClass [ a owl:Class ; owl:unionOf _:l ] . _:l a rdf:List ; rdf:first :B ; rdf:rest ( :C ) .",
     ));

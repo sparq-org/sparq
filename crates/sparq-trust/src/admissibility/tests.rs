@@ -192,13 +192,121 @@ fn non_gteq_operator_is_fail_closed() {
     assert!(!a.admissible, "an unreduced operator (odrl:lt) must fail closed, not admit");
 }
 
+/// Whether `method` meets the one constraint `forbidsAssumption <operator> SemiHonest`.
+fn forbids_semi_honest(operator: &str, annotations: &str) -> bool {
+    let policy = format!(
+        "zk:c odrl:leftOperand secx:forbidsAssumption ; odrl:operator odrl:{operator} ; \
+         odrl:rightOperand secx:SemiHonest ."
+    );
+    let c = "https://sparq.dev/ns/zk#c";
+    let a = admissible("https://sparq.dev/ns/zk#m", &[c], &policy, annotations).expect("reason");
+    let expected: &[&str] = if a.admissible { &[] } else { &[c] };
+    assert_eq!(a.unsatisfied, expected);
+    a.admissible
+}
+
+/// An explicit `secx:doesNotAssume` discharges a forbidden assumption; a recorded
+/// `secx:assumption` does not (#3610).
+#[test]
+fn forbidden_assumption_needs_an_explicit_statement() {
+    assert!(forbids_semi_honest("eq", "zk:m secx:doesNotAssume secx:SemiHonest ."));
+    assert!(!forbids_semi_honest(
+        "eq",
+        "zk:m secx:hasProperty [ secx:property secx:AdversaryModel ; secx:level secx:SemiHonest ; \
+         secx:assumption secx:SemiHonest ] ."
+    ));
+}
+
+/// FAIL-CLOSED on silence: a method with no annotation, with annotations but no
+/// assumption, with only OTHER assumptions recorded or denied, or whose statement is
+/// about ANOTHER method, does not meet the constraint.
+#[test]
+fn forbidden_assumption_is_not_met_by_silence() {
+    for annotations in [
+        "",
+        "zk:m secx:hasProperty [ secx:property secx:Soundness ; secx:level secx:KnowledgeSound ] .",
+        "zk:m secx:hasProperty [ secx:property secx:Soundness ; secx:level secx:Sound ; \
+         secx:assumption secx:DiscreteLog ] .",
+        "zk:m secx:doesNotAssume secx:DiscreteLog .",
+        "zk:other secx:doesNotAssume secx:SemiHonest .",
+    ] {
+        assert!(!forbids_semi_honest("eq", annotations), "admitted on {annotations:?}");
+    }
+}
+
+/// Contradictory annotations are refused: a recorded assumption overrides the
+/// statement that it is absent, on whichever assertion it is recorded. Another method's
+/// recorded assumption does not count against this one.
+#[test]
+fn a_recorded_assumption_overrides_a_does_not_assume_statement() {
+    let stated = "zk:m secx:doesNotAssume secx:SemiHonest .";
+    assert!(!forbids_semi_honest(
+        "eq",
+        &format!(
+            "{stated}\nzk:m secx:hasProperty [ secx:assumption secx:DiscreteLog ] , \
+             [ secx:assumption secx:SemiHonest ] ."
+        )
+    ));
+    // Recorded on the method itself instead of on an assertion.
+    let on_method = "zk:m secx:assumption secx:SemiHonest .";
+    assert!(!forbids_semi_honest("eq", &format!("{stated}\n{on_method}")));
+    assert!(forbids_semi_honest(
+        "eq",
+        &format!("{stated}\nzk:other secx:hasProperty [ secx:assumption secx:SemiHonest ] .")
+    ));
+}
+
+/// Only `odrl:eq` is discharged for `secx:forbidsAssumption`.
+#[test]
+fn forbidden_assumption_with_another_operator_is_fail_closed() {
+    for operator in ["gteq", "neq", "isNoneOf"] {
+        assert!(!forbids_semi_honest(operator, "zk:m secx:doesNotAssume secx:SemiHonest ."));
+    }
+    // The level rule must not discharge it from an assertion about `secx:Assumption` either.
+    let crafted = "zk:m secx:hasProperty [ secx:property secx:Assumption ; \
+                   secx:level secx:SemiHonest ] .\n\
+                   secx:forbidsAssumption secx:overDimension secx:Assumption .";
+    assert!(!forbids_semi_honest("gteq", crafted));
+}
+
+/// A constraint with several operands or operators is refused, although one of its readings
+/// is met. A repeated identical statement is one statement.
+#[test]
+fn a_constraint_with_several_operands_is_fail_closed() {
+    let annotations = "zk:m secx:doesNotAssume secx:SemiHonest ; secx:hasProperty \
+         [ secx:property secx:Soundness ; secx:level secx:Sound ] .";
+    let met = |constraint: &str| {
+        let c = "https://sparq.dev/ns/zk#c";
+        admissible("https://sparq.dev/ns/zk#m", &[c], constraint, annotations)
+            .expect("reason")
+            .admissible
+    };
+    let forbids = "zk:c odrl:leftOperand secx:forbidsAssumption ; odrl:operator odrl:eq ; \
+                   odrl:rightOperand secx:SemiHonest .";
+    let sound = "zk:c odrl:leftOperand secx:requiresSoundness ; odrl:operator odrl:gteq ; \
+                 odrl:rightOperand secx:Sound .";
+    assert!(met(forbids) && met(sound));
+    assert!(met(&format!("{forbids}\nzk:c odrl:operator odrl:eq .")));
+    for (constraint, more) in [
+        (forbids, "odrl:rightOperand secx:DiscreteLog"),
+        (forbids, "odrl:rightOperand \"x\""),
+        (forbids, "odrl:operator odrl:neq"),
+        (forbids, "odrl:leftOperand secx:requiresSoundness"),
+        (sound, "odrl:rightOperand secx:KnowledgeSound"),
+        (sound, "odrl:operator odrl:lt"),
+    ] {
+        assert!(!met(&format!("{constraint}\nzk:c {more} .")), "{more}");
+    }
+}
+
 /// `ruleset()` is the documented concatenation, and the order/closure/discharge
 /// constants are all present (a drift guard for the published rule text).
 #[test]
-fn ruleset_concatenates_the_three_parts() {
+fn ruleset_concatenates_the_parts() {
     let rs = ruleset();
     assert!(rs.contains("secx:strongerThan secx:PerPresentation"), "level orders present");
     assert!(rs.contains("=> { ?a secx:strongerThan ?c }"), "transitive closure rule present");
     assert!(rs.contains("secx:satisfies ?c"), "discharge rule present");
     assert!(rs.contains("secx:overDimension"), "leftOperand→dimension map present");
+    assert!(rs.contains("secx:violates ?c"), "assumption rules present");
 }

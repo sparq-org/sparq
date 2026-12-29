@@ -15,7 +15,7 @@ membership. The readers below cover the published formats only. A new case or
 a change in source layout needs a corresponding reader.
 
 Python recomputes the SHA-256 and HMAC-SHA-256 values from the vector inputs.
-For Ed25519, multibase and Poseidon2 (including the indexed tree), the literal
+For Ed25519, ML-DSA-44, multibase and Poseidon2 (including the indexed tree), the literal
 checks always run, but independent computation requires --generated with the
 output of site/scripts/vcq-vectors-gen. Compare its inputs as well as outputs.
 """
@@ -51,7 +51,7 @@ FIXTURE_TESTS = {
     (MERKLE, "A.3", "crates/sparq-merkle-suite/tests/suites.rs"): "poseidon_vector_and_length_binding",
 }
 
-# Only these paths may use a repeat. A.4 inherits the scalar inputs of A.3.
+# Only these paths may use a repeat. A.4 and A.5 inherit the scalar inputs of A.3.
 STATED_BYTES = {
     (MERKLE, "A.1", "input.treeSalt"): ("07", 32),
     (MERKLE, "A.1", "input.configurationDigest"): ("09", 32),
@@ -60,6 +60,8 @@ STATED_BYTES = {
     (MERKLE, "A.4", "input.configurationDigest"): ("09", 32),
     **{(MERKLE, "A.4", f"expected.indexKeys[{i}].comparisonKey"): ("00", 31)
        for i in (0, 3, 4)},
+    (MERKLE, "A.5", "input.configurationDigest"): ("09", 32),
+    (MERKLE, "A.5", "input.signingKeySeed"): ("03", 32),
 }
 
 errors = []
@@ -150,10 +152,11 @@ def merkle_cases(raw, repo):
     intro = section(raw, "sec-mrk-vectors")
     members = section(raw, "sec-mrk-members")
     labels = [
-        "sec-mrk-vec-" + s for s in ("sha", "salted", "poseidon", "indexed")
+        "sec-mrk-vec-" + s for s in ("sha", "salted", "poseidon", "indexed", "mldsa")
     ]
-    sha, salted, poseidon, indexed = labels
-    original_body, salted_body, poseidon_body, indexed_body = [section(raw, label) for label in labels]
+    sha, salted, poseidon, indexed, mldsa = labels
+    original_body, salted_body, poseidon_body, indexed_body, mldsa_body = [
+        section(raw, label) for label in labels]
 
     def member(body):
         code = one(r"^([A-Z]+) uses ", body)
@@ -266,7 +269,26 @@ def merkle_cases(raw, repo):
                 **output_sections(outputs, indexed),
                 **{f"expected.indexKeys[{i}].{k}": indexed for i, pair in enumerate(keys) for k in pair}}
     outputs.update(indexKeys=keys, primaryOrder=order)
-    return {"A.1": a1, "A.2": a2, "A.3": a3, "A.4": Case(inputs, outputs, sections, {})}
+    a4 = Case(inputs, outputs, sections, {})
+
+    if "ML uses the quad, the root and the scalar inputs `sigma`, `n` and `c` from @sec-mrk-vec-poseidon" not in mldsa_body:
+        raise ValueError("expected A.5 to cite the inputs of A.3")
+    (single,) = blocks(mldsa_body)
+    preamble, *values = labelled(
+        single, "SHA-256 of the raw key", "Key digest", "Multikey", "Key word", "e_key", "meta", "Suite value",
+        "Signed message", "Signing input", "SHA-256 of the signature")
+    if preamble or [len(value) for value in values] != [1] * 8 + [2, 1]:
+        raise ValueError("unexpected A.5 block")
+    inputs = {"member": member(mldsa_body), "quads": [decimal], "sigma": scalars["sigma"],
+              "n": scalar(poseidon_body, "n"), "signingKeySeed": repeated("A.5", "input.signingKeySeed"),
+              "verificationMethod": one(r"the verification method `<([^`\n>]+)>`", mldsa_body),
+              "configurationDigest": repeated("A.5", "input.configurationDigest")}
+    outputs = dict(zip(("rawKeySha256", "keyDigest", "publicKeyMultibase", "keyWord", "keyHash", "meta",
+                        "suiteValue", "signedMessage", "signingInput", "signatureSha256"), map("".join, values)))
+    sections = {"input.quads": sha, "input.configurationDigest": poseidon, "input.signingKeySeed": mldsa,
+                "input.verificationMethod": mldsa, "expected.root": poseidon, **output_sections(outputs, mldsa)}
+    outputs["root"] = a3.expected["root"]
+    return {"A.1": a1, "A.2": a2, "A.3": a3, "A.4": a4, "A.5": Case(inputs, outputs, sections, {})}
 
 
 def numeric_payload(text):
@@ -344,14 +366,14 @@ def term_cases(raw):
     add(6, literal, {"legacyClass": invalid, "xsdReadingClass": invalid},
         {"legacyKey": ("extended_legacy", key_hex(invalid))})
 
-    literal = one(r"^For `([^`]+)` both legacy members preserve", body)
+    literal = one(r"^For `([^`]+)` all legacy members preserve", body)
     table = one(r"table\.header\(\[Member\],\[Outcome\]\),\n([\s\S]*?)\n\)", body)
-    legacy_member, legacy = one(r"^ +\[`([^`]+)`\],\[The extended profile gives `(0x[0-9A-F]{2})` "
-                                r"under the legacy reading\.\],$", table)
+    legacy_members, legacy = one(r"^ +\[([^]]+)\],\[The extended profile gives `(0x[0-9A-F]{2})` "
+                                 r"under the legacy reading\.\],$", table)
     base_members = one(r"^ +\[([^]]+)\],\[The base profile assigns the all-zero key\.\],$", table)
     xsd_members, invalid = one(r"^ +\[([^]]+)\],\[The form is invalid under XSD, giving `(0x[0-9A-F]{2})`\.\],$", table)
-    members = {legacy_member: legacy}
-    for group, cls in ((base_members, "0x00"), (xsd_members, invalid)):
+    members = {}
+    for group, cls in ((legacy_members, legacy), (base_members, "0x00"), (xsd_members, invalid)):
         for member in re.split(r",\s+", group):
             members[one(r"^`([^`]+)`$", member)] = cls
     add(7, literal, {"classByMember": members}, {
@@ -573,8 +595,8 @@ def check_generated(where, name, v, case, gen):
     vid = v["id"]
     if name == MERKLE:
         mappings["input"] = f"mrk_a{vid[-1]}_input"
-        if vid == "A.4":
-            mappings["expected"] = "mrk_a4_expected"
+        if vid in ("A.4", "A.5"):
+            mappings["expected"] = f"mrk_a{vid[-1]}_expected"
     elif name == TERMS:
         if vid == "A.1":
             mappings["input"] = "enc_a1_input"
