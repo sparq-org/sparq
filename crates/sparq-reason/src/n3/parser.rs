@@ -717,6 +717,16 @@ impl<'a> Parser<'a> {
             false
         }
     }
+    /// Is the byte at `at` the dot that ends a statement, and not the start of a number
+    /// such as `.5`, the longer token?
+    fn dot_at(&self, at: usize) -> bool {
+        self.s.get(at) == Some(&b'.') && !self.s.get(at + 1).is_some_and(u8::is_ascii_digit)
+    }
+    fn eat_dot(&mut self) -> bool {
+        let dot = self.dot_at(self.i);
+        self.i += usize::from(dot);
+        dot
+    }
     fn starts_with(&self, kw: &str) -> bool {
         self.s[self.i..].starts_with(kw.as_bytes())
     }
@@ -808,7 +818,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.eat(b'.');
+        self.eat_dot();
         Ok(())
     }
 
@@ -865,7 +875,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.ws();
-        let dotted = self.eat(b'.');
+        let dotted = self.eat_dot();
         if self.strict && at_form != dotted {
             return Err("'@prefix' needs a final '.'; SPARQL-style PREFIX must not have one".into());
         }
@@ -878,7 +888,7 @@ impl<'a> Parser<'a> {
         // read_iriref already resolves the new base against the current one.
         self.base = self.read_iriref()?;
         self.ws();
-        let dotted = self.eat(b'.');
+        let dotted = self.eat_dot();
         if self.strict && at_form != dotted {
             return Err("'@base' needs a final '.'; SPARQL-style BASE must not have one".into());
         }
@@ -906,7 +916,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.eat(b'.');
+        self.eat_dot();
         if kws.is_empty() {
             // `@keywords .` (no keywords at all) is rejected — the N3 CG
             // suite marks the empty form invalid (cwm_syntax keywords1/2)
@@ -929,14 +939,14 @@ impl<'a> Parser<'a> {
         {
             return Err(format!("invalid Turtle subject {subj:?}"));
         }
-        if matches!(self.peek(), Some(b'.') | Some(b'}') | None)
+        if (self.dot_at(self.i) || matches!(self.peek(), Some(b'}') | None))
             && (if self.strict {
                 bracket_subject
             } else {
                 true // N3: zero-predicate statements are legal
             })
         {
-            if !self.eat(b'.') && self.strict {
+            if !self.eat_dot() && self.strict {
                 return Err("statement must end with '.'".into());
             }
             // a bare subject is kept by no statement
@@ -944,7 +954,7 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         self.predicate_object_list(subj, out)?;
-        if !self.eat(b'.') && self.strict {
+        if !self.eat_dot() && self.strict {
             return Err("statement must end with '.'".into());
         }
         Ok(())
@@ -978,7 +988,7 @@ impl<'a> Parser<'a> {
             while self.eat(b';') {
                 self.ws(); // `;;` is legal (empty list items)
             }
-            if matches!(self.peek(), Some(b'.') | Some(b']') | Some(b'}') | None) {
+            if self.dot_at(self.i) || matches!(self.peek(), Some(b']') | Some(b'}') | None) {
                 break; // trailing `;`
             }
         }
@@ -1139,7 +1149,7 @@ impl<'a> Parser<'a> {
         let sub = self.plain_iri(&mut at)?;
         let pred = self.plain_iri(&mut at)?;
         let obj = self.plain_iri(&mut at)?;
-        if self.s.get(at) != Some(&b'.') {
+        if !self.dot_at(at) {
             return None;
         }
         let row = [sub, pred, obj].map(|(ns, local)| iri_or_nil(expand_name(ns, local)));
@@ -1172,6 +1182,9 @@ impl<'a> Parser<'a> {
                     return None;
                 }
                 let local = colon + 1;
+                if probe.get(local) == Some(&b'-') {
+                    return None;
+                }
                 let end = local
                     + probe[local..].iter().position(|&c| {
                         !c.is_ascii_alphanumeric() && !matches!(c, b'_' | b'-' | b':')
@@ -1470,18 +1483,19 @@ impl<'a> Parser<'a> {
                 self.i += dots;
                 continue;
             }
+            if c == b'-' && self.i == local {
+                break; // a local name can't start with '-', a number can
+            }
             if self.strict {
                 // W3C Turtle PN rules on the RAW characters (escapes were
                 // handled above): '%' needs two hex digits; other ASCII
-                // punctuation must be escaped; locals cannot start with '-'.
+                // punctuation must be escaped.
                 if c == b'%' {
                     let ok = self.s.get(self.i + 1).is_some_and(u8::is_ascii_hexdigit)
                         && self.s.get(self.i + 2).is_some_and(u8::is_ascii_hexdigit);
                     if !ok {
                         return Err("bad %-sequence in prefixed name".into());
                     }
-                } else if c == b'-' && self.i == local {
-                    return Err("local name cannot start with '-'".into());
                 } else if c.is_ascii()
                     && !c.is_ascii_alphanumeric()
                     && !matches!(c, b'_' | b'-' | b'.' | b':' | b'%')

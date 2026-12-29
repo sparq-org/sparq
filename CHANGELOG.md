@@ -206,11 +206,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **sparq-reason (N3):** the parser reads tokens that stand side by side or apart as the grammar
-  says. `"1" ^^xsd:integer` became a plain string, `:p"o"`, `:p<o>` and `:a=:b` were one name each,
-  and a local name could start with a dot. These were refused: white space before `@en`, a prefix
-  such as `base:` or `true.z:`, `a[`, the predicates `<=p>` and `<=>`, and `PREFIX` and `BASE`
-  inside a formula. The strict Turtle reader had some of the same faults. A second datatype on a
-  literal was ignored and is now an error. (#3041)
+  says. `"1" ^^xsd:integer` became a plain string, `:p"o"`, `:p<o>`, `:a=:b` and `:-2` were one name
+  each, a local name could start with a dot, and `.5` after a directive or a `;` lost its dot. These
+  were refused: white space before `@en`, a prefix such as `base:` or `true.z:`, `a[`, the predicates
+  `<=p>` and `<=>`, and `PREFIX` and `BASE` inside a formula. The strict Turtle reader had some of
+  the same faults. A second datatype on a literal was ignored and is now an error. (#3041)
 - **sparq-reason (N3):** `log:notEqualTo` no longer holds between a universal variable of
   the document and a term that one of its values equals. A rule filtered by it could
   conclude a universal statement that also covered the excluded value. Such a filter is

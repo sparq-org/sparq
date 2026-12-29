@@ -539,6 +539,13 @@ fn dots_are_part_of_a_name_only_between_its_characters() {
     assert_eq!(p.facts[0][2], Term::Blank("b..c".into()));
     refused(":s :p :a.. ");
     refused(":s :p _:-b .");
+    // Nor can a local name start with `-`, but a number can.
+    refused(":s :p :-b .");
+    same(
+        true,
+        ":s :p (:-2 a.b:-.5e1) .",
+        ":s :p ( : -2 a.b: -.5e1 ) .",
+    );
     refused(":s :p _:.b .");
 }
 
@@ -605,4 +612,23 @@ fn a_formula_takes_both_spellings_of_a_directive() {
         "{PREFIX p: <http://p/> BASE <http://b/> p:s p:p <o>} => {:a :b :c}.",
         "{@prefix p: <http://p/> . @base <http://b/> . p:s p:p <o>} => {:a :b :c}.",
     );
+}
+
+#[test]
+fn a_number_keeps_its_dot() {
+    // `.5` is a longer token than the dot that ends a statement or a directive. N3 lets
+    // that dot go missing, and a SPARQL-style directive has none.
+    let half = Term::Lit(".5".into(), format!("{XSD}decimal"), None);
+    for (src, position) in [
+        ("PREFIX p: <http://p/> .5 p:p 1 .", 0),
+        ("BASE <http://b/> .5 <p> 1 .", 0),
+        ("@forAll <v> .5 <p> 1 .", 0),
+        ("<a> <b> <c> .5 <p> 1 .", 0),
+        ("<a> <b> 'c' .5 <p> 1 .", 0),
+        ("<s> .5 1 .", 1),
+        ("<s> <p> 1 ; .5 2 .", 1),
+    ] {
+        let p = parse(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        assert_eq!(p.facts.last().unwrap()[position], half, "{src}");
+    }
 }
