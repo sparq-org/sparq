@@ -21,7 +21,7 @@ mpc-input = []
 
 [build-dependencies]
 risc0-build = { version = "=3.0.6", features = ["unstable"] }
-risc0-binfmt = "=3.0.6"
+risc0-binfmt = "=3.0.5"
 
 # Guest workspaces are built by this crate's `build.rs`, not `embed_methods`.
 # `guest-authrdf` needs `authenticated-rdf`; `guest-canon` needs `phase-cycles`.
