@@ -9,7 +9,7 @@
 #   * TIMEOUT: the test was terminated, so it gave no verdict. Its input is too large for the
 #     interpreter; scale it with `miri_or` (crates/sparq-core/src/lib.rs).
 # Both fail the shard. So does a run that nextest did not finish: a stream with no test outcome, a
-# test or suite that started and did not end, or an exit code that the outcomes do not explain.
+# test binary that started and did not end, or an exit code that the outcomes do not explain.
 #
 # Usage: scripts/miri_classify_verdict.py --shard <k>/<N> --events FILE --exit-code N
 # Self-test: scripts/miri_classify_verdict.py --self-test
@@ -58,7 +58,7 @@ def classify(lines: list[str]) -> tuple[list[str], list[str], int]:
 
 def cut_off(lines: list[str], exit_code: int, passed: bool) -> str:
     """Why this run gives no verdict on every test, or "" when nextest finished it."""
-    running: dict[tuple[str, str], int] = {}
+    open_suites = 0
     for raw in lines:
         if not raw.strip():
             continue
@@ -67,14 +67,11 @@ def cut_off(lines: list[str], exit_code: int, passed: bool) -> str:
             kind, event = e["type"], e["event"]
         except (ValueError, TypeError, KeyError):
             return f"the event stream holds a line that is no event: {raw.strip()[:80]!r}"
-        if kind not in ("suite", "test"):
-            continue
-        # A suite event has no name, and one suite can start before another ends.
-        key = (kind, e.get("name", "") if kind == "test" else "")
-        running[key] = running.get(key, 0) + (1 if event == "started" else -1)
-    left = [name or kind for (kind, name), n in running.items() if n > 0]
-    if left:
-        return "started and did not end: " + ", ".join(sorted(left))
+        # Not per test: nextest starts an ignored test in the stream and does not always end it.
+        if kind == "suite":
+            open_suites += 1 if event == "started" else -1
+    if open_suites:
+        return "a test binary started and did not end"
     if exit_code != (0 if passed else TESTS_FAILED):
         return f"nextest exited with {exit_code}, which the test outcomes do not explain"
     return ""
@@ -164,7 +161,7 @@ def main(argv: list[str] | None = None) -> int:
     verdict = _emit(args.shard, timed_out, failed, n_ok)
     if reason := cut_off(lines, args.exit_code, passed=verdict == 0):
         print(f"::error title=Miri shard was cut off (shard {args.shard})::{reason}. "
-              "A test without an end gave no verdict, whatever the summary counts.")
+              "Some tests gave no verdict, whatever the summary counts.")
         return 1
     return verdict
 
@@ -223,7 +220,7 @@ def _self_test() -> int:
     def test(event, **more):
         return json.dumps({"type": "test", "event": event, "name": "a::x", **more})
 
-    skipped = [test(e, name="a::skipped") for e in ("started", "ignored")]  # as nextest reports it
+    skipped = [test("started", name="a::skipped")]  # nextest may leave out its "ignored" event
     whole = [suite[0], *skipped, test("started"), test("ok"), suite[1]]
     red = [suite[0], test("started"), test("failed", stdout="UB"), suite[2]]
     with tempfile.TemporaryDirectory() as td:
@@ -231,8 +228,7 @@ def _self_test() -> int:
             ("a finished run", whole, 0, 0),
             ("no test outcome", [suite[0]], 0, 1),
             ("a failed test", red, 100, 1),
-            ("a test that did not end", whole[:-1] + [test("started", name="a::y")] + whole[-1:], 0, 1),
-            ("a suite that did not end", whole[:-1], 0, 1),
+            ("a test binary that did not end", whole[:-1], 0, 1),
             ("a killed nextest", whole, 137, 1),
             ("a failure that the stream does not hold", whole, 100, 1),
             ("a line cut in half", whole + [suite[1][:9]], 0, 1),

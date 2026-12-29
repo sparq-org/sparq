@@ -51,7 +51,7 @@ WATCHED_EVENTS = ("schedule", "push", "workflow_dispatch")
 # These workflows also run on a schedule or push. A dispatch listing would miss them.
 # The wiring tests check both sets against the workflows.
 SCHEDULED = {
-    "codeql.yml", "container-scan.yml", "miri.yml", "notation3tests.yml", "post-merge.yml",
+    "codeql.yml", "container-scan.yml", "notation3tests.yml", "post-merge.yml",
     "release-train.yml", "scorecard.yml", "slsa-builder-pin-review.yml", "supply-chain.yml",
 }
 # Only a job with continue-on-error can fail inside a passing run.
