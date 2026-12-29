@@ -21,9 +21,8 @@ missing explicit root or EARL run: fail); `SPARQ_RDF_CANON_ROOT` and `SPARQ_JSON
 entries and JSON-LD 1.0-only entries are omitted; anything not run fails.
 
 The JSON-LD EARL report measures JSON-LD 1.1 API operations via `sparq-jsonld` (expand, compact, flatten, frame, toRdf, fromRdf).
-`sparq-core`'s Graph JSON-LD ingest uses oxjsonld and is not what this report measures. The API report passes 1295 / 1296 applicable entries; its toRdf subset passes 448 / 448.
-The local API toRdf lane includes legacy 1.0-only entries: 454 pass, 11 fail, two skip. A separate non-EARL `TOTAL toRdf-ingest 429 38 0` line runs all 467 toRdf entries through `parse_jsonld_dataset` (Graph acceptance plus oxjsonld canonical dataset, base only, rejection-only negatives), with floor 429 and failure ceiling 38.
-Unsupported options and remote loading are not emulated; no ingest entries are skipped. The ingest ratchet never contributes EARL assertions.
+The API report passes 1295 / 1296 applicable entries; its toRdf subset passes 448 / 448.
+The local toRdf lane includes legacy 1.0-only entries: 460 pass, five fail, two skip. Each entry must also load into a `sparq-core` Graph just as the processor converts it without options or a loader.
 HTML and remote documents run through the native processor and virtual manifest responses; unreadable fixtures fail. Syntax C14N compares shipping writer bytes; Eval compares the same output by dataset isomorphism.
 
 Run `cargo test -p sparq-conformance --features jsonld-suite --test jsonld_suite differential -- --nocapture` for the [ingest comparison](../../research/jsonld-1.1-design.md#ingest-decision-7342). Fetch the pinned API fixtures with `scripts/fetch-jsonld-tests.sh` for all positive toRdf entries.

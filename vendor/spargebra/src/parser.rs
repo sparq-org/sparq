@@ -1,6 +1,7 @@
 #![allow(clippy::ignored_unit_patterns)]
 
 use crate::algebra::*;
+use crate::iri_resolution::has_scheme;
 use crate::query::*;
 use crate::term::*;
 use crate::update::*;
@@ -211,8 +212,16 @@ impl SparqlParser {
             Err(e) => return Err(SparqlSyntaxErrorKind::Syntax(e).into()),
         };
         check_if_insert_data_are_sharing_blank_nodes(&operations)?;
+        if state.operation_bases.iter().all(|base| *base == state.base_iri) {
+            state.operation_bases.clear();
+        } else {
+            state
+                .finish_operation_bases()
+                .map_err(|_| SparqlSyntaxErrorKind::ExpandsTooFar)?;
+        }
         Ok((Update {
             operations,
+            operation_bases: state.operation_bases,
             base_iri: state.base_iri,
         }, state.versions))
     }
@@ -929,14 +938,11 @@ struct Selection {
     pub variables: SelectionVariables,
 }
 
-/// The variables of a GROUP BY, and the expressions among its conditions.
-type GroupBy = (Vec<Variable>, Vec<(Expression, Variable)>);
-
 #[expect(clippy::too_many_arguments)]
 fn build_select(
     select: Selection,
     r#where: GraphPattern,
-    mut group: Option<GroupBy>,
+    mut group: Option<Vec<(Expression, Option<Variable>)>>,
     having: Option<Expression>,
     order_by: Option<Vec<OrderExpression>>,
     offset_limit: Option<(usize, Option<usize>)>,
@@ -947,7 +953,7 @@ fn build_select(
     let mut with_aggregate = false;
 
     // Each GROUP BY and SELECT expression adds a level.
-    let group_expressions = group.as_ref().map_or(0, |(_, binds)| binds.len());
+    let group_expressions = group.iter().flatten().filter(|condition| !matches!(condition, (Expression::Variable(_), None))).count();
     let select_expressions = match &select.variables {
         SelectionVariables::Explicit(members) => {
             members.iter().filter(|m| matches!(m, SelectionMember::Expression(..))).count()
@@ -959,14 +965,33 @@ fn build_select(
     // GROUP BY
     let aggregates = state.aggregates.pop().unwrap_or_default().into_list();
     if group.is_none() && !aggregates.is_empty() {
-        group = Some((vec![], vec![]));
+        group = Some(vec![]);
     }
 
-    if let Some((clauses, binds)) = group {
-        for (expression, variable) in binds {
+    if let Some(conditions) = group {
+        // Apply the BIND scope rule in source order. An earlier bare key
+        // reserves its name, but a later read of a fresh alias is legal.
+        let mut visible = HashSet::new();
+        if conditions.iter().any(|(_, alias)| alias.is_some()) {
+            p.on_in_scope_variable(|v| {
+                visible.insert(v.clone());
+            });
+        }
+        let mut clauses = Vec::with_capacity(conditions.len());
+        for (expression, alias) in conditions {
+            if let (Expression::Variable(v), None) = (&expression, &alias) {
+                visible.insert(v.clone());
+                clauses.push(v.clone());
+                continue;
+            }
+            let key = alias.unwrap_or_else(variable);
+            if !visible.insert(key.clone()) {
+                return Err("GROUP BY is overriding an existing variable");
+            }
+            clauses.push(key.clone());
             p = GraphPattern::Extend {
                 inner: Box::new(p),
-                variable,
+                variable: key,
                 expression,
             };
         }
@@ -1257,22 +1282,16 @@ fn defines_any(pattern: &GraphPattern, variables: &HashSet<&Variable>) -> bool {
     }
 }
 
+/// The insert that `ADD`, `COPY` and `MOVE` are rewritten to. Its variable names let
+/// [`GraphUpdateOperation::is_graph_copy`] tell it from an insert that the request wrote.
 fn copy_graph(from: impl Into<GraphName>, to: impl Into<GraphNamePattern>) -> GraphUpdateOperation {
+    let [s, p, o] = GRAPH_COPY_VARIABLES.map(Variable::new_unchecked);
     let bgp = GraphPattern::Bgp {
-        patterns: vec![TriplePattern::new(
-            Variable::new_unchecked("s"),
-            Variable::new_unchecked("p"),
-            Variable::new_unchecked("o"),
-        )],
+        patterns: vec![TriplePattern::new(s.clone(), p.clone(), o.clone())],
     };
     GraphUpdateOperation::DeleteInsert {
         delete: Vec::new(),
-        insert: vec![QuadPattern::new(
-            Variable::new_unchecked("s"),
-            Variable::new_unchecked("p"),
-            Variable::new_unchecked("o"),
-            to,
-        )],
+        insert: vec![QuadPattern::new(s, p, o, to)],
         using: None,
         pattern: Box::new(match from.into() {
             GraphName::NamedNode(from) => GraphPattern::Graph {
@@ -1393,6 +1412,77 @@ const NESTED_FLOOR: usize = 1 << 16;
 /// grammar is written to read each construct once, so only its short prefixes should count.
 const REREAD_PER_BYTE: usize = 8;
 const REREAD_FLOOR: usize = 1 << 16;
+
+#[cfg(test)]
+mod blank_node_scope_tests {
+    use super::SparqlParser;
+
+    fn check(pattern: &str, valid: bool) {
+        let query = format!("SELECT * WHERE {{ {pattern} }}");
+        let update = format!("INSERT {{ ?r <urn:x> ?c }} WHERE {{ {pattern} }}");
+        assert_eq!(SparqlParser::new().parse_query(&query).is_ok(), valid, "{query:.256}");
+        assert_eq!(SparqlParser::new().parse_update(&update).is_ok(), valid, "{update:.256}");
+    }
+
+    #[test]
+    fn only_filters_keep_the_current_basic_graph_pattern() {
+        for separator in [
+            "",
+            "FILTER (BOUND(?r))",
+            "FILTER EXISTS { ?r <urn:c> ?d }",
+            "FILTER NOT EXISTS { _:q <urn:c> ?d } . FILTER(true)",
+            "FILTER (EXISTS { _:q <urn:c> ?d FILTER EXISTS { _:v ?r ?d } _:q ?r ?d })",
+        ] {
+            check(&format!("_:p <urn:a> ?r . {separator} _:p <urn:b> ?c"), true);
+        }
+        for separator in [
+            "BIND(1 AS ?k)",
+            "BIND(EXISTS { ?r ?p ?o } AS ?k)",
+            "VALUES ?k { 1 }",
+            "VALUES (?k) { (1) } FILTER (true)",
+            "{ }",
+            "{ SELECT * WHERE { ?a ?b ?c } }",
+            "OPTIONAL { ?r ?a ?b }",
+            "MINUS { ?r ?a ?b }",
+            "GRAPH ?g { ?r ?a ?b }",
+            "SERVICE <urn:s> { ?r ?a ?b }",
+        ] {
+            check(&format!("_:p <urn:a> ?r . {separator} _:p <urn:b> ?c"), false);
+            check(&format!("_:p <urn:a> ?r . {separator} _:q <urn:b> ?c"), true);
+        }
+    }
+
+    #[test]
+    fn nested_scopes_cannot_share_a_label_in_either_direction() {
+        for pattern in [
+            "_:p <urn:a> ?r FILTER EXISTS { _:p <urn:c> ?d }",
+            "FILTER NOT EXISTS { ?r <urn:c> _:p } _:p <urn:b> ?c",
+            "FILTER (EXISTS { _:p ?a ?b } || EXISTS { _:p ?c ?d })",
+            "{ _:p ?a ?b } UNION { _:p ?c ?d }",
+            "{ SELECT * WHERE { _:p ?a ?b } } _:p ?c ?d",
+            "_:p ?a ?b BIND(EXISTS { _:p ?c ?d } AS ?k)",
+        ] {
+            check(pattern, false);
+        }
+    }
+
+    #[test]
+    fn update_where_clauses_share_the_request_but_templates_are_separate() {
+        let first = "INSERT { _:p <urn:a> ?r } WHERE { _:p <urn:b> ?r }";
+        let second = "INSERT { _:p <urn:a> ?r } WHERE { _:q <urn:b> ?r }";
+        SparqlParser::new().parse_update(&format!("{first}; {second}")).unwrap();
+        SparqlParser::new().parse_update(&format!("{first}; {first}")).unwrap_err();
+        SparqlParser::new().parse_query("CONSTRUCT { _:p ?a ?b } WHERE { _:p ?a ?b }").unwrap();
+    }
+
+    #[test]
+    fn many_filters_restore_the_outer_scope() {
+        let mut pattern = String::from("_:p <urn:a> ?r . ");
+        pattern.push_str(&"FILTER EXISTS { ?r <urn:c> ?d } ".repeat(2048));
+        pattern.push_str("_:p <urn:b> ?c");
+        check(&pattern, true);
+    }
+}
 
 #[cfg(test)]
 mod arithmetic_tests {
@@ -1632,11 +1722,15 @@ impl Borrow<AggregateExpression> for Aggregate {
 
 pub struct ParserState {
     versions: Vec<String>,
+    operation_count: usize,
+    operation_bases: Vec<Option<Iri<String>>>,
     base_iri: Option<Iri<String>>,
     prefixes: HashMap<String, String>,
     custom_aggregate_functions: HashSet<NamedNode>,
-    used_bnodes: HashSet<BlankNode>,
-    currently_used_bnodes: HashSet<BlankNode>,
+    /// First basic graph pattern for each label, across the whole request.
+    blank_node_scopes: HashMap<String, usize>,
+    /// Byte offset of the current pattern. Templates and data blocks have no scope here.
+    bgp_start: Option<usize>,
     /// The aggregates of each query level being parsed.
     aggregates: Vec<Aggregates>,
     preserve_path_sequences: bool,
@@ -1676,11 +1770,13 @@ impl ParserState {
     ) -> Self {
         Self {
             versions: Vec::new(),
+            operation_count: 0,
+            operation_bases: Vec::new(),
             base_iri,
             prefixes,
             custom_aggregate_functions,
-            used_bnodes: HashSet::new(),
-            currently_used_bnodes: HashSet::new(),
+            blank_node_scopes: HashMap::new(),
+            bgp_start: None,
             aggregates: Vec::new(),
             preserve_path_sequences: false,
             #[cfg(feature = "sparq-deterministic-paths")]
@@ -1783,11 +1879,31 @@ impl ParserState {
         content.ok_or("nested content")
     }
 
-    fn parse_iri(&self, iri: String) -> Result<Iri<String>, IriParseError> {
+    // Only copy a base once a later declaration makes the shared base insufficient.
+    fn finish_operation_bases(&mut self) -> Result<(), &'static str> {
+        let count = self.operation_count - self.operation_bases.len();
+        if count != 0 {
+            let len = self.base_iri.as_ref().map_or(0, |iri| iri.as_str().len());
+            self.charge(count.saturating_mul(len))?;
+            self.operation_bases
+                .resize(self.operation_count, self.base_iri.clone());
+        }
+        Ok(())
+    }
+
+    /// The length of the base IRI if `reference` is resolved against it, else zero.
+    fn base_length(&self, reference: &str) -> usize {
+        match &self.base_iri {
+            Some(base) if !has_scheme(reference) => base.as_str().len(),
+            _ => 0,
+        }
+    }
+
+    fn parse_iri(&self, iri: String) -> Option<Iri<String>> {
         if let Some(base_iri) = &self.base_iri {
-            base_iri.resolve(&iri)
+            crate::resolve_iri_reference(base_iri, &iri)
         } else {
-            Iri::parse(iri)
+            Iri::parse(iri).ok()
         }
     }
 
@@ -1886,7 +2002,8 @@ fn property_path_middle(state: &ParserState) -> BlankNode {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let id = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .expect("synthetic path namespace exhausted");
+        .unwrap_or(usize::MAX);
+    assert_ne!(id, usize::MAX, "synthetic path namespace exhausted");
     BlankNode::new_unchecked(format!("{PATH_MIDDLE_MARKER}{}{id}", state.path_middle_prefix))
 }
 
@@ -1943,7 +2060,8 @@ fn anonymous_blank_node() -> BlankNode {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let id = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .expect("synthetic anonymous-node namespace exhausted");
+        .unwrap_or(usize::MAX);
+    assert_ne!(id, usize::MAX, "synthetic anonymous-node namespace exhausted");
     ANONYMOUS_PREFIX.with(|p| BlankNode::new_unchecked(format!("{}{id}", p.borrow())))
 }
 
@@ -1989,8 +2107,12 @@ parser! {
 
         rule Prologue() = (BaseDecl() _ / PrefixDecl() _ / VersionDecl() _)* {}
 
-        rule BaseDecl() = i("BASE") _ i:IRIREF() {
-            state.base_iri = Some(i)
+        rule BaseDecl() = i("BASE") _ i:IRIREF() {?
+            if state.base_iri.as_ref() != Some(&i) {
+                state.finish_operation_bases()?;
+                state.base_iri = Some(i);
+            }
+            Ok(())
         }
 
         rule PrefixDecl() = i("PREFIX") _ ns:PNAME_NS() _ i:IRIREF() {
@@ -2043,7 +2165,7 @@ parser! {
             "(" _ e:Expression() _ i("AS") _ v:Var() _ ")" _ { SelectionMember::Expression(e, v) }
 
         rule ConstructQuery() -> Query =
-            i("CONSTRUCT") _ c:ConstructTemplate() ConstructQuery_clear() _ d:DatasetClauses() _ w:WhereClause() _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
+            i("CONSTRUCT") _ c:ConstructTemplate() _ d:DatasetClauses() _ w:WhereClause() _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
                 Ok(Query::Construct {
                     template: c,
                     dataset: d,
@@ -2063,11 +2185,11 @@ parser! {
                     base_iri: state.base_iri.clone()
                 })
             }
-        rule ConstructQuery_clear() = {
-            state.currently_used_bnodes.clear();
-        }
-
-        rule ConstructQuery_optional_triple_template() -> Vec<TriplePattern> = TriplesTemplate() / { Vec::new() }
+        rule ConstructQuery_optional_triple_template() -> Vec<TriplePattern> =
+            parent:StartGroup() triples:TriplesTemplate()? {
+                state.bgp_start = parent;
+                triples.unwrap_or_default()
+            }
 
         rule DescribeQuery() -> Query =
             i("DESCRIBE") _ "*" _ d:DatasetClauses() _ w:WhereClause()? _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
@@ -2134,19 +2256,7 @@ parser! {
             p
         }
 
-        rule GroupClause() -> GroupBy = i("GROUP") _ i("BY") _ c:GroupCondition_item()+ {
-            let mut projections: Vec<(Expression,Variable)> = Vec::new();
-            let clauses = c.into_iter().map(|(e, vo)| {
-                if let Expression::Variable(v) = e {
-                    v
-                } else {
-                    let v = vo.unwrap_or_else(variable);
-                    projections.push((e, v.clone()));
-                    v
-                }
-            }).collect();
-            (clauses, projections)
-        }
+        rule GroupClause() -> Vec<(Expression, Option<Variable>)> = i("GROUP") _ i("BY") _ c:GroupCondition_item()+ { c }
         rule GroupCondition_item() -> (Expression, Option<Variable>) = c:GroupCondition() _ { c }
 
         rule GroupCondition() -> (Expression, Option<Variable>) =
@@ -2187,11 +2297,13 @@ parser! {
             i("VALUES") _ p:DataBlock() { Some(p) } /
             { None }
 
-        rule Update() -> Vec<GraphUpdateOperation> = _ Prologue() _ u:(Update_item() ** (";" _))  ( ";" _)? { u.into_iter().flatten().collect() }
-        rule Update_item() -> Vec<GraphUpdateOperation> = u:Update1() Update_clear() _ { u }
-        rule Update_clear() = {
-            state.used_bnodes.clear();
-            state.currently_used_bnodes.clear();
+        rule Update() -> Vec<GraphUpdateOperation> = _ Prologue() _ u:Update_element()* { u.into_iter().flatten().collect() }
+        rule Update_element() -> Vec<GraphUpdateOperation> = u:Update_item() (Update_separator() / ![_]) { u }
+        // VERSION stays an error here: the engine reads labels from the first prologue only.
+        rule Update_separator() = ";" _ (BaseDecl() _ / PrefixDecl() _)* {}
+        rule Update_item() -> Vec<GraphUpdateOperation> = u:Update1() _ {
+            state.operation_count += u.len();
+            u
         }
 
         rule Update1() -> Vec<GraphUpdateOperation> = Load() / Clear() / Drop() / Add() / Move() / Copy() / Create() / InsertData() / DeleteData() / DeleteWhere() / Modify()
@@ -2218,7 +2330,6 @@ parser! {
             if from == to {
                 Vec::new() // identity case
             } else {
-                let bgp = GraphPattern::Bgp { patterns: vec![TriplePattern::new(Variable::new_unchecked("s"), Variable::new_unchecked("p"), Variable::new_unchecked("o"))] };
                 vec![copy_graph(from, to)]
             }
         }
@@ -2228,7 +2339,6 @@ parser! {
             if from == to {
                 Vec::new() // identity case
             } else {
-                let bgp = GraphPattern::Bgp { patterns: vec![TriplePattern::new(Variable::new_unchecked("s"), Variable::new_unchecked("p"), Variable::new_unchecked("o"))] };
                 vec![GraphUpdateOperation::Drop { silent: true, graph: to.clone().into() }, copy_graph(from.clone(), to), GraphUpdateOperation::Drop { silent, graph: from.into() }]
             }
         }
@@ -2238,7 +2348,6 @@ parser! {
             if from == to {
                 Vec::new() // identity case
             } else {
-                let bgp = GraphPattern::Bgp { patterns: vec![TriplePattern::new(Variable::new_unchecked("s"), Variable::new_unchecked("p"), Variable::new_unchecked("o"))] };
                 vec![GraphUpdateOperation::Drop { silent: true, graph: to.clone().into() }, copy_graph(from, to)]
             }
         }
@@ -2329,13 +2438,10 @@ parser! {
             }])
         }
         rule Modify_with() -> NamedNode = i("WITH") _ i:iri() _ { i }
-        rule Modify_clauses() -> (Option<Vec<GroundQuadPattern>>, Option<Vec<QuadPattern>>) = d:DeleteClause() Modify_clear() _ i:InsertClause()? Modify_clear() {
+        rule Modify_clauses() -> (Option<Vec<GroundQuadPattern>>, Option<Vec<QuadPattern>>) = d:DeleteClause() _ i:InsertClause()? {
             (Some(d), i)
-        } / i:InsertClause() Modify_clear() {
+        } / i:InsertClause() {
             (None, Some(i))
-        }
-        rule Modify_clear() = {
-            state.currently_used_bnodes.clear();
         }
 
         rule DeleteClause() -> Vec<GroundQuadPattern> = i("DELETE") _ q:QuadPattern() {?
@@ -2403,18 +2509,17 @@ parser! {
         // because GroupGraphPatternSub also matches the empty string (so it must
         // not pre-empt a sub-SELECT body).
         rule GroupGraphPattern() -> GraphPattern =
-            "{" RecursionGuard() p:(_ p:GroupGraphPattern_body() { p })? {?
+            "{" RecursionGuard() parent:StartGroup() p:(_ p:GroupGraphPattern_body() { p })? {?
+                state.bgp_start = parent;
                 let p = state.leave_recursion(p)?;
                 state.check_depth(pattern_depth(&p))?;
                 Ok(p)
             }
         rule GroupGraphPattern_body() -> GraphPattern =
-            GroupGraphPattern_clear() p:SubSelect() GroupGraphPattern_clear() _ "}" { p } /
-            GroupGraphPattern_clear() p:GroupGraphPatternSub() GroupGraphPattern_clear() _ "}" { p }
-        rule GroupGraphPattern_clear() = {
-             // We deal with blank nodes aliases rule
-            state.used_bnodes.extend(state.currently_used_bnodes.iter().cloned());
-            state.currently_used_bnodes.clear();
+            p:SubSelect() _ "}" { p } /
+            p:GroupGraphPatternSub() _ "}" { p }
+        rule StartGroup() -> Option<usize> = start:position!() {
+            state.bgp_start.replace(start)
         }
 
         rule GroupGraphPatternSub() -> GraphPattern = a:TriplesBlock()? _ b:GroupGraphPatternSub_item()* {?
@@ -2519,7 +2624,15 @@ parser! {
             Ok(patterns)
         }
 
-        rule GraphPatternNotTriples() -> PartialGraphPattern = GroupOrUnionGraphPattern() / OptionalGraphPattern() / LateralGraphPattern() / MinusGraphPattern() / GraphGraphPattern() / ServiceGraphPattern() / Filter() / Bind() / InlineData()
+        rule GraphPatternNotTriples() -> PartialGraphPattern =
+            p:(GroupOrUnionGraphPattern() / OptionalGraphPattern() / LateralGraphPattern() / MinusGraphPattern() /
+               GraphGraphPattern() / ServiceGraphPattern() / Filter() / Bind() / InlineData()) end:position!() {
+                // FILTER keeps the surrounding pattern, even when it contains EXISTS.
+                if !matches!(p, PartialGraphPattern::Filter(_)) {
+                    state.bgp_start = Some(end);
+                }
+                p
+            }
 
         rule OptionalGraphPattern() -> PartialGraphPattern = i("OPTIONAL") _ p:GroupGraphPattern() {
             if let GraphPattern::Filter { expr, inner } =  p {
@@ -3509,18 +3622,22 @@ parser! {
             } }
 
         rule BlankNode() -> BlankNode = id:BLANK_NODE_LABEL() {?
-            let node = BlankNode::new_unchecked(id);
-            if state.used_bnodes.contains(&node) {
-                Err("Already used blank node id")
-            } else {
-                state.currently_used_bnodes.insert(node.clone());
-                Ok(node)
+            if let Some(start) = state.bgp_start {
+                if *state.blank_node_scopes.entry(id.to_owned()).or_insert(start) != start {
+                    return Err("Already used blank node id");
+                }
             }
+            Ok(BlankNode::new_unchecked(id))
         } / ANON() { anonymous_blank_node() }
 
         rule IRIREF() -> Iri<String> = "<" i:$((!['>'] [_])*) ">" {?
-            let iri = state.parse_iri(unescape_iriref(i)?).map_err(|_| "IRI parsing failed")?;
-            state.charge(iri.as_str().len().saturating_sub(i.len()))?;
+            let raw = unescape_iriref(i)?;
+            // A relative reference reads the whole base, even if dot segments or a path of its
+            // own leave little of it in the result.
+            let read = i.len().max(state.base_length(&raw));
+            state.charge(read - i.len())?;
+            let iri = state.parse_iri(raw).ok_or("IRI parsing failed")?;
+            state.charge(iri.as_str().len().saturating_sub(read))?;
             Ok(iri)
         }
 

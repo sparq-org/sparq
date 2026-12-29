@@ -359,8 +359,8 @@ fn run(args: &[PathBuf]) -> Result<()> {
     let r0vm = args[3].canonicalize()?;
     let r0vm_hash = file_digest(&r0vm)?;
     let r0vm_version = command_text(&r0vm, &["--version"])?;
-    if r0vm_version.split_whitespace().last() != Some("3.0.6") {
-        return Err("r0vm must report exactly version 3.0.6".into());
+    if r0vm_version.split_whitespace().last() != Some("3.2.0") {
+        return Err("r0vm must report exactly version 3.2.0".into());
     }
     let executable = std::env::current_exe()?;
     let executable_hash = file_digest(&executable)?;

@@ -101,6 +101,9 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 cd "$ROOT"
+# shellcheck source=scripts/lib/same-box.sh
+source "$HERE/../lib/same-box.sh"
+sb_init geo-same-box
 
 GEO_SMOKE="${GEO_SMOKE:-0}"
 if [ "$GEO_SMOKE" = 1 ]; then ITERS="${ITERS:-1}"; else ITERS="${ITERS:-3}"; fi
@@ -117,7 +120,6 @@ FUSEKI_READY_S="${FUSEKI_READY_S:-300}"
 FUSEKI_INDEX_READY_S="${FUSEKI_INDEX_READY_S:-60}"
 FUSEKI_STOP_S="${FUSEKI_STOP_S:-30}"
 BENCH_GEO="${BENCH_GEO:-$ROOT/target/release/examples/bench_geo}"
-ADAPTER="$ROOT/scripts/bench-adapters/http_sparql_adapter.py"
 QUERIES="$ROOT/bench/geo/queries-jena"
 # The fixed-corpus workloads plus a Jena-only indexed rendering whose oracle is
 # sparq's unchanged within10km row. (sq-enfy3)
@@ -137,9 +139,6 @@ GG_WORKLOADS="${GG_WORKLOADS:-q04_buffer_geonames q05_buffer_lgd q07_equals_lgd_
 q09_intersects_lgd_poly q12_crosses_lgd_line q13_within_geonames_poly \
 q14_within_geonames_pointbuffer q15_distance_geonames_point \
 q16_disjoint_geonames_poly q17_disjoint_lgd_poly q19_join_intersects_geonames_lgd}"
-
-log() { printf '[geo-same-box] %s\n' "$*" >&2; }
-want() { [[ " $ONLY " == *" $1 "* ]]; }
 
 # Shared by the base and Geographica families (sq-hmd7l.29): resolve
 # java + the executable uber-jar. Prints a "skipped: ..." reason on stdout and
@@ -167,94 +166,73 @@ ensure_jena_jar() {
   fi
 }
 
-# Start jena-fuseki-geosparql over <corpus.nt> on <port>, logging to <logfile>;
-# wait for SPARQL readiness (cap FUSEKI_READY_S). The PID is published through
-# a file because callers capture stdout in a command substitution (a subshell);
-# prints the ready-seconds on stdout, or returns 1 on failure.
-start_fuseki() { # <corpus.nt> <port> <logfile> [readiness-ask]
-  local t0 deadline ready
-  local default_ask='ASK {}'
-  local readiness_ask="${4:-$default_ask}"
-  # Format is inferred from the .nt extension; -rf = read file, -p = port.
-  java -jar "$FUSEKI_GEO_JAR" -rf "$1" -p "$2" > "$3" 2>&1 &
+# A successful HTTP response is insufficient until the ASK returns true.
+# shellcheck disable=SC2317  # probe callback for sb_wait_ready
+geo_ask() {
+  sb_timed "$1" python3 "$ADAPTER" --endpoint "http://127.0.0.1:$2/ds" \
+    --query "$3" --engine ready >"$TMP/ask" 2>>"$4" &&
+    [[ $(cut -f2 "$TMP/ask") == 1 ]]
+}
+
+# Keep the server a child of this shell. Command substitution would orphan it.
+start_fuseki() { # corpus port log
+  java -jar "$FUSEKI_GEO_JAR" -rf "$1" -p "$2" >"$3" 2>&1 &
   FUSEKI_PID=$!
-  printf '%s\n' "$FUSEKI_PID" > "$TMP/fuseki.pid"
-  t0="$(date +%s)"
-  deadline=$((t0 + FUSEKI_READY_S))
-  while [ "$(date +%s)" -lt "$deadline" ]; do
-    if ! kill -0 "$FUSEKI_PID" 2>/dev/null; then break; fi
-    if ready="$(python3 "$ADAPTER" --endpoint "http://127.0.0.1:$2/ds" \
-        --query "$readiness_ask" --engine ready 2>/dev/null)" \
-        && [ "$(printf '%s\n' "$ready" | cut -f2)" = 1 ]; then
-      echo "$(($(date +%s) - t0))"
-      return 0
-    fi
-    sleep 2
-  done
-  return 1
+  sb_defer sb_stop_pid "$FUSEKI_PID" "$FUSEKI_STOP_S"
+  FUSEKI_START=$(date +%s)
+  sb_wait_ready "$FUSEKI_READY_S" 2 sb_pid_alive "$FUSEKI_PID" "$3" geo_ask "$2" 'ASK {}' /dev/null
 }
 
-# Poll an indexed property-function ASK after the server itself is ready.
-# Adapter stderr is retained so a permanent HTTP/query error is diagnosable.
-# sq-enfy3
-wait_index_probe() { # <port> <readiness-ask> <adapter-stderr>
-  local t0 deadline ready
-  t0="$(date +%s)"
-  deadline=$((t0 + FUSEKI_INDEX_READY_S))
-  : > "$3"
-  while [ "$(date +%s)" -lt "$deadline" ]; do
-    if ready="$(python3 "$ADAPTER" --endpoint "http://127.0.0.1:$1/ds" \
-        --query "$2" --engine ready 2>> "$3")" \
-        && [ "$(printf '%s\n' "$ready" | cut -f2)" = 1 ]; then
-      echo "$(($(date +%s) - t0))"
-      return 0
-    fi
-    sleep 2
-  done
-  return 1
+# shellcheck disable=SC2317  # probe callback for sb_wait_ready
+port_closed() { ! (exec 3<>"/dev/tcp/127.0.0.1/$2"); }
+
+# Verify nearest-neighbour entity sets separately, outside the timed query.
+jena_ids() {
+  sb_timed "$TIMEOUT_S" python3 - "$1" "$2" "$3" "$TIMEOUT_S" <<'PYEOF'
+import json, sys, urllib.parse, urllib.request
+endpoint, query_path, out_path, timeout = sys.argv[1:]
+query = open(query_path, encoding="utf-8").read()
+request = urllib.request.Request(
+    endpoint,
+    data=urllib.parse.urlencode({"query": query}).encode(),
+    headers={"Accept": "application/sparql-results+json"},
+)
+with urllib.request.urlopen(
+    request, timeout=int(timeout)
+) as response:
+    bindings = json.load(response)["results"]["bindings"]
+entities = sorted(row["e"]["value"] for row in bindings)
+with open(out_path, "w", encoding="utf-8") as output:
+    for entity in entities:
+        output.write("<%s>\n" % entity)
+PYEOF
 }
 
-# Stop the current fuseki instance (idempotent; used between families so two
-# JVMs never compete for the box during timing).
-stop_fuseki() {
-  if [ -s "$TMP/fuseki.pid" ]; then
-    FUSEKI_PID="$(cat "$TMP/fuseki.pid")"
-    kill "$FUSEKI_PID" 2>/dev/null || true
-    if ! wait_fuseki_stopped "" "$FUSEKI_PID"; then
-      kill -9 "$FUSEKI_PID" 2>/dev/null || true
-      wait_fuseki_stopped "" "$FUSEKI_PID" || true
+jena_queries() { # endpoint query-dir cap workloads
+  local url=$1 dir=$2 cap=$3 wl qf
+  for wl in $4; do
+    qf="$dir/$wl.rq"
+    if [[ $dir == "$GG_QUERIES" ]]; then
+      [ ! -f "$dir/$wl.jena.rq" ] || qf="$dir/$wl.jena.rq"
+      if [ ! -f "$qf" ]; then
+        printf '%s\tERROR\tno-query-file\n' "$wl"
+        continue
+      fi
     fi
-    if ! kill -0 "$FUSEKI_PID" 2>/dev/null; then
-      rm -f "$TMP/fuseki.pid"
-      FUSEKI_PID=""
+    log "jena-geosparql: $wl x$ITERS (cap ${cap}s)"
+    if ! sb_query jena-geosparql "$url" "$ITERS" "$cap" count "$wl" "$qf"; then
+      log "jena-geosparql: $wl FAILED/timeout"
+    elif [[ $dir == "$QUERIES" && $wl == nearest_k* ]]; then
+      if ! jena_ids "$url" "$qf" "$TMP/jena-$wl.ids"; then
+        log "jena-geosparql: $wl entity-ID oracle FAILED; timing will be withheld"
+        rm -f "$TMP/jena-$wl.ids"
+      fi
     fi
-  fi
-}
-
-wait_fuseki_stopped() { # <port> [pid]
-  local port="$1"
-  local pid="${2:-}"
-  local deadline=$(( $(date +%s) + FUSEKI_STOP_S ))
-  while [ "$(date +%s)" -lt "$deadline" ]; do
-    if [ -n "$pid" ]; then
-      if ! kill -0 "$pid" 2>/dev/null; then return 0; fi
-    elif ! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
-      return 0
-    fi
-    sleep 1
   done
-  return 1
 }
 
 mkdir -p "$OUT_DIR"
-TMP="$(mktemp -d /tmp/geo-same-box.XXXXXX)"
-FUSEKI_PID=""
-# shellcheck disable=SC2317 # invoked via trap
-cleanup() {
-  stop_fuseki
-  rm -rf "$TMP"
-}
-trap cleanup EXIT
+sb_scratch geo-same-box
 
 # ---- 0. sparq binary + the shared fixed corpus --------------------------------
 if [ ! -x "$BENCH_GEO" ]; then
@@ -276,7 +254,7 @@ GIT_COMMIT="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)
 SPARQ_STATUS="not-run"
 if want sparq; then
   log "sparq: bench/geo/run.sh x$ITERS (cap $((TIMEOUT_S * 6))s; counts hard-asserted vs expected.tsv)"
-  if ITERS="$ITERS" BENCH_GEO="$BENCH_GEO" timeout "$((TIMEOUT_S * 6))" \
+  if ITERS="$ITERS" BENCH_GEO="$BENCH_GEO" sb_timed "$((TIMEOUT_S * 6))" \
       bash "$ROOT/bench/geo/run.sh" > "$TMP/sparq.tsv" 2> "$TMP/sparq.err"; then
     SPARQ_STATUS="ok"
   else
@@ -287,7 +265,7 @@ if want sparq; then
   if [ "$SPARQ_STATUS" = "ok" ]; then
     for spec in "nearest_k10 10" "nearest_k100 100"; do
       read -r wl k <<< "$spec"
-      if ! timeout "$TIMEOUT_S" "$BENCH_GEO" nearest-ids "$CORPUS" "$k" \
+      if ! sb_timed "$TIMEOUT_S" "$BENCH_GEO" nearest-ids "$CORPUS" "$k" \
           > "$TMP/sparq-$wl.ids"; then
         log "sparq: $wl entity-ID oracle FAILED; timing will be withheld"
         rm -f "$TMP/sparq-$wl.ids"
@@ -317,117 +295,47 @@ if want jena-geosparql; then
     JENA_VER="jena-fuseki-geosparql-$FUSEKI_GEO_VERSION ($(java -version 2>&1 | head -1))"
     JENA_JAR_SHA="$(sha256sum "$FUSEKI_GEO_JAR" | cut -d' ' -f1)"
     log "starting $ENDPOINT (in-memory dataset, corpus loaded as N-Triples; readiness cap ${FUSEKI_READY_S}s)"
-    if ! JENA_READY_S="$(start_fuseki "$CORPUS" "$FUSEKI_PORT" "$TMP/fuseki.log")"; then
+    if ! start_fuseki "$CORPUS" "$FUSEKI_PORT" "$TMP/fuseki.log"; then
       JENA_READY_S="n/a"
       JENA_STATUS="skipped: server not ready in ${FUSEKI_READY_S}s (see fuseki.log tail below)"
-      tail -5 "$TMP/fuseki.log" >&2 || true
     else
+      JENA_READY_S=$(( $(date +%s) - FUSEKI_START ))
       log "jena-geosparql ready in ${JENA_READY_S}s (load + spatial index; advisory)"
-      : > "$TMP/jena-geosparql.tsv"
-      for wl in $BASE_WORKLOADS; do
-        log "jena-geosparql: $wl x$ITERS (cap ${TIMEOUT_S}s)"
-        if timeout "$TIMEOUT_S" python3 "$ADAPTER" --endpoint "$ENDPOINT" \
-            --query-file "$QUERIES/$wl.rq" --engine jena-geosparql \
-            --iters "$ITERS" --json > "$TMP/$wl.raw" 2> "$TMP/$wl.json"; then
-          # --json writes the result JSON to stderr; a COUNT-wrapped query's
-          # comparable size is count_value (the scalar), else len(bindings).
-          if PARSED="$(python3 - "$TMP/$wl.json" <<'PYEOF'
-import json, sys
-line = open(sys.argv[1]).read().strip().splitlines()[-1]
-d = json.loads(line)
-c = d["count_value"] if d.get("count_value") is not None else d["count"]
-print("%s\t%s" % (c, d["query_us"]))
-PYEOF
-          )"; then
-            printf '%s\t%s\n' "$wl" "$PARSED" >> "$TMP/jena-geosparql.tsv"
-            if [[ "$wl" == nearest_k* ]]; then
-              if ! TIMEOUT_S="$TIMEOUT_S" timeout "$TIMEOUT_S" python3 - \
-                  "$ENDPOINT" "$QUERIES/$wl.rq" "$TMP/jena-$wl.ids" <<'PYEOF'
-import json, os, sys, urllib.parse, urllib.request
-endpoint, query_path, out_path = sys.argv[1:]
-query = open(query_path, encoding="utf-8").read()
-request = urllib.request.Request(
-    endpoint,
-    data=urllib.parse.urlencode({"query": query}).encode(),
-    headers={"Accept": "application/sparql-results+json"},
-)
-with urllib.request.urlopen(
-    request, timeout=int(os.environ["TIMEOUT_S"])
-) as response:
-    bindings = json.load(response)["results"]["bindings"]
-entities = sorted(row["e"]["value"] for row in bindings)
-with open(out_path, "w", encoding="utf-8") as output:
-    for entity in entities:
-        output.write("<%s>\n" % entity)
-PYEOF
-              then
-                log "jena-geosparql: $wl entity-ID oracle FAILED; timing will be withheld"
-                rm -f "$TMP/jena-$wl.ids"
-              fi
-            fi
-          else
-            printf '%s\tERROR\tsidecar-parse-error\n' "$wl" >> "$TMP/jena-geosparql.tsv"
-          fi
-        else
-          log "jena-geosparql: $wl FAILED/timeout"
-          printf '%s\tERROR\ttimeout-or-error\n' "$wl" >> "$TMP/jena-geosparql.tsv"
-        fi
-      done
+      jena_queries "$ENDPOINT" "$QUERIES" "$TIMEOUT_S" "$BASE_WORKLOADS" > "$TMP/jena-geosparql.tsv"
       # The fixed corpus deliberately remains unchanged. Restart Jena over the
       # feature-modelled variant so spatial:withinCircle exercises its spatial
       # index, then append the Jena-only result to the same TSV.
-      stop_fuseki
+      sb_teardown
       INDEX_PORT="$INDEX_FUSEKI_PORT"
       INDEX_ENDPOINT="http://127.0.0.1:$INDEX_PORT/ds"
       FEATURE_READY_ASK='PREFIX spatial: <http://jena.apache.org/spatial#> PREFIX uom: <http://www.opengis.net/def/uom/OGC/1.0/> ASK { ?e spatial:withinCircle (51 0 10000 uom:metre -1) }'
       log "restarting $INDEX_ENDPOINT with feature-modelled corpus for indexed radius"
-      if ! wait_fuseki_stopped "$FUSEKI_PORT"; then
+      if ! sb_wait_ready "$FUSEKI_STOP_S" 1 true "" "" port_closed "$FUSEKI_PORT"; then
         JENA_INDEX_READY_S="n/a"
         JENA_STATUS="partial: base server did not stop; indexed variant not run"
         log "jena-geosparql: base server did not stop; recording indexed ERROR"
         for wl in $INDEX_WORKLOADS; do
           printf '%s\tERROR\tbase-server-still-running\n' "$wl"
         done >> "$TMP/jena-geosparql.tsv"
-      elif ! INDEX_SERVER_READY_S="$(start_fuseki "$FEATURE_CORPUS" "$INDEX_PORT" \
-          "$TMP/fuseki-index.log")"; then
+      elif ! start_fuseki "$FEATURE_CORPUS" "$INDEX_PORT" "$TMP/fuseki-index.log"; then
         JENA_INDEX_READY_S="n/a"
         JENA_STATUS="partial: indexed-variant server not ready"
         log "jena-geosparql: indexed-radius server not ready; recording ERROR"
         for wl in $INDEX_WORKLOADS; do
           printf '%s\tERROR\tserver-not-ready\n' "$wl"
         done >> "$TMP/jena-geosparql.tsv"
-      elif ! INDEX_PROBE_READY_S="$(wait_index_probe "$INDEX_PORT" \
-          "$FEATURE_READY_ASK" "$TMP/index-probe.stderr")"; then
+      elif ! sb_wait_ready "$FUSEKI_INDEX_READY_S" 2 sb_pid_alive "$FUSEKI_PID" "$TMP/fuseki-index.log" \
+          geo_ask "$INDEX_PORT" "$FEATURE_READY_ASK" "$TMP/index-probe.stderr"; then
         JENA_INDEX_READY_S="n/a"
         JENA_STATUS="partial: indexed-variant feature probe failed"
-        log "jena-geosparql: indexed-radius feature probe failed; adapter stderr: $TMP/index-probe.stderr"
+        log "jena-geosparql: indexed-radius feature probe failed"
+        tail -5 "$TMP/index-probe.stderr" >&2 || true
         for wl in $INDEX_WORKLOADS; do
           printf '%s\tERROR\tindex-probe-failed\n' "$wl"
         done >> "$TMP/jena-geosparql.tsv"
       else
-        JENA_INDEX_READY_S=$((INDEX_SERVER_READY_S + INDEX_PROBE_READY_S))
-        for wl in $INDEX_WORKLOADS; do
-          log "jena-geosparql: $wl x$ITERS (cap ${TIMEOUT_S}s)"
-          if timeout "$TIMEOUT_S" python3 "$ADAPTER" --endpoint "$INDEX_ENDPOINT" \
-              --query-file "$QUERIES/$wl.rq" --engine jena-geosparql \
-              --iters "$ITERS" --json > "$TMP/$wl.raw" 2> "$TMP/$wl.json"; then
-            if PARSED="$(python3 - "$TMP/$wl.json" <<'PYEOF'
-import json, sys
-line = open(sys.argv[1]).read().strip().splitlines()[-1]
-d = json.loads(line)
-c = d["count_value"] if d.get("count_value") is not None else d["count"]
-print("%s\t%s" % (c, d["query_us"]))
-PYEOF
-            )"; then
-              printf '%s\t%s\n' "$wl" "$PARSED" >> "$TMP/jena-geosparql.tsv"
-            else
-              printf '%s\tERROR\tsidecar-parse-error\n' "$wl" >> "$TMP/jena-geosparql.tsv"
-            fi
-          else
-            log "jena-geosparql: $wl FAILED/timeout"
-            printf '%s\tERROR\ttimeout-or-error\n' "$wl" >> "$TMP/jena-geosparql.tsv"
-          fi
-        done
+        JENA_INDEX_READY_S=$(( $(date +%s) - FUSEKI_START ))
+        jena_queries "$INDEX_ENDPOINT" "$QUERIES" "$TIMEOUT_S" "$INDEX_WORKLOADS" >> "$TMP/jena-geosparql.tsv"
       fi
       [ "$JENA_STATUS" = "pending" ] && JENA_STATUS="ok"
     fi
@@ -712,8 +620,8 @@ if [ "$GEO_GEOGRAPHICA" = 1 ]; then
           continue
         fi
         log "sparq(geographica): $wl x$ITERS (cap ${GG_TIMEOUT_S}s)"
-        if GG_LINE="$(timeout "$GG_TIMEOUT_S" "$BENCH_GEO" query "$GG_CORPUS" "$qf" "$ITERS")"; then
-          printf '%s\n' "$GG_LINE" >> "$TMP/gg-sparq.tsv"
+        if sb_timed "$GG_TIMEOUT_S" "$BENCH_GEO" query "$GG_CORPUS" "$qf" "$ITERS" >"$TMP/gg.row"; then
+          printf '%s\n' "$(cat "$TMP/gg.row")" >> "$TMP/gg-sparq.tsv"
         else
           log "sparq(geographica): $wl FAILED/timeout"
           printf '%s\tERROR\ttimeout-or-error\n' "$wl" >> "$TMP/gg-sparq.tsv"
@@ -733,48 +641,18 @@ if [ "$GEO_GEOGRAPHICA" = 1 ]; then
         GG_JENA_STATUS="$SKIP_REASON"
       fi
       if [ "$GG_JENA_STATUS" = pending ]; then
-        stop_fuseki
+        sb_teardown
         GG_ENDPOINT="http://127.0.0.1:$GG_FUSEKI_PORT/ds"
         JENA_VER="jena-fuseki-geosparql-$FUSEKI_GEO_VERSION ($(java -version 2>&1 | head -1))"
         JENA_JAR_SHA="$(sha256sum "$FUSEKI_GEO_JAR" | cut -d' ' -f1)"
         log "starting $GG_ENDPOINT (geographica corpus; readiness cap ${FUSEKI_READY_S}s)"
-        if ! GG_JENA_READY_S="$(start_fuseki "$GG_CORPUS" "$GG_FUSEKI_PORT" "$TMP/gg-fuseki.log")"; then
+        if ! start_fuseki "$GG_CORPUS" "$GG_FUSEKI_PORT" "$TMP/gg-fuseki.log"; then
           GG_JENA_READY_S="n/a"
           GG_JENA_STATUS="skipped: server not ready in ${FUSEKI_READY_S}s (see gg-fuseki.log tail below)"
-          tail -5 "$TMP/gg-fuseki.log" >&2 || true
         else
+          GG_JENA_READY_S=$(( $(date +%s) - FUSEKI_START ))
           log "jena-geosparql(geographica) ready in ${GG_JENA_READY_S}s (load; advisory)"
-          : > "$TMP/gg-jena-geosparql.tsv"
-          for wl in $GG_WORKLOADS; do
-            qf="$GG_QUERIES/$wl.jena.rq"
-            [ -f "$qf" ] || qf="$GG_QUERIES/$wl.rq"
-            if [ ! -f "$qf" ]; then
-              printf '%s\tERROR\tno-query-file\n' "$wl" >> "$TMP/gg-jena-geosparql.tsv"
-              continue
-            fi
-            log "jena-geosparql(geographica): $wl x$ITERS (cap ${GG_TIMEOUT_S}s)"
-            if timeout "$GG_TIMEOUT_S" python3 "$ADAPTER" --endpoint "$GG_ENDPOINT" \
-                --query-file "$qf" --engine jena-geosparql \
-                --iters "$ITERS" --json > "$TMP/gg-$wl.raw" 2> "$TMP/gg-$wl.json"; then
-              # Same sidecar convention as the base family: a COUNT-wrapped
-              # query's comparable size is count_value, else len(bindings).
-              if GG_PARSED="$(python3 - "$TMP/gg-$wl.json" <<'PYEOF'
-import json, sys
-line = open(sys.argv[1]).read().strip().splitlines()[-1]
-d = json.loads(line)
-c = d["count_value"] if d.get("count_value") is not None else d["count"]
-print("%s\t%s" % (c, d["query_us"]))
-PYEOF
-              )"; then
-                printf '%s\t%s\n' "$wl" "$GG_PARSED" >> "$TMP/gg-jena-geosparql.tsv"
-              else
-                printf '%s\tERROR\tsidecar-parse-error\n' "$wl" >> "$TMP/gg-jena-geosparql.tsv"
-              fi
-            else
-              log "jena-geosparql(geographica): $wl FAILED/timeout"
-              printf '%s\tERROR\ttimeout-or-error\n' "$wl" >> "$TMP/gg-jena-geosparql.tsv"
-            fi
-          done
+          jena_queries "$GG_ENDPOINT" "$GG_QUERIES" "$GG_TIMEOUT_S" "$GG_WORKLOADS" > "$TMP/gg-jena-geosparql.tsv"
           GG_JENA_STATUS="ok"
         fi
       fi

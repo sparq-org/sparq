@@ -138,16 +138,14 @@ export class Store {
      */
     count(sparql: string): number;
     /**
-     * sq-q4apb (#2396): derives one complete `FormDescription`
-     * (SHACL-to-form, DASH widget scoring) from serialized workspace snapshots —
-     * the hosted-web half of the GUI forms bridge (desktop uses the Tauri
-     * `derive_form` command; `forms-bridge.ts` feature-detects this method).
+     * Derives a `FormDescription` from serialized data and shapes.
+     * Validation requires the separate forms workspace.
      *
      * `data` / `shapes` are RDF documents in `format` (the syntaxes
      * [`Store::load`] accepts; named graphs are preserved dataset-style).
      * `focus` is an absolute IRI or a `_:`-prefixed blank-node label.
      * `options_json` is the snake_case `{"mode": "edit"|"view", "shape"?: …}`
-     * object described in the module docs. Stateless one-shot: the receiver's
+     * object. Stateless one-shot: the receiver's
      * stored triples are not consulted.
      *
      * Returns the derived `FormDescription` as its serde JSON string, verbatim
@@ -155,10 +153,7 @@ export class Store {
      * groups, or widgets). Errors — an unparseable graph, focus, shape, or
      * options document — throw a `JsError`; there is no demo-data fallback.
      *
-     * Available only when the crate is built with the OPT-IN `forms` feature —
-     * the hosted `/app` + site bundle (js `build:wasm`) enables it; the lean
-     * default bundle does not, and there this method is simply absent (which is
-     * exactly what `forms-bridge.ts` feature-detects).
+     * Available with the `forms` feature.
      */
     deriveForm(data: string, shapes: string, focus: string, format: string, options_json: string): string;
     /**
@@ -292,7 +287,7 @@ export class Store {
      * carry is an `Err` (`JsError`) naming that URL — the module has no network, so it
      * cannot and does not go and get it. The supplied map is the whole allowlist.
      * Consequently this method never performs I/O; it is the *parse* half of a
-     * fetch-then-parse split forced by `oxjsonld`'s synchronous `LoadDocumentCallback`
+     * fetch-then-parse split forced by a synchronous `DocumentLoader`
      * (see the module docs). A malformed `contexts` element (not a 2-string array) also
      * throws rather than being skipped.
      *
@@ -622,7 +617,9 @@ export class Store {
  * ```
  *
  * A chunk may end anywhere, also inside a token or a UTF-8 character: the store is the one
- * `Store.load` builds from the whole document.
+ * `Store.load` builds from the whole document. Triple terms may nest 128 deep. `Store.load`
+ * may refuse other nesting in Turtle, such as that of collections, where this does not. This
+ * refuses a `"""` or `'''` string inside a triple term, which `Store.load` may accept.
  */
 export class StoreLoader {
     free(): void;

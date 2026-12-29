@@ -492,6 +492,9 @@ fn repeating_a_long_term_is_refused() {
         format!("PREFIX q: <http://q/{long}> INSERT DATA {{ <a:s> <a:p> {} }}", objects(&|i| format!("q:{i}")).join(",")),
         format!("PREFIX q: <http://q/{long}> INSERT DATA {{ <a:s> <a:p> {} }}", vec!["q:"; 5_000].join(",")),
         format!("BASE <http://q/{long}/> INSERT DATA {{ <a:s> <a:p> {} }}", objects(&|i| format!("<{i}>")).join(",")),
+        // Neither dot segments in the base nor an absolute path hide the base from the count.
+        format!("BASE <http://q/{}> INSERT DATA {{ <a:s> <a:p> {} }}", "a/../".repeat(4_000), objects(&|i| format!("<{i}>")).join(",")),
+        format!("BASE <http://q/{long}/> INSERT DATA {{ <a:s> <a:p> {} }}", objects(&|i| format!("</{i}>")).join(",")),
         format!("INSERT DATA {{ <http://q/{long}> <a:p> {list} }}"),
         format!("INSERT DATA {{ <a:s> <http://q/{long}> {list} }}"),
         format!("INSERT DATA {{ GRAPH <http://q/{long}> {{ <a:s> <a:p> {list} }} }}"),

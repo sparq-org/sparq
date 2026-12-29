@@ -5,12 +5,10 @@ Expansion, Flattening, Compaction, Framing, and RDF conversion over JSON trees.
 It has zero mandatory dependencies and forbids unsafe code.
 
 The JSON-LD EARL report measures this crate's JSON-LD 1.1 API operations (expand,
-compact, flatten, frame, toRdf, fromRdf). `sparq-core`'s Graph JSON-LD ingest uses
-oxjsonld and is not what EARL measures. A separate non-EARL `TOTAL toRdf-ingest`
-ratchet runs the same toRdf manifest through Graph acceptance and oxjsonld dataset
-comparison: 429 passes, 38 failures, no skips (floor 429, failure ceiling 38).
-The native API toRdf lane has 454 passes, 11 failures and two skips including
-legacy 1.0-only entries; its 1.1 EARL subset passes 448 / 448.
+compact, flatten, frame, toRdf, fromRdf). `sparq-core`'s Graph loads a document held in
+memory through the same conversion, and each toRdf entry must load to the same dataset.
+The toRdf lane has 460 passes, 5 failures and two skips including legacy 1.0-only entries;
+its 1.1 EARL subset passes 448 / 448.
 
 [JSON-LD 1.1]: https://www.w3.org/TR/json-ld11/
 
@@ -51,11 +49,13 @@ expanded.write(&mut output);
 - `to_rdf::to_rdf` expands JSON-LD and converts it to that RDF model, including
   named graphs, lists, canonical scalar/JSON literals, `expand_context`, both
   `rdf_direction` encodings and optional generalized RDF.
-  `to_rdf_with_limits` takes a final `ToRdfLimits` for depth, context work, payload bytes
-  and quad count. `to_rdf` uses the defaults. Expansion counts merged keys once and
+  `to_rdf_with_limits` takes a final `ToRdfLimits` for depth, context work, payload bytes,
+  memory and quad count. `to_rdf` uses the defaults. Expansion counts merged keys once and
   repeated indexes per item. Loader validation shares context work but has a separate
   payload. Exceeding a limit returns a diagnostic without a partial dataset.
   `to_rdf_sink` hands each quad to an `RdfSink` instead, in the sink's own terms.
+  `to_rdf_sink_str` reads a top-level array from its text one item at a time, and also the
+  `@graph` array of an object that has only a `@context` before it.
 
 ### Document loading
 
@@ -111,7 +111,7 @@ default-off `serialize-rdf` feature, enabled by the native binaries' default-on
 ## 📚 Learn more
 
 - Usage and loader examples: `skills/jsonld/SKILL.md` and its references.
-- Conformance floors: `crates/sparq-conformance/src/floors/`.
+- Conformance floors: `crates/sparq-conformance/src/floors/`. Read-back by pyld: `tests/pyld/`.
 - JSON-LD 1.1 API: <https://www.w3.org/TR/json-ld11-api/>
 - JSON-LD 1.1 Framing: <https://www.w3.org/TR/json-ld11-framing/>
 

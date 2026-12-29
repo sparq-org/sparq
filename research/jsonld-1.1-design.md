@@ -8,10 +8,13 @@
 
 ## 1. Problem
 
-sparq has substantial but incomplete JSON-LD 1.1 support, split across two half-pipelines
+This section is the state that the design started from. The native processor of §3 has
+since replaced both halves, except in `Graph::load_reader` (§3.3).
+
+sparq had substantial but incomplete JSON-LD 1.1 support, split across two half-pipelines
 with different ceilings:
 
-- **toRdf (ingest)** goes through **oxjsonld v0.2** (`rdf-12`), wired into sparq-core behind
+- **toRdf (ingest)** went through **oxjsonld v0.2** (`rdf-12`), wired into sparq-core behind
   the opt-in `jsonld` feature. 413/467 suite cases pass. The remaining 54 divergences are
   dominated by *missing plumbing around* oxjsonld, not by oxjsonld itself: no
   `LoadDocumentCallback` (remote and `@import` contexts), the `expandContext` /
@@ -76,8 +79,8 @@ case gains and cannot reach conformance. **Decision: build the document-level pi
 
 **Non-goals**
 
-- Replacing oxjsonld as the *default* ingest path in this epic (it stays the proven,
-  streaming fast path; a switch decision is a *measured* end-of-epic decision record).
+- Replacing oxjsonld as the *default* ingest path in this epic. That was left to a
+  *measured* decision at its end, and §3.3 records it.
 - JSON-LD as a SPARQL **results** format (SELECT/ASK) — orthogonal, tracked as sq-oy1f.15.
 - CBOR-LD / YAML-LD / JSON-LD-star beyond what `rdf-12` already gives us.
 - A full HTML5 DOM parser (the html category needs script-element extraction only).
@@ -94,8 +97,8 @@ workspace crate `crates/sparq-jsonld`**, not inside sparq-engine:
   serde_json. The only optional deps arrive with optional features (`http-loader`).
 - sparq-engine's `serialize-rdf` JSON-LD writers become **thin adapters** over
   `sparq-jsonld` (public engine API preserved; engine gains an internal `jsonld` feature
-  forwarding to the crate). sparq-core's `jsonld` ingest feature is unchanged for
-  oxjsonld, and additionally exposes the native pipeline for the strict/conformance path.
+  forwarding to the crate). sparq-core's `jsonld` ingest feature loads through
+  it.
 - `forbid(unsafe_code)`, MSRV-aligned, README within the readme-template gate.
 
 Module map:
@@ -144,7 +147,7 @@ RDF dataset --from_rdf--> expanded document --compact(ctx)-->  compacted
                           '--(identity)-->                     expanded
 
 JSON doc --(html extract?)--> parsed --expand(ctx chain, loader, options)--> expanded
-         --to_rdf--> RDF dataset          (native path; oxjsonld remains the default)
+         --to_rdf--> RDF dataset          (also what the Graph loaders use)
 ```
 
 Consequences:
@@ -159,18 +162,18 @@ Consequences:
 - The **fromRdf** lane keeps its round-trip oracle and additionally the expanded output
   can be compared document-level where the suite provides normative expected docs.
 
-### 3.3 toRdf strategy: oxjsonld stays, native path completes it
+### 3.3 toRdf strategy: the native path loads
 
-- **Default/fast path:** oxjsonld, unchanged (streaming, proven, 413/467).
-- **Conformance/strict path:** native `expand ∘ to_rdf` used (a) by the harness for
-  categories/options oxjsonld cannot express (`expandContext`, `rdfDirection`,
-  strict error codes), and (b) opt-in via `JsonLdOptions { strict: true }`.
-- **Differential lane:** the conformance harness cross-checks oxjsonld vs the native
-  toRdf on all positive suite cases both paths can run; divergence is a test failure in
-  the lane, resolved either by a native fix or an **upstream oxigraph issue/PR**
-  (roll-your-own + upstream doctrine — the known leniency acceptances go upstream).
-- End-of-epic **decision record**: measure native vs oxjsonld (perf + conformance) and
-  decide default; until then the dependency stays.
+The design kept oxjsonld as the default reader and used the native `expand ∘ to_rdf` for the
+categories and options that oxjsonld cannot express, until a measurement of both. #7342 made
+that measurement and moved the Graph loaders to the native path; the section on the unified
+ingest below has the reasons.
+
+- **Loading:** every Graph loader uses the native path. `Graph::load_reader` reads the whole
+  document first: limits on what it may expand to need all of it.
+- **Differential lane:** the conformance harness cross-checks oxjsonld and the native toRdf on
+  the positive suite cases that both can run. A divergence fails the lane, and is resolved by a
+  native fix or an **upstream oxigraph issue or PR**.
 
 ## 4. Error model (NegativeEvaluationTests)
 
@@ -250,8 +253,9 @@ ratcheted lane when this lands.
 5. **Differential lane** oxjsonld ↔ native toRdf (§3.3).
 6. **pyld faithfulness lane**: CI job (python, pinned pyld) re-expands sparq's
    compacted/framed outputs for the whole corpus and diffs against sparq's own expansion
-   — catches self-reparse blind spots by construction. Advisory first, ratcheted once
-   stable. Local `cargo test` stays hermetic (lane is CI-only, env-gated).
+   — catches self-reparse blind spots by construction. Ratcheted against a list of known
+   differences, each with its reason. Local `cargo test` stays hermetic (lane is CI-only:
+   ci.yml `jsonld-conformance`, `crates/sparq-jsonld/tests/pyld/`).
 7. Feature `jsonld-suite` grows forwards to `sparq-jsonld` + its `html` feature; skip
    accounting stays honest (per-reason skip counts printed by the runner).
 
@@ -305,10 +309,10 @@ beads); sq-oy1f.15 (SPARQL-results JSON-LD) and sq-oy1f.21 stay independent.
 ## Ingest decision (#7342)
 
 The native JSON-LD 1.1 processor is the selected destination for ingest.
-Stage one measures it alongside the shipping parser. Graph, the server, CLI,
-wasm, MCP and LWS still use their existing readers. The two toRdf ratchets
-remain separate because an API result with a manifest loader and options
-does not describe what Graph accepts.
+Stage one measured it alongside the shipping parser. Stage two moved every
+Graph loader to it, and with them the CLI, the server, wasm, Python and MCP.
+LWS still uses oxjsonld. The two toRdf ratchets became one: each manifest entry must also load
+into a Graph just as the processor converts it without options.
 
 The [differential](../crates/sparq-conformance/tests/jsonld_suite/differential.rs)
 compares canonical datasets, retaining named graphs and blank-node identity.
@@ -329,19 +333,25 @@ with the accepting side. Two different datasets without supporting evidence
 fail the test. The RDF 1.2 direction check isolates one known difference by
 removing direction alone and comparing the entire dataset again. With
 `rdf-12`, oxjsonld preserves direction on language-tagged strings.
-The native default drops direction and neither JSON-LD 1.1 direction
-encoding produces that RDF 1.2 literal. This difference affects credential
-and policy fixtures and remains a cutover blocker.
+The native RDF model has no direction, and neither JSON-LD 1.1 direction
+encoding produces that RDF 1.2 literal, so the differential still reports it.
+The Graph loaders are not affected: `to_rdf_sink` passes the direction on,
+and they store the RDF 1.2 literal as before.
 
-The [measurement procedure](../bench/jsonld/README.md#comparing-graph-ingest-implementations)
-keeps results outside version control. The local comparison did not establish
-small-document non-regression. Both readers handled the initial file, but
-the native default size limit rejected a larger file that the shipping reader
-loaded and verified within the required bounds. Under #7342 this triggers
-the streaming exception. Keep the current file reader until native conversion
-can handle that workload. In-memory ingest requires latency non-regression
-and either RDF 1.2 parity or explicit acceptance of the direction difference.
-The Graph switch belongs in a separate minor release change
+The [measurement procedure](../bench/jsonld/README.md#comparing-graph-ingest-with-a-baseline)
+keeps results outside version control. At stage one the native reader was slower
+on small documents, and its default size limit rejected a larger file that the
+shipping reader loaded within the required bounds. Before stage two the
+conversion lost its node map and most of its copying, and the Graph loaders got
+limits that grow with the document (`ToRdfLimits::for_input_len`).
+They still refuse nesting beyond the processor's ceiling, and contexts that
+expand a document far beyond its size.
+
+The native reader holds the whole text and the whole tree, except that it reads a
+top-level array, or the `@graph` array of an object with only a `@context` before it,
+item by item. `load_reader` was first left on oxjsonld to stream
+documents of any size. It followed once limits on expansion had to see the whole text
+before anything was parsed. The switch belongs in a minor release
 because rejection of previously accepted input is observable.
 Authorization documents move last, after identical Solid and LWS triples
 and the differential-only release window.

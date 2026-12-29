@@ -82,7 +82,7 @@ def census(records, campaign):
         expected = {(campaign, name, "eddsa-rdfc-2022", "revealed", 1, 32) for name in ids}
     else:
         ids = {case["id"] for case in json.loads((fixtures / "determinism.json").read_text())["cases"]}
-        if campaign != "determinism" or len(ids) != 6:
+        if campaign != "determinism" or len(ids) != 7:
             raise ValueError("operator guard membership changed")
         expected = {(campaign, name, "eddsa-rdfc-2022", "revealed", 1, 32) for name in ids}
     if set(keys) != expected:
@@ -599,7 +599,7 @@ def main():
     args = parser.parse_args()
     runtime = Path(os.environ["RISC0_SERVER_PATH"]).resolve()
     version = subprocess.check_output([str(runtime), "--version"], text=True).strip()
-    if version != "risc0-r0vm 3.0.6":
+    if version != "risc0-r0vm 3.2.0":
         raise ValueError("the syscall observer requires the pinned runtime")
     binary = args.binary
     workers = os.cpu_count() or 1

@@ -53,7 +53,7 @@ DEFAULT_MANIFEST = "ci/formal-verification.toml"
 # policy / harness wiring itself moved — absence of proof means run, mirroring
 # ci_select.py `_FULL_TRIGGERS`). Deliberately NOT keyed on Cargo.lock /
 # toolchain pins: every proof cone in the manifest is intra-crate pure code and
-# the nightly kani.yml lane re-proves the full matrix daily as the backstop.
+# the kani.yml lane re-proves the full matrix as the backstop, also when one of these changed.
 FV_FULL_TRIGGERS = (
     "ci/formal-verification.toml",
     "scripts/fv_select.py",

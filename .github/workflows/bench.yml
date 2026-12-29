@@ -1,17 +1,16 @@
 name: Benchmarks
 
-# Cross-commit performance tracking. On every push to main, run the engine over a synthetic
+# Cross-commit performance tracking. On main after merges, run the engine over a synthetic
 # dataset, emit per-subsystem latencies, and store them with github-action-benchmark so the
 # trend is graphed across commits and a large regression raises an alert/comment. Runs on free
 # GitHub-hosted runners. Heavy/long benches that need real hardware are in the separate,
 # manual-dispatch bench-ec2.yml.
 #
 # WHEN:
-#   * push to main     — full suite; publishes the point to the benchmark-data history branch,
-#                        runs the median-of-history hard zone, and keeps the regression
-#                        alert/comment.
-#   * nightly schedule — full suite as a verification run; publishes nothing.
-#   * workflow_dispatch— full suite (publishes only when dispatched on main).
+#   * workflow_dispatch— full suite. post-merge.yml starts it on main after merges
+#                        (ci/post-merge.toml). On main it publishes the point to the
+#                        benchmark-data history branch, runs the median-of-history hard zone,
+#                        and keeps the regression alert/comment; elsewhere it publishes nothing.
 #   * pull_request     — ONLY when the PR carries the `bench` label: the full suite runs and
 #                        github-action-benchmark comments the comparison against main's
 #                        published series. PR runs never write the history branch.
@@ -24,38 +23,27 @@ name: Benchmarks
 #   https://sparq.jeswr.org/dev/bench (the action writes index.html + data.js under dev/bench
 #   on the benchmark-data branch — see gh-pages-branch + benchmark-data-dir-path below).
 on:
-  push:
-    branches: [main]
-    # ANTI-LOOP: the auto-ratchet step below commits bench/perf-baseline.json back to main.
-    # paths-ignore stops that floor-only commit from re-triggering this workflow (the [skip ci]
-    # in the commit message is the second guard).
-    paths-ignore:
-      - 'bench/perf-baseline.json'
   # Opt-in per PR: add the `bench` label. `labeled` starts the run; `synchronize` re-runs it
   # on each push while the label stays on. The job `if:`s below skip every other PR.
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
-  # 05:29 UTC — offset from the other nightly lanes so they do not contend for runners.
-  schedule:
-    - cron: "29 5 * * *"
 
 # Least-privilege default: read-only at the top; the writes the benchmark job needs (push to
 # benchmark-data, deployment status, PR comment, bench-flake issue) are scoped to `bench`.
 permissions:
   contents: read
 
-# One run per ref; a newer run cancels an older one. A pull_request event that will NOT run
-# the bench (PR without the `bench` label, or a different label being added) gets a unique
+# One run per ref; off main a newer run cancels an older one. A pull_request event that will
+# NOT run the bench (PR without the `bench` label, or a different label being added) gets a unique
 # group, so it can never cancel an in-flight labelled bench run.
-# The event is in the key so a scheduled run and a push to main never cancel each other.
 concurrency:
   group: >-
     bench-${{ github.event_name }}-${{ github.ref }}${{ github.event_name == 'pull_request'
     && !(contains(github.event.pull_request.labels.*.name, 'bench')
     && (github.event.action != 'labeled' || github.event.label.name == 'bench'))
     && format('-noop-{0}', github.run_id) || '' }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   # Fast, dependency-light gate for the dashboard's readable labels (no rust/wasm build):
@@ -69,7 +57,7 @@ jobs:
        (github.event.action != 'labeled' || github.event.label.name == 'bench'))
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-6' || format('{0}-dashboard-labels', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-6' || format('{0}-dashboard-labels', github.run_id) }}
       queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -95,7 +83,7 @@ jobs:
        (github.event.action != 'labeled' || github.event.label.name == 'bench'))
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-bench', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-8' || format('{0}-bench', github.run_id) }}
       queue: max
     # Job-scoped writes (least privilege; the rest of the workflow stays read-only):
     #   contents: write     — auto-ratchet commits bench/perf-baseline.json back to main and
@@ -162,13 +150,11 @@ jobs:
           key: bench-dbpsb-${{ runner.os }}-${{ hashFiles('bench/dbpsb/fetch.sh') }}
       - name: Build release binaries
         run: cargo build --release -p sparq-cli -p sparq-bench
-      # The full suite: the deterministic byte-count metrics (store/dict/wasm bytes) plus the
-      # timing suite. Results land in bench-results.json for every step below.
+      # One file carries timings, resource trends and the deterministic ratchets.
       - name: Run benchmarks
         run: bash scripts/ci-bench.sh 200000 bench-results.json
-      # HARD regression RATCHET on the gated metrics (store/dict bytes-per-{triple,term},
-      # store_bytes_per_triple_small, wasm_bundle_bytes = DETERMINISTIC byte counts; parse_ns_per_byte =
-      # TIMING, made noise-robust via best-of-N re-measure — see the Hard gate step below).
+      # The hard gate covers deterministic store, dictionary, saved index, allocation
+      # and wasm measurements. Peak heap, RSS and native binary size are trends.
       # github-action-benchmark's fail-on-alert is a single GLOBAL switch that would also trip on the noisy
       # wall-clock latencies, so it stays false (alert-comment only, below). This step is the TRUE gate.
       #
@@ -189,7 +175,9 @@ jobs:
         # missing-floor / deliberate-allow — and that improvements ratchet the floor DOWN while a one-off
         # noise-low does NOT. Catches a future edit that breaks the gate before it can silently let a
         # regression through.
-        run: python3 scripts/perf-gate.py --self-test
+        run: |
+          python3 scripts/perf-gate.py --self-test
+          python3 scripts/tests/test_bench_resources.py
       - name: Fetch previous benchmark series (for the noise-metric sustained-improvement check)
         id: prev_series
         # The committed floor lives in bench/perf-baseline.json (in this checkout) — the gate needs no
@@ -221,7 +209,26 @@ jobs:
           python3 scripts/perf-gate.py bench-results.json bench/perf-baseline.json \
             --remeasure-cmd 'bash scripts/ci-bench.sh --parse-only /tmp/perf-remeasure.json >/dev/null 2>&1 && cat /tmp/perf-remeasure.json' \
             --remeasure-k 4
-      # AUTO-RATCHET-DOWN (sq-52e): on push to main, AFTER the gate passes, lower any floor a
+      # ORDERING: compare before the floor update can rebase this checkout and before
+      # Store can add a rejected reading to the history that judges it.
+      # Retry the full run first. Only a reproduced timing breach pays for a private
+      # build of the last published commit and a back-to-back run of its affected suites.
+      # Both checks leave the original results for Store and the soft-triage report.
+      - name: Hard zone — median-of-history regression gate (main pushes only)
+        if: github.event_name != 'schedule' && github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          python3 scripts/bench_hardzone.py --self-test
+          python3 scripts/bench_hardzone.py \
+            --results bench-results.json \
+            --prev-data prev-data.js \
+            --suite 'sparq engine' \
+            --report-out bench-hardzone-report.json \
+            --remeasure-cmd 'bash scripts/ci-bench.sh 200000 bench-results-remeasure.json' \
+            --remeasure-out bench-results-remeasure.json \
+            --remeasure-k 1 \
+            --baseline-cmd 'python3 scripts/bench_baseline.py 200000'
+      # AUTO-RATCHET-DOWN (sq-52e): on main, AFTER the gate passes, lower any floor a
       # genuine improvement beat (auto metrics: current < floor; noise metric: only on a SUSTAINED
       # improvement — the median of recent published points below the floor, never a one-off noise-low),
       # and re-floor any PERF_GATE_ALLOW metric to its new value. If bench/perf-baseline.json changed,
@@ -259,9 +266,8 @@ jobs:
       # The fail-soft is the immediate fix (stops the red runs); the floor-landing is deferred to that
       # decision.
       - name: Auto-ratchet the perf floor (commit improvements back to main)
-        # sq-mel85: push-to-main ONLY (excludes the nightly `schedule`
-        # backstop) so a scheduled full-run verifies the gate WITHOUT committing a new
-        # floor — the source-of-record ratchet cadence stays tied to code-landing pushes.
+        # sq-mel85: on main ONLY, and never from a `schedule`, so the ratchet stays tied to
+        # merges.
         if: github.event_name != 'schedule' && github.ref == 'refs/heads/main'
         env:
           PERF_GATE_ALLOW: ${{ vars.PERF_GATE_ALLOW }}
@@ -318,8 +324,7 @@ jobs:
       - name: Ensure benchmark-data history branch exists
         # main only: PRs (esp. from forks) get a read-only GITHUB_TOKEN and must never write the
         # history branch — they only compare against it.
-        # sq-mel85: push-to-main ONLY (the nightly `schedule` backstop is a pure
-        # verification run — it never writes the history branch, so it needs no bootstrap).
+        # sq-mel85: nor may a `schedule`, which would only measure an old commit again.
         if: github.event_name != 'schedule' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -340,75 +345,6 @@ jobs:
               benchmark-data:benchmark-data
             echo "Created and pushed orphan benchmark-data branch."
           fi
-      # HARD zone — deterministic median-of-history regression gate (replaces the action's
-      # single-previous-point fail-on-alert, which flapped on runner environment shifts; see the
-      # fail-on-alert comment on the Store step below). scripts/bench_hardzone.py compares each
-      # metric in THIS run's bench-results.json against the MEDIAN of its last up-to-5 published
-      # VALUES in prev-data.js (fetched by the "Fetch previous benchmark series" step above; absent
-      # history = warn + pass, first-run safe). It FAILS if a gated metric is >= 2.0x its median
-      # (direction-adjusted: `*_per_s` throughput is larger-is-better), fails CLOSED on
-      # NaN/non-numeric/negative/zero-boundary measurements and on >30% of gated metrics
-      # disappearing, and EXEMPTS a runner-environment scaling ONLY when four conditions ALL hold
-      # (>=50% of compared metrics >=1.75x AND their ratios uniform (cv<=0.15) AND nothing >=4x
-      # AND every deterministic byte/count metric within 1% of median) — see the script header for
-      # why those four make a masked code regression implausible, not impossible (hence the loud
-      # warning + table, never a quiet pass).
-      #
-      # ORDERING (round-1 review): this step runs BEFORE the Store step DELIBERATELY.
-      # Store auto-pushes this run's point into the benchmark-data history (main pushes), so if the
-      # gate ran after it, a REJECTED regression would already be published — and after a few red
-      # runs the regressed points would BECOME the median, silently re-baselining the gate. Gating
-      # first means a hard-zone failure publishes NOTHING. There is no data dependency on Store:
-      # both inputs (bench-results.json, prev-data.js) exist before it. CONSEQUENCE: on a hard-zone
-      # failure the run publishes nothing and Store's comparison comment/summary never fires — so
-      # the script prints its own per-metric table to stdout AND to GITHUB_STEP_SUMMARY; that table
-      # is the only visible evidence of what tripped.
-      #
-      # Guarded to the SAME main-push condition as auto-push: PR runs are gated by perf-gate.py
-      # above and commented by the Store step, and the nightly `schedule` run verifies only.
-      # The script self-tests first (repo convention: hermetic --self-test over inline fixtures).
-      #
-      # --report-out (round-2 review): floor-exempt (sub-noise-floor us/milli) metrics
-      # never fail this gate, and once a few regressed points are accepted the median REBASES —
-      # so any floor-exempt hit at >= 2.0x is written to bench-hardzone-report.json, which the
-      # "Soft-zone triage" step below merges into the rolling deduped `bench-flake` issue
-      # (tagged "floor-exempt hard-band"): the durable trail that survives the rebase. The file
-      # is written on pass AND fail; triage runs `if: always()` and tolerates its absence.
-      #
-      # CONFIRM BEFORE FAILING (sq-jxeqz) — `--remeasure-cmd`. A timing row may only red
-      # main if its breach REPRODUCES in an independent re-measurement. MEASURED motivation:
-      # harvesting this step's own output from 153 Benchmarks runs on main (the run logs are the
-      # only UNCENSORED record, since a failing run publishes nothing) gives 29 tripped runs — 19%
-      # — carrying 60 fatal rows over 19 metrics, every one bracketed by GREEN runs on the same
-      # metric with no revert in between, and co-moving within a run across metrics that share a
-      # workload. That is a runner slow WINDOW, and it has no exemption here: the uniform-shift
-      # carve-out needs >= 50% of the suite to move together and a slow window was observed moving
-      # 1-8 of 438. Widening a band was measured and REJECTED (it needs 10-12 sigma to relieve a
-      # majority, which stops catching a real 2x regression on 6-7% of gated metrics);
-      # confirmation costs NO sensitivity instead, because a real regression is a property of the
-      # built artifact and re-measures at the same ratio.
-      #
-      # The command re-runs the SAME full suite as the "Run benchmarks" step — deliberately the
-      # identical invocation, so the confirmation measures what the gate measures — but writes to
-      # a DIFFERENT path: bench-results.json is the artifact the Store step publishes and must
-      # never be overwritten by a confirmation run (the trend must keep recording what was
-      # actually measured, not a re-measured best). It is ONLY executed on a run that is already
-      # about to FAIL on non-deterministic rows, so the steady-state cost is zero; a deterministic
-      # byte-count breach is never re-measured and still fails on the first read. Mirrors the
-      # perf-gate `--remeasure-cmd` wiring above (sq-dzfu).
-      - name: Hard zone — median-of-history regression gate (main pushes only)
-        if: github.event_name != 'schedule' && github.ref == 'refs/heads/main'
-        run: |
-          set -euo pipefail
-          python3 scripts/bench_hardzone.py --self-test
-          python3 scripts/bench_hardzone.py \
-            --results bench-results.json \
-            --prev-data prev-data.js \
-            --suite 'sparq engine' \
-            --report-out bench-hardzone-report.json \
-            --remeasure-cmd 'bash scripts/ci-bench.sh 200000 bench-results-remeasure.json' \
-            --remeasure-out bench-results-remeasure.json \
-            --remeasure-k 1
       # sq-owci — clean the working tree before github-action-benchmark switches branches.
       # ROOT CAUSE: the "Run benchmarks" step (scripts/ci-bench.sh) does `cd bench/zk && cargo bench`
       # and `cd bench/zk-trace && cargo bench` (two STANDALONE cargo projects, run WITHOUT --locked),
@@ -466,14 +402,16 @@ jobs:
           tool: customSmallerIsBetter
           output-file-path: bench-results.json
           github-token: ${{ secrets.GITHUB_TOKEN }}
+          # A dispatched run carries no commit in its event, and the action would then record the
+          # newest commit of main, which may not be the one measured here.
+          ref: ${{ github.sha }}
           # auto-push ONLY on main: pushes the new point to the benchmark-data history
           # branch (which feeds the public Pages chart). On a PR this is false, so the run COMPUTES
           # + COMPARES against the published series and COMMENTS, but does NOT write benchmark-data —
           # contributors get pre-merge feedback with zero pollution of the public trend.
-          # sq-mel85: ALSO false on the nightly `schedule` backstop — a scheduled run
-          # shares the last main commit's SHA, so pushing would append a DUPLICATE per-commit point
-          # and pollute the "one entry per commit" trend. The backstop verifies the gate only; the
-          # history + ratchet stay on the push-to-main path (design §6.1 continuity).
+          # sq-mel85: ALSO false on a `schedule`: it would share the last main commit's SHA, so
+          # pushing would append a DUPLICATE per-commit point and pollute the "one entry per
+          # commit" trend (design §6.1 continuity).
           auto-push: ${{ github.event_name != 'schedule' && github.ref == 'refs/heads/main' }}
           # The history branch doubles as the Pages source: the action writes index.html + data.js
           # under dev/bench here, so once the owner points Settings → Pages at branch benchmark-data
@@ -535,11 +473,8 @@ jobs:
       # hard gate: the median-of-history gate above (scripts/bench_hardzone.py) owns the
       # hard-zone failure; this step
       # only handles the soft (possible-flakiness) band and always exits 0 (its filing is best-effort).
-      # --hardzone-report: additionally merges the median gate's floor-exempt hard-band
-      # rows (bench-hardzone-report.json, written by the gate's --report-out on main pushes;
-      # absent on PR/schedule = no-op) into the same deduped issue, tagged "floor-exempt
-      # hard-band" — the gate never reds on those watch-only rows and their median rebases, so
-      # this issue trail is their only durable record.
+      # Include watch-only hard-band readings, including same-runner warnings, even
+      # when another row failed. The issue keeps the original evidence as medians move.
       # Canonical repo only — fork PRs get a read-only token, so no issue can be filed there.
       - name: Soft-zone triage (file a deduped bench-flake issue; no @mentions)
         if: always() && github.repository == 'sparq-org/sparq'

@@ -102,7 +102,7 @@ const _: () = assert!(METHOD_VERSION == v3::VERSION);
 /// Parameter-set id for the fixed default V3 policy.
 pub const PARAMETER_SET: &str = "urn:sparq:vcq:params:risc0-exact:v3-default-policy";
 /// Backend pin: the vendored RISC Zero SDK version and the Succinct receipt kind.
-pub const BACKEND_PIN: &str = "urn:sparq:vcq:backend:risc0-zkvm:3.0.6:succinct";
+pub const BACKEND_PIN: &str = "urn:sparq:vcq:backend:risc0-zkvm:3.2.0:succinct";
 /// Query dialect: SPARQL 1.1 under the pinned V3 graph-result engine snapshot.
 pub const QUERY_DIALECT: &str = "urn:sparq:vcq:dialect:sparq-sparql11-graph-results:v3";
 /// Query fragment: queries the V3 static admission accepts.
@@ -538,7 +538,7 @@ impl Risc0ExactV3 {
         admission: &Admission,
         phase: Phase,
     ) -> Result<Admission, ProtocolError> {
-        checked_admission(&self.capabilities, request, admission, phase)
+        checked_admission(&self.capabilities, request, admission, phase, query_shape)
     }
 
     /// Verifies with an explicitly supplied audience and Unix time.
@@ -589,15 +589,17 @@ impl Risc0ExactV3 {
 
 /// Recomputes admission against `capabilities` and checks the actual query shape.
 ///
-/// Shared with the V5 adapter. Checks run in this order: recomputed admission
-/// equals the supplied one; no explicit base IRI; the parsed, statically
-/// admitted V3 query has the declared form; the admitted contract takes that
-/// shape (SELECT sequences and DESCRIBE are unsupported).
+/// Shared with the V5 adapter; `shape` admits a query for the caller's relation.
+/// Checks run in this order: recomputed admission equals the supplied one; no
+/// explicit base IRI; the parsed, statically admitted query has the declared
+/// form; the admitted contract takes that shape (SELECT sequences and DESCRIBE
+/// are unsupported).
 pub(crate) fn checked_admission(
     capabilities: &Capabilities,
     request: &StoredRequest,
     admission: &Admission,
     phase: Phase,
+    shape: fn(&str) -> Result<QueryShape, ShapeError>,
 ) -> Result<Admission, ProtocolError> {
     let recomputed = admit(request.requirements(), admission.descriptor(), capabilities)?;
     if recomputed != *admission {
@@ -606,7 +608,7 @@ pub(crate) fn checked_admission(
     if request.base_iri().is_some() {
         return Err(unsupported(phase, "vcq-base-iri-unsupported"));
     }
-    let shape = query_shape(request.query()).map_err(|error| shape_error(&error, phase))?;
+    let shape = shape(request.query()).map_err(|error| shape_error(&error, phase))?;
     let actual = match shape {
         QueryShape::SelectBag | QueryShape::SelectSequence => QueryForm::Select,
         QueryShape::Ask => QueryForm::Ask,

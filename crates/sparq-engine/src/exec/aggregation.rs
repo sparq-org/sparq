@@ -337,7 +337,7 @@ pub(super) fn eval_aggregate(graph: &Graph, local: &LocalVocab, b: &Bindings, me
             // matching SPARQL "aggregate over the bound values": SUM/AVG over an OPTIONAL column
             // must still sum the rows that do have a value, not collapse to unbound. Only a
             // genuine expression ERROR (`Value::Error`, e.g. a type error inside `expr`) is fatal
-            // for SUM/AVG. A BOUND but non-numeric member is pushed into `vals` and turns SUM/AVG
+            // for SUM/AVG/GROUP_CONCAT. A BOUND but non-numeric member is pushed into `vals` and turns SUM/AVG
             // into a type error downstream (`as_numeric` -> None), per agg-err-01.
             let mut vals: Vec<Value> = Vec::with_capacity(members.len());
             let mut errored = false;
@@ -354,7 +354,7 @@ pub(super) fn eval_aggregate(graph: &Graph, local: &LocalVocab, b: &Bindings, me
                         let v = eval_expr(graph, local, b, &b.rows[ri], expr)?;
                         match v {
                             Value::Unbound => {}             // skip: aggregate ignores unbound rows
-                            Value::Error => errored = true,  // fatal for SUM/AVG (-> unbound aggregate)
+                            Value::Error => errored = true,
                             _ => vals.push(v),
                         }
                     }
@@ -379,10 +379,11 @@ pub(super) fn eval_aggregate(graph: &Graph, local: &LocalVocab, b: &Bindings, me
                 AggregateFunction::Count => Ok(Value::Num(Num::Int(vals.len() as i64))),
                 // SUM/AVG with operand-type promotion: int+int stays integer, decimals
                 // stay decimal (exact), floats/doubles promote. Any non-numeric or
-                // errored member makes the whole aggregate a type error (-> unbound).
+                // errored member invalidates the sum. AVG returns integer zero
+                // when COUNT is zero, before inspecting the sum (SPARQL 18.5.1.4).
                 AggregateFunction::Sum => Ok(sum_values(&vals, errored).map(num_canonical_term).unwrap_or(Value::Error)),
                 AggregateFunction::Avg => {
-                    if vals.is_empty() && !errored {
+                    if vals.is_empty() {
                         return Ok(Value::Num(Num::Int(0))); // AVG({}) = 0 per SPARQL
                     }
                     Ok(sum_values(&vals, errored)
@@ -395,8 +396,17 @@ pub(super) fn eval_aggregate(graph: &Graph, local: &LocalVocab, b: &Bindings, me
                 AggregateFunction::Min => Ok(minmax_values(vals, Ordering::Less)),
                 AggregateFunction::Max => Ok(minmax_values(vals, Ordering::Greater)),
                 AggregateFunction::GroupConcat { separator } => {
-                    let sep = separator.clone().unwrap_or_else(|| " ".to_string());
-                    let joined = vals.iter().filter_map(value_str).collect::<Vec<_>>().join(&sep);
+                    if errored {
+                        return Ok(Value::Error);
+                    }
+                    let mut joined = String::new();
+                    for (i, v) in vals.iter().enumerate() {
+                        let Some(text) = string_form(v) else { return Ok(Value::Error) };
+                        if i != 0 {
+                            joined.push_str(separator.as_deref().unwrap_or(" "));
+                        }
+                        joined.push_str(&text);
+                    }
                     Ok(Value::Term(Term::Literal(Literal::new_simple_literal(joined))))
                 }
                 AggregateFunction::Sample => Ok(vals.into_iter().next().unwrap_or(Value::Unbound)),
@@ -491,6 +501,20 @@ pub(super) fn minmax_values(mut vals: Vec<Value>, keep: Ordering) -> Value {
     if vals.is_empty() {
         return Value::Unbound;
     }
+    if budget::canonical_answers() {
+        if budget::strict_numeric() {
+            for v in &vals {
+                let _ = as_numeric(v);
+            }
+        }
+        let terms = vals.into_iter().filter_map(canonical_sort_term);
+        let result = if keep == Ordering::Less {
+            terms.min_by(crate::canonical::minmax_order)
+        } else {
+            terms.max_by(crate::canonical::minmax_order)
+        };
+        return result.map_or(Value::Unbound, Value::Term);
+    }
     // MIN keeps the FIRST of equal members and MAX the LAST (`Iterator::min_by`/`max_by`).
     // Reading each member as a number also records a strict-budget capacity failure.
     let nums: Vec<Option<Num>> = vals.iter().map(as_numeric).collect();
@@ -533,6 +557,9 @@ pub(super) fn minmax_temporal(
     distinct: bool,
     is_min: bool,
 ) -> Option<Value> {
+    if budget::canonical_answers() {
+        return None;
+    }
     let Expression::Variable(v) = expr else { return None };
     let col = b.col(v)?;
     let mut seen: FxHashSet<Id> = FxHashSet::default();
@@ -609,10 +636,14 @@ pub(super) fn f32_promotion_may_tie(x: f64, y: f64) -> bool {
 }
 
 pub(super) fn dedup_values(vals: &mut Vec<Value>) {
-    let mut seen = WorkSet::new();
-    vals.retain(|v| seen.insert(value_key(v)));
+    // Hash, not `WorkSet`: the guest's `WorkSet` is a `BTreeSet`, and `Term` has no order.
+    let mut seen: FxHashSet<Option<Term>> = FxHashSet::default();
+    // DISTINCT compares RDF terms, including datatype and original spelling.
+    // A computed number or Boolean can denote the very same term as a scan.
+    vals.retain(|v| seen.insert(value_as_term(v)));
 }
 
+#[cfg(test)]
 pub(super) fn value_key(v: &Value) -> String {
     match v {
         Value::Term(t) => format!("T{t}"),

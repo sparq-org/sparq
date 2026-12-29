@@ -249,6 +249,11 @@ required-features = ["quoted-triples"]
 name = "compiled_equivalence"
 required-features = ["compiled-rules"]
 
+# Include the ABox sampling tests in the regular reasoner suite.
+[[example]]
+name = "incremental_olympics_bench"
+test = true
+
 # sq-zgbso.3: the in-crate measurement instrument for the sq-zgbso.1 spike's
 # open question — the fraction of a WAC/ACP-shaped materialize the per-call fact
 # TEXT round-trip (serialize -> re-parse -> String-term fixpoint) costs vs the id-level

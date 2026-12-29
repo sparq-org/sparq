@@ -11,7 +11,8 @@
 # the catalogue capability scored 3 not 4). This lane compiles + clippies (and tests,
 # where dedicated offline tests exist) the opt-in features so they stay green.
 #
-# WHEN: nightly (02:47 UTC) and on manual dispatch. It does not run on pull requests;
+# WHEN: on main at most once a day, when something merged since its last run
+# (ci/post-merge.toml), and on manual dispatch. It does not run on pull requests;
 # the one required PR check is ci-fast (docs/branch-protection.md). To run the matrix on
 # a branch before merging: `gh workflow run feature-matrix.yml --ref <branch>`.
 #
@@ -101,7 +102,7 @@
 #     mode routes the leg OUT of that matrix and into the `check-tier` job below, which runs
 #     `cargo clippy -p <crate> --features <F> -- -D warnings` and NOTHING else — no test
 #     execution, and deliberately no `--all-targets` (by the demotion criterion the feature
-#     has no gated test code). On schedule/workflow_dispatch (the only triggers this
+#     has no gated test code). On workflow_dispatch (the only trigger this
 #     workflow now has) the check tier assembles EMPTY and the leg runs as a FULL
 #     build+test leg in the matrix above.
 # Nothing is demoted by default, by omission, or by a detector run — only by a reviewed
@@ -143,15 +144,13 @@ name: feature-matrix
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "47 2 * * *"
 
 permissions:
   contents: read
 
 concurrency:
   group: feature-matrix-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -180,6 +179,9 @@ jobs:
   setup:
     name: assemble feature matrix
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-4' || format('{0}-setup', github.run_id) }}
+      queue: max
     permissions:
       contents: read
     outputs:
@@ -349,10 +351,15 @@ jobs:
     # — see `.github/feature-matrix.d/README.md`.
     name: opt-in group (${{ matrix.group }})
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-4' || format('{0}-opt-in-features-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     permissions:
       contents: read
     strategy:
       fail-fast: false
+      # On main one leg at a time asks for the lane: its queue is limited, the legs are many.
+      max-parallel: ${{ github.ref == 'refs/heads/main' && 1 || 256 }}
       matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -444,12 +451,15 @@ jobs:
   # sq-ldg8c: T1 CHECK TIER — compile+clippy (NO test run) for the opt-in legs a fragment
   # has DEMOTED with `tier: check` (design: research/feature-matrix-pyramid.md §3/§5). The
   # assembler (`--tier check`) emits demoted legs only on pull_request/merge_group events;
-  # this workflow now runs on schedule/workflow_dispatch only, where the check tier is
+  # this workflow now runs on workflow_dispatch only, where the check tier is
   # EMPTY and demoted legs run as FULL legs in the matrix above. Kept so a future PR
   # trigger (or a dispatch of a tiered event) has the lane; green-empty today.
   check-tier:
     name: feature-matrix check-tier (${{ matrix.shard }})
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-4' || format('{0}-check-tier-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     permissions:
       contents: read
     strategy:
@@ -537,6 +547,9 @@ jobs:
   lws-core-no-sparql-endpoint:
     name: sparq-lws-core pure Solid (--no-default-features)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-4' || format('{0}-lws-core-no-sparql-endpoint', github.run_id) }}
+      queue: max
     permissions:
       contents: read
     steps:
@@ -602,6 +615,9 @@ jobs:
   server-no-default-features:
     name: sparq-server pure-serialiser (--no-default-features)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-4' || format('{0}-server-no-default-features', github.run_id) }}
+      queue: max
     permissions:
       contents: read
     steps:
@@ -677,6 +693,9 @@ jobs:
   geo-no-default-features:
     name: sparq-geo pure-geometry (--no-default-features)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-4' || format('{0}-geo-no-default-features', github.run_id) }}
+      queue: max
     permissions:
       contents: read
     steps:
@@ -718,6 +737,13 @@ jobs:
       - name: Test sparq-text without its default-on engine (tests/no_engine.rs)
         if: ${{ !cancelled() }} # another crate: a sparq-geo failure must not hide this one
         run: cargo test -p sparq-text --no-default-features
+      - name: Test form derivation without editing
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test -p sparq-forms --no-default-features
+          cargo test -p sparq-forms --no-default-features --features host
+          cargo clippy -p sparq-forms --no-default-features --all-targets -- -D warnings
+          cargo clippy -p sparq-forms --no-default-features --features host --all-targets -- -D warnings
       - name: Rustdoc (-p sparq-geo --no-default-features, -D warnings)
         if: ${{ !cancelled() }}
         # The repo-wide rustdoc gate runs --all-features, where an intra-doc link from
@@ -739,6 +765,9 @@ jobs:
   fedclient-boundary:
     name: fedclient dependency-boundary guard
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-4' || format('{0}-fedclient-boundary', github.run_id) }}
+      queue: max
     permissions:
       contents: read
     steps:

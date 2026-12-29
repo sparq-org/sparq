@@ -120,6 +120,20 @@ pub fn validate(data: &Graph, shapes: &Graph) -> ValidationReport;
 // Validate against an ALREADY-parsed shapes model (amortise parsing across many graphs).
 pub fn validate_with_model(data: &Graph, model: &ShapesModel) -> ValidationReport;
 
+// Re-check only some focus nodes (e.g. one edited resource). `extra` holds (index into
+// model.shapes, node) pairs to check whatever that shape's targets are.
+pub fn validate_focus_nodes(data: &Graph, model: &ShapesModel, nodes: &[Term],
+    extra: &[(usize, Term)]) -> ValidationReport;
+
+// What ONE default-graph DELETE/INSERT … WHERE with pre-bound variables would add and remove,
+// as resolved triples; `data` is not changed. Any other operation, SERVICE, GRAPH or USING is
+// refused, so the text may come from an untrusted shapes graph. `budget` bounds the work.
+pub fn prebound_update_changes(data: &Graph, model: &ShapesModel, node: &Term, text: &str,
+    bindings: &[(&str, &Term)], budget: &QueryBudget) -> Result<UpdateChanges, String>;
+
+// The sh:datatype lexical check on its own; true for a datatype with no known lexical rule.
+pub fn is_well_formed_literal(literal: &Literal) -> bool;
+
 // STRICT validation (sq-0mjfd): returns Err(ShaclFailure) for what a conformant
 // processor REJECTS (the W3C `sht:Failure` outcome) — an unsound SHACL-SPARQL
 // pre-binding (MINUS / SERVICE / VALUES mentioning a pre-bound name / AS
@@ -351,7 +365,8 @@ so it is empty for every other component. `to_turtle` nests each detail as a
 
 `Path` (`sparq_shacl::Path`) — `Predicate | Inverse | Sequence | Alternative |
 ZeroOrMore | OneOrMore | ZeroOrOne`; `path.to_turtle()` gives the Turtle path
-expression used in `sh:resultPath`. A path or node expression may nest 64 levels.
+expression used in `sh:resultPath`. A path or node expression may nest up to
+64 levels. Use `sparq_shacl::path::MAX_DEPTH` when reading paths from text.
 A deeper one is an ill-formed construct, and so is one that refers to the same
 blank nodes so often that its parsed form is far larger than the shapes graph.
 References between shapes have no such limit.
@@ -469,7 +484,10 @@ SHACL instance of ANY listed class, subclass-aware). The comparand of `sh:equals
 `sh:disjoint` / `sh:lessThan` / `sh:lessThanOrEquals` — and the new `sh:subsetOf`
 (path value set ⊆ comparand value set) — is a full SHACL property PATH (often an
 RDF-list sequence `( ex:p ex:q )`), not just a predicate IRI; a bare IRI parses to a
-trivial predicate path, so the SHACL-1.0 forms stay unchanged. `sh:someValue [ shape ]`
+trivial predicate path, so the SHACL-1.0 forms stay unchanged. `sh:equals`,
+`sh:disjoint` and `sh:subsetOf` check exact RDF terms and retain repeated violations
+in path order. For `sh:equals`, missing path values precede missing comparand values.
+`sh:someValue [ shape ]`
 checks whether any value node conforms to the nested shape. If one conforms, the
 constraint succeeds even when another candidate produces a processing failure. If none
 conform, processing failures surface through `validate_strict`, or an ordinary
@@ -614,10 +632,20 @@ let g = sparq_shacl::load_turtle_with_base(&text, &format!("file://{path}")).unw
 
 ## Advanced features and validation details
 
-The node-expression evaluation APIs are available in both feature states.
-`eval_node_expression_result(data, shapes, expr, focus, &scope)` returns
-`Result<Vec<Term>, String>`: an empty vector is a successful empty output, while
-`Err` signals an evaluation failure. The existing `eval_node_expression` and
+With or without `shacl-af`, `eval_node_expression_result(data, shapes, expr, focus, &scope)`
+returns `Result<Vec<Term>, String>`. An empty vector is a successful empty output.
+SELECT expressions reject `SERVICE`, including in `EXISTS`.
+
+Enable **`query-budget`** (also enabled by `validate-service`) for
+`NodeExpressions::new(shapes)` and `sparq_shacl::with_query_budget(budget, |effective| { … })`.
+The former parses the shapes once for repeated `eval(data, expr, focus, &scope)` calls.
+Its `with_budget(QueryBudget)` bounds each evaluation. Wrap validation or a form review
+in `with_query_budget` to share cancellation and the tighter row and byte caps and native
+deadline. Rows include nested validation results. A limit returns
+`Err("query budget exceeded (…)")` in each scope that shares it, even if validation
+skips the query. A tighter inner limit stops only the inner scope.
+
+The existing `eval_node_expression` and
 `eval_node_expression_with_scope` wrappers return `None` on failure. Output lists
 preserve order and duplicates where the operator does; they are not universally
 deduplicated. Custom expression bodies and SPARQL function calls use the same

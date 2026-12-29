@@ -22,15 +22,8 @@
    "promotion_criteria": "MS-G3 memsafety gap (epic sq-toze) addressed and lane proven stable on main with sufficient green runs",
    "registered": "2026-07-06"
   },
-  "docs-quality quick-advisory (advisory)": {
-   "workflow": "docs-quality.yml",
-   "job_id": "quick-advisory",
-   "owner_bead": "sq-5fd1",
-   "promotion_criteria": "per-step (sq-6vshe.20 consolidation of the former markdownlint-advisory / vale / external-links jobs): a step promotes by MOVING into the quick-gates job — markdownlint-advisory once the whole-repo backlog (bench/, .claude/) is fully clean; vale once the prose-style backlog on README/skills/docs/crates is clean and the vale ruleset has settled; external-links never promotes (network-flaky by nature — dead external links must never block a merge); docs-duplication (sq-lrju — jscpd over README/skills/docs/research/book per the repo-root .jscpd.json) promotes ONLY on its exact half: a gating step must assert zero FENCED-CODE clones (the per-fence sub-format classes, verified exact and currently at zero) and must NOT gate the `markdown` prose class, whose findings were verified by hand to include pairs whose own --reporters console-full snippets are entirely different text, so gating the blended threshold-0 verdict would red every merge on a tool precision defect",
-   "registered": "2026-07-11"
-  },
   "mutation ratchet (cargo-mutants, advisory)": {
-   "workflow": "ci.yml",
+   "workflow": "mutants.yml",
    "job_id": "mutants-nightly-advisory",
    "owner_bead": "sq-qcnn.11",
    "promotion_criteria": "sq-qcnn.27: all seeded ceilings pass --check AND sq-qcnn.29 nightly-fix (concurrency-cancel + sharding) is merged and seeded",
@@ -101,13 +94,6 @@
    "owner_bead": "sq-0d744",
    "promotion_criteria": "advisory: the helm-validate job runs on push/PR (path-filtered to deploy/**) and installs network-fetched helm+kubeconform. Promote by removing the (advisory) token once proven non-flaky on main",
    "registered": "2026-07-15"
-  },
-  "release-plz / Release-PR (advisory)": {
-   "workflow": "release-plz.yml",
-   "job_id": "release-plz-pr",
-   "owner_bead": "sq-lonae",
-   "promotion_criteria": "advisory while NO privileged forge token is provisioned, so the job falls back to GITHUB_TOKEN, which cannot open the Release-PR while 'Allow GitHub Actions to create and approve pull requests' is disabled (known 403, live run 29988505600, contained loudly via captured-output signature + side-effect-free probe). sq-iwnnf / #3273 pre-wired the durable fix in-repo: the job's forge token is App token (ORCHESTRATOR_APP_ID/_PRIVATE_KEY) || RELEASE_PLZ_TOKEN || GITHUB_TOKEN, and the containment refuses to tolerate the 403 once either privileged secret exists — so provisioning one is the only remaining step and needs no further workflow edit. Promote once a privileged secret is provisioned (or that repo setting is enabled) AND a main run is observed opening/updating the Release-PR: drop the ' (advisory)' name token, remove the 403-containment step, and delete this entry. That observation is now AUTOMATIC and does not depend on anyone remembering: on every SUCCESSFUL run the job re-runs the same side-effect-free PR-creation probe and, the moment it returns 422 instead of 403 (authorization passed, so PR-creation is unblocked), emits a `::warning title=release-plz Release-PR promotion unblocked (sq-lonae)` annotation naming the three edits above. The probe is needed even on success because `release-plz release-pr` also exits 0 when there is nothing to release",
-   "registered": "2026-07-23"
   },
   "lws-cth preflight (advisory)": {
    "workflow": "lws-cth.yml",

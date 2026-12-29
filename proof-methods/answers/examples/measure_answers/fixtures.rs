@@ -16,7 +16,7 @@ const PREFIX: &str = "PREFIX bank: <https://bank.example/vocab#>\n";
 /// The answer methods this driver measures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
-    /// `full-disclosure:v1` with `eddsa-rdfc-2022`.
+    /// `full-disclosure:v4` with `eddsa-rdfc-2022`.
     Full,
     /// `selective-disclosure:v1` with `ecdsa-sd-2023`.
     EcdsaSd,
@@ -227,6 +227,7 @@ impl Issuers {
             sparq_zkrdf::Profile::AskV3 => Key::BbsAskV3,
             sparq_zkrdf::Profile::Matches => Key::BbsMatches,
             sparq_zkrdf::Profile::TypedMatches => Key::BbsTypedMatches,
+            sparq_zkrdf::Profile::CompactMatches => Key::BbsCompactMatches,
         };
         let entry = |i: usize, suffix: &str, key: Key| IssuerKey {
             issuer: self.iris[i].clone(),

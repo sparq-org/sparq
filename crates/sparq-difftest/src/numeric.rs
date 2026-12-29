@@ -56,6 +56,16 @@ fn classify(datatype: &str) -> Option<Kind> {
     })
 }
 
+/// Oxigraph stores derived integer types as `xsd:integer`. Use this fold only at the
+/// query differential's storage boundary. Decimal, float and double remain distinct.
+pub fn fold_derived_integer(datatype: &str) -> &str {
+    if matches!(classify(datatype), Some(Kind::Integer)) {
+        "http://www.w3.org/2001/XMLSchema#integer"
+    } else {
+        datatype
+    }
+}
+
 /// Parse a `(lexical, datatype-IRI)` pair into an exact [`NumericValue`], or `None` if the datatype
 /// is not numeric or the lexical is not a valid value of it.
 ///
@@ -119,16 +129,18 @@ pub fn numeric_equal(a: &NumericValue, b: &NumericValue) -> bool {
         // num-bigint 0.5: bigdecimal 0.4 no longer implements From<BigInt 0.5>
         // (two separate semver-major instances). Convert via the decimal string form, which is
         // lossless for integers and always parses successfully.
-        (Integer(x), Decimal(y)) => BigDecimal::from_str(&x.to_string())
-            .expect("BigInt::to_string yields a valid decimal literal")
-            .cmp(y)
-            == Ordering::Equal,
-        (Decimal(x), Integer(y)) => x
-            .cmp(
+        (Integer(x), Decimal(y)) => {
+            BigDecimal::from_str(&x.to_string())
+                .expect("BigInt::to_string yields a valid decimal literal")
+                .cmp(y)
+                == Ordering::Equal
+        }
+        (Decimal(x), Integer(y)) => {
+            x.cmp(
                 &BigDecimal::from_str(&y.to_string())
                     .expect("BigInt::to_string yields a valid decimal literal"),
-            )
-            == Ordering::Equal,
+            ) == Ordering::Equal
+        }
     }
 }
 
@@ -182,6 +194,44 @@ mod tests {
     const XSD_DBL: &str = "http://www.w3.org/2001/XMLSchema#double";
     const XSD_LONG: &str = "http://www.w3.org/2001/XMLSchema#long";
 
+    /// The fold collapses exactly the integer-DERIVED family and nothing else — in particular the
+    /// primitive numeric types stay distinct, so an `integer`-vs-`decimal`-vs-`double`
+    /// disagreement on a computed value is still visible.
+    #[test]
+    fn fold_derived_integer_is_narrow() {
+        for derived in [
+            "int",
+            "long",
+            "short",
+            "byte",
+            "unsignedInt",
+            "unsignedLong",
+            "unsignedShort",
+            "unsignedByte",
+            "nonNegativeInteger",
+            "positiveInteger",
+            "nonPositiveInteger",
+            "negativeInteger",
+        ] {
+            assert_eq!(
+                fold_derived_integer(&format!("{XSD}{derived}")),
+                XSD_INT,
+                "xsd:{derived} must fold onto xsd:integer"
+            );
+        }
+        // The fold target itself, the other primitive numerics, and non-XSD datatypes: unchanged.
+        for kept in [
+            "integer", "decimal", "double", "float", "string", "dateTime", "boolean",
+        ] {
+            let dt = format!("{XSD}{kept}");
+            assert_eq!(fold_derived_integer(&dt), dt, "xsd:{kept} must NOT fold");
+        }
+        assert_eq!(
+            fold_derived_integer("http://example.org/myInt"),
+            "http://example.org/myInt"
+        );
+    }
+
     #[test]
     fn parse_numeric_integer_beyond_i128() {
         // 2^130 + 1 — far beyond i128::MAX (~1.7e38 = 2^127). Distinct from its neighbour.
@@ -189,7 +239,10 @@ mod tests {
         let a = parse_numeric(big, XSD_INT).unwrap();
         let b = parse_numeric("1361129467683753853853498429727072845826", XSD_INT).unwrap();
         assert!(numeric_equal(&a, &parse_numeric(big, XSD_INT).unwrap()));
-        assert!(!numeric_equal(&a, &b), "consecutive huge integers must stay distinct");
+        assert!(
+            !numeric_equal(&a, &b),
+            "consecutive huge integers must stay distinct"
+        );
         // leading zeros / plus sign normalise in value space.
         assert!(numeric_equal(
             &parse_numeric("+007", XSD_INT).unwrap(),

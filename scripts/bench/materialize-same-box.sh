@@ -91,6 +91,9 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 cd "$ROOT"
+# shellcheck source=scripts/lib/same-box.sh
+source "$HERE/../lib/same-box.sh"
+sb_init materialize-same-box
 
 LUBM_UNIVS="${LUBM_UNIVS:-1 10}"
 MAT_ITERS="${MAT_ITERS:-3 1}"
@@ -113,12 +116,8 @@ CLI="${CLI:-$ROOT/target/release/sparq-cli}"
 # cross-checked engine-vs-engine, not against a committed constant.
 declare -A KNOWN_CLOSURE=( ["1:owl"]="150589" ["1:rdfs"]="126732" )
 
-log() { printf '[materialize-same-box] %s\n' "$*" >&2; }
-want() { [[ " $ONLY " == *" $1 "* ]]; }
-
 mkdir -p "$OUT_DIR"
-TMP="$(mktemp -d /tmp/materialize-same-box.XXXXXX)"
-trap 'rm -rf "$TMP"' EXIT
+sb_scratch materialize-same-box
 
 # ---- 0. engines --------------------------------------------------------------
 if want sparq && [ ! -x "$CLI" ]; then
@@ -188,7 +187,7 @@ for i in "${!UNIVS_ARR[@]}"; do
       closure=""
       for _ in $(seq 1 "$ITERS"); do
         rerr="$SCALE_TMP/sparq-$prof.err"
-        if ! timeout "$TIMEOUT_S" "$CLI" reason "$COMBINED" ntriples "$prof" "$SCALE_TMP/sparq-$prof-out.nt" \
+        if ! sb_timed "$TIMEOUT_S" "$CLI" reason "$COMBINED" ntriples "$prof" "$SCALE_TMP/sparq-$prof-out.nt" \
             > /dev/null 2> "$rerr"; then
           log "sparq $prof FAILED/timeout (see $rerr)"
           closure="ERROR"; best_us="timeout"; break
@@ -221,11 +220,11 @@ for i in "${!UNIVS_ARR[@]}"; do
       # only run Jena for profiles it is registered as running (from $JENA_PROFILES)
       if [ -n "$jp" ] && [[ " $JENA_PROFILES " == *" $jp "* ]]; then
         log "jena: $jp (for sparq '$prof') x$ITERS (cap ${TIMEOUT_S}s${JAVA_XMX:+, -Xmx$JAVA_XMX})"
-        if row="$(timeout "$TIMEOUT_S" java ${JAVA_XMX:+-Xmx"$JAVA_XMX"} -cp "$JENA_HOME/lib/*:$TMP/jena-classes" \
-            JenaReasonAdapter "$COMBINED" "$jp" "$ITERS" 2>>"$SCALE_TMP/jena.err")"; then
+        if sb_timed "$TIMEOUT_S" java ${JAVA_XMX:+-Xmx"$JAVA_XMX"} -cp "$JENA_HOME/lib/*:$TMP/jena-classes" \
+            JenaReasonAdapter "$COMBINED" "$jp" "$ITERS" >"$SCALE_TMP/jena.row" 2>>"$SCALE_TMP/jena.err"; then
           # rewrite the leading column from the Jena profile name to the sparq profile
           # name so the crosscheck aligns rows; keep the Jena profile in jena.err meta.
-          echo "$row" | awk -F'\t' -v p="$prof" '{printf "%s\t%s\t%s\n", p, $2, $3}' >> "$SCALE_TMP/jena.tsv"
+          awk -F'\t' -v p="$prof" '{printf "%s\t%s\t%s\n", p, $2, $3}' "$SCALE_TMP/jena.row" >> "$SCALE_TMP/jena.tsv"
         else
           printf '%s\tERROR\ttimeout(%s)\n' "$prof" "$jp" >> "$SCALE_TMP/jena.tsv"
         fi

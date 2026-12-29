@@ -53,6 +53,12 @@
     "sparq-e2ee-ng": {
       "floor": 92
     },
+    "sparq-e2ee-ng-broker": {
+      "floor": 92
+    },
+    "sparq-e2ee-sync": {
+      "floor": 92
+    },
     "sparq-engine-serialize": {
       "floor": 90,
       "note": "[OPUS-4.8] sq-qcnn.33: raised floor 88->90. Added DIRECT, value-asserting unit tests for previously-uncovered public functions and code paths in serialize.rs, compact.rs, and frame.rs: write_iri keep-existing-best arm (bns.len()>=ns.len() guard), escape_iri control-char/special-char branch, write_term_full lang-tagged and non-xsd:string typed-literal arms + Triple arm (quoted-triple), write_trig_pretty abbreviate=false named-graph path + blank-node named-graph arm, graph_to_trig_pretty direct call; parse_context_json trailing-chars guard; JsonParser::parse_number + parse_array comma arm + parse_string escape sequences (quote, backslash, forward-slash, \\uXXXX, multi-byte UTF-8, control escapes); Embed::parse Json::Raw(true/false) arms; Flags::updated_by top-level @omitDefault; match_type wildcard @type:{} + match-none @type:[] + array @type:[T1,T2]. Measured line% 92.99 (4601/4948) WITH --features serialize-rdf,streaming-serialization; floor = floor(92.99) - 2 margin = 90. Conservative work-box seed; CI's --check-robust is the ratchet of record. [SONNET-4.6] sq-qcnn.33"
@@ -78,9 +84,17 @@
     "sparq-fedplan-mpc": {
       "floor": 95
     },
+    "sparq-fedplan-wasm": {
+      "floor": 0,
+      "seed_pending": true
+    },
     "sparq-forms": {
       "floor": 93,
       "note": "[GPT-5.6] sq-ncrhx: opt-in headless SHACL-to-form derivation crate. The crate defines no Cargo features, so its whole surface is measured in the default feature state. Measured line% 95.39 (1345/1410) via COVERAGE_CRATES=sparq-forms scripts/coverage.sh; floor = floor(measured) - 2 margin = 93. Conservative work-box seed; CI's --check-robust is the ratchet of record."
+    },
+    "sparq-forms-wasm": {
+      "floor": 0,
+      "seed_pending": true
     },
     "sparq-geo": {
       "floor": 90,
@@ -165,6 +179,10 @@
     "sparq-policy": {
       "floor": 90,
       "note": "[OPUS-4.8] sq-bif.7: OPT-IN ODRL usage-control policy. The stateless evaluator (parse/eval/compare/hierarchy) is default-on; measured WITH --features count-enforcement (the stateful odrl:count counter-store modules count/count_file/count_backend + their #![cfg(feature)] integration tests — see scripts/coverage.sh measure() case; a default build compiles that surface out). Measured line% 92.79 (1429/1540); floor = floor(measured) - 2 margin. Conservative work-box seed; CI's --check-robust is the ratchet of record."
+    },
+    "sparq-policy-wasm": {
+      "floor": 0,
+      "note": "wasm bundle (cdylib+rlib). Its #[wasm_bindgen] API is tested by `wasm-pack test --node`, which native llvm-cov does not see. Floor 0, presence-gated; not measured by scripts/coverage.sh."
     },
     "sparq-prov": {
       "floor": 98,
@@ -273,6 +291,10 @@
     },
     "sparq-zk-compose": {
       "floor": 85
+    },
+    "sparq-zk-exact": {
+      "floor": 0,
+      "note": "The full exact proof suites run in zk-exact-engine. A short suite runs in ci-fast on crate changes and when the planner falls back to everything. The shared coverage shards do not repeat the proof suites serially. The test count and required test names are checked separately."
     },
     "sparq-zk-query": {
       "floor": 84

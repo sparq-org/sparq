@@ -101,7 +101,11 @@ pub fn metadata(
     configuration: &str,
     key: &hbs::PublicKey,
 ) -> Result<crate::metadata::Metadata, Error> {
-    crate::metadata::from_configuration_with_key(configuration, key_cell(key)?)
+    crate::metadata::from_configuration_with_key(
+        configuration,
+        LMS_POSEIDON2_MERKLE_2026,
+        key_cell(key)?,
+    )
 }
 
 /// Issue after RDFC-1.0 canonicalization. The signer's durable counter
@@ -174,25 +178,29 @@ mod tests {
         .unwrap()
     }
     const DOC: &str = "<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n";
-    const CONFIG: &str = "_:proof <https://w3id.org/security#cryptosuite> \"lms-poseidon2-merkle-2026\" .\n_:proof <https://w3id.org/security#verificationMethod> <urn:method> .\n";
+
+    fn config() -> String {
+        let method = oxrdf::NamedNode::new_unchecked("urn:method");
+        crate::configuration(LMS_POSEIDON2_MERKLE_2026, &method, None)
+    }
 
     #[test]
     fn issues_verifies_and_refuses_changes() {
         let mut sk = key(1);
         let pk = sk.public_key();
-        let c = issue(DOC, CONFIG, &mut sk, Fr::from(5u64)).unwrap();
+        let c = issue(DOC, &config(), &mut sk, Fr::from(5u64)).unwrap();
         assert!(verify(&c, &pk));
         let mut other = c.clone();
         other.salt += Fr::from(1u64);
         assert!(!verify(&other, &pk));
-        let second = issue(DOC, CONFIG, &mut sk, Fr::from(6u64)).unwrap();
+        let second = issue(DOC, &config(), &mut sk, Fr::from(6u64)).unwrap();
         assert_eq!(second.signature.q, 1);
         assert!(
-            issue(DOC, CONFIG, &mut sk, Fr::from(7u64)).is_err(),
+            issue(DOC, &config(), &mut sk, Fr::from(7u64)).is_err(),
             "exhausted"
         );
         // The Baby Jubjub member's configuration names another suite.
-        let schnorr = CONFIG.replace("lms-poseidon2", "schnorr-poseidon2");
+        let schnorr = config().replace("lms-poseidon2", "schnorr-poseidon2");
         assert!(issue(DOC, &schnorr, &mut key(1), Fr::from(5u64)).is_err());
     }
 

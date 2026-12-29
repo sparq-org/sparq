@@ -18,6 +18,7 @@ import {
   HelpCircle,
 } from "lucide-react";
 import { toast } from "sonner";
+import { onTablistKeyDown, rovingTabIndex } from "@sparq/client";
 
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -121,7 +122,7 @@ export function InferencePlayground() {
       let stats: MaterializeStats | null = null;
       let entailed: Triple[];
       if (mode === "n3") {
-        entailed = outputTriples(Reasoner.reasonN3(data));
+        entailed = outputTriples(Reasoner.reasonN3New(data));
       } else {
         stats = parseStats(Reasoner.materializeStats(data, "turtle", profile));
         entailed = outputTriples(Reasoner.entailed(data, "turtle", profile));
@@ -344,6 +345,7 @@ function ModeTabs({
     <div
       role="tablist"
       aria-label="Reasoning mode"
+      onKeyDown={onTablistKeyDown}
       className="inline-flex rounded-lg border bg-muted/40 p-0.5"
     >
       {tabs.map((t) => (
@@ -352,6 +354,7 @@ function ModeTabs({
           type="button"
           role="tab"
           aria-selected={mode === t.value}
+          tabIndex={rovingTabIndex(mode === t.value)}
           onClick={() => onChange(t.value)}
           className={cn(
             "rounded-md px-2.5 py-1 text-xs font-medium transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/40",

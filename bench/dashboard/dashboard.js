@@ -1898,7 +1898,11 @@
       return { group: fam[0].toUpperCase() + fam.slice(1) + ' latency',
                label: query + ' · ' + m[3] };
     }
-    if (/^(store_|dict_)/.test(name) || /_bytes$/.test(name) ||
+    // Keep operator peaks in their query family while labels are loading.
+    if (/^op_(?:allocs_total|(?:q\d+_.+_)?peak_heap_bytes|q\d+_.+_allocs)$/.test(name)) {
+      return { group: 'Operators', label: humanize(name) };
+    }
+    if (/^(?:dict_|(?:comp_)?(?:store_|disk_index_))/.test(name) || /_bytes$/.test(name) ||
         name === 'parse_ns_per_byte' || name === 'wasm_bundle_bytes') {
       return { group: 'Memory / Size', label: humanize(name) };
     }

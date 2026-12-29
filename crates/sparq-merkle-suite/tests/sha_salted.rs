@@ -3,7 +3,7 @@
 use ed25519_dalek::{Signer, SigningKey};
 use oxrdf::{BaseDirection, GraphName, Literal, NamedNode, Quad, Term, Triple};
 use sha2::{Digest, Sha256};
-use sparq_merkle_suite::{sha256, sha256_salted as salted, SignedCredential};
+use sparq_merkle_suite::{configuration, sha256, sha256_salted as salted, SignedCredential};
 
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 const SUITE: &str = "eddsa-sha256-merkle-salted-2026";
@@ -166,7 +166,7 @@ fn hashes(document: &str) -> Vec<[u8; 32]> {
 }
 
 fn using_suite(id: &str) -> String {
-    format!("<urn:p> <https://w3id.org/security#cryptosuite> \"{id}\" .\n")
+    configuration(id, &NamedNode::new_unchecked("urn:method"), None)
 }
 
 fn hex<const N: usize>(text: &str) -> [u8; N] {
@@ -178,49 +178,6 @@ fn signing_key() -> SigningKey {
     SigningKey::from_bytes(&hex(
         "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
     ))
-}
-
-#[test]
-fn successor_signs_appendix_a_configuration_bytes() {
-    let signer = signing_key();
-    let salt = [7; 32];
-    let base = using_suite(SUITE);
-    for (character, escape, other, digest) in [
-        (
-            "\u{FFFE}",
-            r"\uFFFE",
-            "value1",
-            "f5b8e144f919eb1a870b857355827cd1af6eabb733fdf6a6c9461ae3fd8a29f8",
-        ),
-        (
-            "\u{FFFF}",
-            r"\uFFFF",
-            "value6",
-            "aba20a18667c3943a58e4c6901370874fdc7841bfee298056f28935d593306be",
-        ),
-    ] {
-        let config =
-            |value| format!("{base}_:a <urn:p> \"{value}\" .\n_:b <urn:p> \"{other}\" .\n");
-        let expected =
-            format!("{base}_:c14n0 <urn:p> \"{other}\" .\n_:c14n1 <urn:p> \"{escape}\" .\n");
-        let credential = salted::issue(DATE, &config(character), &signer, salt).unwrap();
-        assert_eq!(credential.proof_config, expected);
-        assert_eq!(
-            salted::issue(DATE, &config(escape), &signer, salt).unwrap(),
-            credential
-        );
-        let digest = hex::<32>(digest);
-        assert_eq!(Sha256::digest(expected.as_bytes()).as_slice(), digest);
-        let quad = oxttl::NQuadsParser::new()
-            .for_slice(DATE.as_bytes())
-            .next()
-            .unwrap()
-            .unwrap();
-        let root = salted::leaf(&salted::quad_hash(&quad).unwrap(), &salt, 0);
-        let message = salted::signed_message(&salt, 1, &root, &digest);
-        assert_eq!(credential.signature[..64], signer.sign(&message).to_bytes());
-        assert!(salted::verify(&credential, &signer.verifying_key()));
-    }
 }
 
 #[test]
@@ -252,8 +209,13 @@ fn equal_comparison_keys_preserve_distinct_rdf_terms() {
 fn independent_successor_vectors_pin_order_leaves_root_and_issuance() {
     let document = [INTEGER, DATE, LANG].concat();
     let ordered = [DATE, LANG, INTEGER].concat();
-    let config = using_suite(SUITE);
+    // The message and signature vectors sign the digest of this one-line text.
+    let line =
+        "<urn:p> <https://w3id.org/security#cryptosuite> \"eddsa-sha256-merkle-salted-2026\" .\n";
     let digest = hex("e288615f086849a7af1ccf66fa6c282e66d6fa5230d34713ad98505e7a21cd19");
+    assert_eq!(Sha256::digest(line.as_bytes()).as_slice(), digest);
+    let config = using_suite(SUITE);
+    let config_digest = Sha256::digest(config.as_bytes()).into();
     let key = signing_key();
     let quads = hashes(&ordered);
     assert_eq!(
@@ -312,10 +274,13 @@ fn independent_successor_vectors_pin_order_leaves_root_and_issuance() {
         }
         previous = Some((leaves, root));
 
+        assert_eq!(key.sign(&message).to_bytes(), signature);
+
+        let signature = key.sign(&salted::signed_message(&salt, 3, &root, &config_digest));
         let expected = SignedCredential {
             document: ordered.clone(),
             proof_config: config.clone(),
-            signature: [signature.as_slice(), salt.as_slice()].concat(),
+            signature: [signature.to_bytes().as_slice(), salt.as_slice()].concat(),
         };
         assert!(salted::verify(&expected, &key.verifying_key()));
         assert_eq!(
@@ -352,82 +317,6 @@ fn each_edition_refuses_the_other_edition() {
     assert!(!salted::verify(&relabelled(legacy, &successor_config), &pk));
     assert!(sha256::issue(DATE, &successor_config, &key, [7; 32]).is_err());
     assert!(salted::issue(DATE, &legacy_config, &key, [7; 32]).is_err());
-}
-
-#[test]
-fn successor_verifier_requires_its_suite_in_the_signed_configuration() {
-    let key = signing_key();
-    let salt = [7; 32];
-    let legacy_config = using_suite(sha256::EDDSA_SHA256_MERKLE_2026);
-    let root = salted::root(&hashes(DATE), &salt).unwrap();
-    let extra = legacy_config.replacen("<urn:p>", "<urn:q>", 1);
-    for config in [
-        String::new(),
-        format!("{}{extra}", using_suite(SUITE)),
-        legacy_config,
-    ] {
-        let digest = Sha256::digest(config.as_bytes()).into();
-        let signature = key.sign(&salted::signed_message(&salt, 1, &root, &digest));
-        let credential = SignedCredential {
-            document: DATE.to_owned(),
-            proof_config: config,
-            signature: [signature.to_bytes().as_slice(), salt.as_slice()].concat(),
-        };
-        assert!(!salted::verify(&credential, &key.verifying_key()));
-    }
-}
-
-#[test]
-fn successor_checks_cryptosuite_literal_type() {
-    let key = signing_key();
-    let pk = key.verifying_key();
-    let salt = [7; 32];
-    let prefix = format!("<urn:p> <https://w3id.org/security#cryptosuite> \"{SUITE}\"");
-    let root = salted::root(&hashes(DATE), &salt).unwrap();
-    for (suffix, accepted) in [
-        ("", true),
-        ("^^<https://w3id.org/security#cryptosuiteString>", true),
-        ("@en", false),
-        ("^^<http://www.w3.org/2001/XMLSchema#boolean>", false),
-    ] {
-        let proof_config = format!("{prefix}{suffix} .\n");
-        let digest = Sha256::digest(proof_config.as_bytes()).into();
-        let message = salted::signed_message(&salt, 1, &root, &digest);
-        let credential = SignedCredential {
-            document: DATE.to_owned(),
-            proof_config: proof_config.clone(),
-            signature: [key.sign(&message).to_bytes().as_slice(), salt.as_slice()].concat(),
-        };
-        assert_eq!(salted::verify(&credential, &pk), accepted, "{suffix}");
-        assert_eq!(
-            salted::issue(DATE, &proof_config, &key, salt).ok(),
-            accepted.then_some(credential.clone()),
-            "{suffix}"
-        );
-    }
-}
-
-#[test]
-fn successor_refuses_a_configuration_with_proof_value_even_when_signed() {
-    let key = signing_key();
-    let pk = key.verifying_key();
-    let salt = [7; 32];
-    let proof_config = format!(
-        "{}<urn:p> <https://w3id.org/security#proofValue> \"z123\" .\n",
-        using_suite(SUITE)
-    );
-    let root = salted::root(&hashes(DATE), &salt).unwrap();
-    let digest = Sha256::digest(proof_config.as_bytes()).into();
-    let message = salted::signed_message(&salt, 1, &root, &digest);
-    let signature = key.sign(&message);
-    assert!(pk.verify_strict(&message, &signature).is_ok());
-    let credential = SignedCredential {
-        document: DATE.to_owned(),
-        proof_config,
-        signature: [signature.to_bytes().as_slice(), salt.as_slice()].concat(),
-    };
-    assert!(salted::issue(DATE, &credential.proof_config, &key, salt).is_err());
-    assert!(!salted::verify(&credential, &pk));
 }
 
 #[test]

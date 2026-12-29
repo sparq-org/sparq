@@ -4,8 +4,8 @@
 #
 # Hermetic w.r.t. git/network: imports scripts/check-new-bench-registered.py and
 # drives its pure evaluate() entry point against FIXTURE diff/registry/dashboard
-# strings — NO live git and NO subprocess. main() is exercised only via --dry-run
-# + --changed-files + --base-toml so it never shells out (it does read the
+# strings — NO live git and NO subprocess. main() uses --changed-files and
+# --base-toml so it never shells out (it does read the
 # committed in-repo bench/benchmarks.toml + dashboard.js, which are deterministic
 # files, not git/network state).
 #
@@ -17,8 +17,10 @@ from __future__ import annotations
 import importlib.util
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
@@ -318,6 +320,85 @@ class HelperTest(unittest.TestCase):
 # --------------------------------------------------------------------------- #
 # main() smoke — hermetic via --dry-run + --changed-files + --base-toml.
 # --------------------------------------------------------------------------- #
+class CrateCoverageTest(unittest.TestCase):
+    SUITE = '[[benchmark]]\nid = "fixture"\nstatus = "ok"\ncrates = ["public", "private"]\n'
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "Cargo.toml").write_text(
+            '[workspace]\nmembers = ["one", "two", "three"]\n'
+            '[workspace.package]\npublish = false\n'
+        )
+        for directory, name, flags in (
+            ("one", "public", ""),
+            ("two", "private", "publish.workspace = true"),
+            ("three", "internal", "publish = []"),
+        ):
+            path = self.root / directory
+            path.mkdir()
+            (path / "Cargo.toml").write_text(f'[package]\nname = "{name}"\n{flags}\n')
+
+    def test_package_names_and_publish_flags(self):
+        self.assertEqual(g3.crate_coverage(self.root, self.SUITE), [])
+        # A registry allowlist is publishable even if it excludes crates.io.
+        with (self.root / "three" / "Cargo.toml").open("w") as f:
+            f.write('[package]\nname = "internal"\npublish = ["other"]\n')
+        self.assertIn("internal", g3.crate_coverage(self.root, self.SUITE)[0])
+
+    def test_member_globs_and_exclusions(self):
+        manifest = self.root / "Cargo.toml"
+        manifest.write_text('[workspace]\nmembers = ["o*", "t*"]\nexclude = ["two"]\n')
+        self.assertIn("private", g3.crate_coverage(self.root, self.SUITE)[0])
+        self.assertEqual(g3.crate_coverage(self.root, self.SUITE.replace(', "private"', '')), [])
+        self.assertIn("public", g3.crate_coverage(self.root, "")[0])
+
+    def test_prose_and_inactive_suites_do_not_count(self):
+        for field in ('source = "crates/public"', 'crates = "public"', 'crates = [7]'):
+            reg = self.SUITE.replace('crates = ["public", "private"]', field)
+            self.assertIn("public", g3.crate_coverage(self.root, reg)[-1])
+        inactive = self.SUITE.replace('"ok"', '"broken"')
+        self.assertIn("public", g3.crate_coverage(self.root, inactive)[0])
+
+    def test_removed_member_and_stale_exemption(self):
+        for reg in (self.SUITE.replace("private", "gone"),
+                    self.SUITE + '[crate_exemptions]\ngone = "Thin binding"'):
+            self.assertIn("gone", g3.crate_coverage(self.root, reg)[0])
+
+    def test_exemptions_need_one_reason_and_no_active_suite(self):
+        reason = '[crate_exemptions]\npublic = "Measured through private"\n'
+        self.assertEqual(g3.crate_coverage(self.root, reason), [])
+        self.assertIn("both", g3.crate_coverage(self.root, reason + self.SUITE)[0])
+        for bad in ('"  "', '"first\\nsecond"', 'true'):
+            self.assertIn("one-line", g3.crate_coverage(
+                self.root, f"[crate_exemptions]\npublic = {bad}")[0])
+
+    def test_new_published_member_fails_main_without_a_bench_diff(self):
+        diff = self.root / "changes"
+        diff.write_text("A\tfour/Cargo.toml\n")
+        registry = self.root / "benchmarks.toml"
+        registry.write_text(self.SUITE)
+        args = ["--changed-files", str(diff), "--base-toml", str(registry)]
+        with patch.object(g3, "REPO_ROOT", self.root), patch.object(g3, "BENCH_REGISTRY", registry):
+            self.assertEqual(g3.main(args), 0)
+            manifest = self.root / "Cargo.toml"
+            manifest.write_text(manifest.read_text().replace('"three"', '"three", "four"'))
+            (self.root / "four").mkdir()
+            (self.root / "four" / "Cargo.toml").write_text('[package]\nname = "new"\n')
+            self.assertEqual(g3.main(args), 1)
+            self.assertEqual(g3.main(args + ["--advisory"]), 0)
+
+    def test_live_registry_covers_workspace_and_retrieval_examples(self):
+        reg = g3.BENCH_REGISTRY.read_text()
+        self.assertEqual(g3.crate_coverage(REPO_ROOT, reg), [])
+        suite = next(b for b in tomllib.loads(reg)["benchmark"] if b["id"] == "retrieval-allocations")
+        self.assertEqual(suite["status"], "ok")
+        self.assertEqual(set(suite["crates"]), {
+            "sparq-introspect", "sparq-sim", "sparq-vectors", "sparq-nlq",
+        })
+
+
 class MainSmokeTest(unittest.TestCase):
     def _write(self, tmp: Path, name: str, text: str) -> str:
         p = tmp / name

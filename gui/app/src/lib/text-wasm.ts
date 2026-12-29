@@ -28,12 +28,22 @@ export interface WasmTextSearch {
   indexStats(data: string, format: string): string;
 }
 
+/** A completion index over one document. It holds wasm memory until `free()`. */
+export interface WasmTermCompletion {
+  /** The best entities for `prefix`, as JSON (`DatasetTerm[]`, see ./sparql-completion). */
+  complete(prefix: string, limit: number, languages: string[], maxEdits: number): string;
+  free(): void;
+}
+
 interface TextModule {
   default: (opts?: { module_or_path: string | URL }) => Promise<unknown>;
   TextSearch: WasmTextSearch;
+  /** Absent from a bundle built before it existed. */
+  TermCompletion?: new (data: string, format: string) => WasmTermCompletion;
 }
 
 let modulePromise: Promise<TextModule> | null = null;
+let loadedModule: TextModule | null = null;
 
 /**
  * [SONNET-4.6] sq-9nwab — load + initialise the W-text bundle once; subsequent calls reuse it.
@@ -42,6 +52,17 @@ let modulePromise: Promise<TextModule> | null = null;
  * that syncs the bundle). Rejects when the bundle is not present in this build.
  */
 export async function loadTextSearch(): Promise<WasmTextSearch> {
+  return (await loadTextModule()).TextSearch;
+}
+
+/** The bundle's {@link WasmTermCompletion} constructor, on the same terms. */
+export async function loadTermCompletion(): Promise<NonNullable<TextModule["TermCompletion"]>> {
+  const { TermCompletion } = await loadTextModule();
+  if (!TermCompletion) throw new Error("this build's text bundle has no completion");
+  return TermCompletion;
+}
+
+function loadTextModule(): Promise<TextModule> {
   if (!modulePromise) {
     modulePromise = (async () => {
       const base = basePath();
@@ -49,12 +70,17 @@ export async function loadTextSearch(): Promise<WasmTextSearch> {
       const wasmPath = `${base}/wasm/text/sparq_text_wasm_bg.wasm`;
       const mod = (await import(/* webpackIgnore: true */ gluePath)) as TextModule;
       await mod.default({ module_or_path: new URL(wasmPath, window.location.origin) });
+      loadedModule = mod;
       return mod;
     })();
     modulePromise.catch(() => {
       modulePromise = null; // allow retry on transient failure / a later synced build
     });
   }
-  const mod = await modulePromise;
-  return mod.TextSearch;
+  return modulePromise;
+}
+
+/** The bundle if this session has already loaded it, without fetching anything. */
+export function loadedTextSearch(): WasmTextSearch | null {
+  return loadedModule?.TextSearch ?? null;
 }
