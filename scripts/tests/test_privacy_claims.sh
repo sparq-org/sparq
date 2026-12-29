@@ -1,79 +1,71 @@
 #!/usr/bin/env bash
-# Hermetic both-direction self-tests for scripts/check-privacy-claims.sh
-# (bead sq-qhy4 — the ZK-soundness honesty gate).
-#
-# WHY: the gate's `sound(ness)?-(verifier|proof)` pattern caught adjacency
-# ("sound verifier") but NOT predicate-form overclaims ("the verifier is SOUND",
-# "…are COMPLETE and SOUND", "provably/fully sound") — a real overclaim sat in
-# zk/compose/STATUS.md undetected until a manual sweep (PR #391). This harness pins
-# BOTH directions so the predicate-form coverage can't silently regress:
-#   - should-FAIL : positive predicate-form soundness overclaims about a ZK/MPC
-#                   artifact MUST be caught (exit 1).
-#   - should-PASS : negated / qualified / hedged / allow-marked / non-crypto "sound"
-#                   usages MUST NOT regress (exit 0).
-#
-# HERMETIC w.r.t. git/network/repo content: each case is a single fixture LINE fed to
-# the gate's matching logic in isolation. We do NOT run the whole-repo scan here (that
-# is the CI step `bash scripts/check-privacy-claims.sh`, run separately); we extract
-# and exercise the gate's PATTERNS / SOUNDNESS_CLAIMS / NEGATOR_HEDGE_RE classification
-# by sourcing the script's variable block and replaying the exact per-line decision.
-#
-# Run:  bash scripts/tests/test_privacy_claims.sh   (exit 0 = all pass, 1 = a case failed)
+# Exercise the real check-privacy-claims.sh and its shared honesty-phrases.json
+# on tracked files in an isolated repository. Never stage a working-tree edit.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-GATE="${ROOT}/scripts/check-privacy-claims.sh"
-
-[ -f "$GATE" ] || { echo "FATAL: gate script not found at ${GATE}"; exit 2; }
-
-# --------------------------------------------------------------------------- #
-# Extract the gate's regex definitions WITHOUT running its scan. The script is
-# `set -euo pipefail` and runs the scan at source-time, so we instead lift just the
-# variable-definition block (everything up to the `mapfile` that begins the scan).
-# This keeps the test reading the SAME patterns the gate ships — no duplication.
-#
-# sq-mraf: the gate now LOADS its forbidden-phrase list from the shared
-# scripts/honesty-phrases.json (via the _phrases_field/_phrases_array helpers defined
-# from `PHRASES_JSON=` onward), so we lift the block from that anchor — exercising the
-# real JSON-load path, not a hand-copied list. ROOT is set above; the helpers read the
-# real shared file, so a drift between the JSON and what the gate uses is caught here.
-# --------------------------------------------------------------------------- #
-DEFS="$(sed -n '/^PHRASES_JSON=/,/^mapfile -t FILES/p' "$GATE" | sed '/^mapfile -t FILES/d')"
-# shellcheck disable=SC1090,SC2086
-eval "$DEFS"
-
-# Rebuild the same union + tiered regexes the gate builds.
-RE="$(printf '%s|' "${PATTERNS[@]}")"; RE="${RE%|}"
-SOUNDNESS_RE="$(printf '%s|' "${SOUNDNESS_CLAIMS[@]}")"; SOUNDNESS_RE="${SOUNDNESS_RE%|}"
-UNION_RE="${RE}|${SOUNDNESS_RE}"
-
-# Replay the gate's exact per-line verdict for one content line.
-# Echoes "FAIL" if the line would be reported as a violation, "PASS" otherwise.
-verdict() {
-  local content="$1"
-  if printf '%s\n' "$content" | grep -qiF "$ALLOW_MARKER"; then echo PASS; return; fi
-  if printf '%s\n' "$content" | grep -qiE "$UNION_RE"; then
-    # Matched something. If it is ONLY a guarded soundness claim, a negator/hedge exempts.
-    if ! printf '%s\n' "$content" | grep -qiE "$RE"; then
-      if printf '%s\n' "$content" | grep -qiE "$NEGATOR_HEDGE_RE"; then echo PASS; return; fi
-    fi
-    echo FAIL; return
-  fi
-  echo PASS
-}
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+repo="$(mktemp -d)"
+trap 'rm -rf "$repo"' EXIT
+mkdir -p "$repo/scripts" "$repo/research/nested"
+cp "$root/scripts/check-privacy-claims.sh" "$root/scripts/honesty-phrases.json" "$repo/scripts/"
+cd "$repo"
+git init -q
+record=research/nested/record.md
+touch "$record" README.md
+git add -- "$record" README.md
 
 pass=0
 fail=0
-check() {  # check <expected FAIL|PASS> <line>
-  local want="$1" line="$2" got
-  got="$(verdict "$line")"
-  if [ "$got" = "$want" ]; then
+check() {
+  local want="$1" line="$2" name="${3:-$2}" path="${4:-$record}" code=0 output got
+  : > "$record"
+  : > README.md
+  printf '%s\n' "$line" > "$path"
+  output="$(bash scripts/check-privacy-claims.sh 2>&1)" || code=$?
+  if [[ $code == 1 ]] && grep -Fxq "  $path:1:$line" <<< "$output"; then
+    got=FAIL
+  elif [[ $code == 0 && $output == "check-privacy-claims: OK"* ]]; then
+    got=PASS
+  else
+    got=ERROR
+  fi
+  if [[ $got == "$want" ]]; then
     pass=$((pass + 1))
   else
     fail=$((fail + 1))
-    printf 'CASE FAILED: wanted=%-4s got=%-4s  | %s\n' "$want" "$got" "$line"
+    printf 'FAIL: %s (wanted %s, got %s)\n%s\n' "$name" "$want" "$got" "$output"
   fi
 }
+
+# A separate input for each phrase keeps one match from masking a missing rule.
+check FAIL "The MPC protocol is fully secure and leaks nothing." research_protocol_claim
+check FAIL "The MPC protocol is fully secure." fully_secure
+check FAIL "This protocol leaks nothing." protocol_leakage
+check FAIL "The protocol is not fully secure but leaks nothing." unqualified_leak_after_negation
+check FAIL "The MPC protocol is fully secure." public_protocol_claim README.md
+check PASS "The protocol is NOT maliciously secure." direct_negation
+check PASS "This is **not** a soundness proof." negated_noun
+check PASS "The protocol is not fully sound." negated_degree
+check PASS "An unsound proof establishes nothing." unsound_word
+check FAIL "It produces a sound proof." sound_word
+check FAIL "The protocol is not only fully secure but also fast." not_only
+check FAIL "No bugs remain. The protocol is maliciously secure." unrelated_negation
+check FAIL "The protocol is not maliciously secure but it is fully secure." second_absolute
+check FAIL "The proof is not sound but our verifier is sound." second_predicate
+check PASS "Nothing here asserts any circuit is sound." explicit_disclaimer
+check FAIL "The verifier is sound. No review is needed." unrelated_hedge
+check FAIL "The verifier is sound for integrity. Our protocol is sound." second_after_scope
+check PASS "The verifier is sound for integrity." scoped_predicate
+check FAIL "Our scheme is sound for stated production uses." unscoped_predicate
+ref='- [AB23] Example. *Privacy-Preserving Queries.* Proceedings 2023. <https://example.org/paper>'
+check PASS "$ref" citation_title
+check FAIL "$ref Our design is privacy-preserving." claim_after_title
+check FAIL "- [AB23] Our scheme is privacy-preserving. *Queries.* Proceedings 2023. <https://example.org>" claim_before_title
+check FAIL "- [AB23] Our protocol is fully secure. <https://example.org/paper>" citation_lookalike
+check FAIL "- [AB23] Example. *Our protocol is fully secure.* Proceedings 2023. <https://example.org>" non_title_claim
+check FAIL "The verifier is sound. <!-- privacy-claims-allow: -->" empty_marker
+check PASS "The verifier is sound. <!-- privacy-claims-allow: rejected quote -->" justified_marker
+check FAIL "Our protocol is fully secure. The privacy-claims-allow rule applies." marker_mention
 
 # --------------------------------------------------------------------------- #
 # Direction A — these MUST be newly CAUGHT (predicate-form positive overclaims).

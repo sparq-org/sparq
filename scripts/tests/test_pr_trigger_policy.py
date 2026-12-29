@@ -42,9 +42,10 @@ sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "scripts" / "tests")]
 import main_health  # noqa: E402
 import nightly_alert  # noqa: E402
 from lib import post_merge  # noqa: E402
-from _yaml_seam import yaml_or_local_skip  # noqa: E402
+from _yaml_seam import workflow_loader, workflow_paths, yaml_or_local_skip  # noqa: E402
 
 yaml = yaml_or_local_skip()
+WorkflowLoader = workflow_loader(yaml)
 WORKFLOWS = ROOT / ".github" / "workflows"
 
 # Every workflow that may start on a pull request, and why.
@@ -197,8 +198,8 @@ def triggers(doc: dict) -> dict:
 
 
 def documents() -> dict[str, dict]:
-    return {path.name: yaml.safe_load(path.read_text(encoding="utf-8"))
-            for path in sorted(WORKFLOWS.iterdir()) if path.suffix in (".yml", ".yaml")}
+    return {path.name: yaml.load(path.read_text(encoding="utf-8"), Loader=WorkflowLoader)
+            for path in workflow_paths(WORKFLOWS)}
 
 
 class PullRequestQueue(unittest.TestCase):
@@ -946,6 +947,15 @@ class DocsQualityCostFilter(unittest.TestCase):
         self.assertIn("python3 scripts/tests/test_nightly_alerts.py", steps[0]["run"].splitlines())
         self.assertNotIn("if", steps[0])
         self.assertNotIn("continue-on-error", steps[0])
+
+    def test_rust_toolchains_run_with_the_pull_request_policy(self):
+        commands = ["python3 scripts/tests/test_pr_trigger_policy.py",
+                    "python3 scripts/tests/test_rust_toolchains.py"]
+        steps = [s for s in self.job["steps"] if s.get("run", "").splitlines() == commands]
+        self.assertEqual(len(steps), 1)
+        for scope in (self.job, steps[0]):
+            self.assertNotIn("if", scope)
+            self.assertNotIn("continue-on-error", scope)
 
     def test_the_filter_itself_runs_only_on_a_pull_request(self):
         # So its outputs are empty elsewhere and the disjunct above lets every suite run.

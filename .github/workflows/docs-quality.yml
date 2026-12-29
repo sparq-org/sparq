@@ -35,10 +35,10 @@
 #     • internal-links — lychee --offline over those docs (incl. book/, issue #5020): every
 #                       relative link AND heading-anchor (#fragment) must resolve.
 #                       Deterministic (no net).
-#     • privacy-claims — greps the OUTWARD claim surface for unqualified ZK/MPC
+#     • privacy-claims — scans public docs and research records for unqualified ZK/MPC
 #                       privacy/soundness claims (the empirical-honesty mandate; the v1
 #                       ZK verifier is pending external audit + sparq-mpc is semi-honest
-#                       only). A hit fails unless the line carries an inline
+#                       only). Review exceptions with the inline
 #                       `privacy-claims-allow: <why>` marker. (scripts/check-privacy-claims.sh;
 #                       beads sq-toze.35 / sq-qhy4.)
 #     • terminology    — greps the doc surface for deprecated RDF/SPARQL wording: the
@@ -321,19 +321,16 @@ jobs:
       # HARD gate (bead sq-toze.35 + sq-qhy4): the empirical-honesty mandate
       # in CI form. The v1 ZK verifier is pending external cryptographer sign-off and
       # `sparq-mpc` is honest-majority semi-honest only (SECURITY.md; research/zk-*-audit.md),
-      # so NO outward doc / README / SKILL / site-copy / compliance-index string may assert a
-      # ZK/MPC privacy-or-soundness property as a SETTLED, achieved fact without the
-      # not-yet-sound caveat. The script greps the outward claim surface for forbidden
-      # unqualified-claim phrases; a hit fails the build unless the line carries an inline
-      # `privacy-claims-allow: <why>` justification marker (the allow-list). Deterministic,
-      # no network, grep-only.
+      # so research records and public docs must qualify their claims. A negation
+      # or citation applies to its phrase. Other exceptions need an inline
+      # `privacy-claims-allow: <why>` justification. The scan runs offline.
       - name: privacy-claims (ZK/MPC honesty gate) — no unqualified claims
         run: bash scripts/check-privacy-claims.sh
       # sq-qhy4: both-direction self-tests for the predicate-form soundness
       # coverage — should-FAIL overclaims ("the verifier is sound", "…are COMPLETE and
       # SOUND", "provably sound") must be caught; should-PASS negated/hedged/non-crypto
       # lines (incl. the canonical "SOUND as landed for the … threat model" verdict) must
-      # not regress. Hermetic (no git/network) — pins the gate classification. Runs in
+      # not regress. Tests use an isolated local Git repository. Runs in
       # this same HARD job so a coverage regression also fails it.
       - name: Self-test the privacy-claims gate (both directions)
         run: bash scripts/tests/test_privacy_claims.sh
@@ -1015,8 +1012,10 @@ jobs:
       # The post-merge policy: which workflows may start on a pull request, that every lane
       # that moved still runs on main and by hand, that main's paths filter is a superset of
       # the pull-request one, and that this lane's own cost filter narrows only self-tests.
-      - name: Pull-request trigger policy (the queue cannot grow back unnoticed)
-        run: python3 scripts/tests/test_pr_trigger_policy.py
+      - name: Pull-request trigger policy and Rust toolchain selection
+        run: |
+          python3 scripts/tests/test_pr_trigger_policy.py
+          python3 scripts/tests/test_rust_toolchains.py
       - name: Check issue links in PR descriptions and commits
         run: python3 scripts/tests/test_check_issue_links.py
       # Is main green, and may this commit be released? The report the merge script reads and
