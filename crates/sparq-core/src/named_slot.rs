@@ -11,6 +11,8 @@
 //!
 //! A slot opens under its own lock, so opening one must never wait for the Rayon pool, whose
 //! workers may be waiting for that lock.
+//! A compaction and a vacuum, which need every slot, open several at a time on that pool: they
+//! have the store to themselves, and a slot opened through `&mut` takes no lock.
 
 use super::*;
 

@@ -331,6 +331,68 @@ fn a_damaged_slot_fails_alone_and_keeps_the_store_writable() {
     .unwrap();
 }
 
+/// Slot work done so far by each thread of `pool`.
+#[cfg(feature = "parallel")]
+fn visits_in(pool: &rayon::ThreadPool) -> Vec<usize> {
+    pool.broadcast(|_| named_slot::slot_visits::get())
+}
+
+#[cfg(feature = "parallel")]
+type Rewrite = fn(&mut Graph) -> Result<(), String>;
+#[cfg(feature = "parallel")]
+const REWRITES: [(&str, Rewrite); 2] = [("compact", Graph::compact), ("vacuum", Graph::vacuum)];
+
+#[test]
+#[cfg(feature = "parallel")]
+fn a_rewrite_of_the_store_opens_its_slots_on_several_threads() {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    for (what, rewrite) in REWRITES {
+        let tmp = tempdir();
+        let (graph, model) = create(&tmp.0, 64);
+        drop(graph);
+        // One thread can be done before the other has woken up: then try again.
+        let shared = (0..100).any(|_| {
+            let mut graph = Graph::open(&tmp.0).unwrap();
+            let before = visits_in(&pool);
+            pool.install(|| rewrite(&mut graph)).unwrap();
+            let after = visits_in(&pool);
+            assert_matches(&graph, &model);
+            before.iter().zip(&after).all(|(before, after)| after > before)
+        });
+        assert!(shared, "{what}: one thread opened every slot");
+    }
+}
+
+#[test]
+#[cfg(feature = "parallel")]
+fn a_rewrite_of_the_store_reports_the_first_slot_that_cannot_open() {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    for (what, rewrite) in REWRITES {
+        let tmp = tempdir();
+        let (graph, mut model) = create(&tmp.0, 64);
+        drop(graph);
+        let damaged: Vec<_> = (5..64).map(|slot| Damaged::new(&tmp.0, slot)).collect();
+        let first = tmp.0.join(NAMED_SUBDIR).join("5");
+        let first = format!("the named graph in {} could not", first.display());
+        for _ in 0..20 {
+            let mut graph = Graph::open(&tmp.0).unwrap();
+            let err = pool.install(|| rewrite(&mut graph)).unwrap_err();
+            assert!(err.starts_with(&first), "{what}: {err}");
+            // Nothing was changed, and the store goes on.
+            assert!(!graph.is_frozen(), "{what}");
+            write(&mut graph, 1, 7);
+            model.get_mut(&1).unwrap().insert(7);
+        }
+        let mut graph = Graph::open(&tmp.0).unwrap();
+        pool.install(|| rewrite(&mut graph)).unwrap_err();
+        drop(damaged);
+        pool.install(|| rewrite(&mut graph)).unwrap();
+        assert_matches(&graph, &model);
+        drop(graph);
+        assert_matches(&Graph::open(&tmp.0).unwrap(), &model);
+    }
+}
+
 #[test]
 fn a_slot_that_failed_to_open_is_tried_again() {
     let tmp = tempdir();
