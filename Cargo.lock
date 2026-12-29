@@ -6073,6 +6073,7 @@ dependencies = [
  "sha2 0.10.9",
  "sparq-e2ee-ng",
  "tempfile",
+ "tungstenite",
 ]
 
 [[package]]

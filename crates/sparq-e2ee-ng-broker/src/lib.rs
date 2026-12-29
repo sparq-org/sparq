@@ -9,6 +9,7 @@
 //! * [`MemoryTransport`] — a client connection to a [`Broker`] in the same
 //!   process, for testing a sync client;
 //! * [`Server`] — the TCP listener that the `sparq-e2ee-ng-brokerd` binary runs.
+//!   With the feature `websocket` it can also serve browsers.
 //!
 //! ## Limits of trust
 //!
@@ -59,6 +60,8 @@ mod log;
 mod memory;
 mod server;
 mod state;
+#[cfg(feature = "websocket")]
+mod websocket;
 
 pub use broker::{Broker, BrokerConfig, ConnectionId, GcReport, Turn};
 pub use log::LogRecord;
