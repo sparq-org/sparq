@@ -760,8 +760,8 @@ class RatchetGateTest(unittest.TestCase):
             self.source.write_text("#[test]\n")
             self.run_cli(presence, "--seed", *args)
             output = self.run_cli(presence, "--check", *args, expected=1)
-            self.assertEqual(output, "  FAIL sample: 1 tests < floor 4 (tests removed?)\n"
-                             "::error::test-presence gate: 1 crate(s) regressed. Put the tests back or, "
+            self.assertEqual(output, "  - sample: 1 tests < floor 4 (tests removed?)\n"
+                             "::error::test-presence gate: a crate regressed. Put the tests back or, "
                              "if they went for a reason, edit that crate's row in "
                              "bench/coverage-presence.json and give the reason in its note\n"
                              "\npresence gate: 0 ok / 1 fail\n")

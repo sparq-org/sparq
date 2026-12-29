@@ -219,8 +219,8 @@ fn load_tools(paths: &RealPaths) -> Result<RealTools> {
     let r0vm = paths.r0vm.canonicalize()?;
     let r0vm_sha256 = file_digest(&r0vm)?;
     let version = command_text(&r0vm, &["--version"])?;
-    if version.split_whitespace().last() != Some("3.0.6") {
-        return Err("r0vm must report exactly version 3.0.6".into());
+    if version.split_whitespace().last() != Some("3.2.0") {
+        return Err("r0vm must report exactly version 3.2.0".into());
     }
     let identity = json!({
         "accepted_artifact_sha256": artifact_sha256,

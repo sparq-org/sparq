@@ -47,7 +47,7 @@ fn witness(query: &str) -> Witness {
 fn r0vm() -> PathBuf {
     std::env::var_os("RISC0_SERVER_PATH")
         .map(PathBuf::from)
-        .expect("RISC0_SERVER_PATH must identify the installed real r0vm 3.0.6 executable")
+        .expect("RISC0_SERVER_PATH must identify the installed real r0vm 3.2.0 executable")
 }
 
 fn accepted_guest() -> AcceptedGuest {

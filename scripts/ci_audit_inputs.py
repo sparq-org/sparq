@@ -41,10 +41,13 @@ import importlib.util
 import os
 import re
 import sys
+import tomllib
 from dataclasses import dataclass, field
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _HERE)
+from workspace_members import workspace_members  # noqa: E402
 
 
 def _load_ci_select():
@@ -566,10 +569,21 @@ def run_audit(repo_root: str, map_file: str | None, meta: dict) -> AuditResult:
     return audit_refs(refs, crate_roots, map_entries, closures)
 
 
+def map_problems(repo_root: str, map_file: str) -> list[str]:
+    """Every entry of the ownership map that names a crate or a path the tree lacks."""
+    with open(os.path.join(repo_root, "Cargo.toml"), "rb") as fh:
+        listed = set(workspace_members(Path(repo_root), tomllib.load(fh)["workspace"]))
+    members = {name for folder, name in enumerate_crates(repo_root).items() if folder in listed}
+    return cs.validate_map(cs.load_ownership_map(map_file), members,
+                           known_generated_roots=fetched_roots(repo_root), repo_root=repo_root)
+
+
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Out-of-crate-input audit (design §4.2).")
     p.add_argument("--repo-root", help="repo root (default: git toplevel)")
     p.add_argument("--map", dest="map_file", help="ownership map (default ci/path-ownership.toml)")
+    p.add_argument("--map-only", action="store_true",
+                   help="only check that the crates and paths the map names exist (no cargo)")
     p.add_argument("--metadata-file", help="cargo metadata JSON snapshot (default: run cargo)")
     return p.parse_args(argv)
 
@@ -578,6 +592,12 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     repo_root = args.repo_root or cs._resolve_repo_root(None) or os.getcwd()
     map_file = args.map_file or os.path.join(repo_root, "ci", "path-ownership.toml")
+    if args.map_only:
+        problems = map_problems(repo_root, map_file)
+        print(f"ownership map: {len(problems)} problem(s)")
+        for problem in problems:
+            print(f"  - {problem}")
+        return 1 if problems else 0
     try:
         meta = cs.load_metadata(args.metadata_file, repo_root)
     except Exception as exc:  # noqa: BLE001 - report cleanly, do not traceback
@@ -592,6 +612,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  ack  {c} -> {r}")
     for f in result.findings:
         print(f"  FAIL {f}")
+    if not result.covered:
+        print("  FAIL no read of a file outside its crate was found: the scan is blind")
+        return 1
     return 0 if result.ok else 1
 
 

@@ -63,6 +63,7 @@ import {
 import { loadReasoner, modeToProfile, type WasmReasoner } from "@/lib/reason-wasm";
 import { classifyQuery, graphOutcome, type GraphOutcome } from "@/lib/query-form";
 import { sameN3Rules } from "@/lib/n3-rules";
+import { FORM_DRAFT_GRAPH_PREFIX, isFormDraftGraph } from "@/lib/form-draft";
 // [FABLE-5] sq-ixc3.20 — canonical triple identity for the inferred-fact affordance (the
 // entailed fact cache the results views consult) + the shared N-Triples term writer (moved out
 // of this file so the click-to-explain path and the snapshot writer share ONE writer).
@@ -214,10 +215,21 @@ export interface RunOptions {
    */
   native?: boolean;
   /**
+   * Refuse a SPARQL UPDATE if the store's content epoch is no longer this one: the update was
+   * written for data that has changed since. Checked in the same tick as the update runs.
+   */
+  expectedEpoch?: number;
+  /**
    * Leave the status bar's last-run latency and row count alone. For a tool's own background
    * reads (Overview, Browse), which are not a query the user ran.
    */
   quiet?: boolean;
+}
+
+/** A working copy of form edits kept in the workspace (see form-draft.ts). */
+export interface FormDraftSummary {
+  graph: string;
+  focus: FormResource;
 }
 
 /**
@@ -403,20 +415,11 @@ export interface EngineContextValue {
   /**
    * [GPT-5.6] sq-3eukz — enumerate focus-node candidates from the active live store without
    * routing an internal picker refresh through the user-visible query-run metrics.
+   * One more than {@link FORM_RESOURCE_LIMIT} means there are others that are not listed.
    */
   listFormResources: () => FormResource[];
-  /**
-   * [GPT-5.6] sq-3eukz — invoke the optional sparq-wasm `Store.deriveForm` method against the
-   * live runtime. Returns `null` when that feature-detected method is absent; otherwise returns
-   * the host's snake_case FormDescription JSON (or throws its derivation error).
-   */
-  wasmDeriveForm: (
-    data: string,
-    shapes: string,
-    focus: string,
-    format: string,
-    optionsJson: string,
-  ) => string | null;
+  /** The working copies of form edits stored in the active workspace. */
+  listFormDrafts: () => FormDraftSummary[];
   /**
    * [OPUS-4.8] sq-tp1m (#757) — the active per-workspace INFERENCE regime (query-time entailment).
    * `"off"` runs plain SPARQL; `"rdfs"` / `"owl-rl"` forward-chain the deductive closure (via the
@@ -535,6 +538,15 @@ const EngineContext = React.createContext<EngineContextValue | null>(null);
 const ALL_QUADS_QUERY =
   "SELECT ?s ?p ?o ?g WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }";
 
+// Working copies of form edits are bookkeeping, not data: the reasoner and the focus picker,
+// which both fold named graphs into one view, leave them out.
+const NOT_A_FORM_DRAFT = `FILTER(!STRSTARTS(STR(?g), "${FORM_DRAFT_GRAPH_PREFIX}"))`;
+const DATA_QUADS_QUERY =
+  `SELECT ?s ?p ?o ?g WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } ${NOT_A_FORM_DRAFT} } }`;
+const FORM_DRAFTS_QUERY =
+  "SELECT ?g ?focus WHERE { GRAPH ?g { ?g a <urn:sparq:working-copy#WorkingCopy> ; " +
+  "<urn:sparq:working-copy#focus> ?focus } } ORDER BY ?g";
+
 // [FABLE-5] sq-ixc3.20 — `termToNT` (the canonical N-Triples/N-Quads TERM writer for
 // SPARQL-JSON terms; full datatype IRI + escaped lexical form, unlike the display-only
 // `formatTerm`) now lives in @/lib/inferred-facts, shared with the click-to-explain path.
@@ -544,8 +556,8 @@ const ALL_QUADS_QUERY =
  * one line per quad. Used as the LEFT side of the "add to current" merge. An empty store yields
  * `""`.
  */
-function storeToNQuads(store: WasmStore): string {
-  const json = store.query(ALL_QUADS_QUERY);
+function storeToNQuads(store: WasmStore, query = ALL_QUADS_QUERY): string {
+  const json = store.query(query);
   const parsed = JSON.parse(json) as SparqlResults;
   const lines: string[] = [];
   for (const b of parsed.results?.bindings ?? []) {
@@ -574,12 +586,13 @@ function fnv1aHash(s: string): number {
 // s/p/o. Used as the base data input for N3 rule reasoning (N3 does not accept N-Quads; named
 // graphs are folded exactly as the RDFS/OWL-RL reasoner folds them).
 const ALL_TRIPLES_QUERY =
-  "SELECT DISTINCT ?s ?p ?o WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }";
+  `SELECT DISTINCT ?s ?p ?o WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } ${NOT_A_FORM_DRAFT} } }`;
 
 // [GPT-5.6] sq-3eukz — subjects in either the default or a named graph are the live workspace's
 // focus-resource candidates. Literal objects are intentionally not candidates for SHACL focus.
+export const FORM_RESOURCE_LIMIT = 200;
 const FORM_RESOURCES_QUERY =
-  "SELECT DISTINCT ?resource WHERE { { ?resource ?p ?o } UNION { GRAPH ?g { ?resource ?p ?o } } } ORDER BY ?resource LIMIT 200";
+  `SELECT DISTINCT ?resource WHERE { { ?resource ?p ?o } UNION { GRAPH ?g { ?resource ?p ?o } ${NOT_A_FORM_DRAFT} } } ORDER BY ?resource LIMIT ${FORM_RESOURCE_LIMIT + 1}`;
 
 /**
  * [sq-glo5r] Serialise the whole dataset as N-TRIPLES, folding named graphs into the default
@@ -598,6 +611,12 @@ function storeToNTriples(store: WasmStore): string {
     lines.push(`${termToNT(s)} ${termToNT(p)} ${termToNT(o)} .`);
   }
   return lines.join("\n");
+}
+
+function formResource(term: SparqlBinding[string] | undefined): FormResource | null {
+  if (term?.type === "uri") return { kind: "iri", value: term.value };
+  if (term?.type === "bnode") return { kind: "bnode", value: term.value };
+  return null;
 }
 
 /** Summarise the live store into per-graph counts via a single grouped query. */
@@ -988,7 +1007,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       const promise = (async () => {
         const reasoner = await loadReasoner();
         // The whole-dataset N-Quads snapshot; the reasoner folds named graphs into the default graph.
-        const snapshot = storeToNQuads(base);
+        const snapshot = storeToNQuads(base, DATA_QUADS_QUERY);
         const closure = reasoner.materialize(snapshot, "nquads", modeToProfile(mode));
         const reasoned = Store.load(closure, "ntriples");
         // [FABLE-5] sq-ixc3.20 — entailed = closure − base at CANONICAL key level (the two
@@ -1131,7 +1150,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       }
       const why = (reasoner as Partial<WasmReasoner>).why;
       if (typeof why !== "function") throw missing("why()");
-      return why(storeToNQuads(base), "nquads", modeToProfile(mode), s, p, o);
+      return why(storeToNQuads(base, DATA_QUADS_QUERY), "nquads", modeToProfile(mode), s, p, o);
     },
     [inferenceMode],
   );
@@ -1429,6 +1448,9 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
         } else if (form === "construct" || form === "describe") {
           outcome = graphOutcome(target.queryQuads(query));
         } else if (form === "update") {
+          if (opts.expectedEpoch !== undefined && opts.expectedEpoch !== storeEpochRef.current) {
+            throw new Error("Not run: the store changed after this update was prepared.");
+          }
           store.updateInPlace(query);
           // [OPUS-4.8] sq-tp1m — the asserted store changed: bump the epoch so an active regime
           // rebuilds its closure over the post-update data.
@@ -1554,43 +1576,19 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
     const store = storeRef.current;
     if (!store) return [];
     const parsed = JSON.parse(store.query(FORM_RESOURCES_QUERY)) as SparqlResults;
-    const resources: FormResource[] = [];
-    for (const binding of parsed.results?.bindings ?? []) {
-      const term = binding["resource"];
-      if (term?.type === "uri") resources.push({ kind: "iri", value: term.value });
-      if (term?.type === "bnode") resources.push({ kind: "bnode", value: term.value });
-    }
-    return resources;
+    return (parsed.results?.bindings ?? []).flatMap((row) => formResource(row["resource"]) ?? []);
   }, []);
 
-  // [GPT-5.6] sq-3eukz — structural feature detection keeps the GUI independently buildable
-  // until the opt-in wasm forms binding lands. Preserve the receiver when invoking wasm-bindgen.
-  const wasmDeriveForm = React.useCallback(
-    (
-      data: string,
-      shapes: string,
-      focus: string,
-      format: string,
-      optionsJson: string,
-    ): string | null => {
-      const store = storeRef.current;
-      if (!store) return null;
-      const derive = (
-        store as unknown as {
-          deriveForm?: (
-            data: string,
-            shapes: string,
-            focus: string,
-            format: string,
-            optionsJson: string,
-          ) => string;
-        }
-      ).deriveForm;
-      if (typeof derive !== "function") return null;
-      return derive.call(store, data, shapes, focus, format, optionsJson);
-    },
-    [],
-  );
+  const listFormDrafts = React.useCallback((): FormDraftSummary[] => {
+    const store = storeRef.current;
+    if (!store) return [];
+    const parsed = JSON.parse(store.query(FORM_DRAFTS_QUERY)) as SparqlResults;
+    return (parsed.results?.bindings ?? []).flatMap((row) => {
+      const graph = formResource(row["g"])?.value;
+      const focus = formResource(row["focus"]);
+      return graph && isFormDraftGraph(graph) && focus ? [{ graph, focus }] : [];
+    });
+  }, []);
 
   // [OPUS-4.8] sq-ixc3.13 — whether the native loader IPC is reachable (inside the Tauri shell).
   // The runtime is fixed for the session; use a server snapshot without desktop capabilities
@@ -1623,7 +1621,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       trackIngest,
       nativeLoaderAvailable,
       listFormResources,
-      wasmDeriveForm,
+      listFormDrafts,
       snapshotStore,
       storeEpoch,
       dataKey,
@@ -1655,7 +1653,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       trackIngest,
       nativeLoaderAvailable,
       listFormResources,
-      wasmDeriveForm,
+      listFormDrafts,
       snapshotStore,
       storeEpoch,
       dataKey,

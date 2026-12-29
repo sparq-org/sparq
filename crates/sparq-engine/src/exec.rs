@@ -83,7 +83,7 @@ fn filter_reordering_allowed() -> bool {
     if crate::zk::enabled() {
         return false;
     }
-    !budget::evaluation_capacity_active()
+    !budget::evaluation_capacity_active() && !budget::canonical_answers()
 }
 
 #[path = "numeric_capacity.rs"]
@@ -683,6 +683,7 @@ mod order_keys_tests;
 
 mod modifiers;
 use self::modifiers::*;
+pub(crate) use self::modifiers::cmp_exact_lex_f64;
 /// sq-7d3dj.30.12 — DIFFERENTIAL property test for the precomputed sort-collation
 /// keys. The `SortCell::Val` arm of `cmp_sort_cells` now hoists the SPARQL total-order class
 /// / literal-kind dispatch to cell-CONSTRUCTION time (`val_ranks`) and only falls back to the
