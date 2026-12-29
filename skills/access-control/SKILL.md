@@ -709,9 +709,14 @@ is promised as semver-stable is the maintainer's decision and is recorded in
    ACP, ask for Control on `R` before reading or writing its control document.
 4. **Nothing is granted before `materialize_wac` / `materialize_acp` succeeds.** `accessible`
    is empty, `query_as` returns no rows, and `decide` denies with `AclStatus::Unloaded`.
-5. **`query_as`, `accessible` and `decide` agree.** For every stored graph, `query_as` sees it
-   exactly when `accessible` lists it and `decide` allows it, in every mode.
-6. **A resource that is not stored is denied.** Ask `decide_create` on the container before
+5. **Edits go through the store.** `put_acl`, `delete_acl` and the update entry points keep
+   the answers current. After an edit through `graph_unchecked_mut` the previous answers stand
+   until the next `materialize_*` or `rematerialize_after_edit` call.
+6. **`query_as`, `accessible` and `decide` agree.** For every stored graph, `query_as` sees it
+   exactly when `accessible` lists it and `decide` allows it, in every mode. One exception:
+   when no container of a resource has an ACL, `decide` denies the resource's own ACL document
+   with `AclStatus::NoAcl`, also to a session with Control on the resource.
+7. **A resource that is not stored is denied.** Ask `decide_create` on the container before
    creating one. To delete, ask `decide_removal` on the resource and also `decide` for Write
    on its container. Write does not imply Append in these calls: where WAC accepts either,
    ask for both and allow if one is granted.

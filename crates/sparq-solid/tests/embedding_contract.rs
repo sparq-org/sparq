@@ -213,7 +213,7 @@ fn an_unmaterialized_store_grants_nothing() {
     assert!(!d.allow && d.status == AclStatus::Unloaded);
 }
 
-/// Clause 5: `query_as`, `accessible` and `decide` give one answer for every stored graph.
+/// Clause 6: `query_as`, `accessible` and `decide` give one answer for every stored graph.
 #[test]
 fn the_entry_points_agree() {
     let mut store = pod();
@@ -245,7 +245,40 @@ fn the_entry_points_agree() {
     assert!(granted > 5);
 }
 
-/// Clause 6: a resource that is not stored is refused, also where its container would give
+/// Clause 6, the exception: without an ACL on any container, `decide` denies a resource's own
+/// ACL document, which the other two show to a session with Control.
+#[test]
+fn an_acl_document_without_a_container_acl_is_denied_by_decide() {
+    let (r, doc) = ("https://pod.ex/r", "https://pod.ex/r.acl");
+    let nq = says(r, r, "r") + &grant(doc, "a", "accessTo", r, ALICE, &["Read", "Control"]);
+    let mut store = PodStore::new(Graph::load_dataset(&nq, "nquads").expect("loads"));
+    store.materialize_wac().unwrap();
+    assert!(store.decide(&ALICE, r, Mode::Read).allow);
+    assert_eq!(names(&store, &ALICE, Mode::Read), [r, doc]);
+    let d = store.decide(&ALICE, doc, Mode::Read);
+    assert!(!d.allow && d.status == AclStatus::NoAcl);
+}
+
+/// Clause 5: a direct edit changes the answers at the next rebuild, a store entry point at once.
+#[test]
+fn an_edit_past_the_store_waits_for_the_rebuild() {
+    let own = "https://pod.ex/shared/own";
+    let reads = |store: &PodStore| store.decide(&BOB, own, Mode::Read).allow;
+    let mut store = pod();
+    store.materialize_wac().unwrap();
+    let drop_acl = format!("DROP GRAPH <{own}.acl>");
+    sparq_engine::update_in_place(store.graph_unchecked_mut(), &drop_acl).unwrap();
+    assert!(!reads(&store));
+    store.materialize_wac().unwrap();
+    assert!(reads(&store));
+
+    let mut store = pod();
+    store.materialize_wac().unwrap();
+    store.delete_acl(&format!("{own}.acl")).unwrap();
+    assert!(reads(&store));
+}
+
+/// Clause 7: a resource that is not stored is refused, also where its container would give
 /// the mode. A creation is asked of the container, and Append and Write are asked apart.
 /// `decide_removal` answers for the resource alone.
 #[test]

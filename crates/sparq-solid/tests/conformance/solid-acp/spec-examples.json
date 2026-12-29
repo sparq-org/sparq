@@ -11,6 +11,16 @@
     ]
   },
   {
+    "id": "3.1.1 Example Context",
+    "says": "a context on its own, with no Access Control Resource",
+    "inapplicable": "no request to decide"
+  },
+  {
+    "id": "3.2.1 Example Context extension",
+    "says": "a context with an attribute of another vocabulary",
+    "inapplicable": "no request to decide"
+  },
+  {
     "id": "4.1.1 Example Access Control Resource",
     "says": "resource X is controlled by both Access Controls B and C; access to members of resource X is controlled by Access Control D; member control is transitive",
     "filledIn": "each control applies one policy for the public agent, with its own mode",

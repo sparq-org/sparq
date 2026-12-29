@@ -3,7 +3,7 @@
 //! ACP leaves the set of modes open (section 5.2), and [`Mode`] is the closed set of four.
 //! The supported behaviour is that any other mode IRI is inert: a policy or authorization
 //! that names one grants and denies nothing through it, and says exactly what it would say
-//! without it about the four. The one exception is a mode in the `acl:` namespace itself: an
+//! without it about the four. The one exception is a mode in the `acl:` or `acp:` namespace: an
 //! `.acr` that names one uses a term the view does not evaluate, so the whole document is
 //! rejected and grants nothing. See `research/solid-vocab-gaps-design.md` section 3.
 
@@ -22,12 +22,14 @@ const KNOWN: [&str; 4] = ["Read", "Write", "Append", "Control"];
 /// A mode the control document itself defines, as a subclass of every known mode.
 const LOCAL: &str = "#Delete";
 /// Modes of other vocabularies, and spellings close to the four.
-const CUSTOM: [&str; 8] = [
+const CUSTOM: [&str; 10] = [
     LOCAL,
     "https://ex.example/Delete",
     "http://www.w3.org/ns/auth/acl#Access",
     "http://www.w3.org/ns/auth/acl#read",
     "http://www.w3.org/ns/auth/acl#ReadWrite",
+    "http://www.w3.org/ns/solid/acp#Delete",
+    "http://www.w3.org/ns/solid/acp#allow",
     "https://www.w3.org/ns/auth/acl#Read",
     "https://sparq.dev/ns/auth#read",
     "https://sparq.dev/ns/auth#denyRead",
@@ -35,7 +37,7 @@ const CUSTOM: [&str; 8] = [
 
 /// Whether an `.acr` that names `mode` is rejected as a whole.
 fn rejects_acr(mode: &str) -> bool {
-    mode.starts_with(ACL)
+    mode.starts_with(ACL) || mode.starts_with(ACP)
 }
 
 /// What each requester may do to the resource and to its control document.

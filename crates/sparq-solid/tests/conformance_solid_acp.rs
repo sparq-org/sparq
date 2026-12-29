@@ -27,8 +27,8 @@ const SEVERAL_CREATORS: &str =
 const INAPPLICABLE: &[(&str, usize)] = &[
     (SEVERAL_CREATORS, 4),
     (
-        "no request to decide: the example illustrates vocabulary, an extension or a grant graph",
-        3,
+        "no request to decide: the example illustrates vocabulary, a context, an extension or a grant graph",
+        5,
     ),
 ];
 

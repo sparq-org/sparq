@@ -1181,7 +1181,8 @@ mod kani_proofs {
     //! `fail_closed_exhaustive_tests` above.
     use super::*;
 
-    /// Complete over `AclStatus`: the constructor of every uncertainty path carries nothing.
+    /// Complete over `AclStatus`: a decision from `WacDecision::deny` carries nothing. A store
+    /// without a view builds its answer itself; the exhaustive test covers that path.
     #[kani::proof]
     fn deny_constructor_never_allows() {
         let status = match kani::any::<u8>() % 4 {
