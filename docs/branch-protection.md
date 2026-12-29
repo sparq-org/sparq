@@ -288,7 +288,8 @@ so none can shadow `ci-fast`.
 oldest job first. So that a new pull request does not wait behind them, each of those jobs
 waits its turn in one of a fixed set of lanes: a job-level concurrency group
 `post-merge-lane-<n>` that all workflows share. A lane holds one runner, and `queue: max`
-keeps the jobs of a lane from cancelling each other. A new run of the same workflow still
+keeps the jobs of a lane from cancelling each other. The Mac jobs have a lane to themselves,
+because they can wait long for a machine. A new run of the same workflow still
 cancels a waiting job where the workflow itself sets `cancel-in-progress`. A job waiting for
 a lane has no verdict yet. `ci-main` does not wait behind the other suites: its `test` job has
 its own runner and its short jobs take turns in groups of their own, `ci-main-short-<n>`. A few

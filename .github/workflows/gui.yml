@@ -260,8 +260,8 @@ jobs:
       # requests at all, so the former PR-only x64-Linux subset is gone with the trigger.
       matrix:
         include:
-          - { os: macos-15, label: arm64-darwin, lane: post-merge-lane-5 }
-          - { os: macos-15-intel, label: x64-darwin, lane: post-merge-lane-6 }
+          - { os: macos-15, label: arm64-darwin, lane: post-merge-lane-mac }
+          - { os: macos-15-intel, label: x64-darwin, lane: post-merge-lane-mac }
           - { os: ubuntu-latest, label: x64-linux, lane: post-merge-lane-3 }
           - { os: ubuntu-24.04-arm, label: arm64-linux, lane: post-merge-lane-7 }
           - { os: windows-latest, label: win-x64, lane: post-merge-lane-8 }
