@@ -127,12 +127,29 @@ mkdir -p "$(dirname "$OUT")"
 # ---- crate tiers ------------------------------------------------------------
 # FAST/MEDIUM crates measured EVERY commit. (Timings in the floor file header.)
 PER_COMMIT_CRATES=(
-  sparq-core sparq-engine sparq-cli sparq-server sparq-serve
-  sparq-reason sparq-shacl sparq-geo sparq-text sparq-hdt sparq-rsp
-  sparq-introspect sparq-sim sparq-solid sparq-nlq sparq-mpc
-  sparq-parse sparq-gpu sparq-wasm sparq-zk sparq-zk-compose
-  sparq-vectors                # measured with the two 50k tests SKIPPED (see below)
+  sparq-cli
   sparq-conformance            # low %, floor 0 (test driver) — kept for presence
+  sparq-core
+  sparq-engine
+  sparq-geo
+  sparq-gpu
+  sparq-hdt
+  sparq-introspect
+  sparq-mpc
+  sparq-nlq
+  sparq-parse
+  sparq-reason
+  sparq-rsp
+  sparq-serve
+  sparq-server
+  sparq-shacl
+  sparq-sim
+  sparq-solid
+  sparq-text
+  sparq-vectors                # measured with the two 50k tests SKIPPED (see below)
+  sparq-wasm
+  sparq-zk
+  sparq-zk-compose
   # sq-bif.1: the three OPT-IN native crates that were untracked by BOTH
   # coverage gates. Their whole surface is feature-gated (fedclient/fedplan empty by
   # default; prov has a `reason` extra), so they MUST be measured WITH those features
@@ -142,7 +159,9 @@ PER_COMMIT_CRATES=(
   # `wasm-pack test --node` runner reaches, so a NATIVE llvm-cov number is a
   # misleadingly-low artifact (measured 55-79% native; same class as sparq-cli's
   # subprocess artifact) — they are floor-0 + presence-gated in the JSONs instead.
-  sparq-fedclient sparq-fedplan sparq-prov
+  sparq-fedclient
+  sparq-fedplan
+  sparq-prov
   # sq-lsp7k.1.1: sparq-forms — opt-in headless SHACL-to-form derivation.
   # No cargo features (whole surface default-compiled), so no measure() case arm.
   sparq-forms
@@ -164,7 +183,8 @@ PER_COMMIT_CRATES=(
   # reflects its tests/rdf_canon_suite.rs driving the full 86-entry W3C RDFC-1.0 manifest plus
   # the focused bnode-isomorphism / oxrdf-bridge unit cases; sparq-algos' reflects the inline
   # PageRank/centrality/community oracles plus the tests/topology_oracles.rs integration suite.
-  sparq-algos sparq-canon
+  sparq-algos
+  sparq-canon
   # sq-qcnn.23 (epic sq-qcnn): the two CORE OWL 2 reasoners that were
   # untracked by BOTH coverage gates.  Their whole gate-exercising surface is behind
   # DEFAULT-OFF features, so a default-feature `cargo llvm-cov -p <crate>` would build
@@ -185,7 +205,8 @@ PER_COMMIT_CRATES=(
   # by default, so their tests are otherwise run ONLY by the feature-matrix leg; wiring
   # them here brings both cores under the line-coverage ratchet ("no crate silently
   # dropped", matching sparq-substrate/sparq-canon above).
-  sparq-reason-el sparq-reason-ql
+  sparq-reason-el
+  sparq-reason-ql
   # sq-qcnn.3 (epic sq-qcnn, umbrella sq-qonbz): the shared zero-overhead
   # evaluation SUBSTRATE — the correctness core (the id-tuple Row/Key/Posting vocabulary,
   # the XSD numeric value tower, the four id-tuple join kernels, and the SPARQL term total
@@ -213,14 +234,51 @@ PER_COMMIT_CRATES=(
   # #6121: the crates the floor file had drifted behind. A crate missing from
   # bench/coverage-floor.json now fails `coverage-gate.py --check-tracked`. Those whose surface
   # is feature-gated have a case arm in measure().
-  sparq-acbench sparq-arrow sparq-conformance-floors sparq-control-name sparq-crdt sparq-difftest sparq-dl-wasm
-  sparq-e2ee-ng sparq-e2ee-ng-broker sparq-e2ee-sync sparq-fedplan-mpc sparq-fedplan-wasm sparq-forms-wasm sparq-http3 sparq-jsonld-registry sparq-kb
-  sparq-lws-authn sparq-lws-authn-openid sparq-lws-authn-saml sparq-lws-authn-ssi
-  sparq-lws-blob-fs sparq-lws-blob-key sparq-lws-blob-object sparq-lws-core sparq-lws-crypt
-  sparq-lws-wasm sparq-lws-ysync sparq-mcp sparq-merkle-suite sparq-metamorph
-  sparq-query-protocol sparq-reason-diff sparq-reason-dl sparq-secprop-vocab sparq-shaclc
-  sparq-terse sparq-trust sparq-vc sparq-wac-oracle sparq-wrapper sparq-zk-acir sparq-zk-query
-  sparq-zk-query-wasm sparq-zk-result-wasm sparq-zkrdf
+  sparq-acbench
+  sparq-arrow
+  sparq-conformance-floors
+  sparq-control-name
+  sparq-crdt
+  sparq-difftest
+  sparq-dl-wasm
+  sparq-e2ee-ng
+  sparq-e2ee-ng-broker
+  sparq-e2ee-sync
+  sparq-fedplan-mpc
+  sparq-fedplan-wasm
+  sparq-forms-wasm
+  sparq-http3
+  sparq-jsonld-registry
+  sparq-kb
+  sparq-lws-authn
+  sparq-lws-authn-openid
+  sparq-lws-authn-saml
+  sparq-lws-authn-ssi
+  sparq-lws-blob-fs
+  sparq-lws-blob-key
+  sparq-lws-blob-object
+  sparq-lws-core
+  sparq-lws-crypt
+  sparq-lws-wasm
+  sparq-lws-ysync
+  sparq-mcp
+  sparq-merkle-suite
+  sparq-metamorph
+  sparq-query-protocol
+  sparq-reason-diff
+  sparq-reason-dl
+  sparq-secprop-vocab
+  sparq-shaclc
+  sparq-terse
+  sparq-trust
+  sparq-vc
+  sparq-wac-oracle
+  sparq-wrapper
+  sparq-zk-acir
+  sparq-zk-query
+  sparq-zk-query-wasm
+  sparq-zk-result-wasm
+  sparq-zkrdf
 )
 # Crates whose HEAVY tests are only run in the nightly tier.
 NIGHTLY_ONLY_NOTE="sparq-vectors heavy 50k recall/diskann tests run only in nightly tier"
@@ -255,7 +313,9 @@ NIGHTLY_ONLY_NOTE="sparq-vectors heavy 50k recall/diskann tests run only in nigh
 # The DEDICATED_PIPELINE_CRATES set below records exactly that: crates that are in
 # PER_COMMIT_CRATES and gated, but gated OUTSIDE SHARD_GROUPS. The invariant becomes:
 #     union(SHARD_GROUPS) ∪ DEDICATED_PIPELINE_CRATES  ==  PER_COMMIT_CRATES   (disjoint).
-DEDICATED_PIPELINE_CRATES=(sparq-engine)
+DEDICATED_PIPELINE_CRATES=(
+  sparq-engine
+)
 
 # INVARIANT (guarded by `coverage.sh --check-shards`, a fast no-compile CI step): the union
 # of SHARD_GROUPS PLUS DEDICATED_PIPELINE_CRATES equals PER_COMMIT_CRATES exactly and is
@@ -265,20 +325,101 @@ DEDICATED_PIPELINE_CRATES=(sparq-engine)
 # also fails loudly.
 SHARD_GROUPS=(
   # sparq-engine is absent: it has the dedicated split pipeline (sq-piapk). The ci.yml
-  # matrices hold one leg per entry (scripts/tests/test_coverage_shards.py). The second line
-  # of each entry is the #6121 crates, placed with the shard that builds most of their deps.
+  # matrices hold one leg per entry (scripts/tests/test_coverage_shards.py). The #6121 crates
+  # are placed with the shard that builds most of their deps.
   # shard 1
-  "sparq-core sparq-mpc sparq-fedclient sparq-geo sparq-cli sparq-conformance sparq-text sparq-policy sparq-nlq sparq-sim sparq-jsonld \
-   sparq-zkrdf sparq-reason-dl sparq-dl-wasm sparq-arrow sparq-metamorph sparq-difftest sparq-reason-diff sparq-wrapper sparq-acbench sparq-fedplan-mpc sparq-secprop-vocab sparq-jsonld-registry sparq-conformance-floors"
+  "
+    sparq-acbench
+    sparq-arrow
+    sparq-cli
+    sparq-conformance
+    sparq-conformance-floors
+    sparq-core
+    sparq-difftest
+    sparq-dl-wasm
+    sparq-fedclient
+    sparq-fedplan-mpc
+    sparq-geo
+    sparq-jsonld
+    sparq-jsonld-registry
+    sparq-metamorph
+    sparq-mpc
+    sparq-nlq
+    sparq-policy
+    sparq-reason-diff
+    sparq-reason-dl
+    sparq-secprop-vocab
+    sparq-sim
+    sparq-text
+    sparq-wrapper
+    sparq-zkrdf
+  "
   # shard 2
-  "sparq-vectors sparq-zk-compose sparq-gpu sparq-serve sparq-reason sparq-reason-el sparq-reason-ql sparq-hdt sparq-shacl sparq-fedplan sparq-fedplan-wasm sparq-zk sparq-substrate sparq-introspect \
-   sparq-zk-acir sparq-zk-query sparq-zk-query-wasm sparq-zk-result-wasm sparq-merkle-suite sparq-terse"
+  "
+    sparq-fedplan
+    sparq-fedplan-wasm
+    sparq-gpu
+    sparq-hdt
+    sparq-introspect
+    sparq-merkle-suite
+    sparq-reason
+    sparq-reason-el
+    sparq-reason-ql
+    sparq-serve
+    sparq-shacl
+    sparq-substrate
+    sparq-terse
+    sparq-vectors
+    sparq-zk
+    sparq-zk-acir
+    sparq-zk-compose
+    sparq-zk-query
+    sparq-zk-query-wasm
+    sparq-zk-result-wasm
+  "
   # shard 3
-  "sparq-solid sparq-server sparq-wasm sparq-canon sparq-rsp sparq-prov sparq-parse sparq-algos sparq-engine-serialize sparq-engine-service sparq-forms sparq-forms-wasm \
-   sparq-lws-authn sparq-lws-authn-openid sparq-lws-authn-saml sparq-lws-authn-ssi sparq-lws-blob-fs sparq-lws-blob-key sparq-lws-blob-object sparq-lws-crypt sparq-lws-wasm sparq-lws-ysync sparq-http3 sparq-trust sparq-vc sparq-wac-oracle sparq-control-name sparq-mcp sparq-kb sparq-shaclc sparq-crdt sparq-e2ee-ng sparq-e2ee-ng-broker sparq-e2ee-sync sparq-query-protocol"
+  "
+    sparq-algos
+    sparq-canon
+    sparq-control-name
+    sparq-crdt
+    sparq-e2ee-ng
+    sparq-e2ee-ng-broker
+    sparq-e2ee-sync
+    sparq-engine-serialize
+    sparq-engine-service
+    sparq-forms
+    sparq-forms-wasm
+    sparq-http3
+    sparq-kb
+    sparq-lws-authn
+    sparq-lws-authn-openid
+    sparq-lws-authn-saml
+    sparq-lws-authn-ssi
+    sparq-lws-blob-fs
+    sparq-lws-blob-key
+    sparq-lws-blob-object
+    sparq-lws-crypt
+    sparq-lws-wasm
+    sparq-lws-ysync
+    sparq-mcp
+    sparq-parse
+    sparq-prov
+    sparq-query-protocol
+    sparq-rsp
+    sparq-server
+    sparq-shaclc
+    sparq-solid
+    sparq-trust
+    sparq-vc
+    sparq-wac-oracle
+    sparq-wasm
+  "
   # shard 4 (#5139): the LWS server crate is as large as a shard by itself. In the nightly
   # tier this shard also measures sparq-engine (see the COVERAGE_SHARD arm below).
-  "sparq-lws-core"
+  "
+    sparq-lws-core
+  "
 )
 SHARD_TOTAL=${#SHARD_GROUPS[@]}
 
@@ -390,7 +531,9 @@ elif [ -n "${COVERAGE_SHARD:-}" ]; then
   if [ "$COVERAGE_SHARD" -lt 1 ] || [ "$COVERAGE_SHARD" -gt "$SHARD_TOTAL" ]; then
     echo "ERROR: COVERAGE_SHARD=$COVERAGE_SHARD out of range 1..$SHARD_TOTAL" >&2; exit 2
   fi
-  read -r -a CRATES <<<"${SHARD_GROUPS[$((COVERAGE_SHARD - 1))]}"
+  # read consumes one line, so fold the selected shard's newlines into spaces.
+  shard="${SHARD_GROUPS[$((COVERAGE_SHARD - 1))]}"
+  read -r -a CRATES <<<"${shard//$'\n'/ }"
   # The dedicated pipelines exist only in the per-commit tier, so in the sharded nightly the
   # last shard measures their crates. The shards then partition PER_COMMIT_CRATES exactly.
   if [ "$TIER" != "per-commit" ] && [ "$COVERAGE_SHARD" -eq "$SHARD_TOTAL" ]; then

@@ -167,10 +167,8 @@ SOLID_RUN=bench/solid/run.sh
 # N and asserts the DETERMINISTIC counts (synthetic triples / grounded-prompt chars / ask rows /
 # repair rounds — a pure function of N + the synthetic schema) vs bench/nlq/expected.tsv (exit 1
 # on drift), then prints the `<metric>\t<value>\t<unit>` contract. These light up the dashboard's
-# GenAI family row (familyOf: `nlq_*` -> genai). HONESTY: offline deterministic core only; the
-# sibling GenAI suites (sim-olympics-eval / introspect-olympics) need the gitignored 1.78M-triple
-# olympics.nt dataset (NOT in CI) and the GPU suite needs a GPU backend (NOT on gh runners) — both
-# are EC2/dataset-gathered, NOT wired here. Registry: bench/benchmarks.toml (nlq-offline-bench).
+# GenAI family row. The separate retrieval example measures allocation counts
+# without the Olympics dataset used by the larger similarity and introspection suites.
 NLQ_RUN=bench/nlq/run.sh
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 RES="$TMP/res.tsv"; : > "$RES"
@@ -322,6 +320,10 @@ cargo build --locked --release -q -p sparq-cli -p sparq-bench
 cargo run --locked --release -q --manifest-path bench/alloc-track/Cargo.toml \
   --bin alloc_track -- --operators-only --scale 2000 --iters 3 | \
   python3 scripts/lib/bench_allocations.py "$DET_ONLY" >> "$RES"
+# These fixed workloads run in both modes, independent of optional datasets.
+RAYON_NUM_THREADS=1 SPARQ_STORE_PROFILE=raw cargo run --locked --release -q \
+  --manifest-path bench/alloc-track/Cargo.toml --example retrieval | \
+  python3 scripts/lib/bench_series.py retrieval >> "$RES"
 measure_resources
 
 if [ "$DET_ONLY" = "1" ]; then
@@ -686,7 +688,7 @@ fi
 # <validate_us>` stdout into the ADVISORY `shacl_<workload>_validate_us` (trend-only, NOT in
 # scripts/perf-gate.py). run.sh failing (a SHACL correctness regression) fails the whole ci-bench
 # run, exactly like LUBM. Skipped gracefully when javac/rapper are absent (PRs install no toolchain).
-SHACL_BIN=target/release/examples/bench_shacl
+SHACL_BIN="$TARGET_DIR/release/examples/bench_shacl"
 if command -v javac >/dev/null 2>&1 && command -v rapper >/dev/null 2>&1 && [ -x "$SHACL_RUN" ]; then
   # Always (re)build: rust-cache restores target/, so a file-exists check can run a STALE
   # bench_shacl. Let cargo's own staleness detection decide (a no-op rebuild is cheap), and do
@@ -722,7 +724,7 @@ fi
 # `geo_compliance_deficit` (= GEO_COMPLIANCE_MAX - passed; mode:auto in bench/perf-baseline.json,
 # so geo compliance can only TIGHTEN). run.sh failing (a geo correctness regression) fails the
 # whole ci-bench run, exactly like LUBM/SHACL. Skipped gracefully when cargo is absent.
-GEO_BIN=target/release/examples/bench_geo
+GEO_BIN="$TARGET_DIR/release/examples/bench_geo"
 GEO_COMPLIANCE_MAX=25
 # PR-tier skip: run only on main (or locally, where GITHUB_REF is unset) — mirrors the
 # main-only-toolchain skip the LUBM/SHACL hooks get for free (javac/rapper are installed only on
@@ -778,7 +780,7 @@ fi
 # `<workload>\t<count>\t<us>` stdout: the `bytes_per_doc` row feeds the DETERMINISTIC
 # fts_bytes_per_doc ratchet (mode:auto, scripts/perf-gate.py), and the query rows feed ADVISORY
 # timings (text_<workload>_us, trend-only, NOT in perf-gate).
-FTS_BIN=target/release/examples/bench_text
+FTS_BIN="$TARGET_DIR/release/examples/bench_text"
 # PR-tier skip: run only on main (or locally, where GITHUB_REF is unset) — mirrors the
 # main-only-toolchain skip the LUBM/SHACL hooks get for free, keeping the FTS example build off PRs.
 FTS_REF="${GITHUB_REF:-}"
@@ -822,7 +824,7 @@ fi
 # index BUILD + corpus off per-PR CI), we PIN this hook to the MAIN tier: it runs on push-to-main
 # (GITHUB_REF=refs/heads/main) and on a LOCAL run (GITHUB_REF unset, so devs/bench/vector/run.sh
 # still work), but is SKIPPED on the PR tier — copying the FTS GITHUB_REF guard verbatim.
-VECTOR_BIN=target/release/examples/bench_vectors
+VECTOR_BIN="$TARGET_DIR/release/examples/bench_vectors"
 VECTOR_REF="${GITHUB_REF:-}"
 if [ -n "$VECTOR_REF" ] && [ "$VECTOR_REF" != "refs/heads/main" ]; then
   echo "note: vector skipped (PR tier — ANN example build/run is main-only, like the javac/rapper suites)" >&2
@@ -879,7 +881,7 @@ fi
 # `*_rows` are DETERMINISTIC per-window counts (emitted for the dashboard's RSP-QL card; correctness
 # is the run.sh internal gate, so these are trend rows not perf-gate ratchets), and the single
 # `rsp_persistentdict_triples_per_s` is ADVISORY throughput (trend-only, NOT in scripts/perf-gate.py).
-RSP_BIN=target/release/examples/rsp_oracle
+RSP_BIN="$TARGET_DIR/release/examples/rsp_oracle"
 RSP_REF="${GITHUB_REF:-}"
 if [ -n "$RSP_REF" ] && [ "$RSP_REF" != "refs/heads/main" ]; then
   echo "note: rsp skipped (PR tier — RSP-QL example build/run is main-only, like the javac/rapper suites)" >&2
@@ -893,7 +895,7 @@ elif command -v cargo >/dev/null 2>&1 && [ -x "$RSP_RUN" ]; then
     echo "ERROR: rsp_oracle / replay_runner examples failed to build" >&2
     exit 1
   fi
-  if RSP_BIN="$RSP_BIN" bash "$RSP_RUN" > "$TMP/rsp.tsv" 2>"$TMP/rsp.err"; then
+  if RSP_BIN="$RSP_BIN" RSP_REPLAY_BIN="$TARGET_DIR/release/examples/replay_runner" bash "$RSP_RUN" > "$TMP/rsp.tsv" 2>"$TMP/rsp.err"; then
     while IFS=$'\t' read -r metric value unit; do
       [ -n "${metric:-}" ] && [ -n "${value:-}" ] || continue
       # DETERMINISTIC per-window counts + the advisory throughput: forward the metric verbatim
@@ -921,7 +923,7 @@ fi
 # is the run.sh internal gate, so trend rows not perf-gate ratchets), and hdt_load_s /
 # hdt_vs_ntgz_load_s are ADVISORY (trend-only, NOT in scripts/perf-gate.py). A small HDT_BENCH_N keeps
 # the advisory synthetic-archive build quick; the deterministic gate is on the fixture, not N.
-HDT_BIN=target/release/examples/bench_oracle
+HDT_BIN="$TARGET_DIR/release/examples/bench_oracle"
 HDT_REF="${GITHUB_REF:-}"
 if [ -n "$HDT_REF" ] && [ "$HDT_REF" != "refs/heads/main" ]; then
   echo "note: hdt skipped (PR tier — HDT example build/run is main-only, like the javac/rapper suites)" >&2
@@ -990,20 +992,20 @@ ZK_REF="${GITHUB_REF:-}"
 if [ -n "$ZK_REF" ] && [ "$ZK_REF" != "refs/heads/main" ]; then
   echo "note: zk criterion suites skipped (PR tier — criterion build/run is main-only, like the fts/vector hooks)" >&2
 elif command -v cargo >/dev/null 2>&1 && [ -f "$ZK_HARVEST" ]; then
-  # sparq-zk commitment-pipeline throughput (bench/zk; standalone cargo project).
-  if (cd bench/zk && cargo bench -q -- --warm-up-time 0.5 --measurement-time 1 --sample-size 10) >/dev/null 2>"$TMP/zk.err"; then
+  # Isolate the two outputs even when all Cargo projects share a target directory.
+  if (cd bench/zk && CRITERION_HOME="$TMP/zk" cargo bench -q -- --warm-up-time 0.5 --measurement-time 1 --sample-size 10) >/dev/null 2>"$TMP/zk.err"; then
     while IFS=$'\t' read -r name unit value; do
       [ -n "${name:-}" ] && [ -n "${value:-}" ] && add "$name" "${unit:-us}" "$value"
-    done < <(python3 "$ZK_HARVEST" bench/zk/target/criterion zk)
+    done < <(python3 "$ZK_HARVEST" "$TMP/zk" zk)
   else
     echo "ERROR: zk commit bench failed" >&2; cat "$TMP/zk.err" >&2 || true; exit 1
   fi
   # zk-trace per-operator capture overhead (bench/zk-trace; standalone cargo project,
   # sparq-engine built WITH the non-default `zk` feature).
-  if (cd bench/zk-trace && cargo bench -q -- --warm-up-time 0.5 --measurement-time 1 --sample-size 10) >/dev/null 2>"$TMP/zkt.err"; then
+  if (cd bench/zk-trace && CRITERION_HOME="$TMP/zk-trace" cargo bench -q -- --warm-up-time 0.5 --measurement-time 1 --sample-size 10) >/dev/null 2>"$TMP/zkt.err"; then
     while IFS=$'\t' read -r name unit value; do
       [ -n "${name:-}" ] && [ -n "${value:-}" ] && add "$name" "${unit:-us}" "$value"
-    done < <(python3 "$ZK_HARVEST" bench/zk-trace/target/criterion zk)
+    done < <(python3 "$ZK_HARVEST" "$TMP/zk-trace" zk)
   else
     echo "ERROR: zk-trace bench failed" >&2; cat "$TMP/zkt.err" >&2 || true; exit 1
   fi
@@ -1019,7 +1021,7 @@ fi
 # regression exactly like RSP/HDT. We harvest its `<metric>\t<value>\tcount` stdout; every row
 # is a DETERMINISTIC structural count emitted for the dashboard's Solid family card (correctness
 # is the run.sh internal gate, so these are trend rows, NOT perf-gate ratchets).
-SOLID_BIN=target/release/examples/bench
+SOLID_BIN="$TARGET_DIR/release/examples/bench"
 SOLID_REF="${GITHUB_REF:-}"
 if [ -n "$SOLID_REF" ] && [ "$SOLID_REF" != "refs/heads/main" ]; then
   echo "note: solid skipped (PR tier — sparq-solid example build/run is main-only, like the rsp/hdt hooks)" >&2
@@ -1050,10 +1052,8 @@ fi
 # to the MAIN/local tier (SKIPPED on the PR tier). run.sh pins N and asserts every DETERMINISTIC
 # count vs expected.tsv internally (exit 1 on drift), failing the whole ci-bench run on a
 # regression. We harvest its `<metric>\t<value>\t<unit>` stdout for the dashboard's GenAI family
-# card (correctness is the run.sh internal gate, so these are trend rows). The sibling GenAI
-# suites (sim/introspect) need the gitignored olympics.nt (NOT in CI) and the GPU suite needs a
-# GPU backend (NOT on gh runners): both are EC2/dataset-gathered and intentionally NOT emitted.
-NLQ_BIN=target/release/examples/bench
+# card. These trend rows complement the always-on offline allocation checks.
+NLQ_BIN="$TARGET_DIR/release/examples/bench"
 NLQ_REF="${GITHUB_REF:-}"
 if [ -n "$NLQ_REF" ] && [ "$NLQ_REF" != "refs/heads/main" ]; then
   echo "note: nlq skipped (PR tier — sparq-nlq example build/run is main-only, like the solid/rsp/hdt hooks)" >&2

@@ -22,9 +22,22 @@ sparq-engine = { path = "../../crates/sparq-engine" }
 # call ThreadPoolBuilder here.
 rayon = "1"
 
+# Keep both targets on the same dependency features so Cargo builds the engine once.
+oxrdf = { version = "0.3", features = ["rdf-12"] }
+sparq-introspect = { path = "../../crates/sparq-introspect" }
+sparq-sim = { path = "../../crates/sparq-sim" }
+sparq-vectors = { path = "../../crates/sparq-vectors" }
+sparq-nlq = { path = "../../crates/sparq-nlq" }
+
 [[bin]]
 name = "alloc_track"
 path = "src/main.rs"
+
+# Run the answer checks without test harness allocations in the measured process.
+[[example]]
+name = "retrieval"
+test = true
+harness = false
 
 [profile.release]
 debug = false

@@ -103,7 +103,9 @@ let turtle   = d.prov_turtle(); // prefix-compacted Turtle for that same graph
 
 A trailing prologue keeps the single operation's label. For example,
 `INSERT DATA { <urn:s> <urn:p> 1 } ; PREFIX x: <urn:x:>` has label `INSERT DATA`.
-Multiple operations share the label `SPARQL UPDATE`.
+The label follows the parsed operations. Comments do not affect it.
+Empty templates keep `DELETE/INSERT WHERE`. Multiple operations and graph
+management (`ADD`, `COPY`, `MOVE`, `CLEAR`, `DROP`, `CREATE`) use `SPARQL UPDATE`.
 
 Emitted shape — for update activity `A`, generated entity `E` (the inserts), inputs `Iᵢ`:
 

@@ -122,8 +122,7 @@ runs the same bundle test as `npm test`. Each default engine in `wasm/` and
 and gzipped. Run `node --test test/wasm-budget.test.mjs` after `npm run build`
 to check just these files.
 
-The default builds optimise the query engine, JSON-LD, SHACL and pattern
-parsing for size.
+The default builds optimise JSON-LD, SHACL and pattern parsing for size.
 `SparqStore.validate` and `Store.loadJsonLdWithContexts` work out of the box.
 For a smaller browser build, `npm run build:wasm:lean` omits these optional
 features. Calling `SparqStore.validate` then throws a clear error.
