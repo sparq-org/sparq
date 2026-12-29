@@ -45,8 +45,10 @@ assert_eq!(outcome.base, DEFAULT_BASE);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-Relative IRIs resolve against the `base` argument. A document `BASE` directive
-overrides that argument for following IRIs. `Outcome` returns the final base and
+Supply an absolute IRI for `base`. The parser checks its characters only.
+A document `BASE` directive overrides it for following IRIs. Resolution removes
+dot segments from reference paths. Characters excluded from `IRIREF` are
+rejected even when escaped. `Outcome` returns the final base and
 prefixes in declaration order, with `rdf`, `rdfs`, `sh`, `xsd`, and `owl` first.
 
 ## Choose a profile
@@ -62,17 +64,26 @@ let (triples, outcome) = parse(source, DEFAULT_BASE, profile)?;
 ```
 
 - `Profile::Strict` / `parse_strict` accepts the W3C Community Group surface
-  plus the RDF 1.2 layer supported by the crate.
+  plus the RDF 1.2 layer supported by the crate. As in the W3C grammar,
+  `uniqueLang`, `lessThan`, `lessThanOrEquals`, `qualified*`, `reifierShape` and
+  `reificationRequired` are property-level only.
 - `Profile::Extended` / `parse_extended` additionally accepts shaclc-js
   extensions such as annotation lists, `% ... %` property escapes, trailing
   Turtle statements, and the `a` keyword.
 - Do not use extended mode as a fallback for input that must be strict; strict
   mode rejects those extensions by construction.
 
+A bare IRI in a property shape is a datatype when RDF 1.2 Concepts lists it as
+one (`xsd:date`, `rdf:JSON`), a class otherwise; write `datatype=ex:Custom` for
+any other datatype. The language is specified in
+`site/specs/shacl-compact-extended.typ`.
+
 `ShaclcError` exposes 1-based `line` and byte-counted `column`, an optional
 stable `code` such as `UNDECLARED_PREFIX`, and a human-readable `message`.
-`MAX_NESTING` is the bracket nesting every parse accepts; deeper input can fail
-with code `MAXDEPTH`.
+An invalid `base` argument gives `INVALID_CODEPOINT` at line and column zero.
+Both profiles accept valid documents with up to 64 brackets open at once
+(`sparq_shaclc::MAX_NESTING`). Count each `{`, `(`, `[` or `<<(` token once.
+Deeper input can fail with code `MAXDEPTH`.
 
 ## Write compact syntax
 
@@ -90,11 +101,16 @@ let compact = write(
 # Ok::<(), sparq_shaclc::ShaclcWriteError>(())
 ```
 
-Writing is all-or-nothing. `ShaclcWriteError::residual` contains exact triples
-that the selected profile cannot express; `missing_ontology` identifies a graph
-without the required ontology subject (an IRI without a fragment). An IRI that
-would not parse back unchanged and nesting beyond `MAX_NESTING` are refused in both
-profiles. Never treat the error as partial output.
+Writing is all-or-nothing. `ShaclcWriteError::residual` contains the triples
+the writer could not write. If `missing_ontology` is true, the whole graph lacks
+the required ontology subject (an IRI without a fragment). Otherwise, the
+message counts even triples too deeply nested to copy. Retry without the
+residual only if a document IRI remains.
+
+Both profiles refuse an IRI that would change on parsing. The writer reserves
+one level for the shape body and may refuse a graph at triple depth 64 or
+greater. Count blank nodes from an IRI to the subject (one per list), then
+add the nested triple terms in the object.
 
 ## Stream generated terms
 

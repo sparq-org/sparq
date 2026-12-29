@@ -41,7 +41,7 @@ impl StringBounds {
 }
 
 // The immutable PSO base owns these summaries. A fork starts empty and
-// overlays bypass them. Rebuilding the base drops its summaries.
+// changes to this predicate bypass them. Rebuilding the base drops its summaries.
 #[derive(Default)]
 pub(super) struct StringBlocks {
     bounds: Mutex<FxHashMap<Id, Arc<[StringBounds]>>>,
@@ -67,7 +67,7 @@ impl Graph {
     /// Before each block, `skip` can reject it using a previous complete scan's
     /// bounds. Blocks without bounds must be read. Once the store's index is
     /// full, scans of new predicates read every block without building bounds.
-    /// Only raw, overlay-free PSO ranges of at least one block are eligible.
+    /// Only raw, unchanged PSO ranges of at least one block are eligible.
     /// Returns false for an ineligible range or a non-string, in which case
     /// discard any partial visitor state.
     /// An error stops the scan. Neither callbacks nor scans hold the map lock.
@@ -79,10 +79,11 @@ impl Graph {
         mut visit: impl FnMut(&mut T, usize, &'g str),
     ) -> Result<bool, E> {
         let store = self.store();
-        if store.has_overlay() || store.is_compressed() {
+        let pattern = [None, Some(predicate), None];
+        if store.is_compressed() || store.has_pending(&pattern) {
             return Ok(false);
         }
-        let Some(scan) = store.scan_perm(&[None, Some(predicate), None], Perm::Pso) else {
+        let Some(scan) = store.scan_perm(&pattern, Perm::Pso) else {
             return Ok(false);
         };
         if scan.rows.len() < BLOCK {
@@ -157,6 +158,36 @@ mod tests {
             triples.extend(predicates.iter().map(|&p| [s, p, o]));
         }
         (Graph::from_parts(dict, triples), predicates)
+    }
+
+    #[test]
+    fn bounds_follow_only_the_scanned_predicate() {
+        let (mut g, [p, q]) = string_graph();
+        if !g.store().has_perm(Perm::Pso) {
+            return;
+        }
+        let first = |pred| {
+            let scan = g.store().scan(&[None, Some(pred), None]);
+            scan.to_spo(&scan.rows[0])
+        };
+        let (t, unrelated) = (first(p), first(q));
+        let read = |g: &Graph| {
+            let mut count = 0;
+            let ok = g
+                .scan_string_objects(p, &mut count, |_, _| Ok::<_, ()>(true), |n, _, _| *n += 1)
+                .unwrap();
+            (ok, count)
+        };
+        g.store.apply_delta(&[], &[unrelated]);
+        assert!(g.store().has_exact_pred_stat(p));
+        assert!(!g.store().has_exact_pred_stat(q));
+        assert_eq!(read(&g), (true, BLOCK * 2 + 1));
+        assert_eq!(read(&g), (true, 0));
+        assert_eq!(read(&g.fork()), (true, BLOCK * 2 + 1));
+        g.store.apply_delta(&[], &[t]);
+        assert_eq!(read(&g), (false, 0));
+        g.store.apply_delta(&[t, [t[0], p, t[0]]], &[]);
+        assert_eq!(read(&g), (false, 0));
     }
 
     #[test]

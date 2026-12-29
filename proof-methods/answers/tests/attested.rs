@@ -102,7 +102,7 @@ fn envelope_binds(method: &dyn ProofMethod) -> (Request, AnswerPresentation, Wal
         verify(method, &req, &bytes, &elsewhere),
         Err(Rejection::Audience)
     );
-    let late = || req.valid_until;
+    let late = || req.valid_until + 1;
     let early = || req.valid_from - 1;
     for clock in [&late as &dyn Fn() -> u64, &early] {
         let outside = Verifier {
@@ -196,7 +196,7 @@ fn nitro_attestation_is_bound_to_the_request_envelope() {
     let (method, module) = nitro();
     assert_eq!(
         method.declaration().iri,
-        "urn:sparq:vcq:method:tee-attestation:v1"
+        "urn:sparq:vcq:method:tee-attestation:v2"
     );
     assert_eq!(method.declaration().verification_key, PCR0.to_vec());
     attestation_binds_the_request_digest(&method, &mut |user_data, nonce| {
@@ -298,11 +298,45 @@ fn tee_evidence_older_than_max_age_is_refused() {
 }
 
 #[test]
+fn relation_adapters_read_the_credential_and_issuer_graphs() {
+    let (nitro, _) = nitro();
+    let space = confidential_space();
+    let methods: [&dyn ProofMethod; 3] = [&nitro, &space, &DisclosedReevaluation];
+    let (wallet, keys) = bank();
+    for method in methods {
+        for (issuer, expected) in [(ISSUER, true), ("https://other.example/", false)] {
+            let query = format!(
+                "PREFIX vcq: <https://w3id.org/sparq/vcq#> ASK {{ GRAPH ?g {{ ?s ?p ?o }} \
+                 GRAPH vcq:verifiedIssuers {{ ?g vcq:verifiedIssuer <{issuer}> }} }}"
+            );
+            let req = request(&query, &keys, &[method]);
+            let p = prove(method, &req, &wallet, &options()).unwrap();
+            let p = verify(method, &req, &p.encode(), &verifier(&Store::default())).unwrap();
+            assert_eq!(
+                p.result,
+                Answer::Ask(expected),
+                "{}",
+                method.declaration().iri
+            );
+        }
+        // Graph names are blank nodes, which the relation keeps out of EXISTS.
+        let query = "ASK { GRAPH ?g { ?s ?p ?o } FILTER NOT EXISTS { ?s <urn:absent> ?z } }";
+        let req = request(query, &keys, &[method]);
+        assert_eq!(
+            prove(method, &req, &wallet, &options()),
+            Err(Rejection::UnsupportedQuery),
+            "{}",
+            method.declaration().iri
+        );
+    }
+}
+
+#[test]
 fn disclosed_reevaluation_is_bound_to_the_request_envelope() {
     let method = DisclosedReevaluation;
     assert_eq!(
         method.declaration().iri,
-        "urn:sparq:vcq:method:disclosed-reevaluation:v1"
+        "urn:sparq:vcq:method:disclosed-reevaluation:v2"
     );
     let (first, p, _) = envelope_binds(&method);
     // The evidence is the credentials, which answer any request: a second

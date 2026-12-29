@@ -1221,6 +1221,14 @@ class RealMetadataShapeTests(unittest.TestCase):
                 self.assertIn("sparq-zk-exact-wasm", sel.affected)
                 self.assertTrue(cs.lane_runs(sel, seeds))
 
+    def test_policy_bundle_runs_wasm(self):
+        for crate in ("sparq-policy-wasm", "sparq-policy"):
+            with self.subTest(crate=crate):
+                sel = cs.select([f"crates/{crate}/src/lib.rs"], self.meta)
+                self.assertEqual(sel.mode, "selected")
+                self.assertIn("sparq-policy-wasm", sel.affected)
+                self.assertTrue(cs.lane_runs(sel, cs._LANE_SEEDS["wasm"]))
+
     def test_geo_only_pr_skips_fuzz_and_wasm(self):
         # ACCEPTANCE: a geo-only PR skips the sparq-core fuzz smoke + wasm builds.
         # sparq-geo is a reverse-graph leaf; none of the fuzz/wasm seeds depend on

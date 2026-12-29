@@ -193,6 +193,7 @@ class Plan(unittest.TestCase):
             "crates/sparq-control-name/src/lib.rs",
             "crates/sparq-lws-core/src/auth.rs", "crates/sparq-lws-core/src/store/blob.rs",
             "crates/sparq-lws-core/src/lws/mod.rs",
+            "crates/sparq-policy-wasm/src/lib.rs",
             "crates/sparq-solid/src/loader.rs", "crates/sparq-solid/rules/acp-a.n3",
             "crates/sparq-server/src/http.rs",
             "crates/sparq-zk/src/lib.rs", "crates/sparq-zk-compose/src/lib.rs",
@@ -693,7 +694,7 @@ class Plan(unittest.TestCase):
                                  "sparq-conformance"}))
         values = ci_fast_scope.outputs(ci_fast_scope.everything("why"))
         for key in ("clippy_any", "tests_any", "durable", "merkle", "zkrdf", "zk_exact", "conformance",
-                    "lws_saml", "lws_saml_tests", "guards", "audit", "unsafe_register"):
+                    "lws_default", "guards", "audit", "unsafe_register"):
             with self.subTest(key):
                 self.assertEqual(values[key], "true")
 
@@ -1241,19 +1242,41 @@ class Wiring(unittest.TestCase):
         self.assertEqual(len(set(tools)), 1, f"the runner version differs between jobs: {tools}")
         self.assertRegex(tools[0], r"^nextest@\d+\.\d+\.\d+$")
 
-    def test_the_saml_test_leg_is_full_tier_only(self):
-        """It recompiles sparq-lws-core under a second feature set and repeats its whole
-        suite; every path the SAML suite is about is on the full-tier list already."""
-        step = next(s for s in self.gate["steps"]
-                    if s.get("name") == "Tests (LWS server with the SAML suite)")
-        self.assertEqual(step["if"], "steps.plan.outputs.lws_saml_tests == 'true'")
-        quick = ci_fast_scope.outputs(
-            ci_fast_scope.Plan("quick", True, "", ["sparq-lws-core"], ["sparq-lws-core"]))
-        full = ci_fast_scope.outputs(
-            ci_fast_scope.Plan("full", True, "", ["sparq-lws-core"], ["sparq-lws-core"]))
-        self.assertEqual((quick["lws_saml_tests"], full["lws_saml_tests"]), ("false", "true"))
-        # ...but its clippy stays on both: one crate under one feature set, kept warm.
-        self.assertEqual((quick["lws_saml"], full["lws_saml"]), ("true", "true"))
+    def test_the_lws_server_is_linted_and_tested_with_its_saml_suite(self):
+        """One build then runs the crate's tests and every test the feature adds, and main
+        runs the suite both ways. A command line that names other packages or features than
+        the one before it resolves other features and compiles the crates again."""
+        feature = "sparq-lws-core/authn-saml"
+        values = ci_fast_scope.outputs(ci_fast_scope.everything("why"))
+        self.assertEqual(values["features"], f"--features {feature}")
+        self.assertEqual(values["clippy_features"], f"--features {feature}")
+        without = ci_fast_scope.outputs(
+            ci_fast_scope.Plan("full", True, "", ["sparq-cli"], ["sparq-cli"]))
+        self.assertEqual((without["features"], without["clippy_features"]), ("", ""),
+                         "cargo refuses a feature of a package the command does not name")
+        # The quick tier lints the closure and tests the changed crates only.
+        quick = ci_fast_scope.outputs(ci_fast_scope.Plan(
+            "quick", True, "", ["sparq-engine"], ["sparq-engine", "sparq-lws-core"]))
+        self.assertEqual((quick["features"], quick["clippy_features"]),
+                         ("", f"--features {feature}"))
+        build = "${{ steps.plan.outputs.packages }} ${{ steps.plan.outputs.features }}"
+        for step in self.gate["steps"]:
+            run = str(step.get("run", ""))
+            with self.subTest(step=step.get("name")):
+                if "nextest run" in run and "-p sparq-zk-exact" not in run:
+                    self.assertIn(f"{build} --tests ", run)
+                if "cargo test ${{" in run:
+                    self.assertIn(build.replace("packages", "doc_packages"), run)
+        lint = [s for s in self.gate["steps"] if "outputs.clippy }}" in str(s.get("run", ""))]
+        self.assertIn("${{ steps.plan.outputs.clippy_features }} --all-targets", lint[0]["run"])
+        # The build without the suite: linted here, tested on main.
+        self.assertNotIn("features", lint[1]["run"])
+        self.assertIn("--lib --bins", lint[1]["run"])
+        self.assertEqual(lint[1]["if"], "steps.plan.outputs.lws_default == 'true'")
+        main = [s["run"] for s in self.main["jobs"]["test"]["steps"]
+                if "cargo nextest run" in str(s.get("run", ""))]
+        self.assertTrue(any("$CORE_CRATES" in run and "authn-saml" not in run for run in main))
+        self.assertTrue(any("-p sparq-lws-core --features authn-saml" in run for run in main))
 
     def test_the_core_crate_set_cannot_drift_from_the_selector(self):
         env = self.main["env"]["CORE_CRATES"].split()
@@ -1280,7 +1303,7 @@ class Wiring(unittest.TestCase):
     def test_the_quick_tier_selects_the_quick_profile_and_the_full_tier_ci(self):
         step = next(s for s in self.gate["steps"] if s.get("name") == "Tests (nextest)")
         self.assertIn("--profile ${{ steps.plan.outputs.profile }}", step["run"])
-        self.assertEqual(step["env"], {"FILTERSET": "${{ steps.plan.outputs.filterset }}"})
+        self.assertEqual(step["env"]["FILTERSET"], "${{ steps.plan.outputs.filterset }}")
         self.assertIn('-E "$FILTERSET"', step["run"])
 
     def test_exact_step_uses_only_the_deferred_names(self):
@@ -1354,16 +1377,24 @@ class Wiring(unittest.TestCase):
         self.assertTrue(swallowed and gating)
         self.assertGreater(min(swallowed), max(gating))
 
-    def test_the_saml_leg_excludes_the_slow_list_from_the_same_one_table(self):
-        """It has no filterset of its own, and under `--profile ci` nothing else would
-        keep the real-process binaries out of a multi-threaded nextest run."""
+    def test_the_slow_list_step_runs_exactly_what_the_main_leg_leaves_out(self):
+        """And without a retry: a crash test that passes only sometimes is a finding."""
         step = next(s for s in self.gate["steps"]
-                    if s.get("name") == "Tests (LWS server with the SAML suite)")
-        self.assertEqual(step["env"], {"SLOW": "${{ steps.plan.outputs.slow }}"})
-        self.assertIn('-E "not ($SLOW)"', step["run"])
-        self.assertEqual(
-            ci_fast_scope.outputs(ci_fast_scope.everything("why"))["slow"],
-            ci_fast_scope.slow_filterset())
+                    if str(s.get("name", "")).startswith("Durable restart"))
+        self.assertEqual(step["env"]["SLOW"], "${{ steps.plan.outputs.slow }}")
+        self.assertIn('-E "$SLOW"', step["run"])
+        self.assertIn("--profile ci --retries 0", step["run"])
+        # It restarts a server on the port it just released, so nothing may run beside it.
+        alone = [o for o in ci_fast_scope.tomllib.loads(
+            (ci_fast_scope.ROOT / ".config/nextest.toml").read_text())["profile"]["ci"]["overrides"]
+            if o.get("threads-required") == "num-test-threads"]
+        self.assertEqual([o["filter"] for o in alone],
+                         ["package(=sparq-lws-core) & binary(=lockdown)"])
+        self.assertNotIn("--no-tests", step["run"], "an empty selection must be an error")
+        values = ci_fast_scope.outputs(ci_fast_scope.everything("why"))
+        self.assertEqual(values["slow"], ci_fast_scope.slow_filterset())
+        self.assertTrue(values["filterset"].endswith(f" and not ({values['slow']})"))
+        self.assertTrue(would_run(step, values))
 
     def test_the_full_differential_grid_runs_after_the_merge_and_not_before(self):
         """The engine's id-fold differential walks every PAIR of its three axes by

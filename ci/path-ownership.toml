@@ -91,6 +91,7 @@ wasm = [
   "sparq-shacl-wasm",
   "sparq-dl-wasm",
   "sparq-zk-exact-wasm",
+  "sparq-policy-wasm",
   "sparq-introspect",
   "sparq-solid",
   # [FABLE-5] sq-98c: rlib-only wasm smoke — memmap2 target-gated out on wasm32.
@@ -389,6 +390,11 @@ crates = ["sparq-e2ee-ng"]
 pattern = "site/specs/sparql-crdt.typ"
 crates = ["sparq-crdt"]
 
+# sparq-shaclc runs this proposal's examples and grammar in tests/spec_examples.rs.
+[[map]]
+pattern = "site/specs/shacl-compact-extended.typ"
+crates = ["sparq-shaclc"]
+
 # ---------------------------------------------------------------------------
 # ADDITIONAL-READERS (`readers`, sq-m4bxc [FABLE-5]) — sibling-crate inputs read
 # across a boundary where a real cargo dep edge would be a forbidden CYCLE, so no
@@ -538,9 +544,8 @@ pattern = "deploy/**"
 safe = true
 
 # [FABLE-5] sq-63ups: the formal-verification manifest (proof suites -> verified
-# paths + the alarmed lanes). Consumed ONLY by the formal-verification.yml /
-# formal-alarm.yml workflows via scripts/fv_select.py / check-fv-manifest.py /
-# formal_lane_alarm.py — no workspace crate reads it, so it is inert for the Rust
+# paths). Consumed ONLY by the formal-verification.yml and kani.yml workflows via
+# scripts/fv_select.py / check-fv-manifest.py — no workspace crate reads it, so it is inert for the Rust
 # test matrix. It is NOT inert for the FV workflow itself: scripts/fv_select.py
 # treats a change to this file as an FV full trigger (every pr_gate proof suite
 # runs on that PR), so this safe-listing weakens nothing.

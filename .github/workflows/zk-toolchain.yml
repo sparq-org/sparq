@@ -214,7 +214,7 @@ jobs:
     if: needs.forge-suite.outputs.zk == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-4' || format('{0}-query-hosted', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-1' || format('{0}-query-hosted', github.run_id) }}
       queue: max
     timeout-minutes: 180
     env:

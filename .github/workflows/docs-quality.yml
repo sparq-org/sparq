@@ -1082,10 +1082,8 @@ jobs:
       # (installed in the shared setup above).
       - name: Hosted-runner reservation for the miri/kani nightly lanes (issue 6349)
         run: python3 scripts/tests/test_nightly_runner_reservation.py
-      # #6436: exercise the actual nightly admission helper and
-      # mutation evidence producer offline, including green skipped follow-ups.
-      - name: Heavy nightly completion freshness (issue 6436)
-        run: python3 scripts/tests/test_ci_nightly_freshness.py
+      - name: Mutation sweep covers every shard
+        run: python3 scripts/tests/test_mutation_sweep.py
       # test_feature_matrix_tiers.py (50 tests) — the feature-matrix tier
       # detector (scripts/feature-matrix-tiers.py): cfg expression parser
       # (feature/test/not/any/all/other nodes + balanced-paren error), all
@@ -1176,6 +1174,8 @@ jobs:
           python3 scripts/agent-telemetry/tests/test_metrics_row.py
       - name: Check shared same-box runners and exercise teardown with local stand-ins
         run: python3 scripts/tests/test_same_box.py
+      - name: Self-test the resource paper's gather and summary
+        run: python3 scripts/tests/test_resource_paper.py
       - name: shellcheck the reason-dl same-box key self-test
         run: shellcheck scripts/tests/test_reason_dl_same_box_keys.sh
       - name: Self-test reason-dl-same-box.sh (one conversion and envelope per input path)
