@@ -103,7 +103,8 @@ fn admit(req: &Request) -> Result<crate::Plan> {
 }
 
 /// Prove one request over a holder-selected set of registry credentials.
-/// Consent follows successful proving and self-verification.
+/// Consent follows successful proving and self-verification. Keep
+/// [`Error::TooManyRows`] local, as for [`crate::Approved::prove`].
 pub fn prove(
     req: &Request,
     origin: &str,
@@ -132,7 +133,10 @@ pub fn prove(
         .iter()
         .map(|&i| wallet.get(i).ok_or(Error::Refused))
         .collect::<Result<Vec<_>>>()?;
-    let evidence = prove_selected(req, &plan, &selected, inputs).map_err(|_| Error::Refused)?;
+    let evidence = prove_selected(req, &plan, &selected, inputs).map_err(|e| match e {
+        Error::TooManyRows => e,
+        _ => Error::Refused,
+    })?;
     if !consent(req, &evidence) {
         return Err(Error::Refused);
     }

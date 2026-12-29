@@ -1,11 +1,11 @@
-//! Bind a canonical public bag by total cardinality and the occurrence count
-//! of every distinct released row. No scan rank is part of the answer.
+//! Bind the total cardinality and permute live rows onto the released
+//! prefix. Ordered answers carry their private ranks through the same swaps.
 use super::promotion;
 use super::{
     eval::{alloc, BoundedField},
     Construct, Database, Program,
 };
-use crate::{pq::credential::Tree, r1cs::*, relation::Slot, Error, Result};
+use crate::{joint::tape::expose, pq::credential::Tree, r1cs::*, relation::Slot, Error, Result};
 use ark_bn254::Fr;
 use ark_ff::{BigInteger, Field, PrimeField};
 use ark_r1cs_std::prelude::*;
@@ -98,7 +98,7 @@ impl Select {
     }
     // Minimize within blank-only ties. Then issue b0, b1, ... by first
     // occurrence in row/column order. The mapping stays in the witness.
-    fn canonical(&self, ranks: &[Fr], tie: Tie) -> Result<(Self, Vec<BlankNode>, Vec<usize>)> {
+    fn canonical(&self, ranks: &[Fr], tie: Tie) -> Result<(Self, Vec<BlankNode>)> {
         let mut names = vec![];
         for t in self.rows.iter().flatten().flatten() {
             if let Term::BlankNode(b) = t {
@@ -168,12 +168,12 @@ impl Select {
                 }
             }
             let key = crate::compact_json(&candidate.json());
-            if best.as_ref().is_none_or(|(k, _, _, _)| &key < k) {
-                best = Some((key, candidate, labels, indices));
+            if best.as_ref().is_none_or(|(k, _, _)| &key < k) {
+                best = Some((key, candidate, labels));
             }
         });
-        let (_, result, map, indices) = best.unwrap();
-        Ok((result, map, indices))
+        let (_, result, map) = best.unwrap();
+        Ok((result, map))
     }
 }
 #[derive(Clone, Copy)]
@@ -243,12 +243,11 @@ fn permutations(a: &mut [BlankNode], i: usize, f: &mut impl FnMut(&[BlankNode]))
 pub(crate) struct Release {
     pub select: Option<Select>,
     pub graph: Option<Construct>,
-    pub positions: Vec<Fr>,
     pub words: Vec<Fr>,
     pub labels: Vec<Fr>,
 }
 impl Program {
-    fn run_width(&self) -> usize {
+    pub(crate) fn run_width(&self) -> usize {
         if let Some(resolver) = &self.resolver {
             1 + resolver.width()
         } else if self.product.is_some() {
@@ -280,6 +279,20 @@ impl Program {
     fn kinds(&self) -> bool {
         self.aligned() && self.text.is_none() && !self.whole()
     }
+    // Count what the network actually switches. The kinds word is
+    // identically zero on whole terms and text images. The two halves of
+    // a whole term travel together even though its public encoding is wider.
+    pub(super) fn release_work(&self) -> usize {
+        let public = self.limit * self.run_width();
+        if !self.aligned() || self.names.is_none() && !self.construct() {
+            return public;
+        }
+        let words = 1
+            + usize::from(self.kinds())
+            + usize::from(self.ordered)
+            + self.output.len() * if self.whole() { 2 } else { 1 };
+        network(self.root.bound, self.limit).len() * words + public
+    }
     fn tie(&self) -> Tie {
         if let Some(index) = self.object_tie {
             Tie::Object(index)
@@ -292,6 +305,7 @@ impl Program {
     pub fn construct(&self) -> bool {
         self.names.is_none() && !self.output.is_empty()
     }
+    #[cfg(test)]
     pub fn release(&self, select: Option<Select>) -> Result<Release> {
         self.checked(select, None)
     }
@@ -299,7 +313,26 @@ impl Program {
         if graph.is_some() != self.construct() || select.is_some() != self.names.is_some() {
             return Err(Error::Encoding);
         }
+        if let (Some(tail), Some(answer)) = (&self.tail, &select) {
+            let core = tail.recover(answer, self.limit)?;
+            let (canonical, _) = core.canonical(&vec![Fr::from(0); core.rows.len()], self.tie())?;
+            let release = self.finish_select(canonical)?;
+            if release.select != select {
+                return Err(Error::Encoding);
+            }
+            return Ok(release);
+        }
         self.pack(select, graph)
+    }
+    // The relation reads only the canonical core. The statement also
+    // binds the complete query and the result after native evaluation.
+    fn finish_select(&self, core: Select) -> Result<Release> {
+        let mut release = self.pack(Some(core), None)?;
+        if let Some(tail) = &self.tail {
+            let core = release.select.as_ref().expect("packed SELECT");
+            release.select = Some(tail.run(core)?);
+        }
+        Ok(release)
     }
     // The query constants lead the released words.
     fn constants(&self) -> Vec<Fr> {
@@ -424,19 +457,18 @@ impl Program {
         Ok(Release {
             select,
             graph,
-            positions: vec![Fr::from(0); self.root.bound],
             words,
             labels: vec![Fr::from(0); self.label_capacity],
         })
     }
     pub fn blank(&self) -> Release {
-        self.pack(
-            self.names.as_ref().map(|variables| Select {
+        match &self.names {
+            Some(variables) => self.finish_select(Select {
                 variables: variables.clone(),
                 rows: vec![],
             }),
-            None,
-        )
+            None => self.pack(None, None),
+        }
         .expect("empty bag")
     }
     /// The result of a query that reads no signed input. Any factor does that
@@ -444,10 +476,47 @@ impl Program {
     pub fn evaluate_public(&self) -> Result<(bool, Release)> {
         self.evaluate(&[], crate::pq::dataset(&[]), false)
     }
-    /// `factor` is the dataset digest, as in [`Self::enforce`]. The slots are
-    /// of the registry suite if `pq`, else of any other.
-    pub fn evaluate(&self, slots: &[Slot], factor: Fr, pq: bool) -> Result<(bool, Release)> {
-        let mut db = Database::default();
+    /// How many released words the query alone fixes.
+    pub fn fixed_words(&self) -> usize {
+        self.constants().len()
+    }
+    pub fn ask(&self) -> bool {
+        self.names.is_none() && !self.construct()
+    }
+    /// Whether the result is a truth value, or at most one row whose cells
+    /// [`Self::opened`] can read whatever the credentials hold. It reads the
+    /// released core, so no expression may be left to the verifier.
+    pub fn single(&self) -> bool {
+        let computed = |v: &usize| self.root.computed(*v);
+        let plain = !self.construct() && self.projection.is_none() && self.tail.is_none();
+        self.ask() || (plain && self.whole() && self.output.iter().all(computed))
+    }
+    /// The release for the released words of the only row, or for no row.
+    pub fn opened(&self, row: Option<&[[Fr; 3]]>) -> Result<Release> {
+        let Some(variables) = &self.names else {
+            return Ok(self.blank());
+        };
+        let known = self.known();
+        let read = |&words: &[Fr; 3]| {
+            if words == [Fr::from(0); 3] {
+                return Ok(None);
+            }
+            let term = match known.get(&words[0]) {
+                Some(t) => t.clone(),
+                None => computed(words[1], words[2])?,
+            };
+            let same = promotion::encode(&term).is_ok_and(|w| w == words);
+            same.then_some(Some(term)).ok_or(Error::Encoding)
+        };
+        let rows = row.map(|cells| cells.iter().map(read).collect::<Result<_>>());
+        let select = Select {
+            variables: variables.clone(),
+            rows: rows.transpose()?.into_iter().collect(),
+        };
+        self.checked(Some(select), None)
+    }
+    // The terms that the query itself or the vocabulary names, by identity.
+    fn known(&self) -> BTreeMap<Fr, Term> {
         let mut dictionary = BTreeMap::new();
         use oxrdf::vocab::{rdf, xsd};
         for dt in [
@@ -471,6 +540,13 @@ impl Program {
         for t in &self.params {
             dictionary.insert(promotion::encode(t).expect("parameter")[0], t.clone());
         }
+        dictionary
+    }
+    /// `factor` is the dataset digest, as in [`Self::enforce`]. The slots are
+    /// of the registry suite if `pq`, else of any other.
+    pub fn evaluate(&self, slots: &[Slot], factor: Fr, pq: bool) -> Result<(bool, Release)> {
+        let mut db = Database::default();
+        let mut dictionary = self.known();
         for slot in slots {
             let mut tree = pq.then(|| Tree::new(&Cs::None, slot, self.profile));
             let _ = db.open(
@@ -489,7 +565,7 @@ impl Program {
         let constants = self.constants().into_iter().map(Wire::Constant);
         let constants = constants.collect::<Vec<_>>();
         let factor = Wire::Constant(factor);
-        if self.asks() {
+        if self.ask() {
             return Ok((db.ask(self, &constants, &factor)?.value()?, self.blank()));
         }
         let rows = db.run(self, &constants, &factor)?;
@@ -500,7 +576,6 @@ impl Program {
             rows: vec![],
         };
         let mut ranks = vec![];
-        let mut live = vec![];
         let operands = self
             .product
             .map(|op| db.products(op, &rows, self.output[0]))
@@ -510,9 +585,8 @@ impl Program {
                 continue;
             }
             if result.rows.len() >= self.limit {
-                return Err(Error::Capacity);
+                return Err(Error::TooManyRows);
             }
-            live.push(i);
             ranks.push(if self.ordered {
                 row.order.value()?
             } else {
@@ -531,22 +605,6 @@ impl Program {
                     Some(b.into())
                 } else if let Some(t) = dictionary.get(&id) {
                     Some(t.clone())
-                } else if k == Fr::from(INT) || k == Fr::from(DEC) || k == Fr::from(DEC_ZERO) {
-                    let bytes = (c.value.value()? + Fr::from(OFFSET))
-                        .into_bigint()
-                        .to_bytes_le();
-                    let value = u128::from_le_bytes(bytes[..16].try_into().unwrap());
-                    if value >= OFFSET * 2 {
-                        return Err(Error::Capacity);
-                    }
-                    let kind = if k == Fr::from(INT) {
-                        INT
-                    } else if k == Fr::from(DEC) {
-                        DEC
-                    } else {
-                        DEC_ZERO
-                    };
-                    Some(number(value as i128 - OFFSET as i128, kind))
                 } else {
                     Some(computed(k, c.value.value()?)?)
                 });
@@ -605,15 +663,9 @@ impl Program {
             let (g, map) = Construct::build(result)?;
             (self.checked(None, Some(g))?, map)
         } else {
-            let (select, map, indices) = result.canonical(&ranks, self.tie())?;
+            let (select, map) = result.canonical(&ranks, self.tie())?;
             let select = super::public::sort(select, self.public_order)?;
-            let mut release = self.release(Some(select))?;
-            if self.ordered {
-                for (position, index) in indices.into_iter().enumerate() {
-                    release.positions[live[index]] = Fr::from(1 + position as u64);
-                }
-            }
-            (release, map)
+            (self.finish_select(select)?, map)
         };
         for (dst, b) in release.labels.iter_mut().zip(map) {
             *dst = labels[&b];
@@ -628,7 +680,7 @@ impl Program {
         words: &[Wire],
         factor: &Wire,
     ) -> Synth<Bit> {
-        if self.asks() {
+        if self.ask() {
             return db.ask(self, words, factor);
         }
         let rows = db.run(self, words, factor)?;
@@ -637,7 +689,7 @@ impl Program {
         {
             return Err(ark_relations::gr1cs::SynthesisError::Unsatisfiable);
         }
-        if !self.asks() {
+        if !self.ask() {
             let mut labels: Vec<Wire> = vec![];
             if r.labels.len() != self.label_capacity {
                 return Err(ark_relations::gr1cs::SynthesisError::Unsatisfiable);
@@ -665,19 +717,6 @@ impl Program {
             } else {
                 0
             };
-            let positions = if self.ordered {
-                r.positions
-                    .iter()
-                    .map(|&v| alloc(cs, v))
-                    .collect::<Synth<Vec<_>>>()?
-            } else {
-                vec![]
-            };
-            for (i, pos) in positions.iter().enumerate() {
-                let active = rows.get(i).map_or(Bit::FALSE, |r| r.live.clone());
-                pos.conditional_enforce_equal(&constant(0), &!active)?;
-            }
-            let mut previous = constant(0);
             let mut targets = vec![];
             let operands = self
                 .product
@@ -690,12 +729,7 @@ impl Program {
             // does not fix the released term. The verifier writes the kind
             // of every released term, and each digit is at most three, so
             // equal words have equal digits.
-            //
-            // Over several credentials the kind and the value of each released
-            // term are public instead. A label is a private word for the
-            // identity, so the kind beside it makes sure that it stands for a
-            // blank node.
-            let mut own = vec![];
+            let mut cells = vec![];
             if self.aligned() {
                 for (j, row) in rows.iter().enumerate() {
                     let mut ids = vec![];
@@ -722,14 +756,25 @@ impl Program {
                             kinds += iri * (digit(column) + digit(column));
                         }
                     }
-                    own.push((ids, kinds));
+                    let mut words = vec![Wire::from(row.live.clone()), kinds];
+                    words.extend(ids);
+                    if self.ordered {
+                        words.push(row.order.clone());
+                    }
+                    cells.push(words);
                 }
             }
-            for (i, run) in public[1..].chunks_exact(self.run_width()).enumerate() {
-                // An image or a resolved IRI comes from words that the issuer
-                // signed beside the row of a complete scan. A product comes
-                // from the value itself, the one that a filter compares. No
-                // such query sorts or chooses its rows by another word.
+            expose(cs, |out, row| {
+                out.rows = rows.len();
+                if let (true, [only], [words]) = (self.whole(), &rows[..], &cells[..]) {
+                    let ids = words[2..].chunks_exact(2).map(|halves| &halves[0]);
+                    let cells = self.output.iter().map(|&v| only.get(v)).zip(ids);
+                    out.cells = cells
+                        .map(|(c, id)| [id, &c.kind, &c.value].map(row))
+                        .collect();
+                }
+            });
+            for run in public[1..].chunks_exact(self.run_width()) {
                 if self.resolver.is_some() {
                     let mut count = constant(0);
                     for (row, reference) in rows.iter().zip(&db.references) {
@@ -746,7 +791,7 @@ impl Program {
                     count.enforce_equal(&run[0])?;
                     continue;
                 }
-                let (head, step, iris) =
+                let (live, strict, iris) =
                     unfold(cs, &run[0], self.kinds(), self.ordered, run.len() - 1)?;
                 let width = self.cell_width();
                 let mut target = vec![];
@@ -778,51 +823,12 @@ impl Program {
                     }
                     target.extend([Some(expected), rest].into_iter().flatten());
                 }
-                if !self.ordered {
-                    targets.push((head, kinds, target));
-                    continue;
-                }
-                let mut count = constant(0);
-                let mut rank = constant(0);
-                for (j, row) in rows.iter().enumerate() {
-                    let mut hit = row.live.clone();
-                    hit &= positions[j].is_eq(&constant(i as u64 + 1))?;
-                    let (ids, own_kinds) = &own[j];
-                    for (id, expected) in ids.iter().zip(&target) {
-                        hit &= id.is_eq(expected)?;
-                    }
-                    hit &= own_kinds.is_eq(&kinds)?;
-                    rank += hit.select(&row.order, &constant(0))?;
-                    count += Wire::from(hit);
-                }
-                let active = head.is_neq(&constant(0))?;
-                for id in &run[1..] {
-                    id.require_zero_when(&!&active)?;
-                }
-                // Each position has exactly one preimage. A row has one
-                // position and total cardinality covers the entire input.
-                count.enforce_equal(&Wire::from(active.clone()))?;
-                let step = Wire::from(step);
-                let delta = active.select(&(&rank - previous - step), &constant(0))?;
-                let _ = delta.to_bits_le_with_top_bits_zero(14)?;
-                previous = rank;
+                let mut words = vec![live, kinds];
+                words.extend(target);
+                targets.push(Target { words, strict });
             }
-            if self.aligned() && !self.ordered {
-                let cells = rows
-                    .iter()
-                    .zip(own)
-                    .map(|(row, (ids, kinds))| {
-                        let live = Wire::from(row.live.clone());
-                        let head = if db.registry {
-                            let kinds = &live * kinds;
-                            vec![packed(&live, &kinds)]
-                        } else {
-                            vec![live, kinds]
-                        };
-                        head.into_iter().chain(ids).collect()
-                    })
-                    .collect();
-                align(cs, cells, &targets, db.registry)?;
+            if self.aligned() {
+                align(cs, cells, &targets, self.ordered)?;
             }
             for (count, id) in used.iter().zip(labels) {
                 id.is_neq(&constant(0))?
@@ -869,7 +875,9 @@ fn unfold(
         } else {
             Bit::FALSE
         };
-        return Ok((word.clone(), step, vec![constant(0); columns]));
+        // Step 1 permits a tie, step 2 requires an increase.
+        let live = word - Wire::from(step.clone());
+        return Ok((live, step, vec![constant(0); columns]));
     }
     let mut rest = word.clone();
     let mut iris = vec![];
@@ -884,27 +892,24 @@ fn unfold(
     let (one, two) = (bit(0)?, bit(1)?);
     let head = Wire::from(one) + Wire::from(two.clone()).double()?;
     head.enforce_equal(&rest)?;
-    Ok((head, two, iris))
+    Ok((head - Wire::from(two.clone()), two, iris))
 }
 
-// Equality of two bags. A network of private conditional swaps permutes the
-// evaluated rows. Whatever the switches do, the outcome is a permutation, so
-// comparing it with the released list position by position proves that the
-// live rows and the released rows agree with their multiplicities. The
-// verifier writes one for each released row and zero for padding. A row starts
-// with its liveness and kinds, for a registry request in one word.
-fn align(
-    cs: &Cs,
-    mut rows: Vec<Vec<Wire>>,
-    targets: &[(Wire, Wire, Vec<Wire>)],
-    registry: bool,
-) -> Synth<()> {
+struct Target {
+    // Liveness, packed kinds and the released cell words, without the rank.
+    words: Vec<Wire>,
+    strict: Bit,
+}
+
+// Each switch has one Boolean control shared by the entire row. It cannot
+// copy, omit or separate cells from their rank, whatever routing is chosen.
+fn align(cs: &Cs, mut rows: Vec<Vec<Wire>>, targets: &[Target], ordered: bool) -> Synth<()> {
     let mut order = if cs.is_in_setup_mode() {
         vec![0; rows.len()]
     } else {
-        route(&rows, targets, registry)?
+        route(&rows, targets, ordered)?
     };
-    for (i, j) in network(rows.len()) {
+    for (i, j) in network(rows.len(), targets.len()) {
         let swap = order[i] > order[j];
         if swap {
             order.swap(i, j);
@@ -921,71 +926,67 @@ fn align(
             rows[j][column] -= shift;
         }
     }
-    let unused = constant(0);
+    check_prefix(&rows, targets, ordered)
+}
+
+fn check_prefix(rows: &[Vec<Wire>], targets: &[Target], ordered: bool) -> Synth<()> {
+    let zero = constant(0);
+    let mut previous_live = constant(1);
+    let mut previous_rank = constant(0);
     for i in 0..rows.len().max(targets.len()) {
         let row = rows.get(i);
-        let target = targets.get(i);
-        let head = row.map_or(&unused, |r| &r[0]);
-        if !registry {
-            head.enforce_equal(target.map_or(&unused, |t| &t.0))?;
-            if let Some((_, kinds, ids)) = target {
-                // A live row equals its released row, and padding is zero.
-                for (k, word) in std::iter::once(kinds).chain(ids).enumerate() {
-                    head.mul_equals(row.map_or(&unused, |r| &r[1 + k]), word)?;
-                }
+        let live = row.map_or(&zero, |r| &r[0]);
+        if let Some(target) = targets.get(i) {
+            // The routed live flag is a bit. After padding the factor is
+            // two, so the small integral head and live flag must both be
+            // zero. Otherwise this is ordinary equality with the head.
+            target.words[0].mul_equals(&(constant(2) - previous_live), live)?;
+            previous_live = live.clone();
+            for (k, word) in target.words.iter().enumerate().skip(1) {
+                live.mul_equals(row.map_or(&zero, |r| &r[k]), word)?;
             }
-            continue;
-        }
-        let word = target.map_or(constant(0), |(live, kinds, _)| packed(live, kinds));
-        head.enforce_equal(&word)?;
-        if let Some((live, _, ids)) = target {
-            // With a bit for `live`, equal packed words have equal parts. A
-            // live row equals its released row, and padding is zero.
-            live.mul_equals(&(live - constant(1)), &unused)?;
-            for (k, id) in ids.iter().enumerate() {
-                live.mul_equals(row.map_or(&unused, |r| &r[1 + k]), id)?;
+            if ordered {
+                // A public descent within the tie order needs a strictly
+                // larger hidden rank. Other neighbours may have equal ranks.
+                let rank = row.map_or(&zero, |r| &r[target.words.len()]);
+                let delta = live * (rank - previous_rank - Wire::from(target.strict.clone()));
+                delta.bounded_bits(14)?;
+                previous_rank = rank.clone();
             }
+        } else {
+            live.require_zero()?;
         }
     }
     Ok(())
 }
 
-// The liveness bit of a row and the kinds of its cells, small numbers which
-// are zero in an unused row. One word crosses the network instead of two.
-fn packed(live: &Wire, kinds: &Wire) -> Wire {
-    live + kinds + kinds
-}
-
-// Give each live row the first free released position with equal cells, and
-// every other row the remaining positions in order.
-fn route(
-    rows: &[Vec<Wire>],
-    targets: &[(Wire, Wire, Vec<Wire>)],
-    registry: bool,
-) -> Synth<Vec<usize>> {
+// Allocate equal occurrences to their released positions in increasing
+// rank order. A hidden key can separate identical rows by other results.
+// Unmatched rows take the remaining positions, including all padding.
+fn route(rows: &[Vec<Wire>], targets: &[Target], ordered: bool) -> Synth<Vec<usize>> {
     let mut free = std::collections::HashMap::<Vec<Fr>, Vec<usize>>::new();
     let mut taken = vec![false; rows.len()];
-    for (i, (live, kinds, ids)) in targets.iter().enumerate().rev() {
-        let mut key = if registry {
-            vec![packed(live, kinds).value()?]
-        } else {
-            vec![live.value()?, kinds.value()?]
-        };
-        for id in ids {
-            key.push(id.value()?);
-        }
-        if live.value()? != Fr::from(0) && i < rows.len() {
+    for (i, target) in targets.iter().enumerate().rev() {
+        let key = target.words.value()?;
+        if key[0] != Fr::from(0) && i < rows.len() {
             free.entry(key).or_default().push(i);
         }
     }
-    let mut order = vec![];
-    for row in rows {
-        let key = row.iter().map(|w| w.value()).collect::<Synth<Vec<_>>>()?;
-        let position = free.get_mut(&key).and_then(Vec::pop);
-        if let Some(i) = position {
-            taken[i] = true;
+    let mut indices: Vec<_> = (0..rows.len()).collect();
+    if ordered {
+        let ranks = rows
+            .iter()
+            .map(|r| r.last().expect("rank").value())
+            .collect::<Synth<Vec<_>>>()?;
+        indices.sort_by_key(|&i| ranks[i]);
+    }
+    let mut order = vec![None; rows.len()];
+    for i in indices {
+        let cells = &rows[i][..rows[i].len() - usize::from(ordered)];
+        if let Some(j) = free.get_mut(&cells.value()?).and_then(Vec::pop) {
+            taken[j] = true;
+            order[i] = Some(j);
         }
-        order.push(position);
     }
     let mut rest = (0..rows.len()).filter(|&i| !taken[i]);
     Ok(order
@@ -996,14 +997,19 @@ fn route(
 
 // Batcher's merge exchange (Knuth, volume 3, algorithm 5.2.2M). It sorts any
 // length, so suitable switches exist for every routing.
-fn network(n: usize) -> Vec<(usize, usize)> {
+fn network(n: usize, limit: usize) -> Vec<(usize, usize)> {
     let mut pairs = vec![];
+    let k = limit.min(n);
+    let prefix = k * n - k * (k + 1) / 2;
     let top = n.next_power_of_two() / 2;
     let mut p = top;
-    while p > 0 {
+    'full: while p > 0 {
         let (mut q, mut r, mut d) = (top, 0, p);
         loop {
             pairs.extend((0..n - d).filter(|i| i & p == r).map(|i| (i, i + d)));
+            if pairs.len() > prefix {
+                break 'full;
+            }
             if q == p {
                 break;
             }
@@ -1013,71 +1019,36 @@ fn network(n: usize) -> Vec<(usize, usize)> {
         }
         p /= 2;
     }
+    // For a short prefix a sequence of minimum selections uses fewer
+    // switches. Only the first limit destinations need their exact place.
+    // Every other output still participates in the liveness check. Each
+    // selection is a tournament. A switch adds one term to both of its
+    // outputs, and a linear scan would add all of them to one row.
+    if prefix < pairs.len() {
+        pairs.clear();
+        for i in 0..k {
+            let mut d = 1;
+            while i + d < n {
+                pairs.extend((i..n - d).step_by(2 * d).map(|j| (j, j + d)));
+                d *= 2;
+            }
+        }
+    }
     pairs
 }
 
-// The bags of released rows that a network accepts for these rows.
-#[test]
-fn only_the_live_rows_align() {
-    use ark_relations::gr1cs::ConstraintSystem;
-    let aligned = |rows: &[(bool, u64, u64)], list: &[(u64, u64, u64)]| {
-        let cs = ConstraintSystem::<Fr>::new_ref();
-        let word = |v: u64| alloc(&cs, v.into()).unwrap();
-        let rows = rows.iter().map(|&(live, kinds, id)| {
-            let live = Wire::from(Bit::new_witness(cs.clone(), || Ok(live)).unwrap());
-            let kinds = &live * word(kinds);
-            vec![packed(&live, &kinds), word(id)]
-        });
-        let targets: Vec<_> = list
-            .iter()
-            .map(|&(live, kinds, id)| (word(live), word(kinds), vec![word(id)]))
-            .collect();
-        align(&cs, rows.collect(), &targets, true).unwrap();
-        cs.is_satisfied().unwrap()
-    };
-    // The dead row has kinds and a cell as well.
-    let rows = [(true, 2, 7), (false, 1, 8), (true, 0, 9), (true, 2, 7)];
-    let list = [(1, 2, 7), (1, 2, 7), (1, 0, 9), (0, 0, 0), (0, 0, 0)];
-    assert!(aligned(&rows, &list));
-    assert!(aligned(&rows, &[list[2], list[0], list[1]]));
-    for i in 0..list.len() {
-        for part in 0..3 {
-            for delta in [1, 2] {
-                let mut wrong = list;
-                let words = [&mut wrong[i].0, &mut wrong[i].1, &mut wrong[i].2];
-                *words.into_iter().nth(part).unwrap() += delta;
-                assert!(!aligned(&rows, &wrong), "{i} {part}");
-            }
-        }
-    }
-    // A missing row, a copy too many, a dead row, and a liveness word that
-    // makes up for other kinds.
-    assert!(!aligned(&rows, &list[..2]));
-    assert!(!aligned(&rows, &[list[0], list[1], list[2], list[2]]));
-    assert!(!aligned(&rows, &[list[0], list[1], (1, 1, 8)]));
-    assert!(!aligned(&rows, &[list[0], (3, 1, 7), list[2]]));
-}
-
-#[test]
-fn the_network_sorts_every_zero_one_input() {
-    for n in 0..=13 {
-        let pairs = network(n);
-        for input in 0..1u32 << n {
-            let mut bits = input;
-            for &(i, j) in &pairs {
-                if bits >> i & 1 > bits >> j & 1 {
-                    bits ^= 1 << i | 1 << j;
-                }
-            }
-            assert_eq!(
-                bits.count_ones(),
-                (n as u32) - bits.trailing_zeros().min(n as u32)
-            );
-        }
-    }
-}
+#[cfg(test)]
+mod tests;
 
 fn computed(k: Fr, value: Fr) -> Result<Term> {
+    if let Some(kind) = [INT, DEC, DEC_ZERO].into_iter().find(|&n| k == n.into()) {
+        let bytes = (value + Fr::from(OFFSET)).into_bigint().to_bytes_le();
+        let value = u128::from_le_bytes(bytes[..16].try_into().unwrap());
+        if value >= OFFSET * 2 {
+            return Err(Error::Capacity);
+        }
+        return Ok(number(value as i128 - OFFSET as i128, kind));
+    }
     if k == Fr::from(promotion::DOUBLE) {
         let bytes = (value + Fr::from(OFFSET)).into_bigint().to_bytes_le();
         let biased = u128::from_le_bytes(bytes[..16].try_into().unwrap());
@@ -1094,7 +1065,10 @@ fn computed(k: Fr, value: Fr) -> Result<Term> {
         return Ok(Literal::from(value == Fr::from(1)).into());
     }
     if k == Fr::from(DURATION) {
-        return Ok(duration(small(value + Fr::from(1000)) as i32 - 1000));
+        let minutes = i32::try_from(small(value + Fr::from(1000)));
+        return minutes
+            .map(|n| duration(n - 1000))
+            .map_err(|_| Error::Encoding);
     }
     fn unpack(n: u128) -> Result<String> {
         let bytes = (0..12)
@@ -1141,7 +1115,7 @@ fn canonical_json_blank_node_ties_use_sorted_object_keys() {
     for [x, y, w] in [["x", "y", "w"], ["last", "first", "middle"]] {
         let mut input = select(vec![pair(x, y), pair(y, w)]);
         for _ in 0..2 {
-            let (output, _, _) = input.canonical(&[Fr::from(0); 2], Tie::Spelling).unwrap();
+            let (output, _) = input.canonical(&[Fr::from(0); 2], Tie::Spelling).unwrap();
             assert_eq!(output, expected);
             input.rows.reverse();
         }

@@ -1340,7 +1340,7 @@ class Wiring(unittest.TestCase):
                 *modules, function = name.split("::")
                 for module in modules:
                     self.assertRegex(module, r"^\w+$")
-                    decl = re.search(rf"(?m)^([ \t]*)(?:pub\(super\) )?mod {module}\s*([;{{])", source)
+                    decl = re.search(rf"(?m)^([ \t]*)(?:pub(?:\(\w+\))? )?mod {module}\s*([;{{])", source)
                     self.assertIsNotNone(decl, module)
                     directory /= module
                     if decl[2] == ";":
