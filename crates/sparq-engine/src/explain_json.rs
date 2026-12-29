@@ -248,14 +248,17 @@ fn write_json_opt_f64(s: &mut String, v: Option<f64>) {
 pub fn explain_plan(graph: &Graph, sparql: &str) -> Result<PlanNode, String> {
     let (query, version) = crate::parse_versioned_query(SparqlParser::new(), sparql).map_err(|e| e.to_string())?;
     let prepared = crate::PreparedQuery::from_query_with_versions(query, version)?;
-    let q = prepared.query();
+    Ok(plan_for_query(graph, prepared.query()))
+}
+
+pub(crate) fn plan_for_query(graph: &Graph, q: &Query) -> PlanNode {
     let active = crate::active_dataset(graph, q);
     let graph = active.as_ref().unwrap_or(graph);
     let _view_scope = crate::view_scope(&active);
     let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
     let (_, pattern) = query_form_pattern(q);
-    let cap = matches!(q, Query::Ask { .. }).then_some(1);
-    Ok(plan_from_pattern(PlanGraphs::new(graph), &pattern, cap))
+    let ask = matches!(q, Query::Ask { .. });
+    plan_from_pattern(PlanGraphs::new(graph, &pattern, ask), &pattern, ask.then_some(1))
 }
 
 /// Builds a structured plan tree AND executes the query (SELECT / ASK only),
@@ -325,7 +328,30 @@ fn plan_from_pattern(graphs: PlanGraphs<'_>, p: &spargebra::algebra::GraphPatter
             children: Vec::new(),
         };
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(plan) = graphs.path_plan(p, cap.is_some()) {
+        let children = plan.operands().map(|(operand, bound)| {
+            let mut node = plan_from_pattern(graphs, operand, None);
+            if bound {
+                node.operator.push_str(" (bound)");
+            }
+            node
+        }).collect();
+        return PlanNode {
+            operator: plan.label(),
+            estimated: None,
+            actual: None,
+            nanos: None,
+            q_error: None,
+            children,
+        };
+    }
     let label = exec::trace_label(p, true);
+    #[cfg(not(target_arch = "wasm32"))]
+    let label = graphs
+        .path_probe(p, cap.is_some())
+        .or_else(|| graphs.path_deferred(p))
+        .map_or(label, str::to_owned);
     let (first, second) = crate::explain::capped_inputs(p, cap);
     let children = match p {
         G::Graph { name, inner } => vec![graphs.with_graph(name, |sub| plan_from_pattern(sub, inner, first))],

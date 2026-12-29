@@ -1498,6 +1498,15 @@ fn try_capped(
             let joined = match try_sip_join(graph, local, &l, right, SipJoin::Inner)? {
                 Some(j) => j,
                 None => {
+                    // Only the ordinary left probe was capped. The path must
+                    // still supply all matches of that exact block of rows.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let r = if local.path_groups && matches!(right.as_ref(), GraphPattern::Path { .. }) {
+                        restrict::eval_restricted(graph, local, right, &l, None)?
+                    } else {
+                        eval_graph_pattern(graph, local, right)?
+                    };
+                    #[cfg(target_arch = "wasm32")]
                     let r = eval_graph_pattern(graph, local, right)?;
                     join_bindings(l, r)
                 }
@@ -2618,8 +2627,6 @@ fn eval_graph_pattern_traced(
     eval: impl FnOnce() -> Result<Bindings, String>,
 ) -> Result<Bindings, String> {
     let idx = trace::enter(trace_label(p, _seeds.is_empty()));
-    #[cfg(feature = "value-join")]
-    eqjoin::trace_enter(idx);
     // Structured EXPLAIN (`explain-json`): attach the planner's estimated output
     // cardinality to conjunctive (BGP) nodes so the q-error compares the engine's own
     // estimate against the ANALYZE actual. Only BGP nodes carry a cardinality model;
@@ -2770,6 +2777,10 @@ pub(super) fn eval_graph_pattern_unsubstituted(
             Ok(b)
         }
         GraphPattern::Join { left, right } => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(b) = path_group::try_group(graph, local, p, None)? {
+                return Ok(b);
+            }
             // Bind-join pushdown: if one side is a SERVICE and the other has already
             // bound its join variables, push those bindings to the remote as a VALUES
             // block instead of materialising the whole remote relation. Join is

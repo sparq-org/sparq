@@ -46,7 +46,10 @@ use crate::QueryBudget;
 /// module docs for the one runtime-dependent caveat).
 pub fn explain(graph: &Graph, sparql: &str) -> Result<String, String> {
     let prepared = crate::PreparedQuery::parse(sparql)?;
-    let q = prepared.query();
+    explain_query(graph, prepared.query())
+}
+
+pub(crate) fn explain_query(graph: &Graph, q: &Query) -> Result<String, String> {
     let active = crate::active_dataset(graph, q);
     let graph = active.as_ref().unwrap_or(graph);
     let _view_scope = crate::view_scope(&active);
@@ -59,8 +62,8 @@ pub fn explain(graph: &Graph, sparql: &str) -> Result<String, String> {
         "Cardinalities are index-range estimates; join strategies marked (predicted) depend on actual row counts at run time."
     );
     let _ = writeln!(out, "Plan:");
-    let cap = matches!(q, Query::Ask { .. }).then_some(1);
-    render_pattern(PlanGraphs::new(graph), &pattern, &mut out, 1, cap)?;
+    let ask = matches!(q, Query::Ask { .. });
+    render_pattern(PlanGraphs::new(graph, &pattern, ask), &pattern, &mut out, 1, ask.then_some(1))?;
     Ok(out)
 }
 
@@ -90,8 +93,9 @@ pub fn explain_analyze_with_budget(graph: &Graph, sparql: &str, budget: &QueryBu
         let mut out = String::new();
         let _ = writeln!(out, "EXPLAIN ANALYZE ({form}) — plan below, then the per-operator execution trace.");
         let _ = writeln!(out, "Plan:");
-        let cap = join_cap(&pattern, matches!(q, Query::Ask { .. }).then_some(1));
-        render_pattern(PlanGraphs::new(graph), &pattern, &mut out, 1, cap)?;
+        let ask = matches!(q, Query::Ask { .. });
+        let cap = join_cap(&pattern, ask.then_some(1));
+        render_pattern(PlanGraphs::new(graph, &pattern, ask), &pattern, &mut out, 1, cap)?;
         Ok::<_, String>(out)
     };
     // Replay budget-dependent declines without charging planning to execution.
@@ -161,11 +165,51 @@ pub(crate) fn query_form_pattern(q: &Query) -> (&'static str, Cow<'_, GraphPatte
 pub(crate) struct PlanGraphs<'a> {
     dataset: &'a Graph,
     pub(crate) active: Option<&'a Graph>,
+    #[cfg(not(target_arch = "wasm32"))]
+    path_groups: bool,
 }
 
 impl<'a> PlanGraphs<'a> {
-    pub(crate) fn new(dataset: &'a Graph) -> Self {
-        Self { dataset, active: Some(dataset) }
+    pub(crate) fn new(dataset: &'a Graph, _pattern: &GraphPattern, _ask: bool) -> Self {
+        Self {
+            dataset,
+            active: Some(dataset),
+            #[cfg(not(target_arch = "wasm32"))]
+            // Only ASK skips the projection check. CONSTRUCT and DESCRIBE
+            // evaluate their WHERE clause through the SELECT entry point.
+            path_groups: (_ask || exec::path_group::projected(_pattern))
+                && exec::path_group::enabled(_pattern),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn path_plan<'p>(
+        self, p: &'p GraphPattern, capped: bool,
+    ) -> Option<exec::path_group::Plan<'p>> {
+        if !self.path_groups {
+            return None;
+        }
+        exec::path_group::preview(self.active?, p, capped)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn path_probe(self, p: &GraphPattern, capped: bool) -> Option<&'static str> {
+        let GraphPattern::Join { left, right } = p else { return None };
+        (capped && self.path_groups && self.active.is_some()
+            && exec::path_group::can_plan()
+            && exec::is_conjunctive(left)
+            && matches!(right.as_ref(), GraphPattern::Path { .. }))
+            .then_some("Join (capped left first, path may use its keys)")
+    }
+
+    /// The graph of `GRAPH ?g` supplies the estimates only at execution.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn path_deferred(self, p: &GraphPattern) -> Option<&'static str> {
+        (self.path_groups
+            && self.active.is_none()
+            && matches!(p, GraphPattern::Join { .. })
+            && exec::path_group::joins_path(p))
+            .then_some("Join (graph-specific plan deferred until execution)")
     }
 
     pub(crate) fn with_graph<T>(
@@ -189,7 +233,7 @@ impl<'a> PlanGraphs<'a> {
                 })
             }
         };
-        render(PlanGraphs { dataset, active })
+        render(PlanGraphs { active, ..self })
     }
 }
 
@@ -273,7 +317,31 @@ fn render_pattern(graphs: PlanGraphs<'_>, p: &GraphPattern, out: &mut String, d:
             render_pattern(graphs, inner, out, d + 1, first)
         }
         GraphPattern::Join { left, right } => {
-            line("Join (hash/merge on shared variables; compatibility join if optional vars overlap)".into());
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(plan) = graphs.path_plan(p, cap.is_some()) {
+                line(format!("{} (predicted)", plan.label()));
+                for (operand, bound) in plan.operands() {
+                    if let (true, GraphPattern::Path { subject, path, object }) = (bound, operand) {
+                        let _ = writeln!(out, "{}PropertyPath {subject} {path} {object} (bound)", indent(d + 1));
+                    } else {
+                        render_pattern(graphs, operand, out, d + 1, None)?;
+                    }
+                }
+                return Ok(());
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let (Some(label), GraphPattern::Path { subject, path, object }) =
+                (graphs.path_probe(p, cap.is_some()), right.as_ref())
+            {
+                line(label.into());
+                render_pattern(graphs, left, out, d + 1, first)?;
+                let _ = writeln!(out, "{}PropertyPath {subject} {path} {object}", indent(d + 1));
+                return Ok(());
+            }
+            let label = "Join (hash/merge on shared variables; compatibility join if optional vars overlap)";
+            #[cfg(not(target_arch = "wasm32"))]
+            let label = graphs.path_deferred(p).unwrap_or(label);
+            line(label.into());
             render_pattern(graphs, left, out, d + 1, first)?;
             render_pattern(graphs, right, out, d + 1, second)
         }
