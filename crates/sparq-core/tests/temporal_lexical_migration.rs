@@ -1,7 +1,7 @@
 // Recompute stale temporal values without rewriting the RDF archive.
 #![cfg(feature = "mmap")]
 
-use oxrdf::{Literal, Term, vocab::xsd};
+use oxrdf::{vocab::xsd, Literal, Term};
 use sparq_core::Graph;
 use std::{
     collections::BTreeMap,

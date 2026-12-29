@@ -877,7 +877,10 @@ fn a_failed_staging_removes_its_partial_copy_and_keeps_the_store_writable() {
         let (list, base) = (new.join("named.bin.tmp"), new.join("dict-terms.bin"));
         fault::fail_when(move |step, p| {
             let hit = step == "rename" && p == list;
-            assert!(!hit || base.exists(), "the injected failure left no partial copy");
+            assert!(
+                !hit || base.exists(),
+                "the injected failure left no partial copy"
+            );
             hit
         });
         if restore {

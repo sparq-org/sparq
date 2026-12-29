@@ -5017,6 +5017,26 @@ ex:bob
         assert_eq!(tagged(&g1), 2, "{doc}");
     }
 
+    // The writers use native JSON numbers for integers, also beyond the range where a double
+    // is exact.
+    #[test]
+    fn large_integers_survive_a_round_trip() {
+        let integer = "http://www.w3.org/2001/XMLSchema#integer";
+        let g0 = Graph::load_str(
+            &format!(
+                r#"<http://ex/a> <http://ex/p> "9007199254740993"^^<{integer}> ,
+                   "-1050118621198921729"^^<{integer}> , "123456789012345678901234"^^<{integer}> ."#
+            ),
+            "turtle",
+        )
+        .unwrap();
+        for form in [JsonLdForm::Expanded, JsonLdForm::Compacted] {
+            let doc = graph_to_jsonld(&g0, form);
+            let back = Graph::load_str(&doc, "jsonld").unwrap();
+            assert_eq!(nt_sorted(&back), nt_sorted(&g0), "{doc}");
+        }
+    }
+
     // Type maps holding node objects are written as plain properties, which sparq's
     // reader can load; type maps of bare references stay.
     #[test]

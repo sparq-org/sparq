@@ -1,6 +1,6 @@
 // Raw RDF temporal lexicals are validated without construction normalization.
 use sparq_core::temporal::{
-    ExactTemporal, ExactTimeline, Temporal, Timeline, year_within_capacity,
+    year_within_capacity, ExactTemporal, ExactTimeline, Temporal, Timeline,
 };
 
 const DATETIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";

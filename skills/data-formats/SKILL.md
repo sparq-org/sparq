@@ -219,9 +219,8 @@ use sparq_core::Graph;
 //   `sparq-cli` and `sparq-server` BINARIES enable `jsonld` by DEFAULT (a maintainer-directed
 //   exception), so they read/write JSON-LD out of the box; a library embedder opts in explicitly.
 //   Every JSON-LD loader (`load_reader` included: it reads JSON-LD whole first) refuses, with an
-//   `Err` and before parsing, a document whose arrays and objects nest more than 128 levels deep,
-//   whose `@context` chains term definitions more than 128 long or holds an array of more than
-//   128 entries, or that uses `@import` (`sparq_jsonld::untrusted`).
+//   `Err`, a document whose arrays and objects nest about 128 levels deep, whose `@context` chains
+//   term definitions that long, or that expands far beyond its size.
 //   sq-f47w1 (survey §B1): RDF/XML ("rdfxml"/"rdf-xml"/"application/rdf+xml")
 //   likewise needs the OPT-IN `rdfxml` feature on `sparq-core` (OFF by default — it links
 //   `oxrdfxml`/`quick-xml`, kept off the lean wasm bundle); without it those strings error
@@ -738,7 +737,7 @@ expanded `@id`. The compaction is **lossless** — every coercion is invertible 
 `@context`, so a JSON-LD-to-RDF round-trip reconstructs the original dataset (list cells typed
 `rdf:List`, referenced from another graph, naming a graph or used as a type stay explicit nodes;
 `rdf:JSON` literals stay typed strings with their exact lexical form; a predicate whose `@vocab`
-suffix holds a `:` keeps its full IRI; an empty named graph is kept as `{"@id":…,"@graph":[]}`; when a `@type` map would hold a node object, which sparq's oxjsonld reader cannot load, the output is redone with that context's `@type` containers removed, and the emitted `@context` shows it). *Scope:* this is the fromRdf-then-compact (serialise) path — sparq always
+suffix holds a `:` keeps its full IRI; an empty named graph is kept as `{"@id":…,"@graph":[]}`; when a `@type` map would hold a node object, which some processors cannot read, the output is redone with that context's `@type` containers removed, and the emitted `@context` shows it). *Scope:* this is the fromRdf-then-compact (serialise) path — sparq always
 emits RDF, so the input is a `Graph`, not an arbitrary remote document. Scoped and type-scoped
 contexts, `@propagate` and `@protected` follow the W3C algorithm; a remote `@context` or `@import` is
 never fetched, so such a context yields the lossless expanded document instead (JSON-LD
@@ -1226,7 +1225,7 @@ Rules that follow:
 - **JSON-LD W3C conformance is RATCHETED (honest baseline, not 100%).** A ratcheted W3C
   JSON-LD 1.1 conformance gate (sq-oy1f.2 + sq-3uos5 + sq-oy1f.19 + sq-oy1f) drives the official
   `w3c/json-ld-api` suite AND the SEPARATE `w3c/json-ld-framing` suite through the real paths:
-  **toRdf** through the `jsonld` parser (oxjsonld), and **fromRdf**, **expand**, **flatten**,
+  **toRdf**, whose result each entry's load into a `Graph` must equal, and **fromRdf**, **expand**, **flatten**,
   **compact** + **frame** through the **native `sparq-jsonld` document pipeline**
   (`sparq_jsonld::from_rdf()` sq-oy1f.28 / `expand()` sq-kk1mq / `flatten()` sq-oy1f.26 /
   `compact::compact()` sq-oy1f.27 / `frame::frame()` sq-oy1f.29). **toRdf** compares the parsed
@@ -1237,10 +1236,8 @@ Rules that follow:
   are JSON-LD normal forms / a SELECT+RESHAPE (they drop/merge/prune/fill), so the oracle anchors on
   the expected document, not the input; **fromRdf** additionally keeps the round-trip leg where
   §8.1 is lossless. The floors only RISE; they reflect ACTUAL current pass
-  counts, not full conformance — the
-  remaining toRdf divergences are documented oxjsonld limits (remote/`@import` `@context` needs a
-  `LoadDocumentCallback`; `expandContext`/`rdfDirection` options not applied; a few
-  base-normalization edge cases + leniently-accepted negative tests), and fromRdf skips the
+  counts, not full conformance. Every toRdf case that JSON-LD 1.1 applies to passes. A `Graph` load
+  takes no `expandContext` or `rdfDirection` and refuses remote contexts, and fromRdf skips the
   one JSON-LD-1.0-only positive. The **compact** lane was RE-PINNED off the old engine-writer
   self-reparse oracle (which measured RDF losslessness of `graph_to_jsonld_compact`, not the
   Compaction Algorithm) onto the spec algorithm against the expected document, a strictly
