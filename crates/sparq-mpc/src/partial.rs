@@ -135,8 +135,8 @@ pub enum MpcError {
     /// and this is NEVER returned there — see
     /// [`crate::robust::reconstruct_robust`]. A checked input sharing
     /// ([`crate::coin_toss`]) that is refused also returns this error. There
-    /// `cheaters` holds only the parties that the broadcast messages prove to have
-    /// deviated, and `detail` names the pairs in dispute.
+    /// `cheaters` lists the owner if at fault, then the receivers that withheld
+    /// verdicts, each party once. An outside owner appears only in `detail`.
     Tampered { detail: String, cheaters: Vec<u64> },
     /// **No registered backend satisfies the stated security requirement** — the
     /// fail-closed result of [`crate::backend::BackendRegistry::select`] (sq-a6p1).

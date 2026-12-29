@@ -194,7 +194,7 @@ cat <<EOF
     archives bundle .... ${CLI_BUNDLE} — ${cli_verified} asset(s) verified
     artifacts bundle ... ${ARTIFACTS_BUNDLE} — ${artifacts_verified} asset(s) verified
     SHA256SUMS ......... verifies, and lists both bundles
-    verifier ........... $("$SLSA_VERIFIER" version 2>&1 | head -1 || echo "unknown")
+    verifier ........... $("$SLSA_VERIFIER" version 2>&1 | sed -n '1p' || echo "unknown")
 
     Scope of this result: the PROVENANCE over these bytes is unforgeable by the build
     (SL-B3-b). It is NOT a claim that the artifacts were built inside a trusted builder
