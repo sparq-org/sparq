@@ -33,20 +33,24 @@ interface PolicyModule {
 export class PolicyEngineError extends Error {}
 
 let modulePromise: Promise<PolicyModule> | null = null;
+let failedLoads = 0;
 
 /** Loads the bundle once. A failed load is forgotten, so a later call tries again. */
 export function loadPolicyEngine(): Promise<PolicyModule> {
   modulePromise ??= (async () => {
     const base = `${process.env.NEXT_PUBLIC_BASE_PATH ?? "/sparq"}/wasm/policy`;
+    // A browser may keep a failed import for the life of the page, so a retry needs a new URL.
+    const retry = failedLoads > 0 ? `?retry=${failedLoads}` : "";
     try {
       const mod = (await import(
-        /* webpackIgnore: true */ `${base}/sparq_policy_wasm.js`
+        /* webpackIgnore: true */ `${base}/sparq_policy_wasm.js${retry}`
       )) as PolicyModule;
       const wasm = new URL(`${base}/sparq_policy_wasm_bg.wasm`, window.location.origin);
       await mod.default({ module_or_path: wasm });
       return mod;
     } catch (cause) {
       modulePromise = null;
+      failedLoads += 1;
       throw new PolicyEngineError("The policy engine did not load.", { cause });
     }
   })();
