@@ -27,6 +27,10 @@
 //!   change), so the native incremental `TextIndex::apply_delta` mirror has no
 //!   corresponding wrapper path; lazy rebuild is the policy that matches.
 //!
+//! * `Graph.serialize` writes Turtle / TriG / N-Quads / N-Triples and every JSON-LD form;
+//!   the module functions `expand` / `compact` / `flatten` / `frame` transform JSON-LD
+//!   documents with pyld's signatures and option names (`sparq_jsonld`).
+//!
 //! Long-running engine calls release the GIL (`py.detach`) so other Python
 //! threads keep running during parse / query / reasoning.
 //!
@@ -56,6 +60,7 @@ use spargebra::Query;
 
 #[cfg(feature = "arrow")]
 mod arrow_export;
+mod jsonld;
 mod term_render;
 
 /// Map an engine `Err(String)` (parse/eval failure) to a Python `ValueError`.
@@ -334,6 +339,31 @@ impl Graph {
             .detach(|| CoreGraph::load_dataset(&text, &fmt))
             .map_err(engine_err)?;
         Ok(Graph { inner, text: None })
+    }
+
+    /// Serialise the graph to a string.
+    ///
+    /// `format` is one of `"turtle"`, `"turtle-pretty"`, `"trig"`, `"trig-pretty"`,
+    /// `"nquads"`, `"ntriples"`, or a JSON-LD form: `"jsonld"` (expanded),
+    /// `"jsonld-flattened"`, `"jsonld-compacted"` (prefixes only), `"jsonld-compact"`
+    /// (against `context`) and `"jsonld-framed"` (by `frame`). `"jsonld-pretty"`,
+    /// `"jsonld-pretty-flattened"`, `"jsonld-pretty-compacted"`, `"jsonld-compact-pretty"` and
+    /// `"jsonld-framed-pretty"` are indented. Turtle and N-Triples hold the default graph
+    /// only; the others hold every graph.
+    ///
+    /// `context` and `frame` are JSON-compatible values. `options` takes the pyld option names
+    /// (see `sparq.expand`) for the JSON-LD forms other than `"jsonld-compacted"`. A context or
+    /// frame that the processor rejects raises `JsonLdError`.
+    #[pyo3(signature = (format="turtle", *, context=None, frame=None, options=None))]
+    fn serialize(
+        &self,
+        py: Python<'_>,
+        format: &str,
+        context: Option<&Bound<'_, PyAny>>,
+        frame: Option<&Bound<'_, PyAny>>,
+        options: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<String> {
+        jsonld::serialize_graph(py, self.live()?, format, context, frame, options)
     }
 
     /// Parse a Notation3 document (facts + `{ premise } => { conclusion }` rules)
@@ -768,6 +798,11 @@ fn sparq(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Graph>()?;
     m.add_class::<QueryResult>()?;
     m.add_class::<Term>()?;
+    m.add("JsonLdError", m.py().get_type::<jsonld::JsonLdError>())?;
+    m.add_function(wrap_pyfunction!(jsonld::expand, m)?)?;
+    m.add_function(wrap_pyfunction!(jsonld::compact, m)?)?;
+    m.add_function(wrap_pyfunction!(jsonld::flatten, m)?)?;
+    m.add_function(wrap_pyfunction!(jsonld::frame, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

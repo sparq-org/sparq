@@ -23,12 +23,14 @@
 //!    ├─ split           → unsecured document | proof
 //!    ├─ proof config    = proof − proofValue, @context ← document.@context   (DI §3.2.2)
 //!    ├─ multibase       → proofValue (`z` or `u` by suite) → raw signature bytes
-//!    ├─ expand (oxjsonld, caller-supplied contexts, NO network) → RDF triples
+//!    ├─ expand (sparq-jsonld, caller-supplied contexts, NO network), refusing JSON
+//!    │  members that would not reach the signed RDF
+//!    ├─ expanded form (oxjsonld) → RDF triples
 //!    └─ verify_source_proof_by_token(credential, proof_config, cryptosuite, pk, sig)
 //! ```
 //!
 //! # No ambient network — the `contexts` allowlist (load-bearing)
-//! `oxjsonld` is driven with a `LoadDocumentCallback` backed **exclusively** by the
+//! Expansion reads remote contexts **exclusively** from the
 //! caller-supplied `contexts` slice, and a referenced `@context` URL that is not in
 //! it is refused by name. That slice *is* the allowlist: this crate opens no socket
 //! and links no HTTP client, matching `sparq_jsonld::NoopLoader`'s deny-by-default
@@ -63,7 +65,9 @@
 //! - **Not externally audited** (sq-qhy4). Off-circuit, ingest-time host
 //!   verification; asserts no in-circuit or query-soundness property.
 
-use crate::vc_bridge::{proof_iri, verify_source_proof_by_token, VcBridgeError};
+use crate::vc_bridge::{
+    proof_iri, verify_source_proof_by_token, VcBridgeError, VerifiedProofOptions,
+};
 use oxrdf::{GraphName, Triple};
 use serde_json::{Map, Value};
 
@@ -113,7 +117,8 @@ pub struct VcEnvelope {
 /// Every failure is a fail-closed `Err`, never a panic: malformed JSON, a missing
 /// or non-object `proof`, a `proof` array, a missing `cryptosuite` /
 /// `verificationMethod` / `proofPurpose` / `proofValue`, invalid timestamps, an
-/// incorrect multibase, an unavailable `@context`, or an expansion that escapes
+/// incorrect multibase, an unavailable `@context`, a JSON member that expansion drops
+/// (such as an unmapped term), a document above the limits of [`sparq_vc::jsonld`], or an expansion that escapes
 /// the default graph. The verification method must match its single expanded
 /// IRI verbatim. The type must be the string `"DataIntegrityProof"`. The purpose
 /// and any challenge or timestamps must also be JSON strings.
@@ -185,7 +190,7 @@ pub fn parse_vc_json(
     for field in ["created", "expires"] {
         if proof.contains_key(field) {
             let time = required_string(&proof, field)?;
-            sparq_vc::validate_created(time).map_err(|_| {
+            sparq_vc::validate_created_zoned(time).map_err(|_| {
                 VcBridgeError::MalformedVcJson(format!("invalid `proof.{field}` timestamp"))
             })?;
         }
@@ -234,31 +239,30 @@ pub fn parse_vc_json(
 /// from a JSON envelope instead of from triples. In particular the
 /// `ecdsa-rdfc-2019` curve profile (P-256/SHA-256 vs P-384/SHA-384) is still
 /// resolved from `issuer_pk`. After expansion, optional `dcterms:created` and
-/// `sec:expiration` each require a single valid `xsd:dateTime`. Their signed
-/// spelling is preserved.
+/// `sec:expiration` each require a single valid `xsd:dateTime` with a time zone. Their
+/// signed spelling is preserved.
 ///
 /// `issuer_pk` is the **already-resolved** verification key (Ed25519 32B,
-/// ML-DSA-44 1312B or ECDSA SEC1). Check [`VcEnvelope::verification_method`] on the returned envelope names
-/// the key you resolved — this function does not, and a proof that verifies under
-/// a key you chose says nothing about the issuer you *expected*.
-///
-/// Returns the envelope on success so the caller can go on to re-commit with
-/// [`crate::vc_bridge::ingest_verified_vc`]. Asserts no in-circuit /
+/// ML-DSA-44 1312B or ECDSA SEC1). Returns the envelope, so that the caller can re-commit
+/// with [`crate::vc_bridge::ingest_verified_vc`], and the signed proof options. Check
+/// that their verification method names the key you resolved, that the purpose and issuer
+/// are the ones you expect, and the clock with [`sparq_vc::check_validity`] — this
+/// function does none of these. Asserts no in-circuit /
 /// query-soundness property (sq-qhy4).
 pub fn verify_vc_json(
     vc_json: &str,
     contexts: &[(&str, &str)],
     issuer_pk: &[u8],
-) -> Result<VcEnvelope, VcBridgeError> {
+) -> Result<(VcEnvelope, VerifiedProofOptions), VcBridgeError> {
     let envelope = parse_vc_json(vc_json, contexts)?;
-    verify_source_proof_by_token(
+    let options = verify_source_proof_by_token(
         &envelope.credential,
         &envelope.proof_config,
         &envelope.cryptosuite,
         issuer_pk,
         &envelope.signature,
     )?;
-    Ok(envelope)
+    Ok((envelope, options))
 }
 
 /// Read a required string member of the proof object, fail-closed on absent or
@@ -305,68 +309,30 @@ fn decode_multibase_base58btc(proof_value: &str) -> Result<Vec<u8>, VcBridgeErro
 
 /// Expand a JSON-LD document to the RDF triples the DI transform canonicalises.
 ///
-/// Remote `@context` resolution is restricted to `contexts` (see the module docs);
+/// [`sparq_vc::jsonld::expand`] bounds the expansion and refuses members that would
+/// not reach the signed RDF. Remote `@context` resolution is restricted to `contexts` (see the module docs);
 /// `what` names the half being expanded so an error says which one failed.
 fn expand_to_triples(
     document: &Value,
     contexts: &[(&str, &str)],
     what: &str,
 ) -> Result<Vec<Triple>, VcBridgeError> {
-    // The callback must be `'static`, so the allowlist is copied into it.
-    let allowlist: Vec<(String, String)> = contexts
-        .iter()
-        .map(|(url, doc)| ((*url).to_string(), (*doc).to_string()))
-        .collect();
-
-    let json = serde_json::to_vec(document).map_err(|e| {
-        VcBridgeError::MalformedVcJson(format!("could not re-serialize the {}: {}", what, e))
+    let expanded = sparq_vc::jsonld::expand(document, contexts).map_err(|e| {
+        let why = format!("the {}: {}", what, e);
+        match e {
+            sparq_vc::jsonld::JsonLdRefusal::Expansion(_) => VcBridgeError::JsonLdExpansion(why),
+            _ => VcBridgeError::MalformedVcJson(why),
+        }
     })?;
 
-    // `oxjsonld` recurses per nesting level and per term-definition link: bound the document,
-    // each context, and all of them together (remote contexts are processed inside the
-    // context that names them) before it parses anything, and the memory and work that they take.
-    let refused = |e: sparq_jsonld::JsonParseError, whose: &str| {
-        VcBridgeError::JsonLdExpansion(format!("expanding the {what}: {whose} is refused: {e}"))
-    };
-    let (mut total, mut length) = (0, json.len());
-    for (url, document) in &allowlist {
-        length += document.len();
-        total += sparq_jsonld::untrusted::check_untrusted_jsonld(document.as_bytes())
-            .map_err(|e| refused(e, &format!("remote @context <{url}>")))?
-            .total();
-    }
-    let remote: Vec<_> = contexts.iter().map(|(url, document)| (*url, document.as_bytes())).collect();
-    total += sparq_jsonld::untrusted::check_untrusted_jsonld_with_contexts(&json, 0, &remote)
-        .map_err(|e| refused(e, "the document"))?
-        .total();
-    if total > 2 * sparq_jsonld::json::MAX_UNTRUSTED_NESTING {
-        return Err(VcBridgeError::JsonLdExpansion(format!(
-            "expanding the {what}: the document and its contexts together nest or chain term \
-             definitions too deeply"
-        )));
-    }
-
-    let parser = oxjsonld::JsonLdParser::new()
-        .for_slice(&json)
-        .with_load_document_callback(move |url, _options| {
-            match allowlist.iter().find(|(iri, _)| iri == url) {
-                Some((iri, document)) => Ok(oxjsonld::JsonLdRemoteDocument {
-                    document: document.as_bytes().to_vec(),
-                    document_url: iri.clone(),
-                }),
-                // Fail-closed: the supplied slice IS the allowlist. Name the URL so
-                // the caller knows exactly which context it has to pass in.
-                None => Err(format!(
-                    "remote @context <{}> was not supplied to the VC bridge (it performs no \
-                     network access; retrieve the context yourself and pass it in `contexts`)",
-                    url
-                )
-                .into()),
-            }
-        });
+    // The expanded text has no `@context`, so this parser loads nothing.
+    sparq_jsonld::untrusted::check_untrusted_jsonld(expanded.as_bytes()).map_err(|e| {
+        VcBridgeError::JsonLdExpansion(format!("the expanded {what} is refused: {e}"))
+    })?;
+    let parser = oxjsonld::JsonLdParser::new().for_slice(expanded.as_bytes());
 
     let mut triples = Vec::new();
-    for quad in sparq_jsonld::untrusted::limited(length, parser) {
+    for quad in sparq_jsonld::untrusted::limited(expanded.len(), parser) {
         let quad = quad.map_err(|e| {
             VcBridgeError::JsonLdExpansion(format!("expanding the {}: {}", what, e))
         })?;
@@ -482,7 +448,12 @@ mod tests {
     #[test]
     fn signed_vc_json_verifies_and_reaches_the_commitment_pipeline() {
         let (vc, pk) = signed_eddsa_vc(CONTEXT);
-        let env = verify_vc_json(&vc, &[], &pk).expect("a genuine VC envelope must verify");
+        let (env, options) =
+            verify_vc_json(&vc, &[], &pk).expect("a genuine VC envelope must verify");
+        assert_eq!(options.verification_method, env.verification_method);
+        assert_eq!(options.purpose, "https://w3id.org/security#assertionMethod");
+        assert_eq!(options.created.as_deref(), Some("2023-02-24T23:36:38Z"));
+        assert_eq!((options.expires, options.issuer), (None, None));
 
         // The envelope carries the proof metadata verbatim, for the caller's own
         // verification-method binding check.
@@ -537,7 +508,7 @@ mod tests {
     fn mldsa44_json_binds_the_suite_key_and_registry_entry() {
         let suite = VcCryptosuite::Mldsa44Rdfc2024;
         let (json, key) = signed_mldsa44_vc();
-        let env = verify_vc_json(&json, &[], &key).unwrap();
+        let (env, _) = verify_vc_json(&json, &[], &key).unwrap();
         let ingested = ingest_verified_vc(
             NamedNode::new("urn:vc:example").unwrap(),
             &env.credential,
@@ -580,7 +551,7 @@ mod tests {
     }
 
     fn check_signed_options(original: &Value, key: &[u8]) {
-        let valid = verify_vc_json(&original.to_string(), &[], key).unwrap();
+        let (valid, _) = verify_vc_json(&original.to_string(), &[], key).unwrap();
         let reject = |field: &str, value: Value| {
             let mut changed = original.clone();
             changed["proof"][field] = value;
@@ -613,11 +584,13 @@ mod tests {
         reject("expires", serde_json::json!([]));
         for field in ["created", "expires"] {
             let mut changed = original.clone();
-            changed["proof"][field] = "2023-02-29T23:36:38Z".into();
-            assert!(matches!(
-                parse_vc_json(&changed.to_string(), &[]),
-                Err(VcBridgeError::MalformedVcJson(msg)) if msg.contains(field)
-            ));
+            for time in ["2023-02-29T23:36:38Z", "2023-02-24T23:36:38"] {
+                changed["proof"][field] = time.into();
+                assert!(matches!(
+                    parse_vc_json(&changed.to_string(), &[]),
+                    Err(VcBridgeError::MalformedVcJson(msg)) if msg.contains(field)
+                ));
+            }
         }
     }
 
@@ -733,7 +706,7 @@ mod tests {
             .to_vec();
         let vc = vc_json(CONTEXT, "ecdsa-rdfc-2019", &multibase_z(&sig.to_bytes()));
 
-        let verified = verify_vc_json(&vc, &[], &pk).expect("P-384 VC envelope must verify");
+        let (verified, _) = verify_vc_json(&vc, &[], &pk).expect("P-384 VC envelope must verify");
         assert_eq!(verified.signature.len(), 96);
 
         // Mutation: the SAME JSON under a P-256 key cannot verify (and the widths
@@ -812,6 +785,59 @@ mod tests {
         ));
     }
 
+    // The check and the conversion to RDF must read the contexts in the same way.
+    #[test]
+    fn a_type_scoped_null_does_not_reach_a_nested_node() {
+        let document = |name: Value| {
+            let mut nested = serde_json::json!({"@id": "urn:b"});
+            nested["name"] = name;
+            serde_json::json!({
+                "@context": {
+                    "name": "urn:name", "link": "urn:link",
+                    "Hides": {"@id": "urn:Hides", "@context": {"name": null}}
+                },
+                "@type": "Hides", "link": nested
+            })
+        };
+        let triples = |name| expand_to_triples(&document(name), &[], "credential").unwrap();
+        assert_eq!(triples("a".into()).len(), 3);
+        assert_eq!(triples(serde_json::json!([])).len(), 2);
+    }
+
+    /// A member added after signing which expansion drops leaves the signed RDF unchanged.
+    #[test]
+    fn members_that_expansion_drops_are_refused() {
+        let (vc, pk) = signed_eddsa_vc(CONTEXT);
+        let original: Value = serde_json::from_str(&vc).unwrap();
+        for (path, value) in [
+            ("/credentialSubject", serde_json::json!({"role": "admin"})),
+            ("/credentialSubject", serde_json::json!({"alumniOf": null})),
+            ("/proof", serde_json::json!({"nonce": "n"})),
+            ("", serde_json::json!({"type": "Unmapped"})),
+        ] {
+            let mut changed = original.clone();
+            let target = changed.pointer_mut(path).unwrap().as_object_mut().unwrap();
+            target.extend(value.as_object().unwrap().clone());
+            assert!(
+                matches!(
+                    verify_vc_json(&changed.to_string(), &[], &pk),
+                    Err(VcBridgeError::MalformedVcJson(_))
+                ),
+                "{path} {value}"
+            );
+        }
+        let deep = (0..sparq_vc::jsonld::MAX_DEPTH).fold(
+            serde_json::json!("a"),
+            |v, _| serde_json::json!({"alumniOf": v}),
+        );
+        let mut changed = original;
+        changed["credentialSubject"] = deep;
+        assert!(matches!(
+            parse_vc_json(&changed.to_string(), &[]),
+            Err(VcBridgeError::MalformedVcJson(msg)) if msg.contains("limit")
+        ));
+    }
+
     // --- the context allowlist ---------------------------------------------------
 
     #[test]
@@ -822,7 +848,7 @@ mod tests {
         // Supplied: verifies, and produces the SAME RDF as the inline form (the
         // context is the same document, so the hashed bytes must agree).
         let ctx_doc = context_document();
-        let env = verify_vc_json(&vc, &[(CONTEXT_URL, &ctx_doc)], &pk)
+        let (env, _) = verify_vc_json(&vc, &[(CONTEXT_URL, &ctx_doc)], &pk)
             .expect("an allowlisted context must resolve");
         let (inline_vc, _) = signed_eddsa_vc(CONTEXT);
         let inline = parse_vc_json(&inline_vc, &[]).unwrap();

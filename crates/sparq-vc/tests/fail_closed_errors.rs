@@ -71,6 +71,7 @@ mod did_web {
     use sparq_vc::did::{DidDocumentFetcher, DidError, DidResolver, DidWebResolver};
 
     const DID: &str = "did:web:example.test";
+    const METHOD: &str = "did:web:example.test#key";
 
     struct StubFetcher(Result<&'static str, &'static str>);
 
@@ -86,7 +87,7 @@ mod did_web {
         let resolver = DidWebResolver::new(StubFetcher(Err("transport unavailable")));
 
         assert_eq!(
-            resolver.resolve_str(DID).unwrap_err(),
+            resolver.resolve_str(METHOD).unwrap_err(),
             DidError::FetchFailed("transport unavailable".to_string())
         );
     }
@@ -94,7 +95,7 @@ mod did_web {
     #[test]
     fn resolver_rejects_malformed_and_keyless_documents() {
         let malformed = DidWebResolver::new(StubFetcher(Ok("not JSON")));
-        match malformed.resolve_str(DID) {
+        match malformed.resolve_str(METHOD) {
             Err(DidError::NoIssuerKey(message)) => assert!(
                 message.starts_with(DID),
                 "malformed document error omitted DID: {message}"
@@ -102,11 +103,13 @@ mod did_web {
             other => panic!("expected NoIssuerKey for malformed JSON, got {other:?}"),
         }
 
-        let keyless = DidWebResolver::new(StubFetcher(Ok(r#"{"verificationMethod": []}"#)));
-        assert_eq!(
-            keyless.resolve_str(DID).unwrap_err(),
-            DidError::NoIssuerKey(DID.to_string())
-        );
+        let keyless = DidWebResolver::new(StubFetcher(Ok(
+            r#"{"id": "did:web:example.test", "verificationMethod": []}"#,
+        )));
+        assert!(matches!(
+            keyless.resolve_str(METHOD),
+            Err(DidError::NoIssuerKey(message)) if message.starts_with(DID)
+        ));
     }
 
     #[test]
