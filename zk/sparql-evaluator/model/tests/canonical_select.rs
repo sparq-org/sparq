@@ -202,7 +202,7 @@ fn labels_and_input_order_never_show_in_a_bag() {
         }
         all
     };
-    // One tied group each. The last two need the issuer.
+    // One tied group each. The first and the last two need the issuer.
     for (table, issuer) in [
         // Nodes in two columns, and rows that differ partly in repeated nodes.
         (&[[0, 1], [2, 0], [3, 4], [5, 3]][..], true),
