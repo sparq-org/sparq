@@ -11,6 +11,10 @@ ci-fast passes on that head, or at once if the run cannot be read or refreshed.
 The hold lasts through reruns until its deadline. A repaired head keeps its
 place. Only merge-now.sh can authorize a merge, from fresh reads.
 
+A green ci-fast is stale once main changes a crate of the pull request, or a
+file under scripts/, .github/, ci/ or .config/ that the pull request changes
+too. For a file, docs-quality is repeated as well.
+
 Each PR lives in one replaceable file. A delayed directory listing can affect
 order, so neither the listing nor disappearance of a file is proof of a merge.
 """
@@ -33,7 +37,16 @@ HOLD = dt.timedelta(minutes=100)
 FORGET = dt.timedelta(hours=12)
 MAX_RERUNS = 3
 STALE, RUNNING, WAITS = 3, 4, 5
+# Main changed a file of the pull request: repeat both checks, or only docs-quality.
+STALE_FILES, STALE_DOCS = 6, 7
 REFRESH = "A re-run tests main as it is now"
+# The two checks, and the name of the one job of each.
+FAST, DOCS = "ci-fast", "docs-quality"
+JOBS = {FAST: "ci-fast", DOCS: "docs-quality quick-gates"}
+# What the script tests read. In docs/ or CHANGELOG.md nearly every pull request would repeat.
+TOOLING = ("scripts/", ".github/", "ci/", ".config/")
+AFTER_MAIN = (" If main caused it and main is fixed, re-run the failed job, "
+              "which tests current main.")
 SHA = re.compile(r"[0-9a-f]{40}")
 SOURCE = re.compile(r"\.(rs|toml|ts|tsx|js|nr)\Z")
 CRATE = re.compile(r"^(?:crates|vendor|gui|bindings|js|zk|proof-methods)/[^/]+/")
@@ -48,6 +61,10 @@ def now() -> dt.datetime:
 
 def crates(files: list[str]) -> set[str]:
     return {m[0] for f in files if SOURCE.search(f) and (m := CRATE.match(f))}
+
+
+def tooling(files: list[str]) -> set[str]:
+    return {f for f in files if f.startswith(TOOLING)}
 
 
 def invalid(pull: dict, sha: str) -> str:
@@ -87,7 +104,7 @@ def reviewed_link(run: dict, pull: dict, workflow: str) -> dict:
     return links[0]
 
 
-def docs_check(runs: list[dict], pull: dict, fixes: bool, reason: str) -> tuple[int, str] | None:
+def newest_docs(runs: list[dict], pull: dict) -> dict | None:
     if not runs:
         return None
     validate_runs(runs, pull["head"]["sha"])
@@ -95,7 +112,15 @@ def docs_check(runs: list[dict], pull: dict, fixes: bool, reason: str) -> tuple[
     if len(attempts) != len(runs):
         raise ValueError("docs-quality listing changed, try again")
     run = attempts[max(attempts)]
-    reviewed_link(run, pull, "docs-quality")
+    link = reviewed_link(run, pull, DOCS)
+    last = {r["id"]: max(o["run_attempt"] for o in runs if o["id"] == r["id"]) for r in runs}
+    return {**run, "base_sha": link["base"].get("sha"), "repeats": sum(n - 1 for n in last.values())}
+
+
+def docs_check(runs: list[dict], pull: dict, fixes: bool, reason: str) -> tuple[int, str] | None:
+    run = newest_docs(runs, pull)
+    if run is None:
+        return None
     status, result = run["status"], run["conclusion"]
     if status in ("queued", "in_progress", "waiting", "requested", "pending") and result is None:
         return None if fixes else (RUNNING, "waiting for docs-quality to finish")
@@ -175,23 +200,27 @@ class GitHub:
     def rerun(self, run: int) -> None:
         self.api(f"actions/runs/{run}/rerun", "-X", "POST")
 
-    def refresh_step(self, run: dict) -> str | None:
+    def refresh_step(self, run: dict, check: str = FAST) -> str | None:
         # The attempt's own steps reveal whether its workflow knows how to refresh.
         jobs = list(self.pages(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs", "jobs"))
-        if len(jobs) != 1 or jobs[0]["name"] != "ci-fast" or jobs[0]["conclusion"] != "success":
-            raise ValueError("cannot verify the ci-fast job")
+        passed = run["conclusion"] == "success"
+        if not jobs and not passed:
+            return None  # A run that never started has no job.
+        if (len(jobs) != 1 or jobs[0]["name"] != JOBS[check]
+                or (jobs[0]["conclusion"] == "success") != passed):
+            raise ValueError(f"cannot verify the {check} job")
         if jobs[0]["run_attempt"] != run["run_attempt"]:
-            raise ValueError("wrong ci-fast attempt")
+            raise ValueError(f"wrong {check} attempt")
         steps = [s for s in jobs[0]["steps"] if s["name"] == REFRESH]
         return steps[0]["conclusion"] if len(steps) == 1 else None
 
-    def can_retest(self, run: dict) -> bool:
+    def can_retest(self, run: dict, check: str = FAST) -> bool:
         if run["status"] != "completed":
             # A pending job has no result yet. Read the workflow on the fetched head.
-            workflow = self.git("show", f"{run['head_sha']}:.github/workflows/ci-fast.yml")
+            workflow = self.git("show", f"{run['head_sha']}:.github/workflows/{check}.yml")
             return workflow.returncode == 0 and sum(
                 line.strip() == f"- name: {REFRESH}" for line in workflow.stdout.splitlines()) == 1
-        return self.refresh_step(run) == ("skipped" if run["run_attempt"] == 1 else "success")
+        return self.refresh_step(run, check) == ("skipped" if run["run_attempt"] == 1 else "success")
 
     def git(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run(["git", "-C", self.dir, *args], capture_output=True,
@@ -307,7 +336,7 @@ def add(gh, pr: int, sha: str, title: str, message: str, at: dt.datetime, pull=N
         if old["sha"] == sha:
             if not e["side_check_ok"]:
                 e["side_check_ok"] = old.get("side_check_ok", "")
-            for key in ("hold_from", "reruns", "requested"):
+            for key in ("hold_from", "reruns", "requested", "requested_docs"):
                 if key in old:
                     e[key] = old[key]
     save(e)
@@ -340,38 +369,90 @@ class Queue:
             return "they conflict"
         return ""
 
-    def repeat(self, e: dict, run: dict) -> str:
-        attempt = [run["id"], run["run_attempt"]]
-        if e.get("requested") == attempt:
-            e["note"] = "ci-fast was already requested, check again when it finishes"
+    def after_main(self, run: dict, check: str) -> str:
+        """What to do when a check failed because of main. A hint must not change the verdict."""
+        try:
+            return AFTER_MAIN if self.gh.can_retest(run, check) else ""
+        except ERRORS:
+            return ""
+
+    def fast_failed(self, run: dict) -> str:
+        return (f"ci-fast ended as {run['conclusion']}, inspect the run and fix it."
+                + self.after_main(run, FAST))
+
+    def docs_blocked(self, e: dict, pull: dict, runs: list[dict], fixes: bool) -> str:
+        """The state while docs-quality stands in the way, or nothing."""
+        blocked = docs_check(runs, pull, fixes, e.get("side_check_ok", ""))
+        if not blocked:
+            return ""
+        code, e["note"] = blocked
+        if code == RUNNING:
             return "waiting"
-        if max(e["reruns"], run["repeats"]) >= MAX_RERUNS:
+        e["note"] += "." + self.after_main(newest_docs(runs, pull), DOCS)
+        return "stuck"
+
+    def repeat(self, e: dict, run: dict, docs: dict | None, code: int) -> str:
+        def attempt(r: dict) -> list[int]:
+            return [r["id"], r["run_attempt"]]
+
+        # What to start again, and where the entry keeps the attempt that it asked for.
+        todo = {} if code == STALE_DOCS else {FAST: (run, "requested")}
+        left_out = ""
+        if code != STALE and docs and docs["status"] == "completed":
+            if self.gh.can_retest(docs, DOCS):
+                todo[DOCS] = (docs, "requested_docs")
+            else:
+                left_out = " docs-quality was not repeated, because this branch cannot refresh it."
+        asked = " and ".join(todo) or DOCS
+        todo = {name: (r, key) for name, (r, key) in todo.items() if e.get(key) != attempt(r)}
+        if not todo:
+            e["note"] = f"already requested {asked} again, call again when that finishes"
+            return "waiting"
+        if max(e["reruns"], *(r["repeats"] for r, _ in todo.values())) >= MAX_RERUNS:
             e["note"] += " The three retries are used up. Update and review the head."
             return "stuck"
-        if not self.gh.can_retest(run):
+        if FAST in todo and not self.gh.can_retest(run):
             e["note"] += " This run cannot refresh main. Update and review the head."
             return "stuck"
-        if reason := invalid(self.gh.pull(e["pr"]), e["sha"]):
+        pull = self.gh.pull(e["pr"])
+        if reason := invalid(pull, e["sha"]):
             e["note"] = reason
             return "stuck"
         latest = self.gh.newest_run(e["sha"])
         if latest and latest["status"] == "completed" and latest["conclusion"] != "success":
-            e["note"] = f"ci-fast ended as {latest['conclusion']}, inspect the run and fix it"
+            e["note"] = self.fast_failed(latest)
             return "stuck"
-        if (not latest or [latest["id"], latest["run_attempt"]] != attempt
-                or latest["status"] != "completed" or latest.get("busy")
-                or latest["repeats"] >= MAX_RERUNS):
+        changed = (not latest or attempt(latest) != attempt(run)
+                   or latest["status"] != "completed" or latest.get("busy")
+                   or (FAST in todo and latest["repeats"] >= MAX_RERUNS))
+        if DOCS in todo and not changed:
+            runs = self.gh.docs_runs(e["sha"])
+            if state := self.docs_blocked(e, pull, runs, False):
+                return state
+            newest = newest_docs(runs, pull)
+            changed = (not newest or attempt(newest) != attempt(docs)
+                       or any(r["status"] != "completed" for r in runs))
+        if changed:
             e["note"] = "the head or check changed, check the review and run the command again"
             return "waiting"
         entry = load(entry_path(e["pr"]))
-        if not entry or entry["sha"] != e["sha"] or entry.get("requested") == attempt:
+        if (not entry or entry["sha"] != e["sha"]
+                or any(entry.get(key) == attempt(r) for r, key in todo.values())):
             e["note"] = "the queue entry changed, check the current head"
             return "stuck"
-        self.gh.rerun(run["id"])
-        e["requested"] = attempt
-        e["reruns"] += 1
-        e["hold_from"] = self.at.isoformat()
-        e["note"] = "main changed one of its crates, so ci-fast was started again"
+        why = "main changed one of its crates"
+        if code != STALE:
+            found = re.search(r"main changed .+? since the green run", e["note"])
+            why = found[0] if found else "main changed one of its files"
+        for count, (r, key) in enumerate(todo.values()):
+            self.gh.rerun(r["id"])
+            # Batch keeps this even when the next request fails.
+            e[key] = attempt(r)
+            if not count:
+                e["reruns"] += 1
+                e["hold_from"] = self.at.isoformat()
+        e["note"] = (f"{why}, so {' and '.join(todo)} {'were' if len(todo) > 1 else 'was'} "
+                     f"started again.{left_out}")
         return "waiting"
 
     def one(self, e: dict, holders: list[dict]) -> str:
@@ -393,7 +474,7 @@ class Queue:
         self.reserved[pr] = crates(self.gh.files(pr, pull["changed_files"]))
         run = self.gh.newest_run(sha)
         if run and run["status"] == "completed" and run["conclusion"] != "success":
-            e["note"] = f"ci-fast ended as {run['conclusion']}, inspect the run and fix it"
+            e["note"] = self.fast_failed(run)
             return "stuck"
         if not run or run["status"] != "completed" or run.get("busy"):
             if (run and run["status"] in ("queued", "in_progress") and run["conclusion"] is None
@@ -410,15 +491,14 @@ class Queue:
                 if why := self.in_the_way(e, after, holder):
                     e["note"] = f"waits for #{holder['pr']}, which is before it: {why}"
                     return "waiting"
-        blocked = docs_check(self.gh.docs_runs(sha), pull, e["fixes_main"] == "1", e.get("side_check_ok", ""))
-        if blocked:
-            code, e["note"] = blocked
-            return "waiting" if code == RUNNING else "stuck"
+        runs = self.gh.docs_runs(sha)
+        if state := self.docs_blocked(e, pull, runs, e["fixes_main"] == "1"):
+            return state
         code, e["note"] = self.gh.land(e)
         if code == 0:
             return "merged"
-        if code == STALE:
-            return self.repeat(e, run)
+        if code in (STALE, STALE_FILES, STALE_DOCS):
+            return self.repeat(e, run, newest_docs(runs, pull), code)
         return "waiting" if code in (RUNNING, WAITS) else "stuck"
 
     def drain(self) -> None:
