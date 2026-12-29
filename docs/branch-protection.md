@@ -297,8 +297,10 @@ each group there are, lists the exceptions, and fails when a new post-merge job 
 
 On other events the lanes add no wait of their own. But most workflows run once at a time per
 branch, so a schedule or a dispatch on `main` waits behind a push run of the same workflow,
-which may be waiting for a lane, and the next merge can replace it while it waits. When the
-result matters, dispatch on a branch at that commit.
+which may be waiting for a lane, and the next merge can replace it while it waits. For a commit
+you want to release, dispatch on a branch at that commit: the release gate accepts a run on any
+branch. That does not clear a red suite on `main`, because plain `scripts/main_health.py` reads
+only runs on `main`: dispatch on `main` and let the run wait its turn.
 
 A pull request therefore no longer shows what only those suites catch: a crate change that
 breaks the receipt verifier, `proof-methods` or a JavaScript package it feeds, the Solid
