@@ -727,6 +727,9 @@ impl StoredRequest {
     /// returned for this request. It has the form that [`Self::present`]
     /// makes for one holder. The computing parties choose when to release it.
     pub fn present_joint(&self, evidence: &Evidence) -> Result<Vec<u8>> {
+        if self.request.is_pq() {
+            return Err(Error::Key);
+        }
         let bytes = presentation(&self.request, evidence);
         if bytes.len() > self.request.max_bytes as usize || bytes.len() > MAX_PRESENTATION {
             return Err(Error::Capacity);

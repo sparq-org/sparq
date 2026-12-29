@@ -383,6 +383,7 @@ pub(crate) fn report(r: &ResourceReport) -> String {
         "iriBytes": r.iri_bytes,
         "pathEdges": r.path_edges,
         "publicProjection": r.public_projection,
+        "publicTail": r.public_tail,
         "work": r.work,
         "comparisonBits": r.comparison_bits,
         "steps": r.steps.iter().map(|s| json!({

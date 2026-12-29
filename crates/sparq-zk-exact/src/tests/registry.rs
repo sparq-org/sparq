@@ -844,6 +844,8 @@ fn registry_releases_are_bounded_and_have_a_public_tail() {
     let origin = local.request().domain.clone();
     let reply = local.present_pq(&origin, &wallet, &chosen(), clock.slot(), |_| Some(vec![0]));
     assert!(matches!(reply, Err(Error::Refused)));
+    // Nor does the service wrap evidence as a joint answer.
+    assert!(matches!(stored.present_joint(&good), Err(Error::Key)));
 }
 
 #[test]

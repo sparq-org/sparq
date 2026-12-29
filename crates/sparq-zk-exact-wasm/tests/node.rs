@@ -147,6 +147,7 @@ async fn answers_are_accepted_once_and_only_unchanged() {
     assert_eq!(request.carrier(), carrier);
     let report: serde_json::Value = serde_json::from_str(&request.explain()).unwrap();
     assert!(report["firstFailure"].is_null());
+    assert_eq!(report["publicTail"], false);
     let bytes = Present::new(&host).run(&request, &wallet(&issued)).unwrap();
     assert_eq!(host.get("second"), 6.0);
     assert!(bytes.len() as u64 <= report["encodedBytes"].as_u64().unwrap());

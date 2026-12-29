@@ -538,7 +538,8 @@ between it and native builds. Build the bindings from source.
   (`validityTime` and `earliestCreated` in milliseconds, `holderBinding` as a list of
   issuers where an empty list binds all, `status: {accepted, allowMissing}`). `from` and
   `until` are seconds. Set `allowedTypes` to `["https://licensing.example/vocab#DrivingLicence"]`.
-  Parse `explainTemplate(JSON.stringify(template))` for `encodedBytes` and `firstFailure`.
+  Parse `explainTemplate(JSON.stringify(template))` for `encodedBytes`, `firstFailure`
+  and `publicTail`, which is true if the verifier evaluates the final expressions itself.
 - JSON binary members use multibase `u`. Encode the bytes from `pinIssuers` for
   `trustList.content`. Pass the raw bytes to `readPinned` and `restorePinned`.
   Native issuers encode keys, credentials and registrations with `wire::encode_*`.

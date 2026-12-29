@@ -71,9 +71,13 @@ impl Approved {
         if origin != req.domain {
             return Err(Error::Refused);
         }
+        // The parties make a Groth16 proof.
+        if req.is_pq() {
+            return Err(Error::UnsupportedChecks);
+        }
         let plan = self.validated(req)?;
         let shape = req.shape_for(&plan);
-        if shape.pq || shape.linkable || shape.holder || shape.status || req.input_commitment.is_some() {
+        if shape.linkable || shape.holder || shape.status || req.input_commitment.is_some() {
             return Err(Error::UnsupportedChecks);
         }
         let program = shape.program.clone().ok_or(Error::UnsupportedQuery)?;
