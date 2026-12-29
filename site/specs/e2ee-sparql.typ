@@ -689,11 +689,14 @@ This replaces the replica's state, unlike the epoch change of SPARQL-CRDT.
   existing quad or reuse a dot for another quad. If the replica identifier of the old envelope is in use by
   another store (`ED-13`), or one of its dots is live for a quad that the envelope did not add with it,
   its dots can already stand for other quads. The writer #must then use its new
-  replica identifier and a fresh dot for each entry of `adds`. For each dot in `removes`, it #must also
-  name every dot that has stood for the same addition of that quad, now or earlier, because an earlier
-  envelope can count again. From these it #must omit a dot of its own replica identifiers that is live for another
-  quad, and one that is live for no quad if the replica identifier is in such use. It #must put every dot it names
-  in `basis`. It #must keep dots of other replica identifiers unchanged.
+  replica identifier and a fresh dot for each entry of `adds`.
+
+  A writer can make an edit again more than once, and an earlier envelope, or a dot that was not live,
+  can count again when another transition wins. Therefore `removes` #must always name the dots that any
+  earlier envelope of the same edit removed, and every dot that has stood for the same addition of the
+  same quad. From these the writer #must omit a dot of its own replica identifiers that is live for
+  another quad, and one that is live for no quad if the replica identifier is in such use. It #must put
+  every dot it names in `basis`. It #must keep dots of other replica identifiers unchanged.
   It #must omit entries of `removes` that have no dots left. If the edit is empty, it #mustnot publish
   an envelope or list the edit as lost again. A writer #mustnot report an edit as made again if its
   own dataset skips the new envelope.

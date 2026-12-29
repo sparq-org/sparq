@@ -729,8 +729,7 @@ impl<S: Store> Client<S> {
                 if self.kept.contains_key(&id) {
                     self.held.forget(&id);
                 } else {
-                    let max = self.settings.repo.max_quarantined;
-                    self.held.release(id, max);
+                    self.held.release(id, &self.settings.repo);
                 }
             }
         }
@@ -1360,6 +1359,40 @@ mod tests {
                 assert!(keys.open(c.store.clone()).gaps().is_empty());
             }
         }
+    }
+
+    #[test]
+    fn copies_that_a_waiting_child_names_are_limited_in_bytes() {
+        let keys = Keys::new();
+        let k_read = &keys.epochs[0].1;
+        let mut a = keys.open(MemoryStore::default());
+        let text = "x".repeat(10_000);
+        let quads = (0..10).map(|i| format!("<urn:s> <urn:p> \"{i}{text}\" . "));
+        let request = format!("INSERT DATA {{ {} }}", quads.collect::<String>());
+        let big = update(&mut a, &request);
+        let copies = [0; 9].map(|_| reseal(&a, k_read, &big));
+
+        // One commit that names them all and one that never comes.
+        let mut draft = a.repo.as_ref().unwrap().draft(vec![b"x".to_vec()]).unwrap();
+        draft.parents = copies.iter().map(|c| c.sealed.id().unwrap()).collect();
+        draft.parents.push(CommitId::random());
+        draft.parents.sort();
+        let child = CommitRecord {
+            sealed: draft.seal(k_read, &keys.member).unwrap(),
+            ..big.clone()
+        };
+
+        let mut settings = Settings::default();
+        settings.repo.max_quarantined_bytes = 500_000;
+        let mut c = keys.open_with(MemoryStore::default(), settings);
+        for record in [&big, &child].into_iter().chain(&copies) {
+            admit(&mut c, record);
+        }
+        let named = c.held.len() - 1;
+        assert!((1..=4).contains(&named), "{named}");
+        // One that is here already takes no more room when it comes again.
+        copies.iter().for_each(|copy| admit(&mut c, copy));
+        assert_eq!(c.held.len() - 1, named);
     }
 
     /// Whoever can read a commit can seal it again, and then it has another id that

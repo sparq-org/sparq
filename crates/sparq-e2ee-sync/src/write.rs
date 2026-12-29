@@ -7,7 +7,7 @@ use crate::{Client, Error, Store};
 use oxrdf::Quad;
 use sparq_crdt::{
     Admission, CanonicalQuad, DatasetState, DeltaEnvelope, Dot, EnvelopeId, EvaluationContext,
-    LocalDelta, ReplicaId, SkolemBase,
+    LocalDelta, ObservedRemove, ReplicaId, SkolemBase,
 };
 use sparq_e2ee_ng::crdt::DELTA_LIMITS;
 use sparq_e2ee_ng::envelope::{BlockContext, ObjectKind};
@@ -375,7 +375,7 @@ impl<S: Store> Client<S> {
         let mut edits = Vec::new();
         for (_, id) in tips {
             if let Some(edit) = self.stored_envelope(&id)? {
-                edits.push((id, edit));
+                edits.push((id, self.with_earlier_removes(id, edit)?));
             }
         }
 
@@ -406,6 +406,50 @@ impl<S: Store> Client<S> {
             moved,
             taken,
         })
+    }
+
+    /// The removals of all attempts at an edit. One of them can have left out a dot that
+    /// was not live then, and it can be live again if another transition wins.
+    fn with_earlier_removes(
+        &self,
+        id: CommitId,
+        edit: DeltaEnvelope,
+    ) -> Result<DeltaEnvelope, Error> {
+        let replaces = |id: &CommitId| self.kept[id].own.as_ref().and_then(|own| own.replaces);
+        let mut earlier = replaces(&id);
+        if earlier.is_none() {
+            return Ok(edit);
+        }
+        let mut dots: BTreeMap<CanonicalQuad, BTreeSet<Dot>> = BTreeMap::new();
+        let mut add = |removes: &[ObservedRemove]| {
+            for remove in removes {
+                let quad = dots.entry(remove.quad.clone()).or_default();
+                quad.extend(remove.dots.iter().cloned());
+            }
+        };
+        add(edit.removes());
+        while let Some(id) = earlier {
+            let attempt = self.stored_envelope(&id)?;
+            add(attempt.ok_or(Error::Store("missing edit"))?.removes());
+            earlier = replaces(&id);
+        }
+        let mut basis = edit.basis().clone();
+        for dot in dots.values().flatten() {
+            basis.insert(dot.clone());
+        }
+        let removes = dots.into_iter().map(|(quad, dots)| ObservedRemove {
+            quad,
+            dots: dots.into_iter().collect(),
+        });
+        Ok(DeltaEnvelope::new(
+            edit.dataset().clone(),
+            edit.epoch(),
+            edit.origin().clone(),
+            edit.sequence(),
+            basis,
+            edit.adds().to_vec(),
+            removes.collect(),
+        )?)
     }
 
     fn stored_envelope(&self, id: &CommitId) -> Result<Option<DeltaEnvelope>, Error> {

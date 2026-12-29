@@ -554,6 +554,50 @@ fn a_removal_follows_a_twice_moved_add_back_to_its_first_dot() {
     assert!(b.gaps().is_empty() && b.lost_writes().unwrap().is_empty());
 }
 
+/// The edit replaces quad 7 of another copy of the store by quad 2. On the side it
+/// learns first, 7 is unknown, so its removal is left out there.
+#[test]
+fn a_removal_that_was_left_out_is_made_once_its_quad_is_back() {
+    // It takes chance which transition wins.
+    for _ in 0..64 {
+        let mut world = World::new(2);
+        let brokers = [broker(), broker()];
+        let keys = [world.add_epoch(1), world.add_epoch(1)];
+        let disk = Disk::default();
+        let mut b = world.open(disk.clone(), 1);
+        insert(&mut b, 1, 1);
+        let mut copy = world.open(disk.copy(), 1);
+        sync(&mut copy, &brokers[0]);
+        insert(&mut copy, 7, 7);
+        sync(&mut copy, &brokers[0]);
+        let mut admins = [world.client(0), world.client(0)];
+        sync(&mut admins[0], &brokers[0]);
+        sync(&mut b, &brokers[0]);
+        b.edit([quad(2, 2)], [quad(7, 7)]).unwrap();
+        for ((admin, key), broker) in admins.iter_mut().zip(keys).zip(&brokers) {
+            world.begin(admin, key, &[0, 1], FORWARD).unwrap();
+            sync(admin, broker);
+        }
+        b.import(&world.publisher(keys[1], 1)).unwrap();
+        sync(&mut b, &brokers[1]);
+        b.reissue_lost().unwrap();
+        assert_eq!(rows(&b), expected_rows(&world, &[1, 2]));
+        b.import(&world.publisher(keys[0], 1)).unwrap();
+        sync(&mut b, &brokers[0]);
+        if rows(&b) != expected_rows(&world, &[1, 7]) {
+            continue; // the other one won
+        }
+        let lost = b.lost_writes().unwrap();
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].removed[0].to_quad(), quad(7, 7));
+        assert_eq!(b.reissue_lost().unwrap().len(), 1);
+        assert_eq!(rows(&b), expected_rows(&world, &[1, 2]));
+        assert!(b.gaps().is_empty() && b.lost_writes().unwrap().is_empty());
+        return;
+    }
+    panic!("one transition always lost");
+}
+
 #[test]
 fn only_the_latest_of_repeatedly_lost_edits_is_offered() {
     let mut world = World::new(2);
