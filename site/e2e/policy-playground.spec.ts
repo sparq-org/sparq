@@ -204,6 +204,27 @@ test.describe("policy playground", () => {
     await expect(decision.getByText("DENY")).toBeVisible();
   });
 
+  test("says the engine is loaded although the evidence became invalid meanwhile", async ({ page }) => {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    let requested = false;
+    await page.route(GLUE, async (route) => {
+      requested = true;
+      await pending;
+      return route.fulfill({ contentType: "text/javascript", body: STAND_IN });
+    });
+    const { demo, decision } = await open(page);
+    await expect.poll(() => requested).toBe(true);
+    await demo.getByRole("button", { name: "Add evidence" }).click();
+    await demo.getByLabel("Evidence 1: dimension").fill("");
+    await demo.getByLabel("Evidence 1: value").fill("urn:purpose/research");
+    await expect(demo.getByLabel("Evidence 1: dimension")).toHaveAttribute("aria-invalid", "true");
+    await expect(demo.getByText("Engine loading")).toBeVisible();
+    release();
+    await expect(demo.getByText("Runs in your tab")).toBeVisible();
+    await expect(decision.getByText(/^(PERMIT|DENY)$/)).toHaveCount(0);
+  });
+
   test("the lane heading stays off the open demo", async ({ page }) => {
     await page.route(GLUE, (route) =>
       route.fulfill({ contentType: "text/javascript", body: STAND_IN }),
