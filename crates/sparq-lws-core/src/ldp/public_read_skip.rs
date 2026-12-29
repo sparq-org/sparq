@@ -51,7 +51,7 @@
 //! public-token construction + `AuthRequest` build + a layer hop. (Delegating avoids the double WAC
 //! pass an earlier pre-check-then-serve_read version did — a review-flagged regression.)
 //!
-//! ## Security invariants (tested in `tests/public_read_skip.rs`)
+//! ## Security invariants (tested in `tests/suite/public_read_skip.rs`)
 //! - **INV-1 ANONYMOUS-EQUIVALENCE.** When the skip fires, the FULL response tuple
 //!   {status, body, ALL headers incl. `WAC-Allow` + `ETag` + `Content-*`} is byte-identical to a
 //!   genuinely anonymous request for the same target+Origin — it IS the same `serve_read` call with

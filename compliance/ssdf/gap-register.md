@@ -45,7 +45,7 @@ record-vs-reality drift.
 | cargo-auditable + cargo-vet | PW.4.1, PS.3.2, PW.6.1 | `supply-chain.yml#vet` (gating), `release.yml` (`cargo auditable build`), `supply-chain/config.toml` | sq-toze.8 (GX-7) |
 
 > The bead for the **advisories PR-gate** (GX-1, sq-toze.2), the **per-release SBOM+VEX**
-> (GX-2, sq-toze.3), **`security.txt`** (GX-3, sq-toze.4), the **unsafe register + ratchet**
+> (GX-2, sq-toze.3), **`security.txt`** (GX-3, sq-toze.4), the **unsafe register + site check**
 > (GX-5, sq-toze.6), and the **secure-coding section** (GX-6, sq-toze.7) are all **closed**
 > and their controls are cited as met evidence in `controls.md` — they are not gaps.
 

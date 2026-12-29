@@ -67,12 +67,51 @@ fn external([a, b, c, d]: [Fr; 4]) -> [Fr; 4] {
 }
 
 // Every nonconstant S-box allocates x², x⁴ and x⁵ in that order. Constant
-// prefixes allocate nothing. Retain the last four outputs as variables for
-// the final linear combination, just like the ordinary gadget.
+// prefixes allocate nothing. The last permutation retains its last four
+// outputs as variables for the final linear combination, just like the
+// ordinary gadget, and returns the first lane.
+fn permute(cs: &Cs, mut x: [Fr; 4], active: bool, last: bool) -> Result<([Fr; 4], Option<Wire>)> {
+    let (diag, rounds) = sparq_zk::poseidon2::parameters();
+    x = external(x);
+    for (i, rc) in rounds.iter().enumerate() {
+        let last = last && i + 1 == rounds.len();
+        let fifth = |v: Fr| -> Result<Fr> {
+            let a = v.square();
+            let b = a.square();
+            let c = b * v;
+            if active {
+                let _ = cs.new_witness_variable(|| Ok(a))?;
+                let _ = cs.new_witness_variable(|| Ok(b))?;
+                if !last {
+                    let _ = cs.new_witness_variable(|| Ok(c))?;
+                }
+            }
+            Ok(c)
+        };
+        if (4..60).contains(&i) {
+            x[0] = fifth(x[0] + rc[0])?;
+            let sum = x[0] + x[1] + x[2] + x[3];
+            x = std::array::from_fn(|j| x[j] * diag[j] + sum);
+        } else if last {
+            let mut y = std::array::from_fn(|_| constant(0));
+            for j in 0..4 {
+                let value = fifth(x[j] + rc[j])?;
+                y[j] = Wire::new_witness(cs.clone(), || Ok(value))?;
+            }
+            return Ok((x, Some(super::external(&y)[0].clone())));
+        } else {
+            for j in 0..4 {
+                x[j] = fifth(x[j] + rc[j])?;
+            }
+            x = external(x);
+        }
+    }
+    Ok((x, None))
+}
+
 pub(super) fn sponge(cs: &Cs, words: &[Wire]) -> Result<Wire> {
     #[cfg(test)]
     record(cs, |hits| hits.sponge += 1);
-    let (diag, rounds) = sparq_zk::poseidon2::parameters();
     let mut x = [
         Fr::ZERO,
         Fr::ZERO,
@@ -85,42 +124,26 @@ pub(super) fn sponge(cs: &Cs, words: &[Wire]) -> Result<Wire> {
             *v += w.value()?;
             active |= !w.is_constant();
         }
-        x = external(x);
-        for (i, rc) in rounds.iter().enumerate() {
-            let last = bi + 1 == words.len().div_ceil(3) && i + 1 == rounds.len();
-            let fifth = |v: Fr| -> Result<Fr> {
-                let a = v.square();
-                let b = a.square();
-                let c = b * v;
-                if active {
-                    let _ = cs.new_witness_variable(|| Ok(a))?;
-                    let _ = cs.new_witness_variable(|| Ok(b))?;
-                    if !last {
-                        let _ = cs.new_witness_variable(|| Ok(c))?;
-                    }
-                }
-                Ok(c)
-            };
-            if (4..60).contains(&i) {
-                x[0] = fifth(x[0] + rc[0])?;
-                let sum = x[0] + x[1] + x[2] + x[3];
-                x = std::array::from_fn(|j| x[j] * diag[j] + sum);
-            } else if last {
-                let mut y = std::array::from_fn(|_| constant(0));
-                for j in 0..4 {
-                    let value = fifth(x[j] + rc[j])?;
-                    y[j] = Wire::new_witness(cs.clone(), || Ok(value))?;
-                }
-                return Ok(super::external(&y)[0].clone());
-            } else {
-                for j in 0..4 {
-                    x[j] = fifth(x[j] + rc[j])?;
-                }
-                x = external(x);
-            }
+        let (next, out) = permute(cs, x, active, bi + 1 == words.len().div_ceil(3))?;
+        if let Some(out) = out {
+            return Ok(out);
         }
+        x = next;
     }
     Err(SynthesisError::AssignmentMissing)
+}
+
+/// First lane of one permutation over four nonconstant words.
+pub(super) fn compress(cs: &Cs, words: &[Wire; 4]) -> Result<Wire> {
+    #[cfg(test)]
+    record(cs, |hits| hits.sponge += 1);
+    let mut x = [Fr::ZERO; 4];
+    for (v, w) in x.iter_mut().zip(words) {
+        *v = w.value()?;
+    }
+    permute(cs, x, true, true)?
+        .1
+        .ok_or(SynthesisError::AssignmentMissing)
 }
 
 /// Inverses in the order that a run of incomplete additions divides. They

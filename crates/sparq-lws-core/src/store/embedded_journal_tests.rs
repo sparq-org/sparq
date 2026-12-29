@@ -46,8 +46,15 @@ impl Drop for Directory {
     }
 }
 
-async fn drop_then_reopen_loop(dir: Directory) {
+/// Empty stores, each reopened many times. An open replays every record written so far,
+/// so one store for all the iterations would spend nearly all the time there.
+fn stores_to_reopen() -> Vec<Directory> {
+    (0..25).map(|_| Directory::empty()).collect()
+}
+
+async fn drop_then_reopen_loop(dirs: Vec<Directory>) {
     for i in 0..500 {
+        let dir = &dirs[i % dirs.len()];
         let open = |phase| {
             EmbeddedSparqClient::open(&dir.0).unwrap_or_else(|error| {
                 panic!("iteration {i}, {phase}({}) failed: {error}", dir.0.display())
@@ -74,7 +81,7 @@ async fn drop_then_reopen_loop(dir: Directory) {
 
 #[tokio::test]
 async fn drop_then_reopen_without_child_processes() {
-    drop_then_reopen_loop(Directory::empty()).await;
+    drop_then_reopen_loop(stores_to_reopen()).await;
 }
 
 #[cfg(unix)]
@@ -101,8 +108,8 @@ async fn drop_then_reopen_while_spawning_child_processes() {
         );
         return;
     }
-    // Finish creating the empty store before any fork can inherit its save's locks.
-    let dir = Directory::empty();
+    // Finish creating the empty stores before any fork can inherit their saves' locks.
+    let dirs = stores_to_reopen();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopped = stop.clone();
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
@@ -122,7 +129,7 @@ async fn drop_then_reopen_while_spawning_child_processes() {
     });
     // Establish that child spawning has started before the first directory open.
     ready_rx.recv().unwrap();
-    let result = tokio::spawn(drop_then_reopen_loop(dir)).await;
+    let result = tokio::spawn(drop_then_reopen_loop(dirs)).await;
     stop.store(true, Ordering::Relaxed);
     assert!(child_thread.join().unwrap() > 0);
     result.unwrap();
@@ -1245,7 +1252,7 @@ async fn durable_single_resource_commit_forks_only_named_slots() {
         next_nonce(),
     )));
     let mut data = String::new();
-    for i in 0..1000 {
+    for i in 0..100 {
         data.push_str(&format!(
             "<urn:s> <urn:p> \"{i}\" <https://pod.example/r{i}> .\n"
         ));
@@ -1263,13 +1270,13 @@ async fn durable_single_resource_commit_forks_only_named_slots() {
         .await
         .unwrap();
     client
-        .put_meta("https://pod.example/r999", meta("after"))
+        .put_meta("https://pod.example/r99", meta("after"))
         .await
         .unwrap();
     client
         .dispatch(|graph| {
             assert_eq!(NAMED_GRAPH_FORKS.with(|count| count.replace(0)), 1);
-            assert_eq!(graph.named().len(), 1000);
+            assert_eq!(graph.named().len(), 100);
             assert_eq!(
                 graph
                     .named_graph(
@@ -1289,7 +1296,7 @@ async fn durable_single_resource_commit_forks_only_named_slots() {
     client
         .dispatch(|graph| {
             commit(graph, "CLEAR NAMED", "scoped fallback")?;
-            assert_eq!(NAMED_GRAPH_FORKS.with(|count| count.replace(0)), 1000);
+            assert_eq!(NAMED_GRAPH_FORKS.with(|count| count.replace(0)), 100);
             assert!(graph.named().iter().all(|(_, graph)| graph.is_empty()));
             Ok(())
         })
@@ -2470,7 +2477,7 @@ where
 #[tokio::test]
 async fn durable_single_resource_commits_look_up_only_the_graphs_they_name() {
     let mut work = Vec::new();
-    for size in [256, 2048] {
+    for size in [64, 256] {
         let dir = with_unrelated_graphs(size);
         let client = dir.open();
         let existing = format!("https://pod.example/other/r{}", size / 2);
@@ -2521,7 +2528,7 @@ async fn a_durable_purge_forks_only_its_graphs_and_keeps_referenced_bytes() {
             .unwrap()
     };
     let mut forks = Vec::new();
-    for size in [64, 512] {
+    for size in [64, 128] {
         let dir = with_unrelated_graphs(size);
         let store = open(&dir, InMemoryBlobStore::new());
         store

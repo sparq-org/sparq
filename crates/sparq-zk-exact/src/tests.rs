@@ -344,14 +344,14 @@ fn ordered_profile_statement_context() {
         Default::default(),
     );
     // Independent Python hashlib calculation over EXACTX02, the seven
-    // length-prefixed v13 ASK strings and the fixed big-endian fields.
+    // length-prefixed v14 ASK strings and the fixed big-endian fields.
     // Split the SHA-256 digest into two big-endian limbs.
     // Both endpoints share the encoder, so a round trip cannot pin this.
     assert_eq!(
         statement.context,
         [
-            Fr::from(0xc8694f8535056ed69639cfa1cd793048_u128),
-            Fr::from(0x53de387e2752ef2b95149c7f23882152_u128),
+            Fr::from(0xa427ef03c84a5fef8dfbc73631695976_u128),
+            Fr::from(0x1768cd08341e7805fe410ab19ec692d9_u128),
         ]
     );
 }
@@ -448,7 +448,7 @@ fn incoming(v: &VerifierKey, artifact: &[u8], stale: &Setup, c: &Imported) {
     let mut malformed: serde_json::Value = serde_json::from_slice(stored.bytes()).unwrap();
     assert_eq!(
         malformed["proofMethod"][0]["parameters"]["profile"],
-        "algebra-bn254-v13"
+        "algebra-bn254-v14"
     );
     malformed["query"] = "invalid query".into();
     let malformed = serde_json::to_vec(&malformed).unwrap();
@@ -456,7 +456,7 @@ fn incoming(v: &VerifierKey, artifact: &[u8], stale: &Setup, c: &Imported) {
     // other request fields and the verifier pin match.
     let current = std::str::from_utf8(stored.bytes()).unwrap();
     let legacy = current.replace(PROFILE, "algebra-bn254-v10");
-    let other = current.replace(PROFILE, "algebra-bn254-v12");
+    let other = current.replace(PROFILE, "algebra-bn254-v13");
     assert_ne!(current, legacy);
     assert_ne!(current, other);
     for case in [
@@ -1298,5 +1298,26 @@ fn calendar_agreement() {
 
 pub(crate) mod bags;
 mod checks;
+#[path = "../tests/differential/mod.rs"]
+mod differential;
+
+#[test]
+fn generated_assignments() {
+    differential::run(20, |req, plan, wallet| {
+        let selected = wallet.iter().collect::<Vec<_>>();
+        let relation = match Relation::select(req, plan, &selected, &Inputs::default()) {
+            Err(Error::Capacity) => return None,
+            relation => relation.unwrap(),
+        };
+        let answer = (
+            relation.statement.answer,
+            relation.statement.release.select.clone(),
+        );
+        let template = artifacts::local(req.shape_for(plan));
+        assert!(checks::valid(&template, relation), "unsatisfied assignment");
+        Some(answer)
+    });
+}
 
 mod linkable;
+pub(crate) mod registry;

@@ -1,6 +1,7 @@
 use crate::{
     admission::Shape,
     joint::tape::{expose, mark, Part},
+    pq::credential,
     r1cs::*,
     statement::{policy_tag, Statement, BASES, DATASET},
     status::{self, Path},
@@ -8,11 +9,11 @@ use crate::{
 use ark_bn254::Fr;
 use ark_ec::{AffineRepr, PrimeGroup};
 use ark_ed_on_bn254::{EdwardsAffine, EdwardsProjective, Fr as Scalar};
-use ark_ff::PrimeField;
+use ark_ff::{BigInteger, PrimeField};
 use ark_r1cs_std::{fields::fp::AllocatedFp, prelude::*};
 use ark_relations::gr1cs::{ConstraintSynthesizer, Result};
 use sparq_merkle_suite::columns::{
-    schema_digest, Entry, CAPACITY, COLUMN, LICENCE, MAX_ENTRIES, SCHEMA, WIDE_CAPACITY,
+    registry, schema_digest, Entry, CAPACITY, COLUMN, LICENCE, MAX_ENTRIES, SCHEMA, WIDE_CAPACITY,
 };
 
 #[derive(Clone, Default)]
@@ -95,6 +96,11 @@ pub struct Slot {
     pub entries: [Option<Entry>; MAX_ENTRIES],
     pub status_digest: Fr,
     pub paths: [Path; MAX_ENTRIES],
+    /// Registry leaf position and siblings (post-quantum).
+    pub registry_index: u32,
+    pub registry_path: [[Fr; 3]; registry::DEPTH],
+    /// Opening of the post-quantum holder commitment, for bound first slots.
+    pub holder_secret: Fr,
 }
 
 impl Slot {
@@ -121,6 +127,9 @@ impl Slot {
             entries: [None; MAX_ENTRIES],
             status_digest: Default::default(),
             paths: Default::default(),
+            registry_index: 0,
+            registry_path: [[Fr::from(0); 3]; registry::DEPTH],
+            holder_secret: Fr::from(0),
         }
     }
 }
@@ -181,6 +190,39 @@ pub(crate) fn scan_at(
     Ok((sponge(&packed)?, hit))
 }
 
+/// [`scan`] for the registry suite, whose column writes a row without a date
+/// as [`registry::UNDATED`]. Every code that passes is then a date, so the
+/// number of passing codes decides the answer. Each code is read off its
+/// comparison, which confines it as in [`scan`]: the opening is the signed one.
+pub(crate) fn scan_registry(cs: &Cs, dates: &[u32], cutoff: &Wire) -> Result<(Wire, Bit)> {
+    let top = 1u64 << 27;
+    let mut packed = vec![constant(COLUMN)];
+    let mut passing = constant(0);
+    for block in dates.chunks(7) {
+        let mut word = constant(0);
+        for i in 0..7 {
+            word *= Fr::from(1u64 << 32);
+            if let Some(&code) = block.get(i) {
+                // A code passes when `cutoff - code` is not negative.
+                let shifted = cutoff + Fr::from(top);
+                let value = shifted.value().ok().map(|s| s - Fr::from(code));
+                let mut rest = constant(0);
+                let mut last = Bit::FALSE;
+                for k in 0..28 {
+                    last = Bit::new_witness(cs.clone(), || {
+                        Ok(value.unwrap_or_default().into_bigint().get_bit(k as usize))
+                    })?;
+                    rest += Wire::from(last.clone()) * Fr::from(1u64 << k);
+                }
+                passing += Wire::from(last);
+                word += shifted - rest;
+            }
+        }
+        packed.push(word);
+    }
+    Ok((sponge(&packed)?, passing.is_neq(&constant(0))?))
+}
+
 /// The digest of the selected messages, equal to the native hash of the
 /// exact-length list. The length sits in the capacity and is linear in the
 /// count, and absorbing zero equals absorbing nothing. One pass over the
@@ -210,6 +252,8 @@ pub struct Relation {
     pub statement: Statement,
     pub slots: Vec<Slot>,
     pub blinder: Scalar,
+    /// Blinder of the post-quantum hash commitment.
+    pub pq_blinder: Fr,
     /// The signed digests that several holders agreed on. A value for a slot
     /// replaces the digest computed from it, and the program is left out. The
     /// constraints of the rest do not change.
@@ -222,12 +266,13 @@ impl Relation {
             statement: Statement::blank(shape.clone()),
             slots: vec![Slot::blank(); shape.slots as usize],
             blinder: Default::default(),
+            pq_blinder: Default::default(),
             agreed: None,
         }
     }
 }
 
-fn private(cs: &Cs, v: Fr) -> Result<Wire> {
+pub(crate) fn private(cs: &Cs, v: Fr) -> Result<Wire> {
     Wire::new_witness(cs.clone(), || Ok(v))
 }
 
@@ -263,19 +308,19 @@ fn check_times(values: &[Wire], requested: &[Wire], live: &Bit) -> Result<()> {
     ge(created, earliest, false, &(live & earliest.is_neq(&zero)?))
 }
 
-struct Prior {
-    live: Bit,
-    class: Wire,
-    graph: [Wire; 2],
-    bound: Bit,
-    holder: [Wire; 2],
+pub(crate) struct Prior {
+    pub live: Bit,
+    pub class: Wire,
+    pub graph: [Wire; 2],
+    pub bound: Bit,
+    pub holder: [Wire; 2],
 }
 
 impl ConstraintSynthesizer<Fr> for Relation {
     fn generate_constraints(self, cs: Cs) -> Result<()> {
         let x = &self.statement;
         mark(&cs, Part::Public);
-        let public = x.inputs().allocate(&cs)?;
+        let public = x.inputs().allocate(&cs, x.shape.pq)?;
         let alloc = |v| private(&cs, v);
         let pair =
             |[a, b]: [Fr; 2]| Ok::<_, ark_relations::gr1cs::SynthesisError>([alloc(a)?, alloc(b)?]);
@@ -314,6 +359,15 @@ impl ConstraintSynthesizer<Fr> for Relation {
                 live.conditional_enforce_equal(&Bit::FALSE, &!&prev.live)?;
             }
             n += Wire::from(live.clone());
+            if x.shape.pq {
+                let flags = [&allow, &issuer_only];
+                let opened =
+                    credential::open(&cs, &self, &public, slot, live, &prior, flags, &mut db)?;
+                answer |= opened.answer;
+                messages.push(opened.message);
+                prior.push(opened.prior);
+                continue;
+            }
             // Exactly one real tuple per live slot. No selection for padding.
             let mut chosen = constant(0);
             let mut choices = constant(0);
@@ -388,7 +442,7 @@ impl ConstraintSynthesizer<Fr> for Relation {
                 answer |= at_most(&subject_date, cutoff)?;
             }
             let roots = if let Some(plan) = &x.shape.program {
-                db.open(&cs, plan, slot, &live, eligible, &count)?
+                db.open(&cs, plan, slot, &live, eligible, &count, None)?
             } else {
                 let roots = slot
                     .table
@@ -502,7 +556,11 @@ impl ConstraintSynthesizer<Fr> for Relation {
         mark(&cs, Part::Public);
         let _ = (&n - &public.minimum).to_bits_le_with_top_bits_zero(3)?;
         let live = prior.iter().map(|p| p.live.clone()).collect::<Vec<_>>();
-        let d = dataset(x.shape.message_domain(), &n, &live, &messages)?;
+        let d = if x.shape.pq {
+            credential::dataset(&live, &messages)?
+        } else {
+            dataset(x.shape.message_domain(), &n, &live, &messages)?
+        };
         if let Some(plan) = &x.shape.program {
             // The digest covers every signed table that `open` read.
             mark(&cs, Part::Program);
@@ -511,6 +569,12 @@ impl ConstraintSynthesizer<Fr> for Relation {
                 expose(&cs, |out, row| out.answer = row(&answer.clone().into()));
             }
             mark(&cs, Part::Public);
+        }
+        if x.shape.pq {
+            public.answer.enforce_equal(&Wire::from(answer))?;
+            let blinder = private(&cs, self.pq_blinder)?;
+            return sponge(&[constant(crate::pq::COMMIT), d, blinder])?
+                .enforce_equal(&public.commitment[0]);
         }
         let bits = d.to_bits_le()?;
         // Any integer representative of the blinder commits to the same K.

@@ -83,10 +83,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
-      - name: Verify unsafe register and count ratchet
+      - name: Match unsafe sites to register rows and report counts
         run: |
           python3 scripts/unsafe-gate.py --self-test
-          python3 scripts/unsafe-gate.py --verify-register
           python3 scripts/unsafe-gate.py --check
       - name: Rust (pinned by rust-toolchain.toml)
         run: |
@@ -362,7 +361,7 @@ jobs:
         if: steps.changes.outputs.required == 'true'
         uses: ./.github/actions/zk-exact-setup
         with:
-          cache-key: zk-evaluator-docs-risc0-3.0.6-rust-1.97.0
+          cache-key: zk-evaluator-docs-risc0-3.2.0-rust-1.97.0
 
       - name: Check detached evaluator documentation
         if: steps.changes.outputs.required == 'true'

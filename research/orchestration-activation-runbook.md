@@ -1,6 +1,6 @@
 # Activation runbook — turning on the self-managing orchestration
 
-What's built (in reviewable PRs #2283/#2284/#2285 + the private registry `jeswr/agent-account-registry`)
+What's built (in reviewable PRs #2283/#2284/#2285 + the public registry `jeswr/agent-account-registry`)
 and the exact ordered steps to activate it. Everything is currently **dry / unmerged**; nothing runs
 autonomously yet. Do the steps in order — the trust safety layer goes on before any dispatch.
 See [`issue-native-orchestration.md`](issue-native-orchestration.md) (design) +
@@ -14,10 +14,9 @@ See [`issue-native-orchestration.md`](issue-native-orchestration.md) (design) +
   `jeswr/agent-account-registry` → Contents:write (the lease ledger), Issues:write. Store as
   `REGISTRY_ADMIN_TOKEN` (+ a worker-dispatch token). *A fine-grained PAT cannot span two owners, so
   an App with installations on both repos is the clean option.*
-- **Token boundary (review S1/D4).** The masked-public-secret model (Option A) is **rejected** by the
-  review. Adopt the **private broker**: the public worker presents GitHub **OIDC** to a private
-  allocator that grants a lease and returns a **short-lived, model-scoped, single-claim** capability
-  (or proxies the model call). The tokens are already private; the broker is the remaining build.
+- **Token boundary (review S1/D4).** The [worker design](orchestration-private-registry-worker.md)
+  supersedes the broker proposal. The registry publishes account handles and selection rules.
+  Token values and personal details stay out of public records.
 
 ## 1. Enrollment: register the model accounts
 

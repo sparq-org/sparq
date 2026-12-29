@@ -30,6 +30,10 @@
       "floor": 0,
       "note": "test-driver crate: the W3C suites run as the BINARIES (cargo run), so `cargo llvm-cov --package` (which runs cargo test) sees only a few unit tests. Low % is expected; floor 0."
     },
+    "sparq-codec": {
+      "floor": 98,
+      "note": "The compressed-file readers and writers of sparq-cli and sparq-hdt, measured with default features (`zlib-ng` only swaps the gzip backend). Measured line% 100.00 (114/114) from tests/codec.rs; floor = floor(measured) - 2 margin. Local seed; CI's --check-robust is the ratchet of record."
+    },
     "sparq-conformance-floors": {
       "floor": 98
     },
@@ -91,6 +95,10 @@
     "sparq-forms": {
       "floor": 93,
       "note": "[GPT-5.6] sq-ncrhx: opt-in headless SHACL-to-form derivation crate. The crate defines no Cargo features, so its whole surface is measured in the default feature state. Measured line% 95.39 (1345/1410) via COVERAGE_CRATES=sparq-forms scripts/coverage.sh; floor = floor(measured) - 2 margin = 93. Conservative work-box seed; CI's --check-robust is the ratchet of record."
+    },
+    "sparq-forms-wasm": {
+      "floor": 0,
+      "seed_pending": true
     },
     "sparq-geo": {
       "floor": 90,
@@ -279,6 +287,10 @@
     "sparq-wasm": {
       "floor": 93
     },
+    "sparq-whir": {
+      "floor": 0,
+      "note": "No line coverage has been measured yet. ci-fast runs the crate's tests on crate changes and the bindings job of zk-exact-engine runs them in release mode. The test count is checked separately."
+    },
     "sparq-wrapper": {
       "floor": 89
     },
@@ -295,6 +307,10 @@
     "sparq-zk-exact": {
       "floor": 0,
       "note": "The full exact proof suites run in zk-exact-engine. A short suite runs in ci-fast on crate changes and when the planner falls back to everything. The shared coverage shards do not repeat the proof suites serially. The test count and required test names are checked separately."
+    },
+    "sparq-zk-exact-wasm": {
+      "floor": 0,
+      "note": "The bindings job of zk-exact-engine builds the package and tests it natively, in Node and in Chromium. The shared coverage shards do not see code that runs as WebAssembly. The test count is checked separately."
     },
     "sparq-zk-query": {
       "floor": 84

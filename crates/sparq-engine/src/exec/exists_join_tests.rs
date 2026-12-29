@@ -580,10 +580,10 @@ fn pending_exists_and_order_match_scalar_evaluation_in_each_graph() {
                     let actual = run(&pending, "?v");
                     assert_eq!(BATCHED.take(), 1, "{body}");
                     assert!(READS.take() >= 256, "{body}");
-                    // Adding zero preserves these integer values and forces the general sort.
+                    // The scores are bound, but a possible boolean result forces the general sort.
                     DISABLED.set(true);
-                    let ordinary = run(&pending, "?v + 0");
-                    let rebuilt = run(&fresh, "?v + 0");
+                    let ordinary = run(&pending, "COALESCE(?v, false)");
+                    let rebuilt = run(&fresh, "COALESCE(?v, false)");
                     DISABLED.set(false);
                     assert_eq!(READS.take(), 0);
                     assert_eq!(BATCHED.take(), 0);

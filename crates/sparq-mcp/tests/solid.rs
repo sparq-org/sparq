@@ -168,6 +168,20 @@ fn write_enabled_pod_server_advertises_the_mutating_tools() {
 }
 
 #[test]
+fn a_writable_pod_does_not_offer_form_edits() {
+    let mut server = server_for(ALICE, true);
+    assert!(!tool_names(&mut server)
+        .iter()
+        .any(|name| name == "apply_form_edit"));
+    let request = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "apply_form_edit", "arguments": {}}
+    });
+    let reply = rpc(&mut server, &request.to_string());
+    assert_eq!(reply["error"]["code"], -32601, "{reply}");
+}
+
+#[test]
 fn resource_get_serves_the_document_as_ntriples() {
     let mut s = server_for(ALICE, false);
     let (text, is_err) = tool(
@@ -550,6 +564,33 @@ fn query_tool_is_session_scoped() {
         text.contains("classified") && !text.contains("hello"),
         "{text}"
     );
+}
+
+/// The graph variables that the union opt-in adds stay out of columns and counts. Here one
+/// triple is in two readable documents.
+#[test]
+fn query_tool_answers_the_query_as_written() {
+    const UNION: &str = "FROM <http://www.w3.org/ns/solid/sparql#union-default-graph>";
+    let copy = r#"<https://pod.ex/notes/n1#it> <https://ex.dev/ns#title> "hello" <https://pod.ex/shared/doc> ."#;
+    let nq = format!("{POD_NQ}{copy}\n");
+    let store = PodStore::new(Graph::load_dataset(&nq, "nquads").unwrap());
+    let config = SolidServerConfig {
+        agent: Some(ALICE.to_string()),
+        ..SolidServerConfig::default()
+    };
+    let mut s = SolidMcpServer::with_config(store, config).unwrap();
+    let mut run = |head: &str, body: &str| {
+        let q = format!("SELECT {head} {UNION} {{ {body} }}");
+        let (text, err) = tool(&mut s, "query", json!({ "sparql": q }));
+        assert!(!err, "{q}: {text}");
+        parse(&text)
+    };
+    let hello = r#"<https://pod.ex/notes/n1#it> <https://ex.dev/ns#title> "hello""#;
+    let ground = run("DISTINCT *", hello);
+    assert_eq!(ground["head"]["vars"], json!([]));
+    assert_eq!(ground["results"]["bindings"], json!([{}]));
+    let count = run("(COUNT(DISTINCT *) AS ?n)", r#"?s <https://ex.dev/ns#title> "hello""#);
+    assert_eq!(count["results"]["bindings"][0]["n"]["value"], "1");
 }
 
 /// The union IRI with other dataset clauses (QUERY-1): the default graph stays the union of

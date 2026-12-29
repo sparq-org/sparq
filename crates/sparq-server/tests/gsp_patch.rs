@@ -472,7 +472,7 @@ async fn n3_patch(base: &str, properties: &str) -> (u16, String) {
     (resp.status().as_u16(), resp.text().await.unwrap())
 }
 
-/// The other half is `sparq-lws-core/tests/ldp_http.rs`: both servers answer the shared corpus
+/// The other half is `sparq-lws-core/tests/suite/ldp_http.rs`: both servers answer the shared corpus
 /// alike, here once for the named graph the patch addresses and once for the default graph.
 #[cfg(feature = "n3-patch")]
 #[tokio::test]

@@ -24,8 +24,7 @@ import {
   STATUS_VARIANT,
   FAMILY_LABEL,
 } from "@/data/papers";
-import { LATEST, GENERATED_AT } from "@/data/benchmarks";
-import evidence from "@/data/paper-evidence.json";
+import evidence from "@/generated/paper-evidence.json";
 import { withBasePath } from "@/lib/base-path";
 
 export function generateStaticParams() {
@@ -59,13 +58,11 @@ function readPaperHtml(slug: string): string {
 }
 
 function provenanceFor(): Provenance {
-  const records = Object.values(
-    (evidence as { records: Record<string, { environment: string }> }).records,
-  );
+  const records = Object.values(evidence.records);
   const canonical = records.filter((r) => r.environment === "canonical").length;
   return {
-    commit: LATEST.commit ? LATEST.commit.slice(0, 8) : "unknown",
-    generatedAt: GENERATED_AT ?? "",
+    live: records.filter((r) => "binding" in r && !("frozen" in r && r.frozen)).length,
+    frozen: records.filter((r) => "frozen" in r && r.frozen).length,
     canonical,
     indicative: records.length - canonical,
   };
@@ -128,7 +125,7 @@ export default async function PaperPage({
       {/* [OPUS-4.8] sq-1scgk — Artifacts & reproduction. Surfaces the paper's real artifacts:
           the downloadable PDF and the single Typst source the PDF + in-site render both compile
           from (the repro anchor). Only existing artifacts are linked — no invented metadata; the
-          per-number evidence provenance is stamped by <PaperProvenance> below. */}
+          evidence registry is summarised by <PaperProvenance> below. */}
       <section
         aria-labelledby="artifacts-heading"
         className="rounded-lg border bg-muted/30 p-4"
@@ -156,10 +153,8 @@ export default async function PaperPage({
           </a>
         </div>
         <p className="mt-3 text-xs text-muted-foreground">
-          The PDF and the in-site render below compile from the same single Typst source, fed the
-          same paper-bound evidence, so the two cannot disagree. Every headline number traces to a
-          named test or dataset, gated to deterministic, machine-independent evidence — see the
-          provenance stamp at the foot of the page.
+          The PDF and the page below use the same Typst source and resolved evidence.
+          Each headline number traces to a named test or dataset in the evidence registry.
         </p>
       </section>
 

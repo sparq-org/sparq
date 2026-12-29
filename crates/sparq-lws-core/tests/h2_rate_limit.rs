@@ -69,7 +69,7 @@ fn h2_client_config() -> ClientConfig {
 
 /// Build the FULL production app (auth + LDP + the overload/rate-limit layers) with the rate limiter
 /// sized to `(rate, burst)`, and loopback/internal exemptions OFF so the loopback peer the test connects
-/// from IS throttled. Mirrors `tests/rate_limit_http.rs::app_with_rate_limit` but is served over a real
+/// from IS throttled. Mirrors `tests/suite/rate_limit_http.rs::app_with_rate_limit` but is served over a real
 /// TLS+h2 socket here (not a `oneshot`), so the WHOLE serve path — incl. `ConnectInfo` injection — is
 /// exercised end-to-end over multiplexed h2 streams.
 fn app_with_rate_limit(rate: f64, burst: f64) -> axum::Router {

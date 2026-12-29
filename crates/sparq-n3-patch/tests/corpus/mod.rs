@@ -1,5 +1,5 @@
 //! Patches with the one outcome every server that takes them must give: the shared half of the
-//! differential test. `sparq-server/tests/gsp_patch.rs` and `sparq-lws-core/tests/ldp_http.rs`
+//! differential test. `sparq-server/tests/gsp_patch.rs` and `sparq-lws-core/tests/suite/ldp_http.rs`
 //! include this file and send each case over HTTP, so the two agree with it and with each other.
 
 use oxrdf::graph::CanonicalizationAlgorithm;

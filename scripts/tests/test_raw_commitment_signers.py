@@ -6,7 +6,9 @@ Stdlib fixtures and CLI checks; PyYAML checks the always-on workflow wiring.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import subprocess
 import sys
 import tempfile
@@ -14,6 +16,9 @@ import unittest
 from pathlib import Path
 
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _side_checks  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "check-raw-commitment-signers.py"
@@ -104,12 +109,38 @@ class TestInventory(unittest.TestCase):
         file.write_text(source, encoding="utf-8")
 
     def run_script(self):
-        return subprocess.run([sys.executable, str(SCRIPT), "--root", str(self.root)],
-                              capture_output=True, text=True, check=False)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = inventory.main(["--root", str(self.root)])
+        return subprocess.CompletedProcess([], code, out.getvalue(), err.getvalue())
 
     def test_synthetic_tree_passes(self):
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_the_command_exits_with_the_result(self):
+        for source, code in (("", 0), ("fn f() { key.sign_commitment(&c); }", 1)):
+            with self.subTest(code=code):
+                self.write("fixture/src/lib.rs", source)
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT), "--root", str(self.root)],
+                    capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, code, result.stderr)
+
+    def test_every_signer_is_found_wherever_it_is_called(self):
+        # Only files that spell a signer are tokenized, so each name must select its file.
+        for signer in inventory.RAW:
+            for path in ("fixture/src/lib.rs", "fixture/src/a/b.rs", "fixture/build.rs"):
+                with self.subTest(signer=signer, path=path):
+                    self.write(path, f"fn f() {{ SecretKey::{signer}(&k, &c); }}")
+                    self.assertIn(f"crates/{path}:1: {signer}", self.run_script().stderr)
+                    self.write(path, "")
+
+    def test_a_file_that_spells_a_signer_and_cannot_be_read_through_fails(self):
+        self.write("fixture/src/lib.rs", "#[cfg(test mod x; fn f() { key.sign_commitment(&c); }")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("inventory incomplete", result.stderr)
 
     def test_unlisted_call_fails_with_path_line_and_typed_api(self):
         self.write("fixture/src/lib.rs", "\nfn f() { key.sign_commitment_with_status(&c, &s, &r); }")
@@ -135,11 +166,14 @@ class TestInventory(unittest.TestCase):
 
     def test_test_directories_and_out_of_line_modules_are_excluded(self):
         self.write("fixture/src/lib.rs", "#[cfg(test)] mod flat;\n#[cfg(all(test, unix))] mod nested;")
+        # One at a time: each must be excluded without help from the others.
         for path in ("fixture/tests/integration.rs", "fixture/target/generated.rs",
                      "fixture/src/flat.rs", "fixture/src/nested/mod.rs"):
-            self.write(path, "fn fixture() { key.sign_commitment(&c); }")
-        result = self.run_script()
-        self.assertEqual(result.returncode, 0, result.stderr)
+            with self.subTest(path=path):
+                self.write(path, "fn fixture() { key.sign_commitment(&c); }")
+                result = self.run_script()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.write(path, "")
 
     def test_real_tree_passes(self):
         result = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True,
@@ -151,19 +185,9 @@ class TestInventory(unittest.TestCase):
 class TestWorkflow(unittest.TestCase):
     def test_audit_and_self_test_run_on_every_pr(self):
         workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/docs-quality.yml").read_text())
-        trigger = workflow.get("on", workflow.get(True))
-        self.assertEqual(trigger["pull_request"], {
-            "types": ["opened", "synchronize", "reopened"],
-        })
-        job = workflow["jobs"]["quick-gates"]
-        self.assertNotIn("if", job)
-        self.assertNotIn("continue-on-error", job)
         for command in ("python3 scripts/check-raw-commitment-signers.py",
                         "python3 scripts/tests/test_raw_commitment_signers.py"):
-            steps = [s for s in job["steps"] if s.get("run") == command]
-            self.assertEqual(len(steps), 1, command)
-            self.assertNotIn("if", steps[0])
-            self.assertNotIn("continue-on-error", steps[0])
+            self.assertIsNone(_side_checks.needs_of(command, workflow))
 
 
 if __name__ == "__main__":
