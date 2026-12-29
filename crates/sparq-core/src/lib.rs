@@ -48,6 +48,10 @@ pub mod extsort;
 // N-Triples / N-Quads loader validates each IRI through it (fast path, oxiri-equivalent).
 #[cfg(feature = "iri-fast")]
 pub mod iri;
+#[cfg(feature = "iri-resolution")]
+mod iri_resolution;
+#[cfg(feature = "iri-resolution")]
+pub use iri_resolution::resolve_iri_reference;
 pub mod json;
 #[cfg(feature = "mmap")]
 mod load_file;
