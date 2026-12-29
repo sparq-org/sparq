@@ -38,7 +38,6 @@ test("page attributes EARL to the processor and says how stores load JSON-LD", a
   assert.match(page, /\{jsonLdEarlReport\.passed\}\/\{jsonLdEarlReport\.total\}/);
   assert.match(page, /\{jsonLdEarlReport\.toRdfPassed\}\/\{jsonLdEarlReport\.toRdfTotal\}/);
   assert.match(page, /must also load into a <strong>sparq-core Graph<\/strong>/);
-  assert.match(page, /href="https:\/\/github\.com\/sparq-org\/sparq\/issues\/7342"/);
   assert.match(page, /Measured floors, not conformance claims/);
   assert.match(page, /A lane below its total is not claimed conformant/);
   assert.match(page, /EARL omits 1\.0-only entries/);

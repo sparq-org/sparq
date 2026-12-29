@@ -80,13 +80,14 @@ complete all three steps in the same change.
 1. Put a **`// SAFETY:`** comment immediately above it stating the invariant it relies on
    and why that invariant holds (clippy's `undocumented_unsafe_blocks` is the local check).
 2. Add a row to [`compliance/memsafety/unsafe-register.md`](./compliance/memsafety/unsafe-register.md)
-   (the GX-5 justification register) — file:line, the invariant, why it is sound, how it is
+   (the GX-5 justification register) — the site's name from `scripts/unsafe-gate.py --list`, the invariant, why it is sound, how it is
    tested/bounded. If you cannot give a sound argument, mark the row `NEEDS-REVIEW` and open
    a bead rather than fabricating one.
 3. Re-seed the count snapshot: `scripts/unsafe-gate.py --seed`.
 
-When edits shift line numbers, use `python3 scripts/unsafe-gate.py --list` to update
-the affected `File:line` cells. A line move alone needs no snapshot change. Remove
+The register names a site by file, enclosing item and first call, so edits around it need
+no register change. When you move a site to another function, rename that function or change
+the first call, copy the new `Site` cell from `python3 scripts/unsafe-gate.py --list`. Remove
 the row if you remove a site. Run the same checks as `ci-fast` locally.
 
 ```sh

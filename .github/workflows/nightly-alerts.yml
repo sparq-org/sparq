@@ -1,33 +1,13 @@
-# nightly-alerts — one open issue per workflow whose latest run on main failed.
+# Use a runner only for an outright failure on main. The next post-merge pass
+# checks green runs for recoveries and advisory failures. It also tells a timeout
+# from a replaced run by reading the cancelled job's annotations.
 #
-# Nobody watches the scheduled runs or the suites that run on main after merges, so a red one has
-# to reach an issue. This workflow runs after each run below completes and
-# scripts/nightly_alert.py brings that lane's issue up to date. It never closes one.
+# List every scheduled workflow and every suite in ci/post-merge.toml by name.
+# test_nightly_alerts.py checks the list and its exceptions.
 #
-# THREE EVENTS, ONE ISSUE PER LANE: `schedule` (the checks that watch something outside this
-# repository), `workflow_dispatch` on main (the suites of ci/post-merge.toml, which
-# post-merge.yml starts, the daily ones too) and `push` to main
-# (for a watched workflow with that trigger; none has it today). A lane that has several keeps
-# ONE issue: the record is keyed by the workflow's file name, not by the event. The issue title
-# keeps its `[nightly]` prefix because it is the stable key an already-open issue is found by;
-# the body names the run that is actually failing.
-#
-# Every workflow with a `schedule:` trigger, and every suite in ci/post-merge.toml, must be
-# listed here by its `name:`, or in the test's list of workflows that keep an issue of their own
-# (dependency-monitoring); scripts/tests/test_nightly_alerts.py fails otherwise.
-#
-# `workflow_run` runs this file and the script from main with a token that can write issues,
-# whatever triggered the other run. The job therefore starts only for runs on main of the three
-# events above, none of which a fork can cause, checks out main, and takes nothing from the event
-# but the run id. The script ignores a dispatch of a workflow that ci/post-merge.toml does not
-# name. A run that was REPLACED while it waited (the post-merge groups keep only the newest)
-# concludes `cancelled` with no failed job, and the script records nothing for it — see its
-# "superseded or stopped" branch.
-#
-# The suites are started with a workflow's own token, and GitHub starts no `workflow_run` when such
-# a run ends (docs.github.com, "GITHUB_TOKEN"). The `alerts` job of post-merge.yml records those.
-#
-# Check what a run would file: scripts/nightly_alert.py <run id> --dry-run
+# This job can write issues. Only trusted events on main qualify. Check out
+# main and pass only the run id. The script checks which dispatches count.
+# Preview an issue with scripts/nightly_alert.py <run id> --dry-run.
 name: nightly-alerts
 
 on:
@@ -92,13 +72,12 @@ permissions:
 jobs:
   alert:
     name: update the lane's issue
-    if: contains(fromJSON('["schedule", "push", "workflow_dispatch"]'), github.event.workflow_run.event)
+    if: >-
+      contains(fromJSON('["schedule", "push", "workflow_dispatch"]'), github.event.workflow_run.event) &&
+      contains(fromJSON('["failure", "timed_out", "startup_failure"]'), github.event.workflow_run.conclusion)
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # On the job, so that skipped runs never enter the group. One group per lane: two runs
-    # of one lane cannot race to open its issue, and lanes do not displace each other.
-    # `queue: max` lets up to 100 alerts of a lane wait; the default would keep only the
-    # newest. One group for all lanes would reach that limit in a burst of merges.
+    # Serialize updates to the same issue without dropping waiting failures.
     concurrency:
       group: nightly-alerts-${{ github.event.workflow_run.workflow_id }}
       queue: max

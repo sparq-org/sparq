@@ -246,6 +246,9 @@ opt-level = "z"
 opt-level = "z"
 [profile.release-wasm.package.oxttl]
 opt-level = "z"
+# A form is derived and reviewed once per person's edit, not per row of a query.
+[profile.release-wasm.package.sparq-forms]
+opt-level = "z"
 
 # A profile for benchmarking that keeps symbols for profiling.
 [profile.bench]

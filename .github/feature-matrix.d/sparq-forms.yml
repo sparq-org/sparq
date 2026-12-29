@@ -1,0 +1,6 @@
+# SCOPE: a leg name change also updates scripts/tests/feature-matrix-legnames.golden.txt.
+# Run the shared web and desktop JSON contract tests.
+- name: "sparq-forms (host)"
+  crate: "sparq-forms"
+  features: "host,review"
+  test: true

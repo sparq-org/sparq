@@ -168,6 +168,20 @@ fn write_enabled_pod_server_advertises_the_mutating_tools() {
 }
 
 #[test]
+fn a_writable_pod_does_not_offer_form_edits() {
+    let mut server = server_for(ALICE, true);
+    assert!(!tool_names(&mut server)
+        .iter()
+        .any(|name| name == "apply_form_edit"));
+    let request = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "apply_form_edit", "arguments": {}}
+    });
+    let reply = rpc(&mut server, &request.to_string());
+    assert_eq!(reply["error"]["code"], -32601, "{reply}");
+}
+
+#[test]
 fn resource_get_serves_the_document_as_ntriples() {
     let mut s = server_for(ALICE, false);
     let (text, is_err) = tool(

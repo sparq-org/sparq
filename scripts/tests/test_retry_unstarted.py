@@ -1,4 +1,4 @@
-"""The retry job, from REST listings to the exact command it would write."""
+"""The retry step, from REST listings to the exact command it would write."""
 from __future__ import annotations
 
 import contextlib
