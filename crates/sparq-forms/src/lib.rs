@@ -17,6 +17,7 @@ mod field_path;
 #[cfg(feature = "host")]
 pub mod host;
 mod review;
+mod sort;
 mod suggest;
 mod terms;
 mod validate;

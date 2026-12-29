@@ -11,6 +11,7 @@ use crate::changes::{write_update, Changes};
 use crate::derive::{bool_object, dash, literal_object, local_name, sh};
 use crate::description::{FormDescription, FormField, Suggestion, SuggestionKind};
 use crate::diff::{bare_predicate, fields, writable_predicate};
+use crate::sort::{sort_by, sort_by_key};
 use oxrdf::{Literal, NamedNode, Term};
 use sparq_core::Graph;
 use sparq_engine::QueryBudget;
@@ -302,7 +303,7 @@ impl<'a> Suggester<'a> {
                 .and_then(|order| order.parse::<f64>().ok())
                 .unwrap_or(0.0)
         };
-        generators.sort_by(|a, b| order(a).total_cmp(&order(b)));
+        sort_by(&mut generators, |a, b| order(a).total_cmp(&order(b)));
         generators
             .iter()
             .filter_map(|generator| self.generate(generator, &component, result))
@@ -508,7 +509,7 @@ fn closest<'t>(value: &Term, allowed: &'t [Term]) -> Vec<&'t Term> {
         .take(MAX_COMPARED_VALUES)
         .map(|candidate| (edit_distance(&wanted, &key(candidate)), candidate))
         .collect();
-    ranked.sort_by_key(|(distance, _)| *distance); // stable: ties keep list order
+    sort_by_key(&mut ranked, |(distance, _)| *distance); // stable: ties keep list order
     ranked
         .into_iter()
         .take(MAX_CLOSEST)

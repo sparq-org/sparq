@@ -4,35 +4,20 @@
 # Preserve target_features for wasm-opt, which strips the symbols afterwards.
 strip = false
 
-# Keep the full SDK within its size budget. Storage and join kernels
-# keep their workspace settings.
+# Optimise the JSON-LD reader and writer, SHACL and its pattern parser for
+# size. SPARQL execution and the regex matching engine keep their speed settings.
 [profile.release-wasm.package.oxjsonld]
 opt-level = "z"
 [profile.release-wasm.package.sparq-jsonld]
 opt-level = "z"
 [profile.release-wasm.package.sparq-shacl]
 opt-level = "z"
-[profile.release-wasm.package.sparq-engine-serialize]
-opt-level = "z"
-[profile.release-wasm.package.sparq-canon]
-opt-level = "z"
-[profile.release-wasm.package.oxrdf]
-opt-level = "z"
-[profile.release-wasm.package.regex]
-opt-level = "z"
-[profile.release-wasm.package.aho-corasick]
-opt-level = "z"
-[profile.release-wasm.package.regex-automata]
-opt-level = "z"
 [profile.release-wasm.package.regex-syntax]
 opt-level = "z"
 
 # Only the form bridge uses serde_json here. The SPARQL result writer lives
 # in the engine and shares its string escaping with sparq-core.
+[profile.release-wasm.package.sparq-forms]
+opt-level = "z"
 [profile.release-wasm.package.serde_json]
 opt-level = "z"
-[profile.release-wasm.package.sparq-wasm]
-opt-level = "z"
-
-[profile.release-wasm.package.sparq-engine]
-opt-level = "s"

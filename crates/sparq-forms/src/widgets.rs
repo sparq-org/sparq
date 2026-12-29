@@ -208,7 +208,7 @@ fn resolve(widgets: &[(String, Scorer)], ctx: &WidgetContext) -> Resolution {
         }
     }
     // Best score first; ties on the lexicographically smaller IRI (determinism).
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    crate::sort::sort_by(&mut scored, |a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
     manual.sort_unstable();
     let (selected, score) = match scored.first() {
         Some((s, iri)) => (Some((*iri).to_string()), Some(*s)),

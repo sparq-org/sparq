@@ -1,6 +1,7 @@
 //! A set of default-graph triple changes, and the one SPARQL update that makes them.
 
 use crate::description::{Refusal, RefusalReason, TermRef};
+use crate::sort::sort_by_key;
 use crate::terms::{blank_nodes_of, render_subject, render_term};
 use oxrdf::{BlankNode, NamedNode, NamedOrBlankNode, Term, Triple};
 use serde::{Deserialize, Serialize};
@@ -136,7 +137,7 @@ impl Changes {
     pub(crate) fn to_set(&self) -> ChangeSet {
         let refs = |triples: &[Triple]| {
             let mut triples: Vec<&Triple> = triples.iter().collect();
-            triples.sort_by_cached_key(|triple| triple.to_string());
+            sort_by_key(&mut triples, |triple| triple.to_string());
             triples
                 .into_iter()
                 .map(|triple| TripleRef {

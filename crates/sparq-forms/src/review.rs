@@ -602,7 +602,7 @@ fn same_values(a: &FormDescription, b: &FormDescription) -> bool {
         key: impl Fn(&'a T) -> K,
     ) -> Vec<&'a T> {
         let mut items: Vec<_> = iter.collect();
-        items.sort_unstable_by_key(|item| key(item));
+        crate::sort::sort_by_key(&mut items, |item| key(item));
         items
     }
     fn values_match(a: &[crate::FormValue], b: &[crate::FormValue]) -> bool {

@@ -5,6 +5,7 @@ use crate::description::{
     ClassChoice, Constraints, FormDescription, FormField, FormGroup, FormValue, GroupKind,
     Instantiable, Mode, ShapeChoice, ShapeVia, TermRef, WidgetChoice,
 };
+use crate::sort::{sort_by, sort_by_key};
 use crate::widgets::{WidgetContext, WidgetRegistry};
 use crate::FormOptions;
 use oxrdf::Term;
@@ -77,7 +78,7 @@ pub(crate) fn applicable(
         }
     }
     // Deterministic switcher order: rationale rank, then the node's text.
-    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    sort_by(&mut out, |a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     out.into_iter().map(|(_, _, c)| c).collect()
 }
 
@@ -391,7 +392,7 @@ fn derive_inner(
         sort_fields(&mut g.fields);
     }
     // Groups sort by sh:order (fractional decimals; unordered last), then label.
-    declared_groups.sort_by(|(_, a), (_, b)| {
+    sort_by(&mut declared_groups, |(_, a), (_, b)| {
         order_key(a.order)
             .total_cmp(&order_key(b.order))
             .then_with(|| a.label.cmp(&b.label))
@@ -629,7 +630,7 @@ fn annotate(
         let mut reifiers = data.subjects(RDF_REIFIES, &triple);
         // Blank-node labels differ from parse to parse, so what a reifier says
         // orders it.
-        reifiers.sort_by_cached_key(|reifier| {
+        sort_by_key(&mut reifiers, |reifier| {
             let mut said: Vec<String> = data
                 .predicate_objects(reifier)
                 .into_iter()
@@ -712,7 +713,7 @@ fn instantiable(data: &GraphView, shapes: &GraphView, prop: &Shape) -> Option<In
             }
             // `sh:class` is checked against the class hierarchy of the data graph.
             let mut below = data.subjects(RDFS_SUBCLASS_OF, &class);
-            below.sort_by_cached_key(Term::to_string);
+            sort_by_key(&mut below, Term::to_string);
             queue.extend(below);
             found.push(class);
         }
@@ -762,7 +763,7 @@ pub(crate) fn label_paths<'m>(
             property.path.as_ref().map(|path| (order, path))
         })
         .collect();
-    properties.sort_by(|a, b| a.0.total_cmp(&b.0));
+    sort_by(&mut properties, |a, b| a.0.total_cmp(&b.0));
     properties.into_iter().map(|(_, path)| path).collect()
 }
 
@@ -797,7 +798,7 @@ fn other_fields(
         .into_iter()
         .map(|p| {
             let mut vals = values_of.remove(&p).unwrap_or_default();
-            vals.sort_by_key(|t| t.to_string());
+            sort_by_key(&mut vals, Term::to_string);
             let constraints = Constraints::default();
             let ctx = WidgetContext {
                 value: vals.first(),
@@ -964,7 +965,7 @@ fn predicate_term(path: &Path) -> Option<Term> {
 
 /// Deterministic literal pick: no-language first, then by tag, then by value.
 pub(crate) fn pick_literal(terms: Vec<Term>) -> Option<String> {
-    let mut lits: Vec<(bool, String, String)> = terms
+    let lits: Vec<(bool, String, String)> = terms
         .into_iter()
         .filter_map(|t| match t {
             Term::Literal(l) => Some((
@@ -975,8 +976,7 @@ pub(crate) fn pick_literal(terms: Vec<Term>) -> Option<String> {
             _ => None,
         })
         .collect();
-    lits.sort();
-    lits.into_iter().next().map(|(_, _, v)| v)
+    lits.into_iter().min().map(|(_, _, v)| v)
 }
 
 pub(crate) fn literal_object(g: &GraphView, node: &Term, pred: &str) -> Option<String> {
@@ -1004,8 +1004,8 @@ fn order_key(o: Option<f64>) -> f64 {
     o.unwrap_or(f64::INFINITY)
 }
 
-fn sort_fields(fields: &mut [FormField]) {
-    fields.sort_by(|a, b| {
+fn sort_fields(fields: &mut Vec<FormField>) {
+    sort_by(fields, |a, b| {
         order_key(a.order)
             .total_cmp(&order_key(b.order))
             .then_with(|| a.label.cmp(&b.label))
