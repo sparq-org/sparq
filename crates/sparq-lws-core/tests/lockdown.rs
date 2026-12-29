@@ -23,6 +23,10 @@ const PRIVATE: &str = "/private/canary-name.ttl";
 const TRIPLE: &str = "<urn:canary:subject> <urn:canary:predicate> \"canary-object\" .\n";
 const QUERY: &str = "SELECT ?s ?o WHERE { GRAPH ?g { ?s <urn:canary:predicate> ?o } }";
 
+/// One server at a time, also under a plain `cargo test`: each test restarts its server on the
+/// port it just released, which the other test could take in between.
+static ONE_SERVER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const SNAPSHOT: &str = "/admin/snapshot";
 const ROTATE: &str = "/admin/crypt/rotate-dek";
 const REWRAP: &str = "/admin/crypt/rewrap";
@@ -130,6 +134,7 @@ async fn query(f: &Fixture, caller: Caller) -> (StatusCode, String) {
 }
 
 async fn operator_routes_expose_nothing(mode: Mode) {
+    let _one_server = ONE_SERVER.lock().await;
     let mut f = Fixture::new(mode).await;
     f.settings
         .push(("SOLID_SERVER_SNAPSHOT_TOKEN".into(), OPERATOR.into()));
