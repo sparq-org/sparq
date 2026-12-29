@@ -137,6 +137,9 @@ fn tls_config() -> Result<Arc<ClientConfig>, String> {
     if added == 0 {
         return Err(format!("CA bundle {path} has no usable certificate"));
     }
+    // Deprecated for its lack of post-quantum key exchange. This client only downloads the
+    // issuer's public signing keys, so it has nothing to keep secret.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
