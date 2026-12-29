@@ -164,6 +164,13 @@ def derive_supplier($author):
     elif (($ref | test("^path\\+file://.*/zk/sparql-evaluator/methods/guest-canon#"))
           and (.name | test("^sparq[-_]canon[-_]check[-_]guest$"))) then
       {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
+    # The inputs of an MPC run: the relation, its guest and the statements.
+    elif (($ref | test("^path\\+file://.*/zk/sparql-evaluator/(mpc-input|methods/guest-mpc-input)#"))
+          and (.name | test("^sparq[-_]mpc[-_]input([-_]guest)?$"))) then
+      {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
+    elif (($ref | test("^path\\+file://.*/proof-methods/mpc-input#"))
+          and (.name | test("^sparq[-_]mpc[-_]proved[-_]input$"))) then
+      {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
     # The detached proof-methods workspace and its binary targets.
     elif (($ref | test("^path\\+file://.*/proof-methods/aggregate#"))
           and (.name | test("^sparq[-_]verifiable[-_]aggregate$"))) then

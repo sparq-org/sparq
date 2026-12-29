@@ -1,8 +1,10 @@
 import { before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { prove, verify, issue } from '../index.js';
 import { fixture } from './helpers/fixtures.js';
+import { privatePackage } from './helpers/private-package.js';
+
+const { prove, verify, issue, assets } = await privatePackage();
 
 let one, two;
 before(async () => {
@@ -75,8 +77,8 @@ test('wrong expected query rejects before proof verification', async () => {
   await refused({ expectedQuery: one.query.replace('21', '22'), presentation }, /statement rejected:.*query differs/);
 });
 test('canonical key check precedes statement reconstruction', async () => {
-  const table = JSON.parse(readFileSync(new URL('../assets/members.json', import.meta.url)));
-  const path = new URL(`../assets/${table[0].vk}`, import.meta.url);
+  const table = JSON.parse(readFileSync(new URL('members.json', assets)));
+  const path = new URL(table[0].vk, assets);
   const original = readFileSync(path);
   try {
     const changed = Buffer.from(original); changed[0] ^= 1; writeFileSync(path, changed);
@@ -84,7 +86,7 @@ test('canonical key check precedes statement reconstruction', async () => {
   } finally { writeFileSync(path, original); }
 });
 test('noncanonical member rejects before statement reconstruction', async () => {
-  const path = new URL('../assets/members.json', import.meta.url);
+  const path = new URL('members.json', assets);
   const original = readFileSync(path);
   try {
     const table = JSON.parse(original); table[0].member = 'not_a_result_member';
@@ -188,7 +190,7 @@ test('proof length must match the selected member before cryptographic verificat
 });
 
 test('invalid member proof-length metadata rejects before statement reconstruction', async () => {
-  const path = new URL('../assets/members.json', import.meta.url);
+  const path = new URL('members.json', assets);
   const original = readFileSync(path);
   try {
     const table = JSON.parse(original); table[0].proofBytes = -32;

@@ -15,8 +15,8 @@ sq-pwr / sq-0jsc; `research/mpc-untrusted-planner-routing-design.md`).
 Phase 1 (sq-2q1x) landed the **seam scaffold**; Phase 2 (sq-fix4) the **source-selection
 adapter**; Phase 3 (sq-i1wh2) the **disclosed/hidden routing pass**; Phase 4 (sq-pwr.2) the
 **leakage-envelope assembly + dual ratification**; Phase 6 (sq-pwr.3 + sq-xkrt) the **result-aware
-source-combination prune**; Phase 5 (sq-1fo4) the **canonicalisation half only** of the
-untrusted-plan binding. Phase 5's **soundness** half — the step that would actually discharge
+source-combination prune**; Phase 5 the **plan commitment** (5a, sq-1fo4) and the **signed plan
+binding** (5b, #4853). The proof step of Phase 5 (5c) — which would actually discharge
 constraint C-A — and the authenticated-input attestation stay deferred and audit-gated.
 
 * [`SourcePrivacyDescriptor`] — the per-source privacy declaration the routing pass reads:
@@ -83,22 +83,25 @@ constraint C-A — and the authenticated-input attestation stay deferred and aud
   prune does not prove dead, up to a limit, and routes the operators for those. Its
   [`LiveRouting::live`] list is what an executor has to evaluate; `sparq-mpc`'s pipeline does not
   take such a list yet. See [`live`].
-* [`commit_plan`] + [`revalidate_plan`] (**Phase 5, CANONICALISATION HALF ONLY**, sq-1fo4) — the
-  untrusted-plan binding seam. `commit_plan` reduces the produced plan — the Phase-2 per-pattern
-  source assignment, the Phase-3 disclosed/hidden route, and the Phase-4 declared participation set
-  — to a deterministic, domain-separated [`PlanCommitment`] whose
-  [`plan_digest`](PlanCommitment::plan_digest) is a single [`sparq_mpc::FieldWord`], i.e. shaped to
-  become a **public input** once a collaborative proof exists to carry it. `revalidate_plan`
-  compares a *claimed* commitment against an *independently recomputed* one and **fails closed**,
-  reporting a structured [`PlanDivergence`] list that names the dropped source / re-routed operator.
-  **This is a canonicality + transcript-integrity check, NOT a soundness mechanism** — a malicious
-  planner computes the plan *and* its commitment, so it can always commit to the plan it actually
-  ran and pass. It becomes load-bearing only once the digest is bound into a proof, which is
-  [`bind_plan_to_proof`] — **deferred**, returning [`SeamError::Deferred`] naming its gates
-  (`sparq-mpc::proof` is still `NotYetImplemented`; sq-qhy4 + sq-9hrn pending; the attachment point
-  is design-record §9 Q3, still open). See [`binding`].
-* [`SeamPhase`] + [`SeamError`] — the shared error/phase types. The [`SeamError::Deferred`] channel
-  is returned today by [`bind_plan_to_proof`] (Phase 5's gated soundness half).
+* [`commit_plan`] + [`revalidate_plan`] (**Phase 5a, implemented**, sq-1fo4) — `commit_plan`
+  reduces the produced plan — the Phase-2 per-pattern source assignment, the Phase-3
+  disclosed/hidden route with the predicates each operator reads, and the Phase-4 declared
+  participation set — to a deterministic, domain-separated [`PlanCommitment`] whose
+  [`plan_digest`](PlanCommitment::plan_digest) is a single [`sparq_mpc::FieldWord`].
+  `revalidate_plan` compares a *claimed* commitment against an *independently recomputed* one and
+  **fails closed**, reporting a structured [`PlanDivergence`] list that names the dropped source /
+  re-routed operator. On its own it is **NOT a soundness mechanism**: a malicious planner can
+  commit to the plan it actually ran. See [`binding`].
+* [`plan_query`] + [`accept_plan`] (**Phase 5b, implemented**, #4853) — the signed binding. Each
+  holder calls `accept_plan` before it commits to an input, and the verifier calls it before it
+  checks the response. It recomputes the plan, refuses a claim that differs, applies the
+  disclosure policies, and returns the two public parameters that put the plan and its descriptors
+  into the signed run terms. The signatures then show that the holders **accepted** the plan, not
+  that they followed it. It is evidence for an audit, not a proof. See [`signed_plan`].
+* [`bind_plan_to_proof`] (**Phase 5c, deferred**) — returns [`SeamError::Deferred`] naming its gates
+  (`sparq-mpc::proof` is still `NotYetImplemented`; sq-qhy4 + sq-9hrn pending). Design record §9.1
+  says what it has to prove.
+* [`SeamPhase`] + [`SeamError`] — the shared error/phase types.
 
 # What this crate does NOT do (honest boundary)
 
@@ -111,9 +114,10 @@ leakage of the routing pass itself (it reveals the query's operator structure an
 partition — **not** operand values or result cardinalities) is enumerated honestly in the Phase-4
 [`LeakageEnvelope`]. The dual ratification is a plan-time gate, not a runtime guarantee that a
 malicious holder/verifier honours it. The Phase-5 [`PlanCommitment`] is a *canonical encoding* of
-plan metadata the envelope already declares — it invokes no cryptography beyond a domain-separated
-digest, widens the declared leakage by nothing, and **provides no soundness**: the step that would
-(the binding into a collaborative proof) is [`bind_plan_to_proof`], which is deferred. The further
+plan metadata — it invokes no cryptography beyond a domain-separated digest. It names the predicates
+that hidden operators read, which the envelope does not, so it is **not for anyone who may not see
+the query**. Neither it nor the signed binding **provides soundness**: that needs a proof
+([`bind_plan_to_proof`], deferred). The further
 privacy-bearing work (that binding, the authenticated-input attestation) remains **deferred** and
 **audit-gated**: the MPC estate is research-grade, honest-majority semi-honest only, and is **not**
 externally audited — the external accredited-cryptographer sign-off (sq-qhy4) and the
@@ -129,7 +133,7 @@ it; a build that does not enable `fedplan-mpc` compiles an empty crate and pulls
 `sparq-fedplan` nor `sparq-mpc`. Neither upstream gains a cross-dependency on the other.
 
 sq-2q1x / sq-fix4 / sq-i1wh2 / sq-pwr.2 / sq-pwr.3 / sq-xkrt — flagged for Fable re-review.
-sq-1fo4 — Phase 5, canonicalisation half only."#
+sq-1fo4 / #4853 — Phase 5 without its proof step."#
 )]
 // Default (feature OFF) build: a concise, link-free crate doc. None of the gated items above
 // exist in this build, so the doc is plain text only (no intra-doc links). sq-2q1x.
@@ -144,7 +148,7 @@ and `skills/mpc/SKILL.md` for the full design.
 whole surface (the `SourcePrivacyDescriptor`, the Phase-2 `select_private_sources` adapter, the
 Phase-3 `route_operators` routing pass, the Phase-4 `assemble_leakage_envelope` +
 `ratify_envelope` gate, the Phase-6 `prune_source_combinations` result-aware combination
-prune, and the Phase-5 `commit_plan` / `revalidate_plan` plan-binding pair) is gated behind the
+prune, and the Phase-5 `commit_plan` / `revalidate_plan` / `accept_plan` plan binding) is gated behind the
 **`fedplan-mpc` cargo feature, OFF by default**. Build with `--features fedplan-mpc` to see the
 seam API. The crate is a standalone `publish = false` workspace member; `sparq-core` /
 `sparq-engine` never depend on it, and a feature-off build pulls in neither `sparq-fedplan` nor
@@ -152,7 +156,7 @@ seam API. The crate is a standalone `publish = false` workspace member; `sparq-c
 privacy-bearing phases are deferred and audit-gated (sq-9hrn / sq-qhy4).
 
 sq-2q1x / sq-fix4 / sq-i1wh2 / sq-pwr.2 / sq-pwr.3 / sq-xkrt — flagged for Fable re-review.
-sq-1fo4 — Phase 5, canonicalisation half only."#
+sq-1fo4 / #4853 — Phase 5 without its proof step."#
 )]
 #![forbid(unsafe_code)]
 // sq-2q1x: crate has zero `unsafe`.
@@ -168,9 +172,9 @@ sq-1fo4 — Phase 5, canonicalisation half only."#
 // (mirroring the Phase-2 `selection` / Phase-3 `routing` / Phase-4 `envelope` splits).
 #[cfg(feature = "fedplan-mpc")]
 pub mod combination;
-// sq-1fo4: Phase 5 untrusted-plan binding. CANONICALISATION HALF ONLY — the commitment
-// + fail-closed re-validation. The soundness half (`bind_plan_to_proof`) stays deferred: there is
-// no collaborative proof to bind to, and sq-qhy4 / sq-9hrn are pending.
+// sq-1fo4: Phase 5a, the plan commitment + fail-closed re-validation. The proof step
+// (`bind_plan_to_proof`) stays deferred: there is no collaborative proof to bind to, and
+// sq-qhy4 / sq-9hrn are pending.
 #[cfg(feature = "fedplan-mpc")]
 pub mod binding;
 // sq-pwr.2: Phase 4 leakage-envelope assembly + dual ratification lives in its own
@@ -191,6 +195,9 @@ pub mod routing;
 mod seam;
 #[cfg(feature = "fedplan-mpc")]
 pub mod selection;
+// #4853: Phase 5b, the plan and descriptor digests in the signed run terms.
+#[cfg(feature = "fedplan-mpc")]
+pub mod signed_plan;
 
 #[cfg(feature = "fedplan-mpc")]
 pub use privacy::{Disclosability, SourcePrivacyDescriptor, SourcePrivacyDescriptorBuilder};
@@ -228,4 +235,9 @@ pub use seam::{
 pub use selection::{
     select_private_sources, PrivateCandidate, PrivatePatternSources, PruneReason, PrunedCandidate,
     SelectedPrivateSources,
+};
+#[cfg(feature = "fedplan-mpc")]
+pub use signed_plan::{
+    accept_plan, plan_query, PlanInputs, PlanParameters, PlanParty, QueryPlan,
+    DESCRIPTOR_DOMAIN_TAG,
 };

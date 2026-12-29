@@ -1,5 +1,5 @@
 // Research grade and not externally audited. Native Solid consumer proof contracts.
-import { after, test } from 'node:test';
+import { after, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -49,6 +49,8 @@ function fixture(sample, { name: kase, object }) {
     ? claims.split('\n').filter(line => !line.includes('<https://w3id.org/jeswr/awp#period')).join('\n')
       + `<urn:subject> <urn:claim:trial.medication-complete> "${kase !== 'incomplete'}"^^<http://www.w3.org/2001/XMLSchema#boolean> .\n` : claims);
 }
+// Each proof uses one thread, so two cases run at once.
+describe('consumer proof contracts', { concurrency: 2 }, () => {
 for (const sample of consumerCases) {
   test(`${sample.name} proves and verifies natively, including its negative branch`, async () => {
     const entry = table.entries.find(e => e.example.name === sample.name);
@@ -96,3 +98,4 @@ for (const sample of consumerCases) {
     assert.throws(() => request({ query: variant, policy, nonce: '73'.repeat(32) }), /missing catalogue plan/);
   });
 }
+});

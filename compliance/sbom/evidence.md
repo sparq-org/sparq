@@ -290,7 +290,7 @@ root workspace lock and no dependency resolution):
 | `sparq-js-client-dev-<ver>.sbom.cdx.json` | full build tree | `@sparq/client` runtime plus build dependencies | full shared-client build surface |
 
 **Validity:** all are VALIDATED against the official CycloneDX 1.5 JSON schema — cyclonedx-npm's built-in
-`--validate` (default on) plus an independent `jsonschema` check against
+`--validate` plus an independent `jsonschema` check against
 `CycloneDX/specification` `bom-1.5.schema.json` (+ referenced `spdx`/`jsf` schemas): **VALID**, root
 root components `pkg:npm/%40sparq-org/sparq@0.1.0` and `pkg:npm/%40sparq/client@0.1.0`, all component
 purls `pkg:npm/…`. The generator also fails unless the shared-client runtime SBOM contains both

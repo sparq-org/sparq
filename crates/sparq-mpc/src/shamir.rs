@@ -1870,19 +1870,15 @@ impl MpcBackend for ShamirBackend {
 
 impl ShamirBackend {
     /// [`MpcBackend::share_private_input`] with the holder's input shared through
-    /// `source` ([`DistributedRandomness::vss_own_input`]). Refuses a source whose
-    /// `(n, t)` differs from this backend's, and a sharing that is not the
-    /// canonical `n`-party sharing; a source that cannot share a holder's own input
-    /// (PRSS today) fails closed with its own error. Shape checks only — no VSS /
-    /// consistency guarantee is added.
+    /// `source` ([`DistributedRandomness::vss_own_input`]), under the same bound on the
+    /// input. With [`crate::coin_toss::CoinTossRandomness`] the holder shares its own value
+    /// and the parties check that the shares are consistent. The bound is checked by the
+    /// holder on its own value, and a holder that does not follow the protocol can skip it.
     ///
-    /// **Test harness.** The production method mints its own dealer *after*
-    /// evaluating the holder's fragment, so it shares through
-    /// [`Self::share_values_through`] directly rather than through here; this entry
-    /// point exists so a test can substitute an arbitrary source for the same
-    /// path.
-    #[cfg(test)]
-    pub(crate) fn share_private_input_through(
+    /// Refuses a source whose `(n, t)` differs from this backend's, and a sharing that is not
+    /// the canonical `n`-party sharing; a source that cannot share a holder's own input
+    /// ([`crate::prss::PrssRandomness`]) fails closed with its own error.
+    pub fn share_private_input_through(
         &self,
         source: &mut dyn DistributedRandomness,
         holder: &Holder,
@@ -1949,9 +1945,8 @@ impl ShamirBackend {
     /// [`MpcBackend::share_private_inputs`] with every row shared through `source`
     /// ([`DistributedRandomness::vss_own_input`]), one call per row in the
     /// value-sorted row order. Same refusals as
-    /// [`Self::share_private_input_through`], and the same test-harness note.
-    #[cfg(test)]
-    pub(crate) fn share_private_inputs_through(
+    /// [`Self::share_private_input_through`].
+    pub fn share_private_inputs_through(
         &self,
         source: &mut dyn DistributedRandomness,
         holder: &Holder,
@@ -3840,6 +3835,36 @@ mod input_randomness_seam_tests {
             .unwrap();
         assert_eq!(through, batch);
         assert_eq!(dealer.draw_fp().value(), 96461686898578364);
+    }
+
+    /// Without a dealer the inputs are the same, and so is the bound on them.
+    #[test]
+    fn inputs_shared_without_a_dealer_have_the_same_values_and_bound() {
+        use crate::coin_toss::CoinTossRandomness;
+        let b = ShamirBackend::new(5).unwrap();
+        let mut source = CoinTossRandomness::new(5).unwrap();
+        let single = b
+            .share_private_input_through(&mut source, &alice())
+            .unwrap();
+        assert_eq!(b.reconstruct(&single[0]).unwrap(), Fp::new(30_000));
+        let column: Vec<Fp> = b
+            .share_private_inputs_through(&mut source, &carol(), PRIVATE_SALARY_FRAGMENT)
+            .unwrap()
+            .iter()
+            .map(|s| b.reconstruct(s).unwrap())
+            .collect();
+        assert_eq!(column, [1000, 2000, 3000].map(Fp::new));
+
+        for (value, ok) in [((P - 1) / 5, true), ((P - 1) / 5 + 1, false)] {
+            let holder = Holder::from_rdf(
+                "dora",
+                &format!("{PFX} ex:dora ex:salary \"{value}\"^^xsd:integer ."),
+                "turtle",
+            )
+            .unwrap();
+            let got = b.share_private_input_through(&mut source, &holder);
+            assert_eq!(got.is_ok(), ok, "{value}");
+        }
     }
 
     /// The COMPLETE draw transcript — every seam call, in order, with every `y`

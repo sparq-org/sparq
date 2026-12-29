@@ -397,7 +397,7 @@ pub(super) fn subst_nnp(p: &NamedNodePattern, sub: &FxHashMap<Variable, oxrdf::N
 
 /// Restricting a scan or stopping a join can skip calls. Exclude extensions,
 /// volatile functions and builtins that eval_function_inner cannot execute.
-fn can_skip_call(f: &spargebra::algebra::Function) -> bool {
+pub(super) fn can_skip_call(f: &spargebra::algebra::Function) -> bool {
     use spargebra::algebra::Function as F;
     match f {
         F::Regex | F::Replace => cfg!(feature = "regex"),
