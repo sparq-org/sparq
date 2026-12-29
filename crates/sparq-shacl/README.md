@@ -108,13 +108,12 @@ and call `validate_with_model`. CLI: `cargo run -p sparq-shacl --example validat
 `validate_strict` returns `Err(ShaclFailure)` for inadmissible SHACL-SPARQL
 pre-binding, malformed shapes, unsupported entailment regimes, and declared rule execution failures.
 Default validation follows SHACL 1.2 admission rules; `validate_strict_shacl10` uses Appendix A
-admission, counts even nested results at any severity and ignores shape-owned `sh:condition` during evaluation. SHACL 1.2 rule entailments
-use `rules12` with `shacl-af`. `validate` exposes processing-failure diagnostics. These checks
-are not a complete SHACL-of-SHACL validation pass.
+admission, counts even nested results at any severity and ignores shape-owned `sh:condition` during
+evaluation. SHACL 1.2 rule entailments use `rules12` with `shacl-af`. `validate` exposes
+processing-failure diagnostics. These checks are not a complete SHACL-of-SHACL validation pass.
 SHACL-SPARQL constraints may query the shapes graph through `$shapesGraph`, and SHACL 1.2 SPARQL
-rules the asserted base graph as `<urn:graph:base>`. Results are not deduplicated across traversal
-routes (a nested shape reports once per parent route); re-entrant recursion conforms.
-Paths and node expressions nest 64 levels.
+rules the asserted base graph as `<urn:graph:base>`. Results are not deduplicated across traversal routes
+(a nested shape reports once per parent route); re-entrant recursion conforms. Paths and node expressions nest 64 levels.
 
 ## License
 
