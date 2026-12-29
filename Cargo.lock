@@ -5536,6 +5536,7 @@ dependencies = [
  "crs-definitions",
  "geo",
  "geo-types",
+ "i_overlay 4.5.2",
  "i_overlay 7.0.2",
  "oxrdf 0.3.3",
  "proj4rs",

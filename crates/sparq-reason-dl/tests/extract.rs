@@ -1378,3 +1378,38 @@ fn public_extract_still_refuses_bottom_properties() {
         assert!(extract(&d, &t).is_err(), "expected a refusal for {:?}", body);
     }
 }
+
+/// Operands shared between levels double the expression at every level. The mapping refuses
+/// the graph instead of expanding it.
+#[test]
+fn reject_shared_operands_that_expand_without_limit() {
+    let mut body = String::from(":A rdfs:subClassOf _:n0 .");
+    for i in 0..60 {
+        let next = i + 1;
+        body.push_str(&format!("_:n{i} owl:unionOf ( _:n{next} _:n{next} ) ."));
+    }
+    body.push_str("_:n60 owl:complementOf :B .");
+    let (d, t) = parse(&body);
+    assert!(matches!(extract(&d, &t), Err(ExtractError::OutOfFragment(_))));
+}
+
+/// A graph that shares nothing maps however large it is: the limit grows with the triples.
+#[test]
+fn a_large_graph_without_sharing_maps() {
+    let (d, seed) = parse(":A rdfs:subClassOf :B .");
+    let t = vec![seed[0]; 2_100_000];
+    assert_eq!(extract(&d, &t).expect("accept").axioms.len(), t.len());
+}
+
+/// A named class with an inline definition is copied into each of its uses. Using one often
+/// is ordinary and stays within the limit.
+#[test]
+fn a_named_definition_used_often_maps() {
+    let members: String = (0..200).map(|i| format!(":J{i} ")).collect();
+    let mut body = format!(":E owl:intersectionOf ( {members}) .");
+    for i in 0..6_000 {
+        body.push_str(&format!(":x{i} a :E ."));
+    }
+    let (d, t) = parse(&body);
+    assert_eq!(extract(&d, &t).expect("accept").axioms.len(), 6_001);
+}
