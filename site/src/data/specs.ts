@@ -293,6 +293,17 @@ export const SPECS: Spec[] = [
       "The vec: vector-search extension to SPARQL — magic-predicate k-NN patterns with score bindings, answer-exact vs approximate modes, filtered-search answer-safety, the persisted store format and its staleness contract, embedding acquisition, and grounded-generation obligations — plus a normative embedding-provenance record (model, version, metric, normalisation, dimension) with a MUST-reject compatibility rule and a deterministic tie-break. Every normative assertion carries a testable ID; an informative report states which requirements the sparq build satisfies today.",
   },
   {
+    slug: "solid-vector-api",
+    source: "solid-vector-api.typ",
+    title: "Solid Vector Search API",
+    shortName: "solid-vector-api",
+    status: "unofficial",
+    date: "2026-12-24",
+    editors: "Jesse Wright · the sparq project",
+    blurb:
+      "An optional extension of the Solid SPARQL query specification: vector indexes as Solid resources, an HTTP interface for embeddings computed outside the server, and the vec: patterns evaluated only over entries the requester can read. Exact top-k is mandatory; approximate search is requested per query and carries a recall disclosure. A proposal: the end-to-end design is not implemented in sparq.",
+  },
+  {
     slug: "trust-graph-authz",
     source: "trust-graph-authz.typ",
     title:
@@ -303,6 +314,17 @@ export const SPECS: Spec[] = [
     editors: "Jesse Wright · the sparq project",
     blurb:
       "Pod-side admission of certified issuers for Solid/LWS: a normative, fail-closed derivation from Control-gated anchor rules over signed, time-windowed, scope-attenuating certification edges to an effective trust-rule set, its five safety invariants (attenuation-only, no ambient edges, meta-scope non-escalation, deny-by-absence, strict additivity), and a stateless trust block on a WAC/ACP decision endpoint. Clear-path only — no ZK, privacy, or unlinkability claim; the signature estate is not externally audited (open gate sq-qhy4).",
+  },
+  {
+    slug: "mcp-solid",
+    source: "mcp-solid.typ",
+    title: "MCP for Solid: Model Context Protocol Access to Solid Storages",
+    shortName: "mcp-solid",
+    status: "unofficial",
+    date: "2026-12-24",
+    editors: "Jesse Wright · the sparq project",
+    blurb:
+      "How a Model Context Protocol server gives an AI application access to a Solid storage: discovery of the endpoint from the storage description, tool names and JSON Schemas, access decisions that take both the user's WebID and the client identifier, audience-bound tokens that are never passed on, optional etag preconditions on writes, and errors that do not reveal unreadable resources. Reading is mandatory; writing, concurrency control, SPARQL query, SPARQL Update and notifications are optional classes. A proposal: sparq-mcp implements parts of it and claims no conformance.",
   },
   // [GPT-5.6] sq-tag1q.4 — publish the greenfield SPARQL-CRDT proposal through /specs.
   {

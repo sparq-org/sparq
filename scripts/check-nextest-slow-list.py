@@ -224,7 +224,7 @@ def _self_test() -> None:
     first, second = entries[0], entries[1]
     step = first["main_step"]
     cases = {
-        "a dropped filter": {NEXTEST: base[NEXTEST].replace(f' + {second["filter"]})', ")")},
+        "a dropped filter": {NEXTEST: base[NEXTEST].replace(f' + {second["filter"]}', "")},
         "an entry with no reason": {
             NEXTEST: base[NEXTEST].replace(f'reason = "{first["reason"]}"', 'reason = ""')},
         "an unscoped slow-list filter": {

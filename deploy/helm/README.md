@@ -121,6 +121,9 @@ persistence:
   # existingClaim: <your pre-provisioned block-volume PVC>
 ```
 
+Before production, apply the [network lockdown](../lws-network-lockdown.md): operator routes off the public
+listener, storage reachable only by the server's identity, and audit logging on.
+
 The index requires a filesystem on a **block volume** (EBS, PD, Azure Disk).
 **Network filesystems (EFS, Azure Files, NFS) are unsupported** because file
 locking and fsync semantics are part of the storage contract. `ReadWriteOnce`
