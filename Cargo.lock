@@ -5290,6 +5290,7 @@ dependencies = [
  "sparq-reason",
  "sparq-reason-el",
  "sparq-server",
+ "sparq-shacl",
  "sparq-spargebra",
  "sparq-terse",
  "zstd",
@@ -6168,6 +6169,7 @@ version = "0.1.10"
 dependencies = [
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
+ "rayon",
  "regex",
  "rustc-hash 2.1.5",
  "serde",

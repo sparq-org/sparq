@@ -237,7 +237,9 @@ fn any_branch_has_modifier(ucq: &Ucq) -> bool {
 /// complete, so the augmented pre-minimisation UCQ has at least PerfectRef's answers; tree-witness
 /// folding only adds disjuncts that are themselves PerfectRef-derivable (so it adds no NEW
 /// answers); and minimisation drops only a disjunct **contained** in a retained one (so it removes
-/// no answers). The net result returns exactly the certain answers, in a SMALLER UCQ. The
+/// no answers). The net result has the same answers in a SMALLER UCQ. As in [`rewrite`], answers that
+/// need two answer variables, or an answer variable and a constant, to be the same term are
+/// missing, because the rewriting never makes two answer columns equal. The
 /// containment check is NP-complete and **fail-closed**: when containment cannot be decided within
 /// the search budget the disjunct is KEPT (never dropped on uncertainty) — an over-aggressive
 /// minimisation that dropped a non-contained disjunct would be an unsoundness bug.

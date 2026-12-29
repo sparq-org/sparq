@@ -32,6 +32,8 @@ cargo run --release -p sparq-cli -- query data.ttl turtle 'SELECT * WHERE { ?s ?
 
 - **`query`** — load a file and run one query; SELECT/ASK output as table / tsv / csv / xml /
   json (`--format`), CONSTRUCT/DESCRIBE as N-Triples.
+- **`--shapes <shapes-file>`** on `query` / `query-mmap` *(opt-in `shacl`)* — read SHACL validation results
+  of the loaded graph as rows of `SERVICE <urn:sparq:shacl:validate> { … }`, and join them with the data.
 - **`build` / `query-mmap`** — build on-disk indexes once and query them memory-mapped.
 - **`memstat <file> <format> [compressed]`** reports encoding, permutation count, heap and Linux
   post-load and peak RSS. Load time includes the default mimalloc collection. Opt in to
@@ -98,11 +100,9 @@ cargo run --release -p sparq-cli -- query data.ttl turtle 'SELECT * WHERE { ?s ?
   `!bound` anti-join; sq-7d3dj.30.13), so the shipped binary and every canonical
   benchmark run the same plans. The engine **library** defaults stay lean (both OFF there).
 - **Transparent decompression** — gzip, bzip2 and zstd inputs detected by content, not name.
-  The gzip path defaults to the pure-Rust `miniz_oxide` backend; the opt-in, native-only
-  `zlib-ng` cargo feature (`cargo build -p sparq-cli --features zlib-ng`, or
-  `--features hdt,zlib-ng` to extend it to `.hdt.gz`) swaps in the faster zlib-ng C
-  backend for gzip inflate at zero code change. Off by default; native-only, so it never
-  reaches the wasm build.
+  The gzip path defaults to the pure-Rust `miniz_oxide` backend; the opt-in, native-only `zlib-ng`
+  cargo feature (`cargo build -p sparq-cli --features zlib-ng`, or `--features hdt,zlib-ng` to extend it to
+  `.hdt.gz`) swaps in the faster zlib-ng C backend for gzip inflate. Off by default; never in the wasm build.
 
 ## 📚 Learn more
 

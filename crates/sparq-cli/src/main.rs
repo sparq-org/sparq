@@ -386,7 +386,7 @@ fn main() {
         #[cfg(feature = "tabular")]
         Some("tabular") => tabular::cmd_tabular(&args),
         _ => {
-            eprintln!("usage:\n  sparq-cli query <data-file> <format> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count]\n  sparq-cli bench <data-file> <format> <queries-dir> [iters]\n  sparq-cli memstat <data-file> <format> [compressed]  # deterministic memory-composition breakdown (B/triple) + RSS\n  sparq-cli ingest <file[.gz|.bz2|.zst]> [parse|intern|full] [max_millions]\n  sparq-cli save <data-file> <format> <dir> [compressed]  # build + persist indexes to disk\n  sparq-cli recompress <src-dir> <dst-dir>          # re-persist with block-compressed indexes\n  sparq-cli compact <persist-dir>                   # WAL compact/vacuum: physically purge erased data (offline)\n  sparq-cli query-mmap <dir> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count]  # query with indexes MEMORY-MAPPED (out-of-core)\n\n  env SPARQ_STORE_PROFILE=raw|compressed selects the in-RAM store profile on the shared load path (query/bench/reason/scaling); unset=raw; unknown value is a hard error");
+            eprintln!("usage:\n  sparq-cli query <data-file> <format> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count] [--shapes <shapes-file>]\n  sparq-cli bench <data-file> <format> <queries-dir> [iters]\n  sparq-cli memstat <data-file> <format> [compressed]  # deterministic memory-composition breakdown (B/triple) + RSS\n  sparq-cli ingest <file[.gz|.bz2|.zst]> [parse|intern|full] [max_millions]\n  sparq-cli save <data-file> <format> <dir> [compressed]  # build + persist indexes to disk\n  sparq-cli recompress <src-dir> <dst-dir>          # re-persist with block-compressed indexes\n  sparq-cli compact <persist-dir>                   # WAL compact/vacuum: physically purge erased data (offline)\n  sparq-cli query-mmap <dir> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count] [--shapes <shapes-file>]  # query with indexes MEMORY-MAPPED (out-of-core)\n\n  env SPARQ_STORE_PROFILE=raw|compressed selects the in-RAM store profile on the shared load path (query/bench/reason/scaling); unset=raw; unknown value is a hard error");
             std::process::exit(2);
         }
     }
@@ -1690,7 +1690,7 @@ fn cmd_query_mmap(args: &[String]) {
     let (dir, sparql) = match (args.get(2), args.get(3)) {
         (Some(d), Some(q)) => (d.as_str(), q.as_str()),
         _ => {
-            eprintln!("usage: sparq-cli query-mmap <dir> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count]");
+            eprintln!("usage: sparq-cli query-mmap <dir> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count] [--shapes <shapes-file>]");
             std::process::exit(2);
         }
     };
@@ -1698,6 +1698,7 @@ fn cmd_query_mmap(args: &[String]) {
     // line, `--format` for the SELECT/ASK serialisation (default table).
     let count_only = args.iter().any(|a| a == "--count");
     let out_fmt = out_format_flag(args);
+    let shapes = shapes_flag(args);
 
     let t = Instant::now();
     // Read-only (a shared lock): several readers may query one index side by side.
@@ -1714,7 +1715,7 @@ fn cmd_query_mmap(args: &[String]) {
     );
     // The mmap-backed Graph borrows its on-disk permutations for the whole of `g`'s scope;
     // `emit_query_results` takes `&g` and finishes before `g` drops, so the borrow is sound.
-    emit_query_results(&g, sparql, count_only, out_fmt);
+    with_query_services(g, shapes, |g| emit_query_results(g, sparql, count_only, out_fmt));
 }
 
 /// Whether `format` is an RDF serialization this CLI accepts. Kept in lock-step
@@ -2815,7 +2816,7 @@ fn cmd_query(args: &[String]) {
         (Some(p), Some(f), Some(q)) => (p, f, q),
         _ => {
             eprintln!(
-                "usage: sparq-cli query <data-file> <format> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count]"
+                "usage: sparq-cli query <data-file> <format> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count] [--shapes <shapes-file>]"
             );
             std::process::exit(2);
         }
@@ -2824,6 +2825,7 @@ fn cmd_query(args: &[String]) {
     // we emit real results. `--format` selects the SELECT/ASK serialisation (default table).
     let count_only = args.iter().any(|a| a == "--count");
     let out_fmt = out_format_flag(args);
+    let shapes = shapes_flag(args);
 
     let g = match reason_flag(args) {
         Some(profile) => {
@@ -2832,7 +2834,45 @@ fn cmd_query(args: &[String]) {
         None => load(path, format),
     };
 
-    emit_query_results(&g, sparql, count_only, out_fmt);
+    with_query_services(g, shapes, |g| emit_query_results(g, sparql, count_only, out_fmt));
+}
+
+/// (sq-lsp7k.2.3) The optional `--shapes <file>` flag of `query` and `query-mmap`.
+/// Exits 2 without a value, or in a build without the `shacl` feature.
+fn shapes_flag(args: &[String]) -> Option<String> {
+    let i = args.iter().position(|a| a == "--shapes")?;
+    let Some(path) = args.get(i + 1) else {
+        eprintln!("--shapes needs a SHACL shapes file");
+        std::process::exit(2);
+    };
+    if !cfg!(feature = "shacl") {
+        eprintln!("--shapes needs the opt-in `shacl` cargo feature (cargo run -p sparq-cli --features shacl -- …)");
+        std::process::exit(2);
+    }
+    Some(path.clone())
+}
+
+/// (sq-lsp7k.2.3) Runs `f` over `g`. With the `shacl` feature, the query can read
+/// SHACL validation results of `g` through `SERVICE <urn:sparq:shacl:validate>`.
+#[cfg(feature = "shacl")]
+fn with_query_services(g: sparq_core::Graph, shapes: Option<String>, f: impl FnOnce(&sparq_core::Graph)) {
+    use std::sync::Arc;
+    let g = Arc::new(g);
+    let mut service = sparq_shacl::service::ValidateService::new(g.clone());
+    if let Some(path) = shapes {
+        // The file name selects the format, as the data's format argument does not apply.
+        let format = split_compression(&path).0.rsplit('.').next().unwrap_or_default();
+        let format = if is_known_format(format) { format } else { "turtle" };
+        service = service.with_shapes(Arc::new(load_quiet_raw(&path, format)));
+    }
+    let mut services = sparq_engine::LocalServiceRegistry::new();
+    service.register(&mut services);
+    sparq_engine::with_local_services(&services, || f(&g));
+}
+
+#[cfg(not(feature = "shacl"))]
+fn with_query_services(g: sparq_core::Graph, _shapes: Option<String>, f: impl FnOnce(&sparq_core::Graph)) {
+    f(&g);
 }
 
 /// (sq-iwyy) The shared result-emission core used by BOTH `query` and

@@ -93,9 +93,8 @@ loader output — 200 containers x 5 docs + root (1,201 resources), root owner A
 The root-owner edits are the WORST case for this pod: the owner authorization applies to all
 1,201 resources, so one triple flips ~1.6–3.2 k derived grants; container-local ACL edits
 are proportionally cheaper. `solidx:ownAcl` (and `acl:origin`) are negation-guard
-predicates: their truth is baked into every derivation count, so mutating them takes the
-documented rebuild path — which costs the same as the initial build, i.e. still less than
-the batch engine re-run.
+predicates. When this was measured, mutating them rebuilt the closure; since GH #2895 they
+are maintained like any other fact, so the `ownAcl` row above is historical.
 
 ### Qualification matrix (sparq-solid rule sets)
 
