@@ -37,13 +37,16 @@
 //! `scripts/serve-throughput-bench.sh`. `--json <path>` writes a strictly-additive,
 //! dependency-free results document (STDOUT is byte-for-byte unchanged with or without it).
 
-use std::io::{Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+mod corpus;
+
+use corpus::build_corpus;
 use sparq_core::Graph;
 use sparq_server::{router, serve, AppState};
 
@@ -147,38 +150,6 @@ fn large_select() -> String {
     "SELECT ?s ?p ?o WHERE { ?s ?p ?o }".to_string()
 }
 
-/// A small, deterministic synthetic corpus: `entities` subjects, four triples each
-/// (`rdf:type`, a name literal, an integer age, a `knows` edge to the next subject). So a
-/// bound-subject point query returns exactly four rows and the full scan returns every
-/// triple. `triples` is rounded down to a whole number of subjects.
-fn build_corpus(triples: usize) -> (Graph, usize) {
-    let entities = (triples / 4).max(1);
-    let mut nt = String::with_capacity(entities * 200);
-    for i in 0..entities {
-        let s = format!("http://sparq.example/s{}", i);
-        nt.push_str(&format!(
-            "<{}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://sparq.example/Person> .\n",
-            s
-        ));
-        nt.push_str(&format!(
-            "<{}> <http://xmlns.com/foaf/0.1/name> \"Person {}\" .\n",
-            s, i
-        ));
-        nt.push_str(&format!(
-            "<{}> <http://sparq.example/age> \"{}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
-            s,
-            20 + (i % 60)
-        ));
-        nt.push_str(&format!(
-            "<{}> <http://sparq.example/knows> <http://sparq.example/s{}> .\n",
-            s,
-            (i + 1) % entities
-        ));
-    }
-    let graph = Graph::load_str(&nt, "ntriples").expect("load synthetic corpus");
-    (graph, entities * 4)
-}
-
 // --------------------------------------------------------------------------- //
 // In-process loopback server (mirrors crates/sparq-conformance/src/service_loopback.rs):
 // a REAL sparq_server::serve endpoint on 127.0.0.1:0, torn down cleanly on drop.
@@ -249,9 +220,7 @@ impl Drop for LoopbackServer {
 
 // --------------------------------------------------------------------------- //
 // Dependency-free keep-alive HTTP/1.1 client (adapted from bench/serve/src/bin/loadgen.rs).
-// sparq-server always sets Content-Length (even on the streamed JSON path — see
-// http.rs::chunked_response), so a Content-Length reader frames every response and keeps
-// the keep-alive connection aligned.
+// Drain streamed SELECT replies before sending the next request on this connection.
 // --------------------------------------------------------------------------- //
 
 fn request_bytes(addr: &SocketAddr, query: &str) -> Vec<u8> {
@@ -272,7 +241,7 @@ fn request_bytes(addr: &SocketAddr, query: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Writes one request and reads exactly one response (Content-Length framed). Returns the
+/// Writes one request and reads exactly one response. Returns the
 /// HTTP status and time-to-first-byte in microseconds, or `None` on a socket error (the
 /// caller reconnects). TTFB is measured from request write to first read from socket.
 fn do_request(conn: &mut TcpStream, req: &[u8]) -> Option<(u16, u64)> {
@@ -297,23 +266,53 @@ fn do_request(conn: &mut TcpStream, req: &[u8]) -> Option<(u16, u64)> {
     };
     let headers = std::str::from_utf8(&buf[..header_end]).ok()?;
     let status: u16 = headers.split_whitespace().nth(1)?.parse().ok()?;
-    let clen: usize = headers
-        .lines()
-        .find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.eq_ignore_ascii_case("content-length")
-                .then(|| v.trim().parse().ok())?
+    let header = |name: &str| {
+        headers.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim())
         })
-        .unwrap_or(0);
-    let mut have = buf.len() - header_end;
-    while have < clen {
-        let n = conn.read(&mut tmp).ok()?;
-        if n == 0 {
-            return None;
+    };
+    if header("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
+        drain_chunked(BufReader::new(buf[header_end..].chain(conn)))?;
+    } else {
+        let clen: usize = header("content-length")?.parse().ok()?;
+        let mut have = buf.len() - header_end;
+        while have < clen {
+            let n = conn.read(&mut tmp).ok()?;
+            if n == 0 {
+                return None;
+            }
+            have += n;
         }
-        have += n;
     }
     Some((status, ttfb_us))
+}
+
+fn drain_chunked(mut body: impl BufRead) -> Option<()> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        body.read_line(&mut line).ok()?;
+        let size = u64::from_str_radix(line.strip_suffix("\r\n")?.split(';').next()?, 16).ok()?;
+        if size == 0 {
+            // Trailers end at the first empty line.
+            loop {
+                line.clear();
+                body.read_line(&mut line).ok()?;
+                if line.strip_suffix("\r\n")?.is_empty() {
+                    return Some(());
+                }
+            }
+        }
+        if io::copy(&mut body.by_ref().take(size), &mut io::sink()).ok()? != size {
+            return None;
+        }
+        let mut end = [0; 2];
+        body.read_exact(&mut end).ok()?;
+        if end != *b"\r\n" {
+            return None;
+        }
+    }
 }
 
 fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -576,6 +575,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_body_must_end_before_reuse() {
+        let mut body = &b"1\r\nx\r\na\r\n0123456789\r\n0\r\nTrailer: value\r\n\r\nnext"[..];
+        assert_eq!(drain_chunked(&mut body), Some(()));
+        assert_eq!(body, b"next");
+        for broken in ["0\r\n", "2\r\nx", "1\r\nx!!0\r\n\r\n", "xyz\r\n"] {
+            assert_eq!(drain_chunked(broken.as_bytes()), None);
+        }
+    }
 
     #[test]
     fn corpus_shape_is_four_triples_per_subject() {

@@ -43,6 +43,7 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 
 | IRI suffix | Rust adapter | Cryptosuites | Mode and evidence |
 |---|---|---|---|
+| `exact-g16:v2` | `ExactG16` | `schnorr-poseidon2-columns-v3` | Experimental hidden compact credentials, local setup |
 | `noir-query:v1` | `Circuit::prepare`, `Circuit::prepare_ecdsa` | `schnorr-poseidon2-merkle-2026`, `ecdsa-rdfc-2019` (P-256) | Hidden or revealed, pinned query key and plan |
 | `risc0-authenticated-rdf:v6` | `ZkVm::new` | All seven shared V5 suites, executor-checked | Hidden, credential graphs and issuer graph. No receipt produced for this comparison |
 | `full-disclosure:v1` | `FullDisclosure`, `FullDisclosureMlDsa44`, `FullDisclosureEcdsa`, `FullDisclosureMerkle`, `FullDisclosureVcJwt`, `FullDisclosureEcdsaSd`, `FullDisclosureBbs` | Same as the V5 receipt method | Hidden for `bbs-2023`, revealed otherwise. All available statements |
@@ -61,6 +62,18 @@ verifier receives a proof that they are valid. In revealed mode it checks them
 itself. The mode does not say how much of a credential is shown. For that see
 `Declaration::disclosure`. Requests and presentations no longer accept
 `disclosed`. Regenerate those that used it, including zkRDF presentations.
+
+The draft routing driver also exercises checked requests with the
+[bounded exact method](../../crates/sparq-zk-exact/README.md).
+`age-subject` requires a single subject with one birth date, including
+validity, holder and status checks. Compare the ordinary age ASK on a
+licence that also mentions a different, older person. The draft carrier
+allows an empty `@graph` array for an empty CONSTRUCT answer.
+
+For local comparisons use `ExactG16::new(owner, approved, origin, select, consent)`.
+Selection chooses a wallet entry for private processing. Consent sees a
+self-verified candidate. Use the [scheduled carrier](../../crates/sparq-zk-exact/README.md#-exchange-and-disclosures)
+for transport. The measurement driver advances a fixture clock without sleeping.
 
 `DisclosedReevaluation`, `TeeAttestation` and `ZkVm` default to `eddsa-rdfc-2022`.
 Use `.with_suite(suite)` on each adapter to select another V5 suite. For
@@ -159,8 +172,14 @@ re-evaluating methods treat the effective boolean value of an ill-typed boolean
 or number as an error. Every method refuses `MINUS` inside `EXISTS` or
 `NOT EXISTS`. The zkVM methods also refuse `EXISTS` together with `GRAPH`, and
 `GROUP_CONCAT` over a variable that may hold a blank node.
-Only the matches extension uses `Answer::Construct { nquads }`. Both `Circuit::prepare` and
-`Circuit::prepare_ecdsa` return `Rejection::UnsupportedQuery` for CONSTRUCT
+The exact adapter extends this fragment to bounded expressions, paths,
+ordering, slicing and CONSTRUCT. Its `Answer::Construct { nquads }` contains
+canonical default-graph N-Quads. The empty string represents an empty graph.
+See its [query limits](../../skills/zk-answers/SKILL.md#exact-bounded-answers).
+The [zkRDF matches extension](#zkrdf) uses the same variant for a nonempty
+set of authenticated matches encoded as sorted default-graph N-Triples.
+Both `Circuit::prepare` and `Circuit::prepare_ecdsa` return
+`Rejection::UnsupportedQuery` for CONSTRUCT
 before compiling a key.
 
 ### Full and selective disclosure
