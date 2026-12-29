@@ -23,6 +23,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _side_checks  # noqa: E402
 from _yaml_seam import yaml_or_local_skip  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -1123,12 +1124,13 @@ class TheYamlSeamIsGating(unittest.TestCase):
                                 f"the step running {cmd} is continue-on-error")
 
     def test_neither_leg_is_conditionally_skipped(self) -> None:
-        # An `if:` on the step is the cheapest way to make a gate vacuous.
+        # An `if:` on the step is the cheapest way to make a gate vacuous. The one condition
+        # allowed is "a script, a workflow or a worker brief changed", which is all they read.
+        doc = self.yaml.safe_load((REPO_ROOT / self.WORKFLOW).read_text())
         for cmd in self.STEP_RUNS:
-            _jid, _job, step = self._job_hosting(cmd)
-            assert step is not None
-            self.assertIsNone(step.get("if"),
-                              f"the step running {cmd} is guarded by an if:")
+            self.assertIn("tools", _side_checks.needs_of(cmd, doc))
+        self.assertTrue(_side_checks.side_checks.matches(
+            ".claude/agents/sparq-docs.md", _side_checks.side_checks.SETS["tools"]))
 
     def test_neither_leg_is_invoked_with_its_exit_code_discarded(self) -> None:
         # The commonest swallow shape, and the one a SUBSTRING match cannot see:

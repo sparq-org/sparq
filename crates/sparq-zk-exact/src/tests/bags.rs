@@ -1,8 +1,10 @@
+mod bounded;
 mod choices;
 mod domains;
 mod inputs;
 mod malformed;
 mod projections;
+mod tail;
 mod windows;
 use super::*;
 use crate::artifacts::local;
@@ -60,7 +62,6 @@ fn repack(p: &Relation, select: Select) -> Relation {
     let mut changed = p.clone();
     let program = p.statement.shape.program.as_ref().unwrap();
     let mut release = program.release(Some(select)).unwrap();
-    release.positions.clone_from(&p.statement.release.positions);
     release.labels.clone_from(&p.statement.release.labels);
     changed.statement.release = release;
     changed
@@ -293,9 +294,10 @@ fn every_operator_constrained() {
             if !s.rows.is_empty() {
                 let mut m = p.clone();
                 let words = &mut m.statement.release.words;
-                let width = s.variables.len() + 1;
-                let at = words.len() - width * m.statement.shape.program.as_ref().unwrap().limit;
-                words[at + 1] += Fr::from(50);
+                let program = m.statement.shape.program.as_ref().unwrap();
+                let width = program.run_width();
+                let at = words.len() - width * program.limit;
+                words[at + usize::from(width > 1)] += Fr::from(50);
                 assert!(!valid(&t, m), "{q}");
             }
             let mut changed = s;
@@ -381,9 +383,10 @@ fn table_and_multiplicity() {
     assert!(!valid(&t, m));
     let mut small = r.clone();
     small.max_results = 2;
+    let plan = small.admit(small.verification_key).unwrap();
     assert!(matches!(
-        small.admit(small.verification_key),
-        Err(Error::Capacity)
+        Relation::select(&small, &plan, &[&c], &Inputs::default()),
+        Err(Error::TooManyRows)
     ));
 }
 
@@ -492,8 +495,8 @@ fn ordered_program_matrices_match_the_profile() {
             1,
             8,
             [
-                136, 112, 12, 78, 113, 150, 125, 30, 225, 131, 73, 184, 77, 9, 27, 248, 79, 118,
-                92, 87, 192, 88, 179, 42, 63, 225, 113, 73, 224, 81, 254, 194,
+                82, 198, 160, 208, 39, 159, 234, 147, 19, 66, 2, 68, 232, 187, 151, 204, 52, 63,
+                180, 206, 170, 158, 135, 81, 235, 125, 137, 192, 73, 3, 182, 59,
             ],
         ),
         (
@@ -501,8 +504,8 @@ fn ordered_program_matrices_match_the_profile() {
             4,
             64,
             [
-                83, 146, 0, 119, 62, 173, 229, 87, 47, 69, 217, 217, 238, 70, 10, 203, 134, 84,
-                138, 191, 117, 218, 19, 39, 173, 147, 234, 251, 255, 66, 207, 91,
+                70, 159, 185, 121, 28, 2, 154, 215, 195, 53, 68, 100, 165, 48, 41, 196, 243, 198,
+                224, 201, 45, 142, 236, 199, 184, 181, 167, 91, 231, 95, 84, 99,
             ],
         ),
     ] {
@@ -526,8 +529,8 @@ fn a_minted_object_keeps_its_matrices() {
     assert_eq!(
         digest,
         [
-            130, 224, 1, 163, 98, 145, 170, 157, 16, 132, 69, 71, 169, 116, 49, 106, 150, 89, 124,
-            59, 251, 208, 140, 200, 8, 69, 108, 202, 76, 188, 19, 254
+            33, 29, 2, 100, 121, 182, 2, 72, 129, 117, 226, 28, 201, 141, 137, 1, 107, 114, 22, 35,
+            72, 214, 140, 186, 18, 161, 54, 159, 43, 161, 224, 193
         ]
     );
 }
@@ -1108,6 +1111,16 @@ fn typed_refusals() {
             "{q}"
         );
     }
+    // These constants need no hidden bindings. The core proves just
+    // the number of rows, including duplicate occurrences.
+    for f in ["LANG(''@en-Latn-GB-x-long)", "LANG('x'^^:unknown)"] {
+        let r = req(&format!("SELECT ({f} AS ?v) {{?s :amount ?x}}"), 1);
+        assert!(r.explain().public_tail);
+        let doc = payments(1, 7);
+        let p = evaluate(&r, &[&Imported::import(&doc).unwrap()]);
+        compare(&r, &windows::reference(&[&doc]), &p);
+        assert!(valid(&local(r.shape().unwrap()), p));
+    }
     for f in [
         "RAND()",
         "NOW()",
@@ -1123,8 +1136,6 @@ fn typed_refusals() {
         "REGEX(?x,'A.*')",
         "REPLACE(?x,'a+','b')",
         "BNODE(?x)",
-        "LANG(''@en-Latn-GB-x-long)",
-        "LANG('x'^^:unknown)",
         "IRI(?x)",
         "STRDT(?x,:p)",
         "STRLANG(?x,?l)",
@@ -1266,38 +1277,31 @@ fn breadth_constraints() {
         let rel = &p.statement.release;
         let mut substituted = p.clone();
         if rel.select.is_some() || rel.graph.is_some() {
-            let width = rel.select.as_ref().map_or(3, |s| s.variables.len()) + 1;
-            let start =
-                rel.words.len() - p.statement.shape.program.as_ref().unwrap().limit * width - 1;
+            let program = p.statement.shape.program.as_ref().unwrap();
+            let width = program.run_width();
+            let start = rel.words.len() - program.limit * width - 1;
             substituted.statement.release.words[start] += Fr::from(1);
             assert!(!valid(&t, substituted), "{q}");
-            if p.statement.answer {
+            if p.statement.answer && width > 1 {
                 let mut changed = p.clone();
                 changed.statement.release.words[start + 2] += Fr::from(73);
                 assert!(!valid(&t, changed), "{q}");
             }
         }
-        if let Some(j) = rel.positions.iter().position(|v| *v == Fr::from(1)) {
-            let mut changed = p.clone();
-            changed.statement.release.positions[j] = Fr::from(2);
-            assert!(!valid(&t, changed), "{q}");
-            if let Some(k) = rel.positions.iter().position(|v| *v == Fr::from(2)) {
-                let mut reversed = rel.select.clone().unwrap();
+        if let Some(s) = &rel.select {
+            let program = p.statement.shape.program.as_ref().unwrap();
+            if program.ordered_result() && s.rows.len() > 1 && s.rows[0] != s.rows[1] {
+                let mut reversed = s.clone();
                 reversed.rows.swap(0, 1);
-                if reversed != *rel.select.as_ref().unwrap() {
-                    let mut bad = p.clone();
-                    let mut output = p
-                        .statement
-                        .shape
-                        .program
-                        .as_ref()
-                        .unwrap()
-                        .release(Some(reversed))
-                        .unwrap();
-                    output.positions = rel.positions.clone();
-                    output.positions.swap(j, k);
-                    bad.statement.release = output;
-                    assert!(!valid(&t, bad), "{q}");
+                match program.release(Some(reversed)) {
+                    Err(Error::Encoding) => (),
+                    Ok(mut output) => {
+                        let mut bad = p.clone();
+                        output.labels.clone_from(&rel.labels);
+                        bad.statement.release = output;
+                        assert!(!valid(&t, bad), "{q}");
+                    }
+                    Err(e) => panic!("{q}: {e:?}"),
                 }
             }
         }
@@ -1413,22 +1417,14 @@ fn selection_and_comparison_admission() {
     }
 }
 
-// Give each physical row its new position as well. The permutation still
-// proves membership, leaving rank and adjacent tie order to reject it.
+// Routing follows the released cells. The permutation still proves
+// membership, leaving rank and adjacent tie order to reject the swap.
 fn reject_reversed_pair(r: &Request, p: &Relation) {
     let t = local(r.shape().unwrap());
     let mut select = p.statement.release.select.clone().unwrap();
     assert_ne!(select.rows[0], select.rows[1]);
     assert!(valid(&t, repack(p, select.clone())));
     select.rows.swap(0, 1);
-    let mut wrong = repack(p, select);
-    let [one, two] = [1u64, 2].map(Fr::from);
-    for pos in &mut wrong.statement.release.positions {
-        if *pos == one {
-            *pos = two;
-        } else if *pos == two {
-            *pos = one;
-        }
-    }
+    let wrong = repack(p, select);
     assert!(!valid(&t, wrong), "{}", r.query);
 }

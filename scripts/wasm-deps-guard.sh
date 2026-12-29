@@ -13,6 +13,7 @@
 #   - sparq-reason-wasm (the tier-b "W-reason" forward-chaining inference bundle — sq-6qw3)
 #   - sparq-rsp-wasm    (the tier-b "W-rsp" windowed RSP-QL stream bundle — sq-nzcb)
 #   - sparq-text-wasm   (the tier-b "W-text" BM25 full-text bundle — sq-jbe6)
+#   - sparq-forms-wasm  (the workbench form editor)
 #   - sparq-fedplan-wasm (the federated query planner bundle behind the site's federation demo)
 #   - sparq-shacl-wasm  (the tier-b "W-shacl" SHACL validation bundle — sq-lfmf)
 #   - sparq-dl-wasm     (the OWL 2 DL reasoner bundle behind the npm `checkOwlDl` — #7031)
@@ -39,6 +40,7 @@ BUNDLES=(
   # Opt-in bundles
   sparq-dl-wasm
   sparq-fedplan-wasm
+  sparq-forms-wasm
   sparq-policy-wasm
   sparq-reason-wasm
   sparq-rsp-wasm

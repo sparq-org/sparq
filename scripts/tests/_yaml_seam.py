@@ -6,11 +6,12 @@ checkout, so an author could not tell a missing dependency from a regression in
 their own diff.
 
 The skip is LOCAL-ONLY: under CI (`CI` or `GITHUB_ACTIONS` set, as GitHub
-Actions always does) a missing PyYAML is still a hard ImportError, so dropping
-the workflow's `Install PyYAML` step can never make these gates silently vanish.
+Actions always does) a missing PyYAML is still a hard ImportError, so a runner
+without it can never make these gates silently vanish.
 """
 from __future__ import annotations
 
+import functools
 import os
 import sys
 import unittest
@@ -45,6 +46,9 @@ def yaml_or_local_skip(whole_file: bool = True):
         # Under unittest discovery or pytest, SkipTest raised at import time is
         # reported as a skipped module rather than an error.
         raise unittest.SkipTest(_MSG) from None
+    if hasattr(yaml, "CSafeLoader"):
+        # The same safe loader, in C. These suites parse every workflow over and over.
+        yaml.safe_load = functools.partial(yaml.load, Loader=yaml.CSafeLoader)
     return yaml
 
 

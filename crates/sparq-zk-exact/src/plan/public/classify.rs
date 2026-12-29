@@ -303,13 +303,20 @@ fn admitted_shape(mut pattern: &G, profile: Profile) -> Result<(usize, Option<bo
 }
 
 fn scalar(e: &E, depth: usize) -> bool {
+    scalar_reads(e, depth, &mut |_| true)
+}
+
+pub(super) fn scalar_reads(e: &E, depth: usize, read: &mut impl FnMut(&Variable) -> bool) -> bool {
     if depth > DEPTH
         || matches!(e, E::Literal(l) if l.direction().is_some())
         || matches!(e, E::FunctionCall(Function::Custom(_), args) if args.len() != 1)
     {
         return false;
     }
-    pure_node(e, |child| scalar(child, depth + 1))
+    match e {
+        E::Variable(v) | E::Bound(v) => read(v),
+        _ => pure_node(e, |child| scalar_reads(child, depth + 1, read)),
+    }
 }
 
 fn rows(g: &G, depth: usize, profile: Profile) -> Result<usize> {

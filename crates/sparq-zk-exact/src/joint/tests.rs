@@ -202,6 +202,8 @@ fn a_cell_that_may_hold_a_signed_term_is_refused() {
             true,
         ),
         (format!("SELECT ?t {total}"), true),
+        // The verifier evaluates the second column.
+        (format!("SELECT ?t (?t + 1 AS ?u) {total}"), false),
         (format!("SELECT (?t + ?m AS ?x) {total}"), true),
         (
             format!("SELECT (IF(?t > 1, <urn:a>, 2.00) AS ?x) {total}"),

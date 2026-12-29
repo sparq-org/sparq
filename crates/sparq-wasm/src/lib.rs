@@ -94,13 +94,7 @@ mod serialize;
 #[cfg(feature = "scs")]
 mod scs;
 
-// sq-q4apb (#2396): the opt-in hosted-web
-// `Store.deriveForm(data, shapes, focus, format, optionsJson)` forms bridge.
-// Behind the non-default `forms` feature so the lean bundle carries zero
-// forms/serde code; the module adds a `#[wasm_bindgen] impl Store` method that
-// calls straight through to `sparq-forms`' SHACL-to-form derivation and returns
-// the FormDescription serde JSON verbatim (the same contract as the desktop
-// Tauri `derive_form` command — gui/app's forms-bridge.ts picks one host).
+// Stateless form derivation. The GUI loads its editing workspace separately.
 #[cfg(feature = "forms")]
 mod forms;
 

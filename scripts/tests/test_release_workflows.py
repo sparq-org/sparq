@@ -44,15 +44,12 @@ class ReleaseWorkflows(unittest.TestCase):
     def test_release_suites_are_hard_gates(self):
         job = workflow("docs-quality")["jobs"]["quick-gates"]
         self.unconditional(job)
-        suite = step(job, name="Self-test release train and registry publication")
-        self.unconditional(suite)
-        self.assertEqual(
-            suite["run"].splitlines(),
-            [
-                f"python3 scripts/tests/test_release_{name}.py"
-                for name in ("prepare", "content", "train", "registry", "workflows")
-            ],
-        )
+        (checks,) = [s for s in job["steps"] if "side_checks.py run" in s.get("shell", "")]
+        self.unconditional(checks)
+        for name in ("prepare", "content", "train", "registry", "workflows"):
+            command = f"python3 scripts/tests/test_release_{name}.py"
+            with self.subTest(command=command):
+                self.assertEqual(checks["run"].splitlines().count(command), 1)
 
     def test_main_only_dispatch_and_schedule(self):
         triggers = events(self.train)
