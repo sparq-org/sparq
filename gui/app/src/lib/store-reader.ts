@@ -1,0 +1,105 @@
+"use client";
+
+// (#2701, #2703) Background reads for the Overview and Browse tools: run the tool's own bounded
+// SELECTs over the store the Query tool queries, without blocking the tab for one long stretch,
+// and never show an answer that belongs to an earlier store or an earlier question.
+
+import * as React from "react";
+import type { SparqlBinding } from "@sparq/client";
+
+import { useEngine } from "@/lib/engine-context";
+import { mustAskToRead, startTask, type StoreTask, type TaskResult } from "@/lib/store-task";
+
+/** Reads the store as it was when the reader was made; a new store gives a new reader. */
+export interface StoreReader {
+  epoch: number;
+  /** Rows of a SELECT the caller has bounded. Rejects when the query fails or `signal` aborts. */
+  select: (query: string, signal: AbortSignal) => Promise<SparqlBinding[]>;
+}
+
+export interface StoreReaderState {
+  /** Null while there is nothing to read from yet, or until a large store is approved. */
+  reader: StoreReader | null;
+  /** Set when the store is large and the person has not said to go ahead. */
+  largeStore: { size: number; approve: () => void } | null;
+}
+
+/** Lets the browser paint and handle input before the next query. */
+const nextTurn = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+export function useStoreReader(): StoreReaderState {
+  const { run, status, storeEpoch, storeSize, inferenceMode, inferenceStatus } = useEngine();
+  const [agreedSize, setAgreedSize] = React.useState<number | null>(null);
+
+  // With inference on, queries read the derived closure, so wait for that closure.
+  const ready =
+    status.kind === "ready" && (inferenceMode === "off" || inferenceStatus.kind !== "loading");
+  const isLarge = mustAskToRead(storeSize, agreedSize);
+
+  const reader = React.useMemo<StoreReader | null>(() => {
+    if (!ready || isLarge) return null;
+    return {
+      epoch: storeEpoch,
+      select: async (query, signal) => {
+        await nextTurn();
+        signal.throwIfAborted();
+        const { outcome } = await run(query, { quiet: true, signal });
+        signal.throwIfAborted();
+        if (outcome.kind === "select") return outcome.results.results.bindings;
+        throw new Error(outcome.kind === "error" ? outcome.message : "The query was stopped.");
+      },
+    };
+    // `inferenceStatus` changes identity when the closure is rebuilt (new rules, same store).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [run, ready, isLarge, storeEpoch, inferenceStatus]);
+
+  return {
+    reader,
+    largeStore:
+      ready && isLarge ? { size: storeSize, approve: () => setAgreedSize(storeSize) } : null,
+  };
+}
+
+export interface TaskState<T> {
+  /** The last answer. While `pending`, it is the previous one: show it as out of date. */
+  data: T | null;
+  pending: boolean;
+  error: string | null;
+}
+
+/**
+ * Runs `task` when it changes and `active` is true. A newer task aborts the older one and its
+ * late answer is dropped. A finished task is not run again when the tab is hidden and shown.
+ */
+export function useStoreTask<T>(task: StoreTask<T> | null, active: boolean): TaskState<T> {
+  const [settled, setSettled] = React.useState<
+    (TaskResult<T> & { task: StoreTask<T> }) | null
+  >(null);
+
+  const isSettled = task !== null && settled?.task === task;
+  React.useEffect(() => {
+    if (task === null || !active || isSettled) return;
+    return startTask(task, (result) => setSettled({ ...result, task }));
+  }, [task, active, isSettled]);
+
+  return {
+    data: settled?.data ?? null,
+    // Without a task (the store is being replaced) an earlier answer is out of date too.
+    pending: task === null ? settled !== null : !isSettled,
+    error: isSettled ? (settled?.error ?? null) : null,
+  };
+}
+
+/** Whether the element is on screen: false while its tool tab is in the background. */
+export function useOnScreen(ref: React.RefObject<HTMLElement | null>): boolean {
+  const [onScreen, setOnScreen] = React.useState(false);
+  React.useEffect(() => {
+    if (!ref.current) return;
+    const observer = new IntersectionObserver((entries) => {
+      setOnScreen(entries[entries.length - 1].isIntersecting);
+    });
+    observer.observe(ref.current);
+    return () => observer.disconnect();
+  }, [ref]);
+  return onScreen;
+}

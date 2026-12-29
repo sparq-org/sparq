@@ -148,6 +148,13 @@ jobs:
         with:
           bundle: text
 
+      # Build the federated query planner bundle (crates/sparq-fedplan-wasm) that the federation
+      # demo on /capabilities loads when it opens. Handled like the W-text bundle above.
+      - name: Provide the federation planner wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: fedplan
+
       # sq-gum8 — install the Typst CLI so the paper-factory build step
       # (site/scripts/build-papers.mjs, run by `prebuild`) can compile site/papers/*.typ
       # into the downloadable PDFs + the in-site HTML renders. Pinned to a release tag +

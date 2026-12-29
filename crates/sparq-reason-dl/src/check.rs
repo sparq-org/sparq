@@ -350,7 +350,7 @@
 //! under the opt-in `dispatch_ql` feature (and wholly deferred without it), and every
 //! uncertain case is a typed [`UnknownReason`].
 
-use crate::extract::{extract, extract_rewriting_bottom};
+use crate::extract::{extract, extract_rewriting_bottom, MAX_CE_DEPTH};
 use crate::model::{Axiom, ClassExpression, ObjectPropertyExpression, Ontology};
 use crate::owl2dl::entail::{annotation_properties, declarations, incomplete, misread};
 use crate::owl2dl::{self, entails, Consistency, Entailment, ExtractErrorKind, Reasoner};
@@ -823,8 +823,9 @@ impl DirectChecker {
         // sq-pbz04.4.10: the first PROFILE branch that decided a budget-exhausted
         // refutation, if any — the traceability attribution (see `EntailmentOutcome::branch`).
         let mut fallback_branch: Option<Branch> = None;
+        let prepared = tableau::Prepared::new(&prem);
         for axiom in &concl_axioms {
-            match self.axiom_entailed(&prem, axiom, &mut fresh) {
+            match self.axiom_entailed(&prem, &prepared, axiom, &mut fresh) {
                 AxiomVerdict::Entailed(via) => {
                     if let Some(branch) = via {
                         fallback_branch.get_or_insert(branch);
@@ -861,6 +862,7 @@ impl DirectChecker {
     fn axiom_entailed(
         &self,
         premise: &Ontology,
+        prepared: &tableau::Prepared,
         conclusion: &Axiom,
         fresh: &mut FreshNames,
     ) -> AxiomVerdict {
@@ -873,9 +875,7 @@ impl DirectChecker {
         let mut first_unknown: Option<UnknownReason> = None;
         let mut fallback_branch: Option<Branch> = None;
         for additions in checks {
-            let mut augmented = premise.clone();
-            augmented.axioms.extend(additions);
-            match tableau::consistency(&augmented, self.budget) {
+            match prepared.consistency_with(&additions, self.budget) {
                 tableau::Verdict::Unsatisfiable => {} // this component is entailed
                 tableau::Verdict::Satisfiable => return AxiomVerdict::NotEntailed(fallback_branch),
                 tableau::Verdict::Unknown(tableau::UnknownReason::ResourceBudget(b)) => {
@@ -883,6 +883,8 @@ impl DirectChecker {
                     // refutation, so re-ask the profile branches under their own guards
                     // (module docs §"Refutation budget fallback"). Any abstention there keeps
                     // the ORIGINAL `ResourceBudget` reason: the tableau is what ran out.
+                    let mut augmented = premise.clone();
+                    augmented.axioms.extend(additions);
                     match refutation_profile_fallback(fresh.dict_mut(), &augmented) {
                         Some(outcome) if outcome.verdict.is_inconsistent() => {
                             // Refutation unsatisfiable ⇒ this component IS entailed.
@@ -1835,7 +1837,7 @@ fn roll_conclusion_anonymous(dict: &Dict, concl: &Ontology) -> Result<Vec<Axiom>
     let mut consumed: FxHashSet<Id> = FxHashSet::default();
     for &(property, source, target) in &top_edges {
         let mut visiting: FxHashSet<Id> = FxHashSet::default();
-        let filler = roll_bnode(dict, target, &types, &outgoing, &mut visiting, &mut consumed)?;
+        let filler = roll_bnode(dict, target, &types, &outgoing, &mut visiting, &mut consumed, 0)?;
         rolled.push(Axiom::ClassAssertion {
             class: ClassExpression::ObjectSomeValuesFrom(
                 ObjectPropertyExpression::ObjectProperty(property),
@@ -1870,7 +1872,14 @@ fn roll_bnode(
     outgoing: &FxHashMap<Id, Vec<(Id, Id)>>,
     visiting: &mut FxHashSet<Id>,
     consumed: &mut FxHashSet<Id>,
+    depth: usize,
 ) -> Result<ClassExpression, UnknownReason> {
+    if depth > MAX_CE_DEPTH {
+        return Err(UnknownReason::ConclusionAnonymousIndividual(format!(
+            "anonymous individual {} is nested beyond the depth cap",
+            term_of(dict, b)
+        )));
+    }
     if !visiting.insert(b) {
         return Err(UnknownReason::ConclusionAnonymousIndividual(format!(
             "anonymous individual {} lies on a cycle (no tree-shaped roll-up)",
@@ -1892,7 +1901,7 @@ fn roll_bnode(
                     term_of(dict, target)
                 )));
             }
-            let filler = roll_bnode(dict, target, types, outgoing, visiting, consumed)?;
+            let filler = roll_bnode(dict, target, types, outgoing, visiting, consumed, depth + 1)?;
             members.push(ClassExpression::ObjectSomeValuesFrom(
                 ObjectPropertyExpression::ObjectProperty(property),
                 Box::new(filler),

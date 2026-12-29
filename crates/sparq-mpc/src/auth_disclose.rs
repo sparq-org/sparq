@@ -139,7 +139,9 @@ use crate::compare::{DECOMP_MASK_BITS, DECOMP_VALUE_BITS, DECOMP_VALUE_MAX_EXCLU
 use crate::compare::{
     check_party_count, RABBIT_MASK_BITS, RABBIT_VALUE_BITS, RABBIT_VALUE_MAX_EXCLUSIVE,
 };
+use crate::coin_toss::CoinTossRandomness;
 use crate::field::Fp;
+use crate::joint_mac::MacSource;
 use crate::partial::{HolderId, MpcError, PartialResult};
 use crate::shamir::{MacSession, ShamirBackend, Share};
 
@@ -172,13 +174,34 @@ pub fn experimental_tamper_evident_disclose_threshold_verdict(
 ) -> Result<PartialResult, MpcError> {
     let verdict =
         experimental_tamper_evident_threshold_over_sum(backend, sum_shares, public_threshold)?;
-    Ok(PartialResult {
+    Ok(verdict_result(verdict))
+}
+
+/// [`experimental_tamper_evident_disclose_threshold_verdict`] without a trusted dealer: the
+/// parties of `source` make the key, the mask bits, the other masks and the re-sharings
+/// together. See [`crate::joint_mac`] for what that holds against, and for its limits.
+///
+/// `sum_shares` is the sharing of the sum on the points `1..=n` of the parties of `source`. It is
+/// taken as given, as in the twin: nothing here checks how it was made.
+pub fn experimental_tamper_evident_disclose_threshold_verdict_through(
+    source: &mut CoinTossRandomness,
+    sum_shares: &[Share],
+    public_threshold: u64,
+) -> Result<PartialResult, MpcError> {
+    check_public_threshold(public_threshold)?;
+    let mut session = source.new_mac_session()?;
+    let verdict = threshold_over_sum_in_session(&mut session, sum_shares, public_threshold)?;
+    Ok(verdict_result(verdict))
+}
+
+fn verdict_result(verdict: bool) -> PartialResult {
+    PartialResult {
         holder: HolderId::new("federation"),
         vars: vec![oxrdf::Variable::new_unchecked("over_threshold")],
         rows: vec![vec![Some(oxrdf::Term::Literal(
             oxrdf::Literal::new_typed_literal(verdict.to_string(), oxrdf::vocab::xsd::BOOLEAN),
         ))]],
-    })
+    }
 }
 
 /// The boolean core of [`experimental_tamper_evident_disclose_threshold_verdict`]: run
@@ -191,6 +214,14 @@ fn experimental_tamper_evident_threshold_over_sum(
     public_threshold: u64,
 ) -> Result<bool, MpcError> {
     check_party_count(backend.parties(), backend.threshold())?;
+    check_public_threshold(public_threshold)?;
+
+    let mut dealer = backend.dealer();
+    let mut session = dealer.new_mac_session();
+    threshold_over_sum_in_session(&mut session, sum_shares, public_threshold)
+}
+
+fn check_public_threshold(public_threshold: u64) -> Result<(), MpcError> {
     // Fail closed on the public threshold BEFORE any protocol work.
     // sq-km34.6 — the bound is now the FULL `2^RABBIT_VALUE_BITS = 2^60`, at parity
     // with the semi-honest `compare::disclose_threshold_verdict`: this routes through
@@ -207,17 +238,14 @@ fn experimental_tamper_evident_threshold_over_sum(
              cleartext-operand width)"
         )));
     }
-
-    let mut dealer = backend.dealer();
-    let mut session = dealer.new_mac_session();
-    threshold_over_sum_in_session(&mut session, sum_shares, public_threshold)
+    Ok(())
 }
 
 /// The protocol steps of [`experimental_tamper_evident_threshold_over_sum`], on a session
 /// the caller owns so that a test can count the MAC checks they spend. The caller has
 /// already bounded the party count and the threshold.
-fn threshold_over_sum_in_session(
-    session: &mut MacSession,
+pub(crate) fn threshold_over_sum_in_session<S: MacSource>(
+    session: &mut MacSession<'_, S>,
     sum_shares: &[Share],
     public_threshold: u64,
 ) -> Result<bool, MpcError> {
@@ -273,8 +301,8 @@ fn threshold_over_sum_in_session(
 /// the authenticated (tamper-evident) twin of the (likewise test-only) semi-honest
 /// `crate::compare::secure_bit_decompose`.
 #[cfg(test)]
-fn auth_masked_bit_decompose(
-    session: &mut MacSession,
+fn auth_masked_bit_decompose<S: MacSource>(
+    session: &mut MacSession<'_, S>,
     auth_sum: &AuthenticatedShare,
     key: &crate::authenticated::MacKey,
 ) -> Result<(Vec<AuthenticatedShare>, Vec<AuthenticatedShare>), MpcError> {
@@ -352,8 +380,8 @@ fn auth_masked_bit_decompose(
 /// AUTHENTICATED Rabbit decomposition via [`auth_verify_value_in_range_rabbit`] (full
 /// field width). Retained as the masked-open regression reference.
 #[cfg(test)]
-fn auth_verify_sum_in_range(
-    session: &mut MacSession,
+fn auth_verify_sum_in_range<S: MacSource>(
+    session: &mut MacSession<'_, S>,
     auth_sum: &AuthenticatedShare,
     auth_sum_bits: &[AuthenticatedShare],
 ) -> Result<(), MpcError> {
@@ -425,8 +453,8 @@ fn auth_verify_sum_in_range(
 /// [`MacSession::auth_mul`] (the `a·b` term); the rest is FREE authenticated linear
 /// ops. The IT-MAC twin of `crate::compare`'s `secret_xor`, used by the
 /// authenticated Rabbit bit-add / bit-sub circuits.
-fn auth_xor(
-    session: &mut MacSession,
+fn auth_xor<S: MacSource>(
+    session: &mut MacSession<'_, S>,
     a: &AuthenticatedShare,
     b: &AuthenticatedShare,
 ) -> Result<AuthenticatedShare, MpcError> {
@@ -441,8 +469,8 @@ fn auth_xor(
 /// [`auth_square_protocol_random_bits`] (one check covers all the `a²` opens), and
 /// `[[r]] = Σ_k [[r_k]]·2^k` is a FREE authenticated linear combination, so `[[r]]` and
 /// the `[[r_k]]` are consistent — and MAC-consistent — by construction.
-fn auth_deal_full_field_solved_bits(
-    session: &mut MacSession,
+fn auth_deal_full_field_solved_bits<S: MacSource>(
+    session: &mut MacSession<'_, S>,
     key: &crate::authenticated::MacKey,
 ) -> Result<(AuthenticatedShare, Vec<AuthenticatedShare>), MpcError> {
     let r_bits = auth_square_protocol_random_bits(session, key, RABBIT_MASK_BITS)?;
@@ -463,8 +491,8 @@ fn auth_deal_full_field_solved_bits(
 /// `c_k` is PUBLIC, so `(1 − c_k)·r_k` and the `(c_k == r_k)` map are FREE authenticated
 /// affine ops; the only authenticated multiplications are the `eq`/`lt` chain steps.
 /// Nothing is opened here — `[[w]]` stays secret and MAC-carried.
-fn auth_rabbit_lt_bits_public_less_than_shared(
-    session: &mut MacSession,
+fn auth_rabbit_lt_bits_public_less_than_shared<S: MacSource>(
+    session: &mut MacSession<'_, S>,
     c: u64,
     r_bits: &[AuthenticatedShare],
     key: &crate::authenticated::MacKey,
@@ -498,8 +526,8 @@ fn auth_rabbit_lt_bits_public_less_than_shared(
 /// `konst_k · [[w]]` is a public bit times one authenticated sharing, so forming the
 /// addend is FREE; the carry chain costs two authenticated multiplications per output
 /// bit (the `x ∧ carry` term and the OR inside the majority).
-fn auth_rabbit_add_public_and_w_times_const(
-    session: &mut MacSession,
+fn auth_rabbit_add_public_and_w_times_const<S: MacSource>(
+    session: &mut MacSession<'_, S>,
     c: u64,
     w: &AuthenticatedShare,
     konst: u64,
@@ -549,8 +577,8 @@ fn auth_rabbit_add_public_and_w_times_const(
 /// multiplication too — five authenticated multiplications per bit position, every one
 /// of them MAC-carrying. Missing high positions read as the authenticated constant
 /// `[[0]]`.
-fn auth_rabbit_sub_shared_bits(
-    session: &mut MacSession,
+fn auth_rabbit_sub_shared_bits<S: MacSource>(
+    session: &mut MacSession<'_, S>,
     lhs_bits: &[AuthenticatedShare],
     r_bits: &[AuthenticatedShare],
     width: usize,
@@ -632,8 +660,8 @@ fn auth_rabbit_sub_shared_bits(
 /// the whole value. `x` is a SHARING, so this cannot be checked here without disclosing
 /// it; the caller proves it in-protocol via [`auth_verify_value_in_range_rabbit`].
 /// Honest-majority, tamper-evident-with-abort (see the module security tier).
-fn auth_bit_decompose_rabbit(
-    session: &mut MacSession,
+fn auth_bit_decompose_rabbit<S: MacSource>(
+    session: &mut MacSession<'_, S>,
     auth_x: &AuthenticatedShare,
     key: &crate::authenticated::MacKey,
 ) -> Result<Vec<AuthenticatedShare>, MpcError> {
@@ -675,15 +703,13 @@ fn auth_bit_decompose_rabbit(
 /// check (no separate high-part clause is needed, unlike the wider masked-open
 /// decomposition's `auth_verify_sum_in_range`).
 ///
-/// On violation it returns a fail-closed [`MpcError::Protocol`] (abort) rather than
-/// feeding a truncated decomposition to the comparator; on a TAMPERED zero-test open it
-/// returns [`MpcError::MacCheckFailed`]. Only the uniform-nonzero `v·r` mask product is
-/// opened — the value is never reconstructed.
+/// A failed range test returns [`MpcError::Protocol`]. Only the masked difference `v·r`
+/// is opened. See [`auth_secret_is_zero`] for the error bounds with and without a dealer.
 ///
 /// The zero-test's check also verifies every gate of the decomposition that produced the
 /// bits, before this function reads anything.
-fn auth_verify_value_in_range_rabbit(
-    session: &mut MacSession,
+fn auth_verify_value_in_range_rabbit<S: MacSource>(
+    session: &mut MacSession<'_, S>,
     auth_value: &AuthenticatedShare,
     auth_value_bits: &[AuthenticatedShare],
 ) -> Result<(), MpcError> {
@@ -712,44 +738,30 @@ fn auth_verify_value_in_range_rabbit(
     Ok(())
 }
 
-/// sq-m4zi/sq-e7ma — **MAC-checked secret zero-test**: returns `true` iff the
-/// AUTHENTICATED `[[v]]` reconstructs to `0`, WITHOUT reconstructing `v`, the
-/// IT-MAC twin of [`crate::compare`] `secret_is_zero` (sq-nx0s). Draw a
-/// fresh NONZERO authenticated mask `[[r]]`, form `[[m]] = [[v]]·[[r]]` via
-/// [`MacSession::auth_mul`] (which carries the sound MAC `[α·m]` — design §2.4), then
-/// **MAC-check `[[m]]` BEFORE its value open is read** ([`MacSession::mac_check_and_open`], §2.5),
-/// and test `m == 0`.
+/// Test whether `v` is zero by opening only `m = v·r`. If `v` is zero, so is `m`.
+/// For nonzero `v`, the product has the same distribution as the fresh mask `r`.
+/// A dealer draws `r` uniformly from the nonzero field elements, so the test is exact.
+/// Without a dealer `r` is uniform over the whole field. The test then gives a false
+/// zero with probability `1/p`.
 ///
-/// Soundness of the disclosure (unchanged from the semi-honest twin): if `v == 0` then
-/// `m == 0` regardless of `r`; if `v != 0` then `v·r` is a UNIFORM NONZERO field element
-/// (nonzero times uniform nonzero), so the open of `m` reveals ONLY the single bit
-/// "was `v` zero?" — nothing about `v`'s magnitude. The nonzero mask is load-bearing: a
-/// zero mask would open `m = 0` even for `v != 0` (a false "in-range"). Both `[[v]]` and
-/// `[[r]]` are operands of the product, so the check verifies both: a mask replaced by a
-/// sharing of `0`, a tampered `v` and a tampered product all abort with
-/// [`MpcError::MacCheckFailed`] before `m` is opened.
-fn auth_secret_is_zero(
-    session: &mut MacSession,
+/// In both cases the MAC check covers both factors and the product before it opens.
+/// Its `3/p` error bound is separate from the chance of drawing zero.
+fn auth_secret_is_zero<S: MacSource>(
+    session: &mut MacSession<'_, S>,
     v: &AuthenticatedShare,
 ) -> Result<bool, MpcError> {
-    // Fresh NONZERO authenticated mask [[r]]. Nonzero is load-bearing: m = v·0 = 0
-    // would falsely report v == 0. `authenticated_share` mints [[r]] = ([r], [α·r]).
-    let mask_value = session.draw_nonzero_fp();
-    let auth_mask = session.authenticated_share(mask_value);
+    let auth_mask = session.authenticated_masks(1)?.remove(0);
     // [[m]] = [[v]]·[[r]] — a MAC-carrying multiplication; it records both operands.
     let auth_m = session.auth_mul(v, &auth_mask)?;
-    // MAC-CHECK [[v]], [[r]] and [[m]] BEFORE m is opened — the §2.5 batched check is the
-    // sole detector of a consistent wrong re-sharing at the minimal n = 2t+1.
-    // The value handed back is the one the check covered: m == 0 ⇔ v == 0. v itself is
-    // never reconstructed; m is a uniform nonzero when v != 0 (leaks only "was it zero?").
+    // A check catches a changed mask. A joint mask drawn as zero passes the check.
     let m = session.mac_check_and_open(std::slice::from_ref(&auth_m))?[0];
     Ok(m == Fp::zero())
 }
 
 /// `[[a ∨ b]]` for authenticated 0/1 sharings: `a + b − a·b`. One [`MacSession::auth_mul`]
 /// (the `a·b` term); the rest is FREE authenticated linear ops.
-fn auth_or(
-    session: &mut MacSession,
+fn auth_or<S: MacSource>(
+    session: &mut MacSession<'_, S>,
     a: &AuthenticatedShare,
     b: &AuthenticatedShare,
 ) -> Result<AuthenticatedShare, MpcError> {
@@ -760,29 +772,24 @@ fn auth_or(
 /// `count` AUTHENTICATED uniform random bits `[[b]] ∈ {0,1}` from the square protocol, the
 /// IT-MAC twin of [`crate::compare`] `square_protocol_random_bit`.
 ///
-/// For each bit: a fresh nonzero authenticated `[[a]]`, its square `[[a²]]` by one
-/// [`MacSession::auth_mul`], the public `c = a²`, a public root `d` of `c`, and
+/// For each bit, draw a fresh authenticated `[[a]]` and retry if its square is zero. Use one
+/// [`MacSession::auth_mul`] for `c = a²`. Open `c`, take a public root `d` and compute
 /// `[[b]] = (d⁻¹·[[a]] + 1)·2⁻¹` as FREE authenticated affine maps. `c` is the same for `a`
 /// and `−a`, so opening it says nothing about the bit.
 ///
 /// The squares do not depend on each other, so they are verified and opened as ONE batch
 /// ([`MacSession::mac_check_and_open`]): a deviation in any of them aborts before any `c`
 /// is read, and the whole mask costs one check.
-fn auth_square_protocol_random_bits(
-    session: &mut MacSession,
+fn auth_square_protocol_random_bits<S: MacSource>(
+    session: &mut MacSession<'_, S>,
     key: &crate::authenticated::MacKey,
     count: usize,
 ) -> Result<Vec<AuthenticatedShare>, MpcError> {
     let two_inv = Fp::new(2).inv();
     let mut bits: Vec<AuthenticatedShare> = Vec::with_capacity(count);
     for _attempt in 0..64 {
-        // 1. Fresh nonzero authenticated [[a]]s; no party knows them and they stay shared.
-        let roots: Vec<AuthenticatedShare> = (bits.len()..count)
-            .map(|_| {
-                let a = session.draw_nonzero_fp();
-                session.authenticated_share(a)
-            })
-            .collect();
+        // 1. Draw fresh authenticated masks for the remaining bits.
+        let roots = session.authenticated_masks(count - bits.len())?;
         // 2. Square them all, then VERIFY the batch before opening any c = a².
         let squares = roots
             .iter()
@@ -826,8 +833,8 @@ fn auth_square_protocol_random_bits(
 /// public bits are constants, so per-bit products against them collapse to FREE
 /// authenticated affine maps; only the `eq`/`gt` chain spends authenticated
 /// multiplications. Mirrors [`crate::auth_compare`] `auth_greater_than_public_bits`.
-fn auth_greater_than_public_bits(
-    session: &mut MacSession,
+fn auth_greater_than_public_bits<S: MacSource>(
+    session: &mut MacSession<'_, S>,
     a_bits: &[AuthenticatedShare],
     pub_val: u64,
     key: &crate::authenticated::MacKey,
@@ -1739,9 +1746,8 @@ mod tests {
             recomposed = auth_add(&recomposed, &auth_scale(bit, Fp::new(1u64 << k)))?;
         }
         let recompose_diff = auth_sub(auth_value, &recomposed)?;
-        let mask_value = session.draw_nonzero_fp();
-        let auth_mask = session.authenticated_share(mask_value);
-        // Consistent degree-0 ⊆ t sharing of ZERO; the MAC still commits to `mask_value`.
+        let auth_mask = session.authenticated_masks(1)?.remove(0);
+        // Consistent degree-0 ⊆ t sharing of ZERO; the MAC still commits to the mask.
         let zeroed: Vec<Share> = auth_mask
             .value_shares()
             .iter()

@@ -136,8 +136,13 @@ pub fn is_nnf(ce: &ClassExpression) -> bool {
 /// themselves NNF, so the closure of NNF seeds is entirely NNF.
 #[must_use]
 pub fn subexpression_closure(seeds: &[ClassExpression]) -> Vec<ClassExpression> {
-    let mut seen: FxHashSet<ClassExpression> = FxHashSet::default();
-    let mut out: Vec<ClassExpression> = Vec::new();
+    closure_refs(seeds).into_iter().cloned().collect()
+}
+
+/// [`subexpression_closure`] without copying the expressions.
+pub(crate) fn closure_refs(seeds: &[ClassExpression]) -> Vec<&ClassExpression> {
+    let mut seen: FxHashSet<&ClassExpression> = FxHashSet::default();
+    let mut out: Vec<&ClassExpression> = Vec::new();
     for seed in seeds {
         visit(seed, &mut seen, &mut out);
     }
@@ -145,15 +150,15 @@ pub fn subexpression_closure(seeds: &[ClassExpression]) -> Vec<ClassExpression> 
 }
 
 /// Preorder DFS collecting `ce` and all its subexpressions into `out` (first visit wins).
-fn visit(
-    ce: &ClassExpression,
-    seen: &mut FxHashSet<ClassExpression>,
-    out: &mut Vec<ClassExpression>,
+fn visit<'a>(
+    ce: &'a ClassExpression,
+    seen: &mut FxHashSet<&'a ClassExpression>,
+    out: &mut Vec<&'a ClassExpression>,
 ) {
-    if !seen.insert(ce.clone()) {
+    if !seen.insert(ce) {
         return;
     }
-    out.push(ce.clone());
+    out.push(ce);
     match ce {
         ClassExpression::Class(_) | ClassExpression::Thing | ClassExpression::Nothing => {}
         ClassExpression::ObjectIntersectionOf(members)

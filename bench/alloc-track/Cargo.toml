@@ -1,7 +1,4 @@
-# [SONNET-4.6] sq-7d3dj.22 (epic sq-7d3dj) — deterministic allocation-count instrument.
-# 🤖 SPARQ agent. Standalone bench-only harness (own [workspace], like bench/serve-throughput)
-# so the repo's root workspace — and its clippy/test gate — is untouched by this measurement
-# infrastructure. Changes NO production code; zero gate/ratchet impact.
+# Keep the counting allocator in a detached benchmark executable.
 [package]
 name = "alloc-track-bench"
 version = "0.0.0"

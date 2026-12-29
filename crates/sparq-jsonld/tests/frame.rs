@@ -6,7 +6,7 @@
 //! `@list`/`@set` re-emit, blank-node `@embed` handling, and the framing error
 //! codes (`invalid frame`, `invalid @embed value`).
 
-use sparq_jsonld::frame::{frame, FrameOptions};
+use sparq_jsonld::frame::{compact_framed, frame, frame_match, FrameOptions};
 use sparq_jsonld::{Json, JsonLdError, JsonLdErrorCode, JsonLdOptions, NoopLoader, ProcessingMode};
 
 fn parse(s: &str) -> Json {
@@ -96,6 +96,17 @@ fn explicit_and_default_fill() {
         r#"{"@context": {"ex": "http://ex/"}, "@type": "ex:T", "ex:missing": {}}"#,
     );
     assert_eq!(out2.get("ex:missing"), Some(&Json::Raw("null".to_string())));
+    // It is no value, so a map container has no entry for it.
+    for container in ["@index", "@id", "@type", "@language"] {
+        for missing in ["{}", r#"{"@default":"@null"}"#] {
+            let frame = format!(
+                r#"{{"@context":{{"q":{{"@id":"http://ex/q","@container":"{container}"}}}},"@type":"http://ex/T","http://ex/q":{missing}}}"#
+            );
+            let out = run(input, &frame);
+            let filled = out.get("q").or(out.get("http://ex/q")).map(text);
+            assert_eq!(filled.as_deref(), Some("null"), "{frame}: {}", text(&out));
+        }
+    }
 }
 
 /// Named-graph framing: a matched subject that names a graph embeds the graph's
@@ -165,6 +176,70 @@ fn bnode_embed_pruning() {
     // The shared bnode keeps a label so the two references stay linked.
     let shared_text = text(&out);
     assert!(shared_text.contains("_:"), "shared bnode label kept: {shared_text}");
+}
+
+/// A JSON literal is data, also where it looks like framed output.
+#[test]
+fn json_literals_stay_as_they_are() {
+    for literal in [
+        r#"{"@preserve":[1]}"#,
+        r#"[1,null]"#,
+        "null",
+        r#"["@null"]"#,
+        r#"{"a":{"@id":"_:b","n":null},"c":[{"@id":"_:b"}]}"#,
+    ] {
+        for term in [r#"{"@id":"http://ex/q","@type":"@json"}"#, r#""http://ex/q""#] {
+            for embed in ["@once", "@last"] {
+                let out = run(
+                    &format!(
+                        r#"{{"@id":"http://ex/a","http://ex/q":{{"@value":{literal},"@type":"@json"}},"http://ex/p":{{"@id":"_:b","http://ex/r":1}}}}"#
+                    ),
+                    &format!(r#"{{"@context":{{"q":{term}}},"@embed":"{embed}","@id":"http://ex/a"}}"#),
+                );
+                let q = out.get("q").expect("q");
+                let value = if term.contains("@json") { q } else { q.get("@value").expect("@value") };
+                assert_eq!(text(value), text(&parse(literal)));
+            }
+        }
+    }
+}
+
+/// A default is written like any other value: under a term that reads it as itself.
+#[test]
+fn a_default_reads_back_from_json_and_list_terms() {
+    let list = r#"{"@id":"http://ex/q","@container":"@list"}"#;
+    let json = r#"{"@id":"http://ex/q","@type":"@json"}"#;
+    let literal = r#"{"@value":[1],"@type":"@json"}"#;
+    for (term, default, key, compacted, arrays) in [
+        (json, literal, "q", "[1]", "[1]"),
+        (json, r#"{"@value":"x"}"#, "http://ex/q", r#""x""#, r#"["x"]"#),
+        (list, r#"{"@list":[1]}"#, "q", "[1]", "[1]"),
+        (list, "1", "http://ex/q", "1", "[1]"),
+        (r#""http://ex/q""#, r#""@null""#, "q", "null", "[]"),
+        (r#"{"@id":"http://ex/q","@type":"@none"}"#, r#""@null""#, "q", "null", "[]"),
+        (list, r#"["@null",{"@list":["a"]}]"#, "q", r#"["a"]"#, r#"["a"]"#),
+        (r#""http://ex/q""#, "[1,2]", "q", "[1,2]", "[1,2]"),
+    ] {
+        for (compact_arrays, expected) in [(true, compacted), (false, arrays)] {
+            let mut options = JsonLdOptions::default();
+            options.compact_arrays = compact_arrays;
+            let out = run_opts(
+                r#"{"@id":"http://ex/a","@type":"http://ex/T"}"#,
+                &format!(
+                    r#"{{"@context":{{"q":{term}}},"@type":"http://ex/T","http://ex/q":{{"@default":{default}}}}}"#
+                ),
+                &options,
+                &FrameOptions::default(),
+            )
+            .expect("frame ok");
+            let node = match out.get("@graph") {
+                Some(Json::Arr(nodes)) => &nodes[0],
+                _ => &out,
+            };
+            let value = node.get(key).unwrap_or_else(|| panic!("{key} in {}", text(&out)));
+            assert_eq!(text(value), expected, "{default} under {term}: {}", text(&out));
+        }
+    }
 }
 
 /// `@embed: @never` emits a node reference; `@embed: @always` re-embeds at every
@@ -372,4 +447,82 @@ fn legacy_property_iri_can_become_a_compact_iri_in_the_frame() {
             );
         }
     }
+}
+
+/// The per-thread caches never change a result: random frames that share contexts, bases,
+/// modes and a loader whose documents change give what new threads, with empty caches, give.
+#[test]
+fn warm_caches_give_the_results_of_a_cold_run() {
+    use sparq_jsonld::{DocumentLoader, RemoteDocument};
+
+    /// Every load of the same IRI at another `version` defines another term IRI.
+    struct Changing(usize);
+    impl DocumentLoader for Changing {
+        fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError> {
+            let body = format!(r#"{{"@context":{{"p":"http://ex/p{}"}}}}"#, self.0 % 3);
+            Ok(RemoteDocument::new(body, url))
+        }
+    }
+
+    let input = r#"[
+        {"@id":"http://ex/a","@type":["http://ex/T","http://ex/d/T"],"http://ex/p0":"0","http://ex/p1":"1",
+         "http://ex/k":[{"@id":"http://ex/b"},{"@id":"http://ex/d/c"}]},
+        {"@id":"http://ex/b","@type":"http://ex/T","http://ex/p2":[1,2],"http://ex/k":{"@id":"http://ex/a"}},
+        {"@id":"http://ex/d/c","@type":"http://ex/U","http://ex/d/p":{"@value":"x","@language":"en"}}]"#;
+    let many: String = (0..30).map(|i| format!(r#","z{i}":"ex:z{i}""#)).collect();
+    let contexts = [
+        r#"{"ex":"http://ex/","p":"ex:p0","k":{"@id":"ex:k","@type":"@id"}}"#.to_string(),
+        r##"{"@vocab":"#v","p":{"@id":"http://ex/p1","@container":"@set"}}"##.to_string(),
+        r#"{"@vocab":"","ex":"http://ex/"}"#.to_string(),
+        r#"[{"@base":"d/"},{"@vocab":"http://ex/","k":{"@type":"@id"}}]"#.to_string(),
+        r#"{"@version":1.1,"@vocab":"http://ex/","k":{"@context":{"@vocab":"http://ex/d/"}}}"#.to_string(),
+        r#""http://ex/context""#.to_string(),
+        r#"{"@import":"http://ex/context","k":"http://ex/k"}"#.to_string(),
+        r#"{"p":"q:p","q":"p:q"}"#.to_string(),
+        format!(r#"{{"k":{{"@id":"ex:k","@type":"@id"}},"ex":"http://ex/"{many}}}"#),
+    ];
+    let patterns = [
+        r#""@type":"http://ex/T""#,
+        r#""k":{}"#,
+        r#""k":{"@embed":"@never"},"p":{}"#,
+        r#""@explicit":true,"p":{"@default":"none"}"#,
+        r#""@id":["http://ex/a","c"]"#,
+        r#""k":{"@context":{"p":"http://ex/p2"},"p":{}}"#,
+    ];
+    let mut seed = 0x9e37_79b9_u64;
+    let mut pick = |n: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) as usize % n
+    };
+    let (mut framed, mut failed) = (0, 0);
+    for version in 0..400 {
+        let context = &contexts[pick(contexts.len())];
+        let doc = format!("{{\"@context\":{context},{}}}", patterns[pick(patterns.len())]);
+        let mut options = JsonLdOptions::default();
+        options.base = [None, Some("http://ex/"), Some("http://ex/d/x")][pick(3)].map(str::to_string);
+        if pick(5) == 0 {
+            options.processing_mode = ProcessingMode::JsonLd10;
+        }
+        options.compact_to_relative = pick(4) != 0;
+        let (input, doc, loader) = (parse(input), parse(&doc), Changing(version));
+        let fopts = FrameOptions::default();
+        let warm = frame(&input, &doc, &options, &fopts, &loader);
+        // Matching and compaction each on a new thread, so nothing carries over between them.
+        let cold = std::thread::scope(|s| {
+            s.spawn(|| frame_match(&input, &doc, &options, &fopts, &loader)).join().unwrap()
+        })
+        .and_then(|matched| {
+            let context = doc.get("@context").unwrap();
+            std::thread::scope(|s| {
+                s.spawn(|| compact_framed(&matched, context, &options, &fopts, &loader)).join().unwrap()
+            })
+        });
+        let shown = |r: &Result<Json, JsonLdError>| r.as_ref().map(text).map_err(|e| e.to_string());
+        assert_eq!(shown(&warm), shown(&cold), "{} {options:?}", text(&doc));
+        match cold {
+            Ok(_) => framed += 1,
+            Err(_) => failed += 1,
+        }
+    }
+    assert!(framed > 200 && failed > 20, "{framed} {failed}");
 }

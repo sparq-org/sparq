@@ -2300,16 +2300,15 @@ impl PodStore {
     /// `FROM <http://www.w3.org/ns/solid/sparql#union-default-graph>` (the reserved
     /// [`UNION_DEFAULT_GRAPH_IRI`]), which makes the default graph the RDF merge of the
     /// authorized named graphs FOR THAT REQUEST ONLY. The opt-in **`legacy-union-default-graph`**
-    /// feature (OFF by default) reverts to the pre-flip behaviour, where a bare pattern
-    /// always ranges over the authorized union. Either way an explicit `GRAPH` pattern is
-    /// unaffected, and NEITHER variant widens the readable set beyond the session's
-    /// authorized named graphs. See the crate README + the access-control SKILL.
+    /// feature (OFF by default) uses a union default and leaves the reserved IRI
+    /// uninterpreted. With the explicit union opt-in, `FROM NAMED` limits only the
+    /// query's `GRAPH` patterns. The reserved IRI in `FROM NAMED` is ignored.
     ///
     /// # Errors
     ///
-    /// Returns `Err` if `sparql` does not parse, or if the engine fails on the
-    /// wrapped query. Authorization itself never errors: a session without grants
-    /// gets a view over the empty graph set and zero rows.
+    /// Returns `Err` if parsing, rewriting (including the [`wrap_for_view_opt_in`]
+    /// expansion limit), or evaluation fails. A session without grants gets a
+    /// view over the empty graph set.
     ///
     /// # Examples
     ///
