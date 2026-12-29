@@ -253,8 +253,7 @@ not on pull requests:
 | `bench.yml` (benchmarks + regression ratchet) | after merges to `main` + `workflow_dispatch` + PRs labelled `bench` |
 | `nightly-full-sweep.yml` (site a11y / full-surface visual / cross-browser, tauri smoke) | nightly + `workflow_dispatch` |
 | `datalog-souffle.yml` (stratified-Datalog differential against a pinned Soufflé binary, run with `SPARQ_DATALOG_SOUFFLE_REQUIRED=1` so a missing binary fails instead of skipping) | nightly + `workflow_dispatch` |
-| `container-scan.yml` | after merges to `main` that touch its inputs + nightly + `workflow_dispatch` |
-| `vectorized-feature-off.yml` | push to `main` (path-filtered) + `workflow_dispatch` |
+| `container-scan.yml`, `vectorized-feature-off.yml` | after merges to `main` that touch their inputs + `workflow_dispatch` (container-scan also nightly) |
 
 When a scheduled run fails on `main`, `nightly-alerts.yml` opens or updates one
 `[nightly]` issue for that workflow. The description lists the jobs that failed and have

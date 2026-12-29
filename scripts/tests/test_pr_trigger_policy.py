@@ -71,12 +71,11 @@ TABLE = post_merge.suites()
 BESIDES_THE_RELEASE_SUITES = frozenset({
     "actionlint.yml", "bench.yml", "container-scan.yml", "deploy-lint.yml",
     "deploy-terraform-lint.yml", "docs-quality.yml", "pages.yml", "pkg-ingest.yml",
-    "supply-chain.yml"})
+    "supply-chain.yml", "vectorized-feature-off.yml"})
 # The workflows that still start on every push to main, and why.
 ON_EVERY_PUSH = {
     "post-merge.yml": "starts the suites that are due",
     "release-plz.yml": "tags the version commit and keeps the Release-PR current",
-    "vectorized-feature-off.yml": "compares each merge with its parent",
     "codeql.yml": "operationally disabled, as above",
 }
 # The suites that also keep a schedule: each looks for something that changes outside this
@@ -201,7 +200,7 @@ class PostMergeLanes(unittest.TestCase):
     def test_the_feature_off_check_runs_when_its_inputs_change(self):
         events = triggers(documents()["vectorized-feature-off.yml"])
         self.assertIsNone(events["workflow_dispatch"])
-        self.assertEqual(set(events["push"]["paths"]), {
+        self.assertEqual(set(post_merge.suite_paths("vectorized-feature-off.yml")), {
             "**/*.rs", "**/Cargo.toml", "Cargo.lock", "rust-toolchain*", ".cargo/**",
             "js/package.json", "crates/sparq-wasm/npm.toml",
             ".github/workflows/vectorized-feature-off.yml",
@@ -326,7 +325,8 @@ def sharing_problems(docs: dict[str, dict]) -> list[str]:
 def lane_group(name: str, lane: str, job_id: str, matrix: bool) -> str:
     """The one accepted group: the lane for a run on main, else a name no other job has.
 
-    A suite of ci/post-merge.toml runs there by dispatch, any other workflow by a push. The job id is written out because `github.job` is empty until the job's steps run.
+    A suite of ci/post-merge.toml runs there by dispatch, any other workflow by a push. The job
+    id is written out because `github.job` is empty until the job's steps run.
     """
     own = (f"format('{{0}}-{job_id}-{{1}}', github.run_id, strategy.job-index)" if matrix
            else f"format('{{0}}-{job_id}', github.run_id)")
@@ -435,11 +435,12 @@ def lane_problems(docs: dict[str, dict]) -> list[str]:
 
 
 def spread_over(job: dict, systems, lane=None, runs_on="${{ matrix.os }}", **more) -> None:
-    """Run `job`, which has a lane and no matrix, once for each of `systems`."""
+    """Run windows-store's `job`, which has a lane and no matrix, once for each of `systems`."""
     lane = lane or re.search(rf"'({LANE}[^']*)'", job["concurrency"]["group"])[1]
     job["strategy"] = {"matrix": {**({} if systems is None else {"os": systems}), **more}}
     job["runs-on"] = runs_on
-    job["concurrency"]["group"] = lane_group(f"'{lane}'", "store-tests", matrix=True)
+    job["concurrency"]["group"] = lane_group(
+        "windows-store.yml", f"'{lane}'", "store-tests", matrix=True)
 
 
 class RunnerLanes(unittest.TestCase):

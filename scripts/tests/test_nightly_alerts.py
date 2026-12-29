@@ -694,12 +694,6 @@ class Finding(unittest.TestCase):
 
 class Wiring(unittest.TestCase):
     OWN_ISSUE = {"dependency-monitoring"}  # keeps its advisories in an issue it maintains
-    # Watched although it is neither scheduled nor in ci/post-merge.toml: it runs on a push to
-    # main, can fail there, and reaches nobody otherwise. A reason per entry, so the list cannot
-    # grow by accident.
-    ALSO_WATCHED = {
-        "vectorized-feature-off": "a feature-off build break on main is invisible otherwise",
-    }
 
     def test_every_scheduled_workflow_and_main_suite_is_watched(self):
         scheduled = {doc["name"] for doc in WORKFLOWS.values() if "schedule" in triggers(doc)}
@@ -710,7 +704,7 @@ class Wiring(unittest.TestCase):
         # The full suites moved off pull requests, so a red main push must reach an issue too.
         suites = {WORKFLOWS[f]["name"] for f in {*main_health.SUITES, *post_merge.suites()}}
         self.assertGreater(len(suites), 10)
-        expected = (scheduled | suites | set(self.ALSO_WATCHED)) - self.OWN_ISSUE
+        expected = (scheduled | suites) - self.OWN_ISSUE
         watched = triggers(ALERTS)["workflow_run"]["workflows"]
         self.assertEqual(expected - set(watched), set(),
                          "a workflow is silent when it fails on main: add its name to the "
@@ -718,18 +712,6 @@ class Wiring(unittest.TestCase):
         self.assertEqual(set(watched) - expected, set(),
                          "listed, but neither scheduled nor a main suite")
         self.assertGreater(len(expected), 10)
-
-    def test_every_extra_watched_workflow_exists_and_runs_on_main(self):
-        for name, reason in self.ALSO_WATCHED.items():
-            with self.subTest(workflow=name):
-                self.assertTrue(reason.strip(), name)
-                doc = WORKFLOWS.get(f"{name}.yml")
-                self.assertIsNotNone(doc, f"{name}.yml does not exist")
-                self.assertEqual(doc["name"], name)
-                push = triggers(doc).get("push") or {}
-                self.assertIn("main", push.get("branches", []),
-                              f"{name} does not run on a push to main, so watching it is "
-                              f"pointless")
 
     def test_workflow_names_are_unique(self):
         names = [doc["name"] for doc in WORKFLOWS.values()]

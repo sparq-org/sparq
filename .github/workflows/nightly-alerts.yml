@@ -6,10 +6,10 @@
 #
 # THREE EVENTS, ONE ISSUE PER LANE: `schedule` (the nightly safety nets), `workflow_dispatch`
 # on main (the suites of ci/post-merge.toml, which post-merge.yml starts) and `push` to main
-# (the few workflows that still see every merge). A lane that has several keeps ONE issue: the
-# record is keyed by the workflow's file name, not by the event. The issue title keeps its
-# `[nightly]` prefix because it is the stable key an already-open issue is found by; the body
-# names the run that is actually failing.
+# (for a watched workflow with that trigger; none has it today). A lane that has several keeps
+# ONE issue: the record is keyed by the workflow's file name, not by the event. The issue title
+# keeps its `[nightly]` prefix because it is the stable key an already-open issue is found by;
+# the body names the run that is actually failing.
 #
 # Every workflow with a `schedule:` trigger, and every suite in ci/post-merge.toml, must be
 # listed here by its `name:`, or in the test's list of workflows that keep an issue of their own
