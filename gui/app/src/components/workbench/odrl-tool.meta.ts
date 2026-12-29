@@ -6,11 +6,6 @@
 
 import type { ToolOverride } from "@/data/tools";
 
-/**
- * Honesty-metadata override — flips this tool to a working panel (sq-ixc3.15).
- * The tier stays `live-native`: live on the desktop's native engine, honestly
- * unavailable in the hosted web build. Never edit data/tools.ts.
- */
 export const ODRL_TOOL_OVERRIDE: ToolOverride = {
   built: true,
   group: "working",

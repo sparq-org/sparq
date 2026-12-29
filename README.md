@@ -177,6 +177,9 @@ standard it implements.
   [RSP-QL](https://www.w3.org/community/rsp/) ([guide](skills/streaming-rsp/SKILL.md)).
 - **Solid access control** — enforce [Solid WAC](https://solidproject.org/TR/wac) and
   [ACP](https://solidproject.org/TR/acp) authorisation ([crate](crates/sparq-solid/)).
+- **[Workbench](gui/README.md)** — preview [ODRL policies](crates/sparq-policy-wasm/README.md),
+  record [PROV-O lineage](crates/sparq-prov-wasm/README.md) and inspect
+  [federated plans](crates/sparq-fedclient-wasm/README.md) in the browser or desktop app.
 - **RDF Dataset Canonicalization** — deterministic, blank-node-relabelled canonical form for
   hashing/signing/diffing with [RDFC-1.0](https://www.w3.org/TR/rdf-canon/)
   ([guide](skills/rdf-canon/SKILL.md)).

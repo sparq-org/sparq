@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { loadGeoDataset, loadVectorDataset } from "../src/index.ts";
+import { loadGeoDataset, loadVectorDataset, loadPolicyModule, loadProvModule, loadFedClientModule } from "../src/index.ts";
 
 test("dataset loaders resolve both assets, retry failures and share only initialization", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "datasets-"));
@@ -24,6 +24,9 @@ test("dataset loaders resolve both assets, retry failures and share only initial
   for (const [name, key, load] of [
     ["geo", "GeoDataset", loadGeoDataset],
     ["vectors", "VectorDataset", loadVectorDataset],
+    ["policy", "Policy", loadPolicyModule],
+    ["prov", "derive", loadProvModule],
+    ["fedclient", "plan", loadFedClientModule],
   ]) {
     const stem = `${name}/sparq_${name}_wasm`;
     manifest[`${stem}.js`] = `${name}-test.js`;
@@ -47,10 +50,11 @@ test("dataset loaders resolve both assets, retry failures and share only initial
     await assert.rejects(load(base), /unavailable/);
     const [first, second] = await Promise.all([load(base), load(base)]);
     assert.equal(first, second);
-    assert.equal(first.name, key);
-    assert.notEqual(new first(), new second());
-    assert.equal(new first().calls, 2);
-    const dataset = new first();
+    const Constructor = (name === "geo" || name === "vectors") ? first : first[key];
+    assert.equal(Constructor.name, key);
+    assert.notEqual(new Constructor(), new Constructor());
+    assert.equal(new Constructor().calls, 2);
+    const dataset = new Constructor();
     assert.equal(dataset.url, `${base}/wasm/${name}/${name}-test.js?retry=1`);
     assert.throws(() => dataset.query("bad"), /invalid query/);
     assert.equal(await load(base), first);
@@ -58,7 +62,8 @@ test("dataset loaders resolve both assets, retry failures and share only initial
     dataset.free();
     const fresh = await load(base);
     assert.notEqual(fresh, first);
-    assert.equal(new fresh().url, `${base}/wasm/${name}/${name}-test.js?retry=2`);
+    const Fresh = (name === "geo" || name === "vectors") ? fresh : fresh[key];
+    assert.equal(new Fresh().url, `${base}/wasm/${name}/${name}-test.js?retry=2`);
   }
 });
 

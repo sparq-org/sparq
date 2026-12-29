@@ -73,6 +73,9 @@ for (const [dir, tool] of [
   ["rsp", "Streaming"],
   ["geo", "GeoSPARQL"],
   ["vectors", "Vector"],
+  ["policy", "Policies"],
+  ["prov", "Lineage"],
+  ["fedclient", "Federated plan"],
 ]) {
   const pkg = join(here, "..", "..", "..", "crates", `sparq-${dir}-wasm`, "pkg");
   const stem = `sparq_${dir}_wasm`;

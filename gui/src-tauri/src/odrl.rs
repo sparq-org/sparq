@@ -1,19 +1,15 @@
 // [FABLE-5] sq-ixc3.15 — the ODRL policy tool's native command: author/validate a policy,
 // evaluate a request, and preview the access-controlled result set next to the ungated one.
 //
-// The GUI's in-tab WASM engine ships neither the ODRL evaluator (sparq-policy) nor sparq-solid's
-// access-controlled read path, so this whole tool is NATIVE-ONLY: exactly ONE command,
-// `odrl_preview`, scoped to the one round-trip the webview cannot do itself — parse a Turtle
-// ODRL policy, evaluate the user's request (party/action/target), and run the SAME SPARQL query
-// per requester over the named graphs the policy lets that requester read, alongside the
-// ungated evaluation over the raw dataset.
+// Desktop previews stay in one native command. The browser uses the same evaluator and
+// query rewrite over a temporary dataset. Both hosts exercise the shared preview fixture.
 //
 // THE PANES SHOW THE POLICY'S OWN VERDICT: each requester's readable set is
-// `sparq_policy::decide(policy, read <graph> by <requester>)` for every named graph, evaluated
-// per request. Nothing is materialized into an enforcement store, so the preview does not
-// inherit the bridge's storage limits (since #6734 it stores a lasting grant only for an
-// unconstrained permission naming exactly one party). Enforcement on a v0.1.5 server can differ
-// from the preview; the UI says so next to the panes.
+// `sparq_policy::PolicyPreview::decide_graph` for every named graph. It uses the collection
+// memberships the policy states, denies where a party's membership is unknown, and denies
+// everything for a policy about part of a graph. Nothing is materialized into an enforcement
+// store. A server also applies its own access rules, so its answer can differ from the preview;
+// the UI says so next to the panes.
 //
 // OPT-IN: the capability sits behind this crate's non-default `odrl` cargo feature (pulling
 // the optional `sparq-policy` + `sparq-solid` crates). A lean build compiles a stub that
@@ -21,19 +17,14 @@
 // and `federation` features.
 //
 // FAIL-CLOSED INVARIANTS (mirrored in the frontend and asserted by the tests below):
-//   - A malformed policy grants NOTHING: every requester sees ZERO rows, and the parse error
-//     is returned verbatim as the visible reason. Deny-everything, never a guess.
-//   - A policy whose `odrl:conflict` strategy `decide` cannot honor is REFUSED whole: `decide`
-//     denies every request, so every pane is empty, and the reason is surfaced.
-//   - A requester with no applicable grant gets an `Ok` result with zero rows (authorization
-//     never errors) — indistinguishable from the graphs being absent.
+//   - Malformed policies, refused strategies and missing grants expose no graphs.
+//     An empty view can still answer queries such as ASK or COUNT.
 //   - The gated query runs through sparq-solid's read rewrite (`wrap_for_view_opt_in`) over a
 //     view holding only the granted graphs, exactly as `PodStore::query_json_as` does, so it
 //     can never range over a graph the policy did not grant.
 
 /// One requester's pane in the two-pane preview: the ODRL decision for the explicit request,
-/// the bridge's materialization notes, and the gated result set (SPARQL 1.1 JSON) produced by
-/// `PodStore::query_json_as` under that requester's session.
+/// read decisions per graph, and the gated result set (SPARQL 1.1 JSON).
 #[derive(Debug, serde::Serialize)]
 pub struct OdrlPane {
     /// The requester's WebID (echoed so the frontend can label the pane).
@@ -54,7 +45,7 @@ pub struct OdrlPane {
 }
 
 /// The whole preview: policy validation status, the ungated evaluation, and one pane per
-/// requester. `policy_ok == false` ⇒ deny-everything (every pane has zero rows) with
+/// requester. `policy_ok == false` ⇒ deny-everything (no graphs granted) with
 /// `policy_error` as the visible reason.
 #[derive(Debug, serde::Serialize)]
 pub struct OdrlPreview {
@@ -105,12 +96,21 @@ fn run_odrl_preview(
 ) -> Result<OdrlPreview, String> {
     use oxrdf::Term;
     use sparq_engine::{DatasetView, DefaultGraphMode, FxHashSet};
-    use sparq_policy::{conflict_admissibility, decide, parse_policy_str, Request};
+    use sparq_policy::{conflict_admissibility, PolicyPreview, PreviewError};
     use std::sync::Arc;
 
-    const ODRL_READ: &str = "http://www.w3.org/ns/odrl/2/read";
     // Reserved graph names (an enforcement store's auth view) are never pod data.
     const RESERVED_PREFIX: &str = "urn:sparq:";
+
+    // (a) Parse/validate. Malformed ⇒ deny-everything: nothing is granted and the parse error
+    // is surfaced verbatim; the gated queries below then run over an empty graph set. A policy
+    // above the preview's limits may be valid, so it ends the preview instead.
+    let (policy, policy_error) = match PolicyPreview::parse(policy_text, "turtle") {
+        Ok(p) => (Some(p), None),
+        Err(e @ PreviewError::TooLarge(_)) => return Err(e.to_string()),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    let refused = policy.as_ref().is_some_and(|p| conflict_admissibility(p.policy()).is_err());
 
     // An empty dataset is a legal store (author a policy before loading data).
     let graph = if dataset.trim().is_empty() {
@@ -123,14 +123,6 @@ fn run_odrl_preview(
     let ungated_json = sparq_engine::query_json(&graph, query)?;
     // Every gated pane runs the read rewrite `PodStore::query_json_as` applies.
     let wrapped = sparq_solid::wrap_for_view_opt_in(query)?;
-
-    // (a) Parse/validate. Malformed ⇒ deny-everything: nothing is granted and the parse error
-    // is surfaced verbatim; the gated queries below then run over an empty graph set.
-    let (policy, policy_error) = match parse_policy_str(policy_text, "turtle") {
-        Ok(p) => (Some(p), None),
-        Err(e) => (None, Some(e)),
-    };
-    let refused = policy.as_ref().is_some_and(|p| conflict_admissibility(p).is_err());
 
     let graph_names: Vec<(&str, &Term)> = graph
         .named()
@@ -157,13 +149,13 @@ fn run_odrl_preview(
         };
         let mut readable: FxHashSet<Term> = FxHashSet::default();
         if let Some(policy) = &policy {
-            let decision = decide(policy, &Request::new(action).on(target).by(webid.as_str()));
+            let decision = policy.decide(action, target, webid);
             pane.allow = decision.allow;
             pane.matched_rules = decision.matched_rules;
             pane.unmet_constraints = decision.unmet_constraints;
 
             for (g, term) in &graph_names {
-                let verdict = decide(policy, &Request::new(ODRL_READ).on(*g).by(webid.as_str()));
+                let verdict = policy.decide_graph(g, webid);
                 let why = if verdict.matched_rules.is_empty() {
                     verdict.unmet_constraints.join("; ")
                 } else {
@@ -190,7 +182,7 @@ fn run_odrl_preview(
 
     let (permissions, prohibitions) = policy
         .as_ref()
-        .map(|p| (p.permissions.len(), p.prohibitions.len()))
+        .map(|p| (p.policy().permissions.len(), p.policy().prohibitions.len()))
         .unwrap_or((0, 0));
     Ok(OdrlPreview {
         policy_ok: policy_error.is_none(),
@@ -276,6 +268,63 @@ mod tests {
             QUERY,
         )
         .expect("preview must succeed")
+    }
+
+    #[cfg(feature = "odrl")]
+    #[test]
+    fn shared_browser_preview_cases() {
+        use serde_json::{json, Value};
+
+        fn answers(document: &str) -> Value {
+            let result: Value = serde_json::from_str(document).unwrap();
+            if result["boolean"].is_boolean() {
+                return result["boolean"].clone();
+            }
+            Value::Array(
+                result["results"]["bindings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["v"]["value"].clone())
+                    .collect(),
+            )
+        }
+
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../fixtures/odrl-preview.json")).unwrap();
+        for case in fixture["cases"].as_array().unwrap() {
+            let mut args = fixture["defaults"].as_object().unwrap().clone();
+            args.extend(case["args"].as_object().unwrap().clone());
+            let name = &case["name"];
+            let preview = run_odrl_preview(
+                args["dataset"].as_str().unwrap(),
+                args["format"].as_str().unwrap(),
+                args["policy"].as_str().unwrap(),
+                args["action"].as_str().unwrap(),
+                args["target"].as_str().unwrap(),
+                serde_json::from_value(args["requesters"].clone()).unwrap(),
+                args["query"].as_str().unwrap(),
+            );
+            if case["error"] == true {
+                assert!(preview.is_err(), "{name}");
+                continue;
+            }
+            let view = preview.unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(view.policy_error.is_some(), !view.policy_ok, "{name}");
+            let requesters: Vec<_> = view.panes.iter().map(|p| &p.requester).collect();
+            assert_eq!(json!(requesters), args["requesters"], "{name}");
+            let allow: Vec<_> = view.panes.iter().map(|p| p.allow).collect();
+            let gated: Vec<_> = view
+                .panes
+                .iter()
+                .map(|p| answers(&p.results_json))
+                .collect();
+            let actual = json!({
+                "ok": view.policy_ok, "refused": view.refused, "allow": allow,
+                "ungated": answers(&view.ungated_json), "gated": gated,
+            });
+            assert_eq!(actual, case["expected"], "{name}");
+        }
     }
 
     /// ACCEPTANCE (sq-ixc3.15): an `odrl:prohibition` flips a PREVIOUSLY VISIBLE named graph

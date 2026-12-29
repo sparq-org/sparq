@@ -390,6 +390,8 @@ _LANE_SEEDS: dict[str, list[str]] = {
         "sparq-rsp-wasm",
         "sparq-text-wasm",
         "sparq-fedplan-wasm",
+        "sparq-fedclient-wasm",
+        "sparq-prov-wasm",
         "sparq-forms-wasm",
         "sparq-geo-wasm",
         "sparq-vectors-wasm",

@@ -38,6 +38,7 @@ mod compare;
 mod eval;
 pub mod model;
 mod parse;
+mod preview;
 mod validate;
 
 pub use compare::{
@@ -58,6 +59,9 @@ pub use parse::{
     parse_policy_metered, parse_policy_str, parse_policy_str_metered,
     parse_policy_str_with_memberships, parse_policy_str_with_memberships_metered,
     target_memberships, target_memberships_metered, ConstraintBudget, CONSTRAINT_BUDGET_REFUSAL,
+};
+pub use preview::{
+    PolicyPreview, PreviewError, MAX_PREVIEW_BYTES, MAX_PREVIEW_RULES, MAX_PREVIEW_TERM_BYTES,
 };
 pub use validate::ValidatedPolicy;
 

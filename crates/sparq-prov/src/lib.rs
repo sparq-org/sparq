@@ -190,8 +190,7 @@ pub struct Derivation {
     agent: Option<NamedNode>,
     started: SystemTime,
     ended: SystemTime,
-    /// The SPARQL text of the derivation (recorded as `rdfs:label`-free
-    /// `prov:value`-style annotation on the activity).
+    /// Verbatim SPARQL text recorded on the plan.
     query: String,
     /// Operation kind label (e.g. `"CONSTRUCT"`), surfaced on the activity.
     kind: &'static str,
@@ -223,7 +222,8 @@ impl Derivation {
     ///
     /// Emits, for the result entity `E`, activity `A`, and each input `Iᵢ`:
     ///
-    /// - `A a prov:Activity`, `E a prov:Entity`
+    /// - `A a prov:Activity`, `E a prov:Entity`, `A rdfs:label "<query form>"`
+    /// - `A prov:qualifiedAssociation/prov:hadPlan P`, `P a prov:Plan ; prov:value "<sparql>"`
     /// - `A prov:startedAtTime "…"^^xsd:dateTime`, `A prov:endedAtTime "…"^^xsd:dateTime`
     /// - `E prov:wasGeneratedBy A`
     /// - `A prov:used Iᵢ`, `E prov:wasDerivedFrom Iᵢ` (for each input)
@@ -234,7 +234,7 @@ impl Derivation {
     pub fn prov_graph(&self) -> Vec<Triple> {
         let a = NamedOrBlankNode::NamedNode(self.activity.clone());
         let e = NamedOrBlankNode::NamedNode(self.entity.clone());
-        let mut out: Vec<Triple> = Vec::new();
+        let mut out = plan_record(&self.activity, &self.query, self.agent.as_ref());
         let mut push = |s: &NamedOrBlankNode, p: NamedNode, o: Term| {
             out.push(Triple {
                 subject: s.clone(),
@@ -267,17 +267,10 @@ impl Derivation {
             Term::Literal(datetime_literal(self.ended)),
         );
 
-        // The operation kind + the query text, as plain annotations on the activity
-        // (prov:label is rdfs:label; prov:value carries the literal generating recipe).
         push(
             &a,
             NamedNode::new_unchecked("http://www.w3.org/2000/01/rdf-schema#label"),
             Term::Literal(Literal::new_simple_literal(self.kind)),
-        );
-        push(
-            &a,
-            prov("value"),
-            Term::Literal(Literal::new_simple_literal(&self.query)),
         );
 
         // Generation + derivation lineage.
@@ -319,11 +312,37 @@ impl Derivation {
     }
 }
 
+// The recipe belongs to an entity. Keep its links stable across both serializations.
+fn plan_record(activity: &NamedNode, query: &str, agent: Option<&NamedNode>) -> Vec<Triple> {
+    let id = fnv1a(query.as_bytes());
+    let plan = NamedNode::new_unchecked(format!("{SPARQ_PROV_NS}plan:{id:016x}"));
+    let association = NamedNode::new_unchecked(format!(
+        "{SPARQ_PROV_NS}association:{:016x}-{id:016x}-{:016x}",
+        fnv1a(activity.as_str().as_bytes()),
+        agent.map_or(0, |a| fnv1a(a.as_str().as_bytes()))
+    ));
+    let mut triples = vec![
+        Triple::new(
+            activity.clone(),
+            prov("qualifiedAssociation"),
+            association.clone(),
+        ),
+        Triple::new(association.clone(), rdf::TYPE, prov("Association")),
+        Triple::new(association.clone(), prov("hadPlan"), plan.clone()),
+        Triple::new(plan.clone(), rdf::TYPE, prov("Plan")),
+        Triple::new(plan, prov("value"), Literal::new_simple_literal(query)),
+    ];
+    if let Some(agent) = agent {
+        triples.push(Triple::new(association, prov("agent"), agent.clone()));
+    }
+    triples
+}
+
 /// Run a `CONSTRUCT`/`DESCRIBE` query against `graph`, capturing W3C PROV-O lineage
 /// for the derived graph.
 ///
 /// The returned [`Derivation`] carries the derived triples and a PROV-O record:
-/// a time-stamped `prov:Activity` (the CONSTRUCT), a `prov:Entity` (the result),
+/// a time-stamped `prov:Activity` (the query), a `prov:Entity` (the result),
 /// and `wasGeneratedBy` / `used` / `wasDerivedFrom` edges to the configured inputs.
 ///
 /// Errors if `sparql` is not a `CONSTRUCT`/`DESCRIBE` query (the engine rejects
@@ -344,7 +363,18 @@ pub fn derive_construct_with_budget(
     budget: &QueryBudget,
 ) -> Result<Derivation, String> {
     let started = (config.clock)();
-    let triples = sparq_engine::construct_or_describe_with_budget(graph, sparql, budget)?;
+    let prepared = sparq_engine::PreparedQuery::parse(sparql)?;
+    let (kind, triples) = match prepared.query() {
+        spargebra::Query::Construct { .. } => (
+            "CONSTRUCT",
+            sparq_engine::construct_prepared_with_budget(graph, &prepared, budget)?,
+        ),
+        spargebra::Query::Describe { .. } => (
+            "DESCRIBE",
+            sparq_engine::describe_prepared_with_budget(graph, &prepared, budget)?,
+        ),
+        _ => return Err("construct_or_describe() requires a CONSTRUCT or DESCRIBE query".into()),
+    };
     let ended = (config.clock)();
 
     let activity = config
@@ -363,7 +393,7 @@ pub fn derive_construct_with_budget(
         started,
         ended,
         query: sparql.to_string(),
-        kind: "CONSTRUCT",
+        kind,
     })
 }
 
