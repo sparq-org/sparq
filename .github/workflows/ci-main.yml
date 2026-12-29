@@ -362,7 +362,7 @@ jobs:
         if: steps.changes.outputs.required == 'true'
         uses: ./.github/actions/zk-exact-setup
         with:
-          cache-key: zk-evaluator-docs-risc0-3.0.6-rust-1.97.0
+          cache-key: zk-evaluator-docs-risc0-3.2.0-rust-1.97.0
 
       - name: Check detached evaluator documentation
         if: steps.changes.outputs.required == 'true'

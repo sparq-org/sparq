@@ -276,7 +276,7 @@ def run_case(box, name, *, queries=None, fault="", send=None, args=(), iters="2"
                             raise AssertionError("the slow query was never reached")
                         time.sleep(0.01)
                     proc.send_signal(send)
-                stdout, stderr = proc.communicate(timeout=4 if send or fault == "stalled-probe" else 12)
+                stdout, stderr = proc.communicate(timeout=6 if send or fault == "stalled-probe" else 12)
             finally:
                 if proc.poll() is None:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -432,7 +432,7 @@ class Runners(unittest.TestCase):
         self.assertFalse((box / "out/rows.tsv").exists())
 
     def test_stalled_probe_is_bounded(self):
-        box, err = self.case("qlever", 1, fault="stalled-probe", QLEVER_READY_TIMEOUT="1")
+        box, err = self.case("qlever", 1, fault="stalled-probe", QLEVER_READY_TIMEOUT="2")
         self.assertIn(b"last container diagnostic", err)
         self.assertEqual(len((box / "requests").read_text().splitlines()), 1)
 

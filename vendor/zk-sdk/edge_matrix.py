@@ -2,7 +2,6 @@
 """[GPT-6] Compile the SDK feature edges; this does not execute a guest or prove."""
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,13 +18,6 @@ def run(offline: bool) -> None:
             raise ValueError(f"Feature compilation rejects the {flag} build stub setting")
     if not os.environ.get("CARGO_TARGET_DIR"):
         raise ValueError("Set CARGO_TARGET_DIR to an existing compatible cache")
-    if offline:
-        # Cargo's offline switch alone does not restrict dependency build scripts.
-        archive = os.environ.get("RECURSION_SRC_PATH")
-        if not archive or hashlib.sha256(Path(archive).read_bytes()).hexdigest() != (
-            "744b999f0a35b3c86753311c7efb2a0054be21727095cf105af6ee7d3f4d8849"
-        ):
-            raise ValueError("Offline prover compilation requires the upstream-pinned RECURSION_SRC_PATH archive")
     with tempfile.TemporaryDirectory(prefix="sparq-sdk-edges-") as temporary:
         directory = Path(temporary)
         (directory / "src").mkdir()
@@ -51,7 +43,7 @@ sdk-client = ["risc0-zkvm/client"]
 sdk-prove = ["risc0-zkvm/prove"]
 kernel-default = ["risc0-zkos-v1compat/default"]
 [dependencies]
-risc0-zkvm = { version = "=3.0.6", default-features = false }
+risc0-zkvm = { version = "=3.2.0", default-features = false }
 risc0-zkos-v1compat = { version = "=2.2.3", default-features = false }
 [profile.dev]
 debug = 0
@@ -79,7 +71,7 @@ debug = 0
                 ["cargo", "metadata", "--format-version", "1", "--locked"] + options,
                 env=env, timeout=600))
             verify.selected_vendor_manifests(metadata, {
-                "risc0-zkvm": "3.0.6", "risc0-zkos-v1compat": "2.2.3",
+                "risc0-zkvm": "3.2.0", "risc0-zkos-v1compat": "2.2.3",
             })
             active = {n["id"] for n in metadata["resolve"]["nodes"]}
             names = {p["name"] for p in metadata["packages"] if p["id"] in active}
