@@ -660,8 +660,8 @@ class ChangeClassTests(unittest.TestCase):
         self.assertEqual(sel.mode, "full")
 
     def test_orchestration_workflow_edit_is_safe(self):
-        # An orchestration-ONLY workflow file (kb-dump.yml) is proven inert.
-        sel = self._select([".github/workflows/kb-dump.yml"])
+        # An orchestration-ONLY workflow file (pr-title.yml) is proven inert.
+        sel = self._select([".github/workflows/pr-title.yml"])
         self.assertEqual(sel.mode, "selected")
         self.assertEqual(sel.affected, [])
         self.assertEqual(sel.change_class, "orchestration-only")

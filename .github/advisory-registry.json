@@ -67,6 +67,13 @@
    "promotion_criteria": "bounded proofs are informational until a credentialed formal-methods review validates coverage (sq-hkud + epic sq-toze MS-G4)",
    "registered": "2026-07-06"
   },
+  "conventional-commits (advisory)": {
+   "workflow": "pr-title.yml",
+   "job_id": "validate",
+   "owner_bead": "sq-v286.5",
+   "promotion_criteria": "heuristic proven on real PR traffic with zero false-positives; remove advisory token (sq-v286.5 follow-up bead)",
+   "registered": "2026-07-06"
+  },
   "home hero-runner journeys (advisory)": {
    "workflow": "site-e2e-hero.yml",
    "job_id": "site-e2e-hero",

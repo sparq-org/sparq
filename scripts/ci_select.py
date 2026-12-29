@@ -125,6 +125,7 @@ _ORCHESTRATION_SAFE: list[str] = [
     ".beads/",              # the bead task DB (never read by any build/test)
     # Orchestration-only workflow files (PR/issue/bead/merge automation — none run
     # cargo build/test/clippy/coverage/bench/fuzz/CodeQL).
+    ".github/workflows/pr-title.yml",
     ".github/workflows/differential-update.yml",
     ".github/workflows/kb-dump.yml",
     ".github/workflows/pkg-ingest.yml",
@@ -396,6 +397,9 @@ _LANE_SEEDS: dict[str, list[str]] = {
         # sq-98c: not a bundle crate — the wasm job build+clippy-gates that
         # sparq-vectors keeps compiling on wasm32 with memmap2 target-gated out.
         "sparq-vectors",
+        # Not a bundle crate either: the wasm job checks that the encrypted
+        # repository client keeps compiling for the browser.
+        "sparq-e2ee-sync",
     ],
     # sq-mel85: perf-gate bench closure (see the `bench` bullet above).
     "bench": [

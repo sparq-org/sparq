@@ -21,9 +21,9 @@ name: docs-quality
 
 on:
   pull_request:
-    # Drafts run this lane too, so ready_for_review would only repeat it for the same head. A new
-    # title (`edited`) starts nothing: the event also covers every edit of the description, and
-    # the subject that lands on main is the one confirmed when the pull request is squashed.
+    # Drafts run this lane too, so ready_for_review would only repeat it for the same head. An
+    # edit of the title or the description (`edited`) starts pr-title.yml, which has only the two
+    # checks that read them.
     types: [opened, synchronize, reopened]
   merge_group:
   # Started on main after merges by post-merge.yml (ci/post-merge.toml).
@@ -31,6 +31,8 @@ on:
 
 permissions:
   contents: read
+  issues: read # these two for check-issue-links.py
+  pull-requests: read
 
 concurrency:
   group: docs-quality-${{ github.event.pull_request.number || github.ref }}
@@ -332,6 +334,7 @@ jobs:
           python3 scripts/tests/test_ci_new_failure.py
           python3 scripts/check-nextest-slow-list.py --self-test
           python3 scripts/check-nextest-slow-list.py
+          python3 scripts/tests/test_check_issue_links.py
           python3 scripts/tests/test_main_health.py
           python3 scripts/tests/test_release_green_main.py
           python3 scripts/tests/test_advisory_rows.py
@@ -381,6 +384,14 @@ jobs:
           findings=$(grep -cE '^\.github/workflows/[^:]+' "$output" || true) # swallow-ok: grep exits 1 for a count of 0
           printf '### actionlint: %s finding(s)\n\nFindings are reported, not failing.\n\n' \
             "$findings" >> "$GITHUB_STEP_SUMMARY"
+
+      # It reads the description as it is now, so after an edit a re-run of this job is enough.
+      - name: Which issues the merge closes
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ github.event.pull_request.number }}
+        run: python3 scripts/check-issue-links.py "$PR"
 
       # ---- Findings that do not gate ----
       # Reported even when a check above is red.

@@ -1,0 +1,48 @@
+# What only an edit of a pull request can change: its title, and which issues it would close.
+# docs-quality.yml checks both for every new commit. This job repeats them, without the rest,
+# when the title, the description or the base is edited.
+#
+# THE TITLE becomes the subject of the squash commit, and release-plz reads that: `feat` raises
+# the minor version, `fix` and `perf` the patch version, `!` before the colon the major one. It
+# leaves out a commit whose subject has no such form.
+#
+# ISSUES. Write `Closes #N` for each full fix. GitHub closes it on merge into `main`. For partial
+# work, write `Addresses #N` and say what remains. Never close an epic, an issue with open
+# sub-issues, or one waiting for a person. The same rule applies to commit messages.
+#
+# Not a required check: its name says "advisory", and .github/advisory-registry.json lists it.
+name: pr-title
+
+on:
+  pull_request:
+    types: [edited]
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+
+# Only the latest revision needs a verdict.
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: conventional-commits (advisory)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Validate PR title is a Conventional Commit
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: python3 scripts/side_checks.py title
+      - name: Check which issues the merge closes
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ github.event.pull_request.number }}
+        run: python3 scripts/check-issue-links.py "$PR"

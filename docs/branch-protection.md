@@ -283,7 +283,9 @@ suite for a change to the ZK verifier or circuits, `zk-exact-evaluator`'s harnes
 receipt verifier tests, `js`'s ZK package tests for a change to those packages, and
 `proof-methods` for a change to its own workspace. `docs-quality` is one job. The gates over
 the tree run in it on every change; the markdown tools, the suites of the CI scripts and
-`actionlint` only when the change has a path they read (`scripts/side_checks.py`). (`codeql` and `lws-container` also still carry the trigger: see
+`actionlint` only when the change has a path they read (`scripts/side_checks.py`). It also checks
+the title and which issues the merge would close; `pr-title` repeats these two after an edit of
+the pull request. (`codeql` and `lws-container` also still carry the trigger: see
 `scripts/tests/test_pr_trigger_policy.py`, which holds the complete list with the reason for
 each entry and fails if any other workflow gains one.) Every other informational suite runs after
 merges to `main` and on `workflow_dispatch`, so an author can run one on a branch before
