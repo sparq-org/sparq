@@ -1210,16 +1210,22 @@ class RealMetadataShapeTests(unittest.TestCase):
                 self.assertIn(seed, ws.members,
                               f"{lane} seed {seed!r} is not a workspace member")
 
-    def test_geo_only_pr_skips_fuzz_and_wasm(self):
-        # ACCEPTANCE: a geo-only PR skips the sparq-core fuzz smoke + wasm builds.
-        # sparq-geo is a reverse-graph leaf; none of the fuzz/wasm seeds depend on
-        # it, so neither lane is affected (skipped-green).
-        sel = cs.select(["crates/sparq-geo/src/lib.rs"], self.meta)
+    def test_geo_and_vector_prs_run_their_wasm_bundles_without_core_fuzz(self):
+        for crate in ("sparq-geo", "sparq-vectors"):
+            with self.subTest(crate=crate):
+                sel = cs.select([f"crates/{crate}/src/lib.rs"], self.meta)
+                self.assertEqual(sel.mode, "selected")
+                self.assertFalse(cs.lane_runs(sel, cs._LANE_SEEDS["fuzz"]))
+                self.assertIn(f"{crate}-wasm", sel.affected)
+                self.assertIn(f"{crate}-wasm", cs._LANE_SEEDS["wasm"])
+                self.assertTrue(cs.lane_runs(sel, cs._LANE_SEEDS["wasm"]))
+
+    def test_hdt_only_pr_skips_fuzz_and_wasm(self):
+        # Neither the fuzz seeds nor the browser bundles depend on HDT.
+        sel = cs.select(["crates/sparq-hdt/src/lib.rs"], self.meta)
         self.assertEqual(sel.mode, "selected")
-        self.assertFalse(cs.lane_runs(sel, cs._LANE_SEEDS["fuzz"]),
-                         "geo-only PR must SKIP the fuzz lane")
-        self.assertFalse(cs.lane_runs(sel, cs._LANE_SEEDS["wasm"]),
-                         "geo-only PR must SKIP the wasm lane")
+        self.assertFalse(cs.lane_runs(sel, cs._LANE_SEEDS["fuzz"]))
+        self.assertFalse(cs.lane_runs(sel, cs._LANE_SEEDS["wasm"]))
 
     def test_core_pr_runs_fuzz_and_wasm(self):
         # ACCEPTANCE: a sparq-core PR still runs both — every fuzz seed and every

@@ -1,0 +1,27 @@
+[package]
+name = "sparq-geo-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sparq-core = { path = "../sparq-core", default-features = false }
+sparq-engine = { path = "../sparq-engine", default-features = false }
+sparq-geo = { path = "../sparq-geo", default-features = false, features = ["engine", "geof_accessors", "geosparql_rewrite", "reproject"] }
+geo = { version = "0.33", default-features = false }
+serde_json = "1"
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.3", features = ["wasm_js"] }
+
+[dev-dependencies]
+wasm-bindgen-test = "0.3"
+
+[package.metadata.wasm-pack.profile.custom]
+wasm-opt = ["-O"]

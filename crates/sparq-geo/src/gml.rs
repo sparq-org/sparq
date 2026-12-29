@@ -115,11 +115,21 @@ fn unescape_attr_value(raw: &[u8]) -> Result<Cow<'_, str>, GeoError> {
 /// declarations. MultiPoint and MultiCurve omit empty members.
 /// An `srsDimension` declaration applies to its element and descendants.
 pub fn parse_gml_literal(lex: &str) -> Result<GeoGeometry, GeoError> {
+    parse_gml(lex, false)
+}
+
+/// Like [`parse_gml_literal`], but refuse ambiguous coordinate sources, mixed
+/// CRSs and open linear rings. Check or reproject the returned CRS before drawing.
+pub fn parse_gml_for_drawing(lex: &str) -> Result<GeoGeometry, GeoError> {
+    parse_gml(lex, true)
+}
+
+fn parse_gml(lex: &str, drawing: bool) -> Result<GeoGeometry, GeoError> {
     // R16: an empty/whitespace-only lexical form is the empty geometry.
     if lex.trim().is_empty() {
         return Ok(GeoGeometry::empty());
     }
-    let node = parse_root(lex)?;
+    let node = parse_root(lex, drawing)?;
     let crs = Crs::clone(&node.crs);
     let geometry = build_geometry(&node)?;
     // EPSG:4326 is LAT/LONG; normalise to internal long/lat exactly as WKT does.
@@ -262,6 +272,8 @@ const MAX_ELEMENT_DEPTH: usize = 128;
 /// contained, and its child elements.
 #[derive(Debug)]
 struct Node {
+    /// Drawing requires unambiguous positions even where ingestion is permissive.
+    drawing: bool,
     /// Local name (namespace prefix stripped), lower-cased for matching.
     name: String,
     /// CRS resolved from the nearest `srsName` (root element's, in practice).
@@ -278,7 +290,8 @@ struct Node {
     has_unresolved_entity: bool,
     /// An attribute value could not be validated, or the DTD may supply attributes.
     has_unchecked_attributes: bool,
-    has_position_count: bool,
+    /// A malformed count is zero. Either way its presence rules out an empty list.
+    position_count: Option<usize>,
     children: Vec<Node>,
 }
 
@@ -359,16 +372,34 @@ fn crs_from_srs_name(srs: &str) -> Crs {
     }
 }
 
+// A suffix alone cannot identify a coordinate system on a map.
+fn drawing_crs(name: &str) -> Crs {
+    match name {
+        "CRS84" | "OGC:CRS84" | "urn:ogc:def:crs:OGC::CRS84" | "urn:ogc:def:crs:OGC:1.3:CRS84" => {
+            Crs::Crs84
+        }
+        _ => match name
+            .strip_prefix("EPSG:")
+            .or_else(|| name.strip_prefix("urn:ogc:def:crs:EPSG::"))
+        {
+            Some(code) => Crs::from_iri(&format!("http://www.opengis.net/def/crs/EPSG/0/{code}")),
+            None => Crs::from_iri(name),
+        },
+    }
+}
+
 /// Reads a start/empty element, inheriting CRS and coordinate dimension from its
 /// parent. `srsName` and `srsDimension` are matched on their local names. sq-47vu
 fn read_element(
     e: &quick_xml::events::BytesStart<'_>,
     parent: Option<&Node>,
+    drawing: bool,
 ) -> Result<Node, GeoError> {
     let mut crs = parent.map_or_else(|| Rc::new(Crs::Crs84), |node| Rc::clone(&node.crs));
     let mut dim = parent.map_or(2, |node| node.dim);
     let mut has_unchecked_attributes = parent.is_some_and(|node| node.has_unchecked_attributes);
-    let mut has_position_count = false;
+    let mut position_count = None;
+    let mut declared_crs = false;
     for attr in e.attributes() {
         let attr = attr.map_err(|err| GeoError::Parse(format!("GML attr error: {err}")))?;
         let name = attr
@@ -377,29 +408,39 @@ fn read_element(
             .is_none()
             .then(|| local_name(attr.key.as_ref()));
         match name.as_deref() {
+            Some("srsname") if drawing => {
+                let name = unescape_attr_value(&attr.value)?;
+                let declared = drawing_crs(name.trim());
+                if (parent.is_some() || declared_crs) && *crs != declared {
+                    return Err(GeoError::Parse(format!("Conflicting GML CRS <{name}>")));
+                }
+                crs = Rc::new(declared);
+                declared_crs = true;
+            }
             Some("srsname") => {
                 crs = Rc::new(crs_from_srs_name(&unescape_attr_value(&attr.value)?));
             }
             Some("srsdimension") => {
                 let val = unescape_attr_value(&attr.value)?;
-                // A malformed srsDimension is ignored (defaults stay), never a
-                // hard error — the coordinate count is the real arbiter.
-                if let Ok(d) = val.trim().parse::<usize>() {
-                    if d >= 2 {
-                        dim = d;
-                    }
+                if let Some(d) = val.trim().parse::<usize>().ok().filter(|d| *d >= 2) {
+                    dim = d;
+                } else if drawing {
+                    return Err(GeoError::Parse(format!("Invalid GML srsDimension {val}")));
                 }
             }
             name => {
-                has_position_count |= name == Some("count");
+                let value = unescape_attr_value(&attr.value);
+                if name == Some("count") {
+                    let count = value.as_deref().unwrap_or("").trim().parse().unwrap_or(0);
+                    position_count = Some(count);
+                }
                 // Metadata may use entities that the coordinate reader does not resolve.
-                // Check the value only for admitting a blank position list.
-                has_unchecked_attributes =
-                    has_unchecked_attributes || unescape_attr_value(&attr.value).is_err();
+                has_unchecked_attributes |= value.is_err();
             }
         }
     }
     Ok(Node {
+        drawing,
         name: local_name(e.name().as_ref()),
         crs,
         dim,
@@ -407,7 +448,7 @@ fn read_element(
         has_unparsed_text: false,
         has_unresolved_entity: false,
         has_unchecked_attributes,
-        has_position_count,
+        position_count,
         children: Vec::new(),
     })
 }
@@ -553,7 +594,7 @@ fn validate_xml_declaration(decl: &quick_xml::events::BytesDecl<'_>) -> Option<(
 /// Reads the whole lexical form into a single root [`Node`] tree, propagating
 /// the root `srsName` / `srsDimension` down to children (so inner geometry
 /// builders see the CRS and coordinate dimension).
-fn parse_root(lex: &str) -> Result<Node, GeoError> {
+fn parse_root(lex: &str, drawing: bool) -> Result<Node, GeoError> {
     let mut reader = Reader::from_str(lex);
     // Reader positions exclude the leading UTF-8 BOM.
     let lex = lex.strip_prefix('\u{FEFF}').unwrap_or(lex);
@@ -606,7 +647,7 @@ fn parse_root(lex: &str) -> Result<Node, GeoError> {
                 if stack.len() >= MAX_ELEMENT_DEPTH {
                     return Err(GeoError::Parse("GML: elements nested too deeply".to_string()));
                 }
-                let mut node = read_element(&e, stack.last())?;
+                let mut node = read_element(&e, stack.last(), drawing)?;
                 node.has_unchecked_attributes |= doctype_entities.is_none();
                 stack.push(node);
             }
@@ -727,7 +768,7 @@ fn has_empty_pos_list(node: &Node) -> bool {
         && matches!(node.children.as_slice(), [list]
             if list.name == "poslist" && !list.has_character_data()
                 && !list.has_unchecked_attributes
-                && !list.has_position_count && list.children.is_empty())
+                && list.position_count.is_none() && list.children.is_empty())
 }
 
 /// Parses a whitespace/comma-separated coordinate run into `(x, y)` pairs at the
@@ -744,6 +785,9 @@ fn has_empty_pos_list(node: &Node) -> bool {
 /// geometry model is 2-D, so 3-D coordinates are projected onto the XY plane
 /// (documented in the module header). sq-47vu
 fn parse_coords(node: &Node, dim: usize) -> Result<Vec<Coord<f64>>, GeoError> {
+    if node.drawing && (node.has_unparsed_text || !node.children.is_empty()) {
+        return Err(GeoError::Parse("Unparsed GML coordinate content".into()));
+    }
     let nums: Vec<f64> = node
         .resolved_text()?
         .split([' ', '\t', '\n', '\r', ','])
@@ -763,6 +807,19 @@ fn parse_coords(node: &Node, dim: usize) -> Result<Vec<Coord<f64>>, GeoError> {
             dim
         )));
     }
+    if node.drawing {
+        let expected = match node.name.as_str() {
+            "pos" | "lowercorner" | "uppercorner" => Some(1),
+            "poslist" => node.position_count,
+            _ => None,
+        };
+        if expected.is_some_and(|n| n != nums.len() / dim) {
+            return Err(GeoError::Parse(format!(
+                "Wrong position count in <{}>",
+                node.name
+            )));
+        }
+    }
     // Take the first two ordinates (X, Y) of each `dim`-wide tuple; any Z (and
     // beyond) is projected out.
     Ok(nums.chunks_exact(dim).map(|p| Coord { x: p[0], y: p[1] }).collect())
@@ -774,6 +831,18 @@ fn parse_coords(node: &Node, dim: usize) -> Result<Vec<Coord<f64>>, GeoError> {
 /// `gml:posList` may carry its own `srsDimension`) else the inherited one.
 fn coords_of(node: &Node) -> Result<Vec<Coord<f64>>, GeoError> {
     let inline = node.resolved_text()?;
+    if node.drawing {
+        let sources = usize::from(node.has_character_data())
+            + usize::from(node.child("pos").is_some())
+            + node.children_named("poslist").count()
+            + node.children_named("coordinates").count();
+        if sources > 1 {
+            return Err(GeoError::Parse(format!(
+                "Conflicting positions in <{}>",
+                node.name
+            )));
+        }
+    }
     if let Some(pl) = node.child("poslist") {
         return parse_coords(pl, pl.dim);
     }
@@ -832,7 +901,7 @@ fn build_ring(node: &Node) -> Result<LineString<f64>, GeoError> {
     // exterior/interior/outerBoundaryIs/innerBoundaryIs holding a LinearRing.
     let ring_node = node.child("linearring").unwrap_or(node);
     let coords = coords_of(ring_node)?;
-    if coords.len() < 4 {
+    if coords.len() < 4 || (node.drawing && coords.first() != coords.last()) {
         return Err(GeoError::Parse(
             "GML gml:LinearRing needs at least four coordinates (closed ring)".to_string(),
         ));

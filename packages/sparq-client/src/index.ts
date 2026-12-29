@@ -1211,3 +1211,15 @@ export {
   selectedOptionStore,
   type TablistKeyEvent,
 } from "./a11y.js";
+
+export type {
+  DatasetConstructor, GeoDataset, GeoShape, Position, VectorDataset, VectorHit, VectorStats,
+} from "./datasets.js";
+
+export async function loadGeoDataset(base: string) {
+  return (await import("./datasets.js")).geoDataset(base);
+}
+
+export async function loadVectorDataset(base: string) {
+  return (await import("./datasets.js")).vectorDataset(base);
+}

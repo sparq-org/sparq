@@ -204,6 +204,12 @@ jobs:
       - name: Build federation planner wasm bundle
         if: needs.config.outputs.mode == 'full'
         run: cd ../js && npm run build:fedplan-wasm
+      - name: Build GeoSPARQL wasm bundle
+        if: needs.config.outputs.mode == 'full'
+        run: cd ../js && npm run build:geo-wasm
+      - name: Build vector search wasm bundle
+        if: needs.config.outputs.mode == 'full'
+        run: cd ../js && npm run build:vectors-wasm
       # /surface/inference loads the tier-b reasoner bundle separately; without it the axe
       # sweep audits the "Reasoner failed to load" state (#6891). Same command as pages.yml.
       - name: Build W-reason wasm bundle

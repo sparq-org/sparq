@@ -110,6 +110,10 @@
       "had_integration_dir": true,
       "min_tests": 85
     },
+    "sparq-geo-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 9
+    },
     "sparq-gpu": {
       "had_integration_dir": true,
       "min_tests": 4
@@ -317,6 +321,10 @@
     "sparq-vectors": {
       "had_integration_dir": true,
       "min_tests": 55
+    },
+    "sparq-vectors-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 9
     },
     "sparq-wac-oracle": {
       "had_integration_dir": true,

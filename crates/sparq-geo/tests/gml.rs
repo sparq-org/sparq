@@ -218,6 +218,29 @@ fn namespace_prefix_is_irrelevant() {
 // ---- CRS / srsName handling consistent with the WKT path --------------------
 
 #[test]
+fn drawing_requires_unambiguous_coordinates() {
+    use sparq_geo::gml::parse_gml_for_drawing;
+
+    let point = r#"<Point srsName="EPSG:4326"><pos>48 2</pos></Point>"#;
+    assert_eq!(
+        parse_gml_for_drawing(point).unwrap(),
+        parse_gml_literal(point).unwrap()
+    );
+    let unknown = r#"<Point srsName="urn:unknown:4326"><pos>48 2</pos></Point>"#;
+    assert_eq!(
+        parse_gml_for_drawing(unknown).unwrap().crs,
+        Crs::Other("urn:unknown:4326".into())
+    );
+    for ambiguous in [
+        r#"<Point><pos srsName="EPSG:4326">48 2</pos></Point>"#,
+        r#"<Point><posList count="2">2 48</posList></Point>"#,
+        "<Point><pos>2 48</pos><posList>1 45</posList></Point>",
+    ] {
+        assert!(parse_gml_for_drawing(ambiguous).is_err());
+    }
+}
+
+#[test]
 fn srs_name_crs84_default_equivalent() {
     let with = parse_gml_literal(
         &format!(r#"<gml:Point srsName="{}"><gml:pos>-83.38 33.95</gml:pos></gml:Point>"#, vocab::CRS84),

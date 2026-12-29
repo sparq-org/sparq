@@ -26,6 +26,11 @@ copy is the **single source of truth**, kept byte-identical to a fresh wasm buil
   unchanged; a desktop GUI passes its own `tauri://` / `file://` origin).
 - The framework-agnostic query helpers: `matchQuads`, `countQuads`, `streamQueryRows`,
   `sparqShaclValidate`, `formatTerm`.
+- `await loadGeoDataset(basePath)` and `await loadVectorDataset(basePath)` load the
+  optional [spatial](../../crates/sparq-geo-wasm/README.md) and
+  [vector](../../crates/sparq-vectors-wasm/README.md) constructors on demand.
+  Each caller owns its dataset and calls `free()` when done. The vector bundle runs
+  exact scans. Its label hashing compares spelling, not meaning.
 - **RDF-document display + serialisation helpers** (`sq-8uew` / `sq-gb4o`, all dependency-free
   and DOM-free so the site and the Tauri 2 webview share one copy): `prettyTurtle(input, opts?)`
   / `prettyTrig(input, opts?)` reshape the engine's FLAT N-Triples / N-Quads

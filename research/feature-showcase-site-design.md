@@ -30,19 +30,16 @@ for each surface, classify it as one of:
   native-only and impractical to bring to wasm; or **infeasible-live → guided walkthrough
   with real captured I/O** as the honest fallback.
 
-**The hard architectural fact** discovered in research and worth stating up front: today only
-the **core parser + triplestore + SPARQL engine + the four text formats** are in the shipped
-wasm bundle. **Full-text, vector, SHACL, inference/reasoning, GeoSPARQL, GenAI/NLQ, MPC, ZK,
-and the http-server/python/CLI hosts are NOT in wasm.** That is a deliberate "lean default
-bundle" choice (`sparq-wasm` depends only on `sparq-core` + `sparq-engine`). So "live
-everywhere" is achieved by a **three-tier live strategy**, not by one magic wasm blob:
+The lean wasm bundle contains the core parser, triplestore and SPARQL engine.
+Optional bundles let the static site run more capabilities in the browser without
+loading them on the landing page. The site uses three tiers.
 
 1. **Tier-1 live** — the lean wasm bundle already shipped (`@sparq-org/sparq`, ~886 KB).
 2. **Tier-2 live** — *new optional wasm bundles* we build for the surfaces that are pure-Rust
-   and wasm-portable but simply not in the default bundle (SHACL, reasoning, RSP, full-text;
-   each a separate `wasm-pack` artifact, lazy-loaded only on that demo page).
+   and wasm-portable (including reasoning, RSP, full-text, GeoSPARQL and vector
+   search). Each demo loads its `wasm-pack` artifact on demand.
 3. **Tier-3 live** — a small **hosted `sparq-server`** for surfaces that pull native-only
-   stacks (GeoSPARQL's georust, on-disk vector indexes, the NLQ LLM loop) where a wasm rebuild
+   stacks (such as the natural-language query loop) where a wasm rebuild
    is uneconomic; plus **bb.js** (tier-c) for ZK and an **in-tab simulation** (tier-d) for MPC.
 
 Every page that is *not* tier-1/2/3-live degrades to a **rich guided walkthrough with real
@@ -161,11 +158,11 @@ Reasoning & validation
 
 Search & retrieval
   /surface/full-text      BM25 text: magic predicates
-  /surface/vector         Embedding store + cosine top-k (HNSW/DiskANN) + hybrid fusion
+  /surface/vector         Exact cosine scan and vector predicates
   /surface/genai          schema-card / VoID introspection + NL→SPARQL loop
 
 Spatial & streaming
-  /surface/geosparql      geof: functions + R-tree GeoIndex (map overlay)
+  /surface/geosparql      geof: functions, topology properties and a sample map
   /surface/streaming-rsp  RSP-QL windows (sliding/tumbling, R/I/DSTREAM)
 
 Privacy (ZK + MPC)
@@ -204,8 +201,8 @@ Legend: **(a)** existing wasm · **(b)** new wasm bundle · **(c)** bb.js · **(
 | **shacl** | **(b) NEW wasm bundle** | `sparq-shacl` is pure-Rust over `sparq-engine` (already wasm-portable); a `sparq-shacl-wasm` bundle validates data+shapes → W3C report in-tab. | SHACL-SPARQL constraints need the engine's REGEX (compiled out of lean bundle) — include it in this bundle or note the gap. |
 | **streaming-rsp** | **(b) NEW wasm bundle** | `sparq-rsp` is documented "wasm-safe" (pure, no clock/async) — a small `sparq-rsp-wasm` bundle can run windows live with a UI-driven logical clock. | Not in any shipped bundle today; needs the build-change spike to confirm. |
 | **full-text** | **(b) NEW wasm bundle** *or* **(e)** | `sparq-text` BM25 index is pure-Rust; a `sparq-text-wasm` could run small indexes in-tab. | Index build memory on big corpora is the risk; demo uses a tiny corpus. If the `text:` SPARQL hook can't be wired into the lean engine, fall back to hosted/walkthrough. |
-| **geosparql** | **(e) HOSTED** | `sparq-geo` pulls the **georust** stack (proj/geos-like deps) — uneconomic to wasm-port. Run live against a hosted `sparq-server --features geo` endpoint; render results on a Leaflet/MapLibre map. | If no endpoint is deployed, **captured-I/O walkthrough** with the map overlay (still visually compelling). |
-| **vector** | **(e) HOSTED / walkthrough** | `sparq-vectors` uses `mmap`/`std::fs` on-disk indexes — native-only. Hosted endpoint for live top-k, or captured-I/O. | Embedding generation needs a model; demo uses the deterministic `HashEmbedder` so it's reproducible. |
+| **geosparql** | **(b) LIVE** | `sparq-geo-wasm` runs editable `geof:` queries and topology properties in the browser. | Captured answers for the sample queries are labelled while loading or offline. |
+| **vector** | **(b) LIVE** | `sparq-vectors-wasm` runs exact cosine scans and `vec:` queries over an in-memory store. | The label example uses `HashEmbedder`. This compares spelling, not meaning. Captured answers are available while loading or offline. |
 | **genai** | **(e) HOSTED + REPLAY** | `sparq-introspect` schema-card/VoID could be a **(b)** wasm bundle (pure over the scan API); the **NL→SPARQL loop** needs an LLM → hosted endpoint or a **recorded replay fixture** (`olympics_replay.json`) played in-tab. | Never call a live LLM from the static site (no key); use replay, or a hosted NLQ endpoint behind a rate limit. |
 | **http-server** | **(e) LIVE-REMOTE** | A browser *can* hit a deployed `sparq-server` live: a query box that POSTs to the SPARQL Protocol endpoint, a GSP read/write panel, and a **live WebSocket/SSE subscription** demo (push an Update on the server → watch the subscription fire in the tab). | Requires a hosted endpoint; otherwise captured curl/WS-frame walkthrough. |
 | **cli** | **(e) WALKTHROUGH** | Different host (terminal) — an asciinema-style captured-stdout replay of `query`/`reason`/`build`/`query-mmap`. | Inherently not browser-live. |
@@ -404,8 +401,8 @@ bundle), explicitly **not** a prerequisite.
   **bb.js** (`@aztec/bb.js`) lazy-loaded only on `/showcase/zk-car-hire` + `/surface/zk`
   (it is large) — with the optional `coi-serviceworker` registered there for threads. The MPC
   sim is plain JS (no wasm). Solid demo loads the lean bundle + the auth libs.
-- **Hosted backend (tier-e, optional):** if/when GeoSPARQL/vector/NLQ/http-server go live, a
-  single small `sparq-server --features geo` instance behind CORS; the static site calls it.
+- **Hosted backend (tier-e, optional).** Live NLQ and HTTP server demos could call
+  a hosted `sparq-server` instance with CORS enabled.
   Until then those pages are captured-I/O walkthroughs. (No backend is required to ship the
   site — the three flagships are tier-c/d/a.)
 
@@ -423,7 +420,7 @@ F1 site-shell+theme  (foundation — port the pod-manager design language, shell
    ├─► P-* per-surface demo pages (parallel, each depends only on F1):
    │     P-sparql (a)        P-formats (a)       P-jswasm (a)
    │     P-httpserver (e)    P-cli (e)           P-python (e)
-   │     P-geo (e)           P-vector (e)        P-genai (e)
+   │     P-geo (b)           P-vector (b)        P-genai (e)
    │
    ├─► W-* new tier-b wasm bundle beads (parallel, depend on F1; each unblocks its page):
    │     W-shacl  ──► P-shacl
@@ -462,8 +459,8 @@ its `P-*` page builds as a walkthrough instead.
 - **Live in your tab via 3rd-party WASM:** **ZK proving via bb.js** — feasible, circuits 15×
   under the gate ceiling, single-threaded works on Pages (COEP shim unlocks threads), verifier
   **sound as landed** but **research-grade / pending Fable re-review**.
-- **Hosted server or captured-I/O walkthrough (honest fallback):** GeoSPARQL (georust),
-  vector (on-disk indexes), GenAI NLQ (LLM), http-server (live-remote subscriptions possible),
+- **Live via optional browser bundles** includes GeoSPARQL and exact vector search.
+- **Hosted server or captured-I/O walkthrough** covers NLQ, http-server (live-remote subscriptions possible),
   CLI + Python (different hosts).
 
 This satisfies "live everywhere" as far as it is honestly achievable: three tiers of real

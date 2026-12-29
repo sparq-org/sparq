@@ -215,6 +215,7 @@ PER_COMMIT_CRATES=(
   # is feature-gated have a case arm in measure().
   sparq-acbench sparq-arrow sparq-conformance-floors sparq-control-name sparq-crdt sparq-difftest sparq-dl-wasm
   sparq-e2ee-ng sparq-e2ee-ng-broker sparq-e2ee-sync sparq-fedplan-mpc sparq-fedplan-wasm sparq-http3 sparq-jsonld-registry sparq-kb
+  sparq-geo-wasm sparq-vectors-wasm
   sparq-lws-authn sparq-lws-authn-openid sparq-lws-authn-saml sparq-lws-authn-ssi
   sparq-lws-blob-fs sparq-lws-blob-key sparq-lws-blob-object sparq-lws-core sparq-lws-crypt
   sparq-lws-wasm sparq-lws-ysync sparq-mcp sparq-merkle-suite sparq-metamorph
@@ -268,10 +269,10 @@ SHARD_GROUPS=(
   # matrices hold one leg per entry (scripts/tests/test_coverage_shards.py). The second line
   # of each entry is the #6121 crates, placed with the shard that builds most of their deps.
   # shard 1
-  "sparq-core sparq-mpc sparq-fedclient sparq-geo sparq-cli sparq-conformance sparq-text sparq-policy sparq-nlq sparq-sim sparq-jsonld \
+  "sparq-core sparq-mpc sparq-fedclient sparq-geo sparq-geo-wasm sparq-cli sparq-conformance sparq-text sparq-policy sparq-nlq sparq-sim sparq-jsonld \
    sparq-zkrdf sparq-reason-dl sparq-dl-wasm sparq-arrow sparq-metamorph sparq-difftest sparq-reason-diff sparq-wrapper sparq-acbench sparq-fedplan-mpc sparq-secprop-vocab sparq-jsonld-registry sparq-conformance-floors"
   # shard 2
-  "sparq-vectors sparq-zk-compose sparq-gpu sparq-serve sparq-reason sparq-reason-el sparq-reason-ql sparq-hdt sparq-shacl sparq-fedplan sparq-fedplan-wasm sparq-zk sparq-substrate sparq-introspect \
+  "sparq-vectors sparq-zk-compose sparq-vectors-wasm sparq-gpu sparq-serve sparq-reason sparq-reason-el sparq-reason-ql sparq-hdt sparq-shacl sparq-fedplan sparq-fedplan-wasm sparq-zk sparq-substrate sparq-introspect \
    sparq-zk-acir sparq-zk-query sparq-zk-query-wasm sparq-zk-result-wasm sparq-merkle-suite sparq-terse"
   # shard 3
   "sparq-solid sparq-server sparq-wasm sparq-canon sparq-rsp sparq-prov sparq-parse sparq-algos sparq-engine-serialize sparq-engine-service sparq-forms \

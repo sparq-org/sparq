@@ -65,111 +65,35 @@ for (const f of files) {
   manifest[f] = hashed;
 }
 
-// [OPUS-4.8] sq-tp1m (#757) — also sync the tier-b "W-reason" bundle that powers the Inference
-// tool (crates/sparq-reason-wasm, built with `--features explain` by `js/`'s `build:reason-wasm`,
-// exactly as the marketing site syncs it). Its wasm-pack output stays in the crate's own pkg/
-// (it is NOT part of the published @sparq-org/sparq package), so we copy it from there into
-// public/wasm/reason/. This bundle is OPTIONAL: if it has not been built (e.g. a `next dev` that
-// skips it, or the gated CI build), we WARN and skip rather than fail — the Inference tool then
-// surfaces a clear "reasoner unavailable" state at runtime, and (rather than silently running
-// un-reasoned) queries hard-fail while inference is on until it is rebuilt or inference is off.
-const reasonSrc = join(here, "..", "..", "..", "crates", "sparq-reason-wasm", "pkg");
-const reasonDest = join(dest, "reason");
-const reasonFiles = ["sparq_reason_wasm.js", "sparq_reason_wasm_bg.wasm"];
-
-try {
-  await access(join(reasonSrc, "sparq_reason_wasm_bg.wasm"));
-  await mkdir(reasonDest, { recursive: true });
-  for (const f of reasonFiles) {
-    await copyFile(join(reasonSrc, f), join(reasonDest, f));
+// Each optional tool loads its own bundle on demand. Ship just the runtime files.
+for (const [dir, tool] of [
+  ["reason", "Inference"],
+  ["text", "Full-text"],
+  ["rsp", "Streaming"],
+  ["geo", "GeoSPARQL"],
+  ["vectors", "Vector"],
+]) {
+  const pkg = join(here, "..", "..", "..", "crates", `sparq-${dir}-wasm`, "pkg");
+  const stem = `sparq_${dir}_wasm`;
+  const out = join(dest, dir);
+  try {
+    await access(join(pkg, `${stem}_bg.wasm`));
+  } catch {
+    console.warn(
+      `[sync-wasm] ${tool} unavailable. Build it with (cd ../../js && npm run build:${dir}-wasm)`,
+    );
+    continue;
   }
-  await rmStale(join(reasonDest, "sparq_reason_wasm.d.ts"));
-  console.log(
-    `[sync-wasm] copied ${reasonFiles.length} files → public/wasm/reason/ (W-reason)`,
-  );
-  // [SONNET-4.6] sq-b66fc — hash W-reason runtime files.
-  for (const f of reasonFiles) {
-    const destPath = join(reasonDest, f);
-    const hash = await hashFile(destPath);
-    const hashed = hashedName(f, hash);
-    await copyFile(destPath, join(reasonDest, hashed));
-    manifest[`reason/${f}`] = hashed;
+  await mkdir(out, { recursive: true });
+  await rmStale(join(out, `${stem}.d.ts`));
+  for (const f of [`${stem}.js`, `${stem}_bg.wasm`]) {
+    const file = join(out, f);
+    await copyFile(join(pkg, f), file);
+    const hashed = hashedName(f, await hashFile(file));
+    await copyFile(file, join(out, hashed));
+    manifest[`${dir}/${f}`] = hashed;
   }
-} catch {
-  console.warn(
-    `[sync-wasm] W-reason bundle not found at ${reasonSrc}; the Inference tool will not run\n` +
-      `            live. Build it:  (cd ../../js && npm run build:reason-wasm)`,
-  );
-}
-
-// [HAIKU-4.5] sq-9ifq4 — also sync the tier-b "W-text" bundle that powers the Full-text tool
-// (crates/sparq-text-wasm, built with `npm run build:text-wasm` by js/'s wasm build, exactly
-// as the marketing site syncs it). Its wasm-pack output stays in the crate's own pkg/, so we copy
-// it from there into public/wasm/text/. This bundle is OPTIONAL: if it has not been built (e.g. a
-// `next dev` that skips it), we WARN and skip rather than fail — the Full-text tool then
-// surfaces a clear "bundle unavailable" state at runtime and degrades gracefully.
-const textSrc = join(here, "..", "..", "..", "crates", "sparq-text-wasm", "pkg");
-const textDest = join(dest, "text");
-const textFiles = ["sparq_text_wasm.js", "sparq_text_wasm_bg.wasm"];
-
-try {
-  await access(join(textSrc, "sparq_text_wasm_bg.wasm"));
-  await mkdir(textDest, { recursive: true });
-  for (const f of textFiles) {
-    await copyFile(join(textSrc, f), join(textDest, f));
-  }
-  await rmStale(join(textDest, "sparq_text_wasm.d.ts"));
-  console.log(
-    `[sync-wasm] copied ${textFiles.length} files → public/wasm/text/ (W-text)`,
-  );
-  // [SONNET-4.6] sq-b66fc — hash W-text runtime files.
-  for (const f of textFiles) {
-    const destPath = join(textDest, f);
-    const hash = await hashFile(destPath);
-    const hashed = hashedName(f, hash);
-    await copyFile(destPath, join(textDest, hashed));
-    manifest[`text/${f}`] = hashed;
-  }
-} catch {
-  console.warn(
-    `[sync-wasm] W-text bundle not found at ${textSrc}; the Full-text tool will not run\n` +
-      `            live. Build it:  (cd ../../js && npm run build:text-wasm)`,
-  );
-}
-
-// [HAIKU-4.5] sq-9ifq4 — also sync the tier-b "W-rsp" bundle that powers the Streaming tool
-// (crates/sparq-rsp-wasm, built with `npm run build:rsp-wasm` by js/'s wasm build, exactly
-// as the marketing site syncs it). Its wasm-pack output stays in the crate's own pkg/, so we copy
-// it from there into public/wasm/rsp/. This bundle is OPTIONAL: if it has not been built (e.g. a
-// `next dev` that skips it), we WARN and skip rather than fail — the Streaming tool then
-// surfaces a clear "bundle unavailable" state at runtime and degrades gracefully.
-const rspSrc = join(here, "..", "..", "..", "crates", "sparq-rsp-wasm", "pkg");
-const rspDest = join(dest, "rsp");
-const rspFiles = ["sparq_rsp_wasm.js", "sparq_rsp_wasm_bg.wasm"];
-
-try {
-  await access(join(rspSrc, "sparq_rsp_wasm_bg.wasm"));
-  await mkdir(rspDest, { recursive: true });
-  for (const f of rspFiles) {
-    await copyFile(join(rspSrc, f), join(rspDest, f));
-  }
-  await rmStale(join(rspDest, "sparq_rsp_wasm.d.ts"));
-  console.log(
-    `[sync-wasm] copied ${rspFiles.length} files → public/wasm/rsp/ (W-rsp)`,
-  );
-  // [SONNET-4.6] sq-b66fc — hash W-rsp runtime files.
-  for (const f of rspFiles) {
-    const destPath = join(rspDest, f);
-    const hash = await hashFile(destPath);
-    const hashed = hashedName(f, hash);
-    await copyFile(destPath, join(rspDest, hashed));
-    manifest[`rsp/${f}`] = hashed;
-  }
-} catch {
-  console.warn(
-    `[sync-wasm] W-rsp bundle not found at ${rspSrc}; the Streaming tool will not run\n` +
-      `            live. Build it:  (cd ../../js && npm run build:rsp-wasm)`,
-  );
+  console.log(`[sync-wasm] copied ${tool} → public/wasm/${dir}/`);
 }
 
 // [SONNET-4.6] sq-b66fc — write the manifest. Same contract as the site sync: maps

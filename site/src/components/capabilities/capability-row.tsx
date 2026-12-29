@@ -50,7 +50,7 @@ interface RowMeta {
 const META: Record<LazyDemoSlug, RowMeta> = {
   geosparql: {
     caveat:
-      "Captured-output walkthrough: sparq-geo is an opt-in native crate, so the static site replays real, verbatim engine output rather than running it live; planar DE-9IM, locally-exact metric distance.",
+      "Run geof: queries in the browser. Topology is planar. Distances in metres use a spherical Earth and can be approximate between extended shapes.",
     readme: `${REPO_URL}/tree/main/crates/sparq-geo`,
     skill: `${REPO_URL}/blob/main/skills/geosparql/SKILL.md`,
   },
@@ -62,7 +62,7 @@ const META: Record<LazyDemoSlug, RowMeta> = {
   },
   vector: {
     caveat:
-      "Captured-output walkthrough: sparq-vectors is an opt-in native crate, so the real label-embedding run and vec: result tables are replayed verbatim, not executed in the tab.",
+      "Run an exact cosine scan in the browser. The label example compares spelling, not meaning.",
     readme: `${REPO_URL}/tree/main/crates/sparq-vectors`,
     skill: `${REPO_URL}/blob/main/skills/vector-search/SKILL.md`,
   },

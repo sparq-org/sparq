@@ -47,7 +47,7 @@ const CROSSING_CLIP_WORK: usize = 500;
 const NEAR_PAIR_RELATION_WORK: usize = 5;
 /// The most work spent on locating the nodes and paths of one operand of a relation in
 /// the other, in units of about one vertex of a ring.
-const MAX_LOCATE_WORK: usize = 10_000_000_000;
+const MAX_LOCATE_WORK: u64 = 10_000_000_000;
 /// The most pairs of vertices, one of each operand, for a distance in metres. The work
 /// is in proportion to these pairs.
 const MAX_METRE_PAIRS: usize = 16_000_000;
@@ -108,8 +108,8 @@ fn meet(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<bool, GeoError> {
         _ => return Ok(false),
     }
     let (of_a, of_b) = (Operand::new(a), Operand::new(b));
-    let work_a = of_a.parts.saturating_mul(of_b.visit);
-    let work_b = of_b.parts.saturating_mul(of_a.visit);
+    let work_a = (of_a.parts as u64).saturating_mul(of_b.visit as u64);
+    let work_b = (of_b.parts as u64).saturating_mul(of_a.visit as u64);
     if work_a.saturating_add(work_b) > MAX_LOCATE_WORK {
         return Err(too_complex());
     }
@@ -650,10 +650,14 @@ pub(crate) fn check_relation_of(
     let (parts_a, visit_a, nodes_a, of_a) = add(a, prepared_a, rect_b);
     let (parts_b, visit_b, nodes_b, _) = add(b, prepared_b, rect_a);
     let locate = |nodes: usize| {
-        let nodes = nodes.saturating_add(nodes_a + nodes_b);
-        let (to_b, to_a) = (nodes + parts_a, nodes + parts_b);
-        let work = to_b.saturating_mul(visit_b);
-        work.saturating_add(to_a.saturating_mul(visit_a))
+        // The work limit exceeds a 32-bit address space.
+        let nodes = (nodes as u64)
+            .saturating_add(nodes_a as u64)
+            .saturating_add(nodes_b as u64);
+        let to_b = nodes.saturating_add(parts_a as u64);
+        let to_a = nodes.saturating_add(parts_b as u64);
+        let work = to_b.saturating_mul(visit_b as u64);
+        work.saturating_add(to_a.saturating_mul(visit_a as u64))
     };
     let pairs = lines.len().saturating_mul(lines.len()) / 2;
     if pairs <= MAX_CROSSINGS && locate(pairs) <= MAX_LOCATE_WORK {

@@ -96,6 +96,10 @@
       "floor": 90,
       "note": "[OPUS-4.8] sq-qcnn.17: raised from 87 to 90. Added tests/coverage_direct.rs (30 tests) covering: GeoGeometry::new, Crs::from_iri Other branch, parse_geometry_literal unsupported-datatype, euclidean_distance dispatch for MultiPolygon/MultiPoint/Rect/Triangle/GeometryCollection as first arg, distance_meters empty-geometry error path, point_to_geometry_meters Indeterminate branch (empty GeometryCollection), boundary on bare Line/MultiLineString/MultiPolygon/Rect/Triangle, polygonal() Rect/Triangle arms via intersection, sym_difference (None,None) path, union (None,_)/(_, None) empty-operand arms and mixed-dimension GEOMETRYCOLLECTION, buffer at-pole kx<=0 error, empty_of_dimension via intersection/difference set-ops, within_distance_literals, bbox_candidate_literals (incl. non-geographic CRS guard), ball_windows pole-covering window, topological_dimension for empty MultiLineString and non-empty MultiPolygon, is_simple for MultiLineString, lex::spatial_dimension. Measured line% 90.27 (1873/2075); floor = 90 (target from bead sq-qcnn.17). Conservative work-box seed; CI's --check-robust is the ratchet of record."
     },
+    "sparq-geo-wasm": {
+      "floor": 0,
+      "seed_pending": true
+    },
     "sparq-gpu": {
       "floor": 0,
       "note": "GPU kernels need a device; CPU-only line coverage is low by design."
@@ -264,6 +268,10 @@
     "sparq-vectors": {
       "floor": 91,
       "note": "per-commit floor is measured with the two *_recall_at_10_vs_brute_force_on_50k tests SKIPPED; the nightly tier measures the full set."
+    },
+    "sparq-vectors-wasm": {
+      "floor": 0,
+      "seed_pending": true
     },
     "sparq-wac-oracle": {
       "floor": 87
