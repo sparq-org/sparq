@@ -98,7 +98,7 @@ jobs:
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/benchmark-data'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # sq-gdhy — ALWAYS build the `main` site source, even when this run was
           # triggered by a benchmark-data push: the benchmark-data branch is an orphan
@@ -226,7 +226,7 @@ jobs:
       # lanes are only equivalent if they build with the same renderer, and
       # scripts/check-guide-publish-wiring.py fails the build if they diverge.
       - name: Install mdbook (pinned)
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: mdbook@0.4.40
       # Shared with docs.yml so the validate lane and the publish lane cannot drift. The script
@@ -306,7 +306,7 @@ jobs:
       # 0.23.0 is the version lycheeverse/lychee-action@v2.8.0 ships, so behaviour matches the
       # markdown gate.
       - name: Install lychee
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: lychee@0.23.0
       - name: Link-check the static-export HTML (lychee --offline)

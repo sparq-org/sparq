@@ -37,9 +37,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # These suites live outside scripts/tests and pin the text of workflows whose own runs
+      # start only after a merge, so a workflow edit has to run them here. A finding fails.
+      - name: Suites outside scripts/tests that read a workflow
+        run: |
+          python3 -m unittest discover -s bench/zk-bindings -p 'test_*ci.py'
+          python3 crates/sparq-lws-core/conformance/test-durable.py WorkflowTests
+          python3 zk/native-composition/vendor-support/test_verify.py
+          python3 zk/native-composition/vendor-support/wasmer/test_hosted.py
+          cd zk/sparql-evaluator/scripts
+          python3 -m unittest test_guest_determinism.GuestDeterminismTests.test_evidence_workflow_requires_the_executor_gate
       - name: Install checksum-pinned actionlint v1.7.9
         run: |
           set -euo pipefail
